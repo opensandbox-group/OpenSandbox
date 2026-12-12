@@ -93,8 +93,8 @@ export function createDataPlaneHeaders(
 
 /**
  * Wrap a transport so protected headers are stripped on cross-origin redirects.
- * `overallTimeoutMs` is applied only to request/response transports (SSE streams
- * pass `undefined` so a long-lived stream is not aborted).
+ * `overallTimeoutSeconds` bounds the redirect chain until response headers
+ * arrive; uploads pass `undefined` because they never follow redirects.
  */
 function withRedirectGuard(
   baseFetch: typeof fetch,
@@ -151,7 +151,7 @@ export class DefaultAdapterFactory implements AdapterFactory {
     const execdSseFetch = withRedirectGuard(
       opts.connectionConfig.sseFetch,
       opts.execdBaseUrl,
-      undefined,
+      opts.connectionConfig.requestTimeoutSeconds,
     );
     // Uploads use a dedicated transport without an overall timeout; uploads
     // never follow redirects, so no chain deadline applies.

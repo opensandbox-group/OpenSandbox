@@ -501,19 +501,19 @@ class SubjectDrainTest(unittest.TestCase):
         registry = self.registry()
         inflight = self.runtime.acquire_request(token)
         self.assertEqual(inflight.action, "allow")
-        old_index = self.owner._source_index
+        old_view = self.owner.lookup_source("192.0.2.1")
         order = []
         publish = registry.publish_dispatch
 
         def observed(snapshot):
             publish(snapshot)
-            # Fence is published while the source index is still the old one.
-            order.append(("fence", self.owner._source_index is old_index,
+            # Fence is published while addresses still expose the old immutable view.
+            order.append(("fence", self.owner.lookup_source("192.0.2.1") is old_view,
                           self.runtime.acquire_request(token).reason))
 
         with patch.object(registry, "publish_dispatch", side_effect=observed):
             self.publish(host=None)
-        order.append(("receipt", self.owner._source_index is old_index, None))
+        order.append(("receipt", self.owner.lookup_source("192.0.2.1") is old_view, None))
         self.assertEqual(order, [("fence", True, "connection_fenced"), ("receipt", False, None)])
         state = registry.drain_state(token)
         self.assertTrue(state.fenced)

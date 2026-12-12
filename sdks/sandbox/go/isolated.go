@@ -213,6 +213,7 @@ type HardeningStatus struct {
 	Seccomp      *HardeningLayerState `json:"seccomp"`
 	Landlock     *HardeningLayerState `json:"landlock"`
 	Ebpf         *HardeningLayerState `json:"ebpf"`
+	CgroupQoS    *HardeningLayerState `json:"cgroup_qos,omitempty"`
 }
 
 // IsolatedCapabilities reports isolation capabilities.
@@ -223,8 +224,6 @@ type IsolatedCapabilities struct {
 	Message          string           `json:"message,omitempty"`
 	SetprivAvailable bool             `json:"setpriv_available"`
 	UsernsAvailable  bool             `json:"userns_available"`
-	CommitSupported  bool             `json:"commit_supported"`
-	DiffSupported    bool             `json:"diff_supported"`
 	Hardening        *HardeningStatus `json:"hardening,omitempty"`
 }
 

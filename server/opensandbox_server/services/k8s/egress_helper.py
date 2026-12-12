@@ -30,6 +30,9 @@ from opensandbox_server.services.constants import (
     EGRESS_RESOLVER_MOUNT_PATH,
     EGRESS_RESOLVER_VOLUME_NAME,
     EGRESS_RULES_ENV,
+    EGRESS_SIGNING_KEY_FILE,
+    EGRESS_SIGNING_KEY_MOUNT_PATH,
+    EGRESS_SIGNING_KEY_VOLUME_NAME,
     EGRESS_UPSTREAM_EXTRA_CA_PATH,
     EGRESS_UPSTREAM_EXTRA_CA_SECRET_KEY,
     EGRESS_UPSTREAM_EXTRA_CA_VOLUME_NAME,
@@ -37,6 +40,8 @@ from opensandbox_server.services.constants import (
     OPEN_SANDBOX_EGRESS_AUTH_HEADER,
     OPENSANDBOX_EGRESS_DNS_UPSTREAM,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
+    OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR,
+    OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID,
     OPENSANDBOX_EGRESS_SANDBOX_ID,
     OPENSANDBOX_EGRESS_SANDBOX_NAMESPACE,
     OPENSANDBOX_EGRESS_TENANT_NAME,
@@ -75,7 +80,11 @@ _FORWARD_BOOTSTRAP_FENCE_SCRIPT = (
 
 _FORBIDDEN_FORWARD_CAPS = frozenset({"NET_ADMIN", "NET_RAW"})
 _FORBIDDEN_FORWARD_WORKLOAD_VOLUMES = frozenset(
-    {EGRESS_RESOLVER_VOLUME_NAME, EGRESS_UPSTREAM_EXTRA_CA_VOLUME_NAME}
+    {
+        EGRESS_RESOLVER_VOLUME_NAME,
+        EGRESS_UPSTREAM_EXTRA_CA_VOLUME_NAME,
+        EGRESS_SIGNING_KEY_VOLUME_NAME,
+    }
 )
 
 
@@ -161,7 +170,32 @@ def _normalize_cap(cap: str) -> str:
     return cap.strip().upper().removeprefix("CAP_")
 
 
-def validate_forward_mode_pod_spec(pod_spec: Dict[str, Any]) -> None:
+def validate_egress_signing_pod_spec(pod_spec: Dict[str, Any]) -> None:
+    """Reject any non-egress container mounting the egress ES512 signing key volume.
+
+    Enforced across all egress modes (dns+nft and forward) so user pod
+    templates cannot project ``opensandbox-egress-signing-key`` into workload,
+    init, or ephemeral containers.
+    """
+    for field in ("containers", "initContainers", "ephemeralContainers"):
+        for container in pod_spec.get(field) or []:
+            if not isinstance(container, dict):
+                continue
+            if field == "containers" and container.get("name") == "egress":
+                continue
+            name = container.get("name") or field
+            for mount in container.get("volumeMounts") or []:
+                if (
+                    isinstance(mount, dict)
+                    and mount.get("name") == EGRESS_SIGNING_KEY_VOLUME_NAME
+                ):
+                    raise ValueError(
+                        f"Container '{name}' cannot mount egress signing key volume "
+                        f"'{EGRESS_SIGNING_KEY_VOLUME_NAME}'"
+                    )
+
+
+def validate_forward_mode_pod_spec(pod_spec: Dict[str, Any], *, allow_egress_sidecar: bool = True) -> None:
     """Enforce OSEP-0030 R8 invariants on the final merged Pod spec.
 
     Rejects pod templates that enable ``shareProcessNamespace``, ``hostPID``,
@@ -183,7 +217,7 @@ def validate_forward_mode_pod_spec(pod_spec: Dict[str, Any]) -> None:
         )
 
     for container in pod_spec.get("containers") or []:
-        if not isinstance(container, dict) or container.get("name") == "egress":
+        if not isinstance(container, dict) or (allow_egress_sidecar and container.get("name") == "egress"):
             continue
         name = container.get("name") or "sandbox"
         sc = container.get("securityContext") or {}
@@ -240,7 +274,8 @@ def apply_egress_to_spec(
         return
 
     is_forward = egress_settings.mode == EGRESS_MODE_FORWARD
-    if is_forward:
+    control_snapshot = is_forward or bool(egress_settings.scan_env)
+    if control_snapshot:
         if init_containers is None:
             raise ValueError(
                 "init_containers is required for egress forward mode bootstrap fence"
@@ -297,6 +332,41 @@ def apply_egress_to_spec(
         env.append({"name": OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT, "value": "true"})
     if egress_settings.auth_token:
         env.append({"name": OPENSANDBOX_EGRESS_TOKEN, "value": egress_settings.auth_token})
+    signing_secret_name = egress_settings.signing_key_secret_name
+    signing_kid = egress_settings.signing_kid
+    if signing_secret_name and signing_kid:
+        if pod_volumes is None:
+            raise ValueError(
+                "pod_volumes is required for egress signing key Secret mounting"
+            )
+        # Read-only 0400 Secret mount into the egress container only — never Pod/CR env.
+        pod_volumes.append(
+            {
+                "name": EGRESS_SIGNING_KEY_VOLUME_NAME,
+                "secret": {
+                    "secretName": signing_secret_name,
+                    "defaultMode": 0o400,
+                    "items": [
+                        {
+                            "key": EGRESS_SIGNING_KEY_FILE,
+                            "path": EGRESS_SIGNING_KEY_FILE,
+                        }
+                    ],
+                },
+            }
+        )
+        env.append(
+            {
+                "name": OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR,
+                "value": EGRESS_SIGNING_KEY_MOUNT_PATH,
+            }
+        )
+        env.append(
+            {
+                "name": OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID,
+                "value": signing_kid,
+            }
+        )
     upstream_proxy = egress_settings.upstream_proxy
     ca_secret_name = upstream_proxy.ca_secret_name if upstream_proxy else None
     if ca_secret_name is not None:
@@ -327,6 +397,11 @@ def apply_egress_to_spec(
                 continue
             env.append({"name": name, "value": value or ""})
 
+    if egress_settings.scan_env:
+        # Remove duplicate request keys instead of relying on Kubernetes env ordering.
+        env = [item for item in env if item["name"] not in egress_settings.scan_env]
+        env.extend({"name": name, "value": value} for name, value in egress_settings.scan_env.items())
+
     sidecar: Dict[str, Any] = {
         "name": "egress",
         "image": egress_settings.image,
@@ -344,14 +419,17 @@ def apply_egress_to_spec(
             "failureThreshold": 30,
         },
     }
-    sidecar["volumeMounts"] = [
+    if egress_settings.scan_env:
+        sidecar["readinessProbe"]["httpGet"]["path"] = "/scan/ready/" + egress_settings.scan_env["OPENSANDBOX_EGRESS_SCAN_DETECTION"]
+    volume_mounts: List[Dict[str, Any]] = [
         {
             "name": OPENSANDBOX_RUNTIME_VOLUME_NAME,
             "mountPath": OPENSANDBOX_RUNTIME_MOUNT_PATH,
         }
     ]
-    if is_forward:
-        sidecar["volumeMounts"].append(
+    sidecar["volumeMounts"] = volume_mounts
+    if control_snapshot:
+        volume_mounts.append(
             {
                 "name": EGRESS_RESOLVER_VOLUME_NAME,
                 "mountPath": EGRESS_RESOLVER_MOUNT_PATH,
@@ -359,11 +437,19 @@ def apply_egress_to_spec(
             }
         )
     if ca_secret_name is not None:
-        sidecar["volumeMounts"].append(
+        volume_mounts.append(
             {
                 "name": EGRESS_UPSTREAM_EXTRA_CA_VOLUME_NAME,
                 "mountPath": EGRESS_UPSTREAM_EXTRA_CA_PATH,
                 "subPath": EGRESS_UPSTREAM_EXTRA_CA_SECRET_KEY,
+                "readOnly": True,
+            }
+        )
+    if signing_secret_name and signing_kid:
+        volume_mounts.append(
+            {
+                "name": EGRESS_SIGNING_KEY_VOLUME_NAME,
+                "mountPath": EGRESS_SIGNING_KEY_MOUNT_PATH,
                 "readOnly": True,
             }
         )
@@ -382,3 +468,189 @@ def apply_egress_to_spec(
             }
         ]
     containers.append(sidecar)
+
+
+def reject_quarantine_pause_resume(workload: Dict[str, Any], template_key: str) -> None:
+    # The saved egress mode belongs to this sandbox even after a server config change.
+    template = (workload.get("spec") or {}).get(template_key) or {}
+    pod_spec = template.get("spec") or {}
+    for container in pod_spec.get("containers") or []:
+        if container.get("name") != "egress":
+            continue
+        if any(
+            entry.get("name") == "OPENSANDBOX_EGRESS_SCAN_DETECTION" and entry.get("value") == "quarantine"
+            for entry in container.get("env") or []
+        ):
+            raise ValueError(
+                "Cannot pause or resume a sandbox configured for scan quarantine: "
+                "Pod replacement would discard its network containment rules."
+            )
+
+
+def workload_has_egress_signing(workload: Dict[str, Any], template_key: str) -> bool:
+    """Return True when the workload carries an egress sidecar with caller-auth signing."""
+    annotations = (workload.get("metadata") or {}).get("annotations") or {}
+    if annotations.get("opensandbox.io/egress-signing-jwk"):
+        return True
+    template = (workload.get("spec") or {}).get(template_key) or {}
+    pod_spec = template.get("spec") or {}
+    for container in pod_spec.get("containers") or []:
+        if container.get("name") == "egress":
+            for entry in container.get("env") or []:
+                if entry.get("name") == OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID:
+                    return True
+    return False
+
+
+def current_egress_signing_secret_name(
+    workload: Dict[str, Any], template_key: str
+) -> Optional[str]:
+    """Return the Secret name currently mounted by the egress signing volume, if any."""
+    template = (workload.get("spec") or {}).get(template_key) or {}
+    pod_spec = template.get("spec") or {}
+    for vol in pod_spec.get("volumes") or []:
+        if isinstance(vol, dict) and vol.get("name") == EGRESS_SIGNING_KEY_VOLUME_NAME:
+            secret_src = vol.get("secret")
+            if isinstance(secret_src, dict):
+                name = secret_src.get("secretName")
+                if isinstance(name, str) and name:
+                    return name
+    return None
+
+
+def build_egress_signing_rotation_patch(
+    workload: Dict[str, Any],
+    template_key: str,
+    *,
+    new_kid: str,
+    new_jwk_json: str,
+    new_secret_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build a resourceVersion-guarded merge patch rotating kid, JWK, and Secret reference."""
+    from copy import deepcopy
+
+    template = deepcopy((workload.get("spec") or {}).get(template_key) or {})
+    pod_spec = template.get("spec") or {}
+    containers = pod_spec.get("containers") or []
+    for container in containers:
+        if container.get("name") != "egress":
+            continue
+        env_list = list(container.get("env") or [])
+        replaced = False
+        for entry in env_list:
+            if entry.get("name") == OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID:
+                entry["value"] = new_kid
+                replaced = True
+                break
+        if not replaced:
+            env_list.append(
+                {"name": OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID, "value": new_kid}
+            )
+        container["env"] = env_list
+        break
+
+    template_spec_patch: Dict[str, Any] = {"containers": containers}
+    if new_secret_name:
+        volumes = list(pod_spec.get("volumes") or [])
+        replaced_vol = False
+        for vol in volumes:
+            if isinstance(vol, dict) and vol.get("name") == EGRESS_SIGNING_KEY_VOLUME_NAME:
+                secret_src = dict(vol.get("secret") or {})
+                secret_src["secretName"] = new_secret_name
+                secret_src.setdefault("defaultMode", 0o400)
+                secret_src.setdefault(
+                    "items",
+                    [{"key": EGRESS_SIGNING_KEY_FILE, "path": EGRESS_SIGNING_KEY_FILE}],
+                )
+                vol["secret"] = secret_src
+                replaced_vol = True
+                break
+        if not replaced_vol:
+            volumes.append(
+                {
+                    "name": EGRESS_SIGNING_KEY_VOLUME_NAME,
+                    "secret": {
+                        "secretName": new_secret_name,
+                        "defaultMode": 0o400,
+                        "items": [
+                            {"key": EGRESS_SIGNING_KEY_FILE, "path": EGRESS_SIGNING_KEY_FILE}
+                        ],
+                    },
+                }
+            )
+        template_spec_patch["volumes"] = volumes
+
+    metadata_patch: Dict[str, Any] = {
+        "annotations": {
+            "opensandbox.io/egress-signing-jwk": new_jwk_json,
+        }
+    }
+    resource_version = (workload.get("metadata") or {}).get("resourceVersion")
+    if isinstance(resource_version, str) and resource_version:
+        metadata_patch["resourceVersion"] = resource_version
+
+    patch: Dict[str, Any] = {
+        "metadata": metadata_patch,
+        "spec": {
+            template_key: {
+                "spec": template_spec_patch,
+            }
+        },
+    }
+    if isinstance(template.get("metadata"), dict) and "annotations" in template["metadata"]:
+        patch["spec"][template_key]["metadata"] = {
+            "annotations": {
+                "opensandbox.io/egress-signing-jwk": new_jwk_json,
+            }
+        }
+    return patch
+
+
+def validate_scan_quarantine_pod_spec(
+    pod_spec: Dict[str, Any],
+    trusted_init_containers: Optional[List[Dict[str, Any]]] = None,
+) -> None:
+    """Check final workloads and preserve generated infrastructure init identities."""
+    try:
+        if pod_spec.get("ephemeralContainers"):
+            raise ValueError("quarantine does not allow ephemeral containers")
+        validate_forward_mode_pod_spec(pod_spec)
+        trusted = {c["name"]: c for c in trusted_init_containers or [] if c.get("name") in ("execd-installer", "egress-init")}
+        final_init = pod_spec.get("initContainers") or []
+        for name, expected in trusted.items():
+            matches = [c for c in final_init if c.get("name") == name]
+            if matches != [expected]:
+                raise ValueError(f"Pod template cannot override trusted init container {name}")
+        extra_init = [c for c in final_init if c.get("name") not in trusted]
+        validate_forward_mode_pod_spec(dict(pod_spec, containers=extra_init), allow_egress_sidecar=False)
+        workloads = [c for c in pod_spec.get("containers") or [] if c.get("name") != "egress"] + extra_init
+        for container in workloads:
+            caps = (container.get("securityContext") or {}).get("capabilities") or {}
+            if "SYS_ADMIN" in {_normalize_cap(c) for c in caps.get("add") or []}:
+                raise ValueError("scan quarantine forbids workload SYS_ADMIN")
+    except ValueError as exc:
+        raise ValueError(f"scan quarantine workload boundary: {exc}") from exc
+
+
+def validate_scan_sidecar_spec(pod_spec: Dict[str, Any], settings: EgressWorkloadSettings) -> None:
+    if not settings.scan_env:
+        return
+    if pod_spec.get("hostNetwork"):
+        raise ValueError("scan detection requires a sandbox-local network namespace; hostNetwork is forbidden")
+    sidecars = [c for c in pod_spec.get("containers") or [] if c.get("name") == "egress"]
+    if len(sidecars) != 1:
+        raise ValueError("scan detection requires exactly one egress sidecar")
+    for container in pod_spec.get("containers") or []:
+        if container.get("name") != "egress" and any(m.get("name") == EGRESS_RESOLVER_VOLUME_NAME for m in container.get("volumeMounts") or []):
+            raise ValueError("workloads cannot mount the scan resolver snapshot")
+    mounts = sidecars[0].get("volumeMounts") or []
+    if not any(m.get("name") == EGRESS_RESOLVER_VOLUME_NAME and m.get("mountPath") == EGRESS_RESOLVER_MOUNT_PATH and m.get("readOnly") is True for m in mounts):
+        raise ValueError("scan detection requires its read-only resolver snapshot")
+    expected_path = "/scan/ready/" + settings.scan_env["OPENSANDBOX_EGRESS_SCAN_DETECTION"]
+    if (sidecars[0].get("readinessProbe") or {}).get("httpGet", {}).get("path") != expected_path:
+        raise ValueError("Pod template cannot override scan readiness")
+    entries = sidecars[0].get("env") or []
+    for name, value in settings.scan_env.items():
+        matches = [e for e in entries if e.get("name") == name]
+        if len(matches) != 1 or matches[0].get("value") != value or matches[0].get("valueFrom"):
+            raise ValueError(f"Pod template cannot override administrator scan setting {name}")

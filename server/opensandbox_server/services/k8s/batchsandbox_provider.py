@@ -19,6 +19,7 @@ BatchSandbox-based workload provider implementation.
 import logging
 import json
 import shlex
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Callable, Dict, List, Any, Optional
 
@@ -34,6 +35,7 @@ from opensandbox_server.config import (
 )
 from opensandbox_server.extensions.keys import BOOTSTRAP_EXECD_ISOLATION_KEY
 from opensandbox_server.services.constants import (
+    BATCHSANDBOX_NAME_LABEL,
     EXECD_ACCESS_TOKEN_ENV,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
     SandboxErrorCodes,
@@ -62,15 +64,27 @@ from opensandbox_server.services.k8s.client import (
     POOL_AUTO_ASSIGN_REF,
     POOL_PLURAL,
 )
+from opensandbox_server.services.egress_signing import (
+    build_egress_signing_secret,
+    build_egress_signing_secret_name,
+    generate_sidecar_signing_material,
+)
 from opensandbox_server.services.k8s.egress_helper import (
     apply_egress_to_spec,
+    build_egress_signing_rotation_patch,
+    current_egress_signing_secret_name,
+    reject_quarantine_pause_resume,
+    validate_egress_signing_pod_spec,
     validate_forward_mode_pod_spec,
+    validate_scan_quarantine_pod_spec,
+    validate_scan_sidecar_spec,
+    workload_has_egress_signing,
 )
 from opensandbox_server.services.k8s.workload_mapper import (
     allocated_pod_names,
     extract_confirmed_pool_allocation_from_workload,
 )
-from opensandbox_server.services.validators import ensure_egress_runtime_compatible
+from opensandbox_server.services.validators import DNS_SUBDOMAIN_RE, ensure_egress_runtime_compatible
 from opensandbox_server.services.k8s.runtime_class import (
     RuntimeClassLookupError,
     is_gvisor_handler,
@@ -85,6 +99,8 @@ from opensandbox_server.services.k8s.provider_common import (
     _workload_platform_constraint_scope,
 )
 from opensandbox_server.services.k8s.status_helpers import (
+    IMAGE_PULL_CONDITION_REASONS,
+    IMAGE_PULL_FAILING_REASON,
     POOL_CAPACITY_EXHAUSTED_REASON,
 )
 from opensandbox_server.services.k8s.windows_profile import (
@@ -104,6 +120,8 @@ if TYPE_CHECKING:
     from opensandbox_server.services.k8s.pool_service import PoolService
 
 logger = logging.getLogger(__name__)
+
+POD_NAME_PREFIX_KEY = "kubernetes.podNamePrefix"
 
 # The controller overlays these labels when recreating a dedicated Pod. Keeping
 # the overrides in object metadata avoids incrementing spec.generation, which
@@ -125,6 +143,17 @@ _PUBLIC_STATE_BY_PHASE = {
     # A workload whose main container exited 0 is terminal; report it with the
     # existing terminal vocabulary instead of a running state.
     "Completed": "Terminated",
+}
+
+# The condition the controller turns on when a sandbox enters each phase. False
+# conditions are dropped, so its lastTransitionTime marks the phase change.
+_TRANSITION_CONDITIONS_BY_PHASE = {
+    "Succeed": ["Ready"],
+    "Running": ["Ready"],
+    "Pausing": ["Progressing"],
+    "Paused": ["Paused"],
+    "Resuming": ["Progressing"],
+    "Failed": ["PodFailed", "ResumeFailed", "PauseFailed"],
 }
 
 
@@ -193,15 +222,18 @@ class BatchSandboxProvider(WorkloadProvider):
             return
         name = workload["metadata"]["name"]
         self._merge_pod_label_overrides(workload, namespace, patch)
-        # The lifecycle server creates one replica; the controller names its Pod <name>-0.
-        try:
-            self.k8s_client.patch_pod_labels(namespace, f"{name}-0", patch)
-        except ApiException as exc:
-            if exc.status != 404:
-                raise
-            # The controller will apply the durable overlay when it creates
-            # the missing Pod (including during pause/resume or replacement).
-            logger.debug("Dedicated Pod %s-0 not present yet; label override persisted", name)
+        pods = self.k8s_client.list_pods(namespace, label_selector=f"{BATCHSANDBOX_NAME_LABEL}={name}")
+        uid = workload["metadata"]["uid"]
+        for pod in pods:
+            if not any(ref.controller and ref.uid == uid for ref in pod.metadata.owner_references or []):
+                continue
+            try:
+                self.k8s_client.patch_pod_labels(namespace, pod.metadata.name, patch)
+            except ApiException as exc:
+                if exc.status != 404:
+                    raise
+                # The controller applies the durable overlay when it recreates the Pod.
+                logger.debug("Dedicated Pod %s not present; label override persisted", pod.metadata.name)
 
     def _merge_pod_label_overrides(
         self, workload: Dict[str, Any], namespace: str, patch: Dict[str, Optional[str]]
@@ -271,12 +303,19 @@ class BatchSandboxProvider(WorkloadProvider):
     ) -> None:
         extensions = request.extensions or {}
         pool_ref = extensions.get("poolRef", "").strip()
+        prefix = extensions.get(POD_NAME_PREFIX_KEY)
+        if prefix is not None:
+            template_spec = self.template_manager.get_base_template().get("spec") or {}
+            if extensions.get("poolRef") or template_spec.get("poolRef"):
+                raise ValueError(f"{POD_NAME_PREFIX_KEY} cannot be used with a request or template poolRef")
+            if len(prefix) > 126 or not DNS_SUBDOMAIN_RE.fullmatch(prefix):
+                raise ValueError(f"{POD_NAME_PREFIX_KEY} must be a lowercase DNS subdomain of at most 126 characters")
         if not pool_ref:
             if extensions.get(BOOTSTRAP_EXECD_ISOLATION_KEY) == "enable":
                 _, _, security_context = self._extract_template_pod_extras()
                 self._validate_execd_isolation_template(security_context)
             return
-        if is_egress_forward_mode(self.egress_config):
+        if is_egress_forward_mode(self.egress_config) or (self.egress_config is not None and self.egress_config.scan_detection.mode != "off"):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
@@ -308,6 +347,19 @@ class BatchSandboxProvider(WorkloadProvider):
                         "credentialProxy.enabled cannot be used together with "
                         "extensions.poolRef because pooled pods are pre-created. "
                         "Disable credential proxy or use template mode."
+                    ),
+                },
+            )
+        if request.secure_access:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": (
+                        "secureAccess cannot be used together with extensions.poolRef "
+                        "because pooled pods are pre-created: execd cannot receive the "
+                        "sandbox token at startup, so the pod-IP path would stay open. "
+                        "Use template mode."
                     ),
                 },
             )
@@ -387,6 +439,7 @@ class BatchSandboxProvider(WorkloadProvider):
         platform: Optional[PlatformSpec] = None,
         annotations: Optional[Dict[str, str]] = None,
         resource_requests: Optional[Dict[str, str]] = None,
+        egress_signing_private_pem: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create a BatchSandbox in template mode or pool mode."""
         extensions = extensions or {}
@@ -444,9 +497,10 @@ class BatchSandboxProvider(WorkloadProvider):
 
         has_egress = egress_settings is not None
         is_forward = egress_settings is not None and egress_settings.mode == EGRESS_MODE_FORWARD
-        if is_forward and windows_profile:
+        if (is_forward or (egress_settings is not None and egress_settings.scan_quarantine)) and windows_profile:
+            reason = 'egress.mode = "forward"' if is_forward else "scan quarantine is enabled"
             raise ValueError(
-                'Windows sandbox profile is not supported when egress.mode = "forward": '
+                f"Windows sandbox profile is not supported when {reason}: "
                 "it requires privileged mode, NET_ADMIN, and NET_RAW"
             )
         disable_ipv6_for_egress = (
@@ -473,7 +527,7 @@ class BatchSandboxProvider(WorkloadProvider):
             env=main_env,
             resource_limits=resource_limits,
             has_network_policy=has_egress,
-            drop_net_raw=is_forward,
+            drop_net_raw=is_forward or (egress_settings is not None and egress_settings.scan_quarantine),
             isolation_enabled=isolation_enabled,
             image_pull_policy=self.image_pull_policy,
             resource_requests=resource_requests or None,
@@ -556,6 +610,9 @@ class BatchSandboxProvider(WorkloadProvider):
             },
         }
 
+        if POD_NAME_PREFIX_KEY in extensions:
+            spec["podNamePrefix"] = extensions[POD_NAME_PREFIX_KEY]
+
         runtime_manifest = {
             "apiVersion": f"{self.group}/{self.version}",
             "kind": "BatchSandbox",
@@ -569,6 +626,7 @@ class BatchSandboxProvider(WorkloadProvider):
         if annotations:
             runtime_manifest["metadata"]["annotations"] = annotations
 
+        trusted_scan_init = deepcopy(pod_spec.get("initContainers") or [])
         batchsandbox = self.template_manager.merge_with_runtime_values(runtime_manifest)
         if expires_at is None:
             batchsandbox["spec"].pop("expireTime", None)
@@ -594,6 +652,16 @@ class BatchSandboxProvider(WorkloadProvider):
                     'BatchSandbox template cannot set spec.shardPatches when egress.mode = "forward"'
                 )
             validate_forward_mode_pod_spec(merged_pod_spec)
+        if egress_settings is not None:
+            if egress_settings.signing_key_secret_name:
+                validate_egress_signing_pod_spec(merged_pod_spec)
+            validate_scan_sidecar_spec(merged_pod_spec, egress_settings)
+            if egress_settings.scan_env and (merged_spec.get("poolRef") or merged_spec.get("shardPatches")):
+                raise ValueError("scan detection cannot use poolRef or shardPatches")
+        if egress_settings is not None and egress_settings.scan_quarantine:
+            if merged_spec.get("poolRef") or merged_spec.get("shardPatches"):
+                raise ValueError("scan quarantine cannot use poolRef or shardPatches")
+            validate_scan_quarantine_pod_spec(merged_pod_spec, trusted_scan_init)
         if platform is not None and not windows_profile:
             WorkloadProvider.ensure_platform_compatible_with_affinity(merged_pod_spec, platform)
 
@@ -619,6 +687,38 @@ class BatchSandboxProvider(WorkloadProvider):
                 logger.info(f"Created imagePullSecret for sandbox {sandbox_id}")
             except Exception:
                 logger.warning(f"Failed to create imagePullSecret for sandbox {sandbox_id}, rolling back BatchSandbox")
+                try:
+                    self.k8s_client.delete_custom_object(
+                        group=self.group,
+                        version=self.version,
+                        namespace=namespace,
+                        plural=self.plural,
+                        name=sandbox_id,
+                        grace_period_seconds=0,
+                        propagation_policy=self._deletion_propagation_policy(batchsandbox),
+                    )
+                except Exception as del_exc:
+                    logger.warning(f"Failed to rollback BatchSandbox {sandbox_id}: {del_exc}")
+                raise
+
+        if egress_signing_private_pem and egress_settings is not None:
+            signing_secret = build_egress_signing_secret(
+                sandbox_id=sandbox_id,
+                private_pem=egress_signing_private_pem,
+                owner_uid=created["metadata"]["uid"],
+                owner_api_version=f"{self.group}/{self.version}",
+                owner_kind="BatchSandbox",
+                owner_name=created["metadata"]["name"],
+                secret_name=egress_settings.signing_key_secret_name,
+            )
+            try:
+                self.k8s_client.create_secret(namespace=namespace, body=signing_secret)
+                logger.info(f"Created egress signing Secret for sandbox {sandbox_id}")
+            except Exception:
+                logger.warning(
+                    f"Failed to create egress signing Secret for sandbox {sandbox_id}, "
+                    "rolling back BatchSandbox"
+                )
                 try:
                     self.k8s_client.delete_custom_object(
                         group=self.group,
@@ -827,15 +927,18 @@ class BatchSandboxProvider(WorkloadProvider):
                 main_container["securityContext"] = extra_security_context
         mounts = main_container.get("volumeMounts", []) or []
         if isinstance(mounts, list) and extra_mounts:
-            existing = {m.get("name") for m in mounts if isinstance(m, dict)}
+            # Skip volumes the runtime already mounts, but let the template
+            # mount one volume at several paths (e.g. ConfigMap subPaths).
+            runtime_names = {m.get("name") for m in mounts if isinstance(m, dict)}
+            mount_paths = {m.get("mountPath") for m in mounts if isinstance(m, dict)}
             for mnt in extra_mounts:
                 if not isinstance(mnt, dict):
                     continue
                 name = mnt.get("name")
-                if not name or name in existing:
+                if not name or name in runtime_names or mnt.get("mountPath") in mount_paths:
                     continue
                 mounts.append(mnt)
-                existing.add(name)
+                mount_paths.add(mnt.get("mountPath"))
             main_container["volumeMounts"] = mounts
 
     def _build_task_template(
@@ -891,13 +994,20 @@ class BatchSandboxProvider(WorkloadProvider):
             callback=callback,
         )
 
-    def get_workload(self, sandbox_id: str, namespace: str) -> Optional[Dict[str, Any]]:
+    def get_workload(
+        self,
+        sandbox_id: str,
+        namespace: str,
+        *,
+        allow_informer_start: bool = True,
+    ) -> Optional[Dict[str, Any]]:
         workload = self.k8s_client.get_custom_object(
             group=self.group,
             version=self.version,
             namespace=namespace,
             plural=self.plural,
             name=sandbox_id,
+            allow_informer_start=allow_informer_start,
         )
         if workload:
             return workload
@@ -910,6 +1020,7 @@ class BatchSandboxProvider(WorkloadProvider):
                 namespace=namespace,
                 plural=self.plural,
                 name=legacy_name,
+                allow_informer_start=allow_informer_start,
             )
 
         return None
@@ -983,14 +1094,44 @@ class BatchSandboxProvider(WorkloadProvider):
         return False
 
     @staticmethod
-    def _first_true_condition_message(conditions: List[Dict[str, Any]], condition_types: List[str]) -> Optional[str]:
+    def _first_true_condition_text(
+        conditions: List[Dict[str, Any]], condition_types: List[str], field: str
+    ) -> Optional[str]:
         for condition_type in condition_types:
             for cond in conditions:
                 if cond.get("type") == condition_type and cond.get("status") == "True":
-                    message = cond.get("message")
-                    if isinstance(message, str) and message.strip():
-                        return message
+                    value = cond.get(field)
+                    if isinstance(value, str) and value.strip():
+                        return value
         return None
+
+    @staticmethod
+    def _image_pull_progress_message(conditions: List[Dict[str, Any]]) -> Optional[str]:
+        """The controller's report that a Pending sandbox cannot pull its image.
+
+        It rides on the Progressing condition, whose reason is the kubelet's
+        ErrImagePull or ImagePullBackOff. The sandbox stays Pending: a failed pull
+        can recover, so the state is not terminal.
+        """
+        for cond in conditions:
+            if (
+                cond.get("type") == "Progressing"
+                and cond.get("status") == "True"
+                and cond.get("reason") in IMAGE_PULL_CONDITION_REASONS
+            ):
+                message = cond.get("message")
+                if isinstance(message, str) and message.strip():
+                    return message
+        return None
+
+    @classmethod
+    def _phase_transition_time(
+        cls, phase: str, conditions: List[Dict[str, Any]]
+    ) -> Optional[str]:
+        condition_types = _TRANSITION_CONDITIONS_BY_PHASE.get(phase)
+        if not condition_types:
+            return None
+        return cls._first_true_condition_text(conditions, condition_types, "lastTransitionTime")
 
     @staticmethod
     def _completed_condition(conditions: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -1093,6 +1234,7 @@ class BatchSandboxProvider(WorkloadProvider):
         else:
             raise ValueError(f"Cannot pause sandbox in phase {phase}")
 
+        reject_quarantine_pause_resume(batchsandbox, "template")
         self._reject_unsupported_pause_runtime(batchsandbox, sandbox_id, namespace)
 
         if pause_failed:
@@ -1174,12 +1316,67 @@ class BatchSandboxProvider(WorkloadProvider):
         else:
             raise ValueError(f"Cannot resume sandbox in phase {phase}, expected Paused")
 
-        if resume_failed:
-            self._patch_pause_with_retry_bridge(sandbox_id, namespace, False)
-            logger.info(f"Patched BatchSandbox {sandbox_id} retry bridge spec.pause=nil->false")
-        else:
-            self.patch_workload(sandbox_id, namespace, {"spec": {"pause": False}})
-            logger.info(f"Patched BatchSandbox {sandbox_id} spec.pause=false")
+        reject_quarantine_pause_resume(batchsandbox, "template")
+        rotation_patch: Optional[Dict[str, Any]] = None
+        new_secret_name: Optional[str] = None
+        old_secret_name: Optional[str] = None
+        if workload_has_egress_signing(batchsandbox, "template"):
+            old_secret_name = current_egress_signing_secret_name(batchsandbox, "template")
+            material = generate_sidecar_signing_material(sandbox_id, scope=namespace)
+            metadata = batchsandbox.get("metadata") or {}
+            new_secret_name = build_egress_signing_secret_name(
+                sandbox_id, incarnation=material.incarnation
+            )
+            secret = build_egress_signing_secret(
+                sandbox_id=sandbox_id,
+                private_pem=material.private_pem,
+                owner_uid=metadata["uid"],
+                owner_api_version=f"{self.group}/{self.version}",
+                owner_kind="BatchSandbox",
+                owner_name=metadata["name"],
+                secret_name=new_secret_name,
+            )
+            # Create an immutable per-incarnation Secret so concurrent resumes
+            # never overwrite each other's private key in place.
+            self.k8s_client.create_secret(namespace=namespace, body=secret)
+            rotation_patch = build_egress_signing_rotation_patch(
+                batchsandbox,
+                "template",
+                new_kid=material.kid,
+                new_jwk_json=material.jwk_json,
+                new_secret_name=new_secret_name,
+            )
+        try:
+            if resume_failed:
+                if rotation_patch is not None:
+                    self.patch_workload(sandbox_id, namespace, rotation_patch)
+                self._patch_pause_with_retry_bridge(sandbox_id, namespace, False)
+                logger.info(f"Patched BatchSandbox {sandbox_id} retry bridge spec.pause=nil->false")
+            else:
+                patch_body: Dict[str, Any] = rotation_patch if rotation_patch is not None else {"spec": {}}
+                patch_body.setdefault("spec", {})["pause"] = False
+                self.patch_workload(sandbox_id, namespace, patch_body)
+                logger.info(f"Patched BatchSandbox {sandbox_id} spec.pause=false")
+        except Exception as exc:
+            if new_secret_name is not None:
+                try:
+                    self.k8s_client.delete_secret(namespace=namespace, name=new_secret_name)
+                except Exception as del_exc:
+                    logger.warning(
+                        f"Failed to cleanup unused egress signing Secret {new_secret_name}: {del_exc}"
+                    )
+            if isinstance(exc, ApiException) and exc.status == 409:
+                raise ValueError(
+                    f"Cannot resume sandbox '{sandbox_id}': concurrent update conflict; retry"
+                ) from exc
+            raise
+        if old_secret_name and new_secret_name and old_secret_name != new_secret_name:
+            try:
+                self.k8s_client.delete_secret(namespace=namespace, name=old_secret_name)
+            except Exception as del_exc:
+                logger.warning(
+                    f"Failed to delete retired egress signing Secret {old_secret_name}: {del_exc}"
+                )
 
     def get_expiration(self, workload: Dict[str, Any]) -> Optional[datetime]:
         """Parse expiration timestamp from `spec.expireTime`."""
@@ -1231,7 +1428,19 @@ class BatchSandboxProvider(WorkloadProvider):
             pass
         return None
 
-    def _platform_unschedulable_message_from_selector(self, workload: Dict[str, Any]) -> Optional[str]:
+    def get_unschedulable_status(self, workload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Report a Failed status when the requested platform cannot be scheduled."""
+        message = self._platform_unschedulable_message(workload)
+        if not message:
+            return None
+        return {
+            "state": "Failed",
+            "reason": "POD_PLATFORM_UNSCHEDULABLE",
+            "message": message,
+            "last_transition_at": workload.get("metadata", {}).get("creationTimestamp"),
+        }
+
+    def _platform_unschedulable_message(self, workload: Dict[str, Any]) -> Optional[str]:
         workload_has_platform_constraints, workload_has_non_platform_constraints = _workload_platform_constraint_scope(
             workload,
             "template",
@@ -1239,17 +1448,18 @@ class BatchSandboxProvider(WorkloadProvider):
         )
         if not workload_has_platform_constraints:
             return None
-        status = workload.get("status", {})
-        selector = status.get("selector")
-        namespace = workload.get("metadata", {}).get("namespace")
-        if not selector or not namespace:
+        metadata = workload.get("metadata", {})
+        name = metadata.get("name")
+        namespace = metadata.get("namespace")
+        if not name or not namespace:
             return None
         try:
             pods = self.k8s_client.list_pods(
                 namespace=namespace,
-                label_selector=selector,
+                label_selector=f"{BATCHSANDBOX_NAME_LABEL}={name}",
             )
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"Failed to list pods of BatchSandbox {namespace}/{name}: {exc}")
             return None
 
         for pod in pods:
@@ -1280,10 +1490,18 @@ class BatchSandboxProvider(WorkloadProvider):
 
         # Phase is authoritative when set (Pausing/Paused/Resuming/Failed/Completed)
         phase = status.get("phase", "")
-        failed_message = self._first_true_condition_message(
-            status.get("conditions", []),
-            ["PodFailed", "ResumeFailed", "PauseFailed"],
-        )
+        conditions = status.get("conditions", [])
+        if phase == "Failed":
+            return {
+                "state": "Failed",
+                "reason": self._first_true_condition_text(conditions, ["PodFailed"], "reason") or "FAILED",
+                "message": self._first_true_condition_text(
+                    conditions, ["PodFailed", "ResumeFailed", "PauseFailed"], "message"
+                ) or "Operation failed",
+                "last_transition_at": (
+                    self._phase_transition_time(phase, conditions) or creation_timestamp
+                ),
+            }
         phase_map = {
             "Pending": ("CREATING", "Sandbox is being created"),
             "Succeed": ("RUNNING", "Sandbox is running"),
@@ -1291,7 +1509,6 @@ class BatchSandboxProvider(WorkloadProvider):
             "Pausing": ("PAUSING", "Pausing sandbox"),
             "Paused": ("PAUSED", "Sandbox is paused"),
             "Resuming": ("RESUMING", "Resuming sandbox"),
-            "Failed": ("FAILED", failed_message or "Operation failed"),
             "Completed": ("SANDBOX_COMPLETED", "Sandbox workload completed"),
         }
         # A failed task must not be reported as a healthy sandbox. Neither signal below can
@@ -1301,9 +1518,9 @@ class BatchSandboxProvider(WorkloadProvider):
         # ran is indistinguishable from a healthy one over the API.
         #
         # Lifecycle phases stay authoritative: Pausing/Paused/Resuming are driven by an
-        # explicit user operation, and Failed already reports itself with a better message.
+        # explicit user operation.
         task_failed = int(status.get("taskFailed") or 0)
-        if task_failed > 0 and phase not in ("Pausing", "Paused", "Resuming", "Failed"):
+        if task_failed > 0 and phase not in ("Pausing", "Paused", "Resuming"):
             return {
                 "state": "Failed",
                 "reason": "TASK_FAILED",
@@ -1318,7 +1535,9 @@ class BatchSandboxProvider(WorkloadProvider):
 
         if phase in phase_map and phase != "Pending":
             reason, message = phase_map[phase]
-            last_transition_at = creation_timestamp
+            last_transition_at = (
+                self._phase_transition_time(phase, conditions) or creation_timestamp
+            )
             if phase == "Completed":
                 # Prefer the controller's completion detail (pod, container, exit
                 # code, finishedAt) recorded on the Ready condition, and report the
@@ -1338,11 +1557,11 @@ class BatchSandboxProvider(WorkloadProvider):
                 "last_transition_at": last_transition_at,
             }
 
-        conditions = status.get("conditions", [])
         if self._has_true_condition(conditions, "PoolAllocationPending"):
-            pool_capacity_message = self._first_true_condition_message(
+            pool_capacity_message = self._first_true_condition_text(
                 conditions,
                 ["PoolAllocationPending"],
+                "message",
             ) or "Pool capacity is currently unavailable"
             return {
                 "state": "Pending",
@@ -1353,6 +1572,9 @@ class BatchSandboxProvider(WorkloadProvider):
 
         if phase == "Pending":
             reason, message = phase_map[phase]
+            image_pull_message = self._image_pull_progress_message(conditions)
+            if image_pull_message is not None:
+                reason, message = IMAGE_PULL_FAILING_REASON, image_pull_message
             return {
                 "state": _PUBLIC_STATE_BY_PHASE[phase],
                 "reason": reason,
@@ -1380,19 +1602,13 @@ class BatchSandboxProvider(WorkloadProvider):
             reason = "IP_ASSIGNED"
             message = f"Pod has IP assigned but not ready ({allocated}/{replicas} allocated, {ready} ready)"
         else:
-            unschedulable_message = self._platform_unschedulable_message_from_selector(workload)
-            if unschedulable_message:
-                state = "Failed"
-                reason = "POD_PLATFORM_UNSCHEDULABLE"
-                message = unschedulable_message
-            else:
-                state = "Pending"
-                reason = "POD_SCHEDULED" if allocated > 0 else "BATCHSANDBOX_PENDING"
-                message = (
-                    f"Pod is scheduled but waiting for IP ({allocated}/{replicas} allocated, {ready} ready)"
-                    if allocated > 0
-                    else "BatchSandbox is pending allocation"
-                )
+            state = "Pending"
+            reason = "POD_SCHEDULED" if allocated > 0 else "BATCHSANDBOX_PENDING"
+            message = (
+                f"Pod is scheduled but waiting for IP ({allocated}/{replicas} allocated, {ready} ready)"
+                if allocated > 0
+                else "BatchSandbox is pending allocation"
+            )
 
         return {
             "state": state,

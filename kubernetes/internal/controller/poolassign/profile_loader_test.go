@@ -17,6 +17,7 @@ package assign
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
@@ -197,4 +198,11 @@ func TestProfileStore_WatchConfigMap(t *testing.T) {
 		p := store.GetProfile("updated")
 		return p != nil && p.Name == "updated"
 	}, 2*time.Second, 100*time.Millisecond, "profile should be updated after ConfigMap update")
+
+	err = fakeClient.CoreV1().ConfigMaps(ns).Delete(ctx, profileConfigMapName, metav1.DeleteOptions{})
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		return reflect.DeepEqual(store.GetProfile("updated"), defaultProfile())
+	}, 2*time.Second, 100*time.Millisecond, "profiles should revert to the default after ConfigMap deletion")
 }

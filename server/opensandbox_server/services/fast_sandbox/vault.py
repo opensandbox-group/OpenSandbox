@@ -78,8 +78,7 @@ def vault_relay_error(status_code: int, message: str) -> HTTPException:
 
 
 def _sanitize_auth(auth: Optional[dict]) -> Optional[dict]:
-    """Mirror the egress sanitizeAuth: type (name for apiKey) for static
-    kinds; the typeless exchange form keeps only the credential reference."""
+    """Mirror the sanitized auth fields returned by egress."""
     if not isinstance(auth, dict):
         return None
     auth_type = auth.get("type")
@@ -87,8 +86,11 @@ def _sanitize_auth(auth: Optional[dict]) -> Optional[dict]:
         credential = auth.get("credential")
         if not isinstance(credential, str) or not credential:
             return None
-        return {"credential": credential}
-    metadata: dict[str, Any] = {"type": auth_type}
+        metadata: dict[str, Any] = {"credential": credential}
+        if auth.get("bodyDigest") == "sha256":
+            metadata["bodyDigest"] = "sha256"
+        return metadata
+    metadata = {"type": auth_type}
     if auth_type == "apiKey" and auth.get("name") is not None:
         metadata["name"] = auth.get("name")
     return metadata
@@ -448,7 +450,7 @@ def relay_patch(
 def relay_delete(service, sandbox_id: str) -> None:
     state = _read_writer_state(service, sandbox_id)
     if state is not None:
-        _require_active(state)
+        # A local tombstone cannot confirm cutover; the writer owns that check.
         _writer_mutation(service, sandbox_id, "DELETE", state, {})
     else:
         _relay(service, sandbox_id, method="DELETE")

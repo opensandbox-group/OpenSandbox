@@ -97,7 +97,7 @@ func NewIsolatedRunner(ctrl *Controller, iso isolation.Isolator, cfg isolation.C
 	}
 	go r.gcLoop()
 
-	// Register with telemetry so gauges can read session/upper stats.
+	// Register with telemetry so gauges can read session stats.
 	telemetry.SetIsolationStatsProvider(r.statsSnapshot)
 
 	return r, nil
@@ -110,12 +110,7 @@ func (r *IsolatedRunner) statsSnapshot() telemetry.IsolationStats {
 		sessionCount++
 		return true
 	})
-	usage, err := r.upperMgr.Usage()
-	return telemetry.IsolationStats{
-		ActiveSessions:  sessionCount,
-		UpperUsageBytes: usage,
-		UpperUsageValid: err == nil,
-	}
+	return telemetry.IsolationStats{ActiveSessions: sessionCount}
 }
 
 // startGC begins periodic idle session cleanup.
@@ -191,6 +186,9 @@ func (r *IsolatedRunner) CollectIdle() {
 	}
 	if err := r.collectReleasedUppers(); err != nil {
 		log.Warn("idle GC: retry released upper directories: %v", err)
+	}
+	if r.upperMgr != nil {
+		r.upperMgr.RefreshUsageAsync()
 	}
 }
 
@@ -707,6 +705,15 @@ func (r *IsolatedRunner) RunInIsolatedSession(ctx context.Context, id string, co
 		return fmt.Errorf("session not started")
 	}
 
+	// A run is activity however it ends, so one that is interrupted or
+	// times out does not leave the session to idle GC. This runs before
+	// runMu is released, which idle GC holds while it reads lastRunAt.
+	defer func() {
+		s.mu.Lock()
+		s.lastRunAt = time.Now()
+		s.mu.Unlock()
+	}()
+
 	// A fresh marker separates wrapper completion from ordinary output; it is not an authentication boundary.
 	runMarker := fmt.Sprintf("%s_%s", isolatedRunEndMarkerPrefix, uuid.New().String())
 
@@ -798,10 +805,6 @@ func (r *IsolatedRunner) RunInIsolatedSession(ctx context.Context, id string, co
 	if err != nil {
 		return err
 	}
-
-	s.mu.Lock()
-	s.lastRunAt = time.Now()
-	s.mu.Unlock()
 
 	if exitCode != 0 {
 		return &ExitCodeError{Code: exitCode}
@@ -950,16 +953,6 @@ func (r *IsolatedRunner) DeleteIsolatedSession(id string) error {
 	}
 	log.Info("isolated session: deleted %s", id)
 	return nil
-}
-
-// DiffUpper returns an error (Phase 2).
-func (r *IsolatedRunner) DiffUpper(id string, w io.Writer) error {
-	return fmt.Errorf("diff not implemented yet")
-}
-
-// CommitUpper returns an error (Phase 2).
-func (r *IsolatedRunner) CommitUpper(id string) error {
-	return fmt.Errorf("commit not implemented yet")
 }
 
 // GetMergedView returns a VFS whose individual calls acquire session operation

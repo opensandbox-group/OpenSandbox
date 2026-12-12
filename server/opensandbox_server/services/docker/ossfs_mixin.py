@@ -22,7 +22,9 @@ import posixpath
 import re
 import subprocess
 import tempfile
-from typing import Any, Optional
+from contextlib import contextmanager
+from threading import Lock
+from typing import Any, Iterator, Optional
 from uuid import uuid4
 
 from fastapi import HTTPException, status
@@ -360,6 +362,22 @@ class OSSFSMixin:
                 except OSError:
                     pass
 
+    @contextmanager
+    def _ossfs_path_lock(self, mount_key: str) -> Iterator[None]:
+        """Serialize mounting and unmounting one OSSFS path.
+
+        Other paths are not blocked by a slow mount or unmount; the shared
+        _ossfs_mount_lock only guards the ref counts and this lock table.
+        """
+        with self._ossfs_mount_lock:
+            lock = self._ossfs_path_locks.get(mount_key)
+            if lock is None:
+                lock = Lock()
+                self._ossfs_path_locks[mount_key] = lock
+        # Active and waiting calls retain the lock; idle entries disappear.
+        with lock:
+            yield
+
     def _ensure_ossfs_mounted(self, volume_or_mount_key) -> str:
         """Ensure OSSFS backend path is mounted and return mount key."""
         if isinstance(volume_or_mount_key, str):
@@ -371,11 +389,12 @@ class OSSFSMixin:
             backend_path, _ = self._resolve_ossfs_paths(volume)
             mount_key = backend_path
 
-        with self._ossfs_mount_lock:
-            current = self._ossfs_mount_ref_counts.get(mount_key, 0)
-            if current > 0:
-                self._ossfs_mount_ref_counts[mount_key] = current + 1
-                return mount_key
+        with self._ossfs_path_lock(mount_key):
+            with self._ossfs_mount_lock:
+                current = self._ossfs_mount_ref_counts.get(mount_key, 0)
+                if current > 0:
+                    self._ossfs_mount_ref_counts[mount_key] = current + 1
+                    return mount_key
 
             if not os.path.ismount(backend_path):
                 if volume is None:
@@ -391,30 +410,38 @@ class OSSFSMixin:
                     )
                 self._mount_ossfs_backend_path(volume, backend_path)
 
-            self._ossfs_mount_ref_counts[mount_key] = 1
+            with self._ossfs_mount_lock:
+                self._ossfs_mount_ref_counts[mount_key] = 1
             return mount_key
 
     def _release_ossfs_mount(self, mount_key: str) -> None:
-        """Release one reference and unmount when ref count reaches zero."""
+        """Release one reference and unmount when ref count reaches zero.
+
+        The unmount runs under the path lock, like the mount in
+        _ensure_ossfs_mounted, so a concurrent create of the same path waits
+        for it and mounts again instead of reusing a path that is being
+        unmounted.
+        """
         self._validate_mount_path(mount_key)
 
-        with self._ossfs_mount_lock:
-            current = self._ossfs_mount_ref_counts.get(mount_key, 0)
-            if current <= 0:
-                logger.warning(
-                    f"Skipping OSSFS unmount for untracked mount key '{mount_key}'."
-                )
-                return
-            if current == 1:
+        with self._ossfs_path_lock(mount_key):
+            with self._ossfs_mount_lock:
+                current = self._ossfs_mount_ref_counts.get(mount_key, 0)
+                if current <= 0:
+                    logger.warning(
+                        f"Skipping OSSFS unmount for untracked mount key '{mount_key}'."
+                    )
+                    return
+                if current > 1:
+                    self._ossfs_mount_ref_counts[mount_key] = current - 1
+                    return
                 self._ossfs_mount_ref_counts.pop(mount_key, None)
-                should_unmount = True
-            else:
-                self._ossfs_mount_ref_counts[mount_key] = current - 1
-                should_unmount = False
 
-        if not should_unmount or not os.path.ismount(mount_key):
-            return
+            if os.path.ismount(mount_key):
+                self._unmount_ossfs_path(mount_key)
 
+    @staticmethod
+    def _unmount_ossfs_path(mount_key: str) -> None:
         errors: list[str] = []
         for cmd in (["fusermount", "-u", mount_key], ["umount", mount_key]):
             result = subprocess.run(

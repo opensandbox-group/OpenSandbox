@@ -16,6 +16,8 @@ A template exists in two places, on purpose:
 
 Builds are asynchronous by design: the API returns an accepted state immediately, and the template becomes usable when the build reports readiness.
 
+When the server cannot confirm whether Kubernetes accepted a build, it retains the catalog entry under the original template ID. A later watch event for the matching `SandboxTemplate` can update that entry. See [Track a build after a 503 response](/guides/oci-templates#track-a-build-after-a-503-response).
+
 ## What a build produces
 
 A `SandboxTemplate` describes a conversion, not just a copy: an ordinary OCI image plus the OpenSandbox guest wiring, compiled into an immutable golden image.

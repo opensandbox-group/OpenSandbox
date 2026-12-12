@@ -10,6 +10,8 @@ Each archived run lives under `<tag-or-date>-<short-commit>/` and contains:
 - `summary.md`: Human-readable Markdown summary including latency tables, load profiles, leak audit results, and P99 trace bottleneck attribution.
 - `traces/`: Sampled OTel span trees (`<trace_id>.json`) for offline waterfall inspection via `opensandbox-bench trace <bundle-dir>`.
 
+The [published reports](../README.md#published-reports) link to interactive charts for each release. The docs build generates these charts from each archived `report.json` and publishes them at `https://open-sandbox.ai/benchmarks/<tag-or-date>-<short-commit>/`.
+
 ## Comparing Reports
 
 ```bash

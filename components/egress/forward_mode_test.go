@@ -198,6 +198,24 @@ func TestForwardTelemetryEndpoint(t *testing.T) {
 		require.Equal(t, []netip.Addr{netip.MustParseAddr("10.0.0.5")}, ep.IPs)
 	})
 
+	t.Run("unconfigured skips sandbox.host.local fallback", func(t *testing.T) {
+		clearOTLPEnv(t)
+		ep, host := forwardTelemetryEndpoint()
+		require.Nil(t, ep)
+		require.Empty(t, host)
+	})
+
+	t.Run("explicit sandbox.host.local endpoint uses infra domain", func(t *testing.T) {
+		clearOTLPEnv(t)
+		t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://sandbox.host.local:4318")
+		ep, host := forwardTelemetryEndpoint()
+		require.NotNil(t, ep)
+		require.Equal(t, "sandbox.host.local", host)
+		require.Equal(t, 4318, ep.Port)
+		require.Equal(t, uint32(constants.TelemetryMarkValue), ep.Mark)
+		require.Empty(t, ep.IPs)
+	})
+
 	t.Run("disabled metrics skips allow", func(t *testing.T) {
 		clearOTLPEnv(t)
 		t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://172.17.0.1:4318")

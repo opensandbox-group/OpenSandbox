@@ -36,26 +36,51 @@ type KubeClients struct {
 	Clientset  kubernetes.Interface
 }
 
-// LoadKubeClients builds a Kubernetes client from kubeconfig (or in-cluster config when empty).
-func LoadKubeClients(kubeconfig string) (*KubeClients, error) {
-	var (
-		cfg *rest.Config
-		err error
-	)
-	if kubeconfig != "" {
-		cfg, err = clientcmd.BuildConfigFromFlags("", kubeconfig)
-	} else if envKC := os.Getenv("KUBECONFIG"); envKC != "" {
-		cfg, err = clientcmd.BuildConfigFromFlags("", envKC)
-	} else {
-		cfg, err = rest.InClusterConfig()
-		if err != nil {
-			home, _ := os.UserHomeDir()
-			defaultKC := filepath.Join(home, ".kube", "config")
-			cfg, err = clientcmd.BuildConfigFromFlags("", defaultKC)
+// LoadRestConfig builds a Kubernetes rest.Config from kubeconfig (with optional
+// context override) or falls back to in-cluster config when no kubeconfig,
+// context, or KUBECONFIG env var is set.
+func LoadRestConfig(kubeconfig, kubeContext string) (*rest.Config, error) {
+	if kubeconfig == "" && kubeContext == "" && os.Getenv("KUBECONFIG") == "" {
+		if cfg, err := rest.InClusterConfig(); err == nil {
+			return cfg, nil
 		}
 	}
+	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
+	if kubeconfig != "" {
+		loadingRules.ExplicitPath = kubeconfig
+	}
+	overrides := &clientcmd.ConfigOverrides{}
+	if kubeContext != "" {
+		overrides.CurrentContext = kubeContext
+	}
+	cfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, overrides).ClientConfig()
 	if err != nil {
 		return nil, fmt.Errorf("load kubeconfig: %w", err)
+	}
+	return cfg, nil
+}
+
+// LoadKubeClients builds a Kubernetes client from kubeconfig (or in-cluster config when empty).
+func LoadKubeClients(kubeconfig string) (*KubeClients, error) {
+	return LoadKubeClientsWithContext(kubeconfig, "")
+}
+
+// LoadKubeClientsWithContext builds a Kubernetes client from kubeconfig with an
+// optional kubeconfig context override.
+func LoadKubeClientsWithContext(kubeconfig, kubeContext string) (*KubeClients, error) {
+	cfg, err := LoadRestConfig(kubeconfig, kubeContext)
+	if err != nil {
+		return nil, err
+	}
+	// CLI commands fan out tens of reads per poll (`env status` lists pods for every workload).
+	// client-go's default 5 QPS then spends seconds per poll in the rate limiter and turns any
+	// deadline into "client rate limiter Wait returned an error"; use the same budget as the
+	// in-cluster collector clients.
+	if cfg.QPS == 0 {
+		cfg.QPS = 50
+	}
+	if cfg.Burst == 0 {
+		cfg.Burst = 100
 	}
 	cs, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
@@ -64,8 +89,8 @@ func LoadKubeClients(kubeconfig string) (*KubeClients, error) {
 	return &KubeClients{RestConfig: cfg, Clientset: cs}, nil
 }
 
-// CrossCompileLinuxBinary builds a static Linux opensandbox-bench binary (CGO_ENABLED=0)
-// for isomorphic injection into the in-cluster Bench Runner Pod (OSEP-0033 §1).
+// CrossCompileLinuxBinary builds a stripped static Linux opensandbox-bench binary (CGO_ENABLED=0)
+// for isomorphic injection into the in-cluster Bench Runner Pod (OSEP-0034 §1).
 func CrossCompileLinuxBinary(ctx context.Context, moduleDir, goArch, outputPath string) error {
 	if goArch == "" {
 		goArch = "amd64"
@@ -73,7 +98,7 @@ func CrossCompileLinuxBinary(ctx context.Context, moduleDir, goArch, outputPath 
 	if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
 		return fmt.Errorf("create output dir: %w", err)
 	}
-	cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-o", outputPath, "./cmd/opensandbox-bench")
+	cmd := exec.CommandContext(ctx, "go", crossCompileArgs(outputPath)...)
 	cmd.Dir = moduleDir
 	cmd.Env = append(os.Environ(),
 		"CGO_ENABLED=0",
@@ -87,10 +112,15 @@ func CrossCompileLinuxBinary(ctx context.Context, moduleDir, goArch, outputPath 
 	return nil
 }
 
+func crossCompileArgs(outputPath string) []string {
+	return []string{"build", "-trimpath", "-ldflags", "-s -w", "-o", outputPath, "./cmd/opensandbox-bench"}
+}
+
 // RemoteRunner abstracts the in-cluster Bench Bastion/Runner Pod lifecycle so all
 // workload traffic and white-box scraping execute inside the cluster network.
 type RemoteRunner interface {
 	EnsureRunnerPod(ctx context.Context, prof *profile.BenchmarkProfile) (podName string, err error)
+	EnsureNamedRunnerPod(ctx context.Context, prof *profile.BenchmarkProfile, podName string) (string, error)
 	DeleteRunnerPod(ctx context.Context, namespace, podName string) error
 	DetectClusterArch(ctx context.Context, namespace, podName string) (string, error)
 	InjectBinary(ctx context.Context, namespace, podName, localBinaryPath, remotePath string) error

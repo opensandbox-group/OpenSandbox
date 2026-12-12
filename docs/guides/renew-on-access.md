@@ -57,7 +57,7 @@ dsn = "redis://127.0.0.1:6379/0"
 | `--renew-intent-redis-dsn` | `redis://127.0.0.1:6379/0` | Redis for the intent queue |
 | `--renew-intent-queue-key` | `opensandbox:renew:intent` | Redis list key |
 | `--renew-intent-queue-max-len` | `0` (uncapped) | Queue length cap |
-| `--renew-intent-min-interval` | `60s` | Per-sandbox client-side publish throttle |
+| `--renew-intent-min-interval` | `60` | Per-sandbox client-side publish throttle, in whole seconds (an integer, not a duration such as `60s`) |
 
 Publishing is async and best-effort: it never adds latency to proxied requests, and dropped intents only mean a missed renewal.
 

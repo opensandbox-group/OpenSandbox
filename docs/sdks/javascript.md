@@ -556,12 +556,16 @@ const config2 = new ConnectionConfig({
 });
 ```
 
+When `debug` is enabled, the SDK logs each outgoing request with the values of
+`OPEN-SANDBOX-API-KEY` and `X-EXECD-ACCESS-TOKEN` redacted.
+
 #### Redirects and protected headers
 
 The SDK strips OpenSandbox credentials before following a cross-origin redirect.
 Same-origin redirects preserve request headers, while cross-origin redirects remove
 every header whose name starts with `OPEN-SANDBOX-` or `OPENSANDBOX-`
-(case-insensitive), such as `OPEN-SANDBOX-API-KEY` and `OPENSANDBOX-EGRESS-AUTH`. In
+(case-insensitive), such as `OPEN-SANDBOX-API-KEY` and `OPENSANDBOX-EGRESS-AUTH`,
+as well as the endpoint-issued execd access token `X-EXECD-ACCESS-TOKEN`. In
 addition, the standard credential headers `Authorization`, `Cookie`, and
 `Proxy-Authorization` are removed, matching native `fetch`. An origin is the
 combination of scheme, host, and port, so changing any of those values is
@@ -597,10 +601,10 @@ execution requests.
 
 | Parameter                    | Description                                      | Default                      |
 | ---------------------------- | ------------------------------------------------ | ---------------------------- |
-| `image`                      | Docker image to use                              | One of image or snapshot ID |
+| `image`                      | Docker image to use                              | Optional for snapshot restore or pool-only allocation |
 | `timeoutSeconds`             | Automatic termination timeout (server-side TTL)  | 10 minutes                   |
-| `entrypoint`                 | Container entrypoint command                     | `["tail","-f","/dev/null"]`  |
-| `resource`                   | CPU and memory limits (string map)               | `{"cpu":"1","memory":"2Gi"}` |
+| `entrypoint`                 | Container entrypoint command                     | `["tail","-f","/dev/null"]`, provider-defined for pool-only allocation |
+| `resource`                   | CPU and memory limits (string map)               | `{"cpu":"1","memory":"2Gi"}`, provider-defined for pool-only allocation |
 | `env`                        | Environment variables                            | `{}`                         |
 | `metadata`                   | Custom metadata tags                             | `{}`                         |
 | `networkPolicy`              | Optional outbound network policy (egress)        | -                            |
@@ -616,6 +620,17 @@ execution requests.
 | `platform` | OS/architecture constraint | - |
 | `volumes` | Host, PVC, or OSSFS mounts | - |
 | `secureAccess` | Require endpoint access credentials | `false` |
+
+With a provider that supports pool-only allocation, pass the pool name to `Sandbox.create()`.
+
+```ts
+const sandbox = await Sandbox.create({
+  connectionConfig: config,
+  extensions: { poolRef: "python-pool" },
+});
+```
+
+BatchSandbox also accepts `"*"` for controller selection. On Fast Sandbox, `poolRef` selects the resource pool and image-based creates still require an image.
 
 ::: warning
 Metadata keys under `opensandbox.io/` are reserved for system-managed labels and will be rejected by the server.
@@ -653,7 +668,7 @@ await sandbox.patchEgressRules([
 
 ### 4. Credential Vault
 
-Credential Vault requires a sandbox-side egress service and is unavailable for template-backed sandboxes. It injects outbound credentials from the egress sidecar while keeping real secrets out of sandbox environment variables, commands, files, and logs. Create the sandbox with `credentialProxy` enabled, then write credentials and bindings through `sandbox.credentialVault`.
+Credential Vault injects outbound credentials at the egress layer while keeping real secrets out of sandbox environment variables, commands, files, and logs. Sidecar-backed sandboxes write directly to the egress sidecar; template-backed sandboxes route `sandbox.credentialVault` calls through the lifecycle `/sandboxes/{sandboxId}/credential-vault` API. Create the sandbox with `credentialProxy` enabled, then write credentials and bindings through `sandbox.credentialVault`.
 
 ```ts
 const sandbox = await Sandbox.create({

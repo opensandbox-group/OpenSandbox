@@ -49,8 +49,8 @@ data class ReadBytesResponse<T>(
  *
  * @property path Absolute path of the file or directory
  * @property mode Unix file mode/permissions as integer (e.g., 644 for rw-r--r--)
- * @property owner Owner username of the file or directory
- * @property group Group name of the file or directory
+ * @property owner Owner name or decimal UID string if unmapped on ordinary Unix routes
+ * @property group Group name or decimal GID string if unmapped on ordinary Unix routes
  * @property size Size of the file in bytes (0 for directories)
  * @property modifiedAt Timestamp when the entry was last modified
  * @property createdAt Timestamp when the entry was created
@@ -71,12 +71,13 @@ class EntryInfo(
  *
  * Creates or overwrites a file with the specified content, permissions, and ownership.
  * Supports both text and binary data through flexible data parameter.
+ * Isolated-session writes use session ownership.
  *
  * @property path Destination file path where content will be written
  * @property data Content to write - can be String or ByteArray
  * @property mode Unix file permissions as integer (default: 755)
- * @property owner Owner username to set (null to use default in sandbox)
- * @property group Group name to set (null to use default in sandbox)
+ * @property owner Owner name or decimal UID string on ordinary Unix routes (null to omit)
+ * @property group Group name or decimal GID string on ordinary Unix routes (null to omit)
  * @property encoding Character encoding for String data (default: UTF-8)
  */
 class WriteEntry private constructor(
@@ -196,10 +197,11 @@ class MoveEntry private constructor(
  *
  * Updates the permissions and/or ownership of an existing file or directory
  * without modifying its content. Only specified properties will be changed.
+ * Isolated-session permission updates ignore ownership fields.
  *
  * @property path Target path of the file or directory to modify
- * @property owner New owner username (null to keep current owner)
- * @property group New group name (null to keep current group)
+ * @property owner Owner name or decimal UID string on ordinary Unix routes (null to keep current owner)
+ * @property group Group name or decimal GID string on ordinary Unix routes (null to keep current group)
  * @property mode New Unix file permissions as integer (default: 755)
  */
 class SetPermissionEntry private constructor(

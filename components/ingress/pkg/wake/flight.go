@@ -21,9 +21,14 @@ import (
 	"sync"
 	"time"
 
+	slogger "github.com/alibaba/opensandbox/internal/logger"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	oteltrace "go.opentelemetry.io/otel/trace"
+
 	"github.com/alibaba/opensandbox/ingress/pkg/sandbox"
 	"github.com/alibaba/opensandbox/ingress/pkg/telemetry"
-	slogger "github.com/alibaba/opensandbox/internal/logger"
 )
 
 type flightKey struct {
@@ -94,20 +99,41 @@ func (f *flight) finish(err error) {
 // context: never canceled by budget, disconnect, or slot release, so the
 // permit it holds bounds actual restores. MaxFlightLifetime caps the whole
 // phase so a stuck restore frees its permit instead of holding it forever.
-func (f *flight) run(checkpointID string) {
+func (f *flight) run(parentCtx context.Context, checkpointID string) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, span := otel.Tracer(telemetry.TracerName).Start(
+		parentCtx,
+		"ingress.wake.flight",
+		oteltrace.WithSpanKind(oteltrace.SpanKindInternal),
+		oteltrace.WithAttributes(
+			attribute.String("fast_sandbox.namespace", f.target.Namespace),
+			attribute.String("fast_sandbox.sandbox_name", f.target.SandboxID),
+			attribute.Int64("wake.epoch", int64(f.epoch)),
+		),
+	)
 	defer func() {
+		outcome := flightOutcome(f.err)
+		span.SetAttributes(attribute.String("wake.outcome", outcome))
+		if f.err != nil {
+			span.RecordError(f.err)
+			span.SetStatus(otelcodes.Error, f.err.Error())
+		}
+		span.End()
+		telemetry.RecordWakeDuration(outcome, time.Since(f.started))
 		Logger.With(
 			slogger.Field{Key: "namespace", Value: f.target.Namespace},
 			slogger.Field{Key: "sandbox_id", Value: f.target.SandboxID},
 			slogger.Field{Key: "epoch", Value: f.epoch},
-			slogger.Field{Key: "outcome", Value: flightOutcome(f.err)},
+			slogger.Field{Key: "outcome", Value: outcome},
 			slogger.Field{Key: "waited_seconds", Value: time.Since(f.started).Seconds()},
 		).Infof("wake flight finished")
 		f.waker.releasePermit()
 		telemetry.RecordRestoreDelta(-1)
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), f.waker.cfg.MaxFlightLifetime)
+	ctx, cancel := context.WithTimeout(ctx, f.waker.cfg.MaxFlightLifetime)
 	defer cancel()
 	w := f.waker
 	backoff := newBackoff(w.cfg)
@@ -122,9 +148,9 @@ func flightOutcome(err error) string {
 	switch {
 	case err == nil:
 		return "ready"
-	case errors.Is(err, ErrBudgetExhausted):
-		return "budget_exhausted"
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, ErrBudgetExhausted), errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
 		return "canceled"
 	case errors.Is(err, sandbox.ErrSandboxNotFound):
 		return "not_found"

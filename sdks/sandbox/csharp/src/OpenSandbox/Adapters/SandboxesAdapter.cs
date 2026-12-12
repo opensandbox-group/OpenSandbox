@@ -54,12 +54,49 @@ internal sealed class SandboxesAdapter : ISandboxes
         return string.Join("&", metadata.Select(kv => $"{Uri.EscapeDataString(kv.Key)}={Uri.EscapeDataString(kv.Value)}"));
     }
 
+    /// <summary>
+    /// Appends the 1-based list pagination parameters, leaving out unset values so
+    /// the server defaults apply. Non-positive values are rejected before any request
+    /// is sent; the server still enforces its own page size limit.
+    /// </summary>
+    private static void AddPagination(List<string> queryParts, int? page, int? pageSize)
+    {
+        AddPositiveQueryParam(queryParts, "page", page);
+        AddPositiveQueryParam(queryParts, "pageSize", pageSize);
+    }
+
+    private static void AddPositiveQueryParam(List<string> queryParts, string name, int? value)
+    {
+        if (value is null)
+        {
+            return;
+        }
+
+        if (value <= 0)
+        {
+            throw new InvalidArgumentException($"{name} must be a positive integer, got {value}");
+        }
+
+        queryParts.Add($"{name}={value}");
+    }
+
+    private static bool IsPoolOnlyWithoutEntrypoint(CreateSandboxRequest request)
+    {
+        return request.Image == null
+            && string.IsNullOrWhiteSpace(request.SnapshotId)
+            && string.IsNullOrWhiteSpace(request.TemplateId)
+            && request.Entrypoint == null
+            && request.Extensions != null
+            && request.Extensions.TryGetValue("poolRef", out var poolRef)
+            && !string.IsNullOrWhiteSpace(poolRef?.ToString());
+    }
+
     public async Task<CreateSandboxResponse> CreateSandboxAsync(
         CreateSandboxRequest request,
         CancellationToken cancellationToken = default)
     {
         var response = await _client.PostAsync<JsonElement>("/sandboxes", request, cancellationToken).ConfigureAwait(false);
-        return ParseCreateSandboxResponse(response);
+        return ParseCreateSandboxResponse(response, allowMissingEntrypoint: IsPoolOnlyWithoutEntrypoint(request));
     }
 
     public async Task<SandboxInfo> GetSandboxAsync(
@@ -87,15 +124,7 @@ internal sealed class SandboxesAdapter : ISandboxes
             queryParts.Add($"metadata={Uri.EscapeDataString(EncodeMetadataFilter(@params.Metadata))}");
         }
 
-        if (@params?.Page.HasValue == true)
-        {
-            queryParts.Add($"page={@params.Page.Value}");
-        }
-
-        if (@params?.PageSize.HasValue == true)
-        {
-            queryParts.Add($"pageSize={@params.PageSize.Value}");
-        }
+        AddPagination(queryParts, @params?.Page, @params?.PageSize);
 
         var path = queryParts.Count > 0
             ? $"/sandboxes?{string.Join("&", queryParts)}"
@@ -198,15 +227,7 @@ internal sealed class SandboxesAdapter : ISandboxes
             queryParts.AddRange(@params.States.Select(state => $"state={Uri.EscapeDataString(state)}"));
         }
 
-        if (@params?.Page.HasValue == true)
-        {
-            queryParts.Add($"page={@params.Page.Value}");
-        }
-
-        if (@params?.PageSize.HasValue == true)
-        {
-            queryParts.Add($"pageSize={@params.PageSize.Value}");
-        }
+        AddPagination(queryParts, @params?.Page, @params?.PageSize);
 
         var path = queryParts.Count > 0
             ? $"/snapshots?{string.Join("&", queryParts)}"
@@ -250,15 +271,7 @@ internal sealed class SandboxesAdapter : ISandboxes
             queryParts.Add($"metadata={Uri.EscapeDataString(EncodeMetadataFilter(@params.Metadata))}");
         }
 
-        if (@params?.Page.HasValue == true)
-        {
-            queryParts.Add($"page={@params.Page.Value}");
-        }
-
-        if (@params?.PageSize.HasValue == true)
-        {
-            queryParts.Add($"pageSize={@params.PageSize.Value}");
-        }
+        AddPagination(queryParts, @params?.Page, @params?.PageSize);
 
         var path = queryParts.Count > 0
             ? $"/templates?{string.Join("&", queryParts)}"
@@ -432,9 +445,13 @@ internal sealed class SandboxesAdapter : ISandboxes
         };
     }
 
-    private static CreateSandboxResponse ParseCreateSandboxResponse(JsonElement element)
+    private static CreateSandboxResponse ParseCreateSandboxResponse(JsonElement element, bool allowMissingEntrypoint = false)
     {
         var status = element.GetProperty("status");
+        IReadOnlyList<string> entrypoint = allowMissingEntrypoint
+            && (!element.TryGetProperty("entrypoint", out var entrypointElement) || entrypointElement.ValueKind == JsonValueKind.Null)
+            ? (IReadOnlyList<string>)Array.Empty<string>()
+            : element.GetProperty("entrypoint").EnumerateArray().Select(e => e.GetString() ?? string.Empty).ToList();
 
         return new CreateSandboxResponse
         {
@@ -454,7 +471,7 @@ internal sealed class SandboxesAdapter : ISandboxes
             ExpiresAt = element.TryGetProperty("expiresAt", out var expiresAtElement)
                 ? ParseOptionalIsoDate("expiresAt", expiresAtElement)
                 : null,
-            Entrypoint = element.GetProperty("entrypoint").EnumerateArray().Select(e => e.GetString() ?? string.Empty).ToList()
+            Entrypoint = entrypoint
         };
     }
 

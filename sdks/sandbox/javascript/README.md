@@ -283,8 +283,8 @@ const rootfsSnapshot = await manager.createSnapshot(sandboxId, {
 // List all snapshots
 const page = await manager.listSnapshots();
 
-// Restore: create a new sandbox FROM a snapshot (exactly one of
-// image / snapshotId must be provided)
+// Restore: create a new sandbox FROM a snapshot (mutually exclusive with
+// image and extensions.poolRef)
 const restored = await Sandbox.create({
   connectionConfig: config,
   snapshotId: snapshot.id,
@@ -449,10 +449,10 @@ const config2 = new ConnectionConfig({
 
 | Parameter                    | Description                                      | Default                      |
 | ---------------------------- | ------------------------------------------------ | ---------------------------- |
-| `image`                      | Docker image to use                              | Required                     |
+| `image`                      | Docker image to use                              | Optional for snapshot restore or pool-only allocation |
 | `timeoutSeconds`             | Automatic termination timeout (server-side TTL)  | 10 minutes                   |
-| `entrypoint`                 | Container entrypoint command                     | `["tail","-f","/dev/null"]`  |
-| `resource`                   | CPU and memory limits (string map)               | `{"cpu":"1","memory":"2Gi"}` |
+| `entrypoint`                 | Container entrypoint command                     | `["tail","-f","/dev/null"]`, provider-defined for pool-only allocation |
+| `resource`                   | CPU and memory limits (string map)               | `{"cpu":"1","memory":"2Gi"}`, provider-defined for pool-only allocation |
 | `env`                        | Environment variables                            | `{}`                         |
 | `metadata`                   | Custom metadata tags                             | `{}`                         |
 | `networkPolicy`              | Optional outbound network policy (egress)        | -                            |
@@ -574,4 +574,4 @@ Both `Sandbox` and `SandboxManager` own a scoped HTTP agent when running on Node
 - The SDK can run in browsers, but **streaming file uploads are Node-only**.
 - If you pass `ReadableStream` or `AsyncIterable` for `writeFiles`, the browser will fall back to **buffering in memory** before upload.
 - Reason: browsers do not support streaming `multipart/form-data` bodies with custom boundaries (required by the execd upload API).
-- Redirects: same-origin redirects keep request headers, while cross-origin redirects drop `OPEN-SANDBOX-*` / `OPENSANDBOX-*` headers (plus `Authorization`, `Cookie`, and `Proxy-Authorization`) so credentials are never replayed. File uploads never follow redirects. Browsers cannot inspect a manual redirect target, so a request carrying protected headers fails closed when a redirect is received; Node.js is unaffected. See [Redirects and protected headers](../../../docs/sdks/javascript.md#redirects-and-protected-headers).
+- Redirects: same-origin redirects keep request headers, while cross-origin redirects drop `OPEN-SANDBOX-*` / `OPENSANDBOX-*` headers and the endpoint-issued `X-EXECD-ACCESS-TOKEN` (plus `Authorization`, `Cookie`, and `Proxy-Authorization`) so credentials are never replayed. File uploads never follow redirects. Browsers cannot inspect a manual redirect target, so a request carrying protected headers fails closed when a redirect is received; Node.js is unaffected. See [Redirects and protected headers](../../../docs/sdks/javascript.md#redirects-and-protected-headers).

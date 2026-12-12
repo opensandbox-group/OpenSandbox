@@ -31,10 +31,12 @@ import (
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
+	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/nftables"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/egress/pkg/revision"
+	"github.com/alibaba/opensandbox/internal/logger"
 	"github.com/stretchr/testify/require"
 )
 
@@ -335,6 +337,29 @@ func TestHandlePolicy_NftFailureReturns500(t *testing.T) {
 	require.Nil(t, proxy.updated, "expected proxy policy not updated on nft failure")
 }
 
+// Observe the file while the first error log is being written. A stalled
+// destination can leave the handler at exactly this point indefinitely.
+type policyErrorSink struct {
+	logger.Logger
+	onError func()
+}
+
+func (s *policyErrorSink) With(...logger.Field) logger.Logger { return s }
+func (s *policyErrorSink) Errorf(string, ...any)              { s.onError() }
+
+func onPolicyError(t *testing.T, observe func()) {
+	previous := log.Logger
+	seen := false
+	log.Logger = &policyErrorSink{Logger: previous, onError: func() {
+		seen = true
+		observe()
+	}}
+	t.Cleanup(func() {
+		log.Logger = previous
+		require.True(t, seen, "expected an apply failure diagnostic")
+	})
+}
+
 func TestHandlePolicy_NftFailureRestoresPolicyFile(t *testing.T) {
 	policyFile := filepath.Join(t.TempDir(), "policy.json")
 	previous := []byte(`{"defaultAction":"deny","egress":[{"action":"allow","target":"2.2.2.2"}]}`)
@@ -347,15 +372,19 @@ func TestHandlePolicy_NftFailureRestoresPolicyFile(t *testing.T) {
 	}
 
 	body := `{"defaultAction":"allow"}`
+	checkRestored := func() {
+		got, err := os.ReadFile(policyFile)
+		require.NoError(t, err)
+		require.Equal(t, previous, got, "rejected policy must not stay on disk")
+	}
+	onPolicyError(t, checkRestored)
 	req := httptest.NewRequest(http.MethodPost, "/policy", strings.NewReader(body))
 	w := httptest.NewRecorder()
 
 	srv.handlePolicy(w, req)
 
 	require.Equal(t, http.StatusInternalServerError, w.Result().StatusCode)
-	got, err := os.ReadFile(policyFile)
-	require.NoError(t, err)
-	require.Equal(t, string(previous), string(got), "rejected policy must not stay on disk")
+	checkRestored()
 }
 
 func TestHandlePolicy_NftFailureRemovesNewPolicyFile(t *testing.T) {
@@ -368,14 +397,18 @@ func TestHandlePolicy_NftFailureRemovesNewPolicyFile(t *testing.T) {
 	}
 
 	body := `{"defaultAction":"allow"}`
+	checkAbsent := func() {
+		_, err := os.Stat(policyFile)
+		require.ErrorIs(t, err, os.ErrNotExist, "rejected policy must not stay on disk")
+	}
+	onPolicyError(t, checkAbsent)
 	req := httptest.NewRequest(http.MethodPost, "/policy", strings.NewReader(body))
 	w := httptest.NewRecorder()
 
 	srv.handlePolicy(w, req)
 
 	require.Equal(t, http.StatusInternalServerError, w.Result().StatusCode)
-	_, err := os.Stat(policyFile)
-	require.True(t, os.IsNotExist(err), "rejected policy must not stay on disk")
+	checkAbsent()
 }
 
 func TestHandlePolicy_SuccessPersistsPolicyFile(t *testing.T) {
@@ -1149,4 +1182,40 @@ func TestHandleDelete_PortOnlyRulesViaEmptyTarget(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, w.Result().StatusCode)
 	require.Len(t, proxy.updated.Egress, 0, "port-only rules go with the empty entry, domain rule with its target")
+}
+
+func TestHandlePolicy_RejectsBodyOverLimit(t *testing.T) {
+	validPrefix := `{"defaultAction":"allow"}`
+	tests := map[string]string{
+		// A real policy that does not fit used to fail as truncated JSON.
+		"oversized policy": `{"defaultAction":"deny","egress":[` +
+			strings.Repeat(`{"action":"allow","target":"example.com"},`, maxPolicyBodyBytes/40) +
+			`{"action":"allow","target":"example.org"}]}`,
+		// Bytes past the limit used to be ignored, so this invalid body was applied.
+		"trailing data past limit": validPrefix +
+			strings.Repeat(" ", maxPolicyBodyBytes-len(validPrefix)) + "not json",
+	}
+	for name, body := range tests {
+		t.Run(name, func(t *testing.T) {
+			proxy := &stubProxy{updated: policy.DefaultDenyPolicy()}
+			srv := &policyServer{proxy: proxy, enforcementMode: "dns"}
+
+			req := httptest.NewRequest(http.MethodPost, "/policy", strings.NewReader(body))
+			w := httptest.NewRecorder()
+			srv.handlePolicy(w, req)
+
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			require.Contains(t, w.Body.String(), "exceeds")
+			require.Equal(t, policy.ActionDeny, proxy.updated.DefaultAction, "policy must be unchanged")
+		})
+	}
+}
+
+func TestReadBodyWithLimit(t *testing.T) {
+	data, err := readBodyWithLimit(strings.NewReader("12345"), 5)
+	require.NoError(t, err)
+	require.Equal(t, "12345", string(data))
+
+	_, err = readBodyWithLimit(strings.NewReader("123456"), 5)
+	require.EqualError(t, err, "body exceeds 5 bytes")
 }

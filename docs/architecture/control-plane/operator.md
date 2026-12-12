@@ -32,6 +32,7 @@ Two contracts connect the reconcilers without coupling them:
 |---|---|
 | `replicas` | Number of sandboxes (default 1) |
 | `template` | The pod template every replica starts from |
+| `podNamePrefix` | Optional prefix applied when creating a dedicated Pod. The controller appends a suffix derived from the BatchSandbox UID and the replica index. Existing Pods retain their names when the prefix changes. |
 | `poolRef` | Allocate from a named `Pool` instead of scheduling fresh pods; mutually exclusive with `template` |
 | `shardPatches` | Per-replica patches applied on top of `template` — one replica can differ in image, env, or resources |
 | `taskTemplate` | Optional process each replica runs after allocation, executed by an in-pod task executor |
@@ -43,6 +44,8 @@ Two contracts connect the reconcilers without coupling them:
 If `poolRef` is empty, the controller can still auto-select a pool using configurable profiles: predicate plugins (capacity, image, resource, node selector) filter candidates, then a scoring plugin (least-allocated by default) picks one (`internal/controller/poolassign/`).
 
 Status separates sandbox health from task progress: `replicas` / `allocated` / `ready` and `phase` / `conditions` describe the runtime; `taskRunning` / `taskSucceed` / `taskFailed` / `taskPending` / `taskUnknown` counters plus `taskLastErrorMessage` describe tasks.
+
+When a `BatchSandbox` fails, the lifecycle API reports the active `PodFailed` condition's reason, such as `ContainerFailed`, `InitContainerFailed`, `PodFailed`, or `PodDisrupted`. `PodDisrupted` means Kubernetes reported `DisruptionTarget=True` on the failed Pod. `Evicted` alone does not imply disruption: a Pod that exceeds its own storage limit can also report `Evicted`. The message includes available container exit details, the sample Pod's reason, and the active disruption condition's reason. Clients should use `status.state == "Failed"` to detect failures in general; `FAILED` remains the fallback when there is no active `PodFailed` reason.
 
 ## Pool
 
@@ -118,7 +121,7 @@ The phase reports sandbox runtime health; the conditions explain it. Both are Ku
 | `Pending` | No running, ready sandbox pod observed yet |
 | `Succeed` | At least one sandbox pod is running and ready — the steady state, **not** task completion |
 | `Pausing` / `Paused` / `Resuming` | Pause/resume transitions |
-| `Failed` | Terminal runtime failure — inspect conditions and pod events |
+| `Failed` | Runtime failure — inspect conditions and pod events. A steady-state failure recovers to `Succeed` only when every failed Pod UID recorded in `status.failedPodUIDs` returns to `Running` and `Ready` with its main container `Running`; replacement Pods (even with the same name), resume failures, and failures without recorded UID provenance remain terminal |
 | `Completed` | Terminal: the main container exited 0 under a restart policy that will not bring it back (`Never`, or `OnFailure` which restarts only non-zero exits). The `Ready` condition carries the pod, exit code, and finish time; the pod and CRD are retained until `expireTime`, pause/resume are refused, and task scheduling stops |
 
 Conditions (`Ready`, `Progressing`, `Paused`, `PauseFailed`, `ResumeFailed`, `PodFailed`, `PoolAllocationPending`) carry reasons and messages; count a condition only when it exists with status `True`, and check `status.observedGeneration` against `metadata.generation` before trusting post-update status.

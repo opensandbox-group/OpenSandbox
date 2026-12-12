@@ -80,7 +80,7 @@ class Fake(object):
         sbx = self.st["sbx"][sid] if sid else None
         self.st["n_conn"] += 1
         conn = "c%d" % self.st["n_conn"]
-        base = {"v": 1, "connects": 1, "local_ip": sbx["ip"] if sbx else "172.18.0.2",
+        base = {"v": 1, "connects": 1, "local_ip": self.st.get("guest_ip", sbx["ip"]) if sbx else "172.18.0.2",
                 "local_port": 40000 + self.st["n_conn"], "socket_id": "s-" + conn}
         fault = self.fault(tag)
         # "bypass" models a request that completes under a deny policy: an
@@ -271,6 +271,12 @@ class Fake(object):
             return 0
         if args[0] == "exec":
             pod, argv = args[1], args[args.index("--") + 1:]
+            if argv == ["nft", "-j", "list", "map", "inet", "opensandbox-fast-sandbox", "dispatch_v4"]:
+                pod_uid = next((uid for uid, name in self.st["pods"].items() if name == pod), None)
+                elements = [[sbx["ip"], {"jump": {"target": "subj_s_" + sbx["uid"].replace("-", "_")}}]
+                            for sbx in self.st["sbx"].values() if sbx["pod"] == pod_uid]
+                print(json.dumps({"nftables": [{"map": {"name": "dispatch_v4", "table": "opensandbox-fast-sandbox", "elem": elements}}]}))
+                return 0
             gen = self.st["gen"].setdefault(pod, {"mitm": 0, "egress": 0})
             if argv[0] == "env":
                 target = argv[2].split("=", 1)[1]

@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 import logging
+from typing import Optional
 
 from fastapi import HTTPException
 
@@ -55,9 +57,27 @@ class CompositeSandboxService(SandboxService, ExtensionService):
         self._kubernetes.set_tenant_provider(provider)
         self._fsb.set_tenant_provider(provider)
 
+    def set_jwks_invalidator(self, invalidator: Optional[object]) -> None:
+        self._kubernetes.set_jwks_invalidator(invalidator)
+
+    def get_egress_signing_jwk(
+        self, scope: str, sandbox_id: str, kid: str
+    ) -> Optional[dict]:
+        return self._kubernetes.get_egress_signing_jwk(scope, sandbox_id, kid)
+
     def close(self) -> None:
         self._fsb.close()
         self._kubernetes.close()
+
+    async def aclose(self) -> None:
+        try:
+            fsb_aclose = getattr(self._fsb, "aclose", None)
+            if inspect.iscoroutinefunction(fsb_aclose):
+                await fsb_aclose()
+            else:
+                self._fsb.close()
+        finally:
+            self._kubernetes.close()
 
     async def create_sandbox(self, request: CreateSandboxRequest) -> CreateSandboxResponse:
         # templateId is the unambiguous fsb selector: fsb sandboxes are

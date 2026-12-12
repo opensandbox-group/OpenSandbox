@@ -17,6 +17,7 @@
 package com.alibaba.opensandbox.sandbox
 
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
+import com.alibaba.opensandbox.sandbox.domain.models.execd.EXECD_ACCESS_TOKEN_HEADER
 import com.alibaba.opensandbox.sandbox.domain.models.execd.SECURE_ACCESS_HEADER
 import com.alibaba.opensandbox.sandbox.transport.RetryInterceptor
 import io.opentelemetry.api.GlobalOpenTelemetry
@@ -58,6 +59,7 @@ class HttpClientProvider(
                     .addInterceptor(UserAgentInterceptor(config.userAgent))
                     .addInterceptor(ExtraHeadersInterceptor(config.headers))
                     .addInterceptor(ClientIpInterceptor { ClientIpDetector.clientIp() })
+                    .addNetworkInterceptor(ProtectedHeadersRedirectInterceptor())
             if (config.enableTracing) {
                 // Propagate the active trace context (W3C traceparent) so the
                 // lifecycle server can join the same trace. No-op when there
@@ -185,7 +187,7 @@ class HttpClientProvider(
                     redactHeader("OPEN-SANDBOX-API-KEY")
                     redactHeader("Authorization")
                     redactHeader(SECURE_ACCESS_HEADER)
-                    redactHeader("X-EXECD-ACCESS-TOKEN")
+                    redactHeader(EXECD_ACCESS_TOKEN_HEADER)
                 }
             addInterceptor(loggingInterceptor)
         }

@@ -146,6 +146,53 @@ func TestQoSSchedulerAndOOMOptions(t *testing.T) {
 	}
 }
 
+// buildLauncherWithSchedulerStub compiles the launcher against a libc-style
+// sched_setscheduler stub that fails with ENOSYS. musl ships exactly such a
+// stub, so this emulates the official static binary on a glibc host.
+func buildLauncherWithSchedulerStub(t *testing.T) string {
+	t.Helper()
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		t.Skipf("C compiler unavailable: %v", err)
+	}
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "musl_sched_stub.c")
+	require.NoError(t, os.WriteFile(stub, []byte(`#include <errno.h>
+#include <sched.h>
+int sched_setscheduler(pid_t pid, int policy, const struct sched_param *param)
+{
+	(void)pid;
+	(void)policy;
+	(void)param;
+	errno = ENOSYS;
+	return -1;
+}
+`), 0o644))
+	launcher := filepath.Join(dir, "opensandbox-launcher")
+	out, err := exec.Command(cc, "-O2", "-Wall", "-Wextra", "-Werror",
+		"-o", launcher,
+		filepath.Join("..", "..", "native", "launcher.c"), stub).CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	return launcher
+}
+
+func TestQoSSchedulerWorksWithoutLibcWrapper(t *testing.T) {
+	cfg, probe := setupQoSTest(t)
+	launcherSearchPaths = []string{buildLauncherWithSchedulerStub(t)}
+	cfg.QoS.Scheduler = "idle"
+	require.NoError(t, InitQoS(cfg))
+
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command(probe)
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	mp, err := launchManaged(cmd)
+	require.NoError(t, err)
+	require.NoError(t, mp.Wait())
+	require.NotContains(t, stderr.String(), "qos: scheduler",
+		"launcher must not rely on the libc sched_setscheduler wrapper")
+	require.Equal(t, unix.SCHED_IDLE, readQoSSample(t, stdout.Bytes()).Scheduler)
+}
+
 func TestQoSEntrypointTiersKeepHardening(t *testing.T) {
 	for _, hardened := range []bool{false, true} {
 		for _, tier := range []string{"standard", "high"} {

@@ -33,9 +33,11 @@ jobs:
           go-version: "1.26.11"
           cache-dependency-path: benchmark/tools/go.sum
 
-      - name: Run unit tests
+      # benchmark/ has no unit tests by policy (benchmark/AGENTS.md): it is verified by
+      # real-cluster runs, so static analysis is the only automated check.
+      - name: Run go vet
         working-directory: benchmark/tools
-        run: go test -v ./...
+        run: go vet ./...
 
       - name: Build static Linux binary
         working-directory: benchmark/tools

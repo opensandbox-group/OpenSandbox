@@ -1,0 +1,297 @@
+{
+  "contract": {
+    "alg": "ES512",
+    "crv": "P-521",
+    "header": "OpenSandbox-Egress-Credential",
+    "issuer": "opensandbox",
+    "kty": "EC",
+    "leeway_seconds": 30,
+    "max_pool_name_length": 253,
+    "pool_kid_pattern": "^pool\\.([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*)\\.v([1-9][0-9]*)$",
+    "sidecar_kid_pattern": "^sbx\\.([a-z0-9-]+)\\.([a-z0-9-]+)\\.([a-z0-9]{8,16})$",
+    "signature_bytes": 132,
+    "ttl_max_seconds": 900
+  },
+  "audience_cases": [
+    {
+      "endpoint": "https://resolver.internal",
+      "expected": "credential-resolver@https://resolver.internal"
+    },
+    {
+      "endpoint": "https://resolver.internal:443/",
+      "expected": "credential-resolver@https://resolver.internal"
+    },
+    {
+      "endpoint": "https://resolver.internal:0443/egress/",
+      "expected": "credential-resolver@https://resolver.internal/egress"
+    },
+    {
+      "endpoint": "https://Resolver.Internal:443/egress/",
+      "expected": "credential-resolver@https://resolver.internal/egress"
+    },
+    {
+      "endpoint": "https://resolver.internal:8443/egress",
+      "expected": "credential-resolver@https://resolver.internal:8443/egress"
+    },
+    {
+      "endpoint": "https://resolver.internal:08443/egress",
+      "expected": "credential-resolver@https://resolver.internal:8443/egress"
+    },
+    {
+      "endpoint": "https://resolver.internal/café/v1/",
+      "expected": "credential-resolver@https://resolver.internal/caf%C3%A9/v1"
+    },
+    {
+      "endpoint": "http://127.0.0.1:9000",
+      "expected": "credential-resolver@http://127.0.0.1:9000"
+    },
+    {
+      "endpoint": "http://localhost:80/",
+      "expected": "credential-resolver@http://localhost"
+    },
+    {
+      "endpoint": "http://localhost:0080/",
+      "expected": "credential-resolver@http://localhost"
+    },
+    {
+      "endpoint": "http://[::1]:80/api",
+      "expected": "credential-resolver@http://[::1]/api"
+    }
+  ],
+  "keys": {
+    "pool.pool-a.v2": {
+      "kty": "EC",
+      "crv": "P-521",
+      "x": "ADiIk4AZq-T4T8qk7I9Bo3DO4h3wuINBQsBiFZsP6oHFREVHguZCeQd6R8x1x1DDYLIxcAVCxgknv-eRqARnOJhs",
+      "y": "AVKba-Cu3jPmEcHhw1spiIsCta9SX6cNuSrOoRzwQv1vHKYfDeeUey5fjilXO6feFfl_jfEoWKL5xw83YkGlzyDX",
+      "kid": "pool.pool-a.v2",
+      "alg": "ES512",
+      "use": "sig"
+    },
+    "pool.team.a.v1": {
+      "kty": "EC",
+      "crv": "P-521",
+      "x": "AOyK1rsnwUgfksiHw2913-8GCc2B__qliMvEzxanAyPgwa59Or5SslG9Z58lugCcGG3dKjN1GdpUcI8nMMncp4eb",
+      "y": "AEG5O9QNACdZURz1eZvzU6TsbNFrvdgRIh1ZvDLDjfdBqs_rQeTeKtORTCGCOOGG2i1XV8s4sie-gjbDkb-Rzo7v",
+      "kid": "pool.team.a.v1",
+      "alg": "ES512",
+      "use": "sig"
+    },
+    "sbx.default.550e8400-e29b-41d4-a716-446655440000.a1b2c3d4e5f6": {
+      "kty": "EC",
+      "crv": "P-521",
+      "x": "AB9fMskSOMYYDn2T5oS6n9nhavj7i1v6w9V7U8RuxIsDHPD-ZJWo2R-ERZQaARMEOpf0R8P5H_0v6ZNfXdW17DTz",
+      "y": "Acx6VOfBBXHcSDFSz0wRSnMl_a1EriF5KkQnE_GWnxn54xq9Jp4LR3Eb0EEoQi7ITXegvWsvYAPwgCcnrpTdqmm0",
+      "kid": "sbx.default.550e8400-e29b-41d4-a716-446655440000.a1b2c3d4e5f6",
+      "alg": "ES512",
+      "use": "sig"
+    }
+  },
+  "positive_vectors": [
+    {
+      "name": "sidecar_valid",
+      "credential": "eyJhbGciOiJFUzUxMiIsImtpZCI6InNieC5kZWZhdWx0LjU1MGU4NDAwLWUyOWItNDFkNC1hNzE2LTQ0NjY1NTQ0MDAwMC5hMWIyYzNkNGU1ZjYiLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJjcmVkZW50aWFsLXJlc29sdmVyQGh0dHBzOi8vcmVzb2x2ZXIuaW50ZXJuYWwiLCJleHAiOjE3OTAwMDA5MDAsImlhdCI6MTc5MDAwMDAwMCwiaXNzIjoib3BlbnNhbmRib3giLCJqdGkiOiJrWDlzVDJ2WjhxTG00TnBSNndZYjNBIiwic3ViIjoiNTUwZTg0MDAtZTI5Yi00MWQ0LWE3MTYtNDQ2NjU1NDQwMDAwIn0.AG2wcJIXIIh-ymdGF8l5v3b3B7iwmEjAQjNrK28KthdIlvNo1MPFs34Q8FBKJ6o5RzIhSSQhafIRzIY8D6c59O6zAKnRE2RyWXmcmkEbWqrCG9vV73pMWWbUcxBehyMmotXa_JfF3uYTiD7MUJsvtspFbL9GDPHE3-cy90UeJaxJFWtn",
+      "kid": "sbx.default.550e8400-e29b-41d4-a716-446655440000.a1b2c3d4e5f6",
+      "document_subject": "550e8400-e29b-41d4-a716-446655440000",
+      "expected_issuer": "opensandbox",
+      "expected_aud": "credential-resolver@https://resolver.internal",
+      "now": 1790000060
+    },
+    {
+      "name": "pool_valid",
+      "credential": "eyJhbGciOiJFUzUxMiIsImtpZCI6InBvb2wucG9vbC1hLnYyIiwidHlwIjoiSldUIn0.eyJhdWQiOiJjcmVkZW50aWFsLXJlc29sdmVyQGh0dHBzOi8vcmVzb2x2ZXIuaW50ZXJuYWwiLCJleHAiOjE3OTAwMDA5MDAsImlhdCI6MTc5MDAwMDAwMCwiaXNzIjoib3BlbnNhbmRib3giLCJqdGkiOiJrWDlzVDJ2WjhxTG00TnBSNndZYjNBIiwic3ViIjoiNTUwZTg0MDAtZTI5Yi00MWQ0LWE3MTYtNDQ2NjU1NDQwMDAwIn0.AW2RKRm9vR2FBJsX4AbGHVHYD9_KA_K1v7IZbCTFr_TcP3r2Yir1ceQXSJLFFKjIuFVPl8FJcMv0cqhcvIOfdVrPAAyeMaOxhDBVSP0qpP2zikU-m2AP8is_yfWPxlYs4Du3l2qyBX8H1sU6-FxFb5GPHThn_ra5XDBTxs8sWnIN3-Cb",
+      "kid": "pool.pool-a.v2",
+      "document_subject": "550e8400-e29b-41d4-a716-446655440000",
+      "expected_issuer": "opensandbox",
+      "expected_aud": "credential-resolver@https://resolver.internal",
+      "allowed_pools": [
+        "pool-a"
+      ],
+      "now": 1790000060
+    },
+    {
+      "name": "dotted_pool_valid",
+      "credential": "eyJhbGciOiJFUzUxMiIsImtpZCI6InBvb2wudGVhbS5hLnYxIiwidHlwIjoiSldUIn0.eyJhdWQiOiJjcmVkZW50aWFsLXJlc29sdmVyQGh0dHBzOi8vcmVzb2x2ZXIuaW50ZXJuYWwiLCJleHAiOjE3OTAwMDA5MDAsImlhdCI6MTc5MDAwMDAwMCwiaXNzIjoib3BlbnNhbmRib3giLCJqdGkiOiJrWDlzVDJ2WjhxTG00TnBSNndZYjNBIiwic3ViIjoiNTUwZTg0MDAtZTI5Yi00MWQ0LWE3MTYtNDQ2NjU1NDQwMDAwIn0.Ad0yAZvzSS5V9IebETlKsSZPPapCO2Dw8D9gLMKLFf0lCZWilkF3sf5QnlER4S3YS2MeH0COrEfuD9lLFvgz7jZGAPk1DgwaZ0iyjoj-f6iVNNZ-gRtvi-r5YDivNXAZLi30f8li9b-Xi_1u3eSdB0OGZPQ6yLY1larVdbhInMDr1J85",
+      "kid": "pool.team.a.v1",
+      "document_subject": "550e8400-e29b-41d4-a716-446655440000",
+      "expected_issuer": "opensandbox",
+      "expected_aud": "credential-resolver@https://resolver.internal",
+      "allowed_pools": [
+        "team.a"
+      ],
+      "now": 1790000060
+    },
+    {
+      "name": "leeway_exp_boundary",
+      "credential": "eyJhbGciOiJFUzUxMiIsImtpZCI6InNieC5kZWZhdWx0LjU1MGU4NDAwLWUyOWItNDFkNC1hNzE2LTQ0NjY1NTQ0MDAwMC5hMWIyYzNkNGU1ZjYiLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJjcmVkZW50aWFsLXJlc29sdmVyQGh0dHBzOi8vcmVzb2x2ZXIuaW50ZXJuYWwiLCJleHAiOjE3OTAwMDA5MDAsImlhdCI6MTc5MDAwMDAwMCwiaXNzIjoib3BlbnNhbmRib3giLCJqdGkiOiJrWDlzVDJ2WjhxTG00TnBSNndZYjNBIiwic3ViIjoiNTUwZTg0MDAtZTI5Yi00MWQ0LWE3MTYtNDQ2NjU1NDQwMDAwIn0.AV44nFpSmstW3l5vPSAhZEKiZrILgr2s8wOdIyraon7CfjUj22tNKyp7XhQoGgmj2VZyWRmcWqrMGQqvoDI49I51AU4JB7_A3up49NUhRqBmSBWp7ZLKGA7jOsbZ50hIKonN4ZvM2Fj2htKxp8ZdpX-BUXoV04IKsFu1tUF05Ei1omDW",
+      "kid": "sbx.default.550e8400-e29b-41d4-a716-446655440000.a1b2c3d4e5f6",
+      "document_subject": "550e8400-e29b-41d4-a716-446655440000",
+      "expected_issuer": "opensandbox",
+      "expected_aud": "credential-resolver@https://resolver.internal",
+      "now": 1790000930
+    },
+    {
+      "name": "unknown_payload_claims_ignored",
+      "credential": "eyJhbGciOiJFUzUxMiIsImtpZCI6InNieC5kZWZhdWx0LjU1MGU4NDAwLWUyOWItNDFkNC1hNzE2LTQ0NjY1NTQ0MDAwMC5hMWIyYzNkNGU1ZjYifQ.eyJhdWQiOiJjcmVkZW50aWFsLXJlc29sdmVyQGh0dHBzOi8vcmVzb2x2ZXIuaW50ZXJuYWwiLCJleHAiOjE3OTAwMDA5MDAsImV4dHJhX2Z1dHVyZV9jbGFpbSI6Imlnbm9yZWQiLCJpYXQiOjE3OTAwMDAwMDAsImlzcyI6Im9wZW5zYW5kYm94IiwianRpIjoia1g5c1Qydlo4cUxtNE5wUjZ3WWIzQSIsInN1YiI6IjU1MGU4NDAwLWUyOWItNDFkNC1hNzE2LTQ0NjY1NTQ0MDAwMCJ9.AQoOv00QXT772Er740VmN0ay0MNL0F6QB2ScYmrd2Kk2G969lgYjDMdd8XrCiF9YUdCYEgiQpAZFC_bBgzyjckMYAB3VsAqWMOLkSndfXHx7ONDune5fPVX1w1-UxwRdbE_SnvK1eVFCVI2bpwiakjVZjN7w-QBnaJLxHgX9eDHa0y2e",
+      "kid": "sbx.default.550e8400-e29b-41d4-a716-446655440000.a1b2c3d4e5f6",
+      "document_subject": "550e8400-e29b-41d4-a716-446655440000",
+      "expected_issuer": "opensandbox",
+      "expected_aud": "credential-resolver@https://resolver.internal",
+      "now": 1790000010
+    }
+  ],
+  "negative_vectors": [
+    {
+      "name": "alg_none",
+      "credential": "eyJhbGciOiJub25lIiwia2lkIjoicG9vbC5wb29sLWEudjIiLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJjcmVkZW50aWFsLXJlc29sdmVyQGh0dHBzOi8vcmVzb2x2ZXIuaW50ZXJuYWwiLCJleHAiOjE3OTAwMDA5MDAsImlhdCI6MTc5MDAwMDAwMCwiaXNzIjoib3BlbnNhbmRib3giLCJqdGkiOiJrWDlzVDJ2WjhxTG00TnBSNndZYjNBIiwic3ViIjoiNTUwZTg0MDAtZTI5Yi00MWQ0LWE3MTYtNDQ2NjU1NDQwMDAwIn0.sig",
+      "kid": "pool.pool-a.v2",
+      "document_subject": "550e8400-e29b-41d4-a716-446655440000",
+      "expected_issuer": "opensandbox",
+      "expected_aud": "credential-resolver@https://resolver.internal",
+      "now": 1790000010,
+      "expected_error": "alg_pinned"
+    },
+    {
+      "name": "alg_hs256",
+      "credential": "eyJhbGciOiJIUzI1NiIsImtpZCI6InBvb2wucG9vbC1hLnYyIiwidHlwIjoiSldUIn0.eyJhdWQiOiJjcmVkZW50aWFsLXJlc29sdmVyQGh0dHBzOi8vcmVzb2x2ZXIuaW50ZXJuYWwiLCJleHAiOjE3OTAwMDA5MDAsImlhdCI6MTc5MDAwMDAwMCwiaXNzIjoib3BlbnNhbmRib3giLCJqdGkiOiJrWDlzVDJ2WjhxTG00TnBSNndZYjNBIiwic3ViIjoiNTUwZTg0MDAtZTI5Yi00MWQ0LWE3MTYtNDQ2NjU1NDQwMDAwIn0.iR0TgRT4q5YJXOijE2PnvffK_WJudi-daSxXb1-1J2c",
+      "kid": "pool.pool-a.v2",
+      "document_subject": "550e8400-e29b-41d4-a716-446655440000",
+      "expected_issuer": "opensandbox",
+      "expected_aud": "credential-resolver@https://resolver.internal",
+      "now": 1790000010,
+      "expected_error": "alg_pinned"
+    },
+    {
+      "name": "alg_eddsa",
+      "credential": "eyJhbGciOiJFZERTQSIsImtpZCI6InBvb2wucG9vbC1hLnYyIiwidHlwIjoiSldUIn0.eyJhdWQiOiJjcmVkZW50aWFsLXJlc29sdmVyQGh0dHBzOi8vcmVzb2x2ZXIuaW50ZXJuYWwiLCJleHAiOjE3OTAwMDA5MDAsImlhdCI6MTc5MDAwMDAwMCwiaXNzIjoib3BlbnNhbmRib3giLCJqdGkiOiJrWDlzVDJ2WjhxTG00TnBSNndZYjNBIiwic3ViIjoiNTUwZTg0MDAtZTI5Yi00MWQ0LWE3MTYtNDQ2NjU1NDQwMDAwIn0.sig",
+      "kid": "pool.pool-a.v2",
+      "document_subject": "550e8400-e29b-41d4-a716-446655440000",
+      "expected_issuer": "opensandbox",
+      "expected_aud": "credential-resolver@https://resolver.internal",
+      "now": 1790000010,
+      "expected_error": "alg_pinned"
+    },
+    {
+      "name": "asn1_der_signature_rejected",
+      "credential": "eyJhbGciOiJFUzUxMiIsImtpZCI6InNieC5kZWZhdWx0LjU1MGU4NDAwLWUyOWItNDFkNC1hNzE2LTQ0NjY1NTQ0MDAwMC5hMWIyYzNkNGU1ZjYiLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJjcmVkZW50aWFsLXJlc29sdmVyQGh0dHBzOi8vcmVzb2x2ZXIuaW50ZXJuYWwiLCJleHAiOjE3OTAwMDA5MDAsImlhdCI6MTc5MDAwMDAwMCwiaXNzIjoib3BlbnNhbmRib3giLCJqdGkiOiJrWDlzVDJ2WjhxTG00TnBSNndZYjNBIiwic3ViIjoiNTUwZTg0MDAtZTI5Yi00MWQ0LWE3MTYtNDQ2NjU1NDQwMDAwIn0.MIGHAkIAlKpr-iXMVuj6rd5P7Y8cvuVPRkcCkd6EL7vNBMamO6XhWwevMJiz254OA4crVvKcpu2Ki-G8hzxKyNbz3avfM1ICQSjgh_5BxivHbOPSEWZZnfkHcPebPzoxeBY4nHDmwSmCYQcuZZ5BsBWJJmXExDanzmGr6fyc_ay0yo4_R6SzBbze",
+      "kid": "sbx.default.550e8400-e29b-41d4-a716-446655440000.a1b2c3d4e5f6",
+      "document_subject": "550e8400-e29b-41d4-a716-446655440000",
+      "expected_issuer": "opensandbox",
+      "expected_aud": "credential-resolver@https://resolver.internal",
+      "now": 1790000010,
+      "expected_error": "signature"
+    },
+    {
+      "name": "bad_typ",
+      "credential": "eyJhbGciOiJFUzUxMiIsImtpZCI6InNieC5kZWZhdWx0LjU1MGU4NDAwLWUyOWItNDFkNC1hNzE2LTQ0NjY1NTQ0MDAwMC5hMWIyYzNkNGU1ZjYiLCJ0eXAiOiJhdCtqd3QifQ.eyJhdWQiOiJjcmVkZW50aWFsLXJlc29sdmVyQGh0dHBzOi8vcmVzb2x2ZXIuaW50ZXJuYWwiLCJleHAiOjE3OTAwMDA5MDAsImlhdCI6MTc5MDAwMDAwMCwiaXNzIjoib3BlbnNhbmRib3giLCJqdGkiOiJrWDlzVDJ2WjhxTG00TnBSNndZYjNBIiwic3ViIjoiNTUwZTg0MDAtZTI5Yi00MWQ0LWE3MTYtNDQ2NjU1NDQwMDAwIn0.ADGbkQ7xh1Kykt_5MmtRvPvH19CXd84sS5y6K-QG-1OZCeYYGtT4pMkmcqcHj8zIFt2cXS1Ir8dPvYXUFYqZ_4uHARTsxp3YeUsz6-te--_8dKX2Y2EOAWyqjolqn2xGnCaZ6A-r5h419UopjF_C0F-NXVHq8vd7h-kMVKrM_hmasPYu",
+      "kid": "sbx.default.550e8400-e29b-41d4-a716-446655440000.a1b2c3d4e5f6",
+      "document_subject": "550e8400-e29b-41d4-a716-446655440000",
+      "expected_issuer": "opensandbox",
+      "expected_aud": "credential-resolver@https://resolver.internal",
+      "now": 1790000010,
+      "expected_error": "typ_invalid"
+    },
+    {
+      "name": "unknown_header_jku",
+      "credential": "eyJhbGciOiJFUzUxMiIsImprdSI6Imh0dHBzOi8vZXZpbC5leGFtcGxlL2p3a3MiLCJraWQiOiJzYnguZGVmYXVsdC41NTBlODQwMC1lMjliLTQxZDQtYTcxNi00NDY2NTU0NDAwMDAuYTFiMmMzZDRlNWY2IiwidHlwIjoiSldUIn0.eyJhdWQiOiJjcmVkZW50aWFsLXJlc29sdmVyQGh0dHBzOi8vcmVzb2x2ZXIuaW50ZXJuYWwiLCJleHAiOjE3OTAwMDA5MDAsImlhdCI6MTc5MDAwMDAwMCwiaXNzIjoib3BlbnNhbmRib3giLCJqdGkiOiJrWDlzVDJ2WjhxTG00TnBSNndZYjNBIiwic3ViIjoiNTUwZTg0MDAtZTI5Yi00MWQ0LWE3MTYtNDQ2NjU1NDQwMDAwIn0.AFUP5x3iYN01UW-C3jsQ35JwCk8jNE5MpMZ3zu4seerH2E5HWGfgzzmRXeKeHEmyfjxIamQjFeQ2vQ92JopU-oEGALjSDYiODQolh0M9g7PIPhPYVW-He4PVxEoI2mbz37R03yDz6asTKHWsaPwr8ajBAGqRs6KXwYYO6a2yyUNlLOuH",
+      "kid": "sbx.default.550e8400-e29b-41d4-a716-446655440000.a1b2c3d4e5f6",
+      "document_subject": "550e8400-e29b-41d4-a716-446655440000",
+      "expected_issuer": "opensandbox",
+      "expected_aud": "credential-resolver@https://resolver.internal",
+      "now": 1790000010,
+      "expected_error": "header_parameter"
+    },
+    {
+      "name": "kid_colon_rejected",
+      "credential": "eyJhbGciOiJFUzUxMiIsImtpZCI6InBvb2wtYTp2MiIsInR5cCI6IkpXVCJ9.eyJhdWQiOiJjcmVkZW50aWFsLXJlc29sdmVyQGh0dHBzOi8vcmVzb2x2ZXIuaW50ZXJuYWwiLCJleHAiOjE3OTAwMDA5MDAsImlhdCI6MTc5MDAwMDAwMCwiaXNzIjoib3BlbnNhbmRib3giLCJqdGkiOiJrWDlzVDJ2WjhxTG00TnBSNndZYjNBIiwic3ViIjoiNTUwZTg0MDAtZTI5Yi00MWQ0LWE3MTYtNDQ2NjU1NDQwMDAwIn0.AM9CvZZIwX2ULc3XMep_7ufDQ35fyyjfKFJGkfF6bpRsvDcTvnKaeY_j0PS3intnKebf8kr9sH2EpFbTFJ914oIHAA9hOWBYlgJMYSxOO_1vf3tKZj5mRnD-dJPYa_JLGFCQv35UfopD_gbDVAze5AxftiBfkBKK9ljXSzfgovB8gCNo",
+      "kid": "pool-a:v2",
+      "document_subject": "550e8400-e29b-41d4-a716-446655440000",
+      "expected_issuer": "opensandbox",
+      "expected_aud": "credential-resolver@https://resolver.internal",
+      "now": 1790000010,
+      "expected_error": "kid_grammar"
+    },
+    {
+      "name": "sidecar_impersonates_other_sandbox",
+      "credential": "eyJhbGciOiJFUzUxMiIsImtpZCI6InNieC5kZWZhdWx0LjU1MGU4NDAwLWUyOWItNDFkNC1hNzE2LTQ0NjY1NTQ0MDAwMC5hMWIyYzNkNGU1ZjYiLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJjcmVkZW50aWFsLXJlc29sdmVyQGh0dHBzOi8vcmVzb2x2ZXIuaW50ZXJuYWwiLCJleHAiOjE3OTAwMDA5MDAsImlhdCI6MTc5MDAwMDAwMCwiaXNzIjoib3BlbnNhbmRib3giLCJqdGkiOiJrWDlzVDJ2WjhxTG00TnBSNndZYjNBIiwic3ViIjoib3RoZXItc2FuZGJveC1pZCJ9.AAdcqreEeQVJvAr8nThIhi1Ja7DSrdxQ7U1qEk6b0ImfptE1iKrGLrc4PHG72r8wYHXBvD2RrJPql8IFLNlsLGAiAKYq1jGKor5WlTL7510CFQwIdZPuyIbeJYRCWdPlvhXJjHNk1vOEuWUxS9Y_NzE9ZIJffb4llX2IB0925UjCAK_r",
+      "kid": "sbx.default.550e8400-e29b-41d4-a716-446655440000.a1b2c3d4e5f6",
+      "document_subject": "other-sandbox-id",
+      "expected_issuer": "opensandbox",
+      "expected_aud": "credential-resolver@https://resolver.internal",
+      "now": 1790000010,
+      "expected_error": "kid_scope_mismatch"
+    },
+    {
+      "name": "sub_body_mismatch",
+      "credential": "eyJhbGciOiJFUzUxMiIsImtpZCI6InBvb2wucG9vbC1hLnYyIiwidHlwIjoiSldUIn0.eyJhdWQiOiJjcmVkZW50aWFsLXJlc29sdmVyQGh0dHBzOi8vcmVzb2x2ZXIuaW50ZXJuYWwiLCJleHAiOjE3OTAwMDA5MDAsImlhdCI6MTc5MDAwMDAwMCwiaXNzIjoib3BlbnNhbmRib3giLCJqdGkiOiJrWDlzVDJ2WjhxTG00TnBSNndZYjNBIiwic3ViIjoiNTUwZTg0MDAtZTI5Yi00MWQ0LWE3MTYtNDQ2NjU1NDQwMDAwIn0.Ad6Xi8IKdsQghvtmmnAJxlrZOhscIHCkQFo7uKc42Dt6Jdwr2i0DGkautaT3sHHcWdJYc_hLA_Mb8oMctdcDIUvOABNwbTmRhibBNUJCRgHbKbvZvFkbJCKCOMvNZmXB2Y3lyNDOi1DDnjATmwC5YdUod99DR-eiAIVrq6MTDOYzsXQh",
+      "kid": "pool.pool-a.v2",
+      "document_subject": "different-sandbox",
+      "expected_issuer": "opensandbox",
+      "expected_aud": "credential-resolver@https://resolver.internal",
+      "now": 1790000010,
+      "expected_error": "subject_mismatch"
+    },
+    {
+      "name": "pool_not_allowed",
+      "credential": "eyJhbGciOiJFUzUxMiIsImtpZCI6InBvb2wucG9vbC1hLnYyIiwidHlwIjoiSldUIn0.eyJhdWQiOiJjcmVkZW50aWFsLXJlc29sdmVyQGh0dHBzOi8vcmVzb2x2ZXIuaW50ZXJuYWwiLCJleHAiOjE3OTAwMDA5MDAsImlhdCI6MTc5MDAwMDAwMCwiaXNzIjoib3BlbnNhbmRib3giLCJqdGkiOiJrWDlzVDJ2WjhxTG00TnBSNndZYjNBIiwic3ViIjoiNTUwZTg0MDAtZTI5Yi00MWQ0LWE3MTYtNDQ2NjU1NDQwMDAwIn0.ACwumN2gCt3WsLXPL0qCGGaM2GMCQD9oFraLASa3HO9JZ3z0NS17rzn5kPvhS6QUqs-itJgtNmVR30LrWnwGo65MAe2Cav_ztjiMiSZAmTtH_0o6QJ2eMlR6oMj9n6hyu2RRMQcO6Q79gK_thTC59Ky50G4LzPuz9gs8MI6eFu7DCQaS",
+      "kid": "pool.pool-a.v2",
+      "document_subject": "550e8400-e29b-41d4-a716-446655440000",
+      "expected_issuer": "opensandbox",
+      "expected_aud": "credential-resolver@https://resolver.internal",
+      "allowed_pools": [
+        "pool-b"
+      ],
+      "now": 1790000010,
+      "expected_error": "pool_not_allowed"
+    },
+    {
+      "name": "wrong_aud",
+      "credential": "eyJhbGciOiJFUzUxMiIsImtpZCI6InBvb2wucG9vbC1hLnYyIiwidHlwIjoiSldUIn0.eyJhdWQiOiJjcmVkZW50aWFsLXJlc29sdmVyQGh0dHBzOi8vcmVzb2x2ZXIuaW50ZXJuYWwiLCJleHAiOjE3OTAwMDA5MDAsImlhdCI6MTc5MDAwMDAwMCwiaXNzIjoib3BlbnNhbmRib3giLCJqdGkiOiJrWDlzVDJ2WjhxTG00TnBSNndZYjNBIiwic3ViIjoiNTUwZTg0MDAtZTI5Yi00MWQ0LWE3MTYtNDQ2NjU1NDQwMDAwIn0.ATtr0Hd1-f4qHApyL9pchLNbKqxFwJBSgzezt0JRsxrOjhglzSvZen57fTX2LaYz7V65REr1F5QCcZYeTILo6vJcAQq5zjflVKv5HRoHKDAsLaLYaKHId4ccNCms04fdI9DAnE5hT35gCNCr5_sSsC5dJpB3LcDxw5jHCZwsKOhfjmNG",
+      "kid": "pool.pool-a.v2",
+      "document_subject": "550e8400-e29b-41d4-a716-446655440000",
+      "expected_issuer": "opensandbox",
+      "expected_aud": "credential-resolver@https://resolver.internal/other-prefix",
+      "now": 1790000010,
+      "expected_error": "audience"
+    },
+    {
+      "name": "expired_past_leeway",
+      "credential": "eyJhbGciOiJFUzUxMiIsImtpZCI6InNieC5kZWZhdWx0LjU1MGU4NDAwLWUyOWItNDFkNC1hNzE2LTQ0NjY1NTQ0MDAwMC5hMWIyYzNkNGU1ZjYiLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJjcmVkZW50aWFsLXJlc29sdmVyQGh0dHBzOi8vcmVzb2x2ZXIuaW50ZXJuYWwiLCJleHAiOjE3OTAwMDA5MDAsImlhdCI6MTc5MDAwMDAwMCwiaXNzIjoib3BlbnNhbmRib3giLCJqdGkiOiJrWDlzVDJ2WjhxTG00TnBSNndZYjNBIiwic3ViIjoiNTUwZTg0MDAtZTI5Yi00MWQ0LWE3MTYtNDQ2NjU1NDQwMDAwIn0.AYmiDWJlaGZWAu7dZ_IQk0U5EJecptb3Kq4VAPQ1hEhXBfYL973isWObaVUgNFNIvU3vv78cohLu0zCNdPBxrVsiAQHyJ5tmLu2IqoI47cirOZUKteYu1-Sf2QRngEH56lyRWtuCr0M8Wxtcsbcs5XYVRtSlOI0XTefTZukgk2nlsbYr",
+      "kid": "sbx.default.550e8400-e29b-41d4-a716-446655440000.a1b2c3d4e5f6",
+      "document_subject": "550e8400-e29b-41d4-a716-446655440000",
+      "expected_issuer": "opensandbox",
+      "expected_aud": "credential-resolver@https://resolver.internal",
+      "now": 1790000931,
+      "expected_error": "expired"
+    },
+    {
+      "name": "ttl_exceeds_900s",
+      "credential": "eyJhbGciOiJFUzUxMiIsImtpZCI6InBvb2wucG9vbC1hLnYyIiwidHlwIjoiSldUIn0.eyJhdWQiOiJjcmVkZW50aWFsLXJlc29sdmVyQGh0dHBzOi8vcmVzb2x2ZXIuaW50ZXJuYWwiLCJleHAiOjE3OTAwMDA5MDEsImlhdCI6MTc5MDAwMDAwMCwiaXNzIjoib3BlbnNhbmRib3giLCJqdGkiOiJrWDlzVDJ2WjhxTG00TnBSNndZYjNBIiwic3ViIjoiNTUwZTg0MDAtZTI5Yi00MWQ0LWE3MTYtNDQ2NjU1NDQwMDAwIn0.ADjXLuSO9X6soNbK0xxAXtZAsqn1oV9n8oxVWnX5xxGTkaJYituBaXEdQa0EKK7NYe3wQ1NvBDP8Mn3Jks-R2FEgAAG2Hw1gM-_evw3OXazGMuMB23J-uFB1tvvpLARK9grcDQ3unKAfxNQO9lukwAHIR-N-nMVU6EEzgavjvPyubAxb",
+      "kid": "pool.pool-a.v2",
+      "document_subject": "550e8400-e29b-41d4-a716-446655440000",
+      "expected_issuer": "opensandbox",
+      "expected_aud": "credential-resolver@https://resolver.internal",
+      "now": 1790000010,
+      "expected_error": "window"
+    },
+    {
+      "name": "jwk_alg_mismatch",
+      "credential": "eyJhbGciOiJFUzUxMiIsImtpZCI6InBvb2wucG9vbC1hLnYyIiwidHlwIjoiSldUIn0.eyJhdWQiOiJjcmVkZW50aWFsLXJlc29sdmVyQGh0dHBzOi8vcmVzb2x2ZXIuaW50ZXJuYWwiLCJleHAiOjE3OTAwMDA5MDAsImlhdCI6MTc5MDAwMDAwMCwiaXNzIjoib3BlbnNhbmRib3giLCJqdGkiOiJrWDlzVDJ2WjhxTG00TnBSNndZYjNBIiwic3ViIjoiNTUwZTg0MDAtZTI5Yi00MWQ0LWE3MTYtNDQ2NjU1NDQwMDAwIn0.AbLSKExHZaaq5WUuphVcwdN0hAs6ltwdz3vMDm9Yv6TuamFA8T7Wuj_zVcKR028jrtBfmJfjTP14fulAnb5VMRt8AGF51LYzV5dQPcDew2nbfzUMTIcbI0VB2YAndn3K4Bnm7ABMbyYlR0712QKV12EQeZydXju3c0JX-ae4c2TpUx3C",
+      "kid": "pool.pool-a.v2",
+      "override_jwk": {
+        "alg": "ES256",
+        "crv": "P-521",
+        "kid": "pool.pool-a.v2",
+        "kty": "EC",
+        "use": "sig",
+        "x": "ADiIk4AZq-T4T8qk7I9Bo3DO4h3wuINBQsBiFZsP6oHFREVHguZCeQd6R8x1x1DDYLIxcAVCxgknv-eRqARnOJhs",
+        "y": "AVKba-Cu3jPmEcHhw1spiIsCta9SX6cNuSrOoRzwQv1vHKYfDeeUey5fjilXO6feFfl_jfEoWKL5xw83YkGlzyDX"
+      },
+      "document_subject": "550e8400-e29b-41d4-a716-446655440000",
+      "expected_issuer": "opensandbox",
+      "expected_aud": "credential-resolver@https://resolver.internal",
+      "now": 1790000010,
+      "expected_error": "unknown_kid"
+    }
+  ]
+}

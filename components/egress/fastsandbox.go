@@ -46,7 +46,7 @@ import (
 // upstream proxy (nil when disabled): containment is enforced profile-wide
 // in the nft table and the proxy hostname is registered as an infra domain
 // on the shared dnsproxy.
-func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.UpstreamProxySpec) {
+func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.UpstreamProxySpec, interceptionMode fastSandboxInterceptionMode) {
 	log.Infof("egress profile: fast-sandbox (multi-sandbox control plane)")
 	actionsAPIVersion, err := constants.ParseFastSandboxActionsAPIVersion(os.Getenv(constants.EnvFastSandboxActionsAPIVersion))
 	if err != nil {
@@ -56,9 +56,11 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		log.Fatalf("fast-sandbox Actions domain: %v", err)
 	}
 
-	otelShutdown, err := telemetry.Init(ctx)
+	logFastSandboxInterception(constants.ProfileFastSandbox, interceptionMode, actionsAPIVersion, log.Infof)
+
+	otelShutdown, err := telemetry.InitWithTracing(ctx)
 	if err != nil {
-		log.Warnf("OpenTelemetry metrics disabled (continuing without OTLP): %v", err)
+		log.Warnf("OpenTelemetry telemetry disabled (continuing without OTLP): %v", err)
 		otelShutdown = nil
 	}
 	if otelShutdown != nil {
@@ -77,7 +79,15 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	}
 	log.Infof("loaded %d always-deny rule(s), %d always-allow rule(s) from /var/egress/rules", len(alwaysDeny), len(alwaysAllow))
 
-	podNft := fastsandboxnft.NewApplier(nil, fastSandboxNftOptions(upstreamSpec))
+	reg := subject.NewRegistry(alwaysDeny, alwaysAllow)
+	dropRuntime, closeDrop, err := startDropTelemetry(ctx, fastsandboxnft.TableName, fastsandboxnft.DefaultRunner, subjectDropResolver(reg))
+	if err != nil {
+		log.Fatalf("drop telemetry configuration: %v", err)
+	}
+	defer closeDrop()
+	nftOptions := fastSandboxNftOptions(upstreamSpec)
+	nftOptions.DropTelemetry = dropRuntime
+	podNft := fastsandboxnft.NewApplier(nil, nftOptions)
 	// Construct the resolver without starting its listener. Seed hostname
 	// containment BEFORE touching the previous generation's kernel table.
 	dnsAddr := ":15353"
@@ -100,8 +110,10 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		log.Fatalf("fast-sandbox nftables reset failed: %v", err)
 	}
 	log.Infof("fast-sandbox nftables table reset (stale rules cleared)")
+	if err := iptables.EnsureGatewayDNSRedirectTable(ctx, fastSandboxDNSProxyPort); err != nil {
+		log.Fatalf("fast-sandbox gateway DNS redirect table init failed: %v", err)
+	}
 
-	reg := subject.NewRegistry(alwaysDeny, alwaysAllow)
 	fastSandboxSrv := newFastSandboxPolicyServer(ctx, reg, podNft)
 	fastSandboxSrv.SetActionsAPIVersion(actionsAPIVersion)
 	// The startup snapshot above is re-staged by the reload job every minute,
@@ -171,7 +183,13 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		if err != nil {
 			log.Fatalf("fast-sandbox mitmproxy ports: %v", err)
 		}
+		// Pre-install an empty MITM table so stale entries are cleared and the first SET_BINDING avoids hook registration.
 		fastSandboxSrv.SetMitm(mitmGate, mitm.port, dports)
+		if err := iptables.InstallMitmRedirects(nil, mitm.port, dports); err != nil {
+			log.Warnf("fast-sandbox mitmproxy: startup redirect table init failed (will install on first subject): %v", err)
+		} else {
+			fastSandboxSrv.MarkMitmTableReady()
+		}
 		if mitm.subjectOwner != nil {
 			mitm.subjectOwner.attach(fastSandboxSrv, mitm.running)
 		}
@@ -231,8 +249,13 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		if eff == nil {
 			return nil, "no effective policy for subject " + string(s)
 		}
+		var origins *dnsproxy.HTTPOrigins
+		if interceptionMode.credentialBound {
+			origins = fastSandboxSrv.httpOriginsForDNS(s, remote, eff)
+		}
 		return &dnsproxy.QueryPolicy{
-			Policy: eff,
+			HTTPOrigins: origins,
+			Policy:      eff,
 			OnResolved: func(domain string, ips []nftables.ResolvedIP) error {
 				addCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				defer cancel()

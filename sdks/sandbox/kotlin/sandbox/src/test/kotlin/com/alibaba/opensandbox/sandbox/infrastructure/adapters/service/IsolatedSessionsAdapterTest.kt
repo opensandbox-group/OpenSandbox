@@ -20,7 +20,6 @@ import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.CreateIsolatedSessionRequest
-import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedCapabilities
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedOverlaySpec
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedRunOpts
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedRunRequest
@@ -149,9 +148,7 @@ class IsolatedSessionsAdapterTest {
                       "available": true,
                       "isolator": "bwrap",
                       "setpriv_available": false,
-                      "userns_available": true,
-                      "commit_supported": false,
-                      "diff_supported": false
+                      "userns_available": true
                     }
                     """.trimIndent(),
                 ),
@@ -165,12 +162,28 @@ class IsolatedSessionsAdapterTest {
     }
 
     @Test
-    fun `capabilities preserves existing positional constructor order`() {
-        val capabilities = IsolatedCapabilities(true, null, null, null, true, true)
+    fun `capabilities ignores legacy commit and diff fields`() {
+        mockWebServer.enqueue(
+            MockResponse()
+                .setBody(
+                    """
+                    {
+                      "available": true,
+                      "isolator": "bwrap",
+                      "setpriv_available": true,
+                      "userns_available": false,
+                      "commit_supported": false,
+                      "diff_supported": false
+                    }
+                    """.trimIndent(),
+                ),
+        )
 
-        assertEquals(true, capabilities.commitSupported)
-        assertEquals(true, capabilities.diffSupported)
-        assertEquals(false, capabilities.setprivAvailable)
+        val capabilities = adapter.capabilities()
+
+        assertEquals(true, capabilities.available)
+        assertEquals("bwrap", capabilities.isolator)
+        assertEquals(true, capabilities.setprivAvailable)
         assertEquals(false, capabilities.usernsAvailable)
     }
 

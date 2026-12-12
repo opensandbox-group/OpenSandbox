@@ -32,6 +32,7 @@ import (
 	"go.opentelemetry.io/otel"
 	collectormetrics "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	commonv1 "go.opentelemetry.io/proto/otlp/common/v1"
+	metricsv1 "go.opentelemetry.io/proto/otlp/metrics/v1"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -75,18 +76,7 @@ func captureTransitions(t *testing.T) *transitionExport {
 	return e
 }
 
-// collect flushes and returns cumulative "transition/result" counts. It checks
-// that every exported point carries only the two closed labels besides the
-// shared process attributes and that no forbidden test value (subject, host,
-// socket, token, error text) is exported. consistent reports whether counter
-// and histogram agree: they are two SDK calls, so a flush taken while the
-// worker is between them may see one ahead of the other.
-func (e *transitionExport) collect(forbidden ...string) map[string]int64 {
-	counts, _ := e.collectConsistent(forbidden...)
-	return counts
-}
-
-func (e *transitionExport) collectConsistent(forbidden ...string) (map[string]int64, bool) {
+func (e *transitionExport) flush(forbidden ...string) []*metricsv1.Metric {
 	t := e.t
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -101,44 +91,60 @@ func (e *transitionExport) collectConsistent(forbidden ...string) (map[string]in
 			drained = true
 		}
 	}
-	counts := map[string]int64{}
 	if last == nil {
-		return counts, true
+		return nil
 	}
 	for _, value := range forbidden {
 		require.False(t, bytes.Contains(last, []byte(value)), "exported metrics contain %q", value)
 	}
 	var req collectormetrics.ExportMetricsServiceRequest
 	require.NoError(t, proto.Unmarshal(last, &req))
+	var metrics []*metricsv1.Metric
+	for _, resource := range req.ResourceMetrics {
+		for _, scope := range resource.ScopeMetrics {
+			metrics = append(metrics, scope.Metrics...)
+		}
+	}
+	return metrics
+}
+
+// collect flushes and returns cumulative "transition/result" counts. The
+// counter and histogram are separate SDK calls, so a flush between them may
+// see one ahead of the other.
+func (e *transitionExport) collect(forbidden ...string) map[string]int64 {
+	counts, _ := e.collectConsistent(forbidden...)
+	return counts
+}
+
+func (e *transitionExport) collectConsistent(forbidden ...string) (map[string]int64, bool) {
+	t := e.t
+	t.Helper()
+	counts := map[string]int64{}
 	transitions := map[string]bool{"register": true, "install": true, "suspend": true, "unload": true, "replay": true}
 	results := map[string]bool{"ok": true, "rejected": true, "indeterminate": true, "failed": true}
 	observed := map[string]uint64{}
-	for _, resource := range req.ResourceMetrics {
-		for _, scope := range resource.ScopeMetrics {
-			for _, metric := range scope.Metrics {
-				var points []map[string]string
-				switch metric.Name {
-				case "egress.credential_vault.transitions_total":
-					require.True(t, metric.GetSum().IsMonotonic)
-					for _, point := range metric.GetSum().DataPoints {
-						attrs := transitionAttrs(t, point.Attributes)
-						points = append(points, attrs)
-						counts[attrs["transition"]+"/"+attrs["result"]] += point.GetAsInt()
-					}
-				case "egress.credential_vault.transition.duration":
-					require.Equal(t, "s", metric.Unit)
-					for _, point := range metric.GetHistogram().DataPoints {
-						attrs := transitionAttrs(t, point.Attributes)
-						points = append(points, attrs)
-						observed[attrs["transition"]+"/"+attrs["result"]] += point.Count
-						require.GreaterOrEqual(t, point.GetSum(), 0.0)
-					}
-				}
-				for _, attrs := range points {
-					require.True(t, transitions[attrs["transition"]], "unexpected transition %q", attrs["transition"])
-					require.True(t, results[attrs["result"]], "unexpected result %q", attrs["result"])
-				}
+	for _, metric := range e.flush(forbidden...) {
+		var points []map[string]string
+		switch metric.Name {
+		case "egress.credential_vault.transitions_total":
+			require.True(t, metric.GetSum().IsMonotonic)
+			for _, point := range metric.GetSum().DataPoints {
+				attrs := transitionAttrs(t, point.Attributes)
+				points = append(points, attrs)
+				counts[attrs["transition"]+"/"+attrs["result"]] += point.GetAsInt()
 			}
+		case "egress.credential_vault.transition.duration":
+			require.Equal(t, "s", metric.Unit)
+			for _, point := range metric.GetHistogram().DataPoints {
+				attrs := transitionAttrs(t, point.Attributes)
+				points = append(points, attrs)
+				observed[attrs["transition"]+"/"+attrs["result"]] += point.Count
+				require.GreaterOrEqual(t, point.GetSum(), 0.0)
+			}
+		}
+		for _, attrs := range points {
+			require.True(t, transitions[attrs["transition"]], "unexpected transition %q", attrs["transition"])
+			require.True(t, results[attrs["result"]], "unexpected result %q", attrs["result"])
 		}
 	}
 	consistent := len(observed) == len(counts)
@@ -146,6 +152,30 @@ func (e *transitionExport) collectConsistent(forbidden ...string) (map[string]in
 		consistent = consistent && uint64(count) == observed[key]
 	}
 	return counts, consistent
+}
+
+func (e *transitionExport) installQueue(forbidden ...string) map[string]*metricsv1.HistogramDataPoint {
+	t := e.t
+	t.Helper()
+	points := map[string]*metricsv1.HistogramDataPoint{}
+	for _, metric := range e.flush(forbidden...) {
+		if metric.Name != "egress.credential_vault.install.queue.duration" {
+			continue
+		}
+		require.Equal(t, "s", metric.Unit)
+		require.NotNil(t, metric.GetHistogram())
+		for _, point := range metric.GetHistogram().DataPoints {
+			attrs := transitionAttrs(t, point.Attributes)
+			require.NotContains(t, attrs, "result")
+			transition := attrs["transition"]
+			require.Contains(t, []string{"install", "replay"}, transition)
+			require.NotContains(t, points, transition)
+			require.GreaterOrEqual(t, point.GetSum(), 0.0)
+			require.Equal(t, []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10}, point.ExplicitBounds)
+			points[transition] = point
+		}
+	}
+	return points
 }
 
 func transitionAttrs(t *testing.T, raw []*commonv1.KeyValue) map[string]string {
@@ -266,9 +296,14 @@ func runLifecycleMetricsScenario(t *testing.T, admission bool) (lifecycleScenari
 		export.waitTransitions(map[string]int64{
 			"register/ok": 2, "install/ok": 3, "unload/ok": 1, "replay/ok": 2, "suspend/ok": 1,
 		}, forbidden...)
+		queue := export.installQueue(forbidden...)
+		require.Len(t, queue, 2)
+		require.EqualValues(t, 3, queue["install"].GetCount())
+		require.EqualValues(t, 1, queue["replay"].GetCount())
 	} else {
 		// Nothing is recorded asynchronously either: the receiver is idle.
 		require.Empty(t, export.collect(forbidden...))
+		require.Empty(t, export.installQueue(forbidden...))
 	}
 	return result, export.collect(forbidden...)
 }
@@ -294,6 +329,21 @@ func TestFastSandboxSubjectMetricsLifecycleAndAdmissionDifferential(t *testing.T
 	require.Equal(t, int64(1), results[true].replayDecisionEpoch)
 	require.Empty(t, results[true].degraded)
 	require.True(t, results[true].ready)
+}
+
+func TestFastSandboxSubjectMetricsInstallQueueHistogram(t *testing.T) {
+	export := captureTransitions(t)
+	telemetry.RecordCredentialVaultInstallQueueDuration("register", time.Second)
+	telemetry.RecordCredentialVaultInstallQueueDuration("private-transition", time.Second)
+	telemetry.RecordCredentialVaultInstallQueueDuration("install", -time.Second)
+	telemetry.RecordCredentialVaultInstallQueueDuration("install", 11*time.Second)
+	queue := export.installQueue("private-transition")
+	require.Len(t, queue, 1)
+	install := queue["install"]
+	require.EqualValues(t, 1, install.GetCount())
+	require.Equal(t, 11.0, install.GetSum())
+	require.Len(t, install.GetBucketCounts(), len(install.ExplicitBounds)+1)
+	require.EqualValues(t, 1, install.GetBucketCounts()[len(install.ExplicitBounds)])
 }
 
 // Classifier boundaries the receiver fixtures cannot reach deterministically:
@@ -358,15 +408,15 @@ func TestFastSandboxSubjectMetricsReplaySource(t *testing.T) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		var out []source
-		for _, intent := range s.subjectDrain.queue {
+		for _, intent := range s.subjectDrain.queue.contents() {
 			out = append(out, source{subjectTransition(intent), intent.replay})
 		}
 		return out
 	}
 	require.Equal(t, []source{{"replay", true}, {"replay", true}}, queued(), "rebuilt Register and install")
 	s.mu.Lock()
-	require.Nil(t, s.subjectDrain.queue[0].snapshot)
-	require.NotNil(t, s.subjectDrain.queue[1].snapshot)
+	require.Nil(t, s.subjectDrain.queue.contents()[0].snapshot)
+	require.NotNil(t, s.subjectDrain.queue.contents()[1].snapshot)
 	s.mu.Unlock()
 	// A normal committed snapshot replaces the queued replay install in place.
 	s.policyCommitMu.Lock()
@@ -428,6 +478,7 @@ func TestFastSandboxSubjectMetricsInstallClassification(t *testing.T) {
 		require.Equal(t, 200, doAction(t, s, bindBody(t, "other", "10.0.0.9", "r2", "a2", 1, vaultAllowPolicy())).Code)
 		waitSubjectInstalled(t, h, lifecycleTarget(t, "other", "r2", "a2"), latestSubjectSnapshot(t, s, "other"))
 		export.waitTransitions(map[string]int64{"register/ok": 2, "install/rejected": 1, "install/ok": 1}, "subject_failed")
+		require.EqualValues(t, 2, export.installQueue()["install"].GetCount())
 		require.Equal(t, []string{"subject_failed"}, s.subjectLifecycleDegraded())
 	})
 	t.Run("lost-commit-then-readback", func(t *testing.T) {
@@ -443,6 +494,7 @@ func TestFastSandboxSubjectMetricsInstallClassification(t *testing.T) {
 		require.Equal(t, int64(1), counts["register/ok"])
 		require.GreaterOrEqual(t, counts["install/indeterminate"], int64(2))
 		require.Len(t, counts, 3, "%v", counts)
+		require.EqualValues(t, 1, export.installQueue()["install"].GetCount())
 	})
 	t.Run("acknowledged-abort", func(t *testing.T) {
 		// Prepare loses its connection; Abort on the same call is confirmed:
@@ -454,6 +506,7 @@ func TestFastSandboxSubjectMetricsInstallClassification(t *testing.T) {
 		close(fault.release)
 		waitSubjectInstalled(t, h, target(t), latestSubjectSnapshot(t, s, testUID))
 		export.waitTransitions(map[string]int64{"register/ok": 1, "install/failed": 1, "install/ok": 1})
+		require.EqualValues(t, 1, export.installQueue()["install"].GetCount())
 	})
 	t.Run("reconciled-abort", func(t *testing.T) {
 		// Prepare times out and its Abort cannot finish: indeterminate. A later
@@ -473,7 +526,75 @@ func TestFastSandboxSubjectMetricsInstallClassification(t *testing.T) {
 		require.Equal(t, int64(1), counts["install/failed"])
 		require.GreaterOrEqual(t, counts["install/indeterminate"], int64(1))
 		require.Len(t, counts, 4, "%v", counts)
+		require.EqualValues(t, 1, export.installQueue()["install"].GetCount())
 	})
+}
+
+func TestFastSandboxSubjectMetricsInstallQueueWait(t *testing.T) {
+	export := captureTransitions(t)
+	s, h, fault := metricsSnapshotHarness(t, "", "", 100*time.Millisecond)
+	const other, runtimeID, attachmentID = "queued-beta", "r2", "a2"
+	subj := subject.FromSandboxUID(other)
+	fence := subject.Fencing{RuntimeInstanceID: runtimeID, AttachmentID: attachmentID}
+	require.Equal(t, 200, doAction(t, s, bindBody(t, other, "10.0.0.9", runtimeID, attachmentID, 1, vaultAllowPolicy())).Code)
+	waitSubjectInstalled(t, h, lifecycleTarget(t, other, runtimeID, attachmentID), latestSubjectSnapshot(t, s, other))
+	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+	awaitMetricsFault(t, fault.reached, "A's lost Commit")
+	export.waitFor(func(c map[string]int64) bool { return c["install/indeterminate"] >= 2 })
+	before := export.installQueue()["install"]
+	require.EqualValues(t, 2, before.GetCount(), "B's setup and A's dispatch")
+
+	oldACK, newACK := make(chan bool, 1), make(chan bool, 1)
+	s.mu.Lock()
+	s.enqueueSubjectSnapshotLocked(subj, fence, oldACK)
+	entry := s.subjectDrain.queue.installs[subj]
+	if entry == nil {
+		s.mu.Unlock()
+		t.Fatal("B's first snapshot was not queued")
+	}
+	entry.Value.(*fastSandboxSubjectIntent).enqueuedAt = time.Now().Add(-time.Hour)
+	start := time.Now()
+	current := s.enqueueSubjectSnapshotLocked(subj, fence, newACK)
+	enqueued := time.Now()
+	s.mu.Unlock()
+	require.Len(t, oldACK, 1, "coalescing must notify the old writer immediately")
+	require.False(t, <-oldACK, "coalescing finishes the superseded writer")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.False(t, s.awaitVaultWriteACK(ctx, current))
+
+	reconciles := export.collect()["install/indeterminate"]
+	export.waitFor(func(c map[string]int64) bool { return c["install/indeterminate"] > reconciles })
+	require.Equal(t, before.GetCount(), export.installQueue()["install"].GetCount(), "B is still queued")
+	held := time.Since(enqueued)
+	close(fault.release)
+	select {
+	case ok := <-newACK:
+		require.True(t, ok, "B must acknowledge its surviving snapshot")
+	case <-time.After(5 * time.Second):
+		t.Fatal("B did not acknowledge its snapshot")
+	}
+	upperBound := time.Since(start)
+	after := export.installQueue()["install"]
+	require.Equal(t, before.GetCount()+1, after.GetCount())
+	queueWait := after.GetSum() - before.GetSum()
+	require.GreaterOrEqual(t, queueWait, held.Seconds())
+	require.LessOrEqual(t, queueWait, upperBound.Seconds(), "the old intent's enqueue time must not carry over")
+}
+
+func TestFastSandboxSubjectMetricsInstallQueueRetirement(t *testing.T) {
+	export := captureTransitions(t)
+	s, h, fault := metricsSnapshotHarness(t, "", "", 100*time.Millisecond)
+	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+	awaitMetricsFault(t, fault.reached, "A's lost Commit")
+	require.Equal(t, 200, doAction(t, s, bindBody(t, "removed", "10.0.0.8", "old", "old", 1, vaultAllowPolicy())).Code)
+	require.Equal(t, 200, doAction(t, s, bindBody(t, "rebound", "10.0.0.9", "old", "old", 1, vaultAllowPolicy())).Code)
+	require.Equal(t, 200, doAction(t, s, removeBody(t, "removed", "old", "old")).Code)
+	require.Equal(t, 200, doAction(t, s, bindBody(t, "rebound", "10.0.0.9", "new", "new", 2, vaultAllowPolicy())).Code)
+	require.EqualValues(t, 1, export.installQueue()["install"].GetCount())
+	close(fault.release)
+	waitSubjectInstalled(t, h, lifecycleTarget(t, "rebound", "new", "new"), latestSubjectSnapshot(t, s, "rebound"))
+	require.EqualValues(t, 2, export.installQueue()["install"].GetCount(), "only A and the new generation dispatch")
 }
 
 func TestFastSandboxSubjectMetricsLifecycleClassification(t *testing.T) {
@@ -500,6 +621,7 @@ func TestFastSandboxSubjectMetricsLifecycleClassification(t *testing.T) {
 		waitLifecycleIdle(t, s, (*configs)[0].SubjectRevisionIPC, 2)
 		// The accepted subject also installs its (empty) committed snapshot.
 		export.waitTransitions(map[string]int64{"register/ok": 1, "register/rejected": 1, "install/ok": 1}, "subject_capacity_exhausted", "overflow")
+		require.EqualValues(t, 1, export.installQueue()["install"].GetCount())
 	})
 	t.Run("stale-intent-not-observed", func(t *testing.T) {
 		// Intents dropped before send are not executed and record nothing.
@@ -523,11 +645,39 @@ func TestFastSandboxSubjectMetricsLifecycleClassification(t *testing.T) {
 		subj := subject.FromSandboxUID(testUID)
 		stale := fastSandboxSubjectIntent{subj: subj, fence: subject.Fencing{RuntimeInstanceID: "old", AttachmentID: "old"}, target: lifecycleTarget(t, testUID, "old", "old")}
 		unload := fastSandboxSubjectIntent{subj: subj, fence: subject.Fencing{RuntimeInstanceID: testFenceR, AttachmentID: testFenceA}, target: lifecycleTarget(t, testUID, testFenceR, testFenceA), unload: true}
-		s.subjectDrain.queue = append(s.subjectDrain.queue, stale, unload)
+		s.subjectDrain.queue.push(stale)
+		s.subjectDrain.queue.push(unload)
 		s.subjectDrain.signal()
 		s.mu.Unlock()
 		waitLifecycleIdle(t, s, h, 1)
 		export.waitTransitions(want)
+	})
+	t.Run("unschedulable-snapshots", func(t *testing.T) {
+		export := captureTransitions(t)
+		s, h, _ := metricsSnapshotHarness(t, "subject_failed", "prepare", time.Second)
+		require.Equal(t, 200, doAction(t, s, bindBody(t, "valid", "10.0.0.9", "r2", "a2", 1, nil)).Code)
+		snapshot := latestSubjectSnapshot(t, s, "valid")
+		waitSubjectInstalled(t, h, lifecycleTarget(t, "valid", "r2", "a2"), snapshot)
+		staleACK, missingACK := make(chan bool, 1), make(chan bool, 1)
+		subj := subject.FromSandboxUID("valid")
+		old := subject.Fencing{RuntimeInstanceID: "old", AttachmentID: "old"}
+		missing := subject.FromSandboxUID("missing-installer")
+		d := s.subjectDrain
+		s.mu.Lock()
+		// Inject stale-at-dequeue and current-but-without-installer intents.
+		d.enqueueInstallLocked(fastSandboxSubjectIntent{subj: subj, fence: old, target: mustSubjectTarget(subj, old), snapshot: snapshot, writeACK: staleACK})
+		d.fences[missing] = old
+		d.enqueueInstallLocked(fastSandboxSubjectIntent{subj: missing, fence: old, target: mustSubjectTarget(missing, old), snapshot: snapshot, writeACK: missingACK})
+		s.mu.Unlock()
+		for _, ack := range []chan bool{staleACK, missingACK} {
+			select {
+			case ok := <-ack:
+				require.False(t, ok)
+			case <-time.After(5 * time.Second):
+				t.Fatal("worker did not discard an unschedulable snapshot")
+			}
+		}
+		require.EqualValues(t, 1, export.installQueue()["install"].GetCount())
 	})
 	t.Run("pending-then-confirmed", func(t *testing.T) {
 		// The Register reply is lost and status is held: the call and each
@@ -592,6 +742,7 @@ func TestFastSandboxSubjectMetricsLifecycleClassification(t *testing.T) {
 				s.subjectDrain.cancel()
 				<-s.subjectDrain.done
 				require.Empty(t, export.collect())
+				require.Empty(t, export.installQueue())
 				return
 			}
 			defer func() { s.subjectDrain.cancel(); <-s.subjectDrain.done }()
@@ -605,6 +756,9 @@ func TestFastSandboxSubjectMetricsLifecycleClassification(t *testing.T) {
 			waitSubjectInstalled(t, nextH, lifecycleTarget(t, testUID, testFenceR, testFenceA), latestSubjectSnapshot(t, s, testUID))
 			// Only the new child's replayed Register and install are observed.
 			export.waitTransitions(map[string]int64{"replay/ok": 2})
+			queue := export.installQueue()
+			require.Len(t, queue, 1)
+			require.EqualValues(t, 1, queue["replay"].GetCount())
 		})
 	}
 }

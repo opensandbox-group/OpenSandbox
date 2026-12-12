@@ -17,12 +17,13 @@
 package resources
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alibaba/opensandbox/execd/pkg/cgroupfs"
@@ -43,6 +44,14 @@ var (
 // so the cgroup cannot describe a sandbox resource boundary.
 var errNoLimitedCgroup = errors.New("no sandbox cgroup with configured resource limits")
 
+var qosCPUThrottlingBaseDir atomic.Value
+
+// SetQoSCPUThrottlingBaseDir records the v2 base before QoS moves execd into
+// a child. It is consulted only for base throttling when QoS setup is incomplete.
+func SetQoSCPUThrottlingBaseDir(dir string) {
+	qosCPUThrottlingBaseDir.Store(dir)
+}
+
 // newBackend prefers the sandbox cgroup and falls back to the host view:
 // without a configured limit the cgroup does not represent the sandbox
 // boundary, and in a microVM guest the host view is the sandbox. The
@@ -53,37 +62,88 @@ func newBackend() backend {
 	if err == nil {
 		return b
 	}
-	log.Warn("resources: sandbox cgroup unavailable, using host /proc stats: %v", err)
+	log.Warn("resources: sandbox cgroup usage unavailable, using host /proc stats: %v", err)
+	if b.baseCPUStatPath != "" || b.workloadDir != "" {
+		return &cgroupBackend{
+			baseCPUStatPath: b.baseCPUStatPath,
+			workloadDir:     b.workloadDir,
+			baseV1:          b.baseV1,
+		}
+	}
 	return hostBackend{}
 }
 
-func newCgroupBackend() (backend, error) {
-	data, err := os.ReadFile(procSelfCgroupFile)
-	if err != nil {
-		return nil, err
+func newCgroupBackend() (*cgroupBackend, error) {
+	scope, scoped := cgroupfs.GetSandboxV2Scope()
+	baseDir := scope.BaseDir
+	if scoped && baseDir == "" {
+		baseDir = filepath.Join(scope.Mount, filepath.FromSlash(scope.BaseRelPath))
 	}
+	data, err := os.ReadFile(procSelfCgroupFile)
 	entries := cgroupfs.ParseEntries(data)
-	if rel := cgroupfs.V2RelPath(entries); rel != "" {
-		if b, err := newCgroupV2Backend(rel); err == nil {
+	mountinfo, _ := os.ReadFile(procSelfMountinfo)
+	cpuRel := cgroupfs.V1RelPath(entries, "cpu")
+	cpuDir := cgroupV1CPUDir(mountinfo, cpuRel)
+	unifiedRel := cgroupfs.UnifiedRelPath(entries)
+	b := &cgroupBackend{}
+	var v2Mount string
+	if scoped {
+		b = newCgroupV2BackendAtDir(baseDir)
+		if scope.WorkloadCPUQuotaConfigured {
+			b.workloadDir = scope.WorkloadDir
+		}
+		if err = b.validate(); err == nil {
+			log.Info("resources: reading sandbox stats from cgroup v2 %s", scope.BaseRelPath)
+		}
+	} else if err == nil {
+		if unifiedRel != "" {
+			v2Mount, _ = cgroupV2Mount()
+		}
+		b, err = selectUsageBackend(entries, mountinfo, cpuDir, v2Mount)
+	}
+
+	// The CPU controller's hierarchy and the original QoS base determine
+	// throttling attribution independently of where CPU and memory usage come from.
+	savedBaseDir, _ := qosCPUThrottlingBaseDir.Load().(string)
+	switch {
+	case cpuRel != "":
+		if cpuDir != "" {
+			b.baseCPUStatPath = filepath.Join(cpuDir, "cpu.stat")
+			b.baseV1 = true
+		}
+	case scoped:
+		b.baseCPUStatPath = filepath.Join(baseDir, "cpu.stat")
+	case savedBaseDir != "":
+		b.baseCPUStatPath = filepath.Join(savedBaseDir, "cpu.stat")
+	case v2Mount != "":
+		b.baseCPUStatPath = filepath.Join(cgroupfs.Dir(mountinfo, v2Mount, unifiedRel), "cpu.stat")
+	}
+	return b, err
+}
+
+func selectUsageBackend(entries []cgroupfs.Entry, mountinfo []byte, cpuDir, v2Mount string) (*cgroupBackend, error) {
+	if rel := cgroupfs.V2RelPath(entries); rel != "" && v2Mount != "" {
+		v2 := newCgroupV2BackendAtDir(filepath.Join(v2Mount, filepath.FromSlash(rel)))
+		if v2.validate() == nil {
 			log.Info("resources: reading sandbox stats from cgroup v2 %s", rel)
-			return b, nil
+			return v2, nil
 		}
 	}
 	memRel := cgroupfs.V1RelPath(entries, "memory")
-	cpuRel := cgroupfs.V1RelPath(entries, "cpu")
 	cpuacctRel := cgroupfs.V1RelPath(entries, "cpuacct")
-	if b, err := newCgroupV1Backend(memRel, cpuRel, cpuacctRel); err == nil {
+	v1 := newCgroupV1Backend(mountinfo, memRel, cpuDir, cpuacctRel)
+	if v1.validate() == nil {
 		log.Info("resources: reading sandbox stats from cgroup v1 (memory=%q cpu=%q cpuacct=%q)",
-			memRel, cpuRel, cpuacctRel)
-		return b, nil
+			memRel, cpuDir, cpuacctRel)
+		return v1, nil
 	}
-	return nil, errNoLimitedCgroup
+	return v1, errNoLimitedCgroup
 }
 
 // cgroupBackend reads the sandbox's own cgroup interface files: the sandbox
 // subtree's real CPU time, CPU quota, and memory usage/limit. CPU and
 // memory degrade independently: whichever resource has no readable cgroup
-// view falls back to the host numbers (see cpuPercent/memoryStats).
+// view falls back to the host numbers.
 type cgroupBackend struct {
 	usagePath    string  // cumulative CPU time file; empty when unavailable
 	usageNS      bool    // usagePath counts nanoseconds (cgroup v1)
@@ -93,18 +153,12 @@ type cgroupBackend struct {
 	memLimitPath string  // empty when no limit file is available
 	memV1        bool    // memLimitPath uses the v1 huge-value encoding
 
-	lastMu   sync.Mutex
-	lastUSec uint64
-	lastWall time.Time
-	haveLast bool
+	baseCPUStatPath string
+	workloadDir     string
+	baseV1          bool
 }
 
-func newCgroupV2Backend(relPath string) (backend, error) {
-	mount, err := cgroupV2Mount()
-	if err != nil {
-		return nil, err
-	}
-	dir := filepath.Join(mount, filepath.FromSlash(relPath))
+func newCgroupV2BackendAtDir(dir string) *cgroupBackend {
 	b := &cgroupBackend{}
 
 	// CPU side: cpu.stat is the usage source, cpu.max carries the quota.
@@ -130,17 +184,11 @@ func newCgroupV2Backend(relPath string) (backend, error) {
 		}
 	}
 
-	if err := b.validate(); err != nil {
-		return nil, err
-	}
-	b.seedCPU()
-	return b, nil
+	return b
 }
 
-func newCgroupV1Backend(memRel, cpuRel, cpuacctRel string) (backend, error) {
+func newCgroupV1Backend(mountinfo []byte, memRel, cpuDir, cpuacctRel string) *cgroupBackend {
 	b := &cgroupBackend{}
-	// Unreadable mountinfo keeps the plain mount point + cgroup path join.
-	mountinfo, _ := os.ReadFile(procSelfMountinfo)
 
 	if memRel != "" {
 		if dir, err := cgroupV1MountDir([]string{cgroupV1MemoryDir}, "memory"); err == nil {
@@ -156,29 +204,19 @@ func newCgroupV1Backend(memRel, cpuRel, cpuacctRel string) (backend, error) {
 		}
 	}
 
+	// The quota and accounting controllers can be mounted separately.
 	if cpuacctRel != "" {
-		// cgroup v1 may mount cpuacct separately from cpu; discover the
-		// accounting and quota files independently so a split-mount host
-		// still reports cgroup-scoped CPU (same approach as the egress
-		// sidecar's cgroup reader).
 		if dir, err := cgroupV1MountDir(cgroupV1CPUAcctDirs, "cpuacct"); err == nil {
 			usagePath := filepath.Join(cgroupfs.Dir(mountinfo, dir, cpuacctRel), "cpuacct.usage")
 			if fileExists(usagePath) {
 				b.usagePath, b.usageNS = usagePath, true
-				if cpuRel != "" {
-					if quotaDir, err := cgroupV1MountDir(cgroupV1QuotaDirs, "cpu"); err == nil {
-						b.quotaCores = v1QuotaCores(cgroupfs.Dir(mountinfo, quotaDir, cpuRel))
-					}
+				if cpuDir != "" {
+					b.quotaCores = v1QuotaCores(cpuDir)
 				}
 			}
 		}
 	}
-
-	if err := b.validate(); err != nil {
-		return nil, err
-	}
-	b.seedCPU()
-	return b, nil
+	return b
 }
 
 // validate requires at least one readable resource side and at least one
@@ -216,65 +254,71 @@ func (b *cgroupBackend) hasAnyLimit() bool {
 	return limited
 }
 
-// seedCPU primes the since-last-call baseline so the first non-blocking
-// sample reports the interval since construction instead of 0.
-func (b *cgroupBackend) seedCPU() {
-	if b.usagePath == "" {
-		return
+func (b *cgroupBackend) sampleCPU(ctx context.Context, interval time.Duration) (float64, cpuThrottlingReadings, error) {
+	percent, base, err := b.cpuWindow(ctx, interval)
+	if ctx.Err() != nil {
+		return 0, cpuThrottlingReadings{}, ctx.Err()
 	}
-	uSec, err := b.cpuUSec()
-	if err != nil {
-		return
+	if base == nil && b.baseCPUStatPath != "" {
+		base = new(cpuStatThrottling)
+		readThrottling(b.baseCPUStatPath, base, b.baseV1)
 	}
-	b.lastMu.Lock()
-	defer b.lastMu.Unlock()
-	b.lastUSec, b.lastWall, b.haveLast = uSec, time.Now(), true
+	readings := cpuThrottlingReadings{baseV1: b.baseV1}
+	if base != nil {
+		readings.base = *base
+	}
+	if b.workloadDir != "" {
+		data, err := os.ReadFile(filepath.Join(b.workloadDir, "cpu.max"))
+		if err == nil {
+			if _, _, limited, ok := parseCPUMax(data); ok && limited {
+				readThrottling(filepath.Join(b.workloadDir, "cpu.stat"), &readings.workload, false)
+			}
+		}
+	}
+	return percent, readings, err
 }
 
-func (b *cgroupBackend) cpuPercent(interval time.Duration) (float64, error) {
+func readThrottling(path string, counters *cpuStatThrottling, v1 bool) {
+	if data, err := os.ReadFile(path); err == nil {
+		parseCPUStat(data, counters, v1)
+	}
+}
+
+// cpuWindow returns a non-nil base result when the trailing usage read has
+// already attempted to collect the same cpu.stat, even if that read failed.
+func (b *cgroupBackend) cpuWindow(ctx context.Context, interval time.Duration) (float64, *cpuStatThrottling, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
 	if b.usagePath == "" {
-		// Per-resource degradation: this backend is memory-only (e.g. a v1
-		// host with a memory limit but no visible cpu/cpuacct hierarchy).
-		return hostBackend{}.cpuPercent(interval)
+		percent, err := hostBackend{}.cpuPercent(ctx, interval)
+		return percent, nil, err
 	}
-	capacity := b.cpuCount()
-	if interval > 0 {
-		// Measure the real window: time.Sleep only guarantees a lower
-		// bound, and a saturated machine (exactly what these metrics
-		// observe) can delay the wake-up. A nominal denominator would
-		// inflate percentages past 100%.
-		start := time.Now()
-		prev, err := b.cpuUSec()
-		if err != nil {
-			return hostBackend{}.cpuPercent(interval)
-		}
-		time.Sleep(interval)
-		cur, err := b.cpuUSec()
-		if err != nil {
-			// The window is already spent; take a cheap degraded sample
-			// instead of sleeping again.
-			return hostBackend{}.cpuPercent(0)
-		}
-		return cpuDeltaPercent(prev, cur, time.Since(start), capacity), nil
-	}
-	b.lastMu.Lock()
-	defer b.lastMu.Unlock()
-	cur, err := b.cpuUSec()
+	start := time.Now()
+	prev, err := b.cpuUSec(nil)
 	if err != nil {
-		// Degrade to the host view (e.g. cgroup files gone during sandbox
-		// teardown) and drop the stale baseline so a recovered cgroup view
-		// starts a fresh interval.
-		b.haveLast = false
-		return hostBackend{}.cpuPercent(0)
+		percent, err := hostBackend{}.cpuPercent(ctx, interval)
+		return percent, nil, err
 	}
-	now := time.Now()
-	if !b.haveLast {
-		b.lastUSec, b.lastWall, b.haveLast = cur, now, true
-		return 0, nil
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return 0, nil, ctx.Err()
+	case <-timer.C:
 	}
-	percent := cpuDeltaPercent(b.lastUSec, cur, now.Sub(b.lastWall), capacity)
-	b.lastUSec, b.lastWall = cur, now
-	return percent, nil
+	var base *cpuStatThrottling
+	if b.usagePath == b.baseCPUStatPath {
+		base = new(cpuStatThrottling)
+	}
+	cur, err := b.cpuUSec(base)
+	if err != nil {
+		// Cgroup and host counters have different baselines, so fallback
+		// needs a fresh host window.
+		percent, err := hostBackend{}.cpuPercent(ctx, interval)
+		return percent, base, err
+	}
+	return cpuDeltaPercent(prev, cur, time.Since(start), b.cpuCount()), base, nil
 }
 
 func (b *cgroupBackend) cpuCount() float64 {
@@ -348,7 +392,7 @@ func (b *cgroupBackend) workingSet(used int64) int64 {
 }
 
 // cpuUSec reads the cumulative sandbox CPU time in microseconds.
-func (b *cgroupBackend) cpuUSec() (uint64, error) {
+func (b *cgroupBackend) cpuUSec(throttling *cpuStatThrottling) (uint64, error) {
 	data, err := os.ReadFile(b.usagePath)
 	if err != nil {
 		return 0, err
@@ -362,10 +406,21 @@ func (b *cgroupBackend) cpuUSec() (uint64, error) {
 		raw /= 1000 // ns -> µs
 		return raw, nil
 	}
-	if raw, ok = parseCPUStatUsageUSec(data); !ok {
+	if raw, ok = parseCPUStat(data, throttling, false); !ok {
 		return 0, fmt.Errorf("unparseable CPU usage file %s", b.usagePath)
 	}
 	return raw, nil
+}
+
+func cgroupV1CPUDir(mountinfo []byte, rel string) string {
+	if rel == "" {
+		return ""
+	}
+	dir, err := cgroupV1MountDir(cgroupV1QuotaDirs, "cpu")
+	if err != nil {
+		return ""
+	}
+	return cgroupfs.Dir(mountinfo, dir, rel)
 }
 
 // v1QuotaCores reads the v1 CFS quota files of a cpu controller directory

@@ -27,11 +27,13 @@
 //
 // With persistence enabled (OSEP-0022 stage 2) every write runs the commit
 // protocol — persist → apply → ack — so the ack means durable AND applied
-// (see fastsandbox_vault_persist.go).
+// (see fastsandbox_vault_persist.go). Credential-bound mode also waits for the
+// proxy to confirm installation before replying with success.
 package main
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -41,6 +43,8 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 )
+
+const vaultProxyInstallationNotConfirmed = "Vault write: proxy installation not confirmed"
 
 // validVaultSubjectID keeps the path-derived UID opaque: bounded, no
 // separators, dot-segments, or control characters — it names the subject's
@@ -59,6 +63,13 @@ func validVaultSubjectID(uid string) bool {
 
 // handleVaultRelay serves /vault/{sandboxUid} for all four relay verbs.
 func (s *fastSandboxPolicyServer) handleVaultRelay(w http.ResponseWriter, r *http.Request) {
+	var respond func()
+	// In v2 compatibility mode release the owner stripe before waiting for IPC.
+	defer func() {
+		if respond != nil {
+			respond()
+		}
+	}()
 	prefix := constants.VaultRelayPathPrefix
 	if s.actionsAPIVersion == constants.ActionsAPIVersionV2 {
 		prefix = constants.ActionsV2VaultRelayPathPrefix
@@ -97,7 +108,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelay(w http.ResponseWriter, r *htt
 		}
 		writeJSON(w, http.StatusOK, full)
 	case http.MethodPost, http.MethodPut, http.MethodDelete:
-		s.handleVaultRelayWrite(w, r, subj)
+		respond = s.handleVaultRelayWrite(w, r, subj)
 	default:
 		w.Header().Set("Allow", "GET, POST, PUT, DELETE")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -119,7 +130,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelay(w http.ResponseWriter, r *htt
 // persist → apply → ack, so acked ⇒ durable and applied. Persistence
 // failures answer only the retryable classification (500, or 503 while
 // latched); detailed I/O errors stay in the log — they carry host paths.
-func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r *http.Request, subj subject.Subject) {
+func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r *http.Request, subj subject.Subject) func() {
 	var (
 		createReq  credentialvault.CreateRequest
 		replaceReq credentialvault.ReplaceRequest
@@ -128,12 +139,12 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 	case http.MethodPost:
 		if err := credentialvault.ReadJSON(r, &createReq); err != nil {
 			http.Error(w, "invalid credential vault request: "+err.Error(), http.StatusBadRequest)
-			return
+			return nil
 		}
 	case http.MethodPut:
 		if err := credentialvault.ReadJSON(r, &replaceReq); err != nil {
 			http.Error(w, "invalid credential vault replace request: "+err.Error(), http.StatusBadRequest)
-			return
+			return nil
 		}
 	case http.MethodDelete:
 		// No body.
@@ -143,13 +154,13 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 
 	if s.subjectRebindingNow(subj) {
 		http.Error(w, "subject rebind in progress", http.StatusServiceUnavailable)
-		return
+		return nil
 	}
 	// Capture the request identity before either serialization lock. A queued
 	// headerless write must not adopt a successor published while it waits.
 	fence, registered := s.reg.Fence(subj)
 	// Capture a response while committing; no network output holds s.mu.
-	respond := func() func() {
+	return func() func() {
 		if s.subjectRebinding(subj) {
 			return func() { http.Error(w, "subject rebind in progress", http.StatusServiceUnavailable) }
 		}
@@ -211,6 +222,9 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 			created = candidate.Created()
 		case http.MethodDelete:
 			candidate, err = store.PrepareDelete()
+			if errors.Is(err, credentialvault.ErrNotFound) {
+				return s.vaultDeleteNotFoundResponseLocked(w, subj, fence)
+			}
 		}
 		if err != nil {
 			return func() { writeVaultRelayError(w, err) }
@@ -231,8 +245,8 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 			if commitErr != nil {
 				return func() { writeVaultRelayError(w, commitErr) }
 			}
-			s.recordSubjectSnapshotLocked(subj, fence)
-			return func() { writeVaultRelayWriteResponse(w, r, state, created) }
+			logVaultCommitted(subj, vaultMutationAction(r.Method, created), state, 0)
+			return s.vaultWriteResponseLocked(w, r, subj, fence, func() { writeVaultRelayWriteResponse(w, r, state, created) })
 		}
 
 		// Persistence enabled: encode the candidate — stamped with the owning
@@ -253,6 +267,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 				return func() { http.Error(w, "vault persistence failure", http.StatusInternalServerError) }
 			}
 		}
+		var state credentialvault.State
 		err = s.persistVaultCandidateLocked(
 			subj,
 			func(fs vaultFileStore) (policy.FileMutationState, error) {
@@ -262,7 +277,8 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 				return fs.SaveRaw(payload)
 			},
 			func() error {
-				_, commitErr := store.CommitCandidate(candidate)
+				var commitErr error
+				state, commitErr = store.CommitCandidate(candidate)
 				return commitErr
 			},
 		)
@@ -276,18 +292,42 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 			}
 			return func() { http.Error(w, "vault persistence failure", status) }
 		}
-		s.recordSubjectSnapshotLocked(subj, fence)
 		if r.Method == http.MethodDelete {
-			return func() { w.WriteHeader(http.StatusNoContent) }
+			logVaultCommitted(subj, "delete", credentialvault.State{}, 0)
+			return s.vaultWriteResponseLocked(w, r, subj, fence, func() { w.WriteHeader(http.StatusNoContent) })
 		}
-		state, err := store.Sanitized()
-		if err != nil {
-			log.Errorf("subject %s: vault sanitized read failed: %v", subj, err)
-			return func() { http.Error(w, "vault persistence failure", http.StatusInternalServerError) }
-		}
-		return func() { writeVaultRelayWriteResponse(w, r, state, created) }
+		logVaultCommitted(subj, vaultMutationAction(r.Method, created), state, 0)
+		return s.vaultWriteResponseLocked(w, r, subj, fence, func() { writeVaultRelayWriteResponse(w, r, state, created) })
 	}()
-	respond()
+}
+
+// Capture the exact install while publishing the local mutation. Only the
+// response callback waits, after releasing the commit locks.
+func (s *fastSandboxPolicyServer) vaultWriteResponseLocked(w http.ResponseWriter, r *http.Request, subj subject.Subject, fence subject.Fencing, success func()) func() {
+	d := s.subjectDrain
+	if d == nil || !d.tlsAdmission {
+		s.recordSubjectSnapshotLocked(subj, fence)
+		return success
+	}
+	intent := s.enqueueSubjectSnapshotLocked(subj, fence, make(chan bool, 1))
+	return func() {
+		if s.awaitVaultWriteACK(r.Context(), intent) {
+			success()
+			return
+		}
+		http.Error(w, vaultProxyInstallationNotConfirmed, http.StatusServiceUnavailable)
+	}
+}
+
+// A local tombstone is not proof of proxy cutover. Under the commit locks,
+// require the ACK for this empty snapshot, not an older empty snapshot with
+// the same digest: another install may have run in between.
+func (s *fastSandboxPolicyServer) vaultDeleteNotFoundResponseLocked(w http.ResponseWriter, subj subject.Subject, fence subject.Fencing) func() {
+	d := s.subjectDrain
+	if d != nil && d.tlsAdmission && (!s.subjectSnapshotAcknowledgedLocked(subj, fence) || d.acked[subj].emptySnapshot != d.snapshots[subj]) {
+		return func() { http.Error(w, vaultProxyInstallationNotConfirmed, http.StatusServiceUnavailable) }
+	}
+	return func() { http.Error(w, credentialvault.ErrNotFound.Error(), http.StatusNotFound) }
 }
 
 // writeVaultRelayWriteResponse maps the committed mutation onto the relay
@@ -305,6 +345,99 @@ func writeVaultRelayWriteResponse(w http.ResponseWriter, r *http.Request, state 
 	default:
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+func vaultMutationAction(method string, created bool) string {
+	switch method {
+	case http.MethodPost:
+		return "create"
+	case http.MethodDelete:
+		return "delete"
+	default:
+		if created {
+			return "create"
+		}
+		return "replace"
+	}
+}
+
+// logVaultCommitted emits a sanitized INFO audit log after a vault mutation
+// commits. Only sanitized metadata (names, source types, hosts/paths, revisions)
+// is logged; credential values never appear.
+func logVaultCommitted(subj subject.Subject, action string, state credentialvault.State, stateRevision uint64) {
+	if action == "delete" {
+		if stateRevision > 0 {
+			log.Infof("subject %s: vault committed (action=delete, stateRevision=%d)", subj, stateRevision)
+		} else {
+			log.Infof("subject %s: vault committed (action=delete)", subj)
+		}
+		return
+	}
+	creds := make([]string, 0, len(state.Credentials))
+	for _, c := range state.Credentials {
+		creds = append(creds, fmt.Sprintf("%s:%s", sanitizeAuditValue(c.Name), sanitizeAuditValue(c.SourceType)))
+	}
+	bindings := make([]string, 0, len(state.Bindings))
+	for _, b := range state.Bindings {
+		bindings = append(bindings, formatVaultBindingSummary(b))
+	}
+	if stateRevision > 0 {
+		log.Infof("subject %s: vault committed (action=%s, revision=%d, stateRevision=%d, credentials=[%s], bindings=[%s])",
+			subj, action, state.Revision, stateRevision, strings.Join(creds, ", "), strings.Join(bindings, ", "))
+		return
+	}
+	log.Infof("subject %s: vault committed (action=%s, revision=%d, credentials=[%s], bindings=[%s])",
+		subj, action, state.Revision, strings.Join(creds, ", "), strings.Join(bindings, ", "))
+}
+
+func formatVaultBindingSummary(b credentialvault.BindingMetadata) string {
+	name := sanitizeAuditValue(b.Name)
+	hosts := make([]string, len(b.Match.Hosts))
+	for i, host := range b.Match.Hosts {
+		hosts[i] = sanitizeAuditValue(host)
+	}
+	paths := make([]string, len(b.Match.Paths))
+	for i, path := range b.Match.Paths {
+		paths[i] = sanitizeAuditValue(path)
+	}
+	if len(hosts) == 1 && len(paths) == 1 {
+		return fmt.Sprintf("%s(%s%s)", name, hosts[0], paths[0])
+	}
+	return fmt.Sprintf("%s(hosts=%s paths=%s)", name, strings.Join(hosts, ","), strings.Join(paths, ","))
+}
+
+func sanitizeAuditValue(value string) string {
+	var b strings.Builder
+	for i, r := range value {
+		if r >= 0x20 && r != 0x7f && (r < 0x80 || r > 0x9f) && r != '\u2028' && r != '\u2029' {
+			if b.Len() > 0 {
+				b.WriteRune(r)
+			}
+			continue
+		}
+		if b.Len() == 0 {
+			b.Grow(len(value) + 8)
+			b.WriteString(value[:i])
+		}
+		switch r {
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if r <= 0xff {
+				fmt.Fprintf(&b, `\x%02x`, r)
+			} else {
+				fmt.Fprintf(&b, `\u%04x`, r)
+			}
+		}
+	}
+	if b.Len() == 0 {
+		return value
+	}
+	return b.String()
 }
 
 // readRelayVault captures an independent inline result under the subject lock;

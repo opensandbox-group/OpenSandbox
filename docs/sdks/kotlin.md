@@ -503,7 +503,7 @@ The `ConnectionConfig` class manages API server connection settings.
 An explicit `OPEN-SANDBOX-API-KEY` entry in `headers` takes precedence over `apiKey` and its environment fallback, regardless of header-name casing. The header is attached only when a key is configured. This also applies to SDK telemetry requests.
 
 ::: info Transfer timeouts
-`requestTimeout` bounds each transport phase - connecting, waiting for response headers, and waiting for more of a response body - but it never caps a healthy file upload or download that keeps making progress. A transfer that stalls for longer than the timeout, or an upload that gets no response headers within it after the body has been sent, fails instead of hanging (the Go SDK's `ResponseHeaderTimeout` contract). An explicit `RetryPolicy.overallDeadline` still caps the whole transfer.
+`requestTimeout` bounds each transport phase - connecting, waiting for response headers, and waiting for more of a response body - but it never caps a healthy file upload or download that keeps making progress. A transfer that stalls for longer than the timeout, or an upload that gets no response headers within it after the body has been sent, fails instead of hanging (the Go SDK's `ResponseHeaderTimeout` contract). An explicit `RetryPolicy.overallDeadline` still caps the whole transfer. The built-in health check (`isHealthy()` and readiness checks without a custom `healthCheck`) caps the connect, read and write timeouts of each attempt at 5 seconds, even when `RetryPolicy.perAttemptTimeout` is longer, so a health connection that is accepted but never answered cannot use up the whole readiness budget. A shorter `requestTimeout` still applies.
 :::
 
 | Parameter        | Description                                | Default                      | Environment Variable   |
@@ -546,6 +546,8 @@ ConnectionConfig sharedConfig = ConnectionConfig.builder()
     .build();
 ```
 
+OkHttp follows redirects automatically. The SDK compares each redirect hop with the request that started the call by scheme, host, and effective port. Same-origin hops keep all headers. On a different origin, every hop strips, case-insensitively, headers whose name starts with `OPEN-SANDBOX-` or `OPENSANDBOX-` (for example `OPEN-SANDBOX-API-KEY` and `OpenSandbox-Secure-Access`) and `X-EXECD-ACCESS-TOKEN`; unrelated custom headers pass through, except `Authorization`, which OkHttp drops on its own for cross-origin redirects. The same filter is installed on the default lifecycle metrics reporting client.
+
 ::: tip SDK Telemetry
 `Sandbox.builder()...build()` reports create latency to `POST /v1/metrics/events` by default. Call `ConnectionConfig.builder().disableMetrics(true)` or export `OPENSANDBOX_DISABLE_METRICS=1` to opt out. See [SDK Telemetry](/sdks/observability#creation-metrics).
 :::
@@ -554,10 +556,13 @@ ConnectionConfig sharedConfig = ConnectionConfig.builder()
 
 The SDK retries transient failures automatically. `ConnectionConfig` installs a `RetryInterceptor` (`com.alibaba.opensandbox.sandbox.transport.RetryPolicy`) on the SDK's non-streaming HTTP clients.
 
+`RetryPolicy.backoffMultiplier` must be finite and at least `1.0` (default: `2.0`). Policy construction rejects `NaN` and positive or negative infinity with `IllegalArgumentException`; replace these values with a finite multiplier before upgrading.
+
 Default behavior:
 
 - **Enabled by default.** Idempotent methods (`GET/HEAD/PUT/DELETE/OPTIONS`) are retried on `429`, `502`, `503`, and on pre-send transport failures (DNS, TCP connect, TLS handshake).
 - **`POST`/`PATCH` are never retried on a status code by default**, since the request may already have been applied server-side. Pre-send transport failures (before any byte is written) are still retried for these methods.
+- **Post-send transport failures require an idempotent method and a replayable request body.** One-shot bodies and bodies with unknown content length are not retried after a read timeout or an opaque transport failure, even for `PUT`. Their first pre-send failure may still be retried once because no body bytes have been written.
 - Up to `3` retries with decorrelated-jitter exponential backoff, honoring a server `Retry-After` header (capped at 60s).
 - **SSE / streaming requests bypass all automatic retry** because their bodies are not safely replayable. The SSE client also disables OkHttp's built-in connection recovery to prevent a streaming command POST from being replayed.
 
@@ -603,10 +608,10 @@ The `Sandbox.builder()` allows configuring the sandbox environment.
 
 | Parameter      | Description                              | Default                         |
 | -------------- | ---------------------------------------- | ------------------------------- |
-| `image`        | Docker image to use                      | One of image or snapshot ID |
+| `image`        | Docker image to use                      | Optional for snapshot restore or pool-only allocation |
 | `timeout`      | Automatic termination timeout            | 10 minutes                      |
-| `entrypoint`   | Container entrypoint command             | `["tail", "-f", "/dev/null"]`   |
-| `resource`     | CPU and memory limits                    | `{"cpu": "1", "memory": "2Gi"}` |
+| `entrypoint`   | Container entrypoint command             | `["tail", "-f", "/dev/null"]`, provider-defined for pool-only allocation |
+| `resource`     | CPU and memory limits                    | `{"cpu": "1", "memory": "2Gi"}`, provider-defined for pool-only allocation |
 | `env`          | Environment variables                    | Empty                           |
 | `metadata`     | Custom metadata tags                     | Empty                           |
 | `extensions`   | Opaque server-side extension parameters  | Empty                           |
@@ -619,6 +624,17 @@ The `Sandbox.builder()` allows configuring the sandbox environment.
 | `platform` | OS/architecture constraint | - |
 | `volumes` | Host, PVC, or OSSFS mounts | - |
 | `secureAccess` | Require endpoint access credentials | `false` |
+
+With a provider that supports pool-only allocation, pass `poolRef` via `.extension("poolRef", "...")` to `Sandbox.builder()`.
+
+```java
+Sandbox sandbox = Sandbox.builder()
+    .connectionConfig(config)
+    .extension("poolRef", "python-pool")
+    .build();
+```
+
+BatchSandbox also accepts `"*"` for controller selection. On Fast Sandbox, `poolRef` selects the resource pool and image-based creates still require an image.
 
 ::: warning
 Metadata keys under `opensandbox.io/` are reserved for system-managed labels and will be rejected by the server.
@@ -735,8 +751,8 @@ sandbox.credentialVault().create(
 
 See [Credential Vault](/guides/credential-vault) for auth types, binding guidance, and Git/curl examples.
 
-::: warning
-Credential Vault is unavailable for template-backed sandboxes: they have no sandbox-side egress sidecar. `sandbox.credentialVault()` throws for them.
+::: tip
+For template-backed sandboxes, `sandbox.credentialVault()` routes operations through the lifecycle control plane (`/sandboxes/{sandboxId}/credential-vault`) automatically instead of a sandbox-side egress sidecar.
 :::
 
 ## Fsb Template Management

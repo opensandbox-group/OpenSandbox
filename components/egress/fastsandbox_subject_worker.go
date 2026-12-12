@@ -20,11 +20,14 @@ import (
 	"errors"
 	"math"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
+	"github.com/alibaba/opensandbox/egress/pkg/dnsproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/revision"
@@ -41,7 +44,7 @@ const subjectLifecycleRetryDelay = 100 * time.Millisecond
 // few milliseconds of IPC would otherwise cost a full retry interval.
 const subjectReadyACKWait = 50 * time.Millisecond
 
-// All fields except done and immutable configuration are guarded by s.mu.
+// All fields except done, httpOrigins and immutable configuration are guarded by s.mu.
 // Only run uses client methods, including Pending: handlers never wait on its
 // mutex. Neither registry callbacks nor the worker acquire an action gate.
 type fastSandboxSubjectDrain struct {
@@ -53,7 +56,7 @@ type fastSandboxSubjectDrain struct {
 	// Unbounded: action intents are recorded only inside the serial actionGate,
 	// so growth is limited by action rate; stale intents are dropped before send.
 	// Child publication replaces the queue with the current replay set.
-	queue                []fastSandboxSubjectIntent
+	queue                subjectIntentQueue
 	degraded             map[string]bool
 	unknownVaults        map[subject.Subject]bool // live Vaults invalidated under the current registered fence
 	snapshotFailures     map[subject.Subject]bool // current committed inputs could not produce a replayable snapshot
@@ -65,6 +68,7 @@ type fastSandboxSubjectDrain struct {
 	registrations        map[subject.Subject]uint64                      // current registration instance, even when the fence is reused
 	authorityGenerations map[subject.Subject]uint64                      // suspend fence within each registration, guarded by s.mu
 	nextRegistration     uint64                                          // drain-wide monotonic sequence; never reset on Unload or child replacement
+	httpOrigins          sync.Map                                        // subject.Subject -> *dnsproxy.HTTPOrigins; writers hold s.mu
 	ackWaiters           map[subject.Subject]chan struct{}               // closed when the subject gains an ACK or retires; waiters re-check
 	readyWait            time.Duration                                   // data-plane-ready pre-gate wait bound; immutable after start
 
@@ -88,14 +92,17 @@ type fastSandboxSubjectIntent struct {
 	sourceAddresses     []netip.Addr // frozen attachment keys; never part of Target identity
 	epoch               *fastSandboxSubjectEpoch
 	snapshot            *fastSandboxSubjectSnapshot
+	writeACK            chan bool // optional, for this install only; never carried into replay
 	registration        uint64
 	authorityGeneration uint64
 	// Observation only: set when child publication rebuilt this intent. It is
 	// never consulted for validity, queue order, coalescing, ACK or retry.
-	replay bool
+	replay     bool
+	enqueuedAt time.Time
 }
 
 type fastSandboxSubjectSnapshot struct {
+	hasHTTPBinding             bool
 	payload                    []byte
 	digest                     [sha256.Size]byte
 	vaultRevision, policyEpoch int64
@@ -106,6 +113,7 @@ type fastSandboxSubjectACK struct {
 	fence               subject.Fencing
 	controlEpoch        string
 	digest              [sha256.Size]byte
+	emptySnapshot       *fastSandboxSubjectSnapshot // exact empty install; never retains a snapshot with credentials
 	registration        uint64
 	authorityGeneration uint64
 }
@@ -134,8 +142,8 @@ func (s *fastSandboxPolicyServer) setSubjectVaultEntryLocked(subj subject.Subjec
 	target := mustSubjectTarget(subj, fence)
 	d.dropInstallsLocked(target)   // never coalesce a recovery install ahead of suspend
 	d.authorityGenerations[subj]++ // also invalidate an install already outside s.mu
-	delete(d.acked, subj)
-	d.queue = append(d.queue, fastSandboxSubjectIntent{subj: subj, fence: fence, target: target, suspend: true, epoch: d.current, registration: d.registrations[subj]})
+	d.discardACKLocked(subj)
+	d.queue.push(fastSandboxSubjectIntent{subj: subj, fence: fence, target: target, suspend: true, epoch: d.current, registration: d.registrations[subj]})
 	d.signal()
 }
 
@@ -243,8 +251,9 @@ func (s *fastSandboxPolicyServer) publishSubjectClient(client *revision.SubjectL
 		d.tlsAdmission = true
 	}
 	d.current = &fastSandboxSubjectEpoch{client: client, handoff: handoff, ctx: ctx, cancel: cancel}
+	d.revokeAllHTTPOriginsLocked()
 	d.acked = make(map[subject.Subject]fastSandboxSubjectACK)
-	d.queue = nil // old process intents cannot apply to the new sequence owner
+	d.queue = subjectIntentQueue{} // old process intents cannot apply to the new sequence owner
 	d.degraded = make(map[string]bool)
 	subjects := make([]subject.Subject, 0, len(d.fences))
 	for subj := range d.fences {
@@ -252,10 +261,10 @@ func (s *fastSandboxPolicyServer) publishSubjectClient(client *revision.SubjectL
 	}
 	sort.Slice(subjects, func(i, j int) bool { return subjects[i] < subjects[j] })
 	for _, subj := range subjects {
-		queued := len(d.queue)
+		prior := d.queue.fifo.Back()
 		s.recordSubjectIntentLocked(subj, d.fences[subj], false)
-		for i := queued; i < len(d.queue); i++ {
-			d.queue[i].replay = true
+		if entry := d.queue.fifo.Back(); entry != nil && entry != prior {
+			entry.Value.(*fastSandboxSubjectIntent).replay = true
 		}
 		if snapshot := d.snapshots[subj]; snapshot != nil && s.subjectVaultAuthoritativeLocked(subj) {
 			d.enqueueInstallLocked(fastSandboxSubjectIntent{subj: subj, fence: d.fences[subj], target: mustSubjectTarget(subj, d.fences[subj]), epoch: d.current, snapshot: snapshot, registration: d.registrations[subj], replay: true})
@@ -271,8 +280,9 @@ func (s *fastSandboxPolicyServer) detachSubjectClient(client *revision.SubjectLi
 	if d != nil && d.current != nil && d.current.client == client {
 		d.current.cancel()
 		d.current = nil
+		d.revokeAllHTTPOriginsLocked()
 		d.acked = nil
-		d.queue = nil
+		d.queue = subjectIntentQueue{}
 		d.signal()
 	}
 }
@@ -292,6 +302,7 @@ func (s *fastSandboxPolicyServer) recordSubjectIntentLocked(subj subject.Subject
 		log.Warnf("subject %s: lifecycle target encoding failed", subj)
 		return
 	} // invalid/failed registrations have no IPC target
+	d.revokeHTTPOriginsLocked(subj)
 	registration := d.registrations[subj]
 	if unload {
 		d.dropInstallsLocked(target)
@@ -300,7 +311,7 @@ func (s *fastSandboxPolicyServer) recordSubjectIntentLocked(subj subject.Subject
 			delete(d.registrations, subj)
 			delete(d.authorityGenerations, subj)
 			delete(d.snapshots, subj)
-			delete(d.acked, subj)
+			d.discardACKLocked(subj)
 			delete(d.unknownVaults, subj)
 			delete(d.snapshotFailures, subj)
 			delete(d.revertPending, subj)
@@ -311,7 +322,7 @@ func (s *fastSandboxPolicyServer) recordSubjectIntentLocked(subj subject.Subject
 			d.dropInstallsLocked(mustSubjectTarget(subj, old))
 			delete(d.authorityGenerations, subj)
 			delete(d.snapshots, subj)
-			delete(d.acked, subj)
+			d.discardACKLocked(subj)
 			delete(d.unknownVaults, subj)
 			delete(d.snapshotFailures, subj)
 			delete(d.revertPending, subj)
@@ -328,7 +339,7 @@ func (s *fastSandboxPolicyServer) recordSubjectIntentLocked(subj subject.Subject
 			intent.sourceAddresses = []netip.Addr{address}
 		}
 	}
-	d.queue = append(d.queue, intent)
+	d.queue.push(intent)
 	d.signal()
 }
 
@@ -356,21 +367,50 @@ func (s *fastSandboxPolicyServer) recordBindingSnapshot(subj subject.Subject, fe
 // committed snapshot and recorded policy epoch are read here. In particular,
 // never call vaultValidationPolicy here (it acquires s.mu itself).
 func (s *fastSandboxPolicyServer) recordSubjectSnapshotLocked(subj subject.Subject, fence subject.Fencing) {
+	s.enqueueSubjectSnapshotLocked(subj, fence, nil)
+}
+
+func (s *fastSandboxPolicyServer) awaitVaultWriteACK(ctx context.Context, intent fastSandboxSubjectIntent) bool {
+	if intent.snapshot == nil || intent.epoch == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, subjectLifecycleDeadline)
+	defer cancel()
+	select {
+	case ok := <-intent.writeACK:
+		if !ok {
+			return false
+		}
+	case <-intent.epoch.ctx.Done():
+		return false
+	case <-ctx.Done():
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := s.subjectDrain
+	return d.current == intent.epoch && d.registrations[intent.subj] == intent.registration &&
+		d.authorityGenerations[intent.subj] == intent.authorityGeneration && d.snapshots[intent.subj] == intent.snapshot &&
+		s.subjectSnapshotAcknowledgedLocked(intent.subj, intent.fence)
+}
+
+func (s *fastSandboxPolicyServer) enqueueSubjectSnapshotLocked(subj subject.Subject, fence subject.Fencing, writeACK chan bool) fastSandboxSubjectIntent {
 	d := s.subjectDrain
 	if d == nil {
-		return
+		return fastSandboxSubjectIntent{}
 	}
 	if current, ok := d.fences[subj]; !ok || !current.Matches(fence) {
-		return
+		return fastSandboxSubjectIntent{}
 	}
 	if !s.subjectVaultAuthoritativeLocked(subj) {
-		return // retain the last payload; unrestored state is not committed empty
+		return fastSandboxSubjectIntent{} // retain the last payload; unrestored state is not committed empty
 	}
+	d.revokeHTTPOriginsLocked(subj)
 	// The registry itself has no capacity cap. Bound the observation mirror
 	// independently to the receiver's subject budget without failing SET.
 	if d.snapshots[subj] == nil && len(d.snapshots) >= fastSandboxRevisionMaxSubjects {
 		d.markSnapshotFailureLocked(subj, "subject_capacity_exhausted")
-		return
+		return fastSandboxSubjectIntent{}
 	}
 	var snapshot credentialvault.ActiveSnapshot
 	var err error
@@ -379,7 +419,7 @@ func (s *fastSandboxPolicyServer) recordSubjectSnapshotLocked(subj subject.Subje
 	}
 	if err != nil && !errors.Is(err, credentialvault.ErrNotFound) {
 		d.markSnapshotFailureLocked(subj, "subject_snapshot_invalid")
-		return
+		return fastSandboxSubjectIntent{}
 	}
 	var policyEpoch int64
 	if entry := s.policies[subj]; entry != nil {
@@ -388,17 +428,23 @@ func (s *fastSandboxPolicyServer) recordSubjectSnapshotLocked(subj subject.Subje
 	payload, err := credentialvault.MarshalDecisionSnapshot(snapshot, policyEpoch)
 	if err != nil {
 		d.markSnapshotFailureLocked(subj, "subject_snapshot_invalid")
-		return
+		return fastSandboxSubjectIntent{}
 	}
 	if len(payload) > defaultRevisionMaxSnapshotSize {
 		d.markSnapshotFailureLocked(subj, "subject_snapshot_too_large")
-		return
+		return fastSandboxSubjectIntent{}
 	}
 	frozen := &fastSandboxSubjectSnapshot{payload: payload, digest: sha256.Sum256(payload), vaultRevision: snapshot.Revision, policyEpoch: policyEpoch}
+	for _, binding := range snapshot.Bindings {
+		if slices.Contains(binding.Match.Schemes, "http") {
+			frozen.hasHTTPBinding = true
+			break
+		}
+	}
 	d.snapshots[subj] = frozen
 	delete(d.snapshotFailures, subj)
 	delete(d.unknownVaults, subj)
-	d.enqueueInstallLocked(fastSandboxSubjectIntent{subj: subj, fence: fence, target: mustSubjectTarget(subj, fence), epoch: d.current, snapshot: frozen, registration: d.registrations[subj]})
+	return d.enqueueInstallLocked(fastSandboxSubjectIntent{subj: subj, fence: fence, target: mustSubjectTarget(subj, fence), epoch: d.current, snapshot: frozen, writeACK: writeACK, registration: d.registrations[subj]})
 }
 
 // Called under s.mu. Keep the old replay payload, but never let its ACK stand
@@ -412,34 +458,34 @@ func (d *fastSandboxSubjectDrain) markSnapshotFailureLocked(subj subject.Subject
 }
 
 func (d *fastSandboxSubjectDrain) dropInstallsLocked(target revision.SubjectTarget) {
-	kept := d.queue[:0]
-	for _, intent := range d.queue {
-		if intent.snapshot == nil || intent.target != target {
-			kept = append(kept, intent)
-		}
+	entry := d.queue.installs[subject.Subject(target.SubjectKey)]
+	if entry != nil && entry.Value.(*fastSandboxSubjectIntent).target == target {
+		d.queue.remove(entry).finishWrite(false)
 	}
-	clear(d.queue[len(kept):])
-	d.queue = kept
 }
 
-func (d *fastSandboxSubjectDrain) enqueueInstallLocked(next fastSandboxSubjectIntent) {
+func (d *fastSandboxSubjectDrain) enqueueInstallLocked(next fastSandboxSubjectIntent) fastSandboxSubjectIntent {
 	next.authorityGeneration = d.authorityGenerations[next.subj]
-	for i, intent := range d.queue {
-		if intent.snapshot == nil || intent.subj != next.subj {
-			continue
-		}
+	next.enqueuedAt = time.Now()
+	if entry := d.queue.installs[next.subj]; entry != nil {
+		intent := entry.Value.(*fastSandboxSubjectIntent)
+		intent.finishWrite(false)
 		if intent.target == next.target && intent.epoch == next.epoch && intent.registration == next.registration {
-			d.queue[i] = next // same registration and child: preserve FIFO position
+			*intent = next
 			d.signal()
-			return
+			return next
 		}
-		// At most one generation per subject has queued installs: a
-		// generation change drops the old target first, so one drop suffices.
-		d.dropInstallsLocked(intent.target)
-		break // different registration/epoch: append after its Register
+		d.queue.remove(entry)
 	}
-	d.queue = append(d.queue, next)
+	d.queue.push(next)
 	d.signal()
+	return next
+}
+
+func (intent fastSandboxSubjectIntent) finishWrite(confirmed bool) {
+	if intent.writeACK != nil {
+		intent.writeACK <- confirmed // buffered; never waits for the HTTP handler
+	}
 }
 
 func (d *fastSandboxSubjectDrain) degradeLocked(reason string) {
@@ -634,7 +680,7 @@ func (d *fastSandboxSubjectDrain) run(ctx context.Context, s *fastSandboxPolicyS
 		}
 		s.mu.Lock()
 		epoch := d.current
-		if epoch == nil || len(d.queue) == 0 {
+		if epoch == nil || d.queue.fifo.Len() == 0 {
 			s.mu.Unlock()
 			if owner != epoch {
 				for _, installer := range installers {
@@ -652,10 +698,9 @@ func (d *fastSandboxSubjectDrain) run(ctx context.Context, s *fastSandboxPolicyS
 			}
 			continue
 		}
-		intent := d.queue[0]
-		d.queue[0] = fastSandboxSubjectIntent{}
-		d.queue = d.queue[1:]
+		intent := d.queue.remove(d.queue.fifo.Front())
 		valid := s.subjectIntentCurrentLocked(intent) && (intent.epoch == nil || intent.epoch == epoch)
+		observeQueueWait := valid && !intent.enqueuedAt.IsZero() && d.observeTransitionLocked(ctx, epoch)
 		if !valid && !intent.unload {
 			d.dropInstallsLocked(intent.target)
 		}
@@ -670,15 +715,21 @@ func (d *fastSandboxSubjectDrain) run(ctx context.Context, s *fastSandboxPolicyS
 			owner = epoch
 		}
 		if !valid {
+			intent.finishWrite(false)
 			continue
 		}
 		if intent.snapshot != nil {
 			if installer := installers[intent.target]; installer != nil && !retired[intent.target] {
+				if observeQueueWait {
+					telemetry.RecordCredentialVaultInstallQueueDuration(subjectTransition(intent), time.Since(intent.enqueuedAt))
+				}
 				if !d.install(ctx, s, epoch, intent, installer) {
 					installer.coordinator.Close()
 					delete(installers, intent.target)
 					retired[intent.target] = true
 				}
+			} else {
+				intent.finishWrite(false)
 			}
 			continue
 		}
@@ -743,7 +794,8 @@ func (d *fastSandboxSubjectDrain) run(ctx context.Context, s *fastSandboxPolicyS
 				// Rebind can still be between old Unload and new publication.
 				// Its token and queued Register also reserve the counter.
 				registered = registered || s.rebinds[intent.subj] != nil
-				for _, queued := range d.queue {
+				for entry := d.queue.fifo.Front(); entry != nil; entry = entry.Next() {
+					queued := entry.Value.(*fastSandboxSubjectIntent)
 					if queued.subj == intent.subj && !queued.unload && queued.snapshot == nil && (queued.epoch == nil || queued.epoch == epoch) {
 						registered = true
 						break
@@ -917,16 +969,26 @@ func (d *fastSandboxSubjectDrain) install(ctx context.Context, s *fastSandboxPol
 		aborted := errors.Is(err, revision.ErrPrepareRejected)
 		s.mu.Lock()
 		observe := d.observeTransitionLocked(ctx, epoch)
+		acknowledged := false
 		if d.current == epoch {
-			if installed && s.subjectIntentCurrentLocked(intent) && intent.authorityGeneration == d.authorityGenerations[intent.subj] {
+			if installed && s.subjectIntentCurrentLocked(intent) && intent.registration == d.registrations[intent.subj] && intent.authorityGeneration == d.authorityGenerations[intent.subj] {
 				// A newer mirror may already exist. Stamp only the acknowledged
 				// intent, so that successor remains gated until its own ACK.
 				// The addon sees the receiver's child-global epoch, not the
 				// coordinator-local one returned by Apply after a rebind.
 				wire := candidate
 				wire.DecisionEpoch += installer.transport.base
-				d.acked[intent.subj] = fastSandboxSubjectACK{identity: wire, fence: intent.fence, controlEpoch: epoch.handoff.ControlGeneration, digest: intent.snapshot.digest, registration: intent.registration, authorityGeneration: intent.authorityGeneration}
+				ack := fastSandboxSubjectACK{identity: wire, fence: intent.fence, controlEpoch: epoch.handoff.ControlGeneration, digest: intent.snapshot.digest, registration: intent.registration, authorityGeneration: intent.authorityGeneration}
+				if intent.snapshot.vaultRevision == 0 {
+					ack.emptySnapshot = intent.snapshot
+				}
+				d.revokeHTTPOriginsLocked(intent.subj)
+				if d.tlsAdmission && intent.snapshot.hasHTTPBinding && d.snapshots[intent.subj] == intent.snapshot {
+					d.httpOrigins.Store(intent.subj, dnsproxy.NewHTTPOrigins())
+				}
+				d.acked[intent.subj] = ack
 				d.wakeACKWaitersLocked(intent.subj)
+				acknowledged = true
 			}
 			if installed || terminal {
 				delete(d.degraded, "subject_ipc_unavailable")
@@ -939,7 +1001,7 @@ func (d *fastSandboxSubjectDrain) install(ctx context.Context, s *fastSandboxPol
 				// even when the rejected payload has the same digest. A late result
 				// from a retired registration must not revoke its successor's ACK.
 				if d.acked[intent.subj].registration == intent.registration {
-					delete(d.acked, intent.subj)
+					d.discardACKLocked(intent.subj)
 				}
 				d.dropInstallsLocked(intent.target)
 			}
@@ -950,9 +1012,11 @@ func (d *fastSandboxSubjectDrain) install(ctx context.Context, s *fastSandboxPol
 			telemetry.RecordCredentialVaultTransition(subjectTransition(intent), subjectInstallResult(installer, err, installed), elapsed)
 		}
 		if terminal {
+			intent.finishWrite(false)
 			return false
 		}
 		if (err == nil || aborted) && !retry {
+			intent.finishWrite(acknowledged)
 			return true
 		}
 		timer := time.NewTimer(subjectLifecycleRetryDelay)
@@ -975,6 +1039,7 @@ func (d *fastSandboxSubjectDrain) install(ctx context.Context, s *fastSandboxPol
 			if !current {
 				stop()
 				cancel()
+				intent.finishWrite(false)
 				return true
 			}
 			started = time.Now()
@@ -1000,10 +1065,10 @@ func (d *fastSandboxSubjectDrain) retryInstallLocked(s *fastSandboxPolicyServer,
 	if d.current != epoch || !s.subjectIntentCurrentLocked(intent) {
 		return false
 	}
-	for _, queued := range d.queue {
-		if queued.snapshot != nil && queued.target == intent.target && queued.epoch == intent.epoch {
-			return false
-		}
+	entry := d.queue.installs[intent.subj]
+	if entry == nil {
+		return true
 	}
-	return true
+	queued := entry.Value.(*fastSandboxSubjectIntent)
+	return queued.target != intent.target || queued.epoch != intent.epoch
 }

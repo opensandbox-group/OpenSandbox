@@ -86,15 +86,22 @@ func TestDenyFirstInstallFailClosedShape(t *testing.T) {
 
 	// master chain is fail-closed: ACCEPT policy with an unmarked-drop tail
 	// (the forward path never issues an explicit accept — bridge-netfilter
-	// semantics), plus the prerouting mark hook chain
+	// semantics), plus O(1) verdict maps and the prerouting mark hook chain
+	require.Contains(t, script, "add map inet opensandbox-fast-sandbox dispatch_v4 { type ipv4_addr : verdict; }")
+	require.Contains(t, script, "add map inet opensandbox-fast-sandbox dispatch_v6 { type ipv6_addr : verdict; }")
+	require.Contains(t, script, "add map inet opensandbox-fast-sandbox marking_v4 { type ipv4_addr : verdict; }")
+	require.Contains(t, script, "add map inet opensandbox-fast-sandbox marking_v6 { type ipv6_addr : verdict; }")
 	require.Contains(t, script, "add chain inet opensandbox-fast-sandbox dispatch { type filter hook forward priority 0; policy accept; }")
 	require.Contains(t, script, "add chain inet opensandbox-fast-sandbox marking { type filter hook prerouting priority 0; }")
+	require.Contains(t, script, "add rule inet opensandbox-fast-sandbox dispatch ip saddr vmap @dispatch_v4")
+	require.Contains(t, script, "add rule inet opensandbox-fast-sandbox dispatch ip6 saddr vmap @dispatch_v6")
+	require.Contains(t, script, "add rule inet opensandbox-fast-sandbox marking ip saddr vmap @marking_v4")
+	require.Contains(t, script, "add rule inet opensandbox-fast-sandbox marking ip6 saddr vmap @marking_v6")
 	require.Contains(t, script, "delete table inet opensandbox-fast-sandbox")
 	require.Contains(t, script, "add rule inet opensandbox-fast-sandbox dispatch meta mark & 0x2 != 0x2 drop")
-	require.Contains(t, script, "ip saddr 10.0.0.5 jump")
-	require.Contains(t, script, `add rule inet opensandbox-fast-sandbox dispatch ip saddr 10.0.0.5 jump subj_s_u_1`)
-	// the prerouting mark jump reaches the subject's mark chain
-	require.Contains(t, script, `add rule inet opensandbox-fast-sandbox marking ip saddr 10.0.0.5 jump mark_s_u_1`)
+	require.Contains(t, script, "add element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.5 : jump subj_s_u_1 }")
+	// the prerouting mark vmap reaches the subject's mark chain
+	require.Contains(t, script, "add element inet opensandbox-fast-sandbox marking_v4 { 10.0.0.5 : jump mark_s_u_1 }")
 	// subject chains exist; deny-first = no mark rules, drop-only forward chain
 	require.Contains(t, script, "subj_s_u_1")
 	require.Contains(t, script, "mark_s_u_1")
@@ -108,7 +115,8 @@ func TestDenyFirstInstallFailClosedShape(t *testing.T) {
 	require.NoError(t, a.ApplyDenyFirst(ctx, s2, testSlot("u-2", "10.0.0.6")))
 	script2 := runner.last()
 	assert.NotContains(t, script2, "delete table inet opensandbox-fast-sandbox", "table must not be recreated")
-	require.Contains(t, script2, `add rule inet opensandbox-fast-sandbox dispatch ip saddr 10.0.0.6 jump subj_s_u_2`)
+	require.Contains(t, script2, "add element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.6 : jump subj_s_u_2 }")
+	require.Contains(t, script2, "add element inet opensandbox-fast-sandbox marking_v4 { 10.0.0.6 : jump mark_s_u_2 }")
 	require.Equal(t, 2, runner.count())
 }
 
@@ -260,7 +268,7 @@ func TestAddResolvedIPsRejectsDenyFirstSubject(t *testing.T) {
 	require.False(t, tracked)
 }
 
-func TestRemoveRebuildsTable(t *testing.T) {
+func TestRemoveIncrementalVmap(t *testing.T) {
 	runner := &fakeRunner{}
 	a := NewApplier(runner.Run)
 	ctx := context.Background()
@@ -276,25 +284,45 @@ func TestRemoveRebuildsTable(t *testing.T) {
 	runner.scripts = nil
 	runner.mu.Unlock()
 
-	// nft deletes rules only by handle and verdict maps cannot jump to
-	// chains, so Remove rebuilds the whole table: header + remaining subjects
-	// (subject 2 keeps its full policy, subject 1 is gone).
+	// O(1) removal deletes only s1's master vmap elements, chains, and sets
+	// in strict reference-release order — zero delete table, zero touches to s2.
 	require.NoError(t, a.Remove(ctx, s1))
+	require.Equal(t, 1, runner.count(), "incremental remove must be a single nft transaction")
 	script := runner.last()
-	require.Contains(t, script, "delete table inet opensandbox-fast-sandbox")
-	require.Contains(t, script, "8.8.8.8")
-	assert.NotContains(t, script, "subj_s_u_1", "removed subject must not reappear in the rebuild")
-	assert.NotContains(t, script, "10.0.0.5", "removed subject's dispatch must not reappear")
+	assert.NotContains(t, script, "delete table inet opensandbox-fast-sandbox")
+	assert.NotContains(t, script, "subj_s_u_2")
+	assert.NotContains(t, script, "8.8.8.8")
+	delDispatch := "delete element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.5 }"
+	delMarking := "delete element inet opensandbox-fast-sandbox marking_v4 { 10.0.0.5 }"
+	flushSubj := "flush chain inet opensandbox-fast-sandbox subj_s_u_1"
+	delSubj := "delete chain inet opensandbox-fast-sandbox subj_s_u_1"
+	flushMark := "flush chain inet opensandbox-fast-sandbox mark_s_u_1"
+	delMark := "delete chain inet opensandbox-fast-sandbox mark_s_u_1"
+	delAllowV4 := "delete set inet opensandbox-fast-sandbox subj_s_u_1_allow_v4"
+	delDynV6 := "delete set inet opensandbox-fast-sandbox subj_s_u_1_dyn_v6"
+	for _, want := range []string{delDispatch, delMarking, flushSubj, delSubj, flushMark, delMark, delAllowV4, delDynV6} {
+		require.Contains(t, script, want)
+	}
+	// Reference-release order: elements -> flush/delete chains -> delete sets.
+	require.Less(t, strings.Index(script, delDispatch), strings.Index(script, delSubj))
+	require.Less(t, strings.Index(script, delMarking), strings.Index(script, delMark))
+	require.Less(t, strings.Index(script, flushSubj), strings.Index(script, delSubj))
+	require.Less(t, strings.Index(script, flushMark), strings.Index(script, delMark))
+	require.Less(t, strings.Index(script, delSubj), strings.Index(script, delAllowV4))
+	require.Less(t, strings.Index(script, delMark), strings.Index(script, delDynV6))
 
-	// last subject removed: swap in the empty master drop chain (fail closed)
+	// Last subject removed: also O(1) incremental, leaving the fail-closed master
+	// table and empty vmaps intact.
 	require.NoError(t, a.Remove(ctx, s2))
 	script = runner.last()
-	require.Contains(t, script, "add chain inet opensandbox-fast-sandbox dispatch { type filter hook forward priority 0; policy accept; }")
-	assert.NotContains(t, script, "subj_s_u_2", "no subjects may remain after removing the last one")
+	assert.NotContains(t, script, "delete table inet opensandbox-fast-sandbox")
+	require.Contains(t, script, "delete element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.6 }")
+	require.Contains(t, script, "delete chain inet opensandbox-fast-sandbox subj_s_u_2")
 
+	// Removing an already-removed subject is a no-op (no nft call).
+	before := runner.count()
 	require.NoError(t, a.Remove(ctx, s2))
-	script = runner.last()
-	require.Contains(t, script, "delete table inet opensandbox-fast-sandbox")
+	require.Equal(t, before, runner.count())
 }
 
 func TestRemoveKeepsRemainingSubjectsLeases(t *testing.T) {
@@ -317,15 +345,33 @@ func TestRemoveKeepsRemainingSubjectsLeases(t *testing.T) {
 	}))
 	a.states[kept].dyn[netip.MustParseAddr("192.0.2.9")] = now.Add(-time.Second)
 
+	// Normal O(1) incremental remove does not touch kept's dynamic sets at all.
 	now = now.Add(20*time.Second + 500*time.Millisecond)
 	require.NoError(t, a.Remove(ctx, removed))
 	script := runner.last()
+	assert.NotContains(t, script, "delete table")
+	assert.NotContains(t, script, "subj_s_u_2")
+	require.Contains(t, a.states[kept].dyn, netip.MustParseAddr("192.0.2.1"))
+
+	// On unexpected incremental remove failure, fallback rebuild preserves kept's
+	// unexpired leases with remaining TTL and omits expired leases.
+	removed2 := subject.FromSandboxUID("u-3")
+	require.NoError(t, a.ApplyDenyFirst(ctx, removed2, testSlot("u-3", "10.0.0.7")))
+	runner.fail = func(script string) error {
+		if strings.Contains(script, "delete element inet opensandbox-fast-sandbox dispatch_v4") {
+			return nftMissingObjectError("delete element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.7 }")
+		}
+		return nil
+	}
+	require.NoError(t, a.Remove(ctx, removed2))
+	script = runner.last()
+	require.Contains(t, script, "delete table inet opensandbox-fast-sandbox")
 	require.Contains(t, script, fmt.Sprintf("add element inet %s %s { 192.0.2.1 timeout 40s }", TableName, dynSetName(kept, "v4")))
 	require.Contains(t, script, fmt.Sprintf("add element inet %s %s { 2001:db8::1 timeout 340s }", TableName, dynSetName(kept, "v6")))
 	assert.NotContains(t, script, "192.0.2.9", "an expired lease must not be re-added")
 }
 
-// Retain removal ownership after failure so retries cannot leave stale first-match rules ahead of successors.
+// Retain removal ownership after failure so retries cannot leave stale vmap entries ahead of successors.
 func TestRemoveFailureStaysRetryable(t *testing.T) {
 	runner := &fakeRunner{}
 	a := NewApplier(runner.Run)
@@ -345,18 +391,18 @@ func TestRemoveFailureStaysRetryable(t *testing.T) {
 	a.mu.Unlock()
 	require.True(t, stillInstalled, "a failed removal must keep the subject retryable")
 
-	// the retry re-emits a real rebuild (header + remaining subject) instead
-	// of short-circuiting
+	// the retry re-emits the O(1) incremental remove instead of short-circuiting
 	runner.mu.Lock()
 	runner.fail = nil
 	runner.mu.Unlock()
 	before := runner.count()
 	require.NoError(t, a.Remove(ctx, s1))
-	assert.Greater(t, runner.count(), before, "the retry must re-run the nft transaction")
+	assert.Equal(t, before+1, runner.count(), "the retry must run one O(1) nft transaction")
 	script := runner.last()
-	require.Contains(t, script, "delete table inet opensandbox-fast-sandbox")
-	require.Contains(t, script, "subj_s_u_2")
-	assert.NotContains(t, script, "subj_s_u_1")
+	assert.NotContains(t, script, "delete table inet opensandbox-fast-sandbox")
+	require.Contains(t, script, "delete element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.5 }")
+	require.Contains(t, script, "delete chain inet opensandbox-fast-sandbox subj_s_u_1")
+	assert.NotContains(t, script, "subj_s_u_2")
 
 	// and the subject is gone for good: a further Remove is a genuine no-op
 	before = runner.count()
@@ -393,7 +439,7 @@ func TestApplyAlwaysRulesReloadRebuildsTable(t *testing.T) {
 	require.Contains(t, script, "add rule inet opensandbox-fast-sandbox subj_s_u_1 drop", "deny-first subject keeps its bare drop")
 	assert.NotContains(t, script, "192.0.2.1", "DNS-learned leases must be dropped with the table (sidecar parity: a tightened overlay must not keep revoked domains authorized)")
 
-	// the applier adopted the reloaded policy: a later Remove rebuild (which
+	// the applier adopted the reloaded policy: a later fallback rebuild (which
 	// re-emits subjects from in-memory state) carries it too
 	a.mu.Lock()
 	adopted := a.subjects[active].pol
@@ -401,9 +447,15 @@ func TestApplyAlwaysRulesReloadRebuildsTable(t *testing.T) {
 	require.Same(t, merged, adopted)
 	runner.mu.Lock()
 	runner.scripts = nil
+	runner.fail = func(script string) error {
+		if strings.Contains(script, "delete element inet opensandbox-fast-sandbox dispatch_v4") {
+			return nftMissingObjectError("delete element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.5 }")
+		}
+		return nil
+	}
 	runner.mu.Unlock()
 	require.NoError(t, a.Remove(ctx, denyFirst))
-	require.Contains(t, runner.last(), "203.0.113.0/24", "rebuilds reuse the reloaded policy")
+	require.Contains(t, runner.last(), "203.0.113.0/24", "fallback rebuilds reuse the reloaded policy")
 }
 
 func TestApplyAlwaysRulesReloadFailureStaysRetryable(t *testing.T) {
@@ -503,15 +555,19 @@ func TestDenyFirstResetsOnReRegistration(t *testing.T) {
 	script := runner.last()
 	require.Contains(t, script, "flush chain inet opensandbox-fast-sandbox subj_s_u_1")
 	require.Contains(t, script, "flush set inet opensandbox-fast-sandbox subj_s_u_1_dyn_v4", "DNS leases must be wiped on rebind")
-	require.Contains(t, script, `add rule inet opensandbox-fast-sandbox dispatch ip saddr 10.0.0.5 jump subj_s_u_1`, "dispatch re-added")
+	require.Contains(t, script, "add element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.5 : jump subj_s_u_1 }", "dispatch element re-added")
+	assert.NotContains(t, script, "delete element", "same attachment must not emit spurious delete element")
 	assert.NotContains(t, script, "8.8.8.8", "old policy must not survive a rebind")
 	assert.NotContains(t, script, "1.1.1.1", "old DNS lease must not survive a rebind")
 	assert.NotContains(t, script, "delete table inet opensandbox-fast-sandbox", "reset must not touch other subjects")
 
 	// the applier's in-memory state is deny-first again: removal deletes the
+	// subject incrementally in O(1) without rebuilding the table
 	require.NoError(t, a.Remove(ctx, s))
 	script = runner.last()
-	require.Contains(t, script, "delete table inet opensandbox-fast-sandbox")
+	assert.NotContains(t, script, "delete table inet opensandbox-fast-sandbox")
+	require.Contains(t, script, "delete element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.5 }")
+	require.Contains(t, script, "delete chain inet opensandbox-fast-sandbox subj_s_u_1")
 }
 
 func TestApplyResetKeepsEmptyMasterDropChain(t *testing.T) {
@@ -553,13 +609,20 @@ func TestApplyDenyFirstReRegistersWithNewAttachment(t *testing.T) {
 	runner.mu.Unlock()
 
 	// rebind with a moved veth/IP: deny-first re-registration resets the
-	// subject (flush + new dispatch rule) WITHOUT recreating the table
+	// subject (flush + delete stale vmap entries + add new vmap entries)
+	// WITHOUT recreating the table
 	att2 := testSlot("u-1", "10.0.0.9")
 	att2.HostVeth = "veth-new"
 	require.NoError(t, a.ApplyDenyFirst(ctx, s, att2))
 	script := runner.last()
 	require.Contains(t, script, "flush chain inet opensandbox-fast-sandbox subj_s_u_1")
-	require.Contains(t, script, `add rule inet opensandbox-fast-sandbox dispatch ip saddr 10.0.0.9 jump subj_s_u_1`)
+	delOld := "delete element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.5 }"
+	addNew := "add element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.9 : jump subj_s_u_1 }"
+	require.Contains(t, script, delOld)
+	require.Contains(t, script, "delete element inet opensandbox-fast-sandbox marking_v4 { 10.0.0.5 }")
+	require.Contains(t, script, addNew)
+	require.Contains(t, script, "add element inet opensandbox-fast-sandbox marking_v4 { 10.0.0.9 : jump mark_s_u_1 }")
+	require.Less(t, strings.Index(script, delOld), strings.Index(script, addNew))
 	assert.NotContains(t, script, "delete table", "rebind must not recreate the table")
 
 	// unknown subject rejected on deny-first? No: deny-first installs; only
@@ -613,11 +676,17 @@ func TestMarkBasedAllowShapes(t *testing.T) {
 	assert.NotContains(t, script, "meta mark set", "deny-first must not mark anything")
 }
 
-func TestWriteDispatchRuleV6(t *testing.T) {
+func TestWriteDispatchElementsV6(t *testing.T) {
 	var b strings.Builder
-	writeDispatchRule(&b, subject.FromSandboxUID("u-1"), testSlot("u-1", "fd00::5"), 0)
-	require.Contains(t, b.String(), `add rule inet opensandbox-fast-sandbox dispatch ip6 saddr fd00::5 jump subj_s_u_1`)
-	require.Contains(t, b.String(), `add rule inet opensandbox-fast-sandbox marking ip6 saddr fd00::5 jump mark_s_u_1`)
+	att := actionhandler.NetworkAttachment{
+		IP:      netip.MustParseAddr("fd00::5"),
+		Gateway: netip.MustParseAddr("fd00::1"),
+	}
+	writeDispatchElements(&b, subject.FromSandboxUID("u-1"), att, 18081)
+	require.Contains(t, b.String(), "add element inet opensandbox-fast-sandbox dispatch_v6 { fd00::5 : jump subj_s_u_1 }")
+	require.Contains(t, b.String(), "add element inet opensandbox-fast-sandbox marking_v6 { fd00::5 : jump mark_s_u_1 }")
+	require.Contains(t, b.String(), "add element inet opensandbox-fast-sandbox mitm_input_v6 { fd00::5 : jump subj_s_u_1_in }")
+	require.Contains(t, b.String(), "add element inet opensandbox-fast-sandbox mitm_gw_drop_v6 { fd00::5 . fd00::1 }")
 }
 
 func TestIifnameBindingInDispatchRule(t *testing.T) {
@@ -627,16 +696,16 @@ func TestIifnameBindingInDispatchRule(t *testing.T) {
 	ctx := context.Background()
 
 	require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot("u-1", "10.0.0.5")))
-	require.Contains(t, runner.last(), `add rule inet opensandbox-fast-sandbox dispatch ip saddr 10.0.0.5 jump subj_s_u_1`)
+	require.Contains(t, runner.last(), "add element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.5 : jump subj_s_u_1 }")
 
 	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"8.8.8.8"}]}`)
 	require.NoError(t, err)
 	require.NoError(t, a.ApplyPolicy(ctx, s, pol))
-	require.NotContains(t, runner.last(), "add rule inet opensandbox-fast-sandbox dispatch", "swap must not duplicate the dispatch rule")
+	require.NotContains(t, runner.last(), "add element inet opensandbox-fast-sandbox dispatch_v4", "swap must not duplicate the dispatch element")
 
-	// rebind re-adds the dispatch rule for the (possibly changed) slot
+	// rebind re-adds the dispatch element for the (possibly changed) slot
 	require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot("u-1", "10.0.0.5")))
-	require.Contains(t, runner.last(), `add rule inet opensandbox-fast-sandbox dispatch ip saddr 10.0.0.5 jump subj_s_u_1`)
+	require.Contains(t, runner.last(), "add element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.5 : jump subj_s_u_1 }")
 }
 
 // TestApplyDenyFirstMissingTableFallback: the first install on a fresh table
@@ -734,9 +803,12 @@ func TestDoHRulesSurviveRebuild(t *testing.T) {
 	ctx := context.Background()
 	s := subject.FromSandboxUID("u-1")
 	require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot("u-1", "10.0.0.5")))
+	// O(1) Remove does not rebuild the table, leaving global DoH rules untouched.
 	require.NoError(t, a.Remove(ctx, s))
-	require.Contains(t, runner.last(), "add set inet opensandbox-fast-sandbox doh_block_v4", "empty-table swap must keep DoH rules")
+	assert.NotContains(t, runner.last(), "delete table", "incremental remove must leave table and DoH rules untouched")
+	assert.NotContains(t, runner.last(), "doh_block")
 	require.NoError(t, a.ApplyReset(ctx))
+	require.Contains(t, runner.last(), "add set inet opensandbox-fast-sandbox doh_block_v4", "reset must keep DoH sets")
 	require.Contains(t, runner.last(), "add rule inet opensandbox-fast-sandbox dispatch ip daddr @doh_block_v4 tcp dport 443 drop", "reset must keep DoH rules")
 }
 
@@ -749,12 +821,20 @@ func TestInputChainInstalledWithMITM(t *testing.T) {
 	require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot("u-1", "10.0.0.5")))
 
 	script := runner.last()
+	require.Contains(t, script, "add map inet opensandbox-fast-sandbox mitm_input_v4 { type ipv4_addr : verdict; }")
+	require.Contains(t, script, "add map inet opensandbox-fast-sandbox mitm_input_v6 { type ipv6_addr : verdict; }")
+	require.Contains(t, script, "add set inet opensandbox-fast-sandbox mitm_gw_drop_v4 { type ipv4_addr . ipv4_addr; }")
+	require.Contains(t, script, "add set inet opensandbox-fast-sandbox mitm_gw_drop_v6 { type ipv6_addr . ipv6_addr; }")
 	require.Contains(t, script, "add chain inet opensandbox-fast-sandbox input { type filter hook input priority 0; policy accept; }")
 	require.Contains(t, script, "add chain inet opensandbox-fast-sandbox subj_s_u_1_in")
-	require.Contains(t, script, `add rule inet opensandbox-fast-sandbox input ip saddr 10.0.0.5 tcp dport 18081 ct status dnat jump subj_s_u_1_in`)
+	require.Contains(t, script, "add rule inet opensandbox-fast-sandbox input tcp dport 18081 ct status dnat ip saddr vmap @mitm_input_v4")
+	require.Contains(t, script, "add rule inet opensandbox-fast-sandbox input tcp dport 18081 ct status dnat ip6 saddr vmap @mitm_input_v6")
+	require.Contains(t, script, "add element inet opensandbox-fast-sandbox mitm_input_v4 { 10.0.0.5 : jump subj_s_u_1_in }")
 	// a direct (non-DNATed) connection to the mitm port must be dropped —
 	// default-allow sandboxes must not bypass the transparent interception
-	require.Contains(t, script, `add rule inet opensandbox-fast-sandbox input ip saddr 10.0.0.5 ip daddr 10.0.0.1 tcp dport 18081 drop`)
+	require.Contains(t, script, "add rule inet opensandbox-fast-sandbox input ip saddr . ip daddr @mitm_gw_drop_v4 tcp dport 18081 drop")
+	require.Contains(t, script, "add rule inet opensandbox-fast-sandbox input ip6 saddr . ip6 daddr @mitm_gw_drop_v6 tcp dport 18081 drop")
+	require.Contains(t, script, "add element inet opensandbox-fast-sandbox mitm_gw_drop_v4 { 10.0.0.5 . 10.0.0.1 }")
 	// verdicts match the conntrack ORIGINAL destination (the DNATed dst is
 	// the local mitm port)
 	require.Contains(t, script, "add rule inet opensandbox-fast-sandbox subj_s_u_1_in ct original ip daddr @subj_s_u_1_deny_v4 drop")
@@ -916,17 +996,18 @@ func TestUpstreamProxyLearnedIPsSurviveRebuild(t *testing.T) {
 	require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot("u-1", "10.0.0.5")))
 	require.NoError(t, a.AddUpstreamProxyIPs(ctx, []nftables.ResolvedIP{{Addr: netip.MustParseAddr("10.9.9.9"), TTL: time.Minute}}))
 
-	// subject removal rebuilds the whole table from in-memory state
+	// O(1) subject removal leaves the upstream proxy sets untouched; startup
+	// reset (and fallback rebuilds) re-seed both literal and learned elements.
 	require.NoError(t, a.Remove(ctx, s))
+	assert.NotContains(t, runner.last(), "delete table", "incremental remove must not touch global upstream proxy sets")
+	assert.NotContains(t, runner.last(), "upstream_proxy")
+
+	// startup reset re-seeds literal and learned elements
+	require.NoError(t, a.ApplyReset(ctx))
 	script := runner.last()
 	require.Contains(t, script, "add element inet opensandbox-fast-sandbox upstream_proxy_v4 { 10.1.2.3 }\n", "literal seed must survive")
 	require.Contains(t, script, "add element inet opensandbox-fast-sandbox upstream_proxy_v4 { 10.9.9.9 }\n", "learned element must be re-seeded (permanent)")
 	require.Contains(t, script, "add rule inet opensandbox-fast-sandbox dispatch ip daddr @upstream_proxy_v4 tcp dport 3128 drop", "drop rule must survive")
-
-	// startup reset likewise
-	require.NoError(t, a.ApplyReset(ctx))
-	require.Contains(t, runner.last(), "add element inet opensandbox-fast-sandbox upstream_proxy_v4 { 10.9.9.9 }\n")
-	require.Contains(t, runner.last(), "add element inet opensandbox-fast-sandbox upstream_proxy_v4 { 10.1.2.3 }\n")
 }
 
 // TestSyncUpstreamProxyIPs: the refresh loop's sync is the expiry mechanism
@@ -1175,7 +1256,12 @@ func TestPortScopedApplyFailureKeepsDenyFirst(t *testing.T) {
 	require.Error(t, a.ApplyPolicy(ctx, s, pol))
 	assert.Nil(t, a.subjects[s].pol)
 	runner.fail = nil
+	// O(1) Remove only deletes other; s stays deny-first untouched.
 	require.NoError(t, a.Remove(ctx, other))
+	assert.NotContains(t, runner.last(), "delete table")
+	assert.NotContains(t, runner.last(), "subj_s_u_1")
+	// A full rebuild (always-rules reload) re-emits s in deny-first state.
+	require.NoError(t, a.ApplyAlwaysRulesReload(ctx, nil, map[subject.Subject]*policy.NetworkPolicy{s: pol}))
 	script := runner.last()
 	require.Contains(t, script, "add rule inet opensandbox-fast-sandbox subj_s_u_1 drop")
 	require.Contains(t, script, "add rule inet opensandbox-fast-sandbox subj_s_u_1_in drop")
@@ -1265,14 +1351,11 @@ func TestPortScopedPolicyLifecycle(t *testing.T) {
 
 			require.NoError(t, a.Remove(ctx, other))
 			script := runner.last()
-			require.Contains(t, script, "ip daddr 10.0.0.9 tcp dport { 8443 } meta mark set 0x2")
-			require.Contains(t, script, "tcp dport { 25 } drop")
-			assert.NotContains(t, script, "tcp dport { 443 }")
-			assert.NotContains(t, script, "subj_s_u_2")
-			if mitmPort > 0 {
-				require.Contains(t, script, "ct original ip daddr 10.0.0.9 meta l4proto tcp ct original proto-dst { 8443 } accept")
-				require.Contains(t, script, "meta l4proto tcp ct original proto-dst { 25 } drop")
-			}
+			assert.NotContains(t, script, "delete table")
+			require.Contains(t, script, "delete element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.6 }")
+			require.Contains(t, script, "delete chain inet opensandbox-fast-sandbox subj_s_u_2")
+			assert.NotContains(t, script, "subj_s_u_1")
+			assert.Same(t, old, a.subjects[s].pol)
 
 			before = runner.count()
 			require.NoError(t, a.ApplyPolicy(ctx, s, next))
@@ -1296,6 +1379,8 @@ func TestPortScopedPolicyLifecycle(t *testing.T) {
 			assert.NotContains(t, script, "meta mark set")
 			assert.NotContains(t, script, "tcp dport { 443 }")
 			require.Contains(t, script, "flush set inet opensandbox-fast-sandbox subj_s_u_1_dyn_v4")
+			require.Contains(t, script, "delete element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.5 }")
+			require.Contains(t, script, "add element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.7 : jump subj_s_u_1 }")
 			assert.Nil(t, a.subjects[s].pol)
 			assert.NotContains(t, a.states, s)
 			require.NoError(t, a.ApplyPolicy(ctx, s, nil))
@@ -1304,8 +1389,9 @@ func TestPortScopedPolicyLifecycle(t *testing.T) {
 			assert.Equal(t, policy.ActionDeny, a.subjects[s].pol.DefaultAction)
 			assert.Empty(t, a.subjects[s].pol.Egress)
 			require.NoError(t, a.Remove(ctx, s))
-			assert.NotContains(t, runner.last(), "subj_s_u_1")
-			require.Contains(t, runner.last(), "dispatch meta mark & 0x2 != 0x2 drop")
+			assert.NotContains(t, runner.last(), "delete table")
+			require.Contains(t, runner.last(), "delete element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.7 }")
+			require.Contains(t, runner.last(), "delete chain inet opensandbox-fast-sandbox subj_s_u_1")
 		})
 	}
 }
@@ -1325,11 +1411,17 @@ func TestPortScopedSubjectIsolation(t *testing.T) {
 	}
 	require.NoError(t, a.Remove(ctx, subject.FromSandboxUID("u-1")))
 	script := runner.last()
-	require.Contains(t, script, "ip saddr 10.0.0.6 jump mark_s_u_2")
-	require.Contains(t, script, "mark_s_u_2 tcp dport { 8443 } meta mark set 0x2")
-	require.Contains(t, script, "subj_s_u_2_in meta l4proto tcp ct original proto-dst { 8443 } accept")
-	assert.NotContains(t, script, "{ 443 }")
-	assert.NotContains(t, script, "subj_s_u_1")
+	assert.NotContains(t, script, "delete table")
+	require.Contains(t, script, "delete element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.5 }")
+	require.Contains(t, script, "delete element inet opensandbox-fast-sandbox marking_v4 { 10.0.0.5 }")
+	require.Contains(t, script, "delete element inet opensandbox-fast-sandbox mitm_input_v4 { 10.0.0.5 }")
+	require.Contains(t, script, "delete element inet opensandbox-fast-sandbox mitm_gw_drop_v4 { 10.0.0.5 . 10.0.0.1 }")
+	require.Contains(t, script, "delete chain inet opensandbox-fast-sandbox subj_s_u_1")
+	require.Contains(t, script, "delete chain inet opensandbox-fast-sandbox mark_s_u_1")
+	require.Contains(t, script, "delete chain inet opensandbox-fast-sandbox subj_s_u_1_in")
+	assert.NotContains(t, script, "subj_s_u_2")
+	assert.NotContains(t, script, "mark_s_u_2")
+	assert.NotContains(t, script, "10.0.0.6")
 }
 
 func TestPortScopedPolicyComposesWithPlatformFloor(t *testing.T) {
@@ -1342,23 +1434,28 @@ func TestPortScopedPolicyComposesWithPlatformFloor(t *testing.T) {
 			other := subject.FromSandboxUID("u-2")
 			ctx := context.Background()
 			require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot("u-1", "10.0.0.5")))
+			headerScript := runner.last()
+			floorForward := "add rule inet opensandbox-fast-sandbox dispatch tcp dport { 1-79, 81-442, 444-65535 } drop"
+			floorInput := "add rule inet opensandbox-fast-sandbox input ct status dnat tcp dport 18081 ct original proto-dst { 1-79, 81-442, 444-65535 } drop"
+			require.Contains(t, headerScript, floorForward)
+			require.Contains(t, headerScript, floorInput)
+			require.Equal(t, 2, strings.Count(headerScript, "1-79"))
+			require.Less(t, strings.Index(headerScript, floorForward), strings.Index(headerScript, "dispatch ip saddr vmap @dispatch_v4"))
+			require.Less(t, strings.Index(headerScript, floorInput), strings.Index(headerScript, "input tcp dport 18081 ct status dnat ip saddr vmap @mitm_input_v4"))
+
 			require.NoError(t, a.ApplyDenyFirst(ctx, other, testSlot("u-2", "10.0.0.6")))
 			user, err := policy.ParsePolicy(fmt.Sprintf(`{"defaultAction":%q,"egress":[{"action":"allow","ports":[22,443]},{"action":"deny","ports":[80]}]}`, defaultAction))
 			require.NoError(t, err)
 			effective := policy.MergeAlwaysOverlay(user, []policy.EgressRule{policy.NewPortFloorDenyRule(ranges)}, nil)
 			require.NoError(t, a.ApplyPolicy(ctx, s, effective))
-			assert.NotContains(t, runner.last(), "1-79", "the platform cap must not be duplicated per subject")
+			policyScript := runner.last()
+			assert.NotContains(t, policyScript, "1-79", "the platform cap must not be duplicated per subject")
+			require.Contains(t, policyScript, "subj_s_u_1 tcp dport { 80 } drop")
+			require.Contains(t, policyScript, "subj_s_u_1_in meta l4proto tcp ct original proto-dst { 22, 443 } accept")
+
 			require.NoError(t, a.Remove(ctx, other))
-			script := runner.last()
-			floorForward := "add rule inet opensandbox-fast-sandbox dispatch tcp dport { 1-79, 81-442, 444-65535 } drop"
-			floorInput := "add rule inet opensandbox-fast-sandbox input ct status dnat tcp dport 18081 ct original proto-dst { 1-79, 81-442, 444-65535 } drop"
-			require.Contains(t, script, floorForward)
-			require.Contains(t, script, floorInput)
-			require.Equal(t, 2, strings.Count(script, "1-79"))
-			require.Less(t, strings.Index(script, floorForward), strings.Index(script, "dispatch ip saddr 10.0.0.5 jump"))
-			require.Less(t, strings.Index(script, floorInput), strings.Index(script, "input ip saddr 10.0.0.5 tcp dport 18081 ct status dnat jump"))
-			require.Contains(t, script, "subj_s_u_1 tcp dport { 80 } drop")
-			require.Contains(t, script, "subj_s_u_1_in meta l4proto tcp ct original proto-dst { 22, 443 } accept")
+			assert.NotContains(t, runner.last(), "delete table")
+			assert.NotContains(t, runner.last(), "subj_s_u_1")
 		})
 	}
 }
@@ -1402,4 +1499,149 @@ func TestResetDoesNotRetryOtherMissingObjectErrors(t *testing.T) {
 	if runner.count() != 1 {
 		t.Fatalf("runs = %d, want only the failed batch", runner.count())
 	}
+}
+
+func TestRemoveIncrementalIPv6AndMITM(t *testing.T) {
+	runner := &fakeRunner{}
+	a := NewApplier(runner.Run, Options{MitmRedirectPort: 18081})
+	ctx := context.Background()
+	s1 := subject.FromSandboxUID("v6-1")
+	s2 := subject.FromSandboxUID("v6-no-gw")
+	att1 := actionhandler.NetworkAttachment{
+		IP:      netip.MustParseAddr("fd00::5"),
+		Gateway: netip.MustParseAddr("fd00::1"),
+	}
+	att2 := actionhandler.NetworkAttachment{
+		IP: netip.MustParseAddr("fd00::6"),
+	}
+	require.NoError(t, a.ApplyDenyFirst(ctx, s1, att1))
+	require.NoError(t, a.ApplyDenyFirst(ctx, s2, att2))
+
+	require.NoError(t, a.Remove(ctx, s1))
+	script := runner.last()
+	assert.NotContains(t, script, "delete table")
+	delDisp := "delete element inet opensandbox-fast-sandbox dispatch_v6 { fd00::5 }"
+	delMark := "delete element inet opensandbox-fast-sandbox marking_v6 { fd00::5 }"
+	delIn := "delete element inet opensandbox-fast-sandbox mitm_input_v6 { fd00::5 }"
+	delGw := "delete element inet opensandbox-fast-sandbox mitm_gw_drop_v6 { fd00::5 . fd00::1 }"
+	delChain := "delete chain inet opensandbox-fast-sandbox subj_s_v6_1"
+	delMarkChain := "delete chain inet opensandbox-fast-sandbox mark_s_v6_1"
+	delInChain := "delete chain inet opensandbox-fast-sandbox subj_s_v6_1_in"
+	delSet := "delete set inet opensandbox-fast-sandbox subj_s_v6_1_allow_v6"
+	for _, want := range []string{delDisp, delMark, delIn, delGw, delChain, delMarkChain, delInChain, delSet} {
+		require.Contains(t, script, want)
+	}
+	require.Less(t, strings.Index(script, delDisp), strings.Index(script, delChain))
+	require.Less(t, strings.Index(script, delMark), strings.Index(script, delMarkChain))
+	require.Less(t, strings.Index(script, delIn), strings.Index(script, delInChain))
+	require.Less(t, strings.Index(script, delInChain), strings.Index(script, delSet))
+
+	// Subject without a valid gateway omits mitm_gw_drop_v6 delete.
+	require.NoError(t, a.Remove(ctx, s2))
+	script2 := runner.last()
+	assert.NotContains(t, script2, "mitm_gw_drop_v6")
+	require.Contains(t, script2, "delete element inet opensandbox-fast-sandbox mitm_input_v6 { fd00::6 }")
+	require.Contains(t, script2, "delete chain inet opensandbox-fast-sandbox subj_s_v6_no_gw_in")
+}
+
+func TestRemoveFallbackRebuildOnUnexpectedErrorAndRespectsCancel(t *testing.T) {
+	t.Run("non_canceled_error_falls_back_to_rebuild", func(t *testing.T) {
+		runner := &fakeRunner{}
+		a := NewApplier(runner.Run, Options{MitmRedirectPort: 18081})
+		ctx := context.Background()
+		s1 := subject.FromSandboxUID("u-1")
+		s2 := subject.FromSandboxUID("u-2")
+		require.NoError(t, a.ApplyDenyFirst(ctx, s1, testSlot("u-1", "10.0.0.5")))
+		require.NoError(t, a.ApplyDenyFirst(ctx, s2, testSlot("u-2", "10.0.0.6")))
+		pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"8.8.8.8"}]}`)
+		require.NoError(t, err)
+		require.NoError(t, a.ApplyPolicy(ctx, s2, pol))
+
+		runner.mu.Lock()
+		runner.scripts = nil
+		runner.fail = func(script string) error {
+			if strings.Contains(script, "delete element inet opensandbox-fast-sandbox dispatch_v4") {
+				return nftMissingObjectError("delete element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.5 }")
+			}
+			return nil
+		}
+		runner.mu.Unlock()
+
+		require.NoError(t, a.Remove(ctx, s1))
+		require.Equal(t, 2, runner.count(), "incremental failure must fall back to one full rebuild")
+		rebuild := runner.last()
+		require.Contains(t, rebuild, "delete table inet opensandbox-fast-sandbox")
+		require.Contains(t, rebuild, "add element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.6 : jump subj_s_u_2 }")
+		require.Contains(t, rebuild, "8.8.8.8")
+		assert.NotContains(t, rebuild, "subj_s_u_1")
+		assert.NotContains(t, rebuild, "10.0.0.5")
+	})
+
+	t.Run("canceled_context_does_not_rebuild", func(t *testing.T) {
+		runner := &fakeRunner{}
+		a := NewApplier(runner.Run)
+		s := subject.FromSandboxUID("u-1")
+		require.NoError(t, a.ApplyDenyFirst(context.Background(), s, testSlot("u-1", "10.0.0.5")))
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		runner.mu.Lock()
+		runner.scripts = nil
+		runner.fail = func(string) error { return context.Canceled }
+		runner.mu.Unlock()
+
+		require.ErrorIs(t, a.Remove(canceledCtx, s), context.Canceled)
+		require.Equal(t, 1, runner.count(), "canceled context must not fall back to a full rebuild")
+		assert.NotContains(t, runner.last(), "delete table")
+		a.mu.Lock()
+		_, stillInstalled := a.subjects[s]
+		a.mu.Unlock()
+		require.True(t, stillInstalled)
+	})
+}
+
+func TestReRegistrationGatewayFamilyAndMappedIPv4(t *testing.T) {
+	runner := &fakeRunner{}
+	a := NewApplier(runner.Run, Options{MitmRedirectPort: 18081})
+	ctx := context.Background()
+	s := subject.FromSandboxUID("u-1")
+
+	require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot("u-1", "10.0.0.5")))
+
+	// IPv4-mapped IPv6 equivalent of the same attachment normalizes via Unmap()
+	// and must not emit a spurious delete element.
+	mapped := actionhandler.NetworkAttachment{
+		IP:      netip.MustParseAddr("::ffff:10.0.0.5"),
+		Gateway: netip.MustParseAddr("::ffff:10.0.0.1"),
+	}
+	require.NoError(t, a.ApplyDenyFirst(ctx, s, mapped))
+	assert.NotContains(t, runner.last(), "delete element")
+	require.Contains(t, runner.last(), "add element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.5 : jump subj_s_u_1 }")
+
+	// Same IP with changed gateway deletes only the stale mitm_gw_drop_v4 pair.
+	changedGW := actionhandler.NetworkAttachment{
+		IP:      netip.MustParseAddr("10.0.0.5"),
+		Gateway: netip.MustParseAddr("10.0.0.254"),
+	}
+	require.NoError(t, a.ApplyDenyFirst(ctx, s, changedGW))
+	script := runner.last()
+	require.Contains(t, script, "delete element inet opensandbox-fast-sandbox mitm_gw_drop_v4 { 10.0.0.5 . 10.0.0.1 }")
+	assert.NotContains(t, script, "delete element inet opensandbox-fast-sandbox dispatch_v4")
+	require.Contains(t, script, "add element inet opensandbox-fast-sandbox mitm_gw_drop_v4 { 10.0.0.5 . 10.0.0.254 }")
+
+	// Family switch IPv4 -> IPv6 deletes all v4 entries and installs v6 entries.
+	v6 := actionhandler.NetworkAttachment{
+		IP:      netip.MustParseAddr("fd00::5"),
+		Gateway: netip.MustParseAddr("fd00::1"),
+	}
+	require.NoError(t, a.ApplyDenyFirst(ctx, s, v6))
+	script = runner.last()
+	require.Contains(t, script, "delete element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.5 }")
+	require.Contains(t, script, "delete element inet opensandbox-fast-sandbox marking_v4 { 10.0.0.5 }")
+	require.Contains(t, script, "delete element inet opensandbox-fast-sandbox mitm_input_v4 { 10.0.0.5 }")
+	require.Contains(t, script, "delete element inet opensandbox-fast-sandbox mitm_gw_drop_v4 { 10.0.0.5 . 10.0.0.254 }")
+	require.Contains(t, script, "add element inet opensandbox-fast-sandbox dispatch_v6 { fd00::5 : jump subj_s_u_1 }")
+	require.Contains(t, script, "add element inet opensandbox-fast-sandbox marking_v6 { fd00::5 : jump mark_s_u_1 }")
+	require.Contains(t, script, "add element inet opensandbox-fast-sandbox mitm_input_v6 { fd00::5 : jump subj_s_u_1_in }")
+	require.Contains(t, script, "add element inet opensandbox-fast-sandbox mitm_gw_drop_v6 { fd00::5 . fd00::1 }")
 }

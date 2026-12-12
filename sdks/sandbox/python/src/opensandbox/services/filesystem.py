@@ -142,13 +142,15 @@ class Filesystem(Protocol):
         """
         Write content to a single file (convenience method).
 
+        Isolated-session writes use session ownership.
+
         Args:
             path: Destination file path
             data: Content to write
             encoding: Character encoding
             mode: Unix file permissions
-            owner: Owner username
-            group: Group name
+            owner: Owner name or decimal UID string on ordinary Unix routes
+            group: Group name or decimal GID string on ordinary Unix routes
 
         Raises:
             SandboxException: if the operation fails

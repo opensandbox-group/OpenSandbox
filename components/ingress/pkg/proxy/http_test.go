@@ -26,7 +26,6 @@ import (
 	"time"
 
 	"github.com/alibaba/opensandbox/ingress/pkg/sandbox"
-	slogger "github.com/alibaba/opensandbox/internal/logger"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -95,7 +94,6 @@ func httpProxyWithHeaderMode(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	Logger = slogger.MustNew(slogger.Config{Level: "debug"})
 	proxy := NewProxy(ctx, provider, ModeHeader, nil, nil, nil)
 
 	mux := http.NewServeMux()
@@ -142,7 +140,7 @@ func httpProxyWithHeaderMode(t *testing.T) {
 	request, err = http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%v/hello?a=1&b=2", port), nil)
 	assert.Nil(t, err)
 
-	request.Host = fmt.Sprintf("test-sandbox-%v.sandbox.alibaba-inc.com", serverPort)
+	request.Host = fmt.Sprintf("test-sandbox-%v.sandbox.example.com", serverPort)
 	response, err = http.DefaultClient.Do(request)
 	assert.Nil(t, err)
 	if response.StatusCode != http.StatusOK {
@@ -165,7 +163,6 @@ func httpProxyWithURIMode(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	Logger = slogger.MustNew(slogger.Config{Level: "debug"})
 	proxy := NewProxy(ctx, provider, ModeURI, nil, nil, nil)
 
 	mux := http.NewServeMux()

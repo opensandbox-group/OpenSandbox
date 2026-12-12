@@ -29,6 +29,8 @@ SANDBOX_SNAPSHOT_ID_LABEL = "opensandbox.io/snapshot-id"
 # JSON list of the user metadata keys set at create (Docker): the container
 # also carries labels inherited from its image, which are not metadata.
 SANDBOX_METADATA_KEYS_LABEL = "opensandbox.io/metadata-keys"
+# Label the BatchSandbox controller sets on the pods it creates.
+BATCHSANDBOX_NAME_LABEL = "batch-sandbox.sandbox.opensandbox.io/name"
 # Host-mapped ports recorded on containers (bridge mode).
 SANDBOX_EMBEDDING_PROXY_PORT_LABEL = (
     "opensandbox.io/embedding-proxy-port"  # maps container 44772 -> host port
@@ -48,6 +50,7 @@ OPEN_SANDBOX_SECURE_ACCESS_HEADER = "OpenSandbox-Secure-Access"
 SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY = "opensandbox.io/secure-access-token"
 OPEN_SANDBOX_EXECD_ACCESS_TOKEN_HEADER = "X-EXECD-ACCESS-TOKEN"
 EXECD_ACCESS_TOKEN_ENV = "EXECD_ACCESS_TOKEN"
+EXECD_INIT_AUTH_ENV = "EXECD_INIT_AUTH"
 DEFAULT_EXECD_PORT = 44772
 
 # Environment variable name for passing network policy to egress sidecar
@@ -81,14 +84,27 @@ OPENSANDBOX_EGRESS_CREDENTIAL_VAULT_REQUIRE_SCOPED_MATCH = (
 )
 # OSEP-0025 credential resolver tuning env forwarded to the egress sidecar
 # (must match components/egress/pkg/constants/configuration.go
-# EnvCredentialResolver{Timeout,MaxConcurrency}). Resolver caller auth (D5)
-# is deferred: no auth env exists on either side.
+# EnvCredentialResolver{Timeout,MaxConcurrency}).
 OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT = (
     "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT"
 )
 OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY = (
     "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY"
 )
+# OSEP-0025 ES512 resolver caller authentication: private keys are delivered
+# strictly via read-only 0400 file mounts (never Pod/CR env).
+OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR = (
+    "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR"
+)
+OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID = (
+    "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID"
+)
+EGRESS_SIGNING_KEY_MOUNT_PATH = "/run/opensandbox/egress-signing"
+EGRESS_SIGNING_KEY_VOLUME_NAME = "opensandbox-egress-signing-key"
+EGRESS_SIGNING_KEY_FILE = "signing.key"
+EGRESS_SIGNING_SECRET_PREFIX = "opensandbox-egress-signing"
+# Workload annotation / container label carrying the public EC P-521 JWK only.
+EGRESS_SIGNING_JWK_ANNOTATION = "opensandbox.io/egress-signing-jwk"
 # Server-injected from [egress.upstream_proxy]; admin-only, deliberately not in
 # ALLOWED_EGRESS_ENV_VARS so request env cannot set them.
 # Must match components/egress/pkg/constants/configuration.go EnvUpstreamProxy{,Auth}.
@@ -116,6 +132,10 @@ EGRESS_UPSTREAM_EXTRA_CA_SECRET_KEY = "ca.crt"
 # /etc/hosts and /etc/resolv.conf before any workload container starts.
 EGRESS_RESOLVER_VOLUME_NAME = "opensandbox-egress-resolver"
 EGRESS_RESOLVER_MOUNT_PATH = "/run/opensandbox-egress"
+# Must match components/egress/pkg/droptelemetry/config.go EnvMode/EnvRate/EnvPoll.
+OPENSANDBOX_EGRESS_DROP_TELEMETRY = "OPENSANDBOX_EGRESS_DROP_TELEMETRY"
+OPENSANDBOX_EGRESS_DROP_LOG_RATE = "OPENSANDBOX_EGRESS_DROP_LOG_RATE"
+OPENSANDBOX_EGRESS_DROP_COUNTER_POLL = "OPENSANDBOX_EGRESS_DROP_COUNTER_POLL"
 ALLOWED_EGRESS_ENV_VARS = frozenset({
     "OPENSANDBOX_EGRESS_LOG_LEVEL",
     "OPENSANDBOX_EGRESS_DNS_UPSTREAM_TIMEOUT",
@@ -123,6 +143,9 @@ ALLOWED_EGRESS_ENV_VARS = frozenset({
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
     OPENSANDBOX_EGRESS_MITMPROXY_EXTRA_PORTS,
     "OPENSANDBOX_EGRESS_DENY_WEBHOOK",
+    OPENSANDBOX_EGRESS_DROP_TELEMETRY,
+    OPENSANDBOX_EGRESS_DROP_LOG_RATE,
+    OPENSANDBOX_EGRESS_DROP_COUNTER_POLL,
     "OPENSANDBOX_EGRESS_METRICS_EXTRA_ATTRS",
     "OPENSANDBOX_EGRESS_CREDENTIAL_VAULT_REQUIRE_TLS",
     OPENSANDBOX_EGRESS_CREDENTIAL_VAULT_REQUIRE_SCOPED_MATCH,
@@ -247,6 +270,7 @@ __all__ = [
     "SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY",
     "OPEN_SANDBOX_EXECD_ACCESS_TOKEN_HEADER",
     "EXECD_ACCESS_TOKEN_ENV",
+    "EXECD_INIT_AUTH_ENV",
     "DEFAULT_EXECD_PORT",
     "EGRESS_RULES_ENV",
     "EGRESS_MODE_ENV",

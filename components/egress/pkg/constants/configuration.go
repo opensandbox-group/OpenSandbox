@@ -41,17 +41,22 @@ const (
 
 // Credential header resolver client (OSEP-0025); owned by
 // pkg/credentialvault/resolver_client.go — consumers use the client interface
-// only. Caller authentication (D5) is deferred: resolver dials carry no
-// Authorization header.
+// only. TCP resolvers authenticate callers with ES512 JWTs loaded from a
+// read-only signing key directory (never an env var holding private PEM).
 const (
 	EnvCredentialResolverTimeout        = "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT"         // seconds, 1..120
 	EnvCredentialResolverMaxConcurrency = "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY" // 1..1024
+	EnvCredentialResolverSigningKeyDir  = "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR"
+	EnvCredentialResolverSigningKid     = "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID"
+	CredentialResolverSigningKeyFile    = "signing.key"
+	CredentialResolverSigningKidFile    = "kid"
 )
 
 // Fast Sandbox profile: the egress control plane serves N sandboxes
 // sharing one host/network domain; sidecar remains the default profile.
 const (
-	EnvEgressProfile = "OPENSANDBOX_EGRESS_PROFILE"
+	EnvEgressProfile                                 = "OPENSANDBOX_EGRESS_PROFILE"
+	EnvFSBCredentialResolverMaxConcurrencyPerSandbox = "OPENSANDBOX_EGRESS_FSB_CREDENTIAL_RESOLVER_MAX_CONCURRENCY_PER_SANDBOX"
 )
 
 const (
@@ -152,7 +157,7 @@ const (
 	// EnvExperimentalRevisionRuntime enables the internal OSEP-0023
 	// per-mitmdump revision bootstrap path. It is not a public interception mode.
 	EnvExperimentalRevisionRuntime = "OPENSANDBOX_EGRESS_EXPERIMENTAL_REVISION_RUNTIME"
-	// Fast Sandbox operator-owned interception mode: all (default) or credential-bound.
+	// Fast Sandbox operator-owned mode: credential-bound when absent, or explicit all.
 	EnvFSBInterceptionMode = "OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE"
 	// B3b-1 is deliberately incomplete: handshake admission and dual budgets
 	// only; all decrypted HTTP/H2 requests are denied until B3b-2. Do not enable
@@ -282,3 +287,23 @@ func IsTruthy(v string) bool {
 
 // EnvMitmproxyPassthroughHosts configures live-only static TLS/443 selectors.
 const EnvMitmproxyPassthroughHosts = "OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS"
+
+// Scan settings are administrator-injected, never request-forwarded.
+const EnvScanDetection = "OPENSANDBOX_EGRESS_SCAN_DETECTION"
+
+func ScanControlMarks() []string {
+	switch strings.TrimSpace(os.Getenv(EnvScanDetection)) {
+	case "quarantine":
+		return []string{"0x8", "0x10"}
+	case "detect":
+		// Ordinary detect mode preserves NET_RAW compatibility; its workload
+		// therefore cannot be trusted not to forge a control mark. Forward
+		// mode already excludes both NET_ADMIN and NET_RAW.
+		if IsForwardMode(os.Getenv(EnvEgressMode)) {
+			return []string{"0x8", "0x10"}
+		}
+		return nil
+	default:
+		return nil
+	}
+}

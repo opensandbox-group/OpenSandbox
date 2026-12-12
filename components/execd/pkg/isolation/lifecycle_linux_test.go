@@ -634,15 +634,37 @@ func TestLifecycleAbortedEOFIsExpectedTeardown(t *testing.T) {
 }
 
 func TestLifecycleAbortAndCloseAreConcurrentAndDoNotLeakFDs(t *testing.T) {
-	countFDs := func() int {
+	snapshotFDs := func() map[string]string {
 		t.Helper()
-		entries, err := os.ReadDir("/proc/self/fd")
+		const fdDir = "/proc/self/fd"
+		entries, err := os.ReadDir(fdDir)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return len(entries)
+		fds := make(map[string]string, len(entries))
+		for _, entry := range entries {
+			fd := entry.Name()
+			target, err := os.Readlink(filepath.Join(fdDir, fd))
+			// ReadDir's own descriptor and any concurrently closed descriptors can disappear.
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			fds[fd] = target
+		}
+		return fds
 	}
-	baseline := countFDs()
+	unrelated, err := os.Open("/dev/null")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline := snapshotFDs()
+	// Simulate an unrelated descriptor closing after the baseline.
+	if err := unrelated.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	const iterations = 32
 	for iteration := 0; iteration < iterations; iteration++ {
@@ -686,13 +708,11 @@ func TestLifecycleAbortAndCloseAreConcurrentAndDoNotLeakFDs(t *testing.T) {
 		_ = controlChild.Close()
 	}
 
-	if after := countFDs(); after != baseline {
-		t.Fatalf(
-			"lifecycle descriptor count changed after %d iterations: before=%d after=%d",
-			iterations,
-			baseline,
-			after,
-		)
+	// A leaked descriptor can reuse a number freed since the baseline.
+	for fd, target := range snapshotFDs() {
+		if baseline[fd] != target {
+			t.Errorf("lifecycle left descriptor %s open after %d iterations: %s", fd, iterations, target)
+		}
 	}
 }
 

@@ -27,9 +27,9 @@ base → opensandbox-controller → fast-sandbox* → ingress-gateway → opensa
 
 | Step | Chart | Why it comes here |
 |------|-------|-------------------|
-| 1 | `base` | Owns the `sandbox.opensandbox.io` CRDs, the fast-sandbox CRDs (`sandbox.fast.io`), and their RBAC. Everything else depends on these objects existing. Install once per cluster. |
+| 1 | `base` | Owns the `sandbox.opensandbox.io` CRDs, the fast-sandbox CRDs (`sandbox.fast.io`), shared namespaces, and user-facing OpenSandbox CRD RBAC. Everything else depends on these objects existing. Install once per cluster. |
 | 2 | `opensandbox-controller` | Reconciles `BatchSandbox`, `Pool`, and `SandboxSnapshot` objects created by you and by the server. Requires the CRDs from `base`. |
-| 3 | `fast-sandbox` (optional) | Firecracker runtime (`sandbox.fast.io`). Must be installed **before the server**: the server's `[runtime]`/fsb configuration points at the FastPath gRPC endpoint (`fast-sandbox-fastpath...svc:9090`) and watches `sandbox.fast.io` objects at startup. Also consumes the ServiceAccounts from `base` — keep the namespace values in sync with it. Skip if you only use the default Kubernetes runtime. |
+| 3 | `fast-sandbox` (optional) | Firecracker runtime (`sandbox.fast.io`), including its control-plane ServiceAccounts and RBAC. Must be installed **before the server**: the server's `[runtime]`/fsb configuration points at the FastPath gRPC endpoint (`fast-sandbox-fastpath...svc:9090`) and watches `sandbox.fast.io` objects at startup. Keep `systemNamespace`/`resourceNamespace` in sync with `base`. Skip if you only use the default Kubernetes runtime. |
 | 4 | `ingress-gateway` | Required for Kubernetes deployments: sandbox Pods are ClusterIP-only and client traffic routes through the gateway. Installed before the server so the announcement is configured from the first install. When serving sandboxes through the fsb runtime, point `gateway.fastpathEndpoint` at the FastPath service from the previous step. |
 | 5 | `opensandbox-server` | The lifecycle REST API that creates and deletes sandboxes. Requires the CRDs from `base`, a running controller, and — when serving sandboxes through the fsb runtime — the FastPath endpoint from the fast-sandbox release. Announces the ingress gateway through `server.gateway.*`. |
 | 6 | `opensandbox-node-agent` (optional) | Node-level sandbox data collection. Order-independent. |
@@ -219,6 +219,64 @@ curl --fail http://127.0.0.1:8080/health
 
 The server container and its Service use port `80`. Keep `[server].port = 80` when replacing `configToml` unless the chart templates are also updated to use a different port. The Service is `ClusterIP` by default; set `server.service.type` to reach the server from outside the cluster.
 
+### Configure shutdown and startup timing
+
+The server and ingress-gateway charts expose `strategy`, `terminationGracePeriodSeconds`, and container `lifecycle` under `server` and `gateway`, respectively. Defaults preserve the existing deployments: the server uses `Recreate`, the gateway leaves its strategy to Kubernetes, and neither chart overrides the Pod grace period or adds hooks. The server also falls back to `Recreate` when `server.strategy` is missing or empty, including upgrades with `--reuse-values` from an older release. An explicit grace period of `0` is supported, but gives the process no time to finish requests.
+
+For an external load balancer, choose a pre-stop delay long enough for deregistration and a Pod grace period that also leaves time for shutdown. For example, add this to the standalone server values:
+
+```yaml
+server:
+  terminationGracePeriodSeconds: 90
+  lifecycle:
+    preStop:
+      exec:
+        command: ["/bin/sh", "-c", "sleep 20"]
+```
+
+The command must exist in the selected image. These hooks do not implement application-level graceful shutdown or guarantee that long-lived connections finish. Keep the server's default `strategy: {type: Recreate}` unless your deployment explicitly supports overlapping active servers; setting `RollingUpdate` does not add general multi-replica HA.
+
+The gateway also accepts `gateway.startupProbe`. A startup probe prevents liveness and readiness probes from running until startup succeeds, which can accommodate a long initial informer-cache sync. For example, in the standalone gateway values:
+
+```yaml
+gateway:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  terminationGracePeriodSeconds: 90
+  lifecycle:
+    preStop:
+      exec:
+        command: ["/bin/sh", "-c", "sleep 20"]
+  startupProbe:
+    httpGet:
+      path: /status.ok
+      port: http
+    periodSeconds: 2
+    failureThreshold: 60
+```
+
+With the umbrella chart, nest the server values under `opensandbox-server` and the gateway values under `ingress-gateway` (and set `ingress-gateway.enabled: true`).
+
+### Mount additional server configuration files
+
+The standalone server chart's `extraFiles` maps file names to literal text. Each entry is stored in the server ConfigMap and mounted read-only at `/etc/opensandbox/<name>`. For example, to supply the template referenced by the default `configToml`, use:
+
+```bash
+helm upgrade --install opensandbox-server manifests/charts/server \
+  --namespace opensandbox-system \
+  --values values-server.yaml \
+  --set-file 'extraFiles.example\.batchsandbox-template\.yaml=./my-template.yaml'
+```
+
+Use the appropriate complete BatchSandbox template for your deployment. If you choose another file name, also update `[kubernetes].batchsandbox_template_file` in the complete `configToml` value. For the umbrella chart, use the `opensandbox-server.extraFiles` prefix.
+
+File names must be single ConfigMap-compatible names (letters, digits, `.`, `_`, and `-`, at most 253 characters), cannot be `.` or start with `..`, and cannot be `config.toml`. The chart reserves `fastpath-ca` when `server.fastpath.caConfigMap` is set. Contents must be strings and are not evaluated as Helm templates. Keep secrets in Kubernetes Secrets rather than `extraFiles`.
+
+Adding, removing, renaming, or changing an extra file changes `checksum/config` on the server Pod template and triggers a rollout. With no extra files, the existing config checksum is preserved. Avoid overriding `checksum/config` through `server.podAnnotations` if you want automatic configuration rollouts.
+
 ### Configure egress sidecar resources
 
 When a create request includes `networkPolicy`, the lifecycle server adds an egress sidecar to each non-pooled sandbox Pod. Namespace `LimitRange` defaults apply to this container when it does not declare resources, which can reserve substantially more capacity than basic DNS/nft enforcement needs.
@@ -300,6 +358,22 @@ The equivalent controller flag is `--namespaces=ns-a,ns-b`; an empty value keeps
 
 ::: warning List every workload namespace
 The scope applies to all informers: Pools, BatchSandboxes, their Pods, and snapshot commit Jobs are only watched and reconciled inside the listed namespaces. Multi-tenant deployments whose BatchSandboxes spread across many namespaces should leave the value empty.
+:::
+
+### Filter Pods and Jobs by label
+
+For multi-tenant deployments with dynamic namespaces, leave `controller.namespaces` empty and configure label selectors for the Pod and Job informers. BatchSandbox, Pool, and SandboxSnapshot resources continue to be watched across the cluster.
+
+```yaml
+controller:
+  podLabelSelector: "batch-sandbox.sandbox.opensandbox.io/name"
+  jobLabelSelector: "sandbox.opensandbox.io/sandbox-snapshot-name"
+```
+
+These values set `--pod-label-selector` and `--job-label-selector`, respectively. Both default to empty, which applies no label filter. Invalid Kubernetes label selectors stop the controller at startup. When you also set `controller.namespaces`, Pods and Jobs must match both the namespace scope and the corresponding selector. In the umbrella chart, set these values under `opensandbox-controller.controller`.
+
+::: warning Include every managed workload
+The Pod selector above matches Pods created directly by BatchSandboxes. If you use Pools, choose a label common to the BatchSandbox and Pool Pod templates and make sure existing Pods also carry it before enabling the selector. The Job selector above matches both snapshot commit and unpause Jobs. When a commit Job's Pod is outside the Pod selector, the controller reads the commit result directly from the Kubernetes API.
 :::
 
 ## Operator Metrics

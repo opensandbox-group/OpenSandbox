@@ -19,7 +19,7 @@ operations. All API access goes through this class.
 
 import logging
 import threading
-from functools import partial
+from functools import cached_property, partial
 from typing import Callable, Any, Dict, List, Optional, Tuple
 
 from kubernetes import client, config
@@ -96,6 +96,13 @@ class K8sClient:
             self._custom_objects_api = client.CustomObjectsApi()
         return self._custom_objects_api
 
+    @cached_property
+    def _custom_objects_api_without_retries(self) -> CustomObjectsApi:
+        # The Kubernetes client configures retries per connection pool.
+        cfg = client.Configuration.get_default_copy()
+        cfg.retries = 0  # pyright: ignore[reportAttributeAccessIssue]  # SDK infers None.
+        return client.CustomObjectsApi(client.ApiClient(cfg))
+
     def get_node_v1_api(self) -> NodeV1Api:
         if self._node_v1_api is None:
             self._node_v1_api = client.NodeV1Api()
@@ -109,6 +116,24 @@ class K8sClient:
         key: _InformerKey = (group, version, plural, namespace)
         with self._informers_lock:
             return self._informers.get(key)
+
+    def get_cached_custom_object(
+        self,
+        group: str,
+        version: str,
+        namespace: str,
+        plural: str,
+        name: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Return a cached custom resource from an already-synced informer, or None.
+
+        Never starts an informer or performs a network call, so it is safe to
+        invoke directly on an asyncio event loop.
+        """
+        informer = self._lookup_informer(group, version, plural, namespace)
+        if informer is None:
+            return None
+        return informer.get_if_synced(name)
 
     def _get_informer(
         self,
@@ -190,11 +215,14 @@ class K8sClient:
         namespace: str,
         plural: str,
         body: Dict[str, Any],
+        *,
+        retry: bool = True,
     ) -> Dict[str, Any]:
         """Create a namespaced custom resource."""
         if self._write_limiter:
             self._write_limiter.acquire()
-        obj = self.get_custom_objects_api().create_namespaced_custom_object(
+        api = self.get_custom_objects_api() if retry else self._custom_objects_api_without_retries
+        obj = api.create_namespaced_custom_object(
             group=group,
             version=version,
             namespace=namespace,
@@ -215,14 +243,22 @@ class K8sClient:
         name: str,
         *,
         use_cache: bool = True,
+        allow_informer_start: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """Get a namespaced custom resource by name.
 
         Tries the informer cache first when available and synced, unless
-        ``use_cache`` is False. Returns None on 404.
+        ``use_cache`` is False. When ``allow_informer_start`` is False, only an
+        already-running informer is consulted so unauthenticated paths (such as
+        JWKS lookups) never lazily spawn background informer threads/watches.
+        Returns None on 404.
         """
         if use_cache:
-            informer = self._get_informer(group, version, plural, namespace)
+            informer = (
+                self._get_informer(group, version, plural, namespace)
+                if allow_informer_start
+                else self._lookup_informer(group, version, plural, namespace)
+            )
             if informer:
                 cached = informer.get_if_synced(name)
                 if cached is not None:
@@ -493,6 +529,39 @@ class K8sClient:
             namespace=namespace,
             body=body,
         )
+
+    def delete_secret(self, namespace: str, name: str) -> None:
+        """Delete a namespaced Secret, ignoring 404."""
+        if self._write_limiter:
+            self._write_limiter.acquire()
+        try:
+            self.get_core_v1_api().delete_namespaced_secret(
+                name=name,
+                namespace=namespace,
+            )
+        except ApiException as exc:
+            if exc.status == 404:
+                return
+            raise
+
+    def upsert_secret(self, namespace: str, name: str, body: Any) -> Any:
+        """Replace an existing namespaced Secret, or create it on 404."""
+        if self._write_limiter:
+            self._write_limiter.acquire()
+        api = self.get_core_v1_api()
+        try:
+            return api.replace_namespaced_secret(
+                name=name,
+                namespace=namespace,
+                body=body,
+            )
+        except ApiException as exc:
+            if exc.status == 404:
+                return api.create_namespaced_secret(
+                    namespace=namespace,
+                    body=body,
+                )
+            raise
 
 
     def patch_pod_labels(

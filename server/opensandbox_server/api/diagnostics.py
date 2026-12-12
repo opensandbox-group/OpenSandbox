@@ -66,7 +66,7 @@ def _diagnostic_inline_response(
             "description": "Diagnostic log content descriptor",
             "content": {"application/json": {}},
         },
-        400: {"description": "Unsupported diagnostics scope"},
+        400: {"description": "Invalid request parameters or unsupported diagnostics scope"},
         404: {"description": "Sandbox not found"},
     },
 )
@@ -93,7 +93,7 @@ def get_sandbox_logs(
             "description": "Diagnostic event content descriptor",
             "content": {"application/json": {}},
         },
-        400: {"description": "Unsupported diagnostics scope"},
+        400: {"description": "Invalid request parameters or unsupported diagnostics scope"},
         404: {"description": "Sandbox not found"},
     },
 )

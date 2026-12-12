@@ -37,16 +37,17 @@ def _parse_rfc3339_time(value: str) -> Optional[datetime]:
     s = value.strip()
     if s.endswith("Z"):
         s = s[:-1] + "+00:00"
-    # Ingress uses Go RFC3339Nano (up to 9 fractional digits); CPython
-    # fromisoformat allows at most 6.
+    # Ingress uses Go RFC3339Nano: 1 to 9 fractional digits, with trailing
+    # zeros dropped. Python 3.10's fromisoformat accepts only 3 or 6, so
+    # normalize the fraction to 6 digits.
     dot = s.find(".")
     if dot != -1:
         end = dot + 1
         while end < len(s) and s[end].isdigit():
             end += 1
         frac = s[dot + 1 : end]
-        if len(frac) > 6:
-            s = s[: dot + 1] + frac[:6] + s[end:]
+        if frac:
+            s = s[: dot + 1] + frac[:6].ljust(6, "0") + s[end:]
     try:
         dt = datetime.fromisoformat(s)
     except ValueError:

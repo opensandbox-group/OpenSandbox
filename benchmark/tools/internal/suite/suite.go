@@ -28,16 +28,17 @@ import (
 )
 
 // OperationSample captures per-operation telemetry used for latency distributions
-// and automated sampled-trace drill-down (OSEP-0033 §5.4).
+// and automated sampled-trace drill-down (OSEP-0034 §5.4).
 type OperationSample struct {
-	Operation string
-	SandboxID string
-	TraceID   string
-	Sampled   bool
-	LatencyMs float64
-	Status    string // ok | error
-	AckState  string // Running | Pending
-	ErrorCode string
+	Operation  string
+	SandboxID  string
+	TraceID    string
+	Sampled    bool
+	LatencyMs  float64
+	Status     string // ok | error
+	AckState   string // Running | Pending
+	ErrorCode  string
+	StderrHead string
 }
 
 // RunContext carries shared dependencies injected into every benchmark suite.
@@ -58,6 +59,20 @@ type Suite interface {
 	Description() string
 	SupportedRuntimes() []string // empty means all runtimes
 	Run(ctx context.Context, rc RunContext) (*report.SuiteResult, []OperationSample, error)
+}
+
+// OptInSuite may be implemented by destructive or cluster-mutating suites that must
+// be selected explicitly by name rather than included when `--suite all` is resolved.
+type OptInSuite interface {
+	OptIn() bool
+}
+
+// IsOptIn reports whether s requires explicit selection by name instead of running under "all".
+func IsOptIn(s Suite) bool {
+	if opt, ok := s.(OptInSuite); ok {
+		return opt.OptIn()
+	}
+	return false
 }
 
 // Registry stores named Suite implementations in a concurrency-safe map.
@@ -108,9 +123,11 @@ func (r *Registry) Names() []string {
 }
 
 // Resolve returns the ordered slice of suites matching selector ("all" or comma-separated names)
-// filtered to those supporting the profile's runtime.
+// filtered to those supporting the profile's runtime. Opt-in suites (such as cluster-mutating
+// disruption suites) are excluded from "all" and must be named explicitly.
 func (r *Registry) Resolve(names []string, runtimeName string) ([]Suite, error) {
-	if len(names) == 0 || (len(names) == 1 && names[0] == "all") {
+	isAll := len(names) == 0 || (len(names) == 1 && names[0] == "all")
+	if isAll {
 		names = r.Names()
 	}
 	var out []Suite
@@ -118,6 +135,9 @@ func (r *Registry) Resolve(names []string, runtimeName string) ([]Suite, error) 
 		s, ok := r.Get(name)
 		if !ok {
 			return nil, fmt.Errorf("unknown benchmark suite %q (available: %v)", name, r.Names())
+		}
+		if isAll && IsOptIn(s) {
+			continue
 		}
 		if !supportsRuntime(s, runtimeName) {
 			return nil, fmt.Errorf("suite %q does not support runtime %q", name, runtimeName)

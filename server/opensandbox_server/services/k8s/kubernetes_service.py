@@ -44,12 +44,16 @@ from opensandbox_server.api.schema import (
 )
 from opensandbox_server.config import AppConfig, INGRESS_MODE_GATEWAY, SecureAccessConfig, get_config
 from opensandbox_server.services.constants import (
+    EGRESS_SIGNING_JWK_ANNOTATION,
     EXECD_ACCESS_TOKEN_ENV,
+    EXECD_INIT_AUTH_ENV,
     SANDBOX_ID_LABEL,
     SANDBOX_MANAGED_VOLUMES_LABEL,
     SANDBOX_TENANT_LABEL,
     SandboxErrorCodes,
 )
+from opensandbox_server.services.egress_signing import parse_recorded_jwk
+from opensandbox_server.services.jwks import JWKSBackendError
 from opensandbox_server.services.endpoint_auth import generate_egress_token, generate_secure_access_token
 from opensandbox_server.services.execd_auth import ExecdTokenManager
 from opensandbox_server.services.extension_service import ExtensionService
@@ -126,6 +130,11 @@ logger = logging.getLogger(__name__)
 # this short, so back off flat (not exponential) and say so once per window.
 _CLUSTER_LOOKUP_FORBIDDEN_BACKOFF_SECONDS = 600.0
 
+# How often the create wait loop asks the provider whether a Pending sandbox
+# can never be scheduled; the check may list pods. The first check waits one
+# interval too, since the controller has usually not created a pod yet.
+_UNSCHEDULABLE_PROBE_INTERVAL_SECONDS = 5.0
+
 
 #: Upper bound on the extra time a create timeout spends reading Pod details.
 _STARTUP_DETAILS_TIMEOUT_SECONDS = 5.0
@@ -139,6 +148,19 @@ def _is_namespace_not_found(exc: Exception) -> bool:
         return exc.status == 404 and "namespace" in str(exc).lower()
     except Exception:
         return False
+
+
+def _deleted_before_ready_error(sandbox_id: str, detail: Optional[str] = None) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={
+            "code": SandboxErrorCodes.INVALID_PARAMETER,
+            "message": (
+                f"Sandbox {sandbox_id} was deleted before it was ready"
+                + (f" ({detail})" if detail else "")
+            ),
+        },
+    )
 
 
 class KubernetesSandboxService(
@@ -167,6 +189,7 @@ class KubernetesSandboxService(
                 execd_cfg.auth_signing_key_file,
             )
         self._tenant_provider: Optional[TenantProvider] = None
+        self._jwks_invalidator: Optional[Any] = None
         # Monotonic timestamp of the last RBAC-forbidden cluster-wide lookup;
         # lookups are skipped until the backoff window elapses. Thread-race
         # tolerant: a stale read costs at most one extra denied LIST.
@@ -215,6 +238,17 @@ class KubernetesSandboxService(
         self._tenant_provider = provider  # type: ignore[assignment]
 
     def _ensure_execd_auth_env_allowed(self, request: CreateSandboxRequest) -> None:
+        if request.env and any(k.upper() == EXECD_INIT_AUTH_ENV for k in request.env):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": (
+                        f"Environment variable '{EXECD_INIT_AUTH_ENV}' cannot be set in "
+                        "create request; execd init authentication is controlled by the platform."
+                    ),
+                },
+            )
         if self._execd_token_manager is None:
             return
         if request.env and EXECD_ACCESS_TOKEN_ENV in request.env:
@@ -370,6 +404,7 @@ class KubernetesSandboxService(
         timeout_seconds: int = 60,
         poll_interval_seconds: float = 1.0,
         pool_acquisition_timeout_seconds: float | None = None,
+        workload_created: bool = False,
     ) -> Dict[str, Any]:
         """
         Wait until the workload reports Running (or pool-Allocated), raising
@@ -378,6 +413,9 @@ class KubernetesSandboxService(
         Args:
             pool_acquisition_timeout_seconds: Maximum cumulative time to wait
                 while the controller reports exhausted Pool capacity
+            workload_created: The workload is known to exist already, so a
+                not-found read means it was deleted, not that it is not
+                visible yet
 
         Raises:
             HTTPException: If timeout or Pod fails
@@ -389,6 +427,7 @@ class KubernetesSandboxService(
         start_time = time.monotonic()
         last_state = None
         last_message = None
+        next_unschedulable_probe_at = start_time + _UNSCHEDULABLE_PROBE_INTERVAL_SECONDS
         pool_capacity_started_at: float | None = None
         pool_capacity_blocked_seconds = 0.0
         if pool_acquisition_timeout_seconds is None:
@@ -404,6 +443,7 @@ class KubernetesSandboxService(
 
         pending_workload: Dict[str, Any] | None = None
         last_workload: Any = None
+        workload_seen = workload_created
         reading_workload = True
         workload_identity: tuple[str, str] | None = None
 
@@ -488,14 +528,31 @@ class KubernetesSandboxService(
                         )
 
                     if not workload:
+                        if workload_seen:
+                            # It existed and is gone: deleted while we waited.
+                            raise _deleted_before_ready_error(sandbox_id)
                         logger.debug(f"Workload not found yet for sandbox {sandbox_id}")
                         await wait_for_change()
                         continue
                     last_workload = workload
+                    workload_seen = True
 
+                    # Some providers list pods to report a status.
                     status_info = _normalize_create_status(
-                        self.workload_provider.get_status(workload)
+                        await asyncio.to_thread(self.workload_provider.get_status, workload)
                     )
+                    if (
+                        status_info["state"] == "Pending"
+                        and time.monotonic() >= next_unschedulable_probe_at
+                    ):
+                        next_unschedulable_probe_at = (
+                            time.monotonic() + _UNSCHEDULABLE_PROBE_INTERVAL_SECONDS
+                        )
+                        unschedulable_status = await asyncio.to_thread(
+                            self.workload_provider.get_unschedulable_status, workload
+                        )
+                        if unschedulable_status is not None:
+                            status_info = _normalize_create_status(unschedulable_status)
                     current_state = status_info["state"]
                     current_reason = status_info["reason"]
                     current_message = status_info["message"]
@@ -531,6 +588,10 @@ class KubernetesSandboxService(
                                 ),
                             },
                         )
+                    if current_state == "Stopping":
+                        # A delete (user or TTL) arrived first; the workload
+                        # will not become Running.
+                        raise _deleted_before_ready_error(sandbox_id, current_message)
                     if current_state == "Terminated":
                         # expireTime can pass while the CR is still readable.
                         # That is already final; do not poll until POD_READY_TIMEOUT.
@@ -1142,7 +1203,9 @@ class KubernetesSandboxService(
                     egress_settings=context.egress_settings,
                     volumes=request.volumes,
                     platform=request.platform,
+                    egress_signing_private_pem=context.egress_signing_private_pem,
                 )
+                context.egress_signing_private_pem = None
                 workload_left_alive = True
             except ValueError:
                 # Preflight failed; no CR. PVCs are safe to sweep.
@@ -1204,6 +1267,7 @@ class KubernetesSandboxService(
                     timeout_seconds=kubernetes_config.sandbox_create_timeout_seconds,
                     poll_interval_seconds=kubernetes_config.sandbox_create_poll_interval_seconds,
                     pool_acquisition_timeout_seconds=kubernetes_config.pool_acquisition_timeout_seconds,
+                    workload_created=True,
                 )
                 
                 status_info = _normalize_create_status(
@@ -1229,7 +1293,7 @@ class KubernetesSandboxService(
                     expires_at=context.expires_at,
                     metadata=request.metadata,
                     extensions=extract_extensions_from_mapping(annotations),
-                    entrypoint=request.entrypoint,
+                    entrypoint=request.entrypoint or [],
                     platform=effective_platform or request.platform,
                 )
                 # Reached success — the caller now owns the sandbox lifecycle
@@ -1389,12 +1453,16 @@ class KubernetesSandboxService(
             # retry can sweep orphans; other errors leave the workload in place,
             # so we must not delete its PVCs.
             if e.status_code == status.HTTP_404_NOT_FOUND:
+                if self._jwks_invalidator is not None:
+                    self._jwks_invalidator(sandbox_id)
                 self._cleanup_managed_pvcs(sandbox_id)
             raise
         except Exception as e:
             logger.error(f"Error deleting sandbox {sandbox_id}: {e}")
             raise _build_k8s_api_error("delete sandbox", e) from e
 
+        if self._jwks_invalidator is not None:
+            self._jwks_invalidator(sandbox_id)
         self._cleanup_managed_pvcs(sandbox_id)
 
     def _cleanup_managed_pvcs(self, sandbox_id: str) -> None:
@@ -1505,6 +1573,8 @@ class KubernetesSandboxService(
             if get_current_tenant() is not None:
                 _get_owned_workload_or_404(self.workload_provider, ns, sandbox_id)
             self.workload_provider.resume_sandbox(sandbox_id, ns)
+            if self._jwks_invalidator is not None:
+                self._jwks_invalidator(sandbox_id)
         except HTTPException:
             raise
         except NotImplementedError:
@@ -1541,6 +1611,68 @@ class KubernetesSandboxService(
                     "message": f"Failed to resume sandbox: {e}",
                 },
             )
+
+    def set_jwks_invalidator(self, invalidator: Optional[object]) -> None:
+        self._jwks_invalidator = invalidator
+
+    _RESERVED_JWKS_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
+
+    def _allowed_jwks_namespaces(self) -> Optional[set[str]]:
+        """Return allowed namespaces for sidecar JWKS lookup, or None when provider cannot enumerate."""
+        default_ns = self.namespace or "default"
+        if self._tenant_provider is None:
+            return {default_ns}
+        if not getattr(self._tenant_provider, "supports_enumeration", True):
+            # Non-enumerable providers (e.g. HTTPTenantProvider) only cache tenants
+            # seen by this replica; gating on list_tenants() would false-404 cold replicas.
+            return None
+        try:
+            tenants = self._tenant_provider.list_tenants()
+        except Exception as exc:
+            logger.warning(f"jwks: failed to enumerate tenant namespaces: {exc}")
+            raise JWKSBackendError(
+                f"failed to enumerate tenant namespaces: {exc}"
+            ) from exc
+        allowed = {default_ns}
+        for entry in tenants:
+            if entry.namespace:
+                allowed.add(entry.namespace)
+        return allowed
+
+    def get_egress_signing_jwk(
+        self, scope: str, sandbox_id: str, kid: str
+    ) -> Optional[dict]:
+        """O(1) scoped sidecar JWK lookup via namespace (never cluster-wide list)."""
+        default_ns = self.namespace or "default"
+        allowed = self._allowed_jwks_namespaces()
+        if allowed is not None:
+            if scope not in allowed:
+                return None
+        elif scope != default_ns and scope in self._RESERVED_JWKS_NAMESPACES:
+            return None
+        # Never lazily spawn a namespace WorkloadInformer from unauthenticated
+        # JWKS lookups: consult an already-running informer if present, else fall
+        # back to a single direct GET.
+        workload = self.workload_provider.get_workload(
+            sandbox_id=sandbox_id,
+            namespace=scope,
+            allow_informer_start=False,
+        )
+        if not workload:
+            return None
+        if allowed is None and scope != default_ns:
+            if not _workload_labels(workload).get(SANDBOX_TENANT_LABEL):
+                return None
+        if isinstance(workload, dict):
+            annotations = workload.get("metadata", {}).get("annotations") or {}
+        else:
+            md = getattr(workload, "metadata", None)
+            raw_ann = getattr(md, "annotations", None) if md else None
+            annotations = raw_ann if isinstance(raw_ann, dict) else {}
+        raw = annotations.get(EGRESS_SIGNING_JWK_ANNOTATION)
+        if not isinstance(raw, str) or not raw:
+            return None
+        return parse_recorded_jwk(raw, expected_kid=kid)
 
     def get_access_renew_extend_seconds(self, sandbox_id: str) -> Optional[int]:
         ns = self._resolve_namespace_for_lookup(sandbox_id)

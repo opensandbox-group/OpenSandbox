@@ -158,13 +158,15 @@ class FilesystemSync(Protocol):
         """
         Write content to a single file (convenience method).
 
+        Isolated-session writes use session ownership.
+
         Args:
             path: Destination file path.
             data: Content to write (str/bytes/file-like).
             encoding: Character encoding (when data is str).
             mode: Unix file permissions (implementation-defined).
-            owner: Owner username.
-            group: Group name.
+            owner: Owner name or decimal UID string on ordinary Unix routes.
+            group: Group name or decimal GID string on ordinary Unix routes.
 
         Raises:
             SandboxException: If the operation fails.

@@ -35,6 +35,7 @@ In the server's `config.toml`:
 [automation.idle_pause]
 enabled = true                    # master switch: enables the idle sweeper
 sweep_interval_seconds = 15       # detection cadence
+sweep_concurrency = 16            # concurrent candidate evaluations per sweep
 activity_ttl_seconds = 1800       # must stay ≥ the largest accepted X (see constraints)
 
 [automation.idle_pause.redis]

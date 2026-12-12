@@ -85,6 +85,8 @@ osb sandbox get <sandbox-id> -o json
 osb sandbox health <sandbox-id> -o json
 ```
 
+The health command exits with status 0 when the sandbox is healthy and status 1 when it is unhealthy. JSON and YAML output include the `healthy` boolean, so scripts can inspect the result while also relying on the process status.
+
 ### 4. Run a command inside the sandbox
 
 Use `--` before the sandbox command payload.
@@ -168,6 +170,12 @@ Create from a snapshot:
 
 ```bash
 osb sandbox create --snapshot-id <snapshot-id> --timeout 30m -o json
+```
+
+To inherit the snapshot's resource limits on a backend that supports it:
+
+```bash
+osb sandbox create --snapshot-id <snapshot-id> --inherit-snapshot-resources -o json
 ```
 
 `--image`, `--template`, and `--snapshot-id` are mutually exclusive.

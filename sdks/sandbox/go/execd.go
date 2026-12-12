@@ -26,6 +26,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ExecdClient provides access to the OpenSandbox Execd API for code execution,
@@ -44,9 +45,14 @@ func NewExecdClient(baseURL, accessToken string, opts ...Option) *ExecdClient {
 	}
 }
 
+// healthPingTimeout caps each Ping attempt, so a health connection that is
+// accepted but never answered cannot use up the whole readiness budget. It is a
+// variable only so tests can shorten it.
+var healthPingTimeout = 5 * time.Second
+
 // Ping verifies that the Execd server is running and responsive.
 func (e *ExecdClient) Ping(ctx context.Context) error {
-	return e.client.doRequest(ctx, http.MethodGet, "/ping", nil, nil)
+	return e.client.withTimeoutCap(healthPingTimeout).doRequest(ctx, http.MethodGet, "/ping", nil, nil)
 }
 
 // ListContexts returns all active code execution contexts for the given language.
@@ -670,9 +676,19 @@ func (e *ExecdClient) GetMetrics(ctx context.Context) (*Metrics, error) {
 	return &result, nil
 }
 
+// GetMetricsWithThrottling retrieves resource usage and optional CPU throttling counters.
+func (e *ExecdClient) GetMetricsWithThrottling(ctx context.Context) (*MetricsWithThrottling, error) {
+	var result MetricsWithThrottling
+	if err := e.client.doRequest(ctx, http.MethodGet, "/metrics", nil, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
 // WatchMetrics streams system metrics in real-time via SSE. The handler
 // receives a new event approximately every second until the context is
-// cancelled or an error occurs.
+// cancelled or an error occurs. Decode event data as MetricsWithThrottling
+// to read the optional CPU throttling counters.
 func (e *ExecdClient) WatchMetrics(ctx context.Context, handler EventHandler) error {
 	return e.client.doStreamRequest(ctx, http.MethodGet, "/metrics/watch", nil, handler)
 }

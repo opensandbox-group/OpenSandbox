@@ -138,13 +138,13 @@ class TestReportMetricsEvent:
             success=False,
         )
 
-    def test_invalid_body_returns_422(self, client: TestClient, auth_headers: dict):
+    def test_invalid_body_returns_400(self, client: TestClient, auth_headers: dict):
         response = client.post(
             "/v1/metrics/events",
             json={"eventType": "sandbox.create"},
             headers=auth_headers,
         )
-        assert response.status_code == 422
+        assert response.status_code == 400
 
     def test_record_helper_swallows_errors(self):
         mock_hist = MagicMock()

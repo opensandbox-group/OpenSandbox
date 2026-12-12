@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # verify/credential-bound.sh — OSEP-0023 credential-bound interception verify
-# (EGRESS_INTERCEPTION_MODE=credential-bound only).
+# (default or explicit credential-bound).
 #
 # Real stack, no simulation: two sandboxes reach a persistent HTTP/1.1 TLS
 # origin (verify/credential-bound-origin.py, a container on the kind network
@@ -45,8 +45,8 @@
 #        fenced — its next request is rejected without reaching the origin —
 #        and the first new connection after the ACK presents the origin leaf
 #   AC6  B (still bound, injection re-proven just before) killed; bounded
-#        create/kill attempts look for a new identity on the same Fastlet
-#        Pod UID with the same guest address: it carries no old credential;
+#        creates retain nonmatching candidates while looking on the same Fastlet
+#        Pod UID with the same egress source address: it carries no old credential;
 #        no such reuse observed -> NOT_RUN in the stage summary (never PASS)
 #
 # A retried probe only retries failures that carry no traffic evidence: a
@@ -505,18 +505,34 @@ cb_until_ac3() { # <description> <attempts> <a-id> <a-code> <b-id> <tag>
 	pass "$1"
 }
 
+# The guest's local_ip precedes source NAT and can be identical across slots.
+# Read the installed egress dispatch map instead; missing/ambiguous data is
+# never evidence of reuse. Kubernetes UIDs use the same nft name sanitization.
+cb_source_ip() { # <id> -> exactly one installed IPv4 source for this subject
+	local uid rules
+	cb_placement "$1" || return 1
+	uid="$(cb_sandbox_uid "$1")" || return 1
+	[[ "$uid" =~ ^[a-z0-9-]+$ ]] || return 1
+	rules="$(kubectl -n "$RESOURCE_NS" exec "$CB_POD_NAME" -c egress -- \
+		nft -j list map inet opensandbox-fast-sandbox dispatch_v4 2>/dev/null)" || return 1
+	printf '%s' "$rules" | jq -er --arg chain "subj_s_${uid//-/_}" '
+		[.nftables[] | .map? | select(.name == "dispatch_v4" and .table == "opensandbox-fast-sandbox")
+		 | .elem[]? | select(.[1].jump.target == $chain) | .[0] | select(type == "string")]
+		| if length == 1 then .[0] else empty end'
+}
+
 # AC6 verdict on a candidate whose passthrough probe is in CB_RESULT: 0 =
 # the predecessor's registry slot was reused (same live Fastlet Pod UID, same
-# guest address) by a new identity; 1 = not such a reuse (other Pod, other
+# installed source address) by a new identity; 1 = not such a reuse (other Pod, other
 # address, unknown placement). A reuse that kept the old identity fails.
 cb_ac6_reused() { # <cand-id> <pred-uid> <pred-ip> <pred-fastlet-pod-uid>
 	local ip uid
 	cb_result_passthrough || return 1
-	ip="$(printf '%s' "$CB_RESULT" | jq -r '.local_ip // empty')"
+	ip="$(cb_source_ip "$1")" || return 1
 	[[ -n "$ip" && "$ip" == "$3" ]] || return 1
 	cb_on_pod "$1" "$4" || return 1
 	uid="$(cb_sandbox_uid "$1")" || true
-	[[ -n "$uid" && "$uid" != "$2" ]] || fail "AC6: same Pod and guest address but the sandbox identity did not change"
+	[[ -n "$uid" && "$uid" != "$2" ]] || fail "AC6: same Pod and source address but the sandbox identity did not change"
 }
 
 # --- log scan
@@ -565,14 +581,16 @@ cb_log_scan() { # <values-file> <since-time>
 
 credential_bound_verify() {
 	CB_TEMPLATE_ID="${1:-$TEMPLATE_ID}"
-	[[ "${EGRESS_INTERCEPTION_MODE:-}" == "credential-bound" ]] \
-		|| fail "credential-bound verify requires EGRESS_INTERCEPTION_MODE=credential-bound"
+	[[ "$(effective_egress_interception_mode)" == "credential-bound" ]] \
+		|| fail "credential-bound verify requires default or EGRESS_INTERCEPTION_MODE=credential-bound"
 	# Credential values must never reach a trace.
 	[[ "$-" != *x* ]] || fail "credential-bound verify refuses to run under xtrace"
 	load_mitm_ca_fingerprint
 	[[ -n "$MITM_CA_FINGERPRINT" ]] || die "no pinned MITM CA fingerprint (run up first)"
 	CB_NET="$(kind_network)" || true
-	[[ "$CB_REUSE_ATTEMPTS" =~ ^[1-9][0-9]?$ ]] || die "CB_REUSE_ATTEMPTS must be 1..99 (got: $CB_REUSE_ATTEMPTS)"
+	# AC6 keeps every candidate until the search ends, so the bound must fit one
+	# Fastlet Pod next to sandbox A (maxSandboxesPerPod 5 in the pool fixture).
+	[[ "$CB_REUSE_ATTEMPTS" =~ ^[1-4]$ ]] || die "CB_REUSE_ATTEMPTS must be 1..4 (got: $CB_REUSE_ATTEMPTS)"
 	[[ -n "$CB_NET" ]] || die "kind network not found (run up first)"
 	local f
 	for f in tls.crt echo.crt echo.key; do
@@ -751,29 +769,31 @@ credential_bound_verify() {
 	# AC6 — B is still bound (AC4; A lost its last binding in AC5): re-prove
 	# MITM + injection of B's value, record its identity, address and Pod,
 	# kill it, then look for a new identity on the same Pod and address.
-	local ip_p uid_p reused=0 sbx_c
+	local ip_p uid_p reused=0 sbx_c reuse_candidates=()
 	cb_until "AC6: predecessor B still bound — MITM leaf, origin sees B's value" 60 "$sbx_b" ac6-pred "$code_b"
-	ip_p="$(printf '%s' "$CB_RESULT" | jq -r '.local_ip // empty')"
+	ip_p="$(cb_source_ip "$sbx_b")" || true
 	uid_p="$(cb_sandbox_uid "$sbx_b")" || true
-	[[ -n "$ip_p" && -n "$uid_p" ]] || fail "AC6: could not capture B's guest address/uid"
+	[[ -n "$ip_p" && -n "$uid_p" ]] || fail "AC6: could not capture B's installed source address/uid"
 	cb_on_pod "$sbx_b" "$pod_uid" || fail "AC6: predecessor B is no longer on Fastlet Pod UID $pod_uid"
-	log "credential-bound: AC6 predecessor B guest address $ip_p, uid $uid_p, Fastlet Pod UID $pod_uid ($pod)"
+	log "credential-bound: AC6 predecessor B source address $ip_p, uid $uid_p, Fastlet Pod UID $pod_uid ($pod)"
 	cb_kill_sandbox "$sbx_b"
 	for attempt in $(seq 1 "$CB_REUSE_ATTEMPTS"); do
 		cb_create_sandbox "c$attempt" "$policy"; sbx_c="$CB_LAST_ID"
+		reuse_candidates+=("$sbx_c")
 		cb_until "AC6: candidate $sbx_c passes through (no vault)" 60 "$sbx_c" "ac6-$attempt" absent
 		cb_placement "$sbx_c" || true
 		log "credential-bound: AC6 attempt $attempt: $sbx_c guest address $(printf '%s' "$CB_RESULT" | jq -r '.local_ip // "unknown"') on Fastlet Pod UID ${CB_POD_UID:-unknown}"
 		if cb_ac6_reused "$sbx_c" "$uid_p" "$ip_p" "$pod_uid"; then
-			pass "AC6: guest address $ip_p on Fastlet Pod UID $pod_uid reused by a new identity ($sbx_c) — origin leaf, no old credential"
+			pass "AC6: source address $ip_p on Fastlet Pod UID $pod_uid reused by a new identity ($sbx_c) — origin leaf, no old credential"
 			reused=1
-			cb_kill_sandbox "$sbx_c"
 			break
 		fi
-		cb_kill_sandbox "$sbx_c"
+		# Keep earlier clean-slot choices occupied, including off-Pod ones.
+		# Releasing each miss lets sorted-slot allocation select it again.
 	done
+	for sbx_c in ${reuse_candidates[@]+"${reuse_candidates[@]}"}; do cb_kill_sandbox "$sbx_c"; done
 	if [[ "$reused" == 0 ]]; then
-		stage_unverified NOT_RUN "AC6 source-IP reuse on the same Fastlet Pod not observed in $CB_REUSE_ATTEMPTS create/kill attempts (B guest address $ip_p)"
+		stage_unverified NOT_RUN "AC6 source-IP reuse on the same Fastlet Pod not observed in $CB_REUSE_ATTEMPTS retained-candidate creates (B source address $ip_p)"
 	fi
 
 	# AC9 — no fake credential value in egress or env logs.

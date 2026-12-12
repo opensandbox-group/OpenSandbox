@@ -347,6 +347,8 @@ During sandbox creation, `ReadyTimeout` bounds the wait for the lifecycle state 
 
 Expiration of this running-state budget or an earlier caller deadline returns `*SandboxRunningTimeoutError`, including when a status request is in flight. Use `errors.As` to identify this error and `errors.Is(err, context.DeadlineExceeded)` to inspect its cause. Caller cancellation remains `context.Canceled`. A request failure before the running-state deadline, including a shorter HTTP-client timeout, remains a request error.
 
+The built-in health check (`Ping`, which `IsHealthy` and readiness checks without a custom `HealthCheck` also use) limits each attempt to `min(request timeout, 5 seconds)`, so a health connection that is accepted but never answered cannot use up the whole readiness budget. Other requests and custom health checks keep their timeouts.
+
 Use `ConnectSandbox(ctx, config, id, opensandbox.ReadyOptions{})` to attach to an already running sandbox with a readiness check. See [Pause and Resume](/guides/pause-resume).
 
 ### Resource metrics
@@ -434,8 +436,8 @@ _, err = sandbox.CreateCredentialVault(ctx, opensandbox.CredentialVaultCreateReq
 
 See [Credential Vault](/guides/credential-vault) for auth types, binding guidance, and Git/curl examples.
 
-::: warning
-Credential Vault is unavailable for template-backed sandboxes: they have no sandbox-side egress sidecar. `sandbox.CredentialVault(ctx)` returns an error for them.
+::: tip
+For template-backed sandboxes, use the sandbox-level Credential Vault methods (`CreateCredentialVault`, `GetCredentialVault`, `PatchCredentialVault`, etc.), which route through the lifecycle control plane (`/sandboxes/{sandboxId}/credential-vault`). `sandbox.CredentialVault(ctx)` returns the direct sidecar `*EgressClient` and returns an error for template-backed sandboxes.
 :::
 
 ### Client Pool
@@ -515,6 +517,18 @@ sandbox, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreate
     },
 })
 ```
+
+### Pool-only creation
+
+With a provider that supports pool-only allocation, omit `Image` and `SnapshotID` and pass `Extensions: map[string]string{"poolRef": "..."}` to `CreateSandbox`. The SDK omits default `Entrypoint` and `Resource` limits so the pool configuration applies.
+
+```go
+sandbox, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreateOptions{
+    Extensions: map[string]string{"poolRef": "python-pool"},
+})
+```
+
+BatchSandbox also accepts `"*"` for controller selection. On Fast Sandbox, `poolRef` selects the resource pool and image-based creates still require an image.
 
 ### Retry policy
 
@@ -695,6 +709,8 @@ if _, err := sandbox.PatchMetadata(ctx, opensandbox.MetadataPatch{
 
 Created with `NewLifecycleClient(baseURL, apiKey string, opts ...Option)`.
 
+For `ListSandboxes`, `ListSnapshots`, and `ListTemplates`, Go's zero values for `Page` and `PageSize` omit the corresponding query parameters and use the server defaults. Negative values return a validation error before an HTTP request is sent. The server enforces its page-size limit.
+
 Successful `PauseSandbox`, `ResumeSandbox`, and `DeleteSandbox` requests remove cached endpoints for that sandbox from the client's endpoint cache, so subsequent lookups fetch current endpoint information. Failed requests leave cached entries intact; other sandboxes are unaffected.
 
 | Method | Description |
@@ -803,6 +819,8 @@ Created with `NewEgressClient(baseURL, authToken string, opts ...Option)`.
 The stream parser accepts LF, CRLF, and CR line endings for both standard SSE and execd's legacy bare-JSON frames, including when a line ending is split across network reads.
 
 One leading UTF-8 byte order mark (BOM) is ignored at the start of each response, including when its bytes arrive in separate reads. A BOM inside event data or later in the stream is preserved.
+
+If reading the stream fails, the SDK discards any unfinished SSE event or raw JSON event without a line ending and returns the read error. Complete events already received remain delivered. A normal EOF retains the existing behavior of delivering pending event data.
 
 Methods that stream output (`RunCommand`, `ExecuteCode`, `RunInSession`, `WatchMetrics`) accept an `EventHandler` callback:
 

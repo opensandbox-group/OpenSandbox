@@ -16,6 +16,10 @@ package runner
 
 import (
 	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -23,7 +27,132 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 )
+
+const (
+	// DefaultUploadChunkSize bounds each pods/exec stdin chunk so slow or lossy remote SPDY links
+	// finish chunks quickly and retry cheaply without re-sending the entire binary.
+	DefaultUploadChunkSize = 2 << 20 // 2 MiB
+	// DefaultUploadMaxRetries is the total number of attempts per chunk before aborting.
+	DefaultUploadMaxRetries = 4
+	// DefaultUploadRetryDelay is the base backoff between chunk upload retries.
+	DefaultUploadRetryDelay = 500 * time.Millisecond
+)
+
+// UploadChunk is a single verified slice of a compressed upload payload.
+type UploadChunk struct {
+	Index  int
+	Data   []byte
+	SHA256 string
+}
+
+// CompressedPayload holds a gzip-compressed upload along with both raw and compressed SHA-256 digests.
+type CompressedPayload struct {
+	GzipData   []byte
+	RawSHA256  string
+	GzipSHA256 string
+	RawSize    int64
+}
+
+// FileSHA256 computes the lowercase hex SHA-256 digest of a local file.
+func FileSHA256(srcPath string) (string, error) {
+	f, err := os.Open(srcPath)
+	if err != nil {
+		return "", fmt.Errorf("open %q for sha256: %w", srcPath, err)
+	}
+	defer f.Close()
+
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", fmt.Errorf("hash %q: %w", srcPath, err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// BytesSHA256 computes the lowercase hex SHA-256 digest of an in-memory byte slice.
+func BytesSHA256(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// CompressFileToGzip reads srcPath, gzip-compresses it, and returns both raw and compressed SHA-256 digests.
+func CompressFileToGzip(srcPath string) (*CompressedPayload, error) {
+	f, err := os.Open(srcPath)
+	if err != nil {
+		return nil, fmt.Errorf("open %q for gzip compression: %w", srcPath, err)
+	}
+	defer f.Close()
+	return CompressReaderToGzip(f)
+}
+
+// CompressReaderToGzip streams r through SHA-256 and gzip compression in a single pass.
+func CompressReaderToGzip(r io.Reader) (*CompressedPayload, error) {
+	rawHash := sha256.New()
+	var gzBuf bytes.Buffer
+	gzw, err := gzip.NewWriterLevel(&gzBuf, gzip.DefaultCompression)
+	if err != nil {
+		return nil, fmt.Errorf("create gzip writer: %w", err)
+	}
+	rawSize, err := io.Copy(io.MultiWriter(rawHash, gzw), r)
+	if err != nil {
+		_ = gzw.Close()
+		return nil, fmt.Errorf("compress payload: %w", err)
+	}
+	if err := gzw.Close(); err != nil {
+		return nil, fmt.Errorf("finalize gzip payload: %w", err)
+	}
+	gzBytes := gzBuf.Bytes()
+	return &CompressedPayload{
+		GzipData:   gzBytes,
+		RawSHA256:  hex.EncodeToString(rawHash.Sum(nil)),
+		GzipSHA256: BytesSHA256(gzBytes),
+		RawSize:    rawSize,
+	}, nil
+}
+
+// SplitUploadChunks divides data into chunks of at most chunkSize bytes, each tagged with its SHA-256 digest.
+func SplitUploadChunks(data []byte, chunkSize int) []UploadChunk {
+	if chunkSize <= 0 {
+		chunkSize = DefaultUploadChunkSize
+	}
+	if len(data) == 0 {
+		return []UploadChunk{{Index: 0, Data: nil, SHA256: BytesSHA256(nil)}}
+	}
+	chunks := make([]UploadChunk, 0, (len(data)+chunkSize-1)/chunkSize)
+	for offset, idx := 0, 0; offset < len(data); offset, idx = offset+chunkSize, idx+1 {
+		end := offset + chunkSize
+		if end > len(data) {
+			end = len(data)
+		}
+		part := data[offset:end]
+		chunks = append(chunks, UploadChunk{
+			Index:  idx,
+			Data:   part,
+			SHA256: BytesSHA256(part),
+		})
+	}
+	return chunks
+}
+
+// ParseSHA256SumOutput extracts a 64-character lowercase hex SHA-256 digest from sha256sum stdout.
+func ParseSHA256SumOutput(out string) string {
+	fields := strings.Fields(strings.TrimSpace(out))
+	if len(fields) == 0 {
+		return ""
+	}
+	digest := strings.ToLower(fields[0])
+	if len(digest) != 64 {
+		return ""
+	}
+	for i := 0; i < len(digest); i++ {
+		c := digest[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return ""
+		}
+	}
+	return digest
+}
 
 // ExtractLimits bounds tar extraction against malformed or unexpectedly huge bundles.
 type ExtractLimits struct {

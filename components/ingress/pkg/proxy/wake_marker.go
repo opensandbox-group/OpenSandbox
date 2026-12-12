@@ -24,9 +24,7 @@ import (
 	"github.com/alibaba/opensandbox/ingress/pkg/wake"
 )
 
-// WakeMarkerHeader is gateway-owned: the proxy strips it from upstream
-// responses, so its presence proves the gateway never forwarded the
-// request. Post-forward answers stay bare.
+// Only pre-forward wake timeouts carry this marker; upstream responses must never forge it.
 var WakeMarkerHeader = http.CanonicalHeaderKey("OpenSandbox-Wake")
 
 const (
@@ -58,7 +56,7 @@ type wakeTimeoutErrorBody struct {
 
 // respondWakeTimeout writes the marked wake-timeout 503 for a pre-forward
 // park-budget exhaustion; reports whether it did.
-func respondWakeTimeout(w http.ResponseWriter, err error) bool {
+func respondWakeTimeout(w http.ResponseWriter, r *http.Request, err error) bool {
 	var gate *wakeGateError
 	if !errors.As(err, &gate) || !errors.Is(err, wake.ErrBudgetExhausted) {
 		return false
@@ -74,16 +72,17 @@ func respondWakeTimeout(w http.ResponseWriter, err error) bool {
 	header := w.Header()
 	header.Set("Retry-After", "1")
 	header.Set(WakeMarkerHeader, WakeMarkerExpired)
+	if isGRPCRequest(r) {
+		writeGRPCTrailersOnly(w, http.StatusServiceUnavailable, WakeTimeoutMessage)
+		return true
+	}
 	header.Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusServiceUnavailable)
 	_, _ = w.Write(encoded)
 	return true
 }
 
-// stripWakeMarkerObserver removes the gateway-owned marker from upstream
-// responses. Trailers are filled after ModifyResponse (at body EOF), so the
-// body is wrapped to delete the key again there — otherwise a sandbox could
-// forge the marker in a trailer.
+// Trailers are populated at body EOF, after ModifyResponse; strip the marker again there.
 func stripWakeMarkerObserver() func(*http.Response) {
 	return func(response *http.Response) {
 		response.Header.Del(WakeMarkerHeader)

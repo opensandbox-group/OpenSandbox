@@ -43,9 +43,8 @@ def test_sqlite_snapshot_repository_enables_wal_and_busy_timeout(tmp_path) -> No
     assert busy_timeout == SQLITE_BUSY_TIMEOUT_MS
 
 
-def test_sqlite_snapshot_repository_indexes_name_queries_after_migration(
-    tmp_path,
-) -> None:
+@pytest.fixture
+def legacy_snapshot_db(tmp_path):
     db_path = tmp_path / "legacy-snapshots.db"
     with sqlite3.connect(db_path) as conn:
         conn.execute(
@@ -66,7 +65,22 @@ def test_sqlite_snapshot_repository_indexes_name_queries_after_migration(
             """
         )
 
-    repo = SQLiteSnapshotRepository(db_path)
+        conn.execute(
+            """
+            INSERT INTO snapshots (
+                id, source_sandbox_id, restore_config, state, created_at, updated_at
+            ) VALUES (
+                'snap-old', 'sbx-old', '{}', 'Ready', '2025-01-01T00:00:00', '2025-01-01T00:00:00'
+            )
+            """
+        )
+    return db_path
+
+
+def test_sqlite_snapshot_repository_indexes_name_queries_after_migration(
+    legacy_snapshot_db,
+) -> None:
+    repo = SQLiteSnapshotRepository(legacy_snapshot_db)
 
     with repo._connect() as conn:
         indexes = {row["name"] for row in conn.execute("PRAGMA index_list(snapshots)")}
@@ -85,6 +99,117 @@ def test_sqlite_snapshot_repository_indexes_name_queries_after_migration(
     assert "idx_snapshots_name_namespace" in indexes
     assert any("idx_snapshots_name_namespace" in row["detail"] for row in name_plan)
     assert any("idx_snapshots_name_namespace" in row["detail"] for row in tenant_plan)
+
+
+@pytest.mark.parametrize("mode", [None, "rootfsOnly"], ids=["pre-mode", "stored-mode"])
+def test_interrupted_namespace_migration_rolls_back_and_can_be_retried(
+    legacy_snapshot_db, mode
+) -> None:
+    with sqlite3.connect(legacy_snapshot_db) as conn:
+        conn.execute("ALTER TABLE snapshots ADD COLUMN namespace TEXT NOT NULL DEFAULT ''")
+        conn.execute("UPDATE snapshots SET namespace = 'tenant-a'")
+        if mode is not None:
+            conn.execute("ALTER TABLE snapshots ADD COLUMN mode TEXT")
+            conn.execute("UPDATE snapshots SET mode = ?", (mode,))
+
+    def deny_staging_rename(action, _database, table, _schema, _trigger):
+        if action == sqlite3.SQLITE_ALTER_TABLE and table == "snapshots_new":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    class FailOnRename(SQLiteSnapshotRepository):
+        def _connect(self):
+            conn = super()._connect()
+            conn.set_authorizer(deny_staging_rename)
+            return conn
+
+    with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+        FailOnRename(legacy_snapshot_db)
+
+    with sqlite3.connect(legacy_snapshot_db) as conn:
+        assert conn.execute("SELECT id, namespace FROM snapshots").fetchall() == [
+            ("snap-old", "tenant-a")
+        ]
+        assert (
+            conn.execute("SELECT name FROM sqlite_master WHERE name = 'snapshots_new'").fetchone()
+            is None
+        )
+
+    repo = SQLiteSnapshotRepository(legacy_snapshot_db)
+    record = repo.get("snap-old")
+    assert record is not None and record.namespace == "tenant-a"
+    assert record.mode == mode
+    with repo._connect() as conn:
+        namespace = next(
+            row
+            for row in conn.execute("PRAGMA table_info(snapshots)")
+            if row["name"] == "namespace"
+        )
+        assert not namespace["notnull"]
+        indexes = {row["name"] for row in conn.execute("PRAGMA index_list(snapshots)")}
+        assert {
+            "idx_snapshots_source_sandbox_id",
+            "idx_snapshots_state",
+            "idx_snapshots_created_at",
+            "idx_snapshots_name_namespace",
+        } <= indexes
+    assert SQLiteSnapshotRepository(legacy_snapshot_db).get(record.id) == record
+
+
+@pytest.fixture
+def interrupted_snapshot_db(legacy_snapshot_db):
+    with sqlite3.connect(legacy_snapshot_db) as conn:
+        conn.execute("ALTER TABLE snapshots ADD COLUMN namespace TEXT DEFAULT NULL")
+        (schema,) = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'snapshots'"
+        ).fetchone()
+        conn.execute("ALTER TABLE snapshots RENAME TO snapshots_new")
+    return legacy_snapshot_db, schema
+
+
+def test_retries_rebuild_with_empty_staging_table(legacy_snapshot_db) -> None:
+    with sqlite3.connect(legacy_snapshot_db) as conn:
+        conn.execute("ALTER TABLE snapshots ADD COLUMN namespace TEXT NOT NULL DEFAULT ''")
+        conn.execute("CREATE TABLE snapshots_new AS SELECT * FROM snapshots WHERE 0")
+
+    repo = SQLiteSnapshotRepository(legacy_snapshot_db)
+    record = repo.get("snap-old")
+    assert record is not None and record.source_sandbox_id == "sbx-old"
+
+
+@pytest.mark.parametrize(
+    "recreated_catalog", [False, True], ids=["missing-catalog", "empty-catalog"]
+)
+def test_recovers_rows_left_in_staging_by_older_versions(
+    interrupted_snapshot_db, recreated_catalog
+) -> None:
+    db_path, schema = interrupted_snapshot_db
+    if recreated_catalog:
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(schema)
+
+    repo = SQLiteSnapshotRepository(db_path)
+    record = repo.get("snap-old")
+    assert record is not None and record.source_sandbox_id == "sbx-old"
+    with repo._connect() as conn:
+        assert (
+            conn.execute("SELECT name FROM sqlite_master WHERE name = 'snapshots_new'").fetchone()
+            is None
+        )
+
+
+def test_preserves_both_catalogs_when_both_contain_rows(interrupted_snapshot_db) -> None:
+    db_path, schema = interrupted_snapshot_db
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(schema)
+        conn.execute("INSERT INTO snapshots SELECT * FROM snapshots_new")
+        conn.execute("UPDATE snapshots SET id = 'snap-after-restart'")
+
+    with pytest.raises(sqlite3.DatabaseError, match="both contain"):
+        SQLiteSnapshotRepository(db_path)
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("SELECT id FROM snapshots").fetchall() == [("snap-after-restart",)]
+        assert conn.execute("SELECT id FROM snapshots_new").fetchall() == [("snap-old",)]
 
 
 def test_snapshot_repository_factory_defaults_to_sqlite(tmp_path) -> None:

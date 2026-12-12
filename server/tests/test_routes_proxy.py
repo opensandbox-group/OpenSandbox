@@ -399,9 +399,8 @@ def test_proxy_openapi_describes_transparent_responses(
     for status_code in ("default", "200"):
         assert responses[status_code]["description"]
         assert responses[status_code]["content"] == {"*/*": {}}
-    assert responses["422"]["content"] == {
-        "application/json": {"schema": {"$ref": "#/components/schemas/HTTPValidationError"}}
-    }
+    assert "422" not in responses
+    assert "400" not in responses
 
 
 @pytest.mark.parametrize(
@@ -471,8 +470,9 @@ def test_proxy_invalid_port_preserves_validation_error(
         f"{prefix}/sandboxes/sbx-123/proxy/not-a-port{suffix}", headers=auth_headers
     )
 
-    assert response.status_code == 422
+    assert response.status_code == 400
     assert response.headers["content-type"] == "application/json"
+    assert response.json()["code"] == "SANDBOX::INVALID_PARAMETER"
 
 
 @pytest.mark.parametrize(
@@ -541,6 +541,7 @@ def test_proxy_forwards_filtered_headers_and_query(
         "X-Forwarded-Host": "attacker.example",
         "X-Forwarded-Proto": "https",
         "X-Real-Ip": "203.0.113.99",
+        "X-EXECD-ACCESS-TOKEN": "execd-token",
     }
 
     response = client.post(
@@ -574,6 +575,7 @@ def test_proxy_forwards_filtered_headers_and_query(
     assert lowered_headers.get("x-forwarded-proto") == "http"
     assert lowered_headers.get("x-forwarded-host") != "attacker.example"
     assert lowered_headers.get("x-forwarded-for") != "203.0.113.99"
+    assert lowered_headers.get("x-execd-access-token") == "execd-token"
     assert fake_client.response.aclose_called is True
 
 
@@ -1560,6 +1562,45 @@ def test_proxy_websocket_forwards_encoded_path_unchanged(
     assert connector.calls[0]["uri"] == f"ws://10.57.1.91:40109/{suffix}"
 
 
+@pytest.mark.asyncio
+async def test_lifespan_configures_shared_http_client_connect_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+
+    import opensandbox_server.api.templates as templates_api
+    import opensandbox_server.main as main_module
+
+    async def _noop_async(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(main_module, "tenant_provider", None)
+    monkeypatch.setattr(main_module, "api_key_confirm", lambda **_kwargs: None)
+    monkeypatch.setattr(main_module, "validate_secure_runtime_on_startup", _noop_async)
+    monkeypatch.setattr(main_module, "require_extension_service", lambda _service: None)
+    monkeypatch.setattr(main_module, "start_renew_intent_consumer", _noop_async)
+    monkeypatch.setattr(main_module, "start_idle_pause_sweeper", _noop_async)
+    monkeypatch.setattr(main_module, "setup_otel_metrics", lambda _cfg: None)
+    monkeypatch.setattr(main_module, "shutdown_otel_metrics", lambda: None)
+    monkeypatch.setattr(main_module, "sandbox_service", SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(main_module, "snapshot_service", SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(main_module, "close_snapshot_repository", lambda: None)
+    monkeypatch.setattr(templates_api, "close_template_service", lambda: None)
+
+    test_app = FastAPI()
+    async with main_module.lifespan(test_app):
+        http_client = test_app.state.http_client
+        assert isinstance(http_client, httpx.AsyncClient)
+        assert http_client.timeout == httpx.Timeout(180.0, connect=10.0)
+        assert http_client.timeout.connect == 10.0
+        assert http_client.timeout.read == 180.0
+        assert http_client.timeout.write == 180.0
+        assert http_client.timeout.pool == 180.0
+        assert not http_client.is_closed
+
+    assert http_client.is_closed
+
+
 @pytest.mark.parametrize(
     "connection_error",
     [httpx.ConnectError("connection refused"), httpx.ConnectTimeout("connection timed out")],
@@ -1802,6 +1843,45 @@ def test_networkpolicy_route_forwards_egress_auth_header(
     ]
     assert len(egress_headers) == 1
     assert egress_headers[0][1] == "injected-egress-token"
+
+
+@pytest.mark.parametrize(
+    ("method", "body"),
+    [("PATCH", [{"action": "deny", "target": "example.com"}]), ("DELETE", ["example.com"])],
+)
+def test_networkpolicy_route_forwards_drop_established(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+    method: str,
+    body: list,
+) -> None:
+    class StubService:
+        @staticmethod
+        def get_endpoint(sandbox_id: str, port: int, resolve_internal: bool = False, use_proxy_host: bool = False) -> Endpoint:
+            return Endpoint(endpoint="10.57.1.91:18080")
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+
+    fake_client = _FakeAsyncClient()
+    fake_client.response = _FakeStreamingResponse(
+        status_code=200,
+        headers={"content-type": "application/json"},
+        chunks=[b'{"status":"ok","droppedEstablished":0}'],
+    )
+    _set_http_client(client, fake_client)
+
+    response = client.request(
+        method,
+        "/v1/sandboxes/sbx-123/networkpolicy?dropEstablished=true",
+        headers=auth_headers,
+        json=body,
+    )
+
+    assert response.status_code == 200
+    assert fake_client.built is not None
+    assert fake_client.built["method"] == method
+    assert fake_client.built["url"] == "http://10.57.1.91:18080/policy?dropEstablished=true"
 
 
 def test_credential_vault_route_forwards_egress_auth_header(

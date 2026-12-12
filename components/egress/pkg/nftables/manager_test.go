@@ -18,14 +18,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
+	slogger "github.com/alibaba/opensandbox/internal/logger"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
 )
 
 func TestApplyStatic_BuildsRuleset_DefaultDeny(t *testing.T) {
@@ -99,8 +103,7 @@ func TestApplyStatic_AllowsRedirectedDNSBeforeAlwaysDeny(t *testing.T) {
 	require.NotEqual(t, -1, denyRuleIndex, "expected rendered ruleset to contain %q", denyRule)
 	for _, dnsRule := range []string{
 		"add rule inet opensandbox egress icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept",
-		"add rule inet opensandbox egress ip daddr 127.0.0.1 udp dport 15353 accept",
-		"add rule inet opensandbox egress ip daddr 127.0.0.1 tcp dport 15353 accept",
+		"add rule inet opensandbox egress ip daddr 127.0.0.0/8 accept",
 		"add rule inet opensandbox egress ip6 daddr ::1 accept",
 	} {
 		dnsRuleIndex := strings.Index(rendered, dnsRule)
@@ -274,6 +277,73 @@ func TestDomainRefresh_OnlyRenewsObservedAndConfirmedIPs(t *testing.T) {
 	manager.refreshDomains(ctx, func(context.Context, string) ([]ResolvedIP, error) { return nil, nil })
 	require.Len(t, scripts, 5, "negative answers must not extend a lease")
 	require.Empty(t, manager.SnapshotResolvedDomains(), "negative DNS stops renewal")
+}
+
+func TestDomainRefresh_StalledWarningDoesNotBlockAnotherDNSGrant(t *testing.T) {
+	const domain = "old.example.com"
+	old := ResolvedIP{Addr: netip.MustParseAddr("192.0.2.1"), TTL: time.Minute}
+	fresh := ResolvedIP{Addr: netip.MustParseAddr("192.0.2.2"), TTL: time.Minute}
+	renewalErr := errors.New("injected renewal failure")
+	var rejectRenewal bool
+	var lastInstalled string
+	m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {
+		if rejectRenewal && strings.Contains(script, old.Addr.String()) {
+			return nil, renewalErr
+		}
+		lastInstalled = script
+		return nil, nil
+	})
+	ctx := t.Context()
+	p, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
+	require.NoError(t, err)
+	require.NoError(t, m.ApplyStatic(ctx, p))
+	now := time.Unix(1000, 0)
+	m.tracker.now = func() time.Time { return now }
+	require.NoError(t, m.AddResolvedDomain(ctx, domain, []ResolvedIP{old}))
+	expiry := m.tracker.dynamicIPs[old.Addr]
+	now = expiry.Add(-domainRefreshLead)
+	rejectRenewal = true
+
+	r, w := io.Pipe()
+	core := zapcore.NewCore(zapcore.NewJSONEncoder(zapcore.EncoderConfig{MessageKey: "msg"}), zapcore.AddSync(w), zapcore.WarnLevel)
+	l, err := slogger.NewWithExtraCores(slogger.Config{Level: "info", OutputPaths: []string{"stdout"}}, core)
+	require.NoError(t, err)
+	previous := log.Logger
+	log.Logger = l
+	defer func() { log.Logger = previous }()
+	batchDone := make(chan struct{})
+	go func() {
+		defer close(batchDone)
+		defer w.Close()
+		m.refreshDomains(ctx, func(context.Context, string) ([]ResolvedIP, error) { return []ResolvedIP{old}, nil })
+	}()
+	defer func() { _ = r.Close(); <-batchDone }()
+
+	// io.Pipe is synchronous: reading one byte proves the warning write
+	// started and holds it there until the rest of the record is consumed.
+	var first [1]byte
+	_, err = io.ReadFull(r, first[:])
+	require.NoError(t, err)
+	granted := make(chan error, 1)
+	go func() { granted <- m.AddResolvedDomain(ctx, "new.example.com", []ResolvedIP{fresh}) }()
+	var waitedForLog bool
+	select {
+	case err = <-granted:
+	case <-time.After(2 * time.Second):
+		waitedForLog = true
+	}
+	rest, readErr := io.ReadAll(r)
+	if waitedForLog {
+		err = <-granted
+	}
+	require.NoError(t, readErr)
+	require.Contains(t, string(rest), domain)
+	require.Contains(t, string(rest), renewalErr.Error())
+	require.NoError(t, err)
+	require.Contains(t, lastInstalled, fresh.Addr.String())
+	require.Equal(t, expiry, m.tracker.dynamicIPs[old.Addr], "a failed renewal must not extend the installed lease")
+	require.Equal(t, expiry, m.domains[domain].addresses[old.Addr].dnsUntil)
+	require.False(t, waitedForLog, "unrelated DNS grant did not finish until the warning was drained")
 }
 
 func TestDomainRefresh_PreservesLongerTCPGracePeriod(t *testing.T) {
@@ -885,17 +955,18 @@ func TestApplyStatic_PortFloorRangesDenyBeforeAllows(t *testing.T) {
 		"the platform floor must be evaluated before any user port allow")
 }
 
-// Issue #2423: the MITM REDIRECT rewrites the intercepted dport to the
-// listener port before this chain runs, so the exemption must precede the
-// floor drop, user port rules, and the final default-deny drop.
-func TestApplyStatic_MitmRedirectExemptedBeforePortRules(t *testing.T) {
+// Issues #2423 and #3473: nat OUTPUT REDIRECTs (sidecar DNS/MITM/forwarder or
+// a workload-installed transparent proxy) rewrite daddr to loopback while
+// leaving oif on the original egress interface, so loopback accepts must
+// precede the port floor drop, user port rules, and the final default-deny drop.
+func TestApplyStatic_LoopbackRedirectExemptedBeforePortRules(t *testing.T) {
 	var rendered string
-	m := NewManagerWithRunnerAndOptions(func(_ context.Context, script string) ([]byte, error) {
+	m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {
 		rendered = script
 		return nil, nil
-	}, Options{MitmRedirectPort: 18081})
+	})
 	// Default-deny policy allowing only 443, plus the port floor: neither
-	// covers the rewritten dport 18081.
+	// covers rewritten loopback listener ports (e.g. 18081 or 8922).
 	p, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","ports":[443]}]}`)
 	require.NoError(t, err)
 	p = policy.MergeAlwaysOverlay(p, []policy.EgressRule{
@@ -903,28 +974,22 @@ func TestApplyStatic_MitmRedirectExemptedBeforePortRules(t *testing.T) {
 	}, nil)
 	require.NoError(t, m.ApplyStatic(context.Background(), p))
 
-	exempt := "add rule inet opensandbox egress ip daddr 127.0.0.1 tcp dport 18081 accept"
-	expectContains(t, rendered, exempt)
-	for _, later := range []string{
-		"add rule inet opensandbox egress tcp dport { 1-79, 81-442, 444-65535 } drop",
-		"add rule inet opensandbox egress tcp dport { 443 } accept",
-		"add rule inet opensandbox egress drop",
+	for _, exempt := range []string{
+		"add rule inet opensandbox egress ip daddr 127.0.0.0/8 accept",
+		"add rule inet opensandbox egress ip6 daddr ::1 accept",
 	} {
-		idx := strings.Index(rendered, later)
-		require.NotEqual(t, -1, idx, "expected rendered ruleset to contain %q", later)
-		require.Less(t, strings.Index(rendered, exempt), idx,
-			"the mitm redirect exemption must precede %q", later)
+		expectContains(t, rendered, exempt)
+		for _, later := range []string{
+			"add rule inet opensandbox egress tcp dport { 1-79, 81-442, 444-65535 } drop",
+			"add rule inet opensandbox egress tcp dport { 443 } accept",
+			"add rule inet opensandbox egress drop",
+		} {
+			idx := strings.Index(rendered, later)
+			require.NotEqual(t, -1, idx, "expected rendered ruleset to contain %q", later)
+			require.Less(t, strings.Index(rendered, exempt), idx,
+				"loopback exemption %q must precede %q", exempt, later)
+		}
 	}
-}
-
-func TestApplyStatic_NoMitmRedirectExemptionWhenDisabled(t *testing.T) {
-	var rendered string
-	m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {
-		rendered = script
-		return nil, nil
-	})
-	require.NoError(t, m.ApplyStatic(context.Background(), policy.DefaultDenyPolicy()))
-	require.NotContains(t, rendered, "dport 18081", "no exemption without transparent MITM")
 }
 
 func TestIsMissingTableErrorMatchesOnlyThatTablesDelete(t *testing.T) {
