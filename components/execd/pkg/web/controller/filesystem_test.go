@@ -93,6 +93,20 @@ func TestFilesystemControllerGetFilesInfoReturnsNotFoundForMissingPath(t *testin
 	require.Equal(t, model.ErrorCodeFileNotFound, resp.Code)
 }
 
+func TestFilesystemControllerGetFilesInfoReturnsNotFoundForPathThroughFile(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "file.txt")
+	require.NoError(t, os.WriteFile(file, []byte("file"), 0o644))
+	query := fmt.Sprintf("/files/info?path=%s", url.QueryEscape(filepath.Join(file, "child")))
+	ctrl, rec := newFilesystemController(t, http.MethodGet, query, nil)
+
+	ctrl.GetFilesInfo()
+
+	require.Equal(t, http.StatusNotFound, rec.Code)
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeFileNotFound, resp.Code)
+}
+
 func TestFilesystemControllerRenameFilesReturnsNotFoundForMissingSource(t *testing.T) {
 	tmpDir := t.TempDir()
 	missingSrc := filepath.Join(tmpDir, "missing.txt")
@@ -529,6 +543,7 @@ func TestFilesystemControllerListDirectoryRejectsInvalidRequests(t *testing.T) {
 	}{
 		{name: "missing path", rawURL: "/directories/list", want: http.StatusBadRequest},
 		{name: "missing directory", rawURL: "/directories/list?path=/not/exists", want: http.StatusNotFound},
+		{name: "path through a file", rawURL: fmt.Sprintf("/directories/list?path=%s", url.QueryEscape(filepath.Join(filePath, "child"))), want: http.StatusNotFound},
 		{name: "file path", rawURL: fmt.Sprintf("/directories/list?path=%s", url.QueryEscape(filePath)), want: http.StatusBadRequest},
 		{name: "invalid depth", rawURL: fmt.Sprintf("/directories/list?path=%s&depth=abc", url.QueryEscape(tmpDir)), want: http.StatusBadRequest},
 		{name: "negative depth", rawURL: fmt.Sprintf("/directories/list?path=%s&depth=-1", url.QueryEscape(tmpDir)), want: http.StatusBadRequest},
