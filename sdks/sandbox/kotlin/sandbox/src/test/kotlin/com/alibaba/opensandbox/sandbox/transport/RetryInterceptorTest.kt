@@ -17,9 +17,12 @@
 package com.alibaba.opensandbox.sandbox.transport
 
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okio.Buffer
@@ -95,6 +98,31 @@ class RetryInterceptorTest {
         val code = get(client(RetryPolicy()))
         assertEquals(200, code)
         assertEquals(3, server.requestCount)
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = [1, 999999, 1000000])
+    fun `positive per attempt timeout rounds up to one millisecond`(timeoutNanos: Long) {
+        val client =
+            OkHttpClient.Builder()
+                .addInterceptor(
+                    RetryInterceptor(RetryPolicy(maxRetries = 0, perAttemptTimeout = Duration.ofNanos(timeoutNanos))),
+                )
+                .addInterceptor { chain ->
+                    assertEquals(1, chain.connectTimeoutMillis())
+                    assertEquals(1, chain.readTimeoutMillis())
+                    assertEquals(1, chain.writeTimeoutMillis())
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body("".toResponseBody())
+                        .build()
+                }
+                .build()
+
+        assertEquals(200, get(client))
     }
 
     @Test
