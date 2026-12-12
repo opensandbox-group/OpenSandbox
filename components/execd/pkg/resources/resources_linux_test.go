@@ -18,6 +18,7 @@ package resources
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -159,7 +160,7 @@ func TestWorkloadThrottlingWithHostUsage(t *testing.T) {
 	require.Empty(t, got.workload)
 }
 
-func TestPartialQoSSavesBaseForThrottlingOnly(t *testing.T) {
+func TestPartialQoSSavesBaseForThrottling(t *testing.T) {
 	mount := t.TempDir()
 	base := filepath.Join(mount, "sandbox")
 	system := filepath.Join(base, "opensandbox-system")
@@ -170,8 +171,8 @@ func TestPartialQoSSavesBaseForThrottlingOnly(t *testing.T) {
 	writeFile(t, filepath.Join(system, "memory.current"), "256\n")
 	writeFile(t, filepath.Join(system, "memory.max"), "4096\n")
 	overridePaths(t, "0::/sandbox/opensandbox-system\n", mount, "", nil, nil)
-	SetQoSCPUThrottlingBaseDir(base)
-	t.Cleanup(func() { SetQoSCPUThrottlingBaseDir("") })
+	SetPreQoSBaseDir(base)
+	t.Cleanup(func() { SetPreQoSBaseDir("") })
 
 	source, err := newCgroupBackend()
 	require.NoError(t, err)
@@ -184,6 +185,67 @@ func TestPartialQoSSavesBaseForThrottlingOnly(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, cpuStatThrottling{new(uint64(12)), new(uint64(897))}, counters.base)
 	require.Empty(t, counters.workload)
+}
+
+func TestPressureReadingsRecoverIndependently(t *testing.T) {
+	base := t.TempDir()
+	source := &cgroupBackend{pressureDir: base}
+	writeFile(t, filepath.Join(base, "cpu.pressure"), "some avg10=0.00\nfull avg10=9.00\n")
+	writeFile(t, filepath.Join(base, "io.pressure"), "full avg10=101.00\n")
+	require.Equal(t, Pressure{CPUSomeAvg10: new(0.0)}, source.pressure())
+
+	writeFile(t, filepath.Join(base, "memory.pressure"), "some avg10=5.00\nfull avg10=4.00\n")
+	writeFile(t, filepath.Join(base, "io.pressure"), "full avg10=3.50\n")
+	require.Equal(t, Pressure{CPUSomeAvg10: new(0.0), MemFullAvg10: new(4.0), IOFullAvg10: new(3.5)}, source.pressure())
+}
+
+func TestPressureRejectsNonCgroupFilesystem(t *testing.T) {
+	base := t.TempDir()
+	writeFile(t, filepath.Join(base, "cgroup.type"), "domain\n")
+	mountinfo := fmt.Appendf(nil, "11 10 0:12 / %s ro - cgroup2 cgroup rw\n", base)
+	require.Empty(t, sandboxPressureDir(mountinfo, base, base))
+}
+
+func TestPressureRejectsHierarchyRoot(t *testing.T) {
+	mountinfo, err := os.ReadFile(procSelfMountinfo)
+	require.NoError(t, err)
+	mount := cgroupV2Dir
+	if !cgroupfs.IsCgroup2NamespaceRoot(mountinfo, mount) || fileExists(filepath.Join(mount, "cgroup.type")) {
+		t.Skip("requires the host cgroup v2 mount")
+	}
+	require.Empty(t, sandboxPressureDir(mountinfo, mount, mount))
+}
+
+func TestPressureSourceInPrivateCgroupV2(t *testing.T) {
+	mount := cgroupV2Dir
+	mountinfo, err := os.ReadFile(procSelfMountinfo)
+	require.NoError(t, err)
+	selfCgroup, err := os.ReadFile(procSelfCgroupFile)
+	require.NoError(t, err)
+	if string(selfCgroup) != "0::/\n" || !cgroupfs.IsCgroup2NamespaceRoot(mountinfo, mount) ||
+		!fileExists(filepath.Join(mount, "cgroup.type")) {
+		t.Skip("requires a private cgroup v2 container")
+	}
+
+	require.Equal(t, mount, newBackend().(*cgroupBackend).pressureDir)
+	overridePaths(t, "0::/opensandbox-system\n", mount, "", nil, nil)
+	source, _ := newCgroupBackend()
+	require.Empty(t, source.pressureDir, "without a recorded QoS base")
+
+	SetPreQoSBaseDir(mount)
+	t.Cleanup(func() { SetPreQoSBaseDir("") })
+	source, _ = newCgroupBackend()
+	require.Equal(t, mount, source.pressureDir, "after partial QoS initialization")
+
+	cgroupfs.SetSandboxV2Scope(cgroupfs.SandboxV2Scope{Mount: mount, BaseDir: mount, BaseRelPath: "/"})
+	t.Cleanup(cgroupfs.ResetSandboxV2Scope)
+	SetPreQoSBaseDir(filepath.Join(mount, "wrong"))
+	source, _ = newCgroupBackend()
+	require.Equal(t, mount, source.pressureDir, "registered scope wins")
+
+	overridePaths(t, "1:cpu:/\n0::/\n", mount, "", nil, nil)
+	source, _ = newCgroupBackend()
+	require.Empty(t, source.pressureDir, "hybrid hierarchy")
 }
 
 func TestNewCgroupBackendV1(t *testing.T) {
