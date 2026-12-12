@@ -88,4 +88,10 @@ var (
 	// successful commands. Enable it while legacy SDK versions are still
 	// deployed; turn it off once the fleet has upgraded.
 	SseLegacyCompat bool
+
+	// LiteralFilePaths makes the file API take each path as written. By
+	// default it expands $NAME, ${NAME} and a leading ~ in a path, so a
+	// request cannot name a file whose name holds such a part. Enabled via
+	// --literal-file-paths or EXECD_LITERAL_FILE_PATHS; defaults to false.
+	LiteralFilePaths bool
 )

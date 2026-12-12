@@ -128,7 +128,7 @@ async with sandbox.files.watch("/workspace", recursive=True) as events:
 
 | Query parameter | Type | Default | Meaning |
 |---|---|---|---|
-| `path` | string | required | Directory to watch. Expanded with `pathutil.ExpandAbsPath` and checked with `Lstat`, like `/directories/list`; a symlink root is rejected. |
+| `path` | string | required | Directory to watch. Resolved with `absRequestPath` and checked with `Lstat`, like `/directories/list`; a symlink root is rejected. |
 | `recursive` | bool | `false` | Watch subdirectories too. Symlinks to directories are not followed. |
 | `events` | comma-separated list | all | Deliver only some of `create,write,remove,rename,chmod`. This filters delivery only; execd still tracks every event it needs to keep the watch correct. `init`, `ping`, `overflow`, `error` and the event that ends the stream (`remove` or `rename` of the root) are always sent. |
 

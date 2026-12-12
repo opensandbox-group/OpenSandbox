@@ -17,7 +17,6 @@ package controller
 import (
 	"errors"
 
-	"github.com/alibaba/opensandbox/execd/pkg/util/pathutil"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
@@ -42,7 +41,7 @@ func validateExpandedRenameFiles(request []model.RenameFileItem) error {
 	}
 	for _, item := range request {
 		for _, path := range []string{item.Src, item.Dest} {
-			expanded, err := pathutil.ExpandPath(path)
+			expanded, err := requestPath(path)
 			// Leave expansion errors to RenameFile's existing error handling.
 			if err == nil && expanded == "" {
 				return errors.New("src and dest must not expand to empty paths")
