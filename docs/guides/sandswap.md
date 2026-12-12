@@ -5,7 +5,7 @@ description: Run OpenSandbox sandboxes on Sandswap — pooled, time-shared KVM t
 
 # Sandswap Runtime Guide
 
-This guide sets up `runtime.type = "sandswap"`: the OpenSandbox lifecycle server drives Sandswap sandboxes, and the `sandswap-adapter` component gives SDKs the execd API they already use. Design and boundaries: [Sandswap architecture](/architecture/sandswap/). Proposal: [OSEP-0036](https://github.com/opensandbox-group/OpenSandbox/blob/main/oseps/0036-sandswap-runtime-support.md).
+This guide sets up `runtime.type = "sandswap"`: the OpenSandbox lifecycle server drives Sandswap sandboxes, and the `sandswap-adapter` component gives SDKs the execd API they already use. Design and boundaries: [Sandswap architecture](/architecture/sandswap/). Proposal: [OSEP-0037](https://github.com/opensandbox-group/OpenSandbox/blob/main/oseps/0037-sandswap-runtime-support.md).
 
 ## What you get
 

@@ -102,7 +102,7 @@ The server-proxied data path (`/sandboxes/{id}/proxy/{port}`) is deprecated: no 
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `type` | string | — | **`docker`**, **`kubernetes`**, or **`sandswap`** (OSEP-0036). |
+| `type` | string | — | **`docker`**, **`kubernetes`**, or **`sandswap`** (OSEP-0037). |
 | `execd_image` | string | — | OCI image containing the **execd** binary (in-sandbox bootstrap). Required for `docker` and `kubernetes`; the `sandswap` runtime does not use it because its execd-compatible data plane is the external `sandswap-adapter`. |
 | `execd_run_as_init` | boolean | `true` | Run execd as sandbox init (OSEP-0018): execd becomes PID 1 owning child reaping, signal forwarding, and the container lifecycle. This switch only injects `EXECD_INIT=1`; the hardening floor (cap-drop/seccomp/no-new-privileges) is **not** included by default — it stays off unless an execd isolation config enables it (`[hardening] enabled = true`, staged via `EXECD_ISOLATION_CONFIG`). Set `false` for the classic background-and-wait topology. fsb template builds bake `EXECD_INIT=1` into the golden image instead: execd runs as a subreaper under the fsb guest init, so reaping and signal forwarding still apply but the PID 1 signal shield does not. |
 | `execd_isolation_config` | string | unset | Path to the operator's isolation TOML inside Docker and Kubernetes pod-based sandboxes (not `templateId`/fsb fast-sandbox sandboxes). When set for supported sandbox types, the server injects this path as `EXECD_ISOLATION_CONFIG` and ignores request values for that key. The file must be provisioned at that path. Omit this setting to allow creator-managed paths. |
@@ -195,7 +195,7 @@ The kubernetes runtime also serves fsb (`fsb-`) sandboxes side by side; these fi
 
 ## `[sandswap]` — only when `runtime.type = "sandswap"`
 
-Selects the [Sandswap](https://github.com/ChaoyiHuang/sandswap) runtime ([guide](../docs/guides/sandswap.md), [OSEP-0036](../oseps/0036-sandswap-runtime-support.md)). The server drives SandFS lifecycle through the gateway's human API; the `sandswap-adapter` component (separately deployed) serves the execd API that SDKs call.
+Selects the [Sandswap](https://github.com/ChaoyiHuang/sandswap) runtime ([guide](../docs/guides/sandswap.md), [OSEP-0037](../oseps/0037-sandswap-runtime-support.md)). The server drives SandFS lifecycle through the gateway's human API; the `sandswap-adapter` component (separately deployed) serves the execd API that SDKs call.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|

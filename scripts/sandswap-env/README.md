@@ -1,6 +1,6 @@
 # Sandswap environment checks
 
-End-to-end verification for the `sandswap` runtime ([guide](../../docs/guides/sandswap.md), [OSEP-0036](../../oseps/0036-sandswap-runtime-support.md)). It needs a running Sandswap deployment, a lifecycle server configured with `runtime.type = "sandswap"`, and the `sandswap-adapter` next to it.
+End-to-end verification for the `sandswap` runtime ([guide](../../docs/guides/sandswap.md), [OSEP-0037](../../oseps/0037-sandswap-runtime-support.md)). It needs a running Sandswap deployment, a lifecycle server configured with `runtime.type = "sandswap"`, and the `sandswap-adapter` next to it.
 
 ## Verify through the Python SDK
 

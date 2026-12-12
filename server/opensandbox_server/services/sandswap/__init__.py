@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Sandswap runtime backend (OSEP-0036)."""
+"""Sandswap runtime backend (OSEP-0037)."""
 
 from opensandbox_server.services.sandswap.service import SandswapService
 

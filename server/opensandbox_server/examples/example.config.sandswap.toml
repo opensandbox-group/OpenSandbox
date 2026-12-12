@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Example Sandswap Runtime Configuration for OpenSandbox Server (OSEP-0036)
+# Example Sandswap Runtime Configuration for OpenSandbox Server (OSEP-0037)
 #
 # Sandswap is an external platform: the server drives SandFS lifecycle through
 # the gateway human API, and the sandswap-adapter component serves the execd

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Config validation for the sandswap runtime ([sandswap], OSEP-0036)."""
+"""Config validation for the sandswap runtime ([sandswap], OSEP-0037)."""
 
 import base64
 import json

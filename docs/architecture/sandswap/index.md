@@ -5,7 +5,7 @@ description: OpenSandbox integration with Sandswap — sandbox lifecycle mapped 
 
 # Sandswap Integration
 
-Sandswap is a runtime backend that connects OpenSandbox to the external [Sandswap](https://github.com/ChaoyiHuang/sandswap) platform: pools of warm KVM tinyVMs that are time-shared across sandboxes at millisecond granularity, with each sandbox's persistent filesystem (a SandFS directory) mounted on demand. Nothing boots, pulls, or restores when a sandbox is created, an idle sandbox holds no compute, and commands run on a millisecond execution path. The design is [OSEP-0036](https://github.com/opensandbox-group/OpenSandbox/blob/main/oseps/0036-sandswap-runtime-support.md); the setup walkthrough is the [Sandswap guide](/guides/sandswap).
+Sandswap is a runtime backend that connects OpenSandbox to the external [Sandswap](https://github.com/ChaoyiHuang/sandswap) platform: pools of warm KVM tinyVMs that are time-shared across sandboxes at millisecond granularity, with each sandbox's persistent filesystem (a SandFS directory) mounted on demand. Nothing boots, pulls, or restores when a sandbox is created, an idle sandbox holds no compute, and commands run on a millisecond execution path. The design is [OSEP-0037](https://github.com/opensandbox-group/OpenSandbox/blob/main/oseps/0037-sandswap-runtime-support.md); the setup walkthrough is the [Sandswap guide](/guides/sandswap).
 
 ## How it fits
 
