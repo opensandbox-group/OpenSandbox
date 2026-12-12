@@ -85,6 +85,7 @@ from opensandbox_server.services.docker.windows_profile import (
 )
 from opensandbox_server.services.extension_service import ExtensionService
 from opensandbox_server.services.constants import (
+    EGRESS_SIGNING_JWK_ANNOTATION,
     OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
     OPENSANDBOX_RUNTIME_MOUNT_PATH,
@@ -99,6 +100,10 @@ from opensandbox_server.services.constants import (
     SANDBOX_OSSFS_MOUNTS_LABEL,
     SANDBOX_SNAPSHOT_ID_LABEL,
     SandboxErrorCodes,
+)
+from opensandbox_server.services.egress_signing import (
+    DOCKER_SIGNING_SCOPE,
+    parse_recorded_jwk,
 )
 from opensandbox_server.services.endpoint_auth import (
     generate_egress_token,
@@ -201,6 +206,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         self._ossfs_mount_ref_counts: Dict[str, int] = {}
         self._in_flight_ossfs_mounts: Dict[str, list[str]] = {}
         self._ossfs_path_locks: WeakValueDictionary[str, LockType] = WeakValueDictionary()
+        self._jwks_invalidator: Optional[Any] = None
         self._restore_existing_sandboxes()
 
         self.resolver = SecureRuntimeResolver(self.app_config)
@@ -451,6 +457,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
 
         self._remove_expiration_tracking(sandbox_id)
         self._cleanup_egress_sidecar(sandbox_id)
+        if self._jwks_invalidator is not None:
+            self._jwks_invalidator(sandbox_id)
         self._cleanup_windows_oem_volume(sandbox_id, labels)
         self._clear_in_flight_ossfs_mounts(sandbox_id)
         self._release_ossfs_mounts(mount_keys)
@@ -865,6 +873,13 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 logger.warning(
                     f"Failed to cleanup egress sidecar for sandbox {sandbox_id}: {cleanup_exc}"
                 )
+            if self._jwks_invalidator is not None:
+                try:
+                    self._jwks_invalidator(sandbox_id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        f"sandbox={sandbox_id} | failed to invalidate JWKS during rollback: {exc}"
+                    )
 
         if labels is not None:
             try:
@@ -1420,6 +1435,25 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             detail={"code": code, "message": conflict_message},
         ) from exc
 
+    def set_jwks_invalidator(self, invalidator: Optional[object]) -> None:
+        self._jwks_invalidator = invalidator
+
+    def get_egress_signing_jwk(
+        self, scope: str, sandbox_id: str, kid: str
+    ) -> Optional[dict]:
+        """O(1) Docker sidecar JWK lookup via the deterministic sidecar container name."""
+        if scope != DOCKER_SIGNING_SCOPE:
+            return None
+        try:
+            container = self.docker_client.containers.get(f"sandbox-egress-{sandbox_id}")
+        except DockerNotFound:
+            return None
+        labels = container.attrs.get("Config", {}).get("Labels") or {}
+        raw = labels.get(EGRESS_SIGNING_JWK_ANNOTATION)
+        if not isinstance(raw, str) or not raw:
+            return None
+        return parse_recorded_jwk(raw, expected_kid=kid)
+
     def delete_sandbox(self, sandbox_id: str) -> None:
         with self._sandbox_lifecycle_lock(sandbox_id):
             self._delete_sandbox_locked(sandbox_id)
@@ -1438,6 +1472,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         except HTTPException as exc:
             if exc.status_code == status.HTTP_404_NOT_FOUND:
                 self._cleanup_egress_sidecar(sandbox_id)
+                if self._jwks_invalidator is not None:
+                    self._jwks_invalidator(sandbox_id)
             raise
         labels = container.attrs.get("Config", {}).get("Labels") or {}
         mount_keys_raw = labels.get(SANDBOX_OSSFS_MOUNTS_LABEL, "[]")
@@ -1471,6 +1507,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             ) from exc
         self._remove_expiration_tracking(sandbox_id)
         self._cleanup_egress_sidecar(sandbox_id)
+        if self._jwks_invalidator is not None:
+            self._jwks_invalidator(sandbox_id)
         self._cleanup_windows_oem_volume(sandbox_id, labels)
         self._clear_in_flight_ossfs_mounts(sandbox_id)
         self._release_ossfs_mounts(mount_keys)

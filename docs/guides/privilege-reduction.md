@@ -188,6 +188,8 @@ workload_pids_max = 0
 | `memory_reserve_bytes` | `0` | `0` auto-derives `clamp(total/8, 32 MiB, 128 MiB)`; positive values override the reserve. Sets `opensandbox-system/memory.low = reserve/2` and `opensandbox-workload/memory.max = total - reserve`. |
 | `workload_pids_max` | `0` | `>0` caps `opensandbox-workload/pids.max`; `0` reserves 128 PIDs when the parent `pids.max` is finite and leaves PIDs unbounded when the parent is `max`. |
 
+At startup, execd uses the sandbox base limits when available, with the logical CPU count available to execd and `MemTotal` from `/proc/meminfo` as fallbacks. Finite limits through the visible cgroup mount root can tighten those budgets. If a tighter ancestor cannot accommodate the memory reserve, execd keeps the original workload cap when it still fits below that ancestor's limit. When mount information is unavailable or the cgroup mount has a visible submount, execd checks only the base. Cgroups under a shared ancestor share its CPU and memory limits. The system cgroup's `memory.low` provides best-effort reclaim protection.
+
 Enforcement state is reported under `hardening.cgroup_qos` on `GET /v1/isolated/capabilities` (`active`, `disabled`, `degraded`, or `unsupported`). Without `EXECD_INIT`, pre-existing external bootstrap processes are placed in a neutral `opensandbox-external` leaf (default weights, no limits) rather than `opensandbox-system`, and `hardening.cgroup_qos` reports `degraded`.
 
 ::: warning Threat model for `[qos.cgroup]` and `auto_mount`

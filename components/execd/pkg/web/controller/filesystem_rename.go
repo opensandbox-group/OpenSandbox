@@ -24,6 +24,9 @@ import (
 // errDestinationExists marks a move refused because its destination is taken.
 var errDestinationExists = errors.New("destination path already exists")
 
+// errPathIsDirectory marks a file delete refused because the path is a directory.
+var errPathIsDirectory = errors.New("path is a directory")
+
 func validateRenameFiles(request []model.RenameFileItem) error {
 	for _, item := range request {
 		if item.Src == "" || item.Dest == "" {

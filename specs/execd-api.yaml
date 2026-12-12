@@ -672,6 +672,8 @@ paths:
       responses:
         "200":
           description: Files deleted successfully
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -2239,6 +2241,8 @@ paths:
       responses:
         "200":
           description: File uploaded
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 

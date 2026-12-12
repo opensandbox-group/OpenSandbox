@@ -34,6 +34,11 @@ func TestParseEntries(t *testing.T) {
 			wantV2: "/system.slice/docker/abc",
 		},
 		{
+			name:   "cgroup path ending in Unicode whitespace",
+			data:   "0::/delegated\u00a0\n",
+			wantV2: "/delegated\u00a0",
+		},
+		{
 			name:      "pure cgroup v1",
 			data:      "10:cpuset:/\n12:memory:/sandbox\n3:cpu,cpuacct:/sandbox\n",
 			wantV1CPU: "/sandbox",
@@ -206,6 +211,32 @@ func TestDir(t *testing.T) {
 				t.Fatalf("Dir = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestMountHasNoSubmounts(t *testing.T) {
+	const mountPoint = "/sys/fs/cgroup"
+	const mountinfo = `33 31 0:15 /delegated /sys/fs/cgroup rw - cgroup2 cgroup rw
+31 24 0:15 / /sys/fs/cgroup rw - cgroup2 cgroup rw
+32 31 0:15 /elsewhere /sys/fs/cgroup/hidden rw - cgroup2 cgroup rw
+37 24 0:18 / /sys/fs/cgroup-other rw - tmpfs tmpfs rw
+`
+	if !MountHasNoSubmounts([]byte(mountinfo), mountPoint) {
+		t.Error("a submount hidden by the visible mount must not count")
+	}
+	if got := Dir([]byte(mountinfo), mountPoint, "/delegated/base"); got != "/sys/fs/cgroup/base" {
+		t.Errorf("Dir used the covered mount: %s", got)
+	}
+	for _, submount := range []string{
+		`34 33 0:16 / /sys/fs/cgroup/child\040dir rw - tmpfs tmpfs rw`,
+		`34 33 0:15 /delegated/base/memory.max /sys/fs/cgroup/base/memory.max ro - cgroup2 cgroup rw`,
+	} {
+		if MountHasNoSubmounts([]byte(mountinfo+submount), mountPoint) {
+			t.Errorf("visible submount %q must count", submount)
+		}
+	}
+	if MountHasNoSubmounts([]byte(mountinfo), "/missing") || MountHasNoSubmounts(nil, mountPoint) {
+		t.Error("mountinfo must identify the mount")
 	}
 }
 

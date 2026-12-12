@@ -84,7 +84,7 @@ type Entry struct {
 func ParseEntries(data []byte) []Entry {
 	var entries []Entry
 	for _, line := range strings.Split(string(data), "\n") {
-		parts := strings.SplitN(strings.TrimSpace(line), ":", 3)
+		parts := strings.SplitN(line, ":", 3)
 		if len(parts) != 3 || parts[2] == "" {
 			continue
 		}
@@ -146,7 +146,7 @@ func V1RelPath(entries []Entry, names ...string) string {
 // absent there, or the path lies outside its root, the path is joined to
 // the mount point unchanged.
 func Dir(mountinfo []byte, mountPoint, cgroupPath string) string {
-	if root, ok := mountRoot(mountinfo, mountPoint); ok && root != "/" {
+	if root := mountAt(mountinfo, mountPoint).root; root != "" && root != "/" {
 		cgroupPath = cleanSlash(cgroupPath)
 		if cgroupPath == root {
 			return mountPoint
@@ -158,26 +158,58 @@ func Dir(mountinfo []byte, mountPoint, cgroupPath string) string {
 	return filepath.Join(mountPoint, filepath.FromSlash(cgroupPath))
 }
 
-// mountRoot returns the root field of the mountinfo entry mounted at
-// mountPoint. The last matching entry wins: it is the mount stacked on top.
-func mountRoot(mountinfo []byte, mountPoint string) (string, bool) {
+// MountHasNoSubmounts reports whether mountinfo identifies the visible mount at
+// mountPoint and no mounts are attached below it.
+func MountHasNoSubmounts(mountinfo []byte, mountPoint string) bool {
+	mount := mountAt(mountinfo, mountPoint)
+	if mount.id == "" {
+		return false
+	}
+	for line := range strings.SplitSeq(string(mountinfo), "\n") {
+		fields := strings.SplitN(line, " ", 6)
+		// A deeper mount is already covered by its first mount below point.
+		// Match parent IDs so mounts hidden below a stacked mount are ignored.
+		if len(fields) < 5 || fields[1] != mount.id {
+			continue
+		}
+		rel, err := filepath.Rel(mount.point, unescapeMountField(fields[4]))
+		if err == nil && rel != "." && filepath.IsLocal(rel) {
+			return false
+		}
+	}
+	return true
+}
+
+type mountEntry struct{ id, parent, root, point string }
+
+// mountAt finds the visible entry for mountPoint. Stacked mounts name the
+// mount they cover as their parent at the same path.
+func mountAt(mountinfo []byte, mountPoint string) mountEntry {
+	var matches []mountEntry
 	targets := []string{filepath.Clean(mountPoint)}
 	if resolved, err := filepath.EvalSymlinks(mountPoint); err == nil && resolved != targets[0] {
 		targets = append(targets, resolved)
 	}
-	var root string
-	var found bool
-	for _, line := range strings.Split(string(mountinfo), "\n") {
-		// "id parent major:minor root mountpoint options ..."
-		fields := strings.Fields(line)
+	for line := range strings.SplitSeq(string(mountinfo), "\n") {
+		// mountinfo separates fields with ASCII spaces and leaves Unicode whitespace in paths.
+		fields := strings.SplitN(line, " ", 6)
 		if len(fields) < 5 {
 			continue
 		}
-		if slices.Contains(targets, unescapeMountField(fields[4])) {
-			root, found = cleanSlash(unescapeMountField(fields[3])), true
+		if target := unescapeMountField(fields[4]); slices.Contains(targets, target) {
+			matches = append(matches, mountEntry{fields[0], fields[1], cleanSlash(unescapeMountField(fields[3])), target})
 		}
 	}
-	return root, found
+	for i := len(matches) - 1; i >= 0; i-- {
+		entry := matches[i]
+		covered := slices.ContainsFunc(matches, func(other mountEntry) bool {
+			return other.id != entry.id && other.parent == entry.id && other.point == entry.point
+		})
+		if !covered {
+			return entry
+		}
+	}
+	return mountEntry{}
 }
 
 // cleanSlash cleans a slash-separated cgroup or mount root path.

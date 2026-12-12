@@ -1094,4 +1094,4 @@ def _render_stream_metric(obj: ClientContext, metric: SandboxMetrics) -> None:
         click.echo(json.dumps(metric.model_dump(mode="json", exclude_none=True), default=str))
         return
 
-    obj.output.print_dict(metric.model_dump(mode="json", exclude_none=True))
+    obj.output.print_dict(metric.model_dump(mode="json", exclude_none=True), yaml_document_start=True)

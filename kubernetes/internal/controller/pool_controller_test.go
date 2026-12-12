@@ -31,6 +31,7 @@ import (
 	"k8s.io/utils/ptr"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/eviction"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/recycle"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
 	. "github.com/onsi/ginkgo/v2"
@@ -282,6 +283,47 @@ var _ = Describe("Pool update", func() {
 			}
 			By("Cleanup the specific resource instance Pool")
 			Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
+		})
+		It("I-7: refills the idle buffer after eviction and counts the replacement only when ready", func() {
+			pool := &sandboxv1alpha1.Pool{}
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, typeNamespacedName, pool)).To(Succeed())
+				g.Expect(pool.Status.Available).To(Equal(pool.Spec.CapacitySpec.BufferMin))
+			}, timeout, interval).Should(Succeed())
+
+			By("marking the only idle pod for eviction")
+			owner := kclient.MatchingFields{fieldindex.IndexNameForOwnerRefUID: string(pool.UID)}
+			pods := &v1.PodList{}
+			Expect(k8sClient.List(ctx, pods, kclient.InNamespace(pool.Namespace), owner)).To(Succeed())
+			Expect(pods.Items).To(HaveLen(1))
+			idle := &pods.Items[0]
+			patch := kclient.MergeFrom(idle.DeepCopy())
+			idle.Labels[eviction.LabelEvict] = "true"
+			Expect(k8sClient.Patch(ctx, idle, patch)).To(Succeed())
+
+			By("waiting for a new pod without crediting it as available")
+			replacement := &v1.PodList{}
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.List(ctx, replacement, kclient.InNamespace(pool.Namespace), owner)).To(Succeed())
+				g.Expect(replacement.Items).To(HaveLen(1))
+				g.Expect(replacement.Items[0].UID).NotTo(Equal(idle.UID))
+				g.Expect(replacement.Items[0].DeletionTimestamp).To(BeNil())
+				g.Expect(k8sClient.Get(ctx, typeNamespacedName, pool)).To(Succeed())
+				g.Expect(pool.Status.Total).To(Equal(int32(1)))
+				g.Expect(pool.Status.Available).To(BeZero())
+			}, timeout, interval).Should(Succeed())
+
+			By("reporting the replacement ready and checking that the buffer recovers")
+			pod := &replacement.Items[0]
+			pod.Status.Phase = v1.PodRunning
+			pod.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
+			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, typeNamespacedName, pool)).To(Succeed())
+				g.Expect(pool.Status.Available).To(Equal(pool.Spec.CapacitySpec.BufferMin))
+				g.Expect(pool.Status.Total).To(Equal(int32(1)))
+				g.Expect(pool.Status.Allocated).To(BeZero())
+			}, timeout, interval).Should(Succeed())
 		})
 		It("should successfully update pool revision", func() {
 			var oldRevision string

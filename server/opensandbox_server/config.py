@@ -889,6 +889,17 @@ class KubernetesRuntimeConfig(BaseModel):
             "kubernetes.template_mitm_ca_secret is set."
         ),
     )
+    egress_signing_key_secrets: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Fast-sandbox egress caller-authentication ES512 signing Secrets, "
+            "listed current-version-first; retain the previous version until "
+            "pool rollout plus 15m30s (TTL + leeway) has elapsed. Each Secret "
+            "must carry signing.pub (EC P-521 public key PEM or public JWK) "
+            "and kid (pool.<pool>.v<N>); the server never reads private keys, "
+            "and these Secrets must be separate from template_mitm_ca_secret."
+        ),
+    )
     workload_provider: Optional[str] = Field(
         default=None,
         description="Workload provider type. If not specified, uses the first registered provider.",
@@ -930,6 +941,26 @@ class KubernetesRuntimeConfig(BaseModel):
             "Can be overridden per-sandbox via image.pull_policy in create request."
         ),
     )
+
+    @model_validator(mode="after")
+    def validate_egress_signing_key_secrets(self) -> "KubernetesRuntimeConfig":
+        seen: set[str] = set()
+        for name in self.egress_signing_key_secrets:
+            if not name.strip():
+                raise ValueError(
+                    "kubernetes.egress_signing_key_secrets entries must be non-empty Secret names."
+                )
+            if name in seen:
+                raise ValueError(
+                    f"kubernetes.egress_signing_key_secrets entries must be unique; {name!r} appears twice."
+                )
+            seen.add(name)
+        if self.template_mitm_ca_secret and self.template_mitm_ca_secret in seen:
+            raise ValueError(
+                "kubernetes.egress_signing_key_secrets must reference dedicated Secrets "
+                f"separate from template_mitm_ca_secret; shared: [{self.template_mitm_ca_secret!r}]."
+            )
+        return self
 
 
 class ExecdConfig(BaseModel):

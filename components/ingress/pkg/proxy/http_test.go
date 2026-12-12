@@ -140,7 +140,7 @@ func httpProxyWithHeaderMode(t *testing.T) {
 	request, err = http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%v/hello?a=1&b=2", port), nil)
 	assert.Nil(t, err)
 
-	request.Host = fmt.Sprintf("test-sandbox-%v.sandbox.alibaba-inc.com", serverPort)
+	request.Host = fmt.Sprintf("test-sandbox-%v.sandbox.example.com", serverPort)
 	response, err = http.DefaultClient.Do(request)
 	assert.Nil(t, err)
 	if response.StatusCode != http.StatusOK {

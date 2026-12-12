@@ -127,6 +127,8 @@ interface Commands {
      * @param sessionId Session ID from [createSession]
      * @param request Code to execute and optional workingDirectory/timeout/handlers
      * @return Execution result with stdout/stderr and completion status
+     * @throws SandboxException with code [SandboxError.COMMAND_STREAM_INCOMPLETE] if the stream
+     *         ends normally without a completion or execution error event. Handlers may have received partial output.
      */
     fun runInSession(
         sessionId: String,

@@ -116,7 +116,7 @@ spec:
     
     def test_create_batchsandbox_with_template_file(self, mock_k8s_client, k8s_app_config, tmp_path):
         template_file = tmp_path / "test_template.yaml"
-        template_file.write_text("""apiVersion: execution.alibaba-inc.com/v1alpha1
+        template_file.write_text("""apiVersion: sandbox.opensandbox.io/v1alpha1
 kind: BatchSandbox
 metadata:
   name: test-template

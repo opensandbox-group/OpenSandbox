@@ -49,7 +49,8 @@ type fakeVaultFile struct {
 	data   []byte
 	exists bool
 
-	snapErr error
+	snapErr    error
+	onSnapshot func()
 
 	saveState policy.FileMutationState
 	saveErr   error
@@ -81,14 +82,14 @@ func newFakeVaultFile(path string) *fakeVaultFile {
 }
 
 func (f *fakeVaultFile) Snapshot() (*policy.PolicyFileSnapshot, error) {
-	f.saveCallsSnapshotGuard()
+	if f.onSnapshot != nil {
+		f.onSnapshot()
+	}
 	if f.snapErr != nil {
 		return nil, f.snapErr
 	}
 	return policy.NewFileSnapshot(f.path, f.data, f.exists), nil
 }
-
-func (f *fakeVaultFile) saveCallsSnapshotGuard() {}
 
 func (f *fakeVaultFile) SaveRaw(data []byte) (policy.FileMutationState, error) {
 	f.saveCalls++

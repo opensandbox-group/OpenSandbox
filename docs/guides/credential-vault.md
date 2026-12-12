@@ -362,6 +362,8 @@ Per-request resolution is bounded: every resolve carries its own timeout, and al
 | `OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT` | `2` | Per-request resolver timeout in **integer seconds** (`2`, not `2s` — the egress parses an integer in `1..120`; any other value fails the resolver gate closed). |
 | `OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY` | `32` | Process-wide concurrent-resolve limit, integer `1..1024`, shared across all bindings and subjects in the egress process. |
 | `OPENSANDBOX_EGRESS_FSB_CREDENTIAL_RESOLVER_MAX_CONCURRENCY_PER_SANDBOX` | `0` (disabled) | Optional per-sandbox limit for the shared Fast Sandbox Go resolver handler. Set a positive integer below the process-wide limit. An unset, zero, invalid, or out-of-range value leaves only the process-wide limit in effect. A process-wide limit of `1` leaves no valid positive per-sandbox value. |
+| `OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR` | unset | Read-only directory containing the `0400` ECDSA P-521 PEM private key file `signing.key` (and optional `kid` file) used to sign `OpenSandbox-Egress-Credential` ES512 JWTs on TCP (`https://` and loopback `http://`) exchange resolves. Required for TCP exchange vaults; inline credentials and `unix://` resolvers do not require it. Private keys are never read from environment variables. |
+| `OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID` | unset | Platform key identifier matching `sbx.<scope>.<sandboxId>.<incarnation>` (sidecar) or `pool.<pool>.v<N>` (Fast Sandbox pool, `<pool>` ≤ 253 chars). If unset, egress falls back to reading `kid` from `OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR/kid`. |
 
 To enable the Fast Sandbox limit, set the variable on the shared egress process and restart it. Remove the variable or set it to `0` and restart to revert to process-wide admission. Single-binding requests and each exchange binding in a grouped request count toward the same limit for the trusted sandbox identity. Static sibling bindings use no slots. Waiting for both limits and calling the resolver share the existing resolver timeout.
 
@@ -391,9 +393,54 @@ A resolver is any service that answers one route: `POST /resolve` with a JSON do
 
 Hard requirements on a resolver endpoint:
 
-- **Reachable only by the egress process.** A sandbox that could call the resolver directly could mint credentials and bypass the policy plane. Unix sockets are structurally isolated by directory/socket permissions (for example `0710`/`0660`) — guests have no filesystem path to them. For `https://` endpoints there is **no structural isolation today**: the guarantee comes from the egress policy layer — deny-by-default plus the resolver host never appearing in any sandbox's egress allow list. In the sidecar profile, the UID-scoped exclusion that lets the egress dial the resolver is scoped to the MITM uid (transparently intercepted dials are re-originated by it, the same mechanism as upstream proxies), so that exclusion alone is **not** the trust boundary — a disallowed sandbox dial is denied by policy before any upstream connection, which is exactly why the resolver host must stay out of every allow list. HTTPS caller authentication (egress-presented bearer tokens) is declared follow-up work and is not implemented yet; until it lands, treat an `https://` resolver as reachable by anything that can route to it and protect it accordingly (network segmentation, dedicated resolver ports, no shared allow-list entries).
+- **Reachable only by the egress process and authenticated on TCP.** A sandbox that could call the resolver directly could mint credentials and bypass the policy plane. Unix sockets are structurally isolated by directory/socket permissions (for example `0710`/`0660`) — guests have no filesystem path to them. For TCP endpoints (`https://` and loopback `http://`), the egress attaches an ES512 (`ECDSA P-521 + SHA-512`) compact JWT in `OpenSandbox-Egress-Credential` on every `POST /resolve` request (OSEP-0025). Keep the resolver host out of every sandbox's egress allow list as defense in depth, and verify the caller JWT on the resolver before minting headers (see [TCP Resolver Caller Authentication (OSEP-0025)](#tcp-resolver-caller-authentication-osep-0025) below).
 - **Bounded responses.** The egress enforces an envelope — 64KiB total, at most 16 headers, 8KiB per value, 64 redaction entries — and denies the request when exceeded.
 - **Per-request semantics.** Input includes request context; caching and rotation are resolver-internal and invisible to the contract.
+
+#### TCP Resolver Caller Authentication (OSEP-0025)
+
+::: warning Fail-closed upgrade note for TCP exchange resolvers
+TCP exchange credentials (`https://` and loopback `http://`) fail closed at vault write time unless the egress has an ES512 signing key directory (`OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR` with a `0400` P-521 `signing.key` and valid `kid`). Inline credentials and `unix://` exchange resolvers are unaffected and require no signing key. Sidecar deployments provisioned by the updated lifecycle server automatically inject per-sandbox signing keys (`0400` owned K8s Secret or Docker container archive) and publish their public keys at `GET /credential-vault/jwks/{kid}`; standalone or Fast Sandbox pool deployments must mount a pool signing key Secret and configure `kubernetes.egress_signing_key_secrets` on the server.
+:::
+
+Every TCP `POST /resolve` request carries `OpenSandbox-Egress-Credential: <compact ES512 JWT>` with:
+
+- Protected header: `alg: "ES512"`, `typ: "JWT"`, and `kid` (`sbx.<scope>.<sandboxId>.<incarnation>` for sidecar sandboxes, `pool.<pool>.v<N>` for Fast Sandbox pools).
+- Claims: `iss: "opensandbox"`, canonical `aud: "credential-resolver@<scheme>://<lowercase-host>[:<non-default-port>][<path-prefix>]"`, `sub` equal to the resolve body `subject`, `iat`/`exp` (max 15m TTL, refreshed asynchronously at 12m), and random `jti`.
+- Verification: the resolver fetches the EC P-521 public key once from the server's public RFC 7517 endpoint `GET /v1/credential-vault/jwks/{kid}` (returns `{"keys": [<JWK>]}`) over verified HTTPS, verifies the signature offline, binds `sub` to the request `subject` (and for `sbx.*` kids, binds `kid`'s `sandboxId` to `sub`), and maps any verification failure to HTTP `401` (recorded by egress as `caller_auth_rejected`).
+
+Python resolvers can verify requests using `opensandbox.resolver_auth`:
+
+```python
+from opensandbox.resolver_auth import (
+    CREDENTIAL_HEADER,
+    CredentialVaultCallerAuth,
+    VerifyError,
+    canonical_resolver_audience,
+)
+
+auth = CredentialVaultCallerAuth(
+    jwks_base="https://server.internal/v1/credential-vault",
+    expected_aud=canonical_resolver_audience("https://header-resolver.internal"),
+    # Optional: restrict Fast Sandbox pool keys to specific pools
+    allowed_pools=["pool-a"],
+)
+
+# Inside your POST /resolve handler:
+try:
+    verified_subject = auth.verify_caller(
+        request.headers.get(CREDENTIAL_HEADER, ""),
+        document_subject=payload["subject"],
+    )
+except VerifyError:
+    return Response(status_code=401)
+```
+
+Recommended rollout order for deployments using TCP (`https://` or loopback `http://`) exchange resolvers:
+
+1. **Upgrade the lifecycle server and publish JWKS first.** Apply the updated server RBAC (`secrets` `create`/`delete`/`get`/`update`). For Fast Sandbox pools, keep private and public material in separate Secrets: mount a private Secret (`signing.key` only) into the pool's egress container, and create a separate public-only Secret (`signing.pub` and `kid` only — PEM SPKI or EC P-521 public JWK) readable by the server. List the public-only Secret names current-version-first in `kubernetes.egress_signing_key_secrets` and verify `GET /v1/credential-vault/jwks/{kid}` returns `200` with `{"keys": [<JWK>]}` over HTTPS.
+2. **Upgrade egress with signing material mounted.** For sidecar deployments, the upgraded server automatically injects per-sandbox `0400` signing keys (`opensandbox-egress-signing-<sandboxId>` Secret on Kubernetes, or container archive injection on Docker). For Fast Sandbox pools or standalone egress, mount `signing.key` (`0400`) read-only at `OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR` and set `OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID` (or provide a `kid` file in the same directory) before rolling out the upgraded egress image.
+3. **Enforce verification on the resolver.** Once all TCP callers attach `OpenSandbox-Egress-Credential`, enable strict verification via `opensandbox.resolver_auth` (returning HTTP `401` on any `VerifyError`). To rotate a Fast Sandbox pool key later without downtime, add the new Secret first in `kubernetes.egress_signing_key_secrets`, roll the pool egress Pods onto the new key/kid, and remove the retired Secret after at least 15 minutes (one JWT TTL).
 
 #### Sign a request body
 

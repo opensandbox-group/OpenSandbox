@@ -2380,44 +2380,44 @@ class SystemAddonDoubleEncodedPathTest(unittest.TestCase):
     encoded slashes are safe exactly when that invariant holds.
     """
 
-    def _make_system_with_artlab_vault(self, bindings=None):
+    def _make_system_with_pypi_proxy_vault(self, bindings=None):
         system = _load_system_module()
         system._load_active_vault = lambda _client_ip=None: system.ActiveVault(
             1,
             bindings
             or [
                 {
-                    "name": "artlab-pypi",
+                    "name": "pypi-proxy",
                     "match": {
-                        "hosts": ["artlab.example.com"],
+                        "hosts": ["registry.example.com"],
                         "methods": ["GET"],
                         "paths": ["/*"],
                     },
                     "headers": [
-                        {"name": "Private-Token", "value": "artlab-token"}
+                        {"name": "Private-Token", "value": "pypi-proxy-token"}
                     ],
                 }
             ],
-            ["artlab-token"],
+            ["pypi-proxy-token"],
         )
         return system
 
-    def _artlab_flow(self, path: str) -> _Flow:
+    def _pypi_proxy_flow(self, path: str) -> _Flow:
         flow = _Flow()
-        flow.request.pretty_host = "artlab.example.com"
-        flow.request.host = "artlab.example.com"
+        flow.request.pretty_host = "registry.example.com"
+        flow.request.host = "registry.example.com"
         flow.request.path = path
         return flow
 
     def test_double_encoded_artifact_url_receives_credential(self) -> None:
-        """The artlab pypi proxy download shape must reach the upstream with
+        """The PyPI proxy download shape must reach the upstream with
         credentials attached. Regression: this used to return 403 because
         nested encodings were rejected by depth count instead of by the
         binding invariant."""
-        system = self._make_system_with_artlab_vault()
-        flow = self._artlab_flow(
+        system = self._make_system_with_pypi_proxy_vault()
+        flow = self._pypi_proxy_flow(
             "/1/pypi/simple/requests/"
-            "%252Fartlab-pypi-central-proxy%252Fpackages%252Fa0%252Ff4"
+            "%252Fpypi-central-proxy%252Fpackages%252Fa0%252Ff4"
             "%252Fc67b0b3f1b9245e8d266f0f112c500d50e5b4e83cb6f3b71b6528104182a"
             "/requests-2.34.2-py3-none-any.whl"
         )
@@ -2426,18 +2426,18 @@ class SystemAddonDoubleEncodedPathTest(unittest.TestCase):
 
         self.assertFalse(flow.killed)
         self.assertNotEqual(403, getattr(flow.response, "status_code", None))
-        self.assertEqual("artlab-token", flow.request.headers.get("Private-Token"))
+        self.assertEqual("pypi-proxy-token", flow.request.headers.get("Private-Token"))
 
     def test_deeply_nested_encoded_slash_allowed_when_binding_stable(self) -> None:
         """``%25252f`` decodes across three depths to ``/``; the injection
         decision must stay binding-stable at every depth, and here it does."""
-        system = self._make_system_with_artlab_vault()
-        flow = self._artlab_flow("/packages/pkg%25252F1.0%252Ffile.whl")
+        system = self._make_system_with_pypi_proxy_vault()
+        flow = self._pypi_proxy_flow("/packages/pkg%25252F1.0%252Ffile.whl")
 
         system.requestheaders(flow)
 
         self.assertNotEqual(403, getattr(flow.response, "status_code", None))
-        self.assertEqual("artlab-token", flow.request.headers.get("Private-Token"))
+        self.assertEqual("pypi-proxy-token", flow.request.headers.get("Private-Token"))
 
     def test_double_encoded_slash_crossing_binding_rejected(self) -> None:
         """A double-encoded path whose decoded form escapes the matched
@@ -2449,12 +2449,12 @@ class SystemAddonDoubleEncodedPathTest(unittest.TestCase):
         binding instead. The mismatch is exactly what the decode guard must
         catch — with the guard removed, the narrow binding's credential
         would be injected onto a path that belongs to another scope."""
-        system = self._make_system_with_artlab_vault(
+        system = self._make_system_with_pypi_proxy_vault(
             [
                 {
-                    "name": "artlab-narrow",
+                    "name": "pypi-proxy-narrow",
                     "match": {
-                        "hosts": ["artlab.example.com"],
+                        "hosts": ["registry.example.com"],
                         "methods": ["GET"],
                         "paths": ["/pkg%252Fadmin%252F*"],
                     },
@@ -2463,9 +2463,9 @@ class SystemAddonDoubleEncodedPathTest(unittest.TestCase):
                     ],
                 },
                 {
-                    "name": "artlab-plain",
+                    "name": "pypi-proxy-plain",
                     "match": {
-                        "hosts": ["artlab.example.com"],
+                        "hosts": ["registry.example.com"],
                         "methods": ["GET"],
                         "paths": ["/pkg/admin/*"],
                     },
@@ -2475,7 +2475,7 @@ class SystemAddonDoubleEncodedPathTest(unittest.TestCase):
                 },
             ]
         )
-        flow = self._artlab_flow("/pkg%252Fadmin%252Fsecrets")
+        flow = self._pypi_proxy_flow("/pkg%252Fadmin%252Fsecrets")
 
         system.requestheaders(flow)
 
@@ -2493,8 +2493,8 @@ class SystemAddonDoubleEncodedPathTest(unittest.TestCase):
         """``%252f..%252f`` hides dot-segments behind nested encodings; the
         fixpoint decode exposes them and the request is rejected even though
         the binding would be stable."""
-        system = self._make_system_with_artlab_vault()
-        flow = self._artlab_flow("/pkg%252f..%252fadmin/secrets")
+        system = self._make_system_with_pypi_proxy_vault()
+        flow = self._pypi_proxy_flow("/pkg%252f..%252fadmin/secrets")
 
         system.requestheaders(flow)
 

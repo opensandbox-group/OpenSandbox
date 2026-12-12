@@ -553,6 +553,8 @@ class ExchangeSidecarRuntime:
         self.shared = self.workdir / "shared"
         self.tls = self.workdir / "tls"
         self.rulesdir = self.workdir / "rules"
+        self.signing_dir = self.workdir / "signing"
+        self.signing_kid = f"sbx.docker.{SUBJECT}.{self.run_id[:12]}"
         self.subnet = ""
         self.created: set[str] = set()
         self.cleanup_report: list[dict] = []
@@ -589,10 +591,11 @@ class ExchangeSidecarRuntime:
             "OPENSANDBOX_EGRESS_RULES": json.dumps(self.policy()),
             "OPENSANDBOX_EGRESS_TOKEN": TOKEN,
             "OPENSANDBOX_EGRESS_SANDBOX_ID": SUBJECT,
-            # Resolver operator env (D13). Caller auth is deferred (D5):
-            # resolver dials carry no Authorization header.
+            # Resolver operator env (OSEP-0025): timeout + ES512 signing key dir/kid.
             "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT": "2",
             "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY": "4",
+            "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR": "/run/opensandbox/egress-signing",
+            "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID": self.signing_kid,
             "OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_EXTRA_CA": "/run/live-origin/ca.pem",
         }
         if self.profile == "live":
@@ -607,6 +610,23 @@ class ExchangeSidecarRuntime:
             self.shared.mkdir()
             self.tls.mkdir()
             self.rulesdir.mkdir()
+            self.signing_dir.mkdir(mode=0o700)
+            signing_key = self.signing_dir / "signing.key"
+            subprocess.run(
+                [
+                    "openssl",
+                    "genpkey",
+                    "-algorithm",
+                    "EC",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:P-521",
+                    "-out",
+                    str(signing_key),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            signing_key.chmod(0o400)
             # Named volume: macOS bind mounts cannot chmod a unix socket.
             # The test provisions the R4 0710 layout; the stub only chmods
             # directories it creates.
@@ -635,6 +655,7 @@ class ExchangeSidecarRuntime:
                     "--label", self.label,
                     "--cap-add", "NET_ADMIN", "--security-opt", "no-new-privileges",
                     "-v", f"{self.shared}:/run/live-origin:ro",
+                    "-v", f"{self.signing_dir}:/run/opensandbox/egress-signing:ro",
                     "-v", f"{self.spi_volume}:{SPI_DIR}"]
             if self.profile == "live":
                 args += ["-v", f"{self.rulesdir}:/var/egress/rules"]

@@ -84,6 +84,14 @@ func (c *FilesystemController) RemoveFiles() {
 	paths := c.ctx.QueryArray("path")
 	for _, filePath := range paths {
 		if err := DeleteFile(filePath); err != nil {
+			if errors.Is(err, errPathIsDirectory) {
+				c.RespondError(
+					http.StatusBadRequest,
+					model.ErrorCodeInvalidRequest,
+					fmt.Sprintf("%v; use DELETE /directories to remove a directory", err),
+				)
+				return
+			}
 			c.RespondError(
 				http.StatusInternalServerError,
 				model.ErrorCodeRuntimeError,

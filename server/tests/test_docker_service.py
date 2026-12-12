@@ -1332,7 +1332,9 @@ async def test_create_sandbox_network_policy_enables_mitm_only_for_credential_pr
         {"Id": "sidecar-id"},
         {"Id": "main-id"},
     ]
-    mock_client.containers.get.side_effect = [MagicMock(id="sidecar-id"), MagicMock(id="main-id")]
+    sidecar_mock = MagicMock(id="sidecar-id")
+    main_mock = MagicMock(id="main-id")
+    mock_client.containers.get.side_effect = [sidecar_mock, main_mock]
     mock_docker.from_env.return_value = mock_client
 
     cfg = _app_config()
@@ -1373,7 +1375,19 @@ async def test_create_sandbox_network_policy_enables_mitm_only_for_credential_pr
     assert f"{OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT}=true" in sidecar_env
     runtime_volume = "opensandbox-runtime-" + main_kwargs["labels"][SANDBOX_ID_LABEL]
     expected_runtime_bind = f"{runtime_volume}:{OPENSANDBOX_RUNTIME_MOUNT_PATH}:rw"
-    assert sidecar_kwargs["host_config"]["binds"] == [expected_runtime_bind]
+    sidecar_binds = sidecar_kwargs["host_config"]["binds"]
+    assert expected_runtime_bind in sidecar_binds
+    assert not any(
+        "/run/opensandbox/egress-signing" in b for b in sidecar_binds
+    )
+    assert not any(
+        "/run/opensandbox/egress-signing" in b for b in main_kwargs["host_config"]["binds"]
+    )
+    assert not any("BEGIN PRIVATE KEY" in entry for entry in sidecar_env)
+    sidecar_mock.put_archive.assert_called_once()
+    assert sidecar_mock.put_archive.call_args.kwargs["path"] == "/"
+    assert b"signing.key" in sidecar_mock.put_archive.call_args.kwargs["data"]
+    main_mock.put_archive.assert_not_called()
 
     forwarded_env = main_kwargs["environment"]
     assert "SSL_CERT_FILE=/custom.pem" in forwarded_env
@@ -7093,6 +7107,8 @@ class TestDockerCreateCancellationRollback:
         rollback_finished = threading.Event()
 
         sidecar = MagicMock(id="sidecar-cancel-id")
+        invalidate = MagicMock(side_effect=RuntimeError("cache unavailable"))
+        service.set_jwks_invalidator(invalidate)
         main_container = MagicMock(id="main-cancel-id")
         main_container.image = MagicMock(attrs={})
 
@@ -7139,6 +7155,7 @@ class TestDockerCreateCancellationRollback:
         sidecar.remove.assert_called_once_with(force=True)
         release_ossfs.assert_called_once_with(["ossfs-mount-1"])
         cleanup_volumes.assert_called_once()
+        invalidate.assert_called_once_with(cleanup_volumes.call_args.args[0])
         cleaned_volumes = cleanup_volumes.call_args.args[1]
         assert "pvc-auto-vol" in cleaned_volumes
         assert any(v.startswith("opensandbox-runtime-") for v in cleaned_volumes)
@@ -7161,6 +7178,8 @@ class TestDockerCreateCancellationRollback:
         rollback_finished = threading.Event()
 
         sidecar = MagicMock(id="sidecar-handoff-id")
+        invalidate = MagicMock()
+        service.set_jwks_invalidator(invalidate)
         main_container = MagicMock(id="main-handoff-id")
         main_container.image = MagicMock(attrs={})
 
@@ -7209,6 +7228,7 @@ class TestDockerCreateCancellationRollback:
         sidecar.remove.assert_called_once_with(force=True)
         release_ossfs.assert_called_once_with(["ossfs-handoff"])
         cleanup_volumes.assert_called_once()
+        invalidate.assert_called_once_with(cleanup_volumes.call_args.args[0])
         assert service._expiration_timers == {}
         assert service._sandbox_expirations == {}
         assert loop_exceptions == []

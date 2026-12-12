@@ -1,4 +1,4 @@
-.PHONY: sync sync-dev test test-k8s test-sandbox test-manager test-code test-pool test-credential-vault test-fsb test-fsb-idle-pause lint fmt
+.PHONY: sync sync-dev test test-k8s test-sandbox test-manager test-code test-pool test-credential-vault test-resolver-auth test-fsb test-fsb-idle-pause lint fmt
 
 sync:
 	uv sync
@@ -28,6 +28,9 @@ test-pool:
 
 test-credential-vault:
 	uv run pytest tests/test_credential_vault_e2e.py
+
+test-resolver-auth:
+	uv run pytest tests/test_resolver_auth_e2e.py
 
 # fast-sandbox (fsb) integration env: requires the stack from
 # scripts/fast-sandbox-env/integration-env.sh up plus

@@ -133,6 +133,21 @@ func TestFilesystemControllerRenameFilesReturnsBadRequestForExistingDest(t *test
 	require.FileExists(t, src)
 }
 
+func TestFilesystemControllerRemoveFilesReturnsBadRequestForDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "subdir")
+	require.NoError(t, os.Mkdir(dir, 0o755))
+	ctrl, rec := newFilesystemController(t, http.MethodDelete, "/files?path="+url.QueryEscape(dir), nil)
+
+	ctrl.RemoveFiles()
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+	require.Contains(t, resp.Message, "path is a directory")
+	require.DirExists(t, dir)
+}
+
 func TestFilesystemControllerRenameFilesRejectsEmptyPaths(t *testing.T) {
 	t.Setenv("EXECD_RENAME_EMPTY_PATH", "")
 	tests := []struct {

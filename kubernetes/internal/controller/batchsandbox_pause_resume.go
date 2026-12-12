@@ -493,6 +493,12 @@ func (r *BatchSandboxReconciler) syncPauseOrClear(ctx context.Context, bs *sandb
 		msg := snapshotFailureMessage(snapshot)
 		log.Info("SandboxSnapshot Failed", "message", msg)
 
+		// The pause attempt stopped the tasks and left the scheduler marking the
+		// live Pods as released. The sandbox keeps running after a failed pause, so
+		// discard that scheduler; otherwise the next reconcile would release the
+		// still-live Pods back to their Pool.
+		r.deleteTaskScheduler(ctx, bs)
+
 		phase := sandboxv1alpha1.BatchSandboxPhaseSucceed
 		reason := "SnapshotFailed"
 		if _, podErr := r.findPodForSandbox(ctx, bs); podErr != nil {
@@ -840,6 +846,7 @@ func ensureVMStateVolume(spec *corev1.PodSpec, sizeLimit resource.Quantity) erro
 		if spec.Volumes[i].EmptyDir == nil {
 			return fmt.Errorf("reserved VM state restore volume %q is not an emptyDir", vmStateRestoreVolumeName)
 		}
+		spec.Volumes[i].EmptyDir.SizeLimit = ptr.To(sizeLimit.DeepCopy())
 		return nil
 	}
 	spec.Volumes = append(spec.Volumes, corev1.Volume{
