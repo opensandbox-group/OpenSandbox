@@ -39,6 +39,8 @@ from opensandbox_server.config import (
     IngressConfig,
 )
 from opensandbox_server.extensions import ACCESS_RENEW_EXTEND_SECONDS_METADATA_KEY
+from opensandbox_server.integrations.renew_intent.controller import AccessRenewController
+from opensandbox_server.integrations.renew_intent.logutil import RENEW_SOURCE_SERVER_PROXY
 from opensandbox_server.services.constants import (
     EGRESS_MODE_ENV,
     OTEL_EXPORTER_OTLP_ENDPOINT,
@@ -4008,6 +4010,36 @@ def test_renew_expiration_sets_future_timestamp_without_create_limit(tmp_path, d
     mock_update.assert_called_once_with(container, labels)
     assert labels[SANDBOX_EXPIRES_AT_LABEL] == new_expiration.isoformat()
     assert service._metadata_store.get_expiration("sandbox-1") == new_expiration.isoformat()
+
+
+@pytest.mark.parametrize("initial_minutes, manual_minutes", [(2, 60), (60, 10)])
+def test_access_renewal_uses_latest_manual_expiration(tmp_path, initial_minutes, manual_minutes):
+    service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(root=tmp_path)
+    now = datetime.now(timezone.utc)
+    initial = now + timedelta(minutes=initial_minutes)
+    manual = now + timedelta(minutes=manual_minutes)
+    container = MagicMock()
+    container.attrs = {"Config": {"Labels": {SANDBOX_EXPIRES_AT_LABEL: initial.isoformat()}}}
+    sandbox = MagicMock(expires_at=initial)
+    sandbox.status.state = "Running"
+
+    def renew_during_policy_lookup(sandbox_id):
+        service.renew_expiration(sandbox_id, RenewSandboxExpirationRequest(expires_at=manual))
+        return 300
+
+    with (
+        patch.object(service, "get_sandbox", return_value=sandbox),
+        patch.object(service, "get_access_renew_extend_seconds", renew_during_policy_lookup),
+        patch.object(service, "_get_container_by_sandbox_id", return_value=container),
+        patch.object(service, "_schedule_expiration") as schedule,
+        patch.object(service, "_update_container_labels"),
+    ):
+        controller = AccessRenewController(service, service)
+        assert controller._try_renew_sync("sandbox-1", source=RENEW_SOURCE_SERVER_PROXY)
+
+    schedule.assert_called_once_with("sandbox-1", manual)
+    assert service._metadata_store.get_expiration("sandbox-1") == manual.isoformat()
 
 
 def test_renew_expiration_persists_override_when_label_refresh_fails(tmp_path):

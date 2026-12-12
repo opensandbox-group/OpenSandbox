@@ -750,8 +750,12 @@ class FastSandboxService(SandboxService, ExtensionService):
         self,
         sandbox_id: str,
         request: RenewSandboxExpirationRequest,
+        *,
+        extend_only: bool = False,
     ) -> RenewSandboxExpirationResponse:
         """Persist the absolute expiry on the Sandbox CRD."""
+        if extend_only:
+            raise NotImplementedError("Fast Sandbox does not support renew-on-access")
         namespace = self._resolve_namespace_for_lookup(sandbox_id)
         normalized = ensure_future_expiration(request.expires_at)
         # The CRD stores whole seconds; report that value, as create does.

@@ -169,6 +169,8 @@ def _merge_security_context(
 
 
 class BatchSandboxProvider(WorkloadProvider):
+    expiration_field = "expireTime"
+
     def __init__(
         self,
         k8s_client: K8sClient,
@@ -1115,26 +1117,6 @@ class BatchSandboxProvider(WorkloadProvider):
             retried = self.patch_workload(sandbox_id, namespace, {"spec": {"pause": target}})
             if retried is None:
                 raise exc
-
-    def update_expiration(self, sandbox_id: str, namespace: str, expires_at: datetime) -> None:
-        batchsandbox = self.get_workload(sandbox_id, namespace)
-        if not batchsandbox:
-            raise Exception(f"BatchSandbox for sandbox {sandbox_id} not found")
-
-        body = {
-            "spec": {
-                "expireTime": expires_at.isoformat()
-            }
-        }
-        
-        self.k8s_client.patch_custom_object(
-            group=self.group,
-            version=self.version,
-            namespace=namespace,
-            plural=self.plural,
-            name=batchsandbox["metadata"]["name"],
-            body=body,
-        )
 
     def pause_sandbox(self, sandbox_id: str, namespace: str) -> None:
         """Pause a BatchSandbox by patching spec.pause=true.
