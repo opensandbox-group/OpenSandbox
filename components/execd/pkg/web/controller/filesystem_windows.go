@@ -26,8 +26,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/sys/windows"
 
 	"github.com/alibaba/opensandbox/execd/pkg/util/glob"
 	"github.com/alibaba/opensandbox/execd/pkg/util/pathutil"
@@ -267,7 +269,7 @@ func (c *FilesystemController) ListDirectory() {
 		return
 	}
 
-	entries, err := listDirectoryEntries(path, depth)
+	entries, err := listDirectoryEntries(path, depth, os.ReadDir)
 	if err != nil {
 		c.RespondError(
 			http.StatusInternalServerError,
@@ -280,7 +282,12 @@ func (c *FilesystemController) ListDirectory() {
 	c.RespondSuccess(entries)
 }
 
-func listDirectoryEntries(root string, maxDepth int) ([]model.FileInfo, error) {
+// listDirectoryEntries lists root and, to maxDepth levels, its subdirectories,
+// reading each directory with readDir. The listing is not a snapshot: an entry
+// removed while it is listed, a subdirectory included, is left out, as search
+// leaves out a matched entry that disappeared, and so is a subdirectory
+// replaced by a file before it is read. Any other error fails it.
+func listDirectoryEntries(root string, maxDepth int, readDir func(string) ([]os.DirEntry, error)) ([]model.FileInfo, error) {
 	entries := make([]model.FileInfo, 0, 16)
 	if maxDepth == 0 {
 		return entries, nil
@@ -288,7 +295,15 @@ func listDirectoryEntries(root string, maxDepth int) ([]model.FileInfo, error) {
 
 	var walk func(string, int) error
 	walk = func(dir string, currentDepth int) error {
-		dirEntries, err := os.ReadDir(dir)
+		dirEntries, err := readDir(dir)
+		// A subdirectory removed, or replaced by a file, since its parent
+		// was read is left out. os.ReadDir reports a file as ENOTDIR;
+		// ERROR_DIRECTORY is Windows' own error for a directory name that
+		// does not name one.
+		if currentDepth > 0 && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) ||
+			errors.Is(err, windows.ERROR_DIRECTORY)) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -299,6 +314,9 @@ func listDirectoryEntries(root string, maxDepth int) ([]model.FileInfo, error) {
 			}
 			entryPath := filepath.Join(dir, entry.Name())
 			info, err := entry.Info()
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
 			if err != nil {
 				return err
 			}
