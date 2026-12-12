@@ -11,6 +11,8 @@ Run `pool-assign-review` from the `kubernetes/` source directory for your target
 
 Use one YAML document per file. Set `spec.poolRef` to `"*"` and declare the namespace explicitly in the BatchSandbox and every Pool. The Pool snapshot is a `v1/List` of `sandbox.opensandbox.io/v1alpha1` Pools. Preserve the metadata, spec, and status that your profile uses. Each Pool must include `spec.capacitySpec.poolMax`, `status.allocated`, and `status.total`, even when their values are zero.
 
+A BatchSandbox snapshot can include `spec.template` when you want to evaluate pool selection rules, such as predicates that inspect the requested image or resources. Omit `spec.template` from a live BatchSandbox that should receive pods from a pool. The pool reconciler skips allocation for BatchSandboxes with a template, even if automatic selection has written a pool name to `spec.poolRef`.
+
 ::: code-group
 
 ```yaml [batchsandbox.yaml]

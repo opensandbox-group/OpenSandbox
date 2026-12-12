@@ -83,6 +83,34 @@ func TestReviewFixtures(t *testing.T) {
 	})
 }
 
+func TestReviewDateLikeLabels(t *testing.T) {
+	profiles := make(map[string]string)
+	for flag, fixture := range map[string]string{"--before": "profile-before.yaml", "--after": "profile-after.yaml"} {
+		profile := readFixture(t, fixture)
+		profile = strings.Replace(profile, `"predicate": ["capacity"]`, `"predicate": ["capacity", "labelselector"]`, 1)
+		profile = strings.Replace(profile, `"pluginConf": [`, `"pluginConf": [{"name":"labelselector","args":{"keys":["release"]}},`, 1)
+		profiles[flag] = writeSnapshot(t, profile)
+	}
+
+	for _, tt := range []struct{ name, sandboxLabel, poolLabel string }{
+		{"unquoted sandbox label", "2026-12-12", `"2026-12-12"`},
+		{"unquoted pool label", `"2026-12-12"`, "2026-12-12"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sbx := reviseFixture(t, "batchsandbox.yaml", "spec:", "  labels:\n    release: "+tt.sandboxLabel+"\nspec:")
+			pools := readFixture(t, "pools.yaml")
+			pools = strings.ReplaceAll(pools, "    spec:", "      labels:\n        release: "+tt.poolLabel+"\n    spec:")
+			assertReport(t, map[string]string{
+				"--batchsandbox": sbx, "--pools": writeSnapshot(t, pools),
+				"--before": profiles["--before"], "--after": profiles["--after"],
+			},
+				"- **Before** pool-b (highest weighted score 75)",
+				"- **After** pool-a (lexicographically first Pool name at tied score 0)",
+				"| pool-a | 25 | 0 |", "| pool-b | 75 | 0 |", capacityRow("pool-full", 7, 2))
+		})
+	}
+}
+
 func TestReviewSnapshotValues(t *testing.T) {
 	t.Run("empty list", func(t *testing.T) {
 		pools := writeSnapshot(t, "apiVersion: v1\nkind: List\nitems: []\n")
@@ -128,6 +156,7 @@ func TestReviewErrors(t *testing.T) {
 		want                                  string
 	}{
 		{"malformed YAML", "--batchsandbox", "batchsandbox.yaml", "spec:", "spec: [", "read YAML"},
+		{"duplicate YAML key", "--batchsandbox", "batchsandbox.yaml", "  replicas: 2", "  replicas: 2\n  replicas: 3", "read YAML"},
 		{"multiple YAML documents", "--batchsandbox", "batchsandbox.yaml", "  replicas: 2", "  replicas: 2\n---\nkind: Pool", "single YAML document"},
 		{"wrong BatchSandbox version", "--batchsandbox", "batchsandbox.yaml", "/v1alpha1", "/v1", "apiVersion"},
 		{"wrong BatchSandbox kind", "--batchsandbox", "batchsandbox.yaml", "kind: BatchSandbox", "kind: Pool", `kind must be "BatchSandbox"`},

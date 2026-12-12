@@ -97,8 +97,13 @@ func readObject(path, version, kind string) (map[string]any, error) {
 	defer file.Close()
 
 	decoder := yaml.NewDecoder(file)
+	var document yaml.Node
+	if err := decoder.Decode(&document); err != nil {
+		return nil, fmt.Errorf("read YAML: %w", err)
+	}
+	preserveImplicitTimestamps(&document)
 	var object map[string]any
-	if err := decoder.Decode(&object); err != nil {
+	if err := document.Decode(&object); err != nil {
 		return nil, fmt.Errorf("read YAML: %w", err)
 	}
 	var extra yaml.Node
@@ -110,6 +115,16 @@ func readObject(path, version, kind string) (map[string]any, error) {
 		return nil, fmt.Errorf("read YAML: %w", err)
 	}
 	return object, checkType(object, version, kind)
+}
+
+func preserveImplicitTimestamps(node *yaml.Node) {
+	// Kubernetes keeps the original text of date-like scalars when decoding manifests.
+	if node.Kind == yaml.ScalarNode && node.Tag == "!!timestamp" && node.Style&yaml.TaggedStyle == 0 {
+		node.Tag = "!!str"
+	}
+	for _, child := range node.Content {
+		preserveImplicitTimestamps(child)
+	}
 }
 
 func checkType(object map[string]any, version, kind string) error {
