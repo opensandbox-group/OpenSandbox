@@ -610,6 +610,58 @@ async def test_async_reconcile_returns_without_waiting_for_submitted_warmup() ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("policy", list(AcquirePolicy))
+@pytest.mark.parametrize("failure", ["remove_idle", "get_destroy_state"])
+async def test_acquire_store_outage_after_stale_connect(
+    policy: AcquirePolicy, failure: str
+) -> None:
+    from opensandbox.exceptions import PoolStateStoreUnavailableException
+    from opensandbox.pool_types import PoolDestroyState
+
+    class OutageStore(InMemoryAsyncPoolStateStore):
+        offline = False
+
+        async def remove_idle(self, pool_name: str, sandbox_id: str) -> None:
+            self.offline = True
+            if failure == "remove_idle":
+                raise PoolStateStoreUnavailableException(failure, OSError())
+            await super().remove_idle(pool_name, sandbox_id)
+
+        async def get_destroy_state(self, pool_name: str) -> PoolDestroyState:
+            if self.offline:
+                raise PoolStateStoreUnavailableException("get_destroy_state", OSError())
+            return await super().get_destroy_state(pool_name)
+
+    FakeAsyncSandbox.reset()
+    store = OutageStore()
+    await store.set_idle_entry_ttl("pool", timedelta(seconds=30))
+    await store.put_idle("pool", "near")
+    await store.set_idle_entry_ttl("pool", timedelta(hours=1))
+    await store.put_idle("pool", "stale-1")
+    manager = FakeAsyncManager()
+    pool = _create_pool(max_idle=0, store=store, manager=manager)
+    await pool.start()
+    try:
+        if policy in (
+            AcquirePolicy.DIRECT_CREATE,
+            AcquirePolicy.RETRY_NEXT_IDLE_THEN_CREATE,
+        ):
+            sandbox = await pool.acquire(policy=policy)
+            assert sandbox.id == "created-1"
+        else:
+            with pytest.raises(PoolStateStoreUnavailableException):
+                await pool.acquire(policy=policy)
+            assert FakeAsyncSandbox.created_count == 0
+
+        async def both_killed() -> bool:
+            return sorted(manager.killed) == ["near", "stale-1"]
+
+        await _eventually(both_killed)
+    finally:
+        await pool.shutdown(False)
+
+
+@pytest.mark.asyncio
 async def test_async_acquire_fail_fast_stale_idle_raises_and_kills_candidate() -> None:
     store = InMemoryAsyncPoolStateStore()
     await store.put_idle("pool", "stale-1")

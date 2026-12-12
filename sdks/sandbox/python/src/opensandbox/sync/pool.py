@@ -284,8 +284,6 @@ class SandboxPoolSync:
                 policy, self._config.max_acquire_retries
             )
 
-            # Accumulate discarded-alive sandbox ids across all take iterations so we schedule
-            # a single deferred cleanup, instead of one kill batch per retry.
             pending_kill: list[str] = []
             last_sandbox_id: str | None = None
             last_idle_connect_failure: Exception | None = None
@@ -365,23 +363,29 @@ class SandboxPoolSync:
                             pool_name, (*pending_kill, sandbox_id), source="acquire"
                         )
                         raise
-                    # Connect / readiness / health-check failure — the idle candidate itself
-                    # is unusable. Remove it, fire-and-forget the remote kill on the warmup
-                    # executor so a slow DELETE (up to the lifecycle client's request_timeout,
-                    # 30s by default) does not block the next retry iteration.
+                    # The atomic take already removed these IDs. Schedule their
+                    # cleanup before another store operation can fail or block.
                     last_idle_connect_failure = exc
-                    self._state_store.remove_idle(pool_name, sandbox_id)
                     self._schedule_kill_discarded_alive(
-                        pool_name, (sandbox_id,), source="acquire-stale"
+                        pool_name, (sandbox_id, *pending_kill), source="acquire-stale"
                     )
+                    pending_kill.clear()
                     try:
+                        self._state_store.remove_idle(pool_name, sandbox_id)
                         self._ensure_acquire_run_active(operation_generation)
+                        self._ensure_pool_namespace_active()
                     except PoolNotRunningException as retired:
-                        self._schedule_kill_discarded_alive(
-                            pool_name, tuple(pending_kill), source="acquire"
-                        )
                         raise retired from exc
-                    self._ensure_pool_namespace_active()
+                    except PoolStateStoreUnavailableException:
+                        if not policy_falls_through_to_direct_create(policy):
+                            raise
+                        logger.warning(
+                            "acquire: state store unavailable after idle connect failure, "
+                            "falling through to direct create per policy=%s",
+                            policy.value,
+                        )
+                        loop_exhausted = False
+                        break
                     continue
                 # Connect + readiness succeeded. From here on the sandbox is a healthy,
                 # borrowable idle: any failure below (renew rejection, namespace fenced) is
