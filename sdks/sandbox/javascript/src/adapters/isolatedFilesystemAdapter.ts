@@ -160,7 +160,7 @@ export class IsolatedFilesystemAdapter implements SandboxFiles {
     null as unknown as (typeof IsolatedFilesystemAdapter.Api.SearchFilesOk)[number];
 
   private mapApiFileInfo(raw: typeof IsolatedFilesystemAdapter._ApiFileInfo): FileInfo {
-    const { path, type, size, created_at, modified_at, mode, owner, group, ...rest } = raw;
+    const { path, type, size, created_at, modified_at, changed_at, mode, owner, group, ...rest } = raw;
     return {
       ...rest,
       path,
@@ -171,6 +171,7 @@ export class IsolatedFilesystemAdapter implements SandboxFiles {
       group,
       createdAt: created_at ? this.parseIsoDate("createdAt", created_at) : undefined,
       modifiedAt: modified_at ? this.parseIsoDate("modifiedAt", modified_at) : undefined,
+      changedAt: changed_at ? this.parseIsoDate("changedAt", changed_at) : undefined,
     };
   }
 

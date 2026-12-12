@@ -238,6 +238,28 @@ func TestFilesystemIdentityPermissions(t *testing.T) {
 	require.Equal(t, "secret", response.Body.String())
 }
 
+func TestFilesystemIdentityFileInfoReportsStatIdentity(t *testing.T) {
+	_, a, _ := identityFixture(t)
+	file := filepath.Join(a, "file.txt")
+	router := identityTestRouter()
+
+	response := identityRequest(router, 41001, http.MethodGet, "/files/info?path="+url.QueryEscape(file), nil, "")
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	var infos map[string]model.FileInfo
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &infos))
+	info := infos[file]
+
+	var stat unix.Stat_t
+	require.NoError(t, unix.Lstat(file, &stat))
+	require.NotNil(t, info.Inode)
+	require.NotNil(t, info.Device)
+	require.NotNil(t, info.ChangedAt)
+	require.Equal(t, stat.Ino, *info.Inode)
+	require.Equal(t, stat.Dev, *info.Device)
+	require.Equal(t, int64(stat.Ctim.Sec), info.ChangedAt.Unix())
+	require.Equal(t, int(stat.Ctim.Nsec), info.ChangedAt.Nanosecond())
+}
+
 func TestFilesystemIdentityConcurrentRequests(t *testing.T) {
 	_, a, b := identityFixture(t)
 	router := identityTestRouter()

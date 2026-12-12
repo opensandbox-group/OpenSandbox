@@ -43,6 +43,18 @@ class FileInfo:
         group (str): File group name, or a decimal GID string if unmapped on Unix Example: admin.
         mode (int): File permissions in octal format Example: 755.
         type_ (FileInfoType | Unset): Entry type Example: file.
+        changed_at (datetime.datetime | Unset): Status change time: the last change of the entry's content or metadata
+            (a write, chmod, chown, link or rename). With `inode` and `device` it tells a file rewritten or replaced under
+            the same path, size and modification time from an unchanged one. Unix `st_ctime`; on Windows the file system's
+            change time, omitted where it keeps none (FAT). Omitted on the isolated-session routes. Example: 2025-11-16
+            14:30:45.123457+00:00.
+        inode (int | Unset): Inode number of the entry itself (a symbolic link's own, as `lstat` reports): a file
+            renamed over the path has another one, a file written in place keeps its own. Unique only together with
+            `device`. Unix `st_ino`; on Windows the file index. An unsigned 64-bit value that can exceed the signed 64-bit
+            range, so a client that reads JSON numbers as doubles is exact only below 2^53. Omitted on the isolated-session
+            routes and on Windows when the entry cannot be opened. Example: 1048602.
+        device (int | Unset): ID of the device that holds the entry, an unsigned 64-bit value. Unix `st_dev`; on Windows
+            the volume serial number. Omitted where `inode` is. Example: 2049.
     """
 
     path: str
@@ -53,6 +65,9 @@ class FileInfo:
     group: str
     mode: int
     type_: FileInfoType | Unset = UNSET
+    changed_at: datetime.datetime | Unset = UNSET
+    inode: int | Unset = UNSET
+    device: int | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -74,6 +89,14 @@ class FileInfo:
         if not isinstance(self.type_, Unset):
             type_ = self.type_.value
 
+        changed_at: str | Unset = UNSET
+        if not isinstance(self.changed_at, Unset):
+            changed_at = self.changed_at.isoformat()
+
+        inode = self.inode
+
+        device = self.device
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -89,6 +112,12 @@ class FileInfo:
         )
         if type_ is not UNSET:
             field_dict["type"] = type_
+        if changed_at is not UNSET:
+            field_dict["changed_at"] = changed_at
+        if inode is not UNSET:
+            field_dict["inode"] = inode
+        if device is not UNSET:
+            field_dict["device"] = device
 
         return field_dict
 
@@ -116,6 +145,17 @@ class FileInfo:
         else:
             type_ = FileInfoType(_type_)
 
+        _changed_at = d.pop("changed_at", UNSET)
+        changed_at: datetime.datetime | Unset
+        if isinstance(_changed_at, Unset):
+            changed_at = UNSET
+        else:
+            changed_at = isoparse(_changed_at)
+
+        inode = d.pop("inode", UNSET)
+
+        device = d.pop("device", UNSET)
+
         file_info = cls(
             path=path,
             size=size,
@@ -125,6 +165,9 @@ class FileInfo:
             group=group,
             mode=mode,
             type_=type_,
+            changed_at=changed_at,
+            inode=inode,
+            device=device,
         )
 
         file_info.additional_properties = d

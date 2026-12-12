@@ -25,7 +25,7 @@ This converter is designed to work with openapi-python-client generated models.
 from typing import Any
 
 from opensandbox.api.execd.models import FileInfo
-from opensandbox.api.execd.types import UNSET
+from opensandbox.api.execd.types import UNSET, Unset
 from opensandbox.models.filesystem import (
     ContentReplaceEntry,
     ContentReplaceResult,
@@ -60,6 +60,13 @@ class FilesystemModelConverter:
             size=api_file_info.size,
             modified_at=api_file_info.modified_at,
             created_at=api_file_info.created_at,
+            changed_at=None
+            if isinstance(api_file_info.changed_at, Unset)
+            else api_file_info.changed_at,
+            inode=None if isinstance(api_file_info.inode, Unset) else api_file_info.inode,
+            device=None
+            if isinstance(api_file_info.device, Unset)
+            else api_file_info.device,
         )
 
     @staticmethod

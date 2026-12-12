@@ -1481,6 +1481,24 @@ export interface components {
              */
             created_at: string;
             /**
+             * Format: date-time
+             * @description Status change time: the last change of the entry's content or metadata (a write, chmod, chown, link or rename). With `inode` and `device` it tells a file rewritten or replaced under the same path, size and modification time from an unchanged one. Unix `st_ctime`; on Windows the file system's change time, omitted where it keeps none (FAT). Omitted on the isolated-session routes.
+             * @example 2025-11-16T14:30:45.123456789Z
+             */
+            changed_at?: string;
+            /**
+             * Format: uint64
+             * @description Inode number of the entry itself (a symbolic link's own, as `lstat` reports): a file renamed over the path has another one, a file written in place keeps its own. Unique only together with `device`. Unix `st_ino`; on Windows the file index. An unsigned 64-bit value that can exceed the signed 64-bit range, so a client that reads JSON numbers as doubles is exact only below 2^53. Omitted on the isolated-session routes and on Windows when the entry cannot be opened.
+             * @example 1048602
+             */
+            inode?: number;
+            /**
+             * Format: uint64
+             * @description ID of the device that holds the entry, an unsigned 64-bit value. Unix `st_dev`; on Windows the volume serial number. Omitted where `inode` is.
+             * @example 2049
+             */
+            device?: number;
+            /**
              * @description File owner name, or a decimal UID string if unmapped on Unix
              * @example admin
              */

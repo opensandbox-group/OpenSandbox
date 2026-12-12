@@ -124,6 +124,23 @@ class EntryInfo(BaseModel):
     created_at: datetime = Field(
         description="Timestamp when entry was created", alias="created_at"
     )
+    changed_at: datetime | None = Field(
+        default=None,
+        description=(
+            "Status change time: the last change of the entry's content or metadata. "
+            "With inode and device it tells a file rewritten or replaced under the same "
+            "path, size and modification time from an unchanged one. Not reported by "
+            "isolated-session routes"
+        ),
+    )
+    inode: int | None = Field(
+        default=None,
+        description="Inode number of the entry itself (a symbolic link's own); "
+        "unique only together with device",
+    )
+    device: int | None = Field(
+        default=None, description="ID of the device that holds the entry"
+    )
 
     model_config = ConfigDict(populate_by_name=True)
 

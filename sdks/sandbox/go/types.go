@@ -975,9 +975,20 @@ type FileInfo struct {
 	Size       int64     `json:"size"`
 	ModifiedAt time.Time `json:"modified_at"`
 	CreatedAt  time.Time `json:"created_at"`
-	Owner      string    `json:"owner"`
-	Group      string    `json:"group"`
-	Mode       int       `json:"mode"`
+	// ChangedAt is the status change time: the last change of the entry's
+	// content or metadata. With Inode and Device it tells a file rewritten or
+	// replaced under the same path, size and modification time from an
+	// unchanged one. ChangedAt, Inode and Device are nil where the server does
+	// not report them (isolated-session routes, older servers).
+	ChangedAt *time.Time `json:"changed_at,omitempty"`
+	// Inode is the inode number of the entry itself (a symbolic link's own),
+	// unique only together with Device.
+	Inode *uint64 `json:"inode,omitempty"`
+	// Device is the ID of the device that holds the entry.
+	Device *uint64 `json:"device,omitempty"`
+	Owner  string  `json:"owner"`
+	Group  string  `json:"group"`
+	Mode   int     `json:"mode"`
 }
 
 // Permission defines file ownership and mode settings.

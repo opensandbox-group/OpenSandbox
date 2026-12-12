@@ -34,6 +34,22 @@ export interface FileInfo extends Record<string, unknown> {
    * Creation time.
    */
   createdAt?: Date;
+  /**
+   * Status change time: the last change of the entry's content or metadata.
+   * With `inode` and `device` it tells a file rewritten or replaced under the
+   * same path, size and modification time from an unchanged one. Not reported
+   * by isolated-session routes.
+   */
+  changedAt?: Date;
+  /**
+   * Inode number of the entry itself (a symbolic link's own); unique only
+   * together with `device`. An unsigned 64-bit value: exact only below 2^53.
+   */
+  inode?: number;
+  /**
+   * ID of the device that holds the entry.
+   */
+  device?: number;
   mode?: number;
   owner?: string;
   group?: string;

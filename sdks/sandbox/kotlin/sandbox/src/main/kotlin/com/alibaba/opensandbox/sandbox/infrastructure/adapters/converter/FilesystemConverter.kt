@@ -45,6 +45,11 @@ object FilesystemConverter {
             modifiedAt = this.modifiedAt,
             size = this.propertySize,
             type = this.type?.value,
+            changedAt = this.changedAt,
+            // EntryInfo exposes no Kotlin value class such as ULong (inaccessible from Java), so the unsigned bits
+            // go into a Long.
+            inode = this.inode?.toLong(),
+            device = this.device?.toLong(),
         )
     }
 

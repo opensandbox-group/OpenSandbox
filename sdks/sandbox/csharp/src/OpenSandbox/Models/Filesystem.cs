@@ -82,6 +82,28 @@ public class SandboxFileInfo
     public DateTime? CreatedAt { get; set; }
 
     /// <summary>
+    /// Gets or sets the status change time: the last change of the entry's content or metadata.
+    /// With <see cref="Inode"/> and <see cref="Device"/> it tells a file rewritten or replaced under the
+    /// same path, size and modification time from an unchanged one. Not reported by isolated-session
+    /// routes or older servers.
+    /// </summary>
+    [JsonPropertyName("changed_at")]
+    public DateTime? ChangedAt { get; set; }
+
+    /// <summary>
+    /// Gets or sets the inode number of the entry itself (a symbolic link's own); unique only together
+    /// with <see cref="Device"/>.
+    /// </summary>
+    [JsonPropertyName("inode")]
+    public ulong? Inode { get; set; }
+
+    /// <summary>
+    /// Gets or sets the ID of the device that holds the entry.
+    /// </summary>
+    [JsonPropertyName("device")]
+    public ulong? Device { get; set; }
+
+    /// <summary>
     /// Gets or sets the file mode (permissions).
     /// </summary>
     [JsonPropertyName("mode")]

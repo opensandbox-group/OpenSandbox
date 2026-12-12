@@ -56,6 +56,8 @@ fun GenerateTask.configureCommonOptions() {
             "kotlin.Any" to "kotlinx.serialization.json.JsonElement",
             "binary" to "java.io.InputStream",
             "file" to "java.io.InputStream",
+            // An unsigned 64-bit value overflows Int and Long; kotlinx.serialization reads ULong over its whole range.
+            "integer+uint64" to "kotlin.ULong",
         ),
     )
 
