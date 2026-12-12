@@ -239,7 +239,10 @@ class OutputFormatter:
 
     def _print_json(self, data: Any) -> None:
         if self.color:
-            self.console.print_json(json.dumps(data, default=str))
+            # Rich re-serializes the input. Let it escape characters before the
+            # stream can turn them into invalid JSON escapes such as \x or \U.
+            text = json.dumps(data, default=str, ensure_ascii=False)
+            self.console.print_json(text, ensure_ascii=not _stdout_can_encode(text))
         else:
             click.echo(json.dumps(data, indent=2, default=str))
 
