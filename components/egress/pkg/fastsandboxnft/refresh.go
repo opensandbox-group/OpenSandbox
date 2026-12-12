@@ -156,8 +156,9 @@ func (a *Applier) StartConnectionRefresh(ctx context.Context, sandboxMir func(co
 // the lock is released; a mirror failure marks the IPs pending redelivery.
 func (a *Applier) refreshTick(ctx context.Context) {
 	type subjectPlan struct {
-		s   subject.Subject
-		ips []nftables.ResolvedIP
+		s     subject.Subject
+		ips   []nftables.ResolvedIP
+		state *refreshState
 	}
 	var plans []subjectPlan
 
@@ -177,11 +178,14 @@ func (a *Applier) refreshTick(ctx context.Context) {
 	activeBySubject := bucketActive(entries, srcIdx)
 	var b strings.Builder
 	for s, st := range a.states {
+		if _, isolated := a.quarantined[s]; isolated {
+			continue
+		}
 		ips := st.plan(activeBySubject[s], a.now())
 		if len(ips) == 0 {
 			continue
 		}
-		plans = append(plans, subjectPlan{s: s, ips: ips})
+		plans = append(plans, subjectPlan{s: s, ips: ips, state: st})
 		writeResolvedIPsFragment(&b, s, ips)
 	}
 	if b.Len() > 0 {
@@ -190,7 +194,7 @@ func (a *Applier) refreshTick(ctx context.Context) {
 			// every planned IP pending so the next tick redelivers
 			// unconditionally (self-healing, no self-lock).
 			for _, p := range plans {
-				a.markPendingLocked(p.s, p.ips)
+				p.state.markPending(p.ips)
 			}
 			a.mu.Unlock()
 			telemetry.RecordNftablesUpdateFailed(telemetry.NftOpDynamicAdd)
@@ -205,12 +209,22 @@ func (a *Applier) refreshTick(ctx context.Context) {
 		if a.sandboxMir == nil {
 			continue
 		}
-		if err := a.sandboxMir(ctx, p.s, p.ips); err != nil {
+		err := a.sandboxMir(ctx, p.s, p.ips)
+		if err != nil {
 			log.Warnf("fastsandboxnft: sandbox mirror refresh for subject %s failed: %v", p.s, err)
-			a.markPendingRedelivery(p.s, p.ips)
-			continue
 		}
-		a.clearPending(p.s, p.ips)
+		a.mu.Lock()
+		// Quarantine, retirement or rebind can discard this plan during the callback.
+		if a.states[p.s] == p.state {
+			if err != nil {
+				p.state.markPending(p.ips)
+			} else {
+				for _, ip := range p.ips {
+					delete(p.state.pending, ip.Addr.Unmap())
+				}
+			}
+		}
+		a.mu.Unlock()
 	}
 }
 
@@ -247,42 +261,12 @@ func bucketActive(entries []conntrackEntry, srcIdx map[netip.Addr]subject.Subjec
 	return out
 }
 
-// markPendingRedelivery records IPs whose sandbox mirror delivery failed, so
-// the next tick re-adds them unconditionally.
-func (a *Applier) markPendingRedelivery(s subject.Subject, ips []nftables.ResolvedIP) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.markPendingLocked(s, ips)
-}
-
-func (a *Applier) markPendingLocked(s subject.Subject, ips []nftables.ResolvedIP) {
-	if _, ok := a.subjects[s]; !ok {
-		return // subject unloaded meanwhile: nothing to redeliver
-	}
-	st := a.states[s]
-	if st == nil {
-		st = &refreshState{}
-		a.states[s] = st
-	}
+func (st *refreshState) markPending(ips []nftables.ResolvedIP) {
 	if st.pending == nil {
 		st.pending = make(map[netip.Addr]struct{})
 	}
 	for _, r := range ips {
 		st.pending[r.Addr.Unmap()] = struct{}{}
-	}
-}
-
-// clearPending drops IPs from the pending set after their mirror delivery
-// succeeded.
-func (a *Applier) clearPending(s subject.Subject, ips []nftables.ResolvedIP) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	st := a.states[s]
-	if st == nil || len(st.pending) == 0 {
-		return
-	}
-	for _, r := range ips {
-		delete(st.pending, r.Addr.Unmap())
 	}
 }
 

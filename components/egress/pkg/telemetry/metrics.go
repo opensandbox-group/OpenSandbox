@@ -82,8 +82,9 @@ const (
 	NftOpUpstreamProxySync = "upstream_proxy_sync"
 	NftOpTelemetryAdd      = "telemetry_add"
 	// Fast Sandbox-profile operations (OSEP-0022).
-	NftOpReset     = "reset"
-	NftOpDenyFirst = "deny_first"
+	NftOpReset      = "reset"
+	NftOpDenyFirst  = "deny_first"
+	NftOpQuarantine = "quarantine"
 )
 
 var egressSharedAttrs = sync.OnceValue(func() []attribute.KeyValue {
