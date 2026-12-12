@@ -60,6 +60,10 @@ Options:
   --skip-remote-check       Skip reachability check against origin (offline use).
   --skip-consistency        Skip the version-consistency scan. Only allowed with --dry-run.
   --scan-only               Run the version-consistency scan and exit (CI job).
+  --check-publish <sha>     Check origin’s release tags in a private ref namespace for this BOM commit.
+                            Set EMERGENCY_BACKPORT_CVE for an approved N-1 security patch.
+  --verify-bom <commit>     Verify a landed tree using a complete --digests-manifest without publishing.
+                            Set RELEASE_BUILD_DATE to the UTC date recorded by the image builds.
   --no-tags                 Do not mint/push tags; only the BOM commit lands (CI pins tags after publish gates).
   --digests-manifest <f>    JSON object {component: "sha256:..."} replacing PENDING digests in the BOM (requires jq).
   --allow-pending           Leave unresolved digests as sha256:PENDING instead of failing.
@@ -135,6 +139,35 @@ semver_compare() {
 
 semver_gt() { [[ "$(semver_compare "$1" "$2")" == "1" ]]; }
 
+# Git's version sort can put an RC above the stable release with the same core version.
+latest_umbrella_tag() {
+  local namespace="$1" pattern="${2:-release-*}" refs ref tag version latest=""
+  refs="$(git for-each-ref --format='%(refname)' "$namespace/$pattern")" || return 1
+  while IFS= read -r ref; do
+    tag="${ref##*/}"
+    version="${tag#release-}"
+    is_semver "$version" || continue
+    if [[ "${3:-}" == stable && "$version" == *-* ]]; then continue; fi
+    if [[ -z "$latest" ]] || semver_gt "$version" "${latest#release-}"; then
+      latest="$tag"
+    fi
+  done <<< "$refs"
+  printf '%s' "$latest"
+}
+
+require_new_version() {
+  local previous="$1" namespace="$2" current used
+  if [[ -n "$EMERGENCY_BACKPORT_CVE" ]]; then
+    current="$(latest_umbrella_tag "$namespace" 'release-*' stable)"
+    [[ "$current" == release-"$MAJOR".$((10#$MINOR + 1)).* ]] || die "Emergency backport $VERSION must be on the minor line immediately before ${current:-the current stable release}"
+    previous="$(latest_umbrella_tag "$namespace" "release-${LINE}.*")"
+    [[ -n "$(latest_umbrella_tag "$namespace" "release-${LINE}.*" stable)" ]] || die "No stable release exists on line $LINE"
+    used="$(git for-each-ref --format='%(trailers:key=Emergency-Backport,valueonly)' "$namespace/release-${LINE}.*")"
+    [[ -z "${used//[[:space:]]/}" ]] || die "The emergency backport for line $LINE has already been published"
+  fi
+  [[ -z "$previous" ]] || semver_gt "$VERSION" "${previous#release-}" || die "Version '${VERSION}' is not greater than previous umbrella '${previous#release-}'"
+}
+
 # ---------------------------------------------------------------------------
 # Arguments
 # ---------------------------------------------------------------------------
@@ -145,6 +178,8 @@ RELEASE_BRANCH=""
 SKIP_REMOTE_CHECK=false
 SKIP_CONSISTENCY=false
 SCAN_ONLY=false
+VERIFY_BOM=""
+CHECK_PUBLISH=""
 BUMP_ONLY=false
 NO_TAGS=false
 ALLOW_PENDING=false
@@ -162,6 +197,8 @@ while [[ $# -gt 0 ]]; do
     --skip-remote-check) SKIP_REMOTE_CHECK=true; shift ;;
     --skip-consistency) SKIP_CONSISTENCY=true; shift ;;
     --scan-only) SCAN_ONLY=true; shift ;;
+    --check-publish) [[ $# -ge 2 && "$2" =~ ^[0-9a-f]{40}$ ]] || die "--check-publish requires a full BOM commit SHA"; CHECK_PUBLISH="$2"; shift 2 ;;
+    --verify-bom) [[ $# -ge 2 && -n "$2" ]] || die "--verify-bom requires a commit"; VERIFY_BOM="$2"; shift 2 ;;
     --no-tags) NO_TAGS=true; shift ;;
     --digests-manifest) [[ $# -ge 2 ]] || die "--digests-manifest requires a value"; DIGESTS_MANIFEST="$2"; shift 2 ;;
     --allow-pending) ALLOW_PENDING=true; shift ;;
@@ -193,6 +230,16 @@ case "$CHANNEL" in
   *)      die "--channel must be stable or rc" ;;
 esac
 
+if [[ -n "$VERIFY_BOM" && -z "$DIGESTS_MANIFEST" ]]; then
+  die "--verify-bom requires a complete --digests-manifest"
+fi
+if [[ -n "$VERIFY_BOM" && -n "$CHECK_PUBLISH" ]]; then
+  die "Choose one of --verify-bom or --check-publish"
+fi
+if [[ -n "${VERIFY_BOM}${CHECK_PUBLISH}" && ( "$BUMP_ONLY" == true || "$SCAN_ONLY" == true || "$PUSH" == true || "$CREATE_RELEASE" == true ) ]]; then
+  die "Release checks cannot be combined with bump, scan-only or publish operations"
+fi
+
 if [[ "$SKIP_CONSISTENCY" == true && "$DRY_RUN" != true ]]; then
   die "--skip-consistency is only allowed together with --dry-run"
 fi
@@ -214,6 +261,36 @@ fi
 cd "$REPO_ROOT"
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "Must run inside a git repository"
 
+EMERGENCY_BACKPORT_CVE="${EMERGENCY_BACKPORT_CVE:-}"
+if [[ -n "$EMERGENCY_BACKPORT_CVE" ]]; then
+  [[ "$EMERGENCY_BACKPORT_CVE" =~ ^CVE-[0-9]{4}-[0-9]{4,}$ ]] || die "Invalid emergency backport CVE identifier"
+  [[ "$CHANNEL" == stable && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[1-9][0-9]*$ ]] || die "An emergency backport requires a stable patch version"
+  [[ "${GITHUB_REF_TYPE:-branch}" == branch && "${GITHUB_REF_NAME:-$(git branch --show-current)}" == "release-$LINE" ]] || die "Dispatch this emergency backport on branch release-$LINE"
+  git show "HEAD:docs/releases/${VERSION}.md" | grep -Fw "$EMERGENCY_BACKPORT_CVE" >/dev/null || die "Committed release notes must reference $EMERGENCY_BACKPORT_CVE"
+fi
+
+if [[ -n "$CHECK_PUBLISH" ]]; then
+  remote_tags="refs/opensandbox/check-publish/tags"
+  git fetch --no-tags --no-prune-tags --no-write-fetch-head --prune origin \
+    "+refs/tags/release-*:$remote_tags/release-*" "+refs/tags/sdks/sandbox/go/v*:$remote_tags/sdks/sandbox/go/v*"
+  tags=("$UMBRELLA_TAG")
+  if [[ "$CHANNEL" == stable ]]; then tags+=("$GO_TAG_MAIN"); fi
+  for tag in "${tags[@]}"; do
+    if git show-ref --verify --quiet "$remote_tags/$tag"; then
+      target="$(git rev-parse "$remote_tags/${tag}^{commit}")"
+      [[ "$target" == "$CHECK_PUBLISH" ]] || die "Tag $tag points to $target, expected $CHECK_PUBLISH"
+    fi
+  done
+  if git show-ref --verify --quiet "$remote_tags/$UMBRELLA_TAG"; then
+    recorded_cve="$(git for-each-ref --format='%(trailers:key=Emergency-Backport,valueonly)' "$remote_tags/$UMBRELLA_TAG")"
+    [[ "$recorded_cve" == "$EMERGENCY_BACKPORT_CVE" ]] || die "Retry $UMBRELLA_TAG with its original emergency backport setting"
+  else
+    previous="$(latest_umbrella_tag "$remote_tags")"
+    require_new_version "$previous" "$remote_tags"
+  fi
+  exit 0
+fi
+
 CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 [[ -n "$RELEASE_BRANCH" ]] || RELEASE_BRANCH="$CURRENT_BRANCH"
 [[ "$CURRENT_BRANCH" == "$RELEASE_BRANCH" ]] || die "Current branch '${CURRENT_BRANCH}' != --release-branch '${RELEASE_BRANCH}'. Check out the release branch first."
@@ -227,15 +304,9 @@ if [[ "$BUMP_ONLY" == true ]]; then
 fi
 
 C_BUILD="$(git rev-parse HEAD)"
-BUILD_DATE="$(date +%F)"
+BUILD_DATE="${RELEASE_BUILD_DATE:-$(date +%F)}"
 
 NOTES_FILE="docs/releases/${VERSION}.md"
-if [[ ! -f "$NOTES_FILE" ]]; then
-  die "Release notes not found at ${NOTES_FILE}. Write them and commit on ${RELEASE_BRANCH} before triggering the release."
-fi
-if [[ ! -s "$NOTES_FILE" ]]; then
-  die "Release notes at ${NOTES_FILE} are empty."
-fi
 
 # ---------------------------------------------------------------------------
 # Preflight: release commit reachable from origin/<release-branch>
@@ -250,6 +321,24 @@ if [[ "$SKIP_REMOTE_CHECK" != true ]]; then
   else
     warn "origin/${RELEASE_BRANCH} does not exist yet; skipping reachability check (branch is pushed by --push)."
   fi
+fi
+
+if [[ -n "$VERIFY_BOM" ]]; then
+  [[ "$DIGESTS_MANIFEST" == /* ]] || DIGESTS_MANIFEST="$REPO_ROOT/$DIGESTS_MANIFEST"
+  snapshot="$(mktemp -d)"
+  trap 'rm -rf -- "$snapshot"' EXIT
+  inputs=(specs manifests/charts manifests/release "$NOTES_FILE")
+  while IFS= read -r dir; do inputs+=("$dir"); done < <(git ls-tree -d --name-only "$C_BUILD" -- cli sdks server)
+  git archive "$C_BUILD" -- "${inputs[@]}" | tar -x -C "$snapshot"
+  cd "$snapshot"
+  RELEASE_DIR="$snapshot/manifests/release"
+fi
+
+if [[ ! -f "$NOTES_FILE" ]]; then
+  die "Release notes not found at ${NOTES_FILE}. Write them and commit on ${RELEASE_BRANCH} before triggering the release."
+fi
+if [[ ! -s "$NOTES_FILE" ]]; then
+  die "Release notes at ${NOTES_FILE} are empty."
 fi
 
 # ---------------------------------------------------------------------------
@@ -402,12 +491,9 @@ fi
 # Previous umbrella tag (monotonic version check)
 # ---------------------------------------------------------------------------
 
-PREVIOUS_TAG="$(git for-each-ref --sort=-version:refname --format='%(refname:strip=2)' 'refs/tags/release-*' | head -n1)"
-if [[ -n "$PREVIOUS_TAG" ]]; then
-  prev_ver="${PREVIOUS_TAG#release-}"
-  if is_semver "$prev_ver" && ! semver_gt "$VERSION" "$prev_ver"; then
-    die "Version '${VERSION}' is not greater than previous umbrella '${prev_ver}'"
-  fi
+if [[ -z "$VERIFY_BOM" ]]; then
+  PREVIOUS_TAG="$(latest_umbrella_tag refs/tags)"
+  require_new_version "$PREVIOUS_TAG" refs/tags
 fi
 
 # ---------------------------------------------------------------------------
@@ -433,6 +519,11 @@ BOM_FILE_TMP="$(mktemp -t opensandbox-bom.XXXXXX.yaml)"
 DIGESTS_TSV=""
 if [[ -n "$DIGESTS_MANIFEST" ]]; then
   require_cmd jq
+  if [[ -n "$VERIFY_BOM" ]]; then
+    jq -es 'length == 1 and (.[0] | type == "object" and all(to_entries[];
+      (.key | test("^[a-z0-9][a-z0-9._-]*\\z")) and (.value | type == "string" and test("^sha256:[0-9a-f]{64}\\z"))))' \
+      "$DIGESTS_MANIFEST" >/dev/null || die "--verify-bom requires an image-to-SHA-256 digest map"
+  fi
   DIGESTS_TSV="$(mktemp -t opensandbox-digests.XXXXXX)"
   jq -r 'to_entries[] | "\(.key)\t\(.value)"' "$DIGESTS_MANIFEST" >"$DIGESTS_TSV"
 fi
@@ -477,13 +568,22 @@ awk \
 
 if [[ -n "$DIGESTS_MANIFEST" ]]; then
   if grep -q 'sha256:PENDING' "$BOM_FILE_TMP"; then
-    if [[ "$ALLOW_PENDING" != true ]]; then
+    if [[ -n "$VERIFY_BOM" || "$ALLOW_PENDING" != true ]]; then
       die "BOM still contains sha256:PENDING entries not covered by --digests-manifest."
     fi
     warn "BOM contains PENDING digests (allowed by --allow-pending)."
   else
     log "All image digests pinned from ${DIGESTS_MANIFEST}."
   fi
+fi
+
+if [[ -n "$VERIFY_BOM" ]]; then
+  cd "$REPO_ROOT"
+  expected_blob="$(git hash-object "$BOM_FILE_TMP")"
+  rm -f "$BOM_FILE_TMP"
+  [[ "$(git ls-tree --format='%(objectmode) %(objectname)' "$VERIFY_BOM" -- "$BOM_FILE")" == "100644 $expected_blob" ]] || die "Rendered BOM differs from ${VERIFY_BOM}:${BOM_FILE}"
+  git diff --exit-code --ignore-submodules=none "$C_BUILD" "$VERIFY_BOM" -- . ":(exclude)$BOM_FILE"
+  exit 0
 fi
 
 # ---------------------------------------------------------------------------
@@ -518,6 +618,9 @@ fi
 # BOM commit (C_bom) + tags
 # ---------------------------------------------------------------------------
 
+if [[ -n "$EMERGENCY_BACKPORT_CVE" && ( "$NO_TAGS" != true || "$PUSH" == true || "$CREATE_RELEASE" == true ) ]]; then
+  die "Use the approved umbrella workflow to publish emergency backports"
+fi
 mkdir -p "$RELEASES_DIR"
 cp "$BOM_FILE_TMP" "$BOM_FILE"
 git add "$BOM_FILE" "$NOTES_FILE"

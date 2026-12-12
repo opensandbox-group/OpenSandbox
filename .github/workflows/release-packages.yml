@@ -18,11 +18,26 @@ on:
         required: false
         type: string
         default: stable
+      emergency_backport_cve:
+        description: Approved advisory for an N-1 maintenance release
+        type: string
+        required: false
+      promotion_attempt:
+        description: Run attempt that last promoted the verified BOM's image digests
+        type: string
+        required: false
+      bom_commit:
+        description: Verified BOM commit for publication retries
+        required: false
+        type: string
       publish:
         description: 'Publish packages to public registries'
         required: false
         type: boolean
         default: false
+
+env:
+  EMERGENCY_BACKPORT_CVE: ${{ inputs.emergency_backport_cve }}
 
 permissions:
   contents: read
@@ -77,6 +92,28 @@ jobs:
           uv pip install --quiet --python "$RUNNER_TEMP/server-smoke/bin/python" server/dist/opensandbox_server-*.whl
           "$RUNNER_TEMP/server-smoke/bin/python" -c "import opensandbox_server.main"
           rm -f "$HOME/.sandbox.toml"
+
+      - &retry_crane
+        name: Install crane for a publication retry
+        if: inputs.publish && inputs.bom_commit != '' && inputs.promotion_attempt != github.run_attempt
+        uses: imjasonh/setup-crane@v0.3
+
+      - &verify_images
+        name: Verify image release tags before retrying
+        if: inputs.publish && inputs.bom_commit != '' && inputs.promotion_attempt != github.run_attempt
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          BOM_COMMIT: ${{ inputs.bom_commit }}
+        run: manifests/release/umbrella-images.sh verify "$BOM_COMMIT"
+
+      - &check_publish
+        name: Check release eligibility before publishing
+        if: inputs.publish
+        env:
+          VERSION: ${{ inputs.version }}
+          CHANNEL: ${{ inputs.channel }}
+          BOM_COMMIT: ${{ inputs.bom_commit || github.sha }}
+        run: manifests/release/create-umbrella-release.sh --version "$VERSION" --channel "$CHANNEL" --check-publish "$BOM_COMMIT"
 
       # publish in dependency order (server → SDK → dependents → CLI)
       - name: Publish PyPI packages
@@ -161,6 +198,10 @@ jobs:
           pack_one sandbox           sdks/sandbox/javascript
           pack_one code-interpreter  sdks/code-interpreter/javascript
 
+      - *retry_crane
+      - *verify_images
+      - *check_publish
+
       - name: Publish npm packages
         if: ${{ inputs.publish }}
         env:
@@ -170,6 +211,7 @@ jobs:
           set -euo pipefail
           DIST_TAG="latest"
           [ "${{ inputs.channel }}" = "rc" ] && DIST_TAG="rc"
+          if [[ -n "$EMERGENCY_BACKPORT_CVE" ]]; then DIST_TAG="backport-${VERSION%.*}"; fi
           publish_one() {
             local tarball="$1" package="$2"
             if npm view "${package}@${VERSION}" version >/dev/null 2>&1; then
@@ -236,6 +278,10 @@ jobs:
             --no-restore \
             -p:ContinuousIntegrationBuild=true \
             --output ./artifacts/code-interpreter
+
+      - *retry_crane
+      - *verify_images
+      - *check_publish
 
       - name: Publish NuGet packages
         if: ${{ inputs.publish }}
@@ -308,6 +354,10 @@ jobs:
         run: |
           ./gradlew build
           echo "project.version=$(sed -n 's/^project\.version=//p' gradle.properties)" >> "$GITHUB_STEP_SUMMARY"
+
+      - *retry_crane
+      - *verify_images
+      - *check_publish
 
       - name: Publish to Maven Central
         if: ${{ inputs.publish }}

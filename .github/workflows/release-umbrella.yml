@@ -10,13 +10,20 @@ name: Umbrella Release
 # skipped with a ::warning:: annotation.
 
 permissions:
+  actions: read
   contents: write
   packages: write
 
+env:
+  EMERGENCY_BACKPORT_CVE: ${{ inputs.emergency_backport_cve }}
+  RELEASE_VERSION: ${{ inputs.version }}
+  IMAGE_TAG: staging-${{ github.sha }}-${{ github.run_id }}
+  PUSH: ${{ inputs.dry_run == false }}
+
 concurrency:
-  # serialize same-version runs
-  group: release-umbrella-${{ inputs.version }}
-  cancel-in-progress: false
+  # Keep version eligibility valid through image/package publication and tag minting.
+  group: release-umbrella
+  queue: max
 
 on:
   workflow_dispatch:
@@ -25,6 +32,10 @@ on:
         description: 'Umbrella version, e.g. 1.1.0 or 1.1.0-rc.1'
         required: true
         type: string
+      emergency_backport_cve:
+        description: 'N-1 emergency only: CVE from the committed release notes'
+        type: string
+        required: false
       dry_run:
         description: 'Dry run (no publish-facing side effects)'
         required: true
@@ -85,8 +96,8 @@ jobs:
   build-images:
     name: Build ${{ matrix.component }} image
     needs: [resolve, preflight, scan]
-    # never run after a scan failure
-    if: ${{ !cancelled() && needs.scan.result == 'success' }}
+    env:
+      DIGEST_GROUP: ${{ matrix.component }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -121,14 +132,14 @@ jobs:
       - name: Login to DockerHub
         if: inputs.dry_run == false
         uses: docker/login-action@v3
-        with:
+        with: &dockerhub_credentials
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_PASSWORD }}
 
       - name: Login to ACR
         if: inputs.dry_run == false
         uses: docker/login-action@v3
-        with:
+        with: &acr_credentials
           registry: sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com
           username: ${{ secrets.ACR_USERNAME }}
           password: ${{ secrets.ACR_PASSWORD }}
@@ -136,7 +147,7 @@ jobs:
       - name: Login to GHCR
         if: inputs.dry_run == false
         uses: docker/login-action@v3
-        with:
+        with: &ghcr_credentials
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
@@ -145,51 +156,26 @@ jobs:
         if: inputs.dry_run == false
         uses: imjasonh/setup-crane@v0.3
 
-      # idempotent re-runs: skip the build when the component is already
-      # released to every target registry (dry runs always rehearse it)
-      - name: Check if release images already exist
-        id: already_released
+      - &restore_record
+        name: Restore staged build record
+        id: restore
         if: inputs.dry_run == false
         env:
-          VERSION: ${{ needs.resolve.outputs.version }}
-          COMPONENT: ${{ matrix.component }}
-        run: |
-          set -euo pipefail
-          registries=(
-            "docker.io/opensandbox"
-            "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/opensandbox"
-            "sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox"
-          )
-          missing=0
-          for reg in "${registries[@]}"; do
-            if crane manifest "${reg}/${COMPONENT}:release-${VERSION}" >/dev/null 2>&1; then
-              echo "found ${reg}/${COMPONENT}:release-${VERSION}"
-            else
-              missing=1
-            fi
-          done
-          if [[ "$missing" -eq 0 ]]; then
-            echo "::warning::${COMPONENT}:release-${VERSION} already exists in all target registries — skipping build"
-          fi
-          echo "released=$([[ "$missing" -eq 0 ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          GH_TOKEN: ${{ github.token }}
+        run: manifests/release/umbrella-images.sh restore
 
       - name: Free disk space
-        if: steps.already_released.outputs.released != 'true'
+        if: steps.restore.outputs.run == ''
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache
           sudo apt-get clean
           sudo rm -rf /var/lib/apt/lists/*
 
       - name: Build and push image
-        id: build
-        if: steps.already_released.outputs.released != 'true'
+        if: steps.restore.outputs.run == ''
         env:
           COMPONENT: ${{ matrix.component }}
           SETUPTOOLS_SCM_PRETEND_VERSION: ${{ needs.resolve.outputs.version }}
-          # release tags once the publish gate opens, run-scoped staging
-          # tags before that; dry runs push nothing (PUSH=false)
-          IMAGE_TAG: "${{ (inputs.dry_run == false && vars.UMBRELLA_PUBLISH_ENABLED == 'true') && format('release-{0}', needs.resolve.outputs.version) || format('staging-{0}-{1}', github.sha, github.run_id) }}"
-          PUSH: ${{ inputs.dry_run == false }}
         run: |
           GHCR_REPO="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/opensandbox"
           export GHCR_REPO
@@ -198,48 +184,26 @@ jobs:
           chmod +x build.sh
           ./build.sh
 
-          if [ "$PUSH" = "true" ]; then
-            DIGEST="$(docker buildx imagetools inspect "docker.io/opensandbox/${COMPONENT}:${IMAGE_TAG}" --format '{{.Manifest.Digest}}')"
-          else
-            # dry-run: local image ID (config digest) as the rehearsal digest
-            DIGEST="$(docker image inspect --format '{{.Id}}' "opensandbox/${COMPONENT}:${IMAGE_TAG}")"
-          fi
-          if [[ -z "$DIGEST" ]]; then
-            echo "Unable to resolve image digest" >&2
-            exit 1
-          fi
-          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
-          echo "image_tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+      - &record_build
+        name: Record image digests
+        if: steps.restore.outputs.run == ''
+        run: manifests/release/umbrella-images.sh record
 
-      - name: Record digest in manifest
-        if: steps.already_released.outputs.released != 'true'
-        run: |
-          printf '{"%s": "%s"}\n' \
-            "${{ matrix.component }}" \
-            "${{ steps.build.outputs.digest }}" > "digest-${{ matrix.component }}.json"
-
-      - name: Record existing release digest
-        if: steps.already_released.outputs.released == 'true'
-        env:
-          VERSION: ${{ needs.resolve.outputs.version }}
-          COMPONENT: ${{ matrix.component }}
-        run: |
-          set -euo pipefail
-          digest="$(crane digest "docker.io/opensandbox/${COMPONENT}:release-${VERSION}")"
-          printf '{"%s": "%s"}\n' "$COMPONENT" "$digest" > "digest-${COMPONENT}.json"
-
-      - name: Upload digest manifest
+      - &upload_digest
+        name: Upload digest manifest
+        if: steps.restore.outputs.run != github.run_id
         uses: actions/upload-artifact@v4
         with:
-          name: digest-${{ matrix.component }}
-          path: digest-${{ matrix.component }}.json
+          name: digest-${{ inputs.dry_run && 'local' || 'pushed' }}-${{ inputs.version }}-${{ env.DIGEST_GROUP }}
+          path: digest-${{ env.DIGEST_GROUP }}.json
+          overwrite: ${{ inputs.dry_run }}
           retention-days: 14
 
   build-fast-sandbox:
     name: Build fast-sandbox images
     needs: [resolve, preflight, scan]
-    # never run after a scan failure
-    if: ${{ !cancelled() && needs.scan.result == 'success' }}
+    env:
+      DIGEST_GROUP: fast-sandbox
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -251,65 +215,26 @@ jobs:
       - name: Login to ACR
         if: inputs.dry_run == false
         uses: docker/login-action@v3
-        with:
-          registry: sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com
-          username: ${{ secrets.ACR_USERNAME }}
-          password: ${{ secrets.ACR_PASSWORD }}
+        with: *acr_credentials
 
       - name: Login to GHCR
         if: inputs.dry_run == false
         uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+        with: *ghcr_credentials
 
       - name: Login to DockerHub
         if: inputs.dry_run == false
         uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_PASSWORD }}
+        with: *dockerhub_credentials
 
       - name: Install crane
         if: inputs.dry_run == false
         uses: imjasonh/setup-crane@v0.3
 
-      # idempotent re-runs, same rule as build-images
-      - name: Check if release images already exist
-        id: already_released
-        if: inputs.dry_run == false
-        env:
-          VERSION: ${{ needs.resolve.outputs.version }}
-        run: |
-          set -euo pipefail
-          images=(fsb-controller fsb-fastlet fsb-fastlet-proxy fsb-janitor fsb-firecracker-runtime fsb-sandboxtemplate-builder)
-          registries=(
-            "docker.io/opensandbox"
-            "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/opensandbox"
-            "sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox"
-          )
-          missing=0
-          for img in "${images[@]}"; do
-            for reg in "${registries[@]}"; do
-              if crane manifest "${reg}/${img}:release-${VERSION}" >/dev/null 2>&1; then
-                echo "found ${reg}/${img}:release-${VERSION}"
-              else
-                missing=1
-              fi
-            done
-          done
-          if [[ "$missing" -eq 0 ]]; then
-            echo "::warning::all fast-sandbox release-${VERSION} images already exist in all target registries — skipping build"
-          fi
-          echo "released=$([[ "$missing" -eq 0 ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - *restore_record
 
       - name: Build and push images
-        if: steps.already_released.outputs.released != 'true'
-        env:
-          # same publish gate as build-images; dry runs push nothing (PUSH=false)
-          IMAGE_TAG: "${{ (inputs.dry_run == false && vars.UMBRELLA_PUBLISH_ENABLED == 'true') && format('release-{0}', needs.resolve.outputs.version) || format('staging-{0}-{1}', github.sha, github.run_id) }}"
-          PUSH: ${{ inputs.dry_run == false }}
+        if: steps.restore.outputs.run == ''
         run: |
           GHCR_REPO="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/opensandbox"
           export GHCR_REPO
@@ -320,46 +245,8 @@ jobs:
             TAG="$IMAGE_TAG" ./manifests/release/build-fast-sandbox.sh
           fi
 
-      - name: Record digests in manifest
-        if: steps.already_released.outputs.released != 'true'
-        env:
-          IMAGE_TAG: "${{ (inputs.dry_run == false && vars.UMBRELLA_PUBLISH_ENABLED == 'true') && format('release-{0}', needs.resolve.outputs.version) || format('staging-{0}-{1}', github.sha, github.run_id) }}"
-          PUSH: ${{ inputs.dry_run == false }}
-        run: |
-          jq -n '{}' > digest-fast-sandbox.json
-          for img in fsb-controller fsb-fastlet fsb-fastlet-proxy fsb-janitor fsb-firecracker-runtime fsb-sandboxtemplate-builder; do
-            if [ "$PUSH" = "true" ]; then
-              d="$(docker buildx imagetools inspect "docker.io/opensandbox/${img}:${IMAGE_TAG}" --format '{{.Manifest.Digest}}')"
-            else
-              d="$(docker image inspect --format '{{.Id}}' "opensandbox/${img}:${IMAGE_TAG}")"
-            fi
-            if [[ -z "$d" ]]; then
-              echo "Unable to resolve image digest for ${img}" >&2
-              exit 1
-            fi
-            jq --arg k "${img}" --arg v "${d}" '. + {($k): $v}' digest-fast-sandbox.json > tmp.json && mv tmp.json digest-fast-sandbox.json
-          done
-          cat digest-fast-sandbox.json
-
-      - name: Record existing release digests
-        if: steps.already_released.outputs.released == 'true'
-        env:
-          VERSION: ${{ needs.resolve.outputs.version }}
-        run: |
-          set -euo pipefail
-          jq -n '{}' > digest-fast-sandbox.json
-          for img in fsb-controller fsb-fastlet fsb-fastlet-proxy fsb-janitor fsb-firecracker-runtime fsb-sandboxtemplate-builder; do
-            d="$(crane digest "docker.io/opensandbox/${img}:release-${VERSION}")"
-            jq --arg k "${img}" --arg v "${d}" '. + {($k): $v}' digest-fast-sandbox.json > tmp.json && mv tmp.json digest-fast-sandbox.json
-          done
-          cat digest-fast-sandbox.json
-
-      - name: Upload digest manifest
-        uses: actions/upload-artifact@v4
-        with:
-          name: digest-fast-sandbox
-          path: digest-fast-sandbox.json
-          retention-days: 14
+      - *record_build
+      - *upload_digest
 
   packages:
     name: SDK / CLI / server packages
@@ -375,6 +262,9 @@ jobs:
       attestations: write
     uses: ./.github/workflows/release-packages.yml
     with:
+      emergency_backport_cve: ${{ inputs.emergency_backport_cve }}
+      promotion_attempt: ${{ needs.bom.outputs.promotion_attempt }}
+      bom_commit: ${{ needs.bom.outputs.bom_commit }}
       version: ${{ needs.resolve.outputs.version }}
       channel: ${{ needs.resolve.outputs.channel }}
       # published for stable releases only — rc runs build-only
@@ -388,48 +278,63 @@ jobs:
     name: Assemble and commit BOM
     needs: [resolve, build-images, build-fast-sandbox]
     runs-on: ubuntu-latest
+    outputs:
+      promotion_attempt: ${{ steps.promote.outputs.attempt }}
+      bom_commit: ${{ steps.land.outputs.bom_commit || steps.bom.outputs.bom_commit }}
     permissions:
       contents: write
       pull-requests: write
+      packages: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
         with:
-          ref: ${{ needs.resolve.outputs.release_branch }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Download digest manifests
         uses: actions/download-artifact@v4
         with:
           path: digests
-          pattern: digest-*
+          pattern: digest-${{ inputs.dry_run && 'local' || 'pushed' }}-${{ inputs.version }}-*
 
       - name: Merge digest manifests
         run: |
-          jq -s 'add' digests/digest-*/digest-*.json > /tmp/digests.json
-          cat /tmp/digests.json
+          jq -se --arg sha "$GITHUB_SHA" '
+            if all(.[]; .gitCommit == $sha) then map(.digests) | add
+            else error("Image build commits do not match " + $sha) end
+          ' digests/digest-*/digest-*.json > /tmp/digests.json
+          build_date="$(jq -ser 'map(.buildDate) | max | select(test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$"))' digests/digest-*/digest-*.json)"
+          echo "RELEASE_BUILD_DATE=$build_date" >> "$GITHUB_ENV"
 
       - name: Commit BOM and release notes
         id: bom
         env:
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.resolve.outputs.version }}
           CHANNEL: ${{ needs.resolve.outputs.channel }}
           RELEASE_BRANCH: ${{ needs.resolve.outputs.release_branch }}
         run: |
           git config user.name "opensandbox-release-bot"
           git config user.email "opensandbox-release-bot@users.noreply.github.com"
-          base_head="$(git rev-parse HEAD)"
-          ./manifests/release/create-umbrella-release.sh \
-            --version "$VERSION" \
-            --channel "$CHANNEL" \
-            --release-branch "$RELEASE_BRANCH" \
-            --digests-manifest /tmp/digests.json \
-            --no-tags \
-            --skip-remote-check
-          if [[ "$(git rev-parse HEAD)" == "$base_head" ]]; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
+          bom="docs/releases/${VERSION}.yaml"
+          base="refs/remotes/origin/${RELEASE_BRANCH}"
+          previous="$(gh pr list --head "release/${VERSION}" --base "$RELEASE_BRANCH" --state merged \
+            --json mergeCommit,isCrossRepository --jq 'map(select(.isCrossRepository == false))[0].mergeCommit.oid // empty')"
+          git switch -C "$RELEASE_BRANCH" "$GITHUB_SHA"
+          args=(--version "$VERSION" --channel "$CHANNEL" --release-branch "$RELEASE_BRANCH"
+                --digests-manifest /tmp/digests.json --skip-remote-check)
+          if [[ -n "$previous" ]] && git merge-base --is-ancestor "$previous" "$base" &&
+             manifests/release/create-umbrella-release.sh "${args[@]}" --verify-bom "$previous"; then
+            echo "bom_commit=$previous" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git diff --exit-code --ignore-submodules=none "$GITHUB_SHA" "$base" -- . ":(exclude)$bom"
+          manifests/release/create-umbrella-release.sh "${args[@]}" --no-tags
+          # Base the PR on any previous rehearsal; keep the generated tree intact.
+          if [[ "$(git rev-parse "$base")" != "$GITHUB_SHA" ]]; then
+            git reset --soft "$base"
+            git commit -m "release(opensandbox): pin BOM for ${VERSION}"
           fi
 
       # BOM lands through a PR: merges immediately when mergeable, or waits
@@ -437,7 +342,8 @@ jobs:
       # mandates review. Requires the repo setting "Allow GitHub Actions to
       # create and approve pull requests".
       - name: Open BOM PR and merge
-        if: steps.bom.outputs.changed == 'true'
+        id: land
+        if: steps.bom.outputs.bom_commit == ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.resolve.outputs.version }}
@@ -467,18 +373,16 @@ jobs:
           echo "Waiting for BOM PR #${pr_num} to become mergeable (up to 90m if review is required)..."
           deadline=$((SECONDS + 90 * 60))
           while :; do
-            read -r pr_state merge_state <<<"$(gh pr view "$HEAD_BRANCH" \
-              --json state,mergeStateStatus --jq '.state + " " + .mergeStateStatus')"
+            read -r pr_state merge_state landed pr_head <<<"$(gh pr view "$pr_num" \
+              --json state,mergeStateStatus,mergeCommit,headRefOid \
+              --jq '[.state, .mergeStateStatus, (.mergeCommit.oid // "-"), .headRefOid] | @tsv')"
             case "$pr_state" in
-              MERGED) echo "BOM PR #${pr_num} merged."; exit 0 ;;
+              MERGED) break ;;
               CLOSED) echo "BOM PR #${pr_num} was closed without merging." >&2; exit 1 ;;
             esac
             case "$merge_state" in
               CLEAN|BEHIND|HAS_HOOKS)
-                if gh pr merge "$pr_num" --rebase --match-head-commit "$head_sha"; then
-                  echo "BOM PR #${pr_num} merged."
-                  exit 0
-                fi
+                gh pr merge "$pr_num" --rebase --match-head-commit "$head_sha" || true
                 ;;
             esac
             if (( SECONDS >= deadline )); then
@@ -487,6 +391,51 @@ jobs:
             fi
             sleep 30
           done
+          if [[ "$pr_head" != "$head_sha" || ! "$landed" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Unexpected merged head or missing merge commit for BOM PR #${pr_num} at ${head_sha}" >&2
+            exit 1
+          fi
+          git fetch --no-tags origin "$landed"
+          if [[ "$(git rev-parse "$head_sha^{tree}")" != "$(git rev-parse "$landed^{tree}")" ]]; then
+            echo "Merged tree differs from the expected BOM release tree" >&2
+            git diff --name-status "$head_sha" "$landed"
+            exit 1
+          fi
+          echo "bom_commit=$landed" >> "$GITHUB_OUTPUT"
+
+      - name: Check release tag targets before publication
+        env:
+          BOM_COMMIT: ${{ steps.land.outputs.bom_commit || steps.bom.outputs.bom_commit }}
+          VERSION: ${{ inputs.version }}
+          CHANNEL: ${{ needs.resolve.outputs.channel }}
+        run: |
+          manifests/release/create-umbrella-release.sh --version "$VERSION" --channel "$CHANNEL" --check-publish "$BOM_COMMIT"
+
+      - name: Login to DockerHub
+        if: inputs.dry_run == false && vars.UMBRELLA_PUBLISH_ENABLED == 'true'
+        uses: docker/login-action@v3
+        with: *dockerhub_credentials
+
+      - name: Login to ACR
+        if: inputs.dry_run == false && vars.UMBRELLA_PUBLISH_ENABLED == 'true'
+        uses: docker/login-action@v3
+        with: *acr_credentials
+
+      - name: Login to GHCR
+        if: inputs.dry_run == false && vars.UMBRELLA_PUBLISH_ENABLED == 'true'
+        uses: docker/login-action@v3
+        with: *ghcr_credentials
+
+      - name: Install crane
+        if: inputs.dry_run == false && vars.UMBRELLA_PUBLISH_ENABLED == 'true'
+        uses: imjasonh/setup-crane@v0.3
+
+      - name: Promote verified image digests
+        id: promote
+        if: inputs.dry_run == false && vars.UMBRELLA_PUBLISH_ENABLED == 'true'
+        run: |
+          manifests/release/umbrella-images.sh promote /tmp/digests.json
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   release:
     name: Mint tags and publish GitHub Release
@@ -499,38 +448,52 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
         with:
-          ref: ${{ needs.resolve.outputs.release_branch }}
+          ref: ${{ needs.bom.outputs.bom_commit }}
           fetch-depth: 0
+
+      - name: Install crane for a publication retry
+        if: needs.bom.outputs.promotion_attempt != github.run_attempt
+        uses: imjasonh/setup-crane@v0.3
+
+      - name: Verify image release tags before retrying
+        if: needs.bom.outputs.promotion_attempt != github.run_attempt
+        env:
+          BOM_COMMIT: ${{ needs.bom.outputs.bom_commit }}
+        run: manifests/release/umbrella-images.sh verify "$BOM_COMMIT"
 
       - name: Mint umbrella and Go companion tags
         env:
+          BOM_COMMIT: ${{ needs.bom.outputs.bom_commit }}
           VERSION: ${{ needs.resolve.outputs.version }}
           CHANNEL: ${{ needs.resolve.outputs.channel }}
         run: |
           set -euo pipefail
           git config user.name "opensandbox-release-bot"
           git config user.email "opensandbox-release-bot@users.noreply.github.com"
-          # idempotent re-runs: reuse tags that already exist on origin
-          new_tags=()
-          if git ls-remote --exit-code origin "refs/tags/release-${VERSION}" >/dev/null 2>&1; then
-            echo "::warning::tag release-${VERSION} already exists on origin — skipping"
-          else
-            git tag -a "release-${VERSION}" -m "release: OpenSandbox ${VERSION}" -m "Umbrella release built from ${GITHUB_SHA}." || true
-            new_tags+=("release-${VERSION}")
-          fi
-          # rc releases ship no SDK artifacts, so no companion tag either
-          if [ "$CHANNEL" = "stable" ]; then
-            go_tag="sdks/sandbox/go/v${VERSION}"
-            if git ls-remote --exit-code origin "refs/tags/${go_tag}" >/dev/null 2>&1; then
-              echo "::warning::tag ${go_tag} already exists on origin — skipping"
+          [[ "$(git rev-parse HEAD)" == "$BOM_COMMIT" ]]
+          manifests/release/create-umbrella-release.sh --version "$VERSION" --channel "$CHANNEL" --check-publish "$BOM_COMMIT"
+          tag_refs=()
+          mint_tag() {
+            local tag="$1" existing
+            if git show-ref --verify --quiet "refs/tags/$tag"; then
+              existing="$(git rev-parse "refs/tags/${tag}^{commit}")"
+              if [[ "$existing" != "$BOM_COMMIT" ]]; then
+                echo "Tag ${tag} points to ${existing}, expected BOM commit ${BOM_COMMIT}" >&2
+                exit 1
+              fi
             else
-              git tag -a "$go_tag" -m "release: OpenSandbox Go SDK ${VERSION}" -m "Companion tag for the umbrella release-${VERSION} (same commit)." || true
-              new_tags+=("$go_tag")
+              shift
+              git tag -a "$tag" "$BOM_COMMIT" "$@"
             fi
+            tag_refs+=("refs/tags/$tag")
+          }
+          message=(-m "release: OpenSandbox ${VERSION}" -m "Umbrella release built from ${GITHUB_SHA}.")
+          if [[ -n "$EMERGENCY_BACKPORT_CVE" ]]; then message+=(-m "Emergency-Backport: $EMERGENCY_BACKPORT_CVE"); fi
+          mint_tag "release-${VERSION}" "${message[@]}"
+          if [[ "$CHANNEL" == stable ]]; then
+            mint_tag "sdks/sandbox/go/v${VERSION}" -m "release: OpenSandbox Go SDK ${VERSION}" -m "Companion tag for the umbrella release-${VERSION} (same commit)."
           fi
-          if [ "${#new_tags[@]}" -gt 0 ]; then
-            git push origin "${new_tags[@]}"
-          fi
+          git push --atomic origin "${tag_refs[@]}"
 
       - name: Create GitHub Release
         env:
@@ -544,6 +507,7 @@ jobs:
           fi
           PRERELEASE=""
           [ "${{ needs.resolve.outputs.channel }}" = "rc" ] && PRERELEASE="--prerelease"
+          if [[ -n "$EMERGENCY_BACKPORT_CVE" ]]; then PRERELEASE="--latest=false"; fi
           gh release create "release-${VERSION}" \
             --verify-tag $PRERELEASE \
             --title "OpenSandbox ${VERSION}" \
