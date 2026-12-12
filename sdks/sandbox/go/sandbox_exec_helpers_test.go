@@ -17,6 +17,7 @@ package opensandbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -88,5 +89,23 @@ func TestSandboxWatchMetricsWithoutExecd(t *testing.T) {
 	})
 	if err == nil || called {
 		t.Fatalf("WatchMetrics without execd: err = %v, callback called = %v", err, called)
+	}
+}
+
+func TestSandboxWatchMetricsPropagatesHandlerError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {}\n\ndata: {}\n\n")
+	}))
+	defer srv.Close()
+	s := &Sandbox{execd: NewExecdClient(srv.URL, "")}
+	want := errors.New("stop watching")
+	calls := 0
+	err := s.WatchMetrics(context.Background(), func(StreamEvent) error {
+		calls++
+		return want
+	})
+	if !errors.Is(err, want) || calls != 1 {
+		t.Fatalf("WatchMetrics returned %v after %d callbacks; want %v after one callback", err, calls, want)
 	}
 }
