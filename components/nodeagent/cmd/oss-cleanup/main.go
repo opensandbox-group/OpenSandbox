@@ -27,15 +27,16 @@ import (
 	"os"
 	"path"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/alibaba/opensandbox/nodeagent/pkg/api"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/identity"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/marker"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/objectlayout"
+	"github.com/alibaba/opensandbox/nodeagent/pkg/state"
 	aliyunoss "github.com/aliyun/aliyun-oss-go-sdk/oss"
 	bolt "go.etcd.io/bbolt"
 )
@@ -245,9 +246,21 @@ func buildManifest(bucket *aliyunoss.Bucket, endpoint, bucketName, targetID, fam
 	if err != nil {
 		return manifest{}, err
 	}
-	for key := range knownData {
-		if !slices.Contains(dataKeys, key) {
-			return manifest{}, fmt.Errorf("finalized object %s is missing from object family listing", key)
+	unmarkedDataKeys, err := reconcileListedDataKeys(latest.Objects, knownData, dataKeys)
+	if err != nil {
+		return manifest{}, err
+	}
+	return manifest{Endpoint: endpoint, Bucket: bucketName, TargetID: targetID, FamilyPrefix: familyPrefix, Container: container, MarkerKeys: markerKeys, DataKeys: dataKeys, UnmarkedDataKeys: unmarkedDataKeys, MarkerDigest: hex.EncodeToString(h.Sum(nil)), Phase: "planned"}, nil
+}
+
+func reconcileListedDataKeys(latestObjects []state.ClosedObject, knownData map[string]struct{}, dataKeys []string) ([]string, error) {
+	dataKeySet := make(map[string]struct{}, len(dataKeys))
+	for _, key := range dataKeys {
+		dataKeySet[key] = struct{}{}
+	}
+	for _, object := range latestObjects {
+		if _, found := dataKeySet[object.Key]; !found {
+			return nil, fmt.Errorf("finalized object %s is missing from object family listing", object.Key)
 		}
 	}
 	sort.Strings(dataKeys)
@@ -257,7 +270,7 @@ func buildManifest(bucket *aliyunoss.Bucket, endpoint, bucketName, targetID, fam
 			unmarkedDataKeys = append(unmarkedDataKeys, key)
 		}
 	}
-	return manifest{Endpoint: endpoint, Bucket: bucketName, TargetID: targetID, FamilyPrefix: familyPrefix, Container: container, MarkerKeys: markerKeys, DataKeys: dataKeys, UnmarkedDataKeys: unmarkedDataKeys, MarkerDigest: hex.EncodeToString(h.Sum(nil)), Phase: "planned"}, nil
+	return unmarkedDataKeys, nil
 }
 
 func validateMarkerIdentity(value marker.Marker, key, targetID, familyPrefix, container string, expectedRevision uint64) error {
@@ -266,6 +279,24 @@ func validateMarkerIdentity(value marker.Marker, key, targetID, familyPrefix, co
 		return errors.New("marker key is outside the requested object family")
 	}
 	segments := strings.Split(familyPrefix, "/")
+	if strings.HasPrefix(value.StreamRef, api.SourceNameVMConsole+"/") {
+		if len(segments) < 6 || segments[len(segments)-5] != "_streams" || segments[len(segments)-4] != string(api.RecordKindVMConsole) || container != "console" {
+			return errors.New("VM console marker is outside the requested object family")
+		}
+		cluster := segments[len(segments)-6]
+		namespace := segments[len(segments)-3]
+		sandboxID := segments[len(segments)-2]
+		sandboxUID := segments[len(segments)-1]
+		expectedStreamRef := api.SourceNameVMConsole + "/" + sandboxUID
+		resource := value.Resource
+		if value.TargetID != targetID || value.Revision != expectedRevision ||
+			resource.ClusterName != cluster || resource.Namespace != namespace || resource.SandboxID != sandboxID ||
+			value.StreamRef != expectedStreamRef ||
+			value.FinalizeID != identity.FinalizeID(expectedStreamRef, expectedRevision, targetID) {
+			return errors.New("marker identity does not match cleanup target")
+		}
+		return nil
+	}
 	if len(segments) < 4 {
 		return errors.New("object family prefix does not contain cluster, namespace, sandbox, and pod UID")
 	}

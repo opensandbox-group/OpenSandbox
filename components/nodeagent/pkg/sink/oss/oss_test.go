@@ -119,22 +119,22 @@ func (s *failFinalCheckpointStore) PutSinkStream(sinkName string, stream state.S
 	return s.DB.PutSinkStream(sinkName, stream)
 }
 
-func (b *blockingAppendBackend) Append(ctx context.Context, key string, data []byte, position int64, contentType string, metadata map[string]string) (int64, error) {
+func (b *blockingAppendBackend) Append(ctx context.Context, key string, data []byte, position int64, contentType string, metadata map[string]string, initCRC uint64) (int64, string, error) {
 	if key == b.blockKey {
 		b.once.Do(func() { close(b.entered) })
 		select {
 		case <-b.release:
 		case <-ctx.Done():
-			return 0, ctx.Err()
+			return 0, "", ctx.Err()
 		}
 	}
-	return b.fakeBackend.Append(ctx, key, data, position, contentType, metadata)
+	return b.fakeBackend.Append(ctx, key, data, position, contentType, metadata, initCRC)
 }
 
-func (b *cancelAfterAppendBackend) Append(ctx context.Context, key string, data []byte, position int64, contentType string, metadata map[string]string) (int64, error) {
-	next, err := b.fakeBackend.Append(ctx, key, data, position, contentType, metadata)
+func (b *cancelAfterAppendBackend) Append(ctx context.Context, key string, data []byte, position int64, contentType string, metadata map[string]string, initCRC uint64) (int64, string, error) {
+	next, crc, err := b.fakeBackend.Append(ctx, key, data, position, contentType, metadata, initCRC)
 	if err != nil {
-		return next, err
+		return next, crc, err
 	}
 	canceled := false
 	b.once.Do(func() {
@@ -142,9 +142,9 @@ func (b *cancelAfterAppendBackend) Append(ctx context.Context, key string, data 
 		b.cancel()
 	})
 	if canceled {
-		return position, ctx.Err()
+		return position, "", ctx.Err()
 	}
-	return next, nil
+	return next, crc, nil
 }
 
 func newFakeBackend() *fakeBackend {
@@ -159,33 +159,33 @@ func (b *fakeBackend) Preflight(ctx context.Context, _ string) error {
 	return ctx.Err()
 }
 
-func (b *fakeBackend) Append(ctx context.Context, key string, data []byte, position int64, contentType string, metadata map[string]string) (int64, error) {
+func (b *fakeBackend) Append(ctx context.Context, key string, data []byte, position int64, contentType string, metadata map[string]string, _ uint64) (int64, string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.contexts["append"] = ctx
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	object, found := b.objects[key]
 	if found && object.objectType != appendableObjectType {
-		return position, aliyunoss.ServiceError{StatusCode: http.StatusConflict, Code: "ObjectNotAppendable"}
+		return position, "", aliyunoss.ServiceError{StatusCode: http.StatusConflict, Code: "ObjectNotAppendable"}
 	}
 	if found && object.sealedTime != "" {
-		return position, aliyunoss.ServiceError{StatusCode: http.StatusConflict, Code: "AppendSealedObjectNotAllowed"}
+		return position, "", aliyunoss.ServiceError{StatusCode: http.StatusConflict, Code: "AppendSealedObjectNotAllowed"}
 	}
 	if int64(len(object.data)) != position {
-		return position, aliyunoss.ServiceError{StatusCode: http.StatusConflict, Code: "PositionNotEqualToLength"}
+		return position, "", aliyunoss.ServiceError{StatusCode: http.StatusConflict, Code: "PositionNotEqualToLength"}
 	}
 	if b.appendError != nil {
-		return position, b.appendError
+		return position, "", b.appendError
 	}
 	result := b.appendResult
 	b.appendResult = ""
 	if result == "before" {
-		return 0, errors.New("connection reset before append")
+		return 0, "", errors.New("connection reset before append")
 	}
 	if result == "unexpected-before" {
-		return position + 1, nil
+		return position + 1, "", nil
 	}
 	if position == 0 {
 		object.metadata = cloneMap(metadata)
@@ -197,23 +197,28 @@ func (b *fakeBackend) Append(ctx context.Context, key string, data []byte, posit
 		object.data = append(object.data, data...)
 		object.nextAppendPosition = nil
 		b.objects[key] = object
-		return 0, errors.New("connection reset after foreign append")
+		return 0, "", errors.New("connection reset after foreign append")
 	}
-	object.data = append(object.data, data...)
+	payload := append([]byte(nil), data...)
+	if result == "corrupt-direct" || result == "corrupt-after" {
+		payload[len(payload)-1] ^= 0xff
+	}
+	object.data = append(object.data, payload...)
 	object.nextAppendPosition = nil
 	b.objects[key] = object
-	if result == "after" {
-		return 0, errors.New("connection reset after append")
+	crc := strconv.FormatUint(crc64.Checksum(object.data, ecmaTable), 10)
+	if result == "after" || result == "corrupt-after" {
+		return 0, "", errors.New("connection reset after append")
 	}
 	if result == "unexpected-after" {
-		return int64(len(object.data) + 1), nil
+		return int64(len(object.data) + 1), crc, nil
 	}
 	if result == "unexpected-conflict" {
 		object.data = append(object.data, 'x')
 		b.objects[key] = object
-		return int64(len(object.data) + 1), nil
+		return int64(len(object.data) + 1), strconv.FormatUint(crc64.Checksum(object.data, ecmaTable), 10), nil
 	}
-	return int64(len(object.data)), nil
+	return int64(len(object.data)), crc, nil
 }
 
 func (b *fakeBackend) Head(ctx context.Context, key string) (objectMetadata, error) {
@@ -1246,6 +1251,178 @@ func TestValidateFormatMetadataKey(t *testing.T) {
 		if err := validateFormatMetadata(map[string]string{key: "value"}); err == nil {
 			t.Fatalf("invalid key %q was accepted", key)
 		}
+	}
+}
+
+func TestOSSVMConsoleValidationAndMetadata(t *testing.T) {
+	db, err := state.Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	cfg := testOSSConfig(db)
+	backend := newFakeBackend()
+	sink := newWithBackend(cfg, db, backend)
+
+	vmRef := api.StreamRef{ID: "vm-console/vm-uid-1", Kind: api.RecordKindVMConsole}
+	vmMeta := api.StreamMetadata{"sandbox-uid": "vm-uid-1"}
+	vmResource := api.Resource{SandboxID: "sb-vm", ClusterName: cfg.ClusterID, Namespace: "ns", NodeName: "node-1"}
+
+	// Spoofing a reserved Pod key via StreamMetadata must fail permanently.
+	spoofBatch := api.Batch{
+		StreamRef: vmRef,
+		Metadata:  api.StreamMetadata{"sandbox-uid": "vm-uid-1", "k8s-pod-name": "spoof"},
+		Items:     []api.BatchItem{{RecordID: "1", Record: api.Record{Kind: api.RecordKindVMConsole, Body: []byte("boot\n"), Resource: vmResource}}},
+	}
+	if err := sink.Consume(context.Background(), spoofBatch); err == nil || api.IsRetryableError(err) || !strings.Contains(err.Error(), "overrides reserved key") {
+		t.Fatalf("spoof metadata err=%v retryable=%v", err, api.IsRetryableError(err))
+	}
+
+	// Non-visible-ASCII in optional Pod field on VM stream must still be rejected.
+	badPodASCII := vmResource
+	badPodASCII.PodName = "pod\nname"
+	badASCIIBatch := api.Batch{
+		StreamRef: vmRef,
+		Metadata:  vmMeta,
+		Items:     []api.BatchItem{{RecordID: "1", Record: api.Record{Kind: api.RecordKindVMConsole, Body: []byte("boot\n"), Resource: badPodASCII}}},
+	}
+	if err := sink.Consume(context.Background(), badASCIIBatch); err == nil || api.IsRetryableError(err) || !strings.Contains(err.Error(), "non-visible-ASCII") {
+		t.Fatalf("bad optional PodName ASCII err=%v retryable=%v", err, api.IsRetryableError(err))
+	}
+
+	// K8s container-logs stream must still require PodName, PodUID, and Container.
+	for _, field := range []string{"PodName", "PodUID", "Container"} {
+		podBatch, podRes := testOSSBatch()
+		switch field {
+		case "PodName":
+			podRes.PodName = ""
+		case "PodUID":
+			podRes.PodUID = ""
+		case "Container":
+			podRes.Container = ""
+		}
+		podBatch.Items[0].Record.Resource = podRes
+		if err := sink.Consume(context.Background(), podBatch); err == nil || api.IsRetryableError(err) {
+			t.Fatalf("empty %s on container-logs unexpectedly succeeded: %v", field, err)
+		}
+	}
+
+	// Valid VM console Consume and Finalize succeed and omit empty K8s Pod headers.
+	validBatch := api.Batch{
+		StreamRef: vmRef,
+		Metadata:  vmMeta,
+		Items:     []api.BatchItem{{RecordID: "1", Record: api.Record{Kind: api.RecordKindVMConsole, Body: []byte("console line\n"), Resource: vmResource}}},
+	}
+	if err := sink.Consume(context.Background(), validBatch); err != nil {
+		t.Fatalf("valid VM console Consume: %v", err)
+	}
+	vmFormat, err := streamformat.Lookup(api.RecordKindVMConsole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vmDataKey, err := dataKey(vmFormat, cfg.Prefix, vmRef, vmResource, vmMeta, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Inject unexpected k8s-pod-name on stored object and ensure Finalize rejects identity drift.
+	backend.objects[vmDataKey].metadata["k8s-pod-name"] = "unexpected-pod"
+	req := api.FinalizeRequest{
+		FinalizeID:        "vm-final",
+		TargetID:          cfg.TargetID,
+		StreamRef:         vmRef,
+		Revision:          1,
+		CoverageStartedAt: time.Date(2026, 7, 23, 9, 58, 0, 0, time.UTC),
+		Resource:          vmResource,
+		Metadata:          vmMeta,
+		FinalizedAt:       time.Date(2026, 7, 23, 10, 5, 0, 0, time.UTC),
+	}
+	if err := sink.Finalize(context.Background(), req); err == nil || api.IsRetryableError(err) || !strings.Contains(err.Error(), "k8s-pod-name") {
+		t.Fatalf("unexpected k8s-pod-name header accepted: err=%v", err)
+	}
+	delete(backend.objects[vmDataKey].metadata, "k8s-pod-name")
+	if err := sink.Finalize(context.Background(), req); err != nil {
+		t.Fatalf("valid VM console Finalize: %v", err)
+	}
+}
+
+func TestOSSCheckpointCRC64ValidationAndFakeBackendCorruption(t *testing.T) {
+	t.Run("rejects-file-sink-crc-state", func(t *testing.T) {
+		db, err := state.Open(t.TempDir(), "target", 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = db.Close() }()
+		batch, resource := testOSSBatch()
+		key := objectKey("logs", resource, 0)
+		if err := db.PutSinkStream(name, state.SinkStream{
+			StreamRef:  batch.StreamRef.ID,
+			ObjectKey:  key,
+			Position:   5,
+			CRC64State: []byte("crc\x020123456789abcdef"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sink := newWithBackend(testOSSConfig(db), db, newFakeBackend())
+		err = sink.Consume(context.Background(), batch)
+		if err == nil || api.IsRetryableError(err) || !strings.Contains(err.Error(), "file-sink-only state") {
+			t.Fatalf("err=%v retryable=%v", err, api.IsRetryableError(err))
+		}
+	})
+
+	t.Run("rejects-corrupt-crc-state", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			stream func(string, string) state.SinkStream
+		}{
+			{
+				name: "crc-at-position-zero",
+				stream: func(ref, key string) state.SinkStream {
+					return state.SinkStream{StreamRef: ref, ObjectKey: key, Position: 0, CRC64State: marshalCommittedCRC64(1)}
+				},
+			},
+			{
+				name: "wrong-magic",
+				stream: func(ref, key string) state.SinkStream {
+					return state.SinkStream{StreamRef: ref, ObjectKey: key, Position: 4, CRC64State: []byte("badmagic12345678")}
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				db, err := state.Open(t.TempDir(), "target", 1<<20)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = db.Close() }()
+				batch, resource := testOSSBatch()
+				key := objectKey("logs", resource, 0)
+				if err := db.PutSinkStream(name, tc.stream(batch.StreamRef.ID, key)); err != nil {
+					t.Fatal(err)
+				}
+				sink := newWithBackend(testOSSConfig(db), db, newFakeBackend())
+				err = sink.Consume(context.Background(), batch)
+				if err == nil || api.IsRetryableError(err) || !strings.Contains(err.Error(), "CRC64") {
+					t.Fatalf("err=%v retryable=%v", err, api.IsRetryableError(err))
+				}
+			})
+		}
+	})
+
+	for _, mode := range []string{"corrupt-direct", "corrupt-after"} {
+		t.Run(mode, func(t *testing.T) {
+			db, err := state.Open(t.TempDir(), "target", 1<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			backend := newFakeBackend()
+			backend.appendResult = mode
+			sink := newWithBackend(testOSSConfig(db), db, backend)
+			batch, _ := testOSSBatch()
+			err = sink.Consume(context.Background(), batch)
+			if err == nil || api.IsRetryableError(err) || !strings.Contains(err.Error(), "CRC64") {
+				t.Fatalf("mode=%s err=%v retryable=%v", mode, err, api.IsRetryableError(err))
+			}
+		})
 	}
 }
 
