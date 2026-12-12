@@ -3792,6 +3792,63 @@ spec:
         }
         assert provider.get_allocation(workload).pool_ref == "pool-a"
         assert provider.get_allocated_pod_names(workload) == ["pod-1"]
+        assert provider.list_workload_pods(workload, "test-ns") == []
+        mock_k8s_client.list_pods.assert_not_called()
+
+    def test_list_workload_pods_filters_by_controller_uid_and_prefers_active_pod(
+        self, mock_k8s_client
+    ):
+        from types import SimpleNamespace
+        from opensandbox_server.services.constants import BATCHSANDBOX_NAME_LABEL
+
+        provider = BatchSandboxProvider(mock_k8s_client)
+        workload = {
+            "metadata": {"name": "sbx-1", "uid": "uid-current"},
+            "spec": {
+                "poolRef": "",
+                "template": {"spec": {"containers": [{"name": "sandbox"}]}},
+            },
+        }
+        foreign_pod = SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="sbx-1-0-old-owner",
+                deletion_timestamp=None,
+                owner_references=[SimpleNamespace(controller=True, uid="uid-old")],
+            )
+        )
+        non_controller_pod = {
+            "metadata": {
+                "name": "sbx-1-non-controller",
+                "ownerReferences": [{"controller": False, "uid": "uid-current"}],
+            }
+        }
+        terminating_pod = SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="sbx-1-0-terminating",
+                deletion_timestamp="2026-01-01T00:05:00Z",
+                owner_references=[SimpleNamespace(controller=True, uid="uid-current")],
+            )
+        )
+        active_pod = {
+            "metadata": {
+                "name": "sbx-1-0",
+                "ownerReferences": [{"controller": True, "uid": "uid-current"}],
+            }
+        }
+        mock_k8s_client.list_pods.return_value = [
+            foreign_pod,
+            non_controller_pod,
+            terminating_pod,
+            active_pod,
+        ]
+
+        result = provider.list_workload_pods(workload, "test-ns")
+
+        assert result == [active_pod, terminating_pod]
+        mock_k8s_client.list_pods.assert_called_once_with(
+            namespace="test-ns",
+            label_selector=f"{BATCHSANDBOX_NAME_LABEL}=sbx-1",
+        )
 
     def test_validate_create_request_rejects_secure_access_with_pool_ref(
         self, mock_k8s_client

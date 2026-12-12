@@ -43,14 +43,18 @@ def _client(
     runtime_classes: dict[str, Any],
     *,
     workload_metadata: dict[str, Any] | None = None,
+    workload_spec: dict[str, Any] | None = None,
     pods: dict[str, Any] | None = None,
     conditions: list[dict[str, Any]] | None = None,
 ) -> MagicMock:
     client = MagicMock(spec=K8sClient)
-    client.get_custom_object.return_value = {
+    workload: dict[str, Any] = {
         "metadata": {"name": SANDBOX_ID, "namespace": NAMESPACE, **(workload_metadata or {})},
         "status": {"phase": "Succeed", "conditions": conditions or []},
     }
+    if workload_spec is not None:
+        workload["spec"] = workload_spec
+    client.get_custom_object.return_value = workload
     known_pods = (
         pods
         if pods is not None
@@ -110,6 +114,7 @@ def test_pause_refuses_gvisor_handler_of_allocated_pool_pod() -> None:
                 ),
             },
         },
+        workload_spec={"poolRef": "gvisor-pool"},
         pods={
             "pool-pod-1": {
                 "spec": {"runtimeClassName": "sandboxed"},
@@ -123,6 +128,39 @@ def test_pause_refuses_gvisor_handler_of_allocated_pool_pod() -> None:
         provider.pause_sandbox(SANDBOX_ID, NAMESPACE)
 
     client.patch_custom_object.assert_not_called()
+
+
+def test_pause_of_resumed_pooled_sandbox_ignores_recycled_pool_pod() -> None:
+    client = _client(
+        {},
+        {"sandboxed": {"handler": "runsc"}, "native": {"handler": "runc"}},
+        workload_metadata={
+            "annotations": {
+                "sandbox.opensandbox.io/alloc-status": (
+                    '{"pods":["pool-pod-1"],"poolRef":"gvisor-pool"}'
+                ),
+            },
+        },
+        workload_spec={
+            "template": {"spec": {"runtimeClassName": "native"}},
+        },
+        pods={
+            "pool-pod-1": {
+                "spec": {"runtimeClassName": "sandboxed"},
+                "status": {"phase": "Running"},
+            },
+            f"{SANDBOX_ID}-0": {
+                "spec": {"runtimeClassName": "native"},
+                "status": {"phase": "Running"},
+            },
+        },
+    )
+    provider = BatchSandboxProvider(client)
+
+    provider.pause_sandbox(SANDBOX_ID, NAMESPACE)
+
+    client.patch_custom_object.assert_called_once()
+    assert client.patch_custom_object.call_args.kwargs["body"] == {"spec": {"pause": True}}
 
 
 def test_pause_without_runtime_class_patches_pause() -> None:

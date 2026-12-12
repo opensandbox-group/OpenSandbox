@@ -205,6 +205,10 @@ class WorkloadProvider(ABC):
         """Return pod names allocated to a pooled workload when pods lack the sandbox ID label."""
         return []
 
+    def list_workload_pods(self, workload: Any, namespace: str) -> List[Any]:
+        """Return dedicated pods owned by ``workload`` when pods lack the sandbox ID label."""
+        return []
+
     def create_pool_service(self, namespace: str) -> Optional["PoolService"]:
         """Return a PoolService for ``/pools`` management routes, or None if unsupported."""
         return None
