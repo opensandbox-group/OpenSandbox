@@ -101,10 +101,15 @@ func (s *Sandbox) DeleteContext(ctx context.Context, contextID string) error {
 
 // CreateSession creates a new bash session.
 func (s *Sandbox) CreateSession(ctx context.Context) (*Session, error) {
+	return s.CreateSessionWithOpts(ctx, CreateSessionRequest{})
+}
+
+// CreateSessionWithOpts creates a bash session with the specified options.
+func (s *Sandbox) CreateSessionWithOpts(ctx context.Context, opts CreateSessionRequest) (*Session, error) {
 	if s.execd == nil {
 		return nil, fmt.Errorf("opensandbox: execd client not initialized")
 	}
-	return s.execd.CreateSession(ctx)
+	return s.execd.CreateSession(ctx, opts)
 }
 
 // RunInSession executes a command in an existing session with structured output.
@@ -146,4 +151,36 @@ func (s *Sandbox) GetMetricsWithThrottling(ctx context.Context) (*MetricsWithThr
 		return nil, fmt.Errorf("opensandbox: execd client not initialized")
 	}
 	return s.execd.GetMetricsWithThrottling(ctx)
+}
+
+// InterruptCommand interrupts a running command by ID.
+func (s *Sandbox) InterruptCommand(ctx context.Context, commandID string) error {
+	if s.execd == nil {
+		return fmt.Errorf("opensandbox: execd client not initialized")
+	}
+	return s.execd.InterruptCommand(ctx, commandID)
+}
+
+// GetCommandStatus returns a command's current status.
+func (s *Sandbox) GetCommandStatus(ctx context.Context, commandID string) (*CommandStatusResponse, error) {
+	if s.execd == nil {
+		return nil, fmt.Errorf("opensandbox: execd client not initialized")
+	}
+	return s.execd.GetCommandStatus(ctx, commandID)
+}
+
+// GetCommandLogs reads background command output from the optional byte cursor.
+func (s *Sandbox) GetCommandLogs(ctx context.Context, commandID string, cursor *int64) (*CommandLogsResponse, error) {
+	if s.execd == nil {
+		return nil, fmt.Errorf("opensandbox: execd client not initialized")
+	}
+	return s.execd.GetCommandLogs(ctx, commandID, cursor)
+}
+
+// WatchMetrics streams resource metrics until cancellation or an error.
+func (s *Sandbox) WatchMetrics(ctx context.Context, handler EventHandler) error {
+	if s.execd == nil {
+		return fmt.Errorf("opensandbox: execd client not initialized")
+	}
+	return s.execd.WatchMetrics(ctx, handler)
 }
