@@ -3443,39 +3443,35 @@ class TestRenewExpiration:
             for version in patch_versions
         ]
 
-    @pytest.mark.parametrize(
-        "minutes,workload",
-        [(2, {"metadata": {"name": "custom", "resourceVersion": "1"}}), (60, SimpleNamespace())],
-    )
-    def test_access_renewal_preserves_custom_provider_updates(self, k8s_service, minutes, workload):
+    def test_access_renewal_rejects_custom_provider_without_atomic_extension(self, k8s_service):
         from opensandbox_server.api.schema import RenewSandboxExpirationRequest
         from opensandbox_server.services.k8s.workload_provider import WorkloadProvider
 
         now = datetime.now(timezone.utc)
-        current = now + timedelta(minutes=minutes)
+        manual = now + timedelta(minutes=60)
         candidate = now + timedelta(minutes=5)
         update = MagicMock()
 
         class CustomProvider(WorkloadProvider):
             create_workload = delete_workload = list_workloads = MagicMock()
             get_status = get_endpoint_info = MagicMock()
-            get_workload = MagicMock(return_value=workload)
-            get_expiration = MagicMock(return_value=current)
+            get_workload = MagicMock(return_value=SimpleNamespace())
+            get_expiration = MagicMock(return_value=now + timedelta(minutes=2))
             update_expiration = update
 
-        provider = CustomProvider()
-        k8s_service.workload_provider = provider
-        response = k8s_service.renew_expiration(
-            "sandbox-1", RenewSandboxExpirationRequest(expires_at=candidate), extend_only=True
-        )
+        k8s_service.workload_provider = CustomProvider()
+        k8s_service.renew_expiration("sandbox-1", RenewSandboxExpirationRequest(expires_at=manual))
 
-        assert response.expires_at == max(current, candidate)
-        if current < candidate:
-            update.assert_called_once_with(
-                sandbox_id="sandbox-1", namespace=k8s_service.namespace, expires_at=candidate
+        # The cached snapshot still shows two minutes after the manual renewal.
+        with pytest.raises(HTTPException) as exc_info:
+            k8s_service.renew_expiration(
+                "sandbox-1", RenewSandboxExpirationRequest(expires_at=candidate), extend_only=True
             )
-        else:
-            update.assert_not_called()
+
+        assert exc_info.value.status_code == 501
+        update.assert_called_once_with(
+            sandbox_id="sandbox-1", namespace=k8s_service.namespace, expires_at=manual
+        )
 
     @pytest.mark.parametrize(
         "delta_seconds",

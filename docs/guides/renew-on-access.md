@@ -145,6 +145,8 @@ Each renewal sets the expiration to `max(now + extendSeconds, current expiresAt)
 
 The field is control-plane state: it never reaches the guest and may accompany `extensions.poolRef`.
 
+Custom Kubernetes providers must set `expiration_field` for a versioned CRD update or implement `extend_expiration` atomically. Otherwise, the server rejects automatic renewals and leaves manual renewals available.
+
 ## Deprecated extensions key
 
 Before this field existed, opt-in used the opaque creation key `extensions["access.renew.extend.seconds"]` (a decimal string with the same 300–86400 bounds).

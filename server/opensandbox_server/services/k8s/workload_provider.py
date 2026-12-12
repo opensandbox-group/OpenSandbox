@@ -158,6 +158,18 @@ class WorkloadProvider(ABC):
         self, sandbox_id: str, namespace: str, workload: Any, expires_at: datetime
     ) -> datetime:
         """Preserve later deadlines and guard CRD writes with the observed resource version."""
+        if self.expiration_field is None:
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail={
+                    "code": SandboxErrorCodes.API_NOT_SUPPORTED,
+                    "message": (
+                        f"Renew-on-access requires {type(self).__name__} to set "
+                        "expiration_field or implement extend_expiration atomically."
+                    ),
+                },
+            )
+
         retries = 2
         fresh = False
         while True:
@@ -166,14 +178,6 @@ class WorkloadProvider(ABC):
                 raise ApiException(status=409, reason=f"Sandbox {sandbox_id} has no expiration")
             if current.tzinfo is None:
                 current = current.replace(tzinfo=timezone.utc)
-
-            # Custom providers may have neither a CRD nor a dict-shaped workload.
-            if self.expiration_field is None:
-                if current < expires_at:
-                    self.update_expiration(
-                        sandbox_id=sandbox_id, namespace=namespace, expires_at=expires_at
-                    )
-                return max(current, expires_at)
 
             metadata = workload["metadata"]
             name = metadata["name"]
