@@ -15,10 +15,17 @@
 package main
 
 import (
+	"crypto/subtle"
+	"encoding/json"
+	"io"
+	"net/http"
 	"net/netip"
+	"time"
 
+	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
 	"github.com/alibaba/opensandbox/egress/pkg/dnsproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
+	"github.com/alibaba/opensandbox/egress/pkg/revision"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 )
 
@@ -53,7 +60,15 @@ func (s *fastSandboxPolicyServer) httpOriginsForDNS(subj subject.Subject, source
 		return origins.WithdrawalsOnly()
 	}
 	defer s.mu.RUnlock()
-	if d.originsForSubject(subj) != origins {
+	if s.currentHTTPOriginsLocked(subj, source, fence) != origins {
+		return nil
+	}
+	return origins
+}
+
+func (s *fastSandboxPolicyServer) currentHTTPOriginsLocked(subj subject.Subject, source netip.Addr, fence subject.Fencing) *dnsproxy.HTTPOrigins {
+	d := s.subjectDrain
+	if d == nil || !d.tlsAdmission {
 		return nil
 	}
 	if s.subjectRebindingLocked(subj) || s.vaultRecoveryActive() || s.policyRecovery.Load() != nil {
@@ -65,7 +80,7 @@ func (s *fastSandboxPolicyServer) httpOriginsForDNS(subj subject.Subject, source
 	if s.subjAtt[subj].IP.Unmap() != source.Unmap() || !s.subjectSnapshotAcknowledgedLocked(subj, fence) {
 		return nil
 	}
-	return origins
+	return d.originsForSubject(subj)
 }
 
 func (d *fastSandboxSubjectDrain) originsForSubject(subj subject.Subject) *dnsproxy.HTTPOrigins {
@@ -123,5 +138,85 @@ func (s *fastSandboxPolicyServer) replaceOverlayHTTPOrigins() {
 	d.httpOrigins.Range(func(key, _ any) bool {
 		d.replaceHTTPOriginsLocked(key.(subject.Subject))
 		return true
+	})
+}
+
+// Only the launched subject receiver may attest to socket-derived fields. The
+// accepted timestamp is fixed at connection creation; a check on a later request
+// never grants a new DNS association to an already-open connection.
+type httpOriginCheck struct {
+	Subject      subject.Subject   `json:"subjectKey"`
+	Revision     revision.Identity `json:"revision"`
+	Source       netip.Addr        `json:"source"`
+	Destination  netip.AddrPort    `json:"destination"`
+	AcceptedBoot int64             `json:"acceptedBootNanos"`
+	Host         string            `json:"host"`
+}
+
+func (s *fastSandboxPolicyServer) checkHTTPOrigin(pid int, authorization string, check httpOriginCheck) dnsproxy.HTTPOriginDecision {
+	if pid <= 0 || authorization == "" {
+		return dnsproxy.HTTPOriginDenied
+	}
+	if !s.policyCommitMu.TryRLock() {
+		return dnsproxy.HTTPOriginBusy
+	}
+	defer s.policyCommitMu.RUnlock()
+	live, ok := s.reg.Resolve(subject.SubjectKey{SourceIP: check.Source})
+	if !ok || live != check.Subject {
+		return dnsproxy.HTTPOriginDenied
+	}
+	effective := s.reg.EffectivePolicy(live)
+	if effective == nil || effective.Evaluate(check.Host) != policy.ActionAllow {
+		return dnsproxy.HTTPOriginDenied
+	}
+	fence, registered := s.reg.Fence(live)
+	if !registered {
+		return dnsproxy.HTTPOriginDenied
+	}
+	if !s.mu.TryRLock() {
+		return dnsproxy.HTTPOriginBusy
+	}
+	defer s.mu.RUnlock()
+	origins := s.currentHTTPOriginsLocked(live, check.Source, fence)
+	if origins == nil {
+		return dnsproxy.HTTPOriginDenied
+	}
+	d := s.subjectDrain
+	if d.current.proxyPID != pid || subtle.ConstantTimeCompare([]byte(authorization), []byte("Bearer "+d.current.handoff.SessionToken)) != 1 ||
+		d.acked[live].identity != check.Revision {
+		return dnsproxy.HTTPOriginDenied
+	}
+	return origins.CheckAt(check.Destination, check.Host, check.AcceptedBoot)
+}
+
+func (s *fastSandboxPolicyServer) httpOriginHandler() http.Handler {
+	slots := make(chan struct{}, 64)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		controller := http.NewResponseController(w)
+		_ = controller.SetReadDeadline(time.Now().Add(time.Second))
+		defer controller.SetReadDeadline(time.Time{})
+		body := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		body.DisallowUnknownFields()
+		var check httpOriginCheck
+		if body.Decode(&check) != nil || body.Decode(&struct{}{}) != io.EOF {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		switch s.checkHTTPOrigin(credentialvault.ActiveSocketPeerPID(r.Context()), r.Header.Get("Authorization"), check) {
+		case dnsproxy.HTTPOriginAllowed:
+			w.WriteHeader(http.StatusNoContent)
+		case dnsproxy.HTTPOriginBusy:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			w.WriteHeader(http.StatusForbidden)
+		}
 	})
 }

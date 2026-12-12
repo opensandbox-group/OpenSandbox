@@ -128,6 +128,8 @@ func TestStartActiveSocketServerRequestAwareDispatch(t *testing.T) {
 	resp, _ = httpGetUnix(t, socketPath, "/credential-vault/_active")
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	assert.NotEmpty(t, resp.Status)
+	resp, _ = httpPostUnix(t, socketPath, "/credential-vault/_http-origin", "application/json", "{}")
+	require.Equal(t, http.StatusNotFound, resp.StatusCode)
 }
 
 func TestStartActiveSocketServerResolveRoute(t *testing.T) {
