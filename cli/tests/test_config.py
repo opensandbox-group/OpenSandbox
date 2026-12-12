@@ -203,6 +203,29 @@ class TestConfigSet:
         assert result.exit_code == 1
         assert "Must be a positive whole number" in result.stderr
 
+    @pytest.mark.parametrize(
+        "raw", ["1.00000000000000001", "1e1000000", "9223372036854775808", "1__0"]
+    )
+    def test_invalid_timeout_does_not_modify_config(self, tmp_path: Path, raw: str) -> None:
+        cfg = tmp_path / "config.toml"
+        init_config_file(cfg)
+        before = cfg.read_bytes()
+
+        result = self._invoke_set(cfg, "connection.request_timeout", raw)
+
+        assert result.exit_code == 1
+        assert "Must be a positive whole number" in result.stderr
+        assert cfg.read_bytes() == before
+
+    def test_large_integral_decimal_timeout_is_stored_exactly(self, tmp_path: Path) -> None:
+        cfg = tmp_path / "config.toml"
+        init_config_file(cfg)
+
+        result = self._invoke_set(cfg, "connection.request_timeout", "9007199254740993.0")
+
+        assert result.exit_code == 0
+        assert load_config_file(cfg)["connection"]["request_timeout"] == 9007199254740993
+
     def test_zero_request_timeout_is_rejected_cli(self, tmp_path: Path) -> None:
         cfg = tmp_path / "config.toml"
         init_config_file(cfg)
