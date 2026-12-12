@@ -1141,7 +1141,14 @@ if [ -z "$hosts_dir" ]; then
 fi
 hosts_dir=${hosts_dir%%:*}/$2
 mkdir -p "$hosts_dir"
-printf 'server = "http://%s"\n' "$2" > "$hosts_dir/hosts.toml"
+# Explicit capabilities prevent containerd from falling back to HTTPS when
+# resolving an image reference through this plain-HTTP in-cluster registry.
+cat > "$hosts_dir/hosts.toml" <<EOF
+server = "http://$2"
+
+[host."http://$2"]
+  capabilities = ["pull", "resolve"]
+EOF
 awk -v host="$1" '$2 != host' /etc/hosts > /tmp/pause-resume-hosts
 printf '%s %s\n' "$3" "$1" >> /tmp/pause-resume-hosts
 cat /tmp/pause-resume-hosts > /etc/hosts
