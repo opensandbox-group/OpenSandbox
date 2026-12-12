@@ -175,12 +175,17 @@ Configure the controller manager deployment with snapshot flags:
 |-----|------|---------|-------------|
 | `--snapshot-registry` | string | `""` | **Required.** OCI registry prefix. By default, images are stored as `<registry>/<sandboxName>-<container>:snap-gen<N>`. |
 | `--snapshot-image-uri-template` | string | `""` | Go named-field template for snapshot image URIs; empty uses the default naming rule below. |
+| `--snapshot-exclude-containers` | string | `""` | Comma-separated container names to skip during `SandboxSnapshot` commits (for example `egress`). Empty snapshots all containers. Invalid container names fail controller startup immediately. Excluded containers are not frozen or pushed, and keep their original images on resume. Primary workload containers (`sandbox`, the first regular template container in runtime Pod order, and the QEMU VM container) cannot be excluded and fail the snapshot with reason `InvalidSnapshotContainerFilter`; for pooled rootfs sandboxes without a `sandbox` container, the controller protects the first regular container in the admitted Pod (including a webhook-injected sidecar if injected at index 0). |
 | `--snapshot-registry-insecure` | bool | `false` | Enables insecure registry mode for snapshot push operations. Use only for HTTP or self-signed local registries. |
 | `--snapshot-push-secret` | string | `""` | Kubernetes Secret name for pushing snapshots. Must be `kubernetes.io/dockerconfigjson` type. |
 | `--image-committer-pod-template-file` | string | `""` | Path to a PodTemplateSpec overlay for commit Job Pods. |
 | `--resume-pull-secret` | string | `""` | Kubernetes Secret name injected into resumed sandboxes for pulling snapshot images. Can be the same as push secret. |
 | `--image-committer-image` | string | `"image-committer:dev"` | Image used by commit Jobs. |
 | `--commit-job-timeout` | duration | `"10m"` | Timeout for commit Jobs. |
+
+::: warning Excluding the `egress` sidecar
+An excluded `egress` sidecar resumes from its original template image instead of a committed layer. If runtime network policy updates are written only to the container writable layer (for example via `OPENSANDBOX_EGRESS_POLICY_FILE` on non-persistent storage), that file will be absent after resume and `egress` will fall back to its creation-time environment policy. Exclude `egress` only when runtime policy state lives on persistent storage, is reliably replayed by your control plane on restore, or does not need to persist across pause/resume.
+:::
 
 ### Helm chart support
 
@@ -191,6 +196,7 @@ The `opensandbox-controller` Helm chart now exposes the snapshot-related control
 - `controller.snapshot.commitJobTimeout`
 - `controller.snapshot.registry`
 - `controller.snapshot.imageURITemplate`
+- `controller.snapshot.excludeContainers`
 - `controller.snapshot.registryInsecure`
 - `controller.snapshot.snapshotPushSecret`
 - `controller.snapshot.resumePullSecret`

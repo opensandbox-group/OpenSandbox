@@ -69,6 +69,8 @@ spec:
           - --snapshot-registry=docker-registry.default.svc.cluster.local:5000
           # Empty uses the default named-field template; see docs/guides/pause-resume.md.
           - --snapshot-image-uri-template=
+          # Empty snapshots all containers; list platform sidecars (e.g., egress) to skip them.
+          - --snapshot-exclude-containers=
           - --snapshot-registry-insecure=true
           - --snapshot-push-secret=registry-snapshot-push-secret
           - --resume-pull-secret=registry-pull-secret

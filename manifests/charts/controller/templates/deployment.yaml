@@ -105,6 +105,25 @@ spec:
         {{- if .Values.controller.snapshot.imageURITemplate }}
         - {{ printf "--snapshot-image-uri-template=%s" .Values.controller.snapshot.imageURITemplate | quote }}
         {{- end }}
+        {{- if not (kindIs "invalid" .Values.controller.snapshot.excludeContainers) }}
+        {{- if not (kindIs "slice" .Values.controller.snapshot.excludeContainers) }}
+        {{- fail "controller.snapshot.excludeContainers must be a list of container names (e.g. [\"egress\"])" }}
+        {{- end }}
+        {{- $excludeContainers := list }}
+        {{- range .Values.controller.snapshot.excludeContainers }}
+        {{- if not (kindIs "string" .) }}
+        {{- fail (printf "controller.snapshot.excludeContainers entries must be strings, got %s" (kindOf .)) }}
+        {{- end }}
+        {{- $trimmed := trim . }}
+        {{- if or (not $trimmed) (contains "," $trimmed) }}
+        {{- fail (printf "controller.snapshot.excludeContainers entries must be non-empty single container names without commas, got %q" .) }}
+        {{- end }}
+        {{- $excludeContainers = append $excludeContainers $trimmed }}
+        {{- end }}
+        {{- if $excludeContainers }}
+        - {{ printf "--snapshot-exclude-containers=%s" (join "," $excludeContainers) | quote }}
+        {{- end }}
+        {{- end }}
         {{- if .Values.controller.snapshot.registryInsecure }}
         - --snapshot-registry-insecure={{ .Values.controller.snapshot.registryInsecure }}
         {{- end }}
