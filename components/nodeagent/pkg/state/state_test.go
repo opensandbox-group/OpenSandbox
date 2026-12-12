@@ -20,8 +20,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"math/rand/v2"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -39,7 +44,7 @@ func putFileCheckpointForTest(db *DB, checkpoint FileCheckpoint) error {
 		return err
 	}
 	return db.db.Update(func(tx *bolt.Tx) error {
-		return putFileCheckpoint(tx.Bucket(bucketSource), tx.Bucket(bucketSourceFileIndex), checkpoint, raw)
+		return putFileCheckpoint(tx.Bucket(bucketSource), tx.Bucket(bucketSourceFileIndex), tx.Bucket(bucketStreamIndex), checkpoint, raw)
 	})
 }
 
@@ -847,5 +852,610 @@ func validFrozenResource(podUID string) FrozenResource {
 		NodeName:     "node",
 		Container:    "sandbox",
 		LogDirectory: "/var/log/pods/" + podUID + "/sandbox",
+	}
+}
+
+type shadowModel struct {
+	streamKinds     map[string]api.RecordKind
+	sourceStreams   map[string]SourceStream
+	fileCheckpoints map[string]map[string]FileCheckpoint
+	sinkStreams     map[string]map[string]SinkStream
+	finalizeIntents map[string]map[uint64]FinalizeIntent
+}
+
+func (m *shadowModel) applyCommitSource(checkpoints []FileCheckpoint, stream SourceStream) error {
+	trial := make(map[string]map[string]FileCheckpoint, len(m.fileCheckpoints))
+	for s, byPath := range m.fileCheckpoints {
+		cp := make(map[string]FileCheckpoint, len(byPath))
+		maps.Copy(cp, byPath)
+		trial[s] = cp
+	}
+	for _, cp := range normalizeFileCheckpoints(checkpoints) {
+		if trial[cp.StreamRef] == nil {
+			trial[cp.StreamRef] = make(map[string]FileCheckpoint)
+		}
+		byPath := trial[cp.StreamRef]
+		for path, existing := range byPath {
+			if existing.FileID != cp.FileID {
+				continue
+			}
+			if (path == cp.Path && checkpointCursorRegresses(cp, existing)) || (path != cp.Path && !preferCheckpoint(cp, existing)) {
+				return ErrFileCheckpointSuperseded
+			}
+			if path != cp.Path {
+				delete(byPath, path)
+			}
+			break
+		}
+		byPath[cp.Path] = cp
+	}
+	m.fileCheckpoints = trial
+	m.sourceStreams[stream.StreamRef] = stream
+	return nil
+}
+
+func assertShadowEquivalence(t *testing.T, step int, db *DB, shadow *shadowModel, streams, sinks []string) {
+	t.Helper()
+	if err := db.db.View(func(tx *bolt.Tx) error {
+		if err := validateSourceFileIndex(tx); err != nil {
+			return err
+		}
+		return validateStreamIndex(tx)
+	}); err != nil {
+		t.Fatalf("step %d: index validation: %v", step, err)
+	}
+	if got, err := db.ListSourceStreams(); err != nil || len(got) != len(shadow.sourceStreams) {
+		t.Fatalf("step %d: ListSourceStreams len=%d err=%v, want %d", step, len(got), err, len(shadow.sourceStreams))
+	}
+	for _, s := range streams {
+		gotSS, found, err := db.GetSourceStream(s)
+		wantSS, wantFound := shadow.sourceStreams[s]
+		if err != nil || found != wantFound || (found && gotSS.Revision != wantSS.Revision) {
+			t.Fatalf("step %d: GetSourceStream(%q)=(%+v,%v,%v), want (%+v,%v)", step, s, gotSS, found, err, wantSS, wantFound)
+		}
+		gotCPs, err := db.ListFileCheckpoints(s)
+		if err != nil || len(gotCPs) != len(shadow.fileCheckpoints[s]) {
+			t.Fatalf("step %d: ListFileCheckpoints(%q)=(%+v,%v), want %+v", step, s, gotCPs, err, shadow.fileCheckpoints[s])
+		}
+		for _, cp := range gotCPs {
+			if wantCP, ok := shadow.fileCheckpoints[s][cp.Path]; !ok || cp != wantCP {
+				t.Fatalf("step %d: checkpoint %q/%q=%+v, want %+v", step, s, cp.Path, cp, wantCP)
+			}
+		}
+		for _, sink := range sinks {
+			gotSink, sFound, err := db.GetSinkStream(sink, s)
+			wantSink, wFound := shadow.sinkStreams[sink][s]
+			if err != nil || sFound != wFound || (sFound && gotSink.Position != wantSink.Position) {
+				t.Fatalf("step %d: GetSinkStream(%q,%q)=(%+v,%v,%v), want (%+v,%v)", step, sink, s, gotSink, sFound, err, wantSink, wFound)
+			}
+		}
+		for rev := uint64(1); rev <= 3; rev++ {
+			gotFI, fFound, err := db.GetFinalizeIntent(s, rev)
+			wantFI, wFound := shadow.finalizeIntents[s][rev]
+			if err != nil || fFound != wFound || (fFound && gotFI.FinalizeID != wantFI.FinalizeID) {
+				t.Fatalf("step %d: GetFinalizeIntent(%q,%d)=(%+v,%v,%v), want (%+v,%v)", step, s, rev, gotFI, fFound, err, wantFI, wFound)
+			}
+		}
+	}
+}
+
+func TestStreamIndexStateMachineEquivalence(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, "dst-target", 32<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.db.NoSync = true
+	defer func() {
+		if db != nil {
+			_ = db.Close()
+		}
+	}()
+
+	specs := []struct {
+		id   string
+		kind api.RecordKind
+	}{
+		{"container-logs/pod-0", api.RecordKindContainerLog},
+		{"container-logs/pod-00", api.RecordKindContainerLog},
+		{"container-logs/pod-0:colon", api.RecordKindContainerLog},
+		{"container-logs/pod-\x00-nul", api.RecordKindContainerLog},
+		{"14:container-logs/prefix-trap", api.RecordKindContainerLog},
+		{"syscalls/pod-1/box", api.RecordKindSyscall},
+		{"vm-console/uid-2", api.RecordKindVMConsole},
+	}
+	streams := make([]string, len(specs))
+	for i, sp := range specs {
+		streams[i] = sp.id
+	}
+	sinks := []string{"file", "oss"}
+	fileIDs, paths := []string{"fid-a", "fid-b", "fid-c"}, []string{"/logs/0.log", "/logs/0.log.1", "/logs/1.log"}
+	allKinds := []api.RecordKind{api.RecordKindContainerLog, api.RecordKindSyscall, api.RecordKindVMConsole}
+	boundary := time.Date(2026, 7, 23, 12, 0, 0, 0, time.UTC)
+
+	shadow := &shadowModel{
+		streamKinds:     make(map[string]api.RecordKind),
+		sourceStreams:   make(map[string]SourceStream),
+		fileCheckpoints: make(map[string]map[string]FileCheckpoint),
+		sinkStreams:     map[string]map[string]SinkStream{"file": {}, "oss": {}},
+		finalizeIntents: make(map[string]map[uint64]FinalizeIntent),
+	}
+	rng := rand.New(rand.NewPCG(0x5eed1234, 0x9abcdef0))
+	superseded, backfills := 0, 0
+
+	for step := 1; step <= 300; step++ {
+		sp := specs[rng.IntN(len(specs))]
+		s, op := sp.id, rng.IntN(100)
+		if sp.kind != api.RecordKindContainerLog && op >= 12 && op < 60 {
+			op = 65
+		}
+		switch {
+		case op < 12:
+			cand := sp.kind
+			if _, bound := shadow.streamKinds[s]; bound && rng.IntN(3) == 0 {
+				cand = allKinds[(slices.Index(allKinds, sp.kind)+1)%len(allKinds)]
+			}
+			err := db.BindStreamKind(api.StreamRef{ID: s, Kind: cand})
+			if existing, ok := shadow.streamKinds[s]; ok && (existing == cand) != (err == nil) {
+				t.Fatalf("step %d: BindStreamKind(%q, %q) existing=%q err=%v", step, s, cand, existing, err)
+			} else if !ok {
+				if err != nil {
+					t.Fatal(err)
+				}
+				shadow.streamKinds[s] = cand
+			}
+		case op < 25:
+			rev := uint64(1 + rng.IntN(3))
+			ss := SourceStream{StreamRef: s, Resource: validFrozenResource("u"), CoverageStartedAt: boundary, InitialScanComplete: true, MonitoringEpoch: "dst-epoch", Revision: rev, AcknowledgedRevision: rev - 1}
+			if err := db.PutSourceStream(ss); err != nil {
+				t.Fatal(err)
+			}
+			shadow.sourceStreams[s] = ss
+		case op < 60:
+			rev := uint64(1 + rng.IntN(3))
+			ss := SourceStream{StreamRef: s, Resource: validFrozenResource("u"), CoverageStartedAt: boundary, InitialScanComplete: true, MonitoringEpoch: "dst-epoch", Revision: rev, AcknowledgedRevision: rev - 1}
+			cps := make([]FileCheckpoint, 1+rng.IntN(3))
+			for j := range cps {
+				off := int64(rng.IntN(500))
+				cps[j] = FileCheckpoint{StreamRef: s, FileID: fileIDs[rng.IntN(len(fileIDs))], Path: paths[rng.IntN(len(paths))], Offset: off, ObservedSize: off + 10, ModTimeUnixNano: int64(step*10 + j), Revision: uint64(1 + rng.IntN(3))}
+			}
+			wantErr, gotErr := shadow.applyCommitSource(cps, ss), db.CommitSource(cps, ss)
+			if (wantErr != nil) != (gotErr != nil) || (wantErr != nil && !errors.Is(gotErr, ErrFileCheckpointSuperseded)) {
+				t.Fatalf("step %d: CommitSource err=%v, want=%v", step, gotErr, wantErr)
+			}
+			if wantErr != nil {
+				superseded++
+			}
+		case op < 75:
+			if sp.kind != api.RecordKindContainerLog {
+				if err := db.BindStreamKind(api.StreamRef{ID: s, Kind: sp.kind}); err != nil {
+					t.Fatal(err)
+				}
+				shadow.streamKinds[s] = sp.kind
+			}
+			sink := sinks[rng.IntN(len(sinks))]
+			ss := SinkStream{SinkName: sink, StreamRef: s, Generation: uint64(rng.IntN(4)), Position: int64(step * 16), ObjectKey: "obj"}
+			if err := db.PutSinkStream(sink, ss); err != nil {
+				t.Fatal(err)
+			}
+			shadow.sinkStreams[sink][s] = ss
+		case op < 88:
+			rev := uint64(1 + rng.IntN(3))
+			res := api.Resource{SandboxID: "sb", ClusterName: "c", Namespace: "n", PodName: "p", PodUID: "u", NodeName: "nd", Container: "b"}
+			out, tok := api.SourceOutcome{}, api.EndToken{ID: fmt.Sprintf("e-%d", step), Source: "src", StreamRef: api.StreamRef{ID: s, Kind: sp.kind}}
+			intent := FinalizeIntent{FinalizeID: fmt.Sprintf("fin-%d", step), TargetID: "dst-target", StreamRef: s, StreamKind: sp.kind, Revision: rev, CoverageStartedAt: boundary, FinalizedAt: boundary.Add(time.Minute), Resource: &res, Outcome: &out, EndToken: &tok, SinkDone: true}
+			if err := db.PutFinalizeIntent(intent); err != nil {
+				t.Fatal(err)
+			}
+			shadow.streamKinds[s] = sp.kind
+			if shadow.finalizeIntents[s] == nil {
+				shadow.finalizeIntents[s] = make(map[uint64]FinalizeIntent)
+			}
+			shadow.finalizeIntents[s][rev] = intent
+		default:
+			if err := db.DeleteStream(s); err != nil {
+				t.Fatal(err)
+			}
+			delete(shadow.streamKinds, s)
+			delete(shadow.sourceStreams, s)
+			delete(shadow.fileCheckpoints, s)
+			delete(shadow.finalizeIntents, s)
+			for _, byStream := range shadow.sinkStreams {
+				delete(byStream, s)
+			}
+		}
+
+		if step%100 == 0 {
+			dbPath := db.db.Path()
+			_ = db.Close()
+			db = nil
+			rawBolt, err := bolt.Open(dbPath, 0o600, &bolt.Options{Timeout: time.Second})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := rawBolt.Update(func(tx *bolt.Tx) error { return tx.DeleteBucket(bucketStreamIndex) }); err != nil {
+				_ = rawBolt.Close()
+				t.Fatal(err)
+			}
+			_ = rawBolt.Close()
+			for st := range shadow.sourceStreams {
+				shadow.streamKinds[st] = api.RecordKindContainerLog
+			}
+			for _, byStream := range shadow.sinkStreams {
+				for st := range byStream {
+					if _, ok := shadow.streamKinds[st]; !ok {
+						shadow.streamKinds[st] = api.RecordKindContainerLog
+					}
+				}
+			}
+			if db, err = Open(dir, "dst-target", 32<<20); err != nil {
+				t.Fatalf("step %d: Open backfill failed: %v", step, err)
+			}
+			db.db.NoSync = true
+			backfills++
+		}
+		assertShadowEquivalence(t, step, db, shadow, streams, sinks)
+	}
+	if superseded == 0 || backfills != 3 {
+		t.Fatalf("insufficient transition coverage: superseded=%d backfills=%d", superseded, backfills)
+	}
+}
+
+func TestOpenSyncsCreatedDirectoriesAndCheckpointCreation(t *testing.T) {
+	root := t.TempDir()
+	nestedDir := filepath.Join(root, "parent-a", "state-dir")
+	var synced []string
+	recordSync := func(path string) error {
+		synced = append(synced, path)
+		return nil
+	}
+	db, err := openWithSync(nestedDir, "target", 1<<20, recordSync)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	if want := []string{root, filepath.Join(root, "parent-a"), nestedDir, nestedDir}; !slices.Equal(synced, want) {
+		t.Fatalf("synced dirs = %v, want %v", synced, want)
+	}
+
+	synced = nil
+	db, err = openWithSync(nestedDir, "target", 1<<20, recordSync)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	if len(synced) != 0 {
+		t.Fatalf("reopen synced dirs = %v, want empty", synced)
+	}
+
+	for _, ignoredErr := range []error{syscall.EINVAL, syscall.ENOTSUP} {
+		calls := 0
+		db, err := openWithSync(filepath.Join(t.TempDir(), "state"), "target", 1<<20, func(string) error {
+			calls++
+			if calls == 1 {
+				return syscall.EINTR
+			}
+			return ignoredErr
+		})
+		if err != nil || calls < 2 {
+			t.Fatalf("openWithSync(%v) err=%v calls=%d", ignoredErr, err, calls)
+		}
+		_ = db.Close()
+	}
+
+	if _, err := openWithSync(filepath.Join(t.TempDir(), "missing"), "target", 1<<20, func(string) error {
+		return syscall.EIO
+	}); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("openWithSync(mkdir EIO) error = %v, want EIO", err)
+	}
+
+	// Transient mid-chain parent sync failure cleans up created dirs and re-syncs all ancestors on retry.
+	retryRoot := t.TempDir()
+	retryParent := filepath.Join(retryRoot, "parent-retry")
+	retryNested := filepath.Join(retryParent, "state-dir")
+	failParentOnce := true
+	var retrySynced []string
+	retrySyncFn := func(p string) error {
+		if failParentOnce && p == retryParent {
+			failParentOnce = false
+			return syscall.EIO
+		}
+		retrySynced = append(retrySynced, p)
+		return nil
+	}
+	if _, err := openWithSync(retryNested, "target", 1<<20, retrySyncFn); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("openWithSync(transient parent EIO) err = %v, want EIO", err)
+	}
+	retrySynced = nil
+	db, err = openWithSync(retryNested, "target", 1<<20, retrySyncFn)
+	if err != nil {
+		t.Fatalf("retry after transient parent EIO failed: %v", err)
+	}
+	_ = db.Close()
+	if want := []string{retryRoot, retryParent, retryNested, retryNested}; !slices.Equal(retrySynced, want) {
+		t.Fatalf("retry synced dirs = %v, want %v", retrySynced, want)
+	}
+
+	// Crash-leftover directories with pendingDirSyncMarker also re-sync ancestors on retry.
+	crashRoot := t.TempDir()
+	crashParent := filepath.Join(crashRoot, "parent-crash")
+	crashNested := filepath.Join(crashParent, "state-dir")
+	if err := os.MkdirAll(crashNested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(crashNested, pendingDirSyncMarker), []byte(crashRoot+"\n"+crashParent+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var crashSynced []string
+	db, err = openWithSync(crashNested, "target", 1<<20, func(p string) error {
+		crashSynced = append(crashSynced, p)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("openWithSync(crash marker recovery) failed: %v", err)
+	}
+	_ = db.Close()
+	if want := []string{crashRoot, crashParent, crashNested, crashNested}; !slices.Equal(crashSynced, want) {
+		t.Fatalf("crash recovery synced dirs = %v, want %v", crashSynced, want)
+	}
+
+	existingDir := t.TempDir()
+	failPostCreate, postCreateSyncs := true, 0
+	syncFn := func(string) error {
+		postCreateSyncs++
+		if failPostCreate {
+			return syscall.EIO
+		}
+		return nil
+	}
+	if _, err := openWithSync(existingDir, "target", 1<<20, syncFn); !errors.Is(err, syscall.EIO) || postCreateSyncs != 1 {
+		t.Fatalf("post-create EIO err=%v syncs=%d", err, postCreateSyncs)
+	}
+	failPostCreate = false
+	db, err = openWithSync(existingDir, "target", 1<<20, syncFn)
+	if err != nil || postCreateSyncs != 2 {
+		t.Fatalf("retry openWithSync err=%v syncs=%d", err, postCreateSyncs)
+	}
+	_ = db.Close()
+
+	fileAsDir := filepath.Join(t.TempDir(), "regular-file")
+	if err := os.WriteFile(fileAsDir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(fileAsDir, "target", 1<<20); err == nil {
+		t.Fatal("Open(fileAsDir) unexpectedly succeeded")
+	}
+	if _, err := Open("", "target", 1<<20); err == nil {
+		t.Fatal("Open(empty dir) unexpectedly succeeded")
+	}
+}
+
+func TestBindStreamKindFastPathSkipsWriteTransaction(t *testing.T) {
+	db, err := Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	ref := api.StreamRef{ID: "container-logs/pod-fast/box", Kind: api.RecordKindContainerLog}
+	beforeFirst := db.db.Stats()
+	if err := db.BindStreamKind(ref); err != nil {
+		t.Fatal(err)
+	}
+	afterFirst := db.db.Stats()
+	if afterFirst.TxStats.Write == beforeFirst.TxStats.Write {
+		t.Fatal("initial BindStreamKind did not write")
+	}
+	for i := 0; i < 10; i++ {
+		if err := db.BindStreamKind(ref); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.BindStreamKind(api.StreamRef{ID: ref.ID, Kind: api.RecordKindSyscall}); err == nil || !strings.Contains(err.Error(), "changed record kind") {
+		t.Fatalf("BindStreamKind(conflict) error = %v", err)
+	}
+	if got := db.db.Stats().TxStats.Write; got != afterFirst.TxStats.Write {
+		t.Fatalf("fast-path BindStreamKind performed %d unexpected page writes", got-afterFirst.TxStats.Write)
+	}
+}
+
+func TestOpenReconcilesStreamIndexAfterV1RollbackAndRejectsCorruption(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, "target", 4<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deletedStream, rotatedStream, addedByOldV1 := "container-logs/pod-del/box", "container-logs/pod-rot/box", "container-logs/pod-new/box"
+	for _, tc := range []struct {
+		s, fid, uid string
+		off         int64
+	}{
+		{deletedStream, "f-del", "pod-del", 10},
+		{rotatedStream, "f-rot", "pod-rot", 20},
+	} {
+		if err := db.CommitSource([]FileCheckpoint{{StreamRef: tc.s, FileID: tc.fid, Path: "/logs/0.log", Offset: tc.off, Revision: 1}}, SourceStream{StreamRef: tc.s, Resource: validFrozenResource(tc.uid), Revision: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := db.db.Update(func(tx *bolt.Tx) error {
+		src, fidx, sink, kinds := tx.Bucket(bucketSource), tx.Bucket(bucketSourceFileIndex), tx.Bucket(bucketSink), tx.Bucket(bucketStreamKind)
+		_ = src.Delete(stateKey(deletedStream, "/logs/0.log"))
+		_ = src.Delete(stateKey("stream", deletedStream))
+		_ = fidx.Delete(sourceFileIndexKey(deletedStream, "f-del"))
+		_ = kinds.Delete([]byte(deletedStream))
+
+		_ = src.Delete(stateKey(rotatedStream, "/logs/0.log"))
+		newCP := FileCheckpoint{StreamRef: rotatedStream, FileID: "f-rot", Path: "/logs/0.log.1", Offset: 64, Revision: 2}
+		rawRotCP, _ := json.Marshal(newCP)
+		newCPKey := stateKey(rotatedStream, newCP.Path)
+		if err := src.Put(newCPKey, rawRotCP); err != nil {
+			return err
+		}
+		if err := fidx.Put(sourceFileIndexKey(rotatedStream, "f-rot"), newCPKey); err != nil {
+			return err
+		}
+
+		addedCP := FileCheckpoint{StreamRef: addedByOldV1, FileID: "f-add", Path: "/logs/0.log", Offset: 128, Revision: 1}
+		rawAddCP, _ := json.Marshal(addedCP)
+		addCPKey := stateKey(addedByOldV1, addedCP.Path)
+		if err := src.Put(addCPKey, rawAddCP); err != nil {
+			return err
+		}
+		if err := fidx.Put(sourceFileIndexKey(addedByOldV1, "f-add"), addCPKey); err != nil {
+			return err
+		}
+		rawAddSS, _ := json.Marshal(SourceStream{StreamRef: addedByOldV1, Resource: validFrozenResource("pod-new"), Revision: 1})
+		if err := src.Put(stateKey("stream", addedByOldV1), rawAddSS); err != nil {
+			return err
+		}
+		rawAddSink, _ := json.Marshal(SinkStream{SinkName: "oss", StreamRef: addedByOldV1, Position: 128, ObjectKey: "logs/new"})
+		return sink.Put(stateKey("oss", addedByOldV1), rawAddSink)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	reopened, err := Open(dir, "target", 4<<20)
+	if err != nil {
+		t.Fatalf("Open() after v1 rollback mutations failed: %v", err)
+	}
+	if cps, err := reopened.ListFileCheckpoints(deletedStream); err != nil || len(cps) != 0 {
+		t.Fatalf("deleted stream checkpoints = %+v, err = %v", cps, err)
+	}
+	if cps, err := reopened.ListFileCheckpoints(rotatedStream); err != nil || len(cps) != 1 || cps[0].Path != "/logs/0.log.1" || cps[0].Offset != 64 {
+		t.Fatalf("rotated stream checkpoints = %+v, err = %v", cps, err)
+	}
+	if cps, err := reopened.ListFileCheckpoints(addedByOldV1); err != nil || len(cps) != 1 || cps[0].Offset != 128 {
+		t.Fatalf("added stream checkpoints = %+v, err = %v", cps, err)
+	}
+	if err := reopened.DeleteStream(addedByOldV1); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := reopened.GetSinkStream("oss", addedByOldV1); err != nil || found {
+		t.Fatalf("sink stream after DeleteStream found=%v err=%v", found, err)
+	}
+	_ = reopened.Close()
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*bolt.Tx, FileCheckpoint) error
+		want   string
+	}{
+		{"malformed key", func(tx *bolt.Tx, _ FileCheckpoint) error {
+			return tx.Bucket(bucketStreamIndex).Put([]byte("bad-key"), []byte{})
+		}, "stream index key"},
+		{"non-empty val", func(tx *bolt.Tx, cp FileCheckpoint) error {
+			return tx.Bucket(bucketStreamIndex).Put(streamIndexKey(cp.StreamRef, streamIndexTagCheckpoint, stateKey(cp.StreamRef, cp.Path)), []byte("x"))
+		}, "unexpected value length"},
+		{"nested bucket", func(tx *bolt.Tx, _ FileCheckpoint) error {
+			_, err := tx.Bucket(bucketStreamIndex).CreateBucket([]byte("nested"))
+			return err
+		}, "nested bucket"},
+	} {
+		cDir := t.TempDir()
+		cDB, err := Open(cDir, "target", 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp := FileCheckpoint{StreamRef: "container-logs/pod/box", FileID: "file", Path: "/logs/0.log", Offset: 8, Revision: 1}
+		if err := cDB.CommitSource([]FileCheckpoint{cp}, SourceStream{StreamRef: cp.StreamRef, Resource: validFrozenResource("pod"), Revision: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := cDB.db.Update(func(tx *bolt.Tx) error { return tc.mutate(tx, cp) }); err != nil {
+			t.Fatal(err)
+		}
+		_ = cDB.Close()
+		if _, err := Open(cDir, "target", 1<<20); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: Open() error = %v, want %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+func TestStreamPrefixCollisionCheckpointIsolationAndMaxKeySize(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, "target", 8<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tricky := []string{
+		"container-logs", "container-logs:", "container-logs:c:",
+		"14:container-logs", "14:container-logs:", "a\x00b", "a\x00b\x00", ":", "::",
+		"container-logs/" + strings.Repeat("a", maxInlineStreamRefBytes-len("container-logs/")),
+		"container-logs/" + strings.Repeat("b", bolt.MaxKeySize-len("container-logs/")),
+	}
+	for i, s := range tricky {
+		if err := db.BindStreamKind(api.StreamRef{ID: s, Kind: api.RecordKindContainerLog}); err != nil {
+			t.Fatal(err)
+		}
+		cp := FileCheckpoint{StreamRef: s, FileID: fmt.Sprintf("fid-%d", i), Path: fmt.Sprintf("/logs/%d.log", i), Offset: int64(100 + i), Revision: 1}
+		if err := db.CommitSource([]FileCheckpoint{cp}, SourceStream{StreamRef: s, Resource: validFrozenResource("u"), Revision: 1}); err != nil {
+			t.Fatalf("CommitSource(idx=%d): %v", i, err)
+		}
+		if err := db.PutSinkStream("oss", SinkStream{SinkName: "oss", StreamRef: s, Position: 42}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Strip stream_index and verify backfill handles both prefix-trap and 32 KiB stream IDs.
+	dbPath := db.db.Path()
+	_ = db.Close()
+	rawBolt, err := bolt.Open(dbPath, 0o600, &bolt.Options{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rawBolt.Update(func(tx *bolt.Tx) error { return tx.DeleteBucket(bucketStreamIndex) }); err != nil {
+		_ = rawBolt.Close()
+		t.Fatal(err)
+	}
+	_ = rawBolt.Close()
+
+	db, err = Open(dir, "target", 8<<20)
+	if err != nil {
+		t.Fatalf("Open() after backfill failed: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	for i := 0; i < len(tricky); i += 2 {
+		if err := db.DeleteStream(tricky[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, s := range tricky {
+		got, err := db.ListFileCheckpoints(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (i%2 == 0 && len(got) != 0) || (i%2 == 1 && (len(got) != 1 || got[0].Offset != int64(100+i))) {
+			t.Fatalf("idx=%d checkpoints=%+v", i, got)
+		}
+	}
+
+	// Checkpoint for stream="stream" at path="/logs/0.log" collides on stateKey("stream", "/logs/0.log")
+	// with SourceStream for stream="/logs/0.log".
+	cp := FileCheckpoint{StreamRef: "stream", FileID: "file", Path: "/logs/0.log", Offset: 12, Revision: 1}
+	if err := putFileCheckpointForTest(db, cp); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PutSourceStream(SourceStream{StreamRef: "/logs/0.log", Resource: validFrozenResource("uid"), Revision: 1}); err == nil || !strings.Contains(err.Error(), "collides") {
+		t.Fatalf("PutSourceStream(collision) error = %v", err)
+	}
+	if err := db.DeleteStream("/logs/0.log"); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := db.GetFileCheckpoint("stream", "/logs/0.log"); err != nil || !found || got != cp {
+		t.Fatalf("checkpoint after DeleteStream(/logs/0.log) = %+v, found=%v, err=%v", got, found, err)
+	}
+
+	if err := db.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketStreamIndex).Put(streamIndexKey("ghost", streamIndexTagCheckpoint, stateKey("ghost", "/missing")), []byte{})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ListFileCheckpoints("ghost"); err == nil || !strings.Contains(err.Error(), "missing source checkpoint") {
+		t.Fatalf("ListFileCheckpoints(ghost) error = %v", err)
+	}
+	if err := db.DeleteStream("ghost"); err == nil || !strings.Contains(err.Error(), "missing source checkpoint") {
+		t.Fatalf("DeleteStream(ghost) error = %v", err)
 	}
 }
