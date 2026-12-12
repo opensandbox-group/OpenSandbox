@@ -14,11 +14,10 @@
 
 """Per-sandbox file-backed metadata store for Docker.
 
-Docker cannot update labels on running containers, so user metadata patches,
-expiration overrides, and lifecycle transitions are persisted to JSON files under
-``~/.opensandbox/metadata/``. Atomic writes (tmp + rename) guard against
-truncation during crash, and one lock serializes every read-modify-write so
-concurrent patches of one sandbox neither fail nor drop each other's keys.
+User metadata patches, expiration overrides, lifecycle transitions, and
+pending expiration cleanup are persisted under ``~/.opensandbox/metadata/``.
+Atomic writes (tmp + rename) guard against truncation during crash, and one
+lock serializes read-modify-write operations on metadata.
 """
 
 from __future__ import annotations
@@ -31,7 +30,12 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from opensandbox_server.services.constants import SANDBOX_METADATA_KEYS_LABEL
+from opensandbox_server.services.constants import (
+    SANDBOX_MANAGED_VOLUMES_LABEL,
+    SANDBOX_METADATA_KEYS_LABEL,
+    SANDBOX_OSSFS_MOUNTS_LABEL,
+    SANDBOX_PLATFORM_OS_LABEL,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +47,12 @@ _NON_USER_LABEL_PREFIXES = (
 )
 
 DEFAULT_STORE_DIR = Path.home() / ".opensandbox" / "metadata"
+
+_CLEANUP_LABELS = (
+    SANDBOX_MANAGED_VOLUMES_LABEL,
+    SANDBOX_OSSFS_MOUNTS_LABEL,
+    SANDBOX_PLATFORM_OS_LABEL,
+)
 
 
 def _is_user_label(key: str) -> bool:
@@ -66,7 +76,7 @@ def _extract_user_labels(labels: dict) -> dict:
 
 
 class DockerMetadataStore:
-    """Per-sandbox file-backed store for metadata, expiration, and transitions."""
+    """Per-sandbox file-backed metadata store."""
 
     def __init__(self, root: Path | None = None) -> None:
         self._root = root or DEFAULT_STORE_DIR
@@ -132,6 +142,32 @@ class DockerMetadataStore:
                 {"expires_at": expires_at.isoformat()},
             )
 
+    def set_pending_cleanup(self, sandbox_id: str, labels: dict[str, str]) -> None:
+        with self._lock:
+            self._write_file(
+                self._cleanup_path(sandbox_id),
+                {key: labels[key] for key in _CLEANUP_LABELS if key in labels},
+            )
+
+    def get_pending_cleanup(self, sandbox_id: str) -> dict[str, str] | None:
+        return self._read_cleanup_labels(self._cleanup_path(sandbox_id))
+
+    def list_pending_cleanups(self) -> dict[str, dict[str, str]]:
+        records = {}
+        for path in (self._root / "_expiration_cleanup").glob("*.json"):
+            labels = self._read_cleanup_labels(path)
+            if labels is not None:
+                records[path.stem] = labels
+        return records
+
+    def _read_cleanup_labels(self, path: Path) -> dict[str, str] | None:
+        payload = self._read_file(path)
+        if not isinstance(payload, dict):
+            return None
+        return {
+            key: payload[key] for key in _CLEANUP_LABELS if isinstance(payload.get(key), str)
+        }
+
     def get_transition_time(self, sandbox_id: str, state: str) -> str | None:
         payload = self._read_file(self._transition_path(sandbox_id))
         if not isinstance(payload, dict) or payload.get("state") != state:
@@ -154,6 +190,7 @@ class DockerMetadataStore:
                 self._sandbox_path(sandbox_id),
                 self._expiration_path(sandbox_id),
                 self._transition_path(sandbox_id),
+                self._cleanup_path(sandbox_id),
             ):
                 try:
                     path.unlink(missing_ok=True)
@@ -168,6 +205,9 @@ class DockerMetadataStore:
 
     def _transition_path(self, sandbox_id: str) -> Path:
         return self._root / "_transition" / f"{sandbox_id}.json"
+
+    def _cleanup_path(self, sandbox_id: str) -> Path:
+        return self._root / "_expiration_cleanup" / f"{sandbox_id}.json"
 
     @staticmethod
     def _read_file(path: Path) -> dict | None:

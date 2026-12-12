@@ -2524,8 +2524,10 @@ def test_pause_resume_sidecar_race_preserves_failure_and_rollback(operation, doc
         main.unpause.assert_called_once_with()
 
 
-@pytest.mark.parametrize("docker_status", [404, 409, 500])
-def test_expire_sandbox_removal_race_retries_without_releasing_stale_mounts(tmp_path, docker_status):
+@pytest.mark.parametrize(
+    ("docker_status", "concurrent_delete"), [(404, False), (409, False), (500, False), (409, True)]
+)
+def test_expire_sandbox_removal_race_recovers_cleanup(tmp_path, docker_status, concurrent_delete):
     service = DockerSandboxService(config=_app_config())
     service._metadata_store = DockerMetadataStore(tmp_path / "metadata")
     service._metadata_store.set_expiration("sandbox-id", datetime.now(timezone.utc) - timedelta(seconds=1))
@@ -2536,7 +2538,7 @@ def test_expire_sandbox_removal_race_retries_without_releasing_stale_mounts(tmp_
         "removal raced", response=MagicMock(status_code=docker_status),
         explanation="removal of container main-id is already in progress",
     )
-    main.remove.side_effect = error
+    main.remove.side_effect = [error, None] if concurrent_delete else error
     if docker_status == 404:
         main.kill.side_effect = error
     missing = HTTPException(status_code=404, detail={
@@ -2545,7 +2547,10 @@ def test_expire_sandbox_removal_race_retries_without_releasing_stale_mounts(tmp_
     })
 
     with (
-        patch.object(service, "_get_container_by_sandbox_id", side_effect=[main, missing]),
+        patch.object(
+            service, "_get_container_by_sandbox_id",
+            side_effect=[main, main, missing] if concurrent_delete else [main, missing],
+        ),
         patch.object(service, "_schedule_expiration") as schedule,
         patch.object(service, "_cleanup_egress_sidecar") as cleanup_sidecar,
         patch.object(service, "_release_ossfs_mounts") as release_mounts,
@@ -2558,12 +2563,37 @@ def test_expire_sandbox_removal_race_retries_without_releasing_stale_mounts(tmp_
         cleanup_sidecar.assert_not_called()
         cleanup_volumes.assert_not_called()
         assert service._metadata_store.get_expiration("sandbox-id") is not None
+        assert service._metadata_store.get_pending_cleanup("sandbox-id") is not None
 
-        # A concurrent DELETE finished cleanup. Retry must re-read ownership.
+        if concurrent_delete:
+            service.delete_sandbox("sandbox-id")
+            assert service._metadata_store.get_pending_cleanup("sandbox-id") is None
+            cleanup_sidecar.reset_mock()
         service._expire_sandbox("sandbox-id")
         cleanup_sidecar.assert_called_once_with("sandbox-id")
-        release_mounts.assert_not_called()
+        release_mounts.assert_called_once_with(["shared-mount"])
         assert service._metadata_store.get_expiration("sandbox-id") is None
+        assert service._metadata_store.get_pending_cleanup("sandbox-id") is None
+
+
+def test_expiration_retries_before_removing_container_if_cleanup_cannot_be_saved():
+    service = DockerSandboxService(config=_app_config())
+    container = _mock_container("sandbox-id")
+    with (
+        patch.object(service, "_get_container_by_sandbox_id", return_value=container),
+        patch.object(service._metadata_store, "set_pending_cleanup", side_effect=OSError("disk full")),
+        patch.object(service, "_schedule_expiration") as schedule,
+    ):
+        started = datetime.now(timezone.utc)
+        service._expire_sandbox("sandbox-id")
+        schedule.assert_called_once()
+        sandbox_id, retry_at = schedule.call_args.args
+        assert sandbox_id == "sandbox-id"
+        assert started + timedelta(seconds=30) <= retry_at
+        assert retry_at <= datetime.now(timezone.utc) + timedelta(seconds=30)
+        assert schedule.call_args.kwargs == {"update_expiration": False}
+        container.kill.assert_not_called()
+        container.remove.assert_not_called()
 
 
 def test_pause_sandbox_pauses_main_before_egress_sidecar():
@@ -4228,6 +4258,46 @@ def test_workers_start_after_synchronous_restore(monkeypatch):
     monkeypatch.setattr(DockerSandboxService, "_expire_sandbox_locked", expire)
     DockerSandboxService(config=_app_config())
     assert background_done.wait(5)
+
+
+def test_restore_pending_cleanup_preserves_live_sandbox_and_shared_mount(monkeypatch):
+    shared_mount = "/mnt/ossfs/shared-mount"
+    labels = {SANDBOX_OSSFS_MOUNTS_LABEL: json.dumps([shared_mount])}
+    live = _mock_container(
+        "live",
+        extra_labels={
+            **labels,
+            SANDBOX_EXPIRES_AT_LABEL: (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+        },
+    )
+    store = DockerMetadataStore()
+    store.set_pending_cleanup("live", labels)
+    store.set_pending_cleanup("removed", {**labels, SANDBOX_MANAGED_VOLUMES_LABEL: '["owned"]'})
+    client = MagicMock()
+    client.containers.get.side_effect = DockerNotFound("container removed")
+    client.containers.list.side_effect = lambda **kwargs: [] if "filters" in kwargs else [live]
+    monkeypatch.setattr(docker_service.docker, "from_env", lambda: client)
+    finished = threading.Event()
+    delete = DockerMetadataStore.delete
+
+    def observe_delete(store, sandbox_id):
+        delete(store, sandbox_id)
+        if sandbox_id == "removed":
+            finished.set()
+
+    monkeypatch.setattr(DockerMetadataStore, "delete", observe_delete)
+    with (
+        patch.object(DockerSandboxService, "_cleanup_egress_sidecar"),
+        patch.object(DockerSandboxService, "_cleanup_managed_volumes") as cleanup_volumes,
+        patch.object(DockerSandboxService, "_unmount_ossfs_path") as unmount,
+    ):
+        service = DockerSandboxService(config=_app_config())
+        assert finished.wait(5)
+        cleanup_volumes.assert_called_once_with("removed", ["owned"])
+        assert service._ossfs_mount_ref_counts == {shared_mount: 1}
+        unmount.assert_not_called()
+        live.remove.assert_not_called()
+        assert store.list_pending_cleanups() == {"live": labels}
 
 
 def test_renew_waits_for_inflight_expiration_before_reporting_success():

@@ -85,7 +85,7 @@ def docker_batch(tmp_path, monkeypatch):
         client.close()
 
 
-def seed_sandbox(client, run_id, index, expires_at, *, extra_labels=None):
+def seed_sandbox(client, run_id, index, expires_at, *, extra_labels=None, volumes=None):
     # Seed the same managed container format for both revisions. This keeps
     # execd bootstrap and image pulls out of the expiration measurement.
     sandbox_id = f"ttl-{run_id}-{index}"
@@ -100,6 +100,7 @@ def seed_sandbox(client, run_id, index, expires_at, *, extra_labels=None):
             **(extra_labels or {}),
         },
         network_mode="none",
+        volumes=volumes or {},
         detach=True,
     )
     return sandbox_id, container
@@ -482,3 +483,103 @@ def test_slow_ossfs_cleanup_leaves_a_worker_for_termination(docker_batch, monkey
     finally:
         release.set()
         service.close()
+
+
+def test_restart_recovers_cleanup_backlog_after_shutdown(docker_batch, tmp_path):
+    client, run_id, filters = docker_batch
+    slow_ids = []
+    ordinary_ids = []
+    provisional = datetime.now(timezone.utc) + timedelta(minutes=10)
+    for index in range(WORKER_LIMIT - 1 + 10):
+        slow = index < WORKER_LIMIT - 1
+        volume = client.volumes.create(
+            labels={RUN_LABEL: run_id, SANDBOX_MANAGED_VOLUMES_LABEL: "server"}
+        )
+        labels = {SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([volume.name])}
+        if slow:
+            labels[SANDBOX_OSSFS_MOUNTS_LABEL] = json.dumps([f"/mnt/ossfs/{run_id}/{index}"])
+        sandbox_id, _ = seed_sandbox(
+            client, run_id, index, provisional, extra_labels=labels,
+            volumes={volume.name: {"bind": "/test-volume", "mode": "rw"}},
+        )
+        (slow_ids if slow else ordinary_ids).append(sandbox_id)
+
+    program = """
+import json
+import os
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from queue import Queue
+from threading import Event
+
+from opensandbox_server.api.schema import RenewSandboxExpirationRequest
+from opensandbox_server.config import AppConfig, RuntimeConfig
+from opensandbox_server.services.docker import DockerSandboxService
+from opensandbox_server.services.docker import metadata
+
+phase, path, filters, slow_ids, ordinary_ids = sys.argv[1:]
+root = Path(path)
+metadata.DEFAULT_STORE_DIR = root
+filters = json.loads(filters)
+service = DockerSandboxService(
+    config=AppConfig(runtime=RuntimeConfig(type="docker", execd_image="unused"))
+)
+client = service.docker_client
+
+def renew_all(ids):
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=1)
+    for sandbox_id in json.loads(ids):
+        service.renew_expiration(sandbox_id, RenewSandboxExpirationRequest(expires_at=expires_at))
+    return expires_at
+
+if phase == "shutdown":
+    entered = Queue()
+    blocked = Event()
+
+    def block_unmount(mount):
+        entered.put(mount)
+        blocked.wait()
+
+    service._release_ossfs_mount = block_unmount
+    renew_all(slow_ids)
+    for _ in json.loads(slow_ids):
+        entered.get(timeout=10)
+    expires_at = renew_all(ordinary_ids)
+    while client.api.containers(all=True, filters=filters):
+        assert time.time() <= expires_at.timestamp() + 5, "termination exceeded the TTL budget"
+        time.sleep(0.05)
+    started = time.monotonic()
+    service.close()
+    elapsed = time.monotonic() - started
+    print(f"TTL_SHUTDOWN seconds={elapsed:.3f}", flush=True)
+    assert elapsed <= 1.25, "close exceeded its one-second budget"
+    # Leave all three workers blocked when the process exits.
+    os._exit(0)
+
+try:
+    deadline = time.monotonic() + 10
+    while client.volumes.list(filters=filters) or any((root / "_expiration_cleanup").glob("*.json")):
+        assert time.monotonic() <= deadline, "restart did not reclaim the pending volumes"
+        time.sleep(0.05)
+finally:
+    service.close()
+"""
+
+    def run_phase(phase):
+        subprocess.run(
+            [
+                sys.executable, "-c", program, phase, str(tmp_path), json.dumps(filters),
+                json.dumps(slow_ids), json.dumps(ordinary_ids),
+            ],
+            check=True,
+            timeout=30,
+        )
+
+    run_phase("shutdown")
+    assert not client.containers.list(all=True, filters=filters)
+    assert len(client.volumes.list(filters=filters)) == len(slow_ids) + len(ordinary_ids)
+
+    run_phase("restore")
+    assert not client.volumes.list(filters=filters)

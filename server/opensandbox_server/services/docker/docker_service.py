@@ -388,11 +388,14 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         sandbox_id: str,
         fallback_mount_keys: Optional[list[str]] = None,
     ) -> Callable[[], None] | None:
-        mount_keys: list[str] = []
         try:
             container = self._get_container_by_sandbox_id(sandbox_id)
         except HTTPException as exc:
             if exc.status_code == status.HTTP_404_NOT_FOUND:
+                labels = self._metadata_store.get_pending_cleanup(sandbox_id)
+                if labels is not None:
+                    self._remove_expiration_tracking(sandbox_id)
+                    return lambda: self._cleanup_removed_sandbox(sandbox_id, labels)
                 return lambda: self._cleanup_missing_expired_sandbox(sandbox_id, fallback_mount_keys)
             else:
                 with self._expiration_lock:
@@ -426,13 +429,17 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             )
             return
 
-        mount_keys_raw = labels.get(SANDBOX_OSSFS_MOUNTS_LABEL, "[]")
         try:
-            parsed_mount_keys = json.loads(mount_keys_raw)
-            if isinstance(parsed_mount_keys, list):
-                mount_keys = [key for key in parsed_mount_keys if isinstance(key, str) and key]
-        except (TypeError, json.JSONDecodeError):
-            mount_keys = []
+            # Save ownership while the container still exists. A removal
+            # response can be lost, or shutdown can interrupt queued cleanup.
+            self._metadata_store.set_pending_cleanup(sandbox_id, labels)
+        except OSError as exc:
+            logger.warning(f"Failed to save expiration cleanup for sandbox {sandbox_id}: {exc}")
+            self._schedule_expiration(
+                sandbox_id, datetime.now(timezone.utc) + timedelta(seconds=30),
+                update_expiration=False,
+            )
+            return
 
         try:
             state = container.attrs.get("State", {})
@@ -445,22 +452,14 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             container.remove(force=True)
         except DockerException as exc:
             logger.warning(f"Failed to remove expired sandbox {sandbox_id}: {exc}")
-            # Re-read ownership on retry: a concurrent DELETE may already
-            # have released the mount references captured by this callback.
             self._schedule_expiration(
                 sandbox_id, datetime.now(timezone.utc) + timedelta(seconds=30),
                 update_expiration=False,
             )
             return
 
-        managed_volumes_raw = labels.get(SANDBOX_MANAGED_VOLUMES_LABEL, "[]")
-        try:
-            managed_volumes: list[str] = json.loads(managed_volumes_raw)
-        except (TypeError, json.JSONDecodeError):
-            managed_volumes = []
-
         self._remove_expiration_tracking(sandbox_id)
-        return lambda: self._cleanup_removed_sandbox(sandbox_id, labels, mount_keys, managed_volumes)
+        return lambda: self._cleanup_removed_sandbox(sandbox_id, labels)
 
     def _cleanup_missing_expired_sandbox(
         self, sandbox_id: str, fallback_mount_keys: Optional[list[str]]
@@ -472,19 +471,29 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             self._release_ossfs_mounts(fallback_mount_keys)
         self._metadata_store.delete(sandbox_id)
 
-    def _cleanup_removed_sandbox(
-        self, sandbox_id: str, labels: dict[str, str], mount_keys: list[str], managed_volumes: list[str]
-    ) -> None:
+    @staticmethod
+    def _read_cleanup_names(labels: dict[str, str], key: str) -> list[str]:
+        try:
+            names = json.loads(labels.get(key, "[]"))
+        except (TypeError, json.JSONDecodeError):
+            return []
+        if isinstance(names, list):
+            return [name for name in names if isinstance(name, str) and name]
+        return []
+
+    def _cleanup_removed_sandbox(self, sandbox_id: str, labels: dict[str, str]) -> None:
         self._cleanup_egress_sidecar(sandbox_id)
         if self._jwks_invalidator is not None:
             self._jwks_invalidator(sandbox_id)
         self._cleanup_windows_oem_volume(sandbox_id, labels)
-        self._release_ossfs_mounts(mount_keys)
-        self._cleanup_managed_volumes(sandbox_id, managed_volumes)
+        self._release_ossfs_mounts(self._read_cleanup_names(labels, SANDBOX_OSSFS_MOUNTS_LABEL))
+        self._cleanup_managed_volumes(
+            sandbox_id, self._read_cleanup_names(labels, SANDBOX_MANAGED_VOLUMES_LABEL)
+        )
         self._metadata_store.delete(sandbox_id)
 
     def _restore_existing_sandboxes(self) -> None:
-        """On startup, restore expiration deadlines for existing containers.
+        """On startup, restore expiration deadlines and pending cleanup.
 
         ``ignore_removed=True`` skips containers removed between the list
         summary and the per-container inspect (same race as ``list_sandboxes``).
@@ -499,22 +508,15 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
 
         restored = 0
         seen_sidecars: set[str] = set()
+        pending_cleanups = self._metadata_store.list_pending_cleanups()
         restored_mount_refs: dict[str, int] = {}
         expired_entries: list[tuple[str, list[str]]] = []
         now = datetime.now(timezone.utc)
 
-        def _parse_and_accumulate_mount_refs(labels: dict) -> list[str]:
-            mount_keys_raw = labels.get(SANDBOX_OSSFS_MOUNTS_LABEL, "[]")
-            try:
-                parsed = json.loads(mount_keys_raw)
-            except (TypeError, json.JSONDecodeError):
-                parsed = []
-            keys: list[str] = []
-            if isinstance(parsed, list):
-                for key in parsed:
-                    if isinstance(key, str) and key:
-                        keys.append(key)
-                        restored_mount_refs[key] = restored_mount_refs.get(key, 0) + 1
+        def _accumulate_mount_refs(labels: dict[str, str]) -> list[str]:
+            keys = self._read_cleanup_names(labels, SANDBOX_OSSFS_MOUNTS_LABEL)
+            for key in keys:
+                restored_mount_refs[key] = restored_mount_refs.get(key, 0) + 1
             return keys
 
         # Pass 1: collect ref counts for ALL sandbox containers (alive + expired)
@@ -531,7 +533,9 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             if not sandbox_id:
                 continue
 
-            mount_keys = _parse_and_accumulate_mount_refs(labels)
+            # A record written before a failed removal must not bypass TTL.
+            pending_cleanups.pop(sandbox_id, None)
+            mount_keys = _accumulate_mount_refs(labels)
 
             expires_at = self._get_tracked_expiration(sandbox_id, labels)
             if expires_at is None:
@@ -552,6 +556,10 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             self._schedule_expiration(sandbox_id, expires_at)
             restored += 1
 
+        for sandbox_id, labels in pending_cleanups.items():
+            _accumulate_mount_refs(labels)
+            self._schedule_expiration(sandbox_id, now, update_expiration=False)
+
         # Populate ref counts before expiring anything so _release_ossfs_mount
         # can properly decrement and unmount.
         with self._ossfs_mount_lock:
@@ -564,7 +572,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             self._expire_sandbox(sandbox_id, fallback_mount_keys=cached_mount_keys)
 
         # Cleanup orphan sidecars (no matching sandbox container)
-        for orphan_id in seen_sidecars:
+        for orphan_id in seen_sidecars - pending_cleanups.keys():
             try:
                 self._get_container_by_sandbox_id(orphan_id)
             except HTTPException as exc:
@@ -1267,16 +1275,6 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     self._jwks_invalidator(sandbox_id)
             raise
         labels = container.attrs.get("Config", {}).get("Labels") or {}
-        mount_keys_raw = labels.get(SANDBOX_OSSFS_MOUNTS_LABEL, "[]")
-        try:
-            mount_keys: list[str] = json.loads(mount_keys_raw)
-        except (TypeError, json.JSONDecodeError):
-            mount_keys = []
-        managed_volumes_raw = labels.get(SANDBOX_MANAGED_VOLUMES_LABEL, "[]")
-        try:
-            managed_volumes: list[str] = json.loads(managed_volumes_raw)
-        except (TypeError, json.JSONDecodeError):
-            managed_volumes = []
         try:
             try:
                 with self._docker_operation("kill sandbox container", sandbox_id):
@@ -1297,7 +1295,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 },
             ) from exc
         self._remove_expiration_tracking(sandbox_id)
-        self._cleanup_removed_sandbox(sandbox_id, labels, mount_keys, managed_volumes)
+        self._cleanup_removed_sandbox(sandbox_id, labels)
 
     def pause_sandbox(self, sandbox_id: str) -> None:
         with self._sandbox_lifecycle_lock(sandbox_id):
