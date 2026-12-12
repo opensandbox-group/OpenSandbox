@@ -203,11 +203,12 @@ func writeUploadStream(target string, r io.Reader) *uploadError {
 	existing, statErr := os.Stat(resolvedTarget)
 	switch {
 	case statErr == nil && !existing.Mode().IsRegular():
-		// A device or a FIFO cannot be staged and renamed over without replacing
-		// the node with a regular file, so refuse them.
+		// A directory, a device or a FIFO cannot be staged and renamed over
+		// without replacing the node with a regular file, so refuse them. The
+		// metadata path is what is wrong, so this is the caller's error.
 		return newUploadError(
-			http.StatusInternalServerError,
-			model.ErrorCodeRuntimeError,
+			http.StatusBadRequest,
+			model.ErrorCodeInvalidFileMetadata,
 			fmt.Sprintf("error opening destination file %s. not a regular file", resolvedTarget),
 		)
 	case statErr == nil:

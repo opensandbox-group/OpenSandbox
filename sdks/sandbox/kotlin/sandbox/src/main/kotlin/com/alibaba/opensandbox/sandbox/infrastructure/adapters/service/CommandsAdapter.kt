@@ -136,13 +136,19 @@ internal class CommandsAdapter(
 
     override fun run(request: RunCommandRequest): Execution {
         val execution = runCommand(request)
-        if (!request.background && execution.complete == null && execution.error == null) {
+        if (!request.background) {
+            requireTerminalEvent(execution)
+        }
+        return execution
+    }
+
+    private fun requireTerminalEvent(execution: Execution) {
+        if (execution.complete == null && execution.error == null) {
             throw SandboxException(
                 message = "Foreground command stream ended without a terminal event",
                 error = SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
             )
         }
-        return execution
     }
 
     private fun runCommand(request: RunCommandRequest): Execution {
@@ -265,6 +271,15 @@ internal class CommandsAdapter(
     }
 
     override fun runInSession(
+        sessionId: String,
+        request: RunInSessionRequest,
+    ): Execution {
+        val execution = runSessionCommand(sessionId, request)
+        requireTerminalEvent(execution)
+        return execution
+    }
+
+    private fun runSessionCommand(
         sessionId: String,
         request: RunInSessionRequest,
     ): Execution {

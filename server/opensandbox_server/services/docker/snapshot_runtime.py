@@ -31,7 +31,7 @@ from fastapi import HTTPException, status
 from requests.exceptions import ConnectTimeout, ReadTimeout
 
 from opensandbox_server.services.constants import SANDBOX_ID_LABEL, SandboxErrorCodes
-from opensandbox_server.services.snapshot_models import SnapshotState
+from opensandbox_server.services.snapshot_models import SnapshotCreateSource, SnapshotState
 from opensandbox_server.services.snapshot_runtime import (
     SnapshotRuntimePreflightError,
     SnapshotRuntimeStatus,
@@ -165,6 +165,7 @@ class DockerSnapshotRuntime:
         *,
         namespace: str | None = None,
         mode: str | None = None,
+        create_source: SnapshotCreateSource | None = None,
     ) -> Optional[SnapshotRuntimeStatus]:
         del mode  # rootfsOnly is rejected in preflight; Docker commits are full.
         return self._create_snapshot(snapshot_id, sandbox_id)
@@ -222,22 +223,6 @@ class DockerSnapshotRuntime:
                 state=SnapshotState.FAILED,
                 reason="snapshot_recovery_missing_image",
                 message="Snapshot creation was interrupted and no snapshot image was found.",
-            )
-        except DockerException as exc:
-            return SnapshotRuntimeStatus(
-                state=SnapshotState.FAILED,
-                reason="snapshot_recovery_inspect_failed",
-                message=f"Failed to inspect snapshot image {image_ref}: {exc}",
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.exception(
-                f"Unexpected error inspecting Docker snapshot image "
-                f"{image_ref} for snapshot {snapshot_id}: {exc}"
-            )
-            return SnapshotRuntimeStatus(
-                state=SnapshotState.FAILED,
-                reason="snapshot_recovery_inspect_failed",
-                message=f"Failed to inspect snapshot image {image_ref}: {exc}",
             )
 
         return SnapshotRuntimeStatus(

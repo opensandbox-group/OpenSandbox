@@ -15,11 +15,13 @@
 package web
 
 import (
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -49,7 +51,24 @@ func ProxyMiddleware() gin.HandlerFunc {
 		}
 
 		r := c.Request
-		w := c.Writer
+		// HTTP/1 is half duplex by default: before the first response write,
+		// the server consumes and closes any unread request body. The
+		// Transport may still be reading that body for the upstream, which
+		// can answer before the body ends, and after a body of declared length
+		// the Transport reads once more to see EOF. That read then fails and
+		// the Transport closes the upstream connection, cutting the response
+		// being streamed back. gin's writer unwraps to the server's, and HTTP/2
+		// is always full duplex.
+		_ = http.NewResponseController(c.Writer).EnableFullDuplex()
+		w := &proxyResponseWriter{ResponseWriter: c.Writer}
+		// Full duplex also turns off the server's announcement that it will
+		// close the connection because the request body is unread, so the
+		// response writer makes it from what has been read of the body.
+		if r.Body != nil && r.ContentLength != 0 {
+			body := &requestBody{ReadCloser: r.Body, size: r.ContentLength}
+			r.Body = body
+			w.requestBody = body
+		}
 
 		rest := strings.TrimPrefix(r.URL.Path, "/proxy/")
 		parts := strings.SplitN(rest, "/", 2)
@@ -121,4 +140,92 @@ func getClientIP(r *http.Request) string {
 		return ip
 	}
 	return r.RemoteAddr
+}
+
+// maxUnreadRequestBody is net/http's maxPostHandlerReadBytes: after the
+// handler, the server reads at most this much more of a request body to reach
+// its end and reuse the connection, and closes the connection otherwise.
+const maxUnreadRequestBody = 256 << 10
+
+// requestBody counts what is read of a request body. The Transport reads it
+// while the handler writes the response, so the count is atomic.
+type requestBody struct {
+	io.ReadCloser
+	size  int64 // the declared length, or -1 when the body has none
+	read  atomic.Int64
+	ended atomic.Bool
+}
+
+func (b *requestBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.read.Add(int64(n))
+	if err == io.EOF {
+		b.ended.Store(true)
+	}
+	return n, err
+}
+
+// closesConnection reports whether the server may close the connection after
+// the response because of what is still unread of the body. In half duplex,
+// the server decides this when the response starts and announces it with
+// Connection: close: when maxUnreadRequestBody or more of a declared length
+// is unread, or when reading up to that much of a chunked body does not reach
+// its end. The proxy cannot read ahead in a chunked body, so any unread part
+// of one counts.
+func (b *requestBody) closesConnection() bool {
+	if b.size < 0 {
+		return !b.ended.Load()
+	}
+	return b.size-b.read.Load() >= maxUnreadRequestBody
+}
+
+// proxyResponseWriter announces Connection: close when the response starts
+// and the request body leaves the connection to be closed.
+type proxyResponseWriter struct {
+	http.ResponseWriter
+	written bool
+	// requestBody is the body of the request being answered, or nil when it
+	// has none.
+	requestBody *requestBody
+}
+
+// commit records that the response starts with code, and has it announce
+// that the connection closes after it when the request body leaves it so.
+func (w *proxyResponseWriter) commit(code int) {
+	w.written = true
+	if code != http.StatusSwitchingProtocols && w.requestBody != nil && w.requestBody.closesConnection() {
+		w.Header().Set("Connection", "close")
+	}
+}
+
+func (w *proxyResponseWriter) WriteHeader(code int) {
+	// A 1xx other than 101 is informational: the final status is still to
+	// come.
+	informational := code >= 100 && code < 200 && code != http.StatusSwitchingProtocols
+	if !w.written && !informational {
+		w.commit(code)
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *proxyResponseWriter) Write(b []byte) (int, error) {
+	if !w.written {
+		w.commit(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+// Flush starts a 200 response when nothing was written yet, as a flush of the
+// server's writer does.
+func (w *proxyResponseWriter) Flush() {
+	if !w.written {
+		w.commit(http.StatusOK)
+	}
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+// Unwrap gives http.ResponseController the writer underneath, for hijacking a
+// WebSocket upgrade and for deadlines.
+func (w *proxyResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }

@@ -52,6 +52,8 @@ func (c *FilesystemController) handleFileError(err error) {
 			model.ErrorCodeFileNotFound,
 			fmt.Sprintf("file not found. %v", err),
 		)
+	} else if errors.Is(err, errDestinationExists) {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
 	} else {
 		c.RespondError(
 			http.StatusInternalServerError,
@@ -442,6 +444,11 @@ func (c *FilesystemController) ReplaceContent() {
 		return
 	}
 
+	if err := validateReplaceItems(request); err != nil {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
+		return
+	}
+
 	var results map[string]model.ReplaceFileContentResult
 	if verbose {
 		results = make(map[string]model.ReplaceFileContentResult)
@@ -476,11 +483,6 @@ func (c *FilesystemController) ReplaceContent() {
 			return
 		}
 		mode := fileInfo.Mode()
-
-		if item.Old == "" {
-			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, "old content must not be empty")
-			return
-		}
 
 		contentStr := string(content)
 		newContent := strings.ReplaceAll(contentStr, item.Old, item.New)

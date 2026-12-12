@@ -520,7 +520,7 @@ The `ConnectionConfig` class manages API server connection settings.
 An explicit `OPEN-SANDBOX-API-KEY` entry in `Headers` takes precedence over `ApiKey` and its environment fallback, regardless of header-name casing. A present-but-empty entry is preserved rather than replaced with the configured key. This also applies to SDK telemetry requests.
 
 ::: info Transfer timeouts
-`RequestTimeoutSeconds` bounds the wait for response headers, not the whole transfer. The deadline starts with the request (so the connect phase is bounded too), is cleared while the request body is written, and is re-armed once the body of the current hop has been sent: a healthy upload or download that keeps making progress is never cut off by it. A download that gets no response headers, or an upload that gets none within the timeout after its body has been sent, fails with a `TaskCanceledException` carrying a `TimeoutException` instead of hanging (the Go SDK's `ResponseHeaderTimeout` contract); a caller cancellation still surfaces as an `OperationCanceledException` with the caller's token. Streaming (SSE) calls are not capped as a whole either: they fail when the response headers or the next stream bytes take longer than `max(RequestTimeoutSeconds, 30s)`. All other calls keep the whole-call request timeout.
+`RequestTimeoutSeconds` bounds the wait for response headers, not the whole transfer. The deadline starts with the request (so the connect phase is bounded too), is cleared while the request body is written, and is re-armed once the body of the current hop has been sent: a healthy upload or download that keeps making progress is never cut off by it. A download that gets no response headers, or an upload that gets none within the timeout after its body has been sent, fails with a `TaskCanceledException` carrying a `TimeoutException` instead of hanging (the Go SDK's `ResponseHeaderTimeout` contract); a caller cancellation still surfaces as an `OperationCanceledException` with the caller's token. Streaming (SSE) calls are not capped as a whole either: they fail when the response headers or the next stream bytes take longer than `max(RequestTimeoutSeconds, 30s)`. All other calls keep the whole-call request timeout. The built-in health check (`IsHealthyAsync` and readiness checks without a custom `HealthCheck`) gives each ping at most 5 seconds, or `RequestTimeoutSeconds` if that is shorter, so a health connection that is accepted but never answered cannot use up the whole readiness budget.
 
 A request body that never finishes being sent, and a response body that stops making progress after the headers have arrived, are bounded only by the `CancellationToken` you pass to the call, so pass one when a transfer needs an end-to-end cap. The upload guarantee assumes the HTTP handler streams the request body (for example `SocketsHttpHandler` on .NET 5+): the default `HttpClientHandler` on .NET Framework buffers the request body before sending it, so a slow but progressing upload can still count against the header timeout there.
 
@@ -602,10 +602,10 @@ var sandbox = await Sandbox.CreateAsync(new SandboxCreateOptions
 
 | Parameter | Description | Default |
 | --- | --- | --- |
-| `Image` | Docker image to use | One of image or snapshot ID |
+| `Image` | Docker image to use | Optional for snapshot restore or pool-only allocation |
 | `TimeoutSeconds` | Automatic termination timeout (server-side TTL) | 10 minutes |
-| `Entrypoint` | Container entrypoint command | `["tail","-f","/dev/null"]` |
-| `Resource` | CPU and memory limits (string map) | `{"cpu":"1","memory":"2Gi"}` |
+| `Entrypoint` | Container entrypoint command | `["tail","-f","/dev/null"]`, provider-defined for pool-only allocation |
+| `Resource` | CPU and memory limits (string map) | `{"cpu":"1","memory":"2Gi"}`, provider-defined for pool-only allocation |
 | `Env` | Environment variables | `{}` |
 | `Metadata` | Custom metadata tags | `{}` |
 | `NetworkPolicy` | Optional outbound network policy (egress) | - |
@@ -622,6 +622,21 @@ var sandbox = await Sandbox.CreateAsync(new SandboxCreateOptions
 | `Platform` | OS/architecture constraint | - |
 | `SecureAccess` | Require endpoint access credentials | `false` |
 | `ManualCleanup` | Disable TTL expiration for image/snapshot creation | `false` |
+
+With a provider that supports pool-only allocation, pass `Extensions` with `"poolRef"` to `Sandbox.CreateAsync()`.
+
+```csharp
+await using var sandbox = await Sandbox.CreateAsync(new SandboxCreateOptions
+{
+    ConnectionConfig = config,
+    Extensions = new Dictionary<string, string>
+    {
+        ["poolRef"] = "python-pool"
+    }
+});
+```
+
+BatchSandbox also accepts `"*"` for controller selection. On Fast Sandbox, `poolRef` selects the resource pool and image-based creates still require an image.
 
 ::: warning
 Metadata keys under `opensandbox.io/` are reserved for system-managed labels and will be rejected by the server.
@@ -675,7 +690,7 @@ await sandbox.PatchEgressRulesAsync(new[]
 
 ### 5. Credential Vault
 
-Credential Vault requires a sandbox-side egress service and is unavailable for template-backed sandboxes. It injects outbound credentials from the egress sidecar while keeping real secrets out of sandbox environment variables, commands, files, and logs. Create the sandbox with `CredentialProxy` enabled, then write credentials and bindings through `sandbox.CredentialVault` or the sandbox helper methods.
+Credential Vault injects outbound credentials at the egress layer while keeping real secrets out of sandbox environment variables, commands, files, and logs. Sidecar-backed sandboxes write directly to the egress sidecar; template-backed sandboxes route `sandbox.CredentialVault` and the sandbox helper methods through the lifecycle `/sandboxes/{sandboxId}/credential-vault` API. Create the sandbox with `CredentialProxy` enabled, then write credentials and bindings through `sandbox.CredentialVault` or the sandbox helper methods.
 
 ```csharp
 var sandbox = await Sandbox.CreateAsync(new SandboxCreateOptions

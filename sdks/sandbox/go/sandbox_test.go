@@ -17,10 +17,12 @@ package opensandbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -32,6 +34,7 @@ func TestSandboxRunCommandRequiresTerminalEvent(t *testing.T) {
 		wantStdout string
 		wantErr    error
 	}{
+		{"empty stream", "", "", ErrIncompleteCommand},
 		{"incomplete stream", `data: {"type":"stdout","text":"partial"}` + "\n\n", "partial", ErrIncompleteCommand},
 		{"execution error without exit code", `data: {"type":"error","error":{"ename":"CommandExecError","evalue":"permission denied"}}` + "\n\n", "", nil},
 	} {
@@ -45,6 +48,150 @@ func TestSandboxRunCommandRequiresTerminalEvent(t *testing.T) {
 			require.ErrorIs(t, err, tt.wantErr)
 			require.NotNil(t, result)
 			require.Equal(t, tt.wantStdout, result.Text())
+		})
+	}
+}
+
+func TestSandboxRunInSessionSSEFaultMatrix(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+
+	for _, tt := range []struct {
+		name           string
+		frames         []string
+		abortMidChunk  bool
+		wantID         string
+		wantStdout     string
+		wantStreamed   []string
+		wantExitCode   *int
+		wantComplete   bool
+		wantExecError  bool
+		wantIncomplete bool
+		wantTransErr   bool
+	}{
+		{
+			name:           "empty_200_eof",
+			frames:         nil,
+			wantIncomplete: true,
+		},
+		{
+			name:           "eof_after_init",
+			frames:         []string{`data: {"type":"init","text":"sess-init","timestamp":1}` + "\n\n"},
+			wantID:         "sess-init",
+			wantIncomplete: true,
+		},
+		{
+			name: "eof_after_partial_stdout",
+			frames: []string{
+				`data: {"type":"init","text":"sess-part","timestamp":1}` + "\n\n",
+				`data: {"type":"stdout","text":"part-1","timestamp":2}` + "\n\n",
+				`data: {"type":"stdout","text":"part-2","timestamp":3}` + "\n\n",
+			},
+			wantID:         "sess-part",
+			wantStdout:     "part-1\npart-2",
+			wantStreamed:   []string{"part-1", "part-2"},
+			wantIncomplete: true,
+		},
+		{
+			name: "complete_after_stdout",
+			frames: []string{
+				`data: {"type":"init","text":"sess-ok","timestamp":1}` + "\n\n",
+				`data: {"type":"stdout","text":"done","timestamp":2}` + "\n\n",
+				`data: {"type":"execution_complete","timestamp":3,"execution_time":4}` + "\n\n",
+			},
+			wantID:       "sess-ok",
+			wantStdout:   "done",
+			wantStreamed: []string{"done"},
+			wantExitCode: intPtr(0),
+			wantComplete: true,
+		},
+		{
+			name: "execution_error_terminal",
+			frames: []string{
+				`data: {"type":"init","text":"sess-err","timestamp":1}` + "\n\n",
+				`data: {"type":"error","error":{"ename":"CommandExecError","evalue":"9","exit_code":9},"timestamp":2}` + "\n\n",
+			},
+			wantID:        "sess-err",
+			wantExitCode:  intPtr(9),
+			wantExecError: true,
+		},
+		{
+			name: "transport_read_error_mid_stream",
+			frames: []string{
+				`data: {"type":"init","text":"sess-drop","timestamp":1}` + "\n\n",
+				`data: {"type":"stdout","text":"partial","timestamp":2}` + "\n\n",
+			},
+			abortMidChunk: true,
+			wantID:        "sess-drop",
+			wantStdout:    "partial",
+			wantStreamed:  []string{"partial"},
+			wantTransErr:  true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests int32
+			var streamed []string
+
+			_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+				atomic.AddInt32(&requests, 1)
+				require.Equal(t, http.MethodPost, r.Method)
+				require.Equal(t, "/session/sess-matrix/run", r.URL.Path)
+
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				flusher, ok := w.(http.Flusher)
+				require.True(t, ok, "ResponseWriter must support http.Flusher")
+				for _, frame := range tt.frames {
+					_, _ = fmt.Fprint(w, frame)
+					flusher.Flush()
+				}
+				if tt.abortMidChunk {
+					hj, ok := w.(http.Hijacker)
+					require.True(t, ok, "ResponseWriter must support http.Hijacker")
+					conn, _, err := hj.Hijack()
+					require.NoError(t, err)
+					_ = conn.Close()
+				}
+			})
+
+			sandbox := &Sandbox{execd: client}
+			handlers := &ExecutionHandlers{
+				OnStdout: func(msg OutputMessage) error {
+					streamed = append(streamed, msg.Text)
+					return nil
+				},
+			}
+
+			result, err := sandbox.RunInSession(
+				context.Background(),
+				"sess-matrix",
+				RunInSessionRequest{Command: "export X=1"},
+				handlers,
+			)
+
+			switch {
+			case tt.wantIncomplete:
+				require.ErrorIs(t, err, ErrIncompleteCommand)
+			case tt.wantTransErr:
+				require.Error(t, err)
+				require.True(t, !errors.Is(err, ErrIncompleteCommand), "transport read error must not be masked as ErrIncompleteCommand")
+			default:
+				require.NoError(t, err)
+			}
+
+			require.NotNil(t, result)
+			require.Equal(t, tt.wantID, result.ID)
+			require.Equal(t, tt.wantStdout, result.Text())
+			require.Equal(t, tt.wantStreamed, streamed)
+			require.Equal(t, tt.wantComplete, result.Complete != nil)
+			require.Equal(t, tt.wantExecError, result.Error != nil)
+			if tt.wantExitCode == nil {
+				require.True(t, result.ExitCode == nil, fmt.Sprintf("ExitCode = %v, want nil", result.ExitCode))
+			} else {
+				require.NotNil(t, result.ExitCode)
+				require.Equal(t, *tt.wantExitCode, *result.ExitCode)
+			}
+			// Session commands mutate shell state and must never be auto-replayed.
+			require.Equal(t, int32(1), atomic.LoadInt32(&requests))
 		})
 	}
 }
@@ -139,6 +286,189 @@ func TestCreateSandboxEntrypointOnWire(t *testing.T) {
 			require.Equal(t, tc.want, string(payload["entrypoint"]))
 		})
 	}
+}
+
+func TestCreateSandboxSnapshotResourcesOnWire(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts SandboxCreateOptions
+		want string
+	}{
+		{"snapshot default", SandboxCreateOptions{SnapshotID: "snap"}, `{"cpu":"1","memory":"2Gi"}`},
+		{"snapshot inherit", SandboxCreateOptions{SnapshotID: "snap", InheritSnapshotResources: true}, ""},
+		{
+			"snapshot partial override",
+			SandboxCreateOptions{
+				SnapshotID:               "snap",
+				InheritSnapshotResources: true,
+				ResourceLimits:           ResourceLimits{"memory": "4Gi"},
+			},
+			`{"memory":"4Gi"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var payload map[string]json.RawMessage
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes" {
+					require.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
+					jsonResponse(w, http.StatusCreated, SandboxInfo{ID: "sbx", Status: SandboxStatus{State: StateRunning}})
+					return
+				}
+				if r.URL.Path == "/v1/sandboxes/sbx" {
+					jsonResponse(w, http.StatusOK, SandboxInfo{ID: "sbx", Status: SandboxStatus{State: StateRunning}})
+					return
+				}
+				jsonResponse(w, http.StatusOK, Endpoint{Endpoint: r.Host})
+			}))
+			defer srv.Close()
+			tc.opts.SkipHealthCheck = true
+			_, err := CreateSandbox(context.Background(), ConnectionConfig{Domain: srv.URL, DisableMetrics: true}, tc.opts)
+			require.NoError(t, err)
+			require.NotNil(t, payload)
+			require.Equal(t, `"snap"`, string(payload["snapshotId"]))
+			require.Equal(t, tc.want, string(payload["resourceLimits"]))
+		})
+	}
+}
+
+func TestCreateSandboxPoolRef(t *testing.T) {
+	t.Run("valid pool configurations and legacy 202 response", func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			opts           SandboxCreateOptions
+			wantImage      bool
+			wantSnapshot   bool
+			wantEntrypoint string
+			wantLimits     string
+			includeRespCmd bool
+		}{
+			{
+				name:           "pool-only",
+				opts:           SandboxCreateOptions{Extensions: map[string]string{"poolRef": "python-pool"}},
+				wantEntrypoint: "",
+				wantLimits:     "",
+			},
+			{
+				name:           "blank-snapshot",
+				opts:           SandboxCreateOptions{SnapshotID: " ", Extensions: map[string]string{"poolRef": "python-pool"}},
+				wantEntrypoint: "",
+				wantLimits:     "",
+			},
+			{
+				name: "explicit-fields",
+				opts: SandboxCreateOptions{
+					Extensions:     map[string]string{"poolRef": "*"},
+					Entrypoint:     []string{"sleep", "30"},
+					ResourceLimits: ResourceLimits{"cpu": "2"},
+				},
+				wantEntrypoint: `["sleep","30"]`,
+				wantLimits:     `{"cpu":"2"}`,
+				includeRespCmd: true,
+			},
+			{
+				name: "image-with-pool",
+				opts: SandboxCreateOptions{
+					Image:      "python:3.11",
+					Extensions: map[string]string{"poolRef": "python-pool"},
+				},
+				wantImage:      true,
+				wantEntrypoint: `["tail","-f","/dev/null"]`,
+				wantLimits:     `{"cpu":"1","memory":"2Gi"}`,
+				includeRespCmd: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var createPayload map[string]json.RawMessage
+				var calls []string
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls = append(calls, r.Method+" "+r.URL.Path)
+					switch {
+					case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes":
+						require.NoError(t, json.NewDecoder(r.Body).Decode(&createPayload))
+						resp := map[string]any{
+							"id":        "allocated-id",
+							"status":    map[string]any{"state": "Running"},
+							"createdAt": "2026-01-01T00:00:00Z",
+						}
+						if tc.includeRespCmd {
+							resp["entrypoint"] = []string{"sleep", "30"}
+						}
+						jsonResponse(w, http.StatusAccepted, resp)
+					case r.Method == http.MethodGet && r.URL.Path == "/v1/sandboxes/allocated-id":
+						jsonResponse(w, http.StatusOK, SandboxInfo{ID: "allocated-id", Status: SandboxStatus{State: StateRunning}})
+					case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/endpoints/"):
+						jsonResponse(w, http.StatusOK, Endpoint{Endpoint: r.Host})
+					case r.Method == http.MethodDelete && r.URL.Path == "/v1/sandboxes/allocated-id":
+						w.WriteHeader(http.StatusNoContent)
+					default:
+						t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+					}
+				}))
+				defer srv.Close()
+
+				opts := tc.opts
+				opts.SkipHealthCheck = true
+				sb, err := CreateSandbox(context.Background(), ConnectionConfig{Domain: srv.URL, DisableMetrics: true}, opts)
+				require.NoError(t, err)
+				require.Equal(t, "allocated-id", sb.ID())
+				require.NoError(t, sb.Kill(context.Background()))
+
+				_, hasImage := createPayload["image"]
+				_, hasSnapshot := createPayload["snapshotId"]
+				require.Equal(t, tc.wantImage, hasImage)
+				require.Equal(t, tc.wantSnapshot, hasSnapshot)
+				require.Equal(t, tc.wantEntrypoint, string(createPayload["entrypoint"]))
+				require.Equal(t, tc.wantLimits, string(createPayload["resourceLimits"]))
+				require.True(t, strings.Contains(strings.Join(calls, ","), "DELETE /v1/sandboxes/allocated-id"), "expected DELETE /v1/sandboxes/allocated-id in %v", calls)
+			})
+		}
+	})
+
+	t.Run("invalid startup sources fail before HTTP", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Fatalf("unexpected HTTP request for invalid options: %s %s", r.Method, r.URL.Path)
+		}))
+		defer srv.Close()
+
+		for _, tc := range []struct {
+			name string
+			opts SandboxCreateOptions
+		}{
+			{"empty", SandboxCreateOptions{}},
+			{"blank-pool", SandboxCreateOptions{Extensions: map[string]string{"poolRef": " "}}},
+			{"snapshot-with-pool", SandboxCreateOptions{SnapshotID: "snap", Extensions: map[string]string{"poolRef": "python-pool"}}},
+			{"image-and-snapshot", SandboxCreateOptions{Image: "python:3.11", SnapshotID: "snap"}},
+			{"inherit-resources-with-pool", SandboxCreateOptions{InheritSnapshotResources: true, Extensions: map[string]string{"poolRef": "python-pool"}}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := CreateSandbox(context.Background(), ConnectionConfig{Domain: srv.URL, DisableMetrics: true}, tc.opts)
+				require.Error(t, err)
+				var invalidErr *InvalidArgumentError
+				require.ErrorAs(t, err, &invalidErr)
+			})
+		}
+	})
+
+	t.Run("missing sandbox id in create response fails", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes" {
+				jsonResponse(w, http.StatusAccepted, map[string]any{
+					"status":    map[string]any{"state": "Running"},
+					"createdAt": "2026-01-01T00:00:00Z",
+				})
+				return
+			}
+			t.Fatalf("unexpected request after missing ID: %s %s", r.Method, r.URL.Path)
+		}))
+		defer srv.Close()
+
+		_, err := CreateSandbox(context.Background(), ConnectionConfig{Domain: srv.URL, DisableMetrics: true}, SandboxCreateOptions{
+			Extensions:      map[string]string{"poolRef": "python-pool"},
+			SkipHealthCheck: true,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "missing sandbox ID")
+	})
 }
 
 func TestSandbox_Kill(t *testing.T) {

@@ -135,6 +135,10 @@ class SQLiteSnapshotRepository:
             clauses.append(f"state IN ({', '.join('?' for _ in query.states)})")
             params.extend(query.states)
 
+        if query.reason is not None:
+            clauses.append("reason = ?")
+            params.append(query.reason)
+
         if query.after_created_at is not None and query.after_id is not None:
             after_created_at = self._datetime_to_str(query.after_created_at)
             clauses.append("(created_at < ? OR (created_at = ? AND id < ?))")
@@ -207,10 +211,17 @@ class SQLiteSnapshotRepository:
         self,
         record: SnapshotRecord,
         expected_state: SnapshotState,
+        *,
+        expected_reason: str | None = None,
     ) -> bool:
+        where_clause = "WHERE id = ? AND state = ?"
+        where_params: tuple[object, ...] = (record.id, expected_state.value)
+        if expected_reason is not None:
+            where_clause += " AND reason = ?"
+            where_params += (expected_reason,)
         with self._connect() as conn:
             cursor = conn.execute(
-                """
+                f"""
                 UPDATE snapshots
                 SET
                     source_sandbox_id = ?,
@@ -225,9 +236,9 @@ class SQLiteSnapshotRepository:
                     last_transition_at = ?,
                     created_at = ?,
                     updated_at = ?
-                WHERE id = ? AND state = ?
+                {where_clause}
                 """,
-                self._to_update_tuple(record) + (record.id, expected_state.value),
+                self._to_update_tuple(record) + where_params,
             )
             return cursor.rowcount == 1
 

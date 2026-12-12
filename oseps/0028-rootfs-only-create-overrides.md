@@ -4,8 +4,8 @@ description: Create a new Fast Sandbox instance from an immutable disk snapshot 
 authors:
   - "@Yeaury"
 creation-date: 2026-11-17
-last-updated: 2026-11-18
-status: implementing
+last-updated: 2026-12-10
+status: implemented
 ---
 
 # OSEP-0028: CPU and Memory Overrides for Rootfs-Only Sandbox Creation

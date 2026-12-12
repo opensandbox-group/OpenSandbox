@@ -29,6 +29,11 @@ import (
 // It is independent of the process nft address sets, whose leases can be
 // refreshed by traffic and do not preserve the original DNS name.
 type HTTPOrigins struct {
+	*httpOriginState
+	withdrawOnly bool
+}
+
+type httpOriginState struct {
 	replyMu      sync.Mutex // orders scoped reply writes and observations without blocking Revoke on I/O
 	mu           sync.Mutex
 	byIP         map[netip.Addr]*originLease
@@ -40,8 +45,9 @@ const maxHTTPOriginIPs = 128
 const maxHTTPOriginTTL = 5 * time.Minute
 
 type originLease struct {
-	host    string // empty while overlapping names make this address ambiguous
-	expires time.Time
+	host       string    // empty while overlapping names make this address ambiguous
+	expires    time.Time // retain the observed name for ambiguity checks
+	grantUntil time.Time // only a fully validated observation may extend a grant
 }
 
 // HTTPDestination pins the DNS association visible at transparent TCP accept.
@@ -52,7 +58,14 @@ type HTTPDestination struct {
 }
 
 func NewHTTPOrigins() *HTTPOrigins {
-	return &HTTPOrigins{byIP: make(map[netip.Addr]*originLease), now: time.Now}
+	return &HTTPOrigins{httpOriginState: &httpOriginState{byIP: make(map[netip.Addr]*originLease), now: time.Now}}
+}
+
+// WithdrawalsOnly observes delivered replies in the same publication order as
+// the full scope. It can withdraw leases and record address sharing, but a
+// positive answer needs a fresh, fully authorized observation to grant a pin.
+func (o *HTTPOrigins) WithdrawalsOnly() *HTTPOrigins {
+	return &HTTPOrigins{httpOriginState: o.httpOriginState, withdrawOnly: true}
 }
 
 // Revoke makes existing connections and in-flight DNS results unusable.
@@ -65,7 +78,7 @@ func (o *HTTPOrigins) Revoke() {
 // Pin takes the original destination from the transparent transport. A zero
 // handle conveys no authority, including when DNS arrives after accept.
 func (o *HTTPOrigins) Pin(original netip.AddrPort) HTTPDestination {
-	if original.Port() != 80 || original.Addr().Zone() != "" {
+	if o.withdrawOnly || original.Port() != 80 || original.Addr().Zone() != "" {
 		return HTTPDestination{}
 	}
 	o.mu.Lock()
@@ -73,7 +86,7 @@ func (o *HTTPOrigins) Pin(original netip.AddrPort) HTTPDestination {
 	ip := original.Addr().Unmap()
 	lease := o.byIP[ip]
 	now := o.now()
-	if lease == nil || lease.host == "" || !now.Before(lease.expires) || now.Before(o.blockedUntil) {
+	if lease == nil || lease.host == "" || !now.Before(lease.grantUntil) || now.Before(o.blockedUntil) {
 		return HTTPDestination{}
 	}
 	return HTTPDestination{ip: ip, lease: lease}
@@ -86,7 +99,7 @@ func (o *HTTPOrigins) Allows(pin HTTPDestination, host string) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	now := o.now()
-	if pin.lease == nil || o.byIP[pin.ip] != pin.lease || now.Before(o.blockedUntil) || !now.Before(pin.lease.expires) {
+	if o.withdrawOnly || pin.lease == nil || o.byIP[pin.ip] != pin.lease || now.Before(o.blockedUntil) || !now.Before(pin.lease.grantUntil) {
 		return false
 	}
 	return host != "" && strings.EqualFold(pin.lease.host, host) && asciiHost(host)
@@ -120,17 +133,27 @@ func (o *HTTPOrigins) observe(query, reply *dns.Msg, received time.Time) {
 		}
 		prior := o.byIP[ip]
 		if prior != nil && now.Before(prior.expires) {
-			if prior.host == host {
-				prior.expires = expiry
-			} else {
+			if prior.host != host {
 				// A reused or shared address cannot identify one plaintext
 				// origin. Replacing the lease permanently fences old pins.
 				if prior.expires.After(expiry) {
 					expiry = prior.expires
 				}
 				o.byIP[ip] = &originLease{expires: expiry}
+				continue
 			}
-			continue
+			prior.expires = expiry
+			if o.withdrawOnly {
+				if expiry.Before(prior.grantUntil) {
+					prior.grantUntil = expiry
+				}
+				continue
+			}
+			if now.Before(prior.grantUntil) {
+				prior.grantUntil = expiry
+				continue
+			}
+			// A fresh grant after expiry must not revive an old connection pin.
 		}
 		if prior == nil && len(o.byIP) == maxHTTPOriginIPs {
 			for addr, lease := range o.byIP {
@@ -150,7 +173,11 @@ func (o *HTTPOrigins) observe(query, reply *dns.Msg, received time.Time) {
 				clear(o.byIP)
 			}
 		}
-		o.byIP[ip] = &originLease{host: host, expires: expiry}
+		lease := &originLease{host: host, expires: expiry}
+		if !o.withdrawOnly {
+			lease.grantUntil = expiry
+		}
+		o.byIP[ip] = lease
 	}
 }
 

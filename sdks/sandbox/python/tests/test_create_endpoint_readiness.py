@@ -22,7 +22,11 @@ import pytest
 
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
-from opensandbox.exceptions import SandboxApiException, SandboxReadyTimeoutException
+from opensandbox.exceptions import (
+    InvalidArgumentException,
+    SandboxApiException,
+    SandboxReadyTimeoutException,
+)
 from opensandbox.sandbox import Sandbox
 from opensandbox.sync.sandbox import SandboxSync
 
@@ -96,6 +100,78 @@ async def test_create_entrypoint_on_wire(sync, options, expected):
         assert "entrypoint" not in payload
     else:
         assert payload["entrypoint"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({"snapshot_id": "snap"}, {"cpu": "1", "memory": "2Gi"}),
+        ({"snapshot_id": "snap", "inherit_snapshot_resources": True}, None),
+        (
+            {
+                "snapshot_id": "snap",
+                "inherit_snapshot_resources": True,
+                "resource": {"memory": "4Gi"},
+            },
+            {"memory": "4Gi"},
+        ),
+    ],
+    ids=["snapshot-default", "snapshot-inherit", "snapshot-partial-override"],
+)
+async def test_create_snapshot_resource_limits_on_wire(sync, options, expected):
+    payloads = []
+    respond = responder([], failures=0)
+
+    def handle(request):
+        if request.method == "POST":
+            payloads.append(json.loads(request.content))
+        return respond(request)
+
+    if sync:
+        connection = ConnectionConfigSync(transport=httpx.MockTransport(handle), disable_metrics=True)
+        with SandboxSync.create(connection_config=connection, skip_health_check=True, **options):
+            pass
+    else:
+        connection = ConnectionConfig(transport=httpx.MockTransport(handle), disable_metrics=True)
+        async with await Sandbox.create(connection_config=connection, skip_health_check=True, **options):
+            pass
+
+    [payload] = payloads
+    assert payload["snapshotId"] == "snap"
+    if expected is None:
+        assert "resourceLimits" not in payload
+    else:
+        assert payload["resourceLimits"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_create_inherit_snapshot_resources_requires_snapshot_id(sync):
+    called = False
+
+    def handle(_request):
+        nonlocal called
+        called = True
+        return httpx.Response(500)
+
+    with pytest.raises(InvalidArgumentException, match="inherit_snapshot_resources requires a snapshot ID"):
+        if sync:
+            SandboxSync.create(
+                extensions={"poolRef": "python-pool"},
+                inherit_snapshot_resources=True,
+                connection_config=ConnectionConfigSync(transport=httpx.MockTransport(handle), disable_metrics=True),
+                skip_health_check=True,
+            )
+        else:
+            await Sandbox.create(
+                extensions={"poolRef": "python-pool"},
+                inherit_snapshot_resources=True,
+                connection_config=ConnectionConfig(transport=httpx.MockTransport(handle), disable_metrics=True),
+                skip_health_check=True,
+            )
+    assert not called
 
 
 @pytest.mark.asyncio

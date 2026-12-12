@@ -477,14 +477,6 @@ func classifyIsolatedDeleteError(err error) (int, model.ErrorCode) {
 	return http.StatusInternalServerError, model.ErrorCodeRuntimeError
 }
 
-func (c *IsolatedSessionController) Diff() {
-	c.RespondError(http.StatusServiceUnavailable, model.ErrorCodeNotSupported, "diff not implemented yet (phase 2)")
-}
-
-func (c *IsolatedSessionController) Commit() {
-	c.RespondError(http.StatusServiceUnavailable, model.ErrorCodeNotSupported, "commit not implemented yet (phase 2)")
-}
-
 func (c *IsolatedSessionController) Capabilities() {
 	hardeningReport := runtime.ReportHardening()
 	hardening := &model.HardeningStatus{
@@ -514,11 +506,9 @@ func (c *IsolatedSessionController) Capabilities() {
 	runtimeInit := &model.RuntimeInitStatus{Version: 1}
 	if isolatedRunner == nil {
 		resp := model.CapabilitiesResponse{
-			Available:       false,
-			CommitSupported: false,
-			DiffSupported:   false,
-			Hardening:       hardening,
-			RuntimeInit:     runtimeInit,
+			Available:   false,
+			Hardening:   hardening,
+			RuntimeInit: runtimeInit,
 		}
 		if isolatedProbeResult != nil {
 			resp.Isolator = isolatedProbeResult.Isolator
@@ -542,15 +532,9 @@ func (c *IsolatedSessionController) Capabilities() {
 		UsernsAvailable:     caps.UsernsAvailable,
 		SetprivNetAvailable: caps.SetprivNetAvailable,
 		UsernsNetAvailable:  caps.UsernsNetAvailable,
-		CommitSupported:     caps.CommitSupported,
-		DiffSupported:       caps.DiffSupported,
 		Hardening:           hardening,
 		RuntimeInit:         runtimeInit,
 	}
-	// Probe results indicate overlay capability, not diff/commit implementation.
-	// Diff and commit are Phase 2; do not advertise them as supported.
-	resp.CommitSupported = false
-	resp.DiffSupported = false
 	c.RespondSuccess(resp)
 }
 

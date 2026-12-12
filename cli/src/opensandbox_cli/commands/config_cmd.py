@@ -221,4 +221,5 @@ def config_set(
     table[field] = _validated_config_value(key, value)
     path.write_text(tomlkit.dumps(document), encoding="utf-8")
 
-    obj.output.success(f"Set {key} = {value}")
+    display_value = _sanitize_config_for_display({field: value})[field]
+    obj.output.success(f"Set {key} = {display_value}")
