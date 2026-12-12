@@ -25,6 +25,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -741,6 +742,9 @@ func (r *PoolReconciler) doAllocate(ctx context.Context, pool *sandboxv1alpha1.P
 
 // getLatestAllocated computes the latest allocated pods for each sandbox by merging current allocation with new pods to allocate.
 func (r *PoolReconciler) getLatestAllocated(ctx context.Context, pool *sandboxv1alpha1.Pool, batchSandboxes []*sandboxv1alpha1.BatchSandbox, toAllocate map[string][]string) map[string][]string {
+	if len(toAllocate) == 0 {
+		return nil
+	}
 	log := logf.FromContext(ctx)
 	sandboxByName := make(map[string]*sandboxv1alpha1.BatchSandbox, len(batchSandboxes))
 	for _, bs := range batchSandboxes {
@@ -767,9 +771,13 @@ func (r *PoolReconciler) getLatestAllocated(ctx context.Context, pool *sandboxv1
 	return toSyncMap
 }
 
-// syncSandboxConcurrently syncs allocation or released state for each sandbox concurrently.
+// syncSandboxConcurrently syncs allocation or released state for each sandbox concurrently
+// using a bounded worker pool so large reconcile batches do not spawn unbounded goroutines.
 // Each sandbox is an independent resource, so concurrent writes are safe.
 func (r *PoolReconciler) syncSandboxConcurrently(ctx context.Context, batchSandboxes []*sandboxv1alpha1.BatchSandbox, toSyncMap map[string][]string, syncFn func(context.Context, *sandboxv1alpha1.BatchSandbox, []string) error, label string) error {
+	if len(toSyncMap) == 0 {
+		return nil
+	}
 	log := logf.FromContext(ctx)
 
 	sandboxByName := make(map[string]*sandboxv1alpha1.BatchSandbox, len(batchSandboxes))
@@ -777,35 +785,55 @@ func (r *PoolReconciler) syncSandboxConcurrently(ctx context.Context, batchSandb
 		sandboxByName[bs.Name] = bs
 	}
 
-	errCh := make(chan error, len(toSyncMap))
-	sem := make(chan struct{}, syncSandboxAllocConcurrency)
-	var wg sync.WaitGroup
+	type syncTask struct {
+		sandbox *sandboxv1alpha1.BatchSandbox
+		pods    []string
+	}
+	tasks := make([]syncTask, 0, len(toSyncMap))
 	for sandboxName, pods := range toSyncMap {
 		sandbox, ok := sandboxByName[sandboxName]
 		if !ok {
 			log.Error(nil, "Sandbox not found for sync "+label, "sandbox", sandboxName)
 			continue
 		}
-		wg.Add(1)
+		tasks = append(tasks, syncTask{sandbox: sandbox, pods: pods})
+	}
+	if len(tasks) == 0 {
+		return nil
+	}
+
+	workers := syncSandboxAllocConcurrency
+	if workers <= 0 {
+		workers = defaultSyncSandboxAllocConcurrency
+	}
+	if workers > len(tasks) {
+		workers = len(tasks)
+	}
+
+	errs := make([]error, len(tasks))
+	var nextIdx atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
 		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			syncStart := time.Now()
-			syncErr := syncFn(ctx, sandbox, pods)
-			recordAllocatorSyncSingleAllocResultDuration(ctx, sandbox, time.Since(syncStart), syncErr)
-			if syncErr != nil {
-				log.Error(syncErr, "Failed to sync sandbox "+label, "sandbox", sandbox.Name)
-				errCh <- syncErr
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(tasks) {
+					return
+				}
+				task := tasks[idx]
+				syncStart := time.Now()
+				syncErr := syncFn(ctx, task.sandbox, task.pods)
+				recordAllocatorSyncSingleAllocResultDuration(ctx, task.sandbox, time.Since(syncStart), syncErr)
+				if syncErr != nil {
+					log.Error(syncErr, "Failed to sync sandbox "+label, "sandbox", task.sandbox.Name)
+					errs[idx] = syncErr
+				}
 			}
 		}()
 	}
 	wg.Wait()
-	close(errCh)
-	var errs []error
-	for err := range errCh {
-		errs = append(errs, err)
-	}
 	return gerrors.Join(errs...)
 }
 

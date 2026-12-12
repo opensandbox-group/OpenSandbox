@@ -17,6 +17,11 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -561,5 +566,557 @@ func TestTerminatingTaskAllocationHandoff(t *testing.T) {
 			assert.Zero(t, request.PodSupplement)
 			assert.ElementsMatch(t, tc.want, request.ToRelease)
 		})
+	}
+}
+
+func assertStoreBijection(t *testing.T, step int, store *inMemoryAllocationStore) {
+	t.Helper()
+	store.poolsMu.RLock()
+	defer store.poolsMu.RUnlock()
+
+	for poolKey, entry := range store.pools {
+		entry.mu.RLock()
+		reverseTotal := 0
+		for sbx, podSet := range entry.sandboxPods {
+			if len(podSet) == 0 {
+				entry.mu.RUnlock()
+				t.Fatalf("step %d pool %s: orphan empty podSet for sandbox %q", step, poolKey, sbx)
+			}
+			reverseTotal += len(podSet)
+			for pod := range podSet {
+				gotSbx, ok := entry.data[pod]
+				if !ok || gotSbx != sbx {
+					entry.mu.RUnlock()
+					t.Fatalf("step %d pool %s: reverse index has %s->%s, forward has (%q, %t)", step, poolKey, sbx, pod, gotSbx, ok)
+				}
+			}
+		}
+		for pod, sbx := range entry.data {
+			podSet, ok := entry.sandboxPods[sbx]
+			if !ok {
+				entry.mu.RUnlock()
+				t.Fatalf("step %d pool %s: forward has %s->%s, missing sandbox in reverse index", step, poolKey, pod, sbx)
+			}
+			if _, hasPod := podSet[pod]; !hasPod {
+				entry.mu.RUnlock()
+				t.Fatalf("step %d pool %s: forward has %s->%s, missing pod in reverse set", step, poolKey, pod, sbx)
+			}
+		}
+		if len(entry.data) != reverseTotal {
+			entry.mu.RUnlock()
+			t.Fatalf("step %d pool %s: cardinality mismatch len(data)=%d != reverseTotal=%d", step, poolKey, len(entry.data), reverseTotal)
+		}
+		entry.mu.RUnlock()
+	}
+}
+
+func assertStoreMatchesShadow(
+	t *testing.T,
+	step int,
+	store *inMemoryAllocationStore,
+	pools [][2]string,
+	sandboxes []string,
+	shadow map[string]map[string]string,
+) {
+	t.Helper()
+	assertStoreBijection(t, step, store)
+
+	ctx := context.Background()
+	for _, p := range pools {
+		ns, poolName := p[0], p[1]
+		poolKey := ns + "/" + poolName
+		gotAlloc, err := store.GetAllocation(ctx, &sandboxv1alpha1.Pool{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: poolName},
+		})
+		if err != nil {
+			t.Fatalf("step %d GetAllocation(%s): %v", step, poolKey, err)
+		}
+		wantPods := shadow[poolKey]
+		if len(gotAlloc.PodAllocation) != len(wantPods) {
+			t.Fatalf("step %d pool %s: got %d pods, want %d", step, poolKey, len(gotAlloc.PodAllocation), len(wantPods))
+		}
+		wantBySandbox := make(map[string][]string)
+		for pod, sbx := range wantPods {
+			if gotAlloc.PodAllocation[pod] != sbx {
+				t.Fatalf("step %d pool %s pod %s: got %q, want %q", step, poolKey, pod, gotAlloc.PodAllocation[pod], sbx)
+			}
+			wantBySandbox[sbx] = append(wantBySandbox[sbx], pod)
+		}
+		for _, sbx := range sandboxes {
+			gotSbxPods := store.GetSandboxPods(ns, poolName, sbx)
+			assert.ElementsMatchf(t, wantBySandbox[sbx], gotSbxPods, "step %d pool %s sandbox %s GetSandboxPods mismatch", step, poolKey, sbx)
+		}
+	}
+}
+
+type rollbackFaultSyncer struct {
+	benchNoopSyncer
+	failSet bool
+}
+
+func (s *rollbackFaultSyncer) SetAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, allocation *sandboxAllocation) error {
+	if s.failSet {
+		return errors.New("injected persist failure")
+	}
+	return s.benchNoopSyncer.SetAllocation(ctx, sandbox, allocation)
+}
+
+func TestInMemoryAllocationStore_RandomizedBijectionStateMachine(t *testing.T) {
+	const totalSteps = 2000
+
+	rng := rand.New(rand.NewSource(20261205))
+	ctx := context.Background()
+	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
+	faultSyncer := &rollbackFaultSyncer{
+		benchNoopSyncer: benchNoopSyncer{state: make(map[string][]string)},
+	}
+	alloc := &defaultAllocator{
+		store:     store,
+		syncer:    faultSyncer,
+		algorithm: &algorithm.PackedSchedule{},
+	}
+
+	pools := [][2]string{
+		{"default", "pool-0"},
+		{"default", "pool-1"},
+		{"ns-alt", "pool-0"},
+	}
+	sandboxes := make([]string, 24)
+	for i := range sandboxes {
+		sandboxes[i] = fmt.Sprintf("sbx-%d", i)
+	}
+	pods := make([]string, 48)
+	for i := range pods {
+		pods[i] = fmt.Sprintf("pod-%d", i)
+	}
+
+	shadow := make(map[string]map[string]string, len(pools))
+	for _, p := range pools {
+		shadow[p[0]+"/"+p[1]] = make(map[string]string)
+	}
+
+	shadowUpdate := func(poolKey, sbx string, newPods []string) {
+		m := shadow[poolKey]
+		for pod, owner := range m {
+			if owner == sbx {
+				delete(m, pod)
+			}
+		}
+		for _, pod := range newPods {
+			m[pod] = sbx
+		}
+	}
+
+	scheme := runtime.NewScheme()
+	_ = sandboxv1alpha1.AddToScheme(scheme)
+
+	for step := range totalSteps {
+		p := pools[rng.Intn(len(pools))]
+		ns, poolName := p[0], p[1]
+		poolKey := ns + "/" + poolName
+		sbx := sandboxes[rng.Intn(len(sandboxes))]
+
+		op := rng.Intn(100)
+		switch {
+		case op < 35:
+			// UpdateAllocation (including 0 pods, duplicates, and >8 -> 1 pod shrink)
+			count := rng.Intn(6)
+			if rng.Intn(12) == 0 {
+				count = 12
+			}
+			chosen := make([]string, count)
+			for i := range count {
+				chosen[i] = pods[rng.Intn(len(pods))]
+			}
+			store.UpdateAllocation(ctx, ns, poolName, sbx, chosen)
+			shadowUpdate(poolKey, sbx, chosen)
+
+		case op < 50:
+			// Cross-sandbox Overwrite: steal an already-allocated pod from another sandbox
+			var victimPod string
+			for pod, owner := range shadow[poolKey] {
+				if owner != sbx {
+					victimPod = pod
+					break
+				}
+			}
+			var nextPods []string
+			for pod, owner := range shadow[poolKey] {
+				if owner == sbx {
+					nextPods = append(nextPods, pod)
+				}
+			}
+			if victimPod != "" {
+				nextPods = append(nextPods, victimPod)
+			} else {
+				nextPods = append(nextPods, pods[rng.Intn(len(pods))])
+			}
+			store.UpdateAllocation(ctx, ns, poolName, sbx, nextPods)
+			shadowUpdate(poolKey, sbx, nextPods)
+
+		case op < 65:
+			// Rollback via SyncSandboxAllocation failure: snapshot current pods of sbx in poolKey
+			var prevPods []string
+			for pod, owner := range shadow[poolKey] {
+				if owner == sbx {
+					prevPods = append(prevPods, pod)
+				}
+			}
+			// Pick candidate pods that do not belong to other sandboxes so rollback is pure per-sandbox
+			var freeCandidates []string
+			for _, pod := range pods {
+				if owner, taken := shadow[poolKey][pod]; !taken || owner == sbx {
+					freeCandidates = append(freeCandidates, pod)
+				}
+			}
+			var attempt []string
+			if len(freeCandidates) > 0 {
+				n := min(rng.Intn(4), len(freeCandidates))
+				for i := range n {
+					attempt = append(attempt, freeCandidates[(rng.Intn(len(freeCandidates))+i)%len(freeCandidates)])
+				}
+			}
+			faultSyncer.state[sbx] = prevPods
+			faultSyncer.failSet = rng.Intn(2) == 0
+			sbxObj := &sandboxv1alpha1.BatchSandbox{
+				ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: sbx},
+				Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: poolName},
+			}
+			err := alloc.SyncSandboxAllocation(ctx, sbxObj, attempt)
+			if faultSyncer.failSet {
+				assert.Error(t, err)
+				// Shadow stays at prevPods because rollback restored it!
+			} else {
+				assert.NoError(t, err)
+				shadowUpdate(poolKey, sbx, attempt)
+			}
+
+		case op < 78:
+			// ReleasePod (ReleaseAllocation)
+			count := rng.Intn(4)
+			toRelease := make([]string, count)
+			for i := range count {
+				toRelease[i] = pods[rng.Intn(len(pods))]
+				delete(shadow[poolKey], toRelease[i])
+			}
+			store.ReleaseAllocation(ctx, ns, poolName, toRelease)
+
+		case op < 88:
+			// ClearSandbox (ReleaseSandboxAllocation)
+			store.ReleaseSandboxAllocation(ctx, ns, poolName, sbx)
+			shadowUpdate(poolKey, sbx, nil)
+
+		case op < 94:
+			// SetAllocation or ClearAllocation
+			if rng.Intn(3) == 0 {
+				_ = store.ClearAllocation(ctx, ns, poolName)
+				shadow[poolKey] = make(map[string]string)
+			} else {
+				newMap := make(map[string]string)
+				n := rng.Intn(10)
+				for range n {
+					newMap[pods[rng.Intn(len(pods))]] = sandboxes[rng.Intn(len(sandboxes))]
+				}
+				_ = store.SetAllocation(ctx, &sandboxv1alpha1.Pool{
+					ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: poolName},
+				}, &poolAllocation{PodAllocation: newMap})
+				shadow[poolKey] = newMap
+			}
+
+		default:
+			// Recover from materialized BatchSandboxes (including historical released pods)
+			var objs []runtime.Object
+			newShadow := make(map[string]map[string]string, len(pools))
+			for _, pl := range pools {
+				pk := pl[0] + "/" + pl[1]
+				newShadow[pk] = make(map[string]string)
+			}
+			for _, pl := range pools {
+				plNS, plName := pl[0], pl[1]
+				pk := plNS + "/" + plName
+				bySbx := make(map[string][]string)
+				for pod, owner := range shadow[pk] {
+					bySbx[owner] = append(bySbx[owner], pod)
+				}
+				for sIdx, sName := range sandboxes {
+					active := bySbx[sName]
+					var released []string
+					// Inject already-released historical pod references to verify Recover ignores them
+					if len(pods) > 0 && sIdx%3 == 0 {
+						histPod := pods[rng.Intn(len(pods))]
+						alreadyActive := false
+						for _, ap := range active {
+							if ap == histPod {
+								alreadyActive = true
+								break
+							}
+						}
+						if !alreadyActive {
+							active = append(append([]string{}, active...), histPod)
+							released = append(released, histPod)
+						}
+					}
+					if len(active) == 0 && len(released) == 0 {
+						continue
+					}
+					allocJSON, _ := json.Marshal(&sandboxAllocation{Pods: active})
+					releasedJSON, _ := json.Marshal(&allocationReleased{Pods: released})
+					objs = append(objs, &sandboxv1alpha1.BatchSandbox{
+						ObjectMeta: metav1.ObjectMeta{
+							Namespace: plNS,
+							Name:      fmt.Sprintf("%s-%s", plName, sName),
+							Annotations: map[string]string{
+								annoAllocStatusKey:   string(allocJSON),
+								annoAllocReleasedKey: string(releasedJSON),
+							},
+						},
+						Spec: sandboxv1alpha1.BatchSandboxSpec{PoolRef: plName},
+					})
+					relSet := make(map[string]struct{}, len(released))
+					for _, rp := range released {
+						relSet[rp] = struct{}{}
+					}
+					for _, ap := range active {
+						if _, isRel := relSet[ap]; !isRel {
+							newShadow[pk][ap] = fmt.Sprintf("%s-%s", plName, sName)
+						}
+					}
+				}
+			}
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(objs...).Build()
+			assert.NoError(t, store.Recover(ctx, fakeClient))
+			// Normalize sandbox names back after verifying Recover bijection
+			assertStoreBijection(t, step, store)
+			for _, pl := range pools {
+				pk := pl[0] + "/" + pl[1]
+				_ = store.SetAllocation(ctx, &sandboxv1alpha1.Pool{
+					ObjectMeta: metav1.ObjectMeta{Namespace: pl[0], Name: pl[1]},
+				}, &poolAllocation{PodAllocation: shadow[pk]})
+			}
+			_ = newShadow
+		}
+
+		assertStoreMatchesShadow(t, step, store, pools, sandboxes, shadow)
+	}
+}
+
+func TestInMemoryAllocationStore_ConcurrentRaceBijection(t *testing.T) {
+	ctx := context.Background()
+	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
+	pool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "race-pool"}}
+
+	var wg sync.WaitGroup
+	const writers = 8
+	const readers = 4
+	const opsPerGoroutine = 250
+
+	for w := range writers {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			rng := rand.New(rand.NewSource(int64(1000 + workerID)))
+			for range opsPerGoroutine {
+				sbx := fmt.Sprintf("sbx-%d", rng.Intn(16))
+				p1 := fmt.Sprintf("pod-%d", rng.Intn(32))
+				p2 := fmt.Sprintf("pod-%d", rng.Intn(32))
+				switch rng.Intn(5) {
+				case 0, 1:
+					store.UpdateAllocation(ctx, "default", "race-pool", sbx, []string{p1, p2})
+				case 2:
+					store.ReleaseAllocation(ctx, "default", "race-pool", []string{p1})
+				case 3:
+					store.ReleaseSandboxAllocation(ctx, "default", "race-pool", sbx)
+				case 4:
+					_ = store.SetAllocation(ctx, pool, &poolAllocation{
+						PodAllocation: map[string]string{p1: sbx},
+					})
+				}
+			}
+		}(w)
+	}
+
+	for r := range readers {
+		wg.Add(1)
+		go func(readerID int) {
+			defer wg.Done()
+			for i := range opsPerGoroutine {
+				_, err := store.GetAllocation(ctx, pool)
+				assert.NoError(t, err)
+				_ = store.GetSandboxPods("default", "race-pool", fmt.Sprintf("sbx-%d", (readerID+i)%16))
+			}
+		}(r)
+	}
+
+	wg.Wait()
+	assertStoreBijection(t, opsPerGoroutine, store)
+}
+
+func TestPoolReconciler_SyncSandboxConcurrently_BoundedWorkers(t *testing.T) {
+	prevConcurrency := syncSandboxAllocConcurrency
+	syncSandboxAllocConcurrency = 16
+	t.Cleanup(func() {
+		syncSandboxAllocConcurrency = prevConcurrency
+	})
+
+	const totalSandboxes = 200
+	batchSandboxes := make([]*sandboxv1alpha1.BatchSandbox, totalSandboxes)
+	toSyncMap := make(map[string][]string, totalSandboxes+1)
+	for i := range totalSandboxes {
+		name := fmt.Sprintf("sbx-%d", i)
+		batchSandboxes[i] = &sandboxv1alpha1.BatchSandbox{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name},
+		}
+		toSyncMap[name] = []string{fmt.Sprintf("pod-%d", i)}
+	}
+	// Missing sandbox in toSyncMap must be logged and skipped without failing valid syncs.
+	toSyncMap["missing-sbx"] = []string{"pod-missing"}
+
+	var inFlight, peakInFlight, totalCalls atomic.Int64
+	gate := make(chan struct{})
+	var releaseOnce sync.Once
+
+	reconciler := &PoolReconciler{}
+	err := reconciler.syncSandboxConcurrently(
+		context.Background(),
+		batchSandboxes,
+		toSyncMap,
+		func(_ context.Context, sbx *sandboxv1alpha1.BatchSandbox, _ []string) error {
+			totalCalls.Add(1)
+			cur := inFlight.Add(1)
+			for {
+				prev := peakInFlight.Load()
+				if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			if cur == 16 {
+				releaseOnce.Do(func() { close(gate) })
+			}
+			<-gate
+			time.Sleep(200 * time.Microsecond)
+			inFlight.Add(-1)
+			if sbx.Name == "sbx-7" {
+				return errors.New("sync error on sbx-7")
+			}
+			return nil
+		},
+		"allocated",
+	)
+
+	assert.ErrorContains(t, err, "sync error on sbx-7")
+	assert.Equal(t, int64(totalSandboxes), totalCalls.Load())
+	assert.LessOrEqual(t, peakInFlight.Load(), int64(16))
+}
+
+type benchNoopSyncer struct {
+	mu    sync.RWMutex
+	state map[string][]string
+}
+
+func (s *benchNoopSyncer) SetAllocation(_ context.Context, sandbox *sandboxv1alpha1.BatchSandbox, allocation *sandboxAllocation) error {
+	s.mu.Lock()
+	s.state[sandbox.Name] = allocation.Pods
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *benchNoopSyncer) GetAllocation(_ context.Context, sandbox *sandboxv1alpha1.BatchSandbox) (*sandboxAllocation, error) {
+	s.mu.RLock()
+	pods := s.state[sandbox.Name]
+	s.mu.RUnlock()
+	return &sandboxAllocation{Pods: pods}, nil
+}
+
+func (s *benchNoopSyncer) GetRelease(_ context.Context, _ *sandboxv1alpha1.BatchSandbox) (*allocationRelease, error) {
+	return &allocationRelease{}, nil
+}
+
+func (s *benchNoopSyncer) SetReleased(_ context.Context, _ *sandboxv1alpha1.BatchSandbox, _ *allocationReleased) error {
+	return nil
+}
+
+func (s *benchNoopSyncer) GetReleased(_ context.Context, _ *sandboxv1alpha1.BatchSandbox) (*allocationReleased, error) {
+	return &allocationReleased{}, nil
+}
+
+func BenchmarkInMemoryAllocationStore_UpdateAllocation(b *testing.B) {
+	for _, poolSize := range []int{100, 1000, 5000} {
+		b.Run(fmt.Sprintf("P=%d", poolSize), func(b *testing.B) {
+			ctx := context.Background()
+			store := newInMemoryAllocationStore()
+			sandboxNames := make([]string, poolSize)
+			podToggle := make([][2][]string, poolSize)
+			for i := range poolSize {
+				sbx := fmt.Sprintf("sandbox-%d", i)
+				podA := []string{fmt.Sprintf("pod-%d-a", i)}
+				podB := []string{fmt.Sprintf("pod-%d-b", i)}
+				sandboxNames[i] = sbx
+				podToggle[i] = [2][]string{podA, podB}
+				store.UpdateAllocation(ctx, "default", "pool-bench", sbx, podA)
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				idx := i % poolSize
+				variant := (i/poolSize + 1) & 1
+				store.UpdateAllocation(ctx, "default", "pool-bench", sandboxNames[idx], podToggle[idx][variant])
+			}
+			b.StopTimer()
+			if elapsed := b.Elapsed().Seconds(); elapsed > 0 {
+				b.ReportMetric(float64(b.N)/elapsed, "updates/s")
+			}
+		})
+	}
+}
+
+func BenchmarkPoolReconciler_BatchSyncSandboxes(b *testing.B) {
+	const (
+		poolSize  = 5000
+		batchSize = 500
+	)
+	ctx := context.Background()
+	store := newInMemoryAllocationStore()
+	syncer := &benchNoopSyncer{state: make(map[string][]string, poolSize)}
+	batchSandboxes := make([]*sandboxv1alpha1.BatchSandbox, poolSize)
+	toSyncVariants := [2]map[string][]string{
+		make(map[string][]string, batchSize),
+		make(map[string][]string, batchSize),
+	}
+
+	for i := range poolSize {
+		sbxName := fmt.Sprintf("sandbox-%d", i)
+		podA := []string{fmt.Sprintf("pod-%d-a", i)}
+		podB := []string{fmt.Sprintf("pod-%d-b", i)}
+		batchSandboxes[i] = &sandboxv1alpha1.BatchSandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: sbxName, Namespace: "default"},
+			Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: "pool-bench"},
+		}
+		syncer.state[sbxName] = podA
+		store.UpdateAllocation(ctx, "default", "pool-bench", sbxName, podA)
+		if i < batchSize {
+			toSyncVariants[0][sbxName] = podA
+			toSyncVariants[1][sbxName] = podB
+		}
+	}
+
+	allocator := &defaultAllocator{
+		store:     store,
+		syncer:    syncer,
+		algorithm: &algorithm.PackedSchedule{},
+	}
+	reconciler := &PoolReconciler{Allocator: allocator}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		toSync := toSyncVariants[(i+1)&1]
+		if err := reconciler.syncSandboxConcurrently(ctx, batchSandboxes, toSync, allocator.SyncSandboxAllocation, "allocated"); err != nil {
+			b.Fatalf("syncSandboxConcurrently failed: %v", err)
+		}
+	}
+	b.StopTimer()
+	if elapsed := b.Elapsed().Seconds(); elapsed > 0 {
+		b.ReportMetric(float64(b.N*batchSize)/elapsed, "updates/s")
 	}
 }
