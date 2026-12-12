@@ -55,6 +55,14 @@ type poolRejection struct {
 	FailureCodes []string
 }
 
+// Evaluation describes a snapshot assignment. Scores contain only eligible
+// pools, and PoolName is empty when no pool is eligible.
+type Evaluation struct {
+	PoolName   string
+	Scores     map[string]float64
+	Rejections []poolRejection
+}
+
 // NoEligiblePoolError is returned when no pool passes all predicates.
 type NoEligiblePoolError struct {
 	SandboxName string

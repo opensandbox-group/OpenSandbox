@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: List
+items:
+  - apiVersion: sandbox.opensandbox.io/v1alpha1
+    kind: Pool
+    metadata:
+      name: pool-b
+      namespace: sandboxes
+    spec:
+      capacitySpec:
+        poolMax: 8
+    status:
+      allocated: 2
+      total: 8
+  - apiVersion: sandbox.opensandbox.io/v1alpha1
+    kind: Pool
+    metadata:
+      name: pool-a
+      namespace: sandboxes
+    spec:
+      capacitySpec:
+        poolMax: 8
+    status:
+      allocated: 2
+      total: 8

@@ -30,44 +30,64 @@ func NewDefaultAssigner(profile *Profile) assigner {
 }
 
 func (a *defaultAssigner) AssignPool(ctx context.Context, sbx *sandboxv1alpha1.BatchSandbox, pools []*sandboxv1alpha1.Pool) (string, error) {
+	result, err := a.evaluate(ctx, sbx, pools, nil)
+	if err != nil {
+		return "", err
+	}
+	if len(result.Rejections) == len(pools) {
+		return "", &NoEligiblePoolError{
+			SandboxName: sbx.Name,
+			TotalPools:  len(pools),
+			Rejections:  result.Rejections,
+		}
+	}
+	return result.PoolName, nil
+}
+
+// EvaluatePoolAssignment evaluates a profile against local snapshots. A result
+// with no eligible pools is valid. An error means plugin construction failed.
+func EvaluatePoolAssignment(ctx context.Context, profile *Profile, sbx *sandboxv1alpha1.BatchSandbox, pools []*sandboxv1alpha1.Pool) (Evaluation, error) {
+	a := defaultAssigner{profile: profile}
+	return a.evaluate(ctx, sbx, pools, make(map[string]float64))
+}
+
+func (a *defaultAssigner) evaluate(ctx context.Context, sbx *sandboxv1alpha1.BatchSandbox, pools []*sandboxv1alpha1.Pool, scores map[string]float64) (Evaluation, error) {
 	predicates, err := newPredicates(a.profile)
 	if err != nil {
-		return "", fmt.Errorf("failed to create predicates: %w", err)
+		return Evaluation{}, fmt.Errorf("failed to create predicates: %w", err)
 	}
 	scorers, err := newScorers(a.profile)
 	if err != nil {
-		return "", fmt.Errorf("failed to create scorers: %w", err)
+		return Evaluation{}, fmt.Errorf("failed to create scorers: %w", err)
 	}
 
+	result := Evaluation{Scores: scores}
 	var candidates []*sandboxv1alpha1.Pool
-	var rejections []poolRejection
 	for _, pool := range pools {
 		if rejection := a.collectRejections(ctx, sbx, pool, predicates); len(rejection.Reasons) > 0 {
 			rejection.PoolName = pool.Name
-			rejections = append(rejections, rejection)
+			result.Rejections = append(result.Rejections, rejection)
 		} else {
 			candidates = append(candidates, pool)
 		}
 	}
 
-	if len(candidates) == 0 {
-		return "", &NoEligiblePoolError{
-			SandboxName: sbx.Name,
-			TotalPools:  len(pools),
-			Rejections:  rejections,
-		}
-	}
-
-	best := candidates[0]
-	bestScore := a.weightedScore(ctx, sbx, best, scorers)
-	for _, pool := range candidates[1:] {
+	var best *sandboxv1alpha1.Pool
+	var bestScore float64
+	for _, pool := range candidates {
 		score := a.weightedScore(ctx, sbx, pool, scorers)
-		if score > bestScore || (score == bestScore && pool.Name < best.Name) {
+		if scores != nil {
+			scores[pool.Name] = score
+		}
+		if best == nil || score > bestScore || (score == bestScore && pool.Name < best.Name) {
 			best = pool
 			bestScore = score
 		}
 	}
-	return best.Name, nil
+	if best != nil {
+		result.PoolName = best.Name
+	}
+	return result, nil
 }
 
 func (a *defaultAssigner) collectRejections(ctx context.Context, sbx *sandboxv1alpha1.BatchSandbox, pool *sandboxv1alpha1.Pool, predicates []Predicate) poolRejection {

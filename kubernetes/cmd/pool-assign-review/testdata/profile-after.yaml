@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pool-assign-profiles
+  namespace: opensandbox-system
+data:
+  profiles: |
+    [
+      {
+        "name": "default",
+        "plugins": {
+          "predicate": ["capacity"],
+          "score": [{"name": "resbalance", "weight": 0}]
+        },
+        "pluginConf": [{"name": "resbalance", "args": {"strategy": "LeastAllocated"}}]
+      }
+    ]

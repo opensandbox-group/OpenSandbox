@@ -17,6 +17,7 @@ package assign
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"sync"
 	"time"
@@ -138,12 +139,12 @@ func (r *profileStoreRunnable) Start(ctx context.Context) error {
 }
 
 func (s *ProfileStore) LoadFromConfigMap(cm *corev1.ConfigMap) error {
-	raw, ok := cm.Data["profiles"]
-	if !ok || raw == "" {
+	raw := cm.Data["profiles"]
+	if raw == "" {
 		return s.LoadDefault()
 	}
-	var profiles []Profile
-	if err := json.Unmarshal([]byte(raw), &profiles); err != nil {
+	profiles, err := decodeProfiles(raw)
+	if err != nil {
 		return s.LoadDefault()
 	}
 	s.mu.Lock()
@@ -153,6 +154,36 @@ func (s *ProfileStore) LoadFromConfigMap(cm *corev1.ConfigMap) error {
 		s.profiles[profiles[i].Name] = &profiles[i]
 	}
 	return nil
+}
+
+func decodeProfiles(raw string) ([]Profile, error) {
+	var profiles []Profile
+	err := json.Unmarshal([]byte(raw), &profiles)
+	return profiles, err
+}
+
+// LoadReviewProfile reads the explicit default profile from a snapshot ConfigMap.
+func LoadReviewProfile(cm *corev1.ConfigMap) (*Profile, error) {
+	if cm.Name != profileConfigMapName {
+		return nil, fmt.Errorf("metadata.name must be %q, got %q", profileConfigMapName, cm.Name)
+	}
+	profiles, err := decodeProfiles(cm.Data["profiles"])
+	if err != nil {
+		return nil, fmt.Errorf("data.profiles: %w", err)
+	}
+	var profile *Profile
+	for i := range profiles {
+		if profiles[i].Name == DefaultProfileName {
+			if profile != nil {
+				return nil, fmt.Errorf("data.profiles: duplicate %q profile", DefaultProfileName)
+			}
+			profile = &profiles[i]
+		}
+	}
+	if profile == nil {
+		return nil, fmt.Errorf("data.profiles: missing explicit %q profile", DefaultProfileName)
+	}
+	return profile, nil
 }
 
 func (s *ProfileStore) GetProfile(name string) *Profile {
