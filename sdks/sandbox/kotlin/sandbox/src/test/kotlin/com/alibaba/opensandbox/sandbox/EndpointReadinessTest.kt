@@ -35,6 +35,7 @@ import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.net.InetAddress
 import java.time.Duration
 import java.util.concurrent.atomic.AtomicReference
 
@@ -88,11 +89,17 @@ class EndpointReadinessTest {
         status: Int = 404,
     ) = SandboxApiException("starting", statusCode = status, error = SandboxError(code))
 
+    private fun localConnectionConfig(server: MockWebServer): ConnectionConfig =
+        ConnectionConfig.builder()
+            .domain("http://127.0.0.1:${server.port}")
+            .addHeader(ClientIpDetector.CLIENT_IP_HEADER, "127.0.0.1")
+            .build()
+
     @Test
     fun `connect and resume wait for egress without refetching execd`() {
         for (resume in listOf(false, true)) {
             MockWebServer().use { server ->
-                server.start()
+                server.start(InetAddress.getByName("127.0.0.1"), 0)
                 if (resume) server.enqueue(MockResponse().setResponseCode(204))
                 val endpoint = """{"endpoint":"localhost:44772","headers":{"token":"new"}}"""
                 server.enqueue(MockResponse().setBody(endpoint))
@@ -102,7 +109,7 @@ class EndpointReadinessTest {
                     )
                 }
                 server.enqueue(MockResponse().setBody(endpoint))
-                val config = ConnectionConfig.builder().domain(server.url("/").toString()).build()
+                val config = localConnectionConfig(server)
                 val sandbox =
                     if (resume) {
                         Sandbox.resumer().sandboxId("sb").connectionConfig(config).skipHealthCheck()
@@ -146,28 +153,34 @@ class EndpointReadinessTest {
     fun `in flight endpoint is bounded and interruptible`() {
         for (interrupt in listOf(false, true)) {
             MockWebServer().use { server ->
-                server.start()
+                server.start(InetAddress.getByName("127.0.0.1"), 0)
                 server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+                val config = localConnectionConfig(server)
                 val failure = AtomicReference<Throwable>()
                 val thread =
                     Thread {
                         try {
                             Sandbox.connector().sandboxId("sb")
-                                .connectionConfig(ConnectionConfig.builder().domain(server.url("/").toString()).build())
+                                .connectionConfig(config)
                                 .connectTimeout(Duration.ofMillis(300)).skipHealthCheck().connect()
                         } catch (error: Throwable) {
                             failure.set(error)
                         }
                     }
-                thread.start()
-                assertNotNull(server.takeRequest(2, java.util.concurrent.TimeUnit.SECONDS))
-                if (interrupt) thread.interrupt()
-                thread.join(1500)
-                assertFalse(thread.isAlive)
-                if (interrupt) {
-                    assertTrue(failure.get() is InterruptedException)
-                } else {
-                    assertTrue(failure.get() is SandboxReadyTimeoutException)
+                try {
+                    thread.start()
+                    assertNotNull(server.takeRequest(2, java.util.concurrent.TimeUnit.SECONDS), "connect failed: ${failure.get()}")
+                    if (interrupt) thread.interrupt()
+                    thread.join(1500)
+                    assertFalse(thread.isAlive)
+                    if (interrupt) {
+                        assertTrue(failure.get() is InterruptedException)
+                    } else {
+                        assertTrue(failure.get() is SandboxReadyTimeoutException)
+                    }
+                } finally {
+                    thread.interrupt()
+                    thread.join(1500)
                 }
             }
         }
@@ -176,15 +189,15 @@ class EndpointReadinessTest {
     @Test
     fun `endpoint time is deducted from health budget`() {
         MockWebServer().use { server ->
-            server.start()
-            val endpoint = """{"endpoint":"${server.hostName}:${server.port}","headers":{"token":"new"}}"""
+            server.start(InetAddress.getByName("127.0.0.1"), 0)
+            val endpoint = """{"endpoint":"127.0.0.1:${server.port}","headers":{"token":"new"}}"""
             server.enqueue(MockResponse().setBody(endpoint).setHeadersDelay(150, java.util.concurrent.TimeUnit.MILLISECONDS))
             server.enqueue(MockResponse().setBody(endpoint))
             server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
             val start = System.nanoTime()
             assertThrows(SandboxReadyTimeoutException::class.java) {
                 Sandbox.connector().sandboxId("sb")
-                    .connectionConfig(ConnectionConfig.builder().domain(server.url("/").toString()).build())
+                    .connectionConfig(localConnectionConfig(server))
                     .connectTimeout(Duration.ofMillis(300)).connect()
             }
             assertTrue(Duration.ofNanos(System.nanoTime() - start).toMillis() < 430)
@@ -198,12 +211,12 @@ class EndpointReadinessTest {
     @Test
     fun `transport retry after cannot exceed connection budget`() {
         MockWebServer().use { server ->
-            server.start()
+            server.start(InetAddress.getByName("127.0.0.1"), 0)
             server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "10"))
             val start = System.nanoTime()
             assertThrows(SandboxReadyTimeoutException::class.java) {
                 Sandbox.connector().sandboxId("sb")
-                    .connectionConfig(ConnectionConfig.builder().domain(server.url("/").toString()).build())
+                    .connectionConfig(localConnectionConfig(server))
                     .connectTimeout(Duration.ofMillis(200)).connect()
             }
             assertTrue(Duration.ofNanos(System.nanoTime() - start).toMillis() < 600)

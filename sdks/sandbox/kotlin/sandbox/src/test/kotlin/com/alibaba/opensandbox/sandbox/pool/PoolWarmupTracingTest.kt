@@ -17,7 +17,9 @@ package com.alibaba.opensandbox.sandbox.pool
 
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.Sandbox
+import com.alibaba.opensandbox.sandbox.SandboxManager
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
+import com.alibaba.opensandbox.sandbox.domain.pool.PoolConfig
 import com.alibaba.opensandbox.sandbox.domain.pool.PoolCreationSpec
 import com.alibaba.opensandbox.sandbox.domain.pool.PooledSandboxCreator
 import com.alibaba.opensandbox.sandbox.domain.pool.SandboxPreparer
@@ -26,6 +28,7 @@ import com.alibaba.opensandbox.sandbox.internal.PoolTracer
 import com.alibaba.opensandbox.sandbox.transport.RetryPolicy
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import io.opentelemetry.api.GlobalOpenTelemetry
 import io.opentelemetry.api.OpenTelemetry
 import io.opentelemetry.api.common.AttributeKey
@@ -48,6 +51,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.slf4j.MDC
 import java.time.Duration
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -488,8 +492,11 @@ class PoolWarmupTracingTest {
     fun `forced shutdown reports delayed warmup as run retired`() {
         val spanExporter = installSdkTracerProvider()
         val created = AtomicInteger(0)
-        val pool =
-            SandboxPool.builder()
+        val managersClosed = CountDownLatch(2)
+        val manager = mockk<SandboxManager>(relaxed = true)
+        every { manager.close() } answers { managersClosed.countDown() }
+        val config =
+            PoolConfig.builder()
                 .poolName("trace-retired-pool")
                 .ownerId("trace-retired-owner")
                 .maxIdle(1)
@@ -513,11 +520,15 @@ class PoolWarmupTracingTest {
                 .warmupHealthCheckInitialDelay(Duration.ofSeconds(30))
                 .drainTimeout(Duration.ofMillis(100))
                 .build()
+        val pool = SandboxPool(config, sandboxManagerFactory = { manager })
 
         pool.start()
         try {
             awaitCondition { created.get() == 1 }
             pool.shutdown(graceful = false)
+            assertTrue(managersClosed.await(5, TimeUnit.SECONDS))
+            verify(exactly = 1) { manager.killSandbox("retired-warmup-1") }
+            verify(exactly = 2) { manager.close() }
             awaitCondition { spanExporter.finishedSpanItems.any { it.name == PoolTracer.WARMUP_ROOT_SPAN } }
             val root = spanExporter.finishedSpanItems.single { it.name == PoolTracer.WARMUP_ROOT_SPAN }
             assertEquals("cancelled", root.attributes[AttributeKey.stringKey(PoolTracer.ATTR_RESULT)])
