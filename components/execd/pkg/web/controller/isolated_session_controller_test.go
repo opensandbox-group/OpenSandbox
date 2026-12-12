@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -531,6 +533,66 @@ func TestIsolatedRenameFilesRejectsMissingPaths(t *testing.T) {
 			require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
 		})
 	}
+}
+
+// A missing path is answered as the ordinary file routes answer it: chmod
+// reports it, and deleting it is a no-op.
+func TestIsolatedFilesHandleMissingPaths(t *testing.T) {
+	previousRunner := isolatedRunner
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:     t.TempDir(),
+			UpperMaxBytes: 8 << 30,
+		},
+	)
+	require.NoError(t, err)
+	isolatedRunner = runner
+	t.Cleanup(func() {
+		runner.StopGC()
+		isolatedRunner = previousRunner
+	})
+
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	existing := filepath.Join(workspace, "existing.txt")
+	require.NoError(t, os.WriteFile(existing, []byte("data"), 0o644))
+	missing := filepath.Join(workspace, "missing.txt")
+	sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+		WorkspacePath: workspace,
+		WorkspaceMode: "rw",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+	newController := func(method, target string, body []byte) (*IsolatedSessionController, *httptest.ResponseRecorder) {
+		ctx, rec := newTestContext(method, target, body)
+		ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+		return NewIsolatedSessionController(ctx), rec
+	}
+
+	t.Run("chmod", func(t *testing.T) {
+		payload, err := json.Marshal(map[string]model.Permission{missing: {Mode: 600}})
+		require.NoError(t, err)
+		ctrl, rec := newController(http.MethodPost, "/v1/isolated/session/"+sessionID+"/files/permissions", payload)
+
+		ctrl.ChmodFiles()
+
+		require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+		var resp model.ErrorResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Equal(t, model.ErrorCodeFileNotFound, resp.Code)
+	})
+
+	t.Run("remove", func(t *testing.T) {
+		query := url.Values{"path": {missing, existing}}
+		ctrl, rec := newController(http.MethodDelete, "/v1/isolated/session/"+sessionID+"/files?"+query.Encode(), nil)
+
+		ctrl.RemoveFiles()
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.NoFileExists(t, existing)
+	})
 }
 
 func TestIsolatedDownloadFile(t *testing.T) {
