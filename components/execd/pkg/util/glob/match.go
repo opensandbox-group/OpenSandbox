@@ -167,6 +167,16 @@ MATCH:
 				nameIdx += nameRuneLen
 				continue
 			case '!':
+				if patIdx+1 >= patLen || pattern[patIdx+1] != '(' {
+					// A '!' that does not open "!(...)" is an ordinary character.
+					if name[nameIdx] != '!' {
+						break
+					}
+					patIdx++
+					nameIdx++
+					startOfSegment = false
+					continue
+				}
 				negateIdx := patIdx
 				// begin index of (
 				patIdx++
