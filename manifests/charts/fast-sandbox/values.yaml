@@ -347,6 +347,13 @@ runtime:
     enabled: false
     # -- Shared overlaybd block cache capacity (OVERLAYBD_CACHE_SIZE_GB).
     cacheSizeGB: 16
+    download:
+      # -- Enable device-local background layer downloads. Requires updated runtime/toolkit images; disk usage is outside cacheSizeGB.
+      enabled: false
+      # -- Base delay in seconds, plus 0-29 seconds of jitter (OVERLAYBD_DOWNLOAD_DELAY). Integer 0..2147483647.
+      delay: 300
+      # -- Per-layer MiB/s limit, not a node-wide budget; 0 is unlimited (OVERLAYBD_DOWNLOAD_MAX_MBPS). Integer 0..2147483647.
+      maxMBps: 100
     # -- Target idle ublk device count when OverlayBD is enabled. Set to 0 to disable pooling.
     poolLow: 4
     # -- Maximum idle ublk devices retained on release; not a Sandbox count limit. Must be >= poolLow.

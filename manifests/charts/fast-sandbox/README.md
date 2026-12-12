@@ -74,6 +74,14 @@ For a `200Gi` template, set `poolSizeGB: 200`. These are values for the standalo
 
 Each upstream daemon supports only one pool capacity. A single daemon cannot accelerate both 60 GiB and 200 GiB templates with one setting. To accelerate both, use separate node groups with matching daemon configurations, or implement separate daemons and capacity-based routing for the same node; the current chart/runtime does not provide that routing. After deployment, inspect `/v1/pool` through the node daemon's Unix socket and check `enabled`, `size_gb`, `idle`, and the changes in `hits`/`misses` during creates.
 
+## OverlayBD background download
+
+`runtime.overlaybd.download.enabled` opts into background downloads in the node `overlaybd-ublkd` sidecar; it defaults to `false`. `delay` is the base delay in seconds (default 300, plus 0–29 seconds of OverlayBD jitter). `maxMBps` is the per-layer MiB/s limit (default 100; 0 means unlimited), not a node-wide bandwidth budget. Both numbers must be integers from 0 through 2147483647 without leading zeros.
+
+Use runtime and OCI toolkit images containing the [Fast Sandbox background download support](https://github.com/opensandbox-group/fast-sandbox/issues/391). Older runtime images ignore these environment variables, and older device configs lack the required download directory; recreate those Sandboxes after upgrading. Downloads live beside each device config, consume space outside `cacheSizeGB`, and are removed with the owning device directory. Separate Sandbox rootfs devices can hold duplicate downloads. Provision and monitor StateRoot disk space before enabling this option; it adds no quota or eviction policy. Disabling it on a subsequent daemon restart leaves existing downloaded files available until normal cleanup.
+
+Idle warm-pool devices have no remote layers to download. This does not prefetch templates or enable OverlayBD P2P. The independent `runtime.p2p` DART settings do not configure OverlayBD's accelerator protocol. See the [Fast Sandbox OCI guide](https://github.com/opensandbox-group/fast-sandbox/blob/main/docs/guides/overlaybd-oci-sandboxes.md#optional-background-layer-download) for storage lifecycle and limitations.
+
 ## Parameters
 
 The following table lists the configurable parameters of the chart and their default values.
@@ -130,8 +138,11 @@ The following table lists the configurable parameters of the chart and their def
 | runtime.image.repository | string | `"opensandbox/fsb-firecracker-runtime"` | Runtime image repository (built by manifests/release/build-fast-sandbox.sh) |
 | runtime.image.tag | string | `""` | Image tag. Empty uses the release-<appVersion> companion image tag. |
 | runtime.nodeSelector | object | `{}` | Node selector. Empty by default: the runtime applies the firecracker scheduling labels itself, so it must run on every candidate node. Pin it with your own coarse selector only if the cluster hosts unrelated node pools. |
-| runtime.overlaybd | object | `{"cacheSizeGB":16,"enabled":false,"poolHigh":8,"poolLow":4,"poolSizeGB":2,"recoveryMode":"auto","recoveryTimeout":60}` | OverlayBD on-demand block loading: installs the fsb-vm + OverlayBD tools bundle (init container), enables OverlayBD mode on the agent, and runs one overlaybd-ublkd sidecar per node. Nodes need KVM plus kernel ublk support. Pool fastlets enable OverlayBD separately (pools are not managed by this chart). |
+| runtime.overlaybd | object | `{"cacheSizeGB":16,"download":{"delay":300,"enabled":false,"maxMBps":100},"enabled":false,"poolHigh":8,"poolLow":4,"poolSizeGB":2,"recoveryMode":"auto","recoveryTimeout":60}` | OverlayBD on-demand block loading: installs the fsb-vm + OverlayBD tools bundle (init container), enables OverlayBD mode on the agent, and runs one overlaybd-ublkd sidecar per node. Nodes need KVM plus kernel ublk support. Pool fastlets enable OverlayBD separately (pools are not managed by this chart). |
 | runtime.overlaybd.cacheSizeGB | int | `16` | Shared overlaybd block cache capacity (OVERLAYBD_CACHE_SIZE_GB). |
+| runtime.overlaybd.download.delay | int | `300` | Base delay in seconds, plus 0-29 seconds of jitter (OVERLAYBD_DOWNLOAD_DELAY). Integer 0..2147483647. |
+| runtime.overlaybd.download.enabled | bool | `false` | Enable device-local background layer downloads. Requires updated runtime/toolkit images; disk usage is outside cacheSizeGB. |
+| runtime.overlaybd.download.maxMBps | int | `100` | Per-layer MiB/s limit, not a node-wide budget; 0 is unlimited (OVERLAYBD_DOWNLOAD_MAX_MBPS). Integer 0..2147483647. |
 | runtime.overlaybd.enabled | bool | `false` | Whether the node OverlayBD stack (tools init + overlaybd-ublkd sidecar + agent flag + janitor state-root cleanup) is installed |
 | runtime.overlaybd.poolHigh | int | `8` | Maximum idle ublk devices retained on release; not a Sandbox count limit. Must be >= poolLow. |
 | runtime.overlaybd.poolLow | int | `4` | Target idle ublk device count when OverlayBD is enabled. Set to 0 to disable pooling. |

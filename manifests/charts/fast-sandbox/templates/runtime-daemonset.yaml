@@ -4,7 +4,28 @@
 {{- $probeCmd := printf "curl -fsS -X POST --unix-socket %s/runtime.sock -H 'Content-Type: application/json' -d \"{\\\"podUid\\\":\\\"$POD_UID\\\",\\\"namespace\\\":\\\"%s\\\"}\" http://firecracker-agent/v1/health | grep -q '\"ok\":true'" .Values.runtime.socketDir $ns }}
 {{- $overlaybdRecoveryMode := "auto" }}
 {{- $overlaybdRecoveryTimeout := 60 }}
+{{- $download := dict "enabled" false "delay" 300 "maxMBps" 100 }}
 {{- if .Values.runtime.overlaybd.enabled }}
+{{-   $downloadValues := .Values.runtime.overlaybd.download }}
+{{-   if kindIs "invalid" $downloadValues }}
+{{-     $downloadValues = dict }}
+{{-   end }}
+{{-   if not (kindIs "map" $downloadValues) }}
+{{-     fail "runtime.overlaybd.download must be an object" }}
+{{-   end }}
+{{-   $download = mergeOverwrite $download $downloadValues }}
+{{-   if not (kindIs "bool" $download.enabled) }}
+{{-     fail "runtime.overlaybd.download.enabled must be a boolean" }}
+{{-   end }}
+{{-   range $field := list "delay" "maxMBps" }}
+{{-     $raw := toString (get $download $field) }}
+{{-     if or (not (regexMatch "^(0|[1-9][0-9]*)$" $raw)) (gt (len $raw) 10) }}
+{{-       fail (printf "runtime.overlaybd.download.%s must be an integer between 0 and 2147483647 without leading zeros" $field) }}
+{{-     end }}
+{{-     if gt (int64 $raw) 2147483647 }}
+{{-       fail (printf "runtime.overlaybd.download.%s must be an integer between 0 and 2147483647 without leading zeros" $field) }}
+{{-     end }}
+{{-   end }}
 {{-   $overlaybdRecoveryMode = default "auto" .Values.runtime.overlaybd.recoveryMode }}
 {{-   if not (has $overlaybdRecoveryMode (list "off" "auto" "manual")) }}
 {{-     fail (printf "runtime.overlaybd.recoveryMode must be off, auto, or manual (got %v)" $overlaybdRecoveryMode) }}
@@ -369,6 +390,12 @@ spec:
           value: {{ .Values.runtime.stateRoot }}
         - name: OVERLAYBD_CACHE_SIZE_GB
           value: {{ .Values.runtime.overlaybd.cacheSizeGB | quote }}
+        - name: OVERLAYBD_DOWNLOAD_ENABLE
+          value: {{ $download.enabled | quote }}
+        - name: OVERLAYBD_DOWNLOAD_DELAY
+          value: {{ $download.delay | quote }}
+        - name: OVERLAYBD_DOWNLOAD_MAX_MBPS
+          value: {{ $download.maxMBps | quote }}
         - name: OVERLAYBD_POOL_LOW
           value: {{ .Values.runtime.overlaybd.poolLow | quote }}
         - name: OVERLAYBD_POOL_HIGH
