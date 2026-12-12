@@ -534,56 +534,6 @@ func TestIsolatedRenameFilesRejectsMissingPaths(t *testing.T) {
 	}
 }
 
-// A path that is not a directory is refused as on GET /directories/list,
-// instead of being listed as empty.
-func TestIsolatedListDirectoryRefusesFile(t *testing.T) {
-	for _, mode := range []string{"rw", "overlay"} {
-		t.Run(mode, func(t *testing.T) {
-			// MergedView rejects symlinked path components, and t.TempDir()
-			// sits under the /var symlink on macOS.
-			upperRoot, err := filepath.EvalSymlinks(t.TempDir())
-			require.NoError(t, err)
-			previousRunner := isolatedRunner
-			runner, err := runtime.NewIsolatedRunner(
-				runtime.NewController("", ""),
-				lifecycleTestIsolator{},
-				isolation.Config{
-					UpperRoot:     upperRoot,
-					UpperMaxBytes: 8 << 30,
-				},
-			)
-			require.NoError(t, err)
-			isolatedRunner = runner
-			t.Cleanup(func() {
-				runner.StopGC()
-				isolatedRunner = previousRunner
-			})
-
-			workspace, err := filepath.EvalSymlinks(t.TempDir())
-			require.NoError(t, err)
-			file := filepath.Join(workspace, "file.txt")
-			require.NoError(t, os.WriteFile(file, []byte("x"), 0o644))
-			sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
-				WorkspacePath: workspace,
-				WorkspaceMode: mode,
-			})
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
-
-			query := url.Values{"path": {file}}
-			ctx, rec := newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/directories/list?"+query.Encode(), nil)
-			ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
-			NewIsolatedSessionController(ctx).ListDirectory()
-
-			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-			var resp model.ErrorResponse
-			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-			require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
-			require.Contains(t, resp.Message, "path is not a directory")
-		})
-	}
-}
-
 func TestIsolatedDownloadFile(t *testing.T) {
 	previousRunner := isolatedRunner
 	runner, err := runtime.NewIsolatedRunner(
@@ -1076,4 +1026,54 @@ func TestIsolatedUploadFileReturnsBadRequestForDirectory(t *testing.T) {
 	info, err := os.Stat(target)
 	require.NoError(t, err)
 	require.True(t, info.IsDir(), "directory replaced")
+}
+
+// A path that is not a directory is refused as on GET /directories/list,
+// instead of being listed as empty.
+func TestIsolatedListDirectoryRefusesFile(t *testing.T) {
+	for _, mode := range []string{"rw", "overlay"} {
+		t.Run(mode, func(t *testing.T) {
+			// MergedView rejects symlinked path components, and t.TempDir()
+			// sits under the /var symlink on macOS.
+			upperRoot, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			previousRunner := isolatedRunner
+			runner, err := runtime.NewIsolatedRunner(
+				runtime.NewController("", ""),
+				lifecycleTestIsolator{},
+				isolation.Config{
+					UpperRoot:     upperRoot,
+					UpperMaxBytes: 8 << 30,
+				},
+			)
+			require.NoError(t, err)
+			isolatedRunner = runner
+			t.Cleanup(func() {
+				runner.StopGC()
+				isolatedRunner = previousRunner
+			})
+
+			workspace, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			file := filepath.Join(workspace, "file.txt")
+			require.NoError(t, os.WriteFile(file, []byte("x"), 0o644))
+			sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+				WorkspacePath: workspace,
+				WorkspaceMode: mode,
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+
+			query := url.Values{"path": {file}}
+			ctx, rec := newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/directories/list?"+query.Encode(), nil)
+			ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+			NewIsolatedSessionController(ctx).ListDirectory()
+
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			var resp model.ErrorResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+			require.Contains(t, resp.Message, "path is not a directory")
+		})
+	}
 }

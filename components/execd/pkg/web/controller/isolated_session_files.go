@@ -563,7 +563,7 @@ func (c *IsolatedSessionController) ListDirectory() {
 		depth = parsedDepth
 	}
 
-	// The view lists a regular file as an empty directory.
+	// A path that is not a directory is refused, as on GET /directories/list.
 	info, err := mv.Stat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
