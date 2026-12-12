@@ -32,6 +32,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
@@ -187,6 +188,44 @@ func TestPoolRecycleFreshHandoff(t *testing.T) {
 	}
 }
 
+func TestPoolRecycleRecoveryAfterHandoff(t *testing.T) {
+	for _, order := range []string{"previous-first", "current-first"} {
+		t.Run(order, func(t *testing.T) {
+			f := newStaleReleaseFixture(t)
+			previous := f.create("z")
+			f.round(previous)
+			require.True(t, f.round(f.release(previous, false)).RecyclePending)
+			f.restarted("z-complete")
+			require.Empty(t, f.round(f.latest(previous)).LatestAllocation)
+
+			current := f.create("a")
+			require.Equal(t, current.Name, f.round(f.latest(previous), current).LatestAllocation[f.podKey.Name])
+
+			// Recover lists persisted sandboxes independently of the scheduling order.
+			owners := []sandboxv1alpha1.BatchSandbox{*f.latest(previous), *f.latest(current)}
+			if order == "current-first" {
+				owners[0], owners[1] = owners[1], owners[0]
+			}
+			c := interceptor.NewClient(f.r.Client.(client.WithWatch), interceptor.Funcs{
+				List: func(_ context.Context, _ client.WithWatch, list client.ObjectList, _ ...client.ListOption) error {
+					list.(*sandboxv1alpha1.BatchSandboxList).Items = owners
+					return nil
+				},
+			})
+			f.r.Allocator = NewDefaultAllocator(c, f.r.APIReader)
+			require.Equal(t, current.Name, f.round(f.latest(previous), f.latest(current)).LatestAllocation[f.podKey.Name])
+
+			current = f.release(current, true)
+			require.True(t, f.round(f.latest(previous), current).RecyclePending)
+			require.Contains(t, f.latest(current).Finalizers, finalizerPoolAllocation)
+			require.EqualValues(t, 2, f.execs.Load())
+			f.restarted("a-complete")
+			require.Empty(t, f.round(f.latest(previous), f.latest(current)).LatestAllocation)
+			require.True(t, apierrors.IsNotFound(f.r.Get(f.ctx, client.ObjectKeyFromObject(current), &sandboxv1alpha1.BatchSandbox{})))
+		})
+	}
+}
+
 // Hold one pre-release informer snapshot across the next round. APIReader still
 // reads current objects, as it does in production. No allocation/record is forged.
 func TestPoolRecycleStaleCompletedRelease(t *testing.T) {
@@ -269,7 +308,9 @@ func TestPoolRecycleEnvtestStaleCompletedRelease(t *testing.T) {
 
 func runStaleReleaseEnvtest(t *testing.T, deleting bool) {
 	assets := os.Getenv("KUBEBUILDER_ASSETS")
-	require.NotEmpty(t, assets, "set KUBEBUILDER_ASSETS to run the real API-server reproduction")
+	if assets == "" {
+		assets = getFirstFoundEnvTestBinaryDir()
+	}
 	environment := &envtest.Environment{
 		BinaryAssetsDirectory: assets,
 		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
