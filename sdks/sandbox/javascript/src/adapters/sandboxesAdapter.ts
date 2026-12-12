@@ -17,6 +17,7 @@ import { throwOnOpenApiFetchError } from "./openapiError.js";
 import type { paths as LifecyclePaths } from "../api/lifecycle.js";
 import { EndpointCache } from "../core/endpointCache.js";
 import { OPEN_SANDBOX_ORIGIN_HEADER } from "../core/constants.js";
+import { InvalidArgumentException } from "../core/exceptions.js";
 import type {
   Sandboxes,
 } from "../services/sandboxes.js";
@@ -44,6 +45,16 @@ import type {
   ListTemplatesResponse,
   TemplateInfo,
 } from "../models/templates.js";
+
+function validatePagination({ page, pageSize }: { page?: number; pageSize?: number }): void {
+  for (const [field, value] of Object.entries({ page, pageSize })) {
+    if (value != null && (!Number.isInteger(value) || value < 1)) {
+      throw new InvalidArgumentException({
+        message: `${field} must be a positive integer, got ${String(value)}`,
+      });
+    }
+  }
+}
 
 type ApiCreateSandboxRequest =
   LifecyclePaths["/sandboxes"]["post"]["requestBody"]["content"]["application/json"];
@@ -282,6 +293,7 @@ export class SandboxesAdapter implements Sandboxes {
   }
 
   async listSandboxes(params: ListSandboxesParams = {}): Promise<ListSandboxesResponse> {
+    validatePagination(params);
     const query: Record<string, string | number | boolean | undefined | null | (string | number)[]> = {};
     if (params.states?.length) query.state = params.states;
     if (params.metadata && Object.keys(params.metadata).length) {
@@ -395,6 +407,7 @@ export class SandboxesAdapter implements Sandboxes {
   }
 
   async listSnapshots(params: ListSnapshotsParams = {}): Promise<ListSnapshotsResponse> {
+    validatePagination(params);
     const query: Record<string, string | number | (string | number)[] | undefined> = {};
     if (params.sandboxId) query.sandboxId = params.sandboxId;
     if (params.name != null) query.name = params.name;
@@ -443,6 +456,7 @@ export class SandboxesAdapter implements Sandboxes {
   }
 
   async listTemplates(params: ListTemplatesParams = {}): Promise<ListTemplatesResponse> {
+    validatePagination(params);
     const query: Record<string, string | number | undefined> = {};
     if (params.metadata && Object.keys(params.metadata).length) {
       query.metadata = encodeMetadataFilter(params.metadata);
