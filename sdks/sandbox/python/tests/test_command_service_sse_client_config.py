@@ -19,6 +19,8 @@ import concurrent.futures
 import socket
 import threading
 from datetime import timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -28,6 +30,8 @@ from opensandbox.adapters.command_adapter import CommandsAdapter
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import SandboxTimeoutException
+from opensandbox.models.execd import ExecutionHandlers
+from opensandbox.models.execd_sync import ExecutionHandlersSync
 from opensandbox.models.sandboxes import SandboxEndpoint
 from opensandbox.sync.adapters.command_adapter import CommandsAdapterSync
 from opensandbox.transport import (
@@ -196,6 +200,84 @@ def test_sync_run_times_out_when_the_sandbox_never_answers(
     finally:
         pool.shutdown(wait=False)
     assert isinstance(excinfo.value.__cause__, httpx.ReadTimeout)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("prefix", "terminal", "exit_code"),
+    [
+        (b"", b'{"type":"execution_complete","timestamp":2,"exit_code":0}', 0),
+        (
+            b"data: ",
+            b'{"type":"error","timestamp":2,"error":{"ename":"CommandExecError","evalue":"7","exit_code":7}}',
+            7,
+        ),
+    ],
+    ids=["success", "failure"],
+)
+async def test_foreground_closes_response_after_explicit_exit(
+    sync: bool, prefix: bytes, terminal: bytes, exit_code: int
+) -> None:
+    """The client must close the response while the HTTP terminator is withheld."""
+    disconnected = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            if self.path != "/command":
+                self.send_error(404)
+                return
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            output = b'{"type":"stdout","text":"out","timestamp":1}\n\n'
+            for chunk in (prefix + output + prefix + terminal + b"\n", b"\n"):
+                self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
+            self.wfile.flush()
+            self.close_connection = True
+            self.connection.settimeout(3)
+            if not self.connection.recv(1):
+                disconnected.set()
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.timeout = 5
+        thread = threading.Thread(target=server.handle_request, daemon=True)
+        thread.start()
+        endpoint = SandboxEndpoint(endpoint=f"127.0.0.1:{server.server_port}")
+        try:
+            if sync:
+                callback = Mock()
+                handlers = ExecutionHandlersSync(
+                    on_execution_complete=callback, on_error=callback
+                )
+                with httpx.HTTPTransport() as transport:
+                    adapter = CommandsAdapterSync(
+                        ConnectionConfigSync(transport=transport), endpoint
+                    )
+                    execution = adapter.run("cmd", handlers=handlers)
+                    assert disconnected.wait(3)
+                callback.assert_called_once_with(execution.error or execution.complete)
+            else:
+                callback = AsyncMock()
+                handlers = ExecutionHandlers(
+                    on_execution_complete=callback, on_error=callback
+                )
+                async with httpx.AsyncHTTPTransport() as transport:
+                    adapter = CommandsAdapter(
+                        ConnectionConfig(transport=transport), endpoint
+                    )
+                    execution = await adapter.run("cmd", handlers=handlers)
+                    assert await asyncio.to_thread(disconnected.wait, 3)
+                callback.assert_awaited_once_with(execution.error or execution.complete)
+
+            assert execution.exit_code == exit_code
+            assert execution.text == "out"
+        finally:
+            thread.join(timeout=6)
 
 
 def test_sse_client_keeps_only_wake_retry() -> None:

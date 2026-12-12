@@ -288,6 +288,8 @@ Both synchronous and asynchronous streaming APIs accept an optional leading
 UTF-8 byte order mark (BOM), including when it spans network chunks. Only the
 stream's initial BOM is removed; U+FEFF characters in event data are preserved.
 
+For foreground `commands.run()`, both Python clients return after delivering an `execution_complete` event with `exit_code: 0` or an `error` event with a nonzero `error.exit_code`. They close the response without waiting for HTTP EOF. If the exit code is absent or null, the clients keep reading through EOF to collect any trailing output from older servers.
+
 Execute commands and handle output streams in real-time.
 
 ```python

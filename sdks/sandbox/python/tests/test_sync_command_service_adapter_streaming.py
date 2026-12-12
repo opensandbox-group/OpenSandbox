@@ -363,12 +363,21 @@ def test_sync_run_background_command_breaks_on_complete_before_terminator() -> N
     assert execution.exit_code is None
 
 
-def test_sync_run_foreground_command_still_waits_for_terminator() -> None:
-    """Foreground commands must keep waiting for the stream terminator
-    after ``execution_complete`` — an early close is still surfaced as an
-    error, proving the background early-break did not change this path."""
+@pytest.mark.parametrize(
+    "sse",
+    [
+        _EARLY_CLOSE_SSE,
+        b'data: {"type":"execution_complete","timestamp":1,"exit_code":null}\n\n',
+        b'data: {"type":"error","timestamp":1,"error":{"evalue":"7","exit_code":null}}\n\n',
+        b'data: {"type":"execution_complete","timestamp":1,"exit_code":false}\n\n',
+        b'data: {"type":"error","timestamp":1,"error":{"exit_code":"7"}}\n\n',
+        b'data: {"type":"execution_complete","timestamp":1,"exit_code":0}\n',
+        b'{"type":"error","timestamp":1,"error":{"exit_code":7}}\n',
+    ],
+)
+def test_sync_foreground_propagates_read_errors_without_a_complete_exit(sse: bytes) -> None:
     cfg = ConnectionConfigSync(
-        protocol="http", transport=_EarlyCloseTransport(_EARLY_CLOSE_SSE)
+        protocol="http", transport=_EarlyCloseTransport(sse)
     )
     endpoint = SandboxEndpoint(endpoint="localhost:44772", port=44772)
     adapter = CommandsAdapterSync(cfg, endpoint)
@@ -404,15 +413,18 @@ def test_foreground_rejects_eof_without_terminal_event() -> None:
 
 @pytest.mark.parametrize("failure", [False, True])
 @pytest.mark.parametrize("late_output", [False, True])
+@pytest.mark.parametrize("null_exit_code", [False, True])
 def test_foreground_drains_terminal_response_and_closes_stream(
-    failure: bool, late_output: bool
+    failure: bool, late_output: bool, null_exit_code: bool
 ) -> None:
-    """Handle immediate EOF from fixed execd and trailing output from older execd."""
+    """Legacy events with absent or null exit codes can precede trailing output."""
     terminal = (
         {"type": "error", "error": {"ename": "CommandExecError", "evalue": "7", "traceback": []}}
         if failure else
         {"type": "execution_complete", "execution_time": 5}
     )
+    if null_exit_code:
+        (terminal["error"] if failure else terminal)["exit_code"] = None
     output = [
         {"type": "stdout", "text": "last stdout"},
         {"type": "stderr", "text": "last stderr"},
@@ -568,9 +580,10 @@ class _FaultInjectedSyncStream(httpx.SyncByteStream):
             [
                 b'data: {"type":"init","text":"sess-err","timestamp":1}\n\n',
                 b'data: {"type":"error","error":{"ename":"CommandExecError","evalue":"9","exit_code":9},"timestamp":2}\n\n',
+                b'data: {"type":"stdout","text":"late","timestamp":3}\n\n',
             ],
             False,
-            [],
+            ["late"],
             "exec_error",
         ),
         (
