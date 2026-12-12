@@ -38,7 +38,8 @@ func DeleteFile(filePath string) error {
 		return fmt.Errorf("invalid path: %w", err)
 	}
 
-	fileInfo, err := os.Stat(absPath)
+	// Lstat, so a symbolic link is removed itself, as os.Remove does.
+	fileInfo, err := os.Lstat(absPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -141,7 +142,8 @@ func RenameFile(item model.RenameFileItem) error {
 		return fmt.Errorf("invalid destination path: %w", err)
 	}
 
-	if _, err := os.Stat(srcPath); os.IsNotExist(err) {
+	// Lstat, so a symbolic link is moved itself, as os.Rename does.
+	if _, err := os.Lstat(srcPath); os.IsNotExist(err) {
 		return fmt.Errorf("source path not found: %s: %w", item.Src, err)
 	}
 
@@ -151,7 +153,7 @@ func RenameFile(item model.RenameFileItem) error {
 		return fmt.Errorf("failed to create destination directory: %w", err)
 	}
 
-	if _, err := os.Stat(dstPath); err == nil {
+	if _, err := os.Lstat(dstPath); err == nil {
 		return fmt.Errorf("%w: %s", errDestinationExists, item.Dest)
 	}
 
