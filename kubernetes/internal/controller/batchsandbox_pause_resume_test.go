@@ -447,6 +447,281 @@ func TestDispatchPauseResume_Case5_GenEqual_PauseNil(t *testing.T) {
 	assert.Equal(t, ctrl.Result{}, result)
 }
 
+func TestReconcile_FailedPauseIgnoresExpireTimeGenerationBump(t *testing.T) {
+	// A failed pause leaves spec.pause=true and PauseFailed=True on a live sandbox.
+	// An unrelated spec update such as renew-expiration must not replay handlePause.
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "failed-pause-bs",
+			Namespace:  "default",
+			UID:        "failed-pause-uid",
+			Generation: 3,
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Pause:      ptr.To(true),
+			Replicas:   ptr.To(int32(1)),
+			ExpireTime: ptr.To(metav1.NewTime(time.Now().Add(time.Hour))),
+			Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "main", Image: "img"}},
+			}},
+		},
+		Status: sandboxv1alpha1.BatchSandboxStatus{
+			Phase:                   sandboxv1alpha1.BatchSandboxPhaseSucceed,
+			PauseObservedGeneration: 2,
+			Replicas:                1,
+			Allocated:               1,
+			Ready:                   1,
+			Conditions: []sandboxv1alpha1.BatchSandboxCondition{
+				{Type: sandboxv1alpha1.BatchSandboxConditionReady, Status: sandboxv1alpha1.ConditionTrue, Reason: "PodsReady", Message: "Sandbox is running"},
+				{Type: sandboxv1alpha1.BatchSandboxConditionPauseFailed, Status: sandboxv1alpha1.ConditionTrue, Reason: "SnapshotFailed", Message: "snapshot failed"},
+			},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "failed-pause-bs-0",
+			Namespace: "default",
+			Labels: map[string]string{
+				labelBatchSandboxNameKey:     "failed-pause-bs",
+				labelBatchSandboxPodIndexKey: "0",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: sandboxv1alpha1.SchemeBuilder.GroupVersion.String(),
+				Kind:       "BatchSandbox",
+				Name:       "failed-pause-bs",
+				UID:        "failed-pause-uid",
+				Controller: ptr.To(true),
+			}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			PodIP: "10.0.0.10",
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+	r := newTestReconciler(bs, pod)
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: "default", Name: "failed-pause-bs"},
+	})
+	require.NoError(t, err)
+
+	updated := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "failed-pause-bs"}, updated))
+	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseSucceed, updated.Status.Phase,
+		"an unrelated generation bump must not restart a failed pause")
+	assert.Equal(t, int64(3), updated.Status.PauseObservedGeneration,
+		"the unrelated generation must still be acknowledged")
+	assert.True(t, hasTrueBatchSandboxCondition(updated.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionPauseFailed),
+		"the sticky failed pause must remain visible")
+
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{}
+	err = r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: internalPauseSnapshotName("failed-pause-bs")}, snapshot)
+	assert.True(t, apierrors.IsNotFound(err), "no new pause snapshot should be created")
+}
+
+func TestReconcile_PauseRetryBridgeAfterFailureStillPauses(t *testing.T) {
+	// The server retries a failed pause through spec.pause=nil -> true. Observing
+	// the nil clears the sticky failure so the following true starts a new attempt.
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "retry-pause-bs",
+			Namespace:  "default",
+			UID:        "retry-pause-uid",
+			Generation: 2,
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Pause:    ptr.To(true),
+			Replicas: ptr.To(int32(1)),
+			Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "main", Image: "img"}},
+			}},
+		},
+		Status: sandboxv1alpha1.BatchSandboxStatus{
+			Phase:                   sandboxv1alpha1.BatchSandboxPhaseSucceed,
+			PauseObservedGeneration: 2,
+			Replicas:                1,
+			Allocated:               1,
+			Ready:                   1,
+			Conditions: []sandboxv1alpha1.BatchSandboxCondition{
+				{Type: sandboxv1alpha1.BatchSandboxConditionReady, Status: sandboxv1alpha1.ConditionTrue, Reason: "PodsReady", Message: "Sandbox is running"},
+				{Type: sandboxv1alpha1.BatchSandboxConditionPauseFailed, Status: sandboxv1alpha1.ConditionTrue, Reason: "SnapshotFailed", Message: "snapshot failed"},
+			},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "retry-pause-bs-0",
+			Namespace: "default",
+			Labels: map[string]string{
+				labelBatchSandboxNameKey:     "retry-pause-bs",
+				labelBatchSandboxPodIndexKey: "0",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: sandboxv1alpha1.SchemeBuilder.GroupVersion.String(),
+				Kind:       "BatchSandbox",
+				Name:       "retry-pause-bs",
+				UID:        "retry-pause-uid",
+				Controller: ptr.To(true),
+			}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			PodIP: "10.0.0.12",
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+	r := newTestReconciler(bs, pod)
+	key := types.NamespacedName{Namespace: "default", Name: "retry-pause-bs"}
+
+	latest := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, r.Get(context.Background(), key, latest))
+	latest.Spec.Pause = nil
+	latest.Generation = 3
+	require.NoError(t, r.Update(context.Background(), latest))
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+	require.NoError(t, err)
+
+	require.NoError(t, r.Get(context.Background(), key, latest))
+	assert.False(t, hasTrueBatchSandboxCondition(latest.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionPauseFailed),
+		"the retry bridge should clear the sticky pause failure")
+
+	latest.Spec.Pause = ptr.To(true)
+	latest.Generation = 4
+	require.NoError(t, r.Update(context.Background(), latest))
+
+	_, err = r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+	require.NoError(t, err)
+
+	updated := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, r.Get(context.Background(), key, updated))
+	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhasePausing, updated.Status.Phase,
+		"the retry bridge request must start a fresh pause")
+	assert.Equal(t, int64(4), updated.Status.PauseObservedGeneration)
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: internalPauseSnapshotName("retry-pause-bs")}, snapshot))
+}
+
+func TestReconcile_CompletedResumeIgnoresResumeReplay(t *testing.T) {
+	// After a normal resume the phase is Succeed but spec.pause stays false and the
+	// resume's template rewrite can leave PauseObservedGeneration behind. The next
+	// reconcile must not replay handleResume and roll the running sandbox back to
+	// Paused when the internal pause snapshot is already gone.
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "resumed-bs",
+			Namespace:  "default",
+			UID:        "resumed-uid",
+			Generation: 4,
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Pause:      ptr.To(false),
+			Replicas:   ptr.To(int32(1)),
+			ExpireTime: ptr.To(metav1.NewTime(time.Now().Add(time.Hour))),
+			Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "main", Image: "img"}},
+			}},
+		},
+		Status: sandboxv1alpha1.BatchSandboxStatus{
+			Phase:                   sandboxv1alpha1.BatchSandboxPhaseSucceed,
+			PauseObservedGeneration: 3,
+		},
+	}
+	r := newTestReconciler(bs)
+
+	for i := 0; i < 2; i++ {
+		_, err := r.Reconcile(context.Background(), ctrl.Request{
+			NamespacedName: types.NamespacedName{Namespace: "default", Name: "resumed-bs"},
+		})
+		require.NoError(t, err)
+	}
+
+	updated := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "resumed-bs"}, updated))
+	assert.NotEqual(t, sandboxv1alpha1.BatchSandboxPhasePaused, updated.Status.Phase,
+		"a resumed running sandbox must not roll back to Paused")
+	assert.False(t, hasTrueBatchSandboxCondition(updated.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionResumeFailed),
+		"the sandbox must not report ResumeFailed (SnapshotNotFound)")
+}
+
+func TestReconcile_ResumeCompletionAcknowledgesTemplateRewriteGeneration(t *testing.T) {
+	// continueResume rewrites spec.template images, which advances generation. When
+	// the runtime view leaves Resuming for Succeed, that controller-owned generation
+	// must be ACKed in the same reconcile so the next reconcile does not replay resume.
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "resume-ack-bs-pause", Namespace: "default"},
+		Spec:       sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: "resume-ack-bs"},
+		Status: sandboxv1alpha1.SandboxSnapshotStatus{
+			Phase:  sandboxv1alpha1.SandboxSnapshotPhaseSucceed,
+			Format: sandboxv1alpha1.SandboxSnapshotFormatRootfsV1,
+			Containers: []sandboxv1alpha1.ContainerSnapshot{
+				{ContainerName: "main", ImageURI: "registry/resume-ack-main:snap", ImageDigest: "sha256:" + strings.Repeat("a", 64)},
+			},
+		},
+	}
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "resume-ack-bs",
+			Namespace:  "default",
+			UID:        "resume-ack-uid",
+			Generation: 4,
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Pause:    ptr.To(false),
+			Replicas: ptr.To(int32(1)),
+			Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "main", Image: "old-img"}},
+			}},
+		},
+		Status: sandboxv1alpha1.BatchSandboxStatus{
+			Phase:                   sandboxv1alpha1.BatchSandboxPhaseResuming,
+			PauseObservedGeneration: 3,
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "resume-ack-bs-0",
+			Namespace: "default",
+			Labels: map[string]string{
+				labelBatchSandboxNameKey:     "resume-ack-bs",
+				labelBatchSandboxPodIndexKey: "0",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: sandboxv1alpha1.SchemeBuilder.GroupVersion.String(),
+				Kind:       "BatchSandbox",
+				Name:       "resume-ack-bs",
+				UID:        "resume-ack-uid",
+				Controller: ptr.To(true),
+			}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			PodIP: "10.0.0.11",
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+	r := newTestReconciler(bs, snapshot, pod)
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: "default", Name: "resume-ack-bs"},
+	})
+	require.NoError(t, err)
+
+	updated := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "resume-ack-bs"}, updated))
+	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseSucceed, updated.Status.Phase)
+	assert.Equal(t, updated.Generation, updated.Status.PauseObservedGeneration,
+		"the controller-owned resume template rewrite must be ACKed when resume completes")
+	assert.Equal(t, "registry/resume-ack-main@sha256:"+strings.Repeat("a", 64), updated.Spec.Template.Spec.Containers[0].Image)
+}
+
 // ---------- handlePause tests ----------
 
 func TestHandlePause_NormalFlow(t *testing.T) {

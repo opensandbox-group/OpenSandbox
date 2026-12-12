@@ -302,9 +302,29 @@ func (r *BatchSandboxReconciler) dispatchPauseResume(ctx context.Context, bs *sa
 					log.Info("Dispatch: already Paused, skipping pause", "generation", generation, "pauseObservedGeneration", pauseObservedGen)
 					return ctrl.Result{}, false, nil
 				}
+				if hasTrueBatchSandboxCondition(bs.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionPauseFailed) {
+					// The pause intent is sticky after a failure. An unrelated spec update
+					// (for example renew-expiration) advances the generation but is not a
+					// new request; wait for the server retry bridge (pause=nil -> true)
+					// before snapshotting the live sandbox again.
+					log.Info("Dispatch: failed pause is sticky, ignoring generation bump", "generation", generation, "pauseObservedGeneration", pauseObservedGen)
+					return ctrl.Result{}, false, nil
+				}
 				log.Info("Dispatch: handlePause", "generation", generation, "pauseObservedGeneration", pauseObservedGen)
 				result, err := r.handlePause(ctx, bs)
 				return result, true, err
+			}
+			if bs.Status.Phase != sandboxv1alpha1.BatchSandboxPhasePaused {
+				// Resume only starts from Paused. A stale sticky spec.pause=false after a
+				// completed resume must not replay handleResume when an unrelated spec
+				// update (or the resume's own template rewrite) advances the generation.
+				log.Info("Dispatch: sandbox is not Paused, ignoring resume replay", "generation", generation, "pauseObservedGeneration", pauseObservedGen, "currentPhase", bs.Status.Phase)
+				return ctrl.Result{}, false, nil
+			}
+			if hasTrueBatchSandboxCondition(bs.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionResumeFailed) {
+				// Same as pause: only the server retry bridge starts another attempt.
+				log.Info("Dispatch: failed resume is sticky, ignoring generation bump", "generation", generation, "pauseObservedGeneration", pauseObservedGen)
+				return ctrl.Result{}, false, nil
 			}
 			log.Info("Dispatch: handleResume", "generation", generation, "pauseObservedGeneration", pauseObservedGen, "currentPhase", bs.Status.Phase)
 			result, err := r.handleResume(ctx, bs)
@@ -312,6 +332,11 @@ func (r *BatchSandboxReconciler) dispatchPauseResume(ctx context.Context, bs *sa
 		}
 		// No pause intent — skip the dedicated ACK API call. The normal flow's
 		// persistRuntimeView will update PauseObservedGeneration in its status patch.
+		// A nil value is the server retry bridge; clear sticky failure conditions so
+		// the following explicit request is treated as a new intent.
+		if err := r.clearPauseResumeFailures(ctx, bs); err != nil {
+			return ctrl.Result{}, true, err
+		}
 		log.Info("Dispatch: no pause intent, deferring ACK to status patch", "generation", generation, "pauseObservedGeneration", pauseObservedGen)
 		return ctrl.Result{}, false, nil
 	}
@@ -894,6 +919,28 @@ func setContainerEnv(container *corev1.Container, name, value string) {
 		}
 	}
 	container.Env = append(container.Env, corev1.EnvVar{Name: name, Value: value})
+}
+
+func (r *BatchSandboxReconciler) clearPauseResumeFailures(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox) error {
+	for _, conditionType := range []sandboxv1alpha1.BatchSandboxConditionType{
+		sandboxv1alpha1.BatchSandboxConditionPauseFailed,
+		sandboxv1alpha1.BatchSandboxConditionResumeFailed,
+	} {
+		if !hasTrueBatchSandboxCondition(bs.Status.Conditions, conditionType) {
+			continue
+		}
+		if err := r.setCondition(ctx, bs, conditionType, sandboxv1alpha1.ConditionFalse, "", ""); err != nil {
+			return err
+		}
+		conditions := bs.Status.Conditions[:0]
+		for _, condition := range bs.Status.Conditions {
+			if condition.Type != conditionType {
+				conditions = append(conditions, condition)
+			}
+		}
+		bs.Status.Conditions = conditions
+	}
+	return nil
 }
 
 func (r *BatchSandboxReconciler) ackPauseWithPhase(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, phase sandboxv1alpha1.BatchSandboxPhase, _ string) error {
