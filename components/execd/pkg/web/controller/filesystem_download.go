@@ -19,7 +19,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -136,18 +135,6 @@ func (c *FilesystemController) DownloadFile() {
 
 	c.ctx.Header("Content-Type", "application/octet-stream")
 	c.ctx.Header("Content-Disposition", formatContentDisposition(filepath.Base(resolvedFilePath)))
-	c.ctx.Header("Content-Length", strconv.FormatInt(fileInfo.Size(), 10))
-
-	if len(ranges) == 1 {
-		r := ranges[0]
-		c.ctx.Status(http.StatusPartialContent)
-		c.ctx.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", r.start, r.start+r.length-1, fileInfo.Size()))
-		c.ctx.Header("Content-Length", strconv.FormatInt(r.length, 10))
-
-		_, _ = file.Seek(r.start, io.SeekStart)
-		_, _ = io.CopyN(c.ctx.Writer, file, r.length)
-		return
-	}
 
 	if len(ranges) > 1 {
 		// ServeContent would otherwise generate a multipart response.

@@ -17,6 +17,7 @@ package controller
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,7 @@ import (
 	"time"
 
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -925,6 +927,61 @@ func TestDownloadFileRangeHeader(t *testing.T) {
 			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 		})
 	}
+}
+
+func TestDownloadFileConditionalRange(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "data.bin")
+	require.NoError(t, os.WriteFile(target, []byte("0123456789"), 0o644))
+	modified := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	require.NoError(t, os.Chtimes(target, modified, modified))
+	for _, tt := range []struct {
+		name, header, value string
+		status              int
+		body, contentRange  string
+	}{
+		{name: "ordinary range", status: 206, body: "2345", contentRange: "bytes 2-5/10"},
+		{name: "stale if-range tag", header: "If-Range", value: `"old"`, status: 200, body: "0123456789"},
+		{name: "stale if-range date", header: "If-Range", value: modified.Add(-time.Hour).Format(http.TimeFormat), status: 200, body: "0123456789"},
+		{name: "matching if-range date", header: "If-Range", value: modified.Format(http.TimeFormat), status: 206, body: "2345", contentRange: "bytes 2-5/10"},
+		{name: "not modified", header: "If-Modified-Since", value: modified.Format(http.TimeFormat), status: 304},
+		{name: "failed precondition", header: "If-Unmodified-Since", value: modified.Add(-time.Hour).Format(http.TimeFormat), status: 412},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, rec := newTestContext(http.MethodGet, "/files/download?path="+url.QueryEscape(target), nil)
+			ctx.Request.Header.Set("Range", "bytes=2-5")
+			if tt.header != "" {
+				ctx.Request.Header.Set(tt.header, tt.value)
+			}
+			NewFilesystemController(ctx).DownloadFile()
+			ctx.Writer.WriteHeaderNow()
+			require.Equal(t, tt.status, rec.Code)
+			require.Equal(t, tt.body, rec.Body.String())
+			require.Equal(t, tt.contentRange, rec.Header().Get("Content-Range"))
+		})
+	}
+}
+
+func TestDownloadFilePreconditionResponseFraming(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "data.bin")
+	require.NoError(t, os.WriteFile(target, []byte("0123456789"), 0o644))
+	modified := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	require.NoError(t, os.Chtimes(target, modified, modified))
+	router := gin.New()
+	router.GET("/files/download", func(ctx *gin.Context) { NewFilesystemController(ctx).DownloadFile() })
+	server := httptest.NewServer(router)
+	t.Cleanup(server.Close)
+	request, err := http.NewRequest(http.MethodGet, server.URL+"/files/download?path="+url.QueryEscape(target), nil)
+	require.NoError(t, err)
+	request.Header.Set("Range", "bytes=2-5")
+	request.Header.Set("If-Unmodified-Since", modified.Add(-time.Hour).Format(http.TimeFormat))
+	response, err := server.Client().Do(request)
+	require.NoError(t, err)
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusPreconditionFailed, response.StatusCode)
+	require.Empty(t, body)
+	require.NotEqual(t, "10", response.Header.Get("Content-Length"))
 }
 
 func TestDownloadFileInvalidOffset(t *testing.T) {

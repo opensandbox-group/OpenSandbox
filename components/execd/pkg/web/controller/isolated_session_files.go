@@ -19,7 +19,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -215,19 +214,6 @@ func (c *IsolatedSessionController) DownloadFile() {
 
 	c.ctx.Header("Content-Type", "application/octet-stream")
 	c.ctx.Header("Content-Disposition", formatContentDisposition(filepath.Base(filePath)))
-	c.ctx.Header("Content-Length", strconv.FormatInt(fileInfo.Size(), 10))
-
-	if len(ranges) == 1 {
-		r := ranges[0]
-		c.ctx.Status(http.StatusPartialContent)
-		c.ctx.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", r.start, r.start+r.length-1, fileInfo.Size()))
-		c.ctx.Header("Content-Length", strconv.FormatInt(r.length, 10))
-
-		_, _ = f.Seek(r.start, io.SeekStart)
-		_, _ = io.CopyN(c.ctx.Writer, f, r.length)
-		return
-	}
-
 	if len(ranges) > 1 {
 		request = request.Clone(request.Context())
 		request.Header.Del("Range")

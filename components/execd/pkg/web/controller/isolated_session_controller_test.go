@@ -576,6 +576,34 @@ func TestIsolatedDownloadFile(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
 
+	t.Run("conditional range", func(t *testing.T) {
+		info, err := os.Stat(filepath.Join(workspace, "data.bin"))
+		require.NoError(t, err)
+		for _, tc := range []struct {
+			name, header, value string
+			status              int
+			body                string
+		}{
+			{"stale", "If-Range", `"old"`, http.StatusOK, "0123456789"},
+			{"not modified", "If-Modified-Since", info.ModTime().Add(time.Hour).UTC().Format(http.TimeFormat), http.StatusNotModified, ""},
+			{"precondition failed", "If-Unmodified-Since", info.ModTime().Add(-time.Hour).UTC().Format(http.TimeFormat), http.StatusPreconditionFailed, ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, rec := newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/files/download?path=data.bin", nil)
+				ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+				ctx.Request.Header.Set("Range", "bytes=2-5")
+				ctx.Request.Header.Set(tc.header, tc.value)
+				NewIsolatedSessionController(ctx).DownloadFile()
+				ctx.Writer.WriteHeaderNow()
+				require.Equal(t, tc.status, rec.Code)
+				require.Equal(t, tc.body, rec.Body.String())
+				if tc.status == http.StatusPreconditionFailed {
+					require.NotEqual(t, "10", rec.Header().Get("Content-Length"))
+				}
+			})
+		}
+	})
+
 	tests := []struct {
 		name              string
 		path              string

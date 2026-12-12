@@ -930,6 +930,9 @@ paths:
           schema:
             type: string
           example: "bytes=0-1023"
+        - $ref: "#/components/parameters/DownloadIfRange"
+        - $ref: "#/components/parameters/DownloadIfModifiedSince"
+        - $ref: "#/components/parameters/DownloadIfUnmodifiedSince"
       responses:
         "200":
           description: |
@@ -953,6 +956,10 @@ paths:
               schema:
                 type: integer
               description: File size in bytes (byte-range mode only)
+        "304":
+          description: File has not changed since the supplied conditional date.
+        "412":
+          description: Download precondition failed.
         "206":
           description: Partial file content (when Range header is provided)
           content:
@@ -1550,6 +1557,9 @@ paths:
           schema:
             type: string
           example: "bytes=0-1023"
+        - $ref: "#/components/parameters/DownloadIfRange"
+        - $ref: "#/components/parameters/DownloadIfModifiedSince"
+        - $ref: "#/components/parameters/DownloadIfUnmodifiedSince"
       responses:
         "501":
           description: Filesystem execution identity requires Linux.
@@ -1577,6 +1587,10 @@ paths:
               schema:
                 type: integer
               description: File size in bytes (byte-range mode only)
+        "304":
+          description: File has not changed since the supplied conditional date.
+        "412":
+          description: Download precondition failed.
         "206":
           description: Partial file content (when Range header is provided)
           content:
@@ -2181,6 +2195,9 @@ paths:
           description: HTTP Range header for partial content requests. Mutually exclusive with offset/limit.
           schema:
             type: string
+        - $ref: "#/components/parameters/DownloadIfRange"
+        - $ref: "#/components/parameters/DownloadIfModifiedSince"
+        - $ref: "#/components/parameters/DownloadIfUnmodifiedSince"
       responses:
         "200":
           description: File content
@@ -2193,6 +2210,10 @@ paths:
               schema:
                 type: string
                 description: Line-based content returned when offset/limit parameters are used
+        "304":
+          description: File has not changed since the supplied conditional date.
+        "412":
+          description: Download precondition failed.
         "206":
           description: Partial file content (when Range header is provided)
           content:
@@ -2505,6 +2526,27 @@ paths:
 
 components:
   parameters:
+    DownloadIfRange:
+      name: If-Range
+      in: header
+      required: false
+      description: Return the full file if the supplied validator does not match; applies to byte downloads only.
+      schema:
+        type: string
+    DownloadIfModifiedSince:
+      name: If-Modified-Since
+      in: header
+      required: false
+      description: Return 304 when the file has not changed since this HTTP date; applies to byte downloads only.
+      schema:
+        type: string
+    DownloadIfUnmodifiedSince:
+      name: If-Unmodified-Since
+      in: header
+      required: false
+      description: Return 412 when the file changed since this HTTP date; applies to byte downloads only.
+      schema:
+        type: string
     FilesystemUid:
       name: uid
       in: path
