@@ -124,13 +124,15 @@ func (c *CodeInterpretingController) RunCommand() {
 		return
 	}
 
-	waitForExecutionComplete(ctx, tracker.done)
+	waitForExecutionComplete(ctx, tracker.done, c.sseBrokenCh)
 
-	// Keep the SSE connection alive briefly so clients can read all
-	// buffered events and downstream components (e.g. egress sidecar)
-	// have time to synchronise state changes that were triggered
-	// during command execution.
-	time.Sleep(flag.ApiGracefulShutdownTimeout)
+	if !c.sseBroken() && ctx.Err() == nil {
+		// Keep the SSE connection alive briefly so clients can read all
+		// buffered events and downstream components (e.g. egress sidecar)
+		// have time to synchronise state changes that were triggered
+		// during command execution.
+		time.Sleep(flag.ApiGracefulShutdownTimeout)
+	}
 }
 
 func (c *CodeInterpretingController) InterruptCommand() {

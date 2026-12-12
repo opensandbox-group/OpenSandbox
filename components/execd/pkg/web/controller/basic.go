@@ -26,15 +26,20 @@ import (
 )
 
 type basicController struct {
-	ctx          *gin.Context
-	sseSetupOnce sync.Once
-	chunkWriter  sync.Mutex
+	ctx           *gin.Context
+	sseSetupOnce  sync.Once
+	chunkWriter   sync.Mutex
+	sseBrokenOnce sync.Once
+	sseBrokenCh   chan struct{}
 	// Assigned once before all command callbacks/goroutines; immutable thereafter.
 	commandID string
 }
 
 func newBasicController(ctx *gin.Context) *basicController {
-	return &basicController{ctx: ctx}
+	return &basicController{
+		ctx:         ctx,
+		sseBrokenCh: make(chan struct{}),
+	}
 }
 
 func (c *basicController) RespondError(status int, code model.ErrorCode, message ...string) {
