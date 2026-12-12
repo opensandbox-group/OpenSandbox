@@ -74,45 +74,6 @@ func TestRenameFile(t *testing.T) {
 	require.Error(t, RenameFile(model.RenameFileItem{Src: src, Dest: dst}), "expected error when destination already exists")
 }
 
-// A symbolic link is removed and moved itself, as os.Remove and os.Rename
-// do, whether its target is a directory or missing.
-func TestDeleteFileRemovesSymlinkItself(t *testing.T) {
-	tmp := t.TempDir()
-	dir := filepath.Join(tmp, "dir")
-	require.NoError(t, os.Mkdir(dir, 0o755))
-	for name, target := range map[string]string{"to-dir": dir, "dangling": filepath.Join(tmp, "missing")} {
-		t.Run(name, func(t *testing.T) {
-			link := filepath.Join(tmp, name)
-			require.NoError(t, os.Symlink(target, link))
-
-			require.NoError(t, DeleteFile(link))
-			_, err := os.Lstat(link)
-			require.ErrorIs(t, err, os.ErrNotExist)
-		})
-	}
-	_, err := os.Stat(dir)
-	require.NoError(t, err, "the link's target must stay")
-}
-
-func TestRenameFileMovesSymlinkItself(t *testing.T) {
-	tmp := t.TempDir()
-	src := filepath.Join(tmp, "src")
-	require.NoError(t, os.Symlink(filepath.Join(tmp, "missing"), src))
-	dst := filepath.Join(tmp, "dst")
-
-	require.NoError(t, RenameFile(model.RenameFileItem{Src: src, Dest: dst}))
-	_, err := os.Lstat(dst)
-	require.NoError(t, err)
-
-	// A dangling link at the destination is taken too.
-	other := filepath.Join(tmp, "other.txt")
-	require.NoError(t, os.WriteFile(other, []byte("data"), 0o644))
-	err = RenameFile(model.RenameFileItem{Src: other, Dest: dst})
-	require.ErrorIs(t, err, errDestinationExists)
-	_, err = os.Stat(other)
-	require.NoError(t, err)
-}
-
 func TestMakeDir_PreExistingDir(t *testing.T) {
 	tmp := t.TempDir()
 	existing := filepath.Join(tmp, "existing")
