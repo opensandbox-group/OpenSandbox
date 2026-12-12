@@ -554,9 +554,11 @@ func buildWrappedScript(command string, env map[string]string, cwd string) strin
 	}
 
 	if cwd != "" {
+		// A directory removed since the last run must not leave the command
+		// running in execd's own working directory.
 		b.WriteString("cd ")
 		b.WriteString(shellEscape(cwd))
-		b.WriteString("\n")
+		b.WriteString(" || exit\n")
 	}
 
 	b.WriteString(command)
