@@ -501,7 +501,7 @@ func TestSyncSandboxReleased_Success(t *testing.T) {
 			return nil
 		}).Times(1)
 	// Phase 2: release from memory only after annotation is committed.
-	store.EXPECT().ReleaseAllocation(gomock.Any(), "ns1", "pool1", pods).Times(1)
+	store.EXPECT().ReleaseAllocation(gomock.Any(), "ns1", "pool1", "sbx1", pods).Times(1)
 
 	err := allocator.SyncSandboxReleased(context.Background(), sandbox, pods)
 	assert.NoError(t, err)
@@ -561,5 +561,34 @@ func TestTerminatingTaskAllocationHandoff(t *testing.T) {
 			assert.Zero(t, request.PodSupplement)
 			assert.ElementsMatch(t, tc.want, request.ToRelease)
 		})
+	}
+}
+
+// A sandbox can release several pods over multiple rounds. Its cumulative
+// released annotation still names pods that have since been handed to others.
+func TestSyncSandboxReleased_PreservesReassignedPods(t *testing.T) {
+	ctx := context.Background()
+	pool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "default"}}
+	sandbox := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "previous", Namespace: pool.Namespace},
+		Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: pool.Name},
+	}
+	setSandboxAllocation(sandbox, sandboxAllocation{Pods: []string{"handed-off", "pending", "retained"}})
+	c := fake.NewClientBuilder().WithScheme(testscheme).WithObjects(sandbox).Build()
+	allocator := NewDefaultAllocator(c, c)
+	_, err := allocator.GetPoolAllocation(ctx, pool)
+	assert.NoError(t, err)
+	assert.NoError(t, allocator.SyncSandboxReleased(ctx, sandbox, []string{"handed-off"}))
+	current := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "current", Namespace: pool.Namespace},
+		Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: pool.Name},
+	}
+	assert.NoError(t, c.Create(ctx, current))
+	assert.NoError(t, allocator.SyncSandboxAllocation(ctx, current, []string{"handed-off"}))
+	for i := 0; i < 2; i++ {
+		assert.NoError(t, allocator.SyncSandboxReleased(ctx, sandbox, []string{"handed-off", "pending"}))
+		allocation, err := allocator.GetPoolAllocation(ctx, pool)
+		assert.NoError(t, err)
+		assert.Equal(t, map[string]string{"handed-off": "current", "retained": "previous"}, allocation)
 	}
 }

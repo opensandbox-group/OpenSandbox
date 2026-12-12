@@ -81,15 +81,15 @@ func (mr *MockallocationStoreMockRecorder) Recover(ctx, c interface{}) *gomock.C
 }
 
 // ReleaseAllocation mocks base method.
-func (m *MockallocationStore) ReleaseAllocation(ctx context.Context, ns, poolName string, pods []string) {
+func (m *MockallocationStore) ReleaseAllocation(ctx context.Context, ns, poolName, sandboxName string, pods []string) {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "ReleaseAllocation", ctx, ns, poolName, pods)
+	m.ctrl.Call(m, "ReleaseAllocation", ctx, ns, poolName, sandboxName, pods)
 }
 
 // ReleaseAllocation indicates an expected call of ReleaseAllocation.
-func (mr *MockallocationStoreMockRecorder) ReleaseAllocation(ctx, ns, poolName, pods interface{}) *gomock.Call {
+func (mr *MockallocationStoreMockRecorder) ReleaseAllocation(ctx, ns, poolName, sandboxName, pods interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReleaseAllocation", reflect.TypeOf((*MockallocationStore)(nil).ReleaseAllocation), ctx, ns, poolName, pods)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReleaseAllocation", reflect.TypeOf((*MockallocationStore)(nil).ReleaseAllocation), ctx, ns, poolName, sandboxName, pods)
 }
 
 // ReleaseSandboxAllocation mocks base method.

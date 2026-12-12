@@ -916,13 +916,13 @@ var _ = Describe("Pool deletion and recreation", func() {
 					},
 				}
 				toRecycle := map[string][]string{oldSandbox.Name: {oldPod.Name}}
-				outcome, err := reconciler.doRecycle(ctx, newPool, nil, toRecycle)
+				outcome, err := reconciler.doRecycle(ctx, newPool, nil, toRecycle, nil)
 				Expect(err).To(MatchError(unavailable))
 				Expect(outcome.succeeded).To(BeEmpty())
 				Expect(outcome.toDelete).To(BeEmpty())
 
 				reconciler.APIReader = reader
-				outcome, err = reconciler.doRecycle(ctx, newPool, nil, toRecycle)
+				outcome, err = reconciler.doRecycle(ctx, newPool, nil, toRecycle, nil)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(outcome.succeeded).To(Equal(toRecycle))
 				Expect(outcome.toDelete).To(BeEmpty())
