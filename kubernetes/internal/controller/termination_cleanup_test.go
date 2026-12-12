@@ -449,9 +449,9 @@ func TestCleanupTerminatingSandboxesForUnavailablePool(t *testing.T) {
 		Build()
 	r := &PoolReconciler{Client: fakeClient, APIReader: fakeClient, Allocator: NewDefaultAllocator(fakeClient, fakeClient)}
 
-	cleanupComplete, err := r.cleanupTerminatingSandboxesForUnavailablePool(context.Background(), "default", "missing-pool", "")
+	cleanupComplete, err := r.cleanupSandboxesForUnavailablePool(context.Background(), "default", "missing-pool", "")
 	if err != nil {
-		t.Fatalf("cleanupTerminatingSandboxesForUnavailablePool() error = %v", err)
+		t.Fatalf("cleanupSandboxesForUnavailablePool() error = %v", err)
 	}
 	if !cleanupComplete {
 		t.Fatal("cleanup remained pending after all allocations were released or absent")
@@ -475,6 +475,75 @@ func TestCleanupTerminatingSandboxesForUnavailablePool(t *testing.T) {
 
 	assertPoolFinalizerPresent(t, fakeClient, active)
 	assertPoolFinalizerPresent(t, fakeClient, otherPool)
+}
+
+func TestMissingPoolClearsActiveSandboxAllocationAfterPodsDisappear(t *testing.T) {
+	ctx := context.Background()
+	pool := &sandboxv1alpha1.Pool{
+		ObjectMeta: metav1.ObjectMeta{Name: "source", Namespace: "default", UID: "source-uid"},
+	}
+	sandbox := terminatingPoolSandbox("active", "target", nil)
+	sandbox.Spec.Replicas = ptr.To(int32(1))
+	setSandboxAllocation(sandbox, sandboxAllocation{PoolRef: pool.Name, Pods: []string{"source-pod"}})
+	sandbox.Annotations[annoAllocReleaseKey] = `{"pods":["source-pod"]}`
+	sandbox.Annotations[annoAllocReleasedKey] = `{"pods":[]}`
+	sandbox.Annotations[annotationSandboxEndpoints] = `["192.0.2.1"]`
+	sandbox.Annotations["example.com/keep"] = "keep"
+	paused := sandbox.DeepCopy()
+	paused.Name = "paused"
+	paused.Status.Phase = sandboxv1alpha1.BatchSandboxPhasePaused
+	setSandboxAllocation(paused, sandboxAllocation{PoolRef: pool.Name, Pods: []string{"paused-pod"}})
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "source-pod", Namespace: pool.Namespace,
+		OwnerReferences: []metav1.OwnerReference{
+			*metav1.NewControllerRef(pool, sandboxv1alpha1.GroupVersion.WithKind("Pool")),
+		},
+	}}
+	c := fake.NewClientBuilder().WithScheme(testscheme).
+		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
+		WithObjects(sandbox, paused, pod).Build()
+	r := &PoolReconciler{Client: c, APIReader: c, Allocator: NewDefaultAllocator(c, c)}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pool)}
+
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, defaultRetryTime, result.RequeueAfter)
+	assertPoolFinalizerPresent(t, c, sandbox)
+
+	require.NoError(t, c.Delete(ctx, pod))
+	result, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Zero(t, result.RequeueAfter)
+	current := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sandbox), current))
+	require.Equal(t, "target", current.Spec.PoolRef)
+	require.Equal(t, map[string]string{"example.com/keep": "keep"}, current.Annotations)
+	require.NotContains(t, current.Finalizers, finalizerPoolAllocation)
+	assertPoolFinalizerPresent(t, c, paused)
+	require.True(t, shouldReconcilePoolForBatchSandboxUpdate(event.UpdateEvent{ObjectOld: sandbox, ObjectNew: current}))
+	activeAgain := paused.DeepCopy()
+	activeAgain.Status.Phase = sandboxv1alpha1.BatchSandboxPhaseSucceed
+	require.True(t, shouldReconcilePoolForBatchSandboxUpdate(event.UpdateEvent{ObjectOld: paused, ObjectNew: activeAgain}))
+
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	target := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{
+		Name: current.Spec.PoolRef, Namespace: pool.Namespace, UID: "target-uid",
+	}}
+	targetPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "target-pod", Namespace: target.Namespace},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	restartedAllocator := NewDefaultAllocator(c, c)
+	action, err := restartedAllocator.Schedule(ctx, &allocSpec{
+		Pool: target, Pods: []*corev1.Pod{targetPod}, Sandboxes: []*sandboxv1alpha1.BatchSandbox{current},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{targetPod.Name}, action.ToAllocate[current.Name])
 }
 
 func TestPoolReconcileDoesNotCleanUpOnCachedNotFound(t *testing.T) {

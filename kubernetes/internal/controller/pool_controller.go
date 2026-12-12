@@ -140,7 +140,7 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
 			controllerKey := req.NamespacedName.String()
 			poolScaleExpectations.DeleteExpectations(controllerKey)
 			r.Allocator.ClearPoolAllocation(ctx, req.Namespace, req.Name)
-			cleanupComplete, cleanupErr := r.cleanupTerminatingSandboxesForUnavailablePool(ctx, req.Namespace, req.Name, "")
+			cleanupComplete, cleanupErr := r.cleanupSandboxesForUnavailablePool(ctx, req.Namespace, req.Name, "")
 			if cleanupErr != nil {
 				return ctrl.Result{}, cleanupErr
 			}
@@ -166,7 +166,7 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
 		controllerKey := controllerutils.GetControllerKey(pool)
 		poolScaleExpectations.DeleteExpectations(controllerKey)
 		r.Allocator.ClearPoolAllocation(ctx, req.Namespace, req.Name)
-		cleanupComplete, cleanupErr := r.cleanupTerminatingSandboxesForUnavailablePool(ctx, req.Namespace, req.Name, pool.UID)
+		cleanupComplete, cleanupErr := r.cleanupSandboxesForUnavailablePool(ctx, req.Namespace, req.Name, pool.UID)
 		if cleanupErr != nil {
 			return ctrl.Result{}, cleanupErr
 		}
@@ -248,10 +248,10 @@ func (r *PoolReconciler) confirmPoolUnavailable(ctx context.Context, poolKey cli
 	return latestPool.UID == expectedUID && !latestPool.DeletionTimestamp.IsZero(), nil
 }
 
-// cleanupTerminatingSandboxesForUnavailablePool removes Pool-owned finalizers
-// once pending allocated pods are gone. It returns false while cleanup is pending
-// or the Pool becomes available again, so the caller retries.
-func (r *PoolReconciler) cleanupTerminatingSandboxesForUnavailablePool(ctx context.Context, namespace, poolName string, expectedPoolUID types.UID) (bool, error) {
+// cleanupSandboxesForUnavailablePool removes Pool-owned finalizers once pending
+// Pods are gone. An active sandbox can request capacity again only after its
+// source Pool is absent and its old allocation has been cleared.
+func (r *PoolReconciler) cleanupSandboxesForUnavailablePool(ctx context.Context, namespace, poolName string, expectedPoolUID types.UID) (bool, error) {
 	log := logf.FromContext(ctx)
 	batchSandboxList := &sandboxv1alpha1.BatchSandboxList{}
 	if err := r.List(ctx, batchSandboxList, &client.ListOptions{
@@ -265,10 +265,10 @@ func (r *PoolReconciler) cleanupTerminatingSandboxesForUnavailablePool(ctx conte
 	var errs []error
 	for i := range batchSandboxList.Items {
 		sandbox := &batchSandboxList.Items[i]
-		if sandbox.DeletionTimestamp.IsZero() || !controllerutil.ContainsFinalizer(sandbox, finalizerPoolAllocation) {
+		if !needsUnavailablePoolCleanup(sandbox, expectedPoolUID) {
 			continue
 		}
-		poolUnavailable, removed, err := r.removePoolAllocationFinalizerIfUnavailable(
+		poolUnavailable, done, err := r.clearSandboxAllocationIfPoolUnavailable(
 			ctx,
 			client.ObjectKeyFromObject(sandbox),
 			client.ObjectKey{Namespace: namespace, Name: poolName},
@@ -286,7 +286,7 @@ func (r *PoolReconciler) cleanupTerminatingSandboxesForUnavailablePool(ctx conte
 			log.Info("Stopped finalizer cleanup because Pool is available", "pool", poolName)
 			return false, gerrors.Join(errs...)
 		}
-		if removed {
+		if done {
 			log.Info("Removed stale pool allocation finalizer", "pool", poolName, "sandbox", sandbox.Name)
 		} else {
 			complete = false
@@ -295,26 +295,44 @@ func (r *PoolReconciler) cleanupTerminatingSandboxesForUnavailablePool(ctx conte
 	return complete, gerrors.Join(errs...)
 }
 
-func (r *PoolReconciler) removePoolAllocationFinalizerIfUnavailable(
+func needsUnavailablePoolCleanup(sandbox *sandboxv1alpha1.BatchSandbox, expectedPoolUID types.UID) bool {
+	if !controllerutil.ContainsFinalizer(sandbox, finalizerPoolAllocation) {
+		return false
+	}
+	if !sandbox.DeletionTimestamp.IsZero() {
+		return true
+	}
+	// While a Pool is still terminating, leave active sandboxes for its delete
+	// event. Pause/resume and completed tasks retain their own lifecycle.
+	return expectedPoolUID == "" && sandbox.Spec.Template == nil &&
+		(sandbox.Spec.Pause == nil || !*sandbox.Spec.Pause) &&
+		sandbox.Status.Phase != sandboxv1alpha1.BatchSandboxPhasePausing &&
+		sandbox.Status.Phase != sandboxv1alpha1.BatchSandboxPhasePaused &&
+		sandbox.Status.Phase != sandboxv1alpha1.BatchSandboxPhaseResuming &&
+		sandbox.Status.Phase != sandboxv1alpha1.BatchSandboxPhaseCompleted &&
+		sandbox.Annotations[annoAllocStatusKey] != ""
+}
+
+func (r *PoolReconciler) clearSandboxAllocationIfPoolUnavailable(
 	ctx context.Context,
 	sandboxKey client.ObjectKey,
 	poolKey client.ObjectKey,
 	expectedPoolUID types.UID,
-) (poolUnavailable bool, removed bool, retErr error) {
+) (poolUnavailable bool, done bool, retErr error) {
 	if r.APIReader == nil {
 		return false, false, fmt.Errorf("uncached API reader is not configured")
 	}
 
 	poolUnavailable = true
 	retErr = retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		removed = false
+		done = false
 		latestSandbox := &sandboxv1alpha1.BatchSandbox{}
 		if err := r.APIReader.Get(ctx, sandboxKey, latestSandbox); err != nil {
 			return err
 		}
-		if latestSandbox.Spec.PoolRef != poolKey.Name ||
-			latestSandbox.DeletionTimestamp.IsZero() ||
-			!controllerutil.ContainsFinalizer(latestSandbox, finalizerPoolAllocation) {
+		if utils.EffectivePoolRef(latestSandbox) != poolKey.Name ||
+			!needsUnavailablePoolCleanup(latestSandbox, expectedPoolUID) {
+			done = true
 			return nil
 		}
 
@@ -342,13 +360,23 @@ func (r *PoolReconciler) removePoolAllocationFinalizerIfUnavailable(
 
 		base := latestSandbox.DeepCopy()
 		controllerutil.RemoveFinalizer(latestSandbox, finalizerPoolAllocation)
+		if latestSandbox.DeletionTimestamp.IsZero() {
+			poolUnavailable, err = r.confirmPoolUnavailable(ctx, poolKey, expectedPoolUID)
+			if err != nil || !poolUnavailable {
+				return err
+			}
+			delete(latestSandbox.Annotations, annoAllocStatusKey)
+			delete(latestSandbox.Annotations, annoAllocReleaseKey)
+			delete(latestSandbox.Annotations, annoAllocReleasedKey)
+			delete(latestSandbox.Annotations, annotationSandboxEndpoints)
+		}
 		if err := r.Patch(ctx, latestSandbox, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 			return err
 		}
-		removed = true
+		done = true
 		return nil
 	})
-	return poolUnavailable, removed, retErr
+	return poolUnavailable, done, retErr
 }
 
 // reconcilePool contains the main reconciliation logic
@@ -492,7 +520,8 @@ func (r *PoolReconciler) backfillLegacyPoolAllocation(ctx context.Context, pool 
 	}
 	patchData, err := json.Marshal(map[string]any{
 		"metadata": map[string]any{
-			"annotations": map[string]string{annoAllocStatusKey: string(rawAllocation)},
+			"resourceVersion": sandbox.ResourceVersion,
+			"annotations":     map[string]string{annoAllocStatusKey: string(rawAllocation)},
 		},
 	})
 	if err != nil {
@@ -616,11 +645,20 @@ func shouldReconcilePoolForBatchSandboxUpdate(e event.UpdateEvent) bool {
 	if oldVal != newVal {
 		return true
 	}
-	// Trigger reconcile when PoolRef changes, e.g. auto-assign resolves "*" to a concrete Pool.
 	if oldObj.Spec.PoolRef != newObj.Spec.PoolRef {
 		return true
 	}
+	// A cleared allocation can change the effective Pool without changing spec.
+	if oldObj.Annotations[annoAllocStatusKey] != newObj.Annotations[annoAllocStatusKey] &&
+		utils.EffectivePoolRef(oldObj) != utils.EffectivePoolRef(newObj) {
+		return true
+	}
 	if !equality.Semantic.DeepEqual(oldObj.Spec.Replicas, newObj.Spec.Replicas) {
+		return true
+	}
+	lifecycleChanged := oldObj.Status.Phase != newObj.Status.Phase ||
+		!equality.Semantic.DeepEqual(oldObj.Spec.Pause, newObj.Spec.Pause)
+	if lifecycleChanged && !needsUnavailablePoolCleanup(oldObj, "") && needsUnavailablePoolCleanup(newObj, "") {
 		return true
 	}
 	// Trigger reconcile when sandbox enters terminating state (DeletionTimestamp is set).
@@ -675,7 +713,7 @@ func (r *PoolReconciler) SetupWithManager(mgr ctrl.Manager, maxConcurrentReconci
 			{
 				NamespacedName: types.NamespacedName{
 					Namespace: batchSandbox.Namespace,
-					Name:      batchSandbox.Spec.PoolRef,
+					Name:      utils.EffectivePoolRef(batchSandbox),
 				},
 			},
 		}
@@ -701,7 +739,7 @@ func (r *PoolReconciler) SetupWithManager(mgr ctrl.Manager, maxConcurrentReconci
 			q.Add(reconcile.Request{
 				NamespacedName: types.NamespacedName{
 					Namespace: oldObj.Namespace,
-					Name:      oldObj.Spec.PoolRef,
+					Name:      utils.EffectivePoolRef(oldObj),
 				},
 			})
 		},
@@ -894,14 +932,14 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
 // owned by the live sandbox in this pool and confirmed orphans left behind by
 // an earlier sandbox of the same name.
 func partitionRecyclePodsByOwnership(poolName string, sandbox *sandboxv1alpha1.BatchSandbox, podNames []string) (owned, orphans []string, err error) {
-	if sandbox.Spec.PoolRef != poolName || sandbox.Spec.Template != nil {
+	if sandbox.Spec.PoolRef == "" || sandbox.Spec.Template != nil {
 		return nil, podNames, nil
 	}
 	alloc, err := parseSandboxAllocation(sandbox)
 	if err != nil {
 		return nil, nil, err
 	}
-	if alloc.PoolRef != "" && alloc.PoolRef != poolName {
+	if alloc.EffectivePoolRef(sandbox.Spec.PoolRef) != poolName {
 		return nil, podNames, nil
 	}
 	allocated := sets.New(alloc.Pods...)
