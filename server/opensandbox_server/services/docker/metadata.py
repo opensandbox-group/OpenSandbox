@@ -53,12 +53,15 @@ _CLEANUP_LABELS = (
     SANDBOX_OSSFS_MOUNTS_LABEL,
 )
 
+# An immutable instance label, or the daemon's creation second for a legacy local volume.
+VolumeIdentity = str | int
+
 
 @dataclass(frozen=True)
 class PendingExpirationCleanup:
     daemon_id: str
     labels: dict[str, str]
-    volume_ids: dict[str, str]
+    volume_ids: dict[str, VolumeIdentity]
 
 
 def _is_user_label(key: str) -> bool:
@@ -185,7 +188,11 @@ class DockerMetadataStore:
         return PendingExpirationCleanup(
             daemon_id,
             {key: labels[key] for key in _CLEANUP_LABELS if isinstance(labels.get(key), str)},
-            {name: identity for name, identity in volume_ids.items() if isinstance(identity, str) and identity},
+            {
+                name: identity for name, identity in volume_ids.items()
+                if (isinstance(identity, str) and identity)
+                or (type(identity) is int and identity > 0)
+            },
         )
 
     def get_transition_time(self, sandbox_id: str, state: str) -> str | None:

@@ -52,6 +52,7 @@ from opensandbox_server.services.constants import (
 from opensandbox_server.services.docker import DockerSandboxService
 from opensandbox_server.services.docker import metadata as docker_metadata
 from opensandbox_server.services.docker.networking import EGRESS_SIDECAR_LABEL
+from opensandbox_server.services.helpers import parse_timestamp
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("OPENSANDBOX_TEST_DOCKER") != "1",
@@ -119,15 +120,11 @@ def wait_for_removal(container, deadline):
     pytest.fail(f"container {container.name} was not removed before the deadline")
 
 
-def create_managed_volume(client, run_id, **kwargs):
-    return client.volumes.create(
-        labels={
-            RUN_LABEL: run_id,
-            SANDBOX_MANAGED_VOLUMES_LABEL: "server",
-            VOLUME_INSTANCE_ID_LABEL: uuid4().hex,
-        },
-        **kwargs,
-    )
+def create_managed_volume(client, run_id, *, legacy=False, **kwargs):
+    labels = {RUN_LABEL: run_id, SANDBOX_MANAGED_VOLUMES_LABEL: "server"}
+    if not legacy:
+        labels[VOLUME_INSTANCE_ID_LABEL] = uuid4().hex
+    return client.volumes.create(labels=labels, **kwargs)
 
 
 def new_service():
@@ -497,14 +494,15 @@ def test_slow_ossfs_cleanup_leaves_a_worker_for_termination(docker_batch, monkey
         service.close()
 
 
-def test_restart_recovers_cleanup_backlog_after_shutdown(docker_batch, tmp_path):
+@pytest.mark.parametrize("legacy", [False, True], ids=["tagged-volumes", "legacy-volumes"])
+def test_restart_recovers_cleanup_backlog_after_shutdown(docker_batch, tmp_path, legacy):
     client, run_id, filters = docker_batch
     slow_ids = []
     ordinary_ids = []
     provisional = datetime.now(timezone.utc) + timedelta(minutes=10)
     for index in range(WORKER_LIMIT - 1 + 10):
         slow = index < WORKER_LIMIT - 1
-        volume = create_managed_volume(client, run_id)
+        volume = create_managed_volume(client, run_id, legacy=legacy)
         labels = {SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([volume.name])}
         if slow:
             labels[SANDBOX_OSSFS_MOUNTS_LABEL] = json.dumps([f"/mnt/ossfs/{run_id}/{index}"])
@@ -595,49 +593,68 @@ finally:
     assert not client.volumes.list(filters=filters)
 
 
-def test_metadata_write_failure_only_defers_sandboxes_with_recoverable_resources(
-    docker_batch, monkeypatch
-):
+@pytest.mark.parametrize("resource", ["volume", "ossfs"])
+def test_metadata_write_failure_defers_cleanup_but_stops_workload(docker_batch, monkeypatch, resource):
     client, run_id, _ = docker_batch
-    volume = create_managed_volume(client, run_id)
+    volume = create_managed_volume(client, run_id) if resource == "volume" else None
+    if volume is not None:
+        labels = {SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([volume.name])}
+        volumes = {volume.name: {"bind": "/test-volume", "mode": "rw"}}
+    else:
+        labels = {SANDBOX_OSSFS_MOUNTS_LABEL: json.dumps([f"/mnt/ossfs/{run_id}"])}
+        volumes = {}
     deadline = datetime.now(timezone.utc) + timedelta(seconds=2)
     _, ordinary = seed_sandbox(client, run_id, "ordinary", deadline)
     _, managed = seed_sandbox(
-        client, run_id, "managed", deadline,
-        extra_labels={SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([volume.name])},
-        volumes={volume.name: {"bind": "/test-volume", "mode": "rw"}},
+        client, run_id, "managed", deadline, extra_labels=labels, volumes=volumes,
     )
-    service = new_service()
     attempted = threading.Event()
 
     def fail_write(path, data):
         attempted.set()
         raise OSError("metadata directory is read-only")
 
-    monkeypatch.setattr(service._metadata_store, "_write_file", fail_write)
-    try:
-        assert attempted.wait(5)
-        wait_for_removal(ordinary, deadline.timestamp() + 5)
+    def assert_cleanup_is_still_recoverable():
         managed.reload()
-        assert managed.status == "running"
-        assert json.loads(managed.labels[SANDBOX_MANAGED_VOLUMES_LABEL]) == [volume.name]
-        volume.reload()
-    finally:
-        service.close()
+        assert managed.status == "exited"
+        assert all(managed.labels[key] == value for key, value in labels.items())
+        if volume is not None:
+            volume.reload()
+
+    with monkeypatch.context() as context:
+        context.setattr(docker_metadata.DockerMetadataStore, "_write_file", staticmethod(fail_write))
+        service = new_service()
+        try:
+            assert attempted.wait(5)
+            wait_for_removal(ordinary, deadline.timestamp() + 5)
+            assert_cleanup_is_still_recoverable()
+        finally:
+            service.close()
+
+        attempted.clear()
+        restarted = new_service()
+        try:
+            assert attempted.is_set()
+            assert_cleanup_is_still_recoverable()
+        finally:
+            restarted.close()
 
     restored = new_service()
     try:
         with pytest.raises(NotFound):
             managed.reload()
-        with pytest.raises(NotFound):
-            volume.reload()
+        if volume is not None:
+            with pytest.raises(NotFound):
+                volume.reload()
+        assert not restored._ossfs_mount_ref_counts
     finally:
         restored.close()
 
 
-def test_restart_preserves_replacement_volume(docker_batch, tmp_path):
+@pytest.mark.parametrize("legacy", [False, True], ids=["tagged", "legacy"])
+def test_restart_preserves_replacement_volume(docker_batch, tmp_path, legacy):
     client, run_id, _ = docker_batch
-    volume = create_managed_volume(client, run_id)
+    volume = create_managed_volume(client, run_id, legacy=legacy)
     service = new_service()
     try:
         sandbox_id, app = seed_sandbox(
@@ -645,16 +662,23 @@ def test_restart_preserves_replacement_volume(docker_batch, tmp_path):
             extra_labels={SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([volume.name])},
             volumes={volume.name: {"bind": "/test-volume", "mode": "rw"}},
         )
+        if legacy:
+            created = parse_timestamp(volume.attrs["CreatedAt"]).replace(microsecond=0)
+            wait_until = time.monotonic() + 5
+            while parse_timestamp(client.info()["SystemTime"]).replace(microsecond=0) <= created:
+                assert time.monotonic() < wait_until
+                time.sleep(0.05)
         assert service._expire_sandbox_locked(sandbox_id) is not None
         with pytest.raises(NotFound):
             app.reload()
     finally:
         service.close()
+    record = tmp_path / "_expiration_cleanup" / f"{sandbox_id}.json"
+    assert record.exists()
     volume.remove()
-    replacement = create_managed_volume(client, run_id, name=volume.name)
+    replacement = create_managed_volume(client, run_id, legacy=legacy, name=volume.name)
     restored = new_service()
     try:
-        record = tmp_path / "_expiration_cleanup" / f"{sandbox_id}.json"
         deadline = time.monotonic() + 5
         while record.exists() and time.monotonic() < deadline:
             time.sleep(0.05)

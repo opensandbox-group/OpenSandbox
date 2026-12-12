@@ -51,6 +51,7 @@ from opensandbox_server.services.egress_signing import (
     build_docker_signing_key_archive,
     generate_sidecar_signing_material,
 )
+from opensandbox_server.services.docker.metadata import VolumeIdentity
 from opensandbox_server.services.docker.port_allocator import (
     normalize_container_port_spec,
     normalize_port_bindings,
@@ -518,7 +519,7 @@ class DockerNetworkingMixin:
         return endpoint
 
     def _cleanup_egress_sidecar(
-        self, sandbox_id: str, *, expected_volume_ids: dict[str, str] | None = None
+        self, sandbox_id: str, *, expected_volume_ids: dict[str, VolumeIdentity] | None = None
     ) -> None:
         """
         Remove egress sidecar associated with sandbox_id (best effort).

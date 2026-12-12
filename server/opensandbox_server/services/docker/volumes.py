@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import os
 import posixpath
+from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 from uuid import uuid4
 
@@ -32,6 +33,7 @@ from opensandbox_server.services.constants import (
     SANDBOX_PLATFORM_OS_LABEL,
     SandboxErrorCodes,
 )
+from opensandbox_server.services.docker.metadata import VolumeIdentity
 from opensandbox_server.services.docker.windows_profile import (
     WINDOWS_OEM_MOUNT_PATH,
     WINDOWS_OEM_VOLUME_PREFIX,
@@ -52,6 +54,32 @@ _MANAGED_VOLUME_ID_LABEL = "opensandbox.io/volume-instance-id"
 
 def _managed_volume_labels() -> dict[str, str]:
     return {SANDBOX_MANAGED_VOLUMES_LABEL: "server", _MANAGED_VOLUME_ID_LABEL: uuid4().hex}
+
+
+def _docker_timestamp_second(value: str | None) -> int | None:
+    if not isinstance(value, str):
+        return None
+    timestamp = value.replace("Z", "+00:00")
+    seconds, dot, fraction = timestamp.partition(".")
+    if dot:
+        timestamp = seconds + fraction.lstrip("0123456789")
+    try:
+        parsed = datetime.fromisoformat(timestamp)
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None and parsed.year > 1970:
+        return int(parsed.timestamp())
+    return None
+
+
+def _volume_identity(volume: dict) -> VolumeIdentity | None:
+    labels = volume.get("Labels") or {}
+    instance_id = labels.get(_MANAGED_VOLUME_ID_LABEL)
+    if isinstance(instance_id, str) and instance_id:
+        return instance_id
+    if volume.get("Driver") == "local":
+        return _docker_timestamp_second(volume.get("CreatedAt"))
+    return None
 
 
 def _clean_mount_path(path: str) -> str:
@@ -466,21 +494,25 @@ class DockerVolumesMixin:
                 f"volume {volume_name}: {exc}"
             )
 
-    def _get_managed_volume_ids(self, volume_names: list[str]) -> dict[str, str]:
+    def _get_managed_volume_ids(self, volume_names: list[str]) -> dict[str, VolumeIdentity]:
         volume_ids = {}
         for name in volume_names:
             try:
-                labels = self.docker_client.api.inspect_volume(name).get("Labels") or {}
+                volume = self.docker_client.api.inspect_volume(name)
             except DockerNotFound:
                 continue
-            volume_id = labels.get(_MANAGED_VOLUME_ID_LABEL)
-            if labels.get(SANDBOX_MANAGED_VOLUMES_LABEL) == "server" and volume_id:
-                volume_ids[name] = volume_id
+            labels = volume.get("Labels") or {}
+            if labels.get(SANDBOX_MANAGED_VOLUMES_LABEL) != "server":
+                continue
+            identity = _volume_identity(volume)
+            if identity is None:
+                raise DockerException(f"Cannot identify server-managed volume '{name}'")
+            volume_ids[name] = identity
         return volume_ids
 
     def _cleanup_managed_volumes(
         self, sandbox_id: str, volume_names: list[str], *,
-        expected_volume_ids: dict[str, str] | None = None,
+        expected_volume_ids: dict[str, VolumeIdentity] | None = None,
     ) -> None:
         """
         Remove Docker named volumes that were auto-created for this sandbox.
@@ -503,7 +535,7 @@ class DockerVolumesMixin:
                     continue
                 if (
                     expected_volume_ids is not None
-                    and vol_labels.get(_MANAGED_VOLUME_ID_LABEL) != expected_volume_ids[name]
+                    and _volume_identity(vol_info) != expected_volume_ids[name]
                 ):
                     logger.warning(
                         f"sandbox={sandbox_id} | volume '{name}' was replaced, skipping cleanup"
