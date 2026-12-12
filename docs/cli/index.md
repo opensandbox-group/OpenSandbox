@@ -310,6 +310,7 @@ Requires an interactive TTY, and is supported on Unix, macOS, and Linux. If the 
 ### Work with files
 
 ```bash
+osb file ls <sandbox-id> /workspace -o json
 osb file upload <sandbox-id> ./local.txt /workspace/local.txt -o json
 osb file download <sandbox-id> /workspace/result.json ./result.json -o json
 osb file search <sandbox-id> /workspace --pattern "*.py" -o json
@@ -317,6 +318,8 @@ osb file info <sandbox-id> /workspace/main.py -o json
 osb file replace <sandbox-id> /workspace/app.py --old old --new new -o json
 osb file chmod <sandbox-id> /workspace/script.sh --mode 755 -o json
 ```
+
+`file ls` lists directory contents (defaulting to `.` when `path` is omitted) and accepts `--depth` for nested listings.
 
 For regular files, `file download` replaces the local destination only after the entire download succeeds. If the download fails or you interrupt it, an existing file stays unchanged and temporary download files are removed. The destination directory must be writable so the CLI can stage the download before replacing the file.
 

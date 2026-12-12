@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""File operation commands: cat, write, upload, download, rm, mv, mkdir, rmdir, search, info, chmod, replace."""
+"""File operation commands: cat, ls, write, upload, download, rm, mv, mkdir, rmdir, search, info, chmod, replace."""
 
 from __future__ import annotations
 
@@ -66,6 +66,100 @@ def file_cat(
     try:
         content = sandbox.files.read_file(path, encoding=encoding)
         click.echo(content, nl=False)
+    finally:
+        sandbox.close()
+
+
+def _format_ls_size(size: int | None) -> str:
+    if size is None:
+        return "-"
+    if size < 1024:
+        return f"{size} B"
+    value = float(size)
+    for unit in ("KiB", "MiB", "GiB", "TiB"):
+        value /= 1024.0
+        if value < 1024.0 or unit == "TiB":
+            return f"{value:.1f} {unit}"
+    return f"{size} B"
+
+
+def _format_ls_mode(mode: int | None) -> str:
+    if mode is None:
+        return "-"
+    digits = str(mode)
+    if mode >= 0 and all(ch in "01234567" for ch in digits) and len(digits) <= 4:
+        return digits.zfill(4)
+    return f"0{mode & 0o7777:03o}"
+
+
+def _format_ls_path(entry_path: str, entry_type: str | None) -> str:
+    if entry_type == "directory" and not entry_path.endswith(("/", "\\")):
+        sep = "\\" if ("\\" in entry_path and "/" not in entry_path) else "/"
+        return f"{entry_path}{sep}"
+    return entry_path
+
+
+@file_group.command("ls")
+@click.argument("sandbox_id")
+@click.argument("path", default=".")
+@click.option(
+    "--depth",
+    "-d",
+    type=click.IntRange(min=0),
+    default=None,
+    help="Maximum child directory depth to list.",
+)
+@output_option("table", "json", "yaml")
+@click.pass_obj
+@handle_errors
+def file_ls(
+    obj: ClientContext,
+    sandbox_id: str,
+    path: str,
+    depth: int | None,
+    output_format: str | None,
+) -> None:
+    """List directory contents in the sandbox."""
+    prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
+    if not path.strip():
+        raise click.BadParameter("Path cannot be empty.", param_hint="'path'")
+    from opensandbox.models.filesystem import DirectoryListEntry
+
+    sandbox = obj.connect_sandbox(sandbox_id)
+    try:
+        entries = sorted(
+            sandbox.files.list_directory(DirectoryListEntry(path=path, depth=depth)),
+            key=lambda entry: entry.path,
+        )
+        if not entries:
+            if obj.output.fmt in ("json", "yaml"):
+                obj.output.print_models([], columns=[])
+            elif depth == 0:
+                obj.output.info("No child entries listed (--depth 0).")
+            else:
+                obj.output.info("Directory is empty.")
+            return
+        if obj.output.fmt in ("json", "yaml"):
+            obj.output.print_models(
+                entries,
+                columns=["path", "entry_type", "size", "mode", "owner", "modified_at"],
+            )
+        else:
+            rows = [
+                {
+                    "path": _format_ls_path(e.path, e.entry_type),
+                    "entry_type": e.entry_type or "-",
+                    "size": "-" if e.entry_type == "directory" and e.size in (None, 0) else _format_ls_size(e.size),
+                    "mode": _format_ls_mode(e.mode),
+                    "owner": e.owner or "-",
+                }
+                for e in entries
+            ]
+            obj.output.print_rows(
+                rows,
+                columns=["path", "entry_type", "size", "mode", "owner"],
+                title="Directory Listing",
+            )
     finally:
         sandbox.close()
 
