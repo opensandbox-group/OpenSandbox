@@ -1627,6 +1627,8 @@ class KubernetesSandboxService(
         self,
         sandbox_id: str,
         request: RenewSandboxExpirationRequest,
+        *,
+        extend_only: bool = False,
     ) -> RenewSandboxExpirationResponse:
         """
         Renew sandbox expiration time.
@@ -1654,11 +1656,16 @@ class KubernetesSandboxService(
                     },
                 )
 
-            self.workload_provider.update_expiration(
-                sandbox_id=sandbox_id,
-                namespace=ns,
-                expires_at=new_expiration,
-            )
+            if extend_only:
+                new_expiration = self.workload_provider.extend_expiration(
+                    sandbox_id, ns, workload, new_expiration
+                )
+            else:
+                self.workload_provider.update_expiration(
+                    sandbox_id=sandbox_id,
+                    namespace=ns,
+                    expires_at=new_expiration,
+                )
             
             logger.info(
                 f"Renewed sandbox {sandbox_id} expiration to {new_expiration}"

@@ -103,6 +103,8 @@ def _find_condition(
 class AgentSandboxProvider(WorkloadProvider):
     """Workload provider for agent-sandbox Sandbox CRDs."""
 
+    expiration_field = "shutdownTime"
+
     def __init__(
         self,
         k8s_client: K8sClient,
@@ -454,27 +456,6 @@ class AgentSandboxProvider(WorkloadProvider):
             version=self.version,
             plural=self.plural,
             label_selector=label_selector,
-        )
-
-    def update_expiration(self, sandbox_id: str, namespace: str, expires_at: datetime) -> None:
-        """Patch the Sandbox CRD shutdownTime field."""
-        sandbox = self.get_workload(sandbox_id, namespace)
-        if not sandbox:
-            raise Exception(f"Sandbox for sandbox {sandbox_id} not found")
-
-        body = {
-            "spec": {
-                "shutdownTime": expires_at.isoformat(),
-            }
-        }
-
-        self.k8s_client.patch_custom_object(
-            group=self.group,
-            version=self.version,
-            namespace=namespace,
-            plural=self.plural,
-            name=sandbox["metadata"]["name"],
-            body=body,
         )
 
     def get_expiration(self, workload: Dict[str, Any]) -> Optional[datetime]:

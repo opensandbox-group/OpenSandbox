@@ -118,9 +118,11 @@ class CompositeSandboxService(SandboxService, ExtensionService):
         self._backend(sandbox_id).resume_sandbox(sandbox_id)
 
     def renew_expiration(
-        self, sandbox_id: str, request: RenewSandboxExpirationRequest
+        self, sandbox_id: str, request: RenewSandboxExpirationRequest, *, extend_only: bool = False
     ) -> RenewSandboxExpirationResponse:
-        return self._backend(sandbox_id).renew_expiration(sandbox_id, request)
+        return self._backend(sandbox_id).renew_expiration(
+            sandbox_id, request, extend_only=extend_only
+        )
 
     def get_endpoint(
         self,

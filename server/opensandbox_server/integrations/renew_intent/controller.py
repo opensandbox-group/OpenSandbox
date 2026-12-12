@@ -118,17 +118,12 @@ class AccessRenewController:
                 span.set_attribute("renew_intent.outcome", "skipped_not_enabled")
                 return False
 
-            now = datetime.now(timezone.utc)
-            current = sandbox.expires_at
-            if current.tzinfo is None:
-                current = current.replace(tzinfo=timezone.utc)
-
-            candidate = now + timedelta(seconds=extend)
-            new_expires = max(candidate, current)
-
-            req = RenewSandboxExpirationRequest(expires_at=new_expires)
+            # The expiration read above may have changed. Compare at the backend's write.
+            req = RenewSandboxExpirationRequest(
+                expires_at=datetime.now(timezone.utc) + timedelta(seconds=extend)
+            )
             try:
-                self._sandbox_service.renew_expiration(sandbox_id, req)
+                result = self._sandbox_service.renew_expiration(sandbox_id, req, extend_only=True)
             except HTTPException as exc:
                 self._log_http_renew_failure(
                     sandbox_id, source, "renew_expiration_rejected", exc
@@ -151,7 +146,7 @@ class AccessRenewController:
                 span.set_status(Status(StatusCode.ERROR, str(exc)))
                 return False
 
-            new_expires_iso = new_expires.isoformat()
+            new_expires_iso = result.expires_at.isoformat()
             line, ex = renew_bundle(
                 event=RENEW_EVENT_SUCCEEDED,
                 source=source,
