@@ -822,6 +822,8 @@ One leading UTF-8 byte order mark (BOM) is ignored at the start of each response
 
 If reading the stream fails, the SDK discards any unfinished SSE event or raw JSON event without a line ending and returns the read error. Complete events already received remain delivered. A normal EOF retains the existing behavior of delivering pending event data.
 
+`Sandbox.ExecuteCode`, `CodeInterpreter.Execute`, and `CodeInterpreter.ExecuteInContext` return `ErrIncompleteCode` when the stream ends normally without an `execution_complete` or execution `error` event. The returned `Execution` retains the output and results collected so far. Check the error before treating those results as final; the caller decides how to recover from an incomplete execution. An execution `error` event populates `Execution.Error`. Both terminal event types retain output received through EOF.
+
 Methods that stream output (`RunCommand`, `ExecuteCode`, `RunInSession`, `WatchMetrics`) accept an `EventHandler` callback:
 
 ```go

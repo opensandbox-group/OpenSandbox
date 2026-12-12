@@ -24,7 +24,11 @@ import (
 // without a completion or execution error event.
 var ErrIncompleteCommand = errors.New("opensandbox: foreground command stream ended without a terminal event")
 
-func isIncompleteCommandStream(exec *Execution, err error) bool {
+// ErrIncompleteCode indicates that a code execution stream ended without a
+// completion or execution error event.
+var ErrIncompleteCode = errors.New("opensandbox: code execution stream ended without a terminal event")
+
+func isIncompleteExecutionStream(exec *Execution, err error) bool {
 	return (err == nil || errors.Is(err, errEmptySSEStream)) && exec.Complete == nil && exec.Error == nil
 }
 
@@ -48,13 +52,15 @@ func (s *Sandbox) RunCommandWithOpts(ctx context.Context, req RunCommandRequest,
 	if req.Background {
 		// Completion acknowledges startup, not the background process exit.
 		exec.ExitCode = nil
-	} else if isIncompleteCommandStream(exec, err) {
+	} else if isIncompleteExecutionStream(exec, err) {
 		err = ErrIncompleteCommand
 	}
 	return exec, err
 }
 
 // ExecuteCode executes code in a context and streams output via SSE.
+// If the stream ends normally without a completion or execution error event,
+// it returns the result collected so far and [ErrIncompleteCode].
 func (s *Sandbox) ExecuteCode(ctx context.Context, req RunCodeRequest, handlers *ExecutionHandlers) (*Execution, error) {
 	if s.execd == nil {
 		return nil, fmt.Errorf("opensandbox: execd client not initialized")
@@ -72,6 +78,13 @@ func (s *Sandbox) ExecuteCode(ctx context.Context, req RunCodeRequest, handlers 
 	err := s.execd.ExecuteCode(ctx, req, func(event StreamEvent) error {
 		return processStreamEvent(exec, event, handlers)
 	})
+	if isIncompleteExecutionStream(exec, err) {
+		// EOF can dispatch a pending event whose handler cancels the request.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return exec, ctxErr
+		}
+		err = ErrIncompleteCode
+	}
 	return exec, err
 }
 
@@ -118,7 +131,7 @@ func (s *Sandbox) RunInSession(ctx context.Context, sessionID string, req RunInS
 	err := s.execd.RunInSession(ctx, sessionID, req, func(event StreamEvent) error {
 		return processStreamEvent(exec, event, handlers)
 	})
-	if isIncompleteCommandStream(exec, err) {
+	if isIncompleteExecutionStream(exec, err) {
 		err = ErrIncompleteCommand
 	}
 	return exec, err
