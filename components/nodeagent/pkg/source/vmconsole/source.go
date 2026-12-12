@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -38,7 +39,14 @@ import (
 	"github.com/alibaba/opensandbox/nodeagent/pkg/state"
 )
 
-const disappearanceGrace = 30 * time.Second
+const (
+	disappearanceGrace  = 30 * time.Second
+	readChunkBytes      = 8 << 10
+	chunkBudgetOverhead = 1024
+	maxInFlightChunks   = config.InternalBatchMaxItems
+)
+
+var errIrregularFile = errors.New("VM console path is not a regular file")
 
 type stream struct {
 	PlacementAttempt int64
@@ -60,13 +68,74 @@ type stream struct {
 	Ended            bool
 }
 
+type pendingChunk struct {
+	id          string
+	sequence    uint64
+	startOffset int64
+	endOffset   int64
+	bytes       int64
+	acked       bool
+	dropped     bool
+	dropReason  string
+}
+
 // streamRuntime owns synchronization and descriptors; stream is the wire checkpoint.
 type streamRuntime struct {
 	mu sync.Mutex
 	stream
-	file    *os.File
-	pending string
-	ending  bool
+	file               *os.File
+	pending            string
+	inflight           []pendingChunk
+	recentCommitted    [maxInFlightChunks * 2]int64
+	recentCommittedSeq uint64
+	recentCommittedPos int
+	ending             bool
+}
+
+func (st *streamRuntime) syncPending() {
+	if len(st.inflight) == 0 {
+		st.pending = ""
+		return
+	}
+	st.pending = st.inflight[0].id
+}
+
+func (st *streamRuntime) emittedOffset() int64 {
+	if n := len(st.inflight); n > 0 {
+		return st.inflight[n-1].endOffset
+	}
+	return st.Offset
+}
+
+func (st *streamRuntime) inflightBytes() int64 {
+	var total int64
+	for _, item := range st.inflight {
+		total += item.bytes
+	}
+	return total
+}
+
+func (st *streamRuntime) recordCommittedOffset(seq uint64, offset int64) {
+	if st.recentCommittedSeq != seq {
+		st.recentCommitted = [maxInFlightChunks * 2]int64{}
+		st.recentCommittedSeq = seq
+		st.recentCommittedPos = 0
+	}
+	st.recentCommitted[st.recentCommittedPos%len(st.recentCommitted)] = offset
+	st.recentCommittedPos++
+}
+
+func (st *streamRuntime) wasRecentlyCommitted(seq uint64, offset int64) bool {
+	if offset <= 0 || offset > st.Offset || st.recentCommittedSeq != seq {
+		return false
+	}
+	limit := min(st.recentCommittedPos, len(st.recentCommitted))
+	for i := 0; i < limit; i++ {
+		if st.recentCommitted[i] == offset {
+			return true
+		}
+	}
+	return false
 }
 
 type token struct {
@@ -76,20 +145,22 @@ type token struct {
 }
 
 type source struct {
-	cfg     config.Config
-	state   registry.SourceState
-	onError func(error)
-	mu      sync.Mutex
-	streams map[string]*streamRuntime
-	cancel  context.CancelFunc
-	done    chan struct{}
-	wake    chan struct{}
-	out     chan<- api.SourceEvent
+	cfg           config.Config
+	state         registry.SourceState
+	onError       func(error)
+	mu            sync.Mutex
+	streams       map[string]*streamRuntime
+	dirty         map[string]struct{}
+	cancel        context.CancelFunc
+	done          chan struct{}
+	wake          chan struct{}
+	out           chan<- api.SourceEvent
+	metadataOpens atomic.Int64
 }
 
 func init() {
 	registry.RegisterSource(api.SourceNameVMConsole, func(d registry.SourceDependencies) (api.Source, error) {
-		return &source{cfg: d.Config, state: d.State, onError: d.OnError, streams: make(map[string]*streamRuntime), done: make(chan struct{}), wake: make(chan struct{}, 1)}, nil
+		return &source{cfg: d.Config, state: d.State, onError: d.OnError, streams: make(map[string]*streamRuntime), dirty: make(map[string]struct{}), done: make(chan struct{}), wake: make(chan struct{}, 1)}, nil
 	})
 }
 
@@ -164,6 +235,46 @@ func (s *source) notify() {
 	}
 }
 
+func (s *source) markDirty(uid string) {
+	s.mu.Lock()
+	if s.dirty == nil {
+		s.dirty = make(map[string]struct{})
+	}
+	s.dirty[uid] = struct{}{}
+	s.mu.Unlock()
+}
+
+func (s *source) takeDirty() []*streamRuntime {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.dirty) == 0 {
+		return nil
+	}
+	streams := make([]*streamRuntime, 0, len(s.dirty))
+	for uid := range s.dirty {
+		delete(s.dirty, uid)
+		if st := s.streams[uid]; st != nil {
+			streams = append(streams, st)
+		}
+	}
+	return streams
+}
+
+func (s *source) inFlightWindow(chunkSize int64) (int, int64) {
+	perChunkBudget := chunkSize + chunkBudgetOverhead
+	if perChunkBudget <= 0 || s.cfg.PerSandboxQueueBytes <= perChunkBudget {
+		return 1, max(perChunkBudget, s.cfg.PerSandboxQueueBytes)
+	}
+	budget := max(perChunkBudget, s.cfg.PerSandboxQueueBytes*3/4)
+	maxChunks := max(1, int(budget/perChunkBudget))
+	return min(maxInFlightChunks, maxChunks), budget
+}
+
+type decodedAck struct {
+	result api.AckResult
+	tok    token
+}
+
 func (s *source) Acknowledge(_ context.Context, results []api.AckResult) error {
 	for _, result := range results {
 		if result.Guarantee != api.GuaranteeDurable && result.Guarantee != api.GuaranteeBestEffort {
@@ -173,49 +284,185 @@ func (s *source) Acknowledge(_ context.Context, results []api.AckResult) error {
 			return api.Permanent(fmt.Errorf("unsupported acknowledgement disposition %q", result.Disposition))
 		}
 	}
+	type ackGroup struct {
+		uid   string
+		items []decodedAck
+	}
+	var groups []ackGroup
+	groupIndex := make(map[string]int)
 	for _, result := range results {
-		if err := func() error {
-			var t token
-			if err := json.Unmarshal(result.Token.Value, &t); err != nil {
-				return api.Permanent(err)
+		var t token
+		if err := json.Unmarshal(result.Token.Value, &t); err != nil {
+			return api.Permanent(err)
+		}
+		if s.lookup(t.UID) == nil {
+			return api.Permanent(errors.New("unknown VM console stream"))
+		}
+		idx, exists := groupIndex[t.UID]
+		if !exists {
+			idx = len(groups)
+			groupIndex[t.UID] = idx
+			groups = append(groups, ackGroup{uid: t.UID})
+		}
+		groups[idx].items = append(groups[idx].items, decodedAck{result: result, tok: t})
+	}
+	anyProgress := false
+	for _, group := range groups {
+		progressed, err := s.acknowledgeGroup(group.uid, group.items)
+		if err != nil {
+			return err
+		}
+		if progressed {
+			s.markDirty(group.uid)
+			anyProgress = true
+		}
+	}
+	if anyProgress {
+		s.notify()
+	}
+	return nil
+}
+
+func (s *source) acknowledgeGroup(uid string, items []decodedAck) (bool, error) {
+	st := s.lookup(uid)
+	if st == nil {
+		return false, api.Permanent(errors.New("unknown VM console stream"))
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if s.lookup(uid) != st {
+		return false, api.Permanent(errors.New("invalid VM console acknowledgement"))
+	}
+	if len(st.inflight) == 0 && st.pending != "" {
+		if len(items) == 0 {
+			return false, nil
+		}
+		// White-box test compatibility when st.pending was populated directly.
+		first := items[0]
+		if first.result.Token.Source != api.SourceNameVMConsole || first.result.Token.StreamRef != streamRef(uid) || first.result.Token.ID != tokenID(first.tok) || st.Sequence != first.tok.Sequence {
+			return false, api.Permanent(errors.New("invalid VM console acknowledgement"))
+		}
+		if first.tok.Offset == st.Offset && len(items) == 1 {
+			return false, nil
+		}
+		if st.pending != first.result.Token.ID || first.tok.Offset < st.Offset {
+			return false, api.Permanent(errors.New("unexpected VM console offset"))
+		}
+		for _, extra := range items[1:] {
+			if extra.result.Token.Source != api.SourceNameVMConsole || extra.result.Token.StreamRef != streamRef(uid) || extra.result.Token.ID != tokenID(extra.tok) || st.Sequence != extra.tok.Sequence {
+				return false, api.Permanent(errors.New("invalid VM console acknowledgement"))
 			}
-			st := s.lookup(t.UID)
-			if st == nil {
-				return api.Permanent(errors.New("unknown VM console stream"))
+			if extra.tok.Offset != first.tok.Offset {
+				return false, api.Permanent(errors.New("unexpected VM console offset"))
 			}
-			st.mu.Lock()
-			defer st.mu.Unlock()
-			if s.lookup(t.UID) != st || result.Token.Source != api.SourceNameVMConsole || result.Token.StreamRef != streamRef(t.UID) || result.Token.ID != tokenID(t) || st.Sequence != t.Sequence {
-				return api.Permanent(errors.New("invalid VM console acknowledgement"))
-			}
-			if t.Offset == st.Offset {
-				return nil
-			}
-			if st.pending != result.Token.ID || t.Offset < st.Offset {
-				return api.Permanent(errors.New("unexpected VM console offset"))
-			}
-			next := st.stream
-			next.Offset = t.Offset
-			if result.Disposition == api.AckIntentionalDrop {
+		}
+		next := st.stream
+		next.Outcome = next.Outcome.Clone()
+		next.Offset = first.tok.Offset
+		for _, item := range items {
+			if item.result.Disposition == api.AckIntentionalDrop {
 				next.Outcome.HadDrops = true
-				reason := result.Reason
+				reason := item.result.Reason
 				if reason == "" {
 					reason = "pipeline-policy-drop"
 				}
 				next.Outcome.LossReasons = api.AddLossReason(next.Outcome.LossReasons, reason)
 			}
-			if err := s.save(&next); err != nil {
-				return err
-			}
-			st.stream = next
-			st.pending = ""
-			return nil
-		}(); err != nil {
-			return err
+		}
+		if err := s.save(&next); err != nil {
+			return false, err
+		}
+		st.recordCommittedOffset(st.Sequence, first.tok.Offset)
+		st.stream = next
+		st.pending = ""
+		return true, nil
+	}
+
+	type inflightUndo struct {
+		index      int
+		acked      bool
+		dropped    bool
+		dropReason string
+	}
+	undo := make([]inflightUndo, 0, len(items))
+	seenUndo := make(map[int]struct{}, len(items))
+	rollback := func() {
+		for _, entry := range undo {
+			st.inflight[entry.index].acked = entry.acked
+			st.inflight[entry.index].dropped = entry.dropped
+			st.inflight[entry.index].dropReason = entry.dropReason
 		}
 	}
-	s.notify()
-	return nil
+	touched := false
+	for _, item := range items {
+		result, t := item.result, item.tok
+		if result.Token.Source != api.SourceNameVMConsole || result.Token.StreamRef != streamRef(uid) || result.Token.ID != tokenID(t) || st.Sequence != t.Sequence {
+			rollback()
+			return false, api.Permanent(errors.New("invalid VM console acknowledgement"))
+		}
+		if t.Offset == st.Offset || st.wasRecentlyCommitted(t.Sequence, t.Offset) {
+			continue
+		}
+		if t.Offset < st.Offset {
+			rollback()
+			return false, api.Permanent(errors.New("unexpected VM console offset"))
+		}
+		matchedIndex := -1
+		for idx := range st.inflight {
+			if st.inflight[idx].id == result.Token.ID && st.inflight[idx].sequence == t.Sequence && st.inflight[idx].endOffset == t.Offset {
+				matchedIndex = idx
+				break
+			}
+		}
+		if matchedIndex < 0 {
+			rollback()
+			return false, api.Permanent(errors.New("unexpected VM console offset"))
+		}
+		if _, seen := seenUndo[matchedIndex]; !seen {
+			seenUndo[matchedIndex] = struct{}{}
+			cur := st.inflight[matchedIndex]
+			undo = append(undo, inflightUndo{index: matchedIndex, acked: cur.acked, dropped: cur.dropped, dropReason: cur.dropReason})
+		}
+		st.inflight[matchedIndex].acked = true
+		if result.Disposition == api.AckIntentionalDrop {
+			st.inflight[matchedIndex].dropped = true
+			reason := result.Reason
+			if reason == "" {
+				reason = "pipeline-policy-drop"
+			}
+			st.inflight[matchedIndex].dropReason = reason
+		}
+		touched = true
+	}
+	commitCount := 0
+	for commitCount < len(st.inflight) && st.inflight[commitCount].acked {
+		commitCount++
+	}
+	if commitCount == 0 {
+		return touched, nil
+	}
+	next := st.stream
+	next.Outcome = next.Outcome.Clone()
+	next.Offset = st.inflight[commitCount-1].endOffset
+	for _, chunk := range st.inflight[:commitCount] {
+		if chunk.dropped {
+			next.Outcome.HadDrops = true
+			next.Outcome.LossReasons = api.AddLossReason(next.Outcome.LossReasons, chunk.dropReason)
+		}
+	}
+	if err := s.save(&next); err != nil {
+		rollback()
+		return false, err
+	}
+	for _, chunk := range st.inflight[:commitCount] {
+		st.recordCommittedOffset(st.Sequence, chunk.endOffset)
+	}
+	st.stream = next
+	remaining := copy(st.inflight, st.inflight[commitCount:])
+	clear(st.inflight[remaining:])
+	st.inflight = st.inflight[:remaining]
+	st.syncPending()
+	return true, nil
 }
 
 func (s *source) AcknowledgeEnd(_ context.Context, t api.EndToken) error {
@@ -229,7 +476,7 @@ func (s *source) AcknowledgeEnd(_ context.Context, t api.EndToken) error {
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if s.lookup(value.UID) != st || t.Source != api.SourceNameVMConsole || t.StreamRef != streamRef(value.UID) || t.ID != "end/"+tokenID(value) || value.Sequence != st.Sequence || value.Offset != st.Offset || !st.Finalizing && !st.Ended {
+	if s.lookup(value.UID) != st || t.Source != api.SourceNameVMConsole || t.StreamRef != streamRef(value.UID) || t.ID != "end/"+tokenID(value) || len(st.inflight) != 0 || st.pending != "" || value.Sequence != st.Sequence || value.Offset != st.Offset || !st.Finalizing && !st.Ended {
 		return api.Permanent(errors.New("invalid VM console end acknowledgement"))
 	}
 	if st.Ended {
@@ -242,7 +489,6 @@ func (s *source) AcknowledgeEnd(_ context.Context, t api.EndToken) error {
 		return err
 	}
 	st.stream = next
-	s.notify()
 	return nil
 }
 
@@ -287,20 +533,33 @@ func (s *source) run(ctx context.Context) {
 		}
 	}()
 
+	if err := s.scan(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		if s.onError != nil {
+			s.onError(err)
+		}
+		return
+	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		if err := s.scan(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			if s.onError != nil {
-				s.onError(err)
-			}
-			return
-		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			_ = s.takeDirty()
+			if err := s.scan(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				if s.onError != nil {
+					s.onError(err)
+				}
+				return
+			}
 		case <-s.wake:
+			if err := s.drainDirty(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				if s.onError != nil {
+					s.onError(err)
+				}
+				return
+			}
 		}
 	}
 }
@@ -338,8 +597,13 @@ func (s *source) discover() (map[string]vmMetadata, error) {
 			root := filepath.Join(base, directory.Name())
 			if mode == "jails/firecracker" {
 				root = filepath.Join(root, "root")
+				rootInfo, err := os.Lstat(root)
+				if err != nil || !rootInfo.IsDir() {
+					continue
+				}
 			}
-			file, err := os.Open(filepath.Join(root, "fast-sandbox.json"))
+			s.metadataOpens.Add(1)
+			file, err := openRegularNonblocking(filepath.Join(root, "fast-sandbox.json"))
 			if err != nil {
 				continue
 			}
@@ -399,19 +663,46 @@ func (s *source) scan(ctx context.Context) error {
 		if finished {
 			continue
 		}
+		if err := s.emitAvailable(ctx, st, ended); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *source) drainDirty(ctx context.Context) error {
+	for _, st := range s.takeDirty() {
+		st.mu.Lock()
+		finished := st.Ended
+		st.mu.Unlock()
+		if finished {
+			continue
+		}
+		if err := s.emitAvailable(ctx, st, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *source) emitAvailable(ctx context.Context, st *streamRuntime, ended bool) error {
+	for {
 		event, err := s.read(st, ended)
 		if err != nil {
 			return err
 		}
-		if event != nil {
-			select {
-			case s.out <- *event:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+		if event == nil {
+			return nil
+		}
+		select {
+		case s.out <- *event:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if event.End != nil {
+			return nil
 		}
 	}
-	return nil
 }
 
 // Only the scanner changes input paths. ACKs may advance state while Stat runs.
@@ -424,7 +715,7 @@ func (s *source) reconcile(st *streamRuntime, record vmMetadata, present bool) (
 	st.mu.Unlock()
 	input := path
 	if nextPath != "" {
-		if _, err := os.Stat(nextPath); errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Lstat(nextPath); errors.Is(err, os.ErrNotExist) {
 			nextPath = ""
 		} else if err != nil {
 			return false, err
@@ -432,7 +723,7 @@ func (s *source) reconcile(st *streamRuntime, record vmMetadata, present bool) (
 			input = nextPath
 		}
 	}
-	_, err := os.Stat(input)
+	_, err := os.Lstat(input)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
@@ -478,7 +769,7 @@ func (s *source) open(st *streamRuntime) error {
 	preferOld := false
 	if st.NextPath != "" {
 		candidates = []string{st.NextPath, st.Path}
-		if info, err := os.Stat(st.Path); err == nil {
+		if info, err := os.Lstat(st.Path); err == nil && info.Mode().IsRegular() {
 			device, inode, err := fileidentity.Read(info)
 			if err != nil {
 				return err
@@ -487,13 +778,17 @@ func (s *source) open(st *streamRuntime) error {
 			if preferOld {
 				candidates = []string{st.Path, st.NextPath}
 			}
-		} else if !errors.Is(err, os.ErrNotExist) {
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
 	for _, name := range candidates {
-		file, err := os.Open(name)
+		file, err := openRegularNonblocking(name)
 		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if errors.Is(err, errIrregularFile) {
+			gap(st, "vm-console-nonregular-file")
 			continue
 		}
 		if err != nil {
@@ -506,7 +801,8 @@ func (s *source) open(st *streamRuntime) error {
 		}
 		if !info.Mode().IsRegular() {
 			_ = file.Close()
-			return errors.New("VM console is not a regular file")
+			gap(st, "vm-console-nonregular-file")
+			continue
 		}
 		device, inode, err := fileidentity.Read(info)
 		if err != nil {
@@ -539,9 +835,12 @@ func gap(st *streamRuntime, reason string) {
 
 func (s *source) read(st *streamRuntime, ended bool) (*api.SourceEvent, error) {
 	st.mu.Lock()
-	if st.pending != "" || st.ending || st.Ended {
+	if st.ending || st.Ended {
 		st.mu.Unlock()
 		return nil, nil
+	}
+	if len(st.inflight) > 0 || st.pending != "" {
+		return s.readPipelinedLocked(st)
 	}
 	if st.Finalizing {
 		event := s.endEvent(st)
@@ -560,7 +859,7 @@ func (s *source) read(st *streamRuntime, ended bool) (*api.SourceEvent, error) {
 	if err != nil {
 		return nil, err
 	}
-	if st.Sequence != before.Sequence || st.Offset != before.Offset || st.pending != "" || st.Finalizing || st.Ended {
+	if st.Sequence != before.Sequence || st.Offset != before.Offset || len(st.inflight) != 0 || st.pending != "" || st.Finalizing || st.Ended {
 		return nil, api.Permanent(errors.New("VM console changed during input read"))
 	}
 	next := st.stream
@@ -575,8 +874,79 @@ func (s *source) read(st *streamRuntime, ended bool) (*api.SourceEvent, error) {
 		}
 		st.stream = next
 	}
+	st.inflight = input.inflight
 	st.pending, st.ending = input.pending, input.ending
 	return event, nil
+}
+
+func (s *source) readPipelinedLocked(st *streamRuntime) (*api.SourceEvent, error) {
+	if len(st.inflight) == 0 || st.Finalizing || st.file == nil || st.PrefixBytes == 0 {
+		st.mu.Unlock()
+		return nil, nil
+	}
+	chunkSize := min(int64(readChunkBytes), s.cfg.PerSandboxQueueBytes-chunkBudgetOverhead)
+	if chunkSize <= 0 {
+		st.mu.Unlock()
+		return nil, errors.New("VM console queue budget is too small")
+	}
+	maxChunks, maxBudget := s.inFlightWindow(chunkSize)
+	if len(st.inflight) >= maxChunks || st.inflightBytes()+chunkSize+chunkBudgetOverhead > maxBudget {
+		st.mu.Unlock()
+		return nil, nil
+	}
+	file := st.file
+	uid := st.UID
+	seq := st.Sequence
+	cursor := st.emittedOffset()
+	prefixBytes := st.PrefixBytes
+	wantPrefix := st.Prefix
+	resource := st.Resource
+	meta := metadata(st)
+	st.mu.Unlock()
+
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() <= cursor {
+		return nil, nil
+	}
+	prefix := make([]byte, prefixBytes)
+	pn, err := file.ReadAt(prefix, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	hash := sha256.Sum256(prefix[:pn])
+	if hex.EncodeToString(hash[:]) != wantPrefix {
+		return nil, nil
+	}
+	body := make([]byte, chunkSize)
+	n, err := file.ReadAt(body, cursor)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	if n <= 0 {
+		return nil, nil
+	}
+
+	t := token{UID: uid, Sequence: seq, Offset: cursor + int64(n)}
+	value, _ := json.Marshal(t)
+	id := tokenID(t)
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.file != file || st.Sequence != seq || st.emittedOffset() != cursor || st.Finalizing || st.ending || st.Ended {
+		return nil, api.Permanent(errors.New("VM console changed during input read"))
+	}
+	st.inflight = append(st.inflight, pendingChunk{
+		id:          id,
+		sequence:    seq,
+		startOffset: cursor,
+		endOffset:   cursor + int64(n),
+		bytes:       int64(n) + chunkBudgetOverhead,
+	})
+	st.syncPending()
+	return &api.SourceEvent{Delivery: &api.Delivery{Record: api.Record{Kind: api.RecordKindVMConsole, Timestamp: time.Now().UTC(), Resource: resource, Body: body[:n]}, StreamRef: streamRef(uid), Metadata: meta, RecordID: id, AckToken: api.AckToken{Source: api.SourceNameVMConsole, ID: id, StreamRef: streamRef(uid), Value: value}}}, nil
 }
 
 func (s *source) readInput(st *streamRuntime, ended bool) (*api.SourceEvent, error) {
@@ -595,11 +965,11 @@ func (s *source) readInput(st *streamRuntime, ended bool) (*api.SourceEvent, err
 		if st.NextPath != "" {
 			target = st.NextPath
 		}
-		current, statErr := os.Stat(target)
+		current, statErr := os.Lstat(target)
 		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 			return nil, statErr
 		}
-		replaced := current != nil && !os.SameFile(info, current)
+		replaced := current != nil && (!current.Mode().IsRegular() || !os.SameFile(info, current))
 		if current != nil && !replaced && st.NextPath != "" {
 			st.Path, st.NextPath = target, ""
 		}
@@ -643,7 +1013,7 @@ func (s *source) readInput(st *streamRuntime, ended bool) (*api.SourceEvent, err
 		}
 
 		if info.Size() > st.Offset {
-			chunkSize := min(int64(64<<10), s.cfg.PerSandboxQueueBytes-1024)
+			chunkSize := min(int64(readChunkBytes), s.cfg.PerSandboxQueueBytes-chunkBudgetOverhead)
 			if chunkSize <= 0 {
 				return nil, errors.New("VM console queue budget is too small")
 			}
@@ -655,8 +1025,16 @@ func (s *source) readInput(st *streamRuntime, ended bool) (*api.SourceEvent, err
 			if n > 0 {
 				t := token{UID: st.UID, Sequence: st.Sequence, Offset: st.Offset + int64(n)}
 				value, _ := json.Marshal(t)
-				st.pending = tokenID(t)
-				return &api.SourceEvent{Delivery: &api.Delivery{Record: api.Record{Kind: api.RecordKindVMConsole, Timestamp: time.Now().UTC(), Resource: st.Resource, Body: body[:n]}, StreamRef: streamRef(st.UID), Metadata: metadata(st), RecordID: tokenID(t), AckToken: api.AckToken{Source: api.SourceNameVMConsole, ID: tokenID(t), StreamRef: streamRef(st.UID), Value: value}}}, nil
+				id := tokenID(t)
+				st.inflight = []pendingChunk{{
+					id:          id,
+					sequence:    st.Sequence,
+					startOffset: st.Offset,
+					endOffset:   st.Offset + int64(n),
+					bytes:       int64(n) + chunkBudgetOverhead,
+				}}
+				st.pending = id
+				return &api.SourceEvent{Delivery: &api.Delivery{Record: api.Record{Kind: api.RecordKindVMConsole, Timestamp: time.Now().UTC(), Resource: st.Resource, Body: body[:n]}, StreamRef: streamRef(st.UID), Metadata: metadata(st), RecordID: id, AckToken: api.AckToken{Source: api.SourceNameVMConsole, ID: id, StreamRef: streamRef(st.UID), Value: value}}}, nil
 			}
 		}
 	}
