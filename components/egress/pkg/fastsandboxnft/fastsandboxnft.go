@@ -22,6 +22,7 @@ package fastsandboxnft
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/netip"
 	"os/exec"
 	"strings"
@@ -155,6 +156,7 @@ type Options struct {
 type installedSubject struct {
 	att actionhandler.NetworkAttachment
 	pol *policy.NetworkPolicy // nil while denying
+	gen uint64                // monotonic registration/lease-epoch fence
 }
 
 // Applier applies per-subject rules to table TableName. All methods are safe
@@ -170,10 +172,13 @@ type Applier struct {
 	// (refresh.go): which IPs each subject's dyn sets currently authorize and
 	// when they expire. Kept in sync by AddResolvedIPs and cleared on
 	// deny-first resets and unloads.
-	states     map[subject.Subject]*refreshState
-	conntrack  func(context.Context) ([]conntrackEntry, error) // injectable for tests
-	now        func() time.Time                                // injectable for tests
-	sandboxMir func(context.Context, subject.Subject, []nftables.ResolvedIP) error
+	states         map[subject.Subject]*refreshState
+	nextSubjectGen uint64
+	conntrack      func(context.Context) ([]conntrackEntry, error) // injectable for tests
+	conntrackOpen  func() (io.ReadCloser, error)                   // injectable stream for tests
+	conntrackPath  string
+	now            func() time.Time // injectable for tests
+	sandboxMir     func(context.Context, subject.Subject, []nftables.ResolvedIP) error
 
 	// upstreamIPs mirrors the DNS-learned upstream-proxy drop-set elements
 	// and counts successful refreshes missing each address. Elements are
@@ -202,7 +207,7 @@ func NewApplier(r Runner, opts ...Options) *Applier {
 		states:              make(map[subject.Subject]*refreshState),
 		upstreamIPs:         make(map[netip.Addr]uint8),
 		upstreamSeedTimeout: upstreamProxySeedTimeout,
-		conntrack:           readConntrack,
+		conntrackPath:       defaultConntrackPath,
 		now:                 time.Now,
 	}
 	if len(opts) > 0 {
@@ -334,7 +339,7 @@ func (a *Applier) ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject
 		return err
 	}
 	a.tableReady = true
-	a.subjects[s] = installedSubject{att: att}
+	a.subjects[s] = installedSubject{att: att, gen: a.allocSubjectGenLocked()}
 	delete(a.states, s) // deny-first: no policy, no leases (nft dyn sets were flushed)
 	a.recordRuleCountLocked()
 	telemetry.RecordNftablesUpdate()
@@ -553,6 +558,7 @@ func (a *Applier) ApplyAlwaysRulesReload(ctx context.Context, portFloor []policy
 			pol = nil
 		}
 		inst.pol = pol
+		inst.gen = a.allocSubjectGenLocked()
 		a.subjects[subj] = inst
 	}
 	a.states = make(map[subject.Subject]*refreshState) // leases cleared with the table; the refresh mirror renews, never re-learns
