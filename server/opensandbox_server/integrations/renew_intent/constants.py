@@ -20,3 +20,10 @@ BRPOP_TIMEOUT_SECONDS = 5
 
 # Server proxy renew: max sandbox_ids tracked (LRU); caps memory.
 PROXY_RENEW_MAX_TRACKED_SANDBOXES = 8192
+
+# Max unique sandbox_ids buffered in the pending coalescing queue; caps memory
+# and applies backpressure to Redis BRPOP feeders while shedding proxy bursts.
+RENEW_INTENT_MAX_PENDING_SANDBOXES = 8192
+
+# Minimum seconds between warning logs when non-blocking proxy enqueue drops.
+DROP_LOG_MIN_INTERVAL_SECONDS = 10.0
