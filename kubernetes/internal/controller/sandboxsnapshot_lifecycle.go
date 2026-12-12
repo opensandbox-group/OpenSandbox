@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -223,13 +224,26 @@ func (r *SandboxSnapshotReconciler) handleDeletion(ctx context.Context, snapshot
 
 // findPodForSandbox finds the running pod belonging to a BatchSandbox.
 func (r *SandboxSnapshotReconciler) findPodForSandbox(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, namespace string) (*corev1.Pod, error) {
-	alloc, err := parseSandboxAllocation(bs)
-	if err == nil && len(alloc.Pods) > 0 {
-		for _, podName := range alloc.Pods {
-			pod := &corev1.Pod{}
-			if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: podName}, pod); err == nil {
-				if pod.Status.Phase == corev1.PodRunning {
-					return pod, nil
+	// alloc-status only describes the Pods a BatchSandbox still owns while it is
+	// attached to a pool. A paused pooled BatchSandbox keeps the annotation so a
+	// restarted controller can recycle the former pool Pods, but after resume the
+	// annotation is historical and must not override the sandbox's own Pod.
+	if bs.Spec.PoolRef != "" {
+		alloc, err := parseSandboxAllocation(bs)
+		if err == nil && len(alloc.Pods) > 0 {
+			released, releaseErr := releasedSandboxPods(bs)
+			if releaseErr != nil {
+				return nil, releaseErr
+			}
+			for _, podName := range alloc.Pods {
+				if released.Has(podName) {
+					continue
+				}
+				pod := &corev1.Pod{}
+				if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: podName}, pod); err == nil {
+					if pod.DeletionTimestamp == nil && pod.Status.Phase == corev1.PodRunning {
+						return pod, nil
+					}
 				}
 			}
 		}
@@ -243,7 +257,7 @@ func (r *SandboxSnapshotReconciler) findPodForSandbox(ctx context.Context, bs *s
 		return nil, fmt.Errorf("failed to list pods: %w", err)
 	}
 	for i := range podList.Items {
-		if podList.Items[i].Status.Phase == corev1.PodRunning {
+		if podList.Items[i].DeletionTimestamp == nil && podList.Items[i].Status.Phase == corev1.PodRunning {
 			return &podList.Items[i], nil
 		}
 	}
@@ -251,12 +265,30 @@ func (r *SandboxSnapshotReconciler) findPodForSandbox(ctx context.Context, bs *s
 	podName := batchSandboxPodName(bs, batchSandboxFirstPodIndex)
 	pod := &corev1.Pod{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: podName}, pod); err == nil {
-		if pod.Status.Phase == corev1.PodRunning {
+		if pod.DeletionTimestamp == nil && pod.Status.Phase == corev1.PodRunning {
 			return pod, nil
 		}
 	}
 
 	return nil, fmt.Errorf("no running pod found for BatchSandbox %s", bs.Name)
+}
+
+// releasedSandboxPods returns allocation Pods already handed back to the pool,
+// either in progress (alloc-release) or completed (alloc-released). They no
+// longer belong to the sandbox and must not be used as snapshot sources.
+func releasedSandboxPods(bs *sandboxv1alpha1.BatchSandbox) (sets.Set[string], error) {
+	released := sets.New[string]()
+	release, err := parseSandboxReleased(bs)
+	if err != nil {
+		return nil, err
+	}
+	completed, err := parseSandboxAllocReleased(bs)
+	if err != nil {
+		return nil, err
+	}
+	released.Insert(release.Pods...)
+	released.Insert(completed.Pods...)
+	return released, nil
 }
 
 func snapshotImageTag(snapshot *sandboxv1alpha1.SandboxSnapshot, bs *sandboxv1alpha1.BatchSandbox) string {

@@ -50,6 +50,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -639,6 +640,17 @@ func (r *PoolReconciler) SetupWithManager(mgr ctrl.Manager, maxConcurrentReconci
 		r.APIReader = mgr.GetAPIReader()
 	}
 
+	// Recover allocator state before the first reconcile. Recovery must observe the
+	// state at process start so a sandbox detached before a restart is recovered,
+	// while a live detachment is left to the pool's normal GC path.
+	if recoverer, ok := r.Allocator.(interface{ Recover(context.Context) error }); ok {
+		if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+			return recoverer.Recover(ctx)
+		})); err != nil {
+			return err
+		}
+	}
+
 	filterBatchSandbox := predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
 			bsb, ok := e.Object.(*sandboxv1alpha1.BatchSandbox)
@@ -850,10 +862,21 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
 
 		eligiblePods := make([]string, 0, len(podNames))
 		if len(orphans) > 0 {
-			if outcome.orphans == nil {
-				outcome.orphans = make(map[string]sets.Set[string])
+			detached, detachedErr := isDetachedPoolSandbox(pool.Name, latestSandbox)
+			if detachedErr != nil {
+				errs = append(errs, fmt.Errorf("read alloc-status for sandbox %s before recycling: %w", key, detachedErr))
+				continue
 			}
-			outcome.orphans[sandboxName] = sets.New(orphans...)
+			if detached {
+				// Record the completed recycling on the detached sandbox so a later
+				// restart does not resurrect these Pods from its retained alloc-status.
+				outcome.sandboxes = append(outcome.sandboxes, latestSandbox)
+			} else {
+				if outcome.orphans == nil {
+					outcome.orphans = make(map[string]sets.Set[string])
+				}
+				outcome.orphans[sandboxName] = sets.New(orphans...)
+			}
 			eligiblePods = append(eligiblePods, orphans...)
 		}
 
@@ -913,6 +936,19 @@ func partitionRecyclePodsByOwnership(poolName string, sandbox *sandboxv1alpha1.B
 		}
 	}
 	return owned, orphans, nil
+}
+
+// isDetachedPoolSandbox reports whether the sandbox was detached from poolName by
+// pause and still retains the alloc-status record of the former Pool Pods.
+func isDetachedPoolSandbox(poolName string, sandbox *sandboxv1alpha1.BatchSandbox) (bool, error) {
+	if sandbox.Spec.PoolRef != "" || sandbox.Spec.Template == nil {
+		return false, nil
+	}
+	alloc, err := parseSandboxAllocation(sandbox)
+	if err != nil {
+		return false, err
+	}
+	return alloc.PoolRef == poolName, nil
 }
 
 func podsAllowedForRecycle(sandbox *sandboxv1alpha1.BatchSandbox, podNames []string) ([]string, error) {
