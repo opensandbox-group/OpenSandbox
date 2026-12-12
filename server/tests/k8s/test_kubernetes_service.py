@@ -904,6 +904,46 @@ spec:
         )
         k8s_service.workload_provider.get_endpoint_info.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "state, spec, expect_conflict",
+        [
+            ("Running", {}, False),
+            ("Running", {"pause": True}, True),  # pause requested, Pod about to go
+            ("Pausing", {"pause": True}, True),
+            ("Paused", {"pause": True}, True),
+            ("Resuming", {"pause": False}, True),
+            ("Stopping", {}, True),
+            ("Failed", {}, True),
+            ("Terminated", {}, True),
+        ],
+    )
+    @pytest.mark.parametrize("lookup", [{"resolve_internal": True}, {"use_proxy_host": True}])
+    def test_get_endpoint_for_server_proxy_rejects_sandbox_without_serving_pod(
+        self, k8s_service, state, spec, expect_conflict, lookup
+    ):
+        # The endpoint annotation can still name the Pod a pause just deleted;
+        # proxying there hangs until the shared client's read timeout.
+        workload = {"metadata": {"annotations": {}}, "spec": spec}
+        k8s_service.workload_provider.get_workload.return_value = workload
+        k8s_service.workload_provider.get_status.return_value = {"state": state}
+        k8s_service.workload_provider.get_internal_endpoint.return_value = Endpoint(
+            endpoint="10.0.0.1:44772"
+        )
+        k8s_service.workload_provider.get_endpoint_info.return_value = Endpoint(
+            endpoint="10.0.0.1:44772"
+        )
+
+        if expect_conflict:
+            with pytest.raises(HTTPException) as exc_info:
+                k8s_service.get_endpoint("sbx-123", 44772, **lookup)
+            assert exc_info.value.status_code == 409
+            assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_STATE
+        else:
+            assert k8s_service.get_endpoint("sbx-123", 44772, **lookup).endpoint == "10.0.0.1:44772"
+
+        # The public endpoint lookup is unchanged.
+        assert k8s_service.get_endpoint("sbx-123", 44772).endpoint == "10.0.0.1:44772"
+
     def test_get_endpoint_keeps_instance_egress_auth_header_private_for_workload_ports(
         self, k8s_service
     ):
