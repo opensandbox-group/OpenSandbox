@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -529,6 +530,69 @@ func TestIsolatedRenameFilesRejectsMissingPaths(t *testing.T) {
 			var resp model.ErrorResponse
 			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 			require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+		})
+	}
+}
+
+// An existing destination is refused as on POST /files/mv, instead of being
+// replaced. In overlay mode it may exist only in the lower layer.
+func TestIsolatedRenameFilesRefusesExistingDestination(t *testing.T) {
+	for _, mode := range []string{"rw", "overlay"} {
+		t.Run(mode, func(t *testing.T) {
+			// MergedView rejects symlinked path components, and t.TempDir()
+			// sits under the /var symlink on macOS.
+			upperRoot, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			previousRunner := isolatedRunner
+			runner, err := runtime.NewIsolatedRunner(
+				runtime.NewController("", ""),
+				lifecycleTestIsolator{},
+				isolation.Config{
+					UpperRoot:     upperRoot,
+					UpperMaxBytes: 8 << 30,
+				},
+			)
+			require.NoError(t, err)
+			isolatedRunner = runner
+			t.Cleanup(func() {
+				runner.StopGC()
+				isolatedRunner = previousRunner
+			})
+
+			workspace, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			src := filepath.Join(workspace, "src.txt")
+			dest := filepath.Join(workspace, "dest.txt")
+			require.NoError(t, os.WriteFile(src, []byte("src"), 0o644))
+			require.NoError(t, os.WriteFile(dest, []byte("destination"), 0o644))
+			sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+				WorkspacePath: workspace,
+				WorkspaceMode: mode,
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+
+			payload, err := json.Marshal([]model.RenameFileItem{{Src: src, Dest: dest}})
+			require.NoError(t, err)
+			ctx, rec := newTestContext(http.MethodPost, "/v1/isolated/session/"+sessionID+"/files/mv", payload)
+			ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+			NewIsolatedSessionController(ctx).RenameFiles()
+
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			var resp model.ErrorResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+			require.Contains(t, resp.Message, "destination path already exists")
+
+			query := url.Values{"path": {src, dest}}
+			infoCtx, infoRec := newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/files/info?"+query.Encode(), nil)
+			infoCtx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+			NewIsolatedSessionController(infoCtx).GetFilesInfo()
+			require.Equal(t, http.StatusOK, infoRec.Code, infoRec.Body.String())
+			var infos map[string]model.FileInfo
+			require.NoError(t, json.Unmarshal(infoRec.Body.Bytes(), &infos))
+			require.Equal(t, int64(len("src")), infos[src].Size)
+			require.Equal(t, int64(len("destination")), infos[dest].Size)
 		})
 	}
 }
