@@ -29,6 +29,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/alibaba/opensandbox/internal/safego"
 	"github.com/google/uuid"
@@ -51,9 +52,27 @@ func containsStr(list []string, s string) bool {
 const (
 	envDumpStartMarker = "__ENV_DUMP_START__"
 	envDumpEndMarker   = "__ENV_DUMP_END__"
-	exitMarkerPrefix   = "__EXIT_CODE__:"
-	pwdMarkerPrefix    = "__PWD__:"
+	exitMarkerPrefix   = "__EXIT_CODE__"
+	pwdMarkerPrefix    = "__PWD__"
 )
+
+// runMarkers are the protocol lines one run's wrapper prints after the user's
+// code. A fresh nonce keeps user output and env values that contain marker
+// text from being read as protocol; like the isolated session's end marker, it
+// is not an authentication boundary.
+type runMarkers struct {
+	envStart, envEnd, pwd, exitCode string
+}
+
+func newRunMarkers() runMarkers {
+	nonce := uuidString()
+	return runMarkers{
+		envStart: envDumpStartMarker + nonce,
+		envEnd:   envDumpEndMarker + nonce,
+		pwd:      pwdMarkerPrefix + nonce + ":",
+		exitCode: exitMarkerPrefix + nonce + ":",
+	}
+}
 
 func (c *Controller) createBashSession(req *CreateContextRequest) (string, error) {
 	env := newBashSessionEnv()
@@ -254,7 +273,8 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 
-	script := buildWrappedScript(request.Code, envSnapshot, cwd)
+	markers := newRunMarkers()
+	script := buildWrappedScript(request.Code, envSnapshot, cwd, markers)
 	scriptFile, err := os.CreateTemp("", "execd_bash_*.sh")
 	if err != nil {
 		return fmt.Errorf("create script file: %w", err)
@@ -306,85 +326,25 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	stopGroupKill := killProcessGroupOnDone(ctx, cmd.Process.Pid)
 	defer stopGroupKill()
 
-	var (
-		envLines []string
-		pwdLine  string
-		exitCode *int
-		inEnv    bool
-	)
-	// Env-dump records are reassembled from raw fragment bytes and only
-	// finalized on LF: values may contain literal CR bytes (dash quotes them
-	// verbatim), so CR-split fragments must be joined before parseExportLine
-	// sees a record.
-	var envRecord strings.Builder
-	flushEnvRecord := func() {
-		if envRecord.Len() == 0 {
-			return
-		}
-		envLines = append(envLines, strings.TrimSuffix(envRecord.String(), "\n"))
-		envRecord.Reset()
-	}
-
-	emit := func(fragment string) {
+	out := &runOutput{markers: markers, emit: func(fragment string) {
 		if request.Hooks.OnExecuteStdout != nil {
 			request.Hooks.OnExecuteStdout(fragment)
 		}
-	}
-
-	// handleFragment forwards user output while intercepting the wrapper's
-	// protocol lines. The wrapper prints the env-dump marker on its own line,
-	// so user output that lacks a trailing newline merges with the marker
-	// line; stripping the marker suffix keeps that output byte-exact.
-	handleFragment := func(fragment string) {
-		content := lineContent(fragment)
-		switch {
-		case content == envDumpStartMarker:
-			inEnv = true
-			return
-		case strings.HasSuffix(content, envDumpStartMarker):
-			inEnv = true
-			if prefix := strings.TrimSuffix(content, envDumpStartMarker); prefix != "" {
-				emit(prefix)
-			}
-			return
-		case content == envDumpEndMarker:
-			inEnv = false
-			return
-		case strings.HasPrefix(content, exitMarkerPrefix):
-			if code, err := strconv.Atoi(strings.TrimPrefix(content, exitMarkerPrefix)); err == nil {
-				exitCode = &code //nolint:ineffassign
-			}
-			return
-		case strings.HasPrefix(content, pwdMarkerPrefix):
-			pwdLine = strings.TrimPrefix(content, pwdMarkerPrefix)
-			return
-		}
-		if inEnv {
-			envRecord.WriteString(fragment)
-			if strings.HasSuffix(fragment, "\n") {
-				flushEnvRecord()
-			}
-			return
-		}
-		emit(fragment)
-	}
-
-	// carry holds the tail of an unfinished piece of a long line: the wrapper's
-	// env-dump marker follows output that lacks a trailing newline on the same
-	// line, so it can be split across two pieces. The scanner always passes
-	// another fragment after an unfinished piece, so carry is never left over.
+	}}
+	// carry holds the tail of an unfinished piece of a long line: a marker may
+	// follow output that lacks a trailing newline on the same line, so it can
+	// be split across two pieces. The start marker is the longest, so holding
+	// back for it covers every marker. The scanner always passes another
+	// fragment after an unfinished piece, so carry is never left over.
 	var carry string
 	scanErr := scanLineFragments(stdoutR, func(fragment string, complete bool) {
 		fragment = carry + fragment
 		carry = ""
 		if !complete {
-			fragment, carry = holdBackMarkerPrefix(fragment, envDumpStartMarker)
+			fragment, carry = holdBackMarkerPrefix(fragment, markers.envStart)
 		}
-		handleFragment(fragment)
+		out.handleFragment(fragment)
 	})
-	if inEnv {
-		flushEnvRecord()
-	}
 
 	waitErr := mp.Wait()
 
@@ -398,22 +358,123 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		return fmt.Errorf("timeout after %s", wait)
 	}
 
+	exitCode := out.exitCode
 	if exitCode == nil && mp.ExitCode() >= 0 {
 		code := mp.ExitCode()
 		exitCode = &code
 	}
 
-	updatedEnv := parseExportDump(envLines)
+	// A dump cut short (the shell died while printing it) would drop the
+	// variables after the cut, so only a complete one replaces the env.
+	var updatedEnv map[string]string
+	if out.phase >= phaseTrailer {
+		updatedEnv = parseExportDump(out.envLines)
+	}
 	s.mu.Lock()
 	if len(updatedEnv) > 0 {
 		s.env = updatedEnv
 	}
-	if pwdLine != "" {
-		s.cwd = pwdLine
+	if out.pwd != "" {
+		s.cwd = out.pwd
 	}
 	s.mu.Unlock()
 
 	return reportRunResult(request, waitErr, exitCode, startAt)
+}
+
+// runOutputPhase is the part of a run's output being read, in the order the
+// wrapper prints them.
+type runOutputPhase int
+
+const (
+	phaseUserOutput runOutputPhase = iota
+	phaseEnvDump
+	phaseTrailer
+	phaseDone
+)
+
+// runOutput splits a run's output into user output, which it forwards to
+// emit, and the wrapper's protocol lines.
+type runOutput struct {
+	markers runMarkers
+	emit    func(fragment string)
+
+	phase runOutputPhase
+	// envRecord reassembles an env-dump line from raw fragments and is only
+	// finalized on LF: values may contain literal CR bytes (dash quotes them
+	// verbatim), so CR-split fragments are joined first. trailer collects the
+	// pwd and the exit code the same way.
+	envRecord, trailer strings.Builder
+	inTrailer          bool
+
+	envLines []string
+	pwd      string
+	exitCode *int
+}
+
+// handleFragment forwards user output while intercepting the wrapper's
+// protocol lines. The markers carry this run's nonce, so they are searched
+// for in order (start, end, pwd, exit code) wherever they fall on a line, and
+// everything between them is data: the export -p records and the pwd are
+// never read as protocol, whatever they hold. Bytes that share a line with a
+// marker but are not part of the wrapper's output (user output without a
+// trailing newline, a background job's partial line) are forwarded.
+func (o *runOutput) handleFragment(fragment string) {
+	switch o.phase {
+	case phaseUserOutput:
+		if prefix, ok := strings.CutSuffix(fragment, o.markers.envStart+"\n"); ok {
+			o.phase = phaseEnvDump
+			o.emitNonEmpty(prefix)
+			return
+		}
+	case phaseEnvDump:
+		if prefix, ok := strings.CutSuffix(fragment, o.markers.envEnd+"\n"); ok {
+			// export -p output ends with LF, so whatever precedes the marker
+			// on its line came from a background job.
+			o.emitNonEmpty(o.envRecord.String() + prefix)
+			o.envRecord.Reset()
+			o.phase = phaseTrailer
+			return
+		}
+		o.envRecord.WriteString(fragment)
+		if strings.HasSuffix(fragment, "\n") {
+			o.envLines = append(o.envLines, strings.TrimSuffix(o.envRecord.String(), "\n"))
+			o.envRecord.Reset()
+		}
+		return
+	case phaseTrailer:
+		if !o.inTrailer {
+			i := strings.Index(fragment, o.markers.pwd)
+			if i < 0 {
+				break
+			}
+			o.emitNonEmpty(fragment[:i])
+			o.inTrailer = true
+			fragment = fragment[i+len(o.markers.pwd):]
+		}
+		o.trailer.WriteString(fragment)
+		if !strings.HasSuffix(fragment, "\n") {
+			return
+		}
+		pwd, code, ok := strings.Cut(o.trailer.String(), o.markers.exitCode)
+		if !ok {
+			// The pwd holds a newline; the exit code is still to come.
+			return
+		}
+		o.pwd = pwd
+		if n, err := strconv.Atoi(strings.TrimSuffix(code, "\n")); err == nil {
+			o.exitCode = &n
+		}
+		o.phase = phaseDone
+		return
+	}
+	o.emit(fragment)
+}
+
+func (o *runOutput) emitNonEmpty(s string) {
+	if s != "" {
+		o.emit(s)
+	}
 }
 
 // scanLineFragments reads r and calls onFragment for each fragment terminated
@@ -451,18 +512,6 @@ func scanLineFragments(r io.Reader, onFragment func(fragment string, complete bo
 			return readErr
 		}
 	}
-}
-
-// lineContent strips the single line-ending byte from a fragment produced by
-// scanLineFragments; unterminated fragments are returned unchanged.
-func lineContent(fragment string) string {
-	if fragment == "" {
-		return ""
-	}
-	if c := fragment[len(fragment)-1]; c == '\n' || c == '\r' {
-		return fragment[:len(fragment)-1]
-	}
-	return fragment
 }
 
 // reportRunResult maps the shell's wait result and parsed exit code onto the
@@ -534,7 +583,7 @@ func killProcessGroupOnDone(ctx context.Context, pid int) (stop func()) {
 	return func() { close(done) }
 }
 
-func buildWrappedScript(command string, env map[string]string, cwd string) string {
+func buildWrappedScript(command string, env map[string]string, cwd string, markers runMarkers) string {
 	var b strings.Builder
 
 	keys := make([]string, 0, len(env))
@@ -565,11 +614,13 @@ func buildWrappedScript(command string, env map[string]string, cwd string) strin
 	}
 
 	b.WriteString("__USER_EXIT_CODE__=$?\n")
-	b.WriteString("printf \"%s\\n\" \"" + envDumpStartMarker + "\"\n")
+	b.WriteString("printf \"%s\\n\" \"" + markers.envStart + "\"\n")
 	b.WriteString("export -p\n")
-	b.WriteString("printf \"%s\\n\" \"" + envDumpEndMarker + "\"\n")
-	b.WriteString("printf \"" + pwdMarkerPrefix + "%s\\n\" \"$(pwd)\"\n")
-	b.WriteString("printf \"" + exitMarkerPrefix + "%s\\n\" \"$__USER_EXIT_CODE__\"\n")
+	b.WriteString("printf \"%s\\n\" \"" + markers.envEnd + "\"\n")
+	// The pwd and the exit code share one line, so unless the pwd holds a
+	// newline they are written at once and a background job's output cannot
+	// fall between them.
+	b.WriteString("printf \"" + markers.pwd + "%s" + markers.exitCode + "%s\\n\" \"$(pwd)\" \"$__USER_EXIT_CODE__\"\n")
 	b.WriteString("exit \"$__USER_EXIT_CODE__\"\n")
 
 	return b.String()
@@ -589,7 +640,20 @@ func parseExportDump(lines []string) map[string]string {
 		return nil
 	}
 	env := make(map[string]string, len(lines))
-	for _, line := range lines {
+	join := true
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if join {
+			end, closed := exportRecordEnd(lines, i)
+			if !closed {
+				// Not a shell's output; read the rest line by line as before
+				// instead of rescanning it for every later record.
+				join = false
+			} else if end > i {
+				line = strings.Join(lines[i:end+1], "\n")
+				i = end
+			}
+		}
 		k, v, ok := parseExportLine(line)
 		if !ok || envKeysNotPersisted[k] || len(v) > maxPersistedEnvValueSize {
 			continue
@@ -597,6 +661,72 @@ func parseExportDump(lines []string) map[string]string {
 		env[k] = v
 	}
 	return env
+}
+
+// exportRecordEnd returns the index of the last line of the record that
+// starts at lines[start]. dash and BusyBox ash print a value holding a newline
+// verbatim inside single quotes, so the record continues until its quote
+// closes; bash 3.2 does the same inside double quotes, also for records such
+// as declare -rx that are not restored. Other lines are not records and stand
+// alone. It reports false when the quote never closes.
+func exportRecordEnd(lines []string, start int) (int, bool) {
+	if !strings.HasPrefix(lines[start], "export ") && !strings.HasPrefix(lines[start], "declare -") {
+		return start, true
+	}
+	q := scanShellQuotes(lines[start], quoteNone)
+	for end := start; end < len(lines); end++ {
+		if end > start {
+			q = scanShellQuotes(lines[end], q)
+		}
+		if q == quoteNone {
+			return end, true
+		}
+	}
+	return 0, false
+}
+
+type shellQuote int
+
+const (
+	quoteNone shellQuote = iota
+	quoteSingle
+	quoteDouble
+	quoteANSIC
+)
+
+// scanShellQuotes returns the quoting state after reading s from state q.
+func scanShellQuotes(s string, q shellQuote) shellQuote {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch q {
+		case quoteSingle:
+			if c == '\'' {
+				q = quoteNone
+			}
+		case quoteDouble, quoteANSIC:
+			switch {
+			case c == '\\':
+				i++
+			case q == quoteDouble && c == '"', q == quoteANSIC && c == '\'':
+				q = quoteNone
+			}
+		default:
+			switch c {
+			case '\\':
+				i++
+			case '\'':
+				q = quoteSingle
+			case '"':
+				q = quoteDouble
+			case '$':
+				if i+1 < len(s) && s[i+1] == '\'' {
+					q = quoteANSIC
+					i++
+				}
+			}
+		}
+	}
+	return q
 }
 
 func parseExportLine(line string) (string, string, bool) {
@@ -620,7 +750,9 @@ func parseExportLine(line string) (string, string, bool) {
 		// Only a double-quoted value is a Go-compatible literal. A single-quoted
 		// one is verbatim shell text: strconv.Unquote would read '\t' or '\\'
 		// as a Go rune literal and turn it into a tab or a single backslash.
-		if unquoted, err := strconv.Unquote(raw); err == nil && strings.HasPrefix(raw, `"`) {
+		// It also replaces invalid UTF-8, which bash 3.2 prints raw inside
+		// double quotes, with U+FFFD.
+		if unquoted, err := strconv.Unquote(raw); err == nil && strings.HasPrefix(raw, `"`) && utf8.ValidString(raw) {
 			value = unquoted
 		} else if unquoted, ok := unquoteShellWord(raw); ok {
 			// POSIX shell word: a concatenation of '...' and "..." segments
@@ -630,8 +762,8 @@ func parseExportLine(line string) (string, string, bool) {
 			// when it starts or ends with a quote character.
 			value = unquoted
 		} else {
-			// Preserve the previous best-effort behavior for shell-specific
-			// formats such as Bash ANSI-C quoting.
+			// Malformed word (an unterminated quote): keep the previous
+			// best-effort behavior.
 			value = strings.Trim(raw, `"`)
 		}
 	}
@@ -695,12 +827,69 @@ func unquoteShellWord(raw string) (string, bool) {
 			}
 			b.WriteByte(raw[i+1])
 			i += 2
+		case '$':
+			next, ok := decodeDollarSegment(&b, raw, i)
+			if !ok {
+				return "", false
+			}
+			i = next
 		default:
 			b.WriteByte(raw[i])
 			i++
 		}
 	}
 	return b.String(), true
+}
+
+// decodeDollarSegment decodes the word segment starting with the '$' at
+// raw[i] into b and returns the index after it. bash writes values holding
+// control characters (newline, tab, CR, ...) as ANSI-C quoted $'...'
+// segments; any other '$' is a literal character.
+func decodeDollarSegment(b *strings.Builder, raw string, i int) (int, bool) {
+	if !strings.HasPrefix(raw[i+1:], "'") {
+		b.WriteByte('$')
+		return i + 1, true
+	}
+	for j := i + 2; j < len(raw); j++ {
+		switch c := raw[j]; {
+		case c == '\'':
+			return j + 1, true
+		case c != '\\':
+			b.WriteByte(c)
+		case j+1 == len(raw):
+			return 0, false
+		default:
+			j++
+			if v, ok := ansiCEscapes[raw[j]]; ok {
+				b.WriteByte(v)
+			} else if v, n := octalEscape(raw[j:]); n > 0 {
+				b.WriteByte(v)
+				j += n - 1
+			} else {
+				b.WriteByte('\\')
+				b.WriteByte(raw[j])
+			}
+		}
+	}
+	return 0, false
+}
+
+// ansiCEscapes are bash's single-character ANSI-C escapes. Together with
+// \NNN octal they cover everything bash's export -p emits: it prints every
+// other byte that needs quoting as an octal escape.
+var ansiCEscapes = map[byte]byte{
+	'a': '\a', 'b': '\b', 'e': 0x1b, 'E': 0x1b, 'f': '\f', 'n': '\n',
+	'r': '\r', 't': '\t', 'v': '\v', '\\': '\\', '\'': '\'', '"': '"', '?': '?',
+}
+
+// octalEscape decodes the one to three octal digits at the start of s.
+func octalEscape(s string) (byte, int) {
+	v, n := 0, 0
+	for n < 3 && n < len(s) && s[n] >= '0' && s[n] <= '7' {
+		v = v*8 + int(s[n]-'0')
+		n++
+	}
+	return byte(v), n
 }
 
 func isValidEnvKey(key string) bool {
