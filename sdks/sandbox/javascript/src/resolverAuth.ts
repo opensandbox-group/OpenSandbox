@@ -408,8 +408,7 @@ export class JWKSClient {
       const init: RequestInit & { dispatcher?: unknown } = { method: "GET", redirect: "manual", signal: controller.signal };
       if (dispatcher) init.dispatcher = dispatcher;
       const res = await fetch(url, init);
-      const body = new Uint8Array(await res.arrayBuffer());
-      if (body.byteLength > MAX_JWKS_RESPONSE_BYTES) throw new JWKSFetchError("JWKS response exceeded maximum allowed size");
+      const body = await readBoundedBody(res, MAX_JWKS_RESPONSE_BYTES, controller);
       return { status: res.status, body };
     } finally {
       clearTimeout(timer);
@@ -547,6 +546,47 @@ export class JWKSClient {
     }
     return entry;
   }
+}
+
+async function readBoundedBody(
+  res: Response,
+  maxBytes: number,
+  controller: AbortController,
+): Promise<Uint8Array> {
+  if (!res.body) {
+    const body = new Uint8Array(await res.arrayBuffer());
+    if (body.byteLength > maxBytes) {
+      throw new JWKSFetchError("JWKS response exceeded maximum allowed size");
+    }
+    return body;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          controller.abort();
+          await reader.cancel().catch(() => undefined);
+          throw new JWKSFetchError("JWKS response exceeded maximum allowed size");
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
 }
 
 export interface CredentialVaultCallerAuthOptions {

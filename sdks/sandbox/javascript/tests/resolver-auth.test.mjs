@@ -234,6 +234,11 @@ test("JWKSClient real HTTPS with CA pinning and no redirects", async () => {
         res.end();
         return;
       }
+      if (req.url === "/v1/credential-vault/jwks/pool.huge.v1") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("x".repeat(1024 * 1024 + 64));
+        return;
+      }
       res.writeHead(404).end("{}");
     });
     await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -250,6 +255,10 @@ test("JWKSClient real HTTPS with CA pinning and no redirects", async () => {
       await assert.rejects(
         async () => pinned.verifyCaller(await mintEs512(privateKey, "pool.redir.v1", aud, nowSec), { documentSubject: "sbx-1" }),
         (e) => e instanceof VerifyError,
+      );
+      await assert.rejects(
+        async () => pinned.verifyCaller(await mintEs512(privateKey, "pool.huge.v1", aud, nowSec), { documentSubject: "sbx-1" }),
+        (e) => e instanceof VerifyError && e.code === "unknown_kid",
       );
       await pinned.close();
     } finally {

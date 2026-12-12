@@ -254,12 +254,50 @@ class ResolverAuthTest {
                     pool.shutdownNow()
                 }
             }
+
+        // Singleflight shares transient 5xx failure across concurrent waiters without serial retries.
+        val errGate = CountDownLatch(1)
+        val errKey = generateP521Key("pool.err.v1")
+        CredentialVaultCallerAuth.builder()
+            .jwksBase("https://server.internal/v1/credential-vault")
+            .expectedAudience(aud)
+            .nowMillis { nowSec.get() * 1000L }
+            .transport { _, _ ->
+                errGate.await(5, TimeUnit.SECONDS)
+                JWKSTransportResponse(503, "{}".toByteArray())
+            }
+            .build()
+            .use { errAuth ->
+                val tok = mintEs512(errKey, "pool.err.v1", aud, nowSec.get())
+                val pool = Executors.newFixedThreadPool(4)
+                try {
+                    val futures =
+                        List(4) {
+                            pool.submit {
+                                assertThrows(VerifyException::class.java) { errAuth.verifyCaller(tok, "sbx-1") }
+                            }
+                        }
+                    Thread.sleep(60)
+                    errGate.countDown()
+                    futures.forEach { it.get(5, TimeUnit.SECONDS) }
+                    assertEquals(1, errAuth.jwksFetchCount)
+                } finally {
+                    pool.shutdownNow()
+                }
+            }
     }
 
     @Test
     fun `jwks client real https with okhttp-tls ca pinning and no redirects`() {
         assertThrows(IllegalArgumentException::class.java) {
             CredentialVaultCallerAuth.builder().jwksBase("http://s").expectedAudience("credential-resolver@https://r").build()
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CredentialVaultCallerAuth.builder()
+                .jwksBase("https://s")
+                .expectedAudience("credential-resolver@https://r")
+                .caCertPem("not-a-pem-cert")
+                .build()
         }
         val localhost = InetAddress.getByName("127.0.0.1").canonicalHostName
         val serverCert =

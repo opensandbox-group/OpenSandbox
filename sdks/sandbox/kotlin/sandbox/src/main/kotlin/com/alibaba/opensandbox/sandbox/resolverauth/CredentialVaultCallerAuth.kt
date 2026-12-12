@@ -32,15 +32,15 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.locks.ReentrantLock
 import java.util.function.LongSupplier
 import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
-import kotlin.concurrent.withLock
 
 class JWKSTransportResponse(
     val status: Int,
@@ -83,7 +83,7 @@ class JWKSClient
         private val activeTransport: JWKSTransport
         private val keys: Cache<String, Map<String, Any?>>
         private val misses: Cache<String, Boolean>
-        private val inflight = ConcurrentHashMap<String, ReentrantLock>()
+        private val inflight = ConcurrentHashMap<String, CompletableFuture<Map<String, Any?>?>>()
         private val fetchSemaphore: Semaphore
         private val totalFetches = AtomicInteger(0)
 
@@ -157,52 +157,87 @@ class JWKSClient
             keys.getIfPresent(kid)?.let { return it }
             if (misses.getIfPresent(kid) == true) return null
 
-            val flightLock = inflight.computeIfAbsent(kid) { ReentrantLock() }
-            flightLock.withLock {
-                try {
-                    keys.getIfPresent(kid)?.let { return it }
-                    if (misses.getIfPresent(kid) == true) return null
+            val candidate = CompletableFuture<Map<String, Any?>?>()
+            val existing = inflight.putIfAbsent(kid, candidate)
+            if (existing != null) {
+                return awaitFlight(existing)
+            }
 
-                    val acquired =
-                        try {
-                            fetchSemaphore.tryAcquire(fetchTimeout.toMillis(), TimeUnit.MILLISECONDS)
-                        } catch (exc: InterruptedException) {
-                            Thread.currentThread().interrupt()
-                            throw JWKSFetchException("JWKS fetch interrupted", exc)
-                        }
-                    if (!acquired) throw JWKSFetchException("JWKS fetch concurrency budget exhausted")
-
-                    val response =
-                        try {
-                            activeTransport.fetch("${config.jwksBase.trimEnd('/')}/jwks/$kid", fetchTimeout)
-                        } catch (exc: JWKSFetchException) {
-                            totalFetches.incrementAndGet()
-                            throw exc
-                        } catch (exc: Exception) {
-                            totalFetches.incrementAndGet()
-                            throw JWKSFetchException("JWKS fetch failed: ${exc.message}", exc)
-                        } finally {
-                            fetchSemaphore.release()
-                        }
-
-                    totalFetches.incrementAndGet()
-                    return when (response.status) {
-                        200 -> {
-                            val jwk = parseJwks(response.body, kid)
-                            keys.put(kid, jwk)
-                            misses.invalidate(kid)
-                            jwk
-                        }
-                        404 -> {
-                            misses.put(kid, true)
-                            keys.invalidate(kid)
-                            null
-                        }
-                        else -> throw JWKSFetchException("JWKS fetch returned HTTP ${response.status}")
-                    }
-                } finally {
-                    inflight.remove(kid, flightLock)
+            // Singleflight leader: share both success and transient failure across concurrent waiters.
+            try {
+                keys.getIfPresent(kid)?.let { cached ->
+                    inflight.remove(kid, candidate)
+                    candidate.complete(cached)
+                    return cached
                 }
+                if (misses.getIfPresent(kid) == true) {
+                    inflight.remove(kid, candidate)
+                    candidate.complete(null)
+                    return null
+                }
+
+                val result = fetchKey(kid)
+                inflight.remove(kid, candidate)
+                candidate.complete(result)
+                return result
+            } catch (exc: Throwable) {
+                inflight.remove(kid, candidate)
+                candidate.completeExceptionally(exc)
+                throw exc
+            }
+        }
+
+        private fun awaitFlight(flight: CompletableFuture<Map<String, Any?>?>): Map<String, Any?>? =
+            try {
+                flight.get()
+            } catch (exc: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw JWKSFetchException("JWKS fetch interrupted", exc)
+            } catch (exc: ExecutionException) {
+                when (val cause = exc.cause) {
+                    is VerifyException -> throw cause
+                    is JWKSFetchException -> throw cause
+                    else -> throw JWKSFetchException("JWKS fetch failed: ${cause?.message}", cause)
+                }
+            }
+
+        private fun fetchKey(kid: String): Map<String, Any?>? {
+            val acquired =
+                try {
+                    fetchSemaphore.tryAcquire(fetchTimeout.toMillis(), TimeUnit.MILLISECONDS)
+                } catch (exc: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw JWKSFetchException("JWKS fetch interrupted", exc)
+                }
+            if (!acquired) throw JWKSFetchException("JWKS fetch concurrency budget exhausted")
+
+            val response =
+                try {
+                    activeTransport.fetch("${config.jwksBase.trimEnd('/')}/jwks/$kid", fetchTimeout)
+                } catch (exc: JWKSFetchException) {
+                    totalFetches.incrementAndGet()
+                    throw exc
+                } catch (exc: Exception) {
+                    totalFetches.incrementAndGet()
+                    throw JWKSFetchException("JWKS fetch failed: ${exc.message}", exc)
+                } finally {
+                    fetchSemaphore.release()
+                }
+
+            totalFetches.incrementAndGet()
+            return when (response.status) {
+                200 -> {
+                    val jwk = parseJwks(response.body, kid)
+                    keys.put(kid, jwk)
+                    misses.invalidate(kid)
+                    jwk
+                }
+                404 -> {
+                    misses.put(kid, true)
+                    keys.invalidate(kid)
+                    null
+                }
+                else -> throw JWKSFetchException("JWKS fetch returned HTTP ${response.status}")
             }
         }
 
@@ -273,9 +308,14 @@ class JWKSClient
                             if (caCertFile != null) append(String(Files.readAllBytes(caCertFile), StandardCharsets.UTF_8))
                         }
                     val hcBuilder = HandshakeCertificates.Builder()
-                    Regex("-----BEGIN CERTIFICATE-----[\\s\\S]+?-----END CERTIFICATE-----")
-                        .findAll(combinedPem)
-                        .forEach { hcBuilder.addTrustedCertificate(it.value.decodeCertificatePem()) }
+                    val blocks =
+                        Regex("-----BEGIN CERTIFICATE-----[\\s\\S]+?-----END CERTIFICATE-----")
+                            .findAll(combinedPem)
+                            .toList()
+                    if (blocks.isEmpty()) {
+                        throw IllegalArgumentException("No X.509 certificates found in supplied CA PEM")
+                    }
+                    blocks.forEach { hcBuilder.addTrustedCertificate(it.value.decodeCertificatePem()) }
                     val certs = hcBuilder.build()
                     builder.sslSocketFactory(certs.sslSocketFactory(), certs.trustManager)
                 }

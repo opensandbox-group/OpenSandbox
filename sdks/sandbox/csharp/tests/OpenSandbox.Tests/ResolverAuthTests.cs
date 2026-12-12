@@ -295,4 +295,128 @@ public sealed class ResolverAuthTests
             await serverTask;
         }
     }
+
+    [Fact]
+    public async Task JwksClient_TwoTierPkiRootPinningAndCorruptJwkRejectedAsUnknownKid()
+    {
+        using var signingKey = ECDsa.Create(ECCurve.NamedCurves.nistP521);
+        const string kid = "pool.team.a.v1";
+        var aud = ResolverAuthVerifier.CanonicalResolverAudience("https://resolver.internal");
+        const long nowSec = 1790000100;
+        var tok = MintEs512(signingKey, kid, aud, nowSec);
+
+        // Corrupt P-521 coordinates must fail as unknown_kid (not signature) and must not be positively cached.
+        var badJwk = JsonSerializer.Serialize(new Dictionary<string, string>
+        {
+            ["kty"] = "EC", ["crv"] = "P-521",
+            ["x"] = Base64UrlEncoder.Encode(new byte[66]),
+            ["y"] = Base64UrlEncoder.Encode(new byte[66]),
+            ["kid"] = kid, ["alg"] = "ES512", ["use"] = "sig",
+        });
+        var cfg = new VerifierConfig("https://server.internal/v1/credential-vault", aud);
+        (await FluentActions.Awaiting(() => ResolverAuthVerifier.VerifyCredentialAsync(tok, badJwk, "sbx-1", cfg, nowSec))
+            .Should().ThrowAsync<VerifyException>()).Which.Code.Should().Be(ResolverAuthVerifier.ErrUnknownKid);
+
+        using (var corruptAuth = new CredentialVaultCallerAuth(new CredentialVaultCallerAuthOptions
+        {
+            JwksBase = "https://server.internal/v1/credential-vault",
+            ExpectedAudience = aud,
+            Now = () => DateTimeOffset.FromUnixTimeSeconds(nowSec),
+            Transport = (_, _, _) => Task.FromResult(new JwksTransportResponse(200, Encoding.UTF8.GetBytes($"{{\"keys\":[{badJwk}]}}"))),
+        }))
+        {
+            (await FluentActions.Awaiting(() => corruptAuth.VerifyCallerAsync(tok, "sbx-1"))
+                .Should().ThrowAsync<VerifyException>()).Which.Code.Should().Be(ResolverAuthVerifier.ErrUnknownKid);
+            (await FluentActions.Awaiting(() => corruptAuth.VerifyCallerAsync(tok, "sbx-1"))
+                .Should().ThrowAsync<VerifyException>()).Which.Code.Should().Be(ResolverAuthVerifier.ErrUnknownKid);
+            corruptAuth.JwksFetchCount.Should().Be(2);
+        }
+
+        // Standard 2-tier PKI: Root CA -> Intermediate CA -> Leaf; pin Root CA only.
+        var now = DateTimeOffset.UtcNow;
+        using var rootKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var rootReq = new CertificateRequest("CN=Test Root CA", rootKey, HashAlgorithmName.SHA256);
+        rootReq.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+        rootReq.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
+        rootReq.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(rootReq.PublicKey, false));
+        using var rootCert = rootReq.CreateSelfSigned(now.AddMinutes(-5), now.AddDays(1));
+
+        using var interKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var interReq = new CertificateRequest("CN=Test Intermediate CA", interKey, HashAlgorithmName.SHA256);
+        interReq.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, true, 0, true));
+        interReq.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
+        interReq.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(interReq.PublicKey, false));
+        using var interPub = interReq.Create(rootCert, now.AddMinutes(-5), now.AddDays(1), new byte[] { 1, 2, 3, 4 });
+        using var interCert = interPub.CopyWithPrivateKey(interKey);
+
+        using var leafKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var leafReq = new CertificateRequest("CN=localhost", leafKey, HashAlgorithmName.SHA256);
+        leafReq.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddDnsName("localhost");
+        san.AddIpAddress(IPAddress.Loopback);
+        leafReq.CertificateExtensions.Add(san.Build());
+        using var leafPub = leafReq.Create(interCert, now.AddMinutes(-5), now.AddDays(1), new byte[] { 5, 6, 7, 8 });
+        using var leafCert = leafPub.CopyWithPrivateKey(leafKey);
+
+        var serverCtx = SslStreamCertificateContext.Create(leafCert, new X509Certificate2Collection { interPub });
+        var jwksBody = $"{{\"keys\":[{ExportPublicJwkJson(signingKey, kid)}]}}";
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var stopCts = new CancellationTokenSource();
+        var serverTask = Task.Run(async () =>
+        {
+            while (!stopCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(stopCts.Token); }
+                catch { break; }
+
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    using (var ssl = new SslStream(client.GetStream(), false))
+                    {
+                        try
+                        {
+                            await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                            {
+                                ServerCertificateContext = serverCtx,
+                                ClientCertificateRequired = false,
+                                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                            });
+                            using var reader = new StreamReader(ssl, Encoding.ASCII, leaveOpen: true);
+                            var line = await reader.ReadLineAsync();
+                            if (string.IsNullOrEmpty(line)) return;
+                            while (!string.IsNullOrEmpty(await reader.ReadLineAsync())) { }
+                            var raw = $"HTTP/1.1 200 OK\r\nContent-Length: {Encoding.UTF8.GetByteCount(jwksBody)}\r\nConnection: close\r\n\r\n{jwksBody}";
+                            await ssl.WriteAsync(Encoding.UTF8.GetBytes(raw));
+                            await ssl.FlushAsync();
+                        }
+                        catch { }
+                    }
+                });
+            }
+        });
+
+        try
+        {
+            var baseUrl = $"https://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}/v1/credential-vault";
+            using var pinned = new CredentialVaultCallerAuth(new CredentialVaultCallerAuthOptions
+            {
+                JwksBase = baseUrl,
+                ExpectedAudience = aud,
+                CaCertPem = rootCert.ExportCertificatePem(),
+                Now = () => DateTimeOffset.FromUnixTimeSeconds(nowSec),
+            });
+            (await pinned.VerifyCallerAsync(tok, "sbx-1")).Should().Be("sbx-1");
+        }
+        finally
+        {
+            stopCts.Cancel();
+            listener.Stop();
+            await serverTask;
+        }
+    }
 }
