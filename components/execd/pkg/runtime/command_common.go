@@ -31,6 +31,7 @@ import (
 
 const (
 	commandOutputDirName       = "opensandbox-execd"
+	commandOutputDirEnv        = "EXECD_COMMAND_OUTPUT_DIR"
 	commandOutputRetention     = 24 * time.Hour
 	commandOutputSweepInterval = time.Hour
 )
@@ -108,7 +109,19 @@ func (c *Controller) combinedOutputDescriptor(session string) (io.WriteCloser, e
 	return openNewCommandOutput(c.combinedOutputFileName(session))
 }
 
+// SetCommandOutputDir overrides the default command output directory. An
+// empty value keeps the EXECD_COMMAND_OUTPUT_DIR or TMPDIR-based default.
+func (c *Controller) SetCommandOutputDir(dir string) {
+	c.commandOutputDirOverride = dir
+}
+
 func (c *Controller) commandOutputDir() string {
+	if c.commandOutputDirOverride != "" {
+		return c.commandOutputDirOverride
+	}
+	if dir := os.Getenv(commandOutputDirEnv); dir != "" {
+		return dir
+	}
 	return filepath.Join(os.TempDir(), commandOutputDirName)
 }
 

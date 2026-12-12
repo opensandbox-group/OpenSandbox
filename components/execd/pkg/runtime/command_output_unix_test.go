@@ -26,6 +26,31 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestCommandOutputDirOverrideFromEnv(t *testing.T) {
+	tempDir := t.TempDir()
+	workloadTmp := filepath.Join(tempDir, "workload-tmp")
+	outputDir := filepath.Join(tempDir, "execd-out")
+	t.Setenv("TMPDIR", workloadTmp)
+	t.Setenv("EXECD_COMMAND_OUTPUT_DIR", outputDir)
+
+	c := NewController("", "")
+	require.Equal(t, outputDir, c.commandOutputDir())
+
+	stdout, stderr, err := c.stdLogDescriptor("custom-session")
+	require.NoError(t, err)
+	require.NoError(t, stdout.Close())
+	require.NoError(t, stderr.Close())
+
+	combined, err := c.combinedOutputDescriptor("combined-session")
+	require.NoError(t, err)
+	require.NoError(t, combined.Close())
+
+	require.FileExists(t, filepath.Join(outputDir, "custom-session.stdout"))
+	require.FileExists(t, filepath.Join(outputDir, "custom-session.stderr"))
+	require.FileExists(t, filepath.Join(outputDir, "combined-session.output"))
+	require.NoDirExists(t, filepath.Join(workloadTmp, commandOutputDirName))
+}
+
 func TestRemoveCommandOutputFilesSkipsFifo(t *testing.T) {
 	tempDir := t.TempDir()
 	fifo := filepath.Join(tempDir, "cccccccccccccccccccccccccccccccc.output")

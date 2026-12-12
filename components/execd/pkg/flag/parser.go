@@ -35,6 +35,7 @@ const (
 	jupyterReplyFinalizeEnv    = "EXECD_JUPYTER_REPLY_FINALIZE_TIMEOUT"
 	jupyterExecuteAckEnv       = "EXECD_JUPYTER_EXECUTE_ACKNOWLEDGMENT_TIMEOUT"
 	isolationConfigEnv         = "EXECD_ISOLATION_CONFIG"
+	commandOutputDirEnv        = "EXECD_COMMAND_OUTPUT_DIR"
 	runtimeInitEnv             = "EXECD_RUNTIME_INIT"
 	initAuthEnv                = "EXECD_INIT_AUTH"
 	sseLegacyCompatEnv         = "EXECD_SSE_LEGACY_COMPAT"
@@ -50,6 +51,7 @@ func InitFlags() {
 	JupyterReplyFinalizeTimeout = 2 * time.Second
 	JupyterExecuteAcknowledgmentTimeout = 5 * time.Second
 	IsolationConfigPath = ""
+	CommandOutputDir = ""
 	InitMode = false
 	LifecycleStartupStatusFile = ""
 	RuntimeInit = false
@@ -121,6 +123,11 @@ func InitFlags() {
 		IsolationConfigPath = v
 	}
 	flag.StringVar(&IsolationConfigPath, "isolation-config", IsolationConfigPath, "Path to isolation TOML config file (default: built-in defaults)")
+
+	if v := os.Getenv(commandOutputDirEnv); v != "" {
+		CommandOutputDir = v
+	}
+	flag.StringVar(&CommandOutputDir, "command-output-dir", CommandOutputDir, "Directory for command output files (default: <TMPDIR or /tmp>/opensandbox-execd)")
 
 	// Init mode must be enabled explicitly; bootstrap.sh passes it together
 	// with EXECD_INIT so the shell's exec/background decision stays in lockstep.
