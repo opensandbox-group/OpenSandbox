@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Optional
 
 from opensandbox_server.services.constants import SANDBOX_TENANT_LABEL
 from opensandbox_server.services.k8s.error_helpers import (
@@ -75,9 +75,9 @@ def _delete_workload_or_404(
     workload_provider: Any,
     namespace: str,
     sandbox_id: str,
-) -> None:
+) -> Optional[Any]:
     try:
-        workload_provider.delete_workload(
+        return workload_provider.delete_workload(
             sandbox_id=sandbox_id,
             namespace=namespace,
         )

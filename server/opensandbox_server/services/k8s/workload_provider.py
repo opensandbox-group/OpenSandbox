@@ -114,8 +114,12 @@ class WorkloadProvider(ABC):
         pass
     
     @abstractmethod
-    def delete_workload(self, sandbox_id: str, namespace: str) -> None:
-        """Delete a workload resource, raising ApiException on failure."""
+    def delete_workload(self, sandbox_id: str, namespace: str) -> Optional[Any]:
+        """Delete a workload resource, raising ApiException on failure.
+
+        Return the workload object read before deletion, or None if the
+        provider did not read it.
+        """
         pass
     
     @abstractmethod

@@ -462,18 +462,29 @@ class K8sClient:
         self,
         namespace: str,
         name: str,
-    ) -> None:
-        """Delete a PersistentVolumeClaim by name. 404 is swallowed."""
+        uid: Optional[str] = None,
+    ) -> bool:
+        """Delete a PersistentVolumeClaim by name.
+
+        Return True when the delete was accepted and False when the claim was
+        already gone (404). If ``uid`` is set, the API server rejects the
+        delete with 409 when the claim has a different UID.
+        """
         if self._write_limiter:
             self._write_limiter.acquire()
+        kwargs: Dict[str, Any] = {}
+        if uid:
+            kwargs["body"] = client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=uid))
         try:
             self.get_core_v1_api().delete_namespaced_persistent_volume_claim(
                 name=name,
                 namespace=namespace,
+                **kwargs,
             )
+            return True
         except ApiException as e:
             if e.status == 404:
-                return
+                return False
             raise
 
     def patch_pvc(
