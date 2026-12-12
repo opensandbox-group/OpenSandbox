@@ -98,7 +98,12 @@ func (q *queue) next(ctx context.Context) (Event, error) {
 		switch {
 		case len(q.events) > 0:
 			e := q.events[0]
+			// Cleared, so its paths are not kept by the array behind events.
+			q.events[0] = Event{}
 			q.events = q.events[1:]
+			if len(q.events) == 0 {
+				q.events = nil
+			}
 			q.mu.Unlock()
 			return e, nil
 		case q.lost:

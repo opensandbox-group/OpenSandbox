@@ -327,6 +327,32 @@ func TestWatchDropsDirectoriesThatBecomeUnreadable(t *testing.T) {
 	require.ErrorIs(t, err, fs.ErrPermission)
 }
 
+// A directory made unlistable right before it or its parent is moved is
+// checked at its old path, which is gone by then, so the move has it checked
+// again.
+func TestWatchDropsDirectoryMadeUnreadableBeforeAMove(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read any directory")
+	}
+	for name, moved := range map[string]string{"itself": "a/sub", "its parent": "a"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			sub := filepath.Join(root, "a", "sub")
+			require.NoError(t, os.MkdirAll(sub, 0o755))
+			from := filepath.Join(root, moved)
+			to := from + "2"
+			t.Cleanup(func() { _ = os.Chmod(filepath.Join(to, strings.TrimPrefix(sub, from)), 0o755) })
+			budget := NewBudget(10)
+			w := startWatch(t, root, Options{Recursive: true, Budget: budget})
+
+			require.NoError(t, os.Chmod(sub, 0))
+			require.NoError(t, os.Rename(from, to))
+			expectEventually(t, w, Event{Op: OpOverflow})
+			require.Equal(t, 2, budgetUsed(budget))
+		})
+	}
+}
+
 func newTestTree(t *testing.T, root string, opts Options) *tree {
 	t.Helper()
 	tr, err := newTree(root, testOptions(opts))
@@ -340,11 +366,11 @@ func TestTreePairsRenameAcrossOtherEvents(t *testing.T) {
 	tr := newTestTree(t, root, Options{})
 	wd := tr.rootWD
 
-	tr.held = []rawEvent{
-		{wd: wd, mask: unix.IN_MOVED_FROM, cookie: 7, name: "a"},
-		{wd: wd, mask: unix.IN_CREATE, name: "x"},
-		{wd: wd, mask: unix.IN_MOVED_TO, cookie: 7, name: "b"},
-	}
+	tr.hold(
+		rawEvent{wd: wd, mask: unix.IN_MOVED_FROM, cookie: 7, name: "a"},
+		rawEvent{wd: wd, mask: unix.IN_CREATE, name: "x"},
+		rawEvent{wd: wd, mask: unix.IN_MOVED_TO, cookie: 7, name: "b"},
+	)
 	tr.process(time.Time{})
 	require.Equal(t, []Event{
 		{Op: OpRename, Path: filepath.Join(root, "a"), NewPath: filepath.Join(root, "b")},
@@ -352,17 +378,21 @@ func TestTreePairsRenameAcrossOtherEvents(t *testing.T) {
 	}, drain(t, tr.queue))
 
 	// An unpaired half holds back what follows until it is given up on.
-	tr.held = []rawEvent{
-		{wd: wd, mask: unix.IN_MOVED_FROM, cookie: 9, name: "c"},
-		{wd: wd, mask: unix.IN_CREATE, name: "y"},
-	}
+	tr.hold(
+		rawEvent{wd: wd, mask: unix.IN_MOVED_FROM, cookie: 9, name: "c"},
+		rawEvent{wd: wd, mask: unix.IN_CREATE, name: "y"},
+		rawEvent{wd: wd, mask: unix.IN_MOVED_TO, cookie: 4, name: "z"},
+	)
 	tr.process(time.Time{})
 	require.Empty(t, drain(t, tr.queue))
 	tr.process(time.Now())
 	require.Equal(t, []Event{
 		{Op: OpRename, Path: filepath.Join(root, "c")},
 		{Op: OpCreate, Path: filepath.Join(root, "y")},
+		{Op: OpCreate, Path: filepath.Join(root, "z")},
 	}, drain(t, tr.queue))
+	require.Nil(t, tr.held)
+	require.Empty(t, tr.movedTo)
 }
 
 func TestTreeResyncsAfterKernelOverflow(t *testing.T) {
@@ -435,6 +465,8 @@ func TestIsWithin(t *testing.T) {
 	require.True(t, isWithin("/a/b/c", "/a/b"))
 	require.False(t, isWithin("/a/bc", "/a/b"))
 	require.False(t, isWithin("/a", "/a/b"))
+	require.True(t, isWithin("/a/b", "/"))
+	require.True(t, isWithin("/", "/"))
 }
 
 func TestWatchReportsMoveOutDuringSustainedActivity(t *testing.T) {
@@ -509,6 +541,45 @@ func TestWatchFollowsExchangedDirectories(t *testing.T) {
 	expectEventually(t, w, Event{Op: OpCreate, Path: later})
 }
 
+func TestTreeResyncsAfterExchangeWithUnwatchedDirectory(t *testing.T) {
+	root := t.TempDir()
+	a, b := filepath.Join(root, "a"), filepath.Join(root, "b")
+	require.NoError(t, os.Mkdir(a, 0o755))
+	tr := newTestTree(t, root, Options{Recursive: true})
+	// b is not watched: its creation has not been read yet.
+	require.NoError(t, os.Mkdir(b, 0o755))
+	err := unix.Renameat2(unix.AT_FDCWD, a, unix.AT_FDCWD, b, unix.RENAME_EXCHANGE)
+	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) {
+		t.Skip("the file system cannot exchange directories")
+	}
+	require.NoError(t, err)
+
+	tr.hold(
+		rawEvent{wd: tr.rootWD, mask: unix.IN_MOVED_FROM | unix.IN_ISDIR, cookie: 1, name: "a"},
+		rawEvent{wd: tr.rootWD, mask: unix.IN_MOVED_TO | unix.IN_ISDIR, cookie: 1, name: "b"},
+		rawEvent{wd: tr.rootWD, mask: unix.IN_MOVED_FROM | unix.IN_ISDIR, cookie: 2, name: "b"},
+		rawEvent{wd: tr.rootWD, mask: unix.IN_MOVED_TO | unix.IN_ISDIR, cookie: 2, name: "a"},
+	)
+	tr.process(time.Time{})
+	require.Equal(t, []string{root, a, b}, slices.Sorted(maps.Values(tr.dirs)))
+	require.Contains(t, drain(t, tr.queue), Event{Op: OpOverflow})
+}
+
+func TestTreeResyncsWhenRootShowsUpBelowItself(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	require.NoError(t, os.Mkdir(sub, 0o755))
+	tr := newTestTree(t, root, Options{Recursive: true})
+	if err := unix.Mount(root, sub, "", unix.MS_BIND, ""); err != nil {
+		t.Skipf("cannot bind mount: %v", err)
+	}
+	t.Cleanup(func() { _ = unix.Unmount(sub, unix.MNT_DETACH) })
+
+	tr.report(Event{Op: OpCreate, Path: sub, IsDir: true})
+	require.Equal(t, []string{root}, slices.Collect(maps.Values(tr.dirs)))
+	require.Contains(t, drain(t, tr.queue), Event{Op: OpOverflow})
+}
+
 func TestTreeWatchesDirectoryRenamedBeforeItsCreateWasRead(t *testing.T) {
 	root := t.TempDir()
 	tr := newTestTree(t, root, Options{Recursive: true})
@@ -517,11 +588,11 @@ func TestTreeWatchesDirectoryRenamedBeforeItsCreateWasRead(t *testing.T) {
 	require.NoError(t, os.Mkdir(b, 0o755))
 	writeFile(t, filepath.Join(b, "x"))
 
-	tr.held = []rawEvent{
-		{wd: tr.rootWD, mask: unix.IN_CREATE | unix.IN_ISDIR, name: "a"},
-		{wd: tr.rootWD, mask: unix.IN_MOVED_FROM | unix.IN_ISDIR, cookie: 3, name: "a"},
-		{wd: tr.rootWD, mask: unix.IN_MOVED_TO | unix.IN_ISDIR, cookie: 3, name: "b"},
-	}
+	tr.hold(
+		rawEvent{wd: tr.rootWD, mask: unix.IN_CREATE | unix.IN_ISDIR, name: "a"},
+		rawEvent{wd: tr.rootWD, mask: unix.IN_MOVED_FROM | unix.IN_ISDIR, cookie: 3, name: "a"},
+		rawEvent{wd: tr.rootWD, mask: unix.IN_MOVED_TO | unix.IN_ISDIR, cookie: 3, name: "b"},
+	)
 	tr.process(time.Time{})
 	require.Equal(t, []Event{
 		{Op: OpCreate, Path: filepath.Join(root, "a"), IsDir: true},
@@ -542,10 +613,10 @@ func TestTreeKeepsDirectoryFoundAtItsNewPath(t *testing.T) {
 	require.NoError(t, os.Mkdir(b, 0o755))
 	require.NoError(t, os.Rename(a, filepath.Join(b, "a")))
 
-	tr.held = []rawEvent{
-		{wd: tr.rootWD, mask: unix.IN_CREATE | unix.IN_ISDIR, name: "b"},
-		{wd: tr.rootWD, mask: unix.IN_MOVED_FROM | unix.IN_ISDIR, cookie: 5, name: "a"},
-	}
+	tr.hold(
+		rawEvent{wd: tr.rootWD, mask: unix.IN_CREATE | unix.IN_ISDIR, name: "b"},
+		rawEvent{wd: tr.rootWD, mask: unix.IN_MOVED_FROM | unix.IN_ISDIR, cookie: 5, name: "a"},
+	)
 	tr.process(time.Now())
 	require.Equal(t, []Event{
 		{Op: OpCreate, Path: b, IsDir: true},

@@ -84,12 +84,13 @@ func newTree(root string, opts Options) (*tree, error) {
 	}
 
 	t := &tree{
-		file:  file,
-		conn:  conn,
-		root:  root,
-		opts:  opts,
-		dirs:  make(map[int]string),
-		queue: newQueue(opts.QueueSize),
+		file:    file,
+		conn:    conn,
+		root:    root,
+		opts:    opts,
+		dirs:    make(map[int]string),
+		queue:   newQueue(opts.QueueSize),
+		movedTo: make(map[uint32]int),
 	}
 	if err := t.watchRoot(); err != nil {
 		t.close()
@@ -113,8 +114,10 @@ type tree struct {
 	queue *queue
 	// held keeps events read behind an IN_MOVED_FROM whose IN_MOVED_TO has
 	// not been read yet, so they are reported in order.
-	held  []rawEvent
-	ended bool
+	held []rawEvent
+	// movedTo counts the held IN_MOVED_TO events by cookie.
+	movedTo map[uint32]int
+	ended   bool
 }
 
 type rawEvent struct {
@@ -187,7 +190,7 @@ func (t *tree) receive(buf []byte) {
 			return
 		}
 		name, _, _ := strings.Cut(string(buf[unix.SizeofInotifyEvent:end]), "\x00")
-		t.held = append(t.held, rawEvent{
+		t.hold(rawEvent{
 			wd:     int(int32(binary.NativeEndian.Uint32(buf[0:4]))),
 			mask:   binary.NativeEndian.Uint32(buf[4:8]),
 			cookie: binary.NativeEndian.Uint32(buf[8:12]),
@@ -198,6 +201,16 @@ func (t *tree) receive(buf []byte) {
 	}
 }
 
+// hold appends events to held.
+func (t *tree) hold(events ...rawEvent) {
+	for _, e := range events {
+		if e.mask&unix.IN_MOVED_TO != 0 {
+			t.movedTo[e.cookie]++
+		}
+		t.held = append(t.held, e)
+	}
+}
+
 // process handles held events in order. An IN_MOVED_FROM waits for its
 // IN_MOVED_TO, holding back the events after it, unless it was read before
 // cutoff; then it is handled as a move out of the tree.
@@ -205,7 +218,7 @@ func (t *tree) process(cutoff time.Time) {
 	for len(t.held) > 0 && !t.ended {
 		e := t.held[0]
 		if e.mask&unix.IN_MOVED_FROM == 0 {
-			t.held = t.held[1:]
+			t.dropHeld(0)
 			t.handle(e)
 			continue
 		}
@@ -213,19 +226,41 @@ func (t *tree) process(cutoff time.Time) {
 		if to == nil && !e.at.Before(cutoff) {
 			return
 		}
-		t.held = t.held[1:]
+		t.dropHeld(0)
 		t.handleMove(e, to)
 	}
 }
 
 func (t *tree) takeMovedTo(cookie uint32) *rawEvent {
+	if t.movedTo[cookie] == 0 {
+		return nil
+	}
 	for i := 1; i < len(t.held); i++ {
 		if e := t.held[i]; e.mask&unix.IN_MOVED_TO != 0 && e.cookie == cookie {
-			t.held = slices.Delete(t.held, i, i+1)
+			t.dropHeld(i)
 			return &e
 		}
 	}
 	return nil
+}
+
+// dropHeld removes the held event at i.
+func (t *tree) dropHeld(i int) {
+	if e := t.held[i]; e.mask&unix.IN_MOVED_TO != 0 {
+		if t.movedTo[e.cookie]--; t.movedTo[e.cookie] == 0 {
+			delete(t.movedTo, e.cookie)
+		}
+	}
+	if i == 0 {
+		// Cleared, so the name is not kept by the array behind held.
+		t.held[0] = rawEvent{}
+		t.held = t.held[1:]
+	} else {
+		t.held = slices.Delete(t.held, i, i+1)
+	}
+	if len(t.held) == 0 {
+		t.held = nil
+	}
 }
 
 func (t *tree) handle(e rawEvent) {
@@ -354,6 +389,14 @@ func (t *tree) report(e Event) {
 	}
 	if err != nil {
 		// Gone, unreadable or no longer a directory.
+		return
+	}
+	// The root mounted below itself, or a directory exchanged with one that
+	// was not watched, leaves watches whose paths are wrong. Only a move can
+	// put another watch at dir, so the directories a scan finds skip that
+	// search.
+	if wd == t.rootWD || (e.NewPath != "" && t.watchingOther(dir, wd)) {
+		t.handleOverflow()
 		return
 	}
 	if !isNew {
@@ -516,11 +559,32 @@ func (t *tree) watching(path string) bool {
 	return false
 }
 
+// watchingOther reports whether a directory other than the one of wd is
+// watched at path.
+func (t *tree) watchingOther(path string, wd int) bool {
+	for other, p := range t.dirs {
+		if p == path && other != wd {
+			return true
+		}
+	}
+	return false
+}
+
 // renameSubtree moves the paths of the watches on from and below it to to.
+// The moved directories are checked again: one made unlistable right before
+// the move was checked at its old path, which was gone by then.
 func (t *tree) renameSubtree(from, to string) {
+	var moved []int
 	for wd, path := range t.dirs {
 		if isWithin(path, from) {
 			t.dirs[wd] = to + strings.TrimPrefix(path, from)
+			moved = append(moved, wd)
+		}
+	}
+	for _, wd := range moved {
+		// Dropped already if a directory above it was.
+		if path, ok := t.dirs[wd]; ok {
+			t.recheckAccess(wd, path)
 		}
 	}
 }
@@ -590,6 +654,9 @@ func limitOnly(err error) error {
 
 // isWithin reports whether path is dir or below it.
 func isWithin(path, dir string) bool {
+	if dir == "/" {
+		return strings.HasPrefix(path, "/")
+	}
 	rest, ok := strings.CutPrefix(path, dir)
 	return ok && (rest == "" || rest[0] == '/')
 }

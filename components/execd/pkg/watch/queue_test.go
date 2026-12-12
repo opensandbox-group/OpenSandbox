@@ -56,6 +56,14 @@ func TestQueueFoldsRepeatedWrites(t *testing.T) {
 	}, drain(t, q))
 }
 
+func TestQueueReleasesDrainedEvents(t *testing.T) {
+	q := newQueue(8)
+	q.push(Event{Op: OpCreate, Path: "/a"})
+	q.push(Event{Op: OpCreate, Path: "/b"})
+	require.Len(t, drain(t, q), 2)
+	require.Nil(t, q.events)
+}
+
 func TestQueueReportsOverflowInPlaceOfDroppedEvents(t *testing.T) {
 	q := newQueue(3)
 	q.push(Event{Op: OpCreate, Path: "/a"})
