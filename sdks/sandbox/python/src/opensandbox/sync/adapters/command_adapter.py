@@ -24,6 +24,10 @@ import httpx
 
 from opensandbox._httpx import build_redirect_client_options
 from opensandbox.adapters.converter.command_execution import (
+    CommandStreamMode,
+    require_command_terminal,
+)
+from opensandbox.adapters.converter.command_execution import (
     build_run_command_request_body as _build_run_command_request_body,
 )
 from opensandbox.adapters.converter.command_execution import (
@@ -35,7 +39,6 @@ from opensandbox.adapters.converter.command_execution import (
 from opensandbox.adapters.converter.command_execution import (
     infer_foreground_exit_code as _infer_foreground_exit_code,
 )
-from opensandbox.adapters.converter.command_execution import require_command_terminal
 from opensandbox.adapters.converter.command_execution import (
     resolve_run_in_session_timeout as _resolve_run_in_session_timeout,
 )
@@ -146,9 +149,8 @@ class CommandsAdapterSync(CommandsSync):
         url: str,
         json_body: dict,
         handlers: ExecutionHandlersSync | None,
-        infer_exit_code: bool,
+        mode: CommandStreamMode,
         failure_message: str,
-        is_background: bool = False,
     ) -> Execution:
         execution = Execution(id=None, execution_count=None, result=[], error=None)
         dispatcher = ExecutionEventDispatcherSync(execution, handlers)
@@ -159,20 +161,15 @@ class CommandsAdapterSync(CommandsSync):
                 raise build_api_exception_from_httpx(response, failure_message)
 
             for event in iter_sse_events(response):
-                event_node = _decode_sse_event_data(event.data)
-                if event_node is None:
+                decoded = _decode_sse_event_data(event.data, mode)
+                if decoded is None:
                     continue
+                event_node, stop_after_dispatch = decoded
                 dispatcher.dispatch(event_node)
-                # Foreground responses drain to EOF (no break below): older
-                # servers may emit trailing output after the completion event.
-                if is_background and event_node.type == "execution_complete":
-                    # Background commands are done once execution_complete
-                    # arrives; do not wait for the chunked terminator, which
-                    # older execd versions delay with a grace-period sleep and can
-                    # be lost if the connection is closed early (#1528).
+                if stop_after_dispatch:
                     break
 
-        if infer_exit_code:
+        if mode != "background":
             execution.exit_code = _infer_foreground_exit_code(execution)
 
         return execution
@@ -207,9 +204,8 @@ class CommandsAdapterSync(CommandsSync):
                 url=url,
                 json_body=json_body,
                 handlers=handlers,
-                infer_exit_code=not opts.background,
+                mode="background" if opts.background else "foreground",
                 failure_message="Failed to run command",
-                is_background=opts.background,
             )
 
         except Exception as e:
@@ -345,7 +341,7 @@ class CommandsAdapterSync(CommandsSync):
                 url=url,
                 json_body=body.to_dict(),
                 handlers=handlers,
-                infer_exit_code=True,
+                mode="session",
                 failure_message="run_in_session failed",
             )
         except Exception as e:
