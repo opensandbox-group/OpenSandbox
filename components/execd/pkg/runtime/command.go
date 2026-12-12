@@ -263,6 +263,15 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 		close(done)
 		wg.Wait()
 		startErr := credentialStartHint(err, cred)
+		// Recorded as finished, as a background command is, so the id the
+		// init event reports has a status.
+		c.storeCommandKernel(session, &commandKernel{
+			stdoutPath: stdoutPath,
+			stderrPath: stderrPath,
+			startedAt:  startAt,
+			content:    request.commandContent(),
+		})
+		c.markCommandFinished(session, 255, startErr.Error())
 		request.Hooks.OnExecuteInit(session)
 		request.Hooks.OnExecuteError(&execute.ErrorOutput{
 			EName:     "CommandExecError",
