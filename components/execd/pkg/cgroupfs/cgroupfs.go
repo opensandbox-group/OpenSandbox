@@ -146,7 +146,7 @@ func V1RelPath(entries []Entry, names ...string) string {
 // absent there, or the path lies outside its root, the path is joined to
 // the mount point unchanged.
 func Dir(mountinfo []byte, mountPoint, cgroupPath string) string {
-	if root := mountAt(mountinfo, mountPoint).root; root != "" && root != "/" {
+	if root := cleanSlash(mountAt(mountinfo, mountPoint).root); root != "." && root != "/" {
 		cgroupPath = cleanSlash(cgroupPath)
 		if cgroupPath == root {
 			return mountPoint
@@ -162,6 +162,17 @@ func Dir(mountinfo []byte, mountPoint, cgroupPath string) string {
 // mountPoint and no mounts are attached below it.
 func MountHasNoSubmounts(mountinfo []byte, mountPoint string) bool {
 	mount := mountAt(mountinfo, mountPoint)
+	return mountHasNoSubmounts(mountinfo, mount)
+}
+
+// IsCgroup2NamespaceRoot checks that the visible mount exposes the root as
+// seen from this cgroup namespace, without any mounts covering its files.
+func IsCgroup2NamespaceRoot(mountinfo []byte, mountPoint string) bool {
+	mount := mountAt(mountinfo, mountPoint)
+	return mount.fsType == "cgroup2" && mount.root == "/" && mountHasNoSubmounts(mountinfo, mount)
+}
+
+func mountHasNoSubmounts(mountinfo []byte, mount mountEntry) bool {
 	if mount.id == "" {
 		return false
 	}
@@ -180,7 +191,7 @@ func MountHasNoSubmounts(mountinfo []byte, mountPoint string) bool {
 	return true
 }
 
-type mountEntry struct{ id, parent, root, point string }
+type mountEntry struct{ id, parent, root, point, fsType string }
 
 // mountAt finds the visible entry for mountPoint. Stacked mounts name the
 // mount they cover as their parent at the same path.
@@ -197,7 +208,11 @@ func mountAt(mountinfo []byte, mountPoint string) mountEntry {
 			continue
 		}
 		if target := unescapeMountField(fields[4]); slices.Contains(targets, target) {
-			matches = append(matches, mountEntry{fields[0], fields[1], cleanSlash(unescapeMountField(fields[3])), target})
+			var fsType string
+			if _, after, ok := strings.Cut(line, " - "); ok {
+				fsType, _, _ = strings.Cut(after, " ")
+			}
+			matches = append(matches, mountEntry{fields[0], fields[1], unescapeMountField(fields[3]), target, fsType})
 		}
 	}
 	for i := len(matches) - 1; i >= 0; i-- {

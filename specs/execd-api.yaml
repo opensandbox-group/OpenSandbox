@@ -2923,6 +2923,8 @@ components:
         System resource usage metrics. Optional CPU throttling counters are relative to
         the first valid reading for the current sandbox allocation. Unavailable counters
         are omitted. Workload counters require a configured and active workload CPU quota.
+        Optional pressure values are kernel avg10 percentages from the dedicated sandbox
+        base cgroup (Linux cgroup v2 only, before runtime binding).
       properties:
         cpu_count:
           type: number
@@ -2950,6 +2952,24 @@ components:
           type: integer
           format: int64
           description: Time throttled by the workload CPU quota, in microseconds (cgroup v2 only).
+        cpu_some_pressure_avg10:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+          description: Sandbox CPU some pressure avg10 percentage.
+        mem_full_pressure_avg10:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+          description: Sandbox memory full pressure avg10 percentage.
+        io_full_pressure_avg10:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+          description: Sandbox I/O full pressure avg10 percentage.
         mem_total_mib:
           type: number
           format: float

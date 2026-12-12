@@ -240,6 +240,25 @@ func TestMountHasNoSubmounts(t *testing.T) {
 	}
 }
 
+func TestIsCgroup2NamespaceRoot(t *testing.T) {
+	const mountPoint = "/sys/fs/cgroup"
+	const private = "31 24 0:15 / /sys/fs/cgroup ro - cgroup2 cgroup rw\n"
+	if !IsCgroup2NamespaceRoot([]byte(private), mountPoint) {
+		t.Fatal("default private mount should be accepted")
+	}
+	for _, mountinfo := range []string{
+		"",
+		"31 24 0:15 /.. /sys/fs/cgroup ro - cgroup2 cgroup rw\n",
+		"31 24 0:15 /elsewhere /sys/fs/cgroup ro - cgroup2 cgroup rw\n",
+		private + "32 31 0:15 /other/cpu.pressure /sys/fs/cgroup/cpu.pressure ro - cgroup2 cgroup rw\n",
+		private + "32 31 0:17 / /sys/fs/cgroup ro - tmpfs tmpfs rw\n",
+	} {
+		if IsCgroup2NamespaceRoot([]byte(mountinfo), mountPoint) {
+			t.Errorf("accepted ambiguous mountinfo %q", mountinfo)
+		}
+	}
+}
+
 func TestSandboxV2Scope(t *testing.T) {
 	t.Cleanup(ResetSandboxV2Scope)
 	ResetSandboxV2Scope()

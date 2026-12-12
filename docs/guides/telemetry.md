@@ -251,6 +251,20 @@ Each counter starts at zero on its first valid sample for the allocation. Renewi
 
 For the CLI, use `osb sandbox metrics <sandbox-id> -o json` for a snapshot or add `--watch` for a stream. In Go, use `GetMetricsWithThrottling` to read the counters or decode `WatchMetrics` event data into `MetricsWithThrottling`.
 
+### Sandbox pressure in local metrics
+
+`GET /metrics` and `GET /metrics/watch` include optional Linux pressure stall information (PSI) from the same resource snapshot. The values are kernel `avg10` percentages in the range 0–100.
+
+| Field | Time spent stalled |
+| --- | --- |
+| `cpu_some_pressure_avg10` | At least one task waiting for CPU time |
+| `mem_full_pressure_avg10` | All non-idle tasks stalled on memory |
+| `io_full_pressure_avg10` | All non-idle tasks stalled on I/O |
+
+Execd reports pressure for dedicated Linux cgroup v2 containers when it can identify the sandbox's own cgroup at the private mount root. If QoS moves processes into child cgroups, sampling stays at the original sandbox base. CPU and memory limits are optional. Each unavailable value is omitted independently and a measured zero is returned as a number. Pressure is omitted once the container enters runtime binding, including after a rolled-back initialization.
+
+In Go, use `GetMetricsWithPressure` for snapshots or decode `WatchMetrics` event data into `MetricsWithPressure`.
+
 ### Endpoint configuration
 
 Export is enabled only when at least one OTLP endpoint is set (`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, fallback `OTEL_EXPORTER_OTLP_ENDPOINT`); otherwise execd keeps metrics local. If both are unset, the node-IP fallback described [above](#export-endpoints) applies.

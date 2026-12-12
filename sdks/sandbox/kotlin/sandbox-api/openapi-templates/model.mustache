@@ -36,7 +36,7 @@ data class {{classname}} private constructor(
 ) {
     // Keep the five-parameter public constructor and copy for callable references and existing JVM callers.
     constructor(cpuCount: Float, cpuUsedPct: Float, memTotalMib: Float, memUsedMib: Float, timestamp: Long) :
-        this(cpuCount, cpuUsedPct, memTotalMib, memUsedMib, timestamp, null, null, null, null)
+        this(cpuCount, cpuUsedPct, memTotalMib, memUsedMib, timestamp, null, null, null, null, null, null, null)
 
     fun copy(
         cpuCount: Float = this.cpuCount,
@@ -48,6 +48,7 @@ data class {{classname}} private constructor(
         {{classname}}(
             cpuCount, cpuUsedPct, memTotalMib, memUsedMib, timestamp,
             cpuNrThrottled, cpuThrottledUsec, workloadCpuNrThrottled, workloadCpuThrottledUsec,
+            cpuSomePressureAvg10, memFullPressureAvg10, ioFullPressureAvg10,
         )
 }
 {{/vendorExtensions.x-kotlin-metrics-legacy-overloads}}

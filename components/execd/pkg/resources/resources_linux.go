@@ -23,11 +23,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/alibaba/opensandbox/execd/pkg/cgroupfs"
 	"github.com/alibaba/opensandbox/execd/pkg/log"
+	"golang.org/x/sys/unix"
 )
 
 // Test-overridable input paths.
@@ -44,12 +46,11 @@ var (
 // so the cgroup cannot describe a sandbox resource boundary.
 var errNoLimitedCgroup = errors.New("no sandbox cgroup with configured resource limits")
 
-var qosCPUThrottlingBaseDir atomic.Value
+var preQoSBaseDir atomic.Value
 
-// SetQoSCPUThrottlingBaseDir records the v2 base before QoS moves execd into
-// a child. It is consulted only for base throttling when QoS setup is incomplete.
-func SetQoSCPUThrottlingBaseDir(dir string) {
-	qosCPUThrottlingBaseDir.Store(dir)
+// SetPreQoSBaseDir records the v2 base before QoS moves execd into a child.
+func SetPreQoSBaseDir(dir string) {
+	preQoSBaseDir.Store(dir)
 }
 
 // newBackend prefers the sandbox cgroup and falls back to the host view:
@@ -63,11 +64,12 @@ func newBackend() backend {
 		return b
 	}
 	log.Warn("resources: sandbox cgroup usage unavailable, using host /proc stats: %v", err)
-	if b.baseCPUStatPath != "" || b.workloadDir != "" {
+	if b.baseCPUStatPath != "" || b.workloadDir != "" || b.pressureDir != "" {
 		return &cgroupBackend{
 			baseCPUStatPath: b.baseCPUStatPath,
 			workloadDir:     b.workloadDir,
 			baseV1:          b.baseV1,
+			pressureDir:     b.pressureDir,
 		}
 	}
 	return hostBackend{}
@@ -87,6 +89,9 @@ func newCgroupBackend() (*cgroupBackend, error) {
 	unifiedRel := cgroupfs.UnifiedRelPath(entries)
 	b := &cgroupBackend{}
 	var v2Mount string
+	if unifiedRel != "" {
+		v2Mount, _ = cgroupV2Mount()
+	}
 	if scoped {
 		b = newCgroupV2BackendAtDir(baseDir)
 		if scope.WorkloadCPUQuotaConfigured {
@@ -96,15 +101,12 @@ func newCgroupBackend() (*cgroupBackend, error) {
 			log.Info("resources: reading sandbox stats from cgroup v2 %s", scope.BaseRelPath)
 		}
 	} else if err == nil {
-		if unifiedRel != "" {
-			v2Mount, _ = cgroupV2Mount()
-		}
 		b, err = selectUsageBackend(entries, mountinfo, cpuDir, v2Mount)
 	}
 
 	// The CPU controller's hierarchy and the original QoS base determine
 	// throttling attribution independently of where CPU and memory usage come from.
-	savedBaseDir, _ := qosCPUThrottlingBaseDir.Load().(string)
+	savedBaseDir, _ := preQoSBaseDir.Load().(string)
 	switch {
 	case cpuRel != "":
 		if cpuDir != "" {
@@ -118,7 +120,32 @@ func newCgroupBackend() (*cgroupBackend, error) {
 	case v2Mount != "":
 		b.baseCPUStatPath = filepath.Join(cgroupfs.Dir(mountinfo, v2Mount, unifiedRel), "cpu.stat")
 	}
+	pressureMount, pressureBase := v2Mount, savedBaseDir
+	if scoped {
+		pressureMount, pressureBase = scope.Mount, baseDir
+	}
+	if pressureMount != "" && pressureBase == "" && unifiedRel == "/" {
+		pressureBase = cgroupfs.Dir(mountinfo, pressureMount, unifiedRel)
+	}
+	if len(entries) == 1 && (unifiedRel == "/" || filepath.IsLocal(strings.TrimPrefix(unifiedRel, "/"))) {
+		b.pressureDir = sandboxPressureDir(mountinfo, pressureMount, pressureBase)
+	}
 	return b, err
+}
+
+func sandboxPressureDir(mountinfo []byte, mount, base string) string {
+	// This covers the Docker private mount where the original sandbox base
+	// is the namespace root, including after execd moves to its QoS child.
+	if mount == "" || base != mount || !cgroupfs.IsCgroup2NamespaceRoot(mountinfo, mount) {
+		return ""
+	}
+	var stat unix.Statfs_t
+	// cgroup.type exists only in non-root cgroups of the real hierarchy.
+	if unix.Statfs(base, &stat) != nil || stat.Type != unix.CGROUP2_SUPER_MAGIC ||
+		!fileExists(filepath.Join(base, "cgroup.type")) {
+		return ""
+	}
+	return base
 }
 
 func selectUsageBackend(entries []cgroupfs.Entry, mountinfo []byte, cpuDir, v2Mount string) (*cgroupBackend, error) {
@@ -156,6 +183,26 @@ type cgroupBackend struct {
 	baseCPUStatPath string
 	workloadDir     string
 	baseV1          bool
+	pressureDir     string
+}
+
+func (b *cgroupBackend) pressure() Pressure {
+	if b.pressureDir == "" {
+		return Pressure{}
+	}
+	return Pressure{
+		CPUSomeAvg10: readPressureAvg10(b.pressureDir, "cpu.pressure", "some"),
+		MemFullAvg10: readPressureAvg10(b.pressureDir, "memory.pressure", "full"),
+		IOFullAvg10:  readPressureAvg10(b.pressureDir, "io.pressure", "full"),
+	}
+}
+
+func readPressureAvg10(dir, file, stall string) *float64 {
+	data, err := os.ReadFile(filepath.Join(dir, file))
+	if err != nil {
+		return nil
+	}
+	return parsePressureAvg10(data, stall)
 }
 
 func newCgroupV2BackendAtDir(dir string) *cgroupBackend {

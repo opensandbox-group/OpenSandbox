@@ -49,17 +49,21 @@ class MetricsAdapterTest {
                             "cpu_nr_throttled":${expected[0]},
                             "cpu_throttled_usec":${expected[1]},
                             "workload_cpu_nr_throttled":${expected[2]},
-                            "workload_cpu_throttled_usec":${expected[3]}
+                            "workload_cpu_throttled_usec":${expected[3]},
+                            "cpu_some_pressure_avg10":0,
+                            "io_full_pressure_avg10":7.25
                             """.trimIndent()
                         }
                     server.enqueue(
                         MockResponse().setHeader("Content-Type", "application/json").setBody("$payload$suffix}"),
                     )
-
                     val metrics = adapter.getMetrics("sb-1")
 
                     assertEquals("/metrics", server.takeRequest().path)
                     assertEquals(12.5f, metrics.cpuUsedPercentage)
+                    assertEquals(if (suffix.isEmpty()) null else 0.0, metrics.cpuSomePressureAvg10)
+                    assertNull(metrics.memFullPressureAvg10)
+                    assertEquals(if (suffix.isEmpty()) null else 7.25, metrics.ioFullPressureAvg10)
                     assertEquals(
                         expected,
                         listOf(
@@ -91,6 +95,9 @@ class MetricsAdapterTest {
         assertNull(metrics.cpuThrottledUsec)
         assertNull(metrics.workloadCpuNrThrottled)
         assertNull(metrics.workloadCpuThrottledUsec)
+        assertNull(metrics.cpuSomePressureAvg10)
+        assertNull(metrics.memFullPressureAvg10)
+        assertNull(metrics.ioFullPressureAvg10)
     }
 
     @Test
@@ -117,7 +124,10 @@ class MetricsAdapterTest {
                 "mem_used_mib": 300.0,
                 "timestamp": 100,
                 "cpu_nr_throttled": 0,
-                "workload_cpu_throttled_usec": 80
+                "workload_cpu_throttled_usec": 80,
+                "cpu_some_pressure_avg10": 0.0,
+                "mem_full_pressure_avg10": 3.125,
+                "io_full_pressure_avg10": 7.25
             }
             """.trimIndent()
         val measured = Json.decodeFromString(Metrics.serializer(), payload)

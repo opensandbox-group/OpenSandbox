@@ -1265,6 +1265,15 @@ class SandboxMetrics(BaseModel):
     workload_cpu_throttled_usec: int | None = Field(
         default=None, description="Workload throttled time in microseconds since the allocation baseline"
     )
+    cpu_some_pressure_avg10: float | None = Field(
+        default=None, description="Sandbox CPU some pressure avg10 percentage"
+    )
+    mem_full_pressure_avg10: float | None = Field(
+        default=None, description="Sandbox memory full pressure avg10 percentage"
+    )
+    io_full_pressure_avg10: float | None = Field(
+        default=None, description="Sandbox I/O full pressure avg10 percentage"
+    )
 
     model_config = ConfigDict(populate_by_name=True)
 

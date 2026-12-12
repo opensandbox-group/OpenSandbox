@@ -1087,17 +1087,38 @@ class PaginationInfo(
  * @property cpuThrottledUsec Sandbox base throttled time in microseconds since the allocation baseline, if available
  * @property workloadCpuNrThrottled Workload throttled periods since the allocation baseline, if available
  * @property workloadCpuThrottledUsec Workload throttled time in microseconds since the allocation baseline, if available
+ * @property cpuSomePressureAvg10 Sandbox CPU some pressure avg10 percentage, if available
+ * @property memFullPressureAvg10 Sandbox memory full pressure avg10 percentage, if available
+ * @property ioFullPressureAvg10 Sandbox I/O full pressure avg10 percentage, if available
  */
-class SandboxMetrics
+class SandboxMetrics(
+    val cpuCount: Float,
+    val cpuUsedPercentage: Float,
+    val memoryTotalInMiB: Float,
+    val memoryUsedInMiB: Float,
+    val timestamp: Long,
+    val cpuNrThrottled: Long?,
+    val cpuThrottledUsec: Long?,
+    val workloadCpuNrThrottled: Long?,
+    val workloadCpuThrottledUsec: Long?,
+    val cpuSomePressureAvg10: Double?,
+    val memFullPressureAvg10: Double?,
+    val ioFullPressureAvg10: Double?,
+) {
     @JvmOverloads
     constructor(
-        val cpuCount: Float,
-        val cpuUsedPercentage: Float,
-        val memoryTotalInMiB: Float,
-        val memoryUsedInMiB: Float,
-        val timestamp: Long,
-        val cpuNrThrottled: Long? = null,
-        val cpuThrottledUsec: Long? = null,
-        val workloadCpuNrThrottled: Long? = null,
-        val workloadCpuThrottledUsec: Long? = null,
+        cpuCount: Float,
+        cpuUsedPercentage: Float,
+        memoryTotalInMiB: Float,
+        memoryUsedInMiB: Float,
+        timestamp: Long,
+        cpuNrThrottled: Long? = null,
+        cpuThrottledUsec: Long? = null,
+        workloadCpuNrThrottled: Long? = null,
+        workloadCpuThrottledUsec: Long? = null,
+    ) : this(
+        cpuCount, cpuUsedPercentage, memoryTotalInMiB, memoryUsedInMiB, timestamp,
+        cpuNrThrottled, cpuThrottledUsec, workloadCpuNrThrottled, workloadCpuThrottledUsec,
+        null, null, null,
     )
+}

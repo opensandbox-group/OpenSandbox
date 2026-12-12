@@ -669,8 +669,7 @@ func (e *ExecdClient) DeleteDirectory(ctx context.Context, path string) error {
 // GetMetrics retrieves current system resource metrics.
 func (e *ExecdClient) GetMetrics(ctx context.Context) (*Metrics, error) {
 	var result Metrics
-	err := e.client.doRequest(ctx, http.MethodGet, "/metrics", nil, &result)
-	if err != nil {
+	if err := e.getMetrics(ctx, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -679,16 +678,29 @@ func (e *ExecdClient) GetMetrics(ctx context.Context) (*Metrics, error) {
 // GetMetricsWithThrottling retrieves resource usage and optional CPU throttling counters.
 func (e *ExecdClient) GetMetricsWithThrottling(ctx context.Context) (*MetricsWithThrottling, error) {
 	var result MetricsWithThrottling
-	if err := e.client.doRequest(ctx, http.MethodGet, "/metrics", nil, &result); err != nil {
+	if err := e.getMetrics(ctx, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
 }
 
+// GetMetricsWithPressure retrieves resource usage, CPU throttling and pressure.
+func (e *ExecdClient) GetMetricsWithPressure(ctx context.Context) (*MetricsWithPressure, error) {
+	var result MetricsWithPressure
+	if err := e.getMetrics(ctx, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+func (e *ExecdClient) getMetrics(ctx context.Context, result any) error {
+	return e.client.doRequest(ctx, http.MethodGet, "/metrics", nil, result)
+}
+
 // WatchMetrics streams system metrics in real-time via SSE. The handler
 // receives a new event approximately every second until the context is
-// cancelled or an error occurs. Decode event data as MetricsWithThrottling
-// to read the optional CPU throttling counters.
+// cancelled or an error occurs. Decode event data as MetricsWithPressure
+// to read the optional CPU throttling counters and pressure percentages.
 func (e *ExecdClient) WatchMetrics(ctx context.Context, handler EventHandler) error {
 	return e.client.doStreamRequest(ctx, http.MethodGet, "/metrics/watch", nil, handler)
 }
