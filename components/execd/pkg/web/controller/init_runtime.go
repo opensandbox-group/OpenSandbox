@@ -264,23 +264,10 @@ func (m *RuntimeInitManager) ApplyWithFence(req *model.RuntimeInitRequest, expec
 	if err != nil {
 		return nil, model.ErrorCodeInvalidRequest, http.StatusBadRequest, err
 	}
-	var tokenHash [32]byte
-	hasToken := req.AccessTokenHash != ""
-	if hasToken {
-		digest, err := binding.ParseAccessTokenHash(req.AccessTokenHash)
-		if err != nil {
-			return nil, model.ErrorCodeInvalidRequest, http.StatusBadRequest, err
-		}
-		tokenHash = digest
+	tokenHash, hasToken, parsedCACerts, err := parseInitCredentials(req)
+	if err != nil {
+		return nil, model.ErrorCodeInvalidRequest, http.StatusBadRequest, err
 	}
-	var parsedCACerts []cabundle.Certificate
-	if req.CABundle != nil {
-		parsedCACerts, err = cabundle.ParsePEMBundle(*req.CABundle)
-		if err != nil {
-			return nil, model.ErrorCodeInvalidRequest, http.StatusBadRequest, err
-		}
-	}
-	policy := req.EntrypointPolicy
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -288,31 +275,16 @@ func (m *RuntimeInitManager) ApplyWithFence(req *model.RuntimeInitRequest, expec
 	if fenced && prevBinding != expectedBinding {
 		return nil, model.ErrorCodeRuntimeError, http.StatusUnauthorized, errors.New("Unauthorized: runtime binding changed concurrently during /internal/init")
 	}
-	if !hasToken && prevBinding != nil && prevBinding.HasAccessToken {
-		if prevBinding.SandboxID == req.SandboxID {
-			// Preserve the active token on same-sandbox resume/retry when
-			// accessTokenHash is omitted; never carry a token across a sandboxId swap.
-			tokenHash = prevBinding.AccessTokenHash
-			hasToken = true
-		} else if flag.InitAuth && !hasUsableEnvAccessToken(flag.ServerAccessToken) {
-			// Fail closed: with --init-auth enabled and no usable EXECD_ACCESS_TOKEN
-			// fallback, a cross-sandbox rebind that omits accessTokenHash would
-			// otherwise disarm authentication or brick the instance.
-			return nil, model.ErrorCodeInvalidRequest, http.StatusBadRequest, errors.New("accessTokenHash is required when --init-auth is enabled without a valid EXECD_ACCESS_TOKEN")
-		}
+	tokenHash, hasToken, err = inheritInitAccessToken(req, prevBinding, tokenHash, hasToken)
+	if err != nil {
+		return nil, model.ErrorCodeInvalidRequest, http.StatusBadRequest, err
 	}
 	if req.PreserveRuntimeState {
-		caRes, err := m.reconcileCABundleLocked(req.CABundle != nil, parsedCACerts, true)
+		caWarnings, err := m.applyPreservingRuntimeLocked(req, prevBinding, tokenHash, hasToken, parsedCACerts)
+		warnings = append(warnings, caWarnings...)
 		if err != nil {
-			return warnings, model.ErrorCodeRuntimeError, http.StatusInternalServerError, fmt.Errorf("runtime init caBundle: %w", err)
+			return warnings, model.ErrorCodeRuntimeError, http.StatusInternalServerError, err
 		}
-		warnings = append(warnings, caRes.Warnings...)
-		if prevBinding == nil || prevBinding.SandboxID != req.SandboxID {
-			m.ready.Store(false)
-		}
-		m.applyBinding(req, tokenHash, hasToken, caRes)
-		m.markBindingReady()
-		log.Info("runtime init: binding replaced with runtime state preserved sandbox_id=%s generation=%d", req.SandboxID, req.Generation)
 		return warnings, "", http.StatusOK, nil
 	}
 	m.ready.Store(false)
@@ -320,24 +292,7 @@ func (m *RuntimeInitManager) ApplyWithFence(req *model.RuntimeInitRequest, expec
 	// 1. Stop any workloads started before init (legacy fallback path may
 	// have run the template-driven startup already). With keep the
 	// supervised entrypoint is spared and adopted as-is.
-	m.stopPeriodicLocked()
-	if m.cfg.Ctrl != nil {
-		m.cfg.Ctrl.Reset()
-	}
-	if m.cfg.IsolatedResetter != nil {
-		if err := m.cfg.IsolatedResetter.Reset(); err != nil {
-			log.Warn("runtime init: isolated runner cleanup: %v", err)
-			warnings = append(warnings, "isolated session cleanup reported errors")
-		}
-	}
-	// Retire the supervised entrypoint BEFORE killing the remaining
-	// children: retirement must be visible before the entrypoint process
-	// exits, or its waiter treats the exit as the container exiting
-	// (stopChildrenExcept + os.Exit) instead of a generation replacement.
-	if policy == model.EntrypointPolicyRestart {
-		runtime.RetireEntrypoint()
-	}
-	runtime.StopUserProcesses(policy == model.EntrypointPolicyKeep)
+	warnings = append(warnings, m.resetGenerationWorkloadsLocked(req.EntrypointPolicy)...)
 
 	// 2. Reconcile custom CA bundle after prior workloads have stopped, then
 	// apply the RuntimeBinding atomically: auth, env resolution, and telemetry
@@ -375,25 +330,116 @@ func (m *RuntimeInitManager) ApplyWithFence(req *model.RuntimeInitRequest, expec
 	// entrypoint (a running one is adopted as-is). restart — init mode only
 	// — retires the running entrypoint and starts a fresh one with the
 	// RuntimeBinding env.
+	epWarnings, err := m.applyEntrypointPolicyLocked(req.EntrypointPolicy, rollbackBinding)
+	warnings = append(warnings, epWarnings...)
+	if err != nil {
+		return warnings, model.ErrorCodeRuntimeError, http.StatusInternalServerError, err
+	}
+
+	m.markBindingReady()
+	return warnings, "", http.StatusOK, nil
+}
+
+func parseInitCredentials(req *model.RuntimeInitRequest) ([32]byte, bool, []cabundle.Certificate, error) {
+	var tokenHash [32]byte
+	hasToken := req.AccessTokenHash != ""
+	if hasToken {
+		digest, err := binding.ParseAccessTokenHash(req.AccessTokenHash)
+		if err != nil {
+			return tokenHash, false, nil, err
+		}
+		tokenHash = digest
+	}
+	var parsedCACerts []cabundle.Certificate
+	if req.CABundle != nil {
+		certs, err := cabundle.ParsePEMBundle(*req.CABundle)
+		if err != nil {
+			return tokenHash, false, nil, err
+		}
+		parsedCACerts = certs
+	}
+	return tokenHash, hasToken, parsedCACerts, nil
+}
+
+func inheritInitAccessToken(req *model.RuntimeInitRequest, prevBinding *binding.RuntimeBinding, tokenHash [32]byte, hasToken bool) ([32]byte, bool, error) {
+	if hasToken || prevBinding == nil || !prevBinding.HasAccessToken {
+		return tokenHash, hasToken, nil
+	}
+	if prevBinding.SandboxID == req.SandboxID {
+		// Preserve the active token on same-sandbox resume/retry when
+		// accessTokenHash is omitted; never carry a token across a sandboxId swap.
+		return prevBinding.AccessTokenHash, true, nil
+	}
+	if flag.InitAuth && !hasUsableEnvAccessToken(flag.ServerAccessToken) {
+		// Fail closed: with --init-auth enabled and no usable EXECD_ACCESS_TOKEN
+		// fallback, a cross-sandbox rebind that omits accessTokenHash would
+		// otherwise disarm authentication or brick the instance.
+		return tokenHash, false, errors.New("accessTokenHash is required when --init-auth is enabled without a valid EXECD_ACCESS_TOKEN")
+	}
+	return tokenHash, hasToken, nil
+}
+
+func (m *RuntimeInitManager) applyPreservingRuntimeLocked(
+	req *model.RuntimeInitRequest,
+	prevBinding *binding.RuntimeBinding,
+	tokenHash [32]byte,
+	hasToken bool,
+	parsedCACerts []cabundle.Certificate,
+) ([]string, error) {
+	caRes, err := m.reconcileCABundleLocked(req.CABundle != nil, parsedCACerts, true)
+	if err != nil {
+		return nil, fmt.Errorf("runtime init caBundle: %w", err)
+	}
+	if prevBinding == nil || prevBinding.SandboxID != req.SandboxID {
+		m.ready.Store(false)
+	}
+	m.applyBinding(req, tokenHash, hasToken, caRes)
+	m.markBindingReady()
+	log.Info("runtime init: binding replaced with runtime state preserved sandbox_id=%s generation=%d", req.SandboxID, req.Generation)
+	return caRes.Warnings, nil
+}
+
+func (m *RuntimeInitManager) resetGenerationWorkloadsLocked(policy string) []string {
+	var warnings []string
+	m.stopPeriodicLocked()
+	if m.cfg.Ctrl != nil {
+		m.cfg.Ctrl.Reset()
+	}
+	if m.cfg.IsolatedResetter != nil {
+		if err := m.cfg.IsolatedResetter.Reset(); err != nil {
+			log.Warn("runtime init: isolated runner cleanup: %v", err)
+			warnings = append(warnings, "isolated session cleanup reported errors")
+		}
+	}
+	// Retire the supervised entrypoint BEFORE killing the remaining
+	// children: retirement must be visible before the entrypoint process
+	// exits, or its waiter treats the exit as the container exiting
+	// (stopChildrenExcept + os.Exit) instead of a generation replacement.
+	if policy == model.EntrypointPolicyRestart {
+		runtime.RetireEntrypoint()
+	}
+	runtime.StopUserProcesses(policy == model.EntrypointPolicyKeep)
+	return warnings
+}
+
+func (m *RuntimeInitManager) applyEntrypointPolicyLocked(policy string, rollbackBinding *binding.RuntimeBinding) ([]string, error) {
 	switch {
 	case policy == model.EntrypointPolicyRestart && m.cfg.LaunchEntrypoint != nil && len(m.cfg.EntrypointArgs) > 0:
 		if err := m.cfg.LaunchEntrypoint(m.cfg.EntrypointArgs); err != nil {
 			m.stopPeriodicLocked()
 			m.restoreBinding(rollbackBinding)
-			return warnings, model.ErrorCodeRuntimeError, http.StatusInternalServerError, fmt.Errorf("runtime init entrypoint: %w", err)
+			return nil, fmt.Errorf("runtime init entrypoint: %w", err)
 		}
 	case policy == model.EntrypointPolicyRestart:
 		if len(m.cfg.EntrypointArgs) > 0 {
-			warnings = append(warnings, "entrypointPolicy=restart ignored: execd does not own the entrypoint in this mode")
+			return []string{"entrypointPolicy=restart ignored: execd does not own the entrypoint in this mode"}, nil
 		}
 	case runtime.EntrypointRunning():
 		log.Info("runtime init: keeping running entrypoint (entrypointPolicy=keep)")
 	case len(m.cfg.EntrypointArgs) > 0:
-		warnings = append(warnings, "entrypointPolicy=keep: template entrypoint was not started")
+		return []string{"entrypointPolicy=keep: template entrypoint was not started"}, nil
 	}
-
-	m.markBindingReady()
-	return warnings, "", http.StatusOK, nil
+	return nil, nil
 }
 
 func (m *RuntimeInitManager) reconcileCABundleLocked(provided bool, certs []cabundle.Certificate, preserveRuntimeState bool) (cabundle.Result, error) {
