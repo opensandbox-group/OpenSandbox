@@ -100,6 +100,14 @@ func (c *IsolatedSessionController) SearchFiles() {
 		c.RespondError(http.StatusBadRequest, model.ErrorCodeMissingQuery, "missing query parameter 'path'")
 		return
 	}
+	if _, err := mv.Stat(path); err != nil {
+		if os.IsNotExist(err) {
+			c.RespondError(http.StatusNotFound, model.ErrorCodeFileNotFound, err.Error())
+		} else {
+			c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
+		}
+		return
+	}
 
 	pattern := c.ctx.Query("pattern")
 	if pattern == "" {

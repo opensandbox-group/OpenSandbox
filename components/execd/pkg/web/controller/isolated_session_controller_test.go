@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -925,6 +926,48 @@ func TestIsolatedSearchRejectsBadGlob(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "invalid pattern") {
 		t.Fatalf("body = %s, want invalid pattern", rec.Body.String())
 	}
+}
+
+// A missing search root is a 404, as on GET /files/search, not an empty result.
+func TestIsolatedSearchMissingPathReturnsNotFound(t *testing.T) {
+	previousRunner := isolatedRunner
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:     t.TempDir(),
+			UpperMaxBytes: 8 << 30,
+		},
+	)
+	require.NoError(t, err)
+	isolatedRunner = runner
+	t.Cleanup(func() {
+		runner.StopGC()
+		isolatedRunner = previousRunner
+	})
+
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+		WorkspacePath: workspace,
+		WorkspaceMode: "rw",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+
+	query := url.Values{"path": {filepath.Join(workspace, "missing")}}
+	ctx, rec := newTestContext(
+		http.MethodGet,
+		"/v1/isolated/session/"+sessionID+"/files/search?"+query.Encode(),
+		nil,
+	)
+	ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+	NewIsolatedSessionController(ctx).SearchFiles()
+
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeFileNotFound, resp.Code)
 }
 
 // TestIsolatedRun_NonZeroExitIsAnExitError pins the terminal event for a run
