@@ -3,11 +3,11 @@ title: Sandswap Runtime Support
 authors:
   - "@ChaoyiHuang"
 creation-date: 2026-11-28
-last-updated: 2026-12-05
+last-updated: 2026-12-12
 status: draft
 ---
 
-# OSEP-0036: Sandswap Runtime Support
+# OSEP-0037: Sandswap Runtime Support
 
 <!-- toc -->
 - [Summary](#summary)

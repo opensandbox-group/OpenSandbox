@@ -68,10 +68,13 @@ import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.Templat
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.TemplateModelConverter.toPagedTemplateInfos
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.TemplateModelConverter.toTemplateInfo
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.decodeResponseBody
+import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.responseDecodeFailure
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.toSandboxApiException
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.toSandboxException
 import com.alibaba.opensandbox.sandbox.transport.RequestDeadline
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -214,9 +217,14 @@ internal class SandboxesAdapter(
                     resourceRequests = resourceRequests,
                     lifecycle = lifecycle,
                 )
+            val isPoolOnly = spec == null && snapshotId.isNullOrBlank() && !extensions["poolRef"].isNullOrBlank()
             val apiResponse =
-                if (snapshotId != null && entrypoint == null) {
-                    restoreWithOmittedEntrypoint(createRequest)
+                if (isPoolOnly || (snapshotId != null && (entrypoint == null || createRequest.resourceLimits == null))) {
+                    postCreateSandbox(
+                        createRequest = createRequest,
+                        omitNullWorkloadFields = isPoolOnly,
+                        tolerateMissingEntrypoint = isPoolOnly && entrypoint == null,
+                    )
                 } else {
                     api.sandboxesPost(createRequest)
                 }
@@ -229,21 +237,53 @@ internal class SandboxesAdapter(
         }
     }
 
-    private fun restoreWithOmittedEntrypoint(createRequest: CreateSandboxRequest): CreateSandboxResponse {
+    private fun postCreateSandbox(
+        createRequest: CreateSandboxRequest,
+        omitNullWorkloadFields: Boolean,
+        tolerateMissingEntrypoint: Boolean,
+    ): CreateSandboxResponse {
         // The generated client encodes optional defaults as JSON null. Preserve all
         // other fields (including a null timeout for manual cleanup).
         val json = Serializer.kotlinxSerializationJson
-        val fields = json.encodeToJsonElement(CreateSandboxRequest.serializer(), createRequest).jsonObject
-        val body = JsonObject(fields - "entrypoint").toString().toRequestBody("application/json".toMediaType())
+        val encoded = json.encodeToJsonElement(CreateSandboxRequest.serializer(), createRequest).jsonObject.toMutableMap()
+        if (createRequest.entrypoint == null) {
+            encoded.remove("entrypoint")
+        }
+        if (createRequest.resourceLimits == null) {
+            encoded.remove("resourceLimits")
+        }
+        if (omitNullWorkloadFields) {
+            for (key in listOf("image", "snapshotId", "templateId", "resourceLimits")) {
+                if (encoded[key] is JsonNull) {
+                    encoded.remove(key)
+                }
+            }
+        }
+        val body = JsonObject(encoded).toString().toRequestBody("application/json".toMediaType())
         val url = provider.config.getBaseUrl().toHttpUrl().newBuilder().addPathSegment("sandboxes").build()
         val request = Request.Builder().url(url).post(body).header("Accept", "application/json").build()
         provider.authenticatedClient.newCall(request).execute().use { response ->
             val responseBody = response.body?.string().orEmpty()
             if (response.isSuccessful) {
-                return json.decodeResponseBody(CreateSandboxResponse.serializer(), responseBody, "restore sandbox")
+                if (!tolerateMissingEntrypoint) {
+                    val operation = if (omitNullWorkloadFields) "create sandbox" else "restore sandbox"
+                    return json.decodeResponseBody(CreateSandboxResponse.serializer(), responseBody, operation)
+                }
+                return try {
+                    val element = json.parseToJsonElement(responseBody).jsonObject.toMutableMap()
+                    val existingEntrypoint = element["entrypoint"]
+                    if (existingEntrypoint == null || existingEntrypoint is JsonNull) {
+                        element["entrypoint"] = JsonArray(emptyList())
+                    }
+                    json.decodeFromJsonElement(CreateSandboxResponse.serializer(), JsonObject(element))
+                } catch (e: Exception) {
+                    throw responseDecodeFailure("create sandbox", responseBody, e)
+                } catch (e: LinkageError) {
+                    throw responseDecodeFailure("create sandbox", responseBody, e)
+                }
             }
             throw response.toSandboxApiException(responseBody) { statusCode, message ->
-                "Failed to restore sandbox. Status code: $statusCode, Body: $message"
+                "Failed to create sandbox. Status code: $statusCode, Body: $message"
             }
         }
     }

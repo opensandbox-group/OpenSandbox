@@ -56,6 +56,15 @@ type NodeIsolator interface {
 // NodeResolver resolves the Kubernetes node name where a sandbox is scheduled/running.
 type NodeResolver interface {
 	SandboxNode(ctx context.Context, sandboxID string) (string, error)
+	// SandboxNodes returns known placements keyed by sandbox ID, even if some lookups fail.
+	SandboxNodes(ctx context.Context, sandboxIDs []string) (map[string]string, error)
+}
+
+// PublishWaiter waits for a paused sandbox's background checkpoint upload (FSEP-0007
+// runtime.state == "Publishing") to reach Published/Paused so destructive local actions
+// such as cache eviction or source-node isolation do not violate Publishing affinity.
+type PublishWaiter interface {
+	WaitSandboxPublished(ctx context.Context, sandboxID string, pollInterval time.Duration) error
 }
 
 // RolloutTriggerOptions configures cluster rollout disruption operations invoked by rollout-disruption.
@@ -92,6 +101,7 @@ type MetricsSnapshotter interface {
 
 // StepTelemetrySnapshot holds a synchronized point-in-time host memory,
 // Firecracker smaps_rollup PSS/RSS, daemon RSS, and CPU/Load snapshot.
+// Its per-node memory maps contain only nodes with all three valid readings.
 type StepTelemetrySnapshot struct {
 	MemTotalMiB            float64            `json:"mem_total_mib,omitempty"`
 	MemAvailableMiB        float64            `json:"mem_available_mib,omitempty"`
@@ -122,11 +132,11 @@ type StepTelemetrySampler interface {
 	Snapshot(ctx context.Context) (*StepTelemetrySnapshot, error)
 }
 
-// ScopedStepTelemetrySampler is an optional extension of StepTelemetrySampler
-// that scopes host memory/process probing to a specific set of Kubernetes nodes.
+// ScopedStepTelemetrySampler collects telemetry on targetNodes and includes
+// per-node memory readings from any additional memoryNodes.
 type ScopedStepTelemetrySampler interface {
 	StepTelemetrySampler
-	SnapshotNodes(ctx context.Context, targetNodes []string) (*StepTelemetrySnapshot, error)
+	SnapshotNodes(ctx context.Context, targetNodes, memoryNodes []string) (*StepTelemetrySnapshot, error)
 }
 
 // StepTelemetrySamplerFunc adapts a function to StepTelemetrySampler.
@@ -142,6 +152,7 @@ type BenchHooks struct {
 	CacheEvictor           CacheEvictor
 	NodeIsolator           NodeIsolator
 	NodeResolver           NodeResolver
+	PublishWaiter          PublishWaiter
 	RolloutTrigger         RolloutTrigger
 	MetricsSnapshotter     MetricsSnapshotter
 	SoakLoadSampler        SoakLoadSampler
@@ -292,6 +303,7 @@ func (c *BenchClient) Hooks() BenchHooks {
 // CreateOptions configures a single benchmark sandbox creation + readiness probe.
 type CreateOptions struct {
 	TemplateID            string
+	SnapshotID            string
 	Image                 string
 	TimeoutSeconds        int
 	ResourceLimits        opensandbox.ResourceLimits
@@ -381,7 +393,7 @@ func (c *BenchClient) ResolveTemplateID(ctx context.Context, prof *profile.Bench
 		wantImage = prof.Stack.Template.BaseImage
 		wantDiskGiB = prof.Stack.Template.DiskGiB
 		if wantDiskGiB <= 0 {
-			wantDiskGiB = prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB
+			wantDiskGiB = prof.Stack.FastSandbox.Runtime.OverlayBD.PoolSizeGB
 		}
 	}
 	return PickBestSucceededTemplate(resp.Items, wantImage, wantDiskGiB), nil
@@ -503,7 +515,12 @@ func (c *BenchClient) CreateSandbox(ctx context.Context, opts CreateOptions) (*C
 		Metadata:   opts.Metadata,
 		Extensions: opts.Extensions,
 	}
-	if opts.TemplateID != "" {
+	if opts.SnapshotID != "" {
+		req.SnapshotID = opts.SnapshotID
+		if len(opts.ResourceLimits) > 0 {
+			req.ResourceLimits = opts.ResourceLimits
+		}
+	} else if opts.TemplateID != "" {
 		req.TemplateID = opts.TemplateID
 	} else {
 		image := opts.Image
@@ -790,6 +807,18 @@ func (c *BenchClient) runCommand(ctx context.Context, execd *opensandbox.ExecdCl
 	return res, nil
 }
 
+// PauseImmediate issues POST /v1/sandboxes/{id}/pause and returns as soon as the API acknowledges
+// (entering RuntimePublishing on FSEP-0007 or Paused on synchronous backends) without waiting for
+// background OCI upload completion.
+func (c *BenchClient) PauseImmediate(ctx context.Context, sandboxID string) (*PauseResult, error) {
+	tStart := time.Now()
+	if err := c.lifecycle.PauseSandbox(ctx, sandboxID); err != nil {
+		return &PauseResult{APIAckMs: msSince(tStart)}, err
+	}
+	ackMs := msSince(tStart)
+	return &PauseResult{APIAckMs: ackMs, TotalMs: ackMs}, nil
+}
+
 // Pause issues POST /v1/sandboxes/{id}/pause and polls GET /v1/sandboxes/{id} until state == Paused.
 func (c *BenchClient) Pause(ctx context.Context, sandboxID string, pollInterval, timeout time.Duration) (*PauseResult, error) {
 	if pollInterval <= 0 {
@@ -851,6 +880,85 @@ func (c *BenchClient) Resume(ctx context.Context, sandboxID string, pollInterval
 		FirstPingMs: msSince(tStart),
 		Execd:       execd,
 	}, nil
+}
+
+// WaitSnapshotConsumable polls GET /v1/snapshots/{id} until the snapshot is consumable for
+// cloning (State == Ready, including FSEP-0007's locally consumable snapshot_runtime_publishing),
+// or enters a terminal error.
+func (c *BenchClient) WaitSnapshotConsumable(ctx context.Context, snapshotID string, pollInterval time.Duration) (*opensandbox.SnapshotInfo, error) {
+	if pollInterval <= 0 {
+		pollInterval = defaultReadinessPollInterval
+	}
+	for {
+		info, err := c.lifecycle.GetSnapshot(ctx, snapshotID)
+		if err != nil {
+			return nil, err
+		}
+		switch info.Status.State {
+		case opensandbox.SnapshotStateReady:
+			return info, nil
+		case opensandbox.SnapshotStateFailed:
+			return info, fmt.Errorf("snapshot %s entered terminal state %s (%s)", snapshotID, info.Status.State, info.Status.Reason)
+		}
+		if err := sleepWithContext(ctx, pollInterval); err != nil {
+			return nil, fmt.Errorf("wait snapshot %s consumable: %w", snapshotID, err)
+		}
+	}
+}
+
+// WaitSnapshotPublished polls GET /v1/snapshots/{id} until the snapshot is fully published
+// to remote storage, or enters a terminal error.
+// Note: FSEP-0007 servers (e.g. OpenSandbox PR #3439) expose locally
+// consumable snapshots as State == Ready with Reason == "snapshot_runtime_publishing" while
+// background OCI upload is still running; pre-FSEP-0007 servers only report State == Ready once
+// upload finishes, so the reason check is a safe no-op there.
+func (c *BenchClient) WaitSnapshotPublished(ctx context.Context, snapshotID string, pollInterval time.Duration) (*opensandbox.SnapshotInfo, error) {
+	if pollInterval <= 0 {
+		pollInterval = defaultReadinessPollInterval
+	}
+	for {
+		info, err := c.lifecycle.GetSnapshot(ctx, snapshotID)
+		if err != nil {
+			return nil, err
+		}
+		switch info.Status.State {
+		case opensandbox.SnapshotStateReady:
+			if info.Status.Reason != "snapshot_runtime_publishing" {
+				return info, nil
+			}
+		case opensandbox.SnapshotStateFailed:
+			return info, fmt.Errorf("snapshot %s entered terminal state %s (%s)", snapshotID, info.Status.State, info.Status.Reason)
+		}
+		if err := sleepWithContext(ctx, pollInterval); err != nil {
+			return nil, fmt.Errorf("wait snapshot %s published: %w", snapshotID, err)
+		}
+	}
+}
+
+// BestEffortDeleteSnapshot deletes a snapshot with an independent bounded timeout,
+// retrying briefly on 409 (e.g. still Creating on early-exit paths) and logging failures.
+func (c *BenchClient) BestEffortDeleteSnapshot(snapshotID string) {
+	if snapshotID == "" {
+		return
+	}
+	dCtx, cancel := context.WithTimeout(context.Background(), defaultCleanupTimeout)
+	defer cancel()
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		lastErr = c.lifecycle.DeleteSnapshot(dCtx, snapshotID)
+		if lastErr == nil {
+			return
+		}
+		if !strings.Contains(lastErr.Error(), "409") && !strings.Contains(lastErr.Error(), "INVALID_STATE") {
+			break
+		}
+		if err := sleepWithContext(dCtx, 500*time.Millisecond); err != nil {
+			break
+		}
+	}
+	if lastErr != nil && c.logger != nil {
+		c.logger.Warn("best-effort snapshot delete failed", "snapshot_id", snapshotID, "error", lastErr)
+	}
 }
 
 // Delete terminates a sandbox.

@@ -21,7 +21,7 @@ name = "opensandbox-cli"
 dynamic = ["version"]
 description = "OpenSandbox CLI - Command-line interface for managing sandboxes"
 authors = [
-    { name = "OpenSandbox Team", email = "ninan.nn@alibaba-inc.com" }
+    { name = "OpenSandbox Team" }
 ]
 license = { file = "LICENSE" }
 readme = "README.md"
@@ -44,7 +44,7 @@ classifiers = [
 dependencies = [
     # `command run --argv` passes a list to commands.run; the SDK accepts a
     # list there from 0.1.17. Release the CLI only after that SDK is published.
-    "opensandbox>=1.3.0,<2.0.0",
+    "opensandbox>=1.3.1,<2.0.0",
     "click>=8.1.0,<9.0",
     "rich>=13.0.0,<14.0",
     "pyyaml>=6.0,<7.0",

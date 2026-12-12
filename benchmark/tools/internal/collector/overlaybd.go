@@ -43,6 +43,23 @@ type UblkdPoolStatus struct {
 	TotalCreated int64 `json:"total_created,omitempty"`
 }
 
+// UblkdDevice models a single entry in overlaybd-ublkd GET /v1/list.
+type UblkdDevice struct {
+	DevID    int    `json:"dev_id"`
+	Dev      string `json:"dev"`
+	Config   string `json:"config"`
+	Writable bool   `json:"writable"`
+	State    string `json:"state"`
+	Mode     string `json:"mode"`
+	RefCount int    `json:"refcount"`
+}
+
+// UblkdDeviceList models the JSON response from overlaybd-ublkd GET /v1/list.
+type UblkdDeviceList struct {
+	OK      bool          `json:"ok"`
+	Devices []UblkdDevice `json:"devices"`
+}
+
 // NodeStorageProbe holds StateRoot and OverlayBD cache sizing from a single runtime node.
 type NodeStorageProbe struct {
 	NodeName                 string  `json:"node_name"`
@@ -143,6 +160,48 @@ func ParseUblkdPoolStatus(raw string) (*UblkdPoolStatus, error) {
 		return nil, fmt.Errorf("parse /v1/pool json: %w", err)
 	}
 	return &st, nil
+}
+
+// QueryDevices queries overlaybd-ublkd GET /v1/list over its Unix domain socket inside the runtime pod.
+func (p *OverlayBDProbe) QueryDevices(ctx context.Context, pod *corev1.Pod) (*UblkdDeviceList, error) {
+	container := pickRuntimeContainer(pod, DefaultUblkdContainer, DefaultFirecrackerAgentContainer, DefaultJanitorContainer)
+	cmd := []string{
+		"curl", "-fsS", "--max-time", "3",
+		"--unix-socket", p.cfg.UblkdSocketPath,
+		"http://localhost/v1/list",
+	}
+	stdout, stderr, err := execCommand(ctx, p.clients.Execer, pod.Namespace, pod.Name, container, cmd, p.cfg.ExecTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("exec ublkd /v1/list on %s/%s: %w (stderr: %s)", pod.Namespace, pod.Name, err, strings.TrimSpace(stderr))
+	}
+	return ParseUblkdDeviceList(stdout)
+}
+
+// ParseUblkdDeviceList decodes JSON returned by overlaybd-ublkd /v1/list.
+func ParseUblkdDeviceList(raw string) (*UblkdDeviceList, error) {
+	var list UblkdDeviceList
+	if err := json.Unmarshal([]byte(strings.TrimSpace(raw)), &list); err != nil {
+		return nil, fmt.Errorf("parse /v1/list json: %w", err)
+	}
+	return &list, nil
+}
+
+// CountManagedSnapfilesCacheDevices counts idle read-only shared .snapfiles cache devices
+// currently tracked by overlaybd-ublkd (retained for fsb-vm sharedSnapfilesIdleTTL).
+// Untracked kernel zombie ublk devices are not present in /v1/list and remain counted as orphans.
+func CountManagedSnapfilesCacheDevices(list *UblkdDeviceList) int {
+	if list == nil {
+		return 0
+	}
+	count := 0
+	for _, d := range list.Devices {
+		if !d.Writable && d.RefCount == 0 &&
+			strings.Contains(d.Config, "/.snapfiles/") &&
+			strings.HasSuffix(d.Config, "/snapfiles.config.v1.json") {
+			count++
+		}
+	}
+	return count
 }
 
 // ProbeNodeStorage inspects StateRoot disk usage/free headroom and both OverlayBD caches

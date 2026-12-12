@@ -99,6 +99,29 @@ func TestMultiMergedView_LongestPrefixRouting(t *testing.T) {
 		assert.Contains(t, names, "sub")
 	})
 
+	t.Run("search_results_stat_back_onto_their_overlay", func(t *testing.T) {
+		// b.txt lives only in the nested overlay; both.txt is in both, with
+		// different sizes.
+		require.NoError(t, os.WriteFile(filepath.Join(base, "upper-ws", "both.txt"), []byte("W"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(base, "upper-sub", "both.txt"), []byte("SUB-SIDE"), 0o644))
+		t.Cleanup(func() {
+			_ = os.Remove(filepath.Join(base, "upper-ws", "both.txt"))
+			_ = os.Remove(filepath.Join(base, "upper-sub", "both.txt"))
+		})
+
+		results, err := router.Search(subLower, "*.txt")
+		require.NoError(t, err)
+		assert.Equal(t, []string{filepath.Join(subLower, "b.txt"), filepath.Join(subLower, "both.txt")}, results)
+		info, err := router.Stat(filepath.Join(subLower, "both.txt"))
+		require.NoError(t, err)
+		assert.Equal(t, int64(len("SUB-SIDE")), info.Size())
+
+		// The relative base keeps returning workspace-relative paths.
+		results, err = router.Search(wsLower, "a.txt")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"a.txt"}, results)
+	})
+
 	t.Run("relative_path_resolves_against_shallowest_overlay", func(t *testing.T) {
 		data, err := router.ReadFile("a.txt")
 		require.NoError(t, err)

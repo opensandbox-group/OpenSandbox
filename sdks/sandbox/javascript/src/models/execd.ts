@@ -99,6 +99,10 @@ export type CommandExecution = Execution;
 export interface Metrics extends Record<string, unknown> {
   cpu_count?: number;
   cpu_used_pct?: number;
+  cpu_nr_throttled?: number;
+  cpu_throttled_usec?: number;
+  workload_cpu_nr_throttled?: number;
+  workload_cpu_throttled_usec?: number;
   mem_total_mib?: number;
   mem_used_mib?: number;
   timestamp?: number;
@@ -110,6 +114,14 @@ export interface Metrics extends Record<string, unknown> {
 export interface SandboxMetrics {
   cpuCount: number;
   cpuUsedPercentage: number;
+  /** Sandbox base throttled periods since the allocation baseline. */
+  cpuNrThrottled?: number;
+  /** Sandbox base throttled time in microseconds since the allocation baseline. */
+  cpuThrottledUsec?: number;
+  /** Workload throttled periods since the allocation baseline. */
+  workloadCpuNrThrottled?: number;
+  /** Workload throttled time in microseconds since the allocation baseline. */
+  workloadCpuThrottledUsec?: number;
   memoryTotalMiB: number;
   memoryUsedMiB: number;
   timestamp: number;

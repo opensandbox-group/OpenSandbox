@@ -7,6 +7,10 @@ description: Pause sandbox state to an OCI image and resume from snapshot on Kub
 
 This guide explains how to use the pause and resume features for Kubernetes-backed sandboxes in OpenSandbox. Pause commits the sandbox's root filesystem as an OCI image and releases cluster resources. Resume restores the sandbox from that image.
 
+::: tip Fast Sandbox Snapshots
+If you are running on the Fast Sandbox backend and want near-zero-downtime, CPU-portable disk snapshots (with an explicit filesystem-only consistency SLA), see the [Rootfs-Only Snapshots guide](/guides/rootfs-only-snapshots) and [Fast Sandbox Pause, Resume, and Snapshots architecture](/architecture/fast-sandbox/checkpoints).
+:::
+
 ## Table of Contents
 
 - [Overview](#overview)
@@ -518,7 +522,7 @@ The controller validates secret existence **before** creating the commit Job (fa
 **Check the commit Job and its Pod:**
 
 ```bash
-kubectl get job -n <namespace> -l sandbox.opensandbox.io/snapshot=<snapshotName>
+kubectl get job -n <namespace> -l sandbox.opensandbox.io/sandbox-snapshot-name=<snapshotName>
 kubectl describe pod <commit-pod-name> -n <namespace>
 ```
 

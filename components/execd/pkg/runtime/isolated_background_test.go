@@ -184,6 +184,37 @@ func TestRunInIsolatedSessionBackground_DoesNotPolluteForegroundOutput(t *testin
 	}
 }
 
+// Starting a background run must not change the variables of the session
+// shell that later foreground runs share.
+func TestRunInIsolatedSessionBackground_KeepsSessionVariables(t *testing.T) {
+	runner := newTestRunner(t)
+	id := newBackgroundTestSession(t, runner, "rw")
+	defer runner.DeleteIsolatedSession(id)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := runner.RunInIsolatedSession(ctx, id, "D=mine", nil, nil); err != nil {
+		t.Fatalf("RunInIsolatedSession: %v", err)
+	}
+
+	runID, _, err := runner.RunInIsolatedSessionBackground(id, "true", nil)
+	if err != nil {
+		t.Fatalf("RunInIsolatedSessionBackground: %v", err)
+	}
+	waitForBackgroundRun(t, runner, id, runID)
+
+	var lines []string
+	err = runner.RunInIsolatedSession(ctx, id, `echo "D=$D"`, nil, func(line string) {
+		lines = append(lines, line)
+	})
+	if err != nil {
+		t.Fatalf("RunInIsolatedSession: %v", err)
+	}
+	if len(lines) != 1 || lines[0] != "D=mine" {
+		t.Errorf("session variable after a background run = %v, want [D=mine]", lines)
+	}
+}
+
 func TestRunInIsolatedSessionBackground_NotFound(t *testing.T) {
 	runner := newTestRunner(t)
 	_, _, err := runner.RunInIsolatedSessionBackground("nonexistent", "echo hi", nil)

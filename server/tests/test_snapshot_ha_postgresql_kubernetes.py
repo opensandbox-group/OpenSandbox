@@ -171,9 +171,12 @@ class _SharedK8sClient:
         self._delete_barrier = Barrier(2) if force_create_conflict else None
         self.objects: dict[str, dict] = {}
         self.workloads = {SANDBOX_ID: {}}
-        # fsb snapshot creation classifies the artifact encoding by reading
-        # the source Sandbox CR; native image keeps template_name semantics.
-        self.sandboxes = {FSB_SANDBOX_ID: {"spec": {"image": "alpine:3.19"}}}
+        self.sandboxes = {
+            FSB_SANDBOX_ID: {
+                "metadata": {"uid": f"uid-{FSB_SANDBOX_ID}"},
+                "spec": {"image": "alpine:3.19"},
+            }
+        }
         self.pods = {
             f"{SANDBOX_ID}-0": {
                 "spec": {},
@@ -263,8 +266,16 @@ class _CountingRepository:
     def update(self, record: SnapshotRecord) -> SnapshotRecord:
         return self._repository.update(record)
 
-    def update_if_state(self, record: SnapshotRecord, expected_state: SnapshotState) -> bool:
-        updated = self._repository.update_if_state(record, expected_state)
+    def update_if_state(
+        self,
+        record: SnapshotRecord,
+        expected_state: SnapshotState,
+        *,
+        expected_reason: str | None = None,
+    ) -> bool:
+        updated = self._repository.update_if_state(
+            record, expected_state, expected_reason=expected_reason
+        )
         if updated:
             self._winners.append(record.status.state.value)
         return updated
@@ -485,6 +496,7 @@ def test_fsb_snapshot_row_is_recovered_by_peer_replica(postgresql_dsn: str) -> N
         created_row = repositories[0].get(created.id)
         assert created_row is not None
         assert created_row.status.state == SnapshotState.CREATING
+        del k8s_client.sandboxes[FSB_SANDBOX_ID]
 
         # Seed before the peer starts; its constructor-spawned loop must not
         # observe a gap.
@@ -511,10 +523,7 @@ def test_fsb_snapshot_row_is_recovered_by_peer_replica(postgresql_dsn: str) -> N
         assert stored.status.state == SnapshotState.CREATING
         assert peer_executor.submitted == []
         assert len(fastpath.create_requests) == requests_before + 1
-        assert (
-            fastpath.create_requests[-1].request_id
-            == fastpath.create_requests[0].request_id
-        )
+        assert fastpath.create_requests[-1] == fastpath.create_requests[0]
 
         fastpath.get_by_name[("default", snapshot_name)] = _FsbSnapshotResponse(
             _FsbSnapshotInfo(
