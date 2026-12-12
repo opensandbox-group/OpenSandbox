@@ -519,7 +519,7 @@ internal object SandboxModelConverter {
     }
 
     fun Metrics.toSandboxMetrics(): SandboxMetrics {
-        return SandboxMetrics(
+        return SandboxMetrics.fromWire(
             cpuCount = this.cpuCount,
             cpuUsedPercentage = cpuUsedPct,
             memoryTotalInMiB = memTotalMib,

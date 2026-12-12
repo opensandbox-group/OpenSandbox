@@ -101,6 +101,41 @@ class MetricsAdapterTest {
     }
 
     @Test
+    fun `SandboxMetrics callable reference keeps its original arity`() {
+        val factory = ::SandboxMetrics
+        val metrics = factory(2f, 12.5f, 1024f, 300f, 100L, 4L, 2096L, 8L, 16000L)
+
+        assertEquals(100L, metrics.timestamp)
+        assertEquals(4L, metrics.cpuNrThrottled)
+        assertEquals(16000L, metrics.workloadCpuThrottledUsec)
+        assertNull(metrics.cpuSomePressureAvg10)
+        assertNull(metrics.memFullPressureAvg10)
+        assertNull(metrics.ioFullPressureAvg10)
+    }
+
+    @Test
+    fun `SandboxMetrics retains the JVM constructor with throttling counters`() {
+        val constructor =
+            SandboxMetrics::class.java.getConstructor(
+                java.lang.Float.TYPE,
+                java.lang.Float.TYPE,
+                java.lang.Float.TYPE,
+                java.lang.Float.TYPE,
+                java.lang.Long.TYPE,
+                Long::class.javaObjectType,
+                Long::class.javaObjectType,
+                Long::class.javaObjectType,
+                Long::class.javaObjectType,
+            )
+        val metrics = constructor.newInstance(2f, 12.5f, 1024f, 300f, 100L, 4L, null, 8L, 16000L)
+
+        assertEquals(4L, metrics.cpuNrThrottled)
+        assertNull(metrics.cpuThrottledUsec)
+        assertEquals(8L, metrics.workloadCpuNrThrottled)
+        assertEquals(16000L, metrics.workloadCpuThrottledUsec)
+    }
+
+    @Test
     fun `generated Metrics preserves legacy JVM constructor and copy signatures`() {
         val type = Metrics::class.java
         val parameters =

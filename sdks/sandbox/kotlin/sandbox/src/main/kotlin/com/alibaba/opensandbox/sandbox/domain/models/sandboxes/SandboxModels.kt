@@ -1091,7 +1091,7 @@ class PaginationInfo(
  * @property memFullPressureAvg10 Sandbox memory full pressure avg10 percentage, if available
  * @property ioFullPressureAvg10 Sandbox I/O full pressure avg10 percentage, if available
  */
-class SandboxMetrics(
+class SandboxMetrics private constructor(
     val cpuCount: Float,
     val cpuUsedPercentage: Float,
     val memoryTotalInMiB: Float,
@@ -1117,8 +1117,48 @@ class SandboxMetrics(
         workloadCpuNrThrottled: Long? = null,
         workloadCpuThrottledUsec: Long? = null,
     ) : this(
-        cpuCount, cpuUsedPercentage, memoryTotalInMiB, memoryUsedInMiB, timestamp,
-        cpuNrThrottled, cpuThrottledUsec, workloadCpuNrThrottled, workloadCpuThrottledUsec,
-        null, null, null,
+        cpuCount,
+        cpuUsedPercentage,
+        memoryTotalInMiB,
+        memoryUsedInMiB,
+        timestamp,
+        cpuNrThrottled,
+        cpuThrottledUsec,
+        workloadCpuNrThrottled,
+        workloadCpuThrottledUsec,
+        null,
+        null,
+        null,
     )
+
+    companion object {
+        internal fun fromWire(
+            cpuCount: Float,
+            cpuUsedPercentage: Float,
+            memoryTotalInMiB: Float,
+            memoryUsedInMiB: Float,
+            timestamp: Long,
+            cpuNrThrottled: Long?,
+            cpuThrottledUsec: Long?,
+            workloadCpuNrThrottled: Long?,
+            workloadCpuThrottledUsec: Long?,
+            cpuSomePressureAvg10: Double?,
+            memFullPressureAvg10: Double?,
+            ioFullPressureAvg10: Double?,
+        ): SandboxMetrics =
+            SandboxMetrics(
+                cpuCount,
+                cpuUsedPercentage,
+                memoryTotalInMiB,
+                memoryUsedInMiB,
+                timestamp,
+                cpuNrThrottled,
+                cpuThrottledUsec,
+                workloadCpuNrThrottled,
+                workloadCpuThrottledUsec,
+                cpuSomePressureAvg10,
+                memFullPressureAvg10,
+                ioFullPressureAvg10,
+            )
+    }
 }
