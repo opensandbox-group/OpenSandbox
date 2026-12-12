@@ -233,12 +233,12 @@ func (m *RuntimeInitManager) Apply(req *model.RuntimeInitRequest) ([]string, mod
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	caRes, err := m.reconcileCABundleLocked(req.CABundle != nil, parsedCACerts, req.PreserveRuntimeState)
-	if err != nil {
-		return warnings, model.ErrorCodeRuntimeError, http.StatusInternalServerError, fmt.Errorf("runtime init caBundle: %w", err)
-	}
-	warnings = append(warnings, caRes.Warnings...)
 	if req.PreserveRuntimeState {
+		caRes, err := m.reconcileCABundleLocked(req.CABundle != nil, parsedCACerts, true)
+		if err != nil {
+			return warnings, model.ErrorCodeRuntimeError, http.StatusInternalServerError, fmt.Errorf("runtime init caBundle: %w", err)
+		}
+		warnings = append(warnings, caRes.Warnings...)
 		m.applyBinding(req, tokenHash, hasToken, caRes)
 		m.MarkReady()
 		log.Info("runtime init: binding replaced with runtime state preserved sandbox_id=%s generation=%d", req.SandboxID, req.Generation)
@@ -268,8 +268,14 @@ func (m *RuntimeInitManager) Apply(req *model.RuntimeInitRequest) ([]string, mod
 	}
 	runtime.StopUserProcesses(policy == model.EntrypointPolicyKeep)
 
-	// 2. Apply the RuntimeBinding atomically: auth, env resolution, and
-	// telemetry attribution switch to the new sandbox in one swap.
+	// 2. Reconcile custom CA bundle after prior workloads have stopped, then
+	// apply the RuntimeBinding atomically: auth, env resolution, and telemetry
+	// attribution switch to the new sandbox in one swap.
+	caRes, err := m.reconcileCABundleLocked(req.CABundle != nil, parsedCACerts, false)
+	if err != nil {
+		return warnings, model.ErrorCodeRuntimeError, http.StatusInternalServerError, fmt.Errorf("runtime init caBundle: %w", err)
+	}
+	warnings = append(warnings, caRes.Warnings...)
 	m.applyBinding(req, tokenHash, hasToken, caRes)
 	log.Info("runtime init: binding applied sandbox_id=%s generation=%d", req.SandboxID, req.Generation)
 

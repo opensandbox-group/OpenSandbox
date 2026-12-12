@@ -561,22 +561,38 @@ func TestApplyCABundleReconcileErrorReturns500(t *testing.T) {
 	blocker := filepath.Join(t.TempDir(), "not-a-dir")
 	require.NoError(t, os.WriteFile(blocker, []byte("x"), 0o644))
 
+	resetter := &recordingResetter{}
 	manager := newTestInitManager(t, RuntimeInitConfig{
+		IsolatedResetter: resetter,
 		CABundleManager: cabundle.NewManager(cabundle.Config{
 			StateDir:       blocker,
 			TrustAnchorDir: t.TempDir(),
 		}),
 	})
 
+	// Seed an active ready generation first (no caBundle).
+	_, _, status, err := manager.Apply(&model.RuntimeInitRequest{
+		SandboxID:  "sb-gen-1",
+		Generation: 1,
+	})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.True(t, manager.Ready())
+	require.Equal(t, int32(1), resetter.resets.Load())
+
+	// Full-reset re-init that fails CA reconciliation must gate readiness and
+	// tear down prior workloads before attempting on-disk CA mutation.
 	ca1 := generateTestCAPEM(t, "pool-mitm-v1", 2)
 	_, code, status, err := manager.Apply(&model.RuntimeInitRequest{
 		SandboxID:  "sb-ca-err",
-		Generation: 1,
+		Generation: 2,
 		CABundle:   &ca1,
 	})
 	require.Error(t, err)
 	require.Equal(t, http.StatusInternalServerError, status)
 	require.Equal(t, model.ErrorCodeRuntimeError, code)
+	require.False(t, manager.Ready(), "failed full-reset CA reconcile must leave runtime gated")
+	require.Equal(t, int32(2), resetter.resets.Load(), "prior generation workloads must be stopped before CA mutation")
 }
 
 type staticError struct{}

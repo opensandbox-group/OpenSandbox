@@ -309,6 +309,74 @@ func TestManagerReconcilePreinstalledFastPathVerifiesBundleContents(t *testing.T
 		require.Equal(t, bootstrapCA, res.ExtraPath)
 		require.Equal(t, []string{certs[0].Fingerprint}, res.Fingerprints)
 		require.NoDirExists(t, stateDir)
+
+		// Restarting execd and omitting caBundle preserves the verified preinstalled
+		// CA metadata without requiring a prior state.json write.
+		restartedCfg := Config{
+			StateDir:               stateDir,
+			SystemBundlePaths:      []string{sysBundle},
+			TrustAnchorDir:         trustDir,
+			PreinstalledCertPaths:  []string{bootstrapCA},
+			PreinstalledBundlePath: bootstrapMerged,
+		}
+		loaded, err := NewManager(restartedCfg).LoadActive()
+		require.NoError(t, err)
+		require.Equal(t, res, loaded)
+		require.NoDirExists(t, stateDir)
+
+		// Once explicitly cleared, state.json records empty fingerprints so
+		// LoadActive after a restart stays cleared instead of resurrecting preinstalled CAs.
+		cleared, err := NewManager(restartedCfg).Reconcile(nil)
+		require.NoError(t, err)
+		require.Empty(t, cleared.Fingerprints)
+		loadedAfterClear, err := NewManager(restartedCfg).LoadActive()
+		require.NoError(t, err)
+		require.Empty(t, loadedAfterClear.Fingerprints)
+	})
+
+	t.Run("does not take preinstalled fast path when managed state already exists", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		missingTrustDir := filepath.Join(root, "no-trust-anchor-dir")
+		sysBundle := filepath.Join(root, "ca-bundle.crt")
+		bootstrapCA := filepath.Join(root, "mitmproxy-ca-cert.pem")
+		bootstrapMerged := filepath.Join(root, "merged-ca-certificates.pem")
+
+		rotatedCA := generateTestCA(t, "rotated-mitm-ca", 3)
+		rotatedCerts, err := ParsePEMBundle(rotatedCA)
+		require.NoError(t, err)
+
+		require.NoError(t, os.WriteFile(sysBundle, []byte(baseCA+mitmCA), 0o644))
+		require.NoError(t, os.WriteFile(bootstrapCA, []byte(mitmCA), 0o644))
+		require.NoError(t, os.WriteFile(bootstrapMerged, []byte(baseCA+mitmCA), 0o644))
+
+		cfg := Config{
+			StateDir:               stateDir,
+			SystemBundlePaths:      []string{sysBundle},
+			TrustAnchorDir:         missingTrustDir,
+			PreinstalledCertPaths:  []string{bootstrapCA},
+			PreinstalledBundlePath: bootstrapMerged,
+		}
+		mgr := NewManager(cfg)
+
+		// Rotate to rotatedCA (OwnedCertFiles stays empty because TrustAnchorDir is missing).
+		_, err = mgr.Reconcile(rotatedCerts)
+		require.NoError(t, err)
+
+		// Rotating back to mitmCA must run slow path to purge retired rotatedCA from
+		// sysBundle and state.json rather than short-circuiting on Fast Path 3.
+		resBack, err := mgr.Reconcile(certs)
+		require.NoError(t, err)
+		require.Equal(t, filepath.Join(stateDir, bundleFileName), resBack.BundlePath)
+
+		sysBytes, err := os.ReadFile(sysBundle)
+		require.NoError(t, err)
+		require.Contains(t, string(sysBytes), mitmCA)
+		require.NotContains(t, string(sysBytes), rotatedCA)
+
+		loaded, err := NewManager(cfg).LoadActive()
+		require.NoError(t, err)
+		require.Equal(t, []string{certs[0].Fingerprint}, loaded.Fingerprints)
 	})
 
 	t.Run("falls back to slow path when preinstalled bundle lacks requested CA (R1/R1b)", func(t *testing.T) {
@@ -473,6 +541,46 @@ func TestManagerRejectsTamperedSystemBundlePathInState(t *testing.T) {
 	victimData, readErr := os.ReadFile(victim)
 	require.NoError(t, readErr)
 	require.Equal(t, "keep-me\n", string(victimData), "tampered systemBundlePath must never overwrite arbitrary files (R9)")
+}
+
+func TestManagerRejectsTamperedOwnedCertFilesInState(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	trustDir := filepath.Join(root, "trust")
+	sysBundle := filepath.Join(root, "ca-certificates.crt")
+	require.NoError(t, os.MkdirAll(stateDir, 0o755))
+	require.NoError(t, os.MkdirAll(trustDir, 0o755))
+	require.NoError(t, os.WriteFile(sysBundle, []byte(generateTestCA(t, "base", 1)), 0o644))
+
+	unmanagedCorp := filepath.Join(trustDir, "corporate-root.crt")
+	unmanagedPrebaked := filepath.Join(trustDir, "opensandbox-mitmproxy-ca.crt")
+	outsideVictim := filepath.Join(root, "opensandbox-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.crt")
+	for _, p := range []string{unmanagedCorp, unmanagedPrebaked, outsideVictim} {
+		require.NoError(t, os.WriteFile(p, []byte("keep\n"), 0o644))
+	}
+
+	tampered, err := json.Marshal(persistedState{
+		Version: stateSchemaVersion,
+		OwnedCertFiles: []string{
+			"opensandbox-/corporate-root.crt",
+			"opensandbox-mitmproxy-ca.crt",
+			"../" + filepath.Base(outsideVictim),
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(stateDir, stateFileName), tampered, 0o644))
+
+	mgr := NewManager(Config{
+		StateDir:          stateDir,
+		SystemBundlePaths: []string{sysBundle},
+		TrustAnchorDir:    trustDir,
+	})
+	_, err = mgr.Reconcile(nil)
+	require.NoError(t, err)
+
+	for _, p := range []string{unmanagedCorp, unmanagedPrebaked, outsideVictim} {
+		require.FileExists(t, p, "tampered ownedCertFiles entry must not delete %s", p)
+	}
 }
 
 func TestManagerLoadActiveRestoresAfterRestart(t *testing.T) {

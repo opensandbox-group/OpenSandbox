@@ -141,6 +141,9 @@ func TestCapabilities_ReportsModeSpecificProbeResults(t *testing.T) {
 	if response.SetprivAvailable || response.UsernsAvailable {
 		t.Errorf("uid modes should be unavailable: %+v", response)
 	}
+	if response.RuntimeInit == nil || response.RuntimeInit.Version != 1 || !response.RuntimeInit.CABundle {
+		t.Errorf("runtimeInit capability = %+v, want version=1 caBundle=true", response.RuntimeInit)
+	}
 
 	var raw map[string]any
 	if err := json.Unmarshal(recorder.Body.Bytes(), &raw); err != nil {

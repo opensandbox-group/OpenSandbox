@@ -280,7 +280,14 @@ func (m *Manager) LoadActive() (Result, error) {
 			Warnings: []string{fmt.Sprintf("caBundle: ignored unreadable state file (%v)", err)},
 		}, nil
 	}
-	if !exists || len(st.Fingerprints) == 0 {
+	if !exists {
+		if res, ok := m.loadPreinstalledActive(); ok {
+			m.setLastResult(res)
+			return cloneResult(res), nil
+		}
+		return Result{}, nil
+	}
+	if len(st.Fingerprints) == 0 {
 		return Result{}, nil
 	}
 
@@ -394,11 +401,12 @@ func (m *Manager) tryDiskOrPreinstalledFastPath(prevState persistedState, stateE
 		}
 	}
 
-	// Fast path 3: bootstrap.sh or template baking already installed the exact
-	// same certificate(s) AND the target bundle actually contains them.
-	if len(fingerprints) > 0 && len(prevState.OwnedCertFiles) == 0 {
+	// Fast path 3: no prior managed state exists on disk, and bootstrap.sh or
+	// template baking already installed the exact same certificate(s) into a
+	// verified active bundle.
+	if !stateExists && len(fingerprints) > 0 {
 		if matchedCertPath := m.matchPreinstalledCerts(fingerprints); matchedCertPath != "" {
-			if existingBundle := m.detectVerifiedPreinstalledBundle(prevState.SystemBundlePath, fingerprints); existingBundle != "" {
+			if existingBundle := m.detectVerifiedPreinstalledBundle("", fingerprints); existingBundle != "" {
 				res := Result{
 					BundlePath:   existingBundle,
 					ExtraPath:    matchedCertPath,
@@ -690,18 +698,62 @@ func (m *Manager) reconcileTrustAnchorDir(certs []Certificate, prevOwned []strin
 		if _, keep := desiredSet[oldName]; keep {
 			continue
 		}
-		if !strings.HasPrefix(oldName, managedCertPrefix) || !strings.HasSuffix(oldName, managedCertSuffix) {
+		if !isManagedCertFileName(oldName) {
 			continue
 		}
-		base := filepath.Base(oldName)
-		if rmErr := removeIfExists(filepath.Join(m.cfg.TrustAnchorDir, base)); rmErr != nil {
-			log.Warn("cabundle: remove retired trust anchor %s failed: %v", base, rmErr)
-			warnings = append(warnings, fmt.Sprintf("caBundle: failed to remove retired trust anchor %s", base))
-			owned = append(owned, base)
+		if rmErr := removeIfExists(filepath.Join(m.cfg.TrustAnchorDir, oldName)); rmErr != nil {
+			log.Warn("cabundle: remove retired trust anchor %s failed: %v", oldName, rmErr)
+			warnings = append(warnings, fmt.Sprintf("caBundle: failed to remove retired trust anchor %s", oldName))
+			owned = append(owned, oldName)
 			synced = false
 		}
 	}
 	return owned, synced, warnings
+}
+
+func isManagedCertFileName(name string) bool {
+	if name == "" || name != filepath.Base(name) {
+		return false
+	}
+	if !strings.HasPrefix(name, managedCertPrefix) || !strings.HasSuffix(name, managedCertSuffix) {
+		return false
+	}
+	hexPart := name[len(managedCertPrefix) : len(name)-len(managedCertSuffix)]
+	if len(hexPart) != sha256.Size*2 {
+		return false
+	}
+	for i := 0; i < len(hexPart); i++ {
+		c := hexPart[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *Manager) loadPreinstalledActive() (Result, bool) {
+	for _, p := range m.cfg.PreinstalledCertPaths {
+		if p == "" {
+			continue
+		}
+		data, err := os.ReadFile(p)
+		if err != nil || len(data) == 0 || len(data) > MaxBundleBytes {
+			continue
+		}
+		certs, err := ParsePEMBundle(string(data))
+		if err != nil || len(certs) == 0 {
+			continue
+		}
+		fps := collectFingerprints(certs)
+		if existingBundle := m.detectVerifiedPreinstalledBundle("", fps); existingBundle != "" {
+			return Result{
+				BundlePath:   existingBundle,
+				ExtraPath:    p,
+				Fingerprints: fps,
+			}, true
+		}
+	}
+	return Result{}, false
 }
 
 func (m *Manager) loadState() (persistedState, bool, error) {

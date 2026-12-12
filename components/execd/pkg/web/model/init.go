@@ -108,9 +108,11 @@ type RuntimeReadyResponse struct {
 	CAFingerprints []string `json:"caFingerprints,omitempty"`
 }
 
-// RuntimeInitStatus advertises the runtime-init protocol version and optional
-// feature support on the capabilities endpoint so control planes can detect
-// support during rolling upgrades.
+// RuntimeInitStatus advertises the internal runtime-init protocol version and
+// optional feature bits on GET /v1/isolated/capabilities so control planes can
+// detect support during rolling upgrades. Like /internal/init and /ready, it is
+// an internal control-plane extension and is intentionally omitted from the
+// public SDK OpenAPI contract (specs/execd-api.yaml).
 type RuntimeInitStatus struct {
 	Version  int  `json:"version"`
 	CABundle bool `json:"caBundle,omitempty"`

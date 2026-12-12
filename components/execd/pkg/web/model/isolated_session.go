@@ -271,6 +271,8 @@ type CapabilitiesResponse struct {
 	UsernsNetAvailable  bool               `json:"userns_net_available"`
 	CommitSupported     bool               `json:"commit_supported"`
 	DiffSupported       bool               `json:"diff_supported"`
-	Hardening           *HardeningStatus   `json:"hardening,omitempty"`
-	RuntimeInit         *RuntimeInitStatus `json:"runtimeInit,omitempty"`
+	Hardening *HardeningStatus `json:"hardening,omitempty"`
+	// RuntimeInit is an internal control-plane capability advertisement
+	// (intentionally omitted from public specs/execd-api.yaml SDK models).
+	RuntimeInit *RuntimeInitStatus `json:"runtimeInit,omitempty"`
 }
