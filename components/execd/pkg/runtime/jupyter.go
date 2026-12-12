@@ -76,6 +76,19 @@ func (c *Controller) runJupyter(ctx context.Context, request *ExecuteCodeRequest
 	return c.runJupyterCode(ctx, kernel, request)
 }
 
+// contextDeletedGrace bounds how long an execution keeps waiting for its
+// kernel after the context was deleted. Jupyter has already shut the kernel
+// down by then, so this only lets messages still in flight arrive; a reply
+// that does arrive ends the execution normally, as before.
+var contextDeletedGrace = 5 * time.Second
+
+// startContextDeletedGrace starts the grace period. Tests replace it to fire
+// the grace period on demand.
+var startContextDeletedGrace = func() (<-chan time.Time, func() bool) {
+	timer := time.NewTimer(contextDeletedGrace)
+	return timer.C, timer.Stop
+}
+
 // runJupyterCode streams execution results for a single kernel, reusing the
 // context's persistent kernel websocket across requests.
 //
@@ -92,6 +105,7 @@ func (c *Controller) runJupyterCode(ctx context.Context, kernel *jupyterKernel, 
 		return ErrContextNotFound
 	}
 	kernel.inUse = true
+	deleted := kernel.deletedSignal()
 	kernel.closeMu.Unlock()
 
 	disconnect := false
@@ -111,28 +125,109 @@ func (c *Controller) runJupyterCode(ctx context.Context, kernel *jupyterKernel, 
 		return err
 	}
 
+	// Each execution ends with exactly one terminal event: complete or error.
+	// The kernel's own outcome (a terminal result on results) wins over the
+	// errors this loop makes up when no reply comes in time (ContextDeleted
+	// after a delete, ContextCancelled on timeout). Those are only sent when
+	// no terminal result is queued at that point: whatever is queued is
+	// delivered first, so the order in which select picks ready cases does
+	// not change the outcome. Nothing is sent after the terminal event.
+	// The one exception is results closing without a terminal result, which
+	// ends the execution without one; that only happens if the kernel client
+	// is disconnected while the execution runs, and nothing does that.
+	//
+	// Deleting the context shuts its kernel down, so no reply may ever
+	// arrive. Output that is already on its way is still delivered for a
+	// short grace period; then the execution ends with ContextDeleted
+	// instead of keeping the stream open forever.
+	endWithoutReply := func(graceExpired bool) error {
+		if deliverQueuedResults(request, results) {
+			return nil
+		}
+		disconnect = true
+		if graceExpired {
+			request.Hooks.OnExecuteError(&execute.ErrorOutput{
+				EName:  "ContextDeleted",
+				EValue: "the code context was deleted while this execution was running",
+			})
+			return ErrContextNotFound
+		}
+
+		log.Warn("jupyter: context cancelled; interrupting kernel")
+		if err := kernel.client.InterruptKernel(kernel.kernelID); err != nil {
+			log.Error("jupyter: interrupt kernel: %v", err)
+		}
+		request.Hooks.OnExecuteError(&execute.ErrorOutput{
+			EName:  "ContextCancelled",
+			EValue: "Interrupt kernel",
+		})
+		return errors.New("context cancelled, interrupt kernel")
+	}
+
+	var deletedGrace <-chan time.Time
 	for {
 		select {
 		case result := <-results:
 			if result == nil {
 				return nil
 			}
-			dispatchExecutionResultHooks(request, result)
-
-		case <-ctx.Done():
-			disconnect = true
-			log.Warn("jupyter: context cancelled; interrupting kernel")
-			err = kernel.client.InterruptKernel(kernel.kernelID)
-			if err != nil {
-				log.Error("jupyter: interrupt kernel: %v", err)
+			if dispatchExecutionResultHooks(request, result) {
+				waitForResultsClosed(results)
+				return nil
 			}
 
-			request.Hooks.OnExecuteError(&execute.ErrorOutput{
-				EName:  "ContextCancelled",
-				EValue: "Interrupt kernel",
-			})
-			return errors.New("context cancelled, interrupt kernel")
+		case <-deleted:
+			deleted = nil
+			grace, stop := startContextDeletedGrace()
+			defer stop()
+			deletedGrace = grace
+
+		case <-deletedGrace:
+			return endWithoutReply(true)
+
+		case <-ctx.Done():
+			// When the grace period has run out too, report the delete: the
+			// kernel is gone, so there is nothing left to interrupt.
+			select {
+			case <-deletedGrace:
+				return endWithoutReply(true)
+			default:
+				return endWithoutReply(false)
+			}
 		}
+	}
+}
+
+// deliverQueuedResults dispatches the results already queued on results,
+// without waiting for more, and reports whether the execution ended among
+// them (a terminal result, or results closed). It takes at most
+// cap(results)+1 results (a full buffer plus one blocked send), so a kernel
+// that keeps printing cannot hold the caller here; a terminal result that
+// only becomes ready after that is not waited for.
+func deliverQueuedResults(request *ExecuteCodeRequest, results chan *execute.ExecutionResult) bool {
+	for range cap(results) + 1 {
+		select {
+		case result := <-results:
+			if result == nil {
+				return true
+			}
+			if dispatchExecutionResultHooks(request, result) {
+				waitForResultsClosed(results)
+				return true
+			}
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// waitForResultsClosed waits for the stream to close after its terminal
+// result, so the next execution does not start before this one is detached
+// from the client. The stream sends nothing else after the terminal result;
+// anything that did arrive would be dropped, keeping the terminal event last.
+func waitForResultsClosed(results chan *execute.ExecutionResult) {
+	for range results {
 	}
 }
 
@@ -168,7 +263,10 @@ func (c *Controller) startJupyterExecution(kernel *jupyterKernel, code string) (
 	return results, nil
 }
 
-func dispatchExecutionResultHooks(request *ExecuteCodeRequest, result *execute.ExecutionResult) {
+// dispatchExecutionResultHooks forwards one result to the hooks and reports
+// whether it was terminal, that is, whether it sent the error or complete
+// event that ends the execution.
+func dispatchExecutionResultHooks(request *ExecuteCodeRequest, result *execute.ExecutionResult) bool {
 	if result.ExecutionCount > 0 || len(result.ExecutionData) > 0 {
 		request.Hooks.OnExecuteResult(result.ExecutionData, result.ExecutionCount)
 	}
@@ -188,13 +286,16 @@ func dispatchExecutionResultHooks(request *ExecuteCodeRequest, result *execute.E
 
 	if result.Error != nil {
 		request.Hooks.OnExecuteError(result.Error)
+		return true
 	}
 
 	// Treat completion as success-only terminal signal, after all output. For failed
 	// executions, error should be the terminal event to avoid losing error delivery.
-	if result.ExecutionTime > 0 && result.Error == nil {
+	if result.ExecutionTime > 0 {
 		request.Hooks.OnExecuteComplete(result.ExecutionTime)
+		return true
 	}
+	return false
 }
 
 func (c *Controller) getJupyterKernel(sessionID string) *jupyterKernel {
