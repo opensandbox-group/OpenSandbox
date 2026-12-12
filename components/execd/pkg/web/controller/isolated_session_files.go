@@ -563,6 +563,22 @@ func (c *IsolatedSessionController) ListDirectory() {
 		depth = parsedDepth
 	}
 
+	// A path that is not a directory is refused, as on GET /directories/list.
+	info, err := mv.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			c.RespondError(http.StatusNotFound, model.ErrorCodeFileNotFound, err.Error())
+		} else {
+			c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
+		}
+		return
+	}
+	if !info.IsDir() {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
+			fmt.Sprintf("path is not a directory: %s", path))
+		return
+	}
+
 	entries, err := c.listIsolatedDir(mv, path, depth)
 	if err != nil {
 		if os.IsNotExist(err) {
