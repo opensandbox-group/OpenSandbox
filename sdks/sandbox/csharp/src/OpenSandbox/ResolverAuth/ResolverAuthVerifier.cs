@@ -13,6 +13,7 @@
 // limitations under the License.
 
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.IdentityModel.JsonWebTokens;
@@ -152,8 +153,8 @@ public static class ResolverAuthVerifier
 
     private static readonly HashSet<string> AllowedHeaderParams = new(StringComparer.Ordinal) { "alg", "kid", "typ" };
     private static readonly HashSet<string> LoopbackHosts = new(StringComparer.OrdinalIgnoreCase) { "localhost", "127.0.0.1", "::1" };
-    private static readonly Regex SidecarKidRegex = new(@"^sbx\.([a-z0-9-]+)\.([a-z0-9-]+)\.([a-z0-9]{8,16})$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-    private static readonly Regex PoolKidRegex = new(@"^pool\.([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*)\.v([1-9][0-9]*)$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex SidecarKidRegex = new(@"\Asbx\.([a-z0-9-]+)\.([a-z0-9-]+)\.([a-z0-9]{8,16})\z", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex PoolKidRegex = new(@"\Apool\.([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*)\.v([1-9][0-9]*)\z", RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly JsonWebTokenHandler TokenHandler = new() { MapInboundClaims = false };
 
     public static ParsedKid? ParseKid(string? kid)
@@ -313,6 +314,30 @@ public static class ResolverAuthVerifier
         }
     }
 
+    internal static void ValidatePublicECP521Coordinates(JsonWebKey jwk)
+    {
+        if (string.IsNullOrEmpty(jwk.X) || string.IsNullOrEmpty(jwk.Y))
+        {
+            throw new ArgumentException("EC P-521 JWK missing x or y coordinate");
+        }
+
+        var x = Base64UrlEncoder.DecodeBytes(jwk.X);
+        var y = Base64UrlEncoder.DecodeBytes(jwk.Y);
+        // RFC 7518 Section 6.2.1: P-521 coordinates are fixed 66 bytes (ceil(521/8)).
+        if (x.Length != 66 || y.Length != 66)
+        {
+            throw new ArgumentException("EC P-521 JWK coordinates must each be 66 bytes");
+        }
+
+        var ecParams = new ECParameters
+        {
+            Curve = ECCurve.NamedCurves.nistP521,
+            Q = new ECPoint { X = x, Y = y },
+        };
+        using var ecdsa = ECDsa.Create();
+        ecdsa.ImportParameters(ecParams);
+    }
+
     internal static JsonWebKey LoadPublicECP521Jwk(string jwkJson, string expectedKid, string expectedAlg)
     {
         try
@@ -326,12 +351,12 @@ public static class ResolverAuthVerifier
 
             var jwk = new JsonWebKey(jwkJson);
             if (jwk.HasPrivateKey || jwk.Kty != "EC" || jwk.Crv != "P-521" || jwk.Use != "sig" ||
-                jwk.Alg != expectedAlg || jwk.Kid != expectedKid ||
-                string.IsNullOrEmpty(jwk.X) || string.IsNullOrEmpty(jwk.Y))
+                jwk.Alg != expectedAlg || jwk.Kid != expectedKid)
             {
                 throw new VerifyException(ErrUnknownKid, "JWK does not match public EC/P-521/sig and header alg/kid");
             }
 
+            ValidatePublicECP521Coordinates(jwk);
             return jwk;
         }
         catch (VerifyException)

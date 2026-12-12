@@ -342,6 +342,15 @@ public sealed class JwksClient : IDisposable
             throw new JwksFetchException($"JWKS response must contain exactly one public EC P-521 key for kid '{kid}'");
         }
 
+        try
+        {
+            ResolverAuthVerifier.ValidatePublicECP521Coordinates(matches[0]);
+        }
+        catch (Exception ex)
+        {
+            throw new JwksFetchException("JWKS entry is not a valid EC P-521 public key", ex);
+        }
+
         using var doc = JsonDocument.Parse(body);
         foreach (var entry in doc.RootElement.GetProperty("keys").EnumerateArray())
         {
@@ -410,8 +419,8 @@ public sealed class JwksClient : IDisposable
 
         if (roots.Count > 0)
         {
-            handler.ServerCertificateCustomValidationCallback = (_, cert, _, errors) =>
-                ValidatePinnedCertificate(cert, errors, roots);
+            handler.ServerCertificateCustomValidationCallback = (_, cert, sslChain, errors) =>
+                ValidatePinnedCertificate(cert, sslChain, errors, roots);
         }
 
         return new HttpClient(handler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
@@ -443,7 +452,11 @@ public sealed class JwksClient : IDisposable
         return certs;
     }
 
-    private static bool ValidatePinnedCertificate(X509Certificate2? cert, SslPolicyErrors errors, X509Certificate2Collection roots)
+    private static bool ValidatePinnedCertificate(
+        X509Certificate2? cert,
+        X509Chain? sslChain,
+        SslPolicyErrors errors,
+        X509Certificate2Collection roots)
     {
         if (cert is null ||
             (errors & SslPolicyErrors.RemoteCertificateNotAvailable) != 0 ||
@@ -454,6 +467,18 @@ public sealed class JwksClient : IDisposable
 
         using var chain = new X509Chain();
         chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+
+        // Preserve any intermediate certificates sent by the server during TLS handshake.
+        if (sslChain is not null)
+        {
+            foreach (var elem in sslChain.ChainElements)
+            {
+                if (!elem.Certificate.RawData.SequenceEqual(cert.RawData))
+                {
+                    chain.ChainPolicy.ExtraStore.Add(elem.Certificate);
+                }
+            }
+        }
 #if NET5_0_OR_GREATER
         chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
         chain.ChainPolicy.CustomTrustStore.AddRange(roots);
@@ -466,8 +491,8 @@ public sealed class JwksClient : IDisposable
             return false;
         }
 
-        var rootThumb = chain.ChainElements[chain.ChainElements.Count - 1].Certificate.Thumbprint;
-        return roots.Cast<X509Certificate2>().Any(r => string.Equals(r.Thumbprint, rootThumb, StringComparison.OrdinalIgnoreCase));
+        var rootRaw = chain.ChainElements[chain.ChainElements.Count - 1].Certificate.RawData;
+        return roots.Cast<X509Certificate2>().Any(r => r.RawData.SequenceEqual(rootRaw));
 #endif
     }
 }

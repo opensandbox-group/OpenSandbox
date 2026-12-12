@@ -245,6 +245,8 @@ func main() {
 				"pool..a.v1",
 				"sbx.default.sbx-1.short",
 				"pool.a.v0",
+				"pool.pool-a.v1\n",
+				"sbx.default.sbx-1.a1b2c3d4e5f6\n",
 			},
 		},
 		Keys: map[string]jwkItem{
