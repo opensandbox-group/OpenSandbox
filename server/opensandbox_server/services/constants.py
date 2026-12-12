@@ -19,6 +19,8 @@ from opensandbox_server.constants import OPENSANDBOX_LIFECYCLE
 RESERVED_LABEL_PREFIX = "opensandbox.io/"
 
 SANDBOX_ID_LABEL = "opensandbox.io/id"
+# docker.instance_id of the server that created a Docker sandbox or egress sidecar.
+SANDBOX_INSTANCE_ID_LABEL = "opensandbox.io/instance-id"
 SANDBOX_TENANT_LABEL = "opensandbox.io/tenant"
 SANDBOX_EXPIRES_AT_LABEL = "opensandbox.io/expires-at"
 SANDBOX_CREATED_AT_LABEL = "opensandbox.io/created-at"
@@ -239,6 +241,7 @@ class SnapshotErrorCodes:
 __all__ = [
     "RESERVED_LABEL_PREFIX",
     "SANDBOX_ID_LABEL",
+    "SANDBOX_INSTANCE_ID_LABEL",
     "SANDBOX_TENANT_LABEL",
     "SANDBOX_EXPIRES_AT_LABEL",
     "SANDBOX_CREATED_AT_LABEL",

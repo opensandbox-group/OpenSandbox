@@ -53,6 +53,7 @@ from opensandbox_server.services.constants import (
     SANDBOX_EXPIRES_AT_LABEL,
     SANDBOX_HTTP_PORT_LABEL,
     SANDBOX_ID_LABEL,
+    SANDBOX_INSTANCE_ID_LABEL,
     SANDBOX_MANAGED_VOLUMES_LABEL,
     SANDBOX_MANUAL_CLEANUP_LABEL,
     SANDBOX_OSSFS_MOUNTS_LABEL,
@@ -63,6 +64,7 @@ from opensandbox_server.services.constants import (
 )
 from opensandbox_server.services.docker import DockerSandboxService, docker_service
 from opensandbox_server.services.docker.metadata import DockerMetadataStore
+from opensandbox_server.services.docker.networking import EGRESS_SIDECAR_LABEL
 from opensandbox_server.services.docker.runtime import SESSION_GATE_SOURCE_PATH
 from opensandbox_server.services.helpers import (
     parse_gpu_request,
@@ -6303,7 +6305,10 @@ def test_delayed_transition_does_not_block_another_sandbox():
 def _wire_list_mocks(mock_client: MagicMock, containers: list[MagicMock]) -> None:
     """Wire ``api.containers`` (summary) + ``containers.get`` (inspect) so
     that list_sandboxes' two-step discovery returns the given containers."""
-    summaries = [_list_summary(c.attrs["Config"]["Labels"][SANDBOX_ID_LABEL]) for c in containers]
+    summaries = [
+        _list_summary(c.attrs["Config"]["Labels"][SANDBOX_ID_LABEL], labels=c.attrs["Config"]["Labels"])
+        for c in containers
+    ]
     mock_client.api.containers.return_value = summaries
 
     by_id = {s["Id"]: c for s, c in zip(summaries, containers)}
@@ -6494,6 +6499,7 @@ def test_get_container_by_sandbox_id_falls_back_to_label_lookup(
 
     service = DockerSandboxService(config=_app_config())
     legacy_container = MagicMock()
+    legacy_container.attrs = {"Config": {"Labels": {SANDBOX_ID_LABEL: "sbx-legacy"}}}
     mock_client.containers.list.reset_mock()
     mock_client.containers.get.side_effect = DockerNotFound("no deterministic name")
     mock_client.containers.list.return_value = [legacy_container]
@@ -6522,6 +6528,7 @@ def test_get_container_by_sandbox_id_falls_back_when_name_has_wrong_label(
         "Config": {"Labels": {SANDBOX_ID_LABEL: "another-sandbox"}},
     }
     labelled_container = MagicMock()
+    labelled_container.attrs = {"Config": {"Labels": {SANDBOX_ID_LABEL: "sbx-collision"}}}
     mock_client.containers.list.reset_mock()
     mock_client.containers.get.return_value = named_container
     mock_client.containers.list.return_value = [labelled_container]
@@ -6533,6 +6540,273 @@ def test_get_container_by_sandbox_id_falls_back_when_name_has_wrong_label(
         all=True,
         filters={"label": f"{SANDBOX_ID_LABEL}=sbx-collision"},
     )
+
+
+# docker.instance_id: servers that share one Docker daemon manage only their own sandboxes.
+
+
+def _instance_app_config(instance_id: str | None) -> AppConfig:
+    cfg = _app_config()
+    cfg.docker.instance_id = instance_id
+    return cfg
+
+
+def _labelled_container(labels: dict[str, str]) -> MagicMock:
+    container = MagicMock()
+    container.attrs = {"Config": {"Labels": labels}}
+    return container
+
+
+@pytest.mark.parametrize("instance_id", ["team-a", None])
+def test_build_labels_records_the_instance_id(instance_id):
+    service = DockerSandboxService(config=_instance_app_config(instance_id))
+    request = CreateSandboxRequest(
+        image=ImageSpec(uri="python:3.11"),
+        resourceLimits=ResourceLimits(root={}),
+        env={},
+        metadata={},
+        entrypoint=["python"],
+    )
+
+    labels, _ = service._build_labels_and_env("sandbox-1", request, None)
+
+    assert labels.get(SANDBOX_INSTANCE_ID_LABEL) == instance_id
+
+
+@patch("opensandbox_server.services.docker.docker_service.docker")
+def test_egress_sidecar_records_the_instance_id(mock_docker):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    mock_client.api.create_container.return_value = {"Id": "sidecar-id"}
+    mock_client.containers.get.return_value = MagicMock()
+    mock_docker.from_env.return_value = mock_client
+    cfg = _instance_app_config("team-a")
+    cfg.docker.network_mode = "bridge"
+    cfg.egress = EgressConfig(image="egress:latest")
+    service = DockerSandboxService(config=cfg)
+
+    with (
+        patch.object(service, "_ensure_image_available"),
+        patch.object(service, "_docker_operation") as mock_op,
+    ):
+        mock_op.return_value.__enter__.return_value = None
+        mock_op.return_value.__exit__.return_value = None
+        service._start_egress_sidecar(
+            "sandbox-id",
+            NetworkPolicy(defaultAction="deny", egress=[]),
+            egress_token="egress-token",
+            host_execd_port=44772,
+            host_http_port=8080,
+        )
+
+    labels = mock_client.api.create_container.call_args.kwargs["labels"]
+    assert labels[EGRESS_SIDECAR_LABEL] == "sandbox-id"
+    assert labels[SANDBOX_INSTANCE_ID_LABEL] == "team-a"
+
+
+@pytest.mark.parametrize(("instance_id", "own"), [("team-a", "sbx-a"), (None, "sbx-unset")])
+def test_restore_existing_sandboxes_leaves_other_instances_alone(instance_id, own):
+    """A restarting server must not expire, time or clean up another server's containers:
+    it does not know their renewals and would end their live sandboxes."""
+    service = DockerSandboxService(config=_instance_app_config(instance_id))
+    expired = datetime(2026, 1, 1, tzinfo=timezone.utc).isoformat()
+    live = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    containers = [
+        _labelled_container(
+            {SANDBOX_ID_LABEL: "sbx-a", SANDBOX_EXPIRES_AT_LABEL: expired, SANDBOX_INSTANCE_ID_LABEL: "team-a"}
+        ),
+        _labelled_container({SANDBOX_ID_LABEL: "sbx-unset", SANDBOX_EXPIRES_AT_LABEL: expired}),
+        _labelled_container(
+            {SANDBOX_ID_LABEL: "sbx-b", SANDBOX_EXPIRES_AT_LABEL: expired, SANDBOX_INSTANCE_ID_LABEL: "team-b"}
+        ),
+        _labelled_container(
+            {SANDBOX_ID_LABEL: "sbx-b-live", SANDBOX_EXPIRES_AT_LABEL: live, SANDBOX_INSTANCE_ID_LABEL: "team-b"}
+        ),
+        _labelled_container({EGRESS_SIDECAR_LABEL: "sbx-b-gone", SANDBOX_INSTANCE_ID_LABEL: "team-b"}),
+    ]
+
+    with (
+        patch.object(service.docker_client.containers, "list", return_value=containers),
+        patch.object(service, "_expire_sandbox") as mock_expire,
+        patch.object(service, "_schedule_expiration") as mock_schedule,
+        patch.object(service, "_cleanup_egress_sidecar") as mock_cleanup,
+    ):
+        service._restore_existing_sandboxes()
+
+    assert [call.args[0] for call in mock_expire.call_args_list] == [own]
+    mock_schedule.assert_not_called()
+    mock_cleanup.assert_not_called()
+
+
+@pytest.mark.parametrize(("instance_id", "own"), [("team-a", "sbx-a"), (None, "sbx-unset")])
+@patch("opensandbox_server.services.docker.docker_service.docker")
+def test_list_sandboxes_lists_only_its_own_instance(mock_docker, instance_id, own):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    _wire_list_mocks(
+        mock_client,
+        [
+            _mock_container("sbx-a", extra_labels={SANDBOX_INSTANCE_ID_LABEL: "team-a"}),
+            _mock_container("sbx-b", extra_labels={SANDBOX_INSTANCE_ID_LABEL: "team-b"}),
+            _mock_container("sbx-unset"),
+            # A label inherited from a snapshot image is blanked at create: no instance id.
+            _mock_container("sbx-blanked", extra_labels={SANDBOX_INSTANCE_ID_LABEL: ""}),
+        ],
+    )
+    mock_docker.from_env.return_value = mock_client
+    service = DockerSandboxService(config=_instance_app_config(instance_id))
+
+    response = service.list_sandboxes(
+        ListSandboxesRequest(pagination=PaginationRequest(page=1, page_size=50))
+    )
+
+    expected = [own] if instance_id else [own, "sbx-blanked"]
+    assert sorted(item.id for item in response.items) == sorted(expected)
+
+
+@pytest.mark.parametrize("other_labels", [{SANDBOX_INSTANCE_ID_LABEL: "team-b"}, {}])
+def test_get_container_by_sandbox_id_finds_only_its_own_instance(other_labels):
+    service = DockerSandboxService(config=_instance_app_config("team-a"))
+    other = _labelled_container({SANDBOX_ID_LABEL: "sbx-b", **other_labels})
+    own = _labelled_container({SANDBOX_ID_LABEL: "sbx-a", SANDBOX_INSTANCE_ID_LABEL: "team-a"})
+
+    with (
+        patch.object(service.docker_client.containers, "get", return_value=other),
+        patch.object(service.docker_client.containers, "list", return_value=[other]),
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        service._get_container_by_sandbox_id("sbx-b")
+    assert exc_info.value.status_code == status.HTTP_404_NOT_FOUND
+
+    with patch.object(service.docker_client.containers, "get", return_value=own):
+        assert service._get_container_by_sandbox_id("sbx-a") is own
+
+
+def test_egress_sidecar_cleanup_leaves_other_instances_alone():
+    """Deleting another server's sandbox id answers 404 here, and the cleanup that follows a
+    404 must not remove that server's sidecar or runtime volume."""
+    service = DockerSandboxService(config=_instance_app_config("team-a"))
+    theirs = _labelled_container({EGRESS_SIDECAR_LABEL: "sbx-b", SANDBOX_INSTANCE_ID_LABEL: "team-b"})
+    own = _labelled_container({EGRESS_SIDECAR_LABEL: "sbx-a", SANDBOX_INSTANCE_ID_LABEL: "team-a"})
+
+    with (
+        patch.object(service.docker_client.containers, "list", return_value=[theirs]),
+        patch.object(service, "_cleanup_managed_volumes") as mock_volumes,
+    ):
+        assert service._get_egress_sidecars("sbx-b") == []
+        service._cleanup_egress_sidecar("sbx-b")
+    theirs.stop.assert_not_called()
+    theirs.remove.assert_not_called()
+    mock_volumes.assert_not_called()
+
+    with (
+        patch.object(service.docker_client.containers, "list", return_value=[own]),
+        patch.object(service, "_cleanup_managed_volumes") as mock_volumes,
+    ):
+        assert service._get_egress_sidecars("sbx-a") == [own]
+        service._cleanup_egress_sidecar("sbx-a")
+    own.remove.assert_called_once_with(force=True)
+    mock_volumes.assert_called_once_with("sbx-a", ["opensandbox-runtime-sbx-a"])
+
+
+@patch("opensandbox_server.services.docker.docker_service.docker")
+def test_delete_of_another_instances_sandbox_leaves_its_runtime_volume(mock_docker):
+    """Deleting another server's sandbox id answers 404 here. Once that sandbox's sidecar is
+    gone, the cleanup that follows the 404 finds no container of either server, and only the
+    runtime volume's own label shows that the volume is the other server's."""
+    theirs = _labelled_container({SANDBOX_ID_LABEL: "sbx-b", SANDBOX_INSTANCE_ID_LABEL: "team-b"})
+    mock_client = MagicMock()
+    mock_client.containers.get.return_value = theirs
+    mock_client.containers.list.side_effect = lambda **kwargs: (
+        [theirs] if kwargs.get("filters", {}).get("label") == f"{SANDBOX_ID_LABEL}=sbx-b" else []
+    )
+    mock_client.api.inspect_volume.return_value = {
+        "Labels": {SANDBOX_MANAGED_VOLUMES_LABEL: "server", SANDBOX_INSTANCE_ID_LABEL: "team-b"}
+    }
+    mock_docker.from_env.return_value = mock_client
+    service = DockerSandboxService(config=_instance_app_config("team-a"))
+
+    with pytest.raises(HTTPException) as exc_info:
+        service.delete_sandbox("sbx-b")
+
+    assert exc_info.value.status_code == status.HTTP_404_NOT_FOUND
+    theirs.remove.assert_not_called()
+    mock_client.api.inspect_volume.assert_called_once_with("opensandbox-runtime-sbx-b")
+    mock_client.api.remove_volume.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("instance_id", "volume_labels", "removed"),
+    [
+        ("team-a", {SANDBOX_INSTANCE_ID_LABEL: "team-a"}, True),
+        ("team-a", {SANDBOX_INSTANCE_ID_LABEL: "team-b"}, False),
+        ("team-a", {}, False),
+        # Unset: the volumes created without an instance id, as before it existed.
+        (None, {}, True),
+        (None, {SANDBOX_INSTANCE_ID_LABEL: ""}, True),
+        (None, {SANDBOX_INSTANCE_ID_LABEL: "team-b"}, False),
+    ],
+)
+@patch("opensandbox_server.services.docker.docker_service.docker")
+def test_cleanup_managed_volumes_removes_only_its_own_instances(
+    mock_docker, instance_id, volume_labels, removed
+):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    mock_client.api.inspect_volume.return_value = {
+        "Labels": {SANDBOX_MANAGED_VOLUMES_LABEL: "server", **volume_labels}
+    }
+    mock_docker.from_env.return_value = mock_client
+    service = DockerSandboxService(config=_instance_app_config(instance_id))
+
+    service._cleanup_managed_volumes("sbx-1", ["opensandbox-runtime-sbx-1"])
+
+    expected = [call("opensandbox-runtime-sbx-1")] if removed else []
+    assert mock_client.api.remove_volume.call_args_list == expected
+
+
+@pytest.mark.parametrize("instance_id", ["team-a", None])
+@patch("opensandbox_server.services.docker.docker_service.docker")
+def test_auto_created_pvc_volume_records_the_instance_id(mock_docker, instance_id):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    mock_client.api.inspect_volume.side_effect = [
+        DockerNotFound("volume not found"),
+        {"Name": "my-volume", "Driver": "local"},
+    ]
+    mock_docker.from_env.return_value = mock_client
+    service = DockerSandboxService(config=_instance_app_config(instance_id))
+
+    service._validate_pvc_volume(
+        Volume(name="data", pvc=PVC(claim_name="my-volume"), mount_path="/mnt/data", read_only=False)
+    )
+
+    labels = mock_client.api.create_volume.call_args.kwargs["labels"]
+    assert labels[SANDBOX_MANAGED_VOLUMES_LABEL] == "server"
+    assert labels.get(SANDBOX_INSTANCE_ID_LABEL) == instance_id
+
+
+@pytest.mark.asyncio
+async def test_runtime_volume_records_the_instance_id_and_is_removed_as_its_own(
+    egress_port_retry_sandbox, egress_port_binding_sets
+):
+    service, request, client = egress_port_retry_sandbox
+    service.app_config.docker.instance_id = "team-a"
+    own_labels = {SANDBOX_MANAGED_VOLUMES_LABEL: "server", SANDBOX_INSTANCE_ID_LABEL: "team-a"}
+    client.api.inspect_volume.return_value = {"Labels": own_labels}
+    error = _egress_sidecar_start_error(APIError("permission denied while starting container"))
+
+    with (
+        patch.object(docker_service, "allocate_port_bindings", side_effect=egress_port_binding_sets[:1]),
+        patch.object(docker_service, "release_port_bindings"),
+        patch.object(service, "_start_egress_sidecar", side_effect=[error]) as start,
+        pytest.raises(HTTPException),
+    ):
+        await service.create_sandbox(request)
+
+    runtime_volume = f"opensandbox-runtime-{start.call_args.kwargs['sandbox_id']}"
+    client.volumes.create.assert_called_once_with(name=runtime_volume, labels=own_labels)
+    client.api.remove_volume.assert_called_once_with(runtime_volume)
 
 
 @patch("opensandbox_server.services.docker.docker_service.docker")
@@ -6998,6 +7272,7 @@ def test_delete_preserves_dependencies_until_application_removal(tmp_path, faile
     service._metadata_store.set_expiration(sandbox_id, expiration)
     application, sidecar = MagicMock(), MagicMock()
     application.attrs = {"Config": {"Labels": {SANDBOX_ID_LABEL: sandbox_id}}}
+    sidecar.attrs = {"Config": {"Labels": {EGRESS_SIDECAR_LABEL: sandbox_id}}}
     docker_client.containers.get.return_value = application
     docker_client.containers.list.return_value = [sidecar]
     operations = []

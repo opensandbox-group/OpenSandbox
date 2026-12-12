@@ -85,6 +85,10 @@ pids_limit = 4096
 # sandbox_env = { NODE_EXTRA_CA_CERTS = "/etc/ssl/private-ca/root-ca.crt" }
 # 可选:应用到每个沙箱容器的宿主机 bind 挂载(docker -v 语法)
 # sandbox_binds = ["/opt/certs/root-ca.crt:/etc/ssl/private-ca/root-ca.crt:ro"]
+# 可选:其他 OpenSandbox 服务也使用这个 Docker daemon 时设置,每个服务一个值。
+# 之后每个服务只管理用自己的值创建的沙箱(未设置时只管理未带该值创建的沙箱);
+# 否则重启的服务不知道其他服务的续期,会终止它们已超过创建时过期时间的沙箱。
+# instance_id = "team-a"
 # Seccomp profile: empty string uses Docker default; set to an absolute path for a custom profile
 seccomp_profile = ""
 

@@ -27,6 +27,7 @@ from opensandbox_server.extensions.keys import (
     ISOLATION_UPPER_MOUNT_PATH,
 )
 from opensandbox_server.services.constants import (
+    SANDBOX_INSTANCE_ID_LABEL,
     SANDBOX_MANAGED_VOLUMES_LABEL,
     SANDBOX_PLATFORM_OS_LABEL,
     SandboxErrorCodes,
@@ -247,7 +248,7 @@ class DockerVolumesMixin:
                 try:
                     self.docker_client.api.create_volume(
                         name=volume_name,
-                        labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server"},
+                        labels=self._managed_volume_labels(),
                     )
                     logger.info(f"Auto-created Docker named volume '{volume_name}'")
                     vol_info = self.docker_client.api.inspect_volume(volume_name)
@@ -459,22 +460,32 @@ class DockerVolumesMixin:
                 f"volume {volume_name}: {exc}"
             )
 
+    def _managed_volume_labels(self) -> dict[str, str]:
+        """Labels of a Docker named volume the server creates for a sandbox: managed by the
+        server, and this server's ``docker.instance_id`` when set (`_is_own_resource`)."""
+        labels = {SANDBOX_MANAGED_VOLUMES_LABEL: "server"}
+        if self.app_config.docker.instance_id:
+            labels[SANDBOX_INSTANCE_ID_LABEL] = self.app_config.docker.instance_id
+        return labels
+
     def _cleanup_managed_volumes(self, sandbox_id: str, volume_names: list[str]) -> None:
         """
         Remove Docker named volumes that were auto-created for this sandbox.
 
-        Only volumes whose ``opensandbox.io/volume-managed-by`` label equals
-        ``"server"`` are removed.  Pre-existing volumes are never touched.
-        Errors are logged but do not propagate — volume cleanup is best-effort.
+        Only volumes this server created are removed: their ``opensandbox.io/volume-managed-by``
+        label equals ``"server"`` and their ``opensandbox.io/instance-id`` matches this server's
+        ``docker.instance_id`` (`_is_own_resource`). Pre-existing volumes and another server's
+        are never touched. Errors are logged but do not propagate — volume cleanup is best-effort.
         """
         for name in volume_names:
             try:
                 vol_info = self.docker_client.api.inspect_volume(name)
                 vol_labels = vol_info.get("Labels") or {}
-                if vol_labels.get(SANDBOX_MANAGED_VOLUMES_LABEL) != "server":
+                managed = vol_labels.get(SANDBOX_MANAGED_VOLUMES_LABEL) == "server"
+                if not managed or not self._is_own_resource(vol_labels):
                     logger.debug(
                         f"sandbox={sandbox_id} | volume '{name}' not managed "
-                        "by server, skipping removal"
+                        "by this server, skipping removal"
                     )
                     continue
                 self.docker_client.api.remove_volume(name)
