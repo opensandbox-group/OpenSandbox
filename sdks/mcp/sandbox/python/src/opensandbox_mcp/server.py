@@ -33,6 +33,7 @@ from opensandbox.models.execd import (
 from opensandbox.models.filesystem import (
     ContentReplaceEntry,
     ContentReplaceResult,
+    DirectoryListEntry,
     EntryInfo,
     MoveEntry,
     SearchEntry,
@@ -105,11 +106,38 @@ class FileReadResponse(BaseModel):
     content: str = Field(description="File content.")
 
 
+class DirectoryListResponse(BaseModel):
+    path: str = Field(description="Listed directory path.")
+    entries: list[EntryInfo] = Field(
+        description="Directory entries sorted lexically by path (up to max_entries)."
+    )
+    total_entries: int = Field(
+        description="Total number of entries matched before truncation."
+    )
+    returned_entries: int = Field(
+        description="Number of entries returned in this response."
+    )
+    truncated: bool = Field(
+        description="True when total_entries exceeded max_entries and output was capped."
+    )
+
+
 def _borrowed_config(state: ServerState) -> ConnectionConfig:
     """Borrow the shared transport so per-call cleanup cannot close other sandboxes' connections."""
     config = state.connection_config.model_copy()
     config._owns_transport = False
     return config
+
+
+MAX_DIRECTORY_LIST_DEPTH = 16
+DEFAULT_DIRECTORY_LIST_MAX_ENTRIES = 500
+MAX_DIRECTORY_LIST_ENTRIES = 5000
+MAX_FILE_INFO_PATHS = 100
+
+
+def _validate_non_blank(value: str, field_name: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ToolError(f"{field_name} must be a non-blank string.")
 
 
 def register_tools(
@@ -746,6 +774,113 @@ def register_tools(
         )
         results = await sandbox.files.search(SearchEntry(path=path, pattern=pattern))
         return results
+
+    @tool()
+    async def file_list_directory(
+        sandbox_id: str,
+        path: str,
+        *,
+        depth: int | None = None,
+        max_entries: int = DEFAULT_DIRECTORY_LIST_MAX_ENTRIES,
+        connect_if_missing: bool = False,
+    ) -> DirectoryListResponse:
+        """List directory entries inside the sandbox without spawning a shell.
+
+        Returns immediate children by default (depth=1 on the server), sorted
+        lexically by path and capped at ``max_entries`` with explicit truncation
+        metadata. Symbolic links are reported with type="symlink" and are never
+        traversed.
+
+        Parameters:
+            sandbox_id: Target sandbox identifier.
+            path: Directory path to list.
+            depth: Optional traversal depth (0..16; defaults to immediate
+                children when omitted).
+            max_entries: Maximum entries to return (1..5000, default 500).
+            connect_if_missing: Connect if sandbox not in local registry.
+
+        Returns:
+            DirectoryListResponse with ``entries``, ``total_entries``,
+            ``returned_entries``, and ``truncated``.
+        """
+        _validate_non_blank(sandbox_id, "sandbox_id")
+        _validate_non_blank(path, "path")
+        if not isinstance(connect_if_missing, bool):
+            raise ToolError("connect_if_missing must be a boolean.")
+        if depth is not None and (
+            isinstance(depth, bool)
+            or not isinstance(depth, int)
+            or depth < 0
+            or depth > MAX_DIRECTORY_LIST_DEPTH
+        ):
+            raise ToolError(
+                f"depth must be an integer between 0 and {MAX_DIRECTORY_LIST_DEPTH}."
+            )
+        if (
+            isinstance(max_entries, bool)
+            or not isinstance(max_entries, int)
+            or max_entries < 1
+            or max_entries > MAX_DIRECTORY_LIST_ENTRIES
+        ):
+            raise ToolError(
+                f"max_entries must be an integer between 1 and {MAX_DIRECTORY_LIST_ENTRIES}."
+            )
+        sandbox = await _get_or_connect_sandbox(
+            sandbox_id,
+            connect_if_missing=connect_if_missing,
+        )
+        raw_entries = await sandbox.files.list_directory(
+            DirectoryListEntry(path=path, depth=depth)
+        )
+        sorted_entries = sorted(raw_entries, key=lambda entry: entry.path)
+        total = len(sorted_entries)
+        sliced = sorted_entries[:max_entries]
+        return DirectoryListResponse(
+            path=path,
+            entries=sliced,
+            total_entries=total,
+            returned_entries=len(sliced),
+            truncated=total > max_entries,
+        )
+
+    @tool()
+    async def file_get_info(
+        sandbox_id: str,
+        paths: list[str],
+        *,
+        connect_if_missing: bool = False,
+    ) -> dict[str, EntryInfo]:
+        """Retrieve filesystem metadata for one or more paths inside the sandbox.
+
+        Parameters:
+            sandbox_id: Target sandbox identifier.
+            paths: Non-empty list of file or directory paths (at most 100 per call).
+            connect_if_missing: Connect if sandbox not in local registry.
+
+        Returns:
+            Mapping from path string to EntryInfo metadata (path, type, mode,
+            owner, group, size, modified_at, created_at).
+        """
+        _validate_non_blank(sandbox_id, "sandbox_id")
+        if not isinstance(connect_if_missing, bool):
+            raise ToolError("connect_if_missing must be a boolean.")
+        if not isinstance(paths, list) or not paths:
+            raise ToolError(
+                "paths must be a non-empty list of file or directory paths."
+            )
+        if len(paths) > MAX_FILE_INFO_PATHS:
+            raise ToolError(
+                f"paths must contain at most {MAX_FILE_INFO_PATHS} items per call."
+            )
+        for item in paths:
+            if not isinstance(item, str) or not item.strip():
+                raise ToolError("Each entry in paths must be a non-blank string.")
+        sandbox = await _get_or_connect_sandbox(
+            sandbox_id,
+            connect_if_missing=connect_if_missing,
+        )
+        info = await sandbox.files.get_file_info(paths)
+        return dict(sorted(info.items()))
 
     @tool()
     async def file_create_directories(

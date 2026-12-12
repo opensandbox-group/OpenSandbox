@@ -30,7 +30,7 @@ from opensandbox.models.execd import CommandLogs, CommandStatus
 
 from opensandbox_mcp.server import create_server
 
-_EXPECTED_TOOL_COUNT = 21
+_EXPECTED_TOOL_COUNT = 23
 _EXPECTED_NEGOTIATED_VERSION = LATEST_HANDSHAKE_VERSION
 
 
@@ -124,6 +124,8 @@ async def test_mcp2_initialize_and_list_tools() -> None:
         "command_get_logs",
         "file_read",
         "file_write",
+        "file_list_directory",
+        "file_get_info",
     } <= names
 
 
