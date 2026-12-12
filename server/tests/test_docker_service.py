@@ -62,6 +62,7 @@ from opensandbox_server.services.constants import (
     SandboxErrorCodes,
 )
 from opensandbox_server.services.docker import DockerSandboxService, docker_service
+from opensandbox_server.services.docker.expiration_scheduler import _ExpirationScheduler
 from opensandbox_server.services.docker.metadata import DockerMetadataStore
 from opensandbox_server.services.docker.runtime import SESSION_GATE_SOURCE_PATH
 from opensandbox_server.services.helpers import (
@@ -102,6 +103,17 @@ def isolated_metadata_store(monkeypatch, tmp_path):
     monkeypatch.setattr(
         "opensandbox_server.services.docker.metadata.DEFAULT_STORE_DIR", tmp_path / "metadata"
     )
+    services = []
+    original_init = DockerSandboxService.__init__
+
+    def track_service(service, *args, **kwargs):
+        original_init(service, *args, **kwargs)
+        services.append(service)
+
+    monkeypatch.setattr(DockerSandboxService, "__init__", track_service)
+    yield
+    for service in services:
+        service.close()
 
 
 def test_parse_memory_limit_handles_units():
@@ -3407,7 +3419,8 @@ def test_create_and_start_container_maps_image_label_inspect_failure(mock_docker
     mock_client.api.create_container.assert_not_called()
 
 
-def test_restore_existing_sandboxes_keeps_manual_cleanup_sandbox_with_blanked_expiration():
+@pytest.mark.parametrize("expires_at", ["", "2040-01-01T00:00:00+00:00"])
+def test_restore_existing_sandboxes_ignores_expiration_for_manual_cleanup(expires_at):
     service = DockerSandboxService(config=_app_config())
     container = MagicMock()
     container.attrs = {
@@ -3415,7 +3428,7 @@ def test_restore_existing_sandboxes_keeps_manual_cleanup_sandbox_with_blanked_ex
             "Labels": {
                 SANDBOX_ID_LABEL: "restored-sandbox",
                 SANDBOX_MANUAL_CLEANUP_LABEL: "true",
-                SANDBOX_EXPIRES_AT_LABEL: "",
+                SANDBOX_EXPIRES_AT_LABEL: expires_at,
             }
         }
     }
@@ -3876,7 +3889,7 @@ def test_restore_existing_sandboxes_skips_container_removed_during_listing(tmp_p
 
 
 def test_restore_existing_sandboxes_raises_on_docker_list_error():
-    """A daemon error must fail startup instead of silently skipping all timers."""
+    """A daemon error must fail startup instead of silently skipping all deadlines."""
     service = DockerSandboxService(config=_app_config())
 
     with (
@@ -4085,7 +4098,7 @@ def test_restore_existing_sandboxes_prefers_persisted_expiration_override(tmp_pa
     mock_schedule.assert_called_once_with("sandbox-1", persisted)
 
 
-def test_expire_sandbox_renewed_reschedules_timer():
+def test_expire_sandbox_renewed_reschedules_deadline():
     service = DockerSandboxService(config=_app_config())
     current_expires = datetime.now(timezone.utc) + timedelta(minutes=10)
     container = MagicMock()
@@ -4101,6 +4114,119 @@ def test_expire_sandbox_renewed_reschedules_timer():
     mock_schedule.assert_called_once_with("sandbox-1", current_expires, update_expiration=False)
     container.kill.assert_not_called()
     container.remove.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["renew", "delete"])
+def test_claimed_expiration_is_invalidated_before_docker_lookup(action):
+    service = DockerSandboxService(config=_app_config())
+    sandbox_id = "sandbox-id"
+    expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    container = _mock_container(
+        sandbox_id, extra_labels={SANDBOX_EXPIRES_AT_LABEL: expires_at.isoformat()}
+    )
+    claimed = threading.Event()
+    release_task = threading.Event()
+    finished = threading.Event()
+    expire = service._expire_sandbox
+
+    def after_claim(*args, **kwargs):
+        claimed.set()
+        try:
+            assert release_task.wait(5)
+            expire(*args, **kwargs)
+        finally:
+            finished.set()
+
+    with (
+        patch.object(service, "_expire_sandbox", side_effect=after_claim),
+        patch.object(service, "_get_container_by_sandbox_id", return_value=container) as lookup,
+        patch.object(service, "_update_container_labels"),
+        patch.object(service, "_cleanup_egress_sidecar"),
+        patch.object(service, "_cleanup_windows_oem_volume"),
+        patch.object(service, "_cleanup_managed_volumes"),
+    ):
+        service._schedule_expiration(sandbox_id, expires_at)
+        try:
+            assert claimed.wait(5)
+            if action == "renew":
+                renewed_until = datetime.now(timezone.utc) + timedelta(minutes=1)
+                service.renew_expiration(
+                    sandbox_id, RenewSandboxExpirationRequest(expires_at=renewed_until)
+                )
+                assert service._metadata_store.get_expiration(sandbox_id) == renewed_until.isoformat()
+                container.remove.assert_not_called()
+            else:
+                service.delete_sandbox(sandbox_id)
+                container.remove.assert_called_once_with(force=True)
+            lookup.reset_mock()
+        finally:
+            release_task.set()
+        assert finished.wait(5)
+        lookup.assert_not_called()
+
+
+def test_expiration_query_failure_retries_with_original_deadline_and_fallback():
+    service = DockerSandboxService(config=_app_config())
+    sandbox_id = "sandbox-id"
+    expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    service._metadata_store.set_expiration(sandbox_id, expires_at)
+    query_error = HTTPException(status_code=500, detail="daemon unavailable")
+    missing = HTTPException(status_code=404, detail="sandbox removed")
+    mount_keys = ["restored-mount"]
+
+    with (
+        patch.object(service, "_get_container_by_sandbox_id", side_effect=[query_error, missing]),
+        patch.object(service, "_cleanup_egress_sidecar") as cleanup_sidecar,
+        patch.object(service, "_release_ossfs_mounts") as release_mounts,
+    ):
+        started = datetime.now(timezone.utc)
+        service._expire_sandbox(sandbox_id, fallback_mount_keys=mount_keys)
+        task = service._expiration_scheduler._current[sandbox_id]
+        assert started + timedelta(seconds=30) <= task.run_at
+        assert task.run_at <= datetime.now(timezone.utc) + timedelta(seconds=30)
+        assert service._get_tracked_expiration(sandbox_id, {}) == expires_at
+        cleanup_sidecar.assert_not_called()
+        release_mounts.assert_not_called()
+
+        task.callback(task)
+        release_mounts.assert_called_once_with(mount_keys)
+        cleanup_sidecar.assert_called_once_with(sandbox_id)
+        assert service._metadata_store.get_expiration(sandbox_id) is None
+
+
+def test_workers_start_after_synchronous_restore(monkeypatch):
+    now = datetime.now(timezone.utc)
+    future = _mock_container(
+        "future", extra_labels={
+            SANDBOX_EXPIRES_AT_LABEL: (now + timedelta(minutes=1)).isoformat(),
+            SANDBOX_OSSFS_MOUNTS_LABEL: '["shared-mount"]',
+        },
+    )
+    expired = _mock_container(
+        "expired", extra_labels={
+            SANDBOX_EXPIRES_AT_LABEL: (now - timedelta(seconds=1)).isoformat(),
+            SANDBOX_OSSFS_MOUNTS_LABEL: '["shared-mount"]',
+        },
+    )
+    scheduler = _ExpirationScheduler(clock=lambda: now + timedelta(minutes=2))
+    client = MagicMock()
+    client.containers.list.return_value = [future, expired]
+    monkeypatch.setattr(docker_service, "_ExpirationScheduler", lambda: scheduler)
+    monkeypatch.setattr(docker_service.docker, "from_env", lambda: client)
+    background_done = threading.Event()
+
+    def expire(service, sandbox_id, fallback_mount_keys):
+        if sandbox_id == "expired":
+            assert not scheduler._workers
+            assert fallback_mount_keys == ["shared-mount"]
+            assert service._ossfs_mount_ref_counts["shared-mount"] == 2
+        else:
+            assert sandbox_id == "future"
+            background_done.set()
+
+    monkeypatch.setattr(DockerSandboxService, "_expire_sandbox_locked", expire)
+    DockerSandboxService(config=_app_config())
+    assert background_done.wait(5)
 
 
 def test_renew_waits_for_inflight_expiration_before_reporting_success():

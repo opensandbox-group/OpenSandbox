@@ -1,0 +1,348 @@
+# Copyright 2025 The OpenSandbox Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+"""Measure expiration against an isolated Docker daemon on either implementation.
+
+Set OPENSANDBOX_TEST_DOCKER=1 and DOCKER_HOST, and preload python:3.12-slim.
+Keep the daemon idle and run the baseline and candidate sequentially with -s.
+Pass the baseline pytest output as OPENSANDBOX_TTL_BASELINE_METRICS for the
+candidate to enforce the p95 budget for each batch size.
+"""
+
+import json
+import math
+import os
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from queue import Empty, Queue
+from statistics import median
+from uuid import uuid4
+
+import docker
+import pytest
+from docker.errors import NotFound
+
+from opensandbox_server.api.schema import RenewSandboxExpirationRequest
+from opensandbox_server.config import AppConfig, RuntimeConfig
+from opensandbox_server.services.constants import SANDBOX_EXPIRES_AT_LABEL, SANDBOX_ID_LABEL
+from opensandbox_server.services.docker import DockerSandboxService
+from opensandbox_server.services.docker import metadata as docker_metadata
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("OPENSANDBOX_TEST_DOCKER") != "1",
+    reason="requires explicit real Docker opt-in",
+)
+RUN_LABEL = "opensandbox.io/ttl-integration-run"
+WORKER_LIMIT = 4
+METRICS_PREFIX = "TTL_METRICS "
+
+
+@pytest.fixture
+def docker_batch(tmp_path, monkeypatch):
+    assert os.environ.get("DOCKER_HOST"), "DOCKER_HOST must point to the isolated test daemon"
+    client = docker.DockerClient.from_env()
+    run_id = uuid4().hex
+    filters = {"label": f"{RUN_LABEL}={run_id}"}
+    monkeypatch.setattr(docker_metadata, "DEFAULT_STORE_DIR", tmp_path)
+    monkeypatch.setattr(docker, "from_env", lambda: client)
+    try:
+        client.images.get("python:3.12-slim")
+        yield client, run_id, filters
+    finally:
+        for container in client.containers.list(all=True, filters=filters):
+            try:
+                container.remove(force=True)
+            except NotFound:
+                pass
+        client.close()
+
+
+def seed_sandbox(client, run_id, index, expires_at):
+    # Seed the same managed container format for both revisions. This keeps
+    # execd bootstrap and image pulls out of the expiration measurement.
+    sandbox_id = f"ttl-{run_id}-{index}"
+    container = client.containers.run(
+        "python:3.12-slim",
+        ["sleep", "600"],
+        name=f"sandbox-{sandbox_id}",
+        labels={
+            SANDBOX_ID_LABEL: sandbox_id,
+            SANDBOX_EXPIRES_AT_LABEL: expires_at.isoformat(),
+            RUN_LABEL: run_id,
+        },
+        network_mode="none",
+        detach=True,
+    )
+    return sandbox_id, container
+
+
+def new_service():
+    return DockerSandboxService(
+        config=AppConfig(runtime=RuntimeConfig(type="docker", execd_image="unused"))
+    )
+
+
+def renew(service, sandbox_id, expires_at):
+    response = service.renew_expiration(
+        sandbox_id, RenewSandboxExpirationRequest(expires_at=expires_at)
+    )
+    assert response.expires_at == expires_at
+
+
+def process_thread_count():
+    tasks = Path("/proc/self/task")
+    return len(os.listdir(tasks)) if tasks.is_dir() else threading.active_count()
+
+
+def check_budget(metrics):
+    assert metrics["ttl_threads"] <= WORKER_LIMIT
+    assert metrics["peak_docker_api_calls"] <= WORKER_LIMIT
+    baseline_path = os.environ.get("OPENSANDBOX_TTL_BASELINE_METRICS")
+    if baseline_path and metrics["batch"] == "simultaneous":
+        baselines = []
+        for line in Path(baseline_path).read_text(encoding="utf-8").splitlines():
+            if METRICS_PREFIX in line:
+                record = json.loads(line.split(METRICS_PREFIX, 1)[1])
+                if record["size"] == metrics["size"] and record["batch"] == metrics["batch"]:
+                    assert record["implementation"] == "timer"
+                    baselines.append(record["p95_destroy_delay_seconds"])
+        assert len(baselines) == 3, "expected three matching baseline rounds"
+        assert metrics["p95_destroy_delay_seconds"] <= max(5, median(baselines) * 1.2)
+
+
+@pytest.mark.parametrize("size", [32, 128])
+@pytest.mark.parametrize("batch", ["staggered", "simultaneous"])
+@pytest.mark.parametrize("round_number", [1, 2, 3])
+def test_expiration_batch(docker_batch, monkeypatch, size, batch, round_number):
+    client, run_id, filters = docker_batch
+    provisional = datetime.now(timezone.utc) + timedelta(minutes=10)
+    sandboxes = [seed_sandbox(client, run_id, index, provisional) for index in range(size)]
+    events = Queue()
+    stream = client.events(
+        since=int(time.time()),
+        decode=True,
+        filters={
+            **filters,
+            "type": "container",
+            "event": "destroy",
+        },
+    )
+
+    def collect_events():
+        for event in stream:
+            events.put(event)
+
+    reader = threading.Thread(target=collect_events, daemon=True)
+    reader.start()
+    stop_sampling = threading.Event()
+    sampling_started = threading.Event()
+    idle_threads = 0
+    peak_threads = 0
+
+    def sample_threads():
+        nonlocal idle_threads, peak_threads
+        idle_threads = peak_threads = process_thread_count()
+        sampling_started.set()
+        while not stop_sampling.wait(0.005):
+            peak_threads = max(peak_threads, process_thread_count())
+
+    sampler = threading.Thread(target=sample_threads, daemon=True)
+    sampler.start()
+    service = None
+    in_expiration = threading.local()
+    api_lock = threading.Lock()
+    active_api_calls = 0
+    peak_api_calls = 0
+    send = client.api.send
+
+    def tracked_send(*args, **kwargs):
+        nonlocal active_api_calls, peak_api_calls
+        if not getattr(in_expiration, "active", False):
+            return send(*args, **kwargs)
+        with api_lock:
+            active_api_calls += 1
+            peak_api_calls = max(peak_api_calls, active_api_calls)
+        try:
+            return send(*args, **kwargs)
+        finally:
+            with api_lock:
+                active_api_calls -= 1
+
+    try:
+        assert sampling_started.wait(5)
+        service = new_service()
+        expire = service._expire_sandbox_locked
+
+        def tracked_expire(*args, **kwargs):
+            in_expiration.active = True
+            try:
+                return expire(*args, **kwargs)
+            finally:
+                in_expiration.active = False
+
+        monkeypatch.setattr(service, "_expire_sandbox_locked", tracked_expire)
+        monkeypatch.setattr(client.api, "send", tracked_send)
+        first_deadline = datetime.now(timezone.utc) + timedelta(seconds=8)
+        expected = {}
+        for index, (sandbox_id, container) in enumerate(sandboxes):
+            offset = 0 if batch == "simultaneous" else 4 * index / size
+            expires_at = first_deadline + timedelta(seconds=offset)
+            renew(service, sandbox_id, expires_at)
+            expected[container.id] = expires_at.timestamp()
+        assert datetime.now(timezone.utc) < first_deadline, "batch setup exceeded the TTL lead time"
+
+        destroys = {}
+        collect_until = max(expected.values()) + 45
+        for _ in range(size):
+            try:
+                event = events.get(timeout=max(0.01, collect_until - time.time()))
+            except Empty:
+                break
+            container_id = event["Actor"]["ID"]
+            assert container_id in expected and container_id not in destroys
+            destroys[container_id] = event["timeNano"] / 1e9
+        delays = sorted(
+            timestamp - expected[container_id] for container_id, timestamp in destroys.items()
+        )
+        missed = size - len(destroys)
+        early = sum(delay < 0 for delay in delays)
+
+        shared_scheduler = hasattr(service, "_expiration_scheduler")
+        metrics = {
+            "implementation": "shared" if shared_scheduler else "timer",
+            "size": size,
+            "batch": batch,
+            "round": round_number,
+            "peak_threads": peak_threads,
+            "ttl_threads": peak_threads - idle_threads,
+            "peak_docker_api_calls": peak_api_calls,
+            "p95_destroy_delay_seconds": (
+                round(delays[math.ceil(size * 0.95) - 1], 6) if not missed else None
+            ),
+            "batch_empty_seconds": (
+                round(max(destroys.values()) - first_deadline.timestamp(), 6)
+                if not missed
+                else None
+            ),
+            "missed": missed,
+            "early": early,
+        }
+        print(METRICS_PREFIX + json.dumps(metrics, sort_keys=True), flush=True)
+        assert missed == 0, "missing main container destroy events"
+        assert early == 0, "a main container was destroyed before its final expiresAt"
+        assert client.containers.list(all=True, filters=filters) == []
+        if shared_scheduler:
+            check_budget(metrics)
+    finally:
+        if service is not None:
+            for sandbox_id, _ in sandboxes:
+                service._remove_expiration_tracking(sandbox_id)
+            service.close()
+        stop_sampling.set()
+        sampler.join(5)
+        stream.close()
+        reader.join(5)
+
+
+def test_renew_survives_original_deadline(docker_batch):
+    client, run_id, _ = docker_batch
+    original = datetime.now(timezone.utc) + timedelta(seconds=3)
+    sandbox_id, container = seed_sandbox(client, run_id, 0, original)
+    service = new_service()
+    try:
+        renewed = original + timedelta(seconds=40)
+        renew(service, sandbox_id, renewed)
+        assert datetime.now(timezone.utc) < original
+        time.sleep(max(0, original.timestamp() - time.time()) + 0.5)
+        container.reload()
+        assert container.status == "running"
+        assert service._metadata_store.get_expiration(sandbox_id) == renewed.isoformat()
+        service.delete_sandbox(sandbox_id)
+    finally:
+        service.close()
+
+
+def test_restart_recovers_expired_and_renewed_sandboxes(docker_batch, tmp_path):
+    client, run_id, _ = docker_batch
+    original = datetime.now(timezone.utc) + timedelta(seconds=6)
+    expired_id, expired = seed_sandbox(client, run_id, 0, original)
+    renewed_id, renewed = seed_sandbox(client, run_id, 1, original)
+    renewed_until = original + timedelta(seconds=60)
+    # A subprocess drops all outstanding background work, including baseline
+    # timers, while keeping the same Docker daemon and on-disk overrides.
+    program = """
+import sys
+from datetime import datetime
+from pathlib import Path
+
+from docker.errors import NotFound
+from opensandbox_server.api.schema import RenewSandboxExpirationRequest
+from opensandbox_server.config import AppConfig, RuntimeConfig
+from opensandbox_server.services.docker import DockerSandboxService
+from opensandbox_server.services.docker import metadata
+
+phase, path, expired_id, renewed_id, renewed_until = sys.argv[1:]
+metadata.DEFAULT_STORE_DIR = Path(path)
+service = DockerSandboxService(
+    config=AppConfig(runtime=RuntimeConfig(type="docker", execd_image="unused"))
+)
+try:
+    if phase == "renew":
+        service.renew_expiration(
+            renewed_id, RenewSandboxExpirationRequest(expires_at=datetime.fromisoformat(renewed_until))
+        )
+    else:
+        try:
+            service.docker_client.containers.get("sandbox-" + expired_id)
+        except NotFound:
+            pass
+        else:
+            raise AssertionError("an expired sandbox survived startup recovery")
+        assert service.docker_client.containers.get("sandbox-" + renewed_id).status == "running"
+finally:
+    service.close()
+"""
+
+    def run_phase(phase):
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                program,
+                phase,
+                str(tmp_path),
+                expired_id,
+                renewed_id,
+                renewed_until.isoformat(),
+            ],
+            check=True,
+            timeout=30,
+        )
+
+    run_phase("renew")
+    assert datetime.now(timezone.utc) < original
+    time.sleep(max(0, original.timestamp() - time.time()) + 0.5)
+    expired.reload()
+    renewed.reload()
+    assert expired.status == renewed.status == "running"
+    run_phase("restore")
+    with pytest.raises(NotFound):
+        expired.reload()
+    renewed.reload()
+    assert renewed.status == "running"

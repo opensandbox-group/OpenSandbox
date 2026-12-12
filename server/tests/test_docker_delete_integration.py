@@ -24,6 +24,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from threading import Event
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -54,7 +55,7 @@ def wait_http(url):
             with urllib.request.urlopen(url, timeout=1) as response:
                 assert response.status == 200
                 return
-        except (urllib.error.URLError, TimeoutError):
+        except (urllib.error.URLError, ConnectionError, TimeoutError):
             if time.monotonic() >= deadline:
                 raise
             time.sleep(0.05)
@@ -113,8 +114,7 @@ require('http').createServer((req, res) => {{
         containers.append(app)
         yield service, client, sandbox_id, app, sidecar, collector_url, volume
     finally:
-        for timer in list(service._expiration_timers.values()):
-            timer.cancel()
+        service.close()
         for container in reversed(containers):
             try:
                 container.remove(force=True)
@@ -179,18 +179,16 @@ def test_delete_failure_preserves_dependencies(sandbox_pair, operation):
 
 
 def test_ttl_remove_failure_retains_resources_and_retries(sandbox_pair):
-    from threading import Timer
-
     service, client, sandbox_id, app, sidecar, _, volume = sandbox_pair
     expiration = datetime.now(timezone.utc) - timedelta(seconds=1)
     service._metadata_store.set_expiration(sandbox_id, expiration)
-    scheduled = []
+    cleaned = Event()
+    original_delete = service._metadata_store.delete
 
-    def timer_factory(*args, **kwargs):
-        timer = Timer(*args, **kwargs)
-        timer.start = lambda: None
-        scheduled.append(timer)
-        return timer
+    def observe_cleanup(cleaned_id):
+        original_delete(cleaned_id)
+        if cleaned_id == sandbox_id:
+            cleaned.set()
 
     original_remove = client.api.remove_container
 
@@ -199,15 +197,15 @@ def test_ttl_remove_failure_retains_resources_and_retries(sandbox_pair):
             raise APIError("application removal failed")
         return original_remove(container, **kwargs)
 
-    with patch("opensandbox_server.services.docker.docker_service.Timer", side_effect=timer_factory), patch.object(
-        client.api, "remove_container", side_effect=fail_app_remove
-    ):
-        service._expire_sandbox(sandbox_id)
-    assert len(scheduled) == 1
-    sidecar.reload()
-    assert sidecar.status == "running"
-    assert service._metadata_store.get_expiration(sandbox_id) == expiration.isoformat()
-    scheduled[0].function(*scheduled[0].args, **scheduled[0].kwargs)
+    with patch.object(service._metadata_store, "delete", side_effect=observe_cleanup):
+        with patch.object(client.api, "remove_container", side_effect=fail_app_remove):
+            service._expire_sandbox(sandbox_id)
+        app.reload()
+        sidecar.reload()
+        volume.reload()
+        assert sidecar.status == "running"
+        assert service._metadata_store.get_expiration(sandbox_id) == expiration.isoformat()
+        assert cleaned.wait(45), "TTL retry did not finish cleanup"
     assert_removed(client, app, sidecar, volume)
 
 

@@ -70,7 +70,7 @@ class DockerMetadataStore:
 
     def __init__(self, root: Path | None = None) -> None:
         self._root = root or DEFAULT_STORE_DIR
-        # Request threads and expiration timers write the same files; the
+        # Request threads and expiration workers write the same files; the
         # lock keeps each read-modify-write whole.
         self._lock = threading.Lock()
 
