@@ -20,6 +20,8 @@ import posixpath
 from typing import TYPE_CHECKING, Optional
 
 from docker.errors import DockerException, NotFound as DockerNotFound
+from docker.types import Mount
+from docker.utils import version_gte
 from fastapi import HTTPException, status
 
 from opensandbox_server.extensions.keys import (
@@ -134,7 +136,7 @@ class DockerVolumesMixin:
         already have passed ``_validate_volume_definitions``.
 
         Returns the PVC claimName → ``docker volume inspect`` cache (reused by
-        ``_build_volume_binds`` to avoid a second API call) and the names of
+        ``_build_volume_mounts`` to avoid a second API call) and the names of
         Docker named volumes auto-created during validation.
         """
         if not request.volumes:
@@ -219,6 +221,10 @@ class DockerVolumesMixin:
                 },
             )
 
+    def _supports_pvc_subpath_mounts(self) -> bool:
+        api_version = self.docker_client.api._version
+        return isinstance(api_version, str) and version_gte(api_version, "1.45")
+
     def _validate_pvc_volume(self, volume) -> tuple[dict, bool]:
         """
         Docker-specific validation for the PVC (named volume) backend.
@@ -227,11 +233,9 @@ class DockerVolumesMixin:
         ``pvc.claimName`` is used as the Docker volume name.  The volume must
         already exist unless ``createIfNotExists`` auto-creates it.
 
-        When ``subPath`` is specified, the volume must use the ``local`` driver
-        so that the host-side ``Mountpoint`` is a real filesystem path.  The
-        resolved path (``Mountpoint + subPath``) is validated for path-traversal
-        safety but *not* for existence, because the Mountpoint directory is
-        typically owned by root and may not be stat-able by the server process.
+        When ``subPath`` is specified, the volume must use the ``local`` driver.
+        Docker API 1.45+ resolves subpaths in the mounted volume. Older engines
+        use a bind mount whose source is checked against the volume Mountpoint.
 
         Returns the ``docker volume inspect`` result dict and whether the
         volume was auto-created by this call.  Raises ``HTTPException`` when
@@ -301,6 +305,10 @@ class DockerVolumesMixin:
                         ),
                     },
                 )
+
+            if self._supports_pvc_subpath_mounts():
+                # Docker resolves the subpath within the mounted volume on the daemon host.
+                return vol_info, auto_created
 
             mountpoint = vol_info.get("Mountpoint", "")
             if not mountpoint:
@@ -383,29 +391,19 @@ class DockerVolumesMixin:
 
         return vol_info, auto_created
 
-    def _build_volume_binds(
+    def _build_volume_mounts(
         self,
         volumes: Optional[list],
         pvc_inspect_cache: Optional[dict[str, dict]] = None,
-    ) -> list[str]:
-        """
-        Convert Volume definitions into Docker bind/volume mount specs.
-
-        Formats:
-        - ``host``: ``/host/path[/subPath]:/container/path:ro|rw`` bind mount.
-        - ``pvc`` (no subPath): ``claimName:/container/path:ro|rw`` — Docker
-          treats a non-absolute source as a named volume reference.
-        - ``pvc`` (with subPath): bind of the volume's host Mountpoint plus
-          subPath, resolved from ``pvc_inspect_cache`` (populated by
-          ``_validate_volumes``, avoiding a redundant API call and the
-          validation-to-bind race window).
-        - ``ossfs``: bind of the runtime-mounted OSSFS host path.
-        """
+    ) -> tuple[list[str], list[Mount]]:
+        """Build Docker HostConfig binds and named-volume subpath mounts."""
         if not volumes:
-            return []
+            return [], []
 
         cache = pvc_inspect_cache or {}
         binds: list[str] = []
+        mounts: list[Mount] = []
+        supports_subpath_mounts = self._supports_pvc_subpath_mounts()
         for volume in volumes:
             container_path = volume.mount_path
             mode = "ro" if volume.read_only else "rw"
@@ -419,24 +417,31 @@ class DockerVolumesMixin:
                 binds.append(f"{host_path}:{container_path}:{mode}")
 
             elif volume.pvc is not None:
-                if volume.sub_path:
-                    # Validation already ensured the driver is "local" and the
-                    # resolved path is safe.
+                if not volume.sub_path:
+                    binds.append(f"{volume.pvc.claim_name}:{container_path}:{mode}")
+                elif supports_subpath_mounts:
+                    mount = Mount(
+                        source=volume.pvc.claim_name,
+                        target=container_path,
+                        type="volume",
+                        read_only=volume.read_only,
+                        no_copy=True,
+                    )
+                    # docker-py 7.1's Mount constructor has no Subpath argument.
+                    mount["VolumeOptions"]["Subpath"] = posixpath.normpath(volume.sub_path)
+                    mounts.append(mount)
+                else:
                     vol_info = cache.get(volume.pvc.claim_name, {})
                     mountpoint = vol_info.get("Mountpoint", "")
                     resolved = posixpath.normpath(
                         posixpath.join(mountpoint, volume.sub_path)
                     )
                     binds.append(f"{resolved}:{container_path}:{mode}")
-                else:
-                    binds.append(
-                        f"{volume.pvc.claim_name}:{container_path}:{mode}"
-                    )
             elif volume.ossfs is not None:
                 _, host_path = self._resolve_ossfs_paths(volume)
                 binds.append(f"{host_path}:{container_path}:{mode}")
 
-        return binds
+        return binds, mounts
 
     def _cleanup_windows_oem_volume(
         self,
