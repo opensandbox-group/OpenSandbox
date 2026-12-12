@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/netip"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -162,8 +163,8 @@ func TestHTTPOriginsAmbiguityAndCapacity(t *testing.T) {
 	now = now.Add(298 * time.Second)
 	require.True(t, scope.Allows(scope.Pin(first), "two.example"))
 	require.False(t, scope.Allows(pin, "one.example"))
-	require.False(t, scope.AllowsAt(first, "two.example", duringOverflow.UnixNano()))
-	require.Equal(t, runtime.GOOS == "linux", scope.AllowsAt(first, "two.example", now.UnixNano()))
+	require.Equal(t, HTTPOriginDenied, scope.CheckAt(first, "two.example", duringOverflow.UnixNano()))
+	require.Equal(t, runtime.GOOS == "linux", scope.CheckAt(first, "two.example", now.UnixNano()) == HTTPOriginAllowed)
 }
 
 func TestHTTPOriginsRequireOneCompleteAddressAnswer(t *testing.T) {
@@ -307,6 +308,49 @@ func TestHTTPOriginsOrderConcurrentReplies(t *testing.T) {
 	require.True(t, scope.Allows(scope.Pin(netip.MustParseAddrPort("192.0.2.2:80")), host))
 }
 
+func TestHTTPOriginsGrantStartsAtConfirmedWrite(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("cross-process accept timestamps use Linux CLOCK_BOOTTIME")
+	}
+	scope := NewHTTPOrigins()
+	var nanos atomic.Int64
+	nanos.Store(100)
+	sampled := make(chan struct{}, 1)
+	scope.now = func() time.Time {
+		now := time.Unix(0, nanos.Load())
+		select {
+		case sampled <- struct{}{}:
+		default:
+		}
+		return now
+	}
+	q, reply := originAnswer(t, "api.example", dns.TypeA, "api.example. 10 IN A 192.0.2.8")
+	w := &blockingOriginWriter{written: make(chan struct{}), resume: make(chan struct{})}
+	done := make(chan struct{})
+	scope.mu.Lock()
+	go func() {
+		defer close(done)
+		new(Proxy).writeForwardedReply(w, q, reply, scope, time.Unix(0, 100))
+	}()
+	<-w.written
+	nanos.Store(200)
+	close(w.resume)
+	// Delay cache installation after WriteMsg returns. An accept in that
+	// interval must still qualify once the confirmed grant is installed.
+	select {
+	case <-sampled:
+	case <-time.After(time.Second):
+		t.Error("grant timestamp was delayed by cache installation")
+	}
+	nanos.Store(300)
+	scope.mu.Unlock()
+	<-done
+	addr := netip.MustParseAddrPort("192.0.2.8:80")
+	require.Equal(t, HTTPOriginDenied, scope.CheckAt(addr, "api.example", 199))
+	require.Equal(t, HTTPOriginDenied, scope.CheckAt(addr, "api.example", 200))
+	require.Equal(t, HTTPOriginAllowed, scope.CheckAt(addr, "api.example", 201))
+}
+
 func TestHTTPOriginsAtAccept(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("cross-process accept timestamps use Linux CLOCK_BOOTTIME")
@@ -317,7 +361,7 @@ func TestHTTPOriginsAtAccept(t *testing.T) {
 	addr := netip.MustParseAddrPort("192.0.2.8:80")
 	q, answer := originAnswer(t, "api.example", dns.TypeA, "api.example. 10 IN A 192.0.2.8")
 	allows := func(accepted time.Time) bool {
-		return scope.AllowsAt(addr, "api.example", accepted.UnixNano())
+		return scope.CheckAt(addr, "api.example", accepted.UnixNano()) == HTTPOriginAllowed
 	}
 
 	// A withheld observation can record an alias but cannot start a grant.
@@ -332,12 +376,12 @@ func TestHTTPOriginsAtAccept(t *testing.T) {
 	accepted := now
 	require.True(t, allows(accepted))
 	require.False(t, allows(now.Add(time.Nanosecond)))
-	require.False(t, limited.AllowsAt(addr, "api.example", accepted.UnixNano()))
+	require.Equal(t, HTTPOriginDenied, limited.CheckAt(addr, "api.example", accepted.UnixNano()))
 
 	scope.replyMu.Lock()
-	duringPublication := allows(accepted)
+	duringPublication := scope.CheckAt(addr, "api.example", accepted.UnixNano())
 	scope.replyMu.Unlock()
-	require.False(t, duringPublication)
+	require.Equal(t, HTTPOriginBusy, duringPublication)
 	now = now.Add(5 * time.Second)
 	scope.observe(q, answer, now)
 	require.True(t, allows(accepted))

@@ -27,11 +27,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
+	"github.com/alibaba/opensandbox/egress/pkg/dnsproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 	"github.com/miekg/dns"
@@ -83,7 +85,15 @@ func TestFastSandboxHTTPOriginUnixAdmission(t *testing.T) {
 	prior = check
 	prior.Revision.DecisionEpoch++
 	require.Equal(t, http.StatusForbidden, call(prior, h.SessionToken))
-	require.False(t, s.permitsHTTPOrigin(os.Getpid()+1, "Bearer "+h.SessionToken, check))
+	require.Equal(t, dnsproxy.HTTPOriginDenied, s.checkHTTPOrigin(os.Getpid()+1, "Bearer "+h.SessionToken, check))
+	for _, lock := range []sync.Locker{&s.policyCommitMu, &s.mu} {
+		func() {
+			lock.Lock()
+			defer lock.Unlock()
+			require.Equal(t, http.StatusServiceUnavailable, call(check, h.SessionToken))
+		}()
+		require.Equal(t, http.StatusNoContent, call(check, h.SessionToken))
+	}
 	setNXDOMAIN(true)
 	reply, _, err := new(dns.Client).Exchange(new(dns.Msg).SetQuestion("api.example.com.", dns.TypeA), addr)
 	require.NoError(t, err)
@@ -158,10 +168,16 @@ func TestFastSandboxHTTPOriginMitmdumpPeer(t *testing.T) {
 	require.NoError(t, os.WriteFile(addon, httpOriginPeerAddon, 0o644))
 
 	s, _, _ := fastSandboxTestServer(t)
+	startSocket := func(path string, bound bool) {
+		t.Setenv(constants.EnvCredentialProxySocket, path)
+		startFastSandboxActiveSocket(t.Context(), s, bound)
+	}
+	allPath := filepath.Join(dir, "all", "active.sock")
+	startSocket(allPath, false)
+	require.Equal(t, http.StatusNotFound, originSocketCaller(t, allPath)(httpOriginCheck{}, ""))
+
 	path := filepath.Join(dir, "vault", "active.sock")
-	_, cleanup, err := credentialvault.StartFastSandboxActiveSocketServer(s.handleCredentialVaultActive, nil, s.httpOriginHandler(), path, int(gid))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, cleanup(context.Background())) })
+	startSocket(path, true)
 
 	probePath := filepath.Join(dir, "probe.sock")
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Net: "unix", Name: probePath})
@@ -169,28 +185,63 @@ func TestFastSandboxHTTPOriginMitmdumpPeer(t *testing.T) {
 	t.Cleanup(func() { _ = listener.Close() })
 	require.NoError(t, os.Chown(probePath, -1, int(gid)))
 	require.NoError(t, os.Chmod(probePath, 0o660))
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
-	running, err := owner.launch(ctx, mitmproxy.Config{ListenPort: constants.DefaultMitmproxyPort, ListenHost: "127.0.0.1", ScriptPaths: []string{addon}}, mitmproxy.Launch)
-	require.NoError(t, err)
+	launch := func() *mitmproxy.Running {
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		child, err := owner.launch(ctx, mitmproxy.Config{ListenPort: constants.DefaultMitmproxyPort, ListenHost: "127.0.0.1", ScriptPaths: []string{addon}}, mitmproxy.Launch)
+		require.NoError(t, err)
+		return child
+	}
+	running := launch()
 	owner.attach(s, running)
-	t.Cleanup(func() {
-		owner.stopDrain()
+	stop := func() {
 		owner.stop(running)
 		require.NoError(t, owner.close(running))
+		running = nil
+	}
+	t.Cleanup(func() {
+		owner.stopDrain()
+		if running != nil {
+			stop()
+		}
 	})
 
 	handoff := &owner.sessions[running].handoff
 	check := installHTTPOriginBinding(t, s, handoff)
 	addr, _ := startOriginTestDNS(t, s, check.Subject)
-	reply, _, err := new(dns.Client).Exchange(new(dns.Msg).SetQuestion(check.Host+".", dns.TypeA), addr)
-	require.NoError(t, err)
-	require.Equal(t, dns.RcodeSuccess, reply.Rcode)
-	require.Eventually(t, func() bool {
-		scope := s.subjectDrain.originsForSubject(check.Subject)
-		return scope != nil && scope.Allows(scope.Pin(check.Destination), check.Host)
-	}, time.Second, time.Millisecond)
+	confirmDNS := func() {
+		require.Eventually(t, func() bool {
+			scope := s.subjectDrain.originsForSubject(check.Subject)
+			return scope != nil && s.httpOriginsForDNS(check.Subject, check.Source, s.reg.EffectivePolicy(check.Subject)) == scope
+		}, time.Second, time.Millisecond, "replayed revision must publish a full DNS scope")
+		reply, _, err := new(dns.Client).Exchange(new(dns.Msg).SetQuestion(check.Host+".", dns.TypeA), addr)
+		require.NoError(t, err)
+		require.Equal(t, dns.RcodeSuccess, reply.Rcode)
+		require.Eventually(t, func() bool {
+			scope := s.subjectDrain.originsForSubject(check.Subject)
+			return scope != nil && scope.Allows(scope.Pin(check.Destination), check.Host)
+		}, time.Second, time.Millisecond)
+	}
+	confirmDNS()
+	check.AcceptedBoot = checkMitmdumpPeer(t, listener, running, uid, check)
+	require.Equal(t, http.StatusForbidden, originSocketCaller(t, path)(check, handoff.SessionToken))
 
+	oldPID := running.Cmd.Process.Pid
+	stop()
+	running = launch()
+	owner.published(running)
+	handoff = &owner.sessions[running].handoff
+	check.Revision = checkMutationInstalled(t, s, handoff, testUID, testFenceR, testFenceA)
+	confirmDNS()
+	check.AcceptedBoot = checkMitmdumpPeer(t, listener, running, uid, check)
+	// Isolate PID rotation from token/ACK rotation using the successor's
+	// otherwise valid evidence and session token.
+	require.NotEqual(t, oldPID, running.Cmd.Process.Pid)
+	require.Equal(t, dnsproxy.HTTPOriginDenied, s.checkHTTPOrigin(oldPID, "Bearer "+handoff.SessionToken, check))
+}
+
+func checkMitmdumpPeer(t *testing.T, listener *net.UnixListener, running *mitmproxy.Running, uid uint32, check httpOriginCheck) int64 {
+	t.Helper()
 	require.NoError(t, listener.SetDeadline(time.Now().Add(5*time.Second)))
 	probe, err := listener.AcceptUnix()
 	require.NoError(t, err)
@@ -215,6 +266,5 @@ func TestFastSandboxHTTPOriginMitmdumpPeer(t *testing.T) {
 	require.LessOrEqual(t, result.BootNanos, after.Nano())
 	require.Equal(t, http.StatusNoContent, result.Status)
 
-	check.AcceptedBoot = result.BootNanos
-	require.Equal(t, http.StatusForbidden, originSocketCaller(t, path)(check, handoff.SessionToken))
+	return result.BootNanos
 }

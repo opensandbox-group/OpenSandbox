@@ -153,34 +153,40 @@ type httpOriginCheck struct {
 	Host         string            `json:"host"`
 }
 
-func (s *fastSandboxPolicyServer) permitsHTTPOrigin(pid int, authorization string, check httpOriginCheck) bool {
-	if pid <= 0 || authorization == "" || !s.policyCommitMu.TryRLock() {
-		return false
+func (s *fastSandboxPolicyServer) checkHTTPOrigin(pid int, authorization string, check httpOriginCheck) dnsproxy.HTTPOriginDecision {
+	if pid <= 0 || authorization == "" {
+		return dnsproxy.HTTPOriginDenied
+	}
+	if !s.policyCommitMu.TryRLock() {
+		return dnsproxy.HTTPOriginBusy
 	}
 	defer s.policyCommitMu.RUnlock()
 	live, ok := s.reg.Resolve(subject.SubjectKey{SourceIP: check.Source})
 	if !ok || live != check.Subject {
-		return false
+		return dnsproxy.HTTPOriginDenied
 	}
 	effective := s.reg.EffectivePolicy(live)
 	if effective == nil || effective.Evaluate(check.Host) != policy.ActionAllow {
-		return false
+		return dnsproxy.HTTPOriginDenied
 	}
 	fence, registered := s.reg.Fence(live)
-	if !registered || !s.mu.TryRLock() {
-		return false
+	if !registered {
+		return dnsproxy.HTTPOriginDenied
+	}
+	if !s.mu.TryRLock() {
+		return dnsproxy.HTTPOriginBusy
 	}
 	defer s.mu.RUnlock()
 	origins := s.currentHTTPOriginsLocked(live, check.Source, fence)
 	if origins == nil {
-		return false
+		return dnsproxy.HTTPOriginDenied
 	}
 	d := s.subjectDrain
 	if d.current.proxyPID != pid || subtle.ConstantTimeCompare([]byte(authorization), []byte("Bearer "+d.current.handoff.SessionToken)) != 1 ||
 		d.acked[live].identity != check.Revision {
-		return false
+		return dnsproxy.HTTPOriginDenied
 	}
-	return origins.AllowsAt(check.Destination, check.Host, check.AcceptedBoot)
+	return origins.CheckAt(check.Destination, check.Host, check.AcceptedBoot)
 }
 
 func (s *fastSandboxPolicyServer) httpOriginHandler() http.Handler {
@@ -200,11 +206,17 @@ func (s *fastSandboxPolicyServer) httpOriginHandler() http.Handler {
 		body := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 		body.DisallowUnknownFields()
 		var check httpOriginCheck
-		if body.Decode(&check) != nil || body.Decode(&struct{}{}) != io.EOF ||
-			!s.permitsHTTPOrigin(credentialvault.ActiveSocketPeerPID(r.Context()), r.Header.Get("Authorization"), check) {
+		if body.Decode(&check) != nil || body.Decode(&struct{}{}) != io.EOF {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		w.WriteHeader(http.StatusNoContent)
+		switch s.checkHTTPOrigin(credentialvault.ActiveSocketPeerPID(r.Context()), r.Header.Get("Authorization"), check) {
+		case dnsproxy.HTTPOriginAllowed:
+			w.WriteHeader(http.StatusNoContent)
+		case dnsproxy.HTTPOriginBusy:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			w.WriteHeader(http.StatusForbidden)
+		}
 	})
 }

@@ -110,17 +110,25 @@ func (o *HTTPOrigins) Allows(pin HTTPDestination, host string) bool {
 	return host != "" && strings.EqualFold(pin.lease.host, host) && asciiHost(host)
 }
 
-// AllowsAt checks the association for a connection accepted by a trusted
-// listener in the same Linux time namespace. The timestamp uses CLOCK_BOOTTIME
-// nanoseconds and must follow publication of the first continuous grant.
-func (o *HTTPOrigins) AllowsAt(original netip.AddrPort, host string, acceptedBoot int64) bool {
+// HTTPOriginDecision distinguishes a pending publication from a settled check.
+type HTTPOriginDecision uint8
+
+const (
+	HTTPOriginDenied HTTPOriginDecision = iota
+	HTTPOriginAllowed
+	HTTPOriginBusy
+)
+
+// CheckAt checks the association for a connection accepted by a trusted
+// listener in the same Linux time namespace. A busy check can be repeated
+// with the same original CLOCK_BOOTTIME timestamp.
+func (o *HTTPOrigins) CheckAt(original netip.AddrPort, host string, acceptedBoot int64) HTTPOriginDecision {
 	if runtime.GOOS != "linux" || acceptedBoot <= 0 || !asciiHost(host) {
-		return false
+		return HTTPOriginDenied
 	}
 	// A reply can reach the client before the writer records its withdrawal.
-	// Share this lock with other checks and fail closed during publication.
 	if !o.replyMu.TryRLock() {
-		return false
+		return HTTPOriginBusy
 	}
 	defer o.replyMu.RUnlock()
 	accepted := time.Unix(0, acceptedBoot)
@@ -128,11 +136,18 @@ func (o *HTTPOrigins) AllowsAt(original netip.AddrPort, host string, acceptedBoo
 	defer o.mu.Unlock()
 	now := o.now()
 	pin := o.pinLocked(original, now)
-	return pin.lease != nil && strings.EqualFold(pin.lease.host, host) &&
-		!accepted.After(now) && accepted.After(pin.lease.grantSince) && accepted.After(o.blockedUntil)
+	if pin.lease != nil && strings.EqualFold(pin.lease.host, host) &&
+		!accepted.After(now) && accepted.After(pin.lease.grantSince) && accepted.After(o.blockedUntil) {
+		return HTTPOriginAllowed
+	}
+	return HTTPOriginDenied
 }
 
 func (o *HTTPOrigins) observe(query, reply *dns.Msg, received time.Time) {
+	// Sample immediately after a successful WriteMsg, before parsing or waiting
+	// on the cache. A pre-write sample could qualify a socket accepted while
+	// the DNS write was still blocked.
+	written := o.now()
 	host, addresses := forwardOrigins(query, reply)
 	if host == "" {
 		return
@@ -143,7 +158,7 @@ func (o *HTTPOrigins) observe(query, reply *dns.Msg, received time.Time) {
 		return
 	}
 	now := o.now()
-	if received.IsZero() || now.IsZero() {
+	if received.IsZero() || written.IsZero() || now.IsZero() {
 		// Without a clock we cannot bound a delivered alias or its expiry.
 		o.byIP = nil
 		return
@@ -164,7 +179,7 @@ func (o *HTTPOrigins) observe(query, reply *dns.Msg, received time.Time) {
 			continue
 		}
 		prior := o.byIP[ip]
-		if prior != nil && now.Before(prior.expires) {
+		if prior != nil && written.Before(prior.expires) {
 			if prior.host != host {
 				// A reused or shared address cannot identify one plaintext
 				// origin. Replacing the lease permanently fences old pins.
@@ -207,7 +222,7 @@ func (o *HTTPOrigins) observe(query, reply *dns.Msg, received time.Time) {
 		}
 		lease := &originLease{host: host, expires: expiry}
 		if !o.withdrawOnly {
-			lease.grantSince = now
+			lease.grantSince = written
 			lease.grantUntil = expiry
 		}
 		o.byIP[ip] = lease
