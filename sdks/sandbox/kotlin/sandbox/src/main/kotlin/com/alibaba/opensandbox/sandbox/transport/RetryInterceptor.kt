@@ -107,9 +107,17 @@ class RetryInterceptor
                     // into a negative value; cap it at OkHttp's limit instead of
                     // collapsing the per-attempt timeouts to ~1ms.
                     val ms = minOf(perAttemptMs, Int.MAX_VALUE.toLong()).toInt()
-                    effectiveChain = effectiveChain.withConnectTimeout(ms, TimeUnit.MILLISECONDS)
-                    effectiveChain = effectiveChain.withReadTimeout(ms, TimeUnit.MILLISECONDS)
-                    effectiveChain = effectiveChain.withWriteTimeout(ms, TimeUnit.MILLISECONDS)
+                    effectiveChain =
+                        effectiveChain.withConnectTimeout(
+                            minOf(chain.connectTimeoutMillis().takeIf { it > 0 } ?: ms, ms),
+                            TimeUnit.MILLISECONDS,
+                        ).withReadTimeout(
+                            minOf(chain.readTimeoutMillis().takeIf { it > 0 } ?: ms, ms),
+                            TimeUnit.MILLISECONDS,
+                        ).withWriteTimeout(
+                            minOf(chain.writeTimeoutMillis().takeIf { it > 0 } ?: ms, ms),
+                            TimeUnit.MILLISECONDS,
+                        )
                 }
 
                 var response: Response? = null
