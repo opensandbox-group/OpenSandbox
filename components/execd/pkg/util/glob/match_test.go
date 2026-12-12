@@ -297,3 +297,24 @@ func compareErrors(a, b error) bool {
 	}
 	return b != nil
 }
+
+// A '!' that does not open "!(...)" is an ordinary character, as in filepath.Match.
+func TestPathMatchLiteralExclamation(t *testing.T) {
+	for _, tt := range []struct {
+		pattern, name string
+		want          bool
+	}{
+		{"report!.txt", "report!.txt", true},
+		{"report!.txt", "report.txt", false},
+		{"*!", "done!", true},
+		{"!", "!", true},
+		{"a!", "a", false},
+		{"!(*.go)", "main.md", true},
+		{"!(*.go)", "main.go", false},
+	} {
+		got, err := PathMatch(tt.pattern, tt.name)
+		if err != nil || got != tt.want {
+			t.Errorf("PathMatch(%q, %q) = %v, %v; want %v, nil", tt.pattern, tt.name, got, err, tt.want)
+		}
+	}
+}

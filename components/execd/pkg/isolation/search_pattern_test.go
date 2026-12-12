@@ -36,3 +36,33 @@ func TestSearchRejectsBadGlobOnEmptyTree(t *testing.T) {
 	_, err = bind.Search(".", "[")
 	require.ErrorIs(t, err, filepath.ErrBadPattern)
 }
+
+// Session search matches names the way the ordinary search route does, so a
+// brace alternative such as *.{go,md} works in every view.
+func TestSearchMatchesBraceAlternatives(t *testing.T) {
+	const pattern = "*.{go,md}"
+	want := []string{"a.go", "b.md"}
+	writeFiles := func(dir string, names ...string) {
+		for _, name := range names {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name), nil, 0o644))
+		}
+	}
+
+	mv := newTestMergedView(t, WorkspaceOverlay)
+	writeFiles(mv.LowerDir, "a.go", "c.txt")
+	writeFiles(mv.UpperDir, "b.md")
+	got, err := mv.Search(".", pattern)
+	require.NoError(t, err)
+	require.Equal(t, want, got, "merged view")
+
+	root := t.TempDir()
+	writeFiles(root, "a.go", "b.md", "c.txt")
+
+	got, err = NewConfinedView(root, uint32(os.Getuid()), uint32(os.Getgid())).Search(root, pattern)
+	require.NoError(t, err)
+	require.Equal(t, want, got, "confined view")
+
+	got, err = NewBindView(root, false, uint32(os.Getuid()), uint32(os.Getgid())).Search(root, pattern)
+	require.NoError(t, err)
+	require.Equal(t, want, got, "bind view")
+}
