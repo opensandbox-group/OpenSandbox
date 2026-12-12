@@ -418,5 +418,63 @@ public sealed class ResolverAuthTests
             listener.Stop();
             await serverTask;
         }
+
+        // A certificate signed by the pinned Root CA with clientAuth-only EKU must be rejected.
+        using var clientOnlyKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var clientOnlyReq = new CertificateRequest("CN=localhost", clientOnlyKey, HashAlgorithmName.SHA256);
+        clientOnlyReq.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+        clientOnlyReq.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new("1.3.6.1.5.5.7.3.2") }, true));
+        clientOnlyReq.CertificateExtensions.Add(san.Build());
+        using var clientOnlyPub = clientOnlyReq.Create(rootCert, now.AddMinutes(-5), now.AddDays(1), new byte[] { 9, 10, 11, 12 });
+        using var clientOnlyCert = clientOnlyPub.CopyWithPrivateKey(clientOnlyKey);
+
+        using var clientOnlyListener = new TcpListener(IPAddress.Loopback, 0);
+        clientOnlyListener.Start();
+        using var clientOnlyCts = new CancellationTokenSource();
+        var clientOnlyTask = Task.Run(async () =>
+        {
+            while (!clientOnlyCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await clientOnlyListener.AcceptTcpClientAsync(clientOnlyCts.Token); }
+                catch { break; }
+
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    using (var ssl = new SslStream(client.GetStream(), false))
+                    {
+                        try
+                        {
+                            await ssl.AuthenticateAsServerAsync(clientOnlyCert, false, SslProtocols.Tls12 | SslProtocols.Tls13, false);
+                            var raw = $"HTTP/1.1 200 OK\r\nContent-Length: {Encoding.UTF8.GetByteCount(jwksBody)}\r\nConnection: close\r\n\r\n{jwksBody}";
+                            await ssl.WriteAsync(Encoding.UTF8.GetBytes(raw));
+                            await ssl.FlushAsync();
+                        }
+                        catch { }
+                    }
+                });
+            }
+        });
+
+        try
+        {
+            var baseUrl = $"https://127.0.0.1:{((IPEndPoint)clientOnlyListener.LocalEndpoint).Port}/v1/credential-vault";
+            using var pinned = new CredentialVaultCallerAuth(new CredentialVaultCallerAuthOptions
+            {
+                JwksBase = baseUrl,
+                ExpectedAudience = aud,
+                CaCertPem = rootCert.ExportCertificatePem(),
+                Now = () => DateTimeOffset.FromUnixTimeSeconds(nowSec),
+            });
+            await FluentActions.Awaiting(() => pinned.VerifyCallerAsync(tok, "sbx-1"))
+                .Should().ThrowAsync<VerifyException>();
+        }
+        finally
+        {
+            clientOnlyCts.Cancel();
+            clientOnlyListener.Stop();
+            await clientOnlyTask;
+        }
     }
 }

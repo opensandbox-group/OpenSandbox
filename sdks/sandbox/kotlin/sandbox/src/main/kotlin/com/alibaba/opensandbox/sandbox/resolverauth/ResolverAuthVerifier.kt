@@ -117,13 +117,21 @@ object ResolverAuthVerifier {
     @JvmStatic
     fun parseKid(kid: String?): ParsedKid? {
         if (kid == null) return null
-        SIDECAR_KID_RE.matchEntire(kid)?.let { m ->
-            return ParsedSidecarKid(kid, m.groupValues[1], m.groupValues[2], m.groupValues[3])
+        if (kid.startsWith("sbx.")) {
+            SIDECAR_KID_RE.matchEntire(kid)?.let { m ->
+                return ParsedSidecarKid(kid, m.groupValues[1], m.groupValues[2], m.groupValues[3])
+            }
+            return null
         }
-        POOL_KID_RE.matchEntire(kid)?.let { m ->
-            val pool = m.groupValues[1]
-            if (pool.length <= MAX_POOL_NAME_LEN) {
-                return ParsedPoolKid(kid, pool, "v${m.groupValues[2]}")
+        if (kid.startsWith("pool.")) {
+            // Bound <pool> length before running Java's recursive regex to prevent StackOverflowError.
+            val vIdx = kid.lastIndexOf(".v")
+            if (vIdx <= 5 || vIdx - 5 > MAX_POOL_NAME_LEN) return null
+            POOL_KID_RE.matchEntire(kid)?.let { m ->
+                val pool = m.groupValues[1]
+                if (pool.length <= MAX_POOL_NAME_LEN) {
+                    return ParsedPoolKid(kid, pool, "v${m.groupValues[2]}")
+                }
             }
         }
         return null
