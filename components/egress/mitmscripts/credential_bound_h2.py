@@ -18,12 +18,14 @@ from dataclasses import dataclass
 from typing import Any
 
 import h2.config
+import h2.connection
 import h2.errors
 import h2.events
 import h2.exceptions
 import h2.stream
 from hyperframe.frame import GoAwayFrame
 from mitmproxy import http
+from mitmproxy.connection import ConnectionState
 from mitmproxy.net.http import status_codes
 from mitmproxy.proxy import commands, events
 from mitmproxy.proxy.layers import http as layers
@@ -80,7 +82,126 @@ class _Request:
     upstream: tuple[Any, Any] | None = None
 
 
-class BoundH2Server(Http2Server):
+def _find_upstream_protocol(owner, client, conn):
+    """Walk owner's child_layer chain and return (has_http_client, protocol)."""
+    node, seen = owner, set()
+    while node is not None and id(node) not in seen:
+        seen.add(id(node))
+        if isinstance(node, (Http1Client, Http2Client)):
+            ok = node.conn is conn and node.context.client is client
+            return ok, (node if ok else None)
+        if type(node) is layers.HttpClient:
+            if node.context.client is not client or node.context.server is not conn:
+                return False, None
+            return True, getattr(node, "child_layer", None)
+        node = getattr(node, "child_layer", None)
+    return False, None
+
+
+def _upstream_cannot_respond(protocol) -> bool:
+    """True when an established upstream protocol connection itself is unusable."""
+    if protocol is None:
+        return False
+    if not (protocol.conn.state & ConnectionState.CAN_READ):
+        return True
+    if type(protocol) is Http2Client:
+        return (
+            protocol.h2_conn.state_machine.state is h2.connection.ConnectionState.CLOSED
+            or protocol._handle_event == protocol.done
+        )
+    return type(protocol) is Http1Client and protocol.state == protocol.done
+
+
+def _has_failed_upstream_establishment(http_layer, client, flow) -> bool:
+    """True when HttpLayer retains a failed upstream dial/TLS/CONNECT for flow."""
+    if flow is None or flow.request is None or flow.server_conn is None:
+        return False
+    spec = layers.GetHttpConnection(
+        (flow.request.host, flow.request.port),
+        flow.request.scheme == "https",
+        flow.server_conn.via,
+        flow.server_conn.transport_protocol,
+    )
+    for conn, owner in http_layer.connections.items():
+        if not spec.connection_spec_matches(conn) or conn in http_layer.waiting_for_establishment:
+            continue
+        has_http_client, protocol = _find_upstream_protocol(owner, client, conn)
+        if conn.error or (has_http_client and protocol is None):
+            return True
+    server = http_layer.context.server
+    return spec.connection_spec_matches(server) and bool(server.error)
+
+
+class _UpstreamRetirementH2Server(Http2Server):
+    """Shared HTTP/2 graceful-retirement mechanics for client tunnels."""
+
+    def __init__(self, context):
+        # Keep the instance-specific validation setting local to this adapter.
+        self.h2_conf = h2.config.H2Configuration(**self.h2_conf_defaults, client_side=False)
+        super().__init__(context)
+        self.goaway_sent = False
+        self.retirement_notice_sent = False
+        self._upstream_retirement_bound: int | None = None
+        self._retired_refused_streams: set[int] = set()
+        self._minimum_serialized_goaway_bound: int | None = None
+
+    def _begin_upstream_retirement(self) -> None:
+        if self._upstream_retirement_bound is None:
+            self._upstream_retirement_bound = self.h2_conn.highest_inbound_stream_id
+
+    def _clamp_goaway_bound(self, last_stream_id: int) -> int:
+        if self._minimum_serialized_goaway_bound is not None:
+            last_stream_id = min(last_stream_id, self._minimum_serialized_goaway_bound)
+        self._minimum_serialized_goaway_bound = last_stream_id
+        return last_stream_id
+
+    def _send_retirement_notice(self, last_stream_id: int):
+        """Queue one advisory NO_ERROR GOAWAY without closing h2's state machine."""
+        if self.retirement_notice_sent and (
+            self._minimum_serialized_goaway_bound is None
+            or last_stream_id >= self._minimum_serialized_goaway_bound
+        ):
+            return
+        if self.h2_conn.state_machine.state is h2.connection.ConnectionState.CLOSED:
+            return
+        bound = self._clamp_goaway_bound(last_stream_id)
+        self.h2_conn._prepare_for_sending(
+            [GoAwayFrame(stream_id=0, last_stream_id=bound, error_code=h2.errors.ErrorCodes.NO_ERROR, additional_data=b"")]
+        )
+        self.retirement_notice_sent = True
+        data = self.h2_conn.data_to_send()
+        if data:
+            yield commands.SendData(self.conn, data)
+
+    def _send_final_goaway(self, last_stream_id: int):
+        """Send final NO_ERROR GOAWAY closing h2's state machine."""
+        bound = self._clamp_goaway_bound(last_stream_id)
+        self.goaway_sent = True
+        self.retirement_notice_sent = True
+        if self.h2_conn.state_machine.state is not h2.connection.ConnectionState.CLOSED:
+            self.h2_conn.close_connection(error_code=h2.errors.ErrorCodes.NO_ERROR, last_stream_id=bound)
+        data = self.h2_conn.data_to_send()
+        if data:
+            yield commands.SendData(self.conn, data)
+
+    def _handle_retired_stream_event(self, event) -> bool:
+        """Refuse new streams and suppress their same-batch/late frames while retiring."""
+        if self._upstream_retirement_bound is None:
+            return False
+        if isinstance(event, h2.events.RequestReceived):
+            self._retired_refused_streams.add(event.stream_id)
+            if not self.is_closed(event.stream_id):
+                self.h2_conn.reset_stream(event.stream_id, h2.errors.ErrorCodes.REFUSED_STREAM)
+            return True
+        stream_id = getattr(event, "stream_id", None)
+        if stream_id is not None and stream_id in self._retired_refused_streams:
+            if isinstance(event, h2.events.DataReceived) and event.flow_controlled_length:
+                self.h2_conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+            return True
+        return False
+
+
+class BoundH2Server(_UpstreamRetirementH2Server):
     """Installed in one not-yet-started HttpLayer client instance slot."""
 
     def __init__(self, context, runtime, http_layer, token):
@@ -94,11 +215,6 @@ class BoundH2Server(Http2Server):
             or token is None
         ):
             raise H2IdentityError("credential proxy: unsupported H2 adapter context")
-        # The upstream class normally shares this configuration across instances.
-        # Keep the instance-specific validation setting local to this adapter.
-        self.h2_conf = h2.config.H2Configuration(
-            **self.h2_conf_defaults, client_side=False
-        )
         super().__init__(context)
         self.runtime = runtime
         self.http_layer = http_layer
@@ -106,11 +222,8 @@ class BoundH2Server(Http2Server):
         self.client_closed = False
         self.failed = False
         self.close_started = False
-        self.goaway_sent = False
-        self.retirement_notice_sent = False
         self._close_commands_sent = False
         self._frozen_goaway_bound = None
-        self._minimum_serialized_goaway_bound = None
         self._pending: dict[int, RequestIdentity] = {}
         self._claimed: dict[int, RequestIdentity] = {}
         self._refused: dict[int, http.HTTPFlow] = {}
@@ -167,6 +280,8 @@ class BoundH2Server(Http2Server):
                 limits = [frame.last_stream_id]
                 if self._frozen_goaway_bound is not None:
                     limits.append(self._frozen_goaway_bound)
+                if self._upstream_retirement_bound is not None:
+                    limits.append(self._upstream_retirement_bound)
                 if serialized_bound is not None:
                     limits.append(serialized_bound)
                 frame.last_stream_id = min(limits)
@@ -179,25 +294,6 @@ class BoundH2Server(Http2Server):
         # An instance attribute shadows the inherited bound method without
         # changing BufferedH2Connection or H2Connection for other connections.
         connection._prepare_for_sending = prepare_for_sending
-
-    def _send_retirement_notice(self, last_stream_id: int):
-        """Queue one advisory NO_ERROR GOAWAY without closing h2's state machine."""
-        if self.retirement_notice_sent:
-            return
-        self.h2_conn._prepare_for_sending(
-            [
-                GoAwayFrame(
-                    stream_id=0,
-                    last_stream_id=last_stream_id,
-                    error_code=h2.errors.ErrorCodes.NO_ERROR,
-                    additional_data=b"",
-                )
-            ]
-        )
-        self.retirement_notice_sent = True
-        data = self.h2_conn.data_to_send()
-        if data:
-            yield commands.SendData(self.conn, data)
 
     def fail_closed(self) -> None:
         """Hook-safe flag; normal layer commands run on the next layer event."""
@@ -280,6 +376,7 @@ class BoundH2Server(Http2Server):
         self._pending.clear()
         self._claimed.clear()
         self._refused.clear()
+        self._retired_refused_streams.clear()
 
     def _forget_identity(self, stream_id) -> None:
         for key, identity in tuple(self._pending.items()):
@@ -299,6 +396,8 @@ class BoundH2Server(Http2Server):
         if isinstance(event, h2.events.RequestReceived):
             if self.failed or self.close_started:
                 return True
+            if self._handle_retired_stream_event(event):
+                return False
             count = len(self._pending) + len(self._claimed) + len(self._refused)
             if count >= self.runtime.registry.request_capacity:
                 # Association overflow is an abnormal close, never a claim that
@@ -328,7 +427,9 @@ class BoundH2Server(Http2Server):
                     )
                     self._pending[id(request)] = identity
                 reply = yield command
-        elif isinstance(event, h2.events.StreamReset):
+        if self._handle_retired_stream_event(event):
+            return False
+        if isinstance(event, h2.events.StreamReset):
             self._forget_identity(event.stream_id)
             record = self._active.get(event.stream_id)
             if record is not None:
@@ -378,13 +479,39 @@ class BoundH2Server(Http2Server):
             return
         if self.failed or self.close_started:
             return
+        upstream_failed = (
+            isinstance(event, layers.ResponseProtocolError)
+            and event.code == status_codes.BAD_GATEWAY
+            and self._upstream_connection_failed(event.stream_id)
+        )
         yield from super()._handle_event(event)
+        if upstream_failed:
+            self._begin_upstream_retirement()
         # The fixed dependency's local error path does not DropStream.
         # Do this only after its normal output commands were consumed.
         if isinstance(event, layers.ResponseProtocolError) and self.is_closed(
             event.stream_id
         ):
             yield from self._drop_stream(event.stream_id)
+
+    def _upstream_connection_failed(self, stream_id: int) -> bool:
+        record = self._active.get(stream_id)
+        if record is None:
+            return False
+        try:
+            association = self._association(record, remember=False)
+        except H2OwnershipError:
+            return False
+        if association is not None:
+            conn, _owner, child, kind, _ours = association
+            if kind == "connecting":
+                return bool(conn.error) or _has_failed_upstream_establishment(
+                    self.http_layer, self.conn, record.flow
+                )
+            return _upstream_cannot_respond(child)
+        return _has_failed_upstream_establishment(
+            self.http_layer, self.conn, record.flow
+        )
 
     def handle_event(self, event):
         self._event_depth += 1
@@ -416,6 +543,7 @@ class BoundH2Server(Http2Server):
         self._pending.clear()
         self._claimed.clear()
         self._refused.clear()
+        self._retired_refused_streams.clear()
 
     def _upstream_child(self, conn, owner):
         if not any(
@@ -583,6 +711,7 @@ class BoundH2Server(Http2Server):
         self._pending.clear()
         self._claimed.clear()
         self._refused.clear()
+        self._retired_refused_streams.clear()
         self._handle_event = self.done
 
     def _request_finished(self, sid, record, upstream_done):
@@ -594,6 +723,18 @@ class BoundH2Server(Http2Server):
             and sid not in self.h2_conn.stream_trailers
             and upstream_done
         )
+
+    def _effective_retirement_bound(self, state) -> int | None:
+        bounds = []
+        if (
+            state is not None
+            and state.fenced
+            and state.frozen_last_stream_id is not None
+        ):
+            bounds.append(state.frozen_last_stream_id)
+        if self._upstream_retirement_bound is not None:
+            bounds.append(self._upstream_retirement_bound)
+        return min(bounds) if bounds else None
 
     def maintenance_needed(self):
         """Read-only wake filter; no task observation or protocol commands.
@@ -609,10 +750,18 @@ class BoundH2Server(Http2Server):
                 or (state.deadline is not None and time.monotonic() >= state.deadline)
                 or any(sid not in self._active for sid in self.h2_conn.stream_trailers)):
             return True
+        retirement_bound = self._effective_retirement_bound(state)
         if (
-            state.fenced
-            and state.frozen_last_stream_id is not None
-            and not self.retirement_notice_sent
+            retirement_bound is not None
+            and self.h2_conn.state_machine.state
+            is not h2.connection.ConnectionState.CLOSED
+            and (
+                not self.retirement_notice_sent
+                or (
+                    self._minimum_serialized_goaway_bound is not None
+                    and retirement_bound < self._minimum_serialized_goaway_bound
+                )
+            )
         ):
             return True
         try:
@@ -629,7 +778,7 @@ class BoundH2Server(Http2Server):
         except H2OwnershipError:
             return True  # normal event dispatch performs the fail-closed transition
         return bool(
-            state.fenced and state.frozen_last_stream_id is not None
+            retirement_bound is not None
             and not self._active and not self._pending and not self._claimed
             and not self._refused and not self.http_layer.streams
             and not self.h2_conn.stream_buffers and not self.h2_conn.stream_trailers
@@ -696,27 +845,11 @@ class BoundH2Server(Http2Server):
             and not self.h2_conn.stream_buffers
             and not self.h2_conn.stream_trailers
         )
-        if (
-            state.fenced
-            and state.frozen_last_stream_id is not None
-            and not drained
-            and not self.retirement_notice_sent
-        ):
-            yield from self._send_retirement_notice(
-                state.frozen_last_stream_id
-            )
-        if (
-            state.fenced
-            and state.frozen_last_stream_id is not None
-            and drained
-        ):
-            self.goaway_sent = True
-            self.retirement_notice_sent = True
-            self.h2_conn.close_connection(
-                error_code=h2.errors.ErrorCodes.NO_ERROR,
-                last_stream_id=state.frozen_last_stream_id,
-            )
-            yield commands.SendData(self.conn, self.h2_conn.data_to_send())
+        retirement_bound = self._effective_retirement_bound(state)
+        if retirement_bound is not None and not drained:
+            yield from self._send_retirement_notice(retirement_bound)
+        if retirement_bound is not None and drained:
+            yield from self._send_final_goaway(retirement_bound)
             yield from self._close_owned()
             return
         if self._wakeup is None:
@@ -728,3 +861,100 @@ class BoundH2Server(Http2Server):
                 return
             self._wakeup = commands.RequestWakeup(_POLL_SECONDS)
             yield self._wakeup
+
+
+class UpstreamFailureH2Server(_UpstreamRetirementH2Server):
+    """Retire stock client H2 tunnels after confirmed upstream connection loss."""
+
+    def __init__(self, context, http_layer):
+        if (
+            type(http_layer) is not layers.HttpLayer
+            or http_layer.context.client is not context.client
+            or context.client.alpn != b"h2"
+        ):
+            raise H2IdentityError("credential proxy: unsupported H2 retirement context")
+        super().__init__(context)
+        if not isinstance(self.h2_conn, BufferedH2Connection) or not hasattr(
+            self.h2_conn, "_prepare_for_sending"
+        ):
+            raise H2IdentityError("credential proxy: unsupported H2 connection type")
+        self.http_layer = http_layer
+        self.client_closed = False
+        self.upstream_failure_retired = False
+        self._event_depth = 0
+
+    def _upstream_connection_failed(self, stream_id: int) -> bool:
+        stream = self.http_layer.streams.get(stream_id)
+        flow = getattr(stream, "flow", None)
+        if not isinstance(stream, layers.HttpStream) or stream.context.client is not self.conn or flow is None:
+            return False
+        conn = flow.server_conn
+        owner = self.http_layer.connections.get(conn)
+        if owner is not None:
+            _, protocol = _find_upstream_protocol(owner, self.conn, conn)
+            if type(protocol) is Http2Client and protocol.conn is conn:
+                ours = protocol.our_stream_id.get(stream_id)
+                if ours is not None and protocol.their_stream_id.get(ours) == stream_id:
+                    return _upstream_cannot_respond(protocol)
+            elif type(protocol) is Http1Client and protocol.conn is conn:
+                if protocol.stream_id == stream_id and protocol.request is flow.request:
+                    return _upstream_cannot_respond(protocol)
+        return _has_failed_upstream_establishment(self.http_layer, self.conn, flow)
+
+    def _upstream_retirement_ready(self) -> bool:
+        return (
+            self._upstream_retirement_bound is not None
+            and not self.http_layer.streams
+            and not self.h2_conn.stream_buffers
+            and not self.h2_conn.stream_trailers
+            and not any(self.is_open_for_us(sid) for sid in self.streams)
+        )
+
+    def handle_h2_event(self, event):
+        if self._handle_retired_stream_event(event):
+            return False
+        return (yield from super().handle_h2_event(event))
+
+    def _handle_event(self, event):
+        if self.client_closed or self.upstream_failure_retired:
+            return
+        upstream_failed = (
+            isinstance(event, layers.ResponseProtocolError)
+            and event.code == status_codes.BAD_GATEWAY
+            and self._upstream_connection_failed(event.stream_id)
+        )
+        yield from super()._handle_event(event)
+        if upstream_failed:
+            self._begin_upstream_retirement()
+        if isinstance(event, layers.ResponseProtocolError) and not self.is_open_for_us(event.stream_id):
+            # Drop the stream now so retirement readiness at _event_depth == 0 does not
+            # observe the HttpStream that HttpStream.handle_protocol_error drops next.
+            self.streams.pop(event.stream_id, None)
+            yield layers.DropStream(event.stream_id)
+
+    def handle_event(self, event):
+        self._event_depth += 1
+        try:
+            if isinstance(event, events.ConnectionClosed) and event.connection is self.conn:
+                self.client_closed = True
+                self._retired_refused_streams.clear()
+            yield from super().handle_event(event)
+        finally:
+            self._event_depth -= 1
+        if (
+            self._event_depth == 0
+            and not self.client_closed
+            and not self.upstream_failure_retired
+            and self._handle_event != self.done
+            and self._upstream_retirement_bound is not None
+        ):
+            if self._upstream_retirement_ready():
+                yield from self._send_final_goaway(self._upstream_retirement_bound)
+                yield from self.close_connection("upstream connection failed")
+            else:
+                yield from self._send_retirement_notice(self._upstream_retirement_bound)
+
+    def close_connection(self, msg):
+        self.upstream_failure_retired = True
+        self._retired_refused_streams.clear()
+        yield from super().close_connection(msg)
