@@ -111,3 +111,20 @@ test("public package exports client-side pool APIs", async () => {
   assert.equal(exportedNames.has("PoolSnapshot"), true);
   assert.equal(exportedNames.has("PoolSandboxPreparer"), true);
 });
+
+test("public package and resolver-auth subpath export ES512 caller auth APIs", async () => {
+  const sdk = await import("../dist/index.js");
+  const subpath = await import("../dist/resolverAuth.js");
+  const declarations = await readFile(new URL("../dist/resolverAuth.d.ts", import.meta.url), "utf8");
+  const exportedNames = exportedDeclarationNames(declarations);
+
+  assert.equal(typeof sdk.CredentialVaultCallerAuth, "function");
+  assert.equal(typeof subpath.CredentialVaultCallerAuth, "function");
+  assert.equal(typeof subpath.JWKSClient, "function");
+  assert.equal(typeof subpath.verifyCredential, "function");
+  assert.equal(typeof subpath.canonicalResolverAudience, "function");
+  assert.equal(subpath.CREDENTIAL_HEADER, "OpenSandbox-Egress-Credential");
+  assert.equal(exportedNames.has("CredentialVaultCallerAuth"), true);
+  assert.equal(exportedNames.has("VerifyError"), true);
+  assert.equal(exportedNames.has("VerifierConfig"), true);
+});
