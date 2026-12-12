@@ -445,6 +445,12 @@ Key Kubernetes-specific configuration sections:
 
 See [Configuration](/getting-started/configuration) for the full reference.
 
+### Run with an arbitrary UID (OpenShift)
+
+The server image sets `HOME=/root` and makes `/root` group-writable, so the default SQLite database at `$HOME/.opensandbox/opensandbox.db` can be created when the pod runs with an arbitrary UID. The process must be in group 0: OpenShift's restricted SCC adds the arbitrary UID to group 0 automatically; on other clusters set `runAsGroup: 0` through `server.podSecurityContext` or `server.containerSecurityContext`. With a non-zero GID and no group-0 membership, the database write is still denied.
+
+If you persist the SQLite database on a volume, make sure the volume stays writable by group 0 across pod restarts, or use PostgreSQL.
+
 ## Components on Kubernetes
 
 | Component | Deployment | Purpose |
