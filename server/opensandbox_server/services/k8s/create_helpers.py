@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable, Dict, Optional
@@ -100,6 +101,11 @@ def _build_create_workload_context(
         raise ValueError("sidecar scan detection requires networkPolicy outside forward mode")
     if attach_egress:
         egress_auth_token = egress_token_factory()
+        supplied_token = (request.extensions or {}).get("poolEgressToken")
+        if supplied_token is not None:
+            if not (request.extensions or {}).get("poolRef") or not re.fullmatch(r"[0-9a-f]{64}", supplied_token):
+                raise ValueError("poolEgressToken requires poolRef and a 32-byte lowercase hex token")
+            egress_auth_token = supplied_token
         annotations[SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY] = egress_auth_token
 
     resource_limits = {}

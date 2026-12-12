@@ -17,6 +17,7 @@ BatchSandbox-based workload provider implementation.
 """
 
 import logging
+import re
 import json
 import shlex
 from copy import deepcopy
@@ -294,6 +295,14 @@ class BatchSandboxProvider(WorkloadProvider):
     ) -> None:
         extensions = request.extensions or {}
         pool_ref = extensions.get("poolRef", "").strip()
+        supplied_token = extensions.get("poolEgressToken")
+        if supplied_token is not None and (
+            not pool_ref or request.network_policy is None or not re.fullmatch(r"[0-9a-f]{64}", supplied_token)
+        ):
+            raise HTTPException(status_code=400, detail={
+                "code": SandboxErrorCodes.INVALID_PARAMETER,
+                "message": "poolEgressToken requires poolRef, networkPolicy and a 32-byte lowercase hex token",
+            })
         prefix = extensions.get(POD_NAME_PREFIX_KEY)
         if prefix is not None:
             template_spec = self.template_manager.get_base_template().get("spec") or {}
@@ -314,18 +323,6 @@ class BatchSandboxProvider(WorkloadProvider):
                     "message": (
                         'Pool mode (extensions.poolRef) is not supported when egress.mode = "forward" '
                         "because pooled pods are pre-created without per-sandbox egress attachment."
-                    ),
-                },
-            )
-        if request.network_policy is not None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "code": SandboxErrorCodes.INVALID_PARAMETER,
-                    "message": (
-                        "networkPolicy cannot be used together with extensions.poolRef "
-                        "because pooled pods are pre-created. Remove 'networkPolicy' "
-                        "from the request or use template mode."
                     ),
                 },
             )
@@ -454,9 +451,12 @@ class BatchSandboxProvider(WorkloadProvider):
                     raise ValueError(
                         'Pool mode (extensions.poolRef) is not supported when egress.mode = "forward".'
                     )
-                raise ValueError(
-                    "Pool mode does not support networkPolicy. "
-                    "Remove 'networkPolicy' from request or use template mode."
+                if egress_settings.network_policy is None or not egress_settings.auth_token:
+                    raise ValueError("Pool egress requires a policy and a nonempty claim token")
+                annotations = dict(annotations or {})
+                annotations["opensandbox.io/egress-auth-token"] = egress_settings.auth_token
+                annotations["sandbox.opensandbox.io/claim-network-policy"] = json.dumps(
+                    egress_settings.network_policy.model_dump(by_alias=True, exclude_none=True)
                 )
             return self._create_workload_from_pool(
                 batchsandbox_name=sandbox_id,

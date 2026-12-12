@@ -109,6 +109,7 @@ func startPolicyServer(
 		liveRevision:      liveRevision,
 		nft:               nft,
 		token:             token,
+		poolMode:          constants.IsTruthy(os.Getenv("OPENSANDBOX_EGRESS_POOL")),
 		enforcementMode:   enforcementMode,
 		nameserverIPs:     nameserverIPs,
 		policyFile:        strings.TrimSpace(policyFile),
@@ -147,9 +148,10 @@ func startPolicyServer(
 		}
 	}
 
-	mux.HandleFunc("/policy", handler.handlePolicy)
-	mux.HandleFunc("/credential-vault", handler.handleCredentialVault)
-	mux.HandleFunc("/credential-vault/", handler.handleCredentialVaultSubresource)
+	mux.HandleFunc("/claim", handler.handleClaim)
+	mux.HandleFunc("/policy", handler.withClaimRead(handler.handlePolicy))
+	mux.HandleFunc("/credential-vault", handler.withClaimRead(handler.handleCredentialVault))
+	mux.HandleFunc("/credential-vault/", handler.withClaimRead(handler.handleCredentialVaultSubresource))
 	mux.HandleFunc("/healthz", handler.handleHealthz)
 	registerScanReadiness(mux, handler.handleHealthz)
 
@@ -223,6 +225,10 @@ type policyServer struct {
 	nft               nftApplier
 	server            *http.Server
 	token             string
+	claimMu           sync.RWMutex
+	poolMode          bool
+	claimID           string
+	claimPolicy       string
 	enforcementMode   string
 	nameserverIPs     []netip.Addr
 	policyFile        string     // optional persistence; experimental owner uses atomicPolicyFile
@@ -1214,6 +1220,9 @@ func (s *policyServer) validateCredentialVaultPolicyUpdate(pol *policy.NetworkPo
 }
 
 func (s *policyServer) authorize(r *http.Request) bool {
+	if s.poolMode && (strings.TrimSpace(s.token) == "" || s.claimID == "") {
+		return false
+	}
 	if s.token == "" {
 		return true
 	}

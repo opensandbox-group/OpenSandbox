@@ -1630,7 +1630,11 @@ export interface components {
          *     optional; when omitted, the server creates a per-allocation task using
          *     `['tail', '-f', '/dev/null']`. The Pool must run task-executor and provide
          *     bootstrap plus execd.
-         *     `snapshotId`, `networkPolicy`, `platform`, `volumes`, and
+         *     `networkPolicy` is supported for DNS-mode pools with authenticated claim binding,
+         *     non-restarting pods and Delete recycling. The optional `extensions.poolEgressToken`
+         *     supplies a fresh 32-byte lowercase hex claim credential; otherwise the server
+         *     generates one. Claim binding must complete before task execution.
+         *     `snapshotId`, `platform`, `volumes`, and
          *     `credentialProxy.enabled` must not be provided together with `poolRef`.
          *
          *     **Note**: API Key authentication is required via the `OPEN-SANDBOX-API-KEY` header.
@@ -1778,9 +1782,8 @@ export interface components {
              *     like a policy-less one until changed): runtime changes go
              *     through the networkpolicy endpoints (handler relay), which
              *     require that registration.
-             *     Not supported together with `extensions.poolRef`; pooled pods are
-             *     pre-created, so the server rejects this combination instead of
-             *     silently ignoring the requested policy.
+             *     With an explicit `extensions.poolRef`, requires a DNS-mode pool with
+             *     authenticated claim binding, non-restarting pods and Delete recycling.
              */
             networkPolicy?: components["schemas"]["NetworkPolicy"];
             /**
