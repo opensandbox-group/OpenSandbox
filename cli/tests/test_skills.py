@@ -548,7 +548,8 @@ class TestSkillCliAlignment:
             _command(["file", "write"])
         )
         assert {"-p", "--pattern", "-o", "--output"} <= _option_names(_command(["file", "search"]))
-        assert {"--mode", "--owner", "--group", "-o", "--output"} <= _option_names(_command(["file", "chmod"]))
+        for command in ("mkdir", "chmod"):
+            assert {"--mode", "--owner", "--group", "-o", "--output"} <= _option_names(_command(["file", command]))
         assert {"--old", "--new", "-o", "--output"} <= _option_names(_command(["file", "replace"]))
 
     def test_network_egress_and_diagnostics_skills_match_cli(self) -> None:
