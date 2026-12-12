@@ -1239,6 +1239,14 @@ paths:
       description: Resume execution of a paused sandbox. Poll GET /sandboxes/{sandboxId} to track state transition through Resuming and eventually Running.
       parameters:
         - $ref: '#/components/parameters/SandboxId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResumeSandboxRequest'
+            example:
+              timeout: 3600
       responses:
         '202':
           description: |
@@ -1249,6 +1257,8 @@ paths:
           headers:
             X-Request-ID:
               $ref: '#/components/headers/XRequestId'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -2641,6 +2651,20 @@ components:
         cpu: "1"
         memory: "512Mi"
         disk: "2Gi"
+    ResumeSandboxRequest:
+      type: object
+      properties:
+        timeout:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - type: 'null'
+          description: |
+            Sandbox lifetime in seconds, starting when the sandbox resumes.
+            Omit this field or set it to null to use the runtime's default resume behavior.
+            A runtime may reject a timeout it does not support or that exceeds its configured limit.
+
     RenewSandboxExpirationRequest:
       type: object
       required: [expiresAt]

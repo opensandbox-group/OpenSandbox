@@ -98,6 +98,7 @@ from .renew_sandbox_expiration_response import RenewSandboxExpirationResponse
 from .renewal_policy import RenewalPolicy
 from .resource_limits import ResourceLimits
 from .resource_requests import ResourceRequests
+from .resume_sandbox_request import ResumeSandboxRequest
 from .sandbox import Sandbox
 from .sandbox_extensions import SandboxExtensions
 from .sandbox_lifecycle import SandboxLifecycle
@@ -191,6 +192,7 @@ __all__ = (
     "RenewSandboxExpirationResponse",
     "ResourceLimits",
     "ResourceRequests",
+    "ResumeSandboxRequest",
     "Sandbox",
     "SandboxExtensions",
     "SandboxLifecycle",
