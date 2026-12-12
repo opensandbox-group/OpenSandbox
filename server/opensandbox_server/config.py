@@ -1648,6 +1648,20 @@ class DockerConfig(BaseModel):
             "volumes. Useful for mounting a private CA certificate into all sandboxes."
         ),
     )
+    log_driver: Optional[str] = Field(
+        default=None,
+        description=(
+            "Docker log driver for sandbox containers and their egress sidecars, as in docker "
+            "run --log-driver (e.g. 'local'). Unset uses the Docker daemon's default driver."
+        ),
+    )
+    log_options: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Options for that log driver, as in docker run --log-opt (e.g. max-size = '20m', "
+            "max-file = '5'). Without log_driver they apply to the daemon's default driver."
+        ),
+    )
 
     @field_validator("pids_limit", mode="after")
     @classmethod

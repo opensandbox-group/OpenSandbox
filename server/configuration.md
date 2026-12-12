@@ -122,6 +122,8 @@ The server-proxied data path (`/sandboxes/{id}/proxy/{port}`) is deprecated: no 
 | `pids_limit` | integer | `4096` | Max PIDs per sandbox container; `0` disables. |
 | `sandbox_env` | table | `{}` | Env vars injected into every sandbox. Create-request keys override these defaults. When configured, `runtime.execd_isolation_config` supplies `EXECD_ISOLATION_CONFIG` regardless of either value. |
 | `sandbox_binds` | string[] | `[]` | Bind mounts for every sandbox (`host:container[:mode]`); prepended to request-derived binds. |
+| `log_driver` | string \| omitted | `null` | Log driver for sandbox containers and their egress sidecars (`docker run --log-driver`, e.g. `local`). Unset uses the daemon's default driver. |
+| `log_options` | table | `{}` | Options for that driver (`docker run --log-opt`), as strings, e.g. `{ "max-size" = "20m", "max-file" = "5" }`. Without `log_driver` they apply to the daemon's default driver. |
 | `port_range_min` / `port_range_max` | integer | `40000` / `60000` | Host port range for bridge-mode allocation. Range must span ≥ 100 ports; each sandbox needs 2–3 ports (3 with egress). |
 | `publish_host` | string | `"0.0.0.0"` | Address Docker publishes sandbox ports on. Use `127.0.0.1` (server on host) or the bridge gateway IP (server in container) to keep ports off public interfaces; the server then reaches sandbox ports at that address. Must be an IPv4 address. |
 

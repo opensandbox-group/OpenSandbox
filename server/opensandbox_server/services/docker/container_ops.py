@@ -20,7 +20,7 @@ from datetime import datetime
 from typing import Any, Dict, Optional
 
 from docker.errors import APIError, DockerException, ImageNotFound
-from docker.types import DeviceRequest
+from docker.types import DeviceRequest, LogConfig
 from fastapi import HTTPException, status
 
 from opensandbox_server.extensions import (
@@ -419,6 +419,17 @@ class DockerContainerOpsMixin:
             opts.append(f"seccomp={docker_cfg.seccomp_profile}")
         return opts
 
+    def _log_config(self) -> Optional[LogConfig]:
+        """Return the ``log_config`` for the configured log driver and options, or None.
+
+        Shared by sandbox containers and their egress sidecars so that ``[docker]
+        log_driver`` / ``log_options`` bound both; None leaves the daemon's default.
+        """
+        docker_cfg = self.app_config.docker
+        if not docker_cfg.log_driver and not docker_cfg.log_options:
+            return None
+        return LogConfig(type=docker_cfg.log_driver or "", config=docker_cfg.log_options)
+
     def _base_host_config_kwargs(
         self,
         mem_limit: Optional[int],
@@ -437,6 +448,9 @@ class DockerContainerOpsMixin:
             host_config_kwargs["security_opt"] = security_opts
         if docker_cfg.drop_capabilities:
             host_config_kwargs["cap_drop"] = docker_cfg.drop_capabilities
+        log_config = self._log_config()
+        if log_config is not None:
+            host_config_kwargs["log_config"] = log_config
         if docker_cfg.pids_limit is not None:
             host_config_kwargs["pids_limit"] = docker_cfg.pids_limit
         if mem_limit is not None:

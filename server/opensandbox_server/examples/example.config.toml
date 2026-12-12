@@ -94,6 +94,11 @@ pids_limit = 4096
 # sandbox_env = { NODE_EXTRA_CA_CERTS = "/etc/ssl/private-ca/root-ca.crt" }
 # Optional: host bind mounts applied to every sandbox container (docker -v syntax)
 # sandbox_binds = ["/opt/certs/root-ca.crt:/etc/ssl/private-ca/root-ca.crt:ro"]
+# Optional: log driver and options for sandbox containers and their egress sidecars
+# (docker run --log-driver / --log-opt); unset uses the daemon's default, often json-file
+# with no size limit
+# log_driver = "local"
+# log_options = { "max-size" = "20m", "max-file" = "5" }
 # Seccomp profile: empty string uses Docker default; set to an absolute path for a custom profile
 seccomp_profile = ""
 

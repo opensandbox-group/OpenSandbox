@@ -85,6 +85,10 @@ pids_limit = 4096
 # sandbox_env = { NODE_EXTRA_CA_CERTS = "/etc/ssl/private-ca/root-ca.crt" }
 # 可选:应用到每个沙箱容器的宿主机 bind 挂载(docker -v 语法)
 # sandbox_binds = ["/opt/certs/root-ca.crt:/etc/ssl/private-ca/root-ca.crt:ro"]
+# 可选:沙箱容器及其 egress sidecar 的日志驱动和选项(docker run --log-driver / --log-opt);
+# 未设置时使用 daemon 的默认值,通常是不限大小的 json-file
+# log_driver = "local"
+# log_options = { "max-size" = "20m", "max-file" = "5" }
 # Seccomp profile: empty string uses Docker default; set to an absolute path for a custom profile
 seccomp_profile = ""
 

@@ -652,6 +652,9 @@ class DockerNetworkingMixin:
             )
         if sidecar_binds:
             base_sidecar_host_config_kwargs["binds"] = sidecar_binds
+        log_config = self._log_config()
+        if log_config is not None:
+            base_sidecar_host_config_kwargs["log_config"] = log_config
 
         def build_sidecar_host_config(*, include_ipv6_sysctls: bool) -> Any:
             sidecar_host_config_kwargs = dict(base_sidecar_host_config_kwargs)

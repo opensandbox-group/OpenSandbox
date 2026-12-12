@@ -224,6 +224,13 @@ def test_docker_pids_limit_keeps_positive_and_rejects_negative():
         config_module.DockerConfig(pids_limit=-1)
 
 
+def test_docker_log_options_must_be_strings_as_docker_takes_them():
+    assert config_module.DockerConfig().log_driver is None
+    assert config_module.DockerConfig().log_options == {}
+    with pytest.raises(ValidationError):
+        config_module.DockerConfig(log_options={"max-file": 5})
+
+
 def test_docker_runtime_disallows_kubernetes_block():
     server_cfg = ServerConfig()
     runtime_cfg = RuntimeConfig(type="docker", execd_image="busybox:latest")

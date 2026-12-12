@@ -1821,6 +1821,68 @@ def test_egress_sidecar_cleanup_wraps_unexpected_lookup_error(mock_docker):
     assert typed_detail["message"] == "Egress sidecar container failed to start."
     mock_client.api.remove_container.assert_called_once_with("sidecar-id", force=True)
 
+
+@pytest.mark.parametrize(
+    ("log_driver", "log_options", "expected"),
+    [
+        (None, {}, None),
+        (
+            "local",
+            {"max-size": "20m", "max-file": "5"},
+            {"Type": "local", "Config": {"max-size": "20m", "max-file": "5"}},
+        ),
+        (None, {"max-size": "20m"}, {"Type": "", "Config": {"max-size": "20m"}}),
+    ],
+)
+@pytest.mark.asyncio
+@patch("opensandbox_server.services.docker.docker_service.docker")
+async def test_log_config_applies_to_sandbox_and_egress_sidecar(
+    mock_docker, log_driver, log_options, expected
+):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    mock_client.api.create_host_config.side_effect = lambda **kwargs: kwargs
+    mock_client.api.create_container.side_effect = [{"Id": "sidecar-id"}, {"Id": "main-id"}]
+    mock_client.containers.get.side_effect = [MagicMock(id="sidecar-id"), MagicMock(id="main-id")]
+    mock_docker.from_env.return_value = mock_client
+
+    cfg = _app_config()
+    cfg.docker.network_mode = "bridge"
+    cfg.docker.log_driver = log_driver
+    cfg.docker.log_options = log_options
+    cfg.egress = EgressConfig(image="egress:latest")
+    service = DockerSandboxService(config=cfg)
+
+    req = CreateSandboxRequest(
+        image=ImageSpec(uri="python:3.11"),
+        timeout=120,
+        resourceLimits=ResourceLimits(root={}),
+        env={},
+        metadata={},
+        entrypoint=["python"],
+        networkPolicy=NetworkPolicy(default_action="deny", egress=[]),
+    )
+
+    with (
+        patch(
+            "opensandbox_server.services.docker.docker_service.allocate_port_bindings",
+            return_value={
+                "44772": ("0.0.0.0", 44772),
+                "8080": ("0.0.0.0", 8080),
+                "18080": ("0.0.0.0", 18080),
+            },
+        ),
+        patch.object(service, "_ensure_image_available"),
+        patch.object(service, "_prepare_sandbox_runtime"),
+        patch.object(service, "_wait_for_egress_sidecar_ready"),
+    ):
+        await service.create_sandbox(req)
+
+    sidecar_call, main_call = mock_client.api.create_container.call_args_list
+    assert sidecar_call.kwargs["host_config"].get("log_config") == expected
+    assert main_call.kwargs["host_config"].get("log_config") == expected
+
+
 @patch("opensandbox_server.services.docker.docker_service.docker")
 def test_egress_sidecar_host_config_sysctls_only_when_egress_disable_ipv6(mock_docker):
     mock_client = MagicMock()
