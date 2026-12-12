@@ -149,7 +149,7 @@ func TestStagedWriteRejectsNonRegularDestination(t *testing.T) {
 
 	err := writeFileStaged(target, []byte("x"), 0o644, false, fileOwner{})
 	require.Error(t, err)
-	assert.ErrorIs(t, err, errNotRegularFile)
+	assert.ErrorIs(t, err, ErrNotRegularFile)
 
 	info, statErr := os.Stat(target)
 	require.NoError(t, statErr)
@@ -538,4 +538,64 @@ func TestMergedView_WriteFilePreservesSetuid(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotZero(t, info.Mode()&os.ModeSetuid, "setuid must survive the session chown")
 	assert.NotZero(t, info.Mode()&os.ModeSetgid, "setgid must survive the session chown")
+}
+
+// A write in overlay mode lands in upper, where it would hide a directory that
+// exists only in lower and everything below it. Refuse it the way a directory
+// in upper is refused.
+func TestMergedView_WriteRefusesLowerOnlyDirectory(t *testing.T) {
+	writers := map[string]func(*MergedView, string) error{
+		"WriteFile": func(mv *MergedView, p string) error {
+			return mv.WriteFile(p, []byte("x"), 0o644)
+		},
+		"WriteFileReader": func(mv *MergedView, p string) error {
+			_, err := mv.WriteFileReader(p, strings.NewReader("x"), 0o644)
+			return err
+		},
+	}
+	for name, write := range writers {
+		t.Run(name, func(t *testing.T) {
+			mv := newTestMergedView(t, WorkspaceOverlay)
+			require.NoError(t, os.MkdirAll(filepath.Join(mv.LowerDir, "d"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(mv.LowerDir, "d", "keep.txt"), []byte("keep"), 0o644))
+
+			err := write(mv, "d")
+			require.ErrorIs(t, err, ErrNotRegularFile)
+
+			info, err := mv.Stat("d")
+			require.NoError(t, err)
+			require.True(t, info.IsDir(), "lower directory hidden by the write")
+			data, err := mv.ReadFile("d/keep.txt")
+			require.NoError(t, err)
+			require.Equal(t, "keep", string(data))
+		})
+	}
+}
+
+// Once the view has deleted the lower directory, the path is free to write.
+func TestMergedView_WriteAllowsDeletedLowerDirectory(t *testing.T) {
+	mv := newTestMergedView(t, WorkspaceOverlay)
+	require.NoError(t, os.MkdirAll(filepath.Join(mv.LowerDir, "d"), 0o755))
+	require.NoError(t, mv.RemoveAll("d"))
+
+	_, err := mv.WriteFileReader("d", strings.NewReader("x"), 0o644)
+	require.NoError(t, err)
+	data, err := mv.ReadFile("d")
+	require.NoError(t, err)
+	require.Equal(t, "x", string(data))
+}
+
+// A lower regular file is still replaced through upper, as before.
+func TestMergedView_WriteShadowsLowerFile(t *testing.T) {
+	mv := newTestMergedView(t, WorkspaceOverlay)
+	require.NoError(t, os.WriteFile(filepath.Join(mv.LowerDir, "f.txt"), []byte("old"), 0o644))
+
+	_, err := mv.WriteFileReader("f.txt", strings.NewReader("new"), 0o644)
+	require.NoError(t, err)
+	data, err := mv.ReadFile("f.txt")
+	require.NoError(t, err)
+	require.Equal(t, "new", string(data))
+	lower, err := os.ReadFile(filepath.Join(mv.LowerDir, "f.txt"))
+	require.NoError(t, err)
+	require.Equal(t, "old", string(lower), "lower file modified")
 }

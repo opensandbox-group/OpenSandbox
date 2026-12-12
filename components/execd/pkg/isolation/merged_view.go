@@ -374,6 +374,9 @@ func (m *MergedView) WriteFile(path string, data []byte, perm os.FileMode) error
 	if err := m.rejectSymlink(upperPath); err != nil {
 		return err
 	}
+	if err := m.rejectLowerNonRegular(rel, path); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(upperPath), 0o755); err != nil {
 		return err
 	}
@@ -401,11 +404,33 @@ func (m *MergedView) WriteFileReader(path string, r io.Reader, perm os.FileMode)
 	if err := m.rejectSymlink(upperPath); err != nil {
 		return 0, err
 	}
+	if err := m.rejectLowerNonRegular(rel, path); err != nil {
+		return 0, err
+	}
 	if err := os.MkdirAll(filepath.Dir(upperPath), 0o755); err != nil {
 		return 0, err
 	}
 
 	return writeReaderStaged(upperPath, r, perm, false, newFileOwner(m.Uid, m.Gid))
+}
+
+// rejectLowerNonRegular refuses a write whose path shows a lower directory or
+// special file. The write lands in upper, where a regular file would hide that
+// entry and everything below it, so it is refused like the same entry in upper
+// (see stagedWrite). A lower regular file or symlink is still replaced through
+// upper, and an entry that upper already holds or hides is left to the write.
+func (m *MergedView) rejectLowerNonRegular(rel, path string) error {
+	if inUpper(m.resolveUpper(rel)) || m.lowerHidden(rel) {
+		return nil
+	}
+	info, err := os.Lstat(m.resolveLower(rel))
+	if err != nil {
+		return nil
+	}
+	if info.Mode()&(os.ModeDir|os.ModeNamedPipe|os.ModeSocket|os.ModeDevice) != 0 {
+		return &os.PathError{Op: "write", Path: path, Err: ErrNotRegularFile}
+	}
+	return nil
 }
 
 // Remove deletes a file. For overlay mode, creates a whiteout to hide

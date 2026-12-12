@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/alibaba/opensandbox/execd/pkg/isolation"
 	"github.com/alibaba/opensandbox/execd/pkg/log"
 	"github.com/alibaba/opensandbox/execd/pkg/runtime"
 	"github.com/alibaba/opensandbox/execd/pkg/vfs"
@@ -329,6 +330,12 @@ func (c *IsolatedSessionController) UploadFile() {
 
 		if _, err := mv.WriteFileReader(filePath, file, perm); err != nil {
 			file.Close()
+			// A directory or FIFO at the path is the caller's mistake, as on
+			// the non-isolated upload route.
+			if errors.Is(err, isolation.ErrNotRegularFile) {
+				c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidFileMetadata, err.Error())
+				return
+			}
 			c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
 			return
 		}
