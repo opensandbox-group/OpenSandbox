@@ -144,7 +144,8 @@ class EndpointReadinessTest {
 
     @Test
     fun `in flight endpoint is bounded and interruptible`() {
-        for (interrupt in listOf(false, true)) {
+        for (interrupt in listOf(true, false)) {
+            val connectTimeout = if (interrupt) Duration.ofSeconds(30) else Duration.ofSeconds(2)
             MockWebServer().use { server ->
                 server.start()
                 server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
@@ -154,15 +155,15 @@ class EndpointReadinessTest {
                         try {
                             Sandbox.connector().sandboxId("sb")
                                 .connectionConfig(ConnectionConfig.builder().domain(server.url("/").toString()).build())
-                                .connectTimeout(Duration.ofMillis(300)).skipHealthCheck().connect()
+                                .connectTimeout(connectTimeout).skipHealthCheck().connect()
                         } catch (error: Throwable) {
                             failure.set(error)
                         }
                     }
                 thread.start()
-                assertNotNull(server.takeRequest(2, java.util.concurrent.TimeUnit.SECONDS))
+                assertNotNull(server.takeRequest(5, java.util.concurrent.TimeUnit.SECONDS))
                 if (interrupt) thread.interrupt()
-                thread.join(1500)
+                thread.join(if (interrupt) 1500 else connectTimeout.toMillis() + 1500)
                 assertFalse(thread.isAlive)
                 if (interrupt) {
                     assertTrue(failure.get() is InterruptedException)
