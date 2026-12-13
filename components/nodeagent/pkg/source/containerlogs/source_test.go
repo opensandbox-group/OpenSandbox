@@ -2840,21 +2840,56 @@ func TestWatchOverflowRecoversOnlyAfterDurableGapAndRescan(t *testing.T) {
 			t.Fatal("ready before rescan delivered the missed record")
 		}
 	}
-	source.reconcile(context.Background(), watcher, fsnotify.ErrEventOverflow)
+	source.reconcile(context.Background(), watcher, true)
 	got, _, err := db.GetSourceStream(streamRef(resource).ID)
 	if err != nil || fatal != nil || !slices.Equal(changes, []bool{true, false}) || !got.HadSourceGaps || !slices.Contains(got.LossReasons, "watch-discontinuity") {
 		t.Fatalf("changes=%v reasons=%v fatal=%v err=%v", changes, got.LossReasons, fatal, err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	source.reconcile(ctx, watcher, fsnotify.ErrEventOverflow)
+	source.reconcile(ctx, watcher, true)
 	if fatal != nil || !slices.Equal(changes, []bool{true, false}) {
 		t.Fatalf("overflow during shutdown: changes=%v fatal=%v", changes, fatal)
 	}
 	checkpoints.failPutSourceCall = checkpoints.putSourceCalls + 1
-	source.reconcile(context.Background(), watcher, fsnotify.ErrEventOverflow)
+	source.reconcile(context.Background(), watcher, true)
 	if fatal == nil || !slices.Equal(changes, []bool{true, false, true}) {
 		t.Fatalf("failed gap write: changes=%v fatal=%v", changes, fatal)
+	}
+}
+
+func TestRepeatedOverflowDuringFinalizationWaitsForCompleteScan(t *testing.T) {
+	db, err := state.Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watcher.Close()
+	resource := testResource(api.Resource{SandboxID: "sb", ClusterName: "cluster", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}, testLogDirectory(t), true)
+	log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+	source := newTestSource(t, sourceConfig{EndedStateRetention: time.Hour}, &fakeView{resources: []streamResource{resource}}, db, log, func(err error) { t.Fatal(err) })
+	source.out = make(chan api.SourceEvent, 1)
+	var changes []bool
+	source.onWatchOverflow = func(active bool) { changes = append(changes, active) }
+	ctx := context.Background()
+	source.reconcile(ctx, watcher, false)
+	watcher.Errors = make(chan error, 2)
+	watcher.Errors <- fsnotify.ErrEventOverflow
+	watcher.Errors <- fsnotify.ErrEventOverflow
+	for range 2 {
+		source.reconcile(ctx, watcher, false)
+		if !slices.Equal(changes, []bool{true}) {
+			t.Fatalf("premature recovery: %v", changes)
+		}
+	}
+	source.reconcile(ctx, watcher, false)
+	got, _, err := db.GetSourceStream(streamRef(resource).ID)
+	if err != nil || len(got.Gaps) != 1 || !slices.Equal(changes, []bool{true, false}) {
+		t.Fatalf("changes=%v gaps=%v err=%v", changes, got.Gaps, err)
 	}
 }
 

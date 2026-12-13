@@ -118,6 +118,7 @@ type containerLogSource struct {
 	cancel                       context.CancelFunc
 	done                         chan struct{}
 	scanCursor                   int
+	overflowScope                string
 	epochID                      string
 	watches                      map[string]watchIdentity
 	pendingRootWatchReplacements map[string]map[string]struct{}
@@ -617,10 +618,10 @@ func (s *containerLogSource) run(ctx context.Context) {
 	}
 	ticker := time.NewTicker(s.cfg.ReconcileInterval)
 	defer ticker.Stop()
-	s.reconcile(ctx, watcher, nil)
+	s.reconcile(ctx, watcher, false)
 	for {
 		var tick time.Time
-		var watchErr error
+		var overflow bool
 		select {
 		case <-ctx.Done():
 			return
@@ -649,7 +650,7 @@ func (s *containerLogSource) run(ctx context.Context) {
 				continue
 			}
 			if errors.Is(err, fsnotify.ErrEventOverflow) {
-				watchErr = err
+				overflow = true
 			} else {
 				if recordErr := s.recordWatchDiscontinuityAll("watch-error-" + uuid.NewString()); recordErr != nil {
 					s.fail(recordErr)
@@ -659,7 +660,7 @@ func (s *containerLogSource) run(ctx context.Context) {
 			}
 		case tick = <-ticker.C:
 		}
-		s.reconcile(ctx, watcher, watchErr)
+		s.reconcile(ctx, watcher, overflow)
 		if !tick.IsZero() {
 			s.flushExpired(ctx, tick)
 		}
@@ -694,29 +695,44 @@ func (s *containerLogSource) recordWatchBatch(events <-chan fsnotify.Event, firs
 	return nil
 }
 
-func (s *containerLogSource) reconcile(ctx context.Context, watcher *fsnotify.Watcher, err error) {
-	if err == nil {
-		err = s.scanAll(ctx, watcher)
+func (s *containerLogSource) recordOverflow(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	recovering := false
-	for errors.Is(err, fsnotify.ErrEventOverflow) {
-		if ctx.Err() != nil {
-			return
-		}
-		if !recovering && s.onWatchOverflow != nil {
+	// Reuse one gap until a complete scan succeeds, including for streams
+	// that start monitoring during an interrupted scan.
+	if s.overflowScope == "" {
+		s.overflowScope = "watch-error-" + uuid.NewString()
+		if s.onWatchOverflow != nil {
 			s.onWatchOverflow(true)
 		}
-		recovering = true
-		s.log.Warnf("container log watch overflow; recording coverage gap and rescanning: %v", err)
-		if err = s.recordWatchDiscontinuityAll("watch-error-" + uuid.NewString()); err != nil {
-			break
-		}
-		err = s.scanAll(ctx, watcher)
+		s.log.Warnf("container log watch overflow; recording coverage gap and rescanning: %v", fsnotify.ErrEventOverflow)
 	}
-	if err != nil {
-		s.fail(err)
-	} else if recovering && s.onWatchOverflow != nil {
-		s.onWatchOverflow(false)
+	return s.recordWatchDiscontinuityAll(s.overflowScope)
+}
+
+func (s *containerLogSource) reconcile(ctx context.Context, watcher *fsnotify.Watcher, overflow bool) {
+	if overflow || s.overflowScope != "" {
+		if err := s.recordOverflow(ctx); err != nil {
+			s.fail(err)
+			return
+		}
+	}
+	if err := s.scanAll(ctx, watcher); err != nil {
+		// Yield to the event loop if finalization encounters another overflow.
+		if errors.Is(err, fsnotify.ErrEventOverflow) {
+			err = s.recordOverflow(ctx)
+		}
+		if err != nil {
+			s.fail(err)
+		}
+		return
+	}
+	if s.overflowScope != "" {
+		s.overflowScope = ""
+		if s.onWatchOverflow != nil {
+			s.onWatchOverflow(false)
+		}
 	}
 }
 
