@@ -97,7 +97,7 @@ if result.ExitCode == nil || *result.ExitCode != 0 {
 }
 ```
 
-Use the low-level client when you need raw SSE events or command status/log APIs. `event.Data` contains JSON; import `encoding/json` and `os` for this example:
+Use the low-level client if you need raw SSE events. `event.Data` contains JSON; import `encoding/json` and `os` for this example:
 
 ```go
 endpoint, err := sandbox.GetEndpoint(ctx, 44772)
@@ -132,7 +132,7 @@ if err != nil {
 }
 ```
 
-`RunCommandRequest.Timeout` is in **milliseconds**. Use this low-level client for `InterruptCommand`, `GetCommandStatus`, and `GetCommandLogs`, which are not exposed as high-level `Sandbox` methods.
+`RunCommandRequest.Timeout` is in **milliseconds**. For background commands, use `Sandbox.GetCommandStatus`, `Sandbox.GetCommandLogs`, and `Sandbox.InterruptCommand` as shown below.
 
 For native execution, replace the request above with the following. On Linux, it prints literal `$HOME` and keeps `hello world` as one argument:
 
