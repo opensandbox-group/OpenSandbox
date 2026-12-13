@@ -452,6 +452,23 @@ func (c *IsolatedSessionController) ReplaceContent() {
 	}
 
 	for file, item := range request {
+		info, err := mv.Stat(file)
+		if err != nil {
+			if os.IsNotExist(err) {
+				c.RespondError(http.StatusNotFound, model.ErrorCodeFileNotFound, err.Error())
+			} else {
+				c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
+			}
+			return
+		}
+		// The overlay view reports a lower-layer symlink without following it;
+		// the read below goes through it as before.
+		if mode := info.Mode().Type(); mode != 0 && mode != os.ModeSymlink {
+			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
+				fmt.Sprintf("path is not a regular file: %s", file))
+			return
+		}
+
 		data, err := mv.ReadFile(file)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -470,12 +487,7 @@ func (c *IsolatedSessionController) ReplaceContent() {
 		}
 
 		newContent := strings.ReplaceAll(contentStr, item.Old, item.New)
-		origInfo, _ := mv.Stat(file)
-		perm := os.FileMode(0o644)
-		if origInfo != nil {
-			perm = origInfo.Mode().Perm()
-		}
-		if err := mv.WriteFile(file, []byte(newContent), perm); err != nil {
+		if err := mv.WriteFile(file, []byte(newContent), info.Mode().Perm()); err != nil {
 			c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
 			return
 		}

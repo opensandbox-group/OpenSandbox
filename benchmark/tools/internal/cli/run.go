@@ -254,12 +254,50 @@ then the worker result); the worker's exit code is propagated (2 = suite or audi
 		if effectiveServer == "" {
 			effectiveServer = defaultServerDomain(prof)
 		}
+		var egressEchoHost string
+		wantsEgressScale := false
+		for _, sn := range suiteNames {
+			if sn == "egress-scale" {
+				wantsEgressScale = true
+				break
+			}
+		}
+		if wantsEgressScale {
+			if prof.Suites.EgressScale != nil && strings.TrimSpace(prof.Suites.EgressScale.EchoServiceHost) != "" {
+				egressEchoHost = strings.TrimSpace(prof.Suites.EgressScale.EchoServiceHost)
+			} else if echoCreator, ok := rem.(interface {
+				EnsureEgressEchoService(ctx context.Context, ns, podName string, targetPort int) (string, func(context.Context) error, error)
+			}); ok {
+				echoPort := 18088
+				if prof.Suites.EgressScale != nil && prof.Suites.EgressScale.EchoListenPort > 0 {
+					echoPort = prof.Suites.EgressScale.EchoListenPort
+				}
+				host, cleanupEcho, echoErr := echoCreator.EnsureEgressEchoService(ctx, ns, podName, echoPort)
+				if echoErr != nil {
+					a.Logger.Warn("failed to provision egress echo service; dataplane echo verification will be skipped", "error", echoErr)
+				} else {
+					egressEchoHost = host
+					a.Logger.Info("provisioned egress echo service for egress-scale", "host", host, "targetPort", echoPort)
+					defer func() {
+						delCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+						defer cancel()
+						if delErr := cleanupEcho(delCtx); delErr != nil {
+							a.Logger.Warn("failed to delete egress echo service", "host", host, "error", delErr)
+						}
+					}()
+				}
+			}
+		}
+
 		workerArgs := []string{
 			"worker", "run",
 			"--profile", runner.DefaultRemoteProfilePath,
 			"--suite", strings.Join(suiteNames, ","),
 			"--output", remoteBundleDir,
 			"--server", effectiveServer,
+		}
+		if egressEchoHost != "" {
+			workerArgs = append(workerArgs, "--egress-echo-host", egressEchoHost)
 		}
 		if apiKey != "" {
 			if err := rem.InjectBytes(ctx, ns, podName, []byte(apiKey), runner.DefaultRemoteAPIKeyPath, 0o600); err != nil {
