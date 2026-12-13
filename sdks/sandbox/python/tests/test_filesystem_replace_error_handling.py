@@ -16,10 +16,17 @@
 import httpx
 import pytest
 
+from opensandbox.adapters.converter.filesystem_model_converter import (
+    FilesystemModelConverter,
+)
 from opensandbox.adapters.filesystem_adapter import FilesystemAdapter
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
-from opensandbox.exceptions import SandboxApiException, SandboxException
+from opensandbox.exceptions import (
+    InvalidArgumentException,
+    SandboxApiException,
+    SandboxException,
+)
 from opensandbox.models.filesystem import ContentReplaceEntry
 from opensandbox.models.sandboxes import SandboxEndpoint
 from opensandbox.sync.adapters.filesystem_adapter import FilesystemAdapterSync
@@ -123,3 +130,70 @@ def test_sync_replace_preserves_json_api_error(status: int) -> None:
         assert exc.value.error.code == "REPLACE_FAILED"
     finally:
         adapter._httpx_client.close()
+
+
+def duplicate_path_entries() -> list[ContentReplaceEntry]:
+    return [
+        ContentReplaceEntry(path="/workspace/app.py", old_content="foo", new_content="bar"),
+        ContentReplaceEntry(path="/workspace/app.py", old_content="x = 1", new_content="x = 2"),
+    ]
+
+
+def _recording_transport(requests: list[httpx.Request]) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"/workspace/app.py": {"replacedCount": 1}})
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.parametrize("detailed", [False, True])
+@pytest.mark.asyncio
+async def test_async_replace_rejects_duplicate_paths_without_request(detailed: bool) -> None:
+    requests: list[httpx.Request] = []
+    adapter = FilesystemAdapter(
+        ConnectionConfig(transport=_recording_transport(requests)),
+        SandboxEndpoint(endpoint="localhost:44772"),
+    )
+    try:
+        with pytest.raises(InvalidArgumentException, match="/workspace/app.py"):
+            if detailed:
+                await adapter.replace_contents_detailed(duplicate_path_entries())
+            else:
+                await adapter.replace_contents(duplicate_path_entries())
+        assert requests == []
+    finally:
+        await adapter._httpx_client.aclose()
+
+
+@pytest.mark.parametrize("detailed", [False, True])
+def test_sync_replace_rejects_duplicate_paths_without_request(detailed: bool) -> None:
+    requests: list[httpx.Request] = []
+    adapter = FilesystemAdapterSync(
+        ConnectionConfigSync(transport=_recording_transport(requests)),
+        SandboxEndpoint(endpoint="localhost:44772"),
+    )
+    try:
+        with pytest.raises(InvalidArgumentException, match="/workspace/app.py"):
+            if detailed:
+                adapter.replace_contents_detailed(duplicate_path_entries())
+            else:
+                adapter.replace_contents(duplicate_path_entries())
+        assert requests == []
+    finally:
+        adapter._httpx_client.close()
+
+
+def test_isolated_replace_body_rejects_duplicate_paths() -> None:
+    with pytest.raises(InvalidArgumentException, match="/workspace/app.py"):
+        FilesystemModelConverter.to_api_isolated_replace_content_body(duplicate_path_entries())
+
+
+def test_replace_body_keeps_distinct_paths() -> None:
+    body = FilesystemModelConverter.to_api_replace_content_body(
+        [
+            ContentReplaceEntry(path="/a", old_content="1", new_content="2"),
+            ContentReplaceEntry(path="/b", old_content="3", new_content="4"),
+        ]
+    )
+    assert body.to_dict() == {"/a": {"old": "1", "new": "2"}, "/b": {"old": "3", "new": "4"}}
