@@ -65,7 +65,10 @@ from opensandbox_server.services.docker import DockerSandboxService, docker_serv
 from opensandbox_server.services.docker.expiration_scheduler import _ExpirationScheduler
 from opensandbox_server.services.docker.metadata import DockerMetadataStore, PendingExpirationCleanup
 from opensandbox_server.services.docker.runtime import SESSION_GATE_SOURCE_PATH
-from opensandbox_server.services.docker.volumes import _MANAGED_VOLUME_ID_LABEL
+from opensandbox_server.services.docker.volumes import (
+    _LEGACY_VOLUME_REFERENCE_FOR_LABEL,
+    _MANAGED_VOLUME_ID_LABEL,
+)
 from opensandbox_server.services.helpers import (
     parse_gpu_request,
     parse_memory_limit,
@@ -2604,38 +2607,59 @@ def test_expiration_stops_container_and_retries_if_cleanup_cannot_be_saved():
         container.remove.assert_not_called()
 
 
-def test_expiration_stops_before_releasing_legacy_volume_in_its_creation_second():
+@pytest.mark.parametrize("mount_kind", ["named", "subpath", "sibling"])
+def test_expiration_records_legacy_volume_reference(mount_kind):
     service = DockerSandboxService(config=_app_config())
     container = _mock_container(
         "sandbox-id", extra_labels={SANDBOX_MANAGED_VOLUMES_LABEL: '["legacy"]'}
     )
-    container.attrs["Mounts"] = [{"Type": "volume", "Name": "legacy"}]
+    mountpoint = "/var/lib/docker/volumes/legacy/_data"
+    if mount_kind == "named":
+        container.attrs["Mounts"] = [{"Type": "volume", "Name": "legacy"}]
+    else:
+        source = f"{mountpoint}/subdir" if mount_kind == "subpath" else f"{mountpoint}-other/subdir"
+        container.attrs["Mounts"] = [{"Type": "bind", "Source": source}]
+    container.attrs["Image"] = "sha256:fixture"
+    holder = MagicMock(id="original-holder-id")
+    holder.attrs = {
+        "Config": {"Labels": {_LEGACY_VOLUME_REFERENCE_FOR_LABEL: "sandbox-id"}},
+        "Mounts": [{"Type": "volume", "Name": "legacy"}],
+    }
     volume = {
-        "CreatedAt": "2026-12-13T08:00:00+08:00",
         "Driver": "local",
+        "Mountpoint": mountpoint,
         "Labels": {SANDBOX_MANAGED_VOLUMES_LABEL: "server"},
     }
     with (
         patch.object(service, "_get_container_by_sandbox_id", return_value=container),
         patch.object(service, "_schedule_expiration") as schedule,
-        patch.object(service.docker_client.api, "inspect_volume", return_value=volume),
-        patch.object(service.docker_client, "info") as info,
+        patch.object(service.docker_client.api, "inspect_volume", return_value=volume) as inspect_volume,
+        patch.object(service.docker_client, "info", return_value={"ID": "test-daemon"}),
+        patch.object(
+            service.docker_client.containers, "get",
+            side_effect=[DockerNotFound("missing"), holder],
+        ),
+        patch.object(service.docker_client.containers, "create", return_value=holder) as create,
     ):
-        info.return_value = {"ID": "test-daemon", "SystemTime": "2026-12-13T00:00:00.999999999Z"}
+        container.remove.side_effect = [APIError("removal failed"), None]
         assert service._expire_sandbox_locked("sandbox-id") is None
         container.kill.assert_called_once_with()
-        container.remove.assert_not_called()
         schedule.assert_called_once()
-        assert service._metadata_store.get_pending_cleanup("sandbox-id") is None
+        if mount_kind == "sibling":
+            container.remove.assert_not_called()
+            create.assert_not_called()
+            assert service._metadata_store.get_pending_cleanup("sandbox-id") is None
+            return
 
         container.attrs["State"]["Running"] = False
-        info.return_value["SystemTime"] = "2026-12-13T00:00:01.000000001Z"
         assert service._expire_sandbox_locked("sandbox-id") is not None
         container.kill.assert_called_once_with()
-        container.remove.assert_called_once_with(force=True)
+        assert container.remove.call_args_list == [call(force=True), call(force=True)]
+        create.assert_called_once()
+        inspect_volume.assert_called_once_with("legacy")
         record = service._metadata_store.get_pending_cleanup("sandbox-id")
         assert record is not None
-        assert record.volume_ids == {"legacy": int(parse_timestamp(volume["CreatedAt"]).timestamp())}
+        assert record.volume_ids == {"legacy": {"container_id": "original-holder-id"}}
 
 
 def test_pause_sandbox_pauses_main_before_egress_sidecar():

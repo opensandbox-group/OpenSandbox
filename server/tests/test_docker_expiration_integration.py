@@ -31,14 +31,14 @@ import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from queue import Empty, Queue
 from statistics import median
 from uuid import uuid4
 
 import docker
 import pytest
-from docker.errors import NotFound
+from docker.errors import APIError, NotFound
 
 from opensandbox_server.api.schema import RenewSandboxExpirationRequest
 from opensandbox_server.config import AppConfig, RuntimeConfig
@@ -52,7 +52,6 @@ from opensandbox_server.services.constants import (
 from opensandbox_server.services.docker import DockerSandboxService
 from opensandbox_server.services.docker import metadata as docker_metadata
 from opensandbox_server.services.docker.networking import EGRESS_SIDECAR_LABEL
-from opensandbox_server.services.helpers import parse_timestamp
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("OPENSANDBOX_TEST_DOCKER") != "1",
@@ -62,6 +61,7 @@ RUN_LABEL = "opensandbox.io/ttl-integration-run"
 WORKER_LIMIT = 4
 METRICS_PREFIX = "TTL_METRICS "
 VOLUME_INSTANCE_ID_LABEL = "opensandbox.io/volume-instance-id"
+LEGACY_VOLUME_REFERENCE_FOR_LABEL = "opensandbox.io/legacy-volume-reference-for"
 
 
 @pytest.fixture
@@ -76,6 +76,10 @@ def docker_batch(tmp_path, monkeypatch):
         client.images.get("python:3.12-slim")
         yield client, run_id, filters
     finally:
+        refs = client.containers.list(all=True, filters={"label": LEGACY_VOLUME_REFERENCE_FOR_LABEL})
+        for ref in refs:
+            if ref.labels[LEGACY_VOLUME_REFERENCE_FOR_LABEL].startswith(f"ttl-{run_id}-"):
+                ref.remove(force=True, v=True)
         for container in client.containers.list(all=True, filters=filters):
             try:
                 container.remove(force=True)
@@ -125,6 +129,18 @@ def create_managed_volume(client, run_id, *, legacy=False, **kwargs):
     if not legacy:
         labels[VOLUME_INSTANCE_ID_LABEL] = uuid4().hex
     return client.volumes.create(labels=labels, **kwargs)
+
+
+def volume_bindings(client, volume, *, subpath=False):
+    source = volume.name
+    if subpath:
+        client.containers.run(
+            "python:3.12-slim", ["mkdir", "-p", "/volume/subdir"],
+            volumes={volume.name: {"bind": "/volume", "mode": "rw"}},
+            network_mode="none", remove=True,
+        )
+        source = str(PurePosixPath(volume.attrs["Mountpoint"]) / "subdir")
+    return {source: {"bind": "/test-volume", "mode": "rw"}}
 
 
 def new_service():
@@ -494,21 +510,21 @@ def test_slow_ossfs_cleanup_leaves_a_worker_for_termination(docker_batch, monkey
         service.close()
 
 
-@pytest.mark.parametrize("legacy", [False, True], ids=["tagged-volumes", "legacy-volumes"])
-def test_restart_recovers_cleanup_backlog_after_shutdown(docker_batch, tmp_path, legacy):
+@pytest.mark.parametrize("volume_kind", ["tagged", "legacy", "legacy-subpath"])
+def test_restart_recovers_cleanup_backlog_after_shutdown(docker_batch, tmp_path, volume_kind):
     client, run_id, filters = docker_batch
     slow_ids = []
     ordinary_ids = []
     provisional = datetime.now(timezone.utc) + timedelta(minutes=10)
     for index in range(WORKER_LIMIT - 1 + 10):
         slow = index < WORKER_LIMIT - 1
-        volume = create_managed_volume(client, run_id, legacy=legacy)
+        volume = create_managed_volume(client, run_id, legacy=volume_kind != "tagged")
         labels = {SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([volume.name])}
         if slow:
             labels[SANDBOX_OSSFS_MOUNTS_LABEL] = json.dumps([f"/mnt/ossfs/{run_id}/{index}"])
         sandbox_id, _ = seed_sandbox(
             client, run_id, index, provisional, extra_labels=labels,
-            volumes={volume.name: {"bind": "/test-volume", "mode": "rw"}},
+            volumes=volume_bindings(client, volume, subpath=volume_kind == "legacy-subpath"),
         )
         (slow_ids if slow else ordinary_ids).append(sandbox_id)
 
@@ -589,8 +605,49 @@ finally:
     assert not client.containers.list(all=True, filters=filters)
     assert len(client.volumes.list(filters=filters)) == len(slow_ids) + len(ordinary_ids)
 
+    if volume_kind != "tagged":
+        volume.reload()
+        created_at = volume.attrs["CreatedAt"]
+        time.sleep(1.05)
+        root = str(PurePosixPath(volume.attrs["Mountpoint"]).parent)
+        client.containers.run(
+            "python:3.12-slim",
+            ["python", "-c", "import os; os.utime('/fixture'); os.utime('/fixture/_data')"],
+            volumes={root: {"bind": "/fixture", "mode": "rw"}},
+            network_mode="none", remove=True,
+        )
+        volume.reload()
+        assert volume.attrs["CreatedAt"] != created_at
+
     run_phase("restore")
     assert not client.volumes.list(filters=filters)
+    assert not client.containers.list(all=True, filters={"label": LEGACY_VOLUME_REFERENCE_FOR_LABEL})
+
+
+def test_expiration_removes_legacy_subpath_volume(docker_batch):
+    client, run_id, _ = docker_batch
+    volume = create_managed_volume(client, run_id, legacy=True)
+    mounts = volume_bindings(client, volume, subpath=True)
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=2)
+    _, app = seed_sandbox(
+        client, run_id, "subpath", expires_at,
+        extra_labels={SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([volume.name])},
+        volumes=mounts,
+    )
+    assert app.attrs["Mounts"][0]["Type"] == "bind"
+    service = new_service()
+    try:
+        wait_for_removal(app, expires_at.timestamp() + 5)
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                volume.reload()
+            except NotFound:
+                break
+            assert time.monotonic() < deadline, "legacy subPath volume was not reclaimed"
+            time.sleep(0.05)
+    finally:
+        service.close()
 
 
 @pytest.mark.parametrize("resource", ["volume", "ossfs"])
@@ -652,7 +709,7 @@ def test_metadata_write_failure_defers_cleanup_but_stops_workload(docker_batch, 
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["tagged", "legacy"])
-def test_restart_preserves_replacement_volume(docker_batch, tmp_path, legacy):
+def test_restart_preserves_replacement_volume(docker_batch, tmp_path, monkeypatch, legacy):
     client, run_id, _ = docker_batch
     volume = create_managed_volume(client, run_id, legacy=legacy)
     service = new_service()
@@ -663,11 +720,7 @@ def test_restart_preserves_replacement_volume(docker_batch, tmp_path, legacy):
             volumes={volume.name: {"bind": "/test-volume", "mode": "rw"}},
         )
         if legacy:
-            created = parse_timestamp(volume.attrs["CreatedAt"]).replace(microsecond=0)
-            wait_until = time.monotonic() + 5
-            while parse_timestamp(client.info()["SystemTime"]).replace(microsecond=0) <= created:
-                assert time.monotonic() < wait_until
-                time.sleep(0.05)
+            time.sleep(1.05)
         assert service._expire_sandbox_locked(sandbox_id) is not None
         with pytest.raises(NotFound):
             app.reload()
@@ -675,8 +728,29 @@ def test_restart_preserves_replacement_volume(docker_batch, tmp_path, legacy):
         service.close()
     record = tmp_path / "_expiration_cleanup" / f"{sandbox_id}.json"
     assert record.exists()
+    volume.reload()
+    original_time = volume.attrs["CreatedAt"]
+    if legacy:
+        refs = client.containers.list(
+            all=True, filters={"label": f"{LEGACY_VOLUME_REFERENCE_FOR_LABEL}={sandbox_id}"}
+        )
+        for ref in refs:
+            with pytest.raises(APIError) as error:
+                volume.remove()
+            assert error.value.status_code == 409
+            ref.remove(v=True)
     volume.remove()
     replacement = create_managed_volume(client, run_id, legacy=legacy, name=volume.name)
+    if legacy:
+        inspect_volume = client.api.inspect_volume
+
+        def report_same_creation_time(name):
+            info = inspect_volume(name)
+            if name == replacement.name:
+                info["CreatedAt"] = original_time
+            return info
+
+        monkeypatch.setattr(client.api, "inspect_volume", report_same_creation_time)
     restored = new_service()
     try:
         deadline = time.monotonic() + 5

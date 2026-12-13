@@ -29,6 +29,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import TypedDict
 from uuid import uuid4
 
 from opensandbox_server.services.constants import (
@@ -53,8 +54,11 @@ _CLEANUP_LABELS = (
     SANDBOX_OSSFS_MOUNTS_LABEL,
 )
 
-# An immutable instance label, or the daemon's creation second for a legacy local volume.
-VolumeIdentity = str | int
+class LegacyVolumeReference(TypedDict):
+    container_id: str
+
+
+VolumeIdentity = str | LegacyVolumeReference
 
 
 @dataclass(frozen=True)
@@ -185,14 +189,18 @@ class DockerMetadataStore:
             or not isinstance(labels, dict) or not isinstance(volume_ids, dict)
         ):
             return None
+        identities: dict[str, VolumeIdentity] = {}
+        for name, identity in volume_ids.items():
+            if isinstance(identity, str) and identity:
+                identities[name] = identity
+            elif isinstance(identity, dict):
+                container_id = identity.get("container_id")
+                if isinstance(container_id, str) and container_id:
+                    identities[name] = {"container_id": container_id}
         return PendingExpirationCleanup(
             daemon_id,
             {key: labels[key] for key in _CLEANUP_LABELS if isinstance(labels.get(key), str)},
-            {
-                name: identity for name, identity in volume_ids.items()
-                if (isinstance(identity, str) and identity)
-                or (type(identity) is int and identity > 0)
-            },
+            identities,
         )
 
     def get_transition_time(self, sandbox_id: str, state: str) -> str | None:

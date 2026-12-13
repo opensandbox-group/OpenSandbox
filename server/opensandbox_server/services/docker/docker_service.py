@@ -60,7 +60,6 @@ from opensandbox_server.services.docker.runtime import (
 )
 from opensandbox_server.services.docker.volumes import (
     DockerVolumesMixin,
-    _docker_timestamp_second,
     _managed_volume_labels,
 )
 from opensandbox_server.services.docker.networking import (
@@ -444,7 +443,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             logger.warning(f"Failed to stop expired sandbox {sandbox_id}: {exc}")
 
         try:
-            self._save_expiration_cleanup(sandbox_id, labels, container.attrs.get("Mounts") or [])
+            volume_ids = self._save_expiration_cleanup(sandbox_id, labels, container)
         except (OSError, DockerException) as exc:
             logger.warning(f"Failed to save expiration cleanup for sandbox {sandbox_id}: {exc}")
             self._schedule_expiration(
@@ -464,48 +463,44 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             return
 
         self._remove_expiration_tracking(sandbox_id)
-        return lambda: self._cleanup_removed_sandbox(sandbox_id, labels)
+        return lambda: self._cleanup_removed_sandbox(
+            sandbox_id, labels, expected_volume_ids=volume_ids
+        )
 
-    def _get_docker_daemon_id(
-        self, volume_ids: dict[str, VolumeIdentity] | None = None
-    ) -> str:
-        info = self.docker_client.info()
-        daemon_id = info.get("ID")
+    def _get_docker_daemon_id(self) -> str:
+        daemon_id = self.docker_client.info().get("ID")
         if not isinstance(daemon_id, str) or not daemon_id:
             raise DockerException("Docker daemon did not report an ID")
-        creation_seconds = [
-            identity for identity in (volume_ids or {}).values() if isinstance(identity, int)
-        ]
-        if creation_seconds:
-            # Docker's local volume clock has second precision. Keep the
-            # container's volume reference until a replacement would get a new timestamp.
-            daemon_second = _docker_timestamp_second(info.get("SystemTime"))
-            if daemon_second is None or daemon_second <= max(creation_seconds):
-                raise DockerException("Docker clock has not passed the legacy volume creation second")
         return daemon_id
 
     def _save_expiration_cleanup(
-        self, sandbox_id: str, labels: dict[str, str], container_mounts: list[dict],
-    ) -> None:
+        self, sandbox_id: str, labels: dict[str, str], container,
+    ) -> dict[str, VolumeIdentity] | None:
         mounts = self._read_cleanup_names(labels, SANDBOX_OSSFS_MOUNTS_LABEL)
         volume_names = self._read_cleanup_names(labels, SANDBOX_MANAGED_VOLUMES_LABEL)
-        volume_ids = self._get_managed_volume_ids(volume_names)
-        legacy_names = {name for name, identity in volume_ids.items() if isinstance(identity, int)}
-        if legacy_names:
-            attached = {mount.get("Name") for mount in container_mounts if mount.get("Type") == "volume"}
-            if unverified := legacy_names - attached:
-                raise DockerException(f"Legacy volumes are not attached: {', '.join(sorted(unverified))}")
+        if not mounts and not volume_names:
+            return None
+
+        existing = self._metadata_store.get_pending_cleanup(sandbox_id)
+        daemon_id = self._get_docker_daemon_id()
+        if existing is not None and existing.daemon_id == daemon_id:
+            # A failed primary removal may be retried after a volume was replaced.
+            # Keep the original identities instead of recording the replacements.
+            return existing.volume_ids
+
+        volume_ids = self._get_expiration_volume_ids(sandbox_id, volume_names, container)
         if mounts or volume_ids:
             # Persist ownership before the container carrying these labels is removed.
             self._metadata_store.set_pending_cleanup(
                 sandbox_id, PendingExpirationCleanup(
-                    self._get_docker_daemon_id(volume_ids), labels, volume_ids
+                    daemon_id, labels, volume_ids
                 )
             )
+        return volume_ids
 
     def _replay_expiration_cleanup(self, sandbox_id: str, cleanup: PendingExpirationCleanup) -> None:
         try:
-            daemon_id = self._get_docker_daemon_id(cleanup.volume_ids)
+            daemon_id = self._get_docker_daemon_id()
         except DockerException as exc:
             logger.warning(f"Failed to verify daemon for sandbox {sandbox_id} cleanup: {exc}")
             self._schedule_expiration(
@@ -516,7 +511,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         if cleanup.daemon_id == daemon_id:
             self._remove_expiration_tracking(sandbox_id)
             self._cleanup_removed_sandbox(
-                sandbox_id, cleanup.labels, expected_volume_ids=cleanup.volume_ids
+                sandbox_id, cleanup.labels, expected_volume_ids=cleanup.volume_ids, replay=True
             )
 
     def _cleanup_missing_expired_sandbox(
@@ -542,6 +537,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
     def _cleanup_removed_sandbox(
         self, sandbox_id: str, labels: dict[str, str], *,
         expected_volume_ids: dict[str, VolumeIdentity] | None = None,
+        replay: bool = False,
     ) -> None:
         cleanup_options = (
             {} if expected_volume_ids is None else {"expected_volume_ids": expected_volume_ids}
@@ -549,7 +545,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         self._cleanup_egress_sidecar(sandbox_id, **cleanup_options)
         if self._jwks_invalidator is not None:
             self._jwks_invalidator(sandbox_id)
-        if expected_volume_ids is None:
+        if not replay:
             self._cleanup_windows_oem_volume(sandbox_id, labels)
         self._release_ossfs_mounts(self._read_cleanup_names(labels, SANDBOX_OSSFS_MOUNTS_LABEL))
         self._cleanup_managed_volumes(

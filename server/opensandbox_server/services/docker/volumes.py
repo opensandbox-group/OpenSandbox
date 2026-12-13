@@ -17,11 +17,13 @@ from __future__ import annotations
 import logging
 import os
 import posixpath
-from datetime import datetime
+from hashlib import sha256
 from typing import TYPE_CHECKING, Optional
 from uuid import uuid4
 
 from docker.errors import DockerException, NotFound as DockerNotFound
+from docker.models.containers import Container
+from docker.types import Mount
 from fastapi import HTTPException, status
 
 from opensandbox_server.extensions.keys import (
@@ -29,11 +31,13 @@ from opensandbox_server.extensions.keys import (
     ISOLATION_UPPER_MOUNT_PATH,
 )
 from opensandbox_server.services.constants import (
+    SANDBOX_ID_LABEL,
     SANDBOX_MANAGED_VOLUMES_LABEL,
     SANDBOX_PLATFORM_OS_LABEL,
     SandboxErrorCodes,
 )
-from opensandbox_server.services.docker.metadata import VolumeIdentity
+from opensandbox_server.services.docker.metadata import LegacyVolumeReference, VolumeIdentity
+from opensandbox_server.services.docker.networking import EGRESS_SIDECAR_LABEL
 from opensandbox_server.services.docker.windows_profile import (
     WINDOWS_OEM_MOUNT_PATH,
     WINDOWS_OEM_VOLUME_PREFIX,
@@ -50,36 +54,29 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _MANAGED_VOLUME_ID_LABEL = "opensandbox.io/volume-instance-id"
+_LEGACY_VOLUME_REFERENCE_FOR_LABEL = "opensandbox.io/legacy-volume-reference-for"
 
 
 def _managed_volume_labels() -> dict[str, str]:
     return {SANDBOX_MANAGED_VOLUMES_LABEL: "server", _MANAGED_VOLUME_ID_LABEL: uuid4().hex}
 
 
-def _docker_timestamp_second(value: str | None) -> int | None:
-    if not isinstance(value, str):
-        return None
-    timestamp = value.replace("Z", "+00:00")
-    seconds, dot, fraction = timestamp.partition(".")
-    if dot:
-        timestamp = seconds + fraction.lstrip("0123456789")
-    try:
-        parsed = datetime.fromisoformat(timestamp)
-    except ValueError:
-        return None
-    if parsed.tzinfo is not None and parsed.year > 1970:
-        return int(parsed.timestamp())
-    return None
+def _legacy_volume_reference_name(sandbox_id: str, volume_name: str) -> str:
+    digest = sha256(volume_name.encode()).hexdigest()[:16]
+    return f"opensandbox-expiration-{sandbox_id}-{digest}"
 
 
-def _volume_identity(volume: dict) -> VolumeIdentity | None:
-    labels = volume.get("Labels") or {}
-    instance_id = labels.get(_MANAGED_VOLUME_ID_LABEL)
-    if isinstance(instance_id, str) and instance_id:
-        return instance_id
-    if volume.get("Driver") == "local":
-        return _docker_timestamp_second(volume.get("CreatedAt"))
-    return None
+def _legacy_volume_is_attached(volume_name: str, volume: dict, mounts: list[dict]) -> bool:
+    mountpoint = volume.get("Mountpoint") or ""
+    root = posixpath.normpath(mountpoint) if posixpath.isabs(mountpoint) else None
+    for mount in mounts:
+        if mount.get("Type") == "volume" and mount.get("Name") == volume_name:
+            return True
+        source = mount.get("Source") or ""
+        if mount.get("Type") == "bind" and root and posixpath.isabs(source):
+            if posixpath.commonpath([posixpath.normpath(source), root]) == root:
+                return True
+    return False
 
 
 def _clean_mount_path(path: str) -> str:
@@ -494,8 +491,10 @@ class DockerVolumesMixin:
                 f"volume {volume_name}: {exc}"
             )
 
-    def _get_managed_volume_ids(self, volume_names: list[str]) -> dict[str, VolumeIdentity]:
-        volume_ids = {}
+    def _get_expiration_volume_ids(
+        self, sandbox_id: str, volume_names: list[str], container: Container,
+    ) -> dict[str, VolumeIdentity]:
+        volume_ids: dict[str, VolumeIdentity] = {}
         for name in volume_names:
             try:
                 volume = self.docker_client.api.inspect_volume(name)
@@ -504,11 +503,65 @@ class DockerVolumesMixin:
             labels = volume.get("Labels") or {}
             if labels.get(SANDBOX_MANAGED_VOLUMES_LABEL) != "server":
                 continue
-            identity = _volume_identity(volume)
-            if identity is None:
-                raise DockerException(f"Cannot identify server-managed volume '{name}'")
-            volume_ids[name] = identity
+            instance_id = labels.get(_MANAGED_VOLUME_ID_LABEL)
+            if isinstance(instance_id, str) and instance_id:
+                volume_ids[name] = instance_id
+                continue
+            mounts = container.attrs.get("Mounts") or []
+            if volume.get("Driver") != "local" or not _legacy_volume_is_attached(name, volume, mounts):
+                raise DockerException(f"Cannot verify attachment of legacy volume '{name}'")
+            volume_ids[name] = self._hold_legacy_volume(sandbox_id, name, container.attrs["Image"])
         return volume_ids
+
+    def _hold_legacy_volume(self, sandbox_id: str, name: str, image: str) -> LegacyVolumeReference:
+        reference_name = _legacy_volume_reference_name(sandbox_id, name)
+        try:
+            holder = self.docker_client.containers.get(reference_name)
+        except DockerNotFound:
+            holder = self.docker_client.containers.create(
+                image,
+                name=reference_name,
+                entrypoint=["/opensandbox-volume-reference"],
+                network_mode="none",
+                labels={
+                    _LEGACY_VOLUME_REFERENCE_FOR_LABEL: sandbox_id,
+                    SANDBOX_ID_LABEL: "",
+                    EGRESS_SIDECAR_LABEL: "",
+                },
+                mounts=[Mount("/volume", name, type="volume", read_only=True, no_copy=True)],
+            )
+        self._verify_legacy_volume_reference(holder, sandbox_id, name)
+        return {"container_id": holder.id}
+
+    @staticmethod
+    def _verify_legacy_volume_reference(holder: Container, sandbox_id: str, name: str) -> None:
+        labels = holder.attrs.get("Config", {}).get("Labels") or {}
+        if (
+            labels.get(_LEGACY_VOLUME_REFERENCE_FOR_LABEL) != sandbox_id
+            or holder.attrs.get("State", {}).get("Running")
+            or not any(
+                mount.get("Type") == "volume" and mount.get("Name") == name
+                for mount in holder.attrs.get("Mounts") or []
+            )
+        ):
+            raise DockerException(f"Invalid cleanup reference for legacy volume '{name}'")
+
+    def _release_legacy_volume(
+        self, sandbox_id: str, name: str, reference: LegacyVolumeReference | None,
+    ) -> bool:
+        identifier = (
+            reference["container_id"] if reference else _legacy_volume_reference_name(sandbox_id, name)
+        )
+        try:
+            holder = self.docker_client.containers.get(identifier)
+            found = holder.id if reference else holder.name
+            if found != identifier:
+                return False
+            self._verify_legacy_volume_reference(holder, sandbox_id, name)
+            holder.remove(v=True)
+        except DockerNotFound:
+            return False
+        return True
 
     def _cleanup_managed_volumes(
         self, sandbox_id: str, volume_names: list[str], *,
@@ -524,6 +577,7 @@ class DockerVolumesMixin:
         for name in volume_names:
             if expected_volume_ids is not None and name not in expected_volume_ids:
                 continue
+            identity = expected_volume_ids[name] if expected_volume_ids is not None else None
             try:
                 vol_info = self.docker_client.api.inspect_volume(name)
                 vol_labels = vol_info.get("Labels") or {}
@@ -533,14 +587,20 @@ class DockerVolumesMixin:
                         "by server, skipping removal"
                     )
                     continue
-                if (
-                    expected_volume_ids is not None
-                    and _volume_identity(vol_info) != expected_volume_ids[name]
-                ):
+                instance_id = vol_labels.get(_MANAGED_VOLUME_ID_LABEL)
+                if isinstance(identity, str) and instance_id != identity:
                     logger.warning(
                         f"sandbox={sandbox_id} | volume '{name}' was replaced, skipping cleanup"
                     )
                     continue
+                if isinstance(identity, dict):
+                    if instance_id or not self._release_legacy_volume(sandbox_id, name, identity):
+                        logger.warning(
+                            f"sandbox={sandbox_id} | legacy volume '{name}' has no matching reference"
+                        )
+                        continue
+                elif identity is None and not instance_id:
+                    self._release_legacy_volume(sandbox_id, name, None)
                 self.docker_client.api.remove_volume(name)
                 logger.info(f"sandbox={sandbox_id} | removed managed volume '{name}'")
             except DockerNotFound:
@@ -548,6 +608,8 @@ class DockerVolumesMixin:
                     f"sandbox={sandbox_id} | managed volume '{name}' already removed"
                 )
             except DockerException as exc:
+                if isinstance(identity, dict):
+                    raise
                 logger.warning(
                     f"sandbox={sandbox_id} | failed to remove managed volume '{name}': {exc}"
                 )
