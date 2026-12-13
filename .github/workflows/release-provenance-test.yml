@@ -1,0 +1,30 @@
+name: Release Provenance Test
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/release-provenance-test.yml'
+      - '.github/workflows/release-preflight.yml'
+      - '.github/workflows/release-umbrella.yml'
+      - 'components/execd/build.sh'
+      - 'manifests/release/create-umbrella-release.sh'
+      - 'manifests/release/umbrella-release.yaml.tmpl'
+      - 'manifests/release/verify-execd-release.sh'
+      - 'manifests/tests/execd-release-provenance.sh'
+
+permissions:
+  contents: read
+
+jobs:
+  execd-release-provenance:
+    name: Verify execd release provenance
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Run release provenance regression
+        run: bash manifests/tests/execd-release-provenance.sh
