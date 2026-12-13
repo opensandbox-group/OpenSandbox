@@ -34,6 +34,8 @@ import (
 var (
 	pauseResumeNamespace = utils.PauseResumeNamespace()
 	registryServiceAddr  = utils.PauseResumeRegistryAddr()
+	registryServiceHost  = "docker-registry." + pauseResumeNamespace + ".svc.cluster.local"
+	usesRegistryService  = registryServiceAddr == registryServiceHost+":5000"
 	registryUsername     = utils.PauseResumeRegistryUser()
 	registryPassword     = utils.PauseResumeRegistryPass()
 )
@@ -122,9 +124,9 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 			g.Expect(output).To(Equal("1"))
 		}, 2*time.Minute).Should(Succeed())
 
-		if utils.IsKind() {
+		if utils.IsKind() && usesRegistryService {
 			By("configuring Kind nodes to pull from the in-cluster registry")
-			Expect(configureKindRegistry(pauseResumeNamespace, registryServiceAddr)).To(Succeed())
+			Expect(configureKindRegistry(pauseResumeNamespace, registryServiceHost, registryServiceAddr)).To(Succeed())
 		}
 	})
 
@@ -908,6 +910,9 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 		})
 
 		It("should retry Failed+ResumeFailed and recover when the snapshot image becomes available", func() {
+			if !usesRegistryService {
+				Skip("the pull outage requires SNAPSHOT_REGISTRY to point to the in-cluster docker-registry Service")
+			}
 			const sandboxName = "test-resume-image-fail"
 
 			By("creating BatchSandbox with template")
@@ -1094,12 +1099,7 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 	})
 })
 
-func configureKindRegistry(namespace, address string) error {
-	host := "docker-registry." + namespace + ".svc.cluster.local"
-	if address != host+":5000" {
-		return nil
-	}
-
+func configureKindRegistry(namespace, host, address string) error {
 	output, err := utils.Run(exec.Command("kubectl", "get", "service", "docker-registry",
 		"-n", namespace, "-o", "jsonpath={.spec.clusterIP}"))
 	if err != nil {
@@ -1128,7 +1128,10 @@ func configureKindRegistry(namespace, address string) error {
 	const configureNode = `set -eu
 config=/etc/containerd/config.toml
 dump=$(containerd config dump)
-hosts_dir=$(printf '%s\n' "$dump" | sed -nE "s/^[[:space:]]*config_path = ['\"]([^'\"]+)['\"].*/\1/p" | head -n 1)
+hosts_dir=$(printf '%s\n' "$dump" | awk -F '["\047]' '
+  /^[[:space:]]*\[/ { registry = /\.registry\]/ }
+  registry && /^[[:space:]]*config_path[[:space:]]*=/ { print $2; exit }
+')
 restart=false
 if [ -z "$hosts_dir" ]; then
   hosts_dir=/etc/containerd/certs.d
@@ -1136,7 +1139,33 @@ if [ -z "$hosts_dir" ]; then
   if grep -Eq '^[[:space:]]*version[[:space:]]*=[[:space:]]*3([[:space:]]|$)' "$config"; then
     plugin=io.containerd.cri.v1.images
   fi
-  printf '\n[plugins."%s".registry]\n  config_path = "%s"\n' "$plugin" "$hosts_dir" >> "$config"
+  # Kind may already declare the registry with an empty config_path.
+  tmp=$(mktemp)
+  trap 'rm -f "$tmp"' EXIT
+  awk -v plugin="$plugin" -v dir="$hosts_dir" '
+    /^[[:space:]]*\[/ {
+      header = $0
+      sub(/#.*/, "", header)
+      gsub(/[[:space:]"\047]/, "", header)
+      registry = (header == "[plugins." plugin ".registry]")
+      if (registry) {
+        print
+        print "  config_path = \"" dir "\""
+        found = 1
+        next
+      }
+    }
+    registry && /^[[:space:]]*["\047]?config_path["\047]?[[:space:]]*=/ { next }
+    { print }
+    END {
+      if (!found) {
+        print "[plugins.\"" plugin "\".registry]"
+        print "  config_path = \"" dir "\""
+      }
+    }
+  ' "$config" > "$tmp"
+  containerd --config "$tmp" config dump >/dev/null
+  cat "$tmp" > "$config"
   restart=true
 fi
 hosts_dir=${hosts_dir%%:*}/$2
