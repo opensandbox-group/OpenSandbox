@@ -568,7 +568,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             raise
 
         restored = 0
-        seen_sidecars: set[str] = set()
+        seen_sidecars: dict[str, str | None] = {}
         pending_cleanups = self._metadata_store.list_pending_cleanups()
         if pending_cleanups:
             daemon_id = self._get_docker_daemon_id()
@@ -593,7 +593,16 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             labels = container.attrs.get("Config", {}).get("Labels") or {}
             sidecar_for = labels.get(EGRESS_SIDECAR_LABEL)
             if sidecar_for:
-                seen_sidecars.add(sidecar_for)
+                runtime_volume = f"opensandbox-runtime-{sidecar_for}"
+                if any(
+                    mount.get("Type") == "volume"
+                    and mount.get("Name") == runtime_volume
+                    and mount.get("Destination") == OPENSANDBOX_RUNTIME_MOUNT_PATH
+                    for mount in container.attrs.get("Mounts") or []
+                ):
+                    seen_sidecars[sidecar_for] = runtime_volume
+                else:
+                    seen_sidecars.setdefault(sidecar_for, None)
                 continue
 
             sandbox_id = labels.get(SANDBOX_ID_LABEL)
@@ -643,16 +652,28 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             self._expire_sandbox(sandbox_id, fallback_mount_keys=cached_mount_keys)
 
         # Cleanup orphan sidecars (no matching sandbox container)
-        for orphan_id in seen_sidecars - pending_cleanups.keys():
+        for orphan_id in seen_sidecars.keys() - pending_cleanups.keys():
             try:
                 self._get_container_by_sandbox_id(orphan_id)
+                continue
             except HTTPException as exc:
-                if exc.status_code == status.HTTP_404_NOT_FOUND:
-                    self._cleanup_egress_sidecar(orphan_id, remove_runtime_volume=False)
-                else:
+                if exc.status_code != status.HTTP_404_NOT_FOUND:
                     logger.warning(
                         f"Failed to check sandbox {orphan_id} for orphan sidecar cleanup: {exc}"
                     )
+                    continue
+
+            runtime_volume = seen_sidecars[orphan_id]
+            if runtime_volume is not None:
+                # The orphan sidecar can be the only remaining reference to the runtime volume.
+                try:
+                    self._save_expiration_cleanup(
+                        orphan_id, {SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([runtime_volume])},
+                    )
+                except (OSError, DockerException) as exc:
+                    logger.warning(f"Failed to save orphan sidecar cleanup for sandbox {orphan_id}: {exc}")
+                    continue
+            self._cleanup_egress_sidecar(orphan_id, remove_runtime_volume=False)
 
         if restored:
             logger.info(f"Restored {restored} existing sandbox(es).")

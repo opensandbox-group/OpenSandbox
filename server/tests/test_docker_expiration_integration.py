@@ -45,6 +45,7 @@ from fastapi import HTTPException
 from opensandbox_server.api.schema import RenewSandboxExpirationRequest
 from opensandbox_server.config import AppConfig, RuntimeConfig
 from opensandbox_server.services.constants import (
+    OPENSANDBOX_RUNTIME_MOUNT_PATH,
     SANDBOX_EXPIRES_AT_LABEL,
     SANDBOX_ID_LABEL,
     SANDBOX_MANAGED_VOLUMES_LABEL,
@@ -750,6 +751,44 @@ def test_metadata_write_failure_defers_cleanup_but_stops_workload(docker_batch, 
         assert not restored._ossfs_mount_ref_counts
     finally:
         restored.close()
+
+
+@pytest.mark.parametrize("write_failure", [False, True], ids=["writable", "unwritable"])
+def test_restart_records_runtime_volume_after_interrupted_creation(docker_batch, monkeypatch, write_failure):
+    client, run_id, _ = docker_batch
+    sandbox_id = f"ttl-{run_id}-interrupted"
+    volume = create_managed_volume(client, run_id, legacy=True, name=f"opensandbox-runtime-{sandbox_id}")
+    sidecar = client.containers.run(
+        "python:3.12-slim", ["sleep", "600"],
+        labels={RUN_LABEL: run_id, EGRESS_SIDECAR_LABEL: sandbox_id},
+        network_mode="none",
+        volumes={volume.name: {"bind": OPENSANDBOX_RUNTIME_MOUNT_PATH, "mode": "rw"}},
+        detach=True,
+    )
+    if write_failure:
+        def fail_write(*args):
+            raise OSError("metadata directory is read-only")
+
+        with monkeypatch.context() as context:
+            context.setattr(docker_metadata.DockerMetadataStore, "set_pending_cleanup", fail_write)
+            service = new_service()
+            try:
+                sidecar.reload()
+                assert sidecar.status == "running"
+                assert not service._metadata_store.has_pending_cleanup(sandbox_id)
+            finally:
+                service.close()
+
+    service = new_service()
+    try:
+        with pytest.raises(NotFound):
+            sidecar.reload()
+        volume.reload()
+        assert service._metadata_store.get_pending_cleanup(sandbox_id) == docker_metadata.PendingExpirationCleanup(
+            client.info()["ID"], {SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([volume.name])},
+        )
+    finally:
+        service.close()
 
 
 @pytest.mark.parametrize("volume_kind", ["tagged", "legacy", "runtime"])
