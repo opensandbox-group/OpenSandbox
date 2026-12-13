@@ -18,7 +18,7 @@ import os
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
-from unittest.mock import ANY, MagicMock, PropertyMock, call, patch
+from unittest.mock import MagicMock, PropertyMock, call, patch
 
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound as DockerNotFound
 from docker.models.containers import ContainerCollection
@@ -65,10 +65,6 @@ from opensandbox_server.services.docker import DockerSandboxService, docker_serv
 from opensandbox_server.services.docker.expiration_scheduler import _ExpirationScheduler
 from opensandbox_server.services.docker.metadata import DockerMetadataStore, PendingExpirationCleanup
 from opensandbox_server.services.docker.runtime import SESSION_GATE_SOURCE_PATH
-from opensandbox_server.services.docker.volumes import (
-    _LEGACY_VOLUME_REFERENCE_FOR_LABEL,
-    _MANAGED_VOLUME_ID_LABEL,
-)
 from opensandbox_server.services.helpers import (
     parse_gpu_request,
     parse_memory_limit,
@@ -1328,7 +1324,7 @@ async def test_egress_sidecar_injection_and_capabilities(mock_docker):
     runtime_volume = f"opensandbox-runtime-{sandbox_id}"
     mock_client.volumes.create.assert_called_once_with(
         name=runtime_volume,
-        labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server", _MANAGED_VOLUME_ID_LABEL: ANY},
+        labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server"},
     )
     sidecar_binds = sidecar_kwargs["host_config"].get("binds", [])
     assert f"{runtime_volume}:{OPENSANDBOX_RUNTIME_MOUNT_PATH}:rw" in sidecar_binds
@@ -1414,7 +1410,7 @@ async def test_create_sandbox_network_policy_enables_mitm_only_for_credential_pr
     ]
     mock_client.volumes.create.assert_called_once_with(
         name=runtime_volume,
-        labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server", _MANAGED_VOLUME_ID_LABEL: ANY},
+        labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server"},
     )
 
 
@@ -2575,10 +2571,7 @@ def test_expire_sandbox_removal_race_recovers_cleanup(tmp_path, docker_status, c
             assert service._metadata_store.get_pending_cleanup("sandbox-id") is None
             cleanup_sidecar.reset_mock()
         service._expire_sandbox("sandbox-id")
-        if concurrent_delete:
-            cleanup_sidecar.assert_called_once_with("sandbox-id")
-        else:
-            cleanup_sidecar.assert_called_once_with("sandbox-id", expected_volume_ids={})
+        cleanup_sidecar.assert_called_once_with("sandbox-id", remove_runtime_volume=False)
         release_mounts.assert_called_once_with(["shared-mount"])
         assert service._metadata_store.get_expiration("sandbox-id") is None
         assert service._metadata_store.get_pending_cleanup("sandbox-id") is None
@@ -2607,59 +2600,31 @@ def test_expiration_stops_container_and_retries_if_cleanup_cannot_be_saved():
         container.remove.assert_not_called()
 
 
-@pytest.mark.parametrize("mount_kind", ["named", "subpath", "sibling"])
-def test_expiration_records_legacy_volume_reference(mount_kind):
+def test_expiration_records_legacy_volume_without_inspecting_or_attaching_it():
     service = DockerSandboxService(config=_app_config())
     container = _mock_container(
         "sandbox-id", extra_labels={SANDBOX_MANAGED_VOLUMES_LABEL: '["legacy"]'}
     )
-    mountpoint = "/var/lib/docker/volumes/legacy/_data"
-    if mount_kind == "named":
-        container.attrs["Mounts"] = [{"Type": "volume", "Name": "legacy"}]
-    else:
-        source = f"{mountpoint}/subdir" if mount_kind == "subpath" else f"{mountpoint}-other/subdir"
-        container.attrs["Mounts"] = [{"Type": "bind", "Source": source}]
-    holder = MagicMock(id="original-holder-id")
-    holder.attrs = {
-        "Config": {"Labels": {_LEGACY_VOLUME_REFERENCE_FOR_LABEL: "sandbox-id"}},
-        "Mounts": [{"Type": "volume", "Name": "legacy"}],
-    }
-    volume = {
-        "Driver": "local",
-        "Mountpoint": mountpoint,
-        "Labels": {SANDBOX_MANAGED_VOLUMES_LABEL: "server"},
-    }
     with (
         patch.object(service, "_get_container_by_sandbox_id", return_value=container),
         patch.object(service, "_schedule_expiration") as schedule,
-        patch.object(service.docker_client.api, "inspect_volume", return_value=volume) as inspect_volume,
+        patch.object(service.docker_client.api, "inspect_volume") as inspect_volume,
         patch.object(service.docker_client, "info", return_value={"ID": "test-daemon"}),
-        patch.object(
-            service.docker_client.containers, "get",
-            side_effect=[DockerNotFound("missing"), holder],
-        ),
-        patch.object(service.docker_client.containers, "create", return_value=holder) as create,
+        patch.object(service.docker_client.containers, "create") as create,
     ):
         container.remove.side_effect = [APIError("removal failed"), None]
         assert service._expire_sandbox_locked("sandbox-id") is None
         container.kill.assert_called_once_with()
         schedule.assert_called_once()
-        if mount_kind == "sibling":
-            container.remove.assert_not_called()
-            create.assert_not_called()
-            assert service._metadata_store.get_pending_cleanup("sandbox-id") is None
-            return
-
         container.attrs["State"]["Running"] = False
         assert service._expire_sandbox_locked("sandbox-id") is not None
         container.kill.assert_called_once_with()
         assert container.remove.call_args_list == [call(force=True), call(force=True)]
-        create.assert_called_once()
-        assert create.call_args.args == ("",)
-        inspect_volume.assert_called_once_with("legacy")
+        create.assert_not_called()
+        inspect_volume.assert_not_called()
         record = service._metadata_store.get_pending_cleanup("sandbox-id")
         assert record is not None
-        assert record.volume_ids == {"legacy": {"container_id": "original-holder-id"}}
+        assert record.labels == {SANDBOX_MANAGED_VOLUMES_LABEL: '["legacy"]'}
 
 
 def test_pause_sandbox_pauses_main_before_egress_sidecar():
@@ -2892,7 +2857,7 @@ def test_resume_sandbox_skips_egress_sidecar_that_is_already_running():
     main.unpause.assert_called_once_with()
 
 
-def test_expire_cleans_sidecar():
+def test_expire_cleans_sidecar_and_retains_windows_oem_volume_record():
     service = DockerSandboxService(config=_app_config())
     mock_container = MagicMock()
     labels = {SANDBOX_PLATFORM_OS_LABEL: "windows"}
@@ -2901,6 +2866,7 @@ def test_expire_cleans_sidecar():
     mock_container.remove = MagicMock()
 
     with (
+        patch.object(service, "_get_docker_daemon_id", return_value="test-daemon"),
         patch.object(service, "_get_container_by_sandbox_id", return_value=mock_container),
         patch.object(service, "_remove_expiration_tracking") as mock_remove,
         patch.object(service, "_cleanup_egress_sidecar") as mock_cleanup,
@@ -2911,9 +2877,12 @@ def test_expire_cleans_sidecar():
         mock_op.return_value.__exit__.return_value = None
         service._expire_sandbox("sandbox-id")
 
-    mock_cleanup.assert_called_once_with("sandbox-id")
-    mock_cleanup_oem.assert_called_once_with("sandbox-id", labels)
+    mock_cleanup.assert_called_once_with("sandbox-id", remove_runtime_volume=False)
+    mock_cleanup_oem.assert_not_called()
     mock_remove.assert_called_once()
+    assert service._metadata_store.get_pending_cleanup("sandbox-id") == PendingExpirationCleanup(
+        "test-daemon", labels
+    )
 
 def test_restore_cleans_orphan_sidecar():
     cfg = _app_config()
@@ -2932,9 +2901,9 @@ def test_restore_cleans_orphan_sidecar():
         mock_get.side_effect = HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={})
         service._restore_existing_sandboxes()
 
-    mock_cleanup.assert_called_once_with("orphan-id")
+    mock_cleanup.assert_called_once_with("orphan-id", remove_runtime_volume=False)
 
-def test_expire_not_found_attempts_windows_oem_volume_cleanup():
+def test_expire_not_found_preserves_windows_oem_volume():
     service = DockerSandboxService(config=_app_config())
 
     with (
@@ -2949,7 +2918,7 @@ def test_expire_not_found_attempts_windows_oem_volume_cleanup():
         service._expire_sandbox("sandbox-missing")
 
     mock_remove.assert_called_once_with("sandbox-missing")
-    mock_cleanup_oem.assert_called_once_with("sandbox-missing", None)
+    mock_cleanup_oem.assert_not_called()
 
 
 def test_expire_not_found_deletes_persisted_expiration_override(tmp_path):
@@ -4287,7 +4256,7 @@ def test_expiration_query_failure_retries_with_original_deadline_and_fallback():
         assert cleanup is not None
         cleanup()
         release_mounts.assert_called_once_with(mount_keys)
-        cleanup_sidecar.assert_called_once_with(sandbox_id)
+        cleanup_sidecar.assert_called_once_with(sandbox_id, remove_runtime_volume=False)
         assert service._metadata_store.get_expiration(sandbox_id) is None
 
 
@@ -4337,11 +4306,11 @@ def test_restore_pending_cleanup_preserves_live_sandbox_and_shared_mount(monkeyp
         },
     )
     store = DockerMetadataStore()
-    live_cleanup = PendingExpirationCleanup("test-daemon", labels, {})
+    live_cleanup = PendingExpirationCleanup("test-daemon", labels)
     store.set_pending_cleanup("live", live_cleanup)
     store.set_pending_cleanup(
         "removed", PendingExpirationCleanup(
-            "test-daemon", {**labels, SANDBOX_MANAGED_VOLUMES_LABEL: '["owned"]'}, {"owned": "id"}
+            "test-daemon", {**labels, SANDBOX_MANAGED_VOLUMES_LABEL: '["owned"]'}
         ),
     )
     # Previous records have no daemon identity, so they cannot authorize replay.
@@ -4355,8 +4324,8 @@ def test_restore_pending_cleanup_preserves_live_sandbox_and_shared_mount(monkeyp
     finished = threading.Event()
     delete = DockerMetadataStore.delete
 
-    def observe_delete(store, sandbox_id):
-        delete(store, sandbox_id)
+    def observe_delete(store, sandbox_id, **kwargs):
+        delete(store, sandbox_id, **kwargs)
         if sandbox_id == "removed":
             finished.set()
 
@@ -4368,11 +4337,14 @@ def test_restore_pending_cleanup_preserves_live_sandbox_and_shared_mount(monkeyp
     ):
         service = DockerSandboxService(config=_app_config())
         assert finished.wait(5)
-        cleanup_volumes.assert_called_once_with("removed", ["owned"], expected_volume_ids={"owned": "id"})
+        cleanup_volumes.assert_not_called()
         assert service._ossfs_mount_ref_counts == {shared_mount: 1}
         unmount.assert_not_called()
         live.remove.assert_not_called()
-        assert store.list_pending_cleanups() == {"live": live_cleanup}
+        assert store.list_pending_cleanups() == {
+            "live": live_cleanup,
+            "removed": PendingExpirationCleanup("test-daemon", {SANDBOX_MANAGED_VOLUMES_LABEL: '["owned"]'}),
+        }
         assert legacy.exists()
 
 
@@ -4906,7 +4878,6 @@ class TestDockerVolumeValidation:
         create_args = mock_client.api.create_volume.call_args.kwargs
         assert create_args["name"] == "my-volume"
         assert create_args["labels"][SANDBOX_MANAGED_VOLUMES_LABEL] == "server"
-        assert create_args["labels"][_MANAGED_VOLUME_ID_LABEL]
         assert vol_info["Name"] == "my-volume"
         assert auto_created is True
 
@@ -6472,8 +6443,8 @@ def test_delayed_transition_write_is_ordered_with_lifecycle(operation, concurren
             raise HTTPException(status_code=404, detail={})
         return main
 
-    def cleanup(sandbox_id):
-        delete_metadata(sandbox_id)
+    def cleanup(sandbox_id, **kwargs):
+        delete_metadata(sandbox_id, **kwargs)
         events.append("cleanup")
 
     second_operation = (
@@ -7270,7 +7241,7 @@ async def test_create_sandbox_cleans_up_after_egress_sidecar_start_failure(
     runtime_volume = f"opensandbox-runtime-{start.call_args.kwargs['sandbox_id']}"
     client.volumes.create.assert_called_once_with(
         name=runtime_volume,
-        labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server", _MANAGED_VOLUME_ID_LABEL: ANY},
+        labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server"},
     )
     client.api.remove_volume.assert_called_once_with(runtime_volume)
 

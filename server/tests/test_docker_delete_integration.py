@@ -185,8 +185,8 @@ def test_ttl_remove_failure_retains_resources_and_retries(sandbox_pair):
     cleaned = Event()
     original_delete = service._metadata_store.delete
 
-    def observe_cleanup(cleaned_id):
-        original_delete(cleaned_id)
+    def observe_cleanup(cleaned_id, **kwargs):
+        original_delete(cleaned_id, **kwargs)
         if cleaned_id == sandbox_id:
             cleaned.set()
 
@@ -206,7 +206,14 @@ def test_ttl_remove_failure_retains_resources_and_retries(sandbox_pair):
         assert sidecar.status == "running"
         assert service._metadata_store.get_expiration(sandbox_id) == expiration.isoformat()
         assert cleaned.wait(45), "TTL retry did not finish cleanup"
-    assert_removed(client, app, sidecar, volume)
+    with pytest.raises(NotFound):
+        app.reload()
+    with pytest.raises(NotFound):
+        sidecar.reload()
+    volume.reload()
+    cleanup = service._metadata_store.get_pending_cleanup(sandbox_id)
+    assert cleanup is not None
+    assert json.loads(cleanup.labels[SANDBOX_MANAGED_VOLUMES_LABEL]) == [volume.name]
 
 
 @pytest.mark.parametrize("retry_by", ["delete", "ttl"])
@@ -227,9 +234,14 @@ def test_missing_application_still_allows_sidecar_cleanup(sandbox_pair, retry_by
         with pytest.raises(HTTPException) as error:
             service.delete_sandbox(sandbox_id)
         assert error.value.status_code == 404
+        assert_removed(client, app, sidecar, volume)
     else:
         service._expire_sandbox(sandbox_id)
-    assert_removed(client, app, sidecar, volume)
+        with pytest.raises(NotFound):
+            app.reload()
+        with pytest.raises(NotFound):
+            sidecar.reload()
+        volume.reload()
 
 
 @pytest.mark.parametrize("sandbox_pair", [12000, "retry", "worker_stuck", "supervisor_stuck"], indirect=True)

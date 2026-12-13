@@ -58,10 +58,7 @@ from opensandbox_server.services.docker.docker_diagnostics import (
 from opensandbox_server.services.docker.runtime import (
     DockerRuntimeMixin,
 )
-from opensandbox_server.services.docker.volumes import (
-    DockerVolumesMixin,
-    _managed_volume_labels,
-)
+from opensandbox_server.services.docker.volumes import DockerVolumesMixin
 from opensandbox_server.services.docker.networking import (
     EGRESS_SIDECAR_LABEL,
     HOST_NETWORK_MODE,
@@ -75,7 +72,6 @@ from opensandbox_server.services.docker.expiration_scheduler import (
 from opensandbox_server.services.docker.metadata import (
     DockerMetadataStore,
     PendingExpirationCleanup,
-    VolumeIdentity,
 )
 from opensandbox_server.services.docker.port_allocator import (
     MAX_PORT_PUBLISH_ATTEMPTS,
@@ -109,6 +105,7 @@ from opensandbox_server.services.constants import (
     SANDBOX_MANAGED_VOLUMES_LABEL,
     SANDBOX_MANUAL_CLEANUP_LABEL,
     SANDBOX_OSSFS_MOUNTS_LABEL,
+    SANDBOX_PLATFORM_OS_LABEL,
     SANDBOX_SNAPSHOT_ID_LABEL,
     SandboxErrorCodes,
 )
@@ -443,7 +440,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             logger.warning(f"Failed to stop expired sandbox {sandbox_id}: {exc}")
 
         try:
-            volume_ids = self._save_expiration_cleanup(sandbox_id, labels, container)
+            cleanup = self._save_expiration_cleanup(sandbox_id, labels)
         except (OSError, DockerException) as exc:
             logger.warning(f"Failed to save expiration cleanup for sandbox {sandbox_id}: {exc}")
             self._schedule_expiration(
@@ -463,9 +460,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             return
 
         self._remove_expiration_tracking(sandbox_id)
-        return lambda: self._cleanup_removed_sandbox(
-            sandbox_id, labels, expected_volume_ids=volume_ids
-        )
+        return lambda: self._finish_expiration_cleanup(sandbox_id, cleanup)
 
     def _get_docker_daemon_id(self) -> str:
         daemon_id = self.docker_client.info().get("ID")
@@ -474,29 +469,27 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         return daemon_id
 
     def _save_expiration_cleanup(
-        self, sandbox_id: str, labels: dict[str, str], container,
-    ) -> dict[str, VolumeIdentity] | None:
+        self, sandbox_id: str, labels: dict[str, str],
+    ) -> PendingExpirationCleanup | None:
         mounts = self._read_cleanup_names(labels, SANDBOX_OSSFS_MOUNTS_LABEL)
-        volume_names = self._read_cleanup_names(labels, SANDBOX_MANAGED_VOLUMES_LABEL)
-        if not mounts and not volume_names:
+        if not mounts and not self._has_retained_expiration_volumes(labels):
             return None
 
         existing = self._metadata_store.get_pending_cleanup(sandbox_id)
         daemon_id = self._get_docker_daemon_id()
         if existing is not None and existing.daemon_id == daemon_id:
-            # A failed primary removal may be retried after a volume was replaced.
-            # Keep the original identities instead of recording the replacements.
-            return existing.volume_ids
+            return existing
+        if self._metadata_store.has_pending_cleanup(sandbox_id):
+            raise DockerException(f"Cannot verify the existing cleanup record for sandbox {sandbox_id}")
 
-        volume_ids = self._get_expiration_volume_ids(sandbox_id, volume_names, container)
-        if mounts or volume_ids:
-            # Persist ownership before the container carrying these labels is removed.
-            self._metadata_store.set_pending_cleanup(
-                sandbox_id, PendingExpirationCleanup(
-                    daemon_id, labels, volume_ids
-                )
-            )
-        return volume_ids
+        cleanup = PendingExpirationCleanup(daemon_id, labels)
+        self._metadata_store.set_pending_cleanup(sandbox_id, cleanup)
+        return cleanup
+
+    def _has_retained_expiration_volumes(self, labels: dict[str, str]) -> bool:
+        return labels.get(SANDBOX_PLATFORM_OS_LABEL) == "windows" or bool(
+            self._read_cleanup_names(labels, SANDBOX_MANAGED_VOLUMES_LABEL)
+        )
 
     def _replay_expiration_cleanup(self, sandbox_id: str, cleanup: PendingExpirationCleanup) -> None:
         try:
@@ -510,19 +503,34 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             return
         if cleanup.daemon_id == daemon_id:
             self._remove_expiration_tracking(sandbox_id)
-            self._cleanup_removed_sandbox(
-                sandbox_id, cleanup.labels, expected_volume_ids=cleanup.volume_ids, replay=True
-            )
+            self._finish_expiration_cleanup(sandbox_id, cleanup)
 
     def _cleanup_missing_expired_sandbox(
         self, sandbox_id: str, fallback_mount_keys: Optional[list[str]]
     ) -> None:
-        self._cleanup_egress_sidecar(sandbox_id)
         self._remove_expiration_tracking(sandbox_id)
-        self._cleanup_windows_oem_volume(sandbox_id, None)
-        if fallback_mount_keys:
-            self._release_ossfs_mounts(fallback_mount_keys)
-        self._metadata_store.delete(sandbox_id)
+        self._finish_expiration_cleanup(sandbox_id, None, fallback_mount_keys)
+
+    def _finish_expiration_cleanup(
+        self, sandbox_id: str, cleanup: PendingExpirationCleanup | None,
+        fallback_mount_keys: list[str] | None = None,
+    ) -> None:
+        self._cleanup_egress_sidecar(sandbox_id, remove_runtime_volume=False)
+        if self._jwks_invalidator is not None:
+            self._jwks_invalidator(sandbox_id)
+        if cleanup is None:
+            if fallback_mount_keys:
+                self._release_ossfs_mounts(fallback_mount_keys)
+            self._metadata_store.delete(sandbox_id, keep_pending_cleanup=True)
+            return
+
+        mount_keys = self._read_cleanup_names(cleanup.labels, SANDBOX_OSSFS_MOUNTS_LABEL)
+        keep_record = self._has_retained_expiration_volumes(cleanup.labels)
+        if mount_keys:
+            self._release_ossfs_mounts(mount_keys)
+            if keep_record:
+                self._metadata_store.clear_pending_ossfs_mounts(sandbox_id)
+        self._metadata_store.delete(sandbox_id, keep_pending_cleanup=keep_record)
 
     @staticmethod
     def _read_cleanup_names(labels: dict[str, str], key: str) -> list[str]:
@@ -534,26 +542,16 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             return [name for name in names if isinstance(name, str) and name]
         return []
 
-    def _cleanup_removed_sandbox(
-        self, sandbox_id: str, labels: dict[str, str], *,
-        expected_volume_ids: dict[str, VolumeIdentity] | None = None,
-        replay: bool = False,
-    ) -> None:
-        cleanup_options = (
-            {} if expected_volume_ids is None else {"expected_volume_ids": expected_volume_ids}
-        )
-        self._cleanup_egress_sidecar(sandbox_id, **cleanup_options)
+    def _cleanup_removed_sandbox(self, sandbox_id: str, labels: dict[str, str]) -> None:
+        self._cleanup_egress_sidecar(sandbox_id)
         if self._jwks_invalidator is not None:
             self._jwks_invalidator(sandbox_id)
-        if not replay:
-            self._cleanup_windows_oem_volume(sandbox_id, labels)
+        self._cleanup_windows_oem_volume(sandbox_id, labels)
         self._release_ossfs_mounts(self._read_cleanup_names(labels, SANDBOX_OSSFS_MOUNTS_LABEL))
-        volumes_complete = self._cleanup_managed_volumes(
-            sandbox_id, self._read_cleanup_names(labels, SANDBOX_MANAGED_VOLUMES_LABEL),
-            **cleanup_options,
+        self._cleanup_managed_volumes(
+            sandbox_id, self._read_cleanup_names(labels, SANDBOX_MANAGED_VOLUMES_LABEL)
         )
-        if volumes_complete:
-            self._metadata_store.delete(sandbox_id)
+        self._metadata_store.delete(sandbox_id)
 
     def _restore_existing_sandboxes(self) -> None:
         """On startup, restore expiration deadlines and pending cleanup.
@@ -626,8 +624,12 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             restored += 1
 
         for sandbox_id, cleanup in pending_cleanups.items():
-            _accumulate_mount_refs(cleanup.labels)
-            self._schedule_expiration(sandbox_id, now, update_expiration=False)
+            mount_keys = _accumulate_mount_refs(cleanup.labels)
+            if (
+                mount_keys or sandbox_id in seen_sidecars
+                or not self._has_retained_expiration_volumes(cleanup.labels)
+            ):
+                self._schedule_expiration(sandbox_id, now, update_expiration=False)
 
         # Populate ref counts before expiring anything so _release_ossfs_mount
         # can properly decrement and unmount.
@@ -646,7 +648,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 self._get_container_by_sandbox_id(orphan_id)
             except HTTPException as exc:
                 if exc.status_code == status.HTTP_404_NOT_FOUND:
-                    self._cleanup_egress_sidecar(orphan_id)
+                    self._cleanup_egress_sidecar(orphan_id, remove_runtime_volume=False)
                 else:
                     logger.warning(
                         f"Failed to check sandbox {orphan_id} for orphan sidecar cleanup: {exc}"
@@ -948,7 +950,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 ):
                     self.docker_client.volumes.create(
                         name=runtime_volume_name,
-                        labels=_managed_volume_labels(),
+                        labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server"},
                     )
                 auto_created_volumes = list(auto_created_volumes or [])
                 auto_created_volumes.append(runtime_volume_name)
@@ -1339,7 +1341,10 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             container = self._get_container_by_sandbox_id(sandbox_id)
         except HTTPException as exc:
             if exc.status_code == status.HTTP_404_NOT_FOUND:
-                self._cleanup_egress_sidecar(sandbox_id)
+                if self._metadata_store.has_pending_cleanup(sandbox_id):
+                    self._cleanup_egress_sidecar(sandbox_id, remove_runtime_volume=False)
+                else:
+                    self._cleanup_egress_sidecar(sandbox_id)
                 if self._jwks_invalidator is not None:
                     self._jwks_invalidator(sandbox_id)
             raise

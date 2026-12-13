@@ -47,6 +47,7 @@ class PVC:
             delete_on_sandbox_termination (bool | Unset): When true, the volume is removed when the sandbox
                 is deleted. Only applies to volumes that were created by the
                 server on this request; pre-existing volumes are never removed.
+                Docker TTL expiration retains named volumes for operator verification.
                 For Kubernetes, the resulting PVC delete triggers the bound PV's
                 StorageClass reclaim policy (`Retain`/`Delete`).
                  Default: False.

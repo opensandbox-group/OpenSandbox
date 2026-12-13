@@ -39,7 +39,8 @@ from uuid import uuid4
 
 import docker
 import pytest
-from docker.errors import APIError, NotFound
+from docker.errors import NotFound
+from fastapi import HTTPException
 
 from opensandbox_server.api.schema import RenewSandboxExpirationRequest
 from opensandbox_server.config import AppConfig, RuntimeConfig
@@ -467,8 +468,8 @@ def test_slow_ossfs_cleanup_leaves_a_worker_for_termination(docker_batch, monkey
         assert release.wait(30), "timed out waiting to unblock OSSFS cleanup"
         release_mount(mount)
 
-    def record_metadata_delete(sandbox_id):
-        delete_metadata(sandbox_id)
+    def record_metadata_delete(sandbox_id, **kwargs):
+        delete_metadata(sandbox_id, **kwargs)
         finished.put(sandbox_id)
 
     monkeypatch.setattr(service, "_release_ossfs_mount", wait_for_unmount)
@@ -504,8 +505,10 @@ def test_slow_ossfs_cleanup_leaves_a_worker_for_termination(docker_batch, monkey
         for sandbox_id, _, sidecar, volume in slow.values():
             with pytest.raises(NotFound):
                 sidecar.reload()
-            with pytest.raises(NotFound):
-                volume.reload()
+            volume.reload()
+            cleanup = service._metadata_store.get_pending_cleanup(sandbox_id)
+            assert cleanup is not None
+            assert cleanup.labels == {SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([volume.name])}
             assert service._metadata_store.get_expiration(sandbox_id) is None
         assert not service._ossfs_mount_ref_counts
     finally:
@@ -514,7 +517,7 @@ def test_slow_ossfs_cleanup_leaves_a_worker_for_termination(docker_batch, monkey
 
 
 @pytest.mark.parametrize("volume_kind", ["tagged", "legacy", "legacy-subpath"])
-def test_restart_recovers_cleanup_backlog_after_shutdown(docker_batch, tmp_path, volume_kind):
+def test_restart_retains_pending_volumes_after_shutdown(docker_batch, tmp_path, volume_kind):
     client, run_id, filters = docker_batch
     slow_ids = []
     ordinary_ids = []
@@ -543,6 +546,7 @@ from threading import Event
 
 from opensandbox_server.api.schema import RenewSandboxExpirationRequest
 from opensandbox_server.config import AppConfig, RuntimeConfig
+from opensandbox_server.services.constants import SANDBOX_OSSFS_MOUNTS_LABEL
 from opensandbox_server.services.docker import DockerSandboxService
 from opensandbox_server.services.docker import metadata
 
@@ -587,8 +591,9 @@ if phase == "shutdown":
 
 try:
     deadline = time.monotonic() + 10
-    while client.volumes.list(filters=filters) or any((root / "_expiration_cleanup").glob("*.json")):
-        assert time.monotonic() <= deadline, "restart did not reclaim the pending volumes"
+    records = [root / "_expiration_cleanup" / f"{sid}.json" for sid in json.loads(slow_ids)]
+    while any(SANDBOX_OSSFS_MOUNTS_LABEL in json.loads(record.read_text())["labels"] for record in records):
+        assert time.monotonic() <= deadline, "restart did not finish pending OSSFS cleanup"
         time.sleep(0.05)
 finally:
     service.close()
@@ -608,31 +613,25 @@ finally:
     assert not client.containers.list(all=True, filters=filters)
     assert len(client.volumes.list(filters=filters)) == len(slow_ids) + len(ordinary_ids)
 
-    if volume_kind != "tagged":
-        volume.reload()
-        created_at = volume.attrs["CreatedAt"]
-        time.sleep(1.05)
-        root = str(PurePosixPath(volume.attrs["Mountpoint"]).parent)
-        client.containers.run(
-            "python:3.12-slim",
-            ["python", "-c", "import os; os.utime('/fixture'); os.utime('/fixture/_data')"],
-            volumes={root: {"bind": "/fixture", "mode": "rw"}},
-            network_mode="none", remove=True,
-        )
-        volume.reload()
-        assert volume.attrs["CreatedAt"] != created_at
-
     run_phase("restore")
-    assert not client.volumes.list(filters=filters)
+    remaining = {volume.name for volume in client.volumes.list(filters=filters)}
+    records = docker_metadata.DockerMetadataStore(tmp_path).list_pending_cleanups()
+    assert set(records) == set(slow_ids + ordinary_ids)
+    assert len(remaining) == len(records)
+    assert remaining == {
+        name for cleanup in records.values()
+        for name in json.loads(cleanup.labels[SANDBOX_MANAGED_VOLUMES_LABEL])
+    }
+    assert all(SANDBOX_OSSFS_MOUNTS_LABEL not in cleanup.labels for cleanup in records.values())
     assert not client.containers.list(all=True, filters={"label": LEGACY_VOLUME_REFERENCE_FOR_LABEL})
 
 
-def test_expiration_removes_legacy_subpath_volume(docker_batch):
+def test_expiration_retains_legacy_subpath_volume(docker_batch):
     client, run_id, _ = docker_batch
     volume = create_managed_volume(client, run_id, legacy=True)
     mounts = volume_bindings(client, volume, subpath=True)
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=2)
-    _, app = seed_sandbox(
+    sandbox_id, app = seed_sandbox(
         client, run_id, "subpath", expires_at,
         extra_labels={SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([volume.name])},
         volumes=mounts,
@@ -641,19 +640,16 @@ def test_expiration_removes_legacy_subpath_volume(docker_batch):
     service = new_service()
     try:
         wait_for_removal(app, expires_at.timestamp() + 5)
-        deadline = time.monotonic() + 5
-        while True:
-            try:
-                volume.reload()
-            except NotFound:
-                break
-            assert time.monotonic() < deadline, "legacy subPath volume was not reclaimed"
-            time.sleep(0.05)
     finally:
         service.close()
+    volume.reload()
+    cleanup = service._metadata_store.get_pending_cleanup(sandbox_id)
+    assert cleanup is not None
+    assert cleanup.labels[SANDBOX_MANAGED_VOLUMES_LABEL] == json.dumps([volume.name])
+    assert not client.containers.list(all=True, filters={"label": LEGACY_VOLUME_REFERENCE_FOR_LABEL})
 
 
-def test_expiration_reclaims_legacy_volume_after_workload_image_is_removed(docker_batch):
+def test_expiration_retains_legacy_volume_after_workload_image_is_removed(docker_batch):
     client, run_id, _ = docker_batch
     source = client.containers.run(
         "python:3.12-slim", ["sleep", "60"], detach=True,
@@ -666,7 +662,7 @@ def test_expiration_reclaims_legacy_volume_after_workload_image_is_removed(docke
 
     try:
         volume = create_managed_volume(client, run_id, legacy=True)
-        _, app = seed_sandbox(
+        sandbox_id, app = seed_sandbox(
             client, run_id, "image-removed", datetime.now(timezone.utc) - timedelta(seconds=1),
             extra_labels={SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([volume.name])},
             volumes=volume_bindings(client, volume), image=image.id,
@@ -682,8 +678,13 @@ def test_expiration_reclaims_legacy_volume_after_workload_image_is_removed(docke
         try:
             with pytest.raises(NotFound):
                 app.reload()
-            with pytest.raises(NotFound):
-                volume.reload()
+            volume.reload()
+            cleanup = restored._metadata_store.get_pending_cleanup(sandbox_id)
+            assert cleanup is not None
+            assert cleanup.labels[SANDBOX_MANAGED_VOLUMES_LABEL] == json.dumps([volume.name])
+            assert not client.containers.list(
+                all=True, filters={"label": LEGACY_VOLUME_REFERENCE_FOR_LABEL}
+            )
         finally:
             restored.close()
     finally:
@@ -691,66 +692,10 @@ def test_expiration_reclaims_legacy_volume_after_workload_image_is_removed(docke
             client.images.remove(image.id, force=True)
 
 
-def test_restart_keeps_legacy_cleanup_record_after_delete_fails(docker_batch, monkeypatch, tmp_path):
-    client, run_id, _ = docker_batch
-    volume = create_managed_volume(client, run_id, legacy=True)
-    service = new_service()
-    failed = threading.Event()
-    try:
-        sandbox_id, app = seed_sandbox(
-            client, run_id, "failed-volume-delete", datetime.now(timezone.utc) - timedelta(seconds=1),
-            extra_labels={SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([volume.name])},
-            volumes=volume_bindings(client, volume),
-        )
-        cleanup = service._expire_sandbox_locked(sandbox_id)
-        assert cleanup is not None
-        with pytest.raises(NotFound):
-            app.reload()
-        remove_volume = client.api.remove_volume
-
-        def fail_recorded_delete(name, **kwargs):
-            if name == volume.name:
-                assert not client.containers.list(
-                    all=True, filters={"label": f"{LEGACY_VOLUME_REFERENCE_FOR_LABEL}={sandbox_id}"}
-                )
-                failed.set()
-                raise APIError("injected volume removal failure after releasing reference")
-            return remove_volume(name, **kwargs)
-
-        with monkeypatch.context() as context:
-            context.setattr(client.api, "remove_volume", fail_recorded_delete)
-            with suppress(APIError):
-                cleanup()
-        assert failed.is_set()
-    finally:
-        service.close()
-
-    record = tmp_path / "_expiration_cleanup" / f"{sandbox_id}.json"
-    pending = record.read_text()
-    inspected = threading.Event()
-    inspect_volume = client.api.inspect_volume
-
-    def observe_replay(name):
-        result = inspect_volume(name)
-        if name == volume.name:
-            inspected.set()
-        return result
-
-    monkeypatch.setattr(client.api, "inspect_volume", observe_replay)
-    restored = new_service()
-    try:
-        assert inspected.wait(5)
-    finally:
-        restored.close()
-
-    assert record.read_text() == pending
-    volume.reload()
-
-
 @pytest.mark.parametrize("resource", ["volume", "ossfs"])
 def test_metadata_write_failure_defers_cleanup_but_stops_workload(docker_batch, monkeypatch, resource):
     client, run_id, _ = docker_batch
-    volume = create_managed_volume(client, run_id) if resource == "volume" else None
+    volume = create_managed_volume(client, run_id, legacy=True) if resource == "volume" else None
     if volume is not None:
         labels = {SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([volume.name])}
         volumes = {volume.name: {"bind": "/test-volume", "mode": "rw"}}
@@ -759,7 +704,7 @@ def test_metadata_write_failure_defers_cleanup_but_stops_workload(docker_batch, 
         volumes = {}
     deadline = datetime.now(timezone.utc) + timedelta(seconds=2)
     _, ordinary = seed_sandbox(client, run_id, "ordinary", deadline)
-    _, managed = seed_sandbox(
+    sandbox_id, managed = seed_sandbox(
         client, run_id, "managed", deadline, extra_labels=labels, volumes=volumes,
     )
     attempted = threading.Event()
@@ -798,17 +743,20 @@ def test_metadata_write_failure_defers_cleanup_but_stops_workload(docker_batch, 
         with pytest.raises(NotFound):
             managed.reload()
         if volume is not None:
-            with pytest.raises(NotFound):
-                volume.reload()
+            volume.reload()
+            cleanup = restored._metadata_store.get_pending_cleanup(sandbox_id)
+            assert cleanup is not None
+            assert cleanup.labels == labels
         assert not restored._ossfs_mount_ref_counts
     finally:
         restored.close()
 
 
-@pytest.mark.parametrize("legacy", [False, True], ids=["tagged", "legacy"])
-def test_restart_preserves_replacement_volume(docker_batch, tmp_path, monkeypatch, legacy):
+@pytest.mark.parametrize("volume_kind", ["tagged", "legacy", "runtime"])
+def test_restart_preserves_replacement_volume_and_record(docker_batch, tmp_path, volume_kind):
     client, run_id, _ = docker_batch
-    volume = create_managed_volume(client, run_id, legacy=legacy)
+    volume_name = f"opensandbox-runtime-ttl-{run_id}-replaced" if volume_kind == "runtime" else None
+    volume = create_managed_volume(client, run_id, legacy=volume_kind != "tagged", name=volume_name)
     service = new_service()
     try:
         sandbox_id, app = seed_sandbox(
@@ -816,51 +764,29 @@ def test_restart_preserves_replacement_volume(docker_batch, tmp_path, monkeypatc
             extra_labels={SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([volume.name])},
             volumes={volume.name: {"bind": "/test-volume", "mode": "rw"}},
         )
-        if legacy:
-            time.sleep(1.05)
         assert service._expire_sandbox_locked(sandbox_id) is not None
         with pytest.raises(NotFound):
             app.reload()
     finally:
         service.close()
     record = tmp_path / "_expiration_cleanup" / f"{sandbox_id}.json"
-    assert record.exists()
-    volume.reload()
-    original_time = volume.attrs["CreatedAt"]
-    if legacy:
-        refs = client.containers.list(
-            all=True, filters={"label": f"{LEGACY_VOLUME_REFERENCE_FOR_LABEL}={sandbox_id}"}
-        )
-        for ref in refs:
-            with pytest.raises(APIError) as error:
-                volume.remove()
-            assert error.value.status_code == 409
-            ref.remove(v=True)
+    pending = record.read_bytes()
     volume.remove()
-    replacement = create_managed_volume(client, run_id, legacy=legacy, name=volume.name)
-    inspected = threading.Event()
-    if legacy:
-        inspect_volume = client.api.inspect_volume
-
-        def report_same_creation_time(name):
-            info = inspect_volume(name)
-            if name == replacement.name:
-                info["CreatedAt"] = original_time
-                inspected.set()
-            return info
-
-        monkeypatch.setattr(client.api, "inspect_volume", report_same_creation_time)
+    replacement = create_managed_volume(client, run_id, legacy=volume_kind != "tagged", name=volume.name)
+    sidecar = client.containers.create(
+        "python:3.12-slim",
+        labels={RUN_LABEL: run_id, EGRESS_SIDECAR_LABEL: sandbox_id},
+        network_mode="none",
+    )
     restored = new_service()
     try:
-        if legacy:
-            assert inspected.wait(5)
-        else:
-            deadline = time.monotonic() + 5
-            while record.exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
+        wait_for_removal(sidecar, time.time() + 5)
+        with pytest.raises(HTTPException) as missing:
+            restored.delete_sandbox(sandbox_id)
+        assert missing.value.status_code == 404
     finally:
         restored.close()
-    assert record.exists() == legacy
+    assert record.read_bytes() == pending
     replacement.reload()
 
 
@@ -904,12 +830,8 @@ def test_restart_ignores_cleanup_from_another_daemon(docker_batch, monkeypatch, 
 
         restored = new_service()
         try:
-            deadline = time.monotonic() + 5
-            while record.exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert not record.exists()
-            with pytest.raises(NotFound):
-                volume.reload()
+            assert record.exists()
+            volume.reload()
             foreign_volume.reload()
         finally:
             restored.close()

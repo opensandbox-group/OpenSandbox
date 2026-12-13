@@ -29,13 +29,13 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TypedDict
 from uuid import uuid4
 
 from opensandbox_server.services.constants import (
     SANDBOX_MANAGED_VOLUMES_LABEL,
     SANDBOX_METADATA_KEYS_LABEL,
     SANDBOX_OSSFS_MOUNTS_LABEL,
+    SANDBOX_PLATFORM_OS_LABEL,
 )
 
 logger = logging.getLogger(__name__)
@@ -52,20 +52,14 @@ DEFAULT_STORE_DIR = Path.home() / ".opensandbox" / "metadata"
 _CLEANUP_LABELS = (
     SANDBOX_MANAGED_VOLUMES_LABEL,
     SANDBOX_OSSFS_MOUNTS_LABEL,
+    SANDBOX_PLATFORM_OS_LABEL,
 )
-
-class LegacyVolumeReference(TypedDict):
-    container_id: str
-
-
-VolumeIdentity = str | LegacyVolumeReference
 
 
 @dataclass(frozen=True)
 class PendingExpirationCleanup:
     daemon_id: str
     labels: dict[str, str]
-    volume_ids: dict[str, VolumeIdentity]
 
 
 def _is_user_label(key: str) -> bool:
@@ -162,12 +156,25 @@ class DockerMetadataStore:
                 {
                     "daemon_id": cleanup.daemon_id,
                     "labels": {key: cleanup.labels[key] for key in _CLEANUP_LABELS if key in cleanup.labels},
-                    "volume_ids": cleanup.volume_ids,
                 },
             )
 
     def get_pending_cleanup(self, sandbox_id: str) -> PendingExpirationCleanup | None:
         return self._read_pending_cleanup(self._cleanup_path(sandbox_id))
+
+    def has_pending_cleanup(self, sandbox_id: str) -> bool:
+        return self._cleanup_path(sandbox_id).exists()
+
+    def clear_pending_ossfs_mounts(self, sandbox_id: str) -> None:
+        path = self._cleanup_path(sandbox_id)
+        with self._lock:
+            payload = self._read_file(path)
+            if not isinstance(payload, dict):
+                return
+            labels = payload.get("labels")
+            if isinstance(labels, dict) and SANDBOX_OSSFS_MOUNTS_LABEL in labels:
+                del labels[SANDBOX_OSSFS_MOUNTS_LABEL]
+                self._write_file(path, payload)
 
     def list_pending_cleanups(self) -> dict[str, PendingExpirationCleanup]:
         records = {}
@@ -183,24 +190,11 @@ class DockerMetadataStore:
             return None
         daemon_id = payload.get("daemon_id")
         labels = payload.get("labels")
-        volume_ids = payload.get("volume_ids")
-        if (
-            not isinstance(daemon_id, str) or not daemon_id
-            or not isinstance(labels, dict) or not isinstance(volume_ids, dict)
-        ):
+        if not isinstance(daemon_id, str) or not daemon_id or not isinstance(labels, dict):
             return None
-        identities: dict[str, VolumeIdentity] = {}
-        for name, identity in volume_ids.items():
-            if isinstance(identity, str) and identity:
-                identities[name] = identity
-            elif isinstance(identity, dict):
-                container_id = identity.get("container_id")
-                if isinstance(container_id, str) and container_id:
-                    identities[name] = {"container_id": container_id}
         return PendingExpirationCleanup(
             daemon_id,
             {key: labels[key] for key in _CLEANUP_LABELS if isinstance(labels.get(key), str)},
-            identities,
         )
 
     def get_transition_time(self, sandbox_id: str, state: str) -> str | None:
@@ -219,14 +213,16 @@ class DockerMetadataStore:
                 {"state": state, "last_transition_at": transitioned_at.isoformat()},
             )
 
-    def delete(self, sandbox_id: str) -> None:
+    def delete(self, sandbox_id: str, *, keep_pending_cleanup: bool = False) -> None:
+        paths = [
+            self._sandbox_path(sandbox_id),
+            self._expiration_path(sandbox_id),
+            self._transition_path(sandbox_id),
+        ]
+        if not keep_pending_cleanup:
+            paths.append(self._cleanup_path(sandbox_id))
         with self._lock:
-            for path in (
-                self._sandbox_path(sandbox_id),
-                self._expiration_path(sandbox_id),
-                self._transition_path(sandbox_id),
-                self._cleanup_path(sandbox_id),
-            ):
+            for path in paths:
                 try:
                     path.unlink(missing_ok=True)
                 except OSError as exc:

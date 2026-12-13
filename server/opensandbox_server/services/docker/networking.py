@@ -51,7 +51,6 @@ from opensandbox_server.services.egress_signing import (
     build_docker_signing_key_archive,
     generate_sidecar_signing_material,
 )
-from opensandbox_server.services.docker.metadata import VolumeIdentity
 from opensandbox_server.services.docker.port_allocator import (
     normalize_container_port_spec,
     normalize_port_bindings,
@@ -519,7 +518,7 @@ class DockerNetworkingMixin:
         return endpoint
 
     def _cleanup_egress_sidecar(
-        self, sandbox_id: str, *, expected_volume_ids: dict[str, VolumeIdentity] | None = None
+        self, sandbox_id: str, *, remove_runtime_volume: bool = True
     ) -> None:
         """
         Remove egress sidecar associated with sandbox_id (best effort).
@@ -552,9 +551,8 @@ class DockerNetworkingMixin:
 
         # The shared runtime volume can outlive a successfully removed app.
         # Removal is best effort and still checks the server-managed label.
-        self._cleanup_managed_volumes(
-            sandbox_id, [f"opensandbox-runtime-{sandbox_id}"], expected_volume_ids=expected_volume_ids
-        )
+        if remove_runtime_volume:
+            self._cleanup_managed_volumes(sandbox_id, [f"opensandbox-runtime-{sandbox_id}"])
 
     def _start_egress_sidecar(
         self,
