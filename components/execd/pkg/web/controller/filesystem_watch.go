@@ -44,6 +44,10 @@ var (
 	watchShutdown, stopWatches = context.WithCancel(context.Background())
 )
 
+// watchFinalWriteTimeout bounds the writes left once a stream ends, such as
+// its final error event.
+const watchFinalWriteTimeout = time.Second
+
 var (
 	errShuttingDown  = errors.New("execd is shutting down")
 	errAccessChanged = errors.New("the sandbox's runtime binding changed")
@@ -177,6 +181,13 @@ func (c *FilesystemController) streamWatch(w *watch.Watcher, req watchRequest, a
 	stopOnShutdown := context.AfterFunc(watchShutdown, func() { cancel(errShuttingDown) })
 	defer stopOnShutdown()
 	safego.Go(func() { cancelOnAccessChange(ctx, admitted, cancel) })
+	// A client that stopped reading would hold a write, and with it the
+	// stream's slot and directory budget, past the end of the stream. The
+	// grace period lets a client that is reading get the final event.
+	stopWrites := context.AfterFunc(ctx, func() {
+		_ = http.NewResponseController(c.ctx.Writer).SetWriteDeadline(time.Now().Add(watchFinalWriteTimeout))
+	})
+	defer stopWrites()
 
 	c.setupSSEResponse()
 	c.writeWatchEvent(model.FilesystemWatchEvent{
@@ -198,6 +209,10 @@ func (c *FilesystemController) streamWatch(w *watch.Watcher, req watchRequest, a
 
 	for {
 		e, err := w.Next(ctx)
+		if err == nil {
+			// Next returns events already queued even after ctx is done.
+			err = ctx.Err()
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				err = context.Cause(ctx)

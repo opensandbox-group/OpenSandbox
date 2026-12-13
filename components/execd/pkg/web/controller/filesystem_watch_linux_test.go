@@ -20,11 +20,15 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -240,6 +244,117 @@ func TestWatchFilesEndsWhenAccessChanges(t *testing.T) {
 	binding.Apply(&initial)
 	require.Equal(t, model.FilesystemWatchEvent{Type: "error", Error: errAccessChanged.Error()}, nextWatchEvent(t, events))
 	requireWatchEnded(t, events)
+}
+
+// Events already queued when access changes are not delivered.
+func TestWatchFilesDropsQueuedEventsWhenAccessChanges(t *testing.T) {
+	setWatchLimits(t, 4, 16)
+	initial := binding.RuntimeBinding{SandboxID: "sandbox", Generation: 1}
+	previous := binding.Apply(&initial)
+	t.Cleanup(func() { binding.Apply(previous) })
+	root := t.TempDir()
+	ctrl, rec := newFilesystemController(t, http.MethodGet, "/files/watch?"+url.Values{"path": {root}}.Encode(), nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ctrl.WatchFiles(binding.CurrentSnapshot())
+	}()
+	body := func() string {
+		ctrl.chunkWriter.Lock()
+		defer ctrl.chunkWriter.Unlock()
+		return rec.Body.String()
+	}
+	require.Eventually(t, func() bool { return strings.Contains(body(), `"init"`) }, 2*time.Second, 10*time.Millisecond)
+
+	// Hold the writer so the changes below wait in the watcher's queue.
+	ctrl.chunkWriter.Lock()
+	for i := range 5 {
+		require.NoError(t, os.WriteFile(filepath.Join(root, fmt.Sprint(i)), nil, 0o644))
+	}
+	time.Sleep(200 * time.Millisecond)
+	binding.Apply(&binding.RuntimeBinding{SandboxID: "other", Generation: 2})
+	time.Sleep(200 * time.Millisecond)
+	ctrl.chunkWriter.Unlock()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the stream did not end")
+	}
+	// At most the event already waiting for the writer gets out.
+	require.LessOrEqual(t, strings.Count(body(), `"create"`), 1, body())
+	require.Contains(t, body(), errAccessChanged.Error())
+}
+
+// A client that stops reading does not keep its stream, and the stream's
+// slot, once access changes.
+func TestWatchFilesEndsForStalledClientWhenAccessChanges(t *testing.T) {
+	setWatchLimits(t, 1, 16)
+	previous := binding.Apply(&binding.RuntimeBinding{SandboxID: "sandbox", Generation: 1})
+	t.Cleanup(func() { binding.Apply(previous) })
+	root := t.TempDir()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := httptest.NewUnstartedServer(nil)
+	server.Listener = smallSendBufferListener{listener}
+	router := gin.New()
+	router.GET("/files/watch", func(ctx *gin.Context) {
+		NewFilesystemController(ctx).WatchFiles(binding.CurrentSnapshot())
+	})
+	server.Config.Handler = router
+	server.Start()
+	t.Cleanup(server.Close)
+
+	dialer := net.Dialer{Control: func(_, _ string, raw syscall.RawConn) error {
+		return raw.Control(func(fd uintptr) {
+			_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4096)
+		})
+	}}
+	conn, err := dialer.Dial("tcp", listener.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	_, err = fmt.Fprintf(conn, "GET /files/watch?%s HTTP/1.1\r\nHost: x\r\n\r\n", url.Values{"path": {root}}.Encode())
+	require.NoError(t, err)
+
+	// Never read, and change files until the server's writes block.
+	streamFree := func() bool {
+		if !watchStreams.Reserve(1) {
+			return false
+		}
+		watchStreams.Release(1)
+		return true
+	}
+	require.Eventually(t, func() bool { return !streamFree() }, 2*time.Second, 10*time.Millisecond)
+	stop := make(chan struct{})
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = os.WriteFile(filepath.Join(root, fmt.Sprintf("file-with-a-long-name-%d", i%2000)), nil, 0o644)
+		}
+	}()
+	time.Sleep(time.Second)
+	close(stop)
+	<-writerDone
+
+	binding.Apply(&binding.RuntimeBinding{SandboxID: "other", Generation: 2})
+	require.Eventually(t, streamFree, 3*time.Second, 20*time.Millisecond, "the stalled stream kept its slot")
+}
+
+type smallSendBufferListener struct{ net.Listener }
+
+func (l smallSendBufferListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		_ = tcp.SetWriteBuffer(4096)
+	}
+	return conn, err
 }
 
 func TestWatchFilesEndsOnShutdown(t *testing.T) {
