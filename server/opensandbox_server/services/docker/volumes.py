@@ -510,16 +510,16 @@ class DockerVolumesMixin:
             mounts = container.attrs.get("Mounts") or []
             if volume.get("Driver") != "local" or not _legacy_volume_is_attached(name, volume, mounts):
                 raise DockerException(f"Cannot verify attachment of legacy volume '{name}'")
-            volume_ids[name] = self._hold_legacy_volume(sandbox_id, name, container.attrs["Image"])
+            volume_ids[name] = self._hold_legacy_volume(sandbox_id, name)
         return volume_ids
 
-    def _hold_legacy_volume(self, sandbox_id: str, name: str, image: str) -> LegacyVolumeReference:
+    def _hold_legacy_volume(self, sandbox_id: str, name: str) -> LegacyVolumeReference:
         reference_name = _legacy_volume_reference_name(sandbox_id, name)
         try:
             holder = self.docker_client.containers.get(reference_name)
         except DockerNotFound:
             holder = self.docker_client.containers.create(
-                image,
+                "",
                 name=reference_name,
                 entrypoint=["/opensandbox-volume-reference"],
                 network_mode="none",
@@ -566,14 +566,15 @@ class DockerVolumesMixin:
     def _cleanup_managed_volumes(
         self, sandbox_id: str, volume_names: list[str], *,
         expected_volume_ids: dict[str, VolumeIdentity] | None = None,
-    ) -> None:
+    ) -> bool:
         """
         Remove Docker named volumes that were auto-created for this sandbox.
 
         Only volumes whose ``opensandbox.io/volume-managed-by`` label equals
         ``"server"`` are removed.  Pre-existing volumes are never touched.
-        Errors are logged but do not propagate — volume cleanup is best-effort.
+        Return false when a recorded legacy volume requires reconciliation.
         """
+        complete = True
         for name in volume_names:
             if expected_volume_ids is not None and name not in expected_volume_ids:
                 continue
@@ -594,10 +595,14 @@ class DockerVolumesMixin:
                     )
                     continue
                 if isinstance(identity, dict):
-                    if instance_id or not self._release_legacy_volume(sandbox_id, name, identity):
+                    if instance_id:
+                        continue
+                    if not self._release_legacy_volume(sandbox_id, name, identity):
                         logger.warning(
-                            f"sandbox={sandbox_id} | legacy volume '{name}' has no matching reference"
+                            f"sandbox={sandbox_id} | retaining cleanup record for legacy volume "
+                            f"'{name}': original reference is missing"
                         )
+                        complete = False
                         continue
                 elif identity is None and not instance_id:
                     self._release_legacy_volume(sandbox_id, name, None)
@@ -609,7 +614,8 @@ class DockerVolumesMixin:
                 )
             except DockerException as exc:
                 if isinstance(identity, dict):
-                    raise
+                    complete = False
                 logger.warning(
                     f"sandbox={sandbox_id} | failed to remove managed volume '{name}': {exc}"
                 )
+        return complete

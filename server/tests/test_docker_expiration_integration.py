@@ -30,6 +30,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from queue import Empty, Queue
@@ -93,12 +94,14 @@ def docker_batch(tmp_path, monkeypatch):
         client.close()
 
 
-def seed_sandbox(client, run_id, index, expires_at, *, extra_labels=None, volumes=None):
+def seed_sandbox(
+    client, run_id, index, expires_at, *, extra_labels=None, volumes=None, image="python:3.12-slim"
+):
     # Seed the same managed container format for both revisions. This keeps
     # execd bootstrap and image pulls out of the expiration measurement.
     sandbox_id = f"ttl-{run_id}-{index}"
     container = client.containers.run(
-        "python:3.12-slim",
+        image,
         ["sleep", "600"],
         name=f"sandbox-{sandbox_id}",
         labels={
@@ -650,6 +653,100 @@ def test_expiration_removes_legacy_subpath_volume(docker_batch):
         service.close()
 
 
+def test_expiration_reclaims_legacy_volume_after_workload_image_is_removed(docker_batch):
+    client, run_id, _ = docker_batch
+    source = client.containers.run(
+        "python:3.12-slim", ["sleep", "60"], detach=True,
+        labels={RUN_LABEL: run_id}, network_mode="none",
+    )
+    try:
+        image = source.commit(repository=f"ttl-workload-{run_id}", tag="test")
+    finally:
+        source.remove(force=True, v=True)
+
+    try:
+        volume = create_managed_volume(client, run_id, legacy=True)
+        _, app = seed_sandbox(
+            client, run_id, "image-removed", datetime.now(timezone.utc) - timedelta(seconds=1),
+            extra_labels={SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([volume.name])},
+            volumes=volume_bindings(client, volume), image=image.id,
+        )
+        app.kill()
+        client.images.remove(image.id, force=True)
+        with pytest.raises(NotFound):
+            client.images.get(image.id)
+        app.reload()
+        assert app.status == "exited"
+
+        restored = new_service()
+        try:
+            with pytest.raises(NotFound):
+                app.reload()
+            with pytest.raises(NotFound):
+                volume.reload()
+        finally:
+            restored.close()
+    finally:
+        with suppress(NotFound):
+            client.images.remove(image.id, force=True)
+
+
+def test_restart_keeps_legacy_cleanup_record_after_delete_fails(docker_batch, monkeypatch, tmp_path):
+    client, run_id, _ = docker_batch
+    volume = create_managed_volume(client, run_id, legacy=True)
+    service = new_service()
+    failed = threading.Event()
+    try:
+        sandbox_id, app = seed_sandbox(
+            client, run_id, "failed-volume-delete", datetime.now(timezone.utc) - timedelta(seconds=1),
+            extra_labels={SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([volume.name])},
+            volumes=volume_bindings(client, volume),
+        )
+        cleanup = service._expire_sandbox_locked(sandbox_id)
+        assert cleanup is not None
+        with pytest.raises(NotFound):
+            app.reload()
+        remove_volume = client.api.remove_volume
+
+        def fail_recorded_delete(name, **kwargs):
+            if name == volume.name:
+                assert not client.containers.list(
+                    all=True, filters={"label": f"{LEGACY_VOLUME_REFERENCE_FOR_LABEL}={sandbox_id}"}
+                )
+                failed.set()
+                raise APIError("injected volume removal failure after releasing reference")
+            return remove_volume(name, **kwargs)
+
+        with monkeypatch.context() as context:
+            context.setattr(client.api, "remove_volume", fail_recorded_delete)
+            with suppress(APIError):
+                cleanup()
+        assert failed.is_set()
+    finally:
+        service.close()
+
+    record = tmp_path / "_expiration_cleanup" / f"{sandbox_id}.json"
+    pending = record.read_text()
+    inspected = threading.Event()
+    inspect_volume = client.api.inspect_volume
+
+    def observe_replay(name):
+        result = inspect_volume(name)
+        if name == volume.name:
+            inspected.set()
+        return result
+
+    monkeypatch.setattr(client.api, "inspect_volume", observe_replay)
+    restored = new_service()
+    try:
+        assert inspected.wait(5)
+    finally:
+        restored.close()
+
+    assert record.read_text() == pending
+    volume.reload()
+
+
 @pytest.mark.parametrize("resource", ["volume", "ossfs"])
 def test_metadata_write_failure_defers_cleanup_but_stops_workload(docker_batch, monkeypatch, resource):
     client, run_id, _ = docker_batch
@@ -741,6 +838,7 @@ def test_restart_preserves_replacement_volume(docker_batch, tmp_path, monkeypatc
             ref.remove(v=True)
     volume.remove()
     replacement = create_managed_volume(client, run_id, legacy=legacy, name=volume.name)
+    inspected = threading.Event()
     if legacy:
         inspect_volume = client.api.inspect_volume
 
@@ -748,18 +846,22 @@ def test_restart_preserves_replacement_volume(docker_batch, tmp_path, monkeypatc
             info = inspect_volume(name)
             if name == replacement.name:
                 info["CreatedAt"] = original_time
+                inspected.set()
             return info
 
         monkeypatch.setattr(client.api, "inspect_volume", report_same_creation_time)
     restored = new_service()
     try:
-        deadline = time.monotonic() + 5
-        while record.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert not record.exists()
-        replacement.reload()
+        if legacy:
+            assert inspected.wait(5)
+        else:
+            deadline = time.monotonic() + 5
+            while record.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
     finally:
         restored.close()
+    assert record.exists() == legacy
+    replacement.reload()
 
 
 def test_restart_ignores_cleanup_from_another_daemon(docker_batch, monkeypatch, tmp_path):

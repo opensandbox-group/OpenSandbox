@@ -548,11 +548,12 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         if not replay:
             self._cleanup_windows_oem_volume(sandbox_id, labels)
         self._release_ossfs_mounts(self._read_cleanup_names(labels, SANDBOX_OSSFS_MOUNTS_LABEL))
-        self._cleanup_managed_volumes(
+        volumes_complete = self._cleanup_managed_volumes(
             sandbox_id, self._read_cleanup_names(labels, SANDBOX_MANAGED_VOLUMES_LABEL),
             **cleanup_options,
         )
-        self._metadata_store.delete(sandbox_id)
+        if volumes_complete:
+            self._metadata_store.delete(sandbox_id)
 
     def _restore_existing_sandboxes(self) -> None:
         """On startup, restore expiration deadlines and pending cleanup.

@@ -2619,7 +2619,6 @@ def test_expiration_records_legacy_volume_reference(mount_kind):
     else:
         source = f"{mountpoint}/subdir" if mount_kind == "subpath" else f"{mountpoint}-other/subdir"
         container.attrs["Mounts"] = [{"Type": "bind", "Source": source}]
-    container.attrs["Image"] = "sha256:fixture"
     holder = MagicMock(id="original-holder-id")
     holder.attrs = {
         "Config": {"Labels": {_LEGACY_VOLUME_REFERENCE_FOR_LABEL: "sandbox-id"}},
@@ -2656,6 +2655,7 @@ def test_expiration_records_legacy_volume_reference(mount_kind):
         container.kill.assert_called_once_with()
         assert container.remove.call_args_list == [call(force=True), call(force=True)]
         create.assert_called_once()
+        assert create.call_args.args == ("",)
         inspect_volume.assert_called_once_with("legacy")
         record = service._metadata_store.get_pending_cleanup("sandbox-id")
         assert record is not None
