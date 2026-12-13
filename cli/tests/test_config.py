@@ -77,6 +77,15 @@ class TestResolveConfig:
         assert result["default_image"] == "node:20"
         assert result["default_timeout"] == "15m"
 
+    @pytest.mark.parametrize(("raw", "expected"), [("2.9", 30), ("0.9", 30), ("2.0", 2)])
+    def test_file_timeout_is_not_truncated(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: str, expected: int
+    ) -> None:
+        monkeypatch.delenv("OPEN_SANDBOX_REQUEST_TIMEOUT", raising=False)
+        cfg = tmp_path / "config.toml"
+        cfg.write_text(f"[connection]\nrequest_timeout = {raw}\n")
+        assert resolve_config(config_path=cfg)["request_timeout"] == expected
+
     def test_env_overrides_file(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         cfg = tmp_path / "config.toml"
         cfg.write_text('[connection]\napi_key = "file-key"\ndomain = "file.host"\n')
