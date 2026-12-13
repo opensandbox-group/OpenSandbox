@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -254,7 +255,9 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 
-	script := buildWrappedScript(request.Code, envSnapshot, cwd)
+	// The per-run nonce keeps user output from forging the final wrapper line.
+	exitMarker := exitMarkerPrefix + uuidString() + ":"
+	script := buildWrappedScript(request.Code, envSnapshot, cwd, exitMarker)
 	scriptFile, err := os.CreateTemp("", "execd_bash_*.sh")
 	if err != nil {
 		return fmt.Errorf("create script file: %w", err)
@@ -298,7 +301,12 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	// scanner below see EOF as soon as the child (and its descendants that
 	// inherited stdout) exit.
 	_ = stdoutW.Close()
-	defer stdoutR.Close()
+	closeStdout := true
+	defer func() {
+		if closeStdout {
+			_ = stdoutR.Close()
+		}
+	}()
 	runPid := cmd.Process.Pid
 	s.trackRunProcess(runPid)
 	defer s.untrackRunProcess(runPid)
@@ -311,6 +319,9 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		pwdLine  string
 		exitCode *int
 		inEnv    bool
+		// wrapperDone is closed when the wrapper prints its exit marker, the
+		// last line it writes before the shell exits.
+		wrapperDone = make(chan struct{})
 	)
 	// Env-dump records are reassembled from raw fragment bytes and only
 	// finalized on LF: values may contain literal CR bytes (dash quotes them
@@ -350,9 +361,10 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		case content == envDumpEndMarker:
 			inEnv = false
 			return
-		case strings.HasPrefix(content, exitMarkerPrefix):
-			if code, err := strconv.Atoi(strings.TrimPrefix(content, exitMarkerPrefix)); err == nil {
+		case exitCode == nil && strings.HasPrefix(content, exitMarker):
+			if code, err := strconv.Atoi(strings.TrimPrefix(content, exitMarker)); err == nil {
 				exitCode = &code //nolint:ineffassign
+				close(wrapperDone)
 			}
 			return
 		case strings.HasPrefix(content, pwdMarkerPrefix):
@@ -374,19 +386,46 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	// line, so it can be split across two pieces. The scanner always passes
 	// another fragment after an unfinished piece, so carry is never left over.
 	var carry string
-	scanErr := scanLineFragments(stdoutR, func(fragment string, complete bool) {
-		fragment = carry + fragment
-		carry = ""
-		if !complete {
-			fragment, carry = holdBackMarkerPrefix(fragment, envDumpStartMarker)
-		}
-		handleFragment(fragment)
+	stdout := &sessionOutputReader{file: stdoutR}
+	scanDone := make(chan error, 1)
+	safego.Go(func() {
+		scanDone <- scanLineFragments(stdout, func(fragment string, complete bool) {
+			fragment = carry + fragment
+			carry = ""
+			if !complete {
+				fragment, carry = holdBackMarkerPrefix(fragment, envDumpStartMarker)
+			}
+			handleFragment(fragment)
+		})
 	})
+
+	waitErr := mp.Wait()
+
+	var scanErr error
+	select {
+	case scanErr = <-scanDone:
+	case <-wrapperDone:
+		// The shell has exited after its last line, so the pipe stays open
+		// only for background jobs that inherited stdout (`server &`). They
+		// must not hold the run open until they exit or the run times out;
+		// output they write shortly after (e.g. a `>(tee)` flushing) is kept.
+		stdout.startDrain()
+		scanErr = <-scanDone
+		if errors.Is(scanErr, os.ErrDeadlineExceeded) {
+			scanErr = nil
+			// Keep draining instead of closing: a closed read end would kill
+			// the jobs with SIGPIPE on their next write.
+			closeStdout = false
+			_ = stdoutR.SetReadDeadline(time.Time{})
+			safego.Go(func() {
+				defer stdoutR.Close()
+				_, _ = io.Copy(io.Discard, stdoutR)
+			})
+		}
+	}
 	if inEnv {
 		flushEnvRecord()
 	}
-
-	waitErr := mp.Wait()
 
 	if scanErr != nil {
 		log.Error("bash session: read stdout: %v (command: %q)", scanErr, log.SanitizeCommand(request.Code))
@@ -534,7 +573,7 @@ func killProcessGroupOnDone(ctx context.Context, pid int) (stop func()) {
 	return func() { close(done) }
 }
 
-func buildWrappedScript(command string, env map[string]string, cwd string) string {
+func buildWrappedScript(command string, env map[string]string, cwd, exitMarker string) string {
 	var b strings.Builder
 
 	keys := make([]string, 0, len(env))
@@ -571,7 +610,7 @@ func buildWrappedScript(command string, env map[string]string, cwd string) strin
 	b.WriteString("export -p\n")
 	b.WriteString("printf \"%s\\n\" \"" + envDumpEndMarker + "\"\n")
 	b.WriteString("printf \"" + pwdMarkerPrefix + "%s\\n\" \"$(pwd)\"\n")
-	b.WriteString("printf \"" + exitMarkerPrefix + "%s\\n\" \"$__USER_EXIT_CODE__\"\n")
+	b.WriteString("printf \"" + exitMarker + "%s\\n\" \"$__USER_EXIT_CODE__\"\n")
 	b.WriteString("exit \"$__USER_EXIT_CODE__\"\n")
 
 	return b.String()
@@ -768,4 +807,45 @@ func (s *bashSession) close() error {
 
 func uuidString() string {
 	return uuid.New().String()
+}
+
+const (
+	// sessionDrainIdle ends a run once the shell has exited and its stdout has
+	// been quiet this long; sessionDrainMax bounds the wait for a chatty job.
+	sessionDrainIdle = 100 * time.Millisecond
+	sessionDrainMax  = 2 * time.Second
+)
+
+// sessionOutputReader reads a run's stdout pipe. After startDrain, every read
+// is bounded by an idle deadline (and an overall cap), so descendants that
+// still hold the pipe cannot keep the run open.
+type sessionOutputReader struct {
+	file       *os.File
+	mu         sync.Mutex
+	drainUntil time.Time
+}
+
+func (r *sessionOutputReader) startDrain() {
+	r.mu.Lock()
+	r.drainUntil = time.Now().Add(sessionDrainMax)
+	r.mu.Unlock()
+	r.armDeadline()
+}
+
+func (r *sessionOutputReader) armDeadline() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.drainUntil.IsZero() {
+		return
+	}
+	deadline := time.Now().Add(sessionDrainIdle)
+	if deadline.After(r.drainUntil) {
+		deadline = r.drainUntil
+	}
+	_ = r.file.SetReadDeadline(deadline)
+}
+
+func (r *sessionOutputReader) Read(p []byte) (int, error) {
+	r.armDeadline()
+	return r.file.Read(p)
 }

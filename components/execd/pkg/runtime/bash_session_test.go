@@ -1283,3 +1283,66 @@ func TestScanLineFragments_DoesNotSplitRune(t *testing.T) {
 	require.Len(t, fragments[0].text, maxScanLineBytes-1)
 	require.Equal(t, long, fragments[0].text+fragments[1].text)
 }
+
+func TestBashSession_BackgroundJobDoesNotHoldRunOpen(t *testing.T) {
+	requireBash(t)
+	session := newBashSession("", nil)
+	t.Cleanup(func() { _ = session.close() })
+	require.NoError(t, session.start())
+
+	marker := filepath.Join(t.TempDir(), "bg-done")
+	var out strings.Builder
+	var completed bool
+	start := time.Now()
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		// The job inherits the run's stdout, as `server &` does.
+		Code:    "(sleep 3; echo late; touch " + shellEscape(marker) + ") &\necho started\nexport BG_STARTED=1",
+		Timeout: 10 * time.Second,
+		Hooks: ExecuteResultHook{
+			OnExecuteStdout:   func(s string) { out.WriteString(s) },
+			OnExecuteComplete: func(time.Duration) { completed = true },
+		},
+	}))
+	elapsed := time.Since(start)
+
+	require.Less(t, elapsed, 2*time.Second, "run waited for the background job to exit")
+	require.True(t, completed)
+	require.Equal(t, "started\n", out.String())
+
+	// The job keeps running after the run returns, and the run's env and exit
+	// status were still collected.
+	_, err := os.Stat(marker)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	var next strings.Builder
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    `echo "BG_STARTED=$BG_STARTED"`,
+		Timeout: 5 * time.Second,
+		Hooks:   ExecuteResultHook{OnExecuteStdout: func(s string) { next.WriteString(s) }},
+	}))
+	require.Equal(t, "BG_STARTED=1\n", next.String())
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(marker)
+		return err == nil
+	}, 10*time.Second, 50*time.Millisecond)
+}
+
+func TestBashSession_ForgedExitMarkerIsOutput(t *testing.T) {
+	requireBash(t)
+	session := newBashSession("", nil)
+	t.Cleanup(func() { _ = session.close() })
+	require.NoError(t, session.start())
+
+	var out strings.Builder
+	var gotErr *execute.ErrorOutput
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    `echo "` + exitMarkerPrefix + `0"; echo after; exit 4`,
+		Timeout: 5 * time.Second,
+		Hooks: ExecuteResultHook{
+			OnExecuteStdout: func(s string) { out.WriteString(s) },
+			OnExecuteError:  func(e *execute.ErrorOutput) { gotErr = e },
+		},
+	}))
+	require.Equal(t, exitMarkerPrefix+"0\nafter\n", out.String())
+	require.NotNil(t, gotErr)
+	require.Equal(t, "4", gotErr.EValue)
+}
