@@ -36,9 +36,9 @@ func (s *fastSandboxPolicyServer) httpOriginsForDNS(subj subject.Subject, source
 	}
 	// A busy writer prevents a new grant, but a delivered DNS reply still
 	// needs to withdraw earlier addresses and mark shared addresses ambiguous.
-	policyStable := s.policyCommitMu.TryRLock()
+	unlockCommit, policyStable := s.tryRLockSubjectCommit(subj)
 	if policyStable {
-		defer s.policyCommitMu.RUnlock()
+		defer unlockCommit()
 	}
 	live, ok := s.reg.Resolve(subject.SubjectKey{SourceIP: source})
 	if !ok || live != subj || effective == nil || s.reg.EffectivePolicy(subj) != effective {

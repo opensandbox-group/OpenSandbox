@@ -110,6 +110,8 @@ def sync_detailed(
      Executes a shell command in an existing bash session and streams the output in real-time via SSE
     (Server-Sent Events). The session must have been created by create_session. Supports
     optional working directory override and timeout (milliseconds).
+    If the session's working directory no longer exists, the run fails without
+    running the command; pass `cwd` to continue in another directory.
     The run streams a single merged `stdout` event stream (session stderr is merged into it).
     Stdout event text preserves the original line endings (`\n`, `\r`, or `\r\n`). Concatenate
     text from the stdout events to recover the run's output; blank lines appear as events
@@ -152,6 +154,8 @@ def sync(
      Executes a shell command in an existing bash session and streams the output in real-time via SSE
     (Server-Sent Events). The session must have been created by create_session. Supports
     optional working directory override and timeout (milliseconds).
+    If the session's working directory no longer exists, the run fails without
+    running the command; pass `cwd` to continue in another directory.
     The run streams a single merged `stdout` event stream (session stderr is merged into it).
     Stdout event text preserves the original line endings (`\n`, `\r`, or `\r\n`). Concatenate
     text from the stdout events to recover the run's output; blank lines appear as events
@@ -189,6 +193,8 @@ async def asyncio_detailed(
      Executes a shell command in an existing bash session and streams the output in real-time via SSE
     (Server-Sent Events). The session must have been created by create_session. Supports
     optional working directory override and timeout (milliseconds).
+    If the session's working directory no longer exists, the run fails without
+    running the command; pass `cwd` to continue in another directory.
     The run streams a single merged `stdout` event stream (session stderr is merged into it).
     Stdout event text preserves the original line endings (`\n`, `\r`, or `\r\n`). Concatenate
     text from the stdout events to recover the run's output; blank lines appear as events
@@ -229,6 +235,8 @@ async def asyncio(
      Executes a shell command in an existing bash session and streams the output in real-time via SSE
     (Server-Sent Events). The session must have been created by create_session. Supports
     optional working directory override and timeout (milliseconds).
+    If the session's working directory no longer exists, the run fails without
+    running the command; pass `cwd` to continue in another directory.
     The run streams a single merged `stdout` event stream (session stderr is merged into it).
     Stdout event text preserves the original line endings (`\n`, `\r`, or `\r\n`). Concatenate
     text from the stdout events to recover the run's output; blank lines appear as events
