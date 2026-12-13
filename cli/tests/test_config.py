@@ -275,6 +275,8 @@ class TestConfigSet:
             ("FALSE", False),
             ("on", True),
             ("0", False),
+            ("1e0", True),
+            ("0.0", False),
         ],
     )
     def test_bool_keys_accept_bool_spellings(
@@ -285,6 +287,18 @@ class TestConfigSet:
         result = self._invoke_set(cfg, "output.color", raw)
         assert result.exit_code == 0
         assert load_config_file(cfg)["output"]["color"] is stored
+
+    @pytest.mark.parametrize("raw", ["1e-999", "1.00000000000000001", "1__0e-1", "NaN"])
+    def test_invalid_numeric_bool_preserves_config(self, tmp_path: Path, raw: str) -> None:
+        cfg = tmp_path / "config.toml"
+        init_config_file(cfg)
+        before = cfg.read_bytes()
+
+        result = self._invoke_set(cfg, "output.color", raw)
+
+        assert result.exit_code == 1
+        assert "Must be a boolean" in result.stderr
+        assert cfg.read_bytes() == before
 
     def test_bool_key_rejects_other_text(self, tmp_path: Path) -> None:
         cfg = tmp_path / "config.toml"
