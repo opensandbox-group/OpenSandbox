@@ -28,6 +28,7 @@ import com.alibaba.opensandbox.sandbox.api.models.RenewSandboxExpirationRequest
 import com.alibaba.opensandbox.sandbox.api.models.RenewSandboxExpirationResponse
 import com.alibaba.opensandbox.sandbox.api.models.Snapshot
 import com.alibaba.opensandbox.sandbox.api.models.execd.Metrics
+import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.ActivityProbe
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialProxyConfig
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.Host
@@ -77,6 +78,13 @@ import com.alibaba.opensandbox.sandbox.api.models.Volume as ApiVolume
 import com.alibaba.opensandbox.sandbox.api.models.egress.NetworkPolicy as ApiEgressNetworkPolicy
 import com.alibaba.opensandbox.sandbox.api.models.egress.NetworkRule as ApiEgressNetworkRule
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxStatus as DomainSandboxStatus
+
+internal fun Duration.toCreateTimeoutSeconds(): Int {
+    if (seconds !in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) {
+        throw InvalidArgumentException("Sandbox timeout exceeds the supported range in seconds: $seconds")
+    }
+    return seconds.toInt()
+}
 
 internal object SandboxModelConverter {
     /**
@@ -296,7 +304,7 @@ internal object SandboxModelConverter {
             image = spec?.toApiImageSpec(),
             snapshotId = snapshotId,
             entrypoint = entrypoint,
-            timeout = timeout?.seconds?.toInt(),
+            timeout = timeout?.toCreateTimeoutSeconds(),
             env = env,
             metadata = metadata,
             lifecycle = lifecycle?.takeUnless { it.isEmpty }?.toApiSandboxLifecycle(),

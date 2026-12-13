@@ -121,7 +121,7 @@ internal object TemplateModelConverter {
     ): CreateSandboxRequest {
         return CreateSandboxRequest(
             templateId = templateId,
-            timeout = timeout.seconds.toInt(),
+            timeout = timeout.toCreateTimeoutSeconds(),
             metadata = metadata,
             networkPolicy = networkPolicy?.toApiNetworkPolicy(),
             extensions = extensions,

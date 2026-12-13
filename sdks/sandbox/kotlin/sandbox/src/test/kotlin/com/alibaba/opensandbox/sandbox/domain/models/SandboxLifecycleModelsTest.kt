@@ -20,17 +20,20 @@ import com.alibaba.opensandbox.sandbox.api.models.CreateSandboxRequest
 import com.alibaba.opensandbox.sandbox.api.models.LifecycleHook
 import com.alibaba.opensandbox.sandbox.api.models.PeriodicLifecycleHook
 import com.alibaba.opensandbox.sandbox.api.models.SandboxLifecycle
+import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.ActivityProbe
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.IdlePolicy
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.OnIdleAction
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.RenewalPolicy
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxImageSpec
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.SandboxModelConverter
+import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.TemplateModelConverter
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
+import java.time.Duration
 import com.alibaba.opensandbox.sandbox.api.models.ActivityProbe as ApiActivityProbe
 import com.alibaba.opensandbox.sandbox.api.models.IdlePolicy as ApiIdlePolicy
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.LifecycleHook as DomainLifecycleHook
@@ -38,6 +41,37 @@ import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.PeriodicLifecycle
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxLifecycle as DomainSandboxLifecycle
 
 class SandboxLifecycleModelsTest {
+    @Test
+    fun `ordinary and template create requests reject timeout seconds that wrap to a valid lifetime`() {
+        fun standardTimeout(timeout: Duration?) =
+            SandboxModelConverter.toApiCreateSandboxRequest(
+                spec = SandboxImageSpec.builder().image("python:3.11").build(),
+                entrypoint = null,
+                env = emptyMap(),
+                metadata = emptyMap(),
+                timeout = timeout,
+                resource = emptyMap(),
+                platform = null,
+                networkPolicy = null,
+                credentialProxy = null,
+                secureAccess = false,
+                extensions = emptyMap(),
+                volumes = null,
+                snapshotId = null,
+            ).timeout
+
+        fun templateTimeout(timeout: Duration) =
+            TemplateModelConverter.toApiCreateTemplateSandboxRequest("template", timeout, emptyMap(), null, emptyMap()).timeout
+
+        val maximum = Duration.ofSeconds(Int.MAX_VALUE.toLong())
+        assertEquals(Int.MAX_VALUE, standardTimeout(maximum))
+        assertEquals(Int.MAX_VALUE, templateTimeout(maximum))
+        assertEquals(null, standardTimeout(null))
+        val oversized = Duration.ofSeconds(4_294_967_356L)
+        assertThrows(InvalidArgumentException::class.java) { standardTimeout(oversized) }
+        assertThrows(InvalidArgumentException::class.java) { templateTimeout(oversized) }
+    }
+
     @Test
     fun `stable lifecycle builders preserve timeout for server validation`() {
         assertEquals(0, DomainLifecycleHook.builder().command("true").timeoutSeconds(0).build().timeoutSeconds)
