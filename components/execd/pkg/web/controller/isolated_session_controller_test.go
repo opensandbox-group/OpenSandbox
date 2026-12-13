@@ -1029,3 +1029,62 @@ func TestIsolatedUploadFileReturnsBadRequestForDirectory(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, info.IsDir(), "directory replaced")
 }
+
+// Options the caller got wrong are a bad request, not a server fault, even
+// when their message matches none of the strings classifyIsolatedCreateError
+// knows.
+func TestCreateIsolatedSession_InvalidOptionsAreBadRequest(t *testing.T) {
+	allowed, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	srcA := filepath.Join(allowed, "a")
+	srcB := filepath.Join(allowed, "b")
+	require.NoError(t, os.Mkdir(srcA, 0o755))
+	require.NoError(t, os.Mkdir(srcB, 0o755))
+	file := filepath.Join(allowed, "file")
+	require.NoError(t, os.WriteFile(file, []byte("x"), 0o644))
+
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:       t.TempDir(),
+			UpperMaxBytes:   8 << 30,
+			AllowedWritable: []string{allowed},
+		},
+	)
+	require.NoError(t, err)
+	t.Cleanup(runner.StopGC)
+
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	tests := []struct {
+		name string
+		opts runtime.IsolatedSessionOptions
+	}{
+		{
+			name: "duplicate_bind_destination",
+			opts: runtime.IsolatedSessionOptions{
+				Overlays: []runtime.IsolatedOverlayOptions{{Path: workspace, Mode: "rw"}},
+				Binds: []isolation.BindMount{
+					{Source: srcA, Dest: "/mnt/x"},
+					{Source: srcB, Dest: "/mnt/x"},
+				},
+			},
+		},
+		{
+			name: "workspace_is_a_file",
+			opts: runtime.IsolatedSessionOptions{
+				Overlays: []runtime.IsolatedOverlayOptions{{Path: filepath.Join(file, "ws"), Mode: "rw"}},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := tt.opts
+			_, err := runner.CreateIsolatedSession(&opts)
+			require.Error(t, err)
+			status, _ := classifyIsolatedCreateError(err)
+			require.Equal(t, http.StatusBadRequest, status, err.Error())
+		})
+	}
+}
