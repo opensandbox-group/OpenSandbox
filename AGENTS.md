@@ -94,7 +94,7 @@ Never:
 | CONTRIBUTING, CODE_OF_CONDUCT, DEVELOPMENT | repo root / component directory | `docs/community/` links to them, does not duplicate them |
 
 - **`docs/architecture/` (high-level design only)**: cover system boundaries, component responsibilities, core control/data flows, and architectural trade-offs only. Never put CLI flag tables, environment-variable matrices, source file trees, low-level lock/state-machine mechanics, or operational runbooks in `docs/architecture/`.
-- **`docs/guides/` (categorized user & operator guides)**: keep task-oriented guides organized under the five sidebar categories (*Lifecycle & Snapshots*, *Execution & Runtime Isolation*, *Network & Outbound Security*, *Cluster Operations & Multi-Tenancy*, *Observability & Node Operations*). Do not mix architecture internals, acceptance test reports, or benchmark write-ups into `docs/guides/`.
+- **`docs/guides/` (categorized user & operator guides)**: keep task-oriented guides organized under the five sidebar categories (*Lifecycle, Templates & Snapshots*, *Workload Isolation & Runtimes*, *Access Control & Outbound Credentials*, *Platform Administration & Cluster Security*, *Observability & Auditing*). Do not mix architecture internals, acceptance test reports, or benchmark write-ups into `docs/guides/`.
 - **`docs/sdks/` (unified language reference)**: follow the shared per-language skeleton (*Installation → Quick Start → Core Operations → Advanced Workflows → Configuration & Retries*) and link to `/guides/` rather than duplicating feature guides.
 
 **When handling localized READMEs**: do not add new localized copies for SDKs, examples, or non-special modules.

@@ -203,8 +203,8 @@ metrics, err := sandbox.GetMetrics(ctx)
 
 // Control-plane listing & diagnostics without connecting to execd
 manager := opensandbox.NewSandboxManager(config)
-listed, err := manager.ListSandboxes(ctx, opensandbox.ListSandboxesOptions{
-    States:   []string{"Running"},
+listed, err := manager.ListSandboxInfos(ctx, opensandbox.ListOptions{
+    States:   []opensandbox.SandboxState{opensandbox.StateRunning},
     Page:     1,
     PageSize: 20,
 })
@@ -334,7 +334,10 @@ config := opensandbox.ConnectionConfig{
 ```
 
 - **Retry semantics**: When `Retry` is configured, idempotent methods (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`) retry `429`, `502`, `503`, and `504` automatically; `POST`/`PATCH` retry only pre-send dial/TLS failures unless `RetryableStatusCodesNonIdempotent` is explicitly set.
-- **TLS & Redirect hardening**: SDK-created HTTP clients enforce NIST 2030 minimum certificate key lengths by default (override via `TransportConfig.AllowWeakServerCertKeyLengths`) and strip OpenSandbox authentication headers automatically on cross-origin redirects.
+
+### Redirects and TLS Hardening
+
+SDK-created HTTP clients enforce NIST 2030 minimum certificate key lengths by default (override via `TransportConfig.AllowWeakServerCertKeyLengths`) and strip OpenSandbox authentication headers automatically on cross-origin redirects (including file transfers and SSE streams).
 
 ### Low-Level Protocol Clients
 

@@ -1,9 +1,9 @@
 ---
-title: Resource-Aware Scheduling for Fast Sandbox
+title: Resource-Aware Scheduling
 description: Configure LegacySlot or ResourceAware overcommit scheduling on Fast Sandbox pools.
 ---
 
-# Resource-Aware Scheduling for Fast Sandbox
+# Resource-Aware Scheduling
 
 Every Fast Sandbox (`fsb-`) instance runs inside a pre-warmed Fastlet Pod managed by a Kubernetes [`SandboxPool`](/architecture/fast-sandbox/scheduling). `SandboxPool.spec.sandboxResources` selects one of two immutable scheduling modes (no Lifecycle Server flags required):
 

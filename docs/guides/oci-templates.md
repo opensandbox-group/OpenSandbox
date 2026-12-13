@@ -32,7 +32,7 @@ import asyncio
 from datetime import timedelta
 from opensandbox import Sandbox
 from opensandbox.manager import SandboxManager
-from opensandbox.models import CreateTemplateRequest
+from opensandbox.models.templates import CreateTemplateRequest
 
 async with await SandboxManager.create(connection_config=config) as manager:
     tpl = await manager.create_template(
