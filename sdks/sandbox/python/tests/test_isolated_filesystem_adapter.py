@@ -28,7 +28,7 @@ import pytest
 from opensandbox.adapters.isolated_filesystem_adapter import IsolatedFilesystemAdapter
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
-from opensandbox.models.filesystem import WriteEntry
+from opensandbox.models.filesystem import ContentReplaceEntry, WriteEntry
 from opensandbox.models.sandboxes import SandboxEndpoint
 from opensandbox.sync.adapters.isolated_filesystem_adapter import (
     IsolatedFilesystemAdapterSync,
@@ -61,6 +61,44 @@ class _CaptureSyncTransport(httpx.BaseTransport):
 
 def _endpoint() -> SandboxEndpoint:
     return SandboxEndpoint(endpoint="127.0.0.1:44772", headers={})
+
+
+def _replace_response(request: httpx.Request) -> httpx.Response:
+    assert request.url.path == f"/v1/isolated/session/{SESSION_ID}/files/replace"
+    if request.url.params.get("verbose") != "true":
+        return httpx.Response(200)
+    return httpx.Response(
+        200, json={"/a": {"replacedCount": 2}, "/b": {"replacedCount": 0}}
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_replace_contents_detailed_returns_counts() -> None:
+    config = ConnectionConfig(transport=httpx.MockTransport(_replace_response))
+    adapter = IsolatedFilesystemAdapter(config, _endpoint(), SESSION_ID)
+    entries = [
+        ContentReplaceEntry(path=path, old_content="x", new_content="y")
+        for path in ("/a", "/b")
+    ]
+    try:
+        results = await adapter.replace_contents_detailed(entries)
+        assert {r.path: r.replaced_count for r in results} == {"/a": 2, "/b": 0}
+    finally:
+        await adapter._httpx_client.aclose()
+
+
+def test_sync_replace_contents_detailed_returns_counts() -> None:
+    config = ConnectionConfigSync(transport=httpx.MockTransport(_replace_response))
+    adapter = IsolatedFilesystemAdapterSync(config, _endpoint(), SESSION_ID)
+    entries = [
+        ContentReplaceEntry(path=path, old_content="x", new_content="y")
+        for path in ("/a", "/b")
+    ]
+    try:
+        results = adapter.replace_contents_detailed(entries)
+        assert {r.path: r.replaced_count for r in results} == {"/a": 2, "/b": 0}
+    finally:
+        adapter._httpx_client.close()
 
 
 def _multipart_file_bytes(body: bytes, boundary_prefix: str = "file") -> bytes:

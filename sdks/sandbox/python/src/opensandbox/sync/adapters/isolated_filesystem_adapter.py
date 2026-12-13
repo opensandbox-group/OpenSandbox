@@ -402,6 +402,7 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
                 body=FilesystemModelConverter.to_api_isolated_replace_content_body(
                     entries
                 ),
+                verbose=True,
             )
             handle_api_error(response_obj, "Replace contents")
             return FilesystemModelConverter.to_replace_results(response_obj.parsed)
