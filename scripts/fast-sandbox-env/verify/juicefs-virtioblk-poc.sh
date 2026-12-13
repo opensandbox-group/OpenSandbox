@@ -290,10 +290,14 @@ resolve_sandbox_runtime_context() { # <sandbox_id> -> sets CTX_UID CTX_ROLE CTX_
 # Mount an isolated JuiceFS client instance inside a fastlet's mount+PID
 # namespaces while retaining the host network namespace (so 127.0.0.1
 # Redis/RustFS stay reachable without container DNS).
-ensure_jfs_mounted_in_fastlet() { # <fastlet_pid> <host_stateroot_base> <instance_tag> -> echoes ns mount path
+# Must be called directly in the parent shell (never inside `$(...)`) so
+# cleanup tracking arrays (`POC_HOST_STAGE_DIRS`, `POC_NSENTER_JFS`) persist;
+# writes the resolved in-namespace mountpoint to `ENSURED_JFS_MNT`.
+ENSURED_JFS_MNT=""
+ensure_jfs_mounted_in_fastlet() { # <fastlet_pid> <host_stateroot_base> <instance_tag> -> sets ENSURED_JFS_MNT
 	local fpid="$1" host_base="$2" tag="$3"
 	if [[ -n "$JFS_EXTERNAL_MOUNT" ]]; then
-		printf '%s' "$JFS_EXTERNAL_MOUNT"
+		ENSURED_JFS_MNT="$JFS_EXTERNAL_MOUNT"
 		return 0
 	fi
 	local ns_base="/var/lib/fast-sandbox/firecracker/poc-jfs-${POC_RUN_ID}-${tag}"
@@ -328,7 +332,7 @@ ensure_jfs_mounted_in_fastlet() { # <fastlet_pid> <host_stateroot_base> <instanc
 			|| die "juicefs mount ($tag) failed inside fastlet pid=$fpid"
 		POC_NSENTER_JFS+=("${fpid}:${ns_base}/mnt")
 	fi
-	printf '%s' "$ns_base/mnt"
+	ENSURED_JFS_MNT="$ns_base/mnt"
 }
 
 # Consumer contract preflight check (mirrors proposed hostready CheckJuiceFSMount):
@@ -368,8 +372,28 @@ if cfg_path:
     with open(cfg_path, "r", encoding="utf-8") as f:
         raw = f.read()
     cfg = json.loads(raw)
-    wb = bool(cfg.get("Writeback"))
-    open_cache = float(cfg.get("OpenCache") or 0)
+
+    def parse_duration_seconds(val):
+        if val is None or val is False:
+            return 0.0
+        if isinstance(val, (int, float)):
+            return float(val)
+        s = str(val).strip()
+        if not s or s in ("0", "0s", "0ms", "0us", "0ns"):
+            return 0.0
+        for suffix, mult in (("ns", 1e-9), ("us", 1e-6), ("µs", 1e-6), ("ms", 1e-3), ("s", 1.0), ("m", 60.0), ("h", 3600.0)):
+            if s.endswith(suffix):
+                return float(s[:-len(suffix)]) * mult
+        return float(s)
+
+    # JuiceFS CE serializes `vfs.Config` with nested `Chunk.Writeback` and
+    # `Meta.OpenCache` fields; check nested paths first with top-level fallback.
+    chunk_cfg = cfg.get("Chunk") if isinstance(cfg.get("Chunk"), dict) else {}
+    meta_cfg = cfg.get("Meta") if isinstance(cfg.get("Meta"), dict) else {}
+    wb_raw = chunk_cfg["Writeback"] if "Writeback" in chunk_cfg else cfg.get("Writeback")
+    oc_raw = meta_cfg["OpenCache"] if "OpenCache" in meta_cfg else cfg.get("OpenCache")
+    wb = bool(wb_raw)
+    open_cache = parse_duration_seconds(oc_raw)
     if (wb or open_cache > 0) and not allow_unsafe:
         raise SystemExit(
             f"FATAL: JuiceFS consumer contract violated on {mp}: "
@@ -798,7 +822,10 @@ digest = hashlib.sha256()
 for i in range(n_files):
     p = os.path.join(bench_dir, f"b{i & 63:02d}", f"f-{i:06d}.dat")
     with open(p, "rb") as f:
-        digest.update(f.read(64))
+        data = f.read()
+    if len(data) != file_bytes:
+        raise SystemExit(f"expected {file_bytes} bytes in {p}, read {len(data)}")
+    digest.update(data)
 t_read_ms = (time.perf_counter() - t0) * 1000.0
 manifest_sha = digest.hexdigest()
 
@@ -856,7 +883,8 @@ stage_prepare_env() {
 		SBX1_HOST_SR="${XFS_MOUNT_POINT:-/var/lib/fast-sandbox}/firecracker"
 	fi
 
-	JFS_MNT_A="$(ensure_jfs_mounted_in_fastlet "$SBX1_FPID" "$SBX1_HOST_SR" "node-a")"
+	ensure_jfs_mounted_in_fastlet "$SBX1_FPID" "$SBX1_HOST_SR" "node-a"
+	JFS_MNT_A="$ENSURED_JFS_MNT"
 	verify_jfs_consumer_contract "$SBX1_FPID" "$JFS_MNT_A" >/dev/null
 	pass "JuiceFS mount-a ready & passed consumer contract preflight ($JFS_MNT_A in fastlet pid=$SBX1_FPID)"
 }
@@ -1079,7 +1107,8 @@ stage_cross_node_coherence_and_locking() {
 
 	# Mount-b uses a brand-new empty `--cache-dir`, forcing 100% of blocks to be
 	# fetched fresh from Redis + RustFS S3 (authentic cross-node handoff).
-	JFS_MNT_B="$(ensure_jfs_mounted_in_fastlet "$SBX2_FPID" "$SBX2_HOST_SR" "node-b")"
+	ensure_jfs_mounted_in_fastlet "$SBX2_FPID" "$SBX2_HOST_SR" "node-b"
+	JFS_MNT_B="$ENSURED_JFS_MNT"
 	local claim_img_b="$JFS_MNT_B/${CLAIM_DIR_REL}/disk.ext4"
 
 	# Also verify distributed BSD flock across TWO distinct JuiceFS client
@@ -1128,16 +1157,19 @@ PY
 
 	local verify_py='
 import hashlib, os, sys
-root, n_files = sys.argv[1], int(sys.argv[2])
+root, n_files, expected_bytes = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 digest = hashlib.sha256()
 for i in range(n_files):
     p = os.path.join(root, "bench-small", f"b{i & 63:02d}", f"f-{i:06d}.dat")
     with open(p, "rb") as f:
-        digest.update(f.read(64))
+        data = f.read()
+    if len(data) != expected_bytes:
+        raise SystemExit(f"expected {expected_bytes} bytes in {p} on cold mount-b, read {len(data)}")
+    digest.update(data)
 print(digest.hexdigest())
 '
 	local verify_sha
-	verify_sha="$(guest_run "$SBX2_ID" python3 -c "$verify_py" "/mnt/work" "$POC_SMALL_FILES" | tail -n1)"
+	verify_sha="$(guest_run "$SBX2_ID" python3 -c "$verify_py" "/mnt/work" "$POC_SMALL_FILES" "$POC_FILE_BYTES" | tail -n1)"
 	[[ "$verify_sha" == "$EXPECTED_MANIFEST_SHA" ]] \
 		|| die "cross-node SHA-256 mismatch: wrote $EXPECTED_MANIFEST_SHA on mount-a, read $verify_sha on cold mount-b"
 	pass "cross-node zero-cache handoff verified: e2fsck clean & all ${POC_SMALL_FILES} small-file digests matched ($verify_sha)"
@@ -1181,7 +1213,8 @@ PY
 		sbx3_host_sr="${XFS_MOUNT_POINT:-/var/lib/fast-sandbox}/firecracker"
 	fi
 	local jfs_mnt_c
-	jfs_mnt_c="$(ensure_jfs_mounted_in_fastlet "$sbx3_fpid" "$sbx3_host_sr" "node-c")"
+	ensure_jfs_mounted_in_fastlet "$sbx3_fpid" "$sbx3_host_sr" "node-c"
+	jfs_mnt_c="$ENSURED_JFS_MNT"
 	local rox_img_c="$jfs_mnt_c/$rox_rel"
 
 	# Attach the EXACT SAME disk.ext4 simultaneously to Sandbox #2 and Sandbox #3 as ROX
@@ -1230,27 +1263,35 @@ stage_live_smooth_upgrade() {
 	local old_jfs_pid new_jfs_pid
 	old_jfs_pid="$(resolve_jfs_daemon_pid "$SBX2_FPID" "$ns_base")"
 
-	# Stream continuous small-file writes + readbacks inside Sandbox #2 while
-	# the host JuiceFS CE v1.2+/v1.3+ daemon performs a live smooth upgrade
+	# Stream continuous small-file writes + uncached readbacks inside Sandbox #2
+	# while the host JuiceFS CE v1.2+/v1.3+ daemon performs a live smooth upgrade
 	# (re-executing `juicefs mount -d` on the active mountpoint hands off the
 	# open `/dev/fuse` mount fd to a brand-new daemon process without unmounting).
+	# `os.fdatasync()` forces every write out of the guest page cache through
+	# virtio-blk -> Firecracker pwrite -> `/dev/fuse` (`FUSE_WRITE`, synchronous
+	# on Linux FUSE when `writeback_cache` is disabled), and `POSIX_FADV_DONTNEED`
+	# evicts guest file cache before readback.
 	local upgrade_io_py='
 import hashlib, json, os, sys, time
 root, duration = os.path.join(sys.argv[1], "hot-upgrade"), float(sys.argv[2])
 os.makedirs(root, exist_ok=True)
+fadv_dontneed = getattr(os, "POSIX_FADV_DONTNEED", 4)
 deadline = time.perf_counter() + duration
 ops = 0
 max_lat_ms = 0.0
 while time.perf_counter() < deadline:
     t0 = time.perf_counter()
-    payload = f"seq={ops}-ts={t0:.6f}".encode()
+    payload = f"seq={ops}-ts={t0:.6f}\n".encode().ljust(4096, b"u")
     expected = hashlib.sha256(payload).digest()
     p = os.path.join(root, f"live-{ops % 256:03d}.bin")
     with open(p, "wb") as f:
         f.write(payload)
         f.flush()
-    with open(p, "rb") as f:
-        actual = hashlib.sha256(f.read()).digest()
+        os.fdatasync(f.fileno())
+    with open(p, "rb") as rf:
+        if hasattr(os, "posix_fadvise"):
+            os.posix_fadvise(rf.fileno(), 0, 0, fadv_dontneed)
+        actual = hashlib.sha256(rf.read()).digest()
     if actual != expected:
         raise SystemExit(f"corrupted readback during smooth upgrade at op {ops}")
     lat = (time.perf_counter() - t0) * 1000.0
@@ -1284,8 +1325,13 @@ print(json.dumps({"live_ops": ops, "max_op_latency_ms": round(max_lat_ms, 2)}))
 	new_jfs_pid="$(resolve_jfs_daemon_pid "$SBX2_FPID" "$ns_base")"
 	[[ -n "$old_jfs_pid" && -n "$new_jfs_pid" && "$old_jfs_pid" != "$new_jfs_pid" ]] \
 		|| die "expected JuiceFS daemon PID takeover during smooth upgrade (old=$old_jfs_pid, new=$new_jfs_pid)"
-	UPGRADE_IO_JSON="$(jq -c --argjson old "$old_jfs_pid" --argjson new "$new_jfs_pid" \
-		'. + {old_daemon_pid: $old, new_daemon_pid: $new}' < <(tail -n1 "$POC_TMP/upgrade-io.json"))"
+	local new_daemon_stats new_daemon_fuse_ops
+	new_daemon_stats="$(read_jfs_stats_json "$SBX2_FPID" "$ns_base/mnt")"
+	new_daemon_fuse_ops="$(stats_delta_any '{}' "$new_daemon_stats" "_canon_fuse_ops,fuse.ops,fuse_ops")"
+	(( new_daemon_fuse_ops > 0 )) \
+		|| die "expected live FUSE operations served by replacement JuiceFS daemon PID $new_jfs_pid after fd handoff, got 0"
+	UPGRADE_IO_JSON="$(jq -c --argjson old "$old_jfs_pid" --argjson new "$new_jfs_pid" --argjson fuse_ops "$new_daemon_fuse_ops" \
+		'. + {old_daemon_pid: $old, new_daemon_pid: $new, new_daemon_fuse_ops: $fuse_ops}' < <(tail -n1 "$POC_TMP/upgrade-io.json"))"
 	pass "host JuiceFS smooth hot-upgrade (/dev/fuse fd handoff PID $old_jfs_pid -> $new_jfs_pid) zero-error under live VM I/O: $UPGRADE_IO_JSON"
 }
 
