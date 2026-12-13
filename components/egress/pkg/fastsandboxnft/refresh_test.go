@@ -620,3 +620,117 @@ func TestWriteResolvedIPsFragmentGroupsAndDedupesPerFamily(t *testing.T) {
 	require.True(t, ok, "grouped timed element script must compile cleanly to direct netlink")
 	require.Len(t, batch.Messages, 6)
 }
+
+func TestReadConntrackFromStreamsAndHonorsCancel(t *testing.T) {
+	input := strings.Join([]string{
+		"ipv4 2 tcp 6 431999 ESTABLISHED src=10.10.0.5 dst=1.1.1.1 sport=51234 dport=443 packets=1 bytes=60 src=1.1.1.1 dst=10.10.0.5 sport=443 dport=51234 [ASSURED]",
+		"ipv4 2 tcp 6 30 TIME_WAIT src=10.10.0.5 dst=1.1.1.2 sport=51235 dport=443",
+		"ipv4 2 udp 17 29 src=10.10.0.5 dst=10.0.0.1 sport=53234 dport=53",
+		"ipv6 10 tcp 6 431999 SYN_SENT src=fd00::5 dst=2001:db8::1 sport=40000 dport=8080",
+	}, "\n")
+	entries, err := readConntrackFrom(context.Background(), strings.NewReader(input))
+	require.NoError(t, err)
+	require.Len(t, entries, 2, "streaming reader must keep only active TCP entries")
+	assert.Equal(t, "10.10.0.5", entries[0].src.String())
+	assert.Equal(t, "fd00::5", entries[1].src.String())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = readConntrackFrom(ctx, strings.NewReader(input))
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestRefreshTickClearsPendingWhenSandboxMirIsNil(t *testing.T) {
+	var (
+		mu           sync.Mutex
+		failNext     bool
+		refreshCount int
+	)
+	a := NewApplier(func(_ context.Context, script string) ([]byte, error) {
+		if strings.Contains(script, "timeout 360s") {
+			mu.Lock()
+			defer mu.Unlock()
+			refreshCount++
+			if failNext {
+				failNext = false
+				return nil, context.DeadlineExceeded
+			}
+		}
+		return nil, nil
+	})
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+
+	s := subject.FromSandboxUID("u-1")
+	ctx := context.Background()
+	require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot("u-1", "10.40.0.5")))
+	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"example.com"}]}`)
+	require.NoError(t, err)
+	require.NoError(t, a.ApplyPolicy(ctx, s, pol))
+	require.NoError(t, a.AddResolvedIPs(ctx, s, "example.com", []nftables.ResolvedIP{
+		{Addr: netip.MustParseAddr("1.1.1.1"), TTL: time.Minute},
+	}))
+
+	// Tick 1: active connection fails transiently -> marked pending.
+	a.conntrack = func(context.Context) ([]conntrackEntry, error) {
+		return []conntrackEntry{{src: netip.MustParseAddr("10.40.0.5"), dst: netip.MustParseAddr("1.1.1.1"), state: "ESTABLISHED"}}, nil
+	}
+	mu.Lock()
+	failNext = true
+	refreshCount = 0
+	mu.Unlock()
+	a.refreshTick(ctx)
+	require.Contains(t, a.states[s].pending, netip.MustParseAddr("1.1.1.1"))
+
+	// Tick 2: connection gone, redelivery succeeds with sandboxMir == nil ->
+	// pending must be cleared immediately.
+	now = now.Add(30 * time.Second)
+	a.conntrack = func(context.Context) ([]conntrackEntry, error) { return nil, nil }
+	a.refreshTick(ctx)
+	assert.Empty(t, a.states[s].pending, "successful Pod-netns refresh with sandboxMir==nil must clear pending")
+
+	// Tick 3: 1 hour later with no activity -> lease must age out, not renew forever.
+	now = now.Add(time.Hour)
+	mu.Lock()
+	beforeIdle := refreshCount
+	mu.Unlock()
+	a.refreshTick(ctx)
+	mu.Lock()
+	afterIdle := refreshCount
+	mu.Unlock()
+	assert.Equal(t, beforeIdle, afterIdle, "idle lease must not keep renewing after pending is cleared")
+	assert.NotContains(t, a.states[s].dyn, netip.MustParseAddr("1.1.1.1"))
+
+	// markPendingLocked must not resurrect state for deny-first or cleared subjects.
+	require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot("u-1", "10.40.0.5")))
+	a.mu.Lock()
+	a.markPendingLocked(s, []nftables.ResolvedIP{{Addr: netip.MustParseAddr("1.1.1.1"), TTL: time.Minute}})
+	_, hasState := a.states[s]
+	a.mu.Unlock()
+	assert.False(t, hasState, "markPendingLocked must not recreate state for deny-first subject")
+}
+
+func TestAddResolvedIPsDuplicateIPUsesMaxTTLInScriptAndMirror(t *testing.T) {
+	runner := &fakeRunner{}
+	a := NewApplier(runner.Run)
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+
+	s := subject.FromSandboxUID("u-ttl")
+	ctx := context.Background()
+	require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot("u-ttl", "10.41.0.5")))
+	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"example.com"}]}`)
+	require.NoError(t, err)
+	require.NoError(t, a.ApplyPolicy(ctx, s, pol))
+
+	addr := netip.MustParseAddr("1.1.1.1")
+	require.NoError(t, a.AddResolvedIPs(ctx, s, "example.com", []nftables.ResolvedIP{
+		{Addr: addr, TTL: 240 * time.Second}, // clamps to 300s
+		{Addr: addr, TTL: 0},                 // clamps to 60s
+	}))
+
+	script := runner.last()
+	require.Contains(t, script, "1.1.1.1 timeout 300s")
+	assert.Equal(t, now.Add(300*time.Second), a.states[s].dyn[addr],
+		"st.dyn mirror must match the max clamped TTL written to nftables")
+}

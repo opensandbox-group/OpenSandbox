@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"io"
 	"net/netip"
 	"os"
 	"runtime"
@@ -73,8 +74,11 @@ func readConntrack(ctx context.Context) ([]conntrackEntry, error) {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
+	return readConntrackFrom(ctx, f)
+}
 
-	scanner := bufio.NewScanner(f)
+func readConntrackFrom(ctx context.Context, r io.Reader) ([]conntrackEntry, error) {
+	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	var out []conntrackEntry
 	for i := 0; scanner.Scan(); i++ {
@@ -404,6 +408,14 @@ func (a *Applier) runOneRefreshChunk(
 		log.Warnf("fastsandboxnft: refresh dynamic sets failed: %v", err)
 		return nil, true
 	}
+	// When no sandbox mirror layer is configured, Pod-netns commit completes
+	// delivery; clear any pending redeliveries from an earlier transient failure
+	// so idle leases age out normally instead of renewing indefinitely.
+	if a.sandboxMir == nil {
+		for _, p := range chunkPlans {
+			a.clearPendingLocked(p.s, p.ips)
+		}
+	}
 	telemetry.RecordNftablesUpdate()
 	return chunkPlans, true
 }
@@ -450,13 +462,13 @@ func (a *Applier) markPendingRedelivery(s subject.Subject, ips []nftables.Resolv
 }
 
 func (a *Applier) markPendingLocked(s subject.Subject, ips []nftables.ResolvedIP) {
-	if _, ok := a.subjects[s]; !ok {
-		return // subject unloaded meanwhile: nothing to redeliver
+	inst, ok := a.subjects[s]
+	if !ok || inst.pol == nil {
+		return // subject unloaded or reset to deny-first: nothing to redeliver
 	}
 	st := a.states[s]
 	if st == nil {
-		st = &refreshState{}
-		a.states[s] = st
+		return // leases were cleared (e.g. always-rules reload): do not resurrect pending state
 	}
 	if st.pending == nil {
 		st.pending = make(map[netip.Addr]struct{})
@@ -466,11 +478,14 @@ func (a *Applier) markPendingLocked(s subject.Subject, ips []nftables.ResolvedIP
 	}
 }
 
-// clearPending drops IPs from the pending set after their mirror delivery
-// succeeded.
+// clearPending drops IPs from the pending set after delivery succeeded.
 func (a *Applier) clearPending(s subject.Subject, ips []nftables.ResolvedIP) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.clearPendingLocked(s, ips)
+}
+
+func (a *Applier) clearPendingLocked(s subject.Subject, ips []nftables.ResolvedIP) {
 	st := a.states[s]
 	if st == nil || len(st.pending) == 0 {
 		return
