@@ -116,20 +116,7 @@ On Unix, ordinary file uploads, permission updates, and directory creation accep
 
 ### Watching for changes
 
-On Linux, `GET /files/watch?path=<dir>` streams the changes under a directory as JSON events, in the same framing as command output: `create`, `write`, `remove`, `rename` (with `new_path` for a move within the watched tree), and `chmod` for any metadata change. Add `recursive=true` to watch the subdirectories too, and `events=create,write` to deliver only some kinds of change. The first event, `init`, says the watch is live, so start the watch before the work whose changes you want to see.
-
-The stream reports `overflow` when events were lost, for example because the client read too slowly; clients rescan what they care about. It ends after the watched directory itself is removed or renamed, and with an `error` event when the watch cannot go on: the directory became unavailable or unreadable, a limit was reached, execd is shutting down, or `POST /internal/init` moved the sandbox to another allocation or rotated its access token. Staging files are never reported. A `write` can arrive before the writer has finished, and an entry in a directory that was just created can be reported as created twice. The stream does not resume after a disconnect; reconnect and rescan.
-
-Watches use the kernel's inotify budget, which the workload's own tools share, so execd limits them:
-
-| Env | Flag | Default | Meaning |
-|---|---|---|---|
-| `EXECD_WATCH_MAX_STREAMS` | `--watch-max-streams` | 16 | Watch streams open at once; more get `429`. `0` disables the endpoint (`501`). |
-| `EXECD_WATCH_MAX_DIRECTORIES` | `--watch-max-directories` | 4096 | Directories one stream watches. |
-| `EXECD_WATCH_MAX_TOTAL_DIRECTORIES` | `--watch-max-total-directories` | 16384 | Directories all streams watch together. |
-| `EXECD_WATCH_QUEUE_SIZE` | `--watch-queue-size` | 4096 | Events a stream holds for a slow client before reporting `overflow`. |
-
-Reaching a directory limit, or the kernel's, answers `503` when the watch starts and ends the stream with an `error` event later. The identity-prefixed routes do not serve watches yet.
+On Linux, `GET /files/watch` streams the changes under a directory. It sits on `pkg/watch`, which uses inotify directly so that renames can be paired by cookie and new subdirectories watched before their events are reported. Inotify watches come from a kernel budget the workload shares, so every stream is bounded, and execd caps the streams and the directories watched across all of them. A stream ends when execd shuts down or when `POST /internal/init` changes the sandbox's allocation or access token, so it never outlives the authorization it was opened under. See the [filesystem watch guide](/guides/filesystem-watch) for the events, the query parameters, and the limits.
 
 ### Filesystem execution identity
 
