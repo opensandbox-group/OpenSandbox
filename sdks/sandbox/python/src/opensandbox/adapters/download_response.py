@@ -20,6 +20,7 @@ from typing import TypeVar
 import httpx
 
 from opensandbox.adapters.converter.exception_converter import ExceptionConverter
+from opensandbox.exceptions import InvalidArgumentException
 from opensandbox.models.filesystem import (
     AsyncReadBytesStream,
     ByteRange,
@@ -30,6 +31,12 @@ from opensandbox.models.filesystem import (
 _BodyT = TypeVar("_BodyT")
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
 _MAX_RANGE_INTEGER = (1 << 63) - 1
+
+
+def validate_chunk_size(chunk_size: int) -> None:
+    """Reject invalid chunk sizes before opening an HTTP response."""
+    if chunk_size <= 0:
+        raise InvalidArgumentException("chunk_size must be positive")
 
 
 def _parse_header_integer(raw: str | None) -> int:

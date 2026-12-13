@@ -45,6 +45,7 @@ from opensandbox.adapters.converter.response_handler import (
 from opensandbox.adapters.download_response import (
     create_read_bytes_response,
     iter_async_response_bytes,
+    validate_chunk_size,
 )
 from opensandbox.adapters.filesystem_identity import filesystem_identity_path
 from opensandbox.config import ConnectionConfig
@@ -279,6 +280,7 @@ class FilesystemAdapter(Filesystem):
         limit: int | None = None,
     ) -> ReadBytesResponse[AsyncReadBytesStream]:
         """Stream file content as bytes chunks via HTTP (true streaming)."""
+        validate_chunk_size(chunk_size)
         logger.debug(f"Streaming file as bytes: {path} (chunk_size={chunk_size})")
         try:
             request_data = self._build_download_request(

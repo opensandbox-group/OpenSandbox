@@ -122,13 +122,14 @@ class FilesystemSync(Protocol):
 
         Args:
             path: File path to read.
-            chunk_size: Chunk size in bytes (default: 64KiB).
+            chunk_size: Positive chunk size in bytes (default: 64 KiB).
             range_header: Optional HTTP range header.
 
         Yields:
             Byte chunks from the file.
 
         Raises:
+            InvalidArgumentException: If chunk_size is zero or negative.
             SandboxException: If the operation fails.
         """
         ...
@@ -327,4 +328,6 @@ class DownloadFilesystemSync(FilesystemSync, Protocol):
         range_header: str | None = None,
         offset: int | None = None,
         limit: int | None = None,
-    ) -> ReadBytesResponse[ReadBytesStream]: ...
+    ) -> ReadBytesResponse[ReadBytesStream]:
+        """Stream bytes with response metadata. The chunk_size must be positive."""
+        ...

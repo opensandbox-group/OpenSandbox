@@ -113,7 +113,10 @@ class Filesystem(Protocol):
         limit: int | None = None,
     ) -> AsyncGenerator[bytes, None]:
         """
-        Stream file content as bytes chunks; close the started generator on early exit.
+        Stream file content in byte chunks. Close the generator on early exit.
+
+        Raises:
+            InvalidArgumentException: If chunk_size is zero or negative.
         """
         ...
 
@@ -311,4 +314,6 @@ class DownloadFilesystem(Filesystem, Protocol):
         range_header: str | None = None,
         offset: int | None = None,
         limit: int | None = None,
-    ) -> ReadBytesResponse[AsyncReadBytesStream]: ...
+    ) -> ReadBytesResponse[AsyncReadBytesStream]:
+        """Stream bytes with response metadata. The chunk_size must be positive."""
+        ...

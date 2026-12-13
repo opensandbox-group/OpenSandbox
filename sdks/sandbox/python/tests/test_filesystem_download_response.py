@@ -586,6 +586,53 @@ def test_sync_line_reads_report_unknown_total_size(options) -> None:
 _SESSION_ID = "12345678-1234-5678-1234-567812345678"
 
 
+def _unexpected_download(request: httpx.Request) -> httpx.Response:
+    pytest.fail(f"Invalid chunk size triggered {request.method} {request.url.path}")
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+@pytest.mark.parametrize("chunk_size", [0, -1])
+def test_sync_stream_rejects_nonpositive_chunk_size_before_download(
+    isolated: bool, chunk_size: int
+) -> None:
+    config = ConnectionConfigSync(
+        protocol="http", transport=httpx.MockTransport(_unexpected_download)
+    )
+    if isolated:
+        adapter = IsolatedFilesystemAdapterSync(config, _endpoint(), _SESSION_ID)
+    else:
+        adapter = FilesystemAdapterSync(config, _endpoint())
+
+    try:
+        for read in (adapter.read_bytes_stream, adapter.read_bytes_stream_detailed):
+            with pytest.raises(InvalidArgumentException, match="chunk_size"):
+                read("/data.bin", chunk_size=chunk_size)
+    finally:
+        adapter._httpx_client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("isolated", [False, True])
+@pytest.mark.parametrize("chunk_size", [0, -1])
+async def test_async_stream_rejects_nonpositive_chunk_size_before_download(
+    isolated: bool, chunk_size: int
+) -> None:
+    config = ConnectionConfig(
+        protocol="http", transport=httpx.MockTransport(_unexpected_download)
+    )
+    if isolated:
+        adapter = IsolatedFilesystemAdapter(config, _endpoint(), _SESSION_ID)
+    else:
+        adapter = FilesystemAdapter(config, _endpoint())
+
+    try:
+        for read in (adapter.read_bytes_stream, adapter.read_bytes_stream_detailed):
+            with pytest.raises(InvalidArgumentException, match="chunk_size"):
+                await read("/data.bin", chunk_size=chunk_size)
+    finally:
+        await adapter._httpx_client.aclose()
+
+
 class _ResetMidBody(httpx.SyncByteStream):
     def __iter__(self):
         yield b"a"

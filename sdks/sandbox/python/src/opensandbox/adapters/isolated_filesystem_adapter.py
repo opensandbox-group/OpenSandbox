@@ -40,6 +40,7 @@ from opensandbox.adapters.converter.response_handler import (
 from opensandbox.adapters.download_response import (
     create_read_bytes_response,
     iter_async_response_bytes,
+    validate_chunk_size,
 )
 from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import InvalidArgumentException, SandboxApiException
@@ -208,6 +209,7 @@ class IsolatedFilesystemAdapter(Filesystem):
         offset: int | None = None,
         limit: int | None = None,
     ) -> ReadBytesResponse[AsyncReadBytesStream]:
+        validate_chunk_size(chunk_size)
         try:
             url = self._get_url(self.DOWNLOAD_PATH)
             params: dict[str, str] = {"path": path}
