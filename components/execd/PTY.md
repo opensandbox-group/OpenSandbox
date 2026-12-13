@@ -25,8 +25,11 @@ Use this when you need a **long-lived shell** driven over **WebSocket**: PTY mod
    | `since=<offset>` | After reconnect, replay from byte offset (use `output_offset` from `GET /pty/:id`) |
    | `takeover=1` | Evict the current holder instead of getting **409**, then attach to the same shell (combine with `since=` to replay scrollback) |
    | `mode=viewer` | Attach as a concurrent read-only viewer after the shell is running; combine with `since=` for scrollback |
+   | `heartbeat=1` | Request periodic application-level heartbeat frames on the read/write holder connection |
 
 3. **Traffic** — the JSON `connected` frame identifies the connection with `mode` (`pty` or `pipe`) and `role` (`holder` or `viewer`). A holder receives **binary** chunks with first byte `0x01` (stdout) or `0x02` (stderr in pipe mode only), and sends **stdin** as `0x00` + raw bytes. A viewer receives `0x03` replay frames for both retained and live output: an 8-byte big-endian offset followed by raw bytes. For **resize** / **signals** / **ping**, send **JSON text** frames, e.g. `{"type":"resize","cols":120,"rows":40}`, `{"type":"signal","signal":"SIGINT"}`, `{"type":"ping"}`.
+
+   When `heartbeat=1` is supported, the holder’s `connected` frame includes `"heartbeat":true`. The server then sends `{"type":"heartbeat"}` text frames every 10 seconds, even when the attached process is not reading stdin. Without that acknowledgment, do not assume the server will send heartbeat frames. Clients can still use the existing `ping`/`pong` exchange.
 
 4. **One read/write holder, multiple viewers** — a second read/write connection gets **409** until the first closes, unless it passes **`?takeover=1`**: the current holder is then closed with WebSocket code **4001** (reason `TAKEN_OVER`) and the new connection takes over the **same** shell. Any number of `?mode=viewer` connections can watch replay and live output without acquiring or evicting that holder.
 
