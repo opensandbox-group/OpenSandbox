@@ -214,7 +214,7 @@ async def test_check_ready_timeout_raises() -> None:
     )
 
     with pytest.raises(SandboxReadyTimeoutException):
-        await sbx.check_ready(timeout=timedelta(seconds=0.01), polling_interval=timedelta(seconds=0))
+        await sbx.check_ready(timeout=timedelta(seconds=0.01), polling_interval=timedelta(milliseconds=1))
 
 
 @pytest.mark.asyncio
@@ -230,7 +230,7 @@ async def test_check_ready_timeout_message_omits_network_configuration_hints() -
     )
 
     with pytest.raises(SandboxReadyTimeoutException) as exc_info:
-        await sbx.check_ready(timeout=timedelta(seconds=0.01), polling_interval=timedelta(seconds=0))
+        await sbx.check_ready(timeout=timedelta(seconds=0.01), polling_interval=timedelta(milliseconds=1))
 
     message = str(exc_info.value)
     assert "ConnectionConfig(domain=10.0.0.1:8080, use_server_proxy=False)" in message

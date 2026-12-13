@@ -63,11 +63,13 @@ def is_readiness_auth_error(error: Exception) -> bool:
 
 
 def validate_polling_interval(interval: timedelta) -> None:
-    # asyncio.sleep() returns immediately for negative delays (hammering the
-    # health endpoint until the deadline) while time.sleep() raises ValueError.
-    if interval < timedelta(0):
+    # asyncio.sleep() returns immediately for zero or negative delays
+    # (hammering the health endpoint until the deadline) while time.sleep()
+    # raises ValueError for negative ones. The Kotlin SDK likewise requires
+    # a positive interval.
+    if interval <= timedelta(0):
         raise InvalidArgumentException(
-            f"Ready polling interval must not be negative, got: {interval}"
+            f"Ready polling interval must be positive, got: {interval}"
         )
 
 
