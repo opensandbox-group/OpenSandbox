@@ -1,38 +1,36 @@
 ---
 title: Installation
-description: Install OpenSandbox server, SDKs, CLI, and MCP server across all supported languages and platforms.
+description: Install the OpenSandbox server, language SDKs, CLI, and MCP server.
 ---
 
 # Installation
 
-## Server
+## Lifecycle Server
 
-The OpenSandbox server is a FastAPI-based service that manages sandbox lifecycles. It supports Docker and Kubernetes runtimes.
+The OpenSandbox lifecycle server manages sandbox creation, state transitions, and expiration across Docker and Kubernetes runtimes.
 
 ::: code-group
+
+```bash [uv]
+uv tool install opensandbox-server
+```
 
 ```bash [pip]
 pip install opensandbox-server
 ```
 
-```bash [uv]
-uv pip install opensandbox-server
-```
-
 :::
 
 **Requirements:**
-- Python 3.10+
-- Docker Engine 20.10+ (Docker runtime) or Kubernetes 1.22+ (Kubernetes runtime)
-- Linux, macOS, or Windows with WSL2
 
-See [Configuration](/getting-started/configuration) for server setup.
+- Python 3.10+ on Linux, macOS, or Windows (WSL2)
+- Docker Engine 20.10+ (for local Docker runtime) or Kubernetes 1.22+ (for cluster deployments)
 
-## SDKs
+For production Kubernetes clusters, deploy the containerized server with Helm instead — see [Kubernetes Deployment](/deployment/). For server setup, see [Configuration](/getting-started/configuration).
 
-### Sandbox SDKs
+## Sandbox SDKs
 
-The core SDKs for sandbox lifecycle management, command execution, and file operations.
+Install the SDK for your application language to manage sandboxes, run commands, transfer files, and expose endpoints.
 
 ::: code-group
 
@@ -40,18 +38,18 @@ The core SDKs for sandbox lifecycle management, command execution, and file oper
 pip install opensandbox
 ```
 
-```bash [JavaScript/TypeScript]
+```bash [JavaScript / TypeScript]
 npm install @alibaba-group/opensandbox
 ```
 
-```kotlin [Kotlin/Java (Gradle)]
+```kotlin [Kotlin / Java (Gradle)]
 dependencies {
     implementation(platform("com.alibaba.opensandbox:sandbox-bom:{latest_version}"))
     implementation("com.alibaba.opensandbox:sandbox")
 }
 ```
 
-```xml [Kotlin/Java (Maven)]
+```xml [Kotlin / Java (Maven)]
 <dependency>
     <groupId>com.alibaba.opensandbox</groupId>
     <artifactId>sandbox</artifactId>
@@ -63,57 +61,51 @@ dependencies {
 go get github.com/alibaba/OpenSandbox/sdks/sandbox/go
 ```
 
-```bash [C#/.NET]
+```bash [C# / .NET]
 dotnet add package Alibaba.OpenSandbox
 ```
 
 :::
 
-For detailed SDK usage, see the [SDK documentation](/sdks/).
+Replace `{latest_version}` in JVM builds with a published version from the [GitHub releases](https://github.com/opensandbox-group/OpenSandbox/releases) page. Use `sandbox-bom` when combining JVM modules such as `sandbox` and `sandbox-pool-redis`.
 
-Choose a published SDK version for your application. Replace `{latest_version}` in the JVM examples with that version; use the BOM when combining JVM modules such as `sandbox` and `sandbox-pool-redis`. See the [release index](https://github.com/opensandbox-group/OpenSandbox/releases).
+See [SDK Overview](/sdks/) and the [capability matrix](/sdks/#capability-coverage) for language-specific guides and feature parity.
 
-Feature availability differs by language. See the [capability matrix](/sdks/#capability-coverage), [Client Pool](/guides/client-pool), and [SDK Tracing](/sdks/observability#pool-warmup-tracing).
+## CLI (`osb`)
 
-## CLI
-
-The `osb` CLI provides terminal-based sandbox management.
+The `osb` CLI provides interactive terminal access, lifecycle commands, file operations, and diagnostic bundle collection.
 
 ::: code-group
-
-```bash [pip]
-pip install opensandbox-cli
-```
 
 ```bash [uv]
 uv tool install opensandbox-cli
 ```
 
+```bash [pip]
+pip install opensandbox-cli
+```
+
 :::
 
-See the [CLI reference](/cli/) for the full command set.
+See the [CLI Reference](/cli/) for all commands and configuration options.
 
 ## MCP Server
 
-The MCP server exposes sandbox operations to MCP-capable clients like Claude Code and Cursor.
+The OpenSandbox MCP server exposes sandbox creation, command execution, and file tools to MCP-compatible agents such as Claude Code and Cursor.
 
 ::: code-group
+
+```bash [uv]
+uv tool install opensandbox-mcp
+```
 
 ```bash [pip]
 pip install opensandbox-mcp
 ```
 
-```bash [uv]
-uv pip install opensandbox-mcp
-```
-
 :::
 
-```bash
-opensandbox-mcp --domain localhost:8080 --protocol http
-```
-
-Minimal stdio config for MCP clients:
+Add the server to your MCP client configuration:
 
 ```json
 {
@@ -126,4 +118,4 @@ Minimal stdio config for MCP clients:
 }
 ```
 
-See the [MCP documentation](/sdks/mcp) for client-specific setup.
+See [MCP Server](/sdks/mcp) for authentication and client-specific setup.

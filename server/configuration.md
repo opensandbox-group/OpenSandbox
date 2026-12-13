@@ -64,7 +64,7 @@ Example files: [`example.config.toml`](opensandbox_server/examples/example.confi
 | `max_sandbox_timeout_seconds` | integer \| omitted | `null` | Cap on the `timeout` field of **create** requests (≥ 60). Does not apply to renew-expiration or total lifetime. Omit to disable. |
 | `timeout_keep_alive` | integer | `30` | Idle keep-alive timeout (s) passed to uvicorn. |
 | `timeout_graceful_shutdown` | integer | `5` | Seconds uvicorn waits for in-flight requests before forcing shutdown. |
-| `limit_concurrency` | integer | `1024` | Max concurrent connections before 503 backpressure. `0` disables. |
+| `limit_concurrency` | integer | `1024` | Max concurrent in-flight HTTP requests before 503 backpressure (`/health` and `/version` are exempt). `0` disables. |
 | `backlog` | integer | `2048` | Socket listen backlog passed to uvicorn. |
 | `thread_pool_size` | integer | `200` | Anyio threadpool size for sync route handlers. |
 | `loop` | `"auto"` \| `"uvloop"` \| `"asyncio"` | `"auto"` | Event loop; `auto` prefers uvloop. |

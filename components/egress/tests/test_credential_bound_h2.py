@@ -1114,10 +1114,20 @@ class SocketFreeManualPeerStressTests(unittest.TestCase):
         self.assertEqual(h.adapter.owned_upstreams(), (pending,))
         self.assertFalse(h.runtime.finished)
         self.assertFalse(h.adapter.failed)
+        self.assertTrue(h.adapter.retirement_notice_sent)
+        self.assertFalse(h.adapter.goaway_sent)
         h.runtime.terminal.append(pending[0])
-        h.reset(1)
+        h.parse_client_wire = False
+        rst = RstStreamFrame(stream_id=1)
+        rst.error_code = 8
+        h.run(events.DataReceived(h.client, rst.serialize()))
         h.tick()
         self.assertEqual(len(h.runtime.finished), 1)
+        self.assertTrue(h.adapter.goaway_sent)
+        goaways = [f for f in h.client_frames() if isinstance(f, GoAwayFrame)]
+        self.assertEqual(
+            [(f.last_stream_id, f.error_code) for f in goaways], [(1, 0), (1, 0)]
+        )
 
     def test_final_send_is_consumed_before_handle_release(self):
         h = Harness(downstream_window=0)
