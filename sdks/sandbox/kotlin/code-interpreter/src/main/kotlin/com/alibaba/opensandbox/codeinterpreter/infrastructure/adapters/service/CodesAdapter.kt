@@ -25,6 +25,8 @@ import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.api.execd.CodeInterpretingApi
 import com.alibaba.opensandbox.sandbox.api.execd.HealthApi
 import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxError
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxException
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.Execution
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.ExecutionEventDispatcher
@@ -159,6 +161,12 @@ class CodesAdapter(
 
             // Same exit-code inference as the commands adapter.
             execution.exitCode = ExecdEventSupport.inferForegroundExitCode(execution)
+            if (execution.complete == null && execution.error == null) {
+                throw SandboxException(
+                    message = "Foreground code execution stream ended without a terminal event",
+                    error = SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
+                )
+            }
             return execution
         } catch (e: Exception) {
             logger.error("Failed to run code (length: {})", request.code.length, e)

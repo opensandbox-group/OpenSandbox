@@ -80,6 +80,8 @@ interface Codes {
      *
      * @param request The code execution request containing code and context
      * @return Execution with stdout, stderr, exit code, and execution metadata
+     * @throws SandboxException with code [SandboxError.COMMAND_STREAM_INCOMPLETE] if the stream
+     *   ends normally without a completion or execution error event
      */
     fun run(request: RunCodeRequest): Execution
 

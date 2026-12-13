@@ -20,6 +20,7 @@ import com.alibaba.opensandbox.codeinterpreter.domain.models.execd.executions.Ru
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxInternalException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxRateLimitException
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.ExecutionHandlers
@@ -306,5 +307,27 @@ class CodesAdapterTest {
         assertEquals("framed", execution.logs.stdout.firstOrNull()?.text)
         assertEquals("oops", execution.logs.stderr.firstOrNull()?.text)
         assertEquals(0, execution.exitCode)
+    }
+
+    @Test
+    fun `run should fail when the stream ends without a terminal event`() {
+        val body =
+            """
+            data: {"type":"stdout","text":"partial","timestamp":1}
+
+            """.trimIndent() + "\n"
+
+        mockWebServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(body),
+        )
+
+        val error =
+            assertThrows(SandboxException::class.java) {
+                codesAdapter.run(RunCodeRequest.builder().code("print(1)").build())
+            }
+
+        assertEquals("COMMAND_STREAM_INCOMPLETE", error.error.code)
     }
 }

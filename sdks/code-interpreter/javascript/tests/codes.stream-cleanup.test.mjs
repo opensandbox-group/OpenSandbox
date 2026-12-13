@@ -115,3 +115,17 @@ test("run releases the reader after draining output and the final event", async 
   assert.equal(execution.complete.executionTimeMs, 3);
   assert.equal(body.locked, false);
 });
+
+test("run rejects an incomplete stream with COMMAND_STREAM_INCOMPLETE", async () => {
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encodeEvent(stdout));
+      controller.close();
+    },
+  });
+
+  await assert.rejects(createCodes(body).run("print('hello')"), (error) => {
+    assert.equal(error.error.code, "COMMAND_STREAM_INCOMPLETE");
+    return true;
+  });
+});
