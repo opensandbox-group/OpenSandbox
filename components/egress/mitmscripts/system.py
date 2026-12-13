@@ -2466,8 +2466,33 @@ def _apply_vault_binding(
     if exchange_indices:
         return _apply_exchange_bindings(flow, vault, bindings, exchange_indices, live)
 
+    # Live admission binds the request authority to the SNI before binding
+    # selection; the resolve endpoint does the same for exchange bindings.
+    if live is None and _reject_static_binding_sni_mismatch(flow):
+        return None
     _commit_bindings(flow, vault, bindings, {})
     return None
+
+
+def _reject_static_binding_sni_mismatch(flow: http.HTTPFlow) -> bool:
+    """Pull-mode gate for static bindings. Bindings match the Host header,
+    which the workload chooses; only the SNI is the name mitmproxy verifies
+    the upstream certificate against, so an HTTPS credential is released only
+    when both name the same host. Plaintext HTTP has no peer identity to
+    check. Returns True when rejected."""
+    if (flow.request.scheme or "").lower() != "https":
+        return False
+    sni = _connection_sni(flow)
+    if sni is not None and sni == _request_host(flow):
+        return False
+    _reject_request(flow, b"request host does not match the TLS SNI\n")
+    _binding_log(
+        flow, "warn", "sni_mismatch",
+        "credential proxy: rejected request whose host does not match the TLS SNI: "
+        f"{flow.request.method} {_request_host(flow)}{_request_path(flow)} "
+        f"sni={sni or '-'}",
+    )
+    return True
 
 
 def _apply_exchange_bindings(
