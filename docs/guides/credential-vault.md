@@ -409,6 +409,16 @@ Every TCP `POST /resolve` request carries `OpenSandbox-Egress-Credential: <compa
 - Claims: `iss: "opensandbox"`, canonical `aud: "credential-resolver@<scheme>://<lowercase-host>[:<non-default-port>][<path-prefix>]"`, `sub` equal to the resolve body `subject`, `iat`/`exp` (max 15m TTL, refreshed asynchronously at 12m), and random `jti`.
 - Verification: the resolver fetches the EC P-521 public key once from the server's public RFC 7517 endpoint `GET /v1/credential-vault/jwks/{kid}` (returns `{"keys": [<JWK>]}`) over verified HTTPS, verifies the signature offline, binds `sub` to the request `subject` (and for `sbx.*` kids, binds `kid`'s `sandboxId` to `sub`), and maps any verification failure to HTTP `401` (recorded by egress as `caller_auth_rejected`).
 
+All five OpenSandbox SDKs ship an identical resolver caller-auth helper backed by the shared cross-language ES512 contract:
+
+| Language | Package / Import | Entry Point |
+| --- | --- | --- |
+| Python | `opensandbox.resolver_auth` | `CredentialVaultCallerAuth` |
+| Go | `github.com/alibaba/OpenSandbox/sdks/sandbox/go/resolverauth` | `NewCredentialVaultCallerAuth` |
+| TypeScript / JavaScript | `@alibaba-group/opensandbox/resolver-auth` (also re-exported from `@alibaba-group/opensandbox`) | `CredentialVaultCallerAuth` |
+| Kotlin / Java | `com.alibaba.opensandbox.sandbox.resolverauth` | `CredentialVaultCallerAuth.builder()` |
+| C# / .NET | `OpenSandbox.ResolverAuth` | `CredentialVaultCallerAuth` |
+
 Python resolvers can verify requests using `opensandbox.resolver_auth`:
 
 ```python

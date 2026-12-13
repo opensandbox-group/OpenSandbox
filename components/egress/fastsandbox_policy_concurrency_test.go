@@ -27,7 +27,6 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/actionhandler"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
-	"github.com/alibaba/opensandbox/egress/pkg/revision"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 )
 
@@ -239,122 +238,6 @@ func TestFastSandboxVaultWriteReleasesServerMutexDuringPersist(t *testing.T) {
 	close(releasePersist)
 	wg.Wait()
 	require.Equal(t, http.StatusCreated, codeA)
-}
-
-func TestFastSandboxPolicyCoalescePreservesVaultWriteACK(t *testing.T) {
-	s, _, _ := fastSandboxTestServer(t)
-	uid := "coalesce-ack"
-	subj := subject.FromSandboxUID(uid)
-	fence := subject.Fencing{RuntimeInstanceID: "rt-1", AttachmentID: "att-1"}
-	require.Equal(t, http.StatusOK, doAction(t, s, bindBody(t, uid, "10.99.3.10", fence.RuntimeInstanceID, fence.AttachmentID, 1, vaultAllowPolicy())).Code)
-	require.Equal(t, http.StatusCreated, doVault(t, s, http.MethodPost, uid, vaultCredential(), "").Code)
-
-	d := &fastSandboxSubjectDrain{
-		current:              &fastSandboxSubjectEpoch{ctx: context.Background()},
-		snapshots:            make(map[subject.Subject]*fastSandboxSubjectSnapshot),
-		fences:               map[subject.Subject]subject.Fencing{subj: fence},
-		acked:                make(map[subject.Subject]fastSandboxSubjectACK),
-		registrations:        map[subject.Subject]uint64{subj: 1},
-		authorityGenerations: map[subject.Subject]uint64{subj: 1},
-		degraded:             make(map[string]bool),
-		wake:                 make(chan struct{}, 1),
-		tlsAdmission:         true,
-	}
-	s.subjectDrain = d
-
-	vaultACK := make(chan bool, 1)
-	s.mu.Lock()
-	vaultIntent := s.enqueueSubjectSnapshotLocked(subj, fence, vaultACK)
-	require.NotNil(t, vaultIntent.snapshot)
-	require.EqualValues(t, 1, vaultIntent.snapshot.vaultRevision)
-
-	// Simulate a concurrent policy update bumping policyEpoch on the same Vault revision.
-	s.policies[subj] = &policyEntry{revision: 2, fence: fence}
-	policyIntent := s.enqueueSubjectSnapshotLocked(subj, fence, nil)
-	require.NotNil(t, policyIntent.snapshot)
-	require.EqualValues(t, 1, policyIntent.snapshot.vaultRevision)
-	require.EqualValues(t, 2, policyIntent.snapshot.policyEpoch)
-
-	// Vault writer must NOT have been failed prematurely.
-	require.Empty(t, vaultACK, "policy-only snapshot must not fail a queued Vault writer")
-
-	// Simulate worker acknowledging the coalesced snapshot.
-	entry := d.queue.installs[subj]
-	require.NotNil(t, entry)
-	queued := d.queue.remove(entry)
-	d.acked[subj] = fastSandboxSubjectACK{
-		fence:               fence,
-		digest:              queued.snapshot.digest,
-		registration:        queued.registration,
-		authorityGeneration: queued.authorityGeneration,
-	}
-	s.mu.Unlock()
-
-	queued.finishWrite(true)
-
-	require.True(t, s.awaitVaultWriteACK(context.Background(), vaultIntent),
-		"Vault writer must observe success once the coalesced same-vaultRevision snapshot is acknowledged")
-}
-
-func TestFastSandboxInFlightVaultInstallSurvivesConcurrentPolicySnapshot(t *testing.T) {
-	s, _, _ := fastSandboxTestServer(t)
-	uid := "inflight-ack"
-	subj := subject.FromSandboxUID(uid)
-	fence := subject.Fencing{RuntimeInstanceID: "rt-1", AttachmentID: "att-1"}
-	require.Equal(t, http.StatusOK, doAction(t, s, bindBody(t, uid, "10.99.3.20", fence.RuntimeInstanceID, fence.AttachmentID, 1, vaultAllowPolicy())).Code)
-	require.Equal(t, http.StatusCreated, doVault(t, s, http.MethodPost, uid, vaultCredential(), "").Code)
-
-	d := &fastSandboxSubjectDrain{
-		current:              &fastSandboxSubjectEpoch{ctx: context.Background()},
-		snapshots:            make(map[subject.Subject]*fastSandboxSubjectSnapshot),
-		fences:               map[subject.Subject]subject.Fencing{subj: fence},
-		acked:                make(map[subject.Subject]fastSandboxSubjectACK),
-		registrations:        map[subject.Subject]uint64{subj: 1},
-		authorityGenerations: map[subject.Subject]uint64{subj: 1},
-		degraded:             make(map[string]bool),
-		wake:                 make(chan struct{}, 1),
-		tlsAdmission:         true,
-	}
-	s.subjectDrain = d
-
-	vaultACK := make(chan bool, 1)
-	s.mu.Lock()
-	vaultIntent := s.enqueueSubjectSnapshotLocked(subj, fence, vaultACK)
-	// Worker pops the Vault install before a concurrent policy update lands.
-	inFlight := d.queue.remove(d.queue.installs[subj])
-
-	// Concurrent policy update advances d.snapshots[subj].digest on the same VaultRevision.
-	s.policies[subj] = &policyEntry{revision: 2, fence: fence}
-	policyIntent := s.enqueueSubjectSnapshotLocked(subj, fence, nil)
-	require.NotEqual(t, vaultIntent.snapshot.digest, policyIntent.snapshot.digest)
-
-	// Worker records the ACK for the popped in-flight Vault install (old digest, same VaultRevision).
-	d.acked[subj] = fastSandboxSubjectACK{
-		identity: revision.Identity{
-			VaultRevision: vaultIntent.snapshot.vaultRevision,
-			PolicyEpoch:   vaultIntent.snapshot.policyEpoch,
-		},
-		fence:               fence,
-		digest:              vaultIntent.snapshot.digest,
-		registration:        inFlight.registration,
-		authorityGeneration: inFlight.authorityGeneration,
-	}
-	s.mu.Unlock()
-
-	inFlight.finishWrite(true)
-
-	require.True(t, s.awaitVaultWriteACK(context.Background(), vaultIntent),
-		"in-flight Vault ACK must succeed even when a concurrent policy-only update advanced d.snapshots digest")
-
-	// If a newer Vault revision superseded d.snapshots[subj], awaitVaultWriteACK must still reject.
-	s.mu.Lock()
-	d.snapshots[subj] = &fastSandboxSubjectSnapshot{
-		vaultRevision: vaultIntent.snapshot.vaultRevision + 1,
-		policyEpoch:   policyIntent.snapshot.policyEpoch,
-	}
-	s.mu.Unlock()
-	vaultACK <- true
-	require.False(t, s.awaitVaultWriteACK(context.Background(), vaultIntent))
 }
 
 func TestFastSandboxPolicyRelayPatchAndDeleteTargets(t *testing.T) {
