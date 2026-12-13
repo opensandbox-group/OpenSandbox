@@ -24,19 +24,47 @@ import java.io.BufferedReader
  */
 public object ExecdEventSupport {
     /**
-     * Lines of an execd SSE/NDJSON response body. SSE allows one UTF-8 BOM at
+     * Joins SSE data fields in a frame while streaming standalone execd JSON objects immediately.
+     * SSE allows one UTF-8 BOM at
      * the start of the stream; Java's UTF-8 decoder keeps it, which would make
      * the first line (usually the `init` event) unparseable. Drop it once.
      */
-    public fun eventLines(reader: BufferedReader): Sequence<String> {
-        var first = true
-        return reader.lineSequence().map { line ->
-            if (first) {
-                first = false
-                line.removePrefix("\uFEFF")
-            } else {
-                line
+    public fun eventLines(reader: BufferedReader): Sequence<String> =
+        sequence {
+            val data = mutableListOf<String>()
+            for ((index, rawLine) in reader.lineSequence().withIndex()) {
+                val line = if (index == 0) rawLine.removePrefix("\uFEFF") else rawLine
+                when {
+                    line.isEmpty() -> {
+                        if (data.isNotEmpty()) {
+                            yield(data.joinToString("\n"))
+                            data.clear()
+                        }
+                    }
+                    line.startsWith("data:") -> {
+                        val payload = line.substring(5).removePrefix(" ")
+                        if (data.isNotEmpty() || startsMultilineObject(payload)) {
+                            data.add(payload)
+                        } else {
+                            yield(line)
+                        }
+                    }
+                    line == "data" -> if (data.isNotEmpty()) data.add("")
+                    data.isEmpty() -> yield(line)
+                }
             }
+            if (data.isNotEmpty()) yield(data.joinToString("\n"))
+        }
+
+    private fun startsMultilineObject(payload: String): Boolean {
+        val trimmed = payload.trim()
+        if (!trimmed.startsWith('{')) return false
+        if (!trimmed.endsWith('}')) return true
+        return try {
+            jsonParser.parseToJsonElement(trimmed)
+            false
+        } catch (_: kotlinx.serialization.SerializationException) {
+            true
         }
     }
 

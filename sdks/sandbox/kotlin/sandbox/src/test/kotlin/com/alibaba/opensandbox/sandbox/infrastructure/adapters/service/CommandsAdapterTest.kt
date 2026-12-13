@@ -266,6 +266,27 @@ class CommandsAdapterTest {
     }
 
     @Test
+    fun `run assembles stdout and completion split across SSE data fields`() {
+        val body =
+            listOf(
+                """data: {"type":"stdout",""",
+                ": heartbeat",
+                """data:"text":"hi","timestamp":2}""",
+                "",
+                """data: {"type":"execution_complete",""",
+                """data: "execution_time":3,"timestamp":3}""",
+                "",
+                "",
+            ).joinToString("\r\n")
+        mockWebServer.enqueue(MockResponse().setBody(body))
+
+        val execution = commandsAdapter.run(RunCommandRequest.builder().command("echo hi").build())
+
+        assertEquals("hi", execution.logs.stdout.single().text)
+        assertEquals(0, execution.exitCode)
+    }
+
+    @Test
     fun `run should keep the first event after a leading UTF-8 BOM`() {
         val init = """data: {"type":"init","text":"cmd-1","timestamp":1}"""
         val stdout = """data: {"type":"stdout","text":"hi","timestamp":2}"""
