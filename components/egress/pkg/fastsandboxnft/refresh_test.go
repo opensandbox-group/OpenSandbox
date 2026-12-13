@@ -16,7 +16,9 @@ package fastsandboxnft
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -301,4 +303,119 @@ func TestRefreshTickUsesReboundDispatchIP(t *testing.T) {
 	a.refreshTick(ctx)
 	require.Len(t, runner.scripts, 1, "the moved source IP must still bucket to the subject")
 	require.Contains(t, runner.scripts[0], "1.1.1.1 timeout 360s")
+}
+
+// TestRefreshTickConntrackReadDoesNotHoldApplierLock: reading and parsing
+// /proc/net/nf_conntrack is the expensive part of a tick on a dense pod, so it
+// must run before a.mu is acquired. Otherwise every DNS AddResolvedIPs and
+// policy commit stalls behind it for the whole read, which is the multi-second
+// head-of-line blocking observed at N=512.
+func TestRefreshTickConntrackReadDoesNotHoldApplierLock(t *testing.T) {
+	runner := &fakeRunner{}
+	a := NewApplier(runner.Run)
+	s := subject.FromSandboxUID("u-1")
+	ctx := context.Background()
+	require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot("u-1", "10.0.0.5")))
+	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"example.com"}]}`)
+	require.NoError(t, err)
+	require.NoError(t, a.ApplyPolicy(ctx, s, pol))
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	unblock := func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}
+	defer unblock()
+	a.conntrack = func(ctx context.Context) ([]conntrackEntry, error) {
+		close(entered)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return nil, nil
+	}
+
+	tickDone := make(chan struct{})
+	go func() {
+		defer close(tickDone)
+		a.refreshTick(ctx)
+	}()
+	<-entered
+
+	addDone := make(chan error, 1)
+	go func() {
+		addDone <- a.AddResolvedIPs(ctx, s, "example.com", []nftables.ResolvedIP{
+			{Addr: netip.MustParseAddr("1.1.1.1"), TTL: time.Minute},
+		})
+	}()
+	select {
+	case err := <-addDone:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		unblock()
+		<-tickDone
+		t.Fatal("AddResolvedIPs blocked while refreshTick was reading conntrack: refreshTick must not hold a.mu across the conntrack read")
+	}
+
+	unblock()
+	select {
+	case <-tickDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("refreshTick did not finish after the conntrack read was released")
+	}
+}
+
+// TestRefreshTickChunksLargeBatches: a full refresh at high sandbox density
+// used to be emitted as one script. Once it exceeds nftnetlink's batch budget
+// the whole script falls back from direct netlink to the `nft -f -` CLI, which
+// is much slower and holds a.mu for the entire exec. The refresh must be split
+// into transactions that stay on the fast path.
+func TestRefreshTickChunksLargeBatches(t *testing.T) {
+	runner := &fakeRunner{}
+	a := NewApplier(runner.Run)
+	ctx := context.Background()
+	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"example.com"}]}`)
+	require.NoError(t, err)
+
+	// Keep in sync with refreshChunkBytes in refresh.go; spelled literally here so
+	// the regression compiles against the pre-fix source too.
+	const refreshChunkBudget = 32 * 1024
+	const subjects = 512
+	entries := make([]conntrackEntry, 0, subjects)
+	leases := make([]netip.Addr, 0, subjects)
+	for i := 0; i < subjects; i++ {
+		uid := fmt.Sprintf("u-%d", i)
+		src := netip.AddrFrom4([4]byte{10, 1, byte(i / 256), byte(i % 256)})
+		lease := netip.AddrFrom4([4]byte{192, 0, 2, byte(i % 254)})
+		s := subject.FromSandboxUID(uid)
+		require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot(uid, src.String())))
+		require.NoError(t, a.ApplyPolicy(ctx, s, pol))
+		require.NoError(t, a.AddResolvedIPs(ctx, s, "example.com", []nftables.ResolvedIP{
+			{Addr: lease, TTL: time.Minute},
+		}))
+		entries = append(entries, conntrackEntry{src: src, dst: lease, state: "ESTABLISHED"})
+		leases = append(leases, lease)
+	}
+	a.conntrack = func(context.Context) ([]conntrackEntry, error) { return entries, nil }
+
+	runner.mu.Lock()
+	runner.scripts = nil
+	runner.mu.Unlock()
+
+	a.refreshTick(ctx)
+
+	scripts := runner.scripts
+	require.Greater(t, len(scripts), 1, "a dense refresh must be split into multiple bounded nft transactions")
+	for _, script := range scripts {
+		assert.LessOrEqual(t, len(script), refreshChunkBudget, "each refresh transaction must stay within the chunk budget so the netlink fast path is kept")
+	}
+	joined := strings.Join(scripts, "\n")
+	for _, lease := range leases {
+		assert.Contains(t, joined, lease.String())
+	}
 }

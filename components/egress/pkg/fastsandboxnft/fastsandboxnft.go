@@ -164,6 +164,11 @@ type Applier struct {
 	run        Runner
 	opts       Options
 	tableReady bool
+	// generation increments whenever an operation invalidates DNS-learned
+	// leases (deny-first reset, table reload, subject removal). The refresh
+	// loop checks it between apply chunks to drop a plan that raced such an
+	// operation.
+	generation uint64
 	subjects   map[subject.Subject]installedSubject
 
 	// Per-subject dynamic-lease mirror used by the connection refresh loop
@@ -239,6 +244,7 @@ func (a *Applier) ApplyReset(ctx context.Context) error {
 		return err
 	}
 	a.tableReady = true
+	a.generation++
 	a.subjects = make(map[subject.Subject]installedSubject)
 	a.states = make(map[subject.Subject]*refreshState)
 	a.recordRuleCountLocked()
@@ -334,6 +340,7 @@ func (a *Applier) ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject
 		return err
 	}
 	a.tableReady = true
+	a.generation++
 	a.subjects[s] = installedSubject{att: att}
 	delete(a.states, s) // deny-first: no policy, no leases (nft dyn sets were flushed)
 	a.recordRuleCountLocked()
@@ -460,6 +467,7 @@ func (a *Applier) Remove(ctx context.Context, s subject.Subject) error {
 			return rebuildErr
 		}
 	}
+	a.generation++
 	delete(a.subjects, s)
 	delete(a.states, s)
 	a.tableReady = true
@@ -555,6 +563,7 @@ func (a *Applier) ApplyAlwaysRulesReload(ctx context.Context, portFloor []policy
 		inst.pol = pol
 		a.subjects[subj] = inst
 	}
+	a.generation++
 	a.states = make(map[subject.Subject]*refreshState) // leases cleared with the table; the refresh mirror renews, never re-learns
 	a.tableReady = true
 	a.recordRuleCountLocked()

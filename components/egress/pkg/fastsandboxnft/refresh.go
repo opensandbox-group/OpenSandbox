@@ -32,6 +32,13 @@ import (
 // dynamic set leases (matches the sidecar profile's default).
 const connectionRefreshInterval = 30 * time.Second
 
+// refreshChunkBytes bounds one refresh nft transaction. Staying well below
+// nftnetlink's maxBatchWireBytes (64 KiB) keeps the refreshed elements on the
+// direct-netlink fast path instead of falling back to the `nft -f -` CLI, and
+// shorter transactions let queued policy commits and DNS lease writes run
+// between chunks instead of waiting for every subject to refresh.
+const refreshChunkBytes = 32 * 1024
+
 // conntrackEntry is one Pod-netns conntrack flow in its ORIGINAL direction
 // (src = the sandbox's own IP, which REDIRECT preserves).
 type conntrackEntry struct {
@@ -148,24 +155,30 @@ func (a *Applier) StartConnectionRefresh(ctx context.Context, sandboxMir func(co
 	})
 }
 
-// refreshTick performs one refresh pass: bucket the Pod-netns conntrack table
-// by source IP, compute each subject's refresh plan, and apply ALL subjects
-// in ONE nft transaction — the applier lock is held only for the planning
-// (one conntrack read + one exec), never across per-subject exec chains, so
-// a slow tick cannot stall policy operations. The sandbox mirror runs after
-// the lock is released; a mirror failure marks the IPs pending redelivery.
+// refreshTick performs one refresh pass: read the Pod-netns conntrack table,
+// bucket it by source IP, compute each subject's refresh plan, and apply the
+// refreshed leases in nft transactions bounded by refreshChunkBytes. The
+// conntrack read/parse — the expensive part on a dense pod — runs BEFORE the
+// applier lock is acquired, and the lock is released between chunks, so a slow
+// tick cannot stall policy operations or DNS AddResolvedIPs calls for its full
+// duration. A mutation that invalidates leases (deny-first reset, table
+// reload, subject removal) bumps the applier generation; the remaining chunks
+// are then dropped, and the next tick replans against the new state. The
+// sandbox mirror runs after the lock is released; a mirror failure marks the
+// IPs pending redelivery.
 func (a *Applier) refreshTick(ctx context.Context) {
 	type subjectPlan struct {
-		s   subject.Subject
-		ips []nftables.ResolvedIP
+		s      subject.Subject
+		ips    []nftables.ResolvedIP
+		script string
 	}
 	var plans []subjectPlan
 
-	a.mu.Lock()
 	entries, err := a.conntrack(ctx)
 	if err != nil {
 		// No trustworthy activity data: drop the previous-activity set so no
 		// stale "was active" state keeps leases alive beyond their expiry.
+		a.mu.Lock()
 		for _, st := range a.states {
 			st.prev = make(map[netip.Addr]struct{})
 		}
@@ -173,23 +186,45 @@ func (a *Applier) refreshTick(ctx context.Context) {
 		log.Warnf("fastsandboxnft: conntrack read failed, skipping refresh: %v", err)
 		return
 	}
+
+	a.mu.Lock()
 	srcIdx := a.buildSrcIndexLocked()
 	activeBySubject := bucketActive(entries, srcIdx)
-	var b strings.Builder
+	now := a.now()
+	gen := a.generation
 	for s, st := range a.states {
-		ips := st.plan(activeBySubject[s], a.now())
+		ips := st.plan(activeBySubject[s], now)
 		if len(ips) == 0 {
 			continue
 		}
-		plans = append(plans, subjectPlan{s: s, ips: ips})
-		writeResolvedIPsFragment(&b, s, ips)
+		var fb strings.Builder
+		writeResolvedIPsFragment(&fb, s, ips)
+		plans = append(plans, subjectPlan{s: s, ips: ips, script: fb.String()})
 	}
-	if b.Len() > 0 {
-		if _, err := a.run(ctx, b.String()); err != nil {
+	a.mu.Unlock()
+
+	for start := 0; start < len(plans); {
+		var b strings.Builder
+		end := start
+		for end < len(plans) && (b.Len() == 0 || b.Len()+len(plans[end].script) <= refreshChunkBytes) {
+			b.WriteString(plans[end].script)
+			end++
+		}
+
+		a.mu.Lock()
+		if a.generation != gen {
+			// A mutation that invalidates leases interleaved between the plan
+			// and this chunk: the planned state is stale, so stop refreshing
+			// and let the next tick replan against the new state.
+			a.mu.Unlock()
+			return
+		}
+		_, err := a.run(ctx, b.String())
+		if err != nil {
 			// The lease mirror was already extended in the plan phase: mark
-			// every planned IP pending so the next tick redelivers
-			// unconditionally (self-healing, no self-lock).
-			for _, p := range plans {
+			// this and every later planned IP pending so the next tick
+			// redelivers them unconditionally (self-healing, no self-lock).
+			for _, p := range plans[start:] {
 				a.markPendingLocked(p.s, p.ips)
 			}
 			a.mu.Unlock()
@@ -197,9 +232,10 @@ func (a *Applier) refreshTick(ctx context.Context) {
 			log.Warnf("fastsandboxnft: refresh dynamic sets failed: %v", err)
 			return
 		}
+		a.mu.Unlock()
 		telemetry.RecordNftablesUpdate()
+		start = end
 	}
-	a.mu.Unlock()
 
 	for _, p := range plans {
 		if a.sandboxMir == nil {
