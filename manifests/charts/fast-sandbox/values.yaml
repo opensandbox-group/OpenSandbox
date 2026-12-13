@@ -217,9 +217,7 @@ runtimeEnvironments: |-
             binaryPath: /opt/fast-sandbox/firecracker/firecracker
             vmmDir: /opt/fast-sandbox/firecracker
             jailerPath: /opt/fast-sandbox/firecracker/jailer
-            # No kernelPath: restore never boots a kernel (the bundled
-            # vmlinux.bin was dropped upstream); direct-boot operators
-            # pin one here explicitly.
+            kernelPath: /opt/fast-sandbox/firecracker/kernels
             rootfsPath: /var/lib/fast-sandbox/firecracker/rootfs
             stateRoot: /var/lib/fast-sandbox/firecracker
 

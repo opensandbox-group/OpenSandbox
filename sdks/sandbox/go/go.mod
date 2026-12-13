@@ -3,6 +3,8 @@ module github.com/alibaba/OpenSandbox/sdks/sandbox/go
 go 1.20
 
 require (
+	github.com/golang-jwt/jwt/v5 v5.2.2
+	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/redis/go-redis/v9 v9.7.3
 	golang.org/x/sync v0.7.0
 )

@@ -1,38 +1,24 @@
 ---
-title: Kernel drop telemetry mechanism
-description: How egress samples dropped packets without changing nftables enforcement.
+title: Kernel Drop Telemetry
+description: How egress instruments nftables drop rules with named counters and rate-limited NFLOG header sampling without altering policy enforcement.
 ---
 
-# Kernel drop telemetry mechanism
+# Kernel Drop Telemetry
 
-The sidecar and Fast Sandbox nft runners instrument existing drop statements only when telemetry is enabled. With `off`, they pass the original script through byte for byte. Counter mode appends a named counter to each original drop, preserving its match, position, and verdict. No accept or policy rule changes.
+Kernel drop telemetry (`components/egress/`) gives operators visibility into blocked outbound packets across both container egress sidecars and shared Fast Sandbox egress processes, while keeping default enforcement zero-overhead when disabled.
 
-## Sampling before the verdict
+## Zero-Impact Verdict Instrumentation
 
-For an address-only or unconditional drop, sample mode inserts two non-terminal rules immediately before the original drop:
+When drop telemetry is `off` (the default), egress applies its `nftables` policy scripts unmodified. Enabling telemetry instruments only existing `drop` verdicts — no `accept` path or rule evaluation order ever changes:
 
-```text
-add rule inet opensandbox egress ip daddr @deny_v4 meta l4proto tcp tcp flags & (syn | ack) == syn limit rate 20/second burst 40 packets log group 3085 snaplen 128 prefix "osb:deny_set"
-add rule inet opensandbox egress ip daddr @deny_v4 meta l4proto udp limit rate 20/second burst 40 packets log group 3085 snaplen 128 prefix "osb:deny_set"
-add rule inet opensandbox egress ip daddr @deny_v4 counter name "deny_set" drop
-```
+- **Counter mode**: Attaches a reason-classified named `nftables` counter (`deny_set`, `port_cap`, `doh_blocked`, `default_deny`, etc.) to each drop rule and exports deltas to the `egress.blocked.packets` metric. On Fast Sandbox, counters are shared by drop reason across subjects so kernel object count stays constant regardless of sandbox churn.
+- **Sample mode**: Inserts rate-limited, non-terminal `NFLOG` rules (TCP `SYN` and UDP packets, capturing up to 128 bytes of L3/L4 headers only — never application payloads) immediately ahead of each unconditional drop counter. Packets exceeding the sampling rate limit simply fall through to the exact same unconditional `drop` rule.
 
-Protocol-specific drops receive only reachable sampling branches: TCP matches receive the SYN branch, UDP matches receive the UDP branch. This avoids nft's conflicting-protocol rejection. Established-flow revocation drops receive only a counter. A rate-limit miss falls through to the same unconditional verdict for that original match; sampling never accepts traffic or makes a drop conditional on the limit.
+## Capability Probing and Graceful Fallback
 
-The reason mapper covers each existing rendered drop form and rejects an unmapped form when telemetry is enabled. Renderer tests verify each drop against an explicit reason map, including strict and blocklisted DoH, port floors, original-destination INPUT rules, deny-first Subjects, gateway direct access, and upstream-proxy containment.
+At startup, egress probes kernel support by binding the namespace's NFLOG group and submitting a self-deleting probe table in a single atomic transaction before rendering production policies:
 
-## Counter ownership
+- If the host or container kernel lacks `nfnetlink_log` support, egress automatically falls back to **counter mode** so policy enforcement and packet-drop metrics remain intact.
+- In Fast Sandbox multi-subject pods, sampled source IPs are mapped back to the owning sandbox UID in user space for structured audit logs (and optional [Scan Detection and Quarantine](/guides/scan-detection)) without adding high-cardinality sandbox labels to exported metrics.
 
-Sidecar counters belong to `inet opensandbox` and are recreated with every full policy replacement. Fast Sandbox counters belong to `inet opensandbox-fast-sandbox` and are shared by reason across all Subject chains. Subject creation, policy updates, reset and incremental removal retain these objects; the counter set does not grow with Subject churn. Only full table rebuilds recreate counters. Tables appended for MITM redirection are passed through without telemetry instrumentation.
-
-Counter reads use nft JSON and accumulate positive per-object differences into `egress.blocked.packets`. A smaller value indicates a reset. Replacement owners acquire the telemetry lock and complete the final counter read before planning any remaining DNS lease timeouts. Incremental Subject removal neither reads counters nor acquires the replacement lock; its fallback rebuild reads counters before planning remaining leases. Replacement owners hold that lock through rendering and submission, so neither the final read nor a periodic poll can delay an already-planned lease transaction; a successful replacement still resets the counter baseline. A failed read does not advance the baseline; a failed transaction does not reset it. This reduces loss but does not provide lossless accounting across replacement or process restart.
-
-## Receiver and capability checks
-
-The Linux receiver uses `github.com/florianl/go-nflog/v2`, copies at most 128 bytes, and parses IPv4/IPv6 plus TCP/UDP headers. It rejects malformed or truncated transport headers and non-initial fragments. IPv6 extension headers are bounded by the capture length. The receiver does not export packet payloads.
-
-The NFLOG group is fixed at 3085 per network namespace, and burst is twice the rate count clamped to [1, 1000]. Startup first binds that NFLOG group, then submits a temporary `inet opensandbox_drop_probe` table containing a regular chain, named counter, rate limit, and NFLOG statement, deleting it in the same transaction. A bind or ruleset failure selects counter mode before any production rules are rendered. Sampling is never removed by retrying a failed production ruleset. Receiver errors report the sampler as unavailable with `cause=receive`; packet drops continue to be counted and enforced. The receiver owns a child context and cancels it before closing its socket, so stopping it does not wait for the parent context or spin on closed-socket errors.
-
-Fast Sandbox maps source addresses through `registry.Resolve`, while audit IDs use the existing `s-<sandboxUID>` convention. Metrics aggregate by reason and do not add Subject labels. No detector, quarantine state, or webhook is part of this layer.
-
-Configuration, deployment limitations, and precision limits are described in [the guide](/guides/egress-drop-telemetry).
+For configuration, audit record schemas, and operational limits, see the [Kernel Drop Telemetry guide](/guides/egress-drop-telemetry).

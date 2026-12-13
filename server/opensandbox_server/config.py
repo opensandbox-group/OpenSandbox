@@ -651,18 +651,19 @@ class ServerConfig(BaseModel):
         default=1024,
         ge=0,
         description=(
-            "Maximum concurrent connections before returning 503. "
-            "Set to 0 to disable (TOML cannot express null). "
-            "Provides backpressure protection under burst load."
+            "Maximum concurrent in-flight HTTP requests before returning 503 "
+            "(/health and /version probes are exempt). Set to 0 to disable "
+            "(TOML cannot express null). Provides backpressure protection "
+            "under burst load without rejecting kubelet probes."
         ),
     )
 
     @field_validator("limit_concurrency", mode="after")
     @classmethod
     def _zero_disables_limit_concurrency(cls, value: Optional[int]) -> Optional[int]:
-        # Translate the TOML-friendly sentinel 0 into None so uvicorn applies
-        # no concurrency cap. TOML has no null literal, so 0 is the only way
-        # to disable the limit from the config file.
+        # Translate the TOML-friendly sentinel 0 into None so no concurrency cap
+        # is applied. TOML has no null literal, so 0 is the only way to disable
+        # the limit from the config file.
         return None if value == 0 else value
     timeout_graceful_shutdown: Optional[int] = Field(
         default=5,

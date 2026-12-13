@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/alibaba/opensandbox/internal v0.0.0
 	github.com/florianl/go-nflog/v2 v2.3.0
-	github.com/go-jose/go-jose/v4 v4.1.4
+	github.com/go-jose/go-jose/v4 v4.1.6
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/mdlayher/netlink v1.9.1-0.20260312172110-2a932c0fc1ae

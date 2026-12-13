@@ -121,6 +121,9 @@ from opensandbox_server.integrations.otel import (  # noqa: E402
 )
 from opensandbox_server.integrations.renew_intent.proxy_renew import ProxyRenewCoordinator  # noqa: E402
 from opensandbox_server.middleware.auth import AuthMiddleware  # noqa: E402
+from opensandbox_server.middleware.concurrency_limit import (  # noqa: E402
+    ConcurrencyLimitMiddleware,
+)
 from opensandbox_server.middleware.date_header import DateHeaderMiddleware  # noqa: E402
 from opensandbox_server.middleware.http_metrics import HttpMetricsMiddleware  # noqa: E402
 from opensandbox_server.middleware.http_tracing import HttpTracingMiddleware  # noqa: E402
@@ -335,6 +338,14 @@ app.add_middleware(HttpTracingMiddleware)
 # RequestIdMiddleware wraps auth, CORS, and tracing so every response (including
 # 401 from AuthMiddleware) gets X-Request-ID and logs have request_id in context.
 app.add_middleware(RequestIdMiddleware)
+# ConcurrencyLimitMiddleware enforces server.limit_concurrency at the ASGI layer
+# (outside BaseHTTPMiddleware/auth to shed bursts cheaply, inside HttpMetricsMiddleware
+# so 503 rejections are recorded) while exempting /health and /version probes.
+if app_config.server.limit_concurrency is not None:
+    app.add_middleware(
+        ConcurrencyLimitMiddleware,
+        limit=app_config.server.limit_concurrency,
+    )
 # HttpMetricsMiddleware is the outermost user middleware so auth failures and
 # other early responses are included. Unmatched routes use the bounded "unknown" label.
 app.add_middleware(HttpMetricsMiddleware)

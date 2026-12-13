@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import click
@@ -133,21 +134,25 @@ def _validated_config_value(key: str, raw: str) -> Any:
         # Positive-only: the keys using this kind feed the SDK's
         # positive-timeout validation, and 0 would be silently dropped by
         # resolve_config's falsy fallback chain.
-        parsed_int: int | None = None
         try:
-            parsed_int = int(raw)
-        except ValueError:
-            try:
-                as_float = float(raw)
-            except ValueError:
-                as_float = None
-            if as_float is not None and as_float.is_integer():
-                parsed_int = int(as_float)
-        if parsed_int is None or parsed_int <= 0:
+            # Decimal accepts misplaced underscores that float() rejected.
+            if "_" in raw:
+                float(raw)
+            number = Decimal(raw)
+        except (InvalidOperation, ValueError):
+            number = Decimal("NaN")
+        # Bound the value before converting it to an int: TOML integers are
+        # signed 64-bit, and a large exponent can produce an enormous integer.
+        if (
+            not number.is_finite()
+            or not 0 < number <= 2**63 - 1
+            or number != number.to_integral_value()
+        ):
             raise click.ClickException(
-                f"Invalid value for {key}: '{raw}'. Must be a positive whole number."
+                f"Invalid value for {key}: '{raw}'. Must be a positive whole number "
+                "within the signed 64-bit range."
             ) from None
-        return parsed_int
+        return int(number)
     if kind == "bool":
         normalized = raw.strip().lower()
         if normalized in ("1", "true", "yes", "on"):
