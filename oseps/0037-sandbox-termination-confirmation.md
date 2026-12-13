@@ -3,7 +3,7 @@ title: Sandbox Termination Confirmation
 authors:
   - "@AdityaxDeore"
 creation-date: 2026-11-11
-last-updated: 2026-11-11
+last-updated: 2026-12-13
 status: draft
 ---
 
@@ -41,7 +41,7 @@ Today a client that deletes a sandbox gets a 204 once deletion is accepted, and 
 3. Make timeout and observation failure report `unknown`, never success: uncertainty must stay uncertainty.
 4. Define per-backend what "terminated" can honestly mean, and do not promise more than a backend can observe.
 5. Keep the contract backward compatible: existing clients that do not request a wait see no change.
-6. Cover the retry case: a client can re-issue the same DELETE after the control object disappears and still get a meaningful answer.
+6. Cover the retry case honestly: a client can re-issue the same DELETE after the control object disappears and still observe any remaining runtime artifacts, without the server fabricating confirmation for an ID it can no longer distinguish from one that never existed.
 
 ### Non-Goals
 
@@ -59,7 +59,7 @@ Today a client that deletes a sandbox gets a 204 once deletion is accepted, and 
 4. On Kubernetes, "terminated" requires both the BatchSandbox control object to be absent AND no pods matching the sandbox's label selector to be observable; control-object absence alone never counts as confirmation.
 5. On Docker, the existing synchronous container kill/remove already means the container is gone when DELETE returns, so a wait degenerates to an immediate confirm.
 6. On fast-sandbox, the wait returns `unknown` until a Fastlet-side termination signal is agreed and implemented.
-7. Retries are idempotent: re-issuing DELETE after the control object disappears must still perform the runtime observation rather than erroring or fabricating confirmation.
+7. Retries are idempotent but bounded by what is observable: re-issuing DELETE after the control object disappears must still perform the runtime observation, so remaining pods report pending/`unknown`. If neither the control object nor any matching pods are observable, the retry returns the existing 404 and must not report `terminated`: that state is indistinguishable from an ID that never existed, and this proposal adds no operation or tombstone state to tell them apart. Confirming termination on such a retry would require maintainers to approve durable identity/tombstone state or a changed 404 contract, which is an open decision, not part of this proposal.
 8. The existing deletion propagation selection (Background when a taskTemplate is present, Foreground otherwise) is preserved.
 
 ## Proposal
@@ -78,7 +78,7 @@ Add an optional bounded wait to the existing DELETE endpoint, following the desi
 - Control-object 404 mistaken for termination: mitigated by requiring the runtime-artifact observation in addition to control-object absence on Kubernetes; the contract and the tests must cover the case where the control object is gone but pods remain (answer: unknown/pending, never terminated).
 - Timeout converted into success: mitigated by the 202 + `unknown` header and by SDKs surfacing unknown as a distinct outcome that callers cannot accidentally treat as success.
 - Overclaiming physical termination: mitigated by defining "terminated" as no observable runtime artifacts at poll time and documenting that a Kubernetes API observation is not an independent physical-host observation; Kata VM termination specifically requires a live-cluster integration test and is not claimed from mocked tests.
-- Retry after control-object disappearance failing or fabricating: mitigated by the CR-independent observation path (open design point above) and by tests for retries in both states.
+- Retry after control-object disappearance failing or fabricating: mitigated by the CR-independent observation path (open design point above), by returning 404 rather than `terminated` when nothing is observable, and by tests for retries in both states.
 - Unbounded waits and polling load: mitigated by a server-enforced timeout maximum and a bounded poll interval; cancellation of a waiting request must not fabricate confirmation.
 - Backend unevenness confusing callers: mitigated by the per-backend guarantee matrix in the API documentation and by SDKs exposing the same three outcomes on every backend.
 
@@ -93,7 +93,7 @@ Add an optional bounded wait to the existing DELETE endpoint, following the desi
 
 ## Test Plan
 
-- Mocked Kubernetes provider tests in `server/tests/k8s/test_batchsandbox_provider.py`, extending the existing mocked-client suite: immediate termination (control object absent, no matching pods) confirms; normal asynchronous deletion (control object then pods disappear) confirms; control object disappears first with pods still present stays unknown/pending; slow pod termination stays unknown until timeout; Kubernetes API failure on pod-list is unknown/error; delete accepted with artifacts remaining is not confirmed; retry after control-object disappearance with pods remaining is still pending and with pods absent is confirmed; cancellation/timeout at the deadline is unknown; unrelated pods in the namespace are not mistaken for sandbox runtime (wrong-selector test); repeated DELETE keeps its documented behavior; Background and Foreground propagation selection is preserved.
+- Mocked Kubernetes provider tests in `server/tests/k8s/test_batchsandbox_provider.py`, extending the existing mocked-client suite: immediate termination (control object absent, no matching pods) confirms; normal asynchronous deletion (control object then pods disappear) confirms; control object disappears first with pods still present stays unknown/pending; slow pod termination stays unknown until timeout; Kubernetes API failure on pod-list is unknown/error; delete accepted with artifacts remaining is not confirmed; retry after control-object disappearance with pods remaining is still pending/`unknown`, and with neither control object nor pods observable returns the existing 404 without a `terminated` confirmation (indistinguishable from a never-existent ID); cancellation/timeout at the deadline is unknown; unrelated pods in the namespace are not mistaken for sandbox runtime (wrong-selector test); repeated DELETE keeps its documented behavior; Background and Foreground propagation selection is preserved.
 - API lifecycle tests for `delete_sandbox`: default DELETE unchanged without the wait parameters; confirmed termination returns 204 with the terminated header; timeout returns 202 with the unknown header; Kubernetes API errors never become false confirmations; the existing Stopping-then-404 behavior remains valid; an already-absent control object does not prevent runtime-artifact verification.
 - SDK tests: default deletion remains backward compatible; the optional wait is serialized correctly; timeout is represented as unknown; headers and statuses are interpreted correctly.
 - Integration tests that need live infrastructure and must run in CI, not on a developer VM: actual Kubernetes deletion with a live cluster and installed BatchSandbox CRDs/controller; Kata VM termination; Docker kill/remove behavior with a Docker daemon; Fastlet termination once its signal is agreed. Mocked tests establish state-transition handling only; they cannot establish that a real Kata VM has terminated.
