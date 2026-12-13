@@ -349,7 +349,6 @@ def main() -> None:
         reload=args.reload,
         log_config=log_config,
         timeout_keep_alive=server_cfg.timeout_keep_alive,
-        limit_concurrency=server_cfg.limit_concurrency,
         backlog=server_cfg.backlog,
         loop=server_cfg.loop,
         http=server_cfg.http,

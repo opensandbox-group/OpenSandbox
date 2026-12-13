@@ -298,8 +298,7 @@ def test_server_config_uvicorn_tuning_overrides():
 
 
 def test_server_config_limit_concurrency_zero_disables_cap():
-    """0 is the TOML-friendly disable sentinel and must collapse to None so
-    uvicorn applies no concurrency limit."""
+    """A TOML value of 0 disables the request limit."""
     cfg = ServerConfig(limit_concurrency=0)
     assert cfg.limit_concurrency is None
 
