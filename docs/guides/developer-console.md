@@ -38,6 +38,8 @@ Browser → Console Web (static) → Console BFF (/api) → Lifecycle API (/v1)
 
 The console is **not** yet bundled in the umbrella Helm chart; run it as separate Deployments.
 
+Console sessions are bound to the tenant API key or admin token used to sign in. Removing that key from `tenants.toml`, or restarting the BFF with a new `BFF_ADMIN_TOKEN`, ends those sessions on their next request. Logging out only clears the browser's cookie; rotate `BFF_SESSION_SECRET` to end every session at once.
+
 ## CI
 
 Pull requests touching `console/` run the **Console Tests** workflow (`console/web` build and BFF compile).
