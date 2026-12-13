@@ -54,8 +54,7 @@ var syncedPolicyDirs sync.Map
 var dirSyncGroups sync.Map
 
 type dirSyncWaiter struct {
-	dir  *os.File
-	sync func(*os.File) error
+	lead chan struct{}
 	done chan error
 }
 
@@ -74,36 +73,57 @@ func getDirSyncGroup(id policyDirSyncIdentity) *dirSyncGroup {
 	return actual.(*dirSyncGroup)
 }
 
+func (g *dirSyncGroup) handoffOrIdleLocked() {
+	if len(g.waiting) == 0 {
+		g.running = false
+		return
+	}
+	g.waiting[0].lead <- struct{}{}
+}
+
 func (g *dirSyncGroup) sync(dir *os.File, syncFn func(*os.File) error) error {
 	g.mu.Lock()
-	if g.running {
-		w := &dirSyncWaiter{dir: dir, sync: syncFn, done: make(chan error, 1)}
-		g.waiting = append(g.waiting, w)
+	if !g.running {
+		g.running = true
 		g.mu.Unlock()
-		return <-w.done
+
+		err := syncFn(dir)
+		g.mu.Lock()
+		g.handoffOrIdleLocked()
+		g.mu.Unlock()
+		return err
 	}
-	g.running = true
+
+	w := &dirSyncWaiter{
+		lead: make(chan struct{}, 1),
+		done: make(chan error, 1),
+	}
+	g.waiting = append(g.waiting, w)
 	g.mu.Unlock()
 
-	firstErr := syncFn(dir)
-	for {
+	select {
+	case err := <-w.done:
+		return err
+	case <-w.lead:
 		g.mu.Lock()
 		batch := g.waiting
 		g.waiting = nil
-		if len(batch) == 0 {
-			g.running = false
-			g.mu.Unlock()
-			return firstErr
-		}
 		g.mu.Unlock()
 
-		// Every waiter in batch completed its rename/unlink before being popped,
-		// so one fsync now durably commits all of them. batch[0].dir remains
-		// open until its waiter receives from batch[0].done.
-		batchErr := batch[0].sync(batch[0].dir)
-		for _, w := range batch {
-			w.done <- batchErr
+		// Every waiter in batch completed its rename/unlink before being popped
+		// (including w itself), so one fsync durably commits all of them. Return
+		// to this leader right after its batch and hand off any newer arrivals.
+		batchErr := syncFn(dir)
+		for _, follower := range batch {
+			if follower != w {
+				follower.done <- batchErr
+			}
 		}
+
+		g.mu.Lock()
+		g.handoffOrIdleLocked()
+		g.mu.Unlock()
+		return batchErr
 	}
 }
 

@@ -349,3 +349,198 @@ func TestApplierApplyPolicyMicroBatchPreservesSameSubjectOrder(t *testing.T) {
 	require.Equal(t, pol2, a.subjects[s1].pol, "second update for same subject must win last")
 	a.mu.Unlock()
 }
+
+func TestApplierApplyPolicyPoppedFollowerWaitsOnCancel(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		commitIndex    int
+		firstInFlight  = make(chan struct{})
+		releaseFirst   = make(chan struct{})
+		secondInFlight = make(chan struct{})
+		releaseSecond  = make(chan struct{})
+		ranQueuedSubj  bool
+	)
+	queuedSubj := subject.FromSandboxUID("cancel-queued")
+	queuedChain := subjectChain(queuedSubj)
+
+	a := NewApplier(func(_ context.Context, script string) ([]byte, error) {
+		if strings.Contains(script, "flush chain") {
+			if strings.Contains(script, queuedChain) {
+				mu.Lock()
+				ranQueuedSubj = true
+				mu.Unlock()
+			}
+			mu.Lock()
+			commitIndex++
+			idx := commitIndex
+			mu.Unlock()
+			switch idx {
+			case 1:
+				close(firstInFlight)
+				<-releaseFirst
+			case 2:
+				close(secondInFlight)
+				<-releaseSecond
+			}
+		}
+		return nil, nil
+	}, Options{MitmRedirectPort: 18081})
+
+	ctx := context.Background()
+	sLeader := subject.FromSandboxUID("cancel-leader")
+	sPopped := subject.FromSandboxUID("cancel-popped")
+	sOther := subject.FromSandboxUID("cancel-other")
+	for i, s := range []subject.Subject{sLeader, queuedSubj, sPopped, sOther} {
+		require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot(string(s), fmt.Sprintf("172.30.5.%d", i+2))))
+	}
+	allowPol, err := policy.ParsePolicy(`{"defaultAction":"allow"}`)
+	require.NoError(t, err)
+
+	// Hold commit #1 so queuedSubj stays in the queue while we cancel it before pop.
+	leaderDone := make(chan error, 1)
+	go func() { leaderDone <- a.ApplyPolicy(ctx, sLeader, allowPol) }()
+	<-firstInFlight
+
+	queuedCtx, cancelQueued := context.WithCancel(ctx)
+	queuedDone := make(chan error, 1)
+	go func() { queuedDone <- a.ApplyPolicy(queuedCtx, queuedSubj, allowPol) }()
+	require.Eventually(t, func() bool {
+		a.policyBatchMu.Lock()
+		defer a.policyBatchMu.Unlock()
+		return len(a.policyBatchQueue) == 1
+	}, 5*time.Second, time.Millisecond)
+
+	// Cancel while still queued: must exit immediately with context.Canceled and never touch kernel.
+	cancelQueued()
+	select {
+	case err := <-queuedDone:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued follower did not cancel promptly")
+	}
+
+	// Queue two followers for batch #2, then release commit #1 so batch #2 pops and enters runner.
+	poppedCtx, cancelPopped := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelPopped()
+	otherCtx, cancelOther := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelOther()
+
+	poppedDone := make(chan error, 1)
+	otherDone := make(chan error, 1)
+	go func() { poppedDone <- a.ApplyPolicy(poppedCtx, sPopped, allowPol) }()
+	go func() { otherDone <- a.ApplyPolicy(otherCtx, sOther, allowPol) }()
+	require.Eventually(t, func() bool {
+		a.policyBatchMu.Lock()
+		defer a.policyBatchMu.Unlock()
+		return len(a.policyBatchQueue) == 2
+	}, 5*time.Second, time.Millisecond)
+
+	close(releaseFirst)
+	require.NoError(t, <-leaderDone)
+	<-secondInFlight
+
+	// Cancel sPopped AFTER it has been popped into the active kernel commit.
+	// It must NOT return early with an error while the kernel is committing allowPol.
+	cancelPopped()
+	select {
+	case err := <-poppedDone:
+		t.Fatalf("popped follower returned early (%v) before active kernel batch completed", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(releaseSecond)
+	require.NoError(t, <-poppedDone, "popped follower must observe kernel commit success instead of desyncing")
+	require.NoError(t, <-otherDone)
+
+	mu.Lock()
+	require.False(t, ranQueuedSubj, "canceled-before-pop follower must never reach kernel")
+	mu.Unlock()
+	a.mu.Lock()
+	require.Nil(t, a.subjects[queuedSubj].pol)
+	require.Equal(t, allowPol, a.subjects[sPopped].pol)
+	a.mu.Unlock()
+}
+
+func TestApplierApplyPolicyMicroBatchDeadlinesAndLeaderHandoff(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		commitIndex    int
+		seenDeadlines  []time.Time
+		firstInFlight  = make(chan struct{})
+		releaseFirst   = make(chan struct{})
+		secondInFlight = make(chan struct{})
+		releaseSecond  = make(chan struct{})
+	)
+	a := NewApplier(func(runCtx context.Context, script string) ([]byte, error) {
+		if strings.Contains(script, "flush chain") {
+			mu.Lock()
+			commitIndex++
+			idx := commitIndex
+			if d, ok := runCtx.Deadline(); ok {
+				seenDeadlines = append(seenDeadlines, d)
+			}
+			mu.Unlock()
+			switch idx {
+			case 1:
+				close(firstInFlight)
+				<-releaseFirst
+			case 2:
+				close(secondInFlight)
+				<-releaseSecond
+			}
+		}
+		return nil, nil
+	}, Options{MitmRedirectPort: 18081})
+
+	ctx := context.Background()
+	subjs := make([]subject.Subject, 3)
+	for i := range subjs {
+		subjs[i] = subject.FromSandboxUID(fmt.Sprintf("handoff-%d", i))
+		require.NoError(t, a.ApplyDenyFirst(ctx, subjs[i], testSlot(fmt.Sprintf("handoff-%d", i), fmt.Sprintf("172.30.6.%d", i+2))))
+	}
+	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"10.77.0.1"}]}`)
+	require.NoError(t, err)
+
+	leaderCtx, cancel0 := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel0()
+	leaderDone := make(chan error, 1)
+	go func() { leaderDone <- a.ApplyPolicy(leaderCtx, subjs[0], pol) }()
+	<-firstInFlight
+
+	// Queue two followers with different deadlines; batchContext must pick the latest deadline.
+	shortCtx, cancel1 := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel1()
+	longCtx, cancel2 := context.WithTimeout(ctx, 9*time.Second)
+	defer cancel2()
+	wantDeadline, _ := longCtx.Deadline()
+
+	done1 := make(chan error, 1)
+	done2 := make(chan error, 1)
+	go func() { done1 <- a.ApplyPolicy(shortCtx, subjs[1], pol) }()
+	go func() { done2 <- a.ApplyPolicy(longCtx, subjs[2], pol) }()
+	require.Eventually(t, func() bool {
+		a.policyBatchMu.Lock()
+		defer a.policyBatchMu.Unlock()
+		return len(a.policyBatchQueue) == 2
+	}, 5*time.Second, time.Millisecond)
+
+	// Release batch #1: initial leader must return immediately while batch #2 stays blocked.
+	close(releaseFirst)
+	<-secondInFlight
+	select {
+	case err := <-leaderDone:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		close(releaseSecond)
+		t.Fatal("initial leader did not hand off leadership and return after its own batch")
+	}
+
+	close(releaseSecond)
+	require.NoError(t, <-done1)
+	require.NoError(t, <-done2)
+
+	mu.Lock()
+	require.Len(t, seenDeadlines, 2)
+	require.True(t, seenDeadlines[1].Equal(wantDeadline), "batchContext must use the latest deadline among batched requests")
+	mu.Unlock()
+}

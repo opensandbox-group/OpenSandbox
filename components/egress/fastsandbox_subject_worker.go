@@ -390,20 +390,34 @@ func (s *fastSandboxPolicyServer) awaitVaultWriteACK(ctx context.Context, intent
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d := s.subjectDrain
-	if d.current != intent.epoch || d.registrations[intent.subj] != intent.registration ||
+	if d == nil || d.current != intent.epoch ||
+		d.registrations[intent.subj] == 0 ||
+		d.registrations[intent.subj] != intent.registration ||
 		d.authorityGenerations[intent.subj] != intent.authorityGeneration ||
-		!s.subjectSnapshotAcknowledgedLocked(intent.subj, intent.fence) {
+		!s.subjectVaultAuthoritativeLocked(intent.subj) ||
+		d.snapshotFailures[intent.subj] {
 		return false
 	}
 	latest := d.snapshots[intent.subj]
-	if latest == intent.snapshot {
+	if latest == nil || latest.vaultRevision != intent.snapshot.vaultRevision ||
+		latest.policyEpoch < intent.snapshot.policyEpoch {
+		return false
+	}
+	ack, ok := d.acked[intent.subj]
+	if !ok || ack.registration != intent.registration ||
+		ack.authorityGeneration != intent.authorityGeneration ||
+		!ack.fence.Matches(intent.fence) ||
+		ack.controlEpoch != d.current.handoff.ControlGeneration {
+		return false
+	}
+	// Accept exact snapshot confirmation (including when a concurrent policy-only
+	// update advanced d.snapshots[subj].digest while this Vault install was already
+	// popped/in-flight) or a newer policy-only superset ACK for the same Vault revision.
+	if ack.digest == latest.digest || ack.digest == intent.snapshot.digest {
 		return true
 	}
-	// A policy-only snapshot update for the same Vault revision may have coalesced
-	// this Vault write's ACK waiter; accept the acknowledged superset snapshot.
-	return latest != nil && intent.snapshot != nil &&
-		latest.vaultRevision == intent.snapshot.vaultRevision &&
-		latest.policyEpoch >= intent.snapshot.policyEpoch
+	return ack.identity.VaultRevision == intent.snapshot.vaultRevision &&
+		ack.identity.PolicyEpoch >= intent.snapshot.policyEpoch
 }
 
 func (s *fastSandboxPolicyServer) enqueueSubjectSnapshotLocked(subj subject.Subject, fence subject.Fencing, writeACK chan bool) fastSandboxSubjectIntent {

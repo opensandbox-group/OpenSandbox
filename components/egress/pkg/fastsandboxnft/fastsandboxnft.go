@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -208,10 +209,13 @@ type Applier struct {
 const defaultMaxPolicyBatch = 16
 
 type policyBatchReq struct {
-	ctx  context.Context
-	subj subject.Subject
-	pol  *policy.NetworkPolicy
-	done chan error
+	ctx      context.Context
+	subj     subject.Subject
+	pol      *policy.NetworkPolicy
+	done     chan error
+	lead     chan struct{}
+	popped   bool
+	isLeader bool
 }
 
 type preparedPolicyReq struct {
@@ -406,6 +410,7 @@ func (a *Applier) ApplyPolicy(ctx context.Context, s subject.Subject, pol *polic
 		subj: s,
 		pol:  pol,
 		done: make(chan error, 1),
+		lead: make(chan struct{}, 1),
 	}
 
 	a.policyBatchMu.Lock()
@@ -413,40 +418,73 @@ func (a *Applier) ApplyPolicy(ctx context.Context, s subject.Subject, pol *polic
 	leader := !a.policyBatchActive
 	if leader {
 		a.policyBatchActive = true
+		req.isLeader = true
 	}
 	a.policyBatchMu.Unlock()
 
 	if leader {
-		a.drainPolicyBatch()
+		a.runOnePolicyBatch()
 		return <-req.done
 	}
 	select {
 	case err := <-req.done:
 		return err
+	case <-req.lead:
+		a.runOnePolicyBatch()
+		return <-req.done
 	case <-ctx.Done():
-		return ctx.Err()
+		a.policyBatchMu.Lock()
+		if !req.popped {
+			if idx := slices.Index(a.policyBatchQueue, req); idx >= 0 {
+				a.policyBatchQueue = slices.Delete(a.policyBatchQueue, idx, idx+1)
+			}
+			if req.isLeader {
+				a.handoffPolicyBatchLeaderLocked()
+			}
+			a.policyBatchMu.Unlock()
+			return ctx.Err()
+		}
+		a.policyBatchMu.Unlock()
+		// Already popped into an active batch: wait for the batch outcome (and
+		// honor leadership handoff if returned to remaining) so caller return
+		// and persistence rollback stay strictly synchronized with kernel state.
+		select {
+		case err := <-req.done:
+			return err
+		case <-req.lead:
+			a.runOnePolicyBatch()
+			return <-req.done
+		}
 	}
 }
 
-func (a *Applier) drainPolicyBatch() {
-	for {
-		// Acquire and release a.mu per batch so barrier operations (Remove,
-		// ApplyDenyFirst, ApplyAlwaysRulesReload, AddResolvedIPs) interleave
-		// fairly without starvation.
-		a.mu.Lock()
-		batch := a.popPolicyBatchLocked()
-		if len(batch) > 0 {
-			a.commitPolicyBatchLocked(batch)
-		}
-		a.mu.Unlock()
+func (a *Applier) runOnePolicyBatch() {
+	// Acquire and release a.mu for one batch so barrier operations (Remove,
+	// ApplyDenyFirst, ApplyAlwaysRulesReload, AddResolvedIPs) interleave
+	// fairly, and hand off leadership to the next queued waiter so the initial
+	// leader returns immediately after its own batch completes.
+	a.mu.Lock()
+	batch := a.popPolicyBatchLocked()
+	if len(batch) > 0 {
+		a.commitPolicyBatchLocked(batch)
+	}
+	a.mu.Unlock()
 
-		a.policyBatchMu.Lock()
-		if len(a.policyBatchQueue) == 0 {
-			a.policyBatchActive = false
-			a.policyBatchMu.Unlock()
-			return
-		}
-		a.policyBatchMu.Unlock()
+	a.policyBatchMu.Lock()
+	a.handoffPolicyBatchLeaderLocked()
+	a.policyBatchMu.Unlock()
+}
+
+func (a *Applier) handoffPolicyBatchLeaderLocked() {
+	if len(a.policyBatchQueue) == 0 {
+		a.policyBatchActive = false
+		return
+	}
+	next := a.policyBatchQueue[0]
+	next.isLeader = true
+	select {
+	case next.lead <- struct{}{}:
+	default:
 	}
 }
 
@@ -454,6 +492,9 @@ func (a *Applier) popPolicyBatchLocked() []preparedPolicyReq {
 	a.policyBatchMu.Lock()
 	pending := a.policyBatchQueue
 	a.policyBatchQueue = nil
+	for _, req := range pending {
+		req.popped = true
+	}
 	a.policyBatchMu.Unlock()
 
 	if len(pending) == 0 {
@@ -516,9 +557,23 @@ func (a *Applier) popPolicyBatchLocked() []preparedPolicyReq {
 	}
 
 	if len(remaining) > 0 {
-		a.policyBatchMu.Lock()
-		a.policyBatchQueue = append(remaining, a.policyBatchQueue...)
-		a.policyBatchMu.Unlock()
+		requeue := remaining[:0]
+		for _, req := range remaining {
+			if err := req.ctx.Err(); err != nil {
+				req.done <- err
+				continue
+			}
+			requeue = append(requeue, req)
+		}
+		if len(requeue) > 0 {
+			a.policyBatchMu.Lock()
+			for _, req := range requeue {
+				req.popped = false
+				req.isLeader = false
+			}
+			a.policyBatchQueue = append(requeue, a.policyBatchQueue...)
+			a.policyBatchMu.Unlock()
+		}
 	}
 	return prepared
 }

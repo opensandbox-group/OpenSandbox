@@ -1330,13 +1330,28 @@ def test_http_policy_patch_and_delete_match_sidecar_semantics(persisted_fsb):
         response = client.patch(url, json=[{"action": "deny", "ports": [25, 587]}])
     finally:
         policy_relay_module._relay_get_full = real_get_full
-        fake.support_policy_patch = True
     assert response.status_code == 409
     assert fake.last_relay.method == "PUT"
     payload = json.loads(fake.last_relay.payload)
     assert payload["expectedRevision"] == revision_before
     assert payload["policy"]["egress"][-1] == {"action": "deny", "target": "", "ports": [25, 587]}
     assert fake.policy_records[sandbox_id]["policy"] == policy_before
+
+    # Successful 405 fallback on both PATCH and DELETE rules against an older egress handler.
+    try:
+        fake.relay_history.clear()
+        fb_patch = client.patch(url, json=[{"action": "deny", "target": "d.com"}])
+        assert fb_patch.status_code == 200
+        assert [r.method for r in fake.relay_history] == ["PATCH", "GET", "PUT"]
+        assert fb_patch.json()["policy"]["egress"][-1] == {"action": "deny", "target": "d.com"}
+
+        fake.relay_history.clear()
+        fb_del = client.request("DELETE", url, json=["d.com"])
+        assert fb_del.status_code == 200
+        assert [r.method for r in fake.relay_history] == ["PATCH", "GET", "PUT"]
+        assert all(r["target"] != "d.com" for r in fb_del.json()["policy"]["egress"])
+    finally:
+        fake.support_policy_patch = True
 
 
 def test_policy_rejects_invalid_input_and_other_tenant(persisted_fsb):
