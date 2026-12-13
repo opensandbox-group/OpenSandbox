@@ -204,6 +204,13 @@ type Applier struct {
 	policyBatchQueue  []*policyBatchReq
 	maxPolicyBatch    int
 	maxPolicyBytes    int
+
+	// Refresh chunk bounds keep periodic connection refresh ticks within the
+	// direct netlink wire budget and release a.mu between chunks so policy
+	// mutations and DNS AddResolvedIPs can interleave without long stalls.
+	maxRefreshBatch   int
+	maxRefreshBytes   int
+	afterRefreshChunk func() // injectable for tests; runs between chunks with a.mu unlocked
 }
 
 const defaultMaxPolicyBatch = 16
@@ -239,6 +246,8 @@ func NewApplier(r Runner, opts ...Options) *Applier {
 		now:                 time.Now,
 		maxPolicyBatch:      defaultMaxPolicyBatch,
 		maxPolicyBytes:      nftnetlink.MaxBatchWireBytes,
+		maxRefreshBatch:     defaultMaxRefreshBatch,
+		maxRefreshBytes:     nftnetlink.MaxBatchWireBytes,
 	}
 	if len(opts) > 0 {
 		a.opts = opts[0]
@@ -686,8 +695,12 @@ func (a *Applier) AddResolvedIPs(ctx context.Context, s subject.Subject, domain 
 	if inst.pol == nil || inst.pol.Evaluate(domain) == policy.ActionDeny {
 		return ErrLeaseRejected
 	}
+	clamped := clampResolvedIPs(ips)
+	if len(clamped) == 0 {
+		return nil
+	}
 	var b strings.Builder
-	writeResolvedIPsFragment(&b, s, ips)
+	writeClampedIPsFragment(&b, s, clamped)
 	if b.Len() == 0 {
 		return nil
 	}
@@ -695,30 +708,26 @@ func (a *Applier) AddResolvedIPs(ctx context.Context, s subject.Subject, domain 
 		telemetry.RecordNftablesUpdateFailed(telemetry.NftOpDynamicAdd)
 		return err
 	}
-	a.trackDynamicIPs(s, ips)
+	a.trackDynamicIPs(s, clamped)
 	telemetry.RecordNftablesUpdate()
 	return nil
 }
 
 // trackDynamicIPs mirrors the just-added leases into the refresh state, so
 // the connection refresh loop knows which IPs each subject's dyn sets carry
-// and when they expire (same clamping as the nft elements written above).
-func (a *Applier) trackDynamicIPs(s subject.Subject, ips []nftables.ResolvedIP) {
+// and when they expire (using the exact deduplicated clamped TTLs written above).
+func (a *Applier) trackDynamicIPs(s subject.Subject, ips []clampedResolvedIP) {
 	st := a.states[s]
 	if st == nil {
 		st = &refreshState{}
 		a.states[s] = st
 	}
+	if st.dyn == nil {
+		st.dyn = make(map[netip.Addr]time.Time, len(ips))
+	}
 	now := a.now()
 	for _, r := range ips {
-		addr := r.Addr.Unmap()
-		if !addr.IsValid() {
-			continue
-		}
-		if st.dyn == nil {
-			st.dyn = make(map[netip.Addr]time.Time)
-		}
-		st.dyn[addr] = now.Add(nftables.ClampTTL(r.TTL))
+		st.dyn[r.addr] = now.Add(r.ttl)
 	}
 }
 
@@ -1342,21 +1351,78 @@ func writeDeleteDispatchElements(b *strings.Builder, att actionhandler.NetworkAt
 	}
 }
 
-// writeResolvedIPsFragment adds or renews DNS-learned IPs in a subject's
-// dynamic sets with clamped TTLs (mirrors pkg/nftables lease behavior).
-func writeResolvedIPsFragment(b *strings.Builder, s subject.Subject, ips []nftables.ResolvedIP) {
+type clampedResolvedIP struct {
+	addr netip.Addr
+	ttl  time.Duration
+}
+
+// clampResolvedIPs unmaps, filters invalid addresses, clamps TTLs once, and
+// deduplicates repeated addresses by retaining the longest clamped TTL so
+// kernel nft writes and in-memory st.dyn mirrors always agree.
+func clampResolvedIPs(ips []nftables.ResolvedIP) []clampedResolvedIP {
+	if len(ips) == 0 {
+		return nil
+	}
+	out := make([]clampedResolvedIP, 0, len(ips))
+	idxByAddr := make(map[netip.Addr]int, len(ips))
 	for _, r := range ips {
 		addr := r.Addr.Unmap()
-		var set string
-		if addr.Is4() {
-			set = dynSetName(s, "v4")
-		} else if addr.Is6() {
-			set = dynSetName(s, "v6")
-		} else {
+		if !addr.IsValid() {
 			continue
 		}
-		nftables.WriteTimedElement(b, TableName, set, addr, nftables.ClampTTL(r.TTL))
+		ttl := nftables.ClampTTL(r.TTL)
+		if idx, seen := idxByAddr[addr]; seen {
+			if ttl > out[idx].ttl {
+				out[idx].ttl = ttl
+			}
+			continue
+		}
+		idxByAddr[addr] = len(out)
+		out = append(out, clampedResolvedIP{addr: addr, ttl: ttl})
 	}
+	return out
+}
+
+// writeResolvedIPsFragment adds or renews DNS-learned IPs in a subject's
+// dynamic sets with clamped TTLs (mirrors pkg/nftables lease behavior).
+// Addresses are grouped per family and deduplicated so multi-IP updates emit
+// one add/delete/add-timeout triple per set instead of three commands per IP.
+func writeResolvedIPsFragment(b *strings.Builder, s subject.Subject, ips []nftables.ResolvedIP) {
+	writeClampedIPsFragment(b, s, clampResolvedIPs(ips))
+}
+
+func writeClampedIPsFragment(b *strings.Builder, s subject.Subject, ips []clampedResolvedIP) {
+	var v4, v6 []clampedResolvedIP
+	for _, r := range ips {
+		if r.addr.Is4() {
+			v4 = append(v4, r)
+		} else if r.addr.Is6() {
+			v6 = append(v6, r)
+		}
+	}
+	writeGroupedTimedElements(b, dynSetName(s, "v4"), v4)
+	writeGroupedTimedElements(b, dynSetName(s, "v6"), v6)
+}
+
+func writeGroupedTimedElements(b *strings.Builder, set string, ips []clampedResolvedIP) {
+	if len(ips) == 0 {
+		return
+	}
+	if len(ips) == 1 {
+		nftables.WriteTimedElement(b, TableName, set, ips[0].addr, ips[0].ttl)
+		return
+	}
+	plain := make([]string, len(ips))
+	timed := make([]string, len(ips))
+	for i, r := range ips {
+		s := r.addr.String()
+		plain[i] = s
+		timed[i] = fmt.Sprintf("%s timeout %ds", s, int(r.ttl/time.Second))
+	}
+	joinedPlain := strings.Join(plain, ", ")
+	fmt.Fprintf(b, "add element inet %s %s { %s }\n", TableName, set, joinedPlain)
+	fmt.Fprintf(b, "delete element inet %s %s { %s }\n", TableName, set, joinedPlain)
+	fmt.Fprintf(b, "add element inet %s %s { %s }\n", TableName, set, strings.Join(timed, ", "))
 }
 
 // writeRemainingLeasesFragment re-adds a subject's unexpired DNS-learned IPs
