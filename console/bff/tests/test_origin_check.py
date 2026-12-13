@@ -22,7 +22,6 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from app.config import get_settings
-from app.session import admin_session, encode_session, tenant_session
 
 CONSOLE = "https://console.example.com"
 # Same site as the console, different origin: a sandbox app behind the wildcard ingress.
@@ -95,18 +94,21 @@ def client(tmp_path, monkeypatch: pytest.MonkeyPatch):
     get_settings.cache_clear()
 
 
-def _sign_in(client: TestClient, payload: dict) -> None:
-    settings = get_settings()
-    client.cookies.set(settings.bff_session_cookie_name, encode_session(settings, payload))
+def _sign_in(client: TestClient, role: str) -> None:
+    if role == "admin":
+        response = client.post("/api/auth/admin", json={"adminToken": "admin-token"})
+    else:
+        response = client.post("/api/auth/tenant", json={"apiKey": "tenant-key"})
+    assert response.status_code == 200
 
 
-TENANT_SHELL = ("/api/sandboxes/sbx-1/shell/ws", tenant_session("acme", "acme-ns"))
-ADMIN_SHELL = ("/api/admin/sandboxes/sbx-1/shell/ws?tenant=acme", admin_session())
+TENANT_SHELL = ("/api/sandboxes/sbx-1/shell/ws", "tenant")
+ADMIN_SHELL = ("/api/admin/sandboxes/sbx-1/shell/ws?tenant=acme", "admin")
 
 
-@pytest.mark.parametrize(("path", "session"), [TENANT_SHELL, ADMIN_SHELL])
-def test_shell_handshake_from_another_origin_is_refused(client: TestClient, path: str, session: dict):
-    _sign_in(client, session)
+@pytest.mark.parametrize(("path", "role"), [TENANT_SHELL, ADMIN_SHELL])
+def test_shell_handshake_from_another_origin_is_refused(client: TestClient, path: str, role: str):
+    _sign_in(client, role)
     with pytest.raises(WebSocketDisconnect) as refused:
         with client.websocket_connect(path, headers={"Origin": SANDBOX_APP}):
             pass
@@ -115,9 +117,9 @@ def test_shell_handshake_from_another_origin_is_refused(client: TestClient, path
     assert client.lifecycle_calls == []
 
 
-@pytest.mark.parametrize(("path", "session"), [TENANT_SHELL, ADMIN_SHELL])
-def test_shell_handshake_from_the_console_origin_connects(client: TestClient, path: str, session: dict):
-    _sign_in(client, session)
+@pytest.mark.parametrize(("path", "role"), [TENANT_SHELL, ADMIN_SHELL])
+def test_shell_handshake_from_the_console_origin_connects(client: TestClient, path: str, role: str):
+    _sign_in(client, role)
     with client.websocket_connect(path, headers={"Origin": CONSOLE}) as ws:
         assert ws.receive_bytes() == b"\x01hi"
 
@@ -135,7 +137,7 @@ def test_shell_handshake_from_the_console_origin_connects(client: TestClient, pa
 )
 @pytest.mark.parametrize("origin", [SANDBOX_APP, "http://testserver:9000", "null"])
 def test_state_changing_request_from_another_origin_is_refused(client: TestClient, path: str, origin: str):
-    _sign_in(client, admin_session() if "/admin/" in path else tenant_session("acme", "acme-ns"))
+    _sign_in(client, "admin" if "/admin/" in path else "tenant")
     response = client.post(path, headers={"Origin": origin, "Content-Type": "text/plain"})
 
     assert response.status_code == 403
@@ -161,7 +163,7 @@ def test_login_from_another_origin_sets_no_session(client: TestClient):
     ],
 )
 def test_console_and_non_browser_requests_pass(client: TestClient, headers: dict[str, str]):
-    _sign_in(client, tenant_session("acme", "acme-ns"))
+    _sign_in(client, "tenant")
     response = client.post("/api/sandboxes/sbx-1/pause", headers=headers)
 
     assert response.status_code == 200
