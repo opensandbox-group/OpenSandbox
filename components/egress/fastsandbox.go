@@ -110,6 +110,9 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		log.Fatalf("fast-sandbox nftables reset failed: %v", err)
 	}
 	log.Infof("fast-sandbox nftables table reset (stale rules cleared)")
+	if err := iptables.EnsureGatewayDNSRedirectTable(ctx, fastSandboxDNSProxyPort); err != nil {
+		log.Fatalf("fast-sandbox gateway DNS redirect table init failed: %v", err)
+	}
 
 	fastSandboxSrv := newFastSandboxPolicyServer(ctx, reg, podNft)
 	fastSandboxSrv.SetActionsAPIVersion(actionsAPIVersion)
@@ -180,12 +183,13 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		if err != nil {
 			log.Fatalf("fast-sandbox mitmproxy ports: %v", err)
 		}
-		// Clear any stale interception table left by a previous generation so a
-		// restart with no replayed bindings never retains old sandbox entries.
-		if err := iptables.RemoveMitmRedirects(); err != nil {
-			log.Warnf("fast-sandbox mitmproxy: stale redirect table cleanup failed (ignored): %v", err)
-		}
+		// Pre-install an empty MITM table so stale entries are cleared and the first SET_BINDING avoids hook registration.
 		fastSandboxSrv.SetMitm(mitmGate, mitm.port, dports)
+		if err := iptables.InstallMitmRedirects(nil, mitm.port, dports); err != nil {
+			log.Warnf("fast-sandbox mitmproxy: startup redirect table init failed (will install on first subject): %v", err)
+		} else {
+			fastSandboxSrv.MarkMitmTableReady()
+		}
 		if mitm.subjectOwner != nil {
 			mitm.subjectOwner.attach(fastSandboxSrv, mitm.running)
 		}
@@ -245,8 +249,13 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		if eff == nil {
 			return nil, "no effective policy for subject " + string(s)
 		}
+		var origins *dnsproxy.HTTPOrigins
+		if interceptionMode.credentialBound {
+			origins = fastSandboxSrv.httpOriginsForDNS(s, remote, eff)
+		}
 		return &dnsproxy.QueryPolicy{
-			Policy: eff,
+			HTTPOrigins: origins,
+			Policy:      eff,
 			OnResolved: func(domain string, ips []nftables.ResolvedIP) error {
 				addCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				defer cancel()

@@ -300,7 +300,10 @@ internal object SandboxModelConverter {
             env = env,
             metadata = metadata,
             lifecycle = lifecycle?.takeUnless { it.isEmpty }?.toApiSandboxLifecycle(),
-            resourceLimits = resource.takeUnless { snapshotId != null && it.isEmpty() },
+            resourceLimits =
+                resource.takeUnless {
+                    it.isEmpty() && (snapshotId != null || (spec == null && !extensions["poolRef"].isNullOrBlank()))
+                },
             resourceRequests = resourceRequests,
             platform = platform?.toApiPlatformSpec(),
             networkPolicy = networkPolicy?.toApiNetworkPolicy(),
@@ -522,6 +525,10 @@ internal object SandboxModelConverter {
             memoryTotalInMiB = memTotalMib,
             memoryUsedInMiB = memUsedMib,
             timestamp = this.timestamp,
+            cpuNrThrottled = this.cpuNrThrottled,
+            cpuThrottledUsec = this.cpuThrottledUsec,
+            workloadCpuNrThrottled = this.workloadCpuNrThrottled,
+            workloadCpuThrottledUsec = this.workloadCpuThrottledUsec,
         )
     }
 

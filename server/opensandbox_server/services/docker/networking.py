@@ -31,8 +31,12 @@ from opensandbox_server.api.schema import Endpoint, NetworkPolicy
 from opensandbox_server.services.constants import (
     EGRESS_MODE_ENV,
     EGRESS_RULES_ENV,
+    EGRESS_SIGNING_JWK_ANNOTATION,
+    EGRESS_SIGNING_KEY_MOUNT_PATH,
     OTEL_EXPORTER_OTLP_ENDPOINT,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
+    OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR,
+    OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID,
     OPENSANDBOX_EGRESS_SANDBOX_ID,
     OPENSANDBOX_EGRESS_TOKEN,
     EGRESS_UPSTREAM_EXTRA_CA_PATH,
@@ -42,6 +46,11 @@ from opensandbox_server.services.constants import (
     SANDBOX_HTTP_PORT_LABEL,
     SandboxErrorCodes,
 )
+from opensandbox_server.services.egress_signing import (
+    DOCKER_SIGNING_SCOPE,
+    build_docker_signing_key_archive,
+    generate_sidecar_signing_material,
+)
 from opensandbox_server.services.docker.port_allocator import (
     normalize_container_port_spec,
     normalize_port_bindings,
@@ -50,8 +59,10 @@ from opensandbox_server.services.endpoint_auth import (
     build_egress_auth_headers,
     merge_endpoint_headers,
 )
+from opensandbox_server.config import AppConfig
 from opensandbox_server.services.helpers import (
     forward_mode_egress_env,
+    scan_detection_egress_env,
     upstream_proxy_egress_env,
 )
 from opensandbox_server.services.validators import (
@@ -126,6 +137,8 @@ EGRESS_SIDECAR_LABEL = "opensandbox.io/egress-sidecar-for"
 
 class DockerNetworkingMixin:
     """Mixin providing network validation, endpoint resolution, and egress sidecar."""
+
+    app_config: AppConfig
 
 
     def _is_user_defined_network(self) -> bool:
@@ -587,6 +600,20 @@ class DockerNetworkingMixin:
         if credential_proxy_enabled:
             sidecar_env.append(f"{OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT}=true")
 
+        # OSEP-0025 ES512 caller auth: inject 0400 signing.key directly into
+        # the egress sidecar container via put_archive (never in env, never on
+        # host /tmp); record public JWK on the sidecar container label.
+        signing_material = generate_sidecar_signing_material(
+            sandbox_id, scope=DOCKER_SIGNING_SCOPE
+        )
+        sidecar_env.append(
+            f"{OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR}={EGRESS_SIGNING_KEY_MOUNT_PATH}"
+        )
+        sidecar_env.append(
+            f"{OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID}={signing_material.kid}"
+        )
+        sidecar_labels[EGRESS_SIGNING_JWK_ANNOTATION] = signing_material.jwk_json
+
         if extra_env:
             skip_keys = (
                 {OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT} if credential_proxy_enabled else set()
@@ -594,6 +621,11 @@ class DockerNetworkingMixin:
             for key, value in extra_env.items():
                 if key not in skip_keys and value is not None:
                     sidecar_env.append(f"{key}={value}")
+
+        scan_env = scan_detection_egress_env(self.app_config.egress)
+        if scan_env:
+            sidecar_env = [entry for entry in sidecar_env if entry.split("=", 1)[0] not in scan_env]
+            sidecar_env.extend(f"{key}={value}" for key, value in scan_env.items())
 
         publish_host = self.app_config.docker.publish_host
         sidecar_port_bindings: dict[str, tuple[str, int]] = {
@@ -683,6 +715,11 @@ class DockerNetworkingMixin:
                     },
                 )
             sidecar_container = self.docker_client.containers.get(sidecar_container_id)
+            with self._docker_operation("inject egress signing key", sandbox_id):
+                sidecar_container.put_archive(
+                    path="/",
+                    data=build_docker_signing_key_archive(signing_material.private_pem),
+                )
             with self._docker_operation("start egress sidecar", sandbox_id):
                 sidecar_container.start()
             if egress_api_host_port is not None:
@@ -728,7 +765,10 @@ class DockerNetworkingMixin:
         timeout_seconds: float,
     ) -> None:
         deadline = time.monotonic() + timeout_seconds
-        url = f"http://{self._resolve_proxy_host()}:{host_port}/healthz"
+        path = "/healthz"
+        if self.app_config.egress and self.app_config.egress.scan_detection.mode != "off":
+            path = "/scan/ready/" + self.app_config.egress.scan_detection.mode
+        url = f"http://{self._resolve_proxy_host()}:{host_port}{path}"
         last_error: Exception | None = None
         while time.monotonic() < deadline:
             request = urllib.request.Request(

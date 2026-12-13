@@ -32,6 +32,7 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/droptelemetry"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/nftables"
+	"github.com/alibaba/opensandbox/egress/pkg/nftnetlink"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 	"github.com/alibaba/opensandbox/egress/pkg/telemetry"
@@ -84,11 +85,12 @@ const (
 	upstreamProxyV6Set = "upstream_proxy_v6"
 )
 
-// Runner executes an nft script; the default invokes `nft -f -`.
+// Runner executes an nft script; nil selects DefaultRunner.
 type Runner func(ctx context.Context, script string) ([]byte, error)
 
-// DefaultRunner runs the script through `nft -f -`.
-func DefaultRunner(ctx context.Context, script string) ([]byte, error) {
+var defaultNetlinkRunner = nftnetlink.NewRunner(cliRunner)
+
+func cliRunner(ctx context.Context, script string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(script)
 	output, err := cmd.CombinedOutput()
@@ -96,6 +98,11 @@ func DefaultRunner(ctx context.Context, script string) ([]byte, error) {
 		return output, fmt.Errorf("nft apply failed: %w (output: %s)", err, strings.TrimSpace(string(output)))
 	}
 	return output, nil
+}
+
+// DefaultRunner runs hot-path scripts via direct netlink with `nft -f -` fallback.
+func DefaultRunner(ctx context.Context, script string) ([]byte, error) {
+	return defaultNetlinkRunner(ctx, script)
 }
 
 // ErrUnknownSubject is returned when an operation targets a subject whose

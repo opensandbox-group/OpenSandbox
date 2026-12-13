@@ -17,15 +17,21 @@ package provisioner
 import (
 	"context"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -182,6 +188,80 @@ func (p *OverlayBDProvisioner) ensureSecureAccessSecret(ctx context.Context, cli
 	}
 	if _, err := client.CoreV1().Secrets(systemNS).Create(ctx, sec, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
 		return fmt.Errorf("create secret %s/%s: %w", systemNS, secureAccessSecretName, err)
+	}
+	return nil
+}
+
+// ensureEgressMitmCASeedSecret creates a self-signed CA Secret in resourceNS
+// with tls.crt + tls.key (for the egress mitm-ca-seed mount) and ca.crt
+// (certificate-only entry for opensandbox-server template_mitm_ca_secret baking).
+func (p *OverlayBDProvisioner) ensureEgressMitmCASeedSecret(ctx context.Context, client kubernetes.Interface, resourceNS string) error {
+	if existing, err := client.CoreV1().Secrets(resourceNS).Get(ctx, egressMitmCASeedSecretName, metav1.GetOptions{}); err == nil {
+		if len(existing.Data[egressMitmCASeedCertKey]) == 0 && len(existing.Data[corev1.TLSCertKey]) > 0 {
+			updated := existing.DeepCopy()
+			if updated.Data == nil {
+				updated.Data = map[string][]byte{}
+			}
+			updated.Data[egressMitmCASeedCertKey] = existing.Data[corev1.TLSCertKey]
+			if _, err := client.CoreV1().Secrets(resourceNS).Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
+				return fmt.Errorf("update secret %s/%s with %s: %w", resourceNS, egressMitmCASeedSecretName, egressMitmCASeedCertKey, err)
+			}
+		}
+		return nil
+	} else if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("get secret %s/%s: %w", resourceNS, egressMitmCASeedSecretName, err)
+	}
+
+	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return fmt.Errorf("generate egress MITM CA key: %w", err)
+	}
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serial, err := rand.Int(rand.Reader, serialLimit)
+	if err != nil {
+		return fmt.Errorf("generate egress MITM CA serial: %w", err)
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject: pkix.Name{
+			CommonName:   egressMitmCASeedSecretName,
+			Organization: []string{"OpenSandbox Benchmark"},
+		},
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              now.Add(365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &privKey.PublicKey, privKey)
+	if err != nil {
+		return fmt.Errorf("create egress MITM CA certificate: %w", err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(privKey)
+	if err != nil {
+		return fmt.Errorf("marshal egress MITM CA key: %w", err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      egressMitmCASeedSecretName,
+			Namespace: resourceNS,
+			Labels: map[string]string{
+				managedByLabelKey: managedByLabelValue,
+			},
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{
+			corev1.TLSCertKey:       certPEM,
+			corev1.TLSPrivateKeyKey: keyPEM,
+			egressMitmCASeedCertKey: certPEM,
+		},
+	}
+	if _, err := client.CoreV1().Secrets(resourceNS).Create(ctx, sec, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		return fmt.Errorf("create secret %s/%s: %w", resourceNS, egressMitmCASeedSecretName, err)
 	}
 	return nil
 }

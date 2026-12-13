@@ -9,7 +9,7 @@ description: Build Golden Image templates in an OCI registry and create Fast San
 
 ## Prepare the runtime
 
-Use the fast-sandbox companion images built from the source pinned in `manifests/third-party/fast-sandbox.commit`. OCI templates require the OverlayBD node daemon, shared state and device mounts, and `FAST_SANDBOX_OCI_ENABLED=true` on the runtime agent, node daemon, and Fastlet pool. Enable `runtime.oci.enabled` in the fast-sandbox Helm chart to install the node OCI stack. Follow the upstream [OverlayBD OCI deployment guide](https://github.com/opensandbox-group/fast-sandbox/blob/4c389ae1b0e3823d59eee2ade4fba36682984590/docs/guides/overlaybd-oci-sandboxes.md) to configure the pool and its registry credentials.
+Use the fast-sandbox companion images built from the source pinned in `manifests/third-party/fast-sandbox.commit`. OCI templates require the OverlayBD node daemon, shared state and device mounts, and `FAST_SANDBOX_OCI_ENABLED=true` on the runtime agent, node daemon, and Fastlet pool. Enable `runtime.overlaybd.enabled` in the fast-sandbox Helm chart to install the node OverlayBD stack. Follow the upstream [OverlayBD OCI deployment guide](https://github.com/opensandbox-group/fast-sandbox/blob/4c389ae1b0e3823d59eee2ade4fba36682984590/docs/guides/overlaybd-oci-sandboxes.md) to configure the pool and its registry credentials.
 
 ## Configure build credentials
 
@@ -58,3 +58,13 @@ osb template create --image python:3.12 --publish s3://bucket/publish --format n
 ```
 
 Deleting a template removes its catalog entry and Kubernetes build resource. Registry artifacts remain subject to the registry's retention and garbage collection policies.
+
+### Track a build after a 503 response
+
+If `osb template create` returns HTTP 503 with a template ID, use that ID to check the build before retrying. The same command works for OCI and native templates.
+
+```bash
+osb template get <template-id> -o json
+```
+
+Each create request allocates a new ID, so retrying can start a second build. If the original build was never accepted, its status can stay `Pending` until you remove the template.

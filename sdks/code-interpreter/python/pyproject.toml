@@ -21,7 +21,7 @@ name = "opensandbox-code-interpreter"
 dynamic = ["version"]
 description = "OpenSandbox Code Interpreter Python SDK - Advanced code execution with persistent contexts"
 authors = [
-    { name = "OpenSandbox Team", email = "ninan.nn@alibaba-inc.com" }
+    { name = "OpenSandbox Team" }
 ]
 license = { file = "LICENSE" }
 readme = "README.md"

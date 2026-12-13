@@ -16,13 +16,18 @@ from concurrent.futures import Future
 import threading
 from types import SimpleNamespace
 import time
+from unittest.mock import Mock
 
 import pytest
+from docker.errors import APIError
 from fastapi import HTTPException
+from requests.exceptions import ReadTimeout
 
 from opensandbox_server.api.schema import CreateSnapshotRequest, ListSnapshotsRequest, SnapshotFilter
 from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
+from opensandbox_server.services.docker.snapshot_runtime import DockerSnapshotRuntime
 from opensandbox_server.services.snapshot_models import (
+    SnapshotCreateSource,
     SnapshotRecord,
     SnapshotRestoreConfig,
     SnapshotState,
@@ -138,6 +143,7 @@ class StubSnapshotRuntime:
         *,
         namespace: str | None = None,
         mode: str | None = None,
+        create_source: SnapshotCreateSource | None = None,
     ):
         self.calls.append((snapshot_id, sandbox_id))
         self.create_modes.append(mode)
@@ -1297,11 +1303,19 @@ class _InterleavedDeleteRepository(SQLiteSnapshotRepository):
             self.both_read.wait()
         return record
 
-    def update_if_state(self, record, expected_state) -> bool:
+    def update_if_state(
+        self,
+        record,
+        expected_state,
+        *,
+        expected_reason: str | None = None,
+    ) -> bool:
         name = threading.current_thread().name
         if name == "loser":
             assert self.winner_marked.wait(timeout=10)
-        updated = super().update_if_state(record, expected_state)
+        updated = super().update_if_state(
+            record, expected_state, expected_reason=expected_reason
+        )
         if name in ("winner", "loser") and record.status.state == SnapshotState.DELETING:
             self.cas_results.append((name, updated))
         if name == "winner":
@@ -1815,6 +1829,39 @@ def test_snapshot_service_recovers_creating_snapshot_with_existing_artifact(tmp_
     assert recovered is not None
     assert recovered.status.state == SnapshotState.READY
     assert recovered.restore_config.image == "opensandbox-snapshots:snap-ready"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        APIError("Service unavailable", response=Mock(status_code=503)),
+        ReadTimeout("Docker read timed out"),
+    ],
+    ids=["503", "read-timeout"],
+)
+def test_docker_recovery_rechecks_image_after_inspect_error(tmp_path, error) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    record = _snapshot_record("snap-retry", SnapshotState.CREATING)
+    repo.create(record)
+    client = Mock()
+    client.images.get.side_effect = [error, object()]
+    executor = CapturingExecutor()
+    service = PersistedSnapshotService(
+        repo,
+        StubSandboxService(),
+        snapshot_runtime=DockerSnapshotRuntime(client),
+        snapshot_executor=executor,
+    )
+
+    assert repo.get(record.id) == record
+    assert executor.submitted == []
+
+    service.recover_unfinished_snapshots()
+
+    recovered = repo.get(record.id)
+    assert recovered is not None
+    assert recovered.status.state == SnapshotState.READY
+    assert recovered.restore_config.image == "opensandbox-snapshots:snap-retry"
 
 
 def test_snapshot_service_recovers_creating_snapshot_without_artifact(tmp_path) -> None:

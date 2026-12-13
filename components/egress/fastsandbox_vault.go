@@ -304,12 +304,11 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 // Capture the exact install while publishing the local mutation. Only the
 // response callback waits, after releasing the commit locks.
 func (s *fastSandboxPolicyServer) vaultWriteResponseLocked(w http.ResponseWriter, r *http.Request, subj subject.Subject, fence subject.Fencing, success func()) func() {
+	intent := s.recordSubjectSnapshotLocked(subj, fence)
 	d := s.subjectDrain
 	if d == nil || !d.tlsAdmission {
-		s.recordSubjectSnapshotLocked(subj, fence)
 		return success
 	}
-	intent := s.enqueueSubjectSnapshotLocked(subj, fence, make(chan bool, 1))
 	return func() {
 		if s.awaitVaultWriteACK(r.Context(), intent) {
 			success()

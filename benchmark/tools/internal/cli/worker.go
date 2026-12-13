@@ -29,8 +29,10 @@ import (
 
 	opensandbox "github.com/alibaba/OpenSandbox/sdks/sandbox/go"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/rest"
 
@@ -209,11 +211,11 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 		PoolMode:        prof.Stack.FastSandbox.Pool.Mode,
 		ReadinessPollMs: 10,
 		OverlayBD: map[string]any{
-			"enabled":              prof.Stack.FastSandbox.Runtime.OCI.Enabled,
-			"cache_size_gb":        prof.Stack.FastSandbox.Runtime.OCI.CacheSizeGB,
-			"pool_low":             prof.Stack.FastSandbox.Runtime.OCI.PoolLow,
-			"pool_high":            prof.Stack.FastSandbox.Runtime.OCI.PoolHigh,
-			"pool_size_gb":         prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB,
+			"enabled":              prof.Stack.FastSandbox.Runtime.OverlayBD.Enabled,
+			"cache_size_gb":        prof.Stack.FastSandbox.Runtime.OverlayBD.CacheSizeGB,
+			"pool_low":             prof.Stack.FastSandbox.Runtime.OverlayBD.PoolLow,
+			"pool_high":            prof.Stack.FastSandbox.Runtime.OverlayBD.PoolHigh,
+			"pool_size_gb":         prof.Stack.FastSandbox.Runtime.OverlayBD.PoolSizeGB,
 			"template_disk_gib":    prof.Stack.Template.DiskGiB,
 			"spill_dir":            prof.Stack.FastSandbox.Pool.SpillDir,
 			"blob_cache_max_bytes": prof.Stack.FastSandbox.Pool.BlobCacheMaxBytes,
@@ -711,10 +713,12 @@ func buildClusterBenchHooks(
 	ops *collector.ClusterOps,
 	scraper *collector.PrometheusScraper,
 ) suite.BenchHooks {
+	resolver := &collectorNodeResolver{clients: clients, resourceNS: cfg.ResourceNamespace}
 	hooks := suite.BenchHooks{
 		CacheEvictor:   &collectorCacheEvictor{ops: ops, poolLow: cfg.PoolLow},
 		NodeIsolator:   &collectorNodeIsolator{ops: ops},
-		NodeResolver:   &collectorNodeResolver{clients: clients, resourceNS: cfg.ResourceNamespace},
+		NodeResolver:   resolver,
+		PublishWaiter:  resolver,
 		RolloutTrigger: &collectorRolloutTrigger{ops: ops},
 		WakeResumeCounter: func(rCtx context.Context) (int64, error) {
 			snap, err := scraper.Snapshot(rCtx)
@@ -787,11 +791,18 @@ type collectorNodeIsolator struct {
 }
 
 func (i *collectorNodeIsolator) IsolateNodeFastlets(ctx context.Context, nodeName string) (func(context.Context) error, error) {
-	if _, err := i.ops.IsolateFastletNode(ctx, nodeName); err != nil {
+	state, err := i.ops.IsolateFastletNode(ctx, nodeName)
+	if err != nil {
 		return nil, err
 	}
 	return func(restoreCtx context.Context) error {
-		return i.ops.RestoreFastletNode(restoreCtx, nodeName)
+		if err := i.ops.RestoreFastletNode(restoreCtx, nodeName); err != nil {
+			return err
+		}
+		if state != nil && len(state.DeletedPods) > 0 {
+			return i.ops.WaitForFastletOnNodeReady(restoreCtx, nodeName)
+		}
+		return nil
 	}, nil
 }
 
@@ -859,6 +870,105 @@ func (r *collectorNodeResolver) SandboxNode(ctx context.Context, sandboxID strin
 		}
 	}
 	return "", fmt.Errorf("could not resolve node for sandbox %q", sandboxID)
+}
+
+func (r *collectorNodeResolver) SandboxNodes(ctx context.Context, sandboxIDs []string) (map[string]string, error) {
+	if len(sandboxIDs) == 0 {
+		return nil, nil
+	}
+	if r.clients == nil || r.clients.DynamicClient == nil {
+		return nil, fmt.Errorf("dynamic client unavailable")
+	}
+	sandboxes, err := r.clients.DynamicClient.Resource(collector.SandboxGVRV1Alpha2).Namespace(r.resourceNS).List(ctx, metav1.ListOptions{})
+	if apierrors.IsNotFound(err) {
+		sandboxes, err = r.clients.DynamicClient.Resource(collector.SandboxGVRV1Alpha1).Namespace(r.resourceNS).List(ctx, metav1.ListOptions{})
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list Sandbox CRs: %w", err)
+	}
+	wanted := make(map[string]struct{}, len(sandboxIDs))
+	for _, id := range sandboxIDs {
+		wanted[id] = struct{}{}
+	}
+	nodes := make(map[string]string, len(wanted))
+	podSandboxes := make(map[types.NamespacedName][]string)
+	for i := range sandboxes.Items {
+		sbx := &sandboxes.Items[i]
+		id := sbx.GetName()
+		if _, ok := wanted[id]; !ok {
+			continue
+		}
+		if node := extractNodeNameFromSandbox(sbx); node != "" {
+			nodes[id] = node
+		} else if pod := extractFastletPodNameFromSandbox(sbx); pod != "" {
+			key := types.NamespacedName{Namespace: sbx.GetNamespace(), Name: pod}
+			podSandboxes[key] = append(podSandboxes[key], id)
+		}
+	}
+	if len(podSandboxes) == 0 {
+		return nodes, nil
+	}
+	if r.clients.Clientset == nil {
+		return nodes, fmt.Errorf("Kubernetes client unavailable for Fastlet Pod placements")
+	}
+	pods, err := r.clients.Clientset.CoreV1().Pods(r.resourceNS).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nodes, fmt.Errorf("list Pods for Fastlet placements: %w", err)
+	}
+	for _, pod := range pods.Items {
+		if node := strings.TrimSpace(pod.Spec.NodeName); node != "" {
+			for _, id := range podSandboxes[types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}] {
+				nodes[id] = node
+			}
+		}
+	}
+	return nodes, nil
+}
+
+func (r *collectorNodeResolver) WaitSandboxPublished(ctx context.Context, sandboxID string, pollInterval time.Duration) error {
+	if r.clients == nil || r.clients.DynamicClient == nil || strings.TrimSpace(sandboxID) == "" {
+		return nil
+	}
+	if pollInterval < 200*time.Millisecond {
+		pollInterval = 200 * time.Millisecond
+	}
+	for {
+		var runtimeState string
+		var foundCR bool
+		for _, fetch := range []func() (*unstructured.Unstructured, error){
+			func() (*unstructured.Unstructured, error) {
+				return r.clients.DynamicClient.Resource(collector.SandboxGVRV1Alpha2).Namespace(r.resourceNS).Get(ctx, sandboxID, metav1.GetOptions{})
+			},
+			func() (*unstructured.Unstructured, error) {
+				return r.clients.DynamicClient.Resource(collector.SandboxGVRV1Alpha1).Namespace(r.resourceNS).Get(ctx, sandboxID, metav1.GetOptions{})
+			},
+		} {
+			u, err := fetch()
+			if err != nil {
+				continue
+			}
+			foundCR = true
+			if v, ok, _ := unstructured.NestedString(u.Object, "status", "runtime", "state"); ok {
+				runtimeState = strings.TrimSpace(v)
+			}
+			break
+		}
+		if !foundCR || runtimeState == "" {
+			return nil
+		}
+		switch strings.ToLower(runtimeState) {
+		case "publishing", "pausing":
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("wait for sandbox %s checkpoint publish (last runtime.state=%s): %w", sandboxID, runtimeState, ctx.Err())
+			case <-time.After(pollInterval):
+			}
+		case "failed", "stopped", "unavailable":
+			return fmt.Errorf("sandbox %s entered runtime.state=%s while waiting for checkpoint publish", sandboxID, runtimeState)
+		default:
+			return nil
+		}
+	}
 }
 
 func extractNodeNameFromSandbox(u *unstructured.Unstructured) string {
@@ -955,11 +1065,11 @@ type collectorStepTelemetrySampler struct {
 }
 
 func (c *collectorStepTelemetrySampler) Snapshot(ctx context.Context) (*suite.StepTelemetrySnapshot, error) {
-	return c.SnapshotNodes(ctx, nil)
+	return c.SnapshotNodes(ctx, nil, nil)
 }
 
-func (c *collectorStepTelemetrySampler) SnapshotNodes(ctx context.Context, targetNodes []string) (*suite.StepTelemetrySnapshot, error) {
-	snap, err := c.sampler.TakeHostMemoryAndProcessSnapshot(ctx, targetNodes...)
+func (c *collectorStepTelemetrySampler) SnapshotNodes(ctx context.Context, targetNodes, memoryNodes []string) (*suite.StepTelemetrySnapshot, error) {
+	snap, err := c.sampler.TakeHostMemoryAndProcessSnapshot(ctx, targetNodes, memoryNodes)
 	if err != nil {
 		return nil, err
 	}
@@ -1026,7 +1136,7 @@ func newCollectorSoakSampler(sampler *collector.LoadSampler, scraper *collector.
 		}
 		out.OOMKills += int(sampler.LatestPodCgroupOOMDelta())
 
-		if snap, err := sampler.TakeHostMemoryAndProcessSnapshot(sampleCtx); err == nil && snap != nil {
+		if snap, err := sampler.TakeHostMemoryAndProcessSnapshot(sampleCtx, nil, nil); err == nil && snap != nil {
 			if snap.MemAvailableMiB > 0 {
 				out.MemAvailableMiB = snap.MemAvailableMiB
 				if baseMem <= 0 {
@@ -1193,7 +1303,7 @@ func ensureWorkerTemplate(
 
 	wantDiskGiB := prof.Stack.Template.DiskGiB
 	if wantDiskGiB <= 0 {
-		wantDiskGiB = prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB
+		wantDiskGiB = prof.Stack.FastSandbox.Runtime.OverlayBD.PoolSizeGB
 	}
 	if id := pickSucceededTemplate(allTemplates, prof.Stack.Template.BaseImage, wantDiskGiB); id != "" {
 		log.Info("reusing existing Succeeded template from server catalog",
@@ -1232,7 +1342,7 @@ func ensureWorkerTemplate(
 	}
 	diskGiB := prof.Stack.Template.DiskGiB
 	if diskGiB <= 0 {
-		diskGiB = prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB
+		diskGiB = prof.Stack.FastSandbox.Runtime.OverlayBD.PoolSizeGB
 	}
 	if diskGiB <= 0 {
 		diskGiB = 2

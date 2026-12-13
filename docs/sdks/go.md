@@ -436,8 +436,8 @@ _, err = sandbox.CreateCredentialVault(ctx, opensandbox.CredentialVaultCreateReq
 
 See [Credential Vault](/guides/credential-vault) for auth types, binding guidance, and Git/curl examples.
 
-::: warning
-Credential Vault is unavailable for template-backed sandboxes: they have no sandbox-side egress sidecar. `sandbox.CredentialVault(ctx)` returns an error for them.
+::: tip
+For template-backed sandboxes, use the sandbox-level Credential Vault methods (`CreateCredentialVault`, `GetCredentialVault`, `PatchCredentialVault`, etc.), which route through the lifecycle control plane (`/sandboxes/{sandboxId}/credential-vault`). `sandbox.CredentialVault(ctx)` returns the direct sidecar `*EgressClient` and returns an error for template-backed sandboxes.
 :::
 
 ### Client Pool
@@ -517,6 +517,18 @@ sandbox, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreate
     },
 })
 ```
+
+### Pool-only creation
+
+With a provider that supports pool-only allocation, omit `Image` and `SnapshotID` and pass `Extensions: map[string]string{"poolRef": "..."}` to `CreateSandbox`. The SDK omits default `Entrypoint` and `Resource` limits so the pool configuration applies.
+
+```go
+sandbox, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreateOptions{
+    Extensions: map[string]string{"poolRef": "python-pool"},
+})
+```
+
+BatchSandbox also accepts `"*"` for controller selection. On Fast Sandbox, `poolRef` selects the resource pool and image-based creates still require an image.
 
 ### Retry policy
 
@@ -696,6 +708,8 @@ if _, err := sandbox.PatchMetadata(ctx, opensandbox.MetadataPatch{
 ### LifecycleClient
 
 Created with `NewLifecycleClient(baseURL, apiKey string, opts ...Option)`.
+
+For `ListSandboxes`, `ListSnapshots`, and `ListTemplates`, Go's zero values for `Page` and `PageSize` omit the corresponding query parameters and use the server defaults. Negative values return a validation error before an HTTP request is sent. The server enforces its page-size limit.
 
 Successful `PauseSandbox`, `ResumeSandbox`, and `DeleteSandbox` requests remove cached endpoints for that sandbox from the client's endpoint cache, so subsequent lookups fetch current endpoint information. Failed requests leave cached entries intact; other sandboxes are unaffected.
 

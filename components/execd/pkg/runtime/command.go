@@ -420,6 +420,11 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 		Credential: cred,
 	}
 
+	// The group watcher below owns cancellation. Disable the competing
+	// exec.Cmd watcher, which kills only the leader and, in init mode where
+	// Cmd.Wait is never called, never exits.
+	cmd.Cancel = nil
+
 	cmd.Stdout = pipe
 	cmd.Stderr = pipe
 

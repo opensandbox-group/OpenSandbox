@@ -63,6 +63,7 @@ Pool limits `2` CPU / `5Gi`, ratios `8` / `1.25`, `maxSandboxesPerPod: 10`:
 Notes per path:
 
 - Template creates reject caller `resourceLimits`; the shape is fixed by the template's golden image, and on a `ResourceAware` pool that recorded shape is what FastPath receives.
+- For a Full snapshot, the server reads the source sandbox's CPU and memory overrides before submission. FastPath checks the UID from the same Sandbox CR so those limits belong to the instance it snapshots. A UID mismatch on the initial submission fails the request before FastPath stores an intent or the server creates a snapshot record. Automatic retries reuse the original source UID and artifact encoding. To snapshot a replacement sandbox with the same name, submit a new snapshot request.
 - A template or restore whose shape exceeds the pool's per-sandbox budget is rejected with a permanent **400** — the same shape cannot fit this pool, so retrying will not help.
 - When every Fastlet's ledger is committed, or memory pressure blocks admission, creates return a retryable **429**. Pool scaling observes pending demand through the same resolution and grows the fleet between `capacity.poolMin` and `capacity.poolMax`.
 

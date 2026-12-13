@@ -16,8 +16,8 @@ Components:
     + direct origin artifact pulls (DART P2P disabled via runtime.p2p.enabled=false)
 {{- end }}
   )
-{{- if .Values.runtime.oci.enabled }}
-    + OverlayBD OCI stack: install-oci-tools init, overlaybd-ublkd
+{{- if .Values.runtime.overlaybd.enabled }}
+    + OverlayBD stack: install-overlaybd-tools init, overlaybd-ublkd
     sidecar (socket /run/fast-sandbox/overlaybd/ublkd.sock), agent
     FAST_SANDBOX_OCI_ENABLED
 {{- end }}
@@ -36,12 +36,12 @@ Next steps:
        manifests/release/build-fast-sandbox.sh --load-kind <cluster>
   4. Create a SandboxPool with runtime: firecracker and create Sandboxes
       against it (see docs/ and examples/).
-{{- if .Values.runtime.oci.enabled }}
-  5. OverlayBD OCI is enabled on the nodes: set FAST_SANDBOX_OCI_ENABLED=true
+{{- if .Values.runtime.overlaybd.enabled }}
+  5. OverlayBD is enabled on the nodes: set FAST_SANDBOX_OCI_ENABLED=true
      on the SandboxPool's fastlet containers too, provision the registry
      Secret (kubernetes.io/dockerconfigjson) + fast-sandbox-registry
      ConfigMap in the pool's namespace, and point SandboxTemplate
-     output.publish at an oci:// registry the nodes trust.
+     output.publish at a registry the nodes trust.
 {{- end }}
 {{- if and .Values.routeKeys.create (not .Values.routeKeys.existingSecret) .Values.routeKeys.developmentOnly }}
 

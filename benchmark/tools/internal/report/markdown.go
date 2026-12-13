@@ -246,22 +246,31 @@ func renderLoadProfilesMarkdown(b *strings.Builder, lp *LoadProfiles) {
 }
 
 type densityRampStepView struct {
-	TargetCount                int     `json:"target_count"`
-	LiveSandboxes              int     `json:"live_sandboxes"`
-	BatchSucceeded             int     `json:"batch_succeeded"`
-	BatchFailed                int     `json:"batch_failed"`
-	PingHealthy                int     `json:"ping_healthy"`
-	PingSampled                int     `json:"ping_sampled"`
-	PingP99Ms                  float64 `json:"ping_p99_ms"`
-	DeltaMemAvailableMiBPerSbx float64 `json:"delta_mem_available_mib_per_sbx"`
-	FCPssMiBPerSbx             float64 `json:"fc_pss_mib_per_sbx"`
-	FCRssMiBPerSbx             float64 `json:"fc_rss_mib_per_sbx"`
-	DeltaSlabMiBPerSbx         float64 `json:"delta_slab_mib_per_sbx"`
-	FastletRSSMiB              float64 `json:"fastlet_rss_mib"`
-	EgressRSSMiB               float64 `json:"egress_rss_mib"`
-	UblkdRSSMiB                float64 `json:"ublkd_rss_mib"`
-	HostCPUUtilPct             float64 `json:"host_cpu_util_pct"`
-	HostLoad1m                 float64 `json:"host_load_1m"`
+	TargetCount    int     `json:"target_count"`
+	LiveSandboxes  int     `json:"live_sandboxes"`
+	BatchSucceeded int     `json:"batch_succeeded"`
+	BatchFailed    int     `json:"batch_failed"`
+	PingHealthy    int     `json:"ping_healthy"`
+	PingSampled    int     `json:"ping_sampled"`
+	PingP99Ms      float64 `json:"ping_p99_ms"`
+	DensityRampMemoryDeltas
+	FCPssMiBPerSbx float64 `json:"fc_pss_mib_per_sbx"`
+	FCRssMiBPerSbx float64 `json:"fc_rss_mib_per_sbx"`
+	FastletRSSMiB  float64 `json:"fastlet_rss_mib"`
+	EgressRSSMiB   float64 `json:"egress_rss_mib"`
+	UblkdRSSMiB    float64 `json:"ublkd_rss_mib"`
+	HostCPUUtilPct float64 `json:"host_cpu_util_pct"`
+	HostLoad1m     float64 `json:"host_load_1m"`
+}
+
+func (st densityRampStepView) formatMemoryDelta(delta *float64) string {
+	if delta != nil {
+		return fmt.Sprintf("%.2f", *delta)
+	}
+	if st.MemoryDeltaCoveredSandboxes != nil {
+		return fmt.Sprintf("N/A (%d/%d)", *st.MemoryDeltaCoveredSandboxes, st.LiveSandboxes)
+	}
+	return "N/A"
 }
 
 func renderDensityRampMarkdown(b *strings.Builder, suiteNames []string, suites map[string]SuiteResult) {
@@ -290,15 +299,16 @@ func renderDensityRampMarkdown(b *strings.Builder, suiteNames []string, suites m
 				fmt.Fprintf(b, "- Placement scope: `%s`\n\n", scope)
 			}
 		}
-		b.WriteString("| Target | Live | Ping (OK/Sampled, P99 ms) | ΔMemAvail/Sbx (MiB) | FC PSS/RSS (MiB/Sbx) | ΔSlab/Sbx (MiB) | Daemons RSS fastlet/egress/ublkd (MiB) | Host CPU% / Load1m |\n")
-		b.WriteString("|---|---|---|---|---|---|---|---|\n")
+		b.WriteString("| Target | Live | Ping (OK/Sampled, P99 ms) | ΔMemAvail/Sbx (MiB) | FC PSS/RSS (MiB/Sbx) | ΔSlab/Sbx (MiB) | ΔSUnreclaim/Sbx (MiB) | Daemons RSS fastlet/egress/ublkd (MiB) | Host CPU% / Load1m |\n")
+		b.WriteString("|---|---|---|---|---|---|---|---|---|\n")
 		for _, st := range steps {
-			fmt.Fprintf(b, "| %d | %d | %d/%d (%.1f) | %.2f | %.2f / %.2f | %.2f | %.1f / %.1f / %.1f | %.1f%% / %.2f |\n",
+			fmt.Fprintf(b, "| %d | %d | %d/%d (%.1f) | %s | %.2f / %.2f | %s | %s | %.1f / %.1f / %.1f | %.1f%% / %.2f |\n",
 				st.TargetCount, st.LiveSandboxes,
 				st.PingHealthy, st.PingSampled, st.PingP99Ms,
-				st.DeltaMemAvailableMiBPerSbx,
+				st.formatMemoryDelta(st.DeltaMemAvailableMiBPerSbx),
 				st.FCPssMiBPerSbx, st.FCRssMiBPerSbx,
-				st.DeltaSlabMiBPerSbx,
+				st.formatMemoryDelta(st.DeltaSlabMiBPerSbx),
+				st.formatMemoryDelta(st.DeltaSUnreclaimMiBPerSbx),
 				st.FastletRSSMiB, st.EgressRSSMiB, st.UblkdRSSMiB,
 				st.HostCPUUtilPct, st.HostLoad1m)
 		}

@@ -380,3 +380,51 @@ async def test_forward_mode_unreachable_gateway_fails_create(mock_docker):
     assert exc.value.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
     assert mock_client.api.create_container.call_count == 1  # sidecar only
     sidecar.remove.assert_called_with(force=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("egress_mode", ["dns+nft", "forward"])
+@pytest.mark.parametrize("scan_mode", ["detect", "quarantine"])
+@patch("opensandbox_server.services.docker.docker_service.docker")
+async def test_scan_admin_config_reaches_docker_without_request_override(mock_docker, egress_mode, scan_mode):
+    from opensandbox_server.config import EgressScanConfig
+
+    client = _mock_docker_client(mock_docker)
+    scan = EgressScanConfig(mode=scan_mode)
+    egress = _forward_egress(scan_detection=scan) if egress_mode == "forward" else EgressConfig(image="egress:latest", mode="dns+nft", scan_detection=scan)
+    app = _docker_app_config(egress=egress)
+    if egress_mode != "forward":
+        app.docker.drop_capabilities = ["NET_ADMIN"]
+    service = DockerSandboxService(config=app)
+    request = _create_request(env={"OPENSANDBOX_EGRESS_DROP_TELEMETRY": "off", "OPENSANDBOX_EGRESS_DROP_LOG_RATE": "1/day"})
+    if egress_mode != "forward":
+        request.network_policy = NetworkPolicy(default_action="deny", egress=[])
+    await _create(service, request)
+    sidecar_env = client.api.create_container.call_args_list[0].kwargs["environment"]
+    assert sidecar_env.count("OPENSANDBOX_EGRESS_DROP_TELEMETRY=sample") == 1
+    assert "OPENSANDBOX_EGRESS_DROP_TELEMETRY=off" not in sidecar_env
+    assert "OPENSANDBOX_EGRESS_DROP_LOG_RATE=1/day" not in sidecar_env
+    assert f"OPENSANDBOX_EGRESS_SCAN_DETECTION={scan_mode}" in sidecar_env
+    main = client.api.create_container.call_args_list[1].kwargs["host_config"]
+    assert "NET_ADMIN" in main["cap_drop"]
+    assert ("NET_RAW" in main["cap_drop"]) == (egress_mode == "forward" or scan_mode == "quarantine")
+
+
+@pytest.mark.asyncio
+@patch("opensandbox_server.services.docker.docker_service.docker")
+async def test_scan_quarantine_rejects_final_privileged_workload(mock_docker):
+    from opensandbox_server.config import EgressScanConfig
+
+    client = _mock_docker_client(mock_docker)
+    app = _docker_app_config(egress=_forward_egress(scan_detection=EgressScanConfig(mode="quarantine")))
+    service = DockerSandboxService(config=app)
+    original = service._base_host_config_kwargs
+
+    def unsafe(*args, **kwargs):
+        config = original(*args, **kwargs)
+        config["privileged"] = True
+        return config
+
+    with patch.object(service, "_base_host_config_kwargs", side_effect=unsafe), pytest.raises(HTTPException):
+        await _create(service, _create_request())
+    assert client.api.create_container.call_count == 1  # Sidecar only; workload never created.

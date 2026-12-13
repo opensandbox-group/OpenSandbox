@@ -263,7 +263,7 @@ var list = await manager.ListSnapshotsAsync(new ListSnapshotsParams
 });
 ```
 
-Restore with `Sandbox.CreateAsync` — exactly one of `Image` or `SnapshotId` must be set (the SDK throws `InvalidArgumentException` otherwise, and `Entrypoint` must be omitted when restoring):
+Restore with `Sandbox.CreateAsync` — `SnapshotId` is mutually exclusive with `Image` and `extensions.poolRef` (the SDK throws `InvalidArgumentException` otherwise, and `Entrypoint` must be omitted when restoring):
 
 ```csharp
 await using var restored = await Sandbox.CreateAsync(new SandboxCreateOptions
@@ -392,7 +392,7 @@ var fromTemplate = await Sandbox.CreateFromTemplateAsync(new SandboxCreateFromTe
 Console.WriteLine(fromTemplate.Origin); // "template"
 ```
 
-Template-backed sandboxes have no sandbox-side egress sidecar: egress policy operations route through the lifecycle control plane automatically, and Credential Vault is unavailable.
+Template-backed sandboxes have no sandbox-side egress sidecar: egress policy and Credential Vault operations route through the lifecycle control plane automatically.
 
 ## Configuration
 
@@ -402,7 +402,7 @@ The `ConnectionConfig` class manages API server connection settings.
 
 Transfer timeouts:
 
-- `RequestTimeoutSeconds` bounds the wait for response headers, not the whole transfer. The deadline starts with the request (bounding the connect phase), is cleared while the request body is written, and is re-armed once the body of the current hop has been sent: a healthy upload or download that keeps making progress is never cut off by it. A download that gets no response headers, or an upload that gets none within the timeout after its body has been sent, fails with a `TaskCanceledException` carrying a `TimeoutException` instead of hanging (the Go SDK's `ResponseHeaderTimeout` contract); a caller cancellation still surfaces as an `OperationCanceledException` with the caller's token. Streaming (SSE) calls are not capped as a whole either: they fail when the response headers or the next stream bytes take longer than `max(RequestTimeoutSeconds, 30s)`. All other calls keep the whole-call request timeout.
+- `RequestTimeoutSeconds` bounds the wait for response headers, not the whole transfer. The deadline starts with the request (bounding the connect phase), is cleared while the request body is written, and is re-armed once the body of the current hop has been sent: a healthy upload or download that keeps making progress is never cut off by it. A download that gets no response headers, or an upload that gets none within the timeout after its body has been sent, fails with a `TaskCanceledException` carrying a `TimeoutException` instead of hanging (the Go SDK's `ResponseHeaderTimeout` contract); a caller cancellation still surfaces as an `OperationCanceledException` with the caller's token. Streaming (SSE) calls are not capped as a whole either: they fail when the response headers or the next stream bytes take longer than `max(RequestTimeoutSeconds, 30s)`. All other calls keep the whole-call request timeout. The built-in health check (`IsHealthyAsync` and readiness checks without a custom `HealthCheck`) gives each ping at most 5 seconds, or `RequestTimeoutSeconds` if that is shorter, so a health connection that is accepted but never answered cannot use up the whole readiness budget.
 - A request body that never finishes being sent, and a response body that stops making progress after the headers have arrived, are bounded only by the `CancellationToken` you pass to the call, so pass one when a transfer needs an end-to-end cap.
 - A 307/308 redirect makes the transport resend the request body once per hop. A seekable upload source (`FileStream`, `MemoryStream`, ...) is rewound and resent in full; a non-seekable source cannot be replayed without buffering it, so the upload fails with a clear error instead of sending an empty file part to the redirected endpoint.
 - The upload guarantee assumes the HTTP handler streams the request body (for example `SocketsHttpHandler` on .NET 5+). On .NET Framework the default `HttpClientHandler` buffers the request body before sending it, so a slow but progressing upload can still count against the header timeout there.
@@ -471,10 +471,10 @@ var sandbox = await Sandbox.CreateAsync(new SandboxCreateOptions
 
 | Parameter | Description | Default |
 | --- | --- | --- |
-| `Image` | Docker image to use | Required |
+| `Image` | Docker image to use | Optional for snapshot restore or pool-only allocation |
 | `TimeoutSeconds` | Automatic termination timeout (server-side TTL) | 10 minutes |
-| `Entrypoint` | Container entrypoint command | `["tail","-f","/dev/null"]` |
-| `Resource` | CPU and memory limits (string map) | `{"cpu":"1","memory":"2Gi"}` |
+| `Entrypoint` | Container entrypoint command | `["tail","-f","/dev/null"]`, provider-defined for pool-only allocation |
+| `Resource` | CPU and memory limits (string map) | `{"cpu":"1","memory":"2Gi"}`, provider-defined for pool-only allocation |
 | `Env` | Environment variables | `{}` |
 | `Metadata` | Custom metadata tags | `{}` |
 | `NetworkPolicy` | Optional outbound network policy (egress) | - |

@@ -91,6 +91,8 @@ osb sandbox get <sandbox-id> -o json
 osb sandbox health <sandbox-id> -o json
 ```
 
+The health command exits with status 0 when the sandbox is healthy and status 1 when it is unhealthy. JSON and YAML output include the `healthy` boolean, so scripts can inspect the result while also relying on the process status.
+
 ### 4. Run a command inside the sandbox
 
 Use `--` before the sandbox command payload.
@@ -226,6 +228,8 @@ osb sandbox metrics <sandbox-id>
 osb sandbox metrics <sandbox-id> --watch -o raw
 ```
 
+With `--watch -o yaml`, each metrics sample is a separate YAML document starting with `---`.
+
 ### Pause, resume, and renew
 
 ```bash
@@ -277,6 +281,8 @@ osb command interrupt <sandbox-id> <execution-id> -o json
 ```
 
 Foreground `command run` accepts `-o raw`; background execution accepts `table`, `json`, or `yaml`.
+
+Foreground `command run` and `command session run` keep stdout and stderr separate. If the final output chunk lacks a newline, the CLI appends one to that same stream, so a command that writes only to stderr leaves redirected stdout empty.
 
 Background execution metadata is returned only after execd confirms startup. An execution error or a stream that ends before this confirmation makes the CLI exit non-zero without printing success metadata. A successful background start does not mean the process has finished; use `command status` and `command logs` to check its eventual result.
 
@@ -507,6 +513,8 @@ osb config set defaults.timeout 30m
 ```
 
 `osb config set` validates the key and the value (for example, `connection.protocol` must be `http` or `https`), so a typo fails immediately instead of breaking every later command. Setting an unknown key prints the full list of supported keys.
+
+`config set connection.api_key` stores the supplied value in the config file and masks it in the success message, using the same redaction as `config show` for all output formats.
 
 The optional `connection`, `output`, and `defaults` sections must be TOML tables (for example, `[connection]`), not scalar values or arrays. Invalid section types produce a configuration error naming the section. Omitted sections use defaults.
 

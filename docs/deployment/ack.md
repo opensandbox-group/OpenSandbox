@@ -121,8 +121,8 @@ kubectl rollout status deployment/opensandbox-controller-manager \
 ```text
 deployment "opensandbox-controller-manager" successfully rolled out
 
-opensandbox-controller-manager-865887c57-mvbr9   1/1   Running   0   6m25s   10.79.205.208   ap-southeast-1.10.79.205.204
-opensandbox-controller-manager-865887c57-rhgxn   1/1   Running   0   37s     10.79.205.209   ap-southeast-1.10.79.205.203
+opensandbox-controller-manager-865887c57-mvbr9   1/1   Running   0   6m25s   192.0.2.208   ack-node-2
+opensandbox-controller-manager-865887c57-rhgxn   1/1   Running   0   37s     192.0.2.209   ack-node-1
 ```
 
 ### 3. 部署 fast-sandbox
@@ -181,8 +181,8 @@ firecracker-runtime-hkg9d                  2/2   Running
 firecracker-runtime-z8mq9                  2/2   Running
 
 NAME                           STATUS   KVM    FIRECRACKER-NODE
-ap-southeast-1.10.79.205.203   Ready    true   true
-ap-southeast-1.10.79.205.204   Ready    true   true
+ack-node-1   Ready    true   true
+ack-node-2   Ready    true   true
 ```
 
 runtime 就绪后会为节点自动打 4 个标签（`kvm`、`firecracker-node`、`cpu-identity`、`cpu-template`）。其中 `cpu-identity` 标识 CPU 型号（厂商-家族-型号），同一节点池内必须一致，否则微虚拟机快照无法跨节点恢复：

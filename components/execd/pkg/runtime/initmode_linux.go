@@ -495,10 +495,11 @@ func exitStatusError(ws syscall.WaitStatus) error {
 }
 
 // PrepareInitMode activates the init/reaper duties and registers signal
-// handling before any managed child starts. The returned function launches
+// handling before any managed child starts. exit terminates the process
+// with the supervised exit status. The returned function launches
 // (or replaces) the user entrypoint; the legacy startup path calls it once
 // and POST /internal/init calls it again when a RuntimeBinding reassigns the sandbox.
-func PrepareInitMode() func([]string) error {
+func PrepareInitMode(exit func(int)) func([]string) error {
 	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
 		log.Warn("init: PR_SET_DUMPABLE(0) failed: %v", err)
 	}
@@ -520,9 +521,9 @@ func PrepareInitMode() func([]string) error {
 	// hitting the runtime default handler.
 	sigCh := make(chan os.Signal, 8)
 	signal.Notify(sigCh, initForwardedSignals...)
-	safego.Go(func() { forwardInitSignals(sigCh) })
+	safego.Go(func() { forwardInitSignals(sigCh, exit) })
 
-	return LaunchUserEntrypoint
+	return func(args []string) error { return launchUserEntrypoint(args, exit) }
 }
 
 // entrypointSupervisor tracks the current user entrypoint generation so
@@ -638,8 +639,7 @@ func (s *entrypointSupervisor) retireCurrent() {
 	}
 }
 
-// LaunchUserEntrypoint starts (or replaces) the supervised user entrypoint.
-func LaunchUserEntrypoint(args []string) error {
+func launchUserEntrypoint(args []string, exit func(int)) error {
 	if len(args) == 0 {
 		log.Warn("init: --init set but no user command provided; no entrypoint to supervise")
 		entrypoints.markNoEntrypoint()
@@ -651,7 +651,7 @@ func LaunchUserEntrypoint(args []string) error {
 		return err
 	}
 	entrypoints.setEntry(entry)
-	safego.Go(func() { waitEntrypointExit(entry) })
+	safego.Go(func() { waitEntrypointExit(entry, exit) })
 	return nil
 }
 
@@ -685,7 +685,7 @@ func StopUserProcesses(keepEntrypoint bool) {
 	stopChildrenExcept(nil)
 }
 
-func forwardInitSignals(sigCh chan os.Signal) {
+func forwardInitSignals(sigCh chan os.Signal, exit func(int)) {
 	termPending := false
 	for {
 		if entrypoints.isDisabled() {
@@ -694,7 +694,7 @@ func forwardInitSignals(sigCh chan os.Signal) {
 		}
 		entry := entrypoints.currentEntry()
 		if entry != nil && termPending {
-			terminateInit(entry)
+			terminateInit(entry, exit)
 			return
 		}
 		select {
@@ -710,7 +710,8 @@ func forwardInitSignals(sigCh chan os.Signal) {
 					// stopped before any workload exists.
 					log.Info("init: received SIGTERM before any entrypoint; stopping children and exiting")
 					stopChildrenExcept(nil)
-					os.Exit(128 + int(syscall.SIGTERM))
+					exit(128 + int(syscall.SIGTERM))
+					return
 				}
 				termPending = true
 				continue
@@ -750,7 +751,7 @@ func launchEntrypoint(args []string) (*managedProcess, error) {
 // entrypoint exits, the other children are stopped gracefully and execd
 // exits with the entrypoint's status so Docker/kubelet observe it. A retired
 // entrypoint (replaced by runtime init) must not tear the container down.
-func waitEntrypointExit(entry *managedProcess) {
+func waitEntrypointExit(entry *managedProcess, exit func(int)) {
 	entryErr := entry.Wait()
 	if entrypoints.isRetired(entry) {
 		log.Info("init: previous entrypoint exited after runtime init: code=%d err=%v", initExitCode(entry), entryErr)
@@ -760,7 +761,7 @@ func waitEntrypointExit(entry *managedProcess) {
 	log.Info("init: user entrypoint exited: code=%d err=%v", code, entryErr)
 	stopChildrenExcept(entry)
 	log.Info("init: exiting with entrypoint status %d", code)
-	os.Exit(code)
+	exit(code)
 }
 
 // initExitCode converts a delivered status into the container exit code,
@@ -779,7 +780,7 @@ func initExitCode(mp *managedProcess) int {
 // terminateInit performs the SIGTERM shutdown: forward TERM to the entrypoint
 // tree, stop the other children, then exit once the entrypoint is reaped
 // (SIGKILL after a bounded grace).
-func terminateInit(entry *managedProcess) {
+func terminateInit(entry *managedProcess, exit func(int)) {
 	if err := killGroup(entry.pid(), syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
 		log.Warn("init: SIGTERM entrypoint group: %v", err)
 	}
@@ -797,7 +798,7 @@ func terminateInit(entry *managedProcess) {
 		}
 	}
 	log.Info("init: exiting after SIGTERM shutdown")
-	os.Exit(initExitCode(entry))
+	exit(initExitCode(entry))
 }
 
 // stopChildrenExcept signals every other tracked child group with SIGTERM,

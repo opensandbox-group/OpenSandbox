@@ -51,6 +51,8 @@ Defines the complete lifecycle interfaces for creating, managing, and destroying
 - `GET /templates/{templateId}` - Get template status and artifact references
 - `DELETE /templates/{templateId}` - Delete a template
 
+On server startup, the Docker runtime checks the image for each snapshot still in `Creating`. If Docker confirms the image exists, the snapshot becomes `Ready`. If Docker confirms the image is missing, it becomes `Failed`. If the image lookup is unavailable, the snapshot stays in `Creating` and the server checks it again on the next startup.
+
 **Expiration updates:** `renew-expiration` sets `expiresAt` to the supplied future timestamp, which may be earlier than, equal to, or later than the current expiration. The configured `server.max_sandbox_timeout_seconds` applies only to `timeout` on creation; it does not cap expiration updates. See [Sandbox expiration](/getting-started/configuration#sandbox-expiration).
 
 **Validation errors:** A request that fails schema validation (a missing or out-of-range field, a malformed query or path parameter, or a body that is not valid JSON) returns `400` with the standard error body. `code` is `SANDBOX::INVALID_PARAMETER`, and `message` lists each failure as `<location>: <reason>`, joined by `; ` (for example `body.timeout: Input should be greater than or equal to 60`). Only the location and message of each failure are returned, not the submitted body. Earlier server releases returned `422` with a FastAPI `{"detail": [...]}` body instead.
@@ -166,7 +168,9 @@ On Linux, `GET /files/info`, `GET /files/search`, and `GET /directories/list` us
 
 The download routes serve a single satisfiable byte range as `206 Partial Content`. If a `Range` header contains multiple satisfiable byte ranges, the handler ignores the header and uses the whole-file response (`200 OK` for an unconditional request).
 
-A `Range` header rejected by the download handler returns `416` with JSON code `UNKNOWN` and message `invalid Range header: <header>`. A well-formed range starting past the end of a file retains the existing plain-text `416` response.
+A `Range` header rejected by the download handler returns `416` with JSON code `UNKNOWN` and message `invalid Range header: <header>`. A well-formed range selecting no bytes returns JSON `416` with code `UNKNOWN`, message `requested range not satisfiable: <header>`, and `Content-Range: bytes */<size>`.
+
+Conditional requests are honoured before the JSON `416`: a matching `If-Modified-Since` still returns `304 Not Modified`, while a stale or invalid `If-Range` makes the server ignore the `Range` header and return the full `200 OK` response. `If-None-Match: *` also returns `304 Not Modified`, and a failed `If-Unmodified-Since` or an unmatched `If-Match` returns `412 Precondition Failed`. A `Range` header with more than 200 specs is ignored and the server returns the full `200 OK` response. On an empty file, any otherwise valid `Range` header is ignored and the server returns `200 OK` with an empty body, except `bytes=-0`, which still returns `416`.
 
 **Directory Operations:**
 - `GET /directories/list` - List directory contents with optional depth control
@@ -184,7 +188,7 @@ A `Range` header rejected by the download handler returns `416` with JSON code `
 - `GET /session/{sessionId}` - Get isolated session state
 - `DELETE /session/{sessionId}` - Delete an isolated session
 - `POST /session/{sessionId}/run` - Run a command in an isolated session (foreground SSE or background execution)
-- `GET/DELETE /session/{sessionId}/runs/{runId}` - Get status or interrupt an isolated run
+- `GET /session/{sessionId}/runs/{runId}` - Get the status of a background isolated run
 - `GET /session/{sessionId}/runs/{runId}/logs` - Retrieve isolated run logs
 - `GET /session/{sessionId}/files/info` - Get file information
 - `GET /session/{sessionId}/files/download` - Download a file
@@ -198,7 +202,7 @@ A `Range` header rejected by the download handler returns `416` with JSON code `
 - `POST /session/{sessionId}/directories` - Create directories
 - `DELETE /session/{sessionId}/directories` - Delete directories
 
-`GET /session/{sessionId}/diff` and `POST /session/{sessionId}/commit` appear in the contract but are not implemented in the current execd: both return `503` with a not-supported error, and capabilities report `diff_supported: false` and `commit_supported: false`. Check `/v1/isolated/capabilities` before using runtime-dependent isolation features.
+Check `/v1/isolated/capabilities` before using runtime-dependent isolation features.
 
 ### 4. egress-api.yaml
 
