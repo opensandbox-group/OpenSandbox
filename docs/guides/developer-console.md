@@ -20,6 +20,7 @@ This guide is the **published entry point**. Local setup, frontend notes, and Ku
 [OSEP-0006](https://github.com/opensandbox-group/OpenSandbox/blob/main/oseps/0006-developer-console.md) describes a phased console and server-side auth. The in-tree implementation is a **BFF adjunct**:
 
 - Tenant **API keys** and **`BFF_ADMIN_TOKEN`** stay on the server/BFF; the SPA uses **httpOnly cookies**.
+- The BFF refuses shell WebSocket handshakes and `POST`/`PUT`/`PATCH`/`DELETE` requests whose `Origin` is neither listed in **`BFF_CORS_ORIGINS`** nor the host the request was sent to, so a page on a sibling subdomain or port (for example a sandbox app behind the wildcard ingress) cannot use the session cookie.
 - **Sandbox history / usage analytics** (PostgreSQL) are planned for a later release; the MVP console uses the Lifecycle API only.
 
 ## High-level layout
