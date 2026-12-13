@@ -900,8 +900,7 @@ class PVC(BaseModel):
         description=(
             "When true, the volume is removed when the sandbox is "
             "deleted. Only applies to volumes that were created by the server "
-            "on this request; pre-existing volumes are never removed. "
-            "Docker TTL expiration retains named volumes for operator verification. For "
+            "on this request; pre-existing volumes are never removed. For "
             "Kubernetes, the resulting PVC delete then triggers the bound PV's "
             "StorageClass reclaim policy (Retain/Delete)."
         ),

@@ -347,7 +347,6 @@ export interface PVC extends Record<string, unknown> {
   /**
    * When true, the auto-created volume (Docker named volume or Kubernetes PVC)
    * is removed on sandbox deletion. Pre-existing volumes are never removed.
-   * Docker TTL expiration retains named volumes for operator verification.
    */
   deleteOnSandboxTermination?: boolean;
   /**

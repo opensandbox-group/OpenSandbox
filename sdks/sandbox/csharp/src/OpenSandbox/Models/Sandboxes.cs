@@ -720,7 +720,6 @@ public class PVC
     /// <summary>
     /// Gets or sets whether the auto-created volume (Docker named volume or Kubernetes PVC)
     /// should be removed on sandbox deletion. Pre-existing volumes are never removed.
-    /// Docker TTL expiration retains named volumes for operator verification.
     /// </summary>
     [JsonPropertyName("deleteOnSandboxTermination")]
     public bool? DeleteOnSandboxTermination { get; set; }
