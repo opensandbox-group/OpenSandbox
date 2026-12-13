@@ -280,10 +280,11 @@ func TestHTTPSFrameAndHappyPath(t *testing.T) {
 	envelope := `{"headers":{"X-Test-Signature":"abc","authorization":"Bearer test-spi-signer"},"redactions":{"X-Test-Signature":["abc"]}}`
 	endpoint, tlsConfig := startEnvelopeServer(t, http.StatusOK, envelope, &captured)
 	client, err := NewResolverClient(ResolverClientOptions{
-		Endpoint:        endpoint + "/egress-resolver",
-		Timeout:         time.Second,
-		MaxConcurrency:  1,
-		TLSClientConfig: tlsConfig,
+		Endpoint:           endpoint + "/egress-resolver",
+		Timeout:            time.Second,
+		MaxConcurrency:     1,
+		TLSClientConfig:    tlsConfig,
+		CredentialProvider: testPoolCredentialProvider(t),
 	})
 	require.NoError(t, err)
 
@@ -316,7 +317,7 @@ func TestResolveHeaderlessFrameWireShape(t *testing.T) {
 	// nil must serialize as {} — a contract-compliant resolver rejects null.
 	var captured capturedRequest
 	endpoint, tlsConfig := startEnvelopeServer(t, http.StatusOK, `{"headers":{}}`, &captured)
-	client, err := NewResolverClient(ResolverClientOptions{Endpoint: endpoint, Timeout: time.Second, MaxConcurrency: 1, TLSClientConfig: tlsConfig})
+	client, err := NewResolverClient(ResolverClientOptions{Endpoint: endpoint, Timeout: time.Second, MaxConcurrency: 1, TLSClientConfig: tlsConfig, CredentialProvider: testPoolCredentialProvider(t)})
 	require.NoError(t, err)
 	input := resolverTestInput()
 	input.Request.Headers = nil
@@ -393,7 +394,7 @@ func TestResolverDeniedLimits(t *testing.T) {
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			endpoint, tlsConfig := startEnvelopeServer(t, http.StatusOK, testCase.body, nil)
-			client, err := NewResolverClient(ResolverClientOptions{Endpoint: endpoint, Timeout: 2 * time.Second, MaxConcurrency: 1, TLSClientConfig: tlsConfig})
+			client, err := NewResolverClient(ResolverClientOptions{Endpoint: endpoint, Timeout: 2 * time.Second, MaxConcurrency: 1, TLSClientConfig: tlsConfig, CredentialProvider: testPoolCredentialProvider(t)})
 			require.NoError(t, err)
 			_, err = client.Resolve(context.Background(), resolverTestInput())
 			resolverErr := requireKind(t, err, ResolverDenied)
@@ -406,7 +407,7 @@ func TestResolverDeniedResponseTooLarge(t *testing.T) {
 	// A 200 body over the 64KiB cap is a per-request denial.
 	large := `{"headers":{"x-a":"` + strings.Repeat("v", maxResolverResponseBytes) + `"}}`
 	endpoint, tlsConfig := startEnvelopeServer(t, http.StatusOK, large, nil)
-	client, err := NewResolverClient(ResolverClientOptions{Endpoint: endpoint, Timeout: 5 * time.Second, MaxConcurrency: 1, TLSClientConfig: tlsConfig})
+	client, err := NewResolverClient(ResolverClientOptions{Endpoint: endpoint, Timeout: 5 * time.Second, MaxConcurrency: 1, TLSClientConfig: tlsConfig, CredentialProvider: testPoolCredentialProvider(t)})
 	require.NoError(t, err)
 	_, err = client.Resolve(context.Background(), resolverTestInput())
 	resolverErr := requireKind(t, err, ResolverDenied)
@@ -424,7 +425,7 @@ func TestResolverInvalidAndRejectedClasses(t *testing.T) {
 		{"unknownField", http.StatusOK, `{"headers":{},"extra":1}`, ResolverInvalidResponse},
 		{"wrongContentType", http.StatusOK, `{"headers":{}}`, ResolverInvalidResponse},
 		{"serverError", http.StatusServiceUnavailable, `{"error":"resolution_refused"}`, ResolverRejected},
-		{"unauthorized", http.StatusUnauthorized, `{"error":"unauthorized"}`, ResolverRejected},
+		{"unauthorized", http.StatusUnauthorized, `{"error":"unauthorized"}`, ResolverCallerAuthRejected},
 		{"notFound", http.StatusNotFound, `{"error":"not_found"}`, ResolverRejected},
 		{"redirectNotFollowed", http.StatusFound, "", ResolverRejected},
 	}
@@ -448,11 +449,11 @@ func TestResolverInvalidAndRejectedClasses(t *testing.T) {
 			server.StartTLS()
 			defer server.Close()
 			tlsConfig := server.Client().Transport.(*http.Transport).TLSClientConfig
-			client, err := NewResolverClient(ResolverClientOptions{Endpoint: server.URL, Timeout: 2 * time.Second, MaxConcurrency: 1, TLSClientConfig: tlsConfig})
+			client, err := NewResolverClient(ResolverClientOptions{Endpoint: server.URL, Timeout: 2 * time.Second, MaxConcurrency: 1, TLSClientConfig: tlsConfig, CredentialProvider: testPoolCredentialProvider(t)})
 			require.NoError(t, err)
 			_, err = client.Resolve(context.Background(), resolverTestInput())
 			resolverErr := requireKind(t, err, testCase.kind)
-			if testCase.kind == ResolverRejected {
+			if testCase.kind == ResolverRejected || testCase.kind == ResolverCallerAuthRejected {
 				require.Equal(t, testCase.status, resolverErr.Status)
 			}
 		})
@@ -471,7 +472,7 @@ func TestResolveTimeoutClass(t *testing.T) {
 	defer close(release)
 	tlsConfig := server.Client().Transport.(*http.Transport).TLSClientConfig
 
-	client, err := NewResolverClient(ResolverClientOptions{Endpoint: server.URL, Timeout: 100 * time.Millisecond, MaxConcurrency: 1, TLSClientConfig: tlsConfig})
+	client, err := NewResolverClient(ResolverClientOptions{Endpoint: server.URL, Timeout: 100 * time.Millisecond, MaxConcurrency: 1, TLSClientConfig: tlsConfig, CredentialProvider: testPoolCredentialProvider(t)})
 	require.NoError(t, err)
 
 	start := time.Now()
@@ -489,7 +490,7 @@ func TestResolveCallerDeadlineHonored(t *testing.T) {
 	server.StartTLS()
 	defer server.Close()
 	tlsConfig := server.Client().Transport.(*http.Transport).TLSClientConfig
-	client, err := NewResolverClient(ResolverClientOptions{Endpoint: server.URL, Timeout: 10 * time.Second, MaxConcurrency: 1, TLSClientConfig: tlsConfig})
+	client, err := NewResolverClient(ResolverClientOptions{Endpoint: server.URL, Timeout: 10 * time.Second, MaxConcurrency: 1, TLSClientConfig: tlsConfig, CredentialProvider: testPoolCredentialProvider(t)})
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
@@ -519,7 +520,7 @@ func TestResolverMaxConcurrencyBounded(t *testing.T) {
 	defer server.Close()
 	tlsConfig := server.Client().Transport.(*http.Transport).TLSClientConfig
 
-	client, err := NewResolverClient(ResolverClientOptions{Endpoint: server.URL, Timeout: 5 * time.Second, MaxConcurrency: 1, TLSClientConfig: tlsConfig})
+	client, err := NewResolverClient(ResolverClientOptions{Endpoint: server.URL, Timeout: 5 * time.Second, MaxConcurrency: 1, TLSClientConfig: tlsConfig, CredentialProvider: testPoolCredentialProvider(t)})
 	require.NoError(t, err)
 
 	const calls = 4
@@ -546,7 +547,7 @@ func TestResolverClientInterfaceContract(t *testing.T) {
 	// redactions.
 	envelope := `{"headers":{"X-Signature":"sig","X-Token":"tok"},"redactions":{"X-Signature":["sig"]}}`
 	endpoint, tlsConfig := startEnvelopeServer(t, http.StatusOK, envelope, nil)
-	client, err := NewResolverClient(ResolverClientOptions{Endpoint: endpoint, Timeout: time.Second, MaxConcurrency: 1, TLSClientConfig: tlsConfig})
+	client, err := NewResolverClient(ResolverClientOptions{Endpoint: endpoint, Timeout: time.Second, MaxConcurrency: 1, TLSClientConfig: tlsConfig, CredentialProvider: testPoolCredentialProvider(t)})
 	require.NoError(t, err)
 	decision, err := client.Resolve(context.Background(), resolverTestInput())
 	require.NoError(t, err)

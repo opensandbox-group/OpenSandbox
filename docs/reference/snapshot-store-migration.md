@@ -1,27 +1,17 @@
 ---
 title: Snapshot Store Migration
-description: Migration guide for switching the server snapshot store from SQLite to PostgreSQL.
+description: Migrate existing server snapshot catalog records from SQLite to PostgreSQL using opensandbox-server migrate-snapshots.
 ---
 
-# Snapshot Store Migration Guide
+# Snapshot Store Migration
 
-Feature: [#1653](https://github.com/opensandbox-group/OpenSandbox/pull/1653)
+By default, `opensandbox-server` stores snapshot catalog records in local SQLite (`~/.opensandbox/opensandbox.db`). Switching `[store].type` to `"postgresql"` starts with a clean PostgreSQL catalog and does not automatically read your old SQLite file ([PR #1653](https://github.com/opensandbox-group/OpenSandbox/pull/1653)).
 
-## Background
+Use `opensandbox-server migrate-snapshots` to copy existing snapshot metadata from SQLite into PostgreSQL before switching `[store]`.
 
-The server persists the public snapshot catalog in a configurable store. SQLite is the default backend; the PostgreSQL backend is opt-in for operators that need external persistence. The PostgreSQL backend does **not** read an existing SQLite database, so a server switched from `store.type = "sqlite"` to `store.type = "postgresql"` starts with an empty snapshot catalog.
+## 1. Stop Snapshot Writes & Run Dry-Run
 
-Use the `migrate-snapshots` command to copy existing snapshot records from SQLite to PostgreSQL before switching the store type.
-
-## Before you start
-
-- Stop the server (or at least stop issuing snapshot requests) so the source SQLite database is not modified while it is read.
-- The target PostgreSQL database must be reachable and the configured role must be able to create the `snapshots` table.
-- Run the command against the same target database the server will use after the switch.
-
-## Migrate
-
-Dry-run first to see what would be copied:
+Pause snapshot creation (or stop `opensandbox-server`) so the source SQLite database stays quiescent, then preview the migration with `--dry-run` (opens SQLite read-only and performs zero writes on PostgreSQL):
 
 ```bash
 opensandbox-server migrate-snapshots \
@@ -30,44 +20,31 @@ opensandbox-server migrate-snapshots \
   --dry-run
 ```
 
-Then run the migration:
+## 2. Copy Snapshot Records
+
+Run without `--dry-run` to create the `snapshots` schema (if absent) and copy records idempotently:
 
 ```bash
 opensandbox-server migrate-snapshots \
   --from ~/.opensandbox/opensandbox.db \
   --to postgresql://user:password@localhost:5432/opensandbox
+# → Snapshots migrated: total=42, migrated=42, skipped=0
 ```
 
-The command prints a summary:
+Existing snapshot IDs in PostgreSQL are skipped automatically, making re-runs safe (`migrated=0, skipped=42`), and naive UTC timestamps from SQLite are normalized to UTC `TIMESTAMPTZ`.
 
-```text
-Snapshots migrated: total=42, migrated=42, skipped=0
-```
+## 3. Switch Server Configuration & Verify
 
-## Behavior
-
-- Records whose id already exists in PostgreSQL are skipped, so the command can be re-run safely. A repeated run reports `migrated=0` and `skipped=42`.
-- `--dry-run` reports the counts without writing anything, including without creating the PostgreSQL `snapshots` table, so it works with read-only target credentials.
-- The source SQLite database is opened read-only and is never modified, so a backup on a read-only mount can be migrated.
-- The PostgreSQL schema is created only on a real migration run, when the table does not already exist.
-- Timestamps stored as naive UTC in SQLite are written as `TIMESTAMPTZ` in UTC.
-
-## Switch the server
-
-After migration, update the server configuration:
+Update your server TOML (injecting `OPENSANDBOX_STORE_POSTGRESQL_DSN` via environment variable or Kubernetes Secret in production — see [Kubernetes Deployment](/deployment/#use-postgresql-for-server-persistence)) and restart `opensandbox-server`:
 
 ```toml
 [store]
 type = "postgresql"
-
-[store.postgresql]
-# In production, inject the DSN with OPENSANDBOX_STORE_POSTGRESQL_DSN instead.
-dsn = "postgresql://user:password@localhost:5432/opensandbox"
 ```
 
-Restart the server. Snapshot lookups and restore requests now read the shared PostgreSQL catalog, including the migrated records.
+Verify that migrated snapshots appear and restore cleanly:
 
-## Verify
-
-- `GET /v1/sandboxes/{id}/snapshots` returns the migrated snapshot records.
-- Restoring a sandbox with an existing `snapshotId` succeeds.
+```bash
+osb snapshot list -o json
+osb sandbox create --snapshot-id <migrated-snapshot-id> -o json
+```

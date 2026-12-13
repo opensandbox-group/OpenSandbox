@@ -79,6 +79,38 @@ func TestCommandTimeoutClassification(t *testing.T) {
 	}
 }
 
+// A background command killed at its deadline reports the timeout in its
+// status, as a foreground one does.
+func TestBackgroundCommandTimeoutClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		code      string
+		timeout   time.Duration
+		wantError string
+	}{
+		{"deadline", "sleep 30", 100 * time.Millisecond, "command timed out after 100ms: signal: killed"},
+		{"signal_exit", "kill -KILL $$", 5 * time.Second, "signal: killed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewController("", "")
+			var session string
+			req := &ExecuteCodeRequest{Language: BackgroundCommand, Code: tc.code, Timeout: tc.timeout}
+			req.SetDefaultHooks()
+			req.Hooks.OnExecuteInit = func(id string) { session = id }
+			require.NoError(t, c.Execute(req))
+
+			var status *CommandStatus
+			require.Eventually(t, func() bool {
+				var err error
+				status, err = c.GetCommandStatus(session)
+				return err == nil && !status.Running
+			}, 5*time.Second, 10*time.Millisecond)
+			require.Equal(t, tc.wantError, status.Error)
+			require.Equal(t, -1, *status.ExitCode)
+		})
+	}
+}
+
 func TestCommandCancellationIsNotTimeout(t *testing.T) {
 	for _, action := range []string{"cancel", "external_kill", "interrupt"} {
 		t.Run(action, func(t *testing.T) {

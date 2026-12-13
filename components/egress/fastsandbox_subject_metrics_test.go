@@ -544,9 +544,8 @@ func TestFastSandboxSubjectMetricsInstallQueueWait(t *testing.T) {
 	before := export.installQueue()["install"]
 	require.EqualValues(t, 2, before.GetCount(), "B's setup and A's dispatch")
 
-	oldACK, newACK := make(chan bool, 1), make(chan bool, 1)
 	s.mu.Lock()
-	s.enqueueSubjectSnapshotLocked(subj, fence, oldACK)
+	oldIntent := s.recordSubjectSnapshotLocked(subj, fence)
 	entry := s.subjectDrain.queue.installs[subj]
 	if entry == nil {
 		s.mu.Unlock()
@@ -554,14 +553,19 @@ func TestFastSandboxSubjectMetricsInstallQueueWait(t *testing.T) {
 	}
 	entry.Value.(*fastSandboxSubjectIntent).enqueuedAt = time.Now().Add(-time.Hour)
 	start := time.Now()
-	current := s.enqueueSubjectSnapshotLocked(subj, fence, newACK)
+	current := s.recordSubjectSnapshotLocked(subj, fence)
 	enqueued := time.Now()
 	s.mu.Unlock()
-	require.Len(t, oldACK, 1, "coalescing must notify the old writer immediately")
-	require.False(t, <-oldACK, "coalescing finishes the superseded writer")
+	oldDone := make(chan bool, 1)
+	go func() { oldDone <- s.awaitVaultWriteACK(context.Background(), oldIntent) }()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	require.False(t, s.awaitVaultWriteACK(ctx, current))
+	select {
+	case ok := <-oldDone:
+		t.Fatalf("coalesced writer returned early with %v before proxy confirmation", ok)
+	case <-time.After(30 * time.Millisecond):
+	}
 
 	reconciles := export.collect()["install/indeterminate"]
 	export.waitFor(func(c map[string]int64) bool { return c["install/indeterminate"] > reconciles })
@@ -569,11 +573,12 @@ func TestFastSandboxSubjectMetricsInstallQueueWait(t *testing.T) {
 	held := time.Since(enqueued)
 	close(fault.release)
 	select {
-	case ok := <-newACK:
-		require.True(t, ok, "B must acknowledge its surviving snapshot")
+	case ok := <-oldDone:
+		require.True(t, ok, "coalescing must confirm superseded writers once the superseding snapshot is acknowledged")
 	case <-time.After(5 * time.Second):
-		t.Fatal("B did not acknowledge its snapshot")
+		t.Fatal("B did not acknowledge its coalesced snapshot")
 	}
+	require.True(t, s.awaitVaultWriteACK(context.Background(), current), "B must acknowledge its surviving snapshot")
 	upperBound := time.Since(start)
 	after := export.installQueue()["install"]
 	require.Equal(t, before.GetCount()+1, after.GetCount())
@@ -658,25 +663,23 @@ func TestFastSandboxSubjectMetricsLifecycleClassification(t *testing.T) {
 		require.Equal(t, 200, doAction(t, s, bindBody(t, "valid", "10.0.0.9", "r2", "a2", 1, nil)).Code)
 		snapshot := latestSubjectSnapshot(t, s, "valid")
 		waitSubjectInstalled(t, h, lifecycleTarget(t, "valid", "r2", "a2"), snapshot)
-		staleACK, missingACK := make(chan bool, 1), make(chan bool, 1)
 		subj := subject.FromSandboxUID("valid")
 		old := subject.Fencing{RuntimeInstanceID: "old", AttachmentID: "old"}
 		missing := subject.FromSandboxUID("missing-installer")
 		d := s.subjectDrain
 		s.mu.Lock()
 		// Inject stale-at-dequeue and current-but-without-installer intents.
-		d.enqueueInstallLocked(fastSandboxSubjectIntent{subj: subj, fence: old, target: mustSubjectTarget(subj, old), snapshot: snapshot, writeACK: staleACK})
+		staleIntent := d.enqueueInstallLocked(fastSandboxSubjectIntent{subj: subj, fence: old, target: mustSubjectTarget(subj, old), epoch: d.current, snapshot: snapshot})
 		d.fences[missing] = old
-		d.enqueueInstallLocked(fastSandboxSubjectIntent{subj: missing, fence: old, target: mustSubjectTarget(missing, old), snapshot: snapshot, writeACK: missingACK})
+		missingIntent := d.enqueueInstallLocked(fastSandboxSubjectIntent{subj: missing, fence: old, target: mustSubjectTarget(missing, old), epoch: d.current, snapshot: snapshot})
 		s.mu.Unlock()
-		for _, ack := range []chan bool{staleACK, missingACK} {
-			select {
-			case ok := <-ack:
-				require.False(t, ok)
-			case <-time.After(5 * time.Second):
-				t.Fatal("worker did not discard an unschedulable snapshot")
-			}
-		}
+		require.False(t, s.awaitVaultWriteACK(context.Background(), staleIntent))
+		require.False(t, s.awaitVaultWriteACK(context.Background(), missingIntent))
+		require.Eventually(t, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return d.queue.fifo.Len() == 0 && d.installFailed[missing]
+		}, 5*time.Second, 10*time.Millisecond, "worker did not discard an unschedulable snapshot")
 		require.EqualValues(t, 1, export.installQueue()["install"].GetCount())
 	})
 	t.Run("pending-then-confirmed", func(t *testing.T) {
