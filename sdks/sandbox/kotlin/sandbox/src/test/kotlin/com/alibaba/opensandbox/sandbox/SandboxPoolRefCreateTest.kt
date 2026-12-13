@@ -150,6 +150,52 @@ class SandboxPoolRefCreateTest {
     }
 
     @Test
+    fun `snapshot create serializes default inherit and partial override resource limits`() {
+        val cases =
+            listOf<Pair<(ConnectionConfig) -> Sandbox.Builder, Map<String, String>?>>(
+                { config: ConnectionConfig -> Sandbox.builder().snapshotId("snap-123").connectionConfig(config) } to
+                    mapOf("cpu" to "1", "memory" to "2Gi"),
+                { config: ConnectionConfig -> Sandbox.builder().rootfsSnapshot("snap-123").connectionConfig(config) } to null,
+                { config: ConnectionConfig ->
+                    Sandbox.builder().rootfsSnapshot("snap-123").entrypoint("sleep", "10").connectionConfig(config)
+                } to null,
+                { config: ConnectionConfig ->
+                    Sandbox.builder().rootfsSnapshot("snap-123", mapOf("memory" to "4Gi")).connectionConfig(config)
+                } to mapOf("memory" to "4Gi"),
+            )
+
+        for ((makeBuilder, expectedLimits) in cases) {
+            MockWebServer().use { server ->
+                server.start()
+                server.enqueue(
+                    MockResponse()
+                        .setResponseCode(202)
+                        .setBody(
+                            """
+                            {"id":"allocated-id","status":{"state":"Running"},
+                            "createdAt":"2026-01-01T00:00:00Z","entrypoint":[]}
+                            """.trimIndent().replace("\n", ""),
+                        ),
+                )
+                server.enqueue(MockResponse().setBody("""{"endpoint":"localhost:${server.port}","headers":{}}"""))
+                server.enqueue(MockResponse().setBody("""{"endpoint":"localhost:${server.port}","headers":{}}"""))
+
+                val config = ConnectionConfig.builder().domain(server.url("/").toString()).disableMetrics().build()
+                makeBuilder(config).skipHealthCheck().build().close()
+
+                val body = Json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+                assertEquals("snap-123", body["snapshotId"]!!.jsonPrimitive.content)
+                if (expectedLimits == null) {
+                    assertFalse("resourceLimits" in body)
+                } else {
+                    val actual = body["resourceLimits"]!!.jsonObject.mapValues { it.value.jsonPrimitive.content }
+                    assertEquals(expectedLimits, actual)
+                }
+            }
+        }
+    }
+
+    @Test
     fun `invalid startup sources fail before HTTP`() {
         MockWebServer().use { server ->
             server.start()

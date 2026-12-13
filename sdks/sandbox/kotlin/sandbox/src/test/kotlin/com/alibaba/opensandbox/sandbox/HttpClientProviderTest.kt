@@ -228,4 +228,98 @@ class HttpClientProviderTest {
             }
         }
     }
+
+    @Test
+    fun `cross-origin redirect strips every protected OpenSandbox header`() {
+        MockWebServer().use { target ->
+            MockWebServer().use { source ->
+                target.enqueue(MockResponse().setBody("ok"))
+                source.enqueue(
+                    MockResponse()
+                        .setResponseCode(302)
+                        .setHeader("Location", target.url("/final")),
+                )
+
+                HttpClientProvider(ConnectionConfig.builder().build()).use { provider ->
+                    val request =
+                        Request.Builder()
+                            .url(source.url("/ping"))
+                            .header("OPEN-SANDBOX-API-KEY", "tenant-key")
+                            .header("OpenSandbox-Secure-Access", "secure-token")
+                            .header(EXECD_ACCESS_TOKEN_HEADER, "endpoint-secret")
+                            .build()
+                    provider.httpClient.newCall(request).execute().use { response ->
+                        assertEquals(200, response.code)
+                    }
+                }
+
+                // The origin that received the credentials still authenticates with them.
+                val first = source.takeRequest()
+                assertEquals("tenant-key", first.getHeader("OPEN-SANDBOX-API-KEY"))
+                assertEquals("secure-token", first.getHeader("OpenSandbox-Secure-Access"))
+                assertEquals("endpoint-secret", first.getHeader(EXECD_ACCESS_TOKEN_HEADER))
+                // The redirect target never receives any protected header.
+                val redirected = target.takeRequest()
+                assertNull(redirected.getHeader("OPEN-SANDBOX-API-KEY"))
+                assertNull(redirected.getHeader("OpenSandbox-Secure-Access"))
+                assertNull(redirected.getHeader(EXECD_ACCESS_TOKEN_HEADER))
+            }
+        }
+    }
+
+    @Test
+    fun `same-origin redirect keeps every protected OpenSandbox header`() {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/final"))
+            server.enqueue(MockResponse().setBody("ok"))
+
+            HttpClientProvider(ConnectionConfig.builder().build()).use { provider ->
+                val request =
+                    Request.Builder()
+                        .url(server.url("/ping"))
+                        .header("OPEN-SANDBOX-API-KEY", "tenant-key")
+                        .header("OpenSandbox-Secure-Access", "secure-token")
+                        .header(EXECD_ACCESS_TOKEN_HEADER, "endpoint-secret")
+                        .build()
+                provider.httpClient.newCall(request).execute().use { response ->
+                    assertEquals(200, response.code)
+                }
+            }
+
+            repeat(2) {
+                val recorded = server.takeRequest()
+                assertEquals("tenant-key", recorded.getHeader("OPEN-SANDBOX-API-KEY"))
+                assertEquals("secure-token", recorded.getHeader("OpenSandbox-Secure-Access"))
+                assertEquals("endpoint-secret", recorded.getHeader(EXECD_ACCESS_TOKEN_HEADER))
+            }
+        }
+    }
+
+    @Test
+    fun `cross-origin redirect keeps unrelated custom headers`() {
+        MockWebServer().use { target ->
+            MockWebServer().use { source ->
+                target.enqueue(MockResponse().setBody("ok"))
+                source.enqueue(
+                    MockResponse()
+                        .setResponseCode(302)
+                        .setHeader("Location", target.url("/final")),
+                )
+
+                HttpClientProvider(ConnectionConfig.builder().build()).use { provider ->
+                    val request =
+                        Request.Builder()
+                            .url(source.url("/ping"))
+                            .header("X-Custom", "keep-me")
+                            .build()
+                    provider.httpClient.newCall(request).execute().use { response ->
+                        assertEquals(200, response.code)
+                    }
+                }
+
+                source.takeRequest()
+                assertEquals("keep-me", target.takeRequest().getHeader("X-Custom"))
+            }
+        }
+    }
 }

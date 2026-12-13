@@ -315,7 +315,7 @@ kubectl --context "$OSB_QEMU_CONTEXT" get nodes
 kubectl --context "$OSB_QEMU_CONTEXT" -n opensandbox-system \
   rollout status deployment/opensandbox-controller-manager
 kubectl --context "$OSB_QEMU_CONTEXT" apply \
-  -f kubernetes/config/samples/alibaba/qemu-vmstate/standalone.yaml
+  -f kubernetes/config/samples/qemu-vmstate/standalone.yaml
 kubectl --context "$OSB_QEMU_CONTEXT" -n "$OSB_QEMU_NAMESPACE" \
   wait --for=condition=Ready pod/"$OSB_QEMU_POD" --timeout=180s
 ```
@@ -456,7 +456,7 @@ All assertions must return zero. The Pod UID must change, the Guest boot ID must
 
 ```bash
 kubectl --context "$OSB_QEMU_CONTEXT" delete \
-  -f kubernetes/config/samples/alibaba/qemu-vmstate/standalone.yaml
+  -f kubernetes/config/samples/qemu-vmstate/standalone.yaml
 ```
 
 ### Manual validation with a Pool
@@ -465,7 +465,7 @@ Create the Pool first and wait for its warm QEMU Pod. Then create a `BatchSandbo
 
 ```bash
 kubectl --context "$OSB_QEMU_CONTEXT" apply \
-  -f kubernetes/config/samples/alibaba/qemu-vmstate/pool.yaml
+  -f kubernetes/config/samples/qemu-vmstate/pool.yaml
 kubectl --context "$OSB_QEMU_CONTEXT" -n "$OSB_QEMU_NAMESPACE" \
   get pool qemu-pool -w
 ```
@@ -474,7 +474,7 @@ After the Pool reports ready capacity, stop the watch and run:
 
 ```bash
 kubectl --context "$OSB_QEMU_CONTEXT" apply \
-  -f kubernetes/config/samples/alibaba/qemu-vmstate/pooled-sandbox.yaml
+  -f kubernetes/config/samples/qemu-vmstate/pooled-sandbox.yaml
 kubectl --context "$OSB_QEMU_CONTEXT" -n "$OSB_QEMU_NAMESPACE" \
   get batchsandbox qemu-pooled -w
 ```
@@ -521,9 +521,9 @@ Clean up the Pool example without deleting the Kind cluster:
 
 ```bash
 kubectl --context "$OSB_QEMU_CONTEXT" delete \
-  -f kubernetes/config/samples/alibaba/qemu-vmstate/pooled-sandbox.yaml
+  -f kubernetes/config/samples/qemu-vmstate/pooled-sandbox.yaml
 kubectl --context "$OSB_QEMU_CONTEXT" delete \
-  -f kubernetes/config/samples/alibaba/qemu-vmstate/pool.yaml
+  -f kubernetes/config/samples/qemu-vmstate/pool.yaml
 ```
 
 ## Troubleshooting

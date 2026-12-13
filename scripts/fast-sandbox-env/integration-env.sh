@@ -2782,35 +2782,7 @@ VOLUMES
 			{ print }
 		' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
 	else
-		grep -v '^# @OCI_FASTLET_\|^# @GUEST_KERNEL_' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
-	fi
-	# Guest-kernel fragment (FSEP-0001): cold-boot restore resolves the
-	# kernel on the node under /usr/local/share/firecracker, so the fastlet
-	# mounts the staged node copy (rootfs_only_kernel_up). Inert for Full
-	# snapshots — the restore path is the only consumer. Staged on the OCI
-	# lane only in this environment; native-only stacks (OCI_STACK=0) skip
-	# it together with the native rootfs-only snapshot verify.
-	if [[ "$OCI_STACK" == 1 ]]; then
-		local gk_mounts gk_volumes
-		gk_mounts="$(cat <<'MOUNTS'
-        - name: guest-kernel
-          mountPath: /usr/local/share/firecracker/vmlinux.bin
-MOUNTS
-)"
-		gk_volumes="$(cat <<'VOLUMES'
-      - name: guest-kernel
-        hostPath:
-          path: /var/lib/fast-sandbox-env/vmlinux.bin
-          type: File
-VOLUMES
-)"
-		gk_mounts="$gk_mounts" gk_volumes="$gk_volumes" awk '
-			/^# @GUEST_KERNEL_MOUNTS@$/ { printf "%s\n", ENVIRON["gk_mounts"]; next }
-			/^# @GUEST_KERNEL_VOLUMES@$/ { printf "%s\n", ENVIRON["gk_volumes"]; next }
-			{ print }
-		' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
-	else
-		grep -v '^# @GUEST_KERNEL_' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
+		grep -v '^# @OCI_FASTLET_' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
 	fi
 	# Leftover-token guard: match only value positions (key: ...@T@...),
 	# never the header comments that document the tokens themselves.
@@ -4863,39 +4835,6 @@ idle_e2e() {
 	uv run pytest tests/test_fsb_idle_pause_e2e.py
 }
 
-# --- FSEP-0001 guest-kernel staging (OCI lane) --------------------------------
-#
-# The only env-side prerequisite left: cold-boot restore resolves the guest
-# kernel on the node under /usr/local/share/firecracker (the manifest's
-# kernel.version is the builder's default vmlinux.bin filename), so the
-# builder image's kernel is extracted onto every kind node and hostPath-
-# mounted into fastlets. Everything else is deployment-derived upstream
-# (fast-sandbox#185): the capture qualification reads the kernel digest from
-# the template's boot provenance, the overlaybd digest + storage revision
-# from the deployed oci-tools bundle, and the VMM digest from the managed
-# selection; the node daemon self-attests the running ublkd process without
-# a configured digest. All of this is inert for Full snapshots.
-
-ROOTFS_KERNEL_HOST_DIR="/var/lib/fast-sandbox-env"
-
-rootfs_only_kernel_up() {
-	[[ "$OCI_STACK" == 1 ]] || return 0
-	log "rootfs-only: staging the guest kernel from $IMG_BUILDER onto every node"
-	local cid
-	cid="$(docker create --entrypoint /bin/true "$IMG_BUILDER" 2>/dev/null)" \
-		|| die "rootfs kernel staging: cannot create a container from $IMG_BUILDER"
-	docker cp "$cid:/usr/local/share/firecracker/vmlinux.bin" "$WORK/vmlinux.bin" >/dev/null \
-		|| { docker rm "$cid" >/dev/null 2>&1 || true; die "rootfs kernel staging: extraction from $IMG_BUILDER failed"; }
-	docker rm "$cid" >/dev/null 2>&1 || true
-	local node
-	for node in $(kind get nodes --name "$KIND_CLUSTER" 2>/dev/null); do
-		docker exec "$node" mkdir -p "$ROOTFS_KERNEL_HOST_DIR"
-		docker cp "$WORK/vmlinux.bin" "$node:$ROOTFS_KERNEL_HOST_DIR/vmlinux.bin" >/dev/null \
-			|| die "rootfs kernel staging: kernel placement on node $node failed"
-	done
-	pass "rootfs-only: guest kernel staged on $(kind get nodes --name "$KIND_CLUSTER" 2>/dev/null | wc -l | tr -d ' ') node(s)"
-}
-
 # --- verify actions (native / overlaybd) --------------------------------------
 
 require_live_stack() {
@@ -5061,13 +5000,14 @@ verify_overlaybd() {
 	credential_bound_stage "credential-bound interception verify (overlaybd template, OSEP-0023)" "$OCI_TEMPLATE_ID"
 	run_stage "idle-pause / wake-on-access verify (overlaybd template)" idle_pause_verify "$OCI_TEMPLATE_ID"
 	run_stage "snapshot verify (overlaybd template)" snapshot_verify "$OCI_TEMPLATE_ID"
-	# Rootfs-only verify (FSEP-0001), default-on: the fastlet-side kernel is
-	# staged by the up chain (rootfs_only_kernel_up), the capture
-	# qualification is deployment-derived upstream (fast-sandbox#185), and
-	# capture runs on the managed Firecracker 1.17.0 the pinned stack
-	# installs. The historically failing final recovery step (thaw after
-	# plain Pause -> Resume timed out over guest-control vsock on the
-	# legacy v1.16.1 capture version, fast-sandbox#187) is no longer
+	# Rootfs-only verify (FSEP-0001), default-on: guest kernels are
+	# distributed onto every node by firecracker-runtime into
+	# /opt/fast-sandbox/firecracker/kernels (mounted via firecracker.kernelPath,
+	# fast-sandbox#327), the capture qualification is deployment-derived
+	# upstream (fast-sandbox#185), and capture runs on the managed Firecracker
+	# 1.17.0 the pinned stack installs. The historically failing final recovery
+	# step (thaw after plain Pause -> Resume timed out over guest-control vsock
+	# on the legacy v1.16.1 capture version, fast-sandbox#187) is no longer
 	# reachable: fresh overlaybd template builds select the managed 1.17.0.
 	# ROOTFS_ONLY=0 skips the stage.
 	if [[ "${ROOTFS_ONLY:-1}" == "1" ]]; then
@@ -5756,7 +5696,6 @@ case "$ACTION" in
 		run_stage "RustFS + bucket" rustfs_up
 		run_stage "RustFS endpoint (kind network)" resolve_rustfs_endpoint
 		run_stage "OCI registry (in-cluster, TLS)" registry_up
-		run_stage "rootfs-only guest kernel staging (FSEP-0001 restore prerequisite)" rootfs_only_kernel_up
 		run_stage "CRDs + control plane" control_plane_up
 		run_stage "credentials (publish/pull)" credentials_up
 		run_stage "MITM CA material (OSEP-0022 trust anchor)" mitm_ca_up

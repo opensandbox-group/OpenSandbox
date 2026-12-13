@@ -1,6 +1,6 @@
 # QEMU-in-runc VMState pause/resume sample
 
-This is an experimental, Alibaba-only sample for running QEMU inside a normal privileged runc Pod and preserving the Guest process state across `BatchSandbox` pause/resume. It does not use a Kubernetes `RuntimeClass`.
+This is an experimental sample for running QEMU inside a normal privileged runc Pod and preserving the Guest process state across `BatchSandbox` pause/resume. It does not use a Kubernetes `RuntimeClass`.
 
 ## State and Registry layout
 
@@ -24,4 +24,4 @@ The writable qcow2 path must be declared with `capture: rootfs` in the QEMU laun
 
 ## Documentation
 
-See the [design proposal](../../../../docs/proposals/20260814-qemu-vmstate-snapshot.md) for the artifact model, pause/resume sequence, compatibility boundaries, and design decisions. See the [operations guide](../../../../../docs/guides/qemu-vmstate-snapshots.md) for workload image preparation, the annotation and launch-manifest contract, Helm deployment, Kind setup, and command-by-command validation.
+See the [design proposal](../../../docs/proposals/20260814-qemu-vmstate-snapshot.md) for the artifact model, pause/resume sequence, compatibility boundaries, and design decisions. See the [operations guide](../../../../docs/guides/qemu-vmstate-snapshots.md) for workload image preparation, the annotation and launch-manifest contract, Helm deployment, Kind setup, and command-by-command validation.

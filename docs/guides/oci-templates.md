@@ -58,3 +58,13 @@ osb template create --image python:3.12 --publish s3://bucket/publish --format n
 ```
 
 Deleting a template removes its catalog entry and Kubernetes build resource. Registry artifacts remain subject to the registry's retention and garbage collection policies.
+
+### Track a build after a 503 response
+
+If `osb template create` returns HTTP 503 with a template ID, use that ID to check the build before retrying. The same command works for OCI and native templates.
+
+```bash
+osb template get <template-id> -o json
+```
+
+Each create request allocates a new ID, so retrying can start a second build. If the original build was never accepted, its status can stay `Pending` until you remove the template.

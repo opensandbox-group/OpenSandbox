@@ -47,7 +47,7 @@ func DeleteFile(filePath string) error {
 	}
 
 	if fileInfo.IsDir() {
-		return fmt.Errorf("path is a directory: %s", filePath)
+		return fmt.Errorf("%w: %s", errPathIsDirectory, filePath)
 	}
 
 	if err := os.Remove(absPath); err != nil {

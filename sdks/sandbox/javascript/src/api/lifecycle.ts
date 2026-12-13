@@ -264,6 +264,37 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/credential-vault/jwks/{kid}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Publish one credential-vault resolver caller-authentication public key
+         * @description Credential-vault resolver caller authentication (OSEP-0025): TCP
+         *     credential resolvers verify the `OpenSandbox-Egress-Credential` ES512
+         *     JWT offline against the EC P-521 public key identified by `kid`.
+         *
+         *     The endpoint is public by design — it serves public keys only (RFC 7517
+         *     `{"keys": [<JWK>]}`) and requires no API key. Request rate limiting is
+         *     handled by the trusted ingress/API gateway. `kid` follows either the
+         *     Sidecar format (`sbx.<scope>.<sandboxId>.<incarnation>`) or the Fast
+         *     Sandbox pool format (`pool.<pool>.<version>`). Off-grammar or traversal
+         *     paths do not qualify for the unauthenticated exemption (returning 401
+         *     when API-key auth is enabled, or 404 when auth is disabled); valid
+         *     unknown kids resolve via O(1) scoped/indexed lookup and answer 404.
+         */
+        get: operations["getEgressSigningJwk"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/sandboxes": {
         parameters: {
             query?: never;
@@ -408,6 +439,16 @@ export interface paths {
                     };
                 };
                 500: components["responses"]["InternalServerError"];
+                /** @description Runtime backend or required affinity host is temporarily unavailable */
+                503: {
+                    headers: {
+                        "X-Request-ID": components["headers"]["XRequestId"];
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -771,9 +812,11 @@ export interface paths {
                 /**
                  * @description Snapshot creation accepted.
                  *
-                 *     The returned snapshot includes `status.state: "Creating"`.
-                 *     Poll GET /snapshots/{snapshotId} to track progress until the snapshot
-                 *     transitions to `Ready` or `Failed`.
+                 *     The returned snapshot includes `status.state: "Creating"` while capture
+                 *     is in progress, or `"Ready"` immediately when the backend reaches a
+                 *     consumable point synchronously (for example, local pinning during
+                 *     background remote publication). Poll GET /snapshots/{snapshotId} while
+                 *     `Creating` until it transitions to `Ready` or `Failed`.
                  */
                 202: {
                     headers: {
@@ -827,8 +870,9 @@ export interface paths {
                 /**
                  * @description Pause operation accepted.
                  *
-                 *     Sandbox will transition to Pausing state and eventually Paused.
-                 *     Poll GET /sandboxes/{sandboxId} to track progress.
+                 *     Sandbox transitions through `Pausing` to `Paused`, or may already be
+                 *     `Paused` when the backend completes local checkpoint pinning
+                 *     synchronously. Poll GET /sandboxes/{sandboxId} to confirm `Paused`.
                  */
                 202: {
                     headers: {
@@ -842,6 +886,16 @@ export interface paths {
                 404: components["responses"]["NotFound"];
                 409: components["responses"]["Conflict"];
                 500: components["responses"]["InternalServerError"];
+                /** @description Runtime backend is temporarily unavailable */
+                503: {
+                    headers: {
+                        "X-Request-ID": components["headers"]["XRequestId"];
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -892,7 +946,28 @@ export interface paths {
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
                 409: components["responses"]["Conflict"];
+                /** @description Required resume capacity is temporarily exhausted */
+                429: {
+                    headers: {
+                        "X-Request-ID": components["headers"]["XRequestId"];
+                        "Retry-After": components["headers"]["RetryAfter"];
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
                 500: components["responses"]["InternalServerError"];
+                /** @description Runtime backend or required affinity host is temporarily unavailable */
+                503: {
+                    headers: {
+                        "X-Request-ID": components["headers"]["XRequestId"];
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -1128,6 +1203,33 @@ export interface components {
             createDurationMs: number;
             /** @description Whether create + readiness completed successfully */
             success: boolean;
+        };
+        /**
+         * @description RFC 7517 JWK Set carrying one egress caller-authentication public key
+         *     (OSEP-0025).
+         */
+        EgressSigningJwks: {
+            keys: components["schemas"]["EgressSigningJwk"][];
+        };
+        /**
+         * @description One egress caller-authentication EC P-521 public key (OSEP-0025).
+         *     Public material only — never carries the private coordinate `d`.
+         */
+        EgressSigningJwk: {
+            /** @enum {string} */
+            kty: "EC";
+            /** @enum {string} */
+            crv: "P-521";
+            /** @description 66-byte big-endian P-521 X coordinate, base64url without padding */
+            x: string;
+            /** @description 66-byte big-endian P-521 Y coordinate, base64url without padding */
+            y: string;
+            /** @description Platform key identifier (`sbx.<scope>.<sandboxId>.<incarnation>` or `pool.<pool>.<version>`) */
+            kid: string;
+            /** @enum {string} */
+            alg: "ES512";
+            /** @enum {string} */
+            use: "sig";
         };
         ListSandboxesResponse: {
             items: components["schemas"]["Sandbox"][];
@@ -2126,8 +2228,9 @@ export interface components {
          *     - `exchange`: no local material. Egress resolves header sets per
          *       request from a header-resolver service addressed by `endpoint`.
          *       Supported endpoint forms are `unix:///absolute/path` (HTTP over a
-         *       Unix domain socket) and `https://host[:port]` (TLS); anything else
-         *       is rejected with 400.
+         *       Unix domain socket), `https://host[:port][/prefix]` (TLS), and
+         *       loopback-only `http://` (`localhost`, `127.0.0.1`, or `[::1]`);
+         *       anything else is rejected with 400.
          *
          *     Fields of the other kind must be absent; for example `value` together
          *     with `type: exchange` is rejected with 400.
@@ -3185,6 +3288,73 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             500: components["responses"]["InternalServerError"];
+        };
+    };
+    getEgressSigningJwk: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Platform key identifier, e.g. `pool.pool-a.v2` or `sbx.default.550e8400-e29b-41d4-a716-446655440000.a1b2c3d4e5f6`. */
+                kid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description RFC 7517 JWK Set containing the single EC P-521 public key for this kid */
+            200: {
+                headers: {
+                    "X-Request-ID": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "keys": [
+                     *         {
+                     *           "kty": "EC",
+                     *           "crv": "P-521",
+                     *           "x": "AekpBQ8ST8a8VcfVOTNl353vSrDCLLJXmPk06wTjxrrj3DvVNcC4wB1mY0b7gS9q-d-3h5X9-l4W2Z9c8H7k6J5M",
+                     *           "y": "ADSmRA43Z1DSNx_RvcLI87cdL07l6jQyyBXMoxVg_l2Th-x3S1WDhjDly79ajL4Kkd0AZMaNrhB2-0B8L7M6K5N4",
+                     *           "kid": "pool.pool-a.v2",
+                     *           "alg": "ES512",
+                     *           "use": "sig"
+                     *         }
+                     *       ]
+                     *     }
+                     */
+                    "application/json": components["schemas"]["EgressSigningJwks"];
+                };
+            };
+            /** @description Unauthorized — off-grammar or malformed `kid` path is not exempt from API-key authentication */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown or off-grammar kid */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description JWKS publication is not configured on this server (no egress configuration) */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Transient backend failure; retry later */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     listTemplates: {

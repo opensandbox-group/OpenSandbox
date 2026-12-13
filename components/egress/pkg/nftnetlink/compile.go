@@ -32,6 +32,11 @@ const (
 	maxSetElemListBytes = 16 * 1024
 	// Fall back to nft CLI when a single sendmsg() batch would approach default SO_SNDBUF.
 	maxBatchWireBytes = 64 * 1024
+	// MaxBatchWireBytes exposes the netlink single-batch wire budget so callers
+	// coalescing multiple subject scripts can bound batches without triggering CLI fallback.
+	MaxBatchWireBytes = maxBatchWireBytes
+	// BatchEnvelopeWireBytes is the fixed NFNL_MSG_BATCH_BEGIN + END overhead.
+	BatchEnvelopeWireBytes = 2 * (16 + 4)
 )
 
 type CompiledBatch struct {
@@ -92,11 +97,22 @@ func CompileScript(script string) (CompiledBatch, bool, error) {
 }
 
 func batchWireBytes(msgs []netlink.Message) int {
-	total := 2 * (16 + 4) // NFNL_MSG_BATCH_BEGIN + NFNL_MSG_BATCH_END
+	total := BatchEnvelopeWireBytes
 	for _, m := range msgs {
 		total += 16 + ((len(m.Data) + 3) &^ 3)
 	}
 	return total
+}
+
+// EstimateInnerWireBytes returns the exact netlink wire byte size of a compiled
+// script's inner messages (excluding the shared BEGIN/END envelope) and whether
+// the script compiles cleanly to direct netlink.
+func EstimateInnerWireBytes(script string) (int, bool) {
+	batch, ok, err := CompileScript(script)
+	if err != nil || !ok {
+		return 0, false
+	}
+	return batchWireBytes(batch.Messages) - BatchEnvelopeWireBytes, true
 }
 
 func (c *compiler) recordTable(table string) {

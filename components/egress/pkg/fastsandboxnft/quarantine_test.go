@@ -271,3 +271,64 @@ func TestSubjectQuarantineDiscardsLateMirrorRetry(t *testing.T) {
 	require.Equal(t, writes, r.count())
 	require.Equal(t, 1, calls)
 }
+
+func TestSubjectQuarantineRefreshIgnoresRetiredBinding(t *testing.T) {
+	for _, during := range []string{"conntrack read", "mirror success", "mirror failure"} {
+		t.Run(during, func(t *testing.T) {
+			ctx := context.Background()
+			s := subject.FromSandboxUID("a")
+			old := testSlot("a", "10.0.0.5")
+			pol := &policy.NetworkPolicy{DefaultAction: policy.ActionAllow}
+			dst := netip.MustParseAddr("192.0.2.8")
+			leases := []nftables.ResolvedIP{{Addr: dst, TTL: time.Minute}}
+			r := &fakeRunner{}
+			a := NewApplier(r.Run, Options{SubjectQuarantine: true})
+			require.NoError(t, a.ApplyDenyFirst(ctx, s, old))
+			require.NoError(t, a.ApplyPolicy(ctx, s, pol))
+			require.NoError(t, a.AddResolvedIPs(ctx, s, "example.org", leases))
+
+			var writesAfterRebind int
+			rebind := func() {
+				require.NoError(t, a.Quarantine(ctx, s))
+				require.NoError(t, a.Remove(ctx, s))
+				require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot("a", "10.0.0.6")))
+				require.NoError(t, a.ApplyPolicy(ctx, s, pol))
+				require.NoError(t, a.AddResolvedIPs(ctx, s, "example.org", leases))
+				if during == "mirror success" {
+					a.mu.Lock()
+					a.markPendingLocked(s, leases)
+					a.mu.Unlock()
+				}
+				writesAfterRebind = r.count()
+			}
+			a.conntrack = func(context.Context) ([]conntrackEntry, error) {
+				if during == "conntrack read" {
+					rebind()
+				}
+				return []conntrackEntry{{src: old.IP, dst: dst, state: "ESTABLISHED"}}, nil
+			}
+			mirrorCalls := 0
+			a.sandboxMir = func(context.Context, subject.Subject, []nftables.ResolvedIP) error {
+				mirrorCalls++
+				if during != "conntrack read" {
+					rebind()
+				}
+				if during == "mirror failure" {
+					return errors.New("mirror unavailable")
+				}
+				return nil
+			}
+
+			a.refreshTick(ctx)
+			require.NotZero(t, writesAfterRebind)
+			require.Equal(t, writesAfterRebind, r.count(), "stale activity must not renew the new binding")
+			if during == "conntrack read" {
+				require.Zero(t, mirrorCalls)
+			} else {
+				require.Equal(t, 1, mirrorCalls)
+			}
+			_, pending := a.states[s].pending[dst]
+			require.Equal(t, during == "mirror success", pending, "old receipt must not change the new binding's retries")
+		})
+	}
+}
