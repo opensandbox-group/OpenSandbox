@@ -2809,6 +2809,55 @@ func TestRemoveResourceWatchesRetainsOnlySharedLogRoot(t *testing.T) {
 	}
 }
 
+func TestWatchOverflowRecoversOnlyAfterDurableGapAndRescan(t *testing.T) {
+	db, err := state.Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watcher.Close()
+	resource := testResource(api.Resource{SandboxID: "sb", ClusterName: "cluster", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}, testLogDirectory(t))
+	checkpoints := &countingCheckpointStore{checkpointStore: newTestCheckpointStore(t, db)}
+	log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+	var fatal error
+	source := newTestSource(t, sourceConfig{MaxLineBytes: 1024}, &fakeView{resources: []streamResource{resource}}, checkpoints, log, func(err error) { fatal = err })
+	events := make(chan api.SourceEvent, 1)
+	source.out = events
+	if err := source.scanAll(context.Background(), watcher); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(resource.LogDirectory, "0.log"), []byte("2026-07-23T10:00:00Z stdout F recovered\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var changes []bool
+	source.onWatchOverflow = func(active bool) {
+		changes = append(changes, active)
+		if !active && len(events) == 0 {
+			t.Fatal("ready before rescan delivered the missed record")
+		}
+	}
+	source.reconcile(context.Background(), watcher, fsnotify.ErrEventOverflow)
+	got, _, err := db.GetSourceStream(streamRef(resource).ID)
+	if err != nil || fatal != nil || !slices.Equal(changes, []bool{true, false}) || !got.HadSourceGaps || !slices.Contains(got.LossReasons, "watch-discontinuity") {
+		t.Fatalf("changes=%v reasons=%v fatal=%v err=%v", changes, got.LossReasons, fatal, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	source.reconcile(ctx, watcher, fsnotify.ErrEventOverflow)
+	if fatal != nil || !slices.Equal(changes, []bool{true, false}) {
+		t.Fatalf("overflow during shutdown: changes=%v fatal=%v", changes, fatal)
+	}
+	checkpoints.failPutSourceCall = checkpoints.putSourceCalls + 1
+	source.reconcile(context.Background(), watcher, fsnotify.ErrEventOverflow)
+	if fatal == nil || !slices.Equal(changes, []bool{true, false, true}) {
+		t.Fatalf("failed gap write: changes=%v fatal=%v", changes, fatal)
+	}
+}
+
 func TestUnobservedCreateDeleteEventPersistsCoverageGap(t *testing.T) {
 	db, err := state.Open(t.TempDir(), "target", 1<<20)
 	if err != nil {
@@ -2827,15 +2876,26 @@ func TestUnobservedCreateDeleteEventPersistsCoverageGap(t *testing.T) {
 	runtime := runtimeFromState(source.cfg, resource, persisted)
 	source.streams[persisted.StreamRef] = runtime
 	event := fsnotify.Event{Name: filepath.Join(resource.LogDirectory, "0.log"), Op: fsnotify.Create | fsnotify.Remove}
-	if err := source.recordUnobservedWatchEvent(event); err != nil {
+	write := fsnotify.Event{Name: filepath.Join(resource.LogDirectory, "other.tmp"), Op: fsnotify.Write}
+	burst := make(chan fsnotify.Event, 3)
+	burst <- write
+	burst <- event
+	burst <- write
+	if err := source.recordWatchBatch(burst, write); err != nil {
 		t.Fatal(err)
 	}
-	if err := source.recordUnobservedWatchEvent(event); err != nil {
-		t.Fatal(err)
+	if len(burst) != 1 {
+		t.Fatal("expected a rescan immediately after the create/delete event")
 	}
 	got, found, err := db.GetSourceStream(persisted.StreamRef)
 	if err != nil || !found || len(got.Gaps) != 1 || got.Gaps[0].Reason != "watch-discontinuity" {
 		t.Fatalf("stream=%+v found=%v err=%v", got, found, err)
+	}
+	if err := source.recordWatchBatch(burst, event); err != nil {
+		t.Fatal(err)
+	}
+	if len(burst) != 1 {
+		t.Fatal("a leading create/delete event should trigger an immediate rescan")
 	}
 }
 

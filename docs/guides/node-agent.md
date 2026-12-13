@@ -193,7 +193,7 @@ These protect the delivery guarantee — violating them turns streams `incomplet
 
 - **Never remove or rotate the state directory.** It holds checkpoints and finalize intents, not payloads. Deleting it mid-stream forfeits recovery.
 - **Do not rotate or delete the file sink's output out-of-band.** The Agent owns its layout and cleanup.
-- **Readiness is diagnostic.** `kubectl get daemonset` + `curl /readyz` gives named reasons (`invalid-config`, `state-unavailable`, `operation-retrying`, `store-stale`, …). An unready Agent never silently drops data.
+- **Readiness is diagnostic.** `kubectl get daemonset` + `curl /readyz` gives named reasons (`invalid-config`, `state-unavailable`, `operation-retrying`, `store-stale`, …). If the container log watcher overflows, `watch-overflow` clears after the Agent records the coverage gap and successfully rescans the logs. Recovery does not erase the `watch-discontinuity` gap or clear other readiness failures.
 - **Expect a restart to be honest, not lossless.** After an Agent restart, affected markers report `incomplete` — the guarantee is at-least-once within the provable coverage window, and markers never claim more.
 
 ### Changing sink or cluster ID
