@@ -965,6 +965,8 @@ func (p *OverlayBDProvisioner) deleteBenchResources(ctx context.Context, rc *res
 	}
 
 	// Runner RBAC & ServiceAccount.
+	ignoreNotFound(rc.kube.RbacV1().RoleBindings(benchNS).Delete(ctx, runnerBenchRoleName, metav1.DeleteOptions{}), "rolebinding/"+benchNS+"/"+runnerBenchRoleName)
+	ignoreNotFound(rc.kube.RbacV1().Roles(benchNS).Delete(ctx, runnerBenchRoleName, metav1.DeleteOptions{}), "role/"+benchNS+"/"+runnerBenchRoleName)
 	ignoreNotFound(rc.kube.RbacV1().ClusterRoleBindings().Delete(ctx, runnerClusterRoleName, metav1.DeleteOptions{}), "clusterrolebinding/"+runnerClusterRoleName)
 	ignoreNotFound(rc.kube.RbacV1().ClusterRoles().Delete(ctx, runnerClusterRoleName, metav1.DeleteOptions{}), "clusterrole/"+runnerClusterRoleName)
 	ignoreNotFound(rc.kube.CoreV1().ServiceAccounts(benchNS).Delete(ctx, runnerServiceAccountName, metav1.DeleteOptions{}), "serviceaccount/"+runnerServiceAccountName)

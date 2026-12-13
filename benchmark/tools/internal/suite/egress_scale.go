@@ -160,6 +160,7 @@ type EgressScaleStepResult struct {
 	LiveSandboxes        int                         `json:"live_sandboxes"`
 	RampDurationSeconds  float64                     `json:"ramp_duration_seconds"`
 	SingleFastletPinned  bool                        `json:"single_fastlet_pinned"`
+	ActiveFastletPods    int                         `json:"active_fastlet_pods,omitempty"`
 	DistinctNodes        []string                    `json:"distinct_nodes,omitempty"`
 	StoppedEarly         bool                        `json:"stopped_early,omitempty"`
 	SteadyStateTelemetry *EgressPodTelemetrySnapshot `json:"steady_state_telemetry,omitempty"`
@@ -435,26 +436,65 @@ func (s *EgressScaleSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		}
 		if len(pods) > 0 {
 			targetPod = pods[0]
-			if len(pods) > 1 && !spec.SkipSingleNodeIsolation && hooks.NodeIsolator != nil {
-				for _, p := range pods[1:] {
-					if p.NodeName == "" || p.NodeName == targetPod.NodeName {
-						continue
-					}
-					if rc.Logger != nil {
-						rc.Logger.Info("egress-scale isolating non-target fastlet node for single-fastlet test", "isolatedNode", p.NodeName, "targetNode", targetPod.NodeName)
-					}
-					restore, isoErr := hooks.NodeIsolator.IsolateNodeFastlets(ctx, p.NodeName)
-					if isoErr != nil {
-						return nil, nil, fmt.Errorf("isolate non-target node %q: %w", p.NodeName, isoErr)
-					}
-					isolatedNodes = append(isolatedNodes, p.NodeName)
-					restoreFns = append(restoreFns, restore)
+			var (
+				colocatedOnTarget []string
+				otherNodeNames    []string
+				seenOtherNodes    = make(map[string]bool)
+			)
+			for _, p := range pods[1:] {
+				if p.NodeName == targetPod.NodeName {
+					colocatedOnTarget = append(colocatedOnTarget, p.PodName)
+					continue
 				}
-				// Wait briefly for FastPath registry to evict isolated fastlet(s).
-				select {
-				case <-ctx.Done():
-					return nil, nil, ctx.Err()
-				case <-time.After(3 * time.Second):
+				if p.NodeName != "" && !seenOtherNodes[p.NodeName] {
+					seenOtherNodes[p.NodeName] = true
+					otherNodeNames = append(otherNodeNames, p.NodeName)
+				}
+			}
+			if !spec.SkipSingleNodeIsolation {
+				if len(colocatedOnTarget) > 0 {
+					allTargetPods := append([]string{targetPod.PodName}, colocatedOnTarget...)
+					return nil, nil, fmt.Errorf("egress-scale requires a single Ready Fastlet pod on target node %q, found %d (%s); enable pool podAntiAffinity or scale down co-located Fastlets (or set skipSingleNodeIsolation: true)", targetPod.NodeName, len(allTargetPods), strings.Join(allTargetPods, ", "))
+				}
+				if len(otherNodeNames) > 0 {
+					if hooks.NodeIsolator == nil {
+						return nil, nil, fmt.Errorf("egress-scale found Ready Fastlets on %d nodes (%d non-target) but NodeIsolator hook is unavailable; cannot enforce single-Fastlet placement", len(otherNodeNames)+1, len(otherNodeNames))
+					}
+					for _, nodeName := range otherNodeNames {
+						if rc.Logger != nil {
+							rc.Logger.Info("egress-scale isolating non-target fastlet node for single-fastlet test", "isolatedNode", nodeName, "targetNode", targetPod.NodeName)
+						}
+						restore, isoErr := hooks.NodeIsolator.IsolateNodeFastlets(ctx, nodeName)
+						if isoErr != nil {
+							return nil, nil, fmt.Errorf("isolate non-target node %q: %w", nodeName, isoErr)
+						}
+						isolatedNodes = append(isolatedNodes, nodeName)
+						restoreFns = append(restoreFns, restore)
+					}
+					// Wait for isolated Fastlets to disappear from Ready pods and for FastPath registry eviction.
+					evictDeadline := time.Now().Add(15 * time.Second)
+					minEvictWait := time.Now().Add(3 * time.Second)
+					for {
+						postPods, postErr := hooks.EgressScaleTelemetry.ListFastletPods(ctx)
+						if postErr == nil && len(postPods) == 1 && postPods[0].PodName == targetPod.PodName && !time.Now().Before(minEvictWait) {
+							break
+						}
+						if time.Now().After(evictDeadline) {
+							var names []string
+							for _, pp := range postPods {
+								names = append(names, fmt.Sprintf("%s@%s", pp.PodName, pp.NodeName))
+							}
+							if postErr != nil {
+								return nil, nil, fmt.Errorf("verify single-Fastlet isolation after isolating %v: %w", isolatedNodes, postErr)
+							}
+							return nil, nil, fmt.Errorf("single-Fastlet isolation did not converge to %s@%s; remaining Ready Fastlet pods: [%s]", targetPod.PodName, targetPod.NodeName, strings.Join(names, ", "))
+						}
+						select {
+						case <-ctx.Done():
+							return nil, nil, ctx.Err()
+						case <-time.After(500 * time.Millisecond):
+						}
+					}
 				}
 			}
 		}
@@ -478,11 +518,22 @@ func (s *EgressScaleSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 	var (
 		activeMu sync.Mutex
 		active   []egressActiveSandbox
+		residual []egressActiveSandbox
 	)
-	// Always delete every created sandbox before restoring isolated nodes and running LeakAudit.
+	trackResidual := func(id string) {
+		if id == "" {
+			return
+		}
+		activeMu.Lock()
+		residual = append(residual, egressActiveSandbox{id: id})
+		activeMu.Unlock()
+	}
+	// Always delete every created sandbox (including failed-delete residuals) before restoring isolated nodes and running LeakAudit.
 	defer func() {
 		activeMu.Lock()
-		toDelete := append([]egressActiveSandbox(nil), active...)
+		toDelete := make([]egressActiveSandbox, 0, len(active)+len(residual))
+		toDelete = append(toDelete, active...)
+		toDelete = append(toDelete, residual...)
 		activeMu.Unlock()
 		deleteEgressSandboxesBestEffort(waveLC, toDelete, 32, rc.Logger)
 		if hooks.ActiveSandboxReporter != nil {
@@ -569,7 +620,9 @@ func (s *EgressScaleSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 					cancel()
 					pingMs := scaleElapsedMs(t0)
 					if err != nil {
-						client.deleteSandboxBestEffort(info.ID)
+						if delErr := deleteEgressSandboxChecked(waveLC, info.ID); delErr != nil {
+							trackResidual(info.ID)
+						}
 						batchFailed.Add(1)
 						rec.recordOp(OperationSample{
 							Operation:  opName,
@@ -629,7 +682,17 @@ func (s *EgressScaleSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		}
 
 		distinctNodes := resolveEgressDistinctNodes(ctx, hooks.NodeResolver, liveSnapshot)
-		singlePinned := len(distinctNodes) == 1 || (len(distinctNodes) == 0 && targetPod.NodeName != "")
+		activeFastletPods := 0
+		singlePodMatchesTarget := targetPod.PodName != ""
+		if hooks.EgressScaleTelemetry != nil {
+			if curPods, listErr := hooks.EgressScaleTelemetry.ListFastletPods(ctx); listErr == nil {
+				activeFastletPods = len(curPods)
+				singlePodMatchesTarget = len(curPods) == 1 && (targetPod.PodName == "" || curPods[0].PodName == targetPod.PodName)
+			}
+		}
+		nodeMatchesTarget := (len(distinctNodes) == 1 && (targetPod.NodeName == "" || distinctNodes[0] == targetPod.NodeName)) ||
+			(len(distinctNodes) == 0 && targetPod.NodeName != "")
+		singlePinned := nodeMatchesTarget && singlePodMatchesTarget
 
 		stepRes := EgressScaleStepResult{
 			TargetCount:          stepTarget,
@@ -640,6 +703,7 @@ func (s *EgressScaleSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 			LiveSandboxes:        len(liveSnapshot),
 			RampDurationSeconds:  time.Since(rampStart).Seconds(),
 			SingleFastletPinned:  singlePinned,
+			ActiveFastletPods:    activeFastletPods,
 			DistinctNodes:        distinctNodes,
 			SteadyStateTelemetry: snapshotPod(ctx),
 		}
@@ -659,7 +723,7 @@ func (s *EgressScaleSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		}
 
 		// 2. Phase A: Marginal +1 sandbox create/delete probes at N live sandboxes.
-		stepRes.MarginalPlusOne = s.runMarginalPlusOneProbes(ctx, rc, client, hooks, rec, targetPod, stepTarget, len(liveSnapshot), spec, pollInterval, snapshotPod)
+		stepRes.MarginalPlusOne = s.runMarginalPlusOneProbes(ctx, rc, client, waveLC, hooks, rec, targetPod, stepTarget, len(liveSnapshot), spec, pollInterval, snapshotPod, trackResidual)
 
 		// Select evenly-spaced probe sandboxes (including index 0 and N-1) for in-guest dataplane enforcement checks.
 		probeSandboxes := pickEgressProbeSandboxes(liveSnapshot, spec.EnforcementProbeCount)
@@ -669,7 +733,7 @@ func (s *EgressScaleSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		if waveConc <= 0 || waveConc > len(liveSnapshot) {
 			waveConc = len(liveSnapshot)
 		}
-		stepRes.PolicyAllowWave = s.runPolicyAllowWave(ctx, client, waveLC, rec, echoSrv, dataplaneEchoEnabled, policyTargetHost, liveSnapshot, probeSandboxes, stepTarget, waveConc, spec, snapshotPod)
+		stepRes.PolicyAllowWave = s.runPolicyAllowWave(ctx, rc.Logger, client, waveLC, rec, echoSrv, dataplaneEchoEnabled, policyTargetHost, liveSnapshot, probeSandboxes, stepTarget, waveConc, spec, snapshotPod)
 
 		// 4a. Ensure all N sandboxes have an initial Credential Vault (POST for newly ramped sandboxes).
 		var needVault []egressActiveSandbox
@@ -703,7 +767,7 @@ func (s *EgressScaleSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		stepRes.CombinedUpdateWave = s.runCombinedUpdateWave(ctx, waveLC, rec, liveSnapshot, stepTarget, waveConc, snapshotPod)
 
 		// 6. Phase E: Concurrent NetworkPolicy Revoke Wave across ALL N sandboxes (allow -> deny echoHost).
-		stepRes.PolicyRevokeWave = s.runPolicyRevokeWave(ctx, client, waveLC, rec, echoSrv, dataplaneEchoEnabled, policyTargetHost, liveSnapshot, probeSandboxes, stepTarget, waveConc, spec, snapshotPod)
+		stepRes.PolicyRevokeWave = s.runPolicyRevokeWave(ctx, rc.Logger, client, waveLC, rec, echoSrv, dataplaneEchoEnabled, policyTargetHost, liveSnapshot, probeSandboxes, stepTarget, waveConc, spec, snapshotPod)
 
 		stepResults = append(stepResults, stepRes)
 	}
@@ -716,7 +780,8 @@ func (s *EgressScaleSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		}
 	}
 
-	failureReasons := evaluateEgressScaleFailures(stepResults, spec.MaxBatchFailureRate)
+	requireSingleFastlet := !spec.SkipSingleNodeIsolation && targetPod.PodName != ""
+	failureReasons := evaluateEgressScaleFailures(stepResults, spec.MaxBatchFailureRate, requireSingleFastlet)
 	status := "passed"
 	if rec.totalOps == 0 || earlyStopped || ctx.Err() != nil || len(failureReasons) > 0 {
 		status = "failed"
@@ -789,6 +854,7 @@ func (s *EgressScaleSuite) runMarginalPlusOneProbes(
 	ctx context.Context,
 	rc RunContext,
 	client *scaleClient,
+	waveLC *opensandbox.LifecycleClient,
 	hooks BenchHooks,
 	rec *scaleRecorder,
 	targetPod FastletPodRef,
@@ -797,6 +863,7 @@ func (s *EgressScaleSuite) runMarginalPlusOneProbes(
 	spec profile.EgressScaleSuiteSpec,
 	pollInterval time.Duration,
 	snapshotPod func(context.Context) *EgressPodTelemetrySnapshot,
+	trackResidual func(string),
 ) *EgressMarginalProbeSummary {
 	summary := &EgressMarginalProbeSummary{
 		BaseSandboxes:   liveCount,
@@ -841,8 +908,16 @@ func (s *EgressScaleSuite) runMarginalPlusOneProbes(
 		pingMs := scaleElapsedMs(t0)
 
 		delStart := time.Now()
-		client.deleteSandboxBestEffort(info.ID)
+		delErr := deleteEgressSandboxChecked(waveLC, info.ID)
 		delMs := scaleElapsedMs(delStart)
+		if delErr != nil {
+			if trackResidual != nil {
+				trackResidual(info.ID)
+			}
+			if rc.Logger != nil {
+				rc.Logger.Warn("egress-scale marginal +1 probe delete failed; retained for deferred cleanup", "sandboxId", info.ID, "error", delErr)
+			}
+		}
 
 		if err != nil {
 			summary.ProbesFailed++
@@ -854,6 +929,19 @@ func (s *EgressScaleSuite) runMarginalPlusOneProbes(
 				AckState:   string(info.Status.State),
 				ErrorCode:  scaleErrorCode(err),
 				StderrHead: scaleErrorStderrHead(err, 200),
+			})
+			continue
+		}
+		if delErr != nil {
+			summary.ProbesFailed++
+			rec.recordOp(OperationSample{
+				Operation:  opName + "_delete",
+				SandboxID:  info.ID,
+				LatencyMs:  delMs,
+				Status:     "error",
+				AckState:   string(info.Status.State),
+				ErrorCode:  scaleErrorCode(delErr),
+				StderrHead: scaleErrorStderrHead(delErr, 200),
 			})
 			continue
 		}
@@ -944,6 +1032,7 @@ func (s *EgressScaleSuite) runMarginalPlusOneProbes(
 
 func (s *EgressScaleSuite) runPolicyAllowWave(
 	ctx context.Context,
+	logger interface{ Warn(string, ...any) },
 	client *scaleClient,
 	waveLC *opensandbox.LifecycleClient,
 	rec *scaleRecorder,
@@ -960,12 +1049,10 @@ func (s *EgressScaleSuite) runPolicyAllowWave(
 	waveKey := fmt.Sprintf("np_allow_%d", stepTarget)
 	opName := fmt.Sprintf("egress_scale_policy_allow_%d", stepTarget)
 
-	var probeCancel context.CancelFunc
-	var probeWG sync.WaitGroup
+	var probeGroup *guestEchoProbeGroup
 	if echoEnabled && echoSrv != nil && len(probes) > 0 {
-		probeCtx, cancel := context.WithTimeout(ctx, time.Duration(spec.EnforcementTimeoutSeconds)*time.Second)
-		probeCancel = cancel
-		startGuestEchoProbes(probeCtx, client, probes, targetHost, waveKey, spec.EnforcementPollIntervalMs, spec.EnforcementTimeoutSeconds, &probeWG)
+		probeGroup = startGuestEchoProbes(ctx, client, probes, targetHost, waveKey, spec.EnforcementPollIntervalMs, spec.EnforcementTimeoutSeconds, logger)
+		defer probeGroup.Stop()
 		select {
 		case <-ctx.Done():
 		case <-time.After(1200 * time.Millisecond):
@@ -1010,10 +1097,7 @@ func (s *EgressScaleSuite) runPolicyAllowWave(
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
-		if probeCancel != nil {
-			probeCancel()
-		}
-		probeWG.Wait()
+		probeGroup.Stop()
 
 		var maxEff, maxPostAck float64
 		hasEff, hasPost := false, false
@@ -1055,9 +1139,8 @@ func (s *EgressScaleSuite) runPolicyAllowWave(
 		}
 	} else {
 		out.DataplaneMode = "disabled"
-		if probeCancel != nil {
-			probeCancel()
-			probeWG.Wait()
+		if probeGroup != nil {
+			probeGroup.Stop()
 		}
 	}
 	return out
@@ -1349,6 +1432,7 @@ func (s *EgressScaleSuite) runCombinedUpdateWave(
 
 func (s *EgressScaleSuite) runPolicyRevokeWave(
 	ctx context.Context,
+	logger interface{ Warn(string, ...any) },
 	client *scaleClient,
 	waveLC *opensandbox.LifecycleClient,
 	rec *scaleRecorder,
@@ -1366,16 +1450,20 @@ func (s *EgressScaleSuite) runPolicyRevokeWave(
 	opName := fmt.Sprintf("egress_scale_policy_revoke_%d", stepTarget)
 
 	var (
-		probeCtx    context.Context
-		probeCancel context.CancelFunc
-		probeWG     sync.WaitGroup
+		probeDeadline time.Time
+		probeGroup    *guestEchoProbeGroup
 	)
 	if echoEnabled && echoSrv != nil && len(probes) > 0 {
-		probeCtx, probeCancel = context.WithTimeout(ctx, time.Duration(spec.EnforcementTimeoutSeconds)*time.Second)
-		startGuestEchoProbes(probeCtx, client, probes, targetHost, waveKey, spec.EnforcementPollIntervalMs, spec.EnforcementTimeoutSeconds, &probeWG)
+		maxSec := spec.EnforcementTimeoutSeconds
+		if maxSec <= 0 {
+			maxSec = defaultEgressScaleEnforceTimeoutS
+		}
+		probeDeadline = time.Now().Add(time.Duration(maxSec) * time.Second)
+		probeGroup = startGuestEchoProbes(ctx, client, probes, targetHost, waveKey, spec.EnforcementPollIntervalMs, maxSec, logger)
+		defer probeGroup.Stop()
 		// Wait up to 4s for probes to confirm active traffic before revoking.
 		warmDeadline := time.Now().Add(4 * time.Second)
-		for time.Now().Before(warmDeadline) && ctx.Err() == nil && probeCtx.Err() == nil {
+		for time.Now().Before(warmDeadline) && ctx.Err() == nil && time.Now().Before(probeDeadline) {
 			allFlowing := true
 			for _, p := range probes {
 				_, _, total := echoSrv.snapshotWaveTrack(waveKey, p.id)
@@ -1420,11 +1508,11 @@ func (s *EgressScaleSuite) runPolicyRevokeWave(
 		minQuietWait := max(1500*time.Millisecond, quietTail)
 		maxQuietWait := max(5*time.Second, minQuietWait+time.Second)
 
-		// Require a hit-free tail while the guest probes are still alive so continuous
+		// Require a hit-free tail while the guest probes are still running so continuous
 		// post-ACK leakage through the quiet window is flagged rather than counted verified.
 		quietStart := time.Now()
 		quietDeadline := quietStart.Add(maxQuietWait)
-		for ctx.Err() == nil && probeCtx.Err() == nil && time.Now().Before(quietDeadline) {
+		for ctx.Err() == nil && time.Now().Before(probeDeadline) && time.Now().Before(quietDeadline) {
 			if time.Since(quietStart) >= minQuietWait {
 				allQuiet := true
 				now := time.Now()
@@ -1441,13 +1529,13 @@ func (s *EgressScaleSuite) runPolicyRevokeWave(
 			}
 			select {
 			case <-ctx.Done():
-			case <-probeCtx.Done():
 			case <-time.After(50 * time.Millisecond):
 			}
 		}
 
 		observedAt := time.Now()
-		probeAlive := ctx.Err() == nil && probeCtx.Err() == nil
+		withinBudget := ctx.Err() == nil && observedAt.Before(probeDeadline)
+		runningMap := probeGroup.RunningMap(ctx)
 		type revokeSnapshot struct {
 			lastHit   time.Time
 			totalHits int
@@ -1457,16 +1545,14 @@ func (s *EgressScaleSuite) runPolicyRevokeWave(
 			_, lastHit, totalHits := echoSrv.snapshotWaveTrack(waveKey, p.id)
 			snaps[p.id] = revokeSnapshot{lastHit: lastHit, totalHits: totalHits}
 		}
-		if probeCancel != nil {
-			probeCancel()
-		}
-		probeWG.Wait()
+		probeGroup.Stop()
 
 		var maxRevoke, maxPostAck float64
 		hasRevoke, hasPost := false, false
 		for _, p := range probes {
 			ackInfo := ackTimes[p.id]
 			snap := snaps[p.id]
+			probeAlive := withinBudget && runningMap[p.id]
 			sample := EgressDataplaneProbeSample{
 				SandboxID:    p.id,
 				IndexInFleet: p.fleetIdx,
@@ -1506,15 +1592,14 @@ func (s *EgressScaleSuite) runPolicyRevokeWave(
 		}
 	} else {
 		out.DataplaneMode = "disabled"
-		if probeCancel != nil {
-			probeCancel()
-			probeWG.Wait()
+		if probeGroup != nil {
+			probeGroup.Stop()
 		}
 	}
 	return out
 }
 
-func evaluateEgressScaleFailures(tiers []EgressScaleStepResult, maxFailureRate float64) []string {
+func evaluateEgressScaleFailures(tiers []EgressScaleStepResult, maxFailureRate float64, requireSingleFastlet bool) []string {
 	if len(tiers) == 0 {
 		return []string{"no egress-scale tiers executed"}
 	}
@@ -1548,6 +1633,10 @@ func evaluateEgressScaleFailures(tiers []EgressScaleStepResult, maxFailureRate f
 		if tier.LiveSandboxes == 0 {
 			reasons = append(reasons, fmt.Sprintf("tier %d reached 0 live sandboxes", tier.TargetCount))
 			continue
+		}
+		if requireSingleFastlet && !tier.SingleFastletPinned {
+			reasons = append(reasons, fmt.Sprintf("tier %d violated single-Fastlet pinning (active_fastlet_pods=%d, distinct_nodes=%v)",
+				tier.TargetCount, tier.ActiveFastletPods, tier.DistinctNodes))
 		}
 		if m := tier.MarginalPlusOne; m != nil && m.ProbesAttempted > 0 {
 			failRate := float64(m.ProbesFailed) / float64(m.ProbesAttempted)
@@ -1689,14 +1778,28 @@ func buildWaveSummary(
 	return out
 }
 
+type guestEchoProbeHandle struct {
+	sbx   egressActiveSandbox
+	cmdID string
+}
+
+// guestEchoProbeGroup tracks background guest Python probe commands so each wave can
+// explicitly interrupt their process groups and confirm termination before returning.
+type guestEchoProbeGroup struct {
+	client  *scaleClient
+	logger  interface{ Warn(string, ...any) }
+	handles []guestEchoProbeHandle
+	stopped atomic.Bool
+}
+
 func startGuestEchoProbes(
 	ctx context.Context,
 	client *scaleClient,
 	probes []egressActiveSandbox,
 	echoHost, waveKey string,
 	pollIntervalMs, maxSec int,
-	wg *sync.WaitGroup,
-) {
+	logger interface{ Warn(string, ...any) },
+) *guestEchoProbeGroup {
 	if pollIntervalMs <= 0 {
 		pollIntervalMs = defaultEgressScaleEnforcePollMs
 	}
@@ -1704,6 +1807,14 @@ func startGuestEchoProbes(
 		maxSec = defaultEgressScaleEnforceTimeoutS
 	}
 	pollSec := float64(pollIntervalMs) / 1000.0
+	group := &guestEchoProbeGroup{
+		client: client,
+		logger: logger,
+	}
+	var (
+		mu sync.Mutex
+		wg sync.WaitGroup
+	)
 	for _, p := range probes {
 		wg.Add(1)
 		go func(sbx egressActiveSandbox) {
@@ -1722,9 +1833,67 @@ while time.monotonic() < end:
         pass
     time.sleep(poll_s)
 ' %s %d %.4f`, shellQuoteSingle(probeURL), maxSec, pollSec)
-			_, _ = client.runCommandWithTimeout(ctx, sbx.epURL, sbx.epHeaders, py, time.Duration(maxSec+5)*time.Second)
+			cmdID, err := client.startBackgroundCommand(ctx, sbx.epURL, sbx.epHeaders, py, int64(maxSec+5)*1000)
+			if err != nil {
+				if logger != nil {
+					logger.Warn("egress-scale failed to start background guest echo probe", "sandboxId", sbx.id, "wave", waveKey, "error", err)
+				}
+				return
+			}
+			mu.Lock()
+			group.handles = append(group.handles, guestEchoProbeHandle{sbx: sbx, cmdID: cmdID})
+			mu.Unlock()
 		}(p)
 	}
+	wg.Wait()
+	return group
+}
+
+func (g *guestEchoProbeGroup) RunningMap(ctx context.Context) map[string]bool {
+	out := make(map[string]bool)
+	if g == nil || len(g.handles) == 0 {
+		return out
+	}
+	var (
+		mu sync.Mutex
+		wg sync.WaitGroup
+	)
+	for _, h := range g.handles {
+		wg.Add(1)
+		go func(handle guestEchoProbeHandle) {
+			defer wg.Done()
+			checkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			running, err := g.client.isBackgroundCommandRunning(checkCtx, handle.sbx.epURL, handle.sbx.epHeaders, handle.cmdID)
+			cancel()
+			if err == nil && running {
+				mu.Lock()
+				out[handle.sbx.id] = true
+				mu.Unlock()
+			}
+		}(h)
+	}
+	wg.Wait()
+	return out
+}
+
+func (g *guestEchoProbeGroup) Stop() {
+	if g == nil || !g.stopped.CompareAndSwap(false, true) {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, h := range g.handles {
+		wg.Add(1)
+		go func(handle guestEchoProbeHandle) {
+			defer wg.Done()
+			stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			err := g.client.stopBackgroundCommand(stopCtx, handle.sbx.epURL, handle.sbx.epHeaders, handle.cmdID)
+			cancel()
+			if err != nil && g.logger != nil {
+				g.logger.Warn("egress-scale failed to confirm guest echo probe termination", "sandboxId", handle.sbx.id, "commandId", handle.cmdID, "error", err)
+			}
+		}(h)
+	}
+	wg.Wait()
 }
 
 func shellQuoteSingle(s string) string {
@@ -1848,6 +2017,24 @@ func addLatencySlice(rec *scaleRecorder, name string, vals []float64) {
 	}
 }
 
+func deleteEgressSandboxChecked(lc *opensandbox.LifecycleClient, sandboxID string) error {
+	if lc == nil || sandboxID == "" {
+		return nil
+	}
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		delCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err := lc.DeleteSandbox(delCtx, sandboxID)
+		cancel()
+		if err == nil || scaleIsHTTPStatus(err, http.StatusNotFound) {
+			return nil
+		}
+		lastErr = err
+		time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
+	}
+	return lastErr
+}
+
 func deleteEgressSandboxesBestEffort(lc *opensandbox.LifecycleClient, sandboxes []egressActiveSandbox, concurrency int, logger interface{ Warn(string, ...any) }) {
 	if lc == nil || len(sandboxes) == 0 {
 		return
@@ -1866,20 +2053,11 @@ func deleteEgressSandboxesBestEffort(lc *opensandbox.LifecycleClient, sandboxes 
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			var lastErr error
-			for attempt := 0; attempt < 3; attempt++ {
-				delCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				err := lc.DeleteSandbox(delCtx, id)
-				cancel()
-				if err == nil || scaleIsHTTPStatus(err, http.StatusNotFound) {
-					return
+			if err := deleteEgressSandboxChecked(lc, id); err != nil {
+				failed.Add(1)
+				if logger != nil && failed.Load() <= 5 {
+					logger.Warn("egress-scale cleanup failed to delete sandbox", "sandboxId", id, "error", err)
 				}
-				lastErr = err
-				time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
-			}
-			failed.Add(1)
-			if logger != nil && failed.Load() <= 5 {
-				logger.Warn("egress-scale cleanup failed to delete sandbox", "sandboxId", id, "error", lastErr)
 			}
 		}(sbx.id)
 	}

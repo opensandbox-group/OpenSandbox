@@ -166,28 +166,47 @@ mitm_cnt=0
 for comm in /proc/[0-9]*/comm; do
   [ -r "$comm" ] || continue
   dir=${comm%/comm}
+  pid=${dir#/proc/}
+  [ "$pid" = "$$" ] && continue
   name=$(cat "$comm" 2>/dev/null || true)
+  case "$name" in
+    sh|ash|dash|bash) continue ;;
+  esac
+  ppid=$(awk '/^PPid:/{print $2; exit}' "$dir/status" 2>/dev/null || echo 0)
+  [ "$ppid" = "$$" ] && continue
+  argv0=$(tr '\0' '\n' < "$dir/cmdline" 2>/dev/null | head -n 1 || true)
+  base=${argv0##*/}
   cmdline=$(tr '\0' ' ' < "$dir/cmdline" 2>/dev/null || true)
   rss=$(awk '/^VmRSS:/{print $2; exit}' "$dir/status" 2>/dev/null || echo 0)
   thr=$(awk '/^Threads:/{print $2; exit}' "$dir/status" 2>/dev/null || echo 0)
   fds=$(ls -1 "$dir/fd" 2>/dev/null | wc -l | tr -d ' ')
   if [ "$mode" = "egress" ]; then
-    case "$name:$cmdline" in
-      *mitmdump*|*mitmproxy*|*python*:*mitm*|*python*:*system.py*)
+    case "$name:$base" in
+      mitmdump:*|mitmproxy:*|*:mitmdump|*:mitmproxy)
         mitm_rss=$((mitm_rss + ${rss:-0}))
         mitm_fds=$((mitm_fds + ${fds:-0}))
         mitm_thr=$((mitm_thr + ${thr:-0}))
         mitm_cnt=$((mitm_cnt + 1))
         ;;
-      egress:*|*:*bin/egress*)
+      python*:*)
+        case "$cmdline" in
+          *mitm*|*system.py*)
+            mitm_rss=$((mitm_rss + ${rss:-0}))
+            mitm_fds=$((mitm_fds + ${fds:-0}))
+            mitm_thr=$((mitm_thr + ${thr:-0}))
+            mitm_cnt=$((mitm_cnt + 1))
+            ;;
+        esac
+        ;;
+      egress:*|opensandbox-egress:*|*:egress|*:opensandbox-egress)
         prim_rss=$((prim_rss + ${rss:-0}))
         prim_fds=$((prim_fds + ${fds:-0}))
         prim_thr=$((prim_thr + ${thr:-0}))
         ;;
     esac
   else
-    case "$name:$cmdline" in
-      fsb-fastlet:*|fastlet:*|*:*fastlet*)
+    case "$name:$base" in
+      fsb-fastlet:*|fastlet:*|*:fsb-fastlet|*:fastlet)
         prim_rss=$((prim_rss + ${rss:-0}))
         prim_fds=$((prim_fds + ${fds:-0}))
         prim_thr=$((prim_thr + ${thr:-0}))
@@ -235,10 +254,12 @@ func (p *EgressPodProbe) SnapshotPod(ctx context.Context, namespace, podName str
 	fastletContainer := pickRuntimeContainer(pod, "fastlet", "fsb-fastlet")
 
 	var (
-		wg         sync.WaitGroup
-		mu         sync.Mutex
-		egressErr  error
-		fastletErr error
+		wg          sync.WaitGroup
+		egressExec  *ContainerProcTelemetry
+		fastletExec *ContainerProcTelemetry
+		fastletProm *MetricSet
+		egressErr   error
+		fastletErr  error
 	)
 
 	execTimeout := p.cfg.ExecTimeout
@@ -253,15 +274,11 @@ func (p *EgressPodProbe) SnapshotPod(ctx context.Context, namespace, podName str
 			script := "mode=\"egress\"\n" + containerTelemetryScriptBody
 			stdout, stderr, execErr := execCommand(ctx, p.clients.Execer, namespace, podName, egressContainer, []string{"/bin/sh", "-c", script}, execTimeout)
 			if execErr != nil {
-				mu.Lock()
 				egressErr = fmt.Errorf("egress exec (%s): %w (%s)", egressContainer, execErr, strings.TrimSpace(stderr))
-				mu.Unlock()
 				return
 			}
 			parsed := parseContainerProcTelemetry(stdout)
-			mu.Lock()
-			snap.Egress = parsed
-			mu.Unlock()
+			egressExec = &parsed
 		}()
 	}
 
@@ -272,15 +289,11 @@ func (p *EgressPodProbe) SnapshotPod(ctx context.Context, namespace, podName str
 			script := "mode=\"fastlet\"\n" + containerTelemetryScriptBody
 			stdout, stderr, execErr := execCommand(ctx, p.clients.Execer, namespace, podName, fastletContainer, []string{"/bin/sh", "-c", script}, execTimeout)
 			if execErr != nil {
-				mu.Lock()
 				fastletErr = fmt.Errorf("fastlet exec (%s): %w (%s)", fastletContainer, execErr, strings.TrimSpace(stderr))
-				mu.Unlock()
 				return
 			}
 			parsed := parseContainerProcTelemetry(stdout)
-			mu.Lock()
-			snap.Fastlet = parsed
-			mu.Unlock()
+			fastletExec = &parsed
 		}()
 	}
 
@@ -303,28 +316,35 @@ func (p *EgressPodProbe) SnapshotPod(ctx context.Context, namespace, podName str
 			if scrapeErr != nil || ms == nil {
 				return
 			}
-			mu.Lock()
-			defer mu.Unlock()
-			if v := ms.Sum("go_goroutines", nil); v > 0 {
-				snap.Fastlet.Goroutines = v
-			}
-			if v := ms.Sum("process_cpu_seconds_total", nil); v > 0 {
-				snap.Fastlet.PromCPUSeconds = v
-			}
-			if snap.Fastlet.PrimaryRSSMiB == 0 {
-				if v := ms.Sum("process_resident_memory_bytes", nil); v > 0 {
-					snap.Fastlet.PrimaryRSSMiB = v / float64(bytesPerMiB)
-				}
-			}
-			if snap.Fastlet.PrimaryOpenFDs == 0 {
-				if v := ms.Sum("process_open_fds", nil); v > 0 {
-					snap.Fastlet.PrimaryOpenFDs = int64(v)
-				}
-			}
+			fastletProm = ms
 		}()
 	}
 
 	wg.Wait()
+	if egressExec != nil {
+		snap.Egress = *egressExec
+	}
+	if fastletExec != nil {
+		snap.Fastlet = *fastletExec
+	}
+	if fastletProm != nil {
+		if v := fastletProm.Sum("go_goroutines", nil); v > 0 {
+			snap.Fastlet.Goroutines = v
+		}
+		if v := fastletProm.Sum("process_cpu_seconds_total", nil); v > 0 {
+			snap.Fastlet.PromCPUSeconds = v
+		}
+		if snap.Fastlet.PrimaryRSSMiB == 0 {
+			if v := fastletProm.Sum("process_resident_memory_bytes", nil); v > 0 {
+				snap.Fastlet.PrimaryRSSMiB = v / float64(bytesPerMiB)
+			}
+		}
+		if snap.Fastlet.PrimaryOpenFDs == 0 {
+			if v := fastletProm.Sum("process_open_fds", nil); v > 0 {
+				snap.Fastlet.PrimaryOpenFDs = int64(v)
+			}
+		}
+	}
 	if egressErr != nil {
 		snap.Warnings = append(snap.Warnings, egressErr.Error())
 	}
