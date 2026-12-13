@@ -21,11 +21,14 @@ package resolverauth
 
 import (
 	"bytes"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"net/url"
 	"regexp"
@@ -34,7 +37,6 @@ import (
 	"strings"
 	"time"
 
-	jose "github.com/go-jose/go-jose/v3"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -300,34 +302,68 @@ func checkKidScope(parsed ParsedKid, subject string, allowedPools map[string]str
 	return nil
 }
 
+const p521CoordBytes = 66 // ceil(521 / 8) per RFC 7518 Section 6.2.1.2
+
+type ecPublicJWKFields struct {
+	Kty string          `json:"kty"`
+	Crv string          `json:"crv"`
+	Use string          `json:"use"`
+	Alg string          `json:"alg"`
+	Kid string          `json:"kid"`
+	X   string          `json:"x"`
+	Y   string          `json:"y"`
+	D   json.RawMessage `json:"d"`
+}
+
+func parsePublicECP521JWK(jwkRaw []byte) (*ecdsa.PublicKey, ecPublicJWKFields, error) {
+	trimmed := bytes.TrimSpace(jwkRaw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, ecPublicJWKFields{}, errors.New("JWK must be a JSON object")
+	}
+	var meta ecPublicJWKFields
+	if err := json.Unmarshal(trimmed, &meta); err != nil {
+		return nil, ecPublicJWKFields{}, err
+	}
+	if len(meta.D) > 0 {
+		return nil, meta, errors.New("public JWK must not carry private coordinate d")
+	}
+	if meta.Kty != "EC" || meta.Crv != "P-521" {
+		return nil, meta, errors.New("JWK must be an EC P-521 key")
+	}
+	xBytes, err := base64.RawURLEncoding.DecodeString(meta.X)
+	if err != nil || len(xBytes) != p521CoordBytes {
+		return nil, meta, errors.New("JWK x coordinate must be 66-byte unpadded base64url")
+	}
+	yBytes, err := base64.RawURLEncoding.DecodeString(meta.Y)
+	if err != nil || len(yBytes) != p521CoordBytes {
+		return nil, meta, errors.New("JWK y coordinate must be 66-byte unpadded base64url")
+	}
+	// Validate curve membership and coordinate bounds via Go 1.20 crypto/ecdh.
+	uncompressed := make([]byte, 1+2*p521CoordBytes)
+	uncompressed[0] = 0x04
+	copy(uncompressed[1:1+p521CoordBytes], xBytes)
+	copy(uncompressed[1+p521CoordBytes:], yBytes)
+	if _, err := ecdh.P521().NewPublicKey(uncompressed); err != nil {
+		return nil, meta, fmt.Errorf("JWK point is not valid on P-521: %w", err)
+	}
+	pub := &ecdsa.PublicKey{
+		Curve: elliptic.P521(),
+		X:     new(big.Int).SetBytes(xBytes),
+		Y:     new(big.Int).SetBytes(yBytes),
+	}
+	return pub, meta, nil
+}
+
 func loadPublicECP521JWK(jwkRaw []byte, expectedKid, expectedAlg string) (*ecdsa.PublicKey, error) {
 	if len(bytes.TrimSpace(jwkRaw)) == 0 {
 		return nil, verifyErr(ErrCodeUnknownKid, fmt.Sprintf("kid %q absent from JWKS", expectedKid), nil)
 	}
-	var meta struct {
-		Kty string          `json:"kty"`
-		Crv string          `json:"crv"`
-		Use string          `json:"use"`
-		Alg string          `json:"alg"`
-		Kid string          `json:"kid"`
-		D   json.RawMessage `json:"d"`
+	pub, meta, err := parsePublicECP521JWK(jwkRaw)
+	if err != nil {
+		return nil, verifyErr(ErrCodeUnknownKid, err.Error(), err)
 	}
-	if err := json.Unmarshal(jwkRaw, &meta); err != nil {
-		return nil, verifyErr(ErrCodeUnknownKid, "JWK is not valid JSON", err)
-	}
-	if len(meta.D) > 0 {
-		return nil, verifyErr(ErrCodeUnknownKid, "public JWK must not carry private coordinate d", nil)
-	}
-	if meta.Kty != "EC" || meta.Crv != "P-521" || meta.Use != "sig" || meta.Alg != expectedAlg || meta.Kid != expectedKid {
+	if meta.Use != "sig" || meta.Alg != expectedAlg || meta.Kid != expectedKid {
 		return nil, verifyErr(ErrCodeUnknownKid, "JWK does not match EC/P-521/sig and header alg/kid", nil)
-	}
-	var jwk jose.JSONWebKey
-	if err := json.Unmarshal(jwkRaw, &jwk); err != nil || !jwk.Valid() || !jwk.IsPublic() {
-		return nil, verifyErr(ErrCodeUnknownKid, "JWK is not a valid public EC P-521 key", err)
-	}
-	pub, ok := jwk.Key.(*ecdsa.PublicKey)
-	if !ok || pub == nil || pub.Curve != elliptic.P521() {
-		return nil, verifyErr(ErrCodeUnknownKid, "JWK key is not EC P-521", nil)
 	}
 	return pub, nil
 }

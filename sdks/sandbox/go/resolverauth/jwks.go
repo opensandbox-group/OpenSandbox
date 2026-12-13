@@ -15,6 +15,7 @@
 package resolverauth
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -29,7 +30,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	jose "github.com/go-jose/go-jose/v3"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"golang.org/x/sync/semaphore"
 	"golang.org/x/sync/singleflight"
@@ -357,31 +357,33 @@ func parseJWKSResponse(body []byte, kid string) ([]byte, error) {
 	if err := json.Unmarshal(body, &envelope); err != nil || envelope.Keys == nil {
 		return nil, &JWKSFetchError{Detail: "JWKS response must be an RFC 7517 object with a 'keys' list", Err: err}
 	}
-	var jwks jose.JSONWebKeySet
-	if err := json.Unmarshal(body, &jwks); err != nil {
-		return nil, &JWKSFetchError{Detail: "JWKS response is not a valid RFC 7517 JWKSet", Err: err}
-	}
-	matchedKeys := jwks.Key(kid)
-	if len(matchedKeys) != 1 || !matchedKeys[0].Valid() || !matchedKeys[0].IsPublic() {
-		return nil, &JWKSFetchError{Detail: fmt.Sprintf("JWKS response must contain exactly one valid public key for kid %q", kid)}
-	}
 	var rawMatch []byte
+	matchCount := 0
 	for _, entry := range envelope.Keys {
+		trimmed := bytes.TrimSpace(entry)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return nil, &JWKSFetchError{Detail: "JWKS response is not a valid RFC 7517 JWKSet"}
+		}
 		var meta struct {
-			Kid string          `json:"kid"`
-			Kty string          `json:"kty"`
-			Crv string          `json:"crv"`
-			D   json.RawMessage `json:"d"`
+			Kid string `json:"kid"`
 		}
-		if json.Unmarshal(entry, &meta) == nil && meta.Kid == kid {
-			if len(meta.D) > 0 || meta.Kty != "EC" || meta.Crv != "P-521" {
-				return nil, &JWKSFetchError{Detail: "JWKS entry must be a public EC P-521 JWK without private coordinate d"}
-			}
-			rawMatch = append([]byte(nil), entry...)
+		if err := json.Unmarshal(trimmed, &meta); err != nil {
+			return nil, &JWKSFetchError{Detail: "JWKS response is not a valid RFC 7517 JWKSet", Err: err}
 		}
+		if meta.Kid != kid {
+			continue
+		}
+		matchCount++
+		if matchCount > 1 {
+			return nil, &JWKSFetchError{Detail: fmt.Sprintf("JWKS response must contain exactly one valid public key for kid %q", kid)}
+		}
+		if _, _, err := parsePublicECP521JWK(trimmed); err != nil {
+			return nil, &JWKSFetchError{Detail: "JWKS entry must be a public EC P-521 JWK without private coordinate d", Err: err}
+		}
+		rawMatch = append([]byte(nil), trimmed...)
 	}
-	if len(rawMatch) == 0 {
-		return nil, &JWKSFetchError{Detail: fmt.Sprintf("JWKS entry for kid %q not found", kid)}
+	if matchCount != 1 {
+		return nil, &JWKSFetchError{Detail: fmt.Sprintf("JWKS response must contain exactly one valid public key for kid %q", kid)}
 	}
 	return rawMatch, nil
 }
