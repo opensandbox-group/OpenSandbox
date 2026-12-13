@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1345,4 +1346,76 @@ func TestBashSession_ForgedExitMarkerIsOutput(t *testing.T) {
 	require.Equal(t, exitMarkerPrefix+"0\nafter\n", out.String())
 	require.NotNil(t, gotErr)
 	require.Equal(t, "4", gotErr.EValue)
+}
+
+func TestBashSession_CloseStopsJobsOfReturnedRuns(t *testing.T) {
+	requireBash(t)
+	session := newBashSession("", nil)
+	t.Cleanup(func() { _ = session.close() })
+	require.NoError(t, session.start())
+
+	pidFile := filepath.Join(t.TempDir(), "bg.pid")
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		// The job inherits the run's stdout, so the run returns through the drain path.
+		Code:    "sleep 300 &\necho $! > " + shellEscape(pidFile),
+		Timeout: 10 * time.Second,
+	}))
+	raw, err := os.ReadFile(pidFile)
+	require.NoError(t, err)
+	var pid int
+	_, err = fmt.Sscanf(string(raw), "%d", &pid)
+	require.NoError(t, err)
+	require.NoError(t, syscall.Kill(pid, 0), "background job should outlive the run")
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+
+	require.NoError(t, session.close())
+	require.Eventually(t, func() bool {
+		return syscall.Kill(pid, 0) == syscall.ESRCH
+	}, 5*time.Second, 20*time.Millisecond, "close left the background job running")
+	require.Zero(t, detachedRunCount(session))
+}
+
+func TestBashSession_DetachedRunReleasedWhenJobExits(t *testing.T) {
+	requireBash(t)
+	session := newBashSession("", nil)
+	t.Cleanup(func() { _ = session.close() })
+	require.NoError(t, session.start())
+
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    "sleep 1 &\necho started",
+		Timeout: 10 * time.Second,
+	}))
+	require.Equal(t, 1, detachedRunCount(session), "session should own the returned run's job")
+	require.Eventually(t, func() bool {
+		return detachedRunCount(session) == 0
+	}, 5*time.Second, 20*time.Millisecond)
+}
+
+func detachedRunCount(s *bashSession) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.detached)
+}
+
+func TestBashSession_ExitTrapOutputKeptWhenHookIsSlow(t *testing.T) {
+	requireBash(t)
+	session := newBashSession("", nil)
+	t.Cleanup(func() { _ = session.close() })
+	require.NoError(t, session.start())
+
+	var out strings.Builder
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		// The EXIT trap writes after the wrapper's exit marker.
+		Code:    "trap 'echo hold; sleep .05; echo expected' EXIT\necho body",
+		Timeout: 10 * time.Second,
+		Hooks: ExecuteResultHook{
+			OnExecuteStdout: func(s string) {
+				out.WriteString(s)
+				if strings.Contains(s, "hold") {
+					time.Sleep(sessionDrainMax + 300*time.Millisecond)
+				}
+			},
+		},
+	}))
+	require.Equal(t, "body\nhold\nexpected\n", out.String())
 }

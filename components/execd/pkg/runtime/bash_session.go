@@ -220,6 +220,37 @@ func (s *bashSession) untrackRunProcess(pid int) {
 	delete(s.runPids, pid)
 }
 
+// detachRun hands a returned run's process group and stdout pipe to the
+// session while background jobs still hold the pipe. It reports false, after
+// killing the group, if the session was closed in the meantime; the caller then
+// keeps ownership of the pipe.
+func (s *bashSession) detachRun(pid int, stdout *os.File) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.started {
+		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
+			log.Warn("bash session: kill process group %d after close: %v", pid, err)
+		}
+		return false
+	}
+	if s.detached == nil {
+		s.detached = make(map[int]*os.File)
+	}
+	s.detached[pid] = stdout
+	return true
+}
+
+// releaseDetachedRun drops a detached run once its pipe is drained to EOF (the
+// jobs are gone) or closed by close().
+func (s *bashSession) releaseDetachedRun(pid int, stdout *os.File) {
+	s.mu.Lock()
+	if s.detached[pid] == stdout {
+		delete(s.detached, pid)
+	}
+	s.mu.Unlock()
+	_ = stdout.Close()
+}
+
 //nolint:gocognit
 func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) error {
 	s.mu.Lock()
@@ -414,13 +445,16 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		if errors.Is(scanErr, os.ErrDeadlineExceeded) {
 			scanErr = nil
 			// Keep draining instead of closing: a closed read end would kill
-			// the jobs with SIGPIPE on their next write.
-			closeStdout = false
+			// the jobs with SIGPIPE on their next write. The session keeps
+			// ownership of the jobs and the drain, so close() still ends them.
 			_ = stdoutR.SetReadDeadline(time.Time{})
-			safego.Go(func() {
-				defer stdoutR.Close()
-				_, _ = io.Copy(io.Discard, stdoutR)
-			})
+			if s.detachRun(runPid, stdoutR) {
+				closeStdout = false
+				safego.Go(func() {
+					_, _ = io.Copy(io.Discard, stdoutR)
+					s.releaseDetachedRun(runPid, stdoutR)
+				})
+			}
 		}
 	}
 	if inEnv {
@@ -793,6 +827,8 @@ func (s *bashSession) close() error {
 
 	pids := s.runPids
 	s.runPids = nil
+	detached := s.detached
+	s.detached = nil
 	s.started = false
 	s.env = nil
 	s.cwd = ""
@@ -801,6 +837,13 @@ func (s *bashSession) close() error {
 		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
 			log.Warn("bash session: kill process group %d: %v (process may have already exited)", pid, err)
 		}
+	}
+	for pid, stdout := range detached {
+		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
+			log.Warn("bash session: kill background jobs of group %d: %v (they may have already exited)", pid, err)
+		}
+		// Unblocks the drain goroutine even if a job left the group.
+		_ = stdout.Close()
 	}
 	return nil
 }
@@ -823,6 +866,11 @@ type sessionOutputReader struct {
 	file       *os.File
 	mu         sync.Mutex
 	drainUntil time.Time
+
+	// queued counts the bytes that were already in the pipe when the drain
+	// deadline first expired; they are still read (only by Read's goroutine).
+	queued      int
+	queuedKnown bool
 }
 
 func (r *sessionOutputReader) startDrain() {
@@ -847,5 +895,32 @@ func (r *sessionOutputReader) armDeadline() {
 
 func (r *sessionOutputReader) Read(p []byte) (int, error) {
 	r.armDeadline()
-	return r.file.Read(p)
+	n, err := r.file.Read(p)
+	if n == 0 && errors.Is(err, os.ErrDeadlineExceeded) {
+		return r.readQueued(p)
+	}
+	return n, err
+}
+
+// readQueued returns bytes that were already buffered in the pipe when the
+// deadline expired. An expired deadline fails a read even if data is waiting,
+// and the shell has exited by then, so that data includes the end of the
+// foreground output (e.g. an EXIT trap that ran after the exit marker while a
+// slow stdout hook held up the reader).
+func (r *sessionOutputReader) readQueued(p []byte) (int, error) {
+	if !r.queuedKnown {
+		r.queuedKnown = true
+		r.queued = pipeQueuedBytes(r.file)
+	}
+	if r.queued <= 0 {
+		return 0, os.ErrDeadlineExceeded
+	}
+	if len(p) > r.queued {
+		p = p[:r.queued]
+	}
+	// The bytes are already in the pipe, so this read does not block.
+	_ = r.file.SetReadDeadline(time.Time{})
+	n, err := r.file.Read(p)
+	r.queued -= n
+	return n, err
 }
