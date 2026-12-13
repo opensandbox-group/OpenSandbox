@@ -21,6 +21,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -34,6 +35,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
@@ -53,6 +55,7 @@ const (
 	DefaultRemoteAPIKeyPath         = "/tmp/.opensandbox-api-key"
 	DefaultRemoteBundleDir          = "/tmp/run-bundle"
 	FirecrackerNodeLabelKey         = "fast-sandbox.io/firecracker-node"
+	RunnerPodLabelKey               = "bench.opensandbox.io/runner"
 	RunnerSpecHashAnnotation        = "bench.opensandbox.io/runner-spec-hash"
 )
 
@@ -218,13 +221,13 @@ func (r *K8sRunner) EnsureEgressEchoService(ctx context.Context, ns, podName str
 			Labels: map[string]string{
 				"app.kubernetes.io/name":       "opensandbox-bench-egress-echo",
 				"app.kubernetes.io/managed-by": "opensandbox-bench",
-				"bench.opensandbox.io/runner":  podName,
+				RunnerPodLabelKey:              podName,
 			},
 		},
 		Spec: corev1.ServiceSpec{
 			Type: corev1.ServiceTypeClusterIP,
 			Selector: map[string]string{
-				"bench.opensandbox.io/runner": podName,
+				RunnerPodLabelKey: podName,
 			},
 			Ports: []corev1.ServicePort{
 				{
@@ -239,6 +242,22 @@ func (r *K8sRunner) EnsureEgressEchoService(ctx context.Context, ns, podName str
 	if _, err := r.Clientset.CoreV1().Services(ns).Create(ctx, svc, metav1.CreateOptions{}); err != nil {
 		if !apierrors.IsAlreadyExists(err) {
 			return "", nil, fmt.Errorf("create egress echo service %s/%s: %w", ns, svcName, err)
+		}
+		existing, getErr := r.Clientset.CoreV1().Services(ns).Get(ctx, svcName, metav1.GetOptions{})
+		if getErr != nil {
+			return "", nil, fmt.Errorf("get existing egress echo service %s/%s: %w", ns, svcName, getErr)
+		}
+		updated := existing.DeepCopy()
+		if updated.Labels == nil {
+			updated.Labels = make(map[string]string, len(svc.Labels))
+		}
+		for k, v := range svc.Labels {
+			updated.Labels[k] = v
+		}
+		updated.Spec.Selector = svc.Spec.Selector
+		updated.Spec.Ports = svc.Spec.Ports
+		if _, updErr := r.Clientset.CoreV1().Services(ns).Update(ctx, updated, metav1.UpdateOptions{}); updErr != nil {
+			return "", nil, fmt.Errorf("reconcile existing egress echo service %s/%s: %w", ns, svcName, updErr)
 		}
 	}
 	host := fmt.Sprintf("%s.%s.svc.cluster.local", svcName, ns)
@@ -275,6 +294,11 @@ func (r *K8sRunner) EnsureNamedRunnerPod(ctx context.Context, prof *profile.Benc
 		if existing.Status.Phase == corev1.PodFailed || existing.Status.Phase == corev1.PodSucceeded {
 			return "", fmt.Errorf("existing runner pod %s/%s is in terminal phase %s; delete it before reusing", ns, podName, existing.Status.Phase)
 		}
+		if existing.Labels[RunnerPodLabelKey] != podName {
+			if err := r.ensureRunnerPodLabel(ctx, ns, podName); err != nil {
+				return "", err
+			}
+		}
 		if existing.Status.Phase == corev1.PodRunning && isPodReady(existing) {
 			r.logger().Info("reusing existing ready runner pod", "namespace", ns, "pod", podName, "node", existing.Spec.NodeName)
 			return podName, nil
@@ -301,6 +325,24 @@ func (r *K8sRunner) EnsureNamedRunnerPod(ctx context.Context, prof *profile.Benc
 		return "", err
 	}
 	return podName, nil
+}
+
+func (r *K8sRunner) ensureRunnerPodLabel(ctx context.Context, ns, podName string) error {
+	patchBody, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"labels": map[string]string{
+				RunnerPodLabelKey: podName,
+			},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("marshal runner pod label patch for %s/%s: %w", ns, podName, err)
+	}
+	if _, err := r.Clientset.CoreV1().Pods(ns).Patch(ctx, podName, types.MergePatchType, patchBody, metav1.PatchOptions{}); err != nil {
+		return fmt.Errorf("patch label %s=%s on reused runner pod %s/%s: %w", RunnerPodLabelKey, podName, ns, podName, err)
+	}
+	r.logger().Info("patched runner selector label onto reused runner pod", "namespace", ns, "pod", podName, "label", RunnerPodLabelKey)
+	return nil
 }
 
 func generateRunnerPodName() (string, error) {
@@ -690,7 +732,7 @@ func BuildRunnerPodSpec(namespace, podName string, prof *profile.BenchmarkProfil
 			Labels: map[string]string{
 				"app.kubernetes.io/name":       "opensandbox-bench-runner",
 				"app.kubernetes.io/managed-by": "opensandbox-bench",
-				"bench.opensandbox.io/runner":  podName,
+				RunnerPodLabelKey:              podName,
 			},
 			Annotations: map[string]string{
 				RunnerSpecHashAnnotation: runnerSpecHash(prof),

@@ -40,8 +40,9 @@ const (
 
 	DefaultProfileName        = "fast-sandbox-overlaybd-ref"
 	DefaultRegistryHostPath   = "/var/lib/opensandbox-bench/registry"
-	DefaultPoolNetworkCIDR    = "172.16.0.0/20"
-	DefaultMaxSandboxesPerPod = 1000
+	DefaultPoolNetworkCIDR                      = "172.16.0.0/20"
+	DefaultMaxSandboxesPerPod                   = 1000
+	DefaultEgressScaleEnforcementTimeoutSeconds = 90
 )
 
 // SupportedRuntimes lists every runtime a BenchmarkProfile may declare; Validate rejects others.
@@ -576,7 +577,7 @@ func (p *BenchmarkProfile) ApplyDefaults() {
 			es.EnforcementPollIntervalMs = 25
 		}
 		if es.EnforcementTimeoutSeconds == 0 {
-			es.EnforcementTimeoutSeconds = 45
+			es.EnforcementTimeoutSeconds = DefaultEgressScaleEnforcementTimeoutSeconds
 		}
 		if es.EchoListenPort == 0 {
 			es.EchoListenPort = 18088
@@ -867,6 +868,21 @@ func (p *BenchmarkProfile) Validate() error {
 		}
 		if es.EnforcementProbeCount < 0 {
 			errs = append(errs, fmt.Errorf("suites.egressScale.enforcementProbeCount must be >= 0, got %d", es.EnforcementProbeCount))
+		}
+		if es.EnforcementPollIntervalMs < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.enforcementPollIntervalMs must be >= 0, got %d", es.EnforcementPollIntervalMs))
+		}
+		if es.EnforcementTimeoutSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.enforcementTimeoutSeconds must be >= 0, got %d", es.EnforcementTimeoutSeconds))
+		}
+		if es.EchoListenPort < 0 || es.EchoListenPort > 65535 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.echoListenPort must be in [0, 65535], got %d", es.EchoListenPort))
+		}
+		if es.ReadinessPollMs < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.readinessPollMs must be >= 0, got %d", es.ReadinessPollMs))
+		}
+		if es.SandboxTimeoutSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.sandboxTimeoutSeconds must be >= 0, got %d", es.SandboxTimeoutSeconds))
 		}
 	}
 

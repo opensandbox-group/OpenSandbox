@@ -16,14 +16,13 @@ package suite
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -42,7 +41,7 @@ const (
 	defaultEgressScaleMarginalProbes   = 5
 	defaultEgressScaleEnforceProbes    = 4
 	defaultEgressScaleEnforcePollMs    = 25
-	defaultEgressScaleEnforceTimeoutS  = 90
+	defaultEgressScaleEnforceTimeoutS  = profile.DefaultEgressScaleEnforcementTimeoutSeconds
 	defaultEgressScaleEchoListenPort   = 18088
 	defaultEgressScaleSandboxTimeoutS  = 3600
 	defaultEgressScaleWaveHTTPTimeout  = 180 * time.Second
@@ -103,6 +102,7 @@ type EgressDataplaneProbeSample struct {
 	APIAckMs             float64  `json:"api_ack_ms"`
 	APISucceeded         bool     `json:"api_succeeded"`
 	DataplaneObserved    bool     `json:"dataplane_observed"`
+	RevokeLeaked         bool     `json:"revoke_leaked,omitempty"`
 	DataplaneEffectiveMs *float64 `json:"dataplane_effective_ms,omitempty"`
 	PostAckDeltaMs       *float64 `json:"post_ack_delta_ms,omitempty"`
 	TotalHits            int      `json:"total_hits,omitempty"`
@@ -218,10 +218,9 @@ type egressEchoServer struct {
 }
 
 type egressEchoTrack struct {
-	firstHit       time.Time
-	lastHit        time.Time
-	totalHits      int
-	firstAuthMatch map[string]time.Time // sha256("Bearer ...") -> first seen timestamp
+	firstHit  time.Time
+	lastHit   time.Time
+	totalHits int
 }
 
 func startEgressEchoServer(port int) (*egressEchoServer, error) {
@@ -265,8 +264,6 @@ func (e *egressEchoServer) handleEcho(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	wave := r.URL.Query().Get("wave")
 	sbx := r.URL.Query().Get("sbx")
-	auth := r.Header.Get("Authorization")
-	authHash := sha256Hex(auth)
 
 	if wave != "" && sbx != "" {
 		e.mu.Lock()
@@ -277,50 +274,29 @@ func (e *egressEchoServer) handleEcho(w http.ResponseWriter, r *http.Request) {
 		}
 		tr, ok := bySbx[sbx]
 		if !ok {
-			tr = &egressEchoTrack{
-				firstHit:       now,
-				firstAuthMatch: make(map[string]time.Time),
-			}
+			tr = &egressEchoTrack{firstHit: now}
 			bySbx[sbx] = tr
 		}
 		tr.lastHit = now
 		tr.totalHits++
-		if auth != "" {
-			if _, seen := tr.firstAuthMatch[authHash]; !seen {
-				tr.firstAuthMatch[authHash] = now
-			}
-		}
 		e.mu.Unlock()
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Connection", "close")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"ok":          true,
-		"has_auth":    auth != "",
-		"auth_sha256": authHash,
-	})
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 }
 
-func (e *egressEchoServer) snapshotWaveTrack(wave, sbx string) (firstHit, lastHit time.Time, total int, authMap map[string]time.Time) {
+func (e *egressEchoServer) snapshotWaveTrack(wave, sbx string) (firstHit, lastHit time.Time, total int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	bySbx := e.hits[wave]
 	if bySbx == nil || bySbx[sbx] == nil {
-		return time.Time{}, time.Time{}, 0, nil
+		return time.Time{}, time.Time{}, 0
 	}
 	tr := bySbx[sbx]
-	authCopy := make(map[string]time.Time, len(tr.firstAuthMatch))
-	for k, v := range tr.firstAuthMatch {
-		authCopy[k] = v
-	}
-	return tr.firstHit, tr.lastHit, tr.totalHits, authCopy
-}
-
-func sha256Hex(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])
+	return tr.firstHit, tr.lastHit, tr.totalHits
 }
 
 func resolveEgressScaleSpec(rc RunContext) profile.EgressScaleSuiteSpec {
@@ -693,7 +669,7 @@ func (s *EgressScaleSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		if waveConc <= 0 || waveConc > len(liveSnapshot) {
 			waveConc = len(liveSnapshot)
 		}
-		stepRes.PolicyAllowWave = s.runPolicyAllowWave(ctx, rc, client, waveLC, rec, echoSrv, dataplaneEchoEnabled, policyTargetHost, liveSnapshot, probeSandboxes, stepTarget, waveConc, spec, snapshotPod)
+		stepRes.PolicyAllowWave = s.runPolicyAllowWave(ctx, client, waveLC, rec, echoSrv, dataplaneEchoEnabled, policyTargetHost, liveSnapshot, probeSandboxes, stepTarget, waveConc, spec, snapshotPod)
 
 		// 4a. Ensure all N sandboxes have an initial Credential Vault (POST for newly ramped sandboxes).
 		var needVault []egressActiveSandbox
@@ -721,13 +697,13 @@ func (s *EgressScaleSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		}
 
 		// 4b. Phase C: Concurrent Credential Vault PATCH Wave across ALL N sandboxes simultaneously (secret rotation v1 -> v2).
-		stepRes.VaultPatchWave = s.runVaultPatchWave(ctx, rc, client, waveLC, rec, echoSrv, dataplaneEchoEnabled, policyTargetHost, liveSnapshot, probeSandboxes, stepTarget, waveConc, spec, snapshotPod)
+		stepRes.VaultPatchWave = s.runVaultPatchWave(ctx, waveLC, rec, liveSnapshot, stepTarget, waveConc, snapshotPod)
 
 		// 5. Phase D: Combined Simultaneous NetworkPolicy + CredentialVault Update Wave (2N concurrent ops).
-		stepRes.CombinedUpdateWave = s.runCombinedUpdateWave(ctx, rc, client, waveLC, rec, echoSrv, dataplaneEchoEnabled, policyTargetHost, liveSnapshot, probeSandboxes, stepTarget, waveConc, spec, snapshotPod)
+		stepRes.CombinedUpdateWave = s.runCombinedUpdateWave(ctx, waveLC, rec, liveSnapshot, stepTarget, waveConc, snapshotPod)
 
 		// 6. Phase E: Concurrent NetworkPolicy Revoke Wave across ALL N sandboxes (allow -> deny echoHost).
-		stepRes.PolicyRevokeWave = s.runPolicyRevokeWave(ctx, rc, client, waveLC, rec, echoSrv, dataplaneEchoEnabled, policyTargetHost, liveSnapshot, probeSandboxes, stepTarget, waveConc, spec, snapshotPod)
+		stepRes.PolicyRevokeWave = s.runPolicyRevokeWave(ctx, client, waveLC, rec, echoSrv, dataplaneEchoEnabled, policyTargetHost, liveSnapshot, probeSandboxes, stepTarget, waveConc, spec, snapshotPod)
 
 		stepResults = append(stepResults, stepRes)
 	}
@@ -740,8 +716,9 @@ func (s *EgressScaleSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		}
 	}
 
+	failureReasons := evaluateEgressScaleFailures(stepResults, spec.MaxBatchFailureRate)
 	status := "passed"
-	if rec.totalOps == 0 || earlyStopped || ctx.Err() != nil {
+	if rec.totalOps == 0 || earlyStopped || ctx.Err() != nil || len(failureReasons) > 0 {
 		status = "failed"
 	}
 
@@ -766,6 +743,9 @@ func (s *EgressScaleSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 	}
 	if stopReason != "" {
 		extra["stop_reason"] = stopReason
+	}
+	if len(failureReasons) > 0 {
+		extra["failure_reasons"] = failureReasons
 	}
 	if baselineTelemetry != nil {
 		extra["baseline_telemetry"] = baselineTelemetry
@@ -964,7 +944,6 @@ func (s *EgressScaleSuite) runMarginalPlusOneProbes(
 
 func (s *EgressScaleSuite) runPolicyAllowWave(
 	ctx context.Context,
-	rc RunContext,
 	client *scaleClient,
 	waveLC *opensandbox.LifecycleClient,
 	rec *scaleRecorder,
@@ -1020,7 +999,7 @@ func (s *EgressScaleSuite) runPolicyAllowWave(
 		for time.Now().Before(waitDeadline) && ctx.Err() == nil {
 			allSeen := true
 			for _, p := range probes {
-				firstHit, _, _, _ := echoSrv.snapshotWaveTrack(waveKey, p.id)
+				firstHit, _, _ := echoSrv.snapshotWaveTrack(waveKey, p.id)
 				if firstHit.IsZero() {
 					allSeen = false
 					break
@@ -1040,7 +1019,7 @@ func (s *EgressScaleSuite) runPolicyAllowWave(
 		hasEff, hasPost := false, false
 		for _, p := range probes {
 			ackInfo := ackTimes[p.id]
-			firstHit, _, totalHits, _ := echoSrv.snapshotWaveTrack(waveKey, p.id)
+			firstHit, _, totalHits := echoSrv.snapshotWaveTrack(waveKey, p.id)
 			sample := EgressDataplaneProbeSample{
 				SandboxID:    p.id,
 				IndexInFleet: p.fleetIdx,
@@ -1152,18 +1131,11 @@ func (s *EgressScaleSuite) runVaultCreateWave(
 
 func (s *EgressScaleSuite) runVaultPatchWave(
 	ctx context.Context,
-	rc RunContext,
-	client *scaleClient,
 	waveLC *opensandbox.LifecycleClient,
 	rec *scaleRecorder,
-	echoSrv *egressEchoServer,
-	echoEnabled bool,
-	targetHost string,
 	live []egressActiveSandbox,
-	probes []egressActiveSandbox,
 	stepTarget int,
 	concurrency int,
-	spec profile.EgressScaleSuiteSpec,
 	snapshotPod func(context.Context) *EgressPodTelemetrySnapshot,
 ) *EgressUpdateWaveSummary {
 	waveKey := fmt.Sprintf("vault_patch_%d", stepTarget)
@@ -1211,18 +1183,11 @@ func (s *EgressScaleSuite) runVaultPatchWave(
 
 func (s *EgressScaleSuite) runCombinedUpdateWave(
 	ctx context.Context,
-	rc RunContext,
-	client *scaleClient,
 	waveLC *opensandbox.LifecycleClient,
 	rec *scaleRecorder,
-	echoSrv *egressEchoServer,
-	echoEnabled bool,
-	targetHost string,
 	live []egressActiveSandbox,
-	probes []egressActiveSandbox,
 	stepTarget int,
 	concurrency int,
-	spec profile.EgressScaleSuiteSpec,
 	snapshotPod func(context.Context) *EgressPodTelemetrySnapshot,
 ) *EgressCombinedWaveSummary {
 	polOpName := fmt.Sprintf("egress_scale_combined_policy_%d", stepTarget)
@@ -1384,7 +1349,6 @@ func (s *EgressScaleSuite) runCombinedUpdateWave(
 
 func (s *EgressScaleSuite) runPolicyRevokeWave(
 	ctx context.Context,
-	rc RunContext,
 	client *scaleClient,
 	waveLC *opensandbox.LifecycleClient,
 	rec *scaleRecorder,
@@ -1401,18 +1365,20 @@ func (s *EgressScaleSuite) runPolicyRevokeWave(
 	waveKey := fmt.Sprintf("np_deny_%d", stepTarget)
 	opName := fmt.Sprintf("egress_scale_policy_revoke_%d", stepTarget)
 
-	var probeCancel context.CancelFunc
-	var probeWG sync.WaitGroup
+	var (
+		probeCtx    context.Context
+		probeCancel context.CancelFunc
+		probeWG     sync.WaitGroup
+	)
 	if echoEnabled && echoSrv != nil && len(probes) > 0 {
-		probeCtx, cancel := context.WithTimeout(ctx, time.Duration(spec.EnforcementTimeoutSeconds)*time.Second)
-		probeCancel = cancel
+		probeCtx, probeCancel = context.WithTimeout(ctx, time.Duration(spec.EnforcementTimeoutSeconds)*time.Second)
 		startGuestEchoProbes(probeCtx, client, probes, targetHost, waveKey, spec.EnforcementPollIntervalMs, spec.EnforcementTimeoutSeconds, &probeWG)
 		// Wait up to 4s for probes to confirm active traffic before revoking.
 		warmDeadline := time.Now().Add(4 * time.Second)
-		for time.Now().Before(warmDeadline) && ctx.Err() == nil {
+		for time.Now().Before(warmDeadline) && ctx.Err() == nil && probeCtx.Err() == nil {
 			allFlowing := true
 			for _, p := range probes {
-				_, _, total, _ := echoSrv.snapshotWaveTrack(waveKey, p.id)
+				_, _, total := echoSrv.snapshotWaveTrack(waveKey, p.id)
 				if total == 0 {
 					allFlowing = false
 					break
@@ -1446,10 +1412,50 @@ func (s *EgressScaleSuite) runPolicyRevokeWave(
 	if echoEnabled && echoSrv != nil && len(probes) > 0 {
 		out.DataplaneMode = "revoke"
 		out.DataplaneProbed = len(probes)
-		// Observe a 1.5s quiet window after all revoke ACKs to detect any stale leakage.
-		select {
-		case <-ctx.Done():
-		case <-time.After(1500 * time.Millisecond):
+		pollMs := spec.EnforcementPollIntervalMs
+		if pollMs <= 0 {
+			pollMs = defaultEgressScaleEnforcePollMs
+		}
+		quietTail := max(time.Second, time.Duration(pollMs*4)*time.Millisecond)
+		minQuietWait := max(1500*time.Millisecond, quietTail)
+		maxQuietWait := max(5*time.Second, minQuietWait+time.Second)
+
+		// Require a hit-free tail while the guest probes are still alive so continuous
+		// post-ACK leakage through the quiet window is flagged rather than counted verified.
+		quietStart := time.Now()
+		quietDeadline := quietStart.Add(maxQuietWait)
+		for ctx.Err() == nil && probeCtx.Err() == nil && time.Now().Before(quietDeadline) {
+			if time.Since(quietStart) >= minQuietWait {
+				allQuiet := true
+				now := time.Now()
+				for _, p := range probes {
+					_, lastHit, total := echoSrv.snapshotWaveTrack(waveKey, p.id)
+					if total == 0 || lastHit.IsZero() || now.Sub(lastHit) < quietTail {
+						allQuiet = false
+						break
+					}
+				}
+				if allQuiet {
+					break
+				}
+			}
+			select {
+			case <-ctx.Done():
+			case <-probeCtx.Done():
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+
+		observedAt := time.Now()
+		probeAlive := ctx.Err() == nil && probeCtx.Err() == nil
+		type revokeSnapshot struct {
+			lastHit   time.Time
+			totalHits int
+		}
+		snaps := make(map[string]revokeSnapshot, len(probes))
+		for _, p := range probes {
+			_, lastHit, totalHits := echoSrv.snapshotWaveTrack(waveKey, p.id)
+			snaps[p.id] = revokeSnapshot{lastHit: lastHit, totalHits: totalHits}
 		}
 		if probeCancel != nil {
 			probeCancel()
@@ -1460,30 +1466,34 @@ func (s *EgressScaleSuite) runPolicyRevokeWave(
 		hasRevoke, hasPost := false, false
 		for _, p := range probes {
 			ackInfo := ackTimes[p.id]
-			_, lastHit, totalHits, _ := echoSrv.snapshotWaveTrack(waveKey, p.id)
+			snap := snaps[p.id]
 			sample := EgressDataplaneProbeSample{
 				SandboxID:    p.id,
 				IndexInFleet: p.fleetIdx,
 				APIAckMs:     ackInfo.ackMs,
 				APISucceeded: ackInfo.ok,
-				TotalHits:    totalHits,
+				TotalHits:    snap.totalHits,
 			}
-			if totalHits > 0 && !lastHit.IsZero() {
-				sample.DataplaneObserved = true
-				out.DataplaneVerified++
-				effMs := math.Max(0, float64(lastHit.Sub(waveStart).Microseconds())/1000.0)
+			if snap.totalHits > 0 && !snap.lastHit.IsZero() {
+				effMs := math.Max(0, float64(snap.lastHit.Sub(waveStart).Microseconds())/1000.0)
 				sample.DataplaneEffectiveMs = &effMs
 				if !hasRevoke || effMs > maxRevoke {
 					maxRevoke = effMs
 					hasRevoke = true
 				}
 				if ackInfo.ok && !ackInfo.ackAt.IsZero() {
-					deltaMs := float64(lastHit.Sub(ackInfo.ackAt).Microseconds()) / 1000.0
+					deltaMs := float64(snap.lastHit.Sub(ackInfo.ackAt).Microseconds()) / 1000.0
 					sample.PostAckDeltaMs = &deltaMs
 					if !hasPost || deltaMs > maxPostAck {
 						maxPostAck = deltaMs
 						hasPost = true
 					}
+				}
+				if probeAlive && observedAt.Sub(snap.lastHit) >= quietTail {
+					sample.DataplaneObserved = true
+					out.DataplaneVerified++
+				} else if probeAlive {
+					sample.RevokeLeaked = true
 				}
 			}
 			out.Probes = append(out.Probes, sample)
@@ -1502,6 +1512,70 @@ func (s *EgressScaleSuite) runPolicyRevokeWave(
 		}
 	}
 	return out
+}
+
+func evaluateEgressScaleFailures(tiers []EgressScaleStepResult, maxFailureRate float64) []string {
+	if len(tiers) == 0 {
+		return []string{"no egress-scale tiers executed"}
+	}
+	var reasons []string
+	checkWave := func(tierTarget int, label string, w *EgressUpdateWaveSummary) {
+		if w == nil {
+			return
+		}
+		if w.TargetCount > 0 && (w.Succeeded == 0 || w.FailureRate > maxFailureRate) {
+			reasons = append(reasons, fmt.Sprintf("tier %d %s wave failed: %d/%d failed (rate %.2f%% > max %.2f%%)",
+				tierTarget, label, w.Failed, w.TargetCount, w.FailureRate*100.0, maxFailureRate*100.0))
+		}
+		var leaked int
+		for _, p := range w.Probes {
+			if p.RevokeLeaked {
+				leaked++
+			}
+		}
+		if leaked > 0 {
+			reasons = append(reasons, fmt.Sprintf("tier %d %s detected post-revoke dataplane leakage on %d/%d probes",
+				tierTarget, label, leaked, w.DataplaneProbed))
+		} else if w.DataplaneProbed > 0 && w.DataplaneVerified < w.DataplaneProbed {
+			reasons = append(reasons, fmt.Sprintf("tier %d %s dataplane verification incomplete: %d/%d probes verified",
+				tierTarget, label, w.DataplaneVerified, w.DataplaneProbed))
+		}
+	}
+	for _, tier := range tiers {
+		if tier.StoppedEarly {
+			continue
+		}
+		if tier.LiveSandboxes == 0 {
+			reasons = append(reasons, fmt.Sprintf("tier %d reached 0 live sandboxes", tier.TargetCount))
+			continue
+		}
+		if m := tier.MarginalPlusOne; m != nil && m.ProbesAttempted > 0 {
+			failRate := float64(m.ProbesFailed) / float64(m.ProbesAttempted)
+			if m.ProbesSucceeded == 0 || failRate > maxFailureRate {
+				reasons = append(reasons, fmt.Sprintf("tier %d marginal +1 probes failed: %d/%d failed (rate %.2f%% > max %.2f%%)",
+					tier.TargetCount, m.ProbesFailed, m.ProbesAttempted, failRate*100.0, maxFailureRate*100.0))
+			}
+		}
+		checkWave(tier.TargetCount, "policy-allow", tier.PolicyAllowWave)
+		checkWave(tier.TargetCount, "vault-create", tier.VaultCreateWave)
+		checkWave(tier.TargetCount, "vault-patch", tier.VaultPatchWave)
+		if c := tier.CombinedUpdateWave; c != nil && c.TotalRequests > 0 {
+			totalSucc := c.PolicySucceeded + c.VaultSucceeded
+			totalFail := c.PolicyFailed + c.VaultFailed
+			totalRate := float64(totalFail) / float64(c.TotalRequests)
+			var polRate, vaultRate float64
+			if c.TargetCount > 0 {
+				polRate = float64(c.PolicyFailed) / float64(c.TargetCount)
+				vaultRate = float64(c.VaultFailed) / float64(c.TargetCount)
+			}
+			if totalSucc == 0 || totalRate > maxFailureRate || polRate > maxFailureRate || vaultRate > maxFailureRate {
+				reasons = append(reasons, fmt.Sprintf("tier %d combined-2N wave failed: policy %d/%d failed, vault %d/%d failed (max %.2f%%)",
+					tier.TargetCount, c.PolicyFailed, c.TargetCount, c.VaultFailed, c.TargetCount, maxFailureRate*100.0))
+			}
+		}
+		checkWave(tier.TargetCount, "policy-revoke", tier.PolicyRevokeWave)
+	}
+	return reasons
 }
 
 type waveAckInfo struct {
@@ -1634,11 +1708,11 @@ func startGuestEchoProbes(
 		wg.Add(1)
 		go func(sbx egressActiveSandbox) {
 			defer wg.Done()
-			url := fmt.Sprintf("http://%s/echo?sbx=%s&wave=%s", echoHost, sbx.id, waveKey)
+			probeURL := fmt.Sprintf("http://%s/echo?sbx=%s&wave=%s", echoHost, url.QueryEscape(sbx.id), url.QueryEscape(waveKey))
 			py := fmt.Sprintf(`python3 -c '
-import time, urllib.request
-url = %q
-end = time.monotonic() + %d
+import sys, time, urllib.request
+url, max_s, poll_s = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
+end = time.monotonic() + max_s
 while time.monotonic() < end:
     try:
         req = urllib.request.Request(url, headers={"Connection": "close"})
@@ -1646,11 +1720,15 @@ while time.monotonic() < end:
             r.read(256)
     except Exception:
         pass
-    time.sleep(%.4f)
-'`, url, maxSec, pollSec)
+    time.sleep(poll_s)
+' %s %d %.4f`, shellQuoteSingle(probeURL), maxSec, pollSec)
 			_, _ = client.runCommandWithTimeout(ctx, sbx.epURL, sbx.epHeaders, py, time.Duration(maxSec+5)*time.Second)
 		}(p)
 	}
+}
+
+func shellQuoteSingle(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func pickEgressProbeSandboxes(live []egressActiveSandbox, count int) []egressActiveSandbox {

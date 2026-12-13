@@ -379,6 +379,7 @@ type egressScaleTierView struct {
 	SingleFastletPin   bool                     `json:"single_fastlet_pinned"`
 	MarginalPlusOne    *egressScaleMarginalView `json:"marginal_plus_one"`
 	PolicyAllowWave    *egressScaleWaveView     `json:"policy_allow_wave"`
+	VaultCreateWave    *egressScaleWaveView     `json:"vault_create_wave"`
 	VaultPatchWave     *egressScaleWaveView     `json:"vault_patch_wave"`
 	CombinedUpdateWave *egressScaleCombinedView `json:"combined_update_wave"`
 	PolicyRevokeWave   *egressScaleWaveView     `json:"policy_revoke_wave"`
@@ -469,6 +470,7 @@ func renderEgressScaleMarkdown(b *strings.Builder, suiteNames []string, suites m
 		}
 		for _, t := range tiers {
 			writeWaveRow(t.LiveSandboxes, "policy-allow", t.PolicyAllowWave)
+			writeWaveRow(t.LiveSandboxes, "vault-create", t.VaultCreateWave)
 			writeWaveRow(t.LiveSandboxes, "vault-patch", t.VaultPatchWave)
 			if c := t.CombinedUpdateWave; c != nil {
 				egCPU, egThr, egMem := "-", "-", "-"
