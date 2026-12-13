@@ -14,7 +14,12 @@
 
 package model
 
-import "time"
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+)
 
 type FileInfo struct {
 	Path       string    `json:"path,omitempty"`
@@ -34,6 +39,19 @@ type Permission struct {
 	Owner string `json:"owner"`
 	Group string `json:"group"`
 	Mode  int    `json:"mode"`
+}
+
+// ParseMode reads Mode, written as octal digits in decimal form (755 for
+// 0o755). A Mode of 0 means unset and parses to 0.
+func (p Permission) ParseMode() (os.FileMode, error) {
+	if p.Mode == 0 {
+		return 0, nil
+	}
+	mode, err := strconv.ParseUint(strconv.Itoa(p.Mode), 8, 32)
+	if err != nil {
+		return 0, fmt.Errorf("invalid mode %d: must be octal digits such as 755", p.Mode)
+	}
+	return os.FileMode(mode), nil
 }
 
 type RenameFileItem struct {

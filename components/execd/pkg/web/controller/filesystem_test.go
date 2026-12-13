@@ -697,7 +697,7 @@ func TestFilesystemDirectoryRoutesRejectStagingNames(t *testing.T) {
 			t.Run("make", func(t *testing.T) {
 				target := filepath.Join(t.TempDir(), stagingName)
 				payload, err := json.Marshal(map[string]model.Permission{
-					target + string(os.PathSeparator) + ".": {Mode: 0o755},
+					target + string(os.PathSeparator) + ".": {Mode: 755},
 				})
 				require.NoError(t, err)
 
@@ -1224,5 +1224,30 @@ func TestDownloadFileRegularFileControls(t *testing.T) {
 			require.Equal(t, model.ErrorCodeFileNotFound, resp.Code)
 			require.NotEmpty(t, resp.Message)
 		})
+	}
+}
+
+// A mode that is not octal is the caller's mistake: answer 400 before any
+// directory in the batch is created.
+func TestFilesystemControllerMakeDirsRejectsInvalidModeBeforeCreating(t *testing.T) {
+	root := t.TempDir()
+	valid := filepath.Join(root, "valid")
+	invalid := filepath.Join(root, "invalid")
+	body, err := json.Marshal(map[string]model.Permission{
+		valid:   {Mode: 755},
+		invalid: {Mode: 789},
+	})
+	require.NoError(t, err)
+
+	ctrl, rec := newFilesystemController(t, http.MethodPost, "/directories", body)
+	ctrl.MakeDirs()
+
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+	for _, dir := range []string{valid, invalid} {
+		_, err := os.Stat(dir)
+		require.ErrorIs(t, err, os.ErrNotExist, "directory created: %s", dir)
 	}
 }

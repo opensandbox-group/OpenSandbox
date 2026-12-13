@@ -167,6 +167,19 @@ func (c *FilesystemController) MakeDirs() {
 		return
 	}
 
+	// Check every mode first: MakeDir creates the directory before applying
+	// the mode, so a bad one found there would leave the batch half-made.
+	for dir, perm := range request {
+		if _, err := perm.ParseMode(); err != nil {
+			c.RespondError(
+				http.StatusBadRequest,
+				model.ErrorCodeInvalidRequest,
+				fmt.Sprintf("%s: %v", dir, err),
+			)
+			return
+		}
+	}
+
 	for dir, perm := range request {
 		if err := MakeDir(dir, perm); err != nil {
 			c.handleFileError(err)
