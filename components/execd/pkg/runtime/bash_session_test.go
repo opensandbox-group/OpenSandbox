@@ -875,6 +875,46 @@ func TestBashSession_InterruptKeepsSession(t *testing.T) {
 	require.Equal(t, []string{"kept\n"}, stdout)
 }
 
+// An interrupt that lands after the run reported init but before its process
+// is tracked still stops that run.
+func TestBashSession_InterruptStopsRunStillStarting(t *testing.T) {
+	session := newBashSession("", nil)
+	require.NoError(t, session.start())
+	t.Cleanup(func() { _ = session.close() })
+
+	start := time.Now()
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    "sleep 30",
+		Timeout: 60 * time.Second,
+		Hooks: ExecuteResultHook{
+			OnExecuteInit: func(string) { session.interrupt() },
+		},
+	}))
+	require.Less(t, time.Since(start), 10*time.Second, "the interrupted run kept running")
+}
+
+// A run killed partway through the wrapper's environment dump leaves the
+// session environment as it was.
+func TestBashSession_IncompleteEnvDumpKeepsEnv(t *testing.T) {
+	session := newBashSession("", nil)
+	require.NoError(t, session.start())
+	t.Cleanup(func() { _ = session.close() })
+	run := func(code string, hooks ExecuteResultHook) {
+		require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+			Code: code, Timeout: 3 * time.Second, Hooks: hooks,
+		}))
+	}
+
+	run("export FOO=kept", ExecuteResultHook{})
+	run(fmt.Sprintf("printf '%%s\\n' %s 'declare -x ONLY=partial'; kill -KILL $$", envDumpStartMarker), ExecuteResultHook{})
+
+	var stdout []string
+	run("echo $FOO", ExecuteResultHook{
+		OnExecuteStdout: func(text string) { stdout = append(stdout, text) },
+	})
+	require.Equal(t, []string{"kept\n"}, stdout)
+}
+
 func TestBashSession_CloseWithNoActiveRun(t *testing.T) {
 	session := newBashSession("", nil)
 	require.NoError(t, session.start())
