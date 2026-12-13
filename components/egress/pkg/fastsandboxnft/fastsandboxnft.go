@@ -204,6 +204,13 @@ type Applier struct {
 	policyBatchQueue  []*policyBatchReq
 	maxPolicyBatch    int
 	maxPolicyBytes    int
+
+	// Refresh chunk bounds keep periodic connection refresh ticks within the
+	// direct netlink wire budget and release a.mu between chunks so policy
+	// mutations and DNS AddResolvedIPs can interleave without long stalls.
+	maxRefreshBatch   int
+	maxRefreshBytes   int
+	afterRefreshChunk func() // injectable for tests; runs between chunks with a.mu unlocked
 }
 
 const defaultMaxPolicyBatch = 16
@@ -239,6 +246,8 @@ func NewApplier(r Runner, opts ...Options) *Applier {
 		now:                 time.Now,
 		maxPolicyBatch:      defaultMaxPolicyBatch,
 		maxPolicyBytes:      nftnetlink.MaxBatchWireBytes,
+		maxRefreshBatch:     defaultMaxRefreshBatch,
+		maxRefreshBytes:     nftnetlink.MaxBatchWireBytes,
 	}
 	if len(opts) > 0 {
 		a.opts = opts[0]
@@ -1344,19 +1353,70 @@ func writeDeleteDispatchElements(b *strings.Builder, att actionhandler.NetworkAt
 
 // writeResolvedIPsFragment adds or renews DNS-learned IPs in a subject's
 // dynamic sets with clamped TTLs (mirrors pkg/nftables lease behavior).
+// Addresses are grouped per family and deduplicated so multi-IP updates emit
+// one add/delete/add-timeout triple per set instead of three commands per IP.
 func writeResolvedIPsFragment(b *strings.Builder, s subject.Subject, ips []nftables.ResolvedIP) {
+	var (
+		v4Addrs []netip.Addr
+		v6Addrs []netip.Addr
+		v4TTLs  map[netip.Addr]time.Duration
+		v6TTLs  map[netip.Addr]time.Duration
+	)
 	for _, r := range ips {
 		addr := r.Addr.Unmap()
-		var set string
-		if addr.Is4() {
-			set = dynSetName(s, "v4")
-		} else if addr.Is6() {
-			set = dynSetName(s, "v6")
-		} else {
+		if !addr.IsValid() {
 			continue
 		}
-		nftables.WriteTimedElement(b, TableName, set, addr, nftables.ClampTTL(r.TTL))
+		ttl := nftables.ClampTTL(r.TTL)
+		if addr.Is4() {
+			if v4TTLs == nil {
+				v4TTLs = make(map[netip.Addr]time.Duration, len(ips))
+			}
+			if prev, seen := v4TTLs[addr]; seen {
+				if ttl > prev {
+					v4TTLs[addr] = ttl
+				}
+				continue
+			}
+			v4TTLs[addr] = ttl
+			v4Addrs = append(v4Addrs, addr)
+		} else if addr.Is6() {
+			if v6TTLs == nil {
+				v6TTLs = make(map[netip.Addr]time.Duration, len(ips))
+			}
+			if prev, seen := v6TTLs[addr]; seen {
+				if ttl > prev {
+					v6TTLs[addr] = ttl
+				}
+				continue
+			}
+			v6TTLs[addr] = ttl
+			v6Addrs = append(v6Addrs, addr)
+		}
 	}
+	writeGroupedTimedElements(b, dynSetName(s, "v4"), v4Addrs, v4TTLs)
+	writeGroupedTimedElements(b, dynSetName(s, "v6"), v6Addrs, v6TTLs)
+}
+
+func writeGroupedTimedElements(b *strings.Builder, set string, addrs []netip.Addr, ttls map[netip.Addr]time.Duration) {
+	if len(addrs) == 0 {
+		return
+	}
+	if len(addrs) == 1 {
+		nftables.WriteTimedElement(b, TableName, set, addrs[0], ttls[addrs[0]])
+		return
+	}
+	plain := make([]string, len(addrs))
+	timed := make([]string, len(addrs))
+	for i, addr := range addrs {
+		s := addr.String()
+		plain[i] = s
+		timed[i] = fmt.Sprintf("%s timeout %ds", s, int(ttls[addr]/time.Second))
+	}
+	joinedPlain := strings.Join(plain, ", ")
+	fmt.Fprintf(b, "add element inet %s %s { %s }\n", TableName, set, joinedPlain)
+	fmt.Fprintf(b, "delete element inet %s %s { %s }\n", TableName, set, joinedPlain)
+	fmt.Fprintf(b, "add element inet %s %s { %s }\n", TableName, set, strings.Join(timed, ", "))
 }
 
 // writeRemainingLeasesFragment re-adds a subject's unexpired DNS-learned IPs

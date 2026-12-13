@@ -15,22 +15,35 @@
 package fastsandboxnft
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"net/netip"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/nftables"
+	"github.com/alibaba/opensandbox/egress/pkg/nftnetlink"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 	"github.com/alibaba/opensandbox/egress/pkg/telemetry"
 	"github.com/alibaba/opensandbox/internal/safego"
 )
 
-// connectionRefreshInterval is how often active TCP connections renew their
-// dynamic set leases (matches the sidecar profile's default).
-const connectionRefreshInterval = 30 * time.Second
+const (
+	// connectionRefreshInterval is how often active TCP connections renew their
+	// dynamic set leases (matches the sidecar profile's default).
+	connectionRefreshInterval = 30 * time.Second
+	// defaultMaxRefreshBatch caps subjects per refresh nft transaction so each
+	// a.mu hold stays short and policy/DNS updates can interleave between chunks.
+	defaultMaxRefreshBatch = 32
+	// refreshOpTimeout bounds a single conntrack read or nft chunk commit so a
+	// slow kernel call cannot wedge the refresh loop indefinitely.
+	refreshOpTimeout         = 5 * time.Second
+	slowRefreshWarnThreshold = 500 * time.Millisecond
+)
 
 // conntrackEntry is one Pod-netns conntrack flow in its ORIGINAL direction
 // (src = the sandbox's own IP, which REDIRECT preserves).
@@ -50,16 +63,34 @@ type refreshState struct {
 	pending map[netip.Addr]struct{}
 }
 
-// readConntrack reads the Pod netns conntrack table. The forward hook
-// traverses every sandbox flow, so the table holds each sandbox's
-// connections keyed by source IP — one read serves all subjects (the OSEP's
-// bucketed-per-subject refresh).
+// readConntrack streams the Pod netns conntrack table and returns only active
+// TCP entries. The forward hook traverses every sandbox flow, so one scan
+// serves all subjects (the OSEP's bucketed-per-subject refresh) while skipping
+// UDP and inactive TCP states without allocating per-line slices.
 func readConntrack(ctx context.Context) ([]conntrackEntry, error) {
-	data, err := os.ReadFile("/proc/net/nf_conntrack")
+	f, err := os.Open("/proc/net/nf_conntrack")
 	if err != nil {
 		return nil, err
 	}
-	return parseConntrackTCPEntries(data), nil
+	defer func() { _ = f.Close() }()
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	var out []conntrackEntry
+	for i := 0; scanner.Scan(); i++ {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if e, ok := parseConntrackTCPLine(scanner.Bytes(), true); ok {
+			out = append(out, e)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // parseConntrackTCPEntries parses /proc/net/nf_conntrack lines. Only TCP
@@ -68,31 +99,83 @@ func readConntrack(ctx context.Context) ([]conntrackEntry, error) {
 // direction follows for NAT'd flows).
 func parseConntrackTCPEntries(data []byte) []conntrackEntry {
 	var out []conntrackEntry
-	for _, line := range strings.Split(string(data), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 6 || f[2] != "tcp" {
-			continue
+	for len(data) > 0 {
+		var line []byte
+		if idx := bytes.IndexByte(data, '\n'); idx >= 0 {
+			line = data[:idx]
+			data = data[idx+1:]
+		} else {
+			line = data
+			data = nil
 		}
-		var e conntrackEntry
-		e.state = f[5]
-		for _, tok := range f[6:] {
-			if v, ok := strings.CutPrefix(tok, "src="); ok && !e.src.IsValid() {
-				if a, err := netip.ParseAddr(v); err == nil {
-					e.src = a
-				}
-				continue
-			}
-			if v, ok := strings.CutPrefix(tok, "dst="); ok && !e.dst.IsValid() {
-				if a, err := netip.ParseAddr(v); err == nil {
-					e.dst = a
-				}
-			}
-		}
-		if e.src.IsValid() && e.dst.IsValid() {
+		if e, ok := parseConntrackTCPLine(line, false); ok {
 			out = append(out, e)
 		}
 	}
 	return out
+}
+
+func nextASCIIField(b []byte) (tok, rest []byte) {
+	i := 0
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r') {
+		i++
+	}
+	if i == len(b) {
+		return nil, nil
+	}
+	j := i
+	for j < len(b) && b[j] != ' ' && b[j] != '\t' && b[j] != '\r' {
+		j++
+	}
+	return b[i:j], b[j:]
+}
+
+func parseConntrackTCPLine(line []byte, activeOnly bool) (conntrackEntry, bool) {
+	var tok []byte
+	rest := line
+	// Columns: 0=l3proto 1=l3num 2=l4proto 3=l4num 4=timeout 5=state 6..=kv
+	for col := 0; col < 6; col++ {
+		tok, rest = nextASCIIField(rest)
+		if len(tok) == 0 {
+			return conntrackEntry{}, false
+		}
+		if col == 2 && !bytes.Equal(tok, []byte("tcp")) {
+			return conntrackEntry{}, false
+		}
+	}
+	state := string(tok)
+	if activeOnly && !activeConntrackTCPState(state) {
+		return conntrackEntry{}, false
+	}
+
+	e := conntrackEntry{state: state}
+	for len(rest) > 0 {
+		tok, rest = nextASCIIField(rest)
+		if len(tok) == 0 {
+			break
+		}
+		if !e.src.IsValid() && bytes.HasPrefix(tok, []byte("src=")) {
+			if a, err := netip.ParseAddr(string(tok[4:])); err == nil {
+				e.src = a
+			}
+			if e.src.IsValid() && e.dst.IsValid() {
+				break
+			}
+			continue
+		}
+		if !e.dst.IsValid() && bytes.HasPrefix(tok, []byte("dst=")) {
+			if a, err := netip.ParseAddr(string(tok[4:])); err == nil {
+				e.dst = a
+			}
+			if e.src.IsValid() && e.dst.IsValid() {
+				break
+			}
+		}
+	}
+	if !e.src.IsValid() || !e.dst.IsValid() {
+		return conntrackEntry{}, false
+	}
+	return e, true
 }
 
 // activeConntrackTCPState reports whether a conntrack TCP state represents
@@ -148,24 +231,45 @@ func (a *Applier) StartConnectionRefresh(ctx context.Context, sandboxMir func(co
 	})
 }
 
-// refreshTick performs one refresh pass: bucket the Pod-netns conntrack table
-// by source IP, compute each subject's refresh plan, and apply ALL subjects
-// in ONE nft transaction — the applier lock is held only for the planning
-// (one conntrack read + one exec), never across per-subject exec chains, so
-// a slow tick cannot stall policy operations. The sandbox mirror runs after
-// the lock is released; a mirror failure marks the IPs pending redelivery.
-func (a *Applier) refreshTick(ctx context.Context) {
-	type subjectPlan struct {
-		s   subject.Subject
-		ips []nftables.ResolvedIP
-	}
-	var plans []subjectPlan
+type subjectRefreshPlan struct {
+	s   subject.Subject
+	ips []nftables.ResolvedIP
+}
 
+// refreshTick performs one refresh pass without holding a.mu across conntrack
+// reads or unbounded nft transactions:
+//  1. Briefly snapshot candidate subjects and source-IP index under a.mu.
+//  2. Read and bucket the Pod-netns conntrack table outside a.mu.
+//  3. Plan and apply bounded chunks (within MaxBatchWireBytes so direct netlink
+//     never falls back to CLI `nft -f -`), acquiring and releasing a.mu per
+//     chunk so ApplyPolicy / AddResolvedIPs / Remove interleave fairly. Each
+//     chunk re-validates a.subjects and a.states under the same a.mu hold as
+//     its nft commit so concurrent Remove, ApplyDenyFirst, or
+//     ApplyAlwaysRulesReload can never have revoked leases resurrected.
+//  4. Run sandbox mirror updates outside a.mu.
+func (a *Applier) refreshTick(ctx context.Context) {
 	a.mu.Lock()
-	entries, err := a.conntrack(ctx)
+	if len(a.states) == 0 {
+		a.mu.Unlock()
+		return
+	}
+	candidates := make([]subject.Subject, 0, len(a.states))
+	for s := range a.states {
+		candidates = append(candidates, s)
+	}
+	srcIdx := a.buildSrcIndexLocked()
+	sandboxMir := a.sandboxMir
+	a.mu.Unlock()
+
+	conntrackStart := time.Now()
+	ctCtx, ctCancel := context.WithTimeout(ctx, refreshOpTimeout)
+	entries, err := a.conntrack(ctCtx)
+	ctCancel()
+	conntrackDur := time.Since(conntrackStart)
 	if err != nil {
 		// No trustworthy activity data: drop the previous-activity set so no
 		// stale "was active" state keeps leases alive beyond their expiry.
+		a.mu.Lock()
 		for _, st := range a.states {
 			st.prev = make(map[netip.Addr]struct{})
 		}
@@ -173,45 +277,135 @@ func (a *Applier) refreshTick(ctx context.Context) {
 		log.Warnf("fastsandboxnft: conntrack read failed, skipping refresh: %v", err)
 		return
 	}
-	srcIdx := a.buildSrcIndexLocked()
 	activeBySubject := bucketActive(entries, srcIdx)
-	var b strings.Builder
-	for s, st := range a.states {
-		ips := st.plan(activeBySubject[s], a.now())
-		if len(ips) == 0 {
-			continue
-		}
-		plans = append(plans, subjectPlan{s: s, ips: ips})
-		writeResolvedIPsFragment(&b, s, ips)
-	}
-	if b.Len() > 0 {
-		if _, err := a.run(ctx, b.String()); err != nil {
-			// The lease mirror was already extended in the plan phase: mark
-			// every planned IP pending so the next tick redelivers
-			// unconditionally (self-healing, no self-lock).
-			for _, p := range plans {
-				a.markPendingLocked(p.s, p.ips)
-			}
-			a.mu.Unlock()
-			telemetry.RecordNftablesUpdateFailed(telemetry.NftOpDynamicAdd)
-			log.Warnf("fastsandboxnft: refresh dynamic sets failed: %v", err)
+
+	applyStart := time.Now()
+	now := a.now()
+	var (
+		plans    []subjectRefreshPlan
+		chunks   int
+		totalIPs int
+	)
+	for idx := 0; idx < len(candidates); {
+		if ctx.Err() != nil {
 			return
 		}
-		telemetry.RecordNftablesUpdate()
-	}
-	a.mu.Unlock()
-
-	for _, p := range plans {
-		if a.sandboxMir == nil {
-			continue
+		chunkPlans, ran := a.runOneRefreshChunk(ctx, candidates, &idx, activeBySubject, now)
+		if ran {
+			chunks++
 		}
-		if err := a.sandboxMir(ctx, p.s, p.ips); err != nil {
+		for _, p := range chunkPlans {
+			totalIPs += len(p.ips)
+		}
+		plans = append(plans, chunkPlans...)
+		if idx < len(candidates) {
+			if a.afterRefreshChunk != nil {
+				a.afterRefreshChunk()
+			}
+			runtime.Gosched()
+		}
+	}
+	applyDur := time.Since(applyStart)
+	if conntrackDur+applyDur >= slowRefreshWarnThreshold {
+		log.Warnf("fastsandboxnft: slow connection refresh (conntrack=%s apply=%s chunks=%d subjects=%d ips=%d)",
+			conntrackDur, applyDur, chunks, len(plans), totalIPs)
+	}
+
+	if sandboxMir == nil {
+		return
+	}
+	for _, p := range plans {
+		if err := sandboxMir(ctx, p.s, p.ips); err != nil {
 			log.Warnf("fastsandboxnft: sandbox mirror refresh for subject %s failed: %v", p.s, err)
 			a.markPendingRedelivery(p.s, p.ips)
 			continue
 		}
 		a.clearPending(p.s, p.ips)
 	}
+}
+
+func (a *Applier) runOneRefreshChunk(
+	ctx context.Context,
+	candidates []subject.Subject,
+	idx *int,
+	activeBySubject map[subject.Subject]map[netip.Addr]struct{},
+	now time.Time,
+) ([]subjectRefreshPlan, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	maxItems := a.maxRefreshBatch
+	if maxItems <= 0 {
+		maxItems = defaultMaxRefreshBatch
+	}
+	maxBytes := a.maxRefreshBytes
+	if maxBytes <= 0 {
+		maxBytes = nftnetlink.MaxBatchWireBytes
+	}
+
+	var (
+		b             strings.Builder
+		fragBuf       strings.Builder
+		chunkPlans    []subjectRefreshPlan
+		batchBytes    = nftnetlink.BatchEnvelopeWireBytes
+		batchCompiled = true
+	)
+	for *idx < len(candidates) {
+		s := candidates[*idx]
+		inst, ok := a.subjects[s]
+		st := a.states[s]
+		// Skip subjects removed, reset to deny-first, or cleared by an
+		// always-rules reload since the candidate snapshot was taken.
+		if !ok || inst.pol == nil || st == nil {
+			*idx++
+			continue
+		}
+		planned := st.computePlan(activeBySubject[s], now)
+		if len(planned.ips) == 0 {
+			st.applyPlan(planned, now)
+			*idx++
+			continue
+		}
+		fragBuf.Reset()
+		writeResolvedIPsFragment(&fragBuf, s, planned.ips)
+		frag := fragBuf.String()
+		fragBytes, fragCompiled := nftnetlink.EstimateInnerWireBytes(frag)
+
+		if len(chunkPlans) > 0 &&
+			(len(chunkPlans) >= maxItems || !batchCompiled || !fragCompiled || batchBytes+fragBytes > maxBytes) {
+			break
+		}
+		if len(chunkPlans) == 0 {
+			batchCompiled = fragCompiled
+		}
+		if fragCompiled {
+			batchBytes += fragBytes
+		}
+		st.applyPlan(planned, now)
+		chunkPlans = append(chunkPlans, subjectRefreshPlan{s: s, ips: planned.ips})
+		b.WriteString(frag)
+		*idx++
+	}
+	if b.Len() == 0 {
+		return nil, false
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, refreshOpTimeout)
+	_, err := a.run(runCtx, b.String())
+	cancel()
+	if err != nil {
+		// The lease mirror was already extended in the plan phase: mark every
+		// planned IP in this chunk pending so the next tick redelivers
+		// unconditionally (self-healing, no self-lock).
+		for _, p := range chunkPlans {
+			a.markPendingLocked(p.s, p.ips)
+		}
+		telemetry.RecordNftablesUpdateFailed(telemetry.NftOpDynamicAdd)
+		log.Warnf("fastsandboxnft: refresh dynamic sets failed: %v", err)
+		return nil, true
+	}
+	telemetry.RecordNftablesUpdate()
+	return chunkPlans, true
 }
 
 // buildSrcIndexLocked maps each installed subject's source IP to its subject
@@ -286,20 +480,16 @@ func (a *Applier) clearPending(s subject.Subject, ips []nftables.ResolvedIP) {
 	}
 }
 
-// plan computes the refresh for one subject given its currently active
-// remote IPs: renew active leases, drop expired leases that are neither
-// active nor ending, issue one final refresh when activity ends so the
-// re-added timeout becomes the bounded reconnect grace period (sidecar
-// parity), and redeliver any pending IPs unconditionally (a previous
-// sandbox-mirror failure must not leave the subject self-locked). Mutates
-// the state's dyn/prev mirrors.
-func (st *refreshState) plan(active map[netip.Addr]struct{}, now time.Time) []nftables.ResolvedIP {
-	if st.dyn == nil {
-		st.dyn = make(map[netip.Addr]time.Time)
-	}
-	if st.prev == nil {
-		st.prev = make(map[netip.Addr]struct{})
-	}
+type computedRefreshPlan struct {
+	ips     []nftables.ResolvedIP
+	current map[netip.Addr]struct{}
+	expired []netip.Addr
+}
+
+// computePlan derives the refresh actions for one subject without mutating st,
+// allowing chunked callers to defer a subject to the next batch cleanly.
+func (st *refreshState) computePlan(active map[netip.Addr]struct{}, now time.Time) computedRefreshPlan {
+	var expired []netip.Addr
 	for addr, expiresAt := range st.dyn {
 		if expiresAt.After(now) {
 			continue
@@ -310,8 +500,7 @@ func (st *refreshState) plan(active map[netip.Addr]struct{}, now time.Time) []nf
 		if _, wasActive := st.prev[addr]; wasActive {
 			continue
 		}
-		delete(st.dyn, addr)
-		delete(st.prev, addr)
+		expired = append(expired, addr)
 	}
 
 	current := make(map[netip.Addr]struct{}, len(active))
@@ -340,8 +529,33 @@ func (st *refreshState) plan(active map[netip.Addr]struct{}, now time.Time) []nf
 	ips := make([]nftables.ResolvedIP, 0, len(refresh))
 	for addr := range refresh {
 		ips = append(ips, nftables.ResolvedIP{Addr: addr, TTL: time.Duration(dynSetTimeoutS) * time.Second})
-		st.dyn[addr] = now.Add(time.Duration(dynSetTimeoutS) * time.Second)
 	}
-	st.prev = current
-	return ips
+	return computedRefreshPlan{ips: ips, current: current, expired: expired}
+}
+
+func (st *refreshState) applyPlan(p computedRefreshPlan, now time.Time) {
+	if st.dyn == nil {
+		st.dyn = make(map[netip.Addr]time.Time)
+	}
+	for _, addr := range p.expired {
+		delete(st.dyn, addr)
+	}
+	expiry := now.Add(time.Duration(dynSetTimeoutS) * time.Second)
+	for _, r := range p.ips {
+		st.dyn[r.Addr] = expiry
+	}
+	st.prev = p.current
+}
+
+// plan computes the refresh for one subject given its currently active
+// remote IPs: renew active leases, drop expired leases that are neither
+// active nor ending, issue one final refresh when activity ends so the
+// re-added timeout becomes the bounded reconnect grace period (sidecar
+// parity), and redeliver any pending IPs unconditionally (a previous
+// sandbox-mirror failure must not leave the subject self-locked). Mutates
+// the state's dyn/prev mirrors.
+func (st *refreshState) plan(active map[netip.Addr]struct{}, now time.Time) []nftables.ResolvedIP {
+	p := st.computePlan(active, now)
+	st.applyPlan(p, now)
+	return p.ips
 }
