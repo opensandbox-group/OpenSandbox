@@ -18,6 +18,7 @@ package runtime
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -210,6 +211,165 @@ func TestInitCgroupQoS_ProbeRejectsEINVALAndExternalLeaf(t *testing.T) {
 	assert.Contains(t, st.Message, "CLONE_INTO_CGROUP unavailable")
 	assert.Contains(t, st.Message, "pids: base pids.max is unbounded")
 	assert.Contains(t, st.Message, "external_leaf=opensandbox-external")
+}
+
+func TestInitCgroupQoS_AncestorBudgets(t *testing.T) {
+	type limits struct{ cpu, memory string }
+	const unreadable = "<directory>"
+	tests := []struct {
+		name                      string
+		base, parent, root        limits
+		submount                  string
+		noMountinfo, noMeminfo    bool
+		reserve                   int64
+		wantCPU, wantMax, wantLow string
+		warning                   string
+	}{
+		{
+			name: "unlimited base",
+			base: limits{"max 100000", "max"}, parent: limits{"50000 50000", "268435456"},
+			root:    limits{"200000 100000", "536870912"},
+			wantCPU: "50000 100000", wantMax: "234881024", wantLow: "16777216",
+		},
+		{
+			name: "loose ancestors preserve the CPU and memory fallbacks",
+			base: limits{"max 100000", "max"}, parent: limits{"800000 100000", "2147483648"},
+			wantCPU: "100000 100000", wantMax: "939524096", wantLow: "67108864",
+		},
+		{
+			name: "looser base and different ancestor periods",
+			base: limits{"125000 50000", "1073741824"}, parent: limits{"50000 100000", "268435456"},
+			root:    limits{"30000 50000", "536870912"},
+			wantCPU: "25000 100000", wantMax: "234881024", wantLow: "16777216",
+		},
+		{
+			name: "tighter base",
+			base: limits{"25000 100000", "134217728"}, parent: limits{"50000 50000", "268435456"},
+			wantCPU: "12500 100000", wantMax: "100663296", wantLow: "16777216",
+		},
+		{
+			name: "mount root with explicit reserve and rounded CPU quota",
+			base: limits{"invalid", "-1"}, parent: limits{unreadable, ""},
+			root: limits{"20000 30000", "268435456"}, reserve: 64 * 1024 * 1024,
+			wantCPU: "33333 100000", wantMax: "201326592", wantLow: "33554432",
+		},
+		{
+			name:    "minimum CPU quota",
+			parent:  limits{"1000 100000", "268435456"},
+			wantCPU: "1000 100000", wantMax: "234881024", wantLow: "16777216",
+		},
+		{
+			name: "missing mountinfo uses base only", noMountinfo: true,
+			base: limits{"200000 100000", "536870912"}, parent: limits{"50000 50000", "268435456"},
+			wantCPU: "100000 100000", wantMax: "469762048", wantLow: "33554432",
+		},
+		{
+			name: "directory submount uses base only", submount: "parent",
+			base: limits{"200000 100000", "536870912"}, parent: limits{"50000 50000", "268435456"},
+			wantCPU: "100000 100000", wantMax: "469762048", wantLow: "33554432",
+		},
+		{
+			name: "unrelated file submount uses base only", submount: "other/memory.events",
+			base: limits{"200000 100000", "536870912"}, parent: limits{"50000 50000", "268435456"},
+			wantCPU: "100000 100000", wantMax: "469762048", wantLow: "33554432",
+		},
+		{
+			name: "no finite limits",
+			base: limits{"max 100000", "max"}, parent: limits{"100000 0", unreadable},
+			root:    limits{"-1 50000", "invalid"},
+			wantCPU: "100000 100000", wantMax: "939524096", wantLow: "67108864",
+		},
+		{
+			name: "memory fallback unavailable", noMeminfo: true,
+			wantCPU: "100000 100000", warning: "unable to determine total memory",
+		},
+		{
+			name: "ancestor supplies memory when the fallback is unavailable", noMeminfo: true,
+			parent:  limits{"", "268435456"},
+			wantCPU: "100000 100000", wantMax: "234881024", wantLow: "16777216",
+		},
+		{
+			name: "ancestor cannot fit the reserve but the original cap still fits",
+			base: limits{"", "max"}, parent: limits{"", "536870912"}, reserve: 900 * 1024 * 1024,
+			wantCPU: "100000 100000", wantMax: "130023424", wantLow: "471859200",
+			warning: "ancestor memory reserve unavailable",
+		},
+		{
+			name: "zero memory is a finite hard limit",
+			base: limits{"", "536870912"}, parent: limits{"", "0"},
+			wantCPU: "100000 100000", warning: "total (0) <= reserve (33554432)",
+		},
+		{
+			name: "total equals reserve", parent: limits{"", "33554432"},
+			wantCPU: "100000 100000", warning: "total (33554432) <= reserve (33554432)",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mount := setupFakeCgroupV2Env(t, "cpu memory pids")
+			parent := filepath.Join(mount, "parent")
+			base := filepath.Join(parent, "base")
+			require.NoError(t, os.MkdirAll(base, 0o755))
+
+			write := func(path, value string) {
+				t.Helper()
+				switch value {
+				case "":
+				case unreadable:
+					require.NoError(t, os.Mkdir(path, 0o755))
+				default:
+					require.NoError(t, os.WriteFile(path, []byte(value+"\n"), 0o644))
+				}
+			}
+			write(filepath.Join(base, "cgroup.controllers"), "cpu memory pids")
+			write(filepath.Join(base, "cgroup.subtree_control"), " ")
+			write(filepath.Join(base, "pids.max"), "256")
+			write(cgroupQoSProcCgroup, "0::/delegated/parent/base")
+			mountinfo := fmt.Sprintf("17 10 0:15 /delegated %s rw - cgroup2 cgroup rw", mount)
+			if tt.submount != "" {
+				mountinfo += fmt.Sprintf("\n18 17 0:15 /other %s rw - cgroup2 cgroup rw", filepath.Join(mount, tt.submount))
+			}
+			write(cgroupQoSProcMountinfo, mountinfo)
+			if tt.noMountinfo {
+				require.NoError(t, os.Remove(cgroupQoSProcMountinfo))
+				write(cgroupQoSProcCgroup, "0::/parent/base")
+			}
+			if tt.noMeminfo {
+				require.NoError(t, os.Remove(cgroupQoSProcMeminfo))
+			}
+			for dir, values := range map[string]limits{base: tt.base, parent: tt.parent, mount: tt.root} {
+				write(filepath.Join(dir, "cpu.max"), values.cpu)
+				write(filepath.Join(dir, "memory.max"), values.memory)
+			}
+			write(filepath.Join(mount, "..", "cpu.max"), "1000 100000")
+			write(filepath.Join(mount, "..", "memory.max"), "1")
+
+			cfg := isolation.DefaultConfig()
+			cfg.QoS.Cgroup.Enabled = true
+			cfg.QoS.Cgroup.WorkloadCPUMaxPercent = 50
+			cfg.QoS.Cgroup.MemoryReserveBytes = tt.reserve
+			require.NoError(t, InitCgroupQoS(cfg, true, false))
+			require.True(t, cgroupQoS.enabled.Load())
+
+			assertLimit := func(leaf, control, want string) {
+				t.Helper()
+				path := filepath.Join(base, leaf, control)
+				if want == "" {
+					assert.NoFileExists(t, path)
+					return
+				}
+				data, err := os.ReadFile(path)
+				require.NoError(t, err)
+				assert.Equal(t, want, string(data), control)
+			}
+			assertLimit(cgroupWorkloadDirName, "cpu.max", tt.wantCPU)
+			assertLimit(cgroupWorkloadDirName, "memory.max", tt.wantMax)
+			assertLimit(cgroupSystemDirName, "memory.low", tt.wantLow)
+			if tt.warning != "" {
+				assert.Contains(t, cgroupQoS.layerState.Load().Message, tt.warning)
+			}
+		})
+	}
 }
 
 func TestInitCgroupQoS_AdaptiveSmallMemoryReserve(t *testing.T) {

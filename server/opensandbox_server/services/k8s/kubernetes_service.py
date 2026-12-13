@@ -44,6 +44,7 @@ from opensandbox_server.api.schema import (
 )
 from opensandbox_server.config import AppConfig, INGRESS_MODE_GATEWAY, SecureAccessConfig, get_config
 from opensandbox_server.services.constants import (
+    EGRESS_SIGNING_JWK_ANNOTATION,
     EXECD_ACCESS_TOKEN_ENV,
     EXECD_INIT_AUTH_ENV,
     SANDBOX_ID_LABEL,
@@ -51,6 +52,8 @@ from opensandbox_server.services.constants import (
     SANDBOX_TENANT_LABEL,
     SandboxErrorCodes,
 )
+from opensandbox_server.services.egress_signing import parse_recorded_jwk
+from opensandbox_server.services.jwks import JWKSBackendError
 from opensandbox_server.services.endpoint_auth import generate_egress_token, generate_secure_access_token
 from opensandbox_server.services.execd_auth import ExecdTokenManager
 from opensandbox_server.services.extension_service import ExtensionService
@@ -186,6 +189,7 @@ class KubernetesSandboxService(
                 execd_cfg.auth_signing_key_file,
             )
         self._tenant_provider: Optional[TenantProvider] = None
+        self._jwks_invalidator: Optional[Any] = None
         # Monotonic timestamp of the last RBAC-forbidden cluster-wide lookup;
         # lookups are skipped until the backoff window elapses. Thread-race
         # tolerant: a stale read costs at most one extra denied LIST.
@@ -1199,7 +1203,9 @@ class KubernetesSandboxService(
                     egress_settings=context.egress_settings,
                     volumes=request.volumes,
                     platform=request.platform,
+                    egress_signing_private_pem=context.egress_signing_private_pem,
                 )
+                context.egress_signing_private_pem = None
                 workload_left_alive = True
             except ValueError:
                 # Preflight failed; no CR. PVCs are safe to sweep.
@@ -1447,12 +1453,16 @@ class KubernetesSandboxService(
             # retry can sweep orphans; other errors leave the workload in place,
             # so we must not delete its PVCs.
             if e.status_code == status.HTTP_404_NOT_FOUND:
+                if self._jwks_invalidator is not None:
+                    self._jwks_invalidator(sandbox_id)
                 self._cleanup_managed_pvcs(sandbox_id)
             raise
         except Exception as e:
             logger.error(f"Error deleting sandbox {sandbox_id}: {e}")
             raise _build_k8s_api_error("delete sandbox", e) from e
 
+        if self._jwks_invalidator is not None:
+            self._jwks_invalidator(sandbox_id)
         self._cleanup_managed_pvcs(sandbox_id)
 
     def _cleanup_managed_pvcs(self, sandbox_id: str) -> None:
@@ -1563,6 +1573,8 @@ class KubernetesSandboxService(
             if get_current_tenant() is not None:
                 _get_owned_workload_or_404(self.workload_provider, ns, sandbox_id)
             self.workload_provider.resume_sandbox(sandbox_id, ns)
+            if self._jwks_invalidator is not None:
+                self._jwks_invalidator(sandbox_id)
         except HTTPException:
             raise
         except NotImplementedError:
@@ -1599,6 +1611,68 @@ class KubernetesSandboxService(
                     "message": f"Failed to resume sandbox: {e}",
                 },
             )
+
+    def set_jwks_invalidator(self, invalidator: Optional[object]) -> None:
+        self._jwks_invalidator = invalidator
+
+    _RESERVED_JWKS_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
+
+    def _allowed_jwks_namespaces(self) -> Optional[set[str]]:
+        """Return allowed namespaces for sidecar JWKS lookup, or None when provider cannot enumerate."""
+        default_ns = self.namespace or "default"
+        if self._tenant_provider is None:
+            return {default_ns}
+        if not getattr(self._tenant_provider, "supports_enumeration", True):
+            # Non-enumerable providers (e.g. HTTPTenantProvider) only cache tenants
+            # seen by this replica; gating on list_tenants() would false-404 cold replicas.
+            return None
+        try:
+            tenants = self._tenant_provider.list_tenants()
+        except Exception as exc:
+            logger.warning(f"jwks: failed to enumerate tenant namespaces: {exc}")
+            raise JWKSBackendError(
+                f"failed to enumerate tenant namespaces: {exc}"
+            ) from exc
+        allowed = {default_ns}
+        for entry in tenants:
+            if entry.namespace:
+                allowed.add(entry.namespace)
+        return allowed
+
+    def get_egress_signing_jwk(
+        self, scope: str, sandbox_id: str, kid: str
+    ) -> Optional[dict]:
+        """O(1) scoped sidecar JWK lookup via namespace (never cluster-wide list)."""
+        default_ns = self.namespace or "default"
+        allowed = self._allowed_jwks_namespaces()
+        if allowed is not None:
+            if scope not in allowed:
+                return None
+        elif scope != default_ns and scope in self._RESERVED_JWKS_NAMESPACES:
+            return None
+        # Never lazily spawn a namespace WorkloadInformer from unauthenticated
+        # JWKS lookups: consult an already-running informer if present, else fall
+        # back to a single direct GET.
+        workload = self.workload_provider.get_workload(
+            sandbox_id=sandbox_id,
+            namespace=scope,
+            allow_informer_start=False,
+        )
+        if not workload:
+            return None
+        if allowed is None and scope != default_ns:
+            if not _workload_labels(workload).get(SANDBOX_TENANT_LABEL):
+                return None
+        if isinstance(workload, dict):
+            annotations = workload.get("metadata", {}).get("annotations") or {}
+        else:
+            md = getattr(workload, "metadata", None)
+            raw_ann = getattr(md, "annotations", None) if md else None
+            annotations = raw_ann if isinstance(raw_ann, dict) else {}
+        raw = annotations.get(EGRESS_SIGNING_JWK_ANNOTATION)
+        if not isinstance(raw, str) or not raw:
+            return None
+        return parse_recorded_jwk(raw, expected_kid=kid)
 
     def get_access_renew_extend_seconds(self, sandbox_id: str) -> Optional[int]:
         ns = self._resolve_namespace_for_lookup(sandbox_id)

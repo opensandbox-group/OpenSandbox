@@ -109,7 +109,7 @@ Collected on the same pure `release-1.3.0-rc.4` two-node cluster (`run_id: bench
 
 ### Cross-Node Cold Boot & Resource Overrides
 
-- **Cross-Node Cold Boot**: **PASS** (`ap-southeast-1.10.79.205.203` -> `ap-southeast-1.10.79.205.204`), First Ping `883.4 ms` (`guest_boot_gap: 815.1 ms`), Marker Verified `true`.
+- **Cross-Node Cold Boot**: **PASS** (`ack-node-1` -> `ack-node-2`), First Ping `883.4 ms` (`guest_boot_gap: 815.1 ms`), Marker Verified `true`.
 - **Resource Overrides** (base template `2 vCPU / 2048 MiB`):
 
 | Target (vCPU / MiB) | Observed (vCPU / MiB) | Entrypoint | First Ping / Boot Gap (ms) | Override Verified | Status |

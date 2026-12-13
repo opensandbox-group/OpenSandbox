@@ -145,6 +145,7 @@ Only suggest interruption when the user explicitly wants to stop work or the pro
 ## Failure Semantics
 
 - foreground `osb command run` streams output directly and requires `-o raw`
+- foreground `command run` and `session run` keep stdout and stderr separate; a trailing newline is written to the same stream as the final output chunk
 - background `osb command run --background` returns tracked execution metadata and supports structured output
 - foreground `command run` and `session run` exit non-zero on an execution error, or when the output stream ends before the command finishes
 - background `command run` exits non-zero without success metadata on an execution error or when the output stream ends before startup confirmation

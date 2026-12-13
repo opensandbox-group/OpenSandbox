@@ -43,11 +43,14 @@ type RetryConfig struct {
 	MaxBackoff time.Duration
 
 	// Multiplier scales the backoff after each retry attempt. Values less
-	// than or equal to zero are treated as 1 (constant backoff).
+	// than or equal to zero, or non-finite values, are treated as 1 (constant
+	// backoff).
 	Multiplier float64
 
 	// Jitter adds randomness to avoid thundering herd. Expressed as a
 	// fraction of the computed delay: 0.0 = no jitter, 0.25 = +/-25%.
+	// Non-positive or non-finite values disable jitter, and jittered delays
+	// are clamped to be non-negative.
 	Jitter float64
 
 	// RetryableStatusCodes optionally overrides which HTTP status codes are
@@ -273,9 +276,13 @@ func isTransientErrorForMethod(err error, cfg *RetryConfig, method string) bool 
 
 // backoff computes the delay for attempt n (0-indexed) with optional jitter.
 func (r *RetryConfig) backoff(attempt int) time.Duration {
-	// A zero-value Multiplier would collapse every delay to zero.
+	if r.InitialBackoff <= 0 {
+		return 0
+	}
+	// Zero, negative, or non-finite Multipliers fall back to constant backoff
+	// so NaN never converts to math.MinInt64 and +Inf does not stall uncapped retries.
 	multiplier := r.Multiplier
-	if multiplier <= 0 {
+	if multiplier <= 0 || math.IsNaN(multiplier) || math.IsInf(multiplier, 0) {
 		multiplier = 1
 	}
 	delay := float64(r.InitialBackoff) * math.Pow(multiplier, float64(attempt))
@@ -288,11 +295,18 @@ func (r *RetryConfig) backoff(attempt int) time.Duration {
 	if delay > maxDelay {
 		delay = maxDelay
 	}
-	if r.Jitter > 0 {
-		jitter := delay * r.Jitter
-		delay = delay - jitter + rand.Float64()*2*jitter
+	if r.Jitter > 0 && !math.IsInf(r.Jitter, 1) {
+		// Apply jitter multiplicatively to avoid Inf - Inf cancellation on large values.
+		factor := 1 + (rand.Float64()*2-1)*r.Jitter
+		if factor <= 0 {
+			return 0
+		}
+		delay *= factor
 	}
-	// Converting a float at or above 2^63 to Duration wraps to a negative value.
+	// Converting NaN or a float at/above 2^63 to Duration wraps to a negative value.
+	if math.IsNaN(delay) || delay <= 0 {
+		return 0
+	}
 	if delay >= float64(math.MaxInt64) {
 		return time.Duration(math.MaxInt64)
 	}

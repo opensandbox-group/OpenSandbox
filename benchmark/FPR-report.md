@@ -75,4 +75,4 @@ Host PSI was unavailable and replaced by an empty-file fixture in test Fastlets.
 
 **The fixed 4× memory ratio was a stress-test setting, not a validated production recommendation.** Budget for simultaneous active demand, guest/VMM overhead, charged caches, and headroom. If overlap is unknown or every VM must reach its limit at once, start with `overcommitRatio.memory: "1"` and provision those costs. Validate higher ratios with representative concurrent bursts, regrowth, snapshots, OOM events, and command latency.
 
-See [Resource-Aware Scheduling](https://github.com/opensandbox-group/OpenSandbox/blob/main/docs/guides/resource-aware-scheduling.md#choosing-overcommit-ratios) for configuration guidance.
+See [Resource-Aware Scheduling](https://github.com/opensandbox-group/OpenSandbox/blob/main/docs/guides/resource-aware-scheduling.md#sizing-overcommit-ratios-and-rollout) for configuration guidance.

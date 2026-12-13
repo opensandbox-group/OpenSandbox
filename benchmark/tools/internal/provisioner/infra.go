@@ -132,7 +132,53 @@ func (p *OverlayBDProvisioner) ensureRunnerRBAC(ctx context.Context, client kube
 			},
 		},
 	}
-	return upsertClusterRoleBinding(ctx, client, crb)
+	if err := upsertClusterRoleBinding(ctx, client, crb); err != nil {
+		return err
+	}
+
+	// Namespaced bench-only permissions for worker egress-echo ensure|delete.
+	benchRole := &rbacv1.Role{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      runnerBenchRoleName,
+			Namespace: benchNS,
+			Labels:    labels,
+		},
+		Rules: []rbacv1.PolicyRule{
+			{
+				APIGroups: []string{""},
+				Resources: []string{"services"},
+				Verbs:     []string{"get", "list", "watch", "create", "update", "patch", "delete"},
+			},
+			{
+				APIGroups: []string{""},
+				Resources: []string{"pods"},
+				Verbs:     []string{"get", "patch"},
+			},
+		},
+	}
+	if err := upsertRole(ctx, client, benchRole); err != nil {
+		return err
+	}
+	benchRB := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      runnerBenchRoleName,
+			Namespace: benchNS,
+			Labels:    labels,
+		},
+		RoleRef: rbacv1.RoleRef{
+			APIGroup: rbacv1.GroupName,
+			Kind:     "Role",
+			Name:     runnerBenchRoleName,
+		},
+		Subjects: []rbacv1.Subject{
+			{
+				Kind:      rbacv1.ServiceAccountKind,
+				Name:      runnerServiceAccountName,
+				Namespace: benchNS,
+			},
+		},
+	}
+	return upsertRoleBinding(ctx, client, benchRB)
 }
 
 // ensureFastSandboxLoggingConfig creates the optional fast-sandbox-logging ConfigMap

@@ -46,7 +46,7 @@ jobs:
       - name: Run core e2e tests
         working-directory: kubernetes
         run: |
-          make test-e2e-core KIND_K8S_VERSION=v${{ matrix.version }}
+          make test-e2e-core KIND_K8S_VERSION=v${{ matrix.version }} KEEP_KIND_CLUSTER=1
 
   controller-e2e-pause-resume:
     name: Controller E2E PauseResume (Kubernetes v${{ matrix.version }})
@@ -70,7 +70,7 @@ jobs:
       - name: Run pause-resume e2e tests
         working-directory: kubernetes
         run: |
-          make test-e2e-pause-resume KIND_K8S_VERSION=v${{ matrix.version }}
+          make test-e2e-pause-resume KIND_K8S_VERSION=v${{ matrix.version }} KEEP_KIND_CLUSTER=1
 
   test:
     needs: changes

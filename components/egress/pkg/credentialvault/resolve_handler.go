@@ -309,10 +309,8 @@ func (h *ResolveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			err = resolverErrorf(ResolverUnavailable, "empty decision")
 		}
-		status, reason, timedOut := resolveFailureResponse(err)
-		if timedOut {
-			outcome = telemetry.ResolutionOutcomeTimeout
-		}
+		status, reason, failOutcome := resolveFailureResponse(err)
+		outcome = failOutcome
 		writeResolveError(w, status, reason)
 		return
 	}
@@ -418,7 +416,7 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 		decision *ResolverDecision
 		status   int
 		reason   string
-		timedOut bool
+		outcome  string
 	}
 	results := make([]groupItemResult, len(group.Exchanges))
 	deadlineCtx, cancelDeadline := context.WithTimeout(r.Context(), h.timeout)
@@ -431,8 +429,8 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 			// A sibling failed. Keep this binding's default denied audit and omit its error.
 			return
 		}
-		status, reason, timedOut := resolveFailureResponse(err)
-		results[idx] = groupItemResult{status: status, reason: reason, timedOut: timedOut}
+		status, reason, failOutcome := resolveFailureResponse(err)
+		results[idx] = groupItemResult{status: status, reason: reason, outcome: failOutcome}
 		cancelGroup(groupFailure)
 	}
 
@@ -472,8 +470,8 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 	firstFailure := -1
 	for i, item := range results {
 		if item.status != 0 {
-			if item.timedOut {
-				events[i].Resolution = telemetry.ResolutionOutcomeTimeout
+			if item.outcome != "" {
+				events[i].Resolution = item.outcome
 			}
 			if firstFailure == -1 {
 				firstFailure = i
@@ -533,23 +531,26 @@ func (h *ResolveHandler) clientFor(endpoint string) (ResolverClient, error) {
 	return client, nil
 }
 
-// resolveFailureResponse maps resolver error classes to contract statuses.
-func resolveFailureResponse(err error) (status int, reason string, timedOut bool) {
+// resolveFailureResponse maps resolver error classes to contract statuses and
+// closed-set telemetry outcomes.
+func resolveFailureResponse(err error) (status int, reason string, outcome string) {
 	var resolverErr *ResolverError
 	if !errors.As(err, &resolverErr) {
-		return http.StatusServiceUnavailable, "resolver unavailable", false
+		return http.StatusServiceUnavailable, "resolver unavailable", telemetry.ResolutionOutcomeDenied
 	}
 	switch resolverErr.Kind {
 	case ResolverTimeout:
-		return http.StatusGatewayTimeout, "resolver timeout", true
+		return http.StatusGatewayTimeout, "resolver timeout", telemetry.ResolutionOutcomeTimeout
+	case ResolverCallerAuthRejected:
+		return http.StatusServiceUnavailable, "resolver unavailable", telemetry.ResolutionOutcomeCallerAuthRejected
 	case ResolverDenied:
-		return http.StatusForbidden, "forbidden", false
+		return http.StatusForbidden, "forbidden", telemetry.ResolutionOutcomeDenied
 	case ResolverInvalidResponse:
-		return http.StatusBadRequest, "invalid resolver response", false
+		return http.StatusBadRequest, "invalid resolver response", telemetry.ResolutionOutcomeDenied
 	case ResolverInvalidRequest:
-		return http.StatusBadRequest, "malformed request", false
+		return http.StatusBadRequest, "malformed request", telemetry.ResolutionOutcomeDenied
 	default:
-		return http.StatusServiceUnavailable, "resolver unavailable", false
+		return http.StatusServiceUnavailable, "resolver unavailable", telemetry.ResolutionOutcomeDenied
 	}
 }
 
@@ -1115,20 +1116,29 @@ func resolveFingerprint(binding Binding, credentialRaw json.RawMessage) [sha256.
 	return [sha256.Size]byte(h.Sum(nil))
 }
 
-// ResolverConfigFromEnv derives the D13 capability gate from the operator
-// env: a malformed timeout value fails its flag closed, an absent value
-// keeps the default. The returned error is diagnostic only.
+// ResolverConfigFromEnv derives the exchange capability gate from the operator
+// env: timeout applies to all exchange endpoints, while the ES512 signing key
+// gates TCP (https:// and loopback http://) endpoints only.
 func ResolverConfigFromEnv() (ResolverConfig, error) {
 	config := ResolverConfig{TimeoutConfigured: true}
-	var diag error
+	var diags []string
 	if raw := strings.TrimSpace(os.Getenv(constants.EnvCredentialResolverTimeout)); raw != "" {
 		seconds, err := strconv.Atoi(raw)
 		if err != nil || seconds < 1 || seconds > 120 {
 			config.TimeoutConfigured = false
-			diag = fmt.Errorf("%s value is not an integer in [1,120]", constants.EnvCredentialResolverTimeout)
+			diags = append(diags, fmt.Sprintf("%s value is not an integer in [1,120]", constants.EnvCredentialResolverTimeout))
 		}
 	}
-	return config, diag
+	signer, err := LoadResolverCredentialSigner()
+	if err != nil {
+		diags = append(diags, err.Error())
+	} else if signer != nil {
+		config.SigningKeyReady = true
+	}
+	if len(diags) > 0 {
+		return config, errors.New(strings.Join(diags, "; "))
+	}
+	return config, nil
 }
 
 // NewSubjectStore creates a per-subject store (fast-sandbox) with the D13

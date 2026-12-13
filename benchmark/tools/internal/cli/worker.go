@@ -55,6 +55,7 @@ type workerRunOptions struct {
 	Cycles                 int
 	Warmup                 int
 	TemplateID             string
+	EgressEchoHost         string
 	NoLeakAudit            bool
 	LeakAuditGrace         time.Duration
 	LeakAuditGraceSet      bool
@@ -257,6 +258,9 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 			populateWorkerEnvironment(ctx, clients, &baseEnv)
 			hooks = buildClusterBenchHooks(ctx, collCfg, clients, clusterOps, promScraper, sdkCfg.GetBaseURL())
 		}
+	}
+	if strings.TrimSpace(opts.EgressEchoHost) != "" {
+		hooks.EgressEchoHost = strings.TrimSpace(opts.EgressEchoHost)
 	}
 	summary.TelemetryStatus = telemetryStatus
 	summary.LeakAudit = &leakAuditSummary{Skipped: opts.NoLeakAudit || clients == nil}
@@ -592,7 +596,7 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 
 func shouldRunLoadSampler(suiteName string) bool {
 	switch suiteName {
-	case "high-density-soak", "schedule-burst", "steady-churn", "density-ramp", "rollout-disruption":
+	case "high-density-soak", "schedule-burst", "steady-churn", "density-ramp", "rollout-disruption", "egress-scale":
 		return true
 	default:
 		return false
@@ -713,11 +717,14 @@ func buildClusterBenchHooks(
 	scraper *collector.PrometheusScraper,
 	serverURL string,
 ) suite.BenchHooks {
+	resolver := &collectorNodeResolver{clients: clients, resourceNS: cfg.ResourceNamespace}
 	hooks := suite.BenchHooks{
-		CacheEvictor:   &collectorCacheEvictor{ops: ops, poolLow: cfg.PoolLow},
-		NodeIsolator:   &collectorNodeIsolator{ops: ops},
-		NodeResolver:   &collectorNodeResolver{clients: clients, resourceNS: cfg.ResourceNamespace},
-		RolloutTrigger: &collectorRolloutTrigger{ops: ops},
+		CacheEvictor:         &collectorCacheEvictor{ops: ops, poolLow: cfg.PoolLow},
+		NodeIsolator:         &collectorNodeIsolator{ops: ops},
+		NodeResolver:         resolver,
+		PublishWaiter:        resolver,
+		RolloutTrigger:       &collectorRolloutTrigger{ops: ops},
+		EgressScaleTelemetry: &collectorEgressScaleTelemetry{probe: collector.NewEgressPodProbe(cfg, clients, scraper)},
 		WakeResumeCounter: func(rCtx context.Context) (int64, error) {
 			snap, err := scraper.Snapshot(rCtx)
 			if err != nil || snap == nil || snap.Merged == nil {
@@ -926,6 +933,52 @@ func (r *collectorNodeResolver) SandboxNodes(ctx context.Context, sandboxIDs []s
 	return nodes, nil
 }
 
+func (r *collectorNodeResolver) WaitSandboxPublished(ctx context.Context, sandboxID string, pollInterval time.Duration) error {
+	if r.clients == nil || r.clients.DynamicClient == nil || strings.TrimSpace(sandboxID) == "" {
+		return nil
+	}
+	if pollInterval < 200*time.Millisecond {
+		pollInterval = 200 * time.Millisecond
+	}
+	for {
+		var runtimeState string
+		var foundCR bool
+		for _, fetch := range []func() (*unstructured.Unstructured, error){
+			func() (*unstructured.Unstructured, error) {
+				return r.clients.DynamicClient.Resource(collector.SandboxGVRV1Alpha2).Namespace(r.resourceNS).Get(ctx, sandboxID, metav1.GetOptions{})
+			},
+			func() (*unstructured.Unstructured, error) {
+				return r.clients.DynamicClient.Resource(collector.SandboxGVRV1Alpha1).Namespace(r.resourceNS).Get(ctx, sandboxID, metav1.GetOptions{})
+			},
+		} {
+			u, err := fetch()
+			if err != nil {
+				continue
+			}
+			foundCR = true
+			if v, ok, _ := unstructured.NestedString(u.Object, "status", "runtime", "state"); ok {
+				runtimeState = strings.TrimSpace(v)
+			}
+			break
+		}
+		if !foundCR || runtimeState == "" {
+			return nil
+		}
+		switch strings.ToLower(runtimeState) {
+		case "publishing", "pausing":
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("wait for sandbox %s checkpoint publish (last runtime.state=%s): %w", sandboxID, runtimeState, ctx.Err())
+			case <-time.After(pollInterval):
+			}
+		case "failed", "stopped", "unavailable":
+			return fmt.Errorf("sandbox %s entered runtime.state=%s while waiting for checkpoint publish", sandboxID, runtimeState)
+		default:
+			return nil
+		}
+	}
+}
+
 func extractNodeNameFromSandbox(u *unstructured.Unstructured) string {
 	if u == nil {
 		return ""
@@ -1055,6 +1108,85 @@ func (c *collectorStepTelemetrySampler) SnapshotNodes(ctx context.Context, targe
 
 func newCollectorStepTelemetrySampler(sampler *collector.LoadSampler) suite.StepTelemetrySampler {
 	return &collectorStepTelemetrySampler{sampler: sampler}
+}
+
+type collectorEgressScaleTelemetry struct {
+	probe *collector.EgressPodProbe
+}
+
+func (c *collectorEgressScaleTelemetry) ListFastletPods(ctx context.Context) ([]suite.FastletPodRef, error) {
+	pods, err := c.probe.ListFastletPods(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]suite.FastletPodRef, 0, len(pods))
+	for _, p := range pods {
+		out = append(out, suite.FastletPodRef{
+			Namespace: p.Namespace,
+			PodName:   p.PodName,
+			NodeName:  p.NodeName,
+			PodIP:     p.PodIP,
+		})
+	}
+	return out, nil
+}
+
+func (c *collectorEgressScaleTelemetry) SnapshotPod(ctx context.Context, namespace, podName string) (*suite.EgressPodTelemetrySnapshot, error) {
+	snap, err := c.probe.SnapshotPod(ctx, namespace, podName)
+	if snap == nil {
+		return nil, err
+	}
+	convert := func(in collector.ContainerProcTelemetry) suite.EgressContainerTelemetry {
+		return suite.EgressContainerTelemetry{
+			Timestamp:       in.Timestamp,
+			CPUUsageUsec:    in.CPUUsageUsec,
+			CPUUserUsec:     in.CPUUserUsec,
+			CPUSystemUsec:   in.CPUSystemUsec,
+			NrPeriods:       in.NrPeriods,
+			NrThrottled:     in.NrThrottled,
+			ThrottledUsec:   in.ThrottledUsec,
+			CgroupMemMiB:    in.CgroupMemMiB,
+			PrimaryRSSMiB:   in.PrimaryRSSMiB,
+			PrimaryOpenFDs:  in.PrimaryOpenFDs,
+			PrimaryThreads:  in.PrimaryThreads,
+			MitmRSSMiB:      in.MitmRSSMiB,
+			MitmOpenFDs:     in.MitmOpenFDs,
+			MitmThreads:     in.MitmThreads,
+			MitmPIDCount:    in.MitmPIDCount,
+			Goroutines:      in.Goroutines,
+			PromCPUSeconds:  in.PromCPUSeconds,
+			NftFastLines:    in.NftFastLines,
+			NftMitmLines:    in.NftMitmLines,
+			NftGatewayLines: in.NftGatewayLines,
+		}
+	}
+	return &suite.EgressPodTelemetrySnapshot{
+		Timestamp: snap.Timestamp,
+		Namespace: snap.Namespace,
+		PodName:   snap.PodName,
+		NodeName:  snap.NodeName,
+		Egress:    convert(snap.Egress),
+		Fastlet:   convert(snap.Fastlet),
+		Warnings:  snap.Warnings,
+	}, err
+}
+
+func (c *collectorEgressScaleTelemetry) ReadDenyFirstLogs(ctx context.Context, namespace, podName string, since time.Time) ([]suite.EgressDenyFirstTiming, error) {
+	entries, err := c.probe.ReadDenyFirstLogs(ctx, namespace, podName, since)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]suite.EgressDenyFirstTiming, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, suite.EgressDenyFirstTiming{
+			SubjectUID:    e.SubjectUID,
+			TotalMs:       e.TotalMs,
+			DenyFirstMs:   e.DenyFirstMs,
+			DNSRedirectMs: e.DNSRedirectMs,
+			MitmMs:        e.MitmMs,
+		})
+	}
+	return out, nil
 }
 
 func newCollectorSoakSampler(sampler *collector.LoadSampler, scraper *collector.PrometheusScraper) suite.SoakLoadSampler {
