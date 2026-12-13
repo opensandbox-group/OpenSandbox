@@ -19,6 +19,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -32,7 +33,6 @@ import (
 	"testing"
 	"time"
 
-	jose "github.com/go-jose/go-jose/v3"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -108,7 +108,27 @@ func mintES512(t *testing.T, key *ecdsa.PrivateKey, kid, aud string, ts int64) s
 
 func pubJWKJSON(t *testing.T, key *ecdsa.PrivateKey, kid string) string {
 	t.Helper()
-	b, err := json.Marshal(jose.JSONWebKey{Key: &key.PublicKey, KeyID: kid, Algorithm: AlgES512, Use: "sig"})
+	xBuf := make([]byte, p521CoordBytes)
+	yBuf := make([]byte, p521CoordBytes)
+	key.PublicKey.X.FillBytes(xBuf)
+	key.PublicKey.Y.FillBytes(yBuf)
+	b, err := json.Marshal(struct {
+		Kty string `json:"kty"`
+		Crv string `json:"crv"`
+		Kid string `json:"kid"`
+		Use string `json:"use"`
+		Alg string `json:"alg"`
+		X   string `json:"x"`
+		Y   string `json:"y"`
+	}{
+		Kty: "EC",
+		Crv: "P-521",
+		Kid: kid,
+		Use: "sig",
+		Alg: AlgES512,
+		X:   base64.RawURLEncoding.EncodeToString(xBuf),
+		Y:   base64.RawURLEncoding.EncodeToString(yBuf),
+	})
 	if err != nil {
 		t.Fatalf("marshal JWK: %v", err)
 	}
@@ -308,5 +328,44 @@ func TestJWKSClientHTTPSPinningAndNoRedirects(t *testing.T) {
 	}
 	if _, err := pinned.VerifyCaller(context.Background(), mintES512(t, key, "pool.redir.v1", aud, nowSec), "sbx-1"); err == nil {
 		t.Fatal("expected 302 redirect rejected")
+	}
+}
+
+func TestParsePublicECP521JWKAndJWKSValidation(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate P-521 key: %v", err)
+	}
+	kid := "pool.p1.v1"
+	validJWK := pubJWKJSON(t, key, kid)
+
+	if _, err := parseJWKSResponse([]byte(`{"keys":[`+validJWK+`]}`), kid); err != nil {
+		t.Fatalf("valid JWKS rejected: %v", err)
+	}
+	if _, err := parseJWKSResponse([]byte(`{"keys":[`+validJWK+`,`+validJWK+`]}`), kid); err == nil {
+		t.Fatal("expected duplicate kid in JWKS to be rejected")
+	}
+	if _, err := parseJWKSResponse([]byte(`{"keys":[null]}`), kid); err == nil {
+		t.Fatal("expected null entry in JWKS to be rejected")
+	}
+
+	zeros := base64.RawURLEncoding.EncodeToString(make([]byte, p521CoordBytes))
+	shortCoord := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"off_curve_zero", `{"kty":"EC","crv":"P-521","use":"sig","alg":"ES512","kid":"` + kid + `","x":"` + zeros + `","y":"` + zeros + `"}`},
+		{"short_coords", `{"kty":"EC","crv":"P-521","use":"sig","alg":"ES512","kid":"` + kid + `","x":"` + shortCoord + `","y":"` + shortCoord + `"}`},
+		{"padded_base64", `{"kty":"EC","crv":"P-521","use":"sig","alg":"ES512","kid":"` + kid + `","x":"` + zeros + `==","y":"` + zeros + `=="}`},
+		{"private_d", `{"kty":"EC","crv":"P-521","use":"sig","alg":"ES512","kid":"` + kid + `","x":"` + zeros + `","y":"` + zeros + `","d":"AA"}`},
+	}
+	for _, tc := range cases {
+		if _, _, err := parsePublicECP521JWK([]byte(tc.raw)); err == nil {
+			t.Fatalf("%s: expected invalid JWK to be rejected", tc.name)
+		}
+		if _, err := parseJWKSResponse([]byte(`{"keys":[`+tc.raw+`]}`), kid); err == nil {
+			t.Fatalf("%s: expected invalid JWKS entry to be rejected", tc.name)
+		}
 	}
 }

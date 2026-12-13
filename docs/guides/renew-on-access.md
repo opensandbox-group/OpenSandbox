@@ -1,93 +1,48 @@
 ---
 title: Renew-on-Access
-description: Keep busy sandboxes alive by extending their expiration automatically on observed access — opt-in via lifecycle.renewalPolicy, driven by ingress gateway renew-intents.
+description: Extend active Docker and Kubernetes sandbox expiration automatically on proxied traffic via lifecycle.renewalPolicy.
 ---
 
-# Renew-on-Access Guide
+# Renew-on-Access
 
-This guide shows how to opt sandboxes into **renew-on-access** (OSEP-0009): when the ingress gateway observes traffic for a sandbox, the lifecycle server silently moves the sandbox's expiration forward — a busy sandbox stays alive, an idle one still expires on schedule, and clients never call the renew API themselves.
+Renew-on-access keeps active sandboxes alive without client-side heartbeat timers: whenever traffic reaches a sandbox through the **Ingress Gateway** or the **Server reverse proxy**, OpenSandbox extends `expiresAt` to `max(now + extendSeconds, current expiresAt)`. Idle sandboxes receive no renewals and expire on schedule.
 
-For the design rationale, see [OSEP-0009](https://github.com/opensandbox-group/OpenSandbox/blob/main/oseps/0009-auto-renew-sandbox-on-ingress-access.md). For expiring *idle* fast sandboxes instead of busy ones, see [Auto-Pause & Wake-on-Access](/guides/auto-pause-wake).
+Sandboxes that omit `lifecycle.renewalPolicy` never auto-renew, even when cluster switches are enabled.
 
-## How it works in one minute
+## Backend Support
 
-```text
-access    a request is proxied by the ingress gateway (Redis queue mode)
-intent    the hit becomes a renew intent, throttled per sandbox
-renew     the server checks the gates and moves the expiration to
-          max(now + extendSeconds, current expiresAt)
-```
-
-Nothing happens unless all three layers agree:
-
-1. **The server operator** enables the renew-intent integration (`[renew_intent]`).
-2. **The trigger path** exists: the ingress gateway publishing intents to Redis.
-3. **The sandbox opts in** at creation with `lifecycle.renewalPolicy`.
-
-A sandbox that never declares a `renewalPolicy` is never auto-renewed — omission is exactly today's behavior.
-
-## Step 1 — Enable the integration on the server
-
-In the server's `config.toml`:
-
-```toml
-[renew_intent]
-enabled = true                  # master switch
-min_interval_seconds = 60       # per-sandbox renewal cooldown
-
-[renew_intent.redis]
-enabled = true                  # consume ingress renew-intents (queue mode)
-dsn = "redis://127.0.0.1:6379/0"
-# queue_key = "opensandbox:renew:intent"
-# consumer_concurrency = 8
-```
-
-`[renew_intent] redis` enables the ingress-gateway queue mode. See [`[renew_intent]` in the server configuration reference](https://github.com/opensandbox-group/OpenSandbox/blob/main/server/configuration.md) for all keys.
-
-## Step 2 — Enable the ingress gateway (queue mode)
-
-```text
---renew-intent-enabled=true
---renew-intent-redis-dsn=redis://127.0.0.1:6379/0
-```
-
-| Flag | Default | Purpose |
+| Backend | Supported | Notes |
 |---|---|---|
-| `--renew-intent-enabled` | `false` | Publish renew intents while proxying |
-| `--renew-intent-redis-dsn` | `redis://127.0.0.1:6379/0` | Redis for the intent queue |
-| `--renew-intent-queue-key` | `opensandbox:renew:intent` | Redis list key |
-| `--renew-intent-queue-max-len` | `0` (uncapped) | Queue length cap |
-| `--renew-intent-min-interval` | `60` | Per-sandbox client-side publish throttle, in whole seconds (an integer, not a duration such as `60s`) |
+| **Docker** | Yes | Works out of the box with the Server reverse proxy (`use_server_proxy=True`), no Redis required. |
+| **Kubernetes (`BatchSandbox` / Pod)** | Yes | Works with both standalone Pods and `extensions.poolRef` pooled allocations (via Ingress Gateway + Redis, or Server reverse proxy). |
+| **Fast Sandbox (`fsb-`)** | No (`400 Bad Request`) | Not supported on Fast Sandbox; use [Auto-Pause & Wake-on-Access](/guides/auto-pause-wake) to reclaim idle compute and pass a longer `timeout` or call `renew` explicitly. |
 
-Publishing is async and best-effort: it never adds latency to proxied requests, and dropped intents only mean a missed renewal.
+## Opt In a Sandbox (`renewalPolicy`)
 
-## Step 3 — Declare the policy on the sandbox
-
-Pass `lifecycle.renewalPolicy.extendSeconds` (300–86400) in the create request.
+Set `lifecycle.renewalPolicy.extendSeconds` (`300`–`86400` seconds, i.e., 5 minutes to 24 hours) when creating the sandbox:
 
 ::: code-group
 
-```python Python
+```python [Python]
 from datetime import timedelta
-
 from opensandbox import Sandbox
 from opensandbox.models import RenewalPolicy, SandboxLifecycle
 
 sandbox = await Sandbox.create(
     "ubuntu:24.04",
     connection_config=config,
-    timeout=timedelta(seconds=3600),
+    timeout=timedelta(hours=1),
     lifecycle=SandboxLifecycle(
         renewal_policy=RenewalPolicy(extend_seconds=3600),
     ),
 )
 ```
 
-```javascript JavaScript
+```ts [TypeScript]
 import { Sandbox } from "@alibaba-group/opensandbox";
 
 const sandbox = await Sandbox.create({
-  connectionConfig: { domain: "http://127.0.0.1:8080" },
+  connectionConfig: config,
   image: "ubuntu:24.04",
   timeoutSeconds: 3600,
   lifecycle: {
@@ -96,20 +51,38 @@ const sandbox = await Sandbox.create({
 });
 ```
 
-```go Go
+```go [Go]
 ttl := 3600
-info, err := opensandbox.CreateSandbox(ctx, cfg, opensandbox.SandboxCreateOptions{
-    Image:           "ubuntu:24.04",
-    TimeoutSeconds:  &ttl,
-    Lifecycle: &opensandbox.SandboxLifecycle{
-        RenewalPolicy: &opensandbox.RenewalPolicy{ExtendSeconds: 3600},
-    },
+sandbox, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreateOptions{
+	Image:          "ubuntu:24.04",
+	TimeoutSeconds: &ttl,
+	Lifecycle: &opensandbox.SandboxLifecycle{
+		RenewalPolicy: &opensandbox.RenewalPolicy{ExtendSeconds: 3600},
+	},
 })
+if err != nil {
+	return err
+}
+defer sandbox.Kill(ctx)
 ```
 
-```csharp C#
-var sandbox = await OpenSandbox.Sandbox.CreateAsync(new SandboxCreateOptions
+```kotlin [Kotlin]
+val sandbox = Sandbox.builder()
+    .connectionConfig(config)
+    .image("ubuntu:24.04")
+    .timeout(Duration.ofSeconds(3600))
+    .lifecycle(
+        SandboxLifecycle.builder()
+            .renewalPolicy(RenewalPolicy.builder().extendSeconds(3600).build())
+            .build()
+    )
+    .build()
+```
+
+```csharp [C#]
+var sandbox = await Sandbox.CreateAsync(new SandboxCreateOptions
 {
+    ConnectionConfig = config,
     Image = "ubuntu:24.04",
     TimeoutSeconds = 3600,
     Lifecycle = new SandboxLifecycle
@@ -119,44 +92,59 @@ var sandbox = await OpenSandbox.Sandbox.CreateAsync(new SandboxCreateOptions
 });
 ```
 
-```kotlin Kotlin
-val sandbox = Sandbox.builder()
-    .image("ubuntu:24.04")
-    .timeout(Duration.ofSeconds(3600))
-    .lifecycle(
-        SandboxLifecycle.builder()
-            .renewalPolicy { extendSeconds(3600) }
-            .build()
-    )
-    .build()
+:::
+
+### Behavior notes
+
+- **Never shortens lifetime**: If a sandbox currently expires in 2 hours and `extendSeconds` is `1800` (30 minutes), `expiresAt` stays at 2 hours. Manual `renew` calls compose normally with `renewalPolicy`.
+- **Skip renewal for background probes**: Add the `OpenSandbox-Access-Renew: skip` header to health checks or monitoring requests traversing the Ingress Gateway or Server proxy so they do not keep an idle sandbox alive.
+
+::: info Migrating from `extensions["access.renew.extend.seconds"]`
+The legacy `extensions["access.renew.extend.seconds"]` creation key is deprecated in favor of `lifecycle.renewalPolicy.extendSeconds`. It remains accepted throughout `1.x` (sending conflicting values in both fields returns `400`) and will be removed in `2.0`.
+:::
+
+## Server and Gateway Setup (Administrators)
+
+Renew-on-access is disabled by default. Choose the setup matching how traffic reaches your sandboxes:
+
+### Mode A: Server reverse proxy only (local Docker development)
+
+When clients access local Docker sandboxes through the Lifecycle Server proxy (`use_server_proxy=True`, deprecated for production Kubernetes in favor of Mode B), enable `[renew_intent]` in the server's `config.toml` — no Redis or Ingress Gateway configuration is needed:
+
+```toml
+[renew_intent]
+enabled = true
+min_interval_seconds = 60       # Per-sandbox renewal cooldown
 ```
 
-:::
+### Mode B: Ingress Gateway (Kubernetes production)
 
-Each renewal sets the expiration to `max(now + extendSeconds, current expiresAt)` — renewals never shorten a sandbox's life, and the expiration remains visible via the normal sandbox info / `expiresAt` response field. Manual `POST /sandboxes/{sandboxId}/renew-expiration` keeps working and composes with the policy.
+When traffic routes through `opensandbox-ingress-gateway`, the gateway publishes throttled renew intents asynchronously to a Redis list consumed by the server:
 
-## Backend support
+1. **Enable `[renew_intent]` and `[renew_intent.redis]` in the server's `config.toml`**:
 
-| Backend | `lifecycle.renewalPolicy` | Renewal actually fires |
-|---|---|---|
-| Docker | accepted (persisted as a container label) | yes |
-| Kubernetes (pod) | accepted (persisted as an annotation) | yes, including `extensions.poolRef` pool mode |
-| Fast Sandbox (fsb) | **rejected with 400** | no — fsb does not support renew-on-access yet |
+```toml
+[renew_intent]
+enabled = true
+min_interval_seconds = 60
 
-The field is control-plane state: it never reaches the guest and may accompany `extensions.poolRef`.
+[renew_intent.redis]
+enabled = true
+dsn = "redis://redis.opensandbox.svc:6379/0"
+queue_key = "opensandbox:renew:intent"
+consumer_concurrency = 8
+```
 
-## Deprecated extensions key
+2. **Enable `gateway.renewIntent` in the `ingress-gateway` Helm chart** (or under `ingress-gateway.*` in the `opensandbox` umbrella chart):
 
-Before this field existed, opt-in used the opaque creation key `extensions["access.renew.extend.seconds"]` (a decimal string with the same 300–86400 bounds).
+```yaml
+gateway:
+  renewIntent:
+    enabled: true
+    redisDsn: "redis://redis.opensandbox.svc:6379/0"
+    queueKey: "opensandbox:renew:intent"   # Must match server redis.queue_key
+    queueMaxLen: 0                         # 0 = uncapped
+    minIntervalSeconds: 60                 # Integer seconds (client-side throttle per sandbox)
+```
 
-::: warning Deprecation timeline
-The extensions key is **deprecated** in favor of `lifecycle.renewalPolicy`. It remains supported throughout the entire **1.x** series and is **removed in 2.0**. New code should use `lifecycle.renewalPolicy`; existing SDKs, scripts, and integrations that still send the extensions key keep working on 1.x.
-:::
-
-Transition rules while both are accepted:
-
-- Either input on its own works; both inputs with the same parsed value work.
-- Both inputs with **conflicting values are rejected with HTTP 400** — values are compared after parsing, so `"3600"` and `" 3600 "` are equivalent.
-- Both inputs normalize to the same persisted metadata (container label / workload annotation), so sandboxes created before a server upgrade keep renewing after the upgrade.
-
-A single request can opt out of renew-intent publishing with the `OpenSandbox-Access-Renew: skip` request header through the ingress gateway.
+Corresponding gateway CLI flags: `--renew-intent-enabled`, `--renew-intent-redis-dsn`, `--renew-intent-queue-key`, `--renew-intent-queue-max-len`, and `--renew-intent-min-interval` (integer seconds, not a Go duration string). Intent publishing is best-effort and never adds latency to proxied traffic.
