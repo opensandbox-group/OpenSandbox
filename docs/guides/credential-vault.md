@@ -222,7 +222,7 @@ On every matching request, egress calls `POST /resolve` on the resolver with `{s
 | `OPENSANDBOX_EGRESS_CREDENTIAL_VAULT_REQUIRE_TLS` | `off` | Require TLS, loopback, or trusted `X-Forwarded-Proto: https` for vault write operations (`TRUSTED_PROXY_CIDRS` configures trusted proxies). |
 | `OPENSANDBOX_EGRESS_CREDENTIAL_VAULT_REQUIRE_SCOPED_MATCH` | `off` | Reject bindings that omit `match.methods` or `match.paths`, or use host-wide `/*`. |
 | `OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT` | `2` | Integer seconds (`1`–`120`) per exchange `POST /resolve` call. |
-| `OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY` | `32` | Process-wide concurrent exchange resolves (`1`–`1024`); Fast Sandbox also supports `OPENSANDBOX_EGRESS_FSB_CREDENTIAL_RESOLVER_MAX_CONCURRENCY_PER_SANDBOX`. |
+| `OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY` | `32` | Process-wide concurrent exchange resolves (`1`–`1024`); Fast Sandbox automatically derives a per-sandbox cap of `max(1, limit/4)` when `limit > 1` (`8` by default). |
 
 ### Fast Sandbox: Credential-Bound Vault Usage (Experimental)
 
