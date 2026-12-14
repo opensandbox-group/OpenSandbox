@@ -1529,6 +1529,63 @@ class TestEgressCommands:
         assert rules[1].target == "bad.example.com"
 
 
+    def test_patch_rules_file_preserves_port_scopes(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        rules = [
+            {"action": "allow", "target": "203.0.113.10/32", "ports": [443]},
+            {"action": "deny", "ports": [22, 23]},
+        ]
+        path = tmp_path / "rules.json"
+        path.write_text(json.dumps(rules), encoding="utf-8")
+        sandbox = MagicMock(id="sb-1")
+        result = _invoke(
+            runner, ["egress", "patch", "sb-1", "--rules-file", str(path), "-o", "json"],
+            sandbox=sandbox,
+        )
+        assert result.exit_code == 0
+        sandbox.patch_egress_rules.assert_called_once()
+        parsed = sandbox.patch_egress_rules.call_args.args[0]
+        assert [rule.model_dump(exclude_none=True) for rule in parsed] == rules
+        assert json.loads(result.output)["patched_rules"][1]["ports"] == [22, 23]
+        sandbox.close.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("content", "extra_args", "message"),
+        [
+            ("[", [], "Invalid JSON"),
+            ("{}", [], "non-empty JSON array"),
+            ("[]", [], "non-empty JSON array"),
+            ('[{"action":"allow"}]', [], "requires target, ports, or both"),
+            ('[{"action":"allow","ports":[0]}]', [], "out of range"),
+            ('[{"action":"allow","target":"example.com","ports":[443]}]', [], "not supported for domain targets"),
+            ('[{"action":"allow","ports":[443]}]', ["--rule", "allow=pypi.org"], "but not both"),
+        ],
+    )
+    def test_patch_rejects_invalid_rules_before_connecting(
+        self, runner: CliRunner, tmp_path: Path, content: str,
+        extra_args: list[str], message: str,
+    ) -> None:
+        path = tmp_path / "rules.json"
+        path.write_text(content, encoding="utf-8")
+        mock_ctx = _build_mock_client_context()
+        with patch("opensandbox_cli.main.resolve_config", return_value=mock_ctx.resolved_config), \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx):
+            result = runner.invoke(cli, ["egress", "patch", "sb-1", "--rules-file", str(path), *extra_args])
+        assert result.exit_code != 0
+        assert message in result.output
+        mock_ctx.connect_sandbox.assert_not_called()
+
+    def test_patch_requires_rules(self, runner: CliRunner) -> None:
+        mock_ctx = _build_mock_client_context()
+        with patch("opensandbox_cli.main.resolve_config", return_value=mock_ctx.resolved_config), \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx):
+            result = runner.invoke(cli, ["egress", "patch", "sb-1"])
+        assert result.exit_code == 2
+        assert "Provide either --rule or --rules-file" in result.output
+        mock_ctx.connect_sandbox.assert_not_called()
+
+
 # Credential Vault commands
 
 

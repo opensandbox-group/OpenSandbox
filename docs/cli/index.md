@@ -177,6 +177,21 @@ osb credential-vault binding list <sandbox-id> -o json
 osb credential-vault delete <sandbox-id> -o json
 ```
 
+To patch TCP port scopes, use `--rules-file` with a non-empty JSON array instead of `--rule`. For example, save this as `rules.json`:
+
+```json
+[
+  { "action": "allow", "target": "203.0.113.10/32", "ports": [443] },
+  { "action": "deny", "ports": [22] }
+]
+```
+
+```bash
+osb egress patch <sandbox-id> --rules-file rules.json -o json
+```
+
+Omitting `target` applies a port rule to all IPv4/IPv6 destinations. Port scopes support IP/CIDR targets, not domains. Patches merge matching scopes; they do not remove other rules or change the policy's default action.
+
 ### Collect diagnostics {#collect-diagnostics}
 
 Fetch control-plane routing context, runtime events, and container logs even when `execd` inside the sandbox is unreachable:
