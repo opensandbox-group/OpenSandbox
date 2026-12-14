@@ -237,10 +237,18 @@ jobs:
             -p:ContinuousIntegrationBuild=true \
             --output ./artifacts/code-interpreter
 
+      # NUGET_USER is the NuGet account that created the policy for release-packages.yml.
+      - name: Sign in to NuGet with OIDC
+        if: ${{ inputs.publish }}
+        id: nuget-login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: ${{ vars.NUGET_USER }}
+
       - name: Publish NuGet packages
         if: ${{ inputs.publish }}
         env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
