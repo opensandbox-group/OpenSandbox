@@ -28,6 +28,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -341,6 +342,51 @@ func TestFullLifecycleEndpointsMetadataAndRetainModes(t *testing.T) {
 	}
 }
 
+func TestTerminatedVisibilityBeforeExpiry(t *testing.T) {
+	for _, retain := range []bool{false, true} {
+		for _, source := range []string{"initial", "manual", "scheduled"} {
+			t.Run(fmt.Sprintf("%s/retain=%t", source, retain), func(t *testing.T) {
+				clk := newManualClock(time.Unix(1700000000, 0))
+				tpl := fakenative.TemplateSpec{ID: "tpl", Ready: true}
+				if source == "initial" {
+					tpl.InitialState = native.StateTerminated
+				}
+				fake := fakenative.New(fakenative.Config{
+					APIKey: testNativeSecret, Clock: clk.Now, RetainTerminated: boolPtr(retain),
+					DefaultTemplates: []fakenative.TemplateSpec{tpl},
+				})
+				ts := httptest.NewServer(fake.Handler())
+				defer ts.Close()
+				cli := mustNativeClient(t, ts.URL+"/v1", testNativeSecret, nil)
+				sbx := ok(cli.CreateTemplateSandbox(t.Context(), native.CreateTemplateSandboxRequest{
+					TemplateID: "tpl", TimeoutSeconds: 60,
+				})).must(t)
+				var err error
+				switch source {
+				case "manual":
+					err = fake.SetState(sbx.ID, native.StateTerminated, source, "")
+				case "scheduled":
+					err = fake.ScheduleTransitions(sbx.ID, []fakenative.TransitionStep{{State: native.StateTerminated, Reason: source}})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := cli.GetSandbox(t.Context(), sbx.ID)
+				if retain {
+					if err != nil || got.Status.State != native.StateTerminated || (source != "initial" && got.Status.Reason != source) {
+						t.Fatalf("expected retained termination, got %+v, err=%v", got, err)
+					}
+				} else if !native.IsNotFound(err) {
+					t.Fatalf("expected 404 before TTL expiry, got %+v, err=%v", got, err)
+				}
+				if _, found := fake.GetSandboxSnapshot(sbx.ID); found != retain || fake.Stats().ActiveSandboxes != 0 {
+					t.Fatalf("snapshot visible=%t, stats=%+v", found, fake.Stats())
+				}
+			})
+		}
+	}
+}
+
 func TestTTLExpiryAndScheduledTransitions(t *testing.T) {
 	clk := newManualClock(time.Date(2026, 11, 22, 15, 0, 0, 0, time.UTC))
 	fake := fakenative.New(fakenative.Config{
@@ -388,6 +434,52 @@ func TestTTLExpiryAndScheduledTransitions(t *testing.T) {
 	clk.Advance(1 * time.Second)
 	if s5 := ok(cli.GetSandbox(ctx, sbxTimed.ID)).must(t); s5.Status.State != native.StateRunning {
 		t.Fatalf("at +5s: got=%+v", s5)
+	}
+}
+
+func TestHTTP2DroppedReplies(t *testing.T) {
+	fake := fakenative.New(fakenative.Config{
+		APIKey: testNativeSecret, DefaultTemplates: []fakenative.TemplateSpec{{ID: "tpl", Ready: true}},
+	})
+	var getAttempts atomic.Int32
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Errorf("expected HTTP/2, got %s", r.Proto)
+		}
+		if r.Method == http.MethodGet {
+			getAttempts.Add(1)
+		}
+		fake.Handler().ServeHTTP(w, r)
+	}))
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+	cli := mustNativeClient(t, ts.URL+"/v1", testNativeSecret, func(cc *native.ClientConfig) {
+		cc.HTTPClient = ts.Client()
+	})
+	sbx := ok(cli.CreateTemplateSandbox(t.Context(), native.CreateTemplateSandboxRequest{
+		TemplateID: "tpl", TimeoutSeconds: 60,
+	})).must(t)
+
+	for _, tc := range []struct {
+		before         bool
+		wantExecutions int
+	}{{true, 1}, {false, 2}} {
+		attempts, executions := getAttempts.Load(), fake.Stats().Get
+		fake.AddFault(fakenative.FaultRule{
+			Operation: "get", Remaining: 1, DropBeforeExecute: tc.before, DropAfterExecute: !tc.before,
+		})
+		got, err := cli.GetSandbox(t.Context(), sbx.ID)
+		attempts, executions = getAttempts.Load()-attempts, fake.Stats().Get-executions
+		if err != nil || got.ID != sbx.ID || attempts != 2 || executions != tc.wantExecutions {
+			t.Errorf("drop before=%t: got %+v, err=%v, attempts=%d, executions=%d", tc.before, got, err, attempts, executions)
+		}
+	}
+	fake.AddFault(fakenative.FaultRule{Operation: "delete", Remaining: 1, DropBeforeExecute: true})
+	err := cli.DeleteSandbox(t.Context(), sbx.ID)
+	var ce *native.CallError
+	if !errors.As(err, &ce) || ce.HTTPStatus != 0 || !native.IsAmbiguous(err) || fake.Stats().Delete != 0 {
+		t.Fatalf("expected transport error without executing DELETE, got %v, stats=%+v", err, fake.Stats())
 	}
 }
 

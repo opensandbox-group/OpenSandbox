@@ -80,14 +80,6 @@ func (s *Server) matchFault(op, sandboxID string) (FaultRule, bool) {
 	return FaultRule{}, false
 }
 
-func hijackAndClose(w http.ResponseWriter) {
-	if hj, ok := w.(http.Hijacker); ok {
-		if conn, _, err := hj.Hijack(); err == nil {
-			_ = conn.Close()
-		}
-	}
-}
-
 func (s *Server) ControlHandler() http.Handler { return http.HandlerFunc(s.serveControl) }
 
 func (s *Server) serveControl(w http.ResponseWriter, r *http.Request) {

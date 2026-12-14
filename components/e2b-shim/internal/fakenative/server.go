@@ -184,7 +184,7 @@ func (s *Server) SetState(sandboxID string, state native.State, reason, message 
 	if !ok {
 		return ErrSandboxNotFound
 	}
-	setSandboxStatus(sbx, string(state), reason, message, s.now())
+	s.setSandboxStatusLocked(sbx, string(state), reason, message, s.now())
 	return nil
 }
 
@@ -209,10 +209,9 @@ func (s *Server) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now, active := s.now(), 0
-	for id, sbx := range s.sandboxes {
-		s.evaluateTTLLocked(id, sbx, now)
-		if _, ok := s.sandboxes[id]; ok && !sbx.deleted &&
-			sbx.status.State != native.StateTerminated && sbx.status.State != native.StateFailed {
+	for _, sbx := range s.sandboxes {
+		s.evaluateTTLLocked(sbx, now)
+		if !sbx.deleted && sbx.status.State != native.StateTerminated && sbx.status.State != native.StateFailed {
 			active++
 		}
 	}
@@ -261,8 +260,8 @@ func (s *Server) serveNative(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if hasFault && fault.DropBeforeExecute {
-		hijackAndClose(w)
-		return
+		// net/http closes the HTTP/1 connection or resets just the HTTP/2 stream.
+		panic(http.ErrAbortHandler)
 	}
 	s.mu.Lock()
 	(*statPtr)++
@@ -278,8 +277,7 @@ func (s *Server) serveNative(w http.ResponseWriter, r *http.Request) {
 	}
 	res := fn(r)
 	if hasFault && fault.DropAfterExecute {
-		hijackAndClose(w)
-		return
+		panic(http.ErrAbortHandler)
 	}
 	if hasFault && fault.MalformedBody {
 		st := res.status
@@ -426,8 +424,8 @@ func (s *Server) handleCreateSandbox(r *http.Request) handlerResult {
 		expiresAt: now.Add(time.Duration(timeoutSec) * time.Second),
 		createdAt: now, entrypoint: slices.Clone(tpl.Entrypoint),
 	}
-	setSandboxStatus(sbx, string(tpl.InitialState), "provisioned", "sandbox created from template", now)
 	s.sandboxes[id] = sbx
+	s.setSandboxStatusLocked(sbx, string(tpl.InitialState), "provisioned", "sandbox created from template", now)
 	s.stats.TotalCreated++
 	return handlerResult{
 		status:  http.StatusAccepted,
@@ -453,11 +451,8 @@ func (s *Server) handleDeleteSandbox(id string) handlerResult {
 	if !ok || sbx.deleted {
 		return notFoundRes("sandbox not found")
 	}
-	sbx.deleted, sbx.transitions = true, nil
-	setSandboxStatus(sbx, string(native.StateTerminated), "user_delete", "sandbox deleted", s.now())
-	if !s.retainTerminated {
-		delete(s.sandboxes, id)
-	}
+	sbx.deleted = true
+	s.setSandboxStatusLocked(sbx, string(native.StateTerminated), "user_delete", "sandbox deleted", s.now())
 	return handlerResult{status: http.StatusNoContent}
 }
 
@@ -541,7 +536,7 @@ func (s *Server) resolveSandboxLocked(id string, advanceTrans, allowPoll bool) (
 	if advanceTrans {
 		s.advanceTransitionsLocked(sbx, now, allowPoll)
 	}
-	s.evaluateTTLLocked(id, sbx, now)
+	s.evaluateTTLLocked(sbx, now)
 	sbx, ok = s.sandboxes[id]
 	return sbx, ok
 }
@@ -563,31 +558,26 @@ func (s *Server) advanceTransitionsLocked(sbx *sandboxRecord, now time.Time, all
 			consumedPoll = true
 		}
 		sbx.transitions = sbx.transitions[1:]
-		setSandboxStatus(sbx, string(step.State), step.Reason, step.Message, now)
-		if sbx.status.State == native.StateTerminated {
-			sbx.transitions = nil
-			break
-		}
+		s.setSandboxStatusLocked(sbx, string(step.State), step.Reason, step.Message, now)
 	}
 }
 
-func (s *Server) evaluateTTLLocked(id string, sbx *sandboxRecord, now time.Time) {
-	if now.Before(sbx.expiresAt) {
-		return
-	}
-	if sbx.status.State != native.StateTerminated {
-		sbx.transitions = nil
-		setSandboxStatus(sbx, string(native.StateTerminated), "ttl_expiry", "sandbox TTL expired", now)
-	}
-	if !s.retainTerminated {
-		delete(s.sandboxes, id)
+func (s *Server) evaluateTTLLocked(sbx *sandboxRecord, now time.Time) {
+	if sbx.status.State != native.StateTerminated && !now.Before(sbx.expiresAt) {
+		s.setSandboxStatusLocked(sbx, string(native.StateTerminated), "ttl_expiry", "sandbox TTL expired", now)
 	}
 }
 
-func setSandboxStatus(sbx *sandboxRecord, raw, reason, msg string, at time.Time) {
+func (s *Server) setSandboxStatusLocked(sbx *sandboxRecord, raw, reason, msg string, at time.Time) {
 	raw = cmp.Or(raw, string(native.StateRunning))
 	sbx.status = native.SandboxStatus{
 		State: native.ParseState(raw), RawState: raw, Reason: reason, Message: msg, LastTransitionAt: &at,
+	}
+	if sbx.status.State == native.StateTerminated {
+		sbx.transitions = nil
+		if !s.retainTerminated {
+			delete(s.sandboxes, sbx.id)
+		}
 	}
 }
 
