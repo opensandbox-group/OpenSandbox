@@ -147,6 +147,12 @@ func RenameFile(item model.RenameFileItem) error {
 		return fmt.Errorf("source path not found: %s: %w", item.Src, err)
 	}
 
+	// Checked before the destination's parents are created, so a refused
+	// move leaves nothing behind inside the source.
+	if isBelow(srcPath, dstPath) {
+		return fmt.Errorf("%w: %s -> %s", errMoveIntoItself, item.Src, item.Dest)
+	}
+
 	dstDir := filepath.Dir(dstPath)
 
 	if err := os.MkdirAll(dstDir, 0755); err != nil {

@@ -133,6 +133,27 @@ func TestFilesystemControllerRenameFilesReturnsBadRequestForExistingDest(t *test
 	require.FileExists(t, src)
 }
 
+// A directory cannot move below itself. The request is refused as a bad one
+// before anything is created, so no empty directory is left inside the source.
+func TestFilesystemControllerRenameFilesRejectsMoveIntoItself(t *testing.T) {
+	tmpDir := t.TempDir()
+	src := filepath.Join(tmpDir, "src")
+	require.NoError(t, os.Mkdir(src, 0o755))
+	payload, err := json.Marshal([]model.RenameFileItem{{Src: src, Dest: filepath.Join(src, "sub", "moved")}})
+	require.NoError(t, err)
+	ctrl, rec := newFilesystemController(t, http.MethodPost, "/files/mv", payload)
+
+	ctrl.RenameFiles()
+
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+	entries, err := os.ReadDir(src)
+	require.NoError(t, err)
+	require.Empty(t, entries, "the failed move created a directory inside the source")
+}
+
 func TestFilesystemControllerRemoveFilesReturnsBadRequestForDirectory(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "subdir")
 	require.NoError(t, os.Mkdir(dir, 0o755))

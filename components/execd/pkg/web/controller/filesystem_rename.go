@@ -16,6 +16,8 @@ package controller
 
 import (
 	"errors"
+	"path/filepath"
+	"strings"
 
 	"github.com/alibaba/opensandbox/execd/pkg/util/pathutil"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
@@ -23,6 +25,17 @@ import (
 
 // errDestinationExists marks a move refused because its destination is taken.
 var errDestinationExists = errors.New("destination path already exists")
+
+// errMoveIntoItself marks a move refused because its destination lies below
+// its source, which no rename can do.
+var errMoveIntoItself = errors.New("cannot move a path into itself")
+
+// isBelow reports whether path lies strictly below dir. Both are clean
+// absolute paths, so the check is lexical.
+func isBelow(dir, path string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
 
 // errPathIsDirectory marks a file delete refused because the path is a directory.
 var errPathIsDirectory = errors.New("path is a directory")
