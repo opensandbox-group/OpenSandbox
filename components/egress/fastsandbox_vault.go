@@ -332,9 +332,17 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 	}()
 }
 
-// Capture the exact install while publishing the local mutation. Only the
-// response callback waits, after releasing the commit locks.
-func (s *fastSandboxPolicyServer) vaultWriteResponseLocked(w http.ResponseWriter, r *http.Request, subj subject.Subject, fence subject.Fencing, success func()) func() {
+// snapshotWriteResponseLocked captures the exact install while the caller holds
+// s.mu to publish a local mutation. Only the returned callback waits, after
+// releasing the commit locks.
+func (s *fastSandboxPolicyServer) snapshotWriteResponseLocked(
+	w http.ResponseWriter,
+	r *http.Request,
+	subj subject.Subject,
+	fence subject.Fencing,
+	unconfirmedMsg string,
+	success func(),
+) func() {
 	intent := s.recordSubjectSnapshotLocked(subj, fence)
 	d := s.subjectDrain
 	if d == nil || !d.tlsAdmission {
@@ -345,8 +353,14 @@ func (s *fastSandboxPolicyServer) vaultWriteResponseLocked(w http.ResponseWriter
 			success()
 			return
 		}
-		http.Error(w, vaultProxyInstallationNotConfirmed, http.StatusServiceUnavailable)
+		http.Error(w, unconfirmedMsg, http.StatusServiceUnavailable)
 	}
+}
+
+// Capture the exact install while publishing the local mutation. Only the
+// response callback waits, after releasing the commit locks.
+func (s *fastSandboxPolicyServer) vaultWriteResponseLocked(w http.ResponseWriter, r *http.Request, subj subject.Subject, fence subject.Fencing, success func()) func() {
+	return s.snapshotWriteResponseLocked(w, r, subj, fence, vaultProxyInstallationNotConfirmed, success)
 }
 
 // A local tombstone is not proof of proxy cutover. Under the commit locks,
