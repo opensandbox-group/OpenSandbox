@@ -327,16 +327,13 @@ start_egress() {
     upstream_env=(OPENSANDBOX_EGRESS_UPSTREAM_PROXY="${upstream}")
   fi
   # Optional resolver CA honored by the Go TLS stack via SSL_CERT_FILE, plus
-  # optional ES512 caller-auth signing key directory + kid for TCP resolvers.
+  # optional ES512 caller-auth signing key directory (signing.key + kid) for TCP resolvers.
   local resolver_env=()
   if [ -n "${EGRESS_RESOLVER_CA_FILE-}" ]; then
     resolver_env+=(SSL_CERT_FILE="${EGRESS_RESOLVER_CA_FILE}")
   fi
   if [ -n "${EGRESS_RESOLVER_SIGNING_KEY_DIR-}" ]; then
     resolver_env+=(OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR="${EGRESS_RESOLVER_SIGNING_KEY_DIR}")
-  fi
-  if [ -n "${EGRESS_RESOLVER_SIGNING_KID-}" ]; then
-    resolver_env+=(OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID="${EGRESS_RESOLVER_SIGNING_KID}")
   fi
   # env(1) is required: words produced by "${mitm_env[@]}" expansion are NOT
   # treated as environment assignments by bash (they'd be executed as commands).
@@ -1347,9 +1344,10 @@ else
   chmod 0700 "${SIGNING_DIR}"
   openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-521 -out "${SIGNING_DIR}/signing.key" >/dev/null 2>&1
   chmod 0400 "${SIGNING_DIR}/signing.key"
+  printf '%s\n' "pool.smoke.v1" > "${SIGNING_DIR}/kid"
+  chmod 0400 "${SIGNING_DIR}/kid"
   EGRESS_RESOLVER_CA_FILE="${SCRIPT_DIR}/resolver/fixtures/test-localhost-cert.pem" \
   EGRESS_RESOLVER_SIGNING_KEY_DIR="${SIGNING_DIR}" \
-  EGRESS_RESOLVER_SIGNING_KID="pool.smoke.v1" \
   EGRESS_MITM=1 start_egress
 
   set_binding_named a "${FSB_NAME}" 10.10.0.5 17 runtime-a-2 att-a "${VAULT_POLICY_A}"

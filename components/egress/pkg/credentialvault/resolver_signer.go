@@ -122,51 +122,44 @@ func loadResolverCredentialSignerWithGen(
 	}
 	keyPath := filepath.Join(dir, constants.CredentialResolverSigningKeyFile)
 	kidPath := filepath.Join(dir, constants.CredentialResolverSigningKidFile)
-	kidEnv := strings.TrimSpace(getenv(constants.EnvCredentialResolverSigningKid))
 
 	var (
-		data []byte
-		kid  string
-		err  error
+		data    []byte
+		kidData []byte
+		kidErr  error
+		err     error
 	)
-	if kidEnv != "" {
+	// Pin signing.key and kid reads to a single directory generation so an
+	// atomic Secret/directory swap cannot pair an old key with a new kid.
+	consistent := false
+	for attempt := 0; attempt < maxSignerReadAttempts; attempt++ {
+		var before signerDirSnapshot
+		if snapshotGen != nil {
+			before = snapshotGen(dir, keyPath, kidPath)
+		}
 		data, err = readFile(keyPath)
 		if err != nil {
 			return nil, fmt.Errorf("resolver caller-auth signing key: read %s: %w", keyPath, err)
 		}
-		kid = kidEnv
-	} else {
-		// Pin signing.key and kid reads to a single directory generation so an
-		// atomic Secret/directory swap cannot pair an old key with a new kid.
-		consistent := false
-		for attempt := 0; attempt < maxSignerReadAttempts; attempt++ {
-			var before signerDirSnapshot
-			if snapshotGen != nil {
-				before = snapshotGen(dir, keyPath, kidPath)
+		kidData, kidErr = readFile(kidPath)
+		if snapshotGen != nil {
+			after := snapshotGen(dir, keyPath, kidPath)
+			if !before.equal(after) {
+				continue
 			}
-			data, err = readFile(keyPath)
-			if err != nil {
-				return nil, fmt.Errorf("resolver caller-auth signing key: read %s: %w", keyPath, err)
-			}
-			kidData, kidErr := readFile(kidPath)
-			if snapshotGen != nil {
-				after := snapshotGen(dir, keyPath, kidPath)
-				if !before.equal(after) {
-					continue
-				}
-			}
-			if kidErr == nil {
-				kid = strings.TrimSpace(string(kidData))
-			}
-			consistent = true
-			break
 		}
-		if !consistent {
-			return nil, fmt.Errorf("resolver caller-auth signing key: directory %s rotated concurrently while reading signing.key and kid", dir)
-		}
+		consistent = true
+		break
 	}
+	if !consistent {
+		return nil, fmt.Errorf("resolver caller-auth signing key: directory %s rotated concurrently while reading signing.key and kid", dir)
+	}
+	if kidErr != nil {
+		return nil, fmt.Errorf("resolver caller-auth signing key: read %s: %w", kidPath, kidErr)
+	}
+	kid := strings.TrimSpace(string(kidData))
 	if kid == "" {
-		return nil, fmt.Errorf("resolver caller-auth signing key: %s is required with %s", constants.EnvCredentialResolverSigningKid, constants.EnvCredentialResolverSigningKeyDir)
+		return nil, fmt.Errorf("resolver caller-auth signing key: %s is required in %s", constants.CredentialResolverSigningKidFile, dir)
 	}
 	parsedKid, ok := ParseCredentialKid(kid)
 	if !ok {
