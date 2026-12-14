@@ -427,10 +427,7 @@ func (m *MergedView) rejectLowerNonRegular(rel, path string) error {
 		return nil
 	}
 	info, err := os.Lstat(m.resolveLower(rel))
-	if err != nil {
-		return nil
-	}
-	if info.Mode()&(os.ModeDir|os.ModeNamedPipe|os.ModeSocket|os.ModeDevice) != 0 {
+	if err == nil && info.Mode()&(os.ModeDir|os.ModeNamedPipe|os.ModeSocket|os.ModeDevice) != 0 {
 		return &os.PathError{Op: "write", Path: path, Err: ErrNotRegularFile}
 	}
 	return nil
