@@ -109,6 +109,15 @@ function assertNonBlank(value: string, field: string): void {
   }
 }
 
+function requireTerminalEvent(execution: CommandExecution): void {
+  if (execution.complete == null && execution.error == null) {
+    throw new SandboxException({
+      message: "Foreground command stream ended without a terminal event",
+      error: new SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
+    });
+  }
+}
+
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /** Quotes a string as a single POSIX shell word. */
@@ -365,11 +374,8 @@ export class CommandsAdapter implements ExecdCommands {
       !background,
       background,
     );
-    if (!background && execution.complete == null && execution.error == null) {
-      throw new SandboxException({
-        message: "Foreground command stream ended without a terminal event",
-        error: new SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
-      });
+    if (!background) {
+      requireTerminalEvent(execution);
     }
     return execution;
   }
@@ -409,11 +415,13 @@ export class CommandsAdapter implements ExecdCommands {
     handlers?: ExecutionHandlers,
     signal?: AbortSignal,
   ): Promise<CommandExecution> {
-    return this.consumeExecutionStream(
+    const execution = await this.consumeExecutionStream(
       this.runInSessionStream(sessionId, command, options, signal),
       handlers,
       true,
     );
+    requireTerminalEvent(execution);
+    return execution;
   }
 
   async deleteSession(sessionId: string): Promise<void> {

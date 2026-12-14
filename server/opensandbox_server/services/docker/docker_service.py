@@ -85,6 +85,7 @@ from opensandbox_server.services.docker.windows_profile import (
 )
 from opensandbox_server.services.extension_service import ExtensionService
 from opensandbox_server.services.constants import (
+    EGRESS_SIGNING_JWK_ANNOTATION,
     OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
     OPENSANDBOX_RUNTIME_MOUNT_PATH,
@@ -99,6 +100,10 @@ from opensandbox_server.services.constants import (
     SANDBOX_OSSFS_MOUNTS_LABEL,
     SANDBOX_SNAPSHOT_ID_LABEL,
     SandboxErrorCodes,
+)
+from opensandbox_server.services.egress_signing import (
+    DOCKER_SIGNING_SCOPE,
+    parse_recorded_jwk,
 )
 from opensandbox_server.services.endpoint_auth import (
     generate_egress_token,
@@ -196,6 +201,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         self._ossfs_mount_lock = Lock()
         self._ossfs_mount_ref_counts: Dict[str, int] = {}
         self._ossfs_path_locks: WeakValueDictionary[str, LockType] = WeakValueDictionary()
+        self._jwks_invalidator: Optional[Any] = None
         self._restore_existing_sandboxes()
 
         self.resolver = SecureRuntimeResolver(self.app_config)
@@ -445,6 +451,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
 
         self._remove_expiration_tracking(sandbox_id)
         self._cleanup_egress_sidecar(sandbox_id)
+        if self._jwks_invalidator is not None:
+            self._jwks_invalidator(sandbox_id)
         self._cleanup_windows_oem_volume(sandbox_id, labels)
         self._release_ossfs_mounts(mount_keys)
         self._cleanup_managed_volumes(sandbox_id, managed_volumes)
@@ -679,7 +687,9 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 # Volume validation calls the Docker API and may create
                 # volumes, so it runs here, off the event loop, where a failed
                 # create removes them below.
-                pvc_inspect_cache, auto_created_volumes = self._validate_volumes(request)
+                pvc_inspect_cache, auto_created_volumes = self._validate_volumes(
+                    request, sandbox_id
+                )
                 result = self._provision_sandbox(
                     sandbox_id, request, created_at, expires_at, resource_limits,
                     pvc_inspect_cache, auto_created_volumes,
@@ -856,35 +866,50 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
 
                 egress_token = generate_egress_token()
                 labels[SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY] = egress_token
-                sidecar_port_bindings = allocate_port_bindings(
-                    [*exposed_ports, "18080"],
-                    min_port=self.app_config.docker.port_range_min,
-                    max_port=self.app_config.docker.port_range_max,
-                    publish_host=self.app_config.docker.publish_host,
-                )
-                reserved_port_bindings = sidecar_port_bindings
-                host_execd_port = sidecar_port_bindings["44772"][1]
-                host_http_port = sidecar_port_bindings["8080"][1]
-                egress_api_binding = sidecar_port_bindings.get("18080")
-                extra_sidecar_port_bindings = {
-                    port: binding
-                    for port, binding in sidecar_port_bindings.items()
-                    if port not in {"44772", "8080"}
-                }
-                sidecar_container = self._start_egress_sidecar(
-                    sandbox_id=sandbox_id,
-                    network_policy=request.network_policy,
-                    egress_token=egress_token,
-                    host_execd_port=host_execd_port,
-                    host_http_port=host_http_port,
-                    extra_port_bindings=extra_sidecar_port_bindings,
-                    egress_api_host_port=(
-                        egress_api_binding[1] if egress_api_binding is not None else None
-                    ),
-                    runtime_volume_name=runtime_volume_name,
-                    credential_proxy_enabled=credential_proxy_enabled,
-                    extra_env=egress_env or None,
-                )
+                attempt = 1
+                while True:
+                    sidecar_port_bindings = allocate_port_bindings(
+                        [*exposed_ports, "18080"],
+                        min_port=self.app_config.docker.port_range_min,
+                        max_port=self.app_config.docker.port_range_max,
+                        publish_host=self.app_config.docker.publish_host,
+                    )
+                    reserved_port_bindings = sidecar_port_bindings
+                    host_execd_port = sidecar_port_bindings["44772"][1]
+                    host_http_port = sidecar_port_bindings["8080"][1]
+                    egress_api_binding = sidecar_port_bindings.get("18080")
+                    extra_sidecar_port_bindings = {
+                        port: binding
+                        for port, binding in sidecar_port_bindings.items()
+                        if port not in {"44772", "8080"}
+                    }
+                    try:
+                        sidecar_container = self._start_egress_sidecar(
+                            sandbox_id=sandbox_id,
+                            network_policy=request.network_policy,
+                            egress_token=egress_token,
+                            host_execd_port=host_execd_port,
+                            host_http_port=host_http_port,
+                            extra_port_bindings=extra_sidecar_port_bindings,
+                            egress_api_host_port=(
+                                egress_api_binding[1] if egress_api_binding is not None else None
+                            ),
+                            runtime_volume_name=runtime_volume_name,
+                            credential_proxy_enabled=credential_proxy_enabled,
+                            extra_env=egress_env or None,
+                        )
+                        break
+                    except Exception as exc:
+                        if attempt >= MAX_PORT_PUBLISH_ATTEMPTS or not is_port_publish_error(exc):
+                            raise
+                        logger.warning(
+                            f"sandbox {sandbox_id}: egress sidecar start failed on attempt "
+                            f"{attempt}/{MAX_PORT_PUBLISH_ATTEMPTS} due to host port conflict: "
+                            f"{exc.__cause__ or exc}. Retrying with fresh ports."
+                        )
+                        release_port_bindings(reserved_port_bindings)
+                        reserved_port_bindings = {}
+                        attempt += 1
                 labels[SANDBOX_EMBEDDING_PROXY_PORT_LABEL] = str(host_execd_port)
                 labels[SANDBOX_HTTP_PORT_LABEL] = str(host_http_port)
                 host_config_kwargs = self._base_host_config_kwargs(
@@ -1040,6 +1065,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     logger.warning(
                         f"Failed to cleanup egress sidecar for sandbox {sandbox_id}: {cleanup_exc}"
                     )
+                if self._jwks_invalidator is not None:
+                    self._jwks_invalidator(sandbox_id)
             self._release_ossfs_mounts(ossfs_mount_keys)
             self._cleanup_managed_volumes(sandbox_id, auto_created_volumes or [])
             raise
@@ -1176,6 +1203,25 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             detail={"code": code, "message": conflict_message},
         ) from exc
 
+    def set_jwks_invalidator(self, invalidator: Optional[object]) -> None:
+        self._jwks_invalidator = invalidator
+
+    def get_egress_signing_jwk(
+        self, scope: str, sandbox_id: str, kid: str
+    ) -> Optional[dict]:
+        """O(1) Docker sidecar JWK lookup via the deterministic sidecar container name."""
+        if scope != DOCKER_SIGNING_SCOPE:
+            return None
+        try:
+            container = self.docker_client.containers.get(f"sandbox-egress-{sandbox_id}")
+        except DockerNotFound:
+            return None
+        labels = container.attrs.get("Config", {}).get("Labels") or {}
+        raw = labels.get(EGRESS_SIGNING_JWK_ANNOTATION)
+        if not isinstance(raw, str) or not raw:
+            return None
+        return parse_recorded_jwk(raw, expected_kid=kid)
+
     def delete_sandbox(self, sandbox_id: str) -> None:
         with self._sandbox_lifecycle_lock(sandbox_id):
             self._delete_sandbox_locked(sandbox_id)
@@ -1194,6 +1240,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         except HTTPException as exc:
             if exc.status_code == status.HTTP_404_NOT_FOUND:
                 self._cleanup_egress_sidecar(sandbox_id)
+                if self._jwks_invalidator is not None:
+                    self._jwks_invalidator(sandbox_id)
             raise
         labels = container.attrs.get("Config", {}).get("Labels") or {}
         mount_keys_raw = labels.get(SANDBOX_OSSFS_MOUNTS_LABEL, "[]")
@@ -1227,6 +1275,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             ) from exc
         self._remove_expiration_tracking(sandbox_id)
         self._cleanup_egress_sidecar(sandbox_id)
+        if self._jwks_invalidator is not None:
+            self._jwks_invalidator(sandbox_id)
         self._cleanup_windows_oem_volume(sandbox_id, labels)
         self._release_ossfs_mounts(mount_keys)
         self._cleanup_managed_volumes(sandbox_id, managed_volumes)

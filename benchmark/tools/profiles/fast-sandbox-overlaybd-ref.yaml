@@ -80,10 +80,58 @@ suites:
     durationSeconds: 600
     traceSamplerArg: 0.05
   pauseResume:
-    modes: [warm, cache-evicted, cross-node]
+    modes: [warm, warm-settled, cache-evicted, cross-node]
     dirtyUpperMiB: [0, 16, 256]
     chainSquashRounds: 26
     chainSquashTemplateMemoryMiB: 512
+    heavyCases:
+      - name: incompressible-512m-1g-warm
+        mode: warm
+        dirtyUpperMiB: 512
+        dirtyMemoryMiB: 1024
+        incompressible: true
+      - name: incompressible-512m-1g-warm-settled
+        mode: warm-settled
+        dirtyUpperMiB: 512
+        dirtyMemoryMiB: 1024
+        incompressible: true
+      - name: incompressible-512m-1g-immediate-resume
+        mode: immediate-resume
+        dirtyUpperMiB: 512
+        dirtyMemoryMiB: 1024
+        incompressible: true
+    concurrentPause:
+      concurrency: 3
+      dirtyUpperMiB: 256
+      dirtyMemoryMiB: 512
+      incompressible: true
+    rapidImmediateLoop:
+      rounds: 5
+      initialDirtyUpperMiB: 128
+      deltaDirtyUpperMiB: 32
+      initialDirtyMemoryMiB: 512
+      deltaDirtyMemoryMiB: 64
+      incompressible: true
+  fullSnapshot:
+    cases:
+      - name: baseline-0m-0m
+        dirtyUpperMiB: 0
+        dirtyMemoryMiB: 0
+        incompressible: false
+        crossNode: false
+      - name: incompressible-512m-1g
+        dirtyUpperMiB: 512
+        dirtyMemoryMiB: 1024
+        incompressible: true
+        crossNode: true
+    repeatedSnapshots:
+      rounds: 5
+      initialDirtyUpperMiB: 128
+      deltaDirtyUpperMiB: 32
+      initialDirtyMemoryMiB: 512
+      deltaDirtyMemoryMiB: 64
+      incompressible: true
+      cloneLast: true
   rootfsOnlyRestore:
     dirtyUpperMiB: [16, 256, 1024, 4096]
     fanoutConcurrencies: [1, 8, 16]

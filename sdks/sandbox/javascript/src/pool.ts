@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { ConnectionConfig } from "./config/connection.js";
+import { cloneConnectionConfig, ConnectionConfig } from "./config/connection.js";
 import {
   PoolAcquireFailedException,
   PoolDestroyedException,
@@ -160,23 +160,6 @@ class AsyncSemaphore {
 function makeOwnerId(): string {
   const random = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(16).slice(2);
   return `pool-owner-${random}`;
-}
-
-function cloneConnectionConfig(config: ConnectionConfig): ConnectionConfig {
-  return new ConnectionConfig({
-    domain: config.domain,
-    protocol: config.protocol,
-    apiKey: config.apiKey,
-    headers: { ...config.headers },
-    requestTimeoutSeconds: config.requestTimeoutSeconds,
-    debug: config.debug,
-    useServerProxy: config.useServerProxy,
-    endpointCacheTtlMs: config.endpointCacheTtlMs,
-    endpointCacheSize: config.endpointCacheSize,
-    endpointCacheDisabled: config.endpointCacheDisabled,
-    disableMetrics: config.disableMetrics,
-    enableTracing: config.enableTracing,
-  });
 }
 
 function requireNonNegative(value: number, name: string): void {
@@ -491,8 +474,8 @@ export class SandboxPool {
             error: cause,
           });
           await this.ensureAcquireStillRunning(generation);
-          await this.ensurePoolNamespaceActive();
-          if (!policyRetries(policy)) break;
+          const namespaceConfirmed = await this.ensurePoolNamespaceActiveForAcquire(policy);
+          if (!namespaceConfirmed || !policyRetries(policy)) break;
           continue;
         }
         try {
@@ -512,6 +495,8 @@ export class SandboxPool {
       }
 
       await this.ensurePoolNamespaceActiveForAcquire(policy);
+      await this.ensureAcquireStillRunning(generation);
+      options.signal?.throwIfAborted();
       const sandbox = await this.createSandbox(PooledSandboxCreateReason.DIRECT_CREATE, options.signal);
       try {
         if (!(options.skipHealthCheck ?? this.options.acquireSkipHealthCheck)) {
@@ -526,6 +511,7 @@ export class SandboxPool {
         await this.renewAcquired(sandbox, options.sandboxTimeoutSeconds);
         await this.ensurePoolNamespaceActiveForAcquire(policy);
         await this.ensureAcquireStillRunning(generation);
+        options.signal?.throwIfAborted();
         return sandbox;
       } catch (cause) {
         await this.killAndClose(sandbox);
@@ -1072,9 +1058,10 @@ export class SandboxPool {
     }
   }
 
-  private async ensurePoolNamespaceActiveForAcquire(policy: AcquirePolicy): Promise<void> {
+  private async ensurePoolNamespaceActiveForAcquire(policy: AcquirePolicy): Promise<boolean> {
     try {
       await this.ensurePoolNamespaceActive();
+      return true;
     } catch (error) {
       if (error instanceof PoolDestroyedException) throw error;
       if (!policyCreates(policy)) throw error;
@@ -1082,6 +1069,7 @@ export class SandboxPool {
         "pool state store unavailable during destroy-state check; falling back to direct create",
         { poolName: this.options.poolName, policy, error },
       );
+      return false;
     }
   }
 

@@ -651,13 +651,19 @@ failure_dump() {
 	fi
 	{
 		echo "=== fast-sandbox-env failure: $task ($(date -u +%FT%TZ)) ==="
-		env | grep -E '^(KIND_(CLUSTER|SINGLE|RETAIN|NODE_IMAGE)=|FSB_DIR=|SBX_IMAGE=|IMG_[A-Z_]+=|EGRESS_(IMAGE|INTERCEPTION_MODE)=|EXECD=|WORK=|POOL_(NAME|MODE|MIN|MAX)=|INGRESS_IMAGE=|WARM_IMAGES=|XFS_(STATEROOT|SIZE)=|RUSTFS_(IMAGE|PORT|CONSOLE_PORT|BUCKET|CONTAINER|DATA|ENDPOINT)=|RC_IMAGE=|OCI_STACK=|MITM_(CA_SECRET|CA_DIR|ECHO_CONTAINER|ECHO_DOMAIN)=)' || true
+		env | grep -E '^(KIND_(CLUSTER|SINGLE|RETAIN|NODE_IMAGE)=|FSB_DIR=|SBX_IMAGE=|IMG_[A-Z_]+=|EGRESS_(IMAGE|INTERCEPTION_MODE)=|EXECD=|WORK=|POOL_(NAME|MODE|MIN|MAX)=|INGRESS_IMAGE=|WARM_IMAGES=|XFS_(STATEROOT|SIZE|MIN_FREE_GIB)=|RUSTFS_(IMAGE|PORT|CONSOLE_PORT|BUCKET|CONTAINER|DATA|ENDPOINT)=|RC_IMAGE=|OCI_STACK=|MITM_(CA_SECRET|CA_DIR|ECHO_CONTAINER|ECHO_DOMAIN)=)' || true
 		echo "--- fast-sandbox checkout ---"
 		git -C "$FSB_DIR" rev-parse HEAD 2>&1 || true
 		echo "--- kind-create.log (tail) ---"
 		tail -40 "$LOGS_DIR/kind-create.log" 2>&1 || true
 		echo "--- nodes ---"
 		kubectl get nodes -o wide 2>&1 || true
+		echo "--- node readiness & labels (FirecrackerReady + scheduling labels) ---"
+		kubectl get nodes -o json 2>/dev/null \
+			| jq -r '.items[] | {name: .metadata.name, labels: (.metadata.labels // {} | with_entries(select(.key | startswith("sandbox.fast.io/") or startswith("fast-sandbox.io/")))), firecrackerReady: ([.status.conditions[]? | select(.type == "FirecrackerReady") | {status, reason, message, lastTransitionTime}] | first), pressures: [.status.conditions[]? | select(.type != "Ready" and .type != "FirecrackerReady" and .status != "False") | {type, status, reason, message}]}' 2>&1 || true
+		echo "--- StateRoot disk usage ---"
+		df -h "$XFS_MOUNT_POINT" 2>&1 || true
+		findmnt -o TARGET,SOURCE,FSTYPE,OPTIONS "$XFS_MOUNT_POINT" 2>&1 || true
 		echo "--- pods ---"
 		kubectl get pods -n "$NS" -o wide 2>&1 || true
 		echo "--- controller logs (tail) ---"
@@ -1066,7 +1072,10 @@ build_images() {
 
 XFS_STATEROOT="${XFS_STATEROOT:-1}"
 XFS_LOOP_FILE="${XFS_LOOP_FILE:-$WORK/fast-sandbox.img}"
-XFS_SIZE="${XFS_SIZE:-24G}"
+# Both Kind nodes share this sparse XFS mount while hostready enforces a 10GiB
+# free-space floor; 48G leaves headroom for native + overlaybd templates, DART
+# caches, and snapshots without tripping the 5-minute readiness recheck.
+XFS_SIZE="${XFS_SIZE:-48G}"
 XFS_MOUNT_POINT="${XFS_MOUNT_POINT:-/var/lib/fast-sandbox}"
 
 ensure_xfsprogs() {
@@ -1123,7 +1132,8 @@ stateroot_xfs_up() {
 }
 
 # Purge per-node runtime caches in the mounted StateRoot (shared by down()
-# and the reuse branch of stateroot_xfs_up); snapshots/ leaks across runs.
+# and the reuse branch of stateroot_xfs_up); snapshots/ and overlaybd/ leak
+# across runs when left behind on a reused filesystem.
 stateroot_scrub() {
 	local node_dir
 	for node_dir in "$XFS_MOUNT_POINT"/*/; do
@@ -1133,7 +1143,11 @@ stateroot_scrub() {
 			"${node_dir}firecracker/agent" \
 			"${node_dir}firecracker/jails" \
 			"${node_dir}firecracker/cache" \
-			"${node_dir}firecracker/snapshots" 2>/dev/null || true
+			"${node_dir}firecracker/snapshots" \
+			"${node_dir}firecracker/overlaybd" \
+			"${node_dir}firecracker/oci" \
+			"${node_dir}firecracker/sandboxes" \
+			"${node_dir}firecracker/native-attempts" 2>/dev/null || true
 	done
 }
 
@@ -1141,11 +1155,39 @@ stateroot_scrub() {
 stateroot_free_gib() {
 	df -BG --output=avail "$XFS_MOUNT_POINT" 2>/dev/null | tail -1 | tr -dc '0-9' || echo 0
 }
-XFS_MIN_FREE_GIB="${XFS_MIN_FREE_GIB:-12}"
+XFS_MIN_FREE_GIB="${XFS_MIN_FREE_GIB:-28}"
+
+# True when $XFS_MOUNT_POINT is an XFS mount backed by $XFS_LOOP_FILE,
+# including a loop device whose backing file was unlinked while still mounted.
+stateroot_xfs_is_loop_mount() {
+	local fstype src backing
+	fstype="$(findmnt -no FSTYPE "$XFS_MOUNT_POINT" 2>/dev/null || true)"
+	[[ "$fstype" == "xfs" ]] || return 1
+	src="$(findmnt -no SOURCE "$XFS_MOUNT_POINT" 2>/dev/null || true)"
+	[[ -n "$src" ]] || return 1
+	if [[ "$src" == "$XFS_LOOP_FILE" ]]; then
+		return 0
+	fi
+	[[ "$src" == /dev/loop* ]] || return 1
+	if command -v losetup >/dev/null 2>&1; then
+		if sudo_ losetup -l -n -O NAME -j "$XFS_LOOP_FILE" 2>/dev/null | grep -Fxq "$src"; then
+			return 0
+		fi
+		backing="$(sudo_ losetup -l -n -O BACK-FILE "$src" 2>/dev/null | head -n 1 || true)"
+		backing="${backing% (deleted)}"
+		[[ "$backing" == "$XFS_LOOP_FILE" ]] && return 0
+	fi
+	if [[ -r "/sys/block/${src#/dev/}/loop/backing_file" ]]; then
+		backing="$(cat "/sys/block/${src#/dev/}/loop/backing_file" 2>/dev/null || true)"
+		backing="${backing% (deleted)}"
+		[[ "$backing" == "$XFS_LOOP_FILE" ]] && return 0
+	fi
+	return 1
+}
 
 stateroot_xfs_down() {
 	[[ "$XFS_STATEROOT" == 1 ]] || return 0
-	if findmnt -no SOURCE "$XFS_MOUNT_POINT" 2>/dev/null | grep -q "$(basename "$XFS_LOOP_FILE")"; then
+	if stateroot_xfs_is_loop_mount; then
 		log "unmounting XFS StateRoot $XFS_MOUNT_POINT"
 		sudo_ umount "$XFS_MOUNT_POINT"
 	fi
@@ -2782,35 +2824,7 @@ VOLUMES
 			{ print }
 		' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
 	else
-		grep -v '^# @OCI_FASTLET_\|^# @GUEST_KERNEL_' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
-	fi
-	# Guest-kernel fragment (FSEP-0001): cold-boot restore resolves the
-	# kernel on the node under /usr/local/share/firecracker, so the fastlet
-	# mounts the staged node copy (rootfs_only_kernel_up). Inert for Full
-	# snapshots — the restore path is the only consumer. Staged on the OCI
-	# lane only in this environment; native-only stacks (OCI_STACK=0) skip
-	# it together with the native rootfs-only snapshot verify.
-	if [[ "$OCI_STACK" == 1 ]]; then
-		local gk_mounts gk_volumes
-		gk_mounts="$(cat <<'MOUNTS'
-        - name: guest-kernel
-          mountPath: /usr/local/share/firecracker/vmlinux.bin
-MOUNTS
-)"
-		gk_volumes="$(cat <<'VOLUMES'
-      - name: guest-kernel
-        hostPath:
-          path: /var/lib/fast-sandbox-env/vmlinux.bin
-          type: File
-VOLUMES
-)"
-		gk_mounts="$gk_mounts" gk_volumes="$gk_volumes" awk '
-			/^# @GUEST_KERNEL_MOUNTS@$/ { printf "%s\n", ENVIRON["gk_mounts"]; next }
-			/^# @GUEST_KERNEL_VOLUMES@$/ { printf "%s\n", ENVIRON["gk_volumes"]; next }
-			{ print }
-		' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
-	else
-		grep -v '^# @GUEST_KERNEL_' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
+		grep -v '^# @OCI_FASTLET_' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
 	fi
 	# Leftover-token guard: match only value positions (key: ...@T@...),
 	# never the header comments that document the tokens themselves.
@@ -3126,10 +3140,10 @@ node_agent_up() {
 server_api() { # method path [json-body]
 	local method="$1" path="$2" body="${3:-}"
 	if [[ -n "$body" ]]; then
-		curl -fsS -m 60 -X "$method" -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" \
+		curl -fsS -m 120 -X "$method" -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" \
 			-H "Content-Type: application/json" -d "$body" "$SERVER_URL$path"
 	else
-		curl -fsS -m 60 -X "$method" -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" "$SERVER_URL$path"
+		curl -fsS -m 120 -X "$method" -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" "$SERVER_URL$path"
 	fi
 }
 
@@ -3137,7 +3151,7 @@ server_api() { # method path [json-body]
 # -o json parseable.
 osb_api() {
 	"$OSB_BIN" --no-color --domain "127.0.0.1:$SERVER_HOST_PORT" --protocol http \
-		--api-key "$SERVER_API_KEY" --request-timeout 60 "$@"
+		--api-key "$SERVER_API_KEY" --request-timeout 120 "$@"
 }
 
 # The server assigns the sandbox id (CreateSandboxRequest carries none);
@@ -4388,13 +4402,22 @@ snapshot_terminal() { # <snapshot-id>
 	[[ "$state" == "Ready" || "$state" == "Failed" ]]
 }
 
+# Converged past background remote publication (FastPath re-entry fence clears).
+snapshot_published() { # <snapshot-id>
+	local out state reason
+	out="$(server_api GET "/snapshots/$1" 2>/dev/null)" || return 1
+	state="$(printf '%s' "$out" | jq -r '.status.state // empty')"
+	reason="$(printf '%s' "$out" | jq -r '.status.reason // empty')"
+	[[ "$state" == "Failed" || ( "$state" == "Ready" && "$reason" != "snapshot_runtime_publishing" ) ]]
+}
+
 snapshot_verify() {
 	# Full round trip on the live stack: snapshot a Running sandbox, watch it
 	# to Ready, restore a NEW sandbox from the snapshotId and boot it. Also
 	# covers re-entry fencing, source-sandbox survival, and a repeat snapshot.
 	# Optional template override (the overlaybd second pass); default native.
 	local template_id="${1:-$TEMPLATE_ID}"
-	local created out source_id snapshot_id snapshot_id2 restore_id reentry_out reentry_code
+	local created out source_id snapshot_id snapshot_id2 restore_id reentry_out reentry_code create_state
 	local t0 t1 t2 t3 t4
 	t0="$(now_ms)"
 	log "verify (snapshot): creating the source sandbox via the opensandbox CLI (templateId=$template_id)"
@@ -4417,13 +4440,14 @@ snapshot_verify() {
 		|| fail "snapshot create failed for $source_id"
 	SNAPSHOT_ID="$(printf '%s' "$out" | jq -r '.id')"
 	[[ -n "$SNAPSHOT_ID" && "$SNAPSHOT_ID" != "null" ]] || fail "snapshot create carried no id"
-	[[ "$(printf '%s' "$out" | jq -r '.status')" == "Creating" ]] \
-		|| fail "snapshot create did not return Creating: $(printf '%s' "$out" | head -c 300)"
+	create_state="$(printf '%s' "$out" | jq -r '.status')"
+	[[ "$create_state" == "Creating" || "$create_state" == "Ready" ]] \
+		|| fail "snapshot create returned unexpected state '$create_state': $(printf '%s' "$out" | head -c 300)"
 
-	# 2. Re-entry during the dump window: FastPath fences with 409 once the
-	# CR is cache-visible; with cache lag it is accepted (202) and the
-	# pause window resolves it to a terminal phase later.
-	reentry_out="$(curl -sS -m 60 -w '\n%{http_code}' -X POST \
+	# 2. Re-entry during capture/publishing: FastPath fences with 409 while the
+	# first snapshot is non-terminal; if already Succeeded (or cache lag), 202
+	# is accepted and tracked to completion below.
+	reentry_out="$(curl -sS -m 120 -w '\n%{http_code}' -X POST \
 		-H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" -H "Content-Type: application/json" \
 		-d '{"name":"env-verify-reentry"}' "$SERVER_URL/sandboxes/$source_id/snapshots" 2>/dev/null || true)"
 	reentry_code="$(printf '%s' "$reentry_out" | tail -n1)"
@@ -4436,17 +4460,19 @@ snapshot_verify() {
 			SNAPSHOT_EXTRA="$(printf '%s' "$reentry_out" | jq -r '.id' 2>/dev/null || true)"
 			[[ -n "$SNAPSHOT_EXTRA" && "$SNAPSHOT_EXTRA" != "null" ]] \
 				|| fail "re-entry snapshot POST returned 202 without an id: $(printf '%s' "$reentry_out" | head -c 300)"
-			log "verify (snapshot): re-entry accepted during fence cache lag ($SNAPSHOT_EXTRA); terminal outcome asserted below"
+			log "verify (snapshot): re-entry accepted ($SNAPSHOT_EXTRA); terminal outcome asserted below"
 			;;
 		*)
 			fail "re-entry snapshot POST returned unexpected HTTP ${reentry_code:-none}: $(printf '%s' "$reentry_out" | head -c 300)"
 			;;
 	esac
 
-	wait_for "poll osb snapshot get $SNAPSHOT_ID until Ready (watcher -> SandboxSnapshot CR -> store index)" 300 snapshot_ready "$SNAPSHOT_ID"
+	if [[ "$create_state" != "Ready" ]]; then
+		wait_for "poll osb snapshot get $SNAPSHOT_ID until Ready (watcher -> SandboxSnapshot CR -> store index)" 300 snapshot_ready "$SNAPSHOT_ID"
+	fi
 	t2="$(now_ms)"
-	log "verify (snapshot): $SNAPSHOT_ID snapshot create->Ready $(( (t2 - t1) / 1000000 ))ms"
-	pass "snapshot: create -> Creating -> watcher -> Ready"
+	log "verify (snapshot): $SNAPSHOT_ID snapshot create->Ready $(( (t2 - t1) / 1000000 ))ms (initial=$create_state)"
+	pass "snapshot: create ($create_state) -> Ready"
 
 	# The artifact class rides the response (raw curl: the released osb CLI
 	# re-serializes through its own models and would drop the field). Full
@@ -4461,10 +4487,10 @@ snapshot_verify() {
 	wait_for "source sandbox execd /ping 200 after the snapshot" 100 execd_ping_ok
 	pass "snapshot: source sandbox survived (Running + /ping 200)"
 
-	# 3b. An accepted re-entry snapshot must reach a terminal phase; a stuck
-	# one would block all future snapshots via the re-entry fence.
+	# Wait for remote publication to clear the re-entry fence before the second snapshot.
+	wait_for "snapshot $SNAPSHOT_ID remote publication terminal" 300 snapshot_published "$SNAPSHOT_ID"
 	if [[ -n "$SNAPSHOT_EXTRA" ]]; then
-		wait_for "re-entry snapshot $SNAPSHOT_EXTRA reaches a terminal phase" 150 snapshot_terminal "$SNAPSHOT_EXTRA"
+		wait_for "re-entry snapshot $SNAPSHOT_EXTRA reaches a terminal phase" 300 snapshot_published "$SNAPSHOT_EXTRA"
 		log "verify (snapshot): re-entry snapshot $SNAPSHOT_EXTRA terminal: $(osb_api snapshot get "$SNAPSHOT_EXTRA" -o json 2>/dev/null | jq -r '.status.state')"
 		pass "snapshot: accepted re-entry snapshot resolved to a terminal phase"
 	fi
@@ -4477,7 +4503,9 @@ snapshot_verify() {
 	[[ -n "$snapshot_id2" && "$snapshot_id2" != "null" && "$snapshot_id2" != "$SNAPSHOT_ID" ]] \
 		|| fail "second snapshot did not produce a distinct id: $snapshot_id2"
 	SNAPSHOT_ID2="$snapshot_id2"
-	wait_for "poll osb snapshot get $snapshot_id2 until Ready" 300 snapshot_ready "$snapshot_id2"
+	if [[ "$(printf '%s' "$out" | jq -r '.status')" != "Ready" ]]; then
+		wait_for "poll osb snapshot get $snapshot_id2 until Ready" 300 snapshot_ready "$snapshot_id2"
+	fi
 	t4="$(now_ms)"
 	log "verify (snapshot): $snapshot_id2 second snapshot create->Ready $(( (t4 - t3) / 1000000 ))ms"
 	pass "snapshot: repeated snapshot of the same sandbox -> Ready (distinct id)"
@@ -4636,7 +4664,7 @@ rootfs_only_verify() {
 	log "verify (rootfs-only): source $source_id create->Running $(( (t1 - t0) / 1000000 ))ms"
 
 	log "verify (rootfs-only): POST /sandboxes/$source_id/snapshots {mode: rootfsOnly}"
-	out="$(curl -sS -m 60 -X POST -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" \
+	out="$(curl -sS -m 120 -X POST -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" \
 		-H "Content-Type: application/json" \
 		-d '{"name":"env-verify-rootfs-only","mode":"rootfsOnly"}' \
 		"$SERVER_URL/sandboxes/$source_id/snapshots" 2>/dev/null)" \
@@ -4644,15 +4672,17 @@ rootfs_only_verify() {
 	snapshot_id="$(printf '%s' "$out" | jq -r '.id')"
 	[[ -n "$snapshot_id" && "$snapshot_id" != "null" ]] \
 		|| fail "rootfs-only snapshot create carried no id: $(printf '%s' "$out" | head -c 300)"
-	[[ "$(printf '%s' "$out" | jq -r '.status.state // empty')" == "Creating" ]] \
-		|| fail "rootfs-only snapshot create did not return Creating: $(printf '%s' "$out" | head -c 300)"
+	local rootfs_state
+	rootfs_state="$(printf '%s' "$out" | jq -r '.status.state // empty')"
+	[[ "$rootfs_state" == "Creating" || "$rootfs_state" == "Ready" ]] \
+		|| fail "rootfs-only snapshot create returned unexpected state '$rootfs_state': $(printf '%s' "$out" | head -c 300)"
 	[[ "$(printf '%s' "$out" | jq -r '.mode // empty')" == "rootfsOnly" ]] \
 		|| fail "rootfs-only snapshot create did not echo mode=rootfsOnly: $(printf '%s' "$out" | head -c 300)"
-	pass "rootfs-only snapshot: accepted (Creating + mode=rootfsOnly echo)"
+	pass "rootfs-only snapshot: accepted ($rootfs_state + mode=rootfsOnly echo)"
 
-	# Rootfs-only capture has no memory dump: Ready should be quick. The
-	# poll fails fast on Failed and prints every state change.
-	rootfs_only_wait_ready "$snapshot_id" 180
+	if [[ "$rootfs_state" != "Ready" ]]; then
+		rootfs_only_wait_ready "$snapshot_id" 180
+	fi
 	t2="$(now_ms)"
 	log "verify (rootfs-only): $snapshot_id create->Ready $(( (t2 - t1) / 1000000 ))ms"
 
@@ -4847,39 +4877,6 @@ idle_e2e() {
 	uv run pytest tests/test_fsb_idle_pause_e2e.py
 }
 
-# --- FSEP-0001 guest-kernel staging (OCI lane) --------------------------------
-#
-# The only env-side prerequisite left: cold-boot restore resolves the guest
-# kernel on the node under /usr/local/share/firecracker (the manifest's
-# kernel.version is the builder's default vmlinux.bin filename), so the
-# builder image's kernel is extracted onto every kind node and hostPath-
-# mounted into fastlets. Everything else is deployment-derived upstream
-# (fast-sandbox#185): the capture qualification reads the kernel digest from
-# the template's boot provenance, the overlaybd digest + storage revision
-# from the deployed oci-tools bundle, and the VMM digest from the managed
-# selection; the node daemon self-attests the running ublkd process without
-# a configured digest. All of this is inert for Full snapshots.
-
-ROOTFS_KERNEL_HOST_DIR="/var/lib/fast-sandbox-env"
-
-rootfs_only_kernel_up() {
-	[[ "$OCI_STACK" == 1 ]] || return 0
-	log "rootfs-only: staging the guest kernel from $IMG_BUILDER onto every node"
-	local cid
-	cid="$(docker create --entrypoint /bin/true "$IMG_BUILDER" 2>/dev/null)" \
-		|| die "rootfs kernel staging: cannot create a container from $IMG_BUILDER"
-	docker cp "$cid:/usr/local/share/firecracker/vmlinux.bin" "$WORK/vmlinux.bin" >/dev/null \
-		|| { docker rm "$cid" >/dev/null 2>&1 || true; die "rootfs kernel staging: extraction from $IMG_BUILDER failed"; }
-	docker rm "$cid" >/dev/null 2>&1 || true
-	local node
-	for node in $(kind get nodes --name "$KIND_CLUSTER" 2>/dev/null); do
-		docker exec "$node" mkdir -p "$ROOTFS_KERNEL_HOST_DIR"
-		docker cp "$WORK/vmlinux.bin" "$node:$ROOTFS_KERNEL_HOST_DIR/vmlinux.bin" >/dev/null \
-			|| die "rootfs kernel staging: kernel placement on node $node failed"
-	done
-	pass "rootfs-only: guest kernel staged on $(kind get nodes --name "$KIND_CLUSTER" 2>/dev/null | wc -l | tr -d ' ') node(s)"
-}
-
 # --- verify actions (native / overlaybd) --------------------------------------
 
 require_live_stack() {
@@ -5045,13 +5042,14 @@ verify_overlaybd() {
 	credential_bound_stage "credential-bound interception verify (overlaybd template, OSEP-0023)" "$OCI_TEMPLATE_ID"
 	run_stage "idle-pause / wake-on-access verify (overlaybd template)" idle_pause_verify "$OCI_TEMPLATE_ID"
 	run_stage "snapshot verify (overlaybd template)" snapshot_verify "$OCI_TEMPLATE_ID"
-	# Rootfs-only verify (FSEP-0001), default-on: the fastlet-side kernel is
-	# staged by the up chain (rootfs_only_kernel_up), the capture
-	# qualification is deployment-derived upstream (fast-sandbox#185), and
-	# capture runs on the managed Firecracker 1.17.0 the pinned stack
-	# installs. The historically failing final recovery step (thaw after
-	# plain Pause -> Resume timed out over guest-control vsock on the
-	# legacy v1.16.1 capture version, fast-sandbox#187) is no longer
+	# Rootfs-only verify (FSEP-0001), default-on: guest kernels are
+	# distributed onto every node by firecracker-runtime into
+	# /opt/fast-sandbox/firecracker/kernels (mounted via firecracker.kernelPath,
+	# fast-sandbox#327), the capture qualification is deployment-derived
+	# upstream (fast-sandbox#185), and capture runs on the managed Firecracker
+	# 1.17.0 the pinned stack installs. The historically failing final recovery
+	# step (thaw after plain Pause -> Resume timed out over guest-control vsock
+	# on the legacy v1.16.1 capture version, fast-sandbox#187) is no longer
 	# reachable: fresh overlaybd template builds select the managed 1.17.0.
 	# ROOTFS_ONLY=0 skips the stage.
 	if [[ "${ROOTFS_ONLY:-1}" == "1" ]]; then
@@ -5740,7 +5738,6 @@ case "$ACTION" in
 		run_stage "RustFS + bucket" rustfs_up
 		run_stage "RustFS endpoint (kind network)" resolve_rustfs_endpoint
 		run_stage "OCI registry (in-cluster, TLS)" registry_up
-		run_stage "rootfs-only guest kernel staging (FSEP-0001 restore prerequisite)" rootfs_only_kernel_up
 		run_stage "CRDs + control plane" control_plane_up
 		run_stage "credentials (publish/pull)" credentials_up
 		run_stage "MITM CA material (OSEP-0022 trust anchor)" mitm_ca_up

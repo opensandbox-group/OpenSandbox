@@ -1,622 +1,223 @@
 ---
 title: Pause & Resume
-description: Pause sandbox state to an OCI image and resume from snapshot on Kubernetes.
+description: Suspend running sandboxes to release compute and resume them with the same sandbox ID across Fast Sandbox, Kubernetes, and Docker.
 ---
 
-# Pause and Resume Guide
+# Pause & Resume
 
-This guide explains how to use the pause and resume features for Kubernetes-backed sandboxes in OpenSandbox. Pause commits the sandbox's root filesystem as an OCI image and releases cluster resources. Resume restores the sandbox from that image.
+Pause suspends a running sandbox while keeping its `sandboxId`. Resume restores the sandbox to `Running` so your application can continue interacting with it.
 
-::: tip Fast Sandbox Snapshots
-If you are running on the Fast Sandbox backend and want near-zero-downtime, CPU-portable disk snapshots (with an explicit filesystem-only consistency SLA), see the [Rootfs-Only Snapshots guide](/guides/rootfs-only-snapshots) and [Fast Sandbox Pause, Resume, and Snapshots architecture](/architecture/fast-sandbox/checkpoints).
+::: tip Related Guides
+- Want idle Fast Sandbox instances to pause and wake automatically on traffic? See [Auto-Pause & Wake-on-Access](/guides/auto-pause-wake).
+- Want to clone new sandboxes from a running sandbox without stopping it? See [Rootfs-Only Snapshots](/guides/rootfs-only-snapshots).
 :::
 
-## Table of Contents
+## Runtime Support and State Preservation
 
-- [Overview](#overview)
-- [Architecture](#architecture)
-- [Prerequisites](#prerequisites)
-- [Controller Configuration](#controller-configuration)
-- [Registry and Secret Setup](#registry-and-secret-setup)
-- [Usage Guide](#usage-guide)
-- [Administrator Guide](#administrator-guide)
-- [SandboxSnapshot Reference](#sandboxsnapshot-reference)
-- [Troubleshooting](#troubleshooting)
+Pause and resume share the same SDK, CLI, and Lifecycle API across backends, but what is preserved depends on the runtime:
 
----
+| Capability | Fast Sandbox (`fsb-`) | Kubernetes (`BatchSandbox`) | Docker |
+|---|---|---|---|
+| **Compute released while paused** | Yes (microVM checkpointed) | Yes (Pod deleted after OCI push) | No (`docker pause` freezes cgroup in place) |
+| **Root filesystem** | Preserved | Preserved (committed as OCI image) | Preserved |
+| **Running processes & memory** | Preserved | Restarted from image entrypoint (except opt-in [QEMU VMState](/guides/qemu-vmstate-snapshots)) | Preserved |
+| **Environment variables** | Preserved | Preserved (from Pod template) | Preserved |
+| **[Credential Vault](/guides/credential-vault) secrets** | Preserved (exported/imported across pause/resume) | Cleared (sidecar recreated) — re-inject after resume | Preserved while sidecar stays up |
 
-## Overview
+## Pause and Resume a Sandbox
 
-### What Pause and Resume Does
+Keep two rules in mind when calling pause and resume:
 
-| | Behavior |
-|--|---------|
-| **Pause** | Creates an internal `SandboxSnapshot`, commits the running container root filesystem as an OCI image, then quiesces the sandbox runtime and releases Pods / pooled allocations |
-| **Resume** | Reuses the same `BatchSandbox`, rewrites its template to the latest snapshot image, and recreates the runtime from that image |
-| **sandboxId** | Stable across pause/resume cycles — callers use the same ID throughout the sandbox lifetime |
-| **Replica support** | Currently limited to `BatchSandbox.spec.replicas=1`. Server-created Kubernetes sandboxes use `replicas: 1`; direct CRs with another replica count are rejected by the controller pause entry. |
+1. **Pause is asynchronous (`202 Accepted`).** The sandbox transitions through `Running` → `Pausing` → `Paused` (or `Failed` on error). Wait until `status.state` reaches `Paused` before calling resume.
+2. **Always use the new handle returned by `resume`.** Because a resumed sandbox may be scheduled onto a different Pod or node, its `execd` and ingress endpoints can change. SDK `resume` helpers automatically re-resolve endpoints, wait for health checks, and return a fresh `Sandbox` instance.
 
-### Key Design Principle
+::: code-group
 
-**Controller-level configuration**: Registry URL and push/pull secrets are configured on the Kubernetes controller manager, not in `~/.sandbox.toml`. SDK users and API callers require **no code changes** to use pause/resume — they just call `pause` and `resume` on the existing sandbox ID.
+```python [Python]
+import asyncio
+import time
+from opensandbox import Sandbox
+from opensandbox.config import ConnectionConfig
 
-### Lifecycle
+config = ConnectionConfig()
+sandbox = await Sandbox.create("ubuntu:22.04", connection_config=config)
 
-```text
-Time ---------------------------------------------------------------->
+# 1. Request pause and wait until state reaches "Paused"
+await sandbox.pause()
+deadline = time.monotonic() + 120
+while True:
+    if time.monotonic() >= deadline:
+        raise TimeoutError("Timed out waiting for sandbox to pause")
+    info = await sandbox.get_info()
+    if info.status.state == "Paused":
+        break
+    if info.status.state == "Failed":
+        raise RuntimeError(f"Pause failed: {info.status.message}")
+    await asyncio.sleep(1)
 
-Sandbox lifecycle:   [Running]--[Pausing]--[Paused]--[Resuming]--[Running]
-                         |                     |
-                  commit rootfs          rewrite template images
-                  push to registry       recreate runtime from snapshot
-                  release pods/alloc
+# 2. Resume returns a fresh connected handle; close the old handle
+resumed = await Sandbox.resume(sandbox_id=sandbox.id, connection_config=config)
+await sandbox.close()
+sandbox = resumed
 ```
 
-### State Machine Details
+```ts [TypeScript]
+import { ConnectionConfig, Sandbox } from "@alibaba-group/opensandbox";
 
-The sandbox transitions through both stable and intermediate states:
+const config = new ConnectionConfig();
+let sandbox = await Sandbox.create({ connectionConfig: config, image: "ubuntu:22.04" });
 
-| State | Type | Description |
-|-------|------|-------------|
-| `Running` | Stable | Sandbox is active and processing requests |
-| `Pausing` | Intermediate | Pause operation in progress. Snapshot commit is coordinated through an internal `SandboxSnapshot` resource. |
-| `Paused` | Stable | Sandbox is paused, the latest rootfs snapshot is ready, and runtime Pods / pooled allocations have been released |
-| `Resuming` | Intermediate | Resume operation in progress. The controller is rewriting the sandbox template to the latest snapshot image and recreating the runtime |
-| `Failed` | Stable | Operation failed (check `reason` and `message` for details) |
+// 1. Request pause and poll until state reaches "Paused"
+await sandbox.pause();
+const deadline = Date.now() + 120_000;
+while (true) {
+  if (Date.now() >= deadline) throw new Error("Timed out waiting for sandbox to pause");
+  const info = await sandbox.getInfo();
+  if (info.status.state === "Paused") break;
+  if (info.status.state === "Failed") throw new Error(info.status.message);
+  await new Promise((r) => setTimeout(r, 1000));
+}
 
-The Lifecycle API exposes only the coarse-grained sandbox states above. For detailed snapshot progress, inspect the internal `SandboxSnapshot` resource:
-
-Pod termination can continue after the controller reports `Paused`. A resume request can be submitted during this interval; the controller waits for the old Pod to be removed before recreating its replacement. Pods with a deletion timestamp do not contribute new runtime failure conditions, including terminal exit statuses reported by Kubernetes during deletion. Failures already recorded on the sandbox remain terminal, and failures of replacement Pods are still reported normally.
-
-- `Pending`: snapshot request accepted, waiting to resolve source Pod / create commit Job
-- `Committing`: commit Job is running and pushing snapshot images
-- `Succeed`: snapshot is ready and can be used for the next resume
-- `Failed`: snapshot creation failed
-
-For `rootfs-v1` snapshots, `Succeed` is published only after the commit Job reports an image digest for every container. If that result is unavailable — for example, when the commit Pod was removed before the controller could read its termination message — the snapshot is marked `Failed` with `CommitResultUnavailable` or `CommitResultIncomplete`. The runtime Pods are kept, the sandbox reports `PauseFailed`, and the pause can be retried.
-
-### What Is Preserved
-
-| | Preserved? |
-|--|-----------|
-| Root filesystem contents | ✅ Yes — committed as OCI image |
-| Environment variables | ✅ Yes — from BatchSandbox template |
-| Running processes / memory | Rootfs mode: no. Opt-in QEMU-in-runc mode: the QEMU process and Guest memory are restored; other outer processes restart. See [QEMU VMState Snapshots](/guides/qemu-vmstate-snapshots). |
-| Explicit volume mounts | Depends on volume type |
-| Credential Vault entries | No - stored only in egress sidecar memory; re-inject from a trusted control plane after resume |
-
-Pause/resume is currently single-replica only. The internal pause snapshot records one source Pod's container images and does not store per-replica state, so the Kubernetes controller rejects pause requests unless `BatchSandbox.spec.replicas=1`.
-
-The lifecycle API returns HTTP 409 for pause and resume of BatchSandbox and agent-sandbox instances created in [scan quarantine mode](/guides/scan-detection#quarantine-behavior-and-prerequisites). This applies even before a scan triggers isolation.
-
-See [Credential Vault](/guides/credential-vault#persistence-across-pause-and-resume) for the required post-resume credential re-injection procedure.
-
-### Durability and abnormal termination
-
-The root filesystem is durable only after the snapshot reaches `Succeed` and the OCI image has been pushed to the configured registry. A pause request being accepted, or a snapshot being in `Pending` or `Committing`, does not provide a durability guarantee.
-
-Changes made after the last successful snapshot remain in the container's writable layer. They are not automatically snapshotted when the process exits, the container is OOM-killed, the Pod enters `Failed`, the Pod is evicted, or the node becomes unavailable. The lifecycle API does not currently expose a post-failure snapshot or recovery operation, and a new container created by a Kubernetes restart does not inherit the old writable layer.
-
-The image-committer can sometimes read a stopped container directly from containerd while its metadata and writable snapshot still exist on the source node. This is a best-effort operator recovery path, not a supported durability contract: the normal snapshot API requires a `Running` sandbox, and containerd or kubelet garbage collection, Pod replacement, node loss, or a reused container identity can make the old layer unavailable or ambiguous.
-
-For data that must survive an unexpected termination, store it in a persistent volume or an external service and take explicit root filesystem snapshots for reproducible environment state. Files in mounted volumes follow the persistence and backup behavior of that volume; they are not included in the OCI rootfs snapshot.
-
----
-
-## Architecture
-
-```
-API caller
-    │ POST /v1/sandboxes/{id}/pause
-    ▼
-OpenSandbox Server
-    │ PATCH BatchSandbox.spec.pause=true
-    ▼
-BatchSandbox Controller (Kubernetes)
-    │ validates lifecycle state
-    │ creates internal SandboxSnapshot CR
-    ▼
-SandboxSnapshot Controller
-    │ resolves running Pod
-    │ creates commit Job on the same node
-    ▼
-commit Job Pod (image-committer)
-    │ containerd API: commit container rootfs → OCI image
-    │ OCI registry resolver: push image
-    ▼
-SandboxSnapshot.status.phase = Succeed
-    │ BatchSandbox.status.phase = Paused
-    │ deletes Pods or releases pooled allocation
-    ▼
-Cluster resources released
-
---- Later: resume ---
-
-API caller
-    │ POST /v1/sandboxes/{id}/resume
-    ▼
-OpenSandbox Server
-    │ PATCH BatchSandbox.spec.pause=false
-    ▼
-BatchSandbox Controller
-    │ reads internal SandboxSnapshot
-    │ rewrites pod template images from snapshot
-    │ clears poolRef for pooled sandboxes
-    │ recreates runtime Pods
-    ▼
-Sandbox running again with restored filesystem
+// 2. Resume returns a fresh handle with refreshed endpoints
+const resumed = await sandbox.resume();
+await sandbox.close();
+sandbox = resumed;
 ```
 
----
+```go [Go]
+// 1. Request pause and poll until state reaches "Paused"
+if err := sandbox.Pause(ctx); err != nil {
+	return err
+}
+pauseCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+defer cancel()
+for {
+	info, err := sandbox.GetInfo(pauseCtx)
+	if err != nil {
+		return err
+	}
+	if info.Status.State == "Paused" {
+		break
+	}
+	if info.Status.State == "Failed" {
+		return fmt.Errorf("pause failed: %s", info.Status.Message)
+	}
+	select {
+	case <-pauseCtx.Done():
+		return pauseCtx.Err()
+	case <-time.After(time.Second):
+	}
+}
 
-## Prerequisites
-
-1. **Kubernetes cluster** with the OpenSandbox controller deployed
-2. **OCI-compatible container registry** accessible from cluster nodes (push) and the Kubernetes API (pull)
-3. **Kubernetes Secrets** of type `kubernetes.io/dockerconfigjson` for registry authentication
-4. **Controller manager** configured with snapshot registry and secret flags
-
----
-
-## Controller Configuration
-
-Configure the controller manager deployment with snapshot flags:
-
-```yaml
-- --snapshot-registry=registry.example.com/sandboxes
-- --snapshot-registry-insecure=false
-- --snapshot-push-secret=registry-snapshot-push-secret
-- --resume-pull-secret=registry-pull-secret
+// 2. Resume and wait for readiness
+resumed, err := opensandbox.ResumeSandbox(ctx, config, sandbox.ID(), opensandbox.ReadyOptions{})
+if err != nil {
+	return err
+}
+defer resumed.Close()
 ```
 
-### Configuration Reference
+```bash [CLI (osb)]
+# 1. Request asynchronous pause
+osb sandbox pause <sandbox-id>
 
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `--snapshot-registry` | string | `""` | **Required.** OCI registry prefix. By default, images are stored as `<registry>/<sandboxName>-<container>:snap-gen<N>`. |
-| `--snapshot-image-uri-template` | string | `""` | Go named-field template for snapshot image URIs; empty uses the default naming rule below. |
-| `--snapshot-registry-insecure` | bool | `false` | Enables insecure registry mode for snapshot push operations. Use only for HTTP or self-signed local registries. |
-| `--snapshot-push-secret` | string | `""` | Kubernetes Secret name for pushing snapshots. Must be `kubernetes.io/dockerconfigjson` type. |
-| `--image-committer-pod-template-file` | string | `""` | Path to a PodTemplateSpec overlay for commit Job Pods. |
-| `--resume-pull-secret` | string | `""` | Kubernetes Secret name injected into resumed sandboxes for pulling snapshot images. Can be the same as push secret. |
-| `--image-committer-image` | string | `"image-committer:dev"` | Image used by commit Jobs. |
-| `--commit-job-timeout` | duration | `"10m"` | Timeout for commit Jobs. |
+# 2. Poll until status.state is "Paused"
+osb sandbox get <sandbox-id> -o json
 
-### Helm chart support
+# 3. Resume and wait for readiness
+osb sandbox resume <sandbox-id> --resume-timeout 60s
+```
 
-The `opensandbox-controller` Helm chart now exposes the snapshot-related controller values directly:
+:::
 
-- `controller.snapshot.imageCommitterImage`
-- `controller.snapshot.imageCommitterPodTemplate`
-- `controller.snapshot.commitJobTimeout`
-- `controller.snapshot.registry`
-- `controller.snapshot.imageURITemplate`
-- `controller.snapshot.registryInsecure`
-- `controller.snapshot.snapshotPushSecret`
-- `controller.snapshot.resumePullSecret`
+Pause and resume can be repeated across multiple cycles. Each cycle on Kubernetes commits a new generation tag (`snap-gen1`, `snap-gen2`, ...) and always restores from the latest successful snapshot.
 
-For the all-in-one `opensandbox` chart, use the same values under the `opensandbox-controller.*` prefix.
+## Constraints and Durability
 
-### Startup behavior
+- **Durability boundary (Kubernetes)**: Writable rootfs changes become durable only after `status.state` reaches `Paused`. If a container crashes, is OOM-killed, or is evicted before a pause completes, uncommitted writable-layer changes are lost. Store data that must survive unexpected crashes in a persistent volume or external storage.
+- **Mounted volumes**: Files inside mounted volumes follow the persistence of that volume and are excluded from the OCI rootfs snapshot.
+- **Unsupported Kubernetes configurations (`409 Conflict`)**:
+  - gVisor `BatchSandbox` workloads whose `RuntimeClass` handler is `runsc` or `runsc-*` (not compatible with containerd writable-snapshot commit).
+  - Sandboxes created with [Scan Detection quarantine mode](/guides/scan-detection) enabled.
+  - Direct `BatchSandbox` CRs with `spec.replicas != 1` (Lifecycle Server sandboxes always use `replicas: 1`).
 
-The server no longer carries dedicated pause/resume config. Missing registry or secret settings are surfaced by the Kubernetes controllers when a `SandboxSnapshot` is processed, for example as `SandboxSnapshot.status.conditions[type=Failed]` with reasons like `RegistryNotConfigured`.
+## Kubernetes Cluster Setup (Administrators)
 
----
+Docker and Fast Sandbox require no extra snapshot flags on the OpenSandbox controller (see [Fast Sandbox Checkpoints](/architecture/fast-sandbox/checkpoints) for Fast Sandbox storage architecture). For standard Kubernetes `BatchSandbox` workloads, configure an OCI registry on `opensandbox-controller` so node-local commit Jobs can push and pull rootfs snapshots.
 
-## Registry and Secret Setup
+### 1. Create registry credentials
 
-### Step 1: Prepare your registry
-
-Any OCI-compatible registry works (Docker Hub, GitHub Container Registry, Harbor, a private `registry:2` instance, etc.). The registry must be:
-
-- **Reachable from cluster nodes** (for the commit Job to push)
-- **Reachable from the Kubernetes API server / kubelet** (for image pull on resume)
-
-### Step 2: Create the push secret
+Create `kubernetes.io/dockerconfigjson` Secrets in the sandbox namespace (a single Secret can be used for both push and pull if it has read/write permissions):
 
 ```bash
-kubectl create secret docker-registry registry-snapshot-push-secret \
+kubectl create secret docker-registry registry-snapshot-secret \
   --docker-server=registry.example.com \
   --docker-username=<username> \
   --docker-password=<password-or-token> \
   --namespace=<sandbox-namespace>
 ```
 
-### Step 3: Create the pull secret
+### 2. Configure the controller Helm values
 
-The pull secret is used by the resumed `BatchSandbox` Pod to pull the snapshot image. It can be the same secret as the push secret if your credentials have both read and write access:
-
-```bash
-kubectl create secret docker-registry registry-pull-secret \
-  --docker-server=registry.example.com \
-  --docker-username=<username> \
-  --docker-password=<password-or-token> \
-  --namespace=<sandbox-namespace>
-```
-
-### Using a private `registry:2` (development)
-
-For development with a cluster-internal `registry:2` deployment:
-
-```bash
-# Create a registry deployment
-kubectl create deployment docker-registry \
-  --image=registry:2 --port=5000
-
-kubectl expose deployment docker-registry --port=5000
-
-# No authentication needed for internal registry
-# Leave snapshot push/pull secret flags empty on the controller manager
-```
-
----
-
-## Usage Guide
-
-Once the controller manager is configured and the server is running, pause/resume works through the standard Lifecycle API. No SDK changes are needed.
-
-### Pause a sandbox
-
-```bash
-curl -X POST http://localhost:8080/v1/sandboxes/{sandbox_id}/pause \
-  -H "Content-Type: application/json"
-```
-
-**Response:** `202 Accepted` with an empty body.
-
-The pause is asynchronous. The sandbox transitions through: `running` → `pausing` → `paused`
-
-### Check pause status
-
-```bash
-curl http://localhost:8080/v1/sandboxes/{sandbox_id}
-```
-
-When `status` is `paused`, the filesystem has been committed and cluster resources have been released.
-
-### Resume a sandbox
-
-```bash
-curl -X POST http://localhost:8080/v1/sandboxes/{sandbox_id}/resume \
-  -H "Content-Type: application/json"
-```
-
-**Response:** `202 Accepted` with an empty body.
-
-The sandbox transitions through: `paused` → `resuming` → `running`
-
-### Multiple pause/resume cycles
-
-Pause and resume can be repeated. Each pause cycle produces a new snapshot image tag (`snap-gen1`, `snap-gen2`, ...). The latest snapshot is always used for the next resume.
-
----
-
-## Administrator Guide
-
-### Controller RBAC
-
-The OpenSandbox controller requires the following RBAC permissions for pause/resume (included in the Helm chart and `make manifests` output):
-
-| Resource | Verbs | Purpose |
-|----------|-------|---------|
-| `sandboxsnapshots` | get, list, watch, create, update, patch, delete | Manage SandboxSnapshot CRs |
-| `jobs` / `jobs/status` | full | Create/monitor commit Jobs |
-| `secrets` | get | Validate push secret exists before creating commit Job |
-| `pods` | get, list, watch | Find running Pod for commit |
-
-### Snapshot image naming
-
-Internal pause/resume snapshot images are named:
-```
-<snapshot-registry>/<sandboxName>-<containerName>:snap-gen<N>
-```
-
-For example, with `--snapshot-registry=registry.example.com/sandboxes`, sandbox `my-sandbox`, container `sandbox`, first pause:
-```
-registry.example.com/sandboxes/my-sandbox-sandbox:snap-gen1
-```
-
-Server-managed public snapshots use the same repository layout but a stable snapshot-id-derived tag:
-```
-<snapshot-registry>/<sandboxName>-<containerName>:snap-<snapshotIdHex>
-```
-
-The controller distinguishes the two modes by owner reference. Pause/resume snapshots are created by the `BatchSandbox` controller and have a controller ownerReference to the owning `BatchSandbox`; public snapshots are created by the Lifecycle server and do not use that ownerReference.
-
-#### Custom image names
-
-Set `--snapshot-image-uri-template` on the controller manager, or `controller.snapshot.imageURITemplate` in the controller Helm chart, to replace the naming rule. An empty value uses this Go `text/template`:
-
-```text
-{{.Registry}}/{{.SandboxName}}-{{.ContainerName}}:{{.SnapshotTag}}
-```
-
-The template receives these named fields:
-
-| Field | Value |
-|-------|-------|
-| `Registry` | The required `--snapshot-registry` prefix, including any repository path |
-| `Namespace` | The snapshot's Kubernetes namespace |
-| `SandboxName` | The source BatchSandbox name |
-| `SnapshotName` | The SandboxSnapshot name |
-| `SnapshotUID` | The SandboxSnapshot UID |
-| `SnapshotCreationTime` | The SandboxSnapshot `metadata.creationTimestamp` as a Go `time.Time` in the controller process's local timezone |
-| `ContainerName` | The source container name, or `vmstate` for a QEMU VM-state artifact |
-| `SnapshotTag` | The existing `snap-gen<N>` or public snapshot tag described above |
-| `ArtifactKind` | `rootfs` for container images, or `vmstate` for a QEMU VM-state artifact |
-
-For example, use one repository with a distinct tag for each snapshot artifact:
+Pass the snapshot settings to the standalone `opensandbox-controller` chart (or nest them under `opensandbox-controller.*` in the `opensandbox` umbrella chart):
 
 ```yaml
 controller:
   snapshot:
-    registry: registry.example.com/sandboxes
-    imageURITemplate: '{{.Registry}}/snapshots:{{.SnapshotUID}}-{{.ArtifactKind}}-{{.ContainerName}}'
+    registry: "registry.example.com/sandboxes"
+    snapshotPushSecret: "registry-snapshot-secret"
+    resumePullSecret: "registry-snapshot-secret"
+    commitJobTimeout: "10m"
 ```
 
-To group images by the snapshot creation date in the controller's local timezone while retaining the sandbox, container, and snapshot tag:
+| Helm Value (`controller.snapshot.*`) | Controller Flag | Default | Description |
+|---|---|---|---|
+| `registry` | `--snapshot-registry` | `""` | **Required.** OCI registry prefix for committed snapshot images. |
+| `snapshotPushSecret` | `--snapshot-push-secret` | `""` | `dockerconfigjson` Secret in the sandbox namespace for pushing snapshots. |
+| `resumePullSecret` | `--resume-pull-secret` | `""` | `dockerconfigjson` Secret injected into resumed Pods to pull snapshot images. |
+| `imageCommitterImage` | `--image-committer-image` | chart tag / `image-committer:dev` | Image run by short-lived `<snapshot>-commit` Jobs on the source node. |
+| `imageCommitterPullSecret` | `--image-committer-pull-secret` | `""` | Pull Secret for `imageCommitterImage` when hosted in a private registry. |
+| `commitJobTimeout` | `--commit-job-timeout` | `"10m"` | Active deadline for commit Jobs. |
+| `registryInsecure` | `--snapshot-registry-insecure` | `false` | Allow HTTP or self-signed TLS when pushing to the snapshot registry. |
+| `containerdSocketPath` | `--containerd-socket-path` | `""` (`/var/run/containerd/containerd.sock`) | Host containerd socket mounted into commit Jobs. |
+| `imageCommitterPodTemplate` | `--image-committer-pod-template-file` | `{}` / `""` | `PodTemplateSpec` overlay for commit Job Pods (for example, extra `env`, resources, or `serviceAccountName`). |
+| `imageURITemplate` | `--snapshot-image-uri-template` | `""` | Optional Go `text/template` overriding the default image naming rule. |
+
+### Custom image names
+
+By default, pause snapshots are pushed to `<registry>/<sandboxName>-<containerName>:snap-gen<N>` (Go template: <code v-pre>{{.Registry}}/{{.SandboxName}}-{{.ContainerName}}:{{.SnapshotTag}}</code>). Override `controller.snapshot.imageURITemplate` (`--snapshot-image-uri-template`) to customize repository layout or group tags by date:
 
 ```yaml
 controller:
   snapshot:
     registry: registry.example.com/team
-    imageURITemplate: '{{.Registry}}/library/snapshots-{{date "2006-01-02" .SnapshotCreationTime}}:{{.SandboxName}}-{{.ContainerName}}-{{.SnapshotTag}}'
+    imageURITemplate: '{{.Registry}}/snapshots-{{dateInZone "2006-01-02" .SnapshotCreationTime "UTC"}}:{{.SandboxName}}-{{.ContainerName}}-{{.SnapshotTag}}'
 ```
 
-The date functions follow Helm's names and argument order and accept a Go `time.Time`, such as `SnapshotCreationTime`:
+Available template fields: `.Registry`, `.Namespace`, `.SandboxName`, `.SnapshotName`, `.SnapshotUID`, `.SnapshotCreationTime` (supports `date "<GoLayout>" .SnapshotCreationTime` in controller-local `TZ` and `dateInZone "<GoLayout>" .SnapshotCreationTime "<ZoneOrOffset>"`), `.ContainerName` (`vmstate` for QEMU VM-state), `.SnapshotTag` (`snap-gen<N>`), and `.ArtifactKind` (`rootfs` or `vmstate`). Templates must render valid tagged OCI references without a digest and include an explicit registry host (otherwise Docker Hub normalization applies).
 
-```text
-{{date "2006-01-02" .SnapshotCreationTime}}
-{{dateInZone "2006-01-02" .SnapshotCreationTime "UTC"}}
-{{dateInZone "2006-01-02-15-04-05" .SnapshotCreationTime "+08:00"}}
-{{dateInZone "2006-01-02" .SnapshotCreationTime "America/New_York"}}
-```
+### Operational notes
 
-`date` uses Go's `time.Local`. `dateInZone` accepts `Local` or an empty timezone for the same default, `UTC` or `Z`, a signed `HH:MM` offset (hours 00–23, minutes 00–59), or an IANA `Area/Location` name. Fixed offsets such as `+05:30` do not change with daylight saving time; named zones follow the rules for the snapshot's creation instant. Unknown zones and malformed offsets fail template execution. These helpers reject a zero timestamp instead of substituting the current time.
+- **Privileged committer image**: Each pause spawns a node-pinned `<snapshotName>-commit` Job running as `UID 0` with host containerd socket access. Pin `imageCommitterImage` to a trusted image. If base images live in an HTTP or self-signed source registry, inject `SOURCE_IMAGE_REGISTRY_INSECURE=true` on the `commit` container via `imageCommitterPodTemplate`.
+- **Registry retention**: Deleting a sandbox or `SandboxSnapshot` cleans up Kubernetes Jobs (`TTLSecondsAfterFinished: 300s`) but does not delete pushed `snap-gen<N>` tags from your OCI registry. Configure registry lifecycle retention rules externally.
 
-On Unix, the local timezone comes from `TZ`, or `/etc/localtime` when `TZ` is unset. In Kubernetes this is the controller container's timezone; set its `TZ` environment variable or provide its timezone files to select the intended local zone. The controller embeds timezone data for named zones when the OS has none.
+## Troubleshooting (Kubernetes)
 
-Formatting uses Go's standard layouts: `2006-01-02` for a date, `20060102-150405` for a compact timestamp, and `2006-01-02-15-04-05.000` for milliseconds. Java-style `yyyy-MM-dd` patterns are not supported. Layouts must produce a valid image reference in their template position: spaces, colons, or uppercase month names are unsuitable in a repository name and fail validation.
-
-Native methods remain available: `.SnapshotCreationTime.Format "2006-01-02"` uses the local timezone, while `.SnapshotCreationTime.UTC.Format "2006-01-02"` selects UTC explicitly. Templates written for the earlier UTC-only field should select UTC explicitly to preserve their date when the controller's local zone is not UTC.
-
-The source is always the snapshot creation timestamp, so retries after midnight keep the same date with the same timezone configuration. Existing commit Jobs retain their resolved targets when the template or timezone setting changes.
-
-For the umbrella chart, nest these values under `opensandbox-controller`. Helm passes the template literally; it does not evaluate the Go template fields. For Kustomize or a direct Deployment, add an argument to the manager container:
-
-```yaml
-- '--snapshot-image-uri-template={{.Registry}}/snapshots:{{.SnapshotUID}}-{{.ArtifactKind}}-{{.ContainerName}}'
-```
-
-The controller renders the URI before creating the commit Job. The image committer pushes directly to that URI, and restore uses the recorded reference; there is no intermediate push or rename. QEMU rootfs and VM-state artifacts use the same template and original snapshot tag.
-
-Templates must produce valid tagged OCI image references without a digest. Custom template results are normalized to fully qualified references before they are recorded and passed to the image committer: `snapshots:tag` becomes `docker.io/library/snapshots:tag`, and `team/snapshots:tag` becomes `docker.io/team/snapshots:tag`. Include an explicit registry host (a hostname containing a dot, a host with a port, or `localhost`) to target another registry. An empty template keeps the original naming rule and registry prefix unchanged. Names are not automatically sanitized or truncated. Include fields that keep artifacts and snapshots distinct; the controller rejects duplicate targets within a snapshot, but cannot detect collisions with other snapshots. Template syntax errors prevent controller startup; rendering errors, invalid references, and duplicate targets fail the snapshot before a commit Job is created. Changes apply when creating new commit Jobs; existing Jobs keep their resolved targets, and completed snapshots retain their recorded restore references.
-
-### Runtime compatibility
-
-The built-in `rootfs-v1` image committer requires a container runtime that exposes compatible containerd task pause/resume and writable-snapshot APIs. gVisor RuntimeClasses whose handler is `runsc` do not currently satisfy that contract. The Lifecycle server rejects public snapshot creation for those workloads before it persists a snapshot record or creates a `SandboxSnapshot` resource, leaving the running sandbox untouched. Pause commits the rootfs with the same committer, so the Lifecycle server also answers HTTP 409 to a pause of a BatchSandbox whose RuntimeClass handler is `runsc` or starts with `runsc-`, or whose runtime it cannot verify, and leaves the sandbox running.
-
-Native gVisor checkpoint/restore requires a dedicated snapshot backend and is not provided by the `rootfs-v1` committer.
-
-### Commit Job
-
-The controller creates a short-lived Kubernetes `Job` for each pause:
-
-- **Job name**: `<snapshotName>-commit`
-- **Node affinity**: Runs on the **same node** as the source Pod (containerd socket access required)
-- **Timeout**: 10 minutes (`ActiveDeadlineSeconds`)
-- **TTL**: 5 minutes after completion (`TTLSecondsAfterFinished`)
-- **Image**: `image-committer` (configurable via controller `--image-committer-image` flag)
-
-The commit Job mounts the host containerd socket from the source node and runs as UID 0. This gives the `image-committer` image node-level container runtime access. Use only a trusted image, preferably pinned by digest or controlled by an admission policy.
-
-The built-in image committer uses containerd APIs directly for container lookup, task pause/unpause, writable-snapshot image creation, and registry push. Before committing, it verifies that the node's content store contains every base-image blob for the node platform and fetches missing blobs from the original image digest; this avoids snapshot failures after CRI discards compressed content during image unpack. Source registries use HTTPS by default. For a trusted source registry that requires skipped TLS verification or plain HTTP, inject `SOURCE_IMAGE_REGISTRY_INSECURE=true` into the `commit` container through the image-committer Pod template. The reusable Go contracts and default implementations are exposed in [`pkg/imagecommitter`](https://github.com/opensandbox-group/OpenSandbox/tree/main/kubernetes/pkg/imagecommitter); provider-specific binaries can supply a credential provider and reuse the standard CLI contract. The Job also retains the host `/run/containerd/fifo` mount so compatible implementations can use containerd task exec. Any preparation command used by the built-in implementation is best effort and does not change the commit interface.
-
-The operator-controlled Pod template can add labels, annotations, a ServiceAccount, scheduling settings, init containers, sidecars, and settings on the required `commit` container such as resources, `env`, and `envFrom`. The template is the merge base, and controller-generated invariants override conflicting template values. The controller reserves the source `nodeName`, restart policy, committer image, image pull policy, command, arguments, security context, termination-message settings, and required environment variables, mounts, and volumes. Environment variables, mounts, and volumes are merged by name, with required controller values winning conflicts. Additional regular sidecars must terminate for the Job to complete.
-
-Any ServiceAccount or admission configuration referenced by the template must exist in every sandbox namespace. Unpause Jobs do not receive the commit Pod template because they do not access the registry.
-
-If the commit Job fails, the controller creates a best-effort `<snapshotName>-unpause` Job on the same node to unpause any source containers that may have been left paused by an abrupt committer exit.
-
-Deleting a `SandboxSnapshot` cleans up Kubernetes commit/unpause Jobs, but does not delete pushed OCI images from the registry. Repeated pause cycles create tags such as `snap-gen<N>`; configure registry retention or garbage collection externally.
-
-### Monitoring
-
-Check SandboxSnapshot status:
+Inspect internal snapshot progress and commit Job logs in the sandbox namespace:
 
 ```bash
 kubectl get sandboxsnapshot -n <namespace>
-# NAME          PHASE       SANDBOX_ID     AGE
-# my-snapshot   Succeed     my-sandbox     5m
+# NAME                 PHASE     SANDBOX      AGE
+# my-sandbox-pause-1   Succeed   my-sandbox   2m
 
-kubectl describe sandboxsnapshot my-snapshot -n <namespace>
+kubectl describe sandboxsnapshot <snapshot-name> -n <namespace>
+kubectl get job -n <namespace> -l sandbox.opensandbox.io/sandbox-snapshot-name=<snapshot-name>
+kubectl logs -n <namespace> job/<snapshot-name>-commit
 ```
 
-Key fields to watch:
-
-- `status.phase`: `Pending` → `Committing` → `Succeed` / `Failed`
-- `status.conditions`: readiness or failure reasons with human-readable messages
-- `status.containers`: image URIs for each committed container
-- `status.sourcePodName` / `status.sourceNodeName`: resolved execution source for the snapshot
-
-#### Monitoring Sandbox State Transitions
-
-When checking sandbox state via the Lifecycle API, you'll see intermediate states:
-
-**Pause flow:**
-```bash
-curl http://localhost:8080/v1/sandboxes/{sandbox_id}
-# Response during pause:
-{
-  "id": "my-sandbox",
-  "status": {
-    "state": "Pausing",
-    "reason": "PAUSING",
-    "message": "Pausing sandbox"
-  }
-}
-```
-
-**Resume flow:**
-```bash
-curl http://localhost:8080/v1/sandboxes/{sandbox_id}
-# Response during resume:
-{
-  "id": "my-sandbox",
-  "status": {
-    "state": "Resuming",
-    "reason": "RESUMING",
-    "message": "Resuming sandbox"
-  }
-}
-```
-
----
-
-## SandboxSnapshot Reference
-
-When restoring with the Python, JavaScript/TypeScript, Go, or Kotlin SDK, omit the entrypoint to let the backend apply its snapshot restore semantics. These SDKs send an explicitly supplied command. Whether it runs depends on the backend and snapshot mode.
-
-### Spec fields
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `sandboxName` | string | Target `BatchSandbox` name in the same namespace |
-
-### Status fields (set by Controller)
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `phase` | string | `Pending` / `Committing` / `Succeed` / `Failed` |
-| `conditions` | list | `Ready` / `Failed` conditions with reason and message |
-| `sourcePodName` | string | Pod name used for commit |
-| `sourceNodeName` | string | Node where commit Job runs |
-| `containers` | list | `{containerName, imageUri, imageDigest}` per container. `imageDigest` is the image config digest, preserving the image ID semantics of earlier image-committer versions. |
-| `observedGeneration` | int | Last processed spec generation |
-
----
-
-## Troubleshooting
-
-### 1. Snapshot stuck in `Failed` — push secret not found
-
-**Cause**: The controller manager was configured with a `--snapshot-push-secret` that does not exist in the sandbox namespace.
-
-**Solution**:
-```bash
-kubectl get secret registry-snapshot-push-secret -n <namespace>
-# If missing:
-kubectl create secret docker-registry registry-snapshot-push-secret \
-  --docker-server=<registry> \
-  --docker-username=<user> \
-  --docker-password=<token> \
-  -n <namespace>
-```
-
-The controller validates secret existence **before** creating the commit Job (fail-fast). Once the secret is created, trigger a new pause cycle.
-
----
-
-### 2. Snapshot stuck in `Committing` for a long time
-
-**Check the commit Job and its Pod:**
-
-```bash
-kubectl get job -n <namespace> -l sandbox.opensandbox.io/snapshot=<snapshotName>
-kubectl describe pod <commit-pod-name> -n <namespace>
-```
-
-**Common causes:**
-
-| Symptom | Cause | Solution |
-|---------|-------|---------|
-| `ContainerCreating` for >30s | Secret missing or wrong type | Re-create secret as `kubernetes.io/dockerconfigjson` |
-| `FailedMount` event | Secret not found | See issue #1 above |
-| Pod running but job never completes | Registry unreachable from node | Check network connectivity from node to registry |
-| `unauthorized` in Pod logs | Wrong credentials in secret | Verify secret content with `kubectl get secret ... -o yaml` |
-
----
-
-### 3. Wrong secret type
-
-Docker registry secrets **must** be type `kubernetes.io/dockerconfigjson`. Generic secrets (`Opaque`) will cause a `FailedMount` error.
-
-```bash
-# Check secret type
-kubectl get secret registry-snapshot-push-secret -o jsonpath='{.type}'
-# Expected: kubernetes.io/dockerconfigjson
-
-# If wrong type, delete and recreate:
-kubectl delete secret registry-snapshot-push-secret
-kubectl create secret docker-registry registry-snapshot-push-secret \
-  --docker-server=<registry> \
-  --docker-username=<user> \
-  --docker-password=<token>
-```
-
----
-
-### 4. Registry unreachable (`Committing` → `Failed` after timeout)
-
-**Symptoms**: Commit Job Pod starts, runs for a while, then fails with a push error.
-
-**Check:**
-
-```bash
-# Inspect commit Pod logs
-kubectl logs <commit-pod-name> -n <namespace>
-
-# Test registry connectivity from a node
-kubectl run registry-test --rm -it --image=alpine -- \
-  wget -O- https://<registry>/v2/ --timeout=5
-```
-
-**Common causes:**
-- Registry behind a firewall not accessible from cluster nodes
-- Self-signed TLS certificate not trusted by containerd
-- Wrong registry URL (http vs https)
-
----
-
-### 5. Resume accepted but the runtime Pod fails to start
-
-**Cause**: The snapshot image cannot be pulled.
-
-```bash
-kubectl describe pod <resumed-pod-name> -n <namespace>
-# Look for: ErrImagePull or ImagePullBackOff
-```
-
-**Check:**
-- `--resume-pull-secret` is correctly configured and the Secret exists in the namespace
-- The registry is accessible from the node pulling the image
-- The snapshot image was successfully pushed during pause (check `status.containers`)
-
----
-
-### 6. SandboxSnapshot not being processed (no status)
-
-**Cause**: The OpenSandbox controller is not running.
-
-```bash
-kubectl get pods -n opensandbox-system
-kubectl logs -n opensandbox-system deployment/opensandbox-controller-manager
-```
-
----
-
-## Getting Help
-
-- **Documentation**: [OpenSandbox GitHub](https://github.com/opensandbox-group/OpenSandbox)
-- **Issues**: [GitHub Issues](https://github.com/opensandbox-group/OpenSandbox/issues)
-- **Kubernetes controller**: [Kubernetes Overview](/architecture/control-plane/operator)
-
-## Measure resume latency
-
-See [Kubernetes Resume Benchmark](/guides/kubernetes-resume-benchmark) for an opt-in rootfs benchmark with raw samples, P50/P95, failure reporting, and explicit cache conditions.
-
-## Create a differently sized RootfsOnly Sandbox
-
-Upgrade FSB first, then OpenSandbox. On a ResourceAware Firecracker pool, send `POST /sandboxes` with a ready RootfsOnly snapshot, for example `{"snapshotId":"snap_example","timeout":600,"resourceLimits":{"memory":"4Gi"}}`. Only memory changes. Omitting both limits inherits the captured CPU and memory. Supply any dimensions missing from older snapshots. Full restores retain their recorded shape.
-
-The Python, Go, JavaScript, Kotlin and C# SDKs ordinarily send their default CPU and memory. Use the SDK's snapshot resource inheritance option (or Kotlin's `rootfsSnapshot`) to omit defaults. An older FastPath that lacks the RootfsOnly create RPC returns HTTP 503 through OpenSandbox. Upgrade fast-sandbox before retrying.
+| Symptom | Common Cause | Resolution |
+|---|---|---|
+| `SandboxSnapshot` fails immediately (`RegistryNotConfigured` or Secret error) | Missing `controller.snapshot.registry`, missing `--snapshot-push-secret` in the sandbox namespace, or Secret type is `Opaque` instead of `kubernetes.io/dockerconfigjson` | Set `registry` on the controller and recreate the Secret with `kubectl create secret docker-registry` in `<namespace>`, then retry `pause`. |
+| Snapshot stuck in `Committing` or commit Job times out | Node cannot reach the OCI registry, TLS certificate is untrusted by the committer, or registry credentials are invalid (`unauthorized`) | Check `kubectl logs job/<snapshot-name>-commit`; verify node-to-registry connectivity and Secret credentials. |
+| Commit Job fails to pull `image-committer` (`ImagePullBackOff`) | `imageCommitterImage` is in a private registry without pull credentials | Set `controller.snapshot.imageCommitterPullSecret` in the sandbox namespace. |
+| Sandbox reaches `Resuming` but Pod fails with `ErrImagePull` | Missing or invalid `--resume-pull-secret`, or node kubelet/containerd does not trust the snapshot registry TLS certificate | Configure `controller.snapshot.resumePullSecret` in `<namespace>` and ensure node runtime TLS trust is configured for the registry. |

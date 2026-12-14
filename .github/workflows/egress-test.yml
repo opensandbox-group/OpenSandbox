@@ -122,7 +122,8 @@ jobs:
             TestNftPartialWithdrawalRetiresOnlyCoveredDNSHistoryDynamic \
             TestNftUnacknowledgedFirstDNSHistoryDoesNotSurviveRepair
           bash scripts/ci-nft-go-test.sh ./pkg/fastsandboxnft \
-            TestResolvedIPRenewalExtendsKernelExpiry
+            TestResolvedIPRenewalExtendsKernelExpiry \
+            TestNetlinkFastPathMitmKernelPrivateNS
           bash scripts/ci-nft-go-test.sh ./pkg/iptables \
             TestGatewayDNSRedirectKernelPrivateNS
           bash scripts/ci-nft-go-test.sh . \

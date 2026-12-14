@@ -89,6 +89,52 @@ func TestHTTPOriginsWithdrawReplacedOrNegativeAnswers(t *testing.T) {
 	require.False(t, scope.Allows(pin6, "api.example"))
 }
 
+func TestHTTPOriginsWithdrawalsOnly(t *testing.T) {
+	scope := NewHTTPOrigins()
+	limited := scope.WithdrawalsOnly()
+	addr := netip.MustParseAddrPort("192.0.2.1:80")
+	replacement := netip.MustParseAddrPort("192.0.2.2:80")
+	q, reply := originAnswer(t, "api.example", dns.TypeA, "api.example. 60 IN A 192.0.2.1")
+	scope.observe(q, reply, scope.now())
+	pin := scope.Pin(addr)
+	require.True(t, scope.Allows(pin, "api.example"))
+	require.False(t, limited.Allows(pin, "api.example"))
+	require.False(t, scope.Allows(limited.Pin(addr), "api.example"))
+
+	q, reply = originAnswer(t, "api.example", dns.TypeA, "api.example. 60 IN A 192.0.2.2")
+	proxy := new(Proxy)
+	proxy.writeForwardedReply(&failedOriginReply{fakeRespWriter{remote: addrFromIP("127.0.0.1")}}, q, reply, limited, scope.now())
+	require.True(t, scope.Allows(pin, "api.example"))
+	proxy.writeForwardedReply(&fakeRespWriter{}, q, reply, limited, scope.now())
+	require.False(t, scope.Allows(pin, "api.example"))
+	require.False(t, scope.Allows(scope.Pin(replacement), "api.example"))
+
+	// A name first seen while grants were withheld still makes a later
+	// authorized answer for the same address ambiguous.
+	q, reply = originAnswer(t, "other.example", dns.TypeA, "other.example. 60 IN A 192.0.2.2")
+	scope.observe(q, reply, scope.now())
+	require.False(t, scope.Allows(scope.Pin(replacement), "other.example"))
+}
+
+func TestHTTPOriginsWithheldRefreshDoesNotExtendGrant(t *testing.T) {
+	scope := NewHTTPOrigins()
+	now := time.Unix(1000, 0)
+	scope.now = func() time.Time { return now }
+	dest := netip.MustParseAddrPort("192.0.2.1:80")
+	q, reply := originAnswer(t, "api.example", dns.TypeA, "api.example. 10 IN A 192.0.2.1")
+	scope.observe(q, reply, now)
+	pin := scope.Pin(dest)
+	now = now.Add(5 * time.Second)
+	scope.WithdrawalsOnly().observe(q, reply, now)
+	require.True(t, scope.Allows(pin, "api.example"))
+	now = now.Add(5 * time.Second)
+	require.False(t, scope.Allows(pin, "api.example"))
+	require.False(t, scope.Allows(scope.Pin(dest), "api.example"))
+	scope.observe(q, reply, now)
+	require.True(t, scope.Allows(scope.Pin(dest), "api.example"))
+	require.False(t, scope.Allows(pin, "api.example"))
+}
+
 func TestHTTPOriginsAmbiguityAndCapacity(t *testing.T) {
 	now := time.Unix(1000, 0)
 	scope := NewHTTPOrigins()

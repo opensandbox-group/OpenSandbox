@@ -22,6 +22,7 @@ raising ``UnicodeEncodeError`` or substituting ``?``.
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -76,6 +77,23 @@ class TestNonUtf8Streams:
 
         assert result.exit_code == 0
         assert "\u2705" in result.output
+
+    @pytest.mark.parametrize(
+        ("charset", "name"),
+        [("ascii", "caf\u00e9"), ("gbk", "img-\U0001f680"), ("utf-8", "img-\U0001f680")],
+    )
+    def test_json_output_round_trips(
+        self, tmp_path: Path, charset: str, name: str
+    ) -> None:
+        cfg_path = str(tmp_path / f"{name}.toml")
+        result = CliRunner(charset=charset).invoke(
+            cli, ["--config", cfg_path, "config", "show", "-o", "json"]
+        )
+
+        assert result.exit_code == 0
+        assert json.loads(result.stdout)["config_path"] == cfg_path
+        if charset == "utf-8":
+            assert name in result.stdout
 
     def test_yaml_output_round_trips_on_gbk(self, tmp_path: Path) -> None:
         runner = _gbk_runner()

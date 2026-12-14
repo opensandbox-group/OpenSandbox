@@ -84,9 +84,7 @@ public class ModelsTests
         {
           "available": true,
           "setpriv_available": false,
-          "userns_available": true,
-          "commit_supported": false,
-          "diff_supported": false
+          "userns_available": true
         }
         """;
 
@@ -98,38 +96,26 @@ public class ModelsTests
     }
 
     [Fact]
-    public void IsolatedCapabilities_ShouldPreserveExistingPositionalArguments()
+    public void IsolatedCapabilities_ShouldIgnoreLegacyCommitAndDiffFields()
     {
-        var capabilities = new IsolatedCapabilities(true, null, null, null, true, true);
+        const string json = """
+        {
+          "available": true,
+          "isolator": "bwrap",
+          "setpriv_available": true,
+          "userns_available": false,
+          "commit_supported": false,
+          "diff_supported": false
+        }
+        """;
 
-        capabilities.CommitSupported.Should().BeTrue();
-        capabilities.DiffSupported.Should().BeTrue();
-        capabilities.SetprivAvailable.Should().BeFalse();
+        var capabilities = JsonSerializer.Deserialize<IsolatedCapabilities>(json);
+
+        capabilities.Should().NotBeNull();
+        capabilities!.Available.Should().BeTrue();
+        capabilities.Isolator.Should().Be("bwrap");
+        capabilities.SetprivAvailable.Should().BeTrue();
         capabilities.UsernsAvailable.Should().BeFalse();
-    }
-
-    [Fact]
-    public void IsolatedCapabilities_ShouldPreserveExistingSixValueDeconstruction()
-    {
-        var capabilities = new IsolatedCapabilities(
-            true,
-            "bwrap",
-            "0.11.0",
-            "available",
-            true,
-            false,
-            true,
-            true
-        );
-
-        var (available, isolator, version, message, commitSupported, diffSupported) = capabilities;
-
-        available.Should().BeTrue();
-        isolator.Should().Be("bwrap");
-        version.Should().Be("0.11.0");
-        message.Should().Be("available");
-        commitSupported.Should().BeTrue();
-        diffSupported.Should().BeFalse();
     }
 
     [Fact]
