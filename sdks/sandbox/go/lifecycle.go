@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -115,6 +116,14 @@ func (c *LifecycleClient) CreateSandbox(ctx context.Context, req CreateSandboxRe
 	var resp SandboxInfo
 	if err := c.doRequest(ctx, "POST", "/sandboxes", req, &resp); err != nil {
 		return nil, err
+	}
+	isPoolOnlyWithoutEntrypoint := strings.TrimSpace(req.Extensions["poolRef"]) != "" &&
+		req.Image == nil &&
+		strings.TrimSpace(req.SnapshotID) == "" &&
+		strings.TrimSpace(req.TemplateID) == "" &&
+		len(req.Entrypoint) == 0
+	if isPoolOnlyWithoutEntrypoint && resp.Entrypoint == nil {
+		resp.Entrypoint = []string{}
 	}
 	return &resp, nil
 }

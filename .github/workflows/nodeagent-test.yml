@@ -210,6 +210,8 @@ jobs:
           chmod +x /tmp/kind
           sudo mv /tmp/kind /usr/local/bin/kind
       - name: Run file-sink restart smoke test
+        env:
+          KEEP_KIND_CLUSTER: "1"
         run: bash components/nodeagent/test/kind-smoke.sh
 
   required:

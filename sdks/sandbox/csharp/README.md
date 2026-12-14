@@ -263,7 +263,7 @@ var list = await manager.ListSnapshotsAsync(new ListSnapshotsParams
 });
 ```
 
-Restore with `Sandbox.CreateAsync` — exactly one of `Image` or `SnapshotId` must be set (the SDK throws `InvalidArgumentException` otherwise, and `Entrypoint` must be omitted when restoring):
+Restore with `Sandbox.CreateAsync` — `SnapshotId` is mutually exclusive with `Image` and `extensions.poolRef` (the SDK throws `InvalidArgumentException` otherwise, and `Entrypoint` must be omitted when restoring):
 
 ```csharp
 await using var restored = await Sandbox.CreateAsync(new SandboxCreateOptions
@@ -471,10 +471,10 @@ var sandbox = await Sandbox.CreateAsync(new SandboxCreateOptions
 
 | Parameter | Description | Default |
 | --- | --- | --- |
-| `Image` | Docker image to use | Required |
+| `Image` | Docker image to use | Optional for snapshot restore or pool-only allocation |
 | `TimeoutSeconds` | Automatic termination timeout (server-side TTL) | 10 minutes |
-| `Entrypoint` | Container entrypoint command | `["tail","-f","/dev/null"]` |
-| `Resource` | CPU and memory limits (string map) | `{"cpu":"1","memory":"2Gi"}` |
+| `Entrypoint` | Container entrypoint command | `["tail","-f","/dev/null"]`, provider-defined for pool-only allocation |
+| `Resource` | CPU and memory limits (string map) | `{"cpu":"1","memory":"2Gi"}`, provider-defined for pool-only allocation |
 | `Env` | Environment variables | `{}` |
 | `Metadata` | Custom metadata tags | `{}` |
 | `NetworkPolicy` | Optional outbound network policy (egress) | - |

@@ -34,7 +34,7 @@ func TestSamplerReadsPublishedSnapshotWhileNextRoundIsBlocked(t *testing.T) {
 	started := make(chan int32, 2)
 	releaseFirst := make(chan struct{})
 	var s sampler
-	done := s.start(ctx, func(ctx context.Context, _ time.Duration) Snapshot {
+	done := s.start(ctx, func(ctx context.Context, _ time.Duration) (Snapshot, cpuThrottlingReadings) {
 		round := calls.Add(1)
 		started <- round
 		if round == 1 {
@@ -45,7 +45,7 @@ func TestSamplerReadsPublishedSnapshotWhileNextRoundIsBlocked(t *testing.T) {
 		} else {
 			<-ctx.Done()
 		}
-		return Snapshot{CPUCount: 2}
+		return Snapshot{CPUCount: 2}, cpuThrottlingReadings{}
 	}, 20*time.Millisecond)
 	t.Cleanup(func() {
 		cancel()
@@ -102,17 +102,17 @@ func TestSamplerDiscardsRoundsAcrossBindingChangesAndRecovers(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan Snapshot)
 	ctx, cancel := context.WithCancel(t.Context())
-	done := s.start(ctx, func(ctx context.Context, _ time.Duration) Snapshot {
+	done := s.start(ctx, func(ctx context.Context, _ time.Duration) (Snapshot, cpuThrottlingReadings) {
 		select {
 		case started <- struct{}{}:
 		case <-ctx.Done():
-			return Snapshot{}
+			return Snapshot{}, cpuThrottlingReadings{}
 		}
 		select {
 		case sample := <-release:
-			return sample
+			return sample, cpuThrottlingReadings{base: cpuStatThrottling{nrThrottled: new(uint64(sample.CPUCount))}}
 		case <-ctx.Done():
-			return Snapshot{}
+			return Snapshot{}, cpuThrottlingReadings{}
 		}
 	}, 20*time.Millisecond)
 	t.Cleanup(func() {
@@ -126,6 +126,7 @@ func TestSamplerDiscardsRoundsAcrossBindingChangesAndRecovers(t *testing.T) {
 	old, ok := s.latest()
 	require.True(t, ok)
 	require.Same(t, first, old.Binding)
+	require.Equal(t, new(int64(0)), old.CPUThrottling.CPUNrThrottled)
 
 	renewed := &binding.RuntimeBinding{SandboxID: first.SandboxID, Generation: 2}
 	binding.ApplyPreservingRuntime(renewed)
@@ -134,6 +135,13 @@ func TestSamplerDiscardsRoundsAcrossBindingChangesAndRecovers(t *testing.T) {
 	require.Same(t, renewed, sameAllocation.Binding)
 	require.Equal(t, old.Timestamp, sameAllocation.Timestamp)
 	require.Equal(t, old.CPUCount, sameAllocation.CPUCount)
+	release <- Snapshot{CPUCount: 99} // Discard the round that crossed renewal.
+	awaitSampleEvent(t, started)
+	release <- Snapshot{CPUCount: 5}
+	awaitSampleEvent(t, started)
+	sameAllocation, ok = s.latest()
+	require.True(t, ok)
+	require.Equal(t, new(int64(4)), sameAllocation.CPUThrottling.CPUNrThrottled)
 
 	binding.ApplyPreservingRuntime(next)
 	_, ok = s.latest()
@@ -159,6 +167,7 @@ func TestSamplerDiscardsRoundsAcrossBindingChangesAndRecovers(t *testing.T) {
 	require.Same(t, next, failed.Binding)
 	require.ErrorIs(t, failed.CPUErr, cpuErr)
 	require.ErrorIs(t, failed.MemoryErr, memoryErr)
+	require.Equal(t, new(int64(0)), failed.CPUThrottling.CPUNrThrottled)
 
 	release <- Snapshot{CPUCount: 4, CPUPercent: 50, Memory: MemoryUsage{UsedBytes: 25, TotalBytes: 100}}
 	awaitSampleEvent(t, started)
@@ -180,19 +189,19 @@ func TestSamplerPrimesNewAllocationDuringPreviousCPUWindow(t *testing.T) {
 		var s sampler
 		windows := make(chan time.Duration, 1)
 		ctx, cancel := context.WithCancel(t.Context())
-		done := s.start(ctx, func(ctx context.Context, window time.Duration) Snapshot {
+		done := s.start(ctx, func(ctx context.Context, window time.Duration) (Snapshot, cpuThrottlingReadings) {
 			select {
 			case windows <- window:
 			case <-ctx.Done():
-				return Snapshot{}
+				return Snapshot{}, cpuThrottlingReadings{}
 			}
 			timer := time.NewTimer(window)
 			defer timer.Stop()
 			select {
 			case <-ctx.Done():
-				return Snapshot{CPUCount: 99}
+				return Snapshot{CPUCount: 99}, cpuThrottlingReadings{}
 			case <-timer.C:
-				return Snapshot{CPUCount: 2}
+				return Snapshot{CPUCount: 2}, cpuThrottlingReadings{}
 			}
 		}, sampleInterval)
 		defer func() {
@@ -216,6 +225,35 @@ func TestSamplerPrimesNewAllocationDuringPreviousCPUWindow(t *testing.T) {
 		require.Same(t, next, snapshot.Binding)
 		require.Equal(t, 2.0, snapshot.CPUCount)
 	})
+}
+
+func TestThrottlingBaselinesTrackCountersIndependently(t *testing.T) {
+	var baselines throttlingBaseline
+	raw := cpuThrottlingReadings{
+		base:     cpuStatThrottling{nrThrottled: new(uint64(100))},
+		workload: cpuStatThrottling{nrThrottled: new(uint64(70)), throttledTime: new(uint64(8000))},
+	}
+	require.Equal(t, CPUThrottling{
+		CPUNrThrottled:         new(int64(0)),
+		WorkloadCPUNrThrottled: new(int64(0)), WorkloadCPUThrottledUsec: new(int64(0)),
+	}, baselines.update(raw))
+
+	raw.base = cpuStatThrottling{throttledTime: new(uint64(92000))}
+	raw.workload = cpuStatThrottling{nrThrottled: new(uint64(72)), throttledTime: new(uint64(8500))}
+	require.Equal(t, CPUThrottling{
+		CPUThrottledUsec:       new(int64(0)),
+		WorkloadCPUNrThrottled: new(int64(2)), WorkloadCPUThrottledUsec: new(int64(500)),
+	}, baselines.update(raw))
+
+	raw.base = cpuStatThrottling{nrThrottled: new(uint64(108)), throttledTime: new(uint64(93000))}
+	raw.workload.nrThrottled = new(uint64(71)) // A rollback can still be above the baseline.
+	require.Equal(t, CPUThrottling{
+		CPUNrThrottled: new(int64(8)), CPUThrottledUsec: new(int64(1000)),
+		WorkloadCPUThrottledUsec: new(int64(500)),
+	}, baselines.update(raw))
+
+	raw.workload.nrThrottled = new(uint64(73))
+	require.Equal(t, new(int64(2)), baselines.update(raw).WorkloadCPUNrThrottled)
 }
 
 func awaitSampleEvent[T any](t *testing.T, events <-chan T) T {

@@ -186,6 +186,8 @@ export interface paths {
          * @description Executes a shell command in an existing bash session and streams the output in real-time via SSE
          *     (Server-Sent Events). The session must have been created by create_session. Supports
          *     optional working directory override and timeout (milliseconds).
+         *     If the session's working directory no longer exists, the run fails without
+         *     running the command; pass `cwd` to continue in another directory.
          *     The run streams a single merged `stdout` event stream (session stderr is merged into it).
          *     Stdout event text preserves the original line endings (`\n`, `\r`, or `\r\n`). Concatenate
          *     text from the stdout events to recover the run's output; blank lines appear as events
@@ -1572,7 +1574,11 @@ export interface components {
              */
             replacedCount: number;
         };
-        /** @description System resource usage metrics */
+        /**
+         * @description System resource usage metrics. Optional CPU throttling counters are relative to
+         *     the first valid reading for the current sandbox allocation. Unavailable counters
+         *     are omitted. Workload counters require a configured and active workload CPU quota.
+         */
         Metrics: {
             /**
              * Format: float
@@ -1586,6 +1592,26 @@ export interface components {
              * @example 45.5
              */
             cpu_used_pct: number;
+            /**
+             * Format: int64
+             * @description Number of periods throttled by the sandbox base CPU quota.
+             */
+            cpu_nr_throttled?: number;
+            /**
+             * Format: int64
+             * @description Time throttled by the sandbox base CPU quota, in microseconds.
+             */
+            cpu_throttled_usec?: number;
+            /**
+             * Format: int64
+             * @description Number of periods throttled by the workload CPU quota (cgroup v2 only).
+             */
+            workload_cpu_nr_throttled?: number;
+            /**
+             * Format: int64
+             * @description Time throttled by the workload CPU quota, in microseconds (cgroup v2 only).
+             */
+            workload_cpu_throttled_usec?: number;
             /**
              * Format: float
              * @description Total memory in MiB
@@ -2107,6 +2133,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
             500: components["responses"]["InternalServerError"];
         };
     };
@@ -2194,6 +2221,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
             500: components["responses"]["InternalServerError"];
         };
     };
@@ -2227,7 +2255,19 @@ export interface operations {
     runCommand: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /**
+                 * @description Optional end-to-end request id. When present, execd exports it as the
+                 *     `SANDBOX_REQUEST_ID` environment variable for the command and its descendant
+                 *     processes; on POSIX shells (shell-mode commands) it is also included in the
+                 *     launched shell's argv so process-level audit can correlate executions to the
+                 *     calling request, while on Windows it propagates via the environment only.
+                 *     Ids longer than 128 characters or containing characters outside
+                 *     `[A-Za-z0-9._-]` are dropped (no propagation, no error); absent headers leave
+                 *     the command byte-for-byte unchanged.
+                 */
+                "X-Request-Id"?: string;
+            };
             path?: never;
             cookie?: never;
         };
@@ -2403,6 +2443,7 @@ export interface operations {
                 };
                 content?: never;
             };
+            400: components["responses"]["BadRequest"];
             500: components["responses"]["InternalServerError"];
         };
     };
@@ -3802,6 +3843,15 @@ export interface operations {
                 };
             };
             404: components["responses"]["NotFound"];
+            /** @description Requested range not satisfiable */
+            416: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             503: components["responses"]["ServiceUnavailable"];
         };
     };
@@ -3835,6 +3885,7 @@ export interface operations {
                 };
                 content?: never;
             };
+            400: components["responses"]["BadRequest"];
             503: components["responses"]["ServiceUnavailable"];
         };
     };
@@ -3945,6 +3996,7 @@ export interface operations {
                     };
                 };
             };
+            400: components["responses"]["BadRequest"];
             503: components["responses"]["ServiceUnavailable"];
         };
     };
@@ -3974,6 +4026,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
             503: components["responses"]["ServiceUnavailable"];
         };
     };

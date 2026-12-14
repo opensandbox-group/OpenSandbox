@@ -15,10 +15,13 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -140,6 +143,9 @@ func TestCapabilities_ReportsModeSpecificProbeResults(t *testing.T) {
 	}
 	if response.SetprivAvailable || response.UsernsAvailable {
 		t.Errorf("uid modes should be unavailable: %+v", response)
+	}
+	if response.RuntimeInit == nil || response.RuntimeInit.Version != 1 || !response.RuntimeInit.CABundle {
+		t.Errorf("runtimeInit capability = %+v, want version=1 caBundle=true", response.RuntimeInit)
 	}
 
 	var raw map[string]any
@@ -557,6 +563,13 @@ func TestIsolatedDownloadFile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(workspace, "data.bin"), []byte("0123456789"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	modtime := time.Unix(1_700_000_000, 500_000_000)
+	if err := os.Chtimes(filepath.Join(workspace, "data.bin"), modtime, modtime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "empty.bin"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Mkdir(filepath.Join(workspace, "docs"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -570,15 +583,48 @@ func TestIsolatedDownloadFile(t *testing.T) {
 	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
 
 	tests := []struct {
-		rangeHeader string
-		wantStatus  int
-		wantLength  string
-		wantType    string
-		wantBody    string
-		wantRange   string
+		name              string
+		path              string
+		rangeHeader       string
+		ifMatch           string
+		ifRange           string
+		ifModifiedSince   string
+		ifNoneMatch       string
+		ifUnmodifiedSince string
+		wantStatus        int
+		wantLength        string
+		wantType          string
+		wantBody          string
+		wantRange         string
 	}{
+		{path: "empty.bin", rangeHeader: "bytes=0-", wantStatus: http.StatusOK, wantLength: "0", wantType: "application/octet-stream"},
+		{path: "empty.bin", rangeHeader: "bytes=1-", wantStatus: http.StatusOK, wantLength: "0", wantType: "application/octet-stream"},
+		{path: "empty.bin", rangeHeader: "bytes=99-", wantStatus: http.StatusOK, wantLength: "0", wantType: "application/octet-stream"},
+		{path: "empty.bin", rangeHeader: "bytes=2-5", wantStatus: http.StatusOK, wantLength: "0", wantType: "application/octet-stream"},
+		{path: "empty.bin", rangeHeader: "bytes=-5", wantStatus: http.StatusOK, wantLength: "0", wantType: "application/octet-stream"},
+		{path: "empty.bin", rangeHeader: "bytes=-0", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */0"},
+		{name: "201 ranges ignored", rangeHeader: "bytes=" + strings.Repeat("99-,", 200) + "99-", wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
 		{rangeHeader: "bytes=2-5", wantStatus: http.StatusPartialContent, wantLength: "4", wantType: "application/octet-stream", wantBody: "2345", wantRange: "bytes 2-5/10"},
 		{rangeHeader: "bytes=0-1,5-6", wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
+		{rangeHeader: "bytes=99-", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */10"},
+		{name: "past end If-Match etag", rangeHeader: "bytes=99-", ifMatch: `"etag"`, wantStatus: http.StatusPreconditionFailed},
+		{name: "past end If-Match before If-None-Match", rangeHeader: "bytes=99-", ifMatch: `"e"`, ifNoneMatch: "*", wantStatus: http.StatusPreconditionFailed},
+		{name: "past end If-Match wildcard before old If-Unmodified-Since", rangeHeader: "bytes=99-", ifMatch: "*", ifUnmodifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */10"},
+		{name: "past end If-None-Match wildcard", rangeHeader: "bytes=99-", ifNoneMatch: " * ", wantStatus: http.StatusNotModified},
+		{name: "past end old If-Unmodified-Since", rangeHeader: "bytes=99-", ifUnmodifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusPreconditionFailed},
+		{name: "past end If-Unmodified-Since before If-None-Match", rangeHeader: "bytes=99-", ifUnmodifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), ifNoneMatch: "*", wantStatus: http.StatusPreconditionFailed},
+		{name: "past end If-None-Match before stale If-Modified-Since", rangeHeader: "bytes=99-", ifNoneMatch: "*", ifModifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusNotModified},
+		{name: "past end If-None-Match suppresses If-Modified-Since", rangeHeader: "bytes=99-", ifNoneMatch: `"etag"`, ifModifiedSince: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */10"},
+		{name: "past end stale If-Range", rangeHeader: "bytes=99-", ifRange: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
+		{name: "past end If-Modified-Since", rangeHeader: "bytes=99-", ifModifiedSince: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusNotModified},
+		{name: "past end matching If-Range", rangeHeader: "bytes=99-", ifRange: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */10"},
+		{name: "past end future If-Range", rangeHeader: "bytes=99-", ifRange: modtime.Add(time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
+		{name: "past end If-Modified-Since before If-Range", rangeHeader: "bytes=99-", ifModifiedSince: modtime.UTC().Format(http.TimeFormat), ifRange: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusNotModified},
+		{name: "past end strong If-Range", rangeHeader: "bytes=99-", ifRange: `"etag"`, wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
+		{name: "past end weak If-Range", rangeHeader: "bytes=99-", ifRange: `W/"etag"`, wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
+		{name: "past end invalid If-Range", rangeHeader: "bytes=99-", ifRange: "invalid", wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
+		{rangeHeader: "bytes=-0", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */10"},
+		{rangeHeader: "bytes=99-,0-1", wantStatus: http.StatusPartialContent, wantLength: "2", wantType: "application/octet-stream", wantBody: "01", wantRange: "bytes 0-1/10"},
 		// A malformed Range gets a JSON 416 without the file's Content-Length.
 		{rangeHeader: "bytes=abc", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantLength: "", wantType: "application/json; charset=utf-8"},
 		{rangeHeader: "2-5", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantLength: "", wantType: "application/json; charset=utf-8"},
@@ -586,10 +632,33 @@ func TestIsolatedDownloadFile(t *testing.T) {
 		{rangeHeader: "bytes=a-b", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantLength: "", wantType: "application/json; charset=utf-8"},
 	}
 	for _, tt := range tests {
-		t.Run(tt.rangeHeader, func(t *testing.T) {
-			ctx, rec := newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/files/download?path=data.bin", nil)
+		name := tt.name
+		if name == "" {
+			name = tt.rangeHeader
+		}
+		t.Run(name, func(t *testing.T) {
+			path := tt.path
+			if path == "" {
+				path = "data.bin"
+			}
+			ctx, rec := newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/files/download?path="+path, nil)
 			ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
 			ctx.Request.Header.Set("Range", tt.rangeHeader)
+			if tt.ifMatch != "" {
+				ctx.Request.Header.Set("If-Match", tt.ifMatch)
+			}
+			if tt.ifRange != "" {
+				ctx.Request.Header.Set("If-Range", tt.ifRange)
+			}
+			if tt.ifModifiedSince != "" {
+				ctx.Request.Header.Set("If-Modified-Since", tt.ifModifiedSince)
+			}
+			if tt.ifNoneMatch != "" {
+				ctx.Request.Header.Set("If-None-Match", tt.ifNoneMatch)
+			}
+			if tt.ifUnmodifiedSince != "" {
+				ctx.Request.Header.Set("If-Unmodified-Since", tt.ifUnmodifiedSince)
+			}
 			NewIsolatedSessionController(ctx).DownloadFile()
 
 			if rec.Code != tt.wantStatus {
@@ -601,12 +670,28 @@ func TestIsolatedDownloadFile(t *testing.T) {
 			if got := rec.Header().Get("Content-Type"); got != tt.wantType {
 				t.Errorf("Range %q: Content-Type = %q, want %q", tt.rangeHeader, got, tt.wantType)
 			}
+			if got := rec.Header().Get("Content-Range"); got != tt.wantRange {
+				t.Errorf("Content-Range = %q, want %q", got, tt.wantRange)
+			}
+			if got := ctx.Request.Header.Get("Range"); got != tt.rangeHeader {
+				t.Errorf("request Range = %q, want %q", got, tt.rangeHeader)
+			}
+			if tt.wantStatus == http.StatusNotModified {
+				require.Equal(t, modtime.UTC().Format(http.TimeFormat), rec.Header().Get("Last-Modified"))
+				if got := rec.Header().Get("Content-Disposition"); got != "" {
+					t.Errorf("Content-Disposition = %q, want empty", got)
+				}
+			}
 			if tt.wantStatus == http.StatusRequestedRangeNotSatisfiable {
 				var resp model.ErrorResponse
 				if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 					t.Fatal(err)
 				}
-				if resp.Code != model.ErrorCodeUnknown || resp.Message != "invalid Range header: "+tt.rangeHeader {
+				message := "invalid Range header: " + tt.rangeHeader
+				if tt.wantRange != "" {
+					message = "requested range not satisfiable: " + tt.rangeHeader
+				}
+				if resp.Code != model.ErrorCodeUnknown || resp.Message != message {
 					t.Errorf("Range %q: error = %+v", tt.rangeHeader, resp)
 				}
 				if got := rec.Header().Get("Content-Disposition"); got != "" {
@@ -615,9 +700,6 @@ func TestIsolatedDownloadFile(t *testing.T) {
 			} else {
 				if got := rec.Body.String(); got != tt.wantBody {
 					t.Errorf("body = %q, want %q", got, tt.wantBody)
-				}
-				if got := rec.Header().Get("Content-Range"); got != tt.wantRange {
-					t.Errorf("Content-Range = %q, want %q", got, tt.wantRange)
 				}
 			}
 		})
@@ -849,6 +931,48 @@ func TestIsolatedSearchRejectsBadGlob(t *testing.T) {
 	}
 }
 
+// A missing search root is a 404, as on GET /files/search, not an empty result.
+func TestIsolatedSearchMissingPathReturnsNotFound(t *testing.T) {
+	previousRunner := isolatedRunner
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:     t.TempDir(),
+			UpperMaxBytes: 8 << 30,
+		},
+	)
+	require.NoError(t, err)
+	isolatedRunner = runner
+	t.Cleanup(func() {
+		runner.StopGC()
+		isolatedRunner = previousRunner
+	})
+
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+		WorkspacePath: workspace,
+		WorkspaceMode: "rw",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+
+	query := url.Values{"path": {filepath.Join(workspace, "missing")}}
+	ctx, rec := newTestContext(
+		http.MethodGet,
+		"/v1/isolated/session/"+sessionID+"/files/search?"+query.Encode(),
+		nil,
+	)
+	ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+	NewIsolatedSessionController(ctx).SearchFiles()
+
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeFileNotFound, resp.Code)
+}
+
 // TestIsolatedRun_NonZeroExitIsAnExitError pins the terminal event for a run
 // whose code exits non-zero: an ExitError carrying just the exit status.
 func TestIsolatedRun_NonZeroExitIsAnExitError(t *testing.T) {
@@ -891,4 +1015,60 @@ func TestIsolatedRun_NonZeroExitIsAnExitError(t *testing.T) {
 	if !strings.Contains(body, `"error":{"ename":"ExitError","evalue":"13"`) {
 		t.Fatalf("expected an ExitError with evalue 13, body:\n%s", body)
 	}
+}
+
+// A directory at the upload path is the caller's mistake, not a server fault.
+func TestIsolatedUploadFileReturnsBadRequestForDirectory(t *testing.T) {
+	previousRunner := isolatedRunner
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:     t.TempDir(),
+			UpperMaxBytes: 8 << 30,
+		},
+	)
+	require.NoError(t, err)
+	isolatedRunner = runner
+	t.Cleanup(func() {
+		runner.StopGC()
+		isolatedRunner = previousRunner
+	})
+
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	target := filepath.Join(workspace, "target")
+	require.NoError(t, os.Mkdir(target, 0o755))
+	sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+		WorkspacePath: workspace,
+		WorkspaceMode: "rw",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+	metadata, err := writer.CreateFormFile("metadata", "metadata")
+	require.NoError(t, err)
+	_, err = metadata.Write([]byte(`{"path":"` + filepath.ToSlash(target) + `"}`))
+	require.NoError(t, err)
+	filePart, err := writer.CreateFormFile("file", "target")
+	require.NoError(t, err)
+	_, err = filePart.Write([]byte("payload"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	ctx, rec := newTestContext(http.MethodPost, "/v1/isolated/session/"+sessionID+"/files/upload", body.Bytes())
+	ctx.Request.Header.Set("Content-Type", writer.FormDataContentType())
+	ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+
+	NewIsolatedSessionController(ctx).UploadFile()
+
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeInvalidFileMetadata, resp.Code)
+	info, err := os.Stat(target)
+	require.NoError(t, err)
+	require.True(t, info.IsDir(), "directory replaced")
 }

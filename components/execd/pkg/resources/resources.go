@@ -42,12 +42,31 @@ type MemoryUsage struct {
 	TotalBytes int64
 }
 
+// CPUThrottling holds allocation-relative CPU throttling counters. A nil
+// field means the corresponding counter was unavailable for this sample.
+type CPUThrottling struct {
+	CPUNrThrottled           *int64
+	CPUThrottledUsec         *int64
+	WorkloadCPUNrThrottled   *int64
+	WorkloadCPUThrottledUsec *int64
+}
+
+type cpuStatThrottling struct {
+	nrThrottled   *uint64
+	throttledTime *uint64
+}
+
+type cpuThrottlingReadings struct {
+	base, workload cpuStatThrottling
+	baseV1         bool
+}
+
 // backend is the active data source, selected when the sampler starts: Linux
 // prefers the sandbox cgroup when it carries a real resource limit,
 // everything else reads /proc through gopsutil.
 type backend interface {
-	// cpuPercent reports utilization percent relative to cpuCount().
-	cpuPercent(ctx context.Context, interval time.Duration) (float64, error)
+	// sampleCPU reports utilization relative to cpuCount() and raw throttling counters.
+	sampleCPU(ctx context.Context, interval time.Duration) (float64, cpuThrottlingReadings, error)
 	cpuCount() float64
 	memoryStats() (MemoryUsage, error)
 }
@@ -55,6 +74,11 @@ type backend interface {
 // hostBackend reads /proc through gopsutil. In a microVM guest /proc already
 // describes the whole machine, which is exactly the sandbox scope.
 type hostBackend struct{}
+
+func (b hostBackend) sampleCPU(ctx context.Context, interval time.Duration) (float64, cpuThrottlingReadings, error) {
+	percent, err := b.cpuPercent(ctx, interval)
+	return percent, cpuThrottlingReadings{}, err
+}
 
 func (hostBackend) cpuPercent(ctx context.Context, interval time.Duration) (float64, error) {
 	if err := ctx.Err(); err != nil {
