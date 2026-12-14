@@ -509,7 +509,7 @@ def test_three_party_go_egress_python_resolver_https_server_e2e(tmp_path: Path) 
         resolver_thread = threading.Thread(target=resolver_httpd.serve_forever, daemon=True)
         resolver_thread.start()
 
-        def run_go_egress(key_dir: Path, kid: str, expect: str) -> None:
+        def run_go_egress(key_dir: Path, expect: str) -> None:
             env = dict(os.environ)
             env.update(
                 {
@@ -517,7 +517,6 @@ def test_three_party_go_egress_python_resolver_https_server_e2e(tmp_path: Path) 
                     "OPENSANDBOX_LIVE_EXPECT": expect,
                     "OPENSANDBOX_EGRESS_SANDBOX_ID": sandbox_id,
                     "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR": str(key_dir),
-                    "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID": kid,
                 }
             )
             proc = subprocess.run(
@@ -546,21 +545,21 @@ def test_three_party_go_egress_python_resolver_https_server_e2e(tmp_path: Path) 
             key_dir_v1 = _extract_archive_to_dir(
                 initial["archive_b64"], initial["mount_path"], tmp_path / "rootfs-v1"
             )
-            run_go_egress(key_dir_v1, initial["kid"], expect="ok")
+            run_go_egress(key_dir_v1, expect="ok")
             assert seen_events[-1] == (200, initial["kid"])
             assert auth.jwks_fetch_count == 1
 
             # Step B: Rotate key on HTTPS server, let short cache TTL expire, old Go key -> 401.
             rotated = jwks_server.rotate_sidecar("docker", sandbox_id)
             time.sleep(0.25)
-            run_go_egress(key_dir_v1, initial["kid"], expect="caller_auth_rejected")
+            run_go_egress(key_dir_v1, expect="caller_auth_rejected")
             assert seen_events[-1] == (401, "unknown_kid")
 
             # Step C: Deliver rotated 0400 tar to Go egress -> 200 OK with new kid.
             key_dir_v2 = _extract_archive_to_dir(
                 rotated["archive_b64"], rotated["mount_path"], tmp_path / "rootfs-v2"
             )
-            run_go_egress(key_dir_v2, rotated["kid"], expect="ok")
+            run_go_egress(key_dir_v2, expect="ok")
             assert seen_events[-1] == (200, rotated["kid"])
         finally:
             resolver_httpd.shutdown()

@@ -1384,9 +1384,13 @@ async def test_create_sandbox_network_policy_enables_mitm_only_for_credential_pr
         "/run/opensandbox/egress-signing" in b for b in main_kwargs["host_config"]["binds"]
     )
     assert not any("BEGIN PRIVATE KEY" in entry for entry in sidecar_env)
+    assert not any(
+        entry.startswith("OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID=") for entry in sidecar_env
+    )
     sidecar_mock.put_archive.assert_called_once()
     assert sidecar_mock.put_archive.call_args.kwargs["path"] == "/"
     assert b"signing.key" in sidecar_mock.put_archive.call_args.kwargs["data"]
+    assert b"/kid" in sidecar_mock.put_archive.call_args.kwargs["data"]
     main_mock.put_archive.assert_not_called()
 
     forwarded_env = main_kwargs["environment"]
