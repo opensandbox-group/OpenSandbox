@@ -22,7 +22,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -385,4 +388,589 @@ type fastPathResolverFunc func(context.Context, *fastpathv2.ResolveEndpointReque
 
 func (f fastPathResolverFunc) ResolveEndpoint(ctx context.Context, request *fastpathv2.ResolveEndpointRequest, options ...grpc.CallOption) (*fastpathv2.ResolveEndpointResponse, error) {
 	return f(ctx, request, options...)
+}
+
+func inflightWaiters(provider *FastSandboxProvider, target EndpointTarget) int {
+	provider.mu.RLock()
+	defer provider.mu.RUnlock()
+	if f := provider.inflight[target]; f != nil {
+		return f.waiters
+	}
+	return 0
+}
+
+func TestFastSandboxProviderCoalescesConcurrentColdMissAndRefresh(t *testing.T) {
+	const callers = 100
+	var nowMu sync.RWMutex
+	now := time.Unix(2_000_000_000, 0)
+	currentNow := func() time.Time {
+		nowMu.RLock()
+		defer nowMu.RUnlock()
+		return now
+	}
+
+	var rpcCalls atomic.Int32
+	enteredCh := make(chan chan struct{}, 4)
+	resolver := fastPathResolverFunc(func(ctx context.Context, req *fastpathv2.ResolveEndpointRequest, _ ...grpc.CallOption) (*fastpathv2.ResolveEndpointResponse, error) {
+		callNum := rpcCalls.Add(1)
+		release := make(chan struct{})
+		enteredCh <- release
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
+		return &fastpathv2.ResolveEndpointResponse{
+			ProxyEndpoint:        fmt.Sprintf("http://fastlet-proxy:5780/v1/sandboxes/%s/gen-%d", req.GetSandbox().GetNamespacedName().GetName(), callNum),
+			RequiredHeaders:      map[string]string{FastSandboxCredential: fmt.Sprintf("cred-gen-%d", callNum)},
+			ExpiresAtUnixSeconds: currentNow().Add(time.Minute).Unix(),
+		}, nil
+	})
+
+	provider := NewFastSandboxProviderWithResolver(resolver, 5*time.Second, fastpathv2.EndpointAccessMode_DIRECT_FASTLET_PROXY)
+	provider.now = currentNow
+	target := EndpointTarget{RouteKind: RouteKindFastSandbox, Namespace: "tenant-a", SandboxID: "sb-coalesce", Port: ExecdPort}
+
+	runWave := func(expectedCred string) {
+		results := make([]*EndpointInfo, callers)
+		errs := make([]error, callers)
+		var wg sync.WaitGroup
+		wg.Add(callers)
+		for i := range callers {
+			go func(idx int) {
+				defer wg.Done()
+				results[idx], errs[idx] = provider.ResolveEndpoint(context.Background(), target)
+			}(i)
+		}
+		release := <-enteredCh
+		require.Eventually(t, func() bool {
+			return inflightWaiters(provider, target) == callers
+		}, 2*time.Second, 100*time.Microsecond)
+		close(release)
+		wg.Wait()
+
+		for i := range callers {
+			require.NoError(t, errs[i])
+			require.NotNil(t, results[i])
+			require.Equal(t, expectedCred, results[i].UpstreamHeaders.Get(FastSandboxCredential))
+			if i > 0 {
+				require.NotSame(t, results[0], results[i])
+			}
+		}
+	}
+
+	// Phase 1: 100 concurrent callers on a cold route cache miss -> 1 RPC.
+	runWave("cred-gen-1")
+	require.Equal(t, int32(1), rpcCalls.Load())
+
+	// Phase 2: advance into the final 5-second pre-expiry refresh window -> 1 refresh RPC.
+	nowMu.Lock()
+	now = now.Add(56 * time.Second)
+	nowMu.Unlock()
+	runWave("cred-gen-2")
+	require.Equal(t, int32(2), rpcCalls.Load())
+}
+
+func TestFastSandboxProviderIsolatesSingleWaiterCancellation(t *testing.T) {
+	const totalCallers = 100
+	now := time.Unix(2_000_000_000, 0)
+	var rpcCalls atomic.Int32
+	rpcEntered := make(chan struct{})
+	releaseRPC := make(chan struct{})
+	var rpcCtxCanceled atomic.Bool
+
+	resolver := fastPathResolverFunc(func(ctx context.Context, _ *fastpathv2.ResolveEndpointRequest, _ ...grpc.CallOption) (*fastpathv2.ResolveEndpointResponse, error) {
+		rpcCalls.Add(1)
+		close(rpcEntered)
+		<-releaseRPC
+		if ctx.Err() != nil {
+			rpcCtxCanceled.Store(true)
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
+		return &fastpathv2.ResolveEndpointResponse{
+			ProxyEndpoint:        "http://fastlet-proxy:5780/v1/sandboxes/sb-cancel-one",
+			RequiredHeaders:      map[string]string{FastSandboxCredential: "cred-shared"},
+			ExpiresAtUnixSeconds: now.Add(time.Minute).Unix(),
+		}, nil
+	})
+
+	provider := NewFastSandboxProviderWithResolver(resolver, 5*time.Second, fastpathv2.EndpointAccessMode_DIRECT_FASTLET_PROXY)
+	provider.now = func() time.Time { return now }
+	target := EndpointTarget{RouteKind: RouteKindFastSandbox, Namespace: "tenant-a", SandboxID: "sb-cancel-one", Port: 8080}
+
+	firstCtx, cancelFirst := context.WithCancel(context.Background())
+	firstErrCh := make(chan error, 1)
+	go func() {
+		_, err := provider.ResolveEndpoint(firstCtx, target)
+		firstErrCh <- err
+	}()
+	<-rpcEntered
+
+	coResults := make([]*EndpointInfo, totalCallers-1)
+	coErrs := make([]error, totalCallers-1)
+	var wg sync.WaitGroup
+	wg.Add(totalCallers - 1)
+	for i := range totalCallers - 1 {
+		go func(idx int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			coResults[idx], coErrs[idx] = provider.ResolveEndpoint(ctx, target)
+		}(i)
+	}
+	require.Eventually(t, func() bool {
+		return inflightWaiters(provider, target) == totalCallers
+	}, 2*time.Second, 100*time.Microsecond)
+
+	// Cancel the starter while 99 co-waiters are still parked on the flight.
+	cancelFirst()
+	require.ErrorIs(t, <-firstErrCh, context.Canceled)
+	require.Equal(t, totalCallers-1, inflightWaiters(provider, target))
+
+	close(releaseRPC)
+	wg.Wait()
+
+	require.False(t, rpcCtxCanceled.Load())
+	require.Equal(t, int32(1), rpcCalls.Load())
+	for i := range totalCallers - 1 {
+		require.NoError(t, coErrs[i])
+		require.Equal(t, "cred-shared", coResults[i].UpstreamHeaders.Get(FastSandboxCredential))
+	}
+}
+
+func TestFastSandboxProviderCancelsSharedRPCWhenAllWaitersCancel(t *testing.T) {
+	const callers = 20
+	now := time.Unix(2_000_000_000, 0)
+	var rpcCalls atomic.Int32
+	rpcEntered := make(chan struct{})
+	rpcCanceled := make(chan struct{})
+
+	resolver := fastPathResolverFunc(func(ctx context.Context, _ *fastpathv2.ResolveEndpointRequest, _ ...grpc.CallOption) (*fastpathv2.ResolveEndpointResponse, error) {
+		if rpcCalls.Add(1) == 1 {
+			close(rpcEntered)
+			<-ctx.Done()
+			close(rpcCanceled)
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
+		return &fastpathv2.ResolveEndpointResponse{
+			ProxyEndpoint:        "http://fastlet-proxy:5780/v1/sandboxes/sb-cancel-all",
+			RequiredHeaders:      map[string]string{FastSandboxCredential: "cred-fresh"},
+			ExpiresAtUnixSeconds: now.Add(time.Minute).Unix(),
+		}, nil
+	})
+
+	provider := NewFastSandboxProviderWithResolver(resolver, 5*time.Second, fastpathv2.EndpointAccessMode_DIRECT_FASTLET_PROXY)
+	provider.now = func() time.Time { return now }
+	target := EndpointTarget{RouteKind: RouteKindFastSandbox, Namespace: "tenant-a", SandboxID: "sb-cancel-all", Port: 8080}
+
+	cancels := make([]context.CancelFunc, callers)
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	for i := range callers {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancels[i] = cancel
+		go func(idx int, reqCtx context.Context) {
+			defer wg.Done()
+			_, errs[idx] = provider.ResolveEndpoint(reqCtx, target)
+		}(i, ctx)
+	}
+
+	<-rpcEntered
+	require.Eventually(t, func() bool {
+		return inflightWaiters(provider, target) == callers
+	}, 2*time.Second, 100*time.Microsecond)
+
+	// Cancelling 19 of 20 waiters must keep the upstream RPC alive.
+	for i := range callers - 1 {
+		cancels[i]()
+	}
+	require.Eventually(t, func() bool {
+		return inflightWaiters(provider, target) == 1
+	}, 2*time.Second, 100*time.Microsecond)
+	select {
+	case <-rpcCanceled:
+		t.Fatal("shared RPC canceled while one waiter remained")
+	default:
+	}
+
+	// Cancelling the final waiter cancels the shared RPC context promptly.
+	cancels[callers-1]()
+	select {
+	case <-rpcCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("shared RPC context was not canceled after all waiters detached")
+	}
+	wg.Wait()
+	for i := range callers {
+		require.ErrorIs(t, errs[i], context.Canceled)
+	}
+	require.Zero(t, inflightWaiters(provider, target))
+
+	// A subsequent request starts a clean new flight and populates the cache.
+	info, err := provider.ResolveEndpoint(context.Background(), target)
+	require.NoError(t, err)
+	require.Equal(t, "cred-fresh", info.UpstreamHeaders.Get(FastSandboxCredential))
+	require.Equal(t, int32(2), rpcCalls.Load())
+}
+
+func TestFastSandboxProviderSharesTransientErrorWithoutNegativeCaching(t *testing.T) {
+	const callers = 50
+	now := time.Unix(2_000_000_000, 0)
+	var rpcCalls atomic.Int32
+	rpcEntered := make(chan struct{})
+	releaseRPC := make(chan struct{})
+
+	resolver := fastPathResolverFunc(func(_ context.Context, _ *fastpathv2.ResolveEndpointRequest, _ ...grpc.CallOption) (*fastpathv2.ResolveEndpointResponse, error) {
+		if rpcCalls.Add(1) == 1 {
+			close(rpcEntered)
+			<-releaseRPC
+			return nil, status.Error(codes.FailedPrecondition, "sandbox paused")
+		}
+		return &fastpathv2.ResolveEndpointResponse{
+			ProxyEndpoint:        "http://fastlet-proxy:5780/v1/sandboxes/sb-recover",
+			RequiredHeaders:      map[string]string{FastSandboxCredential: "cred-recovered"},
+			ExpiresAtUnixSeconds: now.Add(time.Minute).Unix(),
+		}, nil
+	})
+
+	provider := NewFastSandboxProviderWithResolver(resolver, 5*time.Second, fastpathv2.EndpointAccessMode_DIRECT_FASTLET_PROXY)
+	provider.now = func() time.Time { return now }
+	target := EndpointTarget{RouteKind: RouteKindFastSandbox, Namespace: "tenant-a", SandboxID: "sb-recover", Port: ExecdPort}
+
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	for i := range callers {
+		go func(idx int) {
+			defer wg.Done()
+			_, errs[idx] = provider.ResolveEndpoint(context.Background(), target)
+		}(i)
+	}
+
+	<-rpcEntered
+	require.Eventually(t, func() bool {
+		return inflightWaiters(provider, target) == callers
+	}, 2*time.Second, 100*time.Microsecond)
+	close(releaseRPC)
+	wg.Wait()
+
+	require.Equal(t, int32(1), rpcCalls.Load())
+	for i := range callers {
+		require.ErrorIs(t, errs[i], ErrSandboxNotReady)
+	}
+	provider.mu.RLock()
+	require.Empty(t, provider.cache)
+	require.Empty(t, provider.inflight)
+	provider.mu.RUnlock()
+
+	// Next request (e.g. post-wake re-resolve) retries immediately and succeeds.
+	info, err := provider.ResolveEndpoint(context.Background(), target)
+	require.NoError(t, err)
+	require.Equal(t, "cred-recovered", info.UpstreamHeaders.Get(FastSandboxCredential))
+	require.Equal(t, int32(2), rpcCalls.Load())
+}
+
+func TestFastSandboxProviderIsolatesDistinctEndpointTargets(t *testing.T) {
+	now := time.Unix(2_000_000_000, 0)
+	blockedTarget := EndpointTarget{RouteKind: RouteKindFastSandbox, Namespace: "tenant-a", SandboxID: "sb-1", Port: 8080}
+	blockedEntered := make(chan struct{})
+	releaseBlocked := make(chan struct{})
+
+	resolver := fastPathResolverFunc(func(_ context.Context, req *fastpathv2.ResolveEndpointRequest, _ ...grpc.CallOption) (*fastpathv2.ResolveEndpointResponse, error) {
+		ns := req.GetSandbox().GetNamespacedName().GetNamespace()
+		sb := req.GetSandbox().GetNamespacedName().GetName()
+		port := req.GetTarget().GetPort()
+		if ns == blockedTarget.Namespace && sb == blockedTarget.SandboxID && int(port) == blockedTarget.Port {
+			close(blockedEntered)
+			<-releaseBlocked
+		}
+		key := fmt.Sprintf("%s-%s-%d", ns, sb, port)
+		return &fastpathv2.ResolveEndpointResponse{
+			ProxyEndpoint:        "http://fastlet-proxy:5780/v1/" + key,
+			RequiredHeaders:      map[string]string{FastSandboxCredential: "cred-" + key},
+			ExpiresAtUnixSeconds: now.Add(time.Minute).Unix(),
+		}, nil
+	})
+
+	provider := NewFastSandboxProviderWithResolver(resolver, 5*time.Second, fastpathv2.EndpointAccessMode_DIRECT_FASTLET_PROXY)
+	provider.now = func() time.Time { return now }
+
+	blockedErr := make(chan error, 1)
+	go func() {
+		_, err := provider.ResolveEndpoint(context.Background(), blockedTarget)
+		blockedErr <- err
+	}()
+	<-blockedEntered
+
+	// Distinct namespace, distinct sandbox ID, and distinct port must resolve independently.
+	distinct := []struct {
+		target EndpointTarget
+		cred   string
+	}{
+		{EndpointTarget{RouteKind: RouteKindFastSandbox, Namespace: "tenant-b", SandboxID: "sb-1", Port: 8080}, "cred-tenant-b-sb-1-8080"},
+		{EndpointTarget{RouteKind: RouteKindFastSandbox, Namespace: "tenant-a", SandboxID: "sb-2", Port: 8080}, "cred-tenant-a-sb-2-8080"},
+		{EndpointTarget{RouteKind: RouteKindFastSandbox, Namespace: "tenant-a", SandboxID: "sb-1", Port: ExecdPort}, "cred-tenant-a-sb-1-44772"},
+	}
+	for _, tc := range distinct {
+		info, err := provider.ResolveEndpoint(context.Background(), tc.target)
+		require.NoError(t, err)
+		require.Equal(t, tc.cred, info.UpstreamHeaders.Get(FastSandboxCredential))
+	}
+
+	close(releaseBlocked)
+	require.NoError(t, <-blockedErr)
+}
+
+func TestFastSandboxProviderInvalidateDuringFlightSkipsStaleCacheWrite(t *testing.T) {
+	now := time.Unix(2_000_000_000, 0)
+	var rpcCalls atomic.Int32
+	rpcEntered := make(chan struct{})
+	releaseRPC := make(chan struct{})
+
+	resolver := fastPathResolverFunc(func(_ context.Context, _ *fastpathv2.ResolveEndpointRequest, _ ...grpc.CallOption) (*fastpathv2.ResolveEndpointResponse, error) {
+		n := rpcCalls.Add(1)
+		if n == 1 {
+			close(rpcEntered)
+			<-releaseRPC
+		}
+		return &fastpathv2.ResolveEndpointResponse{
+			ProxyEndpoint:        fmt.Sprintf("http://fastlet-proxy:5780/v1/gen-%d", n),
+			RequiredHeaders:      map[string]string{FastSandboxCredential: fmt.Sprintf("cred-%d", n)},
+			ExpiresAtUnixSeconds: now.Add(time.Minute).Unix(),
+		}, nil
+	})
+
+	provider := NewFastSandboxProviderWithResolver(resolver, 5*time.Second, fastpathv2.EndpointAccessMode_DIRECT_FASTLET_PROXY)
+	provider.now = func() time.Time { return now }
+	target := EndpointTarget{RouteKind: RouteKindFastSandbox, Namespace: "tenant-a", SandboxID: "sb-inv", Port: 8080}
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := provider.ResolveEndpoint(context.Background(), target)
+		firstDone <- err
+	}()
+	<-rpcEntered
+
+	provider.Invalidate(target)
+	close(releaseRPC)
+	require.NoError(t, <-firstDone)
+
+	provider.mu.RLock()
+	_, cached := provider.cache[target]
+	provider.mu.RUnlock()
+	require.False(t, cached)
+
+	info, err := provider.ResolveEndpoint(context.Background(), target)
+	require.NoError(t, err)
+	require.Equal(t, "cred-2", info.UpstreamHeaders.Get(FastSandboxCredential))
+}
+
+func TestFastSandboxProviderInvalidateStartsFreshFlightWhileStaleFlightRetires(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		staleFinishesFirst bool
+	}{
+		{name: "stale_flight_finishes_before_fresh_flight", staleFinishesFirst: true},
+		{name: "fresh_flight_caches_before_stale_flight_retires", staleFinishesFirst: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(2_000_000_000, 0)
+			var rpcCalls atomic.Int32
+			rpc1Entered := make(chan struct{})
+			releaseRPC1 := make(chan struct{})
+			rpc2Entered := make(chan struct{})
+			releaseRPC2 := make(chan struct{})
+
+			resolver := fastPathResolverFunc(func(_ context.Context, _ *fastpathv2.ResolveEndpointRequest, _ ...grpc.CallOption) (*fastpathv2.ResolveEndpointResponse, error) {
+				switch rpcCalls.Add(1) {
+				case 1:
+					close(rpc1Entered)
+					<-releaseRPC1
+					return &fastpathv2.ResolveEndpointResponse{
+						ProxyEndpoint:        "http://10.0.0.1:5780/v1/sandboxes/sb-inv-fresh",
+						RequiredHeaders:      map[string]string{FastSandboxCredential: "cred-stale"},
+						ExpiresAtUnixSeconds: now.Add(time.Minute).Unix(),
+					}, nil
+				case 2:
+					close(rpc2Entered)
+					<-releaseRPC2
+					return &fastpathv2.ResolveEndpointResponse{
+						ProxyEndpoint:        "http://10.0.0.2:5780/v1/sandboxes/sb-inv-fresh",
+						RequiredHeaders:      map[string]string{FastSandboxCredential: "cred-fresh"},
+						ExpiresAtUnixSeconds: now.Add(time.Minute).Unix(),
+					}, nil
+				default:
+					t.Fatal("unexpected third ResolveEndpoint RPC")
+					return nil, nil
+				}
+			})
+
+			provider := NewFastSandboxProviderWithResolver(resolver, 5*time.Second, fastpathv2.EndpointAccessMode_DIRECT_FASTLET_PROXY)
+			provider.now = func() time.Time { return now }
+			target := EndpointTarget{RouteKind: RouteKindFastSandbox, Namespace: "tenant-a", SandboxID: "sb-inv-fresh", Port: 8080}
+
+			type result struct {
+				info *EndpointInfo
+				err  error
+			}
+			firstCh := make(chan result, 1)
+			go func() {
+				info, err := provider.ResolveEndpoint(context.Background(), target)
+				firstCh <- result{info: info, err: err}
+			}()
+			<-rpc1Entered
+
+			// Invalidate detaches flight #1 immediately while RPC #1 is still blocked.
+			provider.Invalidate(target)
+
+			secondCh := make(chan result, 1)
+			go func() {
+				info, err := provider.ResolveEndpoint(context.Background(), target)
+				secondCh <- result{info: info, err: err}
+			}()
+			// ResolveEndpoint #2 must start its own fresh RPC immediately without waiting on #1.
+			select {
+			case <-rpc2Entered:
+			case <-time.After(time.Second):
+				t.Fatal("post-invalidation ResolveEndpoint did not start a fresh flight")
+			}
+
+			if tc.staleFinishesFirst {
+				close(releaseRPC1)
+				res1 := <-firstCh
+				require.NoError(t, res1.err)
+				require.Equal(t, "http://10.0.0.1:5780/v1/sandboxes/sb-inv-fresh", res1.info.UpstreamURL)
+				// Retiring flight #1 must not evict replacement flight #2 from p.inflight.
+				require.Equal(t, 1, inflightWaiters(provider, target))
+
+				close(releaseRPC2)
+				res2 := <-secondCh
+				require.NoError(t, res2.err)
+				require.Equal(t, "http://10.0.0.2:5780/v1/sandboxes/sb-inv-fresh", res2.info.UpstreamURL)
+			} else {
+				close(releaseRPC2)
+				res2 := <-secondCh
+				require.NoError(t, res2.err)
+				require.Equal(t, "http://10.0.0.2:5780/v1/sandboxes/sb-inv-fresh", res2.info.UpstreamURL)
+
+				close(releaseRPC1)
+				res1 := <-firstCh
+				require.NoError(t, res1.err)
+				require.Equal(t, "http://10.0.0.1:5780/v1/sandboxes/sb-inv-fresh", res1.info.UpstreamURL)
+			}
+
+			require.Equal(t, int32(2), rpcCalls.Load())
+			provider.mu.RLock()
+			cached, ok := provider.cache[target]
+			_, stillInflight := provider.inflight[target]
+			provider.mu.RUnlock()
+			require.True(t, ok)
+			require.False(t, stillInflight)
+			require.Equal(t, "http://10.0.0.2:5780/v1/sandboxes/sb-inv-fresh", cached.UpstreamURL)
+			require.Equal(t, "cred-fresh", cached.UpstreamHeaders.Get(FastSandboxCredential))
+
+			// Subsequent call is served from cache with 10.0.0.2 (no extra RPC).
+			info3, err := provider.ResolveEndpoint(context.Background(), target)
+			require.NoError(t, err)
+			require.Equal(t, "http://10.0.0.2:5780/v1/sandboxes/sb-inv-fresh", info3.UpstreamURL)
+			require.Equal(t, int32(2), rpcCalls.Load())
+		})
+	}
+}
+
+type benchFastPathServer struct {
+	fastpathv2.UnimplementedFastPathServiceServer
+	latency  time.Duration
+	rpcCalls atomic.Int64
+}
+
+func (s *benchFastPathServer) ResolveEndpoint(ctx context.Context, req *fastpathv2.ResolveEndpointRequest) (*fastpathv2.ResolveEndpointResponse, error) {
+	s.rpcCalls.Add(1)
+	timer := time.NewTimer(s.latency)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
+	sbID := req.GetSandbox().GetNamespacedName().GetName()
+	return &fastpathv2.ResolveEndpointResponse{
+		ProxyEndpoint:        "http://fastlet-proxy:5780/v1/sandboxes/" + sbID,
+		RequiredHeaders:      map[string]string{FastSandboxCredential: "cred-" + sbID},
+		ExpiresAtUnixSeconds: time.Now().Add(time.Minute).Unix(),
+	}, nil
+}
+
+func BenchmarkFastSandboxProviderResolveConcurrentMiss(b *testing.B) {
+	for _, concurrency := range []int{10, 50, 200} {
+		b.Run(fmt.Sprintf("concurrency=%d", concurrency), func(b *testing.B) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(b, err)
+			srv := grpc.NewServer()
+			fp := &benchFastPathServer{latency: 15 * time.Millisecond}
+			fastpathv2.RegisterFastPathServiceServer(srv, fp)
+			go func() { _ = srv.Serve(listener) }()
+			b.Cleanup(srv.Stop)
+
+			provider, err := NewFastSandboxProvider(listener.Addr().String(), 5*time.Second, "direct-fastlet-proxy", FastPathAuthConfig{Disabled: true})
+			require.NoError(b, err)
+			ctx, cancel := context.WithCancel(context.Background())
+			b.Cleanup(cancel)
+			require.NoError(b, provider.Start(ctx))
+
+			// Pre-warm one RPC so channel setup is excluded from timed waves.
+			_, err = provider.ResolveEndpoint(ctx, EndpointTarget{
+				RouteKind: RouteKindFastSandbox,
+				Namespace: "tenant-bench",
+				SandboxID: "warmup",
+				Port:      ExecdPort,
+			})
+			require.NoError(b, err)
+			fp.rpcCalls.Store(0)
+
+			latencies := make([]time.Duration, b.N*concurrency)
+			b.ReportAllocs()
+			b.ResetTimer()
+
+			for wave := range b.N {
+				target := EndpointTarget{
+					RouteKind: RouteKindFastSandbox,
+					Namespace: "tenant-bench",
+					SandboxID: fmt.Sprintf("sb-%d", wave),
+					Port:      ExecdPort,
+				}
+				startWave := make(chan struct{})
+				var wg sync.WaitGroup
+				wg.Add(concurrency)
+				base := wave * concurrency
+				for worker := range concurrency {
+					go func(idx int) {
+						defer wg.Done()
+						<-startWave
+						t0 := time.Now()
+						info, resolveErr := provider.ResolveEndpoint(ctx, target)
+						latencies[idx] = time.Since(t0)
+						if resolveErr != nil || info == nil {
+							b.Errorf("ResolveEndpoint failed: %v", resolveErr)
+						}
+					}(base + worker)
+				}
+				close(startWave)
+				wg.Wait()
+			}
+
+			b.StopTimer()
+			totalReqs := float64(b.N * concurrency)
+			totalRPCs := fp.rpcCalls.Load()
+			slices.Sort(latencies)
+			p50 := latencies[len(latencies)*50/100]
+			p99 := latencies[len(latencies)*99/100]
+			b.ReportMetric(float64(totalRPCs), "total_rpcs")
+			b.ReportMetric(float64(totalRPCs)/float64(b.N), "rpcs/wave")
+			b.ReportMetric(totalReqs/b.Elapsed().Seconds(), "req/s")
+			b.ReportMetric(float64(p50.Microseconds())/1000.0, "p50_ms")
+			b.ReportMetric(float64(p99.Microseconds())/1000.0, "p99_ms")
+		})
+	}
 }

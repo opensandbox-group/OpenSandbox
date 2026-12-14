@@ -110,8 +110,10 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
         self.abort_update_with: grpc.StatusCode | None = None
         self.abort_create_with: grpc.StatusCode | None = None
         self.reject_create_with: grpc.StatusCode | None = None
+        self.reject_create_message: str = "scripted rejection before persistence"
         self.abort_pause_with: grpc.StatusCode | None = None
         self.abort_resume_with: grpc.StatusCode | None = None
+        self.abort_resume_message: str = "scripted resume failure"
         self.pause_requests: list[pb2.PauseSandboxRequest] = []
         self.resume_requests: list[pb2.ResumeSandboxRequest] = []
         self.create_pending = False
@@ -125,6 +127,8 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
         # default-deny tombstone at the successor revision.
         self.policy_records: dict[str, dict] = {}
         self.last_relay: pb2.InvokeHandlerActionRequest | None = None
+        self.relay_history: list[pb2.InvokeHandlerActionRequest] = []
+        self.support_policy_patch = True
 
     @property
     def pool_is_resource_aware(self) -> bool:
@@ -167,7 +171,7 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
     def CreateSandbox(self, request, context):
         self.last_create = request
         if self.reject_create_with is not None:
-            context.abort(self.reject_create_with, "scripted rejection before persistence")
+            context.abort(self.reject_create_with, self.reject_create_message)
         self.create_time_remaining = context.time_remaining()
         uid = f"uid-{request.request_id}"
         self.sandboxes[(request.namespace, request.request_id)] = (uid, 1)
@@ -230,6 +234,7 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
 
     def InvokeHandlerAction(self, request, context):
         self.last_relay = request
+        self.relay_history.append(request)
         name = request.sandbox.namespaced_name.name
         record = self.policy_records.get(name)
         if request.path.startswith("/policy/"):
@@ -240,6 +245,38 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
                     )
                 return pb2.InvokeHandlerActionResponse(
                     result=pb2.HandlerActionResult(status=200, body=json.dumps(record).encode())
+                )
+            if request.method == "PATCH":
+                if not self.support_policy_patch:
+                    return pb2.InvokeHandlerActionResponse(
+                        result=pb2.HandlerActionResult(status=405, body=b"method not allowed")
+                    )
+                if record is None:
+                    return pb2.InvokeHandlerActionResponse(
+                        result=pb2.HandlerActionResult(status=404, body=b"no recorded policy")
+                    )
+                from opensandbox_server.api.schema import NetworkRule
+                from opensandbox_server.services.fast_sandbox.network_policy import (
+                    delete_policy_rules,
+                    merge_policy_rules,
+                )
+
+                document = json.loads(request.payload)
+                expected = document.get("expectedRevision")
+                current = record["revision"]
+                if expected is not None and expected != current:
+                    return pb2.InvokeHandlerActionResponse(
+                        result=pb2.HandlerActionResult(status=412, body=b"revision mismatch")
+                    )
+                if "egress" in document:
+                    rules = [NetworkRule.model_validate(r) for r in document["egress"]]
+                    next_policy = merge_policy_rules(record["policy"], rules)
+                else:
+                    next_policy = delete_policy_rules(record["policy"], document.get("deleteTargets") or [])
+                updated = {"revision": current + 1, "policy": next_policy}
+                self.policy_records[name] = updated
+                return pb2.InvokeHandlerActionResponse(
+                    result=pb2.HandlerActionResult(status=200, body=json.dumps(updated).encode())
                 )
             if request.method == "PUT":
                 document = json.loads(request.payload)
@@ -387,7 +424,7 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
                 "no recorded checkpoint; resume is impossible",
             )
         if self.abort_resume_with is not None:
-            context.abort(self.abort_resume_with, "scripted resume failure")
+            context.abort(self.abort_resume_with, self.abort_resume_message)
         if (namespace, name) in self.crs:
             self.crs[(namespace, name)]["status"]["runtime"]["state"] = "Resuming"
         return pb2.ResumeSandboxResponse(
@@ -1240,14 +1277,16 @@ def test_http_policy_patch_and_delete_match_sidecar_semantics(persisted_fsb):
         ],
     })
 
-    # PATCH: incoming replaces same-target in place, first-wins, others kept,
-    # defaultAction preserved.
+    # PATCH: single-hop fast path replaces same-target in place, first-wins,
+    # others kept, defaultAction preserved (no prior GET round-trip).
+    fake.relay_history.clear()
     patched = client.patch(url, json=[
         {"action": "allow", "target": "a.com"},
         {"action": "deny", "target": "c.com"},
         {"action": "allow", "target": "c.com"},
     ])
     assert patched.status_code == 200
+    assert [r.method for r in fake.relay_history] == ["PATCH"]
     assert patched.json()["policy"] == {
         "defaultAction": "allow",
         "egress": [
@@ -1257,9 +1296,11 @@ def test_http_policy_patch_and_delete_match_sidecar_semantics(persisted_fsb):
         ],
     }
 
-    # DELETE: idempotent by target, defaultAction preserved.
+    # DELETE: idempotent by target in a single PATCH hop, defaultAction preserved.
+    fake.relay_history.clear()
     deleted = client.request("DELETE", url, json=["a.com", "missing.com"])
     assert deleted.status_code == 200
+    assert [r.method for r in fake.relay_history] == ["PATCH"]
     assert deleted.json()["policy"] == {
         "defaultAction": "allow",
         "egress": [
@@ -1269,11 +1310,9 @@ def test_http_policy_patch_and_delete_match_sidecar_semantics(persisted_fsb):
     }
     assert client.request("DELETE", url, json=["a.com"]).status_code == 200
 
-    # Conflict protection still applies to merged commits: the merged PUT
-    # carries the read revision as expectedRevision — a concurrent relay
-    # write landing between the merge-read and the commit turns the stale
-    # merge into a 409 (the egress 412 is remapped to the public conflict
-    # status).
+    # Fallback path: when an older egress handler answers 405 to PATCH, the
+    # relay transparently degrades to GET → merge → PUT(expectedRevision) and
+    # keeps conflict protection (412 remapped to 409).
     from opensandbox_server.services.fast_sandbox import policy_relay as policy_relay_module
 
     real_get_full = policy_relay_module._relay_get_full
@@ -1285,6 +1324,7 @@ def test_http_policy_patch_and_delete_match_sidecar_semantics(persisted_fsb):
 
     policy_before = deepcopy(fake.policy_records[sandbox_id]["policy"])
     revision_before = fake.policy_records[sandbox_id]["revision"]
+    fake.support_policy_patch = False
     policy_relay_module._relay_get_full = racy_get_full
     try:
         response = client.patch(url, json=[{"action": "deny", "ports": [25, 587]}])
@@ -1296,6 +1336,22 @@ def test_http_policy_patch_and_delete_match_sidecar_semantics(persisted_fsb):
     assert payload["expectedRevision"] == revision_before
     assert payload["policy"]["egress"][-1] == {"action": "deny", "target": "", "ports": [25, 587]}
     assert fake.policy_records[sandbox_id]["policy"] == policy_before
+
+    # Successful 405 fallback on both PATCH and DELETE rules against an older egress handler.
+    try:
+        fake.relay_history.clear()
+        fb_patch = client.patch(url, json=[{"action": "deny", "target": "d.com"}])
+        assert fb_patch.status_code == 200
+        assert [r.method for r in fake.relay_history] == ["PATCH", "GET", "PUT"]
+        assert fb_patch.json()["policy"]["egress"][-1] == {"action": "deny", "target": "d.com"}
+
+        fake.relay_history.clear()
+        fb_del = client.request("DELETE", url, json=["d.com"])
+        assert fb_del.status_code == 200
+        assert [r.method for r in fake.relay_history] == ["PATCH", "GET", "PUT"]
+        assert all(r["target"] != "d.com" for r in fb_del.json()["policy"]["egress"])
+    finally:
+        fake.support_policy_patch = True
 
 
 def test_policy_rejects_invalid_input_and_other_tenant(persisted_fsb):
@@ -1393,7 +1449,8 @@ def test_policy_supports_port_scoped_rules(persisted_fsb, default_action):
     expected["egress"].append({"action": "deny", "target": "", "ports": [3306]})
     assert patched.status_code == 200
     assert patched.json()["policy"] == expected
-    assert json.loads(fake.last_relay.payload) == {"policy": expected, "expectedRevision": 2}
+    assert fake.last_relay.method == "PATCH"
+    assert fake.policy_records[sandbox_id] == {"revision": 3, "policy": expected}
     assert client.get(url).json() == patched.json()
 
     # A missing target does not implicitly remove port-only rules.
@@ -1757,6 +1814,7 @@ def test_get_reports_pause_lifecycle_states(http_fsb):
 
     for cr_state, expected in (
         ("Pausing", "Pausing"),
+        ("Publishing", "Paused"),
         ("Paused", "Paused"),
         ("Resuming", "Resuming"),
         ("Ready", "Running"),
@@ -1916,6 +1974,40 @@ def test_capacity_mapping_propagates_and_logs_underlying_fastpath_error(http_fsb
     assert "Error creating KVM object: No such device" in messages[0]
 
 
+_HARD_AFFINITY_REJECTIONS = (
+    (grpc.StatusCode.RESOURCE_EXHAUSTED, "required Fastlet fastlet-a has insufficient capacity", 429, "required Fastlet fastlet-a has insufficient capacity"),
+    (grpc.StatusCode.UNAVAILABLE, "required Fastlet fastlet-a is not ready or is draining", 503, "required Fastlet fastlet-a is not ready or is draining"),
+    (grpc.StatusCode.FAILED_PRECONDITION, "required Fastlet fastlet-a is no longer registered", 409, "required Fastlet fastlet-a is no longer registered"),
+    (grpc.StatusCode.UNAVAILABLE, "failed to connect to all addresses; last error: UNKNOWN: ipv4:10.0.0.5:9090: Tls handshake failed", 503, "FastPath backend unavailable."),
+)
+
+
+def test_http_publishing_resume_and_create_hard_affinity_errors(http_fsb):
+    client, fake, _ = http_fsb
+    sandbox_id = _create_fsb_sandbox(client)
+    cr_status = fake.crs[("ns-1", sandbox_id)]["status"]
+    cr_status["runtime"] = {"state": "Publishing"}
+    cr_status["dataPlane"]["state"] = "Unavailable"
+
+    assert client.get(f"/v1/sandboxes/{sandbox_id}").json()["status"]["state"] == "Paused"
+    assert client.post(f"/v1/sandboxes/{sandbox_id}/resume").status_code == 202
+
+    create_payload = {
+        "image": {"uri": "oci://registry.example.com/snap@sha256:" + "a" * 64},
+        "entrypoint": ["python"],
+        "timeout": 60,
+        "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+    }
+    for grpc_code, message, expected_http, expected_msg in _HARD_AFFINITY_REJECTIONS:
+        fake.abort_resume_with, fake.abort_resume_message = grpc_code, message
+        resp = client.post(f"/v1/sandboxes/{sandbox_id}/resume")
+        assert resp.status_code == expected_http and resp.json()["detail"]["message"] == expected_msg
+
+        fake.reject_create_with, fake.reject_create_message = grpc_code, message
+        resp = client.post("/v1/sandboxes", json=create_payload)
+        assert resp.status_code == expected_http and resp.json()["detail"]["message"] == expected_msg
+
+
 def test_unavailable_mapping_logs_underlying_fastpath_error(http_fsb):
     _, _, service = http_fsb
     exc = FastPathUnavailable("UNAVAILABLE", "gRPC deadline exceeded after 30s")
@@ -1930,9 +2022,15 @@ def test_unavailable_mapping_logs_underlying_fastpath_error(http_fsb):
 
     assert error.status_code == 503
     assert error.detail["message"] == "FastPath backend unavailable."
-    messages = [record.getMessage() for record in handler.records]
-    assert messages, "expected a WARNING carrying the underlying FastPath message"
-    assert "gRPC deadline exceeded after 30s" in messages[0]
+    assert "cause" not in error.detail
+    assert handler.records and "gRPC deadline exceeded after 30s" in handler.records[0].getMessage()
+
+    affinity = service._fastpath_http_error(
+        FastPathUnavailable("UNAVAILABLE", "required Fastlet fastlet-a is not ready or is draining", expose_message=True)
+    )
+    assert affinity.status_code == 503
+    assert affinity.detail["message"] == "required Fastlet fastlet-a is not ready or is draining"
+    assert affinity.detail["cause"] == "FastPath backend unavailable."
 
 
 def _gateway_config(mode="header"):

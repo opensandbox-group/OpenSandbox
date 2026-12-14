@@ -157,9 +157,13 @@ func (a *LeakAuditor) CaptureFullBaseline(ctx context.Context) LeakAuditBaseline
 					nodeName = pod.Name
 				}
 				poolIdle := 0
+				managedSnapfiles := 0
 				if a.obd != nil {
 					if poolSt, poolErr := a.obd.QueryPoolStatus(ctx, pod); poolErr == nil && poolSt != nil {
 						poolIdle = poolSt.Idle
+					}
+					if devList, devErr := a.obd.QueryDevices(ctx, pod); devErr == nil && devList != nil {
+						managedSnapfiles = CountManagedSnapfilesCacheDevices(devList)
 					}
 				}
 				container := pickRuntimeContainer(pod, DefaultJanitorContainer, DefaultUblkdContainer, DefaultFirecrackerAgentContainer)
@@ -175,7 +179,7 @@ echo "ublk_count=$(ls -1 /dev/ublkb* 2>/dev/null | wc -l | tr -d ' ')"`},
 						base.HostOOMKills[nodeName] = v
 					}
 					if ublkCount, ok := kv["ublk_count"]; ok {
-						nonIdle := int(ublkCount) - poolIdle
+						nonIdle := int(ublkCount) - poolIdle - managedSnapfiles
 						if nonIdle < 0 {
 							nonIdle = 0
 						}
@@ -195,10 +199,7 @@ echo "ublk_count=$(ls -1 /dev/ublkb* 2>/dev/null | wc -l | tr -d ' ')"`},
 			}
 			if slots := extractAdmissionSlotsByState(promSnap); len(slots) > 0 {
 				base.AdmissionSlotsByState = slots
-				base.CleanSlots = slots["clean"]
-				for _, v := range slots {
-					base.TotalSlots += v
-				}
+				base.CleanSlots, base.TotalSlots, _ = summarizeAdmissionSlots(slots)
 			}
 		}
 	}
@@ -209,6 +210,46 @@ echo "ublk_count=$(ls -1 /dev/ublkb* 2>/dev/null | wc -l | tr -d ' ')"`},
 		}
 	}
 	return base
+}
+
+// summarizeAdmissionSlots computes (clean, total, nonClean) across both
+// current fast-sandbox slot metrics ({capacity, used, creating, running, deleting})
+// and legacy per-state slot metrics ({clean, creating, running, deleting}).
+func summarizeAdmissionSlots(slots map[string]int) (clean, total, nonClean int) {
+	if len(slots) == 0 {
+		return 0, 0, 0
+	}
+	if capVal, hasCap := slots["capacity"]; hasCap {
+		total = capVal
+		var breakdown int
+		for state, count := range slots {
+			if state == "capacity" || state == "clean" || state == "used" || count <= 0 {
+				continue
+			}
+			breakdown += count
+		}
+		nonClean = slots["used"]
+		if breakdown > nonClean {
+			nonClean = breakdown
+		}
+		if c, hasClean := slots["clean"]; hasClean {
+			clean = c
+		} else if total >= nonClean {
+			clean = total - nonClean
+		}
+		return clean, total, nonClean
+	}
+	clean = slots["clean"]
+	for state, count := range slots {
+		if count <= 0 {
+			continue
+		}
+		total += count
+		if state != "clean" {
+			nonClean += count
+		}
+	}
+	return clean, total, nonClean
 }
 
 func extractAdmissionSlotsByState(snap *PromSnapshot) map[string]int {
@@ -322,12 +363,7 @@ func (a *LeakAuditor) Audit(ctx context.Context, opts LeakAuditOptions) (*report
 			case len(slots) > 0:
 				m.AdmissionSlotsByState = slots
 				m.StuckDeletingSlots = slots["deleting"]
-				m.CleanSlotsAfter = slots["clean"]
-				for state, count := range slots {
-					if state != "clean" && count > 0 {
-						m.NonCleanResidualSlots += count
-					}
-				}
+				m.CleanSlotsAfter, _, m.NonCleanResidualSlots = summarizeAdmissionSlots(slots)
 				if opts.BaselineCleanSlots > 0 {
 					if lost := opts.BaselineCleanSlots - m.CleanSlotsAfter; lost > 0 {
 						m.LostCleanSlots = lost
@@ -366,10 +402,17 @@ func (a *LeakAuditor) Audit(ctx context.Context, opts LeakAuditOptions) (*report
 					nodeName = pod.Name
 				}
 
-				// Query warm pool idle count so warm pool devices are not miscounted as orphaned ublk devices.
+				// Query warm pool idle count and managed read-only .snapfiles cache devices so
+				// intentional warm-cache devices are not miscounted as orphaned ublk devices.
 				poolIdle := 0
-				if poolSt, poolErr := a.obd.QueryPoolStatus(ctx, pod); poolErr == nil && poolSt != nil {
-					poolIdle = poolSt.Idle
+				managedSnapfiles := 0
+				if a.obd != nil {
+					if poolSt, poolErr := a.obd.QueryPoolStatus(ctx, pod); poolErr == nil && poolSt != nil {
+						poolIdle = poolSt.Idle
+					}
+					if devList, devErr := a.obd.QueryDevices(ctx, pod); devErr == nil && devList != nil {
+						managedSnapfiles = CountManagedSnapfilesCacheDevices(devList)
+					}
 				}
 
 				container := pickRuntimeContainer(pod, DefaultJanitorContainer, DefaultUblkdContainer, DefaultFirecrackerAgentContainer)
@@ -389,7 +432,7 @@ echo "stateroot_free_bytes=$(df -B1 %q 2>/dev/null | awk 'NR==2 {print $4}' || e
 				}
 				kv := parseKeyValues(stdout)
 				if ublkCount, ok := kv["ublk_count"]; ok {
-					nonIdle := int(ublkCount) - poolIdle
+					nonIdle := int(ublkCount) - poolIdle - managedSnapfiles
 					if nonIdle < 0 {
 						nonIdle = 0
 					}

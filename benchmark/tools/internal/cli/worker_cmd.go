@@ -32,6 +32,7 @@ import (
 
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/collector"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/profile"
+	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/runner"
 )
 
 // workerTarget holds the flags that point a worker command at the in-cluster server.
@@ -107,6 +108,7 @@ JSON on stdout) so callers can sequence them explicitly.`,
 		a.newWorkerTemplateCmd(),
 		a.newWorkerCacheCmd(),
 		a.newWorkerNodeCmd(),
+		a.newWorkerEgressEchoCmd(),
 		a.newWorkerRolloutCmd(),
 		a.newWorkerRegistryGCCmd(),
 		a.newWorkerLeakAuditCmd(),
@@ -145,6 +147,7 @@ func (a *App) newWorkerRunCmd() *cobra.Command {
 	cmd.Flags().IntVar(&opts.Cycles, "cycles", 1, "Number of consecutive benchmark cycles to execute")
 	cmd.Flags().IntVar(&opts.Warmup, "warmup", 2, "Unmeasured warmup sandbox creations per suite (0 disables warmup)")
 	cmd.Flags().StringVar(&opts.TemplateID, "template-id", "", "Use this server-catalog template ID as-is; the worker will not create templates")
+	cmd.Flags().StringVar(&opts.EgressEchoHost, "egress-echo-host", "", "In-cluster Service DNS host (port 80) for egress-scale dataplane verification")
 	cmd.Flags().BoolVar(&opts.NoLeakAudit, "no-leak-audit", false, "Skip the post-run leak audit (run 'worker leak-audit' around several runs instead)")
 	cmd.Flags().DurationVar(&opts.LeakAuditGrace, "leak-audit-grace", collector.DefaultLeakAuditGracePeriod, "Grace period to wait for async CR finalizer cleanup during LeakAudit")
 	cmd.Flags().DurationVar(&opts.InterSuiteCooldown, "inter-suite-cooldown", defaultInterSuiteCooldown, "Cooldown duration after pool replenishment between consecutive suites (0 disables cooldown)")
@@ -288,7 +291,7 @@ rootfs-only-restore suites do this themselves for their cache-evicted modes.`,
 	var rewarmTimeout, pollInterval time.Duration
 	evictCmd.Flags().StringVar(&profilePath, "profile", "", defaultProfileUsage)
 	evictCmd.Flags().StringVar(&node, "node", "", "Restrict eviction to this Kubernetes node (defaults to every runtime node)")
-	evictCmd.Flags().IntVar(&poolLow, "pool-low", 0, "Minimum idle /v1/pool devices to wait for per node (defaults to stack.fastSandbox.runtime.oci.poolLow)")
+	evictCmd.Flags().IntVar(&poolLow, "pool-low", 0, "Minimum idle /v1/pool devices to wait for per node (defaults to stack.fastSandbox.runtime.overlaybd.poolLow)")
 	evictCmd.Flags().BoolVar(&noRewarm, "no-rewarm", false, "Return right after eviction instead of waiting for the ublk pool to re-warm")
 	evictCmd.Flags().DurationVar(&rewarmTimeout, "rewarm-timeout", 2*time.Minute, "How long to wait for restarted runtime pods and the ublk pool to re-warm")
 	evictCmd.Flags().DurationVar(&pollInterval, "poll-interval", time.Second, "Poll cadence while waiting for restarted runtime pods and the ublk pool")
@@ -405,6 +408,117 @@ func (a *App) newWorkerNodeCmd() *cobra.Command {
 	}
 
 	cmd.AddCommand(isolateCmd, restoreCmd)
+	return cmd
+}
+
+func (a *App) newWorkerEgressEchoCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "egress-echo",
+		Short: "Provision or clean up the ClusterIP echo Service targeting a Runner Pod for egress-scale dataplane checks (JSON)",
+	}
+
+	resolvePod := func(explicit string) (string, error) {
+		p := strings.TrimSpace(explicit)
+		if p == "" {
+			p = strings.TrimSpace(os.Getenv("HOSTNAME"))
+		}
+		if p == "" {
+			return "", fmt.Errorf("--pod is required when HOSTNAME is empty")
+		}
+		return p, nil
+	}
+
+	ensureCmd := &cobra.Command{
+		Use:   "ensure",
+		Short: "Ensure the Runner Pod selector label and ClusterIP echo Service exist and match --port (JSON)",
+	}
+	var ensureProfile, ensurePod string
+	var ensurePort int
+	ensureCmd.Flags().StringVar(&ensureProfile, "profile", "", defaultProfileUsage)
+	ensureCmd.Flags().StringVar(&ensurePod, "pod", "", "Target Runner Pod name in environment.benchNamespace (defaults to $HOSTNAME)")
+	ensureCmd.Flags().IntVar(&ensurePort, "port", 0, "Target echo HTTP port inside the Runner Pod (defaults to suites.egressScale.echoListenPort or 18088)")
+	addJSONOnlyFlag(ensureCmd)
+	ensureCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		if ensurePort < 0 || ensurePort > 65535 {
+			return fmt.Errorf("--port must be in [0, 65535], got %d", ensurePort)
+		}
+		prof, err := profile.Load(ensureProfile)
+		if err != nil {
+			return err
+		}
+		podName, err := resolvePod(ensurePod)
+		if err != nil {
+			return err
+		}
+		effectivePort := ensurePort
+		if effectivePort == 0 && prof.Suites.EgressScale != nil && prof.Suites.EgressScale.EchoListenPort > 0 {
+			effectivePort = prof.Suites.EgressScale.EchoListenPort
+		}
+		if effectivePort == 0 {
+			effectivePort = 18088
+		}
+		clients, cfg, err := a.workerClients(prof)
+		if err != nil {
+			return err
+		}
+		svcName, host, err := runner.EnsureEgressEchoServiceWithClient(cmd.Context(), clients.Clientset, cfg.BenchNamespace, podName, effectivePort, a.Logger)
+		if err != nil {
+			return err
+		}
+		return writeJSON(cmd.OutOrStdout(), struct {
+			Namespace  string `json:"namespace"`
+			Pod        string `json:"pod"`
+			Service    string `json:"service"`
+			Host       string `json:"host"`
+			TargetPort int    `json:"target_port"`
+		}{
+			Namespace:  cfg.BenchNamespace,
+			Pod:        podName,
+			Service:    svcName,
+			Host:       host,
+			TargetPort: effectivePort,
+		})
+	}
+
+	deleteCmd := &cobra.Command{
+		Use:   "delete",
+		Short: "Delete the ClusterIP echo Service for --pod (idempotent on NotFound) (JSON)",
+	}
+	var deleteProfile, deletePod string
+	deleteCmd.Flags().StringVar(&deleteProfile, "profile", "", defaultProfileUsage)
+	deleteCmd.Flags().StringVar(&deletePod, "pod", "", "Target Runner Pod name in environment.benchNamespace (defaults to $HOSTNAME)")
+	addJSONOnlyFlag(deleteCmd)
+	deleteCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		prof, err := profile.Load(deleteProfile)
+		if err != nil {
+			return err
+		}
+		podName, err := resolvePod(deletePod)
+		if err != nil {
+			return err
+		}
+		clients, cfg, err := a.workerClients(prof)
+		if err != nil {
+			return err
+		}
+		svcName, deleted, err := runner.DeleteEgressEchoServiceWithClient(cmd.Context(), clients.Clientset, cfg.BenchNamespace, podName)
+		if err != nil {
+			return err
+		}
+		return writeJSON(cmd.OutOrStdout(), struct {
+			Namespace string `json:"namespace"`
+			Pod       string `json:"pod"`
+			Service   string `json:"service"`
+			Deleted   bool   `json:"deleted"`
+		}{
+			Namespace: cfg.BenchNamespace,
+			Pod:       podName,
+			Service:   svcName,
+			Deleted:   deleted,
+		})
+	}
+
+	cmd.AddCommand(ensureCmd, deleteCmd)
 	return cmd
 }
 

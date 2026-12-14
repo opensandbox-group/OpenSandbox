@@ -46,7 +46,7 @@ jobs:
       - name: Run core e2e tests
         working-directory: kubernetes
         run: |
-          make test-e2e-core KIND_K8S_VERSION=v${{ matrix.version }}
+          make test-e2e-core KIND_K8S_VERSION=v${{ matrix.version }} KEEP_KIND_CLUSTER=1
 
   k8s-mini-e2e:
     name: Kubernetes mini E2E (${{ matrix.variant }})
@@ -151,11 +151,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 5
 
-      - name: Clean up Kind cluster
-        if: always()
-        run: |
-          kind delete cluster --name "${KIND_CLUSTER}" || true
-
   execd-init-e2e:
     name: Execd-Init + Hardening E2E
     needs: changes
@@ -224,11 +219,6 @@ jobs:
             /tmp/opensandbox-e2e-batchsandboxes.yaml
           if-no-files-found: ignore
           retention-days: 5
-
-      - name: Clean up Kind cluster
-        if: always()
-        run: |
-          kind delete cluster --name "${KIND_CLUSTER}" || true
 
   k8s-pool-e2e:
     name: Kubernetes Pool E2E (ingress-header)
@@ -312,11 +302,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 5
 
-      - name: Clean up Kind cluster
-        if: always()
-        run: |
-          kind delete cluster --name "${KIND_CLUSTER}" || true
-
   # Full-stack nightly check for node-agent log collection: controller + server
   # + node-agent (file sink) deployed on Kind, then a real sandbox created
   # through the server is used to verify the agent collects the sandbox
@@ -372,11 +357,6 @@ jobs:
           kubectl get pods -A -o wide || true
           kubectl get batchsandboxes -A || true
           kubectl logs -n opensandbox-system -l app.kubernetes.io/component=node-agent --all-containers --tail=-1 || true
-
-      - name: Clean up Kind cluster
-        if: always()
-        run: |
-          kind delete cluster --name "${KIND_CLUSTER}" || true
 
   # Full fast-sandbox stack (OSEP-0024 idle-pause profile included);
   # nightly/dispatch only, KVM runner. Shares the reusable workflow with

@@ -59,12 +59,12 @@ func (c *Controller) createBashSession(req *CreateContextRequest) (string, error
 	env := newBashSessionEnv()
 	resolvedCwd, err := pathutil.ExpandPathWithEnv(req.Cwd, env)
 	if err != nil {
-		return "", fmt.Errorf("resolve request cwd %s: %w", req.Cwd, err)
+		return "", fmt.Errorf("%w %q: %w", ErrInvalidContextCwd, req.Cwd, err)
 	}
 	if resolvedCwd != "" {
 		err := os.MkdirAll(resolvedCwd, os.ModePerm)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("%w %q: %w", ErrInvalidContextCwd, req.Cwd, err)
 		}
 	}
 
@@ -273,6 +273,10 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	shell, args := shellCommand(scriptPath)
 	cmd := exec.CommandContext(ctx, shell, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// killProcessGroupOnDone owns cancellation. Disable the competing exec.Cmd
+	// watcher, which kills only the leader and, in init mode where Cmd.Wait is
+	// never called, never exits.
+	cmd.Cancel = nil
 	// Do not pass envSnapshot via cmd.Env to avoid "argument list too long" when session env is large.
 	// Child inherits parent env (nil => default in Go). The script file already has "export K=V" for
 	// all session vars at the top, so the session environment is applied when the script runs.
@@ -550,9 +554,11 @@ func buildWrappedScript(command string, env map[string]string, cwd string) strin
 	}
 
 	if cwd != "" {
+		// A directory removed since the last run must not leave the command
+		// running in execd's own working directory.
 		b.WriteString("cd ")
 		b.WriteString(shellEscape(cwd))
-		b.WriteString("\n")
+		b.WriteString(" || exit\n")
 	}
 
 	b.WriteString(command)

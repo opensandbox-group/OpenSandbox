@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""OSEP-0024 idle-pause constants (shared with the ingress, not a config knob)."""
+"""OSEP-0024 idle-pause constants and Redis key prefixes."""
 
 from opensandbox_server.constants import (
     DEFAULT_PROBE_TIMEOUT_SECONDS,
+    DEFAULT_SWEEP_CONCURRENCY,
     IDLE_TIMEOUT_MAX_SECONDS,
     IDLE_TIMEOUT_MIN_SECONDS,
     PROBE_TIMEOUT_MAX_SECONDS,
@@ -24,7 +25,9 @@ from opensandbox_server.constants import (
 
 __all__ = [
     "ACTIVITY_KEY_PREFIX",
+    "DEFAULT_MGET_SANDBOX_CHUNK_SIZE",
     "DEFAULT_PROBE_TIMEOUT_SECONDS",
+    "DEFAULT_SWEEP_CONCURRENCY",
     "IDLE_PAUSE_REQUEST_ID_PREFIX",
     "IDLE_TIMEOUT_MAX_SECONDS",
     "IDLE_TIMEOUT_MIN_SECONDS",
@@ -34,6 +37,10 @@ __all__ = [
     "PROBE_TIMEOUT_MIN_SECONDS",
     "UNKNOWN_TOMBSTONE_PREFIX",
 ]
+
+# Max sandboxes per Redis MGET batch (each sandbox reads 2 keys: activity + tombstone,
+# bounding each MGET command to <= 1000 keys).
+DEFAULT_MGET_SANDBOX_CHUNK_SIZE = 500
 
 # Value is Unix millis of the last observation (monotonic max, EX activity_ttl).
 ACTIVITY_KEY_PREFIX = "opensandbox:activity"

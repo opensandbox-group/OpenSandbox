@@ -420,6 +420,11 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 		Credential: cred,
 	}
 
+	// The group watcher below owns cancellation. Disable the competing
+	// exec.Cmd watcher, which kills only the leader and, in init mode where
+	// Cmd.Wait is never called, never exits.
+	cmd.Cancel = nil
+
 	cmd.Stdout = pipe
 	cmd.Stderr = pipe
 
@@ -459,20 +464,29 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 	c.storeCommandKernel(session, kernel)
 
 	done := make(chan struct{})
+	watcherDone := make(chan struct{})
+	var timedOut bool
 	safego.Go(func() {
 		defer pipe.Close()
 
-		err = mp.Wait()
+		waitErr := mp.Wait()
 		close(done)
 		cancel()
-		if err != nil {
-			log.ErrorWithCommandID(session, "command: run failed: %v", err)
+		// The watcher has decided whether it killed the command at its
+		// deadline.
+		<-watcherDone
+		if waitErr != nil {
+			errorMessage := waitErr.Error()
+			if timedOut {
+				errorMessage = fmt.Sprintf("command timed out after %s: %s", request.Timeout, errorMessage)
+			}
+			log.ErrorWithCommandID(session, "command: run failed: %s", errorMessage)
 			exitCode := 1
 			var exitCodeErr exitCoder
-			if errors.As(err, &exitCodeErr) {
+			if errors.As(waitErr, &exitCodeErr) {
 				exitCode = exitCodeErr.ExitCode()
 			}
-			c.markCommandFinished(session, exitCode, err.Error())
+			c.markCommandFinished(session, exitCode, errorMessage)
 			return
 		}
 		c.markCommandFinished(session, 0, "")
@@ -480,6 +494,7 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 
 	// ensure we kill the whole process group if the context is cancelled (e.g., timeout).
 	safego.Go(func() {
+		defer close(watcherDone)
 		select {
 		case <-done:
 			// The command exited on its own (the cancel() above also fires
@@ -494,7 +509,9 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 			default:
 			}
 			if cmd.Process != nil {
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // best-effort
+				deadline := errors.Is(ctx.Err(), context.DeadlineExceeded)
+				killErr := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // best-effort
+				timedOut = deadline && killErr == nil
 			}
 		}
 	})

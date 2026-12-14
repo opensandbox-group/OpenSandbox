@@ -52,6 +52,8 @@ func (c *FilesystemController) handleFileError(err error) {
 			model.ErrorCodeFileNotFound,
 			fmt.Sprintf("file not found. %v", err),
 		)
+	} else if errors.Is(err, errDestinationExists) {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
 	} else {
 		c.RespondError(
 			http.StatusInternalServerError,
@@ -93,6 +95,14 @@ func (c *FilesystemController) RemoveFiles() {
 			return
 		}
 		if err := DeleteFile(filePath); err != nil {
+			if errors.Is(err, errPathIsDirectory) {
+				c.RespondError(
+					http.StatusBadRequest,
+					model.ErrorCodeInvalidRequest,
+					fmt.Sprintf("%v; use DELETE /directories to remove a directory", err),
+				)
+				return
+			}
 			c.RespondError(
 				http.StatusInternalServerError,
 				model.ErrorCodeRuntimeError,
@@ -442,6 +452,11 @@ func (c *FilesystemController) ReplaceContent() {
 		return
 	}
 
+	if err := validateReplaceItems(request); err != nil {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
+		return
+	}
+
 	var results map[string]model.ReplaceFileContentResult
 	if verbose {
 		results = make(map[string]model.ReplaceFileContentResult)
@@ -459,8 +474,14 @@ func (c *FilesystemController) ReplaceContent() {
 			return
 		}
 
-		if _, err = os.Stat(file); err != nil {
+		info, err := os.Stat(file)
+		if err != nil {
 			c.handleFileError(err)
+			return
+		}
+		if !info.Mode().IsRegular() {
+			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
+				fmt.Sprintf("path is not a regular file: %s", file))
 			return
 		}
 
@@ -476,11 +497,6 @@ func (c *FilesystemController) ReplaceContent() {
 			return
 		}
 		mode := fileInfo.Mode()
-
-		if item.Old == "" {
-			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, "old content must not be empty")
-			return
-		}
 
 		contentStr := string(content)
 		newContent := strings.ReplaceAll(contentStr, item.Old, item.New)

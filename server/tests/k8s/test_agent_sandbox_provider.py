@@ -206,7 +206,10 @@ class TestAgentSandboxProvider:
         assert selector["kubernetes.io/os"] == "linux"
         assert selector["kubernetes.io/arch"] == "arm64"
 
-    def test_create_workload_uses_separate_resource_requests(self, mock_k8s_client):
+    @pytest.mark.parametrize(
+        "limits", [{"cpu": "2", "memory": "2Gi"}, {}], ids=["with-limits", "without-limits"]
+    )
+    def test_create_workload_uses_separate_resource_requests(self, mock_k8s_client, limits):
         provider = AgentSandboxProvider(mock_k8s_client, _app_config())
         mock_k8s_client.create_custom_object.return_value = {
             "metadata": {"name": "test-id", "uid": "test-uid"}
@@ -218,7 +221,7 @@ class TestAgentSandboxProvider:
             image_spec=ImageSpec(uri="python:3.11"),
             entrypoint=["/bin/bash"],
             env={},
-            resource_limits={"cpu": "2", "memory": "2Gi"},
+            resource_limits=limits,
             resource_requests={"cpu": "500m", "memory": "512Mi"},
             labels={"opensandbox.io/id": "test-id"},
             expires_at=None,
@@ -228,7 +231,7 @@ class TestAgentSandboxProvider:
         body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
         resources = body["spec"]["podTemplate"]["spec"]["containers"][0]["resources"]
 
-        assert resources["limits"] == {"cpu": "2", "memory": "2Gi"}
+        assert resources.get("limits") == (limits or None)
         assert resources["requests"] == {"cpu": "500m", "memory": "512Mi"}
 
     def test_create_workload_translates_gpu_to_nvidia_extended_resource(self, mock_k8s_client):

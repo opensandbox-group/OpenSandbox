@@ -183,7 +183,6 @@ func newStreamExecutionState(startTime time.Time) *streamExecutionState {
 		acknowledged: make(chan struct{}),
 		result: &ExecutionResult{
 			Status:        "ok",
-			Stream:        make([]*StreamOutput, 0),
 			ExecutionTime: 0,
 		},
 	}
@@ -483,11 +482,9 @@ func (c *Client) handleStreamOutput(msg *Message, state *streamExecutionState, r
 		return
 	}
 
-	// See handleExecuteResult: resultChan send must stay outside the lock.
-	state.resultMutex.Lock()
-	state.result.Stream = append(state.result.Stream, &stream)
-	state.resultMutex.Unlock()
-
+	// Deliver each stream chunk directly without retaining it on state.result:
+	// finalizeExecution never emits accumulated Stream history, and keeping
+	// every chunk in memory causes unbounded heap growth on chatty cells.
 	notify := &ExecutionResult{
 		Stream: []*StreamOutput{&stream},
 	}
