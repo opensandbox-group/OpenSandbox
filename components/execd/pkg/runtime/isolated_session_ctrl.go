@@ -407,7 +407,12 @@ func (r *IsolatedRunner) CreateIsolatedSession(opts *IsolatedSessionOptions) (st
 
 	for _, ov := range opts.Overlays {
 		if err := os.MkdirAll(ov.Path, 0o755); err != nil {
-			return "", fmt.Errorf("%w: create workspace %s: %w", ErrInvalidIsolatedSessionOptions, ov.Path, err)
+			// Only a path that can never be a directory is the caller's
+			// mistake; a full or failing disk stays a server error.
+			if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ENAMETOOLONG) {
+				err = fmt.Errorf("%w: %w", ErrInvalidIsolatedSessionOptions, err)
+			}
+			return "", fmt.Errorf("create workspace %s: %w", ov.Path, err)
 		}
 	}
 

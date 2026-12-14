@@ -38,8 +38,8 @@ var ErrSessionPrivateNetUnavailable = errors.New("requested private network name
 
 // ErrInvalidIsolatedSessionOptions indicates that an isolated session create
 // request names mounts the runner cannot honour: overlapping or shadowed bind
-// destinations, sources outside the allowlist, or a workspace path that cannot
-// be created. Retrying the same request cannot succeed.
+// destinations, sources outside the allowlist, or a workspace path that can
+// never be a directory. Retrying the same request cannot succeed.
 var ErrInvalidIsolatedSessionOptions = errors.New("invalid isolated session options")
 
 // ErrSessionTeardownTimeout indicates that a session workload could not be

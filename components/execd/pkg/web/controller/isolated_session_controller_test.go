@@ -1088,3 +1088,31 @@ func TestCreateIsolatedSession_InvalidOptionsAreBadRequest(t *testing.T) {
 		})
 	}
 }
+
+// A workspace the server fails to create for its own reasons (here a parent it
+// may not write; a full disk or EIO goes the same way) stays a server error,
+// since the same request can succeed once the filesystem recovers.
+func TestCreateIsolatedSession_WorkspaceCreateFailureIsServerError(t *testing.T) {
+	if os.Geteuid() <= 0 { // root ignores the mode; Windows reports -1
+		t.Skip("needs a non-root Unix user for the permission failure")
+	}
+	parent := t.TempDir()
+	require.NoError(t, os.Chmod(parent, 0o555))
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
+
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{UpperRoot: t.TempDir(), UpperMaxBytes: 8 << 30},
+	)
+	require.NoError(t, err)
+	t.Cleanup(runner.StopGC)
+
+	_, err = runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+		Overlays: []runtime.IsolatedOverlayOptions{{Path: filepath.Join(parent, "ws"), Mode: "rw"}},
+	})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, runtime.ErrInvalidIsolatedSessionOptions)
+	status, _ := classifyIsolatedCreateError(err)
+	require.Equal(t, http.StatusInternalServerError, status, err.Error())
+}
