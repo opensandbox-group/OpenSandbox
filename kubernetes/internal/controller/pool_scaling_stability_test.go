@@ -21,11 +21,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -33,6 +35,7 @@ import (
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/algorithm"
 	controllerutils "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/controller"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/expectations"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
 )
 
 func stabilityTestPod(name string, ready bool, created time.Time) *corev1.Pod {
@@ -437,6 +440,57 @@ type stabilityAllocator struct {
 
 func (a *stabilityAllocator) Schedule(context.Context, *allocSpec) (*algorithm.AllocAction, error) {
 	return &algorithm.AllocAction{}, nil
+}
+
+func TestRecreatedPoolDoesNotWaitForOldPodCreate(t *testing.T) {
+	ctx := context.Background()
+	pool := finishedTestPool(t, intstr.FromInt(1))
+	pool.Name = "recreated-pool"
+	pool.Spec.CapacitySpec.BufferMin = 1
+	pool.Spec.CapacitySpec.BufferMax = 1
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pool)}
+	t.Cleanup(func() { poolScaleExpectations.DeleteExpectations(req.String()) })
+
+	r := stabilityTestReconciler(t)
+	r.Client = fake.NewClientBuilder().WithScheme(r.Scheme).
+		WithStatusSubresource(pool).
+		WithIndex(&corev1.Pod{}, fieldindex.IndexNameForOwnerRefUID, fieldindex.OwnerIndexFunc).
+		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
+		WithObjects(pool).Build()
+	r.APIReader = r.Client
+	r.Allocator = NewDefaultAllocator(r.Client, r.APIReader)
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	pods := &corev1.PodList{}
+	require.NoError(t, r.List(ctx, pods))
+	require.Len(t, pods.Items, 1)
+	require.True(t, metav1.IsControlledBy(&pods.Items[0], pool))
+
+	// The old Pod has not been observed by Reconcile. Skip the intermediate
+	// NotFound as when delete and create enqueue the same key before it runs.
+	require.NoError(t, r.Delete(ctx, pool))
+	replacement := pool.DeepCopy()
+	replacement.ResourceVersion = ""
+	replacement.UID = "replacement-uid"
+	require.NoError(t, r.Create(ctx, replacement))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, r.List(ctx, pods, client.MatchingFields{
+		fieldindex.IndexNameForOwnerRefUID: string(replacement.UID),
+	}))
+	require.Len(t, pods.Items, 1, "the replacement should start its own buffer immediately")
+	require.True(t, metav1.IsControlledBy(&pods.Items[0], replacement))
+
+	// A missing Pod on the next pass must still be treated as cache lag
+	// when the Pool UID has not changed.
+	require.NoError(t, r.Delete(ctx, &pods.Items[0]))
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, defaultRetryTime, result.RequeueAfter)
+	require.NoError(t, r.List(ctx, pods, client.MatchingFields{
+		fieldindex.IndexNameForOwnerRefUID: string(replacement.UID),
+	}))
+	require.Empty(t, pods.Items)
 }
 
 func TestReconcilePoolUpdatesStatusWhileScaleIsPending(t *testing.T) {
