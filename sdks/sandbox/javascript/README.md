@@ -122,6 +122,8 @@ Pool warmup is admitted at `warmupCreateQps` per one-second reconcile tick. Crea
 
 `SandboxPoolManager.destroy(poolName)` writes a shared `DESTROYING` fence, drains and best-effort kills visible idle sandboxes, clears persistent pool state, and writes a `DESTROYED` tombstone. `drainTimeoutSeconds` is checked before each drain attempt and bounds in-flight sandbox deletion; set it to `0` to disable that bound. State-store calls remain subject to the store client's own request timeout. If drain or persistent-state cleanup cannot finish, the namespace remains fenced as `DESTROYING`. Retry `destroy()` with the same pool name to finish cleanup.
 
+When `sandboxCreator` provisions external per-slot resources (such as externally managed persistent volumes), pass an optional `sandboxDestroyer` hook to `SandboxPool.create(...)` and `SandboxPoolManager.create(...)`. The pool still performs its own best-effort remote kill first and then dispatches `sandboxDestroyer({ poolName, ownerId, sandboxId, reason, killOutcome, sandbox? })` detached (non-blocking) with `killOutcome` (`KILLED`, `NOT_FOUND`, or `FAILED`) so callers can proceed with cleanup on `KILLED`/`NOT_FOUND` and defer destructive cleanup of attached resources (such as RWO volumes) on `FAILED`; errors thrown or rejected by `sandboxDestroyer` are caught and logged via `logger.warn` so slow or failing callbacks never stall pool transitions or mask original errors.
+
 ## Usage Examples
 
 ### 1. Lifecycle Management

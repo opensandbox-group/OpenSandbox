@@ -20,16 +20,20 @@ import {
 import {
   PoolDestroyIncompleteException,
   PoolDestroyedException,
+  SandboxApiException,
 } from "./core/exceptions.js";
 import { SandboxManager } from "./manager.js";
 import type { AdapterFactory } from "./factory/adapterFactory.js";
 import {
   PoolDestroyState,
   PoolDestroyStrategy,
+  PooledSandboxDestroyReason,
+  PooledSandboxKillOutcome,
   type PoolDestroyOptions,
   type PoolDestroyResult,
   type PoolLogger,
   type PoolStateStore,
+  type PooledSandboxDestroyer,
 } from "./poolTypes.js";
 
 const DEFAULT_TOMBSTONE_TTL_SECONDS = 7 * 24 * 60 * 60;
@@ -42,6 +46,8 @@ export interface SandboxPoolManagerOptions {
   logger?: PoolLogger;
   /** Advanced transport override, primarily for custom runtimes and tests. */
   adapterFactory?: AdapterFactory;
+  /** Optional cleanup hook dispatched best-effort (non-blocking) after each drained idle sandbox kill settles. */
+  sandboxDestroyer?: PooledSandboxDestroyer;
 }
 
 function makeOwnerId(): string {
@@ -56,6 +62,7 @@ export class SandboxPoolManager {
   private readonly ownerId: string;
   private readonly logger?: PoolLogger;
   private readonly adapterFactory?: AdapterFactory;
+  private readonly sandboxDestroyer?: PooledSandboxDestroyer;
 
   constructor(options: SandboxPoolManagerOptions) {
     if (options.ownerId !== undefined && !options.ownerId.trim()) {
@@ -69,6 +76,7 @@ export class SandboxPoolManager {
     this.ownerId = options.ownerId?.trim() ?? makeOwnerId();
     this.logger = options.logger;
     this.adapterFactory = options.adapterFactory;
+    this.sandboxDestroyer = options.sandboxDestroyer;
   }
 
   static create(options: SandboxPoolManagerOptions): SandboxPoolManager {
@@ -117,6 +125,7 @@ export class SandboxPoolManager {
         const sandboxId = await this.stateStore.tryTakeIdle(poolName);
         if (!sandboxId) break;
         drainedIdleCount += 1;
+        let killOutcome: PooledSandboxKillOutcome;
         try {
           await this.killSandboxWithinDeadline(
             manager,
@@ -125,14 +134,20 @@ export class SandboxPoolManager {
             deadline,
           );
           killedIdleCount += 1;
+          killOutcome = PooledSandboxKillOutcome.KILLED;
         } catch (error) {
           if (error instanceof PoolDestroyIncompleteException) throw error;
+          killOutcome =
+            error instanceof SandboxApiException && error.statusCode === 404
+              ? PooledSandboxKillOutcome.NOT_FOUND
+              : PooledSandboxKillOutcome.FAILED;
           this.logger?.warn?.("pool destroy failed to kill idle sandbox", {
             poolName,
             sandboxId,
             error,
           });
         }
+        this.notifySandboxDestroyer(poolName, sandboxId, killOutcome);
       }
       try {
         await this.stateStore.clearPoolState(poolName);
@@ -191,6 +206,37 @@ export class SandboxPoolManager {
       ]);
     } finally {
       if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  private notifySandboxDestroyer(
+    poolName: string,
+    sandboxId: string,
+    killOutcome: PooledSandboxKillOutcome,
+  ): void {
+    if (!this.sandboxDestroyer) return;
+    const reason = PooledSandboxDestroyReason.POOL_DESTROY;
+    const logFailure = (error: unknown) => {
+      this.logger?.warn?.("pooled sandbox destroyer failed", {
+        poolName,
+        ownerId: this.ownerId,
+        sandboxId,
+        reason,
+        killOutcome,
+        error,
+      });
+    };
+    try {
+      const result = this.sandboxDestroyer({
+        poolName,
+        ownerId: this.ownerId,
+        sandboxId,
+        reason,
+        killOutcome,
+      });
+      void Promise.resolve(result).catch(logFailure);
+    } catch (error) {
+      logFailure(error);
     }
   }
 
