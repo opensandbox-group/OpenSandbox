@@ -60,6 +60,8 @@ spec:
             - secretRef:
                 name: opensandbox-console-bff
           volumeMounts:
+            # subPath 挂载收不到 ConfigMap 更新：从 opensandbox-tenants 删除 API key 后，
+            # 需 kubectl rollout restart deployment/opensandbox-console-bff，该 key 的登录与已有会话才会失效
             - name: tenants
               mountPath: /etc/opensandbox/tenants.toml
               subPath: tenants.toml
