@@ -299,17 +299,8 @@ func (c *Client) doMutation(ctx context.Context, op, method, path string, wantSt
 	if err != nil {
 		return nil, &CallError{Operation: op, Outcome: OutcomeAmbiguous, Cause: err}
 	}
-	if resp.bodyErr != nil {
-		if isDefiniteFailureStatus(resp.statusCode) {
-			return nil, buildErrorCallError(op, OutcomeDefiniteFailure, resp)
-		}
-		return nil, &CallError{Operation: op, Outcome: OutcomeAmbiguous, HTTPStatus: resp.statusCode, RequestID: resp.requestID, Cause: resp.bodyErr}
-	}
-	if resp.statusCode != wantStatus {
-		if isDefiniteFailureStatus(resp.statusCode) {
-			return nil, buildErrorCallError(op, OutcomeDefiniteFailure, resp)
-		}
-		return nil, buildErrorCallError(op, OutcomeAmbiguous, resp)
+	if resp.statusCode != wantStatus || resp.bodyErr != nil {
+		return nil, responseError(op, resp)
 	}
 	return resp, nil
 }
@@ -326,16 +317,11 @@ func (c *Client) doReadWithRetry(ctx context.Context, op, path string) (*rawResp
 		case err != nil:
 			lastErr = &CallError{Operation: op, Outcome: OutcomeAmbiguous, Cause: err}
 			retryable = true
-		case isDefiniteFailureStatus(resp.statusCode):
-			return nil, buildErrorCallError(op, OutcomeDefiniteFailure, resp)
 		case resp.statusCode == http.StatusOK && resp.bodyErr == nil:
 			return resp, nil
-		case resp.statusCode == http.StatusOK:
-			lastErr = &CallError{Operation: op, Outcome: OutcomeAmbiguous, HTTPStatus: resp.statusCode, RequestID: resp.requestID, Cause: resp.bodyErr}
-			retryable = true
 		default:
-			lastErr = buildErrorCallError(op, OutcomeAmbiguous, resp)
-			retryable = isRetryableReadStatus(resp.statusCode)
+			lastErr = responseError(op, resp)
+			retryable = resp.statusCode == http.StatusOK || isRetryableReadStatus(resp.statusCode)
 		}
 		if !retryable || attempt >= c.readMaxAttempts || ctx.Err() != nil {
 			return nil, lastErr
@@ -461,8 +447,11 @@ func ambiguousBodyError(op string, resp *rawResponse, msg string) error {
 	return &CallError{Operation: op, Outcome: OutcomeAmbiguous, HTTPStatus: resp.statusCode, RequestID: resp.requestID, Cause: errors.New(msg)}
 }
 
-func buildErrorCallError(op string, outcome OutcomeClass, resp *rawResponse) *CallError {
-	ce := &CallError{Operation: op, Outcome: outcome, HTTPStatus: resp.statusCode, RequestID: resp.requestID}
+func responseError(op string, resp *rawResponse) *CallError {
+	ce := &CallError{
+		Operation: op, Outcome: failureOutcome(op, resp.statusCode),
+		HTTPStatus: resp.statusCode, RequestID: resp.requestID, Cause: resp.bodyErr,
+	}
 	if !resp.tooLarge && len(resp.body) > 0 {
 		var we wireErrorResponse
 		if json.Unmarshal(resp.body, &we) == nil {
@@ -472,8 +461,17 @@ func buildErrorCallError(op string, outcome OutcomeClass, resp *rawResponse) *Ca
 	return ce
 }
 
-func isDefiniteFailureStatus(status int) bool {
-	return status >= 400 && status < 500 && status != http.StatusRequestTimeout
+func failureOutcome(op string, status int) OutcomeClass {
+	// Fast Sandbox can persist the create intent before recovery returns 429,
+	// or apply a metadata patch before the follow-up read returns 404.
+	if (op == OpCreateTemplateSandbox && status == http.StatusTooManyRequests) ||
+		(op == OpPatchMetadata && status == http.StatusNotFound) {
+		return OutcomeAmbiguous
+	}
+	if status >= 400 && status < 500 && status != http.StatusRequestTimeout {
+		return OutcomeDefiniteFailure
+	}
+	return OutcomeAmbiguous
 }
 
 func isRetryableReadStatus(status int) bool {

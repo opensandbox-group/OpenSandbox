@@ -4,7 +4,7 @@
 
 > **Scaffold only.** Gate 0 of OSEP-0027 is pending. The binary loads and validates configuration and serves a liveness check. It registers no E2B routes and makes no calls to OpenSandbox or envd. This scaffold makes no SDK compatibility commitment.
 
-Two library packages support the planned adapter. [`pkg/rules`](pkg/rules) handles token derivation, template resolution, metadata encoding, timeouts and create options. [`pkg/native`](pkg/native) implements template-based create, get, delete, endpoint lookup and metadata patch against the [native lifecycle API](../../specs/sandbox-lifecycle.yml). The client retries selected read failures within a fixed attempt limit. It submits each mutation once and reports an ambiguous outcome if the response is lost.
+Two library packages support the planned adapter. [`pkg/rules`](pkg/rules) handles token derivation, template resolution, metadata encoding, timeouts and create options. [`pkg/native`](pkg/native) implements template-based create, get, delete, endpoint lookup and metadata patch against the [native lifecycle API](../../specs/sandbox-lifecycle.yml). The client retries selected read failures within a fixed attempt limit. It submits each mutation once. A lost response, a `429` on create or a `404` on metadata patch leaves the outcome ambiguous because the server may already have applied the write.
 
 Development commands and dependency guidelines: [DEVELOPMENT.md](DEVELOPMENT.md)
 

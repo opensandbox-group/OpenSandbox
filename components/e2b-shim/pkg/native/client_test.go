@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/alibaba/opensandbox/e2b-shim/pkg/config"
@@ -343,7 +344,7 @@ func TestOutcomeClassificationMatrix(t *testing.T) {
 	}{
 		{http.StatusBadRequest, "INVALID_REQUEST", false, false}, {http.StatusUnauthorized, "UNAUTHORIZED", false, false},
 		{http.StatusForbidden, "KUBERNETES::QUOTA_EXCEEDED", false, false}, {http.StatusNotFound, "NOT_FOUND", true, false},
-		{http.StatusConflict, "CONFLICT", false, true}, {http.StatusTooManyRequests, "RATE_LIMITED", false, false},
+		{http.StatusConflict, "CONFLICT", false, true},
 	} {
 		t.Run(fmt.Sprintf("definite_%d", tc.status), func(t *testing.T) {
 			hits.Store(0)
@@ -366,6 +367,7 @@ func TestOutcomeClassificationMatrix(t *testing.T) {
 		s    mockSpec
 	}{
 		{"ambiguous_408", mockSpec{status: http.StatusRequestTimeout, body: `{"code":"TIMEOUT","message":"slow"}`}},
+		{"ambiguous_429", mockSpec{status: http.StatusTooManyRequests, body: `{"code":"RATE_LIMITED"}`}},
 		{"ambiguous_500", mockSpec{status: http.StatusInternalServerError, body: `{"code":"INTERNAL","message":"boom"}`}},
 		{"ambiguous_502", mockSpec{status: http.StatusBadGateway}},
 		{"ambiguous_503", mockSpec{status: http.StatusServiceUnavailable}},
@@ -397,6 +399,123 @@ func TestOutcomeClassificationMatrix(t *testing.T) {
 	if native.ClassifyError(errors.New("unrecognized")) != native.OutcomeAmbiguous ||
 		native.ClassifyError(fmt.Errorf("wrap: %w", native.ErrInvalidArgument)) != native.OutcomeDefiniteFailure {
 		t.Fatal("ClassifyError fallback mismatch")
+	}
+}
+
+func TestOperationSpecificFailures(t *testing.T) {
+	for _, tc := range []struct {
+		op     string
+		status int
+		code   string
+		want   native.OutcomeClass
+	}{
+		{native.OpCreateTemplateSandbox, 429, "FSB::API_ERROR", native.OutcomeAmbiguous},
+		{native.OpGetSandbox, 429, "FSB::API_ERROR", native.OutcomeDefiniteFailure},
+		{native.OpPatchMetadata, 404, "FSB::SANDBOX_NOT_FOUND", native.OutcomeAmbiguous},
+		{native.OpGetSandbox, 404, "FSB::SANDBOX_NOT_FOUND", native.OutcomeDefiniteFailure},
+		{native.OpDeleteSandbox, 404, "FSB::SANDBOX_NOT_FOUND", native.OutcomeDefiniteFailure},
+	} {
+		t.Run(fmt.Sprintf("%s_%d", tc.op, tc.status), func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.Header().Set("X-Request-ID", "req-fsb")
+				if tc.status == http.StatusTooManyRequests {
+					w.Header().Set("Retry-After", "1")
+				}
+				w.WriteHeader(tc.status)
+				_ = json.NewEncoder(w).Encode(map[string]string{"code": tc.code})
+			}))
+			defer srv.Close()
+			c := mustNewClient(t, srv.URL+"/v1", nil)
+			err := callLifecycle(t.Context(), c, tc.op)
+			var ce *native.CallError
+			if !errors.As(err, &ce) || ce.Operation != tc.op || ce.HTTPStatus != tc.status ||
+				ce.RequestID != "req-fsb" || ce.NativeCode != tc.code || native.ClassifyError(err) != tc.want ||
+				native.IsNotFound(err) != (tc.status == 404 && tc.want == native.OutcomeDefiniteFailure) || hits.Load() != 1 {
+				t.Fatalf("error=%v hits=%d, want %s and one request", err, hits.Load(), tc.want)
+			}
+		})
+	}
+}
+
+func callLifecycle(ctx context.Context, c *native.Client, op string) error {
+	switch op {
+	case native.OpCreateTemplateSandbox:
+		_, err := c.CreateTemplateSandbox(ctx, native.CreateTemplateSandboxRequest{TemplateID: "tpl", TimeoutSeconds: 60})
+		return err
+	case native.OpPatchMetadata:
+		_, err := c.PatchMetadata(ctx, "sbx", native.MetadataPatch{"team": strPtr("dev")})
+		return err
+	case native.OpDeleteSandbox:
+		return c.DeleteSandbox(ctx, "sbx")
+	case native.OpGetSandbox:
+		_, err := c.GetSandbox(ctx, "sbx")
+		return err
+	default:
+		return fmt.Errorf("unexpected test operation %q", op)
+	}
+}
+
+type interruptedTransport struct {
+	status int
+	cancel context.CancelFunc
+	hits   int
+}
+
+func (tr *interruptedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	tr.hits++
+	if req.Body != nil {
+		_ = req.Body.Close()
+	}
+	body, w := io.Pipe()
+	go func() {
+		// Pipe writes block until the client has received the headers and started reading.
+		_, _ = io.WriteString(w, `{"code":`)
+		if tr.cancel != nil {
+			tr.cancel()
+		}
+		<-req.Context().Done()
+		_ = w.CloseWithError(req.Context().Err())
+	}()
+	header := make(http.Header)
+	header.Set("X-Request-ID", "req-interrupted")
+	return &http.Response{StatusCode: tr.status, Header: header, Body: body}, nil
+}
+
+func TestInterruptedErrorResponse(t *testing.T) {
+	for _, tc := range []struct {
+		op     string
+		status int
+		cause  error
+		want   native.OutcomeClass
+	}{
+		{native.OpGetSandbox, 503, context.Canceled, native.OutcomeAmbiguous},
+		{native.OpGetSandbox, 404, context.DeadlineExceeded, native.OutcomeDefiniteFailure},
+		{native.OpCreateTemplateSandbox, 429, context.DeadlineExceeded, native.OutcomeAmbiguous},
+		{native.OpPatchMetadata, 404, context.Canceled, native.OutcomeAmbiguous},
+		{native.OpDeleteSandbox, 403, context.Canceled, native.OutcomeDefiniteFailure},
+	} {
+		t.Run(fmt.Sprintf("%s_%d", tc.op, tc.status), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				tr := &interruptedTransport{status: tc.status}
+				if tc.cause == context.Canceled {
+					tr.cancel = cancel
+				}
+				c := mustNewClient(t, "https://native.test/v1", func(cfg *native.ClientConfig) {
+					cfg.HTTPClient = &http.Client{Transport: tr}
+				})
+				err := callLifecycle(ctx, c, tc.op)
+				var ce *native.CallError
+				if !errors.As(err, &ce) || ce.HTTPStatus != tc.status || ce.RequestID != "req-interrupted" ||
+					!errors.Is(err, tc.cause) || native.ClassifyError(err) != tc.want || tr.hits != 1 {
+					t.Fatalf("error=%v cause=%v hits=%d, want %s wrapping %v and one request",
+						err, errors.Unwrap(err), tr.hits, tc.want, tc.cause)
+				}
+			})
+		})
 	}
 }
 
