@@ -125,12 +125,18 @@ class DockerMetadataStore:
             return expires_at
         return None
 
-    def set_expiration(self, sandbox_id: str, expires_at: datetime) -> None:
+    def set_expiration(self, sandbox_id: str, expires_at: datetime | None) -> None:
         with self._lock:
-            self._write_file(
-                self._expiration_path(sandbox_id),
-                {"expires_at": expires_at.isoformat()},
+            payload = (
+                {"expires_at": None, "manual_cleanup": True}
+                if expires_at is None
+                else {"expires_at": expires_at.isoformat()}
             )
+            self._write_file(self._expiration_path(sandbox_id), payload)
+
+    def is_manual_cleanup(self, sandbox_id: str) -> bool:
+        payload = self._read_file(self._expiration_path(sandbox_id))
+        return isinstance(payload, dict) and payload.get("manual_cleanup") is True
 
     def get_transition_time(self, sandbox_id: str, state: str) -> str | None:
         payload = self._read_file(self._transition_path(sandbox_id))

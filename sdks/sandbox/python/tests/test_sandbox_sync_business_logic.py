@@ -15,7 +15,7 @@
 #
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
@@ -23,6 +23,7 @@ import pytest
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.constants import DEFAULT_EGRESS_PORT, DEFAULT_EXECD_PORT
 from opensandbox.exceptions import (
+    InvalidArgumentException,
     SandboxReadyTimeoutException,
 )
 from opensandbox.models.diagnostics import DiagnosticContent
@@ -33,6 +34,7 @@ from opensandbox.models.sandboxes import (
     SandboxEndpoint,
     SandboxLifecycle,
     SandboxOrigin,
+    SandboxRenewResponse,
 )
 from opensandbox.sync.sandbox import SandboxSync
 
@@ -44,10 +46,17 @@ class _Noop:
 class _SandboxServiceStub:
     def __init__(self) -> None:
         self.endpoint_calls: list[tuple[object, int, bool]] = []
+        self.renew_calls: list[tuple[object, datetime | None]] = []
 
     def get_sandbox_endpoint(self, sandbox_id, port: int, use_server_proxy: bool = False) -> SandboxEndpoint:
         self.endpoint_calls.append((sandbox_id, port, use_server_proxy))
         return SandboxEndpoint(endpoint=f"sync-egress:{port}", headers={"X-Egress": "1"})
+
+    def renew_sandbox_expiration(
+        self, sandbox_id, expires_at: datetime | None
+    ) -> SandboxRenewResponse:
+        self.renew_calls.append((sandbox_id, expires_at))
+        return SandboxRenewResponse(expires_at=expires_at)
 
 
 class _EgressServiceStub:
@@ -836,3 +845,33 @@ def _make_sync_template_sandbox() -> SandboxSync:
         connection_config=ConnectionConfigSync(),
         origin=SandboxOrigin.TEMPLATE,
     )
+
+
+def test_sync_renew_supports_positive_none_and_rejects_non_positive() -> None:
+    svc = _SandboxServiceStub()
+    sbx = SandboxSync(
+        sandbox_id=str(uuid4()),
+        sandbox_service=svc,
+        filesystem_service=_Noop(),
+        command_service=_Noop(),
+        health_service=_Noop(),
+        metrics_service=_Noop(),
+        egress_service=_Noop(),
+        connection_config=ConnectionConfigSync(),
+    )
+
+    before = datetime.now(timezone.utc)
+    positive = sbx.renew(timedelta(seconds=10))
+    after = datetime.now(timezone.utc)
+    assert positive.expires_at is not None
+    assert positive.expires_at.tzinfo is timezone.utc
+    assert before <= positive.expires_at <= after + timedelta(seconds=12)
+
+    cleared = sbx.renew(None)
+    assert cleared.expires_at is None
+    assert svc.renew_calls[1] == (sbx.id, None)
+
+    for invalid in (timedelta(0), timedelta(seconds=-1)):
+        with pytest.raises(InvalidArgumentException):
+            sbx.renew(invalid)
+    assert len(svc.renew_calls) == 2

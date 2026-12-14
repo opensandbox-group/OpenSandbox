@@ -17,7 +17,7 @@ import test from "node:test";
 
 import createClient from "openapi-fetch";
 
-import { SandboxApiException } from "../dist/index.js";
+import { Sandbox, SandboxApiException } from "../dist/index.js";
 import { createLifecycleClient, SandboxesAdapter } from "../dist/internal.js";
 
 test("Resume sends the optional timeout body through the lifecycle client", async () => {
@@ -250,3 +250,87 @@ for (const [name, makeResponse] of [
     });
   });
 }
+
+test("renewSandboxExpiration serializes expiresAt: null and parses null/date responses", async () => {
+  const wireBodies = [];
+  let nextResponseBody = { expiresAt: null };
+  const client = createClient({
+    baseUrl: "http://lifecycle.test",
+    fetch: async (input) => {
+      const request = input instanceof Request ? input : new Request(input);
+      wireBodies.push(await request.text());
+      return new Response(JSON.stringify(nextResponseBody), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+  const adapter = new SandboxesAdapter(client);
+
+  const cleared = await adapter.renewSandboxExpiration("sandbox-1", { expiresAt: null });
+  assert.equal(wireBodies[0], JSON.stringify({ expiresAt: null }));
+  assert.equal(cleared.expiresAt, null);
+
+  nextResponseBody = { expiresAt: "2026-08-20T00:00:00.000Z" };
+  const extended = await adapter.renewSandboxExpiration("sandbox-1", {
+    expiresAt: "2026-08-20T00:00:00.000Z",
+  });
+  assert.equal(wireBodies[1], JSON.stringify({ expiresAt: "2026-08-20T00:00:00.000Z" }));
+  assert.ok(extended.expiresAt instanceof Date);
+  assert.equal(extended.expiresAt.toISOString(), "2026-08-20T00:00:00.000Z");
+});
+
+test("Sandbox.renew supports null for manual cleanup and rejects non-positive or non-finite numbers", async () => {
+  const renewCalls = [];
+  const adapterFactory = {
+    createLifecycleStack() {
+      return {
+        sandboxes: {
+          async getSandboxEndpoint(sandboxId, port) {
+            return { endpoint: `${sandboxId}.internal:${port}`, headers: {} };
+          },
+          async renewSandboxExpiration(sandboxId, body) {
+            renewCalls.push({ sandboxId, body });
+            return {
+              expiresAt: body.expiresAt === null ? null : new Date(body.expiresAt),
+            };
+          },
+        },
+      };
+    },
+    createExecdStack() {
+      return { commands: {}, files: {}, health: { async ping() { return true; } }, metrics: {} };
+    },
+    createEgressStack() {
+      return { egress: {} };
+    },
+  };
+
+  const sandbox = await Sandbox.connect({
+    sandboxId: "sbx-renew",
+    connectionConfig: { domain: "http://127.0.0.1:8080", disableMetrics: true },
+    adapterFactory,
+    skipHealthCheck: true,
+  });
+
+  try {
+    const cleared = await sandbox.renew(null);
+    assert.equal(cleared.expiresAt, null);
+    assert.deepEqual(renewCalls[0], { sandboxId: "sbx-renew", body: { expiresAt: null } });
+
+    const renewed = await sandbox.renew(60);
+    assert.ok(renewed.expiresAt instanceof Date);
+    assert.equal(renewCalls.length, 2);
+    assert.equal(typeof renewCalls[1].body.expiresAt, "string");
+
+    for (const invalid of [0, -1, -0.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      await assert.rejects(
+        sandbox.renew(invalid),
+        /timeoutSeconds must be a positive finite number or null/,
+      );
+    }
+    assert.equal(renewCalls.length, 2);
+  } finally {
+    await sandbox.close();
+  }
+});

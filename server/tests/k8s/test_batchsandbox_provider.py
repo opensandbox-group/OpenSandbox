@@ -1517,6 +1517,22 @@ spec:
         call_kwargs = mock_k8s_client.patch_custom_object.call_args.kwargs
         assert call_kwargs["body"] == {"spec": {"expireTime": "2025-12-31T00:00:00+00:00"}}
 
+    def test_update_expiration_none_clears_expire_time(
+        self, mock_k8s_client, mock_batchsandbox_list_response
+    ):
+        provider = BatchSandboxProvider(mock_k8s_client)
+        mock_k8s_client.get_custom_object.return_value = mock_batchsandbox_list_response["items"][0]
+
+        provider.update_expiration("test-id", "test-ns", None)
+
+        call_kwargs = mock_k8s_client.patch_custom_object.call_args.kwargs
+        assert call_kwargs["body"] == {"spec": {"expireTime": None}}
+
+    def test_expired_status_is_none_when_expire_time_cleared(self):
+        provider = BatchSandboxProvider(MagicMock())
+        assert provider._expired_status({"spec": {"expireTime": None}}) is None
+        assert provider._expired_status({"spec": {}}) is None
+
     def test_get_expiration_parses_iso_format(self):
         provider = BatchSandboxProvider(MagicMock())
         workload = {"spec": {"expireTime": "2025-12-31T10:00:00+00:00"}}

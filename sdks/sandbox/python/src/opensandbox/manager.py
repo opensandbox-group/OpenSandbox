@@ -27,6 +27,7 @@ from typing import Literal
 from opensandbox._httpx import aclose_services
 from opensandbox.adapters.factory import AdapterFactory
 from opensandbox.config import ConnectionConfig
+from opensandbox.exceptions import InvalidArgumentException
 from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
 from opensandbox.models.sandboxes import (
     CreateSnapshotRequest,
@@ -238,20 +239,35 @@ class SandboxManager:
         logger.info(f"Sandbox deletion accepted: {sandbox_id}")
 
     async def renew_sandbox(
-        self, sandbox_id: str, timeout: timedelta
+        self, sandbox_id: str, timeout: timedelta | None
     ) -> SandboxRenewResponse:
         """
-        Renew expiration time for a single sandbox.
+        Renew expiration time for a single sandbox, or pass None for manual cleanup.
 
-        The new expiration time will be set to the current time plus the provided duration.
+        When a positive duration is provided, the new expiration time is set to the
+        current time plus that duration. Passing None clears automatic expiration
+        and transitions the sandbox to manual cleanup mode.
 
         Args:
             sandbox_id: Sandbox ID to renew
-            timeout: Duration to add to the current time to set the new expiration
+            timeout: Duration to add to the current time to set the new expiration,
+                or None to disable automatic expiration (manual cleanup mode)
 
         Raises:
+            InvalidArgumentException: if timeout is non-positive
             SandboxException: if the operation fails
         """
+        if timeout is None:
+            logger.info(
+                f"Clearing automatic expiration for sandbox {sandbox_id} (manual cleanup mode)"
+            )
+            return await self._sandbox_service.renew_sandbox_expiration(
+                sandbox_id, None
+            )
+        if timeout <= timedelta(0):
+            raise InvalidArgumentException(
+                f"timeout must be a positive timedelta or None, got {timeout}"
+            )
         # Use timezone-aware UTC datetime to avoid cross-timezone ambiguity.
         new_expiration = datetime.now(timezone.utc) + timeout
         logger.info(f"Renew expiration for sandbox {sandbox_id} to {new_expiration}")

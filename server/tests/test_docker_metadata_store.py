@@ -219,6 +219,20 @@ class TestDockerMetadataStore:
         store.set_expiration("sbx-001", expires_at)
 
         assert store.get_expiration("sbx-001") == expires_at.isoformat()
+        assert store.is_manual_cleanup("sbx-001") is False
+
+    def test_set_expiration_none_persists_manual_cleanup_override(self, tmp_path: Path):
+        root = tmp_path / "metadata"
+        store1 = DockerMetadataStore(root=root)
+        store1.set_expiration("sbx-001", datetime(2030, 1, 1, tzinfo=timezone.utc))
+        store1.set_expiration("sbx-001", None)
+
+        store2 = DockerMetadataStore(root=root)
+        assert store2.is_manual_cleanup("sbx-001") is True
+        assert store2.get_expiration("sbx-001") is None
+
+        store2.delete("sbx-001")
+        assert store2.is_manual_cleanup("sbx-001") is False
 
     def test_delete_removes_expiration_override_file(self, tmp_path: Path):
         store = self._make_store(tmp_path)

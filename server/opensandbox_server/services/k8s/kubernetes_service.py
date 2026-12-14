@@ -1789,12 +1789,16 @@ class KubernetesSandboxService(
         extend_only: bool = False,
     ) -> RenewSandboxExpirationResponse:
         """
-        Renew sandbox expiration time.
+        Renew or clear sandbox expiration time.
 
-        Persists the new expiration via the workload provider
+        Persists the updated expiration via the workload provider
         (BatchSandbox spec.expireTime or Sandbox spec.shutdownTime).
         """
-        new_expiration = ensure_future_expiration(request.expires_at)
+        new_expiration = (
+            None
+            if request.expires_at is None
+            else ensure_future_expiration(request.expires_at)
+        )
 
         try:
             ns = self._resolve_namespace_for_lookup(sandbox_id)
@@ -1815,6 +1819,19 @@ class KubernetesSandboxService(
                 )
 
             current_expiration = self.workload_provider.get_expiration(workload)
+            if new_expiration is None:
+                if current_expiration is None:
+                    return RenewSandboxExpirationResponse(expires_at=None)
+                self.workload_provider.update_expiration(
+                    sandbox_id=sandbox_id,
+                    namespace=ns,
+                    expires_at=None,
+                )
+                logger.info(
+                    f"Cleared sandbox {sandbox_id} expiration (manual cleanup enabled)"
+                )
+                return RenewSandboxExpirationResponse(expires_at=None)
+
             if current_expiration is None:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
@@ -1834,15 +1851,14 @@ class KubernetesSandboxService(
                     namespace=ns,
                     expires_at=new_expiration,
                 )
-            
             logger.info(
                 f"Renewed sandbox {sandbox_id} expiration to {new_expiration}"
             )
-            
+
             return RenewSandboxExpirationResponse(
                 expires_at=new_expiration
             )
-            
+
         except HTTPException:
             raise
         except Exception as e:

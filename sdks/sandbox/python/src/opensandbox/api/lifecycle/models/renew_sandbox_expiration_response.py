@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import datetime
 from collections.abc import Mapping
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 from attrs import define as _attrs_define
 from dateutil.parser import isoparse
@@ -30,15 +30,20 @@ T = TypeVar("T", bound="RenewSandboxExpirationResponse")
 class RenewSandboxExpirationResponse:
     """
     Attributes:
-        expires_at (datetime.datetime): The new absolute expiration time in UTC (RFC 3339 format).
+        expires_at (datetime.datetime | None): The new absolute expiration time in UTC (RFC 3339 format), or `null`
+            when automatic expiration has been cleared (manual cleanup mode).
 
             Example: "2025-11-16T14:30:45Z"
     """
 
-    expires_at: datetime.datetime
+    expires_at: datetime.datetime | None
 
     def to_dict(self) -> dict[str, Any]:
-        expires_at = self.expires_at.isoformat()
+        expires_at: None | str
+        if isinstance(self.expires_at, datetime.datetime):
+            expires_at = self.expires_at.isoformat()
+        else:
+            expires_at = self.expires_at
 
         field_dict: dict[str, Any] = {}
 
@@ -53,7 +58,21 @@ class RenewSandboxExpirationResponse:
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         d = dict(src_dict)
-        expires_at = isoparse(d.pop("expiresAt"))
+
+        def _parse_expires_at(data: object) -> datetime.datetime | None:
+            if data is None:
+                return data
+            try:
+                if not isinstance(data, str):
+                    raise TypeError()
+                expires_at_type_0 = isoparse(data)
+
+                return expires_at_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(datetime.datetime | None, data)
+
+        expires_at = _parse_expires_at(d.pop("expiresAt"))
 
         renew_sandbox_expiration_response = cls(
             expires_at=expires_at,

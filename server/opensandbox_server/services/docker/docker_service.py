@@ -384,15 +384,23 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 timer.cancel()
             self._sandbox_expirations.pop(sandbox_id, None)
 
-    @staticmethod
-    def _has_manual_cleanup(labels: Dict[str, str]) -> bool:
-        return labels.get(SANDBOX_MANUAL_CLEANUP_LABEL, "").lower() == "true"
+    def _has_manual_cleanup(
+        self,
+        labels: Dict[str, str],
+        sandbox_id: Optional[str] = None,
+    ) -> bool:
+        if labels.get(SANDBOX_MANUAL_CLEANUP_LABEL, "").lower() == "true":
+            return True
+        resolved_id = sandbox_id or labels.get(SANDBOX_ID_LABEL)
+        return bool(resolved_id and self._metadata_store.is_manual_cleanup(resolved_id))
 
     def _get_tracked_expiration(
         self,
         sandbox_id: str,
         labels: Dict[str, str],
     ) -> Optional[datetime]:
+        if self._has_manual_cleanup(labels, sandbox_id):
+            return None
         with self._expiration_lock:
             tracked = self._sandbox_expirations.get(sandbox_id)
         if tracked:
@@ -440,6 +448,11 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     logger.info(
                         f"Sandbox {sandbox_id} expiration was renewed; skipping retry."
                     )
+                elif self._metadata_store.is_manual_cleanup(sandbox_id):
+                    self._remove_expiration_tracking(sandbox_id)
+                    logger.info(
+                        f"Sandbox {sandbox_id} has manual cleanup enabled; skipping retry."
+                    )
                 else:
                     logger.warning(
                         f"Failed to fetch sandbox {sandbox_id} for expiration: {exc.detail} — "
@@ -455,6 +468,12 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             return
 
         labels = container.attrs.get("Config", {}).get("Labels") or {}
+        if self._has_manual_cleanup(labels, sandbox_id):
+            self._remove_expiration_tracking(sandbox_id)
+            logger.info(
+                f"Sandbox {sandbox_id} has manual cleanup enabled; aborting expiration."
+            )
+            return
         current_expires = self._get_tracked_expiration(sandbox_id, labels)
         if current_expires and current_expires > datetime.now(timezone.utc):
             self._schedule_expiration(sandbox_id, current_expires, update_expiration=False)
@@ -569,7 +588,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
 
             expires_at = self._get_tracked_expiration(sandbox_id, labels)
             if expires_at is None:
-                if self._has_manual_cleanup(labels):
+                if self._has_manual_cleanup(labels, sandbox_id):
                     restored += 1
                     continue
                 logger.warning(
@@ -1629,10 +1648,31 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         extend_only: bool,
     ) -> RenewSandboxExpirationResponse:
         container = self._get_container_by_sandbox_id(sandbox_id)
+        labels = container.attrs.get("Config", {}).get("Labels") or {}
+
+        if request.expires_at is None:
+            if self._has_manual_cleanup(labels, sandbox_id):
+                self._remove_expiration_tracking(sandbox_id)
+                return RenewSandboxExpirationResponse(expires_at=None)
+            try:
+                self._metadata_store.set_expiration(sandbox_id, None)
+            except OSError as exc:
+                logger.error(
+                    f"Failed to persist manual cleanup override for sandbox {sandbox_id}: {exc}"
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail={
+                        "code": SandboxErrorCodes.INTERNAL_ERROR,
+                        "message": f"Failed to persist expiration update for sandbox {sandbox_id}.",
+                    },
+                ) from exc
+            self._remove_expiration_tracking(sandbox_id)
+            return RenewSandboxExpirationResponse(expires_at=None)
+
         new_expiration = ensure_future_expiration(request.expires_at)
 
-        labels = container.attrs.get("Config", {}).get("Labels") or {}
-        if self._has_manual_cleanup(labels):
+        if self._has_manual_cleanup(labels, sandbox_id):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={

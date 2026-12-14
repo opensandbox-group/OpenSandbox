@@ -366,7 +366,7 @@ export class SandboxesAdapter implements Sandboxes {
     }
     return {
       ...(raw ?? {}),
-      expiresAt: raw?.expiresAt ? this.parseIsoDate("expiresAt", raw.expiresAt) : undefined,
+      expiresAt: this.parseOptionalIsoDate("expiresAt", raw.expiresAt),
     } as RenewSandboxExpirationResponse;
   }
 

@@ -129,12 +129,19 @@ def sync_detailed(
     client: AuthenticatedClient | Client,
     body: RenewSandboxExpirationRequest,
 ) -> Response[ErrorResponse | RenewSandboxExpirationResponse]:
-    """Renew sandbox expiration
+    r"""Renew sandbox expiration
 
-     Set the absolute expiration time of a sandbox to the supplied future timestamp.
-    This may shorten, preserve, or extend the current expiration.
-    The server configuration `server.max_sandbox_timeout_seconds` applies only
-    to `timeout` on creation and does not limit this operation.
+     Set the absolute expiration time of a sandbox to the supplied future timestamp,
+    or pass `null` to clear automatic expiration and transition the sandbox to manual
+    cleanup mode (aligned with `timeout: null` at creation).
+    When a future timestamp is supplied, this may shorten, preserve, or extend the
+    current expiration; the server configuration `server.max_sandbox_timeout_seconds`
+    applies only to `timeout` on creation and does not limit this operation.
+    Clearing expiration on a sandbox that already uses manual cleanup is idempotent
+    and returns `200` with `{\"expiresAt\": null}`. Setting a future timestamp on a
+    manual-cleanup sandbox is rejected with `409 Conflict`.
+    Note: manual cleanup support is runtime-dependent; backends that do not support
+    non-expiring sandboxes reject `expiresAt: null`.
 
     Args:
         sandbox_id (str):
@@ -166,12 +173,19 @@ def sync(
     client: AuthenticatedClient | Client,
     body: RenewSandboxExpirationRequest,
 ) -> ErrorResponse | RenewSandboxExpirationResponse | None:
-    """Renew sandbox expiration
+    r"""Renew sandbox expiration
 
-     Set the absolute expiration time of a sandbox to the supplied future timestamp.
-    This may shorten, preserve, or extend the current expiration.
-    The server configuration `server.max_sandbox_timeout_seconds` applies only
-    to `timeout` on creation and does not limit this operation.
+     Set the absolute expiration time of a sandbox to the supplied future timestamp,
+    or pass `null` to clear automatic expiration and transition the sandbox to manual
+    cleanup mode (aligned with `timeout: null` at creation).
+    When a future timestamp is supplied, this may shorten, preserve, or extend the
+    current expiration; the server configuration `server.max_sandbox_timeout_seconds`
+    applies only to `timeout` on creation and does not limit this operation.
+    Clearing expiration on a sandbox that already uses manual cleanup is idempotent
+    and returns `200` with `{\"expiresAt\": null}`. Setting a future timestamp on a
+    manual-cleanup sandbox is rejected with `409 Conflict`.
+    Note: manual cleanup support is runtime-dependent; backends that do not support
+    non-expiring sandboxes reject `expiresAt: null`.
 
     Args:
         sandbox_id (str):
@@ -198,12 +212,19 @@ async def asyncio_detailed(
     client: AuthenticatedClient | Client,
     body: RenewSandboxExpirationRequest,
 ) -> Response[ErrorResponse | RenewSandboxExpirationResponse]:
-    """Renew sandbox expiration
+    r"""Renew sandbox expiration
 
-     Set the absolute expiration time of a sandbox to the supplied future timestamp.
-    This may shorten, preserve, or extend the current expiration.
-    The server configuration `server.max_sandbox_timeout_seconds` applies only
-    to `timeout` on creation and does not limit this operation.
+     Set the absolute expiration time of a sandbox to the supplied future timestamp,
+    or pass `null` to clear automatic expiration and transition the sandbox to manual
+    cleanup mode (aligned with `timeout: null` at creation).
+    When a future timestamp is supplied, this may shorten, preserve, or extend the
+    current expiration; the server configuration `server.max_sandbox_timeout_seconds`
+    applies only to `timeout` on creation and does not limit this operation.
+    Clearing expiration on a sandbox that already uses manual cleanup is idempotent
+    and returns `200` with `{\"expiresAt\": null}`. Setting a future timestamp on a
+    manual-cleanup sandbox is rejected with `409 Conflict`.
+    Note: manual cleanup support is runtime-dependent; backends that do not support
+    non-expiring sandboxes reject `expiresAt: null`.
 
     Args:
         sandbox_id (str):
@@ -233,12 +254,19 @@ async def asyncio(
     client: AuthenticatedClient | Client,
     body: RenewSandboxExpirationRequest,
 ) -> ErrorResponse | RenewSandboxExpirationResponse | None:
-    """Renew sandbox expiration
+    r"""Renew sandbox expiration
 
-     Set the absolute expiration time of a sandbox to the supplied future timestamp.
-    This may shorten, preserve, or extend the current expiration.
-    The server configuration `server.max_sandbox_timeout_seconds` applies only
-    to `timeout` on creation and does not limit this operation.
+     Set the absolute expiration time of a sandbox to the supplied future timestamp,
+    or pass `null` to clear automatic expiration and transition the sandbox to manual
+    cleanup mode (aligned with `timeout: null` at creation).
+    When a future timestamp is supplied, this may shorten, preserve, or extend the
+    current expiration; the server configuration `server.max_sandbox_timeout_seconds`
+    applies only to `timeout` on creation and does not limit this operation.
+    Clearing expiration on a sandbox that already uses manual cleanup is idempotent
+    and returns `200` with `{\"expiresAt\": null}`. Setting a future timestamp on a
+    manual-cleanup sandbox is rejected with `409 Conflict`.
+    Note: manual cleanup support is runtime-dependent; backends that do not support
+    non-expiring sandboxes reject `expiresAt: null`.
 
     Args:
         sandbox_id (str):

@@ -325,23 +325,36 @@ class Sandbox:
         """
         return await self._diagnostics_service.get_events(self.id, scope)
 
-    async def renew(self, timeout: timedelta) -> SandboxRenewResponse:
+    async def renew(self, timeout: timedelta | None) -> SandboxRenewResponse:
         """
-        Set the sandbox expiration time.
+        Set the sandbox expiration time, or pass None for manual cleanup mode.
 
-        The new expiration time will be set to the current time plus the provided duration.
-        This may shorten or extend the remaining lifetime. The creation-time
-        server timeout limit does not apply.
+        When a positive duration is provided, the new expiration time is set to the
+        current time plus that duration (this may shorten or extend the remaining
+        lifetime; the creation-time server timeout limit does not apply).
+        Passing None clears automatic expiration and transitions the sandbox to
+        manual cleanup mode.
 
         Args:
-            timeout: Duration to add to the current time to set the new expiration
+            timeout: Duration to add to the current time to set the new expiration,
+                or None to disable automatic expiration (manual cleanup mode)
 
         Returns:
-            Renew response including the new expiration time.
+            Renew response including the new expiration time, or None for manual cleanup.
 
         Raises:
+            InvalidArgumentException: if timeout is non-positive
             SandboxException: if the operation fails
         """
+        if timeout is None:
+            logger.info(
+                f"Clearing sandbox {self.id} automatic expiration (manual cleanup mode)"
+            )
+            return await self._sandbox_service.renew_sandbox_expiration(self.id, None)
+        if timeout <= timedelta(0):
+            raise InvalidArgumentException(
+                f"timeout must be a positive timedelta or None, got {timeout}"
+            )
         # Use timezone-aware UTC datetime to avoid cross-timezone ambiguity.
         new_expiration = datetime.now(timezone.utc) + timeout
         logger.info(

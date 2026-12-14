@@ -476,6 +476,15 @@ spec:
         call_kwargs = mock_k8s_client.patch_custom_object.call_args.kwargs
         assert call_kwargs["body"] == {"spec": {"shutdownTime": "2025-12-31T00:00:00+00:00"}}
 
+    def test_update_expiration_none_clears_shutdown_time(self, mock_k8s_client):
+        provider = AgentSandboxProvider(mock_k8s_client)
+        mock_k8s_client.get_custom_object.return_value = {"metadata": {"name": "sandbox-test-id"}}
+
+        provider.update_expiration("test-id", "test-ns", None)
+
+        call_kwargs = mock_k8s_client.patch_custom_object.call_args.kwargs
+        assert call_kwargs["body"] == {"spec": {"shutdownTime": None}}
+
     def test_get_expiration_parses_z_suffix(self):
         provider = AgentSandboxProvider(MagicMock())
         workload = {"spec": {"shutdownTime": "2025-12-31T10:00:00Z"}}

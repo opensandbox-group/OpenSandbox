@@ -373,3 +373,21 @@ def test_single_tenant_ignores_observed_namespace(k8s_service, mock_workload):
     }
     assert probed == {k8s_service.namespace}
     k8s_service.workload_provider.list_workloads_all_namespaces.assert_not_called()
+
+
+def test_renew_intent_skips_sandbox_with_cleared_expiration(k8s_service, mock_workload):
+    """After expiresAt: null clears automatic expiration, access renew must no-op cleanly."""
+    _stage_running_sandbox(k8s_service, mock_workload, namespace=k8s_service.namespace)
+    k8s_service.workload_provider.get_expiration.return_value = None
+
+    extension_service = MagicMock()
+    extension_service.get_access_renew_extend_seconds.return_value = 600
+    controller = AccessRenewController(k8s_service, extension_service)
+
+    ok = controller._try_renew_sync(
+        "manual-cleanup-sbx", source=RENEW_SOURCE_REDIS_QUEUE, namespace=None
+    )
+
+    assert ok is False
+    k8s_service.workload_provider.update_expiration.assert_not_called()
+    extension_service.get_access_renew_extend_seconds.assert_not_called()

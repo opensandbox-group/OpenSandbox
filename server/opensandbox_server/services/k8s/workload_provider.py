@@ -165,8 +165,10 @@ class WorkloadProvider(ABC):
         """
         return []
     
-    def update_expiration(self, sandbox_id: str, namespace: str, expires_at: datetime) -> None:
-        """Set the absolute deadline requested by a manual renewal."""
+    def update_expiration(
+        self, sandbox_id: str, namespace: str, expires_at: Optional[datetime]
+    ) -> None:
+        """Set the absolute deadline requested by a manual renewal, or clear it when None."""
         workload = self.get_workload(sandbox_id, namespace)
         if not workload:
             raise ApiException(status=404, reason=f"Sandbox {sandbox_id} not found")
@@ -229,12 +231,16 @@ class WorkloadProvider(ABC):
         self,
         name: str,
         namespace: str,
-        expires_at: datetime,
+        expires_at: Optional[datetime],
         resource_version: Optional[str] = None,
     ) -> None:
         if self.expiration_field is None:
             raise NotImplementedError("Implement update_expiration or set expiration_field")
-        body = {"spec": {self.expiration_field: expires_at.isoformat()}}
+        body: Dict[str, Any] = {
+            "spec": {
+                self.expiration_field: expires_at.isoformat() if expires_at is not None else None
+            }
+        }
         if resource_version is not None:
             body["metadata"] = {"resourceVersion": resource_version}
         self.k8s_client.patch_custom_object(

@@ -2136,6 +2136,40 @@ class TestKubernetesSandboxServiceRenew:
             == "Sandbox test-sandbox-id does not have automatic expiration enabled."
         )
 
+    def test_renew_expiration_null_clears_ttl_expiration(self, k8s_service):
+        from opensandbox_server.api.schema import RenewSandboxExpirationRequest
+
+        k8s_service.workload_provider.get_workload.return_value = MagicMock()
+        k8s_service.workload_provider.get_expiration.return_value = (
+            datetime.now(timezone.utc) + timedelta(hours=1)
+        )
+
+        response = k8s_service.renew_expiration(
+            "test-sandbox-id",
+            RenewSandboxExpirationRequest(expiresAt=None),
+        )
+
+        assert response.expires_at is None
+        k8s_service.workload_provider.update_expiration.assert_called_once_with(
+            sandbox_id="test-sandbox-id",
+            namespace=k8s_service.namespace,
+            expires_at=None,
+        )
+
+    def test_renew_expiration_null_is_idempotent_for_manual_cleanup_sandbox(self, k8s_service):
+        from opensandbox_server.api.schema import RenewSandboxExpirationRequest
+
+        k8s_service.workload_provider.get_workload.return_value = MagicMock()
+        k8s_service.workload_provider.get_expiration.return_value = None
+
+        response = k8s_service.renew_expiration(
+            "test-sandbox-id",
+            RenewSandboxExpirationRequest(expiresAt=None),
+        )
+
+        assert response.expires_at is None
+        k8s_service.workload_provider.update_expiration.assert_not_called()
+
 class TestGetSandbox:
 
     @pytest.mark.parametrize(
