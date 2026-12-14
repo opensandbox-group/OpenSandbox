@@ -86,7 +86,7 @@ func TestFastSandboxHTTPOriginUnixAdmission(t *testing.T) {
 	prior.Revision.DecisionEpoch++
 	require.Equal(t, http.StatusForbidden, call(prior, h.SessionToken))
 	require.Equal(t, dnsproxy.HTTPOriginDenied, s.checkHTTPOrigin(os.Getpid()+1, "Bearer "+h.SessionToken, check))
-	for _, lock := range []sync.Locker{&s.policyCommitMu, &s.mu} {
+	for _, lock := range []sync.Locker{&s.policyCommitMu, s.subjectCommitLock(check.Subject), &s.mu} {
 		func() {
 			lock.Lock()
 			defer lock.Unlock()
@@ -94,6 +94,16 @@ func TestFastSandboxHTTPOriginUnixAdmission(t *testing.T) {
 		}()
 		require.Equal(t, http.StatusNoContent, call(check, h.SessionToken))
 	}
+	func() {
+		// A same-subject commit holds only the overlay read lock and its stripe.
+		s.policyCommitMu.RLock()
+		defer s.policyCommitMu.RUnlock()
+		stripe := s.subjectCommitLock(check.Subject)
+		stripe.Lock()
+		defer stripe.Unlock()
+		require.Equal(t, http.StatusServiceUnavailable, call(check, h.SessionToken))
+	}()
+	require.Equal(t, http.StatusNoContent, call(check, h.SessionToken))
 	setNXDOMAIN(true)
 	reply, _, err := new(dns.Client).Exchange(new(dns.Msg).SetQuestion("api.example.com.", dns.TypeA), addr)
 	require.NoError(t, err)

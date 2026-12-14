@@ -157,10 +157,13 @@ func (s *fastSandboxPolicyServer) checkHTTPOrigin(pid int, authorization string,
 	if pid <= 0 || authorization == "" {
 		return dnsproxy.HTTPOriginDenied
 	}
-	if !s.policyCommitMu.TryRLock() {
+	// Per-subject Policy and Vault commits hold only the overlay read lock and
+	// their own commit stripe, so a busy check must test both.
+	unlockCommit, policyStable := s.tryRLockSubjectCommit(check.Subject)
+	if !policyStable {
 		return dnsproxy.HTTPOriginBusy
 	}
-	defer s.policyCommitMu.RUnlock()
+	defer unlockCommit()
 	live, ok := s.reg.Resolve(subject.SubjectKey{SourceIP: check.Source})
 	if !ok || live != check.Subject {
 		return dnsproxy.HTTPOriginDenied
