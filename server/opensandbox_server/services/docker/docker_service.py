@@ -314,18 +314,24 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         **expire_kwargs,
     ) -> None:
         """Replace a timer while the caller holds this sandbox's lifecycle lock."""
+        delay = max(0.0, (expires_at - datetime.now(timezone.utc)).total_seconds())
+        interval = min(delay, TIMEOUT_MAX)
+
         def expire_if_current() -> None:
             # cancel() cannot stop a callback already waiting for the lifecycle lock.
             with self._sandbox_lifecycle_lock(sandbox_id):
                 with self._expiration_lock:
                     if self._expiration_timers.get(sandbox_id) is not timer:
                         return
+                # A capped wait can end before expiry even when Docker is unavailable.
+                if interval < delay and expires_at > datetime.now(timezone.utc):
+                    self._schedule_expiration(
+                        sandbox_id, expires_at, update_expiration=False, **expire_kwargs
+                    )
+                    return
                 self._expire_sandbox_locked(sandbox_id, **expire_kwargs)
 
-        # Long waits can overflow the platform lock timeout. The callback
-        # rechecks the actual deadline and reschedules if it is still ahead.
-        delay = max(0.0, (expires_at - datetime.now(timezone.utc)).total_seconds())
-        timer = Timer(min(delay, TIMEOUT_MAX), expire_if_current)
+        timer = Timer(interval, expire_if_current)
         timer.daemon = True
         timer.start()
         if persist:
