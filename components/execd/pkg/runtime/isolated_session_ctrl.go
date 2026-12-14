@@ -1317,16 +1317,20 @@ func validateNormalizedCreate(opts *IsolatedSessionOptions) error {
 	return nil
 }
 
-// validateBindMountStack rejects bind destinations whose mount-stack
-// visibility would disagree with the files view's longest-prefix routing:
+// validateBindMountStack rejects mount combinations whose bwrap mount-stack
+// precedence would bypass overlay permissions, shadow earlier mounts, or
+// disagree with the files view's longest-prefix routing:
 //
 //   - duplicate bind destinations (bwrap exposes the last, the router the
 //     first),
-//   - a destination that is a strict ancestor of another mount (bwrap's
+//   - a bind destination that is a strict ancestor of another mount (bwrap's
 //     later mount hides the earlier subtree; the router would pick the
 //     deeper mount),
-//   - a destination under the trusted base mounts (/run, /dev, /proc),
-//     which bwrap always mounts last.
+//   - an extra_writable path at "/", equal to a non-rw overlay (bwrap's later
+//     --bind upgrades ro/overlay to live host rw while files keeps serving the
+//     overlay), or a strict ancestor of any overlay (shadowing the subtree),
+//   - any overlay, extra_writable, or bind destination under the trusted base
+//     mounts (/run, /dev, /proc), which bwrap always mounts last.
 //
 // A bind destination exactly equal to an overlay or extra_writable path is
 // allowed: the bind is applied later and wins in both the namespace and
@@ -1336,6 +1340,20 @@ func validateBindMountStack(
 	extraWritable []string,
 	binds []isolation.BindMount,
 ) error {
+	for _, ov := range overlays {
+		ovPath := filepath.Clean(ov.Path)
+		if base, ok := underTrustedBaseMount(ovPath); ok {
+			return fmt.Errorf(
+				"overlay %q is shadowed by the trusted base mount %q; not allowed",
+				ov.Path, base,
+			)
+		}
+	}
+
+	if err := validateExtraWritableStack(overlays, extraWritable); err != nil {
+		return err
+	}
+
 	bindDests := make([]string, 0, len(binds))
 	for _, b := range binds {
 		dest := b.Dest
@@ -1376,22 +1394,83 @@ func validateBindMountStack(
 				)
 			}
 		}
-		for _, base := range trustedBaseMounts {
-			if dest == base || strings.HasPrefix(dest, base+"/") {
-				return fmt.Errorf(
-					"binds dest %q is shadowed by the trusted base mount %q",
-					dest, base,
-				)
+		if base, ok := underTrustedBaseMount(dest); ok {
+			return fmt.Errorf(
+				"binds dest %q is shadowed by the trusted base mount %q",
+				dest, base,
+			)
+		}
+	}
+	return nil
+}
+
+func validateExtraWritableStack(overlays []IsolatedOverlayOptions, extraWritable []string) error {
+	for _, p := range extraWritable {
+		extra := filepath.Clean(p)
+		if extra == "/" {
+			return fmt.Errorf("extra_writable %q would shadow the namespace root; not allowed", p)
+		}
+		if base, ok := underTrustedBaseMount(extra); ok {
+			return fmt.Errorf(
+				"extra_writable %q is shadowed by the trusted base mount %q; not allowed",
+				p, base,
+			)
+		}
+		for _, ov := range overlays {
+			if err := validateExtraWritableAgainstOverlay(p, extra, ov); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
 }
 
+func validateExtraWritableAgainstOverlay(rawExtra, cleanedExtra string, ov IsolatedOverlayOptions) error {
+	ovCleaned := filepath.Clean(ov.Path)
+	candidates := []string{ovCleaned}
+	if ovResolved := resolveSymlinks(ovCleaned); ovResolved != ovCleaned {
+		candidates = append(candidates, ovResolved)
+	}
+	mode := isolation.WorkspaceMode(ov.Mode)
+	if mode == "" {
+		mode = isolation.WorkspaceOverlay
+	}
+	for _, ovPath := range candidates {
+		if pathIsStrictAncestor(cleanedExtra, ovPath) {
+			return fmt.Errorf(
+				"extra_writable %q shadows overlay mount %q; ancestor extra_writable paths are not allowed",
+				rawExtra, ov.Path,
+			)
+		}
+		if cleanedExtra == ovPath && mode != isolation.WorkspaceRW {
+			return fmt.Errorf(
+				"extra_writable %q shadows mount %q (mode %s); equal extra_writable is not allowed (use binds or mode %q)",
+				rawExtra, ov.Path, mode, isolation.WorkspaceRW,
+			)
+		}
+	}
+	return nil
+}
+
+func underTrustedBaseMount(cleaned string) (string, bool) {
+	for _, base := range trustedBaseMounts {
+		if cleaned == base || strings.HasPrefix(cleaned, base+"/") {
+			return base, true
+		}
+	}
+	return "", false
+}
+
 // pathIsStrictAncestor reports whether ancestor is a proper path prefix of
 // descendant (equal paths are not a strict ancestor relation).
 func pathIsStrictAncestor(ancestor, descendant string) bool {
-	return ancestor != descendant && strings.HasPrefix(descendant, ancestor+"/")
+	if ancestor == descendant {
+		return false
+	}
+	if ancestor == "/" {
+		return descendant != "/"
+	}
+	return strings.HasPrefix(descendant, ancestor+"/")
 }
 
 // resolveSymlinks returns the real path of p with symlinks resolved. Because p

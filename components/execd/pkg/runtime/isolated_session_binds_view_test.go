@@ -450,6 +450,67 @@ func TestValidateBindMountStack(t *testing.T) {
 			overlays: []IsolatedOverlayOptions{{Path: "/workspace"}},
 			binds:    []BindMountSpec{{source: "/a", dest: "/mnt/data"}},
 		},
+		{
+			name:        "extra_writable equal to ro overlay rejected",
+			overlays:    []IsolatedOverlayOptions{{Path: "/workspace", Mode: "ro"}},
+			extra:       []string{"/workspace"},
+			wantFailure: "(mode ro)",
+		},
+		{
+			name:        "extra_writable equal to overlay-mode mount rejected",
+			overlays:    []IsolatedOverlayOptions{{Path: "/workspace", Mode: "overlay"}},
+			extra:       []string{"/workspace"},
+			wantFailure: "(mode overlay)",
+		},
+		{
+			name:        "extra_writable equal to default-mode overlay rejected",
+			overlays:    []IsolatedOverlayOptions{{Path: "/workspace"}},
+			extra:       []string{"/workspace"},
+			wantFailure: "(mode overlay)",
+		},
+		{
+			name:     "extra_writable equal to rw overlay allowed",
+			overlays: []IsolatedOverlayOptions{{Path: "/workspace", Mode: "rw"}},
+			extra:    []string{"/workspace"},
+		},
+		{
+			name:     "extra_writable inside rw overlay allowed",
+			overlays: []IsolatedOverlayOptions{{Path: "/workspace", Mode: "rw"}},
+			extra:    []string{"/workspace/cache"},
+		},
+		{
+			name:     "extra_writable inside root overlay allowed",
+			overlays: []IsolatedOverlayOptions{{Path: "/", Mode: "overlay"}},
+			extra:    []string{"/data"},
+		},
+		{
+			name:        "extra_writable ancestor of overlay rejected",
+			overlays:    []IsolatedOverlayOptions{{Path: "/workspace/secrets", Mode: "ro"}},
+			extra:       []string{"/workspace"},
+			wantFailure: "shadows overlay mount",
+		},
+		{
+			name:        "extra_writable at root rejected",
+			overlays:    []IsolatedOverlayOptions{{Path: "/workspace", Mode: "rw"}},
+			extra:       []string{"/"},
+			wantFailure: "shadow the namespace root",
+		},
+		{
+			name:        "extra_writable under /run rejected",
+			overlays:    []IsolatedOverlayOptions{{Path: "/workspace", Mode: "rw"}},
+			extra:       []string{"/run/secrets"},
+			wantFailure: "trusted base mount",
+		},
+		{
+			name:        "overlay under /run rejected",
+			overlays:    []IsolatedOverlayOptions{{Path: "/run/work", Mode: "overlay"}},
+			wantFailure: "trusted base mount",
+		},
+		{
+			name:        "overlay at /dev rejected",
+			overlays:    []IsolatedOverlayOptions{{Path: "/dev", Mode: "rw"}},
+			wantFailure: "trusted base mount",
+		},
 	}
 
 	for _, tc := range cases {
@@ -630,4 +691,57 @@ func TestNewMergedView_TmpMountRootRemovalRejected(t *testing.T) {
 	if err := view.Remove("/tmp/f.txt"); err != nil {
 		t.Fatalf("child removal = %v, want nil", err)
 	}
+}
+
+func TestCreateIsolatedSession_ExtraWritableOverlayOverlapRejected(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsDir := filepath.Join(base, "ws")
+	nestedDir := filepath.Join(wsDir, "secrets")
+	for _, dir := range []string{wsDir, nestedDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runner := newTestRunner(t)
+	runner.allowedWritable = []string{base}
+
+	for _, mode := range []string{"", "ro", "overlay"} {
+		t.Run("equal_"+mode, func(t *testing.T) {
+			_, err := runner.CreateIsolatedSession(&IsolatedSessionOptions{
+				Profile:       string(isolation.ProfileBalanced),
+				Overlays:      []IsolatedOverlayOptions{{Path: wsDir, Mode: mode}},
+				ExtraWritable: []string{wsDir},
+			})
+			if err == nil || !strings.Contains(err.Error(), "not allowed") {
+				t.Fatalf("CreateIsolatedSession error = %v, want not allowed", err)
+			}
+		})
+	}
+
+	t.Run("ancestor_shadows_nested_ro", func(t *testing.T) {
+		_, err := runner.CreateIsolatedSession(&IsolatedSessionOptions{
+			Profile: string(isolation.ProfileBalanced),
+			Overlays: []IsolatedOverlayOptions{
+				{Path: wsDir, Mode: "rw"},
+				{Path: nestedDir, Mode: "ro"},
+			},
+			ExtraWritable: []string{wsDir},
+		})
+		if err == nil || !strings.Contains(err.Error(), "shadows overlay mount") {
+			t.Fatalf("CreateIsolatedSession error = %v, want shadows overlay mount", err)
+		}
+	})
+
+	t.Run("root_strict_ancestor_of_workspace", func(t *testing.T) {
+		if !pathIsStrictAncestor("/", "/workspace") {
+			t.Fatal(`pathIsStrictAncestor("/", "/workspace") = false, want true`)
+		}
+		if pathIsStrictAncestor("/", "/") {
+			t.Fatal(`pathIsStrictAncestor("/", "/") = true, want false`)
+		}
+	})
 }

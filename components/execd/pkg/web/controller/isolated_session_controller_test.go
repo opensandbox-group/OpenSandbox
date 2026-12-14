@@ -1159,3 +1159,69 @@ func TestCreateIsolatedSession_WorkspaceCreateFailureIsServerError(t *testing.T)
 	status, _ := classifyIsolatedCreateError(err)
 	require.Equal(t, http.StatusInternalServerError, status, err.Error())
 }
+
+func TestIsolatedCreate_RejectsExtraWritableOverlayCollisionWith400(t *testing.T) {
+	previousRunner := isolatedRunner
+	previousProbe := isolatedProbeResult
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	wsRO := filepath.Join(base, "ws-ro")
+	wsNested := filepath.Join(wsRO, "secrets")
+	wsExtra := filepath.Join(base, "extra")
+	for _, dir := range []string{wsRO, wsNested, wsExtra} {
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+	}
+
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:       t.TempDir(),
+			UpperMaxBytes:   8 << 30,
+			AllowedWritable: []string{base},
+		},
+	)
+	require.NoError(t, err)
+	isolatedRunner = runner
+	isolatedProbeResult = &isolation.ProbeResult{Available: true}
+	t.Cleanup(func() {
+		runner.StopGC()
+		isolatedRunner = previousRunner
+		isolatedProbeResult = previousProbe
+	})
+
+	postCreate := func(payload string) (int, string) {
+		ctx, rec := newTestContext(http.MethodPost, "/v1/isolated/session", []byte(payload))
+		NewIsolatedSessionController(ctx).Create()
+		return rec.Code, rec.Body.String()
+	}
+
+	t.Run("equal_ro_rejected_400", func(t *testing.T) {
+		code, body := postCreate(`{"profile":"balanced","overlays":[{"path":` +
+			strconv.Quote(wsRO) + `,"mode":"ro"}],"extra_writable":[` + strconv.Quote(wsRO) + `]}`)
+		require.Equal(t, http.StatusBadRequest, code, body)
+	})
+
+	t.Run("equal_overlay_rejected_400", func(t *testing.T) {
+		code, body := postCreate(`{"profile":"balanced","overlays":[{"path":` +
+			strconv.Quote(wsRO) + `,"mode":"overlay"}],"extra_writable":[` + strconv.Quote(wsRO) + `]}`)
+		require.Equal(t, http.StatusBadRequest, code, body)
+	})
+
+	t.Run("ancestor_shadows_nested_ro_rejected_400", func(t *testing.T) {
+		code, body := postCreate(`{"profile":"balanced","overlays":[{"path":` +
+			strconv.Quote(wsNested) + `,"mode":"ro"}],"extra_writable":[` + strconv.Quote(wsRO) + `]}`)
+		require.Equal(t, http.StatusBadRequest, code, body)
+	})
+
+	t.Run("disjoint_extra_writable_allowed_201", func(t *testing.T) {
+		code, body := postCreate(`{"profile":"balanced","overlays":[{"path":` +
+			strconv.Quote(wsRO) + `,"mode":"ro"}],"extra_writable":[` + strconv.Quote(wsExtra) + `]}`)
+		require.Equal(t, http.StatusCreated, code, body)
+		var resp model.IsolatedCreateSessionResponse
+		require.NoError(t, json.Unmarshal([]byte(body), &resp))
+		if resp.SessionID != "" {
+			_ = runner.DeleteIsolatedSession(resp.SessionID)
+		}
+	})
+}
