@@ -126,7 +126,7 @@ controller:
   # fastlet Pods. Defaults to the released companion image published by the
   # umbrella release (build-fast-sandbox.sh); override for clusters that
   # cannot pull from docker.io.
-  fastletProxyImage: opensandbox/fsb-fastlet-proxy:release-1.3.1-rc.4
+  fastletProxyImage: opensandbox/fsb-fastlet-proxy:release-1.3.1
   fastletProxy:
     # -- Resource requests and limits for the platform-owned Fastlet Proxy
     # sidecar injected into every fastlet Pod.
@@ -217,9 +217,7 @@ runtimeEnvironments: |-
             binaryPath: /opt/fast-sandbox/firecracker/firecracker
             vmmDir: /opt/fast-sandbox/firecracker
             jailerPath: /opt/fast-sandbox/firecracker/jailer
-            # No kernelPath: restore never boots a kernel (the bundled
-            # vmlinux.bin was dropped upstream); direct-boot operators
-            # pin one here explicitly.
+            kernelPath: /opt/fast-sandbox/firecracker/kernels
             rootfsPath: /var/lib/fast-sandbox/firecracker/rootfs
             stateRoot: /var/lib/fast-sandbox/firecracker
 
@@ -364,10 +362,5 @@ runtime:
     # preserves live /dev/ublkbN devices across overlaybd-ublkd restarts/crashes
     # and requires Linux >= 6.6 with UBLK_F_USER_RECOVERY and
     # UBLK_F_USER_RECOVERY_REISSUE (fails fast on unsupported kernels; set "off"
-    # on pre-6.6 nodes). Allowed values: "off", "auto", "manual".
+    # on pre-6.6 nodes). Allowed values: "off", "auto".
     recoveryMode: "auto"
-    # -- Seconds to wait for ublk user-recovery at overlaybd-ublkd startup
-    # (OVERLAYBD_RECOVERY_TIMEOUT). Integer between 1 and 600. Also scales the
-    # firecracker-agent readiness timeout and overlaybd-ublkd startupProbe
-    # window when recoveryMode is not "off".
-    recoveryTimeout: 60

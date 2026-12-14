@@ -158,12 +158,21 @@ class TestConfigSet:
             cli_main.cli, ["--config", str(cfg), "config", "set", key, value]
         )
 
-    def test_string_key_value_is_stored_verbatim(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("output_format", ["table", "json", "yaml"])
+    def test_api_key_is_stored_verbatim_and_masked_in_output(
+        self, tmp_path: Path, output_format: str
+    ) -> None:
         cfg = tmp_path / "config.toml"
         init_config_file(cfg)
-        result = self._invoke_set(cfg, "connection.api_key", "007123")
+        result = CliRunner().invoke(
+            cli_main.cli,
+            ["--config", str(cfg), "config", "set", "connection.api_key", "007123",
+             "-o", output_format],
+        )
         assert result.exit_code == 0
         assert load_config_file(cfg)["connection"]["api_key"] == "007123"
+        assert "007123" not in result.output
+        assert "Set connection.api_key = 00**23" in result.output
 
     def test_protocol_is_normalized_to_lowercase(self, tmp_path: Path) -> None:
         cfg = tmp_path / "config.toml"
@@ -193,6 +202,29 @@ class TestConfigSet:
         result = self._invoke_set(cfg, "connection.request_timeout", "abc")
         assert result.exit_code == 1
         assert "Must be a positive whole number" in result.stderr
+
+    @pytest.mark.parametrize(
+        "raw", ["1.00000000000000001", "1e1000000", "9223372036854775808", "1__0"]
+    )
+    def test_invalid_timeout_does_not_modify_config(self, tmp_path: Path, raw: str) -> None:
+        cfg = tmp_path / "config.toml"
+        init_config_file(cfg)
+        before = cfg.read_bytes()
+
+        result = self._invoke_set(cfg, "connection.request_timeout", raw)
+
+        assert result.exit_code == 1
+        assert "Must be a positive whole number" in result.stderr
+        assert cfg.read_bytes() == before
+
+    def test_large_integral_decimal_timeout_is_stored_exactly(self, tmp_path: Path) -> None:
+        cfg = tmp_path / "config.toml"
+        init_config_file(cfg)
+
+        result = self._invoke_set(cfg, "connection.request_timeout", "9007199254740993.0")
+
+        assert result.exit_code == 0
+        assert load_config_file(cfg)["connection"]["request_timeout"] == 9007199254740993
 
     def test_zero_request_timeout_is_rejected_cli(self, tmp_path: Path) -> None:
         cfg = tmp_path / "config.toml"

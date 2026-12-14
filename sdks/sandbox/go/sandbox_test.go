@@ -17,10 +17,12 @@ package opensandbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -32,6 +34,7 @@ func TestSandboxRunCommandRequiresTerminalEvent(t *testing.T) {
 		wantStdout string
 		wantErr    error
 	}{
+		{"empty stream", "", "", ErrIncompleteCommand},
 		{"incomplete stream", `data: {"type":"stdout","text":"partial"}` + "\n\n", "partial", ErrIncompleteCommand},
 		{"execution error without exit code", `data: {"type":"error","error":{"ename":"CommandExecError","evalue":"permission denied"}}` + "\n\n", "", nil},
 	} {
@@ -45,6 +48,150 @@ func TestSandboxRunCommandRequiresTerminalEvent(t *testing.T) {
 			require.ErrorIs(t, err, tt.wantErr)
 			require.NotNil(t, result)
 			require.Equal(t, tt.wantStdout, result.Text())
+		})
+	}
+}
+
+func TestSandboxRunInSessionSSEFaultMatrix(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+
+	for _, tt := range []struct {
+		name           string
+		frames         []string
+		abortMidChunk  bool
+		wantID         string
+		wantStdout     string
+		wantStreamed   []string
+		wantExitCode   *int
+		wantComplete   bool
+		wantExecError  bool
+		wantIncomplete bool
+		wantTransErr   bool
+	}{
+		{
+			name:           "empty_200_eof",
+			frames:         nil,
+			wantIncomplete: true,
+		},
+		{
+			name:           "eof_after_init",
+			frames:         []string{`data: {"type":"init","text":"sess-init","timestamp":1}` + "\n\n"},
+			wantID:         "sess-init",
+			wantIncomplete: true,
+		},
+		{
+			name: "eof_after_partial_stdout",
+			frames: []string{
+				`data: {"type":"init","text":"sess-part","timestamp":1}` + "\n\n",
+				`data: {"type":"stdout","text":"part-1","timestamp":2}` + "\n\n",
+				`data: {"type":"stdout","text":"part-2","timestamp":3}` + "\n\n",
+			},
+			wantID:         "sess-part",
+			wantStdout:     "part-1\npart-2",
+			wantStreamed:   []string{"part-1", "part-2"},
+			wantIncomplete: true,
+		},
+		{
+			name: "complete_after_stdout",
+			frames: []string{
+				`data: {"type":"init","text":"sess-ok","timestamp":1}` + "\n\n",
+				`data: {"type":"stdout","text":"done","timestamp":2}` + "\n\n",
+				`data: {"type":"execution_complete","timestamp":3,"execution_time":4}` + "\n\n",
+			},
+			wantID:       "sess-ok",
+			wantStdout:   "done",
+			wantStreamed: []string{"done"},
+			wantExitCode: intPtr(0),
+			wantComplete: true,
+		},
+		{
+			name: "execution_error_terminal",
+			frames: []string{
+				`data: {"type":"init","text":"sess-err","timestamp":1}` + "\n\n",
+				`data: {"type":"error","error":{"ename":"CommandExecError","evalue":"9","exit_code":9},"timestamp":2}` + "\n\n",
+			},
+			wantID:        "sess-err",
+			wantExitCode:  intPtr(9),
+			wantExecError: true,
+		},
+		{
+			name: "transport_read_error_mid_stream",
+			frames: []string{
+				`data: {"type":"init","text":"sess-drop","timestamp":1}` + "\n\n",
+				`data: {"type":"stdout","text":"partial","timestamp":2}` + "\n\n",
+			},
+			abortMidChunk: true,
+			wantID:        "sess-drop",
+			wantStdout:    "partial",
+			wantStreamed:  []string{"partial"},
+			wantTransErr:  true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests int32
+			var streamed []string
+
+			_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+				atomic.AddInt32(&requests, 1)
+				require.Equal(t, http.MethodPost, r.Method)
+				require.Equal(t, "/session/sess-matrix/run", r.URL.Path)
+
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				flusher, ok := w.(http.Flusher)
+				require.True(t, ok, "ResponseWriter must support http.Flusher")
+				for _, frame := range tt.frames {
+					_, _ = fmt.Fprint(w, frame)
+					flusher.Flush()
+				}
+				if tt.abortMidChunk {
+					hj, ok := w.(http.Hijacker)
+					require.True(t, ok, "ResponseWriter must support http.Hijacker")
+					conn, _, err := hj.Hijack()
+					require.NoError(t, err)
+					_ = conn.Close()
+				}
+			})
+
+			sandbox := &Sandbox{execd: client}
+			handlers := &ExecutionHandlers{
+				OnStdout: func(msg OutputMessage) error {
+					streamed = append(streamed, msg.Text)
+					return nil
+				},
+			}
+
+			result, err := sandbox.RunInSession(
+				context.Background(),
+				"sess-matrix",
+				RunInSessionRequest{Command: "export X=1"},
+				handlers,
+			)
+
+			switch {
+			case tt.wantIncomplete:
+				require.ErrorIs(t, err, ErrIncompleteCommand)
+			case tt.wantTransErr:
+				require.Error(t, err)
+				require.True(t, !errors.Is(err, ErrIncompleteCommand), "transport read error must not be masked as ErrIncompleteCommand")
+			default:
+				require.NoError(t, err)
+			}
+
+			require.NotNil(t, result)
+			require.Equal(t, tt.wantID, result.ID)
+			require.Equal(t, tt.wantStdout, result.Text())
+			require.Equal(t, tt.wantStreamed, streamed)
+			require.Equal(t, tt.wantComplete, result.Complete != nil)
+			require.Equal(t, tt.wantExecError, result.Error != nil)
+			if tt.wantExitCode == nil {
+				require.True(t, result.ExitCode == nil, fmt.Sprintf("ExitCode = %v, want nil", result.ExitCode))
+			} else {
+				require.NotNil(t, result.ExitCode)
+				require.Equal(t, *tt.wantExitCode, *result.ExitCode)
+			}
+			// Session commands mutate shell state and must never be auto-replayed.
+			require.Equal(t, int32(1), atomic.LoadInt32(&requests))
 		})
 	}
 }

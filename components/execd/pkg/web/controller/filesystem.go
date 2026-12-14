@@ -95,6 +95,14 @@ func (c *FilesystemController) RemoveFiles() {
 			return
 		}
 		if err := DeleteFile(filePath); err != nil {
+			if errors.Is(err, errPathIsDirectory) {
+				c.RespondError(
+					http.StatusBadRequest,
+					model.ErrorCodeInvalidRequest,
+					fmt.Sprintf("%v; use DELETE /directories to remove a directory", err),
+				)
+				return
+			}
 			c.RespondError(
 				http.StatusInternalServerError,
 				model.ErrorCodeRuntimeError,
@@ -466,8 +474,14 @@ func (c *FilesystemController) ReplaceContent() {
 			return
 		}
 
-		if _, err = os.Stat(file); err != nil {
+		info, err := os.Stat(file)
+		if err != nil {
 			c.handleFileError(err)
+			return
+		}
+		if !info.Mode().IsRegular() {
+			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
+				fmt.Sprintf("path is not a regular file: %s", file))
 			return
 		}
 

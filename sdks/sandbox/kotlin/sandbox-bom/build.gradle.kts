@@ -28,6 +28,9 @@ dependencies {
         api(libs.kotlin.stdlib)
         api(libs.okhttp)
         api(libs.okhttp.logging)
+        api(libs.okhttp.tls)
+        api(libs.nimbus.jose.jwt)
+        api(libs.caffeine)
         api(libs.slf4j.api)
         api(libs.opentelemetry.api)
     }
