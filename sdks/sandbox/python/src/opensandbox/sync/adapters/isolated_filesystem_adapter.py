@@ -27,7 +27,10 @@ from uuid import UUID
 
 import httpx
 
-from opensandbox._httpx import build_redirect_client_options
+from opensandbox._httpx import (
+    build_redirect_client_options,
+    non_closing_sync_transport,
+)
 from opensandbox.adapters.converter.exception_converter import ExceptionConverter
 from opensandbox.adapters.converter.filesystem_model_converter import (
     FilesystemModelConverter,
@@ -95,7 +98,7 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
             base_url=base_url,
             headers=headers,
             timeout=timeout,
-            transport=self.connection_config.transport,
+            transport=non_closing_sync_transport(self.connection_config.transport),
             **build_redirect_client_options(self.connection_config, base_url),
         )
 
@@ -105,6 +108,10 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
             follow_redirects=self.connection_config.follow_redirects,
         )
         self._client.set_httpx_client(self._httpx_client)
+
+    def close(self) -> None:
+        """Close the adapter-owned HTTP client without closing shared transport."""
+        self._httpx_client.close()
 
     def _get_url(self, path_template: str) -> str:
         protocol = self.connection_config.protocol

@@ -22,7 +22,10 @@ from datetime import timedelta
 
 import httpx
 
-from opensandbox._httpx import build_redirect_client_options
+from opensandbox._httpx import (
+    build_redirect_client_options,
+    non_closing_sync_transport,
+)
 from opensandbox.adapters.converter.command_execution import (
     build_run_command_request_body as _build_run_command_request_body,
 )
@@ -113,7 +116,7 @@ class CommandsAdapterSync(CommandsSync):
             base_url=base_url,
             headers=headers,
             timeout=timeout,
-            transport=self.connection_config.transport,
+            transport=non_closing_sync_transport(self.connection_config.transport),
             **build_redirect_client_options(self.connection_config, base_url),
         )
         self._client.set_httpx_client(self._httpx_client)
@@ -130,9 +133,18 @@ class CommandsAdapterSync(CommandsSync):
         self._sse_client = httpx.Client(
             headers=sse_headers,
             timeout=sse_timeout(timeout_seconds),
-            transport=streaming_transport(self.connection_config.transport),
+            transport=non_closing_sync_transport(
+                streaming_transport(self.connection_config.transport)
+            ),
             **build_redirect_client_options(self.connection_config, base_url),
         )
+
+    def close(self) -> None:
+        """Close adapter-owned HTTP and SSE clients without closing shared transport."""
+        try:
+            self._httpx_client.close()
+        finally:
+            self._sse_client.close()
 
     def _get_execd_url(self, path: str) -> str:
         """Build URL for execd endpoint."""

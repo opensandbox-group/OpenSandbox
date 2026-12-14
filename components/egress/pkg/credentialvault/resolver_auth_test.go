@@ -62,11 +62,15 @@ func testPoolCredentialProvider(t *testing.T) CredentialProvider {
 	return newResolverCredentialManager(signer)
 }
 
-func writeTestSigningKeyDir(t *testing.T, key *ecdsa.PrivateKey) string {
+func writeTestSigningKeyDir(t *testing.T, key *ecdsa.PrivateKey, kid string) string {
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, constants.CredentialResolverSigningKeyFile)
 	require.NoError(t, os.WriteFile(path, testP521PEM(t, key), 0o400))
+	if kid != "" {
+		kidPath := filepath.Join(dir, constants.CredentialResolverSigningKidFile)
+		require.NoError(t, os.WriteFile(kidPath, []byte(kid), 0o400))
+	}
 	return dir
 }
 
@@ -231,23 +235,29 @@ func TestES512MintAndVerifySignatureFormat(t *testing.T) {
 
 func TestLoadResolverCredentialSignerFileOnly(t *testing.T) {
 	key := testP521Key(t)
-	dir := writeTestSigningKeyDir(t, key)
+	dir := writeTestSigningKeyDir(t, key, "pool.team.a.v2")
 
 	t.Setenv(constants.EnvCredentialResolverSigningKeyDir, dir)
-	t.Setenv(constants.EnvCredentialResolverSigningKid, "pool.team.a.v2")
 	signer, err := LoadResolverCredentialSigner()
 	require.NoError(t, err)
 	require.NotNil(t, signer)
 	require.Equal(t, "pool.team.a.v2", signer.Kid())
 
+	// Missing kid file fails closed even if legacy OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID is set.
+	noKidDir := writeTestSigningKeyDir(t, key, "")
+	t.Setenv(constants.EnvCredentialResolverSigningKeyDir, noKidDir)
+	t.Setenv("OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID", "pool.team.a.v2")
+	_, err = LoadResolverCredentialSigner()
+	require.Error(t, err)
+
 	// Sidecar kid matching OPENSANDBOX_EGRESS_SANDBOX_ID succeeds; mismatch fails.
 	t.Setenv(constants.EnvSandboxID, "sbx-123")
-	t.Setenv(constants.EnvCredentialResolverSigningKid, "sbx.default.sbx-123.a1b2c3d4")
+	t.Setenv(constants.EnvCredentialResolverSigningKeyDir, writeTestSigningKeyDir(t, key, "sbx.default.sbx-123.a1b2c3d4"))
 	signer, err = LoadResolverCredentialSigner()
 	require.NoError(t, err)
 	require.NotNil(t, signer)
 
-	t.Setenv(constants.EnvCredentialResolverSigningKid, "sbx.default.other-sbx.a1b2c3d4")
+	t.Setenv(constants.EnvCredentialResolverSigningKeyDir, writeTestSigningKeyDir(t, key, "sbx.default.other-sbx.a1b2c3d4"))
 	_, err = LoadResolverCredentialSigner()
 	require.Error(t, err)
 
@@ -258,8 +268,8 @@ func TestLoadResolverCredentialSignerFileOnly(t *testing.T) {
 	p256DER, err := x509.MarshalPKCS8PrivateKey(p256)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(p256Dir, constants.CredentialResolverSigningKeyFile), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: p256DER}), 0o400))
+	require.NoError(t, os.WriteFile(filepath.Join(p256Dir, constants.CredentialResolverSigningKidFile), []byte("pool.a.v1"), 0o400))
 	t.Setenv(constants.EnvCredentialResolverSigningKeyDir, p256Dir)
-	t.Setenv(constants.EnvCredentialResolverSigningKid, "pool.a.v1")
 	_, err = LoadResolverCredentialSigner()
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "want P-521")
@@ -542,7 +552,6 @@ func TestLazyDefaultCredentialProviderRotationEvictionAndEpochPruning(t *testing
 
 	writeKey(key1, kid1)
 	t.Setenv(constants.EnvCredentialResolverSigningKeyDir, dir)
-	t.Setenv(constants.EnvCredentialResolverSigningKid, "")
 	t.Setenv(constants.EnvSandboxID, "")
 
 	provider := defaultResolverCredentialProvider()

@@ -21,6 +21,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -34,6 +35,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -52,6 +55,7 @@ const (
 	DefaultRemoteAPIKeyPath         = "/tmp/.opensandbox-api-key"
 	DefaultRemoteBundleDir          = "/tmp/run-bundle"
 	FirecrackerNodeLabelKey         = "fast-sandbox.io/firecracker-node"
+	RunnerPodLabelKey               = "bench.opensandbox.io/runner"
 	RunnerSpecHashAnnotation        = "bench.opensandbox.io/runner-spec-hash"
 )
 
@@ -199,6 +203,131 @@ func (r *K8sRunner) EnsureRunnerPod(ctx context.Context, prof *profile.Benchmark
 	return podName, nil
 }
 
+// EgressEchoServiceName returns the deterministic ClusterIP Service name for podName's
+// egress-scale in-guest echo server, truncated to the 63-char RFC 1123 label limit.
+func EgressEchoServiceName(podName string) string {
+	svcName := podName + "-echo"
+	if len(svcName) > 63 {
+		svcName = svcName[:58] + "-echo"
+	}
+	return svcName
+}
+
+// EnsureEgressEchoServiceWithClient ensures podName carries the runner selector label
+// and creates or reconciles a ClusterIP Service on port 80 forwarding to targetPort
+// on podName inside ns.
+func EnsureEgressEchoServiceWithClient(ctx context.Context, clientset kubernetes.Interface, ns, podName string, targetPort int, logger *slog.Logger) (svcName, host string, err error) {
+	if clientset == nil {
+		return "", "", fmt.Errorf("egress echo service requires kubernetes clientset")
+	}
+	podName = strings.TrimSpace(podName)
+	if podName == "" {
+		return "", "", fmt.Errorf("pod name must be non-empty")
+	}
+	if ns == "" {
+		ns = "opensandbox-bench"
+	}
+	if targetPort <= 0 {
+		targetPort = 18088
+	}
+	if existingPod, getErr := clientset.CoreV1().Pods(ns).Get(ctx, podName, metav1.GetOptions{}); getErr == nil {
+		if existingPod.Labels[RunnerPodLabelKey] != podName {
+			if patchErr := ensureRunnerPodLabelWithClient(ctx, clientset, ns, podName, logger); patchErr != nil {
+				return "", "", patchErr
+			}
+		}
+	} else if !apierrors.IsNotFound(getErr) {
+		return "", "", fmt.Errorf("get runner pod %s/%s: %w", ns, podName, getErr)
+	}
+
+	svcName = EgressEchoServiceName(podName)
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      svcName,
+			Namespace: ns,
+			Labels: map[string]string{
+				"app.kubernetes.io/name":       "opensandbox-bench-egress-echo",
+				"app.kubernetes.io/managed-by": "opensandbox-bench",
+				RunnerPodLabelKey:              podName,
+			},
+		},
+		Spec: corev1.ServiceSpec{
+			Type: corev1.ServiceTypeClusterIP,
+			Selector: map[string]string{
+				RunnerPodLabelKey: podName,
+			},
+			Ports: []corev1.ServicePort{
+				{
+					Name:       "http",
+					Protocol:   corev1.ProtocolTCP,
+					Port:       80,
+					TargetPort: intstr.FromInt(targetPort),
+				},
+			},
+		},
+	}
+	if _, err := clientset.CoreV1().Services(ns).Create(ctx, svc, metav1.CreateOptions{}); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			return "", "", fmt.Errorf("create egress echo service %s/%s: %w", ns, svcName, err)
+		}
+		existing, getErr := clientset.CoreV1().Services(ns).Get(ctx, svcName, metav1.GetOptions{})
+		if getErr != nil {
+			return "", "", fmt.Errorf("get existing egress echo service %s/%s: %w", ns, svcName, getErr)
+		}
+		updated := existing.DeepCopy()
+		if updated.Labels == nil {
+			updated.Labels = make(map[string]string, len(svc.Labels))
+		}
+		for k, v := range svc.Labels {
+			updated.Labels[k] = v
+		}
+		updated.Spec.Selector = svc.Spec.Selector
+		updated.Spec.Ports = svc.Spec.Ports
+		if _, updErr := clientset.CoreV1().Services(ns).Update(ctx, updated, metav1.UpdateOptions{}); updErr != nil {
+			return "", "", fmt.Errorf("reconcile existing egress echo service %s/%s: %w", ns, svcName, updErr)
+		}
+	}
+	return svcName, fmt.Sprintf("%s.%s.svc.cluster.local", svcName, ns), nil
+}
+
+// DeleteEgressEchoServiceWithClient removes the ClusterIP echo Service for podName in ns.
+// It returns deleted=false without error when the Service is already absent.
+func DeleteEgressEchoServiceWithClient(ctx context.Context, clientset kubernetes.Interface, ns, podName string) (svcName string, deleted bool, err error) {
+	if clientset == nil {
+		return "", false, fmt.Errorf("delete egress echo service requires kubernetes clientset")
+	}
+	podName = strings.TrimSpace(podName)
+	if podName == "" {
+		return "", false, fmt.Errorf("pod name must be non-empty")
+	}
+	if ns == "" {
+		ns = "opensandbox-bench"
+	}
+	svcName = EgressEchoServiceName(podName)
+	if delErr := clientset.CoreV1().Services(ns).Delete(ctx, svcName, metav1.DeleteOptions{}); delErr != nil {
+		if apierrors.IsNotFound(delErr) {
+			return svcName, false, nil
+		}
+		return svcName, false, fmt.Errorf("delete egress echo service %s/%s: %w", ns, svcName, delErr)
+	}
+	return svcName, true, nil
+}
+
+// EnsureEgressEchoService creates a temporary ClusterIP Service on port 80 forwarding
+// to targetPort on podName so egress-scale can verify real in-guest HTTP/MITM dataplane
+// policy and credential-vault enforcement via Kubernetes Service DNS.
+func (r *K8sRunner) EnsureEgressEchoService(ctx context.Context, ns, podName string, targetPort int) (string, func(context.Context) error, error) {
+	_, host, err := EnsureEgressEchoServiceWithClient(ctx, r.Clientset, ns, podName, targetPort, r.logger())
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup := func(delCtx context.Context) error {
+		_, _, delErr := DeleteEgressEchoServiceWithClient(delCtx, r.Clientset, ns, podName)
+		return delErr
+	}
+	return host, cleanup, nil
+}
+
 // EnsureNamedRunnerPod reuses an existing Running/Ready Runner Pod with the exact name podName
 // in benchNamespace, waits if it is still starting, or creates it if it does not exist yet.
 // Terminal (Failed/Succeeded) or terminating pods return an actionable error instead of being silently deleted.
@@ -222,6 +351,11 @@ func (r *K8sRunner) EnsureNamedRunnerPod(ctx context.Context, prof *profile.Benc
 		}
 		if existing.Status.Phase == corev1.PodFailed || existing.Status.Phase == corev1.PodSucceeded {
 			return "", fmt.Errorf("existing runner pod %s/%s is in terminal phase %s; delete it before reusing", ns, podName, existing.Status.Phase)
+		}
+		if existing.Labels[RunnerPodLabelKey] != podName {
+			if err := r.ensureRunnerPodLabel(ctx, ns, podName); err != nil {
+				return "", err
+			}
 		}
 		if existing.Status.Phase == corev1.PodRunning && isPodReady(existing) {
 			r.logger().Info("reusing existing ready runner pod", "namespace", ns, "pod", podName, "node", existing.Spec.NodeName)
@@ -249,6 +383,30 @@ func (r *K8sRunner) EnsureNamedRunnerPod(ctx context.Context, prof *profile.Benc
 		return "", err
 	}
 	return podName, nil
+}
+
+func (r *K8sRunner) ensureRunnerPodLabel(ctx context.Context, ns, podName string) error {
+	return ensureRunnerPodLabelWithClient(ctx, r.Clientset, ns, podName, r.logger())
+}
+
+func ensureRunnerPodLabelWithClient(ctx context.Context, clientset kubernetes.Interface, ns, podName string, logger *slog.Logger) error {
+	patchBody, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"labels": map[string]string{
+				RunnerPodLabelKey: podName,
+			},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("marshal runner pod label patch for %s/%s: %w", ns, podName, err)
+	}
+	if _, err := clientset.CoreV1().Pods(ns).Patch(ctx, podName, types.MergePatchType, patchBody, metav1.PatchOptions{}); err != nil {
+		return fmt.Errorf("patch label %s=%s on reused runner pod %s/%s: %w", RunnerPodLabelKey, podName, ns, podName, err)
+	}
+	if logger != nil {
+		logger.Info("patched runner selector label onto reused runner pod", "namespace", ns, "pod", podName, "label", RunnerPodLabelKey)
+	}
+	return nil
 }
 
 func generateRunnerPodName() (string, error) {
@@ -638,6 +796,7 @@ func BuildRunnerPodSpec(namespace, podName string, prof *profile.BenchmarkProfil
 			Labels: map[string]string{
 				"app.kubernetes.io/name":       "opensandbox-bench-runner",
 				"app.kubernetes.io/managed-by": "opensandbox-bench",
+				RunnerPodLabelKey:              podName,
 			},
 			Annotations: map[string]string{
 				RunnerSpecHashAnnotation: runnerSpecHash(prof),

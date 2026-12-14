@@ -273,13 +273,15 @@ func (m *MergedView) ReadDir(path string) ([]os.DirEntry, error) {
 	if m.UpperDir != "" {
 		var upperEntries []os.DirEntry
 		upperEntries, upperErr = os.ReadDir(m.resolveUpper(rel))
+		// The markers go first: a file written again after its deletion
+		// keeps its marker, and may sort before it.
 		for _, e := range upperEntries {
-			if isStagingName(e.Name()) {
-				continue
-			}
-			if strings.HasPrefix(e.Name(), ".wh.") {
-				origName := strings.TrimPrefix(e.Name(), ".wh.")
+			if origName, ok := strings.CutPrefix(e.Name(), ".wh."); ok {
 				delete(entryMap, origName)
+			}
+		}
+		for _, e := range upperEntries {
+			if isStagingName(e.Name()) || strings.HasPrefix(e.Name(), ".wh.") {
 				continue
 			}
 			if isWhiteoutEntry(e) {

@@ -22,6 +22,7 @@ import {
   PoolEmptyException,
   PoolAcquireFailedException,
   PoolLifecycleState,
+  PoolStateStoreUnavailableException,
   PooledSandboxCreateReason,
   Sandbox,
   SandboxPool,
@@ -536,6 +537,89 @@ test("retry-next-idle skips an unhealthy sandbox without duplicating acquisition
   await sandbox.close();
   await pool.shutdown();
 });
+
+for (const [policy, creates] of [
+  [AcquirePolicy.DIRECT_CREATE, true],
+  [AcquirePolicy.RETRY_NEXT_IDLE_THEN_CREATE, true],
+  [AcquirePolicy.FAIL_FAST, false],
+  [AcquirePolicy.RETRY_NEXT_IDLE, false],
+]) {
+  test(`acquire honors ${policy} when the store fails during idle connect`, async (t) => {
+    const fixture = createPoolFixture();
+    const store = new InMemoryPoolStateStore();
+    const poolName = "outage-pool";
+    const pool = SandboxPool.create({
+      poolName,
+      maxIdle: 0,
+      stateStore: store,
+      connectionConfig: fixture.connectionConfig,
+      creationSpec: { image: "ubuntu", adapterFactory: fixture.adapterFactory },
+    });
+    t.after(() => pool.shutdown());
+    await pool.start();
+    await store.setIdleEntryTtl(poolName, 30);
+    await store.putIdle(poolName, "near-expiry");
+    await store.setIdleEntryTtl(poolName, 600);
+    await store.putIdle(poolName, "stale");
+    await store.putIdle(poolName, "next");
+
+    const outage = new PoolStateStoreUnavailableException("getDestroyState");
+    const getEndpoint = fixture.sandboxes.getSandboxEndpoint;
+    fixture.sandboxes.getSandboxEndpoint = async (id, port) => {
+      if (id !== "stale") return getEndpoint(id, port);
+      store.getDestroyState = async () => { throw outage; };
+      throw new Error("idle connect failed");
+    };
+
+    const acquire = pool.acquire({ policy, minRemainingTtlSeconds: 60 });
+    if (creates) {
+      const sandbox = await acquire;
+      assert.equal(sandbox.id, "direct-1");
+      await sandbox.close();
+    } else {
+      await assert.rejects(acquire, error => error === outage);
+    }
+
+    await eventually(async () => (await pool.snapshot()).inFlightOperations === 0);
+    assert.equal(fixture.calls.filter(call => call.method === "create").length, creates ? 1 : 0);
+    const kills = fixture.calls.filter(call => call.method === "kill").map(call => call.sandboxId);
+    assert.deepEqual(kills.sort(), ["near-expiry", "stale"]);
+    assert.deepEqual((await pool.snapshotIdleEntries()).map(entry => entry.sandboxId), ["next"]);
+  });
+}
+
+for (const phase of ["before", "after"]) {
+  test(`caller cancels ${phase} fallback creation during a store outage`, async (t) => {
+    const fixture = createPoolFixture();
+    const store = new InMemoryPoolStateStore();
+    const controller = new AbortController();
+    const reason = new Error("caller canceled");
+    const pool = SandboxPool.create({
+      poolName: "cancel-fallback",
+      maxIdle: 0,
+      stateStore: store,
+      connectionConfig: fixture.connectionConfig,
+      creationSpec: { image: "ubuntu", adapterFactory: fixture.adapterFactory },
+      sandboxCreator: fixture.sandboxCreator,
+    });
+    t.after(() => pool.shutdown());
+    await pool.start();
+    await store.putIdle("cancel-fallback", "stale");
+    fixture.sandboxes.getSandboxEndpoint = async () => {
+      store.getDestroyState = async () => {
+        if (phase === "before" || fixture.created.length > 0) controller.abort(reason);
+        throw new PoolStateStoreUnavailableException("getDestroyState");
+      };
+      throw new Error("idle connect failed");
+    };
+
+    await assert.rejects(pool.acquire({ signal: controller.signal }), error => error === reason);
+    const expected = phase === "before" ? 0 : 1;
+    assert.equal(fixture.created.length, expected);
+    assert.equal(fixture.calls.filter(call => call.method === "creator-kill").length, expected);
+    assert.equal(fixture.calls.filter(call => call.method === "creator-close").length, expected);
+  });
+}
 
 test("renew failure is terminal and does not consume another idle sandbox", async () => {
   const fixture = createPoolFixture({ renewFailureIds: new Set(["first"]) });
