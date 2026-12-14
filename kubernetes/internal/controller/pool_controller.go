@@ -601,6 +601,16 @@ func (r *PoolReconciler) calculateRevision(pool *sandboxv1alpha1.Pool) (string, 
 	return hex.EncodeToString(revision[:8]), nil
 }
 
+func shouldReconcilePoolUpdate(e event.UpdateEvent) bool {
+	if e.ObjectOld == nil || e.ObjectNew == nil {
+		return false
+	}
+	// An informer can deliver a same-name replacement as a single update.
+	// Both Pools may still be at generation one.
+	return e.ObjectOld.GetUID() != e.ObjectNew.GetUID() ||
+		e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration()
+}
+
 // shouldReconcilePoolForBatchSandboxUpdate filters updates that affect pool allocation.
 func shouldReconcilePoolForBatchSandboxUpdate(e event.UpdateEvent) bool {
 	oldObj, okOld := e.ObjectOld.(*sandboxv1alpha1.BatchSandbox)
@@ -708,7 +718,7 @@ func (r *PoolReconciler) SetupWithManager(mgr ctrl.Manager, maxConcurrentReconci
 	}
 
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&sandboxv1alpha1.Pool{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		For(&sandboxv1alpha1.Pool{}, builder.WithPredicates(predicate.Funcs{UpdateFunc: shouldReconcilePoolUpdate})).
 		Owns(&corev1.Pod{}).
 		Watches(
 			&sandboxv1alpha1.BatchSandbox{},
