@@ -95,24 +95,39 @@ class AsyncRedisPoolStateStore:
         return _decode_take_idle_result(result)
 
     async def put_idle(self, pool_name: str, sandbox_id: str) -> None:
+        await self._put_idle(pool_name, sandbox_id, enforce_max_idle=False)
+
+    async def try_put_idle_for_warmup(self, pool_name: str, sandbox_id: str) -> bool:
+        """Return False if the shared idle limit prevents this warmup from committing."""
+        return await self._put_idle(pool_name, sandbox_id, enforce_max_idle=True)
+
+    async def _put_idle(
+        self, pool_name: str, sandbox_id: str, *, enforce_max_idle: bool
+    ) -> bool:
         if not sandbox_id or not sandbox_id.strip():
             raise ValueError("sandbox_id must not be blank")
         default_ttl_millis = max(1, _millis(self._default_idle_ttl))
-        await self._execute(
+        keys = [
+            self._idle_list_key(pool_name),
+            self._idle_expires_key(pool_name),
+            self._destroy_state_key(pool_name),
+            self._idle_ttl_key(pool_name),
+        ]
+        if enforce_max_idle:
+            keys.append(self._max_idle_key(pool_name))
+        result = await self._execute(
             "put_idle",
             pool_name,
             lambda: self._eval_fenced_write(
                 pool_name,
-                4,
+                len(keys),
                 RedisPoolStateStore._PUT_IDLE_SCRIPT,
-                self._idle_list_key(pool_name),
-                self._idle_expires_key(pool_name),
-                self._destroy_state_key(pool_name),
-                self._idle_ttl_key(pool_name),
+                *keys,
                 sandbox_id,
                 str(default_ttl_millis),
             ),
         )
+        return result not in (-2, b"-2")
 
     async def remove_idle(self, pool_name: str, sandbox_id: str) -> None:
         await self._execute(
