@@ -103,6 +103,7 @@ from opensandbox_server.services.k8s.workload_access import (
     _enforce_tenant_ownership,
     _get_owned_workload_or_404,
     _workload_labels,
+    _workload_resource_version,
 )
 from opensandbox_server.services.sandbox_service import SandboxService
 from opensandbox_server.services.validators import (
@@ -142,6 +143,9 @@ _UNSCHEDULABLE_PROBE_INTERVAL_SECONDS = 5.0
 
 #: Upper bound on the extra time a create timeout spends reading Pod details.
 _STARTUP_DETAILS_TIMEOUT_SECONDS = 5.0
+
+# Bounded optimistic-concurrency retries when expiration patch hits 409 Conflict.
+_EXPIRATION_UPDATE_ATTEMPTS = 3
 
 
 def _is_namespace_not_found(exc: Exception) -> bool:
@@ -1802,58 +1806,67 @@ class KubernetesSandboxService(
 
         try:
             ns = self._resolve_namespace_for_lookup(sandbox_id)
-            workload = _get_owned_workload_or_404(
-                self.workload_provider,
-                ns,
-                sandbox_id,
-            )
-
-            metadata = workload.get("metadata") if isinstance(workload, dict) else None
-            if (metadata or {}).get("deletionTimestamp"):
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail={
-                        "code": SandboxErrorCodes.INVALID_STATE,
-                        "message": f"Sandbox {sandbox_id} is being deleted.",
-                    },
+            for attempt in range(1, _EXPIRATION_UPDATE_ATTEMPTS + 1):
+                workload = _get_owned_workload_or_404(
+                    self.workload_provider,
+                    ns,
+                    sandbox_id,
+                    use_cache=(attempt == 1),
                 )
 
-            current_expiration = self.workload_provider.get_expiration(workload)
+                metadata = workload.get("metadata") if isinstance(workload, dict) else None
+                if (metadata or {}).get("deletionTimestamp"):
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "code": SandboxErrorCodes.INVALID_STATE,
+                            "message": f"Sandbox {sandbox_id} is being deleted.",
+                        },
+                    )
+
+                current_expiration = self.workload_provider.get_expiration(workload)
+                if new_expiration is None:
+                    if current_expiration is None:
+                        return RenewSandboxExpirationResponse(expires_at=None)
+                elif current_expiration is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "code": SandboxErrorCodes.INVALID_EXPIRATION,
+                            "message": f"Sandbox {sandbox_id} does not have automatic expiration enabled.",
+                        },
+                    )
+                elif extend_only:
+                    new_expiration = self.workload_provider.extend_expiration(
+                        sandbox_id, ns, workload, new_expiration
+                    )
+                    break
+
+                resource_version = _workload_resource_version(workload)
+                update_kwargs: Dict[str, Any] = {
+                    "sandbox_id": sandbox_id,
+                    "namespace": ns,
+                    "expires_at": new_expiration,
+                }
+                if resource_version is not None:
+                    update_kwargs["resource_version"] = resource_version
+
+                try:
+                    self.workload_provider.update_expiration(**update_kwargs)
+                except ApiException as exc:
+                    if exc.status == 409 and attempt < _EXPIRATION_UPDATE_ATTEMPTS:
+                        continue
+                    raise
+                break
+
             if new_expiration is None:
-                if current_expiration is None:
-                    return RenewSandboxExpirationResponse(expires_at=None)
-                self.workload_provider.update_expiration(
-                    sandbox_id=sandbox_id,
-                    namespace=ns,
-                    expires_at=None,
-                )
                 logger.info(
                     f"Cleared sandbox {sandbox_id} expiration (manual cleanup enabled)"
                 )
-                return RenewSandboxExpirationResponse(expires_at=None)
-
-            if current_expiration is None:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail={
-                        "code": SandboxErrorCodes.INVALID_EXPIRATION,
-                        "message": f"Sandbox {sandbox_id} does not have automatic expiration enabled.",
-                    },
-                )
-
-            if extend_only:
-                new_expiration = self.workload_provider.extend_expiration(
-                    sandbox_id, ns, workload, new_expiration
-                )
             else:
-                self.workload_provider.update_expiration(
-                    sandbox_id=sandbox_id,
-                    namespace=ns,
-                    expires_at=new_expiration,
+                logger.info(
+                    f"Renewed sandbox {sandbox_id} expiration to {new_expiration}"
                 )
-            logger.info(
-                f"Renewed sandbox {sandbox_id} expiration to {new_expiration}"
-            )
 
             return RenewSandboxExpirationResponse(
                 expires_at=new_expiration

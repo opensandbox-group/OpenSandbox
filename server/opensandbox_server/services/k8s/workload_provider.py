@@ -135,6 +135,7 @@ class WorkloadProvider(ABC):
         namespace: str,
         *,
         allow_informer_start: bool = True,
+        use_cache: bool = True,
     ) -> Optional[Any]:
         """Get workload by sandbox ID; returns None when not found."""
         pass
@@ -166,13 +167,22 @@ class WorkloadProvider(ABC):
         return []
     
     def update_expiration(
-        self, sandbox_id: str, namespace: str, expires_at: Optional[datetime]
+        self,
+        sandbox_id: str,
+        namespace: str,
+        expires_at: Optional[datetime],
+        resource_version: Optional[str] = None,
     ) -> None:
         """Set the absolute deadline requested by a manual renewal, or clear it when None."""
         workload = self.get_workload(sandbox_id, namespace)
         if not workload:
             raise ApiException(status=404, reason=f"Sandbox {sandbox_id} not found")
-        self._patch_expiration(workload["metadata"]["name"], namespace, expires_at)
+        self._patch_expiration(
+            workload["metadata"]["name"],
+            namespace,
+            expires_at,
+            resource_version=resource_version,
+        )
 
     def extend_expiration(
         self, sandbox_id: str, namespace: str, workload: Any, expires_at: datetime

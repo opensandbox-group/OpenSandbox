@@ -1528,6 +1528,28 @@ spec:
         call_kwargs = mock_k8s_client.patch_custom_object.call_args.kwargs
         assert call_kwargs["body"] == {"spec": {"expireTime": None}}
 
+    def test_update_expiration_includes_resource_version_when_provided(
+        self, mock_k8s_client, mock_batchsandbox_list_response
+    ):
+        provider = BatchSandboxProvider(mock_k8s_client)
+        mock_k8s_client.get_custom_object.return_value = mock_batchsandbox_list_response["items"][0]
+
+        provider.update_expiration("test-id", "test-ns", None, resource_version="42")
+
+        call_kwargs = mock_k8s_client.patch_custom_object.call_args.kwargs
+        assert call_kwargs["body"] == {
+            "spec": {"expireTime": None},
+            "metadata": {"resourceVersion": "42"},
+        }
+
+    def test_get_workload_forwards_use_cache_false(self, mock_k8s_client):
+        provider = BatchSandboxProvider(mock_k8s_client)
+        mock_k8s_client.get_custom_object.return_value = {"metadata": {"name": "test-id"}}
+
+        provider.get_workload("test-id", "test-ns", use_cache=False)
+
+        assert mock_k8s_client.get_custom_object.call_args.kwargs["use_cache"] is False
+
     def test_expired_status_is_none_when_expire_time_cleared(self):
         provider = BatchSandboxProvider(MagicMock())
         assert provider._expired_status({"spec": {"expireTime": None}}) is None
