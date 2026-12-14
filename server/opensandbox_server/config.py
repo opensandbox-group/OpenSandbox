@@ -1210,19 +1210,76 @@ class EgressUpstreamProxyConfig(BaseModel):
         return name
 
 
+_DEPRECATED_SCAN_DETECTION_FIELDS = frozenset(
+    {
+        "sample_rate",
+        "canary_cidr_hits",
+        "canary_port_hosts",
+        "port_fanout",
+        "ip_fanout",
+    }
+)
+_SCAN_THRESHOLD_DEPRECATION_MSG = (
+    "Deprecated in 1.3.2 and scheduled for removal in 1.4.0; omit to use built-in defaults."
+)
+
+
 class EgressScanConfig(BaseModel):
     """Administrator-owned scan detection and containment configuration."""
 
     mode: Literal["off", "detect", "quarantine"] = "off"
-    sample_rate: int = Field(default=20, ge=1, le=1000)
+    sample_rate: int = Field(
+        default=20,
+        ge=1,
+        le=1000,
+        description=_SCAN_THRESHOLD_DEPRECATION_MSG,
+        json_schema_extra={"deprecated": True},
+    )
     canary_cidrs: list[str] = Field(default_factory=lambda: ["169.254.169.254/32", "fd00:ec2::254/128"], max_length=64)
     canary_ports: list[int] = Field(default_factory=lambda: [22, 2375, 2376, 2379, 6443, 10250], max_length=256)
-    canary_cidr_hits: int = Field(default=5, ge=1, le=4096)
-    canary_port_hosts: int = Field(default=3, ge=1, le=4096)
-    port_fanout: int = Field(default=16, ge=1, le=4096)
-    ip_fanout: int = Field(default=32, ge=1, le=4096)
+    canary_cidr_hits: int = Field(
+        default=5,
+        ge=1,
+        le=4096,
+        description=_SCAN_THRESHOLD_DEPRECATION_MSG,
+        json_schema_extra={"deprecated": True},
+    )
+    canary_port_hosts: int = Field(
+        default=3,
+        ge=1,
+        le=4096,
+        description=_SCAN_THRESHOLD_DEPRECATION_MSG,
+        json_schema_extra={"deprecated": True},
+    )
+    port_fanout: int = Field(
+        default=16,
+        ge=1,
+        le=4096,
+        description=_SCAN_THRESHOLD_DEPRECATION_MSG,
+        json_schema_extra={"deprecated": True},
+    )
+    ip_fanout: int = Field(
+        default=32,
+        ge=1,
+        le=4096,
+        description=_SCAN_THRESHOLD_DEPRECATION_MSG,
+        json_schema_extra={"deprecated": True},
+    )
     allow_ingress_ports: list[int] = Field(default_factory=list, max_length=63)
     webhook: Optional[str] = None
+
+    @model_validator(mode="after")
+    def warn_deprecated_tuning_fields(self) -> EgressScanConfig:
+        # Check model_fields_set rather than comparing values so explicit
+        # config.toml entries matching defaults still emit a migration warning.
+        deprecated_used = sorted(_DEPRECATED_SCAN_DETECTION_FIELDS & self.model_fields_set)
+        if deprecated_used:
+            logger.warning(
+                "[egress.scan_detection] field(s) %s are deprecated in 1.3.2 and will be "
+                "removed in 1.4.0; omit them to use built-in defaults.",
+                ", ".join(deprecated_used),
+            )
+        return self
 
     @field_validator("canary_cidrs")
     @classmethod

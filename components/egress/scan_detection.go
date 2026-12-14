@@ -16,7 +16,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -50,6 +52,43 @@ type scanConfiguration struct {
 	webhook  string
 }
 
+type scanConfigPayload struct {
+	Mode              string    `json:"mode"`
+	CanaryCIDRs       *[]string `json:"canary_cidrs,omitempty"`
+	CanaryPorts       *[]int    `json:"canary_ports,omitempty"`
+	CanaryCIDRHits    *int      `json:"canary_cidr_hits,omitempty"`
+	CanaryPortHosts   *int      `json:"canary_port_hosts,omitempty"`
+	PortFanout        *int      `json:"port_fanout,omitempty"`
+	IPFanout          *int      `json:"ip_fanout,omitempty"`
+	AllowIngressPorts []int     `json:"allow_ingress_ports,omitempty"`
+	Webhook           string    `json:"webhook,omitempty"`
+}
+
+func parseScanConfigJSON(raw string) (scanConfigPayload, error) {
+	var payload scanConfigPayload
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&payload); err != nil {
+		return payload, err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return payload, fmt.Errorf("unexpected trailing data in %s", constants.EnvScanConfig)
+	}
+	return payload, nil
+}
+
+func validateScanPortInts(ports []int) ([]uint16, error) {
+	result := make([]uint16, 0, len(ports))
+	for _, p := range ports {
+		if p < 1 || p > 65535 {
+			return nil, fmt.Errorf("invalid scan port")
+		}
+		result = append(result, uint16(p))
+	}
+	return result, nil
+}
+
 func scanConfigForStartup(profile, rawMode string, lookup func(string) (string, bool)) (scanConfiguration, error) {
 	mode, _ := constants.ParseEgressMode(rawMode)
 	if constants.IsForwardMode(rawMode) {
@@ -61,7 +100,18 @@ func scanConfigForStartup(profile, rawMode string, lookup func(string) (string, 
 func scanConfigFromEnv(profile, mode string, lookup func(string) (string, bool)) (scanConfiguration, error) {
 	c := scanConfiguration{mode: "off", detector: scandetection.DefaultConfig()}
 	get := func(k string) string { v, _ := lookup(k); return strings.TrimSpace(v) }
-	if v := get(constants.EnvScanDetection); v != "" {
+	var jsonPayload *scanConfigPayload
+	if rawJSON := get(constants.EnvScanConfig); rawJSON != "" {
+		// Authoritative when set: never fall back to or merge with legacy flat env vars.
+		parsed, err := parseScanConfigJSON(rawJSON)
+		if err != nil {
+			return c, fmt.Errorf("invalid %s: %w", constants.EnvScanConfig, err)
+		}
+		jsonPayload = &parsed
+		if v := strings.TrimSpace(parsed.Mode); v != "" {
+			c.mode = v
+		}
+	} else if v := get(constants.EnvScanDetection); v != "" {
 		c.mode = v
 	}
 	if c.mode == "off" {
@@ -77,19 +127,6 @@ func scanConfigFromEnv(profile, mode string, lookup func(string) (string, bool))
 	if err != nil || drop.Mode != droptelemetry.Sample {
 		return c, fmt.Errorf("scan detection requires DROP_TELEMETRY=sample")
 	}
-	if raw, ok := lookup("OPENSANDBOX_EGRESS_SCAN_CANARY_CIDRS"); ok {
-		c.detector.CanaryCIDRs = nil
-		for _, v := range strings.Split(raw, ",") {
-			if strings.TrimSpace(v) == "" {
-				continue
-			}
-			p, err := netip.ParsePrefix(strings.TrimSpace(v))
-			if err != nil {
-				return c, err
-			}
-			c.detector.CanaryCIDRs = append(c.detector.CanaryCIDRs, p)
-		}
-	}
 	parsePorts := func(raw string) ([]uint16, error) {
 		var result []uint16
 		for _, v := range strings.Split(raw, ",") {
@@ -104,31 +141,81 @@ func scanConfigFromEnv(profile, mode string, lookup func(string) (string, bool))
 		}
 		return result, nil
 	}
-	if raw, ok := lookup("OPENSANDBOX_EGRESS_SCAN_CANARY_PORTS"); ok {
-		c.detector.CanaryPorts, err = parsePorts(raw)
-		if err != nil {
-			return c, err
+	if jsonPayload != nil {
+		if jsonPayload.CanaryCIDRs != nil {
+			c.detector.CanaryCIDRs = make([]netip.Prefix, 0, len(*jsonPayload.CanaryCIDRs))
+			for _, v := range *jsonPayload.CanaryCIDRs {
+				p, err := netip.ParsePrefix(strings.TrimSpace(v))
+				if err != nil {
+					return c, err
+				}
+				c.detector.CanaryCIDRs = append(c.detector.CanaryCIDRs, p)
+			}
 		}
-	}
-	for _, v := range []struct {
-		name   string
-		target *int
-	}{
-		{"CANARY_CIDR_HITS", &c.detector.CanaryCIDRHits}, {"CANARY_PORT_HOSTS", &c.detector.CanaryPortHosts}, {"PORT_FANOUT", &c.detector.PortFanout}, {"IP_FANOUT", &c.detector.IPFanout},
-	} {
-		if raw := get("OPENSANDBOX_EGRESS_SCAN_" + v.name); raw != "" {
-			n, err := strconv.Atoi(raw)
+		if jsonPayload.CanaryPorts != nil {
+			c.detector.CanaryPorts, err = validateScanPortInts(*jsonPayload.CanaryPorts)
 			if err != nil {
 				return c, err
 			}
-			*v.target = n
 		}
+		if jsonPayload.CanaryCIDRHits != nil {
+			c.detector.CanaryCIDRHits = *jsonPayload.CanaryCIDRHits
+		}
+		if jsonPayload.CanaryPortHosts != nil {
+			c.detector.CanaryPortHosts = *jsonPayload.CanaryPortHosts
+		}
+		if jsonPayload.PortFanout != nil {
+			c.detector.PortFanout = *jsonPayload.PortFanout
+		}
+		if jsonPayload.IPFanout != nil {
+			c.detector.IPFanout = *jsonPayload.IPFanout
+		}
+		c.ingress, err = validateScanPortInts(jsonPayload.AllowIngressPorts)
+		if err != nil {
+			return c, err
+		}
+		c.webhook = strings.TrimSpace(jsonPayload.Webhook)
+	} else {
+		if raw, ok := lookup("OPENSANDBOX_EGRESS_SCAN_CANARY_CIDRS"); ok {
+			c.detector.CanaryCIDRs = nil
+			for _, v := range strings.Split(raw, ",") {
+				if strings.TrimSpace(v) == "" {
+					continue
+				}
+				p, err := netip.ParsePrefix(strings.TrimSpace(v))
+				if err != nil {
+					return c, err
+				}
+				c.detector.CanaryCIDRs = append(c.detector.CanaryCIDRs, p)
+			}
+		}
+		if raw, ok := lookup("OPENSANDBOX_EGRESS_SCAN_CANARY_PORTS"); ok {
+			c.detector.CanaryPorts, err = parsePorts(raw)
+			if err != nil {
+				return c, err
+			}
+		}
+		for _, v := range []struct {
+			name   string
+			target *int
+		}{
+			{"CANARY_CIDR_HITS", &c.detector.CanaryCIDRHits}, {"CANARY_PORT_HOSTS", &c.detector.CanaryPortHosts}, {"PORT_FANOUT", &c.detector.PortFanout}, {"IP_FANOUT", &c.detector.IPFanout},
+		} {
+			if raw := get("OPENSANDBOX_EGRESS_SCAN_" + v.name); raw != "" {
+				n, err := strconv.Atoi(raw)
+				if err != nil {
+					return c, err
+				}
+				*v.target = n
+			}
+		}
+		c.ingress, err = parsePorts(get("OPENSANDBOX_EGRESS_QUARANTINE_ALLOW_INGRESS_PORTS"))
+		if err != nil {
+			return c, err
+		}
+		c.webhook = get("OPENSANDBOX_EGRESS_QUARANTINE_WEBHOOK")
 	}
 	if _, err := scandetection.New(c.detector); err != nil {
-		return c, err
-	}
-	c.ingress, err = parsePorts(get("OPENSANDBOX_EGRESS_QUARANTINE_ALLOW_INGRESS_PORTS"))
-	if err != nil {
 		return c, err
 	}
 	_, port, err := net.SplitHostPort(envValue(get, constants.EnvEgressHTTPAddr, constants.DefaultEgressServerAddr))
@@ -143,7 +230,6 @@ func scanConfigFromEnv(profile, mode string, lookup func(string) (string, bool))
 	if _, err := containment.New(c.ingress, nil); err != nil {
 		return c, err
 	}
-	c.webhook = get("OPENSANDBOX_EGRESS_QUARANTINE_WEBHOOK")
 	if c.webhook != "" {
 		if _, err := events.NewScanWebhook(c.webhook, nil); err != nil {
 			return c, err
@@ -297,7 +383,7 @@ func (s *scanRuntime) close() {
 // A separate path makes old component images fail readiness instead of silently
 // accepting a server-side scan switch they do not implement.
 func registerScanReadiness(mux *http.ServeMux, health http.HandlerFunc) {
-	mode := strings.TrimSpace(os.Getenv(constants.EnvScanDetection))
+	mode := constants.ScanDetectionMode(os.LookupEnv)
 	if mode == "detect" || mode == "quarantine" {
 		mux.HandleFunc("/scan/ready/"+mode, health)
 	}

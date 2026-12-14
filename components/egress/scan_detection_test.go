@@ -73,6 +73,78 @@ func TestScanConfiguration(t *testing.T) {
 	require.Empty(t, c.detector.CanaryPorts)
 }
 
+func TestScanConfigurationJSON(t *testing.T) {
+	defaults := scandetection.DefaultConfig()
+	for _, mode := range []string{"dns+nft", "forward"} {
+		c, err := scanConfigFromEnv("", mode, scanLookup(map[string]string{
+			constants.EnvScanConfig: `{"mode":"quarantine"}`,
+			droptelemetry.EnvMode:   "sample",
+		}))
+		require.NoError(t, err)
+		require.Equal(t, "quarantine", c.mode)
+		require.Equal(t, defaults, c.detector)
+		require.Equal(t, []uint16{18080}, c.ingress)
+	}
+
+	// Explicit empty slices disable canaries; omitted fields retain defaults.
+	c, err := scanConfigFromEnv("", "dns+nft", scanLookup(map[string]string{
+		constants.EnvScanConfig: `{"mode":"detect","canary_cidrs":[],"canary_ports":[]}`,
+		droptelemetry.EnvMode:   "sample",
+	}))
+	require.NoError(t, err)
+	require.Empty(t, c.detector.CanaryCIDRs)
+	require.Empty(t, c.detector.CanaryPorts)
+	require.Equal(t, defaults.CanaryCIDRHits, c.detector.CanaryCIDRHits)
+
+	// Full JSON config overrides thresholds, canaries, ingress ports, and webhook,
+	// and ignores legacy flat env vars when EnvScanConfig is set.
+	c, err = scanConfigFromEnv("", "dns+nft", scanLookup(map[string]string{
+		constants.EnvScanConfig:                       `{"mode":"quarantine","canary_cidrs":["10.0.0.0/8"],"canary_ports":[2222],"canary_cidr_hits":7,"canary_port_hosts":4,"port_fanout":20,"ip_fanout":40,"allow_ingress_ports":[19090],"webhook":"https://soc.internal.example/hook"}`,
+		constants.EnvScanDetection:                    "detect",
+		"OPENSANDBOX_EGRESS_SCAN_IP_FANOUT":           "999",
+		"OPENSANDBOX_EGRESS_QUARANTINE_WEBHOOK":       "https://legacy.invalid/hook",
+		droptelemetry.EnvMode:                         "sample",
+		constants.EnvEgressHTTPAddr:                   ":18443",
+	}))
+	require.NoError(t, err)
+	require.Equal(t, "quarantine", c.mode)
+	require.Equal(t, []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, c.detector.CanaryCIDRs)
+	require.Equal(t, []uint16{2222}, c.detector.CanaryPorts)
+	require.Equal(t, 7, c.detector.CanaryCIDRHits)
+	require.Equal(t, 4, c.detector.CanaryPortHosts)
+	require.Equal(t, 20, c.detector.PortFanout)
+	require.Equal(t, 40, c.detector.IPFanout)
+	require.Equal(t, []uint16{19090, 18443}, c.ingress)
+	require.Equal(t, "https://soc.internal.example/hook", c.webhook)
+
+	// JSON mode="off" takes precedence over legacy EnvScanDetection.
+	c, err = scanConfigFromEnv("", "dns+nft", scanLookup(map[string]string{
+		constants.EnvScanConfig:    `{"mode":"off"}`,
+		constants.EnvScanDetection: "quarantine",
+	}))
+	require.NoError(t, err)
+	require.Equal(t, "off", c.mode)
+
+	// Fail closed on malformed JSON, unknown fields, trailing data, or invalid values.
+	for _, v := range []map[string]string{
+		{constants.EnvScanConfig: `{invalid`, constants.EnvScanDetection: "detect", droptelemetry.EnvMode: "sample"},
+		{constants.EnvScanConfig: `{"mode":"detect","unknown":true}`, droptelemetry.EnvMode: "sample"},
+		{constants.EnvScanConfig: `{"mode":"detect"} trailing`, droptelemetry.EnvMode: "sample"},
+		{constants.EnvScanConfig: `{"mode":"invalid"}`, droptelemetry.EnvMode: "sample"},
+		{constants.EnvScanConfig: `{"mode":"detect"}`},
+		{constants.EnvScanConfig: `{"mode":"detect","canary_cidrs":[""]}`, droptelemetry.EnvMode: "sample"},
+		{constants.EnvScanConfig: `{"mode":"detect","canary_cidrs":["bad"]}`, droptelemetry.EnvMode: "sample"},
+		{constants.EnvScanConfig: `{"mode":"detect","canary_ports":[0]}`, droptelemetry.EnvMode: "sample"},
+		{constants.EnvScanConfig: `{"mode":"detect","canary_ports":[65536]}`, droptelemetry.EnvMode: "sample"},
+		{constants.EnvScanConfig: `{"mode":"detect","ip_fanout":0}`, droptelemetry.EnvMode: "sample"},
+		{constants.EnvScanConfig: `{"mode":"detect","allow_ingress_ports":[0]}`, droptelemetry.EnvMode: "sample"},
+		{constants.EnvScanConfig: `{"mode":"detect","webhook":"file:///tmp/x"}`, droptelemetry.EnvMode: "sample"},
+	} {
+		_, err = scanConfigFromEnv("", "dns+nft", scanLookup(v))
+		require.Error(t, err, "expected error for %v", v)
+	}
+}
+
 type fakeScanFence struct {
 	present bool
 	err     error
@@ -230,6 +302,21 @@ func TestScanReadinessIsModeSpecific(t *testing.T) {
 			require.Equal(t, want, w.Code)
 		}
 	}
+
+	// EnvScanConfig JSON also drives readiness and overrides legacy EnvScanDetection.
+	t.Setenv(constants.EnvScanDetection, "detect")
+	for _, mode := range []string{"off", "detect", "quarantine"} {
+		t.Setenv(constants.EnvScanConfig, `{"mode":"`+mode+`"}`)
+		for _, m := range []string{"detect", "quarantine"} {
+			w := httptest.NewRecorder()
+			forwardHTTPHandler(func() error { return nil }).ServeHTTP(w, httptest.NewRequest("GET", "/scan/ready/"+m, nil))
+			want := 404
+			if m == mode {
+				want = 200
+			}
+			require.Equal(t, want, w.Code)
+		}
+	}
 }
 
 func TestScanControlDNSDoesNotReplaceDefaultResolver(t *testing.T) {
@@ -267,6 +354,20 @@ func TestScanControlTrustBoundary(t *testing.T) {
 			options, err := parseNftOptions(nil)
 			require.NoError(t, err)
 			require.Equal(t, trusted, options.ControlTraffic, "policy=%s scan=%s", policyMode, mode)
+		}
+	}
+
+	// EnvScanConfig JSON also drives ScanControlMarks and overrides legacy EnvScanDetection.
+	t.Setenv(constants.EnvScanDetection, "quarantine")
+	for _, policyMode := range []string{"dns+nft", "forward"} {
+		t.Setenv(constants.EnvEgressMode, policyMode)
+		for _, mode := range []string{"off", "detect", "quarantine"} {
+			t.Setenv(constants.EnvScanConfig, `{"mode":"`+mode+`"}`)
+			trusted := mode == "quarantine" || mode == "detect" && policyMode == "forward"
+			require.Equal(t, trusted, len(constants.ScanControlMarks()) > 0)
+			options, err := parseNftOptions(nil)
+			require.NoError(t, err)
+			require.Equal(t, trusted, options.ControlTraffic, "json policy=%s scan=%s", policyMode, mode)
 		}
 	}
 }
