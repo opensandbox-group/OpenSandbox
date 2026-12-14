@@ -36,7 +36,6 @@ from opensandbox_server.services.constants import (
     OTEL_EXPORTER_OTLP_ENDPOINT,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
     OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR,
-    OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID,
     OPENSANDBOX_EGRESS_SANDBOX_ID,
     OPENSANDBOX_EGRESS_TOKEN,
     EGRESS_UPSTREAM_EXTRA_CA_PATH,
@@ -600,17 +599,14 @@ class DockerNetworkingMixin:
         if credential_proxy_enabled:
             sidecar_env.append(f"{OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT}=true")
 
-        # OSEP-0025 ES512 caller auth: inject 0400 signing.key directly into
-        # the egress sidecar container via put_archive (never in env, never on
-        # host /tmp); record public JWK on the sidecar container label.
+        # OSEP-0025 ES512 caller auth: inject 0400 signing.key and kid directly
+        # into the egress sidecar container via put_archive (never in env, never
+        # on host /tmp); record public JWK on the sidecar container label.
         signing_material = generate_sidecar_signing_material(
             sandbox_id, scope=DOCKER_SIGNING_SCOPE
         )
         sidecar_env.append(
             f"{OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR}={EGRESS_SIGNING_KEY_MOUNT_PATH}"
-        )
-        sidecar_env.append(
-            f"{OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID}={signing_material.kid}"
         )
         sidecar_labels[EGRESS_SIGNING_JWK_ANNOTATION] = signing_material.jwk_json
 
@@ -718,7 +714,9 @@ class DockerNetworkingMixin:
             with self._docker_operation("inject egress signing key", sandbox_id):
                 sidecar_container.put_archive(
                     path="/",
-                    data=build_docker_signing_key_archive(signing_material.private_pem),
+                    data=build_docker_signing_key_archive(
+                        signing_material.private_pem, kid=signing_material.kid
+                    ),
                 )
             with self._docker_operation("start egress sidecar", sandbox_id):
                 sidecar_container.start()
