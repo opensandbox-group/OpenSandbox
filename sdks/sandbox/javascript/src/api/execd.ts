@@ -547,6 +547,7 @@ export interface paths {
          * Delete directories
          * @description Recursively deletes one or multiple directories and all their contents.
          *     Similar to rm -rf. Use with caution as this operation cannot be undone.
+         *     Only removes directories, not files. Use RemoveFiles for file removal.
          */
         delete: operations["removeDirs"];
         options?: never;
@@ -2842,6 +2843,7 @@ export interface operations {
                 };
                 content?: never;
             };
+            400: components["responses"]["BadRequest"];
             500: components["responses"]["InternalServerError"];
         };
     };
