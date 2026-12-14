@@ -17,16 +17,19 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from redis import Redis
 from redis.asyncio import Redis as AsyncRedis
 from test_redis_pool_store import _FakeRedis
 
+from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import (
     PoolDestroyedException,
     PoolStateStoreUnavailableException,
 )
+from opensandbox.pool import PoolCreationSpec, SandboxPoolAsync
 from opensandbox.pool_redis import AsyncRedisPoolStateStore
 from opensandbox.pool_types import PoolDestroyState
 
@@ -165,6 +168,41 @@ async def test_async_redis_store_max_idle_is_shared(
     assert await store.get_max_idle("pool") == 7
     await store.set_max_idle("pool", 0)
     assert await store.get_max_idle("pool") == 0
+
+
+@pytest.mark.asyncio
+async def test_async_redis_warmup_dropped_after_remote_resize_to_zero(
+    async_redis_store: tuple[AsyncRedisPoolStateStore, Any, str],
+) -> None:
+    store, client, prefix = async_redis_store
+    remote = AsyncRedisPoolStateStore(client, prefix)
+    closed = asyncio.Event()
+    sandbox = AsyncMock(id="late")
+    sandbox.is_healthy.return_value = True
+    sandbox.close.side_effect = closed.set
+
+    async def shrink_during_warmup(_: Any) -> None:
+        await remote.set_max_idle("pool", 0)
+
+    pool = SandboxPoolAsync(
+        pool_name="pool",
+        max_idle=1,
+        state_store=store,
+        connection_config=ConnectionConfig(),
+        creation_spec=PoolCreationSpec(image="ubuntu:22.04"),
+        sandbox_manager_factory=AsyncMock(),
+        sandbox_creator=AsyncMock(return_value=sandbox),
+        warmup_sandbox_preparer=shrink_during_warmup,
+    )
+    await pool.start()
+    try:
+        await asyncio.wait_for(closed.wait(), timeout=2)
+        sandbox.kill.assert_awaited_once()
+        assert (await pool.snapshot()).failure_count == 0
+        assert (await remote.snapshot_counters("pool")).idle_count == 0
+        assert await remote.try_take_idle("pool") is None
+    finally:
+        await pool.shutdown(False)
 
 
 @pytest.mark.asyncio
