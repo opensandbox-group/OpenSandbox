@@ -37,7 +37,6 @@ from opensandbox_server.services.constants import (
     EGRESS_SIGNING_JWK_ANNOTATION,
     EGRESS_SIGNING_KEY_MOUNT_PATH,
     OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR,
-    OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID,
 )
 from opensandbox_server.services.egress_signing import (
     build_docker_signing_key_archive,
@@ -113,7 +112,9 @@ def create_app(*, api_key: str) -> FastAPI:
     @app.post("/_test/sidecar/{scope}/{sandbox_id}")
     def provision_sidecar(scope: str, sandbox_id: str) -> dict[str, Any]:
         material = generate_sidecar_signing_material(sandbox_id, scope=scope)
-        archive_bytes = build_docker_signing_key_archive(material.private_pem)
+        archive_bytes = build_docker_signing_key_archive(
+            material.private_pem, kid=material.kid
+        )
         workload = {
             "metadata": {
                 "name": sandbox_id,
@@ -132,10 +133,6 @@ def create_app(*, api_key: str) -> FastAPI:
                                     {
                                         "name": OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR,
                                         "value": EGRESS_SIGNING_KEY_MOUNT_PATH,
-                                    },
-                                    {
-                                        "name": OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID,
-                                        "value": material.kid,
                                     },
                                 ],
                             }
@@ -165,15 +162,13 @@ def create_app(*, api_key: str) -> FastAPI:
         patch_body = build_egress_signing_rotation_patch(
             workload,
             "template",
-            new_kid=rotated.kid,
             new_jwk_json=rotated.jwk_json,
         )
-        archive_bytes = build_docker_signing_key_archive(rotated.private_pem)
+        archive_bytes = build_docker_signing_key_archive(
+            rotated.private_pem, kid=rotated.kid
+        )
         with lock:
             workload["metadata"]["annotations"].update(patch_body["metadata"]["annotations"])
-            workload["spec"]["template"]["spec"]["containers"] = patch_body["spec"]["template"][
-                "spec"
-            ]["containers"]
         jwks_service.invalidate_sandbox(sandbox_id)
         return {
             "kid": rotated.kid,

@@ -40,6 +40,16 @@ import (
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 )
 
+// scheduleSandbox runs one scheduling round without the rest of Pool reconciliation.
+func (r *PoolReconciler) scheduleSandbox(ctx context.Context, pool *sandboxv1alpha1.Pool, sandboxes []*sandboxv1alpha1.BatchSandbox, pods []*v1.Pod) (*scheduleResult, error) {
+	spec := &allocSpec{Pool: pool, Sandboxes: sandboxes, Pods: pods}
+	action, err := r.computeSchedule(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	return r.applySchedule(ctx, spec, action)
+}
+
 type unavailablePoolPodReader struct {
 	kclient.Reader
 	podKey types.NamespacedName
@@ -128,6 +138,55 @@ var _ = Describe("Pool scale", func() {
 				cnt := min(pool.Spec.CapacitySpec.PoolMax, pool.Spec.CapacitySpec.BufferMin)
 				g.Expect(pool.Status.ObservedGeneration).To(Equal(pool.Generation))
 				g.Expect(pool.Status.Total).To(Equal(cnt))
+			}, timeout, interval).Should(Succeed())
+		})
+		It("refreshes capacity during a scheduling failure and allocates after recovery", func() {
+			pool := &sandboxv1alpha1.Pool{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, pool)).To(Succeed())
+			Expect(pool.Status.Available).To(BeZero())
+			pods := &v1.PodList{}
+			Expect(k8sClient.List(ctx, pods, kclient.InNamespace(pool.Namespace),
+				kclient.MatchingFields{fieldindex.IndexNameForOwnerRefUID: string(pool.UID)})).To(Succeed())
+			Expect(pods.Items).To(HaveLen(1))
+
+			By("blocking scheduling with a malformed release request before the buffer becomes ready")
+			sandbox := &sandboxv1alpha1.BatchSandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					GenerateName: "schedule-failure-", Namespace: pool.Namespace,
+					Annotations: map[string]string{annoAllocReleaseKey: "{"},
+				},
+				Spec: sandboxv1alpha1.BatchSandboxSpec{PoolRef: pool.Name, Replicas: ptr.To(int32(1))},
+			}
+			Expect(k8sClient.Create(ctx, sandbox)).To(Succeed())
+			DeferCleanup(func() { Expect(kclient.IgnoreNotFound(k8sClient.Delete(ctx, sandbox))).To(Succeed()) })
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, kclient.ObjectKeyFromObject(sandbox), sandbox)).To(Succeed())
+				g.Expect(sandbox.Annotations).To(HaveKeyWithValue(annoAllocReleaseKey, "{"))
+			}, timeout, interval).Should(Succeed())
+
+			pod := &pods.Items[0]
+			pod.Status.Phase = v1.PodRunning
+			pod.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
+			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, typeNamespacedName, pool)).To(Succeed())
+				g.Expect(pool.Status.Available).To(Equal(int32(1)))
+				g.Expect(pool.Status.Allocated).To(BeZero())
+				g.Expect(pool.Status.Total).To(Equal(int32(1)))
+			}, timeout, interval).Should(Succeed())
+
+			By("repairing the request so the controller can allocate and refill the buffer")
+			before := sandbox.DeepCopy()
+			delete(sandbox.Annotations, annoAllocReleaseKey)
+			Expect(k8sClient.Patch(ctx, sandbox, kclient.MergeFrom(before))).To(Succeed())
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, kclient.ObjectKeyFromObject(sandbox), sandbox)).To(Succeed())
+				allocation, err := getSandboxAllocation(sandbox)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(allocation.Pods).To(Equal([]string{pod.Name}))
+				g.Expect(k8sClient.Get(ctx, typeNamespacedName, pool)).To(Succeed())
+				g.Expect(pool.Status.Allocated).To(Equal(int32(1)))
+				g.Expect(pool.Status.Total).To(Equal(int32(2)))
 			}, timeout, interval).Should(Succeed())
 		})
 		It("should successfully scale out pool buffer size", func() {
