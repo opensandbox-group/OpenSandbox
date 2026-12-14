@@ -412,50 +412,9 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		emit(fragment)
 	}
 
-	// carry holds the tail of an unfinished piece of a long line: the wrapper's
-	// env-dump marker follows output that lacks a trailing newline on the same
-	// line, so it can be split across two pieces. The scanner always passes
-	// another fragment after an unfinished piece, so carry is never left over.
-	var carry string
-	stdout := &sessionOutputReader{file: stdoutR}
-	scanDone := make(chan error, 1)
-	safego.Go(func() {
-		scanDone <- scanLineFragments(stdout, func(fragment string, complete bool) {
-			fragment = carry + fragment
-			carry = ""
-			if !complete {
-				fragment, carry = holdBackMarkerPrefix(fragment, envDumpStartMarker)
-			}
-			handleFragment(fragment)
-		})
-	})
-
-	waitErr := mp.Wait()
-
-	var scanErr error
-	select {
-	case scanErr = <-scanDone:
-	case <-wrapperDone:
-		// The shell has exited after its last line, so the pipe stays open
-		// only for background jobs that inherited stdout (`server &`). They
-		// must not hold the run open until they exit or the run times out;
-		// output they write shortly after (e.g. a `>(tee)` flushing) is kept.
-		stdout.startDrain()
-		scanErr = <-scanDone
-		if errors.Is(scanErr, os.ErrDeadlineExceeded) {
-			scanErr = nil
-			// Keep draining instead of closing: a closed read end would kill
-			// the jobs with SIGPIPE on their next write. The session keeps
-			// ownership of the jobs and the drain, so close() still ends them.
-			_ = stdoutR.SetReadDeadline(time.Time{})
-			if s.detachRun(runPid, stdoutR) {
-				closeStdout = false
-				safego.Go(func() {
-					_, _ = io.Copy(io.Discard, stdoutR)
-					s.releaseDetachedRun(runPid, stdoutR)
-				})
-			}
-		}
+	waitErr, scanErr, detached := s.collectRunOutput(mp, stdoutR, runPid, wrapperDone, handleFragment)
+	if detached {
+		closeStdout = false
 	}
 	if inEnv {
 		flushEnvRecord()
@@ -476,17 +435,82 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		exitCode = &code
 	}
 
+	s.applyRunState(envLines, pwdLine)
+
+	return reportRunResult(request, waitErr, exitCode, startAt)
+}
+
+// applyRunState stores the environment and working directory the wrapper
+// dumped at the end of a run, so the next run starts from them.
+func (s *bashSession) applyRunState(envLines []string, pwdLine string) {
 	updatedEnv := parseExportDump(envLines)
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if len(updatedEnv) > 0 {
 		s.env = updatedEnv
 	}
 	if pwdLine != "" {
 		s.cwd = pwdLine
 	}
-	s.mu.Unlock()
+}
 
-	return reportRunResult(request, waitErr, exitCode, startAt)
+// collectRunOutput feeds the run's stdout to handleFragment and waits for the
+// shell to exit. If the wrapper printed its exit marker but background jobs
+// that inherited stdout keep the pipe open, the remaining output is drained
+// briefly and the pipe is handed to the session. detached reports that the
+// session now owns stdoutR, so the caller must not close it.
+func (s *bashSession) collectRunOutput(
+	mp *managedProcess,
+	stdoutR *os.File,
+	runPid int,
+	wrapperDone <-chan struct{},
+	handleFragment func(fragment string),
+) (waitErr, scanErr error, detached bool) {
+	// carry holds the tail of an unfinished piece of a long line: the wrapper's
+	// env-dump marker follows output that lacks a trailing newline on the same
+	// line, so it can be split across two pieces. The scanner always passes
+	// another fragment after an unfinished piece, so carry is never left over.
+	var carry string
+	stdout := &sessionOutputReader{file: stdoutR}
+	scanDone := make(chan error, 1)
+	safego.Go(func() {
+		scanDone <- scanLineFragments(stdout, func(fragment string, complete bool) {
+			fragment = carry + fragment
+			carry = ""
+			if !complete {
+				fragment, carry = holdBackMarkerPrefix(fragment, envDumpStartMarker)
+			}
+			handleFragment(fragment)
+		})
+	})
+
+	waitErr = mp.Wait()
+
+	select {
+	case scanErr = <-scanDone:
+	case <-wrapperDone:
+		// The shell has exited after its last line, so the pipe stays open
+		// only for background jobs that inherited stdout (`server &`). They
+		// must not hold the run open until they exit or the run times out;
+		// output they write shortly after (e.g. a `>(tee)` flushing) is kept.
+		stdout.startDrain()
+		scanErr = <-scanDone
+		if errors.Is(scanErr, os.ErrDeadlineExceeded) {
+			scanErr = nil
+			// Keep draining instead of closing: a closed read end would kill
+			// the jobs with SIGPIPE on their next write. The session keeps
+			// ownership of the jobs and the drain, so close() still ends them.
+			_ = stdoutR.SetReadDeadline(time.Time{})
+			if s.detachRun(runPid, stdoutR) {
+				detached = true
+				safego.Go(func() {
+					_, _ = io.Copy(io.Discard, stdoutR)
+					s.releaseDetachedRun(runPid, stdoutR)
+				})
+			}
+		}
+	}
+	return waitErr, scanErr, detached
 }
 
 // scanLineFragments reads r and calls onFragment for each fragment terminated
