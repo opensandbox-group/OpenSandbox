@@ -314,6 +314,7 @@ func TestScanControlDNSUsesSnapshotsAndMarkedSockets(t *testing.T) {
 }
 
 func TestScanReadinessIsModeSpecific(t *testing.T) {
+	t.Setenv(constants.EnvScanConfig, "")
 	for _, mode := range []string{"off", "detect", "quarantine"} {
 		t.Setenv(constants.EnvScanDetection, mode)
 		for _, m := range []string{"detect", "quarantine"} {
@@ -369,6 +370,7 @@ func TestScanControlDNSDoesNotReplaceDefaultResolver(t *testing.T) {
 }
 
 func TestScanControlTrustBoundary(t *testing.T) {
+	t.Setenv(constants.EnvScanConfig, "")
 	for _, policyMode := range []string{"dns+nft", "forward"} {
 		t.Setenv(constants.EnvEgressMode, policyMode)
 		for _, mode := range []string{"off", "detect", "quarantine"} {
@@ -440,6 +442,7 @@ func TestScanMixedForwardMainProcess(t *testing.T) {
 }
 
 func TestScanMixedForwardMainRejected(t *testing.T) {
+	t.Setenv(constants.EnvScanConfig, "")
 	for _, scan := range []string{"off", "detect", "quarantine"} {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestScanMixedForwardMainProcess$")
 		cmd.Env = append(os.Environ(), "OSB_SCAN_MIXED_MAIN=1", constants.EnvEgressMode+"=dns+forward", constants.EnvScanDetection+"="+scan, droptelemetry.EnvMode+"=sample")

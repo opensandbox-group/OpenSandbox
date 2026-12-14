@@ -55,16 +55,36 @@ def test_scan_deprecated_threshold_fields_warn_only_when_explicitly_set(tmp_path
     handler = _Capture(level=logging.WARNING)
     config_logger.addHandler(handler)
     try:
-        EgressScanConfig(mode="detect", allow_ingress_ports=[8080], webhook="https://soc.internal.example/hook")
+        clean_file = tmp_path / "clean.toml"
+        clean_file.write_text(
+            '[runtime]\ntype = "docker"\nexecd_image = "opensandbox/execd:latest"\n\n'
+            '[egress]\nmode = "dns+nft"\n\n'
+            '[egress.scan_detection]\nmode = "detect"\nallow_ingress_ports = [8080]\n'
+            'webhook = "https://soc.internal.example/hook"\n',
+            encoding="utf-8",
+        )
+        load_config(clean_file)
         assert not records
 
-        # Explicit values matching defaults must still trigger the deprecation warning.
-        cfg = EgressScanConfig(mode="detect", sample_rate=20, port_fanout=16)
-        assert cfg.sample_rate == 20
-        assert cfg.port_fanout == 16
+        # Explicit values matching defaults must still trigger the deprecation warning,
+        # and a repeated load_config() for the same file (CLI + main.py startup) must
+        # only emit it once.
+        defaults_file = tmp_path / "defaults.toml"
+        defaults_file.write_text(
+            '[runtime]\ntype = "docker"\nexecd_image = "opensandbox/execd:latest"\n\n'
+            '[egress]\nmode = "dns+nft"\n\n'
+            '[egress.scan_detection]\nmode = "detect"\nsample_rate = 20\nport_fanout = 16\n',
+            encoding="utf-8",
+        )
+        loaded_defaults = load_config(defaults_file)
+        assert loaded_defaults.egress.scan_detection.sample_rate == 20
+        assert loaded_defaults.egress.scan_detection.port_fanout == 16
         assert len(records) == 1
         assert "port_fanout, sample_rate" in records[0].getMessage()
         assert "1.4.0" in records[0].getMessage()
+
+        load_config(defaults_file)
+        assert len(records) == 1
 
         records.clear()
         config_file = tmp_path / "sandbox.toml"
@@ -78,10 +98,9 @@ def test_scan_deprecated_threshold_fields_warn_only_when_explicitly_set(tmp_path
         assert loaded.egress.scan_detection.canary_cidr_hits == 7
         assert loaded.egress.scan_detection.canary_port_hosts == 4
         assert loaded.egress.scan_detection.ip_fanout == 64
-        assert any(
-            "canary_cidr_hits, canary_port_hosts, ip_fanout" in rec.getMessage() and "1.4.0" in rec.getMessage()
-            for rec in records
-        )
+        assert len(records) == 1
+        assert "canary_cidr_hits, canary_port_hosts, ip_fanout" in records[0].getMessage()
+        assert "1.4.0" in records[0].getMessage()
     finally:
         config_logger.removeHandler(handler)
 
