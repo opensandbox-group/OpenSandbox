@@ -147,6 +147,8 @@ def sync_detailed(
     is True and no terminal Pod failure was recorded. Other Failed sandboxes
     return 409 Conflict.
     Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
+    If an explicit timeout is unsupported or outside the runtime's resume limits, return 400 without
+    resuming the sandbox.
 
     Args:
         sandbox_id (str):
@@ -185,6 +187,8 @@ def sync(
     is True and no terminal Pod failure was recorded. Other Failed sandboxes
     return 409 Conflict.
     Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
+    If an explicit timeout is unsupported or outside the runtime's resume limits, return 400 without
+    resuming the sandbox.
 
     Args:
         sandbox_id (str):
@@ -218,6 +222,8 @@ async def asyncio_detailed(
     is True and no terminal Pod failure was recorded. Other Failed sandboxes
     return 409 Conflict.
     Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
+    If an explicit timeout is unsupported or outside the runtime's resume limits, return 400 without
+    resuming the sandbox.
 
     Args:
         sandbox_id (str):
@@ -254,6 +260,8 @@ async def asyncio(
     is True and no terminal Pod failure was recorded. Other Failed sandboxes
     return 409 Conflict.
     Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
+    If an explicit timeout is unsupported or outside the runtime's resume limits, return 400 without
+    resuming the sandbox.
 
     Args:
         sandbox_id (str):

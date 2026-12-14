@@ -33,7 +33,9 @@ class ResumeSandboxRequest:
     Attributes:
         timeout (int | None | Unset): Sandbox lifetime in seconds, starting when the sandbox resumes.
             Omit this field or set it to null to use the runtime's default resume behavior.
-            A runtime may reject a timeout it does not support or that exceeds its configured limit.
+            For CreateSandboxRequest.timeout, omission or null instead requests a sandbox without automatic expiration.
+            Resume accepts positive seconds as a signed 64-bit integer. Create's 60-second minimum and
+            server.max_sandbox_timeout_seconds do not automatically apply. A runtime may impose its own resume limits.
     """
 
     timeout: int | None | Unset = UNSET

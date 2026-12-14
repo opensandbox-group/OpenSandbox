@@ -1613,6 +1613,18 @@ class ListSandboxesResponse(BaseModel):
 
 
 
+class ResumeSandboxRequest(BaseModel):
+    """Optional parameters for resuming a sandbox."""
+
+    timeout: int | None = Field(
+        default=None,
+        strict=True,
+        ge=1,
+        le=2**63 - 1,
+        description="Sandbox lifetime in seconds from resume. Omit or use null for the runtime default.",
+    )
+
+
 class RenewSandboxExpirationRequest(BaseModel):
     """
     Request to renew sandbox expiration time.

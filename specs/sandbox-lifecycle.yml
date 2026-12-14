@@ -1295,6 +1295,7 @@ paths:
         is True and no terminal Pod failure was recorded. Other Failed sandboxes
         return 409 Conflict.
         Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
+        If an explicit timeout is unsupported or outside the runtime's resume limits, return 400 without resuming the sandbox.
       parameters:
         - $ref: '#/components/parameters/SandboxId'
       requestBody:
@@ -2762,7 +2763,9 @@ components:
           description: |
             Sandbox lifetime in seconds, starting when the sandbox resumes.
             Omit this field or set it to null to use the runtime's default resume behavior.
-            A runtime may reject a timeout it does not support or that exceeds its configured limit.
+            For CreateSandboxRequest.timeout, omission or null instead requests a sandbox without automatic expiration.
+            Resume accepts positive seconds as a signed 64-bit integer. Create's 60-second minimum and
+            server.max_sandbox_timeout_seconds do not automatically apply. A runtime may impose its own resume limits.
 
     RenewSandboxExpirationRequest:
       type: object

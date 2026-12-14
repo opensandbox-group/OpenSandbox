@@ -33,6 +33,7 @@ from opensandbox_server.api.schema import (
     PatchSandboxMetadataRequest,
     RenewSandboxExpirationRequest,
     RenewSandboxExpirationResponse,
+    ResumeSandboxRequest,
     Sandbox,
     SandboxFilter,
     Snapshot,
@@ -288,6 +289,7 @@ def pause_sandbox(
     status_code=status.HTTP_202_ACCEPTED,
     responses={
         202: {"description": "Resume operation accepted"},
+        400: {"model": ErrorResponse, "description": "The request is invalid or an explicit resume timeout is unsupported"},
         401: {"model": ErrorResponse, "description": "Authentication credentials are missing or invalid"},
         403: {"model": ErrorResponse, "description": "The authenticated user lacks permission for this operation"},
         404: {"model": ErrorResponse, "description": "The requested resource does not exist"},
@@ -308,6 +310,7 @@ def pause_sandbox(
 )
 def resume_sandbox(
     sandbox_id: str,
+    request: ResumeSandboxRequest | None = Body(None),
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
 ) -> Response:
     """
@@ -318,6 +321,14 @@ def resume_sandbox(
     Other Failed sandboxes return 409 Conflict.
     Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
     """
+    if request is not None and request.timeout is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": SandboxErrorCodes.API_NOT_SUPPORTED,
+                "message": "Setting a timeout on resume is not supported. Omit timeout or set it to null.",
+            },
+        )
     sandbox_service.resume_sandbox(sandbox_id)
     return Response(status_code=status.HTTP_202_ACCEPTED)
 
