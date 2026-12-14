@@ -65,17 +65,20 @@ type scanConfigPayload struct {
 }
 
 func parseScanConfigJSON(raw string) (scanConfigPayload, error) {
-	var payload scanConfigPayload
+	var payload *scanConfigPayload
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&payload); err != nil {
-		return payload, err
+		return scanConfigPayload{}, err
+	}
+	if payload == nil {
+		return scanConfigPayload{}, fmt.Errorf("%s must be a JSON object", constants.EnvScanConfig)
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); err != io.EOF {
-		return payload, fmt.Errorf("unexpected trailing data in %s", constants.EnvScanConfig)
+		return scanConfigPayload{}, fmt.Errorf("unexpected trailing data in %s", constants.EnvScanConfig)
 	}
-	return payload, nil
+	return *payload, nil
 }
 
 func validateScanPortInts(ports []int) ([]uint16, error) {
@@ -108,8 +111,9 @@ func scanConfigFromEnv(profile, mode string, lookup func(string) (string, bool))
 			return c, fmt.Errorf("invalid %s: %w", constants.EnvScanConfig, err)
 		}
 		jsonPayload = &parsed
-		if v := strings.TrimSpace(parsed.Mode); v != "" {
-			c.mode = v
+		c.mode = strings.TrimSpace(parsed.Mode)
+		if c.mode == "" {
+			return c, fmt.Errorf("%s requires explicit mode", constants.EnvScanConfig)
 		}
 	} else if v := get(constants.EnvScanDetection); v != "" {
 		c.mode = v

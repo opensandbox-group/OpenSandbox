@@ -99,12 +99,12 @@ func TestScanConfigurationJSON(t *testing.T) {
 	// Full JSON config overrides thresholds, canaries, ingress ports, and webhook,
 	// and ignores legacy flat env vars when EnvScanConfig is set.
 	c, err = scanConfigFromEnv("", "dns+nft", scanLookup(map[string]string{
-		constants.EnvScanConfig:                       `{"mode":"quarantine","canary_cidrs":["10.0.0.0/8"],"canary_ports":[2222],"canary_cidr_hits":7,"canary_port_hosts":4,"port_fanout":20,"ip_fanout":40,"allow_ingress_ports":[19090],"webhook":"https://soc.internal.example/hook"}`,
-		constants.EnvScanDetection:                    "detect",
-		"OPENSANDBOX_EGRESS_SCAN_IP_FANOUT":           "999",
-		"OPENSANDBOX_EGRESS_QUARANTINE_WEBHOOK":       "https://legacy.invalid/hook",
-		droptelemetry.EnvMode:                         "sample",
-		constants.EnvEgressHTTPAddr:                   ":18443",
+		constants.EnvScanConfig:                 `{"mode":"quarantine","canary_cidrs":["10.0.0.0/8"],"canary_ports":[2222],"canary_cidr_hits":7,"canary_port_hosts":4,"port_fanout":20,"ip_fanout":40,"allow_ingress_ports":[19090],"webhook":"https://soc.internal.example/hook"}`,
+		constants.EnvScanDetection:              "detect",
+		"OPENSANDBOX_EGRESS_SCAN_IP_FANOUT":     "999",
+		"OPENSANDBOX_EGRESS_QUARANTINE_WEBHOOK": "https://legacy.invalid/hook",
+		droptelemetry.EnvMode:                   "sample",
+		constants.EnvEgressHTTPAddr:             ":18443",
 	}))
 	require.NoError(t, err)
 	require.Equal(t, "quarantine", c.mode)
@@ -125,9 +125,13 @@ func TestScanConfigurationJSON(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "off", c.mode)
 
-	// Fail closed on malformed JSON, unknown fields, trailing data, or invalid values.
+	// Fail closed on malformed JSON, null, missing mode, unknown fields, trailing data, or invalid values.
 	for _, v := range []map[string]string{
 		{constants.EnvScanConfig: `{invalid`, constants.EnvScanDetection: "detect", droptelemetry.EnvMode: "sample"},
+		{constants.EnvScanConfig: `null`, constants.EnvScanDetection: "quarantine", droptelemetry.EnvMode: "sample"},
+		{constants.EnvScanConfig: `{}`, constants.EnvScanDetection: "quarantine", droptelemetry.EnvMode: "sample"},
+		{constants.EnvScanConfig: `{"canary_cidrs":[]}`, constants.EnvScanDetection: "quarantine", droptelemetry.EnvMode: "sample"},
+		{constants.EnvScanConfig: `[]`, droptelemetry.EnvMode: "sample"},
 		{constants.EnvScanConfig: `{"mode":"detect","unknown":true}`, droptelemetry.EnvMode: "sample"},
 		{constants.EnvScanConfig: `{"mode":"detect"} trailing`, droptelemetry.EnvMode: "sample"},
 		{constants.EnvScanConfig: `{"mode":"invalid"}`, droptelemetry.EnvMode: "sample"},
@@ -143,6 +147,26 @@ func TestScanConfigurationJSON(t *testing.T) {
 		_, err = scanConfigFromEnv("", "dns+nft", scanLookup(v))
 		require.Error(t, err, "expected error for %v", v)
 	}
+}
+
+func TestScanDetectionModeResolution(t *testing.T) {
+	require.Equal(t, "", constants.ScanDetectionMode(scanLookup(nil)))
+	require.Equal(t, "detect", constants.ScanDetectionMode(scanLookup(map[string]string{
+		constants.EnvScanDetection: "detect",
+	})))
+	require.Equal(t, "quarantine", constants.ScanDetectionMode(scanLookup(map[string]string{
+		constants.EnvScanConfig:    `{"mode":"quarantine"}`,
+		constants.EnvScanDetection: "detect",
+	})))
+	// Malformed or null JSON must not silently fall back to legacy EnvScanDetection.
+	require.Equal(t, "", constants.ScanDetectionMode(scanLookup(map[string]string{
+		constants.EnvScanConfig:    `{bad`,
+		constants.EnvScanDetection: "quarantine",
+	})))
+	require.Equal(t, "", constants.ScanDetectionMode(scanLookup(map[string]string{
+		constants.EnvScanConfig:    `null`,
+		constants.EnvScanDetection: "quarantine",
+	})))
 }
 
 type fakeScanFence struct {
