@@ -7,6 +7,8 @@ name: Umbrella Packages
 # skipped).
 
 on:
+  # Direct dispatch has no version or publish input. Only verify NuGet login.
+  workflow_dispatch:
   workflow_call:
     inputs:
       version:
@@ -28,12 +30,28 @@ permissions:
   contents: read
 
 jobs:
+  # The umbrella caller also uses workflow_dispatch, but always passes a version.
+  verify-nuget:
+    name: Verify NuGet trusted publishing (login only)
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.version == '' &&
+      github.repository == 'opensandbox-group/OpenSandbox' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Sign in to NuGet with OIDC
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: ${{ vars.NUGET_USER }}
+
   # ---------------------------------------------------------------------------
   # PyPI — build all five packages, then publish in dependency order
   # ---------------------------------------------------------------------------
 
   pypi:
     name: PyPI packages
+    if: ${{ inputs.version != '' }}
     runs-on: ubuntu-latest
     permissions:
       # job-scoped: workflow-level privileged permissions break some forks
@@ -120,6 +138,7 @@ jobs:
 
   npm:
     name: npm packages
+    if: ${{ inputs.version != '' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -203,6 +222,7 @@ jobs:
 
   nuget:
     name: NuGet packages
+    if: ${{ inputs.version != '' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -293,6 +313,7 @@ jobs:
 
   maven:
     name: Maven Central (Kotlin/JVM)
+    if: ${{ inputs.version != '' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
