@@ -2,7 +2,9 @@
 
 `components/e2b-shim` is the optional component proposed by [OSEP-0027](https://github.com/opensandbox-group/OpenSandbox/blob/main/oseps/0027-optional-e2b-compatibility.md). This README describes the current development scaffold only. It stays out of the docs site until the proof of concept works end to end.
 
-> **Scaffold only.** Gate 0 of OSEP-0027 is pending. The binary loads and validates configuration, starts an HTTP server, and answers a liveness check; `pkg/rules` contains pure, network-independent helpers for token derivation, template resolution, metadata encoding, timeout evaluation, and create-option validation. It does not register any E2B HTTP route, implement any command or file operation, or call the native OpenSandbox API or envd. No E2B SDK, envd, or Fast Sandbox combination has been tested. Do not treat this module as a deployment recipe or a compatibility commitment.
+> **Scaffold only.** Gate 0 of OSEP-0027 is pending. The binary loads and validates configuration and serves a liveness check. It registers no E2B routes and makes no calls to OpenSandbox or envd. This scaffold makes no SDK compatibility commitment.
+
+Two library packages support the planned adapter. [`pkg/rules`](pkg/rules) handles token derivation, template resolution, metadata encoding, timeouts and create options. [`pkg/native`](pkg/native) implements template-based create, get, delete, endpoint lookup and metadata patch against the [native lifecycle API](../../specs/sandbox-lifecycle.yml). The client retries selected read failures within a fixed attempt limit. It submits each mutation once and reports an ambiguous outcome if the response is lost.
 
 Development commands and dependency guidelines: [DEVELOPMENT.md](DEVELOPMENT.md)
 
