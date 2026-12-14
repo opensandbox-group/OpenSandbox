@@ -66,6 +66,7 @@ const (
 	firecrackerReadyCondition        = corev1.NodeConditionType("FirecrackerReady")
 	runnerServiceAccountName         = RunnerServiceAccountName
 	runnerClusterRoleName            = RunnerServiceAccountName
+	runnerBenchRoleName              = RunnerServiceAccountName + "-bench"
 	ephemeralRegistryName            = "opensandbox-bench-registry"
 	ephemeralRegistryPort            = 5000
 	ephemeralRegistryTLSSecret       = "opensandbox-bench-registry-tls"
@@ -508,6 +509,46 @@ func upsertClusterRoleBinding(ctx context.Context, client kubernetes.Interface, 
 	_, err = client.RbacV1().ClusterRoleBindings().Update(ctx, crb, metav1.UpdateOptions{})
 	if err != nil {
 		return fmt.Errorf("update clusterrolebinding %q: %w", crb.Name, err)
+	}
+	return nil
+}
+
+func upsertRole(ctx context.Context, client kubernetes.Interface, role *rbacv1.Role) error {
+	existing, err := client.RbacV1().Roles(role.Namespace).Get(ctx, role.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err = client.RbacV1().Roles(role.Namespace).Create(ctx, role, metav1.CreateOptions{})
+		if err != nil {
+			return fmt.Errorf("create role %s/%s: %w", role.Namespace, role.Name, err)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get role %s/%s: %w", role.Namespace, role.Name, err)
+	}
+	role.ResourceVersion = existing.ResourceVersion
+	_, err = client.RbacV1().Roles(role.Namespace).Update(ctx, role, metav1.UpdateOptions{})
+	if err != nil {
+		return fmt.Errorf("update role %s/%s: %w", role.Namespace, role.Name, err)
+	}
+	return nil
+}
+
+func upsertRoleBinding(ctx context.Context, client kubernetes.Interface, rb *rbacv1.RoleBinding) error {
+	existing, err := client.RbacV1().RoleBindings(rb.Namespace).Get(ctx, rb.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err = client.RbacV1().RoleBindings(rb.Namespace).Create(ctx, rb, metav1.CreateOptions{})
+		if err != nil {
+			return fmt.Errorf("create rolebinding %s/%s: %w", rb.Namespace, rb.Name, err)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get rolebinding %s/%s: %w", rb.Namespace, rb.Name, err)
+	}
+	rb.ResourceVersion = existing.ResourceVersion
+	_, err = client.RbacV1().RoleBindings(rb.Namespace).Update(ctx, rb, metav1.UpdateOptions{})
+	if err != nil {
+		return fmt.Errorf("update rolebinding %s/%s: %w", rb.Namespace, rb.Name, err)
 	}
 	return nil
 }

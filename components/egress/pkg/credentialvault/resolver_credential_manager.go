@@ -219,15 +219,13 @@ func (m *resolverCredentialManager) Len() int {
 
 // lazyDefaultCredentialProvider loads the process signer lazily on first TCP
 // dial and swaps its memoized manager automatically if the mounted signing key
-// rotates on disk or in env, using cheap stat/inode checks on the hot path.
+// rotates on disk, using cheap stat/inode checks on the hot path.
 type lazyDefaultCredentialProvider struct {
 	mu          sync.Mutex
 	dir         string
-	kidEnv      string
 	sandboxID   string
 	keyFileInfo os.FileInfo
 	kidFileInfo os.FileInfo
-	hasKidFile  bool
 	fingerprint string
 	manager     *resolverCredentialManager
 }
@@ -250,28 +248,19 @@ func (p *lazyDefaultCredentialProvider) Credential(subject, audience string) (st
 	if dir == "" {
 		return "", fmt.Errorf("resolver caller-auth signing key is not configured")
 	}
-	kidEnv := strings.TrimSpace(os.Getenv(constants.EnvCredentialResolverSigningKid))
 	sandboxID := strings.TrimSpace(os.Getenv(constants.EnvSandboxID))
 
 	keyPath := filepath.Join(dir, constants.CredentialResolverSigningKeyFile)
-	keyInfo, statErr := os.Stat(keyPath)
-	var kidInfo os.FileInfo
-	hasKidFile := false
-	if statErr == nil && kidEnv == "" {
-		if info, err := os.Stat(filepath.Join(dir, constants.CredentialResolverSigningKidFile)); err == nil {
-			kidInfo = info
-			hasKidFile = true
-		}
-	}
+	kidPath := filepath.Join(dir, constants.CredentialResolverSigningKidFile)
+	keyInfo, keyStatErr := os.Stat(keyPath)
+	kidInfo, kidStatErr := os.Stat(kidPath)
 
-	if statErr == nil {
+	if keyStatErr == nil && kidStatErr == nil {
 		p.mu.Lock()
 		if p.manager != nil &&
 			p.dir == dir &&
-			p.kidEnv == kidEnv &&
 			p.sandboxID == sandboxID &&
 			sameFileSnapshot(p.keyFileInfo, keyInfo) &&
-			p.hasKidFile == hasKidFile &&
 			sameFileSnapshot(p.kidFileInfo, kidInfo) {
 			mgr := p.manager
 			p.mu.Unlock()
@@ -294,11 +283,9 @@ func (p *lazyDefaultCredentialProvider) Credential(subject, audience string) (st
 		p.fingerprint = fp
 	}
 	p.dir = dir
-	p.kidEnv = kidEnv
 	p.sandboxID = sandboxID
 	p.keyFileInfo = keyInfo
 	p.kidFileInfo = kidInfo
-	p.hasKidFile = hasKidFile
 	mgr := p.manager
 	p.mu.Unlock()
 	return mgr.Credential(subject, audience)
@@ -321,10 +308,8 @@ func resetDefaultResolverCredentialProvider() {
 	processDefaultCredentialProvider.manager = nil
 	processDefaultCredentialProvider.fingerprint = ""
 	processDefaultCredentialProvider.dir = ""
-	processDefaultCredentialProvider.kidEnv = ""
 	processDefaultCredentialProvider.sandboxID = ""
 	processDefaultCredentialProvider.keyFileInfo = nil
 	processDefaultCredentialProvider.kidFileInfo = nil
-	processDefaultCredentialProvider.hasKidFile = false
 	processDefaultCredentialProvider.mu.Unlock()
 }

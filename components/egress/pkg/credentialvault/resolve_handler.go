@@ -100,7 +100,7 @@ func NewResolveHandler(access ResolveAccessFunc) *ResolveHandler {
 	return newResolveHandler(access, false)
 }
 
-// NewFastSandboxResolveHandler builds the shared endpoint with an optional per-sandbox limit.
+// NewFastSandboxResolveHandler builds the shared endpoint with a derived per-sandbox limit.
 func NewFastSandboxResolveHandler(access ResolveAccessFunc) *ResolveHandler {
 	return newResolveHandler(access, true)
 }
@@ -115,11 +115,9 @@ func newResolveHandler(access ResolveAccessFunc, fastSandbox bool) *ResolveHandl
 		semaphore: make(chan struct{}, globalLimit),
 		clients:   make(map[string]ResolverClient),
 	}
-	if fastSandbox {
-		h.sandboxLimit = constants.EnvIntRange(constants.EnvFSBCredentialResolverMaxConcurrencyPerSandbox, 0, 1, globalLimit-1)
-		if h.sandboxLimit > 0 {
-			h.sandboxSlots = make(map[string]*sandboxResolveSlots)
-		}
+	if fastSandbox && globalLimit > 1 {
+		h.sandboxLimit = max(1, globalLimit/4)
+		h.sandboxSlots = make(map[string]*sandboxResolveSlots)
 	}
 	return h
 }
