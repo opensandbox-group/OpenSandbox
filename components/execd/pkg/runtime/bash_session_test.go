@@ -470,6 +470,49 @@ func TestBashSession_cwdPersistsWithoutOverride(t *testing.T) {
 	require.Equal(t, targetDir, finalCwd, "expected session cwd to stay at %q", targetDir)
 }
 
+// When the session's directory is gone, the run fails instead of running the
+// command in execd's own working directory.
+func TestBashSession_runFailsWhenCwdIsGone(t *testing.T) {
+	session := newBashSession("", nil)
+	t.Cleanup(func() { _ = session.close() })
+	require.NoError(t, session.start())
+
+	execdDir := t.TempDir()
+	t.Chdir(execdDir)
+	sessionDir := filepath.Join(t.TempDir(), "work")
+	require.NoError(t, os.Mkdir(sessionDir, 0o755))
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    "cd " + sessionDir,
+		Timeout: 3 * time.Second,
+	}))
+	require.NoError(t, os.Remove(sessionDir))
+
+	var exitCode *int
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    "touch ran-here",
+		Timeout: 3 * time.Second,
+		Hooks: ExecuteResultHook{
+			OnExecuteError: func(err *execute.ErrorOutput) { exitCode = err.ExitCode },
+		},
+	}))
+
+	require.NotNil(t, exitCode, "the run should fail")
+	require.NotZero(t, *exitCode)
+	require.NoFileExists(t, filepath.Join(execdDir, "ran-here"))
+
+	// A run that names a directory moves the session on.
+	newDir := t.TempDir()
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    "touch ran-here",
+		Cwd:     newDir,
+		Timeout: 3 * time.Second,
+	}))
+	require.FileExists(t, filepath.Join(newDir, "ran-here"))
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	require.Equal(t, newDir, session.cwd)
+}
+
 func TestBashSession_requestCwdOverridesAfterCd(t *testing.T) {
 	session := newBashSession("", nil)
 	t.Cleanup(func() { _ = session.close() })

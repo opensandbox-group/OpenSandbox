@@ -17,6 +17,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -34,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 	taskscheduler "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/scheduler"
@@ -1650,6 +1652,110 @@ func TestCompletePause_PooledModeClearsTaskScheduler(t *testing.T) {
 
 	_, ok := r.taskSchedulers.Load(key)
 	assert.False(t, ok, "completePause should clear the stale in-memory task scheduler")
+}
+
+func TestReconcile_FailedPooledPauseDoesNotReleaseLivePod(t *testing.T) {
+	testEnvironment := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		ErrorIfCRDPathMissing: true,
+		BinaryAssetsDirectory: getFirstFoundEnvTestBinaryDir(),
+	}
+	config, err := testEnvironment.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, testEnvironment.Stop()) })
+
+	apiClient, err := client.New(config, client.Options{Scheme: testscheme})
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	poolPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-pod-0", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			NodeName:   "test-node",
+			Containers: []corev1.Container{{Name: "sandbox", Image: "img"}},
+		},
+	}
+	require.NoError(t, apiClient.Create(ctx, poolPod))
+	// Envtest has no kubelet or task executor. Publish the running phase
+	// without a Pod IP so the new scheduler won't contact a task executor.
+	poolPod.Status.Phase = corev1.PodRunning
+	poolPod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	require.NoError(t, apiClient.Status().Update(ctx, poolPod))
+
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "test-bs",
+			Namespace:  poolPod.Namespace,
+			Finalizers: []string{finalizerTaskCleanup},
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Pause:    ptr.To(true),
+			PoolRef:  "pool-a",
+			Replicas: ptr.To(int32(1)),
+			TaskTemplate: &sandboxv1alpha1.TaskTemplateSpec{
+				Spec: sandboxv1alpha1.TaskSpec{
+					Process: &sandboxv1alpha1.ProcessTask{Command: []string{"true"}},
+				},
+			},
+		},
+	}
+	setSandboxAllocation(bs, sandboxAllocation{Pods: []string{poolPod.Name}})
+	require.NoError(t, apiClient.Create(ctx, bs))
+	bs.Status.Phase = sandboxv1alpha1.BatchSandboxPhasePausing
+	bs.Status.PauseObservedGeneration = bs.Generation
+	require.NoError(t, apiClient.Status().Update(ctx, bs))
+
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: internalPauseSnapshotName(bs.Name), Namespace: bs.Namespace},
+		Spec:       sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: bs.Name},
+	}
+	require.NoError(t, apiClient.Create(ctx, snapshot))
+	snapshot.Status.Phase = sandboxv1alpha1.SandboxSnapshotPhaseFailed
+	require.NoError(t, apiClient.Status().Update(ctx, snapshot))
+
+	r := &BatchSandboxReconciler{
+		Client:              apiClient,
+		APIReader:           apiClient,
+		Scheme:              testscheme,
+		Recorder:            record.NewFakeRecorder(10),
+		StatusRVExpectation: expectations.NewResourceVersionExpectation(),
+	}
+	key := client.ObjectKeyFromObject(bs)
+	// The failed snapshot arrives after the pause attempt stopped the tasks.
+	// Recreate that in-memory state while using the API server for all objects.
+	r.taskSchedulers.Store(key.String(), &recordingTaskScheduler{
+		tasks: []taskscheduler.Task{fakeSchedulerTask{
+			name:     bs.Name + "-0",
+			state:    taskscheduler.RunningTaskState,
+			podName:  poolPod.Name,
+			released: true,
+		}},
+	})
+
+	req := ctrl.Request{NamespacedName: key}
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	updated := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, apiClient.Get(ctx, key, updated))
+	require.Equal(t, sandboxv1alpha1.BatchSandboxPhaseSucceed, updated.Status.Phase)
+	require.True(t, hasTrueBatchSandboxCondition(updated.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionPauseFailed))
+
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	require.NoError(t, apiClient.Get(ctx, key, updated))
+	released, err := parseSandboxReleased(updated)
+	require.NoError(t, err)
+	assert.NotContains(t, released.Pods, poolPod.Name, "failed pause must not release the live Pod")
+	allocated, err := parseSandboxAllocation(updated)
+	require.NoError(t, err)
+	assert.Equal(t, []string{poolPod.Name}, allocated.Pods)
+
+	livePod := &corev1.Pod{}
+	require.NoError(t, apiClient.Get(ctx, client.ObjectKeyFromObject(poolPod), livePod))
+	assert.Equal(t, poolPod.UID, livePod.UID)
+	assert.Nil(t, livePod.DeletionTimestamp)
 }
 
 func TestPersistRuntimeView_PreservesPauseFailedConditionFromLatestStatus(t *testing.T) {

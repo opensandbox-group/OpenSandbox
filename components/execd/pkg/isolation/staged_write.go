@@ -44,8 +44,9 @@ const maxSymlinkDepth = 40
 // staged file has to carry them explicitly.
 const destinationModeMask = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
 
-// errNotRegularFile rejects a destination a rename cannot replace.
-var errNotRegularFile = errors.New("not a regular file")
+// ErrNotRegularFile rejects a destination a rename cannot replace, such as a
+// directory or a FIFO.
+var ErrNotRegularFile = errors.New("not a regular file")
 
 // fileOwner is the ownership a session view applies to a written file. set is
 // false for a caller that must leave ownership alone.
@@ -141,7 +142,7 @@ func stagedWrite(fsys stagingFS, target string, perm os.FileMode, followLink boo
 	case statErr == nil && !existing.Mode().IsRegular():
 		// A device or a FIFO cannot be staged and renamed over without
 		// replacing the node with a regular file, so refuse them.
-		return 0, &os.PathError{Op: "write", Path: target, Err: errNotRegularFile}
+		return 0, &os.PathError{Op: "write", Path: target, Err: ErrNotRegularFile}
 	case statErr == nil:
 		// A rename only needs a writable directory, so probe the file itself to
 		// keep rejecting a read-only destination the way an in-place write did.
