@@ -76,11 +76,11 @@ func (s *fastSandboxPolicyServer) applyPolicyExport(env *actionhandler.Envelope)
 	// relay commits (policyCommitMu). A relay writer that passed its guards
 	// but has not committed yet is either flushed before the snapshot (the
 	// copy carries its write) or blocked until phase 3.
-	s.policyCommitMu.Lock()
+	unlockCommit := s.lockSubjectCommit(subj)
 	s.mu.Lock()
 	snap, status, err := s.policyExportSourceImageLocked(subj, fence, regFence, registered)
 	s.mu.Unlock()
-	s.policyCommitMu.Unlock()
+	unlockCommit()
 	if err != nil {
 		return status, err
 	}
@@ -105,8 +105,8 @@ func (s *fastSandboxPolicyServer) applyPolicyExport(env *actionhandler.Envelope)
 	// is re-read fresh (registry before s.mu) so a rebind during the copy
 	// fails the export instead of sealing the wrong subject's bytes.
 	regFence, registered = s.reg.Fence(subj)
-	s.policyCommitMu.Lock()
-	defer s.policyCommitMu.Unlock()
+	unlockCommit = s.lockSubjectCommit(subj)
+	defer unlockCommit()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	live, status, err := s.policyExportSourceImageLocked(subj, fence, regFence, registered)
@@ -254,9 +254,9 @@ func (s *fastSandboxPolicyServer) applyPolicyImport(env *actionhandler.Envelope)
 		return http.StatusServiceUnavailable, fmt.Errorf("subject rebind in progress")
 	}
 	// Serialize the commit against relay writes; guards run under s.mu
-	// inside (the ordering policyCommitMu → s.mu is the commit path's).
-	s.policyCommitMu.Lock()
-	defer s.policyCommitMu.Unlock()
+	// inside (the ordering policyCommitMu → subjectCommitLocks → s.mu).
+	unlockCommit := s.lockSubjectCommit(subj)
+	defer unlockCommit()
 
 	// The registration fence re-validation happens under s.mu against our
 	// own recorded fence (subjFence) — no registry read is needed in this

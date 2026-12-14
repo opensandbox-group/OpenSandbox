@@ -610,10 +610,50 @@ jobs:
           docker ps -aq --filter "label=opensandbox.e2e=credential-vault" | xargs -r docker rm -f || true
           docker run --rm -v /tmp:/host_tmp alpine rm -rf /host_tmp/opensandbox-e2e || true
 
+  resolver-auth-e2e:
+    name: Resolver Caller-Auth E2E (Go egress + HTTPS server + Python SDK)
+    needs: changes
+    if: needs.changes.outputs.relevant == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.11'
+          cache-dependency-path: components/egress/go.sum
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Sync server environment
+        working-directory: server
+        run: uv sync
+
+      - name: Sync Python E2E environment
+        working-directory: tests/python
+        run: uv sync --group dev
+
+      - name: Run 3-party resolver caller-auth E2E
+        working-directory: tests/python
+        env:
+          OPENSANDBOX_REQUIRE_RESOLVER_AUTH_E2E: "1"
+        run: |
+          uv run pytest tests/test_resolver_auth_e2e.py -v
+          uv run ruff check tests/test_resolver_auth_e2e.py tests/support/jwks_https_server.py
+
   required:
     name: Real E2E CI
     if: ${{ always() && github.event_name == 'pull_request' }}
-    needs: [changes, python-e2e, java-e2e, javascript-e2e, csharp-e2e, go-e2e]
+    needs: [changes, python-e2e, java-e2e, javascript-e2e, csharp-e2e, go-e2e, resolver-auth-e2e]
     runs-on: ubuntu-latest
     steps:
       - name: Verify required jobs
@@ -625,13 +665,14 @@ jobs:
           JAVASCRIPT_RESULT: ${{ needs.javascript-e2e.result }}
           CSHARP_RESULT: ${{ needs.csharp-e2e.result }}
           GO_RESULT: ${{ needs.go-e2e.result }}
+          RESOLVER_AUTH_RESULT: ${{ needs.resolver-auth-e2e.result }}
         run: |
           if [[ "$CHANGES_RESULT" != "success" ]]; then
             echo "Change detection failed: $CHANGES_RESULT"
             exit 1
           fi
           if [[ "$RELEVANT" == "true" ]]; then
-            [[ "$PYTHON_RESULT" == "success" && "$JAVA_RESULT" == "success" && "$JAVASCRIPT_RESULT" == "success" && "$CSHARP_RESULT" == "success" && "$GO_RESULT" == "success" ]]
+            [[ "$PYTHON_RESULT" == "success" && "$JAVA_RESULT" == "success" && "$JAVASCRIPT_RESULT" == "success" && "$CSHARP_RESULT" == "success" && "$GO_RESULT" == "success" && "$RESOLVER_AUTH_RESULT" == "success" ]]
           else
-            [[ "$RELEVANT" == "false" && "$PYTHON_RESULT" == "skipped" && "$JAVA_RESULT" == "skipped" && "$JAVASCRIPT_RESULT" == "skipped" && "$CSHARP_RESULT" == "skipped" && "$GO_RESULT" == "skipped" ]]
+            [[ "$RELEVANT" == "false" && "$PYTHON_RESULT" == "skipped" && "$JAVA_RESULT" == "skipped" && "$JAVASCRIPT_RESULT" == "skipped" && "$CSHARP_RESULT" == "skipped" && "$GO_RESULT" == "skipped" && "$RESOLVER_AUTH_RESULT" == "skipped" ]]
           fi
