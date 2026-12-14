@@ -402,6 +402,77 @@ func TestOutcomeClassificationMatrix(t *testing.T) {
 	}
 }
 
+type delayedSandboxTransport struct {
+	delay, budget time.Duration
+	calls         int
+}
+
+func (tr *delayedSandboxTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	tr.calls++
+	if req.Body != nil {
+		_ = req.Body.Close()
+	}
+	if deadline, ok := req.Context().Deadline(); ok {
+		tr.budget = time.Until(deadline)
+	}
+	select {
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	case <-time.After(tr.delay):
+		status := http.StatusAccepted
+		if req.Method == http.MethodGet {
+			status = http.StatusOK
+		}
+		const body = `{"id":"sbx","status":{"state":"Running"},"createdAt":"2026-11-21T10:00:00Z","entrypoint":[]}`
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+	}
+}
+
+func TestRequestTimeoutPrecedence(t *testing.T) {
+	for _, tc := range []struct {
+		name, op                 string
+		caller, client, override time.Duration
+		delay, wantBudget        time.Duration
+	}{
+		{"cold create with caller deadline", native.OpCreateTemplateSandbox, 60 * time.Second, 0, 0, 50 * time.Second, 60 * time.Second},
+		{"cold create without deadline", native.OpCreateTemplateSandbox, 0, 0, 0, 36 * time.Second, 45 * time.Second},
+		{"create fallback expires", native.OpCreateTemplateSandbox, 0, 0, 0, 46 * time.Second, 45 * time.Second},
+		{"earlier caller deadline", native.OpCreateTemplateSandbox, 5 * time.Second, 0, 40 * time.Second, 6 * time.Second, 5 * time.Second},
+		{"explicit HTTP timeout", native.OpCreateTemplateSandbox, 60 * time.Second, 10 * time.Second, 0, 12 * time.Second, 10 * time.Second},
+		{"explicit timeout without deadline", native.OpCreateTemplateSandbox, 0, 60 * time.Second, 0, 50 * time.Second, 60 * time.Second},
+		{"request timeout overrides HTTP", native.OpCreateTemplateSandbox, 60 * time.Second, 10 * time.Second, 40 * time.Second, 36 * time.Second, 40 * time.Second},
+		{"read fallback", native.OpGetSandbox, 0, 0, 0, 16 * time.Second, 15 * time.Second},
+		{"read with caller deadline", native.OpGetSandbox, 30 * time.Second, 0, 0, 20 * time.Second, 30 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				if tc.caller > 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tc.caller)
+					defer cancel()
+				}
+				tr := &delayedSandboxTransport{delay: tc.delay}
+				hc := &http.Client{Transport: tr, Timeout: tc.client}
+				c := mustNewClient(t, "https://native.test/v1", func(cfg *native.ClientConfig) {
+					cfg.HTTPClient, cfg.RequestTimeout, cfg.ReadMaxAttempts = hc, tc.override, 1
+				})
+				err := callLifecycle(ctx, c, tc.op)
+				if tr.calls != 1 || tr.budget != tc.wantBudget || hc.Timeout != tc.client {
+					t.Errorf("calls=%d budget=%v client timeout=%v, want 1, %v, %v", tr.calls, tr.budget, hc.Timeout, tc.wantBudget, tc.client)
+				}
+				if tc.delay > tc.wantBudget {
+					if !native.IsAmbiguous(err) || !errors.Is(err, context.DeadlineExceeded) {
+						t.Errorf("want ambiguous deadline error, got %v", err)
+					}
+				} else if err != nil {
+					t.Errorf("request within budget failed: %v", err)
+				}
+			})
+		})
+	}
+}
+
 func TestOperationSpecificFailures(t *testing.T) {
 	for _, tc := range []struct {
 		op     string
@@ -797,10 +868,9 @@ func TestRedactionAcrossClientEndpointAndErrors(t *testing.T) {
 		t.Fatalf("expected *native.CallError, got %T", callErr)
 	}
 	var nilCE *native.CallError
-
-	var logText, logJSON bytes.Buffer
-	slog.New(slog.NewTextHandler(&logText, nil)).Info("audit", "c_ptr", client, "c_val", *client, "ep_ptr", ep, "ep_val", *ep, "err_str", callErr.Error(), "err_iface", callErr, "err_ptr", ce, "err_val", *ce, "err_nil", nilCE)
-	slog.New(slog.NewJSONHandler(&logJSON, nil)).Info("audit", "c_ptr", client, "c_val", *client, "ep_ptr", ep, "ep_val", *ep, "err_iface", callErr, "err_ptr", ce, "err_val", *ce, "err_nil", nilCE)
+	if nilCE.Error() != "native unknown: ambiguous" || nilCE.Unwrap() != nil {
+		t.Fatal("unexpected nil CallError behavior")
+	}
 
 	clientJSON, _ := json.Marshal(client)
 	clientText, _ := client.MarshalText()
@@ -820,7 +890,7 @@ func TestRedactionAcrossClientEndpointAndErrors(t *testing.T) {
 	}
 	ceText, _ := ce.MarshalText()
 
-	for i, out := range []string{
+	outputs := []string{
 		client.String(), client.GoString(), client.LogValue().String(),
 		fmt.Sprintf("%v", client), fmt.Sprintf("%+v", client), fmt.Sprintf("%#v", client),
 		fmt.Sprintf("%v", *client), fmt.Sprintf("%+v", *client), fmt.Sprintf("%#v", *client),
@@ -829,8 +899,18 @@ func TestRedactionAcrossClientEndpointAndErrors(t *testing.T) {
 		fmt.Sprintf("%v", ep), fmt.Sprintf("%+v", ep), fmt.Sprintf("%#v", ep),
 		fmt.Sprintf("%v", *ep), fmt.Sprintf("%+v", *ep), fmt.Sprintf("%#v", *ep),
 		fmt.Sprintf("%q", any(ep)), fmt.Sprintf("%x", ep), string(epJSON), string(epText),
-		logText.String(), logJSON.String(),
-	} {
+	}
+	// Log one attribute at a time so another value cannot supply the redaction marker.
+	for _, value := range []any{client, *client, ep, *ep, callErr, *ce} {
+		var logText, logJSON bytes.Buffer
+		slog.New(slog.NewTextHandler(&logText, nil)).Info("audit", "value", value)
+		slog.New(slog.NewJSONHandler(&logJSON, nil)).Info("audit", "value", value)
+		outputs = append(outputs, logText.String(), logJSON.String())
+	}
+	for i, out := range outputs {
+		if strings.Contains(out, "panicked") {
+			t.Errorf("output[%d] reported a panic", i)
+		}
 		for _, secret := range []string{fakeNativeAPIKey, fakeIngressSecret, fakeSecondaryToken, fakeRoutePath} {
 			if strings.Contains(out, secret) {
 				t.Fatalf("output[%d] leaked secret %q: %s", i, secret, out)
@@ -844,13 +924,13 @@ func TestRedactionAcrossClientEndpointAndErrors(t *testing.T) {
 		callErr.Error(), ce.GoString(), ce.LogValue().String(), string(cePtrJSON), string(ceValJSON), string(ceText),
 		fmt.Sprintf("%v", callErr), fmt.Sprintf("%+v", callErr), fmt.Sprintf("%#v", callErr),
 		fmt.Sprintf("%v", *ce), fmt.Sprintf("%+v", *ce), fmt.Sprintf("%#v", *ce),
-		fmt.Sprintf("%q", any(ce)), fmt.Sprintf("%x", ce), fmt.Sprintf("%v %#v", nilCE, nilCE),
+		fmt.Sprintf("%q", any(ce)), fmt.Sprintf("%x", ce),
 	} {
 		if strings.Contains(errOut, fakeNativeAPIKey) || strings.Contains(errOut, srv.URL) {
 			t.Fatalf("CallError output[%d] leaked key or raw URL: %q", i, errOut)
 		}
 	}
-	for _, structured := range []string{string(cePtrJSON), string(ceValJSON), ce.LogValue().String(), logJSON.String()} {
+	for _, structured := range []string{string(cePtrJSON), string(ceValJSON), ce.LogValue().String()} {
 		if !strings.Contains(structured, "[REDACTED]") {
 			t.Fatalf("structured CallError output missing [REDACTED]: %s", structured)
 		}

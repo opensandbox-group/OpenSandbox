@@ -37,10 +37,12 @@ import (
 )
 
 const (
-	DefaultRequestTimeout   = 15 * time.Second
-	DefaultReadMaxAttempts  = 2
-	MaxReadMaxAttempts      = 5
-	DefaultReadRetryBackoff = 50 * time.Millisecond
+	// Allow the default Fast Sandbox readiness wait (30s) and RPC margin (5s).
+	DefaultCreateRequestTimeout = 45 * time.Second
+	DefaultRequestTimeout       = 15 * time.Second
+	DefaultReadMaxAttempts      = 2
+	MaxReadMaxAttempts          = 5
+	DefaultReadRetryBackoff     = 50 * time.Millisecond
 
 	maxResponseBodyBytes = 1 << 20
 	drainBodyBytes       = 4 << 10
@@ -51,7 +53,9 @@ const (
 
 // ClientConfig uses the configured native API root, including its /v1 prefix.
 // A positive RequestTimeout overrides the supplied HTTP client's timeout.
-// Otherwise a client with no timeout uses DefaultRequestTimeout.
+// An earlier context deadline always wins. With no explicit timeout and no
+// context deadline, each attempt uses DefaultCreateRequestTimeout for create
+// and DefaultRequestTimeout for all other operations.
 type ClientConfig struct {
 	BaseURL          string
 	APIKey           config.Secret
@@ -99,8 +103,6 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 	if cfg.RequestTimeout > 0 {
 		hc.Timeout = cfg.RequestTimeout
-	} else if hc.Timeout <= 0 {
-		hc.Timeout = DefaultRequestTimeout
 	}
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
@@ -295,7 +297,7 @@ func (c *Client) doMutation(ctx context.Context, op, method, path string, wantSt
 			return nil, wrapInvalidArg(op, err)
 		}
 	}
-	resp, err := c.sendRequest(ctx, method, path, payload)
+	resp, err := c.sendRequest(ctx, op, method, path, payload)
 	if err != nil {
 		return nil, &CallError{Operation: op, Outcome: OutcomeAmbiguous, Cause: err}
 	}
@@ -311,7 +313,7 @@ func (c *Client) doReadWithRetry(ctx context.Context, op, path string) (*rawResp
 	}
 	var lastErr *CallError
 	for attempt := 1; attempt <= c.readMaxAttempts; attempt++ {
-		resp, err := c.sendRequest(ctx, http.MethodGet, path, nil)
+		resp, err := c.sendRequest(ctx, op, http.MethodGet, path, nil)
 		retryable := false
 		switch {
 		case err != nil:
@@ -333,12 +335,21 @@ func (c *Client) doReadWithRetry(ctx context.Context, op, path string) (*rawResp
 	return nil, lastErr
 }
 
-func (c *Client) sendRequest(ctx context.Context, method, path string, payload []byte) (*rawResponse, error) {
+func (c *Client) sendRequest(ctx context.Context, op, method, path string, payload []byte) (*rawResponse, error) {
 	if ctx == nil {
 		return nil, errors.New("native: nil context")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && c.httpClient.Timeout <= 0 {
+		timeout := DefaultRequestTimeout
+		if op == OpCreateTemplateSandbox {
+			timeout = DefaultCreateRequestTimeout
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
 	}
 	var bodyReader io.Reader
 	if payload != nil {

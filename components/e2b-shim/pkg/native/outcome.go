@@ -47,6 +47,8 @@ var ErrInvalidArgument = errors.New("native: invalid argument")
 // CallError keeps native details for the caller. Its formatted forms omit the
 // response message and underlying error, which may contain sensitive data.
 // An ambiguous mutation may already have taken effect.
+// Pass a value or non-nil pointer to slog. A typed nil *CallError cannot
+// invoke the value receiver used to redact both forms.
 type CallError struct {
 	Operation     string
 	Outcome       OutcomeClass
