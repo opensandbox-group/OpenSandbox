@@ -493,6 +493,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         restored = 0
         seen_sidecars: set[str] = set()
         restored_mount_refs: dict[str, int] = {}
+        pending_expirations: list[tuple[str, datetime]] = []
         expired_entries: list[tuple[str, list[str]]] = []
         now = datetime.now(timezone.utc)
 
@@ -510,9 +511,6 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                         restored_mount_refs[key] = restored_mount_refs.get(key, 0) + 1
             return keys
 
-        # Pass 1: collect ref counts for ALL sandbox containers (alive + expired)
-        # and schedule timers for alive ones.  Expired sandboxes are deferred to
-        # pass 2 so that ref counts are fully populated before any release.
         for container in containers:
             labels = container.attrs.get("Config", {}).get("Labels") or {}
             sidecar_for = labels.get(EGRESS_SIDECAR_LABEL)
@@ -542,18 +540,19 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 expired_entries.append((sandbox_id, mount_keys))
                 continue
 
-            with self._sandbox_lifecycle_lock(sandbox_id):
-                self._schedule_expiration(sandbox_id, expires_at)
+            pending_expirations.append((sandbox_id, expires_at))
             restored += 1
 
-        # Populate ref counts before expiring anything so _release_ossfs_mount
-        # can properly decrement and unmount.
+        # A deadline can pass during the scan, so even a newly started timer
+        # can release a shared mount immediately. Publish all references first.
         with self._ossfs_mount_lock:
             self._ossfs_mount_ref_counts = restored_mount_refs
 
-        # Pass 2: expire deferred sandboxes (ref counts are now available).
-        # Cached mount keys are passed as fallback so that mounts are still
-        # released even if the container vanishes between pass 1 and pass 2.
+        for sandbox_id, expires_at in pending_expirations:
+            with self._sandbox_lifecycle_lock(sandbox_id):
+                self._schedule_expiration(sandbox_id, expires_at)
+
+        # Retain mount keys in case the container disappeared after the scan.
         for sandbox_id, cached_mount_keys in expired_entries:
             self._expire_sandbox(sandbox_id, fallback_mount_keys=cached_mount_keys)
 
