@@ -935,6 +935,53 @@ def test_sandbox_cr_reader_list_all_namespaces_behavior():
     assert http_exc.value.status_code == 503
 
 
+def test_fsb_get_sandbox_and_diagnostics_admin_http_provider_discover_uncached_namespace(
+    monkeypatch,
+):
+    from fastapi import HTTPException
+
+    from opensandbox_server.services.fast_sandbox.fastpath_client import FastPathNotFound
+    from opensandbox_server.services.fast_sandbox.generated import fastpath_pb2 as pb2
+
+    service = FastSandboxService.__new__(FastSandboxService)
+    service._k8s = MagicMock(namespace="default-ns")
+    provider = MagicMock()
+    provider.supports_enumeration = False
+    provider.list_tenants.return_value = []  # uncached after server restart
+    service._tenant_provider = provider
+    service._cr_reader = MagicMock()
+    service._cr_reader.get.side_effect = HTTPException(status_code=404, detail="not found")
+    service._cr_reader.list_all_namespaces.return_value = [
+        {"metadata": {"name": "fsb-uncached", "namespace": "ns-unseen"}},
+    ]
+    service._fastpath = MagicMock()
+    service._fastpath.get_sandbox.side_effect = FastPathNotFound("NOT_FOUND", "not found")
+    diag_resp = MagicMock()
+    diag_resp.events = []
+    diag_resp.sandbox.runtime.state = pb2.RUNTIME_STATE_UNSPECIFIED
+    diag_resp.sandbox.data_plane.state = pb2.DATA_PLANE_STATE_UNSPECIFIED
+    diag_resp.assignment_state = "ASSIGNED"
+    service._fastpath.get_sandbox_diagnostics.return_value = diag_resp
+
+    monkeypatch.setattr(
+        "opensandbox_server.services.fast_sandbox.service.sandbox_from_cr",
+        lambda cr: cr["metadata"]["name"],
+    )
+
+    set_current_tenant(None)
+    set_admin_context(True)
+    try:
+        assert service.get_sandbox("fsb-uncached") == "fsb-uncached"
+        diag = service._lifecycle_diagnostics("fsb-uncached", "events", "events", limit=5)
+        assert diag.sandbox_id == "fsb-uncached"
+    finally:
+        set_admin_context(False)
+
+    service._fastpath.get_sandbox_diagnostics.assert_called_once_with(
+        "ns-unseen", "fsb-uncached", 5
+    )
+
+
 def test_fsb_lifecycle_diagnostics_admin_resolves_tenant_namespace():
     from opensandbox_server.services.fast_sandbox.generated import fastpath_pb2 as pb2
 
