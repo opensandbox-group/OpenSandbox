@@ -172,5 +172,5 @@ The RustFS migration replaces the previous `MINIO_*` and `MC_IMAGE` overrides. B
 | `RUSTFS_CONSOLE_PORT` | `19001` | host-side RustFS console publish (human-only; override on port collision) |
 | `RUSTFS_AK` / `RUSTFS_SK` | `integration-env` / `integration-env-secret` | local S3 credentials |
 | `RUSTFS_ENDPOINT` | auto-discovered kind-network IP on port `9000` | endpoint used by the fast-sandbox and OpenSandbox components |
-| `XFS_STATEROOT` / `XFS_SIZE` | `1` / `24G` | reflink StateRoot on/off, virtual size |
+| `XFS_STATEROOT` / `XFS_SIZE` | `1` / `48G` | reflink StateRoot on/off, virtual size |
 | `OSB_PACKAGE` / `OSB_BIN` | `$OSB_ROOT/cli` / — | CLI source or package to install for verification, or a preinstalled `osb` binary |

@@ -305,8 +305,8 @@ class CodeInterpreter:
                     await interpreter.check_ready(
                         ready_timeout, health_check_polling_interval
                     )
-            except Exception:
-                # Don't leak the service's clients on a failed creation.
+            except BaseException:
+                # Cancellation is a BaseException and must also release clients.
                 with contextlib.suppress(Exception):
                     await interpreter.aclose()
                 raise

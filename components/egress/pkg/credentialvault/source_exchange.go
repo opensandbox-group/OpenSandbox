@@ -66,13 +66,18 @@ func validateResolverEndpoint(endpoint string) (string, error) {
 			return "", fmt.Errorf("exchange credential endpoint %q must be an absolute unix:///path", endpoint)
 		}
 		return endpoint, nil
-	case strings.HasPrefix(endpoint, "https://"):
+	case strings.HasPrefix(endpoint, "https://"), strings.HasPrefix(endpoint, "http://"):
 		parsed, err := url.Parse(endpoint)
 		if err != nil {
-			return "", fmt.Errorf("exchange credential endpoint %q is not a valid https URL", endpoint)
+			return "", fmt.Errorf("exchange credential endpoint %q is not a valid URL", endpoint)
 		}
-		if parsed.Hostname() == "" || parsed.User != nil {
-			return "", fmt.Errorf("exchange credential endpoint %q must address https://host[:port]", endpoint)
+		scheme := strings.ToLower(parsed.Scheme)
+		host := parsed.Hostname()
+		if host == "" || parsed.User != nil {
+			return "", fmt.Errorf("exchange credential endpoint %q must address %s://host[:port]", endpoint, scheme)
+		}
+		if scheme == "http" && !isLoopbackHost(host) {
+			return "", fmt.Errorf("exchange credential endpoint %q uses http:// which is restricted to loopback hosts (localhost, 127.0.0.1, [::1])", endpoint)
 		}
 		if port := parsed.Port(); port != "" {
 			value, err := strconv.Atoi(port)
@@ -91,6 +96,6 @@ func validateResolverEndpoint(endpoint string) (string, error) {
 		}
 		return endpoint, nil
 	default:
-		return "", fmt.Errorf("exchange credential endpoint %q must use the unix:/// or https:// scheme", endpoint)
+		return "", fmt.Errorf("exchange credential endpoint %q must use unix:///, https://, or loopback http://", endpoint)
 	}
 }

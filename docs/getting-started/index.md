@@ -1,34 +1,27 @@
 ---
 title: Quick Start
-description: Get OpenSandbox running locally in minutes with Docker and Python.
+description: Get OpenSandbox running locally in minutes with Docker, multi-language SDKs, and the CLI.
 ---
 
 # Quick Start
 
-OpenSandbox is a general-purpose sandbox platform for AI applications, offering multi-language SDKs, unified sandbox APIs, and Docker/Kubernetes runtimes.
+OpenSandbox is a general-purpose sandbox platform for AI applications, providing multi-language SDKs, unified lifecycle and execution APIs, and Docker and Kubernetes runtimes.
 
 ## Prerequisites
 
-- **Docker** Engine 20.10+ (for local execution)
-- **Python** 3.10+ (for the server and Python SDK)
-- **uv** (recommended) or pip
+- **Docker** Engine 20.10+ (for local sandbox execution)
+- **Python** 3.10+ and **uv** (recommended) or `pip` (to run the local lifecycle server)
 
-## 1. Start the Server
+## 1. Start the Local Server
+
+Generate a starter Docker configuration and launch the server:
 
 ```bash
-# Generate a starter config
 uvx opensandbox-server init-config ~/.sandbox.toml --example docker
-
-# Start the server
 uvx opensandbox-server
 ```
 
-Verify the server is running:
-
-```bash
-curl http://127.0.0.1:8080/health
-# → {"status": "healthy"}
-```
+By default, the server listens on `http://localhost:8080` (`/health` returns `{"status": "healthy"}`).
 
 ## 2. Install an SDK
 
@@ -38,8 +31,15 @@ curl http://127.0.0.1:8080/health
 pip install opensandbox
 ```
 
-```bash [JavaScript]
+```bash [JavaScript / TypeScript]
 npm install @alibaba-group/opensandbox
+```
+
+```kotlin [Kotlin / Java (Gradle)]
+dependencies {
+    implementation(platform("com.alibaba.opensandbox:sandbox-bom:{latest_version}"))
+    implementation("com.alibaba.opensandbox:sandbox")
+}
 ```
 
 ```bash [Go]
@@ -52,11 +52,11 @@ dotnet add package Alibaba.OpenSandbox
 
 :::
 
-For Kotlin/Java, see [Installation](/getting-started/installation).
+For Maven setup, MCP server installation, and version pinning, see [Installation](/getting-started/installation).
 
 ## 3. Create and Use a Sandbox
 
-This example uses the sandbox SDK and a standard Python image. If the server has an API key configured, set `OPEN_SANDBOX_API_KEY` in your client environment.
+Create an isolated container, run a command, read and write files, and destroy the sandbox when finished. If `server.api_key` is configured, set `OPEN_SANDBOX_API_KEY` in your environment.
 
 ```python
 import asyncio
@@ -71,14 +71,12 @@ async def main() -> None:
     sandbox = await Sandbox.create(
         "python:3.12",
         timeout=timedelta(minutes=10),
-        connection_config=ConnectionConfig(
-            domain="localhost:8080",
-        ),
+        connection_config=ConnectionConfig(domain="localhost:8080"),
     )
     try:
         execution = await sandbox.commands.run("python -c 'print(1 + 1)'")
-        for output in execution.logs.stdout:
-            print(output.text)
+        for line in execution.logs.stdout:
+            print(line.text)
 
         await sandbox.files.write_files([
             WriteEntry(path="/tmp/hello.txt", data="Hello World", mode=644)
@@ -92,9 +90,13 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-`destroy()` terminates the remote sandbox and closes local SDK resources. Closing the client alone does not terminate the remote sandbox.
+::: info Cleanup
+`destroy()` terminates the remote sandbox and closes local client connections. Closing the SDK client alone leaves the sandbox running until its `timeout` expires.
+:::
 
 ## 4. Try the CLI
+
+You can also manage sandboxes directly from your terminal with `osb`:
 
 ```bash
 pip install opensandbox-cli
@@ -102,16 +104,17 @@ pip install opensandbox-cli
 osb config init
 osb config set connection.domain localhost:8080
 osb config set connection.protocol http
+
 osb sandbox create --image python:3.12 --timeout 30m -o json
 osb command run <sandbox-id> -o raw --argv -- python -c "print(1 + 1)"
-osb sandbox kill <sandbox-id> -o json
+osb sandbox kill <sandbox-id>
 ```
 
 ## Next Steps
 
-- [Installation](/getting-started/installation) — Detailed installation for all SDKs and runtimes
-- [Configuration](/getting-started/configuration) — Server configuration reference
-- [Architecture](/architecture/) — How OpenSandbox works under the hood
-- [Guides](/guides/) — Client Pool, tracing, diagnostics, and security features
-- [SDK capability matrix](/sdks/#capability-coverage) — Check support before choosing a language
-- [Examples](/examples/) — Real-world usage examples
+- [Installation](/getting-started/installation) — Install the server, SDKs, CLI, and MCP server
+- [Configuration](/getting-started/configuration) — Configure runtimes, authentication, storage, and timeouts
+- [SDKs](/sdks/) — Language guides and the [capability matrix](/sdks/#capability-coverage)
+- [Guides](/guides/) — Snapshots, templates, Credential Vault, security, and observability
+- [Kubernetes Deployment](/deployment/) — Production cluster deployment with Helm
+- [Examples](/examples/) — Coding agents, browsers, desktops, and volume integrations
