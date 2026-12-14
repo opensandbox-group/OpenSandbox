@@ -701,10 +701,11 @@ class BatchSandboxProvider(WorkloadProvider):
                     logger.warning(f"Failed to rollback BatchSandbox {sandbox_id}: {del_exc}")
                 raise
 
-        if egress_signing_private_pem and egress_settings is not None:
+        if egress_signing_private_pem and egress_settings is not None and egress_settings.signing_kid:
             signing_secret = build_egress_signing_secret(
                 sandbox_id=sandbox_id,
                 private_pem=egress_signing_private_pem,
+                kid=egress_settings.signing_kid,
                 owner_uid=created["metadata"]["uid"],
                 owner_api_version=f"{self.group}/{self.version}",
                 owner_kind="BatchSandbox",
@@ -1330,6 +1331,7 @@ class BatchSandboxProvider(WorkloadProvider):
             secret = build_egress_signing_secret(
                 sandbox_id=sandbox_id,
                 private_pem=material.private_pem,
+                kid=material.kid,
                 owner_uid=metadata["uid"],
                 owner_api_version=f"{self.group}/{self.version}",
                 owner_kind="BatchSandbox",
@@ -1342,7 +1344,6 @@ class BatchSandboxProvider(WorkloadProvider):
             rotation_patch = build_egress_signing_rotation_patch(
                 batchsandbox,
                 "template",
-                new_kid=material.kid,
                 new_jwk_json=material.jwk_json,
                 new_secret_name=new_secret_name,
             )
