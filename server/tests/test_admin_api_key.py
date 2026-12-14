@@ -725,9 +725,12 @@ async def test_websocket_proxy_auth_rejects_admin_key():
     ("raw_path", "expected_kind"),
     [
         ("/v1/sandboxes/sbx-1/endpoints/44772", "endpoint"),
+        ("/v1/sandboxes/sbx-1/endpoints/+44772", "endpoint"),
         ("/v1/sandboxes/sbx-1/foo/../endpoints/44772", "endpoint"),
         ("//v1/sandboxes/sbx-1/endpoints/44772", "endpoint"),
         ("/v1/sandboxes/sbx-1/proxy/8080/ping", "proxy"),
+        ("/v1/sandboxes/sbx-1/proxy/+8080/health", "proxy"),
+        ("/v1/sandboxes/sbx-1/proxy/+8080", "proxy"),
         ("/v1/sandboxes/sbx-1/foo/../proxy/8080/ping", "proxy"),
         ("//v1/sandboxes/sbx-1/proxy/8080", "proxy"),
     ],
@@ -738,6 +741,198 @@ def test_is_admin_denied_data_plane_path_handles_normalization(
     denied, kind = AuthMiddleware._is_admin_denied_data_plane_path(raw_path)
     assert denied is True
     assert kind == expected_kind
+
+
+def test_single_tenant_proxy_exemption_keeps_strict_digit_only_port_regex():
+    assert AuthMiddleware._is_proxy_path("/v1/sandboxes/sbx-1/proxy/8080/health") is True
+    assert AuthMiddleware._is_proxy_path("/v1/sandboxes/sbx-1/proxy/+8080/health") is False
+    assert AuthMiddleware._is_proxy_path("/v1/sandboxes/sbx-1/proxy/-1/health") is False
+
+
+def test_admin_key_denied_on_actual_proxy_router_with_signed_port_spelling(monkeypatch):
+    from fastapi import HTTPException
+
+    from opensandbox_server.api import lifecycle, proxy as proxy_api
+
+    tenant = TenantEntry(name="team-a", namespace="ns-a", api_keys=("sk-tenant-a",))
+    provider = MagicMock()
+    provider.lookup.side_effect = lambda key: tenant if key == "sk-tenant-a" else None
+
+    fake_service = MagicMock()
+    fake_service.get_endpoint.side_effect = HTTPException(
+        status_code=404,
+        detail={"code": "SANDBOX_NOT_FOUND", "message": "not found"},
+    )
+    monkeypatch.setattr(lifecycle, "sandbox_service", fake_service)
+
+    app = FastAPI()
+    config = _multi_tenant_app_config(admin_api_keys=["sk-admin-secret"])
+    app.add_middleware(AuthMiddleware, config=config, tenant_provider=provider)
+    app.include_router(proxy_api.router, prefix="/v1")
+    client = TestClient(app)
+
+    for path in (
+        "/v1/sandboxes/sbx-1/proxy/+8080/health",
+        "/v1/sandboxes/sbx-1/proxy/+8080",
+        "/v1/sandboxes/sbx-1/proxy/-1/health",
+    ):
+        resp = client.get(path, headers={SANDBOX_API_KEY_HEADER: "sk-admin-secret"})
+        assert resp.status_code == 403, f"expected 403 for {path}, got {resp.status_code}"
+        assert resp.json()["code"] == ADMIN_READ_ONLY_ERROR_CODE
+    fake_service.get_endpoint.assert_not_called()
+
+    # Confirm the actual FastAPI proxy router parses `+8080` as int(8080) for a tenant key.
+    tenant_resp = client.get(
+        "/v1/sandboxes/sbx-1/proxy/+8080/health",
+        headers={SANDBOX_API_KEY_HEADER: "sk-tenant-a"},
+    )
+    assert tenant_resp.status_code == 404
+    fake_service.get_endpoint.assert_called_once()
+    assert fake_service.get_endpoint.call_args.args[:2] == ("sbx-1", 8080)
+
+
+def test_admin_key_comparison_supports_non_ascii_keys_and_headers():
+    provider = MagicMock()
+    provider.lookup.return_value = None
+
+    app = _build_multi_tenant_test_app(provider, admin_api_keys=["clé", "valid-admin"])
+    client = TestClient(app)
+
+    ok_resp = client.get(
+        "/v1/sandboxes",
+        headers={SANDBOX_API_KEY_HEADER: "valid-admin"},
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["is_admin_ctx"] is True
+
+    bad_resp = client.get(
+        "/v1/sandboxes",
+        headers={SANDBOX_API_KEY_HEADER: "wrong-key"},
+    )
+    assert bad_resp.status_code == 401
+    assert bad_resp.json()["code"] == "INVALID_API_KEY"
+
+    # Direct middleware check covers UTF-8 non-ASCII candidates and inputs without TypeError.
+    middleware = AuthMiddleware(
+        app,
+        config=_multi_tenant_app_config(admin_api_keys=["clé", "valid-admin"]),
+        tenant_provider=provider,
+    )
+    assert middleware._is_admin_api_key("clé") is True
+    assert middleware._is_admin_api_key("valid-admin") is True
+    assert middleware._is_admin_api_key("autre-clé") is False
+
+    ascii_only_middleware = AuthMiddleware(
+        app,
+        config=_multi_tenant_app_config(admin_api_keys=["valid-admin"]),
+        tenant_provider=provider,
+    )
+    assert ascii_only_middleware._is_admin_api_key("clé") is False
+
+
+def test_fsb_list_sandbox_objects_admin_http_provider_uses_cluster_wide_list(monkeypatch):
+    service = FastSandboxService.__new__(FastSandboxService)
+    service._k8s = MagicMock(namespace="default-ns")
+    provider = MagicMock()
+    provider.supports_enumeration = False
+    provider.list_tenants.return_value = []  # empty cache right after server restart
+    service._tenant_provider = provider
+    service._cr_reader = MagicMock()
+    service._cr_reader.list_all_namespaces.return_value = [
+        {"ns": "default-ns", "id": "fsb-1"},
+        {"ns": "ns-unseen-tenant", "id": "fsb-2"},
+    ]
+
+    monkeypatch.setattr(
+        "opensandbox_server.services.fast_sandbox.service.sandbox_from_cr",
+        lambda cr: cr["id"],
+    )
+
+    set_current_tenant(None)
+    set_admin_context(True)
+    try:
+        result = service.list_sandbox_objects()
+    finally:
+        set_admin_context(False)
+
+    assert result == ["fsb-1", "fsb-2"]
+    service._cr_reader.list_all_namespaces.assert_called_once_with()
+    service._cr_reader.list.assert_not_called()
+
+
+def test_fsb_list_sandbox_objects_admin_http_provider_falls_back_on_403(
+    monkeypatch, caplog
+):
+    service = FastSandboxService.__new__(FastSandboxService)
+    service._k8s = MagicMock(namespace="default-ns")
+    provider = MagicMock()
+    provider.supports_enumeration = False
+    provider.list_tenants.return_value = [
+        TenantEntry(name="team-a", namespace="ns-a", api_keys=("ka",)),
+    ]
+    service._tenant_provider = provider
+    service._cr_reader = MagicMock()
+    service._cr_reader.list_all_namespaces.side_effect = ApiException(status=403)
+    service._cr_reader.list.side_effect = lambda ns: [{"id": f"fsb-{ns}"}]
+
+    monkeypatch.setattr(
+        "opensandbox_server.services.fast_sandbox.service.sandbox_from_cr",
+        lambda cr: cr["id"],
+    )
+
+    fsb_logger = logging.getLogger("opensandbox_server.services.fast_sandbox.service")
+    fsb_logger.addHandler(caplog.handler)
+    set_current_tenant(None)
+    set_admin_context(True)
+    try:
+        with caplog.at_level(
+            logging.WARNING, logger="opensandbox_server.services.fast_sandbox.service"
+        ):
+            result = service.list_sandbox_objects()
+    finally:
+        fsb_logger.removeHandler(caplog.handler)
+        set_admin_context(False)
+
+    assert result == ["fsb-default-ns", "fsb-ns-a"]
+    assert any("HTTP 403" in record.getMessage() for record in caplog.records)
+
+
+def test_sandbox_cr_reader_list_all_namespaces_behavior():
+    from fastapi import HTTPException
+
+    from opensandbox_server.services.fast_sandbox.cr_reader import (
+        GROUP,
+        PLURAL,
+        VERSION,
+        SandboxCRReader,
+    )
+
+    k8s_client = MagicMock()
+    k8s_client.list_custom_objects_all_namespaces.return_value = [
+        {"metadata": {"name": "fsb-alpha", "namespace": "ns-a"}},
+        {"metadata": {"name": "other-cr", "namespace": "ns-b"}},
+        {"metadata": {"name": "fsb-beta", "namespace": "ns-b"}},
+    ]
+    reader = SandboxCRReader(KubernetesRuntimeConfig(namespace="default-ns"), client=k8s_client)
+
+    items = reader.list_all_namespaces()
+    assert [item["metadata"]["name"] for item in items] == ["fsb-alpha", "fsb-beta"]
+    k8s_client.list_custom_objects_all_namespaces.assert_called_once_with(
+        GROUP, VERSION, PLURAL
+    )
+
+    k8s_client.list_custom_objects_all_namespaces.side_effect = ApiException(status=404)
+    assert reader.list_all_namespaces() == []
+
+    k8s_client.list_custom_objects_all_namespaces.side_effect = ApiException(status=403)
+    with pytest.raises(ApiException) as exc_info:
+        reader.list_all_namespaces()
+    assert exc_info.value.status == 403
+
+    k8s_client.list_custom_objects_all_namespaces.side_effect = ApiException(status=500)
+    with pytest.raises(HTTPException) as http_exc:
+        reader.list_all_namespaces()
+    assert http_exc.value.status_code == 503
 
 
 def test_fsb_lifecycle_diagnostics_admin_resolves_tenant_namespace():

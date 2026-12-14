@@ -691,6 +691,19 @@ class FastSandboxService(SandboxService, ExtensionService):
         from opensandbox_server.tenants.context import is_admin_context
 
         if is_admin_context() and self._tenant_provider is not None:
+            if not getattr(self._tenant_provider, "supports_enumeration", True):
+                try:
+                    return [
+                        sandbox_from_cr(cr)
+                        for cr in self._cr_reader.list_all_namespaces()
+                    ]
+                except ApiException as exc:
+                    if exc.status != 403:
+                        raise self._cr_reader._read_error(exc) from exc
+                    logger.warning(
+                        "Cluster-wide admin fast-sandbox list denied (HTTP 403); falling back to "
+                        "known tenant namespaces only."
+                    )
             default_namespace = self._resolve_namespace()
             namespaces = dict.fromkeys(
                 [default_namespace]

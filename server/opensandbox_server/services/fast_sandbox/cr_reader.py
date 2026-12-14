@@ -15,7 +15,7 @@
 import logging
 from dataclasses import dataclass
 from threading import Lock
-from typing import Callable, Optional
+from typing import Callable, List, Optional
 
 from fastapi import HTTPException
 from kubernetes.client import ApiException
@@ -198,6 +198,30 @@ class SandboxCRReader:
         except ApiException as exc:
             # An uninstalled CRD is an empty list, not a read failure; every
             # other error surfaces as 503.
+            if exc.status == 404:
+                return []
+            raise self._read_error(exc) from exc
+        except Exception as exc:
+            raise self._read_error(exc) from exc
+        return [
+            obj
+            for obj in objs
+            if obj.get("metadata", {}).get("name", "").startswith("fsb-")
+        ]
+
+    def list_all_namespaces(self) -> List[dict]:
+        """List Fast Sandbox CRs across all namespaces.
+
+        A 403 ``ApiException`` escapes so callers can fall back to known
+        namespaces when cluster-wide list RBAC is unavailable.
+        """
+        try:
+            objs = self._kubernetes().list_custom_objects_all_namespaces(
+                GROUP, VERSION, PLURAL
+            )
+        except ApiException as exc:
+            if exc.status == 403:
+                raise
             if exc.status == 404:
                 return []
             raise self._read_error(exc) from exc

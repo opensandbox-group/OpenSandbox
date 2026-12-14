@@ -57,6 +57,10 @@ class AuthMiddleware(BaseHTTPMiddleware):
     # Matches the actual route in proxy.py; rejects path traversal (..) and malformed port.
     _PROXY_PATH_RE = re.compile(r"^(/v1)?/sandboxes/[^/]+/proxy/\d+(/|$)")
 
+    # Broad deny pattern for admin keys: FastAPI's `port: int` accepts spellings like `+8080`,
+    # so admin denial blocks the entire proxy subtree regardless of port spelling.
+    _ADMIN_PROXY_PATH_RE = re.compile(r"^(?:/v1)?/sandboxes/[^/]+/proxy(?:/|$)")
+
     # Endpoint resolution mints signed gateway routes and returns data-plane access tokens
     # (execd/egress/secure-access), so read-only admin keys must not access it.
     _ENDPOINT_PATH_RE = re.compile(r"^(?:/v1)?/sandboxes/[^/]+/endpoints(?:/|$)")
@@ -77,10 +81,14 @@ class AuthMiddleware(BaseHTTPMiddleware):
         """Return (denied, reason) for routes that grant data-plane access or credentials.
 
         Normalizes path segments (including POSIX leading double-slash) so traversal
-        or duplicate slashes cannot bypass denial.
+        or duplicate slashes cannot bypass denial, and denies the entire proxy and
+        endpoint subtrees regardless of port spelling (e.g. ``+8080``).
         """
         normalized = re.sub(r"/+", "/", posixpath.normpath(path)) if path else ""
-        if AuthMiddleware._PROXY_PATH_RE.match(path) or AuthMiddleware._PROXY_PATH_RE.match(normalized):
+        if (
+            AuthMiddleware._ADMIN_PROXY_PATH_RE.match(path)
+            or AuthMiddleware._ADMIN_PROXY_PATH_RE.match(normalized)
+        ):
             return True, "proxy"
         if AuthMiddleware._ENDPOINT_PATH_RE.match(path) or AuthMiddleware._ENDPOINT_PATH_RE.match(normalized):
             return True, "endpoint"
@@ -110,6 +118,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         self.tenant_provider = tenant_provider
         self.valid_api_keys = self._load_api_keys()
         self.admin_api_keys = self._load_admin_api_keys()
+        self._admin_api_key_bytes = tuple(key.encode("utf-8") for key in self.admin_api_keys)
 
     def _load_api_keys(self) -> set:
         api_key = self.config.server.api_key
@@ -124,11 +133,13 @@ class AuthMiddleware(BaseHTTPMiddleware):
         return tuple(key for key in tenants_cfg.admin_api_keys if key and key.strip())
 
     def _is_admin_api_key(self, api_key: str) -> bool:
-        if not self.admin_api_keys:
+        if not self._admin_api_key_bytes:
             return False
+        # Compare UTF-8 bytes so non-ASCII keys/headers never raise TypeError in compare_digest.
+        api_key_bytes = api_key.encode("utf-8")
         matched = False
-        for candidate in self.admin_api_keys:
-            if hmac.compare_digest(api_key, candidate):
+        for candidate in self._admin_api_key_bytes:
+            if hmac.compare_digest(api_key_bytes, candidate):
                 matched = True
         return matched
 
