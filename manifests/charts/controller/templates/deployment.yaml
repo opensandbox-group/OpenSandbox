@@ -118,6 +118,9 @@ spec:
         {{- if or (not $trimmed) (contains "," $trimmed) }}
         {{- fail (printf "controller.snapshot.excludeContainers entries must be non-empty single container names without commas, got %q" .) }}
         {{- end }}
+        {{- if or (gt (len $trimmed) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $trimmed)) }}
+        {{- fail (printf "controller.snapshot.excludeContainers entries must be valid RFC 1123 DNS labels (1-63 lowercase alphanumeric or '-'), got %q" .) }}
+        {{- end }}
         {{- $excludeContainers = append $excludeContainers $trimmed }}
         {{- end }}
         {{- if $excludeContainers }}

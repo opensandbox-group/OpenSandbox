@@ -90,7 +90,7 @@ The following table lists the configurable parameters of the chart and their def
 | opensandbox-controller.controller.replicaCount | int | `1` | Number of controller replicas. |
 | opensandbox-controller.controller.snapshot | object | `{"commitJobTimeout":"10m","excludeContainers":[],"imageCommitterImage":"sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/image-committer:release-1.3.1","imageCommitterPodTemplate":{},"imageURITemplate":"","registry":"","registryInsecure":false,"resumePullSecret":"","snapshotPushSecret":""}` | Pause/Resume snapshot configuration. |
 | opensandbox-controller.controller.snapshot.commitJobTimeout | string | `"10m"` | Timeout duration for commit jobs. |
-| opensandbox-controller.controller.snapshot.excludeContainers | list | `[]` | Container names excluded from SandboxSnapshot commits (`--snapshot-exclude-containers`, e.g. `["egress"]`). Empty snapshots all containers. |
+| opensandbox-controller.controller.snapshot.excludeContainers | list | `[]` | Container names excluded from SandboxSnapshot commits (`--snapshot-exclude-containers`, e.g. `["egress"]`). An empty list excludes nothing. |
 | opensandbox-controller.controller.snapshot.imageCommitterImage | string | `"sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/image-committer:release-1.3.1"` | Image used for commit operations. |
 | opensandbox-controller.controller.snapshot.imageCommitterPodTemplate | object | `{}` | PodTemplateSpec overlay for image-committer commit Job Pods. |
 | opensandbox-controller.controller.snapshot.imageURITemplate | string | `""` | Go named-field template for snapshot image URIs. Empty preserves default naming. |

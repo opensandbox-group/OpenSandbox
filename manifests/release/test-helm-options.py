@@ -90,6 +90,40 @@ class HelmOptionsTests(unittest.TestCase):
         self.assertNotIn("startupProbe", container(gateway))
         self.assertEqual(len(container(server)["volumeMounts"]), 1)
 
+    def test_snapshot_exclude_containers(self) -> None:
+        flag = "--snapshot-exclude-containers"
+        for snapshot, expected in (
+            ({}, []),
+            (
+                {"excludeContainers": [" egress ", "istio-proxy "]},
+                [f"{flag}=egress,istio-proxy"],
+            ),
+        ):
+            with self.subTest(snapshot=snapshot):
+                values = {"controller": {"snapshot": snapshot}}
+                rendered = objects(CHARTS / "controller", values)
+                controller = deployment(rendered, "opensandbox-controller-manager")
+                args = container(controller)["args"]
+                self.assertEqual([arg for arg in args if arg.startswith(flag)], expected)
+
+    def test_reject_invalid_snapshot_exclude_containers(self) -> None:
+        for value, message in (
+            ("egress", "must be a list"),
+            (["egress", 42], "entries must be strings"),
+            (["   "], "entries must be non-empty"),
+            (["egress,istio-proxy"], "without commas"),
+            (["Egress"], "valid RFC 1123 DNS labels"),
+            (["bad_name"], "valid RFC 1123 DNS labels"),
+            (["$(POD_NAMESPACE)"], "valid RFC 1123 DNS labels"),
+            (["a" * 64], "valid RFC 1123 DNS labels"),
+        ):
+            with self.subTest(value=value):
+                values = {"controller": {"snapshot": {"excludeContainers": value}}}
+                result = render(CHARTS / "controller", values)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("controller.snapshot.excludeContainers", result.stderr)
+                self.assertIn(message, result.stderr)
+
     def test_server_strategy_with_legacy_values(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             chart = Path(directory) / "server"
@@ -280,6 +314,11 @@ class HelmOptionsTests(unittest.TestCase):
         if PACKAGE is None:
             self.skipTest("pass --package to validate the packaged umbrella chart")
         values = {
+            "opensandbox-controller": {
+                "controller": {
+                    "snapshot": {"excludeContainers": ["egress", "istio-proxy"]}
+                }
+            },
             "opensandbox-server": {
                 "extraFiles": {"custom.yaml": "kind: Pod\n"},
                 "server": {
@@ -300,6 +339,11 @@ class HelmOptionsTests(unittest.TestCase):
             },
         }
         rendered = objects(PACKAGE, values)
+        controller = deployment(rendered, "opensandbox-controller-manager")
+        self.assertIn(
+            "--snapshot-exclude-containers=egress,istio-proxy",
+            container(controller)["args"],
+        )
         server = deployment(rendered, "opensandbox-server")
         gateway = deployment(rendered, "opensandbox-ingress-gateway")
         self.assertEqual(server["spec"]["strategy"], {"type": "Recreate"})

@@ -1101,6 +1101,112 @@ func TestSandboxSnapshotHandlePending_ExcludesSidecarForPooledSandbox(t *testing
 	}, job.Spec.Template.Spec.Containers[0].Args)
 }
 
+func TestSandboxSnapshotHandlePending_CustomPoolWithInjectedSidecar(t *testing.T) {
+	pool := &sandboxv1alpha1.Pool{
+		ObjectMeta: metav1.ObjectMeta{Name: "custom", Namespace: "default"},
+		Spec: sandboxv1alpha1.PoolSpec{Template: &corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "task-executor"}}},
+		}},
+	}
+	noMatch := pool.DeepCopy()
+	noMatch.Spec.Template.Spec.Containers[0].Name = "other"
+	noTemplate := pool.DeepCopy()
+	noTemplate.Spec.Template = nil
+	revision, err := calculatePoolRevision(pool)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name    string
+		poolRef string
+		pool    *sandboxv1alpha1.Pool
+		exclude string
+		podRev  string
+		getErr  error
+		commit  bool
+	}{
+		{"protect workload", pool.Name, pool, "task-executor", "", nil, false},
+		{"exclude injected sidecar", pool.Name, pool, "istio-proxy", "", nil, true},
+		{"matching revision", pool.Name, pool, "istio-proxy", " " + revision + " ", nil, true},
+		{"stale Pod revision", pool.Name, pool, "istio-proxy", "old-revision", nil, false},
+		{"retry Pool GET", pool.Name, pool, "istio-proxy", revision, context.DeadlineExceeded, true},
+		{"missing Pool", pool.Name, nil, "istio-proxy", "", nil, false},
+		{"missing poolRef", "", nil, "istio-proxy", "", nil, false},
+		{"missing template", pool.Name, noTemplate, "istio-proxy", "", nil, false},
+		{"no declared container in Pod", pool.Name, noMatch, "istio-proxy", "", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			bs := &sandboxv1alpha1.BatchSandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: "pooled", Namespace: "default"},
+				Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: tc.poolRef},
+			}
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pool-pod", Namespace: bs.Namespace},
+				Spec: corev1.PodSpec{
+					NodeName:   "node-a",
+					Containers: []corev1.Container{{Name: "istio-proxy"}, {Name: "task-executor"}},
+				},
+				Status: corev1.PodStatus{Phase: corev1.PodRunning},
+			}
+			if tc.podRev != "" {
+				pod.Labels = map[string]string{labelPoolRevision: tc.podRev}
+			}
+			setSandboxAllocation(bs, sandboxAllocation{Pods: []string{pod.Name}})
+			snapshot := &sandboxv1alpha1.SandboxSnapshot{
+				ObjectMeta: metav1.ObjectMeta{Name: "pool-snapshot", Namespace: bs.Namespace},
+				Spec:       sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: bs.Name},
+				Status:     sandboxv1alpha1.SandboxSnapshotStatus{Phase: sandboxv1alpha1.SandboxSnapshotPhasePending},
+			}
+			r := newTestSnapshotReconciler(bs, pod, snapshot)
+			if tc.pool != nil {
+				require.NoError(t, r.Create(ctx, tc.pool.DeepCopy()))
+			}
+			r.SnapshotRegistry = "registry.internal/snapshots"
+			r.SnapshotExcludeContainers = []string{tc.exclude}
+
+			if tc.getErr != nil {
+				live := r.Client.(client.WithWatch)
+				r.Client = interceptor.NewClient(live, interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*sandboxv1alpha1.Pool); ok {
+							return tc.getErr
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				})
+				result, err := r.handlePending(ctx, snapshot)
+				require.ErrorIs(t, err, tc.getErr)
+				assert.Equal(t, ctrl.Result{}, result)
+				require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
+				require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhasePending, snapshot.Status.Phase)
+				assert.Nil(t, findSnapshotCondition(snapshot.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed))
+				r.Client = live
+			}
+
+			_, err := r.handlePending(ctx, snapshot)
+			require.NoError(t, err)
+			updated := &sandboxv1alpha1.SandboxSnapshot{}
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), updated))
+			jobs := &batchv1.JobList{}
+			require.NoError(t, r.List(ctx, jobs))
+			if !tc.commit {
+				require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, updated.Status.Phase)
+				failed := findSnapshotCondition(updated.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+				require.NotNil(t, failed)
+				assert.Equal(t, "InvalidSnapshotContainerFilter", failed.Reason)
+				assert.Empty(t, jobs.Items)
+				return
+			}
+			require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, updated.Status.Phase)
+			require.Len(t, updated.Status.Containers, 1)
+			assert.Equal(t, "task-executor", updated.Status.Containers[0].ContainerName)
+			require.Len(t, jobs.Items, 1)
+			assert.Equal(t, []string{pod.Name, pod.Namespace, "task-executor:" + updated.Status.Containers[0].ImageURI},
+				jobs.Items[0].Spec.Template.Spec.Containers[0].Args)
+		})
+	}
+}
+
 func TestSandboxSnapshotHandlePending_CustomTemplateWithoutContainerNameSucceedsWhenSidecarExcluded(t *testing.T) {
 	tmpl, err := ParseSnapshotImageURITemplate("{{.Registry}}/{{.SandboxName}}:{{.SnapshotTag}}")
 	require.NoError(t, err)
@@ -1345,6 +1451,8 @@ func TestSandboxSnapshotHandlePending_PodOrderProtectsPrimaryAcrossShardPatchesA
 	tests := []struct {
 		name               string
 		templateContainers []corev1.Container
+		shardPatches       []k8sruntime.RawExtension
+		podIndex           string
 		podContainers      []corev1.Container
 		excludeAllowed     string
 		excludeRejected    string
@@ -1355,12 +1463,32 @@ func TestSandboxSnapshotHandlePending_PodOrderProtectsPrimaryAcrossShardPatchesA
 				{Name: "egress", Image: "registry.internal/egress:v1"},
 				{Name: "main", Image: "registry.internal/agent:v1"},
 			},
+			shardPatches: []k8sruntime.RawExtension{
+				{Raw: []byte(`{"spec":{"$setElementOrder/containers":[{"name":"main"},{"name":"egress"}]}}`)},
+			},
 			podContainers: []corev1.Container{
 				{Name: "main", Image: "registry.internal/agent:v1"},
 				{Name: "egress", Image: "registry.internal/egress:v1"},
 			},
 			excludeAllowed:  "egress",
 			excludeRejected: "main",
+		},
+		{
+			name:               "shardPatches_non_image_fields_with_injected_sidecar",
+			templateContainers: []corev1.Container{{Name: "sandbox", Image: "agent:v1"}, {Name: "egress", Image: "egress:v1"}},
+			shardPatches: []k8sruntime.RawExtension{
+				{Raw: []byte(`{"spec":{"containers":[{"name":"sandbox","image":"agent:v2"}]}}`)},
+				{Raw: []byte(`{
+					"metadata":{"annotations":{"team":"dev"}},
+					"spec":{"containers":[
+						{"name":"sandbox","env":[{"name":"MODE","value":"debug"}],"resources":{"requests":{"cpu":"100m"}}}
+					]}
+				}`)},
+			},
+			podIndex:        "1",
+			podContainers:   []corev1.Container{{Name: "istio-proxy"}, {Name: "sandbox"}, {Name: "egress"}},
+			excludeAllowed:  "egress",
+			excludeRejected: "sandbox",
 		},
 		{
 			name: "webhook_injects_sidecar_before_main",
@@ -1385,6 +1513,7 @@ func TestSandboxSnapshotHandlePending_PodOrderProtectsPrimaryAcrossShardPatchesA
 						Template: &corev1.PodTemplateSpec{
 							Spec: corev1.PodSpec{Containers: tc.templateContainers},
 						},
+						ShardPatches: tc.shardPatches,
 					},
 				}
 				pod := &corev1.Pod{
@@ -1395,6 +1524,9 @@ func TestSandboxSnapshotHandlePending_PodOrderProtectsPrimaryAcrossShardPatchesA
 					},
 					Spec:   corev1.PodSpec{NodeName: "node-a", Containers: tc.podContainers},
 					Status: corev1.PodStatus{Phase: corev1.PodRunning},
+				}
+				if tc.podIndex != "" {
+					pod.Labels[labelBatchSandboxPodIndexKey] = tc.podIndex
 				}
 				snapshot := &sandboxv1alpha1.SandboxSnapshot{
 					ObjectMeta: metav1.ObjectMeta{Name: snapName, Namespace: "default"},
@@ -1407,7 +1539,18 @@ func TestSandboxSnapshotHandlePending_PodOrderProtectsPrimaryAcrossShardPatchesA
 				return r, snapshot
 			}
 
-			// Excluding the sidecar succeeds and commits only the primary container.
+			// Empty exclusions keep the unmodified base template order.
+			if len(tc.shardPatches) > 0 {
+				r, snap := newFixture("unfiltered-snap", nil)
+				_, err := r.handlePending(context.Background(), snap)
+				require.NoError(t, err)
+				require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(snap), snap))
+				require.Len(t, snap.Status.Containers, 2)
+				assert.Equal(t, tc.templateContainers[0].Name, snap.Status.Containers[0].ContainerName)
+				assert.Equal(t, tc.templateContainers[1].Name, snap.Status.Containers[1].ContainerName)
+			}
+
+			// Only the primary remains, whether the sidecar was declared or injected.
 			rAllow, snapAllow := newFixture("allow-snap", []string{tc.excludeAllowed})
 			_, err := rAllow.handlePending(context.Background(), snapAllow)
 			require.NoError(t, err)
@@ -1435,6 +1578,362 @@ func TestSandboxSnapshotHandlePending_PodOrderProtectsPrimaryAcrossShardPatchesA
 			assert.Empty(t, jobList.Items)
 		})
 	}
+}
+
+func TestSandboxSnapshotHandlePending_ShardPatchTargets(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name       string
+		patch      string
+		unfiltered []string
+		allow      bool
+	}{
+		{"add", `{"name":"metrics","image":"metrics:v1"}`, []string{"sandbox", "egress"}, false},
+		{"remove excluded container", `{"name":"egress","$patch":"delete"}`, []string{"sandbox", "egress"}, false},
+		{"replace", `{"name":"egress","$patch":"delete"},{"name":"metrics","image":"metrics:v1"}`, []string{"sandbox", "egress"}, false},
+		{"override target image", `{"name":"sandbox","image":"agent:v2"}`, []string{"sandbox", "egress"}, false},
+		{"explicit same target image", `{"name":"sandbox","image":"agent:v1"}`, []string{"sandbox", "egress"}, false},
+		{"override excluded image", `{"name":"egress","image":"egress:v2"}`, []string{"sandbox", "egress"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bs := &sandboxv1alpha1.BatchSandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: "sharded", Namespace: "default"},
+				Spec: sandboxv1alpha1.BatchSandboxSpec{
+					Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "sandbox", Image: "agent:v1"}, {Name: "egress", Image: "egress:v1"}},
+					}},
+					ShardPatches: []k8sruntime.RawExtension{
+						{Raw: []byte(`{}`)},
+						{Raw: []byte(`{"spec":{"containers":[` + tc.patch + `]}}`)},
+					},
+				},
+			}
+			// No index label: the Pod name selects the second shard.
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "sharded-1", Namespace: bs.Namespace, Labels: map[string]string{labelBatchSandboxNameKey: bs.Name}},
+				Spec:       corev1.PodSpec{NodeName: "node-a", Containers: bs.Spec.Template.Spec.Containers},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+			}
+			snapshot := &sandboxv1alpha1.SandboxSnapshot{
+				ObjectMeta: metav1.ObjectMeta{Name: "snapshot", Namespace: bs.Namespace},
+				Spec:       sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: bs.Name},
+			}
+			r := newTestSnapshotReconciler(bs, pod, snapshot)
+			r.SnapshotRegistry = "registry.internal/snapshots"
+			r.SnapshotExcludeContainers = []string{"egress"}
+			// Keep the unfiltered snapshot independent of the targets recorded by handlePending.
+			_, err := r.handlePending(ctx, snapshot.DeepCopy())
+			require.NoError(t, err)
+			updated := &sandboxv1alpha1.SandboxSnapshot{}
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), updated))
+			jobs := &batchv1.JobList{}
+			require.NoError(t, r.List(ctx, jobs))
+			if tc.allow {
+				require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, updated.Status.Phase)
+				require.Len(t, updated.Status.Containers, 1)
+				assert.Equal(t, "sandbox", updated.Status.Containers[0].ContainerName)
+				require.Len(t, jobs.Items, 1)
+				assert.Equal(t, r.getJobName(snapshot), jobs.Items[0].Name)
+			} else {
+				require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, updated.Status.Phase)
+				failed := findSnapshotCondition(updated.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+				require.NotNil(t, failed)
+				assert.Equal(t, "InvalidSnapshotContainerFilter", failed.Reason)
+				assert.Empty(t, jobs.Items)
+			}
+
+			r = newTestSnapshotReconciler(bs, pod, snapshot)
+			r.SnapshotRegistry = "registry.internal/snapshots"
+			_, err = r.handlePending(ctx, snapshot)
+			require.NoError(t, err)
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), updated))
+			require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, updated.Status.Phase)
+			var names []string
+			for _, c := range updated.Status.Containers {
+				names = append(names, c.ContainerName)
+			}
+			assert.ElementsMatch(t, tc.unfiltered, names)
+		})
+	}
+}
+
+func TestSnapshotSourceContainers_ShardIndexFallback(t *testing.T) {
+	bs := &sandboxv1alpha1.BatchSandbox{Spec: sandboxv1alpha1.BatchSandboxSpec{
+		Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "base"}}}},
+		ShardPatches: []k8sruntime.RawExtension{
+			{Raw: []byte(`{"spec":{"containers":[{"name":"main","image":"first"}]}}`)},
+		},
+	}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "legacy"}}
+	containers, _, err := snapshotSourceContainers(bs, pod)
+	require.NoError(t, err)
+	require.Len(t, containers, 1)
+	assert.Equal(t, "first", containers[0].Image)
+
+	for _, index := range []string{"invalid", "-1"} {
+		pod.Labels = map[string]string{labelBatchSandboxPodIndexKey: index}
+		_, _, err := snapshotSourceContainers(bs, pod)
+		require.ErrorContains(t, err, "invalid shard index")
+	}
+}
+
+func TestSandboxSnapshotHandlePending_InvalidShardPatch(t *testing.T) {
+	ctx := context.Background()
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "invalid-patch", Namespace: "default"},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main"}}}},
+			ShardPatches: []k8sruntime.RawExtension{
+				{Raw: []byte(`{"spec":{"containers":[{"image":"missing-merge-key"}]}}`)},
+			},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: bs.Name + "-0", Namespace: bs.Namespace},
+		Spec:       corev1.PodSpec{NodeName: "node-a", Containers: bs.Spec.Template.Spec.Containers},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snapshot", Namespace: bs.Namespace},
+		Spec:       sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: bs.Name},
+	}
+	r := newTestSnapshotReconciler(bs, pod, snapshot)
+	r.SnapshotRegistry = "registry.internal/snapshots"
+	r.SnapshotExcludeContainers = []string{"main"}
+
+	_, err := r.handlePending(ctx, snapshot)
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
+	require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, snapshot.Status.Phase)
+	failed := findSnapshotCondition(snapshot.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, "InvalidShardPatch", failed.Reason)
+	jobs := &batchv1.JobList{}
+	require.NoError(t, r.List(ctx, jobs))
+	assert.Empty(t, jobs.Items)
+}
+
+func TestSandboxSnapshotHandleCommitting_MissingJobWithoutRecordedTargets(t *testing.T) {
+	ctx := context.Background()
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snapshot", Namespace: "default"},
+		Spec:       sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: "workload"},
+		Status:     sandboxv1alpha1.SandboxSnapshotStatus{Phase: sandboxv1alpha1.SandboxSnapshotPhaseCommitting},
+	}
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: snapshot.Spec.SandboxName, Namespace: snapshot.Namespace},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{Template: &corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "sandbox"}}},
+		}},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: bs.Name + "-0", Namespace: bs.Namespace},
+		Spec:       corev1.PodSpec{NodeName: "node-a", Containers: bs.Spec.Template.Spec.Containers},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	r := newTestSnapshotReconciler(bs, pod, snapshot)
+	r.SnapshotRegistry = "registry.internal/snapshots"
+	_, err := r.handleCommitting(ctx, snapshot)
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
+	require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, snapshot.Status.Phase)
+	failed := findSnapshotCondition(snapshot.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, "InvalidSnapshotContainerFilter", failed.Reason)
+	jobs := &batchv1.JobList{}
+	require.NoError(t, r.List(ctx, jobs))
+	assert.Empty(t, jobs.Items)
+}
+
+func TestSandboxSnapshotHandleCommitting_MissingJobRejectsChangedTargets(t *testing.T) {
+	ctx := context.Background()
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "default"},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{Template: &corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "sandbox"}, {Name: "egress"}, {Name: "metrics"}}},
+		}},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: bs.Name + "-0", Namespace: bs.Namespace, UID: "source-uid"},
+		Spec:       corev1.PodSpec{NodeName: "node-a", Containers: bs.Spec.Template.Spec.Containers},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snapshot", Namespace: bs.Namespace},
+		Spec:       sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: bs.Name},
+	}
+	r := newTestSnapshotReconciler(bs, pod, snapshot)
+	r.SnapshotRegistry = "registry.internal/snapshots"
+	r.SnapshotExcludeContainers = []string{"metrics"}
+	_, err := r.handlePending(ctx, snapshot)
+	require.NoError(t, err)
+	key := client.ObjectKeyFromObject(snapshot)
+	require.NoError(t, r.Get(ctx, key, snapshot))
+	require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, snapshot.Status.Phase)
+	recorded := snapshot.Status.Containers
+	require.Len(t, recorded, 2)
+	require.Equal(t, "egress", recorded[1].ContainerName)
+	require.NoError(t, r.Delete(ctx, &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: r.getJobName(snapshot), Namespace: bs.Namespace}}))
+
+	// The new filter selects the same number of containers but a different sidecar.
+	r.SnapshotExcludeContainers = []string{"egress"}
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			current := &sandboxv1alpha1.SandboxSnapshot{}
+			require.NoError(t, c.Get(ctx, key, current))
+			assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, current.Status.Phase)
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+	_, err = r.handleCommitting(ctx, snapshot)
+	require.NoError(t, err)
+	updated := &sandboxv1alpha1.SandboxSnapshot{}
+	require.NoError(t, r.Get(ctx, key, updated))
+	require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, updated.Status.Phase)
+	failed := findSnapshotCondition(updated.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, "InvalidSnapshotContainerFilter", failed.Reason)
+	assert.Equal(t, recorded, updated.Status.Containers)
+	jobs := &batchv1.JobList{}
+	require.NoError(t, r.List(ctx, jobs))
+	require.Len(t, jobs.Items, 1)
+	unpause := &jobs.Items[0]
+	assert.Equal(t, r.getUnpauseJobName(snapshot), unpause.Name)
+	assert.Equal(t, string(pod.UID), imageCommitterEnvValue(unpause, "SOURCE_POD_UID"))
+	assert.Equal(t, []string{"unpause", pod.Name, pod.Namespace, "sandbox", "egress"}, unpause.Spec.Template.Spec.Containers[0].Args)
+}
+
+func TestSandboxSnapshotHandleCommitting_MissingJobUnpausesWhenPrimaryBecomesExcluded(t *testing.T) {
+	ctx := context.Background()
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "default"},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{Template: &corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "sandbox"}, {Name: "egress"}}},
+		}},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: bs.Name + "-0", Namespace: bs.Namespace, UID: "source-uid"},
+		Spec:       corev1.PodSpec{NodeName: "node-a", Containers: bs.Spec.Template.Spec.Containers},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snapshot", Namespace: bs.Namespace},
+		Spec:       sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: bs.Name},
+	}
+	r := newTestSnapshotReconciler(bs, pod, snapshot)
+	r.SnapshotRegistry = "registry.internal/snapshots"
+	r.SnapshotExcludeContainers = []string{"egress"}
+	_, err := r.handlePending(ctx, snapshot)
+	require.NoError(t, err)
+	key := client.ObjectKeyFromObject(snapshot)
+	require.NoError(t, r.Get(ctx, key, snapshot))
+	require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, snapshot.Status.Phase)
+	require.NoError(t, r.Delete(ctx, &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: r.getJobName(snapshot), Namespace: bs.Namespace}}))
+
+	// Restarting with the primary container excluded fails before target comparison,
+	// so recovery must still schedule best-effort unpause for the recorded targets.
+	r.SnapshotExcludeContainers = []string{"sandbox"}
+	_, err = r.handleCommitting(ctx, snapshot)
+	require.NoError(t, err)
+	updated := &sandboxv1alpha1.SandboxSnapshot{}
+	require.NoError(t, r.Get(ctx, key, updated))
+	require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, updated.Status.Phase)
+	failed := findSnapshotCondition(updated.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, "InvalidSnapshotContainerFilter", failed.Reason)
+	jobs := &batchv1.JobList{}
+	require.NoError(t, r.List(ctx, jobs))
+	require.Len(t, jobs.Items, 1)
+	unpause := &jobs.Items[0]
+	assert.Equal(t, r.getUnpauseJobName(snapshot), unpause.Name)
+	assert.Equal(t, string(pod.UID), imageCommitterEnvValue(unpause, "SOURCE_POD_UID"))
+	assert.Equal(t, []string{"unpause", pod.Name, pod.Namespace, "sandbox"}, unpause.Spec.Template.Spec.Containers[0].Args)
+}
+
+func TestSandboxSnapshotHandlePending_NonMatchingExclusionSkipsPoolRevisionCheck(t *testing.T) {
+	ctx := context.Background()
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-pool-sbx", Namespace: "default"},
+		Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: "worker-pool"},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "worker-pool-pod-0",
+			Namespace: bs.Namespace,
+			Labels:    map[string]string{labelPoolRevision: "stale-rev"},
+		},
+		Spec:   corev1.PodSpec{NodeName: "node-a", Containers: []corev1.Container{{Name: "worker", Image: "worker:v1"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	setSandboxAllocation(bs, sandboxAllocation{Pods: []string{pod.Name}})
+	pool := &sandboxv1alpha1.Pool{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-pool", Namespace: bs.Namespace},
+		Spec: sandboxv1alpha1.PoolSpec{
+			Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "worker", Image: "worker:v2"}}}},
+		},
+	}
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-snap", Namespace: bs.Namespace},
+		Spec:       sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: bs.Name},
+	}
+	r := newTestSnapshotReconciler(bs, pod, pool, snapshot)
+	r.SnapshotRegistry = "registry.internal/snapshots"
+	r.SnapshotExcludeContainers = []string{"egress"}
+
+	_, err := r.handlePending(ctx, snapshot)
+	require.NoError(t, err)
+	updated := &sandboxv1alpha1.SandboxSnapshot{}
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), updated))
+	require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, updated.Status.Phase)
+	require.Len(t, updated.Status.Containers, 1)
+	assert.Equal(t, "worker", updated.Status.Containers[0].ContainerName)
+}
+
+func TestSandboxSnapshotHandleCommitting_MissingJobChecksDriftBeforeURIRendering(t *testing.T) {
+	ctx := context.Background()
+	tmpl, err := ParseSnapshotImageURITemplate("{{.Registry}}/{{.SandboxName}}:{{.SnapshotTag}}")
+	require.NoError(t, err)
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "custom-uri-bs", Namespace: "default"},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{Template: &corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "sandbox"}, {Name: "egress"}}},
+		}},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: bs.Name + "-0", Namespace: bs.Namespace, UID: "source-uid"},
+		Spec:       corev1.PodSpec{NodeName: "node-a", Containers: bs.Spec.Template.Spec.Containers},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "custom-uri-snap", Namespace: bs.Namespace},
+		Spec:       sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: bs.Name},
+	}
+	r := newTestSnapshotReconciler(bs, pod, snapshot)
+	r.SnapshotRegistry = "registry.internal/snapshots"
+	r.SnapshotImageURITemplate = tmpl
+	r.SnapshotExcludeContainers = []string{"egress"}
+	_, err = r.handlePending(ctx, snapshot)
+	require.NoError(t, err)
+	key := client.ObjectKeyFromObject(snapshot)
+	require.NoError(t, r.Get(ctx, key, snapshot))
+	require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, snapshot.Status.Phase)
+	require.NoError(t, r.Delete(ctx, &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: r.getJobName(snapshot), Namespace: bs.Namespace}}))
+
+	// Removing the exclusion would collide on the custom template URI; drift check
+	// must run first and schedule best-effort unpause for the recorded targets.
+	r.SnapshotExcludeContainers = nil
+	_, err = r.handleCommitting(ctx, snapshot)
+	require.NoError(t, err)
+	updated := &sandboxv1alpha1.SandboxSnapshot{}
+	require.NoError(t, r.Get(ctx, key, updated))
+	require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, updated.Status.Phase)
+	failed := findSnapshotCondition(updated.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, "InvalidSnapshotContainerFilter", failed.Reason)
+	jobs := &batchv1.JobList{}
+	require.NoError(t, r.List(ctx, jobs))
+	require.Len(t, jobs.Items, 1)
+	assert.Equal(t, r.getUnpauseJobName(snapshot), jobs.Items[0].Name)
 }
 
 func TestSandboxSnapshotHandlePending_QEMUExcludesSidecarWhileKeepingVMContainer(t *testing.T) {

@@ -310,8 +310,7 @@ func recycleGuardTestPool(strategy sandboxv1alpha1.RecycleType) *sandboxv1alpha1
 
 func recycleGuardTestPod(t *testing.T, pool *sandboxv1alpha1.Pool, name string) *corev1.Pod {
 	t.Helper()
-	r := &PoolReconciler{}
-	revision, err := r.calculateRevision(pool)
+	revision, err := calculatePoolRevision(pool)
 	require.NoError(t, err)
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{

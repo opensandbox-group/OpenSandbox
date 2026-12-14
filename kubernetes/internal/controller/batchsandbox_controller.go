@@ -758,19 +758,9 @@ func (r *BatchSandboxReconciler) scaleBatchSandbox(ctx context.Context, batchSan
 		if err != nil {
 			return err
 		}
-		// Apply shard patch if available for this index
-		if len(batchSandbox.Spec.ShardPatches) > 0 && idx < len(batchSandbox.Spec.ShardPatches) {
-			podBytes, err := json.Marshal(pod)
-			if err != nil {
-				return fmt.Errorf("failed to marshal pod: %w", err)
-			}
-			patch := batchSandbox.Spec.ShardPatches[idx]
-			modifiedPodBytes, err := strategicpatch.StrategicMergePatch(podBytes, patch.Raw, &corev1.Pod{})
-			if err != nil {
-				return fmt.Errorf("failed to apply shard patch for index %d: %w", idx, err)
-			}
-			if err := json.Unmarshal(modifiedPodBytes, pod); err != nil {
-				return fmt.Errorf("failed to unmarshal patched pod for index %d: %w", idx, err)
+		if idx < len(batchSandbox.Spec.ShardPatches) {
+			if err := applyPodShardPatch(pod, batchSandbox.Spec.ShardPatches[idx].Raw, idx); err != nil {
+				return err
 			}
 		}
 		if err := applyPodLabelOverrides(batchSandbox, pod); err != nil {
@@ -790,6 +780,21 @@ func (r *BatchSandboxReconciler) scaleBatchSandbox(ctx context.Context, batchSan
 			return err
 		}
 		r.Recorder.Eventf(batchSandbox, corev1.EventTypeNormal, eventReasonSuccessfulCreate, "succeed to create pod %s", pod.Name)
+	}
+	return nil
+}
+
+func applyPodShardPatch(pod *corev1.Pod, patch []byte, idx int) error {
+	podBytes, err := json.Marshal(pod)
+	if err != nil {
+		return fmt.Errorf("failed to marshal pod: %w", err)
+	}
+	modifiedPodBytes, err := strategicpatch.StrategicMergePatch(podBytes, patch, &corev1.Pod{})
+	if err != nil {
+		return fmt.Errorf("failed to apply shard patch for index %d: %w", idx, err)
+	}
+	if err := json.Unmarshal(modifiedPodBytes, pod); err != nil {
+		return fmt.Errorf("failed to unmarshal patched pod for index %d: %w", idx, err)
 	}
 	return nil
 }
