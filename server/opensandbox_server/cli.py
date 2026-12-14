@@ -342,6 +342,9 @@ def main() -> None:
     log_config = configure_logging(app_config.log)
     server_cfg = app_config.server
 
+    # limit_concurrency is enforced in ConcurrencyLimitMiddleware (main.py)
+    # rather than uvicorn so /health and /version probes stay exempt and idle
+    # keep-alive sockets do not trigger 503s.
     uvicorn.run(
         "opensandbox_server.main:app",
         host=server_cfg.host,
@@ -349,7 +352,6 @@ def main() -> None:
         reload=args.reload,
         log_config=log_config,
         timeout_keep_alive=server_cfg.timeout_keep_alive,
-        limit_concurrency=server_cfg.limit_concurrency,
         backlog=server_cfg.backlog,
         loop=server_cfg.loop,
         http=server_cfg.http,

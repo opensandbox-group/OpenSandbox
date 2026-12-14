@@ -243,14 +243,22 @@ class K8sClient:
         name: str,
         *,
         use_cache: bool = True,
+        allow_informer_start: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """Get a namespaced custom resource by name.
 
         Tries the informer cache first when available and synced, unless
-        ``use_cache`` is False. Returns None on 404.
+        ``use_cache`` is False. When ``allow_informer_start`` is False, only an
+        already-running informer is consulted so unauthenticated paths (such as
+        JWKS lookups) never lazily spawn background informer threads/watches.
+        Returns None on 404.
         """
         if use_cache:
-            informer = self._get_informer(group, version, plural, namespace)
+            informer = (
+                self._get_informer(group, version, plural, namespace)
+                if allow_informer_start
+                else self._lookup_informer(group, version, plural, namespace)
+            )
             if informer:
                 cached = informer.get_if_synced(name)
                 if cached is not None:
@@ -521,6 +529,39 @@ class K8sClient:
             namespace=namespace,
             body=body,
         )
+
+    def delete_secret(self, namespace: str, name: str) -> None:
+        """Delete a namespaced Secret, ignoring 404."""
+        if self._write_limiter:
+            self._write_limiter.acquire()
+        try:
+            self.get_core_v1_api().delete_namespaced_secret(
+                name=name,
+                namespace=namespace,
+            )
+        except ApiException as exc:
+            if exc.status == 404:
+                return
+            raise
+
+    def upsert_secret(self, namespace: str, name: str, body: Any) -> Any:
+        """Replace an existing namespaced Secret, or create it on 404."""
+        if self._write_limiter:
+            self._write_limiter.acquire()
+        api = self.get_core_v1_api()
+        try:
+            return api.replace_namespaced_secret(
+                name=name,
+                namespace=namespace,
+                body=body,
+            )
+        except ApiException as exc:
+            if exc.status == 404:
+                return api.create_namespaced_secret(
+                    namespace=namespace,
+                    body=body,
+                )
+            raise
 
 
     def patch_pod_labels(
