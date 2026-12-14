@@ -17,6 +17,7 @@
 EventNode model for parsing Server-Sent Events from execd.
 """
 
+import json
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -51,6 +52,19 @@ class EventNodeResults(BaseModel):
     def get_text(self) -> str:
         """Get the text representation of the result."""
         return self.text or ""
+
+    def get_mime_properties(self) -> dict[str, str]:
+        """Keep MIME strings verbatim and encode structured JSON for extra_properties."""
+        if not self.model_extra:
+            return {}
+        return {
+            key: (
+                value
+                if isinstance(value, str)
+                else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+            )
+            for key, value in self.model_extra.items()
+        }
 
     model_config = ConfigDict(extra="allow")  # Allow other mime types
 
