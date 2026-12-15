@@ -98,11 +98,14 @@ POC_REPORT_MD="$LOGS_DIR/juicefs-virtioblk-poc-${POC_RUN_ID}.md"
 declare -a POC_SANDBOX_IDS=()
 declare -a POC_NSENTER_JFS=()     # entries: "<pid>:<mount_path>"
 declare -a POC_HOST_STAGE_DIRS=() # entries: "<host_stage_dir>"
+declare -a POC_EXTRA_PIDS=()      # standalone Firecracker PIDs spawned in lifecycle probe
+declare -a POC_NETNS_LIST=()      # temporary ip netns names created in lifecycle probe
 POC_REDIS_STARTED=0
 UPGRADE_IO_JSON="{}"
+LIFECYCLE_JSON="{}"
 
 cleanup() {
-	local rc=$? idx entry pid path sid stage_dir
+	local rc=$? idx entry pid path sid stage_dir xp ns_name
 	trap - EXIT
 	if (( rc != 0 )) && [[ -f "$POC_TMP/live-stream" ]]; then
 		tail -n 12 "$POC_TMP/live-stream" >&2 || true
@@ -111,6 +114,15 @@ cleanup() {
 		kill "$LIVE_STREAM_PID" 2>/dev/null || true
 		wait "$LIVE_STREAM_PID" 2>/dev/null || true
 	fi
+	for xp in "${POC_EXTRA_PIDS[@]:-}"; do
+		[[ -n "$xp" ]] || continue
+		kill -9 "$xp" 2>/dev/null || true
+		wait "$xp" 2>/dev/null || true
+	done
+	for ns_name in "${POC_NETNS_LIST[@]:-}"; do
+		[[ -n "$ns_name" ]] || continue
+		ip netns delete "$ns_name" 2>/dev/null || true
+	done
 	for sid in "${POC_SANDBOX_IDS[@]:-}"; do
 		[[ -n "$sid" ]] || continue
 		server_api DELETE "/sandboxes/$sid" >/dev/null 2>&1 || true
@@ -135,6 +147,7 @@ cleanup() {
 	pkill -f "poc-jfs-${POC_RUN_ID}" 2>/dev/null || true
 	for stage_dir in "${POC_HOST_STAGE_DIRS[@]:-}"; do
 		[[ -n "$stage_dir" ]] || continue
+		umount -R -l "$stage_dir" 2>/dev/null || true
 		rm -rf -- "$stage_dir" 2>/dev/null || true
 	done
 	if (( POC_REDIS_STARTED == 1 )); then
@@ -521,18 +534,85 @@ guest_run() { # <sandbox_id> <cmd...>
 	osb_api command run "$sid" -- "$@"
 }
 
+# Generic Firecracker Unix-socket API caller (compatible with curl 7.61+).
+fc_api_call() { # <host_jail_dir> <method> <path> [json_payload]
+	local jail_dir="$1" method="$2" api_path="$3" payload="${4:-}" resp code body
+	if [[ -n "$payload" ]]; then
+		resp="$(cd "$jail_dir" && curl -sS --max-time 30 --unix-socket api.sock \
+			-w $'\n%{http_code}' -X "$method" -H 'Content-Type: application/json' \
+			-d "$payload" "http://localhost${api_path}")" \
+			|| die "Firecracker API socket request $method $api_path failed"
+	else
+		resp="$(cd "$jail_dir" && curl -sS --max-time 30 --unix-socket api.sock \
+			-w $'\n%{http_code}' -X "$method" "http://localhost${api_path}")" \
+			|| die "Firecracker API socket request $method $api_path failed"
+	fi
+	code="${resp##*$'\n'}"
+	body="${resp%$'\n'*}"
+	if [[ ! "$code" =~ ^2[0-9][0-9]$ ]]; then
+		[[ -f "$jail_dir/fc-resume.log" ]] && tail -n 30 "$jail_dir/fc-resume.log" >&2 || true
+		die "Firecracker $method $api_path failed (HTTP $code): $body"
+	fi
+	printf '%s' "$body"
+}
+
 # Portable Firecracker Unix-socket PUT /drives/<id> helper (compatible with
 # RHEL8 / Alibaba Cloud Linux curl 7.61 which predates --fail-with-body).
 fc_put_drive() { # <host_jail_dir> <drive_id> <json_payload>
-	local jail_dir="$1" drive_id="$2" payload="$3" resp code body
-	resp="$(cd "$jail_dir" && curl -sS --max-time 10 --unix-socket api.sock \
-		-w $'\n%{http_code}' -X PUT -H 'Content-Type: application/json' \
-		-d "$payload" "http://localhost/drives/$drive_id")" \
-		|| die "Firecracker API socket request PUT /drives/$drive_id failed"
-	code="${resp##*$'\n'}"
-	body="${resp%$'\n'*}"
-	[[ "$code" =~ ^2[0-9][0-9]$ ]] \
-		|| die "Firecracker PUT /drives/$drive_id failed (HTTP $code): $body"
+	local jail_dir="$1" drive_id="$2" payload="$3"
+	fc_api_call "$jail_dir" PUT "/drives/$drive_id" "$payload" >/dev/null
+}
+
+# Pure byte-level ext4 primary superblock UUIDv5 + CRC32C stamper (mirrors
+# OSEP-0037 Go stamper: verifies 0xEF53 at +0x38 and INCOMPAT_CSUM_SEED 0x2000
+# at +0x60 so s_checksum_seed at +0x270 anchors group descriptors, overwrites
+# 16-byte s_uuid at +0x68, and recomputes raw Linux ext4 Castagnoli CRC-32C at
+# +0x3FC without post-XOR inversion). Prints elapsed milliseconds.
+stamp_ext4_uuid_raw() { # <host_img_path> <uuid_str>
+	python3 - "$1" "$2" <<'PY'
+import os, sys, time, uuid
+
+img_path, uuid_str = sys.argv[1], sys.argv[2]
+u_bytes = uuid.UUID(uuid_str).bytes
+
+# Reflected Castagnoli CRC-32C polynomial 0x82F63B78 (Linux ext4 uses seed ~0
+# and NO final bitwise inversion, equivalent to ^crc32.Checksum in Go).
+tbl = []
+for i in range(256):
+    c = i
+    for _ in range(8):
+        c = (c >> 1) ^ 0x82F63B78 if (c & 1) else (c >> 1)
+    tbl.append(c)
+
+def ext4_crc32c(buf):
+    crc = 0xFFFFFFFF
+    for b in buf:
+        crc = tbl[(crc ^ b) & 0xFF] ^ (crc >> 8)
+    return crc & 0xFFFFFFFF
+
+t0 = time.perf_counter()
+fd = os.open(img_path, os.O_RDWR)
+try:
+    sb = bytearray(os.pread(fd, 1024, 1024))
+    if len(sb) != 1024:
+        raise SystemExit(f"short superblock read ({len(sb)}B)")
+    magic = int.from_bytes(sb[0x38:0x3A], "little")
+    if magic != 0xEF53:
+        raise SystemExit(f"bad ext4 magic 0x{magic:04x}")
+    incompat = int.from_bytes(sb[0x60:0x64], "little")
+    ro_compat = int.from_bytes(sb[0x64:0x68], "little")
+    if not (incompat & 0x2000):
+        raise SystemExit("EXT4_FEATURE_INCOMPAT_CSUM_SEED (0x2000) missing on seed image")
+    sb[0x68:0x78] = u_bytes
+    if ro_compat & 0x0400:
+        csum = ext4_crc32c(memoryview(sb)[:0x3FC])
+        sb[0x3FC:0x400] = csum.to_bytes(4, "little")
+    os.pwrite(fd, bytes(sb), 1024)
+    os.fdatasync(fd)
+finally:
+    os.close(fd)
+print(f"{(time.perf_counter() - t0) * 1000.0:.2f}")
+PY
 }
 
 # Zero-copy JuiceFS ROW clone via Linux copy_file_range(2) (stdlib on Python
@@ -905,25 +985,25 @@ stage_seed_and_clone() {
 		mkdir -p '$seed_dir' '$claim_dir'
 		if [ ! -f '$seed_img' ]; then
 			truncate -s '$POC_VOL_SIZE' '$seed_img.tmp'
-			mkfs.ext4 -q -F -m 0 -O metadata_csum_seed -E lazy_itable_init=1,lazy_journal_init=1 '$seed_img.tmp'
+			mkfs.ext4 -q -F -m 0 -O metadata_csum,metadata_csum_seed -E lazy_itable_init=1,lazy_journal_init=1 '$seed_img.tmp'
 			mv '$seed_img.tmp' '$seed_img'
 		fi
 	"
 	T_SEED_MKFS_MS=$(( ($(now_ms) - t0) / 1000000 ))
 
-	local s_before s_after
+	local s_before s_after_clone
 	s_before="$(read_jfs_stats_json "$SBX1_FPID" "$JFS_MNT_A")"
 	t0="$(now_ms)"
 	jfs_clone_file "$SBX1_FPID" "$seed_img" "$CLAIM_IMG_A"
 	T_CLONE_MS=$(( ($(now_ms) - t0) / 1000000 ))
+	s_after_clone="$(read_jfs_stats_json "$SBX1_FPID" "$JFS_MNT_A")"
+	CLONE_OBJ_PUTS="$(stats_delta_any "$s_before" "$s_after_clone" "_canon_s3_puts,object.put_c,object.req_put,object_request_put")"
 
-	t0="$(now_ms)"
-	nsenter -t "$SBX1_FPID" -m -p -- tune2fs -U "$VOL_UUID" "$CLAIM_IMG_A" >/dev/null
-	T_UUID_STAMP_MS=$(( ($(now_ms) - t0) / 1000000 ))
-	s_after="$(read_jfs_stats_json "$SBX1_FPID" "$JFS_MNT_A")"
-	CLONE_OBJ_PUTS="$(stats_delta_any "$s_before" "$s_after" "_canon_s3_puts,object.put_c,object.req_put,object_request_put")"
+	T_UUID_STAMP_MS="$(stamp_ext4_uuid_raw "/proc/${SBX1_FPID}/root${CLAIM_IMG_A}" "$VOL_UUID")"
+	nsenter -t "$SBX1_FPID" -m -p -- e2fsck -fn "$CLAIM_IMG_A" >/dev/null \
+		|| die "e2fsck -fn failed after raw superblock UUIDv5 + ^CRC32C stamp"
 
-	pass "seed mkfs=${T_SEED_MKFS_MS}ms vs copy_file_range clone=${T_CLONE_MS}ms + uuid_stamp=${T_UUID_STAMP_MS}ms (S3 PUT reqs during clone+uuid: ${CLONE_OBJ_PUTS})"
+	pass "seed mkfs=${T_SEED_MKFS_MS}ms vs copy_file_range clone=${T_CLONE_MS}ms (clone S3 PUTs: ${CLONE_OBJ_PUTS}) + raw superblock UUIDv5/^CRC32C stamp=${T_UUID_STAMP_MS}ms"
 }
 
 stage_hotplug_and_session_continuity() {
@@ -1335,6 +1415,914 @@ print(json.dumps({"live_ops": ops, "max_op_latency_ms": round(max_lat_ms, 2)}))
 	pass "host JuiceFS smooth hot-upgrade (/dev/fuse fd handoff PID $old_jfs_pid -> $new_jfs_pid) zero-error under live VM I/O: $UPGRADE_IO_JSON"
 }
 
+# In-guest JSON-RPC daemon listening on AF_VSOCK:19444 (matching fsb-guest-control
+# virtio-vsock framing) + AF_INET:19444 fallback. Exercises Create mount_volumes,
+# pre-Pause FIFREEZE with an open un-fsynced fd, post-Resume FITHAW + same-fd
+# append, and pre-Delete syncfs + umount quiescing.
+GUEST_LIFECYCLE_AGENT_PY='
+import ctypes, glob, hashlib, json, os, select, socket, stat, subprocess, sys, threading, time, uuid
+
+PORT = 19444
+FS_FREEZE = 0xC0045877
+FS_THAW = 0xC0045878
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+libc.ioctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_int]
+libc.ioctl.restype = ctypes.c_int
+libc.syncfs.argtypes = [ctypes.c_int]
+libc.syncfs.restype = ctypes.c_int
+
+STATE = {"open_fd": None, "freeze_fd": None, "freeze_timer": None}
+
+def do_mount(req):
+    t0 = time.perf_counter()
+    exp_uuid = req["uuid"].lower()
+    mount_path = req["mount_path"]
+    sub_path = req.get("sub_path") or ""
+    ro = bool(req.get("ro", False))
+    with open("/sys/bus/pci/rescan", "w", encoding="utf-8") as f:
+        f.write("1\n")
+    matched_dev = None
+    for _ in range(120):
+        for sys_bd in sorted(glob.glob("/sys/block/vd[b-z]")):
+            dev_path = "/dev/" + os.path.basename(sys_bd)
+            if not os.path.exists(dev_path):
+                maj, min_ = map(int, open(os.path.join(sys_bd, "dev")).read().strip().split(":"))
+                os.mknod(dev_path, 0o660 | stat.S_IFBLK, os.makedev(maj, min_))
+        for dev in sorted(glob.glob("/dev/vd[b-z]")):
+            try:
+                with open(dev, "rb") as bf:
+                    bf.seek(1024)
+                    sb = bf.read(256)
+                if len(sb) >= 0x78 and int.from_bytes(sb[0x38:0x3A], "little") == 0xEF53:
+                    if str(uuid.UUID(bytes=sb[0x68:0x78])).lower() == exp_uuid:
+                        matched_dev = dev
+                        break
+            except OSError:
+                continue
+        if matched_dev:
+            break
+        time.sleep(0.01)
+    if not matched_dev:
+        raise RuntimeError(f"UUID {exp_uuid} not found on /dev/vd[b-z]")
+    staging = f"/.opensandbox/volumes/{exp_uuid}"
+    os.makedirs(staging, exist_ok=True)
+    opts = "ro,noload,noatime,nodiratime" if ro else "rw,noatime,nodiratime,commit=30"
+    subprocess.run(["mount", "-t", "ext4", "-o", opts, matched_dev, staging], check=True)
+    os.makedirs(mount_path, exist_ok=True)
+    if sub_path:
+        clean_sub = os.path.normpath("/" + sub_path).lstrip("/")
+        target_sub = os.path.join(staging, clean_sub)
+        if not ro:
+            os.makedirs(target_sub, exist_ok=True)
+        subprocess.run(["mount", "--bind", target_sub, mount_path], check=True)
+    else:
+        subprocess.run(["mount", "--bind", staging, mount_path], check=True)
+    if ro:
+        subprocess.run(["mount", "-o", "remount,bind,ro", mount_path], check=True)
+    return {"ok": True, "dev": matched_dev, "guest_ms": round((time.perf_counter() - t0) * 1000.0, 2)}
+
+def do_stage_dirty(req):
+    mp = req["mount_path"]
+    n_files = int(req.get("n_files", 500))
+    fdir = os.path.join(mp, "lc-files")
+    os.makedirs(fdir, exist_ok=True)
+    digest = hashlib.sha256()
+    tail = b"p" * (4096 - 32)
+    for i in range(n_files):
+        data = f"lc-pre-pause-{i:05d}\n".encode().ljust(32, b"_") + tail
+        with open(os.path.join(fdir, f"p-{i:05d}.dat"), "wb") as f:
+            f.write(data)
+        digest.update(data)
+    if STATE["open_fd"] is not None:
+        os.close(STATE["open_fd"])
+    # Keep fd open WITHOUT fsync so dirty data sits in guest kernel page cache
+    # until FIFREEZE flushes it prior to Pause, then survives Resume for append.
+    ofd = os.open(os.path.join(mp, "inflight-open-fd.txt"), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
+    os.write(ofd, b"pre-pause-unflushed-line\n")
+    STATE["open_fd"] = ofd
+    return {"ok": True, "expected_sha": digest.hexdigest()}
+
+def auto_thaw():
+    ffd = STATE.get("freeze_fd")
+    if ffd is not None:
+        libc.ioctl(ctypes.c_int(ffd), ctypes.c_ulong(FS_THAW), ctypes.c_int(0))
+
+def do_freeze(req):
+    staging = "/.opensandbox/volumes/" + req["uuid"].lower()
+    t0 = time.perf_counter()
+    ffd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY)
+    rc = libc.ioctl(ctypes.c_int(ffd), ctypes.c_ulong(FS_FREEZE), ctypes.c_int(0))
+    if rc != 0:
+        err = ctypes.get_errno()
+        os.close(ffd)
+        raise OSError(err, f"FIFREEZE({staging}): {os.strerror(err)}")
+    ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    STATE["freeze_fd"] = ffd
+    tmr = threading.Timer(45.0, auto_thaw)
+    tmr.daemon = True
+    tmr.start()
+    STATE["freeze_timer"] = tmr
+    return {"ok": True, "guest_ms": ms}
+
+def do_thaw_and_verify(req):
+    staging = "/.opensandbox/volumes/" + req["uuid"].lower()
+    t0 = time.perf_counter()
+    ffd = STATE.get("freeze_fd")
+    opened_temp = False
+    if ffd is None:
+        ffd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY)
+        opened_temp = True
+    rc = libc.ioctl(ctypes.c_int(ffd), ctypes.c_ulong(FS_THAW), ctypes.c_int(0))
+    err = ctypes.get_errno()
+    fithaw_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    if STATE.get("freeze_timer") is not None:
+        STATE["freeze_timer"].cancel()
+        STATE["freeze_timer"] = None
+    os.close(ffd)
+    STATE["freeze_fd"] = None
+    # EINVAL (22) means lease watchdog already thawed cleanly.
+    if rc != 0 and err != 22:
+        raise OSError(err, f"FITHAW({staging}): {os.strerror(err)}")
+
+    ofd = STATE.get("open_fd")
+    if ofd is None:
+        raise RuntimeError("expected pre-pause open_fd to survive across Pause -> Resume")
+    os.write(ofd, b"post-resume-same-open-fd-line\n")
+    os.close(ofd)
+    STATE["open_fd"] = None
+
+    mp = req["mount_path"]
+    with open(os.path.join(mp, "inflight-open-fd.txt"), "rb") as f:
+        inflight = f.read()
+    expected_inflight = b"pre-pause-unflushed-line\npost-resume-same-open-fd-line\n"
+    if inflight != expected_inflight:
+        raise RuntimeError(f"open-fd content mismatch after Resume: {inflight!r}")
+
+    n_files = int(req.get("n_files", 500))
+    digest = hashlib.sha256()
+    for i in range(n_files):
+        with open(os.path.join(mp, "lc-files", f"p-{i:05d}.dat"), "rb") as f:
+            data = f.read()
+        if len(data) != 4096:
+            raise RuntimeError(f"short read ({len(data)}B) on p-{i:05d}.dat after cold Resume")
+        digest.update(data)
+    exp_sha = req["expected_sha"]
+    if digest.hexdigest() != exp_sha:
+        raise RuntimeError(f"digest mismatch after cold Resume: {digest.hexdigest()} != {exp_sha}")
+    return {"ok": True, "guest_ms": fithaw_ms, "already_thawed": opened_temp}
+
+def do_quiesce_unmount(req):
+    mp = req["mount_path"]
+    staging = "/.opensandbox/volumes/" + req["uuid"].lower()
+    if req.get("write_dirty_marker"):
+        # Dirty guest page cache WITHOUT fsync right before Delete to prove
+        # pre-teardown quiesce_volumes(unmount) prevents 30s commit data loss.
+        with open(os.path.join(mp, "pre-delete-dirty.txt"), "wb") as f:
+            f.write(b"unflushed-guest-page-cache-survived-delete\n")
+        for i in range(100):
+            with open(os.path.join(mp, "lc-files", f"del-{i:04d}.dat"), "wb") as f:
+                f.write(f"del-{i:04d}\n".encode().ljust(4096, b"d"))
+    if STATE.get("open_fd") is not None:
+        os.close(STATE["open_fd"])
+        STATE["open_fd"] = None
+    t0 = time.perf_counter()
+    subprocess.run(["umount", mp], check=True)
+    sfd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if libc.syncfs(ctypes.c_int(sfd)) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, f"syncfs({staging}): {os.strerror(err)}")
+    finally:
+        os.close(sfd)
+    subprocess.run(["umount", staging], check=True)
+    return {"ok": True, "guest_ms": round((time.perf_counter() - t0) * 1000.0, 2)}
+
+listeners = []
+if hasattr(socket, "AF_VSOCK"):
+    try:
+        vs = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+        vs.bind((getattr(socket, "VMADDR_CID_ANY", 0xFFFFFFFF), PORT))
+        vs.listen(16)
+        listeners.append(vs)
+    except OSError:
+        pass
+ts = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+ts.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+ts.bind(("0.0.0.0", PORT))
+ts.listen(16)
+listeners.append(ts)
+
+with open("/tmp/lc-agent.ready", "w", encoding="utf-8") as rf:
+    rf.write("ready\n")
+
+handlers = {
+    "ping": lambda r: {"ok": True},
+    "mount": do_mount,
+    "stage_dirty": do_stage_dirty,
+    "freeze": do_freeze,
+    "thaw_and_verify": do_thaw_and_verify,
+    "quiesce_unmount": do_quiesce_unmount,
+}
+
+while True:
+    readable, _, _ = select.select(listeners, [], [])
+    for srv in readable:
+        conn, _ = srv.accept()
+        try:
+            buf = b""
+            while b"\n" not in buf and len(buf) < 65536:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            req = json.loads(buf.decode("utf-8").strip())
+            resp = handlers[req["cmd"]](req)
+        except Exception as exc:
+            resp = {"ok": False, "error": str(exc)}
+        try:
+            conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+        except OSError:
+            pass
+        finally:
+            conn.close()
+'
+
+start_guest_lifecycle_agent() { # <sandbox_id> -> prints "<guest_ip>|<prefix>|<gw_ip>|<gw_mac>"
+	local sid="$1"
+	guest_run "$sid" python3 -c '
+import fcntl, os, socket, struct, subprocess, sys, time
+
+code = sys.argv[1]
+with open("/tmp/lc-agent.py", "w", encoding="utf-8") as f:
+    f.write(code)
+try:
+    os.unlink("/tmp/lc-agent.ready")
+except OSError:
+    pass
+devnull = open("/dev/null", "rb")
+logf = open("/tmp/lc-agent.log", "wb")
+subprocess.Popen(
+    [sys.executable, "-u", "/tmp/lc-agent.py"],
+    stdin=devnull, stdout=logf, stderr=logf, start_new_session=True, close_fds=True,
+)
+for _ in range(100):
+    if os.path.exists("/tmp/lc-agent.ready"):
+        break
+    time.sleep(0.05)
+else:
+    raise SystemExit("lc-agent failed to start")
+
+# Discover guest eth0 IPv4 CIDR, gateway IP, and learned gateway MAC directly
+# via Linux SIOCGIFADDR/SIOCGIFNETMASK + /proc/net/{route,arp} (slim python
+# guest images omit iproute2 `ip`).
+guest_ip, prefix, gw_ip, mac = "", "", "", ""
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    ifr = struct.pack("256s", b"eth0")
+    guest_ip = socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x8915, ifr)[20:24])
+    mask_bytes = fcntl.ioctl(s.fileno(), 0x891B, ifr)[20:24]
+    prefix = str(bin(int.from_bytes(mask_bytes, "big")).count("1"))
+    s.close()
+except Exception:
+    pass
+try:
+    with open("/proc/net/route", "r", encoding="utf-8") as rf:
+        for line in rf.readlines()[1:]:
+            cols = line.split()
+            if len(cols) >= 3 and cols[0] == "eth0" and cols[1] == "00000000":
+                gw_ip = socket.inet_ntoa(struct.pack("<I", int(cols[2], 16)))
+                break
+except Exception:
+    pass
+if gw_ip:
+    try:
+        with open("/proc/net/arp", "r", encoding="utf-8") as af:
+            for line in af.readlines()[1:]:
+                cols = line.split()
+                if len(cols) >= 4 and cols[0] == gw_ip and ":" in cols[3] and cols[3] != "00:00:00:00:00:00":
+                    mac = cols[3]
+                    break
+    except Exception:
+        pass
+print(f"{guest_ip}|{prefix}|{gw_ip}|{mac}")
+' "$GUEST_LIFECYCLE_AGENT_PY" | tail -n1
+}
+
+# Invoke GUEST_LIFECYCLE_AGENT_PY over Firecracker virtio-vsock (`CONNECT 19444`,
+# exact same UDS framing as fsb-guest-control:1234) with automatic netns-TCP
+# fallback. Outputs JSON augmented with `rpc_ms` and `transport`.
+lc_guest_rpc() { # <host_jail_dir> <vsock_uds_rel> <netns_file_or_empty> <guest_ip> <json_req>
+	python3 - "$1" "$2" "$3" "$4" "$5" <<'PY'
+import ctypes, json, os, socket, sys, time
+
+jail_dir, vsock_rel, netns_path, guest_ip, req_raw = sys.argv[1:6]
+payload = (req_raw.strip() + "\n").encode("utf-8")
+
+def recv_line(sock):
+    buf = b""
+    while b"\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise RuntimeError("EOF waiting for guest RPC reply")
+        buf += chunk
+    return buf.split(b"\n", 1)[0]
+
+if vsock_rel:
+    uds_path = os.path.join(jail_dir, vsock_rel.lstrip("/"))
+    if os.path.exists(uds_path):
+        last_exc = None
+        for attempt in range(8):
+            try:
+                t0 = time.perf_counter()
+                # Jail root paths exceed Linux UNIX_PATH_MAX (108 bytes); open
+                # the parent directory fd and connect via /proc/self/fd/<fd>/...
+                # (mirrors fast-sandbox internal/guestcontrol/client.go).
+                dir_fd = os.open(os.path.dirname(uds_path), os.O_RDONLY | os.O_DIRECTORY)
+                short_uds = f"/proc/self/fd/{dir_fd}/{os.path.basename(uds_path)}"
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(15.0)
+                try:
+                    s.connect(short_uds)
+                    s.sendall(b"CONNECT 19444\n")
+                    ack = recv_line(s).decode("utf-8", "replace")
+                    if not ack.startswith("OK "):
+                        raise RuntimeError(f"bad vsock ack: {ack!r}")
+                    s.sendall(payload)
+                    raw_resp = recv_line(s)
+                finally:
+                    s.close()
+                    os.close(dir_fd)
+                rpc_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                resp = json.loads(raw_resp.decode("utf-8"))
+                if not resp.get("ok"):
+                    raise SystemExit(f"guest vsock RPC error: {resp}")
+                resp["rpc_ms"] = rpc_ms
+                resp["transport"] = "vsock"
+                print(json.dumps(resp))
+                raise SystemExit(0)
+            except SystemExit:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                time.sleep(0.025)
+        sys.stderr.write(f"[lc_guest_rpc] vsock fallback triggered on {uds_path}: {last_exc}\n")
+        if not netns_path or not guest_ip:
+            raise SystemExit(f"vsock RPC failed on {uds_path}: {last_exc}")
+
+if not netns_path or not guest_ip:
+    raise SystemExit("neither vsock socket nor fallback netns+guest_ip available")
+
+r_fd, w_fd = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(r_fd)
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        ns_fd = os.open(netns_path, os.O_RDONLY)
+        if libc.setns(ctypes.c_int(ns_fd), ctypes.c_int(0x40000000)) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, f"setns({netns_path}): {os.strerror(err)}")
+        os.close(ns_fd)
+        t0 = time.perf_counter()
+        s = socket.create_connection((guest_ip, 19444), timeout=15.0)
+        try:
+            s.sendall(payload)
+            raw_resp = recv_line(s)
+        finally:
+            s.close()
+        rpc_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        resp = json.loads(raw_resp.decode("utf-8"))
+        resp["rpc_ms"] = rpc_ms
+        resp["transport"] = "tcp-netns"
+        os.write(w_fd, (json.dumps(resp) + "\n").encode("utf-8"))
+        os.close(w_fd)
+        os._exit(0)
+    except Exception as exc:
+        os.write(w_fd, (json.dumps({"ok": False, "error": str(exc)}) + "\n").encode("utf-8"))
+        os.close(w_fd)
+        os._exit(1)
+
+os.close(w_fd)
+data = os.fdopen(r_fd, "rb").read()
+_, st = os.waitpid(pid, 0)
+resp = json.loads(data.decode("utf-8"))
+if st != 0 or not resp.get("ok"):
+    raise SystemExit(f"guest netns-TCP RPC failed: {resp}")
+print(json.dumps(resp))
+PY
+}
+
+# Measure lease acquisition / update / release + boundary fdatasync on host JuiceFS.
+jfs_lease_op() { # <host_claim_dir> <op:acquire_new|pause_update|resume_verify|delete_release> <sandbox_uid> <fs_uuid> [expected_epoch]
+	python3 - "$1" "$2" "$3" "$4" "${5:-1}" <<'PY'
+import errno, fcntl, json, os, sys, time
+
+claim_dir, op, sbx_uid, fs_uuid, exp_epoch = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+t0 = time.perf_counter()
+os.makedirs(os.path.join(claim_dir, "leases"), exist_ok=True)
+lock_path = os.path.join(claim_dir, "lock")
+meta_path = os.path.join(claim_dir, "meta.json")
+rw_path = os.path.join(claim_dir, "leases", "rw.json")
+img_path = os.path.join(claim_dir, "disk.ext4")
+
+def sync_write_json(path, obj):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o640)
+    try:
+        os.write(fd, json.dumps(obj).encode("utf-8"))
+        os.fdatasync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+if op == "acquire_new":
+    lfd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o640)
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        epoch = 1
+        if os.path.exists(meta_path):
+            meta = json.loads(open(meta_path, "r", encoding="utf-8").read())
+            epoch = int(meta.get("volumeEpoch", 0)) + 1
+        sync_write_json(meta_path, {"fsUuid": fs_uuid, "volumeEpoch": epoch, "createdBySandboxUID": sbx_uid, "needsRecovery": False})
+        sync_write_json(rw_path, {"sandboxUID": sbx_uid, "state": "Running", "epoch": epoch})
+    finally:
+        os.close(lfd)
+elif op == "pause_update":
+    vfd = os.open(img_path, os.O_RDWR)
+    try:
+        os.fdatasync(vfd)
+        if hasattr(os, "posix_fadvise"):
+            os.posix_fadvise(vfd, 0, 0, getattr(os, "POSIX_FADV_DONTNEED", 4))
+    finally:
+        os.close(vfd)
+    meta = json.loads(open(meta_path, "r", encoding="utf-8").read())
+    sync_write_json(rw_path, {"sandboxUID": sbx_uid, "state": "Paused", "epoch": meta["volumeEpoch"]})
+elif op == "resume_verify":
+    lfd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o640)
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        meta = json.loads(open(meta_path, "r", encoding="utf-8").read())
+        got_epoch = int(meta["volumeEpoch"])
+        if got_epoch != exp_epoch:
+            raise SystemExit(f"volumeEpoch mismatch on Resume: {got_epoch} != {exp_epoch}")
+        sync_write_json(rw_path, {"sandboxUID": sbx_uid, "state": "Running", "epoch": exp_epoch})
+    finally:
+        os.close(lfd)
+elif op == "delete_release":
+    vfd = os.open(img_path, os.O_RDWR)
+    try:
+        os.fdatasync(vfd)
+        if hasattr(os, "posix_fadvise"):
+            os.posix_fadvise(vfd, 0, 0, getattr(os, "POSIX_FADV_DONTNEED", 4))
+    finally:
+        os.close(vfd)
+    if os.path.exists(rw_path):
+        os.unlink(rw_path)
+else:
+    raise SystemExit(f"unknown op {op}")
+
+print(f"{(time.perf_counter() - t0) * 1000.0:.2f}")
+PY
+}
+
+stage_lifecycle_overhead_and_pause_resume() {
+	# Measure end-to-end overhead across all 4 sandbox lifecycle chains:
+	#   1. Create (New Volume vs Warm Existing Attach vs Cross-Node Cold Attach)
+	#   2. Pause  (vsock FIFREEZE -> Firecracker snapshot/create -> host fdatasync -> immediate cold e2fsck -fn)
+	#   3. Resume (Cross-Mount zero-cache Firecracker snapshot/load WITHOUT PUT /drives or mount -> vsock FITHAW -> pre-pause open fd & 500-file verify)
+	#   4. Delete (vsock syncfs+umount flushing un-fsynced commit=30 guest page cache -> VMM stop -> host fdatasync & lease release -> cold debugfs verify)
+	local t_sbx0 created_lc sbx_lc_id
+	t_sbx0="$(now_ms)"
+	created_lc="$(osb_api sandbox create --template "$TEMPLATE_ID" --timeout 30m -o json)"
+	sbx_lc_id="$(jq -er '.id | strings | select(length > 0)' <<<"$created_lc")"
+	POC_SANDBOX_IDS+=("$sbx_lc_id")
+	VERIFY_ID="$sbx_lc_id"
+	wait_for "lifecycle sandbox ($sbx_lc_id) serving execd" 60 execd_ping_ok
+	local baseline_sandbox_create_ms=$(( ($(now_ms) - t_sbx0) / 1000000 ))
+
+	resolve_sandbox_runtime_context "$sbx_lc_id"
+	local lc_uid="$CTX_UID" lc_jail="$CTX_HOST_JAIL" lc_fpid="$CTX_FASTLET_PID" lc_fcpid="$CTX_FC_PID" lc_host_sr
+	if [[ -n "$CTX_ROLE" ]]; then
+		lc_host_sr="${XFS_MOUNT_POINT:-/var/lib/fast-sandbox}/$CTX_ROLE/firecracker"
+	else
+		lc_host_sr="${XFS_MOUNT_POINT:-/var/lib/fast-sandbox}/firecracker"
+	fi
+
+	local net_info guest_ip prefix_len gw_ip gw_mac
+	net_info="$(start_guest_lifecycle_agent "$sbx_lc_id")"
+	IFS='|' read -r guest_ip prefix_len gw_ip gw_mac <<<"$net_info"
+
+	local vm_cfg iface_id vsock_uds root_rel
+	vm_cfg="$(fc_api_call "$lc_jail" GET "/vm/config")"
+	iface_id="$(jq -r '.["network-interfaces"][0].iface_id // "eth0"' <<<"$vm_cfg")"
+	vsock_uds="$(jq -r '.vsock.uds_path // empty' <<<"$vm_cfg")"
+	root_rel="$(jq -r '.drives[0].path_on_host // "rootfs.img"' <<<"$vm_cfg")"
+	root_rel="${root_rel#/}"
+
+	# Verify low-latency vsock/netns RPC channel before starting timed Create path.
+	lc_guest_rpc "$lc_jail" "$vsock_uds" "/proc/${lc_fcpid}/ns/net" "$guest_ip" '{"cmd":"ping"}' >/dev/null
+
+	# --- 1. CREATE CHAIN (First-time New Volume) ---
+	local lc_claim_rel="volumes/${RESOURCE_NS}/poc-lc-${POC_RUN_ID}"
+	local lc_claim_ns_a="${JFS_MNT_A}/${lc_claim_rel}"
+	local lc_claim_host_a="/proc/${SBX1_FPID}/root${lc_claim_ns_a}"
+	local lc_uuid
+	lc_uuid="$(python3 -c 'import sys, uuid; print(uuid.uuid5(uuid.NAMESPACE_URL, f"opensandbox-lc/{sys.argv[1]}"))' "$POC_RUN_ID")"
+
+	local c_lease_ms c_clone_ms c_stamp_ms c_bind_ms c_put_ms c_mount_json c_vsock_mount_ms c_guest_mount_ms c_transport
+	c_lease_ms="$(jfs_lease_op "$lc_claim_host_a" "acquire_new" "$lc_uid" "$lc_uuid")"
+
+	local t0
+	t0="$(now_ms)"
+	jfs_clone_file "$SBX1_FPID" "$JFS_MNT_A/.seeds/ext4-${POC_VOL_SIZE}.seed" "${lc_claim_ns_a}/disk.ext4.tmp"
+	c_clone_ms="$(awk "BEGIN {printf \"%.2f\", ($(now_ms) - $t0) / 1000000.0}")"
+
+	c_stamp_ms="$(stamp_ext4_uuid_raw "${lc_claim_host_a}/disk.ext4.tmp" "$lc_uuid")"
+	mv "${lc_claim_host_a}/disk.ext4.tmp" "${lc_claim_host_a}/disk.ext4"
+
+	# Ensure lifecycle sandbox's fastlet also mounts JuiceFS when placed on the other Kind node.
+	local lc_jfs_mnt
+	if [[ "$lc_fpid" == "$SBX1_FPID" ]]; then
+		lc_jfs_mnt="$JFS_MNT_A"
+	elif [[ "$lc_fpid" == "$SBX2_FPID" ]]; then
+		lc_jfs_mnt="$JFS_MNT_B"
+	else
+		ensure_jfs_mounted_in_fastlet "$lc_fpid" "$lc_host_sr" "node-lc-src"
+		lc_jfs_mnt="$ENSURED_JFS_MNT"
+	fi
+
+	t0="$(now_ms)"
+	bind_into_fc_jail "$lc_fpid" "$lc_fcpid" "${lc_jfs_mnt}/${lc_claim_rel}/disk.ext4" "$lc_jail" "vol-lc.img" "0"
+	c_bind_ms="$(awk "BEGIN {printf \"%.2f\", ($(now_ms) - $t0) / 1000000.0}")"
+
+	local lc_drive_payload
+	lc_drive_payload="$(jq -n '{drive_id:"vol_lc",path_on_host:"/volumes/vol-lc.img",is_root_device:false,is_read_only:false,io_engine:"Sync",cache_type:"Unsafe"}')"
+	t0="$(now_ms)"
+	fc_put_drive "$lc_jail" "vol_lc" "$lc_drive_payload"
+	c_put_ms="$(awk "BEGIN {printf \"%.2f\", ($(now_ms) - $t0) / 1000000.0}")"
+
+	c_mount_json="$(lc_guest_rpc "$lc_jail" "$vsock_uds" "/proc/${lc_fcpid}/ns/net" "$guest_ip" \
+		"$(jq -cn --arg u "$lc_uuid" '{cmd:"mount",uuid:$u,mount_path:"/mnt/lc-work",sub_path:"sub-lc",ro:false}')")"
+	c_vsock_mount_ms="$(jq -r '.rpc_ms' <<<"$c_mount_json")"
+	c_guest_mount_ms="$(jq -r '.guest_ms' <<<"$c_mount_json")"
+	c_transport="$(jq -r '.transport' <<<"$c_mount_json")"
+
+	# --- 2. PAUSE CHAIN (FIFREEZE -> Firecracker Checkpoint -> Host fdatasync -> Cold e2fsck -fn) ---
+	local stage_dirty_json pre_pause_sha
+	stage_dirty_json="$(lc_guest_rpc "$lc_jail" "$vsock_uds" "/proc/${lc_fcpid}/ns/net" "$guest_ip" \
+		'{"cmd":"stage_dirty","mount_path":"/mnt/lc-work","n_files":500}')"
+	pre_pause_sha="$(jq -r '.expected_sha' <<<"$stage_dirty_json")"
+
+	local p_freeze_json p_freeze_rpc_ms p_freeze_guest_ms p_fc_vcpu_ms p_fc_snap_ms p_host_sync_ms
+	p_freeze_json="$(lc_guest_rpc "$lc_jail" "$vsock_uds" "/proc/${lc_fcpid}/ns/net" "$guest_ip" \
+		"$(jq -cn --arg u "$lc_uuid" '{cmd:"freeze",uuid:$u}')")"
+	p_freeze_rpc_ms="$(jq -r '.rpc_ms' <<<"$p_freeze_json")"
+	p_freeze_guest_ms="$(jq -r '.guest_ms' <<<"$p_freeze_json")"
+
+	t0="$(now_ms)"
+	fc_api_call "$lc_jail" PATCH "/vm" '{"state":"Paused"}' >/dev/null
+	p_fc_vcpu_ms="$(awk "BEGIN {printf \"%.2f\", ($(now_ms) - $t0) / 1000000.0}")"
+
+	t0="$(now_ms)"
+	fc_api_call "$lc_jail" PUT "/snapshot/create" \
+		'{"snapshot_type":"Full","snapshot_path":"/lc-vmstate.snap","mem_file_path":"/lc-mem.snap"}' >/dev/null
+	p_fc_snap_ms="$(awk "BEGIN {printf \"%.2f\", ($(now_ms) - $t0) / 1000000.0}")"
+
+	p_host_sync_ms="$(jfs_lease_op "/proc/${lc_fpid}/root${lc_jfs_mnt}/${lc_claim_rel}" "pause_update" "$lc_uid" "$lc_uuid")"
+
+	# Stage restore chroot on same XFS filesystem (O(1) rename + reflink) BEFORE deleting source sandbox.
+	local restore_jail="${lc_host_sr}/poc-restore-jail-${POC_RUN_ID}"
+	POC_HOST_STAGE_DIRS+=("$restore_jail")
+	mkdir -p "$restore_jail/dev" "$restore_jail/volumes" "$restore_jail/snapshots"
+	if [[ -d "$lc_jail/dev" ]]; then
+		cp -a "$lc_jail/dev/." "$restore_jail/dev/" 2>/dev/null || true
+	fi
+	for dnode in kvm urandom null zero; do
+		[[ -e "$restore_jail/dev/$dnode" ]] || cp -a "/dev/$dnode" "$restore_jail/dev/$dnode"
+	done
+	if [[ ! -e "$restore_jail/dev/net/tun" ]]; then
+		mkdir -p "$restore_jail/dev/net"
+		cp -a /dev/net/tun "$restore_jail/dev/net/tun"
+	fi
+	if [[ -n "$vsock_uds" ]]; then
+		mkdir -p "$restore_jail/$(dirname "${vsock_uds#/}")"
+		rm -f "$restore_jail/${vsock_uds#/}"
+	fi
+	cp -L "/proc/${lc_fcpid}/exe" "$restore_jail/firecracker"
+	chmod 0755 "$restore_jail/firecracker"
+	mkdir -p "$restore_jail/$(dirname "$root_rel")"
+	cp --reflink=auto "$lc_jail/$root_rel" "$restore_jail/$root_rel"
+	mv "$lc_jail/lc-vmstate.snap" "$restore_jail/lc-vmstate.snap"
+	mv "$lc_jail/lc-mem.snap" "$restore_jail/lc-mem.snap"
+
+	server_api DELETE "/sandboxes/$sbx_lc_id" >/dev/null
+	VERIFY_ID="$sbx_lc_id"
+	wait_for "paused source sandbox ($sbx_lc_id) reaped before cross-mount Resume" 60 verify_sandbox_gone
+
+	# Verify OSEP-0037 Requirement 1: right after Pause (FIFREEZE + fdatasync),
+	# a fresh cold JuiceFS client passes `e2fsck -fn` cleanly with zero journal errors.
+	ensure_jfs_mounted_in_fastlet "$SBX2_FPID" "$SBX2_HOST_SR" "node-lc-fsck"
+	local jfs_mnt_fsck="$ENSURED_JFS_MNT"
+	nsenter -t "$SBX2_FPID" -m -p -- e2fsck -fn "${jfs_mnt_fsck}/${lc_claim_rel}/disk.ext4" >/dev/null \
+		|| die "e2fsck -fn failed immediately after Pause (FIFREEZE + host fdatasync)"
+
+	# --- 3. RESUME CHAIN (Brand-new cold JuiceFS mount, ZERO PUT /drives, ZERO mount!) ---
+	ensure_jfs_mounted_in_fastlet "$SBX2_FPID" "$SBX2_HOST_SR" "node-lc-resume"
+	local jfs_mnt_resume="$ENSURED_JFS_MNT"
+	local lc_claim_host_resume="/proc/${SBX2_FPID}/root${jfs_mnt_resume}/${lc_claim_rel}"
+
+	local r_lease_ms r_prebind_ms r_fc_load_ms r_fc_vcpu_ms r_thaw_json r_thaw_rpc_ms r_thaw_guest_ms r_transport
+	r_lease_ms="$(jfs_lease_op "$lc_claim_host_resume" "resume_verify" "$lc_uid" "$lc_uuid" "1")"
+
+	local lc_netns="poc-lc-ns-${POC_RUN_ID}"
+	POC_NETNS_LIST+=("$lc_netns")
+	ip netns add "$lc_netns"
+	ip -n "$lc_netns" link set lo up
+	ip -n "$lc_netns" tuntap add dev poc-tap0 mode tap
+	ip -n "$lc_netns" link set dev poc-tap0 address "${gw_mac:-02:00:00:00:00:02}"
+	ip -n "$lc_netns" link set dev poc-tap0 up
+	ip netns exec "$lc_netns" sysctl -qw net.ipv4.conf.poc-tap0.proxy_arp=1 net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+	if [[ -n "$gw_ip" ]]; then
+		ip -n "$lc_netns" addr add "${gw_ip}/32" dev poc-tap0 2>/dev/null || true
+	fi
+	if [[ -n "$guest_ip" ]]; then
+		ip -n "$lc_netns" route replace "${guest_ip}/32" dev poc-tap0 2>/dev/null || true
+	fi
+
+	# Spawn restored Firecracker VMM in private CLONE_NEWNS + isolated CLONE_NEWNET + chroot,
+	# pre-binding cold-cache disk.ext4 at /volumes/vol-lc.img (exact PrepareRestoreJail flow).
+	local launch_info resumed_fc_pid
+	launch_info="$(python3 - "$SBX2_FPID" "${jfs_mnt_resume}/${lc_claim_rel}/disk.ext4" "$restore_jail" "/var/run/netns/${lc_netns}" "poc-lc-${POC_RUN_ID:0:12}" <<'PY'
+import ctypes, os, sys, time
+
+fpid, ns_img, restore_jail, netns_file, vm_id = sys.argv[1:6]
+stub = os.path.join(restore_jail, "volumes", "vol-lc.img")
+open(stub, "wb").close()
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+syscall = libc.syscall
+syscall.restype = ctypes.c_long
+libc.setns.argtypes = [ctypes.c_int, ctypes.c_int]
+libc.setns.restype = ctypes.c_int
+libc.unshare.argtypes = [ctypes.c_int]
+libc.unshare.restype = ctypes.c_int
+
+SYS_open_tree, SYS_move_mount = 428, 429
+AT_FDCWD, OPEN_TREE_CLONE, O_CLOEXEC, MOVE_MOUNT_F_EMPTY_PATH = -100, 1, 0o2000000, 0x4
+CLONE_NEWNS, CLONE_NEWNET = 0x00020000, 0x40000000
+
+host_mnt_fd = os.open("/proc/self/ns/mnt", os.O_RDONLY)
+fastlet_mnt_fd = os.open(f"/proc/{fpid}/ns/mnt", os.O_RDONLY)
+netns_fd = os.open(netns_file, os.O_RDONLY)
+r_fd, w_fd = os.pipe()
+
+pid = os.fork()
+if pid == 0:
+    os.close(r_fd)
+    try:
+        t0 = time.perf_counter()
+        if libc.setns(fastlet_mnt_fd, CLONE_NEWNS) != 0:
+            raise OSError(ctypes.get_errno(), "setns fastlet mnt")
+        tree_fd = syscall(ctypes.c_long(SYS_open_tree), ctypes.c_int(AT_FDCWD), ctypes.c_char_p(ns_img.encode()), ctypes.c_uint(OPEN_TREE_CLONE | O_CLOEXEC))
+        if tree_fd < 0:
+            raise OSError(ctypes.get_errno(), "open_tree")
+        if libc.setns(host_mnt_fd, CLONE_NEWNS) != 0:
+            raise OSError(ctypes.get_errno(), "setns host mnt")
+        if libc.unshare(CLONE_NEWNS) != 0:
+            raise OSError(ctypes.get_errno(), "unshare CLONE_NEWNS")
+        # Make root rprivate so the bind-mount stays private to this VMM mntns.
+        libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]
+        libc.mount(None, b"/", None, ctypes.c_ulong(0x4000 | 0x40000), None)  # MS_REC | MS_PRIVATE
+        rc = syscall(ctypes.c_long(SYS_move_mount), ctypes.c_int(tree_fd), ctypes.c_char_p(b""), ctypes.c_int(AT_FDCWD), ctypes.c_char_p(stub.encode()), ctypes.c_uint(MOVE_MOUNT_F_EMPTY_PATH))
+        if rc != 0:
+            raise OSError(ctypes.get_errno(), "move_mount")
+        os.close(tree_fd)
+        prebind_ms = (time.perf_counter() - t0) * 1000.0
+
+        if libc.setns(netns_fd, CLONE_NEWNET) != 0:
+            raise OSError(ctypes.get_errno(), "setns netns")
+        for fd in (host_mnt_fd, fastlet_mnt_fd, netns_fd):
+            os.close(fd)
+
+        os.write(w_fd, f"{prebind_ms:.2f}\n".encode("utf-8"))
+        os.close(w_fd)
+
+        log_fd = os.open(os.path.join(restore_jail, "fc-resume.log"), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o640)
+        null_fd = os.open("/dev/null", os.O_RDONLY)
+        os.dup2(null_fd, 0)
+        os.dup2(log_fd, 1)
+        os.dup2(log_fd, 2)
+        os.close(null_fd)
+        os.close(log_fd)
+
+        os.chroot(restore_jail)
+        os.chdir("/")
+        os.execv("/firecracker", ["firecracker", "--id", vm_id, "--api-sock", "/api.sock", "--enable-pci"])
+    except Exception as exc:
+        try:
+            os.write(w_fd, f"ERR:{exc}\n".encode("utf-8"))
+            os.close(w_fd)
+        except OSError:
+            pass
+        os._exit(1)
+
+for fd in (w_fd, host_mnt_fd, fastlet_mnt_fd, netns_fd):
+    os.close(fd)
+msg = os.fdopen(r_fd, "r", encoding="utf-8").readline().strip()
+if msg.startswith("ERR:") or not msg:
+    os.waitpid(pid, 0)
+    raise SystemExit(f"failed to launch resumed Firecracker: {msg}")
+for _ in range(200):
+    if os.path.exists(os.path.join(restore_jail, "api.sock")):
+        break
+    time.sleep(0.01)
+else:
+    raise SystemExit("resumed Firecracker api.sock did not appear")
+print(f"{pid}|{msg}")
+PY
+)"
+	IFS='|' read -r resumed_fc_pid r_prebind_ms <<<"$launch_info"
+	POC_EXTRA_PIDS+=("$resumed_fc_pid")
+
+	local load_payload
+	load_payload="$(jq -cn --arg iface "$iface_id" '{
+		snapshot_path: "/lc-vmstate.snap",
+		mem_backend: {backend_type: "File", backend_path: "/lc-mem.snap"},
+		resume_vm: false,
+		network_overrides: [{iface_id: $iface, host_dev_name: "poc-tap0"}]
+	}')"
+	t0="$(now_ms)"
+	if ! fc_api_call "$restore_jail" PUT "/snapshot/load" "$load_payload" >/dev/null; then
+		cat "$restore_jail/fc-resume.log" >&2 || true
+		die "PUT /snapshot/load failed on restored Firecracker VM"
+	fi
+	r_fc_load_ms="$(awk "BEGIN {printf \"%.2f\", ($(now_ms) - $t0) / 1000000.0}")"
+
+	t0="$(now_ms)"
+	fc_api_call "$restore_jail" PATCH "/vm" '{"state":"Resumed"}' >/dev/null
+	r_fc_vcpu_ms="$(awk "BEGIN {printf \"%.2f\", ($(now_ms) - $t0) / 1000000.0}")"
+
+	r_thaw_json="$(lc_guest_rpc "$restore_jail" "$vsock_uds" "/var/run/netns/${lc_netns}" "$guest_ip" \
+		"$(jq -cn --arg u "$lc_uuid" --arg sha "$pre_pause_sha" '{cmd:"thaw_and_verify",uuid:$u,mount_path:"/mnt/lc-work",n_files:500,expected_sha:$sha}')")"
+	r_thaw_rpc_ms="$(jq -r '.rpc_ms' <<<"$r_thaw_json")"
+	r_thaw_guest_ms="$(jq -r '.guest_ms' <<<"$r_thaw_json")"
+	r_transport="$(jq -r '.transport' <<<"$r_thaw_json")"
+
+	# --- 4. DELETE CHAIN (Guest dirty page-cache quiesce_unmount -> VMM stop -> Host fdatasync + lease release) ---
+	local d_quiesce_json d_quiesce_rpc_ms d_quiesce_guest_ms d_vmm_stop_ms d_host_cleanup_ms
+	d_quiesce_json="$(lc_guest_rpc "$restore_jail" "$vsock_uds" "/var/run/netns/${lc_netns}" "$guest_ip" \
+		"$(jq -cn --arg u "$lc_uuid" '{cmd:"quiesce_unmount",uuid:$u,mount_path:"/mnt/lc-work",write_dirty_marker:true}')")"
+	d_quiesce_rpc_ms="$(jq -r '.rpc_ms' <<<"$d_quiesce_json")"
+	d_quiesce_guest_ms="$(jq -r '.guest_ms' <<<"$d_quiesce_json")"
+
+	t0="$(now_ms)"
+	kill -TERM "$resumed_fc_pid" 2>/dev/null || kill -9 "$resumed_fc_pid" 2>/dev/null || true
+	while [[ -d "/proc/$resumed_fc_pid" ]]; do
+		sleep 0.005
+	done
+	d_vmm_stop_ms="$(awk "BEGIN {printf \"%.2f\", ($(now_ms) - $t0) / 1000000.0}")"
+
+	d_host_cleanup_ms="$(jfs_lease_op "$lc_claim_host_resume" "delete_release" "$lc_uid" "$lc_uuid")"
+	ip netns delete "$lc_netns" 2>/dev/null || true
+	rm -rf -- "$restore_jail"
+
+	# Verify post-Delete durability on a brand-new cold JuiceFS mount: both the
+	# pre-Pause/post-Resume open-fd file AND the un-fsynced pre-Delete file must exist!
+	ensure_jfs_mounted_in_fastlet "$SBX2_FPID" "$SBX2_HOST_SR" "node-lc-verify"
+	local jfs_mnt_verify="$ENSURED_JFS_MNT"
+	nsenter -t "$SBX2_FPID" -m -p -- sh -ceu "
+		e2fsck -fn '${jfs_mnt_verify}/${lc_claim_rel}/disk.ext4' >/dev/null
+		rm -f /tmp/lc-inflight.out /tmp/lc-predel.out
+		debugfs -R 'dump sub-lc/inflight-open-fd.txt /tmp/lc-inflight.out' '${jfs_mnt_verify}/${lc_claim_rel}/disk.ext4' >/dev/null 2>&1
+		debugfs -R 'dump sub-lc/pre-delete-dirty.txt /tmp/lc-predel.out' '${jfs_mnt_verify}/${lc_claim_rel}/disk.ext4' >/dev/null 2>&1
+		grep -qx 'pre-pause-unflushed-line' /tmp/lc-inflight.out
+		grep -qx 'post-resume-same-open-fd-line' /tmp/lc-inflight.out
+		grep -qx 'unflushed-guest-page-cache-survived-delete' /tmp/lc-predel.out
+		rm -f /tmp/lc-inflight.out /tmp/lc-predel.out
+	" || die "post-Delete cold durability verification failed"
+
+	# --- 5. CREATE EXISTING-VOLUME COMPARISON (Cold Attach vs Warm Attach on SBX2_ID over vsock) ---
+	local net2 guest_ip2 vm_cfg2 vsock_uds2
+	net2="$(start_guest_lifecycle_agent "$SBX2_ID")"
+	IFS='|' read -r guest_ip2 _ _ _ <<<"$net2"
+	vm_cfg2="$(fc_api_call "$SBX2_JAIL" GET "/vm/config")"
+	vsock_uds2="$(jq -r '.vsock.uds_path // empty' <<<"$vm_cfg2")"
+
+	# Cold existing attach: use fresh `jfs_mnt_verify` (never mounted this ext4 in a VM yet).
+	local cold_lease_ms cold_bind_ms cold_put_ms cold_mnt_json cold_vsock_mnt_ms warm_lease_ms warm_mnt_json warm_vsock_mnt_ms
+	cold_lease_ms="$(jfs_lease_op "/proc/${SBX2_FPID}/root${jfs_mnt_verify}/${lc_claim_rel}" "acquire_new" "sbx2-cold" "$lc_uuid")"
+	t0="$(now_ms)"
+	bind_into_fc_jail "$SBX2_FPID" "$SBX2_FCPID" "${jfs_mnt_verify}/${lc_claim_rel}/disk.ext4" "$SBX2_JAIL" "vol-lc-exist.img" "0"
+	cold_bind_ms="$(awk "BEGIN {printf \"%.2f\", ($(now_ms) - $t0) / 1000000.0}")"
+	t0="$(now_ms)"
+	fc_put_drive "$SBX2_JAIL" "vol_lc_exist" "$(jq -n '{drive_id:"vol_lc_exist",path_on_host:"/volumes/vol-lc-exist.img",is_root_device:false,is_read_only:false,io_engine:"Sync",cache_type:"Unsafe"}')"
+	cold_put_ms="$(awk "BEGIN {printf \"%.2f\", ($(now_ms) - $t0) / 1000000.0}")"
+	cold_mnt_json="$(lc_guest_rpc "$SBX2_JAIL" "$vsock_uds2" "/proc/${SBX2_FCPID}/ns/net" "$guest_ip2" \
+		"$(jq -cn --arg u "$lc_uuid" '{cmd:"mount",uuid:$u,mount_path:"/mnt/lc-exist",sub_path:"sub-lc",ro:false}')")"
+	cold_vsock_mnt_ms="$(jq -r '.rpc_ms' <<<"$cold_mnt_json")"
+
+	# Unmount inside guest, then re-acquire & re-mount on the now-warm local JuiceFS cache.
+	lc_guest_rpc "$SBX2_JAIL" "$vsock_uds2" "/proc/${SBX2_FCPID}/ns/net" "$guest_ip2" \
+		"$(jq -cn --arg u "$lc_uuid" '{cmd:"quiesce_unmount",uuid:$u,mount_path:"/mnt/lc-exist",write_dirty_marker:false}')" >/dev/null
+	jfs_lease_op "/proc/${SBX2_FPID}/root${jfs_mnt_verify}/${lc_claim_rel}" "delete_release" "sbx2-cold" "$lc_uuid" >/dev/null
+
+	warm_lease_ms="$(jfs_lease_op "/proc/${SBX2_FPID}/root${jfs_mnt_verify}/${lc_claim_rel}" "acquire_new" "sbx2-warm" "$lc_uuid")"
+	warm_mnt_json="$(lc_guest_rpc "$SBX2_JAIL" "$vsock_uds2" "/proc/${SBX2_FCPID}/ns/net" "$guest_ip2" \
+		"$(jq -cn --arg u "$lc_uuid" '{cmd:"mount",uuid:$u,mount_path:"/mnt/lc-exist",sub_path:"sub-lc",ro:false}')")"
+	warm_vsock_mnt_ms="$(jq -r '.rpc_ms' <<<"$warm_mnt_json")"
+	lc_guest_rpc "$SBX2_JAIL" "$vsock_uds2" "/proc/${SBX2_FCPID}/ns/net" "$guest_ip2" \
+		"$(jq -cn --arg u "$lc_uuid" '{cmd:"quiesce_unmount",uuid:$u,mount_path:"/mnt/lc-exist",write_dirty_marker:false}')" >/dev/null
+	jfs_lease_op "/proc/${SBX2_FPID}/root${jfs_mnt_verify}/${lc_claim_rel}" "delete_release" "sbx2-warm" "$lc_uuid" >/dev/null
+
+	LIFECYCLE_JSON="$(python3 - \
+		"$baseline_sandbox_create_ms" "$c_transport" "$r_transport" \
+		"$c_lease_ms" "$c_clone_ms" "$c_stamp_ms" "$r_prebind_ms" "$c_put_ms" "$c_vsock_mount_ms" "$c_guest_mount_ms" \
+		"$cold_lease_ms" "$cold_put_ms" "$cold_vsock_mnt_ms" \
+		"$warm_lease_ms" "$warm_vsock_mnt_ms" \
+		"$p_freeze_rpc_ms" "$p_freeze_guest_ms" "$p_fc_vcpu_ms" "$p_fc_snap_ms" "$p_host_sync_ms" \
+		"$r_lease_ms" "$r_fc_load_ms" "$r_fc_vcpu_ms" "$r_thaw_rpc_ms" "$r_thaw_guest_ms" \
+		"$d_quiesce_rpc_ms" "$d_quiesce_guest_ms" "$d_vmm_stop_ms" "$d_host_cleanup_ms" <<'PY'
+import json, sys
+
+(
+    base_create, c_tr, r_tr,
+    c_lease, c_clone, c_stamp, prebind, c_put, c_vmnt, c_gmnt,
+    cold_lease, cold_put, cold_vmnt,
+    warm_lease, warm_vmnt,
+    p_frz_rpc, p_frz_g, p_vcpu, p_snap, p_hsync,
+    r_lease, r_load, r_vcpu, r_thaw_rpc, r_thaw_g,
+    d_q_rpc, d_q_g, d_stop, d_hclean,
+) = sys.argv[1:]
+
+f = lambda x: round(float(x), 2)
+create_new_total = round(f(c_lease) + f(c_clone) + f(c_stamp) + f(prebind) + f(c_put) + f(c_vmnt), 2)
+create_cold_total = round(f(cold_lease) + f(prebind) + f(cold_put) + f(cold_vmnt), 2)
+create_warm_total = round(f(warm_lease) + f(prebind) + f(c_put) + f(warm_vmnt), 2)
+pause_vol_delta = round(f(p_frz_rpc) + f(p_hsync), 2)
+resume_vol_delta = round(f(r_lease) + f(prebind) + f(r_thaw_rpc), 2)
+delete_vol_delta = round(f(d_q_rpc) + f(d_hclean), 2)
+
+out = {
+    "rpc_transport": {"create": c_tr, "resume": r_tr},
+    "baseline_no_volume_ms": {
+        "sandbox_create_e2e_ms": int(base_create),
+        "fc_pause_and_snapshot_dump_ms": round(f(p_vcpu) + f(p_snap), 2),
+        "fc_snapshot_load_and_resume_ms": round(f(r_load) + f(r_vcpu), 2),
+        "fc_vmm_stop_ms": f(d_stop),
+    },
+    "create_new_volume_delta_ms": {
+        "total_ms": create_new_total,
+        "lease_acquire_ms": f(c_lease),
+        "copy_file_range_clone_ms": f(c_clone),
+        "raw_superblock_uuid_crc32c_stamp_ms": f(c_stamp),
+        "pre_jail_bind_ms": f(prebind),
+        "fc_put_drive_ms": f(c_put),
+        "vsock_mount_rpc_ms": f(c_vmnt),
+        "in_guest_pci_rescan_and_mount_ms": f(c_gmnt),
+    },
+    "create_existing_warm_delta_ms": {
+        "total_ms": create_warm_total,
+        "lease_acquire_ms": f(warm_lease),
+        "pre_jail_bind_ms": f(prebind),
+        "fc_put_drive_ms": f(c_put),
+        "vsock_mount_rpc_ms": f(warm_vmnt),
+    },
+    "create_existing_cold_delta_ms": {
+        "total_ms": create_cold_total,
+        "lease_acquire_ms": f(cold_lease),
+        "pre_jail_bind_ms": f(prebind),
+        "fc_put_drive_ms": f(cold_put),
+        "vsock_mount_rpc_ms": f(cold_vmnt),
+    },
+    "pause_volume_delta_ms": {
+        "total_ms": pause_vol_delta,
+        "vsock_fifreeze_rpc_ms": f(p_frz_rpc),
+        "in_guest_fifreeze_ms": f(p_frz_g),
+        "host_fdatasync_and_paused_lease_ms": f(p_hsync),
+        "dirty_payload": "500 x 4KiB files (2MiB) + open un-fsynced fd",
+    },
+    "resume_cross_node_cold_delta_ms": {
+        "total_ms": resume_vol_delta,
+        "lease_and_epoch_verify_ms": f(r_lease),
+        "pre_jail_bind_ms": f(prebind),
+        "vsock_fithaw_rpc_ms": f(r_thaw_rpc),
+        "in_guest_fithaw_ms": f(r_thaw_g),
+    },
+    "delete_volume_delta_ms": {
+        "total_ms": delete_vol_delta,
+        "vsock_quiesce_unmount_rpc_ms": f(d_q_rpc),
+        "in_guest_syncfs_unmount_ms": f(d_q_g),
+        "host_fdatasync_and_lease_release_ms": f(d_hclean),
+        "dirty_payload": "100 x 4KiB un-fsynced files (400KiB) + marker",
+    },
+}
+print(json.dumps(out))
+PY
+)"
+	pass "4-chain lifecycle deltas verified (transport=${c_transport}/${r_transport}): ΔCreate(new/warm/cold)=$(jq -r '[.create_new_volume_delta_ms.total_ms, .create_existing_warm_delta_ms.total_ms, .create_existing_cold_delta_ms.total_ms] | map(tostring + "ms") | join(" / ")' <<<"$LIFECYCLE_JSON"), ΔPause=$(jq -r '.pause_volume_delta_ms.total_ms' <<<"$LIFECYCLE_JSON")ms, ΔResume=$(jq -r '.resume_cross_node_cold_delta_ms.total_ms' <<<"$LIFECYCLE_JSON")ms, ΔDelete=$(jq -r '.delete_volume_delta_ms.total_ms' <<<"$LIFECYCLE_JSON")ms"
+}
+
 stage_emit_report() {
 	mkdir -p "$LOGS_DIR"
 	JFS_VERSION="$JFS_VERSION" \
@@ -1363,7 +2351,7 @@ stage_emit_report() {
 	SYNC_OBJ_PUTS="$SYNC_OBJ_PUTS" \
 	python3 - "$POC_REPORT_JSON" "$POC_REPORT_MD" \
 		"$BENCH_HOST_POSIX_JSON" "$BENCH_VIRTIO_UNSAFE_JSON" "$BENCH_VIRTIO_SYNC_JSON" \
-		"$UPGRADE_IO_JSON" <<'PY'
+		"$UPGRADE_IO_JSON" "$LIFECYCLE_JSON" <<'PY'
 import json, os, sys
 
 json_path, md_path = sys.argv[1], sys.argv[2]
@@ -1371,6 +2359,7 @@ posix = json.loads(sys.argv[3])
 unsafe = json.loads(sys.argv[4])
 sync_b = json.loads(sys.argv[5])
 upg = json.loads(sys.argv[6])
+lc = json.loads(sys.argv[7])
 env = os.environ
 
 report = {
@@ -1385,7 +2374,7 @@ report = {
     "provisioning_ms": {
         "cold_seed_mkfs_ms": int(env["T_SEED_MKFS_MS"]),
         "copy_file_range_clone_ms": int(env["T_CLONE_MS"]),
-        "uuid_stamp_ms": int(env["T_UUID_STAMP_MS"]),
+        "uuid_stamp_ms": float(env["T_UUID_STAMP_MS"]),
         "clone_s3_puts": int(env["CLONE_OBJ_PUTS"]),
         "jail_bind_ms": int(env["T_BIND_MS"]),
         "firecracker_put_drive_ms": int(env["T_PUT_DRIVE_MS"]),
@@ -1399,9 +2388,32 @@ report = {
         "virtio_blk_juicefs_sync_writeback": {**sync_b, "fuse_ops": int(env["SYNC_FUSE_OPS"]), "meta_txns": int(env["SYNC_META_TXNS"]), "s3_put_reqs": int(env["SYNC_OBJ_PUTS"])},
     },
     "smooth_upgrade": upg,
+    "lifecycle_impact": lc,
 }
 with open(json_path, "w", encoding="utf-8") as f:
     json.dump(report, f, indent=2)
+
+lc_md = ""
+if lc:
+    cn = lc["create_new_volume_delta_ms"]
+    cw = lc["create_existing_warm_delta_ms"]
+    cc = lc["create_existing_cold_delta_ms"]
+    pv = lc["pause_volume_delta_ms"]
+    rv = lc["resume_cross_node_cold_delta_ms"]
+    dv = lc["delete_volume_delta_ms"]
+    bs = lc["baseline_no_volume_ms"]
+    tr = lc["rpc_transport"]
+    lc_md = f"""
+## 4. End-to-End Sandbox Lifecycle Impact (`Create` / `Pause` / `Resume` / `Delete`, RPC: `{tr['create']}` -> `{tr['resume']}`)
+| Lifecycle Chain | Volume Overhead Delta (`Δ`) | Per-Step Breakdown | Baseline VMM / Sandbox Reference |
+| :--- | :--- | :--- | :--- |
+| **`Create` (First-Time New Volume)** | **`+{cn['total_ms']} ms`** | `lease={cn['lease_acquire_ms']}ms` + `copy_file_range={cn['copy_file_range_clone_ms']}ms` + `raw_sb_uuid_crc32c={cn['raw_superblock_uuid_crc32c_stamp_ms']}ms` + `prebind={cn['pre_jail_bind_ms']}ms` + `PUT /drives={cn['fc_put_drive_ms']}ms` + `mount_rpc={cn['vsock_mount_rpc_ms']}ms` (`in_guest={cn['in_guest_pci_rescan_and_mount_ms']}ms`) | Sandbox E2E Create (no volume): `{bs['sandbox_create_e2e_ms']} ms` |
+| **`Create` (Existing Volume — Warm Cache)** | **`+{cw['total_ms']} ms`** | `lease={cw['lease_acquire_ms']}ms` + `prebind={cw['pre_jail_bind_ms']}ms` + `PUT /drives={cw['fc_put_drive_ms']}ms` + `mount_rpc={cw['vsock_mount_rpc_ms']}ms` | — |
+| **`Create` (Existing Volume — Cross-Node Cold Cache)** | **`+{cc['total_ms']} ms`** | `lease={cc['lease_acquire_ms']}ms` + `prebind={cc['pre_jail_bind_ms']}ms` + `PUT /drives={cc['fc_put_drive_ms']}ms` + `mount_rpc={cc['vsock_mount_rpc_ms']}ms` | — |
+| **`Pause` (`FIFREEZE` + Host `fdatasync`, 2MiB dirty + open fd)** | **`+{pv['total_ms']} ms`** | `fifreeze_rpc={pv['vsock_fifreeze_rpc_ms']}ms` (`in_guest={pv['in_guest_fifreeze_ms']}ms`) + `host_fdatasync_lease={pv['host_fdatasync_and_paused_lease_ms']}ms` | Firecracker `Paused` + `snapshot/create`: `{bs['fc_pause_and_snapshot_dump_ms']} ms` |
+| **`Resume` (Cross-Node Cold Cache, zero `PUT /drives` / `mount`)** | **`+{rv['total_ms']} ms`** | `lease_epoch={rv['lease_and_epoch_verify_ms']}ms` + `prebind={rv['pre_jail_bind_ms']}ms` + `fithaw_rpc={rv['vsock_fithaw_rpc_ms']}ms` (`in_guest={rv['in_guest_fithaw_ms']}ms`) | Firecracker `snapshot/load` + `Resumed`: `{bs['fc_snapshot_load_and_resume_ms']} ms` |
+| **`Delete` (Pre-Stop `syncfs+umount` + Host `fdatasync`, 400KiB dirty)** | **`+{dv['total_ms']} ms`** | `quiesce_unmount_rpc={dv['vsock_quiesce_unmount_rpc_ms']}ms` (`in_guest={dv['in_guest_syncfs_unmount_ms']}ms`) + `host_fdatasync_cleanup={dv['host_fdatasync_and_lease_release_ms']}ms` | Firecracker VMM `SIGTERM` exit: `{bs['fc_vmm_stop_ms']} ms` |
+"""
 
 md = f"""# Phase 0 PoC Report: Host JuiceFS + Firecracker virtio-blk
 
@@ -1410,7 +2422,7 @@ md = f"""# Phase 0 PoC Report: Host JuiceFS + Firecracker virtio-blk
 | :--- | :--- |
 | Cold Seed `mkfs.ext4` ({report['config']['vol_size']}) | `{report['provisioning_ms']['cold_seed_mkfs_ms']} ms` |
 | **`copy_file_range` Zero-Copy Clone** | **`{report['provisioning_ms']['copy_file_range_clone_ms']} ms`** (S3 PUTs: `{report['provisioning_ms']['clone_s3_puts']}`) |
-| Superblock `UUIDv5` Stamp | `{report['provisioning_ms']['uuid_stamp_ms']} ms` |
+| Raw Superblock `UUIDv5` + `^CRC32C` Stamp | `{report['provisioning_ms']['uuid_stamp_ms']} ms` |
 | Jail Mount-NS Injection (`open_tree` + `move_mount`) | `{report['provisioning_ms']['jail_bind_ms']} ms` |
 | Firecracker `PUT /drives` | `{report['provisioning_ms']['firecracker_put_drive_ms']} ms` |
 | Guest PCI Rescan + Raw UUID Match + `subPath` Mount | `{report['provisioning_ms']['guest_pci_rescan_mount_ms']} ms` (host `osb` CLI round-trip: `{report['provisioning_ms']['host_cli_mount_roundtrip_ms']} ms`) |
@@ -1431,10 +2443,11 @@ md = f"""# Phase 0 PoC Report: Host JuiceFS + Firecracker virtio-blk
 - Consumer Preflight (`fuse` fstype, `st_dev`, `.jfs.config`/`.config` `Writeback=false` & `OpenCache=0`): **PASS**
 - Live `execd` Session Continuity Across PCI Hotplug: **PASS**
 - `RWO` / `ROX` Distributed `flock` Mutual-Exclusion Matrix: **PASS**
-- Cross-Node Cold-Cache Handoff (`e2fsck -fn` + {posix['files']}-file SHA-256 Match): **PASS**
+- Cross-Node Cold-Cache Handoff (`e2fsck -fn` + {posix['files']}-file Full SHA-256 Match): **PASS**
 - Concurrent Multi-Sandbox `ROX` Mount (`MS_RDONLY` + `is_read_only` + `ext4 -o ro,noload` + `EROFS`): **PASS**
 - Host JuiceFS Smooth Hot-Upgrade (`juicefs mount -d` `/dev/fuse` fd handoff): **{upg if upg else 'SKIPPED (external mount)'}**
-"""
+- VMM Checkpoint `Pause -> Cross-Node Cold Resume -> Delete` (Open-FD Continuity & Pre-Delete Unflushed Cache Durability): **PASS**
+{lc_md}"""
 with open(md_path, "w", encoding="utf-8") as f:
     f.write(md)
 print(md)
@@ -1449,5 +2462,6 @@ run_stage "run small-file I/O benchmark matrix (POSIX vs Unsafe vs Writeback)" s
 run_stage "verify RWO/ROX lock matrix & zero-cache cross-node e2fsck coherence" stage_cross_node_coherence_and_locking
 run_stage "verify concurrent multi-sandbox ROX mount & EROFS enforcement" stage_rox_multi_sandbox_concurrency
 run_stage "verify host JuiceFS smooth remount hot-upgrade under live VM I/O" stage_live_smooth_upgrade
+run_stage "benchmark Create/Pause/Resume/Delete lifecycle impact & cross-node checkpoint restore" stage_lifecycle_overhead_and_pause_resume
 run_stage "emit JSON & Markdown PoC benchmark report" stage_emit_report
 stage_summary
