@@ -597,7 +597,7 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 
 func shouldRunLoadSampler(suiteName string) bool {
 	switch suiteName {
-	case "high-density-soak", "schedule-burst", "steady-churn", "density-ramp", "rollout-disruption", "egress-scale":
+	case "high-density-soak", "schedule-burst", "steady-churn", "density-ramp", "rollout-disruption", "egress-scale", "soft-memory-reclaim":
 		return true
 	default:
 		return false
@@ -725,6 +725,7 @@ func buildClusterBenchHooks(
 		PublishWaiter:        resolver,
 		RolloutTrigger:       &collectorRolloutTrigger{ops: ops},
 		EgressScaleTelemetry: &collectorEgressScaleTelemetry{probe: collector.NewEgressPodProbe(cfg, clients, scraper)},
+		SoftReclaimOps:       &collectorSoftReclaimOps{ops: ops, clients: clients, scraper: scraper},
 		WakeResumeCounter: func(rCtx context.Context) (int64, error) {
 			snap, err := scraper.Snapshot(rCtx)
 			if err != nil || snap == nil || snap.Merged == nil {
@@ -1184,6 +1185,61 @@ func (c *collectorEgressScaleTelemetry) ReadDenyFirstLogs(ctx context.Context, n
 		})
 	}
 	return out, nil
+}
+
+type collectorSoftReclaimOps struct {
+	ops     *collector.ClusterOps
+	clients *collector.Clients
+	scraper *collector.PrometheusScraper
+}
+
+func (c *collectorSoftReclaimOps) PrepareNode(ctx context.Context) (string, func(context.Context) error, error) {
+	return c.ops.PrepareSoftReclaimNode(ctx, c.scraper)
+}
+
+func (c *collectorSoftReclaimOps) CreateTempPool(ctx context.Context, cfg suite.SoftReclaimPoolConfig) (*suite.SoftReclaimPoolInfo, func(context.Context) error, error) {
+	h, err := c.ops.CreateTempSoftReclaimPool(ctx, collector.SoftReclaimPoolSpec{
+		Mode:                  cfg.Mode,
+		EnableSoftReclaim:     cfg.EnableSoftReclaim,
+		TargetBudgetMiB:       cfg.TargetBudgetMiB,
+		MinSlots:              cfg.MinSlots,
+		TemplateVCPUs:         cfg.TemplateVCPUs,
+		TemplateMemoryMiB:     cfg.TemplateMemoryMiB,
+		OvercommitMemoryRatio: cfg.OvercommitMemoryRatio,
+		FastletImage:          cfg.FastletImage,
+		TargetNode:            cfg.TargetNode,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	beforeSnap, _ := collector.ScrapeFastletPromSnapshot(ctx, c.clients, c.scraper, h.Namespace, h.FastletPodName)
+	info := &suite.SoftReclaimPoolInfo{
+		PoolName: h.PoolName, Namespace: h.Namespace, FastletPodName: h.FastletPodName,
+		NodeName: h.NodeName, KernelVersion: h.KernelVersion, FastletImage: h.FastletImage,
+		BudgetMiB: h.BudgetMiB, SandboxMemoryMiB: h.SandboxMemoryMiB, MaxSlots: h.MaxSlots,
+		CollectPromDeltas: func(snapCtx context.Context) (map[string]float64, error) {
+			afterSnap, sErr := collector.ScrapeFastletPromSnapshot(snapCtx, c.clients, c.scraper, h.Namespace, h.FastletPodName)
+			if sErr != nil {
+				return nil, sErr
+			}
+			return collector.ComputeDeltas(beforeSnap, afterSnap), nil
+		},
+	}
+	return info, func(cleanCtx context.Context) error { return c.ops.DeleteTempSoftReclaimPool(cleanCtx, h) }, nil
+}
+
+func (c *collectorSoftReclaimOps) ScrapeFastlet(ctx context.Context, namespace, podName string, includeEffectiveMem bool) (*suite.SoftReclaimMetrics, error) {
+	s, err := collector.ScrapeFastletSoftReclaimMetrics(ctx, c.clients, c.scraper, namespace, podName, includeEffectiveMem)
+	if err != nil || s == nil {
+		return nil, err
+	}
+	return &suite.SoftReclaimMetrics{
+		AggregateMemoryMiB: s.AggregateMemoryMiB, AggregateLimitMiB: s.AggregateLimitMiB,
+		BalloonInflatedMiB: s.BalloonInflatedMiB, ReclaimedBytesBalloon: s.ReclaimedBytesBalloon,
+		ReclaimedBytesCgroup: s.ReclaimedBytesCgroup, GuestOOMEvents: s.GuestOOMEvents,
+		HostOOMEvents: s.HostOOMEvents, WaitDeflateTimeouts: s.WaitDeflateTimeouts,
+		MetricsPresent: s.MetricsPresent, EffectiveMemory: s.EffectiveMemory, AdmissionBlocked: s.AdmissionBlocked,
+	}, nil
 }
 
 func newCollectorSoakSampler(sampler *collector.LoadSampler, scraper *collector.PrometheusScraper) suite.SoakLoadSampler {
