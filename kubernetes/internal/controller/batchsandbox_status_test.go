@@ -150,6 +150,42 @@ func TestPersistRuntimeView_RejectsStaleLifecycleStatus(t *testing.T) {
 	}
 }
 
+func TestPatchBatchSandboxEndpoints(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		previous string
+		ips      []string
+		want     string
+	}{
+		{name: "no pods", ips: []string{}},
+		{name: "pending pod", ips: []string{""}},
+		{name: "all pods pending", ips: []string{"", ""}},
+		{name: "first address preserves indexes", ips: []string{"", "10.0.0.2", ""}, want: `["","10.0.0.2",""]`},
+		{name: "address lost", previous: `["10.0.0.1"]`, ips: []string{""}, want: `[""]`},
+		{name: "pods removed", previous: `["10.0.0.1"]`, ips: []string{}, want: `[]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			bs := &sandboxv1alpha1.BatchSandbox{ObjectMeta: metav1.ObjectMeta{Name: "sandbox", Namespace: "default"}}
+			if tc.previous != "" {
+				bs.Annotations = map[string]string{annotationSandboxEndpoints: tc.previous}
+			}
+			c := fake.NewClientBuilder().WithScheme(testscheme).Build()
+			require.NoError(t, c.Create(ctx, bs))
+			r := &BatchSandboxReconciler{Client: c}
+			require.NoError(t, r.patchBatchSandboxEndpoints(ctx, bs, tc.ips))
+			var latest sandboxv1alpha1.BatchSandbox
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(bs), &latest))
+			if tc.want == "" {
+				assert.NotContains(t, latest.Annotations, annotationSandboxEndpoints)
+				assert.Equal(t, bs.ResourceVersion, latest.ResourceVersion)
+			} else {
+				assert.Equal(t, tc.want, latest.Annotations[annotationSandboxEndpoints])
+			}
+		})
+	}
+}
+
 func TestPersistRuntimeView_DeletingSandbox(t *testing.T) {
 	for _, withPod := range []bool{false, true} {
 		t.Run(map[bool]string{false: "pods-released", true: "pod-terminating"}[withPod], func(t *testing.T) {
