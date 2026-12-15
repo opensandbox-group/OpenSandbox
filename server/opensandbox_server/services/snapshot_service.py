@@ -784,16 +784,13 @@ class PersistedSnapshotService(SnapshotService):
                     try:
                         self._recover_unfinished_snapshot(record)
                     except Exception as exc:  # noqa: BLE001
+                        # A recovery error says nothing about the artifact. Leave
+                        # the row retryable: completing it as Failed can lose a
+                        # ready image or repeat cleanup for a Deleting row.
                         logger.warning(
                             f"Failed to recover unfinished snapshot {record.id}: {exc}",
                             exc_info=True,
                         )
-                        failed_status = SnapshotRuntimeStatus(
-                            state=SnapshotState.FAILED,
-                            reason="snapshot_recovery_failed",
-                            message=f"Failed to recover unfinished snapshot: {exc}",
-                        )
-                        self._complete_snapshot(record, failed_status)
                 if len(result.items) < SNAPSHOT_RECOVERY_PAGE_SIZE:
                     break
                 after = result.items[-1]
