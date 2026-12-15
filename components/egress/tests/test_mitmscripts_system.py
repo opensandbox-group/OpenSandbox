@@ -3519,12 +3519,23 @@ class SystemAddonAsyncPullModeTest(unittest.TestCase):
         async def scenario() -> None:
             # Medium regression: done()/cancel_all() before _run_slot starts must
             # resolve the leader's future instead of hanging indefinitely.
-            system._fetch_active_vault = lambda _ip=None, _cached=None: self._make_vault(system, 1, "s")
+            unstarted_fetch_calls = 0
+
+            def count_fetch(_ip=None, _cached=None):
+                nonlocal unstarted_fetch_calls
+                unstarted_fetch_calls += 1
+                return self._make_vault(system, 1, "s")
+
+            system._fetch_active_vault = count_fetch
             cancel_flow = _Flow()
             cancel_flow.response = None
             cancel_flow.request.headers["Content-Length"] = "0"
+            # Queue req_task before done() so req_task creates the unstarted
+            # _run_slot task and suspends before done() runs (Python 3.10+ safe).
+            req_task = asyncio.create_task(system._raw_requestheaders(cancel_flow))
             asyncio.get_running_loop().call_soon(system.done)
-            await asyncio.wait_for(system._raw_requestheaders(cancel_flow), timeout=0.5)
+            await asyncio.wait_for(req_task, timeout=0.5)
+            self.assertEqual(0, unstarted_fetch_calls)
             self.assertIsNotNone(cancel_flow.response)
             self.assertEqual(503, cancel_flow.response.status_code)
 
