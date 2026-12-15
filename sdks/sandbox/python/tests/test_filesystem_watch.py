@@ -45,17 +45,22 @@ def _body(events: list[dict]) -> bytes:
 
 
 class _Stream(httpx.SyncByteStream, httpx.AsyncByteStream):
-    """A response body that records whether it was closed."""
+    """A response body that records whether it was closed, and can fail."""
 
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, fail: Exception | None = None) -> None:
         self._data = data
+        self._fail = fail
         self.closed = False
 
     def __iter__(self) -> Iterator[bytes]:
         yield self._data
+        if self._fail:
+            raise self._fail
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         yield self._data
+        if self._fail:
+            raise self._fail
 
     def close(self) -> None:
         self.closed = True
@@ -67,10 +72,12 @@ class _Stream(httpx.SyncByteStream, httpx.AsyncByteStream):
 class _Server:
     """Answers every request with the given events and records the requests."""
 
-    def __init__(self, events: list[dict], status: int = 200) -> None:
+    def __init__(
+        self, events: list[dict], status: int = 200, *, tail: bytes = b"", fail: Exception | None = None
+    ) -> None:
         self.requests: list[httpx.Request] = []
         self.events: list[FilesystemEvent] = []  # what the client read
-        self.stream = _Stream(_body(events))
+        self.stream = _Stream(_body(events) + tail, fail)
         self._status = status
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -189,6 +196,43 @@ async def test_watch_reports_a_stream_that_was_cut_off(sync: bool, events: list[
     with pytest.raises(SandboxException) as exc:
         await _collect(sync, _Server(events))
     assert exc.value.error.code == SandboxError.FILESYSTEM_WATCH_INTERRUPTED
+
+
+@pytest.mark.asyncio
+@both
+@pytest.mark.parametrize(
+    "server",
+    [
+        lambda: _Server([_INIT], fail=httpx.RemoteProtocolError("incomplete chunked read")),
+        lambda: _Server([_INIT], fail=httpx.ReadTimeout("no ping")),
+        lambda: _Server([_INIT], tail=b'{"type":"create","pa'),
+    ],
+    ids=["connection lost", "read timeout", "last frame cut short"],
+)
+async def test_watch_reports_a_broken_stream_as_cut_off(sync: bool, server) -> None:
+    server = server()
+    with pytest.raises(SandboxException) as exc:
+        await _collect(sync, server)
+    assert exc.value.error.code == SandboxError.FILESYSTEM_WATCH_INTERRUPTED
+    assert exc.value.__cause__ is not None
+    assert [e.type for e in server.events] == ["init"]
+
+
+@pytest.mark.asyncio
+@both
+async def test_watch_ends_once_the_directory_went(sync: bool) -> None:
+    server = _Server([_INIT, _ROOT_REMOVED, {"type": "remove", "path": "/workspace/a", "timestamp": 10}])
+    events = await _collect(sync, server)
+    assert [e.type for e in events] == ["init", "remove", "remove"]
+
+
+@pytest.mark.asyncio
+@both
+async def test_watch_error_without_a_reason(sync: bool) -> None:
+    with pytest.raises(SandboxException) as exc:
+        await _collect(sync, _Server([_INIT, {"type": "error", "timestamp": 2}]))
+    assert exc.value.error.code == SandboxError.FILESYSTEM_WATCH_FAILED
+    assert "None" not in str(exc.value)
 
 
 @pytest.mark.asyncio

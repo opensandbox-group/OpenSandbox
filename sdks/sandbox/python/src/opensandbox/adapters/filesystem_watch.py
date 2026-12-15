@@ -17,6 +17,7 @@
 from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterator
 
 import httpx
+from pydantic import ValidationError
 
 from opensandbox.adapters.converter.exception_converter import ExceptionConverter
 from opensandbox.adapters.converter.response_handler import (
@@ -49,6 +50,19 @@ def watch_params(
     return params
 
 
+def _cut_off() -> SandboxInternalException:
+    return SandboxInternalException(
+        "Filesystem watch stream ended before execd ended it",
+        error=SandboxError(SandboxError.FILESYSTEM_WATCH_INTERRUPTED),
+    )
+
+
+# Failures that mean the stream broke off after it started: the connection
+# was lost, it went silent past the read timeout, or its last frame was cut
+# short.
+_BROKEN_STREAM = (httpx.TransportError, ValidationError)
+
+
 class _WatchDecoder:
     """Decodes a watch's events and tells how its stream ended.
 
@@ -68,24 +82,25 @@ class _WatchDecoder:
             return None
         if event.type == "init":
             self._root = event.path
-        elif event.type in ("remove", "rename"):
-            self._root_gone = self._root is not None and event.path == self._root
+        elif (
+            event.type in ("remove", "rename")
+            and self._root is not None
+            and event.path == self._root
+        ):
+            self._root_gone = True
         return event
 
     @staticmethod
     def raise_if_failed(event: FilesystemEvent) -> None:
         if event.type == "error":
             raise SandboxException(
-                f"Filesystem watch ended: {event.error}",
+                f"Filesystem watch ended: {event.error or 'no reason given'}",
                 error=SandboxError(SandboxError.FILESYSTEM_WATCH_FAILED, event.error),
             )
 
     def raise_if_cut_off(self) -> None:
         if not self._root_gone:
-            raise SandboxInternalException(
-                "Filesystem watch stream ended before execd ended it",
-                error=SandboxError(SandboxError.FILESYSTEM_WATCH_INTERRUPTED),
-            )
+            raise _cut_off()
 
 
 async def _aiter_watch(
@@ -97,13 +112,18 @@ async def _aiter_watch(
             if response.status_code != 200:
                 await response.aread()
                 raise build_api_exception_from_httpx(response, _FAILURE_MESSAGE)
-            async for sse in aiter_sse_events(response):
-                event = decoder.decode(sse.data)
-                if event is None:
-                    continue
-                yield event
-                decoder.raise_if_failed(event)
+            try:
+                async for sse in aiter_sse_events(response):
+                    event = decoder.decode(sse.data)
+                    if event is None:
+                        continue
+                    yield event
+                    decoder.raise_if_failed(event)
+            except _BROKEN_STREAM as e:
+                raise _cut_off() from e
         decoder.raise_if_cut_off()
+    except SandboxException:
+        raise
     except Exception as e:
         raise ExceptionConverter.to_sandbox_exception(e) from e
 
@@ -117,13 +137,18 @@ def _iter_watch(
             if response.status_code != 200:
                 response.read()
                 raise build_api_exception_from_httpx(response, _FAILURE_MESSAGE)
-            for sse in iter_sse_events(response):
-                event = decoder.decode(sse.data)
-                if event is None:
-                    continue
-                yield event
-                decoder.raise_if_failed(event)
+            try:
+                for sse in iter_sse_events(response):
+                    event = decoder.decode(sse.data)
+                    if event is None:
+                        continue
+                    yield event
+                    decoder.raise_if_failed(event)
+            except _BROKEN_STREAM as e:
+                raise _cut_off() from e
         decoder.raise_if_cut_off()
+    except SandboxException:
+        raise
     except Exception as e:
         raise ExceptionConverter.to_sandbox_exception(e) from e
 
