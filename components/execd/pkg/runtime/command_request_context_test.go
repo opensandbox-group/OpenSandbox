@@ -81,15 +81,15 @@ func TestExecute_BackgroundCommandIgnoresRequestContext(t *testing.T) {
 	parent, cancelParent := context.WithCancel(context.Background())
 	defer cancelParent()
 
-	completed := make(chan struct{}, 1)
+	var id string
 	req := &ExecuteCodeRequest{
 		Language:       BackgroundCommand,
-		Code:           "exit 0",
+		Code:           "sleep 1; printf detached",
 		Cwd:            t.TempDir(),
 		Timeout:        5 * time.Second,
 		RequestContext: parent,
 		Hooks: ExecuteResultHook{
-			OnExecuteComplete: func(time.Duration) { completed <- struct{}{} },
+			OnExecuteInit: func(commandID string) { id = commandID },
 		},
 	}
 	req.SetDefaultHooks()
@@ -97,9 +97,14 @@ func TestExecute_BackgroundCommandIgnoresRequestContext(t *testing.T) {
 	require.NoError(t, c.Execute(req))
 	cancelParent()
 
-	select {
-	case <-completed:
-	case <-time.After(5 * time.Second):
-		require.Fail(t, "background command did not complete")
-	}
+	require.Eventually(t, func() bool {
+		status, err := c.GetCommandStatus(id)
+		return err == nil && !status.Running
+	}, 5*time.Second, 10*time.Millisecond)
+	status, err := c.GetCommandStatus(id)
+	require.NoError(t, err)
+	require.Equal(t, 0, *status.ExitCode)
+	output, _, err := c.SeekBackgroundCommandOutput(id, 0)
+	require.NoError(t, err)
+	require.Equal(t, "detached", string(output))
 }
