@@ -197,7 +197,6 @@ class SandboxPoolManagerAsync:
         self._owner_id = owner_id or f"pool-manager-{uuid4()}"
         self._sandbox_manager_factory = sandbox_manager_factory
         self._sandbox_destroyer = sandbox_destroyer
-        self._destroyer_tasks: set[asyncio.Task[None]] = set()
 
     async def destroy(
         self,
@@ -282,7 +281,6 @@ class SandboxPoolManagerAsync:
                     sandbox_id=sandbox_id,
                     reason=PooledSandboxDestroyReason.POOL_DESTROY,
                     kill_outcome=kill_outcome,
-                    tasks=self._destroyer_tasks,
                 )
                 if (
                     drain_timeout_seconds > 0

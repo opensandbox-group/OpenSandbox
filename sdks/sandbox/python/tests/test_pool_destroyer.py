@@ -18,9 +18,11 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import threading
 import time
+import weakref
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Future
 from datetime import timedelta
@@ -30,6 +32,7 @@ import pytest
 
 import opensandbox
 from opensandbox import pool as pool_mod
+from opensandbox._pool_destroyer import _INFLIGHT_ASYNC_DESTROYER_TASKS
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import (
@@ -1693,6 +1696,166 @@ async def test_async_retired_run_and_warmup_commit_failures_notify_once() -> Non
         assert wb_calls[0].reason is PooledSandboxDestroyReason.WARMUP_ROLLBACK
         assert wb_calls[0].sandbox is wb_created[0]
         assert sum(1 for c in wb_calls if c.sandbox_id == "wb-1") == 1
+
+
+@pytest.mark.asyncio
+async def test_async_detached_destroyer_survives_shutdown_gc_and_logs_post_close_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    gate = asyncio.Event()
+    entered: list[str] = []
+    completed: list[str] = []
+    cancelled: list[str] = []
+    loop_errors: list[dict[str, Any]] = []
+
+    loop = asyncio.get_running_loop()
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: loop_errors.append(context))
+
+    async def gated_destroyer(ctx: PooledSandboxDestroyContext) -> None:
+        entered.append(ctx.sandbox_id)
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            cancelled.append(ctx.sandbox_id)
+            raise
+        if ctx.sandbox_id.endswith("-fail"):
+            raise RuntimeError(f"post-close failure:{ctx.sandbox_id}")
+        completed.append(ctx.sandbox_id)
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="opensandbox._pool_destroyer"):
+            # 1) Pool closed (graceful=False) and GC'd while detached tasks are still awaiting
+            store = InMemoryAsyncPoolStateStore()
+            pool = SandboxPoolAsync(
+                pool_name="post-close-async",
+                owner_id="owner-post-close",
+                max_idle=0,
+                state_store=store,
+                connection_config=ConnectionConfig(),
+                creation_spec=PoolCreationSpec(image="ubuntu:22.04"),
+                sandbox_manager_factory=lambda _cfg: _return_async(
+                    _FakeAsyncManager(events=[])
+                ),
+                sandbox_destroyer=gated_destroyer,
+            )
+            pool_ref = weakref.ref(pool)
+            await pool.start()
+            await _seed_async(store, "post-close-async", 600, "pool-ok", "pool-fail")
+            assert await pool.release_all_idle() == 2
+            await _async_wait_until(lambda: {"pool-ok", "pool-fail"}.issubset(entered))
+
+            await pool.shutdown(graceful=False)
+            del pool
+
+            # 2) Ephemeral SandboxPoolManagerAsync disposed immediately after destroy()
+            mgr_store = InMemoryAsyncPoolStateStore()
+            await _seed_async(mgr_store, "post-close-mgr", 600, "mgr-fail")
+            mgr = SandboxPoolManagerAsync(
+                state_store=mgr_store,
+                owner_id="mgr-post-close",
+                sandbox_manager_factory=lambda _cfg: _return_async(
+                    _FakeAsyncManager(events=[])
+                ),
+                sandbox_destroyer=gated_destroyer,
+            )
+            mgr_ref = weakref.ref(mgr)
+            res = await mgr.destroy("post-close-mgr")
+            assert res.state is PoolDestroyState.DESTROYED
+            del mgr
+
+            await _async_wait_until(lambda: "mgr-fail" in entered)
+            gc.collect()
+            await asyncio.sleep(0)
+            assert pool_ref() is None
+            assert mgr_ref() is None
+
+            # Module-level strong references keep all 3 tasks alive until completion
+            in_flight = [
+                t
+                for t in _INFLIGHT_ASYNC_DESTROYER_TASKS
+                if t.get_name()
+                in (
+                    "sandbox-pool-destroyer-post-close-async",
+                    "sandbox-pool-destroyer-post-close-mgr",
+                )
+            ]
+            assert len(in_flight) == 3
+            assert all(not t.cancelled() and not t.done() for t in in_flight)
+
+            gate.set()
+            await asyncio.gather(*in_flight)
+
+            assert cancelled == []
+            assert completed == ["pool-ok"]
+            assert all(t not in _INFLIGHT_ASYNC_DESTROYER_TASKS for t in in_flight)
+            warning_messages = [rec.message for rec in caplog.records]
+            assert any(
+                "Pooled sandbox destroyer failed" in msg and "pool-fail" in msg
+                for msg in warning_messages
+            )
+            assert any(
+                "Pooled sandbox destroyer failed" in msg and "mgr-fail" in msg
+                for msg in warning_messages
+            )
+            assert loop_errors == []
+    finally:
+        gate.set()
+        loop.set_exception_handler(previous_handler)
+
+
+def test_sync_detached_destroyer_survives_shutdown_gc_and_logs_post_close_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    gate = threading.Event()
+    entered: list[str] = []
+    completed: list[str] = []
+    lock = threading.Lock()
+
+    def gated_destroyer(ctx: PooledSandboxDestroyContext) -> None:
+        with lock:
+            entered.append(ctx.sandbox_id)
+        gate.wait(timeout=5.0)
+        if ctx.sandbox_id.endswith("-fail"):
+            raise RuntimeError(f"post-close sync failure:{ctx.sandbox_id}")
+        with lock:
+            completed.append(ctx.sandbox_id)
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="opensandbox._pool_destroyer"):
+            store = InMemoryPoolStateStore()
+            pool = SandboxPoolSync(
+                pool_name="post-close-sync",
+                owner_id="owner-post-close-sync",
+                max_idle=0,
+                state_store=store,
+                connection_config=ConnectionConfigSync(),
+                creation_spec=PoolCreationSpec(image="ubuntu:22.04"),
+                sandbox_manager_factory=lambda _cfg: _FakeSyncManager(events=[]),  # type: ignore[arg-type,return-value]
+                sandbox_destroyer=gated_destroyer,
+            )
+            pool_ref = weakref.ref(pool)
+            pool.start()
+            _seed_sync(store, "post-close-sync", 600, "sync-ok", "sync-fail")
+            assert pool.release_all_idle() == 2
+            _wait_until(lambda: {"sync-ok", "sync-fail"}.issubset(entered))
+
+            pool.shutdown(graceful=False)
+            del pool
+            gc.collect()
+            assert pool_ref() is None
+
+            gate.set()
+            _wait_until(
+                lambda: "sync-ok" in completed
+                and any(
+                    "Pooled sandbox destroyer failed" in rec.message
+                    and "sync-fail" in rec.message
+                    for rec in caplog.records
+                )
+            )
+    finally:
+        gate.set()
 
 
 @pytest.mark.asyncio

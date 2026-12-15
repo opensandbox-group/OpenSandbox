@@ -39,6 +39,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Module-level strong references for in-flight detached async destroyer tasks so
+# short-lived pool/manager instances (or a pool GC'd right after shutdown) cannot
+# orphan pending callbacks before they finish or log failures.
+_INFLIGHT_ASYNC_DESTROYER_TASKS: set[asyncio.Task[None]] = set()
+
 
 def classify_kill_error(error: BaseException | None) -> PooledSandboxKillOutcome:
     """Classify a remote kill result into its OSEP-0005 kill outcome."""
@@ -115,7 +120,6 @@ def dispatch_async_sandbox_destroyer(
     reason: PooledSandboxDestroyReason,
     kill_outcome: PooledSandboxKillOutcome,
     sandbox: Sandbox | None = None,
-    tasks: set[asyncio.Task[None]] | None = None,
 ) -> None:
     """Invoke an async ``sandbox_destroyer`` detached without blocking the caller."""
     if destroyer is None:
@@ -178,6 +182,5 @@ def dispatch_async_sandbox_destroyer(
         )
         return
 
-    if tasks is not None:
-        tasks.add(task)
-        task.add_done_callback(tasks.discard)
+    _INFLIGHT_ASYNC_DESTROYER_TASKS.add(task)
+    task.add_done_callback(_INFLIGHT_ASYNC_DESTROYER_TASKS.discard)

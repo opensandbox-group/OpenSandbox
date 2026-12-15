@@ -178,9 +178,6 @@ class SandboxPoolAsync:
         self._pool_transport_owner: ConnectionConfig | None = None
         self._warmup_tasks: set[asyncio.Task[None]] = set()
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
-        # Detached destroyer tasks are retained only to prevent premature GC;
-        # shutdown intentionally does not await them.
-        self._destroyer_tasks: set[asyncio.Task[None]] = set()
         self._run_generation = 0
         self._leader_epoch = 0
         self._primary_owned = False
@@ -969,7 +966,6 @@ class SandboxPoolAsync:
             reason=reason,
             kill_outcome=kill_outcome,
             sandbox=sandbox,
-            tasks=self._destroyer_tasks,
         )
 
     async def _dispose_local_sandbox(
