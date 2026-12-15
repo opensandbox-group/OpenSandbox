@@ -3456,6 +3456,25 @@ class TestRenewExpiration:
         k8s_service.workload_provider.update_expiration.assert_not_called()
 
 
+    def test_renew_returns_409_when_sandbox_is_being_deleted(self, k8s_service):
+        # GET reports Stopping; extending the expiry of an object on its way out
+        # would tell the caller the sandbox lives on.
+        k8s_service.workload_provider.get_workload.return_value = {
+            "metadata": {"name": "sbx", "deletionTimestamp": "2026-12-10T10:33:47Z"},
+            "spec": {"expireTime": "2026-12-10T11:00:00Z"},
+        }
+        from opensandbox_server.api.schema import RenewSandboxExpirationRequest
+        request = RenewSandboxExpirationRequest(
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1)
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            k8s_service.renew_expiration("sbx", request)
+
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_STATE
+        k8s_service.workload_provider.update_expiration.assert_not_called()
+
 class TestSignedEndpoint:
 
     BASE64_SECRET = "bXktdGVzdC1zZWNyZXQ="  # "my-test-secret"
