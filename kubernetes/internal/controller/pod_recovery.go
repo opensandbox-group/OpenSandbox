@@ -331,7 +331,15 @@ func (r *BatchSandboxReconciler) recoverStuckPods(ctx context.Context, batchSbx 
 		}
 		// Skip graceful termination: on a broken node the kubelet may never
 		// confirm the delete, blocking the same-name recreation.
-		if err := r.Delete(ctx, pod, client.GracePeriodSeconds(0)); err != nil && !errors.IsNotFound(err) {
+		// The cached Pod may have recovered or been replaced under the same name.
+		if err := r.Delete(ctx, pod, client.GracePeriodSeconds(0),
+			client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion}); err != nil {
+			// A terminal Pod may never emit another event. Revisit the cache
+			// without charging the replacement budget for a failed delete.
+			durationStore.Push(key, defaultRetryTime)
+			if errors.IsConflict(err) || errors.IsNotFound(err) {
+				continue
+			}
 			log.Error(err, "Failed to delete stuck pod", "pod", pod.Name, "reason", failure.Reason)
 			r.Recorder.Eventf(batchSbx, corev1.EventTypeWarning, eventReasonFailedDelete,
 				"Failed to delete stuck pod %s: %v", pod.Name, err)
