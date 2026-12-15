@@ -154,6 +154,14 @@ func (c *CodeInterpretingController) RunCode() {
 			)
 			return
 		}
+		if errors.Is(err, runtime.ErrUnsupportedLanguage) && !c.streamStarted() {
+			c.RespondError(
+				http.StatusBadRequest,
+				model.ErrorCodeInvalidRequest,
+				fmt.Sprintf("error running codes %v", err),
+			)
+			return
+		}
 		c.respondRunError(runCodeRequest.Hooks, tracker.done, fmt.Sprintf("error running codes %v", err))
 		return
 	}
