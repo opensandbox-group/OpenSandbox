@@ -25,3 +25,15 @@ type CommandStatusResponse struct {
 	StartedAt  time.Time  `json:"started_at,omitempty"`
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
 }
+
+// ListCommandsResponse is one page of running commands.
+type ListCommandsResponse struct {
+	Commands   []CommandStatusResponse `json:"commands"`
+	Pagination CommandListPagination   `json:"pagination"`
+}
+
+// CommandListPagination describes the returned page of commands.
+type CommandListPagination struct {
+	Limit      int    `json:"limit"`
+	NextCursor string `json:"next_cursor,omitempty"`
+}

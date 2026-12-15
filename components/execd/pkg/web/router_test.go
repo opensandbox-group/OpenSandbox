@@ -444,3 +444,16 @@ func mustHash(t *testing.T, raw string) [32]byte {
 	require.NoError(t, err)
 	return digest
 }
+
+func TestListCommandsRouteRequiresTokenAndReturnsPage(t *testing.T) {
+	withTestBinding(t, nil)
+	withRuntimeInit(t, false)
+	controller.InitCodeRunner()
+	r := NewRouter("list-token")
+
+	require.Equal(t, http.StatusUnauthorized, doRequest(t, r, http.MethodGet, "/command", "").Code)
+
+	w := doRequest(t, r, http.MethodGet, "/command", "list-token")
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+	require.JSONEq(t, `{"commands":[],"pagination":{"limit":50}}`, w.Body.String())
+}

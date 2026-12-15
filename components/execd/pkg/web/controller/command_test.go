@@ -21,6 +21,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alibaba/opensandbox/execd/pkg/runtime"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
@@ -174,6 +175,107 @@ func TestSanitizeRequestID(t *testing.T) {
 			if got := sanitizeRequestID(tc.rid); got != tc.want {
 				t.Fatalf("sanitizeRequestID(%q) = %q, want %q", tc.rid, got, tc.want)
 			}
+		})
+	}
+}
+
+type listCommandsRunner struct {
+	codeExecutionRunner
+	after    *runtime.CommandListPosition
+	limit    int
+	commands []runtime.CommandStatus
+	hasMore  bool
+}
+
+func (r *listCommandsRunner) ListRunningCommands(after *runtime.CommandListPosition, limit int) ([]runtime.CommandStatus, bool) {
+	r.after = after
+	r.limit = limit
+	return r.commands, r.hasMore
+}
+
+func useListCommandsRunner(t *testing.T, runner *listCommandsRunner) {
+	t.Helper()
+	previous := codeRunner
+	codeRunner = runner
+	t.Cleanup(func() { codeRunner = previous })
+}
+
+func TestListCommands_DefaultPageAndCursorRoundTrip(t *testing.T) {
+	startedAt := time.Date(2026, 1, 2, 3, 4, 5, 6, time.UTC)
+	runner := &listCommandsRunner{
+		commands: []runtime.CommandStatus{
+			{Session: "cmd-2", Running: true, StartedAt: startedAt.Add(time.Second), Content: "secret"},
+			{Session: "cmd-1", Running: true, StartedAt: startedAt},
+		},
+		hasMore: true,
+	}
+	useListCommandsRunner(t, runner)
+
+	ctrl, w := setupCommandController(http.MethodGet, "/command")
+	ctrl.ListCommands()
+
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Nil(t, runner.after)
+	require.Equal(t, 50, runner.limit)
+	require.NotContains(t, w.Body.String(), "secret", "list must not expose command content")
+
+	var resp model.ListCommandsResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Len(t, resp.Commands, 2)
+	require.Equal(t, "cmd-2", resp.Commands[0].ID)
+	require.True(t, resp.Commands[0].Running)
+	require.Equal(t, 50, resp.Pagination.Limit)
+	require.NotEmpty(t, resp.Pagination.NextCursor)
+
+	runner.hasMore = false
+	ctrl, w = setupCommandController(http.MethodGet, "/command?limit=2&cursor="+resp.Pagination.NextCursor)
+	ctrl.ListCommands()
+
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, 2, runner.limit)
+	require.NotNil(t, runner.after)
+	require.Equal(t, "cmd-1", runner.after.ID)
+	require.Equal(t, startedAt.UnixNano(), runner.after.StartedAt.UnixNano())
+
+	resp = model.ListCommandsResponse{}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Empty(t, resp.Pagination.NextCursor)
+}
+
+func TestListCommands_EmptyListIsArray(t *testing.T) {
+	useListCommandsRunner(t, &listCommandsRunner{})
+
+	ctrl, w := setupCommandController(http.MethodGet, "/command")
+	ctrl.ListCommands()
+
+	require.Equal(t, http.StatusOK, w.Code)
+	require.JSONEq(t, `{"commands":[],"pagination":{"limit":50}}`, w.Body.String())
+}
+
+func TestListCommands_RejectsInvalidQuery(t *testing.T) {
+	cases := map[string]string{
+		"limit=0":           "limit must be an integer between 1 and 100",
+		"limit=101":         "limit must be an integer between 1 and 100",
+		"limit=abc":         "limit must be an integer between 1 and 100",
+		"cursor=%21%21":     "invalid cursor",
+		"cursor=bm9jb2xvbg": "invalid cursor", // "nocolon"
+		"cursor=eDpjbWQ":    "invalid cursor", // "x:cmd"
+		"cursor=LTE6enp6":   "invalid cursor", // "-1:zzz"
+	}
+	for query, message := range cases {
+		t.Run(query, func(t *testing.T) {
+			runner := &listCommandsRunner{}
+			useListCommandsRunner(t, runner)
+
+			ctrl, w := setupCommandController(http.MethodGet, "/command?"+query)
+			ctrl.ListCommands()
+
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			var resp model.ErrorResponse
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+			require.Equal(t, message, resp.Message)
+			require.Zero(t, runner.limit, "runner must not be called for invalid input")
 		})
 	}
 }

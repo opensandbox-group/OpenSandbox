@@ -413,6 +413,58 @@ paths:
           $ref: "#/components/responses/InternalServerError"
 
   /command:
+    get:
+      summary: List running commands
+      description: |
+        Returns one page of the commands (foreground or background) that are running now,
+        newest first. Use it to find running commands whose IDs a client lost, then inspect
+        them with `GET /command/status/{id}` or stop them with `DELETE /command`.
+        Finished commands are not listed. Each entry has `id`, `running`, and `started_at`;
+        command `content` is left out.
+        The list is local to this execd process and is not a snapshot: commands can start
+        or finish while a client pages through it.
+      operationId: listCommands
+      tags:
+        - Command
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of commands to return
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+          example: 50
+        - name: cursor
+          in: query
+          required: false
+          description: |
+            Opaque `next_cursor` value from the previous page. Omit it to start from the
+            newest running command.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: One page of running commands
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListCommandsResponse"
+              example:
+                commands:
+                  - id: cmd-abc123
+                    running: true
+                    started_at: "2025-12-22T09:08:05Z"
+                pagination:
+                  limit: 50
+                  next_cursor: MTc2NjM5NDQ4NTAwMDAwMDAwMDpjbWQtYWJjMTIz
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
     post:
       summary: Execute shell command or native argv
       description: |
@@ -2726,6 +2778,36 @@ components:
           nullable: true
           description: Finish time in RFC3339 format (null if still running)
           example: "2025-12-22T09:08:09Z"
+
+    ListCommandsResponse:
+      type: object
+      description: One page of running commands
+      required:
+        - commands
+        - pagination
+      properties:
+        commands:
+          type: array
+          description: Running commands, newest first. `content` is not set.
+          items:
+            $ref: "#/components/schemas/CommandStatusResponse"
+        pagination:
+          $ref: "#/components/schemas/CommandListPagination"
+
+    CommandListPagination:
+      type: object
+      description: Paging information for a list of commands
+      required:
+        - limit
+      properties:
+        limit:
+          type: integer
+          description: Page size used for this response
+          example: 50
+        next_cursor:
+          type: string
+          description: Cursor for the next page. Absent when no more running commands follow.
+          example: MTc2NjM5NDQ4NTAwMDAwMDAwMDpjbWQtYWJjMTIz
 
     ServerStreamEvent:
       type: object

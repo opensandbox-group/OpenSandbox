@@ -17,6 +17,7 @@ package runtime
 import (
 	"fmt"
 	"io"
+	"sort"
 	"time"
 )
 
@@ -70,6 +71,55 @@ func (c *Controller) GetCommandStatus(session string) (*CommandStatus, error) {
 		Content:    kernel.content,
 	}
 	return status, nil
+}
+
+// CommandListPosition is a place in the running-command list order.
+type CommandListPosition struct {
+	StartedAt time.Time
+	ID        string
+}
+
+// ListRunningCommands returns up to limit running commands ordered by start
+// time and then ID, newest first. When after is set, only commands that come
+// after that position are returned. hasMore reports whether more running
+// commands follow the returned ones. Command content is left out.
+func (c *Controller) ListRunningCommands(after *CommandListPosition, limit int) (commands []CommandStatus, hasMore bool) {
+	c.mu.RLock()
+	c.commandClientMap.Range(func(key, value any) bool {
+		kernel, ok := value.(*commandKernel)
+		if !ok || !kernel.running {
+			return true
+		}
+		id, _ := key.(string)
+		if after != nil && !listedBefore(after.StartedAt, after.ID, kernel.startedAt, id) {
+			return true
+		}
+		commands = append(commands, CommandStatus{
+			Session:   id,
+			Running:   true,
+			StartedAt: kernel.startedAt,
+		})
+		return true
+	})
+	c.mu.RUnlock()
+
+	sort.Slice(commands, func(i, j int) bool {
+		return listedBefore(commands[i].StartedAt, commands[i].Session, commands[j].StartedAt, commands[j].Session)
+	})
+	if len(commands) > limit {
+		return commands[:limit], true
+	}
+	return commands, false
+}
+
+// listedBefore reports whether command a comes before command b in list
+// order. It compares wall-clock nanoseconds so positions decoded from a
+// cursor, which carry no monotonic reading, order the same way.
+func listedBefore(aStartedAt time.Time, aID string, bStartedAt time.Time, bID string) bool {
+	if a, b := aStartedAt.UnixNano(), bStartedAt.UnixNano(); a != b {
+		return a > b
+	}
+	return aID > bID
 }
 
 // SeekBackgroundCommandOutput returns accumulated stdout/stderr and status for a session.

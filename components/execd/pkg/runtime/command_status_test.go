@@ -263,3 +263,48 @@ func TestSeekBackgroundCommandOutput_WithRunBackgroundCommand(t *testing.T) {
 	require.Empty(t, output2, "expected no new output")
 	require.GreaterOrEqual(t, cursor2, cursor, "cursor should not move backwards")
 }
+
+func TestListRunningCommands_OrdersRunningCommandsAndPages(t *testing.T) {
+	c := NewController("", "")
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	finishedAt := base.Add(time.Minute)
+	exitCode := 0
+	c.storeCommandKernel("old", &commandKernel{running: true, startedAt: base, content: "sleep 1"})
+	c.storeCommandKernel("tie-a", &commandKernel{running: true, startedAt: base.Add(time.Second), content: "sleep 2"})
+	c.storeCommandKernel("tie-b", &commandKernel{running: true, startedAt: base.Add(time.Second), isBackground: true})
+	c.storeCommandKernel("new", &commandKernel{running: true, startedAt: base.Add(2 * time.Second)})
+	c.storeCommandKernel("done", &commandKernel{startedAt: base.Add(3 * time.Second), finishedAt: &finishedAt, exitCode: &exitCode})
+
+	ids := func(commands []CommandStatus) []string {
+		out := make([]string, 0, len(commands))
+		for _, command := range commands {
+			require.True(t, command.Running)
+			require.Empty(t, command.Content, "list must not expose command content")
+			out = append(out, command.Session)
+		}
+		return out
+	}
+
+	all, hasMore := c.ListRunningCommands(nil, 50)
+	require.Equal(t, []string{"new", "tie-b", "tie-a", "old"}, ids(all))
+	require.False(t, hasMore)
+
+	first, hasMore := c.ListRunningCommands(nil, 2)
+	require.Equal(t, []string{"new", "tie-b"}, ids(first))
+	require.True(t, hasMore)
+
+	last := first[len(first)-1]
+	// A position decoded from a cursor has no monotonic clock reading.
+	after := &CommandListPosition{StartedAt: time.Unix(0, last.StartedAt.UnixNano()), ID: last.Session}
+	second, hasMore := c.ListRunningCommands(after, 2)
+	require.Equal(t, []string{"tie-a", "old"}, ids(second))
+	require.False(t, hasMore)
+}
+
+func TestListRunningCommands_Empty(t *testing.T) {
+	c := NewController("", "")
+
+	commands, hasMore := c.ListRunningCommands(nil, 50)
+	require.Empty(t, commands)
+	require.False(t, hasMore)
+}
