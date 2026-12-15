@@ -25,6 +25,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/alibaba/opensandbox/execd/pkg/util/glob"
 	"github.com/alibaba/opensandbox/execd/pkg/vfs"
 )
 
@@ -722,8 +723,8 @@ func (m *MergedView) Chmod(path string, mode os.FileMode) error {
 // Search walks the merged view under root and returns matching file paths.
 // Directories are excluded from results. Whiteout entries are respected.
 func (m *MergedView) Search(root, pattern string) ([]string, error) { //nolint:gocognit
-	if _, err := filepath.Match(pattern, ""); err != nil {
-		return nil, err
+	if !glob.ValidPattern(pattern) {
+		return nil, filepath.ErrBadPattern
 	}
 	rootRel, err := m.safePath(root)
 	if err != nil {
@@ -752,7 +753,7 @@ func (m *MergedView) Search(root, pattern string) ([]string, error) { //nolint:g
 			if d.IsDir() || strings.HasPrefix(d.Name(), ".wh.") || isWhiteoutEntry(d) || isStagingName(d.Name()) {
 				return nil
 			}
-			if matched, _ := filepath.Match(pattern, filepath.Base(rel)); matched {
+			if matched, _ := glob.PathMatch(pattern, filepath.Base(rel)); matched {
 				results = append(results, rel)
 			}
 			return nil
@@ -780,7 +781,7 @@ func (m *MergedView) Search(root, pattern string) ([]string, error) { //nolint:g
 			if isStagingName(d.Name()) {
 				return nil
 			}
-			if matched, _ := filepath.Match(pattern, filepath.Base(rel)); matched {
+			if matched, _ := glob.PathMatch(pattern, filepath.Base(rel)); matched {
 				results = append(results, rel)
 			}
 			return nil
