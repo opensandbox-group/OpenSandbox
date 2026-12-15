@@ -240,7 +240,7 @@ type SoftReclaimMetrics struct {
 type SoftReclaimOps interface {
 	PrepareNode(ctx context.Context) (nodeName string, restore func(context.Context) error, err error)
 	CreateTempPool(ctx context.Context, cfg SoftReclaimPoolConfig) (*SoftReclaimPoolInfo, func(context.Context) error, error)
-	ScrapeFastlet(ctx context.Context, namespace, podName string) (*SoftReclaimMetrics, error)
+	ScrapeFastlet(ctx context.Context, namespace, podName string, includeEffectiveMem bool) (*SoftReclaimMetrics, error)
 }
 
 // BenchHooks carries optional cluster-level hooks injected by the worker/integrator.

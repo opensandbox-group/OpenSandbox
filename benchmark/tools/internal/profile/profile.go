@@ -917,8 +917,8 @@ func (p *BenchmarkProfile) Validate() error {
 		if sr.TargetBudgetMiB < 0 {
 			errs = append(errs, fmt.Errorf("suites.softMemoryReclaim.targetBudgetMiB must be >= 0, got %d", sr.TargetBudgetMiB))
 		}
-		if sr.FleetSize < 0 {
-			errs = append(errs, fmt.Errorf("suites.softMemoryReclaim.fleetSize must be >= 0, got %d", sr.FleetSize))
+		if sr.FleetSize < 0 || (sr.FleetSize > 0 && sr.FleetSize < 4) {
+			errs = append(errs, fmt.Errorf("suites.softMemoryReclaim.fleetSize must be 0 (auto) or >= 4, got %d", sr.FleetSize))
 		}
 		if sr.QuietHoldSeconds < 0 {
 			errs = append(errs, fmt.Errorf("suites.softMemoryReclaim.quietHoldSeconds must be >= 0, got %d", sr.QuietHoldSeconds))

@@ -1228,8 +1228,8 @@ func (c *collectorSoftReclaimOps) CreateTempPool(ctx context.Context, cfg suite.
 	return info, func(cleanCtx context.Context) error { return c.ops.DeleteTempSoftReclaimPool(cleanCtx, h) }, nil
 }
 
-func (c *collectorSoftReclaimOps) ScrapeFastlet(ctx context.Context, namespace, podName string) (*suite.SoftReclaimMetrics, error) {
-	s, err := collector.ScrapeFastletSoftReclaimMetrics(ctx, c.clients, c.scraper, namespace, podName)
+func (c *collectorSoftReclaimOps) ScrapeFastlet(ctx context.Context, namespace, podName string, includeEffectiveMem bool) (*suite.SoftReclaimMetrics, error) {
+	s, err := collector.ScrapeFastletSoftReclaimMetrics(ctx, c.clients, c.scraper, namespace, podName, includeEffectiveMem)
 	if err != nil || s == nil {
 		return nil, err
 	}

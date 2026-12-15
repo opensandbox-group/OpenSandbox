@@ -340,19 +340,21 @@ func (s *SoftMemoryReclaimSuite) runCohort(
 		}
 	}()
 
-	scrape := func(c context.Context) *SoftReclaimMetrics {
+	scrape := func(c context.Context, includeEffectiveMem bool) *SoftReclaimMetrics {
 		sCtx, cancel := context.WithTimeout(c, 5*time.Second)
 		defer cancel()
-		snap, err := hooks.SoftReclaimOps.ScrapeFastlet(sCtx, poolInfo.Namespace, poolInfo.FastletPodName)
+		snap, err := hooks.SoftReclaimOps.ScrapeFastlet(sCtx, poolInfo.Namespace, poolInfo.FastletPodName, includeEffectiveMem)
 		if err != nil {
 			return nil
 		}
 		return snap
 	}
+	scrapeFull := func(c context.Context) *SoftReclaimMetrics { return scrape(c, true) }
+	scrapeProm := func(c context.Context) *SoftReclaimMetrics { return scrape(c, false) }
 
 	var startSnap *SoftReclaimMetrics
 	for dl := time.Now().Add(15 * time.Second); time.Now().Before(dl) && ctx.Err() == nil; {
-		if startSnap = scrape(ctx); startSnap != nil {
+		if startSnap = scrapeFull(ctx); startSnap != nil {
 			break
 		}
 		_ = sleepWithContext(ctx, 500*time.Millisecond)
@@ -378,7 +380,7 @@ func (s *SoftMemoryReclaimSuite) runCohort(
 			case <-samplerCtx.Done():
 				return
 			case <-tk.C:
-				if snap := scrape(samplerCtx); snap != nil {
+				if snap := scrapeFull(samplerCtx); snap != nil {
 					tsMu.Lock()
 					series = append(series, *snap)
 					tsMu.Unlock()
@@ -484,14 +486,14 @@ func (s *SoftMemoryReclaimSuite) runCohort(
 
 	// Quiet hold: zero inbound traffic so L1 reclaimer activates and settles, and baseline crosses HighSamples.
 	_ = sleepWithContext(ctx, time.Duration(quietHoldS)*time.Second)
-	postSettle := scrape(ctx)
+	postSettle := scrapeFull(ctx)
 	// When reclaim has lowered effective memory below the 80% low watermark (or is still settling),
 	// allow up to 20s for resourceadmission's 5x2s recovery hysteresis + one FastPath heartbeat
 	// to transition from BLOCKED back to OPEN before probing Phase 2 admission.
 	if enableReclaim && postSettle != nil && postSettle.AdmissionBlocked {
 		for dl := time.Now().Add(20 * time.Second); time.Now().Before(dl) && ctx.Err() == nil; {
 			_ = sleepWithContext(ctx, 2*time.Second)
-			if snap := scrape(ctx); snap != nil {
+			if snap := scrapeFull(ctx); snap != nil {
 				postSettle = snap
 				if !snap.AdmissionBlocked {
 					_ = sleepWithContext(ctx, 2*time.Second)
@@ -534,6 +536,13 @@ func (s *SoftMemoryReclaimSuite) runCohort(
 		if pErr != nil {
 			if cr != nil && cr.Is429 {
 				res.Admission429++
+			} else {
+				sbID, ackMs, ackState := "", 0.0, ""
+				if cr != nil {
+					sbID, ackMs, ackState = cr.SandboxID, cr.APIAckMs, cr.AckState
+				}
+				rec.recordOp(newOperationSample("soft_reclaim_admission_"+mode, sbID, ackMs, ackState, pErr))
+				res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("admission probe %d failed (non-429): %v", i+1, pErr))
 			}
 			continue
 		}
@@ -568,7 +577,7 @@ func (s *SoftMemoryReclaimSuite) runCohort(
 		createdIDs = keptIDs
 		createdMu.Unlock()
 		for dl := time.Now().Add(25 * time.Second); time.Now().Before(dl) && ctx.Err() == nil; {
-			if snap := scrape(ctx); snap != nil && !snap.AdmissionBlocked && (snap.AggregateLimitMiB <= 0 || snap.AggregateMemoryMiB/snap.AggregateLimitMiB < 0.80) {
+			if snap := scrapeFull(ctx); snap != nil && !snap.AdmissionBlocked && (snap.AggregateLimitMiB <= 0 || snap.AggregateMemoryMiB/snap.AggregateLimitMiB < 0.80) {
 				_ = sleepWithContext(ctx, 2*time.Second)
 				break
 			}
@@ -583,7 +592,7 @@ func (s *SoftMemoryReclaimSuite) runCohort(
 		pauseIdx, snapIdx := 0, min(1, len(preparedFleet)-1)
 		lifecycleCount = min(2, len(preparedFleet))
 		if enableReclaim {
-			if preLC := scrape(ctx); preLC != nil && preLC.BalloonInflatedMiB == 0 {
+			if preLC := scrapeProm(ctx); preLC != nil && preLC.BalloonInflatedMiB == 0 {
 				res.Warnings = append(res.Warnings, "balloon_inflated_mib was 0 before Phase 3 lifecycle checks")
 			}
 		}
@@ -606,12 +615,12 @@ func (s *SoftMemoryReclaimSuite) runCohort(
 		}
 		var preWake *SoftReclaimMetrics
 		if res.DeflateConvergenceMs == nil {
-			preWake = scrape(ctx)
+			preWake = scrapeProm(ctx)
 		}
 		tWake := time.Now()
 		var waitDeflate func() (float64, bool)
 		if res.DeflateConvergenceMs == nil && preWake != nil && preWake.BalloonInflatedMiB > 0 {
-			waitDeflate = startDeflatePoller(ctx, tWake, preWake.BalloonInflatedMiB, scrape)
+			waitDeflate = startDeflatePoller(ctx, tWake, preWake.BalloonInflatedMiB, scrapeProm)
 		}
 
 		if sb.execd.Ping(ctx) == nil {
@@ -662,7 +671,7 @@ func (s *SoftMemoryReclaimSuite) runCohort(
 		cancel()
 	}
 
-	endSnap := scrape(ctx)
+	endSnap := scrapeProm(ctx)
 	stopSampler()
 	samplerWG.Wait()
 	tsMu.Lock()

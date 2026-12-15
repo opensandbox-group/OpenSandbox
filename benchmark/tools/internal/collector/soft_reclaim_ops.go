@@ -115,6 +115,11 @@ func (c *ClusterOps) PrepareSoftReclaimNode(ctx context.Context) (string, func(c
 
 	isoState, isoErr := c.IsolateFastletNode(ctx, targetNode)
 	if isoErr != nil {
+		if isoState != nil && isoState.TaintAdded {
+			rCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			_ = c.RestoreFastletNode(rCtx, targetNode)
+			cancel()
+		}
 		return "", nil, fmt.Errorf("isolate target node %q for soft-memory-reclaim: %w", targetNode, isoErr)
 	}
 	isolated := isoState != nil && (isoState.TaintAdded || len(isoState.DeletedPods) > 0)
@@ -159,14 +164,14 @@ func (c *ClusterOps) CreateTempSoftReclaimPool(ctx context.Context, spec SoftRec
 		return nil, fmt.Errorf("CreateTempSoftReclaimPool requires TargetNode (call PrepareSoftReclaimNode first)")
 	}
 
-	cpuStr, sandboxMemMiB, cpuOvercommit, maxSlots, budgetMiB := resolveTempPoolResources(basePool, spec)
+	cpuStr, sandboxMemMiB, cpuOvercommit, overcommitMem, maxSlots, budgetMiB := resolveTempPoolResources(basePool, spec)
 	tag := "reclaim"
 	if spec.Mode == "baseline" {
 		tag = "base"
 	}
 	tempName := fmt.Sprintf("bench-l1-%s-%x", tag, time.Now().UTC().UnixNano()&0xfffff)
 
-	tempPool, effectiveImage := buildSoftReclaimPoolObject(basePool, tempName, ns, targetNode, spec, cpuStr, sandboxMemMiB, cpuOvercommit, maxSlots)
+	tempPool, effectiveImage := buildSoftReclaimPoolObject(basePool, tempName, ns, targetNode, spec, cpuStr, sandboxMemMiB, cpuOvercommit, overcommitMem, maxSlots)
 	handle := &SoftReclaimPoolHandle{
 		PoolName: tempName, Namespace: ns, NodeName: targetNode, FastletImage: effectiveImage,
 		GVR: gvr, BudgetMiB: budgetMiB, SandboxMemoryMiB: sandboxMemMiB, MaxSlots: maxSlots,
@@ -308,9 +313,10 @@ func ScrapeFastletPromSnapshot(ctx context.Context, clients *Clients, scraper *P
 	return scraper.ScrapeTargets(ctx, []ScrapeTarget{tgt}), nil
 }
 
-// ScrapeFastletSoftReclaimMetrics scrapes one Fastlet Pod's /metrics endpoint and effective
-// runtime-cgroup memory (matching Fastlet's withoutReclaimableFileCache basis) for L1 telemetry.
-func ScrapeFastletSoftReclaimMetrics(ctx context.Context, clients *Clients, scraper *PrometheusScraper, namespace, podName string) (*SoftReclaimMetrics, error) {
+// ScrapeFastletSoftReclaimMetrics scrapes one Fastlet Pod's /metrics endpoint and, when
+// includeEffectiveMem is true, reads effective runtime-cgroup memory (matching Fastlet's
+// withoutReclaimableFileCache basis) if the Prometheus gauge is not yet exported.
+func ScrapeFastletSoftReclaimMetrics(ctx context.Context, clients *Clients, scraper *PrometheusScraper, namespace, podName string, includeEffectiveMem bool) (*SoftReclaimMetrics, error) {
 	tgt, pod, err := resolveFastletTarget(ctx, clients, namespace, podName)
 	if err != nil {
 		return nil, err
@@ -326,7 +332,7 @@ func ScrapeFastletSoftReclaimMetrics(ctx context.Context, clients *Clients, scra
 	if len(ms.Samples["fast_sandbox_runtime_cgroup_effective_memory_bytes"]) > 0 {
 		aggMemBytes = ms.Sum("fast_sandbox_runtime_cgroup_effective_memory_bytes", agg)
 		effectiveMem = true
-	} else if clients != nil && clients.Execer != nil && pod != nil {
+	} else if includeEffectiveMem && clients != nil && clients.Execer != nil && pod != nil {
 		if effBytes, ok := readFastletEffectiveMemoryBytes(ctx, clients, pod); ok {
 			aggMemBytes = float64(effBytes)
 			effectiveMem = true
@@ -437,7 +443,7 @@ func selectBestFastletNode(ctx context.Context, clients *Clients, candidates []s
 	return bestNode
 }
 
-func resolveTempPoolResources(primary *unstructured.Unstructured, spec SoftReclaimPoolSpec) (cpuStr string, memMiB int, cpuOvercommit string, maxSlots, budgetMiB int) {
+func resolveTempPoolResources(primary *unstructured.Unstructured, spec SoftReclaimPoolSpec) (cpuStr string, memMiB int, cpuOvercommit string, overcommitMem float64, maxSlots, budgetMiB int) {
 	cpuStr = strconv.Itoa(max(1, spec.TemplateVCPUs))
 	if existing, found, _ := unstructured.NestedString(primary.Object, "spec", "sandboxResources", "cpu"); found && strings.TrimSpace(existing) != "" {
 		cpuStr = strings.TrimSpace(existing)
@@ -452,7 +458,7 @@ func resolveTempPoolResources(primary *unstructured.Unstructured, spec SoftRecla
 	if existing, found, _ := unstructured.NestedString(primary.Object, "spec", "sandboxResources", "overcommitRatio", "cpu"); found && strings.TrimSpace(existing) != "" {
 		cpuOvercommit = strings.TrimSpace(existing)
 	}
-	overcommitMem := spec.OvercommitMemoryRatio
+	overcommitMem = spec.OvercommitMemoryRatio
 	if overcommitMem <= 0 {
 		overcommitMem = 4.0
 	}
@@ -462,10 +468,10 @@ func resolveTempPoolResources(primary *unstructured.Unstructured, spec SoftRecla
 		targetBudget = 12288
 	}
 	maxSlots = max(max(6, spec.MinSlots), int(math.Ceil(float64(targetBudget)/float64(reqMiB))))
-	return cpuStr, memMiB, cpuOvercommit, maxSlots, maxSlots * reqMiB
+	return cpuStr, memMiB, cpuOvercommit, overcommitMem, maxSlots, maxSlots * reqMiB
 }
 
-func buildSoftReclaimPoolObject(primary *unstructured.Unstructured, name, ns, targetNode string, spec SoftReclaimPoolSpec, cpuStr string, sandboxMemMiB int, cpuOvercommit string, maxSlots int) (*unstructured.Unstructured, string) {
+func buildSoftReclaimPoolObject(primary *unstructured.Unstructured, name, ns, targetNode string, spec SoftReclaimPoolSpec, cpuStr string, sandboxMemMiB int, cpuOvercommit string, overcommitMem float64, maxSlots int) (*unstructured.Unstructured, string) {
 	obj := buildColocationPoolObject(primary, name, ns, targetNode)
 	obj.SetLabels(map[string]string{softReclaimTempLabelKey: "true"})
 
@@ -486,7 +492,7 @@ func buildSoftReclaimPoolObject(primary *unstructured.Unstructured, name, ns, ta
 	specMap["sandboxResources"] = map[string]any{
 		"mode": "ResourceAware", "cpu": cpuStr,
 		"memory": fmt.Sprintf("%dMi", sandboxMemMiB), "pids": pids,
-		"overcommitRatio": map[string]any{"cpu": cpuOvercommit, "memory": strconv.FormatFloat(spec.OvercommitMemoryRatio, 'f', -1, 64)},
+		"overcommitRatio": map[string]any{"cpu": cpuOvercommit, "memory": strconv.FormatFloat(overcommitMem, 'f', -1, 64)},
 	}
 	effectiveImage := ""
 	if containers, found, _ := unstructured.NestedSlice(specMap, "fastletTemplate", "spec", "containers"); found && len(containers) > 0 {
