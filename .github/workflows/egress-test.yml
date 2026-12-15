@@ -160,6 +160,16 @@ jobs:
           python components/egress/scripts/test_quarantine_image.py \
             --image opensandbox-egress:quarantine-ci --artifacts /tmp/quarantine-image-evidence
 
+      - name: Verify the Fast Sandbox HTTP origin caller in the egress image
+        working-directory: components/egress
+        run: |
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/http-origin.test" .
+          docker run --rm --network none \
+            -v "$RUNNER_TEMP/http-origin.test:/http-origin.test:ro" \
+            -e OPENSANDBOX_TEST_HTTP_ORIGIN_IMAGE=1 \
+            --entrypoint /http-origin.test opensandbox-egress:quarantine-ci \
+            -test.run '^TestFastSandboxHTTPOriginMitmdumpPeer$' -test.v -test.timeout=60s
+
       - name: Run production CA trust recovery regressions
         working-directory: components/egress
         run: |

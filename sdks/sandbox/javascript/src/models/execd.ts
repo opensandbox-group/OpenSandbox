@@ -122,6 +122,12 @@ export interface SandboxMetrics {
   workloadCpuNrThrottled?: number;
   /** Workload throttled time in microseconds since the allocation baseline. */
   workloadCpuThrottledUsec?: number;
+  /** Sandbox CPU some pressure avg10 percentage. */
+  cpuSomePressureAvg10?: number;
+  /** Sandbox memory full pressure avg10 percentage. */
+  memFullPressureAvg10?: number;
+  /** Sandbox I/O full pressure avg10 percentage. */
+  ioFullPressureAvg10?: number;
   memoryTotalMiB: number;
   memoryUsedMiB: number;
   timestamp: number;

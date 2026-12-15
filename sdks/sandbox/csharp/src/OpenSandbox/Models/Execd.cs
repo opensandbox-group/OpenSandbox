@@ -351,6 +351,27 @@ public class Metrics
     public long? WorkloadCpuThrottledUsec { get; set; }
 
     /// <summary>
+    /// Gets or sets the sandbox CPU some pressure avg10 percentage, if available.
+    /// </summary>
+    [JsonPropertyName("cpu_some_pressure_avg10")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? CpuSomePressureAvg10 { get; set; }
+
+    /// <summary>
+    /// Gets or sets the sandbox memory full pressure avg10 percentage, if available.
+    /// </summary>
+    [JsonPropertyName("mem_full_pressure_avg10")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MemFullPressureAvg10 { get; set; }
+
+    /// <summary>
+    /// Gets or sets the sandbox I/O full pressure avg10 percentage, if available.
+    /// </summary>
+    [JsonPropertyName("io_full_pressure_avg10")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? IoFullPressureAvg10 { get; set; }
+
+    /// <summary>
     /// Gets or sets the total memory in MiB.
     /// </summary>
     [JsonPropertyName("mem_total_mib")]
@@ -403,6 +424,21 @@ public class SandboxMetrics
     /// Gets or sets the workload throttled time in microseconds since the allocation baseline, if available.
     /// </summary>
     public long? WorkloadCpuThrottledUsec { get; set; }
+
+    /// <summary>
+    /// Gets or sets the sandbox CPU some pressure avg10 percentage, if available.
+    /// </summary>
+    public double? CpuSomePressureAvg10 { get; set; }
+
+    /// <summary>
+    /// Gets or sets the sandbox memory full pressure avg10 percentage, if available.
+    /// </summary>
+    public double? MemFullPressureAvg10 { get; set; }
+
+    /// <summary>
+    /// Gets or sets the sandbox I/O full pressure avg10 percentage, if available.
+    /// </summary>
+    public double? IoFullPressureAvg10 { get; set; }
 
     /// <summary>
     /// Gets or sets the total memory in MiB.

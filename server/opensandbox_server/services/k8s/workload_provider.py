@@ -187,7 +187,7 @@ class WorkloadProvider(ABC):
 
     def validate_create_request(
         self, request: CreateSandboxRequest, namespace: str
-    ) -> None:
+    ) -> dict[str, Any] | None:
         """Validate provider-specific create constraints before cluster side effects.
 
         Providers that support ``extensions.poolRef`` should override this
@@ -206,6 +206,7 @@ class WorkloadProvider(ABC):
                     ),
                 },
             )
+        return None
 
     def get_allocation(self, workload: Any) -> Optional[AllocationSummary]:
         """Return confirmed pool allocation metadata for ``workload``, if any."""
