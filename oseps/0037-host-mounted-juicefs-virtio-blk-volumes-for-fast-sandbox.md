@@ -29,7 +29,7 @@ status: draft
   - [1. Pluggable shared-filesystem volumeStore contract and default JuiceFS profile](#1-pluggable-shared-filesystem-volumestore-contract-and-default-juicefs-profile)
   - [2. Public API mapping on Volume.pvc (OpenAPI and opensandbox-server)](#2-public-api-mapping-on-volumepvc-openapi-and-opensandbox-server)
   - [3. Pool capability discovery via PoolCRReader](#3-pool-capability-discovery-via-poolcrreader)
-  - [4. FastPath, Sandbox CRD, and Fastlet volume lifecycle](#4-fastpath-sandbox-crd-and-fastlet-volume-lifecycle)
+  - [4. FastPath, Sandbox CRD, and Fastlet VolumeDriver abstraction](#4-fastpath-sandbox-crd-and-fastlet-volumedriver-abstraction)
   - [5. Control-plane RWO/ROX admission, data-plane lock seatbelt, and first-class Volume evolution](#5-control-plane-rworox-admission-data-plane-lock-seatbelt-and-first-class-volume-evolution)
   - [6. Guest-side volume mounting via fsb-guest-control vsock and early cold-boot barrier](#6-guest-side-volume-mounting-via-fsb-guest-control-vsock-and-early-cold-boot-barrier)
   - [7. Pause/Resume, snapshots, and janitor recovery](#7-pauseresume-snapshots-and-janitor-recovery)
@@ -312,7 +312,7 @@ sequenceDiagram
 | Node admission & seeds | `firecracker-agent` (`fast-sandbox`) | Runs pluggable `CheckVolumeStoreMount` (`st_dev != parent.st_dev`, driver-specific coherence audit for `auto \| juicefs \| nfs4 \| cephfs \| posix`, `.seeds/` init, `copy_file_range` / `SEEK_DATA` capability probe) and manages `fast-sandbox.io/volume-store-ready=true` |
 | Public API & pool check | `opensandbox-server` (`schema.py`, `cr_reader.py`, `create_mapping.py`, `constants.py`, `config.py`) | Accepts `Volume.pvc` (`RWO`/`ROX`, `storageClass` = `"fsb-blk"` / `"fsb-blk-sync"`) on `fsb` Firecracker pools advertising `volumes_enabled`, adds `VOLUME::IN_USE` & `VOLUME::CAPACITY_MISMATCH`, derives initial `UUIDv5` `defaultFsUuid`, sets `entrypointPolicy="restart"` when `runtime-init` accompanies Golden mounts, and emits `FastPath` `volumes[]` |
 | Control-plane claim admission | `FastPath` + `Orchestrator` (`fast-sandbox`) | Maintains `VolumeClaimTracker` hydrated from non-terminal `Sandbox` CRs' `spec.volumes` to enforce backend-independent `RWO`/`ROX` admission (`409 VOLUME::IN_USE`) across `Running` and `Paused` sandboxes and release claims immediately on `DeleteSandbox` |
-| Block image & VMM lifecycle | `Fastlet` + `VMMEngine` + `NodeJanitor` (`fast-sandbox`) | Enforces data-plane file-lock seatbelt + `leases/` + `volumeEpoch` (rejecting `ROX` while `needsRecovery == true`, re-adopting locks on `Fastlet` restart, sweeping orphans/auto-delete claims via `NodeJanitor`), clones `.seeds/` (`copy_file_range`/`FICLONE` with `SEEK_DATA` fallback), reads authoritative `meta.json.fsUuid`, pre-binds into `jailRoot/volumes/`, runs `PUT /drives` + `vsock` mount/quiesce, and runs boundary `fdatasync` + `FADV_DONTNEED` |
+| Pluggable `VolumeDriver` & VMM lifecycle | `Fastlet` (`internal/volume/{contract,factory,drivers}`) + `directvm` + `VMMEngine` + `NodeJanitor` | Assembles backend-specific `VolumeDriver` + independent `ProbeFunc` + LIFO `Close` (mirroring `FSEP-0006` `runtime/factory`), isolating backend-customized provisioning, locking, flush/cache eviction, and attachment (`file-bind` vs `block-device`, `IOEngine`) behind `PreparedVolume`; `juicefs` ships as the default driver alongside `nfs4` and `posix`/`cephfs` |
 | Guest filesystem mount & quiesce | `fsb-guest-control` + `sandbox-init` (`fast-sandbox`) | Receives `mount_volumes` and `quiesce_volumes` (`freeze`/`thaw`/`unmount`) over private `virtio-vsock:1234` (host `CID == 2`, dynamic `ServeOne` deadline), rescans PCI, matches `/dev/vd[b-z]` raw `ext4` superblock `fsUuid`, runs in-guest `e2fsck -fp` on RW `needsRecovery`, mounts/freezes/flushes `/.fast/volumes/<fsUuid>`, and attaches `subPath` -> `mountPath` via `os.OpenRoot` + `open_tree`/`mount_setattr` (`components/execd` untouched) |
 
 ### Phase 0 bare-metal KVM benchmark evidence
@@ -451,7 +451,7 @@ class PoolSnapshot:
 - **Golden Template workload `cwd` ordering with [OSEP-0035](0035-near-end-runtime-init-for-fast-sandbox.md) `runtime-init`**: In `fast-sandbox` (`cmd/sandboxtemplate-builder/inject.go`), `sandbox-init` keeps `execd`'s own process `cwd` at `/` (which is forbidden as a `mountPath`) while scoping `cd '<workingDir>'` strictly to the user `ENTRYPOINT`. When `runtime-init` is declared on the pool and `request.volumes` is non-empty on a Golden Template create, `create_mapping.py` sets `entrypointPolicy: "restart"` in the `runtime-init` payload (no-op when the template already defers launch via `EXECD_RUNTIME_INIT=1`), guaranteeing the user `ENTRYPOINT` executes `cd '<workingDir>'` *after* `VMMEngine.Restore` completes `mount_volumes`. On pools without `runtime-init` (such as `execd`-less templates), `fsb-guest-control` verifies before Tier-2 mounting that no pre-booted guest process already holds `cwd` or open file descriptors at or beneath `target.MountPath` (failing closed rather than letting a running process keep writing to a covered rootfs dentry).
 - Source compatibility: `Volume.pvc` is accepted on **Golden Template creates** (templates built with PCI enabled and `mount_volumes`-capable `fsb-guest-control` on Firecracker `v1.17.0+`; legacy MMIO templates are rejected with `400`) and **`RootfsOnly` snapshot restores**, and rejected on **`Full` snapshot restores** (`400 FSB::API_NOT_SUPPORTED`) in Phase 1.
 
-### 4. FastPath, Sandbox CRD, and Fastlet volume lifecycle
+### 4. FastPath, Sandbox CRD, and Fastlet VolumeDriver abstraction
 
 #### Additive `FastPath` v2 and `Sandbox` CRD schema (`fast-sandbox`)
 
@@ -477,7 +477,79 @@ message SandboxVolume {
 }
 ```
 
-#### Host directory layout under `<volumeMountPath>`
+#### `Fastlet` `VolumeDriver` contract and factory assembly (modeled on `FSEP-0006` `runtime/factory`)
+
+Inside `Fastlet`, storage backend differences — mount validation, seed cloning, data-plane lock primitives, host page-cache eviction, Firecracker `io_engine` tuning, and even regular-file vs raw-block-device attachment — are encapsulated behind a first-class **`VolumeDriver`** subsystem (`internal/volume/{catalog,contract,factory,fsimage,drivers}`) modeled directly on `fast-sandbox`'s `SandboxRuntime` and `internal/runtime/factory` architecture:
+
+```go
+package contract
+
+type DriverKind string // "auto" | "juicefs" | "nfs4" | "cephfs" | "posix" (extensible to "rbd", "ublk", ...)
+
+type AttachmentKind string
+
+const (
+	// AttachmentFileBind bind-mounts a regular block-image file into jailRoot/volumes/vol-<i>.img.
+	AttachmentFileBind AttachmentKind = "file-bind"
+	// AttachmentBlockDevice binds/exposes a host block device node (e.g. /dev/rbdN, /dev/ublkbN) into the jail.
+	AttachmentBlockDevice AttachmentKind = "block-device"
+)
+
+type PreparedVolume struct {
+	ClaimName     string
+	HostSource    string         // host file path (e.g. .../disk.ext4) or block device path (e.g. /dev/rbd0)
+	Kind          AttachmentKind // drives jail preparation without leaking storage internals into VMMEngine
+	FSUUID        string         // authoritative ext4 superblock UUID matched by fsb-guest-control
+	ReadOnly      bool           // drive-level ROX vs RWO
+	IOEngine      string         // backend-tuned Firecracker io_engine ("Sync" for FUSE/NFS; "Async" for io_uring-capable block/XFS)
+	CacheType     string         // "Unsafe" ("fsb-blk") or "Writeback" ("fsb-blk-sync")
+	NeedsRecovery bool           // triggers in-guest e2fsck -fp on RWO mount_volumes
+	VolumeEpoch   uint64         // persisted in InstanceRecord & checkpoint metadata
+}
+
+// VolumeDriver is the FSEP-0006-style volume lifecycle boundary driven by
+// directvm.Coordinator. Every mutating call is fenced by SandboxIdentity.
+type VolumeDriver interface {
+	Name() DriverKind
+	Prepare(ctx context.Context, owner fastletapi.SandboxIdentity, req VolumeRequest) (PreparedVolume, error)
+	MarkMounted(ctx context.Context, owner fastletapi.SandboxIdentity, claimName string) error
+	SyncPause(ctx context.Context, owner fastletapi.SandboxIdentity, claimName string) (PausedVolumeHandle, error)
+	PrepareResume(ctx context.Context, owner fastletapi.SandboxIdentity, handle PausedVolumeHandle) (PreparedVolume, error)
+	Recover(ctx context.Context, owner fastletapi.SandboxIdentity, persisted PersistedVolumeAttachment) (PreparedVolume, error)
+	Release(ctx context.Context, owner fastletapi.SandboxIdentity, claimName string, opts ReleaseOptions) error
+}
+
+// ProbeFunc is wired independently of VolumeDriver (matching runtimecontract.ProbeFunc):
+// transient storage daemon reloads report CapabilityDegraded in Fastlet heartbeats/diagnostics
+// without crash-looping Fastlet or tearing down running VMs.
+type ProbeFunc func(ctx context.Context) CapabilityReport
+
+type AssembledVolumeBackend struct {
+	Driver VolumeDriver
+	Probe  ProbeFunc
+	Close  func() error
+}
+
+// Optional capability extensions (mirrors SnapshotCapability / JointRootfsCutterResolver):
+type VolumeOrphanReconciler interface {
+	ReconcileOrphans(ctx context.Context, isSandboxAlive func(ctx context.Context, ns, name, uid string) (bool, error)) error
+}
+type VolumeCloner interface {
+	CloneVolume(ctx context.Context, namespace, srcClaim, dstClaim string) error // Phase 2 O(1) Fork hook
+}
+```
+
+- **Startup wiring & LIFO shutdown (`cmd/fastlet/main.go`)**: When `FAST_SANDBOX_VOLUME_MOUNT_PATH` (or `FAST_SANDBOX_VOLUME_DRIVER`) is configured, `runWithDeps` calls `volumefactory.New(volumecatalog.Builtin()).OpenVolumeBackend(ctx, cfg)`, registers `assembled.Close` on `cleanupStack` *before* `SandboxManager` (guaranteeing open volume handles outlive all sandbox teardowns on `SIGTERM`), wires `assembled.Probe` into `Fastlet` capability reporting (and reuses the exact same driver `Probe` in `firecracker-agent` `CheckVolumeStoreMount`), and passes `assembled.Driver` into `runtimefactory.BackendConfig.VolumeDriver` -> `directvm.Config.VolumeDriver`.
+- **Clean separation between shared `fsimage` helpers and specialized drivers**: Shared-filesystem drivers compose a common `internal/volume/fsimage` toolkit (`SeedPool`, pure-Go `+0x68` `s_uuid` & `+0x3FC` `^CRC32C` superblock stamper, `meta.json` v1 codec, `SEEK_DATA` sparse-extent cloner) while customizing backend-specific hooks; future raw-block drivers implement `VolumeDriver` directly without importing `fsimage`:
+
+| Driver (`DriverKind`) | Readiness `Probe` | Provisioning / Clone Strategy | Data-Plane Seatbelt Lock | Boundary Flush & Host Cache Policy | `PreparedVolume` (`Kind` / `IOEngine`) |
+| --- | --- | --- | --- | --- | --- |
+| **`juicefs` (Default)** | `FUSE_SUPER_MAGIC`, `st_dev != parent`, `.jfs.config`/`.config` (`Chunk.Writeback=false`, CE `Meta.OpenCache=0`) | `unix.CopyFileRange` (`FUSE_COPY_FILE_RANGE` metadata-only zero-copy from `.seeds/`) + Go superblock stamp | Distributed BSD `flock` (`FUSE_FLOCK_LOCKS`) | `fdatasync(volFd)` + `POSIX_FADV_DONTNEED` (bounds `Fastlet` `memcg` while preserving host NVMe slice cache) | `AttachmentFileBind` / `"Sync"` |
+| **`nfs4`** | `NFS_SUPER_MAGIC`, `st_dev != parent`, `/proc/self/mountinfo` `vers=4.1\|4.2` and no `nocto` | NFSv4.2 server-side `copy_file_range` (`CLONE`/`COPY`) -> auto-fallback to `fsimage.CopySparseExtents` (`SEEK_DATA`) on NFSv4.1 | Stateful NFSv4 `fcntl(F_OFD_SETLK)` (avoids `local_lock=flock` node-local trap) | `fdatasync(volFd)` (forces NFS `COMMIT`) + `POSIX_FADV_DONTNEED` | `AttachmentFileBind` / `"Sync"` |
+| **`cephfs` / `posix`** | `st_dev != parent` (or explicit dev-only `allowRootDevice`), sparse hole & `fdatasync` probe | `FICLONE` ioctl (XFS/Btrfs reflink) -> `copy_file_range` -> `SEEK_DATA` sparse fallback | `fcntl(F_OFD_SETLK)` with `flock` fallback | `fdatasync(volFd)` + `POSIX_FADV_DONTNEED` (configurable `Async` `io_uring` on local XFS) | `AttachmentFileBind` / `"Sync"` (or `"Async"` on local XFS) |
+| **Future raw block (`rbd` / `ublk` / CSI block)** | Backend device mapper / daemon health check | Native block snapshot/clone (e.g., RBD clone or `ublk` backing) without `.seeds/` files | Backend block fence / exclusive map token | Device `BLKFLSBUF` / backend flush + unmap on `SyncPause` / `Release` | `AttachmentBlockDevice` / `"Async"` |
+
+#### Reference `fsimage` directory layout under `<volumeMountPath>` (used by `juicefs`, `nfs4`, `cephfs`, and `posix` drivers)
 
 ```text
 /var/lib/fast-sandbox/volumes/
@@ -487,7 +559,7 @@ message SandboxVolume {
 └── volumes/
     └── <k8s-namespace>/
         └── <claimName>/
-            ├── lock                       # data-plane POSIX lock seatbelt (F_OFD_SETLK / flock)
+            ├── lock                       # driver-selected data-plane lock seatbelt (flock or F_OFD_SETLK)
             ├── meta.json                  # {"schemaVersion":1,"fsUuid":"...","sizeBytes":...,"volumeEpoch":3,"createdAt":"...","createdBySandboxUID":"...","autoDelete":false,"needsRecovery":false}
             ├── leases/
             │   ├── rw.json                # active or Paused RWO holder {"sandboxUID":"...","sandboxName":"...","node":"...","state":"Running","epoch":3,"updatedAt":"..."}
@@ -495,28 +567,28 @@ message SandboxVolume {
             └── disk.ext4                  # sparse ext4 block image
 ```
 
-#### Adaptive fast provisioning (`copy_file_range` / `FICLONE` with `SEEK_DATA` fallback + pure-Go superblock stamp)
+#### Adaptive fast provisioning inside `fsimage` drivers (`copy_file_range` / `FICLONE` with `SEEK_DATA` fallback + pure-Go superblock stamp)
 
 When `create_if_not_exists` is `true` and `disk.ext4` does not exist:
 
-1. **Adaptive seed cloning or on-demand fallback**: If `.seeds/ext4-<exactSize>.seed` exists, `Fastlet` clones it into `disk.ext4.tmp` by trying `unix.CopyFileRange(seedFd, nil, dstFd, nil, sizeBytes, 0)` (or `FICLONE` ioctl; ~25–26 ms for 4 GiB, `0` S3 PUTs on JuiceFS) and automatically falling back to `SEEK_DATA` / `SEEK_HOLE` sparse-extent copying + `os.Truncate(dstFd, sizeBytes)` (<30 ms for the few hundred KiB of allocated `ext4` metadata extents) when the underlying filesystem returns `EOPNOTSUPP`, `EXDEV`, or `ENOSYS`. For arbitrary sizes between seed tiers, `Fastlet` clones the largest seed `<= sizeBytes`, calls `os.Truncate(dstFd, sizeBytes)` + offline `resize2fs` on that freshly cloned, never-guest-mounted `.tmp` seed copy (or runs `mkfs.ext4 -F -m 0 -O metadata_csum,metadata_csum_seed -E lazy_itable_init=1,lazy_journal_init=1` for `< 1Gi` custom sizes). Once `disk.ext4` has been attached to any guest VM, host processes never run `resize2fs` or `e2fsck` on it.
-2. **Pure-Go superblock `UUID` stamp (`< 0.1 ms` CPU, ~5 ms with FUSE I/O)**: Because `.seeds/` images are formatted with `EXT4_FEATURE_RO_COMPAT_METADATA_CSUM` (`0x0400` in `s_feature_ro_compat` at `+0x64`) and `EXT4_FEATURE_INCOMPAT_CSUM_SEED` (`0x2000` in `s_feature_incompat` at `+0x60`, storing `s_checksum_seed` at superblock offset `+0x270`), block-group descriptor checksums remain anchored to the original seed checksum seed rather than `s_uuid`. `Fastlet` reads the 1024-byte (`0x400`-byte) `ext4` primary superblock at file offset `1024`, verifies magic `0xEF53` (`+0x38`) plus `INCOMPAT_CSUM_SEED` and `RO_COMPAT_METADATA_CSUM`, overwrites the 16-byte `s_uuid` (`+0x68`) with `vol.fs_uuid`, recomputes little-endian `s_checksum` at `+0x3FC` using `^crc32.Checksum(sb[:0x3FC], crc32cTable)` (inverting Go `hash/crc32`'s post-XOR to match Linux `ext4`'s raw `crc32c(~0, sb, 0x3FC)`), `pwrite`s those 1024 bytes back, `fdatasync`s `disk.ext4.tmp`, writes `meta.json` (`schemaVersion: 1`, `fsUuid`, `sizeBytes`, `createdAt`, `createdBySandboxUID`, `volumeEpoch: 1`), and atomically `rename`s `disk.ext4.tmp` -> `disk.ext4`.
+1. **Driver-specialized seed cloning or on-demand fallback**: If `.seeds/ext4-<exactSize>.seed` exists, the active `fsimage`-based `VolumeDriver` clones it into `disk.ext4.tmp` using its preferred zero-copy primitive (`unix.CopyFileRange` on `juicefs`/`nfs4`/`cephfs`, `FICLONE` on `posix` XFS/Btrfs; ~25–26 ms for 4 GiB, `0` S3 PUTs on JuiceFS) and automatically degrades to `fsimage.CopySparseExtents` (`SEEK_DATA` / `SEEK_HOLE` + `os.Truncate(dstFd, sizeBytes)`, <30 ms for the few hundred KiB of allocated `ext4` metadata extents) when the underlying filesystem returns `EOPNOTSUPP`, `EXDEV`, or `ENOSYS`. For arbitrary sizes between seed tiers, the driver clones the largest seed `<= sizeBytes`, calls `os.Truncate(dstFd, sizeBytes)` + offline `resize2fs` on that freshly cloned, never-guest-mounted `.tmp` seed copy (or runs `mkfs.ext4 -F -m 0 -O metadata_csum,metadata_csum_seed -E lazy_itable_init=1,lazy_journal_init=1` for `< 1Gi` custom sizes). Once `disk.ext4` has been attached to any guest VM, host processes never run `resize2fs` or `e2fsck` on it.
+2. **Pure-Go superblock `UUID` stamp (`< 0.1 ms` CPU, ~5 ms with FUSE I/O)**: Because `.seeds/` images are formatted with `EXT4_FEATURE_RO_COMPAT_METADATA_CSUM` (`0x0400` in `s_feature_ro_compat` at `+0x64`) and `EXT4_FEATURE_INCOMPAT_CSUM_SEED` (`0x2000` in `s_feature_incompat` at `+0x60`, storing `s_checksum_seed` at superblock offset `+0x270`), block-group descriptor checksums remain anchored to the original seed checksum seed rather than `s_uuid`. `fsimage.StampUUID` reads the 1024-byte (`0x400`-byte) `ext4` primary superblock at file offset `1024`, verifies magic `0xEF53` (`+0x38`) plus `INCOMPAT_CSUM_SEED` and `RO_COMPAT_METADATA_CSUM`, overwrites the 16-byte `s_uuid` (`+0x68`) with `vol.fs_uuid`, recomputes little-endian `s_checksum` at `+0x3FC` using `^crc32.Checksum(sb[:0x3FC], crc32cTable)` (inverting Go `hash/crc32`'s post-XOR to match Linux `ext4`'s raw `crc32c(~0, sb, 0x3FC)`), `pwrite`s those 1024 bytes back, `fdatasync`s `disk.ext4.tmp`, writes `meta.json` (`schemaVersion: 1`, `fsUuid`, `sizeBytes`, `createdAt`, `createdBySandboxUID`, `volumeEpoch: 1`), and atomically `rename`s `disk.ext4.tmp` -> `disk.ext4`.
 
 #### Jail preparation and Firecracker VMM attachment across all three boot modes
 
-Because `Fastlet` is a multi-threaded Go process (where Linux `setns(CLONE_NEWNS)` returns `EINVAL` due to shared `CLONE_FS`), `Fastlet` prepares volume bind-mounts inside `jailRoot/volumes/vol-<i>.img` **before** `jailer` spawns Firecracker (`jailer`'s `unshare(CLONE_NEWNS)` + `pivot_root` then inherits the file bind-mounts cleanly, and `removeJailRootDir` detaches `jailRoot/volumes/*` with `unix.Unmount(..., unix.MNT_DETACH)` prior to `os.RemoveAll`):
+`directvm.Coordinator` drives `VolumeDriver` and passes the resulting `[]PreparedVolume` into `VMMEngine`, keeping `VMMEngine` agnostic to the backing storage implementation. Because `Fastlet` is a multi-threaded Go process (where Linux `setns(CLONE_NEWNS)` returns `EINVAL` due to shared `CLONE_FS`), `VMMEngine` materializes each `PreparedVolume` inside `jailRoot/volumes/vol-<i>.img` (via file `MS_BIND` for `AttachmentFileBind` or device node bind/`mknod` for `AttachmentBlockDevice`) **before** `jailer` spawns Firecracker (`jailer`'s `unshare(CLONE_NEWNS)` + `pivot_root` inherits the jail attachments cleanly, and `removeJailRootDir` detaches `jailRoot/volumes/*` with `unix.Unmount(..., unix.MNT_DETACH)` prior to `os.RemoveAll`):
 
 1. **Golden Template Restore (`VMMEngine.Restore` from template)**:
-   - Pre-binds `disk.ext4` -> `jailRoot/volumes/vol-<i>.img` (`MS_BIND`, followed by `MS_BIND|MS_REMOUNT|MS_RDONLY` on the target path when `read_only == true`).
+   - Calls `VolumeDriver.Prepare` for each requested volume and stages `PreparedVolume.HostSource` -> `jailRoot/volumes/vol-<i>.img` (`MS_BIND`, followed by `MS_BIND|MS_REMOUNT|MS_RDONLY` when `PreparedVolume.ReadOnly`).
    - Launches Firecracker (`v1.17.0+`) with `--enable-pci`, executes `PUT /snapshot/load` (the Golden `vmstate`, which contains `/dev/vda`, `eth0`, and `vsock` `guest_cid: 3`), `PATCH /vm` (`Resumed`), and runs `SyncGuestClock` (`settime`, `< 1 ms`) **before** volume mounting so multi-second cold-cache journal replay or in-guest `e2fsck -fp` inside `mount_volumes` never holds `Service.mu` and stalls `SyncGuestClock`'s `5s` deadline.
-   - Calls `PUT /drives/vol_<i>` (`path_on_host: "/volumes/vol-<i>.img"`, `is_root_device: false`, `is_read_only: vol.ReadOnly`, `io_engine: "Sync"`, `cache_type: "Unsafe" | "Writeback"`) over the jail's `api.sock` (~8 ms), then serially invokes `fsb-guest-control` `mount_volumes` (passing `meta.json.fsUuid`) over `guest-control.sock` (`vsock:1234`) before `VMMEngine.Restore` returns.
+   - Calls `PUT /drives/vol_<i>` (`path_on_host: "/volumes/vol-<i>.img"`, `is_root_device: false`, `is_read_only: prepared.ReadOnly`, `io_engine: prepared.IOEngine`, `cache_type: prepared.CacheType`) over the jail's `api.sock` (~8 ms), serially invokes `fsb-guest-control` `mount_volumes` (passing `prepared.FSUUID` and `prepared.NeedsRecovery`) over `guest-control.sock` (`vsock:1234`), and invokes `VolumeDriver.MarkMounted` before `VMMEngine.Restore` returns.
 2. **`RootfsOnly` Cold Boot (`VMMEngine.Start`)**:
-   - Pre-binds `jailRoot/volumes/vol-<i>.img`, configures `PUT /drives/vol_<i>` and `PUT /vsock` (`guest_cid: 3, uds_path: "guest-control.sock"`) alongside `/dev/vda` *before* `InstanceStart`, appends `fsb.vol_init=1` to kernel `boot_args` (only when `len(spec.Volumes) > 0`), starts the VM with `--enable-pci`, and delivers `mount_volumes` over `vsock:1234` as soon as `fsb-guest-control` comes online during early guest PID 1 boot.
+   - Calls `VolumeDriver.Prepare`, stages `jailRoot/volumes/vol-<i>.img`, configures `PUT /drives/vol_<i>` and `PUT /vsock` (`guest_cid: 3, uds_path: "guest-control.sock"`) alongside `/dev/vda` *before* `InstanceStart`, appends `fsb.vol_init=1` to kernel `boot_args` (only when `len(spec.Volumes) > 0`), starts the VM with `--enable-pci`, delivers `mount_volumes` over `vsock:1234` during early guest PID 1 boot, and calls `VolumeDriver.MarkMounted`.
 3. **`Pause -> Resume` Checkpoint Restore (`VMMEngine.Restore` from sandbox checkpoint)**:
-   - Pre-binds `disk.ext4` at the **exact same** `jailRoot/volumes/vol-<i>.img` path during `prepareRestoreJail` after verifying `meta.json.volumeEpoch` matches the checkpoint's recorded epoch.
+   - Calls `VolumeDriver.PrepareResume` (verifying `volumeEpoch` against the checkpoint's `PausedVolumeHandle`) and stages `PreparedVolume.HostSource` at the **exact same** `jailRoot/volumes/vol-<i>.img` path during `prepareRestoreJail`.
    - Calls `PUT /snapshot/load` + `PATCH /vm` (`Resumed`) **without** calling `PUT /drives/vol_<i>` or `mount_volumes` again (because the paused VM's `vmstate` and guest RAM already hold the active PCI `virtio-blk` device and mounted VFS tree), runs `SyncGuestClock`, and serially invokes `quiesce_volumes(action="thaw")` (`FITHAW` on each RW `/.fast/volumes/<fsUuid>`) before returning.
 4. **Same-Pod `Fastlet` Restart Adoption (`directvm.Coordinator.Recover`)**:
-   - When a `Fastlet` process restarts in place (`internal/runtime/directvm/recovery.go`) while live Firecracker VMMs keep running, the Linux kernel closes the previous `Fastlet` process's lock and `volFd` descriptors. During `recoverActiveLocked`, `Coordinator.Recover` invokes `BlockImageVolumeManager.RecoverSandboxVolumes` to re-acquire the non-blocking data-plane file lock (`RWO` exclusive or `ROX` shared), verify `meta.json.volumeEpoch` matches the persisted instance record, and re-open `volFd` on `disk.ext4` so active fencing and subsequent `Pause`/`Delete` `fdatasync(volFd)` calls remain unbroken (while `recoverPreparingLocked`, `recoverReapingLocked`, and `recoverTerminalFailedLocked` perform idempotent `fdatasync` + `MNT_DETACH` + lease release).
+   - When a `Fastlet` process restarts in place (`internal/runtime/directvm/recovery.go`) while live Firecracker VMMs keep running, the Linux kernel closes the previous `Fastlet` process's lock and volume descriptors. During `recoverActiveLocked`, `Coordinator.Recover` invokes `VolumeDriver.Recover` for each persisted `PersistedVolumeAttachment` on the `InstanceRecord` to re-acquire the driver's non-blocking data-plane lock and active descriptors and re-verify `volumeEpoch` (while `recoverPreparingLocked`, `recoverReapingLocked`, and `recoverTerminalFailedLocked` invoke idempotent `MNT_DETACH` + `VolumeDriver.Release`).
 
 ### 5. Control-plane RWO/ROX admission, data-plane lock seatbelt, and first-class Volume evolution
 
@@ -526,7 +598,7 @@ To guarantee consistent `RWO` / `ROX` mutual exclusion across **any** shared fil
    - On controller startup, `VolumeClaimTracker` hydrates an in-memory map keyed by `(namespace, claimName)` from all non-terminal `Sandbox` CRs (`DeletionTimestamp == nil` and runtime not terminal `Stopped`/`Failed`) carrying `spec.volumes`, tracking either a single `RWO` owner `(sandboxName, sandboxUID)` or a set of active/paused `ROX` reader `(sandboxName, sandboxUID)` entries.
    - Before `FastPath.CreateSandbox` persists a new `Sandbox` CR in Kubernetes `etcd`, it atomically reserves all requested `(namespace, claimName)` claims in `VolumeClaimTracker` (`< 0.05 ms`), returning gRPC `AlreadyExists` (`REASON_VOLUME_IN_USE` -> `opensandbox-server` HTTP `409 VOLUME::IN_USE`) immediately on `RWO`/`ROX` conflict (and rolling back the reservation if CR creation or `Fastlet` launch fails).
    - Reservations remain active across `Running -> Paused -> Running` transitions and release immediately when `DeleteSandbox` or `SandboxReconciler` finalizes sandbox termination.
-2. **Data-plane physical lock seatbelt, `volumeEpoch`, and fail-closed `ROX` recovery fencing (`BlockImageVolumeManager` in `Fastlet`)**:
+2. **Data-plane physical lock seatbelt, `volumeEpoch`, and fail-closed `ROX` recovery fencing (`VolumeDriver` implementations in `Fastlet`)**:
 
 | Requested Mode | Data-Plane Lock Seatbelt (`<claimDir>/lock`) | Persistent Lease & Recovery Fence (under brief `LOCK_EX` on `leases/.ctl.lock`) | On Conflict / Unrecovered Crash |
 | --- | --- | --- | --- |
@@ -640,9 +712,9 @@ When `runtime.volumeStore.enabled=true`:
   - Update existing blanket `volumes` rejection coverage in `server/tests/test_fsb_mapping.py` (`test_map_create_request_rejects_unsupported_fields`: keep rejecting `Volume.host` / `Volume.ossfs` and unconfigured pools with `400 FSB::API_NOT_SUPPORTED` while permitting `Volume.pvc` with `storageClass` = `None` / `""` / `"fsb-blk"` / `"fsb-blk-sync"` on `volumeStore`-enabled Firecracker pools) and add `server/tests/test_fsb_volumes_mapping.py`: `schema.py` accepts `templateId + volumes`; initial `UUIDv5` stability; multi-mount same-claim deduplication into 1 `SandboxVolume` with N `SandboxVolumeMount` entries; `entrypointPolicy="restart"` injection when `runtime-init` accompanies Golden Template volume mounts; conflicting `createIfNotExists`/`deleteOnSandboxTermination` rejection (`400`); 8-drive cap and `[storage].fsb_volume_max_size` enforcement (`400 VOLUME::CAPACITY_MISMATCH`); `VOLUME::IN_USE` mapping (`409`); `PoolSnapshot.runtime` and `PoolSnapshot.volumes_enabled` capability gating; `Full` snapshot preflight rejection (`409 SNAPSHOT::RUNTIME_PREFLIGHT_FAILED`) vs `RootfsOnly` allowance on volume-attached sandboxes.
 - **Unit Tests (`fast-sandbox`)**:
   - `internal/guestcontrol/mount_volumes_linux_test.go`: `mount_volumes` & `quiesce_volumes` (`freeze`/`thaw`/`unmount`) wire framing (`16 KiB` cap, dynamic `ServeOne` `SetDeadline` extension to `30s`/`15s` after decoding `req.Method`, `Epoch` check), `SyncGuestClock` -> `mount_volumes` serial ordering in `VMMEngine.Restore`, pure-Go raw `ext4` superblock parser (valid `0xEF53` + UUID extraction, corrupt magic rejection, short file rejection), in-guest `NeedsRecovery` `e2fsck -fp` exit-code gating (`0/1/2` pass, `>= 4` fail-closed), `os.OpenRoot` `subPath` & `target.MountPath` auto-creation and symlink-escape rejection, atomic `open_tree` + `mount_setattr(MOUNT_ATTR_RDONLY)` + `move_mount` (and post-bind reopen remount fallback) verifying per-target read-only mounts succeed without `EINVAL`, pre-existing guest process `/proc/[0-9]*/cwd` & `fd` collision detection on non-`runtime-init` warm restores, idempotent retry detection via `mountinfo`, reverse-order unmount rollback on partial failure, and `/run/fsb-boot-mounts.ready` cold-boot barrier release.
-  - `CheckVolumeStoreMount` pluggable preflight tests: rejects `st_dev == parent.st_dev` (unless `driver == "posix" && allowRootDevice`), auto-detects `juicefs` (`FUSE_SUPER_MAGIC` + `.jfs.config`/`.config` nested `Chunk.Writeback` & `Meta.OpenCache` check), `nfs4` (`NFS_SUPER_MAGIC` + `vers>=4.1` & no `nocto`), and `cephfs`/`posix`, plus `copy_file_range` -> `SEEK_DATA` sparse-extent clone fallback verification.
-  - Pure-Go superblock `UUID` + `+0x3FC` `^crc32.Checksum` stamper (`s_checksum_seed` at `+0x270`), authoritative `meta.json.fsUuid` decoupling (mounting an existing image whose `meta.json.fsUuid` intentionally differs from `UUIDv5(ns/claimName)`), and `rootfs_coordinator.go` `VerifyIdentity` unit tests allowing `/volumes/vol-*.img` drives during `RootfsOnly` capture.
-  - Control-plane `VolumeClaimTracker` (`FastPath`) + data-plane `BlockImageVolumeManager` (`Fastlet`) + `NodeJanitor` matrix (`RWO` blocks `RWO` and `ROX`; `ROX` allows concurrent `ROX` and blocks `RWO`; `ROX` rejected fail-closed while `meta.json.needsRecovery == true` and `needsRecovery` cleared only after RW recovery; `Paused` retains control-plane claim + `leases/*.json`; `Pause -> Delete -> immediate recreate` succeeds with zero false `409`; `directvm.Coordinator.Recover` re-acquires data-plane locks & `volFd`; `deleteOnTermination` honors `createdBySandboxUID` across `Running` and `Paused` deletes).
+  - `internal/volume/factory` & driver conformance suite (`drivers/juicefs`, `drivers/nfs4`, `drivers/posix`, plus a fake `AttachmentBlockDevice` mock driver verifying `directvm.Coordinator` & `VMMEngine` make zero filesystem-specific assumptions): `OpenVolumeBackend` assembly, LIFO `Close` ordering in `cmd/fastlet`, degraded `ProbeFunc` behavior during daemon hot-reload (no `Fastlet` crash-loop), `CheckVolumeStoreMount` driver auto-detection, and `copy_file_range` / `FICLONE` -> `SEEK_DATA` sparse-extent clone fallback.
+  - Pure-Go `fsimage.StampUUID` (`+0x270` `s_checksum_seed`, `+0x3FC` `^crc32.Checksum`), authoritative `meta.json.fsUuid` decoupling (mounting an existing image whose `meta.json.fsUuid` intentionally differs from `UUIDv5(ns/claimName)`), and `rootfs_coordinator.go` `VerifyIdentity` unit tests allowing `/volumes/vol-*.img` drives during `RootfsOnly` capture.
+  - Control-plane `VolumeClaimTracker` (`FastPath`) + data-plane `VolumeDriver` (`Prepare` / `MarkMounted` / `SyncPause` / `PrepareResume` / `Recover` / `Release`) + `NodeJanitor` `VolumeOrphanReconciler` matrix (`RWO` blocks `RWO` and `ROX`; `ROX` allows concurrent `ROX` and blocks `RWO`; `ROX` rejected fail-closed while `meta.json.needsRecovery == true` and `needsRecovery` cleared only via `MarkMounted` after RW recovery; `Paused` retains control-plane claim + `PausedVolumeHandle`; `Pause -> Delete -> immediate recreate` succeeds with zero false `409`; `directvm.Coordinator.Recover` calls `VolumeDriver.Recover` to re-acquire locks & descriptors; `deleteOnTermination` honors `createdBySandboxUID` across `Running` and `Paused` deletes).
 - **Bare-Metal KVM Integration & E2E (`scripts/fast-sandbox-env`)**:
   - Standalone probe against the default JuiceFS profile (`scripts/fast-sandbox-env/verify/juicefs-virtioblk-poc.sh`, [PR #3593](https://github.com/opensandbox-group/OpenSandbox/pull/3593)) already passing all 9 functional, small-file, and 4-chain lifecycle (`Create` / `Pause` / `Resume` / `Delete`) benchmark stages on `runs-on: kvm`.
   - Add SDK-driven E2E suite (`tests/python/tests/test_fsb_volumes_e2e.py`) exercising `POST /v1/sandboxes` with `Volume.pvc` (`storageClass="fsb-blk"`, `RWO` create on both Golden Template and `RootfsOnly` cold boot with `WORKDIR` inside the mounted volume -> write 5,000 files -> cross-node `Pause -> Resume` -> digest check -> stop -> mount same `claimName` concurrently across 2 sandboxes as `ROX` -> verify `EROFS` & `409 VOLUME::IN_USE` against concurrent `RWO` -> `inotify` watch events via [OSEP-0036](0036-filesystem-watch-api.md) on mounted volume -> `deleteOnSandboxTermination` cleanup; runnable against single-node `posix` XFS in fast CI and multi-node JuiceFS on bare-metal KVM).
@@ -669,7 +741,7 @@ When `runtime.volumeStore.enabled=true`:
 - Upstream `opensandbox-group/fast-sandbox` PRs for:
   1. VirtIO-PCI template build & `--enable-pci` restore support (`opensandbox-group/fast-sandbox#261`, retaining MMIO backward compatibility via `VMManifest.pciEnabled`) on Firecracker `v1.17.0`.
   2. `fsb-guest-control` `mount_volumes` and `quiesce_volumes` (`freeze`/`thaw`/`unmount`) over `virtio-vsock:1234` (dynamic `ServeOne` `30s`/`15s` deadline extension, serialized after `SyncGuestClock`, RW-only in-guest `NeedsRecovery` `e2fsck -fp`, `os.OpenRoot` + `open_tree`/`mount_setattr` atomic RO attachment, and pre-existing guest `cwd`/fd collision check) + `fsb.vol_init=1` cold-boot PID 1 barrier in `cmd/sandboxtemplate-builder/inject.go`.
-  3. `firecracker-agent` pluggable `CheckVolumeStoreMount` preflight (`auto | juicefs | nfs4 | cephfs | posix` + `copy_file_range` / `SEEK_DATA` seed pool), `FastPath` v2 `SandboxVolume` wiring + `VolumeClaimTracker` control-plane `RWO`/`ROX` admission, `Fastlet` `BlockImageVolumeManager` (`+0x270`/`+0x3FC` `^crc32.Checksum` stamper, authoritative `meta.json.fsUuid`, fail-closed `ROX` `needsRecovery` guard, and `directvm.Coordinator.Recover` lock/`volFd` re-adoption), `rootfs_coordinator.go` `VerifyIdentity` multi-drive `RootfsOnly` capture allowance, and `NodeJanitor` uncached-`GET` orphaned/`Paused`-delete lease reclamation.
+  3. `internal/volume/{catalog,contract,factory,fsimage,drivers}` (`FSEP-0006`-style `VolumeDriver` + independent `ProbeFunc` + LIFO `Close` in `cmd/fastlet/main.go`, shipping `juicefs` default, `nfs4`, and `posix`/`cephfs` drivers), `firecracker-agent` `CheckVolumeStoreMount` reusing driver `Probe`, `FastPath` v2 `SandboxVolume` wiring + `VolumeClaimTracker` control-plane `RWO`/`ROX` admission, `directvm.Coordinator` lifecycle/recovery integration, `rootfs_coordinator.go` `VerifyIdentity` multi-drive `RootfsOnly` capture allowance, and `NodeJanitor` `VolumeOrphanReconciler` orphaned/`Paused`-delete lease reclamation.
 - `OpenSandbox` server, spec, chart, and doc PRs for:
   1. Vendored CRD & Protobuf sync (`manifests/charts/base/files/fast-sandbox-crds.yaml` and `server/opensandbox_server/services/fast_sandbox/generated/fastpath_pb2*.py`).
   2. New volume error codes (`VOLUME::IN_USE`, `VOLUME::CAPACITY_MISMATCH` in `services/constants.py`), `[storage].fsb_volume_max_size` (`config.py`), `PoolSnapshot.runtime` & `PoolSnapshot.volumes_enabled` (`cr_reader.py`), `Volume.pvc` `fsb-blk`/`fsb-blk-sync` mapping + Golden `entrypointPolicy="restart"` coordination (`schema.py`, `create_mapping.py`), and `409 SNAPSHOT::RUNTIME_PREFLIGHT_FAILED` `Full` snapshot guard (`snapshot_runtime.py`).
