@@ -212,13 +212,16 @@ class TestSandboxList:
 
         result = _invoke(
             runner,
-            ["sandbox", "list", "-o", "json", "--state", "running", "--state", "PAUSED"],
+            [
+                "sandbox", "list", "-o", "json",
+                "--state", "running", "--state", "PAUSED", "--state", "resuming",
+            ],
             manager=mock_mgr,
         )
 
         assert result.exit_code == 0
         filt = mock_mgr.list_sandbox_infos.call_args.args[0]
-        assert filt.states == ["Running", "Paused"]
+        assert filt.states == ["Running", "Paused", "Resuming"]
 
     def test_list_rejects_unknown_state_filter(self, runner: CliRunner) -> None:
         mock_mgr = MagicMock()
