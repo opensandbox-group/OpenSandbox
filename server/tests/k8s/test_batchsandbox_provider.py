@@ -1293,7 +1293,10 @@ spec:
         assert resources["limits"] == {"cpu": "1", "memory": "1Gi"}
         assert resources["requests"] == {"cpu": "1", "memory": "1Gi"}
 
-    def test_create_workload_uses_separate_resource_requests(self, mock_k8s_client):
+    @pytest.mark.parametrize(
+        "limits", [{"cpu": "2", "memory": "2Gi"}, {}], ids=["with-limits", "without-limits"]
+    )
+    def test_create_workload_uses_separate_resource_requests(self, mock_k8s_client, limits):
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.create_custom_object.return_value = {
             "metadata": {"name": "sandbox-test", "uid": "uid"}
@@ -1305,7 +1308,7 @@ spec:
             image_spec=ImageSpec(uri="python:3.11"),
             entrypoint=["/bin/bash"],
             env={},
-            resource_limits={"cpu": "2", "memory": "2Gi"},
+            resource_limits=limits,
             resource_requests={"cpu": "500m", "memory": "512Mi"},
             labels={},
             expires_at=datetime(2025, 12, 31, tzinfo=timezone.utc),
@@ -1315,7 +1318,7 @@ spec:
         body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
         resources = body["spec"]["template"]["spec"]["containers"][0]["resources"]
 
-        assert resources["limits"] == {"cpu": "2", "memory": "2Gi"}
+        assert resources.get("limits") == (limits or None)
         assert resources["requests"] == {"cpu": "500m", "memory": "512Mi"}
 
     def test_create_workload_handles_empty_resource_limits(self, mock_k8s_client):
@@ -3019,6 +3022,24 @@ spec:
         with pytest.raises(ValueError, match=expected_match):
             provider.pause_sandbox("test-id", "test-ns")
 
+    def test_pause_sandbox_rejects_sandbox_being_deleted(self, mock_k8s_client):
+        """A deleting BatchSandbox keeps phase Succeed while its Pod terminates."""
+        provider = BatchSandboxProvider(mock_k8s_client)
+        workload = {
+            "metadata": {
+                "name": "test-id",
+                "namespace": "test-ns",
+                "deletionTimestamp": "2026-12-10T10:33:47Z",
+            },
+            "status": {"phase": "Succeed", "conditions": []},
+        }
+        mock_k8s_client.get_custom_object.return_value = workload
+
+        assert provider.get_status(workload)["state"] == "Stopping"
+        with pytest.raises(ValueError, match="being deleted"):
+            provider.pause_sandbox("test-id", "test-ns")
+        mock_k8s_client.patch_custom_object.assert_not_called()
+
     def test_resume_sandbox_paused_allows(self, mock_k8s_client):
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.get_custom_object.return_value = {
@@ -3033,15 +3054,24 @@ spec:
         call_kwargs = mock_k8s_client.patch_custom_object.call_args.kwargs
         assert call_kwargs["body"] == {"spec": {"pause": False}}
 
-    def test_resume_sandbox_paused_with_resume_failed_allows_retry(self, mock_k8s_client):
+    @pytest.mark.parametrize(
+        "phase,reason,pod_failed",
+        [
+            ("Paused", "SnapshotNotReady", []),
+            ("Failed", "ErrImagePull", [{"type": "PodFailed", "status": "True", "reason": "ErrImagePull"}]),
+            ("Failed", "ImagePullBackOff", [{"type": "PodFailed", "status": "False", "reason": "PodFailed"}]),
+        ],
+    )
+    def test_resume_sandbox_with_resume_failed_allows_retry(self, mock_k8s_client, phase, reason, pod_failed):
         """Resume retry performs an internal nil->false double patch."""
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.get_custom_object.return_value = {
             "metadata": {"name": "test-id", "namespace": "test-ns"},
             "status": {
-                "phase": "Paused",
+                "phase": phase,
                 "conditions": [
-                    {"type": "ResumeFailed", "status": "True", "reason": "SnapshotNotReady"}
+                    {"type": "ResumeFailed", "status": "True", "reason": reason},
+                    *pod_failed,
                 ],
             },
         }
@@ -3055,6 +3085,25 @@ spec:
         assert first_patch == {"spec": {"pause": None}}
         assert second_patch == {"spec": {"pause": False}}
 
+    @pytest.mark.parametrize("reason", ["PodFailed", "PodDisrupted", "ContainerFailed", "InitContainerFailed"])
+    def test_resume_sandbox_rejects_terminal_pod_failure(self, mock_k8s_client, reason):
+        provider = BatchSandboxProvider(mock_k8s_client)
+        mock_k8s_client.get_custom_object.return_value = {
+            "metadata": {"name": "test-id", "namespace": "test-ns"},
+            "status": {
+                "phase": "Failed",
+                "conditions": [
+                    {"type": "ResumeFailed", "status": "True", "reason": reason},
+                    {"type": "PodFailed", "status": "True", "reason": reason},
+                ],
+            },
+        }
+
+        with pytest.raises(ValueError, match="terminal Pod failure"):
+            provider.resume_sandbox("test-id", "test-ns")
+
+        mock_k8s_client.patch_custom_object.assert_not_called()
+
     @pytest.mark.parametrize(
         "phase,conditions,expected_match",
         [
@@ -3064,13 +3113,13 @@ spec:
             ("Failed", [], "not available"),
             (
                 "Failed",
-                [{"type": "ResumeFailed", "status": "True", "reason": "PodStartFailed"}],
-                "resume caused pod start failure",
+                [{"type": "ResumeFailed", "status": "False", "reason": "PodStartFailed"}],
+                "not available",
             ),
             ("Pending", [], "being created"),
             ("Completed", [], "has completed"),
         ],
-        ids=["resuming", "pausing", "running", "failed", "failed-resume-failed", "pending", "completed"],
+        ids=["resuming", "pausing", "running", "failed", "failed-resume-condition-false", "pending", "completed"],
     )
     def test_resume_sandbox_rejects_non_resumable_phase(self, mock_k8s_client, phase, conditions, expected_match):
         """Resume is rejected unless the workload phase is Paused."""
@@ -3211,6 +3260,59 @@ spec:
             "Pod sbx-0 container sandbox exited with code 0 at 2026-11-10T10:05:00Z"
         )
         assert result["last_transition_at"] == "2026-11-10T10:05:00Z"
+
+    @pytest.mark.parametrize(
+        ("phase", "condition_type", "state"),
+        [
+            ("Succeed", "Ready", "Running"),
+            ("Running", "Ready", "Running"),
+            ("Pausing", "Progressing", "Pausing"),
+            ("Paused", "Paused", "Paused"),
+            ("Resuming", "Progressing", "Resuming"),
+            ("Failed", "PodFailed", "Failed"),
+            ("Failed", "ResumeFailed", "Failed"),
+            ("Failed", "PauseFailed", "Failed"),
+        ],
+    )
+    def test_get_status_reports_when_the_phase_was_entered(self, phase, condition_type, state):
+        """The controller keeps only True conditions, stamped when they turn on,
+        so the phase's condition marks the transition, not the creation time."""
+        provider = BatchSandboxProvider(MagicMock())
+        workload = {
+            "status": {
+                "phase": phase,
+                "replicas": 1,
+                "ready": 1,
+                "conditions": [
+                    {
+                        "type": condition_type,
+                        "status": "True",
+                        "reason": "Observed",
+                        "lastTransitionTime": "2026-11-10T10:05:00Z",
+                    }
+                ],
+            },
+            "metadata": {
+                "creationTimestamp": "2026-11-10T10:00:00Z",
+                "annotations": {"sandbox.opensandbox.io/endpoints": '["10.0.0.1"]'},
+            },
+        }
+
+        result = provider.get_status(workload)
+
+        assert result["state"] == state
+        assert result["last_transition_at"] == "2026-11-10T10:05:00Z"
+
+    def test_get_status_falls_back_to_creation_time_without_a_phase_condition(self):
+        provider = BatchSandboxProvider(MagicMock())
+        workload = {
+            "status": {"phase": "Paused"},
+            "metadata": {"creationTimestamp": "2026-11-10T10:00:00Z"},
+        }
+
+        result = provider.get_status(workload)
+
+        assert result["last_transition_at"] == "2026-11-10T10:00:00Z"
 
     def test_get_status_failed_uses_condition_message(self):
         provider = BatchSandboxProvider(MagicMock())
@@ -3791,3 +3893,23 @@ spec:
         }
         assert provider.get_allocation(workload).pool_ref == "pool-a"
         assert provider.get_allocated_pod_names(workload) == ["pod-1"]
+
+    def test_validate_create_request_rejects_secure_access_with_pool_ref(
+        self, mock_k8s_client
+    ):
+        from fastapi import HTTPException
+        from opensandbox_server.api.schema import CreateSandboxRequest
+        from opensandbox_server.services.constants import SandboxErrorCodes
+
+        provider = BatchSandboxProvider(mock_k8s_client)
+        request = CreateSandboxRequest(
+            secure_access=True,
+            extensions={"poolRef": "pool-a"},
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            provider.validate_create_request(request, "test-ns")
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
+        assert "pooled pods are pre-created" in exc_info.value.detail["message"]

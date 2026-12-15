@@ -134,11 +134,13 @@ func TestWatchMetricsHeaders(t *testing.T) {
 
 func TestMetricSerialization(t *testing.T) {
 	metrics := &model.Metrics{
-		CpuCount:    4,
-		CpuUsedPct:  25.5,
-		MemTotalMiB: 8192,
-		MemUsedMiB:  4096,
-		Timestamp:   time.Now().UnixMilli(),
+		CpuCount:             4,
+		CpuUsedPct:           25.5,
+		MemTotalMiB:          8192,
+		MemUsedMiB:           4096,
+		Timestamp:            time.Now().UnixMilli(),
+		CPUSomePressureAvg10: new(0.0),
+		IOFullPressureAvg10:  new(7.25),
 	}
 
 	// Serialize under the JSON keys defined by the model tags so that
@@ -152,6 +154,9 @@ func TestMetricSerialization(t *testing.T) {
 	assert.Equal(t, float64(8192), decoded["mem_total_mib"])
 	assert.Equal(t, float64(4096), decoded["mem_used_mib"])
 	assert.NotEmpty(t, decoded["timestamp"])
+	assert.Equal(t, 0.0, decoded["cpu_some_pressure_avg10"])
+	assert.NotContains(t, decoded, "mem_full_pressure_avg10")
+	assert.Equal(t, 7.25, decoded["io_full_pressure_avg10"])
 }
 
 func TestWatchMetricsCadenceRecoveryAndDisconnect(t *testing.T) {
@@ -214,13 +219,17 @@ func TestWatchMetricsCadenceRecoveryAndDisconnect(t *testing.T) {
 
 	sample := resources.Snapshot{
 		CPUCount: 2, Memory: resources.MemoryUsage{TotalBytes: 4 << 20}, Timestamp: time.UnixMilli(12345),
+		CPUThrottling: resources.CPUThrottling{
+			CPUNrThrottled: new(int64(0)), WorkloadCPUNrThrottled: new(int64(5)), WorkloadCPUThrottledUsec: new(int64(500)),
+		},
+		Pressure: resources.Pressure{CPUSomeAvg10: new(0.0), IOFullAvg10: new(7.25)},
 		Revision: binding.CurrentSnapshot(),
 	}
 	published.Store(&sample)
 	recovered := waitMetricEvent(t, checked)
 	frame := waitMetricEvent(t, frames)
 	assert.InDelta(t, 1, recovered.Sub(failed).Seconds(), 0.4)
-	require.JSONEq(t, `{"cpu_count":2,"cpu_used_pct":0,"mem_total_mib":4,"mem_used_mib":0,"timestamp":12345}`, frame.body)
+	require.JSONEq(t, `{"cpu_count":2,"cpu_used_pct":0,"mem_total_mib":4,"mem_used_mib":0,"timestamp":12345,"cpu_nr_throttled":0,"workload_cpu_nr_throttled":5,"workload_cpu_throttled_usec":500,"cpu_some_pressure_avg10":0,"io_full_pressure_avg10":7.25}`, frame.body)
 	ctrl, recorder := setupMetricController(http.MethodGet, "/metrics")
 	ctrl.readSnapshot = func() (resources.Snapshot, bool) { return sample, true }
 	ctrl.GetMetrics()
@@ -237,11 +246,12 @@ func TestWatchMetricsCadenceRecoveryAndDisconnect(t *testing.T) {
 
 	renewedSample := sample
 	renewedSample.Timestamp = time.UnixMilli(67890)
+	renewedSample.Pressure = resources.Pressure{}
 	renewedSample.Revision = binding.CurrentSnapshot()
 	published.Store(&renewedSample)
 	waitMetricEvent(t, checked)
 	newFrame := waitMetricEvent(t, frames)
-	require.JSONEq(t, `{"cpu_count":2,"cpu_used_pct":0,"mem_total_mib":4,"mem_used_mib":0,"timestamp":67890}`, newFrame.body)
+	require.JSONEq(t, `{"cpu_count":2,"cpu_used_pct":0,"mem_total_mib":4,"mem_used_mib":0,"timestamp":67890,"cpu_nr_throttled":0,"workload_cpu_nr_throttled":5,"workload_cpu_throttled_usec":500}`, newFrame.body)
 	assert.InDelta(t, 1, newFrame.at.Sub(repeated.at).Seconds(), 0.4)
 
 	// A full reinitialization is a separate allocation even with the same ID and credentials.

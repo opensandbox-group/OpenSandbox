@@ -34,6 +34,8 @@ Check the resolved values for:
 
 `osb config show` redacts the API key. Use it to confirm which server and protocol the CLI will target, not to recover credentials.
 
+`config set connection.api_key` also redacts the value in its success message while storing the supplied key in the config file.
+
 Do not focus only on environment variables. `osb config show` already reflects the effective configuration after applying CLI flags, environment variables, config file values, and defaults.
 
 Hard stop:

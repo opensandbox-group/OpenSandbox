@@ -42,4 +42,4 @@ The early-notice cases wait for a filtered `goaway_frame_parsed` event before se
 
 The H2 origin keeps the old stream open while continuing to read the same H2 connection, accept other streams, and process flow-control updates. Once the new result or its fixed deadline is observed, the parent releases old; the origin sends the remaining bytes within the stream window and then END_STREAM. The source records one attempt per logical ID and reports H1/H2 separately.
 
-The runtime runner still requires an explicitly authorized environment with canonical loopback port 443 available. It has no high-port fallback. See the [versioned integration record](../../../../docs/architecture/network/osep-0023-h2-integration.md#observed-go-retry-limit-and-staged-delivery) for prior held-old results and outstanding acceptance limits.
+The runtime runner still requires an explicitly authorized environment with canonical loopback port 443 available. It has no high-port fallback; see [OSEP-0023](../../../../oseps/0023-credential-bound-tls-interception.md) for HTTP/2 drain and acceptance boundaries.

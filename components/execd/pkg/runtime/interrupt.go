@@ -45,7 +45,7 @@ func (c *Controller) Interrupt(sessionID string) error {
 		}
 		return c.killPid(sessionID, snapshot.pid)
 	case c.getBashSession(sessionID) != nil:
-		return c.closeBashSession(sessionID)
+		return c.interruptBashSession(sessionID)
 	default:
 		return errors.New("no such session")
 	}

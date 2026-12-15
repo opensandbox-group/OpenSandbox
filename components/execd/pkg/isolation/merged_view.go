@@ -25,6 +25,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/alibaba/opensandbox/execd/pkg/util/glob"
 	"github.com/alibaba/opensandbox/execd/pkg/vfs"
 )
 
@@ -273,13 +274,15 @@ func (m *MergedView) ReadDir(path string) ([]os.DirEntry, error) {
 	if m.UpperDir != "" {
 		var upperEntries []os.DirEntry
 		upperEntries, upperErr = os.ReadDir(m.resolveUpper(rel))
+		// The markers go first: a file written again after its deletion
+		// keeps its marker, and may sort before it.
 		for _, e := range upperEntries {
-			if isStagingName(e.Name()) {
-				continue
-			}
-			if strings.HasPrefix(e.Name(), ".wh.") {
-				origName := strings.TrimPrefix(e.Name(), ".wh.")
+			if origName, ok := strings.CutPrefix(e.Name(), ".wh."); ok {
 				delete(entryMap, origName)
+			}
+		}
+		for _, e := range upperEntries {
+			if isStagingName(e.Name()) || strings.HasPrefix(e.Name(), ".wh.") {
 				continue
 			}
 			if isWhiteoutEntry(e) {
@@ -720,8 +723,8 @@ func (m *MergedView) Chmod(path string, mode os.FileMode) error {
 // Search walks the merged view under root and returns matching file paths.
 // Directories are excluded from results. Whiteout entries are respected.
 func (m *MergedView) Search(root, pattern string) ([]string, error) { //nolint:gocognit
-	if _, err := filepath.Match(pattern, ""); err != nil {
-		return nil, err
+	if !glob.ValidPattern(pattern) {
+		return nil, filepath.ErrBadPattern
 	}
 	rootRel, err := m.safePath(root)
 	if err != nil {
@@ -750,7 +753,7 @@ func (m *MergedView) Search(root, pattern string) ([]string, error) { //nolint:g
 			if d.IsDir() || strings.HasPrefix(d.Name(), ".wh.") || isWhiteoutEntry(d) || isStagingName(d.Name()) {
 				return nil
 			}
-			if matched, _ := filepath.Match(pattern, filepath.Base(rel)); matched {
+			if matched, _ := glob.PathMatch(pattern, filepath.Base(rel)); matched {
 				results = append(results, rel)
 			}
 			return nil
@@ -778,7 +781,7 @@ func (m *MergedView) Search(root, pattern string) ([]string, error) { //nolint:g
 			if isStagingName(d.Name()) {
 				return nil
 			}
-			if matched, _ := filepath.Match(pattern, filepath.Base(rel)); matched {
+			if matched, _ := glob.PathMatch(pattern, filepath.Base(rel)); matched {
 				results = append(results, rel)
 			}
 			return nil

@@ -120,10 +120,17 @@ func (c *MetricController) readMetrics() (*model.Metrics, error) {
 		return nil, fmt.Errorf("failed to get memory info: %w", sample.MemoryErr)
 	}
 	return &model.Metrics{
-		CpuCount:    sample.CPUCount,
-		CpuUsedPct:  sample.CPUPercent,
-		MemTotalMiB: float64(sample.Memory.TotalBytes) / 1024 / 1024,
-		MemUsedMiB:  float64(sample.Memory.UsedBytes) / 1024 / 1024,
-		Timestamp:   sample.Timestamp.UnixMilli(),
+		CpuCount:                 sample.CPUCount,
+		CpuUsedPct:               sample.CPUPercent,
+		MemTotalMiB:              float64(sample.Memory.TotalBytes) / 1024 / 1024,
+		MemUsedMiB:               float64(sample.Memory.UsedBytes) / 1024 / 1024,
+		Timestamp:                sample.Timestamp.UnixMilli(),
+		CPUNrThrottled:           sample.CPUThrottling.CPUNrThrottled,
+		CPUThrottledUsec:         sample.CPUThrottling.CPUThrottledUsec,
+		WorkloadCPUNrThrottled:   sample.CPUThrottling.WorkloadCPUNrThrottled,
+		WorkloadCPUThrottledUsec: sample.CPUThrottling.WorkloadCPUThrottledUsec,
+		CPUSomePressureAvg10:     sample.Pressure.CPUSomeAvg10,
+		MemFullPressureAvg10:     sample.Pressure.MemFullAvg10,
+		IOFullPressureAvg10:      sample.Pressure.IOFullAvg10,
 	}, nil
 }

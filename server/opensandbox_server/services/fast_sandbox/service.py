@@ -146,6 +146,7 @@ class FastSandboxService(SandboxService, ExtensionService):
         self._fastpath = fastpath_client or FastPathClient(
             endpoint=self._k8s.fastpath_endpoint,
             timeout_seconds=self._k8s.fastpath_timeout_seconds,
+            checkpoint_timeout_seconds=self._k8s.fastpath_checkpoint_timeout_seconds,
             auth_enabled=self._k8s.fastpath_auth_enabled,
             token_source=(
                 TokenSource(
@@ -464,14 +465,39 @@ class FastSandboxService(SandboxService, ExtensionService):
         # Template mode: the resolved artifact reference becomes
         # the FastPath image; workload shape comes from the golden image.
         template_entrypoint: Optional[list[str]] = None
+        audit_shape = None
+        template_id = (request.template_id or "").strip()
         pool_is_resource_aware = False
-        if request.template_id and request.template_id.strip():
-            template_id = request.template_id.strip()
-            image_ref, template_entrypoint, template_machine = await asyncio.to_thread(
-                lambda: self.resolve_template_service().resolve_template_artifact(
-                    template_id
+        from opensandbox_server.services.lifecycle_history import (
+            lifecycle_history_enabled,
+            publish_lifecycle_history_shape,
+            shape_from_template_spec,
+        )
+
+        if template_id:
+            if lifecycle_history_enabled():
+                resolved = await asyncio.to_thread(
+                    lambda: self.resolve_template_service().resolve_template_for_create(
+                        template_id
+                    )
                 )
-            )
+                image_ref = resolved.image_ref
+                template_entrypoint = resolved.entrypoint
+                template_machine = resolved.machine
+                audit_shape = shape_from_template_spec(
+                    resolved.source_image,
+                    resolved.machine,
+                    artifact_refs={
+                        "resolved_image": image_ref,
+                        "template_id": template_id,
+                    },
+                )
+            else:
+                image_ref, template_entrypoint, template_machine = await asyncio.to_thread(
+                    lambda: self.resolve_template_service().resolve_template_artifact(
+                        template_id
+                    )
+                )
             # OSEP-0026: pool mode is the forwarding gate for the template's
             # recorded machine shape.
             pool_is_resource_aware = (
@@ -522,6 +548,22 @@ class FastSandboxService(SandboxService, ExtensionService):
                         "message": str(exc),
                     },
                 ) from exc
+            if lifecycle_history_enabled():
+                observed_limits = request.resolved_snapshot_limits or pool.resources
+                pooled_limits = {
+                    key: str(value)
+                    for key, value in observed_limits.items()
+                    if key in {"cpu", "memory"} and value
+                }
+                if pooled_limits:
+                    from opensandbox_server.api.schema import ResourceLimits
+                    from opensandbox_server.services.lifecycle_history import LifecycleHistoryShape
+
+                    image = request.image.uri if request.image is not None else None
+                    audit_shape = LifecycleHistoryShape(
+                        image_uri=str(image) if image else None,
+                        resource_limits=ResourceLimits(root=pooled_limits),
+                    )
 
         rootfs_request = None
         # OSEP-0028: CreateRootfsSandbox is only accepted by FastPath on
@@ -545,6 +587,23 @@ class FastSandboxService(SandboxService, ExtensionService):
             defaults = request.resolved_snapshot_limits or {}
             rootfs_request.source_limits.cpu = defaults.get("cpu", "")
             rootfs_request.source_limits.memory = defaults.get("memory", "")
+            if lifecycle_history_enabled() and limits:
+                caller_limits = {
+                    key: str(value)
+                    for key, value in limits.items()
+                    if key in {"cpu", "memory"} and str(value).strip()
+                }
+                if caller_limits:
+                    from opensandbox_server.api.schema import ResourceLimits
+                    from opensandbox_server.services.lifecycle_history import (
+                        LifecycleHistoryShape,
+                    )
+
+                    image = request.image.uri if request.image is not None else None
+                    audit_shape = LifecycleHistoryShape(
+                        image_uri=str(image) if image else None,
+                        resource_limits=ResourceLimits(root=caller_limits),
+                    )
 
         sandbox_id = create_request.request_id
         sync_started = time.perf_counter()
@@ -580,7 +639,12 @@ class FastSandboxService(SandboxService, ExtensionService):
                         wait_timeout_millis=timeout_ms,
                     )
             rpc_ms = int((time.perf_counter() - rpc_started) * 1000)
-        except (FastPathInvalidArgument, FastPathConflict, FastPathNotFound) as exc:
+        except (
+            FastPathInvalidArgument,
+            FastPathConflict,
+            FastPathNotFound,
+            FastPathFailedPrecondition,
+        ) as exc:
             raise self._fastpath_http_error(exc) from exc
         except FastPathError as exc:
             # An unknown RPC cannot have persisted an intent.
@@ -624,7 +688,7 @@ class FastSandboxService(SandboxService, ExtensionService):
                 idle_policy_annotation,
             )
 
-        return self._build_create_response(
+        create_response = self._build_create_response(
             request,
             info,
             sandbox_id=sandbox_id,
@@ -634,6 +698,13 @@ class FastSandboxService(SandboxService, ExtensionService):
             ),
             entrypoint=template_entrypoint,
         )
+        if audit_shape is not None and lifecycle_history_enabled():
+            publish_lifecycle_history_shape(
+                image_uri=audit_shape.image_uri,
+                resource_limits=audit_shape.resource_limits,
+                artifact_refs=audit_shape.artifact_refs,
+            )
+        return create_response
 
     def _build_create_response(
         self,
@@ -1020,12 +1091,16 @@ class FastSandboxService(SandboxService, ExtensionService):
             logger.warning(
                 "FastPath backend unavailable: code=%s message=%s", exc.code, exc.message
             )
+            detail: dict[str, str] = {
+                "code": SandboxErrorCodes.FSB_API_ERROR,
+                "message": "FastPath backend unavailable.",
+            }
+            if exc.expose_message and exc.message:
+                detail["message"] = exc.message
+                detail["cause"] = "FastPath backend unavailable."
             return HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail={
-                    "code": SandboxErrorCodes.FSB_API_ERROR,
-                    "message": "FastPath backend unavailable.",
-                },
+                detail=detail,
             )
         return HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

@@ -16,8 +16,10 @@ package execute
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -907,8 +909,344 @@ func TestExecuteCodeStreamWriteErrorClearsConnection(t *testing.T) {
 	require.Nil(t, active)
 }
 
+func TestExecuteCodeStreamInterleavedOrderAndSingleTerminal(t *testing.T) {
+	const count = 200
+	client := NewClient("", nil)
+	state := newStreamExecutionState(time.Now())
+	state.requestID = "req-order"
+	parent := Header{MessageID: state.requestID}
+	results := make(chan *ExecutionResult, 16)
+	client.registerExecuteCodeStreamHandlers(state, results)
+
+	var got []*ExecutionResult
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for res := range results {
+			got = append(got, res)
+		}
+	}()
+
+	for i := 0; i < count; i++ {
+		streamName := StreamStdout
+		if i%2 == 1 {
+			streamName = StreamStderr
+		}
+		dispatchTestKernelMessage(t, client, MsgStream, StreamOutput{
+			Name: streamName,
+			Text: fmt.Sprintf("chunk-%d\n", i),
+		}, parent)
+	}
+
+	state.resultMutex.Lock()
+	retained := len(state.result.Stream)
+	state.resultMutex.Unlock()
+	require.Zero(t, retained, "stream chunks must not accumulate in state.result.Stream")
+
+	dispatchTestKernelMessage(t, client, MsgExecuteReply, ExecuteReply{Status: "ok", ExecutionCount: 1}, parent)
+	dispatchTestKernelMessage(t, client, MsgStatus, StatusUpdate{ExecutionState: StateIdle}, parent)
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for resultChan to close")
+	}
+
+	require.Len(t, got, count+1)
+	for i := 0; i < count; i++ {
+		wantName := StreamStdout
+		if i%2 == 1 {
+			wantName = StreamStderr
+		}
+		require.Len(t, got[i].Stream, 1)
+		require.Equal(t, wantName, got[i].Stream[0].Name)
+		require.Equal(t, fmt.Sprintf("chunk-%d\n", i), got[i].Stream[0].Text)
+		require.Zero(t, got[i].ExecutionTime)
+		require.Nil(t, got[i].Error)
+	}
+	terminal := got[count]
+	require.Positive(t, terminal.ExecutionTime)
+	require.Nil(t, terminal.Error)
+	require.Empty(t, terminal.Stream)
+}
+
+func TestExecuteCodeStreamHighVolumeErrorAndCancel(t *testing.T) {
+	t.Run("error after high-volume stream", func(t *testing.T) {
+		const count = 200
+		client := NewClient("", nil)
+		state := newStreamExecutionState(time.Now())
+		state.requestID = "req-err"
+		parent := Header{MessageID: state.requestID}
+		results := make(chan *ExecutionResult, 16)
+		client.registerExecuteCodeStreamHandlers(state, results)
+
+		var got []*ExecutionResult
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for res := range results {
+				got = append(got, res)
+			}
+		}()
+
+		for i := 0; i < count; i++ {
+			dispatchTestKernelMessage(t, client, MsgStream, StreamOutput{
+				Name: StreamStdout,
+				Text: fmt.Sprintf("line-%d\n", i),
+			}, parent)
+		}
+		errOut := ErrorOutput{EName: "RuntimeError", EValue: "boom", Traceback: []string{"tb"}}
+		dispatchTestKernelMessage(t, client, MsgError, errOut, parent)
+		dispatchTestKernelMessage(t, client, MsgExecuteReply, ExecuteReply{Status: "error", ExecutionCount: 1, ErrorOutput: errOut}, parent)
+		dispatchTestKernelMessage(t, client, MsgStatus, StatusUpdate{ExecutionState: StateIdle}, parent)
+
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for error terminal")
+		}
+
+		require.Len(t, got, count+1)
+		for i := 0; i < count; i++ {
+			require.Len(t, got[i].Stream, 1)
+			require.Equal(t, fmt.Sprintf("line-%d\n", i), got[i].Stream[0].Text)
+			require.Zero(t, got[i].ExecutionTime)
+		}
+		terminal := got[count]
+		require.NotNil(t, terminal.Error)
+		require.Equal(t, "RuntimeError", terminal.Error.EName)
+		require.Zero(t, terminal.ExecutionTime)
+		require.Empty(t, terminal.Stream)
+	})
+
+	t.Run("cancel mid high-volume stream", func(t *testing.T) {
+		const count = 200
+		client := NewClient("", nil)
+		state := newStreamExecutionState(time.Now())
+		state.requestID = "req-cancel"
+		parent := Header{MessageID: state.requestID}
+		results := make(chan *ExecutionResult, 16)
+		client.registerExecuteCodeStreamHandlers(state, results)
+
+		allReceived := make(chan struct{})
+		var completionCount atomic.Int32
+		go func() {
+			seen := 0
+			for res := range results {
+				if res != nil && res.ExecutionTime > 0 {
+					completionCount.Add(1)
+				}
+				if res != nil && len(res.Stream) > 0 {
+					seen += len(res.Stream)
+					if seen == count {
+						close(allReceived)
+					}
+				}
+			}
+		}()
+
+		for i := 0; i < count; i++ {
+			dispatchTestKernelMessage(t, client, MsgStream, StreamOutput{
+				Name: StreamStderr,
+				Text: fmt.Sprintf("err-%d\n", i),
+			}, parent)
+		}
+		<-allReceived
+
+		state.resultMutex.Lock()
+		retained := len(state.result.Stream)
+		state.resultMutex.Unlock()
+		require.Zero(t, retained)
+
+		client.Disconnect()
+		dispatchTestKernelMessage(t, client, MsgStatus, StatusUpdate{ExecutionState: StateIdle}, parent)
+		require.Zero(t, completionCount.Load(), "cancelled execution must not emit completion")
+	})
+}
+
+func TestExecuteCodeStreamBoundedLiveHeap(t *testing.T) {
+	const messageCount = 100_000
+	payloadText := strings.Repeat("a", 99) + "\n"
+	streamContent, err := json.Marshal(StreamOutput{
+		Name: StreamStdout,
+		Text: payloadText,
+	})
+	require.NoError(t, err)
+
+	client := NewClient("", nil)
+	state := newStreamExecutionState(time.Now())
+	state.requestID = "req-heap"
+	parent := Header{MessageID: state.requestID}
+	results := make(chan *ExecutionResult, 10)
+	client.registerExecuteCodeStreamHandlers(state, results)
+
+	allStreamDrained := make(chan struct{})
+	doneDrain := make(chan []*ExecutionResult, 1)
+	go func() {
+		var terminals []*ExecutionResult
+		seen := 0
+		for res := range results {
+			if res == nil {
+				continue
+			}
+			if len(res.Stream) > 0 {
+				seen += len(res.Stream)
+				if seen == messageCount {
+					close(allStreamDrained)
+				}
+				continue
+			}
+			terminals = append(terminals, res)
+		}
+		doneDrain <- terminals
+	}()
+
+	runtime.GC()
+	runtime.GC()
+	var beforeMem runtime.MemStats
+	runtime.ReadMemStats(&beforeMem)
+
+	streamMsg := &Message{
+		Header:       Header{MessageType: string(MsgStream)},
+		ParentHeader: parent,
+		Content:      json.RawMessage(streamContent),
+	}
+	for i := 0; i < messageCount; i++ {
+		client.handleMessage(nil, streamMsg)
+	}
+	<-allStreamDrained
+
+	runtime.GC()
+	runtime.GC()
+	var midMem runtime.MemStats
+	runtime.ReadMemStats(&midMem)
+	runtime.KeepAlive(state)
+
+	var liveDelta int64
+	if midMem.HeapAlloc > beforeMem.HeapAlloc {
+		liveDelta = int64(midMem.HeapAlloc - beforeMem.HeapAlloc)
+	}
+	// 100,000 retained 100-byte StreamOutput chunks would pin >14 MiB of live heap;
+	// without accumulation, mid-execution live heap delta stays well under 2 MiB.
+	require.Less(t, liveDelta, int64(2*1024*1024),
+		"expected bounded live heap mid-execution (before=%d, mid=%d, delta=%d)",
+		beforeMem.HeapAlloc, midMem.HeapAlloc, liveDelta)
+	require.Empty(t, state.result.Stream)
+
+	dispatchTestKernelMessage(t, client, MsgExecuteReply, ExecuteReply{Status: "ok", ExecutionCount: 1}, parent)
+	dispatchTestKernelMessage(t, client, MsgStatus, StatusUpdate{ExecutionState: StateIdle}, parent)
+
+	select {
+	case terminals := <-doneDrain:
+		require.Len(t, terminals, 1)
+		require.Positive(t, terminals[0].ExecutionTime)
+		require.Nil(t, terminals[0].Error)
+		require.Empty(t, terminals[0].Stream)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for execution finalization")
+	}
+}
+
 func (c *Client) registerExecuteCodeStreamHandlers(state *streamExecutionState, resultChan chan *ExecutionResult) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.registerExecuteCodeStreamHandlersLocked(state, c.conn, resultChan)
+}
+
+func BenchmarkExecuteCodeStreamHighVolume(b *testing.B) {
+	payloadText := strings.Repeat("x", 99) + "\n"
+	streamContent, err := json.Marshal(StreamOutput{
+		Name: StreamStdout,
+		Text: payloadText,
+	})
+	require.NoError(b, err)
+
+	replyContent, err := json.Marshal(ExecuteReply{ExecutionCount: 1, Status: "ok"})
+	require.NoError(b, err)
+	idleContent, err := json.Marshal(StatusUpdate{ExecutionState: StateIdle})
+	require.NoError(b, err)
+
+	for _, messageCount := range []int{10_000, 100_000, 500_000} {
+		b.Run(fmt.Sprintf("messages=%d", messageCount), func(b *testing.B) {
+			const reqID = "bench-req"
+			parent := Header{MessageID: reqID}
+			streamMsg := &Message{
+				Header:       Header{MessageType: string(MsgStream)},
+				ParentHeader: parent,
+				Content:      json.RawMessage(streamContent),
+			}
+			replyMsg := &Message{
+				Header:       Header{MessageType: string(MsgExecuteReply)},
+				ParentHeader: parent,
+				Content:      json.RawMessage(replyContent),
+			}
+			idleMsg := &Message{
+				Header:       Header{MessageType: string(MsgStatus)},
+				ParentHeader: parent,
+				Content:      json.RawMessage(idleContent),
+			}
+
+			b.SetBytes(int64(messageCount * len(payloadText)))
+			runtime.GC()
+			runtime.GC()
+			var baseMem runtime.MemStats
+			runtime.ReadMemStats(&baseMem)
+
+			var midHeapAlloc, midHeapInuse uint64
+			var midHeapAllocDelta, midHeapInuseDelta int64
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				client := NewClient("", nil)
+				state := newStreamExecutionState(time.Now())
+				state.requestID = reqID
+				results := make(chan *ExecutionResult, 10)
+				client.registerExecuteCodeStreamHandlers(state, results)
+
+				allStreamDrained := make(chan struct{})
+				doneDrain := make(chan struct{})
+				go func() {
+					defer close(doneDrain)
+					seenStream := 0
+					for res := range results {
+						if res != nil && len(res.Stream) > 0 {
+							seenStream += len(res.Stream)
+							if seenStream == messageCount {
+								close(allStreamDrained)
+							}
+						}
+					}
+				}()
+
+				for m := 0; m < messageCount; m++ {
+					client.handleMessage(nil, streamMsg)
+				}
+				<-allStreamDrained
+
+				if i == b.N-1 {
+					b.StopTimer()
+					runtime.GC()
+					runtime.GC()
+					var midMem runtime.MemStats
+					runtime.ReadMemStats(&midMem)
+					midHeapAlloc = midMem.HeapAlloc
+					midHeapInuse = midMem.HeapInuse
+					midHeapAllocDelta = max(0, int64(midMem.HeapAlloc)-int64(baseMem.HeapAlloc))
+					midHeapInuseDelta = max(0, int64(midMem.HeapInuse)-int64(baseMem.HeapInuse))
+					runtime.KeepAlive(state)
+					b.StartTimer()
+				}
+
+				client.handleMessage(nil, replyMsg)
+				client.handleMessage(nil, idleMsg)
+				<-doneDrain
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(midHeapAlloc), "live-HeapAlloc-B")
+			b.ReportMetric(float64(midHeapInuse), "live-HeapInuse-B")
+			b.ReportMetric(float64(midHeapAllocDelta), "delta-HeapAlloc-B")
+			b.ReportMetric(float64(midHeapInuseDelta), "delta-HeapInuse-B")
+		})
+	}
 }

@@ -264,6 +264,37 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/credential-vault/jwks/{kid}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Publish one credential-vault resolver caller-authentication public key
+         * @description Credential-vault resolver caller authentication (OSEP-0025): TCP
+         *     credential resolvers verify the `OpenSandbox-Egress-Credential` ES512
+         *     JWT offline against the EC P-521 public key identified by `kid`.
+         *
+         *     The endpoint is public by design — it serves public keys only (RFC 7517
+         *     `{"keys": [<JWK>]}`) and requires no API key. Request rate limiting is
+         *     handled by the trusted ingress/API gateway. `kid` follows either the
+         *     Sidecar format (`sbx.<scope>.<sandboxId>.<incarnation>`) or the Fast
+         *     Sandbox pool format (`pool.<pool>.<version>`). Off-grammar or traversal
+         *     paths do not qualify for the unauthenticated exemption (returning 401
+         *     when API-key auth is enabled, or 404 when auth is disabled); valid
+         *     unknown kids resolve via O(1) scoped/indexed lookup and answer 404.
+         */
+        get: operations["getEgressSigningJwk"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/sandboxes": {
         parameters: {
             query?: never;
@@ -408,6 +439,16 @@ export interface paths {
                     };
                 };
                 500: components["responses"]["InternalServerError"];
+                /** @description Runtime backend or required affinity host is temporarily unavailable */
+                503: {
+                    headers: {
+                        "X-Request-ID": components["headers"]["XRequestId"];
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -771,9 +812,11 @@ export interface paths {
                 /**
                  * @description Snapshot creation accepted.
                  *
-                 *     The returned snapshot includes `status.state: "Creating"`.
-                 *     Poll GET /snapshots/{snapshotId} to track progress until the snapshot
-                 *     transitions to `Ready` or `Failed`.
+                 *     The returned snapshot includes `status.state: "Creating"` while capture
+                 *     is in progress, or `"Ready"` immediately when the backend reaches a
+                 *     consumable point synchronously (for example, local pinning during
+                 *     background remote publication). Poll GET /snapshots/{snapshotId} while
+                 *     `Creating` until it transitions to `Ready` or `Failed`.
                  */
                 202: {
                     headers: {
@@ -827,8 +870,9 @@ export interface paths {
                 /**
                  * @description Pause operation accepted.
                  *
-                 *     Sandbox will transition to Pausing state and eventually Paused.
-                 *     Poll GET /sandboxes/{sandboxId} to track progress.
+                 *     Sandbox transitions through `Pausing` to `Paused`, or may already be
+                 *     `Paused` when the backend completes local checkpoint pinning
+                 *     synchronously. Poll GET /sandboxes/{sandboxId} to confirm `Paused`.
                  */
                 202: {
                     headers: {
@@ -842,6 +886,16 @@ export interface paths {
                 404: components["responses"]["NotFound"];
                 409: components["responses"]["Conflict"];
                 500: components["responses"]["InternalServerError"];
+                /** @description Runtime backend is temporarily unavailable */
+                503: {
+                    headers: {
+                        "X-Request-ID": components["headers"]["XRequestId"];
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -860,8 +914,13 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Resume a paused sandbox
-         * @description Resume execution of a paused sandbox. Poll GET /sandboxes/{sandboxId} to track state transition through Resuming and eventually Running.
+         * Resume a sandbox
+         * @description Resume execution of a paused sandbox. An explicit retry is also accepted
+         *     for a Kubernetes BatchSandbox in Failed when its ResumeFailed condition
+         *     is True and no terminal Pod failure was recorded. Other Failed sandboxes
+         *     return 409 Conflict.
+         *     Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
+         *     If an explicit timeout is unsupported or outside the runtime's resume limits, return 400 without resuming the sandbox.
          */
         post: {
             parameters: {
@@ -873,12 +932,22 @@ export interface paths {
                 };
                 cookie?: never;
             };
-            requestBody?: never;
+            requestBody?: {
+                content: {
+                    /**
+                     * @example {
+                     *       "timeout": 3600
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ResumeSandboxRequest"];
+                };
+            };
             responses: {
                 /**
                  * @description Resume operation accepted.
                  *
-                 *     Sandbox will transition from Paused → Resuming → Running.
+                 *     A successful resume transitions from Paused through Resuming to Running.
+                 *     An eligible retry starts from Failed and follows the same path through Resuming.
                  *     Poll GET /sandboxes/{sandboxId} to track progress.
                  */
                 202: {
@@ -888,11 +957,33 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
                 409: components["responses"]["Conflict"];
+                /** @description Required resume capacity is temporarily exhausted */
+                429: {
+                    headers: {
+                        "X-Request-ID": components["headers"]["XRequestId"];
+                        "Retry-After": components["headers"]["RetryAfter"];
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
                 500: components["responses"]["InternalServerError"];
+                /** @description Runtime backend or required affinity host is temporarily unavailable */
+                503: {
+                    headers: {
+                        "X-Request-ID": components["headers"]["XRequestId"];
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -1129,6 +1220,33 @@ export interface components {
             /** @description Whether create + readiness completed successfully */
             success: boolean;
         };
+        /**
+         * @description RFC 7517 JWK Set carrying one egress caller-authentication public key
+         *     (OSEP-0025).
+         */
+        EgressSigningJwks: {
+            keys: components["schemas"]["EgressSigningJwk"][];
+        };
+        /**
+         * @description One egress caller-authentication EC P-521 public key (OSEP-0025).
+         *     Public material only — never carries the private coordinate `d`.
+         */
+        EgressSigningJwk: {
+            /** @enum {string} */
+            kty: "EC";
+            /** @enum {string} */
+            crv: "P-521";
+            /** @description 66-byte big-endian P-521 X coordinate, base64url without padding */
+            x: string;
+            /** @description 66-byte big-endian P-521 Y coordinate, base64url without padding */
+            y: string;
+            /** @description Platform key identifier (`sbx.<scope>.<sandboxId>.<incarnation>` or `pool.<pool>.<version>`) */
+            kid: string;
+            /** @enum {string} */
+            alg: "ES512";
+            /** @enum {string} */
+            use: "sig";
+        };
         ListSandboxesResponse: {
             items: components["schemas"]["Sandbox"][];
             pagination: components["schemas"]["PaginationInfo"];
@@ -1355,6 +1473,7 @@ export interface components {
          *     - Running → Pausing (when pause is requested)
          *     - Pausing → Paused (pause operation completes)
          *     - Paused → Resuming (when resume is requested)
+         *     - Failed → Resuming (when an explicit resume retry is accepted for a Kubernetes BatchSandbox with ResumeFailed=True and no terminal Pod failure)
          *     - Resuming → Running (when resume operation completes)
          *     - Running/Paused → Stopping (when kill is requested or TTL expires)
          *     - Stopping → Terminated (kill/timeout operation completes)
@@ -1797,10 +1916,10 @@ export interface components {
              * @description Opts the sandbox into secured access for endpoint access.
              *     This is currently supported only for Kubernetes sandboxes exposed
              *     through ingress gateway mode. When enabled, the server provisions
-             *     access credentials and returns the required request headers with
+             *     the required request headers and returns them with
              *     endpoint responses. Clients must include those endpoint headers when
              *     calling the sandbox. When omitted or false, endpoints remain
-             *     accessible without the additional access token for backward
+             *     accessible without the additional header for backward
              *     compatibility.
              * @default false
              */
@@ -1901,6 +2020,16 @@ export interface components {
          */
         FsbTemplateResourceLimits: {
             [key: string]: string;
+        };
+        ResumeSandboxRequest: {
+            /**
+             * @description Sandbox lifetime in seconds, starting when the sandbox resumes.
+             *     Omit this field or set it to null to use the runtime's default resume behavior.
+             *     For CreateSandboxRequest.timeout, omission or null instead requests a sandbox without automatic expiration.
+             *     Resume accepts positive seconds as a signed 64-bit integer. Create's 60-second minimum and
+             *     server.max_sandbox_timeout_seconds do not automatically apply. A runtime may impose its own resume limits.
+             */
+            timeout?: number | null;
         };
         RenewSandboxExpirationRequest: {
             /**
@@ -2126,8 +2255,9 @@ export interface components {
          *     - `exchange`: no local material. Egress resolves header sets per
          *       request from a header-resolver service addressed by `endpoint`.
          *       Supported endpoint forms are `unix:///absolute/path` (HTTP over a
-         *       Unix domain socket) and `https://host[:port]` (TLS); anything else
-         *       is rejected with 400.
+         *       Unix domain socket), `https://host[:port][/prefix]` (TLS), and
+         *       loopback-only `http://` (`localhost`, `127.0.0.1`, or `[::1]`);
+         *       anything else is rejected with 400.
          *
          *     Fields of the other kind must be absent; for example `value` together
          *     with `type: exchange` is rejected with 400.
@@ -2312,8 +2442,8 @@ export interface components {
              */
             createIfNotExists: boolean;
             /**
-             * @description When true, the volume is automatically removed when the sandbox
-             *     is deleted. Only applies to volumes that were auto-created by the
+             * @description When true, the volume is removed when the sandbox
+             *     is deleted. Only applies to volumes that were created by the
              *     server on this request; pre-existing volumes are never removed.
              *     For Kubernetes, the resulting PVC delete triggers the bound PV's
              *     StorageClass reclaim policy (`Retain`/`Delete`).
@@ -3185,6 +3315,73 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             500: components["responses"]["InternalServerError"];
+        };
+    };
+    getEgressSigningJwk: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Platform key identifier, e.g. `pool.pool-a.v2` or `sbx.default.550e8400-e29b-41d4-a716-446655440000.a1b2c3d4e5f6`. */
+                kid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description RFC 7517 JWK Set containing the single EC P-521 public key for this kid */
+            200: {
+                headers: {
+                    "X-Request-ID": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "keys": [
+                     *         {
+                     *           "kty": "EC",
+                     *           "crv": "P-521",
+                     *           "x": "AekpBQ8ST8a8VcfVOTNl353vSrDCLLJXmPk06wTjxrrj3DvVNcC4wB1mY0b7gS9q-d-3h5X9-l4W2Z9c8H7k6J5M",
+                     *           "y": "ADSmRA43Z1DSNx_RvcLI87cdL07l6jQyyBXMoxVg_l2Th-x3S1WDhjDly79ajL4Kkd0AZMaNrhB2-0B8L7M6K5N4",
+                     *           "kid": "pool.pool-a.v2",
+                     *           "alg": "ES512",
+                     *           "use": "sig"
+                     *         }
+                     *       ]
+                     *     }
+                     */
+                    "application/json": components["schemas"]["EgressSigningJwks"];
+                };
+            };
+            /** @description Unauthorized — off-grammar or malformed `kid` path is not exempt from API-key authentication */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown or off-grammar kid */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description JWKS publication is not configured on this server (no egress configuration) */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Transient backend failure; retry later */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     listTemplates: {

@@ -84,6 +84,15 @@ COPY --from=builder /app/opensandbox_server/examples/example.batchsandbox-templa
 COPY --from=builder /app/opensandbox_server/examples/e2e.batchsandbox-template.yaml /etc/opensandbox/e2e.batchsandbox-template.yaml
 COPY --from=builder /app/opensandbox_server/examples/e2e.batchsandbox-template-caps-drop.yaml /etc/opensandbox/e2e.batchsandbox-template-caps-drop.yaml
 
+# python:*-slim ships its standard library without bytecode, uv installs the venv without it, and
+# PYTHONDONTWRITEBYTECODE=1 keeps Python from caching any at runtime, so every Python process in this
+# image (each server start, a python-based health check) recompiles every module it imports.
+# Compile them once here.
+RUN python -m compileall -q -j 0 \
+        "$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
+        "$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
+        /app/opensandbox_server
+
 EXPOSE 8080
 
 ENTRYPOINT ["opensandbox-server"]

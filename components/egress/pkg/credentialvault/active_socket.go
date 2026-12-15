@@ -32,7 +32,7 @@ func StartActiveSocketServer(
 	if activeHandler == nil {
 		return nil, nil, fmt.Errorf("active credential vault handler is required")
 	}
-	return startActiveSocketServer(func(w http.ResponseWriter, _ *http.Request) { activeHandler(w) }, nil, socketPath, socketGID)
+	return startActiveSocketServer(func(w http.ResponseWriter, _ *http.Request) { activeHandler(w) }, nil, nil, socketPath, socketGID)
 }
 
 // StartActiveSocketServerRequestAware passes the request to active-vault
@@ -49,12 +49,24 @@ func StartActiveSocketServerRequestAware(
 	if activeHandler == nil {
 		return nil, nil, fmt.Errorf("active credential vault handler is required")
 	}
-	return startActiveSocketServer(activeHandler, resolveHandler, socketPath, socketGID)
+	return startActiveSocketServer(activeHandler, resolveHandler, nil, socketPath, socketGID)
+}
+
+// StartFastSandboxActiveSocketServer also serves the subject receiver's private
+// per-request HTTP origin checks when originHandler is set.
+func StartFastSandboxActiveSocketServer(
+	activeHandler func(http.ResponseWriter, *http.Request),
+	resolveHandler, originHandler http.Handler, socketPath string, socketGID int,
+) (*http.Server, func(context.Context) error, error) {
+	if activeHandler == nil {
+		return nil, nil, fmt.Errorf("active credential vault handler is required")
+	}
+	return startActiveSocketServer(activeHandler, resolveHandler, originHandler, socketPath, socketGID)
 }
 
 func startActiveSocketServer(
 	activeHandler func(http.ResponseWriter, *http.Request),
-	resolveHandler http.Handler,
+	resolveHandler, originHandler http.Handler,
 	socketPath string,
 	socketGID int,
 ) (*http.Server, func(context.Context) error, error) {
@@ -123,7 +135,15 @@ func startActiveSocketServer(
 		resolveHandler.ServeHTTP(w, r)
 	})
 
+	if originHandler != nil {
+		mux.Handle("POST /credential-vault/_http-origin", originHandler)
+	}
 	srv := &http.Server{Handler: mux}
+	if originHandler != nil {
+		srv.ConnContext = func(ctx context.Context, conn net.Conn) context.Context {
+			return context.WithValue(ctx, activePeerKey{}, activeSocketPID(conn))
+		}
+	}
 	errCh := make(chan error, 1)
 	go func() {
 		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -149,4 +169,12 @@ func startActiveSocketServer(
 		return nil
 	}
 	return srv, cleanup, nil
+}
+
+type activePeerKey struct{}
+
+// ActiveSocketPeerPID is set by the private Unix listener at accept. Zero means unknown.
+func ActiveSocketPeerPID(ctx context.Context) int {
+	pid, _ := ctx.Value(activePeerKey{}).(int)
+	return pid
 }

@@ -179,6 +179,8 @@ class Commands(Protocol):
 
         Raises:
             SandboxException: if the operation fails.
+            SandboxInternalException: if the session stream ends normally without a
+                completion or execution error event. Handlers may have received partial output.
         """
         ...
 
