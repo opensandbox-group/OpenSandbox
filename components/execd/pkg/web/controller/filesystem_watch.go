@@ -100,6 +100,9 @@ func (c *FilesystemController) WatchFiles(admitted *binding.Snapshot) {
 		return
 	}
 	defer watchStreams.Release(1)
+	if c.refuseChangedAccess(admitted) {
+		return
+	}
 
 	w, err := watch.New(req.root, watch.Options{
 		Recursive: req.recursive,
@@ -120,7 +123,22 @@ func (c *FilesystemController) WatchFiles(admitted *binding.Snapshot) {
 		return
 	}
 	defer w.Close()
+	// Access may have changed while the watches were being added; after this
+	// point, cancelOnAccessChange ends the stream instead.
+	if c.refuseChangedAccess(admitted) {
+		return
+	}
 	c.streamWatch(w, req, admitted)
+}
+
+// refuseChangedAccess answers 401 when the runtime binding no longer admits
+// what admitted did.
+func (c *FilesystemController) refuseChangedAccess(admitted *binding.Snapshot) bool {
+	if admitted.SameAccess(binding.CurrentSnapshot()) {
+		return false
+	}
+	c.RespondError(http.StatusUnauthorized, model.ErrorCodeRuntimeError, "Unauthorized: "+errAccessChanged.Error())
+	return true
 }
 
 func (c *FilesystemController) parseWatchRequest() (watchRequest, bool) {
@@ -184,10 +202,19 @@ func (c *FilesystemController) streamWatch(w *watch.Watcher, req watchRequest, a
 	// A client that stopped reading would hold a write, and with it the
 	// stream's slot and directory budget, past the end of the stream. The
 	// grace period lets a client that is reading get the final event.
+	// Returning waits for the deadline to be set: gin reuses the context
+	// once the handler returns.
+	rc := http.NewResponseController(c.ctx.Writer)
+	deadlineSet := make(chan struct{})
 	stopWrites := context.AfterFunc(ctx, func() {
-		_ = http.NewResponseController(c.ctx.Writer).SetWriteDeadline(time.Now().Add(watchFinalWriteTimeout))
+		defer close(deadlineSet)
+		_ = rc.SetWriteDeadline(time.Now().Add(watchFinalWriteTimeout))
 	})
-	defer stopWrites()
+	defer func() {
+		if !stopWrites() {
+			<-deadlineSet
+		}
+	}()
 
 	c.setupSSEResponse()
 	c.writeWatchEvent(model.FilesystemWatchEvent{

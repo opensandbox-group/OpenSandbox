@@ -21,18 +21,22 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/alibaba/opensandbox/execd/pkg/binding"
@@ -152,7 +156,7 @@ func TestWatchFilesRejectsBadRequests(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl, rec := newFilesystemController(t, http.MethodGet, "/files/watch?"+tc.query.Encode(), nil)
-			ctrl.WatchFiles(nil)
+			ctrl.WatchFiles(binding.CurrentSnapshot())
 			require.Equal(t, tc.status, rec.Code, rec.Body.String())
 			var resp model.ErrorResponse
 			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
@@ -165,7 +169,7 @@ func TestWatchFilesRejectsBadRequests(t *testing.T) {
 func TestWatchFilesDisabled(t *testing.T) {
 	setWatchLimits(t, 0, 16)
 	ctrl, rec := newFilesystemController(t, http.MethodGet, "/files/watch?path="+url.QueryEscape(t.TempDir()), nil)
-	ctrl.WatchFiles(nil)
+	ctrl.WatchFiles(binding.CurrentSnapshot())
 	require.Equal(t, http.StatusNotImplemented, rec.Code)
 }
 
@@ -186,6 +190,40 @@ func TestWatchFilesStreamsFilteredChanges(t *testing.T) {
 	require.NoError(t, os.Remove(root))
 	require.Equal(t, model.FilesystemWatchEvent{Type: "remove", Path: root, IsDir: new(true)}, nextWatchEvent(t, events))
 	requireWatchEnded(t, events)
+}
+
+// A stream that ends on its own must be done with the request before the
+// handler returns: gin hands the context to the next request on the server.
+// Run with -race.
+func TestWatchFilesReleasesRequestWhenStreamEnds(t *testing.T) {
+	// With one P, the handler usually returns before the goroutines it left
+	// behind get to run, which is when they would touch the reused context.
+	procs := runtime.GOMAXPROCS(1)
+	t.Cleanup(func() { runtime.GOMAXPROCS(procs) })
+	const clients = 8
+	setWatchLimits(t, clients, 4*clients)
+	server := newWatchServer(t)
+	var wg sync.WaitGroup
+	for range clients {
+		wg.Go(func() {
+			for range 10 {
+				root := filepath.Join(t.TempDir(), "root")
+				if !assert.NoError(t, os.Mkdir(root, 0o755)) {
+					return
+				}
+				resp, err := server.Client().Get(server.URL + "/files/watch?" + url.Values{"path": {root}}.Encode())
+				if !assert.NoError(t, err) {
+					return
+				}
+				// The root goes away, so the stream ends on its own.
+				assert.NoError(t, os.Remove(root))
+				_, err = io.Copy(io.Discard, resp.Body)
+				assert.NoError(t, err)
+				_ = resp.Body.Close()
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func TestWatchFilesLimitsStreams(t *testing.T) {
@@ -220,7 +258,7 @@ func TestWatchFilesLimitsDirectories(t *testing.T) {
 	root := t.TempDir()
 	require.NoError(t, os.Mkdir(filepath.Join(root, "sub"), 0o755))
 	ctrl, rec := newFilesystemController(t, http.MethodGet, "/files/watch?recursive=true&path="+url.QueryEscape(root), nil)
-	ctrl.WatchFiles(nil)
+	ctrl.WatchFiles(binding.CurrentSnapshot())
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
 }
 
@@ -244,6 +282,21 @@ func TestWatchFilesEndsWhenAccessChanges(t *testing.T) {
 	binding.Apply(&initial)
 	require.Equal(t, model.FilesystemWatchEvent{Type: "error", Error: errAccessChanged.Error()}, nextWatchEvent(t, events))
 	requireWatchEnded(t, events)
+}
+
+// A request admitted before access changed starts no stream.
+func TestWatchFilesRefusesRequestAdmittedBeforeAccessChange(t *testing.T) {
+	setWatchLimits(t, 4, 16)
+	initial := binding.RuntimeBinding{SandboxID: "sandbox", Generation: 1}
+	previous := binding.Apply(&initial)
+	t.Cleanup(func() { binding.Apply(previous) })
+	admitted := binding.CurrentSnapshot()
+	binding.Apply(&binding.RuntimeBinding{SandboxID: "other", Generation: 1})
+
+	ctrl, rec := newFilesystemController(t, http.MethodGet, "/files/watch?path="+url.QueryEscape(t.TempDir()), nil)
+	ctrl.WatchFiles(admitted)
+
+	require.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
 }
 
 // Events already queued when access changes are not delivered.
