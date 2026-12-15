@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -251,6 +252,243 @@ func TestFastSandboxCredentialBoundVaultWriteACK(t *testing.T) {
 	}
 }
 
+func TestFastSandboxCredentialBoundVaultWriteCoalescedAndConcurrent(t *testing.T) {
+	t.Run("coalesced-with-policy-update", func(t *testing.T) {
+		s, h, fault := metricsSnapshotHarness(t, "", "", 100*time.Millisecond)
+		const targetUID, r2, a2 = "vault-coalesce", "r2", "a2"
+		require.Equal(t, 200, doAction(t, s, bindBody(t, targetUID, "10.0.0.9", r2, a2, 1, vaultAllowPolicy())).Code)
+		waitSubjectInstalled(t, h, lifecycleTarget(t, targetUID, r2, a2), latestSubjectSnapshot(t, s, targetUID))
+		// Hold the drain worker on another subject so targetUID's Vault and Policy updates coalesce in queue.
+		require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+		awaitMetricsFault(t, fault.reached, "blocker subject Commit")
+
+		vaultDone := make(chan int, 1)
+		go func() {
+			vaultDone <- doVault(t, s, http.MethodPost, targetUID, vaultCredential(), "").Code
+		}()
+		subj := subject.FromSandboxUID(targetUID)
+		require.Eventually(t, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.subjectDrain.queue.installs[subj] != nil && s.subjectDrain.snapshots[subj].vaultRevision == 1
+		}, 5*time.Second, 5*time.Millisecond)
+
+		// Supersede the queued Vault snapshot with a concurrent NetworkPolicy update.
+		require.Equal(t, 200, doPolicy(t, s, http.MethodPut, targetUID, policyPutDoc(*vaultAllowPolicy(), 0, false, false), "").Code)
+		select {
+		case code := <-vaultDone:
+			t.Fatalf("Vault write returned %d before coalesced install was confirmed", code)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(fault.release)
+		select {
+		case code := <-vaultDone:
+			require.Equal(t, http.StatusCreated, code)
+		case <-time.After(5 * time.Second):
+			t.Fatal("Vault write did not complete after coalesced install")
+		}
+		installed := checkMutationInstalled(t, s, h, targetUID, r2, a2)
+		require.EqualValues(t, 1, installed.VaultRevision)
+		require.EqualValues(t, 2, installed.PolicyEpoch)
+	})
+
+	t.Run("coalesced-put-then-delete-with-revision-reset", func(t *testing.T) {
+		s, h, fault := metricsSnapshotHarness(t, "", "", 100*time.Millisecond)
+		const targetUID, r2, a2 = "vault-del-coalesce", "r2", "a2"
+		require.Equal(t, 200, doAction(t, s, bindBody(t, targetUID, "10.0.0.9", r2, a2, 1, vaultAllowPolicy())).Code)
+		waitSubjectInstalled(t, h, lifecycleTarget(t, targetUID, r2, a2), latestSubjectSnapshot(t, s, targetUID))
+		require.Equal(t, 201, doVault(t, s, http.MethodPost, targetUID, vaultCredential(), "").Code)
+		// Block the worker on another subject, then coalesce PUT (rev 2) -> DELETE (rev 0).
+		require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+		awaitMetricsFault(t, fault.reached, "blocker subject Commit")
+
+		subj := subject.FromSandboxUID(targetUID)
+		putDone := make(chan int, 1)
+		go func() { putDone <- doVault(t, s, http.MethodPut, targetUID, vaultPut("1"), "").Code }()
+		require.Eventually(t, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.subjectDrain.queue.installs[subj] != nil && s.subjectDrain.snapshots[subj].vaultRevision == 2
+		}, 5*time.Second, 5*time.Millisecond)
+
+		delDone := make(chan int, 1)
+		go func() { delDone <- doVault(t, s, http.MethodDelete, targetUID, "", "").Code }()
+		require.Eventually(t, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.subjectDrain.queue.installs[subj] != nil && s.subjectDrain.snapshots[subj].vaultRevision == 0
+		}, 5*time.Second, 5*time.Millisecond)
+
+		close(fault.release)
+		require.Equal(t, http.StatusOK, <-putDone)
+		require.Equal(t, http.StatusNoContent, <-delDone)
+		installed := checkMutationInstalled(t, s, h, targetUID, r2, a2)
+		require.Zero(t, installed.VaultRevision)
+	})
+
+	t.Run("superseded-after-install-before-recheck", func(t *testing.T) {
+		s, _, _ := fastSandboxTestServer(t)
+		o := subjectTestOwner(t)
+		o.cfg.tlsAdmission = true
+		launch, configs := subjectAddonLauncher(t, o)
+		child, err := o.launch(context.Background(), mitmproxy.Config{}, launch)
+		require.NoError(t, err)
+		o.attach(s, child)
+		t.Cleanup(o.stopDrain)
+		h := (*configs)[0].SubjectRevisionIPC
+
+		require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+		waitSubjectInstalled(t, h, lifecycleTarget(t, testUID, testFenceR, testFenceA), latestSubjectSnapshot(t, s, testUID))
+
+		subj := subject.FromSandboxUID(testUID)
+		fence := subject.Fencing{RuntimeInstanceID: testFenceR, AttachmentID: testFenceA}
+		s.mu.Lock()
+		first := s.recordSubjectSnapshotLocked(subj, fence)
+		s.mu.Unlock()
+		require.True(t, s.awaitVaultWriteACK(context.Background(), first))
+
+		// Replace d.snapshots[subj] with an unacknowledged newer policy snapshot
+		// before awaitVaultWriteACK runs for first.
+		s.mu.Lock()
+		s.subjectDrain.snapshots[subj] = &fastSandboxSubjectSnapshot{seq: first.snapshot.seq + 1, policyEpoch: 99}
+		s.mu.Unlock()
+		require.True(t, s.awaitVaultWriteACK(context.Background(), first))
+	})
+
+	t.Run("concurrent-policy-and-vault-updates-zero-503", func(t *testing.T) {
+		s, _, _ := fastSandboxTestServer(t)
+		o := subjectTestOwner(t)
+		o.cfg.tlsAdmission = true
+		launch, configs := subjectAddonLauncher(t, o)
+		child, err := o.launch(context.Background(), mitmproxy.Config{}, launch)
+		require.NoError(t, err)
+		o.attach(s, child)
+		t.Cleanup(o.stopDrain)
+		h := (*configs)[0].SubjectRevisionIPC
+
+		require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+		waitSubjectInstalled(t, h, lifecycleTarget(t, testUID, testFenceR, testFenceA), latestSubjectSnapshot(t, s, testUID))
+		require.Equal(t, 201, doVault(t, s, http.MethodPost, testUID, vaultCredential(), "").Code)
+
+		const rounds = 20
+		policyErrs := make(chan int, rounds)
+		vaultErrs := make(chan int, rounds)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for range rounds {
+				rec := doPolicy(t, s, http.MethodPut, testUID, policyPutDoc(*vaultAllowPolicy(), 0, false, false), "")
+				if rec.Code != http.StatusOK {
+					policyErrs <- rec.Code
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range rounds {
+				rec := doVault(t, s, http.MethodPut, testUID, vaultFullBody(), "")
+				if rec.Code != http.StatusOK {
+					vaultErrs <- rec.Code
+				}
+			}
+		}()
+		wg.Wait()
+		close(policyErrs)
+		close(vaultErrs)
+		for code := range policyErrs {
+			t.Errorf("unexpected policy PUT status: %d", code)
+		}
+		for code := range vaultErrs {
+			t.Errorf("unexpected vault PUT status: %d", code)
+		}
+		checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA)
+	})
+
+	t.Run("unload-and-suspend-still-return-503", func(t *testing.T) {
+		s, h, fault := metricsSnapshotHarness(t, "", "", 100*time.Millisecond)
+		const unloadUID, suspendUID = "vault-unload", "vault-suspend"
+		require.Equal(t, 200, doAction(t, s, bindBody(t, unloadUID, "10.0.0.8", "r2", "a2", 1, vaultAllowPolicy())).Code)
+		require.Equal(t, 200, doAction(t, s, bindBody(t, suspendUID, "10.0.0.9", "r3", "a3", 1, vaultAllowPolicy())).Code)
+		waitSubjectInstalled(t, h, lifecycleTarget(t, unloadUID, "r2", "a2"), latestSubjectSnapshot(t, s, unloadUID))
+		waitSubjectInstalled(t, h, lifecycleTarget(t, suspendUID, "r3", "a3"), latestSubjectSnapshot(t, s, suspendUID))
+		require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+		awaitMetricsFault(t, fault.reached, "blocker subject Commit")
+
+		unloadDone := make(chan int, 1)
+		go func() { unloadDone <- doVault(t, s, http.MethodPost, unloadUID, vaultCredential(), "").Code }()
+		suspendDone := make(chan int, 1)
+		go func() { suspendDone <- doVault(t, s, http.MethodPost, suspendUID, vaultCredential(), "").Code }()
+		uSubj, sSubj := subject.FromSandboxUID(unloadUID), subject.FromSandboxUID(suspendUID)
+		require.Eventually(t, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.subjectDrain.queue.installs[uSubj] != nil && s.subjectDrain.queue.installs[sSubj] != nil
+		}, 5*time.Second, 5*time.Millisecond)
+
+		require.Equal(t, 200, doAction(t, s, removeBody(t, unloadUID, "r2", "a2")).Code)
+		s.mu.Lock()
+		entry := s.vaults[sSubj]
+		entry.vaultStateUnknown = true
+		s.setSubjectVaultEntryLocked(sSubj, entry)
+		s.mu.Unlock()
+
+		select {
+		case code := <-unloadDone:
+			require.Equal(t, http.StatusServiceUnavailable, code)
+		case <-time.After(time.Second):
+			t.Fatal("unloaded Vault write did not fail promptly")
+		}
+		select {
+		case code := <-suspendDone:
+			require.Equal(t, http.StatusServiceUnavailable, code)
+		case <-time.After(time.Second):
+			t.Fatal("suspended Vault write did not fail promptly")
+		}
+		close(fault.release)
+	})
+
+	t.Run("rejected-install-returns-503-promptly", func(t *testing.T) {
+		s, _, _ := fastSandboxTestServer(t)
+		require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+		require.Equal(t, 201, doVault(t, s, http.MethodPost, testUID, vaultCredential(), "").Code)
+
+		o := subjectTestOwner(t)
+		launch, configs := subjectAddonLauncher(t, o)
+		_, err := o.launch(context.Background(), mitmproxy.Config{}, launch)
+		require.NoError(t, err)
+		h := (*configs)[0].SubjectRevisionIPC
+		fault, proxy := startSnapshotFaultForUID(t, h, testUID, "revision_rejected", "vault-write")
+		proxy.TLSAdmission = true
+		client, err := revision.NewSubjectLifecycleClient(proxy.SocketPath, proxy.SessionToken, proxy.ControlGeneration)
+		require.NoError(t, err)
+		readinessDrain(t, s)
+		s.policyCommitMu.Lock()
+		s.recordBindingSnapshot(subject.FromSandboxUID(testUID), subject.Fencing{RuntimeInstanceID: testFenceR, AttachmentID: testFenceA})
+		s.policyCommitMu.Unlock()
+		s.publishSubjectClient(client, proxy)
+		checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA)
+
+		done := make(chan int, 1)
+		go func() { done <- doVault(t, s, http.MethodDelete, testUID, "", "").Code }()
+		select {
+		case <-fault.retryReached:
+		case <-time.After(5 * time.Second):
+			t.Fatal("receiver did not receive the Vault delete snapshot")
+		}
+		started := time.Now()
+		close(fault.retryRelease)
+		select {
+		case code := <-done:
+			require.Equal(t, http.StatusServiceUnavailable, code)
+			require.Less(t, time.Since(started), subjectLifecycleDeadline, "terminal rejection must wake waiters promptly without waiting for deadline")
+		case <-time.After(5 * time.Second):
+			t.Fatal("rejected Vault write did not return")
+		}
+	})
+}
+
 func TestFastSandboxSubjectSnapshotMutationActivation(t *testing.T) {
 	s, _, _, _, configs := snapshotDrainHarness(t)
 	h := (*configs)[0].SubjectRevisionIPC
@@ -377,7 +615,7 @@ func TestFastSandboxSubjectSnapshotMutationImports(t *testing.T) {
 			if when == "before-set" {
 				s.mu.Lock()
 				require.Empty(t, s.subjectDrain.snapshots)
-				require.Empty(t, s.subjectDrain.queue)
+				require.Empty(t, s.subjectDrain.queue.contents())
 				s.mu.Unlock()
 				waitSubjectKnown(t, h, lifecycleTarget(t, testUID, testFenceR, testFenceA), false)
 				set()
@@ -414,7 +652,7 @@ func TestFastSandboxSubjectSnapshotMutationCoalesce(t *testing.T) {
 	want := committedMutationSnapshot(t, s, testUID)
 	require.NotEqual(t, first.payload, want.payload)
 	s.mu.Lock()
-	queued := append([]fastSandboxSubjectIntent(nil), s.subjectDrain.queue...)
+	queued := s.subjectDrain.queue.contents()
 	s.mu.Unlock()
 	require.Len(t, queued, 1)
 	requireSnapshotContent(t, want, queued[0].snapshot)

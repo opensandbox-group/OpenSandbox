@@ -174,6 +174,7 @@ kubectl_get() {
     case "$*" in
         *manifestRef*) [[ "$LANE" == native ]] && printf 's3://snapshot' || printf 'oci://snapshot' ;;
         *spec.resources.limits.memory*) printf '768Mi' ;;
+        *spec.resources.limits.cpu*) printf '2' ;;
         *) printf 'RootfsOnly' ;;
     esac
 }
@@ -244,6 +245,8 @@ trap 'on_error test' ERR
                     calls = self.calls.read_text()
                     if lane == "native":
                         self.assertIn("memory-only restore", calls)
+                    else:
+                        self.assertIn("sandbox create --snapshot-id snapshot --timeout 1h --inherit-snapshot-resources", calls)
                     self.assertLess(calls.index("get sandbox restored"), calls.index("sandbox pause"))
                     self.assertLess(calls.index("get sandbox restored"), calls.index("sandbox kill"))
 

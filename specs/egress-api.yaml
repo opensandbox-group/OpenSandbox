@@ -673,8 +673,9 @@ components:
         - `exchange`: no local material. Egress resolves header sets per
           request from a header-resolver service addressed by `endpoint`.
           Supported endpoint forms are `unix:///absolute/path` (HTTP over a
-          Unix domain socket) and `https://host[:port]` (TLS); anything else
-          is rejected with 400.
+          Unix domain socket), `https://host[:port][/prefix]` (TLS), and
+          loopback-only `http://` (`localhost`, `127.0.0.1`, or `[::1]`);
+          anything else is rejected with 400.
 
         Fields of the other kind must be absent; for example `value` together
         with `type: exchange` is rejected with 400.
@@ -746,7 +747,7 @@ components:
         - `apiKey`: `type: apiKey` plus `name` and `credential`.
         - `customHeaders`: `type: customHeaders` plus `headers`.
         - `passthrough`: `type: passthrough`, no credential reference.
-        - typeless exchange: `type` omitted with only `credential` set. The
+        - typeless exchange: `type` omitted with `credential` set. The
           referenced credential must be exchange-sourced; egress resolves the
           header set per request from the credential's endpoint.
 
@@ -776,6 +777,10 @@ components:
           items:
             $ref: '#/components/schemas/CustomHeaderEntry'
           description: Static header set. Required for `customHeaders`; must be absent otherwise.
+        bodyDigest:
+          type: string
+          enum: [sha256]
+          description: Optional. Typeless exchange auth only. Resolve after buffering a fixed-length body up to 1 MiB and send the SHA-256 digest of its forwarded bytes.
         substitutions:
           type: array
           items:
@@ -816,7 +821,7 @@ components:
       additionalProperties: false
     CredentialAuthMetadata:
       type: object
-      description: Sanitized auth shape — `type` (plus `name` for `apiKey`) for static kinds; `credential` only for the typeless exchange form.
+      description: Sanitized auth shape — `type` (plus `name` for `apiKey`) for static kinds; `credential` and optional `bodyDigest` for the typeless exchange form.
       properties:
         type:
           type: string
@@ -824,4 +829,8 @@ components:
           type: string
         credential:
           type: string
+        bodyDigest:
+          type: string
+          enum: [sha256]
+          description: Configured digest mode for typeless exchange auth.
       additionalProperties: false

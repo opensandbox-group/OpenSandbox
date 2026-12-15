@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+from typing import Literal
 
 import httpx
 import pytest
@@ -24,22 +25,31 @@ from opensandbox.adapters.egress_adapter import EgressAdapter
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import SandboxApiException
-from opensandbox.models.sandboxes import SandboxEndpoint
+from opensandbox.models.sandboxes import CredentialAuth, SandboxEndpoint
 from opensandbox.sync.adapters.egress_adapter import EgressAdapterSync
 
 
 class _CredentialVaultAsyncTransport(httpx.AsyncBaseTransport):
-    def __init__(self, post_response: dict | None = None) -> None:
+    def __init__(self, vault_state: dict | None = None) -> None:
         self.requests: list[httpx.Request] = []
-        self._post_response = post_response
+        self._vault_state = vault_state
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if (
+            request.url.path == "/credential-vault"
+            and request.method in {"POST", "GET"}
+            and self._vault_state is not None
+        ):
+            return httpx.Response(
+                201 if request.method == "POST" else 200,
+                json=self._vault_state,
+                request=request,
+            )
         if request.method == "POST" and request.url.path == "/credential-vault":
             return httpx.Response(
                 201,
-                json=self._post_response
-                or {
+                json={
                     "revision": 1,
                     "credentials": [
                         {"name": "gitlab-token", "sourceType": "inline", "revision": 1}
@@ -170,12 +180,15 @@ def test_sync_credential_vault_get_and_delete() -> None:
 
 
 @pytest.mark.asyncio
-async def test_async_credential_vault_exchange_round_trip() -> None:
-    """OSEP-0025: exchange sources and typeless auth serialize losslessly and
-    the sanitized typeless read shape (credential reference, no `type`) parses
-    without surfacing a `type: null`."""
+@pytest.mark.parametrize("body_digest", [None, "sha256"], ids=["omitted", "sha256"])
+async def test_async_credential_vault_exchange_round_trip(
+    body_digest: Literal["sha256"] | None,
+) -> None:
+    expected_auth = {"credential": "spi-signer"}
+    if body_digest is not None:
+        expected_auth["bodyDigest"] = body_digest
     transport = _CredentialVaultAsyncTransport(
-        post_response={
+        vault_state={
             "revision": 1,
             "credentials": [
                 {"name": "spi-signer", "sourceType": "exchange", "revision": 1}
@@ -184,7 +197,7 @@ async def test_async_credential_vault_exchange_round_trip() -> None:
                 {
                     "name": "internal-api",
                     "revision": 1,
-                    "auth": {"credential": "spi-signer"},
+                    "auth": expected_auth,
                     "match": {"hosts": ["*.internal.example.com"]},
                 }
             ],
@@ -206,7 +219,7 @@ async def test_async_credential_vault_exchange_round_trip() -> None:
             {
                 "name": "internal-api",
                 "match": {"hosts": ["*.internal.example.com"]},
-                "auth": {"credential": "spi-signer"},
+                "auth": expected_auth.copy(),
             }
         ],
     )
@@ -216,14 +229,26 @@ async def test_async_credential_vault_exchange_round_trip() -> None:
         "name": "spi-signer",
         "source": {"type": "exchange", "endpoint": "unix:///run/spi/spi.sock"},
     }
-    assert post_body["bindings"][0]["auth"] == {"credential": "spi-signer"}
-    assert "type" not in post_body["bindings"][0]["auth"]
+    assert post_body["bindings"][0]["auth"] == expected_auth
 
-    assert state.credentials[0] is not None
     assert state.credentials[0].source_type == "exchange"
-    typeless = state.bindings[0].auth
-    assert typeless is not None
-    assert typeless.credential == "spi-signer"
-    dumped = typeless.model_dump(by_alias=True, exclude_none=True)
-    assert dumped == {"credential": "spi-signer"}
-    assert "type" not in dumped
+    read_state = await adapter.get()
+    assert [request.method for request in transport.requests] == ["POST", "GET"]
+    for result in (state, read_state):
+        typeless = result.bindings[0].auth
+        assert typeless is not None
+        assert typeless.body_digest == body_digest
+        assert typeless.model_dump(by_alias=True, exclude_none=True) == expected_auth
+
+
+@pytest.mark.parametrize(
+    "auth",
+    [
+        {"credential": "spi-signer", "bodyDigest": "sha512"},
+        {"type": "bearer", "credential": "token", "bodyDigest": "sha256"},
+    ],
+    ids=["unsupported-digest", "static-auth"],
+)
+def test_credential_auth_rejects_unsupported_body_digest(auth: dict[str, str]) -> None:
+    with pytest.raises(ValueError, match=r"bodyDigest|body_digest"):
+        CredentialAuth.model_validate(auth)

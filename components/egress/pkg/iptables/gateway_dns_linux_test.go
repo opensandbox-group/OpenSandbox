@@ -76,7 +76,7 @@ func TestGatewayDNSRedirectKernelPrivateNS(t *testing.T) {
 
 	assertGatewayDNSTableMissing(t, ctx)
 	t.Cleanup(func() {
-		if err := ReplaceGatewayDNSRedirects(context.Background(), nil, 15353); err != nil {
+		if err := RemoveGatewayDNSRedirects(context.Background()); err != nil {
 			t.Errorf("remove gateway DNS test table during cleanup: %v", err)
 		}
 	})
@@ -87,51 +87,57 @@ func TestGatewayDNSRedirectKernelPrivateNS(t *testing.T) {
 	ipv6 := netip.MustParseAddr("fd00::1")
 	mappedGW1 := netip.MustParseAddr("::ffff:10.0.0.1")
 
-	// The first real install begins with no table and exercises the production
-	// missing-table retry, not just rule parsing in a fake runner.
+	require.NoError(t, EnsureGatewayDNSRedirectTable(context.Background(), 15353))
+	assertGatewayDNSKernelState(t, ctx, nil)
+
 	require.NoError(t, ReplaceGatewayDNSRedirects(context.Background(), []netip.Addr{gw1}, 15353))
-	assertGatewayDNSKernelRules(t, ctx, []netip.Addr{gw1})
+	assertGatewayDNSKernelState(t, ctx, []netip.Addr{gw1})
 
 	wantShared := []netip.Addr{gw1, gw1PrefixNeighbor, ipv6, gw1PrefixNeighbor, mappedGW1}
 	require.NoError(t, ReplaceGatewayDNSRedirects(context.Background(), wantShared, 15353))
-	assertGatewayDNSKernelRules(t, ctx, wantShared)
+	assertGatewayDNSKernelState(t, ctx, wantShared)
 
 	remaining := []netip.Addr{gw1PrefixNeighbor, ipv6}
 	require.NoError(t, ReplaceGatewayDNSRedirects(context.Background(), remaining, 15353))
-	assertGatewayDNSKernelRules(t, ctx, remaining)
+	assertGatewayDNSKernelState(t, ctx, remaining)
 
 	rebound := []netip.Addr{gw1PrefixNeighbor, gw3, ipv6}
 	require.NoError(t, ReplaceGatewayDNSRedirects(context.Background(), rebound, 15353))
-	assertGatewayDNSKernelRules(t, ctx, rebound)
+	assertGatewayDNSKernelState(t, ctx, rebound)
 	require.NoError(t, ReplaceGatewayDNSRedirects(context.Background(), rebound, 15353), "replay of the same complete set")
-	assertGatewayDNSKernelRules(t, ctx, rebound)
+	assertGatewayDNSKernelState(t, ctx, rebound)
 
+	// Empty desired set flushes the gateway sets while keeping the NAT hook resident.
 	require.NoError(t, ReplaceGatewayDNSRedirects(context.Background(), nil, 15353))
+	assertGatewayDNSKernelState(t, ctx, nil)
+	require.NoError(t, ReplaceGatewayDNSRedirects(context.Background(), []netip.Addr{gw1}, 15353))
+	assertGatewayDNSKernelState(t, ctx, []netip.Addr{gw1})
+
+	// Explicit removal deletes the table; a subsequent replace self-heals.
+	require.NoError(t, RemoveGatewayDNSRedirects(context.Background()))
 	assertGatewayDNSTableMissing(t, ctx)
-	require.NoError(t, ReplaceGatewayDNSRedirects(context.Background(), nil, 15353), "empty desired set is idempotent when the table is absent")
+	require.NoError(t, RemoveGatewayDNSRedirects(context.Background()), "remove is idempotent when the table is absent")
 	assertGatewayDNSTableMissing(t, ctx)
+	require.NoError(t, ReplaceGatewayDNSRedirects(context.Background(), []netip.Addr{gw1}, 15353))
+	assertGatewayDNSKernelState(t, ctx, []netip.Addr{gw1})
 }
 
-func assertGatewayDNSKernelRules(t *testing.T, ctx context.Context, gateways []netip.Addr) {
+func assertGatewayDNSKernelState(t *testing.T, ctx context.Context, gateways []netip.Addr) {
 	t.Helper()
-	actual, output, err := readGatewayDNSKernelRules(ctx)
+	actualRules, actualAddrs, output, err := readGatewayDNSKernelState(ctx)
 	require.NoError(t, err, "%s", output)
-	want := make(map[string]int, len(gateways)*2)
-	unique := make(map[netip.Addr]struct{}, len(gateways))
+	wantRules := map[string]int{
+		fmt.Sprintf("ip daddr @%s udp dport 53 redirect to :15353", gatewayDNSV4Set):  1,
+		fmt.Sprintf("ip daddr @%s tcp dport 53 redirect to :15353", gatewayDNSV4Set):  1,
+		fmt.Sprintf("ip6 daddr @%s udp dport 53 redirect to :15353", gatewayDNSV6Set): 1,
+		fmt.Sprintf("ip6 daddr @%s tcp dport 53 redirect to :15353", gatewayDNSV6Set): 1,
+	}
+	require.Equal(t, wantRules, actualRules, "actual nft table:\n%s", output)
+	wantAddrs := make(map[netip.Addr]struct{}, len(gateways))
 	for _, gateway := range gateways {
-		unique[gateway.Unmap()] = struct{}{}
+		wantAddrs[gateway.Unmap()] = struct{}{}
 	}
-	for gateway := range unique {
-		family := "ip6"
-		if gateway.Is4() {
-			family = "ip"
-		}
-		for _, protocol := range []string{"udp", "tcp"} {
-			rule := fmt.Sprintf("%s daddr %s %s dport 53 redirect to :15353", family, gateway, protocol)
-			want[rule] = 1
-		}
-	}
-	require.Equal(t, want, actual, "actual nft table:\n%s", output)
+	require.Equal(t, wantAddrs, actualAddrs, "actual nft table:\n%s", output)
 	t.Logf("actual nft table:\n%s", output)
 }
 
@@ -143,18 +149,44 @@ func assertGatewayDNSTableMissing(t *testing.T, ctx context.Context) {
 	require.Contains(t, string(output), gatewayDNSNftTable, "ENOENT output must identify the requested DNS table")
 }
 
-func readGatewayDNSKernelRules(ctx context.Context) (map[string]int, []byte, error) {
+func readGatewayDNSKernelState(ctx context.Context) (map[string]int, map[netip.Addr]struct{}, []byte, error) {
 	output, err := exec.CommandContext(ctx, "nft", "-n", "list", "table", "inet", gatewayDNSNftTable).CombinedOutput()
 	if err != nil {
-		return nil, output, fmt.Errorf("list gateway DNS nft table: %w", err)
+		return nil, nil, output, fmt.Errorf("list gateway DNS nft table: %w", err)
 	}
 
 	rules := make(map[string]int)
+	addrs := make(map[netip.Addr]struct{})
 	inGatewayChain := false
+	inGatewaySet := false
 	chains := 0
 	chainHeader := make([]string, 0, 2)
 	for _, raw := range strings.Split(string(output), "\n") {
 		line := strings.TrimSpace(raw)
+		if strings.HasPrefix(line, "set ") && strings.HasSuffix(line, " {") {
+			inGatewaySet = line == "set "+gatewayDNSV4Set+" {" || line == "set "+gatewayDNSV6Set+" {"
+			continue
+		}
+		if inGatewaySet {
+			if line == "}" {
+				inGatewaySet = false
+				continue
+			}
+			if idx := strings.Index(line, "elements = {"); idx >= 0 {
+				rest := line[idx+len("elements = {"):]
+				rest = strings.TrimSuffix(strings.TrimSpace(rest), "}")
+				for _, tok := range strings.Split(rest, ",") {
+					if s := strings.TrimSpace(tok); s != "" {
+						a, parseErr := netip.ParseAddr(s)
+						if parseErr != nil {
+							return nil, nil, output, fmt.Errorf("parse gateway set addr %q: %w", s, parseErr)
+						}
+						addrs[a.Unmap()] = struct{}{}
+					}
+				}
+			}
+			continue
+		}
 		if strings.HasPrefix(line, "chain ") && strings.HasSuffix(line, " {") {
 			chains++
 			inGatewayChain = line == "chain gw {"
@@ -178,12 +210,12 @@ func readGatewayDNSKernelRules(ctx context.Context) (map[string]int, []byte, err
 		rules[line]++
 	}
 	if chains != 1 {
-		return nil, output, fmt.Errorf("expected exactly one gateway DNS chain, got %d", chains)
+		return nil, nil, output, fmt.Errorf("expected exactly one gateway DNS chain, got %d", chains)
 	}
 	if !equalGatewayDNSChainHeader(chainHeader) {
-		return nil, output, fmt.Errorf("unexpected gateway DNS chain header: %q", chainHeader)
+		return nil, nil, output, fmt.Errorf("unexpected gateway DNS chain header: %q", chainHeader)
 	}
-	return rules, output, nil
+	return rules, addrs, output, nil
 }
 
 func equalGatewayDNSChainHeader(header []string) bool {

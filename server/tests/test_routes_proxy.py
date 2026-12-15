@@ -399,9 +399,8 @@ def test_proxy_openapi_describes_transparent_responses(
     for status_code in ("default", "200"):
         assert responses[status_code]["description"]
         assert responses[status_code]["content"] == {"*/*": {}}
-    assert responses["422"]["content"] == {
-        "application/json": {"schema": {"$ref": "#/components/schemas/HTTPValidationError"}}
-    }
+    assert "422" not in responses
+    assert "400" not in responses
 
 
 @pytest.mark.parametrize(
@@ -471,8 +470,9 @@ def test_proxy_invalid_port_preserves_validation_error(
         f"{prefix}/sandboxes/sbx-123/proxy/not-a-port{suffix}", headers=auth_headers
     )
 
-    assert response.status_code == 422
+    assert response.status_code == 400
     assert response.headers["content-type"] == "application/json"
+    assert response.json()["code"] == "SANDBOX::INVALID_PARAMETER"
 
 
 @pytest.mark.parametrize(
@@ -541,6 +541,7 @@ def test_proxy_forwards_filtered_headers_and_query(
         "X-Forwarded-Host": "attacker.example",
         "X-Forwarded-Proto": "https",
         "X-Real-Ip": "203.0.113.99",
+        "X-EXECD-ACCESS-TOKEN": "execd-token",
     }
 
     response = client.post(
@@ -574,6 +575,7 @@ def test_proxy_forwards_filtered_headers_and_query(
     assert lowered_headers.get("x-forwarded-proto") == "http"
     assert lowered_headers.get("x-forwarded-host") != "attacker.example"
     assert lowered_headers.get("x-forwarded-for") != "203.0.113.99"
+    assert lowered_headers.get("x-execd-access-token") == "execd-token"
     assert fake_client.response.aclose_called is True
 
 

@@ -141,15 +141,12 @@ func TestNftSharedIPTeardownCountsOnlyDroppedLeases(t *testing.T) {
 				}
 			}
 			if tc.removedFirst {
-				budget := now.Add(3 * tc.clockStep)
-				m.run = func(ctx context.Context, script string) ([]byte, error) {
-					require.False(t, now.After(budget), "expired revoked sources must not delay submission")
-					return defaultRunner(ctx, script)
-				}
+				plan := m.retainedDomainLeasesLocked(tight, now, true)
+				require.Equal(t, m.tracker.dynamicIPs[shared], plan.nextExpiry,
+					"only the surviving grant may set the replacement's replan deadline")
 			}
 			_, err := m.ApplyStaticComputingEstablishedDrops(ctx, wide, tight)
 			require.NoError(t, err)
-			m.run = defaultRunner
 			m.tracker.now = func() time.Time { return now }
 			leases := readKernelLeaseExpiry(t, ctx)
 			remaining, retained := leases[shared.String()]

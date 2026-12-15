@@ -151,6 +151,7 @@ func startPolicyServer(
 	mux.HandleFunc("/credential-vault", handler.handleCredentialVault)
 	mux.HandleFunc("/credential-vault/", handler.handleCredentialVaultSubresource)
 	mux.HandleFunc("/healthz", handler.handleHealthz)
+	registerScanReadiness(mux, handler.handleHealthz)
 
 	var activeSrv *http.Server
 	var cleanupActiveSocket func(context.Context) error

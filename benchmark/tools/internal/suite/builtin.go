@@ -27,12 +27,13 @@ func NewDefaultRegistryWithHooks(hooks BenchHooks) *Registry {
 	reg := NewRegistry()
 
 	var lifecycleOpts []SuiteOption
-	if hooks.CacheEvictor != nil || hooks.NodeIsolator != nil || hooks.NodeResolver != nil || hooks.RolloutTrigger != nil || hooks.MetricsSnapshotter != nil || hooks.WaitForPoolReplenished != nil || hooks.TemplateID != "" {
+	if hooks.CacheEvictor != nil || hooks.NodeIsolator != nil || hooks.NodeResolver != nil || hooks.RolloutTrigger != nil || hooks.MetricsSnapshotter != nil || hooks.WaitForPoolReplenished != nil || hooks.EgressScaleTelemetry != nil || hooks.TemplateID != "" || hooks.EgressEchoHost != "" {
 		lifecycleOpts = append(lifecycleOpts, WithSuiteHooks(hooks))
 	}
 	reg.MustRegister(NewScheduleBurstSuite(lifecycleOpts...))
 	reg.MustRegister(NewSteadyChurnSuite(lifecycleOpts...))
 	reg.MustRegister(NewPauseResumeSuite(lifecycleOpts...))
+	reg.MustRegister(NewFullSnapshotSuite(lifecycleOpts...))
 	reg.MustRegister(NewRolloutDisruptionSuite(lifecycleOpts...))
 
 	var rootfsOpts []RootfsOnlyRestoreOption
@@ -66,6 +67,7 @@ func NewDefaultRegistryWithHooks(hooks BenchHooks) *Registry {
 		noisyOpts = append(noisyOpts, WithNoisyNeighborHooks(hooks))
 	}
 	reg.MustRegister(NewNoisyNeighborSuite(noisyOpts...))
+	reg.MustRegister(NewEgressScaleSuite(lifecycleOpts...))
 
 	return reg
 }

@@ -47,7 +47,11 @@ type ExecuteCodeRequest struct {
 	Envs     map[string]string `json:"envs"`
 	Uid      *uint32           `json:"uid,omitempty"`
 	Gid      *uint32           `json:"gid,omitempty"`
-	Hooks    ExecuteResultHook
+	// RequestID is the ingress request id (X-Request-Id header). It is wrapped
+	// into the launched shell argv so runtime audit events (Tetragon
+	// process_exec) can be correlated to the ingress request.
+	RequestID string `json:"request_id,omitempty"`
+	Hooks     ExecuteResultHook
 }
 
 // SetDefaultHooks installs stdout logging fallbacks for unset hooks.
@@ -105,6 +109,9 @@ type bashSession struct {
 
 	// runPids holds the process group leader (bash) of each active run. Runs may
 	// overlap, so each run adds its pid after cmd.Start() and removes it when
-	// run() returns. close() kills every group still listed.
+	// run() returns. interrupt() and close() kill every group still listed.
 	runPids map[int]struct{}
+	// interrupts counts interrupt() calls. A run that sees it change before its
+	// process is tracked was interrupted while starting.
+	interrupts uint64
 }

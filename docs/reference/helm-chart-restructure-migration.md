@@ -1,55 +1,46 @@
 ---
 title: Helm Chart Restructure Migration
-description: Migration notes for the charts moving under manifests/charts, the base chart split, and the standalone ingress-gateway chart.
+description: Migrate from legacy kubernetes/charts deployments to the split manifests/charts layout (base CRDs, standalone ingress-gateway, and umbrella chart).
 ---
 
-# Helm Chart Restructure Migration Guide
+# Helm Chart Restructure Migration
 
-Feature: [#1857](https://github.com/opensandbox-group/OpenSandbox/pull/1857)
+OpenSandbox Helm charts live under [`manifests/charts/`](https://github.com/opensandbox-group/OpenSandbox/tree/main/manifests/charts) and are split by component responsibility ([PR #1857](https://github.com/opensandbox-group/OpenSandbox/pull/1857)):
 
-All Helm charts moved under `manifests/charts/` and were split by component:
-
-| Chart | Directory | Notes |
+| Chart | Path | Migration Note |
 |---|---|---|
-| base (new) | `manifests/charts/base` | CRDs + user-facing CRD RBAC, cluster-scoped |
-| controller | `manifests/charts/controller` | was `kubernetes/charts/opensandbox-controller` |
-| server | `manifests/charts/server` | was `kubernetes/charts/opensandbox-server` |
-| ingress-gateway (new) | `manifests/charts/ingress-gateway` | extracted from the server chart |
-| node-agent | `manifests/charts/node-agent` | was `kubernetes/charts/opensandbox-node-agent` |
-| opensandbox (umbrella) | `manifests/charts/opensandbox` | aggregates the above |
+| `base` *(new)* | `manifests/charts/base` | Cluster-scoped CRDs (`sandbox.opensandbox.io` and `sandbox.fast.io`), namespaces, and user-facing CRD RBAC |
+| `controller` | `manifests/charts/controller` | Moved from `kubernetes/charts/opensandbox-controller` (no longer bundles CRDs) |
+| `ingress-gateway` *(new)* | `manifests/charts/ingress-gateway` | Extracted from `opensandbox-server` into its own chart |
+| `server` | `manifests/charts/server` | Moved from `kubernetes/charts/opensandbox-server` |
+| `node-agent` | `manifests/charts/node-agent` | Moved from `kubernetes/charts/opensandbox-node-agent` |
+| `fast-sandbox` *(optional)* | `manifests/charts/fast-sandbox` | Firecracker microVM control plane and node runtime |
+| `opensandbox` *(umbrella)* | `manifests/charts/opensandbox` | Aggregates all charts above in a single Helm release |
 
-## ⚠️ Upgrade risks — read first
+## Upgrade Risks — Check Before Upgrading
 
-### 1. Standalone controller upgrades with `crds.keep=false` delete every custom resource
+### 1. Standalone controller releases with `crds.keep=false`
 
-The CRDs were moved out of the controller chart. On `helm upgrade` of an existing controller release, Helm's three-way merge sees the CRDs disappear from the release manifest and deletes them — and Kubernetes cascade-deletes **all** `BatchSandbox`, `Pool`, and `SandboxSnapshot` objects.
+Because CRDs moved from `controller` into `base`, running `helm upgrade` on an older standalone controller release removes CRDs from that release's manifest:
 
-- Default installs are safe: the old chart's default `crds.keep=true` puts `helm.sh/resource-policy: keep` on the CRDs, and Helm refuses to delete resources carrying that annotation.
-- **If you explicitly set `crds.keep=false`, do not `helm upgrade` in place.** Instead: install `base` first, then upgrade; or verify the CRDs carry the `helm.sh/resource-policy: keep` annotation before upgrading (`kubectl get crd batchsandboxes.sandbox.opensandbox.io -o jsonpath='{.metadata.annotations}'`).
+- **Default installs (`crds.keep=true`) are safe**: Existing CRDs carry `helm.sh/resource-policy: keep`, so Helm retains them.
+- **If you previously set `crds.keep=false`, do NOT upgrade in place** — Helm will delete the CRDs and Kubernetes will cascade-delete every `BatchSandbox`, `Pool`, and `SandboxSnapshot` in the cluster! Verify the annotation first (`kubectl get crd batchsandboxes.sandbox.opensandbox.io -o jsonpath='{.metadata.annotations}'`) and install `manifests/charts/base` before upgrading `opensandbox-controller`.
 
-### 2. Umbrella users: server gateway deployment values are silently ignored
+### 2. Umbrella gateway workload overrides moved to `ingress-gateway.*`
 
-The gateway deployment moved from the server chart to the new `ingress-gateway` chart. Umbrella values under `opensandbox-server.server.gateway.*` that only affected the gateway workload (`image`, `replicaCount`, `port`, `dataplaneNamespace`, `providerType`, `logLevel`, `env`, `resources`, scheduling/security keys) are no longer consumed by any template. After upgrading, the gateway either stays off (previous default) or runs with the `ingress-gateway` chart's defaults — your overrides are **not** carried over.
+Gateway Deployment settings that used to sit under `opensandbox-server.server.gateway.*` (`image`, `replicaCount`, `port`, `providerType`, `logLevel`, `env`, `resources`, scheduling/security settings) are no longer read by the `server` subchart:
 
-Move those overrides to the `ingress-gateway.*` (umbrella) or `gateway.*` (standalone chart) values before upgrading. Only `enabled`, `host`, `gatewayRouteMode`, and `secureAccess` remain on `opensandbox-server.server.gateway.*` (they render the server's `[ingress]` config announcement).
+- Move gateway workload values under **`ingress-gateway.gateway.*`** (and set `ingress-gateway.enabled: true`).
+- Keep only endpoint-announcement keys (`enabled`, `host`, `gatewayRouteMode`, `secureAccess`) under `opensandbox-server.server.gateway.*`.
 
-## Install flow changes
+## Updated Standalone Install Order
 
-- The controller chart no longer installs CRDs. Standalone installs need the base chart first:
+Standalone installs must apply `base` before `opensandbox-controller` (umbrella chart users continue using a single `helm install opensandbox` after `helm dependency build opensandbox`):
 
-  ```bash
-  helm install base manifests/charts/base
-  helm install opensandbox-controller manifests/charts/controller \
-    --namespace opensandbox-system --create-namespace
-  ```
+```bash
+helm install base manifests/charts/base
+helm install opensandbox-controller manifests/charts/controller \
+  --namespace opensandbox-system --create-namespace
+```
 
-- Umbrella installs are unchanged: `base` is a default-enabled dependency, so `helm install opensandbox ...` still provisions CRDs in one release.
-
-## Release ordering
-
-The docs reference `helm/base/<version>/base-<version>.tgz` release assets. Publish the first `helm/base` tag right after this change merges; until then those links 404 and standalone installs should use the chart sources.
-
-## Unchanged
-
-- Chart names, resource names, selector labels, and the server config-side `server.gateway.{enabled,host,gatewayRouteMode,secureAccess}` keys are preserved, so upgrades are rename-free.
-- The umbrella chart still installs everything in a single release.
+Resource names, Deployment selector labels, and server announcement keys remain unchanged. For full production installation instructions, see [Kubernetes Deployment](/deployment/).

@@ -68,6 +68,43 @@ jobs:
             grep -Fq -- "$argument" <<<"$legacy_rendered"
           done
 
+      - name: Verify ingress-gateway renew-intent arguments and legacy values
+        run: |
+          set -euo pipefail
+          default_rendered="$(helm template ingress-gateway manifests/charts/ingress-gateway)"
+          if grep -Fq -- --renew-intent- <<<"$default_rendered"; then
+            echo "::error::renew-intent args must not render by default"
+            exit 1
+          fi
+
+          # `helm upgrade --reuse-values` from a release without the renewIntent subtree.
+          helm template ingress-gateway manifests/charts/ingress-gateway \
+            --set gateway.renewIntent=null >/dev/null
+
+          enabled_rendered="$(helm template ingress-gateway manifests/charts/ingress-gateway \
+            --set gateway.renewIntent.enabled=true \
+            --set gateway.renewIntent.redisDsn=redis://redis:6379/1 \
+            --set gateway.renewIntent.minIntervalSeconds=0)"
+          for argument in \
+            --renew-intent-enabled=true \
+            --renew-intent-redis-dsn=redis://redis:6379/1 \
+            --renew-intent-queue-key=opensandbox:renew:intent \
+            --renew-intent-queue-max-len=0 \
+            --renew-intent-min-interval=0; do
+            grep -Fq -- "\"$argument\"" <<<"$enabled_rendered"
+          done
+
+          # Integral floats are normalized; invalid input renders verbatim so the binary rejects it.
+          numeric_rendered="$(helm template ingress-gateway manifests/charts/ingress-gateway \
+            --set gateway.renewIntent.enabled=true \
+            --set-json gateway.renewIntent.queueMaxLen=10000000.0 \
+            --set gateway.renewIntent.minIntervalSeconds=60s)"
+          for argument in \
+            --renew-intent-queue-max-len=10000000 \
+            --renew-intent-min-interval=60s; do
+            grep -Fq -- "\"$argument\"" <<<"$numeric_rendered"
+          done
+
       - name: Verify fast-sandbox RBAC ownership and umbrella gating
         run: |
           set -euo pipefail

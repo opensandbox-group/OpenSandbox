@@ -41,11 +41,14 @@ const (
 
 // Credential header resolver client (OSEP-0025); owned by
 // pkg/credentialvault/resolver_client.go — consumers use the client interface
-// only. Caller authentication (D5) is deferred: resolver dials carry no
-// Authorization header.
+// only. TCP resolvers authenticate callers with ES512 JWTs loaded from a
+// read-only signing key directory (never an env var holding private PEM).
 const (
 	EnvCredentialResolverTimeout        = "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT"         // seconds, 1..120
 	EnvCredentialResolverMaxConcurrency = "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY" // 1..1024
+	EnvCredentialResolverSigningKeyDir  = "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR"
+	CredentialResolverSigningKeyFile    = "signing.key"
+	CredentialResolverSigningKidFile    = "kid"
 )
 
 // Fast Sandbox profile: the egress control plane serves N sandboxes
@@ -282,3 +285,23 @@ func IsTruthy(v string) bool {
 
 // EnvMitmproxyPassthroughHosts configures live-only static TLS/443 selectors.
 const EnvMitmproxyPassthroughHosts = "OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS"
+
+// Scan settings are administrator-injected, never request-forwarded.
+const EnvScanDetection = "OPENSANDBOX_EGRESS_SCAN_DETECTION"
+
+func ScanControlMarks() []string {
+	switch strings.TrimSpace(os.Getenv(EnvScanDetection)) {
+	case "quarantine":
+		return []string{"0x8", "0x10"}
+	case "detect":
+		// Ordinary detect mode preserves NET_RAW compatibility; its workload
+		// therefore cannot be trusted not to forge a control mark. Forward
+		// mode already excludes both NET_ADMIN and NET_RAW.
+		if IsForwardMode(os.Getenv(EnvEgressMode)) {
+			return []string{"0x8", "0x10"}
+		}
+		return nil
+	default:
+		return nil
+	}
+}

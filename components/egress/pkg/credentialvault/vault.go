@@ -178,6 +178,7 @@ type Match struct {
 type Auth struct {
 	Type          string              `json:"type,omitempty"`
 	Credential    string              `json:"credential,omitempty"`
+	BodyDigest    string              `json:"bodyDigest,omitempty"`
 	Name          string              `json:"name,omitempty"`
 	Headers       []CustomHeaderEntry `json:"headers,omitempty"`
 	Substitutions []Substitution      `json:"substitutions,omitempty"`
@@ -227,6 +228,7 @@ type AuthMetadata struct {
 	Type       string `json:"type,omitempty"`
 	Name       string `json:"name,omitempty"`
 	Credential string `json:"credential,omitempty"`
+	BodyDigest string `json:"bodyDigest,omitempty"`
 }
 
 type ActiveSnapshot struct {
@@ -240,6 +242,7 @@ type ActiveSnapshot struct {
 // consults (always exchange-sourced, per the cross-lock).
 type ExchangeRef struct {
 	Credential string `json:"credential"`
+	BodyDigest string `json:"bodyDigest,omitempty"`
 }
 
 type ActiveBinding struct {
@@ -270,14 +273,20 @@ func NewLiveStore(gate *mitmproxy.HealthGate, requireToken func() bool, config m
 }
 
 // ResolverConfig reports whether the resolver operator configuration is
-// ready (D13): resolve timeout configured. The zero value is not ready —
-// exchange vaults fail closed until injected.
+// ready: resolve timeout configured, plus an ES512 signing key for TCP
+// (https:// or loopback http://) exchange endpoints. unix:// exchange vaults
+// require only TimeoutConfigured.
 type ResolverConfig struct {
 	TimeoutConfigured bool
+	SigningKeyReady   bool
 }
 
 func (c ResolverConfig) Ready() bool {
 	return c.TimeoutConfigured
+}
+
+func (c ResolverConfig) ReadyForTCP() bool {
+	return c.TimeoutConfigured && c.SigningKeyReady
 }
 
 // SetResolverConfig installs the exchange capability gate's readiness. Call
@@ -544,14 +553,19 @@ func (v *Store) validateCandidate(credentials map[string]record, bindings map[st
 }
 
 // validateExchangeAdmission fails closed on exchange-sourced credentials:
-// all stores require ready resolver operator configuration (D13).
-// Inline-only vaults are unaffected.
+// unix:// requires TimeoutConfigured, while TCP (https:// or loopback http://)
+// additionally requires a loaded ES512 signing key. Inline-only vaults and
+// unix:// exchange vaults are unaffected when no signing key is configured.
 func (v *Store) validateExchangeAdmission(credentials map[string]record) error {
 	hasExchange := false
+	hasTCPExchange := false
 	for _, credential := range credentials {
-		if credential.SourceType == "exchange" {
-			hasExchange = true
-			break
+		if credential.SourceType != "exchange" {
+			continue
+		}
+		hasExchange = true
+		if ex, ok := credential.Source.(*exchangeSource); ok && IsTCPResolverEndpoint(ex.endpoint) {
+			hasTCPExchange = true
 		}
 	}
 	if !hasExchange {
@@ -559,6 +573,9 @@ func (v *Store) validateExchangeAdmission(credentials map[string]record) error {
 	}
 	if !v.resolverConfig.Ready() {
 		return fmt.Errorf("exchange credentials are not supported until the credential resolver operator configuration is ready")
+	}
+	if hasTCPExchange && !v.resolverConfig.ReadyForTCP() {
+		return fmt.Errorf("TCP exchange credentials require a loaded ES512 resolver caller-auth signing key")
 	}
 	return nil
 }
@@ -721,6 +738,9 @@ func normalizeMatch(m *Match) error {
 
 func normalizeAuth(a *Auth) error {
 	a.Type = strings.TrimSpace(a.Type)
+	if a.BodyDigest != "" && (a.Type != "" || a.BodyDigest != "sha256") {
+		return fmt.Errorf("bodyDigest must be sha256 and is only supported for typeless exchange auth")
+	}
 	switch a.Type {
 	case "bearer", "basic":
 		a.Credential = strings.TrimSpace(a.Credential)
@@ -1038,6 +1058,7 @@ func sanitizeAuth(auth Auth) AuthMetadata {
 		meta.Name = auth.Name
 	case "":
 		meta.Credential = auth.Credential
+		meta.BodyDigest = auth.BodyDigest
 	}
 	return meta
 }

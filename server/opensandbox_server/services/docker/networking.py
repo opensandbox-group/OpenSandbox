@@ -31,8 +31,11 @@ from opensandbox_server.api.schema import Endpoint, NetworkPolicy
 from opensandbox_server.services.constants import (
     EGRESS_MODE_ENV,
     EGRESS_RULES_ENV,
+    EGRESS_SIGNING_JWK_ANNOTATION,
+    EGRESS_SIGNING_KEY_MOUNT_PATH,
     OTEL_EXPORTER_OTLP_ENDPOINT,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
+    OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR,
     OPENSANDBOX_EGRESS_SANDBOX_ID,
     OPENSANDBOX_EGRESS_TOKEN,
     EGRESS_UPSTREAM_EXTRA_CA_PATH,
@@ -42,6 +45,11 @@ from opensandbox_server.services.constants import (
     SANDBOX_HTTP_PORT_LABEL,
     SandboxErrorCodes,
 )
+from opensandbox_server.services.egress_signing import (
+    DOCKER_SIGNING_SCOPE,
+    build_docker_signing_key_archive,
+    generate_sidecar_signing_material,
+)
 from opensandbox_server.services.docker.port_allocator import (
     normalize_container_port_spec,
     normalize_port_bindings,
@@ -50,8 +58,10 @@ from opensandbox_server.services.endpoint_auth import (
     build_egress_auth_headers,
     merge_endpoint_headers,
 )
+from opensandbox_server.config import AppConfig
 from opensandbox_server.services.helpers import (
     forward_mode_egress_env,
+    scan_detection_egress_env,
     upstream_proxy_egress_env,
 )
 from opensandbox_server.services.validators import (
@@ -126,6 +136,8 @@ EGRESS_SIDECAR_LABEL = "opensandbox.io/egress-sidecar-for"
 
 class DockerNetworkingMixin:
     """Mixin providing network validation, endpoint resolution, and egress sidecar."""
+
+    app_config: AppConfig
 
 
     def _is_user_defined_network(self) -> bool:
@@ -291,7 +303,7 @@ class DockerNetworkingMixin:
 
         if resolve_internal:
             container = self._get_container_by_sandbox_id(sandbox_id)
-            self._reject_proxy_to_paused(sandbox_id, container, port)
+            self._reject_proxy_unless_running(sandbox_id, container, port)
             labels = container.attrs.get("Config", {}).get("Labels") or {}
             # Sandboxes created with egress sidecar share the sidecar network namespace, so the
             # main container's private IP is not a stable proxy target. In that case, treat the
@@ -327,7 +339,7 @@ class DockerNetworkingMixin:
             endpoint = Endpoint(endpoint=f"{public_host}:{port}")
             container = self._get_container_by_sandbox_id(sandbox_id)
             if use_proxy_host:
-                self._reject_proxy_to_paused(sandbox_id, container, port)
+                self._reject_proxy_unless_running(sandbox_id, container, port)
             labels = container.attrs.get("Config", {}).get("Labels") or {}
             self._attach_egress_auth_headers(endpoint, labels, port)
             return endpoint
@@ -335,17 +347,19 @@ class DockerNetworkingMixin:
         # non-host mode (bridge / user-defined network)
         container = self._get_container_by_sandbox_id(sandbox_id)
         if use_proxy_host:
-            self._reject_proxy_to_paused(sandbox_id, container, port)
+            self._reject_proxy_unless_running(sandbox_id, container, port)
         labels = container.attrs.get("Config", {}).get("Labels") or {}
         return self._resolve_host_mapped_endpoint(public_host, labels, port)
 
-    def _reject_proxy_to_paused(self, sandbox_id: str, container: Any, port: int) -> None:
-        """Refuse a server-proxy target that is paused.
+    def _reject_proxy_unless_running(self, sandbox_id: str, container: Any, port: int) -> None:
+        """Refuse a server-proxy target that is paused or not running.
 
         A paused container still accepts the TCP connection through the
         published port but never answers, so a proxied request would hold a
         connection of the shared proxy client until its read timeout and then
-        fail with 504. Only the server-side proxy asks for resolve_internal or
+        fail with 504. A container that has exited (or never started) has no
+        IP and refuses connections. Both are state conflicts, not server
+        errors. Only the server-side proxy asks for resolve_internal or
         use_proxy_host; the public endpoint lookup is unaffected.
 
         The egress API (port 18080: /networkpolicy, /credential-vault) is served
@@ -355,6 +369,18 @@ class DockerNetworkingMixin:
         ports are judged by the sandbox container.
         """
         labels = container.attrs.get("Config", {}).get("Labels") or {}
+        if (container.attrs.get("State") or {}).get("Running") is False:
+            # Every proxied port, the egress API included, is reached through
+            # execd's /proxy route in the sandbox container (host-mapped
+            # endpoint <execd port>/proxy/<port>), so an exited sandbox
+            # container cannot serve any of them, whatever the sidecar's state.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": SandboxErrorCodes.SANDBOX_NOT_RUNNING,
+                    "message": f"Sandbox {sandbox_id} is not running.",
+                },
+            )
         targets = [container]
         if port == 18080 and labels.get(SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY):
             try:
@@ -364,12 +390,21 @@ class DockerNetworkingMixin:
                 return
             if sidecars:
                 targets = sidecars
-        if any((target.attrs.get("State") or {}).get("Paused") for target in targets):
+        states = [target.attrs.get("State") or {} for target in targets]
+        if any(state.get("Paused") for state in states):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={
                     "code": SandboxErrorCodes.SANDBOX_NOT_RUNNING,
                     "message": f"Sandbox {sandbox_id} is paused; resume it before sending requests to it.",
+                },
+            )
+        if any(state.get("Running") is False for state in states):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": SandboxErrorCodes.SANDBOX_NOT_RUNNING,
+                    "message": f"Sandbox {sandbox_id} is not running.",
                 },
             )
 
@@ -576,6 +611,17 @@ class DockerNetworkingMixin:
         if credential_proxy_enabled:
             sidecar_env.append(f"{OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT}=true")
 
+        # OSEP-0025 ES512 caller auth: inject 0400 signing.key and kid directly
+        # into the egress sidecar container via put_archive (never in env, never
+        # on host /tmp); record public JWK on the sidecar container label.
+        signing_material = generate_sidecar_signing_material(
+            sandbox_id, scope=DOCKER_SIGNING_SCOPE
+        )
+        sidecar_env.append(
+            f"{OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR}={EGRESS_SIGNING_KEY_MOUNT_PATH}"
+        )
+        sidecar_labels[EGRESS_SIGNING_JWK_ANNOTATION] = signing_material.jwk_json
+
         if extra_env:
             skip_keys = (
                 {OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT} if credential_proxy_enabled else set()
@@ -583,6 +629,11 @@ class DockerNetworkingMixin:
             for key, value in extra_env.items():
                 if key not in skip_keys and value is not None:
                     sidecar_env.append(f"{key}={value}")
+
+        scan_env = scan_detection_egress_env(self.app_config.egress)
+        if scan_env:
+            sidecar_env = [entry for entry in sidecar_env if entry.split("=", 1)[0] not in scan_env]
+            sidecar_env.extend(f"{key}={value}" for key, value in scan_env.items())
 
         publish_host = self.app_config.docker.publish_host
         sidecar_port_bindings: dict[str, tuple[str, int]] = {
@@ -672,6 +723,13 @@ class DockerNetworkingMixin:
                     },
                 )
             sidecar_container = self.docker_client.containers.get(sidecar_container_id)
+            with self._docker_operation("inject egress signing key", sandbox_id):
+                sidecar_container.put_archive(
+                    path="/",
+                    data=build_docker_signing_key_archive(
+                        signing_material.private_pem, kid=signing_material.kid
+                    ),
+                )
             with self._docker_operation("start egress sidecar", sandbox_id):
                 sidecar_container.start()
             if egress_api_host_port is not None:
@@ -717,7 +775,10 @@ class DockerNetworkingMixin:
         timeout_seconds: float,
     ) -> None:
         deadline = time.monotonic() + timeout_seconds
-        url = f"http://{self._resolve_proxy_host()}:{host_port}/healthz"
+        path = "/healthz"
+        if self.app_config.egress and self.app_config.egress.scan_detection.mode != "off":
+            path = "/scan/ready/" + self.app_config.egress.scan_detection.mode
+        url = f"http://{self._resolve_proxy_host()}:{host_port}{path}"
         last_error: Exception | None = None
         while time.monotonic() < deadline:
             request = urllib.request.Request(

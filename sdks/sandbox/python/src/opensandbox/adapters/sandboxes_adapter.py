@@ -27,7 +27,10 @@ from urllib.parse import quote
 
 import httpx  # type: ignore[reportMissingImports]
 
-from opensandbox._httpx import build_async_redirect_client_options
+from opensandbox._httpx import (
+    build_async_redirect_client_options,
+    non_closing_async_transport,
+)
 from opensandbox.adapters.converter.exception_converter import (
     ExceptionConverter,
 )
@@ -144,13 +147,17 @@ class SandboxesAdapter(Sandboxes):
             base_url=self.connection_config.get_base_url(),
             headers=headers,
             timeout=timeout,
-            transport=self.connection_config.transport,
+            transport=non_closing_async_transport(self.connection_config.transport),
             **build_async_redirect_client_options(
                 self.connection_config,
                 self.connection_config.get_base_url(),
             ),
         )
         self._client.set_async_httpx_client(self._httpx_client)
+
+    async def aclose(self) -> None:
+        """Close the adapter-owned HTTP client without closing shared transport."""
+        await self._httpx_client.aclose()
 
     async def _get_client(self):
         """Return the authenticated client for lifecycle API."""

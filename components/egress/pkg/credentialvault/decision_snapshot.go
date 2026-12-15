@@ -145,6 +145,9 @@ func validRenderedBinding(binding *ActiveBinding, redactions map[string]struct{}
 		if credential == "" || credential != strings.TrimSpace(credential) {
 			return false
 		}
+		if digest := binding.Exchange.BodyDigest; digest != "" && digest != "sha256" {
+			return false
+		}
 		if len(binding.Headers) != 0 {
 			return false
 		}

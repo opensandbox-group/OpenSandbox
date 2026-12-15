@@ -19,8 +19,8 @@ package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
+import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.ContentReplaceEntry
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.CreateIsolatedSessionRequest
-import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedCapabilities
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedOverlaySpec
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedRunOpts
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedRunRequest
@@ -149,9 +149,7 @@ class IsolatedSessionsAdapterTest {
                       "available": true,
                       "isolator": "bwrap",
                       "setpriv_available": false,
-                      "userns_available": true,
-                      "commit_supported": false,
-                      "diff_supported": false
+                      "userns_available": true
                     }
                     """.trimIndent(),
                 ),
@@ -165,12 +163,28 @@ class IsolatedSessionsAdapterTest {
     }
 
     @Test
-    fun `capabilities preserves existing positional constructor order`() {
-        val capabilities = IsolatedCapabilities(true, null, null, null, true, true)
+    fun `capabilities ignores legacy commit and diff fields`() {
+        mockWebServer.enqueue(
+            MockResponse()
+                .setBody(
+                    """
+                    {
+                      "available": true,
+                      "isolator": "bwrap",
+                      "setpriv_available": true,
+                      "userns_available": false,
+                      "commit_supported": false,
+                      "diff_supported": false
+                    }
+                    """.trimIndent(),
+                ),
+        )
 
-        assertEquals(true, capabilities.commitSupported)
-        assertEquals(true, capabilities.diffSupported)
-        assertEquals(false, capabilities.setprivAvailable)
+        val capabilities = adapter.capabilities()
+
+        assertEquals(true, capabilities.available)
+        assertEquals("bwrap", capabilities.isolator)
+        assertEquals(true, capabilities.setprivAvailable)
         assertEquals(false, capabilities.usernsAvailable)
     }
 
@@ -629,6 +643,18 @@ class IsolatedSessionsAdapterTest {
         val request = mockWebServer.takeRequest()
         assertEquals("GET", request.method)
         assertEquals("/v1/isolated/session/missing-sess", request.path)
+    }
+
+    @Test
+    fun `detailed file replacement surfaces server failure`() {
+        mockWebServer.enqueue(MockResponse().setBody("""{"status":"active"}"""))
+        val session = adapter.attach("00000000-0000-4000-8000-000000000001")
+        val entry = ContentReplaceEntry.builder().path("/tmp/example").oldContent("before").newContent("after").build()
+        mockWebServer.enqueue(MockResponse().setResponseCode(503).setBody("temporarily unavailable"))
+
+        val failure = assertThrows(SandboxApiException::class.java) { session.files.replaceContentsDetailed(listOf(entry)) }
+
+        assertEquals(503, failure.statusCode)
     }
 
     @Test

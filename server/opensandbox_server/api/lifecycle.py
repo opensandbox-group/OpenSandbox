@@ -81,6 +81,7 @@ snapshot_service.start_background_sync()
             },
         },
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
+        503: {"model": ErrorResponse, "description": "Runtime backend or required affinity host is temporarily unavailable"},
     },
 )
 async def create_sandbox(
@@ -248,6 +249,7 @@ def delete_sandbox(
         404: {"model": ErrorResponse, "description": "The requested resource does not exist"},
         409: {"model": ErrorResponse, "description": "The operation conflicts with the current state"},
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
+        503: {"model": ErrorResponse, "description": "Runtime backend is temporarily unavailable"},
     },
 )
 def pause_sandbox(
@@ -273,7 +275,18 @@ def pause_sandbox(
         403: {"model": ErrorResponse, "description": "The authenticated user lacks permission for this operation"},
         404: {"model": ErrorResponse, "description": "The requested resource does not exist"},
         409: {"model": ErrorResponse, "description": "The operation conflicts with the current state"},
+        429: {
+            "model": ErrorResponse,
+            "description": "Required resume capacity is temporarily exhausted",
+            "headers": {
+                "Retry-After": {
+                    "description": "Suggested delay in seconds before retrying",
+                    "schema": {"type": "integer", "minimum": 1},
+                }
+            },
+        },
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
+        503: {"model": ErrorResponse, "description": "Runtime backend or required affinity host is temporarily unavailable"},
     },
 )
 def resume_sandbox(
@@ -281,10 +294,12 @@ def resume_sandbox(
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
 ) -> Response:
     """
-    Resume a paused sandbox.
+    Resume a sandbox.
 
-    Resumes execution of a paused sandbox.
-    Poll GET /sandboxes/{sandboxId} to track state transition through Resuming and eventually Running.
+    Resume execution of a paused sandbox. An explicit retry is also accepted for
+    a Kubernetes BatchSandbox in Failed with ResumeFailed=True and no terminal Pod failure.
+    Other Failed sandboxes return 409 Conflict.
+    Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
     """
     sandbox_service.resume_sandbox(sandbox_id)
     return Response(status_code=status.HTTP_202_ACCEPTED)

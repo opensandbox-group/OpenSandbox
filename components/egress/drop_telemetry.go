@@ -28,8 +28,13 @@ import (
 	slogger "github.com/alibaba/opensandbox/internal/logger"
 )
 
-func startDropTelemetry(ctx context.Context, table string, run droptelemetry.Runner, resolve func(netip.Addr) (string, bool)) (*droptelemetry.Runtime, func(), error) {
-	return startDropTelemetryWith(ctx, table, run, droptelemetry.Bind, func(p droptelemetry.Packet) { auditBlockedPacket(p, resolve) })
+func startDropTelemetry(ctx context.Context, table string, run droptelemetry.Runner, resolve func(netip.Addr) (string, bool), observers ...func(droptelemetry.Packet)) (*droptelemetry.Runtime, func(), error) {
+	return startDropTelemetryWith(ctx, table, run, droptelemetry.Bind, func(p droptelemetry.Packet) {
+		auditBlockedPacket(p, resolve)
+		for _, observe := range observers {
+			observe(p)
+		}
+	})
 }
 
 func startDropTelemetryWith(ctx context.Context, table string, run droptelemetry.Runner, bind droptelemetry.Binder, audit func(droptelemetry.Packet)) (*droptelemetry.Runtime, func(), error) {

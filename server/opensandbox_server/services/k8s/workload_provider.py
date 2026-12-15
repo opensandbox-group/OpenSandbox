@@ -57,6 +57,14 @@ class EgressWorkloadSettings:
     dns_upstreams: Optional[List[str]] = None
     sandbox_namespace: Optional[str] = None
     tenant_name: Optional[str] = None
+    scan_env: Optional[Dict[str, str]] = None
+    # OSEP-0025 ES512 caller auth: Secret name and public kid only (never private PEM).
+    signing_key_secret_name: Optional[str] = None
+    signing_kid: Optional[str] = None
+
+    @property
+    def scan_quarantine(self) -> bool:
+        return bool(self.scan_env and self.scan_env.get("OPENSANDBOX_EGRESS_SCAN_DETECTION") == "quarantine")
 
 
 class WorkloadProvider(ABC):
@@ -85,6 +93,7 @@ class WorkloadProvider(ABC):
         platform: Optional[PlatformSpec] = None,
         annotations: Optional[Dict[str, str]] = None,
         resource_requests: Optional[Dict[str, str]] = None,
+        egress_signing_private_pem: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Create a new workload resource, raising ApiException on failure.
@@ -104,7 +113,13 @@ class WorkloadProvider(ABC):
         return None
 
     @abstractmethod
-    def get_workload(self, sandbox_id: str, namespace: str) -> Optional[Any]:
+    def get_workload(
+        self,
+        sandbox_id: str,
+        namespace: str,
+        *,
+        allow_informer_start: bool = True,
+    ) -> Optional[Any]:
         """Get workload by sandbox ID; returns None when not found."""
         pass
     
@@ -154,6 +169,16 @@ class WorkloadProvider(ABC):
         ``pool_acquisition_timeout_seconds`` and returns HTTP 429 on timeout.
         """
         pass
+
+    def get_unschedulable_status(self, workload: Any) -> Optional[Dict[str, Any]]:
+        """Return a Failed status if the pods can never be scheduled, else None.
+
+        Meant for a verdict that takes API server calls to reach. Only the
+        create wait loop calls it, off the event loop and at a limited rate
+        while the sandbox is Pending. A provider whose get_status already
+        reports the verdict keeps this default.
+        """
+        return None
 
     @abstractmethod
     def get_endpoint_info(self, workload: Any, port: int, sandbox_id: str) -> Optional[Endpoint]:

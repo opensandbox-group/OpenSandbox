@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -105,7 +106,7 @@ func BenchmarkSubjectRecordSnapshot(b *testing.B) {
 				d := s.subjectDrain
 				snap := subjectBenchSnapshot(b, bindings, 1)
 				for i := 0; i < n; i++ {
-					d.queue = append(d.queue, subjectBenchIntent(d, i, snap))
+					d.queue.push(subjectBenchIntent(d, i, snap))
 				}
 				subj := subject.Subject(subjectBenchTarget(n - 1).SubjectKey)
 				store := credentialvault.NewSubjectStore()
@@ -132,7 +133,7 @@ func BenchmarkSubjectRecordSnapshot(b *testing.B) {
 					s.mu.Unlock()
 				}
 				b.StopTimer()
-				if len(d.queue) != n || d.snapshots[subj] == nil {
+				if d.queue.fifo.Len() != n || d.snapshots[subj] == nil {
 					b.Fatal("snapshot was not enqueued/coalesced")
 				}
 				b.ReportMetric(float64(hold.Nanoseconds())/float64(b.N), "lock-ns/op")
@@ -149,23 +150,22 @@ func BenchmarkSubjectEnqueue(b *testing.B) {
 				d := subjectBenchDrain()
 				snap := subjectBenchSnapshot(b, 1, 1)
 				for i := 0; i < n; i++ {
-					d.queue = append(d.queue, subjectBenchIntent(d, i, snap))
+					d.queue.push(subjectBenchIntent(d, i, snap))
 				}
 				next := subjectBenchIntent(d, n, snap)
 				if mode == "coalesce-tail" {
-					next = d.queue[n-1]
+					next = *d.queue.fifo.Back().Value.(*fastSandboxSubjectIntent)
 				}
 				b.ReportAllocs()
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
 					d.enqueueInstallLocked(next)
 					if mode == "append" {
-						d.queue[n] = fastSandboxSubjectIntent{}
-						d.queue = d.queue[:n]
+						d.queue.remove(d.queue.fifo.Back())
 					}
 				}
 				b.StopTimer()
-				if len(d.queue) != n {
+				if d.queue.fifo.Len() != n {
 					b.Fatal("queue shape changed")
 				}
 			})
@@ -180,9 +180,19 @@ type subjectBenchChild struct {
 
 func (c *subjectBenchChild) exchange(tb testing.TB, value any) map[string]any {
 	tb.Helper()
+	c.send(tb, value)
+	return c.receive(tb)
+}
+
+func (c *subjectBenchChild) send(tb testing.TB, value any) {
+	tb.Helper()
 	if err := json.NewEncoder(c.input).Encode(value); err != nil {
 		tb.Fatal(err)
 	}
+}
+
+func (c *subjectBenchChild) receive(tb testing.TB) map[string]any {
+	tb.Helper()
 	done := make(chan struct{})
 	var result map[string]any
 	var err error
@@ -272,12 +282,12 @@ func subjectBenchWorker(tb testing.TB, n int, bindings int) (*fastSandboxPolicyS
 	for i := 0; i < n; i++ {
 		intent := subjectBenchIntent(d, i, nil)
 		intent.sourceAddresses = []netip.Addr{netip.MustParseAddr(fmt.Sprintf("10.20.%d.%d", i/256, i%256))}
-		d.queue = append(d.queue, intent)
+		d.queue.push(intent)
 	}
 	// Last registration and installation ACK form a setup barrier for the
 	// real drain's private installer map. No test-only ACK is fabricated.
 	snap := subjectBenchSnapshot(tb, bindings, 1)
-	d.queue = append(d.queue, subjectBenchIntent(d, n-1, snap))
+	d.enqueueInstallLocked(subjectBenchIntent(d, n-1, snap))
 	ch := subjectBenchWatcher(s, n-1)
 	go d.run(ctx, s)
 	subjectBenchWait(tb, ch)
@@ -342,6 +352,8 @@ func BenchmarkSubjectReconcileBlocking(b *testing.B) {
 				n := max(2, requested)
 				s, child := subjectBenchWorker(b, n, bindings)
 				d := s.subjectDrain
+				other := subject.Subject(subjectBenchTarget(1).SubjectKey)
+				ackLatencies := make([]time.Duration, 0, b.N)
 				var wait time.Duration
 				b.ResetTimer()
 				b.StopTimer()
@@ -351,7 +363,7 @@ func BenchmarkSubjectReconcileBlocking(b *testing.B) {
 					s.mu.Lock()
 					a, bch := subjectBenchWatcher(s, 0), subjectBenchWatcher(s, 1)
 					d.enqueueInstallLocked(subjectBenchIntent(d, 0, snap))
-					d.enqueueInstallLocked(subjectBenchIntent(d, 1, snap))
+					enqueuedAt := d.enqueueInstallLocked(subjectBenchIntent(d, 1, snap)).enqueuedAt
 					s.mu.Unlock()
 					d.signal()
 					if child.exchange(b, map[string]any{"command": "await-block"})["blocked"] != true {
@@ -366,16 +378,30 @@ func BenchmarkSubjectReconcileBlocking(b *testing.B) {
 						b.Fatal("other subject escaped serial reconciliation")
 					case <-timer.C:
 					}
-					child.exchange(b, map[string]any{"command": "release"})
-					subjectBenchWait(b, a)
+					child.send(b, map[string]any{"command": "release"})
 					subjectBenchWait(b, bch)
+					ackedAt := time.Now()
 					b.StopTimer()
-					wait += time.Since(start)
+					child.receive(b) // the control reply is independent of B's ACK
+					subjectBenchWait(b, a)
+					s.mu.Lock()
+					ack := d.acked[other]
+					s.mu.Unlock()
+					if ack.digest != snap.digest || ack.identity.VaultRevision != snap.vaultRevision {
+						b.Fatal("other subject did not acknowledge this round's snapshot")
+					}
+					ackLatencies = append(ackLatencies, ackedAt.Sub(enqueuedAt))
+					wait += ackedAt.Sub(start)
 					metrics := child.exchange(b, map[string]any{"command": "metrics"})
 					if metrics["drops"].(float64) != float64(round+1) || metrics["blocks"].(float64) != float64(round+1) {
 						b.Fatal("fault did not execute exactly once")
 					}
 				}
+				slices.Sort(ackLatencies)
+				samples := len(ackLatencies)
+				b.ReportMetric(float64(ackLatencies[(samples-1)/2].Nanoseconds()), "b-ack-p50-ns")
+				b.ReportMetric(float64(ackLatencies[samples-1-samples/100].Nanoseconds()), "b-ack-p99-ns")
+				b.ReportMetric(float64(samples), "b-ack-samples")
 				b.ReportMetric(float64(wait.Nanoseconds())/float64(b.N), "other-wait-ns/op")
 				b.ReportMetric(float64(n), "effective-subjects")
 			})
@@ -388,15 +414,15 @@ func TestSubjectBaselineQueueShape(t *testing.T) {
 		d := subjectBenchDrain()
 		snap := subjectBenchSnapshot(t, 1, 1)
 		for i := 0; i < n; i++ {
-			d.queue = append(d.queue, subjectBenchIntent(d, i, snap))
+			d.queue.push(subjectBenchIntent(d, i, snap))
 		}
-		next := d.queue[n-1]
+		next := *d.queue.fifo.Back().Value.(*fastSandboxSubjectIntent)
 		next.snapshot = subjectBenchSnapshot(t, 16, 2)
 		d.enqueueInstallLocked(next)
-		if len(d.queue) != n || d.queue[n-1].snapshot != next.snapshot {
+		if d.queue.fifo.Len() != n || d.queue.fifo.Back().Value.(*fastSandboxSubjectIntent).snapshot != next.snapshot {
 			t.Fatal("coalescing lost FIFO position or snapshot")
 		}
-		for i, intent := range d.queue {
+		for i, intent := range d.queue.contents() {
 			if intent.target != subjectBenchTarget(i) {
 				t.Fatal("coalescing changed another subject")
 			}

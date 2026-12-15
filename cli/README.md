@@ -85,6 +85,8 @@ osb sandbox get <sandbox-id> -o json
 osb sandbox health <sandbox-id> -o json
 ```
 
+The health command exits with status 0 when the sandbox is healthy and status 1 when it is unhealthy. JSON and YAML output include the `healthy` boolean, so scripts can inspect the result while also relying on the process status.
+
 ### 4. Run a command inside the sandbox
 
 Use `--` before the sandbox command payload.
@@ -168,6 +170,12 @@ Create from a snapshot:
 
 ```bash
 osb sandbox create --snapshot-id <snapshot-id> --timeout 30m -o json
+```
+
+To inherit the snapshot's resource limits on a backend that supports it:
+
+```bash
+osb sandbox create --snapshot-id <snapshot-id> --inherit-snapshot-resources -o json
 ```
 
 `--image`, `--template`, and `--snapshot-id` are mutually exclusive.
@@ -320,7 +328,7 @@ osb file replace <sandbox-id> /workspace/app.py --old old --new new -o json
 osb file chmod <sandbox-id> /workspace/script.sh --mode 755 -o json
 ```
 
-Downloads replace regular files only on success; a failed or interrupted download preserves any existing regular file. Existing devices and named pipes receive data directly. Stdout aliases (such as `/dev/stdout`) stream only the file bytes, without a success message. See the [CLI guide](../docs/cli/index.md#work-with-files).
+Downloads replace regular files only on success; a failed or interrupted download preserves any existing regular file. Existing devices and named pipes receive data directly. Stdout aliases (such as `/dev/stdout`) stream only the file bytes, without a success message. See the [CLI guide](../docs/cli/index.md#files).
 
 ### Manage runtime egress policy
 

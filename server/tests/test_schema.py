@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 from opensandbox_server.api.schema import (
     CreateSandboxRequest,
+    CreateSandboxResponse,
     CreateSnapshotRequest,
     CredentialProxyConfig,
     Host,
@@ -40,6 +41,10 @@ from opensandbox_server.api.schema import (
     Volume,
 )
 from opensandbox_server.constants import OPENSANDBOX_LIFECYCLE
+
+
+def test_create_response_schema_requires_entrypoint():
+    assert "entrypoint" in CreateSandboxResponse.model_json_schema(mode="serialization")["required"]
 
 
 class TestSandboxLifecycle:

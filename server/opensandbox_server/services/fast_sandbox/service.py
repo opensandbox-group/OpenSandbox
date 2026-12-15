@@ -146,6 +146,7 @@ class FastSandboxService(SandboxService, ExtensionService):
         self._fastpath = fastpath_client or FastPathClient(
             endpoint=self._k8s.fastpath_endpoint,
             timeout_seconds=self._k8s.fastpath_timeout_seconds,
+            checkpoint_timeout_seconds=self._k8s.fastpath_checkpoint_timeout_seconds,
             auth_enabled=self._k8s.fastpath_auth_enabled,
             token_source=(
                 TokenSource(
@@ -440,6 +441,8 @@ class FastSandboxService(SandboxService, ExtensionService):
             request.timeout,
             self._app_config.server.max_sandbox_timeout_seconds,
         )
+        if self._app_config.egress and self._app_config.egress.scan_detection.mode != "off":
+            raise HTTPException(status_code=400, detail={"code": SandboxErrorCodes.INVALID_PARAMETER, "message": "sidecar scan detection is not yet supported for fast sandboxes"})
         if is_egress_forward_mode(self._app_config.egress):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -578,7 +581,12 @@ class FastSandboxService(SandboxService, ExtensionService):
                         wait_timeout_millis=timeout_ms,
                     )
             rpc_ms = int((time.perf_counter() - rpc_started) * 1000)
-        except (FastPathInvalidArgument, FastPathConflict, FastPathNotFound) as exc:
+        except (
+            FastPathInvalidArgument,
+            FastPathConflict,
+            FastPathNotFound,
+            FastPathFailedPrecondition,
+        ) as exc:
             raise self._fastpath_http_error(exc) from exc
         except FastPathError as exc:
             # An unknown RPC cannot have persisted an intent.
@@ -746,12 +754,14 @@ class FastSandboxService(SandboxService, ExtensionService):
         """Persist the absolute expiry on the Sandbox CRD."""
         namespace = self._resolve_namespace_for_lookup(sandbox_id)
         normalized = ensure_future_expiration(request.expires_at)
+        # The CRD stores whole seconds; report that value, as create does.
+        expires_at_unix_seconds = int(normalized.timestamp())
         try:
             current = self._fastpath.get_sandbox(namespace, sandbox_id)
             self._fastpath.update_expiration(
                 namespace,
                 sandbox_id,
-                int(normalized.timestamp()),
+                expires_at_unix_seconds,
                 expected_uid=current.sandbox.identity.uid,
                 expected_generation=current.generation,
             )
@@ -759,7 +769,9 @@ class FastSandboxService(SandboxService, ExtensionService):
             raise self._fastpath_http_error(exc) from exc
         finally:
             self._cr_reader.invalidate(namespace)
-        return RenewSandboxExpirationResponse(expiresAt=normalized)
+        return RenewSandboxExpirationResponse(
+            expiresAt=datetime.fromtimestamp(expires_at_unix_seconds, tz=timezone.utc)
+        )
 
     def patch_sandbox_metadata(
         self,
@@ -1014,12 +1026,16 @@ class FastSandboxService(SandboxService, ExtensionService):
             logger.warning(
                 "FastPath backend unavailable: code=%s message=%s", exc.code, exc.message
             )
+            detail: dict[str, str] = {
+                "code": SandboxErrorCodes.FSB_API_ERROR,
+                "message": "FastPath backend unavailable.",
+            }
+            if exc.expose_message and exc.message:
+                detail["message"] = exc.message
+                detail["cause"] = "FastPath backend unavailable."
             return HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail={
-                    "code": SandboxErrorCodes.FSB_API_ERROR,
-                    "message": "FastPath backend unavailable.",
-                },
+                detail=detail,
             )
         return HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

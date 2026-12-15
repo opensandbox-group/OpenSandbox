@@ -61,16 +61,16 @@ Requirements:
 ### Install and Configure the Sandbox Server
 
 ```bash
-uvx opensandbox-server init-config ~/.sandbox.toml --example docker
+uvx opensandbox-server@1.3.0 init-config ~/.sandbox.toml --example docker
 
 # Start the local server. Because example.config.toml leaves server.api_key unset,
 # type YES at the startup prompt (or pass OPENSANDBOX_INSECURE_SERVER=YES in
 # non-interactive shells; if you set server.api_key in ~/.sandbox.toml, also
 # export OPEN_SANDBOX_API_KEY=<your-api-key> for client calls).
-uvx opensandbox-server
+uvx opensandbox-server@1.3.0
 
 # Show help
-# uvx opensandbox-server -h
+# uvx opensandbox-server@1.3.0 -h
 ```
 
 ### Create a Sandbox and Execute Commands/Scripts
@@ -237,7 +237,7 @@ The OpenSandbox MCP server exposes sandbox creation, command execution, and text
 Install and run:
 
 ```bash
-pip install opensandbox-mcp
+pip install opensandbox-mcp==1.3.0
 opensandbox-mcp --domain localhost:8080 --protocol http
 ```
 

@@ -267,7 +267,7 @@ func newForwardHostResolver(
 // /healthz, so the server never starts the workload before capture is active
 // and the gateway is reachable.
 // Enforcement is retained on shutdown (fail closed).
-func runForwardSidecar(ctx context.Context, fm *forwardMode) {
+func runForwardSidecar(ctx context.Context, fm *forwardMode, scan *scanRuntime) {
 	log.Infof("enforcement mode: %s (gateway %s://%s:%d)", constants.PolicyForward, fm.gateway.Scheme, fm.gateway.Host, fm.gateway.Port)
 
 	hostsPath := preferSnapshotFile(forwardSnapshotHostsPath, "/etc/hosts")
@@ -277,7 +277,7 @@ func runForwardSidecar(ctx context.Context, fm *forwardMode) {
 	if telemetryEP != nil && len(telemetryEP.IPs) == 0 && telemetryHost != "" {
 		telemetryEP.IPs = dnsproxy.HostsFileIPs(telemetryHost, hostsPath)
 	}
-	otelShutdown, err := telemetry.InitWithDialControl(ctx, forwarder.MarkControl(constants.TelemetryMarkValue))
+	otelShutdown, err := telemetry.InitWithDialControl(ctx, forwarder.MarkControl(constants.TelemetryMarkValue), scan.telemetryDialer())
 	if err != nil {
 		log.Warnf("OpenTelemetry metrics disabled (continuing without OTLP): %v", err)
 		otelShutdown = nil
@@ -293,16 +293,17 @@ func runForwardSidecar(ctx context.Context, fm *forwardMode) {
 	}
 
 	ep, gatewayIsLiteral := buildForwardEndpoint(fm.gateway.Host, fm.gateway.Port, constants.ForwarderMarkValue, hostsPath)
-	dropRuntime, closeDrop, err := startDropTelemetry(ctx, nftables.TableName, nftables.RunDropProbe, nil)
+	dropRuntime, closeDrop, err := startDropTelemetry(ctx, nftables.TableName, nftables.RunDropProbe, nil, scan.observe)
 	if err != nil {
 		log.Fatalf("drop telemetry configuration: %v", err)
 	}
 	defer closeDrop()
 	nftMgr := nftables.NewManagerWithOptions(nftables.Options{
-		DropTelemetry:       dropRuntime,
-		UpstreamProxy:       ep,
-		Telemetry:           telemetryEP,
-		ForwardRedirectPort: constants.DefaultForwarderPort,
+		DropTelemetry:           dropRuntime,
+		ControlTraffic:          scan != nil,
+		ContainmentIngressPorts: scan.controlReplyPorts(),
+		UpstreamProxy:           ep,
+		Telemetry:               telemetryEP,
 	})
 	if err := nftMgr.ApplyStatic(ctx, policy.DefaultDenyPolicy()); err != nil {
 		log.Fatalf("forward mode: nftables apply failed: %v", err)
@@ -342,6 +343,7 @@ func runForwardSidecar(ctx context.Context, fm *forwardMode) {
 			}
 		})
 	}
+	scan.start(ctx, proxy)
 	if err := proxy.Start(ctx); err != nil {
 		log.Fatalf("failed to start dns proxy: %v", err)
 	}
@@ -366,7 +368,12 @@ func runForwardSidecar(ctx context.Context, fm *forwardMode) {
 	safego.Go(func() { health.run(ctx, fm.fwd.ProbeGateway) })
 
 	httpAddr := envOrDefault(constants.EnvEgressHTTPAddr, constants.DefaultEgressServerAddr)
-	srv := &http.Server{Addr: httpAddr, Handler: forwardHTTPHandler(health.err), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Addr: httpAddr, Handler: forwardHTTPHandler(func() error {
+		if scan != nil && scan.active.Load() {
+			return nil
+		}
+		return health.err()
+	}), ReadHeaderTimeout: 10 * time.Second}
 	safego.Go(func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("forward mode: http server: %v", err)
@@ -457,7 +464,7 @@ func (h *gatewayHealth) run(ctx context.Context, probe func(context.Context) err
 // /healthz is 503 while the gateway is unreachable (OSEP-0030 observability).
 func forwardHTTPHandler(gatewayErr func() error) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+	health := func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if err := gatewayErr(); err != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -465,7 +472,9 @@ func forwardHTTPHandler(gatewayErr func() error) http.Handler {
 			return
 		}
 		_, _ = w.Write([]byte(`{"status":"ok","egressMode":"forward","gateway":"reachable"}`))
-	})
+	}
+	mux.HandleFunc("/healthz", health)
+	registerScanReadiness(mux, health)
 	mux.HandleFunc("/policy", func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "policy API is disabled in egress forward mode", http.StatusConflict)
 	})

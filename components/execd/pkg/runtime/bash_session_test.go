@@ -524,6 +524,49 @@ func TestBashSession_cwdPersistsWithoutOverride(t *testing.T) {
 	require.Equal(t, targetDir, finalCwd, "expected session cwd to stay at %q", targetDir)
 }
 
+// When the session's directory is gone, the run fails instead of running the
+// command in execd's own working directory.
+func TestBashSession_runFailsWhenCwdIsGone(t *testing.T) {
+	session := newBashSession("", nil)
+	t.Cleanup(func() { _ = session.close() })
+	require.NoError(t, session.start())
+
+	execdDir := t.TempDir()
+	t.Chdir(execdDir)
+	sessionDir := filepath.Join(t.TempDir(), "work")
+	require.NoError(t, os.Mkdir(sessionDir, 0o755))
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    "cd " + sessionDir,
+		Timeout: 3 * time.Second,
+	}))
+	require.NoError(t, os.Remove(sessionDir))
+
+	var exitCode *int
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    "touch ran-here",
+		Timeout: 3 * time.Second,
+		Hooks: ExecuteResultHook{
+			OnExecuteError: func(err *execute.ErrorOutput) { exitCode = err.ExitCode },
+		},
+	}))
+
+	require.NotNil(t, exitCode, "the run should fail")
+	require.NotZero(t, *exitCode)
+	require.NoFileExists(t, filepath.Join(execdDir, "ran-here"))
+
+	// A run that names a directory moves the session on.
+	newDir := t.TempDir()
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    "touch ran-here",
+		Cwd:     newDir,
+		Timeout: 3 * time.Second,
+	}))
+	require.FileExists(t, filepath.Join(newDir, "ran-here"))
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	require.Equal(t, newDir, session.cwd)
+}
+
 // A set -x or set -v left on by the user traces the wrapper's lines into the
 // output; the trace must not be read as the env dump, pwd or exit code.
 func TestBashSession_tracingKeepsProtocol(t *testing.T) {
@@ -920,6 +963,142 @@ func TestBashSession_DeleteBashSessionKillsRunningProcess(t *testing.T) {
 	err = c.DeleteBashSession(sessionID)
 	require.Error(t, err)
 	require.ErrorIs(t, err, ErrContextNotFound)
+}
+
+// Interrupting a session stops its running command and keeps the session,
+// as an isolated session does; DELETE /session is what ends it.
+func TestBashSession_InterruptKeepsSession(t *testing.T) {
+	requireBash(t)
+
+	c := NewController("", "")
+	sessionID, err := c.CreateBashSession(&CreateContextRequest{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.DeleteBashSession(sessionID) })
+	run := func(code string, hooks ExecuteResultHook) error {
+		return c.RunInBashSession(context.Background(), &ExecuteCodeRequest{
+			Language: Bash,
+			Context:  sessionID,
+			Code:     code,
+			Timeout:  60 * time.Second,
+			Hooks:    hooks,
+		})
+	}
+	require.NoError(t, run("export FOO=kept", ExecuteResultHook{}))
+
+	runDone := make(chan error, 1)
+	safego.Go(func() { runDone <- run("sleep 30", ExecuteResultHook{}) })
+	session := c.getBashSession(sessionID)
+	require.Eventually(t, func() bool {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		return len(session.runPids) > 0
+	}, 3*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, c.Interrupt(sessionID))
+	select {
+	case <-runDone:
+	case <-time.After(3 * time.Second):
+		require.Fail(t, "the interrupted run did not return within 3s")
+	}
+
+	var stdout []string
+	require.NoError(t, run("echo $FOO", ExecuteResultHook{
+		OnExecuteStdout: func(text string) { stdout = append(stdout, text) },
+	}))
+	require.Equal(t, []string{"kept\n"}, stdout)
+}
+
+// An interrupt that lands after the run reported init but before its process
+// is tracked still stops that run.
+func TestBashSession_InterruptStopsRunStillStarting(t *testing.T) {
+	session := newBashSession("", nil)
+	require.NoError(t, session.start())
+	t.Cleanup(func() { _ = session.close() })
+
+	start := time.Now()
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    "sleep 30",
+		Timeout: 60 * time.Second,
+		Hooks: ExecuteResultHook{
+			OnExecuteInit: func(string) { session.interrupt() },
+		},
+	}))
+	require.Less(t, time.Since(start), 10*time.Second, "the interrupted run kept running")
+}
+
+// A run killed partway through the wrapper's environment dump leaves the
+// session environment as it was.
+func TestBashSession_IncompleteEnvDumpKeepsEnv(t *testing.T) {
+	requireBash(t)
+
+	session := newBashSession("", nil)
+	require.NoError(t, session.start())
+	t.Cleanup(func() { _ = session.close() })
+	run := func(code string, hooks ExecuteResultHook) {
+		require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+			Code: code, Timeout: 3 * time.Second, Hooks: hooks,
+		}))
+	}
+
+	run("export FOO=kept", ExecuteResultHook{})
+	// The markers carry a per-run nonce, so the cut has to come from the
+	// wrapper's own dump: replace the export -p it runs with one that prints a
+	// single record, holding a newline and a control character, and kills the
+	// shell before the end marker.
+	run(`export FOO=changed ONLY=$'partial\n\002value'
+export() { builtin export -p | grep -F ONLY=; kill -KILL $$; }`, ExecuteResultHook{})
+
+	var stdout []string
+	run(`echo "$FOO|${ONLY-unset}"`, ExecuteResultHook{
+		OnExecuteStdout: func(text string) { stdout = append(stdout, text) },
+	})
+	require.Equal(t, []string{"kept|unset\n"}, stdout)
+}
+
+// An interrupt keeps env values that hold newlines and control characters,
+// and later runs still restore them byte for byte.
+func TestBashSession_InterruptKeepsEnvWithControlCharacters(t *testing.T) {
+	requireBash(t)
+
+	session := newBashSession("", nil)
+	require.NoError(t, session.start())
+	t.Cleanup(func() { _ = session.close() })
+	const value = "line1\nline2\ttab\r\x02\x1b[0m end"
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    `export CTRL=$'line1\nline2\ttab\r\002\033[0m end'`,
+		Timeout: 3 * time.Second,
+	}))
+
+	runDone := make(chan error, 1)
+	safego.Go(func() {
+		runDone <- session.run(context.Background(), &ExecuteCodeRequest{Code: "sleep 30", Timeout: 60 * time.Second})
+	})
+	require.Eventually(t, func() bool {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		return len(session.runPids) > 0
+	}, 3*time.Second, 10*time.Millisecond)
+	session.interrupt()
+	select {
+	case <-runDone:
+	case <-time.After(3 * time.Second):
+		require.Fail(t, "the interrupted run did not return within 3s")
+	}
+
+	for range 2 {
+		var stdout strings.Builder
+		require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+			Code:    `printf '%s' "$CTRL"`,
+			Timeout: 3 * time.Second,
+			Hooks: ExecuteResultHook{
+				OnExecuteStdout: func(text string) { stdout.WriteString(text) },
+			},
+		}))
+		require.Equal(t, value, stdout.String())
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	require.Equal(t, value, session.env["CTRL"])
 }
 
 func TestBashSession_CloseWithNoActiveRun(t *testing.T) {

@@ -528,10 +528,10 @@ _PROXY_LOOKUPS = [
 ]
 
 
-def _container(*, paused, labels=None):
+def _container(*, paused, labels=None, running=True):
     container = MagicMock()
     container.attrs = {
-        "State": {"Running": True, "Paused": paused},
+        "State": {"Running": running, "Paused": paused},
         "Config": {"Labels": labels or {}},
         "NetworkSettings": {"IPAddress": "172.17.0.5"},
     }
@@ -580,6 +580,25 @@ def test_get_endpoint_for_the_proxy_rejects_a_paused_sandbox(mock_docker_service
 
 
 @pytest.mark.parametrize(("network_mode", "kwargs"), _PROXY_LOOKUPS)
+def test_get_endpoint_for_the_proxy_rejects_an_exited_sandbox(mock_docker_service, network_mode, kwargs):
+    # An exited container has no IP and refuses connections: answer the
+    # state conflict instead of a 500 that calls the container running.
+    from fastapi import HTTPException
+
+    service, mock_client = mock_docker_service
+    _use_network_mode(service, network_mode)
+    exited = _container(paused=False, running=False, labels={SANDBOX_HTTP_PORT_LABEL: "50001"})
+    exited.attrs["NetworkSettings"] = {"IPAddress": "", "Networks": {}}
+    _serve_containers(mock_client, exited)
+
+    with pytest.raises(HTTPException) as exc_info:
+        service.get_endpoint("sbx-123", 44772, **kwargs)
+
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["code"] == "DOCKER::SANDBOX_NOT_RUNNING"
+
+
+@pytest.mark.parametrize(("network_mode", "kwargs"), _PROXY_LOOKUPS)
 def test_get_endpoint_for_the_proxy_judges_the_egress_api_by_the_sidecar(
     mock_docker_service, network_mode, kwargs
 ):
@@ -605,6 +624,29 @@ def test_get_endpoint_for_the_proxy_judges_the_egress_api_by_the_sidecar(
     expected = "127.0.0.1:18080" if direct else "127.0.0.1:50002/proxy/18080"
     assert endpoint.endpoint == expected
     assert endpoint.headers == {OPEN_SANDBOX_EGRESS_AUTH_HEADER: "egress-token"}
+
+
+@pytest.mark.parametrize(("network_mode", "kwargs"), _PROXY_LOOKUPS)
+def test_get_endpoint_for_the_proxy_rejects_the_egress_api_of_an_exited_sandbox(
+    mock_docker_service, network_mode, kwargs
+):
+    # The sidecar outlives an exited sandbox container, but the egress API is
+    # reached through execd's /proxy route inside that container.
+    from fastapi import HTTPException
+
+    service, mock_client = mock_docker_service
+    _use_network_mode(service, network_mode)
+    _serve_containers(
+        mock_client,
+        _container(paused=False, running=False, labels=_EGRESS_LABELS),
+        sidecar=_container(paused=False),
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        service.get_endpoint("sbx-123", 18080, **kwargs)
+
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["code"] == "DOCKER::SANDBOX_NOT_RUNNING"
 
 
 @pytest.mark.parametrize(("network_mode", "kwargs"), _PROXY_LOOKUPS)

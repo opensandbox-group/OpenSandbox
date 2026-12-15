@@ -61,7 +61,7 @@ internal static class NetworkPolicyCodec
     /// — no target/ports, an empty or out-of-range ports list, duplicates,
     /// more than 256 ports, a domain target combined with ports — surface at
     /// the call site with the offending rule index instead of as a remote
-    /// 422. Every wire path that serializes rules validates through this.
+    /// 400. Every wire path that serializes rules validates through this.
     /// </summary>
     public static void ValidateRules(IReadOnlyList<NetworkRule> rules, string? paramName = null)
     {

@@ -535,7 +535,7 @@ def test_sync_create_restore_from_snapshot_passes_snapshot_id(
             assert secure_access is False
             assert snapshot_id == "snap-123"
             assert spec is None
-            assert entrypoint == ["tail", "-f", "/dev/null"]
+            assert entrypoint is None
             return _CreateResponse()
 
         def get_sandbox_endpoint(self, _sandbox_id, port: int, _use_server_proxy: bool = False):

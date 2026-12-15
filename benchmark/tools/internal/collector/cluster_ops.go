@@ -314,6 +314,59 @@ func (c *ClusterOps) RestoreFastletNode(ctx context.Context, nodeName string) er
 	return nil
 }
 
+// WaitForFastletOnNodeReady polls until a non-terminating fastlet Pod scheduled
+// on nodeName reports Ready, ensuring subsequent cross-node cases do not race
+// fastlet initialization after RestoreFastletNode.
+func (c *ClusterOps) WaitForFastletOnNodeReady(ctx context.Context, nodeName string) error {
+	if c.clients == nil || c.clients.Clientset == nil {
+		return fmt.Errorf("WaitForFastletOnNodeReady requires kubernetes clientset")
+	}
+	if strings.TrimSpace(nodeName) == "" {
+		return fmt.Errorf("nodeName must be non-empty")
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 3*time.Minute)
+		defer cancel()
+	}
+
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		podList, err := c.clients.Clientset.CoreV1().Pods(c.cfg.ResourceNamespace).List(ctx, metav1.ListOptions{
+			FieldSelector: "spec.nodeName=" + nodeName,
+		})
+		if err == nil {
+			for i := range podList.Items {
+				pod := &podList.Items[i]
+				if pod.Spec.NodeName != nodeName || !isFastletPod(pod) || pod.DeletionTimestamp != nil {
+					continue
+				}
+				if pod.Status.Phase == corev1.PodRunning && isPodReady(pod) {
+					return nil
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("timed out waiting for fastlet pod on node %q to become Ready: %w", nodeName, ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func isPodReady(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *ClusterOps) patchNodeTaints(ctx context.Context, nodeName string, taints []corev1.Taint) error {
 	patchBody := map[string]any{
 		"spec": map[string]any{

@@ -462,7 +462,7 @@ class TestSandboxE2ESync:
 
             # Domain + ports is rejected at validation time (the DNS layer
             # has no port dimension): the SDK's own model validation raises
-            # locally before any request, mirroring the server's 422.
+            # locally before any request, mirroring the server's 400.
             with pytest.raises((ValidationError, SandboxApiException)):
                 SandboxSync.create(
                     image=SandboxImageSpec(get_sandbox_image()),

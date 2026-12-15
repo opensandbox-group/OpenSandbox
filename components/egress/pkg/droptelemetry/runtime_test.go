@@ -613,3 +613,39 @@ func TestReplacementBaselineOnReadAndApplyFailures(t *testing.T) {
 		}
 	}
 }
+
+func TestSamplingCallbacksRequireProbeSuccess(t *testing.T) {
+	for _, success := range []bool{false, true} {
+		cfg := DefaultConfig()
+		cfg.Mode = Sample
+		cfg.Poll = time.Hour
+		runtime := New(cfg, "opensandbox")
+		ctx, cancel := context.WithCancel(context.Background())
+		calls := 0
+		var deliver func(Packet)
+		bind := func(_ context.Context, _ Config, onPacket func(Packet), _ func(error)) (func(), error) {
+			deliver = onPacket
+			deliver(Packet{}) // The receiver can run before the ruleset probe finishes.
+			return func() { deliver(Packet{}) }, nil
+		}
+		run := func(context.Context, string) ([]byte, error) {
+			deliver(Packet{})
+			if !success {
+				return nil, errors.New("probe failed")
+			}
+			return nil, nil
+		}
+		stop := runtime.Start(ctx, run, bind, func(Packet) { calls++ })
+		require.Zero(t, calls)
+		deliver(Packet{})
+		expected := 0
+		if success {
+			expected = 1
+		}
+		require.Equal(t, expected, calls)
+		stop()
+		deliver(Packet{})
+		require.Equal(t, expected, calls, "stopped or degraded sampling must not feed detection")
+		cancel()
+	}
+}

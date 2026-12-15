@@ -22,7 +22,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -129,7 +128,7 @@ func (s *fastSandboxPolicyServer) handleActions(w http.ResponseWriter, r *http.R
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxPolicyBodyBytes))
+	body, err := readBodyWithLimit(r.Body, maxPolicyBodyBytes)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("failed to read action body: %v", err), http.StatusBadRequest)
 		return
@@ -159,7 +158,7 @@ func (s *fastSandboxPolicyServer) handleActionsV2(w http.ResponseWriter, r *http
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxPolicyBodyBytes))
+	body, err := readBodyWithLimit(r.Body, maxPolicyBodyBytes)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("failed to read action body: %v", err), http.StatusBadRequest)
 		return
@@ -454,8 +453,8 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 	fence := subject.FromRevision(env)
 	att := env.Network()
 	// Serialize registration and rebind cleanup with policy and vault commits.
-	s.policyCommitMu.Lock()
-	defer s.policyCommitMu.Unlock()
+	unlockCommit := s.lockSubjectCommit(subj)
+	defer unlockCommit()
 	old, registered := s.reg.Fence(subj)
 	oldState, _ := s.reg.Get(subj)
 	if stale, ok := s.reg.Resolve(subject.SubjectKey{SourceIP: att.IP}); ok && stale != subj {
@@ -609,6 +608,15 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 	// action gate prevents a victim being re-registered before this purge.
 	for _, victim := range victims {
 		if _, exists := s.reg.Fence(victim); !exists {
+			// Serialize victim cleanup with any in-flight relay on victim's stripe.
+			// actionGate serializes all SET_BINDING callers, so holding subj's stripe
+			// while briefly acquiring a distinct victim stripe cannot form a cycle.
+			var unlockVictim func()
+			if s.subjectCommitStripe(victim) != s.subjectCommitStripe(subj) {
+				stripe := s.subjectCommitLock(victim)
+				stripe.Lock()
+				unlockVictim = stripe.Unlock
+			}
 			s.mu.Lock()
 			victimFence, known := s.subjFence[victim]
 			// Actual eviction is known outside the callback, even if a
@@ -618,6 +626,9 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 			}
 			s.mu.Unlock()
 			s.dropSubjectState(victim)
+			if unlockVictim != nil {
+				unlockVictim()
+			}
 		}
 	}
 	if err != nil {
@@ -698,8 +709,8 @@ func (s *fastSandboxPolicyServer) applyLifecycleHook(env *actionhandler.Envelope
 		// Active and updates enforcement in place) — it can never land
 		// after the activation as a pending-only write that nothing will
 		// ever consume.
-		s.policyCommitMu.Lock()
-		defer s.policyCommitMu.Unlock()
+		unlockCommit := s.lockSubjectCommit(subj)
+		defer unlockCommit()
 		// A failed activation rollback must be retried before the ACK gate,
 		// even while no child can acknowledge a snapshot. Do not infer this
 		// from registry Active: a healthy active subject may await a new ACK.
@@ -823,9 +834,9 @@ func (s *fastSandboxPolicyServer) applyRemoveBinding(env *actionhandler.Envelope
 		return purgeStatus, fmt.Errorf("binding removal blocked: %w", purgeErr)
 	}
 	if token == nil && !ok {
-		s.policyCommitMu.Lock()
+		unlockCommit := s.lockSubjectCommit(subj)
 		s.dropSubjectState(subj)
-		s.policyCommitMu.Unlock()
+		unlockCommit()
 		return http.StatusOK, nil
 	}
 	// expectedNew REMOVE cancels an unfinished registration intent, including
@@ -838,7 +849,7 @@ func (s *fastSandboxPolicyServer) applyRemoveBinding(env *actionhandler.Envelope
 	// Terminal file cleanup remains best-effort after Unregister. A failed
 	// delete leaves the file fenced to the old identity; this acknowledgement
 	// does not promise automatic cleanup retry.
-	s.policyCommitMu.Lock()
+	unlockCommit := s.lockSubjectCommit(subj)
 	s.mu.Lock()
 	if s.subjectDrain != nil {
 		// A pending rebind REMOVE may carry expectedNew while the actually
@@ -853,7 +864,7 @@ func (s *fastSandboxPolicyServer) applyRemoveBinding(env *actionhandler.Envelope
 	if err := s.dropSubjectStateLocked(subj); err != nil {
 		status := s.vaultPurgeFailureStatusLocked(subj)
 		s.mu.Unlock()
-		s.policyCommitMu.Unlock()
+		unlockCommit()
 		return status, fmt.Errorf("terminal state purge: %w", err)
 	}
 	cleared := token != nil && s.rebinds[subj] == token
@@ -861,7 +872,7 @@ func (s *fastSandboxPolicyServer) applyRemoveBinding(env *actionhandler.Envelope
 		delete(s.rebinds, subj)
 	}
 	s.mu.Unlock()
-	s.policyCommitMu.Unlock()
+	unlockCommit()
 	if cleared {
 		log.Infof("subject_rebind_cleared")
 	}

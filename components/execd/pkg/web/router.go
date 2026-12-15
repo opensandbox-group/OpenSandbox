@@ -32,6 +32,7 @@ import (
 )
 
 const internalInitPath = "/internal/init"
+const metricsRevisionKey = "metricsBindingRevision"
 
 // preInitPaths must pass the runtime-init gate before the RuntimeBinding is
 // applied: liveness, readiness, and the internal runtime-init call.
@@ -148,8 +149,6 @@ func registerExecutionRoutes(r *gin.Engine) {
 		isolated.GET("/session/:sessionId/runs/:runId", withIsolated(func(c *controller.IsolatedSessionController) { c.GetRunStatus() }))
 		isolated.GET("/session/:sessionId/runs/:runId/logs", withIsolated(func(c *controller.IsolatedSessionController) { c.GetRunLogs() }))
 		isolated.DELETE("/session/:sessionId", withIsolated(func(c *controller.IsolatedSessionController) { c.Delete() }))
-		isolated.GET("/session/:sessionId/diff", withIsolated(func(c *controller.IsolatedSessionController) { c.Diff() }))
-		isolated.POST("/session/:sessionId/commit", withIsolated(func(c *controller.IsolatedSessionController) { c.Commit() }))
 		isolated.GET("/session/:sessionId/files/info", withIsolated(func(c *controller.IsolatedSessionController) { c.GetFilesInfo() }))
 		isolated.GET("/session/:sessionId/files/download", withIsolated(func(c *controller.IsolatedSessionController) { c.DownloadFile() }))
 		isolated.POST("/session/:sessionId/files/upload", withIsolated(func(c *controller.IsolatedSessionController) { c.UploadFile() }))
@@ -180,7 +179,9 @@ func withCode(fn func(*controller.CodeInterpretingController)) gin.HandlerFunc {
 
 func withMetric(fn func(*controller.MetricController)) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
-		fn(controller.NewMetricController(ctx))
+		value, _ := ctx.Get(metricsRevisionKey)
+		revision, _ := value.(*binding.Snapshot)
+		fn(controller.NewMetricController(ctx, revision))
 	}
 }
 
@@ -256,13 +257,17 @@ func accessTokenMiddleware(legacyToken string) gin.HandlerFunc {
 			return
 		}
 
-		currentBinding := binding.Current()
+		revision := binding.CurrentSnapshot()
+		currentBinding := revision.Binding()
 		if !verifyAccessToken(currentBinding, presented, legacyToken, expectedHash, isHashed, hashValid) {
 			abortUnauthorized(ctx)
 			return
 		}
-		if fullPath == internalInitPath {
+		switch fullPath {
+		case internalInitPath:
 			ctx.Set(controller.InitAuthBindingContextKey, currentBinding)
+		case "/metrics", "/metrics/watch":
+			ctx.Set(metricsRevisionKey, revision)
 		}
 		ctx.Next()
 	}

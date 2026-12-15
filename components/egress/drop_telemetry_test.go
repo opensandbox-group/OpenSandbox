@@ -135,15 +135,19 @@ func TestStartDropTelemetry(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	bound, audited, closed := false, false, false
+	var emitSample func(droptelemetry.Packet)
 	packet := droptelemetry.Packet{Reason: droptelemetry.DenySet}
 	rt, stop, err = startDropTelemetryWith(ctx, "unused", func(context.Context, string) ([]byte, error) { return nil, nil }, func(_ context.Context, _ droptelemetry.Config, emit func(droptelemetry.Packet), _ func(error)) (func(), error) {
 		bound = true
+		emitSample = emit
 		emit(packet)
 		return func() { closed = true }, nil
 	}, func(got droptelemetry.Packet) { audited = true; require.Equal(t, packet, got) })
 	require.NoError(t, err)
 	require.NotNil(t, rt)
 	require.True(t, bound)
+	require.False(t, audited, "callbacks before a verified probe are discarded")
+	emitSample(packet)
 	require.True(t, audited)
 	stop()
 	require.True(t, closed)

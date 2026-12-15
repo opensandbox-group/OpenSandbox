@@ -490,6 +490,7 @@ class TestSkillContentQuality:
         assert '"defaultAction": "deny"' in content
         assert '"mountPath": "/workspace/data"' in content
         assert "Prefer `health` over assuming readiness from `create` output alone" in content
+        assert "`config set connection.api_key` also redacts the value" in content
 
     def test_sandbox_troubleshooting_keeps_cli_first_and_http_fallback_guidance(self) -> None:
         content = _read_builtin_skill("opensandbox-sandbox-troubleshooting.md")
@@ -524,7 +525,7 @@ class TestSkillCliAlignment:
         assert {
             "-i", "--image", "-t", "--timeout", "--entrypoint", "--network-policy-file",
             "--credential-proxy", "--volumes-file", "--skip-health-check",
-            "--ready-timeout", "--template", "--snapshot-id", "-o", "--output",
+            "--ready-timeout", "--template", "--snapshot-id", "--inherit-snapshot-resources", "-o", "--output",
         } <= _option_names(create_cmd)
         assert {"--skip-health-check", "--resume-timeout", "-o", "--output"} <= _option_names(resume_cmd)
         assert {"-p", "--port", "-o", "--output"} <= _option_names(endpoint_cmd)
@@ -547,7 +548,8 @@ class TestSkillCliAlignment:
             _command(["file", "write"])
         )
         assert {"-p", "--pattern", "-o", "--output"} <= _option_names(_command(["file", "search"]))
-        assert {"--mode", "--owner", "--group", "-o", "--output"} <= _option_names(_command(["file", "chmod"]))
+        for command in ("mkdir", "chmod"):
+            assert {"--mode", "--owner", "--group", "-o", "--output"} <= _option_names(_command(["file", command]))
         assert {"--old", "--new", "-o", "--output"} <= _option_names(_command(["file", "replace"]))
 
     def test_network_egress_and_diagnostics_skills_match_cli(self) -> None:

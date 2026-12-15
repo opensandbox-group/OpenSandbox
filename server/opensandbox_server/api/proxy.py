@@ -808,8 +808,8 @@ _PROXY_OPENAPI_EXTRA = {
 
 # Keep the multi-method route first for runtime dispatch so 405 responses retain
 # the complete Allow header. The method-specific routes provide unique OpenAPI IDs.
-# Merge response metadata via openapi_extra after FastAPI adds validation errors;
-# responses={"default": ...} would suppress its automatic 422 response.
+# Response metadata is merged via openapi_extra. main.py drops FastAPI's
+# automatic 422 from these operations: "default" already covers server errors.
 router.add_api_route(
     "/sandboxes/{sandbox_id}/proxy/{port}",
     proxy_sandbox_endpoint_root,
