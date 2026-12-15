@@ -151,6 +151,52 @@ func TestPersistRuntimeView_RejectsStaleLifecycleStatus(t *testing.T) {
 }
 
 func TestPatchBatchSandboxEndpoints(t *testing.T) {
+	testEnvironment := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		ErrorIfCRDPathMissing: true,
+		BinaryAssetsDirectory: getFirstFoundEnvTestBinaryDir(),
+	}
+	config, err := testEnvironment.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, testEnvironment.Stop()) })
+	c, err := client.New(config, client.Options{Scheme: testscheme})
+	require.NoError(t, err)
+	ctx := context.Background()
+	r := &BatchSandboxReconciler{Client: c, StatusRVExpectation: expectations.NewResourceVersionExpectation()}
+
+	t.Run("pending endpoints preserve the allocation status write", func(t *testing.T) {
+		bs := &sandboxv1alpha1.BatchSandbox{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "startup-", Namespace: "default"},
+			Spec:       sandboxv1alpha1.BatchSandboxSpec{Replicas: ptr.To(int32(1))},
+		}
+		require.NoError(t, c.Create(ctx, bs))
+		pod := &corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodPending}}
+		view := buildRuntimeView(bs, []*corev1.Pod{pod})
+		bs.Status = *view.status
+		require.NoError(t, c.Status().Update(ctx, bs))
+		require.Equal(t, sandboxv1alpha1.BatchSandboxPhasePending, bs.Status.Phase)
+		require.Zero(t, bs.Status.Allocated)
+
+		// The next reconcile sees the Pending status event before any endpoint write.
+		pending := bs.DeepCopy()
+		require.NoError(t, r.patchBatchSandboxEndpoints(ctx, bs, view.endpointIPs))
+		pod.Spec.NodeName = "node-1"
+		assigned := buildRuntimeView(pending, []*corev1.Pod{pod})
+		require.NoError(t, r.updateStatus(ctx, pending, assigned.status))
+
+		latest := &sandboxv1alpha1.BatchSandbox{}
+		key := client.ObjectKeyFromObject(bs)
+		require.NoError(t, c.Get(ctx, key, latest))
+		require.Equal(t, int32(1), latest.Status.Allocated)
+		require.NotContains(t, latest.Annotations, annotationSandboxEndpoints)
+
+		pod.Status.PodIP = "10.0.0.1"
+		addressed := buildRuntimeView(latest, []*corev1.Pod{pod})
+		require.NoError(t, r.patchBatchSandboxEndpoints(ctx, latest, addressed.endpointIPs))
+		require.NoError(t, c.Get(ctx, key, latest))
+		assert.Equal(t, `["10.0.0.1"]`, latest.Annotations[annotationSandboxEndpoints])
+	})
+
 	for _, tc := range []struct {
 		name     string
 		previous string
@@ -165,14 +211,11 @@ func TestPatchBatchSandboxEndpoints(t *testing.T) {
 		{name: "pods removed", previous: `["10.0.0.1"]`, ips: []string{}, want: `[]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			bs := &sandboxv1alpha1.BatchSandbox{ObjectMeta: metav1.ObjectMeta{Name: "sandbox", Namespace: "default"}}
+			bs := &sandboxv1alpha1.BatchSandbox{ObjectMeta: metav1.ObjectMeta{GenerateName: "sandbox-", Namespace: "default"}}
 			if tc.previous != "" {
 				bs.Annotations = map[string]string{annotationSandboxEndpoints: tc.previous}
 			}
-			c := fake.NewClientBuilder().WithScheme(testscheme).Build()
 			require.NoError(t, c.Create(ctx, bs))
-			r := &BatchSandboxReconciler{Client: c}
 			require.NoError(t, r.patchBatchSandboxEndpoints(ctx, bs, tc.ips))
 			var latest sandboxv1alpha1.BatchSandbox
 			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(bs), &latest))
