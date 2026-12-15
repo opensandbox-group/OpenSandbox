@@ -1094,6 +1094,8 @@ class TestSandboxMetrics:
             cpu_nr_throttled=0,
             workload_cpu_nr_throttled=5,
             workload_cpu_throttled_usec=100,
+            cpu_some_pressure_avg10=0,
+            io_full_pressure_avg10=7.25,
         )
 
         result = _invoke(runner, ["sandbox", "metrics", "sb-1", "-o", fmt], sandbox=mock_sb)
@@ -1104,6 +1106,9 @@ class TestSandboxMetrics:
         assert data["workload_cpu_nr_throttled"] == 5
         assert data["workload_cpu_throttled_usec"] == 100
         assert "cpu_throttled_usec" not in data
+        assert data["cpu_some_pressure_avg10"] == 0
+        assert "mem_full_pressure_avg10" not in data
+        assert data["io_full_pressure_avg10"] == 7.25
 
     @pytest.mark.parametrize("fmt", ["json", "yaml", "raw", "table"])
     def test_metrics_watch_streams_samples(self, runner: CliRunner, fmt: str) -> None:
@@ -1112,7 +1117,8 @@ class TestSandboxMetrics:
                 self.lines = [
                     'data: {"cpu_count": 2, "cpu_used_pct": 12.5, "mem_total_mib": 1024, "mem_used_mib": 256, "timestamp": 1710000000000}',
                     "",
-                    'data: {"cpu_count": 2, "cpu_used_pct": 18.0, "mem_total_mib": 1024, "mem_used_mib": 300, "timestamp": 1710000001000, "cpu_nr_throttled": 0, "cpu_throttled_usec": 0, "workload_cpu_nr_throttled": 5, "workload_cpu_throttled_usec": 100}',
+                    'data: {"cpu_count": 2, "cpu_used_pct": 18.0, "mem_total_mib": 1024, "mem_used_mib": 300, "timestamp": 1710000001000, "cpu_nr_throttled": 0, "cpu_throttled_usec": 0, "workload_cpu_nr_throttled": 5, "workload_cpu_throttled_usec": 100, "cpu_some_pressure_avg10": 0, "io_full_pressure_avg10": 7.25}',
+                    '{"cpu_count": 2, "cpu_used_pct": 18.0, "mem_total_mib": 1024, "mem_used_mib": 300, "timestamp": 1710000002000, "cpu_some_pressure_avg10": 8.5, "mem_full_pressure_avg10": 4.25, "io_full_pressure_avg10": 3.125}',
                 ]
 
             def __enter__(self) -> _FakeResponse:
@@ -1140,29 +1146,40 @@ class TestSandboxMetrics:
             assert result.output.splitlines() == [
                 "[2024-03-09T16:00:00+00:00] cpu=12.50% cores=2 mem=256.00/1024.00MiB",
                 "[2024-03-09T16:00:01+00:00] cpu=18.00% cores=2 mem=300.00/1024.00MiB",
+                "[2024-03-09T16:00:02+00:00] cpu=18.00% cores=2 mem=300.00/1024.00MiB",
             ]
             return
         if fmt == "yaml":
             samples = list(yaml.safe_load_all(result.output))
-            assert [sample["timestamp"] for sample in samples] == [1710000000000, 1710000001000]
+            assert [sample["timestamp"] for sample in samples] == [1710000000000, 1710000001000, 1710000002000]
             assert samples[1]["cpu_nr_throttled"] == 0
             assert samples[1]["workload_cpu_throttled_usec"] == 100
+            assert samples[1]["cpu_some_pressure_avg10"] == 0
+            assert "mem_full_pressure_avg10" not in samples[1]
+            assert samples[2]["mem_full_pressure_avg10"] == 4.25
             return
 
         lines = [json.loads(line) for line in result.output.strip().splitlines()]
-        assert len(lines) == 2
+        assert len(lines) == 3
         assert lines[0]["cpu_used_percentage"] == 12.5
         assert lines[0].keys().isdisjoint({
             "cpu_nr_throttled",
             "cpu_throttled_usec",
             "workload_cpu_nr_throttled",
             "workload_cpu_throttled_usec",
+            "cpu_some_pressure_avg10",
+            "mem_full_pressure_avg10",
+            "io_full_pressure_avg10",
         })
         assert lines[1]["memory_used_in_mib"] == 300
         assert lines[1]["cpu_nr_throttled"] == 0
         assert lines[1]["cpu_throttled_usec"] == 0
         assert lines[1]["workload_cpu_nr_throttled"] == 5
         assert lines[1]["workload_cpu_throttled_usec"] == 100
+        assert lines[1]["cpu_some_pressure_avg10"] == 0
+        assert "mem_full_pressure_avg10" not in lines[1]
+        assert lines[1]["io_full_pressure_avg10"] == 7.25
+        assert lines[2]["mem_full_pressure_avg10"] == 4.25
 
 
 class TestSandboxEndpoint:
