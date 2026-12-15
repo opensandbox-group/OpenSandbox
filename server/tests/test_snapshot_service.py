@@ -476,6 +476,51 @@ def test_snapshot_service_fails_unconfirmed_rootfs_only_artifacts(
     assert "upgrade" in (fetched.status.message or "")
 
 
+@pytest.mark.parametrize("operation", ["get", "list", "delete", "failed", "race"])
+def test_retry_worker_result_after_metadata_write_failure(tmp_path, monkeypatch, operation) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    runtime = StubSnapshotRuntime()
+    runtime.create_result = SnapshotRuntimeStatus(
+        state=SnapshotState.FAILED if operation == "failed" else SnapshotState.READY,
+        image=None if operation == "failed" else "registry:committed",
+        reason="commit_failed" if operation == "failed" else "commit_ready",
+    )
+    service = PersistedSnapshotService(
+        repo, StubSandboxService(), snapshot_runtime=runtime, snapshot_executor=ImmediateExecutor()
+    )
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(repo, "update_if_state", Mock(side_effect=OSError("write unavailable")))
+            created = service.create_snapshot("sbx-001", CreateSnapshotRequest(name="test"))
+            assert service.get_snapshot(created.id).status.state == "Creating"
+
+        if operation == "race":
+            stale = repo.get(created.id)
+            assert stale is not None
+            winner = _snapshot_record(created.id, SnapshotState.READY, image="registry:other")
+            repo.update(winner)
+            assert service.sync_snapshot_record(stale).restore_config.image == "registry:other"
+            assert runtime.delete_calls == []
+        elif operation == "delete":
+            service.delete_snapshot(created.id)
+            assert runtime.delete_calls == [(created.id, "registry:committed")]
+            assert repo.get(created.id) is None
+        else:
+            if operation == "list":
+                service.list_snapshots(ListSnapshotsRequest())
+            else:
+                service.get_snapshot(created.id)
+            stored = repo.get(created.id)
+            assert stored is not None
+            assert stored.status.state == runtime.create_result.state
+            assert stored.status.reason == runtime.create_result.reason
+            assert stored.restore_config.image == runtime.create_result.image
+        assert runtime.calls == [(created.id, "sbx-001")]
+        assert not service._pending_worker_results
+    finally:
+        service.close()
+
+
 def test_snapshot_service_marks_snapshot_ready_from_worker(tmp_path) -> None:
     repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
     runtime = StubSnapshotRuntime()

@@ -84,6 +84,7 @@ from opensandbox_server.tenants.context import get_current_tenant
 logger = logging.getLogger(__name__)
 SNAPSHOT_RECOVERY_PAGE_SIZE = 200
 SNAPSHOT_WORKER_MAX_WORKERS = 2
+MAX_PENDING_WORKER_RESULTS = 1024
 # Read-time sync budget for list requests: each CREATING row costs one
 # runtime inspection (a gRPC round trip for fsb), so converging a page is
 # capped by deadline rather than by page size. Rows past the budget stay
@@ -149,6 +150,7 @@ class PersistedSnapshotService(SnapshotService):
         )
         self._inflight_snapshot_ids: set[str] = set()
         self._inflight_lock = Lock()
+        self._pending_worker_results: dict[str, SnapshotRuntimeStatus] = {}
         register_snapshot_revalidator(self._snapshot_repository, self.sync_snapshot_record)
         if recover_unfinished_snapshots:
             self.recover_unfinished_snapshots()
@@ -387,6 +389,7 @@ class PersistedSnapshotService(SnapshotService):
                 },
             )
         self._verify_tenant_access(record)
+        record = self._retry_worker_result(record)
 
         if record.status.state == SnapshotState.CREATING:
             raise HTTPException(
@@ -540,26 +543,21 @@ class PersistedSnapshotService(SnapshotService):
 
     def _sync_creating_records(self, records: list[SnapshotRecord]) -> None:
         """Converge unfinished rows in place within a bounded per-request budget."""
-        if getattr(self._snapshot_runtime, "start_status_watch", None) is None:
-            # Inline runtimes complete their own rows; observing them here
-            # would misreport in-flight work.
-            return
         deadline = time.monotonic() + SNAPSHOT_LIST_SYNC_BUDGET_SECONDS
         for index, record in enumerate(records):
             if not self._needs_runtime_convergence(record):
                 continue
             if time.monotonic() >= deadline:
                 return
-            if self._converge_from_runtime(record):
-                records[index] = self._snapshot_repository.get(record.id) or record
+            records[index] = self._sync_creating_record(record)
 
     def _sync_creating_record(self, record: SnapshotRecord) -> SnapshotRecord:
         """Read-time sync: re-check an unfinished row before responding."""
-        if not self._needs_runtime_convergence(record):
-            return record
         if getattr(self._snapshot_runtime, "start_status_watch", None) is None:
-            # Inline runtimes complete their own rows; observing them here
-            # would misreport in-flight work.
+            # A queued Docker commit may not have an image yet. Only replay
+            # a result actually returned by a worker, never infer it from absence.
+            return self._retry_worker_result(record)
+        if not self._needs_runtime_convergence(record):
             return record
         if not self._converge_from_runtime(record):
             return record
@@ -670,8 +668,6 @@ class PersistedSnapshotService(SnapshotService):
                 reason="snapshot_runtime_failed",
                 message=str(exc),
             )
-            self._complete_snapshot(record, runtime_status)
-            return
 
         if runtime_status is None:
             runtime_status = SnapshotRuntimeStatus(
@@ -680,7 +676,42 @@ class PersistedSnapshotService(SnapshotService):
                 message="Snapshot runtime did not return a final status.",
             )
 
-        self._complete_snapshot(record, runtime_status)
+        try:
+            self._complete_snapshot(record, runtime_status)
+        except Exception:
+            if (
+                getattr(self._snapshot_runtime, "start_status_watch", None) is None
+                and runtime_status.state in (SnapshotState.READY, SnapshotState.FAILED)
+            ):
+                with self._inflight_lock:
+                    # Bound memory if writes keep failing and clients never poll.
+                    pending = self._pending_worker_results
+                    if len(pending) >= MAX_PENDING_WORKER_RESULTS:
+                        oldest = next(iter(pending))
+                        del pending[oldest]
+                        logger.warning("Snapshot %s deferred to startup recovery", oldest)
+                    pending[record.id] = runtime_status
+            raise
+
+    def _retry_worker_result(self, record: SnapshotRecord) -> SnapshotRecord:
+        with self._inflight_lock:
+            result = self._pending_worker_results.get(record.id)
+        if result is None:
+            return record
+        if record.status.state == SnapshotState.CREATING:
+            updated = self._build_runtime_status_record(record, result)
+            if updated is not None:
+                try:
+                    # Another reader may already have persisted or deleted it.
+                    # Replaying _complete_snapshot could repeat artifact cleanup.
+                    self._snapshot_repository.update_if_state(updated, SnapshotState.CREATING)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Could not persist snapshot %s: %s", record.id, exc)
+                    return record
+                record = self._snapshot_repository.get(record.id) or record
+        with self._inflight_lock:
+            self._pending_worker_results.pop(record.id, None)
+        return record
 
     def _log_worker_failure(self, future: Future) -> None:
         try:
