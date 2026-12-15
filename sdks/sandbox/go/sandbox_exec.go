@@ -147,3 +147,11 @@ func (s *Sandbox) GetMetricsWithThrottling(ctx context.Context) (*MetricsWithThr
 	}
 	return s.execd.GetMetricsWithThrottling(ctx)
 }
+
+// GetMetricsWithPressure returns resource usage, CPU throttling and pressure.
+func (s *Sandbox) GetMetricsWithPressure(ctx context.Context) (*MetricsWithPressure, error) {
+	if s.execd == nil {
+		return nil, fmt.Errorf("opensandbox: execd client not initialized")
+	}
+	return s.execd.GetMetricsWithPressure(ctx)
+}

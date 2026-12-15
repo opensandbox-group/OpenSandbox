@@ -113,10 +113,11 @@ type fastSandboxPolicyServer struct {
 	// policyRecovery is the policy persistence recovery latch (same
 	// mechanics as vaultRecovery).
 	policyRecovery atomic.Pointer[policyRecoveryState]
-	// policyCommitMu serializes policy file-commit operations process-wide
-	// (relay writers from different server replicas do not serialize with
-	// each other or with a concurrent SET_BINDING commit).
-	policyCommitMu sync.RWMutex
+	// policyCommitMu is the table-wide overlay fence: applyAlwaysOverlay takes
+	// the write lock, while single-subject transactions take RLock() paired
+	// with their subjectCommitLocks stripe so unrelated subjects run in parallel.
+	policyCommitMu     sync.RWMutex
+	subjectCommitLocks [256]sync.RWMutex
 
 	// Under gwMu, publish gateway ownership only after nft replacement succeeds so failed cleanup stays retryable.
 	// appliedGateways caches the last gateway set committed to the kernel; nil means unknown/ambiguous
@@ -139,8 +140,6 @@ type fastSandboxPolicyServer struct {
 	mitmDports      []int
 	mitmIncremental bool
 	mitmTableReady  bool
-
-	policyMu sync.Mutex // serializes policy applies (registry + nft stay ordered)
 
 	// alwaysLoader polls the operator always-rule files; nil disables the
 	// reload job. Wired by SetAlwaysRuleLoader at profile assembly.
@@ -193,6 +192,55 @@ func (s *fastSandboxPolicyServer) ownerLock(subj subject.Subject) *sync.RWMutex 
 	// prevents requests for arbitrary subjects from growing a lock map forever;
 	// hash collisions only serialize otherwise independent subjects.
 	return &s.actionOwnerLocks[crc32.ChecksumIEEE([]byte(subj))%uint32(len(s.actionOwnerLocks))]
+}
+
+func (s *fastSandboxPolicyServer) subjectCommitStripe(subj subject.Subject) uint32 {
+	return crc32.ChecksumIEEE([]byte(subj)) % uint32(len(s.subjectCommitLocks))
+}
+
+func (s *fastSandboxPolicyServer) subjectCommitLock(subj subject.Subject) *sync.RWMutex {
+	return &s.subjectCommitLocks[s.subjectCommitStripe(subj)]
+}
+
+// lockSubjectCommit acquires the global overlay read lock and the subject's
+// exclusive commit stripe. Lock order: ownerLock → policyCommitMu → subjectCommitLocks → s.mu.
+func (s *fastSandboxPolicyServer) lockSubjectCommit(subj subject.Subject) func() {
+	s.policyCommitMu.RLock()
+	stripe := s.subjectCommitLock(subj)
+	stripe.Lock()
+	return func() {
+		stripe.Unlock()
+		s.policyCommitMu.RUnlock()
+	}
+}
+
+// rlockSubjectCommit acquires the global overlay read lock and the subject's
+// shared commit stripe for consistent read-only relay snapshots.
+func (s *fastSandboxPolicyServer) rlockSubjectCommit(subj subject.Subject) func() {
+	s.policyCommitMu.RLock()
+	stripe := s.subjectCommitLock(subj)
+	stripe.RLock()
+	return func() {
+		stripe.RUnlock()
+		s.policyCommitMu.RUnlock()
+	}
+}
+
+// tryRLockSubjectCommit non-blockingly checks whether both the global overlay
+// and this subject's commit stripe are free of writers.
+func (s *fastSandboxPolicyServer) tryRLockSubjectCommit(subj subject.Subject) (func(), bool) {
+	if !s.policyCommitMu.TryRLock() {
+		return nil, false
+	}
+	stripe := s.subjectCommitLock(subj)
+	if !stripe.TryRLock() {
+		s.policyCommitMu.RUnlock()
+		return nil, false
+	}
+	return func() {
+		stripe.RUnlock()
+		s.policyCommitMu.RUnlock()
+	}, true
 }
 
 // SetMitm wires the shared mitmproxy into the control plane: the healthz gate
@@ -584,24 +632,18 @@ func (s *fastSandboxPolicyServer) resolveAdmittedVaultAccess(admission credentia
 	return credentialvault.ResolveAccess{SandboxID: sandboxID, Store: entry.store, ExpectedRevision: &admission.Revision.VaultRevision}, nil
 }
 
-// applyPolicy applies a policy to a subject. Ordering: nft FIRST, registry
-// AFTER — a failed kernel apply leaves the registry (and therefore DNS
-// dispatch) on the previous policy, so the documented atomic transition
-// stays fail-closed: a failed tightening update never leaves the registry
-// reporting the new policy while the kernel still enforces the old one.
-// The nft swap uses the always-rule MERGED policy (reg.EffectiveOf), so
-// allow.always/deny.always are enforced at the IP layer too — matching the
-// sidecar profile's commitPolicy behavior. The operator always-rule overlay
-// hot-reloads atomically (reloadAlwaysRules), so kernel and DNS never
-// disagree about a subject.
+// applyPolicy applies a policy to a subject. Callers hold policyCommitMu(R) +
+// subjectCommitLocks(subj) (or policyCommitMu(W) for whole-table operations),
+// which serializes same-subject mutations and excludes applyAlwaysOverlay while
+// allowing distinct subjects to enter nft.ApplyPolicy concurrently for batching.
+// Ordering: nft FIRST, registry AFTER — a failed kernel apply leaves the
+// registry (and therefore DNS dispatch) on the previous policy, so the
+// documented atomic transition stays fail-closed.
 func (s *fastSandboxPolicyServer) applyPolicy(subj subject.Subject, pol *policy.NetworkPolicy) error {
-	s.policyMu.Lock()
-	defer s.policyMu.Unlock()
 	s.replaceHTTPOrigins(subj)
 	eff := s.reg.EffectiveOf(pol)
-	// Bounded (policyApplyTimeout): every applyPolicy caller runs under
-	// policyCommitMu, so one slow nft transaction would head-of-line-block
-	// every subject's writes.
+	// Bounded (policyApplyTimeout): prevents one stalled nft transaction from
+	// pinning the subject's commit stripe indefinitely.
 	nftCtx, cancel := context.WithTimeout(s.ctx, policyApplyTimeout)
 	defer cancel()
 	if err := s.nft.ApplyPolicy(nftCtx, subj, eff); err != nil {
@@ -665,19 +707,12 @@ func (s *fastSandboxPolicyServer) reloadAlwaysRules() (bool, error) {
 	return changed, err
 }
 
-// applyAlwaysOverlay is the loader's apply callback. policyCommitMu comes
-// first (the applyPolicy caller order): the SET_BINDING / hook / rollback
-// deny-first transitions hold it but not policyMu, so without it a reload
-// could snapshot an active policy whose deny-first transition commits first
-// and get that stale allow policy re-emitted by the rebuild. A registering
-// subject cannot reach active state (policy application needs policyMu); a
-// subject the applier holds deny-first stays deny-first via the reload's
-// inst.pol guard even if it raced the snapshot.
+// applyAlwaysOverlay is the loader's apply callback. Holding policyCommitMu's
+// write lock excludes all single-subject transactions (which take RLock) so no
+// concurrent policy or deny-first transition can race the whole-table rebuild.
 func (s *fastSandboxPolicyServer) applyAlwaysOverlay(deny, allow []policy.EgressRule) error {
 	s.policyCommitMu.Lock()
 	defer s.policyCommitMu.Unlock()
-	s.policyMu.Lock()
-	defer s.policyMu.Unlock()
 
 	s.replaceOverlayHTTPOrigins()
 	pols := make(map[subject.Subject]*policy.NetworkPolicy)

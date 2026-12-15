@@ -1384,9 +1384,13 @@ async def test_create_sandbox_network_policy_enables_mitm_only_for_credential_pr
         "/run/opensandbox/egress-signing" in b for b in main_kwargs["host_config"]["binds"]
     )
     assert not any("BEGIN PRIVATE KEY" in entry for entry in sidecar_env)
+    assert not any(
+        entry.startswith("OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID=") for entry in sidecar_env
+    )
     sidecar_mock.put_archive.assert_called_once()
     assert sidecar_mock.put_archive.call_args.kwargs["path"] == "/"
     assert b"signing.key" in sidecar_mock.put_archive.call_args.kwargs["data"]
+    assert b"/kid" in sidecar_mock.put_archive.call_args.kwargs["data"]
     main_mock.put_archive.assert_not_called()
 
     forwarded_env = main_kwargs["environment"]
@@ -4010,7 +4014,7 @@ def test_renew_expiration_sets_future_timestamp_without_create_limit(tmp_path, d
 
     with (
         patch.object(service, "_get_container_by_sandbox_id", return_value=container),
-        patch.object(service, "_schedule_expiration") as mock_schedule,
+        patch.object(threading.Timer, "start") as start,
         patch.object(service, "_update_container_labels") as mock_update,
     ):
         response = service.renew_expiration(
@@ -4018,7 +4022,8 @@ def test_renew_expiration_sets_future_timestamp_without_create_limit(tmp_path, d
         )
 
     assert response.expires_at == new_expiration
-    mock_schedule.assert_called_once_with("sandbox-1", new_expiration)
+    start.assert_called_once()
+    assert service._sandbox_expirations["sandbox-1"] == new_expiration
     mock_update.assert_called_once_with(container, labels)
     assert labels[SANDBOX_EXPIRES_AT_LABEL] == new_expiration.isoformat()
     assert service._metadata_store.get_expiration("sandbox-1") == new_expiration.isoformat()
@@ -4041,14 +4046,129 @@ def test_renew_expiration_persists_override_when_label_refresh_fails(tmp_path):
 
     with (
         patch.object(service, "_get_container_by_sandbox_id", return_value=container),
-        patch.object(service, "_schedule_expiration") as mock_schedule,
+        patch.object(threading.Timer, "start") as start,
         patch.object(service, "_update_container_labels", side_effect=TypeError("labels unsupported")),
     ):
         response = service.renew_expiration("sandbox-1", request)
 
-    mock_schedule.assert_called_once_with("sandbox-1", new_expiration)
+    start.assert_called_once()
     assert response.expires_at == new_expiration
     assert service._metadata_store.get_expiration("sandbox-1") == new_expiration.isoformat()
+
+
+@pytest.mark.parametrize("failure", ["start", "persist"])
+def test_failed_renewal_keeps_original_timer_and_deadline(failure):
+    service = DockerSandboxService(config=_app_config())
+    original = datetime.now(timezone.utc) + timedelta(minutes=5)
+    request = RenewSandboxExpirationRequest(expires_at=original + timedelta(hours=1))
+    container = _mock_container("sb", extra_labels={SANDBOX_EXPIRES_AT_LABEL: original.isoformat()})
+    service._metadata_store.set_expiration("sb", original)
+    with service._sandbox_lifecycle_lock("sb"):
+        service._schedule_expiration("sb", original)
+    old = service._expiration_timers["sb"]
+    candidates = []
+    start = threading.Timer.start
+
+    def start_candidate(timer):
+        candidates.append(timer)
+        if failure == "start":
+            raise RuntimeError("can't start new thread")
+        start(timer)
+
+    try:
+        with (
+            patch.object(service, "_get_container_by_sandbox_id", return_value=container),
+            patch.object(service, "_update_container_labels") as update,
+            patch.object(threading.Timer, "start", start_candidate),
+            patch.object(service._metadata_store, "set_expiration", side_effect=OSError("disk full")) as write,
+            pytest.raises(HTTPException) as error,
+        ):
+            service.renew_expiration("sb", request)
+        assert error.value.status_code == 500
+        assert write.call_count == (1 if failure == "persist" else 0)
+        update.assert_not_called()
+        assert service._expiration_timers["sb"] is old
+        assert old.is_alive() and not old.finished.is_set()
+        assert service._get_tracked_expiration("sb", {}) == original
+        assert service._metadata_store.get_expiration("sb") == original.isoformat()
+        assert container.attrs["Config"]["Labels"][SANDBOX_EXPIRES_AT_LABEL] == original.isoformat()
+        if failure == "persist":
+            candidates[0].join(2)
+            assert not candidates[0].is_alive()
+        with patch.object(service, "_expire_sandbox_locked") as expire:
+            # Even a callback already queued before rollback must be ignored.
+            if failure == "persist":
+                candidates[0].function()
+                expire.assert_not_called()
+            old.function()
+            expire.assert_called_once_with("sb")
+    finally:
+        for timer in [old, *candidates]:
+            timer.cancel()
+            if timer.ident is not None:
+                timer.join(2)
+
+
+@pytest.mark.parametrize("contender", ["delete", "old_callback"])
+def test_renewal_commit_serializes_with_delete_and_old_callback(contender):
+    service = DockerSandboxService(config=_app_config())
+    original = datetime.now(timezone.utc) + timedelta(minutes=5)
+    renewed = original + timedelta(hours=1)
+    container = _mock_container("sb", extra_labels={SANDBOX_EXPIRES_AT_LABEL: original.isoformat()})
+    blocked, release = threading.Event(), threading.Event()
+    persist = service._metadata_store.set_expiration
+
+    def delayed_write(sandbox_id, expires_at):
+        blocked.set()
+        assert release.wait(5)
+        persist(sandbox_id, expires_at)
+
+    with (
+        patch.object(threading.Timer, "start"),
+        patch.object(service, "_get_container_by_sandbox_id", return_value=container) as lookup,
+        patch.object(service, "_update_container_labels"),
+        patch.object(service, "_cleanup_egress_sidecar"),
+        patch.object(service._metadata_store, "set_expiration", side_effect=delayed_write),
+    ):
+        with service._sandbox_lifecycle_lock("sb"):
+            service._schedule_expiration("sb", original)
+        old = service._expiration_timers["sb"]
+        _run_lifecycle_interleaving(
+            lambda: service.renew_expiration("sb", RenewSandboxExpirationRequest(expires_at=renewed)),
+            old.function if contender == "old_callback" else lambda: service.delete_sandbox("sb"),
+            blocked,
+            release,
+        )
+    assert old.finished.is_set()
+    if contender == "delete":
+        container.remove.assert_called_once_with(force=True)
+        assert "sb" not in service._expiration_timers
+        assert "sb" not in service._sandbox_expirations
+        assert service._metadata_store.get_expiration("sb") is None
+    else:
+        lookup.assert_called_once_with("sb")
+        container.remove.assert_not_called()
+        assert service._get_tracked_expiration("sb", {}) == renewed
+        assert service._metadata_store.get_expiration("sb") == renewed.isoformat()
+
+
+def test_long_expiration_rearms_at_platform_timeout_without_deleting():
+    service = DockerSandboxService(config=_app_config())
+    deadline = datetime.now(timezone.utc) + timedelta(hours=1)
+    container = _mock_container("sb")
+    with (
+        patch("opensandbox_server.services.docker.docker_service.TIMEOUT_MAX", 60),
+        patch.object(threading.Timer, "start"),
+        patch.object(service, "_get_container_by_sandbox_id", return_value=container),
+    ):
+        with service._sandbox_lifecycle_lock("sb"):
+            service._schedule_expiration("sb", deadline)
+        first = service._expiration_timers["sb"]
+        assert first.interval == 60
+        first.function()
+        assert service._expiration_timers["sb"] is not first
+        assert service._get_tracked_expiration("sb", {}) == deadline
+        container.remove.assert_not_called()
 
 
 def test_get_tracked_expiration_prefers_persisted_override(tmp_path):
@@ -4559,6 +4679,7 @@ class TestDockerVolumeValidation:
 
         def create_volume(name, labels):
             volumes[name] = {"Name": name, "Labels": labels}
+            return volumes[name]
 
         mock_client.api.inspect_volume.side_effect = inspect_volume
         mock_client.api.create_volume.side_effect = create_volume
@@ -4608,14 +4729,21 @@ class TestDockerVolumeValidation:
 
         assert raised is pull_failed
 
-    def test_pvc_volume_auto_created_when_not_found(self, mock_docker):
+    @pytest.mark.parametrize(
+        "labels,created",
+        [
+            ({SANDBOX_MANAGED_VOLUMES_LABEL: "server", SANDBOX_ID_LABEL: "sandbox-1"}, True),
+            ({SANDBOX_MANAGED_VOLUMES_LABEL: "server", SANDBOX_ID_LABEL: "sandbox-2"}, False),
+            (None, False),
+        ],
+    )
+    def test_pvc_volume_creation_checks_returned_labels(self, mock_docker, labels, created):
+        """Another caller may create the volume between inspect and create."""
         mock_client = MagicMock()
         mock_client.containers.list.return_value = []
-        mock_client.api.inspect_volume.side_effect = [
-            DockerNotFound("volume not found"),
-            {"Name": "my-volume", "Driver": "local", "Mountpoint": "/var/lib/docker/volumes/my-volume/_data"},
-        ]
-        mock_client.api.create_volume.return_value = {}
+        info = {"Name": "my-volume", "Labels": labels}
+        mock_client.api.inspect_volume.side_effect = DockerNotFound("volume not found")
+        mock_client.api.create_volume.return_value = info
         mock_docker.from_env.return_value = mock_client
 
         cfg = _app_config()
@@ -4627,14 +4755,25 @@ class TestDockerVolumeValidation:
             mount_path="/mnt/data",
             read_only=False,
         )
-        vol_info, auto_created = service._validate_pvc_volume(volume)
+        vol_info, auto_created = service._validate_pvc_volume(volume, "sandbox-1")
 
+        assert vol_info == info
+        assert auto_created is created
         mock_client.api.create_volume.assert_called_once_with(
             name="my-volume",
-            labels={"opensandbox.io/volume-managed-by": "server"},
+            labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server", SANDBOX_ID_LABEL: "sandbox-1"},
         )
-        assert vol_info["Name"] == "my-volume"
-        assert auto_created is True
+
+    def test_cleanup_skips_volume_recreated_by_another_sandbox(self, mock_docker):
+        mock_client = mock_docker.from_env.return_value
+        mock_client.api.inspect_volume.return_value = {
+            "Labels": {SANDBOX_MANAGED_VOLUMES_LABEL: "server", SANDBOX_ID_LABEL: "sandbox-2"},
+        }
+        service = DockerSandboxService(config=_app_config())
+
+        service._cleanup_managed_volumes("sandbox-1", ["my-volume"])
+
+        mock_client.api.remove_volume.assert_not_called()
 
     def test_ossfs_inline_credentials_missing_rejected(self, mock_docker):
         mock_client = MagicMock()
@@ -7047,7 +7186,16 @@ class TestDockerCreateCancellationRollback:
     async def test_cancellation_during_image_pull_aborts_and_cleans_volumes(
         self, egress_port_retry_sandbox
     ):
-        service, request, _client = egress_port_retry_sandbox
+        service, request, client = egress_port_retry_sandbox
+        request.volumes = [
+            Volume.model_validate(
+                {
+                    "name": "scratch",
+                    "pvc": {"claimName": "pvc-auto-vol", "deleteOnSandboxTermination": True},
+                    "mountPath": "/mnt/scratch",
+                }
+            )
+        ]
         loop = asyncio.get_running_loop()
         loop_exceptions = self._record_loop_exceptions(loop)
 
@@ -7059,21 +7207,20 @@ class TestDockerCreateCancellationRollback:
             entered_pull.set()
             assert release_pull.wait(timeout=5)
 
-        def record_volume_cleanup(sandbox_id: str, volume_names: list[str]) -> None:
-            volumes_cleaned.set()
+        def create_volume(name, labels):
+            volume = {"Name": name, "Labels": labels}
+            client.api.inspect_volume.side_effect = None
+            client.api.inspect_volume.return_value = volume
+            return volume
+
+        client.api.inspect_volume.side_effect = DockerNotFound("volume not found")
+        client.api.create_volume.side_effect = create_volume
+        client.api.remove_volume.side_effect = lambda name: volumes_cleaned.set()
 
         with (
-            patch.object(
-                service,
-                "_validate_volumes",
-                return_value=({}, ["pvc-auto-vol"]),
-            ),
             patch.object(service, "_ensure_image_available", side_effect=blocking_image_pull),
             patch.object(service, "_start_egress_sidecar") as start_sidecar,
             patch.object(service, "_create_and_start_container") as start_container,
-            patch.object(
-                service, "_cleanup_managed_volumes", side_effect=record_volume_cleanup
-            ) as cleanup_volumes,
         ):
             task = asyncio.create_task(service.create_sandbox(request))
             assert await asyncio.to_thread(entered_pull.wait, 5)
@@ -7088,8 +7235,7 @@ class TestDockerCreateCancellationRollback:
 
         start_sidecar.assert_not_called()
         start_container.assert_not_called()
-        cleanup_volumes.assert_called_once()
-        assert cleanup_volumes.call_args.args[1] == ["pvc-auto-vol"]
+        client.api.remove_volume.assert_called_once_with("pvc-auto-vol")
         assert service._expiration_timers == {}
         assert service._sandbox_expirations == {}
         assert loop_exceptions == []
@@ -7165,15 +7311,16 @@ class TestDockerCreateCancellationRollback:
         assert loop_exceptions == []
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("timer_start_fails", [False, True])
     async def test_cancellation_during_result_handoff_rolls_back_sandbox_and_timer(
-        self, egress_port_retry_sandbox, egress_port_binding_sets
+        self, egress_port_retry_sandbox, egress_port_binding_sets, timer_start_fails
     ):
         service, request, _client = egress_port_retry_sandbox
         request = request.model_copy(update={"timeout": 60})
         loop = asyncio.get_running_loop()
         loop_exceptions = self._record_loop_exceptions(loop)
 
-        timer_armed = threading.Event()
+        scheduling_timer = threading.Event()
         release_after_timer = threading.Event()
         rollback_finished = threading.Event()
 
@@ -7186,9 +7333,12 @@ class TestDockerCreateCancellationRollback:
         orig_schedule = service._schedule_expiration
 
         def intercept_schedule(sandbox_id: str, expires_at: datetime, **kwargs):
-            orig_schedule(sandbox_id, expires_at, **kwargs)
-            timer_armed.set()
+            if not timer_start_fails:
+                orig_schedule(sandbox_id, expires_at, **kwargs)
+            scheduling_timer.set()
             assert release_after_timer.wait(timeout=5)
+            if timer_start_fails:
+                raise RuntimeError("can't start new thread")
 
         def record_volume_cleanup(sandbox_id: str, volume_names: list[str]) -> None:
             rollback_finished.set()
@@ -7213,8 +7363,8 @@ class TestDockerCreateCancellationRollback:
             ) as cleanup_volumes,
         ):
             task = asyncio.create_task(service.create_sandbox(request))
-            assert await asyncio.to_thread(timer_armed.wait, 5)
-            assert len(service._expiration_timers) == 1
+            assert await asyncio.to_thread(scheduling_timer.wait, 5)
+            assert len(service._expiration_timers) == (0 if timer_start_fails else 1)
 
             task.cancel()
             with pytest.raises(asyncio.CancelledError):

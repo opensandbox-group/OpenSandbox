@@ -96,6 +96,15 @@ func (c *Controller) getBashSession(sessionId string) *bashSession {
 	return nil
 }
 
+func (c *Controller) interruptBashSession(sessionId string) error {
+	session := c.getBashSession(sessionId)
+	if session == nil {
+		return ErrContextNotFound
+	}
+	session.interrupt()
+	return nil
+}
+
 func (c *Controller) closeBashSession(sessionId string) error {
 	session := c.getBashSession(sessionId)
 	if session == nil {
@@ -196,14 +205,16 @@ func (s *bashSession) start() error {
 	return nil
 }
 
-func (s *bashSession) trackRunProcess(pid int) {
+// trackRunProcess records a run's process group. interrupts is the count the
+// run saw when it started.
+func (s *bashSession) trackRunProcess(pid int, interrupts uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.started {
-		// close() ran after this run passed its started check, so nothing
-		// else will stop this process group.
+	if !s.started || s.interrupts != interrupts {
+		// close() or interrupt() ran after this run passed its started check,
+		// so nothing else will stop this process group.
 		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
-			log.Warn("bash session: kill process group %d started after close: %v", pid, err)
+			log.Warn("bash session: kill process group %d started after close or interrupt: %v", pid, err)
 		}
 		return
 	}
@@ -239,6 +250,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		cwd = expandedCwd
 	}
 	sessionID := s.config.Session
+	interrupts := s.interrupts
 	s.mu.Unlock()
 
 	startAt := time.Now()
@@ -300,7 +312,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	_ = stdoutW.Close()
 	defer stdoutR.Close()
 	runPid := cmd.Process.Pid
-	s.trackRunProcess(runPid)
+	s.trackRunProcess(runPid, interrupts)
 	defer s.untrackRunProcess(runPid)
 
 	stopGroupKill := killProcessGroupOnDone(ctx, cmd.Process.Pid)
@@ -383,7 +395,9 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		handleFragment(fragment)
 	})
 	if inEnv {
-		flushEnvRecord()
+		// The run was killed before the dump ended. A partial dump must not
+		// replace the session environment.
+		envLines = nil
 	}
 
 	waitErr := mp.Wait()
@@ -554,9 +568,11 @@ func buildWrappedScript(command string, env map[string]string, cwd string) strin
 	}
 
 	if cwd != "" {
+		// A directory removed since the last run must not leave the command
+		// running in execd's own working directory.
 		b.WriteString("cd ")
 		b.WriteString(shellEscape(cwd))
-		b.WriteString("\n")
+		b.WriteString(" || exit\n")
 	}
 
 	b.WriteString(command)
@@ -746,22 +762,34 @@ func splitEnvPair(kv string) (string, string, bool) {
 	return parts[0], parts[1], true
 }
 
+// interrupt stops every active run and keeps the session, so the next run
+// still sees its environment and working directory.
+func (s *bashSession) interrupt() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.interrupts++
+	s.killRunsLocked()
+}
+
 func (s *bashSession) close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	pids := s.runPids
+	s.killRunsLocked()
 	s.runPids = nil
 	s.started = false
 	s.env = nil
 	s.cwd = ""
+	return nil
+}
 
-	for pid := range pids {
+// killRunsLocked kills the process group of every active run. s.mu must be held.
+func (s *bashSession) killRunsLocked() {
+	for pid := range s.runPids {
 		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
 			log.Warn("bash session: kill process group %d: %v (process may have already exited)", pid, err)
 		}
 	}
-	return nil
 }
 
 func uuidString() string {
