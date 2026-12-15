@@ -173,6 +173,15 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
                 if last_exc is not None:
                     timeout_exc.__cause__ = last_exc
                 raise timeout_exc
+            # A fitting sleep can still overrun when the caller is rescheduled.
+            if (
+                wake_attempts_used
+                and policy.wake_overall_deadline is not None
+                and elapsed >= policy.wake_overall_deadline
+            ):
+                if last_exc is not None:
+                    raise last_exc
+                raise httpx.ReadTimeout("wake deadline exceeded before next attempt")
             _clamp_attempt_timeout(request, policy, baseline_timeout, remaining)
 
             outcome: Outcome
@@ -232,6 +241,7 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
                 and body_replayable
                 and is_wake_timeout_response(response)
             ):
+                last_exc = None
                 wake_attempts_used += 1
                 # Cap before falling back: the same pathological-header
                 # ceiling as the general path; without it a marked 503
@@ -343,6 +353,18 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
 
             # Emit event before sleeping. The retried response body is
             # released below so the connection returns to the pool.
+            # After a wake marker, ordinary retries share the remaining time.
+            # Keep the latest error: only the marked request was never forwarded.
+            if (
+                wake_attempts_used
+                and policy.wake_overall_deadline is not None
+                and elapsed + sleep_for >= policy.wake_overall_deadline
+            ):
+                if exc is not None:
+                    raise exc
+                assert response is not None
+                return response
+
             request_id = (
                 response.headers.get("X-Request-ID") if response is not None else None
             )

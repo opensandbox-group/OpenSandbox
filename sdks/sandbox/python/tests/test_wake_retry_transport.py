@@ -328,6 +328,99 @@ class TestAsyncWakeRetry:
         assert inner.calls == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("failure", ["backoff", "retry-after", "transport"])
+async def test_generic_wait_must_fit_wake_budget(
+    asynchronous: bool, failure: str
+) -> None:
+    events: list[RetryEvent] = []
+    policy = RetryPolicy(
+        wake_overall_deadline=timedelta(milliseconds=100),
+        max_retries=1,
+        jitter=JitterMode.NONE,
+        initial_backoff=timedelta(milliseconds=400),
+        on_retry=events.append,
+    )
+    calls = 0
+    error = httpx.ConnectError("connection failed")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _wake_503("0")
+        if calls > 2:
+            pytest.fail("dispatched beyond the wake budget")
+        if failure == "transport":
+            raise error
+        headers = {"Retry-After": "1"} if failure == "retry-after" else {}
+        return httpx.Response(502, headers=headers, content=b"upstream failed")
+
+    inner = httpx.MockTransport(respond)
+    try:
+        if asynchronous:
+            async with httpx.AsyncClient(transport=RetryAsyncTransport(inner, policy)) as client:
+                result = await client.get("https://example.test/")
+        else:
+            with httpx.Client(transport=RetrySyncTransport(inner, policy)) as sync_client:
+                result = sync_client.get("https://example.test/")
+    except httpx.ConnectError as exc:
+        assert failure == "transport" and exc is error
+    else:
+        assert failure != "transport"
+        assert result.status_code == 502 and result.content == b"upstream failed"
+    assert calls == 2
+    assert [event.cause for event in events] == [RetryCause.WAKE_TIMEOUT]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("case", ["fits", "unbounded", "no-marker", "oversleep"])
+async def test_generic_retry_after_wake_controls(
+    monkeypatch: pytest.MonkeyPatch, asynchronous: bool, case: str
+) -> None:
+    from types import SimpleNamespace
+
+    clock = 0.0
+
+    def sleep(seconds: float) -> None:
+        nonlocal clock
+        clock += 2 if case == "oversleep" else seconds
+
+    async def async_sleep(seconds: float) -> None:
+        sleep(seconds)
+
+    module = "opensandbox.transport._async_retry" if asynchronous else "opensandbox.transport._sync_retry"
+    monkeypatch.setattr(module + ".time", SimpleNamespace(monotonic=lambda: clock, sleep=sleep))
+    if asynchronous:
+        monkeypatch.setattr(module + ".asyncio.sleep", async_sleep)
+
+    policy = RetryPolicy(
+        max_retries=1,
+        initial_backoff=timedelta(seconds=2 if case in ("no-marker", "unbounded") else 0.1),
+        jitter=JitterMode.NONE,
+        wake_overall_deadline=None if case == "unbounded" else timedelta(seconds=1),
+    )
+    script = [] if case == "no-marker" else [_wake_503("0")]
+    script.append(httpx.Response(502))
+    if case != "oversleep":
+        script.append(httpx.Response(200))
+    request = httpx.Request("GET", "https://example.test/")
+    try:
+        if asynchronous:
+            transport = RetryAsyncTransport(_ScriptAsync(script), policy)
+            result = await transport.handle_async_request(request)
+        else:
+            sync_transport = RetrySyncTransport(_ScriptSync(script), policy)
+            result = sync_transport.handle_request(request)
+    except httpx.ReadTimeout:
+        assert case == "oversleep"
+    else:
+        assert case != "oversleep" and result.status_code == 200
+    assert not script
+
+
 class TestBudgetBoundaries:
     def test_retry_after_exceeding_remaining_budget_stops(self) -> None:
         # The 1s Retry-After does not fit the remaining wake budget, so
