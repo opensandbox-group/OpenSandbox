@@ -362,9 +362,6 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		pwdLine  string
 		exitCode *int
 		inEnv    bool
-		// wrapperDone is closed when the wrapper prints its exit marker, the
-		// last line it writes before the shell exits.
-		wrapperDone = make(chan struct{})
 	)
 	// Env-dump records are reassembled from raw fragment bytes and only
 	// finalized on LF: values may contain literal CR bytes (dash quotes them
@@ -407,7 +404,6 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		case exitCode == nil && strings.HasPrefix(content, exitMarker):
 			if code, err := strconv.Atoi(strings.TrimPrefix(content, exitMarker)); err == nil {
 				exitCode = &code //nolint:ineffassign
-				close(wrapperDone)
 			}
 			return
 		case strings.HasPrefix(content, pwdMarkerPrefix):
@@ -424,7 +420,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		emit(fragment)
 	}
 
-	waitErr, scanErr, detached := s.collectRunOutput(mp, stdoutR, runPid, wrapperDone, handleFragment)
+	waitErr, scanErr, detached := s.collectRunOutput(mp, stdoutR, runPid, handleFragment)
 	if detached {
 		closeStdout = false
 	}
@@ -469,15 +465,14 @@ func (s *bashSession) applyRunState(envLines []string, pwdLine string) {
 }
 
 // collectRunOutput feeds the run's stdout to handleFragment and waits for the
-// shell to exit. If the wrapper printed its exit marker but background jobs
-// that inherited stdout keep the pipe open, the remaining output is drained
-// briefly and the pipe is handed to the session. detached reports that the
+// shell to exit. If background jobs that inherited stdout keep the pipe open
+// after the shell exits, the remaining output is drained briefly and the pipe
+// is handed to the session. detached reports that the
 // session now owns stdoutR, so the caller must not close it.
 func (s *bashSession) collectRunOutput(
 	mp *managedProcess,
 	stdoutR *os.File,
 	runPid int,
-	wrapperDone <-chan struct{},
 	handleFragment func(fragment string),
 ) (waitErr, scanErr error, detached bool) {
 	// carry holds the tail of an unfinished piece of a long line: the wrapper's
@@ -502,11 +497,13 @@ func (s *bashSession) collectRunOutput(
 
 	select {
 	case scanErr = <-scanDone:
-	case <-wrapperDone:
-		// The shell has exited after its last line, so the pipe stays open
-		// only for background jobs that inherited stdout (`server &`). They
-		// must not hold the run open until they exit or the run times out;
-		// output they write shortly after (e.g. a `>(tee)` flushing) is kept.
+	default:
+		// The shell has exited, so the pipe stays open only for background
+		// jobs that inherited stdout (`server &`). That holds whether or not
+		// the wrapper printed its exit marker: a shell killed by a signal never
+		// does. The jobs must not hold the run open until they exit or the run
+		// times out; output they write shortly after (e.g. a `>(tee)`
+		// flushing) is kept.
 		stdout.startDrain()
 		scanErr = <-scanDone
 		if errors.Is(scanErr, os.ErrDeadlineExceeded) {

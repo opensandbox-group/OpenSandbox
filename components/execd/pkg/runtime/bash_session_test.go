@@ -18,10 +18,12 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -1501,4 +1503,148 @@ func TestBashSession_ExitTrapOutputKeptWhenHookIsSlow(t *testing.T) {
 		},
 	}))
 	require.Equal(t, "body\nhold\nexpected\n", out.String())
+}
+
+// runOutputGoroutines counts goroutines started by collectRunOutput: the
+// stdout scanner and the drain kept for jobs of a returned run.
+func runOutputGoroutines() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := goruntime.Stack(buf, true)
+		if n < len(buf) {
+			return bytes.Count(buf[:n], []byte("(*bashSession).collectRunOutput.func"))
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+}
+
+func readPidFile(t *testing.T, path string) int {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var pid int
+	_, err = fmt.Sscanf(string(raw), "%d", &pid)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	return pid
+}
+
+func TestBashSession_TimeoutWithInheritingJobReturnsTimeout(t *testing.T) {
+	requireBash(t)
+	session := newBashSession("", nil)
+	t.Cleanup(func() { _ = session.close() })
+	require.NoError(t, session.start())
+	before := runOutputGoroutines()
+
+	pidFile := filepath.Join(t.TempDir(), "bg.pid")
+	var completed bool
+	var gotErr *execute.ErrorOutput
+	start := time.Now()
+	// The shell never prints the exit marker; the job keeps the pipe open.
+	err := session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    "sleep 300 &\necho $! > " + shellEscape(pidFile) + "\nsleep 300",
+		Timeout: time.Second,
+		Hooks: ExecuteResultHook{
+			OnExecuteComplete: func(time.Duration) { completed = true },
+			OnExecuteError:    func(e *execute.ErrorOutput) { gotErr = e },
+		},
+	})
+	elapsed := time.Since(start)
+
+	require.EqualError(t, err, "timeout after 1s")
+	require.Less(t, elapsed, 5*time.Second)
+	require.False(t, completed)
+	require.Nil(t, gotErr)
+
+	// The timeout kills the run's process group, job included, so nothing is
+	// left for the session to drain.
+	pid := readPidFile(t, pidFile)
+	require.Eventually(t, func() bool {
+		return syscall.Kill(pid, 0) == syscall.ESRCH
+	}, 5*time.Second, 20*time.Millisecond, "timeout left the background job running")
+	require.Zero(t, detachedRunCount(session))
+	require.Eventually(t, func() bool {
+		return runOutputGoroutines() <= before
+	}, 5*time.Second, 20*time.Millisecond, "run output goroutine leaked")
+}
+
+func TestBashSession_SignalWithInheritingJobReturnsSignalError(t *testing.T) {
+	requireBash(t)
+	session := newBashSession("", nil)
+	t.Cleanup(func() { _ = session.close() })
+	require.NoError(t, session.start())
+	before := runOutputGoroutines()
+
+	pidFile := filepath.Join(t.TempDir(), "bg.pid")
+	var completed bool
+	var gotErr *execute.ErrorOutput
+	start := time.Now()
+	// The shell dies by a signal before printing the exit marker, while the
+	// job keeps the pipe open.
+	err := session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    "sleep 300 &\necho $! > " + shellEscape(pidFile) + "\nkill -KILL $$",
+		Timeout: 10 * time.Second,
+		Hooks: ExecuteResultHook{
+			OnExecuteComplete: func(time.Duration) { completed = true },
+			OnExecuteError:    func(e *execute.ErrorOutput) { gotErr = e },
+		},
+	})
+	elapsed := time.Since(start)
+
+	require.NoError(t, err)
+	require.Less(t, elapsed, 5*time.Second, "run waited for the background job or the timeout")
+	require.False(t, completed)
+	require.NotNil(t, gotErr)
+	require.Equal(t, "-1", gotErr.EValue)
+	require.Equal(t, []string{"signal: killed"}, gotErr.Traceback)
+
+	pid := readPidFile(t, pidFile)
+	require.NoError(t, syscall.Kill(pid, 0), "background job should outlive the run")
+	require.NoError(t, session.close())
+	require.Eventually(t, func() bool {
+		return syscall.Kill(pid, 0) == syscall.ESRCH
+	}, 5*time.Second, 20*time.Millisecond, "close left the background job running")
+	require.Zero(t, detachedRunCount(session))
+	require.Eventually(t, func() bool {
+		return runOutputGoroutines() <= before
+	}, 5*time.Second, 20*time.Millisecond, "run output goroutine leaked")
+}
+
+func TestBashSession_StderrOnlyBackgroundJobDoesNotHoldRunOpen(t *testing.T) {
+	requireBash(t)
+	session := newBashSession("", nil)
+	t.Cleanup(func() { _ = session.close() })
+	require.NoError(t, session.start())
+	before := runOutputGoroutines()
+
+	pidFile := filepath.Join(t.TempDir(), "bg.pid")
+	var out strings.Builder
+	var completed bool
+	start := time.Now()
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		// The job holds only the run's stderr.
+		Code:    "(exec >/dev/null; sleep 300) &\necho $! > " + shellEscape(pidFile) + "\necho started >&2",
+		Timeout: 10 * time.Second,
+		Hooks: ExecuteResultHook{
+			OnExecuteStdout:   func(s string) { out.WriteString(s) },
+			OnExecuteComplete: func(time.Duration) { completed = true },
+		},
+	}))
+	elapsed := time.Since(start)
+
+	require.Less(t, elapsed, 2*time.Second, "run waited for the stderr-only background job to exit")
+	require.True(t, completed)
+	require.Equal(t, "started\n", out.String())
+	require.Equal(t, 1, detachedRunCount(session), "session should own the returned run's job")
+
+	pid := readPidFile(t, pidFile)
+	require.NoError(t, syscall.Kill(pid, 0), "background job should outlive the run")
+	require.NoError(t, session.close())
+	require.Eventually(t, func() bool {
+		return syscall.Kill(pid, 0) == syscall.ESRCH
+	}, 5*time.Second, 20*time.Millisecond, "close left the background job running")
+	require.Zero(t, detachedRunCount(session))
+	require.Eventually(t, func() bool {
+		return runOutputGoroutines() <= before
+	}, 5*time.Second, 20*time.Millisecond, "run output goroutine leaked")
 }
