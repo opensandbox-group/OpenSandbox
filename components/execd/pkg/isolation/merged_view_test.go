@@ -464,6 +464,25 @@ func TestMergedView_ReadDir_Whiteout(t *testing.T) {
 	}
 }
 
+// A deleted lower file written again is listed, whether its name sorts
+// before or after its ".wh." marker.
+func TestMergedView_ReadDir_ListsFileRecreatedOverWhiteout(t *testing.T) {
+	mv := newTestMergedView(t, WorkspaceRW)
+	for _, name := range []string{".env", "z.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(mv.LowerDir, name), []byte("old"), 0o644))
+		require.NoError(t, mv.Remove(name))
+		require.NoError(t, mv.WriteFile(name, []byte("new"), 0o644))
+	}
+
+	entries, err := mv.ReadDir(".")
+	require.NoError(t, err)
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	assert.ElementsMatch(t, []string{".env", "z.txt"}, names)
+}
+
 func TestMergedView_WriteFileReader(t *testing.T) {
 	mv := newTestMergedView(t, WorkspaceRW)
 

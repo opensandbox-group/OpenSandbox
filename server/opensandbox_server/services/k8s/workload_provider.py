@@ -58,6 +58,9 @@ class EgressWorkloadSettings:
     sandbox_namespace: Optional[str] = None
     tenant_name: Optional[str] = None
     scan_env: Optional[Dict[str, str]] = None
+    # OSEP-0025 ES512 caller auth: Secret name and public kid only (never private PEM).
+    signing_key_secret_name: Optional[str] = None
+    signing_kid: Optional[str] = None
 
     @property
     def scan_quarantine(self) -> bool:
@@ -90,6 +93,7 @@ class WorkloadProvider(ABC):
         platform: Optional[PlatformSpec] = None,
         annotations: Optional[Dict[str, str]] = None,
         resource_requests: Optional[Dict[str, str]] = None,
+        egress_signing_private_pem: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Create a new workload resource, raising ApiException on failure.
@@ -109,7 +113,13 @@ class WorkloadProvider(ABC):
         return None
 
     @abstractmethod
-    def get_workload(self, sandbox_id: str, namespace: str) -> Optional[Any]:
+    def get_workload(
+        self,
+        sandbox_id: str,
+        namespace: str,
+        *,
+        allow_informer_start: bool = True,
+    ) -> Optional[Any]:
         """Get workload by sandbox ID; returns None when not found."""
         pass
     

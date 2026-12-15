@@ -26,7 +26,6 @@ import type {
   MoveEntry,
   Permission,
   RenameFileItem,
-  ReplaceFileContentItem,
   ReadBytesResponse,
   ReadBytesStream,
   SearchEntry,
@@ -34,6 +33,7 @@ import type {
   SetPermissionEntry,
   WriteEntry,
 } from "../models/filesystem.js";
+import { replaceItemsByPath } from "./replaceItems.js";
 import { throwOnUploadFailure } from "./uploadFailure.js";
 import { createReadBytesResponse, readResponseBody } from "./downloadResponse.js";
 
@@ -422,10 +422,7 @@ export class FilesystemAdapter implements SandboxFiles {
   }
 
   async replaceContents(entries: ContentReplaceEntry[]): Promise<void> {
-    const req: Record<string, ReplaceFileContentItem> = {};
-    for (const e of entries) {
-      req[e.path] = { old: e.oldContent, new: e.newContent };
-    }
+    const req = replaceItemsByPath(entries);
     const body =
       req as unknown as typeof FilesystemAdapter.Api.ReplaceContentsRequest;
     const { error, response } = await this.client.POST("/files/replace", {
@@ -436,10 +433,7 @@ export class FilesystemAdapter implements SandboxFiles {
   }
 
   async replaceContentsDetailed(entries: ContentReplaceEntry[]): Promise<ContentReplaceResult[]> {
-    const req: Record<string, ReplaceFileContentItem> = {};
-    for (const e of entries) {
-      req[e.path] = { old: e.oldContent, new: e.newContent };
-    }
+    const req = replaceItemsByPath(entries);
     const body =
       req as unknown as typeof FilesystemAdapter.Api.ReplaceContentsRequest;
     const { data, error, response } = await this.client.POST("/files/replace", {

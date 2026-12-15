@@ -1253,6 +1253,18 @@ class SandboxMetrics(BaseModel):
     timestamp: int = Field(
         description="Timestamp of metric collection (Unix epoch milliseconds)"
     )
+    cpu_nr_throttled: int | None = Field(
+        default=None, description="Sandbox base throttled periods since the allocation baseline"
+    )
+    cpu_throttled_usec: int | None = Field(
+        default=None, description="Sandbox base throttled time in microseconds since the allocation baseline"
+    )
+    workload_cpu_nr_throttled: int | None = Field(
+        default=None, description="Workload throttled periods since the allocation baseline"
+    )
+    workload_cpu_throttled_usec: int | None = Field(
+        default=None, description="Workload throttled time in microseconds since the allocation baseline"
+    )
 
     model_config = ConfigDict(populate_by_name=True)
 

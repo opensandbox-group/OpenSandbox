@@ -1,6 +1,6 @@
 {
   "name": "@alibaba-group/opensandbox",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "OpenSandbox TypeScript/JavaScript SDK (sandbox lifecycle + execd APIs)",
   "license": "Apache-2.0",
   "type": "module",
@@ -24,6 +24,12 @@
       "import": "./dist/poolRedis.js",
       "require": "./dist/cjs/poolRedis.cjs",
       "default": "./dist/poolRedis.js"
+    },
+    "./resolver-auth": {
+      "types": "./dist/resolverAuth.d.ts",
+      "import": "./dist/resolverAuth.js",
+      "require": "./dist/cjs/resolverAuth.cjs",
+      "default": "./dist/resolverAuth.js"
     }
   },
   "browser": "./dist/index.js",
@@ -54,6 +60,8 @@
   },
   "dependencies": {
     "@opentelemetry/api": "^1.9.0",
+    "jose": "^5.10.0",
+    "lru-cache": "^10.4.3",
     "openapi-fetch": "^0.14.1",
     "undici": "^7.30.1"
   },
@@ -64,6 +72,6 @@
     "openapi-typescript": "^7.13.0",
     "tsup": "^8.5.1",
     "typescript": "^5.7.2",
-    "typescript-eslint": "^8.59.0"
+    "typescript-eslint": "^8.73.0"
   }
 }

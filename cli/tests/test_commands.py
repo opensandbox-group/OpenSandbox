@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+import yaml
 from click.testing import CliRunner
 from opensandbox.adapters.converter.event_node import EventNode
 from opensandbox.exceptions import SandboxError, SandboxInternalException
@@ -38,6 +39,7 @@ from opensandbox.models.sandboxes import (
     PaginationInfo,
     SandboxEndpoint,
     SandboxImageSpec,
+    SandboxMetrics,
     SnapshotInfo,
     SnapshotStatus,
 )
@@ -165,6 +167,7 @@ class TestConfigSet:
 
         assert result.exit_code == 0
         assert 'domain = "team.host"' in cfg_path.read_text()
+        assert "Set connection.domain = team.host" in result.output
 
     def test_set_creates_missing_section(self, runner: CliRunner, tmp_path: Path) -> None:
         cfg_path = tmp_path / "config.toml"
@@ -1079,30 +1082,37 @@ class TestSandboxResume:
 
 
 class TestSandboxMetrics:
-    def test_metrics_fetches_snapshot(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize("fmt", ["json", "yaml"])
+    def test_metrics_fetches_snapshot(self, runner: CliRunner, fmt: str) -> None:
         mock_sb = MagicMock()
-        mock_metrics = MagicMock()
-        mock_metrics.model_dump.return_value = {
-            "cpu_count": 2,
-            "cpu_used_percentage": 12.5,
-            "memory_total_in_mib": 1024,
-            "memory_used_in_mib": 256,
-            "timestamp": 1710000000000,
-        }
-        mock_sb.get_metrics.return_value = mock_metrics
+        mock_sb.get_metrics.return_value = SandboxMetrics(
+            cpu_count=2,
+            cpu_used_percentage=12.5,
+            memory_total_in_mib=1024,
+            memory_used_in_mib=256,
+            timestamp=1710000000000,
+            cpu_nr_throttled=0,
+            workload_cpu_nr_throttled=5,
+            workload_cpu_throttled_usec=100,
+        )
 
-        result = _invoke(runner, ["sandbox", "metrics", "sb-1", "-o", "json"], sandbox=mock_sb)
+        result = _invoke(runner, ["sandbox", "metrics", "sb-1", "-o", fmt], sandbox=mock_sb)
         assert result.exit_code == 0
-        data = json.loads(result.output)
+        data = json.loads(result.output) if fmt == "json" else yaml.safe_load(result.output)
         assert data["cpu_used_percentage"] == 12.5
+        assert data["cpu_nr_throttled"] == 0
+        assert data["workload_cpu_nr_throttled"] == 5
+        assert data["workload_cpu_throttled_usec"] == 100
+        assert "cpu_throttled_usec" not in data
 
-    def test_metrics_watch_streams_json_samples(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize("fmt", ["json", "yaml", "raw", "table"])
+    def test_metrics_watch_streams_samples(self, runner: CliRunner, fmt: str) -> None:
         class _FakeResponse:
             def __init__(self) -> None:
                 self.lines = [
                     'data: {"cpu_count": 2, "cpu_used_pct": 12.5, "mem_total_mib": 1024, "mem_used_mib": 256, "timestamp": 1710000000000}',
                     "",
-                    'data: {"cpu_count": 2, "cpu_used_pct": 18.0, "mem_total_mib": 1024, "mem_used_mib": 300, "timestamp": 1710000001000}',
+                    'data: {"cpu_count": 2, "cpu_used_pct": 18.0, "mem_total_mib": 1024, "mem_used_mib": 300, "timestamp": 1710000001000, "cpu_nr_throttled": 0, "cpu_throttled_usec": 0, "workload_cpu_nr_throttled": 5, "workload_cpu_throttled_usec": 100}',
                 ]
 
             def __enter__(self) -> _FakeResponse:
@@ -1122,14 +1132,37 @@ class TestSandboxMetrics:
 
         result = _invoke(
             runner,
-            ["sandbox", "metrics", "sb-1", "--watch", "-o", "json"],
+            ["sandbox", "metrics", "sb-1", "--watch", "-o", fmt],
             sandbox=mock_sb,
         )
         assert result.exit_code == 0
+        if fmt in ("raw", "table"):
+            assert result.output.splitlines() == [
+                "[2024-03-09T16:00:00+00:00] cpu=12.50% cores=2 mem=256.00/1024.00MiB",
+                "[2024-03-09T16:00:01+00:00] cpu=18.00% cores=2 mem=300.00/1024.00MiB",
+            ]
+            return
+        if fmt == "yaml":
+            samples = list(yaml.safe_load_all(result.output))
+            assert [sample["timestamp"] for sample in samples] == [1710000000000, 1710000001000]
+            assert samples[1]["cpu_nr_throttled"] == 0
+            assert samples[1]["workload_cpu_throttled_usec"] == 100
+            return
+
         lines = [json.loads(line) for line in result.output.strip().splitlines()]
         assert len(lines) == 2
         assert lines[0]["cpu_used_percentage"] == 12.5
+        assert lines[0].keys().isdisjoint({
+            "cpu_nr_throttled",
+            "cpu_throttled_usec",
+            "workload_cpu_nr_throttled",
+            "workload_cpu_throttled_usec",
+        })
         assert lines[1]["memory_used_in_mib"] == 300
+        assert lines[1]["cpu_nr_throttled"] == 0
+        assert lines[1]["cpu_throttled_usec"] == 0
+        assert lines[1]["workload_cpu_nr_throttled"] == 5
+        assert lines[1]["workload_cpu_throttled_usec"] == 100
 
 
 class TestSandboxEndpoint:
@@ -1147,6 +1180,44 @@ class TestSandboxEndpoint:
 
         assert result.exit_code == 0
         mock_sb.get_endpoint.assert_called_once_with(8080)
+
+
+class TestSandboxHealth:
+    @pytest.mark.parametrize("output_format", ["table", "json", "yaml"])
+    def test_unhealthy_sandbox_exits_nonzero(
+        self, runner: CliRunner, output_format: str
+    ) -> None:
+        mock_sb = MagicMock()
+        mock_sb.is_healthy.return_value = False
+
+        result = _invoke(
+            runner,
+            ["sandbox", "health", "sb-1", "-o", output_format],
+            sandbox=mock_sb,
+            output_format=output_format,
+        )
+
+        assert result.exit_code == 1
+        mock_sb.close.assert_called_once()
+        if output_format == "json":
+            assert json.loads(result.output)["healthy"] is False
+        elif output_format == "yaml":
+            assert "healthy: false" in result.output
+        else:
+            assert "is unhealthy" in result.output
+
+    def test_healthy_sandbox_exits_zero(self, runner: CliRunner) -> None:
+        mock_sb = MagicMock()
+        mock_sb.is_healthy.return_value = True
+
+        result = _invoke(
+            runner,
+            ["sandbox", "health", "sb-1", "-o", "json"],
+            sandbox=mock_sb,
+        )
+
+        assert result.exit_code == 0
+        assert json.loads(result.output)["healthy"] is True
 
 
 # File commands
@@ -1167,6 +1238,25 @@ class TestFileCat:
         mock_sb.files.read_file.assert_called_once_with("/etc/hostname", encoding="utf-8")
 
 
+@pytest.mark.parametrize("command", ["write", "mkdir", "chmod"])
+@pytest.mark.parametrize("mode", ["0899", "-1", "10000", "6_44", "abc", ""])
+def test_invalid_file_mode_fails_before_reading_or_connecting(command: str, mode: str) -> None:
+    with (
+        patch("opensandbox_cli.main.resolve_config", return_value={}),
+        patch("opensandbox_cli.main.ClientContext.connect_sandbox") as connect,
+    ):
+        result = CliRunner(echo_stdin=True).invoke(
+            cli, ["file", command, "sb-1", "/tmp/test", "--mode", mode], input="unread payload"
+        )
+
+    assert result.exit_code == 2
+    assert "Invalid value for '--mode'" in result.output
+    assert "octal" in result.output
+    assert "unread payload" not in result.output
+    connect.assert_not_called()
+    assert not connect.return_value.files.mock_calls
+
+
 class TestFileWrite:
     def test_write_with_content_flag(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
@@ -1177,18 +1267,21 @@ class TestFileWrite:
         )
         assert result.exit_code == 0
         assert "Written" in result.output
-        mock_sb.files.write_file.assert_called_once()
+        mock_sb.files.write_file.assert_called_once_with(
+            "/tmp/test.txt", "content here", encoding="utf-8"
+        )
 
-    def test_write_parses_permission_mode(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize(("mode", "expected"), [("644", 644), ("0644", 644), ("0", 0)])
+    def test_write_parses_permission_mode(self, runner: CliRunner, mode: str, expected: int) -> None:
         mock_sb = MagicMock()
         result = _invoke(
             runner,
-            ["file", "write", "sb-1", "/tmp/test.txt", "-c", "content here", "--mode", "644"],
+            ["file", "write", "sb-1", "/tmp/test.txt", "-c", "content here", "--mode", mode],
             sandbox=mock_sb,
         )
         assert result.exit_code == 0
         mock_sb.files.write_file.assert_called_once_with(
-            "/tmp/test.txt", "content here", encoding="utf-8", mode=644
+            "/tmp/test.txt", "content here", encoding="utf-8", mode=expected
         )
 
 
@@ -1290,17 +1383,20 @@ class TestFileMkdir:
             {"path": "/tmp/dir1", "status": "created"},
             {"path": "/tmp/dir2", "status": "created"},
         ]
+        entries = mock_sb.files.create_directories.call_args.args[0]
+        assert all("mode" not in entry.model_fields_set for entry in entries)
 
-    def test_mkdir_parses_octal_mode(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize(("mode", "expected"), [("755", 755), ("01777", 1777), ("0", 0)])
+    def test_mkdir_parses_octal_mode(self, runner: CliRunner, mode: str, expected: int) -> None:
         mock_sb = MagicMock()
         result = _invoke(
             runner,
-            ["file", "mkdir", "sb-1", "/tmp/dir1", "--mode", "755"],
+            ["file", "mkdir", "sb-1", "/tmp/dir1", "/tmp/dir2", "--mode", mode],
             sandbox=mock_sb,
         )
         assert result.exit_code == 0
-        entry = mock_sb.files.create_directories.call_args.args[0][0]
-        assert entry.mode == 755
+        entries = mock_sb.files.create_directories.call_args.args[0]
+        assert [entry.mode for entry in entries] == [expected, expected]
 
 
 class TestFileRmdir:
@@ -1343,16 +1439,19 @@ class TestFileInfo:
 
 
 class TestFileChmod:
-    def test_chmod_parses_permission_mode(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize(
+        ("mode", "expected"), [("755", 755), ("0004755", 4755), ("7777", 7777), ("0", 0)]
+    )
+    def test_chmod_parses_permission_mode(self, runner: CliRunner, mode: str, expected: int) -> None:
         mock_sb = MagicMock()
         result = _invoke(
             runner,
-            ["file", "chmod", "sb-1", "/tmp/test.txt", "--mode", "755"],
+            ["file", "chmod", "sb-1", "/tmp/test.txt", "--mode", mode],
             sandbox=mock_sb,
         )
         assert result.exit_code == 0
         entry = mock_sb.files.set_permissions.call_args.args[0][0]
-        assert entry.mode == 755
+        assert entry.mode == expected
 
 
 class TestCommandSeparators:
@@ -1749,14 +1848,44 @@ class TestCommandRun:
         )
 
         assert result.exit_code == 0
-        assert "chunk-0000\n" in result.stdout
-        assert "chunk-2499\n" in result.stdout
-        # Trailing newline is appended when the final streamed chunk lacks '\n'.
-        assert result.stdout.endswith("\n")
-        assert result.stderr == "warn-tail"
+        assert result.stdout == "".join(f"chunk-{idx:04d}\n" for idx in range(2500))
+        assert result.stderr == "warn-tail\n"
         assert len(captured_execution) == 1
         assert captured_execution[0].logs.stdout == []
         assert captured_execution[0].logs.stderr == []
+        mock_sb.close.assert_called_once()
+
+    @pytest.mark.parametrize("session", [False, True])
+    @pytest.mark.parametrize("text", ["warning", "warning\n"])
+    def test_stderr_only_run_keeps_stdout_empty(
+        self, runner: CliRunner, session: bool, text: str
+    ) -> None:
+        mock_sb = MagicMock()
+
+        def fake_run(*args, handlers, **kwargs):
+            execution = Execution(id="exec-stderr", execution_count=None, result=[], error=None)
+            dispatcher = ExecutionEventDispatcherSync(execution, handlers)
+            dispatcher.dispatch(EventNode(type="stderr", text=text, timestamp=1))
+            dispatcher.dispatch(
+                EventNode(type="execution_complete", timestamp=2, execution_time=1)
+            )
+            return execution
+
+        mock_sb.commands.run.side_effect = fake_run
+        mock_sb.commands.run_in_session.side_effect = fake_run
+        args = (
+            ["command", "session", "run", "sb-1", "sess-1"]
+            if session else ["command", "run", "sb-1"]
+        )
+        result = _invoke(
+            runner,
+            [*args, "-o", "raw", "--", "sh", "-c", "printf warning >&2"],
+            sandbox=mock_sb,
+        )
+
+        assert result.exit_code == 0
+        assert result.stdout == ""
+        assert result.stderr == "warning\n"
         mock_sb.close.assert_called_once()
 
     @pytest.mark.parametrize(

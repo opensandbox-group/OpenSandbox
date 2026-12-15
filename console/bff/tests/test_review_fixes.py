@@ -151,6 +151,37 @@ api_keys = ["same"]
             load_tenants(dup)
         self.assertEqual(ctx.exception.status_code, 503)
 
+    def test_string_api_keys_is_unavailable(self) -> None:
+        scalar = Path(_TMP.name) / "scalar-keys.toml"
+        scalar.write_text(
+            """
+[[tenants]]
+name = "a"
+namespace = "na"
+api_keys = "xyz"
+""".lstrip(),
+            encoding="utf-8",
+        )
+        # Each character must not become a key that logs in as the tenant.
+        with self.assertRaises(HTTPException) as ctx:
+            lookup_by_api_key(scalar, "x")
+        self.assertEqual(ctx.exception.status_code, 503)
+
+    def test_malformed_tenant_is_unavailable(self) -> None:
+        for name, body in {
+            "missing-name": '[[tenants]]\nnamespace = "na"\napi_keys = ["k"]\n',
+            "missing-namespace": '[[tenants]]\nname = "a"\napi_keys = ["k"]\n',
+            "numeric-namespace": '[[tenants]]\nname = "a"\nnamespace = 7\napi_keys = ["k"]\n',
+            "tenants-table": '[tenants]\nname = "a"\n',
+            "tenants-of-strings": 'tenants = ["a"]\n',
+        }.items():
+            with self.subTest(name):
+                bad = Path(_TMP.name) / f"{name}.toml"
+                bad.write_text(body, encoding="utf-8")
+                with self.assertRaises(HTTPException) as ctx:
+                    load_tenants(bad)
+                self.assertEqual(ctx.exception.status_code, 503)
+
     def test_shared_client_is_reused(self) -> None:
         from app import lifecycle
 
