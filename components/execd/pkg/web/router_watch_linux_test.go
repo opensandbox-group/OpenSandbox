@@ -76,9 +76,9 @@ func TestFilesWatchRouteEndsWhenAccessChanges(t *testing.T) {
 	require.Empty(t, nextEvent())
 
 	// An identity watch is admitted under the binding of its own request.
-	// Whether its worker then starts depends on this process's privileges.
+	// Its worker then starts as root only if this process may switch to it.
 	identity, err := server.Client().Get(server.URL + "/v1/filesystem/0/0/files/watch?path=" + url.QueryEscape(root))
 	require.NoError(t, err)
 	_ = identity.Body.Close()
-	require.NotEqual(t, http.StatusUnauthorized, identity.StatusCode)
+	require.Contains(t, []int{http.StatusOK, http.StatusServiceUnavailable}, identity.StatusCode)
 }

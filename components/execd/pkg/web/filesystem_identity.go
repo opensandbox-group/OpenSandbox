@@ -16,6 +16,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -73,6 +74,8 @@ func filesystemIdentityMiddleware() gin.HandlerFunc {
 	}
 }
 
+var errWorkerStreamBroken = errors.New("the filesystem worker's stream broke off")
+
 // identityWatchPath is the route of a watch that runs as another identity.
 const identityWatchPath = "/v1/filesystem/:uid/:gid/files/watch"
 
@@ -90,13 +93,16 @@ func serveIdentityWatch(c *gin.Context) {
 	if !ok {
 		return
 	}
-	controller.NewFilesystemController(c).WatchFilesInWorker(admittedRevision(c), func(ctx context.Context, limits controller.WatchLimits) {
+	controller.NewFilesystemController(c).WatchFilesInWorker(admittedRevision(c), func(ctx context.Context, limits controller.WatchLimits) (err error) {
 		// The reverse proxy panics with http.ErrAbortHandler when the stream
-		// is cut off, which is how a watch normally ends: its client goes
-		// away, or ctx ends it.
+		// is cut off: the client went away, ctx ended it, or the worker's
+		// side broke off. Only the last is reported, as ctx is still live.
 		defer func() {
-			if r := recover(); r != nil && r != http.ErrAbortHandler { //nolint:errorlint // r is the panic value, never wrapped
-				panic(r)
+			if r := recover(); r != nil {
+				if r != http.ErrAbortHandler { //nolint:errorlint // r is the panic value, never wrapped
+					panic(r)
+				}
+				err = errWorkerStreamBroken
 			}
 		}()
 		c.Request = c.Request.WithContext(ctx)
@@ -104,5 +110,6 @@ func serveIdentityWatch(c *gin.Context) {
 			fmt.Sprintf("--%s=%d", workerWatchMaxDirectoriesFlag, limits.MaxDirectories),
 			fmt.Sprintf("--%s=%d", workerWatchQueueSizeFlag, limits.QueueSize),
 		)
+		return nil
 	})
 }

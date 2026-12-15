@@ -18,6 +18,7 @@ package web
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -26,6 +27,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
@@ -201,5 +204,39 @@ func TestFilesystemIdentityWatchEndsWhenAccessChanges(t *testing.T) {
 	events := openIdentityWatch(t, server, 41001, url.Values{"path": {a}})
 	require.Equal(t, "init", nextIdentityWatchEvent(t, events))
 	binding.Apply(&binding.RuntimeBinding{SandboxID: "other", Generation: 1})
+	requireIdentityWatchEnded(t, events)
+}
+
+// killFilesystemWorkers kills the filesystem workers this test process
+// started.
+func killFilesystemWorkers(t *testing.T) {
+	t.Helper()
+	entries, err := os.ReadDir("/proc")
+	require.NoError(t, err)
+	killed := 0
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid == os.Getpid() {
+			continue
+		}
+		cmdline, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "cmdline"))
+		if err != nil || !bytes.Contains(cmdline, []byte(FilesystemWorkerArg)) {
+			continue
+		}
+		require.NoError(t, syscall.Kill(pid, syscall.SIGKILL))
+		killed++
+	}
+	require.Positive(t, killed, "no filesystem worker found")
+}
+
+func TestFilesystemIdentityWatchReportsWorkerFailure(t *testing.T) {
+	_, a, _ := identityFixture(t)
+	setIdentityWatchLimits(t, 4, 16)
+	server := newIdentityWatchServer(t)
+
+	events := openIdentityWatch(t, server, 41001, url.Values{"path": {a}})
+	require.Equal(t, "init", nextIdentityWatchEvent(t, events))
+	killFilesystemWorkers(t)
+	require.Equal(t, "error", nextIdentityWatchEvent(t, events))
 	requireIdentityWatchEnded(t, events)
 }
