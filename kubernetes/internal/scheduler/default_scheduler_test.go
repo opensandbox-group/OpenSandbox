@@ -768,7 +768,7 @@ func Test_collectTaskStatus(t *testing.T) {
 				}
 			}
 
-			sch.collectTaskStatus(tt.taskNodes)
+			sch.collectTaskStatus(tt.taskNodes, indexPodBindings(sch.allPods))
 
 			for i, expectedNode := range tt.expectedTaskNodes {
 				actualNode := tt.taskNodes[i]
@@ -875,7 +875,7 @@ func Test_collectTaskStatus_queryFailure(t *testing.T) {
 				logger:              testLogger,
 			}
 
-			sch.collectTaskStatus([]*taskNode{tNode})
+			sch.collectTaskStatus([]*taskNode{tNode}, indexPodBindings(sch.allPods))
 
 			if tNode.Status != tt.wantStatus {
 				t.Errorf("Status = %v, want %v", tNode.Status, tt.wantStatus)
@@ -1352,7 +1352,7 @@ func Test_scheduleTaskNodes(t *testing.T) {
 				}
 			}
 
-			err := sch.scheduleTaskNodes()
+			err := sch.scheduleTaskNodes(indexPodBindings(sch.allPods))
 
 			if err != nil {
 				t.Errorf("scheduleTaskNodes() error = %v, want nil", err)
@@ -1376,6 +1376,40 @@ func Test_scheduleTaskNodes(t *testing.T) {
 
 			if len(sch.freePods) != tt.expectedRemainingFreePods {
 				t.Errorf("scheduleTaskNodes() remaining freePods length = %v, want %v", len(sch.freePods), tt.expectedRemainingFreePods)
+			}
+		})
+	}
+}
+
+func TestScheduleTaskNodesDoesNotContactStaleBinding(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "original-pod", UID: "original-uid"},
+		Status:     corev1.PodStatus{PodIP: "192.0.2.1"},
+	}
+	replacement := pod.DeepCopy()
+	replacement.UID = "replacement-uid"
+
+	for _, action := range []string{"dispatch", "cleanup"} {
+		t.Run(action, func(t *testing.T) {
+			endpoint := &bindingTestEndpoint{}
+			sch, node := newBindingTestScheduler(t, pod, endpoint)
+			if action == "cleanup" {
+				now := metav1.Now()
+				node.DeletionTimestamp = &now
+			}
+			sch.UpdatePods([]*corev1.Pod{replacement})
+
+			if err := sch.scheduleTaskNodes(indexPodBindings(sch.allPods)); err != nil {
+				t.Fatalf("scheduleTaskNodes: %v", err)
+			}
+
+			endpoint.mu.Lock()
+			defer endpoint.mu.Unlock()
+			if endpoint.gets != 0 || endpoint.sets != 0 {
+				t.Errorf("sending with a stale binding contacted the executor: GET=%d POST=%d", endpoint.gets, endpoint.sets)
+			}
+			if node.Status != nil || node.GetState() != FailedTaskState || !node.IsResourceReleased() {
+				t.Errorf("stale task was not failed and released locally: status=%v state=%s released=%v", node.Status, node.GetState(), node.IsResourceReleased())
 			}
 		})
 	}

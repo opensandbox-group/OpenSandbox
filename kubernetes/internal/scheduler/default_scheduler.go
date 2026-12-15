@@ -219,9 +219,10 @@ func indexByName(taskNodes []*taskNode) map[string]*taskNode {
 }
 
 func (sch *defaultTaskScheduler) Schedule() error {
+	bindings := indexPodBindings(sch.allPods)
 	sch.refreshFreePods()
-	sch.collectTaskStatus(sch.taskNodes)
-	return sch.scheduleTaskNodes()
+	sch.collectTaskStatus(sch.taskNodes, bindings)
+	return sch.scheduleTaskNodes(bindings)
 }
 
 func (sch *defaultTaskScheduler) UpdatePods(pods []*corev1.Pod) {
@@ -285,14 +286,14 @@ func initTaskNodes(tasks []*api.Task) ([]*taskNode, error) {
 }
 
 // collectTaskStatus from Pod via endpoint
-func (sch *defaultTaskScheduler) collectTaskStatus(taskNodes []*taskNode) {
+func (sch *defaultTaskScheduler) collectTaskStatus(taskNodes []*taskNode, bindings podBindingIndex) {
 	ips := []string{}
 	for _, tNode := range taskNodes {
 		// unassigned no need to collect task status
 		if tNode.IP == "" || tNode.IsResourceReleased() {
 			continue
 		}
-		if !sch.hasValidPodBinding(tNode) {
+		if !bindings.contains(tNode) {
 			sch.releaseMissingPod(tNode)
 			continue
 		}
@@ -325,16 +326,27 @@ func hasTaskEndpoint(pod *corev1.Pod) bool {
 	return pod.DeletionTimestamp == nil && pod.Status.PodIP != ""
 }
 
-// hasValidPodBinding reports whether the pod the task node is bound to still
-// exists with the same UID and IP. Name and IP alone can both be reused by a
-// replacement pod, and a terminating Pod can no longer safely serve requests.
-func (sch *defaultTaskScheduler) hasValidPodBinding(tNode *taskNode) bool {
-	for _, pod := range sch.allPods {
-		if pod.Name == tNode.PodName && pod.UID == tNode.PodUID && pod.Status.PodIP == tNode.IP && hasTaskEndpoint(pod) {
-			return true
+type podBinding struct {
+	name string
+	uid  types.UID
+	ip   string
+}
+
+type podBindingIndex map[podBinding]struct{}
+
+func indexPodBindings(pods []*corev1.Pod) podBindingIndex {
+	bindings := make(podBindingIndex, len(pods))
+	for _, pod := range pods {
+		if hasTaskEndpoint(pod) {
+			bindings[podBinding{name: pod.Name, uid: pod.UID, ip: pod.Status.PodIP}] = struct{}{}
 		}
 	}
-	return false
+	return bindings
+}
+
+func (bindings podBindingIndex) contains(tNode *taskNode) bool {
+	_, ok := bindings[podBinding{name: tNode.PodName, uid: tNode.PodUID, ip: tNode.IP}]
+	return ok
 }
 
 func (sch *defaultTaskScheduler) releaseMissingPod(tNode *taskNode) {
@@ -385,7 +397,7 @@ func parsePodTaskState(status *corev1.PodStatus) TaskState {
 	return UnknownTaskState
 }
 
-func (sch *defaultTaskScheduler) scheduleTaskNodes() error {
+func (sch *defaultTaskScheduler) scheduleTaskNodes(bindings podBindingIndex) error {
 	sch.freePods = assignTaskNodes(sch.taskNodes, sch.freePods, sch.logger)
 	semaphore := make(chan struct{}, sch.maxConcurrency)
 	var wg sync.WaitGroup
@@ -400,7 +412,7 @@ func (sch *defaultTaskScheduler) scheduleTaskNodes() error {
 			}()
 			// This sender-side snapshot check can race with Pod replacement; closing
 			// that window requires owner fencing in the task-executor.
-			if node.IP != "" && !node.IsResourceReleased() && !sch.hasValidPodBinding(node) {
+			if node.IP != "" && !node.IsResourceReleased() && !bindings.contains(node) {
 				sch.releaseMissingPod(node)
 			}
 			scheduleSingleTaskNode(node, sch.taskClientCreator, sch.resPolicyWhenTaskComplete, sch.logger)
