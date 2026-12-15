@@ -169,15 +169,18 @@ func (s *SoftMemoryReclaimSuite) Run(ctx context.Context, rc RunContext) (*repor
 	if err != nil {
 		return nil, nil, fmt.Errorf("prepare target node for soft-memory-reclaim: %w", err)
 	}
-	var restoreOnce sync.Once
-	restoreTarget := func() {
-		restoreOnce.Do(func() {
-			if restoreNode != nil {
-				_ = restoreNode(context.Background())
-			}
-		})
+	restored := false
+	restoreTarget := func() error {
+		if restored || restoreNode == nil {
+			return nil
+		}
+		if rErr := restoreNode(context.Background()); rErr != nil {
+			return rErr
+		}
+		restored = true
+		return nil
 	}
-	defer restoreTarget()
+	defer func() { _ = restoreTarget() }()
 
 	rec := newScaleRecorder()
 	var (
@@ -218,7 +221,15 @@ func (s *SoftMemoryReclaimSuite) Run(ctx context.Context, rc RunContext) (*repor
 		cohorts = append(cohorts, cr)
 	}
 	// Restore the primary Fastlet before AfterSuite so post-suite telemetry scrapes a 2/2 pool.
-	restoreTarget()
+	// Retry once on transient errors and fail the suite if restoration still fails.
+	var restoreErr error
+	if rErr := restoreTarget(); rErr != nil {
+		if retryErr := restoreTarget(); retryErr != nil {
+			restoreErr = retryErr
+			hasFailure = true
+			rec.recordOp(newOperationSample("soft_reclaim_restore_node", pinnedNode, 0, "", retryErr))
+		}
+	}
 
 	status := "passed"
 	if len(cohorts) == 0 || hasFailure || ctx.Err() != nil {
@@ -241,6 +252,9 @@ func (s *SoftMemoryReclaimSuite) Run(ctx context.Context, rc RunContext) (*repor
 		"pinned_node":   pinnedNode,
 		"cohorts":       cohorts,
 		"ab_comparison": buildABDelta(cohorts),
+	}
+	if restoreErr != nil {
+		extra["restore_error"] = restoreErr.Error()
 	}
 	if effectiveFastletImage != "" {
 		extra["fastlet_image"] = effectiveFastletImage
@@ -280,9 +294,9 @@ func (s *SoftMemoryReclaimSuite) runCohort(
 	mode, templateID, baseImage, fastletImage string,
 	vcpus, memMiB, budgetMiB, fleetOverride, quietHoldS int,
 	pinnedNode string, rec *scaleRecorder,
-) (SoftReclaimCohortResult, map[string]float64, error) {
+) (res SoftReclaimCohortResult, promDeltas map[string]float64, retErr error) {
 	enableReclaim := mode == "reclaim"
-	res := SoftReclaimCohortResult{Mode: mode}
+	res = SoftReclaimCohortResult{Mode: mode}
 
 	minSlots := 4 + softReclaimAdmissionProbes
 	if fleetOverride > 0 {
@@ -333,7 +347,14 @@ func (s *SoftMemoryReclaimSuite) runCohort(
 			deleteSandboxesBestEffort(client, ids, 8)
 		}
 		if cleanupPool != nil {
-			_ = cleanupPool(context.Background())
+			if cleanErr := cleanupPool(context.Background()); cleanErr != nil {
+				rec.recordOp(newOperationSample("soft_reclaim_cleanup_pool_"+mode, poolInfo.PoolName, 0, "", cleanErr))
+				if retErr == nil {
+					retErr = fmt.Errorf("cleanup temp pool %s: %w", poolInfo.PoolName, cleanErr)
+				} else {
+					res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("cleanup temp pool %s: %v", poolInfo.PoolName, cleanErr))
+				}
+			}
 		}
 		if hooks.ActiveSandboxReporter != nil {
 			hooks.ActiveSandboxReporter(0)
@@ -657,7 +678,6 @@ func (s *SoftMemoryReclaimSuite) runCohort(
 	}
 
 	// Capture temp reclaim Fastlet Prometheus deltas before defer deletes the temporary pool.
-	var promDeltas map[string]float64
 	if enableReclaim && poolInfo.CollectPromDeltas != nil {
 		dCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		if raw, dErr := poolInfo.CollectPromDeltas(dCtx); dErr == nil && len(raw) > 0 {
@@ -827,6 +847,8 @@ func summarizeCohort(res *SoftReclaimCohortResult, startSnap, endSnap *SoftRecla
 
 	if res.FleetPrepared == 0 {
 		res.FailureReasons = append(res.FailureReasons, "no fleet sandboxes prepared")
+	} else if res.FleetTarget > 0 && res.FleetPrepared < res.FleetTarget {
+		res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("incomplete fleet prepared (%d/%d)", res.FleetPrepared, res.FleetTarget))
 	}
 	if res.RegrowthFailed > 0 {
 		res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("%d post-wake regrowth failure(s)", res.RegrowthFailed))
@@ -863,6 +885,11 @@ func buildABDelta(cohorts []SoftReclaimCohortResult) *SoftReclaimABDelta {
 		}
 	}
 	if base == nil || recl == nil {
+		return nil
+	}
+	if base.FleetPrepared == 0 || recl.FleetPrepared == 0 ||
+		(base.FleetTarget > 0 && base.FleetPrepared < base.FleetTarget) ||
+		(recl.FleetTarget > 0 && recl.FleetPrepared < recl.FleetTarget) {
 		return nil
 	}
 	saved := base.SettledMemMiB - recl.SettledMemMiB

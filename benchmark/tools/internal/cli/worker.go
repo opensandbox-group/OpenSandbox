@@ -1194,7 +1194,7 @@ type collectorSoftReclaimOps struct {
 }
 
 func (c *collectorSoftReclaimOps) PrepareNode(ctx context.Context) (string, func(context.Context) error, error) {
-	return c.ops.PrepareSoftReclaimNode(ctx)
+	return c.ops.PrepareSoftReclaimNode(ctx, c.scraper)
 }
 
 func (c *collectorSoftReclaimOps) CreateTempPool(ctx context.Context, cfg suite.SoftReclaimPoolConfig) (*suite.SoftReclaimPoolInfo, func(context.Context) error, error) {

@@ -75,15 +75,15 @@ type SoftReclaimMetrics struct {
 	AdmissionBlocked      bool
 }
 
-// PrepareSoftReclaimNode selects the Ready Firecracker node with the most unallocated CPU,
-// isolates it once for the entire A/B run (evicting its idle primary Fastlet Pod without
-// mutating the base SandboxPool), and returns a restore callback that removes the taint and
-// waits for the primary Fastlet Pod to recover.
-func (c *ClusterOps) PrepareSoftReclaimNode(ctx context.Context) (string, func(context.Context) error, error) {
+// PrepareSoftReclaimNode selects the confirmed-idle Ready Firecracker node with the most
+// unallocated CPU, isolates it once for the entire A/B run (evicting its idle primary Fastlet Pod
+// without mutating the base SandboxPool), and returns a restore callback that removes the taint
+// and waits for the primary Fastlet Pod to recover.
+func (c *ClusterOps) PrepareSoftReclaimNode(ctx context.Context, scraper *PrometheusScraper) (string, func(context.Context) error, error) {
 	if c.clients == nil || c.clients.Clientset == nil || c.clients.DynamicClient == nil {
 		return "", nil, fmt.Errorf("PrepareSoftReclaimNode requires kubernetes clientset and dynamic client")
 	}
-	basePool, _, err := c.resolveSandboxPool(ctx, "")
+	basePool, poolGVR, err := c.resolveSandboxPool(ctx, "")
 	if err != nil {
 		return "", nil, err
 	}
@@ -108,16 +108,32 @@ func (c *ClusterOps) PrepareSoftReclaimNode(ctx context.Context) (string, func(c
 			}
 		}
 	}
-	targetNode := selectBestFastletNode(ctx, c.clients, candidates)
-	if targetNode == "" {
+	if len(candidates) == 0 {
 		return "", nil, fmt.Errorf("no Ready Fastlet node found to schedule temporary soft-memory-reclaim pool")
+	}
+	idleCandidates, busyReasons, idleErr := c.filterIdleFastletNodes(ctx, ns, basePool.GetName(), poolGVR, candidates, scraper)
+	if idleErr != nil {
+		return "", nil, fmt.Errorf("confirm idle Fastlet node before isolation: %w", idleErr)
+	}
+	if len(idleCandidates) == 0 {
+		return "", nil, fmt.Errorf("refusing to isolate any Fastlet node: no confirmed-idle candidate found (%s)", strings.Join(busyReasons, "; "))
+	}
+	targetNode := selectBestFastletNode(ctx, c.clients, idleCandidates)
+	if targetNode == "" {
+		return "", nil, fmt.Errorf("no idle Ready Fastlet node found to schedule temporary soft-memory-reclaim pool")
 	}
 
 	isoState, isoErr := c.IsolateFastletNode(ctx, targetNode)
 	if isoErr != nil {
-		if isoState != nil && isoState.TaintAdded {
-			rCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			_ = c.RestoreFastletNode(rCtx, targetNode)
+		if isoState != nil && (isoState.TaintAdded || len(isoState.DeletedPods) > 0) {
+			rCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			var rErr error
+			if isoState.TaintAdded {
+				rErr = c.RestoreFastletNode(rCtx, targetNode)
+			}
+			if rErr == nil && len(isoState.DeletedPods) > 0 {
+				_ = c.WaitForFastletOnNodeReady(rCtx, targetNode)
+			}
 			cancel()
 		}
 		return "", nil, fmt.Errorf("isolate target node %q for soft-memory-reclaim: %w", targetNode, isoErr)
@@ -243,7 +259,137 @@ func (c *ClusterOps) DeleteTempSoftReclaimPool(_ context.Context, handle *SoftRe
 	return firstErr
 }
 
-func (c *ClusterOps) waitPoolSandboxesGone(ctx context.Context, ns, poolName string, poolGVR schema.GroupVersionResource) error {
+// filterIdleFastletNodes verifies fail-closed that candidate nodes have no live Sandbox CRs
+// attached to any Fastlet Pod on the node and (when scraper is available) zero active Fastlet
+// admission slots before IsolateFastletNode evicts pods on that node.
+func (c *ClusterOps) filterIdleFastletNodes(ctx context.Context, ns, basePoolName string, poolGVR schema.GroupVersionResource, candidates []string, scraper *PrometheusScraper) ([]string, []string, error) {
+	allPods, err := c.clients.Clientset.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, nil, fmt.Errorf("list pods in %s: %w", ns, err)
+	}
+	candidateSet := make(map[string]struct{}, len(candidates))
+	for _, n := range candidates {
+		candidateSet[n] = struct{}{}
+	}
+	nodeFastlets := make(map[string][]corev1.Pod, len(candidates))
+	podToNode := make(map[string]string)
+	uidToNode := make(map[string]string)
+	for i := range allPods.Items {
+		p := allPods.Items[i]
+		if !isFastletPod(&p) || p.Spec.NodeName == "" {
+			continue
+		}
+		if _, ok := candidateSet[p.Spec.NodeName]; !ok {
+			continue
+		}
+		nodeFastlets[p.Spec.NodeName] = append(nodeFastlets[p.Spec.NodeName], p)
+		podToNode[p.Name] = p.Spec.NodeName
+		if p.UID != "" {
+			uidToNode[string(p.UID)] = p.Spec.NodeName
+		}
+	}
+
+	sbGVR := sandboxGVRForPool(poolGVR)
+	sbList, sbErr := c.clients.DynamicClient.Resource(sbGVR).Namespace(ns).List(ctx, metav1.ListOptions{})
+	if sbErr != nil && apierrors.IsNotFound(sbErr) && sbGVR != SandboxGVRV1Alpha1 {
+		sbList, sbErr = c.clients.DynamicClient.Resource(SandboxGVRV1Alpha1).Namespace(ns).List(ctx, metav1.ListOptions{})
+	}
+	if sbErr != nil {
+		return nil, nil, fmt.Errorf("list Sandbox CRs in %s: %w", ns, sbErr)
+	}
+
+	busyByNode := make(map[string]string, len(candidates))
+	markBusy := func(node, reason string) {
+		if _, exists := busyByNode[node]; !exists {
+			busyByNode[node] = reason
+		}
+	}
+	for i := range sbList.Items {
+		sb := &sbList.Items[i]
+		state, _, _ := unstructured.NestedString(sb.Object, "status", "runtime", "state")
+		if sb.GetDeletionTimestamp() == nil {
+			switch state {
+			case "Paused", "Stopped", "Failed":
+				continue
+			}
+		}
+		fastletName, _, _ := unstructured.NestedString(sb.Object, "status", "placement", "fastletName")
+		fastletUID, _, _ := unstructured.NestedString(sb.Object, "status", "placement", "fastletPodUID")
+		if fastletName == "" {
+			fastletName, _, _ = unstructured.NestedString(sb.Object, "status", "assignedPod")
+		}
+		if node, ok := podToNode[fastletName]; ok {
+			markBusy(node, fmt.Sprintf("node %s hosts active sandbox %s", node, sb.GetName()))
+			continue
+		}
+		if node, ok := uidToNode[fastletUID]; ok {
+			markBusy(node, fmt.Sprintf("node %s hosts active sandbox %s", node, sb.GetName()))
+			continue
+		}
+		// Unplaced active Sandbox targeting the base pool (or default pool) could land on any candidate node.
+		if fastletName == "" && fastletUID == "" {
+			poolRef, _, _ := unstructured.NestedString(sb.Object, "spec", "poolRef")
+			if poolRef == "" || poolRef == basePoolName {
+				for _, node := range candidates {
+					markBusy(node, fmt.Sprintf("unplaced active sandbox %s on pool %q", sb.GetName(), poolRef))
+				}
+			}
+		}
+	}
+
+	var idle, reasons []string
+	for _, node := range candidates {
+		if reason, busy := busyByNode[node]; busy {
+			reasons = append(reasons, reason)
+			continue
+		}
+		if scraper != nil {
+			nodeBusy := false
+			for i := range nodeFastlets[node] {
+				pod := &nodeFastlets[node][i]
+				if pod.DeletionTimestamp != nil {
+					reasons = append(reasons, fmt.Sprintf("node %s has terminating fastlet %s", node, pod.Name))
+					nodeBusy = true
+					break
+				}
+				var tgt ScrapeTarget
+				for _, t := range resolvePodScrapeTargets(pod) {
+					if t.Component == ComponentFSBFastlet {
+						tgt = t
+						break
+					}
+				}
+				if tgt.URL == "" {
+					reasons = append(reasons, fmt.Sprintf("node %s fastlet %s has no metrics target", node, pod.Name))
+					nodeBusy = true
+					break
+				}
+				sCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				ms, mErr := scraper.ScrapeTarget(sCtx, tgt)
+				cancel()
+				if mErr != nil || ms == nil {
+					reasons = append(reasons, fmt.Sprintf("node %s fastlet %s metrics unreachable: %v", node, pod.Name, mErr))
+					nodeBusy = true
+					break
+				}
+				byState := ms.SumByLabel("fast_sandbox_fastlet_admission_slots", "state")
+				active := max(byState["used"], byState["running"]+byState["creating"]+byState["deleting"])
+				if active > 0 {
+					reasons = append(reasons, fmt.Sprintf("node %s fastlet %s has %.0f active admission slot(s)", node, pod.Name, active))
+					nodeBusy = true
+					break
+				}
+			}
+			if nodeBusy {
+				continue
+			}
+		}
+		idle = append(idle, node)
+	}
+	return idle, reasons, nil
+}
+
+func sandboxGVRForPool(poolGVR schema.GroupVersionResource) schema.GroupVersionResource {
 	group, version := poolGVR.Group, poolGVR.Version
 	if group == "" {
 		group = "sandbox.fast.io"
@@ -251,7 +397,11 @@ func (c *ClusterOps) waitPoolSandboxesGone(ctx context.Context, ns, poolName str
 	if version == "" {
 		version = "v1alpha2"
 	}
-	sbGVR := schema.GroupVersionResource{Group: group, Version: version, Resource: "sandboxes"}
+	return schema.GroupVersionResource{Group: group, Version: version, Resource: "sandboxes"}
+}
+
+func (c *ClusterOps) waitPoolSandboxesGone(ctx context.Context, ns, poolName string, poolGVR schema.GroupVersionResource) error {
+	sbGVR := sandboxGVRForPool(poolGVR)
 	return wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 60*time.Second, true, func(pollCtx context.Context) (bool, error) {
 		list, err := c.clients.DynamicClient.Resource(sbGVR).Namespace(ns).List(pollCtx, metav1.ListOptions{})
 		if err != nil {

@@ -834,6 +834,9 @@ func renderSoftMemoryReclaimMarkdown(b *strings.Builder, suiteNames []string, su
 				fmt.Fprintf(b, "- Failure (`%s`): %s\n", c.Mode, f)
 			}
 		}
+		if restoreErr, _ := s.Extra["restore_error"].(string); restoreErr != "" {
+			fmt.Fprintf(b, "- Failure (`restore`): %s\n", restoreErr)
+		}
 		b.WriteString("\n")
 	}
 }
