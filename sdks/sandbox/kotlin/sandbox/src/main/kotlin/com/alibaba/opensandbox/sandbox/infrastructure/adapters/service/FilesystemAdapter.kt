@@ -223,6 +223,7 @@ internal class FilesystemAdapter(
                         put("owner", entry.owner)
                         put("group", entry.group)
                         put("mode", entry.mode)
+                        entry.modifiedAt?.let { put("modified_at", it.toString()) }
                     }
 
                 val metadataJson = metadataJsonObject.toString()

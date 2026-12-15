@@ -18,6 +18,7 @@ package vfs
 import (
 	"io"
 	"os"
+	"time"
 )
 
 // FS abstracts filesystem operations so that both the host OS and
@@ -27,6 +28,9 @@ type FS interface {
 	ReadFile(path string) ([]byte, error)
 	WriteFile(path string, data []byte, perm os.FileMode) error
 	WriteFileReader(path string, r io.Reader, perm os.FileMode) (int64, error)
+	// SetModifiedTime restores path's modification time without changing its
+	// content; the access time is left unchanged where the platform allows it.
+	SetModifiedTime(path string, mtime time.Time) error
 	Remove(path string) error
 	RemoveAll(path string) error
 	MkdirAll(path string, perm os.FileMode) error

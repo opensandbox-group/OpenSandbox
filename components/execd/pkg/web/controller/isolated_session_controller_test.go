@@ -1072,3 +1072,63 @@ func TestIsolatedUploadFileReturnsBadRequestForDirectory(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, info.IsDir(), "directory replaced")
 }
+
+// The isolated upload route shares the FileMetadata contract, so modified_at
+// must restore the mtime there too instead of being silently ignored.
+func TestIsolatedUploadFileAppliesModifiedAt(t *testing.T) {
+	previousRunner := isolatedRunner
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:     t.TempDir(),
+			UpperMaxBytes: 8 << 30,
+		},
+	)
+	require.NoError(t, err)
+	isolatedRunner = runner
+	t.Cleanup(func() {
+		runner.StopGC()
+		isolatedRunner = previousRunner
+	})
+
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+		WorkspacePath: workspace,
+		WorkspaceMode: "rw",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+
+	target := filepath.Join(workspace, "restored.txt")
+	want := time.Unix(1_600_000_000, 123_456_789).UTC()
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+	metadata, err := writer.CreateFormFile("metadata", "metadata")
+	require.NoError(t, err)
+	metadataJSON, err := json.Marshal(map[string]any{
+		"path":        target,
+		"mode":        644,
+		"modified_at": want.Format(time.RFC3339Nano),
+	})
+	require.NoError(t, err)
+	_, err = metadata.Write(metadataJSON)
+	require.NoError(t, err)
+	filePart, err := writer.CreateFormFile("file", "restored.txt")
+	require.NoError(t, err)
+	_, err = filePart.Write([]byte("payload"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	ctx, rec := newTestContext(http.MethodPost, "/v1/isolated/session/"+sessionID+"/files/upload", body.Bytes())
+	ctx.Request.Header.Set("Content-Type", writer.FormDataContentType())
+	ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+
+	NewIsolatedSessionController(ctx).UploadFile()
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	info, err := os.Stat(target)
+	require.NoError(t, err)
+	require.Equal(t, want.UnixNano(), info.ModTime().UnixNano())
+}

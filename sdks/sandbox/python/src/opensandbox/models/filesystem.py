@@ -148,10 +148,24 @@ class WriteEntry(BaseModel):
     group: str | None = Field(
         default=None, description="Group name or decimal GID string on ordinary Unix routes"
     )
+    modified_at: datetime | None = Field(
+        default=None,
+        description=(
+            "Optional modification time to restore after writing. Must include a timezone; "
+            "precision is limited to what Python's datetime represents (microseconds)."
+        ),
+    )
     encoding: str = Field(
         default="utf-8", description="Character encoding for string data"
     )
     model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    @field_validator("modified_at")
+    @classmethod
+    def modified_at_must_have_timezone(cls, v: datetime | None) -> datetime | None:
+        if v is not None and (v.tzinfo is None or v.utcoffset() is None):
+            raise ValueError("modified_at must include a timezone")
+        return v
 
     @field_validator("path")
     @classmethod

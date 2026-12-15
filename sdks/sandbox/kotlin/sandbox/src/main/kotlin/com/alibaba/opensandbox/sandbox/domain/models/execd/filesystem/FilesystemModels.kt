@@ -78,6 +78,7 @@ class EntryInfo(
  * @property mode Unix file permissions as integer (default: 755)
  * @property owner Owner name or decimal UID string on ordinary Unix routes (null to omit)
  * @property group Group name or decimal GID string on ordinary Unix routes (null to omit)
+ * @property modifiedAt Optional modification time to restore after content, ownership and mode (null to keep the upload time)
  * @property encoding Character encoding for String data (default: UTF-8)
  */
 class WriteEntry private constructor(
@@ -86,6 +87,7 @@ class WriteEntry private constructor(
     val mode: Int,
     val owner: String?,
     val group: String?,
+    val modifiedAt: OffsetDateTime?,
     val encoding: String,
 ) {
     companion object {
@@ -99,6 +101,7 @@ class WriteEntry private constructor(
         private var mode: Int = 755
         private var owner: String? = null
         private var group: String? = null
+        private var modifiedAt: OffsetDateTime? = null
         private var encoding: String = "UTF-8"
 
         fun path(path: String): Builder {
@@ -128,6 +131,11 @@ class WriteEntry private constructor(
             return this
         }
 
+        fun modifiedAt(modifiedAt: OffsetDateTime?): Builder {
+            this.modifiedAt = modifiedAt
+            return this
+        }
+
         fun encoding(encoding: String): Builder {
             require(encoding.isNotBlank()) { "Encoding cannot be blank" }
             this.encoding = encoding
@@ -141,6 +149,7 @@ class WriteEntry private constructor(
                 mode = mode,
                 owner = owner,
                 group = group,
+                modifiedAt = modifiedAt,
                 encoding = encoding,
             )
         }

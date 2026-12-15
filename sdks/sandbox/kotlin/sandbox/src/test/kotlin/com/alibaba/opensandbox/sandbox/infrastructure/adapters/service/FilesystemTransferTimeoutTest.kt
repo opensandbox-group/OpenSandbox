@@ -34,6 +34,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import java.io.InputStream
 import java.time.Duration
+import java.time.OffsetDateTime
 import java.util.concurrent.TimeUnit
 
 /**
@@ -229,6 +230,23 @@ class FilesystemTransferTimeoutTest {
         )
 
         assertEquals(1, mockWebServer.requestCount)
+    }
+
+    @Test
+    fun `upload sends the requested modification time`() {
+        mockWebServer.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
+
+        filesystem().writeFile(
+            WriteEntry
+                .builder()
+                .path("/tmp/restored.txt")
+                .data("payload")
+                .modifiedAt(OffsetDateTime.parse("2020-09-13T12:26:40.123456789Z"))
+                .build(),
+        )
+
+        val body = mockWebServer.takeRequest().body.readUtf8()
+        assertTrue(body.contains("\"modified_at\":\"2020-09-13T12:26:40.123456789Z\""), body)
     }
 
     private fun elapsedSince(startNanos: Long): Duration = Duration.ofNanos(System.nanoTime() - startNanos)

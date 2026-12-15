@@ -22,7 +22,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/alibaba/opensandbox/execd/pkg/util/filetime"
 	"github.com/alibaba/opensandbox/execd/pkg/vfs"
 )
 
@@ -136,6 +138,17 @@ func (b *BindView) WriteFileReader(path string, r io.Reader, perm os.FileMode) (
 		return 0, err
 	}
 	return writeReaderStaged(p, r, perm, true, newFileOwner(b.Uid, b.Gid))
+}
+
+func (b *BindView) SetModifiedTime(path string, mtime time.Time) error {
+	if b.ReadOnly {
+		return b.denyWrite("modified time")
+	}
+	p, err := b.resolve(path)
+	if err != nil {
+		return err
+	}
+	return filetime.SetModifiedTime(p, mtime)
 }
 
 func (b *BindView) Remove(path string) error {

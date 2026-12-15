@@ -15,6 +15,7 @@
 #
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from io import BytesIO, IOBase, UnsupportedOperation
 from tempfile import TemporaryFile
 
@@ -494,3 +495,27 @@ def test_sync_isolated_upload_does_not_follow_redirects(status_code: int) -> Non
     assert LARGE_PAYLOAD in transport.bodies[0]
 
     adapter._httpx_client.close()
+
+
+@pytest.mark.asyncio
+async def test_async_write_files_sends_modified_at() -> None:
+    transport = _CaptureAsyncTransport()
+    adapter = FilesystemAdapter(
+        ConnectionConfig(protocol="http", transport=transport, use_server_proxy=False),
+        SandboxEndpoint(endpoint="localhost:44772"),
+    )
+    modified_at = datetime(2020, 9, 13, 12, 26, 40, 123456, tzinfo=timezone.utc)
+
+    await adapter.write_files([
+        WriteEntry(path="/tmp/restored.txt", data="payload", modified_at=modified_at),
+    ])
+
+    assert transport.request is not None
+    assert b'"modified_at": "2020-09-13T12:26:40.123456+00:00"' in transport.body
+
+    await adapter._httpx_client.aclose()
+
+
+def test_write_entry_rejects_naive_modified_at() -> None:
+    with pytest.raises(ValueError, match="modified_at must include a timezone"):
+        WriteEntry(path="/tmp/naive.txt", data="payload", modified_at=datetime(2020, 9, 13))

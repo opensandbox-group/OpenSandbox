@@ -19,6 +19,7 @@ package runtime
 import (
 	"io"
 	"os"
+	"time"
 
 	"github.com/alibaba/opensandbox/execd/pkg/vfs"
 )
@@ -79,6 +80,12 @@ func (f *isolatedSessionFS) WriteFileReader(
 ) (int64, error) {
 	return withSessionFSLease(f, func() (int64, error) {
 		return f.delegate.WriteFileReader(path, reader, perm)
+	})
+}
+
+func (f *isolatedSessionFS) SetModifiedTime(path string, mtime time.Time) error {
+	return f.withLease(func() error {
+		return f.delegate.SetModifiedTime(path, mtime)
 	})
 }
 

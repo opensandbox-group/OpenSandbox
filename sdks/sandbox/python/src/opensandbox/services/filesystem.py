@@ -19,6 +19,7 @@ Filesystem service interface.
 Protocol for sandbox filesystem operations.
 """
 from collections.abc import AsyncGenerator
+from datetime import datetime
 from io import IOBase
 from typing import Protocol, runtime_checkable
 
@@ -138,6 +139,7 @@ class Filesystem(Protocol):
         mode: int = 755,
         owner: str | None = None,
         group: str | None = None,
+        modified_at: datetime | None = None,
     ) -> None:
         """
         Write content to a single file (convenience method).
@@ -151,6 +153,7 @@ class Filesystem(Protocol):
             mode: Unix file permissions
             owner: Owner name or decimal UID string on ordinary Unix routes
             group: Group name or decimal GID string on ordinary Unix routes
+            modified_at: Optional timezone-aware modification time to restore after writing
 
         Raises:
             SandboxException: if the operation fails
