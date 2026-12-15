@@ -160,6 +160,7 @@ def _load_system_module() -> Any:
         sys.modules, {"mitmproxy": mitmproxy, "mitmproxy.tls": mitmproxy_tls}
     ):
         spec.loader.exec_module(module)
+    module._raw_requestheaders = module.requestheaders
     module.requestheaders = _drive_async_hook(module.requestheaders)
     return module
 
@@ -3301,3 +3302,212 @@ class AdditiveBindingsTest(unittest.TestCase):
             "credential proxy: subject request reason=binding_processed",
             system.ctx.log.messages[-1],
         )
+
+
+class SystemAddonAsyncPullModeTest(unittest.TestCase):
+    def _make_vault(self, system: Any, rev: int, secret: str, subject: str = "") -> Any:
+        vault = system._parse_active_vault(json.loads(_vault_payload(rev, secret)))
+        vault.etag = f'"{rev}"'
+        vault.subject = subject
+        return vault
+
+    def test_pull_requestheaders_does_not_block_event_loop(self) -> None:
+        system = _load_system_module()
+        vault = self._make_vault(system, 11, "async-secret")
+
+        def slow_fetch(_client_ip=None, _cached=None):
+            time.sleep(0.12)
+            return vault
+
+        system._fetch_active_vault = slow_fetch
+        self.addCleanup(system.done)
+
+        async def scenario() -> None:
+            ticks = 0
+            stop = asyncio.Event()
+
+            async def ticker() -> None:
+                nonlocal ticks
+                while not stop.is_set():
+                    ticks += 1
+                    await asyncio.sleep(0.01)
+
+            flow = _Flow()
+            flow.response = None
+            tick_task = asyncio.create_task(ticker())
+            try:
+                await system._raw_requestheaders(flow)
+            finally:
+                stop.set()
+                await tick_task
+
+            self.assertIsNone(flow.response)
+            self.assertEqual("async-secret", flow.request.headers.get("Private-Token"))
+            self.assertGreaterEqual(ticks, 4)
+
+        asyncio.run(scenario())
+
+    def test_two_slot_single_flight_coalesces_burst_and_preserves_revocation(self) -> None:
+        system = _load_system_module()
+        vault_v7 = self._make_vault(system, 7, "revoked-secret")
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        state = {"revoked": False, "calls": 0}
+
+        def gated_fetch(_client_ip=None, _cached=None):
+            state["calls"] += 1
+            if state["calls"] == 1:
+                first_entered.set()
+                release_first.wait(timeout=2)
+                return vault_v7
+            return None if state["revoked"] else vault_v7
+
+        system._fetch_active_vault = gated_fetch
+        self.addCleanup(release_first.set)
+        self.addCleanup(system.done)
+
+        async def scenario() -> None:
+            first_flow = _Flow()
+            first_flow.response = None
+            first_task = asyncio.create_task(system._raw_requestheaders(first_flow))
+            while not first_entered.is_set():
+                await asyncio.sleep(0.005)
+
+            state["revoked"] = True
+            burst_flows = [_Flow() for _ in range(12)]
+            for f in burst_flows:
+                f.response = None
+            burst_tasks = [asyncio.create_task(system._raw_requestheaders(f)) for f in burst_flows]
+            await asyncio.sleep(0.01)
+
+            release_first.set()
+            await asyncio.gather(first_task, *burst_tasks)
+
+            self.assertEqual("revoked-secret", first_flow.request.headers.get("Private-Token"))
+            for f in burst_flows:
+                self.assertIsNone(f.response)
+                self.assertNotIn("Private-Token", f.request.headers)
+            self.assertEqual(2, state["calls"])
+            self.assertIsNone(system._vault_cache)
+            self.assertEqual({}, system._active_vault_flights()._slots)
+
+        asyncio.run(scenario())
+
+    def test_fast_sandbox_per_ip_slots_independent_and_coalesce_per_ip(self) -> None:
+        system = _load_system_module()
+        system._set_fast_sandbox_mode(True)
+        vault_a = self._make_vault(system, 1, "secret-a", "sbx-a")
+        vault_b = self._make_vault(system, 2, "secret-b", "sbx-b")
+        ip_a_entered = threading.Event()
+        release_ip_a = threading.Event()
+        counts = {"10.0.0.5": 0, "10.0.0.6": 0}
+
+        def per_ip_fetch(client_ip=None, _cached=None):
+            counts[client_ip] += 1
+            if client_ip == "10.0.0.5":
+                if counts[client_ip] == 1:
+                    ip_a_entered.set()
+                    release_ip_a.wait(timeout=2)
+                return vault_a
+            return vault_b
+
+        system._fetch_active_vault = per_ip_fetch
+        self.addCleanup(release_ip_a.set)
+        self.addCleanup(lambda: system._set_fast_sandbox_mode(False))
+        self.addCleanup(system.done)
+
+        async def scenario() -> None:
+            def make_flow(ip: str) -> _Flow:
+                f = _Flow()
+                f.response = None
+                f.client_conn = types.SimpleNamespace(peername=(ip, 5000))
+                return f
+
+            flow_a1 = make_flow("10.0.0.5")
+            task_a1 = asyncio.create_task(system._raw_requestheaders(flow_a1))
+            while not ip_a_entered.is_set():
+                await asyncio.sleep(0.005)
+
+            flows_a = [make_flow("10.0.0.5") for _ in range(5)]
+            tasks_a = [asyncio.create_task(system._raw_requestheaders(f)) for f in flows_a]
+            await asyncio.sleep(0.01)
+
+            flow_b = make_flow("10.0.0.6")
+            await asyncio.wait_for(system._raw_requestheaders(flow_b), timeout=0.3)
+            self.assertEqual("secret-b", flow_b.request.headers.get("Private-Token"))
+            self.assertEqual("sbx-b", flow_b.metadata[system.FLOW_SUBJECT_KEY])
+            self.assertFalse(task_a1.done())
+
+            release_ip_a.set()
+            await asyncio.gather(task_a1, *tasks_a)
+            for f in [flow_a1, *flows_a]:
+                self.assertEqual("secret-a", f.request.headers.get("Private-Token"))
+                self.assertEqual("sbx-a", f.metadata[system.FLOW_SUBJECT_KEY])
+            self.assertEqual(2, counts["10.0.0.5"])
+            self.assertEqual(1, counts["10.0.0.6"])
+
+        asyncio.run(scenario())
+
+    def test_active_vault_timeout_env_and_cancelled_leader(self) -> None:
+        system = _load_system_module()
+        self.addCleanup(system.done)
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(system.ACTIVE_VAULT_TIMEOUT_MS_ENV, None)
+            self.assertEqual(0.25, system._active_vault_timeout_seconds())
+            for raw, expected in (("50", 0.05), ("600", 0.6), ("49", 0.25), ("30001", 0.25), ("bad", 0.25)):
+                os.environ[system.ACTIVE_VAULT_TIMEOUT_MS_ENV] = raw
+                self.assertEqual(expected, system._active_vault_timeout_seconds())
+
+        vault = self._make_vault(system, 30, "surviving-secret")
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def stall_then_ok(_client_ip=None, _cached=None):
+            if not entered.is_set():
+                entered.set()
+                release.wait(timeout=2)
+            return vault
+
+        system._fetch_active_vault = stall_then_ok
+
+        async def scenario() -> None:
+            # Timeout fails closed and clears cached snapshot.
+            system._vault_cache = self._make_vault(system, 1, "stale")
+            with mock.patch.dict(os.environ, {system.ACTIVE_VAULT_TIMEOUT_MS_ENV: "80"}):
+                timed_out = _Flow()
+                timed_out.response = None
+                timed_out.request.headers["Content-Length"] = "0"
+                started = time.monotonic()
+                await system._raw_requestheaders(timed_out)
+                self.assertLess(time.monotonic() - started, 0.25)
+                self.assertEqual(503, timed_out.response.status_code)
+                self.assertIsNone(system._vault_cache)
+                self.assertIn("active vault lookup failed: timed out", system.ctx.log.messages[-1])
+
+            release.set()
+            await asyncio.sleep(0.01)
+            entered.clear()
+            release.clear()
+
+            # Cancelling the leader does not break a follower queued in next_pending.
+            with mock.patch.dict(os.environ, {system.ACTIVE_VAULT_TIMEOUT_MS_ENV: "1000"}):
+                leader = asyncio.create_task(system._raw_requestheaders(_Flow()))
+                while not entered.is_set():
+                    await asyncio.sleep(0.005)
+                follower_flow = _Flow()
+                follower_flow.response = None
+                follower = asyncio.create_task(system._raw_requestheaders(follower_flow))
+                await asyncio.sleep(0.01)
+
+                leader.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await leader
+                release.set()
+                await follower
+                self.assertIsNone(follower_flow.response)
+                self.assertEqual("surviving-secret", follower_flow.request.headers.get("Private-Token"))
+                self.assertEqual({}, system._active_vault_flights()._slots)
+
+        asyncio.run(scenario())
