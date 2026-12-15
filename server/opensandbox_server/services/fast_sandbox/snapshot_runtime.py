@@ -167,6 +167,7 @@ class FastSandboxSnapshotRuntime:
 
         mode = normalize_snapshot_mode(mode)
         resource_limits = None
+        pool_ref = None
         if create_source is None:
             source_cr = self._source_sandbox_cr(ns, sandbox_id)
             source_spec = source_cr.get("spec")
@@ -185,16 +186,18 @@ class FastSandboxSnapshotRuntime:
                         "encoding (native vs OCI)."
                     ),
                 )
-            if mode is None:
-                metadata = source_cr.get("metadata")
-                uid = metadata.get("uid") if isinstance(metadata, dict) else None
-                if not isinstance(uid, str) or not uid.strip():
-                    return SnapshotRuntimeStatus(
-                        state=SnapshotState.FAILED,
-                        reason="snapshot_runtime_create_failed",
-                        message=f"Cannot snapshot sandbox {sandbox_id}: its Sandbox CR UID could not be read.",
-                    )
-                create_source = SnapshotCreateSource(uid=uid, image=str(source_image))
+            metadata = source_cr.get("metadata")
+            uid = metadata.get("uid") if isinstance(metadata, dict) else None
+            if not isinstance(uid, str) or not uid.strip():
+                return SnapshotRuntimeStatus(
+                    state=SnapshotState.FAILED,
+                    reason="snapshot_runtime_create_failed",
+                    message=f"Cannot snapshot sandbox {sandbox_id}: its Sandbox CR UID could not be read.",
+                )
+            create_source = SnapshotCreateSource(uid=uid, image=str(source_image))
+            raw_pool_ref = source_spec.get("poolRef")
+            if isinstance(raw_pool_ref, str) and raw_pool_ref.strip():
+                pool_ref = raw_pool_ref.strip()
             if "resources" in source_spec:
                 resources = source_spec["resources"]
                 limits = resources.get("limits") if isinstance(resources, dict) else None
@@ -284,12 +287,19 @@ class FastSandboxSnapshotRuntime:
             if observed.state == SnapshotState.READY:
                 limits, limits_ok = resource_limits, True
                 if mode == SNAPSHOT_MODE_ROOTFS_ONLY:
-                    limits, limits_ok = self._try_source_sandbox_limits(ns, sandbox_id)
+                    limits, limits_ok = self._try_source_sandbox_limits(
+                        ns, sandbox_id, expected_uid=expected_uid
+                    )
                     if not limits_ok:
                         limits = resource_limits
                 if limits_ok or limits is not None:
                     # Keep observed.mode un-defaulted so snapshot_mode_unconfirmed still triggers.
-                    return replace(observed, resource_limits=limits, create_source=create_source)
+                    return replace(
+                        observed,
+                        resource_limits=limits,
+                        create_source=create_source,
+                        pool_ref=pool_ref,
+                    )
             if observed.state == SnapshotState.FAILED:
                 try:
                     self.delete_snapshot(snapshot_id, namespace=ns)
@@ -301,7 +311,10 @@ class FastSandboxSnapshotRuntime:
                     )
 
         if mode == SNAPSHOT_MODE_ROOTFS_ONLY:
-            resource_limits = self._source_sandbox_limits(ns, sandbox_id) or resource_limits
+            resource_limits = (
+                self._source_sandbox_limits(ns, sandbox_id, expected_uid=expected_uid)
+                or resource_limits
+            )
         return SnapshotRuntimeStatus(
             state=SnapshotState.CREATING,
             reason="snapshot_runtime_submitted",
@@ -313,13 +326,20 @@ class FastSandboxSnapshotRuntime:
             resource_limits=resource_limits,
             mode=mode,
             create_source=create_source,
+            pool_ref=pool_ref,
         )
 
     def _try_source_sandbox_limits(
-        self, namespace: str, sandbox_id: str
+        self,
+        namespace: str,
+        sandbox_id: str,
+        *,
+        expected_uid: str = "",
     ) -> tuple[Optional[dict], bool]:
         try:
-            info = self._fastpath.get_sandbox(namespace, sandbox_id).sandbox
+            info = self._fastpath.get_sandbox(
+                namespace, sandbox_id, expected_uid=expected_uid
+            ).sandbox
             requirements = getattr(info, "resources", None)
             limits = getattr(requirements, "limits", None) if requirements is not None else None
             if limits is None or not (limits.cpu and limits.memory):
@@ -332,8 +352,16 @@ class FastSandboxSnapshotRuntime:
             )
             return None, False
 
-    def _source_sandbox_limits(self, namespace: str, sandbox_id: str) -> Optional[dict]:
-        return self._try_source_sandbox_limits(namespace, sandbox_id)[0]
+    def _source_sandbox_limits(
+        self,
+        namespace: str,
+        sandbox_id: str,
+        *,
+        expected_uid: str = "",
+    ) -> Optional[dict]:
+        return self._try_source_sandbox_limits(
+            namespace, sandbox_id, expected_uid=expected_uid
+        )[0]
 
     def _source_sandbox_cr(self, namespace: str, sandbox_id: str) -> dict:
         try:
@@ -493,6 +521,9 @@ class FastSandboxSnapshotRuntime:
         message = (getattr(info, "message", "") or "").strip() or None
         mode = fsb_snapshot_mode(info)
         restore_image = FastSandboxSnapshotRuntime._extract_restore_image(info)
+        manifest_ref = (getattr(info, "manifest_ref", "") or "").strip() or None
+        artifact_digest = (getattr(info, "artifact_digest", "") or "").strip() or None
+        fsb_snapshot_id = (getattr(info, "snapshot_id", "") or "").strip() or None
 
         if phase_name in _TERMINAL_READY_PHASES:
             if restore_image is not None:
@@ -508,6 +539,9 @@ class FastSandboxSnapshotRuntime:
                     ),
                     backend=_BACKEND_FSB,
                     mode=mode,
+                    manifest_ref=manifest_ref,
+                    artifact_digest=artifact_digest,
+                    fsb_snapshot_id=fsb_snapshot_id,
                 )
             return SnapshotRuntimeStatus(
                 state=SnapshotState.FAILED,
@@ -533,6 +567,9 @@ class FastSandboxSnapshotRuntime:
                     ),
                     backend=_BACKEND_FSB,
                     mode=mode,
+                    manifest_ref=manifest_ref,
+                    artifact_digest=artifact_digest,
+                    fsb_snapshot_id=fsb_snapshot_id,
                 )
 
         if phase_name in _TERMINAL_FAILED_PHASES:

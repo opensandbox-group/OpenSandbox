@@ -273,6 +273,8 @@ class PersistedSnapshotService(SnapshotService):
 
         if runtime_status.resource_limits:
             record.restore_config.limits = dict(runtime_status.resource_limits)
+        if runtime_status.pool_ref:
+            record.restore_config.pool_ref = runtime_status.pool_ref
         record.restore_config.create_source = runtime_status.create_source
         if runtime_status.state == SnapshotState.READY:
             built = self._build_runtime_status_record(record, runtime_status)
@@ -904,6 +906,11 @@ class PersistedSnapshotService(SnapshotService):
                     updated_at=now,
                 )
 
+            effective_mode = runtime_status.mode or record.mode
+            is_bound_full = (
+                record.restore_config.create_source is not None
+                and normalize_snapshot_mode(effective_mode) != SNAPSHOT_MODE_ROOTFS_ONLY
+            )
             return SnapshotRecord(
                 id=record.id,
                 source_sandbox_id=record.source_sandbox_id,
@@ -913,14 +920,14 @@ class PersistedSnapshotService(SnapshotService):
                 # The runtime-confirmed artifact class wins on READY; the
                 # request mode stays as the fallback for runtimes that
                 # cannot report one.
-                mode=runtime_status.mode or record.mode,
+                mode=effective_mode,
                 restore_config=SnapshotRestoreConfig(
                     image=runtime_status.image,
                     backend=runtime_status.backend or record.restore_config.backend,
                     # A bound Full snapshot captures pool defaults as None.
                     limits=(
                         record.restore_config.limits
-                        if record.restore_config.create_source is not None
+                        if is_bound_full
                         else record.restore_config.limits or runtime_status.resource_limits
                     ),
                     create_source=(
@@ -928,6 +935,16 @@ class PersistedSnapshotService(SnapshotService):
                         if runtime_status.reason == SNAPSHOT_PUBLISHING_REASON
                         else None
                     ),
+                    manifest_ref=(
+                        runtime_status.manifest_ref or record.restore_config.manifest_ref
+                    ),
+                    artifact_digest=(
+                        runtime_status.artifact_digest or record.restore_config.artifact_digest
+                    ),
+                    fsb_snapshot_id=(
+                        runtime_status.fsb_snapshot_id or record.restore_config.fsb_snapshot_id
+                    ),
+                    pool_ref=record.restore_config.pool_ref or runtime_status.pool_ref,
                 ),
                 status=SnapshotStatusRecord(
                     state=SnapshotState.READY,
