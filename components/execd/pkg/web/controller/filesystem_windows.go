@@ -49,7 +49,7 @@ func (c *FilesystemController) handleFileError(err error) {
 			model.ErrorCodeFileNotFound,
 			fmt.Sprintf("file not found. %v", err),
 		)
-	} else if errors.Is(err, errDestinationExists) {
+	} else if errors.Is(err, errDestinationExists) || errors.Is(err, errInvalidMode) {
 		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
 	} else {
 		c.RespondError(
@@ -117,6 +117,10 @@ func (c *FilesystemController) ChmodFiles() {
 
 	for file, item := range request {
 		err := ChmodFile(file, item)
+		if errors.Is(err, errInvalidMode) {
+			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
+			return
+		}
 		if err != nil {
 			c.RespondError(
 				http.StatusInternalServerError,
