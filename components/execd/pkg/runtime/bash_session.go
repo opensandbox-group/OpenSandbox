@@ -24,6 +24,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,6 +56,7 @@ const (
 	envDumpEndMarker   = "__ENV_DUMP_END__"
 	exitMarkerPrefix   = "__EXIT_CODE__:"
 	pwdMarkerPrefix    = "__PWD__:"
+	unsetMarkerPrefix  = "__UNSET__:"
 )
 
 func (c *Controller) createBashSession(req *CreateContextRequest) (string, error) {
@@ -255,6 +257,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	}
 
 	envSnapshot := copyEnvMap(s.env)
+	unset := s.unset
 
 	cwd := s.cwd
 	if request.Cwd != "" {
@@ -282,7 +285,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 
-	script := buildWrappedScript(request.Code, envSnapshot, cwd)
+	script := buildWrappedScript(request.Code, envSnapshot, unset, cwd)
 	scriptFile, err := os.CreateTemp("", "execd_bash_*.sh")
 	if err != nil {
 		return fmt.Errorf("create script file: %w", err)
@@ -393,6 +396,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		if s.started {
 			if len(updatedEnv) > 0 {
 				s.env = updatedEnv
+				s.unset = updateUnsetVars(unset, envLines, updatedEnv)
 			}
 			if pwdLine != "" {
 				s.cwd = pwdLine
@@ -618,8 +622,12 @@ func killProcessGroupOnDone(ctx context.Context, cancel func()) (stop func()) {
 	}
 }
 
-func buildWrappedScript(command string, env map[string]string, cwd string) string {
+func buildWrappedScript(command string, env map[string]string, unset []string, cwd string) string {
 	var b strings.Builder
+
+	for _, k := range unset {
+		b.WriteString("unset " + k + "\n")
+	}
 
 	keys := make([]string, 0, len(env))
 	for k := range env {
@@ -652,6 +660,14 @@ func buildWrappedScript(command string, env map[string]string, cwd string) strin
 
 	b.WriteString("__USER_EXIT_CODE__=$?\n")
 	b.WriteString("printf \"%s\\n\" \"" + envDumpStartMarker + "\"\n")
+	// The next shell inherits execd's environment again, so report which of
+	// those variables are gone. Background output can garble the dump, so a
+	// name that is only missing from export -p does not count as unset.
+	for _, kv := range os.Environ() {
+		if k, _, ok := splitEnvPair(kv); ok {
+			b.WriteString("[ -n \"${" + k + "+x}\" ] || printf \"%s\\n\" \"" + unsetMarkerPrefix + k + "\"\n")
+		}
+	}
 	b.WriteString("export -p\n")
 	b.WriteString("printf \"%s\\n\" \"" + envDumpEndMarker + "\"\n")
 	b.WriteString("printf \"" + pwdMarkerPrefix + "%s\\n\" \"$(pwd)\"\n")
@@ -683,6 +699,25 @@ func parseExportDump(lines []string) map[string]string {
 		env[k] = v
 	}
 	return env
+}
+
+// updateUnsetVars returns the inherited variables to unset in the next run: the
+// ones that this run reported as gone, and the earlier ones that it did not
+// export again.
+func updateUnsetVars(unset, lines []string, env map[string]string) []string {
+	var names []string
+	for _, name := range unset {
+		if _, ok := env[name]; !ok {
+			names = append(names, name)
+		}
+	}
+	for _, line := range lines {
+		name, ok := strings.CutPrefix(line, unsetMarkerPrefix)
+		if ok && isValidEnvKey(name) && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 func parseExportLine(line string) (string, string, bool) {
