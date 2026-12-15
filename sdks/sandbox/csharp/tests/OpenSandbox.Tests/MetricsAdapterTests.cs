@@ -43,6 +43,23 @@ public class MetricsAdapterTests
         Assert.Equal(workloadTime, metrics.WorkloadCpuThrottledUsec);
     }
 
+    [Theory]
+    [InlineData("", null, null, null)]
+    [InlineData(", \"cpu_some_pressure_avg10\":0, \"io_full_pressure_avg10\":7.25", 0.0, null, 7.25)]
+    [InlineData(", \"cpu_some_pressure_avg10\":12.5, \"mem_full_pressure_avg10\":2.25, \"io_full_pressure_avg10\":7.25", 12.5, 2.25, 7.25)]
+    public async Task GetMetricsPreservesOptionalPressure(string fields, double? cpu, double? memory, double? io)
+    {
+        const string required = """{"cpu_count":2,"cpu_used_pct":12.5,"mem_total_mib":1024,"mem_used_mib":300,"timestamp":100""";
+        using var http = new HttpClient(new MetricsHandler(required + fields + "}"));
+        var adapter = new MetricsAdapter(new HttpClientWrapper(http, "http://localhost"));
+
+        var metrics = await adapter.GetMetricsAsync();
+
+        Assert.Equal(cpu, metrics.CpuSomePressureAvg10);
+        Assert.Equal(memory, metrics.MemFullPressureAvg10);
+        Assert.Equal(io, metrics.IoFullPressureAvg10);
+    }
+
     private sealed class MetricsHandler(string json) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)

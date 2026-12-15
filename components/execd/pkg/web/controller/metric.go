@@ -129,5 +129,8 @@ func (c *MetricController) readMetrics() (*model.Metrics, error) {
 		CPUThrottledUsec:         sample.CPUThrottling.CPUThrottledUsec,
 		WorkloadCPUNrThrottled:   sample.CPUThrottling.WorkloadCPUNrThrottled,
 		WorkloadCPUThrottledUsec: sample.CPUThrottling.WorkloadCPUThrottledUsec,
+		CPUSomePressureAvg10:     sample.Pressure.CPUSomeAvg10,
+		MemFullPressureAvg10:     sample.Pressure.MemFullAvg10,
+		IOFullPressureAvg10:      sample.Pressure.IOFullAvg10,
 	}, nil
 }

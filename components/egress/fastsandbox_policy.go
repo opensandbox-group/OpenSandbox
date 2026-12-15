@@ -60,6 +60,15 @@ type policyRelayDocument struct {
 	Policy           json.RawMessage `json:"policy"`
 }
 
+// policyRelayPatchDocument is the PATCH body for single-hop rule merge or
+// target deletion without a prior GET round-trip. Exactly one of Egress or
+// DeleteTargets must be provided.
+type policyRelayPatchDocument struct {
+	ExpectedRevision *int64               `json:"expectedRevision,omitempty"`
+	Egress           *[]policy.EgressRule `json:"egress,omitempty"`
+	DeleteTargets    *[]string            `json:"deleteTargets,omitempty"`
+}
+
 // maxPolicyRelayBodyBytes bounds one relay body: the policy (the platform
 // binding-input cap) plus the document framing.
 const maxPolicyRelayBodyBytes = policy.MaxPolicyBodyBytes + 1<<10
@@ -92,55 +101,66 @@ func (s *fastSandboxPolicyServer) handlePolicyRelay(w http.ResponseWriter, r *ht
 			return
 		}
 		writeJSON(w, http.StatusOK, doc)
-	case http.MethodPut, http.MethodDelete:
+	case http.MethodPut, http.MethodPatch, http.MethodDelete:
 		s.handlePolicyRelayWrite(w, r, subj)
 	default:
-		w.Header().Set("Allow", "GET, PUT, DELETE")
+		w.Header().Set("Allow", "GET, PUT, PATCH, DELETE")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
 }
 
 // selectRelayPolicy serves GET: registration, expectedIncarnation, seal,
-// and the recorded policy. Held across the whole read so the policy body
-// and its revision come from the same commit (the server's GET→merge→PUT
-// PATCH uses the revision as its precondition). Lock order:
-// policyCommitMu spans the transaction; registry reads finish before s.mu.
-// Registry callbacks never acquire s.mu, and no registry call runs under it.
+// and the recorded policy. Held across the whole read under shared commit and
+// server locks so the policy body and its revision come from the same commit
+// without blocking unrelated subjects or concurrent reads. Lock order:
+// policyCommitMu(R) → subjectCommitLocks(R) → registry → s.mu(R).
 func (s *fastSandboxPolicyServer) selectRelayPolicy(r *http.Request, subj subject.Subject) (*policyRelayDocument, int, string) {
 	if s.subjectRebinding(subj) {
 		return nil, http.StatusServiceUnavailable, "subject rebind in progress"
 	}
-	s.policyCommitMu.Lock()
-	defer s.policyCommitMu.Unlock()
+	unlockCommit := s.rlockSubjectCommit(subj)
 	fence, ok := s.reg.Fence(subj)
 	if !ok {
+		unlockCommit()
 		return nil, http.StatusNotFound, "unknown subject"
 	}
 	if inc := strings.TrimSpace(r.Header.Get(constants.EgressVaultIncarnationHeader)); inc != "" && inc != fence.RuntimeInstanceID {
+		unlockCommit()
 		return nil, http.StatusPreconditionFailed, "expectedIncarnation mismatch"
 	}
 	pol := s.reg.UserPolicy(subj)
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
 	if s.subjectRebindingLocked(subj) {
+		s.mu.RUnlock()
+		unlockCommit()
 		return nil, http.StatusServiceUnavailable, "subject rebind in progress"
 	}
 	if !s.fenceMatchesLocked(subj, fence) {
+		s.mu.RUnlock()
+		unlockCommit()
 		return nil, http.StatusNotFound, "unknown subject"
 	}
 	if e := s.policies[subj]; e != nil && e.sealed {
+		s.mu.RUnlock()
+		unlockCommit()
 		return nil, http.StatusConflict, "subject policy is sealed (paused); the bundle copy is already taken"
 	}
 	if pol == nil {
 		pol = s.pendingPolicies[subj]
 	}
 	if pol == nil {
+		s.mu.RUnlock()
+		unlockCommit()
 		return nil, http.StatusNotFound, "subject has no recorded policy"
 	}
 	rev := int64(0)
 	if e := s.policies[subj]; e != nil {
 		rev = e.revision
 	}
+	s.mu.RUnlock()
+	unlockCommit()
+	// Published *policy.NetworkPolicy values are immutable, so JSON encoding
+	// safely runs outside all server and commit locks.
 	raw, err := json.Marshal(pol)
 	if err != nil {
 		return nil, http.StatusInternalServerError, "policy serialization failure"
@@ -148,13 +168,20 @@ func (s *fastSandboxPolicyServer) selectRelayPolicy(r *http.Request, subj subjec
 	return &policyRelayDocument{Revision: rev, Policy: raw}, 0, ""
 }
 
-// handlePolicyRelayWrite serves PUT (full replace, create-when-absent) and
-// DELETE (revert to default-deny). The body is parsed and validated before
-// policyCommitMu is taken (a stalled or invalid client must never hold
-// it); the whole write — guards, decision, commit — serializes on it.
+// handlePolicyRelayWrite serves PUT (full replace, create-when-absent), PATCH
+// (atomic rule merge or target deletion), and DELETE (revert to default-deny).
+// The body is parsed and validated before any commit lock is taken (a stalled
+// or invalid client must never hold it); the whole write — guards, decision,
+// commit — serializes on the subject's commit stripe.
 func (s *fastSandboxPolicyServer) handlePolicyRelayWrite(w http.ResponseWriter, r *http.Request, subj subject.Subject) {
-	var doc policyRelayDocument
-	if r.Method == http.MethodPut {
+	var (
+		doc      policyRelayDocument
+		patchDoc policyRelayPatchDocument
+		pol      *policy.NetworkPolicy
+		expected *int64
+	)
+	switch r.Method {
+	case http.MethodPut:
 		data, err := io.ReadAll(io.LimitReader(r.Body, maxPolicyRelayBodyBytes+1))
 		if err != nil {
 			http.Error(w, "failed to read policy body: "+err.Error(), http.StatusBadRequest)
@@ -170,27 +197,64 @@ func (s *fastSandboxPolicyServer) handlePolicyRelayWrite(w http.ResponseWriter, 
 			http.Error(w, "invalid policy replace request: "+err.Error(), http.StatusBadRequest)
 			return
 		}
+	case http.MethodPatch:
+		data, err := io.ReadAll(io.LimitReader(r.Body, maxPolicyRelayBodyBytes+1))
+		if err != nil {
+			http.Error(w, "failed to read policy patch body: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if len(data) > maxPolicyRelayBodyBytes {
+			http.Error(w, fmt.Sprintf("policy body exceeds %d bytes", maxPolicyRelayBodyBytes), http.StatusBadRequest)
+			return
+		}
+		dec := json.NewDecoder(strings.NewReader(string(data)))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&patchDoc); err != nil {
+			http.Error(w, "invalid policy patch request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
 	}
 	// The body has been consumed; a late response must not try to read it.
 	r.Body.Close()
 
-	if r.Method == http.MethodPut && len(doc.Policy) == 0 {
-		http.Error(w, "policy body required", http.StatusBadRequest)
-		return
-	}
-	pol, err := policy.ParsePolicy(string(doc.Policy))
-	if err != nil {
-		http.Error(w, "invalid policy: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-	if len(doc.Policy) > policy.MaxPolicyBodyBytes {
-		http.Error(w, fmt.Sprintf("policy body exceeds %d bytes", policy.MaxPolicyBodyBytes), http.StatusBadRequest)
-		return
-	}
-	expected, perr := relayPolicyPrecondition(&doc)
-	if perr != nil {
-		http.Error(w, perr.Error(), http.StatusBadRequest)
-		return
+	switch r.Method {
+	case http.MethodPut:
+		if len(doc.Policy) == 0 {
+			http.Error(w, "policy body required", http.StatusBadRequest)
+			return
+		}
+		var err error
+		pol, err = policy.ParsePolicy(string(doc.Policy))
+		if err != nil {
+			http.Error(w, "invalid policy: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if len(doc.Policy) > policy.MaxPolicyBodyBytes {
+			http.Error(w, fmt.Sprintf("policy body exceeds %d bytes", policy.MaxPolicyBodyBytes), http.StatusBadRequest)
+			return
+		}
+		var perr error
+		expected, perr = relayPolicyPrecondition(&doc)
+		if perr != nil {
+			http.Error(w, perr.Error(), http.StatusBadRequest)
+			return
+		}
+	case http.MethodPatch:
+		hasEgress := patchDoc.Egress != nil
+		hasDelete := patchDoc.DeleteTargets != nil
+		if hasEgress == hasDelete {
+			http.Error(w, "policy patch requires exactly one of egress or deleteTargets", http.StatusBadRequest)
+			return
+		}
+		if hasEgress {
+			validated, err := policy.ValidatePatchRules(*patchDoc.Egress)
+			if err != nil {
+				http.Error(w, "invalid policy patch: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			patchDoc.Egress = &validated
+		}
+		expected = patchDoc.ExpectedRevision
 	}
 
 	if s.subjectRebinding(subj) {
@@ -200,8 +264,8 @@ func (s *fastSandboxPolicyServer) handlePolicyRelayWrite(w http.ResponseWriter, 
 	// The decision must be commit-atomic or two racing replaces could land
 	// the same revision. Enforcement in the apply closures never runs
 	// under s.mu (it takes the registry write lock).
-	s.policyCommitMu.Lock()
-	defer s.policyCommitMu.Unlock()
+	unlockCommit := s.lockSubjectCommit(subj)
+	defer unlockCommit()
 
 	// Registry reads before s.mu (lock order: registry → s.mu).
 	fence, ok := s.reg.Fence(subj)
@@ -212,6 +276,10 @@ func (s *fastSandboxPolicyServer) handlePolicyRelayWrite(w http.ResponseWriter, 
 	if inc := strings.TrimSpace(r.Header.Get(constants.EgressVaultIncarnationHeader)); inc != "" && inc != fence.RuntimeInstanceID {
 		http.Error(w, "expectedIncarnation mismatch", http.StatusPreconditionFailed)
 		return
+	}
+	var curPol *policy.NetworkPolicy
+	if r.Method == http.MethodPatch {
+		curPol = s.reg.UserPolicy(subj)
 	}
 	s.mu.Lock()
 	if s.subjectRebindingLocked(subj) {
@@ -235,6 +303,9 @@ func (s *fastSandboxPolicyServer) handlePolicyRelayWrite(w http.ResponseWriter, 
 		http.Error(w, "policy persistence recovery required: "+recovery.reason, http.StatusServiceUnavailable)
 		return
 	}
+	if r.Method == http.MethodPatch && curPol == nil {
+		curPol = s.pendingPolicies[subj]
+	}
 	cur := int64(0)
 	if entry != nil {
 		cur = entry.revision
@@ -248,6 +319,39 @@ func (s *fastSandboxPolicyServer) handlePolicyRelayWrite(w http.ResponseWriter, 
 		}
 		// Deletion is an authoritative tombstone at the successor revision.
 		s.deleteRelayPolicy(w, subj, fence, cur+1)
+		return
+	}
+
+	if r.Method == http.MethodPatch {
+		if curPol == nil {
+			http.Error(w, "subject has no recorded policy", http.StatusNotFound)
+			return
+		}
+		if expected != nil && (entry == nil || *expected != cur) {
+			http.Error(w, "expectedRevision mismatch", http.StatusPreconditionFailed)
+			return
+		}
+		var err error
+		if patchDoc.Egress != nil {
+			pol, err = policy.MergeRules(curPol, *patchDoc.Egress)
+		} else {
+			pol, err = policy.DeleteRuleTargets(curPol, *patchDoc.DeleteTargets)
+		}
+		if err != nil {
+			http.Error(w, "invalid policy patch: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		encoded, err := json.Marshal(pol)
+		if err != nil {
+			log.Errorf("subject %s: policy patch marshal failed: %v", subj, err)
+			http.Error(w, "policy persistence failure", http.StatusInternalServerError)
+			return
+		}
+		if len(encoded) > policy.MaxPolicyBodyBytes {
+			http.Error(w, fmt.Sprintf("policy body exceeds %d bytes", policy.MaxPolicyBodyBytes), http.StatusBadRequest)
+			return
+		}
+		s.putRelayPolicy(w, r, subj, fence, pol, cur+1, false)
 		return
 	}
 

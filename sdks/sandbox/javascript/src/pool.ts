@@ -474,8 +474,8 @@ export class SandboxPool {
             error: cause,
           });
           await this.ensureAcquireStillRunning(generation);
-          await this.ensurePoolNamespaceActive();
-          if (!policyRetries(policy)) break;
+          const namespaceConfirmed = await this.ensurePoolNamespaceActiveForAcquire(policy);
+          if (!namespaceConfirmed || !policyRetries(policy)) break;
           continue;
         }
         try {
@@ -495,6 +495,8 @@ export class SandboxPool {
       }
 
       await this.ensurePoolNamespaceActiveForAcquire(policy);
+      await this.ensureAcquireStillRunning(generation);
+      options.signal?.throwIfAborted();
       const sandbox = await this.createSandbox(PooledSandboxCreateReason.DIRECT_CREATE, options.signal);
       try {
         if (!(options.skipHealthCheck ?? this.options.acquireSkipHealthCheck)) {
@@ -509,6 +511,7 @@ export class SandboxPool {
         await this.renewAcquired(sandbox, options.sandboxTimeoutSeconds);
         await this.ensurePoolNamespaceActiveForAcquire(policy);
         await this.ensureAcquireStillRunning(generation);
+        options.signal?.throwIfAborted();
         return sandbox;
       } catch (cause) {
         await this.killAndClose(sandbox);
@@ -1055,9 +1058,10 @@ export class SandboxPool {
     }
   }
 
-  private async ensurePoolNamespaceActiveForAcquire(policy: AcquirePolicy): Promise<void> {
+  private async ensurePoolNamespaceActiveForAcquire(policy: AcquirePolicy): Promise<boolean> {
     try {
       await this.ensurePoolNamespaceActive();
+      return true;
     } catch (error) {
       if (error instanceof PoolDestroyedException) throw error;
       if (!policyCreates(policy)) throw error;
@@ -1065,6 +1069,7 @@ export class SandboxPool {
         "pool state store unavailable during destroy-state check; falling back to direct create",
         { poolName: this.options.poolName, policy, error },
       );
+      return false;
     }
   }
 

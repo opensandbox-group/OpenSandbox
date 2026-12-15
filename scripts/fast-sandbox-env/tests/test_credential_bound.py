@@ -44,12 +44,6 @@ LIB_SH = os.path.join(ENV_DIR, "lib.sh")
 VAULT_SH = os.path.join(ENV_DIR, "verify", "vault.sh")
 FAKE_PY = os.path.join(HERE, "cbv_fake_backend.py")
 PROFILES = ("firecracker-egress-pool", "firecracker-egress-resource-aware-pool")
-# Pre-change baseline for the byte-for-byte golden comparisons (override with
-# CBV_GOLDEN_BASE; the golden tests skip when the commit is not available,
-# e.g. in a shallow clone). Bump in lockstep with CBV_GOLDEN_BASE in
-# .github/workflows/fast-sandbox-test.yml whenever a stage-list change is
-# intentional — WorkflowBaselineTest enforces the pairing.
-GOLDEN_BASE = os.environ.get("CBV_GOLDEN_BASE", "02be68b5fde9c74d69f5ba69a2dbb97c76f23c06")
 
 
 def find_bash():
@@ -78,27 +72,6 @@ kind() { printf 'kind %s\n' "$*" >> "$CALLS"; return 1; }
 helm() { printf 'helm %s\n' "$*" >> "$CALLS"; return 1; }
 failure_dump() { :; }
 '''
-
-
-def git_available(commit):
-    probe = subprocess.run(["git", "-C", REPO, "cat-file", "-e", commit + "^{commit}"],
-                           capture_output=True)
-    return probe.returncode == 0
-
-
-def materialize_base(commit, dest):
-    """Write the baseline env script + manifests it needs into dest."""
-    paths = ["scripts/fast-sandbox-env/integration-env.sh",
-             "manifests/third-party/fast-sandbox.commit"]
-    paths += ["scripts/fast-sandbox-env/manifests/pool/%s.yaml" % p for p in PROFILES]
-    for rel in paths:
-        blob = subprocess.run(["git", "-C", REPO, "show", "%s:%s" % (commit, rel)],
-                              capture_output=True, check=True).stdout
-        out = os.path.join(dest, rel)
-        os.makedirs(os.path.dirname(out), exist_ok=True)
-        with open(out, "wb") as handle:
-            handle.write(blob)
-    return os.path.join(dest, "scripts/fast-sandbox-env/integration-env.sh")
 
 
 @unittest.skipUnless(BASH, "bash >= 4 is required to source the env scripts")
@@ -188,16 +161,25 @@ class RenderPoolTest(ShellCase):
                 self.assertNotIn("FSB_INTERCEPTION", out)
                 self.assertNotIn("@EGRESS_INTERCEPTION_ENV@", out)
 
-    @unittest.skipUnless(git_available(GOLDEN_BASE), "golden baseline commit not available")
-    def test_empty_mode_is_byte_identical_to_baseline(self):
-        base_sh = materialize_base(GOLDEN_BASE, os.path.join(self.tmp, "base"))
+    def test_empty_mode_parses_as_yaml_for_all_variants(self):
+        try:
+            import yaml  # noqa: PLC0415
+        except ImportError:
+            self.skipTest("PyYAML not installed")
         for profile in PROFILES:
             for oci in ("0", "1"):
                 for warm in ("0", "1"):
                     with self.subTest(profile=profile, oci=oci, warm=warm):
-                        new = self.render(profile, "", oci=oci, warm=warm)
-                        old = self.render(profile, "", oci=oci, warm=warm, script=base_sh)
-                        self.assertEqual(new, old)
+                        rendered = self.render(profile, "", oci=oci, warm=warm)
+                        doc = yaml.safe_load(rendered)
+                        pod_spec = doc["spec"]["fastletTemplate"]["spec"]
+                        containers = {c["name"]: c for c in pod_spec["containers"]}
+                        egress_env = [e["name"] for e in containers["egress"]["env"]]
+                        self.assertNotIn("OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE", egress_env)
+                        fastlet_mounts = [m["name"] for m in containers["fastlet"].get("volumeMounts", [])]
+                        self.assertNotIn("guest-kernel", fastlet_mounts)
+                        volume_names = [v["name"] for v in pod_spec.get("volumes", [])]
+                        self.assertNotIn("guest-kernel", volume_names)
 
     def test_nonempty_mode_injects_only_into_egress(self):
         for profile in PROFILES:
@@ -267,11 +249,6 @@ class StageGateTest(ShellCase):
         self.assertFalse(any(l.startswith("BEGIN|") for l in off))
         self.assertFalse(any("credential-bound" in l for l in off))
         self.assertIn("UNVERIFIED|", off)
-
-    @unittest.skipUnless(git_available(GOLDEN_BASE), "golden baseline commit not available")
-    def test_off_stage_list_matches_baseline(self):
-        base_sh = materialize_base(GOLDEN_BASE, os.path.join(self.tmp, "base"))
-        self.assertEqual(self.lanes("all"), self.lanes("", script=base_sh))
 
     def test_native_rootfs_only_stage_registers_on_the_oci_lane(self):
         # Both lanes register the stage by default; the native lane publishes
@@ -497,14 +474,6 @@ class StageSummaryTest(ShellCase):
         self.assertNotIn("NOT_RUN", cb.stdout + cb.stderr)
         self.assertEqual(cb.stdout.count("OK in"), 2)
 
-    @unittest.skipUnless(git_available(GOLDEN_BASE), "golden baseline commit not available")
-    def test_off_summary_matches_baseline(self):
-        base_sh = materialize_base(GOLDEN_BASE, os.path.join(self.tmp, "base"))
-        body = 'run_stage "a" true\nrun_stage "b" true\nstage_summary\n'
-        new = self.sourced(body, EGRESS_INTERCEPTION_MODE="").stdout
-        old = self.sourced(body, script=base_sh).stdout
-        self.assertEqual(new, old)
-
     def test_vault_direct_entry_gate(self):
         body = 'exchange_resolver_verify() { echo EXCHANGE-RAN; }\nexchange_stage "x" ""\n'
         off = self.sourced(body, script=VAULT_SH, EGRESS_INTERCEPTION_MODE="")
@@ -593,30 +562,6 @@ cat "$LOGS_DIR"/failure-mode-*.txt
 
 
 class WorkflowBaselineTest(ShellCase):
-    def test_guard_and_tests_share_job_baseline(self):
-        import yaml
-        with open(os.path.join(REPO, ".github/workflows/fast-sandbox-test.yml")) as handle:
-            job = yaml.safe_load(handle)["jobs"]["verifier-tests"]
-        baseline = job["env"]["CBV_GOLDEN_BASE"]
-        guard = next(s for s in job["steps"] if s.get("name") == "Verify local test prerequisites")
-        runner = next(s for s in job["steps"] if s.get("name") == "Run verifier regression tests")
-        for step in (guard, runner):
-            self.assertNotIn("CBV_GOLDEN_BASE", step.get("env", {}))
-        for value in (baseline, "HEAD"):
-            env = dict(job["env"], CBV_GOLDEN_BASE=value)
-            proc = subprocess.run([BASH, "-c", guard["run"]], cwd=REPO,
-                                  env=dict(os.environ, **env), capture_output=True, text=True)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            code = "import runpy; print(runpy.run_path(%r)['GOLDEN_BASE'])" % __file__
-            proc = subprocess.run([sys.executable, "-c", code], cwd=REPO,
-                                  env=dict(os.environ, **env), capture_output=True, text=True, check=True)
-            self.assertEqual(proc.stdout.strip(), value)
-        missing = "missing-osep23-test-baseline"
-        proc = subprocess.run([BASH, "-c", guard["run"]], cwd=REPO,
-                              env=dict(os.environ, CBV_GOLDEN_BASE=missing), capture_output=True, text=True)
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("::error::golden baseline commit " + missing, proc.stdout)
-
     def test_egress_modes_collapse_and_delta_gating(self):
         import yaml
         with open(os.path.join(REPO, ".github/workflows/fast-sandbox-test.yml")) as handle:

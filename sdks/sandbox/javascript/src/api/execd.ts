@@ -186,6 +186,8 @@ export interface paths {
          * @description Executes a shell command in an existing bash session and streams the output in real-time via SSE
          *     (Server-Sent Events). The session must have been created by create_session. Supports
          *     optional working directory override and timeout (milliseconds).
+         *     If the session's working directory no longer exists, the run fails without
+         *     running the command; pass `cwd` to continue in another directory.
          *     The run streams a single merged `stdout` event stream (session stderr is merged into it).
          *     Stdout event text preserves the original line endings (`\n`, `\r`, or `\r\n`). Concatenate
          *     text from the stdout events to recover the run's output; blank lines appear as events
@@ -249,6 +251,8 @@ export interface paths {
          * Interrupt command execution
          * @description Interrupts the currently running command execution in the specified context.
          *     This sends a signal to terminate the execution process and releases associated resources.
+         *     For a shell session created with `POST /session`, only the running command is
+         *     stopped; the session stays open. Use `DELETE /session/{sessionId}` to end it.
          */
         delete: operations["interruptCommand"];
         options?: never;
@@ -1576,6 +1580,8 @@ export interface components {
          * @description System resource usage metrics. Optional CPU throttling counters are relative to
          *     the first valid reading for the current sandbox allocation. Unavailable counters
          *     are omitted. Workload counters require a configured and active workload CPU quota.
+         *     Optional pressure values are kernel avg10 percentages from the dedicated sandbox
+         *     base cgroup (Linux cgroup v2 only, before runtime binding).
          */
         Metrics: {
             /**
@@ -1610,6 +1616,21 @@ export interface components {
              * @description Time throttled by the workload CPU quota, in microseconds (cgroup v2 only).
              */
             workload_cpu_throttled_usec?: number;
+            /**
+             * Format: double
+             * @description Sandbox CPU some pressure avg10 percentage.
+             */
+            cpu_some_pressure_avg10?: number;
+            /**
+             * Format: double
+             * @description Sandbox memory full pressure avg10 percentage.
+             */
+            mem_full_pressure_avg10?: number;
+            /**
+             * Format: double
+             * @description Sandbox I/O full pressure avg10 percentage.
+             */
+            io_full_pressure_avg10?: number;
             /**
              * Format: float
              * @description Total memory in MiB
@@ -2131,6 +2152,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
             500: components["responses"]["InternalServerError"];
         };
     };
@@ -3993,6 +4015,7 @@ export interface operations {
                     };
                 };
             };
+            400: components["responses"]["BadRequest"];
             503: components["responses"]["ServiceUnavailable"];
         };
     };
@@ -4022,6 +4045,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
             503: components["responses"]["ServiceUnavailable"];
         };
     };
