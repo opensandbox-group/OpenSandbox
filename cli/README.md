@@ -237,10 +237,11 @@ OCI targets must name a repository without a tag or digest. Use `overlaybd` (the
 
 ### Manage snapshots
 
-Snapshots capture a sandbox's state and can back new sandboxes.
+Snapshots capture a sandbox's state and can back new sandboxes. `--mode` defaults to `full`; `--mode rootfsOnly` keeps only the writable filesystem (fast-sandbox only), so restoring it cold-boots and re-runs the entrypoint.
 
 ```bash
 osb snapshot create <sandbox-id> --name golden -o json
+osb snapshot create <sandbox-id> --mode rootfsOnly -o json
 osb snapshot get <snapshot-id> -o json
 osb snapshot list --sandbox-id <sandbox-id> -o json
 osb snapshot delete <snapshot-id> -o json

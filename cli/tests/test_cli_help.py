@@ -73,6 +73,12 @@ class TestTemplateAndSnapshotHelp:
         assert "oci://registry/repository" in result.output
         assert "no tag or digest" in " ".join(result.output.split())
 
+    def test_snapshot_create_help_lists_mode_option(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["snapshot", "create", "--help"])
+        assert result.exit_code == 0
+        assert "--mode" in result.output
+        assert "rootfsOnly" in result.output
+
     @pytest.mark.parametrize("group", ["template", "snapshot"])
     def test_group_help_lists_subcommands(self, runner: CliRunner, group: str) -> None:
         result = runner.invoke(cli, [group, "--help"])

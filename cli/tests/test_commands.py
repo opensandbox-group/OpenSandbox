@@ -963,11 +963,12 @@ class TestTemplateCommands:
         assert "s3://bucket/publish/manifest.json" in result.output
 
 
-def _make_snapshot_info(state: str = "Succeeded") -> SnapshotInfo:
+def _make_snapshot_info(state: str = "Succeeded", mode: str = "full") -> SnapshotInfo:
     return SnapshotInfo(
         id="snap-1",
         sandbox_id="sb-123",
         name="golden",
+        mode=mode,
         status=SnapshotStatus(state=state),
         created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
     )
@@ -985,9 +986,36 @@ class TestSnapshotCommands:
         )
 
         assert result.exit_code == 0
-        mock_mgr.create_snapshot.assert_called_once_with("sb-123", name="golden")
+        mock_mgr.create_snapshot.assert_called_once_with("sb-123", name="golden", mode=None)
         data = json.loads(result.output)
         assert data["id"] == "snap-1"
+        assert data["mode"] == "full"
+
+    @pytest.mark.parametrize("mode", ["full", "rootfsOnly"])
+    def test_create_passes_mode(self, runner: CliRunner, mode: str) -> None:
+        mock_mgr = MagicMock()
+        mock_mgr.create_snapshot.return_value = _make_snapshot_info(mode=mode)
+
+        result = _invoke(
+            runner,
+            ["snapshot", "create", "sb-123", "--mode", mode, "-o", "json"],
+            manager=mock_mgr,
+        )
+
+        assert result.exit_code == 0, result.output
+        mock_mgr.create_snapshot.assert_called_once_with("sb-123", name=None, mode=mode)
+        assert json.loads(result.output)["mode"] == mode
+
+    def test_create_rejects_unknown_mode(self, runner: CliRunner) -> None:
+        mock_mgr = MagicMock()
+
+        result = _invoke(
+            runner, ["snapshot", "create", "sb-123", "--mode", "memory"], manager=mock_mgr
+        )
+
+        assert result.exit_code != 0
+        assert "--mode" in result.output
+        mock_mgr.create_snapshot.assert_not_called()
 
     def test_get_list_delete_use_manager(self, runner: CliRunner) -> None:
         mock_mgr = MagicMock()

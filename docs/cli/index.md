@@ -114,6 +114,7 @@ osb template delete <template-id> -o json
 
 # Create and manage snapshots
 osb snapshot create <sandbox-id> --name golden -o json
+osb snapshot create <sandbox-id> --mode rootfsOnly -o json
 osb snapshot get <snapshot-id> -o json
 osb snapshot list --sandbox-id <sandbox-id> -o json
 osb snapshot delete <snapshot-id> -o json
