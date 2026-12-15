@@ -8,7 +8,8 @@
       "postcss": "8.5.23",
       "esbuild": "0.25.2",
       "vite": "6.4.5",
-      "katex": "^0.18.2"
+      "katex": "^0.18.2",
+      "dompurify": "^3.5.1"
     }
   },
   "scripts": {

@@ -47,7 +47,6 @@ const (
 	EnvCredentialResolverTimeout        = "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT"         // seconds, 1..120
 	EnvCredentialResolverMaxConcurrency = "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY" // 1..1024
 	EnvCredentialResolverSigningKeyDir  = "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR"
-	EnvCredentialResolverSigningKid     = "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID"
 	CredentialResolverSigningKeyFile    = "signing.key"
 	CredentialResolverSigningKidFile    = "kid"
 )
@@ -55,8 +54,7 @@ const (
 // Fast Sandbox profile: the egress control plane serves N sandboxes
 // sharing one host/network domain; sidecar remains the default profile.
 const (
-	EnvEgressProfile                                 = "OPENSANDBOX_EGRESS_PROFILE"
-	EnvFSBCredentialResolverMaxConcurrencyPerSandbox = "OPENSANDBOX_EGRESS_FSB_CREDENTIAL_RESOLVER_MAX_CONCURRENCY_PER_SANDBOX"
+	EnvEgressProfile = "OPENSANDBOX_EGRESS_PROFILE"
 )
 
 const (

@@ -46,6 +46,7 @@ from kubernetes.client import V1ObjectMeta, V1OwnerReference, V1Secret
 from opensandbox_server.services.constants import (
     EGRESS_SIGNING_KEY_FILE,
     EGRESS_SIGNING_KEY_MOUNT_PATH,
+    EGRESS_SIGNING_KID_FILE,
     EGRESS_SIGNING_SECRET_PREFIX,
 )
 
@@ -241,6 +242,7 @@ def build_egress_signing_secret(
     *,
     sandbox_id: str,
     private_pem: str,
+    kid: str,
     owner_uid: str,
     owner_api_version: str,
     owner_kind: str,
@@ -248,11 +250,14 @@ def build_egress_signing_secret(
     incarnation: Optional[str] = None,
     secret_name: Optional[str] = None,
 ) -> V1Secret:
-    """Build an owned per-incarnation K8s Secret carrying only signing.key."""
+    """Build an owned per-incarnation K8s Secret carrying signing.key and kid."""
+    if not is_valid_kid(kid):
+        raise ValueError(f"Invalid caller-auth kid: {kid!r}")
     resolved_name = secret_name or build_egress_signing_secret_name(
         sandbox_id, incarnation=incarnation
     )
     key_b64 = base64.b64encode(private_pem.encode("ascii")).decode("ascii")
+    kid_b64 = base64.b64encode(kid.encode("ascii")).decode("ascii")
     return V1Secret(
         api_version="v1",
         kind="Secret",
@@ -269,21 +274,27 @@ def build_egress_signing_secret(
             ],
         ),
         type="Opaque",
-        data={EGRESS_SIGNING_KEY_FILE: key_b64},
+        data={
+            EGRESS_SIGNING_KEY_FILE: key_b64,
+            EGRESS_SIGNING_KID_FILE: kid_b64,
+        },
     )
 
 
 def build_docker_signing_key_archive(
     private_pem: str,
     *,
+    kid: str,
     mount_path: str = EGRESS_SIGNING_KEY_MOUNT_PATH,
 ) -> bytes:
-    """Build an in-memory tar archive delivering a 0400 signing.key via Docker put_archive.
+    """Build an in-memory tar archive delivering 0400 signing.key and kid via Docker put_archive.
 
     Injecting directly into the egress sidecar rootfs before container start
     avoids host ``/tmp`` files, works across containerized/remote/Windows
     daemons, and guarantees automatic cleanup when the sidecar container is removed.
     """
+    if not is_valid_kid(kid):
+        raise ValueError(f"Invalid caller-auth kid: {kid!r}")
     parts = [p for p in mount_path.strip("/").split("/") if p]
     if not parts:
         raise ValueError(f"Invalid egress signing mount path: {mount_path!r}")
@@ -301,13 +312,17 @@ def build_docker_signing_key_archive(
             dir_info.mtime = now
             tar.addfile(dir_info)
 
-        key_bytes = private_pem.encode("ascii")
-        file_info = tarfile.TarInfo(name=f"{'/'.join(parts)}/{EGRESS_SIGNING_KEY_FILE}")
-        file_info.type = tarfile.REGTYPE
-        file_info.size = len(key_bytes)
-        file_info.mode = 0o400
-        file_info.uid = 0
-        file_info.gid = 0
-        file_info.mtime = now
-        tar.addfile(file_info, io.BytesIO(key_bytes))
+        base_dir = "/".join(parts)
+        for filename, payload in (
+            (EGRESS_SIGNING_KEY_FILE, private_pem.encode("ascii")),
+            (EGRESS_SIGNING_KID_FILE, kid.encode("ascii")),
+        ):
+            file_info = tarfile.TarInfo(name=f"{base_dir}/{filename}")
+            file_info.type = tarfile.REGTYPE
+            file_info.size = len(payload)
+            file_info.mode = 0o400
+            file_info.uid = 0
+            file_info.gid = 0
+            file_info.mtime = now
+            tar.addfile(file_info, io.BytesIO(payload))
     return stream.getvalue()

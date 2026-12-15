@@ -37,6 +37,7 @@ type Snapshot struct {
 	MemoryErr     error
 	Timestamp     time.Time
 	CPUThrottling CPUThrottling
+	Pressure      Pressure
 
 	// Binding and Revision identify the active binding used to return the sample.
 	Binding  *binding.RuntimeBinding
@@ -60,19 +61,29 @@ var defaultSampler sampler
 func StartSampler(ctx context.Context) <-chan struct{} {
 	source := newBackend()
 	return defaultSampler.start(ctx, func(ctx context.Context, window time.Duration) (Snapshot, cpuThrottlingReadings) {
-		cpuPercent, throttling, cpuErr := source.sampleCPU(ctx, window)
-		if ctx.Err() != nil {
-			return Snapshot{}, cpuThrottlingReadings{}
-		}
-		memory, memoryErr := source.memoryStats()
-		return Snapshot{
-			CPUCount:   source.cpuCount(),
-			CPUPercent: cpuPercent,
-			CPUErr:     cpuErr,
-			Memory:     memory,
-			MemoryErr:  memoryErr,
-		}, throttling
+		return sampleBackend(ctx, window, source)
 	}, sampleInterval)
+}
+
+func sampleBackend(ctx context.Context, window time.Duration, source backend) (Snapshot, cpuThrottlingReadings) {
+	cpuPercent, throttling, cpuErr := source.sampleCPU(ctx, window)
+	if ctx.Err() != nil {
+		return Snapshot{}, cpuThrottlingReadings{}
+	}
+	memory, memoryErr := source.memoryStats()
+	var pressure Pressure
+	// Kernel averages persist across runtime bindings, including rollbacks.
+	if binding.CurrentSnapshot() == nil && ctx.Err() == nil {
+		pressure = source.pressure()
+	}
+	return Snapshot{
+		CPUCount:   source.cpuCount(),
+		CPUPercent: cpuPercent,
+		CPUErr:     cpuErr,
+		Memory:     memory,
+		MemoryErr:  memoryErr,
+		Pressure:   pressure,
+	}, throttling
 }
 
 // Latest returns the most recent completed snapshot for the current binding.

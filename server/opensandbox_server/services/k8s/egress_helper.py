@@ -33,6 +33,7 @@ from opensandbox_server.services.constants import (
     EGRESS_SIGNING_KEY_FILE,
     EGRESS_SIGNING_KEY_MOUNT_PATH,
     EGRESS_SIGNING_KEY_VOLUME_NAME,
+    EGRESS_SIGNING_KID_FILE,
     EGRESS_UPSTREAM_EXTRA_CA_PATH,
     EGRESS_UPSTREAM_EXTRA_CA_SECRET_KEY,
     EGRESS_UPSTREAM_EXTRA_CA_VOLUME_NAME,
@@ -41,7 +42,6 @@ from opensandbox_server.services.constants import (
     OPENSANDBOX_EGRESS_DNS_UPSTREAM,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
     OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR,
-    OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID,
     OPENSANDBOX_EGRESS_SANDBOX_ID,
     OPENSANDBOX_EGRESS_SANDBOX_NAMESPACE,
     OPENSANDBOX_EGRESS_TENANT_NAME,
@@ -350,7 +350,11 @@ def apply_egress_to_spec(
                         {
                             "key": EGRESS_SIGNING_KEY_FILE,
                             "path": EGRESS_SIGNING_KEY_FILE,
-                        }
+                        },
+                        {
+                            "key": EGRESS_SIGNING_KID_FILE,
+                            "path": EGRESS_SIGNING_KID_FILE,
+                        },
                     ],
                 },
             }
@@ -359,12 +363,6 @@ def apply_egress_to_spec(
             {
                 "name": OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR,
                 "value": EGRESS_SIGNING_KEY_MOUNT_PATH,
-            }
-        )
-        env.append(
-            {
-                "name": OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID,
-                "value": signing_kid,
             }
         )
     upstream_proxy = egress_settings.upstream_proxy
@@ -494,10 +492,13 @@ def workload_has_egress_signing(workload: Dict[str, Any], template_key: str) -> 
         return True
     template = (workload.get("spec") or {}).get(template_key) or {}
     pod_spec = template.get("spec") or {}
+    for vol in pod_spec.get("volumes") or []:
+        if isinstance(vol, dict) and vol.get("name") == EGRESS_SIGNING_KEY_VOLUME_NAME:
+            return True
     for container in pod_spec.get("containers") or []:
         if container.get("name") == "egress":
             for entry in container.get("env") or []:
-                if entry.get("name") == OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID:
+                if entry.get("name") == OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR:
                     return True
     return False
 
@@ -522,35 +523,20 @@ def build_egress_signing_rotation_patch(
     workload: Dict[str, Any],
     template_key: str,
     *,
-    new_kid: str,
     new_jwk_json: str,
     new_secret_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build a resourceVersion-guarded merge patch rotating kid, JWK, and Secret reference."""
+    """Build a resourceVersion-guarded merge patch rotating JWK and Secret reference."""
     from copy import deepcopy
 
     template = deepcopy((workload.get("spec") or {}).get(template_key) or {})
     pod_spec = template.get("spec") or {}
-    containers = pod_spec.get("containers") or []
-    for container in containers:
-        if container.get("name") != "egress":
-            continue
-        env_list = list(container.get("env") or [])
-        replaced = False
-        for entry in env_list:
-            if entry.get("name") == OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID:
-                entry["value"] = new_kid
-                replaced = True
-                break
-        if not replaced:
-            env_list.append(
-                {"name": OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID, "value": new_kid}
-            )
-        container["env"] = env_list
-        break
-
-    template_spec_patch: Dict[str, Any] = {"containers": containers}
+    template_patch: Dict[str, Any] = {}
     if new_secret_name:
+        signing_items = [
+            {"key": EGRESS_SIGNING_KEY_FILE, "path": EGRESS_SIGNING_KEY_FILE},
+            {"key": EGRESS_SIGNING_KID_FILE, "path": EGRESS_SIGNING_KID_FILE},
+        ]
         volumes = list(pod_spec.get("volumes") or [])
         replaced_vol = False
         for vol in volumes:
@@ -558,10 +544,7 @@ def build_egress_signing_rotation_patch(
                 secret_src = dict(vol.get("secret") or {})
                 secret_src["secretName"] = new_secret_name
                 secret_src.setdefault("defaultMode", 0o400)
-                secret_src.setdefault(
-                    "items",
-                    [{"key": EGRESS_SIGNING_KEY_FILE, "path": EGRESS_SIGNING_KEY_FILE}],
-                )
+                secret_src["items"] = signing_items
                 vol["secret"] = secret_src
                 replaced_vol = True
                 break
@@ -572,13 +555,18 @@ def build_egress_signing_rotation_patch(
                     "secret": {
                         "secretName": new_secret_name,
                         "defaultMode": 0o400,
-                        "items": [
-                            {"key": EGRESS_SIGNING_KEY_FILE, "path": EGRESS_SIGNING_KEY_FILE}
-                        ],
+                        "items": signing_items,
                     },
                 }
             )
-        template_spec_patch["volumes"] = volumes
+        template_patch["spec"] = {"volumes": volumes}
+
+    if isinstance(template.get("metadata"), dict) and "annotations" in template["metadata"]:
+        template_patch["metadata"] = {
+            "annotations": {
+                "opensandbox.io/egress-signing-jwk": new_jwk_json,
+            }
+        }
 
     metadata_patch: Dict[str, Any] = {
         "annotations": {
@@ -589,20 +577,9 @@ def build_egress_signing_rotation_patch(
     if isinstance(resource_version, str) and resource_version:
         metadata_patch["resourceVersion"] = resource_version
 
-    patch: Dict[str, Any] = {
-        "metadata": metadata_patch,
-        "spec": {
-            template_key: {
-                "spec": template_spec_patch,
-            }
-        },
-    }
-    if isinstance(template.get("metadata"), dict) and "annotations" in template["metadata"]:
-        patch["spec"][template_key]["metadata"] = {
-            "annotations": {
-                "opensandbox.io/egress-signing-jwk": new_jwk_json,
-            }
-        }
+    patch: Dict[str, Any] = {"metadata": metadata_patch}
+    if template_patch:
+        patch["spec"] = {template_key: template_patch}
     return patch
 
 

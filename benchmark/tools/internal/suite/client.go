@@ -146,6 +146,65 @@ func (f StepTelemetrySamplerFunc) Snapshot(ctx context.Context) (*StepTelemetryS
 	return f(ctx)
 }
 
+// FastletPodRef identifies one running Fastlet Pod hosting an egress sidecar.
+type FastletPodRef struct {
+	Namespace string `json:"namespace"`
+	PodName   string `json:"pod_name"`
+	NodeName  string `json:"node_name"`
+	PodIP     string `json:"pod_ip,omitempty"`
+}
+
+// EgressContainerTelemetry mirrors cgroup/proc/nft counters sampled inside a Fastlet Pod container.
+type EgressContainerTelemetry struct {
+	Timestamp       time.Time `json:"timestamp"`
+	CPUUsageUsec    int64     `json:"cpu_usage_usec"`
+	CPUUserUsec     int64     `json:"cpu_user_usec,omitempty"`
+	CPUSystemUsec   int64     `json:"cpu_system_usec,omitempty"`
+	NrPeriods       int64     `json:"nr_periods,omitempty"`
+	NrThrottled     int64     `json:"nr_throttled,omitempty"`
+	ThrottledUsec   int64     `json:"throttled_usec,omitempty"`
+	CgroupMemMiB    float64   `json:"cgroup_mem_mib,omitempty"`
+	PrimaryRSSMiB   float64   `json:"primary_rss_mib,omitempty"`
+	PrimaryOpenFDs  int64     `json:"primary_open_fds,omitempty"`
+	PrimaryThreads  int64     `json:"primary_threads,omitempty"`
+	MitmRSSMiB      float64   `json:"mitm_rss_mib,omitempty"`
+	MitmOpenFDs     int64     `json:"mitm_open_fds,omitempty"`
+	MitmThreads     int64     `json:"mitm_threads,omitempty"`
+	MitmPIDCount    int       `json:"mitm_pid_count,omitempty"`
+	Goroutines      float64   `json:"goroutines,omitempty"`
+	PromCPUSeconds  float64   `json:"prom_cpu_seconds,omitempty"`
+	NftFastLines    int64     `json:"nft_fast_sandbox_lines,omitempty"`
+	NftMitmLines    int64     `json:"nft_mitm_lines,omitempty"`
+	NftGatewayLines int64     `json:"nft_gateway_dns_lines,omitempty"`
+}
+
+// EgressPodTelemetrySnapshot holds a synchronized egress + fastlet snapshot from one Fastlet Pod.
+type EgressPodTelemetrySnapshot struct {
+	Timestamp time.Time                `json:"timestamp"`
+	Namespace string                   `json:"namespace"`
+	PodName   string                   `json:"pod_name"`
+	NodeName  string                   `json:"node_name,omitempty"`
+	Egress    EgressContainerTelemetry `json:"egress"`
+	Fastlet   EgressContainerTelemetry `json:"fastlet"`
+	Warnings  []string                 `json:"warnings,omitempty"`
+}
+
+// EgressDenyFirstTiming records one parsed OnRegistered enforcement timing entry from egress logs.
+type EgressDenyFirstTiming struct {
+	SubjectUID    string  `json:"subject_uid"`
+	TotalMs       float64 `json:"total_ms"`
+	DenyFirstMs   float64 `json:"deny_first_ms"`
+	DNSRedirectMs float64 `json:"dns_redirect_ms"`
+	MitmMs        float64 `json:"mitm_ms"`
+}
+
+// EgressScaleTelemetry provides white-box single-fastlet egress/fastlet telemetry and log inspection.
+type EgressScaleTelemetry interface {
+	ListFastletPods(ctx context.Context) ([]FastletPodRef, error)
+	SnapshotPod(ctx context.Context, namespace, podName string) (*EgressPodTelemetrySnapshot, error)
+	ReadDenyFirstLogs(ctx context.Context, namespace, podName string, since time.Time) ([]EgressDenyFirstTiming, error)
+}
+
 // BenchHooks carries optional cluster-level hooks injected by the worker/integrator.
 // All fields are optional; suites degrade gracefully or report when a hook is absent.
 type BenchHooks struct {
@@ -157,6 +216,7 @@ type BenchHooks struct {
 	MetricsSnapshotter     MetricsSnapshotter
 	SoakLoadSampler        SoakLoadSampler
 	StepTelemetrySampler   StepTelemetrySampler
+	EgressScaleTelemetry   EgressScaleTelemetry
 	ActiveSandboxReporter  func(count int)
 	SoakNodeMemoryMiB      int
 	SoakNodeMemorySource   string
@@ -164,6 +224,7 @@ type BenchHooks struct {
 	WakeResumeCounter      func(ctx context.Context) (int64, error)
 	WaitForPoolReplenished func(ctx context.Context) error
 	TemplateID             string
+	EgressEchoHost         string
 }
 
 type benchHooksContextKey struct{}
@@ -222,6 +283,9 @@ func resolveHooks(ctx context.Context, cfg suiteConfig) BenchHooks {
 	if cfg.hooks.StepTelemetrySampler != nil {
 		merged.StepTelemetrySampler = cfg.hooks.StepTelemetrySampler
 	}
+	if cfg.hooks.EgressScaleTelemetry != nil {
+		merged.EgressScaleTelemetry = cfg.hooks.EgressScaleTelemetry
+	}
 	if cfg.hooks.ActiveSandboxReporter != nil {
 		merged.ActiveSandboxReporter = cfg.hooks.ActiveSandboxReporter
 	}
@@ -239,6 +303,9 @@ func resolveHooks(ctx context.Context, cfg suiteConfig) BenchHooks {
 	}
 	if cfg.hooks.TemplateID != "" {
 		merged.TemplateID = cfg.hooks.TemplateID
+	}
+	if cfg.hooks.EgressEchoHost != "" {
+		merged.EgressEchoHost = cfg.hooks.EgressEchoHost
 	}
 	return merged
 }

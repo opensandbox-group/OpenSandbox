@@ -19,19 +19,50 @@ package nftnetlink
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
 )
 
+// netlinkConnPool caches healthy NETLINK_NETFILTER sockets to avoid per-commit
+// socket creation/teardown overhead on high-rate policy update bursts.
+var netlinkConnPool = make(chan *netlink.Conn, 4)
+
+func acquireNetlinkConn() (*netlink.Conn, error) {
+	select {
+	case conn := <-netlinkConnPool:
+		return conn, nil
+	default:
+	}
+	conn, err := netlink.Dial(unix.NETLINK_NETFILTER, nil)
+	if err != nil {
+		return nil, fmt.Errorf("nft netlink dial: %w", err)
+	}
+	return conn, nil
+}
+
+func releaseNetlinkConn(conn *netlink.Conn, healthy bool) {
+	if !healthy || conn.SetDeadline(time.Time{}) != nil {
+		_ = conn.Close()
+		return
+	}
+	select {
+	case netlinkConnPool <- conn:
+	default:
+		_ = conn.Close()
+	}
+}
+
 func execBatch(ctx context.Context, inner []netlink.Message, tables []string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	conn, err := netlink.Dial(unix.NETLINK_NETFILTER, nil)
+	conn, err := acquireNetlinkConn()
 	if err != nil {
-		return fmt.Errorf("nft netlink dial: %w", err)
+		return err
 	}
-	defer func() { _ = conn.Close() }()
-	return executeBatchOnConn(ctx, conn, inner, tables)
+	err = executeBatchOnConn(ctx, conn, inner, tables)
+	releaseNetlinkConn(conn, err == nil && ctx.Err() == nil)
+	return err
 }

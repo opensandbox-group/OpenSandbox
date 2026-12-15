@@ -27,6 +27,7 @@ from opensandbox_server.extensions.keys import (
     ISOLATION_UPPER_MOUNT_PATH,
 )
 from opensandbox_server.services.constants import (
+    SANDBOX_ID_LABEL,
     SANDBOX_MANAGED_VOLUMES_LABEL,
     SANDBOX_PLATFORM_OS_LABEL,
     SandboxErrorCodes,
@@ -127,15 +128,14 @@ class DockerVolumesMixin:
         )
 
     def _validate_volumes(
-        self, request
+        self, request, sandbox_id: str
     ) -> tuple[dict[str, dict], list[str]]:
         """
         Validate volume backends for Docker runtime. Request definitions must
         already have passed ``_validate_volume_definitions``.
 
-        Returns the PVC claimName → ``docker volume inspect`` cache (reused by
-        ``_build_volume_binds`` to avoid a second API call) and the names of
-        Docker named volumes auto-created during validation.
+        Returns Docker volume details by claimName for ``_build_volume_binds``
+        and the names of volumes this sandbox should clean up.
         """
         if not request.volumes:
             return {}, []
@@ -148,7 +148,7 @@ class DockerVolumesMixin:
                 if volume.host is not None:
                     self._validate_host_volume(volume, allowed_prefixes)
                 elif volume.pvc is not None:
-                    vol_info, was_created = self._validate_pvc_volume(volume)
+                    vol_info, was_created = self._validate_pvc_volume(volume, sandbox_id)
                     pvc_inspect_cache[volume.pvc.claim_name] = vol_info
                     if was_created and volume.pvc.delete_on_sandbox_termination:
                         auto_created_volumes.append(volume.pvc.claim_name)
@@ -158,7 +158,7 @@ class DockerVolumesMixin:
             # If any subsequent volume validation fails, remove volumes we
             # already auto-created so they don't leak — delete_sandbox will
             # never run for a sandbox that was never provisioned.
-            self._cleanup_managed_volumes("<pre-sandbox>", auto_created_volumes)
+            self._cleanup_managed_volumes(sandbox_id, auto_created_volumes)
             raise
 
         return pvc_inspect_cache, auto_created_volumes
@@ -219,7 +219,7 @@ class DockerVolumesMixin:
                 },
             )
 
-    def _validate_pvc_volume(self, volume) -> tuple[dict, bool]:
+    def _validate_pvc_volume(self, volume, sandbox_id: str) -> tuple[dict, bool]:
         """
         Docker-specific validation for the PVC (named volume) backend.
 
@@ -233,8 +233,8 @@ class DockerVolumesMixin:
         safety but *not* for existence, because the Mountpoint directory is
         typically owned by root and may not be stat-able by the server process.
 
-        Returns the ``docker volume inspect`` result dict and whether the
-        volume was auto-created by this call.  Raises ``HTTPException`` when
+        Returns the Docker volume details and whether the volume was
+        auto-created by this call.  Raises ``HTTPException`` when
         the named volume does not exist, inspection fails, or subPath
         constraints are violated.
         """
@@ -245,13 +245,18 @@ class DockerVolumesMixin:
         except DockerNotFound:
             if volume.pvc.create_if_not_exists:
                 try:
-                    self.docker_client.api.create_volume(
+                    vol_info = self.docker_client.api.create_volume(
                         name=volume_name,
-                        labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server"},
+                        labels={
+                            SANDBOX_MANAGED_VOLUMES_LABEL: "server",
+                            SANDBOX_ID_LABEL: sandbox_id,
+                        },
                     )
-                    logger.info(f"Auto-created Docker named volume '{volume_name}'")
-                    vol_info = self.docker_client.api.inspect_volume(volume_name)
-                    auto_created = True
+                    # Docker returns the existing volume if another request created it first.
+                    vol_labels = vol_info.get("Labels") or {}
+                    auto_created = vol_labels.get(SANDBOX_ID_LABEL) == sandbox_id
+                    if auto_created:
+                        logger.info(f"Auto-created Docker named volume '{volume_name}'")
                 except DockerException as create_exc:
                     raise HTTPException(
                         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -471,10 +476,14 @@ class DockerVolumesMixin:
             try:
                 vol_info = self.docker_client.api.inspect_volume(name)
                 vol_labels = vol_info.get("Labels") or {}
-                if vol_labels.get(SANDBOX_MANAGED_VOLUMES_LABEL) != "server":
+                # Legacy and runtime volumes have no sandbox ID label.
+                if (
+                    vol_labels.get(SANDBOX_MANAGED_VOLUMES_LABEL) != "server"
+                    or vol_labels.get(SANDBOX_ID_LABEL, sandbox_id) != sandbox_id
+                ):
                     logger.debug(
                         f"sandbox={sandbox_id} | volume '{name}' not managed "
-                        "by server, skipping removal"
+                        "by this sandbox, skipping removal"
                     )
                     continue
                 self.docker_client.api.remove_volume(name)
