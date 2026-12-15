@@ -287,6 +287,19 @@ class CommandsAdapterTest {
     }
 
     @Test
+    fun `run recovers from malformed data lines in separator-free streams`() {
+        val malformed = "data: {not json"
+        val stdout = """data: {"type":"stdout","text":"hi","timestamp":2}"""
+        val complete = """data: {"type":"execution_complete","execution_time":3,"timestamp":3}"""
+        mockWebServer.enqueue(MockResponse().setBody(listOf(malformed, stdout, complete).joinToString("\n")))
+
+        val execution = commandsAdapter.run(RunCommandRequest.builder().command("echo hi").build())
+
+        assertEquals("hi", execution.logs.stdout.single().text)
+        assertEquals(0, execution.exitCode)
+    }
+
+    @Test
     fun `run should keep the first event after a leading UTF-8 BOM`() {
         val init = """data: {"type":"init","text":"cmd-1","timestamp":1}"""
         val stdout = """data: {"type":"stdout","text":"hi","timestamp":2}"""

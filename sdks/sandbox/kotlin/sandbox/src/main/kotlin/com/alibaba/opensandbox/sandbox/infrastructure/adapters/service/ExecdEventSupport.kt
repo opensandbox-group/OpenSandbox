@@ -23,6 +23,8 @@ import java.io.BufferedReader
  * execd streaming consumer. Not part of the stable public API.
  */
 public object ExecdEventSupport {
+    private val jsonErrorOffset = Regex("at offset (\\d+)")
+
     /**
      * Joins SSE data fields in a frame while streaming standalone execd JSON objects immediately.
      * SSE allows one UTF-8 BOM at
@@ -59,12 +61,14 @@ public object ExecdEventSupport {
     private fun startsMultilineObject(payload: String): Boolean {
         val trimmed = payload.trim()
         if (!trimmed.startsWith('{')) return false
-        if (!trimmed.endsWith('}')) return true
         return try {
             jsonParser.parseToJsonElement(trimmed)
             false
-        } catch (_: kotlinx.serialization.SerializationException) {
-            true
+        } catch (error: kotlinx.serialization.SerializationException) {
+            val message = error.message.orEmpty()
+            message.contains("Unexpected end of input") ||
+                jsonErrorOffset.find(message)?.groupValues?.get(1)?.toIntOrNull() == trimmed.length ||
+                (trimmed.endsWith(',') && message.contains("Trailing comma before the end of JSON object"))
         }
     }
 
