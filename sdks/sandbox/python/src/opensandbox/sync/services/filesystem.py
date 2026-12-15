@@ -29,6 +29,7 @@ from opensandbox.models.filesystem import (
     ContentReplaceResult,
     DirectoryListEntry,
     EntryInfo,
+    FilesystemWatch,
     MoveEntry,
     ReadBytesResponse,
     ReadBytesStream,
@@ -328,3 +329,37 @@ class DownloadFilesystemSync(FilesystemSync, Protocol):
         offset: int | None = None,
         limit: int | None = None,
     ) -> ReadBytesResponse[ReadBytesStream]: ...
+
+
+@runtime_checkable
+class WatchFilesystemSync(FilesystemSync, Protocol):
+    """Optional filesystem capability for watching a directory."""
+
+    def watch(
+        self,
+        path: str,
+        *,
+        recursive: bool = False,
+        events: list[str] | None = None,
+    ) -> FilesystemWatch:
+        """
+        Watch a directory for changes.
+
+        The request starts when the first event is read; the first event is
+        ``init``, once the watch is live. Close the watch (or leave its
+        context) to stop it. An ``error`` event is delivered, and reading on
+        raises SandboxException with code FILESYSTEM_WATCH_FAILED. After the
+        watched directory is removed or moved, iteration ends. A stream that
+        stops in any other way raises SandboxException with code
+        FILESYSTEM_WATCH_INTERRUPTED. The watch is never resumed: events in a
+        gap would be lost unseen, so rescan and watch again.
+
+        Args:
+            path: Directory to watch
+            recursive: Also watch subdirectories, including ones created later
+            events: Deliver only these change types (``create``, ``write``,
+                ``remove``, ``rename``, ``chmod``); None for all. ``init``,
+                ``overflow``, ``error`` and the event that ends the stream are
+                always delivered.
+        """
+        ...
