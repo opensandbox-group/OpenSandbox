@@ -17,11 +17,17 @@ package opensandbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
 )
+
+// ErrWatchInterrupted is returned by WatchFiles when the stream stopped
+// without execd ending it, for example because the connection was closed or
+// the sandbox paused. The directory may still exist and be changing.
+var ErrWatchInterrupted = errors.New("opensandbox: filesystem watch interrupted")
 
 // FilesystemEventType is the type of a filesystem watch event.
 type FilesystemEventType string
@@ -63,8 +69,10 @@ type FilesystemEvent struct {
 type WatchOptions struct {
 	// Recursive also watches subdirectories, including ones created later.
 	Recursive bool
-	// Events limits delivery to these change types; empty means all.
-	// init, overflow and error are always delivered.
+	// Events limits delivery to these change types: create, write, remove,
+	// rename and chmod; empty means all. Other types are refused by execd.
+	// init, overflow, error and the event that ends the stream are always
+	// delivered.
 	Events []FilesystemEventType
 }
 
@@ -72,8 +80,9 @@ type WatchOptions struct {
 // starting with init, until ctx ends, handler returns an error, or execd ends
 // the stream. A stream that execd ends with an error event returns that
 // error; one that ends because the directory was removed or moved returns
-// nil after delivering that event. The watch is never resumed: events in a
-// gap would be lost unseen, so after it ends, rescan and watch again.
+// nil after delivering that event; one that stops otherwise returns
+// [ErrWatchInterrupted]. The watch is never resumed: events in a gap would
+// be lost unseen, so after it ends, rescan and watch again.
 func (e *ExecdClient) WatchFiles(ctx context.Context, path string, opts WatchOptions, handler func(FilesystemEvent) error) error {
 	params := url.Values{}
 	params.Set("path", path)
@@ -87,13 +96,20 @@ func (e *ExecdClient) WatchFiles(ctx context.Context, path string, opts WatchOpt
 		}
 		params.Set("events", strings.Join(names, ","))
 	}
-	return e.client.doStreamRequest(ctx, http.MethodGet, "/files/watch?"+params.Encode(), nil, func(se StreamEvent) error {
+	var root string
+	rootGone := false
+	err := e.client.doStreamRequest(ctx, http.MethodGet, "/files/watch?"+params.Encode(), nil, func(se StreamEvent) error {
 		var event FilesystemEvent
 		if err := json.Unmarshal([]byte(se.Data), &event); err != nil {
 			return fmt.Errorf("opensandbox: decode filesystem event: %w", err)
 		}
-		if event.Type == "ping" {
+		switch event.Type {
+		case "ping":
 			return nil
+		case FilesystemEventInit:
+			root = event.Path
+		case FilesystemEventRemove, FilesystemEventRename:
+			rootGone = event.Path == root
 		}
 		if err := handler(event); err != nil {
 			return err
@@ -103,4 +119,8 @@ func (e *ExecdClient) WatchFiles(ctx context.Context, path string, opts WatchOpt
 		}
 		return nil
 	})
+	if (err == nil && !rootGone) || errors.Is(err, errEmptySSEStream) {
+		return ErrWatchInterrupted
+	}
+	return err
 }

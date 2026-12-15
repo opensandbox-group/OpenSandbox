@@ -375,7 +375,7 @@ info, err := sbx.GetFileInfo(ctx, "/workspace/app.py")
 
 // Watch for changes. Events start with init, once the watch is live. After
 // an overflow some events were lost, so rescan. The watch is not resumed
-// once it ends.
+// once it ends; ErrWatchInterrupted means the stream was cut off.
 err = sbx.WatchFiles(ctx, "/workspace", opensandbox.WatchOptions{Recursive: true},
     func(event opensandbox.FilesystemEvent) error {
         fmt.Println(event.Type, event.Path, event.NewPath)
