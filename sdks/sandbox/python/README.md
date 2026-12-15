@@ -214,7 +214,7 @@ Notes:
 - All nodes sharing one pool must use the same creation and warmup definition. If that definition changes, use a new `pool_name` or `key_prefix` and drain the old pool.
 - `resize(max_idle)` can be called from any node. The call returns after the new idle target is stored in the shared state store; the current primary applies replenish or shrink work during periodic reconcile.
 - Use `resize(0)` and wait for `snapshot().idle_count == 0` to drain a distributed idle buffer. `release_all_idle()` is only a best-effort cleanup pass in distributed mode because another primary may put new idle sandboxes concurrently unless the shared target has already been reduced.
-- `release_all_idle()` preserves the original serial cleanup behavior. Use `release_all_idle_parallel(max_workers=50)` for bounded parallel cleanup. The parallel method requires a positive worker count and returns only after every ID drained from the store has received a best-effort kill attempt.
+- `release_all_idle()` releases one sandbox at a time. If the async caller cancels after the store returns an ID, the pool waits for the cleanup attempt for that ID before propagating cancellation. It leaves subsequent IDs in the store. Use `release_all_idle_parallel(max_workers=50)` for bounded parallel cleanup. The parallel method requires a positive worker count and returns only after every ID drained from the store has received a best-effort kill attempt.
 - Configure `primary_lock_ttl` greater than `warmup_ready_timeout` plus expected warmup preparer time and buffer.
 - Redis outages are surfaced as pool state store errors. The pool fails closed; it does not bypass shared state.
 

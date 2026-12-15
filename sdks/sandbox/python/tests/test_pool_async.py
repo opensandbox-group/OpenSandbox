@@ -438,6 +438,61 @@ async def test_release_all_idle_preserves_serial_behavior() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_at", ["manager", "kill"])
+async def test_release_all_idle_finishes_only_claimed_id_on_cancellation(
+    cancel_at: str,
+) -> None:
+    store = InMemoryAsyncPoolStateStore()
+    ids = {"idle-1", "idle-2"}
+    for sandbox_id in ids:
+        await store.put_idle("pool", sandbox_id)
+    started = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def block(stage: str) -> None:
+        if cancel_at == stage:
+            started.set()
+            await resume.wait()
+
+    class Manager(FakeAsyncManager):
+        async def kill_sandbox(self, sandbox_id: str) -> None:
+            await block("kill")
+            assert not self.closed
+            self.killed.append(sandbox_id)
+
+    manager = Manager()
+
+    async def factory(config: ConnectionConfig) -> Any:
+        await block("manager")
+        return manager
+
+    pool = SandboxPoolAsync(
+        pool_name="pool",
+        max_idle=0,
+        state_store=store,
+        connection_config=ConnectionConfig(),
+        creation_spec=PoolCreationSpec(image="ubuntu:22.04"),
+        sandbox_manager_factory=factory,
+    )
+    task = asyncio.create_task(pool.release_all_idle())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(0)
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2)
+    finally:
+        resume.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert len(manager.killed) == 1
+    assert manager.closed
+    assert await store.try_take_idle("pool") in ids - set(manager.killed)
+
+
+@pytest.mark.asyncio
 async def test_release_all_idle_parallel_rejects_nonpositive_workers() -> None:
     pool = _create_pool(max_idle=0)
 

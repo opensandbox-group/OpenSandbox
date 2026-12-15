@@ -23,6 +23,7 @@ import math
 import time
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
+from typing import TypeVar
 
 from opensandbox._async_pool_reconciler import run_async_reconcile_tick
 from opensandbox._async_pool_store import InMemoryAsyncPoolStateStore
@@ -78,6 +79,8 @@ _WARMUP_TERMINATION_TIMEOUT_SECONDS = 5.0
 _RELEASE_ALL_IDLE_CONCURRENCY = 50
 _RECONCILE_INTERVAL_SECONDS = 1.0
 _CREATE_EXECUTOR_HEADROOM = 1.5
+
+_CleanupResult = TypeVar("_CleanupResult")
 
 
 class SandboxPoolAsync:
@@ -417,22 +420,31 @@ class SandboxPoolAsync:
         pool_name = self._config.pool_name
         count = 0
         temporary_manager: SandboxManager | None = None
+
+        async def release_one(sandbox_id: str) -> None:
+            nonlocal temporary_manager
+            try:
+                manager = self._sandbox_manager or temporary_manager
+                if manager is None:
+                    manager = await self._create_sandbox_manager()
+                    temporary_manager = manager
+                await manager.kill_sandbox(sandbox_id)
+            except Exception as exc:
+                logger.warning(
+                    f"release_all_idle: failed to kill sandbox: pool_name={pool_name} sandbox_id={sandbox_id} error={exc}"
+                )
+
         try:
             while True:
                 sandbox_id = await self._state_store.try_take_idle(pool_name)
                 if sandbox_id is None:
                     break
                 count += 1
-                try:
-                    manager = self._sandbox_manager or temporary_manager
-                    if manager is None:
-                        manager = await self._create_sandbox_manager()
-                        temporary_manager = manager
-                    await manager.kill_sandbox(sandbox_id)
-                except Exception as exc:
-                    logger.warning(
-                        f"release_all_idle: failed to kill sandbox: pool_name={pool_name} sandbox_id={sandbox_id} error={exc}"
-                    )
+                # The store no longer tracks this ID. Finish its kill attempt
+                # before propagating cancellation, without claiming another ID.
+                await self._finish_idle_release(
+                    asyncio.create_task(release_one(sandbox_id))
+                )
         finally:
             if temporary_manager is not None:
                 await temporary_manager.close()
@@ -445,6 +457,12 @@ class SandboxPoolAsync:
             raise ValueError("max_workers must be positive")
 
         cleanup_task = asyncio.create_task(self._release_all_idle_parallel(max_workers))
+        return await self._finish_idle_release(cleanup_task)
+
+    @staticmethod
+    async def _finish_idle_release(
+        cleanup_task: asyncio.Task[_CleanupResult],
+    ) -> _CleanupResult:
         cancellation: asyncio.CancelledError | None = None
         cleanup_failure: BaseException | None = None
         while not cleanup_task.done():
