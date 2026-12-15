@@ -25,7 +25,6 @@ Manage sandbox startup, expiration, snapshots, and client-side warm pools:
 Control how processes and guest environments run inside sandboxes:
 
 - [Isolation Sessions](/guides/isolation-sessions) — Run sub-millisecond `bubblewrap`-isolated bash sessions inside a single sandbox.
-- [Filesystem Watch](/guides/filesystem-watch) — Stream file and directory changes under a sandbox path from `GET /files/watch`.
 - [In-Sandbox Privilege Reduction](/guides/privilege-reduction) — Enforce capability, seccomp, and Landlock baselines inside the sandbox image.
 - [Secure Container](/guides/secure-container) — Isolate untrusted workloads with gVisor, Kata Containers, or Firecracker microVMs.
 - [Windows Sandbox](/guides/windows-sandbox) — Run KVM/QEMU-backed Windows guests through the standard sandbox lifecycle API.
