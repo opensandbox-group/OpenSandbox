@@ -168,7 +168,7 @@ class SandboxPoolAsync:
         self._pool_connection_config: ConnectionConfig | None = None
         self._pool_transport_owner: ConnectionConfig | None = None
         self._warmup_tasks: set[asyncio.Task[None]] = set()
-        self._cleanup_tasks: set[asyncio.Task[None]] = set()
+        self._cleanup_tasks: set[asyncio.Task[object]] = set()
         self._run_generation = 0
         self._leader_epoch = 0
         self._primary_owned = False
@@ -1203,12 +1203,16 @@ class SandboxPoolAsync:
         self._pool_transport_owner = owner
         self._pool_connection_config = shared
 
+    def _track_cleanup_task(self, task: asyncio.Task[object]) -> None:
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._cleanup_tasks.discard)
+
     async def _discard_sandbox_callback(self, sandbox_id: str) -> None:
-        """``Callable[[str], Awaitable[None]]`` adapter for the reconciler's
-        ``on_discard_sandbox`` hook. Drops the bool return value of
-        :meth:`_kill_sandbox_best_effort`.
-        """
-        await self._kill_sandbox_best_effort(sandbox_id)
+        # The reconciler already removed this ID from the store. Cancelling the
+        # scheduler must leave the DELETE available for graceful shutdown to drain.
+        task = asyncio.create_task(self._kill_sandbox_best_effort(sandbox_id))
+        self._track_cleanup_task(task)
+        await asyncio.shield(task)
 
     async def _kill_sandbox_best_effort(self, sandbox_id: str) -> bool:
         """Best-effort kill a sandbox via the pool's manager.
@@ -1252,8 +1256,7 @@ class SandboxPoolAsync:
             )
             await self._kill_discarded_alive(pool_name, sandbox_ids, source)
             return
-        self._cleanup_tasks.add(task)
-        task.add_done_callback(self._cleanup_tasks.discard)
+        self._track_cleanup_task(task)
 
     async def _kill_discarded_alive(
         self,

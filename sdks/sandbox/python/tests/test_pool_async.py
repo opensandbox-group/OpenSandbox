@@ -1613,6 +1613,56 @@ def _create_pool(
     )
 
 
+@pytest.mark.parametrize("finish_delete", [True, False], ids=["completed", "timed-out"])
+async def test_async_graceful_shutdown_drains_in_progress_shrink_delete(
+    monkeypatch: pytest.MonkeyPatch, finish_delete: bool
+) -> None:
+    store = InMemoryAsyncPoolStateStore()
+    for sandbox_id in ("a", "b"):
+        await store.put_idle("pool", sandbox_id)
+    started = asyncio.Event()
+    resume = asyncio.Event()
+    events: list[str] = []
+
+    class BlockingManager(FakeAsyncManager):
+        async def kill_sandbox(self, sandbox_id: str) -> None:
+            started.set()
+            try:
+                await resume.wait()
+            except asyncio.CancelledError:
+                events.append("cancelled")
+                raise
+            events.append("deleted")
+
+        async def close(self) -> None:
+            events.append("closed")
+
+    pool = _create_pool(max_idle=1, store=store, manager=BlockingManager())
+    drain = pool._await_in_flight_drain
+
+    async def observe_drain(timeout: timedelta) -> bool:
+        # Only allow the DELETE to finish once the scheduler has stopped.
+        events.append("draining")
+        if finish_delete:
+            resume.set()
+        drained = await drain(timeout)
+        events.append("drained" if drained else "timeout")
+        return drained
+
+    monkeypatch.setattr(pool, "_await_in_flight_drain", observe_drain)
+    await pool.start()
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert len(await store.snapshot_idle_entries("pool")) == 1
+    finally:
+        await asyncio.wait_for(pool.shutdown(graceful=True), timeout=2)
+
+    if finish_delete:
+        assert events == ["draining", "deleted", "drained", "closed"]
+    else:
+        assert events == ["draining", "timeout", "cancelled", "closed"]
+
+
 async def test_async_graceful_shutdown_superseded_by_start_keeps_new_run_intact(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
