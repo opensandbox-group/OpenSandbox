@@ -260,6 +260,22 @@ class TestSandboxList:
 
 
 class TestSandboxCreate:
+    def test_request_timeout_overflow_names_field_and_file(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "request.json"
+        path.write_text(json.dumps({"image": "alpine", "timeout": 10**20}))
+
+        with patch("opensandbox.sync.sandbox.SandboxSync.create") as create:
+            result = _invoke(runner, ["sandbox", "create", "-f", str(path)])
+
+        assert result.exit_code == 1
+        assert "timeout" in result.output
+        assert str(path) in result.output
+        assert "out of range" in result.output
+        assert "OverflowError" not in result.output
+        create.assert_not_called()
+
     def test_create_uses_config_defaults(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
         mock_sb.id = "sb-123"
