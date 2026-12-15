@@ -18,7 +18,41 @@ import test from "node:test";
 import createClient from "openapi-fetch";
 
 import { SandboxApiException } from "../dist/index.js";
-import { SandboxesAdapter } from "../dist/internal.js";
+import { createLifecycleClient, SandboxesAdapter } from "../dist/internal.js";
+
+test("Resume sends the optional timeout body through the lifecycle client", async () => {
+  const requests = [];
+  const baseUrl = "http://sandbox.test/v1";
+  const client = createLifecycleClient({
+    baseUrl,
+    fetch: async (request) => {
+      requests.push({
+        method: request.method,
+        url: request.url,
+        body: await request.text(),
+      });
+      return new Response(null, { status: 202, headers: { "Content-Length": "0" } });
+    },
+  });
+  const params = { path: { sandboxId: "sandbox-1" } };
+
+  for (const options of [
+    { params },
+    { params, body: {} },
+    { params, body: { timeout: 3600 } },
+    { params, body: { timeout: null } },
+  ]) {
+    const { response } = await client.POST("/sandboxes/{sandboxId}/resume", options);
+    assert.equal(response.status, 202);
+  }
+
+  assert.equal(requests.length, 4);
+  assert.deepEqual(requests.map(({ body }) => body), ["", "{}", '{"timeout":3600}', '{"timeout":null}']);
+  for (const { method, url } of requests) {
+    assert.equal(method, "POST");
+    assert.equal(url, `${baseUrl}/sandboxes/sandbox-1/resume`);
+  }
+});
 
 function createAdapter() {
   const requests = [];

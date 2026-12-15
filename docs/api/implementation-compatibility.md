@@ -24,6 +24,10 @@ Pin the exact [`specs/`](/api/) revision and SDK version you target — implemen
 
 For example, in the [AIO Sandbox example](/examples/aio-sandbox), OpenSandbox manages container creation and resolves port `8080`, while `AioSandboxClient` talks directly to the image's own browser/shell API using the resolved URL and headers.
 
+## Resume timeout
+
+`POST /v1/sandboxes/{sandboxId}/resume` accepts an optional JSON body with a `timeout` in seconds on runtimes that support setting a new lifetime during resume. For example, `{"timeout": 3600}` requests a one-hour lifetime starting when the sandbox resumes. Omit the body or leave `timeout` unset or null to use the runtime's resume defaults. On Create, omitting `timeout` or setting it to null requests a sandbox without automatic expiration. Resume accepts positive seconds and uses the runtime's resume-specific limits. The Create limits do not automatically apply. The reference server returns `400 Bad Request` for an explicit lifetime because its backends do not yet support setting one on resume. High-level SDK helpers currently send no body.
+
 ## High-Level SDK Startup Assumptions
 
 When using the high-level `Sandbox` SDK wrappers (rather than calling `LifecycleClient` directly), SDK constructors eagerly resolve data-plane endpoints before running readiness checks — even if you pass a custom `health_check` or `skip_health_check=True`:
