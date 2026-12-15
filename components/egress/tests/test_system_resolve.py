@@ -932,6 +932,53 @@ class ExchangeResolveTest(TestCase):
         self.assertGreaterEqual(len(ticks), 3)
         self.assertEqual(SECRET, flow.request.headers["authorization"])
 
+    def test_pull_active_vault_lookup_is_nonblocking_and_coalesced(self) -> None:
+        self.system._set_fast_sandbox_mode(False)
+        calls: list[str | None] = []
+        calls_lock = threading.Lock()
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_lookup(_client_ip: str | None = None) -> None:
+            with calls_lock:
+                calls.append(_client_ip)
+            started.set()
+            release.wait(timeout=0.3)
+            return None
+
+        self.system._load_active_vault = slow_lookup
+        flows = [_Flow() for _ in range(4)]
+        for flow in flows:
+            flow.response = None
+            flow.request.headers["Content-Length"] = "0"
+        ticks = 0
+
+        async def main() -> None:
+            nonlocal ticks
+            tasks = [
+                asyncio.create_task(self.system.requestheaders(flow))
+                for flow in flows
+            ]
+            deadline = time.monotonic() + 0.12
+            while time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+                ticks += 1
+            self.assertFalse(
+                all(task.done() for task in tasks),
+                "pull active-vault lookup blocked the event loop",
+            )
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*tasks), timeout=2)
+
+        asyncio.run(main())
+
+        self.assertTrue(started.is_set())
+        self.assertGreaterEqual(ticks, 5)
+        self.assertEqual(1, len(calls))
+        for flow in flows:
+            self.assertIsNone(flow.response)
+            self.assertFalse(flow.killed)
+
     # -- pull-mode H2 ---------------------------------------------------------
 
     def test_h2_pull_mode_resolves_and_uses_connection_sni(self) -> None:

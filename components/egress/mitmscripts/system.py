@@ -73,6 +73,7 @@ import os
 import re
 import socket
 import sys
+import threading
 import time
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Awaitable, NoReturn
@@ -247,6 +248,11 @@ _tls_shadow_enabled = os.environ.get(
 _fast_sandbox_mode_enabled = False
 _vault_cache_by_ip: dict[str, ActiveVault] = {}
 _VAULT_CACHE_MAX_IPS = 4096
+_vault_cache_lock = threading.Lock()
+_vault_lookup_locks = tuple(threading.Lock() for _ in range(64))
+_vault_lookup_inflight_state: tuple[
+    asyncio.AbstractEventLoop, dict[tuple[bool, str | None], Any]
+] | None = None
 
 
 def _set_fast_sandbox_mode(enabled: bool) -> None:
@@ -722,9 +728,12 @@ def _tls_clienthello_live(live: Any, data: ClientHelloData, *, subject: bool = F
 
 
 def _load_active_vault(client_ip: str | None = None) -> ActiveVault | None:
-    if _fast_sandbox_mode_enabled:
-        return _load_active_vault_for_ip(client_ip)
-    return _load_active_vault_shared()
+    key = (True, client_ip) if _fast_sandbox_mode_enabled else (False, None)
+    lock = _vault_lookup_locks[hash(key) % len(_vault_lookup_locks)]
+    with lock:
+        if _fast_sandbox_mode_enabled:
+            return _load_active_vault_for_ip(client_ip)
+        return _load_active_vault_shared()
 
 
 def _load_active_vault_shared() -> ActiveVault | None:
@@ -743,19 +752,51 @@ def _load_active_vault_shared() -> ActiveVault | None:
 def _load_active_vault_for_ip(client_ip: str | None) -> ActiveVault | None:
     if not client_ip:
         raise ActiveVaultLookupError("fast-sandbox vault lookup requires a client IP")
-    if client_ip not in _vault_cache_by_ip and len(_vault_cache_by_ip) >= _VAULT_CACHE_MAX_IPS:
-        _vault_cache_by_ip.clear()
-    cached = _vault_cache_by_ip.get(client_ip)
+    with _vault_cache_lock:
+        if client_ip not in _vault_cache_by_ip and len(_vault_cache_by_ip) >= _VAULT_CACHE_MAX_IPS:
+            _vault_cache_by_ip.clear()
+        cached = _vault_cache_by_ip.get(client_ip)
     try:
         vault = _fetch_active_vault(client_ip, cached)
     except ActiveVaultLookupError:
-        _vault_cache_by_ip.pop(client_ip, None)
+        with _vault_cache_lock:
+            _vault_cache_by_ip.pop(client_ip, None)
         raise
-    if vault is None:
-        _vault_cache_by_ip.pop(client_ip, None)
-    else:
-        _vault_cache_by_ip[client_ip] = vault
+    with _vault_cache_lock:
+        if vault is None:
+            _vault_cache_by_ip.pop(client_ip, None)
+        else:
+            _vault_cache_by_ip[client_ip] = vault
     return vault
+
+
+async def _load_active_vault_async(client_ip: str | None = None) -> ActiveVault | None:
+    """Run the blocking UDS lookup off the event loop, coalescing bursts.
+
+    Concurrent pull-mode requests for the same cache key share one in-flight
+    lookup so a burst does not open redundant Unix-socket connections.
+    """
+    global _vault_lookup_inflight_state
+    loop = asyncio.get_running_loop()
+    state = _vault_lookup_inflight_state
+    if state is None or state[0] is not loop:
+        state = (loop, {})
+        _vault_lookup_inflight_state = state
+    key = (True, client_ip) if _fast_sandbox_mode_enabled else (False, None)
+    inflight = state[1]
+    task = inflight.get(key)
+    if task is None:
+        task = loop.create_task(asyncio.to_thread(_load_active_vault, client_ip))
+        inflight[key] = task
+
+        def _discard(done: Any, key: Any = key, inflight: Any = inflight) -> None:
+            if inflight.get(key) is done:
+                inflight.pop(key, None)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(_discard)
+    return await asyncio.shield(task)
 
 
 def _fetch_active_vault(
@@ -2207,11 +2248,9 @@ def _observe_tls_shadow(
             ctx.log.warn("credential proxy: tls-shadow observer_error")
 
 
-def _requestheaders_pull(flow: http.HTTPFlow) -> Awaitable[None] | None:
-    """Pull-mode processing; returns an awaitable only when an exchange
-    binding defers its resolve I/O to the caller."""
+async def _requestheaders_pull_async(flow: http.HTTPFlow) -> None:
     try:
-        vault = _load_active_vault(_flow_client_ip(flow))
+        vault = await _load_active_vault_async(_flow_client_ip(flow))
     except ActiveVaultLookupError as exc:
         _observe_tls_shadow(flow, None, lookup_failed=True)
         _emit_credential_log(
@@ -2222,13 +2261,21 @@ def _requestheaders_pull(flow: http.HTTPFlow) -> Awaitable[None] | None:
             b"credential proxy unavailable\n",
             status_code=503,
         )
-        return None
+        return
     _observe_tls_shadow(flow, vault)
     if vault is None:
-        return None
+        return
     if vault.subject:
         flow.metadata[FLOW_SUBJECT_KEY] = vault.subject
-    return _apply_vault_binding(flow, vault)
+    deferred = _apply_vault_binding(flow, vault)
+    if deferred is not None:
+        await deferred
+
+
+def _requestheaders_pull(flow: http.HTTPFlow) -> Awaitable[None] | None:
+    """Pull-mode processing; the UDS lookup and any deferred exchange resolve
+    run asynchronously without blocking the mitmproxy event loop."""
+    return _requestheaders_pull_async(flow)
 
 
 async def requestheaders(flow: http.HTTPFlow) -> None:
@@ -2242,8 +2289,8 @@ async def requestheaders(flow: http.HTTPFlow) -> None:
     snapshot (see :func:`_requestheaders_live`) instead of the pull cache.
 
     The hook is async because mitmproxy awaits it before the request
-    continues: exchange bindings defer resolve I/O to the single await
-    below; static bindings stay inline and never suspend.
+    continues: pull-mode active-vault UDS lookups run in a worker thread and
+    exchange bindings defer resolve I/O to the single await below.
     """
     subject = _subject_admission_runtime()
     if subject is not None:
@@ -2736,7 +2783,7 @@ async def _resolve_exchange_bindings(
             # group capture; verify the rendered sibling static bindings are
             # still identical in the latest active snapshot (unrelated mutations
             # remain allowed).
-            fresh_vault = await asyncio.to_thread(_load_active_vault, client_ip)
+            fresh_vault = await _load_active_vault_async(client_ip)
             if (
                 fresh_vault is None
                 or (vault.subject and fresh_vault.subject != vault.subject)
