@@ -1695,6 +1695,85 @@ paths:
         "500":
           $ref: "#/components/responses/InternalServerError"
 
+  /v1/filesystem/{uid}/{gid}/files/watch:
+    description: |
+      Runs this filesystem operation in a separate process as the selected UID/GID.
+      Supplementary groups are resolved from the selected system account; an unknown
+      UID receives no supplementary groups. Lookup and credential setup errors fail
+      closed. Target owner/group/mode metadata never changes the execution identity.
+      Keep API credentials in a trusted backend that selects identities. Unsupported
+      servers return an unknown route; callers must not retry an unprefixed route.
+    parameters:
+      - $ref: '#/components/parameters/FilesystemUid'
+      - $ref: '#/components/parameters/FilesystemGid'
+    get:
+      summary: Watch a directory for changes
+      description: |
+        Streams the changes under a directory as `GET /files/watch` does, with
+        the watch running as the selected UID/GID, so a directory that identity
+        cannot read cannot be watched. A watched directory whose permissions
+        change so that the identity can no longer read it is dropped with an
+        `overflow` event, or ends the stream with an `error` event if it is the
+        watched directory itself.
+
+        The stream counts against the same stream limit as `GET /files/watch`.
+        For the limit on watched directories across all streams, a recursive
+        watch counts as the whole per-stream directory limit and a watch of the
+        directory alone as one. The stream ends without an `error` event when
+        execd shuts down or `POST /internal/init` moves the sandbox to another
+        allocation or rotates its access token.
+      operationId: identityWatchFiles
+      tags:
+        - FilesystemIdentity
+      parameters:
+        - name: path
+          in: query
+          required: true
+          description: Directory to watch
+          schema:
+            type: string
+          example: /workspace/project
+        - name: recursive
+          in: query
+          required: false
+          description: Also watch the directories below `path`. Symbolic links are not followed.
+          schema:
+            type: boolean
+            default: false
+        - name: events
+          in: query
+          required: false
+          description: |
+            Comma-separated kinds of change to deliver; all of them by default.
+            `init`, `ping`, `overflow`, `error` and the event that ends the
+            stream are always delivered.
+          schema:
+            type: string
+          example: create,write
+      responses:
+        "501":
+          description: Filesystem watch is disabled, or filesystem execution identity or filesystem watch requires Linux.
+        "503":
+          description: The limit on watched directories, or the kernel's, was reached; or the requested identity could not be established or the worker failed, with no fallback to Execd identity.
+        "200":
+          description: Stream of filesystem watch events
+          content:
+            text/event-stream:
+              schema:
+                $ref: "#/components/schemas/FilesystemWatchEvent"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          description: Too many watch streams are open.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
   /v1/filesystem/{uid}/{gid}/directories/list:
     description: |
       Runs this filesystem operation in a separate process as the selected UID/GID.

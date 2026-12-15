@@ -131,6 +131,54 @@ func (c *FilesystemController) WatchFiles(admitted *binding.Snapshot) {
 	c.streamWatch(w, req, admitted)
 }
 
+// WatchLimits are the limits a filesystem worker applies to the one watch it
+// serves.
+type WatchLimits struct {
+	MaxDirectories int
+	QueueSize      int
+}
+
+// WatchFilesInWorker admits a watch that serve runs in a filesystem worker
+// under another identity. The worker cannot see the limits shared across
+// streams, so this process holds a stream slot and reserves the worker's
+// whole directory limit while serve runs: the per-stream limit for a
+// recursive watch, 1 for a watch of the root alone. serve's context is
+// canceled when execd shuts down or access changes, which ends the stream.
+func (c *FilesystemController) WatchFilesInWorker(admitted *binding.Snapshot, serve func(context.Context, WatchLimits)) {
+	if flag.WatchMaxStreams == 0 {
+		c.RespondError(http.StatusNotImplemented, model.ErrorCodeNotSupported, "filesystem watch is disabled")
+		return
+	}
+	recursive, ok := c.parseWatchRecursive()
+	if !ok {
+		return
+	}
+	limits := WatchLimits{MaxDirectories: 1, QueueSize: flag.WatchQueueSize}
+	if recursive {
+		limits.MaxDirectories = flag.WatchMaxDirectories
+	}
+	if !watchStreams.Reserve(1) {
+		c.RespondError(http.StatusTooManyRequests, model.ErrorCodeTooManyRequests, "too many filesystem watch streams")
+		return
+	}
+	defer watchStreams.Release(1)
+	if !watchDirs.Reserve(limits.MaxDirectories) {
+		c.RespondError(http.StatusServiceUnavailable, model.ErrorCodeServiceUnavailable, watch.ErrLimit.Error())
+		return
+	}
+	defer watchDirs.Release(limits.MaxDirectories)
+	if c.refuseChangedAccess(admitted) {
+		return
+	}
+
+	ctx, cancel := context.WithCancelCause(c.ctx.Request.Context())
+	defer cancel(nil)
+	stopOnShutdown := context.AfterFunc(watchShutdown, func() { cancel(errShuttingDown) })
+	defer stopOnShutdown()
+	safego.Go(func() { cancelOnAccessChange(ctx, admitted, cancel) })
+	serve(ctx, limits)
+}
+
 // refuseChangedAccess answers 401 when the runtime binding no longer admits
 // what admitted did.
 func (c *FilesystemController) refuseChangedAccess(admitted *binding.Snapshot) bool {
@@ -139,6 +187,22 @@ func (c *FilesystemController) refuseChangedAccess(admitted *binding.Snapshot) b
 	}
 	c.RespondError(http.StatusUnauthorized, model.ErrorCodeRuntimeError, "Unauthorized: "+errAccessChanged.Error())
 	return true
+}
+
+// parseWatchRecursive reads the recursive query parameter, answering 400
+// when it is not a boolean.
+func (c *FilesystemController) parseWatchRecursive() (recursive, ok bool) {
+	raw := c.ctx.Query("recursive")
+	if raw == "" {
+		return false, true
+	}
+	recursive, err := strconv.ParseBool(raw)
+	if err != nil {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
+			fmt.Sprintf("invalid query parameter 'recursive': %s", raw))
+		return false, false
+	}
+	return recursive, true
 }
 
 func (c *FilesystemController) parseWatchRequest() (watchRequest, bool) {
@@ -151,14 +215,11 @@ func (c *FilesystemController) parseWatchRequest() (watchRequest, bool) {
 		c.RespondError(http.StatusBadRequest, model.ErrorCodeMissingQuery, "missing query parameter 'path'")
 		return watchRequest{}, false
 	}
-	var req watchRequest
-	if raw := c.ctx.Query("recursive"); raw != "" {
-		recursive, err := strconv.ParseBool(raw)
-		if err != nil {
-			return invalid("invalid query parameter 'recursive': %s", raw)
-		}
-		req.recursive = recursive
+	recursive, ok := c.parseWatchRecursive()
+	if !ok {
+		return watchRequest{}, false
 	}
+	req := watchRequest{recursive: recursive}
 	if raw := c.ctx.Query("events"); raw != "" {
 		req.ops = make(map[watch.Op]bool)
 		for name := range strings.SplitSeq(raw, ",") {

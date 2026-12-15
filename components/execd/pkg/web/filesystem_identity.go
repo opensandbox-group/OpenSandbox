@@ -15,12 +15,14 @@
 package web
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/alibaba/opensandbox/execd/pkg/web/controller"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
@@ -44,21 +46,63 @@ func parseFilesystemID(raw string) (uint32, error) {
 	return uint32(id), nil
 }
 
+// parseFilesystemIdentity reads the uid and gid path parameters, answering
+// 400 when either is invalid.
+func parseFilesystemIdentity(c *gin.Context) (uid, gid uint32, ok bool) {
+	uid, err := parseFilesystemID(c.Param("uid"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, model.ErrorResponse{Code: model.ErrorCodeInvalidRequest, Message: "invalid uid: " + err.Error()})
+		return 0, 0, false
+	}
+	gid, err = parseFilesystemID(c.Param("gid"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, model.ErrorResponse{Code: model.ErrorCodeInvalidRequest, Message: "invalid gid: " + err.Error()})
+		return 0, 0, false
+	}
+	return uid, gid, true
+}
+
 func filesystemIdentityMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// Never let the ordinary handler run in the privileged parent, including
 		// when parsing, credential setup, or worker startup fails.
 		c.Abort()
-		uid, err := parseFilesystemID(c.Param("uid"))
-		if err != nil {
-			c.JSON(http.StatusBadRequest, model.ErrorResponse{Code: model.ErrorCodeInvalidRequest, Message: "invalid uid: " + err.Error()})
-			return
+		if uid, gid, ok := parseFilesystemIdentity(c); ok {
+			serveFilesystemIdentity(c, uid, gid)
 		}
-		gid, err := parseFilesystemID(c.Param("gid"))
-		if err != nil {
-			c.JSON(http.StatusBadRequest, model.ErrorResponse{Code: model.ErrorCodeInvalidRequest, Message: "invalid gid: " + err.Error()})
-			return
-		}
-		serveFilesystemIdentity(c, uid, gid)
 	}
+}
+
+// identityWatchPath is the route of a watch that runs as another identity.
+const identityWatchPath = "/v1/filesystem/:uid/:gid/files/watch"
+
+// Worker flags that carry a watch's limits, since the worker reads no
+// configuration of its own.
+const (
+	workerWatchMaxDirectoriesFlag = "watch-max-directories"
+	workerWatchQueueSizeFlag      = "watch-queue-size"
+)
+
+// serveIdentityWatch serves GET /v1/filesystem/{uid}/{gid}/files/watch: this
+// process admits the stream and a worker running as uid/gid watches.
+func serveIdentityWatch(c *gin.Context) {
+	uid, gid, ok := parseFilesystemIdentity(c)
+	if !ok {
+		return
+	}
+	controller.NewFilesystemController(c).WatchFilesInWorker(admittedRevision(c), func(ctx context.Context, limits controller.WatchLimits) {
+		// The reverse proxy panics with http.ErrAbortHandler when the stream
+		// is cut off, which is how a watch normally ends: its client goes
+		// away, or ctx ends it.
+		defer func() {
+			if r := recover(); r != nil && r != http.ErrAbortHandler { //nolint:errorlint // r is the panic value, never wrapped
+				panic(r)
+			}
+		}()
+		c.Request = c.Request.WithContext(ctx)
+		serveFilesystemIdentity(c, uid, gid,
+			fmt.Sprintf("--%s=%d", workerWatchMaxDirectoriesFlag, limits.MaxDirectories),
+			fmt.Sprintf("--%s=%d", workerWatchQueueSizeFlag, limits.QueueSize),
+		)
+	})
 }
