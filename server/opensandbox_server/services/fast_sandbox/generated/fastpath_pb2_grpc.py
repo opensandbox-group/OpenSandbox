@@ -215,9 +215,13 @@ class FastPathServiceServicer:
         raise NotImplementedError('Method not implemented!')
 
     def ResumeSandbox(self, request, context):
-        """ResumeSandbox flips the desired state back to Running and schedules the
-        checkpointed Sandbox again, possibly on another Fastlet. Completion
-        (runtime_state READY) is observed via GetSandbox.
+        """ResumeSandbox validates placement, atomically persists spec.state=Running
+        with the new durable assignment, and drives Fastlet restore synchronously
+        with READY completion. Warm or local-cache hits return runtime_state READY
+        directly (with checkpoint cleared); cold cross-host restores that require
+        remote artifact delivery return runtime_state RESUMING so callers can poll
+        GetSandbox without blocking on multi-GiB transfers. Before runtime release
+        it cancels the pause, and replaying an effective resume is idempotent.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

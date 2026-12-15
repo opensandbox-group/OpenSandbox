@@ -343,7 +343,9 @@ internal class IsolatedFilesystemAdapter(
                     )
                 } ?: emptyList()
             } else {
-                emptyList()
+                throw response.toSandboxApiException { statusCode, body ->
+                    "Replace contents failed. Status: $statusCode, Body: $body"
+                }
             }
         } catch (e: Exception) {
             logger.error("Failed to replace contents", e)

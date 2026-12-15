@@ -23,7 +23,7 @@ import time
 from _thread import LockType
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from threading import Lock, Thread, Timer
+from threading import TIMEOUT_MAX, Lock, Thread, Timer
 from typing import Any, Dict, Optional
 from weakref import WeakValueDictionary
 
@@ -310,26 +310,44 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         expires_at: datetime,
         *,
         update_expiration: bool = True,
+        persist: bool = False,
         **expire_kwargs,
     ) -> None:
-        # Delay might already be negative if the timer should fire immediately
+        """Replace a timer while the caller holds this sandbox's lifecycle lock."""
         delay = max(0.0, (expires_at - datetime.now(timezone.utc)).total_seconds())
-        timer = Timer(
-            delay,
-            self._expire_sandbox,
-            args=(sandbox_id,),
-            kwargs=expire_kwargs or None,
-        )
+        interval = min(delay, TIMEOUT_MAX)
+
+        def expire_if_current() -> None:
+            # cancel() cannot stop a callback already waiting for the lifecycle lock.
+            with self._sandbox_lifecycle_lock(sandbox_id):
+                with self._expiration_lock:
+                    if self._expiration_timers.get(sandbox_id) is not timer:
+                        return
+                # A capped wait can end before expiry even when Docker is unavailable.
+                if interval < delay and expires_at > datetime.now(timezone.utc):
+                    self._schedule_expiration(
+                        sandbox_id, expires_at, update_expiration=False, **expire_kwargs
+                    )
+                    return
+                self._expire_sandbox_locked(sandbox_id, **expire_kwargs)
+
+        timer = Timer(interval, expire_if_current)
         timer.daemon = True
+        timer.start()
+        if persist:
+            try:
+                self._metadata_store.set_expiration(sandbox_id, expires_at)
+            except BaseException:
+                timer.cancel()
+                raise
+
         with self._expiration_lock:
-            # Replace existing timer (if any) so renew operations take effect immediately
             existing = self._expiration_timers.pop(sandbox_id, None)
             if existing:
                 existing.cancel()
             if update_expiration:
                 self._sandbox_expirations[sandbox_id] = expires_at
             self._expiration_timers[sandbox_id] = timer
-        timer.start()
 
     def _remove_expiration_tracking(self, sandbox_id: str) -> None:
         with self._expiration_lock:
@@ -524,7 +542,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 expired_entries.append((sandbox_id, mount_keys))
                 continue
 
-            self._schedule_expiration(sandbox_id, expires_at)
+            with self._sandbox_lifecycle_lock(sandbox_id):
+                self._schedule_expiration(sandbox_id, expires_at)
             restored += 1
 
         # Populate ref counts before expiring anything so _release_ossfs_mount
@@ -1082,7 +1101,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         )
 
         if expires_at is not None:
-            self._schedule_expiration(sandbox_id, expires_at)
+            with self._sandbox_lifecycle_lock(sandbox_id):
+                self._schedule_expiration(sandbox_id, expires_at)
 
         effective_platform = self._resolve_platform_for_container(created_container, labels)
         return CreateSandboxResponse(
@@ -1527,12 +1547,17 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         if extend_only and current_expiration >= new_expiration:
             return RenewSandboxExpirationResponse(expires_at=current_expiration)
 
-        # Persist the new timeout in memory; the file-backed override also keeps renewals correct across restarts
-        self._schedule_expiration(sandbox_id, new_expiration)
         try:
-            self._metadata_store.set_expiration(sandbox_id, new_expiration)
-        except OSError as exc:
-            logger.warning(f"Failed to persist expiration override for sandbox {sandbox_id}: {exc}")
+            self._schedule_expiration(sandbox_id, new_expiration, persist=True)
+        except (RuntimeError, OSError) as exc:
+            logger.exception("Failed to renew expiration for sandbox %s", sandbox_id)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail={
+                    "code": SandboxErrorCodes.INTERNAL_ERROR,
+                    "message": f"Failed to renew expiration for sandbox {sandbox_id}.",
+                },
+            ) from exc
         labels[SANDBOX_EXPIRES_AT_LABEL] = new_expiration.isoformat()
         try:
             with self._docker_operation("update sandbox labels", sandbox_id):

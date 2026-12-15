@@ -25,6 +25,8 @@ kubectl port-forward -n opensandbox-system "pod/${NODE_AGENT_POD}" 8080:8080
 curl http://127.0.0.1:8080/readyz   # {"ready":true,"reasons":[]}
 ```
 
+If the container log watcher overflows, `/readyz` reports `watch-overflow`. The Agent clears this reason after it records the coverage gap and successfully rescans the logs. The `watch-discontinuity` gap and any other readiness failures remain.
+
 ## Choose a Storage Sink
 
 Each agent writes to one sink under `<keyPrefix>/<clusterID>/<namespace>/<sandbox_id>/<pod_uid>/` (values below show standalone `node-agent` chart keys; prefix with `opensandbox-node-agent.` under the umbrella chart):
