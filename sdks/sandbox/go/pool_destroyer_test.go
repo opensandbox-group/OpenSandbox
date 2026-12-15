@@ -148,6 +148,40 @@ func TestPoolDestroyerDiscardReasons(t *testing.T) {
 	}
 }
 
+func TestPoolDestroyerCallerAbortDuringIdleConnect(t *testing.T) {
+	for _, want := range []error{context.Canceled, context.DeadlineExceeded} {
+		t.Run(want.Error(), func(t *testing.T) {
+			server := newMockLifecycleServer(t, newMockExecdServer(t).URL)
+			events := make(chan PooledSandboxDestroyContext, 1)
+			store := NewInMemoryPoolStateStore()
+			seedIdle(t, store, "test-pool", 1)
+			ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+			defer cancel()
+			pool := newTestPool(t, server.URL, func(b *SandboxPoolBuilder) {
+				b.StateStore(store).AcquireHealthCheck(func(ctx context.Context, _ *Sandbox) error {
+					if want == context.Canceled {
+						cancel()
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				}).SandboxDestroyer(func(_ context.Context, event PooledSandboxDestroyContext) error {
+					events <- event
+					return nil
+				})
+			})
+			pool.lifecycleState = PoolLifecycleRunning
+			_, err := pool.Acquire(ctx, AcquireOptions{})
+			if !errors.Is(err, want) {
+				t.Fatalf("Acquire error = %v, want %v", err, want)
+			}
+			event := receivePoolDestroyContext(t, events)
+			if event.Reason != DestroyReasonAcquireRollback || event.KillOutcome != KillOutcomeKilled || event.SandboxID != "sbx-idle-0" {
+				t.Fatalf("unexpected discard after caller abort: %+v", event)
+			}
+		})
+	}
+}
+
 func TestPoolDestroyerLostLeadershipAfterWarmup(t *testing.T) {
 	ctx := context.Background()
 	server := newMockLifecycleServer(t, newMockExecdServer(t).URL)

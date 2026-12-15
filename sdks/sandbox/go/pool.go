@@ -300,15 +300,17 @@ func (p *DefaultSandboxPool) Acquire(ctx context.Context, opts AcquireOptions) (
 
 		sb, connectErr := p.connectIdle(ctx, takeResult.SandboxID, opts)
 		if connectErr != nil {
-			// Connect / readiness / health-check failed — the idle candidate itself is unusable.
-			// Remove it, best-effort kill, then either retry (RetryNextIdle*) or fall through
-			// (single-shot policies).
+			// Classify at connect failure, before detached cleanup can outlast the caller.
+			reason := DestroyReasonAcquireUnhealthy
+			if ctx.Err() != nil {
+				reason = DestroyReasonAcquireRollback
+			}
 			lastIdleAttemptErr = connectErr
 			// Detached: the caller's ctx may be cancelled, stranding the dead ID.
 			removeCtx, removeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = p.config.StateStore.RemoveIdle(removeCtx, p.config.PoolName, takeResult.SandboxID)
 			removeCancel()
-			go p.killSandboxBestEffort(takeResult.SandboxID, DestroyReasonAcquireUnhealthy, nil)
+			go p.killSandboxBestEffort(takeResult.SandboxID, reason, nil)
 			p.config.Logger.Warn("acquire: idle sandbox connect/health check failed",
 				"pool_name", p.config.PoolName,
 				"sandbox_id", takeResult.SandboxID,
