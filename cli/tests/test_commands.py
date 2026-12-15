@@ -1238,6 +1238,25 @@ class TestFileCat:
         mock_sb.files.read_file.assert_called_once_with("/etc/hostname", encoding="utf-8")
 
 
+@pytest.mark.parametrize("command", ["write", "mkdir", "chmod"])
+@pytest.mark.parametrize("mode", ["0899", "-1", "10000", "6_44", "abc", ""])
+def test_invalid_file_mode_fails_before_reading_or_connecting(command: str, mode: str) -> None:
+    with (
+        patch("opensandbox_cli.main.resolve_config", return_value={}),
+        patch("opensandbox_cli.main.ClientContext.connect_sandbox") as connect,
+    ):
+        result = CliRunner(echo_stdin=True).invoke(
+            cli, ["file", command, "sb-1", "/tmp/test", "--mode", mode], input="unread payload"
+        )
+
+    assert result.exit_code == 2
+    assert "Invalid value for '--mode'" in result.output
+    assert "octal" in result.output
+    assert "unread payload" not in result.output
+    connect.assert_not_called()
+    assert not connect.return_value.files.mock_calls
+
+
 class TestFileWrite:
     def test_write_with_content_flag(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
@@ -1248,18 +1267,21 @@ class TestFileWrite:
         )
         assert result.exit_code == 0
         assert "Written" in result.output
-        mock_sb.files.write_file.assert_called_once()
+        mock_sb.files.write_file.assert_called_once_with(
+            "/tmp/test.txt", "content here", encoding="utf-8"
+        )
 
-    def test_write_parses_permission_mode(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize(("mode", "expected"), [("644", 644), ("0644", 644), ("0", 0)])
+    def test_write_parses_permission_mode(self, runner: CliRunner, mode: str, expected: int) -> None:
         mock_sb = MagicMock()
         result = _invoke(
             runner,
-            ["file", "write", "sb-1", "/tmp/test.txt", "-c", "content here", "--mode", "644"],
+            ["file", "write", "sb-1", "/tmp/test.txt", "-c", "content here", "--mode", mode],
             sandbox=mock_sb,
         )
         assert result.exit_code == 0
         mock_sb.files.write_file.assert_called_once_with(
-            "/tmp/test.txt", "content here", encoding="utf-8", mode=644
+            "/tmp/test.txt", "content here", encoding="utf-8", mode=expected
         )
 
 
@@ -1361,17 +1383,20 @@ class TestFileMkdir:
             {"path": "/tmp/dir1", "status": "created"},
             {"path": "/tmp/dir2", "status": "created"},
         ]
+        entries = mock_sb.files.create_directories.call_args.args[0]
+        assert all("mode" not in entry.model_fields_set for entry in entries)
 
-    def test_mkdir_parses_octal_mode(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize(("mode", "expected"), [("755", 755), ("01777", 1777), ("0", 0)])
+    def test_mkdir_parses_octal_mode(self, runner: CliRunner, mode: str, expected: int) -> None:
         mock_sb = MagicMock()
         result = _invoke(
             runner,
-            ["file", "mkdir", "sb-1", "/tmp/dir1", "--mode", "755"],
+            ["file", "mkdir", "sb-1", "/tmp/dir1", "/tmp/dir2", "--mode", mode],
             sandbox=mock_sb,
         )
         assert result.exit_code == 0
-        entry = mock_sb.files.create_directories.call_args.args[0][0]
-        assert entry.mode == 755
+        entries = mock_sb.files.create_directories.call_args.args[0]
+        assert [entry.mode for entry in entries] == [expected, expected]
 
 
 class TestFileRmdir:
@@ -1414,16 +1439,19 @@ class TestFileInfo:
 
 
 class TestFileChmod:
-    def test_chmod_parses_permission_mode(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize(
+        ("mode", "expected"), [("755", 755), ("0004755", 4755), ("7777", 7777), ("0", 0)]
+    )
+    def test_chmod_parses_permission_mode(self, runner: CliRunner, mode: str, expected: int) -> None:
         mock_sb = MagicMock()
         result = _invoke(
             runner,
-            ["file", "chmod", "sb-1", "/tmp/test.txt", "--mode", "755"],
+            ["file", "chmod", "sb-1", "/tmp/test.txt", "--mode", mode],
             sandbox=mock_sb,
         )
         assert result.exit_code == 0
         entry = mock_sb.files.set_permissions.call_args.args[0][0]
-        assert entry.mode == 755
+        assert entry.mode == expected
 
 
 class TestCommandSeparators:
