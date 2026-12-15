@@ -1960,6 +1960,34 @@ class TestCommandRun:
 
 
 class TestCommandLogs:
+    @pytest.mark.parametrize("cursor", [-1, 2**63])
+    def test_rejects_invalid_cursor_before_connecting(
+        self, runner: CliRunner, cursor: int
+    ) -> None:
+        ctx = _build_mock_client_context()
+        with patch("opensandbox_cli.main.ClientContext", return_value=ctx):
+            result = runner.invoke(
+                cli, ["command", "logs", "sb-1", "exec-1", "--cursor", str(cursor), "-o", "json"]
+            )
+
+        assert result.exit_code == 2
+        assert "--cursor" in result.output
+        ctx.connect_sandbox.assert_not_called()
+
+    @pytest.mark.parametrize("cursor", [0, 2**63 - 1])
+    def test_passes_cursor_bounds_to_sdk(self, runner: CliRunner, cursor: int) -> None:
+        sandbox = MagicMock()
+        read = sandbox.commands.get_background_command_logs
+        read.return_value = CommandLogs(content="", cursor=cursor)
+        result = _invoke(
+            runner,
+            ["command", "logs", "sb-1", "exec-1", "--cursor", str(cursor), "-o", "json"],
+            sandbox=sandbox,
+        )
+
+        assert result.exit_code == 0
+        read.assert_called_once_with("exec-1", cursor=cursor)
+
     def test_table_includes_next_cursor(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
         mock_sb.commands.get_command_status.return_value = CommandStatus(running=False)
