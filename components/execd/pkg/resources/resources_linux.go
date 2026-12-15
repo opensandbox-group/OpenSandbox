@@ -27,9 +27,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/alibaba/opensandbox/execd/pkg/cgroupfs"
 	"github.com/alibaba/opensandbox/execd/pkg/log"
-	"golang.org/x/sys/unix"
 )
 
 // Test-overridable input paths.
