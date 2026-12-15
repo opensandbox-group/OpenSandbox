@@ -76,7 +76,7 @@ func TestCoreMetricsAndResourceFailures(t *testing.T) {
 	ctx := context.Background()
 	RecordHTTPRequest(ctx, "GET", "/files", 200, 1)
 	RecordExecutionDuration(ctx, "run_code", "success", 1)
-	oomKills.Add(ctx, 1)
+	active.Load().oomKills.Add(ctx, 1)
 
 	metrics := collectMetrics(t, reader)
 	wantNames := []string{

@@ -22,7 +22,8 @@ import (
 )
 
 func RecordHTTPRequest(ctx context.Context, method, route string, statusCode int, durationMillis float64) {
-	if httpRequestDuration == nil {
+	m := active.Load()
+	if m == nil {
 		return
 	}
 
@@ -34,11 +35,12 @@ func RecordHTTPRequest(ctx context.Context, method, route string, statusCode int
 	)
 	opt := metric.WithAttributes(attrs...)
 
-	httpRequestDuration.Record(ctx, durationMillis, opt)
+	m.httpRequestDuration.Record(ctx, durationMillis, opt)
 }
 
 func RecordExecutionDuration(ctx context.Context, operation, result string, durationMillis float64) {
-	if executionDuration == nil {
+	m := active.Load()
+	if m == nil {
 		return
 	}
 	attrs := append([]attribute.KeyValue{}, sharedAttrs()...)
@@ -46,7 +48,7 @@ func RecordExecutionDuration(ctx context.Context, operation, result string, dura
 		attribute.String("operation", operation),
 		attribute.String("result", result),
 	)
-	executionDuration.Record(ctx, durationMillis, metric.WithAttributes(attrs...))
+	m.executionDuration.Record(ctx, durationMillis, metric.WithAttributes(attrs...))
 }
 
 func normalizeRoute(route string) string {
