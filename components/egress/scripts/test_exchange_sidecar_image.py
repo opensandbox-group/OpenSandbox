@@ -591,11 +591,10 @@ class ExchangeSidecarRuntime:
             "OPENSANDBOX_EGRESS_RULES": json.dumps(self.policy()),
             "OPENSANDBOX_EGRESS_TOKEN": TOKEN,
             "OPENSANDBOX_EGRESS_SANDBOX_ID": SUBJECT,
-            # Resolver operator env (OSEP-0025): timeout + ES512 signing key dir/kid.
+            # Resolver operator env (OSEP-0025): timeout + ES512 signing key dir (signing.key + kid).
             "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT": "2",
             "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY": "4",
             "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR": "/run/opensandbox/egress-signing",
-            "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID": self.signing_kid,
             "OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_EXTRA_CA": "/run/live-origin/ca.pem",
         }
         if self.profile == "live":
@@ -627,6 +626,9 @@ class ExchangeSidecarRuntime:
                 capture_output=True,
             )
             signing_key.chmod(0o400)
+            signing_kid_file = self.signing_dir / "kid"
+            signing_kid_file.write_text(self.signing_kid, encoding="ascii")
+            signing_kid_file.chmod(0o400)
             # Named volume: macOS bind mounts cannot chmod a unix socket.
             # The test provisions the R4 0710 layout; the stub only chmods
             # directories it creates.

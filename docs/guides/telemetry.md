@@ -81,6 +81,20 @@ Shared attributes: `sandbox_id` (from runtime binding or `OPENSANDBOX_ID`) and o
 | `execd.system.oom.kills` | Counter | `{kill}` | `level` (`local`/`descendant`) | Cgroup OOM kills (also logs victim candidates to `execd` stdout). |
 | `execd.isolation.session.count` | ObservableGauge | — | — | Active [Isolation Sessions](/guides/isolation-sessions). |
 
+### Sandbox pressure in local metrics
+
+`GET /metrics` and `GET /metrics/watch` include optional Linux pressure stall information (PSI) from the same resource snapshot. The values are kernel `avg10` percentages in the range 0–100.
+
+| Field | Time spent stalled |
+| --- | --- |
+| `cpu_some_pressure_avg10` | At least one task waiting for CPU time |
+| `mem_full_pressure_avg10` | All non-idle tasks stalled on memory |
+| `io_full_pressure_avg10` | All non-idle tasks stalled on I/O |
+
+Execd reports pressure for dedicated Linux cgroup v2 containers when it can identify the sandbox's own cgroup at the private mount root. If QoS moves processes into child cgroups, sampling stays at the original sandbox base. CPU and memory limits are optional. Each unavailable value is omitted independently and a measured zero is returned as a number. Pressure is omitted once the container enters runtime binding, including after a rolled-back initialization.
+
+In Go, use `GetMetricsWithPressure` for snapshots or decode `WatchMetrics` event data into `MetricsWithPressure`.
+
 ## Egress sidecar
 
 Configure per-sidecar OTLP export via `[egress].otlp_endpoint` in the server's `config.toml` (or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` on the egress container). Use a **fully qualified domain name or IP** (not a bare single-label service name like `otel-collector`) so the automatic always-allow rule matches without search-domain `NXDOMAIN` failures.

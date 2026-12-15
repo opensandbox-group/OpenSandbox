@@ -110,7 +110,7 @@ type bashSession struct {
 
 	// runPids holds the process group leader (bash) of each active run. Runs may
 	// overlap, so each run adds its pid after cmd.Start() and removes it when
-	// run() returns. close() kills every group still listed.
+	// run() returns. interrupt() and close() kill every group still listed.
 	runPids map[int]struct{}
 
 	// detached holds runs that returned while background jobs still held their
@@ -118,4 +118,8 @@ type bashSession struct {
 	// jobs. The entry goes when the pipe reaches EOF; close() kills the groups
 	// still listed and closes their pipes.
 	detached map[int]*os.File
+
+	// interrupts counts interrupt() calls. A run that sees it change before its
+	// process is tracked was interrupted while starting.
+	interrupts uint64
 }

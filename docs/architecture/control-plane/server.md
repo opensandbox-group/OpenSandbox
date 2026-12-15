@@ -36,7 +36,7 @@ Under `runtime.type = "docker"`, requests route to `DockerSandboxService`. Under
 
 Sandbox creation returns `Pending` without holding HTTP connections open across slow image pulls or pod scheduling; clients await readiness via status polling or SDK helpers. Lifetimes are governed by an **absolute `expiresAt` timestamp** computed from creation (or explicit renewal), rather than a process-local idle timer, ensuring lifetimes remain deterministic and auditable across server restarts and pause/resume cycles.
 
-A sandbox progresses from `Pending` to `Running`, optionally cycles through `Pausing` → `Paused` → `Resuming`, transitions through `Stopping` on deletion, and finishes in `Terminated` (clean exit) or `Failed` (non-zero exit or provisioning error). `resume()` is strictly for `Paused` sandboxes — exited workloads receive replacement sandboxes rather than implicit restarts.
+A sandbox progresses from `Pending` to `Running`, optionally cycles through `Pausing` → `Paused` → `Resuming`, transitions through `Stopping` on deletion, and finishes in `Terminated` (clean exit) or `Failed` (non-zero exit or provisioning error). `resume()` restores a `Paused` sandbox and also supports an explicit retry after a recoverable Kubernetes BatchSandbox resume failure. Exited workloads still require replacement sandboxes.
 
 ### Endpoint resolution as a first-class API
 

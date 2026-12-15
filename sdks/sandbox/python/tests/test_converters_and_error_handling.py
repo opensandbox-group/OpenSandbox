@@ -681,6 +681,25 @@ def test_metrics_converter_preserves_optional_throttling_counters(counters: dict
     }
 
 
+@pytest.mark.parametrize(
+    "pressure",
+    [
+        {},
+        {"cpu_some_pressure_avg10": 0.0, "io_full_pressure_avg10": 7.25},
+        {"cpu_some_pressure_avg10": 21.5, "mem_full_pressure_avg10": 3.125, "io_full_pressure_avg10": 7.25},
+    ],
+)
+def test_metrics_converter_preserves_optional_pressure(pressure: dict[str, float]) -> None:
+    from opensandbox.api.execd.models import Metrics
+
+    raw = {"cpu_count": 1.0, "cpu_used_pct": 2.0, "mem_total_mib": 3.0, "mem_used_mib": 4.0, "timestamp": 5, **pressure}
+    api_metrics = Metrics.from_dict(raw)
+    assert api_metrics.to_dict() == raw
+    metric = MetricsModelConverter.to_sandbox_metrics(api_metrics)
+    fields = ("cpu_some_pressure_avg10", "mem_full_pressure_avg10", "io_full_pressure_avg10")
+    assert {key: value for key, value in metric.model_dump(exclude_none=True).items() if key in fields} == pressure
+
+
 def test_sandbox_model_converter_to_api_create_request_and_renew_tz() -> None:
     from datetime import timezone
 
