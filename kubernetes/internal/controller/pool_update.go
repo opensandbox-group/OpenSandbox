@@ -60,7 +60,12 @@ func (s *recreateUpdateStrategy) Compute(ctx context.Context, updateRevision str
 		podMap[pod.Name] = pod
 	}
 
-	curUnavailable := int32(0)
+	// A deleted Pod disappears from the list before its replacement exists.
+	// Charge that gap against the budget until scale-up restores the minimum.
+	capacity := s.pool.Spec.CapacitySpec
+	allocated := int32(len(pods) - len(idlePods))
+	minimum := min(capacity.PoolMax, max(capacity.PoolMin, allocated+capacity.BufferMin))
+	curUnavailable := max(minimum-int32(len(pods)), 0)
 	for _, pod := range pods {
 		if !utils.IsPodReady(pod) {
 			curUnavailable++
