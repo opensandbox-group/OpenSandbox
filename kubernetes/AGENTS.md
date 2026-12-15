@@ -167,7 +167,7 @@ Always:
 
 - Run `make manifests generate` after changing `apis/` types.
 - Run `make test` after controller or allocator changes.
-- Update CRD YAML, Helm values/templates, Kustomize manifests, and docs together when controller flags or CRD behavior changes.
+- Update CRD YAML, Helm values/templates, and Kustomize manifests together when controller flags or CRD behavior changes; touch `../docs/` only when existing user-facing docs become inaccurate or a genuinely new user/operator feature is added (per root `AGENTS.md`).
 - Add focused regression tests for bug fixes in controller or allocator logic.
 - Keep reconciler logic idempotent — controllers may reconcile the same object concurrently.
 - Preserve annotation backward compatibility; add new fields rather than renaming existing ones.

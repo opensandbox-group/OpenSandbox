@@ -647,6 +647,48 @@ data: {"type":"execution_complete","execution_time":100,"timestamp":167253120100
     }
 
     @Test
+    fun `runInSession rejects EOF without a terminal event`() {
+        val initOnly = """data: {"type":"init","text":"sess-init","timestamp":1}""" + "\n\n"
+        val partialFrames =
+            listOf(
+                """data: {"type":"init","text":"sess-part","timestamp":1}""",
+                """data: {"type":"stdout","text":"part-1","timestamp":2}""",
+                """data: {"type":"stdout","text":"part-2","timestamp":3}""",
+            )
+        val partialStdout = partialFrames.joinToString("\n\n") + "\n\n"
+        val cases =
+            listOf(
+                "" to emptyList<String>(),
+                initOnly to emptyList<String>(),
+                partialStdout to listOf("part-1", "part-2"),
+            )
+
+        for ((index, case) in cases.withIndex()) {
+            val (body, expectedStdout) = case
+            mockWebServer.enqueue(MockResponse().setResponseCode(200).setBody(body))
+            val seenStdout = mutableListOf<String>()
+            val handlers =
+                ExecutionHandlers.builder()
+                    .onStdout { seenStdout.add(it.text) }
+                    .build()
+            val request =
+                RunInSessionRequest.builder()
+                    .command("export X=1")
+                    .handlers(handlers)
+                    .build()
+
+            val error =
+                assertThrows<SandboxException> {
+                    commandsAdapter.runInSession("sess-matrix", request)
+                }
+
+            assertEquals("COMMAND_STREAM_INCOMPLETE", error.error.code)
+            assertEquals(expectedStdout, seenStdout)
+            assertEquals(index + 1, mockWebServer.requestCount)
+        }
+    }
+
+    @Test
     fun `deleteSession should use generated api`() {
         mockWebServer.enqueue(
             MockResponse()

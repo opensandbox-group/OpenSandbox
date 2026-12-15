@@ -19,7 +19,7 @@
     "readiness_poll_ms": 10,
     "nodes": [
       {
-        "name": "ap-southeast-1.10.79.205.203",
+        "name": "ack-node-1",
         "kernel_version": "5.10.134-19.6.1.lifsea8.x86_64",
         "os_image": "Alibaba Cloud Linux Lifsea (ContainerOS) 3",
         "container_runtime": "containerd://2.1.9",
@@ -31,7 +31,7 @@
         "spill_dir_available": false
       },
       {
-        "name": "ap-southeast-1.10.79.205.204",
+        "name": "ack-node-2",
         "kernel_version": "5.10.134-19.6.1.lifsea8.x86_64",
         "os_image": "Alibaba Cloud Linux Lifsea (ContainerOS) 3",
         "container_runtime": "containerd://2.1.9",
@@ -1615,22 +1615,22 @@
           "proxy_rss_mib": 104.140625,
           "load_1m": 2.49,
           "per_node_mem_available_mib": {
-            "ap-southeast-1.10.79.205.203": 756575.0546875,
-            "ap-southeast-1.10.79.205.204": 761029.87890625
+            "ack-node-1": 756575.0546875,
+            "ack-node-2": 761029.87890625
           },
           "per_node_slab_mib": {
-            "ap-southeast-1.10.79.205.203": 8174.3125,
-            "ap-southeast-1.10.79.205.204": 5374.140625
+            "ack-node-1": 8174.3125,
+            "ack-node-2": 5374.140625
           },
           "per_node_sunreclaim_mib": {
-            "ap-southeast-1.10.79.205.203": 2679.75390625,
-            "ap-southeast-1.10.79.205.204": 1418.234375
+            "ack-node-1": 2679.75390625,
+            "ack-node-2": 1418.234375
           }
         },
         "batch_create_concurrency": 32,
         "distinct_node_count": 1,
         "distinct_nodes": [
-          "ap-southeast-1.10.79.205.203"
+          "ack-node-1"
         ],
         "early_stopped": false,
         "max_batch_failure_rate": 0.05,
@@ -2254,7 +2254,7 @@
       "extra": {
         "aggressor_count": 1,
         "aggressor_nodes": [
-          "ap-southeast-1.10.79.205.203"
+          "ack-node-1"
         ],
         "aggressor_ratio": 0.1,
         "baseline_failure_rate": 0,
@@ -2281,7 +2281,7 @@
         ],
         "victim_count": 9,
         "victim_nodes": [
-          "ap-southeast-1.10.79.205.203"
+          "ack-node-1"
         ]
       }
     },
@@ -2506,8 +2506,8 @@
       ],
       "extra": {
         "cross_node": {
-          "after_node": "ap-southeast-1.10.79.205.204",
-          "before_node": "ap-southeast-1.10.79.205.203",
+          "after_node": "ack-node-2",
+          "before_node": "ack-node-1",
           "boot_gap_ms": 815.102,
           "cross_node_ok": true,
           "first_ping_ms": 883.353,
@@ -2519,51 +2519,51 @@
             "cold_cache_evicted": true,
             "cold_first_ping_ms": 1489.156,
             "cold_marker_verified": true,
-            "cold_node": "ap-southeast-1.10.79.205.204",
+            "cold_node": "ack-node-2",
             "dirty_upper_mib": 0,
             "post_capture_source_ok": true,
             "snapshot_create_ms": 1030.071,
             "snapshot_id": "93436038-7bfd-4e7f-8ee4-ea78be2e1deb",
-            "source_node": "ap-southeast-1.10.79.205.203",
+            "source_node": "ack-node-1",
             "source_pause_stall_ms": 42.667,
             "warm_boot_gap_ms": 824.0200000000001,
             "warm_first_ping_ms": 886.402,
             "warm_marker_verified": true,
-            "warm_node": "ap-southeast-1.10.79.205.204"
+            "warm_node": "ack-node-2"
           },
           {
             "cold_boot_gap_ms": 1352.2250000000001,
             "cold_cache_evicted": true,
             "cold_first_ping_ms": 1586.553,
             "cold_marker_verified": true,
-            "cold_node": "ap-southeast-1.10.79.205.203",
+            "cold_node": "ack-node-1",
             "dirty_upper_mib": 16,
             "post_capture_source_ok": true,
             "snapshot_create_ms": 1036.178,
             "snapshot_id": "c73c3151-8f3d-4d1b-b7a7-1ce3d433a1ea",
-            "source_node": "ap-southeast-1.10.79.205.204",
+            "source_node": "ack-node-2",
             "source_pause_stall_ms": 42.284,
             "warm_boot_gap_ms": 828.042,
             "warm_first_ping_ms": 894.123,
             "warm_marker_verified": true,
-            "warm_node": "ap-southeast-1.10.79.205.204"
+            "warm_node": "ack-node-2"
           },
           {
             "cold_boot_gap_ms": 1291.031,
             "cold_cache_evicted": true,
             "cold_first_ping_ms": 1471.032,
             "cold_marker_verified": true,
-            "cold_node": "ap-southeast-1.10.79.205.204",
+            "cold_node": "ack-node-2",
             "dirty_upper_mib": 256,
             "post_capture_source_ok": true,
             "snapshot_create_ms": 2045.408,
             "snapshot_id": "f9576b58-54f6-484e-abe7-0f85ef476613",
-            "source_node": "ap-southeast-1.10.79.205.204",
+            "source_node": "ack-node-2",
             "source_pause_stall_ms": 342.281,
             "warm_boot_gap_ms": 813.6099999999999,
             "warm_first_ping_ms": 884.579,
             "warm_marker_verified": true,
-            "warm_node": "ap-southeast-1.10.79.205.204"
+            "warm_node": "ack-node-2"
           }
         ],
         "fanout": [

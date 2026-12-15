@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/alibaba/opensandbox/execd/pkg/isolation"
 	"github.com/alibaba/opensandbox/execd/pkg/log"
 	"github.com/alibaba/opensandbox/execd/pkg/runtime"
 	"github.com/alibaba/opensandbox/execd/pkg/vfs"
@@ -96,6 +97,14 @@ func (c *IsolatedSessionController) SearchFiles() {
 	path := c.ctx.Query("path")
 	if path == "" {
 		c.RespondError(http.StatusBadRequest, model.ErrorCodeMissingQuery, "missing query parameter 'path'")
+		return
+	}
+	if _, err := mv.Stat(path); err != nil {
+		if os.IsNotExist(err) {
+			c.RespondError(http.StatusNotFound, model.ErrorCodeFileNotFound, err.Error())
+		} else {
+			c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
+		}
 		return
 	}
 
@@ -315,6 +324,12 @@ func (c *IsolatedSessionController) UploadFile() {
 
 		if _, err := mv.WriteFileReader(filePath, file, perm); err != nil {
 			file.Close()
+			// A directory or FIFO at the path is the caller's mistake, as on
+			// the non-isolated upload route.
+			if errors.Is(err, isolation.ErrNotRegularFile) {
+				c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidFileMetadata, err.Error())
+				return
+			}
 			c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
 			return
 		}
@@ -431,6 +446,23 @@ func (c *IsolatedSessionController) ReplaceContent() {
 	}
 
 	for file, item := range request {
+		info, err := mv.Stat(file)
+		if err != nil {
+			if os.IsNotExist(err) {
+				c.RespondError(http.StatusNotFound, model.ErrorCodeFileNotFound, err.Error())
+			} else {
+				c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
+			}
+			return
+		}
+		// The overlay view reports a lower-layer symlink without following it;
+		// the read below goes through it as before.
+		if mode := info.Mode().Type(); mode != 0 && mode != os.ModeSymlink {
+			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
+				fmt.Sprintf("path is not a regular file: %s", file))
+			return
+		}
+
 		data, err := mv.ReadFile(file)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -449,12 +481,7 @@ func (c *IsolatedSessionController) ReplaceContent() {
 		}
 
 		newContent := strings.ReplaceAll(contentStr, item.Old, item.New)
-		origInfo, _ := mv.Stat(file)
-		perm := os.FileMode(0o644)
-		if origInfo != nil {
-			perm = origInfo.Mode().Perm()
-		}
-		if err := mv.WriteFile(file, []byte(newContent), perm); err != nil {
+		if err := mv.WriteFile(file, []byte(newContent), info.Mode().Perm()); err != nil {
 			c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
 			return
 		}

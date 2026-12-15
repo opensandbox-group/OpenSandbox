@@ -27,6 +27,33 @@ def _ep(addr: str) -> SandboxEndpoint:
     return SandboxEndpoint(endpoint=addr, headers={})
 
 
+@pytest.mark.parametrize("cache_type", [EndpointCache, AsyncEndpointCache])
+@pytest.mark.parametrize("replace", [False, True])
+def test_cache_entries_are_isolated(
+    cache_type: type[EndpointCache] | type[AsyncEndpointCache], replace: bool
+) -> None:
+    cache = cache_type(maxsize=10, ttl=60.0)
+    key = ("sb-1", 8080, False)
+    if replace:
+        cache.put(key, _ep("old"))
+    original = SandboxEndpoint(
+        endpoint="host:8080", headers={"X-Route": "original"}, origin="origin"
+    )
+    cache.put(key, original)
+    original.endpoint = "caller:8080"
+    original.headers["X-Route"] = "caller"
+    original.origin = "caller"
+
+    for _ in range(2):
+        result = cache.get(key)
+        assert result == SandboxEndpoint(
+            endpoint="host:8080", headers={"X-Route": "original"}, origin="origin"
+        )
+        result.endpoint = "changed:8080"
+        result.headers.clear()
+        result.origin = "changed"
+
+
 class TestEndpointCacheSync:
     def test_get_put(self):
         c = EndpointCache(maxsize=10, ttl=60.0)
@@ -92,6 +119,11 @@ class TestEndpointCacheSync:
 
         assert fetch_count[0] == 1
         assert all(r.endpoint == "result" for r in results)
+        for result in results:
+            assert result == _ep("result")
+            result.endpoint = "caller"
+            result.headers["X-Route"] = "caller"
+        assert c.get(key) == _ep("result")
 
     def test_get_or_fetch_cache_hit(self):
         c = EndpointCache(maxsize=10, ttl=60.0)
@@ -106,6 +138,9 @@ class TestEndpointCacheSync:
         result = c.get_or_fetch(key, fetch)
         assert result.endpoint == "cached"
         assert fetch_count[0] == 0
+        result.endpoint = "caller"
+        result.headers["X-Route"] = "caller"
+        assert c.get_or_fetch(key, fetch) == _ep("cached")
 
     @pytest.mark.parametrize("other_cached", [False, True])
     def test_unrelated_invalidation_preserves_inflight_cache_fill(self, other_cached):
@@ -263,6 +298,11 @@ class TestAsyncEndpointCache:
         results = await asyncio.gather(*[c.get_or_fetch(key, fetch) for _ in range(5)])
         assert fetch_count[0] == 1
         assert all(r.endpoint == "result" for r in results)
+        for result in results:
+            assert result == _ep("result")
+            result.endpoint = "caller"
+            result.headers["X-Route"] = "caller"
+        assert await c.get_or_fetch(key, fetch) == _ep("result")
 
     @pytest.mark.asyncio
     async def test_get_or_fetch_error(self, caplog):
