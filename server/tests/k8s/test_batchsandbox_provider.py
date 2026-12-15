@@ -3167,6 +3167,24 @@ spec:
         assert result["reason"] == "RUNNING"
         assert result["message"] == "Sandbox is running"
 
+    @pytest.mark.parametrize("endpoints", ["", "not-json", "[]", '[null]'])
+    def test_get_status_ready_pod_with_invalid_endpoints_is_not_running(self, endpoints):
+        """Readiness alone must not expose a sandbox before an endpoint IP exists."""
+        provider = BatchSandboxProvider(MagicMock())
+        workload = {
+            "status": {"phase": "Succeed", "replicas": 1, "ready": 1, "allocated": 1},
+            "metadata": {
+                "creationTimestamp": "2025-12-24T10:00:00Z",
+                "annotations": {"sandbox.opensandbox.io/endpoints": endpoints},
+            },
+        }
+
+        result = provider.get_status(workload)
+
+        assert result["state"] == "Pending"
+        assert result["reason"] == "POD_SCHEDULED"
+        assert "waiting for IP" in result["message"]
+
     def test_get_status_completed_phase_maps_to_terminated_state(self):
         """A workload whose main container exited 0 is terminal, not running."""
         provider = BatchSandboxProvider(MagicMock())
