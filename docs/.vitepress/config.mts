@@ -372,6 +372,7 @@ export default withMermaid(defineConfig({
           items: [
             { text: "Code Interpreter", link: "/examples/code-interpreter" },
             { text: "Scheduled Client Pool", link: "/examples/client-pool-schedule" },
+            { text: "BatchSandbox Pool Budget Replay", link: "/examples/batchsandbox-pool-budget-replay" },
             { text: "AIO Sandbox", link: "/examples/aio-sandbox" },
             { text: "Agent Sandbox", link: "/examples/agent-sandbox" },
             { text: "Agentgateway Egress", link: "/examples/agentgateway-egress" },

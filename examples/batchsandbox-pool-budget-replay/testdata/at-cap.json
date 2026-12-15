@@ -1,0 +1,12 @@
+{
+  "horizon_seconds": 21600,
+  "warmup_seconds": 3600,
+  "requests": [
+    {"arrival_seconds": 0, "replicas": 2, "hold_seconds": 7200},
+    {"arrival_seconds": 3600, "replicas": 1, "hold_seconds": 7200}
+  ],
+  "candidates": [
+    {"bufferMin": 2, "poolMax": 2},
+    {"bufferMin": 2, "poolMax": 3}
+  ]
+}
