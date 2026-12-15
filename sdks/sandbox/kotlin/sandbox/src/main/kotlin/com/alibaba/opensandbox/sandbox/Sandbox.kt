@@ -26,6 +26,7 @@ import com.alibaba.opensandbox.sandbox.domain.models.diagnostics.DiagnosticConte
 import com.alibaba.opensandbox.sandbox.domain.models.execd.DEFAULT_EGRESS_PORT
 import com.alibaba.opensandbox.sandbox.domain.models.execd.DEFAULT_EXECD_PORT
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialProxyConfig
+import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.EgressRouting
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.IdlePolicy
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.NetworkPolicy
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.NetworkRule
@@ -253,11 +254,17 @@ class Sandbox internal constructor(
                 // (fsb golden images, including snapshot restores) have no egress sidecar,
                 // so their egress policy is routed through the lifecycle control plane.
                 val sandboxOrigin = execdEndpoint.origin ?: origin
+                val usesControlPlaneEgress =
+                    sandboxOrigin == SandboxOrigin.TEMPLATE ||
+                        execdEndpoint.egressRouting.equals(EgressRouting.CONTROL_PLANE, ignoreCase = true)
                 val egressStack =
-                    if (sandboxOrigin == SandboxOrigin.TEMPLATE) {
+                    if (usesControlPlaneEgress) {
                         logger.info(
-                            "Sandbox {} is template-backed; routing egress policy through the lifecycle control plane",
+                            "Sandbox {} uses control-plane egress routing (origin={}, egressRouting={}); " +
+                                "routing egress policy through the lifecycle control plane",
                             sandboxId,
+                            sandboxOrigin,
+                            execdEndpoint.egressRouting,
                         )
                         factory.createNetworkPolicyStack(sandboxId)
                     } else {

@@ -25,6 +25,8 @@ from opensandbox_server.api.schema import (
     Endpoint,
     ListSandboxesRequest,
     ListSandboxesResponse,
+    NetworkPolicy,
+    NetworkRule,
     PatchSandboxMetadataRequest,
     RenewSandboxExpirationRequest,
     RenewSandboxExpirationResponse,
@@ -252,3 +254,23 @@ class SandboxService(ABC):
                 or signed routes are not supported by the runtime/configuration.
         """
         pass
+
+    def uses_control_plane_egress_routing(self, sandbox_id: str) -> bool:
+        """Whether runtime egress policy operations route through the control plane instead of sidecar 18080."""
+        return False
+
+    def get_network_policy(self, sandbox_id: str) -> dict:
+        """Return the current network policy when control-plane egress routing is enabled."""
+        raise NotImplementedError("Control-plane network policy is not supported by this backend")
+
+    def replace_network_policy(self, sandbox_id: str, policy: NetworkPolicy) -> dict:
+        """Replace the network policy when control-plane egress routing is enabled."""
+        raise NotImplementedError("Control-plane network policy is not supported by this backend")
+
+    def patch_network_policy(self, sandbox_id: str, rules: list[NetworkRule]) -> dict:
+        """Patch network policy rules when control-plane egress routing is enabled."""
+        raise NotImplementedError("Control-plane network policy is not supported by this backend")
+
+    def delete_network_policy_rules(self, sandbox_id: str, targets: list[str]) -> dict:
+        """Delete network policy rules by target when control-plane egress routing is enabled."""
+        raise NotImplementedError("Control-plane network policy is not supported by this backend")

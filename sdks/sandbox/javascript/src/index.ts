@@ -94,7 +94,7 @@ export type {
   SandboxMetadataPatch,
   Volume,
 } from "./models/sandboxes.js";
-export { SandboxOrigin } from "./models/sandboxes.js";
+export { EgressRouting, SandboxOrigin } from "./models/sandboxes.js";
 
 export type {
   CreateTemplateRequest,

@@ -556,3 +556,125 @@ func TestSandbox_SidecarEgressUntouchedForImageOrigin(t *testing.T) {
 	_, err := sb.PatchEgressRules(context.Background(), []NetworkRule{{Action: "allow", Target: "api.example.com"}})
 	require.NoErrorf(t, err, "PatchEgressRules")
 }
+
+func TestEndpoint_EgressRoutingHeaderCapturedAndCached(t *testing.T) {
+	_, client := newLifecycleServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.Path, "/endpoints/") {
+			assert.Fail(t, fmt.Sprintf("expected an endpoint lookup, got %s", r.URL.Path))
+		}
+		w.Header().Set(EgressRoutingHeader, string(EgressRoutingControlPlane))
+		jsonResponse(w, http.StatusOK, Endpoint{Endpoint: "http://127.0.0.1:8080"})
+	})
+
+	got, err := client.GetEndpoint(context.Background(), "sbx-cp", DefaultExecdPort, nil)
+	require.NoErrorf(t, err, "GetEndpoint (fresh)")
+	require.Equal(t, SandboxOrigin(""), got.Origin)
+	require.Equal(t, EgressRoutingControlPlane, got.EgressRouting)
+
+	cached, err := client.GetEndpoint(context.Background(), "sbx-cp", DefaultExecdPort, nil)
+	require.NoErrorf(t, err, "GetEndpoint (cached)")
+	require.Equal(t, SandboxOrigin(""), cached.Origin)
+	require.Equal(t, EgressRoutingControlPlane, cached.EgressRouting)
+
+	signed, err := client.GetSignedEndpoint(context.Background(), "sbx-cp", DefaultExecdPort, 12345)
+	require.NoErrorf(t, err, "GetSignedEndpoint")
+	require.Equal(t, SandboxOrigin(""), signed.Origin)
+	require.Equal(t, EgressRoutingControlPlane, signed.EgressRouting)
+}
+
+func TestSandbox_ControlPlaneEgressRoutingWithoutTemplateOrigin(t *testing.T) {
+	var calls []string
+	var mu sync.Mutex
+	record := func(s string) {
+		mu.Lock()
+		calls = append(calls, s)
+		mu.Unlock()
+	}
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes":
+			jsonResponse(w, http.StatusCreated, SandboxInfo{
+				ID:        "sbx-cp",
+				Status:    SandboxStatus{State: StateRunning},
+				CreatedAt: time.Now().UTC(),
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sandboxes/sbx-cp":
+			jsonResponse(w, http.StatusOK, SandboxInfo{
+				ID:        "sbx-cp",
+				Status:    SandboxStatus{State: StateRunning},
+				CreatedAt: time.Now().UTC(),
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sandboxes/sbx-cp/endpoints/44772":
+			record("endpoint-44772")
+			w.Header().Set(EgressRoutingHeader, string(EgressRoutingControlPlane))
+			jsonResponse(w, http.StatusOK, Endpoint{Endpoint: srv.URL})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sandboxes/sbx-cp/endpoints/18080":
+			record("UNEXPECTED-18080")
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sandboxes/sbx-cp/networkpolicy":
+			record("get-policy")
+			jsonResponse(w, http.StatusOK, PolicyStatusResponse{
+				Status: "ok",
+				Policy: &NetworkPolicy{DefaultAction: "deny"},
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1/sandboxes/sbx-cp/networkpolicy":
+			record("patch-policy")
+			jsonResponse(w, http.StatusOK, PolicyStatusResponse{Status: "ok"})
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/sandboxes/sbx-cp/networkpolicy":
+			record("delete-policy")
+			jsonResponse(w, http.StatusOK, PolicyStatusResponse{Status: "ok"})
+		default:
+			record("UNEXPECTED-" + r.Method + "-" + r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := ConnectionConfig{Domain: srv.URL, DisableMetrics: true}
+
+	created, err := CreateSandbox(context.Background(), cfg, SandboxCreateOptions{
+		Image:           "python:3.11",
+		SkipHealthCheck: true,
+	})
+	require.NoErrorf(t, err, "CreateSandbox")
+	require.Equal(t, SandboxOriginUnknown, created.Origin())
+
+	connected, err := ConnectSandbox(context.Background(), cfg, "sbx-cp")
+	require.NoErrorf(t, err, "ConnectSandbox")
+	require.Equal(t, SandboxOriginUnknown, connected.Origin())
+
+	_, err = connected.GetEgressPolicy(context.Background())
+	require.NoErrorf(t, err, "GetEgressPolicy")
+	_, err = connected.PatchEgressRules(context.Background(), []NetworkRule{{Action: "allow", Target: "api.example.com"}})
+	require.NoErrorf(t, err, "PatchEgressRules")
+	_, err = connected.DeleteEgressRules(context.Background(), []string{"api.example.com"})
+	require.NoErrorf(t, err, "DeleteEgressRules")
+
+	_, err = connected.CredentialVault(context.Background())
+	require.Error(t, err)
+	if !strings.Contains(err.Error(), "control-plane-egress") {
+		assert.Fail(t, fmt.Sprintf("expected control-plane-egress error, got %v", err))
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, c := range calls {
+		if strings.HasPrefix(c, "UNEXPECTED") {
+			assert.Fail(t, fmt.Sprintf("unexpected call: %s", c))
+		}
+	}
+	for _, want := range []string{"get-policy", "patch-policy", "delete-policy"} {
+		found := false
+		for _, c := range calls {
+			if c == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			assert.Fail(t, fmt.Sprintf("expected %q in calls %v", want, calls))
+		}
+	}
+}

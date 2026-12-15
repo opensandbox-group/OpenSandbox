@@ -65,6 +65,16 @@ object SandboxOrigin {
 }
 
 /**
+ * Egress policy routing mode declared by the lifecycle server via `OPEN-SANDBOX-EGRESS-ROUTING`.
+ */
+object EgressRouting {
+    /** Wire name of the server response header declaring egress policy routing. */
+    const val HEADER_NAME = "OPEN-SANDBOX-EGRESS-ROUTING"
+
+    const val CONTROL_PLANE = "control-plane"
+}
+
+/**
  * Build-time readiness probe configuration for a template.
  *
  * @property probe Readiness probe expression, e.g. `tcp://127.0.0.1:44772` or `cmd://<command>`

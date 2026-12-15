@@ -29,6 +29,7 @@ from opensandbox_server.api.schema import (
     Endpoint,
     ImageSpec,
     NetworkPolicy,
+    NetworkRule,
     PlatformSpec,
     Volume,
 )
@@ -94,13 +95,16 @@ class WorkloadProvider(ABC):
         annotations: Optional[Dict[str, str]] = None,
         resource_requests: Optional[Dict[str, str]] = None,
         egress_signing_private_pem: Optional[str] = None,
+        network_policy: Optional[NetworkPolicy] = None,
     ) -> Dict[str, Any]:
         """
         Create a new workload resource, raising ApiException on failure.
 
         ``expires_at=None`` means no TTL (manual cleanup). ``resource_requests``
         defaults to ``resource_limits`` when omitted. ``egress_settings`` is None
-        when no egress policy enforcement is needed. ``extensions`` is a general
+        when no egress policy enforcement is needed or when
+        ``manages_network_policy()`` is True (in which case ``network_policy``
+        carries the create-time policy directly). ``extensions`` is a general
         field for provider extras (e.g. ``poolRef`` for pool-based creation,
         where ``image_spec`` and ``entrypoint`` may be ``None``).
         """
@@ -279,6 +283,32 @@ class WorkloadProvider(ABC):
         this method to return True.
         """
         return False
+
+    def manages_network_policy(self) -> bool:
+        """Whether this provider enforces networkPolicy natively without an egress sidecar."""
+        return False
+
+    def get_network_policy(self, sandbox_id: str, namespace: str) -> Dict[str, Any]:
+        """Return the active network policy when ``manages_network_policy()`` is True."""
+        raise NotImplementedError("Network policy management is not supported by this provider")
+
+    def replace_network_policy(
+        self, sandbox_id: str, namespace: str, policy: NetworkPolicy
+    ) -> Dict[str, Any]:
+        """Replace the network policy when ``manages_network_policy()`` is True."""
+        raise NotImplementedError("Network policy management is not supported by this provider")
+
+    def patch_network_policy(
+        self, sandbox_id: str, namespace: str, rules: List[NetworkRule]
+    ) -> Dict[str, Any]:
+        """Patch network policy rules when ``manages_network_policy()`` is True."""
+        raise NotImplementedError("Network policy management is not supported by this provider")
+
+    def delete_network_policy_rules(
+        self, sandbox_id: str, namespace: str, targets: List[str]
+    ) -> Dict[str, Any]:
+        """Delete network policy rules by target when ``manages_network_policy()`` is True."""
+        raise NotImplementedError("Network policy management is not supported by this provider")
 
     def legacy_resource_name(self, sandbox_id: str) -> str:
         """

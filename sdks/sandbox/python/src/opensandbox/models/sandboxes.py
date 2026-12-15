@@ -1092,6 +1092,14 @@ class SandboxEndpoint(BaseModel):
             "None when the server does not send it."
         ),
     )
+    egress_routing: str | None = Field(
+        default=None,
+        description=(
+            "Egress policy routing mode taken from the server's "
+            "OPEN-SANDBOX-EGRESS-ROUTING response header (see EgressRouting). "
+            "None when the server does not send it."
+        ),
+    )
 
     def build_request_headers(
         self,
@@ -1349,6 +1357,26 @@ class SandboxOrigin:
     @classmethod
     def values(cls) -> set[str]:
         """Returns a set of all known source values."""
+        return {
+            v for k, v in cls.__dict__.items() if k.isupper() and not k.startswith("_")
+        }
+
+
+class EgressRouting:
+    """Server-declared routing mode for egress policy operations.
+
+    When the lifecycle endpoint lookup response includes
+    ``OPEN-SANDBOX-EGRESS-ROUTING: control-plane``, egress policy operations
+    go through the lifecycle control plane (``/sandboxes/{sandboxId}/networkpolicy``)
+    instead of a sandbox-side egress sidecar on port 18080, independently of
+    ``SandboxOrigin``.
+    """
+
+    CONTROL_PLANE = "control-plane"
+
+    @classmethod
+    def values(cls) -> set[str]:
+        """Returns a set of all known routing values."""
         return {
             v for k, v in cls.__dict__.items() if k.isupper() and not k.startswith("_")
         }

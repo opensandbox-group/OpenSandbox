@@ -1236,3 +1236,91 @@ async def test_create_snapshot_restore_reports_template_origin_via_server_header
 
     assert sandbox.origin == SandboxOrigin.TEMPLATE
     assert factory.policy_service_ids == ["fsb-restored"]
+
+
+@pytest.mark.asyncio
+async def test_control_plane_egress_routing_without_template_origin_on_create_connect_resume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opensandbox.models.sandboxes import EgressRouting
+
+    class _CreateResponse:
+        id = "sbx-cp"
+
+    class _SandboxServiceControlPlaneStub:
+        def __init__(self) -> None:
+            self.endpoint_ports: list[int] = []
+            self.resumed_ids: list[str] = []
+
+        async def create_sandbox(self, **_kwargs):
+            return _CreateResponse()
+
+        async def resume_sandbox(self, sandbox_id: str) -> None:
+            self.resumed_ids.append(sandbox_id)
+
+        async def get_sandbox_endpoint(
+            self, _sandbox_id, port: int, _use_server_proxy: bool = False
+        ):
+            self.endpoint_ports.append(port)
+            return SandboxEndpoint(
+                endpoint=f"sbx.internal:{port}",
+                origin=None,
+                egress_routing=EgressRouting.CONTROL_PLANE,
+            )
+
+        async def kill_sandbox(self, _sandbox_id: str) -> None:
+            return None
+
+    class _FactoryStub:
+        def __init__(self, _connection_config: ConnectionConfig) -> None:
+            self.service = _SandboxServiceControlPlaneStub()
+            self.policy_service_ids: list[str] = []
+
+        def create_sandbox_service(self):
+            return self.service
+
+        def create_filesystem_service(self, _endpoint):
+            return _Noop()
+
+        def create_command_service(self, _endpoint):
+            return _Noop()
+
+        def create_health_service(self, _endpoint):
+            return _Noop()
+
+        def create_metrics_service(self, _endpoint):
+            return _Noop()
+
+        def create_egress_service(self, _endpoint):
+            raise AssertionError("sidecar egress must not be constructed")
+
+        def create_network_policy_service(self, sandbox_id: str):
+            self.policy_service_ids.append(sandbox_id)
+            return _Noop()
+
+        def create_diagnostics_service(self):
+            return _DiagnosticsServiceStub()
+
+        def create_isolated_session_service(self, endpoint: SandboxEndpoint):
+            return _Noop()
+
+    create_factory = _FactoryStub(ConnectionConfig())
+    monkeypatch.setattr("opensandbox.sandbox.AdapterFactory", lambda _c: create_factory)
+    created = await Sandbox.create("python:3.11", skip_health_check=True)
+    assert created.origin == SandboxOrigin.UNKNOWN
+    assert create_factory.policy_service_ids == ["sbx-cp"]
+
+    connect_factory = _FactoryStub(ConnectionConfig())
+    monkeypatch.setattr("opensandbox.sandbox.AdapterFactory", lambda _c: connect_factory)
+    connected = await Sandbox.connect("sbx-cp", skip_health_check=True)
+    assert connected.origin == SandboxOrigin.UNKNOWN
+    assert connect_factory.service.endpoint_ports == [DEFAULT_EXECD_PORT]
+    assert connect_factory.policy_service_ids == ["sbx-cp"]
+
+    resume_factory = _FactoryStub(ConnectionConfig())
+    monkeypatch.setattr("opensandbox.sandbox.AdapterFactory", lambda _c: resume_factory)
+    resumed = await Sandbox.resume("sbx-cp", skip_health_check=True)
+    assert resumed.origin == SandboxOrigin.UNKNOWN
+    assert resume_factory.service.resumed_ids == ["sbx-cp"]
+    assert resume_factory.service.endpoint_ports == [DEFAULT_EXECD_PORT]
+    assert resume_factory.policy_service_ids == ["sbx-cp"]

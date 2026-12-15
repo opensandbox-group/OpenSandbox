@@ -16,7 +16,10 @@ import type { LifecycleClient } from "../openapi/lifecycleClient.js";
 import { throwOnOpenApiFetchError } from "./openapiError.js";
 import type { paths as LifecyclePaths } from "../api/lifecycle.js";
 import { EndpointCache } from "../core/endpointCache.js";
-import { OPEN_SANDBOX_ORIGIN_HEADER } from "../core/constants.js";
+import {
+  OPEN_SANDBOX_EGRESS_ROUTING_HEADER,
+  OPEN_SANDBOX_ORIGIN_HEADER,
+} from "../core/constants.js";
 import type {
   Sandboxes,
 } from "../services/sandboxes.js";
@@ -529,6 +532,8 @@ export class SandboxesAdapter implements Sandboxes {
     return {
       ...(ok as unknown as Endpoint),
       origin: response.headers.get(OPEN_SANDBOX_ORIGIN_HEADER) ?? undefined,
+      egressRouting:
+        response.headers.get(OPEN_SANDBOX_EGRESS_ROUTING_HEADER) ?? undefined,
     };
   }
 
@@ -552,6 +557,8 @@ export class SandboxesAdapter implements Sandboxes {
     return {
       ...(ok as unknown as Endpoint),
       origin: response.headers.get(OPEN_SANDBOX_ORIGIN_HEADER) ?? undefined,
+      egressRouting:
+        response.headers.get(OPEN_SANDBOX_EGRESS_ROUTING_HEADER) ?? undefined,
     };
   }
 }

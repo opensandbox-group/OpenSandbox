@@ -332,10 +332,14 @@ public sealed class Sandbox : IAsyncDisposable
             cancellationToken).ConfigureAwait(false);
     }
 
+    private static bool UsesControlPlaneEgress(string effectiveOrigin, string? egressRouting) =>
+        effectiveOrigin == SandboxOrigin.Template
+        || string.Equals(egressRouting, EgressRouting.ControlPlane, StringComparison.OrdinalIgnoreCase);
+
     /// <summary>
     /// Shared create flow: create the remote sandbox, resolve the execd endpoint,
     /// attach services (routing egress through the lifecycle control plane for
-    /// template-backed sandboxes) and verify readiness.
+    /// template-backed or control-plane-routed sandboxes) and verify readiness.
     /// </summary>
     private static async Task<Sandbox> LaunchAsync(
         CreateSandboxRequest request,
@@ -430,11 +434,13 @@ public sealed class Sandbox : IAsyncDisposable
             var effectiveOrigin = endpoint.Origin ?? origin;
             IEgress egress;
             ICredentialVault? credentialVault = null;
-            if (effectiveOrigin == SandboxOrigin.Template)
+            if (UsesControlPlaneEgress(effectiveOrigin, endpoint.EgressRouting))
             {
                 logger.LogInformation(
-                    "Sandbox {SandboxId} is template-backed; routing egress policy through the lifecycle control plane",
-                    sandboxId);
+                    "Sandbox {SandboxId} uses control-plane egress routing (origin={Origin}, egressRouting={EgressRouting}); routing egress policy through the lifecycle control plane",
+                    sandboxId,
+                    effectiveOrigin,
+                    endpoint.EgressRouting);
                 var policyStack = factory.CreateNetworkPolicyStack(new CreateNetworkPolicyStackOptions
                 {
                     ConnectionConfig = connectionConfig,
@@ -605,11 +611,13 @@ public sealed class Sandbox : IAsyncDisposable
             var origin = endpoint.Origin ?? SandboxOrigin.Unknown;
             IEgress egress;
             ICredentialVault? credentialVault;
-            if (origin == SandboxOrigin.Template)
+            if (UsesControlPlaneEgress(origin, endpoint.EgressRouting))
             {
                 logger.LogInformation(
-                    "Sandbox {SandboxId} is template-backed; routing egress policy through the lifecycle control plane",
-                    options.SandboxId);
+                    "Sandbox {SandboxId} uses control-plane egress routing (origin={Origin}, egressRouting={EgressRouting}); routing egress policy through the lifecycle control plane",
+                    options.SandboxId,
+                    origin,
+                    endpoint.EgressRouting);
                 var policyStack = adapterFactory.CreateNetworkPolicyStack(new CreateNetworkPolicyStackOptions
                 {
                     ConnectionConfig = connectionConfig,

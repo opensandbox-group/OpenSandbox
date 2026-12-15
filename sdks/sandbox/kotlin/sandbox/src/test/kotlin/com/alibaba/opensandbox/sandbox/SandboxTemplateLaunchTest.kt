@@ -17,6 +17,7 @@
 package com.alibaba.opensandbox.sandbox
 
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
+import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.EgressRouting
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.NetworkPolicy
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.NetworkRule
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxOrigin
@@ -242,6 +243,81 @@ class SandboxTemplateLaunchTest {
             assertEquals(3, server.requestCount)
 
             sandbox.close()
+        }
+    }
+
+    @Test
+    fun `control-plane egress routing header routes egress without setting template origin or probing port 18080`() {
+        MockWebServer().use { server ->
+            server.start()
+            server.enqueue(
+                MockResponse()
+                    .setBody("""{"id":"sb-cp-001","status":{"state":"Pending"},"createdAt":"2026-09-17T10:00:00Z","entrypoint":[]}""")
+                    .setResponseCode(201),
+            )
+            server.enqueue(
+                MockResponse()
+                    .setHeader(EgressRouting.HEADER_NAME, EgressRouting.CONTROL_PLANE)
+                    .setBody("""{"endpoint":"localhost:${server.port}","headers":{}}"""),
+            )
+            server.enqueue(
+                MockResponse().setBody("""{"status":"ok","mode":"deny_all","policy":{"defaultAction":"deny","egress":[]}}"""),
+            )
+            server.enqueue(
+                MockResponse().setBody("""{"status":"ok","mode":"allow","policy":{"defaultAction":"deny","egress":[]}}"""),
+            )
+            server.enqueue(
+                MockResponse()
+                    .setHeader("open-sandbox-egress-routing", "control-plane")
+                    .setBody("""{"endpoint":"localhost:${server.port}","headers":{}}"""),
+            )
+            server.enqueue(
+                MockResponse().setBody("""{"status":"ok","mode":"deny_all","policy":{"defaultAction":"deny","egress":[]}}"""),
+            )
+
+            val config =
+                ConnectionConfig
+                    .builder()
+                    .domain(server.url("/").toString())
+                    .disableMetrics()
+                    .build()
+
+            val created =
+                Sandbox
+                    .builder()
+                    .image("ubuntu:22.04")
+                    .timeout(Duration.ofMinutes(5))
+                    .connectionConfig(config)
+                    .skipHealthCheck()
+                    .build()
+            assertEquals(SandboxOrigin.UNKNOWN, created.origin)
+            assertEquals(EgressRouting.CONTROL_PLANE, created.getEndpoint(44772).egressRouting)
+            assertEquals(NetworkPolicy.DefaultAction.DENY, created.getEgressPolicy().defaultAction)
+            created.patchEgressRules(
+                listOf(NetworkRule.builder().action(NetworkRule.Action.ALLOW).target("pypi.org").build()),
+            )
+
+            assertEquals("/v1/sandboxes", server.takeRequest().path)
+            assertTrue(server.takeRequest().path!!.contains("/endpoints/44772"))
+            assertEquals("/v1/sandboxes/sb-cp-001/networkpolicy", server.takeRequest().path)
+            assertEquals("/v1/sandboxes/sb-cp-001/networkpolicy", server.takeRequest().path)
+            assertEquals(4, server.requestCount)
+            created.close()
+
+            val connected =
+                Sandbox
+                    .connector()
+                    .sandboxId("sb-cp-001")
+                    .connectionConfig(config)
+                    .skipHealthCheck()
+                    .connect()
+            assertEquals(SandboxOrigin.UNKNOWN, connected.origin)
+            assertEquals(EgressRouting.CONTROL_PLANE, connected.getEndpoint(44772).egressRouting)
+            assertEquals(NetworkPolicy.DefaultAction.DENY, connected.getEgressPolicy().defaultAction)
+            assertTrue(server.takeRequest().path!!.contains("/endpoints/44772"))
+            assertEquals("/v1/sandboxes/sb-cp-001/networkpolicy", server.takeRequest().path)
+            assertEquals(6, server.requestCount)
+            connected.close()
         }
     }
 }

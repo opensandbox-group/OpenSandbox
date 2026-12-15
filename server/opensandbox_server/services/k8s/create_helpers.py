@@ -77,6 +77,7 @@ def _build_create_workload_context(
     *,
     sandbox_namespace: Optional[str] = None,
     tenant_name: Optional[str] = None,
+    provider_manages_network_policy: bool = False,
 ) -> _CreateWorkloadContext:
     expires_at = None
     if request.timeout is not None:
@@ -101,8 +102,13 @@ def _build_create_workload_context(
         request.credential_proxy and request.credential_proxy.enabled
     )
     forward_mode = is_egress_forward_mode(app_config.egress)
-    attach_egress = bool(request.network_policy) or forward_mode
-    if app_config.egress is not None and app_config.egress.scan_detection.mode != "off" and not attach_egress:
+    attach_egress = (bool(request.network_policy) or forward_mode) and not provider_manages_network_policy
+    if (
+        not provider_manages_network_policy
+        and app_config.egress is not None
+        and app_config.egress.scan_detection.mode != "off"
+        and not attach_egress
+    ):
         raise ValueError("sidecar scan detection requires networkPolicy outside forward mode")
     if attach_egress:
         egress_auth_token = egress_token_factory()
@@ -134,21 +140,22 @@ def _build_create_workload_context(
             exclude={"idle_policy", "renewal_policy"},
         )
 
-    if credential_proxy_enabled and egress_env.get(OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE):
-        raise ValueError(
-            f"'{OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE}' cannot be set when credential proxy is enabled"
+    if not provider_manages_network_policy:
+        if credential_proxy_enabled and egress_env.get(OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE):
+            raise ValueError(
+                f"'{OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE}' cannot be set when credential proxy is enabled"
+            )
+        validate_upstream_proxy_request(
+            app_config.egress,
+            has_network_policy=bool(request.network_policy),
+            credential_proxy_enabled=credential_proxy_enabled,
+            egress_env=egress_env,
         )
-    validate_upstream_proxy_request(
-        app_config.egress,
-        has_network_policy=bool(request.network_policy),
-        credential_proxy_enabled=credential_proxy_enabled,
-        egress_env=egress_env,
-    )
-    if forward_mode and is_windows_profile(request.platform):
-        raise ValueError(
-            'Windows sandbox profile is not supported when egress.mode = "forward": '
-            "it requires privileged mode, NET_ADMIN, and NET_RAW"
-        )
+        if forward_mode and is_windows_profile(request.platform):
+            raise ValueError(
+                'Windows sandbox profile is not supported when egress.mode = "forward": '
+                "it requires privileged mode, NET_ADMIN, and NET_RAW"
+            )
 
     if egress_env and not attach_egress:
         dropped_keys = sorted(egress_env.keys())

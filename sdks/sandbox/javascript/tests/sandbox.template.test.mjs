@@ -18,11 +18,16 @@ import test from "node:test";
 import {
   ConnectionConfig,
   DEFAULT_EXECD_PORT,
+  EgressRouting,
   Sandbox,
   SandboxOrigin,
 } from "../dist/index.js";
 
-function createTemplateFactory({ includeNetworkPolicyStack = true, execdOrigin } = {}) {
+function createTemplateFactory({
+  includeNetworkPolicyStack = true,
+  execdOrigin,
+  execdEgressRouting,
+} = {}) {
   const calls = [];
   const createdRequests = [];
   const policyOps = [];
@@ -76,6 +81,9 @@ function createTemplateFactory({ includeNetworkPolicyStack = true, execdOrigin }
       const endpoint = { endpoint: `127.0.0.1:${port}`, headers: {} };
       if (execdOrigin != null && port === DEFAULT_EXECD_PORT) {
         endpoint.origin = execdOrigin;
+      }
+      if (execdEgressRouting != null && port === DEFAULT_EXECD_PORT) {
+        endpoint.egressRouting = execdEgressRouting;
       }
       return endpoint;
     },
@@ -401,4 +409,52 @@ test("Sandbox.createFromTemplate rejects an invalid idle policy before allocatin
     }),
     /idleTimeoutSeconds must be an integer between 30 and 86400/
   );
+});
+
+test("Sandbox.create, connect, and resume route egress via control plane on OPEN-SANDBOX-EGRESS-ROUTING without forging template origin", async () => {
+  for (const mode of ["create", "connect", "resume"]) {
+    const { adapterFactory, calls, policyOps } = createTemplateFactory({
+      execdEgressRouting: EgressRouting.CONTROL_PLANE,
+    });
+    const connectionConfig = new ConnectionConfig({ domain: "http://127.0.0.1:8080" });
+    connectionConfig.withTransportIfMissing = () => connectionConfig;
+    connectionConfig.withFreshTransport = () => connectionConfig;
+
+    let sandbox;
+    if (mode === "create") {
+      sandbox = await Sandbox.create({
+        adapterFactory,
+        connectionConfig,
+        image: "python:3.12",
+        timeoutSeconds: null,
+        skipHealthCheck: true,
+      });
+    } else if (mode === "connect") {
+      sandbox = await Sandbox.connect({
+        adapterFactory,
+        connectionConfig,
+        sandboxId: "sbx-cp",
+        skipHealthCheck: true,
+      });
+    } else {
+      sandbox = await Sandbox.resume({
+        adapterFactory,
+        connectionConfig,
+        sandboxId: "sbx-cp",
+        skipHealthCheck: true,
+      });
+    }
+
+    assert.equal(sandbox.origin, SandboxOrigin.UNKNOWN);
+    assert.deepEqual(
+      calls.filter(([method]) => method === "getSandboxEndpoint").map(([, port]) => port),
+      [DEFAULT_EXECD_PORT],
+    );
+    assert.equal(calls.filter(([method]) => method === "createEgressStack").length, 0);
+    assert.deepEqual(await sandbox.getEgressPolicy(), {
+      defaultAction: "deny",
+      egress: [{ action: "allow", target: "pypi.org" }],
+    });
+    assert.deepEqual(policyOps, ["getPolicy"]);
+  }
 });

@@ -333,7 +333,9 @@ class SandboxesAdapterSync(SandboxesSync):
             )
             parsed = require_parsed(response_obj, ApiEndpoint, "Get endpoint")
             return SandboxModelConverter.to_sandbox_endpoint(
-                parsed, origin=self._sandbox_origin(response_obj)
+                parsed,
+                origin=self._sandbox_origin(response_obj),
+                egress_routing=self._egress_routing(response_obj),
             )
         except Exception as e:
             logger.warning(
@@ -342,13 +344,29 @@ class SandboxesAdapterSync(SandboxesSync):
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     @staticmethod
-    def _sandbox_origin(response_obj: object) -> str | None:
-        """Extract the OPEN-SANDBOX-ORIGIN response header when present."""
+    def _response_header(response_obj: object, header_name: str) -> str | None:
+        """Extract a response header case-insensitively when present."""
         headers = getattr(response_obj, "headers", None)
         if headers is None:
             return None
-        value = headers.get("OPEN-SANDBOX-ORIGIN")
-        return value or None
+        value = headers.get(header_name)
+        if not value and hasattr(headers, "items"):
+            target = header_name.lower()
+            for key, candidate in headers.items():
+                if str(key).lower() == target and candidate:
+                    value = candidate
+                    break
+        return str(value) if value else None
+
+    @classmethod
+    def _sandbox_origin(cls, response_obj: object) -> str | None:
+        """Extract the OPEN-SANDBOX-ORIGIN response header when present."""
+        return cls._response_header(response_obj, "OPEN-SANDBOX-ORIGIN")
+
+    @classmethod
+    def _egress_routing(cls, response_obj: object) -> str | None:
+        """Extract the OPEN-SANDBOX-EGRESS-ROUTING response header when present."""
+        return cls._response_header(response_obj, "OPEN-SANDBOX-EGRESS-ROUTING")
 
     def invalidate_endpoint_cache(self, sandbox_id: str) -> None:
         """Remove all cached endpoints for a sandbox."""
@@ -381,7 +399,9 @@ class SandboxesAdapterSync(SandboxesSync):
             )
             parsed = require_parsed(response_obj, ApiEndpoint, "Get signed endpoint")
             return SandboxModelConverter.to_sandbox_endpoint(
-                parsed, origin=self._sandbox_origin(response_obj)
+                parsed,
+                origin=self._sandbox_origin(response_obj),
+                egress_routing=self._egress_routing(response_obj),
             )
         except Exception as e:
             logger.debug(

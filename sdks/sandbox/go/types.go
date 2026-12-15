@@ -499,6 +499,10 @@ type Endpoint struct {
 	// OPEN-SANDBOX-ORIGIN response header (see SandboxOrigin). Empty when
 	// the server does not send it.
 	Origin SandboxOrigin `json:"-"`
+	// EgressRouting is the egress policy routing mode reported by the
+	// server's OPEN-SANDBOX-EGRESS-ROUTING response header (see
+	// EgressRouting). Empty when the server does not send it.
+	EgressRouting EgressRouting `json:"-"`
 }
 
 // SandboxOrigin describes what backs a sandbox.
@@ -531,6 +535,22 @@ const (
 // SandboxOriginHeader is the lifecycle response header that reports a
 // sandbox's origin on endpoint lookups.
 const SandboxOriginHeader = "Open-Sandbox-Origin"
+
+// EgressRouting describes where egress network policy operations are routed.
+//
+// See specs/sandbox-lifecycle.yml#/components/headers/EgressRouting.
+type EgressRouting string
+
+const (
+	// EgressRoutingControlPlane indicates egress policy operations route
+	// through the lifecycle control plane (/sandboxes/{sandboxId}/networkpolicy)
+	// with no sandbox-side egress sidecar on port 18080.
+	EgressRoutingControlPlane EgressRouting = "control-plane"
+)
+
+// EgressRoutingHeader is the lifecycle response header that declares egress
+// policy routing on endpoint lookups.
+const EgressRoutingHeader = "Open-Sandbox-Egress-Routing"
 
 // TemplatePhase is the high-level lifecycle phase of a fsb template build.
 // The server may introduce new phases in future versions; handle unknown

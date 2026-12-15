@@ -40,6 +40,7 @@ from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
 from opensandbox.models.sandboxes import (
     CreateSnapshotRequest,
     CredentialProxyConfig,
+    EgressRouting,
     IdlePolicy,
     NetworkPolicy,
     NetworkRule,
@@ -69,6 +70,14 @@ from opensandbox.sync.services import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _uses_control_plane_egress(origin: str, egress_routing: str | None) -> bool:
+    """Return True when egress policy operations should route through the control plane."""
+    return origin == SandboxOrigin.TEMPLATE or (
+        egress_routing is not None
+        and egress_routing.lower() == EgressRouting.CONTROL_PLANE
+    )
 
 
 class SandboxSync:
@@ -794,26 +803,21 @@ class SandboxSync:
                         response.id, DEFAULT_EXECD_PORT, config.use_server_proxy
                     )
                 )
-                egress_endpoint = budget.endpoint_sync(
-                    lambda: sandbox_service.get_sandbox_endpoint(
-                        response.id, DEFAULT_EGRESS_PORT, config.use_server_proxy
-                    )
-                )
-                # The server is authoritative about the runtime backing: for
-                # fsb- prefixed sandboxes it reports `template` even when the
-                # create used a snapshotId (a restore boots the template's
-                # published artifact set). Such sandboxes have no sidecar,
-                # so the egress service is swapped for the control-plane
-                # adapter and the fetched sidecar endpoint goes unused.
                 origin = execd_endpoint.origin or origin
-                if origin == SandboxOrigin.TEMPLATE:
+                if _uses_control_plane_egress(origin, execd_endpoint.egress_routing):
                     logger.info(
-                        "server reported origin=template for %s; routing "
-                        "egress policy through the lifecycle control plane",
+                        "routing egress policy for %s through the lifecycle control plane (origin=%s, egress_routing=%s)",
                         response.id,
+                        origin,
+                        execd_endpoint.egress_routing,
                     )
                     egress_service = factory.create_network_policy_service(response.id)
                 else:
+                    egress_endpoint = budget.endpoint_sync(
+                        lambda: sandbox_service.get_sandbox_endpoint(
+                            response.id, DEFAULT_EGRESS_PORT, config.use_server_proxy
+                        )
+                    )
                     egress_service = factory.create_egress_service(egress_endpoint)
                 created_services.append(egress_service)
 
@@ -929,10 +933,11 @@ class SandboxSync:
                 )
             )
             origin = execd_endpoint.origin or SandboxOrigin.UNKNOWN
-            if origin == SandboxOrigin.TEMPLATE:
-                # Template-backed (fsb) sandboxes have no sandbox-side egress
-                # sidecar: policy operations go through the lifecycle control
-                # plane, and the egress sidecar endpoint is never resolved.
+            if _uses_control_plane_egress(origin, execd_endpoint.egress_routing):
+                # Control-plane-routed sandboxes (fsb templates or provider-managed
+                # egress) have no sandbox-side egress sidecar: policy operations go
+                # through the lifecycle control plane, and the egress sidecar
+                # endpoint is never resolved.
                 egress_service = factory.create_network_policy_service(sandbox_id)
             else:
                 egress_endpoint = budget.endpoint_sync(
@@ -1025,10 +1030,11 @@ class SandboxSync:
                 )
             )
             origin = execd_endpoint.origin or SandboxOrigin.UNKNOWN
-            if origin == SandboxOrigin.TEMPLATE:
-                # Template-backed (fsb) sandboxes have no sandbox-side egress
-                # sidecar: policy operations go through the lifecycle control
-                # plane, and the egress sidecar endpoint is never resolved.
+            if _uses_control_plane_egress(origin, execd_endpoint.egress_routing):
+                # Control-plane-routed sandboxes (fsb templates or provider-managed
+                # egress) have no sandbox-side egress sidecar: policy operations go
+                # through the lifecycle control plane, and the egress sidecar
+                # endpoint is never resolved.
                 egress_service = factory.create_network_policy_service(sandbox_id)
             else:
                 egress_endpoint = budget.endpoint_sync(
