@@ -33,6 +33,7 @@ type SandboxPoolManager struct {
 	manager    *SandboxManager
 	ownerID    string
 	logger     PoolLogger
+	destroyer  PooledSandboxDestroyer
 }
 
 // Destroy retires a pool namespace.
@@ -134,6 +135,10 @@ func (m *SandboxPoolManager) Destroy(ctx context.Context, poolName string, optio
 		if cancelKill != nil {
 			cancelKill()
 		}
+		m.destroyer.dispatch(m.logger, PooledSandboxDestroyContext{
+			PoolName: poolName, OwnerID: m.ownerID,
+			SandboxID: sandboxID, Reason: DestroyReasonPoolDestroy,
+		}, err)
 		if err != nil {
 			m.logger.Warn("pool destroy failed to kill idle sandbox (best-effort)",
 				"pool_name", poolName,
@@ -196,6 +201,7 @@ type SandboxPoolManagerBuilder struct {
 	connectionConfigSet bool
 	ownerID             string
 	logger              PoolLogger
+	destroyer           PooledSandboxDestroyer
 }
 
 // NewSandboxPoolManagerBuilder creates a new builder.
@@ -222,6 +228,12 @@ func (b *SandboxPoolManagerBuilder) ConnectionConfig(c ConnectionConfig) *Sandbo
 // Defaults to a generated per-process value.
 func (b *SandboxPoolManagerBuilder) OwnerID(id string) *SandboxPoolManagerBuilder {
 	b.ownerID = id
+	return b
+}
+
+// SandboxDestroyer registers an optional cleanup hook for idle sandboxes drained by Destroy.
+func (b *SandboxPoolManagerBuilder) SandboxDestroyer(destroyer PooledSandboxDestroyer) *SandboxPoolManagerBuilder {
+	b.destroyer = destroyer
 	return b
 }
 
@@ -262,6 +274,7 @@ func (b *SandboxPoolManagerBuilder) Build() (*SandboxPoolManager, error) {
 		manager:    NewSandboxManager(b.connectionConfig),
 		ownerID:    ownerID,
 		logger:     logger,
+		destroyer:  b.destroyer,
 	}, nil
 }
 
