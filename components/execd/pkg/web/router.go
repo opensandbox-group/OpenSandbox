@@ -32,7 +32,7 @@ import (
 )
 
 const internalInitPath = "/internal/init"
-const metricsRevisionKey = "metricsBindingRevision"
+const admittedRevisionKey = "admittedBindingRevision"
 
 // preInitPaths must pass the runtime-init gate before the RuntimeBinding is
 // applied: liveness, readiness, and the internal runtime-init call.
@@ -70,6 +70,11 @@ func NewRouter(accessToken string) *gin.Engine {
 
 	registerFilesystemRoutes(r.Group(""))
 	registerFilesystemRoutes(r.Group("/v1/filesystem/:uid/:gid", filesystemIdentityMiddleware()))
+	// Not under the identity prefix: the worker process there cannot see the
+	// limits this process enforces across streams.
+	r.GET("/files/watch", func(ctx *gin.Context) {
+		controller.NewFilesystemController(ctx).WatchFiles(admittedRevision(ctx))
+	})
 
 	registerExecutionRoutes(r)
 	return r
@@ -179,10 +184,16 @@ func withCode(fn func(*controller.CodeInterpretingController)) gin.HandlerFunc {
 
 func withMetric(fn func(*controller.MetricController)) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
-		value, _ := ctx.Get(metricsRevisionKey)
-		revision, _ := value.(*binding.Snapshot)
-		fn(controller.NewMetricController(ctx, revision))
+		fn(controller.NewMetricController(ctx, admittedRevision(ctx)))
 	}
+}
+
+// admittedRevision returns the runtime binding the request was authorized
+// under, so what it serves later can be checked against the current binding.
+func admittedRevision(ctx *gin.Context) *binding.Snapshot {
+	value, _ := ctx.Get(admittedRevisionKey)
+	revision, _ := value.(*binding.Snapshot)
+	return revision
 }
 
 func withPTY(fn func(*controller.PTYController)) gin.HandlerFunc {
@@ -266,8 +277,8 @@ func accessTokenMiddleware(legacyToken string) gin.HandlerFunc {
 		switch fullPath {
 		case internalInitPath:
 			ctx.Set(controller.InitAuthBindingContextKey, currentBinding)
-		case "/metrics", "/metrics/watch":
-			ctx.Set(metricsRevisionKey, revision)
+		case "/metrics", "/metrics/watch", "/files/watch":
+			ctx.Set(admittedRevisionKey, revision)
 		}
 		ctx.Next()
 	}

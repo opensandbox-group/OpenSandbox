@@ -556,6 +556,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/files/watch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Watch a directory for changes
+         * @description Streams the changes under a directory as they happen: entries created,
+         *     written, removed, renamed, or having their metadata changed. The path is
+         *     checked as `/directories/list` checks it, so a path that is missing, not
+         *     a directory, or a symbolic link fails with a JSON error before the
+         *     stream starts.
+         *
+         *     The first event is `init`, sent once the watch is live. Change events
+         *     follow, with a `ping` every 3 seconds. `overflow` means events were
+         *     lost; clients rescan what they care about. The stream ends after the
+         *     `remove` or `rename` of the watched directory itself, or with an
+         *     `error` event when the watch cannot go on: the directory became
+         *     unavailable or unreadable, a limit was reached, execd is shutting
+         *     down, or `POST /internal/init` moved the sandbox to another allocation
+         *     or rotated its access token.
+         *
+         *     A `write` can arrive while the writer is still writing, `chmod` covers
+         *     any metadata change, and the same `create` may be reported twice for an
+         *     entry found in a directory that was just created. Clients must ignore
+         *     event types and fields they do not know. Requires Linux.
+         */
+        get: operations["watchFiles"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/filesystem/{uid}/{gid}/files/info": {
         parameters: {
             query?: never;
@@ -1452,6 +1490,48 @@ export interface components {
                  */
                 exit_code?: number;
             };
+        };
+        /** @description One event of a filesystem watch stream */
+        FilesystemWatchEvent: {
+            /**
+             * @description `rename` with `new_path` is a move within the watched tree; without
+             *     it, a move out of the tree. A move into the tree is a `create`.
+             *     `ping` events have the fields of `ServerStreamEvent`.
+             * @example create
+             * @enum {string}
+             */
+            type: "init" | "create" | "write" | "remove" | "rename" | "chmod" | "overflow" | "error" | "ping";
+            /**
+             * @description Absolute path of the entry, or of the watched directory on `init`
+             * @example /workspace/project/out.txt
+             */
+            path?: string;
+            /**
+             * @description Destination of a `rename` within the watched tree
+             * @example /workspace/project/renamed.txt
+             */
+            new_path?: string;
+            /**
+             * @description Whether the entry is a directory, on change events
+             * @example false
+             */
+            is_dir?: boolean;
+            /**
+             * @description Whether subdirectories are watched, on `init`
+             * @example true
+             */
+            recursive?: boolean;
+            /**
+             * @description Why the stream ended, on `error`
+             * @example watch: watched directory is no longer available
+             */
+            error?: string;
+            /**
+             * Format: int64
+             * @description When execd read the event (Unix milliseconds)
+             * @example 1700000000000
+             */
+            timestamp: number;
         };
         /** @description File metadata including path and permissions */
         FileInfo: {
@@ -2862,6 +2942,71 @@ export interface operations {
                 content?: never;
             };
             500: components["responses"]["InternalServerError"];
+        };
+    };
+    watchFiles: {
+        parameters: {
+            query: {
+                /**
+                 * @description Directory to watch
+                 * @example /workspace/project
+                 */
+                path: string;
+                /** @description Also watch the directories below `path`. Symbolic links are not followed. */
+                recursive?: boolean;
+                /**
+                 * @description Comma-separated kinds of change to deliver; all of them by default.
+                 *     `init`, `ping`, `overflow`, `error` and the event that ends the
+                 *     stream are always delivered.
+                 * @example create,write
+                 */
+                events?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Stream of filesystem watch events */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": components["schemas"]["FilesystemWatchEvent"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            /** @description Too many watch streams are open. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            500: components["responses"]["InternalServerError"];
+            /** @description Filesystem watch is disabled or requires Linux. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The limit on watched directories, or the kernel's, was reached. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     identityGetFilesInfo: {
