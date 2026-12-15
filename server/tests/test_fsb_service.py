@@ -2203,6 +2203,20 @@ def test_background_renew_resolves_tenant_namespace(http_fsb):
     assert fake.last_update.sandbox.namespaced_name.namespace == "tenant-a"
 
 
+def test_fast_sandbox_rejects_access_renewal(http_fsb):
+    """Fast Sandbox must not silently treat extend-only renewal as absolute renewal."""
+    _, _, service = http_fsb
+
+    with pytest.raises(NotImplementedError, match="does not support renew-on-access"):
+        service.renew_expiration(
+            "fsb-1",
+            request=RenewSandboxExpirationRequest(
+                expiresAt=datetime.now(timezone.utc) + timedelta(hours=2)
+            ),
+            extend_only=True,
+        )
+
+
 def test_background_lookup_does_not_treat_fastpath_failure_as_namespace_miss(http_fsb):
     _, fake, service = http_fsb
     fake.get_error_by_namespace["ns-1"] = grpc.StatusCode.UNAVAILABLE
