@@ -22,7 +22,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal
 
 from opensandbox._httpx import aclose_services
 from opensandbox.adapters.factory import AdapterFactory
@@ -71,33 +71,6 @@ from opensandbox.services import (
 )
 
 logger = logging.getLogger(__name__)
-
-_T = TypeVar("_T")
-
-
-async def _gather_fail_fast(*awaitables: Awaitable[_T]) -> list[_T]:
-    """Await concurrent coroutines, cancelling the rest once one fails.
-
-    ``asyncio.gather`` propagates the first exception without cancelling the
-    sibling coroutines, so a permanently failing endpoint lookup (401/403 or a
-    non-retryable 404) would leave the sibling endpoint's retry loop polling
-    until the shared readiness deadline, issuing requests against a sandbox
-    that ``create`` is about to clean up. Cancel and await the remaining
-    tasks on the first failure (including cancellation of this task), then
-    let the original exception propagate. Python 3.10 compatible; no
-    ``asyncio.TaskGroup`` (3.11+).
-    """
-    tasks = [asyncio.ensure_future(awaitable) for awaitable in awaitables]
-    try:
-        return list(await asyncio.gather(*tasks))
-    except BaseException:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        # return_exceptions suppresses the siblings' CancelledError (and any
-        # concurrent failure) so the original exception is the one re-raised.
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
 
 
 def _uses_control_plane_egress(origin: str, egress_routing: str | None) -> bool:
@@ -804,32 +777,21 @@ class Sandbox:
             sandbox_id = response.id
 
             budget = ReadinessBudget(ready_timeout, health_check_polling_interval)
+            execd_endpoint = await budget.endpoint(
+                lambda: sandbox_service.get_sandbox_endpoint(
+                    response.id, DEFAULT_EXECD_PORT, config.use_server_proxy
+                )
+            )
             if origin == SandboxOrigin.TEMPLATE:
                 # Template-backed (fsb) sandboxes have no sandbox-side egress
                 # sidecar: policy operations go through the lifecycle control
                 # plane.
-                execd_endpoint = await budget.endpoint(
-                    lambda: sandbox_service.get_sandbox_endpoint(
-                        response.id, DEFAULT_EXECD_PORT, config.use_server_proxy
-                    )
-                )
                 egress_service = factory.create_network_policy_service(response.id)
                 created_services.append(egress_service)
             else:
-                execd_endpoint, egress_endpoint = await _gather_fail_fast(
-                    budget.endpoint(lambda: sandbox_service.get_sandbox_endpoint(
-                        response.id, DEFAULT_EXECD_PORT, config.use_server_proxy
-                    )),
-                    budget.endpoint(lambda: sandbox_service.get_sandbox_endpoint(
-                        response.id, DEFAULT_EGRESS_PORT, config.use_server_proxy
-                    )),
-                )
-                # The server is authoritative about the runtime backing: for
-                # fsb- prefixed sandboxes it reports `template` even when the
-                # create used a snapshotId (a restore boots the template's
-                # published artifact set). Such sandboxes have no sidecar,
-                # so the egress service is swapped for the control-plane
-                # adapter and the fetched sidecar endpoint goes unused.
+                # Resolve execd first so server-declared control-plane routing
+                # (OPEN-SANDBOX-ORIGIN: template or OPEN-SANDBOX-EGRESS-ROUTING:
+                # control-plane) skips resolving the nonexistent port 18080 sidecar.
                 origin = execd_endpoint.origin or origin
                 if _uses_control_plane_egress(origin, execd_endpoint.egress_routing):
                     logger.info(
@@ -842,6 +804,11 @@ class Sandbox:
                         response.id
                     )
                 else:
+                    egress_endpoint = await budget.endpoint(
+                        lambda: sandbox_service.get_sandbox_endpoint(
+                            response.id, DEFAULT_EGRESS_PORT, config.use_server_proxy
+                        )
+                    )
                     egress_service = factory.create_egress_service(egress_endpoint)
                 created_services.append(egress_service)
 

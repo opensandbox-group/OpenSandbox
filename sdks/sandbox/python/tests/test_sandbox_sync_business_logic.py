@@ -860,6 +860,8 @@ def test_sync_control_plane_egress_routing_without_template_origin_on_create_con
         def get_sandbox_endpoint(
             self, _sandbox_id, port: int, _use_server_proxy: bool = False
         ):
+            if port == DEFAULT_EGRESS_PORT:
+                raise AssertionError("port 18080 must not be requested")
             self.endpoint_ports.append(port)
             return SandboxEndpoint(
                 endpoint=f"sbx.internal:{port}",

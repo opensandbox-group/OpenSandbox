@@ -420,20 +420,6 @@ class _GatedEndpointServiceStub:
         return SandboxEndpoint(endpoint=f"sbx.internal:{port}")
 
 
-async def _assert_parallel_endpoint_resolution(
-    gate: _GatedEndpointServiceStub, op
-) -> None:
-    task = asyncio.create_task(op())
-    await asyncio.wait_for(gate.execd_entered.wait(), timeout=1)
-    try:
-        # Fails if the egress endpoint is requested only after the execd
-        # endpoint request has completed.
-        await asyncio.wait_for(gate.egress_entered.wait(), timeout=1)
-    finally:
-        gate.release.set()
-        await task
-
-
 @pytest.mark.parametrize("flow", ["create", "connect", "resume"])
 @pytest.mark.asyncio
 async def test_sandbox_endpoint_resolution_order(
@@ -509,18 +495,15 @@ async def test_sandbox_endpoint_resolution_order(
             connection_config=ConnectionConfig(),
         )
 
-    if flow == "create":
-        await _assert_parallel_endpoint_resolution(gate, _op)
-    else:
-        task = asyncio.create_task(_op())
-        await asyncio.wait_for(gate.execd_entered.wait(), timeout=1)
-        try:
-            assert not gate.egress_entered.is_set()
-        finally:
-            gate.release.set()
-        sandbox = await asyncio.wait_for(task, timeout=1)
-        assert gate.egress_entered.is_set()
-        await sandbox.close()
+    task = asyncio.create_task(_op())
+    await asyncio.wait_for(gate.execd_entered.wait(), timeout=1)
+    try:
+        assert not gate.egress_entered.is_set()
+    finally:
+        gate.release.set()
+    sandbox = await asyncio.wait_for(task, timeout=1)
+    assert gate.egress_entered.is_set()
+    await sandbox.close()
 
 
 
@@ -1261,6 +1244,8 @@ async def test_control_plane_egress_routing_without_template_origin_on_create_co
         async def get_sandbox_endpoint(
             self, _sandbox_id, port: int, _use_server_proxy: bool = False
         ):
+            if port == DEFAULT_EGRESS_PORT:
+                raise AssertionError("port 18080 must not be requested")
             self.endpoint_ports.append(port)
             return SandboxEndpoint(
                 endpoint=f"sbx.internal:{port}",
@@ -1308,6 +1293,7 @@ async def test_control_plane_egress_routing_without_template_origin_on_create_co
     monkeypatch.setattr("opensandbox.sandbox.AdapterFactory", lambda _c: create_factory)
     created = await Sandbox.create("python:3.11", skip_health_check=True)
     assert created.origin == SandboxOrigin.UNKNOWN
+    assert create_factory.service.endpoint_ports == [DEFAULT_EXECD_PORT]
     assert create_factory.policy_service_ids == ["sbx-cp"]
 
     connect_factory = _FactoryStub(ConnectionConfig())
