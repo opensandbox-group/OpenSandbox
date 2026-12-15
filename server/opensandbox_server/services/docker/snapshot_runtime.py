@@ -30,7 +30,11 @@ from docker.errors import APIError, DockerException, ImageNotFound, NotFound as 
 from fastapi import HTTPException, status
 from requests.exceptions import ConnectTimeout, ReadTimeout, RequestException
 
-from opensandbox_server.services.constants import SANDBOX_ID_LABEL, SandboxErrorCodes
+from opensandbox_server.services.constants import (
+    OPENSANDBOX_LIFECYCLE,
+    SANDBOX_ID_LABEL,
+    SandboxErrorCodes,
+)
 from opensandbox_server.services.snapshot_models import SnapshotCreateSource, SnapshotState
 from opensandbox_server.services.snapshot_runtime import (
     SnapshotRuntimePreflightError,
@@ -150,7 +154,7 @@ class DockerSnapshotRuntime:
             raise SnapshotRuntimePreflightError(str(exc)) from exc
 
         try:
-            self._ensure_gvisor_snapshot_safe(container, sandbox_id=sandbox_id)
+            self._ensure_snapshot_supported(container, sandbox_id=sandbox_id)
         except (SnapshotRuntimeUnsupportedError, SnapshotRuntimePreflightError):
             raise
         except Exception as exc:  # noqa: BLE001
@@ -241,7 +245,7 @@ class DockerSnapshotRuntime:
 
         try:
             container = self._get_container_by_sandbox_id(sandbox_id)
-            self._ensure_gvisor_snapshot_safe(container, sandbox_id=sandbox_id)
+            self._ensure_snapshot_supported(container, sandbox_id=sandbox_id)
             self._reject_gvisor_filestore_only_diff(container, sandbox_id=sandbox_id)
             try:
                 container.commit(
@@ -300,8 +304,19 @@ class DockerSnapshotRuntime:
         logger.info(f"Docker confirmed snapshot image {image_ref} after a commit read timeout")
         return True
 
-    def _ensure_gvisor_snapshot_safe(self, container, *, sandbox_id: str) -> None:
-        """Reject gVisor runtimes that keep writes outside Docker's commit view."""
+    def _ensure_snapshot_supported(self, container, *, sandbox_id: str) -> None:
+        # Docker retains the create-time environment even after execd consumes it.
+        env = (container.attrs.get("Config") or {}).get("Env")
+        if not isinstance(env, list) or not all(isinstance(entry, str) for entry in env):
+            raise SnapshotRuntimePreflightError(
+                f"Cannot verify lifecycle hooks for sandbox {sandbox_id}."
+            )
+        if any(entry.partition("=")[0] == OPENSANDBOX_LIFECYCLE for entry in env):
+            raise SnapshotRuntimeUnsupportedError(
+                "Snapshots of Docker sandboxes with lifecycle hooks are not yet supported. "
+                "They require a structured lifecycle status API from execd."
+            )
+
         runtime_name, runtime_cfg = self._resolve_container_runtime(container)
         if runtime_cfg is None and not runtime_name:
             return
