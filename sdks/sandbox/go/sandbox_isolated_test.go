@@ -17,6 +17,7 @@ package opensandbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -41,6 +42,90 @@ func TestIsolatedCapabilities_ModeAvailabilityWireFormat(t *testing.T) {
 	}
 	if !caps.UsernsAvailable {
 		t.Error("UsernsAvailable = false, want true")
+	}
+}
+
+func TestIsolationCapabilities_UnavailableReturnsProbeResults(t *testing.T) {
+	_, execd := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/isolated/capabilities" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		jsonResponse(w, http.StatusOK, map[string]any{
+			"available":         false,
+			"isolator":          "bwrap",
+			"version":           "0.11.0",
+			"message":           "no uid mode available",
+			"setpriv_available": false,
+			"userns_available":  false,
+		})
+	})
+	sb := &Sandbox{id: "sbx-unavailable", execd: execd}
+
+	caps, err := sb.IsolationCapabilities(context.Background())
+	require.NoError(t, err)
+	if caps == nil {
+		t.Fatal("unavailable capabilities should return the probe result")
+	}
+	if caps.Available || caps.SetprivAvailable || caps.UsernsAvailable {
+		t.Errorf("expected unavailable isolation modes, got %+v", caps)
+	}
+	if caps.Isolator != "bwrap" || caps.Version != "0.11.0" || caps.Message != "no uid mode available" {
+		t.Errorf("probe diagnostics were not preserved: %+v", caps)
+	}
+}
+
+func TestIsolationCreate_PreservesUnavailableErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		uidMode  string
+		shareNet *bool
+		code     string
+		message  string
+	}{
+		{
+			name: "uid mode", uidMode: "userns", code: "NOT_SUPPORTED",
+			message: "requested uid mode is unavailable: userns",
+		},
+		{
+			name: "private network", uidMode: "setpriv", shareNet: boolPtr(false), code: "NOT_SUPPORTED",
+			message: "requested private network namespace is unavailable: uid mode setpriv cannot create the private network namespace required by share_net=false",
+		},
+		{name: "isolation admission", code: "SERVICE_UNAVAILABLE", message: "isolation unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			_, execd := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.Method != http.MethodPost || r.URL.Path != "/v1/isolated/session" {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				jsonResponse(w, http.StatusServiceUnavailable, map[string]string{"code": tc.code, "message": tc.message})
+			})
+			sb := &Sandbox{id: "sbx-unavailable", execd: execd}
+
+			session, err := sb.IsolationCreate(context.Background(), CreateIsolatedSessionRequest{
+				Workspace: &IsolatedWorkspaceSpec{Path: "/workspace", Mode: "overlay"},
+				UidMode:   tc.uidMode,
+				ShareNet:  tc.shareNet,
+			})
+			if session != nil {
+				t.Fatal("unavailable isolation should not return a session")
+			}
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("expected APIError, got %v", err)
+			}
+			if apiErr.StatusCode != http.StatusServiceUnavailable || apiErr.Response.Code != tc.code || apiErr.Response.Message != tc.message {
+				t.Errorf("server error was not preserved: %+v", apiErr)
+			}
+			if calls.Load() != 1 {
+				t.Errorf("create requests = %d, want 1", calls.Load())
+			}
+		})
 	}
 }
 
