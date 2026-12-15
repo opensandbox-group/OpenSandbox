@@ -71,6 +71,14 @@ func (s *Sandbox) ListDirectoryWithDepth(ctx context.Context, path string, depth
 	return s.execd.ListDirectoryWithDepth(ctx, path, depth)
 }
 
+// WatchFiles watches a directory; see [ExecdClient.WatchFiles].
+func (s *Sandbox) WatchFiles(ctx context.Context, path string, opts WatchOptions, handler func(FilesystemEvent) error) error {
+	if s.execd == nil {
+		return fmt.Errorf("opensandbox: execd client not initialized")
+	}
+	return s.execd.WatchFiles(ctx, path, opts, handler)
+}
+
 // SetPermissions changes file permissions.
 func (s *Sandbox) SetPermissions(ctx context.Context, req PermissionsRequest) error {
 	if s.execd == nil {
