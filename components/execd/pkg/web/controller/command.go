@@ -94,6 +94,10 @@ func (c *CodeInterpretingController) RunCommand() {
 	tracker := newExecutionTracker(ctx, "run_command")
 
 	runCodeRequest := c.buildExecuteCommandRequest(request)
+	// Bind the foreground command to this HTTP request: when the client
+	// disconnects, the request context is cancelled and the command's process
+	// group is killed (matching IsolatedSessionController.Run).
+	runCodeRequest.RequestContext = c.ctx.Request.Context()
 	eventsHandler, stopSSE := c.setServerEventsHandler(ctx)
 
 	eventsHandler.OnExecuteComplete = func(executionTime time.Duration) {

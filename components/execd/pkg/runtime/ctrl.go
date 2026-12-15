@@ -107,12 +107,19 @@ func NewController(baseURL, token string) *Controller {
 
 // Execute dispatches a request to the correct backend.
 func (c *Controller) Execute(request *ExecuteCodeRequest) error {
+	// Foreground commands are bound to the caller's request context, so a
+	// client disconnect cancels the process group instead of leaving it to
+	// run until the timeout. Background commands stay detached.
+	parent := context.Background()
+	if request.Language == Command && request.RequestContext != nil {
+		parent = request.RequestContext
+	}
 	var cancel context.CancelFunc
 	var ctx context.Context
 	if request.Timeout > 0 {
-		ctx, cancel = context.WithTimeout(context.Background(), request.Timeout)
+		ctx, cancel = context.WithTimeout(parent, request.Timeout)
 	} else {
-		ctx, cancel = context.WithCancel(context.Background())
+		ctx, cancel = context.WithCancel(parent)
 	}
 
 	switch request.Language {
