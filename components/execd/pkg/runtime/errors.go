@@ -36,6 +36,12 @@ var ErrUidModeUnavailable = errors.New("requested uid mode is unavailable")
 // gate failure.
 var ErrSessionPrivateNetUnavailable = errors.New("requested private network namespace is unavailable")
 
+// ErrInvalidIsolatedSessionOptions indicates that an isolated session create
+// request names mounts the runner cannot honour: overlapping or shadowed bind
+// destinations, sources outside the allowlist, or a workspace path that can
+// never be a directory. Retrying the same request cannot succeed.
+var ErrInvalidIsolatedSessionOptions = errors.New("invalid isolated session options")
+
 // ErrSessionTeardownTimeout indicates that a session workload could not be
 // reaped within the bounded teardown window. The caller must retain ownership
 // and retry cleanup rather than treating deletion as successful.
