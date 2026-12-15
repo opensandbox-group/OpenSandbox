@@ -1225,3 +1225,101 @@ func TestIsolatedCreate_RejectsExtraWritableOverlayCollisionWith400(t *testing.T
 		}
 	})
 }
+
+func TestIsolatedCreate_RejectsExtraWritableUpperRootConflictWith400(t *testing.T) {
+	previousRunner := isolatedRunner
+	previousProbe := isolatedProbeResult
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	wsRoot, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	wsDir := filepath.Join(wsRoot, "ws")
+	upperRoot := filepath.Join(base, "isolation")
+	upperSub := filepath.Join(upperRoot, "sub")
+	sibling := filepath.Join(base, "isolation-other")
+	for _, dir := range []string{wsDir, upperSub, sibling} {
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+	}
+
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:       upperRoot,
+			UpperMaxBytes:   8 << 30,
+			AllowedWritable: []string{base},
+		},
+	)
+	require.NoError(t, err)
+	isolatedRunner = runner
+	isolatedProbeResult = &isolation.ProbeResult{Available: true}
+	t.Cleanup(func() {
+		runner.StopGC()
+		isolatedRunner = previousRunner
+		isolatedProbeResult = previousProbe
+	})
+
+	postCreate := func(payload string) (int, string) {
+		ctx, rec := newTestContext(http.MethodPost, "/v1/isolated/session", []byte(payload))
+		NewIsolatedSessionController(ctx).Create()
+		return rec.Code, rec.Body.String()
+	}
+
+	t.Run("persistent_overlay_ancestor_rejected_400", func(t *testing.T) {
+		code, body := postCreate(`{"profile":"balanced","overlays":[{"path":` +
+			strconv.Quote(wsDir) + `,"mode":"overlay","persist":true}],"extra_writable":[` + strconv.Quote(base) + `]}`)
+		require.Equal(t, http.StatusBadRequest, code, body)
+		require.Contains(t, body, "upper-root tmpfs")
+	})
+
+	t.Run("persistent_overlay_equal_upper_root_rejected_400", func(t *testing.T) {
+		code, body := postCreate(`{"profile":"balanced","overlays":[{"path":` +
+			strconv.Quote(wsDir) + `,"mode":"overlay","persist":true}],"extra_writable":[` + strconv.Quote(upperRoot) + `]}`)
+		require.Equal(t, http.StatusBadRequest, code, body)
+		require.Contains(t, body, "upper-root tmpfs")
+	})
+
+	t.Run("persistent_overlay_child_upper_root_rejected_400", func(t *testing.T) {
+		code, body := postCreate(`{"profile":"balanced","overlays":[{"path":` +
+			strconv.Quote(wsDir) + `,"mode":"overlay","persist":true}],"extra_writable":[` + strconv.Quote(upperSub) + `]}`)
+		require.Equal(t, http.StatusBadRequest, code, body)
+		require.Contains(t, body, "upper-root tmpfs")
+	})
+
+	t.Run("strict_hosted_tmp_ancestor_rejected_400", func(t *testing.T) {
+		code, body := postCreate(`{"profile":"strict","overlays":[{"path":` +
+			strconv.Quote(wsDir) + `,"mode":"ro"}],"extra_writable":[` + strconv.Quote(base) + `]}`)
+		require.Equal(t, http.StatusBadRequest, code, body)
+		require.Contains(t, body, "upper-root tmpfs")
+	})
+
+	t.Run("sibling_prefix_allowed_201", func(t *testing.T) {
+		code, body := postCreate(`{"profile":"balanced","overlays":[{"path":` +
+			strconv.Quote(wsDir) + `,"mode":"overlay","persist":true}],"extra_writable":[` + strconv.Quote(sibling) + `]}`)
+		require.Equal(t, http.StatusCreated, code, body)
+		var resp model.IsolatedCreateSessionResponse
+		require.NoError(t, json.Unmarshal([]byte(body), &resp))
+		if resp.SessionID != "" {
+			_ = runner.DeleteIsolatedSession(resp.SessionID)
+		}
+	})
+
+	t.Run("no_upper_allocation_session_allowed_201", func(t *testing.T) {
+		code, body := postCreate(`{"profile":"balanced","overlays":[{"path":` +
+			strconv.Quote(wsDir) + `,"mode":"ro"}],"extra_writable":[` + strconv.Quote(base) + `]}`)
+		require.Equal(t, http.StatusCreated, code, body)
+		var resp model.IsolatedCreateSessionResponse
+		require.NoError(t, json.Unmarshal([]byte(body), &resp))
+		if resp.SessionID != "" {
+			_ = runner.DeleteIsolatedSession(resp.SessionID)
+		}
+	})
+
+	t.Run("classify_bwrap_upper_root_error_400", func(t *testing.T) {
+		status, code := classifyIsolatedCreateError(
+			fmt.Errorf(`start bwrap: isolation: extra_writable "/data" conflicts with upper-root tmpfs at /data/isolation`),
+		)
+		require.Equal(t, http.StatusBadRequest, status)
+		require.Equal(t, model.ErrorCodeRuntimeError, code)
+	})
+}
