@@ -94,8 +94,9 @@ class OutputFormatter:
     def __init__(self, fmt: str = "table", *, color: bool = True) -> None:
         self.fmt = fmt
         self.color = color
-        self.console = Console(stderr=False, no_color=not color)
-        self._err_console = Console(stderr=True, no_color=not color)
+        # Paths and SDK messages may contain literal Rich shortcodes such as :rocket:.
+        self.console = Console(stderr=False, no_color=not color, emoji=False)
+        self._err_console = Console(stderr=True, no_color=not color, emoji=False)
 
     def _message(
         self,

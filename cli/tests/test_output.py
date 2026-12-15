@@ -85,6 +85,17 @@ class TestYamlOutput:
 
 
 class TestTableOutput:
+    def test_messages_preserve_literal_paths(self, capsys: pytest.CaptureFixture[str]) -> None:
+        fmt = OutputFormatter("table", color=True)
+        path = "/tmp/[red]:rocket:.txt"
+        fmt.success(f"Written: {path}")
+        fmt.success_panel({"path": path})
+        fmt.error_panel(f"Cannot open {path}")
+
+        captured = capsys.readouterr()
+        assert captured.out.count(path) == 2
+        assert path in captured.err
+
     def test_print_dict_contains_values(self, capsys: pytest.CaptureFixture[str]) -> None:
         fmt = OutputFormatter("table", color=False)
         fmt.print_dict({"host": "example.com", "port": 8080}, title="Config")
