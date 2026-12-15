@@ -77,7 +77,7 @@ func moveFile(src, dst string) error {
 	if err := to.Rename(staged, filepath.Base(dst)); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(src); err != nil {
+	if err := from.RemoveAll(filepath.Base(src)); err != nil {
 		return fmt.Errorf("copied to %s, but could not remove the source: %w", dst, err)
 	}
 	return nil

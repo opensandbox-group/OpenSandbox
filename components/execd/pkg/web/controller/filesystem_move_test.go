@@ -113,6 +113,38 @@ func TestMoveFileAcrossFilesystemsKeepsExistingDestination(t *testing.T) {
 	requireOnlyEntry(t, dstDir, "out")
 }
 
+// The copy can take long enough for another process to replace the parent of src
+// with a symbolic link. The removal must not follow it.
+func TestMoveFileAcrossFilesystemsRemovesOnlyTheCopiedSource(t *testing.T) {
+	srcDir, dstDir := twoFilesystems(t)
+	parent, victim := filepath.Join(srcDir, "parent"), filepath.Join(srcDir, "victim")
+	require.NoError(t, os.Mkdir(parent, 0o755))
+	require.NoError(t, os.Mkdir(victim, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(victim, "f"), []byte("keep"), 0o644))
+	src := filepath.Join(parent, "f")
+	// Large enough that the copy is still running when the staging file appears.
+	require.NoError(t, os.WriteFile(src, make([]byte, 32<<20), 0o644))
+
+	swapped := make(chan error, 1)
+	go func() {
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+			if entries, _ := os.ReadDir(dstDir); len(entries) > 0 {
+				err := os.Rename(parent, parent+"-moved")
+				if err == nil {
+					err = os.Symlink(victim, parent)
+				}
+				swapped <- err
+				return
+			}
+		}
+		swapped <- os.ErrDeadlineExceeded
+	}()
+	require.NoError(t, moveFile(src, filepath.Join(dstDir, "f")))
+
+	require.NoError(t, <-swapped)
+	require.FileExists(t, filepath.Join(victim, "f"))
+}
+
 func TestIsInside(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "app")
