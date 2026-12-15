@@ -916,8 +916,9 @@ spec:
                 type: array
               expireTime:
                 description: |-
-                  ExpireTime specifies when this sandbox should expire and be garbage collected.
-                  If not set, the sandbox will not expire automatically.
+                  ExpireTime specifies the active runtime deadline while the Sandbox is
+                  Running or Resuming. Pause suspends this deadline, and Resume replaces it
+                  atomically. If not set, the runtime does not expire automatically.
                 format: date-time
                 type: string
               failurePolicy:
@@ -932,6 +933,34 @@ spec:
               image:
                 minLength: 1
                 type: string
+              pausedRetention:
+                description: |-
+                  PausedRetention controls how long a paused Sandbox and its checkpoint
+                  remain resumable after each Pause is accepted. Immutable after creation.
+                  When omitted on create, the control plane applies the cluster default.
+                properties:
+                  duration:
+                    description: |-
+                      Duration is the retention window applied from pause acceptance when Mode
+                      is Duration. Must be positive for Duration and omitted for Unlimited.
+                    type: string
+                  mode:
+                    description: |-
+                      PausedRetentionMode defines how a paused Sandbox and its checkpoint are
+                      retained before automatic expiration.
+                    enum:
+                    - Duration
+                    - Unlimited
+                    type: string
+                required:
+                - mode
+                type: object
+                x-kubernetes-validations:
+                - message: duration must be positive when mode is Duration
+                  rule: self.mode != 'Duration' || (has(self.duration) && duration(self.duration)
+                    > duration('0s'))
+                - message: duration must be omitted when mode is Unlimited
+                  rule: self.mode != 'Unlimited' || !has(self.duration)
               poolRef:
                 description: |-
                   PoolRef specifies which SandboxPool this sandbox should be scheduled to.
@@ -998,6 +1027,18 @@ spec:
             - image
             - poolRef
             type: object
+            x-kubernetes-validations:
+            - message: pausedRetention is immutable after creation
+              rule: (has(self.pausedRetention) == has(oldSelf.pausedRetention)) &&
+                (!has(self.pausedRetention) || (self.pausedRetention.mode == oldSelf.pausedRetention.mode
+                && has(self.pausedRetention.duration) == has(oldSelf.pausedRetention.duration)
+                && (!has(self.pausedRetention.duration) || duration(self.pausedRetention.duration)
+                == duration(oldSelf.pausedRetention.duration))))
+            - message: expireTime cannot change while Sandbox remains Paused; set
+                it when resuming
+              rule: '!(has(oldSelf.state) && oldSelf.state == ''Paused'' && has(self.state)
+                && self.state == ''Paused'') || (has(self.expireTime) == has(oldSelf.expireTime)
+                && (!has(self.expireTime) || self.expireTime == oldSelf.expireTime))'
           status:
             description: SandboxStatus defines the observed state of Sandbox.
             properties:
@@ -1259,6 +1300,14 @@ spec:
                       attempt never reuses a terminated task id. Reset clears it.
                     format: int64
                     type: integer
+                  pausedExpireTime:
+                    description: |-
+                      PausedExpireTime is the active paused-retention deadline for the current
+                      pause period (pauseAcceptedAt + pausedRetention.duration). It is set
+                      while Pausing, Publishing, or Paused under Duration retention and nil
+                      when Unlimited or not paused.
+                    format: date-time
+                    type: string
                   state:
                     description: RuntimeState is the lifecycle of the concrete Sandbox
                       runtime.
