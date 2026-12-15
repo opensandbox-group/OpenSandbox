@@ -50,6 +50,27 @@ from opensandbox.transport.retry import (
 logger = logging.getLogger(__name__)
 
 
+def _wake_timeout(
+    response: httpx.Response, attempts: int, elapsed: timedelta
+) -> SandboxWakeTimeoutException:
+    # A retried response is already closed. Keep any buffered diagnostics
+    # without reading a streaming body on the retry path.
+    try:
+        body = response.content
+    except httpx.ResponseNotRead:
+        body = None
+    return SandboxWakeTimeoutException(
+        "sandbox wake timeout: restore did not complete "
+        "within the wake retry budget "
+        f"(attempts={attempts}, waited={elapsed.total_seconds():.3f}s); the "
+        "request was never forwarded and the resume continues server-side",
+        attempts=attempts,
+        waited=elapsed,
+        request_id=response.headers.get("X-Request-ID"),
+        response_body=body,
+    )
+
+
 def _clamp_attempt_timeout(
     request: httpx.Request,
     policy: RetryPolicy,
@@ -146,6 +167,7 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
         retries_used = 0
         wake_attempts_used = 0
         last_exc: BaseException | None = None
+        last_wake: httpx.Response | None = None
         body_replayable = is_body_replayable(request)
 
         baseline_timeout = _capture_baseline_timeout(request)
@@ -179,6 +201,8 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
                 and policy.wake_overall_deadline is not None
                 and elapsed >= policy.wake_overall_deadline
             ):
+                if last_wake is not None:
+                    raise _wake_timeout(last_wake, wake_attempts_used, elapsed)
                 if last_exc is not None:
                     raise last_exc
                 raise httpx.ReadTimeout("wake deadline exceeded before next attempt")
@@ -242,6 +266,7 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
                 and is_wake_timeout_response(response)
             ):
                 last_exc = None
+                last_wake = response
                 wake_attempts_used += 1
                 # Cap before falling back: the same pathological-header
                 # ceiling as the general path; without it a marked 503
@@ -258,9 +283,8 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
                     elapsed=elapsed,
                     retry_after=retry_after,
                 ):
-                    body: bytes | None = None
                     try:
-                        body = await response.aread()
+                        await response.aread()
                     except Exception:
                         logger.debug("failed to read wake-timeout body", exc_info=True)
                     finally:
@@ -273,19 +297,7 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
                                 "failed to close wake-timeout response",
                                 exc_info=True,
                             )
-                    request_id = response.headers.get("X-Request-ID")
-                    raise SandboxWakeTimeoutException(
-                        "sandbox wake timeout: restore did not complete "
-                        f"within the wake retry budget "
-                        f"(attempts={wake_attempts_used}, "
-                        f"waited={elapsed.total_seconds():.3f}s); the "
-                        "request was never forwarded and the resume "
-                        "continues server-side",
-                        attempts=wake_attempts_used,
-                        waited=elapsed,
-                        request_id=request_id,
-                        response_body=body,
-                    )
+                    raise _wake_timeout(response, wake_attempts_used, elapsed)
                 # Clamp only against a general deadline tighter than the
                 # wake wait; the next loop iteration surfaces its
                 # exhaustion.
@@ -326,6 +338,7 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
                 return response
 
             last_exc = exc
+            last_wake = None  # An ordinary failure may have reached the sandbox.
 
             # Compute backoff: honor Retry-After when present.
             retry_after = None

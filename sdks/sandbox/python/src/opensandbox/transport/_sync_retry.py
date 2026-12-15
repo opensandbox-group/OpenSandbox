@@ -24,10 +24,10 @@ from datetime import timedelta
 
 import httpx
 
-from opensandbox.exceptions import SandboxWakeTimeoutException
 from opensandbox.transport._async_retry import (
     _capture_baseline_timeout,
     _clamp_attempt_timeout,
+    _wake_timeout,
 )
 from opensandbox.transport._classify import (
     classify_transport_exception,
@@ -94,6 +94,7 @@ class RetrySyncTransport(httpx.BaseTransport):
         retries_used = 0
         wake_attempts_used = 0
         last_exc: BaseException | None = None
+        last_wake: httpx.Response | None = None
         body_replayable = is_body_replayable(request)
 
         baseline_timeout = _capture_baseline_timeout(request)
@@ -122,6 +123,8 @@ class RetrySyncTransport(httpx.BaseTransport):
                 and policy.wake_overall_deadline is not None
                 and elapsed >= policy.wake_overall_deadline
             ):
+                if last_wake is not None:
+                    raise _wake_timeout(last_wake, wake_attempts_used, elapsed)
                 if last_exc is not None:
                     raise last_exc
                 raise httpx.ReadTimeout("wake deadline exceeded before next attempt")
@@ -150,6 +153,7 @@ class RetrySyncTransport(httpx.BaseTransport):
                 and is_wake_timeout_response(response)
             ):
                 last_exc = None
+                last_wake = response
                 wake_attempts_used += 1
                 # Cap before falling back: the same pathological-header
                 # ceiling as the general path; without it a marked 503
@@ -166,14 +170,12 @@ class RetrySyncTransport(httpx.BaseTransport):
                     elapsed=elapsed,
                     retry_after=retry_after,
                 ):
-                    body: bytes | None = None
                     try:
-                        body = response.read()
+                        response.read()
                     except Exception:
                         logger.debug(
                             "failed to read wake-timeout body", exc_info=True
                         )
-                    request_id = response.headers.get("X-Request-ID")
                     try:
                         response.close()
                     except Exception:
@@ -181,18 +183,7 @@ class RetrySyncTransport(httpx.BaseTransport):
                             "failed to close wake-timeout response",
                             exc_info=True,
                         )
-                    raise SandboxWakeTimeoutException(
-                        "sandbox wake timeout: restore did not complete "
-                        f"within the wake retry budget "
-                        f"(attempts={wake_attempts_used}, "
-                        f"waited={elapsed.total_seconds():.3f}s); the "
-                        "request was never forwarded and the resume "
-                        "continues server-side",
-                        attempts=wake_attempts_used,
-                        waited=elapsed,
-                        request_id=request_id,
-                        response_body=body,
-                    )
+                    raise _wake_timeout(response, wake_attempts_used, elapsed)
                 # Clamp only against budgets tighter than the wake wait
                 # (general deadline / readiness deadline); the next loop
                 # iteration surfaces their exhaustion.
@@ -242,6 +233,7 @@ class RetrySyncTransport(httpx.BaseTransport):
                 return response
 
             last_exc = exc
+            last_wake = None  # An ordinary failure may have reached the sandbox.
 
             retry_after = None
             if response is not None:

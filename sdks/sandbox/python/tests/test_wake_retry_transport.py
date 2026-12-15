@@ -374,11 +374,8 @@ async def test_generic_wait_must_fit_wake_budget(
     assert [event.cause for event in events] == [RetryCause.WAKE_TIMEOUT]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("case", ["fits", "unbounded", "no-marker", "oversleep"])
-async def test_generic_retry_after_wake_controls(
-    monkeypatch: pytest.MonkeyPatch, asynchronous: bool, case: str
+def _patch_retry_clock(
+    monkeypatch: pytest.MonkeyPatch, asynchronous: bool, *, oversleep: bool
 ) -> None:
     from types import SimpleNamespace
 
@@ -386,7 +383,7 @@ async def test_generic_retry_after_wake_controls(
 
     def sleep(seconds: float) -> None:
         nonlocal clock
-        clock += 2 if case == "oversleep" else seconds
+        clock += 2 if oversleep else seconds
 
     async def async_sleep(seconds: float) -> None:
         sleep(seconds)
@@ -396,6 +393,42 @@ async def test_generic_retry_after_wake_controls(
     if asynchronous:
         monkeypatch.setattr(module + ".asyncio.sleep", async_sleep)
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_wake_only_oversleep_preserves_marked_timeout(
+    monkeypatch: pytest.MonkeyPatch, asynchronous: bool, streaming: bool
+) -> None:
+    _patch_retry_clock(monkeypatch, asynchronous, oversleep=True)
+    policy = _wake_policy(max_retries=0, wake_overall_deadline=timedelta(seconds=1.5))
+    marked = _wake_503("1")
+    if streaming:
+        marked = httpx.Response(
+            503, headers=marked.headers, stream=httpx.ByteStream(_WAKE_BODY)
+        )
+    marked.headers["X-Request-ID"] = "wake-2"
+    script = [_wake_503("0"), marked]
+    request = httpx.Request("POST", "https://example.test/", content=b"payload")
+    with pytest.raises(SandboxWakeTimeoutException) as info:
+        if asynchronous:
+            await RetryAsyncTransport(_ScriptAsync(script), policy).handle_async_request(request)
+        else:
+            RetrySyncTransport(_ScriptSync(script), policy).handle_request(request)
+    assert not script and marked.is_closed
+    assert info.value.attempts == 2
+    assert info.value.waited == timedelta(seconds=2)
+    assert info.value.request_id == "wake-2"
+    assert info.value.response_body == (None if streaming else _WAKE_BODY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("case", ["fits", "unbounded", "no-marker", "oversleep"])
+async def test_generic_retry_after_wake_controls(
+    monkeypatch: pytest.MonkeyPatch, asynchronous: bool, case: str
+) -> None:
+    _patch_retry_clock(monkeypatch, asynchronous, oversleep=case == "oversleep")
     policy = RetryPolicy(
         max_retries=1,
         initial_backoff=timedelta(seconds=2 if case in ("no-marker", "unbounded") else 0.1),
