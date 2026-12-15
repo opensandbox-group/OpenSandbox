@@ -61,6 +61,7 @@ from opensandbox_server.services.k8s.provider_common import (
     _build_execd_init_container,
     _build_main_container,
     _container_to_dict,
+    _create_workload_secret,
     _extract_platform_unschedulable_message_from_pod,
     _workload_platform_constraint_scope,
 )
@@ -280,7 +281,7 @@ class AgentSandboxProvider(WorkloadProvider):
                 owner_kind="Sandbox",
             )
             try:
-                self.k8s_client.create_secret(namespace=namespace, body=secret)
+                _create_workload_secret(self.k8s_client, namespace, secret, "imagePullSecret")
                 logger.info(f"Created imagePullSecret for sandbox {sandbox_id}")
             except Exception:
                 logger.warning(
@@ -312,7 +313,9 @@ class AgentSandboxProvider(WorkloadProvider):
                 secret_name=egress_settings.signing_key_secret_name,
             )
             try:
-                self.k8s_client.create_secret(namespace=namespace, body=signing_secret)
+                _create_workload_secret(
+                    self.k8s_client, namespace, signing_secret, "egress signing Secret"
+                )
                 logger.info(f"Created egress signing Secret for sandbox {sandbox_id}")
             except Exception:
                 logger.warning(

@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, Optional
 
 from fastapi import HTTPException, status
 from kubernetes.client import (
+    ApiException,
     V1AppArmorProfile,
     V1Capabilities,
     V1Container,
@@ -32,6 +33,11 @@ from opensandbox_server.api.schema import ImageSpec
 from opensandbox_server.extensions.keys import ISOLATION_UPPER_MOUNT_PATH
 from opensandbox_server.services.constants import SandboxErrorCodes
 from opensandbox_server.services.helpers import parse_gpu_request
+from opensandbox_server.services.k8s.client import K8sClient
+from opensandbox_server.services.k8s.error_helpers import (
+    _build_quota_exceeded_error,
+    _quota_rejection_message,
+)
 from opensandbox_server.services.k8s.egress_helper import (
     build_security_context_for_sandbox_container,
     prep_execd_init_for_egress,
@@ -59,6 +65,23 @@ _K8S_NVIDIA_GPU_RESOURCE = "nvidia.com/gpu"
 # rejects).
 _DISK_RESOURCE_LIMIT_KEYS = ("disk", "storage", "ephemeral-storage")
 _K8S_EPHEMERAL_STORAGE_RESOURCE = "ephemeral-storage"
+
+
+def _create_workload_secret(client: K8sClient, namespace: str, body: Any, purpose: str) -> None:
+    """Capture the failed operation before provider rollback, without echoing Secret data."""
+    try:
+        client.create_secret(namespace=namespace, body=body)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        message = f"Failed to create {purpose}"
+        if _quota_rejection_message(exc):
+            raise _build_quota_exceeded_error(f"{message} (exceeded quota)") from None
+        if isinstance(exc, ApiException):
+            if exc.status == 404 and "namespace" in str(exc).lower():
+                message += " (namespace not found)"
+            raise ApiException(status=exc.status, reason=message) from None
+        raise RuntimeError(message) from None
 
 
 def _translate_resource_limits_for_k8s(
