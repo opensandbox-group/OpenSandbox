@@ -14,6 +14,7 @@
 
 import inspect
 import logging
+from typing import Optional
 
 from fastapi import HTTPException
 
@@ -55,6 +56,14 @@ class CompositeSandboxService(SandboxService, ExtensionService):
     def set_tenant_provider(self, provider: object) -> None:
         self._kubernetes.set_tenant_provider(provider)
         self._fsb.set_tenant_provider(provider)
+
+    def set_jwks_invalidator(self, invalidator: Optional[object]) -> None:
+        self._kubernetes.set_jwks_invalidator(invalidator)
+
+    def get_egress_signing_jwk(
+        self, scope: str, sandbox_id: str, kid: str
+    ) -> Optional[dict]:
+        return self._kubernetes.get_egress_signing_jwk(scope, sandbox_id, kid)
 
     def close(self) -> None:
         self._fsb.close()

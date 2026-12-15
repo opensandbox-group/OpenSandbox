@@ -18,9 +18,12 @@ import asyncio
 import logging
 import math
 import time
+from contextvars import copy_context
 from datetime import datetime, timezone
-from typing import Optional, Dict, Any
+from functools import partial
+from typing import Optional, Dict, Any, Callable, ParamSpec, TypeVar
 
+import anyio
 from fastapi import HTTPException, status
 from kubernetes.client import ApiException
 
@@ -44,6 +47,7 @@ from opensandbox_server.api.schema import (
 )
 from opensandbox_server.config import AppConfig, INGRESS_MODE_GATEWAY, SecureAccessConfig, get_config
 from opensandbox_server.services.constants import (
+    EGRESS_SIGNING_JWK_ANNOTATION,
     EXECD_ACCESS_TOKEN_ENV,
     EXECD_INIT_AUTH_ENV,
     SANDBOX_ID_LABEL,
@@ -51,6 +55,8 @@ from opensandbox_server.services.constants import (
     SANDBOX_TENANT_LABEL,
     SandboxErrorCodes,
 )
+from opensandbox_server.services.egress_signing import parse_recorded_jwk
+from opensandbox_server.services.jwks import JWKSBackendError
 from opensandbox_server.services.endpoint_auth import generate_egress_token, generate_secure_access_token
 from opensandbox_server.services.execd_auth import ExecdTokenManager
 from opensandbox_server.services.extension_service import ExtensionService
@@ -160,6 +166,38 @@ def _deleted_before_ready_error(sandbox_id: str, detail: Optional[str] = None) -
     )
 
 
+_WriteParams = ParamSpec("_WriteParams")
+_WriteResult = TypeVar("_WriteResult")
+
+
+async def _finish_kubernetes_write(
+    write: Callable[_WriteParams, _WriteResult],
+    /,
+    *args: _WriteParams.args,
+    **kwargs: _WriteParams.kwargs,
+) -> _WriteResult:
+    # Track the executor future directly. Server shutdown can cancel every
+    # asyncio task, but the Kubernetes write in the worker thread keeps running.
+    loop = asyncio.get_running_loop()
+    write_future = loop.run_in_executor(None, copy_context().run, partial(write, *args, **kwargs))
+    try:
+        return await asyncio.shield(write_future)
+    except asyncio.CancelledError:
+        # AnyIO cancels every subsequent await in the request scope. Shield
+        # that scope while settling the write, alongside direct task cancels.
+        with anyio.CancelScope(shield=True):
+            while not write_future.done():
+                try:
+                    await asyncio.shield(write_future)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+        if not write_future.cancelled() and (error := write_future.exception()) is not None:
+            logger.warning("Kubernetes write failed during sandbox cancellation", exc_info=error)
+        raise
+
+
 class KubernetesSandboxService(
     K8sDiagnosticsMixin, K8sStartupDiagnosticsMixin, SandboxService, ExtensionService
 ):
@@ -186,6 +224,7 @@ class KubernetesSandboxService(
                 execd_cfg.auth_signing_key_file,
             )
         self._tenant_provider: Optional[TenantProvider] = None
+        self._jwks_invalidator: Optional[Any] = None
         # Monotonic timestamp of the last RBAC-forbidden cluster-wide lookup;
         # lookups are skipped until the backoff window elapses. Thread-race
         # tolerant: a stale read costs at most one extra denied LIST.
@@ -1142,6 +1181,19 @@ class KubernetesSandboxService(
         # until pod teardown.
         workload_left_alive = False
         created_managed_pvcs: list[str] = []
+        provisioning_workload = False
+
+        def rollback_workload() -> None:
+            nonlocal workload_left_alive
+            try:
+                self.workload_provider.delete_workload(sandbox_id, self._resolve_namespace())
+            except Exception as exc:
+                workload_absent = exc.status == 404 if isinstance(exc, ApiException) else _is_not_found_error(exc)
+                if not workload_absent:
+                    logger.error("Failed to roll back sandbox %s", sandbox_id, exc_info=exc)
+                    return
+            workload_left_alive = False
+
         try:
             ensure_volumes_valid(
                 request.volumes,
@@ -1176,13 +1228,15 @@ class KubernetesSandboxService(
 
             if request.volumes:
                 managed_pvcs_may_exist = True
-                created_managed_pvcs = await asyncio.to_thread(
+                created_managed_pvcs = await _finish_kubernetes_write(
                     self._ensure_pvc_volumes, request.volumes, sandbox_id
                 )
 
             # ValueError means preflight rejected without creating a CR; other failures need rollback before PVC cleanup.
+            provisioning_workload = True
+            workload_left_alive = True
             try:
-                workload_info = await asyncio.to_thread(
+                workload_info = await _finish_kubernetes_write(
                     self.workload_provider.create_workload,
                     sandbox_id=sandbox_id,
                     namespace=self._resolve_namespace(),
@@ -1199,46 +1253,21 @@ class KubernetesSandboxService(
                     egress_settings=context.egress_settings,
                     volumes=request.volumes,
                     platform=request.platform,
+                    egress_signing_private_pem=context.egress_signing_private_pem,
                 )
-                workload_left_alive = True
+                context.egress_signing_private_pem = None
             except ValueError:
                 # Preflight failed; no CR. PVCs are safe to sweep.
+                workload_left_alive = False
                 raise
             except Exception as create_ex:
-                # A 403 quota admission rejection is terminal and deserves a
-                # clean 4xx (not the generic 500 API_ERROR) — classify it up
-                # front, roll back as below, then raise the mapped error.
                 quota_error_message = _quota_rejection_message(create_ex)
-                # A rollback 404 is equivalent to successful deletion for PVC cleanup.
-                try:
-                    await asyncio.to_thread(
-                        self.workload_provider.delete_workload,
-                        sandbox_id,
-                        self._resolve_namespace(),
-                    )
-                    logger.info(
-                        f"Rolled back partial workload for sandbox {sandbox_id} "
-                        f"after create_workload failure: {create_ex}"
-                    )
-                except Exception as rb_ex:
-                    if _is_not_found_error(rb_ex):
-                        logger.info(
-                            f"Rollback found no workload for sandbox {sandbox_id} "
-                            f"(already gone); treating as deleted. create_ex={create_ex}"
-                        )
-                    else:
-                        # Retain PVCs when rollback fails: the workload may still use them.
-                        workload_left_alive = True
-                        logger.error(
-                            f"sandbox={sandbox_id} | create_workload raised and rollback "
-                            f"delete_workload also failed; managed PVCs will be left for "
-                            f"the next delete_sandbox to sweep. create_ex={create_ex}, "
-                            f"rollback_ex={rb_ex}"
-                        )
+                await _finish_kubernetes_write(rollback_workload)
                 if quota_error_message:
                     raise _build_quota_exceeded_error(quota_error_message)
                 raise
 
+            provisioning_workload = False
             logger.info(
                 f"Created sandbox: id={sandbox_id}, workload={workload_info.get('name')}"
             )
@@ -1321,6 +1350,10 @@ class KubernetesSandboxService(
                         logger.error(f"Failed to cleanup sandbox {sandbox_id}", exc_info=cleanup_ex)
                 raise
 
+        except asyncio.CancelledError:
+            if provisioning_workload and workload_left_alive:
+                await _finish_kubernetes_write(rollback_workload)
+            raise
         except HTTPException:
             raise
         except ValueError as e:
@@ -1372,7 +1405,7 @@ class KubernetesSandboxService(
                     # anything else. Offload — the sync list+delete loop would
                     # otherwise stall the event loop when the API server is
                     # slow or several PVCs need sweeping.
-                    await asyncio.to_thread(self._cleanup_managed_pvcs, sandbox_id)
+                    await _finish_kubernetes_write(self._cleanup_managed_pvcs, sandbox_id)
 
     def get_sandbox(self, sandbox_id: str) -> Sandbox:
         try:
@@ -1447,12 +1480,16 @@ class KubernetesSandboxService(
             # retry can sweep orphans; other errors leave the workload in place,
             # so we must not delete its PVCs.
             if e.status_code == status.HTTP_404_NOT_FOUND:
+                if self._jwks_invalidator is not None:
+                    self._jwks_invalidator(sandbox_id)
                 self._cleanup_managed_pvcs(sandbox_id)
             raise
         except Exception as e:
             logger.error(f"Error deleting sandbox {sandbox_id}: {e}")
             raise _build_k8s_api_error("delete sandbox", e) from e
 
+        if self._jwks_invalidator is not None:
+            self._jwks_invalidator(sandbox_id)
         self._cleanup_managed_pvcs(sandbox_id)
 
     def _cleanup_managed_pvcs(self, sandbox_id: str) -> None:
@@ -1563,6 +1600,8 @@ class KubernetesSandboxService(
             if get_current_tenant() is not None:
                 _get_owned_workload_or_404(self.workload_provider, ns, sandbox_id)
             self.workload_provider.resume_sandbox(sandbox_id, ns)
+            if self._jwks_invalidator is not None:
+                self._jwks_invalidator(sandbox_id)
         except HTTPException:
             raise
         except NotImplementedError:
@@ -1599,6 +1638,68 @@ class KubernetesSandboxService(
                     "message": f"Failed to resume sandbox: {e}",
                 },
             )
+
+    def set_jwks_invalidator(self, invalidator: Optional[object]) -> None:
+        self._jwks_invalidator = invalidator
+
+    _RESERVED_JWKS_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
+
+    def _allowed_jwks_namespaces(self) -> Optional[set[str]]:
+        """Return allowed namespaces for sidecar JWKS lookup, or None when provider cannot enumerate."""
+        default_ns = self.namespace or "default"
+        if self._tenant_provider is None:
+            return {default_ns}
+        if not getattr(self._tenant_provider, "supports_enumeration", True):
+            # Non-enumerable providers (e.g. HTTPTenantProvider) only cache tenants
+            # seen by this replica; gating on list_tenants() would false-404 cold replicas.
+            return None
+        try:
+            tenants = self._tenant_provider.list_tenants()
+        except Exception as exc:
+            logger.warning(f"jwks: failed to enumerate tenant namespaces: {exc}")
+            raise JWKSBackendError(
+                f"failed to enumerate tenant namespaces: {exc}"
+            ) from exc
+        allowed = {default_ns}
+        for entry in tenants:
+            if entry.namespace:
+                allowed.add(entry.namespace)
+        return allowed
+
+    def get_egress_signing_jwk(
+        self, scope: str, sandbox_id: str, kid: str
+    ) -> Optional[dict]:
+        """O(1) scoped sidecar JWK lookup via namespace (never cluster-wide list)."""
+        default_ns = self.namespace or "default"
+        allowed = self._allowed_jwks_namespaces()
+        if allowed is not None:
+            if scope not in allowed:
+                return None
+        elif scope != default_ns and scope in self._RESERVED_JWKS_NAMESPACES:
+            return None
+        # Never lazily spawn a namespace WorkloadInformer from unauthenticated
+        # JWKS lookups: consult an already-running informer if present, else fall
+        # back to a single direct GET.
+        workload = self.workload_provider.get_workload(
+            sandbox_id=sandbox_id,
+            namespace=scope,
+            allow_informer_start=False,
+        )
+        if not workload:
+            return None
+        if allowed is None and scope != default_ns:
+            if not _workload_labels(workload).get(SANDBOX_TENANT_LABEL):
+                return None
+        if isinstance(workload, dict):
+            annotations = workload.get("metadata", {}).get("annotations") or {}
+        else:
+            md = getattr(workload, "metadata", None)
+            raw_ann = getattr(md, "annotations", None) if md else None
+            annotations = raw_ann if isinstance(raw_ann, dict) else {}
+        raw = annotations.get(EGRESS_SIGNING_JWK_ANNOTATION)
+        if not isinstance(raw, str) or not raw:
+            return None
+        return parse_recorded_jwk(raw, expected_kid=kid)
 
     def get_access_renew_extend_seconds(self, sandbox_id: str) -> Optional[int]:
         ns = self._resolve_namespace_for_lookup(sandbox_id)
@@ -1643,6 +1744,16 @@ class KubernetesSandboxService(
                 ns,
                 sandbox_id,
             )
+
+            metadata = workload.get("metadata") if isinstance(workload, dict) else None
+            if (metadata or {}).get("deletionTimestamp"):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": SandboxErrorCodes.INVALID_STATE,
+                        "message": f"Sandbox {sandbox_id} is being deleted.",
+                    },
+                )
 
             current_expiration = self.workload_provider.get_expiration(workload)
             if current_expiration is None:

@@ -340,7 +340,9 @@ func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host s
 		telemetry.RecordDNSForward(elapsed)
 	}
 	var received time.Time
-	if origins != nil && host != sandboxHostLocalDomain {
+	if host == sandboxHostLocalDomain {
+		origins = nil
+	} else if origins != nil {
 		received = origins.now()
 	}
 	if err := p.maybeNotifyResolvedWith(domain, resp, notify); err != nil {
@@ -362,7 +364,7 @@ func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host s
 }
 
 func (p *Proxy) writeForwardedReply(w dns.ResponseWriter, r, resp *dns.Msg, origins *HTTPOrigins, received time.Time) {
-	if received.IsZero() {
+	if origins == nil {
 		p.writeReply(w, r, resp, telemetry.DNSReplyStageAnswer)
 		return
 	}

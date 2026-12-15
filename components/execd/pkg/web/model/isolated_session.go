@@ -267,8 +267,10 @@ type CapabilitiesResponse struct {
 	// Per-mode private network namespace availability (share_net=false).
 	// execd rejects such create requests with a named error when the
 	// requested mode's flag is false.
-	SetprivNetAvailable bool               `json:"setpriv_net_available"`
-	UsernsNetAvailable  bool               `json:"userns_net_available"`
-	Hardening           *HardeningStatus   `json:"hardening,omitempty"`
-	RuntimeInit         *RuntimeInitStatus `json:"runtimeInit,omitempty"`
+	SetprivNetAvailable bool             `json:"setpriv_net_available"`
+	UsernsNetAvailable  bool             `json:"userns_net_available"`
+	Hardening           *HardeningStatus `json:"hardening,omitempty"`
+	// RuntimeInit is an internal control-plane capability advertisement
+	// (intentionally omitted from public specs/execd-api.yaml SDK models).
+	RuntimeInit *RuntimeInitStatus `json:"runtimeInit,omitempty"`
 }

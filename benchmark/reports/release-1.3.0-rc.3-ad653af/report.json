@@ -19,7 +19,7 @@
     "readiness_poll_ms": 10,
     "nodes": [
       {
-        "name": "ap-southeast-1.10.79.205.203",
+        "name": "ack-node-1",
         "kernel_version": "5.10.134-19.6.1.lifsea8.x86_64",
         "os_image": "Alibaba Cloud Linux Lifsea (ContainerOS) 3",
         "container_runtime": "containerd://2.1.9",
@@ -31,7 +31,7 @@
         "spill_dir_available": false
       },
       {
-        "name": "ap-southeast-1.10.79.205.204",
+        "name": "ack-node-2",
         "kernel_version": "5.10.134-19.6.1.lifsea8.x86_64",
         "os_image": "Alibaba Cloud Linux Lifsea (ContainerOS) 3",
         "container_runtime": "containerd://2.1.9",
@@ -1580,7 +1580,7 @@
         "batch_create_concurrency": 32,
         "distinct_node_count": 1,
         "distinct_nodes": [
-          "ap-southeast-1.10.79.205.203"
+          "ack-node-1"
         ],
         "early_stopped": false,
         "max_batch_failure_rate": 0.05,
@@ -1947,7 +1947,7 @@
         "measurement_scope": "guest_absolute",
         "network": {
           "tool": "http-probe",
-          "target": "http://10.79.209.76:8080/health",
+          "target": "http://192.0.2.10:8080/health",
           "concurrency": 4,
           "requests": 20,
           "failed": 20,
@@ -2149,7 +2149,7 @@
       "extra": {
         "aggressor_count": 1,
         "aggressor_nodes": [
-          "ap-southeast-1.10.79.205.203"
+          "ack-node-1"
         ],
         "aggressor_ratio": 0.1,
         "baseline_failure_rate": 0,
@@ -2176,7 +2176,7 @@
         ],
         "victim_count": 9,
         "victim_nodes": [
-          "ap-southeast-1.10.79.205.203"
+          "ack-node-1"
         ]
       }
     }

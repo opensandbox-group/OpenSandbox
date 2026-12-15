@@ -551,8 +551,9 @@ func TestPolicyRelayMethodNotAllowed(t *testing.T) {
 	rec := doPolicy(t, srv, http.MethodPost, policyTestUID, policyPutDoc(policyAllow(), 0, false, false), "")
 	require.Equal(t, http.StatusMethodNotAllowed, rec.Code)
 	assert.Contains(t, rec.Header().Get("Allow"), "PUT")
+	assert.Contains(t, rec.Header().Get("Allow"), "PATCH")
 
-	rec = doPolicy(t, srv, http.MethodPatch, policyTestUID, "{}", "")
+	rec = doPolicy(t, srv, http.MethodOptions, policyTestUID, "", "")
 	require.Equal(t, http.StatusMethodNotAllowed, rec.Code)
 
 	// The bare /policy path redirects into the subtree; the old UID-header

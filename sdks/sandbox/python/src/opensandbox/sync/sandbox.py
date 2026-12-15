@@ -23,6 +23,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
+from opensandbox._httpx import close_services
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.constants import DEFAULT_EGRESS_PORT, DEFAULT_EXECD_PORT
 from opensandbox.exceptions import (
@@ -417,12 +418,28 @@ class SandboxSync:
         issues in context manager cleanup.
         """
         try:
-            self._connection_config.close_transport_if_owned()
-            logger.debug(f"Closed resources for sandbox {self.id}")
-        except Exception as e:
-            logger.warning(
-                f"Error closing resources for sandbox {self.id}: {e}", exc_info=True
+            close_services(
+                (
+                    self._sandbox_service,
+                    self._filesystem_service,
+                    self._command_service,
+                    self._health_service,
+                    self._metrics_service,
+                    self._egress_service,
+                    self._diagnostics_service,
+                    self._isolated_service,
+                ),
+                log=logger,
+                context=f"sandbox {self.id}",
             )
+        finally:
+            try:
+                self._connection_config.close_transport_if_owned()
+                logger.debug(f"Closed resources for sandbox {self.id}")
+            except Exception as e:
+                logger.warning(
+                    f"Error closing resources for sandbox {self.id}: {e}", exc_info=True
+                )
 
     def destroy(self) -> None:
         """
@@ -553,14 +570,14 @@ class SandboxSync:
             )
         if not skip_health_check:
             validate_polling_interval(health_check_polling_interval)
+        if inherit_snapshot_resources and not snapshot_id:
+            raise InvalidArgumentException("inherit_snapshot_resources requires a snapshot ID")
 
         config = (
             connection_config or ConnectionConfigSync()
         ).with_transport_if_missing()
         env = env or {}
         metadata = metadata or {}
-        if inherit_snapshot_resources and not snapshot_id:
-            raise InvalidArgumentException("inherit_snapshot_resources requires a snapshot ID")
         if image is not None:
             entrypoint = entrypoint or ["tail", "-f", "/dev/null"]
         if (image is not None or snapshot_id is not None) and not inherit_snapshot_resources:
@@ -685,6 +702,54 @@ class SandboxSync:
         )
 
     @classmethod
+    def _assemble(
+        cls,
+        *,
+        sandbox_id: str,
+        factory: AdapterFactorySync,
+        sandbox_service: SandboxesSync,
+        execd_endpoint: SandboxEndpoint,
+        egress_service: EgressSync,
+        connection_config: ConnectionConfigSync,
+        custom_health_check: Callable[["SandboxSync"], bool] | None,
+        origin: str,
+        created_services: list[object],
+    ) -> "SandboxSync":
+        def track(service: Any) -> Any:
+            created_services.append(service)
+            return service
+
+        return cls(
+            sandbox_id=sandbox_id,
+            sandbox_service=sandbox_service,
+            filesystem_service=track(factory.create_filesystem_service(execd_endpoint)),
+            command_service=track(factory.create_command_service(execd_endpoint)),
+            health_service=track(factory.create_health_service(execd_endpoint)),
+            metrics_service=track(factory.create_metrics_service(execd_endpoint)),
+            egress_service=egress_service,
+            diagnostics_service=track(factory.create_diagnostics_service()),
+            isolated_service=track(
+                factory.create_isolated_session_service(execd_endpoint)
+            ),
+            connection_config=connection_config,
+            custom_health_check=custom_health_check,
+            origin=origin,
+        )
+
+    @staticmethod
+    def _cleanup_failed_init(
+        sandbox: "SandboxSync | None",
+        services: list[object],
+        config: ConnectionConfigSync,
+        context: str,
+    ) -> None:
+        if sandbox is not None:
+            sandbox.close()
+        else:
+            close_services(services, log=logger, context=context)
+            config.close_transport_if_owned()
+
+    @classmethod
     def _launch(
         cls,
         *,
@@ -702,10 +767,13 @@ class SandboxSync:
         factory = AdapterFactorySync(config)
         sandbox_id: str | None = None
         sandbox_service: SandboxesSync | None = None
+        sandbox: SandboxSync | None = None
+        created_services: list[object] = []
         create_started = time.monotonic()
 
         try:
             sandbox_service = factory.create_sandbox_service()
+            created_services.append(sandbox_service)
             response = create_call(sandbox_service)
             sandbox_id = response.id
             budget = ReadinessBudget(ready_timeout, health_check_polling_interval)
@@ -719,6 +787,7 @@ class SandboxSync:
                     )
                 )
                 egress_service = factory.create_network_policy_service(response.id)
+                created_services.append(egress_service)
             else:
                 execd_endpoint = budget.endpoint_sync(
                     lambda: sandbox_service.get_sandbox_endpoint(
@@ -746,22 +815,18 @@ class SandboxSync:
                     egress_service = factory.create_network_policy_service(response.id)
                 else:
                     egress_service = factory.create_egress_service(egress_endpoint)
+                created_services.append(egress_service)
 
-            sandbox = cls(
+            sandbox = cls._assemble(
                 sandbox_id=response.id,
+                factory=factory,
                 sandbox_service=sandbox_service,
-                filesystem_service=factory.create_filesystem_service(execd_endpoint),
-                command_service=factory.create_command_service(execd_endpoint),
-                health_service=factory.create_health_service(execd_endpoint),
-                metrics_service=factory.create_metrics_service(execd_endpoint),
+                execd_endpoint=execd_endpoint,
                 egress_service=egress_service,
-                diagnostics_service=factory.create_diagnostics_service(),
-                isolated_service=factory.create_isolated_session_service(
-                    execd_endpoint
-                ),
                 connection_config=config,
                 custom_health_check=health_check,
                 origin=origin,
+                created_services=created_services,
             )
 
             if not skip_health_check:
@@ -800,7 +865,12 @@ class SandboxSync:
                         f"Failed to clean up sandbox {sandbox_id} after creation failure",
                         exc_info=cleanup_ex,
                     )
-            config.close_transport_if_owned()
+            cls._cleanup_failed_init(
+                sandbox,
+                created_services,
+                config,
+                f"sandbox {sandbox_id or 'uninitialized'}",
+            )
             if not isinstance(e, Exception):
                 raise
             if isinstance(e, SandboxException):
@@ -846,9 +916,12 @@ class SandboxSync:
         ).with_transport_if_missing()
         logger.info(f"Connecting to sandbox: {sandbox_id}")
         factory = AdapterFactorySync(config)
+        sandbox: SandboxSync | None = None
+        created_services: list[object] = []
 
         try:
             sandbox_service = factory.create_sandbox_service()
+            created_services.append(sandbox_service)
             budget = ReadinessBudget(connect_timeout, health_check_polling_interval)
             execd_endpoint = budget.endpoint_sync(
                 lambda: sandbox_service.get_sandbox_endpoint(
@@ -868,22 +941,18 @@ class SandboxSync:
                     )
                 )
                 egress_service = factory.create_egress_service(egress_endpoint)
+            created_services.append(egress_service)
 
-            sandbox = cls(
+            sandbox = cls._assemble(
                 sandbox_id=sandbox_id,
+                factory=factory,
                 sandbox_service=sandbox_service,
-                filesystem_service=factory.create_filesystem_service(execd_endpoint),
-                command_service=factory.create_command_service(execd_endpoint),
-                health_service=factory.create_health_service(execd_endpoint),
-                metrics_service=factory.create_metrics_service(execd_endpoint),
+                execd_endpoint=execd_endpoint,
                 egress_service=egress_service,
-                diagnostics_service=factory.create_diagnostics_service(),
-                isolated_service=factory.create_isolated_session_service(
-                    execd_endpoint
-                ),
                 connection_config=config,
                 custom_health_check=health_check,
                 origin=origin,
+                created_services=created_services,
             )
 
             if not skip_health_check:
@@ -896,7 +965,9 @@ class SandboxSync:
             logger.info(f"Connected to sandbox {sandbox_id}")
             return sandbox
         except BaseException as e:
-            config.close_transport_if_owned()
+            cls._cleanup_failed_init(
+                sandbox, created_services, config, f"sandbox {sandbox_id}"
+            )
             if not isinstance(e, Exception) or isinstance(e, SandboxException):
                 raise
             raise SandboxInternalException(f"Failed to connect to sandbox: {e}") from e
@@ -939,9 +1010,12 @@ class SandboxSync:
 
         logger.info(f"Resuming sandbox: {sandbox_id}")
         factory = AdapterFactorySync(config)
+        sandbox: SandboxSync | None = None
+        created_services: list[object] = []
 
         try:
             sandbox_service = factory.create_sandbox_service()
+            created_services.append(sandbox_service)
             sandbox_service.resume_sandbox(sandbox_id)
 
             budget = ReadinessBudget(resume_timeout, health_check_polling_interval)
@@ -963,22 +1037,18 @@ class SandboxSync:
                     )
                 )
                 egress_service = factory.create_egress_service(egress_endpoint)
+            created_services.append(egress_service)
 
-            sandbox = cls(
+            sandbox = cls._assemble(
                 sandbox_id=sandbox_id,
+                factory=factory,
                 sandbox_service=sandbox_service,
-                filesystem_service=factory.create_filesystem_service(execd_endpoint),
-                command_service=factory.create_command_service(execd_endpoint),
-                health_service=factory.create_health_service(execd_endpoint),
-                metrics_service=factory.create_metrics_service(execd_endpoint),
+                execd_endpoint=execd_endpoint,
                 egress_service=egress_service,
-                diagnostics_service=factory.create_diagnostics_service(),
-                isolated_service=factory.create_isolated_session_service(
-                    execd_endpoint
-                ),
                 connection_config=config,
                 custom_health_check=health_check,
                 origin=origin,
+                created_services=created_services,
             )
 
             if not skip_health_check:
@@ -990,7 +1060,9 @@ class SandboxSync:
 
             return sandbox
         except BaseException as e:
-            config.close_transport_if_owned()
+            cls._cleanup_failed_init(
+                sandbox, created_services, config, f"sandbox {sandbox_id}"
+            )
             if not isinstance(e, Exception) or isinstance(e, SandboxException):
                 raise
             raise SandboxInternalException(f"Failed to resume sandbox: {e}") from e

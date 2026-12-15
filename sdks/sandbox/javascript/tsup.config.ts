@@ -13,7 +13,7 @@
 // limitations under the License.
 import { defineConfig } from "tsup";
 
-const entries = ["src/index.ts", "src/internal.ts", "src/poolRedis.ts"];
+const entries = ["src/index.ts", "src/internal.ts", "src/poolRedis.ts", "src/resolverAuth.ts"];
 
 export default defineConfig([
   {

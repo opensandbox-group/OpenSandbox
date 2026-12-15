@@ -196,7 +196,10 @@ func run() (exitCode int) {
 			<-signalCtx.Done()
 			return
 		}
-		implementation, buildErr := registry.BuildSource(sourceName, registry.SourceDependencies{Config: cfg, Store: sourceStore, State: sourceState, Logger: log, OnError: onRuntimeError})
+		implementation, buildErr := registry.BuildSource(sourceName, registry.SourceDependencies{
+			Config: cfg, Store: sourceStore, State: sourceState, Logger: log, OnError: onRuntimeError,
+			OnWatchOverflow: func(active bool) { readiness.Set("watch-overflow", active) },
+		})
 		if buildErr != nil {
 			readiness.Replace("source-unavailable")
 			log.Errorf("source factory failed: %v", buildErr)

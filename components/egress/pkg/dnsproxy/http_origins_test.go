@@ -18,6 +18,8 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -157,9 +159,12 @@ func TestHTTPOriginsAmbiguityAndCapacity(t *testing.T) {
 	now = now.Add(3 * time.Second)
 	observe("two.example", "192.0.2.1", 300)
 	require.False(t, scope.Allows(scope.Pin(first), "two.example"), "clearing a full cache must preserve ambiguity")
+	duringOverflow := now.Add(time.Second)
 	now = now.Add(298 * time.Second)
 	require.True(t, scope.Allows(scope.Pin(first), "two.example"))
 	require.False(t, scope.Allows(pin, "one.example"))
+	require.Equal(t, HTTPOriginDenied, scope.CheckAt(first, "two.example", duringOverflow.UnixNano()))
+	require.Equal(t, runtime.GOOS == "linux", scope.CheckAt(first, "two.example", now.UnixNano()) == HTTPOriginAllowed)
 }
 
 func TestHTTPOriginsRequireOneCompleteAddressAnswer(t *testing.T) {
@@ -301,4 +306,93 @@ func TestHTTPOriginsOrderConcurrentReplies(t *testing.T) {
 	<-finished
 	require.False(t, scope.Allows(scope.Pin(netip.MustParseAddrPort("192.0.2.1:80")), host))
 	require.True(t, scope.Allows(scope.Pin(netip.MustParseAddrPort("192.0.2.2:80")), host))
+}
+
+func TestHTTPOriginsGrantStartsAtConfirmedWrite(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("cross-process accept timestamps use Linux CLOCK_BOOTTIME")
+	}
+	scope := NewHTTPOrigins()
+	var nanos atomic.Int64
+	nanos.Store(100)
+	sampled := make(chan struct{}, 1)
+	scope.now = func() time.Time {
+		now := time.Unix(0, nanos.Load())
+		select {
+		case sampled <- struct{}{}:
+		default:
+		}
+		return now
+	}
+	q, reply := originAnswer(t, "api.example", dns.TypeA, "api.example. 10 IN A 192.0.2.8")
+	w := &blockingOriginWriter{written: make(chan struct{}), resume: make(chan struct{})}
+	done := make(chan struct{})
+	scope.mu.Lock()
+	go func() {
+		defer close(done)
+		new(Proxy).writeForwardedReply(w, q, reply, scope, time.Unix(0, 100))
+	}()
+	<-w.written
+	nanos.Store(200)
+	close(w.resume)
+	// Delay cache installation after WriteMsg returns. An accept in that
+	// interval must still qualify once the confirmed grant is installed.
+	select {
+	case <-sampled:
+	case <-time.After(time.Second):
+		t.Error("grant timestamp was delayed by cache installation")
+	}
+	nanos.Store(300)
+	scope.mu.Unlock()
+	<-done
+	addr := netip.MustParseAddrPort("192.0.2.8:80")
+	require.Equal(t, HTTPOriginDenied, scope.CheckAt(addr, "api.example", 199))
+	require.Equal(t, HTTPOriginDenied, scope.CheckAt(addr, "api.example", 200))
+	require.Equal(t, HTTPOriginAllowed, scope.CheckAt(addr, "api.example", 201))
+}
+
+func TestHTTPOriginsAtAccept(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("cross-process accept timestamps use Linux CLOCK_BOOTTIME")
+	}
+	scope := NewHTTPOrigins()
+	now := time.Unix(100, 0)
+	scope.now = func() time.Time { return now }
+	addr := netip.MustParseAddrPort("192.0.2.8:80")
+	q, answer := originAnswer(t, "api.example", dns.TypeA, "api.example. 10 IN A 192.0.2.8")
+	allows := func(accepted time.Time) bool {
+		return scope.CheckAt(addr, "api.example", accepted.UnixNano()) == HTTPOriginAllowed
+	}
+
+	// A withheld observation can record an alias but cannot start a grant.
+	limited := scope.WithdrawalsOnly()
+	limited.observe(q, answer, now)
+	early := now.Add(time.Second)
+	now = early.Add(time.Second)
+	scope.observe(q, answer, now)
+	require.False(t, allows(early))
+	require.False(t, allows(now))
+	now = now.Add(time.Nanosecond)
+	accepted := now
+	require.True(t, allows(accepted))
+	require.False(t, allows(now.Add(time.Nanosecond)))
+	require.Equal(t, HTTPOriginDenied, limited.CheckAt(addr, "api.example", accepted.UnixNano()))
+
+	scope.replyMu.Lock()
+	duringPublication := scope.CheckAt(addr, "api.example", accepted.UnixNano())
+	scope.replyMu.Unlock()
+	require.Equal(t, HTTPOriginBusy, duringPublication)
+	now = now.Add(5 * time.Second)
+	scope.observe(q, answer, now)
+	require.True(t, allows(accepted))
+	now = now.Add(5 * time.Second)
+	limited.observe(q, answer, now)
+	now = now.Add(5 * time.Second)
+	require.False(t, allows(accepted), "a withheld refresh cannot extend the grant")
+	scope.observe(q, answer, now)
+	require.False(t, allows(accepted), "a new grant cannot revive a socket across an expiry gap")
+	now = now.Add(time.Second)
+	require.True(t, allows(now))
+	scope.Revoke()
+	require.False(t, allows(now))
 }

@@ -196,7 +196,7 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		mitm.watchMitmproxy(ctx, mitmGate)
 		mitmGate.SetReady(true)
 		log.Infof("fast-sandbox mitmproxy watch started (shared listener, healthz-gated)")
-		startFastSandboxActiveSocket(ctx, fastSandboxSrv)
+		startFastSandboxActiveSocket(ctx, fastSandboxSrv, interceptionMode.credentialBound)
 	} else {
 		fastSandboxSrv.SetMitm(nil, 0, nil)
 		// MITM disabled: clear any interception table a previous generation
