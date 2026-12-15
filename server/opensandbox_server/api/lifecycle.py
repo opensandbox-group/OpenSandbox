@@ -294,10 +294,12 @@ def resume_sandbox(
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
 ) -> Response:
     """
-    Resume a paused sandbox.
+    Resume a sandbox.
 
-    Resumes execution of a paused sandbox.
-    Poll GET /sandboxes/{sandboxId} to track state transition through Resuming and eventually Running.
+    Resume execution of a paused sandbox. An explicit retry is also accepted for
+    a Kubernetes BatchSandbox in Failed with ResumeFailed=True and no terminal Pod failure.
+    Other Failed sandboxes return 409 Conflict.
+    Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
     """
     sandbox_service.resume_sandbox(sandbox_id)
     return Response(status_code=status.HTTP_202_ACCEPTED)

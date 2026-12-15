@@ -32,7 +32,7 @@ Manages sandboxes, snapshots, Fast Sandbox golden-image templates, port endpoint
 | `GET /sandboxes/{sandboxId}` | Inspect sandbox state (`Pending`, `Running`, `Pausing`, `Paused`, `Resuming`, `Stopping`, `Terminated`, `Failed`), reason/message, `expiresAt`, and optional `allocation` |
 | `DELETE /sandboxes/{sandboxId}` | Request asynchronous sandbox termination (`204 No Content`) |
 | `POST /sandboxes/{sandboxId}/pause` | Asynchronously checkpoint and pause a running sandbox (`202 Accepted`; `409` if invalid state) |
-| `POST /sandboxes/{sandboxId}/resume` | Resume a `Paused` sandbox (`202 Accepted`) |
+| `POST /sandboxes/{sandboxId}/resume` | Resume a `Paused` sandbox or [retry a recoverable resume failure](/guides/pause-resume) on a Kubernetes BatchSandbox (`202 Accepted`) |
 | `POST /sandboxes/{sandboxId}/renew-expiration` | Set an absolute future `expiresAt` timestamp ([expiration semantics](/getting-started/configuration#sandbox-expiration)) |
 | `PATCH /sandboxes/{sandboxId}/metadata` | Update or remove (`null`) custom metadata labels (RFC 7396 JSON Merge Patch) |
 | `GET /sandboxes/{sandboxId}/endpoints/{port}` | Resolve routable address and required headers for a sandbox port (supports optional signed-route `expires`; sets `OPEN-SANDBOX-ORIGIN: template` for template sandboxes) |
