@@ -447,6 +447,120 @@ func (a *stabilityAllocator) Schedule(context.Context, *allocSpec) (*algorithm.A
 	return &algorithm.AllocAction{}, nil
 }
 
+type rolloutFailingClient struct {
+	client.Client
+}
+
+func (c rolloutFailingClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	if _, ok := obj.(*corev1.Pod); ok {
+		return errors.New("replacement rejected")
+	}
+	return c.Client.Create(ctx, obj, opts...)
+}
+
+func TestScalePoolCreateFailureOnlyDefersReadyUpdateDeletes(t *testing.T) {
+	ctx := context.Background()
+	pool := stabilityTestPool(intstr.FromInt(4))
+	pool.Spec.CapacitySpec.PoolMin = 4
+	pool.Spec.Template = &corev1.PodTemplateSpec{}
+	t.Cleanup(func() { poolScaleExpectations.DeleteExpectations(controllerutils.GetControllerKey(pool)) })
+
+	ready := stabilityTestPod("ready", true, time.Now())
+	unready := stabilityTestPod("unready", false, time.Now())
+	recycle := stabilityTestPod("recycle", true, time.Now())
+	r := stabilityTestReconciler(t, ready, unready, recycle)
+	r.Client = rolloutFailingClient{r.Client}
+	_, err := r.scalePool(ctx, pool, &scaleArgs{
+		pods: []*corev1.Pod{ready, unready, recycle}, totalPodCnt: 3,
+		updateDeletePods: []string{ready.Name, unready.Name},
+		toDeletePods:     []string{recycle.Name},
+	})
+	require.ErrorContains(t, err, "replacement rejected")
+	var remaining corev1.PodList
+	require.NoError(t, r.List(ctx, &remaining))
+	require.Len(t, remaining.Items, 1)
+	require.Equal(t, ready.Name, remaining.Items[0].Name)
+}
+
+func TestPoolRolloutPreservesReadyCapacityAcrossReconciles(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		capacity sandboxv1alpha1.CapacitySpec
+	}{
+		{"pool minimum", sandboxv1alpha1.CapacitySpec{PoolMin: 4, PoolMax: 4, BufferMax: 4}},
+		{"buffer minimum", sandboxv1alpha1.CapacitySpec{BufferMin: 4, BufferMax: 4, PoolMax: 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			one := intstr.FromInt(1)
+			pool := stabilityTestPool(one)
+			pool.Spec.CapacitySpec = tc.capacity
+			pool.Spec.UpdateStrategy = &sandboxv1alpha1.UpdateStrategy{MaxUnavailable: &one}
+			pool.Spec.Template = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "new:v2"}}}}
+			key := controllerutils.GetControllerKey(pool)
+			t.Cleanup(func() { poolScaleExpectations.DeleteExpectations(key) })
+			r := stabilityTestReconciler(t, pool)
+			r.Allocator = &stabilityAllocator{stubAllocator: &stubAllocator{podAllocation: map[string]string{}}}
+			for _, name := range []string{"a", "b", "c", "d"} {
+				pod := stabilityTestPod(name, true, time.Now())
+				pod.Labels = map[string]string{labelPoolName: pool.Name, labelPoolRevision: "old"}
+				require.NoError(t, r.Create(ctx, pod))
+			}
+			list := func() []corev1.Pod {
+				var pods corev1.PodList
+				require.NoError(t, r.List(ctx, &pods))
+				return pods.Items
+			}
+			// Feed each round the previous round's writes, as Reconcile does.
+			reconcile := func() error {
+				items := list()
+				var pods []*corev1.Pod
+				names := map[string]struct{}{}
+				for i := range items {
+					pods = append(pods, &items[i])
+					names[items[i].Name] = struct{}{}
+					poolScaleExpectations.ObserveScale(key, expectations.Create, items[i].Name)
+				}
+				observeDeletedPods(key, names)
+				_, err := r.reconcilePool(ctx, pool, nil, pods, int32(len(pods)))
+				return err
+			}
+
+			require.NoError(t, reconcile())
+			require.Len(t, list(), 3, "a full pool must free the first slot")
+			base := r.Client
+			r.Client = rolloutFailingClient{base}
+			for range 3 {
+				require.ErrorContains(t, reconcile(), "replacement rejected")
+				require.Len(t, list(), 3, "failed creates must not drain the pool")
+			}
+			r.Client = base
+			for range 4 {
+				require.NoError(t, reconcile())
+				require.NoError(t, reconcile()) // replacement still Pending
+				items := list()
+				require.Len(t, items, 4)
+				pending := 0
+				for i := range items {
+					if items[i].Status.Phase != corev1.PodRunning {
+						pending++
+						items[i].Status = stabilityTestPod("ready", true, time.Now()).Status
+						require.NoError(t, r.Status().Update(ctx, &items[i]))
+					}
+				}
+				require.Equal(t, 1, pending)
+				require.NoError(t, reconcile())
+			}
+			revision, err := r.calculateRevision(pool)
+			require.NoError(t, err)
+			require.Len(t, list(), 4)
+			for _, pod := range list() {
+				require.Equal(t, revision, pod.Labels[labelPoolRevision])
+			}
+		})
+	}
+}
+
 func TestRecreatedPoolDoesNotWaitForOldPodCreate(t *testing.T) {
 	env := &envtest.Environment{
 		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
