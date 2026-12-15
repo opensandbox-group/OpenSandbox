@@ -246,3 +246,43 @@ func TestTLSBudgetBeforeInitialization(t *testing.T) {
 		require.NotPanics(t, func() { RecordTLSBudget("subject", 0, 32) })
 	}
 }
+
+func TestTLSConnectionGaugeFencesChildSamples(t *testing.T) {
+	reader := tlsBudgetReader(t)
+	original := currentTLSConnectionSampler.Swap(nil)
+	t.Cleanup(func() { currentTLSConnectionSampler.Store(original) })
+	values := func() map[string]int64 {
+		var rm metricdata.ResourceMetrics
+		require.NoError(t, reader.Collect(context.Background(), &rm))
+		got := make(map[string]int64)
+		for _, scope := range rm.ScopeMetrics {
+			for _, m := range scope.Metrics {
+				if m.Name != "egress.mitm.tls.active_connections" {
+					continue
+				}
+				for _, dp := range m.Data.(metricdata.Gauge[int64]).DataPoints {
+					profile, _ := dp.Attributes.Value("profile")
+					require.Equal(t, "fast-sandbox", profile.AsString())
+					state, _ := dp.Attributes.Value("state")
+					got[state.AsString()] = dp.Value
+				}
+			}
+		}
+		return got
+	}
+	require.Empty(t, values())
+	first := StartTLSConnectionSampler(4)
+	first.Record(3, 1)
+	first.Record(3, 2)
+	first.Record(-1, 0)
+	require.Equal(t, map[string]int64{"active": 3, "draining": 1}, values())
+	second := StartTLSConnectionSampler(4)
+	require.Equal(t, map[string]int64{"active": 0, "draining": 0}, values())
+	second.Record(1, 0)
+	first.Record(0, 4)
+	first.Stop()
+	require.Equal(t, map[string]int64{"active": 1, "draining": 0}, values())
+	second.Stop()
+	second.Record(1, 1)
+	require.Equal(t, map[string]int64{"active": 0, "draining": 0}, values())
+}
