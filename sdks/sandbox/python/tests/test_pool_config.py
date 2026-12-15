@@ -30,6 +30,7 @@ from opensandbox.pool import (
     PoolConfig,
     PoolCreationSpec,
     PooledSandboxCreateContext,
+    PooledSandboxDestroyContext,
     SandboxPoolAsync,
 )
 from opensandbox.sandbox import Sandbox
@@ -185,6 +186,7 @@ def test_sync_pool_config_positional_owner_id_stays_compatible() -> None:
 
     assert config.owner_id == "owner-1"
     assert config.sandbox_creator is None
+    assert config.sandbox_destroyer is None
 
 
 def test_async_pool_config_positional_owner_id_stays_compatible() -> None:
@@ -201,22 +203,49 @@ def test_async_pool_config_positional_owner_id_stays_compatible() -> None:
 
     assert config.owner_id == "owner-1"
     assert config.sandbox_creator is None
+    assert config.sandbox_destroyer is None
 
 
 def test_pool_facade_sandbox_creator_is_appended_after_factories() -> None:
     sync_params = list(inspect.signature(SandboxPoolSync).parameters)
     async_params = list(inspect.signature(SandboxPoolAsync).parameters)
 
-    assert sync_params[-3:] == [
+    assert sync_params[-4:] == [
         "sandbox_manager_factory",
         "sandbox_factory",
         "sandbox_creator",
+        "sandbox_destroyer",
     ]
-    assert async_params[-3:] == [
+    assert async_params[-4:] == [
         "sandbox_manager_factory",
         "sandbox_factory",
         "sandbox_creator",
+        "sandbox_destroyer",
     ]
+
+
+def test_sync_pool_config_keeps_sandbox_destroyer() -> None:
+    def destroyer(_context: PooledSandboxDestroyContext) -> None:
+        raise AssertionError("not called")
+
+    config = PoolConfig(
+        **_sync_kwargs(),  # type: ignore[arg-type]
+        sandbox_destroyer=destroyer,
+    )
+
+    assert config.sandbox_destroyer is destroyer
+
+
+def test_async_pool_config_keeps_sandbox_destroyer() -> None:
+    async def destroyer(_context: PooledSandboxDestroyContext) -> None:
+        raise AssertionError("not called")
+
+    config = AsyncPoolConfig(
+        **_async_kwargs(),  # type: ignore[arg-type]
+        sandbox_destroyer=destroyer,
+    )
+
+    assert config.sandbox_destroyer is destroyer
 
 
 def test_sync_pool_config_keeps_sandbox_creator() -> None:

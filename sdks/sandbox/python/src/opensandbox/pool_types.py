@@ -206,6 +206,63 @@ class AsyncPooledSandboxCreator(Protocol):
     async def __call__(self, context: PooledSandboxCreateContext) -> Sandbox: ...
 
 
+class PooledSandboxDestroyReason(Enum):
+    """Why the pool or pool manager discarded an unclaimed sandbox."""
+
+    RECONCILE_EXPIRED = "RECONCILE_EXPIRED"
+    RECONCILE_EXCESS = "RECONCILE_EXCESS"
+    ACQUIRE_STALE = "ACQUIRE_STALE"
+    ACQUIRE_UNHEALTHY = "ACQUIRE_UNHEALTHY"
+    ACQUIRE_ROLLBACK = "ACQUIRE_ROLLBACK"
+    WARMUP_ROLLBACK = "WARMUP_ROLLBACK"
+    RELEASE_ALL_IDLE = "RELEASE_ALL_IDLE"
+    POOL_DESTROY = "POOL_DESTROY"
+
+
+class PooledSandboxKillOutcome(Enum):
+    """Outcome of the pool's best-effort remote kill before invoking ``sandbox_destroyer``."""
+
+    KILLED = "KILLED"
+    NOT_FOUND = "NOT_FOUND"
+    FAILED = "FAILED"
+
+
+@dataclass(frozen=True)
+class PooledSandboxDestroyContext:
+    """Context passed to a sandbox destroyer after a best-effort remote kill settles.
+
+    ``kill_outcome`` reports whether the server accepted deletion (``KILLED``), reported
+    HTTP 404 (``NOT_FOUND``), or failed to confirm deletion (``FAILED``). On ``FAILED``
+    the sandbox may still be running, so callers should defer destructive cleanup of
+    attached external resources (such as RWO volumes) or rely on out-of-band GC.
+
+    ``sandbox`` is populated on local rollback paths where the pool already holds a
+    connected handle (which may close promptly after detached dispatch) and ``None`` on
+    ID-only reap/drain paths.
+    """
+
+    pool_name: str
+    owner_id: str
+    sandbox_id: str
+    reason: PooledSandboxDestroyReason
+    kill_outcome: PooledSandboxKillOutcome
+    sandbox: SandboxSync | Sandbox | None = None
+
+
+class PooledSandboxDestroyer(Protocol):
+    """Best-effort cleanup hook paired with :class:`PooledSandboxCreator`."""
+
+    def __call__(self, context: PooledSandboxDestroyContext) -> None: ...
+
+
+class AsyncPooledSandboxDestroyer(Protocol):
+    """Async counterpart of :class:`PooledSandboxDestroyer`."""
+
+    def __call__(
+        self, context: PooledSandboxDestroyContext
+    ) -> Awaitable[None] | None: ...
+
+
 @dataclass(frozen=True)
 class PoolSnapshot:
     state: PoolState
@@ -370,6 +427,7 @@ class PoolConfig:
     acquire_min_remaining_ttl: timedelta | None = None
     sandbox_creator: PooledSandboxCreator | None = None
     max_acquire_retries: int = 3
+    sandbox_destroyer: PooledSandboxDestroyer | None = None
 
     def __post_init__(self) -> None:
         owner_id = self.owner_id or f"pool-owner-{uuid4()}"
@@ -452,6 +510,7 @@ class AsyncPoolConfig:
     acquire_min_remaining_ttl: timedelta | None = None
     sandbox_creator: AsyncPooledSandboxCreator | None = None
     max_acquire_retries: int = 3
+    sandbox_destroyer: AsyncPooledSandboxDestroyer | None = None
 
     def __post_init__(self) -> None:
         owner_id = self.owner_id or f"pool-owner-{uuid4()}"

@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from opensandbox.pool_types import (
     AsyncPoolConfig,
     AsyncPoolStateStore,
+    PooledSandboxDestroyReason,
 )
 from opensandbox.pool_types import (
     reap_expired_idle_with_min_ttl_async as _reap_expired_idle_with_min_ttl_async,
@@ -36,7 +37,7 @@ async def run_async_reconcile_tick(
     *,
     config: AsyncPoolConfig,
     state_store: AsyncPoolStateStore,
-    on_discard_sandbox: Callable[[str], Awaitable[None]],
+    on_discard_sandbox: Callable[[str, PooledSandboxDestroyReason], Awaitable[None]],
     warming_count: int,
     submit_warmups: Callable[[int], None],
     on_primary_acquired: Callable[[], None] = lambda: None,
@@ -63,7 +64,7 @@ async def _run_primary_replenish_once(
     *,
     config: AsyncPoolConfig,
     state_store: AsyncPoolStateStore,
-    on_discard_sandbox: Callable[[str], Awaitable[None]],
+    on_discard_sandbox: Callable[[str, PooledSandboxDestroyReason], Awaitable[None]],
     warming_count: int,
     submit_warmups: Callable[[int], None],
 ) -> None:
@@ -76,7 +77,11 @@ async def _run_primary_replenish_once(
         state_store, pool_name, now, config.acquire_min_remaining_ttl
     )
     for sandbox_id in discarded_alive:
-        await on_discard_sandbox(sandbox_id)
+        await _discard(
+            on_discard_sandbox,
+            sandbox_id,
+            PooledSandboxDestroyReason.RECONCILE_EXPIRED,
+        )
     counters = await state_store.snapshot_counters(pool_name)
     excess = max(0, counters.idle_count - config.max_idle)
     to_remove = min(excess, int(config.warmup_concurrency or 1))
@@ -99,7 +104,7 @@ async def _run_primary_replenish_once(
 async def _shrink_excess_idle(
     config: AsyncPoolConfig,
     state_store: AsyncPoolStateStore,
-    on_discard_sandbox: Callable[[str], Awaitable[None]],
+    on_discard_sandbox: Callable[[str, PooledSandboxDestroyReason], Awaitable[None]],
     to_remove: int,
 ) -> None:
     pool_name = config.pool_name
@@ -115,7 +120,11 @@ async def _shrink_excess_idle(
         sandbox_id = await state_store.try_take_idle(pool_name)
         if sandbox_id is None:
             return
-        await _discard(on_discard_sandbox, sandbox_id)
+        await _discard(
+            on_discard_sandbox,
+            sandbox_id,
+            PooledSandboxDestroyReason.RECONCILE_EXCESS,
+        )
         removed += 1
 
     await state_store.renew_primary_lock(pool_name, owner_id, ttl)
@@ -125,10 +134,12 @@ async def _shrink_excess_idle(
 
 
 async def _discard(
-    on_discard_sandbox: Callable[[str], Awaitable[None]], sandbox_id: str
+    on_discard_sandbox: Callable[[str, PooledSandboxDestroyReason], Awaitable[None]],
+    sandbox_id: str,
+    reason: PooledSandboxDestroyReason,
 ) -> None:
     try:
-        await on_discard_sandbox(sandbox_id)
+        await on_discard_sandbox(sandbox_id, reason)
     except Exception as exc:
         logger.warning(
             f"Async reconcile sandbox cleanup failed: sandbox_id={sandbox_id} error={exc}"

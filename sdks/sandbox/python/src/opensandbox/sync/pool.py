@@ -27,6 +27,10 @@ from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from datetime import timedelta
 from typing import TypeVar
 
+from opensandbox._pool_destroyer import (
+    classify_kill_error,
+    dispatch_sync_sandbox_destroyer,
+)
 from opensandbox._pool_reconciler import ReconcileState, run_reconcile_tick
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import (
@@ -57,6 +61,9 @@ from opensandbox.pool_types import (
     PooledSandboxCreateContext,
     PooledSandboxCreateReason,
     PooledSandboxCreator,
+    PooledSandboxDestroyer,
+    PooledSandboxDestroyReason,
+    PooledSandboxKillOutcome,
     PoolLifecycleState,
     PoolSnapshot,
     PoolState,
@@ -68,7 +75,7 @@ from opensandbox.pool_types import (
     try_take_idle_with_min_ttl as _try_take_idle_with_min_ttl,
 )
 from opensandbox.sync.manager import SandboxManagerSync
-from opensandbox.sync.sandbox import SandboxSync
+from opensandbox.sync.sandbox import _CREATE_ROLLBACK_HOOK, SandboxSync
 from opensandbox.transport import RetryPolicy
 from opensandbox.transport._sync_retry import RetrySyncTransport
 
@@ -118,6 +125,7 @@ class SandboxPoolSync:
         ] = SandboxManagerSync.create,
         sandbox_factory: type[SandboxSync] = SandboxSync,
         sandbox_creator: PooledSandboxCreator | None = None,
+        sandbox_destroyer: PooledSandboxDestroyer | None = None,
     ) -> None:
         self._config = PoolConfig(
             pool_name=pool_name,
@@ -147,6 +155,7 @@ class SandboxPoolSync:
             acquire_min_remaining_ttl=acquire_min_remaining_ttl,
             sandbox_creator=sandbox_creator,
             max_acquire_retries=max_acquire_retries,
+            sandbox_destroyer=sandbox_destroyer,
         )
         self._state_store = self._config.state_store
         self._connection_config = connection_config
@@ -339,8 +348,16 @@ class SandboxPoolSync:
                         skip_health_check=self._config.acquire_skip_health_check,
                     )
                 except AssertionError:
-                    self._schedule_kill_discarded_alive(
-                        pool_name, (*pending_kill, sandbox_id), source="acquire"
+                    self._schedule_kill_entries(
+                        pool_name,
+                        (
+                            *(
+                                (sid, PooledSandboxDestroyReason.ACQUIRE_STALE)
+                                for sid in pending_kill
+                            ),
+                            (sandbox_id, PooledSandboxDestroyReason.ACQUIRE_UNHEALTHY),
+                        ),
+                        source="acquire",
                     )
                     raise
                 except PoolDestroyedException:
@@ -359,15 +376,34 @@ class SandboxPoolSync:
                     # token failure (direct-mode X-EXECD-ACCESS-TOKEN after execd
                     # restart / snapshot resume) is also cleaned up this way.
                     if is_readiness_auth_error(exc):
-                        self._schedule_kill_discarded_alive(
-                            pool_name, (*pending_kill, sandbox_id), source="acquire"
+                        self._schedule_kill_entries(
+                            pool_name,
+                            (
+                                *(
+                                    (sid, PooledSandboxDestroyReason.ACQUIRE_STALE)
+                                    for sid in pending_kill
+                                ),
+                                (
+                                    sandbox_id,
+                                    PooledSandboxDestroyReason.ACQUIRE_UNHEALTHY,
+                                ),
+                            ),
+                            source="acquire",
                         )
                         raise
                     # The atomic take already removed these IDs. Schedule their
                     # cleanup before another store operation can fail or block.
                     last_idle_connect_failure = exc
-                    self._schedule_kill_discarded_alive(
-                        pool_name, (sandbox_id, *pending_kill), source="acquire-stale"
+                    self._schedule_kill_entries(
+                        pool_name,
+                        (
+                            (sandbox_id, PooledSandboxDestroyReason.ACQUIRE_UNHEALTHY),
+                            *(
+                                (sid, PooledSandboxDestroyReason.ACQUIRE_STALE)
+                                for sid in pending_kill
+                            ),
+                        ),
+                        source="acquire-stale",
                     )
                     pending_kill.clear()
                     try:
@@ -394,49 +430,28 @@ class SandboxPoolSync:
                 try:
                     if sandbox_timeout is not None:
                         sandbox.renew(sandbox_timeout)
-                    self._ensure_pool_namespace_active_after_create(sandbox)
+                    self._ensure_pool_namespace_active_after_create(
+                        sandbox, kill_on_failure=False
+                    )
                     self._ensure_acquire_run_active(operation_generation)
-                except PoolDestroyedException:
-                    self._schedule_kill_discarded_alive(
-                        pool_name, tuple(pending_kill), source="acquire"
-                    )
-                    raise
-                except Exception as exc:
-                    # Renew failed against a healthy sandbox. try_take_idle already popped this
-                    # id out of the store; a bare close() would only release local HTTP resources
-                    # and leave the remote sandbox alive-but-untracked until its server-side TTL
-                    # expires. Kill it best-effort, then close local resources and re-raise.
-                    logger.warning(
-                        "Acquire renew failed after idle connect; killing remote sandbox and "
-                        "not retrying (renew errors are not candidate-specific): "
-                        "pool_name=%s sandbox_id=%s policy=%s error=%s",
-                        pool_name,
-                        sandbox_id,
-                        policy.value,
-                        exc,
-                    )
-                    try:
-                        sandbox.kill()
-                    except Exception as kill_exc:
+                except BaseException as exc:
+                    if not isinstance(exc, PoolDestroyedException):
+                        # Renew or post-connect lifecycle check failed against a healthy
+                        # sandbox. try_take_idle already popped this id out of the store;
+                        # kill best-effort, dispatch sandbox_destroyer, then close local
+                        # resources and re-raise.
                         logger.warning(
-                            "Best-effort kill after renew failure failed: "
-                            "pool_name=%s sandbox_id=%s error=%s",
+                            "Acquire renew failed after idle connect; killing remote sandbox and "
+                            "not retrying (renew errors are not candidate-specific): "
+                            "pool_name=%s sandbox_id=%s policy=%s error=%s",
                             pool_name,
                             sandbox_id,
-                            kill_exc,
+                            policy.value,
+                            exc,
                         )
-                    try:
-                        sandbox.close()
-                    except Exception as close_exc:
-                        # Best-effort local resource release; original renew error must be the
-                        # one that surfaces, so log at debug and continue with the raise below.
-                        logger.debug(
-                            "Best-effort close after renew failure failed: "
-                            "pool_name=%s sandbox_id=%s error=%s",
-                            pool_name,
-                            sandbox_id,
-                            close_exc,
-                        )
+                    self._dispose_local_sandbox(
+                        sandbox, PooledSandboxDestroyReason.ACQUIRE_ROLLBACK
+                    )
                     self._schedule_kill_discarded_alive(
                         pool_name, tuple(pending_kill), source="acquire"
                     )
@@ -488,7 +503,9 @@ class SandboxPoolSync:
             try:
                 self._ensure_acquire_run_active(operation_generation)
             except PoolNotRunningException:
-                self._cleanup_uncommitted_warmup(sandbox)
+                self._dispose_local_sandbox(
+                    sandbox, PooledSandboxDestroyReason.ACQUIRE_ROLLBACK
+                )
                 raise
             return sandbox
         finally:
@@ -517,10 +534,17 @@ class SandboxPoolSync:
                         manager = self._create_sandbox_manager()
                         temporary_manager = manager
                     manager.kill_sandbox(sandbox_id)
+                    kill_outcome = PooledSandboxKillOutcome.KILLED
                 except Exception as exc:
+                    kill_outcome = classify_kill_error(exc)
                     logger.warning(
                         f"release_all_idle: failed to kill sandbox: pool_name={pool_name} sandbox_id={sandbox_id} error={exc}"
                     )
+                self._notify_sandbox_destroyer(
+                    sandbox_id,
+                    PooledSandboxDestroyReason.RELEASE_ALL_IDLE,
+                    kill_outcome,
+                )
         finally:
             if temporary_manager is not None:
                 temporary_manager.close()
@@ -558,14 +582,21 @@ class SandboxPoolSync:
                         )
 
                 def kill(sandbox_id: str) -> None:
-                    if manager is None:
-                        return
-                    try:
-                        manager.kill_sandbox(sandbox_id)
-                    except Exception as exc:
-                        logger.warning(
-                            f"release_all_idle_parallel: failed to kill sandbox: pool_name={pool_name} sandbox_id={sandbox_id} error={exc}"
-                        )
+                    kill_outcome = PooledSandboxKillOutcome.FAILED
+                    if manager is not None:
+                        try:
+                            manager.kill_sandbox(sandbox_id)
+                            kill_outcome = PooledSandboxKillOutcome.KILLED
+                        except Exception as exc:
+                            kill_outcome = classify_kill_error(exc)
+                            logger.warning(
+                                f"release_all_idle_parallel: failed to kill sandbox: pool_name={pool_name} sandbox_id={sandbox_id} error={exc}"
+                            )
+                    self._notify_sandbox_destroyer(
+                        sandbox_id,
+                        PooledSandboxDestroyReason.RELEASE_ALL_IDLE,
+                        kill_outcome,
+                    )
 
                 with ThreadPoolExecutor(
                     max_workers=min(max_workers, len(sandbox_ids)),
@@ -823,7 +854,9 @@ class SandboxPoolSync:
                     executor=warmup_executor,
                 )
             await self._run_stage(
-                lambda: self._ensure_pool_namespace_active_after_create(sandbox),
+                lambda: self._ensure_pool_namespace_active_after_create(
+                    sandbox, kill_on_failure=False
+                ),
                 executor=warmup_executor,
             )
             stage = "commit"
@@ -1072,16 +1105,61 @@ class SandboxPoolSync:
                     f"Pool primary heartbeat failed: pool_name={self._config.pool_name} error={exc}"
                 )
 
-    def _cleanup_uncommitted_warmup(self, sandbox: SandboxSync) -> None:
+    def _notify_sandbox_destroyer(
+        self,
+        sandbox_id: str,
+        reason: PooledSandboxDestroyReason,
+        kill_outcome: PooledSandboxKillOutcome,
+        sandbox: SandboxSync | None = None,
+    ) -> None:
+        dispatch_sync_sandbox_destroyer(
+            self._config.sandbox_destroyer,
+            pool_name=self._config.pool_name,
+            owner_id=str(self._config.owner_id),
+            sandbox_id=sandbox_id,
+            reason=reason,
+            kill_outcome=kill_outcome,
+            sandbox=sandbox,
+        )
+
+    def _dispose_local_sandbox(
+        self,
+        sandbox: SandboxSync,
+        reason: PooledSandboxDestroyReason,
+    ) -> None:
         try:
-            sandbox.kill()
-        except Exception:
-            pass
+            try:
+                sandbox.kill()
+                kill_outcome = PooledSandboxKillOutcome.KILLED
+            except Exception as exc:
+                kill_outcome = classify_kill_error(exc)
+                logger.warning(
+                    "Pool sandbox cleanup failed: pool_name=%s sandbox_id=%s reason=%s error=%s",
+                    self._config.pool_name,
+                    sandbox.id,
+                    reason.value,
+                    exc,
+                )
+            self._notify_sandbox_destroyer(
+                sandbox.id,
+                reason,
+                kill_outcome,
+                sandbox=sandbox,
+            )
         finally:
             try:
                 sandbox.close()
-            except Exception:
-                pass
+            except Exception as close_exc:
+                logger.debug(
+                    "Pool sandbox close failed: pool_name=%s sandbox_id=%s reason=%s error=%s",
+                    self._config.pool_name,
+                    sandbox.id,
+                    reason.value,
+                    close_exc,
+                )
+
+    def _cleanup_uncommitted_warmup(self, sandbox: SandboxSync) -> None:
+        self._dispose_local_sandbox(sandbox, PooledSandboxDestroyReason.WARMUP_ROLLBACK)
 
     def _cleanup_cancelled_warmup_create(
         self, future: Future[SandboxSync]
@@ -1098,6 +1176,7 @@ class SandboxPoolSync:
             return
 
         manager: SandboxManagerSync | None = None
+        kill_outcome = PooledSandboxKillOutcome.FAILED
         try:
             base = self._connection_config.model_copy(
                 update={
@@ -1111,11 +1190,19 @@ class SandboxPoolSync:
             )
             manager = self._sandbox_manager_factory(cleanup_config)
             manager.kill_sandbox(sandbox.id)
+            kill_outcome = PooledSandboxKillOutcome.KILLED
         except Exception as exc:
+            kill_outcome = classify_kill_error(exc)
             logger.warning(
                 f"Pool late warmup cleanup failed: pool_name={self._config.pool_name} sandbox_id={sandbox.id} error={exc}"
             )
         finally:
+            self._notify_sandbox_destroyer(
+                sandbox.id,
+                PooledSandboxDestroyReason.WARMUP_ROLLBACK,
+                kill_outcome,
+                sandbox=sandbox,
+            )
             if manager is not None:
                 try:
                     manager.close()
@@ -1139,25 +1226,41 @@ class SandboxPoolSync:
 
         spec = self._creation_spec
         create_kwargs = _extra_create_kwargs(spec)
-        return self._sandbox_factory.create(
-            spec.image,
-            timeout=self._config.idle_timeout,
-            ready_timeout=self._config.warmup_ready_timeout,
-            env=spec.env,
-            metadata=spec.metadata,
-            resource=spec.resource,
-            network_policy=spec.network_policy,
-            **create_kwargs,
-            platform=spec.platform,
-            extensions=spec.extensions,
-            secure_access=spec.secure_access,
-            entrypoint=spec.entrypoint,
-            volumes=spec.volumes,
-            connection_config=self._connection_for_warmup_create(),
-            health_check=self._config.warmup_health_check,
-            health_check_polling_interval=self._config.warmup_health_check_polling_interval,
-            skip_health_check=True,
+        rollback_token = (
+            _CREATE_ROLLBACK_HOOK.set(
+                lambda sandbox_id, sandbox, kill_error: self._notify_sandbox_destroyer(
+                    sandbox_id,
+                    PooledSandboxDestroyReason.WARMUP_ROLLBACK,
+                    classify_kill_error(kill_error),
+                    sandbox=sandbox,
+                )
+            )
+            if self._config.sandbox_destroyer is not None
+            else None
         )
+        try:
+            return self._sandbox_factory.create(
+                spec.image,
+                timeout=self._config.idle_timeout,
+                ready_timeout=self._config.warmup_ready_timeout,
+                env=spec.env,
+                metadata=spec.metadata,
+                resource=spec.resource,
+                network_policy=spec.network_policy,
+                **create_kwargs,
+                platform=spec.platform,
+                extensions=spec.extensions,
+                secure_access=spec.secure_access,
+                entrypoint=spec.entrypoint,
+                volumes=spec.volumes,
+                connection_config=self._connection_for_warmup_create(),
+                health_check=self._config.warmup_health_check,
+                health_check_polling_interval=self._config.warmup_health_check_polling_interval,
+                skip_health_check=True,
+            )
+        finally:
+            if rollback_token is not None:
+                _CREATE_ROLLBACK_HOOK.reset(rollback_token)
 
     def _direct_create(
         self,
@@ -1182,43 +1285,57 @@ class SandboxPoolSync:
                 try:
                     sandbox.renew(sandbox_timeout)
                 except BaseException:
-                    try:
-                        sandbox.kill()
-                    finally:
-                        sandbox.close()
+                    self._dispose_local_sandbox(
+                        sandbox, PooledSandboxDestroyReason.ACQUIRE_ROLLBACK
+                    )
                     raise
             self._ensure_pool_namespace_active_after_create(sandbox, policy=policy)
             return sandbox
 
         spec = self._creation_spec
         create_kwargs = _extra_create_kwargs(spec)
-        sandbox = self._sandbox_factory.create(
-            spec.image,
-            timeout=self._config.idle_timeout,
-            ready_timeout=self._config.acquire_ready_timeout,
-            env=spec.env,
-            metadata=spec.metadata,
-            resource=spec.resource,
-            network_policy=spec.network_policy,
-            **create_kwargs,
-            platform=spec.platform,
-            extensions=spec.extensions,
-            secure_access=spec.secure_access,
-            entrypoint=spec.entrypoint,
-            volumes=spec.volumes,
-            connection_config=self._connection_for_pool_resource(),
-            health_check=self._config.acquire_health_check,
-            health_check_polling_interval=self._config.acquire_health_check_polling_interval,
-            skip_health_check=self._config.acquire_skip_health_check,
+        rollback_token = (
+            _CREATE_ROLLBACK_HOOK.set(
+                lambda sandbox_id, sandbox, kill_error: self._notify_sandbox_destroyer(
+                    sandbox_id,
+                    PooledSandboxDestroyReason.ACQUIRE_ROLLBACK,
+                    classify_kill_error(kill_error),
+                    sandbox=sandbox,
+                )
+            )
+            if self._config.sandbox_destroyer is not None
+            else None
         )
+        try:
+            sandbox = self._sandbox_factory.create(
+                spec.image,
+                timeout=self._config.idle_timeout,
+                ready_timeout=self._config.acquire_ready_timeout,
+                env=spec.env,
+                metadata=spec.metadata,
+                resource=spec.resource,
+                network_policy=spec.network_policy,
+                **create_kwargs,
+                platform=spec.platform,
+                extensions=spec.extensions,
+                secure_access=spec.secure_access,
+                entrypoint=spec.entrypoint,
+                volumes=spec.volumes,
+                connection_config=self._connection_for_pool_resource(),
+                health_check=self._config.acquire_health_check,
+                health_check_polling_interval=self._config.acquire_health_check_polling_interval,
+                skip_health_check=self._config.acquire_skip_health_check,
+            )
+        finally:
+            if rollback_token is not None:
+                _CREATE_ROLLBACK_HOOK.reset(rollback_token)
         if sandbox_timeout is not None:
             try:
                 sandbox.renew(sandbox_timeout)
             except BaseException:
-                try:
-                    sandbox.kill()
-                finally:
-                    sandbox.close()
+                self._dispose_local_sandbox(
+                    sandbox, PooledSandboxDestroyReason.ACQUIRE_ROLLBACK
+                )
                 raise
         self._ensure_pool_namespace_active_after_create(sandbox, policy=policy)
         return sandbox
@@ -1284,6 +1401,9 @@ class SandboxPoolSync:
         self,
         sandbox: SandboxSync,
         policy: AcquirePolicy | None = None,
+        *,
+        kill_on_failure: bool = True,
+        destroy_reason: PooledSandboxDestroyReason = PooledSandboxDestroyReason.ACQUIRE_ROLLBACK,
     ) -> None:
         """Post-create fence check.
 
@@ -1304,48 +1424,12 @@ class SandboxPoolSync:
                     sandbox.id,
                 )
                 return
-            try:
-                sandbox.kill()
-            except Exception as exc:
-                logger.warning(
-                    "Pool sandbox cleanup after store-outage fence failed: pool_name=%s "
-                    "sandbox_id=%s operation=kill error=%s",
-                    self._config.pool_name,
-                    sandbox.id,
-                    exc,
-                )
-            try:
-                sandbox.close()
-            except Exception as exc:
-                logger.warning(
-                    "Pool sandbox cleanup after store-outage fence failed: pool_name=%s "
-                    "sandbox_id=%s operation=close error=%s",
-                    self._config.pool_name,
-                    sandbox.id,
-                    exc,
-                )
+            if kill_on_failure:
+                self._dispose_local_sandbox(sandbox, destroy_reason)
             raise
         except BaseException:
-            try:
-                sandbox.kill()
-            except Exception as exc:
-                logger.warning(
-                    "Pool sandbox cleanup after fence failed: pool_name=%s "
-                    "sandbox_id=%s operation=kill error=%s",
-                    self._config.pool_name,
-                    sandbox.id,
-                    exc,
-                )
-            try:
-                sandbox.close()
-            except Exception as exc:
-                logger.warning(
-                    "Pool sandbox cleanup after fence failed: pool_name=%s "
-                    "sandbox_id=%s operation=close error=%s",
-                    self._config.pool_name,
-                    sandbox.id,
-                    exc,
-                )
+            if kill_on_failure:
+                self._dispose_local_sandbox(sandbox, destroy_reason)
             raise
 
     def _stop_after_pool_namespace_destroyed(self) -> None:
@@ -1456,15 +1540,20 @@ class SandboxPoolSync:
         self._pool_transport_owner = owner
         self._pool_connection_config = shared
 
-    def _discard_sandbox_callback(self, sandbox_id: str) -> None:
-        """``Callable[[str], None]`` adapter for the reconciler's ``on_discard_sandbox``
-        hook. The reconciler does not care whether the kill succeeded — it only needs the
-        sandbox to be removed from the pool's bookkeeping — so we drop the bool return
-        value here.
-        """
-        self._kill_sandbox_best_effort(sandbox_id)
+    def _discard_sandbox_callback(
+        self,
+        sandbox_id: str,
+        reason: PooledSandboxDestroyReason = PooledSandboxDestroyReason.RECONCILE_EXCESS,
+    ) -> None:
+        """Adapter for the reconciler's ``on_discard_sandbox`` hook."""
+        self._kill_sandbox_best_effort(sandbox_id, reason=reason)
 
-    def _kill_sandbox_best_effort(self, sandbox_id: str) -> bool:
+    def _kill_sandbox_best_effort(
+        self,
+        sandbox_id: str,
+        *,
+        reason: PooledSandboxDestroyReason | None = None,
+    ) -> bool:
         """Best-effort kill a sandbox via the pool's manager.
 
         Returns ``True`` on a confirmed kill, ``False`` if no manager is available or the
@@ -1472,21 +1561,57 @@ class SandboxPoolSync:
         outcome is unaffected.
         """
         if self._sandbox_manager is None:
+            if reason is not None:
+                self._notify_sandbox_destroyer(
+                    sandbox_id, reason, PooledSandboxKillOutcome.FAILED
+                )
             return False
         try:
             self._sandbox_manager.kill_sandbox(sandbox_id)
+            if reason is not None:
+                self._notify_sandbox_destroyer(
+                    sandbox_id, reason, PooledSandboxKillOutcome.KILLED
+                )
             return True
         except Exception as exc:
             logger.warning(
                 f"Pool sandbox cleanup failed: pool_name={self._config.pool_name} sandbox_id={sandbox_id} error={exc}"
             )
+            if reason is not None:
+                self._notify_sandbox_destroyer(
+                    sandbox_id, reason, classify_kill_error(exc)
+                )
             return False
+
+    def _schedule_kill_entries(
+        self,
+        pool_name: str,
+        entries: tuple[tuple[str, PooledSandboxDestroyReason], ...],
+        source: str,
+    ) -> None:
+        """Offload :meth:`_kill_entries` to the warmup executor so the caller does not
+        block on kill RPCs. Falls back to inline execution when no executor is available.
+        """
+        if not entries:
+            return
+        executor = self._warmup_executor
+        if executor is None:
+            self._kill_entries(pool_name, entries, source)
+            return
+        try:
+            executor.submit(self._kill_entries, pool_name, entries, source)
+        except Exception as exc:
+            logger.debug(
+                f"Discarded-alive kill submit rejected, running inline: pool_name={pool_name} count={len(entries)} error={exc}"
+            )
+            self._kill_entries(pool_name, entries, source)
 
     def _schedule_kill_discarded_alive(
         self,
         pool_name: str,
         sandbox_ids: tuple[str, ...],
         source: str,
+        reason: PooledSandboxDestroyReason = PooledSandboxDestroyReason.ACQUIRE_STALE,
     ) -> None:
         """Offload :meth:`_kill_discarded_alive` to the warmup executor so the caller does not
         block on the kill RPCs. Falls back to inline execution when no executor is available
@@ -1494,23 +1619,32 @@ class SandboxPoolSync:
         """
         if not sandbox_ids:
             return
-        executor = self._warmup_executor
-        if executor is None:
-            self._kill_discarded_alive(pool_name, sandbox_ids, source)
+        self._schedule_kill_entries(
+            pool_name,
+            tuple((sandbox_id, reason) for sandbox_id in sandbox_ids),
+            source,
+        )
+
+    def _kill_entries(
+        self,
+        pool_name: str,
+        entries: tuple[tuple[str, PooledSandboxDestroyReason], ...],
+        source: str,
+    ) -> None:
+        if not entries:
             return
-        try:
-            executor.submit(self._kill_discarded_alive, pool_name, sandbox_ids, source)
-        except Exception as exc:
-            logger.debug(
-                f"Discarded-alive kill submit rejected, running inline: pool_name={pool_name} count={len(sandbox_ids)} error={exc}"
-            )
-            self._kill_discarded_alive(pool_name, sandbox_ids, source)
+        for sandbox_id, reason in entries:
+            if self._kill_sandbox_best_effort(sandbox_id, reason=reason):
+                logger.debug(
+                    f"Killed near-expiry idle sandbox: pool_name={pool_name} sandbox_id={sandbox_id} source={source}"
+                )
 
     def _kill_discarded_alive(
         self,
         pool_name: str,
         sandbox_ids: tuple[str, ...],
         source: str,
+        reason: PooledSandboxDestroyReason = PooledSandboxDestroyReason.ACQUIRE_STALE,
     ) -> None:
         """Best-effort terminate sandboxes the store dropped because their remaining TTL
         fell below ``acquire_min_remaining_ttl``. Without this, alive-but-near-expiry
@@ -1518,11 +1652,11 @@ class SandboxPoolSync:
         """
         if not sandbox_ids:
             return
-        for sandbox_id in sandbox_ids:
-            if self._kill_sandbox_best_effort(sandbox_id):
-                logger.debug(
-                    f"Killed near-expiry idle sandbox: pool_name={pool_name} sandbox_id={sandbox_id} source={source}"
-                )
+        self._kill_entries(
+            pool_name,
+            tuple((sandbox_id, reason) for sandbox_id in sandbox_ids),
+            source,
+        )
 
     def _begin_operation(self) -> None:
         with self._in_flight_condition:

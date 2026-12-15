@@ -20,6 +20,7 @@ Synchronous Sandbox client implementation.
 import logging
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
@@ -69,6 +70,13 @@ from opensandbox.sync.services import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Optional internal hook used by SandboxPoolSync to observe rollback deletes
+# performed inside SandboxSync._launch without issuing a second delete or
+# altering the public SandboxSync.create() signature.
+_CREATE_ROLLBACK_HOOK: ContextVar[
+    Callable[[str, "SandboxSync | None", Exception | None], None] | None
+] = ContextVar("opensandbox_sync_create_rollback_hook", default=None)
 
 
 class SandboxSync:
@@ -855,16 +863,21 @@ class SandboxSync:
                 success=False,
             )
             if sandbox_id and sandbox_service:
+                kill_error: Exception | None = None
                 try:
                     logger.warning(
                         f"Sandbox creation failed during initialization. Attempting to terminate zombie sandbox: {sandbox_id}"
                     )
                     sandbox_service.kill_sandbox(sandbox_id)
                 except Exception as cleanup_ex:
+                    kill_error = cleanup_ex
                     logger.error(
                         f"Failed to clean up sandbox {sandbox_id} after creation failure",
                         exc_info=cleanup_ex,
                     )
+                on_rollback = _CREATE_ROLLBACK_HOOK.get()
+                if on_rollback is not None:
+                    on_rollback(sandbox_id, sandbox, kill_error)
             cls._cleanup_failed_init(
                 sandbox,
                 created_services,

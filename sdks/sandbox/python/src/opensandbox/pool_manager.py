@@ -23,6 +23,11 @@ import time
 from collections.abc import Awaitable, Callable
 from uuid import uuid4
 
+from opensandbox._pool_destroyer import (
+    classify_kill_error,
+    dispatch_async_sandbox_destroyer,
+    dispatch_sync_sandbox_destroyer,
+)
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import (
@@ -31,11 +36,15 @@ from opensandbox.exceptions import (
 )
 from opensandbox.manager import SandboxManager
 from opensandbox.pool_types import (
+    AsyncPooledSandboxDestroyer,
     AsyncPoolStateStore,
     PoolDestroyOptions,
     PoolDestroyResult,
     PoolDestroyState,
     PoolDestroyStrategy,
+    PooledSandboxDestroyer,
+    PooledSandboxDestroyReason,
+    PooledSandboxKillOutcome,
     PoolStateStore,
 )
 from opensandbox.sync.manager import SandboxManagerSync
@@ -55,11 +64,13 @@ class SandboxPoolManagerSync:
         sandbox_manager_factory: Callable[
             [ConnectionConfigSync], SandboxManagerSync
         ] = SandboxManagerSync.create,
+        sandbox_destroyer: PooledSandboxDestroyer | None = None,
     ) -> None:
         self._state_store = state_store
         self._connection_config = connection_config or ConnectionConfigSync()
         self._owner_id = owner_id or f"pool-manager-{uuid4()}"
         self._sandbox_manager_factory = sandbox_manager_factory
+        self._sandbox_destroyer = sandbox_destroyer
 
     def destroy(
         self,
@@ -96,6 +107,10 @@ class SandboxPoolManagerSync:
         deadline = time.monotonic() + drain_timeout_seconds
         try:
             while True:
+                if drain_timeout_seconds > 0 and time.monotonic() > deadline:
+                    raise PoolDestroyIncompleteException(
+                        f"Pool destroy drain timed out: pool_name={pool_name}"
+                    )
                 sandbox_id = self._state_store.try_take_idle(pool_name)
                 if sandbox_id is None:
                     break
@@ -103,13 +118,23 @@ class SandboxPoolManagerSync:
                 try:
                     manager.kill_sandbox(sandbox_id)
                     killed += 1
+                    kill_outcome = PooledSandboxKillOutcome.KILLED
                 except Exception as exc:
+                    kill_outcome = classify_kill_error(exc)
                     logger.warning(
                         "destroy: failed to kill idle sandbox: pool_name=%s sandbox_id=%s error=%s",
                         pool_name,
                         sandbox_id,
                         exc,
                     )
+                dispatch_sync_sandbox_destroyer(
+                    self._sandbox_destroyer,
+                    pool_name=pool_name,
+                    owner_id=self._owner_id,
+                    sandbox_id=sandbox_id,
+                    reason=PooledSandboxDestroyReason.POOL_DESTROY,
+                    kill_outcome=kill_outcome,
+                )
                 if drain_timeout_seconds > 0 and time.monotonic() > deadline:
                     raise PoolDestroyIncompleteException(
                         f"Pool destroy drain timed out: pool_name={pool_name}"
@@ -165,11 +190,14 @@ class SandboxPoolManagerAsync:
         sandbox_manager_factory: Callable[
             [ConnectionConfig], Awaitable[SandboxManager]
         ] = SandboxManager.create,
+        sandbox_destroyer: AsyncPooledSandboxDestroyer | None = None,
     ) -> None:
         self._state_store = state_store
         self._connection_config = connection_config or ConnectionConfig()
         self._owner_id = owner_id or f"pool-manager-{uuid4()}"
         self._sandbox_manager_factory = sandbox_manager_factory
+        self._sandbox_destroyer = sandbox_destroyer
+        self._destroyer_tasks: set[asyncio.Task[None]] = set()
 
     async def destroy(
         self,
@@ -206,20 +234,56 @@ class SandboxPoolManagerAsync:
         deadline = asyncio.get_running_loop().time() + drain_timeout_seconds
         try:
             while True:
+                if (
+                    drain_timeout_seconds > 0
+                    and asyncio.get_running_loop().time() > deadline
+                ):
+                    raise PoolDestroyIncompleteException(
+                        f"Pool destroy drain timed out: pool_name={pool_name}"
+                    )
                 sandbox_id = await self._state_store.try_take_idle(pool_name)
                 if sandbox_id is None:
                     break
                 drained += 1
                 try:
-                    await manager.kill_sandbox(sandbox_id)
+                    if drain_timeout_seconds > 0:
+                        remaining = deadline - asyncio.get_running_loop().time()
+                        if remaining <= 0:
+                            raise PoolDestroyIncompleteException(
+                                f"Pool destroy drain timed out: pool_name={pool_name}"
+                            )
+                        try:
+                            await asyncio.wait_for(
+                                manager.kill_sandbox(sandbox_id), timeout=remaining
+                            )
+                        except (asyncio.TimeoutError, TimeoutError) as exc:
+                            raise PoolDestroyIncompleteException(
+                                f"Pool destroy drain timed out: pool_name={pool_name}",
+                                exc,
+                            ) from exc
+                    else:
+                        await manager.kill_sandbox(sandbox_id)
                     killed += 1
+                    kill_outcome = PooledSandboxKillOutcome.KILLED
+                except PoolDestroyIncompleteException:
+                    raise
                 except Exception as exc:
+                    kill_outcome = classify_kill_error(exc)
                     logger.warning(
                         "destroy: failed to kill idle sandbox: pool_name=%s sandbox_id=%s error=%s",
                         pool_name,
                         sandbox_id,
                         exc,
                     )
+                dispatch_async_sandbox_destroyer(
+                    self._sandbox_destroyer,
+                    pool_name=pool_name,
+                    owner_id=self._owner_id,
+                    sandbox_id=sandbox_id,
+                    reason=PooledSandboxDestroyReason.POOL_DESTROY,
+                    kill_outcome=kill_outcome,
+                    tasks=self._destroyer_tasks,
+                )
                 if (
                     drain_timeout_seconds > 0
                     and asyncio.get_running_loop().time() > deadline

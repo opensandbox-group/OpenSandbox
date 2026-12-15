@@ -21,6 +21,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, TypeVar
 
@@ -72,6 +73,13 @@ from opensandbox.services import (
 logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
+
+# Optional internal hook used by SandboxPoolAsync to observe rollback deletes
+# performed inside Sandbox._launch without issuing a second delete or altering
+# the public Sandbox.create() signature.
+_CREATE_ROLLBACK_HOOK: ContextVar[
+    Callable[[str, "Sandbox | None", Exception | None], None] | None
+] = ContextVar("opensandbox_async_create_rollback_hook", default=None)
 
 
 async def _gather_fail_fast(*awaitables: Awaitable[_T]) -> list[_T]:
@@ -873,16 +881,21 @@ class Sandbox:
                 success=False,
             )
             if sandbox_id and sandbox_service:
+                kill_error: Exception | None = None
                 try:
                     logger.warning(
                         f"Sandbox creation failed during initialization. Attempting to terminate zombie sandbox: {sandbox_id}"
                     )
                     await sandbox_service.kill_sandbox(sandbox_id)
                 except Exception as cleanup_ex:
+                    kill_error = cleanup_ex
                     logger.error(
                         f"Failed to clean up sandbox {sandbox_id} after creation failure",
                         exc_info=cleanup_ex,
                     )
+                on_rollback = _CREATE_ROLLBACK_HOOK.get()
+                if on_rollback is not None:
+                    on_rollback(sandbox_id, sandbox, kill_error)
 
             await cls._cleanup_failed_init(
                 sandbox,

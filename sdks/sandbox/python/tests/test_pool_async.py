@@ -2017,7 +2017,7 @@ async def _manager_factory(manager: FakeAsyncManager) -> FakeAsyncManager:
     return manager
 
 
-async def _noop_discard(_sandbox_id: str) -> None:
+async def _noop_discard(_sandbox_id: str, _reason: object = None) -> None:
     return None
 
 
