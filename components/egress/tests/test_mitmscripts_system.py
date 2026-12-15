@@ -3511,3 +3511,84 @@ class SystemAddonAsyncPullModeTest(unittest.TestCase):
                 self.assertEqual({}, system._active_vault_flights()._slots)
 
         asyncio.run(scenario())
+
+    def test_unstarted_cancel_all_and_edge_branches_fail_closed(self) -> None:
+        system = _load_system_module()
+        self.addCleanup(system.done)
+
+        async def scenario() -> None:
+            # Medium regression: done()/cancel_all() before _run_slot starts must
+            # resolve the leader's future instead of hanging indefinitely.
+            system._fetch_active_vault = lambda _ip=None, _cached=None: self._make_vault(system, 1, "s")
+            cancel_flow = _Flow()
+            cancel_flow.response = None
+            cancel_flow.request.headers["Content-Length"] = "0"
+            asyncio.get_running_loop().call_soon(system.done)
+            await asyncio.wait_for(system._raw_requestheaders(cancel_flow), timeout=0.5)
+            self.assertIsNotNone(cancel_flow.response)
+            self.assertEqual(503, cancel_flow.response.status_code)
+
+            # Follower times out within its own budget while in_flight is stalled.
+            entered = threading.Event()
+            release = threading.Event()
+            self.addCleanup(release.set)
+
+            def slow_leader(_ip=None, _cached=None):
+                entered.set()
+                release.wait(timeout=2)
+                return self._make_vault(system, 2, "s2")
+
+            system._fetch_active_vault = slow_leader
+            with mock.patch.dict(os.environ, {system.ACTIVE_VAULT_TIMEOUT_MS_ENV: "80"}):
+                leader_task = asyncio.create_task(system._raw_requestheaders(_Flow()))
+                while not entered.is_set():
+                    await asyncio.sleep(0.005)
+                follower_flow = _Flow()
+                follower_flow.response = None
+                follower_flow.request.headers["Content-Length"] = "0"
+                await asyncio.wait_for(system._raw_requestheaders(follower_flow), timeout=0.4)
+                self.assertEqual(503, follower_flow.response.status_code)
+                release.set()
+                await leader_task
+
+            # Fast-sandbox edge branches: missing client_ip, unexpected error eviction,
+            # 404/None eviction, cache cap reset, and slot capacity limit.
+            system._set_fast_sandbox_mode(True)
+            self.addCleanup(lambda: system._set_fast_sandbox_mode(False))
+            with self.assertRaises(system.ActiveVaultLookupError):
+                await system._load_active_vault_async(None)
+
+            system._vault_cache_by_ip["10.0.0.9"] = self._make_vault(system, 3, "old")
+            system._fetch_active_vault = lambda _ip=None, _cached=None: (_ for _ in ()).throw(
+                RuntimeError("boom")
+            )
+            with self.assertRaisesRegex(system.ActiveVaultLookupError, "boom"):
+                await system._load_active_vault_async("10.0.0.9")
+            self.assertNotIn("10.0.0.9", system._vault_cache_by_ip)
+
+            system._vault_cache_by_ip["10.0.0.9"] = self._make_vault(system, 3, "old")
+            system._fetch_active_vault = lambda _ip=None, _cached=None: None
+            self.assertIsNone(await system._load_active_vault_async("10.0.0.9"))
+            self.assertNotIn("10.0.0.9", system._vault_cache_by_ip)
+
+            old_cap = system._VAULT_CACHE_MAX_IPS
+            system._VAULT_CACHE_MAX_IPS = 1
+            try:
+                system._vault_cache_by_ip = {"10.0.0.1": self._make_vault(system, 4, "v4")}
+                system._fetch_active_vault = lambda _ip=None, _cached=None: self._make_vault(
+                    system, 5, "v5"
+                )
+                await system._load_active_vault_async("10.0.0.2")
+                self.assertEqual({"10.0.0.2"}, set(system._vault_cache_by_ip))
+
+                flights = system._active_vault_flights()
+                flights._slots[(True, "10.0.0.1")] = [None, None, None]
+                try:
+                    with self.assertRaisesRegex(system.ActiveVaultLookupError, "capacity exceeded"):
+                        await system._load_active_vault_async("10.0.0.3")
+                finally:
+                    flights._slots.pop((True, "10.0.0.1"), None)
+            finally:
+                system._VAULT_CACHE_MAX_IPS = old_cap
+
+        asyncio.run(scenario())

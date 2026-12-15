@@ -65,7 +65,6 @@
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client as http_client
 import ipaddress
@@ -75,6 +74,7 @@ import re
 import socket
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Awaitable, NoReturn
 from urllib.parse import quote, quote_plus, unquote
@@ -986,6 +986,13 @@ class _ActiveVaultFlights:
 
     def cancel_all(self) -> None:
         for slot in list(self._slots.values()):
+            # Resolve pending futures here too: cancelling an unstarted task
+            # never enters _run_slot's finally block.
+            for pending in (slot[0], slot[1]):
+                if pending is not None and not pending[0].done():
+                    pending[0].set_result(
+                        (False, ActiveVaultLookupError("active vault lookup cancelled"))
+                    )
             if slot[2] is not None and not slot[2].done():
                 slot[2].cancel()
         self._slots.clear()
