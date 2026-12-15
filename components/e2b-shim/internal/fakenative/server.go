@@ -29,7 +29,6 @@ import (
 	"maps"
 	"math"
 	"net/http"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -210,7 +209,7 @@ func (s *Server) Stats() Stats {
 	defer s.mu.Unlock()
 	now, active := s.now(), 0
 	for _, sbx := range s.sandboxes {
-		s.evaluateTTLLocked(sbx, now)
+		s.advanceSandboxLocked(sbx, now, false)
 		if !sbx.deleted && sbx.status.State != native.StateTerminated && sbx.status.State != native.StateFailed {
 			active++
 		}
@@ -223,7 +222,7 @@ func (s *Server) Stats() Stats {
 func (s *Server) GetSandboxSnapshot(sandboxID string) (native.Sandbox, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sbx, ok := s.resolveSandboxLocked(sandboxID, false, false)
+	sbx, ok := s.resolveSandboxLocked(sandboxID, false)
 	if !ok {
 		return native.Sandbox{}, false
 	}
@@ -318,8 +317,9 @@ func (s *Server) routeNative(r *http.Request) (string, string, *int, func(*http.
 		return "", "", nil, nil, notFoundRes("route not found")
 	}
 	parts := strings.Split(rest, "/")
-	id, err := url.PathUnescape(parts[0])
-	if parts[0] == "" || err != nil || id == "" || id == "." || id == ".." ||
+	// net/http has already unescaped URL.Path. Percent signs in the ID are literal.
+	id := parts[0]
+	if id == "" || id == "." || id == ".." ||
 		strings.ContainsAny(id, "/\\") || hasWhitespaceOrControl(id) {
 		return "", "", nil, nil, badReq("invalid sandbox id")
 	}
@@ -437,7 +437,7 @@ func (s *Server) handleCreateSandbox(r *http.Request) handlerResult {
 func (s *Server) handleGetSandbox(id string) handlerResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sbx, ok := s.resolveSandboxLocked(id, true, true)
+	sbx, ok := s.resolveSandboxLocked(id, true)
 	if !ok {
 		return notFoundRes("sandbox not found")
 	}
@@ -447,7 +447,7 @@ func (s *Server) handleGetSandbox(id string) handlerResult {
 func (s *Server) handleDeleteSandbox(id string) handlerResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sbx, ok := s.resolveSandboxLocked(id, false, false)
+	sbx, ok := s.resolveSandboxLocked(id, false)
 	if !ok || sbx.deleted {
 		return notFoundRes("sandbox not found")
 	}
@@ -466,7 +466,7 @@ func (s *Server) handleGetEndpoint(id, portStr string, r *http.Request) handlerR
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sbx, ok := s.resolveSandboxLocked(id, true, false)
+	sbx, ok := s.resolveSandboxLocked(id, false)
 	if !ok {
 		return notFoundRes("sandbox not found")
 	}
@@ -511,7 +511,7 @@ func (s *Server) handlePatchMetadata(id string, r *http.Request) handlerResult {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sbx, exists := s.resolveSandboxLocked(id, true, false)
+	sbx, exists := s.resolveSandboxLocked(id, false)
 	if !exists || sbx.deleted {
 		return notFoundRes("sandbox not found")
 	}
@@ -527,21 +527,19 @@ func (s *Server) handlePatchMetadata(id string, r *http.Request) handlerResult {
 
 func (s *Server) now() time.Time { return s.clock().UTC() }
 
-func (s *Server) resolveSandboxLocked(id string, advanceTrans, allowPoll bool) (*sandboxRecord, bool) {
+func (s *Server) resolveSandboxLocked(id string, allowPoll bool) (*sandboxRecord, bool) {
 	sbx, ok := s.sandboxes[id]
 	if !ok {
 		return nil, false
 	}
-	now := s.now()
-	if advanceTrans {
-		s.advanceTransitionsLocked(sbx, now, allowPoll)
-	}
-	s.evaluateTTLLocked(sbx, now)
+	s.advanceSandboxLocked(sbx, s.now(), allowPoll)
 	sbx, ok = s.sandboxes[id]
 	return sbx, ok
 }
 
-func (s *Server) advanceTransitionsLocked(sbx *sandboxRecord, now time.Time, allowPollStep bool) {
+// Every observation applies due timed steps and TTL expiry. Only a sandbox GET
+// consumes a poll step, at most once per request.
+func (s *Server) advanceSandboxLocked(sbx *sandboxRecord, now time.Time, allowPollStep bool) {
 	if sbx.deleted || sbx.status.State == native.StateTerminated {
 		return
 	}
@@ -560,9 +558,6 @@ func (s *Server) advanceTransitionsLocked(sbx *sandboxRecord, now time.Time, all
 		sbx.transitions = sbx.transitions[1:]
 		s.setSandboxStatusLocked(sbx, string(step.State), step.Reason, step.Message, now)
 	}
-}
-
-func (s *Server) evaluateTTLLocked(sbx *sandboxRecord, now time.Time) {
 	if sbx.status.State != native.StateTerminated && !now.Before(sbx.expiresAt) {
 		s.setSandboxStatusLocked(sbx, string(native.StateTerminated), "ttl_expiry", "sandbox TTL expired", now)
 	}

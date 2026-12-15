@@ -342,6 +342,147 @@ func TestFullLifecycleEndpointsMetadataAndRetainModes(t *testing.T) {
 	}
 }
 
+func newNonRetainingFixture(t *testing.T) (*fakenative.Server, *native.Client, *manualClock) {
+	t.Helper()
+	clk := newManualClock(time.Unix(1700000000, 0))
+	fake := fakenative.New(fakenative.Config{
+		APIKey: testNativeSecret, Clock: clk.Now, RetainTerminated: boolPtr(false),
+		DefaultTemplates: []fakenative.TemplateSpec{{ID: "tpl", Ready: true}},
+	})
+	ts := httptest.NewServer(fake.Handler())
+	t.Cleanup(ts.Close)
+	return fake, mustNativeClient(t, ts.URL+"/v1", testNativeSecret, nil), clk
+}
+
+func TestSandboxIDDecodedOnce(t *testing.T) {
+	fake, cli, _ := newNonRetainingFixture(t)
+	ctrl := httptest.NewServer(fake.ControlHandler())
+	defer ctrl.Close()
+	sbx := ok(cli.CreateTemplateSandbox(t.Context(), native.CreateTemplateSandboxRequest{
+		TemplateID: "tpl", TimeoutSeconds: 60,
+	})).must(t)
+	if sbx.ID != "sbx-1" {
+		t.Fatalf("expected sbx-1, got %q", sbx.ID)
+	}
+	setPaused := func(segment string) int {
+		t.Helper()
+		res, _ := rawJSONRequest(t, http.MethodPost, ctrl.URL+"/control/sandboxes/"+segment+"/state", "", `{"state":"Paused"}`)
+		return res.StatusCode
+	}
+	if status := setPaused("sbx-%2531"); status != http.StatusNotFound {
+		t.Errorf("control request for literal %%31 returned %d, want 404", status)
+	}
+	if err := cli.DeleteSandbox(t.Context(), "sbx-%31"); !native.IsNotFound(err) {
+		t.Errorf("DELETE for literal %%31 returned %v, want 404", err)
+	}
+	if got, found := fake.GetSandboxSnapshot(sbx.ID); !found || got.Status.State != native.StateRunning {
+		t.Fatal("the original sandbox was changed")
+	}
+	if status := setPaused("sbx-%31"); status != http.StatusOK {
+		t.Fatalf("single-escaped state request returned %d, want 200", status)
+	}
+	if got := ok(cli.GetSandbox(t.Context(), sbx.ID)).must(t); got.Status.State != native.StatePaused {
+		t.Fatalf("expected Paused, got %s", got.Status.State)
+	}
+}
+
+func TestDueTransitionsWithoutGet(t *testing.T) {
+	for _, first := range []string{"stats", "snapshot", "delete"} {
+		t.Run(first, func(t *testing.T) {
+			fake, cli, clk := newNonRetainingFixture(t)
+			sbx := ok(cli.CreateTemplateSandbox(t.Context(), native.CreateTemplateSandboxRequest{
+				TemplateID: "tpl", TimeoutSeconds: 60,
+			})).must(t)
+			if err := fake.ScheduleTransitions(sbx.ID, []fakenative.TransitionStep{
+				{State: native.StateTerminated, After: 5 * time.Second},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			clk.Advance(6 * time.Second)
+			switch first {
+			case "stats":
+				if n := fake.Stats().ActiveSandboxes; n != 0 {
+					t.Fatalf("active sandboxes = %d, want 0", n)
+				}
+			case "snapshot":
+				if _, found := fake.GetSandboxSnapshot(sbx.ID); found {
+					t.Fatal("snapshot still visible after scheduled termination")
+				}
+			case "delete":
+				if err := cli.DeleteSandbox(t.Context(), sbx.ID); !native.IsNotFound(err) {
+					t.Fatalf("DELETE returned %v, want 404", err)
+				}
+			}
+		})
+	}
+}
+
+func TestPollStepWaitsForGet(t *testing.T) {
+	fake, cli, clk := newNonRetainingFixture(t)
+	schedule := func() string {
+		t.Helper()
+		sbx := ok(cli.CreateTemplateSandbox(t.Context(), native.CreateTemplateSandboxRequest{
+			TemplateID: "tpl", TimeoutSeconds: 60,
+		})).must(t)
+		if err := fake.ScheduleTransitions(sbx.ID, []fakenative.TransitionStep{
+			{State: native.StatePaused, After: 5 * time.Second}, {State: native.StateTerminated},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return sbx.ID
+	}
+	getID, deleteID := schedule(), schedule()
+	clk.Advance(5 * time.Second)
+	if n := fake.Stats().ActiveSandboxes; n != 2 {
+		t.Fatalf("active sandboxes = %d, want 2", n)
+	}
+	if got, found := fake.GetSandboxSnapshot(getID); !found || got.Status.State != native.StatePaused {
+		t.Fatalf("expected timed Paused step only, found=%t, state=%s", found, got.Status.State)
+	}
+	if _, err := cli.GetSandbox(t.Context(), getID); !native.IsNotFound(err) {
+		t.Fatalf("GET should consume the terminal poll step, got %v", err)
+	}
+	if err := cli.DeleteSandbox(t.Context(), deleteID); err != nil {
+		t.Fatalf("DELETE should not consume the terminal poll step, got %v", err)
+	}
+}
+
+func TestFaultStatusValidation(t *testing.T) {
+	fake, cli, _ := newNonRetainingFixture(t)
+	ctrl := httptest.NewServer(fake.ControlHandler())
+	defer ctrl.Close()
+	register := func(code int) int {
+		t.Helper()
+		body := fmt.Sprintf(`{"operation":"create","remaining":1,"statusCode":%d}`, code)
+		res, _ := rawJSONRequest(t, http.MethodPost, ctrl.URL+"/control/faults", "", body)
+		return res.StatusCode
+	}
+	for _, code := range []int{99, -1, 100, 199, 600, 999, 1000} {
+		if status := register(code); status != http.StatusBadRequest {
+			t.Fatalf("register statusCode=%d returned %d, want 400", code, status)
+		}
+	}
+	req := native.CreateTemplateSandboxRequest{TemplateID: "tpl", TimeoutSeconds: 60}
+	_ = ok(cli.CreateTemplateSandbox(t.Context(), req)).must(t)
+	for _, code := range []int{0, 200, 599} {
+		if status := register(code); status != http.StatusCreated {
+			t.Fatalf("register statusCode=%d returned %d, want 201", code, status)
+		}
+		_, err := cli.CreateTemplateSandbox(t.Context(), req)
+		var ce *native.CallError
+		if code == 0 {
+			if err != nil {
+				t.Fatalf("zero status should leave create unchanged, got %v", err)
+			}
+		} else if !errors.As(err, &ce) || ce.HTTPStatus != code {
+			t.Fatalf("expected injected status %d, got %v", code, err)
+		}
+	}
+	if n := fake.Stats().TotalCreated; n != 2 {
+		t.Fatalf("created %d sandboxes, want 2", n)
+	}
+}
+
 func TestTerminatedVisibilityBeforeExpiry(t *testing.T) {
 	for _, retain := range []bool{false, true} {
 		for _, source := range []string{"initial", "manual", "scheduled"} {
@@ -466,16 +607,20 @@ func TestHTTP2DroppedReplies(t *testing.T) {
 		wantExecutions int
 	}{{true, 1}, {false, 2}} {
 		attempts, executions := getAttempts.Load(), fake.Stats().Get
-		fake.AddFault(fakenative.FaultRule{
+		if err := fake.AddFault(fakenative.FaultRule{
 			Operation: "get", Remaining: 1, DropBeforeExecute: tc.before, DropAfterExecute: !tc.before,
-		})
+		}); err != nil {
+			t.Fatal(err)
+		}
 		got, err := cli.GetSandbox(t.Context(), sbx.ID)
 		attempts, executions = getAttempts.Load()-attempts, fake.Stats().Get-executions
 		if err != nil || got.ID != sbx.ID || attempts != 2 || executions != tc.wantExecutions {
 			t.Errorf("drop before=%t: got %+v, err=%v, attempts=%d, executions=%d", tc.before, got, err, attempts, executions)
 		}
 	}
-	fake.AddFault(fakenative.FaultRule{Operation: "delete", Remaining: 1, DropBeforeExecute: true})
+	if err := fake.AddFault(fakenative.FaultRule{Operation: "delete", Remaining: 1, DropBeforeExecute: true}); err != nil {
+		t.Fatal(err)
+	}
 	err := cli.DeleteSandbox(t.Context(), sbx.ID)
 	var ce *native.CallError
 	if !errors.As(err, &ce) || ce.HTTPStatus != 0 || !native.IsAmbiguous(err) || fake.Stats().Delete != 0 {

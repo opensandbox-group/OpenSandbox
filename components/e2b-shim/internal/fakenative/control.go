@@ -24,7 +24,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -48,11 +47,16 @@ type FaultRule struct {
 	MalformedBody     bool   `json:"malformedBody,omitempty"`
 }
 
-func (s *Server) AddFault(rule FaultRule) {
+func (s *Server) AddFault(rule FaultRule) error {
+	// A zero status leaves the response alone. Injected responses must be final.
+	if rule.StatusCode != 0 && (rule.StatusCode < http.StatusOK || rule.StatusCode > 599) {
+		return errors.New("statusCode must be zero or a final HTTP status (200-599)")
+	}
 	rule.Operation = cmp.Or(rule.Operation, opAll)
 	s.mu.Lock()
 	s.faults = append(s.faults, rule)
 	s.mu.Unlock()
+	return nil
 }
 
 func (s *Server) ClearFaults() {
@@ -101,7 +105,9 @@ func (s *Server) dispatchControl(r *http.Request) handlerResult {
 			if err := decodeControlBody(r.Body, &rule); err != nil || !isValidFaultOp(rule.Operation) || rule.Remaining < 0 || rule.DelayMs < 0 {
 				return badReq("invalid fault rule")
 			}
-			s.AddFault(rule)
+			if err := s.AddFault(rule); err != nil {
+				return badReq(err.Error())
+			}
 			return handlerResult{status: http.StatusCreated, body: rule}
 		case http.MethodDelete:
 			s.ClearFaults()
@@ -152,8 +158,8 @@ func (s *Server) dispatchControl(r *http.Request) handlerResult {
 			if failRes, ok := decodeControlPost(r, &req); !ok {
 				return failRes
 			}
-			id, err := url.PathUnescape(parts[0])
-			if err != nil || id == "" || hasWhitespaceOrControl(id) || req.State == "" || hasWhitespaceOrControl(req.State) {
+			id := parts[0]
+			if hasWhitespaceOrControl(id) || req.State == "" || hasWhitespaceOrControl(req.State) {
 				return badReq("invalid state payload")
 			}
 			if err := s.SetState(id, native.State(req.State), req.Reason, req.Message); err != nil {
