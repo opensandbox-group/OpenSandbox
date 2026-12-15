@@ -323,17 +323,19 @@ def _describe_reason(reason: Any, message: Any) -> str:
     return text
 
 
-def _pod_status_details(pod: Any) -> list[str]:
+def _pod_status_details(pod: Any, *, include_messages: bool = True) -> list[str]:
     """Summarize why a Pod is not ready from its status alone."""
+
+    def describe(state: Any) -> str:
+        return _describe_reason(state.reason, state.message if include_messages else None)
+
     details: list[str] = []
     pod_status = getattr(pod, "status", None)
     if pod_status is None:
         return details
     for cond in getattr(pod_status, "conditions", None) or []:
         if getattr(cond, "type", None) == "PodScheduled" and getattr(cond, "status", None) == "False":
-            details.append(
-                "not scheduled: " + _describe_reason(cond.reason, cond.message)
-            )
+            details.append("not scheduled: " + describe(cond))
     for kind, statuses in (
         ("init container", getattr(pod_status, "init_container_statuses", None)),
         ("container", getattr(pod_status, "container_statuses", None)),
@@ -343,16 +345,13 @@ def _pod_status_details(pod: Any) -> list[str]:
             waiting = getattr(state, "waiting", None) if state else None
             terminated = getattr(state, "terminated", None) if state else None
             if waiting is not None and getattr(waiting, "reason", None):
-                details.append(
-                    f"{kind} {cs.name} waiting: "
-                    + _describe_reason(waiting.reason, waiting.message)
-                )
+                details.append(f"{kind} {cs.name} waiting: {describe(waiting)}")
             elif terminated is not None and (
                 getattr(terminated, "exit_code", 0) or kind == "container"
             ):
                 details.append(
                     f"{kind} {cs.name} terminated (exit={terminated.exit_code}): "
-                    + _describe_reason(terminated.reason, terminated.message)
+                    + describe(terminated)
                 )
     return details
 
@@ -397,13 +396,16 @@ class K8sStartupDiagnosticsMixin:
         sandbox_id: str,
         namespace: str,
         workload: Any = None,
+        *,
+        status_only: bool = False,
     ) -> str:
         """Describe why a sandbox's Pod has not started.
 
         Reads Pod status (scheduling, container waiting/terminated reasons)
         and recent Warning events for the Pod, or for the workload when no
-        Pod exists yet. Kubernetes API errors are raised to the caller, which
-        must treat them as non-fatal.
+        Pod exists yet. For early failures, status_only omits free-form
+        messages and events, which may contain application output.
+        Callers must treat Kubernetes API errors as non-fatal.
         """
         pods = list(
             self.k8s_client.list_pods(
@@ -422,7 +424,7 @@ class K8sStartupDiagnosticsMixin:
             ]
 
         parts: list[str] = []
-        if not pods:
+        if not pods and not status_only:
             parts.append("no pod found for sandbox")
             metadata = workload.get("metadata") if isinstance(workload, dict) else None
             workload_name = metadata.get("name") if isinstance(metadata, dict) else None
@@ -432,13 +434,14 @@ class K8sStartupDiagnosticsMixin:
                     parts.append(f"workload {workload_name}: " + "; ".join(events))
         for pod in pods[:_STARTUP_DETAIL_MAX_PODS]:
             pod_name = pod.metadata.name
-            details = _pod_status_details(pod)
-            details.extend(
-                self._warning_events_for(pod.metadata.namespace or namespace, pod_name)
-            )
+            details = _pod_status_details(pod, include_messages=not status_only)
+            if not status_only:
+                details.extend(
+                    self._warning_events_for(pod.metadata.namespace or namespace, pod_name)
+                )
             if details:
                 parts.append(f"pod {pod_name}: " + "; ".join(details))
-            else:
+            elif not status_only:
                 parts.append(f"pod {pod_name}: no failure reason reported")
         return _clip(" | ".join(parts), _STARTUP_DETAIL_MAX_CHARS)
 

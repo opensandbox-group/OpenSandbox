@@ -399,6 +399,76 @@ spec:
         k8s_service.workload_provider.delete_workload.assert_called_once()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("provider", "workload_status"),
+        [
+            (BatchSandboxProvider, {"phase": "Failed"}),
+            (
+                AgentSandboxProvider,
+                {"conditions": [{"type": "Ready", "status": "False", "reason": "PodFailed"}]},
+            ),
+        ],
+    )
+    async def test_create_reports_container_exit_before_cleanup(
+        self, k8s_service, create_sandbox_request, provider, workload_status
+    ):
+        client = k8s_service.k8s_client
+        workloads = k8s_service.workload_provider
+        workloads.create_workload.return_value = {"name": "test-sandbox-123", "uid": "abc-123"}
+        workloads.get_workload.return_value = {"status": workload_status}
+        workloads.get_status.side_effect = provider(client, k8s_service.app_config).get_status
+        pod = _waiting_pod()
+        pod.status.conditions = []
+        pod.status.container_statuses[0].state = SimpleNamespace(
+            waiting=None,
+            terminated=SimpleNamespace(
+                exit_code=1, reason="Error", message="private application output"
+            ),
+        )
+
+        def list_pods(**kwargs):
+            workloads.delete_workload.assert_not_called()
+            return [pod]
+
+        client.list_pods.side_effect = list_pods
+        with pytest.raises(HTTPException) as exc_info:
+            await k8s_service.create_sandbox(create_sandbox_request)
+
+        assert exc_info.value.status_code == 500
+        detail = cast(dict[str, str], exc_info.value.detail)
+        assert detail["code"] == SandboxErrorCodes.K8S_POD_FAILED
+        assert "container sandbox terminated (exit=1): Error" in detail["message"]
+        assert "private application output" not in detail["message"]
+        client.get_core_v1_api.return_value.list_namespaced_event.assert_not_called()
+        workloads.delete_workload.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "pod_lookup", [[], ApiException(status=403, reason="Forbidden")], ids=["gone", "forbidden"]
+    )
+    async def test_failed_create_preserves_error_without_pod_details(
+        self, k8s_service, create_sandbox_request, pod_lookup
+    ):
+        workloads = k8s_service.workload_provider
+        workloads.create_workload.return_value = {"name": "test-sandbox-123", "uid": "abc-123"}
+        workloads.get_workload.return_value = {"status": {"phase": "Failed"}}
+        workloads.get_status.return_value = {
+            "state": "Failed", "reason": "FAILED", "message": "Operation failed"
+        }
+        k8s_service.k8s_client.list_pods.side_effect = [pod_lookup]
+
+        with pytest.raises(HTTPException) as exc_info:
+            await k8s_service.create_sandbox(create_sandbox_request)
+
+        assert exc_info.value.status_code == 500
+        detail = cast(dict[str, str], exc_info.value.detail)
+        assert detail["code"] == SandboxErrorCodes.K8S_POD_FAILED
+        assert detail["message"].endswith("failed: Operation failed")
+        k8s_service.k8s_client.list_pods.assert_called_once()
+        k8s_service.k8s_client.get_core_v1_api.return_value.list_namespaced_event.assert_not_called()
+        workloads.delete_workload.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_create_sandbox_fails_fast_when_deleted_before_first_read(
         self, k8s_service, create_sandbox_request
     ):
@@ -1497,6 +1567,7 @@ class TestWaitForSandboxReady:
         assert detail["code"] == SandboxErrorCodes.K8S_POD_FAILED
         assert "InitContainerFailed" in detail["message"]
         assert k8s_service.workload_provider.get_status.call_count == 1
+        k8s_service.k8s_client.list_pods.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_wait_stops_when_sandbox_is_already_expired(self, k8s_service, mock_workload):
