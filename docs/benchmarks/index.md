@@ -79,7 +79,7 @@ flowchart TB
 
 - **Network & bridge topology**: `fast-sandbox-controller` manages a `/20` guest CIDR (4,093 usable guest IPs) across the pool; each Fastlet `fsb0` bridge remains bounded by Linux `BR_MAX_PORTS=1024` (typically configured at `maxSandboxesPerPod: 1000`).
 - **Warm caches & local registry**: An in-cluster `registry:2` (`plainHTTP: true`) keeps template and checkpoint OCI transfers on the cluster network, paired with pre-warmed `overlaybd-ublkd` device pools, local OCI blob caches, and unmeasured warmup creations before timed runs.
-- **Automated leak audits**: Every baseline run verifies zero host or cgroup OOM kills, zero residual `Sandbox` or `Snapshot` custom resources, zero leaked Firecracker processes, zero orphaned `/dev/ublkb*` devices, and full admission slot conservation.
+- **Automated leak audits**: After each suite, `opensandbox-bench` audits host and cgroup OOM counters, residual `Sandbox` and `Snapshot` custom resources, Firecracker processes, `/dev/ublkb*` device counts, admission slot conservation, and stateroot disk headroom, recording any failed check in the report.
 
 ## Running `opensandbox-bench`
 
@@ -97,6 +97,7 @@ make build
 
 # Check a candidate run against an archived baseline (exits 3 on regression)
 ./bin/opensandbox-bench compare \
+  --fail-on-regression \
   ../reports/release-1.3.0-d3791ea/report.json \
   ../reports/release-1.3.1-0ffc3cf/report.json
 
