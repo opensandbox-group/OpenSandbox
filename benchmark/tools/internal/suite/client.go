@@ -205,6 +205,44 @@ type EgressScaleTelemetry interface {
 	ReadDenyFirstLogs(ctx context.Context, namespace, podName string, since time.Time) ([]EgressDenyFirstTiming, error)
 }
 
+// SoftReclaimPoolConfig configures a temporary single-Fastlet ResourceAware pool.
+type SoftReclaimPoolConfig struct {
+	Mode                  string
+	EnableSoftReclaim     bool
+	TargetBudgetMiB       int
+	MinSlots              int
+	TemplateVCPUs         int
+	TemplateMemoryMiB     int
+	OvercommitMemoryRatio float64
+	FastletImage          string
+	TargetNode            string
+}
+
+// SoftReclaimPoolInfo describes the active temporary SandboxPool and Fastlet Pod.
+type SoftReclaimPoolInfo struct {
+	PoolName, Namespace, FastletPodName, NodeName, KernelVersion, FastletImage string
+	BudgetMiB, SandboxMemoryMiB, MaxSlots                                      int
+	// CollectPromDeltas computes Prometheus metric deltas on this temporary Fastlet Pod
+	// relative to its post-ready baseline; must be called before cleanup deletes the pool.
+	CollectPromDeltas func(ctx context.Context) (map[string]float64, error)
+}
+
+// SoftReclaimMetrics holds point-in-time Fastlet cgroup and L1 reclaim metrics.
+type SoftReclaimMetrics struct {
+	AggregateMemoryMiB, AggregateLimitMiB              float64
+	BalloonInflatedMiB                                 float64
+	ReclaimedBytesBalloon, ReclaimedBytesCgroup        float64
+	GuestOOMEvents, HostOOMEvents, WaitDeflateTimeouts int64
+	MetricsPresent, EffectiveMemory, AdmissionBlocked  bool
+}
+
+// SoftReclaimOps manages single-node isolation, temporary bounded-budget SandboxPools, and Fastlet metrics.
+type SoftReclaimOps interface {
+	PrepareNode(ctx context.Context) (nodeName string, restore func(context.Context) error, err error)
+	CreateTempPool(ctx context.Context, cfg SoftReclaimPoolConfig) (*SoftReclaimPoolInfo, func(context.Context) error, error)
+	ScrapeFastlet(ctx context.Context, namespace, podName string) (*SoftReclaimMetrics, error)
+}
+
 // BenchHooks carries optional cluster-level hooks injected by the worker/integrator.
 // All fields are optional; suites degrade gracefully or report when a hook is absent.
 type BenchHooks struct {
@@ -217,6 +255,7 @@ type BenchHooks struct {
 	SoakLoadSampler        SoakLoadSampler
 	StepTelemetrySampler   StepTelemetrySampler
 	EgressScaleTelemetry   EgressScaleTelemetry
+	SoftReclaimOps         SoftReclaimOps
 	ActiveSandboxReporter  func(count int)
 	SoakNodeMemoryMiB      int
 	SoakNodeMemorySource   string
@@ -285,6 +324,9 @@ func resolveHooks(ctx context.Context, cfg suiteConfig) BenchHooks {
 	}
 	if cfg.hooks.EgressScaleTelemetry != nil {
 		merged.EgressScaleTelemetry = cfg.hooks.EgressScaleTelemetry
+	}
+	if cfg.hooks.SoftReclaimOps != nil {
+		merged.SoftReclaimOps = cfg.hooks.SoftReclaimOps
 	}
 	if cfg.hooks.ActiveSandboxReporter != nil {
 		merged.ActiveSandboxReporter = cfg.hooks.ActiveSandboxReporter

@@ -617,6 +617,12 @@ func buildResourceAwarePoolCRWithPullSecrets(prof *profile.BenchmarkProfile, res
 			"value": strconv.FormatInt(pool.BlobCacheMaxBytes, 10),
 		})
 	}
+	if pool.SoftMemoryReclaim {
+		fastletEnv = append(fastletEnv, map[string]any{
+			"name":  "FAST_SANDBOX_EXPERIMENTAL_SOFT_MEMORY_RECLAIM",
+			"value": "true",
+		})
+	}
 	if tracingEnabled(prof) {
 		// fastlet-proxy inherits OTEL_* (except OTEL_SERVICE_NAME) from the fastlet container.
 		fastletEnv = append(fastletEnv, otelFastSandboxEnvMaps(prof, "fast-sandbox-fastlet")...)

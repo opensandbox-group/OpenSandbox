@@ -65,6 +65,7 @@ func RenderSummaryMarkdown(r *Report) string {
 	renderDensityRampMarkdown(&b, suiteNames, r.Suites)
 	renderEgressScaleMarkdown(&b, suiteNames, r.Suites)
 	renderRootfsOnlyRestoreMarkdown(&b, suiteNames, r.Suites)
+	renderSoftMemoryReclaimMarkdown(&b, suiteNames, r.Suites)
 	renderErrorBreakdownMarkdown(&b, suiteNames, r.Suites)
 
 	for _, name := range suiteNames {
@@ -729,6 +730,108 @@ func renderErrorBreakdownMarkdown(b *strings.Builder, suiteNames []string, suite
 				fmt.Fprintf(b, "- `%s` (`%s`, sandbox=`%s`): %s\n", es.Operation, es.Code, es.SandboxID, es.StderrHead)
 			} else {
 				fmt.Fprintf(b, "- `%s` (`%s`, sandbox=`%s`)\n", es.Operation, es.Code, es.SandboxID)
+			}
+		}
+		b.WriteString("\n")
+	}
+}
+
+type softReclaimCohortView struct {
+	Mode                 string       `json:"mode"`
+	NodeName             string       `json:"node_name"`
+	KernelVersion        string       `json:"kernel_version"`
+	BudgetMiB            int          `json:"budget_mib"`
+	FleetPrepared        int          `json:"fleet_prepared"`
+	FleetTarget          int          `json:"fleet_target"`
+	PeakMemMiB           float64      `json:"peak_mem_mib"`
+	PeakUtilPct          float64      `json:"peak_util_pct"`
+	SettledMemMiB        float64      `json:"settled_mem_mib"`
+	SettledUtilPct       float64      `json:"settled_util_pct"`
+	PeakBalloonMiB       float64      `json:"peak_balloon_mib"`
+	ReclaimedBalloonMiB  float64      `json:"reclaimed_balloon_mib"`
+	ReclaimedCgroupMiB   float64      `json:"reclaimed_cgroup_mib"`
+	AdmissionSucceeded   int          `json:"admission_succeeded"`
+	AdmissionAttempted   int          `json:"admission_attempted"`
+	Admission429         int          `json:"admission_429"`
+	WakeFirstPing        *LatencyDist `json:"wake_first_ping"`
+	WakeFirstExec        *LatencyDist `json:"wake_first_exec"`
+	DeflateConvergenceMs *float64     `json:"deflate_convergence_ms"`
+	PauseSucceeded       bool         `json:"pause_succeeded"`
+	PauseTotalMs         float64      `json:"pause_total_ms"`
+	FullSnapSucceeded    bool         `json:"full_snapshot_succeeded"`
+	FullSnapAPIAckMs     float64      `json:"full_snapshot_api_ack_ms"`
+	GuestOOMDelta        int64        `json:"guest_oom_delta"`
+	HostOOMDelta         int64        `json:"host_oom_delta"`
+	Warnings             []string     `json:"warnings"`
+	FailureReasons       []string     `json:"failure_reasons"`
+}
+
+func renderSoftMemoryReclaimMarkdown(b *strings.Builder, suiteNames []string, suites map[string]SuiteResult) {
+	for _, name := range suiteNames {
+		s := suites[name]
+		rawCohorts, ok := s.Extra["cohorts"]
+		if !ok || rawCohorts == nil {
+			continue
+		}
+		encoded, err := json.Marshal(rawCohorts)
+		if err != nil {
+			continue
+		}
+		var cohorts []softReclaimCohortView
+		if err := json.Unmarshal(encoded, &cohorts); err != nil || len(cohorts) == 0 {
+			continue
+		}
+		fmt.Fprintf(b, "### Soft Memory Reclamation (`%s`)\n\n", name)
+		if img, _ := s.Extra["fastlet_image"].(string); img != "" {
+			if basis, _ := s.Extra["memory_basis"].(string); basis != "" {
+				fmt.Fprintf(b, "- **Fastlet Image**: `%s` (memory basis: `%s`)\n\n", img, basis)
+			} else {
+				fmt.Fprintf(b, "- **Fastlet Image**: `%s`\n\n", img)
+			}
+		}
+		b.WriteString("| Mode | Node (Kernel) | Budget (MiB) | Fleet | Peak → Settled Mem (MiB / %) | Peak Balloon (MiB) | Balloon / Cgroup (MiB) | Admission (OK / 429) | Wake Ping P50/P99 (ms) | Wake Exec P50/P99 (ms) | Deflate (ms) | Pause / FullSnap (ms) | OOM (G/H) |\n")
+		b.WriteString("|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+		for _, c := range cohorts {
+			pStr, fsStr := "fail", "fail"
+			if c.PauseSucceeded {
+				pStr = fmt.Sprintf("%.0f", c.PauseTotalMs)
+			}
+			if c.FullSnapSucceeded {
+				fsStr = fmt.Sprintf("%.0f", c.FullSnapAPIAckMs)
+			}
+			fmt.Fprintf(b, "| `%s` | `%s` (`%s`) | %d | %d/%d | %.0f (%.1f%%) → %.0f (%.1f%%) | %.0f | %.1f / %.1f | %d/%d (%d×429) | %s | %s | %s | %s / %s | %d/%d |\n",
+				c.Mode, c.NodeName, c.KernelVersion, c.BudgetMiB, c.FleetPrepared, c.FleetTarget,
+				c.PeakMemMiB, c.PeakUtilPct, c.SettledMemMiB, c.SettledUtilPct,
+				c.PeakBalloonMiB, c.ReclaimedBalloonMiB, c.ReclaimedCgroupMiB,
+				c.AdmissionSucceeded, c.AdmissionAttempted, c.Admission429,
+				formatDistP50P99(c.WakeFirstPing), formatDistP50P99(c.WakeFirstExec), formatOptMs(c.DeflateConvergenceMs),
+				pStr, fsStr, c.GuestOOMDelta, c.HostOOMDelta)
+		}
+		b.WriteString("\n")
+		if rawAB, ok := s.Extra["ab_comparison"]; ok && rawAB != nil {
+			if abBytes, err := json.Marshal(rawAB); err == nil {
+				var ab struct {
+					SettledMemSavedMiB     float64 `json:"settled_mem_saved_mib"`
+					SettledMemReductionPct float64 `json:"settled_mem_reduction_pct"`
+					Admission429Delta      int     `json:"admission_429_delta"`
+					WakePingP99DeltaMs     float64 `json:"wake_ping_p99_delta_ms"`
+					WakeExecP99DeltaMs     float64 `json:"wake_exec_p99_delta_ms"`
+					PauseTotalDeltaMs      float64 `json:"pause_total_delta_ms"`
+					FullSnapAckDeltaMs     float64 `json:"full_snapshot_ack_delta_ms"`
+				}
+				if json.Unmarshal(abBytes, &ab) == nil {
+					fmt.Fprintf(b, "- **A/B (`reclaim` vs. `baseline`)**: saved `%.1f MiB` (`%.1f%%`), 429 delta `%+d`, wake P99 delta `ping %+.1f ms / exec %+.1f ms`, pause `%+.1f ms`, full-snapshot ACK `%+.1f ms`\n\n",
+						ab.SettledMemSavedMiB, ab.SettledMemReductionPct, ab.Admission429Delta,
+						ab.WakePingP99DeltaMs, ab.WakeExecP99DeltaMs, ab.PauseTotalDeltaMs, ab.FullSnapAckDeltaMs)
+				}
+			}
+		}
+		for _, c := range cohorts {
+			for _, w := range c.Warnings {
+				fmt.Fprintf(b, "- Warning (`%s`): %s\n", c.Mode, w)
+			}
+			for _, f := range c.FailureReasons {
+				fmt.Fprintf(b, "- Failure (`%s`): %s\n", c.Mode, f)
 			}
 		}
 		b.WriteString("\n")
