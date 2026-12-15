@@ -524,6 +524,42 @@ func TestBashSession_cwdPersistsWithoutOverride(t *testing.T) {
 	require.Equal(t, targetDir, finalCwd, "expected session cwd to stay at %q", targetDir)
 }
 
+// A set -x or set -v left on by the user traces the wrapper's lines into the
+// output; the trace must not be read as the env dump, pwd or exit code.
+func TestBashSession_tracingKeepsProtocol(t *testing.T) {
+	for _, opt := range []string{"-x", "-v"} {
+		t.Run(opt, func(t *testing.T) {
+			session := newBashSession("", nil)
+			t.Cleanup(func() { _ = session.close() })
+			require.NoError(t, session.start())
+
+			dir := t.TempDir()
+			var stdout []string
+			var exitCode *int
+			require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+				Code:    "set " + opt + "\ncd " + dir + "\nexport FOO=traced\nfalse",
+				Timeout: 3 * time.Second,
+				Hooks: ExecuteResultHook{
+					OnExecuteStdout: func(text string) { stdout = append(stdout, text) },
+					OnExecuteError:  func(err *execute.ErrorOutput) { exitCode = err.ExitCode },
+				},
+			}))
+
+			require.NotNil(t, exitCode)
+			require.Equal(t, 1, *exitCode)
+			for _, line := range stdout {
+				require.NotContains(t, line, envDumpStartMarker)
+				require.NotContains(t, line, envDumpEndMarker)
+				require.NotContains(t, line, pwdMarkerPrefix)
+			}
+			session.mu.Lock()
+			defer session.mu.Unlock()
+			require.Equal(t, dir, session.cwd)
+			require.Equal(t, "traced", session.env["FOO"])
+		})
+	}
+}
+
 func TestBashSession_requestCwdOverridesAfterCd(t *testing.T) {
 	session := newBashSession("", nil)
 	t.Cleanup(func() { _ = session.close() })

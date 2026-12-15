@@ -609,7 +609,10 @@ func buildWrappedScript(command string, env map[string]string, cwd string, marke
 		b.WriteString("\n")
 	}
 
-	b.WriteString("__USER_EXIT_CODE__=$?\n")
+	// stderr shares the pipe, so a set -x or set -v left on by the user would
+	// echo the lines below, nonce included, and the trace would be read as
+	// protocol. The options do not outlive the run anyway.
+	b.WriteString("{ __USER_EXIT_CODE__=$?; set +xv; } 2>/dev/null\n")
 	b.WriteString("printf \"%s\\n\" \"" + markers.envStart + "\"\n")
 	b.WriteString("export -p\n")
 	b.WriteString("printf \"%s\\n\" \"" + markers.envEnd + "\"\n")
