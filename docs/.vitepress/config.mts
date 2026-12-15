@@ -281,6 +281,10 @@ export default withMermaid(defineConfig({
               link: "/guides/resource-aware-scheduling",
             },
             {
+              text: "Soft Memory Reclamation",
+              link: "/guides/soft-memory-reclamation",
+            },
+            {
               text: "Pod Provision Failure Recovery",
               link: "/guides/pod-recovery",
             },
