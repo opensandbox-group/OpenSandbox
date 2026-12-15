@@ -22,7 +22,7 @@ from collections.abc import Iterator
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 from unittest.mock import Mock
 
 import pytest
@@ -96,6 +96,11 @@ class FakeFastPathClient:
             raise self.get_sandbox_error
         if self.create_requests and self.get_sandbox_error_after_submit is not None:
             raise self.get_sandbox_error_after_submit
+        if expected_uid and expected_uid != self.sandbox_uid:
+            raise FastPathConflict(
+                "ABORTED",
+                f"Sandbox UID changed: expected {expected_uid}, current {self.sandbox_uid}",
+            )
 
         class _Limits:
             def __init__(self, cpu, memory):
@@ -164,6 +169,8 @@ class _Info:
         template_name: str = "",
         mode=None,
         local_consumable: bool = False,
+        artifact_digest: str = "",
+        snapshot_id: str = "",
     ):
         self.phase = phase
         self.message = message
@@ -171,6 +178,8 @@ class _Info:
         self.template_name = template_name
         self.mode = mode
         self.local_consumable = local_consumable
+        self.artifact_digest = artifact_digest
+        self.snapshot_id = snapshot_id
 
 
 class _Response:
@@ -739,17 +748,20 @@ def test_create_snapshot_passes_rootfs_only_mode() -> None:
     fastpath = FakeFastPathClient()
     fastpath.sandbox_limits = ("2", "1Gi")
     k8s = WatchRecordingK8sClient()
-    k8s.sandbox_crs[("default", SANDBOX_ID)] = {"spec": {"image": "oci://reg.example.com/tpl@sha256:a"}}
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
+        "oci://reg.example.com/tpl@sha256:a", poolRef="pool-fc"
+    )
     runtime, fastpath, _ = _runtime(fastpath=fastpath, k8s=k8s)
 
     status = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID, mode="rootfsOnly")
 
     assert status.state == SnapshotState.CREATING
     assert status.mode == "rootfsOnly"
+    assert status.pool_ref == "pool-fc"
     assert status.resource_limits == {"cpu": "2", "memory": "1Gi"}
     request = fastpath.create_requests[0]
     assert request.mode == pb2.SNAPSHOT_MODE_ROOTFS_ONLY
-    assert request.sandbox.expected_uid == ""
+    assert request.sandbox.expected_uid == SANDBOX_UID
 
 
 def test_create_snapshot_passes_rootfs_only_mode_for_native_source() -> None:
@@ -1274,3 +1286,195 @@ def test_sync_failed_response_cleans_up_or_falls_back_to_persisted_row() -> None
     fastpath.delete_error = FastPathError("UNAVAILABLE", "delete failed")
     fallback = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID, namespace="tenant-a")
     assert fallback.state == SnapshotState.CREATING and fallback.reason == "snapshot_runtime_submitted"
+
+
+def test_rootfs_only_snapshot_requires_uid_and_fences_recreated_sandbox(
+    snapshot_stack: _SnapshotStack,
+) -> None:
+    service, repo, fastpath, k8s = snapshot_stack
+    source = ("default", SANDBOX_ID)
+
+    # Missing UID fails before calling FastPath.
+    k8s.sandbox_crs[source] = {"spec": {"image": "oci://reg.example.com/tpl@sha256:a"}}
+    with pytest.raises(HTTPException) as missing_uid:
+        service.create_snapshot(
+            SANDBOX_ID, CreateSnapshotRequest.model_validate({"mode": "rootfsOnly"})
+        )
+    assert missing_uid.value.status_code == 500
+    assert "UID could not be read" in cast(dict[str, str], missing_uid.value.detail)["message"]
+    assert fastpath.create_requests == []
+    assert repo.list(SnapshotListQuery()).total_items == 0
+
+    # Stale source CR UID for a recreated sandbox is rejected via expected_uid.
+    k8s.sandbox_crs[source] = _sandbox_cr(
+        "oci://reg.example.com/tpl@sha256:a", uid="stale-uid", poolRef="pool-old"
+    )
+    with pytest.raises(HTTPException) as uid_mismatch:
+        service.create_snapshot(
+            SANDBOX_ID, CreateSnapshotRequest.model_validate({"mode": "rootfsOnly"})
+        )
+    assert uid_mismatch.value.status_code == 500
+    assert "Sandbox UID changed" in cast(dict[str, str], uid_mismatch.value.detail)["message"]
+    assert fastpath.create_requests == []
+    assert repo.list(SnapshotListQuery()).total_items == 0
+
+
+@pytest.mark.parametrize("is_oci", [True, False], ids=["oci", "native-s3"])
+@pytest.mark.parametrize("mode", [None, "rootfsOnly"], ids=["full", "rootfsOnly"])
+def test_service_persists_full_artifact_metadata_across_publishing_and_succeeded(
+    tmp_path: Path,
+    is_oci: bool,
+    mode: Literal["full", "rootfsOnly"] | None,
+) -> None:
+    digest = "e" * 64
+    fsb_snap_id = "fsb-pair-9999"
+    manifest_ref = (
+        f"oci://registry.example.com/sandbox/snapshots@sha256:{digest}"
+        if is_oci
+        else "s3://snapshots-bucket/manifests/snap-9999.json"
+    )
+    source_image = (
+        "oci://registry.example.com/templates/base@sha256:" + "1" * 64
+        if is_oci
+        else "alpine:3.19"
+    )
+    pb_mode = pb2.SNAPSHOT_MODE_ROOTFS_ONLY if mode == "rootfsOnly" else pb2.SNAPSHOT_MODE_FULL
+
+    fastpath = FakeFastPathClient()
+    fastpath.sandbox_limits = ("2", "4Gi")
+    k8s = WatchRecordingK8sClient()
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
+        source_image,
+        poolRef="pool-prod",
+        resources={"limits": {"cpu": "2", "memory": "4Gi"}},
+    )
+    runtime, _, _ = _runtime(fastpath=fastpath, k8s=k8s)
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    service = PersistedSnapshotService(repo, _RunningSandboxService(), snapshot_runtime=runtime)
+    service.start_background_sync()
+    try:
+        created = service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest(name="meta", mode=mode))
+        snap_name = build_public_snapshot_name(created.id)
+        expected_image = manifest_ref if is_oci else snap_name
+
+        # Initial CREATING row already captures pool_ref and expected_uid source binding.
+        creating_row = repo.get(created.id)
+        assert creating_row is not None
+        assert creating_row.status.state == SnapshotState.CREATING
+        assert creating_row.restore_config.pool_ref == "pool-prod"
+        assert creating_row.restore_config.limits == {"cpu": "2", "memory": "4Gi"}
+        assert creating_row.restore_config.create_source is not None
+        assert creating_row.restore_config.create_source.uid == SANDBOX_UID
+
+        # Replace source sandbox under the same name with a different pool/limits;
+        # later transitions must keep the original pool_ref and limits.
+        fastpath.sandbox_uid = "replacement-uid"
+        fastpath.sandbox_limits = ("8", "16Gi")
+        k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
+            source_image,
+            uid="replacement-uid",
+            poolRef="pool-other",
+            resources={"limits": {"cpu": "8", "memory": "16Gi"}},
+        )
+
+        # Converge to Publishing (local_consumable=True): durable artifact identity is persisted.
+        fastpath.get_by_name[("default", snap_name)] = _Response(
+            _Info(
+                pb2.SNAPSHOT_PHASE_PUBLISHING,
+                manifest_ref=manifest_ref,
+                template_name="" if is_oci else snap_name,
+                mode=pb_mode,
+                local_consumable=True,
+                artifact_digest=digest,
+                snapshot_id=fsb_snap_id,
+            )
+        )
+        assert service.get_snapshot(created.id).status.reason == SNAPSHOT_PUBLISHING_REASON
+        publishing_row = repo.get(created.id)
+        assert publishing_row is not None
+        assert publishing_row.restore_config.image == expected_image
+        assert publishing_row.restore_config.manifest_ref == manifest_ref
+        assert publishing_row.restore_config.artifact_digest == digest
+        assert publishing_row.restore_config.fsb_snapshot_id == fsb_snap_id
+        assert publishing_row.restore_config.pool_ref == "pool-prod"
+        assert publishing_row.restore_config.limits == {"cpu": "2", "memory": "4Gi"}
+
+        # Converge to Succeeded: all metadata stays intact and create_source is cleared.
+        fastpath.get_by_name[("default", snap_name)] = _Response(
+            _Info(
+                pb2.SNAPSHOT_PHASE_SUCCEEDED,
+                manifest_ref=manifest_ref,
+                template_name="" if is_oci else snap_name,
+                mode=pb_mode,
+                artifact_digest=digest,
+                snapshot_id=fsb_snap_id,
+            )
+        )
+        k8s.watch_handlers[0](
+            "MODIFIED",
+            {
+                "metadata": {
+                    "name": snap_name,
+                    "namespace": "default",
+                    "labels": {SNAPSHOT_ID_LABEL_KEY: created.id},
+                }
+            },
+        )
+        ready_row = repo.get(created.id)
+        assert ready_row is not None
+        assert ready_row.status.state == SnapshotState.READY
+        assert ready_row.status.reason == "snapshot_runtime_ready"
+        assert ready_row.restore_config.image == expected_image
+        assert ready_row.restore_config.manifest_ref == manifest_ref
+        assert ready_row.restore_config.artifact_digest == digest
+        assert ready_row.restore_config.fsb_snapshot_id == fsb_snap_id
+        assert ready_row.restore_config.pool_ref == "pool-prod"
+        assert ready_row.restore_config.limits == {"cpu": "2", "memory": "4Gi"}
+        assert ready_row.restore_config.create_source is None
+    finally:
+        service.close()
+
+
+def test_rootfs_only_backfills_limits_on_convergence_with_bound_create_source(
+    snapshot_stack: _SnapshotStack,
+) -> None:
+    service, repo, fastpath, k8s = snapshot_stack
+    digest = "f" * 64
+    manifest_ref = f"oci://registry.example.com/sandbox/snapshots@sha256:{digest}"
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
+        "oci://registry.example.com/templates/base@sha256:" + "2" * 64,
+        poolRef="pool-aware",
+    )
+    # Simulate transient GetSandbox failure after CreateSandboxSnapshot submission.
+    fastpath.get_sandbox_error_after_submit = FastPathError("UNAVAILABLE", "transient")
+
+    created = service.create_snapshot(
+        SANDBOX_ID, CreateSnapshotRequest.model_validate({"mode": "rootfsOnly"})
+    )
+    creating_row = repo.get(created.id)
+    assert creating_row is not None
+    assert creating_row.restore_config.limits is None
+    assert creating_row.restore_config.create_source is not None
+    assert creating_row.restore_config.pool_ref == "pool-aware"
+
+    fastpath.get_sandbox_error_after_submit = None
+    fastpath.sandbox_limits = ("1", "2Gi")
+    snap_name = build_public_snapshot_name(created.id)
+    fastpath.get_by_name[("default", snap_name)] = _Response(
+        _Info(
+            pb2.SNAPSHOT_PHASE_SUCCEEDED,
+            manifest_ref=manifest_ref,
+            mode=pb2.SNAPSHOT_MODE_ROOTFS_ONLY,
+            artifact_digest=digest,
+            snapshot_id="fsb-pair-backfill",
+        )
+    )
+
+    assert service.get_snapshot(created.id).status.state == SnapshotState.READY.value
+    ready_row = repo.get(created.id)
+    assert ready_row is not None
+    assert ready_row.restore_config.limits == {"cpu": "1", "memory": "2Gi"}
+    assert ready_row.restore_config.pool_ref == "pool-aware"
+    assert ready_row.restore_config.manifest_ref == manifest_ref
+    assert ready_row.restore_config.artifact_digest == digest
+    assert ready_row.restore_config.fsb_snapshot_id == "fsb-pair-backfill"

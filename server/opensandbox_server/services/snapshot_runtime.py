@@ -44,6 +44,10 @@ class SnapshotRuntimeStatus:
     # the persisted request mode stays authoritative.
     mode: Optional[str] = None
     create_source: SnapshotCreateSource | None = None
+    manifest_ref: Optional[str] = None
+    artifact_digest: Optional[str] = None
+    fsb_snapshot_id: Optional[str] = None
+    pool_ref: Optional[str] = None
 
 
 # Public snapshot mode values (wire names; see CreateSnapshotRequest).
