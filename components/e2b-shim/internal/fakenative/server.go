@@ -537,29 +537,34 @@ func (s *Server) resolveSandboxLocked(id string, allowPoll bool) (*sandboxRecord
 	return sbx, ok
 }
 
-// Every observation applies due timed steps and TTL expiry. Only a sandbox GET
-// consumes a poll step, at most once per request.
+// Every observation applies due steps in queue order. Expiry wins ties.
+// Only a sandbox GET can consume a poll step, at most once before expiry.
 func (s *Server) advanceSandboxLocked(sbx *sandboxRecord, now time.Time, allowPollStep bool) {
 	if sbx.deleted || sbx.status.State == native.StateTerminated {
 		return
 	}
-	consumedPoll := false
 	for len(sbx.transitions) > 0 {
 		step := sbx.transitions[0]
+		at := now
 		if step.After > 0 {
-			if now.Before(sbx.createdAt.Add(step.After)) {
-				break
+			at = sbx.createdAt.Add(step.After)
+			// An earlier poll step may have held this step past its due time.
+			if prev := sbx.status.LastTransitionAt; prev != nil && at.Before(*prev) {
+				at = *prev
 			}
-		} else if !allowPollStep || consumedPoll {
+		} else if !allowPollStep {
 			break
 		} else {
-			consumedPoll = true
+			allowPollStep = false
+		}
+		if now.Before(at) || !at.Before(sbx.expiresAt) {
+			break
 		}
 		sbx.transitions = sbx.transitions[1:]
-		s.setSandboxStatusLocked(sbx, string(step.State), step.Reason, step.Message, now)
+		s.setSandboxStatusLocked(sbx, string(step.State), step.Reason, step.Message, at)
 	}
 	if sbx.status.State != native.StateTerminated && !now.Before(sbx.expiresAt) {
-		s.setSandboxStatusLocked(sbx, string(native.StateTerminated), "ttl_expiry", "sandbox TTL expired", now)
+		s.setSandboxStatusLocked(sbx, string(native.StateTerminated), "ttl_expiry", "sandbox TTL expired", sbx.expiresAt)
 	}
 }
 

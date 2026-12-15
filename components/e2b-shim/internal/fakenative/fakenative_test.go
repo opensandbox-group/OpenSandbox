@@ -576,6 +576,78 @@ func TestTTLExpiryAndScheduledTransitions(t *testing.T) {
 	if s5 := ok(cli.GetSandbox(ctx, sbxTimed.ID)).must(t); s5.Status.State != native.StateRunning {
 		t.Fatalf("at +5s: got=%+v", s5)
 	}
+
+	// A timed step cannot predate the poll that unblocked it.
+	if err := fake.ScheduleTransitions(sbxTimed.ID, []fakenative.TransitionStep{
+		{State: native.StatePaused},
+		{State: native.StateTerminated, After: 6 * time.Second},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(5 * time.Second)
+	st := ok(cli.GetSandbox(ctx, sbxTimed.ID)).must(t).Status
+	if st.State != native.StateTerminated || st.LastTransitionAt == nil || !st.LastTransitionAt.Equal(clk.Now()) {
+		t.Fatalf("at +10s: got=%+v, want termination at poll time", st)
+	}
+}
+
+func TestTerminationOrderAtExpiry(t *testing.T) {
+	const ttl = 60 * time.Second
+	for _, tc := range []struct {
+		name       string
+		after      time.Duration
+		wantReason string
+		wantAt     time.Duration
+	}{
+		{"before", ttl - time.Nanosecond, "scheduled", ttl - time.Nanosecond},
+		{"at", ttl, "ttl_expiry", ttl},
+		{"after", 2 * ttl, "ttl_expiry", ttl},
+		{"poll", 0, "ttl_expiry", ttl},
+	} {
+		for _, first := range []string{"direct", "stats", "snapshot", "get-at-expiry"} {
+			t.Run(tc.name+"/"+first, func(t *testing.T) {
+				start := time.Unix(1700000000, 0).UTC()
+				clk := newManualClock(start)
+				fake := fakenative.New(fakenative.Config{
+					APIKey: testNativeSecret, Clock: clk.Now,
+					DefaultTemplates: []fakenative.TemplateSpec{{ID: "tpl", Ready: true}},
+				})
+				ts := httptest.NewServer(fake.Handler())
+				defer ts.Close()
+				cli := mustNativeClient(t, ts.URL+"/v1", testNativeSecret, nil)
+				sbx := ok(cli.CreateTemplateSandbox(t.Context(), native.CreateTemplateSandboxRequest{
+					TemplateID: "tpl", TimeoutSeconds: 60,
+				})).must(t)
+				if err := fake.ScheduleTransitions(sbx.ID, []fakenative.TransitionStep{
+					{State: native.StateTerminated, Reason: "scheduled", After: tc.after},
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				switch first {
+				case "stats":
+					clk.Advance(ttl + time.Second)
+					if n := fake.Stats().ActiveSandboxes; n != 0 {
+						t.Fatalf("active sandboxes = %d, want 0", n)
+					}
+				case "snapshot":
+					clk.Advance(ttl + time.Second)
+					if got, found := fake.GetSandboxSnapshot(sbx.ID); !found || got.Status.State != native.StateTerminated {
+						t.Fatal("expected retained terminal snapshot")
+					}
+				case "get-at-expiry":
+					clk.Advance(ttl)
+					_ = ok(cli.GetSandbox(t.Context(), sbx.ID)).must(t)
+				}
+				clk.Advance(start.Add(3 * ttl).Sub(clk.Now()))
+				st := ok(cli.GetSandbox(t.Context(), sbx.ID)).must(t).Status
+				if st.State != native.StateTerminated || st.Reason != tc.wantReason ||
+					st.LastTransitionAt == nil || !st.LastTransitionAt.Equal(start.Add(tc.wantAt)) {
+					t.Fatalf("got %+v, want Terminated with reason %q at %v", st, tc.wantReason, start.Add(tc.wantAt))
+				}
+			})
+		}
+	}
 }
 
 func TestHTTP2DroppedReplies(t *testing.T) {
