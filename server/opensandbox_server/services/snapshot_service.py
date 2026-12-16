@@ -150,6 +150,9 @@ class PersistedSnapshotService(SnapshotService):
             thread_name_prefix="snapshot-create",
         )
         self._inflight_snapshot_ids: set[str] = set()
+        self._active_create_rpc_ids: set[str] = set()
+        self._retiring_cr_ids: set[str] = set()
+        self._active_delete_counts: dict[str, int] = {}
         self._inflight_lock = Lock()
         register_snapshot_revalidator(self._snapshot_repository, self.sync_snapshot_record)
         if recover_unfinished_snapshots:
@@ -431,39 +434,51 @@ class PersistedSnapshotService(SnapshotService):
 
         previous = record
         won_cas = False
-        if record.status.state != SnapshotState.DELETING:
-            record, won_cas = self._mark_snapshot_deleting(record)
-            if record is None:
-                return
-
-        try:
-            if has_inflight_snapshot_restore(snapshot_id):
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail={
-                        "code": "SNAPSHOT::DELETE_CONFLICT",
-                        "message": "snapshot image cannot be deleted due to a conflict",
-                    },
-                )
-            self._invoke_runtime_delete_snapshot(
-                snapshot_id,
-                image=record.restore_config.image,
-                namespace=record.namespace,
-                source_sandbox_id=record.source_sandbox_id,
-                restore_config=record.restore_config,
+        with self._inflight_lock:
+            self._active_delete_counts[snapshot_id] = (
+                self._active_delete_counts.get(snapshot_id, 0) + 1
             )
-        except HTTPException as exc:
-            # A conflict (the image is still used by a sandbox restored from it)
-            # rejects the delete: the snapshot is intact, so it goes back to the
-            # state it had. Left Deleting, it could no longer be restored and
-            # startup recovery would delete it once the image is free. Only the
-            # request that moved the row to Deleting may undo it: one that found
-            # it Deleting (on its read or by losing that compare-and-set) would
-            # discard another request's delete that recovery still has to finish.
-            if exc.status_code == status.HTTP_409_CONFLICT and won_cas:
-                self._restore_snapshot_state(record, previous)
-            raise
-        self._snapshot_repository.delete(snapshot_id)
+        try:
+            if record.status.state != SnapshotState.DELETING:
+                record, won_cas = self._mark_snapshot_deleting(record)
+                if record is None:
+                    return
+
+            try:
+                if has_inflight_snapshot_restore(snapshot_id):
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "code": "SNAPSHOT::DELETE_CONFLICT",
+                            "message": "snapshot image cannot be deleted due to a conflict",
+                        },
+                    )
+                self._invoke_runtime_delete_snapshot(
+                    snapshot_id,
+                    image=record.restore_config.image,
+                    namespace=record.namespace,
+                    source_sandbox_id=record.source_sandbox_id,
+                    restore_config=record.restore_config,
+                )
+            except HTTPException as exc:
+                # A conflict (the image is still used by a sandbox restored from it)
+                # rejects the delete: the snapshot is intact, so it goes back to the
+                # state it had. Left Deleting, it could no longer be restored and
+                # startup recovery would delete it once the image is free. Only the
+                # request that moved the row to Deleting may undo it: one that found
+                # it Deleting (on its read or by losing that compare-and-set) would
+                # discard another request's delete that recovery still has to finish.
+                if exc.status_code == status.HTTP_409_CONFLICT and won_cas:
+                    self._restore_snapshot_state(record, previous)
+                raise
+            self._snapshot_repository.delete(snapshot_id)
+        finally:
+            with self._inflight_lock:
+                remaining = self._active_delete_counts.get(snapshot_id, 1) - 1
+                if remaining <= 0:
+                    self._active_delete_counts.pop(snapshot_id, None)
+                else:
+                    self._active_delete_counts[snapshot_id] = remaining
 
     def sync_snapshot_record(self, record: SnapshotRecord) -> SnapshotRecord:
         return self._sync_creating_record(record)
@@ -543,10 +558,17 @@ class PersistedSnapshotService(SnapshotService):
             return
         self._converge_from_runtime(record)
 
-    def _worker_in_flight(self, snapshot_id: str) -> bool:
-        """Whether this process has an async (Docker) create worker queued or running."""
+    def _has_active_http_delete(self, snapshot_id: str) -> bool:
         with self._inflight_lock:
-            return snapshot_id in self._inflight_snapshot_ids
+            return self._active_delete_counts.get(snapshot_id, 0) > 0
+
+    def _worker_in_flight(self, snapshot_id: str) -> bool:
+        """Whether this process has a create worker or inline replay running."""
+        with self._inflight_lock:
+            return (
+                snapshot_id in self._inflight_snapshot_ids
+                or snapshot_id in self._active_create_rpc_ids
+            )
 
     def _converge_from_runtime(self, record: SnapshotRecord) -> bool:
         """One runtime observation; CAS-complete the row when it advances."""
@@ -762,6 +784,10 @@ class PersistedSnapshotService(SnapshotService):
             return
 
         if current_record.status.state == SnapshotState.DELETING:
+            if self._has_active_http_delete(
+                current_record.id
+            ) or has_inflight_snapshot_restore(current_record.id):
+                return
             cleaned = self._cleanup_runtime_artifact(
                 current_record.id,
                 runtime_status.image,
@@ -771,10 +797,18 @@ class PersistedSnapshotService(SnapshotService):
             )
             if self._preserve_deleting_on_cleanup_failure and not cleaned:
                 return
-            self._snapshot_repository.delete(current_record.id)
+            latest = self._snapshot_repository.get(current_record.id)
+            if (
+                latest is not None
+                and latest.status.state == SnapshotState.DELETING
+                and not self._has_active_http_delete(current_record.id)
+                and not has_inflight_snapshot_restore(current_record.id)
+            ):
+                self._snapshot_repository.delete(current_record.id)
             return
 
         if not self._needs_runtime_convergence(current_record):
+            self._retire_runtime_snapshot_cr(current_record)
             return
         if (
             self._is_publishing_ready(current_record)
@@ -857,22 +891,41 @@ class PersistedSnapshotService(SnapshotService):
             return True
 
         if record.status.state == SnapshotState.DELETING:
+            if self._has_active_http_delete(record.id) or has_inflight_snapshot_restore(
+                record.id
+            ):
+                return False
+            current_record = self._snapshot_repository.get(record.id)
+            if (
+                current_record is None
+                or current_record.status.state != SnapshotState.DELETING
+                or self._has_active_http_delete(current_record.id)
+                or has_inflight_snapshot_restore(current_record.id)
+            ):
+                return False
             try:
                 self._invoke_runtime_delete_snapshot(
-                    record.id,
-                    image=record.restore_config.image,
-                    namespace=record.namespace,
-                    source_sandbox_id=record.source_sandbox_id,
-                    restore_config=record.restore_config,
+                    current_record.id,
+                    image=current_record.restore_config.image,
+                    namespace=current_record.namespace,
+                    source_sandbox_id=current_record.source_sandbox_id,
+                    restore_config=current_record.restore_config,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
-                    f"Failed to recover deleting snapshot {record.id}: {exc}",
+                    f"Failed to recover deleting snapshot {current_record.id}: {exc}",
                     exc_info=True,
                 )
                 return False
 
-            self._snapshot_repository.delete(record.id)
+            if self._has_active_http_delete(
+                current_record.id
+            ) or has_inflight_snapshot_restore(current_record.id):
+                return False
+            latest = self._snapshot_repository.get(current_record.id)
+            if latest is None or latest.status.state != SnapshotState.DELETING:
+                return False
+            self._snapshot_repository.delete(current_record.id)
             return True
 
         return False
@@ -880,13 +933,53 @@ class PersistedSnapshotService(SnapshotService):
     def _resubmit_snapshot_creation(self, record: SnapshotRecord) -> None:
         """Retry creation inline for sync runtimes; Docker goes back through the pool."""
         if self._snapshot_runtime.supports_synchronous_create():
+            with self._inflight_lock:
+                if (
+                    record.id in self._active_create_rpc_ids
+                    or record.id in self._retiring_cr_ids
+                ):
+                    return
+                self._active_create_rpc_ids.add(record.id)
+            runtime_status = None
+            current_record: SnapshotRecord | None = None
+            rpc_failed = False
             try:
-                self._create_snapshot_worker(record)
+                current_record = self._snapshot_repository.get(record.id)
+                if (
+                    current_record is None
+                    or current_record.status.state != SnapshotState.CREATING
+                ):
+                    return
+                runtime_status = self._snapshot_runtime.create_snapshot(
+                    current_record.id,
+                    current_record.source_sandbox_id,
+                    namespace=current_record.namespace,
+                    mode=current_record.mode,
+                    create_source=current_record.restore_config.create_source,
+                )
             except Exception as exc:  # noqa: BLE001 - retried on the next pass
+                rpc_failed = True
                 logger.warning(
                     f"Inline snapshot create retry failed for {record.id}: {exc}",
                     exc_info=True,
                 )
+            finally:
+                with self._inflight_lock:
+                    self._active_create_rpc_ids.discard(record.id)
+
+            if rpc_failed:
+                latest = self._snapshot_repository.get(record.id)
+                if latest is not None and not self._needs_runtime_convergence(latest):
+                    self._retire_runtime_snapshot_cr(latest)
+                return
+
+            if runtime_status is None:
+                runtime_status = SnapshotRuntimeStatus(
+                    state=SnapshotState.FAILED,
+                    reason="snapshot_runtime_missing_result",
+                    message="Snapshot runtime did not return a final status.",
+                )
+            self._complete_snapshot(current_record, runtime_status)
             return
         self._submit_snapshot_worker(record)
 
@@ -1051,6 +1144,13 @@ class PersistedSnapshotService(SnapshotService):
         retire = getattr(self._snapshot_runtime, "retire_snapshot_cr", None)
         if retire is None:
             return
+        with self._inflight_lock:
+            if (
+                record.id in self._active_create_rpc_ids
+                or record.id in self._retiring_cr_ids
+            ):
+                return
+            self._retiring_cr_ids.add(record.id)
         try:
             retire(
                 record.id,
@@ -1064,6 +1164,9 @@ class PersistedSnapshotService(SnapshotService):
                 f"Best-effort runtime CR retirement failed for snapshot {record.id}: {exc}",
                 exc_info=True,
             )
+        finally:
+            with self._inflight_lock:
+                self._retiring_cr_ids.discard(record.id)
 
     def _cleanup_runtime_artifact(
         self,
