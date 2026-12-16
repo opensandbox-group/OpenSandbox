@@ -38,11 +38,16 @@ func TestNewIntent(t *testing.T) {
 	assert.NotEmpty(t, intent.ObservedAt)
 }
 
+func shouldSendIntent(p *RedisPublisher, namespace, sandboxID string) bool {
+	ok, _ := p.reserveIntentSlot(namespace, sandboxID)
+	return ok
+}
+
 func TestThrottleKeyIncludesNamespace(t *testing.T) {
 	publisher := &RedisPublisher{cfg: RedisPublisherConfig{MinInterval: time.Minute}}
-	assert.True(t, publisher.shouldSendIntent("tenant-a", "same-id"))
-	assert.False(t, publisher.shouldSendIntent("tenant-a", "same-id"))
-	assert.True(t, publisher.shouldSendIntent("tenant-b", "same-id"))
+	assert.True(t, shouldSendIntent(publisher, "tenant-a", "same-id"))
+	assert.False(t, shouldSendIntent(publisher, "tenant-a", "same-id"))
+	assert.True(t, shouldSendIntent(publisher, "tenant-b", "same-id"))
 }
 
 func TestIntent_JSONRoundTrip(t *testing.T) {
@@ -76,7 +81,6 @@ func TestRedisPublisherThrottlesBeforeEnqueueAndHandlesNilLogger(t *testing.T) {
 	t.Cleanup(func() { _ = client.Close() })
 
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
 
 	const queueKey = "opensandbox:renew:intent:test"
 	pub := NewRedisPublisher(ctx, client, RedisPublisherConfig{
@@ -84,6 +88,10 @@ func TestRedisPublisherThrottlesBeforeEnqueueAndHandlesNilLogger(t *testing.T) {
 		QueueMaxLen: 5,
 		MinInterval: time.Minute,
 		Logger:      nil, // must default safely without panicking
+	})
+	t.Cleanup(func() {
+		cancel()
+		pub.Wait()
 	})
 
 	// Flood one already-throttled sandbox far beyond publishChanCap (8192);
@@ -108,7 +116,7 @@ func TestRedisPublisherThrottlesBeforeEnqueueAndHandlesNilLogger(t *testing.T) {
 
 func TestShouldSendIntentAtomicUnderConcurrency(t *testing.T) {
 	publisher := &RedisPublisher{cfg: RedisPublisherConfig{MinInterval: 20 * time.Millisecond}}
-	require.True(t, publisher.shouldSendIntent("tenant-a", "sb-race"))
+	require.True(t, shouldSendIntent(publisher, "tenant-a", "sb-race"))
 	time.Sleep(25 * time.Millisecond)
 
 	const callers = 32
@@ -120,7 +128,7 @@ func TestShouldSendIntentAtomicUnderConcurrency(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			if publisher.shouldSendIntent("tenant-a", "sb-race") {
+			if shouldSendIntent(publisher, "tenant-a", "sb-race") {
 				wins.Add(1)
 			}
 		}()
@@ -128,4 +136,41 @@ func TestShouldSendIntentAtomicUnderConcurrency(t *testing.T) {
 	close(start)
 	wg.Wait()
 	require.Equal(t, int32(1), wins.Load(), "only one concurrent caller may win after MinInterval expires")
+}
+
+func TestPublishIntentRollsBackThrottleWhenQueueFull(t *testing.T) {
+	// No background workers: capacity 1 lets us deterministically saturate p.ch.
+	pub := &RedisPublisher{
+		cfg: RedisPublisherConfig{MinInterval: time.Minute},
+		ch:  make(chan intentReq, 1),
+	}
+
+	// Fill the single slot with an unrelated sandbox.
+	pub.PublishIntent("tenant-a", "occupant", 8080, "/hold")
+	require.Len(t, pub.ch, 1)
+
+	// Brand-new key dropped due to full channel must roll back its reservation.
+	pub.PublishIntent("tenant-a", "fresh-sb", 8080, "/retry")
+	require.Len(t, pub.ch, 1)
+
+	// Expired existing key dropped due to full channel must restore its old timestamp.
+	expiredKey := struct{ namespace, sandboxID string }{namespace: "tenant-a", sandboxID: "expired-sb"}
+	oldTime := time.Now().Add(-2 * time.Minute)
+	pub.lastSent.Store(expiredKey, oldTime)
+	pub.PublishIntent("tenant-a", "expired-sb", 8080, "/retry")
+	gotTime, ok := pub.lastSent.Load(expiredKey)
+	require.True(t, ok)
+	require.Equal(t, oldTime, gotTime)
+
+	// Once capacity recovers, both sandboxes must enqueue immediately without waiting MinInterval.
+	<-pub.ch
+	pub.PublishIntent("tenant-a", "fresh-sb", 8080, "/retry")
+	require.Len(t, pub.ch, 1)
+	req := <-pub.ch
+	require.Equal(t, "fresh-sb", req.sandboxID)
+
+	pub.PublishIntent("tenant-a", "expired-sb", 8080, "/retry")
+	require.Len(t, pub.ch, 1)
+	req = <-pub.ch
+	require.Equal(t, "expired-sb", req.sandboxID)
 }

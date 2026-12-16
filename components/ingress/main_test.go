@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -360,6 +361,12 @@ func TestRunIngressServerGracefulShutdownAndHeaderTimeout(t *testing.T) {
 	}
 
 	stop()
+	select {
+	case err := <-runErr:
+		close(allowFinish)
+		t.Fatalf("runIngressServer() returned (%v) before in-flight handler finished draining", err)
+	case <-time.After(50 * time.Millisecond):
+	}
 	close(allowFinish)
 
 	if err := <-reqDone; err != nil {
@@ -372,4 +379,89 @@ func TestRunIngressServerGracefulShutdownAndHeaderTimeout(t *testing.T) {
 	if err := <-runErr; err != nil {
 		t.Fatalf("runIngressServer() = %v, want nil on graceful shutdown", err)
 	}
+}
+
+func TestRunIngressServerReturnsShutdownDeadlineExceeded(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	_ = listener.Close()
+
+	requestEntered := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	defer close(releaseHandler)
+	server := newIngressServer(addr, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(requestEntered)
+		<-releaseHandler
+		w.WriteHeader(http.StatusNoContent)
+	}), false)
+
+	sigCtx, stop := context.WithCancel(context.Background())
+	defer stop()
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- runIngressServer(sigCtx, server, 30*time.Millisecond)
+	}()
+
+	go func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			resp, doErr := http.Get("http://" + addr + "/slow")
+			if doErr == nil {
+				_ = resp.Body.Close()
+				return
+			}
+			if time.Now().After(deadline) {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	select {
+	case <-requestEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow request")
+	}
+
+	stop()
+	if err := <-runErr; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("runIngressServer() = %v, want context.DeadlineExceeded", err)
+	}
+	_ = server.Close()
+}
+
+func TestBridgeSignalDuringStartup(t *testing.T) {
+	t.Run("cancels background ctx when signal fires during startup", func(t *testing.T) {
+		sigCtx, stopSignal := context.WithCancel(context.Background())
+		bgCtx, cancelBg := context.WithCancel(context.Background())
+		defer cancelBg()
+
+		disarm := bridgeSignalDuringStartup(sigCtx, cancelBg)
+		defer disarm()
+
+		stopSignal()
+		select {
+		case <-bgCtx.Done():
+		case <-time.After(time.Second):
+			t.Fatal("background ctx was not canceled on startup signal")
+		}
+	})
+
+	t.Run("preserves background ctx for drain when signal fires after disarm", func(t *testing.T) {
+		sigCtx, stopSignal := context.WithCancel(context.Background())
+		defer stopSignal()
+		bgCtx, cancelBg := context.WithCancel(context.Background())
+		defer cancelBg()
+
+		disarm := bridgeSignalDuringStartup(sigCtx, cancelBg)
+		disarm()
+
+		stopSignal()
+		if bgCtx.Err() != nil {
+			t.Fatalf("background ctx canceled after disarm: %v", bgCtx.Err())
+		}
+	})
 }
