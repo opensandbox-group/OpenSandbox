@@ -138,6 +138,7 @@ class DockerNetworkingMixin:
     """Mixin providing network validation, endpoint resolution, and egress sidecar."""
 
     app_config: AppConfig
+    _pending_sidecar_pauses: dict[str, tuple[str, dict[str, bool]]]
 
 
     def _is_user_defined_network(self) -> bool:
@@ -532,6 +533,7 @@ class DockerNetworkingMixin:
         """
         Remove egress sidecar associated with sandbox_id (best effort).
         """
+        self._pending_sidecar_pauses.pop(sandbox_id, None)
         try:
             containers = self.docker_client.containers.list(
                 all=True, filters={"label": f"{EGRESS_SIDECAR_LABEL}={sandbox_id}"}
