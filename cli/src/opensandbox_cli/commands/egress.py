@@ -18,9 +18,16 @@ from __future__ import annotations
 
 import click
 from opensandbox.models.sandboxes import NetworkRule
+from pydantic import ValidationError
 
 from opensandbox_cli.client import ClientContext
-from opensandbox_cli.utils import handle_errors, output_option, prepare_output
+from opensandbox_cli.utils import (
+    handle_errors,
+    load_json_file,
+    output_option,
+    prepare_output,
+    validation_message,
+)
 
 
 def _parse_rule(value: str) -> NetworkRule:
@@ -69,8 +76,12 @@ def egress_get(obj: ClientContext, sandbox_id: str, output_format: str | None) -
     "--rule",
     "rules",
     multiple=True,
-    required=True,
     help="Patch rule in ACTION=TARGET form. Repeatable, e.g. --rule allow=pypi.org.",
+)
+@click.option(
+    "--rules-file",
+    type=click.Path(exists=True, dir_okay=False),
+    help="JSON array of network rules, including IP/CIDR port scopes or port-only rules. Cannot be combined with --rule.",
 )
 @output_option("table", "json", "yaml")
 @click.pass_obj
@@ -79,11 +90,28 @@ def egress_patch(
     obj: ClientContext,
     sandbox_id: str,
     rules: tuple[str, ...],
+    rules_file: str | None,
     output_format: str | None,
 ) -> None:
     """Patch runtime egress rules with merge semantics."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
-    parsed_rules = [_parse_rule(rule) for rule in rules]
+    if bool(rules) == bool(rules_file):
+        raise click.UsageError("Provide either --rule or --rules-file, but not both.")
+    if rules_file:
+        data = load_json_file(rules_file, "rules file")
+        if not isinstance(data, list) or not data:
+            raise click.ClickException("Rules file must contain a non-empty JSON array.")
+        parsed_rules = []
+        for index, item in enumerate(data):
+            try:
+                parsed_rules.append(NetworkRule.model_validate(item))
+            except ValidationError as exc:
+                raise click.ClickException(
+                    f"Invalid rule at index {index} in rules file '{rules_file}': "
+                    f"{validation_message(exc)}"
+                ) from exc
+    else:
+        parsed_rules = [_parse_rule(rule) for rule in rules]
     sandbox = obj.connect_sandbox(sandbox_id)
     try:
         sandbox.patch_egress_rules(parsed_rules)

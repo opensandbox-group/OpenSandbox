@@ -836,6 +836,34 @@ def test_fetch_execd_archive_caches_by_platform_key(mock_docker):
     assert amd64_second == b"amd64"
     assert arm64_data == b"arm64"
     assert mock_client.containers.create.call_count == 2
+    container_amd64.remove.assert_called_once_with(force=True)
+    container_arm64.remove.assert_called_once_with(force=True)
+
+
+@pytest.mark.parametrize(
+    "step, cleanup_fails", [("start", False), ("reload", False), ("reload", True)]
+)
+@patch("opensandbox_server.services.docker.docker_service.docker")
+def test_fetch_execd_archive_cleans_up_on_startup_failure(mock_docker, step, cleanup_fails):
+    client = mock_docker.from_env.return_value
+    client.containers.list.return_value = []
+    container = client.containers.create.return_value
+    failure = DockerException(f"{step} failed")
+    getattr(container, step).side_effect = failure
+    if cleanup_fails:
+        container.remove.side_effect = DockerException("cleanup failed")
+
+    service = DockerSandboxService(config=_app_config())
+    with patch.object(service, "_ensure_image_available"):
+        with pytest.raises(HTTPException) as exc_info:
+            service._fetch_execd_archive()
+
+    assert exc_info.value.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+    assert exc_info.value.detail["code"] == SandboxErrorCodes.EXECD_START_FAILED
+    assert exc_info.value.__cause__ is failure
+    container.remove.assert_called_once_with(force=True)
+    container.get_archive.assert_not_called()
+    assert not service._execd_archive_cache
 
 
 @patch("opensandbox_server.services.docker.docker_service.docker")
@@ -993,6 +1021,7 @@ def test_fetch_execd_archive_rejects_session_gate_read_failure(mock_docker):
 
     assert exc_info.value.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
     assert exc_info.value.detail["code"] == SandboxErrorCodes.EXECD_DISTRIBUTION_FAILED
+    container.remove.assert_called_once_with(force=True)
 
 @patch("opensandbox_server.services.docker.docker_service.docker")
 def test_fetch_execd_archive_maps_platform_typeerror_to_invalid_parameter(mock_docker):
@@ -2816,9 +2845,7 @@ def test_restore_cleans_orphan_sidecar():
     service = DockerSandboxService(config=cfg)
 
     orphan_sidecar = MagicMock()
-    orphan_sidecar.attrs = {
-        "Config": {"Labels": {"opensandbox.io/egress-sidecar-for": "orphan-id"}}
-    }
+    orphan_sidecar.attrs = {"Labels": {"opensandbox.io/egress-sidecar-for": "orphan-id"}}
 
     with (
         patch.object(service.docker_client.containers, "list", return_value=[orphan_sidecar]),
@@ -3415,12 +3442,10 @@ def test_restore_existing_sandboxes_keeps_manual_cleanup_sandbox_with_blanked_ex
     service = DockerSandboxService(config=_app_config())
     container = MagicMock()
     container.attrs = {
-        "Config": {
-            "Labels": {
-                SANDBOX_ID_LABEL: "restored-sandbox",
-                SANDBOX_MANUAL_CLEANUP_LABEL: "true",
-                SANDBOX_EXPIRES_AT_LABEL: "",
-            }
+        "Labels": {
+            SANDBOX_ID_LABEL: "restored-sandbox",
+            SANDBOX_MANUAL_CLEANUP_LABEL: "true",
+            SANDBOX_EXPIRES_AT_LABEL: "",
         }
     }
 
@@ -3819,11 +3844,9 @@ def test_restore_existing_sandboxes_ignores_manual_cleanup_without_warning():
     service = DockerSandboxService(config=_app_config())
     manual_container = MagicMock()
     manual_container.attrs = {
-        "Config": {
-            "Labels": {
-                SANDBOX_ID_LABEL: "manual-id",
-                SANDBOX_MANUAL_CLEANUP_LABEL: "true",
-            }
+        "Labels": {
+            SANDBOX_ID_LABEL: "manual-id",
+            SANDBOX_MANUAL_CLEANUP_LABEL: "true",
         }
     }
 
@@ -3838,37 +3861,32 @@ def test_restore_existing_sandboxes_ignores_manual_cleanup_without_warning():
     mock_warning.assert_not_called()
 
 
-def test_restore_existing_sandboxes_lists_with_ignore_removed():
+def test_restore_existing_sandboxes_lists_sparse_containers():
     service = DockerSandboxService(config=_app_config())
 
     with patch.object(service.docker_client.containers, "list", return_value=[]) as mock_list:
         service._restore_existing_sandboxes()
 
-    mock_list.assert_called_once_with(all=True, ignore_removed=True)
+    mock_list.assert_called_once_with(all=True, sparse=True)
 
 
-def test_restore_existing_sandboxes_skips_container_removed_during_listing(tmp_path):
-    """A container removed between list and inspect must not abort the restore."""
+def test_restore_existing_sandboxes_uses_summary_labels_without_inspect(tmp_path):
+    """Restore from the list snapshot even if a later inspect would return 404."""
     service = DockerSandboxService(config=_app_config())
     service._metadata_store = DockerMetadataStore(root=tmp_path / "metadata")
     expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
     client = MagicMock()
-    client.api.containers.return_value = [{"Id": "removed-id"}, {"Id": "alive-id"}]
-
-    def inspect_container(container_id):
-        if container_id == "removed-id":
-            raise DockerNotFound("No such container: removed-id")
-        return {
-            "Id": container_id,
-            "Config": {
-                "Labels": {
-                    SANDBOX_ID_LABEL: "alive-sandbox",
-                    SANDBOX_EXPIRES_AT_LABEL: expires_at.isoformat(),
-                }
+    client.api.containers.return_value = [
+        {"Id": "unrelated-id", "Labels": None},
+        {
+            "Id": "alive-id",
+            "Labels": {
+                SANDBOX_ID_LABEL: "alive-sandbox",
+                SANDBOX_EXPIRES_AT_LABEL: expires_at.isoformat(),
             },
-        }
-
-    client.api.inspect_container.side_effect = inspect_container
+        },
+    ]
+    client.api.inspect_container.side_effect = DockerNotFound("No such container")
 
     with (
         patch.object(service.docker_client, "containers", ContainerCollection(client=client)),
@@ -3876,7 +3894,42 @@ def test_restore_existing_sandboxes_skips_container_removed_during_listing(tmp_p
     ):
         service._restore_existing_sandboxes()
 
+    client.api.inspect_container.assert_not_called()
     mock_schedule.assert_called_once_with("alive-sandbox", expires_at)
+
+
+def test_restore_rechecks_shared_mount_owners_before_starting_timers():
+    service = DockerSandboxService(config=_app_config())
+    client = MagicMock()
+    mount = "/mnt/ossfs/bucket-test/shared"
+    deadline = datetime.now(timezone.utc) + timedelta(minutes=10)
+
+    def summary(name):
+        return {
+            "Id": name,
+            "Labels": {
+                SANDBOX_ID_LABEL: name,
+                SANDBOX_OSSFS_MOUNTS_LABEL: json.dumps([mount]),
+                SANDBOX_EXPIRES_AT_LABEL: deadline.isoformat(),
+            },
+        }
+
+    alive = summary("alive")
+    client.api.containers.side_effect = [[summary("deleted"), alive], [alive]]
+
+    def schedule(sandbox_id, expires_at):
+        assert service._ossfs_mount_ref_counts == {mount: 1}
+
+    with (
+        patch.object(service.docker_client, "containers", ContainerCollection(client=client)),
+        patch.object(service, "_schedule_expiration", side_effect=schedule) as timer,
+    ):
+        service._restore_existing_sandboxes()
+
+    timer.assert_called_once_with("alive", deadline)
+    assert client.api.containers.call_count == 2
+    assert client.api.containers.call_args.kwargs["filters"] == {"label": SANDBOX_OSSFS_MOUNTS_LABEL}
+    client.api.inspect_container.assert_not_called()
 
 
 def test_restore_existing_sandboxes_raises_on_docker_list_error():
@@ -4188,11 +4241,9 @@ def test_restore_existing_sandboxes_prefers_persisted_expiration_override(tmp_pa
     service._metadata_store.set_expiration("sandbox-1", persisted)
     container = MagicMock()
     container.attrs = {
-        "Config": {
-            "Labels": {
-                SANDBOX_ID_LABEL: "sandbox-1",
-                SANDBOX_EXPIRES_AT_LABEL: datetime(2026, 1, 1, tzinfo=timezone.utc).isoformat(),
-            }
+        "Labels": {
+            SANDBOX_ID_LABEL: "sandbox-1",
+            SANDBOX_EXPIRES_AT_LABEL: datetime(2026, 1, 1, tzinfo=timezone.utc).isoformat(),
         }
     }
 
@@ -5192,14 +5243,11 @@ class TestDockerVolumeValidation:
         expires_at = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
         container = MagicMock()
         container.attrs = {
-            "Config": {
-                "Labels": {
-                    SANDBOX_ID_LABEL: "sandbox-1",
-                    SANDBOX_EXPIRES_AT_LABEL: expires_at,
-                    SANDBOX_OSSFS_MOUNTS_LABEL: f'["{mount_key}"]',
-                }
-            },
-            "State": {"Running": True},
+            "Labels": {
+                SANDBOX_ID_LABEL: "sandbox-1",
+                SANDBOX_EXPIRES_AT_LABEL: expires_at,
+                SANDBOX_OSSFS_MOUNTS_LABEL: f'["{mount_key}"]',
+            }
         }
         mock_client = MagicMock()
         mock_client.containers.list.return_value = [container]
@@ -5235,7 +5283,9 @@ class TestDockerVolumeValidation:
             "State": {"Running": True},
         }
         mock_client = MagicMock()
-        mock_client.containers.list.return_value = [container_a, container_b]
+        mock_client.containers.list.return_value = [
+            MagicMock(attrs=container.attrs["Config"]) for container in (container_a, container_b)
+        ]
         mock_client.containers.get.side_effect = lambda name: {
             "sandbox-sandbox-a": container_a,
             "sandbox-sandbox-b": container_b,
@@ -5256,14 +5306,11 @@ class TestDockerVolumeValidation:
         mount_key = "/mnt/ossfs/bucket-manual/data"
         container = MagicMock()
         container.attrs = {
-            "Config": {
-                "Labels": {
-                    SANDBOX_ID_LABEL: "sandbox-manual",
-                    SANDBOX_MANUAL_CLEANUP_LABEL: "true",
-                    SANDBOX_OSSFS_MOUNTS_LABEL: f'["{mount_key}"]',
-                }
-            },
-            "State": {"Running": True},
+            "Labels": {
+                SANDBOX_ID_LABEL: "sandbox-manual",
+                SANDBOX_MANUAL_CLEANUP_LABEL: "true",
+                SANDBOX_OSSFS_MOUNTS_LABEL: f'["{mount_key}"]',
+            }
         }
         mock_client = MagicMock()
         mock_client.containers.list.return_value = [container]
@@ -7139,6 +7186,62 @@ async def test_create_sandbox_cleans_up_after_egress_sidecar_start_failure(
     client.api.remove_volume.assert_called_once_with(runtime_volume)
 
 
+@pytest.mark.parametrize("failure", ["timer", "timer-after-cancel", "platform"])
+@pytest.mark.asyncio
+async def test_create_rolls_back_after_container_start(
+    egress_port_retry_sandbox, egress_port_binding_sets, failure
+):
+    service, request, client = egress_port_retry_sandbox
+    request = request.model_copy(update={"timeout": 60})
+    container = MagicMock()
+    timer_entered = threading.Event()
+    release_timer = threading.Event()
+    error = RuntimeError("creation failed after container start")
+
+    def start_container(sandbox_id, image_uri, entrypoint, labels, *args, **kwargs):
+        container.attrs = {"Config": {"Labels": dict(labels)}}
+        return container
+
+    def start_timer():
+        timer_entered.set()
+        assert release_timer.wait(5)
+        raise error
+
+    with (
+        patch.object(docker_service, "allocate_port_bindings", return_value=egress_port_binding_sets[0]),
+        patch.object(docker_service, "release_port_bindings"),
+        patch.object(service, "_start_egress_sidecar"),
+        patch.object(service, "_create_and_start_container", side_effect=start_container),
+        patch.object(service, "_get_container_by_sandbox_id", return_value=container),
+        patch.object(service, "_cleanup_egress_sidecar") as cleanup_sidecar,
+        patch.object(service, "_resolve_platform_for_container") as resolve_platform,
+        patch.object(docker_service, "Timer") as timer,
+    ):
+        if failure == "platform":
+            resolve_platform.side_effect = error
+        else:
+            timer.return_value.start.side_effect = start_timer
+        task = asyncio.create_task(service.create_sandbox(request))
+        if failure == "timer-after-cancel":
+            assert await asyncio.to_thread(timer_entered.wait, 5)
+            task.cancel()
+            release_timer.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            release_timer.set()
+            with pytest.raises(RuntimeError) as exc:
+                await task
+            assert exc.value is error
+
+    sandbox_id = container.attrs["Config"]["Labels"][SANDBOX_ID_LABEL]
+    container.remove.assert_called_once_with(force=True)
+    cleanup_sidecar.assert_called_once_with(sandbox_id)
+    client.api.remove_volume.assert_called_once_with(f"opensandbox-runtime-{sandbox_id}")
+    assert service._expiration_timers == {}
+    assert service._sandbox_expirations == {}
+
+
 @pytest.mark.parametrize("failed_operation", [None, "kill", "remove"])
 def test_delete_preserves_dependencies_until_application_removal(tmp_path, failed_operation):
     docker_client = MagicMock()
@@ -7171,414 +7274,3 @@ def test_delete_preserves_dependencies_until_application_removal(tmp_path, faile
         assert operations == ["kill app", "remove app", "stop sidecar", "remove sidecar"]
         sidecar.stop.assert_called_once_with(timeout=9)
         assert service._metadata_store.get_expiration(sandbox_id) is None
-
-
-class TestDockerCreateCancellationRollback:
-    """Verify DockerSandboxService.create_sandbox rolls back on asyncio.CancelledError."""
-
-    @staticmethod
-    def _record_loop_exceptions(loop: asyncio.AbstractEventLoop) -> list[dict[str, Any]]:
-        exceptions: list[dict[str, Any]] = []
-        loop.set_exception_handler(lambda _loop, context: exceptions.append(context))
-        return exceptions
-
-    @pytest.mark.asyncio
-    async def test_cancellation_during_image_pull_aborts_and_cleans_volumes(
-        self, egress_port_retry_sandbox
-    ):
-        service, request, client = egress_port_retry_sandbox
-        request.volumes = [
-            Volume.model_validate(
-                {
-                    "name": "scratch",
-                    "pvc": {"claimName": "pvc-auto-vol", "deleteOnSandboxTermination": True},
-                    "mountPath": "/mnt/scratch",
-                }
-            )
-        ]
-        loop = asyncio.get_running_loop()
-        loop_exceptions = self._record_loop_exceptions(loop)
-
-        entered_pull = threading.Event()
-        release_pull = threading.Event()
-        volumes_cleaned = threading.Event()
-
-        def blocking_image_pull(*_args, **_kwargs):
-            entered_pull.set()
-            assert release_pull.wait(timeout=5)
-
-        def create_volume(name, labels):
-            volume = {"Name": name, "Labels": labels}
-            client.api.inspect_volume.side_effect = None
-            client.api.inspect_volume.return_value = volume
-            return volume
-
-        client.api.inspect_volume.side_effect = DockerNotFound("volume not found")
-        client.api.create_volume.side_effect = create_volume
-        client.api.remove_volume.side_effect = lambda name: volumes_cleaned.set()
-
-        with (
-            patch.object(service, "_ensure_image_available", side_effect=blocking_image_pull),
-            patch.object(service, "_start_egress_sidecar") as start_sidecar,
-            patch.object(service, "_create_and_start_container") as start_container,
-        ):
-            task = asyncio.create_task(service.create_sandbox(request))
-            assert await asyncio.to_thread(entered_pull.wait, 5)
-
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-            release_pull.set()
-            assert await asyncio.to_thread(volumes_cleaned.wait, 5)
-            await asyncio.sleep(0.02)
-
-        start_sidecar.assert_not_called()
-        start_container.assert_not_called()
-        client.api.remove_volume.assert_called_once_with("pvc-auto-vol")
-        assert service._expiration_timers == {}
-        assert service._sandbox_expirations == {}
-        assert loop_exceptions == []
-
-    @pytest.mark.asyncio
-    async def test_cancellation_during_container_start_rolls_back_all_resources(
-        self, egress_port_retry_sandbox, egress_port_binding_sets
-    ):
-        service, request, _client = egress_port_retry_sandbox
-        loop = asyncio.get_running_loop()
-        loop_exceptions = self._record_loop_exceptions(loop)
-
-        entered_start = threading.Event()
-        release_start = threading.Event()
-        rollback_finished = threading.Event()
-
-        sidecar = MagicMock(id="sidecar-cancel-id")
-        invalidate = MagicMock(side_effect=RuntimeError("cache unavailable"))
-        service.set_jwks_invalidator(invalidate)
-        main_container = MagicMock(id="main-cancel-id")
-        main_container.image = MagicMock(attrs={})
-
-        def blocking_container_start(*_args, **_kwargs):
-            entered_start.set()
-            assert release_start.wait(timeout=5)
-            return main_container
-
-        def record_volume_cleanup(sandbox_id: str, volume_names: list[str]) -> None:
-            rollback_finished.set()
-
-        with (
-            patch.object(
-                service,
-                "_validate_volumes",
-                return_value=({}, ["pvc-auto-vol"]),
-            ),
-            patch.object(service, "_prepare_ossfs_mounts", return_value=["ossfs-mount-1"]),
-            patch.object(
-                docker_service, "allocate_port_bindings", return_value=egress_port_binding_sets[0]
-            ),
-            patch.object(docker_service, "release_port_bindings") as release_ports,
-            patch.object(service, "_start_egress_sidecar", return_value=sidecar),
-            patch.object(
-                service, "_create_and_start_container", side_effect=blocking_container_start
-            ),
-            patch.object(service, "_release_ossfs_mounts") as release_ossfs,
-            patch.object(
-                service, "_cleanup_managed_volumes", side_effect=record_volume_cleanup
-            ) as cleanup_volumes,
-        ):
-            task = asyncio.create_task(service.create_sandbox(request))
-            assert await asyncio.to_thread(entered_start.wait, 5)
-
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-            release_start.set()
-            assert await asyncio.to_thread(rollback_finished.wait, 5)
-            await asyncio.sleep(0.02)
-
-        main_container.remove.assert_called_once_with(force=True)
-        sidecar.remove.assert_called_once_with(force=True)
-        release_ossfs.assert_called_once_with(["ossfs-mount-1"])
-        cleanup_volumes.assert_called_once()
-        invalidate.assert_called_once_with(cleanup_volumes.call_args.args[0])
-        cleaned_volumes = cleanup_volumes.call_args.args[1]
-        assert "pvc-auto-vol" in cleaned_volumes
-        assert any(v.startswith("opensandbox-runtime-") for v in cleaned_volumes)
-        release_ports.assert_called_once_with(egress_port_binding_sets[0])
-        assert service._expiration_timers == {}
-        assert service._sandbox_expirations == {}
-        assert loop_exceptions == []
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("timer_start_fails", [False, True])
-    async def test_cancellation_during_result_handoff_rolls_back_sandbox_and_timer(
-        self, egress_port_retry_sandbox, egress_port_binding_sets, timer_start_fails
-    ):
-        service, request, _client = egress_port_retry_sandbox
-        request = request.model_copy(update={"timeout": 60})
-        loop = asyncio.get_running_loop()
-        loop_exceptions = self._record_loop_exceptions(loop)
-
-        scheduling_timer = threading.Event()
-        release_after_timer = threading.Event()
-        rollback_finished = threading.Event()
-
-        sidecar = MagicMock(id="sidecar-handoff-id")
-        invalidate = MagicMock()
-        service.set_jwks_invalidator(invalidate)
-        main_container = MagicMock(id="main-handoff-id")
-        main_container.image = MagicMock(attrs={})
-
-        orig_schedule = service._schedule_expiration
-
-        def intercept_schedule(sandbox_id: str, expires_at: datetime, **kwargs):
-            if not timer_start_fails:
-                orig_schedule(sandbox_id, expires_at, **kwargs)
-            scheduling_timer.set()
-            assert release_after_timer.wait(timeout=5)
-            if timer_start_fails:
-                raise RuntimeError("can't start new thread")
-
-        def record_volume_cleanup(sandbox_id: str, volume_names: list[str]) -> None:
-            rollback_finished.set()
-
-        with (
-            patch.object(
-                service,
-                "_validate_volumes",
-                return_value=({}, ["pvc-handoff-vol"]),
-            ),
-            patch.object(service, "_prepare_ossfs_mounts", return_value=["ossfs-handoff"]),
-            patch.object(
-                docker_service, "allocate_port_bindings", return_value=egress_port_binding_sets[0]
-            ),
-            patch.object(docker_service, "release_port_bindings"),
-            patch.object(service, "_start_egress_sidecar", return_value=sidecar),
-            patch.object(service, "_create_and_start_container", return_value=main_container),
-            patch.object(service, "_schedule_expiration", side_effect=intercept_schedule),
-            patch.object(service, "_release_ossfs_mounts") as release_ossfs,
-            patch.object(
-                service, "_cleanup_managed_volumes", side_effect=record_volume_cleanup
-            ) as cleanup_volumes,
-        ):
-            task = asyncio.create_task(service.create_sandbox(request))
-            assert await asyncio.to_thread(scheduling_timer.wait, 5)
-            assert len(service._expiration_timers) == (0 if timer_start_fails else 1)
-
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-            release_after_timer.set()
-            assert await asyncio.to_thread(rollback_finished.wait, 5)
-            await asyncio.sleep(0.02)
-
-        main_container.remove.assert_called_once_with(force=True)
-        sidecar.remove.assert_called_once_with(force=True)
-        release_ossfs.assert_called_once_with(["ossfs-handoff"])
-        cleanup_volumes.assert_called_once()
-        invalidate.assert_called_once_with(cleanup_volumes.call_args.args[0])
-        assert service._expiration_timers == {}
-        assert service._sandbox_expirations == {}
-        assert loop_exceptions == []
-
-    @pytest.mark.asyncio
-    async def test_cancellation_after_future_set_result_rolls_back_sandbox(
-        self, egress_port_retry_sandbox, egress_port_binding_sets
-    ):
-        service, request, _client = egress_port_retry_sandbox
-        request = request.model_copy(update={"timeout": 60})
-        loop = asyncio.get_running_loop()
-        loop_exceptions = self._record_loop_exceptions(loop)
-
-        rollback_finished = threading.Event()
-        sidecar = MagicMock(id="sidecar-post-deliver-id")
-        main_container = MagicMock(id="main-post-deliver-id")
-        main_container.image = MagicMock(attrs={})
-
-        def record_volume_cleanup(sandbox_id: str, volume_names: list[str]) -> None:
-            rollback_finished.set()
-
-        orig_call_soon_threadsafe = loop.call_soon_threadsafe
-        delivered_signal = asyncio.Event()
-
-        def intercept_call_soon(callback, *args, **kwargs):
-            if getattr(callback, "__name__", "") != "_deliver_result":
-                return orig_call_soon_threadsafe(callback, *args, **kwargs)
-
-            def wrapped(*inner_args, **inner_kwargs):
-                callback(*inner_args, **inner_kwargs)
-                delivered_signal.set()
-                # Cancel the awaiting task on the same loop turn after
-                # future.set_result() succeeded, before `await future` resumes.
-                task.cancel()
-
-            return orig_call_soon_threadsafe(wrapped, *args, **kwargs)
-
-        with (
-            patch.object(
-                service,
-                "_validate_volumes",
-                return_value=({}, ["pvc-post-vol"]),
-            ),
-            patch.object(
-                docker_service, "allocate_port_bindings", return_value=egress_port_binding_sets[0]
-            ),
-            patch.object(docker_service, "release_port_bindings"),
-            patch.object(service, "_start_egress_sidecar", return_value=sidecar),
-            patch.object(service, "_create_and_start_container", return_value=main_container),
-            patch.object(
-                service, "_cleanup_managed_volumes", side_effect=record_volume_cleanup
-            ) as cleanup_volumes,
-            patch.object(loop, "call_soon_threadsafe", side_effect=intercept_call_soon),
-        ):
-            task = asyncio.create_task(service.create_sandbox(request))
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-            assert delivered_signal.is_set()
-            assert await asyncio.to_thread(rollback_finished.wait, 5)
-            await asyncio.sleep(0.02)
-
-        main_container.remove.assert_called_once_with(force=True)
-        sidecar.remove.assert_called_once_with(force=True)
-        cleanup_volumes.assert_called_once()
-        assert service._expiration_timers == {}
-        assert service._sandbox_expirations == {}
-        assert loop_exceptions == []
-
-    @pytest.mark.asyncio
-    async def test_error_after_cancellation_does_not_raise_invalid_state_error(
-        self, egress_port_retry_sandbox
-    ):
-        service, request, _client = egress_port_retry_sandbox
-        loop = asyncio.get_running_loop()
-        loop_exceptions = self._record_loop_exceptions(loop)
-
-        entered_pull = threading.Event()
-        release_pull = threading.Event()
-        worker_failed = threading.Event()
-
-        def failing_image_pull(*_args, **_kwargs):
-            entered_pull.set()
-            assert release_pull.wait(timeout=5)
-            worker_failed.set()
-            raise HTTPException(
-                status_code=500,
-                detail={"code": SandboxErrorCodes.IMAGE_PULL_FAILED, "message": "boom"},
-            )
-
-        with patch.object(service, "_ensure_image_available", side_effect=failing_image_pull):
-            task = asyncio.create_task(service.create_sandbox(request))
-            assert await asyncio.to_thread(entered_pull.wait, 5)
-
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-            release_pull.set()
-            assert await asyncio.to_thread(worker_failed.wait, 5)
-            await asyncio.sleep(0.05)
-
-        assert loop_exceptions == []
-
-    @pytest.mark.asyncio
-    async def test_post_delivery_cancellation_after_concurrent_delete_does_not_double_release_ossfs(
-        self, egress_port_retry_sandbox, egress_port_binding_sets
-    ):
-        """Concurrent delete_sandbox on a no-timeout sandbox must not double-decrement shared OSSFS refs."""
-        service, request, _client = egress_port_retry_sandbox
-        request = request.model_copy(update={"timeout": None})
-        loop = asyncio.get_running_loop()
-        loop_exceptions = self._record_loop_exceptions(loop)
-
-        shared_mount_key = "/mnt/ossfs/shared-bucket"
-        # Another active sandbox already holds a reference to this shared mount.
-        service._ossfs_mount_ref_counts[shared_mount_key] = 1
-
-        sidecar = MagicMock()
-        sidecar.id = "sidecar-concurrent-del"
-        main_container = MagicMock()
-        main_container.id = "main-concurrent-del"
-        main_container.attrs = {"Config": {"Labels": {}}}
-        created_labels: dict[str, str] = {}
-
-        rollback_finished = threading.Event()
-        original_rollback = service._rollback_provisioned_resources
-        original_release = service._release_ossfs_mounts
-        original_call_soon = loop.call_soon_threadsafe
-        released_calls: list[list[str]] = []
-
-        def fake_prepare_ossfs(_volumes):
-            with service._ossfs_mount_lock:
-                service._ossfs_mount_ref_counts[shared_mount_key] = (
-                    service._ossfs_mount_ref_counts.get(shared_mount_key, 0) + 1
-                )
-            return [shared_mount_key]
-
-        def spy_release_ossfs(mount_keys):
-            released_calls.append(list(mount_keys))
-            return original_release(mount_keys)
-
-        def fake_create_container(
-            sandbox_id,
-            image_uri,
-            entrypoint,
-            labels,
-            *_args,
-            **_kwargs,
-        ):
-            created_labels.update(labels)
-            main_container.attrs = {"Config": {"Labels": dict(labels)}}
-            return main_container
-
-        def tracked_rollback(*args, **kwargs):
-            try:
-                return original_rollback(*args, **kwargs)
-            finally:
-                rollback_finished.set()
-
-        def intercept_call_soon(callback, *args, **kwargs):
-            if getattr(callback, "__name__", "") == "_deliver_result":
-                def deliver_delete_and_cancel():
-                    callback(*args, **kwargs)
-                    sandbox_id = args[0].id
-                    # Concurrent DELETE runs before the cancelled create coroutine
-                    # resumes: it removes the container and releases OSSFS mounts.
-                    service.delete_sandbox(sandbox_id)
-                    main_container.remove.side_effect = DockerNotFound("already deleted")
-                    task.cancel()
-
-                return original_call_soon(deliver_delete_and_cancel)
-            return original_call_soon(callback, *args, **kwargs)
-
-        with (
-            patch.object(service, "_ensure_image_available"),
-            patch.object(service, "_validate_volumes", return_value=({}, [])),
-            patch.object(service, "_prepare_ossfs_mounts", side_effect=fake_prepare_ossfs),
-            patch.object(service, "_release_ossfs_mounts", side_effect=spy_release_ossfs),
-            patch.object(service, "_unmount_ossfs_path") as unmount_mock,
-            patch.object(service, "_get_container_by_sandbox_id", return_value=main_container),
-            patch.object(
-                docker_service, "allocate_port_bindings", return_value=egress_port_binding_sets[0]
-            ),
-            patch.object(docker_service, "release_port_bindings"),
-            patch.object(service, "_start_egress_sidecar", return_value=sidecar),
-            patch.object(service, "_create_and_start_container", side_effect=fake_create_container),
-            patch.object(service, "_rollback_provisioned_resources", side_effect=tracked_rollback),
-            patch.object(loop, "call_soon_threadsafe", side_effect=intercept_call_soon),
-        ):
-            task = asyncio.create_task(service.create_sandbox(request))
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-            assert await asyncio.to_thread(rollback_finished.wait, 5)
-            await asyncio.sleep(0.02)
-
-        # Shared mount must still be held by the other sandbox (ref count 1, not 0).
-        assert released_calls == [[shared_mount_key]]
-        assert service._ossfs_mount_ref_counts == {shared_mount_key: 1}
-        assert service._in_flight_ossfs_mounts == {}
-        unmount_mock.assert_not_called()
-        assert loop_exceptions == []

@@ -309,15 +309,23 @@ def post_process_execd_filesystem(root: Path) -> None:
 
     # Execd returns an empty 200 body unless verbose is supported and enabled.
     # Preserve this compatibility fix whenever the transport is regenerated.
-    replace_operation = root / "api/filesystem/replace_content.py"
-    if replace_operation.exists():
-        content = replace_operation.read_text(encoding="utf-8")
-        branch = "    if response.status_code == 200:\n"
-        guarded_branch = branch + "        if not response.content:\n            return None\n"
-        if guarded_branch not in content:
-            if branch not in content:
-                raise ValueError("Generated replace_content has no expected 200 response branch")
-            replace_operation.write_text(content.replace(branch, guarded_branch, 1), encoding="utf-8")
+    for rel_path in (
+        "api/filesystem/replace_content.py",
+        "api/isolated_execution/isolated_replace_content.py",
+    ):
+        replace_operation = root / rel_path
+        if replace_operation.exists():
+            content = replace_operation.read_text(encoding="utf-8")
+            branch = "    if response.status_code == 200:\n"
+            guarded_branch = branch + "        if not response.content:\n            return None\n"
+            if guarded_branch not in content:
+                if branch not in content:
+                    raise ValueError(
+                        f"Generated {rel_path} has no expected 200 response branch"
+                    )
+                replace_operation.write_text(
+                    content.replace(branch, guarded_branch, 1), encoding="utf-8"
+                )
 
 
 _ERROR_RESPONSE_PARSE = re.compile(

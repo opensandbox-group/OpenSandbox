@@ -38,8 +38,8 @@ const (
 	PoolModeResourceAware       = "ResourceAware"
 	PoolModeLegacySlot          = "LegacySlot"
 
-	DefaultProfileName        = "fast-sandbox-overlaybd-ref"
-	DefaultRegistryHostPath   = "/var/lib/opensandbox-bench/registry"
+	DefaultProfileName                          = "fast-sandbox-overlaybd-ref"
+	DefaultRegistryHostPath                     = "/var/lib/opensandbox-bench/registry"
 	DefaultPoolNetworkCIDR                      = "172.16.0.0/20"
 	DefaultMaxSandboxesPerPod                   = 1000
 	DefaultEgressScaleEnforcementTimeoutSeconds = 90
@@ -157,6 +157,7 @@ type FastSandboxPoolSpec struct {
 	EgressImage           string                  `yaml:"egressImage,omitempty" json:"egressImage,omitempty"`
 	NetworkCIDR           string                  `yaml:"networkCIDR,omitempty" json:"networkCIDR,omitempty"`
 	ImagePullSecrets      []string                `yaml:"imagePullSecrets,omitempty" json:"imagePullSecrets,omitempty"`
+	SoftMemoryReclaim     bool                    `yaml:"softMemoryReclaim,omitempty" json:"softMemoryReclaim,omitempty"`
 }
 
 type OvercommitRatioSpec struct {
@@ -187,6 +188,7 @@ type SuitesSpec struct {
 	NoisyNeighbor       *NoisyNeighborSuiteSpec       `yaml:"noisyNeighbor,omitempty" json:"noisyNeighbor,omitempty"`
 	RolloutDisruption   *RolloutDisruptionSuiteSpec   `yaml:"rolloutDisruption,omitempty" json:"rolloutDisruption,omitempty"`
 	EgressScale         *EgressScaleSuiteSpec         `yaml:"egressScale,omitempty" json:"egressScale,omitempty"`
+	SoftMemoryReclaim   *SoftMemoryReclaimSuiteSpec   `yaml:"softMemoryReclaim,omitempty" json:"softMemoryReclaim,omitempty"`
 	Custom              map[string]map[string]any     `yaml:"custom,omitempty" json:"custom,omitempty"`
 }
 
@@ -361,6 +363,15 @@ type EgressScaleSuiteSpec struct {
 	SandboxTimeoutSeconds     int      `yaml:"sandboxTimeoutSeconds,omitempty" json:"sandboxTimeoutSeconds,omitempty"`
 	SkipSingleNodeIsolation   bool     `yaml:"skipSingleNodeIsolation,omitempty" json:"skipSingleNodeIsolation,omitempty"`
 	TraceSamplerArg           *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
+}
+
+type SoftMemoryReclaimSuiteSpec struct {
+	Modes            []string `yaml:"modes,omitempty" json:"modes,omitempty"`
+	TargetBudgetMiB  int      `yaml:"targetBudgetMiB,omitempty" json:"targetBudgetMiB,omitempty"`
+	FleetSize        int      `yaml:"fleetSize,omitempty" json:"fleetSize,omitempty"`
+	QuietHoldSeconds int      `yaml:"quietHoldSeconds,omitempty" json:"quietHoldSeconds,omitempty"`
+	FastletImage     string   `yaml:"fastletImage,omitempty" json:"fastletImage,omitempty"`
+	TraceSamplerArg  *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
 }
 
 // Load reads and validates a BenchmarkProfile from a file path.
@@ -587,6 +598,17 @@ func (p *BenchmarkProfile) ApplyDefaults() {
 		}
 		if es.SandboxTimeoutSeconds == 0 {
 			es.SandboxTimeoutSeconds = 3600
+		}
+	}
+	if sr := p.Suites.SoftMemoryReclaim; sr != nil {
+		if len(sr.Modes) == 0 {
+			sr.Modes = []string{"baseline", "reclaim"}
+		}
+		if sr.TargetBudgetMiB == 0 {
+			sr.TargetBudgetMiB = 12288
+		}
+		if sr.QuietHoldSeconds == 0 {
+			sr.QuietHoldSeconds = 25
 		}
 	}
 }
@@ -885,6 +907,23 @@ func (p *BenchmarkProfile) Validate() error {
 			errs = append(errs, fmt.Errorf("suites.egressScale.sandboxTimeoutSeconds must be >= 0, got %d", es.SandboxTimeoutSeconds))
 		}
 	}
+	if sr := p.Suites.SoftMemoryReclaim; sr != nil {
+		validateSampler("softMemoryReclaim", sr.TraceSamplerArg)
+		for _, mode := range sr.Modes {
+			if mode != "baseline" && mode != "reclaim" {
+				errs = append(errs, fmt.Errorf("suites.softMemoryReclaim.modes contains unsupported mode %q (expected baseline or reclaim)", mode))
+			}
+		}
+		if sr.TargetBudgetMiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.softMemoryReclaim.targetBudgetMiB must be >= 0, got %d", sr.TargetBudgetMiB))
+		}
+		if sr.FleetSize < 0 || (sr.FleetSize > 0 && sr.FleetSize < 4) {
+			errs = append(errs, fmt.Errorf("suites.softMemoryReclaim.fleetSize must be 0 (auto) or >= 4, got %d", sr.FleetSize))
+		}
+		if sr.QuietHoldSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.softMemoryReclaim.quietHoldSeconds must be >= 0, got %d", sr.QuietHoldSeconds))
+		}
+	}
 
 	return errors.Join(errs...)
 }
@@ -939,6 +978,10 @@ func (p *BenchmarkProfile) EffectiveSamplerArg(suiteName string) float64 {
 	case "egress-scale":
 		if p.Suites.EgressScale != nil && p.Suites.EgressScale.TraceSamplerArg != nil {
 			return *p.Suites.EgressScale.TraceSamplerArg
+		}
+	case "soft-memory-reclaim":
+		if p.Suites.SoftMemoryReclaim != nil && p.Suites.SoftMemoryReclaim.TraceSamplerArg != nil {
+			return *p.Suites.SoftMemoryReclaim.TraceSamplerArg
 		}
 	}
 	return p.Environment.Tracing.DefaultSamplerArg
