@@ -4,7 +4,6 @@ fmt: ## Run go fmt against code.
 
 .PHONY: vet
 vet: ## Run go vet against code.
-	go mod tidy && go mod vendor
 	go vet ./...
 
 .PHONY: test
@@ -27,7 +26,11 @@ install-golint:
 	fi
 
 .PHONY: golint
-golint: fmt install-golint
+golint: install-golint
+	"$(GOLANGCI_LINT)" run -v ./...
+
+.PHONY: golint-fix
+golint-fix: fmt install-golint
 	"$(GOLANGCI_LINT)" run -v --fix ./...
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")

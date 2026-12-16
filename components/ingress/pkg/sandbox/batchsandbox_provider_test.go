@@ -459,7 +459,8 @@ func TestNewBatchSandboxProviderWithClientUsesNameIndex(t *testing.T) {
 	}
 
 	fakeClient := fakeclientset.NewSimpleClientset()
-	provider := newBatchSandboxProviderWithClient(fakeClient, 30*time.Second)
+	provider, err := newBatchSandboxProviderWithClient(fakeClient, 30*time.Second)
+	require.NoError(t, err)
 	require.NotNil(t, provider.informer, "constructor must wire SharedIndexInformer")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -494,6 +495,12 @@ func TestProviderFactory(t *testing.T) {
 
 	_, err = factory.CreateProvider(ProviderType("unsupported"))
 	require.ErrorContains(t, err, "unsupported provider type")
+
+	nilFactory := NewProviderFactory(nil, 30*time.Second)
+	_, err = nilFactory.CreateProvider(ProviderTypeBatchSandbox)
+	require.Error(t, err)
+	_, err = nilFactory.CreateProvider(ProviderTypeAgentSandbox)
+	require.Error(t, err)
 }
 
 func ptr(i int32) *int32 {
