@@ -441,6 +441,17 @@ class FastPathClient:
             lambda stub: stub.GetPool(request, timeout=self._timeout_seconds)
         )
 
+    async def delete_sandbox_async(
+        self, namespace: str, sandbox_name: str, *, expected_uid: str = ""
+    ) -> None:
+        """Submit an async (finalizer-driven) sandbox deletion over grpc.aio."""
+        request = fastpath_pb2.DeleteRequest(
+            sandbox=namespaced_reference(namespace, sandbox_name, expected_uid=expected_uid)
+        )
+        await self._acall(
+            lambda stub: stub.DeleteSandbox(request, timeout=self._timeout_seconds)
+        )
+
     def create_sandbox(
         self,
         request: fastpath_pb2.CreateSandboxRequest,
@@ -669,13 +680,38 @@ class FastPathClient:
         snapshot_name: str,
         *,
         expected_uid: str = "",
+        retain_artifact: bool = False,
     ) -> None:
-        """Delete a sandbox snapshot and its published artifacts."""
+        """Delete a sandbox snapshot CR (retaining remote OCI artifacts when retain_artifact=True)."""
         request = fastpath_pb2.DeleteSandboxSnapshotRequest(
-            snapshot=namespaced_reference(namespace, snapshot_name, expected_uid=expected_uid)
+            snapshot=namespaced_reference(namespace, snapshot_name, expected_uid=expected_uid),
+            retain_artifact=retain_artifact,
         )
         self._call(
             lambda: self._require_stub().DeleteSandboxSnapshot(
+                request, timeout=self._timeout_seconds
+            )
+        )
+
+    def delete_snapshot_manifest(
+        self,
+        namespace: str,
+        *,
+        pool_ref: str,
+        manifest_ref: str,
+        snapshot_id: str,
+        artifact_digest: str = "",
+    ) -> None:
+        """Synchronously delete a published OCI snapshot manifest pair without a CR."""
+        request = fastpath_pb2.DeleteSnapshotManifestRequest(
+            namespace=namespace,
+            pool_ref=pool_ref,
+            manifest_ref=manifest_ref,
+            snapshot_id=snapshot_id,
+            artifact_digest=artifact_digest,
+        )
+        self._call(
+            lambda: self._require_stub().DeleteSnapshotManifest(
                 request, timeout=self._timeout_seconds
             )
         )

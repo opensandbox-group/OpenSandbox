@@ -963,11 +963,12 @@ class TestTemplateCommands:
         assert "s3://bucket/publish/manifest.json" in result.output
 
 
-def _make_snapshot_info(state: str = "Succeeded") -> SnapshotInfo:
+def _make_snapshot_info(state: str = "Succeeded", mode: str = "full") -> SnapshotInfo:
     return SnapshotInfo(
         id="snap-1",
         sandbox_id="sb-123",
         name="golden",
+        mode=mode,
         status=SnapshotStatus(state=state),
         created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
     )
@@ -985,9 +986,36 @@ class TestSnapshotCommands:
         )
 
         assert result.exit_code == 0
-        mock_mgr.create_snapshot.assert_called_once_with("sb-123", name="golden")
+        mock_mgr.create_snapshot.assert_called_once_with("sb-123", name="golden", mode=None)
         data = json.loads(result.output)
         assert data["id"] == "snap-1"
+        assert data["mode"] == "full"
+
+    @pytest.mark.parametrize("mode", ["full", "rootfsOnly"])
+    def test_create_passes_mode(self, runner: CliRunner, mode: str) -> None:
+        mock_mgr = MagicMock()
+        mock_mgr.create_snapshot.return_value = _make_snapshot_info(mode=mode)
+
+        result = _invoke(
+            runner,
+            ["snapshot", "create", "sb-123", "--mode", mode, "-o", "json"],
+            manager=mock_mgr,
+        )
+
+        assert result.exit_code == 0, result.output
+        mock_mgr.create_snapshot.assert_called_once_with("sb-123", name=None, mode=mode)
+        assert json.loads(result.output)["mode"] == mode
+
+    def test_create_rejects_unknown_mode(self, runner: CliRunner) -> None:
+        mock_mgr = MagicMock()
+
+        result = _invoke(
+            runner, ["snapshot", "create", "sb-123", "--mode", "memory"], manager=mock_mgr
+        )
+
+        assert result.exit_code != 0
+        assert "--mode" in result.output
+        mock_mgr.create_snapshot.assert_not_called()
 
     def test_get_list_delete_use_manager(self, runner: CliRunner) -> None:
         mock_mgr = MagicMock()
@@ -1572,6 +1600,63 @@ class TestEgressCommands:
         assert rules[0].target == "pypi.org"
         assert rules[1].action == "deny"
         assert rules[1].target == "bad.example.com"
+
+
+    def test_patch_rules_file_preserves_port_scopes(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        rules = [
+            {"action": "allow", "target": "203.0.113.10/32", "ports": [443]},
+            {"action": "deny", "ports": [22, 23]},
+        ]
+        path = tmp_path / "rules.json"
+        path.write_text(json.dumps(rules), encoding="utf-8")
+        sandbox = MagicMock(id="sb-1")
+        result = _invoke(
+            runner, ["egress", "patch", "sb-1", "--rules-file", str(path), "-o", "json"],
+            sandbox=sandbox,
+        )
+        assert result.exit_code == 0
+        sandbox.patch_egress_rules.assert_called_once()
+        parsed = sandbox.patch_egress_rules.call_args.args[0]
+        assert [rule.model_dump(exclude_none=True) for rule in parsed] == rules
+        assert json.loads(result.output)["patched_rules"][1]["ports"] == [22, 23]
+        sandbox.close.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("content", "extra_args", "message"),
+        [
+            ("[", [], "Invalid JSON"),
+            ("{}", [], "non-empty JSON array"),
+            ("[]", [], "non-empty JSON array"),
+            ('[{"action":"allow"}]', [], "requires target, ports, or both"),
+            ('[{"action":"allow","ports":[0]}]', [], "out of range"),
+            ('[{"action":"allow","target":"example.com","ports":[443]}]', [], "not supported for domain targets"),
+            ('[{"action":"allow","ports":[443]}]', ["--rule", "allow=pypi.org"], "but not both"),
+        ],
+    )
+    def test_patch_rejects_invalid_rules_before_connecting(
+        self, runner: CliRunner, tmp_path: Path, content: str,
+        extra_args: list[str], message: str,
+    ) -> None:
+        path = tmp_path / "rules.json"
+        path.write_text(content, encoding="utf-8")
+        mock_ctx = _build_mock_client_context()
+        with patch("opensandbox_cli.main.resolve_config", return_value=mock_ctx.resolved_config), \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx):
+            result = runner.invoke(cli, ["egress", "patch", "sb-1", "--rules-file", str(path), *extra_args])
+        assert result.exit_code != 0
+        assert message in result.output
+        mock_ctx.connect_sandbox.assert_not_called()
+
+    def test_patch_requires_rules(self, runner: CliRunner) -> None:
+        mock_ctx = _build_mock_client_context()
+        with patch("opensandbox_cli.main.resolve_config", return_value=mock_ctx.resolved_config), \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx):
+            result = runner.invoke(cli, ["egress", "patch", "sb-1"])
+        assert result.exit_code == 2
+        assert "Provide either --rule or --rules-file" in result.output
+        mock_ctx.connect_sandbox.assert_not_called()
 
 
 # Credential Vault commands

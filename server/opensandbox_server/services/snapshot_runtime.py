@@ -23,9 +23,14 @@ reporting whether snapshot creation is supported for the active backend.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 from typing import Optional, Protocol
 
-from opensandbox_server.services.snapshot_models import SnapshotCreateSource, SnapshotState
+from opensandbox_server.services.snapshot_models import (
+    SnapshotCreateSource,
+    SnapshotRestoreConfig,
+    SnapshotState,
+)
 
 
 @dataclass(frozen=True)
@@ -145,6 +150,7 @@ class SnapshotRuntime(Protocol):
         *,
         namespace: str | None = None,
         source_sandbox_id: str | None = None,
+        restore_config: Optional[SnapshotRestoreConfig] = None,
     ) -> None:
         """
         Delete runtime-managed artifacts for a snapshot.
@@ -183,6 +189,38 @@ def is_snapshot_source_state_supported(
     if checker is None:
         return state == "Running"
     return checker(sandbox_id, state, namespace=namespace)
+
+
+def invoke_snapshot_runtime_delete(
+    runtime: SnapshotRuntime,
+    snapshot_id: str,
+    image: Optional[str] = None,
+    *,
+    namespace: str | None = None,
+    source_sandbox_id: str | None = None,
+    restore_config: Optional[SnapshotRestoreConfig] = None,
+) -> None:
+    """Invoke ``runtime.delete_snapshot`` while tolerating legacy 4-arg test doubles."""
+    delete_fn = runtime.delete_snapshot
+    params = inspect.signature(delete_fn).parameters
+    accepts_restore_config = "restore_config" in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+    if accepts_restore_config:
+        delete_fn(
+            snapshot_id,
+            image=image,
+            namespace=namespace,
+            source_sandbox_id=source_sandbox_id,
+            restore_config=restore_config,
+        )
+        return
+    delete_fn(
+        snapshot_id,
+        image=image,
+        namespace=namespace,
+        source_sandbox_id=source_sandbox_id,
+    )
 
 
 class NoopSnapshotRuntime:
@@ -231,7 +269,9 @@ class NoopSnapshotRuntime:
         *,
         namespace: str | None = None,
         source_sandbox_id: str | None = None,
+        restore_config: Optional[SnapshotRestoreConfig] = None,
     ) -> None:
+        del snapshot_id, image, namespace, source_sandbox_id, restore_config
         return None
 
     def inspect_snapshot(
@@ -257,5 +297,6 @@ __all__ = [
     "SnapshotRuntimeStatus",
     "SnapshotRuntimeUnsupportedError",
     "NoopSnapshotRuntime",
+    "invoke_snapshot_runtime_delete",
     "is_snapshot_source_state_supported",
 ]

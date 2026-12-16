@@ -231,7 +231,7 @@ On Fast Sandbox pools, one shared egress per Fastlet Pod serves all sandboxes on
 Key caller behaviors on Fast Sandbox credential-bound pools:
 
 - **Reconnect after first binding**: Connections opened to a host *before* its first binding was added stay opaque; recycle pooled HTTP connections after adding a binding.
-- **Atomic `PATCH` (`412`) and relay confirmation (`503`)**: Re-read and retry with fresh `expectedRevision` on `412`; treat `503` as unconfirmed proxy installation rather than rollback.
+- **Atomic `PATCH` (`412`) and relay confirmation (`503`)**: Re-read and retry with fresh `expectedRevision` on `412`. On both Vault and policy relay writes, `503` means the mutation was committed and persisted locally while proxy installation was not confirmed (not a rollback) — `GET` the current revision before retrying with `expectedRevision`.
 - **Rotation drain**: In-flight requests admitted under an older revision have up to `OPENSANDBOX_EGRESS_REVISION_DRAIN_TIMEOUT_SECONDS` (default `30`, range `1`–`300`) before the transport is force-closed; reconnect long-lived SSE/WebSocket streams across rotations.
 
 #### Enabling and rolling back credential-bound (operators)

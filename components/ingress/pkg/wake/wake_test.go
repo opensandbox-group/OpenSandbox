@@ -16,6 +16,7 @@ package wake
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	fastpathv2 "github.com/alibaba/opensandbox/ingress/pkg/fastpath/v2"
 	"github.com/alibaba/opensandbox/ingress/pkg/sandbox"
 	"github.com/alibaba/opensandbox/ingress/pkg/telemetry"
 	"github.com/stretchr/testify/require"
@@ -135,6 +137,11 @@ func newTestWakerWithPolicy(t *testing.T, cfg Config, lifecycle *scriptedLifecyc
 		if waker.epoch.Load() > 0 {
 			require.Eventually(t, func() bool { return len(waker.permits) == 0 }, 2*time.Second, time.Millisecond)
 		}
+		require.Eventually(t, func() bool {
+			waker.convergeMu.Lock()
+			defer waker.convergeMu.Unlock()
+			return len(waker.converging) == 0
+		}, 2*time.Second, time.Millisecond)
 	})
 	return waker, lifecycle
 }
@@ -1142,6 +1149,98 @@ func TestWakeActivityWrittenWhenFlightObservesReady(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	require.Equal(t, []string{"tenant-a/sb-1"}, recorded)
+}
+
+func TestWakeConvergingRunningSandboxAndTimeout(t *testing.T) {
+	converging := func(dp fastpathv2.DataPlaneState) probeCall {
+		return probeCall{probe: sandbox.SandboxProbe{
+			Phase:          sandbox.SandboxPhaseConverging,
+			RuntimeState:   fastpathv2.RuntimeState_RUNTIME_STATE_READY,
+			DataPlaneState: dp,
+		}}
+	}
+	policy := &countingPolicy{allowed: map[string]bool{}}
+	lifecycle := &scriptedLifecycle{probes: []probeCall{
+		converging(fastpathv2.DataPlaneState_DATA_PLANE_STATE_PUBLISHING),
+		readyProbe(),
+	}}
+	waker, scripted := newTestWakerWithPolicy(t, Config{ParkBudget: time.Second, ParkMax: 8, RetryInterval: 2 * time.Millisecond}, lifecycle, policy)
+	require.NoError(t, waker.Wake(context.Background(), wakeTarget))
+	resumes, _ := scripted.snapshot()
+	require.Zero(t, resumes)
+	require.Zero(t, policy.lookupCount())
+
+	timeoutLifecycle := &scriptedLifecycle{probes: []probeCall{
+		converging(fastpathv2.DataPlaneState_DATA_PLANE_STATE_UNAVAILABLE),
+	}}
+	timeoutWaker, _ := newTestWaker(t, Config{ParkBudget: 60 * time.Millisecond, ParkMax: 2, RetryInterval: 15 * time.Millisecond}, timeoutLifecycle)
+	var wg sync.WaitGroup
+	var shed, timedOut atomic.Int32
+	for range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			wErr := timeoutWaker.Wake(context.Background(), wakeTarget)
+			require.ErrorIs(t, wErr, ErrSandboxNotWakeable)
+			if errors.Is(wErr, ErrParkingLotFull) {
+				shed.Add(1)
+				return
+			}
+			timedOut.Add(1)
+			require.ErrorIs(t, wErr, sandbox.ErrSandboxNotReady)
+			require.NotErrorIs(t, wErr, ErrBudgetExhausted)
+			require.Contains(t, wErr.Error(), "RUNTIME_STATE_READY")
+			require.Contains(t, wErr.Error(), "DATA_PLANE_STATE_UNAVAILABLE")
+		}()
+	}
+	wg.Wait()
+	require.Positive(t, shed.Load())
+	require.LessOrEqual(t, timedOut.Load(), int32(2))
+	timeoutLifecycle.mu.Lock()
+	require.LessOrEqual(t, timeoutLifecycle.probeCalls, 16)
+	timeoutLifecycle.mu.Unlock()
+
+	cancelLifecycle := &scriptedLifecycle{probes: []probeCall{converging(fastpathv2.DataPlaneState_DATA_PLANE_STATE_PUBLISHING)}}
+	cancelWaker, _ := newTestWaker(t, Config{ParkBudget: time.Second, ParkMax: 4, RetryInterval: 50 * time.Millisecond}, cancelLifecycle)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		cancel()
+	}()
+	require.ErrorIs(t, cancelWaker.Wake(ctx, wakeTarget), context.Canceled)
+
+	notFoundLifecycle := &scriptedLifecycle{probes: []probeCall{
+		converging(fastpathv2.DataPlaneState_DATA_PLANE_STATE_PUBLISHING),
+		{err: sandbox.ErrSandboxNotFound},
+	}}
+	notFoundWaker, _ := newTestWaker(t, Config{ParkBudget: time.Second, ParkMax: 4, RetryInterval: 2 * time.Millisecond}, notFoundLifecycle)
+	require.ErrorIs(t, notFoundWaker.Wake(context.Background(), wakeTarget), sandbox.ErrSandboxNotFound)
+
+	handoffLifecycle := &scriptedLifecycle{
+		probes:     []probeCall{pausedProbe("ckpt-1"), converging(fastpathv2.DataPlaneState_DATA_PLANE_STATE_PUBLISHING), readyProbe()},
+		resumeOut:  []sandbox.ResumeOutcome{sandbox.ResumeConflict},
+		resumeErrs: []error{nil},
+	}
+	handoffWaker, _ := newTestWaker(t, Config{ParkBudget: time.Second, ParkMax: 4, RetryInterval: 2 * time.Millisecond}, handoffLifecycle)
+	require.NoError(t, handoffWaker.Wake(context.Background(), wakeTarget))
+
+	failedReprobeLifecycle := &scriptedLifecycle{
+		probes: []probeCall{
+			pausedProbe("ckpt-1"),
+			{probe: sandbox.SandboxProbe{Phase: sandbox.SandboxPhaseNotReady, RuntimeState: fastpathv2.RuntimeState_RUNTIME_STATE_FAILED}},
+		},
+		resumeOut:  []sandbox.ResumeOutcome{sandbox.ResumeConflict},
+		resumeErrs: []error{nil},
+	}
+	failedReprobeWaker, _ := newTestWaker(t, Config{ParkBudget: time.Second, ParkMax: 4, RetryInterval: 2 * time.Millisecond}, failedReprobeLifecycle)
+	require.ErrorIs(t, failedReprobeWaker.Wake(context.Background(), wakeTarget), sandbox.ErrSandboxNotReady)
+
+	probeUnavailableWaker, _ := newTestWaker(t, Config{ParkBudget: time.Second, ParkMax: 4, RetryInterval: 2 * time.Millisecond}, &scriptedLifecycle{
+		probes: []probeCall{{err: fmt.Errorf("%w: FastPath lifecycle temporarily unavailable", sandbox.ErrSandboxNotReady)}},
+	})
+	probeErr := probeUnavailableWaker.Wake(context.Background(), wakeTarget)
+	require.ErrorIs(t, probeErr, sandbox.ErrSandboxNotReady)
+	require.ErrorIs(t, probeErr, ErrSandboxNotWakeable)
 }
 
 type recorderFunc func(namespace, sandboxID string)
