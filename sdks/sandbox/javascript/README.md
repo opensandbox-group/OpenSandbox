@@ -242,7 +242,7 @@ console.log(files.map((f) => f.path));
 await sandbox.files.deleteDirectories(["/tmp/demo"]);
 ```
 
-Watch a directory for changes. Events start with `init` once the watch is live; after an `overflow` some events were lost, so rescan. Iteration ends when the directory itself is removed or moved. If the stream is cut off, it throws a `SandboxException` with code `FILESYSTEM_WATCH_INTERRUPTED`: rescan and watch again. Stop with `break` or an `AbortSignal`.
+`files.watch` follows changes under a directory. See [File Operations & Volumes](../../../docs/sdks/javascript.md#file-operations--volumes) for how a watch ends.
 
 ```ts
 for await (const event of sandbox.files.watch!("/workspace", { recursive: true })) {
