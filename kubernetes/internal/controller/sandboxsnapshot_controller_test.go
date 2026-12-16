@@ -1739,6 +1739,57 @@ func TestSandboxSnapshotHandlePending_InvalidShardPatch(t *testing.T) {
 	assert.Empty(t, jobs.Items)
 }
 
+func TestSandboxSnapshotHandleCommitting_MissingJobUnpausesOnInvalidShardPatch(t *testing.T) {
+	ctx := context.Background()
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "invalid-patch-retry", Namespace: "default"},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "sandbox"}, {Name: "egress"}},
+			}},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: bs.Name + "-0", Namespace: bs.Namespace, UID: "source-uid"},
+		Spec:       corev1.PodSpec{NodeName: "node-a", Containers: bs.Spec.Template.Spec.Containers},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snapshot", Namespace: bs.Namespace},
+		Spec:       sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: bs.Name},
+	}
+	r := newTestSnapshotReconciler(bs, pod, snapshot)
+	r.SnapshotRegistry = "registry.internal/snapshots"
+	r.SnapshotExcludeContainers = []string{"egress"}
+	_, err := r.handlePending(ctx, snapshot)
+	require.NoError(t, err)
+	key := client.ObjectKeyFromObject(snapshot)
+	require.NoError(t, r.Get(ctx, key, snapshot))
+	require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, snapshot.Status.Phase)
+	require.NoError(t, r.Delete(ctx, &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: r.getJobName(snapshot), Namespace: bs.Namespace}}))
+
+	// Simulate an edited, unreplayable shard patch while retrying a missing Committing Job.
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(bs), bs))
+	bs.Spec.ShardPatches = []k8sruntime.RawExtension{{Raw: []byte(`{"spec":{"containers":[{"image":"missing-merge-key"}]}}`)}}
+	require.NoError(t, r.Update(ctx, bs))
+
+	_, err = r.handleCommitting(ctx, snapshot)
+	require.NoError(t, err)
+	updated := &sandboxv1alpha1.SandboxSnapshot{}
+	require.NoError(t, r.Get(ctx, key, updated))
+	require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, updated.Status.Phase)
+	failed := findSnapshotCondition(updated.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, "InvalidShardPatch", failed.Reason)
+	jobs := &batchv1.JobList{}
+	require.NoError(t, r.List(ctx, jobs))
+	require.Len(t, jobs.Items, 1)
+	unpause := &jobs.Items[0]
+	assert.Equal(t, r.getUnpauseJobName(snapshot), unpause.Name)
+	assert.Equal(t, string(pod.UID), imageCommitterEnvValue(unpause, "SOURCE_POD_UID"))
+	assert.Equal(t, []string{"unpause", pod.Name, pod.Namespace, "sandbox"}, unpause.Spec.Template.Spec.Containers[0].Args)
+}
+
 func TestSandboxSnapshotHandleCommitting_MissingJobWithoutRecordedTargets(t *testing.T) {
 	ctx := context.Background()
 	snapshot := &sandboxv1alpha1.SandboxSnapshot{

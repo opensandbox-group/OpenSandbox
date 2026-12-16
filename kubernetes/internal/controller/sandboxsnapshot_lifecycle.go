@@ -121,7 +121,7 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 			var shardErr error
 			sourceContainers, shardPatchRaw, shardErr = snapshotSourceContainers(bs, pod)
 			if shardErr != nil {
-				return ctrl.Result{}, r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "InvalidShardPatch", shardErr.Error())
+				return r.failSnapshotWithRecovery(ctx, snapshot, recoveryPodUID, "InvalidShardPatch", shardErr.Error())
 			}
 			if len(bs.Spec.ShardPatches) > 0 {
 				if err := validateSnapshotShardContainers(baseContainers, sourceContainers, shardPatchRaw, excluded, hasBatchSandboxControllerOwner(snapshot)); err != nil {
@@ -1111,13 +1111,17 @@ func hasAnyExcludedContainer(containers []corev1.Container, excluded map[string]
 }
 
 func (r *SandboxSnapshotReconciler) failSnapshotContainerFilter(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot, sourcePodUID, message string) (ctrl.Result, error) {
+	return r.failSnapshotWithRecovery(ctx, snapshot, sourcePodUID, "InvalidSnapshotContainerFilter", message)
+}
+
+func (r *SandboxSnapshotReconciler) failSnapshotWithRecovery(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot, sourcePodUID, reason, message string) (ctrl.Result, error) {
 	if snapshot.Status.Phase == sandboxv1alpha1.SandboxSnapshotPhaseCommitting && len(snapshot.Status.Containers) > 0 && sourcePodUID != "" {
 		if err := r.ensureUnpauseJob(ctx, snapshot, sourcePodUID); err != nil {
 			logf.FromContext(ctx).Error(err, "Failed to create best-effort unpause job")
 		}
 	}
-	if err := r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "InvalidSnapshotContainerFilter", message); err != nil {
-		return ctrl.Result{}, fmt.Errorf("persist snapshot container filter failure: %w", err)
+	if err := r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, reason, message); err != nil {
+		return ctrl.Result{}, fmt.Errorf("persist snapshot failure (%s): %w", reason, err)
 	}
 	return ctrl.Result{}, nil
 }
