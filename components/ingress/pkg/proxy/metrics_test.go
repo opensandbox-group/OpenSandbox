@@ -372,6 +372,7 @@ func TestServeHTTPMetricsWakeRouting(t *testing.T) {
 		responses []resolveAttempt
 		stale     bool
 		terminal  bool
+		notReady  bool
 		status    int
 		outcome   string
 		routing   map[string]uint64
@@ -390,6 +391,12 @@ func TestServeHTTPMetricsWakeRouting(t *testing.T) {
 			routing: map[string]uint64{"success": 2},
 		},
 		{
+			name:      "stale route non-wakeable",
+			responses: []resolveAttempt{{info: fsbInfo("http://127.0.0.1:8080")}}, stale: true, notReady: true,
+			status: http.StatusServiceUnavailable, outcome: "routing_error", forwards: 1,
+			routing: map[string]uint64{"success": 1},
+		},
+		{
 			name:      "wake failure",
 			responses: []resolveAttempt{{err: sandbox.ErrSandboxNotReady}}, terminal: true,
 			status: http.StatusNotFound, outcome: "wake_error",
@@ -405,6 +412,8 @@ func TestServeHTTPMetricsWakeRouting(t *testing.T) {
 			lifecycle := &fakeLifecycle{probes: []sandbox.SandboxProbe{{Phase: sandbox.SandboxPhaseWakeable}, {Phase: sandbox.SandboxPhaseReady}}}
 			if tc.terminal {
 				lifecycle.probes = []sandbox.SandboxProbe{{Phase: sandbox.SandboxPhaseTerminal}}
+			} else if tc.notReady {
+				lifecycle.probes = []sandbox.SandboxProbe{{Phase: sandbox.SandboxPhaseNotReady}}
 			}
 			p := newWakeTestProxy(t, provider, lifecycle, &recordingActivity{}, wake.Config{ParkBudget: time.Second, ParkMax: 8, RetryInterval: time.Millisecond})
 			forwards := 0

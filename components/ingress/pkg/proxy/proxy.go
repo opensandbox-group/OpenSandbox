@@ -272,6 +272,9 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 	}
 	if replay.wakeErr != nil {
 		sw.outcome = "wake_error"
+		if errors.Is(replay.wakeErr, wake.ErrSandboxNotWakeable) {
+			sw.outcome = outcomeRoutingError
+		}
 		if status := httpStatusForWakeErr(replay.wakeErr); status != 0 {
 			writeIngressError(sw, r, replay.wakeErr, status)
 		}
@@ -414,14 +417,14 @@ func (p *Proxy) upstreamResponseObserver(target sandbox.EndpointTarget, expected
 	if target.RouteKind != sandbox.RouteKindFastSandbox {
 		return nil
 	}
-	if _, ok := p.sandboxProvider.(sandbox.EndpointInvalidator); !ok {
-		return nil
-	}
 	return func(response *http.Response) {
-		if response.StatusCode < http.StatusBadRequest || !sandbox.IsStaleFastPathResponse(response.Header) {
+		stale := sandbox.IsStaleFastPathResponse(response.Header)
+		if response.StatusCode < http.StatusBadRequest || (!stale && !sandbox.IsTransientFastPathUpstreamResponse(response.Header)) {
 			return
 		}
-		p.invalidateRoute(target, expected)
+		if stale {
+			p.invalidateRoute(target, expected)
+		}
 		if response.Body != nil {
 			_ = response.Body.Close()
 		}
