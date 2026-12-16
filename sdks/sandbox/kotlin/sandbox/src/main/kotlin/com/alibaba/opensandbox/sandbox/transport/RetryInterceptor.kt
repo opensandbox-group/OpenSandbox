@@ -141,13 +141,16 @@ class RetryInterceptor
                 // `OpenSandbox-Wake: expired` marker proves the request was parked
                 // and never forwarded, so the original request is resent for any
                 // method after waiting per `Retry-After` — budget permitting. A
-                // non-replayable body falls back to the bare-503 rules below.
+                // non-replayable body falls back to the bare-503 rules below. After
+                // a redirect the marker only covers the last hop: the original
+                // request may already have run, so it is not resent.
                 if (
                     policy.wakeRetryEnabled &&
                     !cancelled &&
                     exception == null &&
                     response != null &&
                     isWakeTimeoutResponse(response.code, response.header(WAKE_MARKER_HEADER)) &&
+                    response.priorResponse == null &&
                     bodyReplayable
                 ) {
                     wakeAttemptsUsed += 1

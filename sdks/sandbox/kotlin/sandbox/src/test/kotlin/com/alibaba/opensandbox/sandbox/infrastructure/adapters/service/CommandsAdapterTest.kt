@@ -154,6 +154,24 @@ class CommandsAdapterTest {
     }
 
     @Test
+    fun `run does not resend a stream start that was redirected before the wake answer`() {
+        mockWebServer.enqueue(MockResponse().setResponseCode(303).setHeader("Location", "/elsewhere"))
+        mockWebServer.enqueue(
+            MockResponse()
+                .setResponseCode(503)
+                .setHeader("OpenSandbox-Wake", "expired")
+                .setHeader("Retry-After", "1"),
+        )
+
+        assertThrows<SandboxException> {
+            commandsAdapter.run(RunCommandRequest.builder().command("echo test").build())
+        }
+
+        // The marker only proves the redirected request was not forwarded.
+        assertEquals(2, mockWebServer.requestCount)
+    }
+
+    @Test
     fun `run does not resend a stream start the gateway forwarded`() {
         mockWebServer.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "1"))
 
