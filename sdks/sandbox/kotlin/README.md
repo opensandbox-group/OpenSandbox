@@ -190,7 +190,7 @@ sandbox.commands().run(request);
 
 ### 4. Comprehensive File Operations
 
-Manage files and directories, including read, write, list, delete, and search.
+Manage files and directories, including read, write, list, delete, search, and watch.
 
 ```java
 // 1. Write file
@@ -217,6 +217,17 @@ files.forEach(f -> System.out.println("Found: " + f.getPath()));
 
 // 4. Delete file
 sandbox.files().deleteFiles(List.of("/tmp/hello.txt"));
+```
+
+To follow changes under a directory, `watch` returns once the watch is live and calls the handler for each event on a background thread. `await()` returns when the directory itself is removed or moved away, and throws when execd reports an error or the stream breaks. Closing the watch stops it. A watch is never resumed, so after it ends, rescan and watch again.
+
+```java
+try (FilesystemWatch watch = sandbox.files().watch(
+        "/tmp",
+        WatchOptions.builder().recursive(true).build(),
+        event -> System.out.println(event.getType() + " " + event.getPath()))) {
+    watch.await();
+}
 ```
 
 ### 5. Snapshots

@@ -16,13 +16,18 @@
 
 package com.alibaba.opensandbox.sandbox.domain.services
 
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxError
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxException
+import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.OutputHandler
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.ContentReplaceEntry
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.ContentReplaceResult
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.EntryInfo
+import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.FilesystemEvent
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.MoveEntry
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.ReadBytesResponse
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.SearchEntry
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.SetPermissionEntry
+import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.WatchOptions
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.WriteEntry
 import java.io.InputStream
 import java.util.Collections
@@ -306,6 +311,59 @@ interface Filesystem {
      * @throws SandboxException if the operation fails
      */
     fun readFileInfo(paths: List<String>): Map<String, EntryInfo>
+
+    /**
+     * Watches a directory for changes.
+     *
+     * Returns once the watch is live. [handler] then receives every event, starting
+     * with `init`, on a background thread, one at a time. The watch ends when the
+     * directory itself is removed or moved away, when execd sends an `error` event,
+     * when the stream breaks, when [handler] throws, or on [FilesystemWatch.close].
+     * It is never resumed, because events in the gap would be lost unseen: after it
+     * ends, rescan and watch again.
+     *
+     * @param path Directory to watch
+     * @param options Whether to watch subdirectories and which changes to deliver
+     * @param handler Receives each event
+     * @return A handle to wait for the end of the watch or to stop it
+     * @throws SandboxException if the watch cannot be started
+     */
+    fun watch(
+        path: String,
+        options: WatchOptions,
+        handler: OutputHandler<FilesystemEvent>,
+    ): FilesystemWatch {
+        throw UnsupportedOperationException("The filesystem adapter does not support watching")
+    }
+
+    /**
+     * Watches [path] without its subdirectories, delivering every kind of change.
+     *
+     * Equivalent to: `watch(path, WatchOptions.builder().build(), handler)`
+     */
+    fun watch(
+        path: String,
+        handler: OutputHandler<FilesystemEvent>,
+    ): FilesystemWatch {
+        return watch(path, WatchOptions.builder().build(), handler)
+    }
+}
+
+/** A running filesystem watch, returned by [Filesystem.watch]. */
+interface FilesystemWatch : AutoCloseable {
+    /**
+     * Blocks until the watch ends.
+     *
+     * Returns normally when the watched directory was removed or moved away, or after
+     * [close]. Otherwise throws a [SandboxException] with
+     * [SandboxError.FILESYSTEM_WATCH_FAILED] when execd ended the watch with an
+     * `error` event, or [SandboxError.FILESYSTEM_WATCH_INTERRUPTED] when the stream
+     * ended for any other reason. An exception thrown by the handler is rethrown as is.
+     */
+    fun await()
+
+    /** Stops the watch. A handler call already running is allowed to finish. */
+    override fun close()
 }
 
 /** Filesystem capability for requests scoped to an explicit Linux identity. */
