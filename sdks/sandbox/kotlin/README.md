@@ -219,7 +219,7 @@ files.forEach(f -> System.out.println("Found: " + f.getPath()));
 sandbox.files().deleteFiles(List.of("/tmp/hello.txt"));
 ```
 
-To follow changes under a directory, `watch` returns once the watch is live and calls the handler for each event on a background thread. `await()` returns when the directory itself is removed or moved away, and throws when execd reports an error or the stream breaks. Closing the watch stops it. A watch is never resumed, so after it ends, rescan and watch again.
+`watch` follows changes under a directory. See [File Operations](../../../docs/sdks/kotlin.md#file-operations) for how a watch ends.
 
 ```java
 try (FilesystemWatch watch = sandbox.files().watch(
