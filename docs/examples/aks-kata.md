@@ -73,8 +73,8 @@ helm upgrade opensandbox-controller ./manifests/charts/controller -n opensandbox
 
 To persist agent workspaces or share datasets across Kata microVM sandboxes (`runtimeClassName: kata-vm-isolation`), standard pods, and warm `Pool` pods on AKS, mount a `ReadWriteMany` PVC backed by the built-in Azure Files CSI driver (`file.csi.azure.com`) over NFS 4.1.
 
-- **Mode 1 & warm `Pool` mounts**: Pre-create a single `ReadWriteMany` Azure Files PVC and mount it directly in `Pool.spec.template.spec.volumes` or per sandbox (optionally with `subPath` per tenant/session).
-- **Mode 2 server-managed PVCs (`createIfNotExists=True`)**: Note that `examples/aks-kata/server-values.yaml` sets `[storage].volume_default_size = "1Gi"`. Azure Files `PremiumV2_LRS` rounds smaller requests up to `32Gi` and `Premium_LRS` requires at least `100Gi`, so set `volume_default_size` (for example, `"100Gi"`) or pass `storage` explicitly when provisioning Azure Files PVCs through the server.
+- **Mode 1 (bring-your-own PVC) & warm `Pool` mounts**: Pre-create a single `ReadWriteMany` Azure Files PVC and mount it directly in `Pool.spec.template.spec.volumes` or per sandbox (optionally with `subPath` per tenant/session).
+- **Mode 2 (server-managed PVCs, `createIfNotExists=True`)**: Note that `examples/aks-kata/server-values.yaml` sets `[storage].volume_default_size = "1Gi"`. Azure Files `PremiumV2_LRS` rounds smaller requests up to `32Gi` and `Premium_LRS` requires at least `100Gi`, so set `volume_default_size` (for example, `"100Gi"`) or pass `storage` explicitly when provisioning Azure Files PVCs through the server.
 
 See [Kubernetes PVC Volume Mount — AKS with Azure Files](/examples/kubernetes-pvc-volume-mount#example-aks-with-azure-files) for the full `StorageClass`, `PersistentVolumeClaim`, and pre-mounted `Pool` YAML manifests.
 
