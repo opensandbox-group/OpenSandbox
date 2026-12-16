@@ -32,7 +32,6 @@ from abc import ABC, abstractmethod
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
-import inspect
 import logging
 from threading import Event, Lock, Thread
 import time
@@ -62,6 +61,7 @@ from opensandbox_server.services.snapshot_runtime import (
     SnapshotRuntimePreflightError,
     SnapshotRuntimeStatus,
     SnapshotRuntimeUnsupportedError,
+    invoke_snapshot_runtime_delete,
     is_snapshot_source_state_supported,
     normalize_snapshot_mode,
 )
@@ -417,6 +417,18 @@ class PersistedSnapshotService(SnapshotService):
                 detail={
                     "code": "SNAPSHOT::INVALID_STATE",
                     "message": f"Snapshot {snapshot_id} is still being created and cannot be deleted",
+                },
+            )
+
+        # Fast-reject before flipping the DB row to DELETING so an already
+        # in-flight restore does not expose a transient DELETING state (mutual
+        # 409) to other concurrent restores; re-check after CAS to close the race.
+        if has_inflight_snapshot_restore(snapshot_id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "SNAPSHOT::DELETE_CONFLICT",
+                    "message": "snapshot image cannot be deleted due to a conflict",
                 },
             )
 
@@ -1052,25 +1064,13 @@ class PersistedSnapshotService(SnapshotService):
         source_sandbox_id: str | None,
         restore_config: SnapshotRestoreConfig | None = None,
     ) -> None:
-        delete_fn = self._snapshot_runtime.delete_snapshot
-        params = inspect.signature(delete_fn).parameters
-        accepts_restore_config = "restore_config" in params or any(
-            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
-        )
-        if accepts_restore_config:
-            delete_fn(
-                snapshot_id,
-                image=image,
-                namespace=namespace,
-                source_sandbox_id=source_sandbox_id,
-                restore_config=restore_config,
-            )
-            return
-        delete_fn(
+        invoke_snapshot_runtime_delete(
+            self._snapshot_runtime,
             snapshot_id,
             image=image,
             namespace=namespace,
             source_sandbox_id=source_sandbox_id,
+            restore_config=restore_config,
         )
 
     def _retire_runtime_snapshot_cr(self, record: SnapshotRecord) -> None:
