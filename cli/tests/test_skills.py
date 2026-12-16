@@ -544,6 +544,7 @@ class TestSkillCliAlignment:
         metrics_cmd = _command(["sandbox", "metrics"])
         template_group = _command(["template"])
         snapshot_group = _command(["snapshot"])
+        snapshot_create_cmd = _command(["snapshot", "create"])
 
         assert {
             "-i", "--image", "-t", "--timeout", "--entrypoint", "--network-policy-file",
@@ -557,6 +558,7 @@ class TestSkillCliAlignment:
         assert {"create", "get", "list", "delete"} <= set(template_group.commands)
         assert isinstance(snapshot_group, Group)
         assert {"create", "get", "list", "delete"} <= set(snapshot_group.commands)
+        assert {"--name", "--mode", "-o", "--output"} <= _option_names(snapshot_create_cmd)
 
     def test_file_operations_skill_matches_file_cli(self) -> None:
         expected_subcommands = {
