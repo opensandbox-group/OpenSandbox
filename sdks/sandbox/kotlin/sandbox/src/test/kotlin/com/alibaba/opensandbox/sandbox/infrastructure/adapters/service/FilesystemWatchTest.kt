@@ -181,6 +181,22 @@ class FilesystemWatchTest {
     }
 
     @Test
+    fun `ends normally when the connection drops after the watched directory went`() {
+        server.enqueue(
+            streamResponse(
+                """{"type":"init","path":"/w","timestamp":1}""",
+                """{"type":"remove","path":"/w","timestamp":2}""",
+                // The connection drops halfway through this one.
+                """{"type":"remove","path":"/w/${"a".repeat(4096)}","timestamp":3}""",
+            ).setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY),
+        )
+
+        adapter.watch("/w") { received += it }.await()
+
+        assertEquals(listOf("init", "remove"), received.map { it.type })
+    }
+
+    @Test
     fun `reports a truncated event as interrupted`() {
         server.enqueue(
             MockResponse()

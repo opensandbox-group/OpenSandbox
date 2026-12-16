@@ -94,7 +94,7 @@ internal class FilesystemWatchStream(
         var root: String? = null
         var rootGone = false
         while (true) {
-            val event = nextEvent(events) ?: break
+            val event = nextEvent(events, rootGone) ?: break
             if (closed) {
                 return
             }
@@ -113,15 +113,20 @@ internal class FilesystemWatchStream(
         }
     }
 
-    /** The next event, or null at the end of the stream or once the watch is closed. */
-    private fun nextEvent(events: Iterator<FilesystemEvent>): FilesystemEvent? =
+    /**
+     * The next event, or null at the end of the stream. A stream that breaks after
+     * the watched directory went or the watch was closed loses nothing, so it ends quietly too.
+     */
+    private fun nextEvent(
+        events: Iterator<FilesystemEvent>,
+        rootGone: Boolean,
+    ): FilesystemEvent? =
         try {
             if (events.hasNext()) events.next() else null
         } catch (e: IOException) {
-            if (closed) null else throw watchInterrupted(e)
+            if (closed || rootGone) null else throw watchInterrupted(e)
         } catch (e: SandboxException) {
-            // A frame that does not decode no longer matters once the watch is closed.
-            if (closed) null else throw e
+            if (closed || rootGone) null else throw e
         }
 
     private fun readEvents(response: Response): Sequence<FilesystemEvent> {
