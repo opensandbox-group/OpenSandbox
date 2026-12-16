@@ -14,6 +14,8 @@
 
 """Request validation failures use the spec's 400 ErrorResponse on every route."""
 
+from unittest.mock import patch
+
 import pytest
 from fastapi import FastAPI, Header
 from fastapi.exceptions import RequestValidationError
@@ -38,6 +40,45 @@ def _assert_invalid_parameter(response, message: str) -> None:
     assert response.status_code == 400
     assert response.headers["content-type"] == "application/json"
     assert response.json() == {"code": INVALID_PARAMETER, "message": message}
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{}, {"json": {}}, {"json": {"timeout": None}}],
+    ids=["no-body", "empty-object", "null-timeout"],
+)
+def test_resume_uses_existing_behavior_without_explicit_timeout(client, auth_headers, kwargs):
+    with patch("opensandbox_server.api.lifecycle.sandbox_service.resume_sandbox") as resume:
+        response = client.post("/v1/sandboxes/sbx-001/resume", headers=auth_headers, **kwargs)
+
+    assert response.status_code == 202
+    resume.assert_called_once_with("sbx-001")
+
+
+@pytest.mark.parametrize(
+    ("body", "error_code"),
+    [
+        ('{"timeout":3600}', "SANDBOX::API_NOT_SUPPORTED"),
+        ('{"timeout":0}', INVALID_PARAMETER),
+        ('{"timeout":-5}', INVALID_PARAMETER),
+        ('{"timeout":1.5}', INVALID_PARAMETER),
+        ('{"timeout":"3600"}', INVALID_PARAMETER),
+        ('{"timeout":true}', INVALID_PARAMETER),
+        ('{"timeout":9223372036854775808}', INVALID_PARAMETER),
+        ('{"timeout":', INVALID_PARAMETER),
+    ],
+)
+def test_resume_rejects_unsupported_or_invalid_timeout(client, auth_headers, body, error_code):
+    with patch("opensandbox_server.api.lifecycle.sandbox_service.resume_sandbox") as resume:
+        response = client.post(
+            "/v1/sandboxes/sbx-001/resume",
+            content=body,
+            headers={**auth_headers, "Content-Type": "application/json"},
+        )
+
+    assert response.status_code == 400
+    assert response.json()["code"] == error_code
+    resume.assert_not_called()
 
 
 @pytest.mark.parametrize(

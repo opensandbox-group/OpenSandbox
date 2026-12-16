@@ -112,6 +112,8 @@ def _find_condition(
 class AgentSandboxProvider(WorkloadProvider):
     """Workload provider for agent-sandbox Sandbox CRDs."""
 
+    expiration_field = "shutdownTime"
+
     def __init__(
         self,
         k8s_client: K8sClient,
@@ -300,10 +302,11 @@ class AgentSandboxProvider(WorkloadProvider):
                     logger.warning(f"Failed to rollback Sandbox {sandbox_id}: {del_exc}")
                 raise
 
-        if egress_signing_private_pem and egress_settings is not None:
+        if egress_signing_private_pem and egress_settings is not None and egress_settings.signing_kid:
             signing_secret = build_egress_signing_secret(
                 sandbox_id=sandbox_id,
                 private_pem=egress_signing_private_pem,
+                kid=egress_settings.signing_kid,
                 owner_uid=created["metadata"]["uid"],
                 owner_name=created["metadata"]["name"],
                 owner_api_version=f"{self.group}/{self.version}",
@@ -506,27 +509,6 @@ class AgentSandboxProvider(WorkloadProvider):
             label_selector=label_selector,
         )
 
-    def update_expiration(self, sandbox_id: str, namespace: str, expires_at: datetime) -> None:
-        """Patch the Sandbox CRD shutdownTime field."""
-        sandbox = self.get_workload(sandbox_id, namespace)
-        if not sandbox:
-            raise Exception(f"Sandbox for sandbox {sandbox_id} not found")
-
-        body = {
-            "spec": {
-                "shutdownTime": expires_at.isoformat(),
-            }
-        }
-
-        self.k8s_client.patch_custom_object(
-            group=self.group,
-            version=self.version,
-            namespace=namespace,
-            plural=self.plural,
-            name=sandbox["metadata"]["name"],
-            body=body,
-        )
-
     def get_expiration(self, workload: Dict[str, Any]) -> Optional[datetime]:
         """Parse shutdownTime from Sandbox CRD spec."""
         spec = workload.get("spec", {})
@@ -553,6 +535,8 @@ class AgentSandboxProvider(WorkloadProvider):
         sandbox = self.get_workload(sandbox_id, namespace)
         if not sandbox:
             raise ValueError(f"Sandbox '{sandbox_id}' not found")
+        if (sandbox.get("metadata") or {}).get("deletionTimestamp"):
+            raise ValueError("Cannot pause: sandbox is being deleted")
 
         state = self.get_status(sandbox)["state"]
 
@@ -599,6 +583,7 @@ class AgentSandboxProvider(WorkloadProvider):
             secret = build_egress_signing_secret(
                 sandbox_id=sandbox_id,
                 private_pem=material.private_pem,
+                kid=material.kid,
                 owner_uid=metadata["uid"],
                 owner_name=metadata["name"],
                 owner_api_version=f"{self.group}/{self.version}",
@@ -609,7 +594,6 @@ class AgentSandboxProvider(WorkloadProvider):
             rotation_patch = build_egress_signing_rotation_patch(
                 sandbox,
                 "podTemplate",
-                new_kid=material.kid,
                 new_jwk_json=material.jwk_json,
                 new_secret_name=new_secret_name,
             )

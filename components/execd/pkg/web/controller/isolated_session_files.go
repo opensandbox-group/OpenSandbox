@@ -100,6 +100,14 @@ func (c *IsolatedSessionController) SearchFiles() {
 		c.RespondError(http.StatusBadRequest, model.ErrorCodeMissingQuery, "missing query parameter 'path'")
 		return
 	}
+	if _, err := mv.Stat(path); err != nil {
+		if os.IsNotExist(err) {
+			c.RespondError(http.StatusNotFound, model.ErrorCodeFileNotFound, err.Error())
+		} else {
+			c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
+		}
+		return
+	}
 
 	pattern := c.ctx.Query("pattern")
 	if pattern == "" {
@@ -216,19 +224,6 @@ func (c *IsolatedSessionController) DownloadFile() {
 
 	c.ctx.Header("Content-Type", "application/octet-stream")
 	c.ctx.Header("Content-Disposition", formatContentDisposition(filepath.Base(filePath)))
-	c.ctx.Header("Content-Length", strconv.FormatInt(fileInfo.Size(), 10))
-
-	if len(ranges) == 1 {
-		r := ranges[0]
-		c.ctx.Status(http.StatusPartialContent)
-		c.ctx.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", r.start, r.start+r.length-1, fileInfo.Size()))
-		c.ctx.Header("Content-Length", strconv.FormatInt(r.length, 10))
-
-		_, _ = f.Seek(r.start, io.SeekStart)
-		_, _ = io.CopyN(c.ctx.Writer, f, r.length)
-		return
-	}
-
 	if len(ranges) > 1 {
 		request = request.Clone(request.Context())
 		request.Header.Del("Range")
@@ -462,18 +457,23 @@ func (c *IsolatedSessionController) ReplaceContent() {
 			return
 		}
 		// The overlay view reports a lower-layer symlink without following it;
-		// the read below goes through it as before.
+		// readRegularFile below goes through it. Checking here first keeps a
+		// FIFO from blocking the open.
 		if mode := info.Mode().Type(); mode != 0 && mode != os.ModeSymlink {
 			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
 				fmt.Sprintf("path is not a regular file: %s", file))
 			return
 		}
 
-		data, err := mv.ReadFile(file)
+		data, perm, err := readRegularFile(mv, file)
 		if err != nil {
-			if os.IsNotExist(err) {
+			switch {
+			case os.IsNotExist(err):
 				c.RespondError(http.StatusNotFound, model.ErrorCodeFileNotFound, err.Error())
-			} else {
+			case errors.Is(err, errNotRegularFile):
+				c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
+					fmt.Sprintf("path is not a regular file: %s", file))
+			default:
 				c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
 			}
 			return
@@ -487,7 +487,7 @@ func (c *IsolatedSessionController) ReplaceContent() {
 		}
 
 		newContent := strings.ReplaceAll(contentStr, item.Old, item.New)
-		if err := mv.WriteFile(file, []byte(newContent), info.Mode().Perm()); err != nil {
+		if err := mv.WriteFile(file, []byte(newContent), perm); err != nil {
 			c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
 			return
 		}
@@ -498,6 +498,28 @@ func (c *IsolatedSessionController) ReplaceContent() {
 	} else {
 		c.RespondSuccess(nil)
 	}
+}
+
+var errNotRegularFile = errors.New("not a regular file")
+
+// readRegularFile reads a file through the view and returns its permission
+// bits. Opening follows a symbolic link, so the bits are the target's rather
+// than the link's 0777.
+func readRegularFile(mv vfs.FS, file string) ([]byte, os.FileMode, error) {
+	f, err := mv.Open(file)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, 0, errNotRegularFile
+	}
+	data, err := io.ReadAll(f)
+	return data, info.Mode().Perm(), err
 }
 
 func (c *IsolatedSessionController) MakeDirs() {

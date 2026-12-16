@@ -124,10 +124,13 @@ if (ready.Status.State != "Ready")
     throw new InvalidOperationException($"Snapshot failed: {ready.Status.State} ({ready.Status.Reason})");
 ```
 
-:::
+```bash [CLI (osb)]
+osb snapshot create <sandbox-id> --name workspace-baseline --mode rootfsOnly -o json
 
-::: info CLI Support
-`osb snapshot create` currently uses the default `full` mode, so create `rootfsOnly` snapshots via an SDK. You can inspect and restore `rootfsOnly` snapshots with `osb snapshot get` and `osb sandbox create --snapshot-id`.
+# Repeat until status.state is Ready
+osb snapshot get <snapshot-id> -o json
+```
+
 :::
 
 ## 2. Boot a New Sandbox from the Snapshot
@@ -136,7 +139,7 @@ Pass `snapshotId` when creating a sandbox (mutually exclusive with `image` and `
 
 On [Resource-Aware Scheduling](/guides/resource-aware-scheduling) pools, you can either **inherit** the CPU/memory recorded in the snapshot or **override** one or both dimensions (`LegacySlot` pools always enforce the pool's fixed slot resources):
 
-- Because SDKs send client-side default CPU/memory (`cpu: "1"`, `memory: "2Gi"`) when resource limits are omitted, explicitly enable snapshot resource inheritance (`inherit_snapshot_resources=True` in Python, `inheritSnapshotResources: true` in TypeScript/Go/C#, `rootfsSnapshot(id)` in Kotlin, or `--inherit-snapshot-resources` in `osb`) when you want the snapshot's recorded sizing.
+- Because SDKs send client-side default CPU/memory (`cpu: "1"`, `memory: "2Gi"`) when resource limits are omitted, explicitly enable snapshot resource inheritance (`inherit_snapshot_resources=True` in Python, `inheritSnapshotResources: true` in TypeScript, `InheritSnapshotResources` in Go and C#, `rootfsSnapshot(id)` in Kotlin, or `--inherit-snapshot-resources` in `osb`) when you want the snapshot's recorded sizing.
 - If you pass a partial resource map (for example, overriding only `memory`), omitted CPU/memory dimensions automatically inherit from the snapshot.
 
 ::: code-group

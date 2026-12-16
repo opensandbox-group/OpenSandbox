@@ -206,9 +206,10 @@ type DensityTierRow struct {
 type LeakAudit struct {
 	Passed                 bool           `json:"passed"`
 	Incomplete             bool           `json:"incomplete,omitempty"`
-	HostOOMKills           int            `json:"host_oom_kills"`
-	PodCgroupOOMKills      int            `json:"pod_cgroup_oom_kills"`
-	ResidualSandboxCRs     int            `json:"residual_sandbox_crs"`
+	HostOOMKills            int            `json:"host_oom_kills"`
+	PodCgroupOOMKills       int            `json:"pod_cgroup_oom_kills"`
+	ExpectedSandboxOOMKills int            `json:"expected_sandbox_oom_kills,omitempty"`
+	ResidualSandboxCRs      int            `json:"residual_sandbox_crs"`
 	ResidualSnapshotCRs    int            `json:"residual_snapshot_crs"`
 	StuckDeletingSlots     int            `json:"stuck_deleting_slots"`
 	AdmissionSlotsByState  map[string]int `json:"admission_slots_by_state,omitempty"`

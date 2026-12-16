@@ -651,13 +651,19 @@ failure_dump() {
 	fi
 	{
 		echo "=== fast-sandbox-env failure: $task ($(date -u +%FT%TZ)) ==="
-		env | grep -E '^(KIND_(CLUSTER|SINGLE|RETAIN|NODE_IMAGE)=|FSB_DIR=|SBX_IMAGE=|IMG_[A-Z_]+=|EGRESS_(IMAGE|INTERCEPTION_MODE)=|EXECD=|WORK=|POOL_(NAME|MODE|MIN|MAX)=|INGRESS_IMAGE=|WARM_IMAGES=|XFS_(STATEROOT|SIZE)=|RUSTFS_(IMAGE|PORT|CONSOLE_PORT|BUCKET|CONTAINER|DATA|ENDPOINT)=|RC_IMAGE=|OCI_STACK=|MITM_(CA_SECRET|CA_DIR|ECHO_CONTAINER|ECHO_DOMAIN)=)' || true
+		env | grep -E '^(KIND_(CLUSTER|SINGLE|RETAIN|NODE_IMAGE)=|FSB_DIR=|SBX_IMAGE=|IMG_[A-Z_]+=|EGRESS_(IMAGE|INTERCEPTION_MODE)=|EXECD=|WORK=|POOL_(NAME|MODE|MIN|MAX)=|INGRESS_IMAGE=|WARM_IMAGES=|XFS_(STATEROOT|SIZE|MIN_FREE_GIB)=|RUSTFS_(IMAGE|PORT|CONSOLE_PORT|BUCKET|CONTAINER|DATA|ENDPOINT)=|RC_IMAGE=|OCI_STACK=|MITM_(CA_SECRET|CA_DIR|ECHO_CONTAINER|ECHO_DOMAIN)=)' || true
 		echo "--- fast-sandbox checkout ---"
 		git -C "$FSB_DIR" rev-parse HEAD 2>&1 || true
 		echo "--- kind-create.log (tail) ---"
 		tail -40 "$LOGS_DIR/kind-create.log" 2>&1 || true
 		echo "--- nodes ---"
 		kubectl get nodes -o wide 2>&1 || true
+		echo "--- node readiness & labels (FirecrackerReady + scheduling labels) ---"
+		kubectl get nodes -o json 2>/dev/null \
+			| jq -r '.items[] | {name: .metadata.name, labels: (.metadata.labels // {} | with_entries(select(.key | startswith("sandbox.fast.io/") or startswith("fast-sandbox.io/")))), firecrackerReady: ([.status.conditions[]? | select(.type == "FirecrackerReady") | {status, reason, message, lastTransitionTime}] | first), pressures: [.status.conditions[]? | select(.type != "Ready" and .type != "FirecrackerReady" and .status != "False") | {type, status, reason, message}]}' 2>&1 || true
+		echo "--- StateRoot disk usage ---"
+		df -h "$XFS_MOUNT_POINT" 2>&1 || true
+		findmnt -o TARGET,SOURCE,FSTYPE,OPTIONS "$XFS_MOUNT_POINT" 2>&1 || true
 		echo "--- pods ---"
 		kubectl get pods -n "$NS" -o wide 2>&1 || true
 		echo "--- controller logs (tail) ---"
@@ -1066,7 +1072,10 @@ build_images() {
 
 XFS_STATEROOT="${XFS_STATEROOT:-1}"
 XFS_LOOP_FILE="${XFS_LOOP_FILE:-$WORK/fast-sandbox.img}"
-XFS_SIZE="${XFS_SIZE:-24G}"
+# Both Kind nodes share this sparse XFS mount while hostready enforces a 10GiB
+# free-space floor; 48G leaves headroom for native + overlaybd templates, DART
+# caches, and snapshots without tripping the 5-minute readiness recheck.
+XFS_SIZE="${XFS_SIZE:-48G}"
 XFS_MOUNT_POINT="${XFS_MOUNT_POINT:-/var/lib/fast-sandbox}"
 
 ensure_xfsprogs() {
@@ -1123,7 +1132,8 @@ stateroot_xfs_up() {
 }
 
 # Purge per-node runtime caches in the mounted StateRoot (shared by down()
-# and the reuse branch of stateroot_xfs_up); snapshots/ leaks across runs.
+# and the reuse branch of stateroot_xfs_up); snapshots/ and overlaybd/ leak
+# across runs when left behind on a reused filesystem.
 stateroot_scrub() {
 	local node_dir
 	for node_dir in "$XFS_MOUNT_POINT"/*/; do
@@ -1133,7 +1143,11 @@ stateroot_scrub() {
 			"${node_dir}firecracker/agent" \
 			"${node_dir}firecracker/jails" \
 			"${node_dir}firecracker/cache" \
-			"${node_dir}firecracker/snapshots" 2>/dev/null || true
+			"${node_dir}firecracker/snapshots" \
+			"${node_dir}firecracker/overlaybd" \
+			"${node_dir}firecracker/oci" \
+			"${node_dir}firecracker/sandboxes" \
+			"${node_dir}firecracker/native-attempts" 2>/dev/null || true
 	done
 }
 
@@ -1141,11 +1155,39 @@ stateroot_scrub() {
 stateroot_free_gib() {
 	df -BG --output=avail "$XFS_MOUNT_POINT" 2>/dev/null | tail -1 | tr -dc '0-9' || echo 0
 }
-XFS_MIN_FREE_GIB="${XFS_MIN_FREE_GIB:-12}"
+XFS_MIN_FREE_GIB="${XFS_MIN_FREE_GIB:-28}"
+
+# True when $XFS_MOUNT_POINT is an XFS mount backed by $XFS_LOOP_FILE,
+# including a loop device whose backing file was unlinked while still mounted.
+stateroot_xfs_is_loop_mount() {
+	local fstype src backing
+	fstype="$(findmnt -no FSTYPE "$XFS_MOUNT_POINT" 2>/dev/null || true)"
+	[[ "$fstype" == "xfs" ]] || return 1
+	src="$(findmnt -no SOURCE "$XFS_MOUNT_POINT" 2>/dev/null || true)"
+	[[ -n "$src" ]] || return 1
+	if [[ "$src" == "$XFS_LOOP_FILE" ]]; then
+		return 0
+	fi
+	[[ "$src" == /dev/loop* ]] || return 1
+	if command -v losetup >/dev/null 2>&1; then
+		if sudo_ losetup -l -n -O NAME -j "$XFS_LOOP_FILE" 2>/dev/null | grep -Fxq "$src"; then
+			return 0
+		fi
+		backing="$(sudo_ losetup -l -n -O BACK-FILE "$src" 2>/dev/null | head -n 1 || true)"
+		backing="${backing% (deleted)}"
+		[[ "$backing" == "$XFS_LOOP_FILE" ]] && return 0
+	fi
+	if [[ -r "/sys/block/${src#/dev/}/loop/backing_file" ]]; then
+		backing="$(cat "/sys/block/${src#/dev/}/loop/backing_file" 2>/dev/null || true)"
+		backing="${backing% (deleted)}"
+		[[ "$backing" == "$XFS_LOOP_FILE" ]] && return 0
+	fi
+	return 1
+}
 
 stateroot_xfs_down() {
 	[[ "$XFS_STATEROOT" == 1 ]] || return 0
-	if findmnt -no SOURCE "$XFS_MOUNT_POINT" 2>/dev/null | grep -q "$(basename "$XFS_LOOP_FILE")"; then
+	if stateroot_xfs_is_loop_mount; then
 		log "unmounting XFS StateRoot $XFS_MOUNT_POINT"
 		sudo_ umount "$XFS_MOUNT_POINT"
 	fi
@@ -4730,9 +4772,22 @@ rootfs_only_verify() {
 	fi
 	# Durability, not scheme: an OCI-backed sandbox publishes even a Full
 	# pause checkpoint through publishOCISnapshot() (oci:// ref); the native
-	# store would be s3://. Both mean the checkpoint is durable.
-	local checkpoint_ref
-	checkpoint_ref="$(kubectl_get "sandbox/$restore_id" '{.status.runtime.checkpoint.manifestRef}' 2>/dev/null)"
+	# store would be s3://. Server reports Paused during background OCI
+	# Publishing (oci-provisional:// ref), so poll until remote publication
+	# commits the durable manifestRef.
+	local checkpoint_ref checkpoint_attempt=0
+	while :; do
+		checkpoint_ref="$(kubectl_get "sandbox/$restore_id" '{.status.runtime.checkpoint.manifestRef}' 2>/dev/null || true)"
+		if [[ "$checkpoint_ref" == "s3://"* || "$checkpoint_ref" == "oci://"* ]]; then
+			break
+		fi
+		if [[ "$checkpoint_ref" != "oci-provisional://"* && -n "$checkpoint_ref" ]]; then
+			break
+		fi
+		checkpoint_attempt=$((checkpoint_attempt + 1))
+		(( checkpoint_attempt >= 120 )) && break
+		sleep 1
+	done
 	[[ "$checkpoint_ref" == "s3://"* || "$checkpoint_ref" == "oci://"* ]] \
 		|| fail "pause of the cold-booted sandbox recorded no durable checkpoint (manifestRef: ${checkpoint_ref:-<none>})"
 	pass "pause on the cold-booted descendant: full checkpoint durable, route released"

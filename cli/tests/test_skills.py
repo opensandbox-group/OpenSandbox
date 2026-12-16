@@ -23,6 +23,7 @@ from typing import cast
 import pytest
 from click import Command, Group, Option
 from click.testing import CliRunner
+from opensandbox.models.sandboxes import NetworkRule
 
 from opensandbox_cli.commands.skills import _TARGETS, TargetConfig, skills_group
 from opensandbox_cli.main import cli
@@ -127,6 +128,28 @@ class TestSkillsCommands:
         content = dest.read_text(encoding="utf-8")
         assert content.startswith("---\nname: sandbox-troubleshooting")
         assert "# OpenSandbox Sandbox Troubleshooting" in content
+
+    def test_installed_network_egress_rules_file_example_is_valid(
+        self,
+        runner: CliRunner,
+        isolated_skill_targets: None,
+        tmp_path: Path,
+    ) -> None:
+        result = runner.invoke(
+            skills_group,
+            ["install", "network-egress", "--target", "codex", "--scope", "project"],
+        )
+        assert result.exit_code == 0
+        content = (tmp_path / ".codex" / "skills" / "network-egress" / "SKILL.md").read_text(
+            encoding="utf-8"
+        )
+        assert "--rules-file rules.json -o json" in content
+        assert "do not combine it with `--rule`" in content
+        assert "do not assume IP or CIDR targets are supported" not in content
+        example = content.split("```json\n", 1)[1].split("\n```", 1)[0]
+        rules = [NetworkRule.model_validate(rule) for rule in json.loads(example)]
+        assert rules and all(rule.ports for rule in rules)
+        assert any(rule.target is None for rule in rules)
 
     def test_install_reports_already_present_without_prompt(
         self,
@@ -521,6 +544,7 @@ class TestSkillCliAlignment:
         metrics_cmd = _command(["sandbox", "metrics"])
         template_group = _command(["template"])
         snapshot_group = _command(["snapshot"])
+        snapshot_create_cmd = _command(["snapshot", "create"])
 
         assert {
             "-i", "--image", "-t", "--timeout", "--entrypoint", "--network-policy-file",
@@ -534,6 +558,7 @@ class TestSkillCliAlignment:
         assert {"create", "get", "list", "delete"} <= set(template_group.commands)
         assert isinstance(snapshot_group, Group)
         assert {"create", "get", "list", "delete"} <= set(snapshot_group.commands)
+        assert {"--name", "--mode", "-o", "--output"} <= _option_names(snapshot_create_cmd)
 
     def test_file_operations_skill_matches_file_cli(self) -> None:
         expected_subcommands = {
@@ -548,7 +573,8 @@ class TestSkillCliAlignment:
             _command(["file", "write"])
         )
         assert {"-p", "--pattern", "-o", "--output"} <= _option_names(_command(["file", "search"]))
-        assert {"--mode", "--owner", "--group", "-o", "--output"} <= _option_names(_command(["file", "chmod"]))
+        for command in ("mkdir", "chmod"):
+            assert {"--mode", "--owner", "--group", "-o", "--output"} <= _option_names(_command(["file", command]))
         assert {"--old", "--new", "-o", "--output"} <= _option_names(_command(["file", "replace"]))
 
     def test_network_egress_and_diagnostics_skills_match_cli(self) -> None:
@@ -556,7 +582,7 @@ class TestSkillCliAlignment:
         diag_logs_cmd = _command(["diagnostics", "logs"])
         diag_events_cmd = _command(["diagnostics", "events"])
 
-        assert {"--rule", "-o", "--output"} <= _option_names(patch_cmd)
+        assert {"--rule", "--rules-file", "-o", "--output"} <= _option_names(patch_cmd)
         assert {"--scope", "-s", "-o", "--output"} <= _option_names(diag_logs_cmd)
         assert {"--scope", "-s", "-o", "--output"} <= _option_names(diag_events_cmd)
 

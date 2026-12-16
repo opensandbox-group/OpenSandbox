@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import click
 from opensandbox.models.sandboxes import SnapshotFilter
 
@@ -37,22 +39,38 @@ def snapshot_group(ctx: click.Context) -> None:
 @snapshot_group.command("create")
 @click.argument("sandbox_id")
 @click.option("--name", default=None, help="Optional snapshot name.")
+@click.option(
+    "--mode",
+    type=click.Choice(["full", "rootfsOnly"]),
+    default=None,
+    help=(
+        "What the snapshot persists. 'full' (server default) is the runtime's most "
+        "complete capture; 'rootfsOnly' keeps only the writable filesystem, so a "
+        "restore cold-boots and re-runs the entrypoint. 'rootfsOnly' requires the "
+        "fast-sandbox backend."
+    ),
+)
 @output_option("table", "json", "yaml")
 @click.pass_obj
 @handle_errors
 def snapshot_create(
-    obj, sandbox_id: str, name: str | None, output_format: str | None
+    obj,
+    sandbox_id: str,
+    name: str | None,
+    mode: Literal["full", "rootfsOnly"] | None,
+    output_format: str | None,
 ) -> None:
     """Create a snapshot from a sandbox."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
     mgr = obj.get_manager()
     with obj.output.spinner("Creating snapshot..."):
-        info = mgr.create_snapshot(sandbox_id, name=name)
+        info = mgr.create_snapshot(sandbox_id, name=name, mode=mode)
     obj.output.success_panel(
         {
             "id": info.id,
             "sandbox_id": info.sandbox_id,
             "name": info.name,
+            "mode": info.mode,
             "status": info.status.state,
         },
         title="Snapshot Created",
