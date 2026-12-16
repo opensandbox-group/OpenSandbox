@@ -560,6 +560,9 @@ Exits 2 when the rollout stalls, times out, or trips the pending-pod storm circu
 			if opts.DaemonSetName == "" {
 				opts.DaemonSetName = prof.Suites.RolloutDisruption.DaemonSetName
 			}
+			if opts.DeploymentName == "" {
+				opts.DeploymentName = prof.Suites.RolloutDisruption.ControllerDeploymentName
+			}
 		}
 		clients, cfg, err := a.workerClients(prof)
 		if err != nil {
@@ -651,7 +654,49 @@ Exits 2 when the rollout stalls, times out, or trips the pending-pod storm circu
 		})
 	}
 
-	cmd.AddCommand(poolCmd, dsCmd, colocCmd)
+	// controller subcommand
+	ctrlCmd := &cobra.Command{
+		Use:   "controller",
+		Short: "Roll only the fast-sandbox-controller Deployment (without touching SandboxPool) and verify Fastlet Pods stay unchanged (JSON)",
+	}
+	var ctrlProfile, ctrlDeploy, ctrlPool string
+	var ctrlTimeout, ctrlPoll time.Duration
+	ctrlCmd.Flags().StringVar(&ctrlProfile, "profile", "", defaultProfileUsage)
+	ctrlCmd.Flags().StringVar(&ctrlDeploy, "deployment", "", "Target controller Deployment name (defaults to profile or fast-sandbox-controller)")
+	ctrlCmd.Flags().StringVar(&ctrlPool, "pool", "", "SandboxPool to watch for unexpected Fastlet churn (defaults to profile or first non-temp pool)")
+	ctrlCmd.Flags().DurationVar(&ctrlTimeout, "timeout", 3*time.Minute, "Max wait for controller Deployment rollout completion")
+	ctrlCmd.Flags().DurationVar(&ctrlPoll, "poll-interval", time.Second, "Poll cadence while waiting for controller rollout")
+	addJSONOnlyFlag(ctrlCmd)
+	ctrlCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		return execRollout(cmd, ctrlProfile, collector.RolloutScenarioController, collector.RolloutTriggerOptions{
+			DeploymentName: ctrlDeploy,
+			PoolName:       ctrlPool,
+			Timeout:        ctrlTimeout,
+			PollInterval:   ctrlPoll,
+		})
+	}
+
+	// pool-blocked subcommand
+	blockedCmd := &cobra.Command{
+		Use:   "pool-blocked",
+		Short: "Stamp SandboxPool fastletTemplate with podAntiAffinity intact, observe Blocked/draining state, and roll back cleanly (JSON)",
+	}
+	var blockedProfile, blockedPool string
+	var blockedObserve, blockedPoll time.Duration
+	blockedCmd.Flags().StringVar(&blockedProfile, "profile", "", defaultProfileUsage)
+	blockedCmd.Flags().StringVar(&blockedPool, "pool", "", "Target SandboxPool name (defaults to profile or first non-temp pool)")
+	blockedCmd.Flags().DurationVar(&blockedObserve, "observe", 45*time.Second, "Observation window before rolling back (must exceed 30s poolUnschedulableWindow)")
+	blockedCmd.Flags().DurationVar(&blockedPoll, "poll-interval", time.Second, "Poll cadence while observing upgrade phase")
+	addJSONOnlyFlag(blockedCmd)
+	blockedCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		return execRollout(cmd, blockedProfile, collector.RolloutScenarioPoolBlocked, collector.RolloutTriggerOptions{
+			PoolName:       blockedPool,
+			BlockedObserve: blockedObserve,
+			PollInterval:   blockedPoll,
+		})
+	}
+
+	cmd.AddCommand(ctrlCmd, poolCmd, blockedCmd, dsCmd, colocCmd)
 	return cmd
 }
 

@@ -19,8 +19,10 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	opensandbox "github.com/alibaba/OpenSandbox/sdks/sandbox/go"
@@ -30,37 +32,79 @@ import (
 )
 
 const (
-	rolloutMarkerPath          = "/var/tmp/bench-rollout-marker"
-	maxRolloutErrorSamples     = 20
+	rolloutMarkerPath           = "/var/tmp/bench-rollout-marker"
+	rolloutPauseMarkerPath      = "/var/tmp/bench-rollout-pause-marker"
+	rolloutPauseDirtyPath       = "/var/tmp/bench-rollout-pause-dirty.bin"
+	rolloutIOProbeDataPath      = "/var/tmp/bench-io-probe.dat"
+	rolloutIOProbeLogPath       = "/var/tmp/bench-io-probe.log"
+	rolloutIOProbePIDPath       = "/var/tmp/bench-io-probe.pid"
+	maxRolloutErrorSamples      = 30
 	defaultRolloutCreateTimeout = 30 * time.Second
 )
 
-// RolloutPhaseResult captures black-box availability, outage duration, latency, and
-// survivor continuity metrics for a single rollout-disruption phase.
+// RolloutPauseMigrationResult captures survivor Pause -> async checkpoint publish ->
+// old Fastlet Pod garbage collection -> Resume onto a new-revision Fastlet verification
+// during a ResourceAware SandboxPool rollout.
+type RolloutPauseMigrationResult struct {
+	Attempted                    int                `json:"attempted"`
+	PauseSucceeded               int                `json:"pause_succeeded"`
+	PublishSucceeded             int                `json:"publish_succeeded"`
+	ResumeSucceeded              int                `json:"resume_succeeded"`
+	MarkerIntact                 int                `json:"marker_intact"`
+	ResumedOnNewFastlet          int                `json:"resumed_on_new_fastlet"`
+	OldPodPreservedUntilPublish  *bool              `json:"old_pod_preserved_until_publish,omitempty"`
+	OldPodDeletedAfterDrain      bool               `json:"old_pod_deleted_after_drain"`
+	PauseAckMs                   report.LatencyDist `json:"pause_ack_ms"`
+	PublishMs                    report.LatencyDist `json:"publish_ms"`
+	ResumeFirstPingMs            report.LatencyDist `json:"resume_first_ping_ms"`
+}
+
+// RolloutPhaseResult captures black-box availability, outage duration, latency,
+// survivor data-plane/block-I/O/process continuity, upgrade state machine transitions,
+// and Pause-drain migration verification for a single rollout-disruption phase.
 type RolloutPhaseResult struct {
-	Phase              string             `json:"phase"`
-	Kind               string             `json:"kind"` // baseline | disruption | recovery
-	Scenario           string             `json:"scenario,omitempty"`
-	Target             string             `json:"target,omitempty"`
-	TargetNode         string             `json:"target_node,omitempty"`
-	AffectedPods       []string           `json:"affected_pods,omitempty"`
-	RolloutDurationS   float64            `json:"rollout_duration_s"`
-	RolloutCompleted   bool               `json:"rollout_completed"`
-	TriggerDetail      string             `json:"trigger_detail,omitempty"`
-	TriggerError       string             `json:"trigger_error,omitempty"`
-	TotalCreates       int                `json:"total_creates"`
-	SucceededCreates   int                `json:"succeeded_creates"`
-	FailedCreates      int                `json:"failed_creates"`
-	CreateSuccessPct   float64            `json:"create_success_pct"`
-	MaxOutageWindowMs  float64            `json:"max_outage_window_ms"`
-	APIAck             report.LatencyDist `json:"t_api_ack"`
-	FirstPing          report.LatencyDist `json:"t_first_ping"`
-	SurvivorTotal      int                `json:"survivor_total"`
-	SurvivorAliveAfter int                `json:"survivor_alive_after"`
-	SurvivorPingTotal  int                `json:"survivor_ping_total"`
-	SurvivorPingOK     int                `json:"survivor_ping_ok"`
-	SurvivorPingOKPct  float64            `json:"survivor_ping_ok_pct"`
-	Errors             map[string]int     `json:"errors,omitempty"`
+	Phase                       string                       `json:"phase"`
+	Kind                        string                       `json:"kind"` // baseline | disruption | recovery
+	Scenario                    string                       `json:"scenario,omitempty"`
+	Target                      string                       `json:"target,omitempty"`
+	TargetNode                  string                       `json:"target_node,omitempty"`
+	AffectedPods                []string                     `json:"affected_pods,omitempty"`
+	OldFastletPods              []string                     `json:"old_fastlet_pods,omitempty"`
+	NewFastletPods              []string                     `json:"new_fastlet_pods,omitempty"`
+	RolloutDurationS            float64                      `json:"rollout_duration_s"`
+	RolloutCompleted            bool                         `json:"rollout_completed"`
+	UpgradePhases               []string                     `json:"upgrade_phases,omitempty"`
+	FinalUpgradePhase           string                       `json:"final_upgrade_phase,omitempty"`
+	SurgeReadySeconds           float64                      `json:"surge_ready_seconds,omitempty"`
+	DrainCompleteSeconds        float64                      `json:"drain_complete_seconds,omitempty"`
+	PoolFastletPodsUnchanged    *bool                        `json:"pool_fastlet_pods_unchanged,omitempty"`
+	PoolRevisionUnchanged       *bool                        `json:"pool_revision_unchanged,omitempty"`
+	UnexpectedFastletPodChanges int                          `json:"unexpected_fastlet_pod_changes,omitempty"`
+	OldPodsDraining             int                          `json:"old_pods_draining,omitempty"`
+	BlockedLivelockDetected     bool                         `json:"blocked_livelock_detected,omitempty"`
+	TriggerDetail               string                       `json:"trigger_detail,omitempty"`
+	TriggerError                string                       `json:"trigger_error,omitempty"`
+	TotalCreates                int                          `json:"total_creates"`
+	SucceededCreates            int                          `json:"succeeded_creates"`
+	FailedCreates               int                          `json:"failed_creates"`
+	CreateSuccessPct            float64                      `json:"create_success_pct"`
+	PostReadyCreateFailures     int                          `json:"post_ready_create_failures,omitempty"`
+	CreatesCheckedPlacement     int                          `json:"creates_checked_placement,omitempty"`
+	CreatesOnOldPods            int                          `json:"creates_on_old_pods,omitempty"`
+	MaxOutageWindowMs           float64                      `json:"max_outage_window_ms"`
+	APIAck                      report.LatencyDist           `json:"t_api_ack"`
+	FirstPing                   report.LatencyDist           `json:"t_first_ping"`
+	SurvivorTotal               int                          `json:"survivor_total"`
+	SurvivorAliveAfter          int                          `json:"survivor_alive_after"`
+	SurvivorLongProcAlive       int                          `json:"survivor_long_proc_alive"`
+	SurvivorPingTotal           int                          `json:"survivor_ping_total"`
+	SurvivorPingOK              int                          `json:"survivor_ping_ok"`
+	SurvivorPingOKPct           float64                      `json:"survivor_ping_ok_pct"`
+	SurvivorDiskIOOps           int                          `json:"survivor_disk_io_ops"`
+	SurvivorDiskIOErrors        int                          `json:"survivor_disk_io_errors"`
+	SurvivorDiskIOMs            report.LatencyDist           `json:"survivor_disk_io_ms"`
+	PauseMigration              *RolloutPauseMigrationResult `json:"pause_migration,omitempty"`
+	Errors                      map[string]int               `json:"errors,omitempty"`
 }
 
 type rolloutCreateAttempt struct {
@@ -70,11 +114,15 @@ type rolloutCreateAttempt struct {
 }
 
 type rolloutSurvivor struct {
-	mu     sync.Mutex
-	ID     string
-	Marker string
-	Execd  *opensandbox.ExecdClient
-	Alive  bool
+	mu             sync.Mutex
+	ID             string
+	Marker         string
+	Execd          *opensandbox.ExecdClient
+	FastletPodName string
+	FastletPodUID  string
+	NodeName       string
+	Alive          bool
+	IOProbeStarted bool
 }
 
 type rolloutDisruptionSuite struct {
@@ -82,8 +130,9 @@ type rolloutDisruptionSuite struct {
 }
 
 // NewRolloutDisruptionSuite returns the rollout-disruption benchmark suite measuring
-// availability, outage windows, and survivor continuity across SandboxPool upgrades,
-// same-node multi-Fastlet co-location, and firecracker-runtime DaemonSet rollouts.
+// availability, outage windows, survivor data-plane/block-I/O/process continuity,
+// controller-only rollout pool stability, ResourceAware pool surge/drain/Pause migration,
+// full-node anti-affinity Blocked detection, and firecracker-runtime DaemonSet upgrades.
 func NewRolloutDisruptionSuite(opts ...SuiteOption) Suite {
 	var cfg suiteConfig
 	for _, opt := range opts {
@@ -95,7 +144,7 @@ func NewRolloutDisruptionSuite(opts ...SuiteOption) Suite {
 func (s *rolloutDisruptionSuite) Name() string { return "rollout-disruption" }
 
 func (s *rolloutDisruptionSuite) Description() string {
-	return "Measures create outage windows and survivor sandbox continuity during Fastlet pool rollouts, multi-Fastlet co-location, and runtime DaemonSet upgrades"
+	return "Measures survivor continuity (ping, fsync IO stall, long-lived process), Pause-drain migration, controller-only pool stability, anti-affinity Blocked livelock, and create outage windows across fast-sandbox rollouts"
 }
 
 func (s *rolloutDisruptionSuite) SupportedRuntimes() []string {
@@ -103,7 +152,7 @@ func (s *rolloutDisruptionSuite) SupportedRuntimes() []string {
 }
 
 // OptIn excludes rollout-disruption from `--suite all` because it mutates cluster
-// SandboxPools and restarts the firecracker-runtime DaemonSet.
+// Deployments, SandboxPools, and restarts the firecracker-runtime DaemonSet.
 func (s *rolloutDisruptionSuite) OptIn() bool { return true }
 
 func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*report.SuiteResult, []OperationSample, error) {
@@ -140,6 +189,8 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 			},
 		}, nil, nil
 	}
+
+	stagedTrigger, _ := hooks.RolloutTrigger.(StagedPoolRolloutTrigger)
 
 	pollInterval := time.Duration(spec.ReadinessPollMs) * time.Millisecond
 	templateID, err := client.ResolveTemplateID(ctx, rc.Profile)
@@ -201,6 +252,7 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 		errCounts             = make(map[string]int)
 		errByOp               = make(map[string]map[string]int)
 		errSamples            []report.ErrorSample
+		errMu                 sync.Mutex
 		totalOps              int
 		succeededOps          int
 		failedOps             int
@@ -225,6 +277,8 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 		if code == "" {
 			code = "client_error"
 		}
+		errMu.Lock()
+		defer errMu.Unlock()
 		errCounts[code]++
 		if errByOp[op] == nil {
 			errByOp[op] = make(map[string]int)
@@ -238,6 +292,28 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 				StderrHead: truncateString(detail, 240),
 			})
 		}
+	}
+
+	ioIntervalS := float64(spec.DiskIOProbeIntervalMs) / 1000.0
+	if ioIntervalS < 0.05 {
+		ioIntervalS = 0.05
+	}
+
+	startSurvivorIOProbe := func(sv *rolloutSurvivor) {
+		if sv == nil || sv.Execd == nil || sv.IOProbeStarted {
+			return
+		}
+		cmd := buildInVMDiskIOProbeCommand(ioIntervalS)
+		pCtx, pCancel := context.WithTimeout(ctx, 10*time.Second)
+		_, err := client.ExecBackground(pCtx, sv.Execd, cmd)
+		pCancel()
+		if err != nil {
+			log.Warn("failed to start in-VM disk IO probe", "sandbox", sv.ID, "error", err)
+			return
+		}
+		// Give the background probe a brief moment to write its PID file and first log line.
+		_ = sleepWithContext(ctx, 250*time.Millisecond)
+		sv.IOProbeStarted = true
 	}
 
 	// Ensure a full cohort of live survivor sandboxes before baseline and before each disruption scenario.
@@ -293,22 +369,67 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 				log.Warn("failed to provision rollout survivor sandbox", "phase", phaseLabel, "error", cErr)
 				break
 			}
-			survivors = append(survivors, &rolloutSurvivor{
+			sv := &rolloutSurvivor{
 				ID:     cRes.SandboxID,
 				Marker: marker,
 				Execd:  cRes.Execd,
 				Alive:  true,
-			})
+			}
+			if stagedTrigger != nil {
+				pCtx, pCancel := context.WithTimeout(ctx, 5*time.Second)
+				if pl, pErr := stagedTrigger.SandboxPlacement(pCtx, sv.ID); pErr == nil && pl != nil {
+					sv.FastletPodName = pl.FastletPodName
+					sv.FastletPodUID = pl.FastletPodUID
+					sv.NodeName = pl.NodeName
+				}
+				pCancel()
+			}
+			startSurvivorIOProbe(sv)
+			survivors = append(survivors, sv)
 		}
+	}
+
+	// snapshotSurvivorIOOffsets records the current line count of each survivor's in-VM
+	// disk IO probe log before a phase starts so we slice strictly per-phase samples
+	// without relying on guest/host clock synchronization.
+	snapshotSurvivorIOOffsets := func(cohort []*rolloutSurvivor) map[string]int {
+		offsets := make(map[string]int, len(cohort))
+		for _, sv := range cohort {
+			if !sv.IOProbeStarted || sv.Execd == nil {
+				continue
+			}
+			oCtx, oCancel := context.WithTimeout(ctx, 5*time.Second)
+			res, err := client.ExecCommandWithRetry(oCtx, sv.Execd,
+				fmt.Sprintf("wc -l < %s 2>/dev/null || echo 0", rolloutIOProbeLogPath), 2, 100*time.Millisecond)
+			oCancel()
+			if err == nil && res != nil {
+				if n, pErr := strconv.Atoi(strings.TrimSpace(res.Stdout)); pErr == nil && n >= 0 {
+					offsets[sv.ID] = n
+				}
+			}
+		}
+		return offsets
+	}
+
+	type phaseHooks struct {
+		// watchOldPodsForPlacement, when non-nil and placementActive is true, causes
+		// incremental create workers to resolve the created sandbox's Fastlet Pod
+		// before deletion and count any placements landing on oldPods.
+		oldPodSet       map[string]struct{}
+		placementActive *atomic.Bool
 	}
 
 	runPhase := func(
 		phaseName, kind, scenario string,
+		pHooks *phaseHooks,
 		runWindow func(phaseCtx context.Context) (*RolloutTriggerResult, error),
 	) RolloutPhaseResult {
 		phaseStart := time.Now()
 		phaseCtx, phaseCancel := context.WithCancel(ctx)
 		defer phaseCancel()
+
+		activeCohort := append([]*rolloutSurvivor(nil), survivors...)
+		ioStartOffsets := snapshotSurvivorIOOffsets(activeCohort)
 
 		interval := time.Duration(float64(time.Second) / spec.TargetRPS)
 		if interval < 10*time.Millisecond {
@@ -324,18 +445,20 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 
 		jobs := make(chan int, workerCount)
 		var (
-			pMu        sync.Mutex
-			attempts   []rolloutCreateAttempt
-			pAPIAck    []float64
-			pFirstPing []float64
-			pSamples   []OperationSample
-			pErrCounts = make(map[string]int)
-			pTotal     int
-			pSucceeded int
-			pFailed    int
-			pPending   int
-			pPingTotal int
-			pPingOK    int
+			pMu              sync.Mutex
+			attempts         []rolloutCreateAttempt
+			pAPIAck          []float64
+			pFirstPing       []float64
+			pSamples         []OperationSample
+			pErrCounts       = make(map[string]int)
+			pTotal           int
+			pSucceeded       int
+			pFailed          int
+			pPending         int
+			pPingTotal       int
+			pPingOK          int
+			pCheckedPlace    int
+			pOnOldPods       int
 		)
 
 		var churnWG sync.WaitGroup
@@ -366,12 +489,33 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 					createCancel()
 					opEnd := time.Now()
 
+					checkedOld := false
+					landedOnOld := false
+					if cErr == nil && cRes != nil && cRes.SandboxID != "" &&
+						stagedTrigger != nil && pHooks != nil && len(pHooks.oldPodSet) > 0 &&
+						(pHooks.placementActive == nil || pHooks.placementActive.Load()) {
+						plCtx, plCancel := context.WithTimeout(ctx, 3*time.Second)
+						if pl, plErr := stagedTrigger.SandboxPlacement(plCtx, cRes.SandboxID); plErr == nil && pl != nil && pl.FastletPodName != "" {
+							checkedOld = true
+							if _, isOld := pHooks.oldPodSet[pl.FastletPodName]; isOld {
+								landedOnOld = true
+							}
+						}
+						plCancel()
+					}
+
 					if cRes != nil && cRes.SandboxID != "" {
 						client.BestEffortDelete(cRes.SandboxID)
 					}
 
 					pMu.Lock()
 					pTotal++
+					if checkedOld {
+						pCheckedPlace++
+						if landedOnOld {
+							pOnOldPods++
+						}
+					}
 					if cErr != nil {
 						pFailed++
 						attempts = append(attempts, rolloutCreateAttempt{StartTime: opStart, EndTime: opEnd, OK: false})
@@ -452,7 +596,6 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 
 		// Background survivor /ping probe loop.
 		var probeWG sync.WaitGroup
-		activeCohort := append([]*rolloutSurvivor(nil), survivors...)
 		if len(activeCohort) > 0 {
 			probeInterval := time.Duration(spec.SurvivorProbeIntervalMs) * time.Millisecond
 			if probeInterval < 50*time.Millisecond {
@@ -513,7 +656,7 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 			}()
 		}
 
-		// Execute the phase window (sleep for baseline/recovery, or TriggerRollout for disruption).
+		// Execute the phase window (sleep for baseline/recovery, or rollout trigger for disruption).
 		trigRes, trigErr := runWindow(phaseCtx)
 		// Cancel phaseCtx before recording phaseEnd so buffered churn jobs stop immediately.
 		phaseCancel()
@@ -524,21 +667,32 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 		probeWG.Wait()
 		churnWG.Wait()
 
-		// Post-phase survivor liveness & filesystem marker integrity verification.
+		// Post-phase survivor liveness, filesystem marker, long-lived process, and disk IO stall collection.
 		aliveAfter := 0
+		longProcAlive := 0
+		var (
+			diskIOOps    int
+			diskIOErrors int
+			diskIOLats   []float64
+		)
 		for _, sv := range activeCohort {
 			if ctx.Err() != nil {
 				break
 			}
-			vCtx, vCancel := context.WithTimeout(ctx, 10*time.Second)
+			vCtx, vCancel := context.WithTimeout(ctx, 15*time.Second)
 			sv.mu.Lock()
 			execd := sv.Execd
 			sv.mu.Unlock()
 
-			execRes, execErr := client.ExecCommandWithRetry(vCtx, execd, "cat "+rolloutMarkerPath, 2, 150*time.Millisecond)
+			startLine := ioStartOffsets[sv.ID] + 1
+			verifyCmd := fmt.Sprintf(
+				"printf 'MARKER='; cat %s; printf '\\nPROC='; if [ -f %s ] && kill -0 $(cat %s) 2>/dev/null; then echo ALIVE; else echo DEAD; fi; echo '---IOLOG---'; tail -n +%d %s 2>/dev/null || true",
+				rolloutMarkerPath, rolloutIOProbePIDPath, rolloutIOProbePIDPath, startLine, rolloutIOProbeLogPath,
+			)
+			execRes, execErr := client.ExecCommandWithRetry(vCtx, execd, verifyCmd, 2, 150*time.Millisecond)
 			if execErr != nil {
 				if fresh, rErr := client.ResolveExecd(vCtx, sv.ID); rErr == nil && fresh != nil {
-					execRes, execErr = client.ExecCommandWithRetry(vCtx, fresh, "cat "+rolloutMarkerPath, 2, 150*time.Millisecond)
+					execRes, execErr = client.ExecCommandWithRetry(vCtx, fresh, verifyCmd, 2, 150*time.Millisecond)
 					if execErr == nil {
 						sv.mu.Lock()
 						sv.Execd = fresh
@@ -548,13 +702,31 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 			}
 			vCancel()
 
-			if execErr == nil && execRes != nil && strings.TrimSpace(execRes.Stdout) == sv.Marker {
-				aliveAfter++
-				sv.Alive = true
+			if execErr == nil && execRes != nil {
+				gotMarker, procAlive, lats, ioErrs := parseSurvivorVerifyOutput(execRes.Stdout)
+				if gotMarker == sv.Marker {
+					aliveAfter++
+					sv.Alive = true
+				} else {
+					sv.Alive = false
+					recordError("survivor_verify_"+phaseName, "survivor_marker_mismatch", sv.ID,
+						fmt.Sprintf("expected=%q got=%q", sv.Marker, gotMarker))
+				}
+				if !sv.IOProbeStarted || procAlive {
+					longProcAlive++
+				} else {
+					recordError("survivor_proc_"+phaseName, "survivor_long_proc_dead", sv.ID, "background in-VM IO probe process exited unexpectedly")
+				}
+				diskIOOps += len(lats) + len(ioErrs)
+				diskIOLats = append(diskIOLats, lats...)
+				for _, eStr := range ioErrs {
+					diskIOErrors++
+					recordError("survivor_disk_io_"+phaseName, "survivor_disk_io_error", sv.ID, eStr)
+				}
 			} else {
 				sv.Alive = false
-				detail := "marker mismatch"
-				code := "survivor_marker_mismatch"
+				detail := "exec failed"
+				code := "survivor_lost"
 				if execErr != nil {
 					code, _, _, _ = ClassifyError(execErr)
 					if code == "" {
@@ -563,6 +735,16 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 					detail = execErr.Error()
 				}
 				recordError("survivor_verify_"+phaseName, code, sv.ID, detail)
+			}
+		}
+
+		// Compute post-readyz create failures (e.g. controller_rollout cold-start heartbeat window).
+		postReadyFailures := 0
+		if trigRes != nil && !trigRes.ControllerReadyAt.IsZero() {
+			for _, a := range attempts {
+				if !a.OK && a.StartTime.After(trigRes.ControllerReadyAt) {
+					postReadyFailures++
+				}
 			}
 		}
 
@@ -598,23 +780,30 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 		}
 
 		pr := RolloutPhaseResult{
-			Phase:              phaseName,
-			Kind:               kind,
-			Scenario:           scenario,
-			RolloutDurationS:   phaseEnd.Sub(phaseStart).Seconds(),
-			RolloutCompleted:   trigErr == nil,
-			TotalCreates:       pTotal,
-			SucceededCreates:   pSucceeded,
-			FailedCreates:      pFailed,
-			CreateSuccessPct:   createSuccPct,
-			MaxOutageWindowMs:  computeMaxOutageWindowMs(attempts, phaseEnd),
-			APIAck:             report.ComputeLatencyDist(pAPIAck),
-			FirstPing:          report.ComputeLatencyDist(pFirstPing),
-			SurvivorTotal:      len(activeCohort),
-			SurvivorAliveAfter: aliveAfter,
-			SurvivorPingTotal:  pPingTotal,
-			SurvivorPingOK:     pPingOK,
-			SurvivorPingOKPct:  pingOKPct,
+			Phase:                   phaseName,
+			Kind:                    kind,
+			Scenario:                scenario,
+			RolloutDurationS:        phaseEnd.Sub(phaseStart).Seconds(),
+			RolloutCompleted:        trigErr == nil,
+			TotalCreates:            pTotal,
+			SucceededCreates:        pSucceeded,
+			FailedCreates:           pFailed,
+			CreateSuccessPct:        createSuccPct,
+			PostReadyCreateFailures: postReadyFailures,
+			CreatesCheckedPlacement: pCheckedPlace,
+			CreatesOnOldPods:        pOnOldPods,
+			MaxOutageWindowMs:       computeMaxOutageWindowMs(attempts, phaseEnd),
+			APIAck:                  report.ComputeLatencyDist(pAPIAck),
+			FirstPing:               report.ComputeLatencyDist(pFirstPing),
+			SurvivorTotal:           len(activeCohort),
+			SurvivorAliveAfter:      aliveAfter,
+			SurvivorLongProcAlive:   longProcAlive,
+			SurvivorPingTotal:       pPingTotal,
+			SurvivorPingOK:          pPingOK,
+			SurvivorPingOKPct:       pingOKPct,
+			SurvivorDiskIOOps:       diskIOOps,
+			SurvivorDiskIOErrors:    diskIOErrors,
+			SurvivorDiskIOMs:        report.ComputeLatencyDist(diskIOLats),
 		}
 		if len(pErrCounts) > 0 {
 			pr.Errors = pErrCounts
@@ -625,6 +814,17 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 			pr.Target = trigRes.Target
 			pr.TargetNode = trigRes.TargetNode
 			pr.AffectedPods = trigRes.AffectedPods
+			pr.OldFastletPods = trigRes.OldFastletPods
+			pr.NewFastletPods = trigRes.NewFastletPods
+			pr.UpgradePhases = trigRes.UpgradePhases
+			pr.FinalUpgradePhase = trigRes.FinalUpgradePhase
+			pr.SurgeReadySeconds = trigRes.SurgeReadySeconds
+			pr.DrainCompleteSeconds = trigRes.DrainCompleteSeconds
+			pr.PoolFastletPodsUnchanged = trigRes.PoolFastletPodsUnchanged
+			pr.PoolRevisionUnchanged = trigRes.PoolRevisionUnchanged
+			pr.UnexpectedFastletPodChanges = trigRes.UnexpectedFastletPodChanges
+			pr.OldPodsDraining = trigRes.OldPodsDraining
+			pr.BlockedLivelockDetected = trigRes.BlockedLivelockDetected
 			if trigRes.DurationSeconds > 0 {
 				pr.RolloutDurationS = trigRes.DurationSeconds
 			}
@@ -644,13 +844,278 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 		return pr
 	}
 
+	// runStagedPoolRollout exercises the full ResourceAware SandboxPool upgrade lifecycle:
+	// Stage A (inside runPhase): Surge Pods Ready -> old Pods marked Draining -> hold while
+	//   verifying 0 survivor disruption and 0 new creates landing on Draining old Pods.
+	// Stage B (after runPhase verifies live survivors): Pause half of old-pod survivors (writing
+	//   dirty data, verifying old Pod is NOT deleted before async checkpoint publish completes),
+	//   delete the remaining old-pod survivors, wait for old Pod GC + Completed, then Resume the
+	//   paused cohort onto new-revision Fastlets and verify filesystem marker integrity.
+	runStagedPoolRollout := func(trigOpts RolloutTriggerOptions) RolloutPhaseResult {
+		session, bErr := stagedTrigger.BeginPoolRollout(ctx, trigOpts)
+		if bErr != nil {
+			code, _, _, _ := ClassifyError(bErr)
+			if code == "" {
+				code = "rollout_trigger_error"
+			}
+			recordError("trigger_pool_rollout", code, trigOpts.PoolName, bErr.Error())
+			return RolloutPhaseResult{
+				Phase:            "pool_rollout",
+				Kind:             "disruption",
+				Scenario:         "pool_rollout",
+				Target:           trigOpts.PoolName,
+				RolloutCompleted: false,
+				TriggerError:     bErr.Error(),
+			}
+		}
+
+		rollback := true
+		defer func() {
+			if fErr := session.Finish(rollback); fErr != nil {
+				log.Warn("staged pool rollout cleanup failed", "target", session.Target(), "error", fErr)
+			}
+		}()
+
+		oldPodSet := make(map[string]struct{}, len(session.OldFastletPods()))
+		for _, p := range session.OldFastletPods() {
+			oldPodSet[p] = struct{}{}
+		}
+		var drainingActive atomic.Bool
+		pHooks := &phaseHooks{
+			oldPodSet:       oldPodSet,
+			placementActive: &drainingActive,
+		}
+
+		drainHold := time.Duration(spec.DrainHoldSeconds) * time.Second
+		if drainHold <= 0 {
+			drainHold = 10 * time.Second
+		}
+
+		stageAStart := time.Now()
+		pr := runPhase("pool_rollout", "disruption", "pool_rollout", pHooks, func(pCtx context.Context) (*RolloutTriggerResult, error) {
+			drainRes, dErr := session.WaitDraining(pCtx, trigOpts.Timeout)
+			if dErr != nil {
+				return drainRes, dErr
+			}
+			// From this point on, every new incremental create must land on new Surge Pods.
+			drainingActive.Store(true)
+			if sErr := sleepWithContext(pCtx, drainHold); sErr != nil {
+				return drainRes, sErr
+			}
+			return drainRes, nil
+		})
+		if !pr.RolloutCompleted || ctx.Err() != nil {
+			return pr
+		}
+
+		// Stage B: release survivors hosted on draining old Fastlet Pods via Pause-migration
+		// (half) and natural delete (half), wait for old Pod deletion & Completed, then Resume.
+		var oldPodSurvivors []*rolloutSurvivor
+		var remainingSurvivors []*rolloutSurvivor
+		for _, sv := range survivors {
+			if !sv.Alive {
+				continue
+			}
+			podName := sv.FastletPodName
+			if podName == "" {
+				plCtx, plCancel := context.WithTimeout(ctx, 5*time.Second)
+				if pl, err := stagedTrigger.SandboxPlacement(plCtx, sv.ID); err == nil && pl != nil {
+					podName = pl.FastletPodName
+					sv.FastletPodName = pl.FastletPodName
+					sv.FastletPodUID = pl.FastletPodUID
+					sv.NodeName = pl.NodeName
+				}
+				plCancel()
+			}
+			if _, isOld := oldPodSet[podName]; isOld || podName == "" {
+				oldPodSurvivors = append(oldPodSurvivors, sv)
+			} else {
+				remainingSurvivors = append(remainingSurvivors, sv)
+			}
+		}
+		survivors = remainingSurvivors
+
+		pauseCount := len(oldPodSurvivors) / 2
+		if len(oldPodSurvivors) > 0 && pauseCount == 0 {
+			pauseCount = 1
+		}
+		pauseCohort := oldPodSurvivors[:pauseCount]
+		deleteCohort := oldPodSurvivors[pauseCount:]
+
+		pm := &RolloutPauseMigrationResult{
+			Attempted: len(pauseCohort),
+		}
+		var (
+			pauseAckLats []float64
+			publishLats  []float64
+			resumeLats   []float64
+			pausedIDs    []*rolloutSurvivor
+			pauseMarkers = make(map[string]string, len(pauseCohort))
+		)
+
+		// 1. Write dirty data + unique pause marker, issue PauseImmediate, and verify old Pods
+		//    stay alive while background checkpoint publishing runs.
+		preservedAll := true
+		checkedPreserve := false
+		for idx, sv := range pauseCohort {
+			if ctx.Err() != nil {
+				break
+			}
+			pMarker := fmt.Sprintf("rollout-pause-%s-%d", rc.RunID, idx+1)
+			pauseMarkers[sv.ID] = pMarker
+			prepCmd := fmt.Sprintf("printf '%%s' %s > %s", shellSingleQuote(pMarker), rolloutPauseMarkerPath)
+			if spec.PauseDirtyMiB > 0 {
+				prepCmd += fmt.Sprintf(" && dd if=/dev/urandom of=%s bs=1M count=%d status=none && sync", rolloutPauseDirtyPath, spec.PauseDirtyMiB)
+			}
+			prepCtx, prepCancel := context.WithTimeout(ctx, 30*time.Second)
+			_, prepErr := client.ExecCommandWithRetry(prepCtx, sv.Execd, prepCmd, 2, 150*time.Millisecond)
+			prepCancel()
+			if prepErr != nil {
+				recordError("pool_pause_prep", "pause_prep_error", sv.ID, prepErr.Error())
+				client.BestEffortDelete(sv.ID)
+				continue
+			}
+
+			pCtx, pCancel := context.WithTimeout(ctx, defaultPauseTimeout)
+			pRes, pErr := client.PauseImmediate(pCtx, sv.ID)
+			pCancel()
+			if pErr != nil {
+				code, _, _, _ := ClassifyError(pErr)
+				recordError("pool_pause", code, sv.ID, pErr.Error())
+				client.BestEffortDelete(sv.ID)
+				continue
+			}
+			pm.PauseSucceeded++
+			if pRes != nil {
+				pauseAckLats = append(pauseAckLats, pRes.APIAckMs)
+			}
+
+			// Verify old Pod is still alive while async publish/reap is running.
+			pubStart := time.Now()
+			if aliveOld, aErr := session.OldPodsAlive(ctx); aErr == nil {
+				checkedPreserve = true
+				if aliveOld == 0 {
+					preservedAll = false
+				}
+			}
+
+			if hooks.PublishWaiter != nil {
+				pubCtx, pubCancel := context.WithTimeout(ctx, defaultPauseTimeout)
+				pubErr := hooks.PublishWaiter.WaitSandboxPublished(pubCtx, sv.ID, 250*time.Millisecond)
+				pubCancel()
+				if pubErr != nil {
+					code, _, _, _ := ClassifyError(pubErr)
+					recordError("pool_pause_publish", code, sv.ID, pubErr.Error())
+					client.BestEffortDelete(sv.ID)
+					continue
+				}
+			}
+			pm.PublishSucceeded++
+			publishLats = append(publishLats, float64(time.Since(pubStart).Microseconds())/1000.0)
+			pausedIDs = append(pausedIDs, sv)
+		}
+		if checkedPreserve {
+			pm.OldPodPreservedUntilPublish = &preservedAll
+		}
+
+		// 2. Delete the remaining old-pod survivors (simulating natural TTL/user exit).
+		for _, sv := range deleteCohort {
+			client.BestEffortDelete(sv.ID)
+		}
+
+		// 3. Wait for all draining old Fastlet Pods to be deleted and SandboxPool to reach Completed.
+		compRes, compErr := session.WaitCompleted(ctx, trigOpts.Timeout)
+		if compRes != nil {
+			pr.UpgradePhases = compRes.UpgradePhases
+			pr.FinalUpgradePhase = compRes.FinalUpgradePhase
+			pr.DrainCompleteSeconds = compRes.DrainCompleteSeconds
+			if len(compRes.NewFastletPods) > 0 {
+				pr.NewFastletPods = compRes.NewFastletPods
+			}
+			if compRes.Detail != "" {
+				pr.TriggerDetail = compRes.Detail
+			}
+		}
+		if compErr != nil {
+			pr.RolloutCompleted = false
+			pr.TriggerError = compErr.Error()
+			code, _, _, _ := ClassifyError(compErr)
+			if code == "" {
+				code = "rollout_drain_timeout"
+			}
+			recordError("pool_drain_complete", code, session.Target(), compErr.Error())
+		} else {
+			pm.OldPodDeletedAfterDrain = true
+			rollback = false
+		}
+
+		// 4. Resume the paused cohort onto new-revision Fastlets and verify marker integrity.
+		for _, sv := range pausedIDs {
+			if ctx.Err() != nil {
+				break
+			}
+			rCtx, rCancel := context.WithTimeout(ctx, defaultReadyTimeout)
+			rRes, rErr := client.Resume(rCtx, sv.ID, pollInterval, defaultReadyTimeout)
+			rCancel()
+			if rErr != nil || rRes == nil || rRes.Execd == nil {
+				code := "resume_error"
+				detail := "nil execd after resume"
+				if rErr != nil {
+					code, _, _, _ = ClassifyError(rErr)
+					detail = rErr.Error()
+				}
+				recordError("pool_resume", code, sv.ID, detail)
+				client.BestEffortDelete(sv.ID)
+				continue
+			}
+			pm.ResumeSucceeded++
+			resumeLats = append(resumeLats, rRes.FirstPingMs)
+
+			// Confirm resumed sandbox landed on a NEW-revision Fastlet Pod.
+			plCtx, plCancel := context.WithTimeout(ctx, 5*time.Second)
+			if pl, plErr := stagedTrigger.SandboxPlacement(plCtx, sv.ID); plErr == nil && pl != nil && pl.FastletPodName != "" {
+				if _, isOld := oldPodSet[pl.FastletPodName]; !isOld {
+					pm.ResumedOnNewFastlet++
+				} else {
+					recordError("pool_resume_placement", "resumed_on_old_fastlet", sv.ID,
+						fmt.Sprintf("resumed sandbox still placed on old pod %s", pl.FastletPodName))
+				}
+			}
+			plCancel()
+
+			// Confirm pre-pause disk marker survived Pause -> Publish -> Old Pod GC -> Resume.
+			vCtx, vCancel := context.WithTimeout(ctx, 10*time.Second)
+			vRes, vErr := client.ExecCommandWithRetry(vCtx, rRes.Execd, "cat "+rolloutPauseMarkerPath, 2, 150*time.Millisecond)
+			vCancel()
+			if vErr == nil && vRes != nil && strings.TrimSpace(vRes.Stdout) == pauseMarkers[sv.ID] {
+				pm.MarkerIntact++
+			} else {
+				detail := "pause marker mismatch"
+				if vErr != nil {
+					detail = vErr.Error()
+				}
+				recordError("pool_resume_marker", "pause_marker_mismatch", sv.ID, detail)
+			}
+
+			// Clean up resumed sandbox so the pool is idle before Finish restores podAntiAffinity.
+			client.BestEffortDelete(sv.ID)
+		}
+
+		pm.PauseAckMs = report.ComputeLatencyDist(pauseAckLats)
+		pm.PublishMs = report.ComputeLatencyDist(publishLats)
+		pm.ResumeFirstPingMs = report.ComputeLatencyDist(resumeLats)
+		pr.PauseMigration = pm
+		pr.RolloutDurationS = time.Since(stageAStart).Seconds()
+		return pr
+	}
+
 	var phases []RolloutPhaseResult
 
 	// 1. Baseline phase (steady create/delete churn + survivor probing without disruption).
 	replenishSurvivors("baseline")
 	if spec.BaselineSeconds > 0 && ctx.Err() == nil {
 		baseDur := time.Duration(spec.BaselineSeconds) * time.Second
-		phases = append(phases, runPhase("baseline", "baseline", "", func(pCtx context.Context) (*RolloutTriggerResult, error) {
+		phases = append(phases, runPhase("baseline", "baseline", "", nil, func(pCtx context.Context) (*RolloutTriggerResult, error) {
 			if err := sleepWithContext(pCtx, baseDur); err != nil {
 				return nil, err
 			}
@@ -667,17 +1132,47 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 		if ctx.Err() != nil {
 			break
 		}
-		// Replenish any survivors lost during an earlier scenario so every scenario is evaluated independently.
 		replenishSurvivors(scenario)
 
 		sc := scenario
-		trigOpts := RolloutTriggerOptions{
-			PoolName:       spec.PoolName,
-			DaemonSetName:  spec.DaemonSetName,
-			Timeout:        time.Duration(spec.RolloutTimeoutSeconds) * time.Second,
-			ColocationHold: time.Duration(spec.ColocationHoldSeconds) * time.Second,
+		relaxAA := true
+		if spec.RelaxAntiAffinityForPoolRollout != nil {
+			relaxAA = *spec.RelaxAntiAffinityForPoolRollout
 		}
-		phases = append(phases, runPhase(sc, "disruption", sc, func(pCtx context.Context) (*RolloutTriggerResult, error) {
+		trigOpts := RolloutTriggerOptions{
+			PoolName:          spec.PoolName,
+			DaemonSetName:     spec.DaemonSetName,
+			DeploymentName:    spec.ControllerDeploymentName,
+			Timeout:           time.Duration(spec.RolloutTimeoutSeconds) * time.Second,
+			ColocationHold:    time.Duration(spec.ColocationHoldSeconds) * time.Second,
+			BlockedObserve:    time.Duration(spec.BlockedObserveSeconds) * time.Second,
+			RelaxAntiAffinity: relaxAA,
+		}
+
+		if sc == "pool_rollout" && stagedTrigger != nil {
+			phases = append(phases, runStagedPoolRollout(trigOpts))
+			continue
+		}
+
+		var pHooks *phaseHooks
+		if sc == "pool_rollout_blocked" && stagedTrigger != nil {
+			oldPodSet := make(map[string]struct{})
+			for _, sv := range survivors {
+				if sv.FastletPodName != "" {
+					oldPodSet[sv.FastletPodName] = struct{}{}
+				}
+			}
+			if len(oldPodSet) > 0 {
+				var active atomic.Bool
+				active.Store(true)
+				pHooks = &phaseHooks{
+					oldPodSet:       oldPodSet,
+					placementActive: &active,
+				}
+			}
+		}
+
+		phases = append(phases, runPhase(sc, "disruption", sc, pHooks, func(pCtx context.Context) (*RolloutTriggerResult, error) {
 			return hooks.RolloutTrigger.TriggerRollout(pCtx, sc, trigOpts)
 		}))
 	}
@@ -686,7 +1181,7 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 	if spec.PostRolloutSeconds > 0 && ctx.Err() == nil {
 		replenishSurvivors("post_rollout")
 		postDur := time.Duration(spec.PostRolloutSeconds) * time.Second
-		phases = append(phases, runPhase("post_rollout", "recovery", "", func(pCtx context.Context) (*RolloutTriggerResult, error) {
+		phases = append(phases, runPhase("post_rollout", "recovery", "", nil, func(pCtx context.Context) (*RolloutTriggerResult, error) {
 			if err := sleepWithContext(pCtx, postDur); err != nil {
 				return nil, err
 			}
@@ -705,30 +1200,104 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 	}
 
 	worstOutageMs := 0.0
+	worstDiskIOStallMs := 0.0
 	minCreateSuccessPct := 100.0
 	hasDisruptionPhase := false
 	totalSurvivorDrops := 0
-	allTriggersOK := true
+	totalLongProcDrops := 0
+	totalDiskIOErrors := 0
 	postRolloutSuccessPct := 0.0
+	var failureReasons []string
 
 	for _, ph := range phases {
 		if !ph.RolloutCompleted || ph.TriggerError != "" {
-			allTriggersOK = false
+			failureReasons = append(failureReasons, fmt.Sprintf("%s: rollout did not complete (%s)", ph.Phase, ph.TriggerError))
 		}
+		if ph.SurvivorDiskIOMs.MaxMs > worstDiskIOStallMs {
+			worstDiskIOStallMs = ph.SurvivorDiskIOMs.MaxMs
+		}
+		if ph.SurvivorDiskIOErrors > 0 {
+			totalDiskIOErrors += ph.SurvivorDiskIOErrors
+			failureReasons = append(failureReasons, fmt.Sprintf("%s: %d survivor disk IO error(s)", ph.Phase, ph.SurvivorDiskIOErrors))
+		}
+		if ph.SurvivorTotal > ph.SurvivorAliveAfter {
+			drops := ph.SurvivorTotal - ph.SurvivorAliveAfter
+			totalSurvivorDrops += drops
+			failureReasons = append(failureReasons, fmt.Sprintf("%s: %d/%d survivor(s) lost", ph.Phase, drops, ph.SurvivorTotal))
+		}
+		if ph.SurvivorTotal > ph.SurvivorLongProcAlive {
+			drops := ph.SurvivorTotal - ph.SurvivorLongProcAlive
+			totalLongProcDrops += drops
+			failureReasons = append(failureReasons, fmt.Sprintf("%s: %d/%d survivor background process(es) died", ph.Phase, drops, ph.SurvivorTotal))
+		}
+
 		if ph.Kind == "disruption" {
 			hasDisruptionPhase = true
 			if ph.MaxOutageWindowMs > worstOutageMs {
 				worstOutageMs = ph.MaxOutageWindowMs
 			}
-			if ph.TotalCreates > 0 && ph.CreateSuccessPct < minCreateSuccessPct {
+			if ph.TotalCreates > 0 && ph.Scenario != "controller_rollout" && ph.CreateSuccessPct < minCreateSuccessPct {
 				minCreateSuccessPct = ph.CreateSuccessPct
-			}
-			if ph.SurvivorTotal > ph.SurvivorAliveAfter {
-				totalSurvivorDrops += ph.SurvivorTotal - ph.SurvivorAliveAfter
 			}
 		}
 		if ph.Kind == "recovery" {
 			postRolloutSuccessPct = ph.CreateSuccessPct
+		}
+
+		switch ph.Scenario {
+		case "controller_rollout":
+			// Single-replica Recreate in-window create errors are expected and reported in
+			// metrics; hard-fail on pool churn, survivor disruption, or post-ready failures.
+			if ph.PoolFastletPodsUnchanged != nil && !*ph.PoolFastletPodsUnchanged {
+				failureReasons = append(failureReasons, fmt.Sprintf("controller_rollout: unexpected SandboxPool Fastlet Pod churn (%d pod diff)", ph.UnexpectedFastletPodChanges))
+			}
+			if ph.PoolRevisionUnchanged != nil && !*ph.PoolRevisionUnchanged {
+				failureReasons = append(failureReasons, "controller_rollout: unexpected SandboxPool fastletRevision change")
+			}
+			if ph.SurvivorPingTotal > 0 && ph.SurvivorPingOK < ph.SurvivorPingTotal {
+				failureReasons = append(failureReasons, fmt.Sprintf("controller_rollout: survivor ping disrupted (%d/%d ok)", ph.SurvivorPingOK, ph.SurvivorPingTotal))
+			}
+			if ph.PostReadyCreateFailures > 0 {
+				failureReasons = append(failureReasons, fmt.Sprintf("controller_rollout: %d create(s) failed after controller Ready (cold-start heartbeat window)", ph.PostReadyCreateFailures))
+			}
+		case "pool_rollout":
+			if ph.FailedCreates > 0 {
+				failureReasons = append(failureReasons, fmt.Sprintf("pool_rollout: %d incremental create(s) failed", ph.FailedCreates))
+			}
+			if ph.CreatesOnOldPods > 0 {
+				failureReasons = append(failureReasons, fmt.Sprintf("pool_rollout: %d create(s) landed on Draining old Fastlet Pod(s)", ph.CreatesOnOldPods))
+			}
+			if ph.SurvivorPingTotal > 0 && ph.SurvivorPingOK < ph.SurvivorPingTotal {
+				failureReasons = append(failureReasons, fmt.Sprintf("pool_rollout: survivor ping disrupted while Draining (%d/%d ok)", ph.SurvivorPingOK, ph.SurvivorPingTotal))
+			}
+			if pm := ph.PauseMigration; pm != nil && pm.Attempted > 0 {
+				if pm.OldPodPreservedUntilPublish != nil && !*pm.OldPodPreservedUntilPublish {
+					failureReasons = append(failureReasons, "pool_rollout: old Fastlet Pod disappeared before Pause checkpoint publish completed")
+				}
+				if !pm.OldPodDeletedAfterDrain {
+					failureReasons = append(failureReasons, "pool_rollout: draining old Fastlet Pods were not deleted after survivors released")
+				}
+				if pm.PauseSucceeded < pm.Attempted || pm.PublishSucceeded < pm.Attempted ||
+					pm.ResumeSucceeded < pm.Attempted || pm.MarkerIntact < pm.Attempted ||
+					pm.ResumedOnNewFastlet < pm.Attempted {
+					failureReasons = append(failureReasons, fmt.Sprintf(
+						"pool_rollout: pause-migration incomplete (attempted=%d pause=%d publish=%d resume=%d marker=%d new_fastlet=%d)",
+						pm.Attempted, pm.PauseSucceeded, pm.PublishSucceeded, pm.ResumeSucceeded, pm.MarkerIntact, pm.ResumedOnNewFastlet))
+				}
+			}
+		case "pool_rollout_blocked":
+			if ph.BlockedLivelockDetected {
+				failureReasons = append(failureReasons, fmt.Sprintf(
+					"pool_rollout_blocked: full-node podAntiAffinity livelock detected (phase=Blocked, old_pods_draining=0, creates_on_old_pods=%d)",
+					ph.CreatesOnOldPods))
+			}
+			if ph.FailedCreates > 0 {
+				failureReasons = append(failureReasons, fmt.Sprintf("pool_rollout_blocked: %d incremental create(s) failed", ph.FailedCreates))
+			}
+		default:
+			if ph.FailedCreates > 0 {
+				failureReasons = append(failureReasons, fmt.Sprintf("%s: %d create(s) failed", ph.Phase, ph.FailedCreates))
+			}
 		}
 	}
 	if !hasDisruptionPhase {
@@ -736,7 +1305,7 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 	}
 
 	status := "passed"
-	if totalOps == 0 || failedOps > 0 || totalSurvivorDrops > 0 || survivorSetupFailures > 0 || !allTriggersOK || ctx.Err() != nil {
+	if totalOps == 0 || survivorSetupFailures > 0 || len(failureReasons) > 0 || ctx.Err() != nil {
 		status = "failed"
 	}
 
@@ -767,18 +1336,26 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 			"scenarios":                       spec.Scenarios,
 			"target_rps":                      spec.TargetRPS,
 			"survivor_count":                  spec.SurvivorCount,
+			"disk_io_probe_interval_ms":       spec.DiskIOProbeIntervalMs,
+			"pause_dirty_mib":                 spec.PauseDirtyMiB,
 			"pool_name":                       spec.PoolName,
 			"daemonset_name":                  spec.DaemonSetName,
+			"controller_deployment_name":      spec.ControllerDeploymentName,
 			"phases":                          phases,
 			"worst_max_outage_window_ms":      worstOutageMs,
+			"worst_survivor_disk_io_stall_ms": worstDiskIOStallMs,
 			"min_create_success_pct":          minCreateSuccessPct,
 			"total_survivor_drops":            totalSurvivorDrops,
+			"total_long_proc_drops":           totalLongProcDrops,
+			"total_survivor_disk_io_errors":   totalDiskIOErrors,
 			"survivor_setup_failures":         survivorSetupFailures,
 			"baseline_api_ack_p99_ms":         baseAckDist.P99Ms,
 			"baseline_first_ping_p99_ms":      basePingDist.P99Ms,
 			"post_rollout_create_success_pct": postRolloutSuccessPct,
+			"failure_reasons":                 failureReasons,
 		},
 	}
+	errMu.Lock()
 	if len(errCounts) > 0 {
 		res.Errors = errCounts
 	}
@@ -788,6 +1365,7 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 	if len(errSamples) > 0 {
 		res.ErrorSamples = errSamples
 	}
+	errMu.Unlock()
 
 	if hooks.MetricsSnapshotter != nil {
 		ov, prom, err := hooks.MetricsSnapshotter.AfterSuite(ctx, s.Name())
@@ -800,6 +1378,74 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 	}
 
 	return res, samples, nil
+}
+
+// buildInVMDiskIOProbeCommand constructs a lightweight background probe that performs
+// periodic 4 KiB write+fsync operations directly against the sandbox rootfs inside the VM,
+// logging per-operation wall-clock latency (capturing ublk user-recovery I/O quiesce stalls
+// and EIO errors) while also acting as a long-lived in-VM process continuity canary.
+func buildInVMDiskIOProbeCommand(intervalSec float64) string {
+	py := fmt.Sprintf(`import os, time
+p, logp, pidp = %q, %q, %q
+with open(pidp, "w") as f:
+    f.write(str(os.getpid()))
+buf = b"x" * 4096
+while True:
+    t0 = time.monotonic()
+    ts = int(time.time() * 1000)
+    err = ""
+    try:
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            os.write(fd, buf)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except Exception as e:
+        err = (type(e).__name__ + ":" + str(e).replace("\n", " "))[:80]
+    dt = (time.monotonic() - t0) * 1000.0
+    try:
+        with open(logp, "a") as lf:
+            lf.write(f"{ts} {dt:.3f} {err}\n")
+    except Exception:
+        pass
+    time.sleep(%.3f)
+`, rolloutIOProbeDataPath, rolloutIOProbeLogPath, rolloutIOProbePIDPath, intervalSec)
+	return fmt.Sprintf("python3 -c %s >/dev/null 2>&1", shellSingleQuote(py))
+}
+
+func parseSurvivorVerifyOutput(stdout string) (marker string, procAlive bool, ioLats []float64, ioErrs []string) {
+	inLog := false
+	for _, rawLine := range strings.Split(stdout, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !inLog {
+			if line == "---IOLOG---" {
+				inLog = true
+				continue
+			}
+			if strings.HasPrefix(line, "MARKER=") {
+				marker = strings.TrimPrefix(line, "MARKER=")
+			} else if strings.HasPrefix(line, "PROC=") {
+				procAlive = strings.TrimPrefix(line, "PROC=") == "ALIVE"
+			}
+			continue
+		}
+		if line == "" {
+			continue
+		}
+		fields := strings.SplitN(line, " ", 3)
+		if len(fields) < 2 {
+			continue
+		}
+		if len(fields) >= 3 && strings.TrimSpace(fields[2]) != "" {
+			ioErrs = append(ioErrs, strings.TrimSpace(fields[2]))
+			continue
+		}
+		if lat, err := strconv.ParseFloat(fields[1], 64); err == nil && lat >= 0 {
+			ioLats = append(ioLats, lat)
+		}
+	}
+	return marker, procAlive, ioLats, ioErrs
 }
 
 // computeMaxOutageWindowMs calculates the longest contiguous wall-clock failure streak
@@ -889,17 +1535,30 @@ func shellSingleQuote(s string) string {
 }
 
 func defaultRolloutDisruptionSpec() *profile.RolloutDisruptionSuiteSpec {
+	relax := true
 	return &profile.RolloutDisruptionSuiteSpec{
-		Scenarios:               []string{"pool_rollout", "multi_fastlet_colocation", "daemonset_rollout"},
-		TargetRPS:               2.0,
-		BaselineSeconds:         10,
-		PostRolloutSeconds:      10,
-		RolloutTimeoutSeconds:   180,
-		ColocationHoldSeconds:   10,
-		SurvivorCount:           4,
-		SurvivorProbeIntervalMs: 500,
-		DaemonSetName:           "firecracker-runtime",
-		ReadinessPollMs:         10,
+		Scenarios: []string{
+			"controller_rollout",
+			"pool_rollout_blocked",
+			"pool_rollout",
+			"multi_fastlet_colocation",
+			"daemonset_rollout",
+		},
+		TargetRPS:                       2.0,
+		BaselineSeconds:                 10,
+		PostRolloutSeconds:              10,
+		RolloutTimeoutSeconds:           180,
+		ColocationHoldSeconds:           10,
+		DrainHoldSeconds:                10,
+		BlockedObserveSeconds:           45,
+		SurvivorCount:                   6,
+		SurvivorProbeIntervalMs:         500,
+		DiskIOProbeIntervalMs:           200,
+		PauseDirtyMiB:                   16,
+		DaemonSetName:                   "firecracker-runtime",
+		ControllerDeploymentName:        "fast-sandbox-controller",
+		RelaxAntiAffinityForPoolRollout: &relax,
+		ReadinessPollMs:                 10,
 	}
 }
 
@@ -922,17 +1581,36 @@ func mergeRolloutDisruptionSpec(dst, src *profile.RolloutDisruptionSuiteSpec) {
 	if src.ColocationHoldSeconds > 0 {
 		dst.ColocationHoldSeconds = src.ColocationHoldSeconds
 	}
+	if src.DrainHoldSeconds > 0 {
+		dst.DrainHoldSeconds = src.DrainHoldSeconds
+	}
+	if src.BlockedObserveSeconds > 0 {
+		dst.BlockedObserveSeconds = src.BlockedObserveSeconds
+	}
 	if src.SurvivorCount > 0 {
 		dst.SurvivorCount = src.SurvivorCount
 	}
 	if src.SurvivorProbeIntervalMs > 0 {
 		dst.SurvivorProbeIntervalMs = src.SurvivorProbeIntervalMs
 	}
+	if src.DiskIOProbeIntervalMs > 0 {
+		dst.DiskIOProbeIntervalMs = src.DiskIOProbeIntervalMs
+	}
+	if src.PauseDirtyMiB > 0 {
+		dst.PauseDirtyMiB = src.PauseDirtyMiB
+	}
 	if strings.TrimSpace(src.PoolName) != "" {
 		dst.PoolName = strings.TrimSpace(src.PoolName)
 	}
 	if strings.TrimSpace(src.DaemonSetName) != "" {
 		dst.DaemonSetName = strings.TrimSpace(src.DaemonSetName)
+	}
+	if strings.TrimSpace(src.ControllerDeploymentName) != "" {
+		dst.ControllerDeploymentName = strings.TrimSpace(src.ControllerDeploymentName)
+	}
+	if src.RelaxAntiAffinityForPoolRollout != nil {
+		v := *src.RelaxAntiAffinityForPoolRollout
+		dst.RelaxAntiAffinityForPoolRollout = &v
 	}
 	if src.ReadinessPollMs > 0 {
 		dst.ReadinessPollMs = src.ReadinessPollMs

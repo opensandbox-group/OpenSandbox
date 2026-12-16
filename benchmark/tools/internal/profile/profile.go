@@ -334,18 +334,24 @@ type NoisyNeighborSuiteSpec struct {
 }
 
 type RolloutDisruptionSuiteSpec struct {
-	Scenarios               []string `yaml:"scenarios,omitempty" json:"scenarios,omitempty"`
-	TargetRPS               float64  `yaml:"targetRps,omitempty" json:"targetRps,omitempty"`
-	BaselineSeconds         int      `yaml:"baselineSeconds,omitempty" json:"baselineSeconds,omitempty"`
-	PostRolloutSeconds      int      `yaml:"postRolloutSeconds,omitempty" json:"postRolloutSeconds,omitempty"`
-	RolloutTimeoutSeconds   int      `yaml:"rolloutTimeoutSeconds,omitempty" json:"rolloutTimeoutSeconds,omitempty"`
-	ColocationHoldSeconds   int      `yaml:"colocationHoldSeconds,omitempty" json:"colocationHoldSeconds,omitempty"`
-	SurvivorCount           int      `yaml:"survivorCount,omitempty" json:"survivorCount,omitempty"`
-	SurvivorProbeIntervalMs int      `yaml:"survivorProbeIntervalMs,omitempty" json:"survivorProbeIntervalMs,omitempty"`
-	PoolName                string   `yaml:"poolName,omitempty" json:"poolName,omitempty"`
-	DaemonSetName           string   `yaml:"daemonSetName,omitempty" json:"daemonSetName,omitempty"`
-	ReadinessPollMs         int      `yaml:"readinessPollMs,omitempty" json:"readinessPollMs,omitempty"`
-	TraceSamplerArg         *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
+	Scenarios                       []string `yaml:"scenarios,omitempty" json:"scenarios,omitempty"`
+	TargetRPS                       float64  `yaml:"targetRps,omitempty" json:"targetRps,omitempty"`
+	BaselineSeconds                 int      `yaml:"baselineSeconds,omitempty" json:"baselineSeconds,omitempty"`
+	PostRolloutSeconds              int      `yaml:"postRolloutSeconds,omitempty" json:"postRolloutSeconds,omitempty"`
+	RolloutTimeoutSeconds           int      `yaml:"rolloutTimeoutSeconds,omitempty" json:"rolloutTimeoutSeconds,omitempty"`
+	ColocationHoldSeconds           int      `yaml:"colocationHoldSeconds,omitempty" json:"colocationHoldSeconds,omitempty"`
+	DrainHoldSeconds                int      `yaml:"drainHoldSeconds,omitempty" json:"drainHoldSeconds,omitempty"`
+	BlockedObserveSeconds           int      `yaml:"blockedObserveSeconds,omitempty" json:"blockedObserveSeconds,omitempty"`
+	SurvivorCount                   int      `yaml:"survivorCount,omitempty" json:"survivorCount,omitempty"`
+	SurvivorProbeIntervalMs         int      `yaml:"survivorProbeIntervalMs,omitempty" json:"survivorProbeIntervalMs,omitempty"`
+	DiskIOProbeIntervalMs           int      `yaml:"diskIoProbeIntervalMs,omitempty" json:"diskIoProbeIntervalMs,omitempty"`
+	PauseDirtyMiB                   int      `yaml:"pauseDirtyMiB,omitempty" json:"pauseDirtyMiB,omitempty"`
+	PoolName                        string   `yaml:"poolName,omitempty" json:"poolName,omitempty"`
+	DaemonSetName                   string   `yaml:"daemonSetName,omitempty" json:"daemonSetName,omitempty"`
+	ControllerDeploymentName        string   `yaml:"controllerDeploymentName,omitempty" json:"controllerDeploymentName,omitempty"`
+	RelaxAntiAffinityForPoolRollout *bool    `yaml:"relaxAntiAffinityForPoolRollout,omitempty" json:"relaxAntiAffinityForPoolRollout,omitempty"`
+	ReadinessPollMs                 int      `yaml:"readinessPollMs,omitempty" json:"readinessPollMs,omitempty"`
+	TraceSamplerArg                 *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
 }
 
 type EgressScaleSuiteSpec struct {
@@ -538,7 +544,13 @@ func (p *BenchmarkProfile) ApplyDefaults() {
 	if p.Suites.RolloutDisruption != nil {
 		rd := p.Suites.RolloutDisruption
 		if len(rd.Scenarios) == 0 {
-			rd.Scenarios = []string{"pool_rollout", "multi_fastlet_colocation", "daemonset_rollout"}
+			rd.Scenarios = []string{
+				"controller_rollout",
+				"pool_rollout_blocked",
+				"pool_rollout",
+				"multi_fastlet_colocation",
+				"daemonset_rollout",
+			}
 		}
 		if rd.TargetRPS == 0 {
 			rd.TargetRPS = 2.0
@@ -555,14 +567,33 @@ func (p *BenchmarkProfile) ApplyDefaults() {
 		if rd.ColocationHoldSeconds == 0 {
 			rd.ColocationHoldSeconds = 10
 		}
+		if rd.DrainHoldSeconds == 0 {
+			rd.DrainHoldSeconds = 10
+		}
+		if rd.BlockedObserveSeconds == 0 {
+			rd.BlockedObserveSeconds = 45
+		}
 		if rd.SurvivorCount == 0 {
-			rd.SurvivorCount = 4
+			rd.SurvivorCount = 6
 		}
 		if rd.SurvivorProbeIntervalMs == 0 {
 			rd.SurvivorProbeIntervalMs = 500
 		}
+		if rd.DiskIOProbeIntervalMs == 0 {
+			rd.DiskIOProbeIntervalMs = 200
+		}
+		if rd.PauseDirtyMiB == 0 {
+			rd.PauseDirtyMiB = 16
+		}
 		if strings.TrimSpace(rd.DaemonSetName) == "" {
 			rd.DaemonSetName = "firecracker-runtime"
+		}
+		if strings.TrimSpace(rd.ControllerDeploymentName) == "" {
+			rd.ControllerDeploymentName = "fast-sandbox-controller"
+		}
+		if rd.RelaxAntiAffinityForPoolRollout == nil {
+			v := true
+			rd.RelaxAntiAffinityForPoolRollout = &v
 		}
 		if rd.ReadinessPollMs == 0 {
 			rd.ReadinessPollMs = 10
@@ -852,20 +883,32 @@ func (p *BenchmarkProfile) Validate() error {
 		if rd.ColocationHoldSeconds < 0 {
 			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.colocationHoldSeconds must be >= 0, got %d", rd.ColocationHoldSeconds))
 		}
+		if rd.DrainHoldSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.drainHoldSeconds must be >= 0, got %d", rd.DrainHoldSeconds))
+		}
+		if rd.BlockedObserveSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.blockedObserveSeconds must be >= 0, got %d", rd.BlockedObserveSeconds))
+		}
 		if rd.SurvivorCount < 0 {
 			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.survivorCount must be >= 0, got %d", rd.SurvivorCount))
 		}
 		if rd.SurvivorProbeIntervalMs < 0 {
 			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.survivorProbeIntervalMs must be >= 0, got %d", rd.SurvivorProbeIntervalMs))
 		}
+		if rd.DiskIOProbeIntervalMs < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.diskIoProbeIntervalMs must be >= 0, got %d", rd.DiskIOProbeIntervalMs))
+		}
+		if rd.PauseDirtyMiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.pauseDirtyMiB must be >= 0, got %d", rd.PauseDirtyMiB))
+		}
 		if rd.ReadinessPollMs < 0 {
 			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.readinessPollMs must be >= 0, got %d", rd.ReadinessPollMs))
 		}
 		for _, sc := range rd.Scenarios {
 			switch sc {
-			case "pool_rollout", "multi_fastlet_colocation", "daemonset_rollout":
+			case "controller_rollout", "pool_rollout", "pool_rollout_blocked", "multi_fastlet_colocation", "daemonset_rollout":
 			default:
-				errs = append(errs, fmt.Errorf("suites.rolloutDisruption.scenarios contains unsupported scenario %q (expected pool_rollout, multi_fastlet_colocation, or daemonset_rollout)", sc))
+				errs = append(errs, fmt.Errorf("suites.rolloutDisruption.scenarios contains unsupported scenario %q (expected controller_rollout, pool_rollout, pool_rollout_blocked, multi_fastlet_colocation, or daemonset_rollout)", sc))
 			}
 		}
 	}

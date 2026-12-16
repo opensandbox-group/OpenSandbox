@@ -69,28 +69,70 @@ type PublishWaiter interface {
 
 // RolloutTriggerOptions configures cluster rollout disruption operations invoked by rollout-disruption.
 type RolloutTriggerOptions struct {
-	PoolName       string
-	DaemonSetName  string
-	Timeout        time.Duration
-	ColocationHold time.Duration
-	PollInterval   time.Duration
+	PoolName          string
+	DaemonSetName     string
+	DeploymentName    string
+	Timeout           time.Duration
+	ColocationHold    time.Duration
+	BlockedObserve    time.Duration
+	PollInterval      time.Duration
+	RelaxAntiAffinity bool
 }
 
 // RolloutTriggerResult summarizes a completed or timed-out cluster rollout disruption.
 type RolloutTriggerResult struct {
-	Scenario         string   `json:"scenario"`
-	Target           string   `json:"target"`
-	TargetNode       string   `json:"target_node,omitempty"`
-	DurationSeconds  float64  `json:"duration_seconds"`
-	AffectedPods     []string `json:"affected_pods,omitempty"`
-	RolloutCompleted bool     `json:"rollout_completed"`
-	Detail           string   `json:"detail,omitempty"`
+	Scenario                    string    `json:"scenario"`
+	Target                      string    `json:"target"`
+	TargetNode                  string    `json:"target_node,omitempty"`
+	DurationSeconds             float64   `json:"duration_seconds"`
+	AffectedPods                []string  `json:"affected_pods,omitempty"`
+	RolloutCompleted            bool      `json:"rollout_completed"`
+	Detail                      string    `json:"detail,omitempty"`
+	UpgradePhases               []string  `json:"upgrade_phases,omitempty"`
+	FinalUpgradePhase           string    `json:"final_upgrade_phase,omitempty"`
+	SurgeReadySeconds           float64   `json:"surge_ready_seconds,omitempty"`
+	DrainCompleteSeconds        float64   `json:"drain_complete_seconds,omitempty"`
+	PoolFastletPodsUnchanged    *bool     `json:"pool_fastlet_pods_unchanged,omitempty"`
+	PoolRevisionUnchanged       *bool     `json:"pool_revision_unchanged,omitempty"`
+	UnexpectedFastletPodChanges int       `json:"unexpected_fastlet_pod_changes,omitempty"`
+	OldPodsDraining             int       `json:"old_pods_draining,omitempty"`
+	BlockedLivelockDetected     bool      `json:"blocked_livelock_detected,omitempty"`
+	ControllerReadyAt           time.Time `json:"controller_ready_at,omitempty"`
+	OldFastletPods              []string  `json:"old_fastlet_pods,omitempty"`
+	NewFastletPods              []string  `json:"new_fastlet_pods,omitempty"`
 }
 
-// RolloutTrigger executes controlled cluster disruption scenarios (SandboxPool rollout,
-// same-node multi-Fastlet co-location, or firecracker-runtime DaemonSet rolling restart).
+// SandboxPlacement identifies which Fastlet Pod and node currently host a Sandbox.
+type SandboxPlacement struct {
+	FastletPodName string
+	FastletPodUID  string
+	NodeName       string
+}
+
+// PoolRolloutSession coordinates a staged ResourceAware SandboxPool rollout so the
+// benchmark can hold survivors on draining old Pods, run Pause/Resume migration, and
+// verify old Pod cleanup before completion.
+type PoolRolloutSession interface {
+	Target() string
+	OldFastletPods() []string
+	WaitDraining(ctx context.Context, timeout time.Duration) (*RolloutTriggerResult, error)
+	OldPodsAlive(ctx context.Context) (int, error)
+	WaitCompleted(ctx context.Context, timeout time.Duration) (*RolloutTriggerResult, error)
+	Finish(rollback bool) error
+}
+
+// RolloutTrigger executes controlled cluster disruption scenarios (controller-only rollout,
+// SandboxPool rollout / blocked observation, same-node multi-Fastlet co-location, or
+// firecracker-runtime DaemonSet rolling restart).
 type RolloutTrigger interface {
 	TriggerRollout(ctx context.Context, scenario string, opts RolloutTriggerOptions) (*RolloutTriggerResult, error)
+}
+
+// StagedPoolRolloutTrigger is an optional extension implemented by cluster RolloutTriggers
+// that support staged SandboxPool rollout observation and sandbox Fastlet placement lookups.
+type StagedPoolRolloutTrigger interface {
+	BeginPoolRollout(ctx context.Context, opts RolloutTriggerOptions) (PoolRolloutSession, error)
+	SandboxPlacement(ctx context.Context, sandboxID string) (*SandboxPlacement, error)
 }
 
 // MetricsSnapshotter captures before/after white-box OverlayBD and Prometheus metric deltas.
