@@ -22,6 +22,7 @@ import {
   DEFAULT_EGRESS_PORT,
   SandboxManager,
   type ExecutionHandlers,
+  type FilesystemEvent,
   type ExecutionComplete,
   type ExecutionError,
   type ExecutionInit,
@@ -1020,6 +1021,31 @@ test("03a line-based file reading with offset and limit", async () => {
   expect(result3).toBe("line1\nline2");
 
   await sandbox.files.deleteFiles([testPath]);
+});
+
+test("03b watch files", async () => {
+  if (!sandbox) throw new Error("sandbox not created");
+  const files = sandbox.files;
+  if (!files.watch) throw new Error("sandbox.files has no watch");
+
+  const directory = "/tmp/watch-e2e";
+  const path = `${directory}/written.txt`;
+  await files.createDirectories([{ path: directory, mode: 755 }]);
+
+  const seen: FilesystemEvent[] = [];
+  for await (const event of files.watch(directory)) {
+    seen.push(event);
+    if (event.type === "init") {
+      // The watch is live: write the file it should report.
+      await files.writeFiles([{ path, data: "watched" }]);
+    } else if (event.type === "create" && event.path === path) {
+      break;
+    }
+  }
+
+  expect(seen[0]).toMatchObject({ type: "init", path: directory });
+  expect(seen.at(-1)?.isDir).toBe(false);
+  await files.deleteDirectories([directory]);
 });
 
 test("04 interrupt command", async () => {

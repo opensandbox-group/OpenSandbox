@@ -120,6 +120,8 @@ export type {
   FileEntryType,
   FileInfo,
   FileMetadata,
+  FilesystemEvent,
+  FilesystemEventType,
   Permission,
   RenameFileItem,
   ReplaceFileContentItem,
@@ -210,6 +212,7 @@ export type {
   MoveEntry,
   SearchEntry,
   SetPermissionEntry,
+  WatchOptions,
   WriteEntry,
 } from "./models/filesystem.js";
 export type { SandboxFiles } from "./services/filesystem.js";

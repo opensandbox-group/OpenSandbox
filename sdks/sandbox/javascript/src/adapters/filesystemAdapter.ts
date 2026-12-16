@@ -23,6 +23,7 @@ import type {
   FileInfo,
   FileMetadata,
   FilesInfoResponse,
+  FilesystemEvent,
   MoveEntry,
   Permission,
   RenameFileItem,
@@ -31,11 +32,13 @@ import type {
   SearchEntry,
   SearchFilesResponse,
   SetPermissionEntry,
+  WatchOptions,
   WriteEntry,
 } from "../models/filesystem.js";
 import { replaceItemsByPath } from "./replaceItems.js";
 import { throwOnUploadFailure } from "./uploadFailure.js";
 import { createReadBytesResponse, readResponseBody } from "./downloadResponse.js";
+import { readFilesystemEvents } from "./filesystemWatch.js";
 
 function joinUrl(baseUrl: string, pathname: string): string {
   const base = baseUrl.endsWith("/") ? baseUrl.slice(0, -1) : baseUrl;
@@ -207,6 +210,8 @@ export interface FilesystemAdapterOptions {
    * See `ConnectionConfig.uploadFetch`. Falls back to `fetch`.
    */
   uploadFetch?: typeof fetch;
+  /** Fetch used for event streams. See `ConnectionConfig.sseFetch`. Falls back to `fetch`. */
+  sseFetch?: typeof fetch;
   headers?: Record<string, string>;
 }
 
@@ -248,6 +253,7 @@ export class FilesystemAdapter implements SandboxFiles {
   }
   private readonly fetch: typeof fetch;
   private readonly uploadFetch: typeof fetch;
+  private readonly sseFetch: typeof fetch;
 
   private static readonly Api = {
     // This is intentionally derived from OpenAPI schema types so API changes surface quickly.
@@ -276,6 +282,7 @@ export class FilesystemAdapter implements SandboxFiles {
   ) {
     this.fetch = opts.fetch ?? fetch;
     this.uploadFetch = opts.uploadFetch ?? this.fetch;
+    this.sseFetch = opts.sseFetch ?? this.fetch;
   }
 
   withIdentity(uid: number, gid: number): SandboxFiles {
@@ -483,6 +490,21 @@ export class FilesystemAdapter implements SandboxFiles {
       );
     }
     return ok.map((x) => this.mapApiFileInfo(x));
+  }
+
+  async *watch(path: string, opts: WatchOptions = {}): AsyncIterable<FilesystemEvent> {
+    const query = new URLSearchParams({ path });
+    if (opts.recursive) query.set("recursive", "true");
+    if (opts.events?.length) query.set("events", opts.events.join(","));
+    const res = await this.sseFetch(`${joinUrl(this.opts.baseUrl, "/files/watch")}?${query}`, {
+      method: "GET",
+      headers: {
+        accept: "text/event-stream",
+        ...(this.opts.headers ?? {}),
+      },
+      signal: opts.signal,
+    });
+    yield* readFilesystemEvents(res, opts.signal);
   }
 
   private async uploadFile(

@@ -242,6 +242,14 @@ console.log(files.map((f) => f.path));
 await sandbox.files.deleteDirectories(["/tmp/demo"]);
 ```
 
+Watch a directory for changes. Events start with `init` once the watch is live; after an `overflow` some events were lost, so rescan. Iteration ends when the directory itself is removed or moved. If the stream is cut off, it throws a `SandboxException` with code `FILESYSTEM_WATCH_INTERRUPTED`: rescan and watch again. Stop with `break` or an `AbortSignal`.
+
+```ts
+for await (const event of sandbox.files.watch!("/workspace", { recursive: true })) {
+  console.log(event.type, event.path, event.newPath);
+}
+```
+
 ### 5. Endpoints
 
 `getEndpoint()` returns an endpoint **without a scheme** (for example `"localhost:44772"`). Use `getEndpointUrl()` if you want a ready-to-use absolute URL (for example `"http://localhost:44772"`).
