@@ -196,7 +196,7 @@ Console.WriteLine($"running={status.Running}, cursor={logs.Cursor}");
 
 ### 4. Comprehensive File Operations
 
-Manage files and directories, including read, write, list/search, and delete.
+Manage files and directories, including read, write, list/search, delete, and watch.
 
 ```csharp
 await sandbox.Files.CreateDirectoriesAsync(new[]
@@ -222,6 +222,16 @@ await sandbox.Files.DeleteDirectoriesAsync(new[] { "/tmp/demo" });
 
 // Delete one or more files directly.
 await sandbox.Files.DeleteFilesAsync(new[] { "/tmp/demo/hello.txt" });
+```
+
+To follow changes under a directory, `WatchAsync` yields each event, starting with `init` once the watch is live. The loop ends when the directory itself is removed or moved away, and throws a `SandboxException` when execd reports an error or the stream breaks. Cancelling the token or leaving the loop closes the stream. A watch is never resumed, so after it ends, rescan and watch again.
+
+```csharp
+await foreach (var ev in sandbox.Files.WatchAsync(
+    "/workspace", new WatchOptions { Recursive = true }, cancellationToken))
+{
+    Console.WriteLine($"{ev.Type} {ev.Path}");
+}
 ```
 
 ### 5. Snapshots

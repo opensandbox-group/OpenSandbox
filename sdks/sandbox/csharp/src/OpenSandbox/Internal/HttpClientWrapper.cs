@@ -675,7 +675,7 @@ internal sealed class HttpClientWrapper
         }
     }
 
-    private string BuildUrl(string path, Dictionary<string, string?>? queryParams = null)
+    internal string BuildUrl(string path, Dictionary<string, string?>? queryParams = null)
     {
         var url = path.StartsWith("/") ? $"{_baseUrl}{path}" : $"{_baseUrl}/{path}";
 

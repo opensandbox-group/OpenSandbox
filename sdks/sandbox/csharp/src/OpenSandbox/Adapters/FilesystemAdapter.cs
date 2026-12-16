@@ -26,10 +26,11 @@ namespace OpenSandbox.Adapters;
 /// <summary>
 /// Adapter for the execd filesystem service.
 /// </summary>
-internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandboxFiles
+internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandboxFiles, IWatchSandboxFiles
 {
     internal const uint MaxIdentityId = uint.MaxValue - 1;
     private readonly HttpClientWrapper _client;
+    private readonly HttpClient? _sseHttpClient;
     private readonly string _baseUrl;
     private readonly string _identityBaseUrl;
     private readonly IReadOnlyDictionary<string, string> _headers;
@@ -45,9 +46,11 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandbo
         HttpClientWrapper client,
         string baseUrl,
         IReadOnlyDictionary<string, string> headers,
-        string? identityBaseUrl = null)
+        string? identityBaseUrl = null,
+        HttpClient? sseHttpClient = null)
     {
         _client = client ?? throw new ArgumentNullException(nameof(client));
+        _sseHttpClient = sseHttpClient;
         _baseUrl = baseUrl?.TrimEnd('/') ?? throw new ArgumentNullException(nameof(baseUrl));
         _identityBaseUrl = identityBaseUrl?.TrimEnd('/') ?? _baseUrl;
         _headers = headers ?? new Dictionary<string, string>();
@@ -60,7 +63,7 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandbo
         if (gid > MaxIdentityId)
             throw new ArgumentOutOfRangeException(nameof(gid), $"GID must be between 0 and {MaxIdentityId}.");
         var baseUrl = _identityBaseUrl + FormattableString.Invariant($"/v1/filesystem/{uid}/{gid}");
-        return new FilesystemAdapter(_client.WithBaseUrl(baseUrl), baseUrl, _headers, _identityBaseUrl);
+        return new FilesystemAdapter(_client.WithBaseUrl(baseUrl), baseUrl, _headers, _identityBaseUrl, _sseHttpClient);
     }
 
     public async Task<IReadOnlyDictionary<string, SandboxFileInfo>> GetFileInfoAsync(
@@ -217,6 +220,39 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandbo
         await _client.EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
         var body = await HttpClientWrapper.ReadContentBytesAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return CreateReadBytesResponse(response, body, options);
+    }
+
+    public async IAsyncEnumerable<FilesystemEvent> WatchAsync(
+        string path,
+        WatchOptions? options = null,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        // Isolated sessions reuse this adapter without a stream client: they have no watch route.
+        if (_sseHttpClient == null)
+            throw new NotSupportedException("This filesystem does not support watching.");
+
+        var query = new Dictionary<string, string?> { ["path"] = path };
+        if (options?.Recursive == true)
+            query["recursive"] = "true";
+        if (options?.Events is { Count: > 0 } events)
+            query["events"] = string.Join(",", events.Select(e => e.ToString().ToLowerInvariant()));
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, _client.BuildUrl("/files/watch", query));
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+        foreach (var header in _headers)
+        {
+            request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+        }
+
+        using var response = await _sseHttpClient
+            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+            .ConfigureAwait(false);
+        await SseParser.EnsureSuccessAsync(response, "Failed to watch directory").ConfigureAwait(false);
+
+        await foreach (var ev in FilesystemWatchReader.ReadEventsAsync(response, cancellationToken).ConfigureAwait(false))
+        {
+            yield return ev;
+        }
     }
 
     public async IAsyncEnumerable<byte[]> ReadBytesStreamAsync(

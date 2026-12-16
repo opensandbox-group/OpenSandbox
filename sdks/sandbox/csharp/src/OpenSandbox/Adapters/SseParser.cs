@@ -34,6 +34,7 @@ internal static class SseParser
     /// Parses an SSE-like stream that may be either:
     /// - standard SSE frames (data: {...}\n\n)
     /// - newline-delimited JSON (one JSON object per line)
+    /// Payloads that do not parse are skipped.
     /// </summary>
     /// <typeparam name="T">The type to deserialize each event to.</typeparam>
     /// <param name="response">The HTTP response to parse.</param>
@@ -45,48 +46,76 @@ internal static class SseParser
         string? fallbackErrorMessage = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        if (!response.IsSuccessStatusCode)
+        await EnsureSuccessAsync(response, fallbackErrorMessage).ConfigureAwait(false);
+
+        await foreach (var payload in ReadPayloadsAsync(response, cancellationToken).ConfigureAwait(false))
         {
-            var text = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-            var requestId = response.Headers.TryGetValues(Constants.RequestIdHeader, out var values)
-                ? values.FirstOrDefault()
-                : null;
-
-            object? parsed = null;
-            string? errorMessage = null;
-            string? errorCode = null;
-
-            if (!string.IsNullOrEmpty(text))
+            var parsedEvent = TryParseJson<T>(payload);
+            if (parsedEvent != null)
             {
-                try
+                yield return parsedEvent;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Throws a <see cref="SandboxApiException"/> built from the error body when the
+    /// stream request was refused.
+    /// </summary>
+    public static async Task EnsureSuccessAsync(HttpResponseMessage response, string? fallbackErrorMessage = null)
+    {
+        if (response.IsSuccessStatusCode)
+            return;
+
+        var text = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        var requestId = response.Headers.TryGetValues(Constants.RequestIdHeader, out var values)
+            ? values.FirstOrDefault()
+            : null;
+
+        object? parsed = null;
+        string? errorMessage = null;
+        string? errorCode = null;
+
+        if (!string.IsNullOrEmpty(text))
+        {
+            try
+            {
+                parsed = JsonSerializer.Deserialize<Dictionary<string, object>>(text, JsonOptions);
+                if (parsed is Dictionary<string, object> dict)
                 {
-                    parsed = JsonSerializer.Deserialize<Dictionary<string, object>>(text, JsonOptions);
-                    if (parsed is Dictionary<string, object> dict)
-                    {
-                        if (dict.TryGetValue("message", out var msg))
-                            errorMessage = msg?.ToString();
-                        if (dict.TryGetValue("code", out var code))
-                            errorCode = code?.ToString();
-                    }
-                }
-                catch
-                {
-                    // Ignore JSON parse errors
+                    if (dict.TryGetValue("message", out var msg))
+                        errorMessage = msg?.ToString();
+                    if (dict.TryGetValue("code", out var code))
+                        errorCode = code?.ToString();
                 }
             }
-
-            var message = errorMessage ?? $"{fallbackErrorMessage ?? $"Stream request failed (status={(int)response.StatusCode})"}" +
-                (string.IsNullOrEmpty(text) ? string.Empty : $": {text}");
-            var sandboxErrorCode = errorCode ?? SandboxErrorCodes.UnexpectedResponse;
-
-            throw new SandboxApiException(
-                message: message,
-                statusCode: (int)response.StatusCode,
-                requestId: requestId,
-                rawBody: parsed ?? text,
-                error: new SandboxError(sandboxErrorCode, errorMessage ?? message));
+            catch
+            {
+                // Ignore JSON parse errors
+            }
         }
 
+        var message = errorMessage ?? $"{fallbackErrorMessage ?? $"Stream request failed (status={(int)response.StatusCode})"}" +
+            (string.IsNullOrEmpty(text) ? string.Empty : $": {text}");
+        var sandboxErrorCode = errorCode ?? SandboxErrorCodes.UnexpectedResponse;
+
+        throw new SandboxApiException(
+            message: message,
+            statusCode: (int)response.StatusCode,
+            requestId: requestId,
+            rawBody: parsed ?? text,
+            error: new SandboxError(sandboxErrorCode, errorMessage ?? message));
+    }
+
+    /// <summary>
+    /// Reads the JSON payload of each event: the text after <c>data:</c> in SSE
+    /// frames, or the whole line in newline-delimited JSON. Comments, other SSE
+    /// fields and blank lines are skipped.
+    /// </summary>
+    public static async IAsyncEnumerable<string> ReadPayloadsAsync(
+        HttpResponseMessage response,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
         var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
         using var reader = new StreamReader(stream, Encoding.UTF8);
 
@@ -124,11 +153,7 @@ internal static class SseParser
             if (string.IsNullOrEmpty(jsonLine))
                 continue;
 
-            var parsedEvent = TryParseJson<T>(jsonLine);
-            if (parsedEvent != null)
-            {
-                yield return parsedEvent;
-            }
+            yield return jsonLine;
         }
     }
 
