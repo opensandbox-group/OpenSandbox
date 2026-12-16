@@ -49,6 +49,9 @@ func TestCgroupAncestorFiles(t *testing.T) {
 }
 
 func TestCgroupMemoryLimit(t *testing.T) {
+	escapedRoot := subtreeV2CgroupFiles()
+	escapedRoot[procCgroupPath] = "0::/kubepods.slice /pod.scope/container.scope\n"
+	escapedRoot[procMountInfoPath] = "36 25 0:31 /kubepods.slice\\040 /sys/fs/cgroup ro - cgroup2 cgroup2 rw\n"
 	hostOnlyLeaf := hostNamespaceV2CgroupFiles()
 	delete(hostOnlyLeaf, "/sys/fs/cgroup/docker-123.scope/memory.max")
 	missingHostLeaf := hostNamespaceV2CgroupFiles()
@@ -116,6 +119,12 @@ func TestCgroupMemoryLimit(t *testing.T) {
 		{
 			name:        "v2 subtree mount resolves pod limit without host mount",
 			files:       subtreeV2CgroupFiles(),
+			wantLimit:   128 << 20,
+			wantLimited: true,
+		},
+		{
+			name:        "v2 subtree mount preserves an escaped space at the end of the root",
+			files:       escapedRoot,
 			wantLimit:   128 << 20,
 			wantLimited: true,
 		},

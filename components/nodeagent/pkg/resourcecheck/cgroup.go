@@ -166,7 +166,7 @@ func (p cgroupProber) memoryLimit() (uint64, bool, error) {
 		return nil
 	}
 
-	for _, line := range strings.Split(strings.TrimSpace(string(rawCgroup)), "\n") {
+	for _, line := range strings.Split(string(rawCgroup), "\n") {
 		parts := strings.SplitN(line, ":", 3)
 		if len(parts) != 3 {
 			continue
@@ -368,16 +368,16 @@ func hasCSVOption(csv, target string) bool {
 }
 
 func cleanConcreteMountRoot(mountRoot string) (string, bool) {
-	trimmed := strings.TrimSpace(mountRoot)
-	if trimmed == "" || trimmed == "/" {
+	// Mountinfo fields are already split and unescaped. Spaces belong to the cgroup name.
+	if mountRoot == "" || mountRoot == "/" {
 		return "", false
 	}
-	for _, seg := range strings.Split(trimmed, "/") {
+	for _, seg := range strings.Split(mountRoot, "/") {
 		if seg == ".." {
 			return "", false
 		}
 	}
-	cleaned := strings.TrimPrefix(path.Clean("/"+trimmed), "/")
+	cleaned := strings.TrimPrefix(path.Clean("/"+mountRoot), "/")
 	if cleaned == "" || cleaned == "." {
 		return "", false
 	}
