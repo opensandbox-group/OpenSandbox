@@ -102,33 +102,33 @@ Cryptographic custody and envelope framing live strictly inside `components/egre
 
 ```mermaid
 sequenceDiagram
-    participant CP as "FastPath / Controller"
-    participant FL as "Fastlet (directvm + action.Manager)"
-    participant EG as "Egress Handler (Opt-In Keyring)"
-    participant ST as "Staging / Cache / S3 / OCI"
+    participant CP as FastPath / Controller
+    participant FL as Fastlet (directvm + action.Manager)
+    participant EG as Egress Handler (Opt-In Keyring)
+    participant ST as Staging / Cache / S3 / OCI
 
-    Note over CP,ST: PauseSandbox (scope = "checkpoint") or CreateSnapshot (scope = "template")
-    CP->>FL: CreateSnapshot(kind=Checkpoint|Template)
+    Note over CP,ST: PauseSandbox (scope=checkpoint) or CreateSnapshot (scope=template)
+    CP->>FL: CreateSnapshot(Checkpoint or Template)
     FL->>EG: GET /_fastlet/v1/actions/status (vaultTransfer, templateStateExport, scopedStateTransfer)
-    FL->>EG: POST /_fastlet/v1/actions (VAULT_EXPORT, sandbox={uid,namespace}, snapshot={path, seal, scope})
-    EG->>EG: Verify runtime fence, generate random 256-bit DEK, wrap with KEK[activeKid], AEAD-seal VaultFile with scope AAD
+    FL->>EG: POST /_fastlet/v1/actions (VAULT_EXPORT with uid, namespace, path, seal, scope)
+    EG->>EG: Verify runtime fence, generate 256-bit DEK, wrap under KEK[activeKid], AEAD-seal VaultFile with scope AAD
     EG->>ST: Atomic write sealed vault.json to stagingDir (0 plaintext bytes on disk)
-    EG-->>FL: 200 OK (subject sealed if checkpoint; live if template)
-    FL->>ST: Hash opaque vault.json into manifest.json platform.stateFiles & publish to S3 / OCI
+    EG-->>FL: 200 OK (subject sealed on checkpoint, kept live on template)
+    FL->>ST: Record vault.json SHA-256 in manifest.json platform.stateFiles and publish to S3 / OCI
 
-    Note over CP,ST: ResumeSandbox (scope = "checkpoint") or Clone CreateSandbox (scope = "template")
-    CP->>FL: CreateSandbox(identity={uid,namespace}, restore / templateImage)
-    FL->>ST: Pull artifact, verify manifest owner & vault.json size + SHA-256
-    FL->>FL: Restore / start Firecracker VMM (InstancePhaseStarting, PendingPlatformStateImport=true)
-    FL->>EG: POST /_fastlet/v1/actions (VAULT_IMPORT, sandbox={uid,namespace}, snapshot={path, scope})
+    Note over CP,ST: ResumeSandbox (scope=checkpoint) or Clone CreateSandbox (scope=template)
+    CP->>FL: CreateSandbox(uid, namespace, restore or templateImage)
+    FL->>ST: Pull artifact, verify manifest owner and vault.json size + SHA-256
+    FL->>FL: Restore or start Firecracker VMM (InstancePhaseStarting, PendingPlatformStateImport=true)
+    FL->>EG: POST /_fastlet/v1/actions (VAULT_IMPORT with uid, namespace, path, scope)
     alt Valid sealed envelope (matching kid + scope AAD) or legacy Plaintext v1
         EG->>EG: Unwrap DEK, open AEAD with caller-asserted scope AAD, re-stamp runtime fence
         EG-->>FL: 200 OK (re-sealed locally under activeKid)
-        FL->>FL: Commit InstancePhaseRunning & reach data-plane-ready (consumes checkpoint on Resume)
-    else Tamper / wrong kid / cross-sandbox or cross-kind AAD mismatch / missing capability
+        FL->>FL: Commit InstancePhaseRunning and reach data-plane-ready (consumes checkpoint on Resume)
+    else Tamper, wrong kid, cross-sandbox or cross-kind AAD mismatch, or missing capability
         EG-->>FL: 400 / 409 / 500 error
-        FL->>FL: Fail-closed: rollbackPostLaunch (stop VMM, release slot/disk; preserve one-shot checkpoint)
-        FL-->>CP: Runtime create/restore failed
+        FL->>FL: Fail-closed rollbackPostLaunch (stop VMM, release slot/disk, preserve one-shot checkpoint)
+        FL-->>CP: Runtime create or restore failed
     end
 ```
 
