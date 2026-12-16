@@ -32,7 +32,7 @@ Manages sandboxes, snapshots, Fast Sandbox golden-image templates, port endpoint
 | `GET /sandboxes/{sandboxId}` | Inspect sandbox state (`Pending`, `Running`, `Pausing`, `Paused`, `Resuming`, `Stopping`, `Terminated`, `Failed`), reason/message, `expiresAt`, and optional `allocation` |
 | `DELETE /sandboxes/{sandboxId}` | Request asynchronous sandbox termination (`204 No Content`) |
 | `POST /sandboxes/{sandboxId}/pause` | Asynchronously checkpoint and pause a running sandbox (`202 Accepted`; `409` if invalid state) |
-| `POST /sandboxes/{sandboxId}/resume` | Resume a `Paused` sandbox (`202 Accepted`) |
+| `POST /sandboxes/{sandboxId}/resume` | Resume a `Paused` sandbox or [retry a recoverable resume failure](/guides/pause-resume) on a Kubernetes BatchSandbox (`202 Accepted`) |
 | `POST /sandboxes/{sandboxId}/renew-expiration` | Set an absolute future `expiresAt` timestamp ([expiration semantics](/getting-started/configuration#sandbox-expiration)) |
 | `PATCH /sandboxes/{sandboxId}/metadata` | Update or remove (`null`) custom metadata labels (RFC 7396 JSON Merge Patch) |
 | `GET /sandboxes/{sandboxId}/endpoints/{port}` | Resolve routable address and required headers for a sandbox port (supports optional signed-route `expires`; sets `OPEN-SANDBOX-ORIGIN: template` for template sandboxes) |
@@ -88,6 +88,8 @@ Served by [`execd`](/architecture/data-plane/execd) inside each sandbox. *(Note:
 | **Files & Directories** | `POST /files/upload`, `GET /files/download`, `GET /files/info`, `GET /files/search`, `POST /files/mv`, `POST /files/replace`, `POST /files/permissions`, `DELETE /files`, `GET /directories/list`, `POST / DELETE /directories` | Multipart upload, single-range (`206 Partial Content`) download, glob search, atomic replacement, chmod/chown, and directory management |
 | **Isolated Sessions** | `GET /v1/isolated/capabilities`, `POST / GET /v1/isolated/session(s)`, `POST /v1/isolated/session/{id}/run`, `/runs/{runId}[/logs]`, `/files/*`, `/directories/*` | Per-session `bubblewrap` namespace execution and confined file APIs ([Isolation Sessions](/guides/isolation-sessions)) |
 | **System Metrics** | `GET /metrics`, `GET /metrics/watch` | Point-in-time and 1-second SSE-streamed sandbox CPU and memory snapshots |
+
+For byte downloads, an `If-Range` validator that does not match causes the full file to be returned, while `If-Modified-Since` and `If-Unmodified-Since` can yield `304` and `412`, respectively. These conditions do not apply to line-based downloads. Multiple satisfiable byte ranges are ignored and served as a whole-file response.
 
 ### SSE Streaming Events
 

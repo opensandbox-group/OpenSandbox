@@ -43,10 +43,11 @@ type SourceDependencies struct {
 	// Store is an isolated view of the node-local sandbox Pod cache for
 	// Pod-based Sources. These Sources must call Store.Forget after they no
 	// longer need a terminated Pod; filesystem-only Sources do not use Store.
-	Store   store.View
-	State   SourceState
-	Logger  logger.Logger
-	OnError func(error)
+	Store           store.View
+	State           SourceState
+	Logger          logger.Logger
+	OnError         func(error)
+	OnWatchOverflow func(bool)
 }
 
 // SinkDependencies carries everything a Sink factory needs.

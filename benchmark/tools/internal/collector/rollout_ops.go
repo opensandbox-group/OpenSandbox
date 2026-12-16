@@ -44,6 +44,7 @@ const (
 	rolloutTriggerAnnotationKey = "bench.opensandbox.io/rollout-trigger"
 	rolloutTriggerEnvName       = "BENCH_ROLLOUT_TRIGGER"
 	colocationTempLabelKey      = "bench.opensandbox.io/colocation-temp"
+	softReclaimTempLabelKey     = "bench.opensandbox.io/soft-reclaim-temp"
 	preferredBenchmarkPoolName  = "opensandbox-bench-pool"
 )
 
@@ -582,7 +583,8 @@ func (c *ClusterOps) resolveSandboxPool(ctx context.Context, poolName string) (*
 		if err == nil && len(list.Items) > 0 {
 			var firstNonTemp *unstructured.Unstructured
 			for i := range list.Items {
-				if list.Items[i].GetLabels()[colocationTempLabelKey] == "true" {
+				if list.Items[i].GetLabels()[colocationTempLabelKey] == "true" ||
+					list.Items[i].GetLabels()[softReclaimTempLabelKey] == "true" {
 					continue
 				}
 				if list.Items[i].GetName() == preferredBenchmarkPoolName {

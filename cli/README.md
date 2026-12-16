@@ -344,6 +344,8 @@ Patch specific rules:
 osb egress patch <sandbox-id> --rule allow=pypi.org --rule deny=internal.example.com -o json
 ```
 
+Use `--rules-file rules.json` instead of `--rule` for IP/CIDR port scopes or port-only rules. See the [CLI guide](../docs/cli/index.md) for the JSON format.
+
 If you are debugging connectivity, verify behavior with an actual command:
 
 ```bash

@@ -21,7 +21,7 @@ The runtime injects `execd` alongside the user's workload — staged onto the co
 | **Commands & Sessions** | `/command`, `/session` | Foreground SSE-streamed execution, background commands with paged log polling, and stateful Bash/POSIX shell sessions |
 | **Code Execution** | `/code`, `/code/contexts` | Persistent Jupyter kernel contexts powering the Code Interpreter SDKs |
 | **Interactive Terminals** | `/pty` | Full PTY sessions over WebSocket with single-writer / multi-viewer sharing |
-| **Files & Directories** | `/files`, `/directories`, `/v1/filesystem/{uid}/{gid}/*` | Upload, download, search, permissions, atomic staged replacement, and optional Linux UID/GID-scoped file execution |
+| **Files & Directories** | `/files`, `/directories`, `/files/watch`, `/v1/filesystem/{uid}/{gid}/*` | Upload, download, search, permissions, atomic staged replacement, change streams, and optional Linux UID/GID-scoped file execution |
 | **Isolated Sessions** | `/v1/isolated/*` | Per-session `bubblewrap` mount/user namespaces with explicit write allowlists |
 | **Metrics & Proxy** | `/metrics`, `/metrics/watch`, `/proxy/{port}` | Live sandbox CPU/memory sampling and single-port HTTP/WebSocket reverse proxying |
 
@@ -44,6 +44,8 @@ Each PTY session enforces a **one-holder, many-viewers** model: one interactive 
 ### Filesystem operations
 
 The filesystem API provides streaming uploads and downloads, glob search, batch renames, and permission management. Writes stage to a temporary sibling file and atomically rename into place whenever directory permissions allow (falling back to in-place writes otherwise) so interrupted uploads do not corrupt existing files. On Linux, trusted backends can also execute file operations under an explicit `/v1/filesystem/{uid}/{gid}` worker identity when sharing a sandbox across distinct local users.
+
+On Linux, `GET /files/watch` streams the changes under a directory. It sits on `pkg/watch`, which uses inotify directly so that renames can be paired by cookie and new subdirectories watched before their events are reported. Inotify watches come from a kernel budget the workload shares, so every stream is bounded, and execd caps the streams and the directories watched across all of them. A stream ends when execd shuts down or when `POST /internal/init` changes the sandbox's allocation or access token, so it never outlives the authorization it was opened under. Under `/v1/filesystem/{uid}/{gid}/files/watch` the watch runs in a worker with the caller's credentials, so it only sees directories that identity can read. The worker cannot see the limits shared across streams, so execd holds the stream's slot and reserves the worker's whole directory limit for as long as it runs.
 
 ## Init Supervision and Pre-Warmed Allocation Binding
 

@@ -16,6 +16,7 @@ package flag
 
 import (
 	"flag"
+	"fmt"
 	stdlog "log"
 	"os"
 	"strconv"
@@ -38,6 +39,10 @@ const (
 	runtimeInitEnv             = "EXECD_RUNTIME_INIT"
 	initAuthEnv                = "EXECD_INIT_AUTH"
 	sseLegacyCompatEnv         = "EXECD_SSE_LEGACY_COMPAT"
+	watchMaxStreamsEnv         = "EXECD_WATCH_MAX_STREAMS"
+	watchMaxDirectoriesEnv     = "EXECD_WATCH_MAX_DIRECTORIES"
+	watchMaxTotalDirsEnv       = "EXECD_WATCH_MAX_TOTAL_DIRECTORIES"
+	watchQueueSizeEnv          = "EXECD_WATCH_QUEUE_SIZE"
 )
 
 // InitFlags registers CLI flags and env overrides.
@@ -55,6 +60,10 @@ func InitFlags() {
 	RuntimeInit = false
 	InitAuth = false
 	SseLegacyCompat = false
+	WatchMaxStreams = 16
+	WatchMaxDirectories = 4096
+	WatchMaxTotalDirectories = 16384
+	WatchQueueSize = 4096
 
 	loadJupyterConnectionEnv()
 
@@ -141,6 +150,11 @@ func InitFlags() {
 		SseLegacyCompat = enabled
 	}
 
+	intFlag(&WatchMaxStreams, "watch-max-streams", watchMaxStreamsEnv, 0, "Filesystem watch streams open at once; 0 disables GET /files/watch")
+	intFlag(&WatchMaxDirectories, "watch-max-directories", watchMaxDirectoriesEnv, 1, "Directories one filesystem watch stream may watch")
+	intFlag(&WatchMaxTotalDirectories, "watch-max-total-directories", watchMaxTotalDirsEnv, 1, "Directories all filesystem watch streams may watch together")
+	intFlag(&WatchQueueSize, "watch-queue-size", watchQueueSizeEnv, 1, "Events a filesystem watch stream holds for a slow client before reporting an overflow")
+
 	flag.Parse()
 	if JupyterIdlePollInterval <= 0 {
 		stdlog.Printf("Invalid --jupyter-idle-poll-interval=%s; fallback to default %s", JupyterIdlePollInterval, 100*time.Millisecond)
@@ -184,6 +198,32 @@ func boolFromEnv(name string) (bool, bool) {
 		stdlog.Panicf("Invalid %s=%s: must be a boolean value", name, raw)
 	}
 	return enabled, true
+}
+
+// intFlag registers an integer flag that must be at least minimum. env, when
+// set, replaces the default.
+func intFlag(value *int, name, env string, minimum int, usage string) {
+	parse := func(raw string) (int, error) {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < minimum {
+			return 0, fmt.Errorf("must be an integer of at least %d", minimum)
+		}
+		return parsed, nil
+	}
+	if raw := os.Getenv(env); raw != "" {
+		parsed, err := parse(raw)
+		if err != nil {
+			stdlog.Panicf("Invalid %s=%s: %v", env, raw, err)
+		}
+		*value = parsed
+	}
+	flag.Func(name, fmt.Sprintf("%s (default %d)", usage, *value), func(raw string) error {
+		parsed, err := parse(raw)
+		if err == nil {
+			*value = parsed
+		}
+		return err
+	})
 }
 
 func warnDeprecatedPlaintextAccessToken() {

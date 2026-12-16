@@ -181,12 +181,14 @@ def _request_timeout_seconds(*candidates: int | None) -> int:
 
 
 def _int_or_none(value: Any) -> int | None:
-    """Coerce a configured value to ``int``, or ``None`` when it is not numeric."""
+    """Coerce a configured value to ``int``, or ``None`` when it is not a whole number."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, int):
         return value
-    if isinstance(value, (str, float)):
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    if isinstance(value, str):
         try:
             return int(value)
         except (TypeError, ValueError, OverflowError):
