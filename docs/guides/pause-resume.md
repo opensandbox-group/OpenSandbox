@@ -188,7 +188,7 @@ controller:
 
 The controller neither freezes excluded containers nor pushes their writable layers. Invalid container names prevent the controller from starting.
 
-Exactly one primary container is protected: the VM container for QEMU snapshots, otherwise `sandbox` if present, otherwise the first declared workload container in Pod order. The controller checks the template after applying `shardPatches`, or the Pool template for custom pooled workloads, so a prepended webhook sidecar does not take precedence. With exclusions enabled, the snapshot fails with `InvalidSnapshotContainerFilter` if the primary is excluded or cannot be verified, or if a `shardPatches` entry changes container membership or explicitly sets a snapshot target's `image`.
+Exactly one primary container is protected: the VM container for QEMU snapshots, otherwise `sandbox` if present, otherwise the first declared workload container in Pod order. The controller checks the template after applying `shardPatches`, or the Pool template for custom pooled workloads, so a prepended webhook sidecar does not take precedence. With exclusions enabled, the snapshot fails with `InvalidSnapshotContainerFilter` if the primary is excluded or cannot be verified, if a `shardPatches` entry changes container membership, or (for `BatchSandbox` pause snapshots) if a `shardPatches` entry explicitly sets a snapshot target's `image`.
 
 For repeated pauses after Pool detachment, name the custom Pool's primary container `sandbox` or configure admission to avoid injecting a sidecar at index 0.
 

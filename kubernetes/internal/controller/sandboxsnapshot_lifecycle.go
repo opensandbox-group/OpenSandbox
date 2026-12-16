@@ -124,7 +124,7 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 				return ctrl.Result{}, r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "InvalidShardPatch", shardErr.Error())
 			}
 			if len(bs.Spec.ShardPatches) > 0 {
-				if err := validateSnapshotShardContainers(baseContainers, sourceContainers, shardPatchRaw, excluded); err != nil {
+				if err := validateSnapshotShardContainers(baseContainers, sourceContainers, shardPatchRaw, excluded, hasBatchSandboxControllerOwner(snapshot)); err != nil {
 					return r.failSnapshotContainerFilter(ctx, snapshot, recoveryPodUID, err.Error())
 				}
 			}
@@ -1042,13 +1042,15 @@ func snapshotSourceContainers(bs *sandboxv1alpha1.BatchSandbox, pod *corev1.Pod)
 	return declared.Spec.Containers, patchRaw, nil
 }
 
-// Resume updates images on the base template before replaying the shard patch.
-func validateSnapshotShardContainers(base, patched []corev1.Container, patchRaw []byte, excluded map[string]struct{}) error {
+// Resume updates images on the base template before replaying the shard patch,
+// so target image overrides are rejected for BatchSandbox pause snapshots.
+func validateSnapshotShardContainers(base, patched []corev1.Container, patchRaw []byte, excluded map[string]struct{}, rejectTargetImageOverride bool) error {
 	if len(base) != len(patched) {
 		return fmt.Errorf("shard patch changes container membership with snapshot exclusions enabled")
 	}
-	explicitImage := make(map[string]bool)
-	if len(patchRaw) > 0 {
+	var explicitImage map[string]bool
+	if rejectTargetImageOverride && len(patchRaw) > 0 {
+		explicitImage = make(map[string]bool)
 		var patchDoc struct {
 			Spec struct {
 				Containers []struct {
@@ -1076,8 +1078,10 @@ func validateSnapshotShardContainers(base, patched []corev1.Container, patchRaw 
 			return fmt.Errorf("shard patch changes container membership at %q with snapshot exclusions enabled", c.Name)
 		}
 		delete(images, c.Name)
-		if _, skip := excluded[c.Name]; !skip && (c.Image != image || explicitImage[c.Name]) {
-			return fmt.Errorf("shard patch overrides the image of snapshot target %q", c.Name)
+		if rejectTargetImageOverride {
+			if _, skip := excluded[c.Name]; !skip && (c.Image != image || explicitImage[c.Name]) {
+				return fmt.Errorf("shard patch overrides the image of snapshot target %q", c.Name)
+			}
 		}
 	}
 	return nil
