@@ -96,6 +96,8 @@ func run(logger slogger.Logger) error {
 	sigCtx := signals.NewContext()
 	ctx, cancelBackground := context.WithCancel(context.Background())
 	defer cancelBackground()
+	stopStartupSignalBridge := bridgeSignalDuringStartup(sigCtx, cancelBackground)
+	defer stopStartupSignalBridge()
 	providerType := sandbox.ProviderType(flag.ProviderType)
 
 	otelShutdown, otelErr := telemetry.Init(ctx)
@@ -137,6 +139,7 @@ func run(logger slogger.Logger) error {
 		return err
 	}
 	defer renewCleanup()
+	defer cancelBackground()
 
 	connectObserver, networkReadiness, err := newNetworkReadiness(connectivity.TrackerConfig{
 		Window:                   flag.NetworkReadinessShadowWindow,
@@ -187,6 +190,10 @@ func run(logger slogger.Logger) error {
 	handler := newIngressHandler(reverseProxy, networkReadiness)
 
 	server := newIngressServer(fmt.Sprintf(":%v", flag.Port), handler, flag.H2CEnabled)
+	stopStartupSignalBridge()
+	if ctx.Err() != nil {
+		return fmt.Errorf("startup interrupted: %w", ctx.Err())
+	}
 	serveErr := runIngressServer(sigCtx, server, 15*time.Second)
 	// Stop background workers before deferred Redis and OTel shutdowns run.
 	cancelBackground()
@@ -194,6 +201,29 @@ func run(logger slogger.Logger) error {
 		return fmt.Errorf("Error starting http server: %w", serveErr)
 	}
 	return nil
+}
+
+// bridgeSignalDuringStartup forwards sigCtx cancellation to cancelBackground
+// during initialization, then hands signal handling over to runIngressServer
+// once disarmed so active HTTP requests drain before background workers stop.
+func bridgeSignalDuringStartup(sigCtx context.Context, cancelBackground context.CancelFunc) func() {
+	startupDone := make(chan struct{})
+	bridgeExited := make(chan struct{})
+	var once sync.Once
+	go func() {
+		defer close(bridgeExited)
+		select {
+		case <-sigCtx.Done():
+			cancelBackground()
+		case <-startupDone:
+		}
+	}()
+	return func() {
+		once.Do(func() {
+			close(startupDone)
+			<-bridgeExited
+		})
+	}
 }
 
 func buildRouteVerifiers() (*signature.Verifier, *routescope.Verifier, bool, error) {
@@ -272,19 +302,22 @@ func newIngressServer(addr string, handler http.Handler, h2c bool) *http.Server 
 
 func runIngressServer(sigCtx context.Context, server *http.Server, shutdownTimeout time.Duration) error {
 	serveDone := make(chan struct{})
+	shutdownDone := make(chan error, 1)
 	go func() {
 		select {
 		case <-sigCtx.Done():
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 			defer cancel()
-			_ = server.Shutdown(shutdownCtx)
+			shutdownDone <- server.Shutdown(shutdownCtx)
 		case <-serveDone:
+			close(shutdownDone)
 		}
 	}()
 	err := server.ListenAndServe()
 	close(serveDone)
+	shutdownErr := <-shutdownDone
 	if errors.Is(err, http.ErrServerClosed) {
-		return nil
+		return shutdownErr
 	}
 	return err
 }
@@ -311,7 +344,10 @@ func newRenewPublisher(ctx context.Context) (renewintent.Publisher, func(), erro
 		MinInterval: time.Duration(flag.RenewIntentMinIntervalSec) * time.Second,
 		Logger:      proxy.Logger,
 	})
-	return publisher, func() { _ = redisClient.Close() }, nil
+	return publisher, func() {
+		publisher.Wait()
+		_ = redisClient.Close()
+	}, nil
 }
 
 func newActivityRecorder(ctx context.Context) (activity.Recorder, func(), []proxy.Option, error) {

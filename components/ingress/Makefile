@@ -13,16 +13,19 @@ test: vet ## Run tests
 ##@ Linter
 
 # Go installs tools in GOBIN, or in the first GOPATH entry's bin directory.
+# Pin a v1 release matching the v1 .golangci.yml schema even when a v2 binary exists on PATH.
+GOLANGCI_LINT_VERSION ?= v1.64.8
 GO_BIN = $(or $(shell go env GOBIN),$(shell go env GOPATH | cut -d: -f1)/bin)
-GOLANGCI_LINT ?= $(or $(shell command -v golangci-lint 2>/dev/null),$(GO_BIN)/golangci-lint)
+SYSTEM_GOLANGCI_LINT = $(shell for bin in "$$(command -v golangci-lint 2>/dev/null)" "$(GO_BIN)/golangci-lint" "$(GO_BIN)/golangci-lint-v1"; do if [ -n "$$bin" ] && [ -x "$$bin" ] && "$$bin" --version 2>/dev/null | grep -Eq 'version v?1\.'; then printf '%s' "$$bin"; break; fi; done)
+GOLANGCI_LINT ?= $(or $(SYSTEM_GOLANGCI_LINT),$(GO_BIN)/golangci-lint-v1)
 
 .PHONY: install-golint
 install-golint:
-	@if ! command -v "$(GOLANGCI_LINT)" >/dev/null 2>&1; then \
-		echo "installing golangci-lint..."; \
-		go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest; \
+	@if [ ! -x "$(GOLANGCI_LINT)" ] || ! "$(GOLANGCI_LINT)" --version 2>/dev/null | grep -Eq 'version v?1\.'; then \
+		echo "installing golangci-lint $(GOLANGCI_LINT_VERSION)..."; \
+		tmp_bin="$$(mktemp -d)" && GOBIN="$$tmp_bin" go install github.com/golangci/golangci-lint/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) && mkdir -p "$$(dirname "$(GOLANGCI_LINT)")" && mv "$$tmp_bin/golangci-lint" "$(GOLANGCI_LINT)" && rmdir "$$tmp_bin"; \
 	else \
-		echo "golangci-lint already installed"; \
+		echo "golangci-lint v1 already installed ($(GOLANGCI_LINT))"; \
 	fi
 
 .PHONY: golint
