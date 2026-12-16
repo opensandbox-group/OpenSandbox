@@ -210,8 +210,10 @@ func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpoi
 			// resolves the flight from its current phase.
 			probe, probeErr := w.lifecycle.ProbeSandbox(ctx, f.target)
 			switch {
+			case probeErr == nil && probe.Phase == sandbox.SandboxPhaseConverging:
+				return true
 			case probeErr == nil && probe.Phase != sandbox.SandboxPhaseWakeable:
-				f.finish(phaseOutcome(probe.Phase))
+				f.finish(phaseOutcome(probe))
 				return false
 			case probeErr == nil:
 				*checkpointID = probe.CheckpointID
@@ -259,14 +261,14 @@ func (f *flight) pollUntilReady(ctx context.Context, backoff *backoff) {
 	}
 }
 
-func phaseOutcome(phase sandbox.SandboxPhase) error {
-	switch phase {
+func phaseOutcome(probe sandbox.SandboxProbe) error {
+	switch probe.Phase {
 	case sandbox.SandboxPhaseReady:
 		return nil
 	case sandbox.SandboxPhaseTerminal:
 		return fmt.Errorf("%w: sandbox is stopped or expired", sandbox.ErrSandboxNotFound)
 	default:
-		return fmt.Errorf("%w: sandbox runtime is %s", sandbox.ErrSandboxNotReady, phase)
+		return probe.NotReadyError()
 	}
 }
 
