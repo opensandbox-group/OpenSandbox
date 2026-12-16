@@ -4714,11 +4714,7 @@ class TestDockerVolumeValidation:
         assert exc_info.value.detail["code"] == SandboxErrorCodes.PVC_VOLUME_NOT_FOUND
 
     @staticmethod
-    async def _create_with_failing_image_pull(mock_docker, remove_volume=None):
-        """Create a sandbox whose image pull fails after an auto-created PVC volume.
-
-        Returns the raised exception, the pull error, and the volumes left behind.
-        """
+    def _mock_pvc_volumes(mock_docker, remove_volume=None):
         mock_client = MagicMock()
         mock_client.containers.list.return_value = []
         volumes: dict[str, dict] = {}
@@ -4729,14 +4725,21 @@ class TestDockerVolumeValidation:
             return volumes[name]
 
         def create_volume(name, labels):
-            volumes[name] = {"Name": name, "Labels": labels}
+            volumes[name] = {"Name": name, "Driver": "local", "Labels": labels}
             return volumes[name]
 
         mock_client.api.inspect_volume.side_effect = inspect_volume
         mock_client.api.create_volume.side_effect = create_volume
         mock_client.api.remove_volume.side_effect = remove_volume or volumes.pop
         mock_docker.from_env.return_value = mock_client
+        return volumes
 
+    async def _create_with_failing_image_pull(self, mock_docker, remove_volume=None):
+        """Create a sandbox whose image pull fails after an auto-created PVC volume.
+
+        Returns the raised exception, the pull error, and the volumes left behind.
+        """
+        volumes = self._mock_pvc_volumes(mock_docker, remove_volume)
         service = DockerSandboxService(config=_app_config())
         request = CreateSandboxRequest(
             image=ImageSpec(uri="python:does-not-exist"),
@@ -4806,7 +4809,7 @@ class TestDockerVolumeValidation:
             mount_path="/mnt/data",
             read_only=False,
         )
-        vol_info, auto_created = service._validate_pvc_volume(volume, "sandbox-1")
+        vol_info, auto_created = service._inspect_or_create_pvc_volume(volume, "sandbox-1")
 
         assert vol_info == info
         assert auto_created is created
@@ -4814,6 +4817,49 @@ class TestDockerVolumeValidation:
             name="my-volume",
             labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server", SANDBOX_ID_LABEL: "sandbox-1"},
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "preexisting,delete_on_termination,remaining",
+        [(False, True, set()), (False, False, {"data"}), (True, True, {"data"})],
+    )
+    async def test_pvc_subpath_failure_rolls_back_managed_volumes(
+        self, mock_docker, preexisting, delete_on_termination, remaining
+    ):
+        # Only the second volume needs a Mountpoint to resolve its subPath.
+        volumes = self._mock_pvc_volumes(mock_docker)
+        if preexisting:
+            volumes["data"] = {
+                "Name": "data",
+                "Driver": "local",
+                "Labels": {SANDBOX_MANAGED_VOLUMES_LABEL: "server"},
+            }
+        service = DockerSandboxService(config=_app_config())
+        request = CreateSandboxRequest(
+            image=ImageSpec(uri="python:3.11"),
+            resourceLimits=ResourceLimits(root={}),
+            entrypoint=["python"],
+            volumes=[
+                Volume(
+                    name="scratch",
+                    pvc=PVC(claim_name="scratch", delete_on_sandbox_termination=True),
+                    mount_path="/mnt/scratch",
+                ),
+                Volume(
+                    name="data",
+                    pvc=PVC(claim_name="data", delete_on_sandbox_termination=delete_on_termination),
+                    mount_path="/mnt/data",
+                    sub_path="subdir",
+                ),
+            ],
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await asyncio.wait_for(service.create_sandbox(request), timeout=5)
+
+        assert exc_info.value.status_code == status.HTTP_400_BAD_REQUEST
+        assert exc_info.value.detail["code"] == SandboxErrorCodes.PVC_SUBPATH_UNSUPPORTED_DRIVER
+        assert set(volumes) == remaining
 
     def test_cleanup_skips_volume_recreated_by_another_sandbox(self, mock_docker):
         mock_client = mock_docker.from_env.return_value
