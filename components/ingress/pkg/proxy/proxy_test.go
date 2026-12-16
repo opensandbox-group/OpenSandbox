@@ -299,17 +299,6 @@ func TestGetClientIP(t *testing.T) {
 	assert.Equal(t, "203.0.113.5", proxy.getClientIP(req))
 }
 
-func findAvailablePort() (int, error) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	defer listener.Close()
-
-	port := listener.Addr().(*net.TCPAddr).Port
-	return port, nil
-}
-
 func TestStatusCapturingResponseWriterRecordsFinalStatusAfterEarlyHints(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Link", "</app.css>; rel=preload")

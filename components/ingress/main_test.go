@@ -311,3 +311,65 @@ func TestIngressServerRejectsH2CWhenDisabled(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 }
+
+func TestRunIngressServerGracefulShutdownAndHeaderTimeout(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	_ = listener.Close()
+
+	requestEntered := make(chan struct{})
+	allowFinish := make(chan struct{})
+	server := newIngressServer(addr, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(requestEntered)
+		<-allowFinish
+		w.WriteHeader(http.StatusNoContent)
+	}), false)
+	if server.ReadHeaderTimeout <= 0 {
+		t.Fatalf("ReadHeaderTimeout = %v, want positive timeout", server.ReadHeaderTimeout)
+	}
+
+	sigCtx, stop := context.WithCancel(context.Background())
+	defer stop()
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- runIngressServer(sigCtx, server, 5*time.Second)
+	}()
+
+	var resp *http.Response
+	reqDone := make(chan error, 1)
+	go func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			var doErr error
+			resp, doErr = http.Get("http://" + addr + "/status.ok")
+			if doErr == nil || time.Now().After(deadline) {
+				reqDone <- doErr
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+
+	select {
+	case <-requestEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight request")
+	}
+
+	stop()
+	close(allowFinish)
+
+	if err := <-reqDone; err != nil {
+		t.Fatalf("in-flight request failed during graceful shutdown: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusNoContent)
+	}
+	if err := <-runErr; err != nil {
+		t.Fatalf("runIngressServer() = %v, want nil on graceful shutdown", err)
+	}
+}

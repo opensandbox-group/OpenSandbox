@@ -61,6 +61,13 @@ func (f *flight) requestID(attempt int) string {
 		f.target.Namespace, f.target.SandboxID, f.waker.processUnique, f.epoch, attempt)
 }
 
+func (f *flight) now() time.Time {
+	if f.waker != nil && f.waker.now != nil {
+		return f.waker.now()
+	}
+	return time.Now()
+}
+
 // wait blocks until the flight finishes, the caller's context is done, or
 // the shared budget or the caller's own deadline elapses. The flight keeps
 // running in every case.
@@ -68,7 +75,7 @@ func (f *flight) wait(ctx context.Context, deadline time.Time) error {
 	if f.deadline.Before(deadline) {
 		deadline = f.deadline
 	}
-	remaining := time.Until(deadline)
+	remaining := deadline.Sub(f.now())
 	if remaining <= 0 {
 		return ErrBudgetExhausted
 	}
@@ -121,13 +128,14 @@ func (f *flight) run(parentCtx context.Context, checkpointID string) {
 			span.SetStatus(otelcodes.Error, f.err.Error())
 		}
 		span.End()
-		telemetry.RecordWakeDuration(outcome, time.Since(f.started))
+		waited := f.now().Sub(f.started)
+		telemetry.RecordWakeDuration(outcome, waited)
 		Logger.With(
 			slogger.Field{Key: "namespace", Value: f.target.Namespace},
 			slogger.Field{Key: "sandbox_id", Value: f.target.SandboxID},
 			slogger.Field{Key: "epoch", Value: f.epoch},
 			slogger.Field{Key: "outcome", Value: outcome},
-			slogger.Field{Key: "waited_seconds", Value: time.Since(f.started).Seconds()},
+			slogger.Field{Key: "waited_seconds", Value: waited.Seconds()},
 		).Infof("wake flight finished")
 		f.waker.releasePermit()
 		telemetry.RecordRestoreDelta(-1)
@@ -291,7 +299,7 @@ func (r *flightRegistry) lookup(key flightKey) *flight {
 // active returns the flight for key if it still has wait budget left.
 // Callers must hold r.mu.
 func (r *flightRegistry) active(key flightKey) *flight {
-	if existing, ok := r.flights[key]; ok && time.Until(existing.deadline) > 0 {
+	if existing, ok := r.flights[key]; ok && existing.deadline.After(existing.now()) {
 		return existing
 	}
 	return nil

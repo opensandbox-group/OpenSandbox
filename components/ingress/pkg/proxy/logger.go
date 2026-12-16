@@ -20,9 +20,11 @@ import (
 	slogger "github.com/alibaba/opensandbox/internal/logger"
 )
 
-var Logger slogger.Logger
+var Logger = slogger.MustNew(slogger.Config{Level: "info"})
 
 func WithLogger(ctx context.Context, logger slogger.Logger) context.Context {
-	Logger = logger
+	if logger != nil {
+		Logger = logger
+	}
 	return ctx
 }

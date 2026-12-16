@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -51,52 +52,37 @@ func webSocketProxyWithHeaderMode(t *testing.T) {
 
 	ctx := context.Background()
 	proxy := NewProxy(ctx, provider, ModeHeader, nil, nil, nil)
+	proxySrv := httptest.NewServer(proxy)
+	t.Cleanup(proxySrv.Close)
+	proxyURL := "ws" + strings.TrimPrefix(proxySrv.URL, "http")
 
-	mux := http.NewServeMux()
-	mux.Handle("/", proxy)
-	proxyPort, err := findAvailablePort()
-	require.NoError(t, err)
-	proxyURL := "ws://127.0.0.1:" + strconv.Itoa(proxyPort)
+	mux2 := http.NewServeMux()
+	mux2.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		// Backend must see the original virtual-host header, otherwise
+		// vhost routing at the sandbox side breaks.
+		assert.True(t, strings.HasPrefix(r.Host, "127.0.0.1"))
 
-	go func() {
-		assert.NoError(t, http.ListenAndServe(":"+strconv.Itoa(proxyPort), mux))
-	}()
-
-	time.Sleep(2 * time.Second)
-
-	backendPort, err := findAvailablePort()
-	require.NoError(t, err)
-
-	go func() {
-		mux2 := http.NewServeMux()
-		mux2.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
-			// Backend must see the original virtual-host header, otherwise
-			// vhost routing at the sandbox side breaks.
-			assert.True(t, strings.HasPrefix(r.Host, "127.0.0.1"))
-
-			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-			if err != nil {
-				log.Println(err)
-				return
-			}
-			defer func() { _ = conn.CloseNow() }()
-			conn.SetReadLimit(defaultWebSocketMessageSizeLimit)
-
-			msgType, msg, readErr := conn.Read(context.Background())
-			if readErr != nil {
-				return
-			}
-			_ = conn.Write(context.Background(), msgType, msg)
-		})
-		if err := http.ListenAndServe(":"+strconv.Itoa(backendPort), mux2); err != nil {
-			t.Error("ListenAndServe: ", err)
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			log.Println(err)
+			return
 		}
-	}()
+		defer func() { _ = conn.CloseNow() }()
+		conn.SetReadLimit(defaultWebSocketMessageSizeLimit)
 
-	time.Sleep(time.Millisecond * 100)
+		msgType, msg, readErr := conn.Read(context.Background())
+		if readErr != nil {
+			return
+		}
+		_ = conn.Write(context.Background(), msgType, msg)
+	})
+	backendSrv := httptest.NewServer(mux2)
+	t.Cleanup(backendSrv.Close)
+	_, backendPort, err := net.SplitHostPort(strings.TrimPrefix(backendSrv.URL, "http://"))
+	require.NoError(t, err)
 
 	h := http.Header{}
-	h.Set(SandboxIngress, "test-sandbox-"+strconv.Itoa(backendPort))
+	h.Set(SandboxIngress, "test-sandbox-"+backendPort)
 	conn, _, err := websocket.Dial(context.Background(), proxyURL+"/ws", &websocket.DialOptions{HTTPHeader: h})
 	require.NoError(t, err)
 	defer func() { _ = conn.CloseNow() }()
@@ -119,53 +105,38 @@ func webSocketProxyWithURIMode(t *testing.T) {
 
 	ctx := context.Background()
 	proxy := NewProxy(ctx, provider, ModeURI, nil, nil, nil)
+	proxySrv := httptest.NewServer(proxy)
+	t.Cleanup(proxySrv.Close)
+	proxyURL := "ws" + strings.TrimPrefix(proxySrv.URL, "http")
 
-	mux := http.NewServeMux()
-	mux.Handle("/", proxy)
-	proxyPort, err := findAvailablePort()
-	require.NoError(t, err)
-	proxyURL := "ws://127.0.0.1:" + strconv.Itoa(proxyPort)
+	mux2 := http.NewServeMux()
+	mux2.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		assert.True(t, strings.HasPrefix(r.Host, "127.0.0.1"))
 
-	go func() {
-		assert.NoError(t, http.ListenAndServe(":"+strconv.Itoa(proxyPort), mux))
-	}()
-
-	time.Sleep(2 * time.Second)
-
-	backendPort, err := findAvailablePort()
-	require.NoError(t, err)
-
-	go func() {
-		mux2 := http.NewServeMux()
-		mux2.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
-			assert.True(t, strings.HasPrefix(r.Host, "127.0.0.1"))
-
-			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-			if err != nil {
-				log.Println(err)
-				return
-			}
-			defer func() { _ = conn.CloseNow() }()
-			conn.SetReadLimit(defaultWebSocketMessageSizeLimit)
-
-			msgType, msg, readErr := conn.Read(context.Background())
-			if readErr != nil {
-				return
-			}
-			_ = conn.Write(context.Background(), msgType, msg)
-		})
-		if err := http.ListenAndServe(":"+strconv.Itoa(backendPort), mux2); err != nil {
-			t.Error("ListenAndServe: ", err)
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			log.Println(err)
+			return
 		}
-	}()
+		defer func() { _ = conn.CloseNow() }()
+		conn.SetReadLimit(defaultWebSocketMessageSizeLimit)
 
-	time.Sleep(time.Millisecond * 100)
+		msgType, msg, readErr := conn.Read(context.Background())
+		if readErr != nil {
+			return
+		}
+		_ = conn.Write(context.Background(), msgType, msg)
+	})
+	backendSrv := httptest.NewServer(mux2)
+	t.Cleanup(backendSrv.Close)
+	_, backendPort, err := net.SplitHostPort(strings.TrimPrefix(backendSrv.URL, "http://"))
+	require.NoError(t, err)
 
 	h := http.Header{}
-	h.Set(SandboxIngress, "test-sandbox-"+strconv.Itoa(backendPort))
+	h.Set(SandboxIngress, "test-sandbox-"+backendPort)
 	conn, _, err := websocket.Dial(
 		context.Background(),
-		proxyURL+fmt.Sprintf("/test-sandbox/%v", backendPort)+"/ws",
+		proxyURL+fmt.Sprintf("/test-sandbox/%s/ws", backendPort),
 		&websocket.DialOptions{HTTPHeader: h},
 	)
 	require.NoError(t, err)
@@ -193,33 +164,17 @@ func startProxyForBehaviorTest(t *testing.T, backendMux *http.ServeMux, opts ...
 	provider := &mockProvider{endpoints: map[string]string{"test-sandbox": "127.0.0.1"}}
 	proxy := NewProxy(context.Background(), provider, ModeHeader, nil, nil, nil, opts...)
 
-	proxyPort, err := findAvailablePort()
+	backendSrv := httptest.NewServer(backendMux)
+	t.Cleanup(backendSrv.Close)
+	_, portStr, err := net.SplitHostPort(strings.TrimPrefix(backendSrv.URL, "http://"))
 	require.NoError(t, err)
-	backendPort, err = findAvailablePort()
+	backendPort, err = strconv.Atoi(portStr)
 	require.NoError(t, err)
 
-	backendSrv := &http.Server{Addr: fmt.Sprintf("127.0.0.1:%d", backendPort), Handler: backendMux, ReadHeaderTimeout: 5 * time.Second}
-	go func() { _ = backendSrv.ListenAndServe() }()
-	t.Cleanup(func() { _ = backendSrv.Close() })
+	proxySrv := httptest.NewServer(proxy)
+	t.Cleanup(proxySrv.Close)
 
-	proxyMux := http.NewServeMux()
-	proxyMux.Handle("/", proxy)
-	proxySrv := &http.Server{Addr: fmt.Sprintf("127.0.0.1:%d", proxyPort), Handler: proxyMux, ReadHeaderTimeout: 5 * time.Second}
-	go func() { _ = proxySrv.ListenAndServe() }()
-	t.Cleanup(func() { _ = proxySrv.Close() })
-
-	// Poll the proxy listener rather than sleeping: fast when the OS wires
-	// the socket immediately, still bounded when a slow scheduler delays it.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/status.ok", proxyPort)); err == nil {
-			_ = resp.Body.Close()
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
-	return "ws://127.0.0.1:" + strconv.Itoa(proxyPort), backendPort
+	return "ws" + strings.TrimPrefix(proxySrv.URL, "http"), backendPort
 }
 
 func Test_WebSocketProxy_Subprotocol(t *testing.T) {

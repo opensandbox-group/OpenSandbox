@@ -22,7 +22,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 	fakeclientset "github.com/alibaba/OpenSandbox/sandbox-k8s/pkg/client/clientset/versioned/fake"
@@ -425,6 +427,73 @@ func TestBatchSandboxProvider_GetEndpoint_AmbiguousAcrossNamespaces(t *testing.T
 	_, err = provider.getEndpoint(sandboxName)
 	assert.Error(t, err)
 	assert.True(t, strings.Contains(err.Error(), "ambiguous sandbox id"))
+}
+
+func TestNewBatchSandboxProviderWithClientUsesNameIndex(t *testing.T) {
+	ready := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "indexed-sb",
+			Namespace: "ns-a",
+			Annotations: map[string]string{
+				utils.AnnotationEndpoints: `["10.0.0.9"]`,
+				AnnotationAccessToken:     " secret-tok ",
+			},
+		},
+		Status: sandboxv1alpha1.BatchSandboxStatus{Replicas: 1, Ready: 1},
+	}
+	dupA := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "dup-sb",
+			Namespace:   "ns-a",
+			Annotations: map[string]string{utils.AnnotationEndpoints: `["10.0.0.1"]`},
+		},
+		Status: sandboxv1alpha1.BatchSandboxStatus{Replicas: 1, Ready: 1},
+	}
+	dupB := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "dup-sb",
+			Namespace:   "ns-b",
+			Annotations: map[string]string{utils.AnnotationEndpoints: `["10.0.0.2"]`},
+		},
+		Status: sandboxv1alpha1.BatchSandboxStatus{Replicas: 1, Ready: 1},
+	}
+
+	fakeClient := fakeclientset.NewSimpleClientset()
+	provider := newBatchSandboxProviderWithClient(fakeClient, 30*time.Second)
+	require.NotNil(t, provider.informer, "constructor must wire SharedIndexInformer")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, provider.Start(ctx))
+	for _, item := range []*sandboxv1alpha1.BatchSandbox{ready, dupA, dupB} {
+		require.NoError(t, provider.informer.GetStore().Add(item))
+	}
+
+	info, err := provider.ResolveEndpoint(ctx, EndpointTarget{SandboxID: "indexed-sb", Port: 8080})
+	require.NoError(t, err)
+	require.Equal(t, "10.0.0.9", info.Endpoint)
+	require.Equal(t, "secret-tok", info.SecureAccessToken)
+
+	_, err = provider.ResolveEndpoint(ctx, EndpointTarget{SandboxID: "dup-sb", Port: 8080})
+	require.ErrorContains(t, err, "ambiguous sandbox id")
+
+	_, err = provider.ResolveEndpoint(ctx, EndpointTarget{SandboxID: "missing-sb", Port: 8080})
+	require.ErrorIs(t, err, ErrSandboxNotFound)
+}
+
+func TestProviderFactory(t *testing.T) {
+	factory := NewProviderFactory(&rest.Config{Host: "https://127.0.0.1:6443"}, 30*time.Second)
+
+	bs, err := factory.CreateProvider(ProviderTypeBatchSandbox)
+	require.NoError(t, err)
+	require.IsType(t, &BatchSandboxProvider{}, bs)
+
+	as, err := factory.CreateProvider(ProviderTypeAgentSandbox)
+	require.NoError(t, err)
+	require.IsType(t, &AgentSandboxProvider{}, as)
+
+	_, err = factory.CreateProvider(ProviderType("unsupported"))
+	require.ErrorContains(t, err, "unsupported provider type")
 }
 
 func ptr(i int32) *int32 {
