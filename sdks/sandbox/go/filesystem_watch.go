@@ -26,7 +26,9 @@ import (
 
 // ErrWatchInterrupted is returned by WatchFiles when the stream stopped
 // without execd ending it, for example because the connection was closed or
-// the sandbox paused. The directory may still exist and be changing.
+// reset, the last event was cut short, or the sandbox paused. The directory
+// may still exist and be changing. The returned error wraps the cause, if
+// any.
 var ErrWatchInterrupted = errors.New("opensandbox: filesystem watch interrupted")
 
 // FilesystemEventType is the type of a filesystem watch event.
@@ -101,7 +103,9 @@ func (e *ExecdClient) WatchFiles(ctx context.Context, path string, opts WatchOpt
 	err := e.client.doStreamRequest(ctx, http.MethodGet, "/files/watch?"+params.Encode(), nil, func(se StreamEvent) error {
 		var event FilesystemEvent
 		if err := json.Unmarshal([]byte(se.Data), &event); err != nil {
-			return fmt.Errorf("opensandbox: decode filesystem event: %w", err)
+			// execd writes whole events, so one that does not decode was
+			// cut short.
+			return fmt.Errorf("%w: decode filesystem event: %w", ErrWatchInterrupted, err)
 		}
 		switch event.Type {
 		case "ping":
@@ -109,7 +113,9 @@ func (e *ExecdClient) WatchFiles(ctx context.Context, path string, opts WatchOpt
 		case FilesystemEventInit:
 			root = event.Path
 		case FilesystemEventRemove, FilesystemEventRename:
-			rootGone = event.Path == root
+			if event.Path == root {
+				rootGone = true
+			}
 		}
 		if err := handler(event); err != nil {
 			return err
@@ -119,7 +125,12 @@ func (e *ExecdClient) WatchFiles(ctx context.Context, path string, opts WatchOpt
 		}
 		return nil
 	})
-	if (err == nil && !rootGone) || errors.Is(err, errEmptySSEStream) {
+	switch {
+	case err != nil && ctx.Err() != nil:
+		return err
+	case errors.Is(err, errSSERead), errors.Is(err, errEmptySSEStream):
+		return fmt.Errorf("%w: %w", ErrWatchInterrupted, err)
+	case err == nil && !rootGone:
 		return ErrWatchInterrupted
 	}
 	return err

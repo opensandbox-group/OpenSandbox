@@ -164,11 +164,13 @@ func TestWatchFiles_EndsWithTheContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	err := client.WatchFiles(ctx, "/workspace", WatchOptions{}, func(event FilesystemEvent) error {
 		if event.Type == FilesystemEventInit {
-			cancel()
+			// Cancel while the next read is waiting on the connection.
+			time.AfterFunc(50*time.Millisecond, cancel)
 		}
 		return nil
 	})
 	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, !errors.Is(err, ErrWatchInterrupted), err.Error())
 	select {
 	case <-released:
 	case <-time.After(5 * time.Second):
@@ -207,4 +209,44 @@ func TestWatchFiles_ReportsAStreamThatWasCutOff(t *testing.T) {
 			require.ErrorIs(t, err, ErrWatchInterrupted)
 		})
 	}
+}
+
+func TestWatchFiles_ReportsABrokenStreamAsInterrupted(t *testing.T) {
+	_, client := newExecdServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"type":"init","path":"/workspace","timestamp":1}` + "\n\n"))
+		w.(http.Flusher).Flush()
+		// Drop the connection mid-body, before the chunked response ends.
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		_ = conn.Close()
+	})
+
+	got, err := collectWatch(t, client, WatchOptions{})
+	require.ErrorIs(t, err, ErrWatchInterrupted)
+	require.True(t, strings.Contains(err.Error(), "sse read"), err.Error())
+	require.Len(t, got, 1)
+}
+
+func TestWatchFiles_ReportsATruncatedEventAsInterrupted(t *testing.T) {
+	client := serveWatchEvents(t, nil,
+		`{"type":"init","path":"/workspace","timestamp":1}`,
+		`{"type":"create","path":"/work`,
+	)
+	_, err := collectWatch(t, client, WatchOptions{})
+	require.ErrorIs(t, err, ErrWatchInterrupted)
+}
+
+func TestWatchFiles_RemembersThatTheWatchedDirectoryWent(t *testing.T) {
+	client := serveWatchEvents(t, nil,
+		`{"type":"init","path":"/workspace","timestamp":1}`,
+		`{"type":"remove","path":"/workspace","is_dir":true,"timestamp":2}`,
+		`{"type":"remove","path":"/workspace/a","timestamp":3}`,
+	)
+	_, err := collectWatch(t, client, WatchOptions{})
+	require.NoError(t, err)
 }
