@@ -1370,6 +1370,14 @@ spec:
               (< 1.25) API servers, so the API server will accept spec edits; do not
               rely on API-level rejection.
             properties:
+              deleteManifestOnTTL:
+                description: |-
+                  DeleteManifestOnTTL controls whether automatic TTL expiration also
+                  deletes the published remote OCI manifest pair. Defaults to false
+                  when omitted so automatic CR cleanup frees etcd while retaining the
+                  remote artifact for out-of-band lifecycle management (for example via
+                  DeleteSnapshotManifest).
+                type: boolean
               mode:
                 default: Full
                 description: |-
@@ -1421,6 +1429,15 @@ spec:
                 maxLength: 255
                 pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*(/[a-zA-Z0-9._-]+)*(:[a-zA-Z0-9._-]{1,127})?$
                 type: string
+              ttlSecondsAfterFinished:
+                description: |-
+                  TTLSecondsAfterFinished limits the lifetime of a terminal
+                  (Succeeded or Failed) SandboxSnapshot CR after completion. When nil,
+                  automatic CR expiration is disabled; zero expires immediately after
+                  terminal acknowledgment.
+                format: int32
+                minimum: 0
+                type: integer
             required:
             - sandboxRef
             type: object

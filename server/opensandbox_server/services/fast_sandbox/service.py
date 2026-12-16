@@ -24,13 +24,15 @@ provides the persisted Sandbox fields and eventually convergent observations.
 from __future__ import annotations
 
 import asyncio
+from contextvars import copy_context
+from datetime import datetime, timezone
+from functools import partial
 import inspect
 import json
 import logging
-import time
-from datetime import datetime, timezone
 from threading import Lock
-from typing import Optional
+import time
+from typing import Any, Optional
 
 from fastapi import HTTPException
 from kubernetes.client import ApiException
@@ -69,7 +71,7 @@ from opensandbox_server.services.diagnostics import (
     unsupported_scope_error,
 )
 from opensandbox_server.services.extension_service import ExtensionService
-from opensandbox_server.services.helpers import is_egress_forward_mode
+from opensandbox_server.services.helpers import await_shielded, is_egress_forward_mode
 from opensandbox_server.services.fast_sandbox.create_mapping import (
     UnsupportedFieldError,
     map_create_request,
@@ -570,8 +572,6 @@ class FastSandboxService(SandboxService, ExtensionService):
         # ResourceAware Firecracker pools; LegacySlot pools restore RootfsOnly
         # snapshots through standard CreateSandbox with pool-fixed resources.
         if request._resolved_rootfs_only and pool_is_resource_aware:
-            from opensandbox_server.services.k8s.snapshot_runtime import build_public_snapshot_name
-
             if not request.snapshot_id:
                 raise HTTPException(status_code=400, detail="Missing RootfsOnly snapshot ID")
             limits = request.resource_limits.root if request.resource_limits is not None else None
@@ -583,7 +583,19 @@ class FastSandboxService(SandboxService, ExtensionService):
                 create_request.resources.limits.cpu = limits.get("cpu", "")
                 create_request.resources.limits.memory = limits.get("memory", "")
             rootfs_request = pb2.CreateRootfsSandboxRequest(create=create_request)
-            rootfs_request.snapshot_name = build_public_snapshot_name(request.snapshot_id)
+            manifest_ref = (request.resolved_snapshot_manifest_ref or "").strip()
+            artifact_digest = (request.resolved_snapshot_artifact_digest or "").strip()
+            if manifest_ref and artifact_digest:
+                rootfs_request.artifact.manifest_ref = manifest_ref
+                rootfs_request.artifact.artifact_digest = artifact_digest
+            else:
+                from opensandbox_server.services.k8s.snapshot_runtime import (
+                    build_public_snapshot_name,
+                )
+
+                rootfs_request.snapshot_name = build_public_snapshot_name(
+                    request.snapshot_id
+                )
             defaults = request.resolved_snapshot_limits or {}
             rootfs_request.source_limits.cpu = defaults.get("cpu", "")
             rootfs_request.source_limits.memory = defaults.get("memory", "")
@@ -609,36 +621,65 @@ class FastSandboxService(SandboxService, ExtensionService):
         sync_started = time.perf_counter()
         rpc_ms = -1
 
+        from opensandbox_server.services.snapshot_restore import (
+            snapshot_restore_inflight,
+        )
+
         try:
-            rpc_started = time.perf_counter()
-            timeout_ms = int(self._k8s.fastpath_wait_ready_seconds * 1000)
-            if rootfs_request is not None:
-                create_rootfs_async = getattr(
-                    self._fastpath, "create_rootfs_sandbox_async", None
-                )
-                if inspect.iscoroutinefunction(create_rootfs_async):
-                    response = await create_rootfs_async(
-                        rootfs_request, wait_timeout_millis=timeout_ms
+            with snapshot_restore_inflight(
+                request.snapshot_id, template_id=template_id
+            ):
+                rpc_started = time.perf_counter()
+                timeout_ms = int(self._k8s.fastpath_wait_ready_seconds * 1000)
+                if rootfs_request is not None:
+                    create_rootfs_async = getattr(
+                        self._fastpath, "create_rootfs_sandbox_async", None
                     )
+
+                    async def _invoke_create_rootfs(req: pb2.CreateRootfsSandboxRequest):
+                        if inspect.iscoroutinefunction(create_rootfs_async):
+                            return await create_rootfs_async(
+                                req, wait_timeout_millis=timeout_ms
+                            )
+                        return await asyncio.to_thread(
+                            self._fastpath.create_rootfs_sandbox,
+                            req,
+                            wait_timeout_millis=timeout_ms,
+                        )
+
+                    try:
+                        response = await _invoke_create_rootfs(rootfs_request)
+                    except FastPathInvalidArgument as exc:
+                        if (
+                            rootfs_request.WhichOneof("source") == "artifact"
+                            and request.snapshot_id
+                            and "snapshot_name or template_name required" in exc.message
+                        ):
+                            from opensandbox_server.services.k8s.snapshot_runtime import (
+                                build_public_snapshot_name,
+                            )
+
+                            fallback_req = pb2.CreateRootfsSandboxRequest()
+                            fallback_req.CopyFrom(rootfs_request)
+                            fallback_req.snapshot_name = build_public_snapshot_name(
+                                request.snapshot_id
+                            )
+                            response = await _invoke_create_rootfs(fallback_req)
+                        else:
+                            raise
                 else:
-                    response = await asyncio.to_thread(
-                        self._fastpath.create_rootfs_sandbox,
-                        rootfs_request,
-                        wait_timeout_millis=timeout_ms,
-                    )
-            else:
-                create_async = getattr(self._fastpath, "create_sandbox_async", None)
-                if inspect.iscoroutinefunction(create_async):
-                    response = await create_async(
-                        create_request, wait_timeout_millis=timeout_ms
-                    )
-                else:
-                    response = await asyncio.to_thread(
-                        self._fastpath.create_sandbox,
-                        create_request,
-                        wait_timeout_millis=timeout_ms,
-                    )
-            rpc_ms = int((time.perf_counter() - rpc_started) * 1000)
+                    create_async = getattr(self._fastpath, "create_sandbox_async", None)
+                    if inspect.iscoroutinefunction(create_async):
+                        response = await create_async(
+                            create_request, wait_timeout_millis=timeout_ms
+                        )
+                    else:
+                        response = await asyncio.to_thread(
+                            self._fastpath.create_sandbox,
+                            create_request,
+                            wait_timeout_millis=timeout_ms,
+                        )
+                rpc_ms = int((time.perf_counter() - rpc_started) * 1000)
         except (
             FastPathInvalidArgument,
             FastPathConflict,
@@ -663,9 +704,15 @@ class FastSandboxService(SandboxService, ExtensionService):
                     existing = await asyncio.to_thread(
                         self._fastpath.get_sandbox, namespace, sandbox_id
                     )
+            except asyncio.CancelledError:
+                await self._rollback_create_intent(namespace, sandbox_id)
+                raise
             except FastPathError:
                 raise self._fastpath_http_error(exc) from exc
             info = existing.sandbox
+        except asyncio.CancelledError:
+            await self._rollback_create_intent(namespace, sandbox_id)
+            raise
         else:
             info = response.sandbox
         finally:
@@ -677,16 +724,25 @@ class FastSandboxService(SandboxService, ExtensionService):
                 rpc_ms,
             )
 
+        if idle_policy_annotation is not None:
+            patch_fut = asyncio.get_running_loop().run_in_executor(
+                None,
+                copy_context().run,
+                partial(self._persist_idle_policy_annotation, namespace, sandbox_id, idle_policy_annotation),
+            )
+            try:
+                await asyncio.shield(patch_fut)
+            except asyncio.CancelledError:
+                try:
+                    await await_shielded(patch_fut)
+                except Exception:
+                    pass
+                await self._rollback_create_intent(namespace, sandbox_id)
+                raise
+
         # Durable intent exists (accepted or recovery-confirmed): restart the
         # idle clock from this transition (OSEP-0024).
         self._record_activity(sandbox_id)
-        if idle_policy_annotation is not None:
-            await asyncio.to_thread(
-                self._persist_idle_policy_annotation,
-                namespace,
-                sandbox_id,
-                idle_policy_annotation,
-            )
 
         create_response = self._build_create_response(
             request,
@@ -757,6 +813,24 @@ class FastSandboxService(SandboxService, ExtensionService):
 
     def list_sandboxes(self, request: ListSandboxesRequest) -> ListSandboxesResponse:
         return build_list_sandboxes_response(self.list_sandbox_objects(), request)
+
+    async def _rollback_create_intent(self, namespace: str, sandbox_id: str) -> None:
+        """Best-effort shielded deletion of an unacknowledged Sandbox create intent."""
+        delete_async = getattr(self._fastpath, "delete_sandbox_async", None)
+        if inspect.iscoroutinefunction(delete_async):
+            fut: asyncio.Future[Any] = asyncio.ensure_future(delete_async(namespace, sandbox_id))
+        else:
+            fut = asyncio.get_running_loop().run_in_executor(
+                None, copy_context().run, partial(self._fastpath.delete_sandbox, namespace, sandbox_id)
+            )
+        try:
+            await await_shielded(fut)
+        except FastPathNotFound:
+            pass
+        except Exception as exc:
+            logger.warning("fsb create rollback failed: namespace=%s sandbox=%s error=%s", namespace, sandbox_id, exc)
+        finally:
+            self._cr_reader.invalidate(namespace)
 
     def delete_sandbox(self, sandbox_id: str) -> None:
         # Runtime observations can disappear before the CR during finalization.
