@@ -180,7 +180,9 @@ class DockerSnapshotRuntime:
         *,
         namespace: str | None = None,
         source_sandbox_id: str | None = None,
+        restore_config=None,
     ) -> None:
+        del namespace, source_sandbox_id, restore_config
         image_ref = image or build_snapshot_image_ref(snapshot_id)
         try:
             self._docker_client.images.remove(image=image_ref)

@@ -18,10 +18,14 @@ Factory for creating snapshot runtime implementations.
 
 from __future__ import annotations
 
+import inspect
 from typing import Callable, Iterable, Optional
 
 from opensandbox_server.config import AppConfig, KubernetesRuntimeConfig, get_config
-from opensandbox_server.services.snapshot_models import SnapshotCreateSource
+from opensandbox_server.services.snapshot_models import (
+    SnapshotCreateSource,
+    SnapshotRestoreConfig,
+)
 from opensandbox_server.services.snapshot_runtime import (
     SnapshotRuntime,
     SnapshotRuntimeStatus,
@@ -127,13 +131,49 @@ class CompositeSnapshotRuntime:
         *,
         namespace: str | None = None,
         source_sandbox_id: str | None = None,
+        restore_config: Optional[SnapshotRestoreConfig] = None,
     ) -> None:
-        self._for_source(source_sandbox_id).delete_snapshot(
+        target = self._for_source(source_sandbox_id)
+        delete_fn = target.delete_snapshot
+        params = inspect.signature(delete_fn).parameters
+        accepts_restore_config = "restore_config" in params or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+        if accepts_restore_config:
+            delete_fn(
+                snapshot_id,
+                image,
+                namespace=namespace,
+                source_sandbox_id=source_sandbox_id,
+                restore_config=restore_config,
+            )
+            return
+        delete_fn(
             snapshot_id,
             image,
             namespace=namespace,
             source_sandbox_id=source_sandbox_id,
         )
+
+    def retire_snapshot_cr(
+        self,
+        snapshot_id: str,
+        *,
+        namespace: str | None = None,
+        source_sandbox_id: str | None = None,
+        restore_config: Optional[SnapshotRestoreConfig] = None,
+        mode: str | None = None,
+    ) -> None:
+        target = self._for_source(source_sandbox_id)
+        retire = getattr(target, "retire_snapshot_cr", None)
+        if retire is not None:
+            retire(
+                snapshot_id,
+                namespace=namespace,
+                source_sandbox_id=source_sandbox_id,
+                restore_config=restore_config,
+                mode=mode,
+            )
 
     def inspect_snapshot(
         self,

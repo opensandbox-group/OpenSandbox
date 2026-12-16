@@ -25,7 +25,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional, Protocol
 
-from opensandbox_server.services.snapshot_models import SnapshotCreateSource, SnapshotState
+from opensandbox_server.services.snapshot_models import (
+    SnapshotCreateSource,
+    SnapshotRestoreConfig,
+    SnapshotState,
+)
 
 
 @dataclass(frozen=True)
@@ -145,6 +149,7 @@ class SnapshotRuntime(Protocol):
         *,
         namespace: str | None = None,
         source_sandbox_id: str | None = None,
+        restore_config: Optional[SnapshotRestoreConfig] = None,
     ) -> None:
         """
         Delete runtime-managed artifacts for a snapshot.
@@ -231,7 +236,9 @@ class NoopSnapshotRuntime:
         *,
         namespace: str | None = None,
         source_sandbox_id: str | None = None,
+        restore_config: Optional[SnapshotRestoreConfig] = None,
     ) -> None:
+        del snapshot_id, image, namespace, source_sandbox_id, restore_config
         return None
 
     def inspect_snapshot(

@@ -157,6 +157,12 @@ rules:
   - list
   - watch
 - apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
+- apiGroups:
   - sandbox.fast.io
   resources:
   - sandboxpools

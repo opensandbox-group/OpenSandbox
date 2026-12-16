@@ -31,9 +31,12 @@ from threading import Lock
 from typing import Callable, Iterable, Optional
 from uuid import UUID
 
+from fastapi import HTTPException, status
+
 from opensandbox_server.services.fast_sandbox.fastpath_client import (
     FastPathClient,
     FastPathError,
+    FastPathFailedPrecondition,
     FastPathNotFound,
     namespaced_reference,
 )
@@ -42,7 +45,11 @@ from opensandbox_server.services.k8s.snapshot_runtime import (
     PUBLIC_SNAPSHOT_NAME_PREFIX,
     build_public_snapshot_name,
 )
-from opensandbox_server.services.snapshot_models import SnapshotCreateSource, SnapshotState
+from opensandbox_server.services.snapshot_models import (
+    SnapshotCreateSource,
+    SnapshotRestoreConfig,
+    SnapshotState,
+)
 from opensandbox_server.services.snapshot_runtime import (
     SNAPSHOT_CREATE_CONFLICT_REASON,
     SNAPSHOT_CREATE_SOURCE_UID_MISMATCH_REASON,
@@ -77,6 +84,10 @@ _PUBLISHING_PHASES = frozenset({"SNAPSHOT_PHASE_PUBLISHING", "PUBLISHING"})
 _TERMINAL_READY_PHASES = frozenset({"SNAPSHOT_PHASE_SUCCEEDED", "SUCCEEDED"})
 _TERMINAL_FAILED_PHASES = frozenset({"SNAPSHOT_PHASE_FAILED", "FAILED"})
 _BACKEND_FSB = "fsb"
+# Hardcoded 24h post-terminal CR safety TTL (with delete_manifest_on_ttl=False)
+# so etcd never accumulates orphaned SandboxSnapshot CRs if active retirement is missed.
+SNAPSHOT_CR_TTL_SECONDS_AFTER_FINISHED = 24 * 60 * 60
+_MANIFEST_IN_USE_PREFIX = "snapshot manifest is in use"
 
 
 def snapshot_id_from_crd(obj: dict) -> Optional[str]:
@@ -225,6 +236,8 @@ class FastSandboxSnapshotRuntime:
         request = pb2.CreateSandboxSnapshotRequest(
             request_id=snapshot_name,
             sandbox=namespaced_reference(ns, sandbox_id, expected_uid=expected_uid),
+            ttl_seconds_after_finished=SNAPSHOT_CR_TTL_SECONDS_AFTER_FINISHED,
+            delete_manifest_on_ttl=False,
         )
         if mode == SNAPSHOT_MODE_ROOTFS_ONLY:
             request.mode = pb2.SNAPSHOT_MODE_ROOTFS_ONLY
@@ -383,6 +396,59 @@ class FastSandboxSnapshotRuntime:
     def get_snapshot_status(self, snapshot_id: str) -> SnapshotRuntimeStatus:
         return self.inspect_snapshot(snapshot_id)
 
+    def retire_snapshot_cr(
+        self,
+        snapshot_id: str,
+        *,
+        namespace: str | None = None,
+        source_sandbox_id: str | None = None,
+        restore_config: Optional[SnapshotRestoreConfig] = None,
+        mode: str | None = None,
+    ) -> None:
+        """Best-effort CR-only cleanup after terminal Succeeded metadata is persisted."""
+        del source_sandbox_id
+        if not self._can_retire_snapshot_cr(restore_config, mode=mode):
+            return
+        snapshot_name = build_public_snapshot_name(snapshot_id)
+        ns = namespace if namespace is not None else self._namespace
+        self._delete_snapshot_cr_retaining_artifact(ns, snapshot_name)
+
+    @staticmethod
+    def _can_retire_snapshot_cr(
+        restore_config: Optional[SnapshotRestoreConfig],
+        *,
+        mode: str | None = None,
+    ) -> bool:
+        if restore_config is None:
+            return False
+        if normalize_snapshot_mode(mode) == SNAPSHOT_MODE_ROOTFS_ONLY and not (
+            (restore_config.manifest_ref or "").strip()
+            and (restore_config.artifact_digest or "").strip()
+        ):
+            return False
+        manifest_ref = (restore_config.manifest_ref or restore_config.image or "").strip()
+        if manifest_ref.startswith(OCI_IMAGE_PREFIX):
+            return bool(
+                (restore_config.pool_ref or "").strip()
+                and (restore_config.fsb_snapshot_id or "").strip()
+            )
+        return bool((restore_config.image or "").strip())
+
+    def _delete_snapshot_cr_retaining_artifact(
+        self, namespace: str, snapshot_name: str
+    ) -> None:
+        try:
+            self._fastpath.delete_sandbox_snapshot(
+                namespace, snapshot_name, retain_artifact=True
+            )
+        except FastPathNotFound:
+            return
+        except FastPathError as exc:
+            logger.warning(
+                f"Best-effort CR retirement for fsb snapshot {namespace}/{snapshot_name} "
+                f"failed (24h CR TTL remains active): {exc}"
+            )
+
     def delete_snapshot(
         self,
         snapshot_id: str,
@@ -390,9 +456,54 @@ class FastSandboxSnapshotRuntime:
         *,
         namespace: str | None = None,
         source_sandbox_id: str | None = None,
+        restore_config: Optional[SnapshotRestoreConfig] = None,
     ) -> None:
+        del source_sandbox_id
         snapshot_name = build_public_snapshot_name(snapshot_id)
         ns = namespace if namespace is not None else self._namespace
+        manifest_ref = (
+            (restore_config.manifest_ref if restore_config is not None else None)
+            or image
+            or ""
+        ).strip()
+        pool_ref = (
+            (restore_config.pool_ref if restore_config is not None else None) or ""
+        ).strip()
+        fsb_snapshot_id = (
+            (restore_config.fsb_snapshot_id if restore_config is not None else None) or ""
+        ).strip()
+        artifact_digest = (
+            (restore_config.artifact_digest if restore_config is not None else None) or ""
+        ).strip()
+
+        if manifest_ref.startswith(OCI_IMAGE_PREFIX) and pool_ref and fsb_snapshot_id:
+            try:
+                self._fastpath.delete_snapshot_manifest(
+                    ns,
+                    pool_ref=pool_ref,
+                    manifest_ref=manifest_ref,
+                    snapshot_id=fsb_snapshot_id,
+                    artifact_digest=artifact_digest,
+                )
+            except FastPathFailedPrecondition as exc:
+                if exc.message.startswith(_MANIFEST_IN_USE_PREFIX):
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "code": "SNAPSHOT::DELETE_CONFLICT",
+                            "message": "snapshot image cannot be deleted due to a conflict",
+                        },
+                    ) from exc
+                raise RuntimeError(
+                    f"Failed to delete fsb snapshot manifest {manifest_ref}: {exc}"
+                ) from exc
+            except FastPathError as exc:
+                raise RuntimeError(
+                    f"Failed to delete fsb snapshot manifest {manifest_ref}: {exc}"
+                ) from exc
+            self._delete_snapshot_cr_retaining_artifact(ns, snapshot_name)
+            return
+
         try:
             self._fastpath.delete_sandbox_snapshot(ns, snapshot_name)
         except FastPathNotFound:

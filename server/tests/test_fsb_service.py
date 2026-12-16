@@ -2354,6 +2354,65 @@ def test_rootfs_http_forwards_partial_limits_to_distinct_rpc(http_fsb, monkeypat
     assert response.json()["detail"]["code"] == "SANDBOX::INVALID_PARAMETER"
 
 
+@pytest.mark.parametrize("is_oci", [True, False], ids=["oci", "native-s3"])
+def test_rootfs_http_uses_artifact_source_when_manifest_metadata_is_persisted(
+    http_fsb, monkeypatch, is_oci: bool
+):
+    from opensandbox_server.services.snapshot_models import (
+        SnapshotRecord,
+        SnapshotRestoreConfig,
+        SnapshotState,
+        SnapshotStatusRecord,
+    )
+
+    client, fake, _ = http_fsb
+    fake.pool_is_resource_aware = True
+    digest = "b" * 64
+    manifest_ref = (
+        f"oci://registry.example.com/snapshots@sha256:{digest}"
+        if is_oci
+        else "s3://snapshots-bucket/osb-snap-art/manifest.json"
+    )
+    image = manifest_ref if is_oci else "osb-snap-art"
+    record = SnapshotRecord(
+        id="snap-art",
+        source_sandbox_id="fsb-old",
+        mode="rootfsOnly",
+        restore_config=SnapshotRestoreConfig(
+            backend="fsb",
+            image=image,
+            limits={"cpu": "500m", "memory": "1Gi"},
+            manifest_ref=manifest_ref,
+            artifact_digest=digest,
+            fsb_snapshot_id="pair-art",
+            pool_ref="pool-a",
+        ),
+        status=SnapshotStatusRecord(state=SnapshotState.READY),
+    )
+    repo = Mock()
+    repo.get.return_value = record
+    monkeypatch.setattr(
+        "opensandbox_server.services.snapshot_restore.get_snapshot_repository",
+        lambda: repo,
+    )
+
+    response = client.post(
+        "/v1/sandboxes",
+        json={"snapshotId": record.id, "timeout": 600, "resourceLimits": {"cpu": "2"}},
+        headers={"OPEN-SANDBOX-API-KEY": "x"},
+    )
+    assert response.status_code == 202, response.text
+    assert fake.rootfs_request.WhichOneof("source") == "artifact"
+    assert fake.rootfs_request.artifact.manifest_ref == manifest_ref
+    assert fake.rootfs_request.artifact.artifact_digest == digest
+    assert fake.rootfs_request.snapshot_name == ""
+    assert fake.rootfs_request.create.image == image
+    assert fake.rootfs_request.source_limits.cpu == "500m"
+    assert fake.rootfs_request.source_limits.memory == "1Gi"
+    assert fake.rootfs_request.create.resources.limits.cpu == "2"
+    assert fake.rootfs_request.create.resources.limits.memory == ""
+
+
 def test_rootfs_http_legacy_pool_falls_back_to_standard_create_and_rejects_overrides(
     http_fsb, monkeypatch
 ):

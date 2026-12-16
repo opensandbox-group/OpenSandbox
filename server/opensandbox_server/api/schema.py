@@ -1098,6 +1098,8 @@ class CreateSandboxRequest(BaseModel):
     _resolved_rootfs_only: bool = PrivateAttr(default=False)
     # The snapshot's recorded source limits, set by restore resolution.
     _resolved_snapshot_limits: Optional[dict] = PrivateAttr(default=None)
+    _resolved_snapshot_manifest_ref: Optional[str] = PrivateAttr(default=None)
+    _resolved_snapshot_artifact_digest: Optional[str] = PrivateAttr(default=None)
 
     image: Optional[ImageSpec] = Field(
         None,
@@ -1304,6 +1306,16 @@ class CreateSandboxRequest(BaseModel):
     def resolved_snapshot_limits(self) -> Optional[dict]:
         """Recorded source limits of the snapshot being restored, if any."""
         return self._resolved_snapshot_limits
+
+    @property
+    def resolved_snapshot_manifest_ref(self) -> Optional[str]:
+        """Published manifest_ref of the snapshot being restored, if recorded."""
+        return self._resolved_snapshot_manifest_ref
+
+    @property
+    def resolved_snapshot_artifact_digest(self) -> Optional[str]:
+        """Published artifact_digest of the snapshot being restored, if recorded."""
+        return self._resolved_snapshot_artifact_digest
 
 
 class CreateSandboxResponse(BaseModel):

@@ -53,7 +53,10 @@ from opensandbox_server.services.lifecycle_history import (
     schedule_lifecycle_history_delete,
     schedule_lifecycle_history_metadata,
 )
-from opensandbox_server.services.snapshot_restore import resolve_sandbox_image_from_request
+from opensandbox_server.services.snapshot_restore import (
+    resolve_sandbox_image_from_request,
+    snapshot_restore_inflight,
+)
 from opensandbox_server.services.snapshot_service import create_snapshot_service
 from opensandbox_server.services.validators import normalize_network_policy_actions
 
@@ -102,9 +105,10 @@ async def create_sandbox(
     normalize_network_policy_actions(request.network_policy)
     # Resolve snapshotId before backend routing: the owning backend recorded
     # on the snapshot row selects the fsb vs pod backend for restores.
-    if not (request.template_id or "").strip():
-        request = await resolve_sandbox_image_from_request(request)
-    response = await sandbox_service.create_sandbox(request)
+    with snapshot_restore_inflight(request.snapshot_id, template_id=request.template_id):
+        if not (request.template_id or "").strip():
+            request = await resolve_sandbox_image_from_request(request)
+        response = await sandbox_service.create_sandbox(request)
     schedule_lifecycle_history_create(background_tasks, request, response)
     return response
 

@@ -382,7 +382,9 @@ class KubernetesSnapshotRuntime:
         *,
         namespace: str | None = None,
         source_sandbox_id: str | None = None,
+        restore_config=None,
     ) -> None:
+        del image, source_sandbox_id, restore_config
         snapshot_name = build_public_snapshot_name(snapshot_id)
         fallback = namespace if namespace is not None else self._namespace
         ns = self._snapshot_namespaces.pop(snapshot_id, fallback)
