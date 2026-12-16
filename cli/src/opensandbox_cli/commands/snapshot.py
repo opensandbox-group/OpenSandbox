@@ -21,6 +21,7 @@ from typing import Literal
 import click
 from opensandbox.models.sandboxes import SnapshotFilter
 
+from opensandbox_cli.client import ClientContext
 from opensandbox_cli.utils import (
     handle_errors,
     output_option,
@@ -54,7 +55,7 @@ def snapshot_group(ctx: click.Context) -> None:
 @click.pass_obj
 @handle_errors
 def snapshot_create(
-    obj,
+    obj: ClientContext,
     sandbox_id: str,
     name: str | None,
     mode: Literal["full", "rootfsOnly"] | None,
@@ -82,7 +83,7 @@ def snapshot_create(
 @output_option("table", "json", "yaml")
 @click.pass_obj
 @handle_errors
-def snapshot_get(obj, snapshot_id: str, output_format: str | None) -> None:
+def snapshot_get(obj: ClientContext, snapshot_id: str, output_format: str | None) -> None:
     """Get snapshot details."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
     mgr = obj.get_manager()
@@ -107,14 +108,14 @@ def snapshot_get(obj, snapshot_id: str, output_format: str | None) -> None:
 @snapshot_group.command("list")
 @click.option("--sandbox-id", "sandbox_id", default=None, help="Filter by source sandbox ID.")
 @click.option("--name", default=None, help="Filter by exact snapshot name.")
-@click.option("--state", "states", multiple=True, help="Filter by snapshot state. Repeatable.")
+@click.option("--state", "-s", "states", multiple=True, help="Filter by snapshot state. Repeatable.")
 @click.option("--page", type=click.IntRange(min=1), default=None, help="Page number (1-indexed).")
 @click.option("--page-size", type=click.IntRange(min=1), default=None, help="Items per page.")
 @output_option("table", "json", "yaml")
 @click.pass_obj
 @handle_errors
 def snapshot_list(
-    obj,
+    obj: ClientContext,
     sandbox_id: str | None,
     name: str | None,
     states: tuple[str, ...],
@@ -179,7 +180,7 @@ def snapshot_list(
 @output_option("table", "json", "yaml")
 @click.pass_obj
 @handle_errors
-def snapshot_delete(obj, snapshot_id: str, output_format: str | None) -> None:
+def snapshot_delete(obj: ClientContext, snapshot_id: str, output_format: str | None) -> None:
     """Delete a snapshot by ID."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
     mgr = obj.get_manager()
