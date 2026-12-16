@@ -205,8 +205,12 @@ class WorkloadProvider(ABC):
                     retries -= 1
 
             latest = self.k8s_client.get_custom_object(
-                group=self.group, version=self.version, namespace=namespace,
-                plural=self.plural, name=name, use_cache=False,
+                group=self.group,
+                version=self.version,
+                namespace=namespace,
+                plural=self.plural,
+                name=name,
+                use_cache=False,
             )
             if latest is None or latest["metadata"].get("uid") != metadata.get("uid"):
                 raise ApiException(status=404, reason=f"Sandbox {name} not found")
@@ -226,8 +230,12 @@ class WorkloadProvider(ABC):
         if resource_version is not None:
             body["metadata"] = {"resourceVersion": resource_version}
         self.k8s_client.patch_custom_object(
-            group=self.group, version=self.version, namespace=namespace,
-            plural=self.plural, name=name, body=body,
+            group=self.group,
+            version=self.version,
+            namespace=namespace,
+            plural=self.plural,
+            name=name,
+            body=body,
         )
     
     @abstractmethod
