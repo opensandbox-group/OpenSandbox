@@ -2747,7 +2747,14 @@ class TestCreateSandboxPvcFailureCleanup:
     @pytest.mark.parametrize("cancellation_mode", ["asyncio", "anyio"])
     @pytest.mark.parametrize(
         ("blocked_write", "delete_status"),
-        [("pvc", None), ("workload", None), ("workload", 404), ("workload", 503)],
+        [
+            ("pvc", None),
+            ("workload", None),
+            ("workload", 404),
+            ("workload", 503),
+            ("owner_reference", None),
+            ("owner_reference", 404),
+        ],
     )
     async def test_cancellation_settles_in_flight_write_before_rollback(
         self, k8s_service, blocked_write, delete_status, cancellation_mode
@@ -2820,6 +2827,53 @@ class TestCreateSandboxPvcFailureCleanup:
         expected = stages[: stages.index(blocked_write) + 1]
         if blocked_write != "pvc":
             expected.append("delete")
+        if delete_status != 503:
+            expected.append("sweep")
+        assert writes == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancellation_mode", ["asyncio", "anyio"])
+    @pytest.mark.parametrize("delete_status", [None, 404, 503])
+    async def test_cancellation_during_wait_for_ready_rolls_back_and_sweeps_pvcs(
+        self, k8s_service, cancellation_mode, delete_status
+    ):
+        request = self._request_with_pvc().model_copy(update={"timeout": None})
+        waiting = asyncio.Event()
+        writes: list[str] = []
+
+        def delete_workload(sandbox_id, namespace):
+            writes.append("delete")
+            if delete_status is not None:
+                raise ApiException(status=delete_status)
+
+        async def blocked_wait(**kwargs):
+            writes.append("wait_ready")
+            waiting.set()
+            await asyncio.Future()
+
+        k8s_service.workload_provider.create_workload.side_effect = (
+            lambda **kw: (writes.append("workload"), {"name": kw["sandbox_id"], "uid": "u"})[1]
+        )
+        k8s_service.workload_provider.delete_workload.side_effect = delete_workload
+        with (
+            patch.object(k8s_service, "_ensure_pvc_volumes", side_effect=lambda *_: (writes.append("pvc"), ["p"])[1]),
+            patch.object(k8s_service, "_attach_pvc_owner_references", side_effect=lambda *_: writes.append("owner_ref")),
+            patch.object(k8s_service, "_wait_for_sandbox_ready", side_effect=blocked_wait),
+            patch.object(k8s_service, "_cleanup_managed_pvcs", side_effect=lambda _: writes.append("sweep")),
+        ):
+            if cancellation_mode == "anyio":
+                async with anyio.create_task_group() as group:
+                    group.start_soon(k8s_service.create_sandbox, request)
+                    await asyncio.wait_for(waiting.wait(), timeout=5)
+                    group.cancel_scope.cancel()
+            else:
+                creation = asyncio.create_task(k8s_service.create_sandbox(request))
+                await asyncio.wait_for(waiting.wait(), timeout=5)
+                creation.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(creation, timeout=5)
+
+        expected = ["pvc", "workload", "owner_ref", "wait_ready", "delete"]
         if delete_status != 503:
             expected.append("sweep")
         assert writes == expected

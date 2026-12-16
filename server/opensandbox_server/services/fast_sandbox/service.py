@@ -24,13 +24,15 @@ provides the persisted Sandbox fields and eventually convergent observations.
 from __future__ import annotations
 
 import asyncio
+from contextvars import copy_context
+from datetime import datetime, timezone
+from functools import partial
 import inspect
 import json
 import logging
-import time
-from datetime import datetime, timezone
 from threading import Lock
-from typing import Optional
+import time
+from typing import Any, Optional
 
 from fastapi import HTTPException
 from kubernetes.client import ApiException
@@ -69,7 +71,7 @@ from opensandbox_server.services.diagnostics import (
     unsupported_scope_error,
 )
 from opensandbox_server.services.extension_service import ExtensionService
-from opensandbox_server.services.helpers import is_egress_forward_mode
+from opensandbox_server.services.helpers import await_shielded, is_egress_forward_mode
 from opensandbox_server.services.fast_sandbox.create_mapping import (
     UnsupportedFieldError,
     map_create_request,
@@ -702,9 +704,15 @@ class FastSandboxService(SandboxService, ExtensionService):
                     existing = await asyncio.to_thread(
                         self._fastpath.get_sandbox, namespace, sandbox_id
                     )
+            except asyncio.CancelledError:
+                await self._rollback_create_intent(namespace, sandbox_id)
+                raise
             except FastPathError:
                 raise self._fastpath_http_error(exc) from exc
             info = existing.sandbox
+        except asyncio.CancelledError:
+            await self._rollback_create_intent(namespace, sandbox_id)
+            raise
         else:
             info = response.sandbox
         finally:
@@ -716,16 +724,25 @@ class FastSandboxService(SandboxService, ExtensionService):
                 rpc_ms,
             )
 
+        if idle_policy_annotation is not None:
+            patch_fut = asyncio.get_running_loop().run_in_executor(
+                None,
+                copy_context().run,
+                partial(self._persist_idle_policy_annotation, namespace, sandbox_id, idle_policy_annotation),
+            )
+            try:
+                await asyncio.shield(patch_fut)
+            except asyncio.CancelledError:
+                try:
+                    await await_shielded(patch_fut)
+                except Exception:
+                    pass
+                await self._rollback_create_intent(namespace, sandbox_id)
+                raise
+
         # Durable intent exists (accepted or recovery-confirmed): restart the
         # idle clock from this transition (OSEP-0024).
         self._record_activity(sandbox_id)
-        if idle_policy_annotation is not None:
-            await asyncio.to_thread(
-                self._persist_idle_policy_annotation,
-                namespace,
-                sandbox_id,
-                idle_policy_annotation,
-            )
 
         create_response = self._build_create_response(
             request,
@@ -796,6 +813,24 @@ class FastSandboxService(SandboxService, ExtensionService):
 
     def list_sandboxes(self, request: ListSandboxesRequest) -> ListSandboxesResponse:
         return build_list_sandboxes_response(self.list_sandbox_objects(), request)
+
+    async def _rollback_create_intent(self, namespace: str, sandbox_id: str) -> None:
+        """Best-effort shielded deletion of an unacknowledged Sandbox create intent."""
+        delete_async = getattr(self._fastpath, "delete_sandbox_async", None)
+        if inspect.iscoroutinefunction(delete_async):
+            fut: asyncio.Future[Any] = asyncio.ensure_future(delete_async(namespace, sandbox_id))
+        else:
+            fut = asyncio.get_running_loop().run_in_executor(
+                None, copy_context().run, partial(self._fastpath.delete_sandbox, namespace, sandbox_id)
+            )
+        try:
+            await await_shielded(fut)
+        except FastPathNotFound:
+            pass
+        except Exception as exc:
+            logger.warning("fsb create rollback failed: namespace=%s sandbox=%s error=%s", namespace, sandbox_id, exc)
+        finally:
+            self._cr_reader.invalidate(namespace)
 
     def delete_sandbox(self, sandbox_id: str) -> None:
         # Runtime observations can disappear before the CR during finalization.

@@ -441,6 +441,17 @@ class FastPathClient:
             lambda stub: stub.GetPool(request, timeout=self._timeout_seconds)
         )
 
+    async def delete_sandbox_async(
+        self, namespace: str, sandbox_name: str, *, expected_uid: str = ""
+    ) -> None:
+        """Submit an async (finalizer-driven) sandbox deletion over grpc.aio."""
+        request = fastpath_pb2.DeleteRequest(
+            sandbox=namespaced_reference(namespace, sandbox_name, expected_uid=expected_uid)
+        )
+        await self._acall(
+            lambda stub: stub.DeleteSandbox(request, timeout=self._timeout_seconds)
+        )
+
     def create_sandbox(
         self,
         request: fastpath_pb2.CreateSandboxRequest,

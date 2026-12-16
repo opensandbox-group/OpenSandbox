@@ -109,6 +109,7 @@ from opensandbox_server.services.endpoint_auth import (
     generate_egress_token,
 )
 from opensandbox_server.services.helpers import (
+    await_shielded,
     build_list_sandboxes_response,
     is_egress_forward_mode,
     matches_filter,
@@ -699,9 +700,24 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         sandbox_id, created_at, expires_at = self._prepare_creation_context(request)
         loop = asyncio.get_running_loop()
         future: asyncio.Future[CreateSandboxResponse] = loop.create_future()
+        settled: asyncio.Future[None] = loop.create_future()
+        state_lock = Lock()
+        cancelled = False
+        provisioned = False
+
+        def _rollback_cancelled() -> None:
+            try:
+                self.delete_sandbox(sandbox_id)
+            except HTTPException as exc:
+                if exc.status_code != 404:
+                    logger.warning("sandbox=%s | failed to roll back cancelled create: %s", sandbox_id, exc.detail)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("sandbox=%s | failed to roll back cancelled create: %s", sandbox_id, exc)
 
         def _run() -> None:
+            nonlocal provisioned
             auto_created_volumes: list[str] = []
+            should_rollback = False
             try:
                 # Volume validation calls the Docker API and may create
                 # volumes, so it runs here, off the event loop, where a failed
@@ -714,7 +730,14 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     pvc_inspect_cache, auto_created_volumes,
                     sandbox_env=sandbox_env, egress_env=egress_env,
                 )
-                loop.call_soon_threadsafe(future.set_result, result)
+                with state_lock:
+                    if cancelled:
+                        should_rollback = True
+                    else:
+                        provisioned = True
+                        loop.call_soon_threadsafe(
+                            lambda: future.set_result(result) if not future.done() else None
+                        )
             except BaseException as exc:
                 # _provision_sandbox only removes these when it fails inside its
                 # main try block. Earlier failures (the image pull, request
@@ -729,13 +752,32 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                         f"after create failure: {cleanup_exc}"
                     )
                 try:
-                    loop.call_soon_threadsafe(future.set_exception, exc)
+                    loop.call_soon_threadsafe(
+                        lambda e=exc: future.set_exception(e) if not future.done() else None
+                    )
+                except RuntimeError:
+                    pass
+            finally:
+                if should_rollback:
+                    _rollback_cancelled()
+                try:
+                    loop.call_soon_threadsafe(
+                        lambda: settled.set_result(None) if not settled.done() else None
+                    )
                 except RuntimeError:
                     pass
 
         Thread(target=_run, daemon=True).start()
         try:
             return await future
+        except asyncio.CancelledError:
+            with state_lock:
+                cancelled = True
+                already_provisioned = provisioned
+            await await_shielded(settled)
+            if already_provisioned:
+                await await_shielded(loop.run_in_executor(None, _rollback_cancelled))
+            raise
         except ValueError as e:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,

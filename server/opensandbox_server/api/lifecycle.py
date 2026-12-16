@@ -47,6 +47,7 @@ from opensandbox_server.services.constants import (
     SandboxErrorCodes,
 )
 from opensandbox_server.services.factory import create_sandbox_service
+from opensandbox_server.services.helpers import run_create_with_disconnect_rollback
 from opensandbox_server.services.lifecycle_history import (
     load_sandbox_for_history_delete,
     schedule_lifecycle_history_create,
@@ -98,19 +99,25 @@ async def create_sandbox(
     request: CreateSandboxRequest,
     background_tasks: BackgroundTasks,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
-) -> CreateSandboxResponse:
+    http_request: Request = None,  # type: ignore[assignment]
+) -> CreateSandboxResponse | Response:
     """Create a sandbox from an image, snapshot, template, or configured pool."""
     validate_extensions(request.extensions)
     validate_renew_policy_conflict(request.lifecycle, request.extensions)
     normalize_network_policy_actions(request.network_policy)
-    # Resolve snapshotId before backend routing: the owning backend recorded
-    # on the snapshot row selects the fsb vs pod backend for restores.
-    with snapshot_restore_inflight(request.snapshot_id, template_id=request.template_id):
-        if not (request.template_id or "").strip():
-            request = await resolve_sandbox_image_from_request(request)
-        response = await sandbox_service.create_sandbox(request)
-    schedule_lifecycle_history_create(background_tasks, request, response)
-    return response
+
+    async def _create() -> CreateSandboxResponse:
+        nonlocal request
+        with snapshot_restore_inflight(request.snapshot_id, template_id=request.template_id):
+            if not (request.template_id or "").strip():
+                request = await resolve_sandbox_image_from_request(request)
+            return await sandbox_service.create_sandbox(request)
+
+    result = await run_create_with_disconnect_rollback(http_request, sandbox_service, _create)
+    if isinstance(result, Response):
+        return result
+    schedule_lifecycle_history_create(background_tasks, request, result)
+    return result
 
 
 @router.get(

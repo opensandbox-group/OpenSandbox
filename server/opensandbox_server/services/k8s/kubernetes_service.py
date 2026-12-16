@@ -1199,7 +1199,6 @@ class KubernetesSandboxService(
         # until pod teardown.
         workload_left_alive = False
         created_managed_pvcs: list[str] = []
-        provisioning_workload = False
 
         def rollback_workload() -> None:
             nonlocal workload_left_alive
@@ -1252,7 +1251,6 @@ class KubernetesSandboxService(
                 )
 
             # ValueError means preflight rejected without creating a CR; other failures need rollback before PVC cleanup.
-            provisioning_workload = True
             workload_left_alive = True
             try:
                 workload_info = await _finish_kubernetes_write(
@@ -1286,7 +1284,6 @@ class KubernetesSandboxService(
                     raise _build_quota_exceeded_error(quota_error_message)
                 raise
 
-            provisioning_workload = False
             logger.info(
                 f"Created sandbox: id={sandbox_id}, workload={workload_info.get('name')}"
             )
@@ -1295,7 +1292,7 @@ class KubernetesSandboxService(
             # deleted — including TTL expiry handled by the controller, which
             # never invokes our delete_sandbox API and so bypasses
             # _cleanup_managed_pvcs.
-            await asyncio.to_thread(
+            await _finish_kubernetes_write(
                 self._attach_pvc_owner_references,
                 created_managed_pvcs,
                 workload_info,
@@ -1376,7 +1373,7 @@ class KubernetesSandboxService(
                 raise
 
         except asyncio.CancelledError:
-            if provisioning_workload and workload_left_alive:
+            if workload_left_alive:
                 await _finish_kubernetes_write(rollback_workload)
             raise
         except HTTPException:
