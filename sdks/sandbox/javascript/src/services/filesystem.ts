@@ -66,6 +66,8 @@ export interface SandboxFiles {
    * `FILESYSTEM_WATCH_INTERRUPTED` when the stream stops without execd ending
    * it, while the directory may still be changing. A watch is never resumed,
    * since events in the gap would be lost unseen: rescan and watch again.
+   * A failure to open the watch, such as a refused connection or an error
+   * response from execd, is thrown as other calls throw it.
    *
    * Stop watching with `break` or `opts.signal`.
    */

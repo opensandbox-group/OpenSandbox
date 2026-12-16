@@ -1033,19 +1033,22 @@ test("03b watch files", async () => {
   await files.createDirectories([{ path: directory, mode: 755 }]);
 
   const seen: FilesystemEvent[] = [];
-  for await (const event of files.watch(directory)) {
-    seen.push(event);
-    if (event.type === "init") {
-      // The watch is live: write the file it should report.
-      await files.writeFiles([{ path, data: "watched" }]);
-    } else if (event.type === "create" && event.path === path) {
-      break;
+  try {
+    for await (const event of files.watch(directory, { signal: AbortSignal.timeout(30_000) })) {
+      seen.push(event);
+      if (event.type === "init") {
+        // The watch is live: write the file it should report.
+        await files.writeFiles([{ path, data: "watched" }]);
+      } else if (event.type === "create" && event.path === path) {
+        break;
+      }
     }
+  } finally {
+    await files.deleteDirectories([directory]);
   }
 
   expect(seen[0]).toMatchObject({ type: "init", path: directory });
   expect(seen.at(-1)?.isDir).toBe(false);
-  await files.deleteDirectories([directory]);
 });
 
 test("04 interrupt command", async () => {

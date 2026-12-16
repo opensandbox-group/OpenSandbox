@@ -120,6 +120,7 @@ export type {
   FileEntryType,
   FileInfo,
   FileMetadata,
+  FilesystemChangeType,
   FilesystemEvent,
   FilesystemEventType,
   Permission,

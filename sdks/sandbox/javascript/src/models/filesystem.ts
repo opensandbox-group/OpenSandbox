@@ -145,17 +145,16 @@ export interface SetPermissionEntry {
   group?: string;
 }
 
+/** A kind of change a filesystem watch can be limited to. */
+export type FilesystemChangeType = "create" | "write" | "remove" | "rename" | "chmod";
+
 /**
  * Type of a filesystem watch event. Types added by a newer execd are passed
  * through as they are.
  */
 export type FilesystemEventType =
   | "init"
-  | "create"
-  | "write"
-  | "remove"
-  | "rename"
-  | "chmod"
+  | FilesystemChangeType
   | "overflow"
   | "error"
   | (string & {});
@@ -187,11 +186,11 @@ export interface WatchOptions {
   /** Also watch subdirectories, including ones created later. */
   recursive?: boolean;
   /**
-   * Types of change to deliver: `create`, `write`, `remove`, `rename` and
-   * `chmod`. Omitted or empty means all. `init`, `overflow`, `error` and the
-   * event that ends the watch are always delivered.
+   * Kinds of change to deliver; omitted or empty means all. `init`,
+   * `overflow`, `error` and the event that ends the watch are always
+   * delivered.
    */
-  events?: FilesystemEventType[];
+  events?: FilesystemChangeType[];
   /** Stops the watch when aborted; iteration then throws the abort reason. */
   signal?: AbortSignal;
 }
