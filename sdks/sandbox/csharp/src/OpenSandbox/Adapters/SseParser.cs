@@ -16,6 +16,7 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using OpenSandbox.Core;
+using OpenSandbox.Internal;
 
 namespace OpenSandbox.Adapters;
 
@@ -46,7 +47,7 @@ internal static class SseParser
         string? fallbackErrorMessage = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        await EnsureSuccessAsync(response, fallbackErrorMessage).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, fallbackErrorMessage, cancellationToken).ConfigureAwait(false);
 
         await foreach (var payload in ReadPayloadsAsync(response, cancellationToken).ConfigureAwait(false))
         {
@@ -60,14 +61,19 @@ internal static class SseParser
 
     /// <summary>
     /// Throws a <see cref="SandboxApiException"/> built from the error body when the
-    /// stream request was refused.
+    /// stream request was refused. The body is read with the caller token: stream
+    /// responses come back once their headers arrive, so a stalled error body must
+    /// stay cancellable.
     /// </summary>
-    public static async Task EnsureSuccessAsync(HttpResponseMessage response, string? fallbackErrorMessage = null)
+    public static async Task EnsureSuccessAsync(
+        HttpResponseMessage response,
+        string? fallbackErrorMessage,
+        CancellationToken cancellationToken)
     {
         if (response.IsSuccessStatusCode)
             return;
 
-        var text = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        var text = await HttpClientWrapper.ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         var requestId = response.Headers.TryGetValues(Constants.RequestIdHeader, out var values)
             ? values.FirstOrDefault()
             : null;

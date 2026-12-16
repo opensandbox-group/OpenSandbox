@@ -97,8 +97,22 @@ public class FilesystemWatchTests
 
         var error = (await act.Should().ThrowAsync<SandboxException>()).Which;
         error.Error.Code.Should().Be(SandboxErrorCodes.FilesystemWatchFailed);
-        error.Message.Should().Contain("watch: limit reached");
+        error.Message.Should().Be("Filesystem watch ended: watch: limit reached");
+        error.Error.Message.Should().Be(error.Message);
         events.Select(e => e.Type).Should().Equal("init", "error");
+    }
+
+    [Fact]
+    public async Task WatchAsync_ShouldNameAMissingReasonInAFailedWatch()
+    {
+        var handler = new StreamHandler(Sse(
+            """{"type":"init","path":"/w","timestamp":1}""",
+            """{"type":"error","error":"","timestamp":2}"""));
+
+        var act = () => CollectAsync(CreateFiles(handler).WatchAsync("/w"));
+
+        var error = (await act.Should().ThrowAsync<SandboxException>()).Which;
+        error.Message.Should().Be("Filesystem watch ended: no reason given");
     }
 
     [Fact]
@@ -113,7 +127,38 @@ public class FilesystemWatchTests
 
         var error = (await act.Should().ThrowAsync<SandboxException>()).Which;
         error.Error.Code.Should().Be(SandboxErrorCodes.FilesystemWatchInterrupted);
+        error.Error.Message.Should().Be(error.Message);
         events.Select(e => e.Type).Should().Equal("init", "remove");
+    }
+
+    [Fact]
+    public async Task WatchAsync_ShouldNotTakeARemovalWithoutAPathForTheWatchedDirectory()
+    {
+        var handler = new StreamHandler(Sse(
+            """{"type":"init","timestamp":1}""",
+            """{"type":"remove","timestamp":2}"""));
+
+        var act = () => CollectAsync(CreateFiles(handler).WatchAsync("/w"));
+
+        var error = (await act.Should().ThrowAsync<SandboxException>()).Which;
+        error.Error.Code.Should().Be(SandboxErrorCodes.FilesystemWatchInterrupted);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WatchAsync_ShouldEndNormallyWhenTheStreamBreaksAfterTheDirectoryWent(bool truncated)
+    {
+        var events = Sse(
+            """{"type":"init","path":"/w","timestamp":1}""",
+            """{"type":"remove","path":"/w","timestamp":2}""");
+        var handler = truncated
+            ? new StreamHandler(events + "data: {\"type\":\"cre")
+            : new StreamHandler(new StreamContent(new BrokenStream(Encoding.UTF8.GetBytes(events))));
+
+        var got = await CollectAsync(CreateFiles(handler).WatchAsync("/w"));
+
+        got.Select(e => e.Type).Should().Equal("init", "remove");
     }
 
     [Fact]
@@ -154,6 +199,18 @@ public class FilesystemWatchTests
         var error = (await act.Should().ThrowAsync<SandboxApiException>()).Which;
         error.StatusCode.Should().Be(404);
         error.Error.Code.Should().Be("FILE_NOT_FOUND");
+    }
+
+    [Fact]
+    public async Task WatchAsync_ShouldStopWithCancellationWhileARefusalIsRead()
+    {
+        var body = new HangingStream([]);
+        var handler = new StreamHandler(new StreamContent(body), HttpStatusCode.TooManyRequests);
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+
+        var act = () => CollectAsync(CreateFiles(handler).WatchAsync("/w", cancellationToken: cts.Token));
+
+        await act.Should().ThrowAsync<OperationCanceledException>().WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     [Fact]
@@ -322,6 +379,9 @@ public class FilesystemWatchTests
             var read = await base.ReadAsync(buffer, cancellationToken);
             return read > 0 ? read : await _closed.Task.WaitAsync(cancellationToken);
         }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
         protected override void Dispose(bool disposing)
         {

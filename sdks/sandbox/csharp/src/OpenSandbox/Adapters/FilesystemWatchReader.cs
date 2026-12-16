@@ -43,22 +43,21 @@ internal static class FilesystemWatchReader
         var rootGone = false;
         try
         {
-            while (await NextEventAsync(payloads, cancellationToken).ConfigureAwait(false) is { } ev)
+            while (await NextEventAsync(payloads, rootGone, cancellationToken).ConfigureAwait(false) is { } ev)
             {
                 if (ev.Type == PingType)
                     continue;
                 if (ev.Type == FilesystemEventTypes.Init)
                     root = ev.Path;
-                else if ((ev.Type == FilesystemEventTypes.Remove || ev.Type == FilesystemEventTypes.Rename) && ev.Path == root)
+                else if ((ev.Type == FilesystemEventTypes.Remove || ev.Type == FilesystemEventTypes.Rename) && root != null && ev.Path == root)
                     rootGone = true;
 
                 yield return ev;
 
                 if (ev.Type == FilesystemEventTypes.Error)
                 {
-                    throw new SandboxException(
-                        $"Filesystem watch ended: {ev.Error ?? "no reason given"}",
-                        error: new SandboxError(SandboxErrorCodes.FilesystemWatchFailed));
+                    var reason = string.IsNullOrWhiteSpace(ev.Error) ? "no reason given" : ev.Error;
+                    throw WatchError(SandboxErrorCodes.FilesystemWatchFailed, $"Filesystem watch ended: {reason}", null);
                 }
             }
         }
@@ -71,9 +70,13 @@ internal static class FilesystemWatchReader
             throw WatchInterrupted(null);
     }
 
-    /// <summary>The next event, or null at the end of the stream.</summary>
+    /// <summary>
+    /// The next event, or null at the end of the stream. A stream that breaks after
+    /// the watched directory went loses nothing, so it ends quietly too.
+    /// </summary>
     private static async Task<FilesystemEvent?> NextEventAsync(
         IAsyncEnumerator<string> payloads,
+        bool rootGone,
         CancellationToken cancellationToken)
     {
         string payload;
@@ -91,6 +94,10 @@ internal static class FilesystemWatchReader
         {
             throw new OperationCanceledException("Filesystem watch was cancelled", e, cancellationToken);
         }
+        catch (Exception) when (rootGone)
+        {
+            return null;
+        }
         catch (Exception e)
         {
             throw WatchInterrupted(e);
@@ -102,6 +109,10 @@ internal static class FilesystemWatchReader
             return JsonSerializer.Deserialize<FilesystemEvent>(payload)
                 ?? throw new JsonException("Filesystem watch event is null");
         }
+        catch (JsonException) when (rootGone)
+        {
+            return null;
+        }
         catch (JsonException e)
         {
             throw WatchInterrupted(e);
@@ -109,8 +120,8 @@ internal static class FilesystemWatchReader
     }
 
     private static SandboxException WatchInterrupted(Exception? cause) =>
-        new(
-            "Filesystem watch was interrupted before it ended",
-            cause,
-            new SandboxError(SandboxErrorCodes.FilesystemWatchInterrupted));
+        WatchError(SandboxErrorCodes.FilesystemWatchInterrupted, "Filesystem watch was interrupted before it ended", cause);
+
+    private static SandboxException WatchError(string code, string message, Exception? cause) =>
+        new(message, cause, new SandboxError(code, message));
 }

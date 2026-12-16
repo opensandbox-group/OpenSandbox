@@ -251,7 +251,7 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandbo
             () => BuildWatchRequest(url),
             cancellationToken,
             (request, token) => sseHttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)).ConfigureAwait(false);
-        await SseParser.EnsureSuccessAsync(response, "Failed to watch directory").ConfigureAwait(false);
+        await SseParser.EnsureSuccessAsync(response, "Failed to watch directory", cancellationToken).ConfigureAwait(false);
 
         await foreach (var ev in FilesystemWatchReader.ReadEventsAsync(response, cancellationToken).ConfigureAwait(false))
         {
