@@ -157,6 +157,25 @@ _TRANSITION_CONDITIONS_BY_PHASE = {
 }
 
 
+def _template_readiness_probe(container: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Resolve named probe ports before the runtime replaces the template container."""
+    probe = container.get("readinessProbe")
+    if not isinstance(probe, dict):
+        return None
+
+    for handler in ("httpGet", "tcpSocket"):
+        action = probe.get(handler)
+        if not isinstance(action, dict) or not isinstance(action.get("port"), str):
+            continue
+        for port in container.get("ports") or []:
+            if not isinstance(port, dict) or port.get("name") != action["port"]:
+                continue
+            number = port.get("containerPort")
+            if isinstance(number, int):
+                return {**probe, handler: {**action, "port": number}}
+    return probe
+
+
 def _merge_security_context(
     template_sc: Dict[str, Any], runtime_sc: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -872,9 +891,7 @@ class BatchSandboxProvider(WorkloadProvider):
                 if container.get("name") == "sandbox":
                     target = container
                     # Do not inherit a sidecar's probe through the first-container fallback.
-                    probe = container.get("readinessProbe")
-                    if isinstance(probe, dict):
-                        readiness_probe = probe
+                    readiness_probe = _template_readiness_probe(container)
                     break
             if target is None:
                 target = containers[0]
