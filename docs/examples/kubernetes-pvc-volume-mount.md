@@ -110,6 +110,128 @@ scratch_sbx = await Sandbox.create(
 
 Because warm `Pool` pods start before any create request arrives, per-request `volumes` cannot be combined with `extensions={"poolRef": "..."}`. Instead, pre-create a multi-node `ReadWriteMany` PVC and mount it directly in `Pool.spec.template.spec.volumes` and `volumeMounts`.
 
+### Example: AKS with Azure Files
+
+On Azure Kubernetes Service (AKS), the built-in Azure Files CSI driver (`file.csi.azure.com`) supports `ReadWriteMany` shares over NFS 4.1 so sandboxes across different nodes—including standard pods, Kata microVMs (`kata-vm-isolation`), and pre-warmed `Pool` pods—can share one persistent workspace without per-node block-disk attach/detach handoffs.
+
+1. Create an NFS 4.1 `StorageClass` and a shared `ReadWriteMany` PVC in the `opensandbox` namespace:
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: azurefiles-opensandbox-nfs
+provisioner: file.csi.azure.com
+allowVolumeExpansion: true
+reclaimPolicy: Retain
+volumeBindingMode: Immediate
+parameters:
+  skuName: PremiumV2_LRS
+  protocol: nfs
+mountOptions:
+  - nconnect=4
+  - noatime
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: opensandbox-shared-workspace
+  namespace: opensandbox
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: azurefiles-opensandbox-nfs
+  resources:
+    requests:
+      storage: 100Gi
+```
+
+2. Pre-mount the `ReadWriteMany` PVC inside a warm `Pool` so standby pods already have `/workspace` attached before allocation:
+
+```yaml
+apiVersion: sandbox.opensandbox.io/v1alpha1
+kind: Pool
+metadata:
+  name: pool-azurefiles-rwx
+  namespace: opensandbox
+spec:
+  template:
+    metadata:
+      labels:
+        app: opensandbox-pool-azurefiles
+    spec:
+      volumes:
+        - name: opensandbox-bin
+          emptyDir: {}
+        - name: workspace
+          persistentVolumeClaim:
+            claimName: opensandbox-shared-workspace
+      initContainers:
+        - name: task-executor-installer
+          image: sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/task-executor:v0.1.0
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              cp /workspace/server /opt/opensandbox/task-executor &&
+              chmod +x /opt/opensandbox/task-executor
+          volumeMounts:
+            - name: opensandbox-bin
+              mountPath: /opt/opensandbox
+        - name: execd-installer
+          image: sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/execd:release-1.3.0
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              cp ./execd /opt/opensandbox/execd &&
+              cp ./bootstrap.sh /opt/opensandbox/bootstrap.sh &&
+              chmod +x /opt/opensandbox/execd &&
+              chmod +x /opt/opensandbox/bootstrap.sh
+          volumeMounts:
+            - name: opensandbox-bin
+              mountPath: /opt/opensandbox
+      containers:
+        - name: sandbox
+          image: python:3.11-slim
+          command:
+            - "/bin/sh"
+            - "-c"
+            - |
+              /opt/opensandbox/task-executor \
+                -listen-addr=0.0.0.0:5758 \
+                -log-dir=/tmp
+          env:
+            - name: EXECD
+              value: /opt/opensandbox/execd
+            - name: EXECD_ENVS
+              value: /opt/opensandbox/.env
+          volumeMounts:
+            - name: opensandbox-bin
+              mountPath: /opt/opensandbox
+            - name: workspace
+              mountPath: /workspace
+  capacitySpec:
+    bufferMin: 2
+    bufferMax: 4
+    poolMin: 2
+    poolMax: 8
+```
+
+Claim a pre-warmed sandbox from the pool with `extensions={"poolRef": "pool-azurefiles-rwx"}` (do not pass per-request `volumes` when using `poolRef`):
+
+```python
+from opensandbox import Sandbox
+
+sandbox = await Sandbox.create(
+    extensions={"poolRef": "pool-azurefiles-rwx"},
+)
+```
+
+For on-demand sandboxes (without `poolRef`), the same `StorageClass` works with Mode 1 (`createIfNotExists=False`, optionally setting `subPath="<tenant-id>"` on `Volume` to isolate per-user or per-session directories on one shared PVC) and Mode 2 (`createIfNotExists=True`, `storageClass="azurefiles-opensandbox-nfs"`, `accessModes=["ReadWriteMany"]`).
+
+::: tip Azure Files minimum PVC size
+Azure Files `PremiumV2_LRS` enforces a `32Gi` minimum share size (smaller requests are rounded up automatically), and `Premium_LRS` requires at least `100Gi`. When using Mode 2 server-managed PVCs (`createIfNotExists=True`), pass an explicit `storage` size (for example, `storage="100Gi"`) or set `[storage].volume_default_size` accordingly instead of leaving it at `1Gi`.
+:::
+
 ## PVC lifecycle
 
 - **Exclusive ownership on `deleteOnSandboxTermination=True`**: Ephemeral server-created PVCs are labeled (`opensandbox.io/volume-managed-by=server`, `opensandbox.io/id=<sandbox-id>`) and bound via Kubernetes `ownerReferences` to the workload CR (plus swept on `DELETE /v1/sandboxes/{id}`). Attempting to mount another sandbox onto an active ephemeral `claimName` fails with `409 CONFLICT`.
@@ -118,4 +240,6 @@ Because warm `Pool` pods start before any create request arrives, per-request `v
 ## References
 
 - [Kubernetes CSI Drivers](https://kubernetes-csi.github.io/docs/drivers.html)
+- [Azure Files CSI Driver for AKS](https://learn.microsoft.com/en-us/azure/aks/azure-files-csi)
+- [AKS + Kata Example](/examples/aks-kata)
 - [Example Source Code](https://github.com/opensandbox-group/OpenSandbox/tree/main/examples/kubernetes-pvc-volume-mount)
