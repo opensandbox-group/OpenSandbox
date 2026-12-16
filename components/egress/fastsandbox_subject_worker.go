@@ -48,11 +48,12 @@ const subjectReadyACKWait = 50 * time.Millisecond
 // Only run uses client methods, including Pending: handlers never wait on its
 // mutex. Neither registry callbacks nor the worker acquire an action gate.
 type fastSandboxSubjectDrain struct {
-	wake         chan struct{}
-	done         chan struct{}
-	cancel       context.CancelFunc
-	current      *fastSandboxSubjectEpoch
-	tlsAdmission bool // configured credential-bound mode; immutable once enabled
+	wake            chan struct{}
+	done            chan struct{}
+	cancel          context.CancelFunc
+	current         *fastSandboxSubjectEpoch
+	scanSuspensions map[subject.Subject]subjectScanSuspension
+	tlsAdmission    bool // configured credential-bound mode; immutable once enabled
 	// Unbounded: action intents are recorded only inside the serial actionGate,
 	// so growth is limited by action rate; stale intents are dropped before send.
 	// Child publication replaces the queue with the current replay set.
@@ -92,6 +93,7 @@ type fastSandboxSubjectIntent struct {
 	target              revision.SubjectTarget
 	unload              bool
 	suspend             bool
+	scanSuspend         bool         // requires confirmation that the current registration drained
 	sourceAddresses     []netip.Addr // frozen attachment keys; never part of Target identity
 	epoch               *fastSandboxSubjectEpoch
 	snapshot            *fastSandboxSubjectSnapshot
@@ -126,7 +128,7 @@ type fastSandboxSubjectACK struct {
 // change to the legacy rehydrate or relay recovery protocol.
 func (s *fastSandboxPolicyServer) subjectVaultAuthoritativeLocked(subj subject.Subject) bool {
 	entry := s.vaults[subj]
-	return !entry.vaultStateUnknown && entry.degraded == ""
+	return !entry.vaultStateUnknown && entry.degraded == "" && !s.scan.isIsolated(subj)
 }
 
 // Every Vault entry publication passes here under s.mu. Entry authority, not
@@ -259,6 +261,7 @@ func (s *fastSandboxPolicyServer) publishSubjectProcess(client *revision.Subject
 	d.revokeAllHTTPOriginsLocked()
 	d.acked = make(map[subject.Subject]fastSandboxSubjectACK)
 	d.installFailed = make(map[subject.Subject]bool)
+	d.scanSuspensions = nil
 	d.queue = subjectIntentQueue{} // old process intents cannot apply to the new sequence owner
 	d.degraded = make(map[string]bool)
 	subjects := make([]subject.Subject, 0, len(d.fences))
@@ -269,7 +272,8 @@ func (s *fastSandboxPolicyServer) publishSubjectProcess(client *revision.Subject
 	for _, subj := range subjects {
 		prior := d.queue.fifo.Back()
 		s.recordSubjectIntentLocked(subj, d.fences[subj], false)
-		if entry := d.queue.fifo.Back(); entry != nil && entry != prior {
+		// An isolated Subject replays both Register and Suspend.
+		for entry := d.queue.fifo.Back(); entry != nil && entry != prior; entry = entry.Prev() {
 			entry.Value.(*fastSandboxSubjectIntent).replay = true
 		}
 		if snapshot := d.snapshots[subj]; snapshot != nil && s.subjectVaultAuthoritativeLocked(subj) {
@@ -320,6 +324,7 @@ func (s *fastSandboxPolicyServer) recordSubjectIntentLocked(subj subject.Subject
 			delete(d.installFailed, subj)
 			delete(d.snapshots, subj)
 			d.discardACKLocked(subj)
+			delete(d.scanSuspensions, subj)
 			delete(d.unknownVaults, subj)
 			delete(d.snapshotFailures, subj)
 			delete(d.revertPending, subj)
@@ -331,6 +336,7 @@ func (s *fastSandboxPolicyServer) recordSubjectIntentLocked(subj subject.Subject
 			delete(d.authorityGenerations, subj)
 			delete(d.snapshots, subj)
 			d.discardACKLocked(subj)
+			delete(d.scanSuspensions, subj)
 			delete(d.unknownVaults, subj)
 			delete(d.snapshotFailures, subj)
 			delete(d.revertPending, subj)
@@ -349,6 +355,10 @@ func (s *fastSandboxPolicyServer) recordSubjectIntentLocked(subj subject.Subject
 		}
 	}
 	d.queue.push(intent)
+	if !unload {
+		delete(d.scanSuspensions, subj)
+		s.queueSubjectScanSuspendLocked(subj)
+	}
 	d.signal()
 }
 
@@ -643,7 +653,7 @@ func subjectLifecycleResult(intent fastSandboxSubjectIntent, receipt revision.Li
 	case err == nil:
 		return telemetry.CredentialTransitionOK
 	case receipt.LifecycleSequence != 0:
-		if intent.suspend && (receipt.Result.Outcome == "subject_unknown" || receipt.Result.Outcome == "subject_generation_mismatch") {
+		if intent.suspend && !intent.scanSuspend && (receipt.Result.Outcome == "subject_unknown" || receipt.Result.Outcome == "subject_generation_mismatch") {
 			return telemetry.CredentialTransitionOK // same confirmed no-op as recordResultLocked
 		}
 		return telemetry.CredentialTransitionRejected
@@ -678,6 +688,23 @@ func (d *fastSandboxSubjectDrain) recordResultLocked(ctx context.Context, s *fas
 	}
 	if err == nil || receipt.LifecycleSequence != 0 {
 		delete(d.degraded, "subject_ipc_unavailable")
+	}
+	if intent.scanSuspend && receipt.LifecycleSequence != 0 && s.subjectIntentCurrentLocked(intent) {
+		if current, ok := d.scanSuspensions[intent.subj]; ok && current.epoch == epoch && current.registration == intent.registration {
+			switch receipt.Result.Outcome {
+			case "suspended":
+				current.confirmed = err == nil
+				d.scanSuspensions[intent.subj] = current
+			case "subject_unknown":
+				current.registerBeforeRetry = true
+				d.scanSuspensions[intent.subj] = current
+			case "subject_generation_mismatch":
+				// Rebind or child replacement will install a fresh registration.
+				d.degradeLocked("subject_generation_mismatch")
+			default:
+				delete(d.scanSuspensions, intent.subj)
+			}
+		}
 	}
 	if err == nil {
 		return

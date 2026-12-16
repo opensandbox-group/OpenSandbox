@@ -124,8 +124,8 @@ func scanConfigFromEnv(profile, mode string, lookup func(string) (string, bool))
 	if c.mode != "detect" && c.mode != "quarantine" {
 		return c, fmt.Errorf("invalid scan mode")
 	}
-	if profile == constants.ProfileFastSandbox || (!constants.ModeUsesNft(mode) && mode != constants.PolicyForward) {
-		return c, fmt.Errorf("scan detection requires an nft-enabled ordinary sidecar")
+	if profile != constants.ProfileFastSandbox && !constants.ModeUsesNft(mode) && mode != constants.PolicyForward {
+		return c, fmt.Errorf("scan detection requires an nft-enabled profile")
 	}
 	drop, err := droptelemetry.Parse(get)
 	if err != nil || drop.Mode != droptelemetry.Sample {
@@ -222,17 +222,26 @@ func scanConfigFromEnv(profile, mode string, lookup func(string) (string, bool))
 	if _, err := scandetection.New(c.detector); err != nil {
 		return c, err
 	}
-	_, port, err := net.SplitHostPort(envValue(get, constants.EnvEgressHTTPAddr, constants.DefaultEgressServerAddr))
-	if err != nil {
-		return c, err
-	}
-	ports, err := parsePorts(port)
-	if err != nil || len(ports) != 1 {
-		return c, fmt.Errorf("invalid egress API port")
-	}
-	c.ingress = append(c.ingress, ports[0])
-	if _, err := containment.New(c.ingress, nil); err != nil {
-		return c, err
+	if profile == constants.ProfileFastSandbox {
+		if c.mode == "quarantine" && get(constants.EnvEgressPolicyDir) == "" {
+			return c, fmt.Errorf("subject quarantine requires POLICY_DIR")
+		}
+		if len(c.ingress) != 0 {
+			return c, fmt.Errorf("subject quarantine has no ingress exceptions")
+		}
+	} else {
+		_, port, err := net.SplitHostPort(envValue(get, constants.EnvEgressHTTPAddr, constants.DefaultEgressServerAddr))
+		if err != nil {
+			return c, err
+		}
+		ports, err := parsePorts(port)
+		if err != nil || len(ports) != 1 {
+			return c, fmt.Errorf("invalid egress API port")
+		}
+		c.ingress = append(c.ingress, ports[0])
+		if _, err := containment.New(c.ingress, nil); err != nil {
+			return c, err
+		}
 	}
 	if c.webhook != "" {
 		if _, err := events.NewScanWebhook(c.webhook, nil); err != nil {
@@ -512,4 +521,13 @@ func (s *scanRuntime) controlReplyPorts() []uint16 {
 		return nil
 	}
 	return append([]uint16(nil), s.cfg.ingress...)
+}
+
+// All-mode interception has no Subject lifecycle receiver to confirm transport
+// revocation. Disabled MITM needs no receiver; retain its existing validation.
+func validateSubjectScanInterception(profile string, c scanConfiguration, mode fastSandboxInterceptionMode, transparent bool) error {
+	if profile == constants.ProfileFastSandbox && c.mode == "quarantine" && transparent && !mode.installReceiver {
+		return fmt.Errorf("Fast Sandbox quarantine with transparent MITM requires credential-bound interception; use detect with all interception")
+	}
+	return nil
 }

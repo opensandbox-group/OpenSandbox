@@ -80,7 +80,8 @@ type Proxy struct {
 	// subject policies. nil keeps the single-policy behavior unchanged. A nil
 	// result denies the query (fail closed); the returned denyReason carries
 	// the selector's actual reason for the denial log.
-	queryPolicySelector func(remoteAddr netip.Addr) (*QueryPolicy, string)
+	queryPolicySelector     func(remoteAddr netip.Addr) (*QueryPolicy, string)
+	queryQuarantineSelector func(netip.Addr) bool
 
 	// Hosts whose successful outbound DNS log line should be suppressed (audit
 	// errors are still logged). Loaded once at startup; nil means "log all".
@@ -256,6 +257,13 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 	q := r.Question[0]
 	domain := q.Name
 	host := normalizeDNSHost(domain)
+	if p.queryQuarantineSelector != nil && p.queryQuarantineSelector(requestRemoteAddr(w)) {
+		resp := new(dns.Msg)
+		resp.SetRcode(r, dns.RcodeRefused)
+		telemetry.RecordDNSDenied()
+		p.writeReply(w, r, resp, telemetry.DNSReplyStageDeny)
+		return
+	}
 
 	// Infrastructure domains (e.g. a configured upstream CONNECT proxy) resolve
 	// outside the sandbox policy and never populate the sandbox allow sets —
@@ -289,6 +297,13 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 			resp := new(dns.Msg)
 			resp.SetRcode(r, dns.RcodeNameError)
 			p.writeReply(w, r, resp, telemetry.DNSReplyStageUnknownSource)
+			return
+		}
+		if qp.Quarantined {
+			resp := new(dns.Msg)
+			resp.SetRcode(r, dns.RcodeRefused)
+			telemetry.RecordDNSDenied()
+			p.writeReply(w, r, resp, telemetry.DNSReplyStageDeny)
 			return
 		}
 		policyToEval = qp.Policy
@@ -488,6 +503,7 @@ func (p *Proxy) currentPolicy() *policy.NetworkPolicy {
 // callback selected by SetQueryPolicySelector. Installation must succeed before
 // the reply is sent. OnResolved may be nil; the proxy then uses its global callback.
 type QueryPolicy struct {
+	Quarantined bool // Refuse before policy evaluation, including infrastructure names.
 	// HTTPOrigins belongs to the exact subject registration and decision chosen at query start.
 	HTTPOrigins *HTTPOrigins
 	Policy      *policy.NetworkPolicy
@@ -1151,4 +1167,10 @@ func ensurePolicyDefaults(p *policy.NetworkPolicy) *policy.NetworkPolicy {
 		p.DefaultAction = policy.ActionDeny
 	}
 	return p
+}
+
+// SetQueryQuarantineSelector installs a cheap Subject isolation gate before
+// infrastructure DNS. Configure it before starting the shared listener.
+func (p *Proxy) SetQueryQuarantineSelector(sel func(netip.Addr) bool) {
+	p.queryQuarantineSelector = sel
 }

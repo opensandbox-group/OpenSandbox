@@ -70,13 +70,16 @@ func main() {
 	if scanErr != nil {
 		log.Fatalf("scan configuration: %v", scanErr)
 	}
-	scan, scanErr := newScanRuntime(ctx, scanCfg, nil)
-	if scanErr != nil {
-		log.Fatalf("scan recovery: %v", scanErr)
-	}
-	defer scan.close()
-	if err := scan.configureDNS(); err != nil {
-		log.Fatalf("scan control DNS: %v", err)
+	var scan *scanRuntime
+	if profile != constants.ProfileFastSandbox {
+		scan, scanErr = newScanRuntime(ctx, scanCfg, nil)
+		if scanErr != nil {
+			log.Fatalf("scan recovery: %v", scanErr)
+		}
+		defer scan.close()
+		if err := scan.configureDNS(); err != nil {
+			log.Fatalf("scan control DNS: %v", err)
+		}
 	}
 	if constants.IsForwardMode(rawMode) {
 		fm, err := forwardModeFromEnv(profile)
@@ -92,6 +95,9 @@ func main() {
 	fsbMode, err := revisionRuntimeStartup(profile)
 	if err != nil {
 		log.Fatalf("invalid live revision runtime configuration: %v", err)
+	}
+	if err := validateSubjectScanInterception(profile, scanCfg, fsbMode, constants.IsTruthy(os.Getenv(constants.EnvMitmproxyTransparent))); err != nil {
+		log.Fatalf("subject scan configuration: %v", err)
 	}
 	startupFSBInterceptionMode = &fsbMode
 	if fsbMode.deprecatedAlias {
@@ -111,7 +117,7 @@ func main() {
 	// Sandbox Actions Handler protocol. Sidecar stays the default; the two
 	// profiles are mutually exclusive deployment forms.
 	if profile == constants.ProfileFastSandbox {
-		runFastSandboxProfile(ctx, upstreamSpec, fsbMode)
+		runFastSandboxProfile(ctx, upstreamSpec, fsbMode, scanCfg)
 		return
 	}
 

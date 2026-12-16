@@ -27,11 +27,18 @@ import (
 
 var quarantineTotal metric.Int64Counter
 var quarantineActive atomic.Int64
+var subjectQuarantineActive atomic.Int64
 
 func registerQuarantineMetrics() error {
 	quarantineTotal = nil
+	profile := "sidecar"
+	active := &quarantineActive
 	if strings.TrimSpace(os.Getenv(constants.EnvEgressProfile)) == constants.ProfileFastSandbox {
-		return nil
+		if mode := constants.ScanDetectionMode(os.LookupEnv); mode != "detect" && mode != "quarantine" {
+			return nil
+		}
+		profile = constants.ProfileFastSandbox
+		active = &subjectQuarantineActive
 	}
 	meter := otel.Meter("opensandbox/egress")
 	var err error
@@ -40,7 +47,7 @@ func registerQuarantineMetrics() error {
 		return err
 	}
 	_, err = meter.Int64ObservableGauge("egress.quarantine.active", metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
-		o.Observe(quarantineActive.Load(), egressMetricOptWith(attribute.String("profile", "sidecar")))
+		o.Observe(active.Load(), egressMetricOptWith(attribute.String("profile", profile)))
 		return nil
 	}))
 	return err
@@ -54,13 +61,16 @@ func SetQuarantineActive(active bool) {
 	quarantineActive.Store(v)
 }
 
-func RecordQuarantine(trigger string) {
+func SetSubjectQuarantineActive(n int64)     { subjectQuarantineActive.Store(n) }
+func RecordSubjectQuarantine(trigger string) { recordQuarantine("fast-sandbox", trigger) }
+func RecordQuarantine(trigger string)        { recordQuarantine("sidecar", trigger) }
+func recordQuarantine(profile, trigger string) {
 	switch trigger {
 	case "canary_cidr", "canary_port", "port_fanout", "ip_fanout":
 	default:
 		trigger = "unknown"
 	}
 	if quarantineTotal != nil {
-		quarantineTotal.Add(context.Background(), 1, metric.WithAttributes(append(append([]attribute.KeyValue(nil), egressSharedAttrs()...), attribute.String("profile", "sidecar"), attribute.String("trigger", trigger))...))
+		quarantineTotal.Add(context.Background(), 1, metric.WithAttributes(append(append([]attribute.KeyValue(nil), egressSharedAttrs()...), attribute.String("profile", profile), attribute.String("trigger", trigger))...))
 	}
 }

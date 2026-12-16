@@ -63,10 +63,8 @@ func TestScanConfiguration(t *testing.T) {
 		_, err = scanConfigFromEnv("", "dns+nft", scanLookup(v))
 		require.Error(t, err)
 	}
-	for _, tc := range []struct{ profile, mode string }{{"fast-sandbox", "dns+nft"}, {"", "dns"}} {
-		_, err = scanConfigFromEnv(tc.profile, tc.mode, scanLookup(map[string]string{constants.EnvScanDetection: "detect", droptelemetry.EnvMode: "sample"}))
-		require.Error(t, err)
-	}
+	_, err = scanConfigFromEnv("", "dns", scanLookup(map[string]string{constants.EnvScanDetection: "detect", droptelemetry.EnvMode: "sample"}))
+	require.Error(t, err)
 	c, err = scanConfigFromEnv("", "dns+nft", scanLookup(map[string]string{constants.EnvScanDetection: "detect", droptelemetry.EnvMode: "sample", "OPENSANDBOX_EGRESS_SCAN_CANARY_CIDRS": "", "OPENSANDBOX_EGRESS_SCAN_CANARY_PORTS": ""}))
 	require.NoError(t, err)
 	require.Empty(t, c.detector.CanaryCIDRs)
@@ -451,6 +449,24 @@ func TestScanMixedForwardMainRejected(t *testing.T) {
 		require.NotContains(t, string(output), "forward mode ready")
 		if scan == "off" {
 			require.Contains(t, string(output), "forward cannot be combined")
+		}
+	}
+}
+
+func TestSubjectScanInterceptionCompatibility(t *testing.T) {
+	for _, profile := range []string{"", constants.ProfileFastSandbox} {
+		for _, scanMode := range []string{"off", "detect", "quarantine"} {
+			for _, receiver := range []bool{false, true} {
+				for _, transparent := range []bool{false, true} {
+					err := validateSubjectScanInterception(profile, scanConfiguration{mode: scanMode}, fastSandboxInterceptionMode{installReceiver: receiver, credentialBound: receiver}, transparent)
+					wantError := profile == constants.ProfileFastSandbox && scanMode == "quarantine" && !receiver && transparent
+					if wantError {
+						require.Error(t, err)
+					} else {
+						require.NoError(t, err)
+					}
+				}
+			}
 		}
 	}
 }
