@@ -719,3 +719,94 @@ def test_create_sandbox_pool_only_passes_resolution_untouched(
     assert response.status_code == 202, response.text
     assert len(resolve_calls) == 1
     assert calls[0].extensions == {"poolRef": "pool-a"}
+
+
+@pytest.mark.parametrize("mode", ["mid_flight", "late_race"])
+def test_create_sandbox_client_disconnect_rolls_back_and_skips_history(
+    mode: str,
+    auth_headers: dict,
+    sample_sandbox_request: dict,
+    monkeypatch,
+) -> None:
+    import asyncio
+
+    from opensandbox_server.main import app
+
+    now = datetime.now(timezone.utc)
+    rollbacks: list[str] = []
+    history_scheduled: list[str] = []
+
+    async def run() -> list[tuple[str, int | None]]:
+        entered = asyncio.Event()
+        finish = asyncio.Event()
+        disconnect = asyncio.Event()
+
+        class StubService:
+            @staticmethod
+            async def create_sandbox(request) -> CreateSandboxResponse:
+                entered.set()
+                try:
+                    await finish.wait()
+                except asyncio.CancelledError:
+                    rollbacks.append("cancelled:fsb-orphan")
+                    raise
+                return CreateSandboxResponse(
+                    id="fsb-late-race",
+                    status=SandboxStatus(state="Pending"),
+                    metadata=None,
+                    expiresAt=now + timedelta(hours=1),
+                    createdAt=now,
+                    entrypoint=["sleep", "60"],
+                )
+
+            @staticmethod
+            def delete_sandbox(sandbox_id: str) -> None:
+                rollbacks.append(f"deleted:{sandbox_id}")
+
+        monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+        monkeypatch.setattr(
+            lifecycle,
+            "schedule_lifecycle_history_create",
+            lambda bg, req, resp: history_scheduled.append(resp.id),
+        )
+
+        msgs = [{"type": "http.request", "body": json.dumps(sample_sandbox_request).encode(), "more_body": False}]
+
+        async def receive():
+            if msgs:
+                return msgs.pop(0)
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        sent: list[tuple[str, int | None]] = []
+
+        async def send(message):
+            sent.append((message["type"], message.get("status")))
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/sandboxes",
+            "raw_path": b"/v1/sandboxes",
+            "query_string": b"",
+            "headers": [
+                (b"content-type", b"application/json"),
+                *[(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in auth_headers.items()],
+            ],
+        }
+        req_task = asyncio.create_task(app(scope, receive, send))
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        if mode == "late_race":
+            finish.set()
+        disconnect.set()
+        await asyncio.wait_for(req_task, timeout=5)
+        return sent
+
+    sent_events = asyncio.run(run())
+    expected = ["cancelled:fsb-orphan"] if mode == "mid_flight" else ["deleted:fsb-late-race"]
+    assert rollbacks == expected
+    assert history_scheduled == []
+    assert sent_events[0] == ("http.response.start", 408)

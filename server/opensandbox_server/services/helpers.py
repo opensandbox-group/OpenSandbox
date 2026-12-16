@@ -21,14 +21,23 @@ so multiple container runtimes (docker, kubernetes, etc.) can reuse them.
 
 from __future__ import annotations
 
+import asyncio
+from contextvars import copy_context
+from datetime import datetime, timezone
+from decimal import ROUND_CEILING, Decimal, localcontext
+from functools import partial
+import inspect
 import logging
 import math
 import re
-from datetime import datetime, timezone
-from decimal import ROUND_CEILING, Decimal, localcontext
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Coroutine, Dict, Optional
+
+import anyio
+from fastapi import HTTPException, Request, status
+from fastapi.responses import Response
 
 from opensandbox_server.api.schema import (
+    CreateSandboxResponse,
     Endpoint,
     ListSandboxesRequest,
     ListSandboxesResponse,
@@ -475,6 +484,8 @@ __all__ = [
     "forward_mode_egress_env",
     "validate_forward_identity_value",
     "validate_upstream_proxy_request",
+    "await_shielded",
+    "run_create_with_disconnect_rollback",
 ]
 
 
@@ -510,3 +521,87 @@ def validate_scan_docker_host_config(config: Dict[str, Any]) -> None:
         raise ValueError("quarantine requires non-privileged workloads without NET_ADMIN, NET_RAW or SYS_ADMIN")
     if config.get("pid_mode") in ("host",) or str(config.get("pid_mode", "")).startswith("container:"):
         raise ValueError("quarantine requires an isolated workload PID namespace")
+
+
+async def await_shielded(future: asyncio.Future[Any]) -> Any:
+    """Settle an in-flight Future/Task across AnyIO scope and asyncio task cancels."""
+    with anyio.CancelScope(shield=True):
+        while not future.done():
+            try:
+                return await asyncio.shield(future)
+            except asyncio.CancelledError:
+                continue
+        return None if future.cancelled() else future.result()
+
+
+async def _rollback_undelivered_sandbox(service: Any, sandbox_id: str) -> None:
+    target = service._backend(sandbox_id) if hasattr(service, "_backend") else service
+    fsb_rollback = getattr(target, "_rollback_create_intent", None)
+    if inspect.iscoroutinefunction(fsb_rollback):
+        await fsb_rollback(target._resolve_namespace(), sandbox_id)
+        return
+    delete_fn = getattr(target, "delete_sandbox", None)
+    if not callable(delete_fn):
+        return
+    fut = asyncio.get_running_loop().run_in_executor(
+        None, copy_context().run, partial(delete_fn, sandbox_id)
+    )
+    try:
+        await await_shielded(fut)
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            logger.warning("Failed to roll back unacknowledged sandbox %s: %s", sandbox_id, exc.detail)
+    except Exception as exc:
+        logger.warning("Failed to roll back unacknowledged sandbox %s: %s", sandbox_id, exc)
+
+
+async def run_create_with_disconnect_rollback(
+    http_request: Optional[Request],
+    service: Any,
+    create_fn: Callable[[], Coroutine[Any, Any, CreateSandboxResponse]],
+) -> CreateSandboxResponse | Response:
+    """Cancel in-flight sandbox creation on client disconnect and roll back any undelivered sandboxId."""
+    if http_request is None:
+        return await create_fn()
+    from opensandbox_server.middleware.date_header import RAW_RECEIVE_SCOPE_KEY
+
+    raw_receive = http_request.scope.get(RAW_RECEIVE_SCOPE_KEY, http_request.receive)
+
+    async def _wait_disconnect() -> None:
+        while (await raw_receive()).get("type") != "http.disconnect":
+            pass
+
+    disconnect_task = asyncio.create_task(_wait_disconnect())
+    work_task: asyncio.Task[CreateSandboxResponse] | None = None
+    try:
+        await asyncio.sleep(0)
+        if disconnect_task.done():
+            return Response(status_code=status.HTTP_408_REQUEST_TIMEOUT)
+        work_task = asyncio.create_task(create_fn())
+        done, _ = await asyncio.wait({work_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED)
+        if work_task in done and not disconnect_task.done():
+            response = work_task.result()
+            await asyncio.sleep(0)
+            if not disconnect_task.done():
+                return response
+            await _rollback_undelivered_sandbox(service, response.id)
+            return Response(status_code=status.HTTP_408_REQUEST_TIMEOUT)
+        if not work_task.done():
+            work_task.cancel()
+        try:
+            response = await work_task
+        except (asyncio.CancelledError, Exception):
+            pass
+        else:
+            await _rollback_undelivered_sandbox(service, response.id)
+        return Response(status_code=status.HTTP_408_REQUEST_TIMEOUT)
+    finally:
+        if not disconnect_task.done():
+            disconnect_task.cancel()
+            await asyncio.gather(disconnect_task, return_exceptions=True)
+        if work_task is not None and not work_task.done():
+            work_task.cancel()
+            try:
+                await await_shielded(work_task)
+            except (asyncio.CancelledError, Exception):
+                pass

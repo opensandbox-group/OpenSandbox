@@ -14,11 +14,13 @@
 
 """Ensure HTTP responses have exactly one application-managed Date header."""
 
+import asyncio
 from email.utils import formatdate
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 DATE_HEADER = b"date"
+RAW_RECEIVE_SCOPE_KEY = "opensandbox.raw_receive"
 
 
 class DateHeaderMiddleware:
@@ -32,6 +34,29 @@ class DateHeaderMiddleware:
             await self.app(scope, receive, send)
             return
 
+        disconnected = False
+        body_complete = False
+        disconnect_waiter: asyncio.Future[Message] | None = None
+
+        async def tracked_receive() -> Message:
+            nonlocal disconnected, body_complete, disconnect_waiter
+            if disconnected:
+                return {"type": "http.disconnect"}
+            if not body_complete:
+                message = await receive()
+                if message.get("type") == "http.disconnect":
+                    disconnected = True
+                    body_complete = True
+                elif message.get("type") == "http.request" and not message.get("more_body", False):
+                    body_complete = True
+                return message
+            if disconnect_waiter is None:
+                disconnect_waiter = asyncio.ensure_future(receive())
+            message = await asyncio.shield(disconnect_waiter)
+            if message.get("type") == "http.disconnect":
+                disconnected = True
+            return message
+
         async def send_with_date(message: Message) -> None:
             if message["type"] == "http.response.start":
                 headers = list(message.get("headers", []))
@@ -40,4 +65,10 @@ class DateHeaderMiddleware:
                     message = {**message, "headers": headers}
             await send(message)
 
-        await self.app(scope, receive, send_with_date)
+        scope[RAW_RECEIVE_SCOPE_KEY] = tracked_receive
+        try:
+            await self.app(scope, tracked_receive, send_with_date)
+        finally:
+            if disconnect_waiter is not None and not disconnect_waiter.done():
+                disconnect_waiter.cancel()
+                await asyncio.gather(disconnect_waiter, return_exceptions=True)
