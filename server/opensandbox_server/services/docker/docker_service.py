@@ -30,6 +30,7 @@ from weakref import WeakValueDictionary
 import docker
 from docker.errors import APIError, DockerException, NotFound as DockerNotFound
 from fastapi import HTTPException, status
+from requests.exceptions import Timeout as RequestsTimeout
 
 from opensandbox_server.extensions import (
     ACCESS_RENEW_EXTEND_SECONDS_METADATA_KEY,
@@ -395,8 +396,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         mount_keys: list[str] = []
         try:
             container = self._get_container_by_sandbox_id(sandbox_id)
-        except HTTPException as exc:
-            if exc.status_code == status.HTTP_404_NOT_FOUND:
+        except (HTTPException, RequestsTimeout) as exc:
+            if isinstance(exc, HTTPException) and exc.status_code == status.HTTP_404_NOT_FOUND:
                 self._cleanup_egress_sidecar(sandbox_id)
                 self._remove_expiration_tracking(sandbox_id)
                 self._cleanup_windows_oem_volume(sandbox_id, None)
@@ -413,7 +414,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     )
                 else:
                     logger.warning(
-                        f"Failed to fetch sandbox {sandbox_id} for expiration: {exc.detail} — "
+                        f"Failed to fetch sandbox {sandbox_id} for expiration: {exc} — "
                         "scheduling retry in 30s"
                     )
                     retry_at = now + timedelta(seconds=30)

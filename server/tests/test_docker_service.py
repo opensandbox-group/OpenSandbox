@@ -25,6 +25,7 @@ from docker.models.containers import ContainerCollection
 import pytest
 from fastapi import HTTPException, status
 from pydantic import SecretStr, ValidationError
+from requests.exceptions import ReadTimeout
 
 from opensandbox_server.config import (
     AppConfig,
@@ -2856,6 +2857,33 @@ def test_restore_cleans_orphan_sidecar():
         service._restore_existing_sandboxes()
 
     mock_cleanup.assert_called_once_with("orphan-id")
+
+def test_expire_retries_container_read_timeout_then_removes_sandbox():
+    service = DockerSandboxService(config=_app_config())
+    deadline = datetime.now(timezone.utc) - timedelta(seconds=1)
+    service._sandbox_expirations["sb"] = deadline
+    container = _mock_container("sb")
+
+    with (
+        patch.object(service.docker_client.containers, "get", side_effect=[ReadTimeout(), container]),
+        patch.object(service, "_cleanup_egress_sidecar"),
+    ):
+        service._expire_sandbox("sb")
+        retry = service._expiration_timers["sb"]
+        try:
+            assert retry.is_alive()
+            assert 29 < retry.interval <= 30
+            assert service._sandbox_expirations["sb"] == deadline
+            retry.function()
+        finally:
+            retry.cancel()
+            retry.join(2)
+
+    container.kill.assert_called_once_with()
+    container.remove.assert_called_once_with(force=True)
+    assert "sb" not in service._expiration_timers
+    assert "sb" not in service._sandbox_expirations
+
 
 def test_expire_not_found_attempts_windows_oem_volume_cleanup():
     service = DockerSandboxService(config=_app_config())
