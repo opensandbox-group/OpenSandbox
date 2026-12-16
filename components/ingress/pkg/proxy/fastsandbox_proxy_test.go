@@ -990,3 +990,69 @@ func TestFastSandboxProxyStreamsSSE(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 }
+
+func TestFastSandboxProxyPreservesUpstreamCredentialAgainstConnectionHeaderSmuggling(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(sandbox.FastSandboxCredential) != "issued-credential" {
+			w.Header().Set(sandbox.FastSandboxProxyError, "credential_rejected")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if r.URL.Path == "/route/ws" {
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			require.NoError(t, err)
+			defer func() { _ = conn.CloseNow() }()
+			msgType, msg, err := conn.Read(r.Context())
+			require.NoError(t, err)
+			require.NoError(t, conn.Write(r.Context(), msgType, msg))
+			return
+		}
+		require.NotEmpty(t, r.Header.Get("Traceparent"))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer backend.Close()
+
+	provider := &fsbProxyProvider{info: &sandbox.EndpointInfo{
+		UpstreamURL:     backend.URL + "/route",
+		UpstreamHeaders: http.Header{sandbox.FastSandboxCredential: []string{"issued-credential"}},
+	}}
+	p := NewProxy(
+		context.Background(),
+		provider,
+		ModeHeader,
+		nil,
+		nil,
+		&routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}},
+	)
+
+	// HTTP leg: client names X-Fast-Sandbox-Route-Credential and Traceparent in Connection.
+	httpReq := httptest.NewRequest(http.MethodGet, "http://ingress/api", nil)
+	httpReq.Header.Set(SandboxIngress, fsbScopeVector)
+	httpReq.Header.Set("Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	httpReq.Header.Set("Connection", "keep-alive, x-fast-sandbox-route-credential, traceparent")
+	httpRec := httptest.NewRecorder()
+	p.ServeHTTP(httpRec, httpReq)
+	require.Equal(t, http.StatusNoContent, httpRec.Code)
+	require.Empty(t, provider.invalidated)
+
+	// WebSocket leg: client combines Upgrade with X-Fast-Sandbox-Route-Credential in Connection.
+	ingress := httptest.NewServer(p)
+	defer ingress.Close()
+	wsConn, _, err := websocket.Dial(
+		context.Background(),
+		"ws"+strings.TrimPrefix(ingress.URL, "http")+"/ws",
+		&websocket.DialOptions{
+			HTTPHeader: http.Header{
+				SandboxIngress: []string{fsbScopeVector},
+				"Connection":   []string{"Upgrade, x-fast-sandbox-route-credential"},
+			},
+		},
+	)
+	require.NoError(t, err)
+	defer func() { _ = wsConn.CloseNow() }()
+	require.NoError(t, wsConn.Write(context.Background(), websocket.MessageText, []byte("ping")))
+	_, echoed, err := wsConn.Read(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "ping", string(echoed))
+	require.Empty(t, provider.invalidated)
+}

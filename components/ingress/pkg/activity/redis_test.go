@@ -16,16 +16,26 @@ package activity
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/alibaba/opensandbox/internal/logger"
+	internaltelemetry "github.com/alibaba/opensandbox/internal/telemetry"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
+	collectormetrics "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/alibaba/opensandbox/ingress/pkg/telemetry"
 )
 
 func newTestRecorder(t *testing.T, minInterval time.Duration) (*RedisRecorder, *miniredis.Miniredis, *atomic.Int64) {
@@ -160,4 +170,69 @@ func TestActivityBatchingFlushesEveryObservation(t *testing.T) {
 		value := waitForValue(t, mr, key)
 		require.Equal(t, strconv.FormatInt(base+int64(i)*(int64(i)+1)/2, 10), value)
 	}
+}
+
+func TestActivityReportBatchOutcomeCountsPerCommandErrors(t *testing.T) {
+	var mu sync.Mutex
+	var droppedTotal int64
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var req collectormetrics.ExportMetricsServiceRequest
+		if proto.Unmarshal(body, &req) != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		for _, rm := range req.ResourceMetrics {
+			for _, sm := range rm.ScopeMetrics {
+				for _, m := range sm.Metrics {
+					if m.Name == "ingress.activity.writes_dropped" {
+						for _, dp := range m.GetSum().GetDataPoints() {
+							droppedTotal = dp.GetAsInt()
+						}
+					}
+				}
+			}
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(collector.Close)
+
+	t.Setenv("OTEL_SDK_DISABLED", "false")
+	t.Setenv("OTEL_METRICS_EXPORTER", "otlp")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", collector.URL+"/v1/metrics")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "http/protobuf")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_COMPRESSION", "none")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "cumulative")
+	t.Setenv("OTEL_METRIC_EXPORT_INTERVAL", "3600000")
+	shutdown, initErr := telemetry.Init(context.Background())
+	require.NoError(t, initErr)
+	t.Cleanup(func() { _ = shutdown(context.Background()) })
+
+	recorder, _, _ := newTestRecorder(t, 0)
+	batch := make([]observation, 3)
+
+	okCmd := redis.NewCmd(context.Background())
+	failCmd := redis.NewCmd(context.Background())
+	failCmd.SetErr(errors.New("ERR OOM command not allowed"))
+
+	// Partial pipeline failure: 2 of 3 commands succeeded, only 1 was dropped.
+	recorder.reportBatchOutcome(batch, []redis.Cmder{okCmd, failCmd, okCmd}, failCmd.Err())
+	require.NoError(t, internaltelemetry.ForceFlush(context.Background()))
+	mu.Lock()
+	require.Equal(t, int64(1), droppedTotal)
+	mu.Unlock()
+
+	// Transport-level failure without per-command replies drops the whole batch (+3 = 4).
+	recorder.reportBatchOutcome(batch, nil, errors.New("connection reset"))
+	require.NoError(t, internaltelemetry.ForceFlush(context.Background()))
+	mu.Lock()
+	require.Equal(t, int64(4), droppedTotal)
+	mu.Unlock()
 }

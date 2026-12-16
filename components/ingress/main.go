@@ -27,7 +27,6 @@ import (
 	slogger "github.com/alibaba/opensandbox/internal/logger"
 	"github.com/alibaba/opensandbox/internal/version"
 	"github.com/redis/go-redis/v9"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	"knative.dev/pkg/signals"
 
@@ -78,7 +77,9 @@ func main() {
 		log.Fatal(err)
 	}
 
-	ctx := signals.NewContext()
+	sigCtx := signals.NewContext()
+	ctx, cancelBackground := context.WithCancel(context.Background())
+	defer cancelBackground()
 	ctx = withLogger(ctx, flag.LogLevel)
 	providerType := sandbox.ProviderType(flag.ProviderType)
 
@@ -131,7 +132,6 @@ func main() {
 	var fsbProvider *sandbox.FastSandboxProvider
 	if providerType != sandbox.ProviderTypeFastSandbox {
 		cfg := rest.CopyConfig(kubeConfig)
-		cfg.ContentType = runtime.ContentTypeProtobuf
 		cfg.UserAgent = "opensandbox-ingress/" + version.GitCommit
 		providerFactory := sandbox.NewProviderFactory(cfg, time.Second*30)
 		sandboxProvider, err = providerFactory.CreateProvider(providerType)
@@ -157,18 +157,9 @@ func main() {
 		log.Panicf("Failed to start sandbox provider: %v", err)
 	}
 
-	var renewPublisher renewintent.Publisher
-	if flag.RenewIntentEnabled {
-		redisClient, err := newRedisClient(flag.RenewIntentRedisDSN)
-		if err != nil {
-			log.Panicf("Failed to create Redis client for renew-intent: %v", err)
-		}
-		renewPublisher = renewintent.NewRedisPublisher(ctx, redisClient, renewintent.RedisPublisherConfig{
-			QueueKey:    flag.RenewIntentQueueKey,
-			QueueMaxLen: flag.RenewIntentQueueMaxLen,
-			MinInterval: time.Duration(flag.RenewIntentMinIntervalSec) * time.Second,
-			Logger:      proxy.Logger,
-		})
+	renewPublisher, renewCleanup := newRenewPublisher(ctx)
+	if renewCleanup != nil {
+		defer renewCleanup()
 	}
 
 	connectObserver, networkReadiness, err := newNetworkReadiness(connectivity.TrackerConfig{
@@ -188,7 +179,8 @@ func main() {
 	} else {
 		proxyOptions = append(proxyOptions, proxy.WithConnectObserver(connectObserver))
 	}
-	activityRecorder, activityOptions := newActivityRecorder(ctx)
+	activityRecorder, activityCleanup, activityOptions := newActivityRecorder(ctx)
+	defer activityCleanup()
 	proxyOptions = append(proxyOptions, activityOptions...)
 	proxyOptions = append(proxyOptions, newWakeOption(ctx, fsbProvider, activityRecorder, kubeConfig)...)
 	if flag.WakeEnabled && !flag.ActivityEnabled {
@@ -208,10 +200,15 @@ func main() {
 	)
 	handler := newIngressHandler(reverseProxy, networkReadiness)
 
-	if err := newIngressServer(fmt.Sprintf(":%v", flag.Port), handler, flag.H2CEnabled).ListenAndServe(); err != nil {
+	server := newIngressServer(fmt.Sprintf(":%v", flag.Port), handler, flag.H2CEnabled)
+	if err := runIngressServer(sigCtx, server, 15*time.Second); err != nil {
 		log.Panicf("Error starting http server: %v", err)
 	}
 }
+
+const (
+	ingressReadHeaderTimeout = 30 * time.Second
+)
 
 // newIngressServer serves cleartext HTTP/1.1 (including WebSocket upgrades)
 // and, when h2c is true, h2c prior-knowledge on the same port, so native
@@ -220,7 +217,31 @@ func newIngressServer(addr string, handler http.Handler, h2c bool) *http.Server 
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	protocols.SetUnencryptedHTTP2(h2c)
-	return &http.Server{Addr: addr, Handler: handler, Protocols: protocols}
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		Protocols:         protocols,
+		ReadHeaderTimeout: ingressReadHeaderTimeout,
+	}
+}
+
+func runIngressServer(sigCtx context.Context, server *http.Server, shutdownTimeout time.Duration) error {
+	serveDone := make(chan struct{})
+	go func() {
+		select {
+		case <-sigCtx.Done():
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+			defer cancel()
+			_ = server.Shutdown(shutdownCtx)
+		case <-serveDone:
+		}
+	}()
+	err := server.ListenAndServe()
+	close(serveDone)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
 }
 
 func newRedisClient(dsn string) (*redis.Client, error) {
@@ -231,9 +252,26 @@ func newRedisClient(dsn string) (*redis.Client, error) {
 	return redis.NewClient(options), nil
 }
 
-func newActivityRecorder(ctx context.Context) (activity.Recorder, []proxy.Option) {
+func newRenewPublisher(ctx context.Context) (renewintent.Publisher, func()) {
+	if !flag.RenewIntentEnabled {
+		return nil, func() {}
+	}
+	redisClient, err := newRedisClient(flag.RenewIntentRedisDSN)
+	if err != nil {
+		log.Panicf("Failed to create Redis client for renew-intent: %v", err)
+	}
+	publisher := renewintent.NewRedisPublisher(ctx, redisClient, renewintent.RedisPublisherConfig{
+		QueueKey:    flag.RenewIntentQueueKey,
+		QueueMaxLen: flag.RenewIntentQueueMaxLen,
+		MinInterval: time.Duration(flag.RenewIntentMinIntervalSec) * time.Second,
+		Logger:      proxy.Logger,
+	})
+	return publisher, func() { _ = redisClient.Close() }
+}
+
+func newActivityRecorder(ctx context.Context) (activity.Recorder, func(), []proxy.Option) {
 	if !flag.ActivityEnabled {
-		return activity.Noop{}, nil
+		return activity.Noop{}, func() {}, nil
 	}
 	activityClient, err := newRedisClient(flag.ActivityRedisDSN)
 	if err != nil {
@@ -245,9 +283,10 @@ func newActivityRecorder(ctx context.Context) (activity.Recorder, []proxy.Option
 		Logger:      proxy.Logger,
 	})
 	if err != nil {
+		_ = activityClient.Close()
 		log.Panicf("Invalid activity configuration: %v", err)
 	}
-	return recorder, []proxy.Option{proxy.WithActivityRecorder(recorder)}
+	return recorder, func() { _ = activityClient.Close() }, []proxy.Option{proxy.WithActivityRecorder(recorder)}
 }
 
 func newWakeOption(ctx context.Context, fsbProvider *sandbox.FastSandboxProvider, activityWriter wake.ActivityWriter, kubeConfig *rest.Config) []proxy.Option {

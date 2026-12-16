@@ -55,6 +55,9 @@ type RedisPublisher struct {
 }
 
 func NewRedisPublisher(ctx context.Context, client *redis.Client, cfg RedisPublisherConfig) *RedisPublisher {
+	if cfg.Logger == nil {
+		cfg.Logger = logger.MustNew(logger.Config{Level: "info"})
+	}
 	p := &RedisPublisher{client: client, cfg: cfg, ch: make(chan intentReq, publishChanCap)}
 	for range publishWorkers {
 		go func() {
@@ -87,19 +90,22 @@ func (p *RedisPublisher) shouldSendIntent(namespace, sandboxID string) bool {
 
 	now := time.Now()
 	key := struct{ namespace, sandboxID string }{namespace: namespace, sandboxID: sandboxID}
-	prev, loaded := p.lastSent.LoadOrStore(key, now)
-	if !loaded {
-		return true
+	for {
+		prev, loaded := p.lastSent.LoadOrStore(key, now)
+		if !loaded {
+			return true
+		}
+		if now.Sub(prev.(time.Time)) < p.cfg.MinInterval {
+			return false
+		}
+		if p.lastSent.CompareAndSwap(key, prev, now) {
+			return true
+		}
 	}
-	if now.Sub(prev.(time.Time)) < p.cfg.MinInterval {
-		return false
-	}
-	p.lastSent.Store(key, now)
-	return true
 }
 
 func (p *RedisPublisher) PublishIntent(namespace, sandboxID string, port int, requestURI string) {
-	if p.stopped.Load() {
+	if p.stopped.Load() || !p.shouldSendIntent(namespace, sandboxID) {
 		return
 	}
 	select {
@@ -109,10 +115,9 @@ func (p *RedisPublisher) PublishIntent(namespace, sandboxID string, port int, re
 }
 
 func (p *RedisPublisher) doPublish(namespace, sandboxID string, port int, requestURI string) {
-	if !p.shouldSendIntent(namespace, sandboxID) {
+	if p.client == nil {
 		return
 	}
-
 	intent := NewIntent(namespace, sandboxID, port, requestURI)
 	payload, err := json.Marshal(intent)
 	if err != nil {

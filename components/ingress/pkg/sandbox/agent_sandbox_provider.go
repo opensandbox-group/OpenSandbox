@@ -107,16 +107,19 @@ func toDNS1035Label(value, prefix string) string {
 	normalized = dns1035DuplicateHyphens.ReplaceAllString(normalized, "-")
 	normalized = strings.Trim(normalized, "-")
 
-	hash := sha256.Sum256([]byte(value))
-	suffix := hex.EncodeToString(hash[:])[:8]
+	hashSuffix := func() string {
+		hash := sha256.Sum256([]byte(value))
+		return hex.EncodeToString(hash[:])[:8]
+	}
 
 	if normalized == "" {
-		normalized = prefix + "-" + suffix
+		normalized = prefix + "-" + hashSuffix()
 	} else if !startsWithLetter(normalized) {
 		normalized = prefix + "-" + normalized
 	}
 
 	if len(normalized) > validation.DNS1035LabelMaxLength {
+		suffix := hashSuffix()
 		maxBase := validation.DNS1035LabelMaxLength - len(suffix) - 1
 		base := normalized
 		if len(base) > maxBase {

@@ -406,6 +406,17 @@ func TestCaptureBodyForReplayShortCircuitsAndBuffers(t *testing.T) {
 		require.Equal(t, body, string(payload))
 	})
 
+	t.Run("chunked oversized body returning EOF with final byte is not buffered", func(t *testing.T) {
+		body := strings.Repeat("z", wakeReplayBodyMax+1)
+		r := httptest.NewRequest(http.MethodPut, "http://ingress/exec", nil)
+		r.ContentLength = -1
+		r.Body = io.NopCloser(&singleShotEOFReader{data: []byte(body)})
+		require.Nil(t, captureBodyForReplay(r))
+		payload, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		require.Equal(t, body, string(payload))
+	})
+
 	t.Run("chunked small body is buffered and scratch released", func(t *testing.T) {
 		r := newRequest("hello", -1)
 		copied := captureBodyForReplay(r)
@@ -446,6 +457,23 @@ func TestWakeReplaySkipsCaptureForNonIdempotentMethods(t *testing.T) {
 type failingReader struct{}
 
 func (failingReader) Read([]byte) (int, error) { return 0, errors.New("connection reset") }
+
+type singleShotEOFReader struct {
+	data []byte
+	pos  int
+}
+
+func (r *singleShotEOFReader) Read(p []byte) (int, error) {
+	if r.pos >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.pos:])
+	r.pos += n
+	if r.pos >= len(r.data) {
+		return n, io.EOF
+	}
+	return n, nil
+}
 
 func TestProxyReplayResolutionFailureCarriesRetryAfter(t *testing.T) {
 	// The replay's fresh resolution can still hit a not-ready route; keep

@@ -43,13 +43,19 @@ func NewBatchSandboxProvider(
 	config *rest.Config,
 	resyncPeriod time.Duration,
 ) *BatchSandboxProvider {
-	clientset, err := clientset.NewForConfig(config)
+	client, err := clientset.NewForConfig(config)
 	if err != nil {
 		panic(fmt.Sprintf("failed to create sandbox clientset: %v", err))
 	}
+	return newBatchSandboxProviderWithClient(client, resyncPeriod)
+}
 
+func newBatchSandboxProviderWithClient(
+	client clientset.Interface,
+	resyncPeriod time.Duration,
+) *BatchSandboxProvider {
 	informerFactory := informers.NewSharedInformerFactoryWithOptions(
-		clientset,
+		client,
 		resyncPeriod,
 		informers.WithNamespace(metav1.NamespaceAll),
 	)

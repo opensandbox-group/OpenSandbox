@@ -147,8 +147,14 @@ func NewRedisRecorder(ctx context.Context, client *redis.Client, cfg RedisConfig
 // pipelined round trip. On shutdown it counts every observation still queued
 // so the dropped-writes metric matches the documented contract.
 func (r *RedisRecorder) runWorker(ctx context.Context) {
+	batch := make([]observation, 0, recordPipeBatchSize)
+	timer := time.NewTimer(recordPipeFlush)
+	timer.Stop()
+	defer timer.Stop()
+
 	for {
-		batch, ok := r.drainBatch(ctx)
+		var ok bool
+		batch, ok = r.drainBatch(ctx, batch[:0], timer)
 		if !ok {
 			break
 		}
@@ -166,26 +172,33 @@ func (r *RedisRecorder) runWorker(ctx context.Context) {
 	}
 }
 
-// drainBatch collects up to recordPipeBatchSize observations, returning
-// early on the flush window or shutdown. The bool reports whether the worker
-// should keep running.
-func (r *RedisRecorder) drainBatch(ctx context.Context) ([]observation, bool) {
-	batch := make([]observation, 0, recordPipeBatchSize)
-	timer := time.NewTimer(recordPipeFlush)
-	defer timer.Stop()
+// drainBatch blocks for the first observation without waking while idle, then
+// collects up to recordPipeBatchSize observations within recordPipeFlush.
+// The bool reports whether the worker should keep running.
+func (r *RedisRecorder) drainBatch(ctx context.Context, batch []observation, timer *time.Timer) ([]observation, bool) {
+	select {
+	case obs := <-r.ch:
+		batch = append(batch, obs)
+		if len(batch) >= recordPipeBatchSize {
+			return batch, true
+		}
+	case <-ctx.Done():
+		return nil, false
+	}
+
+	timer.Reset(recordPipeFlush)
 	for {
 		select {
 		case obs := <-r.ch:
 			batch = append(batch, obs)
 			if len(batch) >= recordPipeBatchSize {
+				timer.Stop()
 				return batch, true
 			}
 		case <-timer.C:
 			return batch, true
 		case <-ctx.Done():
-			if len(batch) == 0 {
-				return nil, false
-			}
+			timer.Stop()
 			return batch, true
 		}
 	}
@@ -235,7 +248,7 @@ func (r *RedisRecorder) doRecordBatch(batch []observation) {
 	for attempt := 0; ; attempt++ {
 		sha, err := r.loadedScriptSHA(ctx)
 		if err != nil {
-			r.dropBatch(batch, err)
+			r.dropBatch(len(batch), err)
 			return
 		}
 		pipe := r.client.Pipeline()
@@ -306,12 +319,12 @@ func isNoScriptErr(cmds []redis.Cmder, err error) bool {
 	return false
 }
 
-// dropBatch records a fully dropped batch; the first drop of a warn window
+// dropBatch records dropped activity writes; the first drop of a warn window
 // is escalated (sustained drops mean the sweeper is flying blind).
-func (r *RedisRecorder) dropBatch(batch []observation, err error) {
-	telemetry.RecordActivityWriteDropped(int64(len(batch)))
+func (r *RedisRecorder) dropBatch(dropped int, err error) {
+	telemetry.RecordActivityWriteDropped(int64(dropped))
 	fields := []logger.Field{
-		{Key: "batch", Value: len(batch)},
+		{Key: "batch", Value: dropped},
 		{Key: "error", Value: err},
 	}
 	now := time.Now().Unix()
@@ -324,17 +337,22 @@ func (r *RedisRecorder) dropBatch(batch []observation, err error) {
 
 func (r *RedisRecorder) reportBatchOutcome(batch []observation, cmds []redis.Cmder, err error) {
 	dropped := 0
-	if err != nil {
-		dropped = len(batch)
-	} else {
+	firstErr := err
+	if len(cmds) == len(batch) {
 		for _, cmd := range cmds {
-			if cmd.Err() != nil {
+			if cmdErr := cmd.Err(); cmdErr != nil {
 				dropped++
+				if firstErr == nil {
+					firstErr = cmdErr
+				}
 			}
 		}
 	}
+	if dropped == 0 && err != nil {
+		dropped = len(batch)
+	}
 	if dropped > 0 {
-		r.dropBatch(batch[:dropped], err)
+		r.dropBatch(dropped, firstErr)
 	}
 }
 

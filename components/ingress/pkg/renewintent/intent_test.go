@@ -15,11 +15,18 @@
 package renewintent
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNewIntent(t *testing.T) {
@@ -61,4 +68,64 @@ func TestIntent_JSONHasRequiredFields(t *testing.T) {
 		_, ok := m[key]
 		assert.True(t, ok, "missing required JSON field %q", key)
 	}
+}
+
+func TestRedisPublisherThrottlesBeforeEnqueueAndHandlesNilLogger(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	const queueKey = "opensandbox:renew:intent:test"
+	pub := NewRedisPublisher(ctx, client, RedisPublisherConfig{
+		QueueKey:    queueKey,
+		QueueMaxLen: 5,
+		MinInterval: time.Minute,
+		Logger:      nil, // must default safely without panicking
+	})
+
+	// Flood one already-throttled sandbox far beyond publishChanCap (8192);
+	// coalescing before channel enqueue must keep the queue free for other sandboxes.
+	for range publishChanCap * 2 {
+		pub.PublishIntent("tenant-a", "noisy-sb", 8080, "/ping")
+	}
+	for i := range 6 {
+		pub.PublishIntent("tenant-a", fmt.Sprintf("other-sb-%d", i), 8080, "/work")
+	}
+
+	require.Eventually(t, func() bool {
+		items, err := mr.List(queueKey)
+		return err == nil && len(items) == 5
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// Closing miniredis forces a Redis publish error; nil-defaulted Logger must not panic.
+	mr.Close()
+	pub.PublishIntent("tenant-a", "after-close", 8080, "/work")
+	time.Sleep(30 * time.Millisecond)
+}
+
+func TestShouldSendIntentAtomicUnderConcurrency(t *testing.T) {
+	publisher := &RedisPublisher{cfg: RedisPublisherConfig{MinInterval: 20 * time.Millisecond}}
+	require.True(t, publisher.shouldSendIntent("tenant-a", "sb-race"))
+	time.Sleep(25 * time.Millisecond)
+
+	const callers = 32
+	start := make(chan struct{})
+	var wins atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	for range callers {
+		go func() {
+			defer wg.Done()
+			<-start
+			if publisher.shouldSendIntent("tenant-a", "sb-race") {
+				wins.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	require.Equal(t, int32(1), wins.Load(), "only one concurrent caller may win after MinInterval expires")
 }
