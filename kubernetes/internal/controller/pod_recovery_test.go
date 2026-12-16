@@ -324,16 +324,30 @@ func TestReconcilePodRecovery(t *testing.T) {
 		require.Nil(t, h.pod.DeletionTimestamp)
 	})
 
-	for _, scenario := range []string{"recovered", "recreated", "missing", "unavailable"} {
-		t.Run("does not charge an unsuccessful delete/"+scenario, func(t *testing.T) {
-			h := setup(t, "recovery-"+scenario)
+	for _, tc := range []struct {
+		name      string
+		deleteErr error
+		retry     time.Duration
+	}{
+		{"recovered", nil, defaultRetryTime},
+		{"recreated", nil, defaultRetryTime},
+		{"missing", nil, 0},
+		{"unavailable", apierrors.NewServiceUnavailable("try again"), defaultRetryTime},
+		{"timeout", apierrors.NewTimeoutError("try again", 0), defaultRetryTime},
+		{"throttled", apierrors.NewTooManyRequests("busy", 0), defaultRetryTime},
+		{"forbidden", apierrors.NewForbidden(corev1.Resource("pods"), "pod", fmt.Errorf("RBAC denied")), 0},
+		{"invalid", apierrors.NewInvalid(corev1.SchemeGroupVersion.WithKind("Pod").GroupKind(), "pod", nil), 0},
+		{"denied", apierrors.NewBadRequest("admission webhook denied the request"), 0},
+	} {
+		t.Run("does not charge an unsuccessful delete/"+tc.name, func(t *testing.T) {
+			h := setup(t, "recovery-"+tc.name)
 			key := controllerutils.GetControllerKey(h.bs)
 			podKey := client.ObjectKeyFromObject(h.pod)
 			stale := h.pod.DeepCopy()
 			h.r.podRecoveryNow = func() time.Time { return time.Now().Add(10 * time.Minute) }
 			before := testutil.ToFloat64(podRecoveryReplacements.WithLabelValues(recoveryConditionImagePull))
 
-			switch scenario {
+			switch tc.name {
 			case "recovered":
 				h.pod.Status.Phase = corev1.PodRunning
 				h.pod.Status.ContainerStatuses = nil
@@ -342,7 +356,7 @@ func TestReconcilePodRecovery(t *testing.T) {
 				require.NotEqual(t, stale.ResourceVersion, h.pod.ResourceVersion)
 			case "recreated", "missing":
 				require.NoError(t, apiClient.Delete(testContext, h.pod, client.GracePeriodSeconds(0)))
-				if scenario == "recreated" {
+				if tc.name == "recreated" {
 					h.pod = &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: podKey.Name, Namespace: podKey.Namespace},
 						Spec: *h.bs.Spec.Template.Spec.DeepCopy()}
 					require.NoError(t, apiClient.Create(testContext, h.pod))
@@ -358,18 +372,24 @@ func TestReconcilePodRecovery(t *testing.T) {
 					require.NotNil(t, options.Preconditions)
 					require.Equal(t, &stale.UID, options.Preconditions.UID)
 					require.Equal(t, &stale.ResourceVersion, options.Preconditions.ResourceVersion)
-					if scenario == "unavailable" {
-						return apierrors.NewServiceUnavailable("try again")
+					if tc.deleteErr != nil {
+						return tc.deleteErr
 					}
 					return c.Delete(ctx, obj, opts...)
 				},
 			})
 			h.r.recoverStuckPods(testContext, h.bs, []*corev1.Pod{stale})
-			assert.Equal(t, defaultRetryTime, durationStore.Pop(key))
+			assert.Equal(t, tc.retry, durationStore.Pop(key))
 			assert.Equal(t, 0, podRecoveryBudgets.count(key, h.bs.Generation))
 			assert.Equal(t, before, testutil.ToFloat64(podRecoveryReplacements.WithLabelValues(recoveryConditionImagePull)))
-			assert.NotContains(t, strings.Join(h.events(), "\n"), "Normal ReplacedStuckPod")
-			if scenario != "missing" {
+			events := h.events()
+			if tc.deleteErr == nil {
+				assert.Empty(t, events)
+			} else {
+				require.Len(t, events, 1)
+				assert.Contains(t, events[0], corev1.EventTypeWarning+" "+eventReasonFailedDelete+" ")
+			}
+			if tc.name != "missing" {
 				current := &corev1.Pod{}
 				require.NoError(t, apiClient.Get(testContext, podKey, current))
 				assert.Equal(t, h.pod.UID, current.UID)
