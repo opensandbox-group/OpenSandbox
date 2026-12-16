@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import { Alert, Button, Card, Col, Descriptions, InputNumber, Modal, Row, Space, Tabs, Tag, Typography, message } from 'antd';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
 import { adminApi, sandboxApi } from '../api/client';
@@ -44,6 +44,7 @@ export function SandboxDetailPage() {
   const [renewLoading, setRenewLoading] = useState(false);
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [endpointLoading, setEndpointLoading] = useState(false);
+  const requestSeq = useRef(0);
 
   const api = useMemo(() => {
     if (!id) return null;
@@ -67,20 +68,34 @@ export function SandboxDetailPage() {
     };
   }, [adminTenant, id, isAdminProxy]);
 
+  // The route stays mounted when :id or ?tenant= changes: drop the previous sandbox and
+  // invalidate its in-flight request so nothing from it shows under the new target.
+  useEffect(() => {
+    requestSeq.current += 1;
+    setSandbox(null);
+    setEndpointInfo(null);
+  }, [api]);
+
   const load = useCallback(async () => {
     if (!api) return;
+    const seq = ++requestSeq.current;
     setLoading(true);
     try {
-      setSandbox(await api.get());
+      const data = await api.get();
+      if (seq !== requestSeq.current) return;
+      setSandbox(data);
     } catch (e) {
+      if (seq !== requestSeq.current) return;
+      setSandbox(null);
       message.error(e instanceof Error ? e.message : t('sandboxDetail.loadFailed'));
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current) setLoading(false);
     }
   }, [api, t]);
 
   useEffect(() => {
     if (user?.role === 'admin' && !adminTenant) {
+      requestSeq.current += 1;
       message.warning(t('sandboxDetail.adminTenantWarning'));
       setLoading(false);
       return;
