@@ -131,6 +131,81 @@ func (c *FilesystemController) WatchFiles(admitted *binding.Snapshot) {
 	c.streamWatch(w, req, admitted)
 }
 
+// WatchLimits are the limits a filesystem worker applies to the one watch it
+// serves.
+type WatchLimits struct {
+	MaxDirectories int
+	QueueSize      int
+}
+
+// WatchFilesInWorker admits a watch that serve runs in a filesystem worker
+// under another identity. The worker cannot see the limits shared across
+// streams, so this process holds a stream slot and reserves the worker's
+// whole directory limit while serve runs: the per-stream limit for a
+// recursive watch, 1 for a watch of the root alone. serve's context is
+// canceled when execd shuts down or access changes, which ends the stream.
+// An error from serve while its context is live means the worker's stream
+// broke off, and is reported to the client with an error event.
+func (c *FilesystemController) WatchFilesInWorker(admitted *binding.Snapshot, serve func(context.Context, WatchLimits) error) {
+	if flag.WatchMaxStreams == 0 {
+		c.RespondError(http.StatusNotImplemented, model.ErrorCodeNotSupported, "filesystem watch is disabled")
+		return
+	}
+	req, ok := c.parseWatchQuery()
+	if !ok {
+		return
+	}
+	limits := WatchLimits{MaxDirectories: 1, QueueSize: flag.WatchQueueSize}
+	if req.recursive {
+		// A worker can never watch more than all streams may together.
+		limits.MaxDirectories = min(flag.WatchMaxDirectories, flag.WatchMaxTotalDirectories)
+	}
+	if !watchStreams.Reserve(1) {
+		c.RespondError(http.StatusTooManyRequests, model.ErrorCodeTooManyRequests, "too many filesystem watch streams")
+		return
+	}
+	defer watchStreams.Release(1)
+	if !watchDirs.Reserve(limits.MaxDirectories) {
+		c.RespondError(http.StatusServiceUnavailable, model.ErrorCodeServiceUnavailable, watch.ErrLimit.Error())
+		return
+	}
+	defer watchDirs.Release(limits.MaxDirectories)
+	if c.refuseChangedAccess(admitted) {
+		return
+	}
+	ctx, end := c.watchContext(admitted)
+	defer end()
+	if err := serve(ctx, limits); err != nil && ctx.Err() == nil {
+		c.writeWatchEvent(model.FilesystemWatchEvent{Type: "error", Error: err.Error(), Timestamp: time.Now().UnixMilli()})
+	}
+}
+
+// watchContext returns the context of a stream admitted under admitted. It
+// ends with the request, when execd shuts down, or when access changes.
+// Once it ends, writes to the client get watchFinalWriteTimeout to finish,
+// so a client that stopped reading cannot hold the stream's slot and
+// directories; the grace period lets a client that is reading get the final
+// event. end must be called before the handler returns, since gin reuses
+// the request's context after that.
+func (c *FilesystemController) watchContext(admitted *binding.Snapshot) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(c.ctx.Request.Context())
+	stopOnShutdown := context.AfterFunc(watchShutdown, func() { cancel(errShuttingDown) })
+	safego.Go(func() { cancelOnAccessChange(ctx, admitted, cancel) })
+	rc := http.NewResponseController(c.ctx.Writer)
+	deadlineSet := make(chan struct{})
+	stopWrites := context.AfterFunc(ctx, func() {
+		defer close(deadlineSet)
+		_ = rc.SetWriteDeadline(time.Now().Add(watchFinalWriteTimeout))
+	})
+	return ctx, func() {
+		stopOnShutdown()
+		cancel(nil)
+		if !stopWrites() {
+			<-deadlineSet
+		}
+	}
+}
+
 // refuseChangedAccess answers 401 when the runtime binding no longer admits
 // what admitted did.
 func (c *FilesystemController) refuseChangedAccess(admitted *binding.Snapshot) bool {
@@ -141,21 +216,25 @@ func (c *FilesystemController) refuseChangedAccess(admitted *binding.Snapshot) b
 	return true
 }
 
-func (c *FilesystemController) parseWatchRequest() (watchRequest, bool) {
-	invalid := func(format string, args ...any) (watchRequest, bool) {
-		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, fmt.Sprintf(format, args...))
-		return watchRequest{}, false
-	}
-	path := c.ctx.Query("path")
-	if path == "" {
+// invalidWatch answers 400 for a watch request.
+func (c *FilesystemController) invalidWatch(format string, args ...any) (watchRequest, bool) {
+	c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, fmt.Sprintf(format, args...))
+	return watchRequest{}, false
+}
+
+// parseWatchQuery checks the query parameters, answering 400 when one is
+// missing or invalid. req.root is the path as given; it does not touch the
+// filesystem, so it can run before a watch is handed to a worker.
+func (c *FilesystemController) parseWatchQuery() (watchRequest, bool) {
+	req := watchRequest{root: c.ctx.Query("path")}
+	if req.root == "" {
 		c.RespondError(http.StatusBadRequest, model.ErrorCodeMissingQuery, "missing query parameter 'path'")
 		return watchRequest{}, false
 	}
-	var req watchRequest
 	if raw := c.ctx.Query("recursive"); raw != "" {
 		recursive, err := strconv.ParseBool(raw)
 		if err != nil {
-			return invalid("invalid query parameter 'recursive': %s", raw)
+			return c.invalidWatch("invalid query parameter 'recursive': %s", raw)
 		}
 		req.recursive = recursive
 	}
@@ -166,11 +245,20 @@ func (c *FilesystemController) parseWatchRequest() (watchRequest, bool) {
 			case watch.OpCreate, watch.OpWrite, watch.OpRemove, watch.OpRename, watch.OpChmod:
 				req.ops[op] = true
 			default:
-				return invalid("invalid query parameter 'events': unknown event %q", name)
+				return c.invalidWatch("invalid query parameter 'events': unknown event %q", name)
 			}
 		}
 	}
+	return req, true
+}
 
+// parseWatchRequest checks the query and the directory to watch.
+func (c *FilesystemController) parseWatchRequest() (watchRequest, bool) {
+	req, ok := c.parseWatchQuery()
+	if !ok {
+		return watchRequest{}, false
+	}
+	path := req.root
 	root, err := pathutil.ExpandAbsPath(path)
 	if err != nil {
 		c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError,
@@ -185,35 +273,21 @@ func (c *FilesystemController) parseWatchRequest() (watchRequest, bool) {
 		return watchRequest{}, false
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return invalid("path is a symbolic link, refusing to watch: %s", root)
+		return c.invalidWatch("path is a symbolic link, refusing to watch: %s", root)
 	}
 	if !info.IsDir() {
-		return invalid("path is not a directory: %s", root)
+		return c.invalidWatch("path is not a directory: %s", root)
 	}
 	req.root = root
 	return req, true
 }
 
 func (c *FilesystemController) streamWatch(w *watch.Watcher, req watchRequest, admitted *binding.Snapshot) {
-	ctx, cancel := context.WithCancelCause(c.ctx.Request.Context())
-	stopOnShutdown := context.AfterFunc(watchShutdown, func() { cancel(errShuttingDown) })
-	defer stopOnShutdown()
-	safego.Go(func() { cancelOnAccessChange(ctx, admitted, cancel) })
-	// A client that stopped reading would hold a write, and with it the
-	// stream's slot and directory budget, past the end of the stream. The
-	// grace period lets a client that is reading get the final event.
-	// Returning waits for the deadline to be set: gin reuses the context
-	// once the handler returns.
-	rc := http.NewResponseController(c.ctx.Writer)
-	deadlineSet := make(chan struct{})
-	stopWrites := context.AfterFunc(ctx, func() {
-		defer close(deadlineSet)
-		_ = rc.SetWriteDeadline(time.Now().Add(watchFinalWriteTimeout))
-	})
+	ctx, end := c.watchContext(admitted)
+	var pingWg sync.WaitGroup
 	defer func() {
-		if !stopWrites() {
-			<-deadlineSet
-		}
+		end()
+		pingWg.Wait()
 	}()
 
 	c.setupSSEResponse()
@@ -223,16 +297,11 @@ func (c *FilesystemController) streamWatch(w *watch.Watcher, req watchRequest, a
 		Recursive: new(req.recursive),
 		Timestamp: time.Now().UnixMilli(),
 	})
-	var pingWg sync.WaitGroup
 	pingWg.Add(1)
 	safego.Go(func() {
 		defer pingWg.Done()
 		c.ping(ctx)
 	})
-	defer func() {
-		cancel(nil)
-		pingWg.Wait()
-	}()
 
 	for {
 		e, err := w.Next(ctx)

@@ -818,6 +818,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/filesystem/{uid}/{gid}/files/watch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Linux UID performing the operation, separate from target-file ownership. */
+                uid: components["parameters"]["FilesystemUid"];
+                /** @description Primary Linux GID performing the operation. */
+                gid: components["parameters"]["FilesystemGid"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Watch a directory for changes
+         * @description Streams the changes under a directory as `GET /files/watch` does, with
+         *     the watch running as the selected UID/GID, so a directory that identity
+         *     cannot read cannot be watched. A watched directory whose permissions
+         *     change so that the identity can no longer read it is dropped with an
+         *     `overflow` event, or ends the stream with an `error` event if it is the
+         *     watched directory itself.
+         *
+         *     The stream counts against the same stream limit as `GET /files/watch`.
+         *     For the limit on watched directories across all streams, a recursive
+         *     watch counts as the whole per-stream directory limit and a watch of the
+         *     directory alone as one. The stream ends without an `error` event when
+         *     execd shuts down or `POST /internal/init` moves the sandbox to another
+         *     allocation or rotates its access token.
+         */
+        get: operations["identityWatchFiles"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/filesystem/{uid}/{gid}/directories/list": {
         parameters: {
             query?: never;
@@ -3484,6 +3521,72 @@ export interface operations {
                 content?: never;
             };
             /** @description The requested identity could not be established or the worker failed; no fallback to Execd identity occurs. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    identityWatchFiles: {
+        parameters: {
+            query: {
+                /**
+                 * @description Directory to watch
+                 * @example /workspace/project
+                 */
+                path: string;
+                /** @description Also watch the directories below `path`. Symbolic links are not followed. */
+                recursive?: boolean;
+                /**
+                 * @description Comma-separated kinds of change to deliver; all of them by default.
+                 *     `init`, `ping`, `overflow`, `error` and the event that ends the
+                 *     stream are always delivered.
+                 * @example create,write
+                 */
+                events?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Linux UID performing the operation, separate from target-file ownership. */
+                uid: components["parameters"]["FilesystemUid"];
+                /** @description Primary Linux GID performing the operation. */
+                gid: components["parameters"]["FilesystemGid"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Stream of filesystem watch events */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": components["schemas"]["FilesystemWatchEvent"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            /** @description Too many watch streams are open. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            500: components["responses"]["InternalServerError"];
+            /** @description Filesystem watch is disabled, or filesystem execution identity or filesystem watch requires Linux. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The limit on watched directories, or the kernel's, was reached; or the requested identity could not be established or the worker failed, with no fallback to Execd identity. */
             503: {
                 headers: {
                     [name: string]: unknown;
