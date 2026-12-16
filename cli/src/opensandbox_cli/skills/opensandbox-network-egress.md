@@ -1,6 +1,6 @@
 ---
 name: network-egress
-description: Use OpenSandbox egress commands to inspect and patch runtime outbound network policy for a sandbox. Trigger when users want to allow or deny domains, confirm current egress rules, or debug outbound network access problems caused by policy.
+description: Use OpenSandbox egress commands to inspect and patch runtime outbound network policy for a sandbox. Trigger when users want to allow or deny domains or TCP port scopes, confirm current egress rules, or debug outbound network access problems caused by policy.
 ---
 
 # OpenSandbox Network Egress
@@ -10,7 +10,7 @@ Manage outbound network access with `osb egress`. Treat runtime egress patching 
 ## When To Use
 
 - the user wants to see current egress rules for a sandbox
-- the user wants to allow or deny one or more outbound domains for an existing sandbox
+- the user wants to allow or deny outbound domains or TCP port scopes for an existing sandbox
 - the user reports outbound access issues and runtime policy may be the cause
 - the user wants an exact OpenSandbox command for runtime network policy changes
 
@@ -63,8 +63,9 @@ Important semantics:
 
 - if `defaultAction` is omitted, the policy model defaults to `deny`
 - runtime patching uses merge semantics; it is not a full policy replacement workflow
-- targets should be domain-based, such as `pypi.org` or `*.example.com`
-- do not assume IP or CIDR targets are supported in this workflow
+- use `--rule ACTION=TARGET` for simple target rules, such as `allow=pypi.org`
+- use `--rules-file` for IP/CIDR TCP port scopes or port-only rules; do not combine it with `--rule`
+- port scopes support IP/CIDR targets, not domain targets; omitting `target` applies the port rule to all IPv4/IPv6 destinations
 
 Use `osb egress patch` for already-created sandboxes. Use `osb sandbox create --network-policy-file ...` when the user wants to define policy at sandbox creation time.
 
@@ -108,6 +109,24 @@ osb egress patch <sandbox-id> --rule deny=internal.example.com -o json
 osb egress patch <sandbox-id> --rule allow=*.example.com -o json
 osb egress patch <sandbox-id> --rule allow=www.github.com --rule deny=pypi.org -o json
 ```
+
+For TCP port scopes, save a non-empty JSON array as `rules.json`:
+
+```json
+[
+  { "action": "allow", "target": "203.0.113.10/32", "ports": [443] },
+  { "action": "deny", "ports": [22] }
+]
+```
+
+Apply the file and inspect the merged policy:
+
+```bash
+osb egress patch <sandbox-id> --rules-file rules.json -o json
+osb egress get <sandbox-id> -o json
+```
+
+The file contains rules, not a full policy object. Patching does not remove other rules or change `defaultAction`.
 
 Rules:
 
@@ -171,7 +190,7 @@ osb command run <sandbox-id> -o raw -- curl -I https://pypi.org
 - resolve the active connection configuration before patching policy on a specific server
 - prefer `osb config show` over checking isolated environment variables
 - inspect before patching
-- patch only the minimum required domains
+- patch only the required destinations and port scopes
 - verify actual behavior, not just rule text
 - prefer explicit domain targets over broad wildcards unless the user truly needs them
 - prefer create-time policy files for initial sandbox provisioning and runtime patching for later adjustment
