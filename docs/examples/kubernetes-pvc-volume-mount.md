@@ -146,7 +146,7 @@ spec:
       storage: 100Gi
 ```
 
-2. Pre-mount the `ReadWriteMany` PVC inside a warm `Pool` so standby pods already have `/workspace` attached before allocation:
+2. Pre-mount the `ReadWriteMany` PVC inside a warm `Pool` so standby pods already have `/workspace` attached before allocation. Note that `Pool` pods are created directly from `Pool.spec.template.spec` and bypass the server's `[secure_runtime]` runtime-class injection, so uncomment the Kata `runtimeClassName` and scheduling fields below if your pool targets an AKS Kata node pool:
 
 ```yaml
 apiVersion: sandbox.opensandbox.io/v1alpha1
@@ -160,6 +160,13 @@ spec:
       labels:
         app: opensandbox-pool-azurefiles
     spec:
+      # Uncomment when targeting an AKS Kata node pool (Pool pods bypass
+      # server [secure_runtime] runtime-class injection):
+      # runtimeClassName: kata-vm-isolation
+      # nodeSelector:
+      #   kubernetes.azure.com/kata-vm-isolation: "true"
+      # tolerations:
+      #   - operator: "Exists"
       volumes:
         - name: opensandbox-bin
           emptyDir: {}
@@ -216,7 +223,7 @@ spec:
     poolMax: 8
 ```
 
-Claim a pre-warmed sandbox from the pool with `extensions={"poolRef": "pool-azurefiles-rwx"}` (do not pass per-request `volumes` when using `poolRef`):
+Claim a pre-warmed sandbox from the pool with `extensions={"poolRef": "pool-azurefiles-rwx"}` (do not pass per-request `volumes` when using `poolRef`), and call `await sandbox.destroy()` when finished to release the pool slot and close local HTTP resources:
 
 ```python
 from opensandbox import Sandbox
@@ -224,9 +231,16 @@ from opensandbox import Sandbox
 sandbox = await Sandbox.create(
     extensions={"poolRef": "pool-azurefiles-rwx"},
 )
+try:
+    await sandbox.commands.run("ls -la /workspace")
+finally:
+    await sandbox.destroy()
 ```
 
-For on-demand sandboxes (without `poolRef`), the same `StorageClass` works with Mode 1 (`createIfNotExists=False`, optionally setting `subPath="<tenant-id>"` on `Volume` to isolate per-user or per-session directories on one shared PVC) and Mode 2 (`createIfNotExists=True`, `storageClass="azurefiles-opensandbox-nfs"`, `accessModes=["ReadWriteMany"]`).
+For on-demand sandboxes (without `poolRef`):
+
+- **Mode 1 (bring-your-own PVC, `createIfNotExists=False`) & Mode 2a (persistent, `deleteOnSandboxTermination=False`)**: Use the `reclaimPolicy: Retain` `StorageClass` above (`storageClass="azurefiles-opensandbox-nfs"`, `accessModes=["ReadWriteMany"]`). In Mode 1, you can also set `subPath="<tenant-id>"` on `Volume` to isolate per-user or per-session directories on one shared PVC.
+- **Mode 2b (ephemeral, `deleteOnSandboxTermination=True`)**: Create a separate `StorageClass` with `reclaimPolicy: Delete` so deleting the PVC on sandbox termination also deletes the underlying PV and backing Azure Files share instead of leaving billable storage behind.
 
 ::: tip Azure Files minimum PVC size
 Azure Files `PremiumV2_LRS` enforces a `32Gi` minimum share size (smaller requests are rounded up automatically), and `Premium_LRS` requires at least `100Gi`. When using Mode 2 server-managed PVCs (`createIfNotExists=True`), pass an explicit `storage` size (for example, `storage="100Gi"`) or set `[storage].volume_default_size` accordingly instead of leaving it at `1Gi`.
