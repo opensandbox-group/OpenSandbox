@@ -139,7 +139,9 @@ _CLUSTER_LOOKUP_FORBIDDEN_BACKOFF_SECONDS = 600.0
 _UNSCHEDULABLE_PROBE_INTERVAL_SECONDS = 5.0
 
 
-#: Upper bound on the extra time a failed create spends reading Pod details.
+# Early failures only need Pod status. Keep the longer budget for readiness
+# timeouts, which also fetch Warning events.
+_EARLY_FAILURE_DETAILS_TIMEOUT_SECONDS = 1.0
 _STARTUP_DETAILS_TIMEOUT_SECONDS = 5.0
 
 
@@ -614,17 +616,12 @@ class KubernetesSandboxService(
                         )
                     if current_state == "Failed":
                         failure = current_message or current_reason or "no failure details"
-                        # BatchSandbox and AgentSandbox supply these placeholders
-                        # when the controller did not describe the failure.
-                        if not current_message or current_message in (
-                            "Operation failed",
-                            "Sandbox pod failed.",
-                        ):
+                        if not current_message or status_info.get("message_is_fallback"):
                             details = await self._startup_failure_details(
                                 sandbox_id, workload, status_only=True
                             )
                             if details:
-                                failure = f"{failure.rstrip('.')}. Pod startup details: {details}"
+                                failure = f"{failure.removesuffix('.')}. Pod startup details: {details}"
                         raise HTTPException(
                             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                             detail={
@@ -734,9 +731,8 @@ class KubernetesSandboxService(
     ) -> Optional[str]:
         """Best-effort Pod failure reason for a failed or timed-out create.
 
-        Never raises, and is bounded by ``_STARTUP_DETAILS_TIMEOUT_SECONDS``:
-        a failed or slow lookup must not change the original error or hold up
-        the rollback that follows it.
+        Bound the wait before rollback. A blocking Kubernetes call may still
+        finish in the worker thread after the caller times out.
         """
         try:
             return await asyncio.wait_for(
@@ -747,7 +743,11 @@ class KubernetesSandboxService(
                     workload,
                     status_only=status_only,
                 ),
-                timeout=_STARTUP_DETAILS_TIMEOUT_SECONDS,
+                timeout=(
+                    _EARLY_FAILURE_DETAILS_TIMEOUT_SECONDS
+                    if status_only
+                    else _STARTUP_DETAILS_TIMEOUT_SECONDS
+                ),
             )
         except Exception as exc:
             logger.warning(

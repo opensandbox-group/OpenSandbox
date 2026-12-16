@@ -1503,12 +1503,14 @@ class BatchSandboxProvider(WorkloadProvider):
         phase = status.get("phase", "")
         conditions = status.get("conditions", [])
         if phase == "Failed":
+            failure_message = self._first_true_condition_text(
+                conditions, ["PodFailed", "ResumeFailed", "PauseFailed"], "message"
+            )
             return {
                 "state": "Failed",
                 "reason": self._first_true_condition_text(conditions, ["PodFailed"], "reason") or "FAILED",
-                "message": self._first_true_condition_text(
-                    conditions, ["PodFailed", "ResumeFailed", "PauseFailed"], "message"
-                ) or "Operation failed",
+                "message": failure_message or "Operation failed",
+                "message_is_fallback": not failure_message,
                 "last_transition_at": (
                     self._phase_transition_time(phase, conditions) or creation_timestamp
                 ),
