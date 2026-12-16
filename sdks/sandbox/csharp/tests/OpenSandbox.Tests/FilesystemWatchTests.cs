@@ -17,6 +17,7 @@ using System.Text;
 using System.Text.Json;
 using FluentAssertions;
 using OpenSandbox.Adapters;
+using OpenSandbox.Config;
 using OpenSandbox.Core;
 using OpenSandbox.Internal;
 using OpenSandbox.Models;
@@ -205,14 +206,31 @@ public class FilesystemWatchTests
     }
 
     [Fact]
-    public async Task WatchAsync_ShouldNotBeSupportedWithoutAStreamClient()
+    public void WatchAsync_ShouldRefuseAtOnceWithoutAStreamClient()
     {
         using var client = new HttpClient(new StreamHandler(Sse()));
-        var files = new FilesystemAdapter(new HttpClientWrapper(client, BaseUrl), BaseUrl, new Dictionary<string, string>());
+        ISandboxFiles files = new FilesystemAdapter(new HttpClientWrapper(client, BaseUrl), BaseUrl, new Dictionary<string, string>());
 
-        var act = () => CollectAsync(files.WatchAsync("/w"));
+        var act = () => files.WatchAsync("/w");
 
-        await act.Should().ThrowAsync<NotSupportedException>();
+        act.Should().Throw<NotSupportedException>();
+    }
+
+    [Fact]
+    public async Task WatchAsync_ShouldRetryTheOpenWhileTheSandboxWakes()
+    {
+        var handler = new WakingHandler(Sse(
+            """{"type":"init","path":"/w","timestamp":1}""",
+            """{"type":"remove","path":"/w","timestamp":2}"""));
+        var client = new HttpClient(handler);
+        var headers = new Dictionary<string, string>();
+        var wrapper = new HttpClientWrapper(client, BaseUrl, headers, wakeRetry: new WakeRetryOptions(true, 3, TimeSpan.FromMinutes(1)));
+        ISandboxFiles files = new FilesystemAdapter(wrapper, BaseUrl, headers, sseHttpClient: client);
+
+        var events = await CollectAsync(files.WatchAsync("/w"));
+
+        events.Select(e => e.Type).Should().Equal("init", "remove");
+        handler.Requests.Should().Be(2);
     }
 
     private static ISandboxFiles CreateFiles(StreamHandler handler)
@@ -251,6 +269,28 @@ public class FilesystemWatchTests
         {
             Request = request;
             return Task.FromResult(new HttpResponseMessage(status) { Content = content });
+        }
+    }
+
+    /// <summary>Answers the first request as a gateway still waking the sandbox, then streams the body.</summary>
+    private sealed class WakingHandler(string body) : HttpMessageHandler
+    {
+        public int Requests { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (++Requests == 1)
+            {
+                var waking = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                waking.Headers.TryAddWithoutValidation("OpenSandbox-Wake", "expired");
+                waking.Headers.TryAddWithoutValidation("Retry-After", "0");
+                return Task.FromResult(waking);
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "text/event-stream")
+            });
         }
     }
 

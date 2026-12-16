@@ -222,37 +222,53 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandbo
         return CreateReadBytesResponse(response, body, options);
     }
 
-    public async IAsyncEnumerable<FilesystemEvent> WatchAsync(
+    public IAsyncEnumerable<FilesystemEvent> WatchAsync(
         string path,
         WatchOptions? options = null,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default)
     {
         // Isolated sessions reuse this adapter without a stream client: they have no watch route.
         if (_sseHttpClient == null)
             throw new NotSupportedException("This filesystem does not support watching.");
+        return WatchCoreAsync(_sseHttpClient, path, options, cancellationToken);
+    }
 
+    private async IAsyncEnumerable<FilesystemEvent> WatchCoreAsync(
+        HttpClient sseHttpClient,
+        string path,
+        WatchOptions? options,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
         var query = new Dictionary<string, string?> { ["path"] = path };
         if (options?.Recursive == true)
             query["recursive"] = "true";
         if (options?.Events is { Count: > 0 } events)
             query["events"] = string.Join(",", events.Select(e => e.ToString().ToLowerInvariant()));
+        var url = _client.BuildUrl("/files/watch", query);
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, _client.BuildUrl("/files/watch", query));
-        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
-        foreach (var header in _headers)
-        {
-            request.Headers.TryAddWithoutValidation(header.Key, header.Value);
-        }
-
-        using var response = await _sseHttpClient
-            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-            .ConfigureAwait(false);
+        // Nothing is delivered before init, so the open may be replayed while the sandbox wakes.
+        using var response = await _client.SendWithWakeRetryAsync(
+            () => BuildWatchRequest(url),
+            cancellationToken,
+            (request, token) => sseHttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)).ConfigureAwait(false);
         await SseParser.EnsureSuccessAsync(response, "Failed to watch directory").ConfigureAwait(false);
 
         await foreach (var ev in FilesystemWatchReader.ReadEventsAsync(response, cancellationToken).ConfigureAwait(false))
         {
             yield return ev;
         }
+    }
+
+    private HttpRequestMessage BuildWatchRequest(string url)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+        foreach (var header in _headers)
+        {
+            request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+        }
+
+        return request;
     }
 
     public async IAsyncEnumerable<byte[]> ReadBytesStreamAsync(
