@@ -28,6 +28,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/collector"
+	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/profile"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/provisioner"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/report"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/runner"
@@ -93,6 +94,10 @@ then the worker result); the worker's exit code is propagated (2 = suite or audi
 		suiteNames := make([]string, 0, len(selected))
 		for _, s := range selected {
 			suiteNames = append(suiteNames, s.Name())
+		}
+		needAutoEcho, echoPort, err := resolveAutoEgressEchoPort(prof, suiteNames)
+		if err != nil {
+			return err
 		}
 
 		emit := func(event runEvent) {
@@ -255,42 +260,8 @@ then the worker result); the worker's exit code is propagated (2 = suite or audi
 			effectiveServer = defaultServerDomain(prof)
 		}
 		var egressEchoHost string
-		wantsEgressEcho := false
-		wantsMixedEcho := false
-		wantsMixedOOMEcho := false
-		for _, sn := range suiteNames {
-			if sn == "egress-scale" {
-				wantsEgressEcho = true
-			}
-			if sn == "mixed-workload" {
-				wantsMixedEcho = true
-			}
-			if sn == "mixed-oom-isolation" {
-				wantsMixedOOMEcho = true
-			}
-		}
-		if wantsEgressEcho || wantsMixedEcho || wantsMixedOOMEcho {
-			var configuredHost string
-			echoPort := 18088
-			if wantsEgressEcho && prof.Suites.EgressScale != nil {
-				configuredHost = strings.TrimSpace(prof.Suites.EgressScale.EchoServiceHost)
-				if prof.Suites.EgressScale.EchoListenPort > 0 {
-					echoPort = prof.Suites.EgressScale.EchoListenPort
-				}
-			} else if wantsMixedOOMEcho && prof.Suites.MixedOOMIsolation != nil {
-				configuredHost = strings.TrimSpace(prof.Suites.MixedOOMIsolation.EchoServiceHost)
-				if prof.Suites.MixedOOMIsolation.EchoListenPort > 0 {
-					echoPort = prof.Suites.MixedOOMIsolation.EchoListenPort
-				}
-			} else if wantsMixedEcho && prof.Suites.MixedWorkload != nil {
-				configuredHost = strings.TrimSpace(prof.Suites.MixedWorkload.EchoServiceHost)
-				if prof.Suites.MixedWorkload.EchoListenPort > 0 {
-					echoPort = prof.Suites.MixedWorkload.EchoListenPort
-				}
-			}
-			if configuredHost != "" {
-				egressEchoHost = configuredHost
-			} else if echoCreator, ok := rem.(interface {
+		if needAutoEcho {
+			if echoCreator, ok := rem.(interface {
 				EnsureEgressEchoService(ctx context.Context, ns, podName string, targetPort int) (string, func(context.Context) error, error)
 			}); ok {
 				host, cleanupEcho, echoErr := echoCreator.EnsureEgressEchoService(ctx, ns, podName, echoPort)
@@ -429,4 +400,61 @@ func uniqueRemoteBundleDir() string {
 		return fmt.Sprintf("%s-%s", runner.DefaultRemoteBundleDir, hex.EncodeToString(b[:]))
 	}
 	return fmt.Sprintf("%s-%d", runner.DefaultRemoteBundleDir, time.Now().UTC().UnixNano())
+}
+
+// resolveAutoEgressEchoPort checks every selected suite that relies on the auto-provisioned
+// in-cluster Runner echo Service (i.e. its own echoServiceHost is empty) and fails fast when
+// combined suites configure conflicting echoListenPort values.
+func resolveAutoEgressEchoPort(prof *profile.BenchmarkProfile, suiteNames []string) (needAuto bool, port int, err error) {
+	const defaultPort = 18088
+	var (
+		firstSuite string
+		firstPort  int
+	)
+	for _, sn := range suiteNames {
+		var (
+			usesEcho   bool
+			configured string
+			listenPort int
+		)
+		switch sn {
+		case "egress-scale":
+			usesEcho = true
+			if prof != nil && prof.Suites.EgressScale != nil {
+				configured = strings.TrimSpace(prof.Suites.EgressScale.EchoServiceHost)
+				listenPort = prof.Suites.EgressScale.EchoListenPort
+			}
+		case "mixed-workload":
+			usesEcho = true
+			if prof != nil && prof.Suites.MixedWorkload != nil {
+				configured = strings.TrimSpace(prof.Suites.MixedWorkload.EchoServiceHost)
+				listenPort = prof.Suites.MixedWorkload.EchoListenPort
+			}
+		case "mixed-oom-isolation":
+			usesEcho = true
+			if prof != nil && prof.Suites.MixedOOMIsolation != nil {
+				configured = strings.TrimSpace(prof.Suites.MixedOOMIsolation.EchoServiceHost)
+				listenPort = prof.Suites.MixedOOMIsolation.EchoListenPort
+			}
+		}
+		if !usesEcho || configured != "" {
+			continue
+		}
+		if listenPort <= 0 {
+			listenPort = defaultPort
+		}
+		if !needAuto {
+			needAuto = true
+			firstSuite = sn
+			firstPort = listenPort
+			continue
+		}
+		if listenPort != firstPort {
+			return false, 0, fmt.Errorf(
+				"selected suites %q (echoListenPort=%d) and %q (echoListenPort=%d) share the auto-provisioned egress echo Service with mismatched listen ports; align echoListenPort or configure explicit echoServiceHost per suite",
+				firstSuite, firstPort, sn, listenPort,
+			)
+		}
+	}
+	return needAuto, firstPort, nil
 }

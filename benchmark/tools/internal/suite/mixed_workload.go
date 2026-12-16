@@ -687,16 +687,18 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 
 	rec := newScaleRecorder()
 	var (
-		fleetMu             sync.Mutex
-		activeFleet         []mixedResidentSandbox
-		idleFleet           []mixedResidentSandbox
-		inFlightBurstIDs    = make(map[string]struct{})
-		peakActiveSandboxes int
-		totalEchoRequests   int64
-		stateRootBreached   bool
-		anyOOMDetected      bool
-		earlyStopped        bool
-		stopReason          string
+		fleetMu                sync.Mutex
+		activeFleet            []mixedResidentSandbox
+		idleFleet              []mixedResidentSandbox
+		inFlightBurstIDs       = make(map[string]struct{})
+		peakActiveSandboxes    int
+		totalEchoRequests      int64
+		stateRootBreached      bool
+		anyOOMDetected         bool
+		anyTierDaemonOOM       bool
+		anyTierRuntimeReplaced bool
+		earlyStopped           bool
+		stopReason             string
 	)
 
 	reportLiveCount := func(extraBurst int) {
@@ -770,11 +772,17 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 		}
 
 		// 1. Prune excess resident sandboxes if a tier shrinks, and replace any unhealthy active workers.
-		prunedActive := pruneAndVerifyResidentFleet(ctx, client, activeFleet, targetActive, true, spec.BatchCreateConcurrency)
-		prunedIdle := pruneAndVerifyResidentFleet(ctx, client, idleFleet, targetIdle, false, spec.BatchCreateConcurrency)
+		prunedActive, unresolvedPrunedAct := pruneAndVerifyResidentFleet(ctx, client, activeFleet, targetActive, true, spec.BatchCreateConcurrency)
+		prunedIdle, unresolvedPrunedIdle := pruneAndVerifyResidentFleet(ctx, client, idleFleet, targetIdle, false, spec.BatchCreateConcurrency)
 		fleetMu.Lock()
 		activeFleet = prunedActive
 		idleFleet = prunedIdle
+		for _, id := range unresolvedPrunedAct {
+			inFlightBurstIDs[id] = struct{}{}
+		}
+		for _, id := range unresolvedPrunedIdle {
+			inFlightBurstIDs[id] = struct{}{}
+		}
 		curActiveLen := len(activeFleet)
 		curIdleLen := len(idleFleet)
 		fleetMu.Unlock()
@@ -794,23 +802,29 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 		var rampFailed int
 		rampRequested := needActive + needIdle
 		if needActive > 0 {
-			createdActive, failedActive := createMixedResidentBatch(
+			createdActive, failedActive, unresolvedAct := createMixedResidentBatch(
 				ctx, client, rec, templateID, baseImage, "active", needActive,
 				spec, pollInterval, totalWorkerTTL, activeEchoURL, createExtensions,
 			)
 			fleetMu.Lock()
 			activeFleet = append(activeFleet, createdActive...)
+			for _, id := range unresolvedAct {
+				inFlightBurstIDs[id] = struct{}{}
+			}
 			fleetMu.Unlock()
 			rampFailed += failedActive
 			reportLiveCount(0)
 		}
 		if needIdle > 0 {
-			createdIdle, failedIdle := createMixedResidentBatch(
+			createdIdle, failedIdle, unresolvedIdle := createMixedResidentBatch(
 				ctx, client, rec, templateID, baseImage, "idle", needIdle,
 				spec, pollInterval, 0, "", createExtensions,
 			)
 			fleetMu.Lock()
 			idleFleet = append(idleFleet, createdIdle...)
+			for _, id := range unresolvedIdle {
+				inFlightBurstIDs[id] = struct{}{}
+			}
 			fleetMu.Unlock()
 			rampFailed += failedIdle
 			reportLiveCount(0)
@@ -1133,12 +1147,13 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			waveIndex := tierRes.WavesCompleted + 1
 			waveCreateStart := time.Now()
 			var (
-				waveMu      sync.Mutex
-				waveCreated []mixedResidentSandbox
-				waveSucc    int
-				waveFail    int
-				wave429     int
-				createWG    sync.WaitGroup
+				waveMu        sync.Mutex
+				waveCreated   []mixedResidentSandbox
+				waveFailedIDs []string
+				waveSucc      int
+				waveFail      int
+				wave429       int
+				createWG      sync.WaitGroup
 			)
 			createSem := make(chan struct{}, max(1, spec.BurstCreateConcurrency))
 			launchCreate := func(staggerDelay time.Duration) {
@@ -1173,10 +1188,11 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 					}
 					if cErr != nil {
 						if cr != nil && cr.SandboxID != "" {
+							// Keep failed-create IDs tracked in inFlightBurstIDs until wave teardown confirms deletion.
+							waveMu.Lock()
+							waveFailedIDs = append(waveFailedIDs, cr.SandboxID)
+							waveMu.Unlock()
 							client.BestEffortDelete(cr.SandboxID)
-							fleetMu.Lock()
-							delete(inFlightBurstIDs, cr.SandboxID)
-							fleetMu.Unlock()
 						}
 						code := scaleErrorCode(cErr)
 						is429 := scaleIsHTTPStatus(cErr, http.StatusTooManyRequests)
@@ -1606,20 +1622,20 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 				}
 			}
 
-			// Concurrently destroy the 30% burst wave and measure teardown convergence before next wave.
+			// Concurrently destroy the 30% burst wave (plus any failed-create IDs) and confirm teardown convergence.
 			waveTeardownFailed := false
 			var waveRecoveryStart time.Time
-			if len(waveCreated) > 0 {
-				waveIDs := make([]string, 0, len(waveCreated))
+			if len(waveCreated) > 0 || len(waveFailedIDs) > 0 {
+				waveIDs := make([]string, 0, len(waveCreated)+len(waveFailedIDs))
 				for _, bSbx := range waveCreated {
 					waveIDs = append(waveIDs, bSbx.id)
 				}
+				waveIDs = append(waveIDs, waveFailedIDs...)
 				teardownStart := time.Now()
 				waveRecoveryStart = teardownStart
 				deleteSandboxesBestEffort(client, waveIDs, max(16, spec.BurstCreateConcurrency))
-				tdCtx, tdCancel := context.WithTimeout(ctx, defaultMixedWaveTeardownTimeout)
-				remaining, tdErr := waitSandboxesDeleted(tdCtx, client, waveIDs, 250*time.Millisecond)
-				tdCancel()
+				stallTimeout, maxTimeout := waveTeardownTimeouts(len(waveIDs))
+				remaining, tdErr := waitSandboxesDeletedWithProgress(ctx, client, waveIDs, 250*time.Millisecond, stallTimeout, maxTimeout)
 				if len(remaining) > 0 && ctx.Err() == nil {
 					// Retry DELETE once on any still-live burst sandboxes before declaring teardown failure.
 					deleteSandboxesBestEffort(client, remaining, max(16, spec.BurstCreateConcurrency))
@@ -1640,8 +1656,10 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 				}
 				fleetMu.Unlock()
 				if tdErr == nil && len(remaining) == 0 {
-					rec.addLatency("burst_wave_teardown", teardownMs)
-					tierTeardownVals = append(tierTeardownVals, teardownMs)
+					if len(waveCreated) > 0 {
+						rec.addLatency("burst_wave_teardown", teardownMs)
+						tierTeardownVals = append(tierTeardownVals, teardownMs)
+					}
 				} else if ctx.Err() == nil {
 					waveTeardownFailed = true
 					rec.recordOp(OperationSample{
@@ -1756,22 +1774,28 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 					missingIdle := max(0, targetIdle-len(idleFleet))
 					fleetMu.Unlock()
 					if missingAct > 0 {
-						repAct, _ := createMixedResidentBatch(
+						repAct, _, unresolvedRepAct := createMixedResidentBatch(
 							ctx, client, rec, templateID, baseImage, "active", missingAct,
 							spec, pollInterval, totalWorkerTTL, activeEchoURL, createExtensions,
 						)
 						fleetMu.Lock()
 						activeFleet = append(activeFleet, repAct...)
+						for _, id := range unresolvedRepAct {
+							inFlightBurstIDs[id] = struct{}{}
+						}
 						fleetMu.Unlock()
 						reportLiveCount(0)
 					}
 					if missingIdle > 0 {
-						repIdle, _ := createMixedResidentBatch(
+						repIdle, _, unresolvedRepIdle := createMixedResidentBatch(
 							ctx, client, rec, templateID, baseImage, "idle", missingIdle,
 							spec, pollInterval, 0, "", createExtensions,
 						)
 						fleetMu.Lock()
 						idleFleet = append(idleFleet, repIdle...)
+						for _, id := range unresolvedRepIdle {
+							inFlightBurstIDs[id] = struct{}{}
+						}
 						fleetMu.Unlock()
 						reportLiveCount(0)
 					}
@@ -1899,7 +1923,6 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 
 		// Capture authoritative post-tier cgroup v2 & daemon blast-radius snapshot before draining.
 		if tierEndBlast := inspectBlastRadius(ctx); tierEndBlast != nil {
-			finalBlastSnap = tierEndBlast
 			if tierEndBlast.SandboxCgroupLimitMiB > 0 {
 				tierRes.CgroupMemoryLimitMiB = tierEndBlast.SandboxCgroupLimitMiB
 			}
@@ -1924,9 +1947,6 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 					tierRes.PodOuterLocalOOMKills,
 				)
 				tierRes.EscapedHostOOMKills = max(0, tierRes.HostOOMKills-tierIsolatedOOMs)
-				if tierEndBlast.TotalRestarts >= baseSnap.TotalRestarts {
-					tierRes.DaemonRestarts = tierEndBlast.TotalRestarts - baseSnap.TotalRestarts
-				}
 			} else {
 				tierRes.SandboxCgroupOOMEvents = tierEndBlast.SandboxCgroupOOMEvents
 				tierRes.SandboxCgroupOOMKills = tierEndBlast.SandboxCgroupOOMKills
@@ -1940,9 +1960,16 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 					tierRes.PodOuterLocalOOMKills,
 				)
 				tierRes.EscapedHostOOMKills = max(0, tierRes.HostOOMKills-tierIsolatedOOMs)
-				tierRes.DaemonRestarts = tierEndBlast.TotalRestarts
 			}
-			tierRes.AllDaemonsHealthy = tierEndBlast.AllHealthy() && tierRes.DaemonRestarts == 0 && tierRes.SiblingDaemonOOMKills == 0 && tierRes.PodOuterLocalOOMKills == 0 && tierRes.EscapedHostOOMKills == 0
+			tierRestarts, tierNewOOM, tierRTReplaced := tierEndBlast.ContainerDelta(baseSnap)
+			tierRes.DaemonRestarts = tierRestarts
+			if tierNewOOM {
+				anyTierDaemonOOM = true
+			}
+			if tierRTReplaced {
+				anyTierRuntimeReplaced = true
+			}
+			tierRes.AllDaemonsHealthy = tierEndBlast.AllHealthy() && tierRes.DaemonRestarts == 0 && !tierNewOOM && !tierRTReplaced && tierRes.SiblingDaemonOOMKills == 0 && tierRes.PodOuterLocalOOMKills == 0 && tierRes.EscapedHostOOMKills == 0
 		}
 
 		// Verify 100% post-OOM / post-saturation self-healing on fresh recovery sandboxes while the 70% resident fleet is still running.
@@ -2071,9 +2098,8 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 
 	// Capture final blast-radius snapshot & Prometheus deltas on temporary pool before tearing it down,
 	// then restore isolated nodes so primary pool clean slots are 100% replenished before LeakAudit runs.
-	if endBlast := inspectBlastRadius(ctx); endBlast != nil {
-		finalBlastSnap = endBlast
-	}
+	// Assign unconditionally so a failed final inspection never silently reuses an earlier tier's snapshot.
+	finalBlastSnap = inspectBlastRadius(ctx)
 	if tempPool != nil {
 		fleetMu.Lock()
 		remIDs := make([]string, 0, len(activeFleet)+len(idleFleet)+len(inFlightBurstIDs))
@@ -2134,6 +2160,9 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 		totalActiveOOMVictims       int
 		totalIdleOOMVictims         int
 		totalDaemonRestarts         int32
+		sumTierRestarts             int32
+		newDaemonContainerOOM       bool
+		runtimePodReplaced          bool
 		admissionBlockedObserved    bool
 		totalGuardAttempted         int
 		totalGuardRejected429       int
@@ -2147,9 +2176,7 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 		totalSiblingDaemonOOMs = max(0, finalBlastSnap.SiblingContainerOOMKills-initialBlastSnap.SiblingContainerOOMKills)
 		totalPodOuterLocalOOMs = max(0, finalBlastSnap.PodOuterLocalOOMKills-initialBlastSnap.PodOuterLocalOOMKills)
 		totalHostVmstatOOMDelta = max(0, finalBlastSnap.HostVmstatOOMKills-initialBlastSnap.HostVmstatOOMKills)
-		if finalBlastSnap.TotalRestarts >= initialBlastSnap.TotalRestarts {
-			totalDaemonRestarts = finalBlastSnap.TotalRestarts - initialBlastSnap.TotalRestarts
-		}
+		totalDaemonRestarts, newDaemonContainerOOM, runtimePodReplaced = finalBlastSnap.ContainerDelta(initialBlastSnap)
 	}
 	for _, tr := range tierResults {
 		totalBurstExecFailed += tr.BurstExecFailed
@@ -2163,14 +2190,23 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 		totalAdmissionRecoveries += tr.AdmissionRecoveries
 		totalPostOOMAttempted += tr.PostOOMProbesAttempted
 		totalPostOOMSucceeded += tr.PostOOMProbesSucceeded
+		sumTierRestarts += tr.DaemonRestarts
 		if initialBlastSnap == nil || finalBlastSnap == nil {
 			totalSandboxCgroupOOMEvents += tr.SandboxCgroupOOMEvents
 			totalSandboxCgroupOOMs += tr.SandboxCgroupOOMKills
 			totalSiblingDaemonOOMs += tr.SiblingDaemonOOMKills
 			totalPodOuterLocalOOMs += tr.PodOuterLocalOOMKills
 			totalHostVmstatOOMDelta += tr.HostOOMKills
-			totalDaemonRestarts += tr.DaemonRestarts
 		}
+	}
+	if sumTierRestarts > totalDaemonRestarts {
+		totalDaemonRestarts = sumTierRestarts
+	}
+	if anyTierDaemonOOM {
+		newDaemonContainerOOM = true
+	}
+	if anyTierRuntimeReplaced {
+		runtimePodReplaced = true
 	}
 	isolatedSandboxOOMs := isolatedSandboxOOMKills(
 		totalSandboxCgroupOOMEvents,
@@ -2179,7 +2215,7 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 		totalPodOuterLocalOOMs,
 	)
 	totalEscapedHostOOMs = max(0, totalHostVmstatOOMDelta-isolatedSandboxOOMs)
-	allDaemonsHealthy := finalBlastSnap != nil && finalBlastSnap.AllHealthy() && totalDaemonRestarts == 0 && totalSiblingDaemonOOMs == 0 && totalPodOuterLocalOOMs == 0 && totalEscapedHostOOMs == 0
+	allDaemonsHealthy := finalBlastSnap != nil && finalBlastSnap.AllHealthy() && totalDaemonRestarts == 0 && !newDaemonContainerOOM && !runtimePodReplaced && totalSiblingDaemonOOMs == 0 && totalPodOuterLocalOOMs == 0 && totalEscapedHostOOMs == 0
 
 	var failureReasons []string
 	if rec.totalOps == 0 {
@@ -2217,9 +2253,9 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 		}
 		if finalBlastSnap == nil || !finalBlastSnap.CgroupProbeSucceeded {
 			failureReasons = append(failureReasons, "blast-radius verification incomplete: sandbox cgroup v2 probe did not succeed")
-		} else if !finalBlastSnap.AllHealthy() {
-			failureReasons = append(failureReasons, fmt.Sprintf("blast-radius breach: nodeReady=%v memPressure=%v fastletReady=%v runtimeReady=%v anyContainerOOMKilled=%v",
-				finalBlastSnap.NodeReady, finalBlastSnap.NodeMemoryPressure, finalBlastSnap.FastletPodReady, finalBlastSnap.RuntimePodReady, finalBlastSnap.AnyContainerOOMKilled))
+		} else if !finalBlastSnap.AllHealthy() || newDaemonContainerOOM || runtimePodReplaced {
+			failureReasons = append(failureReasons, fmt.Sprintf("blast-radius breach: nodeReady=%v memPressure=%v fastletReady=%v runtimePod=%q runtimeReady=%v newContainerOOM=%v runtimePodReplaced=%v",
+				finalBlastSnap.NodeReady, finalBlastSnap.NodeMemoryPressure, finalBlastSnap.FastletPodReady, finalBlastSnap.RuntimePodName, finalBlastSnap.RuntimePodReady, newDaemonContainerOOM, runtimePodReplaced))
 		}
 		if totalPostOOMAttempted == 0 || totalPostOOMSucceeded < totalPostOOMAttempted {
 			failureReasons = append(failureReasons, fmt.Sprintf("post-OOM self-healing failed: %d/%d recovery sandboxes passed create+ping+exec+egress", totalPostOOMSucceeded, totalPostOOMAttempted))
@@ -2402,9 +2438,9 @@ func createMixedResidentBatch(
 	workerTTLSec int,
 	egressURL string,
 	createExtensions map[string]string,
-) ([]mixedResidentSandbox, int) {
+) ([]mixedResidentSandbox, int, []string) {
 	if count <= 0 {
-		return nil, 0
+		return nil, 0, nil
 	}
 	workerCmd := ""
 	if role == "active" {
@@ -2418,10 +2454,11 @@ func createMixedResidentBatch(
 	}
 
 	var (
-		mu      sync.Mutex
-		created []mixedResidentSandbox
-		failed  int
-		wg      sync.WaitGroup
+		mu               sync.Mutex
+		created          []mixedResidentSandbox
+		failedCleanupIDs []string
+		failed           int
+		wg               sync.WaitGroup
 	)
 	sem := make(chan struct{}, max(1, spec.BatchCreateConcurrency))
 	opName := fmt.Sprintf("mixed_resident_%s_create", role)
@@ -2449,6 +2486,9 @@ func createMixedResidentBatch(
 			cCancel()
 			if err != nil {
 				if cr != nil && cr.SandboxID != "" {
+					mu.Lock()
+					failedCleanupIDs = append(failedCleanupIDs, cr.SandboxID)
+					mu.Unlock()
 					client.BestEffortDelete(cr.SandboxID)
 				}
 				code := scaleErrorCode(err)
@@ -2475,10 +2515,11 @@ func createMixedResidentBatch(
 				}
 				wCancel()
 				if wErr != nil {
-					client.BestEffortDelete(cr.SandboxID)
 					mu.Lock()
+					failedCleanupIDs = append(failedCleanupIDs, cr.SandboxID)
 					failed++
 					mu.Unlock()
+					client.BestEffortDelete(cr.SandboxID)
 					rec.recordOp(OperationSample{
 						Operation:  opName + "_worker",
 						SandboxID:  cr.SandboxID,
@@ -2509,11 +2550,24 @@ func createMixedResidentBatch(
 		}()
 	}
 	wg.Wait()
-	return created, failed
+	var unresolvedIDs []string
+	if len(failedCleanupIDs) > 0 {
+		wCtx, wCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		unresolvedIDs, _ = waitSandboxesDeleted(wCtx, client, failedCleanupIDs, 300*time.Millisecond)
+		wCancel()
+		if len(unresolvedIDs) > 0 {
+			deleteSandboxesBestEffort(client, unresolvedIDs, max(16, spec.BatchCreateConcurrency))
+			rCtx, rCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			unresolvedIDs, _ = waitSandboxesDeleted(rCtx, client, unresolvedIDs, 500*time.Millisecond)
+			rCancel()
+		}
+	}
+	return created, failed, unresolvedIDs
 }
 
 func waitActiveWorkerReady(ctx context.Context, client *BenchClient, execd *opensandbox.ExecdClient) error {
-	const checkCmd = `for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do if [ -s /var/tmp/mixed-active/ready ] && kill -0 "$(cat /var/tmp/mixed-active/ready)" 2>/dev/null; then exit 0; fi; sleep 0.25; done; exit 1`
+	// Poll up to ~25s (100 x 0.25s) to stay aligned with the caller's 30s wCtx under heavy ramp-up I/O.
+	const checkCmd = `i=0; while [ "$i" -lt 100 ]; do if [ -s /var/tmp/mixed-active/ready ] && kill -0 "$(cat /var/tmp/mixed-active/ready)" 2>/dev/null; then exit 0; fi; i=$((i+1)); sleep 0.25; done; exit 1`
 	_, err := client.ExecCommandWithRetry(ctx, execd, checkCmd, 2, 200*time.Millisecond)
 	return err
 }
@@ -2525,9 +2579,25 @@ func pruneAndVerifyResidentFleet(
 	target int,
 	verifyWorker bool,
 	concurrency int,
-) []mixedResidentSandbox {
+) ([]mixedResidentSandbox, []string) {
 	if len(fleet) == 0 {
-		return nil
+		return nil, nil
+	}
+	deleteAndConfirm := func(ids []string) []string {
+		if len(ids) == 0 {
+			return nil
+		}
+		deleteSandboxesBestEffort(client, ids, concurrency)
+		wCtx, wCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		rem, _ := waitSandboxesDeleted(wCtx, client, ids, 300*time.Millisecond)
+		wCancel()
+		if len(rem) > 0 {
+			deleteSandboxesBestEffort(client, rem, concurrency)
+			rCtx, rCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			rem, _ = waitSandboxesDeleted(rCtx, client, rem, 500*time.Millisecond)
+			rCancel()
+		}
+		return rem
 	}
 	var toDelete []string
 	if len(fleet) > target {
@@ -2537,10 +2607,7 @@ func pruneAndVerifyResidentFleet(
 		fleet = fleet[:target]
 	}
 	if !verifyWorker || len(fleet) == 0 {
-		if len(toDelete) > 0 {
-			deleteSandboxesBestEffort(client, toDelete, concurrency)
-		}
-		return fleet
+		return fleet, deleteAndConfirm(toDelete)
 	}
 
 	alive := make([]bool, len(fleet))
@@ -2568,10 +2635,7 @@ func pruneAndVerifyResidentFleet(
 			toDelete = append(toDelete, sbx.id)
 		}
 	}
-	if len(toDelete) > 0 {
-		deleteSandboxesBestEffort(client, toDelete, concurrency)
-	}
-	return kept
+	return kept, deleteAndConfirm(toDelete)
 }
 
 func sweepDeadResidentSandboxes(
@@ -2894,14 +2958,51 @@ func probeResidentCohort(
 	return pings, execs, failures
 }
 
+// waveTeardownTimeouts returns (stallTimeout, maxTimeout) for a burst wave of n sandboxes.
+// Large tiers (e.g. N=800 -> 240 burst VMs) can require ~100s at ~2.4 VMs/s drain rates, so
+// waitSandboxesDeletedWithProgress resets the 45s stall timer while remaining strictly decreases
+// up to a scaled hard cap (capped at defaultMixedDrainTimeout).
+func waveTeardownTimeouts(n int) (stallTimeout, maxTimeout time.Duration) {
+	stallTimeout = defaultMixedWaveTeardownTimeout
+	maxTimeout = max(defaultMixedWaveTeardownTimeout+20*time.Second, time.Duration(n)*time.Second+30*time.Second)
+	if maxTimeout > defaultMixedDrainTimeout {
+		maxTimeout = defaultMixedDrainTimeout
+	}
+	return stallTimeout, maxTimeout
+}
+
 func waitSandboxesDeleted(ctx context.Context, client *BenchClient, ids []string, pollEvery time.Duration) ([]string, error) {
+	return waitSandboxesDeletedWithProgress(ctx, client, ids, pollEvery, 0, 0)
+}
+
+func waitSandboxesDeletedWithProgress(
+	ctx context.Context,
+	client *BenchClient,
+	ids []string,
+	pollEvery time.Duration,
+	stallTimeout time.Duration,
+	maxTimeout time.Duration,
+) ([]string, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
 	pending := append([]string(nil), ids...)
+	bestRemaining := len(pending)
+	lastProgressAt := time.Now()
+	var hardDeadline time.Time
+	if maxTimeout > 0 {
+		hardDeadline = lastProgressAt.Add(maxTimeout)
+	}
 	for len(pending) > 0 {
 		if err := ctx.Err(); err != nil {
 			return pending, err
+		}
+		now := time.Now()
+		if !hardDeadline.IsZero() && now.After(hardDeadline) {
+			return pending, context.DeadlineExceeded
+		}
+		if stallTimeout > 0 && now.Sub(lastProgressAt) >= stallTimeout {
+			return pending, context.DeadlineExceeded
 		}
 		var (
 			mu   sync.Mutex
@@ -2939,6 +3040,10 @@ func waitSandboxesDeleted(ctx context.Context, client *BenchClient, ids []string
 		pending = next
 		if len(pending) == 0 {
 			return nil, nil
+		}
+		if len(pending) < bestRemaining {
+			bestRemaining = len(pending)
+			lastProgressAt = time.Now()
 		}
 		if err := sleepWithContext(ctx, pollEvery); err != nil {
 			return pending, err

@@ -308,48 +308,95 @@ type OOMBlastRadiusSnapshot struct {
 }
 
 // AllHealthy reports whether the host node, Fastlet Pod (fastlet/egress/fastlet-proxy), and
-// firecracker-runtime Pod (firecracker-agent/overlaybd-ublkd/janitor) are all Ready without OOMKilled history.
+// firecracker-runtime Pod (firecracker-agent/overlaybd-ublkd/janitor) are all present and Ready.
+// Pre-existing container restart/OOM history in LastTerminationState is evaluated as a delta
+// against a baseline snapshot via ContainerDelta.
 func (s *OOMBlastRadiusSnapshot) AllHealthy() bool {
 	if s == nil {
 		return false
 	}
-	if !s.NodeReady || s.NodeMemoryPressure || !s.FastletPodReady || s.AnyContainerOOMKilled {
+	if !s.NodeReady || s.NodeMemoryPressure || !s.FastletPodReady {
 		return false
 	}
-	if s.RuntimePodName != "" && !s.RuntimePodReady {
+	if s.RuntimePodName == "" || !s.RuntimePodReady {
 		return false
 	}
 	for _, c := range s.Containers {
-		if !c.Ready || c.OOMKilled {
+		if !c.Ready || c.State != "running" {
 			return false
 		}
 	}
 	return true
 }
 
+// ContainerDelta compares container restart counts and OOMKilled states against base so
+// pre-existing LastTerminationState OOM history on long-lived DaemonSet pods does not
+// false-fail clean runs while any new restart, new OOM kill, or runtime Pod replacement is caught.
+func (s *OOMBlastRadiusSnapshot) ContainerDelta(base *OOMBlastRadiusSnapshot) (restarts int32, newOOMKilled bool, runtimePodReplaced bool) {
+	if s == nil {
+		return 0, false, false
+	}
+	if base != nil && base.RuntimePodName != "" && s.RuntimePodName != "" && s.RuntimePodName != base.RuntimePodName {
+		runtimePodReplaced = true
+	}
+	type ctrKey struct{ pod, ctr string }
+	baseByKey := make(map[ctrKey]DaemonContainerHealth)
+	if base != nil {
+		for _, c := range base.Containers {
+			baseByKey[ctrKey{c.PodName, c.ContainerName}] = c
+		}
+	}
+	for _, c := range s.Containers {
+		if base == nil {
+			restarts += c.RestartCount
+			if c.OOMKilled {
+				newOOMKilled = true
+			}
+			continue
+		}
+		bc, existed := baseByKey[ctrKey{c.PodName, c.ContainerName}]
+		if !existed {
+			restarts += c.RestartCount
+			if c.OOMKilled {
+				newOOMKilled = true
+			}
+			continue
+		}
+		var delta int32
+		if c.RestartCount > bc.RestartCount {
+			delta = c.RestartCount - bc.RestartCount
+			restarts += delta
+		}
+		if c.OOMKilled && (c.State == "terminated" || delta > 0 || !bc.OOMKilled) {
+			newOOMKilled = true
+		}
+	}
+	return restarts, newOOMKilled, runtimePodReplaced
+}
+
 // BenchHooks carries optional cluster-level hooks injected by the worker/integrator.
 // All fields are optional; suites degrade gracefully or report when a hook is absent.
 type BenchHooks struct {
-	CacheEvictor           CacheEvictor
-	NodeIsolator           NodeIsolator
-	NodeResolver           NodeResolver
-	PublishWaiter          PublishWaiter
-	RolloutTrigger         RolloutTrigger
-	MetricsSnapshotter     MetricsSnapshotter
-	SoakLoadSampler        SoakLoadSampler
-	StepTelemetrySampler   StepTelemetrySampler
-	EgressScaleTelemetry     EgressScaleTelemetry
-	SoftReclaimOps           SoftReclaimOps
-	OOMBlastRadiusInspector  func(ctx context.Context, fastletNS, fastletPodName, nodeName string) (*OOMBlastRadiusSnapshot, error)
-	NodeLiveSampler          func(nodeName string) (NodeLiveSample, bool)
-	ActiveSandboxReporter  func(count int)
-	SoakNodeMemoryMiB      int
-	SoakNodeMemorySource   string
-	RequireNodeMemory      bool
-	WakeResumeCounter      func(ctx context.Context) (int64, error)
-	WaitForPoolReplenished func(ctx context.Context) error
-	TemplateID             string
-	EgressEchoHost         string
+	CacheEvictor            CacheEvictor
+	NodeIsolator            NodeIsolator
+	NodeResolver            NodeResolver
+	PublishWaiter           PublishWaiter
+	RolloutTrigger          RolloutTrigger
+	MetricsSnapshotter      MetricsSnapshotter
+	SoakLoadSampler         SoakLoadSampler
+	StepTelemetrySampler    StepTelemetrySampler
+	EgressScaleTelemetry    EgressScaleTelemetry
+	SoftReclaimOps          SoftReclaimOps
+	OOMBlastRadiusInspector func(ctx context.Context, fastletNS, fastletPodName, nodeName string) (*OOMBlastRadiusSnapshot, error)
+	NodeLiveSampler         func(nodeName string) (NodeLiveSample, bool)
+	ActiveSandboxReporter   func(count int)
+	SoakNodeMemoryMiB       int
+	SoakNodeMemorySource    string
+	RequireNodeMemory       bool
+	WakeResumeCounter       func(ctx context.Context) (int64, error)
+	WaitForPoolReplenished  func(ctx context.Context) error
+	TemplateID              string
+	EgressEchoHost          string
 }
 
 type benchHooksContextKey struct{}

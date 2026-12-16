@@ -663,7 +663,10 @@ func resolveTempPoolResources(primary *unstructured.Unstructured, spec SoftRecla
 	if maxSlots > 1000 && spec.MinSlots <= 1000 {
 		maxSlots = 1000
 		reqMiB = max(1, int(math.Ceil(float64(targetBudget)/float64(maxSlots))))
-		overcommitMem = float64(memMiB) / float64(reqMiB)
+		if reqMiB > memMiB {
+			reqMiB = memMiB
+		}
+		overcommitMem = math.Max(1.0, float64(memMiB)/float64(reqMiB))
 	}
 	return cpuStr, memMiB, cpuOvercommit, overcommitMem, maxSlots, maxSlots * reqMiB
 }
@@ -775,6 +778,9 @@ func (c *ClusterOps) InspectOOMBlastRadius(ctx context.Context, fastletNS, fastl
 					}
 					break
 				}
+			}
+			if snap.RuntimePodName == "" {
+				snap.Warnings = append(snap.Warnings, fmt.Sprintf("no running firecracker-runtime pod found on node %s", snap.NodeName))
 			}
 		} else {
 			snap.Warnings = append(snap.Warnings, fmt.Sprintf("list firecracker-runtime pods: %v", rtErr))
