@@ -32,26 +32,26 @@ import (
 )
 
 const (
-	defaultMixedDurationSecondsPerTier = 300
-	defaultMixedActiveRatio            = 0.50
-	defaultMixedBurstRatio             = 0.30
-	defaultMixedActiveCPUCores         = 0.20
-	defaultMixedActiveMemoryMiB        = 320
-	defaultMixedActiveDiskMiB          = 16
-	defaultMixedBurstCPUCores          = 1.25
-	defaultMixedBurstMemoryMiB         = 1024
-	defaultMixedBurstDiskMiB           = 64
-	defaultMixedBurstStressSeconds     = 5
-	defaultMixedBurstCooldownSeconds   = 3
-	defaultMixedBurstCreateConcurrency = 64
-	defaultMixedBatchCreateConcurrency = 64
-	defaultMixedMaxFailureRate         = 0.05
-	defaultMixedProbeSampleSize        = 8
-	defaultMixedProbeIntervalSeconds   = 3
-	defaultMixedEchoListenPort         = 18088
-	defaultMixedMinStateRootFreeGiB    = 10
-	defaultMixedReadinessPollMs        = 10
-	defaultMixedSandboxTimeoutSeconds  = 3600
+	defaultMixedDurationSecondsPerTier   = 300
+	defaultMixedActiveRatio              = 0.50
+	defaultMixedBurstRatio               = 0.30
+	defaultMixedActiveCPUCores           = 0.20
+	defaultMixedActiveMemoryMiB          = 320
+	defaultMixedActiveDiskMiB            = 16
+	defaultMixedBurstCPUCores            = 1.25
+	defaultMixedBurstMemoryMiB           = 1024
+	defaultMixedBurstDiskMiB             = 64
+	defaultMixedBurstStressSeconds       = 5
+	defaultMixedBurstCooldownSeconds     = 3
+	defaultMixedBurstCreateConcurrency   = 64
+	defaultMixedBatchCreateConcurrency   = 64
+	defaultMixedMaxFailureRate           = 0.05
+	defaultMixedProbeSampleSize          = 8
+	defaultMixedProbeIntervalSeconds     = 3
+	defaultMixedEchoListenPort           = 18088
+	defaultMixedMinStateRootFreeGiB      = 10
+	defaultMixedReadinessPollMs          = 10
+	defaultMixedSandboxTimeoutSeconds    = 3600
 	defaultMixedCreateCallTimeout        = 90 * time.Second
 	defaultMixedWaveTeardownTimeout      = 45 * time.Second
 	defaultMixedDrainTimeout             = 3 * time.Minute
@@ -100,31 +100,31 @@ type MixedWorkloadTierResult struct {
 	ResidentProbeTotal  int                 `json:"resident_probe_total"`
 	ResidentProbeFailed int                 `json:"resident_probe_failed"`
 
-	SteadyHostCPUPct         float64          `json:"steady_host_cpu_pct,omitempty"`
-	SteadyHostLoad1m         float64          `json:"steady_host_load1m,omitempty"`
-	SteadyMemAvailableMiB    float64          `json:"steady_mem_available_mib,omitempty"`
-	SteadyMemUsedDeltaMiB    float64          `json:"steady_mem_used_delta_mib,omitempty"`
-	SteadyFCPssTotalMiB      float64          `json:"steady_fc_pss_total_mib,omitempty"`
-	SteadyFCPssPerSbxMiB     float64          `json:"steady_fc_pss_per_sbx_mib,omitempty"`
-	MixedHostCPUMeanPct      float64          `json:"mixed_host_cpu_mean_pct,omitempty"`
-	MixedHostCPUPeakPct      float64          `json:"mixed_host_cpu_peak_pct,omitempty"`
-	MixedHostLoad1mPeak      float64          `json:"mixed_host_load1m_peak,omitempty"`
-	CPUPressureSomeAvg10Peak float64          `json:"cpu_psi_some_avg10_peak,omitempty"`
-	CPUPressureSomeAvg60Peak float64          `json:"cpu_psi_some_avg60_peak,omitempty"`
-	MemPressureFullAvg10Peak float64          `json:"mem_psi_full_avg10_peak,omitempty"`
-	MemPressureFullAvg60Peak float64          `json:"mem_psi_full_avg60_peak,omitempty"`
-	MemAvailableMinMiB       float64          `json:"mem_available_min_mib,omitempty"`
-	PeakMemUsedDeltaMiB      float64          `json:"peak_mem_used_delta_mib,omitempty"`
-	PeakFCPssTotalMiB        float64          `json:"peak_fc_pss_total_mib,omitempty"`
-	PeakFCPssPerSbxMiB       float64          `json:"peak_fc_pss_per_sbx_mib,omitempty"`
-	PeakFCRssPerSbxMiB       float64          `json:"peak_fc_rss_per_sbx_mib,omitempty"`
-	SlabPeakMiB              float64          `json:"slab_peak_mib,omitempty"`
-	SUnreclaimPeakMiB        float64          `json:"sunreclaim_peak_mib,omitempty"`
-	FastletDaemonCPUCores    float64          `json:"fastlet_daemon_cpu_cores,omitempty"`
-	PodLoad                  *EgressPhaseLoad `json:"pod_load,omitempty"`
-	UblkdRSSPeakMiB          float64          `json:"ublkd_rss_peak_mib,omitempty"`
-	ProxyRSSPeakMiB          float64          `json:"proxy_rss_peak_mib,omitempty"`
-	OutboundEchoRequests     int64            `json:"outbound_echo_requests,omitempty"`
+	SteadyHostCPUPct         float64             `json:"steady_host_cpu_pct,omitempty"`
+	SteadyHostLoad1m         float64             `json:"steady_host_load1m,omitempty"`
+	SteadyMemAvailableMiB    float64             `json:"steady_mem_available_mib,omitempty"`
+	SteadyMemUsedDeltaMiB    float64             `json:"steady_mem_used_delta_mib,omitempty"`
+	SteadyFCPssTotalMiB      float64             `json:"steady_fc_pss_total_mib,omitempty"`
+	SteadyFCPssPerSbxMiB     float64             `json:"steady_fc_pss_per_sbx_mib,omitempty"`
+	MixedHostCPUMeanPct      float64             `json:"mixed_host_cpu_mean_pct,omitempty"`
+	MixedHostCPUPeakPct      float64             `json:"mixed_host_cpu_peak_pct,omitempty"`
+	MixedHostLoad1mPeak      float64             `json:"mixed_host_load1m_peak,omitempty"`
+	CPUPressureSomeAvg10Peak float64             `json:"cpu_psi_some_avg10_peak,omitempty"`
+	CPUPressureSomeAvg60Peak float64             `json:"cpu_psi_some_avg60_peak,omitempty"`
+	MemPressureFullAvg10Peak float64             `json:"mem_psi_full_avg10_peak,omitempty"`
+	MemPressureFullAvg60Peak float64             `json:"mem_psi_full_avg60_peak,omitempty"`
+	MemAvailableMinMiB       float64             `json:"mem_available_min_mib,omitempty"`
+	PeakMemUsedDeltaMiB      float64             `json:"peak_mem_used_delta_mib,omitempty"`
+	PeakFCPssTotalMiB        float64             `json:"peak_fc_pss_total_mib,omitempty"`
+	PeakFCPssPerSbxMiB       float64             `json:"peak_fc_pss_per_sbx_mib,omitempty"`
+	PeakFCRssPerSbxMiB       float64             `json:"peak_fc_rss_per_sbx_mib,omitempty"`
+	SlabPeakMiB              float64             `json:"slab_peak_mib,omitempty"`
+	SUnreclaimPeakMiB        float64             `json:"sunreclaim_peak_mib,omitempty"`
+	FastletDaemonCPUCores    float64             `json:"fastlet_daemon_cpu_cores,omitempty"`
+	PodLoad                  *EgressPhaseLoad    `json:"pod_load,omitempty"`
+	UblkdRSSPeakMiB          float64             `json:"ublkd_rss_peak_mib,omitempty"`
+	ProxyRSSPeakMiB          float64             `json:"proxy_rss_peak_mib,omitempty"`
+	OutboundEchoRequests     int64               `json:"outbound_echo_requests,omitempty"`
 	MinStateRootFreeGiB      float64             `json:"min_stateroot_free_gib,omitempty"`
 	HostOOMKills             int64               `json:"host_oom_kills"`
 	PodCgroupOOMKills        int64               `json:"pod_cgroup_oom_kills"`
@@ -157,28 +157,29 @@ type MixedWorkloadTierResult struct {
 // MixedWorkloadOOMIsolationSummary aggregates Sandbox cgroup OOM kills, sibling daemon/host
 // survival verification, ResourceAware admission circuit-breaking, and post-OOM self-healing.
 type MixedWorkloadOOMIsolationSummary struct {
-	Enabled                  bool                    `json:"enabled"`
-	TempPoolName             string                  `json:"temp_pool_name,omitempty"`
-	OvercommitMemoryRatio    float64                 `json:"overcommit_memory_ratio"`
-	CgroupBudgetMiB          int                     `json:"cgroup_budget_mib"`
-	MaxSlots                 int                     `json:"max_slots"`
-	SandboxMemoryMiB         int                     `json:"sandbox_memory_mib"`
-	TotalSandboxCgroupOOMs   int64                   `json:"total_sandbox_cgroup_oom_kills"`
-	TotalSiblingDaemonOOMs   int64                   `json:"total_sibling_daemon_oom_kills"`
-	TotalPodOuterLocalOOMs   int64                   `json:"total_pod_outer_local_oom_kills"`
-	TotalHostVmstatOOMDelta  int64                   `json:"total_host_vmstat_oom_delta"`
-	TotalEscapedHostOOMs     int64                   `json:"total_escaped_host_oom_kills"`
-	TotalBurstExecFailed     int                     `json:"total_burst_exec_failed"`
-	TotalActiveOOMVictims    int                     `json:"total_active_oom_victims"`
-	TotalIdleOOMVictims      int                     `json:"total_idle_oom_victims"`
-	TotalDaemonRestarts      int32                   `json:"total_daemon_restarts"`
-	AllDaemonsHealthy        bool                    `json:"all_daemons_healthy"`
-	AdmissionBlockedObserved bool                    `json:"admission_blocked_observed"`
-	OOMGuardProbeAttempted   int                     `json:"oom_guard_probe_attempted"`
-	OOMGuardProbeRejected429 int                     `json:"oom_guard_probe_rejected_429"`
-	PostOOMProbesAttempted   int                     `json:"post_oom_probes_attempted"`
-	PostOOMProbesSucceeded   int                     `json:"post_oom_probes_succeeded"`
-	FinalBlastRadius         *OOMBlastRadiusSnapshot `json:"final_blast_radius,omitempty"`
+	Enabled                     bool                    `json:"enabled"`
+	TempPoolName                string                  `json:"temp_pool_name,omitempty"`
+	OvercommitMemoryRatio       float64                 `json:"overcommit_memory_ratio"`
+	CgroupBudgetMiB             int                     `json:"cgroup_budget_mib"`
+	MaxSlots                    int                     `json:"max_slots"`
+	SandboxMemoryMiB            int                     `json:"sandbox_memory_mib"`
+	TotalSandboxCgroupOOMEvents int64                   `json:"total_sandbox_cgroup_oom_events"`
+	TotalSandboxCgroupOOMs      int64                   `json:"total_sandbox_cgroup_oom_kills"`
+	TotalSiblingDaemonOOMs      int64                   `json:"total_sibling_daemon_oom_kills"`
+	TotalPodOuterLocalOOMs      int64                   `json:"total_pod_outer_local_oom_kills"`
+	TotalHostVmstatOOMDelta     int64                   `json:"total_host_vmstat_oom_delta"`
+	TotalEscapedHostOOMs        int64                   `json:"total_escaped_host_oom_kills"`
+	TotalBurstExecFailed        int                     `json:"total_burst_exec_failed"`
+	TotalActiveOOMVictims       int                     `json:"total_active_oom_victims"`
+	TotalIdleOOMVictims         int                     `json:"total_idle_oom_victims"`
+	TotalDaemonRestarts         int32                   `json:"total_daemon_restarts"`
+	AllDaemonsHealthy           bool                    `json:"all_daemons_healthy"`
+	AdmissionBlockedObserved    bool                    `json:"admission_blocked_observed"`
+	OOMGuardProbeAttempted      int                     `json:"oom_guard_probe_attempted"`
+	OOMGuardProbeRejected429    int                     `json:"oom_guard_probe_rejected_429"`
+	PostOOMProbesAttempted      int                     `json:"post_oom_probes_attempted"`
+	PostOOMProbesSucceeded      int                     `json:"post_oom_probes_succeeded"`
+	FinalBlastRadius            *OOMBlastRadiusSnapshot `json:"final_blast_radius,omitempty"`
 }
 
 // MixedWorkloadSuite runs a single-Fastlet realistic production workload mix:
@@ -285,10 +286,19 @@ func resolveMixedWorkloadSpec(rc RunContext, defaultOOMMode bool) profile.MixedW
 	}
 	if in.ActiveRatio > 0 || in.BurstRatio > 0 {
 		if in.ActiveRatio > 0 {
-			spec.ActiveRatio = in.ActiveRatio
+			spec.ActiveRatio = min(1.0, in.ActiveRatio)
 		}
 		if in.BurstRatio > 0 {
-			spec.BurstRatio = in.BurstRatio
+			spec.BurstRatio = min(1.0, in.BurstRatio)
+		}
+		if spec.ActiveRatio+spec.BurstRatio > 1.0 {
+			if in.ActiveRatio > 0 && in.BurstRatio == 0 {
+				spec.BurstRatio = math.Max(0, 1.0-spec.ActiveRatio)
+			} else if in.BurstRatio > 0 && in.ActiveRatio == 0 {
+				spec.ActiveRatio = math.Max(0, 1.0-spec.BurstRatio)
+			} else {
+				spec.BurstRatio = math.Max(0, 1.0-spec.ActiveRatio)
+			}
 		}
 	}
 	if in.ActiveCPUCores > 0 {
@@ -452,7 +462,7 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 
 	if useTempPool {
 		if hooks.SoftReclaimOps == nil {
-			return nil, nil, fmt.Errorf("mixed-workload custom memory budget / verifyOOMIsolation requires SoftReclaimOps cluster hook")
+			return nil, nil, fmt.Errorf("mixed-workload custom memory budget / verifyOomIsolation requires SoftReclaimOps cluster hook")
 		}
 		tplVCPUs := 2
 		tplMemMiB := 4096
@@ -538,7 +548,7 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 				"sandboxMemoryMiB", tempPool.SandboxMemoryMiB,
 				"overcommitMemoryRatio", ratio,
 				"maxSlots", tempPool.MaxSlots,
-				"verifyOOMIsolation", verifyOOM,
+				"verifyOomIsolation", verifyOOM,
 			)
 		}
 	} else if hooks.EgressScaleTelemetry != nil {
@@ -737,6 +747,9 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			break
 		}
 		tierStartedAt := time.Now()
+		// Capture tier-start blast-radius baseline before Step 1/2 resident ramp-up so any OOM
+		// during resident creation or steady stabilization is never hidden from tier deltas.
+		tierStartBlast := inspectBlastRadius(ctx)
 		targetActive := int(math.Round(float64(targetTotal) * spec.ActiveRatio))
 		targetBurst := int(math.Round(float64(targetTotal) * spec.BurstRatio))
 		if targetActive+targetBurst > targetTotal {
@@ -866,9 +879,9 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 
 		// 4. Sustained 5-10 minute mixed window: 70% resident base + repeated 30% dynamic burst waves.
 		podBeforeMixed := snapshotPod(ctx)
-		tierStartBlast := inspectBlastRadius(ctx)
 		var (
 			lastObservedSandboxOOMs int64
+			lastObservedPromOOMs    int64
 			peakCgroupMemMiB        float64
 			cgroupLimitMiB          float64
 			admissionRecoveryVals   []float64
@@ -881,6 +894,26 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			lastObservedSandboxOOMs = initialBlastSnap.SandboxCgroupOOMKills
 			cgroupLimitMiB = initialBlastSnap.SandboxCgroupLimitMiB
 		}
+		if useTempPool {
+			if preMixedBlast := inspectBlastRadius(ctx); preMixedBlast != nil {
+				lastObservedSandboxOOMs = preMixedBlast.SandboxCgroupOOMKills
+				if preMixedBlast.SandboxCgroupMemMiB > peakCgroupMemMiB {
+					peakCgroupMemMiB = preMixedBlast.SandboxCgroupMemMiB
+				}
+				if preMixedBlast.SandboxCgroupLimitMiB > 0 {
+					cgroupLimitMiB = preMixedBlast.SandboxCgroupLimitMiB
+				}
+			}
+			if fm0 := scrapeFastlet(ctx, false); fm0 != nil {
+				lastObservedPromOOMs = fm0.HostOOMEvents
+				if fm0.AggregateMemoryMiB > peakCgroupMemMiB {
+					peakCgroupMemMiB = fm0.AggregateMemoryMiB
+				}
+				if fm0.AggregateLimitMiB > 0 {
+					cgroupLimitMiB = fm0.AggregateLimitMiB
+				}
+			}
+		}
 		if tempPool != nil && cgroupLimitMiB <= 0 {
 			cgroupLimitMiB = float64(tempPool.BudgetMiB)
 		}
@@ -891,26 +924,26 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 
 		// Background 2-second single-node host telemetry observer (zero extra kubectl exec).
 		var (
-			obsMu              sync.Mutex
-			cpuSum             float64
-			cpuSamples         int
-			cpuPeak            float64
-			load1mPeak         float64
-			cpuPSI10Peak       float64
-			cpuPSI60Peak       float64
-			memPSI10Peak       float64
-			memPSI60Peak       float64
-			memAvailMin        float64
-			slabPeak           float64
-			sunreclaimPeak     float64
-			minStateRootGiB    float64
-			maxHostOOM         int64
-			maxCgroupOOM       int64
-			peakFCPssTotal     float64
-			peakFCPssPerSbx    float64
-			peakFCRssPerSbx    float64
-			ublkdRSSPeak       float64
-			proxyRSSPeak       float64
+			obsMu           sync.Mutex
+			cpuSum          float64
+			cpuSamples      int
+			cpuPeak         float64
+			load1mPeak      float64
+			cpuPSI10Peak    float64
+			cpuPSI60Peak    float64
+			memPSI10Peak    float64
+			memPSI60Peak    float64
+			memAvailMin     float64
+			slabPeak        float64
+			sunreclaimPeak  float64
+			minStateRootGiB float64
+			maxHostOOM      int64
+			maxCgroupOOM    int64
+			peakFCPssTotal  float64
+			peakFCPssPerSbx float64
+			peakFCRssPerSbx float64
+			ublkdRSSPeak    float64
+			proxyRSSPeak    float64
 		)
 		recordStepSnap := func(sn *StepTelemetrySnapshot) {
 			if sn == nil {
@@ -1284,7 +1317,18 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 					})
 					pCancel()
 					if pCr != nil && pCr.SandboxID != "" {
+						fleetMu.Lock()
+						inFlightBurstIDs[pCr.SandboxID] = struct{}{}
+						fleetMu.Unlock()
 						client.BestEffortDelete(pCr.SandboxID)
+						wCtx, wCancel := context.WithTimeout(context.Background(), 15*time.Second)
+						rem, _ := waitSandboxesDeleted(wCtx, client, []string{pCr.SandboxID}, 300*time.Millisecond)
+						wCancel()
+						if len(rem) == 0 {
+							fleetMu.Lock()
+							delete(inFlightBurstIDs, pCr.SandboxID)
+							fleetMu.Unlock()
+						}
 					}
 					if pErr != nil && (scaleIsHTTPStatus(pErr, http.StatusTooManyRequests) || (pCr != nil && pCr.Is429)) {
 						obsMu.Lock()
@@ -1330,19 +1374,42 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 					}()
 				}
 
+				execStartedAt := time.Now()
 				execTimeout := time.Duration(spec.BurstStressSeconds+45) * time.Second
+				// Wait at least BurstStressSeconds + grace before canceling waveExecCtx after an OOM so
+				// healthy burst VMs finish normally instead of being aborted as context_canceled victims.
+				oomCancelEarliest := execStartedAt.Add(time.Duration(spec.BurstStressSeconds+8) * time.Second)
 				waveExecCtx, waveExecCancel := context.WithTimeout(ctx, execTimeout)
 				execDone := make(chan struct{})
-				var watcherWG sync.WaitGroup
+				var (
+					watcherWG       sync.WaitGroup
+					watcherPromOOMs atomic.Int64
+				)
+				watcherPromOOMs.Store(lastObservedPromOOMs)
 				if useTempPool {
-					// Watch sandbox cgroup v2 oom_kill continuously while burst VMs hold memory so we
-					// can exercise the ResourceAware 429 circuit breaker while Fastlet is still BLOCKED,
-					// then abort dead TCP sockets of SIGKILLed MicroVMs shortly afterward.
+					// Poll Fastlet HTTP /metrics every 1s (zero pods/exec overhead) to observe
+					// AdmissionBlocked and HostOOMEvents deltas; only invoke inspectBlastRadius on
+					// confirmed OOM deltas (or as a throttled fallback if HTTP metrics are unavailable).
 					watcherWG.Add(1)
-					go func(prevOOMs int64) {
+					go func(prevPromOOMs, prevCgroupOOMs int64) {
 						defer watcherWG.Done()
 						tk := time.NewTicker(1 * time.Second)
 						defer tk.Stop()
+						scrapeMisses := 0
+						handleOOMDetected := func() {
+							if !waveGuardProbed.Load() {
+								runOOMGuardProbes(3500 * time.Millisecond)
+							}
+							cancelWait := time.Until(oomCancelEarliest)
+							if cancelWait < 1*time.Second {
+								cancelWait = 1 * time.Second
+							}
+							select {
+							case <-execDone:
+							case <-time.After(cancelWait):
+							}
+							waveExecCancel()
+						}
 						for {
 							select {
 							case <-execDone:
@@ -1350,18 +1417,8 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 							case <-waveExecCtx.Done():
 								return
 							case <-tk.C:
-								wb := inspectBlastRadius(ctx)
-								if wb != nil {
-									obsMu.Lock()
-									if wb.SandboxCgroupMemMiB > peakCgroupMemMiB {
-										peakCgroupMemMiB = wb.SandboxCgroupMemMiB
-									}
-									if wb.SandboxCgroupLimitMiB > 0 {
-										cgroupLimitMiB = wb.SandboxCgroupLimitMiB
-									}
-									obsMu.Unlock()
-								}
 								if fm := scrapeFastlet(ctx, false); fm != nil {
+									scrapeMisses = 0
 									obsMu.Lock()
 									if fm.AggregateMemoryMiB > peakCgroupMemMiB {
 										peakCgroupMemMiB = fm.AggregateMemoryMiB
@@ -1374,24 +1431,49 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 										waveAdmissionBlocked.Store(true)
 									}
 									obsMu.Unlock()
+									if fm.HostOOMEvents > watcherPromOOMs.Load() {
+										watcherPromOOMs.Store(fm.HostOOMEvents)
+									}
 									if verifyOOM && fm.AdmissionBlocked && !waveGuardProbed.Load() {
 										runOOMGuardProbes(1500 * time.Millisecond)
 									}
+									if fm.HostOOMEvents > prevPromOOMs {
+										if wb := inspectBlastRadius(ctx); wb != nil {
+											obsMu.Lock()
+											if wb.SandboxCgroupMemMiB > peakCgroupMemMiB {
+												peakCgroupMemMiB = wb.SandboxCgroupMemMiB
+											}
+											if wb.SandboxCgroupLimitMiB > 0 {
+												cgroupLimitMiB = wb.SandboxCgroupLimitMiB
+											}
+											obsMu.Unlock()
+										}
+										handleOOMDetected()
+										return
+									}
+									continue
 								}
-								if wb != nil && wb.SandboxCgroupOOMKills > prevOOMs {
-									if !waveGuardProbed.Load() {
-										runOOMGuardProbes(3500 * time.Millisecond)
+								scrapeMisses++
+								if scrapeMisses%3 != 1 {
+									continue
+								}
+								if wb := inspectBlastRadius(ctx); wb != nil {
+									obsMu.Lock()
+									if wb.SandboxCgroupMemMiB > peakCgroupMemMiB {
+										peakCgroupMemMiB = wb.SandboxCgroupMemMiB
 									}
-									select {
-									case <-execDone:
-									case <-time.After(1 * time.Second):
+									if wb.SandboxCgroupLimitMiB > 0 {
+										cgroupLimitMiB = wb.SandboxCgroupLimitMiB
 									}
-									waveExecCancel()
-									return
+									obsMu.Unlock()
+									if wb.SandboxCgroupOOMKills > prevCgroupOOMs {
+										handleOOMDetected()
+										return
+									}
 								}
 							}
 						}
-					}(lastObservedSandboxOOMs)
+					}(lastObservedPromOOMs, lastObservedSandboxOOMs)
 				}
 
 				execSem := make(chan struct{}, max(64, spec.BurstCreateConcurrency*4))
@@ -1421,14 +1503,32 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 							eRes, eErr = client.ExecCommandWithRetry(eCtx, t.execd, burstCmd, 2, 200*time.Millisecond)
 							eCancel()
 						}
-						if eErr != nil {
+						if eErr != nil || eRes == nil || (eRes.HasExit && eRes.ExitCode != 0) || !strings.Contains(eRes.Stdout, "burst-ok") {
+							errCode := scaleErrorCode(eErr)
+							stderrHead := scaleErrorStderrHead(eErr, 200)
+							if eErr == nil {
+								if eRes != nil && eRes.HasExit && eRes.ExitCode != 0 {
+									errCode = fmt.Sprintf("exit_%d", eRes.ExitCode)
+								} else {
+									errCode = "burst_marker_missing"
+								}
+								if eRes != nil {
+									stderrHead = strings.TrimSpace(eRes.Stderr)
+									if stderrHead == "" {
+										stderrHead = strings.TrimSpace(eRes.Stdout)
+									}
+									if len(stderrHead) > 200 {
+										stderrHead = stderrHead[:200]
+									}
+								}
+							}
 							execFail.Add(1)
 							rec.recordOp(OperationSample{
 								Operation:  fmt.Sprintf("mixed_burst_exec_%d", targetTotal),
 								SandboxID:  t.id,
 								Status:     "error",
-								ErrorCode:  scaleErrorCode(eErr),
-								StderrHead: scaleErrorStderrHead(eErr, 200),
+								ErrorCode:  errCode,
+								StderrHead: stderrHead,
 							})
 							return
 						}
@@ -1455,6 +1555,9 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 				watcherWG.Wait()
 				snapWG.Wait()
 
+				if observed := watcherPromOOMs.Load(); observed > lastObservedPromOOMs {
+					lastObservedPromOOMs = observed
+				}
 				tierRes.BurstExecAttempted += int(execAttempted.Load())
 				tierRes.BurstExecSucceeded += int(execSucc.Load())
 				tierRes.BurstExecFailed += int(execFail.Load())
@@ -1463,6 +1566,23 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			// Inspect Sandbox cgroup OOM kills and ResourceAware admission circuit-breaker before tearing down the wave.
 			var waveNewOOMs int64
 			if useTempPool && ctx.Err() == nil {
+				if fm := scrapeFastlet(ctx, false); fm != nil {
+					obsMu.Lock()
+					if fm.AggregateMemoryMiB > peakCgroupMemMiB {
+						peakCgroupMemMiB = fm.AggregateMemoryMiB
+					}
+					if fm.AggregateLimitMiB > 0 {
+						cgroupLimitMiB = fm.AggregateLimitMiB
+					}
+					if fm.AdmissionBlocked {
+						tierRes.AdmissionBlockedObserved = true
+						waveAdmissionBlocked.Store(true)
+					}
+					obsMu.Unlock()
+					if fm.HostOOMEvents > lastObservedPromOOMs {
+						lastObservedPromOOMs = fm.HostOOMEvents
+					}
+				}
 				if wb := inspectBlastRadius(ctx); wb != nil {
 					obsMu.Lock()
 					if wb.SandboxCgroupMemMiB > peakCgroupMemMiB {
@@ -1488,12 +1608,14 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 
 			// Concurrently destroy the 30% burst wave and measure teardown convergence before next wave.
 			waveTeardownFailed := false
+			var waveRecoveryStart time.Time
 			if len(waveCreated) > 0 {
 				waveIDs := make([]string, 0, len(waveCreated))
 				for _, bSbx := range waveCreated {
 					waveIDs = append(waveIDs, bSbx.id)
 				}
 				teardownStart := time.Now()
+				waveRecoveryStart = teardownStart
 				deleteSandboxesBestEffort(client, waveIDs, max(16, spec.BurstCreateConcurrency))
 				tdCtx, tdCancel := context.WithTimeout(ctx, defaultMixedWaveTeardownTimeout)
 				remaining, tdErr := waitSandboxesDeleted(tdCtx, client, waveIDs, 250*time.Millisecond)
@@ -1543,6 +1665,25 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			// sandboxes, wait for Fastlet ResourceAware admission to recover (BLOCKED -> OPEN), and
 			// replenish the 50/20 base before starting the next wave or tier.
 			if (waveNewOOMs > 0 || (useTempPool && waveAdmissionBlocked.Load())) && ctx.Err() == nil {
+				// Check immediately after burst teardown so we observe whether Fastlet already
+				// reopened during teardown (before the slower resident sweep) and only record an
+				// admission recovery when BLOCKED was actually observed in this wave.
+				sawBlockedInWave := waveAdmissionBlocked.Load()
+				recoveredOpen := false
+				var recoveredAt time.Time
+				if fm := scrapeFastlet(ctx, false); fm != nil {
+					if fm.AdmissionBlocked {
+						sawBlockedInWave = true
+						waveAdmissionBlocked.Store(true)
+						obsMu.Lock()
+						tierRes.AdmissionBlockedObserved = true
+						obsMu.Unlock()
+					} else if sawBlockedInWave {
+						recoveredOpen = true
+						recoveredAt = time.Now()
+					}
+				}
+
 				if waveNewOOMs > 0 {
 					fleetMu.Lock()
 					actCopy := append([]mixedResidentSandbox(nil), activeFleet...)
@@ -1563,32 +1704,47 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 					deadResidentIDs := append(deadActIDs, deadIdleIDs...)
 					if len(deadResidentIDs) > 0 {
 						deleteSandboxesBestEffort(client, deadResidentIDs, spec.BatchCreateConcurrency)
-						wCtx, wCancel := context.WithTimeout(ctx, 25*time.Second)
-						_, _ = waitSandboxesDeleted(wCtx, client, deadResidentIDs, 300*time.Millisecond)
+						wCtx, wCancel := context.WithTimeout(context.Background(), 25*time.Second)
+						remDead, _ := waitSandboxesDeleted(wCtx, client, deadResidentIDs, 300*time.Millisecond)
 						wCancel()
+						if len(remDead) > 0 {
+							fleetMu.Lock()
+							for _, id := range remDead {
+								inFlightBurstIDs[id] = struct{}{}
+							}
+							fleetMu.Unlock()
+						}
 					}
 				}
 
-				recStart := time.Now()
-				recDeadline := recStart.Add(35 * time.Second)
-				recoveredOpen := false
-				for {
-					fm := scrapeFastlet(ctx, false)
-					if fm != nil && !fm.AdmissionBlocked {
-						recoveredOpen = true
-						break
-					}
-					if fm != nil {
-						obsMu.Lock()
-						tierRes.AdmissionBlockedObserved = true
-						obsMu.Unlock()
-					}
-					if !time.Now().Before(recDeadline) || sleepWithContext(ctx, time.Second) != nil {
-						break
+				if sawBlockedInWave && !recoveredOpen {
+					recDeadline := time.Now().Add(35 * time.Second)
+					for {
+						fm := scrapeFastlet(ctx, false)
+						if fm != nil && !fm.AdmissionBlocked {
+							recoveredOpen = true
+							recoveredAt = time.Now()
+							break
+						}
+						if fm != nil {
+							obsMu.Lock()
+							tierRes.AdmissionBlockedObserved = true
+							obsMu.Unlock()
+						}
+						if !time.Now().Before(recDeadline) || sleepWithContext(ctx, time.Second) != nil {
+							break
+						}
 					}
 				}
-				if recoveredOpen {
-					recMs := msSince(recStart)
+				if sawBlockedInWave && recoveredOpen {
+					recOrigin := waveRecoveryStart
+					if recOrigin.IsZero() {
+						recOrigin = recoveredAt
+					}
+					recMs := float64(recoveredAt.Sub(recOrigin).Microseconds()) / 1000.0
+					if recMs < 0 {
+						recMs = 0
+					}
 					tierRes.AdmissionRecoveries++
 					rec.addLatency("oom_admission_recovery_ms", recMs)
 					admissionRecoveryVals = append(admissionRecoveryVals, recMs)
@@ -1761,7 +1917,13 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 				tierRes.PodOuterLocalOOMKills = max(0, tierEndBlast.PodOuterLocalOOMKills-baseSnap.PodOuterLocalOOMKills)
 				tierRes.HostOOMKills = max(0, tierEndBlast.HostVmstatOOMKills-baseSnap.HostVmstatOOMKills)
 				tierRes.PodCgroupOOMKills = tierRes.SandboxCgroupOOMKills
-				tierRes.EscapedHostOOMKills = max(0, tierRes.HostOOMKills-tierRes.SandboxCgroupOOMKills)
+				tierIsolatedOOMs := isolatedSandboxOOMKills(
+					tierRes.SandboxCgroupOOMEvents,
+					tierRes.SandboxCgroupOOMKills,
+					tierRes.SiblingDaemonOOMKills,
+					tierRes.PodOuterLocalOOMKills,
+				)
+				tierRes.EscapedHostOOMKills = max(0, tierRes.HostOOMKills-tierIsolatedOOMs)
 				if tierEndBlast.TotalRestarts >= baseSnap.TotalRestarts {
 					tierRes.DaemonRestarts = tierEndBlast.TotalRestarts - baseSnap.TotalRestarts
 				}
@@ -1771,9 +1933,16 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 				tierRes.SiblingDaemonOOMKills = tierEndBlast.SiblingContainerOOMKills
 				tierRes.PodOuterLocalOOMKills = tierEndBlast.PodOuterLocalOOMKills
 				tierRes.PodCgroupOOMKills = tierEndBlast.SandboxCgroupOOMKills
+				tierIsolatedOOMs := isolatedSandboxOOMKills(
+					tierRes.SandboxCgroupOOMEvents,
+					tierRes.SandboxCgroupOOMKills,
+					tierRes.SiblingDaemonOOMKills,
+					tierRes.PodOuterLocalOOMKills,
+				)
+				tierRes.EscapedHostOOMKills = max(0, tierRes.HostOOMKills-tierIsolatedOOMs)
 				tierRes.DaemonRestarts = tierEndBlast.TotalRestarts
 			}
-			tierRes.AllDaemonsHealthy = tierEndBlast.AllHealthy() && tierRes.DaemonRestarts == 0 && tierRes.SiblingDaemonOOMKills == 0 && tierRes.PodOuterLocalOOMKills == 0
+			tierRes.AllDaemonsHealthy = tierEndBlast.AllHealthy() && tierRes.DaemonRestarts == 0 && tierRes.SiblingDaemonOOMKills == 0 && tierRes.PodOuterLocalOOMKills == 0 && tierRes.EscapedHostOOMKills == 0
 		}
 
 		// Verify 100% post-OOM / post-saturation self-healing on fresh recovery sandboxes while the 70% resident fleet is still running.
@@ -1795,10 +1964,17 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			if egressEchoBase != "" {
 				postEchoURL = fmt.Sprintf("%s?wave=post-oom-%d&sbx=recovery", egressEchoBase, targetTotal)
 			}
-			att, succ, pingDist, execDist := runPostOOMRecoveryProbes(
+			att, succ, pingDist, execDist, unresolvedPostOOM := runPostOOMRecoveryProbes(
 				ctx, client, rec, templateID, baseImage, spec.PostOOMProbeCount,
 				spec, pollInterval, postEchoURL, createExtensions, targetTotal,
 			)
+			if len(unresolvedPostOOM) > 0 {
+				fleetMu.Lock()
+				for _, id := range unresolvedPostOOM {
+					inFlightBurstIDs[id] = struct{}{}
+				}
+				fleetMu.Unlock()
+			}
 			tierRes.PostOOMProbesAttempted = att
 			tierRes.PostOOMProbesSucceeded = succ
 			tierRes.PostOOMCreateFirstPing = pingDist
@@ -1843,6 +2019,13 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 				dCtx, dCancel := context.WithTimeout(ctx, defaultMixedDrainTimeout)
 				remaining, dErr := waitSandboxesDeleted(dCtx, client, drainIDs, 500*time.Millisecond)
 				dCancel()
+				if len(remaining) > 0 && ctx.Err() == nil {
+					// Retry DELETE once on any still-live sandboxes before aborting the ramp.
+					deleteSandboxesBestEffort(client, remaining, spec.BatchCreateConcurrency)
+					retryCtx, retryCancel := context.WithTimeout(ctx, 30*time.Second)
+					remaining, dErr = waitSandboxesDeleted(retryCtx, client, remaining, 500*time.Millisecond)
+					retryCancel()
+				}
 				remainingSet := make(map[string]struct{}, len(remaining))
 				for _, id := range remaining {
 					remainingSet[id] = struct{}{}
@@ -1856,14 +2039,27 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 					}
 				}
 				fleetMu.Unlock()
-				if dErr != nil && ctx.Err() == nil {
+				if (dErr != nil || len(remaining) > 0) && ctx.Err() == nil {
 					rec.recordOp(OperationSample{
 						Operation: fmt.Sprintf("mixed_drain_%d", targetTotal),
 						Status:    "error",
 						ErrorCode: "drain_timeout",
 					})
+					reason := fmt.Sprintf("tier %d drain did not converge (%d/%d sandboxes remained live)", targetTotal, len(remaining), len(drainIDs))
+					if rc.Logger != nil {
+						rc.Logger.Warn("mixed-workload tier drain did not fully converge before timeout; retaining unresolved IDs and aborting ramp",
+							"tier", targetTotal, "remaining", len(remaining), "total", len(drainIDs), "error", dErr)
+					}
+					tierRes.StoppedEarly = true
+					if tierRes.StopReason == "" {
+						tierRes.StopReason = reason
+					}
+					if !earlyStopped {
+						earlyStopped = true
+						stopReason = reason
+					}
 				}
-				if hooks.WaitForPoolReplenished != nil && len(isolatedNodes) == 0 && ctx.Err() == nil {
+				if hooks.WaitForPoolReplenished != nil && len(isolatedNodes) == 0 && ctx.Err() == nil && len(remaining) == 0 {
 					_ = hooks.WaitForPoolReplenished(ctx)
 				}
 				tierRes.DrainRecoverySeconds = time.Since(drainStart).Seconds()
@@ -1928,28 +2124,29 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 	}
 
 	var (
-		totalSandboxCgroupOOMs   int64
-		totalSiblingDaemonOOMs   int64
-		totalPodOuterLocalOOMs   int64
-		totalHostVmstatOOMDelta  int64
-		totalEscapedHostOOMs     int64
-		totalBurstExecFailed     int
-		totalActiveOOMVictims    int
-		totalIdleOOMVictims      int
-		totalDaemonRestarts      int32
-		admissionBlockedObserved bool
-		totalGuardAttempted      int
-		totalGuardRejected429    int
-		totalAdmissionRecoveries int
-		totalPostOOMAttempted    int
-		totalPostOOMSucceeded    int
+		totalSandboxCgroupOOMEvents int64
+		totalSandboxCgroupOOMs      int64
+		totalSiblingDaemonOOMs      int64
+		totalPodOuterLocalOOMs      int64
+		totalHostVmstatOOMDelta     int64
+		totalEscapedHostOOMs        int64
+		totalBurstExecFailed        int
+		totalActiveOOMVictims       int
+		totalIdleOOMVictims         int
+		totalDaemonRestarts         int32
+		admissionBlockedObserved    bool
+		totalGuardAttempted         int
+		totalGuardRejected429       int
+		totalAdmissionRecoveries    int
+		totalPostOOMAttempted       int
+		totalPostOOMSucceeded       int
 	)
 	if initialBlastSnap != nil && finalBlastSnap != nil {
+		totalSandboxCgroupOOMEvents = max(0, finalBlastSnap.SandboxCgroupOOMEvents-initialBlastSnap.SandboxCgroupOOMEvents)
 		totalSandboxCgroupOOMs = max(0, finalBlastSnap.SandboxCgroupOOMKills-initialBlastSnap.SandboxCgroupOOMKills)
 		totalSiblingDaemonOOMs = max(0, finalBlastSnap.SiblingContainerOOMKills-initialBlastSnap.SiblingContainerOOMKills)
 		totalPodOuterLocalOOMs = max(0, finalBlastSnap.PodOuterLocalOOMKills-initialBlastSnap.PodOuterLocalOOMKills)
 		totalHostVmstatOOMDelta = max(0, finalBlastSnap.HostVmstatOOMKills-initialBlastSnap.HostVmstatOOMKills)
-		totalEscapedHostOOMs = max(0, totalHostVmstatOOMDelta-totalSandboxCgroupOOMs)
 		if finalBlastSnap.TotalRestarts >= initialBlastSnap.TotalRestarts {
 			totalDaemonRestarts = finalBlastSnap.TotalRestarts - initialBlastSnap.TotalRestarts
 		}
@@ -1967,14 +2164,21 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 		totalPostOOMAttempted += tr.PostOOMProbesAttempted
 		totalPostOOMSucceeded += tr.PostOOMProbesSucceeded
 		if initialBlastSnap == nil || finalBlastSnap == nil {
+			totalSandboxCgroupOOMEvents += tr.SandboxCgroupOOMEvents
 			totalSandboxCgroupOOMs += tr.SandboxCgroupOOMKills
 			totalSiblingDaemonOOMs += tr.SiblingDaemonOOMKills
 			totalPodOuterLocalOOMs += tr.PodOuterLocalOOMKills
 			totalHostVmstatOOMDelta += tr.HostOOMKills
-			totalEscapedHostOOMs += tr.EscapedHostOOMKills
 			totalDaemonRestarts += tr.DaemonRestarts
 		}
 	}
+	isolatedSandboxOOMs := isolatedSandboxOOMKills(
+		totalSandboxCgroupOOMEvents,
+		totalSandboxCgroupOOMs,
+		totalSiblingDaemonOOMs,
+		totalPodOuterLocalOOMs,
+	)
+	totalEscapedHostOOMs = max(0, totalHostVmstatOOMDelta-isolatedSandboxOOMs)
 	allDaemonsHealthy := finalBlastSnap != nil && finalBlastSnap.AllHealthy() && totalDaemonRestarts == 0 && totalSiblingDaemonOOMs == 0 && totalPodOuterLocalOOMs == 0 && totalEscapedHostOOMs == 0
 
 	var failureReasons []string
@@ -1992,8 +2196,11 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 	}
 
 	if verifyOOM {
+		if totalSandboxCgroupOOMEvents <= 0 {
+			failureReasons = append(failureReasons, fmt.Sprintf("verifyOomIsolation expected >0 sandbox runtime cgroup memory.max OOM events (oom), observed 0 (oom_kill=%d)", totalSandboxCgroupOOMs))
+		}
 		if totalSandboxCgroupOOMs <= 0 {
-			failureReasons = append(failureReasons, "verifyOOMIsolation expected >0 sandbox runtime cgroup OOM kills, observed 0")
+			failureReasons = append(failureReasons, "verifyOomIsolation expected >0 sandbox runtime cgroup OOM kills, observed 0")
 		}
 		if totalSiblingDaemonOOMs > 0 {
 			failureReasons = append(failureReasons, fmt.Sprintf("blast-radius breach: sibling daemon container cgroup OOM kills = %d (expected 0)", totalSiblingDaemonOOMs))
@@ -2002,7 +2209,8 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			failureReasons = append(failureReasons, fmt.Sprintf("blast-radius breach: outer pod cgroup memory.max OOM kills = %d (expected 0)", totalPodOuterLocalOOMs))
 		}
 		if totalEscapedHostOOMs > 0 {
-			failureReasons = append(failureReasons, fmt.Sprintf("blast-radius breach: unintended non-sandbox host OOM kills = %d (host_vmstat=%d, sandbox_cgroup=%d)", totalEscapedHostOOMs, totalHostVmstatOOMDelta, totalSandboxCgroupOOMs))
+			failureReasons = append(failureReasons, fmt.Sprintf("blast-radius breach: unintended non-sandbox host OOM kills = %d (host_vmstat=%d, sandbox_cgroup_oom_events=%d, sandbox_cgroup_oom_kills=%d, isolated_credit=%d)",
+				totalEscapedHostOOMs, totalHostVmstatOOMDelta, totalSandboxCgroupOOMEvents, totalSandboxCgroupOOMs, isolatedSandboxOOMs))
 		}
 		if totalDaemonRestarts > 0 {
 			failureReasons = append(failureReasons, fmt.Sprintf("blast-radius breach: daemon container restarts = %d (expected 0)", totalDaemonRestarts))
@@ -2017,13 +2225,13 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			failureReasons = append(failureReasons, fmt.Sprintf("post-OOM self-healing failed: %d/%d recovery sandboxes passed create+ping+exec+egress", totalPostOOMSucceeded, totalPostOOMAttempted))
 		}
 		if !admissionBlockedObserved {
-			failureReasons = append(failureReasons, "verifyOOMIsolation expected ResourceAware admission circuit breaker to enter BLOCKED after OOM, but BLOCKED state was never observed")
+			failureReasons = append(failureReasons, "verifyOomIsolation expected ResourceAware admission circuit breaker to enter BLOCKED after OOM, but BLOCKED state was never observed")
 		}
 		if totalGuardAttempted == 0 || totalGuardRejected429 == 0 {
-			failureReasons = append(failureReasons, fmt.Sprintf("verifyOOMIsolation expected ResourceAware OOM circuit breaker to reject create probe with HTTP 429, observed %d/%d rejected", totalGuardRejected429, totalGuardAttempted))
+			failureReasons = append(failureReasons, fmt.Sprintf("verifyOomIsolation expected ResourceAware OOM circuit breaker to reject create probe with HTTP 429, observed %d/%d rejected", totalGuardRejected429, totalGuardAttempted))
 		}
 		if totalAdmissionRecoveries == 0 {
-			failureReasons = append(failureReasons, "verifyOOMIsolation expected ResourceAware admission circuit breaker to recover from BLOCKED to OPEN after teardown, observed 0 recoveries")
+			failureReasons = append(failureReasons, "verifyOomIsolation expected ResourceAware admission circuit breaker to recover from BLOCKED to OPEN after teardown, observed 0 recoveries")
 		}
 		for _, tr := range tierResults {
 			if tr.SandboxCgroupOOMKills == 0 && !tr.AdmissionBlockedObserved {
@@ -2053,8 +2261,9 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			}
 		}
 	} else {
-		if anyOOMDetected {
-			failureReasons = append(failureReasons, "host or pod cgroup OOM kill observed during mixed workload")
+		if anyOOMDetected || totalHostVmstatOOMDelta > 0 || totalSandboxCgroupOOMs > 0 || totalSiblingDaemonOOMs > 0 || totalPodOuterLocalOOMs > 0 {
+			failureReasons = append(failureReasons, fmt.Sprintf("host or pod cgroup OOM kill observed during mixed workload (host_vmstat=%d, sandbox_cgroup=%d, sibling=%d, pod_outer=%d)",
+				totalHostVmstatOOMDelta, totalSandboxCgroupOOMs, totalSiblingDaemonOOMs, totalPodOuterLocalOOMs))
 		}
 		for _, tr := range tierResults {
 			if tr.ReadyActive > 0 {
@@ -2120,25 +2329,26 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 	}
 	if useTempPool || verifyOOM {
 		oomSummary := MixedWorkloadOOMIsolationSummary{
-			Enabled:                  verifyOOM,
-			OvercommitMemoryRatio:    spec.OvercommitMemoryRatio,
-			CgroupBudgetMiB:          spec.TargetBudgetMiB,
-			TotalSandboxCgroupOOMs:   totalSandboxCgroupOOMs,
-			TotalSiblingDaemonOOMs:   totalSiblingDaemonOOMs,
-			TotalPodOuterLocalOOMs:   totalPodOuterLocalOOMs,
-			TotalHostVmstatOOMDelta:  totalHostVmstatOOMDelta,
-			TotalEscapedHostOOMs:     totalEscapedHostOOMs,
-			TotalBurstExecFailed:     totalBurstExecFailed,
-			TotalActiveOOMVictims:    totalActiveOOMVictims,
-			TotalIdleOOMVictims:      totalIdleOOMVictims,
-			TotalDaemonRestarts:      totalDaemonRestarts,
-			AllDaemonsHealthy:        allDaemonsHealthy,
-			AdmissionBlockedObserved: admissionBlockedObserved,
-			OOMGuardProbeAttempted:   totalGuardAttempted,
-			OOMGuardProbeRejected429: totalGuardRejected429,
-			PostOOMProbesAttempted:   totalPostOOMAttempted,
-			PostOOMProbesSucceeded:   totalPostOOMSucceeded,
-			FinalBlastRadius:         finalBlastSnap,
+			Enabled:                     verifyOOM,
+			OvercommitMemoryRatio:       spec.OvercommitMemoryRatio,
+			CgroupBudgetMiB:             spec.TargetBudgetMiB,
+			TotalSandboxCgroupOOMEvents: totalSandboxCgroupOOMEvents,
+			TotalSandboxCgroupOOMs:      totalSandboxCgroupOOMs,
+			TotalSiblingDaemonOOMs:      totalSiblingDaemonOOMs,
+			TotalPodOuterLocalOOMs:      totalPodOuterLocalOOMs,
+			TotalHostVmstatOOMDelta:     totalHostVmstatOOMDelta,
+			TotalEscapedHostOOMs:        totalEscapedHostOOMs,
+			TotalBurstExecFailed:        totalBurstExecFailed,
+			TotalActiveOOMVictims:       totalActiveOOMVictims,
+			TotalIdleOOMVictims:         totalIdleOOMVictims,
+			TotalDaemonRestarts:         totalDaemonRestarts,
+			AllDaemonsHealthy:           allDaemonsHealthy,
+			AdmissionBlockedObserved:    admissionBlockedObserved,
+			OOMGuardProbeAttempted:      totalGuardAttempted,
+			OOMGuardProbeRejected429:    totalGuardRejected429,
+			PostOOMProbesAttempted:      totalPostOOMAttempted,
+			PostOOMProbesSucceeded:      totalPostOOMSucceeded,
+			FinalBlastRadius:            finalBlastSnap,
 		}
 		if tempPool != nil {
 			oomSummary.TempPoolName = tempPool.PoolName
@@ -2153,8 +2363,8 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			}
 		}
 		extra["oom_isolation"] = oomSummary
-		if verifyOOM && totalSandboxCgroupOOMs > 0 {
-			extra["expected_sandbox_oom_kills"] = int(totalSandboxCgroupOOMs)
+		if verifyOOM && isolatedSandboxOOMs > 0 && totalEscapedHostOOMs == 0 {
+			extra["expected_sandbox_oom_kills"] = int(isolatedSandboxOOMs)
 		}
 	}
 	if len(failureReasons) > 0 {
@@ -2162,19 +2372,19 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 	}
 
 	res := &report.SuiteResult{
-		Name:               s.Name(),
-		Status:             status,
-		StartedAt:          startedAt,
-		DurationSeconds:    durationSec,
-		TotalOps:           rec.totalOps,
-		SucceededOps:       rec.succeededOps,
-		FailedOps:          rec.failedOps,
-		ThroughputRPS:      throughput,
-		Latencies:          latencies,
-		PromMetricDeltas:   tempPoolPromDiff,
-		Errors:             rec.errors,
-		ErrorSamples:       rec.errorSamples,
-		Extra:              extra,
+		Name:             s.Name(),
+		Status:           status,
+		StartedAt:        startedAt,
+		DurationSeconds:  durationSec,
+		TotalOps:         rec.totalOps,
+		SucceededOps:     rec.succeededOps,
+		FailedOps:        rec.failedOps,
+		ThroughputRPS:    throughput,
+		Latencies:        latencies,
+		PromMetricDeltas: tempPoolPromDiff,
+		Errors:           rec.errors,
+		ErrorSamples:     rec.errorSamples,
+		Extra:            extra,
 	}
 	return res, rec.samples, nil
 }
@@ -2430,9 +2640,9 @@ func runPostOOMRecoveryProbes(
 	egressURL string,
 	createExtensions map[string]string,
 	tierTotal int,
-) (attempted, succeeded int, createPingDist, execDist *report.LatencyDist) {
+) (attempted, succeeded int, createPingDist, execDist *report.LatencyDist, unresolvedIDs []string) {
 	if probeCount <= 0 {
-		return 0, 0, nil, nil
+		return 0, 0, nil, nil, nil
 	}
 	checkCmd := `echo post-oom-ok`
 	expectedMarker := "post-oom-ok"
@@ -2531,8 +2741,8 @@ func runPostOOMRecoveryProbes(
 
 	if len(idsToDel) > 0 {
 		deleteSandboxesBestEffort(client, idsToDel, max(8, probeCount))
-		wCtx, wCancel := context.WithTimeout(ctx, 45*time.Second)
-		_, _ = waitSandboxesDeleted(wCtx, client, idsToDel, 300*time.Millisecond)
+		wCtx, wCancel := context.WithTimeout(context.Background(), 45*time.Second)
+		unresolvedIDs, _ = waitSandboxesDeleted(wCtx, client, idsToDel, 300*time.Millisecond)
 		wCancel()
 	}
 	if len(pingVals) > 0 {
@@ -2543,7 +2753,19 @@ func runPostOOMRecoveryProbes(
 		d := report.ComputeLatencyDist(execVals)
 		execDist = &d
 	}
-	return probeCount, succ, createPingDist, execDist
+	return probeCount, succ, createPingDist, execDist, unresolvedIDs
+}
+
+// isolatedSandboxOOMKills returns how many sandbox cgroup OOM victims can be attributed
+// to fast-sandbox's own memory.max limit. A kill counts as isolated only when fast-sandbox's
+// limiting cgroup actually invoked the OOM killer (sandboxOOMEvents > 0) and neither the outer
+// Pod nor sibling daemon cgroups experienced OOM events; capping by sandboxOOMEvents ensures a
+// mixed wave containing both a sandbox-limit OOM and a global host OOM cannot exempt the host victim.
+func isolatedSandboxOOMKills(sandboxOOMEvents, sandboxOOMKills, siblingOOMKills, podOuterLocalOOMs int64) int64 {
+	if sandboxOOMEvents <= 0 || sandboxOOMKills <= 0 || siblingOOMKills > 0 || podOuterLocalOOMs > 0 {
+		return 0
+	}
+	return min(sandboxOOMKills, sandboxOOMEvents)
 }
 
 func countAliveActiveWorkers(ctx context.Context, client *BenchClient, fleet []mixedResidentSandbox, concurrency int) int {
@@ -2900,24 +3122,32 @@ if mem_mib > 0:
             idx += 1
         chunks.append(b)
         rem_mib -= cur_mib
-hold_until[0] = max(deadline, time.monotonic() + 2.0)
+stress_end = max(deadline, time.monotonic() + stress_sec)
+hold_until[0] = stress_end
 mem_done.set()
+egress_thr = None
 if egress_url:
-    for _ in range(3):
-        try:
-            with urllib.request.urlopen(egress_url, timeout=2) as resp:
-                _ = resp.read(64)
-        except Exception:
-            pass
+    def egress_worker():
+        for _ in range(3):
+            rem_win = stress_end - time.monotonic()
+            if rem_win <= 0:
+                break
+            try:
+                with urllib.request.urlopen(egress_url, timeout=max(0.5, min(2.0, rem_win))) as resp:
+                    _ = resp.read(64)
+            except Exception:
+                pass
+    egress_thr = threading.Thread(target=egress_worker, daemon=True)
+    egress_thr.start()
 threads = max(1, int(math.ceil(cpu_cores))) if cpu_cores > 0 else 1
 duty = min(1.0, cpu_cores / threads) if threads > 0 else 0.0
 def worker():
     slice_sec = 0.20
     while True:
         now = time.monotonic()
-        if now >= deadline:
+        if now >= stress_end:
             break
-        rem = min(slice_sec, deadline - now)
+        rem = min(slice_sec, stress_end - now)
         burn_for = rem * duty
         if burn_for > 0.001:
             b_end = time.monotonic() + burn_for
@@ -2925,9 +3155,9 @@ def worker():
                 # pbkdf2_hmac releases CPython's GIL inside OpenSSL C code for true multi-core load.
                 hashlib.pbkdf2_hmac("sha256", b"opensandbox", b"mixed-cpu-burn", 2000)
         sleep_for = rem - burn_for
-        if sleep_for > 0.002 and time.monotonic() < deadline:
-            time.sleep(min(sleep_for, max(0.0, deadline - time.monotonic())))
-if duty > 0.001 and time.monotonic() < deadline:
+        if sleep_for > 0.002 and time.monotonic() < stress_end:
+            time.sleep(min(sleep_for, max(0.0, stress_end - time.monotonic())))
+if duty > 0.001 and time.monotonic() < stress_end:
     ts = [threading.Thread(target=worker) for _ in range(threads)]
     for t in ts:
         t.start()
@@ -2936,8 +3166,10 @@ if duty > 0.001 and time.monotonic() < deadline:
             b[off] ^= 1
     for t in ts:
         t.join()
-elif time.monotonic() < deadline:
-    time.sleep(max(0.0, deadline - time.monotonic()))
+elif time.monotonic() < stress_end:
+    time.sleep(max(0.0, stress_end - time.monotonic()))
+if egress_thr is not None:
+    egress_thr.join(timeout=2.5)
 disk_thr.join(timeout=5.0)
 print("burst-ok")
 `

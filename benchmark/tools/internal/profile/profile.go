@@ -404,13 +404,13 @@ type MixedWorkloadSuiteSpec struct {
 	SkipSingleNodeIsolation bool     `yaml:"skipSingleNodeIsolation,omitempty" json:"skipSingleNodeIsolation,omitempty"`
 	OvercommitMemoryRatio   float64  `yaml:"overcommitMemoryRatio,omitempty" json:"overcommitMemoryRatio,omitempty"`
 	TargetBudgetMiB         int      `yaml:"targetBudgetMiB,omitempty" json:"targetBudgetMiB,omitempty"`
-	VerifyOOMIsolation      *bool    `yaml:"verifyOOMIsolation,omitempty" json:"verifyOOMIsolation,omitempty"`
+	VerifyOOMIsolation      *bool    `yaml:"verifyOomIsolation,omitempty" json:"verifyOomIsolation,omitempty"`
 	PostOOMProbeCount       int      `yaml:"postOomProbeCount,omitempty" json:"postOomProbeCount,omitempty"`
 	TraceSamplerArg         *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
 }
 
 // VerifyOOMIsolationEnabled reports whether Sandbox OOM blast-radius isolation
-// verification is enabled (falling back to defaultVal when verifyOOMIsolation is omitted).
+// verification is enabled (falling back to defaultVal when verifyOomIsolation is omitted).
 func (m *MixedWorkloadSuiteSpec) VerifyOOMIsolationEnabled(defaultVal bool) bool {
 	if m == nil || m.VerifyOOMIsolation == nil {
 		return defaultVal
@@ -1027,6 +1027,18 @@ func (p *BenchmarkProfile) Validate() error {
 		}
 		if mw.ActiveRatio+mw.BurstRatio > 1.000001 {
 			errs = append(errs, fmt.Errorf("suites.%s.activeRatio + burstRatio must be <= 1.0, got %v", suiteField, mw.ActiveRatio+mw.BurstRatio))
+		} else if mw.ActiveRatio > 0 || mw.BurstRatio > 0 {
+			effActive := mw.ActiveRatio
+			if effActive == 0 {
+				effActive = 0.50
+			}
+			effBurst := mw.BurstRatio
+			if effBurst == 0 {
+				effBurst = 0.30
+			}
+			if effActive+effBurst > 1.000001 {
+				errs = append(errs, fmt.Errorf("suites.%s effective activeRatio (%v) + burstRatio (%v) exceeds 1.0 after applying defaults; specify both ratios explicitly", suiteField, effActive, effBurst))
+			}
 		}
 		if mw.ActiveCPUCores < 0 {
 			errs = append(errs, fmt.Errorf("suites.%s.activeCpuCores must be >= 0, got %v", suiteField, mw.ActiveCPUCores))

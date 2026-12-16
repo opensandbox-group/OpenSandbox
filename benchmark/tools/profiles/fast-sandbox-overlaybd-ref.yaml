@@ -160,6 +160,6 @@ suites:
     durationSecondsPerTier: 300
     overcommitMemoryRatio: 32
     targetBudgetMiB: 102400
-    verifyOOMIsolation: true
+    verifyOomIsolation: true
     postOomProbeCount: 8
     traceSamplerArg: 0.02

@@ -851,54 +851,54 @@ func renderSoftMemoryReclaimMarkdown(b *strings.Builder, suiteNames []string, su
 }
 
 type mixedWorkloadTierView struct {
-	TargetTotal               int                `json:"target_total"`
-	TargetActive              int                `json:"target_active"`
-	TargetBurst               int                `json:"target_burst"`
-	TargetIdle                int                `json:"target_idle"`
-	ReadyActive               int                `json:"ready_active"`
-	ReadyIdle                 int                `json:"ready_idle"`
-	ActiveWorkersAliveEnd     int                `json:"active_workers_alive_end"`
-	DurationSeconds           float64            `json:"duration_seconds"`
-	WavesCompleted            int                `json:"waves_completed"`
-	BurstCreateAttempted      int                `json:"burst_create_attempted"`
-	BurstCreateSucceeded      int                `json:"burst_create_succeeded"`
-	BurstCreateFailed         int                `json:"burst_create_failed"`
-	BurstAdmission429         int                `json:"burst_admission_429"`
-	BurstWaveCreateMeanRPS    float64            `json:"burst_wave_create_mean_rps"`
-	BurstWaveCreatePeakRPS    float64            `json:"burst_wave_create_peak_rps"`
-	BurstCreateAPIAck         *LatencyDist       `json:"burst_create_api_ack"`
-	BurstCreateFirstPing      *LatencyDist       `json:"burst_create_first_ping"`
-	BurstEndpointResolveDelta *LatencyDist       `json:"burst_endpoint_resolve_delta"`
+	TargetTotal               int                  `json:"target_total"`
+	TargetActive              int                  `json:"target_active"`
+	TargetBurst               int                  `json:"target_burst"`
+	TargetIdle                int                  `json:"target_idle"`
+	ReadyActive               int                  `json:"ready_active"`
+	ReadyIdle                 int                  `json:"ready_idle"`
+	ActiveWorkersAliveEnd     int                  `json:"active_workers_alive_end"`
+	DurationSeconds           float64              `json:"duration_seconds"`
+	WavesCompleted            int                  `json:"waves_completed"`
+	BurstCreateAttempted      int                  `json:"burst_create_attempted"`
+	BurstCreateSucceeded      int                  `json:"burst_create_succeeded"`
+	BurstCreateFailed         int                  `json:"burst_create_failed"`
+	BurstAdmission429         int                  `json:"burst_admission_429"`
+	BurstWaveCreateMeanRPS    float64              `json:"burst_wave_create_mean_rps"`
+	BurstWaveCreatePeakRPS    float64              `json:"burst_wave_create_peak_rps"`
+	BurstCreateAPIAck         *LatencyDist         `json:"burst_create_api_ack"`
+	BurstCreateFirstPing      *LatencyDist         `json:"burst_create_first_ping"`
+	BurstEndpointResolveDelta *LatencyDist         `json:"burst_endpoint_resolve_delta"`
 	BurstExecAttempted        int                  `json:"burst_exec_attempted"`
 	BurstExecSucceeded        int                  `json:"burst_exec_succeeded"`
 	BurstExecFailed           int                  `json:"burst_exec_failed"`
 	BurstExecLatency          *LatencyDist         `json:"burst_exec_latency"`
-	BurstWaveTeardown         *LatencyDist       `json:"burst_wave_teardown_ms"`
-	SteadyActiveExec          *LatencyDist       `json:"steady_active_exec"`
-	MixedActiveExec           *LatencyDist       `json:"mixed_active_exec"`
-	ActiveExecP99Ratio        float64            `json:"active_exec_p99_ratio"`
-	SteadyActivePing          *LatencyDist       `json:"steady_active_ping"`
-	MixedActivePing           *LatencyDist       `json:"mixed_active_ping"`
-	SteadyIdlePing            *LatencyDist       `json:"steady_idle_ping"`
-	MixedIdlePing             *LatencyDist       `json:"mixed_idle_ping"`
-	IdlePingP99Ratio          float64            `json:"idle_ping_p99_ratio"`
-	ResidentProbeTotal        int                `json:"resident_probe_total"`
-	ResidentProbeFailed       int                `json:"resident_probe_failed"`
-	SteadyHostCPUPct          float64            `json:"steady_host_cpu_pct"`
-	SteadyMemUsedDeltaMiB     float64            `json:"steady_mem_used_delta_mib"`
-	MixedHostCPUMeanPct       float64            `json:"mixed_host_cpu_mean_pct"`
-	MixedHostCPUPeakPct       float64            `json:"mixed_host_cpu_peak_pct"`
-	MixedHostLoad1mPeak       float64            `json:"mixed_host_load1m_peak"`
-	CPUPressureSomeAvg10Peak  float64            `json:"cpu_psi_some_avg10_peak"`
-	MemPressureFullAvg10Peak  float64            `json:"mem_psi_full_avg10_peak"`
-	MemAvailableMinMiB        float64            `json:"mem_available_min_mib"`
-	PeakMemUsedDeltaMiB       float64            `json:"peak_mem_used_delta_mib"`
+	BurstWaveTeardown         *LatencyDist         `json:"burst_wave_teardown_ms"`
+	SteadyActiveExec          *LatencyDist         `json:"steady_active_exec"`
+	MixedActiveExec           *LatencyDist         `json:"mixed_active_exec"`
+	ActiveExecP99Ratio        float64              `json:"active_exec_p99_ratio"`
+	SteadyActivePing          *LatencyDist         `json:"steady_active_ping"`
+	MixedActivePing           *LatencyDist         `json:"mixed_active_ping"`
+	SteadyIdlePing            *LatencyDist         `json:"steady_idle_ping"`
+	MixedIdlePing             *LatencyDist         `json:"mixed_idle_ping"`
+	IdlePingP99Ratio          float64              `json:"idle_ping_p99_ratio"`
+	ResidentProbeTotal        int                  `json:"resident_probe_total"`
+	ResidentProbeFailed       int                  `json:"resident_probe_failed"`
+	SteadyHostCPUPct          float64              `json:"steady_host_cpu_pct"`
+	SteadyMemUsedDeltaMiB     float64              `json:"steady_mem_used_delta_mib"`
+	MixedHostCPUMeanPct       float64              `json:"mixed_host_cpu_mean_pct"`
+	MixedHostCPUPeakPct       float64              `json:"mixed_host_cpu_peak_pct"`
+	MixedHostLoad1mPeak       float64              `json:"mixed_host_load1m_peak"`
+	CPUPressureSomeAvg10Peak  float64              `json:"cpu_psi_some_avg10_peak"`
+	MemPressureFullAvg10Peak  float64              `json:"mem_psi_full_avg10_peak"`
+	MemAvailableMinMiB        float64              `json:"mem_available_min_mib"`
+	PeakMemUsedDeltaMiB       float64              `json:"peak_mem_used_delta_mib"`
 	PeakFCPssTotalMiB         float64              `json:"peak_fc_pss_total_mib"`
 	PeakFCPssPerSbxMiB        float64              `json:"peak_fc_pss_per_sbx_mib"`
 	FastletDaemonCPUCores     float64              `json:"fastlet_daemon_cpu_cores"`
 	PodLoad                   *egressScaleLoadView `json:"pod_load"`
 	UblkdRSSPeakMiB           float64              `json:"ublkd_rss_peak_mib"`
-	ProxyRSSPeakMiB           float64            `json:"proxy_rss_peak_mib"`
+	ProxyRSSPeakMiB           float64              `json:"proxy_rss_peak_mib"`
 	OutboundEchoRequests      int64                `json:"outbound_echo_requests"`
 	HostOOMKills              int64                `json:"host_oom_kills"`
 	PodCgroupOOMKills         int64                `json:"pod_cgroup_oom_kills"`
@@ -925,27 +925,28 @@ type mixedWorkloadTierView struct {
 }
 
 type mixedOOMIsolationView struct {
-	Enabled                  bool    `json:"enabled"`
-	TempPoolName             string  `json:"temp_pool_name"`
-	OvercommitMemoryRatio    float64 `json:"overcommit_memory_ratio"`
-	CgroupBudgetMiB          int     `json:"cgroup_budget_mib"`
-	MaxSlots                 int     `json:"max_slots"`
-	SandboxMemoryMiB         int     `json:"sandbox_memory_mib"`
-	TotalSandboxCgroupOOMs   int64   `json:"total_sandbox_cgroup_oom_kills"`
-	TotalSiblingDaemonOOMs   int64   `json:"total_sibling_daemon_oom_kills"`
-	TotalPodOuterLocalOOMs   int64   `json:"total_pod_outer_local_oom_kills"`
-	TotalHostVmstatOOMDelta  int64   `json:"total_host_vmstat_oom_delta"`
-	TotalEscapedHostOOMs     int64   `json:"total_escaped_host_oom_kills"`
-	TotalBurstExecFailed     int     `json:"total_burst_exec_failed"`
-	TotalActiveOOMVictims    int     `json:"total_active_oom_victims"`
-	TotalIdleOOMVictims      int     `json:"total_idle_oom_victims"`
-	TotalDaemonRestarts      int32   `json:"total_daemon_restarts"`
-	AllDaemonsHealthy        bool    `json:"all_daemons_healthy"`
-	AdmissionBlockedObserved bool    `json:"admission_blocked_observed"`
-	OOMGuardProbeAttempted   int     `json:"oom_guard_probe_attempted"`
-	OOMGuardProbeRejected429 int     `json:"oom_guard_probe_rejected_429"`
-	PostOOMProbesAttempted   int     `json:"post_oom_probes_attempted"`
-	PostOOMProbesSucceeded   int     `json:"post_oom_probes_succeeded"`
+	Enabled                     bool    `json:"enabled"`
+	TempPoolName                string  `json:"temp_pool_name"`
+	OvercommitMemoryRatio       float64 `json:"overcommit_memory_ratio"`
+	CgroupBudgetMiB             int     `json:"cgroup_budget_mib"`
+	MaxSlots                    int     `json:"max_slots"`
+	SandboxMemoryMiB            int     `json:"sandbox_memory_mib"`
+	TotalSandboxCgroupOOMEvents int64   `json:"total_sandbox_cgroup_oom_events"`
+	TotalSandboxCgroupOOMs      int64   `json:"total_sandbox_cgroup_oom_kills"`
+	TotalSiblingDaemonOOMs      int64   `json:"total_sibling_daemon_oom_kills"`
+	TotalPodOuterLocalOOMs      int64   `json:"total_pod_outer_local_oom_kills"`
+	TotalHostVmstatOOMDelta     int64   `json:"total_host_vmstat_oom_delta"`
+	TotalEscapedHostOOMs        int64   `json:"total_escaped_host_oom_kills"`
+	TotalBurstExecFailed        int     `json:"total_burst_exec_failed"`
+	TotalActiveOOMVictims       int     `json:"total_active_oom_victims"`
+	TotalIdleOOMVictims         int     `json:"total_idle_oom_victims"`
+	TotalDaemonRestarts         int32   `json:"total_daemon_restarts"`
+	AllDaemonsHealthy           bool    `json:"all_daemons_healthy"`
+	AdmissionBlockedObserved    bool    `json:"admission_blocked_observed"`
+	OOMGuardProbeAttempted      int     `json:"oom_guard_probe_attempted"`
+	OOMGuardProbeRejected429    int     `json:"oom_guard_probe_rejected_429"`
+	PostOOMProbesAttempted      int     `json:"post_oom_probes_attempted"`
+	PostOOMProbesSucceeded      int     `json:"post_oom_probes_succeeded"`
 }
 
 func extraRatioPercent(extra map[string]any, key string) (int, bool) {
@@ -1068,8 +1069,8 @@ func renderMixedWorkloadMarkdown(b *strings.Builder, suiteNames []string, suites
 			b.WriteString("#### Sandbox OOM Isolation, Daemon Blast-Radius & Self-Healing\n\n")
 			fmt.Fprintf(b, "- **Cgroup Budget & Overcommit**: pool `%s`, `memory.max = %.1f GiB` (`%d MiB`, `%d` slots × `%d MiB` sandbox @ `%.1fx` memory overcommit)\n",
 				oomView.TempPoolName, float64(oomView.CgroupBudgetMiB)/1024.0, oomView.CgroupBudgetMiB, oomView.MaxSlots, oomView.SandboxMemoryMiB, oomView.OvercommitMemoryRatio)
-			fmt.Fprintf(b, "- **Blast-Radius Verdict**: sandbox cgroup OOM kills = `%d`, sibling daemon (`fastlet`/`egress`/`fastlet-proxy`) OOM kills = `%d`, outer pod OOM kills = `%d`, escaped non-sandbox host OOM kills = `%d`, daemon restarts = `%d`, all daemons & host healthy = `%v`\n\n",
-				oomView.TotalSandboxCgroupOOMs, oomView.TotalSiblingDaemonOOMs, oomView.TotalPodOuterLocalOOMs, oomView.TotalEscapedHostOOMs, oomView.TotalDaemonRestarts, oomView.AllDaemonsHealthy)
+			fmt.Fprintf(b, "- **Blast-Radius Verdict**: sandbox cgroup OOM kills = `%d` (`oom` source events = `%d`), sibling daemon (`fastlet`/`egress`/`fastlet-proxy`) OOM kills = `%d`, outer pod OOM kills = `%d`, escaped non-sandbox host OOM kills = `%d`, daemon restarts = `%d`, all daemons & host healthy = `%v`\n\n",
+				oomView.TotalSandboxCgroupOOMs, oomView.TotalSandboxCgroupOOMEvents, oomView.TotalSiblingDaemonOOMs, oomView.TotalPodOuterLocalOOMs, oomView.TotalEscapedHostOOMs, oomView.TotalDaemonRestarts, oomView.AllDaemonsHealthy)
 
 			b.WriteString("| Tier N | Cgroup Peak / Limit (GiB) | OOM Waves | Sandbox Cgroup OOMs | Victims (Burst / Active / Idle) | Daemon & Host Escape (Sib / Host / Restarts) | ResourceAware Blocked / 429 Probe | Admission Recovery P50/P99 (ms) | Post-OOM Self-Heal OK (Ping / Exec+Egress P50/P99 ms) |\n")
 			b.WriteString("|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
