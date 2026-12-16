@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -78,7 +79,12 @@ func main() {
 		log.Fatal(err)
 	}
 
-	ctx := signals.NewContext()
+	sigCtx := signals.NewContext()
+	// Providers, publishers and the proxy run on their own context, canceled only
+	// after the server has drained, so requests admitted before the signal can
+	// still resolve routes and wake sandboxes.
+	ctx, stopComponents := context.WithCancel(context.WithoutCancel(sigCtx))
+	defer stopComponents()
 	ctx = withLogger(ctx, flag.LogLevel)
 	providerType := sandbox.ProviderType(flag.ProviderType)
 
@@ -208,9 +214,75 @@ func main() {
 	)
 	handler := newIngressHandler(reverseProxy, networkReadiness)
 
-	if err := newIngressServer(fmt.Sprintf(":%v", flag.Port), handler, flag.H2CEnabled).ListenAndServe(); err != nil {
+	server := newIngressServer(fmt.Sprintf(":%v", flag.Port), handler, flag.H2CEnabled)
+	if err := listenAndServeUntilDone(sigCtx, server, shutdownDrainTimeout); err != nil {
 		log.Panicf("Error starting http server: %v", err)
 	}
+	stopComponents()
+}
+
+func listenAndServeUntilDone(ctx context.Context, server *http.Server, drainTimeout time.Duration) error {
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		return err
+	}
+	return serveUntilDone(ctx, server, listener, drainTimeout)
+}
+
+// shutdownDrainTimeout bounds how long a stopping gateway waits for in-flight
+// requests. With the 5s telemetry flush it stays inside the default 30s
+// Kubernetes termination grace period.
+const shutdownDrainTimeout = 20 * time.Second
+
+// serveUntilDone serves on listener until ctx is done, then stops accepting
+// connections, closes idle keep-alive connections, and waits up to drainTimeout
+// for in-flight requests before closing the rest. http.Server.Shutdown does not
+// track hijacked connections, so handlers are counted as well: WebSocket relays
+// get the same deadline and end when the process exits after it.
+func serveUntilDone(ctx context.Context, server *http.Server, listener net.Listener, drainTimeout time.Duration) error {
+	var handlers sync.WaitGroup
+	next := server.Handler
+	if next == nil {
+		next = http.DefaultServeMux
+	}
+	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.Add(1)
+		defer handlers.Done()
+		next.ServeHTTP(w, r)
+	})
+
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.Serve(listener) }()
+
+	select {
+	case err := <-serveErr:
+		return err
+	case <-ctx.Done():
+	}
+
+	log.Printf("ingress: shutdown signal received, draining in-flight requests for up to %s", drainTimeout)
+	drainCtx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+	defer cancel()
+	if err := server.Shutdown(drainCtx); err != nil {
+		log.Printf("ingress: drain did not finish, closing remaining connections: %v", err)
+		_ = server.Close()
+	} else {
+		// Shutdown has stopped new requests; wait for hijacked handlers too.
+		handlersDone := make(chan struct{})
+		go func() {
+			handlers.Wait()
+			close(handlersDone)
+		}()
+		select {
+		case <-handlersDone:
+		case <-drainCtx.Done():
+			log.Printf("ingress: drain deadline reached with hijacked connections still open")
+		}
+	}
+	if err := <-serveErr; !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
 }
 
 // newIngressServer serves cleartext HTTP/1.1 (including WebSocket upgrades)
