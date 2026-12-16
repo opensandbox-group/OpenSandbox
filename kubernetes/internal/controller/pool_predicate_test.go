@@ -25,6 +25,27 @@ import (
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 )
 
+func TestPoolUpdateDetectsSameNameReplacement(t *testing.T) {
+	old := &sandboxv1alpha1.Pool{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "warm", UID: "old", Generation: 1},
+	}
+	updated := old.DeepCopy()
+	updated.Status.Available = 1
+	e := event.UpdateEvent{ObjectOld: old, ObjectNew: updated}
+	if shouldReconcilePoolUpdate(e) {
+		t.Error("status-only update should be filtered")
+	}
+	updated.Generation++
+	if !shouldReconcilePoolUpdate(e) {
+		t.Error("a generation change should enqueue the Pool")
+	}
+	updated.Generation = old.Generation
+	updated.UID = "replacement"
+	if !shouldReconcilePoolUpdate(e) {
+		t.Error("a replacement with the same generation should enqueue the Pool")
+	}
+}
+
 // TestPoolBatchSandboxUpdateReplicas verifies replicas are compared by value:
 // equal values at different addresses do not trigger, value changes trigger,
 // nil on both sides does not trigger, and both directions between nil and an

@@ -1094,6 +1094,8 @@ class TestSandboxMetrics:
             cpu_nr_throttled=0,
             workload_cpu_nr_throttled=5,
             workload_cpu_throttled_usec=100,
+            cpu_some_pressure_avg10=0,
+            io_full_pressure_avg10=7.25,
         )
 
         result = _invoke(runner, ["sandbox", "metrics", "sb-1", "-o", fmt], sandbox=mock_sb)
@@ -1104,6 +1106,9 @@ class TestSandboxMetrics:
         assert data["workload_cpu_nr_throttled"] == 5
         assert data["workload_cpu_throttled_usec"] == 100
         assert "cpu_throttled_usec" not in data
+        assert data["cpu_some_pressure_avg10"] == 0
+        assert "mem_full_pressure_avg10" not in data
+        assert data["io_full_pressure_avg10"] == 7.25
 
     @pytest.mark.parametrize("fmt", ["json", "yaml", "raw", "table"])
     def test_metrics_watch_streams_samples(self, runner: CliRunner, fmt: str) -> None:
@@ -1112,7 +1117,8 @@ class TestSandboxMetrics:
                 self.lines = [
                     'data: {"cpu_count": 2, "cpu_used_pct": 12.5, "mem_total_mib": 1024, "mem_used_mib": 256, "timestamp": 1710000000000}',
                     "",
-                    'data: {"cpu_count": 2, "cpu_used_pct": 18.0, "mem_total_mib": 1024, "mem_used_mib": 300, "timestamp": 1710000001000, "cpu_nr_throttled": 0, "cpu_throttled_usec": 0, "workload_cpu_nr_throttled": 5, "workload_cpu_throttled_usec": 100}',
+                    'data: {"cpu_count": 2, "cpu_used_pct": 18.0, "mem_total_mib": 1024, "mem_used_mib": 300, "timestamp": 1710000001000, "cpu_nr_throttled": 0, "cpu_throttled_usec": 0, "workload_cpu_nr_throttled": 5, "workload_cpu_throttled_usec": 100, "cpu_some_pressure_avg10": 0, "io_full_pressure_avg10": 7.25}',
+                    '{"cpu_count": 2, "cpu_used_pct": 18.0, "mem_total_mib": 1024, "mem_used_mib": 300, "timestamp": 1710000002000, "cpu_some_pressure_avg10": 8.5, "mem_full_pressure_avg10": 4.25, "io_full_pressure_avg10": 3.125}',
                 ]
 
             def __enter__(self) -> _FakeResponse:
@@ -1140,29 +1146,40 @@ class TestSandboxMetrics:
             assert result.output.splitlines() == [
                 "[2024-03-09T16:00:00+00:00] cpu=12.50% cores=2 mem=256.00/1024.00MiB",
                 "[2024-03-09T16:00:01+00:00] cpu=18.00% cores=2 mem=300.00/1024.00MiB",
+                "[2024-03-09T16:00:02+00:00] cpu=18.00% cores=2 mem=300.00/1024.00MiB",
             ]
             return
         if fmt == "yaml":
             samples = list(yaml.safe_load_all(result.output))
-            assert [sample["timestamp"] for sample in samples] == [1710000000000, 1710000001000]
+            assert [sample["timestamp"] for sample in samples] == [1710000000000, 1710000001000, 1710000002000]
             assert samples[1]["cpu_nr_throttled"] == 0
             assert samples[1]["workload_cpu_throttled_usec"] == 100
+            assert samples[1]["cpu_some_pressure_avg10"] == 0
+            assert "mem_full_pressure_avg10" not in samples[1]
+            assert samples[2]["mem_full_pressure_avg10"] == 4.25
             return
 
         lines = [json.loads(line) for line in result.output.strip().splitlines()]
-        assert len(lines) == 2
+        assert len(lines) == 3
         assert lines[0]["cpu_used_percentage"] == 12.5
         assert lines[0].keys().isdisjoint({
             "cpu_nr_throttled",
             "cpu_throttled_usec",
             "workload_cpu_nr_throttled",
             "workload_cpu_throttled_usec",
+            "cpu_some_pressure_avg10",
+            "mem_full_pressure_avg10",
+            "io_full_pressure_avg10",
         })
         assert lines[1]["memory_used_in_mib"] == 300
         assert lines[1]["cpu_nr_throttled"] == 0
         assert lines[1]["cpu_throttled_usec"] == 0
         assert lines[1]["workload_cpu_nr_throttled"] == 5
         assert lines[1]["workload_cpu_throttled_usec"] == 100
+        assert lines[1]["cpu_some_pressure_avg10"] == 0
+        assert "mem_full_pressure_avg10" not in lines[1]
+        assert lines[1]["io_full_pressure_avg10"] == 7.25
+        assert lines[2]["mem_full_pressure_avg10"] == 4.25
 
 
 class TestSandboxEndpoint:
@@ -1238,6 +1255,25 @@ class TestFileCat:
         mock_sb.files.read_file.assert_called_once_with("/etc/hostname", encoding="utf-8")
 
 
+@pytest.mark.parametrize("command", ["write", "mkdir", "chmod"])
+@pytest.mark.parametrize("mode", ["0899", "-1", "10000", "6_44", "abc", ""])
+def test_invalid_file_mode_fails_before_reading_or_connecting(command: str, mode: str) -> None:
+    with (
+        patch("opensandbox_cli.main.resolve_config", return_value={}),
+        patch("opensandbox_cli.main.ClientContext.connect_sandbox") as connect,
+    ):
+        result = CliRunner(echo_stdin=True).invoke(
+            cli, ["file", command, "sb-1", "/tmp/test", "--mode", mode], input="unread payload"
+        )
+
+    assert result.exit_code == 2
+    assert "Invalid value for '--mode'" in result.output
+    assert "octal" in result.output
+    assert "unread payload" not in result.output
+    connect.assert_not_called()
+    assert not connect.return_value.files.mock_calls
+
+
 class TestFileWrite:
     def test_write_with_content_flag(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
@@ -1248,18 +1284,21 @@ class TestFileWrite:
         )
         assert result.exit_code == 0
         assert "Written" in result.output
-        mock_sb.files.write_file.assert_called_once()
+        mock_sb.files.write_file.assert_called_once_with(
+            "/tmp/test.txt", "content here", encoding="utf-8"
+        )
 
-    def test_write_parses_permission_mode(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize(("mode", "expected"), [("644", 644), ("0644", 644), ("0", 0)])
+    def test_write_parses_permission_mode(self, runner: CliRunner, mode: str, expected: int) -> None:
         mock_sb = MagicMock()
         result = _invoke(
             runner,
-            ["file", "write", "sb-1", "/tmp/test.txt", "-c", "content here", "--mode", "644"],
+            ["file", "write", "sb-1", "/tmp/test.txt", "-c", "content here", "--mode", mode],
             sandbox=mock_sb,
         )
         assert result.exit_code == 0
         mock_sb.files.write_file.assert_called_once_with(
-            "/tmp/test.txt", "content here", encoding="utf-8", mode=644
+            "/tmp/test.txt", "content here", encoding="utf-8", mode=expected
         )
 
 
@@ -1361,17 +1400,20 @@ class TestFileMkdir:
             {"path": "/tmp/dir1", "status": "created"},
             {"path": "/tmp/dir2", "status": "created"},
         ]
+        entries = mock_sb.files.create_directories.call_args.args[0]
+        assert all("mode" not in entry.model_fields_set for entry in entries)
 
-    def test_mkdir_parses_octal_mode(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize(("mode", "expected"), [("755", 755), ("01777", 1777), ("0", 0)])
+    def test_mkdir_parses_octal_mode(self, runner: CliRunner, mode: str, expected: int) -> None:
         mock_sb = MagicMock()
         result = _invoke(
             runner,
-            ["file", "mkdir", "sb-1", "/tmp/dir1", "--mode", "755"],
+            ["file", "mkdir", "sb-1", "/tmp/dir1", "/tmp/dir2", "--mode", mode],
             sandbox=mock_sb,
         )
         assert result.exit_code == 0
-        entry = mock_sb.files.create_directories.call_args.args[0][0]
-        assert entry.mode == 755
+        entries = mock_sb.files.create_directories.call_args.args[0]
+        assert [entry.mode for entry in entries] == [expected, expected]
 
 
 class TestFileRmdir:
@@ -1414,16 +1456,19 @@ class TestFileInfo:
 
 
 class TestFileChmod:
-    def test_chmod_parses_permission_mode(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize(
+        ("mode", "expected"), [("755", 755), ("0004755", 4755), ("7777", 7777), ("0", 0)]
+    )
+    def test_chmod_parses_permission_mode(self, runner: CliRunner, mode: str, expected: int) -> None:
         mock_sb = MagicMock()
         result = _invoke(
             runner,
-            ["file", "chmod", "sb-1", "/tmp/test.txt", "--mode", "755"],
+            ["file", "chmod", "sb-1", "/tmp/test.txt", "--mode", mode],
             sandbox=mock_sb,
         )
         assert result.exit_code == 0
         entry = mock_sb.files.set_permissions.call_args.args[0][0]
-        assert entry.mode == 755
+        assert entry.mode == expected
 
 
 class TestCommandSeparators:
@@ -1527,6 +1572,63 @@ class TestEgressCommands:
         assert rules[0].target == "pypi.org"
         assert rules[1].action == "deny"
         assert rules[1].target == "bad.example.com"
+
+
+    def test_patch_rules_file_preserves_port_scopes(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        rules = [
+            {"action": "allow", "target": "203.0.113.10/32", "ports": [443]},
+            {"action": "deny", "ports": [22, 23]},
+        ]
+        path = tmp_path / "rules.json"
+        path.write_text(json.dumps(rules), encoding="utf-8")
+        sandbox = MagicMock(id="sb-1")
+        result = _invoke(
+            runner, ["egress", "patch", "sb-1", "--rules-file", str(path), "-o", "json"],
+            sandbox=sandbox,
+        )
+        assert result.exit_code == 0
+        sandbox.patch_egress_rules.assert_called_once()
+        parsed = sandbox.patch_egress_rules.call_args.args[0]
+        assert [rule.model_dump(exclude_none=True) for rule in parsed] == rules
+        assert json.loads(result.output)["patched_rules"][1]["ports"] == [22, 23]
+        sandbox.close.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("content", "extra_args", "message"),
+        [
+            ("[", [], "Invalid JSON"),
+            ("{}", [], "non-empty JSON array"),
+            ("[]", [], "non-empty JSON array"),
+            ('[{"action":"allow"}]', [], "requires target, ports, or both"),
+            ('[{"action":"allow","ports":[0]}]', [], "out of range"),
+            ('[{"action":"allow","target":"example.com","ports":[443]}]', [], "not supported for domain targets"),
+            ('[{"action":"allow","ports":[443]}]', ["--rule", "allow=pypi.org"], "but not both"),
+        ],
+    )
+    def test_patch_rejects_invalid_rules_before_connecting(
+        self, runner: CliRunner, tmp_path: Path, content: str,
+        extra_args: list[str], message: str,
+    ) -> None:
+        path = tmp_path / "rules.json"
+        path.write_text(content, encoding="utf-8")
+        mock_ctx = _build_mock_client_context()
+        with patch("opensandbox_cli.main.resolve_config", return_value=mock_ctx.resolved_config), \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx):
+            result = runner.invoke(cli, ["egress", "patch", "sb-1", "--rules-file", str(path), *extra_args])
+        assert result.exit_code != 0
+        assert message in result.output
+        mock_ctx.connect_sandbox.assert_not_called()
+
+    def test_patch_requires_rules(self, runner: CliRunner) -> None:
+        mock_ctx = _build_mock_client_context()
+        with patch("opensandbox_cli.main.resolve_config", return_value=mock_ctx.resolved_config), \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx):
+            result = runner.invoke(cli, ["egress", "patch", "sb-1"])
+        assert result.exit_code == 2
+        assert "Provide either --rule or --rules-file" in result.output
+        mock_ctx.connect_sandbox.assert_not_called()
 
 
 # Credential Vault commands

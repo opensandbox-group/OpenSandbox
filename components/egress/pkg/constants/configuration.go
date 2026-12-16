@@ -15,6 +15,7 @@
 package constants
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
@@ -47,7 +48,6 @@ const (
 	EnvCredentialResolverTimeout        = "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT"         // seconds, 1..120
 	EnvCredentialResolverMaxConcurrency = "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY" // 1..1024
 	EnvCredentialResolverSigningKeyDir  = "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR"
-	EnvCredentialResolverSigningKid     = "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID"
 	CredentialResolverSigningKeyFile    = "signing.key"
 	CredentialResolverSigningKidFile    = "kid"
 )
@@ -55,8 +55,7 @@ const (
 // Fast Sandbox profile: the egress control plane serves N sandboxes
 // sharing one host/network domain; sidecar remains the default profile.
 const (
-	EnvEgressProfile                                 = "OPENSANDBOX_EGRESS_PROFILE"
-	EnvFSBCredentialResolverMaxConcurrencyPerSandbox = "OPENSANDBOX_EGRESS_FSB_CREDENTIAL_RESOLVER_MAX_CONCURRENCY_PER_SANDBOX"
+	EnvEgressProfile = "OPENSANDBOX_EGRESS_PROFILE"
 )
 
 const (
@@ -289,10 +288,34 @@ func IsTruthy(v string) bool {
 const EnvMitmproxyPassthroughHosts = "OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS"
 
 // Scan settings are administrator-injected, never request-forwarded.
-const EnvScanDetection = "OPENSANDBOX_EGRESS_SCAN_DETECTION"
+const (
+	EnvScanDetection = "OPENSANDBOX_EGRESS_SCAN_DETECTION"
+	EnvScanConfig    = "OPENSANDBOX_EGRESS_SCAN_CONFIG"
+)
+
+// ScanDetectionMode resolves the active scan mode from EnvScanConfig (JSON,
+// authoritative when non-empty) with fallback to legacy EnvScanDetection.
+// Malformed JSON yields "" rather than falling back; startup validation fails closed.
+func ScanDetectionMode(lookup func(string) (string, bool)) string {
+	if raw, ok := lookup(EnvScanConfig); ok {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			var cfg struct {
+				Mode string `json:"mode"`
+			}
+			if err := json.Unmarshal([]byte(trimmed), &cfg); err != nil {
+				return ""
+			}
+			return strings.TrimSpace(cfg.Mode)
+		}
+	}
+	if raw, ok := lookup(EnvScanDetection); ok {
+		return strings.TrimSpace(raw)
+	}
+	return ""
+}
 
 func ScanControlMarks() []string {
-	switch strings.TrimSpace(os.Getenv(EnvScanDetection)) {
+	switch ScanDetectionMode(os.LookupEnv) {
 	case "quarantine":
 		return []string{"0x8", "0x10"}
 	case "detect":

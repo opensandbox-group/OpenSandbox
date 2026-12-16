@@ -89,3 +89,27 @@ def test_snapshot_restore_config_roundtrips_recorded_limits() -> None:
     )
 
     assert SnapshotRestoreConfig.from_dict(config.to_dict()) == config
+
+
+def test_snapshot_restore_config_roundtrips_fsb_artifact_metadata() -> None:
+    config = SnapshotRestoreConfig(
+        image="osb-snap-11111111222243338444555555555555",
+        backend="fsb",
+        limits={"cpu": "500m", "memory": "2Gi"},
+        manifest_ref="s3://snapshots/manifests/snap-001.json",
+        artifact_digest="a" * 64,
+        fsb_snapshot_id="fsb-snap-uuid-001",
+        pool_ref="firecracker-pool",
+    )
+
+    serialized = config.to_dict()
+    assert serialized == {
+        "image": "osb-snap-11111111222243338444555555555555",
+        "backend": "fsb",
+        "limits": {"cpu": "500m", "memory": "2Gi"},
+        "manifest_ref": "s3://snapshots/manifests/snap-001.json",
+        "artifact_digest": "a" * 64,
+        "fsb_snapshot_id": "fsb-snap-uuid-001",
+        "pool_ref": "firecracker-pool",
+    }
+    assert SnapshotRestoreConfig.from_dict(serialized) == config

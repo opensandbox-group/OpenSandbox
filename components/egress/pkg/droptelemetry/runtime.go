@@ -35,18 +35,19 @@ type Binder func(context.Context, Config, func(Packet), func(error)) (func(), er
 // Runtime serializes counter reads with table replacement, including the
 // final pre-replacement read and explicit baseline reset after success.
 type Runtime struct {
-	config Config
-	table  string
-	mu     sync.Mutex
-	last   map[string]uint64
-	read   func(context.Context) (map[string]uint64, error)
-	record func(Reason, uint64)
+	config  Config
+	enabled bool // immutable after New; Off/empty skips all per-commit locking
+	table   string
+	mu      sync.Mutex
+	last    map[string]uint64
+	read    func(context.Context) (map[string]uint64, error)
+	record  func(Reason, uint64)
 }
 
 var errCounterTableMissing = errors.New("drop counter table is absent")
 
 func New(c Config, table string) *Runtime {
-	r := &Runtime{config: c, table: table, last: make(map[string]uint64), record: func(reason Reason, n uint64) { telemetry.RecordBlockedPackets(string(reason), n) }}
+	r := &Runtime{config: c, enabled: c.Mode != Off && c.Mode != "", table: table, last: make(map[string]uint64), record: func(reason Reason, n uint64) { telemetry.RecordBlockedPackets(string(reason), n) }}
 	r.read = func(ctx context.Context) (map[string]uint64, error) {
 		out, e := exec.CommandContext(ctx, "nft", "-j", "list", "counters", "table", "inet", table).CombinedOutput()
 		if e != nil {
@@ -139,7 +140,7 @@ func (r *Runtime) BeginReplacement(ctx context.Context) (context.Context, func()
 
 // Replacement callers must acquire BeginReplacement before rendering their script.
 func (r *Runtime) Wrap(run Runner, reasonFor func(string) Reason) Runner {
-	if r == nil {
+	if r == nil || !r.enabled {
 		return run
 	}
 	return func(ctx context.Context, script string) ([]byte, error) {

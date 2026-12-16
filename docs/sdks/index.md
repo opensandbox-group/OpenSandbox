@@ -1,92 +1,67 @@
 ---
 title: SDKs
-description: Choose an OpenSandbox SDK and compare lifecycle, Client Pool, tracing, and diagnostics support.
+description: Choose an OpenSandbox SDK and compare lifecycle, execution, Client Pool, tracing, and diagnostics support across languages.
 ---
 
-# SDKs
+# Sandbox SDKs
 
-OpenSandbox provides five sandbox SDKs for lifecycle management, command execution, file operations, and resource metrics. This site follows the repository's default branch; a feature merged here may require a newer package than the one you have installed. Check the [release index](https://github.com/opensandbox-group/OpenSandbox/releases) when upgrading.
+OpenSandbox provides official SDKs across five languages for sandbox lifecycle management, streaming command execution, file operations, egress policy control, and Credential Vault integration.
 
 ## Installation
 
-| Language | Package | Install |
+| Language | Package | Install Command |
 | --- | --- | --- |
-| [Python](/sdks/python) | `opensandbox` | `pip install opensandbox` |
-| [JavaScript/TypeScript](/sdks/javascript) | `@alibaba-group/opensandbox` | `npm install @alibaba-group/opensandbox` |
-| [Kotlin/Java](/sdks/kotlin) | `com.alibaba.opensandbox:sandbox` | Gradle/Maven |
+| [Python](/sdks/python) *(async & sync)* | `opensandbox` | `pip install opensandbox` |
+| [JavaScript / TypeScript](/sdks/javascript) | `@alibaba-group/opensandbox` | `npm install @alibaba-group/opensandbox` |
+| [Kotlin / Java](/sdks/kotlin) | `com.alibaba.opensandbox:sandbox` | Gradle / Maven ([instructions](/sdks/kotlin#installation)) |
 | [Go](/sdks/go) | `github.com/alibaba/OpenSandbox/sdks/sandbox/go` | `go get github.com/alibaba/OpenSandbox/sdks/sandbox/go` |
-| [C#/.NET](/sdks/csharp) | `Alibaba.OpenSandbox` | `dotnet add package Alibaba.OpenSandbox` |
+| [C# / .NET](/sdks/csharp) | `Alibaba.OpenSandbox` | `dotnet add package Alibaba.OpenSandbox` |
+
+*(Code Interpreter extensions are built on top of these SDKs — see the [Code Interpreter example](/examples/code-interpreter).)*
 
 ## Capability coverage
 
-“Yes” means a public SDK entry point exists. Availability also depends on the server runtime and the execd version installed in the sandbox.
+Runtime availability also depends on the configured server backend (Docker, Kubernetes containers, or Fast Sandbox microVMs) and the `execd` version inside the sandbox.
 
-| Capability | Python async/sync | JavaScript/TypeScript | Kotlin/Java | Go | C#/.NET |
+| Capability | Python | JavaScript / TS | Kotlin / Java | Go | C# / .NET |
 | --- | --- | --- | --- | --- | --- |
-| Create, connect, renew, pause/resume, kill | Yes | Yes | Yes | Yes | Yes |
-| Snapshots and template management | Yes | Yes | Yes | Yes | Yes |
-| Resource requests, volumes, lifecycle hooks | Yes | Yes | Yes | Yes | Yes |
-| Commands, files, resource metrics | Yes | Yes | Yes | Yes | Yes |
-| Egress policy and Credential Vault | Yes | Yes | Yes | Yes | Yes |
-| Isolated sessions | Yes | Yes | Yes | Yes | Yes |
-| [Client Pool](/guides/client-pool), including Redis | Yes | Yes | Yes | Yes | No |
-| [Pool warmup tracing](/sdks/observability#pool-warmup-tracing) | Yes | Yes, fewer attributes | Yes | No | No |
-| [Diagnostic context, logs/events](/api/#diagnostics) | Yes | Yes | Yes | Yes | Yes |
+| Lifecycle (`create`, `connect`, `renew`, `pause`/`resume`, `kill`) | Yes | Yes | Yes | Yes | Yes |
+| Snapshots (`full` & `rootfsOnly`) and Fast Sandbox templates | Yes | Yes | Yes | Yes | Yes |
+| Resource requests, volumes, and [Lifecycle Hooks](/guides/lifecycle-hooks) | Yes | Yes | Yes | Yes | Yes |
+| [Auto-Pause (`idlePolicy`)](/guides/auto-pause-wake) & [Renew-on-Access (`renewalPolicy`)](/guides/renew-on-access) | Yes | Yes | Yes | Yes | Yes |
+| Commands (foreground SSE, `argv`, background logs, Bash sessions) | Yes | Yes | Yes | Yes | Yes |
+| Filesystem (upload, download, `Range`, search, UID/GID identity) | Yes | Yes | Yes | Yes | Yes |
+| [Isolation Sessions](/guides/isolation-sessions) | Yes | Yes | Yes | Yes | Yes |
+| Runtime egress policy & [Credential Vault](/guides/credential-vault) | Yes | Yes | Yes | Yes | Yes |
+| [Client Pool](/guides/client-pool) (in-memory & Redis) | Yes | Yes | Yes | Yes | No |
+| [Pool warmup tracing](/sdks/observability#pool-warmup-tracing) | Yes | Yes *(basic attributes)* | Yes | No | No |
+| [Diagnostics (`context`, `logs`, `events`)](#diagnostics) | Yes | Yes | Yes | Yes | Yes |
 | [Create-latency telemetry](/sdks/observability#creation-metrics) | Yes | Yes | Yes | Yes | Yes |
 
-### Differences that affect application code
+### Cross-Language Ergonomic Notes
 
-- **Pools:** Go exposes different warmup controls; the fields accepted by the default pool creator also differ across languages. See the [pool configuration matrix](/guides/client-pool#configuration).
-- **Go command control:** interrupt, command status, and accumulated command logs are exposed by `ExecdClient`, rather than the high-level `Sandbox` wrapper. Neither `Sandbox.CreateSession` nor `ExecdClient.CreateSession` accepts an initial working directory. Set `Cwd` when running a command in the session instead.
-- **Go connect/resume readiness:** pass `ReadyOptions` to request readiness checks. Without it, connecting resolves the endpoint without checking sandbox health.
-- **Metrics streaming:** Go exposes `ExecdClient.WatchMetrics`; the other SDKs' stable metrics services provide point-in-time reads. The [CLI](/cli/) also has a metrics stream via `osb sandbox metrics --watch`.
-- **Timeout units:** use Python `timedelta` and JVM `Duration`; JavaScript and C# command timeouts use seconds. Go `RunCommandRequest.Timeout` uses **milliseconds**.
-
-Template-backed sandboxes require an explicit TTL and inherit their workload configuration from the published template. Their egress policy and Credential Vault are managed through the lifecycle API instead of a sandbox-side egress sidecar.
-
-## Feature guides
-
-- [Client Pool](/guides/client-pool): keep a ready buffer, select an acquire policy, share state through Redis, and retire a pool namespace.
-- [Observability](/sdks/observability): configure pool warmup traces and creation metrics, understand the default settings, and locate slow startup phases.
+- **Timeout units**: Python uses `datetime.timedelta` and JVM uses `java.time.Duration`; JavaScript and C# command/sandbox timeouts use **seconds**, whereas Go `RunCommandRequest.Timeout` uses **milliseconds** (while `SandboxCreateOptions.TimeoutSeconds` uses seconds).
+- **Lifecycle vs. local client cleanup**: `close()`, `DisposeAsync()`, and `with` / `try-with-resources` blocks release **local HTTP connections only** — they do not terminate the remote sandbox. Call `kill()` (or Python's `destroy()` helper, which runs `kill()` + `close()`) when finished.
+- **Default TTL**: Image and snapshot creations default to a **10-minute TTL**. Disable automatic expiration with Python `timeout=None`, JavaScript `timeoutSeconds: null`, Kotlin/Java `.timeout(null)`, or Go/C# `ManualCleanup: true`. Template-backed creations always require an explicit TTL.
+- **Go low-level controls**: In Go, background command polling (`GetCommandStatus`, `GetCommandLogs`, `InterruptCommand`) and live metric streaming (`WatchMetrics`) live on `ExecdClient`, and `ConnectSandbox` / `ResumeSandbox` run health checks when passed `ReadyOptions{}`.
 
 ## Diagnostics
 
-All sandbox SDKs expose diagnostic context, logs, and events on both `Sandbox`
-and `SandboxManager`. Use a manager when execd is not ready: these requests go
-to the lifecycle server without connecting to the sandbox.
+All five SDKs expose control-plane diagnostic methods on both `Sandbox` and `SandboxManager`. Use `SandboxManager` when a sandbox fails during startup before `execd` is reachable:
 
-| Language | Context | Logs / events |
+| Language | Routing Context | Runtime Logs & Events |
 | --- | --- | --- |
-| Python async/sync | `get_diagnostic_context` | `get_diagnostic_logs` / `get_diagnostic_events` |
-| Kotlin/Java, JavaScript | `getDiagnosticContext` | `getDiagnosticLogs` / `getDiagnosticEvents` |
-| Go | `GetDiagnosticContext` | `GetDiagnosticLogs` / `GetDiagnosticEvents` |
-| C# | `GetDiagnosticContextAsync` | `GetDiagnosticLogsAsync` / `GetDiagnosticEventsAsync` |
+| **Python** | `get_diagnostic_context` | `get_diagnostic_logs` / `get_diagnostic_events` |
+| **JavaScript / TS** | `getDiagnosticContext` | `getDiagnosticLogs` / `getDiagnosticEvents` |
+| **Kotlin / Java** | `getDiagnosticContext` | `getDiagnosticLogs` / `getDiagnosticEvents` |
+| **Go** | `GetDiagnosticContext` | `GetDiagnosticLogs` / `GetDiagnosticEvents` |
+| **C#** | `GetDiagnosticContextAsync` | `GetDiagnosticLogsAsync` / `GetDiagnosticEventsAsync` |
 
-Manager methods take a sandbox ID; sandbox methods use the current instance.
-Context returns the backend type, backend-defined identifiers, and lifecycle state
-when available. Log/event methods also require a scope such as `container` or
-`runtime`. Availability depends on the server backend. URL-delivered content is
-not downloaded automatically; inspect `truncated` and `warnings`.
-C# `SdkDiagnosticsOptions` separately controls local SDK logging.
+`context` returns backend type, provider identifiers, and current state; `logs` and `events` accept a backend scope (such as `container` or `runtime`). See the [Diagnostic API specification](/api/#diagnostics) and [`osb diagnostics`](/cli/#collect-diagnostics) for CLI usage.
 
-## Lifecycle and cleanup
+## Companion Tools
 
-High-level image/snapshot creation defaults to a 10-minute TTL. Configure the TTL explicitly for your workload. To disable expiration, use Python `timeout=None`, JavaScript `timeoutSeconds: null`, Kotlin `timeout(null)`, or the Go/C# `ManualCleanup` option. Template creation requires a TTL.
-
-`close()`, `DisposeAsync()`, and context-manager exit release local client resources; they do not kill the remote sandbox. Kill it in a `finally`/`defer` block, or use Python's `destroy()` helper. Pool acquisitions are consumed once and are not returned to the idle buffer.
-
-## CLI
-
-Use the [CLI](/cli/) to manage sandboxes, run commands, and work with files from a terminal.
-
-```bash
-uv tool install opensandbox-cli
-```
-
-## MCP server
-
-The [MCP server](/sdks/mcp) exposes sandbox operations to MCP-capable clients:
-
-```bash
-pip install opensandbox-mcp
-```
+- **[Client Pool](/guides/client-pool)** — Maintain pre-warmed client-side sandbox buffers with in-memory or Redis coordination.
+- **[SDK Observability](/sdks/observability)** — OpenTelemetry warmup spans and sandbox creation latency metrics.
+- **[CLI (`osb`)](/cli/)** — Terminal commands for sandboxes, interactive shells, files, egress, and diagnostic bundles.
+- **[MCP Server](/sdks/mcp)** — Expose sandbox creation, command execution, and file tools to Claude Code, Cursor, and MCP agents.

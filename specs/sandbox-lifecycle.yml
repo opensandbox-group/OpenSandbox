@@ -1024,12 +1024,16 @@ paths:
       summary: Delete a snapshot
       description: |
         Delete a persistent sandbox snapshot by id. Snapshots that are still
-        being created cannot be deleted.
+        being created, still publishing remote artifacts in the background, or
+        still referenced by active sandboxes or child snapshots cannot be
+        deleted (`409 Conflict`).
 
-        For Kubernetes-backed snapshots, deletion removes OpenSandbox metadata
-        and Kubernetes coordination resources, but does not guarantee removal
-        of pushed OCI images from the configured registry. Use registry
-        retention or garbage collection policies for image lifecycle cleanup.
+        For Fast Sandbox OCI snapshots, deletion synchronously removes the
+        published OCI manifest pair once no active consumers remain. For
+        pod-based Kubernetes snapshots and native artifact stores, deletion
+        removes OpenSandbox metadata and Kubernetes coordination resources
+        while external registry or object-store retention policies govern
+        underlying layer cleanup.
       responses:
         '204':
           description: Snapshot successfully deleted
@@ -1288,20 +1292,37 @@ paths:
   /sandboxes/{sandboxId}/resume:
     post:
       tags: [Sandboxes]
-      summary: Resume a paused sandbox
-      description: Resume execution of a paused sandbox. Poll GET /sandboxes/{sandboxId} to track state transition through Resuming and eventually Running.
+      summary: Resume a sandbox
+      description: |
+        Resume execution of a paused sandbox. An explicit retry is also accepted
+        for a Kubernetes BatchSandbox in Failed when its ResumeFailed condition
+        is True and no terminal Pod failure was recorded. Other Failed sandboxes
+        return 409 Conflict.
+        Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
+        If an explicit timeout is unsupported or outside the runtime's resume limits, return 400 without resuming the sandbox.
       parameters:
         - $ref: '#/components/parameters/SandboxId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResumeSandboxRequest'
+            example:
+              timeout: 3600
       responses:
         '202':
           description: |
             Resume operation accepted.
 
-            Sandbox will transition from Paused → Resuming → Running.
+            A successful resume transitions from Paused through Resuming to Running.
+            An eligible retry starts from Failed and follows the same path through Resuming.
             Poll GET /sandboxes/{sandboxId} to track progress.
           headers:
             X-Request-ID:
               $ref: '#/components/headers/XRequestId'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -2111,6 +2132,7 @@ components:
         - Running → Pausing (when pause is requested)
         - Pausing → Paused (pause operation completes)
         - Paused → Resuming (when resume is requested)
+        - Failed → Resuming (when an explicit resume retry is accepted for a Kubernetes BatchSandbox with ResumeFailed=True and no terminal Pod failure)
         - Resuming → Running (when resume operation completes)
         - Running/Paused → Stopping (when kill is requested or TTL expires)
         - Stopping → Terminated (kill/timeout operation completes)
@@ -2733,6 +2755,22 @@ components:
         cpu: "1"
         memory: "512Mi"
         disk: "2Gi"
+    ResumeSandboxRequest:
+      type: object
+      properties:
+        timeout:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - type: 'null'
+          description: |
+            Sandbox lifetime in seconds, starting when the sandbox resumes.
+            Omit this field or set it to null to use the runtime's default resume behavior.
+            For CreateSandboxRequest.timeout, omission or null instead requests a sandbox without automatic expiration.
+            Resume accepts positive seconds as a signed 64-bit integer. Create's 60-second minimum and
+            server.max_sandbox_timeout_seconds do not automatically apply. A runtime may impose its own resume limits.
+
     RenewSandboxExpirationRequest:
       type: object
       required: [expiresAt]
