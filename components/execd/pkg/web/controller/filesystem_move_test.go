@@ -145,6 +145,19 @@ func TestMoveFileAcrossFilesystemsRemovesOnlyTheCopiedSource(t *testing.T) {
 	require.FileExists(t, filepath.Join(victim, "f"))
 }
 
+// copyTree checks the type before copyRegularFile opens the file, so another
+// process can replace the file with a FIFO in between.
+func TestCopyRegularFileRejectsFIFO(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, syscall.Mkfifo(filepath.Join(dir, "src"), 0o644))
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	defer root.Close()
+
+	require.ErrorContains(t, copyRegularFile(root, "src", root, "dst"), "cannot move special file")
+	require.NoFileExists(t, filepath.Join(dir, "dst"))
+}
+
 func TestIsInside(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "app")

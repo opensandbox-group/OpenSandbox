@@ -155,8 +155,12 @@ func copyTree(from *os.Root, src string, to *os.Root, dst string) error {
 	case info.Mode().IsRegular():
 		return copyRegularFile(from, src, to, dst)
 	default:
-		return fmt.Errorf("cannot move special file %s to another filesystem", src)
+		return specialFileError(src)
 	}
+}
+
+func specialFileError(src string) error {
+	return fmt.Errorf("cannot move special file %s to another filesystem", src)
 }
 
 func copyRegularFile(from *os.Root, src string, to *os.Root, dst string) error {
@@ -169,6 +173,9 @@ func copyRegularFile(from *os.Root, src string, to *os.Root, dst string) error {
 	info, err := in.Stat()
 	if err != nil {
 		return err
+	}
+	if !info.Mode().IsRegular() {
+		return specialFileError(src)
 	}
 	out, err := to.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
