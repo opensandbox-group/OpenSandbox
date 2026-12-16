@@ -98,9 +98,11 @@ class _WatchDecoder:
                 error=SandboxError(SandboxError.FILESYSTEM_WATCH_FAILED, event.error),
             )
 
-    def raise_if_cut_off(self) -> None:
+    def raise_if_cut_off(self, cause: Exception | None = None) -> None:
+        """Raise unless the watched directory went: after that the watch has
+        ended, so a stream that breaks loses nothing."""
         if not self._root_gone:
-            raise _cut_off()
+            raise _cut_off() from cause
 
 
 async def _aiter_watch(
@@ -120,7 +122,7 @@ async def _aiter_watch(
                     yield event
                     decoder.raise_if_failed(event)
             except _BROKEN_STREAM as e:
-                raise _cut_off() from e
+                decoder.raise_if_cut_off(e)
         decoder.raise_if_cut_off()
     except SandboxException:
         raise
@@ -145,7 +147,7 @@ def _iter_watch(
                     yield event
                     decoder.raise_if_failed(event)
             except _BROKEN_STREAM as e:
-                raise _cut_off() from e
+                decoder.raise_if_cut_off(e)
         decoder.raise_if_cut_off()
     except SandboxException:
         raise

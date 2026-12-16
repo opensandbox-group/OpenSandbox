@@ -228,6 +228,22 @@ async def test_watch_ends_once_the_directory_went(sync: bool) -> None:
 
 @pytest.mark.asyncio
 @both
+@pytest.mark.parametrize(
+    "server",
+    [
+        lambda: _Server([_INIT, _ROOT_REMOVED], fail=httpx.RemoteProtocolError("incomplete chunked read")),
+        lambda: _Server([_INIT, _ROOT_REMOVED], tail=b'{"type":"create","pa'),
+    ],
+    ids=["connection lost", "last frame cut short"],
+)
+async def test_watch_ends_once_the_directory_went_even_if_the_stream_breaks(sync: bool, server) -> None:
+    server = server()
+    events = await _collect(sync, server)
+    assert [e.type for e in events] == ["init", "remove"]
+
+
+@pytest.mark.asyncio
+@both
 async def test_watch_error_without_a_reason(sync: bool) -> None:
     with pytest.raises(SandboxException) as exc:
         await _collect(sync, _Server([_INIT, {"type": "error", "timestamp": 2}]))
