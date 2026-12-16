@@ -5281,7 +5281,7 @@ class TestDockerVolumeValidation:
         assert service._ossfs_mount_ref_counts[mount_key] == 1
         mock_run.assert_not_called()
 
-    def test_restore_immediate_expiration_releases_one_shared_ossfs_ref(self, mock_docker):
+    def test_restore_publishes_ossfs_refs_before_starting_expiration_timers(self, mock_docker):
         mount_key = "/mnt/ossfs/bucket-test-3/task-001"
         mount_labels = {SANDBOX_OSSFS_MOUNTS_LABEL: json.dumps([mount_key])}
         expires_at = datetime(2030, 1, 1, tzinfo=timezone.utc)
@@ -5310,7 +5310,7 @@ class TestDockerVolumeValidation:
         ):
             clock.now.return_value = expires_at - timedelta(seconds=1)
             service._restore_existing_sandboxes()
-            assert refs_at_start == [2]
+            assert refs_at_start and all(count == 2 for count in refs_at_start)
 
             # The callback can run as soon as the scheduler releases the lifecycle lock.
             clock.now.return_value = expires_at

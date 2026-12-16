@@ -552,7 +552,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             with self._sandbox_lifecycle_lock(sandbox_id):
                 self._schedule_expiration(sandbox_id, expires_at)
 
-        # Retain mount keys in case the container disappeared after the scan.
+        # Use the cached mount keys only if the container disappeared after the scan.
         for sandbox_id, cached_mount_keys in expired_entries:
             self._expire_sandbox(sandbox_id, fallback_mount_keys=cached_mount_keys)
 
