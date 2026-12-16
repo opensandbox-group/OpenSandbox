@@ -359,6 +359,13 @@ func (c *ClusterOps) TriggerControllerRollout(ctx context.Context, opts RolloutT
 		res.UnexpectedFastletPodChanges = diffCount
 		readyDetail += fmt.Sprintf("; pool %s/%s fastlet_pods_unchanged=%v rev_unchanged=%v pod_diff=%d",
 			poolNS, poolName, podsUnchanged, revUnchanged, diffCount)
+		if !podsUnchanged || !revUnchanged {
+			res.RolloutCompleted = false
+			res.DurationSeconds = time.Since(start).Seconds()
+			res.Detail = readyDetail
+			return res, fmt.Errorf("%w: controller rollout caused unexpected Fastlet pool churn on %s/%s (pods_unchanged=%v rev_unchanged=%v pod_diff=%d)",
+				ErrRolloutVerification, poolNS, poolName, podsUnchanged, revUnchanged, diffCount)
+		}
 	}
 
 	res.RolloutCompleted = true
@@ -410,6 +417,7 @@ func (c *ClusterOps) TriggerPoolRolloutBlocked(ctx context.Context, opts Rollout
 		expectedReady = 1
 	}
 
+	origFastletRev := extractPoolFastletRevision(poolObj)
 	origTemplate, hasOrigTemplate, _ := unstructured.NestedMap(poolObj.Object, "spec", "fastletTemplate")
 	if hasOrigTemplate && origTemplate != nil {
 		origTemplate = runtime.DeepCopyJSON(origTemplate)
@@ -423,15 +431,23 @@ func (c *ClusterOps) TriggerPoolRolloutBlocked(ctx context.Context, opts Rollout
 
 	rollback := func() string {
 		var notes []string
+		var restoredGen int64
 		if hasOrigTemplate {
-			if rbErr := c.restoreSandboxPoolTemplate(gvr, ns, poolName, origTemplate); rbErr != nil {
+			gen, rbErr := c.restoreSandboxPoolTemplate(gvr, ns, poolName, origTemplate)
+			if rbErr != nil {
 				notes = append(notes, fmt.Sprintf("rollback failed: %v", rbErr))
 			} else {
+				restoredGen = gen
 				notes = append(notes, "rolled back fastletTemplate")
 			}
 		}
 		if cleaned := c.deletePendingSurgePods(ns, poolName, oldUIDs); cleaned > 0 {
 			notes = append(notes, fmt.Sprintf("deleted %d pending surge pod(s)", cleaned))
+		}
+		if hasOrigTemplate {
+			if convErr := c.waitPoolRollbackConverged(gvr, ns, poolName, origFastletRev, restoredGen, expectedReady, 60*time.Second); convErr != nil {
+				notes = append(notes, fmt.Sprintf("rollback convergence warning: %v", convErr))
+			}
 		}
 		return strings.Join(notes, "; ")
 	}
@@ -546,6 +562,7 @@ type PoolRolloutHandle struct {
 	oldPodNames         []string
 	origTemplate        map[string]any
 	hasOrigTemplate     bool
+	origFastletRev      string
 	relaxedAntiAffinity bool
 	pollInterval        time.Duration
 	phasesSeen          []string
@@ -684,8 +701,24 @@ func (c *ClusterOps) PreparePoolRolloutTarget(ctx context.Context, opts RolloutT
 		}
 		cleanupDone = true
 		var errs []error
-		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 60*time.Second)
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cleanCancel()
+		// Explicitly delete any Sandboxes still attached to the temporary pool and wait
+		// for async teardown before deleting the SandboxPool to prevent orphaned ublk devices.
+		sbGVR := sandboxGVRForPool(gvr)
+		if sbList, lErr := c.clients.DynamicClient.Resource(sbGVR).Namespace(ns).List(cleanCtx, metav1.ListOptions{}); lErr == nil && sbList != nil {
+			for i := range sbList.Items {
+				sb := &sbList.Items[i]
+				ref, _, _ := unstructured.NestedString(sb.Object, "spec", "poolRef")
+				if ref != tempName || sb.GetDeletionTimestamp() != nil {
+					continue
+				}
+				_ = c.clients.DynamicClient.Resource(sbGVR).Namespace(ns).Delete(cleanCtx, sb.GetName(), metav1.DeleteOptions{})
+			}
+		}
+		if waitSbxErr := c.waitPoolSandboxesGone(cleanCtx, ns, tempName, gvr); waitSbxErr != nil {
+			errs = append(errs, waitSbxErr)
+		}
 		if delErr := c.clients.DynamicClient.Resource(gvr).Namespace(ns).Delete(cleanCtx, tempName, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
 			errs = append(errs, delErr)
 		}
@@ -775,6 +808,7 @@ func (c *ClusterOps) BeginPoolRollout(ctx context.Context, opts RolloutTriggerOp
 		}
 	}
 
+	origFastletRev := extractPoolFastletRevision(poolObj)
 	origTemplate, hasOrigTemplate, _ := unstructured.NestedMap(poolObj.Object, "spec", "fastletTemplate")
 	if hasOrigTemplate && origTemplate != nil {
 		origTemplate = runtime.DeepCopyJSON(origTemplate)
@@ -804,6 +838,7 @@ func (c *ClusterOps) BeginPoolRollout(ctx context.Context, opts RolloutTriggerOp
 		oldPodNames:         oldPodNames,
 		origTemplate:        origTemplate,
 		hasOrigTemplate:     hasOrigTemplate,
+		origFastletRev:      origFastletRev,
 		relaxedAntiAffinity: needRelax,
 		pollInterval:        opts.PollInterval,
 	}, nil
@@ -1071,38 +1106,19 @@ func (h *PoolRolloutHandle) Finish(rollback bool) error {
 	if !h.hasOrigTemplate {
 		return nil
 	}
-	if err := h.ops.restoreSandboxPoolTemplate(h.gvr, h.ns, h.poolName, h.origTemplate); err != nil {
+	restoredGen, err := h.ops.restoreSandboxPoolTemplate(h.gvr, h.ns, h.poolName, h.origTemplate)
+	if err != nil {
 		return err
 	}
 	if rollback {
 		_ = h.ops.deletePendingSurgePods(h.ns, h.poolName, h.oldUIDs)
+		_ = h.ops.waitPoolRollbackConverged(h.gvr, h.ns, h.poolName, h.origFastletRev, restoredGen, h.expectedReady, 30*time.Second)
 		return nil
 	}
 	// When restoring podAntiAffinity on an idle pool after a successful relaxed rollout,
-	// wait up to 2m for the idle rollback to settle so subsequent suites see a clean pool.
-	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	_ = wait.PollUntilContextTimeout(waitCtx, time.Second, 2*time.Minute, true, func(pollCtx context.Context) (bool, error) {
-		curPool, err := h.ops.clients.DynamicClient.Resource(h.gvr).Namespace(h.ns).Get(pollCtx, h.poolName, metav1.GetOptions{})
-		if err != nil || curPool == nil {
-			return false, nil
-		}
-		ph := extractPoolUpgradePhase(curPool)
-		if ph != "" && !strings.EqualFold(ph, "Completed") {
-			return false, nil
-		}
-		pods, lErr := h.ops.listPoolFastletPods(pollCtx, h.ns, h.poolName)
-		if lErr != nil {
-			return false, nil
-		}
-		ready := 0
-		for i := range pods {
-			if pods[i].DeletionTimestamp == nil && isPodContainersReady(&pods[i]) {
-				ready++
-			}
-		}
-		return ready >= h.expectedReady && len(pods) == h.expectedReady, nil
-	})
+	// wait up to 2m for the restored generation/revision to converge so subsequent suites
+	// never observe stale Completed status or lingering draining annotations.
+	_ = h.ops.waitPoolRollbackConverged(h.gvr, h.ns, h.poolName, h.origFastletRev, restoredGen, h.expectedReady, 2*time.Minute)
 	return nil
 }
 
@@ -1247,7 +1263,7 @@ func (c *ClusterOps) TriggerFastletPoolRollout(ctx context.Context, opts Rollout
 	rollbackAndDiagnose := func(prefix string) string {
 		diag := c.diagnosePoolRolloutStall(ns, poolName, oldUIDs)
 		if hasOrigTemplate {
-			if rbErr := c.restoreSandboxPoolTemplate(gvr, ns, poolName, origTemplate); rbErr != nil {
+			if _, rbErr := c.restoreSandboxPoolTemplate(gvr, ns, poolName, origTemplate); rbErr != nil {
 				diag += fmt.Sprintf("; rollback failed: %v", rbErr)
 			} else {
 				diag += "; rolled back fastletTemplate"
@@ -1379,19 +1395,79 @@ func (c *ClusterOps) diagnosePoolRolloutStall(ns, poolName string, oldUIDs map[t
 	return msg
 }
 
-func (c *ClusterOps) restoreSandboxPoolTemplate(gvr schema.GroupVersionResource, ns, poolName string, origTemplate map[string]any) error {
+func (c *ClusterOps) restoreSandboxPoolTemplate(gvr schema.GroupVersionResource, ns, poolName string, origTemplate map[string]any) (int64, error) {
 	rbCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cur, err := c.clients.DynamicClient.Resource(gvr).Namespace(ns).Get(rbCtx, poolName, metav1.GetOptions{})
 	if err != nil {
-		return err
+		return 0, err
 	}
 	updated := cur.DeepCopy()
 	if err := unstructured.SetNestedMap(updated.Object, origTemplate, "spec", "fastletTemplate"); err != nil {
-		return err
+		return 0, err
 	}
-	_, err = c.clients.DynamicClient.Resource(gvr).Namespace(ns).Update(rbCtx, updated, metav1.UpdateOptions{})
-	return err
+	res, err := c.clients.DynamicClient.Resource(gvr).Namespace(ns).Update(rbCtx, updated, metav1.UpdateOptions{})
+	if err != nil {
+		return 0, err
+	}
+	if res != nil {
+		return res.GetGeneration(), nil
+	}
+	return 0, nil
+}
+
+// waitPoolRollbackConverged polls until the SandboxPool observes the restored template
+// generation/fastletRevision, exits any in-progress upgrade phase, clears draining
+// annotations on its Fastlet Pods, and reaches expectedReady Ready Pods.
+func (c *ClusterOps) waitPoolRollbackConverged(
+	gvr schema.GroupVersionResource,
+	ns, poolName, origFastletRev string,
+	restoredGen int64,
+	expectedReady int,
+	timeout time.Duration,
+) error {
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	waitCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return wait.PollUntilContextTimeout(waitCtx, time.Second, timeout, true, func(pollCtx context.Context) (bool, error) {
+		curPool, err := c.clients.DynamicClient.Resource(gvr).Namespace(ns).Get(pollCtx, poolName, metav1.GetOptions{})
+		if err != nil || curPool == nil {
+			return false, nil
+		}
+		if restoredGen > 0 {
+			if curPool.GetGeneration() < restoredGen {
+				return false, nil
+			}
+			if obsGen, ok, _ := unstructured.NestedInt64(curPool.Object, "status", "observedGeneration"); ok && obsGen > 0 && obsGen < restoredGen {
+				return false, nil
+			}
+		}
+		if origFastletRev != "" {
+			if curRev := extractPoolFastletRevision(curPool); curRev != "" && curRev != origFastletRev {
+				return false, nil
+			}
+		}
+		ph := extractPoolUpgradePhase(curPool)
+		if ph != "" && !strings.EqualFold(ph, "Completed") {
+			return false, nil
+		}
+		pods, lErr := c.listPoolFastletPods(pollCtx, ns, poolName)
+		if lErr != nil {
+			return false, nil
+		}
+		ready := 0
+		for i := range pods {
+			if podIsDraining(&pods[i]) {
+				return false, nil
+			}
+			if pods[i].DeletionTimestamp == nil && isPodContainersReady(&pods[i]) {
+				ready++
+			}
+		}
+		return ready >= expectedReady && len(pods) == expectedReady, nil
+	})
 }
 
 // PrepareColocationNode pre-isolates targetNode before multi_fastlet_colocation churn

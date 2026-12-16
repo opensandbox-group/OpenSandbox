@@ -67,6 +67,18 @@ type PublishWaiter interface {
 	WaitSandboxPublished(ctx context.Context, sandboxID string, pollInterval time.Duration) error
 }
 
+// PublishingPodObserver is an optional extension of PublishWaiter that samples Pod liveness
+// right before each CR poll so callers can verify the source Fastlet Pod stays alive for the
+// entire Publishing window without false positives if the Pod is deleted after Published.
+type PublishingPodObserver interface {
+	WaitSandboxPublishedWithObserver(
+		ctx context.Context,
+		sandboxID string,
+		pollInterval time.Duration,
+		probePodAlive func(context.Context) (alive bool, checked bool),
+	) (podPreserved bool, checkedAny bool, err error)
+}
+
 // RolloutTriggerOptions configures cluster rollout disruption operations invoked by rollout-disruption.
 type RolloutTriggerOptions struct {
 	PoolName          string

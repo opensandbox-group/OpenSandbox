@@ -46,7 +46,7 @@ import (
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/profile"
 )
 
-func (p *OverlayBDProvisioner) ensureRunnerRBAC(ctx context.Context, client kubernetes.Interface, benchNS string) error {
+func (p *OverlayBDProvisioner) ensureRunnerRBAC(ctx context.Context, client kubernetes.Interface, benchNS, systemNS string) error {
 	labels := map[string]string{
 		"app.kubernetes.io/name": runnerServiceAccountName,
 		managedByLabelKey:        managedByLabelValue,
@@ -91,7 +91,7 @@ func (p *OverlayBDProvisioner) ensureRunnerRBAC(ctx context.Context, client kube
 			{
 				APIGroups: []string{"apps"},
 				Resources: []string{"deployments"},
-				Verbs:     []string{"get", "list", "watch", "patch"},
+				Verbs:     []string{"get", "list", "watch"},
 			},
 			{
 				APIGroups: []string{"apps"},
@@ -173,7 +173,52 @@ func (p *OverlayBDProvisioner) ensureRunnerRBAC(ctx context.Context, client kube
 			},
 		},
 	}
-	return upsertRoleBinding(ctx, client, benchRB)
+	if err := upsertRoleBinding(ctx, client, benchRB); err != nil {
+		return err
+	}
+
+	// Namespaced system-only permissions for worker rollout controller (patching the
+	// controller Deployment in systemNS without granting cluster-wide Deployment patch).
+	if strings.TrimSpace(systemNS) == "" {
+		return nil
+	}
+	systemRole := &rbacv1.Role{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      runnerSystemRoleName,
+			Namespace: systemNS,
+			Labels:    labels,
+		},
+		Rules: []rbacv1.PolicyRule{
+			{
+				APIGroups: []string{"apps"},
+				Resources: []string{"deployments"},
+				Verbs:     []string{"get", "list", "watch", "patch"},
+			},
+		},
+	}
+	if err := upsertRole(ctx, client, systemRole); err != nil {
+		return err
+	}
+	systemRB := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      runnerSystemRoleName,
+			Namespace: systemNS,
+			Labels:    labels,
+		},
+		RoleRef: rbacv1.RoleRef{
+			APIGroup: rbacv1.GroupName,
+			Kind:     "Role",
+			Name:     runnerSystemRoleName,
+		},
+		Subjects: []rbacv1.Subject{
+			{
+				Kind:      rbacv1.ServiceAccountKind,
+				Name:      runnerServiceAccountName,
+				Namespace: benchNS,
+			},
+		},
+	}
+	return upsertRoleBinding(ctx, client, systemRB)
 }
 
 // ensureFastSandboxLoggingConfig creates the optional fast-sandbox-logging ConfigMap

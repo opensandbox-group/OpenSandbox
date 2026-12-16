@@ -1023,13 +1023,40 @@ func (r *collectorNodeResolver) SandboxNodes(ctx context.Context, sandboxIDs []s
 }
 
 func (r *collectorNodeResolver) WaitSandboxPublished(ctx context.Context, sandboxID string, pollInterval time.Duration) error {
+	_, _, err := r.waitSandboxPublished(ctx, sandboxID, pollInterval, nil)
+	return err
+}
+
+func (r *collectorNodeResolver) WaitSandboxPublishedWithObserver(
+	ctx context.Context,
+	sandboxID string,
+	pollInterval time.Duration,
+	probePodAlive func(context.Context) (alive bool, checked bool),
+) (bool, bool, error) {
+	return r.waitSandboxPublished(ctx, sandboxID, pollInterval, probePodAlive)
+}
+
+func (r *collectorNodeResolver) waitSandboxPublished(
+	ctx context.Context,
+	sandboxID string,
+	pollInterval time.Duration,
+	probePodAlive func(context.Context) (alive bool, checked bool),
+) (preserved bool, checkedAny bool, err error) {
+	preserved = true
 	if r.clients == nil || r.clients.DynamicClient == nil || strings.TrimSpace(sandboxID) == "" {
-		return nil
+		return preserved, false, nil
 	}
 	if pollInterval < 200*time.Millisecond {
 		pollInterval = 200 * time.Millisecond
 	}
 	for {
+		// Sample Pod liveness strictly BEFORE reading the Sandbox CR: monotonic state
+		// transitions guarantee that (!podAlive && CR != Published) proves premature Pod
+		// deletion, whereas a Pod deleted immediately after Published will not false-fail.
+		var podAlive, podChecked bool
+		if probePodAlive != nil {
+			podAlive, podChecked = probePodAlive(ctx)
+		}
 		var runtimeState string
 		var checkpointPublishState string
 		var foundCR bool
@@ -1041,8 +1068,8 @@ func (r *collectorNodeResolver) WaitSandboxPublished(ctx context.Context, sandbo
 				return r.clients.DynamicClient.Resource(collector.SandboxGVRV1Alpha1).Namespace(r.resourceNS).Get(ctx, sandboxID, metav1.GetOptions{})
 			},
 		} {
-			u, err := fetch()
-			if err != nil {
+			u, getErr := fetch()
+			if getErr != nil {
 				continue
 			}
 			foundCR = true
@@ -1055,30 +1082,63 @@ func (r *collectorNodeResolver) WaitSandboxPublished(ctx context.Context, sandbo
 			break
 		}
 		if !foundCR || (runtimeState == "" && checkpointPublishState == "") {
-			return nil
+			return preserved, checkedAny, nil
 		}
-		if strings.EqualFold(checkpointPublishState, "failed") {
-			return fmt.Errorf("sandbox %s checkpoint publish entered state=%s", sandboxID, checkpointPublishState)
+		if strings.EqualFold(checkpointPublishState, "failed") || strings.EqualFold(checkpointPublishState, "lost") {
+			if podChecked {
+				checkedAny = true
+				if !podAlive {
+					preserved = false
+				}
+			}
+			return preserved, checkedAny, fmt.Errorf("sandbox %s checkpoint publish entered state=%s", sandboxID, checkpointPublishState)
+		}
+		if strings.EqualFold(checkpointPublishState, "published") {
+			if podChecked && podAlive {
+				checkedAny = true
+			}
+			return preserved, checkedAny, nil
 		}
 		if strings.EqualFold(checkpointPublishState, "publishing") {
+			if podChecked {
+				checkedAny = true
+				if !podAlive {
+					preserved = false
+				}
+			}
 			select {
 			case <-ctx.Done():
-				return fmt.Errorf("wait for sandbox %s checkpoint publish (checkpoint.publishState=%s): %w", sandboxID, checkpointPublishState, ctx.Err())
+				return preserved, checkedAny, fmt.Errorf("wait for sandbox %s checkpoint publish (checkpoint.publishState=%s): %w", sandboxID, checkpointPublishState, ctx.Err())
 			case <-time.After(pollInterval):
 			}
 			continue
 		}
 		switch strings.ToLower(runtimeState) {
-		case "publishing", "pausing":
+		case "publishing", "pausing", "running", "ready", "creating", "pending", "starting":
+			if podChecked {
+				checkedAny = true
+				if !podAlive {
+					preserved = false
+				}
+			}
 			select {
 			case <-ctx.Done():
-				return fmt.Errorf("wait for sandbox %s checkpoint publish (last runtime.state=%s): %w", sandboxID, runtimeState, ctx.Err())
+				return preserved, checkedAny, fmt.Errorf("wait for sandbox %s checkpoint publish (last runtime.state=%s): %w", sandboxID, runtimeState, ctx.Err())
 			case <-time.After(pollInterval):
 			}
 		case "failed", "stopped", "unavailable":
-			return fmt.Errorf("sandbox %s entered runtime.state=%s while waiting for checkpoint publish", sandboxID, runtimeState)
+			if podChecked {
+				checkedAny = true
+				if !podAlive {
+					preserved = false
+				}
+			}
+			return preserved, checkedAny, fmt.Errorf("sandbox %s entered runtime.state=%s while waiting for checkpoint publish", sandboxID, runtimeState)
 		default:
-			return nil
+			if podChecked && podAlive {
+				checkedAny = true
+			}
+			return preserved, checkedAny, nil
 		}
 	}
 }

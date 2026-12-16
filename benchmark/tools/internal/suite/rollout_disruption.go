@@ -36,8 +36,8 @@ const (
 	rolloutPauseMarkerPath      = "/var/tmp/bench-rollout-pause-marker"
 	rolloutPauseDirtyPath       = "/var/tmp/bench-rollout-pause-dirty.bin"
 	rolloutIOProbeDataPath      = "/var/tmp/bench-io-probe.dat"
-	rolloutIOProbeLogPath       = "/var/tmp/bench-io-probe.log"
-	rolloutIOProbePIDPath       = "/var/tmp/bench-io-probe.pid"
+	rolloutIOProbeLogPath       = "/dev/shm/bench-io-probe.log"
+	rolloutIOProbePIDPath       = "/dev/shm/bench-io-probe.pid"
 	maxRolloutErrorSamples      = 30
 	defaultRolloutCreateTimeout = 30 * time.Second
 )
@@ -311,6 +311,7 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 		pCancel()
 		if err != nil {
 			log.Warn("failed to start in-VM disk IO probe", "sandbox", sv.ID, "error", err)
+			recordError("survivor_io_probe_start", "io_probe_start_error", sv.ID, err.Error())
 			return
 		}
 		// Give the background probe a brief moment to write its PID file and first log line.
@@ -502,6 +503,10 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 						return
 					}
 					opStart := time.Now()
+					// Snapshot placementActive BEFORE issuing CreateSandbox so in-flight creates
+					// admitted to an old Pod prior to drainingActive flipping true do not false-fail.
+					checkPlacement := stagedTrigger != nil && pHooks != nil &&
+						(pHooks.placementActive == nil || pHooks.placementActive.Load())
 					createCtx, createCancel := context.WithTimeout(ctx, defaultRolloutCreateTimeout)
 					cRes, cErr := client.CreateSandbox(createCtx, CreateOptions{
 						TemplateID:            templateID,
@@ -523,9 +528,7 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 
 					checkedOld := false
 					landedOnOld := false
-					if cErr == nil && cRes != nil && cRes.SandboxID != "" &&
-						stagedTrigger != nil && pHooks != nil &&
-						(pHooks.placementActive == nil || pHooks.placementActive.Load()) {
+					if cErr == nil && cRes != nil && cRes.SandboxID != "" && checkPlacement {
 						hasWatchedPods := false
 						if pHooks.oldPodMu != nil {
 							pHooks.oldPodMu.RLock()
@@ -762,8 +765,10 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 					recordError("survivor_verify_"+phaseName, "survivor_marker_mismatch", sv.ID,
 						fmt.Sprintf("expected=%q got=%q", sv.Marker, gotMarker))
 				}
-				if !sv.IOProbeStarted || procAlive {
+				if sv.IOProbeStarted && procAlive {
 					longProcAlive++
+				} else if !sv.IOProbeStarted {
+					recordError("survivor_proc_"+phaseName, "survivor_io_probe_not_started", sv.ID, "background in-VM IO probe failed to start")
 				} else {
 					recordError("survivor_proc_"+phaseName, "survivor_long_proc_dead", sv.ID, "background in-VM IO probe process exited unexpectedly")
 				}
@@ -1129,7 +1134,15 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 				}
 
 				pCtx, pCancel := context.WithTimeout(ctx, defaultPauseTimeout)
-				pRes, pErr := client.PauseImmediate(pCtx, sv.ID)
+				var (
+					pRes *PauseResult
+					pErr error
+				)
+				if hooks.PublishWaiter != nil {
+					pRes, pErr = client.PauseImmediate(pCtx, sv.ID)
+				} else {
+					pRes, pErr = client.Pause(pCtx, sv.ID, pollInterval, defaultPauseTimeout)
+				}
 				pCancel()
 				if pErr != nil {
 					code, _, _, _ := ClassifyError(pErr)
@@ -1142,25 +1155,51 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 					pauseAckLats = append(pauseAckLats, pRes.APIAckMs)
 				}
 
-				// Verify the survivor's own draining old Pod is still alive while async
-				// checkpoint publish/reap is running.
+				// Verify the survivor's own draining old Pod stays alive throughout the entire
+				// async checkpoint publish window (not just a single snapshot right after POST).
 				pubStart := time.Now()
-				if alive, aErr := session.PodAlive(ctx, sv.FastletPodName); aErr == nil {
-					checkedPres = true
-					if !alive {
-						preservedAll = false
-					}
-				}
-
 				if hooks.PublishWaiter != nil {
 					pubCtx, pubCancel := context.WithTimeout(ctx, defaultPauseTimeout)
-					pubErr := hooks.PublishWaiter.WaitSandboxPublished(pubCtx, sv.ID, 250*time.Millisecond)
+					var pubErr error
+					if obs, ok := hooks.PublishWaiter.(PublishingPodObserver); ok && sv.FastletPodName != "" {
+						podPreserved, podChecked, err := obs.WaitSandboxPublishedWithObserver(pubCtx, sv.ID, 250*time.Millisecond, func(probeCtx context.Context) (bool, bool) {
+							alive, aErr := session.PodAlive(probeCtx, sv.FastletPodName)
+							if aErr != nil {
+								return false, false
+							}
+							return alive, true
+						})
+						if podChecked {
+							checkedPres = true
+							if !podPreserved {
+								preservedAll = false
+							}
+						}
+						pubErr = err
+					} else {
+						if sv.FastletPodName != "" {
+							if alive, aErr := session.PodAlive(ctx, sv.FastletPodName); aErr == nil {
+								checkedPres = true
+								if !alive {
+									preservedAll = false
+								}
+							}
+						}
+						pubErr = hooks.PublishWaiter.WaitSandboxPublished(pubCtx, sv.ID, 250*time.Millisecond)
+					}
 					pubCancel()
 					if pubErr != nil {
 						code, _, _, _ := ClassifyError(pubErr)
 						recordError("pool_pause_publish", code, sv.ID, pubErr.Error())
 						client.BestEffortDelete(sv.ID)
 						continue
+					}
+				} else if sv.FastletPodName != "" {
+					if alive, aErr := session.PodAlive(ctx, sv.FastletPodName); aErr == nil {
+						checkedPres = true
+						if !alive {
+							preservedAll = false
+						}
 					}
 				}
 				pm.PublishSucceeded++

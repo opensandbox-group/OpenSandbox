@@ -540,7 +540,11 @@ Exits 2 when the rollout stalls, times out, or trips the pending-pod storm circu
 	}
 
 	execRollout := func(cmd *cobra.Command, profilePath, scenario string, opts collector.RolloutTriggerOptions) error {
-		if opts.Timeout <= 0 {
+		if scenario == collector.RolloutScenarioPoolBlocked {
+			if opts.BlockedObserve <= 30*time.Second {
+				return fmt.Errorf("--observe must be > 30s (exceeding poolUnschedulableWindow), got %s", opts.BlockedObserve)
+			}
+		} else if opts.Timeout <= 0 {
 			return fmt.Errorf("--timeout must be > 0, got %s", opts.Timeout)
 		}
 		if opts.PollInterval <= 0 {
