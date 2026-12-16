@@ -788,6 +788,31 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 		fleetMu.Unlock()
 		reportLiveCount(0)
 
+		if unresolvedPruned := len(unresolvedPrunedAct) + len(unresolvedPrunedIdle); unresolvedPruned > 0 && ctx.Err() == nil {
+			rec.recordOp(OperationSample{
+				Operation: fmt.Sprintf("mixed_resident_prune_%d", targetTotal),
+				Status:    "error",
+				ErrorCode: "resident_prune_timeout",
+			})
+			reason := fmt.Sprintf("tier %d resident pruning did not converge (%d sandbox(es) remained live)", targetTotal, unresolvedPruned)
+			tierRes := MixedWorkloadTierResult{
+				TargetTotal:       targetTotal,
+				TargetActive:      targetActive,
+				TargetBurst:       targetBurst,
+				TargetIdle:        targetIdle,
+				ReadyActive:       curActiveLen,
+				ReadyIdle:         curIdleLen,
+				PeakLiveSandboxes: curActiveLen + curIdleLen,
+				DurationSeconds:   time.Since(tierStartedAt).Seconds(),
+				StoppedEarly:      true,
+				StopReason:        reason,
+			}
+			earlyStopped = true
+			stopReason = reason
+			tierResults = append(tierResults, tierRes)
+			break
+		}
+
 		// 2. Top up 50% Active and 20% Idle resident base cohorts.
 		needActive := max(0, targetActive-curActiveLen)
 		needIdle := max(0, targetIdle-curIdleLen)
@@ -799,7 +824,10 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			burstEchoURL = fmt.Sprintf("%s?wave=%s-burst&sbx=burst", egressEchoBase, echoWaveTag)
 		}
 
-		var rampFailed int
+		var (
+			rampFailed          int
+			unresolvedRampCount int
+		)
 		rampRequested := needActive + needIdle
 		if needActive > 0 {
 			createdActive, failedActive, unresolvedAct := createMixedResidentBatch(
@@ -813,6 +841,7 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			}
 			fleetMu.Unlock()
 			rampFailed += failedActive
+			unresolvedRampCount += len(unresolvedAct)
 			reportLiveCount(0)
 		}
 		if needIdle > 0 {
@@ -827,6 +856,7 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			}
 			fleetMu.Unlock()
 			rampFailed += failedIdle
+			unresolvedRampCount += len(unresolvedIdle)
 			reportLiveCount(0)
 		}
 
@@ -840,6 +870,20 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			PeakLiveSandboxes: len(activeFleet) + len(idleFleet),
 		}
 
+		if unresolvedRampCount > 0 && ctx.Err() == nil {
+			rec.recordOp(OperationSample{
+				Operation: fmt.Sprintf("mixed_resident_cleanup_%d", targetTotal),
+				Status:    "error",
+				ErrorCode: "resident_cleanup_timeout",
+			})
+			tierRes.StoppedEarly = true
+			tierRes.StopReason = fmt.Sprintf("tier %d resident ramp failed-create cleanup did not converge (%d sandbox(es) remained live)", targetTotal, unresolvedRampCount)
+			tierRes.DurationSeconds = time.Since(tierStartedAt).Seconds()
+			earlyStopped = true
+			stopReason = tierRes.StopReason
+			tierResults = append(tierResults, tierRes)
+			break
+		}
 		if rampRequested > 0 && float64(rampFailed)/float64(rampRequested) > spec.MaxFailureRate {
 			tierRes.StoppedEarly = true
 			tierRes.StopReason = fmt.Sprintf("resident base ramp failure rate %.2f%% exceeded maxFailureRate %.2f%% (%d/%d failed)",
@@ -1725,12 +1769,25 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 						wCtx, wCancel := context.WithTimeout(context.Background(), 25*time.Second)
 						remDead, _ := waitSandboxesDeleted(wCtx, client, deadResidentIDs, 300*time.Millisecond)
 						wCancel()
+						if len(remDead) > 0 && ctx.Err() == nil {
+							deleteSandboxesBestEffort(client, remDead, spec.BatchCreateConcurrency)
+							rCtx, rCancel := context.WithTimeout(context.Background(), 15*time.Second)
+							remDead, _ = waitSandboxesDeleted(rCtx, client, remDead, 500*time.Millisecond)
+							rCancel()
+						}
 						if len(remDead) > 0 {
 							fleetMu.Lock()
 							for _, id := range remDead {
 								inFlightBurstIDs[id] = struct{}{}
 							}
 							fleetMu.Unlock()
+							if ctx.Err() == nil {
+								waveTeardownFailed = true
+								if !earlyStopped {
+									earlyStopped = true
+									stopReason = fmt.Sprintf("tier %d wave %d dead-resident cleanup did not converge (%d/%d sandboxes remained live)", targetTotal, waveIndex, len(remDead), len(deadResidentIDs))
+								}
+							}
 						}
 					}
 				}
@@ -1773,6 +1830,7 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 					missingAct := max(0, targetActive-len(activeFleet))
 					missingIdle := max(0, targetIdle-len(idleFleet))
 					fleetMu.Unlock()
+					var unresolvedRep int
 					if missingAct > 0 {
 						repAct, _, unresolvedRepAct := createMixedResidentBatch(
 							ctx, client, rec, templateID, baseImage, "active", missingAct,
@@ -1784,6 +1842,7 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 							inFlightBurstIDs[id] = struct{}{}
 						}
 						fleetMu.Unlock()
+						unresolvedRep += len(unresolvedRepAct)
 						reportLiveCount(0)
 					}
 					if missingIdle > 0 {
@@ -1797,7 +1856,15 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 							inFlightBurstIDs[id] = struct{}{}
 						}
 						fleetMu.Unlock()
+						unresolvedRep += len(unresolvedRepIdle)
 						reportLiveCount(0)
+					}
+					if unresolvedRep > 0 && ctx.Err() == nil {
+						waveTeardownFailed = true
+						if !earlyStopped {
+							earlyStopped = true
+							stopReason = fmt.Sprintf("tier %d wave %d resident replenishment cleanup did not converge (%d sandbox(es) remained live)", targetTotal, waveIndex, unresolvedRep)
+						}
 					}
 				}
 			}
@@ -2285,6 +2352,10 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 					failureReasons = append(failureReasons, fmt.Sprintf("sub-budget control tier %d burst exec failure rate %.2f%% exceeded %.2f%%",
 						tr.TargetTotal, float64(tr.BurstExecFailed)*100.0/float64(tr.BurstExecAttempted), spec.MaxFailureRate*100.0))
 				}
+				if tr.TargetBurst > 0 && !tr.StoppedEarly && (tr.BurstCreateSucceeded == 0 || tr.BurstExecSucceeded == 0) {
+					failureReasons = append(failureReasons, fmt.Sprintf("sub-budget control tier %d completed 0 burst workloads (create=%d/%d, exec=%d/%d, 429=%d)",
+						tr.TargetTotal, tr.BurstCreateSucceeded, tr.BurstCreateAttempted, tr.BurstExecSucceeded, tr.BurstExecAttempted, tr.BurstAdmission429))
+				}
 			}
 			non429BurstFail := max(0, tr.BurstCreateFailed-tr.BurstAdmission429)
 			allowedCreateFail := spec.MaxFailureRate
@@ -2311,6 +2382,18 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			if tr.ResidentProbeTotal > 0 && float64(tr.ResidentProbeFailed)/float64(tr.ResidentProbeTotal) > spec.MaxFailureRate {
 				failureReasons = append(failureReasons, fmt.Sprintf("tier %d resident probe failure rate %.2f%% exceeded %.2f%%",
 					tr.TargetTotal, float64(tr.ResidentProbeFailed)*100.0/float64(tr.ResidentProbeTotal), spec.MaxFailureRate*100.0))
+			}
+			if tr.TargetBurst > 0 && !tr.StoppedEarly {
+				if tr.BurstCreateAttempted == 0 || tr.BurstCreateSucceeded == 0 {
+					failureReasons = append(failureReasons, fmt.Sprintf("tier %d achieved 0/%d successful burst creates (%d HTTP 429); burst load never ran",
+						tr.TargetTotal, tr.BurstCreateAttempted, tr.BurstAdmission429))
+				} else if tr.BurstExecAttempted == 0 || tr.BurstExecSucceeded == 0 {
+					failureReasons = append(failureReasons, fmt.Sprintf("tier %d achieved 0/%d successful burst executions; burst workload never completed",
+						tr.TargetTotal, tr.BurstExecAttempted))
+				} else if float64(tr.BurstAdmission429)/float64(tr.BurstCreateAttempted) > 0.50 {
+					failureReasons = append(failureReasons, fmt.Sprintf("tier %d burst admission HTTP 429 rate %.2f%% exceeded 50.00%% (%d/%d); mixed occupancy saturated",
+						tr.TargetTotal, float64(tr.BurstAdmission429)*100.0/float64(tr.BurstCreateAttempted), tr.BurstAdmission429, tr.BurstCreateAttempted))
+				}
 			}
 			non429BurstFail := max(0, tr.BurstCreateFailed-tr.BurstAdmission429)
 			if tr.BurstCreateAttempted > 0 && float64(non429BurstFail)/float64(tr.BurstCreateAttempted) > spec.MaxFailureRate {
