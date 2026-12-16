@@ -1148,14 +1148,18 @@ class BatchSandboxProvider(WorkloadProvider):
         return None
 
     def _patch_pause_with_retry_bridge(self, sandbox_id: str, namespace: str, target: Optional[bool]) -> None:
-        self.patch_workload(sandbox_id, namespace, {"spec": {"pause": None}})
+        if self.patch_workload(sandbox_id, namespace, {"spec": {"pause": None}}) is None:
+            raise ValueError(f"Sandbox '{sandbox_id}' not found")
         try:
-            self.patch_workload(sandbox_id, namespace, {"spec": {"pause": target}})
-            return
+            patched = self.patch_workload(sandbox_id, namespace, {"spec": {"pause": target}})
         except Exception as exc:
+            if isinstance(exc, ApiException) and exc.status == 404:
+                raise
             current = self.get_workload(sandbox_id, namespace)
-            current_pause = None if not current else current.get("spec", {}).get("pause")
-            if current is not None and current_pause == target:
+            if current is None:
+                raise ValueError(f"Sandbox '{sandbox_id}' not found") from exc
+            current_pause = current.get("spec", {}).get("pause")
+            if current_pause == target:
                 logger.warning(
                     f"BatchSandbox {sandbox_id} retry bridge target patch raised "
                     f"{type(exc).__name__} but read-back confirmed spec.pause={target}"
@@ -1169,7 +1173,10 @@ class BatchSandboxProvider(WorkloadProvider):
             )
             retried = self.patch_workload(sandbox_id, namespace, {"spec": {"pause": target}})
             if retried is None:
-                raise exc
+                raise ValueError(f"Sandbox '{sandbox_id}' not found") from exc
+        else:
+            if patched is None:
+                raise ValueError(f"Sandbox '{sandbox_id}' not found")
 
     def update_expiration(self, sandbox_id: str, namespace: str, expires_at: datetime) -> None:
         batchsandbox = self.get_workload(sandbox_id, namespace)
@@ -1360,13 +1367,15 @@ class BatchSandboxProvider(WorkloadProvider):
         try:
             if resume_failed:
                 if rotation_patch is not None:
-                    self.patch_workload(sandbox_id, namespace, rotation_patch)
+                    if self.patch_workload(sandbox_id, namespace, rotation_patch) is None:
+                        raise ValueError(f"Sandbox '{sandbox_id}' not found")
                 self._patch_pause_with_retry_bridge(sandbox_id, namespace, False)
                 logger.info(f"Patched BatchSandbox {sandbox_id} retry bridge spec.pause=nil->false")
             else:
                 patch_body: Dict[str, Any] = rotation_patch if rotation_patch is not None else {"spec": {}}
                 patch_body.setdefault("spec", {})["pause"] = False
-                self.patch_workload(sandbox_id, namespace, patch_body)
+                if self.patch_workload(sandbox_id, namespace, patch_body) is None:
+                    raise ValueError(f"Sandbox '{sandbox_id}' not found")
                 logger.info(f"Patched BatchSandbox {sandbox_id} spec.pause=false")
         except Exception as exc:
             if new_secret_name is not None:
@@ -1376,6 +1385,8 @@ class BatchSandboxProvider(WorkloadProvider):
                     logger.warning(
                         f"Failed to cleanup unused egress signing Secret {new_secret_name}: {del_exc}"
                     )
+            if isinstance(exc, ApiException) and exc.status == 404:
+                raise ValueError(f"Sandbox '{sandbox_id}' not found") from exc
             if isinstance(exc, ApiException) and exc.status == 409:
                 raise ValueError(
                     f"Cannot resume sandbox '{sandbox_id}': concurrent update conflict; retry"
