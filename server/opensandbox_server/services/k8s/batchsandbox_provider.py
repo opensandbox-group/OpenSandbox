@@ -1292,6 +1292,8 @@ class BatchSandboxProvider(WorkloadProvider):
         batchsandbox = self.get_workload(sandbox_id, namespace)
         if not batchsandbox:
             raise ValueError(f"Sandbox '{sandbox_id}' not found")
+        if (batchsandbox.get("metadata") or {}).get("deletionTimestamp"):
+            raise ValueError("Cannot resume: sandbox is being deleted")
 
         status = batchsandbox.get("status", {})
         phase = status.get("phase", "")
