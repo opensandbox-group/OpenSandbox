@@ -173,6 +173,15 @@ type harnessOpts struct {
 
 func newHarness(t *testing.T, ho harnessOpts) *harness {
 	t.Helper()
+	h, err := newHarnessWithKey(t, ho, testAdapterAPIKey)
+	if err != nil {
+		t.Fatalf("adapter.New: %v", err)
+	}
+	return h
+}
+
+func newHarnessWithKey(t *testing.T, ho harnessOpts, key string) (*harness, error) {
+	t.Helper()
 	fn := fakenative.New(fakenative.Config{
 		APIKey: testNativeAPIKey, BasePath: "/v1", RetainTerminated: ho.retainTerminated,
 		DefaultTemplates: []fakenative.TemplateSpec{
@@ -209,7 +218,7 @@ func newHarness(t *testing.T, ho harnessOpts) *harness {
 	env := map[string]string{
 		"E2B_SHIM_NATIVE_API_URL": nativeSrv.URL + "/v1", "E2B_SHIM_ADAPTER_ID": testAdapterID,
 		"E2B_SHIM_HMAC_KEY_VERSION": testKeyVersion, "E2B_SHIM_TIMEOUT_MAX_SECONDS": "3600",
-		"E2B_SHIM_ADAPTER_API_KEY": testAdapterAPIKey, "E2B_SHIM_NATIVE_API_KEY": testNativeAPIKey,
+		"E2B_SHIM_ADAPTER_API_KEY": key, "E2B_SHIM_NATIVE_API_KEY": testNativeAPIKey,
 		"E2B_SHIM_HMAC_KEY": testHMACKey, "E2B_SHIM_TEMPLATES": string(templatesJSON),
 	}
 	if ho.domain != "" {
@@ -239,11 +248,11 @@ func newHarness(t *testing.T, ho harnessOpts) *harness {
 		MaxBodyBytes:          ho.maxBodyBytes,
 	})
 	if err != nil {
-		t.Fatalf("adapter.New: %v", err)
+		return nil, err
 	}
 	shimSrv := httptest.NewServer(h)
 	t.Cleanup(shimSrv.Close)
-	return &harness{createAttempts: &creates, deleteAttempts: &deletes, fakeNative: fn, shimHTTP: shimSrv, init: init, admission: adm, logs: logs, cfg: cfg, handler: h}
+	return &harness{createAttempts: &creates, deleteAttempts: &deletes, fakeNative: fn, shimHTTP: shimSrv, init: init, admission: adm, logs: logs, cfg: cfg, handler: h}, nil
 }
 
 func (h *harness) addFault(t *testing.T, rule fakenative.FaultRule) {
@@ -372,6 +381,40 @@ func TestZeroValueHandler(t *testing.T) {
 	if out.Message == "" || w.Header().Get("Content-Type") != "application/json" {
 		t.Fatal("uninitialized handler must return a JSON error envelope")
 	}
+}
+
+func TestAdapterAPIKeyWhitespace(t *testing.T) {
+	for _, tc := range []struct{ name, key string }{
+		{"leading_space", " " + testAdapterAPIKey},
+		{"trailing_space", testAdapterAPIKey + " "},
+		{"spaces_only", "   "},
+		{"leading_tab", "\t" + testAdapterAPIKey},
+		{"trailing_tab", testAdapterAPIKey + "\t"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, err := newHarnessWithKey(t, harnessOpts{}, tc.key)
+			if err == nil {
+				resp, _ := h.do(t, http.MethodGet, "/compat/e2b/v2/sandboxes", tc.key, "")
+				t.Fatalf("constructor accepted key with surrounding whitespace, HTTP status with the configured key = %d", resp.StatusCode)
+			}
+			if !strings.Contains(err.Error(), "adapter_api_key") || strings.Contains(err.Error(), testAdapterAPIKey) {
+				t.Fatal("error must identify the field without including the key")
+			}
+		})
+	}
+
+	t.Run("internal_spaces", func(t *testing.T) {
+		const key = "fixture  key"
+		h, err := newHarnessWithKey(t, harnessOpts{}, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The authenticated list route returns 501 without touching the backend.
+		resp, body := h.do(t, http.MethodGet, "/compat/e2b/v2/sandboxes", key, "")
+		assertAPIError(t, resp, body, http.StatusNotImplemented, "operation_not_supported", false)
+		resp, body = h.do(t, http.MethodGet, "/compat/e2b/v2/sandboxes", "fixture key", "")
+		assertAPIError(t, resp, body, http.StatusUnauthorized, "unauthorized", false)
+	})
 }
 
 func TestNewValidationAndPorts(t *testing.T) {

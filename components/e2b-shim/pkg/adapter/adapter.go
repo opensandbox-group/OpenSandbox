@@ -138,6 +138,10 @@ func New(opts Options) (*Handler, error) {
 	if strings.ContainsFunc(rawAPIKey, unicode.IsControl) {
 		return nil, errors.New("adapter: adapter_api_key must not contain control characters")
 	}
+	// net/http removes surrounding spaces from header values before authentication.
+	if strings.HasPrefix(rawAPIKey, " ") || strings.HasSuffix(rawAPIKey, " ") {
+		return nil, errors.New("adapter: adapter_api_key must not start or end with a space")
+	}
 	catalog, err := rules.NewTemplateCatalog(cfg.Templates, rules.TimeoutPolicy{
 		DefaultSeconds: cfg.TimeoutDefaultSeconds,
 		MinSeconds:     cfg.TimeoutMinSeconds,

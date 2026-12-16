@@ -141,11 +141,12 @@ Precedence, highest first: `--listen` flag, environment variable, configuration 
 - A secret comes from one source. Setting both `E2B_SHIM_X` and `E2B_SHIM_X_FILE` for the same secret is an error.
 - Missing, empty, or unreadable secrets are errors.
 - For file sources, one trailing `\n` or `\r\n` is removed. No other trimming is applied. Environment values are used as is.
+- The standalone handler constructor (`adapter.New`) rejects `adapter_api_key` values with control characters or leading or trailing ASCII spaces. Spaces inside the key are significant.
 - Loaded secrets are redacted in every formatted, JSON, and log output of the configuration.
 
 ## Limitations
 
-- No E2B API, command, or file operation is implemented. The pinned SDK candidate `e2b==2.62.1`, envd `0.8.0`, and Fast Sandbox backends are not tested.
+- The binary exposes no E2B routes. The handler tests use local fixtures and do not exercise the pinned SDK candidate `e2b==2.62.1`, envd `0.8.0`, or a Fast Sandbox backend.
 - `/healthz` is liveness only.
 - `timeout_max_seconds` is not checked against the native server.
 - Template mappings are not checked against native templates.
