@@ -349,6 +349,29 @@ result = await sandbox.commands.run(
 print(f"exit_code: {result.exit_code}")
 ```
 
+#### Cancelling a foreground command
+
+Closing the output stream leaves the remote command running. Pass
+`RunCommandOpts(interrupt_on_cancel=True)` to ask the async SDK to interrupt
+a foreground command when its asyncio task is cancelled.
+
+```python
+from datetime import timedelta
+from opensandbox.models.execd import RunCommandOpts
+
+await sandbox.commands.run(
+    "sleep 30",
+    opts=RunCommandOpts(interrupt_on_cancel=True, timeout=timedelta(seconds=45)),
+)
+```
+
+The SDK uses the command ID from the `init` event to request
+`DELETE /command?id={id}` before a terminal event arrives. It waits up to
+`request_timeout` for the interrupt and propagates `asyncio.CancelledError`
+even if the interrupt fails. Set a command timeout to limit the process
+lifetime if cancellation precedes `init` or the network is unavailable.
+Synchronous calls and background commands are unaffected.
+
 ### 4. Comprehensive File Operations
 
 Manage files and directories, including read, write, list, delete, and search.
