@@ -41,66 +41,19 @@
 set -euxo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SERVER_PID=""
+source "${REPO_ROOT}/scripts/common/docker-e2e-server.sh"
 
 cleanup() {
-  stop_server || true
+  e2e_stop_server || true
 }
 trap cleanup EXIT
 
 run_server() {
-  cd "${REPO_ROOT}/server"
-  export OPENSANDBOX_INSECURE_SERVER=YES
-  uv sync
-  # Run without --reload and in its own process group so stop_server terminates
-  # both uv and the uvicorn process before the next phase binds port 8080.
-  set -m
-  uv run opensandbox-server > server.log 2>&1 &
-  SERVER_PID=$!
-  set +m
-  cd "${REPO_ROOT}"
-
-  for _ in $(seq 1 30); do
-    if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
-      echo "Server process ${SERVER_PID} exited unexpectedly before becoming healthy" >&2
-      cat "${REPO_ROOT}/server/server.log" >&2 || true
-      return 1
-    fi
-    if curl -sf --max-time 1 http://127.0.0.1:8080/health >/dev/null 2>&1; then
-      return 0
-    fi
-    sleep 1
-  done
-
-  echo "Server process ${SERVER_PID} did not become healthy within 30s" >&2
-  cat "${REPO_ROOT}/server/server.log" >&2 || true
-  return 1
+  e2e_start_server
 }
 
 stop_server() {
-  if [ -n "${SERVER_PID}" ]; then
-    local pid="${SERVER_PID}"
-    SERVER_PID=""
-    kill -TERM -- -"${pid}" 2>/dev/null || kill -TERM "${pid}" 2>/dev/null || true
-    for _ in $(seq 1 20); do
-      if ! kill -0 -- -"${pid}" 2>/dev/null && ! kill -0 "${pid}" 2>/dev/null; then
-        break
-      fi
-      sleep 0.5
-    done
-    if kill -0 -- -"${pid}" 2>/dev/null || kill -0 "${pid}" 2>/dev/null; then
-      kill -KILL -- -"${pid}" 2>/dev/null || kill -KILL "${pid}" 2>/dev/null || true
-    fi
-    wait "${pid}" 2>/dev/null || true
-    for _ in $(seq 1 10); do
-      if ! curl -sf --max-time 1 http://127.0.0.1:8080/health >/dev/null 2>&1; then
-        return 0
-      fi
-      sleep 0.5
-    done
-    echo "Server on 127.0.0.1:8080 is still responding after stopping PID ${pid}" >&2
-    return 1
-  fi
+  e2e_stop_server
 }
 
 run_pytest() {
