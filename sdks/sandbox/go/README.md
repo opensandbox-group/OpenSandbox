@@ -257,6 +257,13 @@ updated, err := egress.PatchPolicy(ctx, []opensandbox.NetworkRule{
 })
 ```
 
+Use `sandbox.ReplaceEgressPolicy(ctx, policy)` to replace the default action and
+all rules through the lifecycle API. For incremental updates, pass
+`opensandbox.PolicyMutationOptions{DropEstablished: true}` to
+`sandbox.PatchEgressRulesWithOptions` or `sandbox.DeleteEgressRulesWithOptions`
+to ask a `dns+nft` sidecar to close connections to newly forbidden destinations.
+The response reports the best-effort count in `DroppedEstablished`.
+
 ### Use Credential Vault
 
 Credential Vault injects outbound credentials from the egress sidecar while keeping real secrets out of sandbox environment variables, commands, files, and logs. Create the sandbox with `CredentialProxy` enabled, then write credentials and bindings through the sandbox helpers or `EgressClient`.
