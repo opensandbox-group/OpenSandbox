@@ -43,15 +43,20 @@ func newTestRecorder(t *testing.T, minInterval time.Duration) (*RedisRecorder, *
 	mr := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
 	var now atomic.Int64
 	now.Store(time.Now().UnixMilli())
-	recorder, err := NewRedisRecorder(context.Background(), client, RedisConfig{
+	recorder, err := NewRedisRecorder(ctx, client, RedisConfig{
 		TTL:         30 * time.Minute,
 		MinInterval: minInterval,
 		NowMillis:   now.Load,
 		Logger:      mustLogger(),
 	})
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		cancel()
+		recorder.Wait()
+	})
 	return recorder, mr, &now
 }
 

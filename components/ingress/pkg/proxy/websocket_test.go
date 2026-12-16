@@ -50,8 +50,7 @@ func webSocketProxyWithHeaderMode(t *testing.T) {
 		},
 	}
 
-	ctx := context.Background()
-	proxy := NewProxy(ctx, provider, ModeHeader, nil, nil, nil)
+	proxy := NewProxy(provider, ModeHeader, nil, nil, nil)
 	proxySrv := httptest.NewServer(proxy)
 	t.Cleanup(proxySrv.Close)
 	proxyURL := "ws" + strings.TrimPrefix(proxySrv.URL, "http")
@@ -103,8 +102,7 @@ func webSocketProxyWithURIMode(t *testing.T) {
 		},
 	}
 
-	ctx := context.Background()
-	proxy := NewProxy(ctx, provider, ModeURI, nil, nil, nil)
+	proxy := NewProxy(provider, ModeURI, nil, nil, nil)
 	proxySrv := httptest.NewServer(proxy)
 	t.Cleanup(proxySrv.Close)
 	proxyURL := "ws" + strings.TrimPrefix(proxySrv.URL, "http")
@@ -162,7 +160,7 @@ func startProxyForBehaviorTest(t *testing.T, backendMux *http.ServeMux, opts ...
 	t.Helper()
 
 	provider := &mockProvider{endpoints: map[string]string{"test-sandbox": "127.0.0.1"}}
-	proxy := NewProxy(context.Background(), provider, ModeHeader, nil, nil, nil, opts...)
+	proxy := NewProxy(provider, ModeHeader, nil, nil, nil, opts...)
 
 	backendSrv := httptest.NewServer(backendMux)
 	t.Cleanup(backendSrv.Close)

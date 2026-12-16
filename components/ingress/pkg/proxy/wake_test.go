@@ -127,7 +127,6 @@ func newWakeTestProxy(t *testing.T, provider sandbox.Provider, lifecycle wake.Li
 	waker, err := wake.NewWaker(budget, lifecycle, act, wake.AllowAll())
 	require.NoError(t, err)
 	return NewProxy(
-		context.Background(),
 		provider,
 		ModeHeader,
 		nil,

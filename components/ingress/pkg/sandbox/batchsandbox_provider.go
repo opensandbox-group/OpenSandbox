@@ -42,10 +42,13 @@ type BatchSandboxProvider struct {
 func NewBatchSandboxProvider(
 	config *rest.Config,
 	resyncPeriod time.Duration,
-) *BatchSandboxProvider {
+) (*BatchSandboxProvider, error) {
+	if config == nil {
+		return nil, errors.New("kubernetes rest config is required")
+	}
 	client, err := clientset.NewForConfig(config)
 	if err != nil {
-		panic(fmt.Sprintf("failed to create sandbox clientset: %v", err))
+		return nil, fmt.Errorf("create sandbox clientset: %w", err)
 	}
 	return newBatchSandboxProviderWithClient(client, resyncPeriod)
 }
@@ -53,7 +56,7 @@ func NewBatchSandboxProvider(
 func newBatchSandboxProviderWithClient(
 	client clientset.Interface,
 	resyncPeriod time.Duration,
-) *BatchSandboxProvider {
+) (*BatchSandboxProvider, error) {
 	informerFactory := informers.NewSharedInformerFactoryWithOptions(
 		client,
 		resyncPeriod,
@@ -70,7 +73,7 @@ func newBatchSandboxProviderWithClient(
 			return []string{bs.Name}, nil
 		},
 	}); err != nil {
-		panic(fmt.Sprintf("failed to add BatchSandbox indexer: %v", err))
+		return nil, fmt.Errorf("add BatchSandbox indexer: %w", err)
 	}
 
 	return &BatchSandboxProvider{
@@ -78,7 +81,7 @@ func newBatchSandboxProviderWithClient(
 		lister:          batchSandboxInformer.Lister(),
 		informer:        batchSandboxInformer.Informer(),
 		informerSynced:  batchSandboxInformer.Informer().HasSynced,
-	}
+	}, nil
 }
 
 func (p *BatchSandboxProvider) Start(ctx context.Context) error {

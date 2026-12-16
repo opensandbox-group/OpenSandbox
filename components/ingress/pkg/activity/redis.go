@@ -94,6 +94,7 @@ type RedisRecorder struct {
 	lastSent  sync.Map
 	ch        chan observation
 	stopped   atomic.Bool
+	workers   sync.WaitGroup
 	nowMillis func() int64
 
 	// scriptSHA caches the loaded Lua script; batches send EVALSHA and a
@@ -125,14 +126,22 @@ func NewRedisRecorder(ctx context.Context, client *redis.Client, cfg RedisConfig
 	}
 	r := &RedisRecorder{client: client, cfg: cfg, ch: make(chan observation, recordChanCap), nowMillis: nowMillis}
 	for range recordWorkers {
-		go r.runWorker(ctx)
+		r.workers.Add(1)
+		go func() {
+			defer r.workers.Done()
+			r.runWorker(ctx)
+		}()
 	}
 	go func() {
 		<-ctx.Done()
 		r.stopped.Store(true)
 	}()
 	if cfg.MinInterval > 0 {
-		go wait.UntilWithContext(ctx, r.runCleanupThrottle, cfg.MinInterval*2)
+		r.workers.Add(1)
+		go func() {
+			defer r.workers.Done()
+			wait.UntilWithContext(ctx, r.runCleanupThrottle, cfg.MinInterval*2)
+		}()
 	}
 	// Surface an unreachable Redis now; the recorder still starts — activity
 	// failures must never block the ingress.
@@ -141,6 +150,11 @@ func NewRedisRecorder(ctx context.Context, client *redis.Client, cfg RedisConfig
 			"activity: Redis is not reachable at startup; activity observations will be dropped until it recovers")
 	}
 	return r, nil
+}
+
+// Wait blocks until background workers exit after ctx cancellation.
+func (r *RedisRecorder) Wait() {
+	r.workers.Wait()
 }
 
 // runWorker drains observations into batches and flushes each batch as one

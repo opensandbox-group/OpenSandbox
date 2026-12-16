@@ -92,7 +92,7 @@ func httpProxyWithHeaderMode(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	proxy := NewProxy(ctx, provider, ModeHeader, nil, nil, nil)
+	proxy := NewProxy(provider, ModeHeader, nil, nil, nil)
 	proxyServer := httptest.NewServer(proxy)
 	defer proxyServer.Close()
 
@@ -157,7 +157,7 @@ func httpProxyWithURIMode(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	proxy := NewProxy(ctx, provider, ModeURI, nil, nil, nil)
+	proxy := NewProxy(provider, ModeURI, nil, nil, nil)
 	proxyServer := httptest.NewServer(proxy)
 	defer proxyServer.Close()
 

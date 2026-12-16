@@ -16,7 +16,6 @@ package proxy
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -81,7 +80,7 @@ type Proxy struct {
 	websocketMessageSizeLimit int64
 }
 
-func NewProxy(_ context.Context, sandboxProvider sandbox.Provider, mode Mode, renewIntentPublisher renewintent.Publisher, secure *signature.Verifier, scope *routescope.Verifier, opts ...Option) *Proxy {
+func NewProxy(sandboxProvider sandbox.Provider, mode Mode, renewIntentPublisher renewintent.Publisher, secure *signature.Verifier, scope *routescope.Verifier, opts ...Option) *Proxy {
 	options := proxyOptions{webSocketMessageSizeLimit: defaultWebSocketMessageSizeLimit}
 	for _, opt := range opts {
 		opt(&options)
@@ -187,7 +186,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 			// Never append an error to an already-committed stream.
 			if !sw.written {
-				http.Error(sw, panicErr, http.StatusBadGateway)
+				writeIngressError(sw, r, errors.New("internal proxy error"), http.StatusBadGateway)
 			}
 		}
 	}()
