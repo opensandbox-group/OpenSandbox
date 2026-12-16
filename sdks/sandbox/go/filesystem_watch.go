@@ -103,6 +103,10 @@ func (e *ExecdClient) WatchFiles(ctx context.Context, path string, opts WatchOpt
 	err := e.client.doStreamRequest(ctx, http.MethodGet, "/files/watch?"+params.Encode(), nil, func(se StreamEvent) error {
 		var event FilesystemEvent
 		if err := json.Unmarshal([]byte(se.Data), &event); err != nil {
+			if rootGone {
+				// The watch already ended; nothing is lost.
+				return nil
+			}
 			// execd writes whole events, so one that does not decode was
 			// cut short.
 			return fmt.Errorf("%w: decode filesystem event: %w", ErrWatchInterrupted, err)
@@ -113,7 +117,7 @@ func (e *ExecdClient) WatchFiles(ctx context.Context, path string, opts WatchOpt
 		case FilesystemEventInit:
 			root = event.Path
 		case FilesystemEventRemove, FilesystemEventRename:
-			if event.Path == root {
+			if root != "" && event.Path == root {
 				rootGone = true
 			}
 		}
@@ -128,6 +132,9 @@ func (e *ExecdClient) WatchFiles(ctx context.Context, path string, opts WatchOpt
 	switch {
 	case err != nil && ctx.Err() != nil:
 		return err
+	case rootGone && errors.Is(err, errSSERead):
+		// A stream that breaks after the watched directory went loses nothing.
+		return nil
 	case errors.Is(err, errSSERead), errors.Is(err, errEmptySSEStream):
 		return fmt.Errorf("%w: %w", ErrWatchInterrupted, err)
 	case err == nil && !rootGone:
