@@ -1313,3 +1313,106 @@ func TestCreateRejectsControlCharactersInNamesAndMatchFields(t *testing.T) {
 		})
 	}
 }
+
+func TestCredentialVaultRequestHeaderSelectorsAreSanitizedAndRetained(t *testing.T) {
+	request := testCredentialVaultRequest()
+	request.Bindings[0].Match.RequestHeaders = []RequestHeaderSelector{{
+		Name:  "X-Tenant",
+		Value: "  selector-private-marker\t",
+	}}
+	store := NewStore(nil, func() bool { return true })
+	pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"code.example.com"}]}`)
+	state, err := store.Create(request, pol)
+	require.NoError(t, err)
+	require.Len(t, state.Bindings[0].Match.RequestHeaders, 1)
+	require.Equal(t, "X-Tenant", state.Bindings[0].Match.RequestHeaders[0].Name)
+	require.Empty(t, state.Bindings[0].Match.RequestHeaders[0].Value)
+	encodedState, err := json.Marshal(state)
+	require.NoError(t, err)
+	require.NotContains(t, string(encodedState), "selector-private-marker")
+
+	snapshot, err := store.ActiveSnapshot()
+	require.NoError(t, err)
+	require.Equal(t, []RequestHeaderSelector{{Name: "X-Tenant", Value: "selector-private-marker"}}, snapshot.Bindings[0].Match.RequestHeaders)
+}
+
+func TestCredentialVaultRejectsInvalidRequestHeaderSelectors(t *testing.T) {
+	invalid := []RequestHeaderSelector{{Name: "Bad Name", Value: "selector-private-marker"}}
+	tests := []struct {
+		name      string
+		selectors []RequestHeaderSelector
+	}{
+		{name: "invalid token", selectors: invalid},
+		{name: "duplicate case insensitive name", selectors: []RequestHeaderSelector{{Name: "X-Tenant", Value: "a"}, {Name: "x-tenant", Value: "b"}}},
+		{name: "reserved name", selectors: []RequestHeaderSelector{{Name: "Host", Value: "selector-private-marker"}}},
+		{name: "reserved forwarded header", selectors: []RequestHeaderSelector{{Name: "X-Forwarded-For", Value: "selector-private-marker"}}},
+		{name: "blank value", selectors: []RequestHeaderSelector{{Name: "X-Tenant", Value: " \t"}}},
+		{name: "value control char", selectors: []RequestHeaderSelector{{Name: "X-Tenant", Value: "a\nb"}}},
+		{name: "empty array", selectors: []RequestHeaderSelector{}},
+		{name: "too many selectors", selectors: []RequestHeaderSelector{
+			{Name: "A", Value: "selector-private-marker"}, {Name: "B", Value: "selector-private-marker"},
+			{Name: "C", Value: "selector-private-marker"}, {Name: "D", Value: "selector-private-marker"},
+			{Name: "E", Value: "selector-private-marker"},
+		}},
+	}
+	pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"code.example.com"}]}`)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			request := testCredentialVaultRequest()
+			request.Bindings[0].Match.RequestHeaders = tc.selectors
+			store := NewStore(nil, func() bool { return true })
+			_, err := store.Create(request, pol)
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "selector-private-marker")
+		})
+	}
+}
+
+func TestCredentialVaultAllowsAuthorizationAndContentTypeSelectors(t *testing.T) {
+	for _, name := range []string{"Authorization", "Content-Type"} {
+		t.Run(name, func(t *testing.T) {
+			request := testCredentialVaultRequest()
+			request.Bindings[0].Match.RequestHeaders = []RequestHeaderSelector{{Name: name, Value: "selector-private-marker"}}
+			store := NewStore(nil, func() bool { return true })
+			pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"code.example.com"}]}`)
+			_, err := store.Create(request, pol)
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestBindingConflictHonorsMutuallyExclusiveRequestHeaderSelectors(t *testing.T) {
+	base := Match{
+		Schemes: []string{"https"},
+		Hosts:   []string{"code.example.com"},
+		Methods: []string{"GET"},
+		Paths:   []string{"/api/*"},
+	}
+	auth := Auth{Type: "apiKey", Name: "X-Shared", Credential: "gitlab-token"}
+	binding := func(name string, selectors ...RequestHeaderSelector) Binding {
+		match := cloneMatch(base)
+		match.RequestHeaders = selectors
+		return Binding{Name: name, Match: match, Auth: auth}
+	}
+	alpha := RequestHeaderSelector{Name: "X-Tenant", Value: "Alpha"}
+	beta := RequestHeaderSelector{Name: "x-tenant", Value: "Beta"}
+	tests := []struct {
+		name    string
+		a       Binding
+		b       Binding
+		wantErr bool
+	}{
+		{name: "different shared selector values are mutually exclusive", a: binding("a", alpha), b: binding("b", beta)},
+		{name: "same value still conflicts", a: binding("a", alpha), b: binding("b", RequestHeaderSelector{Name: "x-tenant", Value: "Alpha"}), wantErr: true},
+		{name: "generic and selector overlap still conflicts", a: binding("a"), b: binding("b", alpha), wantErr: true},
+		{name: "different selector names still conflict", a: binding("a", alpha), b: binding("b", RequestHeaderSelector{Name: "X-Region", Value: "Beta"}), wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateBindingAmbiguity(map[string]Binding{tc.a.Name: tc.a, tc.b.Name: tc.b})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("binding conflict result = %v, want error=%t", err, tc.wantErr)
+			}
+		})
+	}
+}

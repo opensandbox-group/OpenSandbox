@@ -48,6 +48,7 @@ class _Log:
 class _Headers:
     def __init__(self, values: dict[str, str]) -> None:
         self._values = dict(values)
+        self._multiple: dict[str, list[str]] = {}
 
     def get(self, name: str, default: str = "") -> str:
         for key, value in self._values.items():
@@ -57,6 +58,13 @@ class _Headers:
 
     def items(self, multi: bool = False) -> list[tuple[str, str]]:
         return list(self._values.items())
+
+    def get_all(self, name: str) -> list[str]:
+        for key, values in self._multiple.items():
+            if key.lower() == name.lower():
+                return list(values)
+        value = self.get(name, "")
+        return [value] if value else []
 
     def __setitem__(self, name: str, value: str) -> None:
         self._values[name] = value
@@ -309,6 +317,204 @@ class SystemAddonRedactionTest(unittest.TestCase):
         self.assertEqual(("init", "/tmp/active.sock", 0.25), calls[0])
         self.assertEqual(("request", "GET", system.ACTIVE_VAULT_PATH), calls[1])
         self.assertEqual(("close", None, None), calls[-1])
+
+    def test_request_header_selectors_choose_one_same_scope_binding(self) -> None:
+        system = _load_system_module()
+        flow = _Flow()
+        flow.request.headers["X-Tenant"] = "\tAlpha "
+        vault = system.ActiveVault(
+            1,
+            [
+                {
+                    "name": "tenant-a",
+                    "match": {"hosts": ["code.example.com"], "methods": ["GET"], "paths": ["/api/*"], "requestHeaders": [{"name": "x-tenant", "value": "Alpha"}]},
+                    "headers": [],
+                    "substitutions": [],
+                },
+                {
+                    "name": "tenant-b",
+                    "match": {"hosts": ["code.example.com"], "methods": ["GET"], "paths": ["/api/*"], "requestHeaders": [{"name": "X-Tenant", "value": "Beta"}]},
+                    "headers": [],
+                    "substitutions": [],
+                },
+            ],
+            [],
+        )
+
+        selected = system._select_bindings(flow, vault)
+
+        self.assertEqual(["tenant-a"], [binding["name"] for binding in selected])
+
+    def test_request_header_selector_compares_comma_value_as_one_field(self) -> None:
+        system = _load_system_module()
+        flow = _Flow()
+        flow.request.headers["X-Tenant"] = "Alpha, Beta"
+        vault = system.ActiveVault(
+            1,
+            [
+                {
+                    "name": "tenant-a",
+                    "match": {
+                        "hosts": ["code.example.com"],
+                        "methods": ["GET"],
+                        "paths": ["/api/*"],
+                        "requestHeaders": [{"name": "X-Tenant", "value": "Alpha, Beta"}],
+                    },
+                    "headers": [],
+                    "substitutions": [],
+                }
+            ],
+            [],
+        )
+
+        selected = system._select_bindings(flow, vault)
+
+        self.assertEqual(["tenant-a"], [binding["name"] for binding in selected])
+
+    def test_request_header_selector_mismatch_is_rejected_without_fallback(self) -> None:
+        system = _load_system_module()
+        flow = _Flow()
+        vault = system.ActiveVault(
+            1,
+            [
+                {
+                    "name": "tenant-a",
+                    "match": {"hosts": ["code.example.com"], "methods": ["GET"], "paths": ["/api/*"], "requestHeaders": [{"name": "X-Tenant", "value": "Alpha"}]},
+                    "headers": [],
+                    "substitutions": [],
+                }
+            ],
+            [],
+        )
+
+        selected = system._select_bindings(flow, vault)
+
+        self.assertEqual([], selected)
+        self.assertIsNotNone(flow.response)
+        self.assertEqual(403, flow.response.status_code)
+
+    def test_request_header_selector_rejects_repeated_field_lines(self) -> None:
+        system = _load_system_module()
+        flow = _Flow()
+        flow.request.headers["X-Tenant"] = "Alpha"
+        flow.request.headers._multiple["X-Tenant"] = ["Alpha", "Alpha"]
+        vault = system.ActiveVault(
+            1,
+            [
+                {
+                    "name": "tenant-a",
+                    "match": {"hosts": ["code.example.com"], "methods": ["GET"], "paths": ["/api/*"], "requestHeaders": [{"name": "X-Tenant", "value": "Alpha"}]},
+                    "headers": [],
+                    "substitutions": [],
+                }
+            ],
+            [],
+        )
+
+        selected = system._select_bindings(flow, vault)
+
+        self.assertEqual([], selected)
+        self.assertIsNotNone(flow.response)
+        self.assertEqual(403, flow.response.status_code)
+
+    def test_request_header_selector_filters_matched_bindings_before_composition(self) -> None:
+        system = _load_system_module()
+        flow = _Flow()
+        flow.request.headers["X-Tenant"] = "Beta"
+        vault = system.ActiveVault(
+            1,
+            [
+                {
+                    "name": "exact",
+                    "match": {"hosts": ["code.example.com"], "methods": ["GET"], "paths": ["/api/*"], "requestHeaders": [{"name": "X-Tenant", "value": "Alpha"}]},
+                    "headers": [],
+                    "substitutions": [],
+                },
+                {
+                    "name": "wildcard",
+                    "match": {"hosts": ["*.example.com"], "methods": ["GET"], "paths": ["/api/*"], "requestHeaders": [{"name": "X-Tenant", "value": "Beta"}]},
+                    "headers": [],
+                    "substitutions": [],
+                },
+            ],
+            [],
+        )
+
+        selected = system._select_bindings(flow, vault)
+
+        self.assertEqual(["wildcard"], [binding["name"] for binding in selected])
+
+    def test_active_vault_parser_preserves_request_header_selectors(self) -> None:
+        system = _load_system_module()
+        vault = system._parse_active_vault(
+            {
+                "revision": 1,
+                "bindings": [
+                    {
+                        "name": "tenant-a",
+                        "match": {
+                            "schemes": ["https"],
+                            "hosts": ["code.example.com"],
+                            "methods": ["GET"],
+                            "paths": ["/api/*"],
+                            "requestHeaders": [
+                                {"name": "X-Tenant", "value": "Alpha"},
+                                {"name": "X-Region", "value": "eu-west"},
+                            ],
+                        },
+                        "headers": [],
+                        "substitutions": [],
+                    }
+                ],
+                "redactions": [],
+            }
+        )
+        self.assertEqual(
+            [
+                {"name": "X-Tenant", "value": "Alpha"},
+                {"name": "X-Region", "value": "eu-west"},
+            ],
+            vault.bindings[0]["match"]["requestHeaders"],
+        )
+
+    def test_active_vault_parser_rejects_unknown_request_header_selector_fields(self) -> None:
+        system = _load_system_module()
+        with self.assertRaises(system.ActiveVaultLookupError):
+            system._parse_active_vault(
+                {
+                    "revision": 1,
+                    "bindings": [
+                        {
+                            "name": "tenant-a",
+                            "match": {
+                                "schemes": ["https"],
+                                "hosts": ["code.example.com"],
+                                "methods": ["GET"],
+                                "paths": ["/api/*"],
+                                "requestHeaders": [
+                                    {"name": "X-Tenant", "value": "Alpha", "extra": 1}
+                                ],
+                            },
+                            "headers": [],
+                            "substitutions": [],
+                        }
+                    ],
+                    "redactions": [],
+                }
+            )
+
+    def test_active_vault_parser_rejects_request_header_selector_value_control_chars(self) -> None:
+        system = _load_system_module()
+        for bad_value in ("Alpha\nBeta", "Alpha\rBeta", "Alpha\x7fBeta", "Alpha\u2028Beta"):
+            with self.subTest(bad_value=bad_value):
+                payload = json.loads(_vault_payload(1))
+                payload["bindings"][0]["match"]["requestHeaders"] = [
+                    {"name": "X-Tenant", "value": bad_value}
+                ]
+                with self.assertRaisesRegex(
+                    system.ActiveVaultLookupError, "must not contain control characters"
+                ):
+                    system._parse_active_vault(payload)
 
     def test_fast_sandbox_mode_active_vault_cache_keyed_by_client_ip(self) -> None:
         system = _load_system_module()
@@ -2287,6 +2493,42 @@ class SystemAddonPathTraversalTest(unittest.TestCase):
         self.assertIsNotNone(flow.response)
         self.assertEqual(403, flow.response.status_code)
         self.assertNotIn("Private-Token", flow.request.headers._values)
+
+    def test_encoded_slash_compares_selector_eligible_outcomes(self) -> None:
+        system = _load_system_module()
+        flow = _Flow()
+        flow.request.path = "/api/v8/projects/123%2fescape/variables"
+        flow.request.headers["X-Tenant"] = "Beta"
+        vault = system.ActiveVault(
+            1,
+            [
+                {
+                    "name": "broad",
+                    "match": {
+                        "hosts": ["code.example.com"],
+                        "methods": ["GET"],
+                        "paths": ["/api/v8/*"],
+                        "requestHeaders": [{"name": "X-Tenant", "value": "Alpha"}],
+                    },
+                    "headers": [],
+                    "substitutions": [],
+                },
+                {
+                    "name": "encoded-only",
+                    "match": {
+                        "hosts": ["code.example.com"],
+                        "methods": ["GET"],
+                        "paths": ["/api/v8/projects/123%2f*"],
+                        "requestHeaders": [{"name": "X-Tenant", "value": "Beta"}],
+                    },
+                    "headers": [],
+                    "substitutions": [],
+                },
+            ],
+            [],
+        )
+
+        self.assertTrue(system._path_decoding_changes_binding(flow, vault))
 
 
 class SystemAddonNpmScopedPackageTest(unittest.TestCase):

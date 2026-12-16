@@ -28,9 +28,13 @@ from .credential_binding_metadata import CredentialBindingMetadata
 from .credential_binding_mutation_set import CredentialBindingMutationSet
 from .credential_list_response import CredentialListResponse
 from .credential_match import CredentialMatch
+from .credential_match_metadata import CredentialMatchMetadata
+from .credential_match_metadata_schemes_item import CredentialMatchMetadataSchemesItem
 from .credential_match_schemes_item import CredentialMatchSchemesItem
 from .credential_metadata import CredentialMetadata
 from .credential_mutation_set import CredentialMutationSet
+from .credential_request_header_selector import CredentialRequestHeaderSelector
+from .credential_request_header_selector_metadata import CredentialRequestHeaderSelectorMetadata
 from .credential_source import CredentialSource
 from .credential_source_type import CredentialSourceType
 from .credential_substitution import CredentialSubstitution
@@ -58,9 +62,13 @@ __all__ = (
     "CredentialBindingMutationSet",
     "CredentialListResponse",
     "CredentialMatch",
+    "CredentialMatchMetadata",
+    "CredentialMatchMetadataSchemesItem",
     "CredentialMatchSchemesItem",
     "CredentialMetadata",
     "CredentialMutationSet",
+    "CredentialRequestHeaderSelector",
+    "CredentialRequestHeaderSelectorMetadata",
     "CredentialSource",
     "CredentialSourceType",
     "CredentialSubstitution",

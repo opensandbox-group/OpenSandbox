@@ -25,6 +25,7 @@ import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialBinding
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialBindingMutationSet
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialMatch
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialMutationSet
+import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialRequestHeaderSelector
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialSubstitution
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialVaultPatchRequest
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CustomHeaderEntry
@@ -98,7 +99,8 @@ class EgressAdapterTest {
                             "schemes": ["https"],
                             "hosts": ["api.github.com"],
                             "methods": ["GET"],
-                            "paths": ["/repos/*"]
+                            "paths": ["/repos/*"],
+                            "requestHeaders": [{"name": "X-Tenant"}]
                           },
                           "auth": {"type": "bearer"}
                         }
@@ -114,6 +116,12 @@ class EgressAdapterTest {
                 .hosts("api.github.com")
                 .methods("GET")
                 .paths("/repos/*")
+                .requestHeaders(
+                    CredentialRequestHeaderSelector.builder()
+                        .name("X-Tenant")
+                        .value("selector-private-marker")
+                        .build(),
+                )
                 .build()
         val result =
             egressAdapter.create(
@@ -189,6 +197,12 @@ class EgressAdapterTest {
         assertEquals("dummy-bearer-token", firstCredential["source"]!!.jsonObject["value"]!!.jsonPrimitive.content)
 
         val bindings = payload["bindings"]!!.jsonArray
+        val selector = bindings[0].jsonObject["match"]!!.jsonObject["requestHeaders"]!!.jsonArray[0].jsonObject
+        assertTrue(
+            selector["name"]!!.jsonPrimitive.content == "X-Tenant" &&
+                selector["value"]!!.jsonPrimitive.content == "selector-private-marker",
+            "request selector was not serialized as a write predicate",
+        )
         assertEquals("bearer", bindings[0].jsonObject["auth"]!!.jsonObject["type"]!!.jsonPrimitive.content)
         assertEquals("basic", bindings[1].jsonObject["auth"]!!.jsonObject["type"]!!.jsonPrimitive.content)
         val apiKeyAuth = bindings[2].jsonObject["auth"]!!.jsonObject
@@ -212,6 +226,10 @@ class EgressAdapterTest {
         assertEquals("github-api", result.bindings.single().name)
         assertEquals("bearer", result.bindings.single().auth?.type)
         assertEquals(listOf("api.github.com"), result.bindings.single().match?.hosts)
+        assertTrue(
+            result.bindings.single().match?.requestHeaders?.single()?.value == null,
+            "metadata must not fabricate a selector value",
+        )
     }
 
     @Test
@@ -478,6 +496,51 @@ class EgressAdapterTest {
         assertThrows(IllegalStateException::class.java) {
             """{"name": "internal-api", "revision": 3, "auth": {"name": "X-Api-Key"}}"""
                 .toCredentialBindingMetadata()
+        }
+    }
+
+    @Test
+    fun `credential match selector codec serializes writes and parses sanitized metadata`() {
+        val match =
+            CredentialMatch.builder()
+                .hosts("api.example.com")
+                .requestHeaders(
+                    CredentialRequestHeaderSelector.builder()
+                        .name("X-Tenant")
+                        .value("Alpha")
+                        .build(),
+                )
+                .build()
+        val selector = match.toJsonObject()["requestHeaders"]!!.jsonArray.single().jsonObject
+        assertEquals("X-Tenant", selector["name"]!!.jsonPrimitive.content)
+        assertEquals("Alpha", selector["value"]!!.jsonPrimitive.content)
+
+        val metadata =
+            Json.parseToJsonElement(
+                """{"hosts":["api.example.com"],"requestHeaders":[{"name":"X-Tenant"}]}""",
+            ).jsonObject.toCredentialMatch()
+        val metadataSelector = metadata.requestHeaders!!.single()
+        assertEquals("X-Tenant", metadataSelector.name)
+        assertEquals(null, metadataSelector.value)
+        assertThrows(IllegalArgumentException::class.java) { metadata.toJsonObject() }
+    }
+
+    @Test
+    fun `credential match metadata tolerates empty selector list and bounds selectors`() {
+        val metadata =
+            Json.parseToJsonElement(
+                """{"hosts":["api.example.com"],"requestHeaders":[]}""",
+            ).jsonObject.toCredentialMatch()
+        assertEquals(null, metadata.requestHeaders)
+        assertThrows(IllegalArgumentException::class.java) {
+            CredentialMatch.builder()
+                .hosts("api.example.com")
+                .requestHeaders(
+                    (1..5).map {
+                        CredentialRequestHeaderSelector.builder().name("X-Tenant-$it").value("v$it").build()
+                    },
+                )
+                .build()
         }
     }
 

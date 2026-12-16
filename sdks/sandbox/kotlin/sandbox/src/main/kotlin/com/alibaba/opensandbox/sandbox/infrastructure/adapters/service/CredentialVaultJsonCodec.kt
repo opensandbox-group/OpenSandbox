@@ -29,6 +29,7 @@ import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialListRes
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialMatch
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialMetadata
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialMutationSet
+import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialRequestHeaderSelector
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialSource
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialSubstitution
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialVaultCreateRequest
@@ -122,6 +123,23 @@ internal fun CredentialMatch.toJsonObject(): JsonObject =
         put("hosts", hosts.toStringJsonArray())
         methods?.let { put("methods", it.toStringJsonArray()) }
         paths?.let { put("paths", it.toStringJsonArray()) }
+        requestHeaders?.let { selectors ->
+            put(
+                "requestHeaders",
+                JsonArray(
+                    selectors.map { selector ->
+                        buildJsonObject {
+                            put("name", JsonPrimitive(selector.name))
+                            val selectorValue =
+                                requireNotNull(selector.value) {
+                                    "Credential request header selector value is required when writing a binding"
+                                }
+                            put("value", JsonPrimitive(selectorValue))
+                        }
+                    },
+                ),
+            )
+        }
     }
 
 internal fun CredentialAuth.toJsonObject(): JsonObject =
@@ -241,6 +259,16 @@ internal fun JsonObject.toCredentialMatch(): CredentialMatch {
     }
     optionalStringArray("methods")?.let { builder.methods(it) }
     optionalStringArray("paths")?.let { builder.paths(it) }
+    optionalArray("requestHeaders")?.takeUnless { it.isEmpty() }?.let { selectors ->
+        builder.requestHeaders(
+            selectors.map { selector ->
+                val obj = selector.jsonObject
+                val selectorBuilder = CredentialRequestHeaderSelector.builder().name(obj.requiredString("name"))
+                obj.optionalString("value")?.let { selectorBuilder.value(it) }
+                selectorBuilder.build()
+            },
+        )
+    }
     return builder.build()
 }
 

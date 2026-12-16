@@ -214,7 +214,7 @@ func (s *fastSandboxPolicyServer) exportSourceImageLocked(subj subject.Subject, 
 		if entry.vaultStateUnknown {
 			return nil, http.StatusServiceUnavailable, errors.New("vault state is unknown; refusing snapshot export")
 		}
-		if entry.fileMeta.version >= credentialvault.VaultFileVersion2 {
+		if entry.fileMeta.version == credentialvault.VaultFileVersion2 {
 			return nil, http.StatusConflict, errors.New("v2 vault state is read-only until lineage-aware restore is supported")
 		}
 	}
@@ -232,7 +232,7 @@ func (s *fastSandboxPolicyServer) exportSourceImageLocked(subj subject.Subject, 
 		// stale bundle; treating it as absent would make a successful snapshot
 		// impossible to restore.
 		vf, _, decErr := credentialvault.DecodeVaultFile(snap.Data())
-		if errors.Is(decErr, credentialvault.ErrUnsupportedFileVersion) || (decErr == nil && vf.Version >= credentialvault.VaultFileVersion2) {
+		if errors.Is(decErr, credentialvault.ErrUnsupportedFileVersion) || (decErr == nil && vf.Version == credentialvault.VaultFileVersion2) {
 			return nil, http.StatusConflict, fmt.Errorf("v2 or unknown vault state cannot be exported before lineage-aware restore is supported")
 		}
 		// Carry only bytes attributable to the registered fence: a leftover
@@ -290,7 +290,7 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 	if err != nil {
 		return http.StatusBadRequest, fmt.Errorf("invalid vault bundle file: %v", err)
 	}
-	if vf.Version != credentialvault.VaultFileVersion {
+	if vf.Version != credentialvault.VaultFileVersion && vf.Version != credentialvault.VaultFileVersion3 {
 		return http.StatusConflict, fmt.Errorf("v%d vault bundles are read-only until lineage-aware import is supported", vf.Version)
 	}
 	// The authorized incarnation transfer.
@@ -323,7 +323,7 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 		if entry.vaultStateUnknown {
 			return http.StatusServiceUnavailable, errors.New("vault state is unknown; refusing snapshot import")
 		}
-		if entry.fileMeta.version >= credentialvault.VaultFileVersion2 {
+		if entry.fileMeta.version == credentialvault.VaultFileVersion2 {
 			return http.StatusConflict, errors.New("v2 vault state is read-only until lineage-aware writes are supported")
 		}
 	}
@@ -344,7 +344,7 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 		if decErr != nil && errors.Is(decErr, credentialvault.ErrUnsupportedFileVersion) {
 			return http.StatusConflict, errors.New("local vault file uses an unsupported schema; refusing to overwrite it")
 		}
-		if decErr == nil && curVF.Version != credentialvault.VaultFileVersion {
+		if decErr == nil && curVF.Version != credentialvault.VaultFileVersion && curVF.Version != credentialvault.VaultFileVersion3 {
 			return http.StatusConflict, errors.New("local v2 vault state is read-only until lineage-aware writes are supported")
 		}
 		if decErr == nil && curVF.Incarnation == fence.RuntimeInstanceID && curVF.AttachmentID == fence.AttachmentID && curVF.Revision > vf.Revision {

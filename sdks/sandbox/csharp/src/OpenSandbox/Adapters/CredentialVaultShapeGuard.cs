@@ -48,6 +48,7 @@ internal static class CredentialVaultShapeGuard
         foreach (var binding in bindings)
         {
             ValidateAuth(binding?.Auth);
+            ValidateMatch(binding?.Match);
         }
     }
 
@@ -91,6 +92,22 @@ internal static class CredentialVaultShapeGuard
         if (source.Value != null)
         {
             throw new ArgumentException("An exchange credential source cannot set a value.");
+        }
+    }
+
+    private static void ValidateMatch(CredentialMatch? match)
+    {
+        if (match?.RequestHeaders == null)
+        {
+            return;
+        }
+
+        foreach (var selector in match.RequestHeaders)
+        {
+            if (string.IsNullOrWhiteSpace(selector?.Value))
+            {
+                throw new ArgumentException("A request header selector requires a value when writing a binding.");
+            }
         }
     }
 

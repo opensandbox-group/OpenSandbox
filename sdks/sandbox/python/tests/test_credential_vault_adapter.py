@@ -25,7 +25,11 @@ from opensandbox.adapters.egress_adapter import EgressAdapter
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import SandboxApiException
-from opensandbox.models.sandboxes import CredentialAuth, SandboxEndpoint
+from opensandbox.models.sandboxes import (
+    CredentialAuth,
+    CredentialRequestHeaderSelector,
+    SandboxEndpoint,
+)
 from opensandbox.sync.adapters.egress_adapter import EgressAdapterSync
 
 
@@ -59,7 +63,10 @@ class _CredentialVaultAsyncTransport(httpx.AsyncBaseTransport):
                             "name": "gitlab-api",
                             "revision": 1,
                             "auth": {"type": "apiKey", "name": "PRIVATE-TOKEN"},
-                            "match": {"hosts": ["code.example.com"]},
+                            "match": {
+                                "hosts": ["code.example.com"],
+                                "requestHeaders": [{"name": "X-Tenant"}],
+                            },
                         }
                     ],
                 },
@@ -120,7 +127,10 @@ async def test_async_credential_vault_create_patch_and_list_bindings() -> None:
         bindings=[
             {
                 "name": "gitlab-api",
-                "match": {"hosts": ["code.example.com"]},
+                "match": {
+                    "hosts": ["code.example.com"],
+                    "requestHeaders": [{"name": "X-Tenant", "value": "selector-private-marker"}],
+                },
                 "auth": {
                     "type": "apiKey",
                     "name": "PRIVATE-TOKEN",
@@ -131,6 +141,9 @@ async def test_async_credential_vault_create_patch_and_list_bindings() -> None:
     )
     assert state.revision == 1
     assert state.credentials[0].source_type == "inline"
+    assert state.bindings[0].match is not None
+    assert state.bindings[0].match.request_headers is not None
+    assert state.bindings[0].match.request_headers[0].value is None
 
     post_body = json.loads(transport.requests[0].content)
     assert post_body["credentials"][0]["source"] == {
@@ -138,6 +151,10 @@ async def test_async_credential_vault_create_patch_and_list_bindings() -> None:
         "value": "secret-token",
     }
     assert post_body["bindings"][0]["auth"]["type"] == "apiKey"
+    selector_payload = post_body["bindings"][0]["match"]["requestHeaders"]
+    assert selector_payload == [
+        {"name": "X-Tenant", "value": "selector-private-marker"}
+    ]
     assert transport.requests[0].headers["X-Egress"] == "1"
 
     patched = await adapter.patch(
@@ -252,3 +269,49 @@ async def test_async_credential_vault_exchange_round_trip(
 def test_credential_auth_rejects_unsupported_body_digest(auth: dict[str, str]) -> None:
     with pytest.raises(ValueError, match=r"bodyDigest|body_digest"):
         CredentialAuth.model_validate(auth)
+
+
+def test_request_header_selector_repr_hides_value() -> None:
+    selector = CredentialRequestHeaderSelector(
+        name="X-Tenant", value="selector-private-marker"
+    )
+    assert "selector-private-marker" not in repr(selector)
+    assert selector.model_dump(by_alias=True, exclude_none=True) == {
+        "name": "X-Tenant",
+        "value": "selector-private-marker",
+    }
+
+
+def test_generated_api_models_decode_sanitized_selector_metadata() -> None:
+    from opensandbox.api.egress.models.credential_binding_metadata import (
+        CredentialBindingMetadata as EgressCredentialBindingMetadata,
+    )
+    from opensandbox.api.egress.models.credential_request_header_selector import (
+        CredentialRequestHeaderSelector as EgressSelector,
+    )
+    from opensandbox.api.lifecycle.models.credential_binding_metadata import (
+        CredentialBindingMetadata as LifecycleCredentialBindingMetadata,
+    )
+    from opensandbox.api.lifecycle.models.credential_request_header_selector import (
+        CredentialRequestHeaderSelector as LifecycleSelector,
+    )
+
+    sanitized = {
+        "name": "api",
+        "revision": 3,
+        "match": {
+            "hosts": ["api.example.com"],
+            "requestHeaders": [{"name": "X-Tenant"}],
+        },
+        "auth": {"type": "bearer"},
+    }
+    for model in (EgressCredentialBindingMetadata, LifecycleCredentialBindingMetadata):
+        decoded = model.from_dict(sanitized)
+        assert decoded.match.request_headers[0].name == "X-Tenant"
+        assert "value" not in decoded.to_dict()["match"]["requestHeaders"][0]
+
+    for selector_cls in (EgressSelector, LifecycleSelector):
+        selector = selector_cls.from_dict({"name": "X-Tenant", "value": "tenant-a"})
+        assert selector.to_dict() == {"name": "X-Tenant", "value": "tenant-a"}
+        with pytest.raises(KeyError):
+            selector_cls.from_dict({"name": "X-Tenant"})

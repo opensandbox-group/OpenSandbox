@@ -52,7 +52,15 @@ public class EgressAdapterCredentialVaultTests
                         Hosts = ["api.example.com"],
                         Schemes = ["https"],
                         Methods = ["GET"],
-                        Paths = ["/v1/*"]
+                        Paths = ["/v1/*"],
+                        RequestHeaders =
+                        [
+                            new CredentialRequestHeaderSelector
+                            {
+                                Name = "X-Tenant",
+                                Value = "selector-private-marker"
+                            }
+                        ]
                     },
                     Auth = new CredentialAuth
                     {
@@ -89,6 +97,14 @@ public class EgressAdapterCredentialVaultTests
         root.GetProperty("bindings")[0].GetProperty("auth").GetProperty("substitutions")[0].GetProperty("placeholder").GetString().Should().Be("__api_token__");
         root.GetProperty("bindings")[0].GetProperty("auth").GetProperty("substitutions")[0].GetProperty("in")[1].GetString().Should().Be("body");
         root.GetProperty("bindings")[0].GetProperty("match").GetProperty("hosts")[0].GetString().Should().Be("api.example.com");
+        var selector = root.GetProperty("bindings")[0].GetProperty("match").GetProperty("requestHeaders")[0];
+        Assert.True(
+            selector.GetProperty("name").GetString() == "X-Tenant" &&
+            selector.GetProperty("value").GetString() == "selector-private-marker",
+            "request selector was not serialized as a write predicate");
+        state.Bindings[0].Match!.RequestHeaders.Should().ContainSingle();
+        state.Bindings[0].Match!.RequestHeaders![0].Name.Should().Be("X-Tenant");
+        state.Bindings[0].Match!.RequestHeaders![0].Value.Should().BeNull();
         state.Revision.Should().Be(3);
     }
 
@@ -206,7 +222,7 @@ public class EgressAdapterCredentialVaultTests
             {
               "name": "api-binding",
               "revision": 4,
-              "match": { "hosts": ["api.example.com"] },
+              "match": { "hosts": ["api.example.com"], "requestHeaders": [{ "name": "X-Tenant" }] },
               "auth": { "type": "apiKey", "name": "X-Test-Key" }
             }
           ]
@@ -219,6 +235,9 @@ public class EgressAdapterCredentialVaultTests
         state.Revision.Should().Be(7);
         state.Credentials.Should().ContainSingle().Which.SourceType.Should().Be("inline");
         state.Bindings.Should().ContainSingle().Which.Auth!.Name.Should().Be("X-Test-Key");
+        state.Bindings[0].Match!.RequestHeaders.Should().ContainSingle();
+        state.Bindings[0].Match!.RequestHeaders![0].Name.Should().Be("X-Tenant");
+        state.Bindings[0].Match!.RequestHeaders![0].Value.Should().BeNull();
         JsonSerializer.Serialize(state).Should().NotContain("server-should-not-return-values");
     }
 
@@ -391,6 +410,19 @@ public class EgressAdapterCredentialVaultTests
         act = () => adapter.CreateAsync([], [emptyAuth]);
         await act.Should().ThrowAsync<ArgumentException>();
 
+        var selectorWithoutValue = new CredentialBinding
+        {
+            Name = "tenant-a",
+            Match = new CredentialMatch
+            {
+                Hosts = ["api.example.com"],
+                RequestHeaders = [new CredentialRequestHeaderSelector { Name = "X-Tenant" }]
+            },
+            Auth = new CredentialAuth { Type = "apiKey", Name = "X-Api-Key", Credential = "tok" }
+        };
+        act = () => adapter.CreateAsync([], [selectorWithoutValue]);
+        await act.Should().ThrowAsync<ArgumentException>();
+
         handler.Requests.Should().BeEmpty("illegal shapes must fail before reaching the wire");
     }
 
@@ -463,7 +495,7 @@ public class EgressAdapterCredentialVaultTests
             {
               "name": "api-binding",
               "revision": 1,
-              "match": { "hosts": ["api.example.com"] },
+              "match": { "hosts": ["api.example.com"], "requestHeaders": [{ "name": "X-Tenant" }] },
               "auth": { "type": "apiKey", "name": "X-Test-Key" }
             }
           ]

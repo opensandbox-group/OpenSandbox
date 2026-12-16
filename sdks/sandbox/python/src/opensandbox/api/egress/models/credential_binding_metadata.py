@@ -25,7 +25,7 @@ from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
     from ..models.credential_auth_metadata import CredentialAuthMetadata
-    from ..models.credential_match import CredentialMatch
+    from ..models.credential_match_metadata import CredentialMatchMetadata
 
 
 T = TypeVar("T", bound="CredentialBindingMetadata")
@@ -37,14 +37,14 @@ class CredentialBindingMetadata:
     Attributes:
         name (str):
         revision (int):
-        match (CredentialMatch | Unset):
+        match (CredentialMatchMetadata | Unset): Sanitized read shape of CredentialMatch returned in binding metadata.
         auth (CredentialAuthMetadata | Unset): Sanitized auth shape — `type` (plus `name` for `apiKey`) for static
             kinds; `credential` and optional `bodyDigest` for the typeless exchange form.
     """
 
     name: str
     revision: int
-    match: CredentialMatch | Unset = UNSET
+    match: CredentialMatchMetadata | Unset = UNSET
     auth: CredentialAuthMetadata | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
@@ -78,7 +78,7 @@ class CredentialBindingMetadata:
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.credential_auth_metadata import CredentialAuthMetadata
-        from ..models.credential_match import CredentialMatch
+        from ..models.credential_match_metadata import CredentialMatchMetadata
 
         d = dict(src_dict)
         name = d.pop("name")
@@ -86,11 +86,11 @@ class CredentialBindingMetadata:
         revision = d.pop("revision")
 
         _match = d.pop("match", UNSET)
-        match: CredentialMatch | Unset
+        match: CredentialMatchMetadata | Unset
         if isinstance(_match, Unset):
             match = UNSET
         else:
-            match = CredentialMatch.from_dict(_match)
+            match = CredentialMatchMetadata.from_dict(_match)
 
         _auth = d.pop("auth", UNSET)
         auth: CredentialAuthMetadata | Unset
