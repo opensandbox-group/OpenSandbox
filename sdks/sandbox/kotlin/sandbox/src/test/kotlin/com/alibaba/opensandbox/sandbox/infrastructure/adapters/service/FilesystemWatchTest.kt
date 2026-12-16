@@ -25,6 +25,7 @@ import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.Filesystem
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.FilesystemEvent
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.WatchOptions
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
+import com.alibaba.opensandbox.sandbox.domain.services.FilesystemWatch
 import com.alibaba.opensandbox.sandbox.transport.RetryPolicy
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -135,8 +136,21 @@ class FilesystemWatchTest {
         val error = assertThrows<SandboxException> { watch.await() }
 
         assertEquals(SandboxError.FILESYSTEM_WATCH_FAILED, error.error.code)
-        assertTrue(error.message!!.contains("watch: limit reached"))
+        assertEquals("Filesystem watch ended: watch: limit reached", error.error.message)
+        assertEquals(error.message, error.error.message)
         assertEquals(listOf("init", "error"), received.map { it.type })
+    }
+
+    @Test
+    fun `names a missing reason in a failed watch`() {
+        enqueueStream(
+            """{"type":"init","path":"/w","timestamp":1}""",
+            """{"type":"error","error":"","timestamp":2}""",
+        )
+
+        val error = assertThrows<SandboxException> { adapter.watch("/w") {}.await() }
+
+        assertEquals("Filesystem watch ended: no reason given", error.error.message)
     }
 
     @Test
@@ -150,7 +164,20 @@ class FilesystemWatchTest {
         val error = assertThrows<SandboxException> { watch.await() }
 
         assertEquals(SandboxError.FILESYSTEM_WATCH_INTERRUPTED, error.error.code)
+        assertEquals(error.message, error.error.message)
         assertEquals(listOf("init", "remove"), received.map { it.type })
+    }
+
+    @Test
+    fun `does not take a removal without a path for the watched directory`() {
+        enqueueStream(
+            """{"type":"init","timestamp":1}""",
+            """{"type":"remove","timestamp":2}""",
+        )
+
+        val error = assertThrows<SandboxException> { adapter.watch("/w") {}.await() }
+
+        assertEquals(SandboxError.FILESYSTEM_WATCH_INTERRUPTED, error.error.code)
     }
 
     @Test
@@ -250,6 +277,33 @@ class FilesystemWatchTest {
 
         watch.await()
         assertEquals(listOf("init"), received.map { it.type })
+    }
+
+    @Test
+    fun `close from the handler ignores a broken frame already received`() {
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody("data: {\"type\":\"init\",\"path\":\"/w\",\"timestamp\":1}\n\ndata: {\"type\":\"cre\n\n"),
+        )
+        lateinit var watch: FilesystemWatch
+        val started = CountDownLatch(1)
+
+        watch =
+            adapter.watch("/w") {
+                started.await()
+                watch.close()
+            }
+        started.countDown()
+
+        watch.await()
+    }
+
+    @Test
+    fun `await declares that it can be interrupted`() {
+        val method = FilesystemWatch::class.java.getMethod("await")
+
+        assertTrue(InterruptedException::class.java in method.exceptionTypes)
     }
 
     @Test

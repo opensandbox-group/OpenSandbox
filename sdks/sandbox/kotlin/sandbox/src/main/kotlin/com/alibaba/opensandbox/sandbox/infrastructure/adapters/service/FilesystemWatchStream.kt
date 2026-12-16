@@ -68,10 +68,13 @@ internal class FilesystemWatchStream(
 
         thread(name = "opensandbox-filesystem-watch", isDaemon = true) {
             try {
-                response.use { deliver(events) }
+                deliver(events)
             } catch (e: Throwable) {
                 failure = e
+                // Drop the connection instead of draining what the server still sends.
+                call.cancel()
             } finally {
+                response.close()
                 ended.countDown()
             }
         }
@@ -97,14 +100,12 @@ internal class FilesystemWatchStream(
             }
             when (event.type) {
                 "init" -> root = event.path
-                "remove", "rename" -> if (event.path == root) rootGone = true
+                "remove", "rename" -> if (root != null && event.path == root) rootGone = true
             }
             handler.handle(event)
             if (event.type == "error") {
-                throw SandboxException(
-                    message = "Filesystem watch ended: ${event.error ?: "no reason given"}",
-                    error = SandboxError(SandboxError.FILESYSTEM_WATCH_FAILED),
-                )
+                val reason = event.error?.takeIf { it.isNotBlank() } ?: "no reason given"
+                throw watchError(SandboxError.FILESYSTEM_WATCH_FAILED, "Filesystem watch ended: $reason")
             }
         }
         if (!rootGone && !closed) {
@@ -118,6 +119,9 @@ internal class FilesystemWatchStream(
             if (events.hasNext()) events.next() else null
         } catch (e: IOException) {
             if (closed) null else throw watchInterrupted(e)
+        } catch (e: SandboxException) {
+            // A frame that does not decode no longer matters once the watch is closed.
+            if (closed) null else throw e
         }
 
     private fun readEvents(response: Response): Sequence<FilesystemEvent> {
@@ -137,11 +141,13 @@ internal class FilesystemWatchStream(
         }
 
     private fun watchInterrupted(cause: Throwable? = null) =
-        SandboxException(
-            message = "Filesystem watch was interrupted before it ended",
-            cause = cause,
-            error = SandboxError(SandboxError.FILESYSTEM_WATCH_INTERRUPTED),
-        )
+        watchError(SandboxError.FILESYSTEM_WATCH_INTERRUPTED, "Filesystem watch was interrupted before it ended", cause)
+
+    private fun watchError(
+        code: String,
+        message: String,
+        cause: Throwable? = null,
+    ) = SandboxException(message = message, cause = cause, error = SandboxError(code, message))
 
     /** The wire form of an event; `type` stays a string so unknown types still decode. */
     @Serializable

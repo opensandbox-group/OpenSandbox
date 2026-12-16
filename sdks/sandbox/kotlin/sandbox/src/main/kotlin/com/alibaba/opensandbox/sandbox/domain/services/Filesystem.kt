@@ -361,7 +361,10 @@ interface FilesystemWatch : AutoCloseable {
      * `error` event, or [SandboxError.FILESYSTEM_WATCH_INTERRUPTED] when the stream
      * ended for any other reason. An exception thrown by the handler is rethrown as is,
      * also after [close].
+     *
+     * @throws InterruptedException if the waiting thread is interrupted; the watch keeps running
      */
+    @Throws(InterruptedException::class)
     fun await()
 
     /**
