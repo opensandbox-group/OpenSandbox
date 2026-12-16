@@ -1101,6 +1101,7 @@ paths:
       description: |
         Recursively deletes one or multiple directories and all their contents.
         Similar to rm -rf. Use with caution as this operation cannot be undone.
+        Only removes directories, not files. Use RemoveFiles for file removal.
       operationId: removeDirs
       tags:
         - Filesystem
@@ -1119,6 +1120,8 @@ paths:
       responses:
         "200":
           description: Directories deleted successfully
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
