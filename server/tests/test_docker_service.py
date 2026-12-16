@@ -25,7 +25,7 @@ from docker.models.containers import ContainerCollection
 import pytest
 from fastapi import HTTPException, status
 from pydantic import SecretStr, ValidationError
-from requests.exceptions import ReadTimeout
+from requests.exceptions import ConnectionError as RequestsConnectionError, ReadTimeout
 
 from opensandbox_server.config import (
     AppConfig,
@@ -2858,15 +2858,21 @@ def test_restore_cleans_orphan_sidecar():
 
     mock_cleanup.assert_called_once_with("orphan-id")
 
-def test_expire_retries_container_read_timeout_then_removes_sandbox():
+
+@pytest.mark.parametrize("lookup_error", [ReadTimeout, RequestsConnectionError])
+def test_expire_retries_container_lookup_error_then_removes_sandbox(lookup_error):
     service = DockerSandboxService(config=_app_config())
     deadline = datetime.now(timezone.utc) - timedelta(seconds=1)
     service._sandbox_expirations["sb"] = deadline
     container = _mock_container("sb")
 
     with (
-        patch.object(service.docker_client.containers, "get", side_effect=[ReadTimeout(), container]),
-        patch.object(service, "_cleanup_egress_sidecar"),
+        patch.object(
+            service.docker_client.containers, "get", side_effect=[lookup_error(), container]
+        ),
+        patch.object(service, "_cleanup_egress_sidecar") as mock_cleanup,
+        patch.object(service, "_cleanup_windows_oem_volume") as mock_cleanup_oem,
+        patch.object(service._metadata_store, "delete") as mock_delete,
     ):
         service._expire_sandbox("sb")
         retry = service._expiration_timers["sb"]
@@ -2874,6 +2880,9 @@ def test_expire_retries_container_read_timeout_then_removes_sandbox():
             assert retry.is_alive()
             assert 29 < retry.interval <= 30
             assert service._sandbox_expirations["sb"] == deadline
+            mock_cleanup.assert_not_called()
+            mock_cleanup_oem.assert_not_called()
+            mock_delete.assert_not_called()
             retry.function()
         finally:
             retry.cancel()
