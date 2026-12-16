@@ -22,7 +22,6 @@ import (
 	gerrors "errors"
 	"fmt"
 	"os"
-	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -775,25 +774,41 @@ type podReplacement struct {
 	replaced string
 }
 
-func (r *PoolReconciler) doAllocate(ctx context.Context, pool *sandboxv1alpha1.Pool, batchSandboxes []*sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod, toAllocate, toReplace map[string][]string) (map[string][]podReplacement, error) {
+func (r *PoolReconciler) doAllocate(ctx context.Context, pool *sandboxv1alpha1.Pool, batchSandboxes []*sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod, toAllocate, toReplace map[string][]string) (map[string][]podReplacement, sets.Set[string], error) {
 	// 1. Compute latest allocated pods per sandbox (merge current + newly allocated).
-	toSyncMap, replacements := r.getLatestAllocated(ctx, pool, batchSandboxes, toAllocate, toReplace)
+	toSyncMap := r.getLatestAllocated(ctx, pool, batchSandboxes, toAllocate, toReplace)
 
 	// 2. Concurrently sync each sandbox's Allocated annotation (AddFinalizer is called inside SyncSandboxAllocation).
+	var mu sync.Mutex
+	replacements := make(map[string][]podReplacement)
+	syncFn := func(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, latest []string) error {
+		lost := toReplace[sandbox.Name]
+		if len(lost) == 0 {
+			return r.Allocator.SyncSandboxAllocation(ctx, sandbox, latest)
+		}
+		// Sandboxes with lost pods are recomputed from a fresh read.
+		replaced, err := r.Allocator.SyncSandboxReplacement(ctx, sandbox, lost, toAllocate[sandbox.Name])
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		replacements[sandbox.Name] = replaced
+		mu.Unlock()
+		return nil
+	}
 	syncStart := time.Now()
-	err := r.syncSandboxConcurrently(ctx, batchSandboxes, toSyncMap, r.Allocator.SyncSandboxAllocation, "allocated")
+	synced, err := r.syncSandboxConcurrently(ctx, batchSandboxes, toSyncMap, syncFn, "allocated")
 	// Skip no-op rounds (nothing to sync) so idle reconciles don't skew the histogram.
 	if len(toSyncMap) > 0 {
 		recordAllocatorSyncAllocResultDuration(ctx, pool, time.Since(syncStart), err)
 	}
-	return replacements, err
+	return replacements, synced, err
 }
 
 // getLatestAllocated computes the latest allocated pods for each sandbox by merging current allocation with new pods to allocate.
-// New pods first take the alloc-status slots of the sandbox's lost pods, so pod
-// indexes derived from that order stay stable and the lost names leave both the
-// annotation and the in-memory store; any remaining new pods are appended.
-func (r *PoolReconciler) getLatestAllocated(ctx context.Context, pool *sandboxv1alpha1.Pool, batchSandboxes []*sandboxv1alpha1.BatchSandbox, toAllocate, toReplace map[string][]string) (map[string][]string, map[string][]podReplacement) {
+// Sandboxes replacing lost pods get a nil entry: their list is recomputed from
+// a fresh read in SyncSandboxReplacement, not from the cached copy here.
+func (r *PoolReconciler) getLatestAllocated(ctx context.Context, pool *sandboxv1alpha1.Pool, batchSandboxes []*sandboxv1alpha1.BatchSandbox, toAllocate, toReplace map[string][]string) map[string][]string {
 	log := logf.FromContext(ctx)
 	sandboxByName := make(map[string]*sandboxv1alpha1.BatchSandbox, len(batchSandboxes))
 	for _, bs := range batchSandboxes {
@@ -801,7 +816,6 @@ func (r *PoolReconciler) getLatestAllocated(ctx context.Context, pool *sandboxv1
 	}
 
 	toSyncMap := make(map[string][]string, len(toAllocate))
-	var replacements map[string][]podReplacement
 	for sandboxName, allocPods := range toAllocate {
 		if len(allocPods) == 0 {
 			continue
@@ -811,43 +825,26 @@ func (r *PoolReconciler) getLatestAllocated(ctx context.Context, pool *sandboxv1
 			log.Error(nil, "Sandbox not found for allocate", "sandbox", sandboxName)
 			continue
 		}
+		if len(toReplace[sandboxName]) > 0 {
+			// Keyed so it is synced; SyncSandboxReplacement builds the list.
+			toSyncMap[sandboxName] = nil
+			continue
+		}
 		currentAllocated, err := r.Allocator.GetSandboxAllocation(ctx, sandbox)
 		if err != nil {
 			log.Error(err, "Failed to get sandbox allocated", "sandbox", sandboxName)
 			continue
 		}
-		latest, replaced := replaceLostPods(currentAllocated, toReplace[sandboxName], allocPods)
-		toSyncMap[sandboxName] = latest
-		if len(replaced) > 0 {
-			if replacements == nil {
-				replacements = make(map[string][]podReplacement)
-			}
-			replacements[sandboxName] = replaced
-		}
+		toSyncMap[sandboxName] = append(currentAllocated, allocPods...)
 	}
-	return toSyncMap, replacements
-}
-
-func replaceLostPods(current, lost, newPods []string) ([]string, []podReplacement) {
-	latest := slices.Clone(current)
-	lostSet := sets.New(lost...)
-	var replaced []podReplacement
-	for i, name := range latest {
-		if len(newPods) == 0 {
-			break
-		}
-		if lostSet.Has(name) {
-			latest[i] = newPods[0]
-			replaced = append(replaced, podReplacement{index: i, lost: name, replaced: newPods[0]})
-			newPods = newPods[1:]
-		}
-	}
-	return append(latest, newPods...), replaced
+	return toSyncMap
 }
 
 // syncSandboxConcurrently syncs allocation or released state for each sandbox concurrently.
 // Each sandbox is an independent resource, so concurrent writes are safe.
-func (r *PoolReconciler) syncSandboxConcurrently(ctx context.Context, batchSandboxes []*sandboxv1alpha1.BatchSandbox, toSyncMap map[string][]string, syncFn func(context.Context, *sandboxv1alpha1.BatchSandbox, []string) error, label string) error {
+// It returns the sandboxes whose sync succeeded alongside the joined errors, so
+// callers can act on successful writes even when another sandbox failed.
+func (r *PoolReconciler) syncSandboxConcurrently(ctx context.Context, batchSandboxes []*sandboxv1alpha1.BatchSandbox, toSyncMap map[string][]string, syncFn func(context.Context, *sandboxv1alpha1.BatchSandbox, []string) error, label string) (sets.Set[string], error) {
 	log := logf.FromContext(ctx)
 
 	sandboxByName := make(map[string]*sandboxv1alpha1.BatchSandbox, len(batchSandboxes))
@@ -856,6 +853,8 @@ func (r *PoolReconciler) syncSandboxConcurrently(ctx context.Context, batchSandb
 	}
 
 	errCh := make(chan error, len(toSyncMap))
+	var syncedMu sync.Mutex
+	synced := make(sets.Set[string], len(toSyncMap))
 	sem := make(chan struct{}, syncSandboxAllocConcurrency)
 	var wg sync.WaitGroup
 	for sandboxName, pods := range toSyncMap {
@@ -875,7 +874,11 @@ func (r *PoolReconciler) syncSandboxConcurrently(ctx context.Context, batchSandb
 			if syncErr != nil {
 				log.Error(syncErr, "Failed to sync sandbox "+label, "sandbox", sandbox.Name)
 				errCh <- syncErr
+				return
 			}
+			syncedMu.Lock()
+			synced.Insert(sandbox.Name)
+			syncedMu.Unlock()
 		}()
 	}
 	wg.Wait()
@@ -884,7 +887,7 @@ func (r *PoolReconciler) syncSandboxConcurrently(ctx context.Context, batchSandb
 	for err := range errCh {
 		errs = append(errs, err)
 	}
-	return gerrors.Join(errs...)
+	return synced, gerrors.Join(errs...)
 }
 
 type recycleOutcome struct {
@@ -1139,7 +1142,7 @@ func (r *PoolReconciler) doRelease(ctx context.Context, pool *sandboxv1alpha1.Po
 	toSyncMap, orphanPods := r.getLatestReleased(ctx, outcome.sandboxes, outcome.succeeded, outcome.orphans)
 
 	// 3. Concurrently sync each sandbox's Released annotation.
-	syncErr := r.syncSandboxConcurrently(ctx, outcome.sandboxes, toSyncMap, r.Allocator.SyncSandboxReleased, "released")
+	_, syncErr := r.syncSandboxConcurrently(ctx, outcome.sandboxes, toSyncMap, r.Allocator.SyncSandboxReleased, "released")
 	if syncErr != nil {
 		log.Error(syncErr, "Failed to sync released")
 	}
@@ -1272,16 +1275,29 @@ func (r *PoolReconciler) applySchedule(ctx context.Context, spec *allocSpec, all
 	pool, batchSandboxes, pods := spec.Pool, spec.Sandboxes, spec.Pods
 	log.Info("Allocate action", "pool", pool.Name, "toAllocate", allocAction.ToAllocate, "toRelease", allocAction.ToRelease)
 
-	replacements, err := r.doAllocate(ctx, pool, batchSandboxes, pods, allocAction.ToAllocate, allocAction.ToReplace)
+	replacements, synced, err := r.doAllocate(ctx, pool, batchSandboxes, pods, allocAction.ToAllocate, allocAction.ToReplace)
+	sandboxByName := make(map[string]*sandboxv1alpha1.BatchSandbox, len(batchSandboxes))
+	for _, bs := range batchSandboxes {
+		sandboxByName[bs.Name] = bs
+	}
+	// A persisted replacement is no longer lost on retry, so its reset warning
+	// is recorded now even if another sandbox's write failed this round.
+	for sandboxName, replaced := range replacements {
+		sbx, ok := sandboxByName[sandboxName]
+		if !ok || !synced.Has(sandboxName) {
+			continue
+		}
+		for _, rep := range replaced {
+			r.Recorder.Eventf(sbx, corev1.EventTypeWarning, eventReasonLostPodReplaced,
+				"Allocated pod %s (index %d) was deleted without handback; replaced with fresh pool pod %s, sandbox runtime state was reset",
+				rep.lost, rep.index, rep.replaced)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
 
 	// Emit allocation events.
-	sandboxByName := make(map[string]*sandboxv1alpha1.BatchSandbox, len(batchSandboxes))
-	for _, bs := range batchSandboxes {
-		sandboxByName[bs.Name] = bs
-	}
 	for sandboxName, allocPods := range allocAction.ToAllocate {
 		if len(allocPods) == 0 {
 			continue
@@ -1291,11 +1307,6 @@ func (r *PoolReconciler) applySchedule(ctx context.Context, spec *allocSpec, all
 		if sbx, ok := sandboxByName[sandboxName]; ok {
 			r.Recorder.Eventf(sbx, corev1.EventTypeNormal, eventReasonScheduled,
 				"Successfully assigned %d pod(s) from pool %s: %v", len(allocPods), pool.Name, allocPods)
-			for _, rep := range replacements[sandboxName] {
-				r.Recorder.Eventf(sbx, corev1.EventTypeWarning, eventReasonLostPodReplaced,
-					"Allocated pod %s (index %d) was deleted without handback; replaced with fresh pool pod %s, sandbox runtime state was reset",
-					rep.lost, rep.index, rep.replaced)
-			}
 		}
 	}
 

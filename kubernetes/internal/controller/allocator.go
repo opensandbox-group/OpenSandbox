@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -298,6 +299,9 @@ func (syncer *annoAllocationSyncer) SetAllocation(ctx context.Context, sandbox *
 	if needAddFinalizer {
 		meta["finalizers"] = sandbox.GetFinalizers()
 	}
+	if allocation.fenceResourceVersion != "" {
+		meta["resourceVersion"] = allocation.fenceResourceVersion
+	}
 	patchData, err := json.Marshal(map[string]any{"metadata": meta})
 	if err != nil {
 		return err
@@ -421,6 +425,10 @@ type Allocator interface {
 	// without persisting to an annotation. Used for orphan pods whose sandbox no longer exists.
 	ReleasePodsAllocation(ctx context.Context, ns string, poolName string, pods []string)
 	SyncSandboxAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, pods []string) error
+	// SyncSandboxReplacement puts newPods into the alloc-status slots of lost
+	// pods, computed from and fenced on a fresh read of the sandbox, and returns
+	// the replacements it persisted.
+	SyncSandboxReplacement(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, lost, newPods []string) ([]podReplacement, error)
 	SyncSandboxReleased(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, pods []string) error
 	GetSandboxAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox) ([]string, error)
 	GetSandboxReleased(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox) ([]string, error)
@@ -697,7 +705,6 @@ func (allocator *defaultAllocator) ReleasePodsAllocation(ctx context.Context, ns
 func (allocator *defaultAllocator) SyncSandboxAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, pods []string) error {
 	log := logf.FromContext(ctx)
 	log.Info("Syncing sandbox allocation", "sandbox", sandbox.Name, "pods", pods)
-	poolRef := sandbox.Spec.PoolRef
 
 	// Snapshot the current in-memory state for rollback on failure.
 	oldState, err := allocator.syncer.GetAllocation(ctx, sandbox)
@@ -705,18 +712,89 @@ func (allocator *defaultAllocator) SyncSandboxAllocation(ctx context.Context, sa
 		return fmt.Errorf("failed to get current sandbox allocation: %w", err)
 	}
 
+	return allocator.persistAllocation(ctx, sandbox, oldState.Pods, &sandboxAllocation{Pods: pods})
+}
+
+// persistAllocation updates the in-memory store, then the annotation, and
+// rolls the store back to oldPods if the write fails. alloc-status keeps
+// handed-back pods as history and they may already belong to another
+// sandbox, so, as in Recover, alloc-released pods never enter the store.
+func (allocator *defaultAllocator) persistAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, oldPods []string, allocation *sandboxAllocation) error {
+	log := logf.FromContext(ctx)
+	poolRef := sandbox.Spec.PoolRef
+	released, err := allocator.syncer.GetReleased(ctx, sandbox)
+	if err != nil {
+		return fmt.Errorf("failed to get current sandbox released: %w", err)
+	}
+	owned := func(pods []string) []string {
+		return sets.List(sets.New(pods...).Delete(released.Pods...))
+	}
+
 	// Phase 1: update in-memory store optimistically.
-	allocator.store.UpdateAllocation(ctx, sandbox.Namespace, poolRef, sandbox.Name, pods)
+	allocator.store.UpdateAllocation(ctx, sandbox.Namespace, poolRef, sandbox.Name, owned(allocation.Pods))
 
 	// Phase 2: persist to sandbox annotation.
-	allocation := &sandboxAllocation{Pods: pods}
 	if err := allocator.syncer.SetAllocation(ctx, sandbox, allocation); err != nil {
 		// Rollback in-memory store to the previous state.
-		log.Error(err, "Rollback sandbox allocation", "sandbox", sandbox.Name, "pods", oldState.Pods)
-		allocator.store.UpdateAllocation(ctx, sandbox.Namespace, poolRef, sandbox.Name, oldState.Pods)
+		log.Error(err, "Rollback sandbox allocation", "sandbox", sandbox.Name, "pods", oldPods)
+		allocator.store.UpdateAllocation(ctx, sandbox.Namespace, poolRef, sandbox.Name, owned(oldPods))
 		return err
 	}
 	return nil
+}
+
+// SyncSandboxReplacement recomputes the replacement from the latest sandbox:
+// the cached copy the scheduling round read may predate an earlier round's
+// replacement, and merging onto it would drop that live pod. The write is
+// fenced on the fresh read and retried on conflict.
+func (allocator *defaultAllocator) SyncSandboxReplacement(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, lost, newPods []string) ([]podReplacement, error) {
+	if allocator.apiReader == nil {
+		return nil, fmt.Errorf("uncached API reader is not configured")
+	}
+	var replaced []podReplacement
+	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		latest := &sandboxv1alpha1.BatchSandbox{}
+		if err := allocator.apiReader.Get(ctx, client.ObjectKeyFromObject(sandbox), latest); err != nil {
+			return err
+		}
+		if sandbox.UID != "" && latest.UID != sandbox.UID {
+			return fmt.Errorf("sandbox %s was recreated during replacement", sandbox.Name)
+		}
+		current, err := allocator.syncer.GetAllocation(ctx, latest)
+		if err != nil {
+			return err
+		}
+		var pods []string
+		pods, replaced = replaceLostPods(current.Pods, lost, newPods)
+		return allocator.persistAllocation(ctx, latest, current.Pods,
+			&sandboxAllocation{Pods: pods, fenceResourceVersion: latest.ResourceVersion})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return replaced, nil
+}
+
+// replaceLostPods puts new pods into the slots of lost pods that current still
+// holds, so pod indexes derived from alloc-status order stay stable. It never
+// grows the list: a lost pod missing from current was already replaced, so its
+// new pod is spare and stays idle (it never enters the store), and a scale-out
+// in the same round is requested again next round.
+func replaceLostPods(current, lost, newPods []string) ([]string, []podReplacement) {
+	latest := slices.Clone(current)
+	lostSet := sets.New(lost...)
+	var replaced []podReplacement
+	for i, name := range latest {
+		if len(newPods) == 0 {
+			break
+		}
+		if lostSet.Has(name) {
+			latest[i] = newPods[0]
+			replaced = append(replaced, podReplacement{index: i, lost: name, replaced: newPods[0]})
+			newPods = newPods[1:]
+		}
+	}
+	return latest, replaced
 }
 
 // SyncSandboxReleased persists the released state to the sandbox annotation and then releases from the in-memory store.

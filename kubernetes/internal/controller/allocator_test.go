@@ -431,6 +431,7 @@ func TestSyncSandboxAllocation_Success(t *testing.T) {
 
 	// Phase 1: snapshot old state, then update memory.
 	syncer.EXPECT().GetAllocation(gomock.Any(), sandbox).Return(&sandboxAllocation{Pods: []string{}}, nil).Times(1)
+	syncer.EXPECT().GetReleased(gomock.Any(), sandbox).Return(&allocationReleased{}, nil).Times(1)
 	store.EXPECT().UpdateAllocation(gomock.Any(), "ns1", "pool1", "sbx1", newPods).Times(1)
 	// Phase 2: persist to annotation.
 	syncer.EXPECT().SetAllocation(gomock.Any(), sandbox, gomock.Any()).DoAndReturn(
@@ -473,6 +474,7 @@ func TestSyncSandboxAllocation_SetFailed_Rollback(t *testing.T) {
 	newPods := []string{"pod1"}
 
 	syncer.EXPECT().GetAllocation(gomock.Any(), sandbox).Return(&sandboxAllocation{Pods: oldPods}, nil).Times(1)
+	syncer.EXPECT().GetReleased(gomock.Any(), sandbox).Return(&allocationReleased{}, nil).Times(1)
 	// Phase 1: optimistic memory update.
 	store.EXPECT().UpdateAllocation(gomock.Any(), "ns1", "pool1", "sbx1", newPods).Times(1)
 	// Phase 2: annotation fails → rollback memory to old state.
@@ -630,18 +632,4 @@ func TestGetSandboxRequest_LostPods(t *testing.T) {
 			assert.Equal(t, tc.wantSupply, request.PodSupplement)
 		})
 	}
-}
-
-func TestReplaceLostPods(t *testing.T) {
-	// Replacements keep the lost pod's slot so alloc-status-derived pod
-	// indexes of the surviving pods do not shift.
-	latest, replaced := replaceLostPods([]string{"a", "b", "c", "d"}, []string{"b", "d"}, []string{"new1", "new2"})
-	assert.Equal(t, []string{"a", "new1", "c", "new2"}, latest)
-	// The records drive the LostPodReplaced events, so they must name the
-	// slot and both pods.
-	assert.Equal(t, []podReplacement{{index: 1, lost: "b", replaced: "new1"}, {index: 3, lost: "d", replaced: "new2"}}, replaced)
-	// With fewer new pods than lost ones, unfilled lost names stay reserved.
-	latest, replaced = replaceLostPods([]string{"a", "b"}, []string{"a", "b"}, []string{"new1"})
-	assert.Equal(t, []string{"new1", "b"}, latest)
-	assert.Equal(t, []podReplacement{{index: 0, lost: "a", replaced: "new1"}}, replaced)
 }

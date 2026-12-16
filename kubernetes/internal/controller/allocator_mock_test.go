@@ -362,3 +362,18 @@ func (mr *MockAllocatorMockRecorder) SyncSandboxReleased(ctx, sandbox, pods inte
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SyncSandboxReleased", reflect.TypeOf((*MockAllocator)(nil).SyncSandboxReleased), ctx, sandbox, pods)
 }
+
+// SyncSandboxReplacement mocks base method.
+func (m *MockAllocator) SyncSandboxReplacement(ctx context.Context, sandbox *v1alpha1.BatchSandbox, lost, newPods []string) ([]podReplacement, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SyncSandboxReplacement", ctx, sandbox, lost, newPods)
+	ret0, _ := ret[0].([]podReplacement)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// SyncSandboxReplacement indicates an expected call of SyncSandboxReplacement.
+func (mr *MockAllocatorMockRecorder) SyncSandboxReplacement(ctx, sandbox, lost, newPods interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SyncSandboxReplacement", reflect.TypeOf((*MockAllocator)(nil).SyncSandboxReplacement), ctx, sandbox, lost, newPods)
+}

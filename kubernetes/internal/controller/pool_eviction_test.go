@@ -47,6 +47,10 @@ func (a *stubAllocator) ClearPoolAllocation(_ context.Context, _ string, _ strin
 func (a *stubAllocator) SyncSandboxAllocation(_ context.Context, _ *sandboxv1alpha1.BatchSandbox, _ []string) error {
 	return nil
 }
+func (a *stubAllocator) SyncSandboxReplacement(context.Context, *sandboxv1alpha1.BatchSandbox, []string, []string) ([]podReplacement, error) {
+	return nil, nil
+}
+
 func (a *stubAllocator) SyncSandboxReleased(_ context.Context, _ *sandboxv1alpha1.BatchSandbox, _ []string) error {
 	return nil
 }

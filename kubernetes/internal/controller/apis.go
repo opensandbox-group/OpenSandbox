@@ -41,6 +41,9 @@ type sandboxAllocation struct {
 	Pods       []string `json:"pods"`
 	PoolRef    string   `json:"poolRef"`
 	Generation int64    `json:"generation"`
+	// fenceResourceVersion, when set, makes the annotation write conditional on
+	// the sandbox still being at this resourceVersion. Never serialized.
+	fenceResourceVersion string
 }
 
 type allocationRelease struct {

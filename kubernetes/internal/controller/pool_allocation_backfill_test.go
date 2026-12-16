@@ -354,6 +354,10 @@ func (a *backfillReconcileAllocator) SyncSandboxAllocation(context.Context, *san
 	return nil
 }
 
+func (a *backfillReconcileAllocator) SyncSandboxReplacement(context.Context, *sandboxv1alpha1.BatchSandbox, []string, []string) ([]podReplacement, error) {
+	return nil, nil
+}
+
 func (a *backfillReconcileAllocator) SyncSandboxReleased(context.Context, *sandboxv1alpha1.BatchSandbox, []string) error {
 	return nil
 }
