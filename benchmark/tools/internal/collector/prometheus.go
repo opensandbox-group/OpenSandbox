@@ -20,9 +20,12 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,6 +34,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/report"
 )
@@ -706,6 +710,279 @@ func (s *PrometheusScraper) Snapshot(ctx context.Context) (*PromSnapshot, error)
 	snap := s.ScrapeTargets(ctx, targets)
 	snap.Warnings = append(warnings, snap.Warnings...)
 	return snap, nil
+}
+
+type fastPathSnapshot struct {
+	target       ScrapeTarget
+	podUID       types.UID
+	processStart float64
+	metrics      *MetricSet
+}
+
+// ObserveScheduleBurst takes the initial placement snapshot and returns the
+// function that closes the observation window once the wave timer has stopped.
+func (s *PrometheusScraper) ObserveScheduleBurst(ctx context.Context, ops *ClusterOps, serverURL string) (bool, func(context.Context, float64, map[string]int) report.ScheduleBurstPlacement) {
+	missingPlacement := func(reason string) report.ScheduleBurstPlacement {
+		return report.ScheduleBurstPlacement{TelemetryMissing: map[string]string{"placement": reason}}
+	}
+	started := time.Now()
+	initialRoute, err := s.resolveScheduleBurstTarget(ctx, serverURL)
+	if err != nil {
+		return false, func(context.Context, float64, map[string]int) report.ScheduleBurstPlacement {
+			return missingPlacement(err.Error())
+		}
+	}
+	poolBefore, nodesBefore, poolBeforeErr := ops.benchmarkPoolPlacement(ctx, initialRoute.target.Namespace, initialRoute.target.Pool)
+	before, beforeErr := s.snapshotFastPath(ctx, initialRoute.controller)
+	return true, func(ctx context.Context, durationSeconds float64, createReceipts map[string]int) report.ScheduleBurstPlacement {
+		after, afterErr := s.snapshotFastPath(ctx, initialRoute.controller)
+		poolAfter, nodesAfter, poolAfterErr := ops.benchmarkPoolPlacement(ctx, initialRoute.target.Namespace, initialRoute.target.Pool)
+		finalRoute, err := s.resolveScheduleBurstTarget(ctx, serverURL)
+		if err != nil {
+			return missingPlacement(err.Error())
+		}
+		if initialRoute.target != finalRoute.target || !slices.Equal(initialRoute.revisions, finalRoute.revisions) || initialRoute.controller.UID != finalRoute.controller.UID {
+			return missingPlacement("server or FastPath routing changed during wave")
+		}
+		if !maps.Equal(initialRoute.connections, finalRoute.connections) {
+			return missingPlacement("server FastPath connections changed during wave")
+		}
+		if err := s.verifyCreateReceipts(ctx, finalRoute.servers, started, createReceipts); err != nil {
+			return missingPlacement(err.Error())
+		}
+		result := report.ScheduleBurstPlacement{TelemetryMissing: make(map[string]string)}
+		if poolBeforeErr == nil {
+			result.ReadyFastletNodesBefore = &nodesBefore
+		} else {
+			result.TelemetryMissing["ready_fastlet_nodes_before"] = poolBeforeErr.Error()
+		}
+		if poolAfterErr == nil {
+			result.ReadyFastletNodesAfter = &nodesAfter
+		} else {
+			result.TelemetryMissing["ready_fastlet_nodes_after"] = poolAfterErr.Error()
+		}
+		if poolBeforeErr == nil && poolAfterErr == nil {
+			changed := !maps.Equal(poolBefore, poolAfter)
+			result.PoolTopologyChanged = &changed
+		}
+
+		if beforeErr != nil {
+			result.TelemetryMissing["fastpath_before"] = beforeErr.Error()
+		}
+		if afterErr != nil {
+			result.TelemetryMissing["fastpath_after"] = afterErr.Error()
+		}
+		if beforeErr != nil || afterErr != nil {
+			return result
+		}
+		if before.podUID != after.podUID || before.target != after.target {
+			result.TelemetryMissing["fastpath"] = "controller scrape endpoint changed during wave"
+			return result
+		}
+		if before.processStart != after.processStart {
+			result.TelemetryMissing["fastpath"] = "controller process restarted during wave"
+			return result
+		}
+
+		const intent = "fast_sandbox_create_accepted_latency_seconds"
+		intentFilter := map[string]string{"path": "crd", "result": "OK"}
+		count, err := waveCounterDelta(before.metrics, after.metrics, intent, "_count", intentFilter)
+		if err != nil {
+			result.TelemetryMissing["fastpath_intent_count"] = err.Error()
+		} else {
+			result.FastPathIntentCount = &count
+			if durationSeconds > 0 {
+				rps := count / durationSeconds
+				result.FastPathIntentRPS = &rps
+			}
+		}
+
+		result.CandidateSelectionSamples, result.CandidateSelectionP99Ms =
+			waveCandidateSelection(before.metrics, after.metrics, result.TelemetryMissing)
+		result.WatchedSamples, result.WatchedMean =
+			waveCandidateCounts(before.metrics, after.metrics, "watched", result.TelemetryMissing)
+		result.EligibleSamples, result.EligibleMean =
+			waveCandidateCounts(before.metrics, after.metrics, "eligible", result.TelemetryMissing)
+		return result
+	}
+}
+
+func (s *PrometheusScraper) verifyCreateReceipts(ctx context.Context, servers map[types.UID]*corev1.Pod, started time.Time, expected map[string]int) error {
+	if len(expected) == 0 {
+		return fmt.Errorf("no Create POST receipts were observed")
+	}
+	logCtx, cancel := context.WithTimeout(ctx, s.cfg.ScrapeTimeout)
+	defer cancel()
+	remaining := maps.Clone(expected)
+	for _, pod := range servers {
+		// A relative window avoids depending on the runner and kubelet clocks agreeing.
+		sinceSeconds := int64(time.Since(started)/time.Second) + 2
+		opts := &corev1.PodLogOptions{Container: pod.Spec.Containers[0].Name, SinceSeconds: &sinceSeconds}
+		stream, err := s.clients.Clientset.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, opts).Stream(logCtx)
+		if err != nil {
+			return fmt.Errorf("open access logs for server pod %s/%s: %w", pod.Namespace, pod.Name, err)
+		}
+		err = scanCreateReceipts(stream, remaining)
+		stream.Close()
+		if err != nil {
+			return fmt.Errorf("read access logs for server pod %s/%s: %w", pod.Namespace, pod.Name, err)
+		}
+	}
+	for _, count := range remaining {
+		if count != 0 {
+			return fmt.Errorf("could not verify all Create POST receipts in sampled OpenSandbox server access logs")
+		}
+	}
+	return nil
+}
+
+func scanCreateReceipts(logs io.Reader, remaining map[string]int) error {
+	scanner := bufio.NewScanner(logs)
+	scanner.Buffer(nil, 1<<20)
+	for scanner.Scan() {
+		_, access, ok := strings.Cut(scanner.Text(), " uvicorn.access: ")
+		if !ok {
+			continue
+		}
+		_, request, ok := strings.Cut(access, ` "POST `)
+		if !ok {
+			continue
+		}
+		target, _, ok := strings.Cut(request, " HTTP/")
+		if !ok {
+			continue
+		}
+		u, err := url.ParseRequestURI(target)
+		if err != nil {
+			continue
+		}
+		receipt := u.Query().Get(report.ScheduleBurstReceiptParam)
+		if count, ok := remaining[receipt]; ok {
+			remaining[receipt] = count - 1
+		}
+	}
+	return scanner.Err()
+}
+
+func (s *PrometheusScraper) snapshotFastPath(ctx context.Context, pod *corev1.Pod) (fastPathSnapshot, error) {
+	_, port, err := net.SplitHostPort(controllerBindAddress(pod, "--metrics-bind-address="))
+	metricsPort := parsePortString(port)
+	if err != nil || metricsPort == 0 {
+		return fastPathSnapshot{}, fmt.Errorf("FastPath controller %s has no confirmed metrics listener", pod.Name)
+	}
+	target := ScrapeTarget{
+		Component: ComponentFSBController,
+		Namespace: pod.Namespace,
+		PodName:   pod.Name,
+		NodeName:  pod.Spec.NodeName,
+		Port:      metricsPort,
+		Path:      "/metrics",
+		URL:       "http://" + net.JoinHostPort(pod.Status.PodIP, port) + "/metrics",
+	}
+	metrics, err := s.ScrapeTarget(ctx, target)
+	if err != nil {
+		return fastPathSnapshot{}, fmt.Errorf("scrape FastPath controller %s: %w", pod.Name, err)
+	}
+	start := metrics.Samples["process_start_time_seconds"]
+	if len(start) != 1 || start[0].Value <= 0 || math.IsNaN(start[0].Value) || math.IsInf(start[0].Value, 0) {
+		return fastPathSnapshot{}, fmt.Errorf("FastPath controller process_start_time_seconds unavailable")
+	}
+	return fastPathSnapshot{target: target, podUID: pod.UID, processStart: start[0].Value, metrics: metrics}, nil
+}
+
+func waveCandidateSelection(before, after *MetricSet, missing map[string]string) (samples, p99Ms *float64) {
+	const base = "fast_sandbox_create_stage_latency_seconds"
+	filter := map[string]string{"stage": "candidate_selection"}
+	count, err := waveCounterDelta(before, after, base, "_count", filter)
+	if err != nil {
+		missing["candidate_selection_samples"] = err.Error()
+		return nil, nil
+	}
+	if _, err := waveCounterDelta(before, after, base, "_bucket", filter); err != nil {
+		missing["candidate_selection_p99_ms"] = err.Error()
+		return &count, nil
+	}
+	if count == 0 {
+		return &count, nil
+	}
+	beforeBuckets := aggregateHistogramBuckets(before, base+"_bucket", filter)
+	afterBuckets := aggregateHistogramBuckets(after, base+"_bucket", filter)
+	buckets := make([]histBucket, 0, len(afterBuckets))
+	for le, value := range afterBuckets {
+		buckets = append(buckets, histBucket{le: le, count: value - beforeBuckets[le]})
+	}
+	sort.Slice(buckets, func(i, j int) bool { return buckets[i].le < buckets[j].le })
+	if len(buckets) < 2 || !math.IsInf(buckets[len(buckets)-1].le, 1) || buckets[len(buckets)-1].count != count {
+		missing["candidate_selection_p99_ms"] = "histogram buckets do not match candidate selection sample count"
+		return &count, nil
+	}
+	for i := 1; i < len(buckets); i++ {
+		if buckets[i].count < buckets[i-1].count {
+			missing["candidate_selection_p99_ms"] = "histogram bucket deltas are not cumulative"
+			return &count, nil
+		}
+	}
+	value := estimateHistogramQuantile(buckets, count, 0.99) * 1000
+	return &count, &value
+}
+
+func waveCandidateCounts(before, after *MetricSet, state string, missing map[string]string) (samples, mean *float64) {
+	const base = "fast_sandbox_registry_candidate_count"
+	filter := map[string]string{"state": state}
+	count, err := waveCounterDelta(before, after, base, "_count", filter)
+	if err != nil {
+		missing[state+"_samples"] = err.Error()
+		return nil, nil
+	}
+	sum, err := waveCounterDelta(before, after, base, "_sum", filter)
+	if err != nil {
+		missing[state+"_mean"] = err.Error()
+		return &count, nil
+	}
+	if count == 0 {
+		return &count, nil
+	}
+	if !hasMatchingSample(after, base+"_sum", filter) {
+		missing[state+"_mean"] = "candidate count histogram sum unavailable"
+		return &count, nil
+	}
+	value := sum / count
+	return &count, &value
+}
+
+func waveCounterDelta(before, after *MetricSet, family, suffix string, filter map[string]string) (float64, error) {
+	if after.Families[family] == nil {
+		return 0, fmt.Errorf("metric family %s unavailable", family)
+	}
+	name := family + suffix
+	for _, sample := range after.Samples[name] {
+		if matchesLabels(sample.Labels, filter) && (sample.Value < 0 || math.IsNaN(sample.Value) || math.IsInf(sample.Value, 0)) {
+			return 0, fmt.Errorf("invalid value in %s", name)
+		}
+	}
+	for _, previous := range before.Samples[name] {
+		if !matchesLabels(previous.Labels, filter) {
+			continue
+		}
+		if previous.Value < 0 || math.IsNaN(previous.Value) || math.IsInf(previous.Value, 0) {
+			return 0, fmt.Errorf("invalid baseline value in %s", name)
+		}
+		found := false
+		for _, sample := range after.Samples[name] {
+			if maps.Equal(previous.Labels, sample.Labels) {
+				if sample.Value < previous.Value {
+					return 0, fmt.Errorf("counter decreased in %s", name)
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			return 0, fmt.Errorf("counter series disappeared from %s", name)
+		}
+	}
+	// Histogram vectors only export a label series after its first observation.
+	return after.Sum(name, filter) - before.Sum(name, filter), nil
 }
 
 // ScrapeTargets scrapes an explicit list of targets concurrently (bounded by maxConcurrentScrapes)

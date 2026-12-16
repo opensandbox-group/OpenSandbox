@@ -94,6 +94,11 @@ func (p *OverlayBDProvisioner) ensureRunnerRBAC(ctx context.Context, client kube
 				Verbs:     []string{"get", "list", "watch"},
 			},
 			{
+				APIGroups: []string{"discovery.k8s.io"},
+				Resources: []string{"endpointslices"},
+				Verbs:     []string{"list"},
+			},
+			{
 				APIGroups: []string{"apps"},
 				Resources: []string{"daemonsets"},
 				Verbs:     []string{"get", "list", "watch", "patch"},
