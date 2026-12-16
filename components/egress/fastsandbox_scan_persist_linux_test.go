@@ -53,8 +53,43 @@ func TestSubjectScanPersistenceRestart(t *testing.T) {
 	_, _, err = newSubjectQuarantineStore(dir)
 	require.Error(t, err)
 }
+func TestSubjectScanDetachedMarkerRestart(t *testing.T) {
+	s, q, _, _ := subjectScanHarness(t, "quarantine")
+	dir := t.TempDir()
+	store, _, err := newSubjectQuarantineStore(dir)
+	require.NoError(t, err)
+	old := netip.MustParseAddr(testIP)
+	require.NoError(t, store.save("s-a", old))
+	restored, err := store.load()
+	require.NoError(t, err)
+	s.scan = newSubjectScan(q.cfg, store, restored)
+	scanBind(t, s, "b", testIP, testFenceR)
+	require.True(t, s.scan.isIsolated("s-a"))
+	require.False(t, s.scan.isIsolated("s-b"))
+
+	// Restart again after the successor claims the slot, before A replays.
+	store, restored, err = newSubjectQuarantineStore(dir)
+	require.NoError(t, err)
+	require.Contains(t, restored, subject.Subject("s-a"))
+	require.False(t, restored["s-a"].IsValid())
+	next, _, _, _ := subjectScanHarness(t, "quarantine")
+	next.scan = newSubjectScan(q.cfg, store, restored)
+	require.Empty(t, next.scan.restoredSlots())
+	scanBind(t, next, "b", testIP, testFenceR)
+	scanBind(t, next, "a", "10.0.0.9", "runtime-2")
+	require.True(t, next.scan.isIsolated("s-a"))
+	require.False(t, next.scan.isIsolated("s-b"))
+	restored, err = store.load()
+	require.NoError(t, err)
+	require.Equal(t, netip.MustParseAddr("10.0.0.9"), restored["s-a"])
+	require.Equal(t, 200, doAction(t, next, removeBody(t, "a", "runtime-2", testFenceA)).Code)
+	restored, err = store.load()
+	require.NoError(t, err)
+	require.Empty(t, restored)
+}
+
 func TestSubjectScanPersistenceRejectsAmbiguityAndSymlinks(t *testing.T) {
-	for _, kind := range []string{"symlink", "duplicate", "huge", "loopback"} {
+	for _, kind := range []string{"symlink", "duplicate", "huge", "loopback", "missing-address", "missing-detached", "mixed"} {
 		t.Run(kind, func(t *testing.T) {
 			dir := t.TempDir()
 			q, _, err := newSubjectQuarantineStore(dir)
@@ -69,6 +104,12 @@ func TestSubjectScanPersistenceRejectsAmbiguityAndSymlinks(t *testing.T) {
 				require.NoError(t, os.WriteFile(filepath.Join(dir, "two.quarantine"), make([]byte, 513), 0600))
 			case "loopback":
 				require.NoError(t, q.save("s-two", netip.MustParseAddr("127.0.0.1")))
+			case "missing-address":
+				require.NoError(t, q.write("s-two", subjectQuarantineRecord{Version: 1}))
+			case "missing-detached":
+				require.NoError(t, q.write("s-two", subjectQuarantineRecord{Version: 2}))
+			case "mixed":
+				require.NoError(t, q.write("s-two", subjectQuarantineRecord{Version: 2, Detached: true, Address: netip.MustParseAddr("198.18.1.3")}))
 			}
 			_, _, err = newSubjectQuarantineStore(dir)
 			require.Error(t, err)

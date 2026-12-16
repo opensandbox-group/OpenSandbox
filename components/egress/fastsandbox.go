@@ -111,7 +111,7 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	nftOptions.DropTelemetry = dropRuntime
 	if scan != nil && scanCfg.mode == "quarantine" {
 		nftOptions.SubjectQuarantine = true
-		nftOptions.Quarantined = restored
+		nftOptions.Quarantined = scan.restoredSlots()
 		nftOptions.QuarantineStatus = scan.persisted
 	}
 	podNft := fastsandboxnft.NewApplier(nil, nftOptions)

@@ -35,8 +35,9 @@ type subjectQuarantineStore struct {
 	file func(string) (vaultFileStore, error)
 }
 type subjectQuarantineRecord struct {
-	Version int        `json:"version"`
-	Address netip.Addr `json:"address"`
+	Version  int        `json:"version"`
+	Address  netip.Addr `json:"address,omitzero"`
+	Detached bool       `json:"detached,omitempty"`
 }
 
 func (q *subjectQuarantineStore) path(s subject.Subject) (string, error) {
@@ -47,6 +48,13 @@ func (q *subjectQuarantineStore) path(s subject.Subject) (string, error) {
 	return filepath.Join(q.dir, uid+".quarantine"), nil
 }
 func (q *subjectQuarantineStore) save(s subject.Subject, ip netip.Addr) error {
+	return q.write(s, subjectQuarantineRecord{Version: 1, Address: ip.Unmap()})
+}
+func (q *subjectQuarantineStore) detach(s subject.Subject) error {
+	// Older readers must reject an addressless decision rather than ignore it.
+	return q.write(s, subjectQuarantineRecord{Version: 2, Detached: true})
+}
+func (q *subjectQuarantineStore) write(s subject.Subject, record subjectQuarantineRecord) error {
 	path, err := q.path(s)
 	if err != nil {
 		return err
@@ -55,7 +63,7 @@ func (q *subjectQuarantineStore) save(s subject.Subject, ip netip.Addr) error {
 	if err != nil {
 		return err
 	}
-	raw, err := json.Marshal(subjectQuarantineRecord{1, ip.Unmap()})
+	raw, err := json.Marshal(record)
 	if err != nil {
 		return err
 	}
@@ -146,7 +154,14 @@ func (q *subjectQuarantineStore) load() (map[subject.Subject]netip.Addr, error) 
 				return nil, err
 			}
 			var r subjectQuarantineRecord
-			if !snap.Exists() || json.Unmarshal(snap.Data(), &r) != nil || r.Version != 1 || !r.Address.IsValid() || r.Address.Zone() != "" || r.Address.IsUnspecified() || r.Address.IsMulticast() || r.Address.IsLoopback() {
+			if !snap.Exists() || json.Unmarshal(snap.Data(), &r) != nil {
+				return nil, fmt.Errorf("invalid quarantine record")
+			}
+			if r.Version == 2 && r.Detached && !r.Address.IsValid() {
+				records[s] = netip.Addr{}
+				continue
+			}
+			if r.Version != 1 || r.Detached || !r.Address.IsValid() || r.Address.Zone() != "" || r.Address.IsUnspecified() || r.Address.IsMulticast() || r.Address.IsLoopback() {
 				return nil, fmt.Errorf("invalid quarantine record")
 			}
 			ip := r.Address.Unmap()

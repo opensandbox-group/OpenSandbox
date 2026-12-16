@@ -88,11 +88,13 @@ Each egress process tracks up to 4096 bindings and allocates a detector on the f
 
 ### Recovery and events
 
-Quarantine blocks new and established traffic to and from the slot, including gateway DNS and matching IPv6 neighbor discovery traffic. Other Subjects keep their own policies. The egress container requires the same trusted policy volume across restarts. It restores `<sandboxUID>.quarantine` markers before binding replay and fails startup on invalid or ambiguous records. Isolation follows the Subject across rebinds. Removal or slot takeover retires the old marker before the successor can use that address. Moving to another Pod without the state volume loses this guarantee.
+Quarantine blocks new and established traffic to and from the slot, including gateway DNS and matching IPv6 neighbor discovery traffic. Other Subjects keep their own policies. The egress container requires the same trusted policy volume across restarts. It restores `<sandboxUID>.quarantine` markers before binding replay and fails startup on invalid or ambiguous records. If a successor claims the old address before the quarantined Subject registers again, the successor can use that address and isolation follows the original Subject to its new address. Removal or takeover of a registered Subject retires its marker. Moving to another Pod without the state volume loses this guarantee.
+
+During replay, a Subject awaiting a new address can have a version 2 marker without a slot address. Versions of egress that understand only version 1 markers refuse to start with this volume until the Subject rebinds or is removed. Keep the marker intact across restarts.
 
 In `detect` mode the audit event is `egress.scan_detected`. In `quarantine` mode, `egress.quarantined` waits for the kernel update and, when using credential-bound interception, a confirmed `Suspend` for the current registration. An unknown Subject triggers re-registration and another suspension attempt. A generation mismatch retains isolation and reports degraded lifecycle status.
 
-Audit records include `subject_id`. Webhooks add `subjectId` to the sidecar payload and use `profile: fast-sandbox`. Evidence contains up to 16 unique destinations. Delivery is best effort. If the 64-event queue fills, the worker logs a warning and drops the new notification. Restoring an existing marker does not repeat the notification.
+Audit records and webhooks use the public sandbox name for `sandbox_id` and `sandboxId`, respectively. The internal Subject appears separately in `subject_id` and `subjectId`. Webhooks use `profile: fast-sandbox`. Evidence contains up to 16 unique destinations. Delivery is best effort. If the 64-event queue fills, the worker logs a warning and drops the new notification. Restoring an existing marker does not repeat the notification.
 
 ## Observability and Incident Response
 

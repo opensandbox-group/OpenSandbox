@@ -656,7 +656,7 @@ func (s *fastSandboxPolicyServer) applyPolicy(subj subject.Subject, pol *policy.
 	if err := s.reg.ApplyPolicy(subj, pol); err != nil {
 		return err
 	}
-	s.scan.activate(subj)
+	s.scan.setActive(subj, true)
 	log.Infof("subject %s: policy applied (defaultAction=%s, rules=%d)", subj, pol.DefaultAction, len(pol.Egress))
 	return nil
 }
@@ -1168,7 +1168,15 @@ func (s *fastSandboxPolicyServer) revertToDenyFirst(subj subject.Subject, att ac
 	if err := s.nft.ApplyDenyFirst(nftCtx, subj, att); err != nil {
 		return fmt.Errorf("revert to deny-first: %w", err)
 	}
-	return s.reg.UnsetPolicy(subj)
+	return s.unsetPolicy(subj)
+}
+
+func (s *fastSandboxPolicyServer) unsetPolicy(subj subject.Subject) error {
+	if err := s.reg.UnsetPolicy(subj); err != nil {
+		return err
+	}
+	s.scan.setActive(subj, false)
+	return nil
 }
 
 // removeMitmRedirect drops the subject's interception entry, using O(1)

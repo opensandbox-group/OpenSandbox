@@ -121,6 +121,35 @@ func TestSubjectScanEligibilityAndIdentity(t *testing.T) {
 	require.NotNil(t, b.pending)
 	require.Nil(t, q.bindings[subject.FromSandboxUID("b")].pending)
 }
+func TestSubjectScanReactivationCutoff(t *testing.T) {
+	s, q, _, _ := subjectScanHarness(t, "quarantine")
+	scanBind(t, s, "a", testIP, testFenceR)
+	first := q.bindings["s-a"].since
+	set := func(gen uint64, input *string) {
+		t.Helper()
+		rec := doAction(t, s, bindBody(t, "a", testIP, testFenceR, testFenceA, gen, input))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	}
+	input := `{"defaultAction":"deny"}`
+	set(2, &input)
+	require.Equal(t, first, q.bindings["s-a"].since)
+	set(3, nil)
+	require.Equal(t, subject.StateDenying, mustState(s.reg.Get("s-a")))
+	delayed := scanPacket(testIP)
+	set(4, &input)
+	require.Equal(t, http.StatusOK, doAction(t, s, hookBody(t, "a", testFenceR, testFenceA, constants.HookDataPlaneReady)).Code)
+	require.Equal(t, subject.StateActive, mustState(s.reg.Get("s-a")))
+	b := q.bindings["s-a"]
+	for i := 0; i < 5; i++ {
+		q.observe(s, delayed)
+	}
+	require.Nil(t, b.pending)
+	require.Nil(t, b.detector)
+	require.True(t, b.since.After(first))
+	feedScan(q, s, testIP)
+	require.NotNil(t, b.pending)
+}
+
 func TestSubjectScanEnforceRetryRebindAndTakeover(t *testing.T) {
 	s, q, n, files := subjectScanHarness(t, "quarantine")
 	scanBind(t, s, "a", testIP, testFenceR)
@@ -151,10 +180,11 @@ func TestSubjectScanEnforceRetryRebindAndTakeover(t *testing.T) {
 	require.Equal(t, b.ip, record.Address)
 	ev := <-q.notices
 	require.Equal(t, "s-a", ev.SubjectID)
-	require.Equal(t, "a", ev.SandboxID)
+	require.Equal(t, "sb", ev.SandboxID)
 	raw, err := json.Marshal(ev)
 	require.NoError(t, err)
 	require.Contains(t, string(raw), `"subjectId":"s-a"`)
+	require.Contains(t, string(raw), `"sandboxId":"sb"`)
 	// Rebinding does not unquarantine the same sandbox identity.
 	input := `{"defaultAction":"allow"}`
 	rec := doAction(t, s, bindBody(t, "a", "10.0.0.9", "runtime-2", testFenceA, 2, &input))
@@ -181,7 +211,7 @@ func TestSubjectScanEnforceRetryRebindAndTakeover(t *testing.T) {
 }
 func TestSubjectScanDetectDoesNotPersistOrEnforce(t *testing.T) {
 	s, q, n, files := subjectScanHarness(t, "detect")
-	scanBind(t, s, "a", testIP, testFenceR)
+	bindNamedAndReady(t, s, "a", "public-name", testIP, testFenceR, testFenceA, 1)
 	feedScan(q, s, testIP)
 	require.NoError(t, q.enforce(context.Background(), s, "s-a", q.bindings["s-a"]))
 	require.Zero(t, n.calls)
@@ -189,6 +219,8 @@ func TestSubjectScanDetectDoesNotPersistOrEnforce(t *testing.T) {
 	require.False(t, q.isIsolated("s-a"))
 	ev := <-q.notices
 	require.Equal(t, "egress.scan_detected", ev.Event)
+	require.Equal(t, "public-name", ev.SandboxID)
+	require.Equal(t, "s-a", ev.SubjectID)
 	raw, _ := json.Marshal(events.ScanEvent{Event: "sidecar"})
 	require.NotContains(t, string(raw), "subjectId")
 }
@@ -271,12 +303,45 @@ func TestSubjectScanRegisteredTakeover(t *testing.T) {
 }
 
 func TestSubjectScanPersistedSlotReuseBeforeReplay(t *testing.T) {
-	s, q, _, _ := subjectScanHarness(t, "quarantine")
+	s, q, _, files := subjectScanHarness(t, "quarantine")
 	q.isolated["s-stale"] = netip.MustParseAddr(testIP)
 	require.NoError(t, q.store.save("s-stale", netip.MustParseAddr(testIP)))
+	path, _ := q.store.path("s-stale")
+	var scripts []string
+	failClear := false
+	const drop = "element inet opensandbox-fast-sandbox quarantined_v4 { "
+	nft := fastsandboxnft.NewApplier(func(_ context.Context, script string) ([]byte, error) {
+		scripts = append(scripts, script)
+		if failClear && strings.Contains(script, "delete "+drop) {
+			return nil, errors.New("clear failed")
+		}
+		return nil, nil
+	}, fastsandboxnft.Options{SubjectQuarantine: true, Quarantined: q.restoredSlots(), QuarantineStatus: q.persisted})
+	s.nft = nft
+	require.NoError(t, nft.ApplyReset(t.Context()))
+	require.Contains(t, scripts[len(scripts)-1], "add "+drop+testIP+" }")
+	scripts = nil
+	files[path].saveErr = errors.New("disk")
+	require.Error(t, s.prepareSubjectScanBinding("s-next", netip.MustParseAddr(testIP)))
+	require.Empty(t, scripts)
+	files[path].saveErr = nil
+	failClear = true
+	require.Error(t, s.prepareSubjectScanBinding("s-next", netip.MustParseAddr(testIP)))
+	require.Equal(t, netip.MustParseAddr(testIP), q.isolated["s-stale"])
+	failClear = false
 	scanBind(t, s, "next", testIP, testFenceR)
-	require.False(t, q.isIsolated("s-stale"))
+	require.True(t, q.isIsolated("s-stale"))
 	require.False(t, q.isIsolated("s-next"))
+	require.Empty(t, q.restoredSlots())
+	require.Contains(t, strings.Join(scripts, "\n"), "delete "+drop+testIP+" }")
+	require.NotContains(t, strings.Join(scripts, "\n"), "add "+drop+testIP+" }")
+	scripts = nil
+	scanBind(t, s, "stale", "10.0.0.9", "runtime-2")
+	require.Contains(t, scripts[0], "add "+drop+"10.0.0.9 }")
+	require.Equal(t, netip.MustParseAddr("10.0.0.9"), q.isolated["s-stale"])
+	require.NoError(t, nft.ApplyReset(t.Context()))
+	require.NotContains(t, scripts[len(scripts)-1], "add "+drop+testIP+" }")
+	require.Contains(t, scripts[len(scripts)-1], "add "+drop+"10.0.0.9 }")
 }
 func TestSubjectScanCapacityAndSingleHostRetries(t *testing.T) {
 	s, q, _, _ := subjectScanHarness(t, "detect")

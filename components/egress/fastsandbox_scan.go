@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"strings"
 	"sync"
 	"time"
 
@@ -49,7 +48,7 @@ type subjectScanRuntime struct {
 	mu        sync.Mutex
 	cfg       scanConfiguration
 	store     *subjectQuarantineStore
-	isolated  map[subject.Subject]netip.Addr
+	isolated  map[subject.Subject]netip.Addr // A zero address retains isolation until the Subject rebinds.
 	inputPort uint16
 	bindings  map[subject.Subject]*subjectScanBinding
 	wake      chan struct{}
@@ -68,6 +67,20 @@ func newSubjectScan(c scanConfiguration, store *subjectQuarantineStore, restored
 	telemetry.SetSubjectQuarantineActive(int64(len(restored)))
 	return q
 }
+
+// Before replay, only Subjects that still own an address contribute nft elements.
+func (q *subjectScanRuntime) restoredSlots() map[subject.Subject]netip.Addr {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	slots := make(map[subject.Subject]netip.Addr)
+	for s, ip := range q.isolated {
+		if ip.IsValid() {
+			slots[s] = ip
+		}
+	}
+	return slots
+}
+
 func (q *subjectScanRuntime) signal() {
 	select {
 	case q.wake <- struct{}{}:
@@ -110,14 +123,18 @@ func (q *subjectScanRuntime) registered(s subject.Subject, fence subject.Fencing
 	q.bindings[s] = next
 	q.signal()
 }
-func (q *subjectScanRuntime) activate(s subject.Subject) {
+func (q *subjectScanRuntime) setActive(s subject.Subject, active bool) {
 	if q == nil {
 		return
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if b := q.bindings[s]; b != nil && b.since.IsZero() {
-		b.since = time.Now()
+	if b := q.bindings[s]; b != nil {
+		if !active {
+			b.since = time.Time{}
+		} else if b.since.IsZero() {
+			b.since = time.Now()
+		}
 	}
 }
 func (q *subjectScanRuntime) observe(srv *fastSandboxPolicyServer, p droptelemetry.Packet) {
@@ -266,7 +283,9 @@ func (q *subjectScanRuntime) enforce(ctx context.Context, srv *fastSandboxPolicy
 	if q.cfg.mode == "quarantine" {
 		event = "egress.quarantined"
 	}
-	id := strings.TrimPrefix(string(s), "s-")
+	srv.mu.RLock()
+	id := srv.subjSandbox[s]
+	srv.mu.RUnlock()
 	log.Logger.With(slogger.Field{Key: "opensandbox.event", Value: event}, slogger.Field{Key: "sandbox_id", Value: id}, slogger.Field{Key: "subject_id", Value: string(s)}, slogger.Field{Key: "profile", Value: "fast-sandbox"}, slogger.Field{Key: "trigger", Value: string(ev.Trigger)}, slogger.Field{Key: "evidence", Value: evidence}).Warnf("subject scan detection")
 	select {
 	case q.notices <- events.ScanEvent{Event: event, SandboxID: id, SubjectID: string(s), Profile: "fast-sandbox", Trigger: string(ev.Trigger), Evidence: evidence, Timestamp: ev.Timestamp}:
@@ -311,7 +330,7 @@ func (s *fastSandboxPolicyServer) prepareSubjectScanBinding(subj subject.Subject
 	q.mu.Lock()
 	var stale []subject.Subject
 	for owner, held := range q.isolated {
-		if owner != subj && held == ip.Unmap() {
+		if owner != subj && held.IsValid() && held == ip.Unmap() {
 			stale = append(stale, owner)
 		}
 	}
@@ -327,9 +346,18 @@ func (s *fastSandboxPolicyServer) prepareSubjectScanBinding(subj subject.Subject
 		if err != nil {
 			return err
 		}
-		if err := s.clearSubjectScan(owner); err != nil {
+		// Slot reuse before replay proves nothing about the old Subject's
+		// lifetime. Persist its decision before releasing the address, and
+		// keep the in-memory owner for retry if the kernel update fails.
+		if err := q.store.detach(owner); err != nil {
 			return err
 		}
+		if err := s.clearSubjectScanAddress(owner); err != nil {
+			return err
+		}
+		q.mu.Lock()
+		q.isolated[owner] = netip.Addr{}
+		q.mu.Unlock()
 	}
 	return nil
 }
@@ -435,17 +463,21 @@ func (s *fastSandboxPolicyServer) clearSubjectScan(subj subject.Subject) error {
 			return err
 		}
 	}
+	if err := s.clearSubjectScanAddress(subj); err != nil {
+		return err
+	}
+	q.forget(subj)
+	return nil
+}
+
+func (s *fastSandboxPolicyServer) clearSubjectScanAddress(subj subject.Subject) error {
 	if nft, ok := s.nft.(interface {
 		ClearQuarantine(context.Context, subject.Subject) error
 	}); ok {
 		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
-		err := nft.ClearQuarantine(ctx, subj)
-		cancel()
-		if err != nil {
-			return err
-		}
+		defer cancel()
+		return nft.ClearQuarantine(ctx, subj)
 	}
-	q.forget(subj)
 	return nil
 }
 

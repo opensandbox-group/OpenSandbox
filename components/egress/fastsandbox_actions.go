@@ -574,7 +574,7 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 		if err := s.unloadEnforcement(subj); err != nil {
 			return http.StatusInternalServerError, fmt.Errorf("unknown network removal: %w", err)
 		}
-		if err := s.reg.UnsetPolicy(subj); err != nil {
+		if err := s.unsetPolicy(subj); err != nil {
 			return http.StatusInternalServerError, err
 		}
 	}
