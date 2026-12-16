@@ -23,6 +23,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
+	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/golang/mock/gomock"
@@ -554,7 +556,7 @@ func TestTerminatingTaskAllocationHandoff(t *testing.T) {
 			}
 			c := fake.NewClientBuilder().WithScheme(testscheme).Build()
 			allocator := NewDefaultAllocator(c, c).(*defaultAllocator)
-			request, err := allocator.getSandboxRequest(context.Background(), sandbox)
+			request, err := allocator.getSandboxRequest(context.Background(), sandbox, nil)
 			if !assert.NoError(t, err) {
 				return
 			}
@@ -562,4 +564,84 @@ func TestTerminatingTaskAllocationHandoff(t *testing.T) {
 			assert.ElementsMatch(t, tc.want, request.ToRelease)
 		})
 	}
+}
+
+// TestGetSandboxRequest_LostPods pins which missing allocated pods earn a
+// replacement (#954). Each excluded case would otherwise re-run a finished
+// workload, double-allocate, or replace a pod that is still on its way out.
+func TestGetSandboxRequest_LostPods(t *testing.T) {
+	replicas := int32(2)
+	terminating := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "pod-b", Namespace: "ns", DeletionTimestamp: &metav1.Time{Time: time.Now()}, Finalizers: []string{"hold"},
+	}}
+	for _, tc := range []struct {
+		name       string
+		mutate     func(*sandboxv1alpha1.BatchSandbox)
+		storeOwner string
+		existing   []kclient.Object
+		wantLost   []string
+		wantSupply int32
+	}{
+		{name: "deleted pod is lost", wantLost: []string{"pod-b"}, wantSupply: 1},
+		{name: "task sandbox hands back through alloc-release",
+			mutate: func(s *sandboxv1alpha1.BatchSandbox) { s.Spec.TaskTemplate = &sandboxv1alpha1.TaskTemplateSpec{} }},
+		{name: "pausing snapshots the original pod",
+			mutate: func(s *sandboxv1alpha1.BatchSandbox) { s.Status.Phase = sandboxv1alpha1.BatchSandboxPhasePausing }},
+		{name: "completed workload must not re-run",
+			mutate: func(s *sandboxv1alpha1.BatchSandbox) { s.Status.Phase = sandboxv1alpha1.BatchSandboxPhaseCompleted }},
+		{name: "terminal pod failure stays failed",
+			mutate: func(s *sandboxv1alpha1.BatchSandbox) {
+				s.Status.Conditions = []sandboxv1alpha1.BatchSandboxCondition{{
+					Type: sandboxv1alpha1.BatchSandboxConditionPodFailed, Status: sandboxv1alpha1.ConditionTrue, Reason: terminalPodDisruptedReason,
+				}}
+			}},
+		{name: "released pod is not lost",
+			mutate: func(s *sandboxv1alpha1.BatchSandbox) { s.Annotations[annoAllocReleaseKey] = `{"pods":["pod-b"]}` }},
+		{name: "stale cached alloc-status of an already replaced pod", storeOwner: "other"},
+		{name: "terminating pod waits for removal", existing: []kclient.Object{terminating}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sandbox := &sandboxv1alpha1.BatchSandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: "sbx", Namespace: "ns", Annotations: map[string]string{
+					annoAllocStatusKey: `{"pods":["pod-a","pod-b"]}`,
+				}},
+				Spec: sandboxv1alpha1.BatchSandboxSpec{Replicas: &replicas, PoolRef: "pool"},
+			}
+			if tc.mutate != nil {
+				tc.mutate(sandbox)
+			}
+			owner := tc.storeOwner
+			if owner == "" {
+				owner = "sbx"
+			}
+			c := fake.NewClientBuilder().WithScheme(testscheme).WithObjects(tc.existing...).Build()
+			allocator := NewDefaultAllocator(c, c).(*defaultAllocator)
+			view := &poolView{
+				namespace:  "ns",
+				allocation: map[string]string{"pod-a": "sbx", "pod-b": owner},
+				listed:     sets.New("pod-a"),
+			}
+
+			request, err := allocator.getSandboxRequest(context.Background(), sandbox, view)
+			if !assert.NoError(t, err) {
+				return
+			}
+			assert.Equal(t, tc.wantLost, request.Lost)
+			assert.Equal(t, tc.wantSupply, request.PodSupplement)
+		})
+	}
+}
+
+func TestReplaceLostPods(t *testing.T) {
+	// Replacements keep the lost pod's slot so alloc-status-derived pod
+	// indexes of the surviving pods do not shift.
+	latest, replaced := replaceLostPods([]string{"a", "b", "c", "d"}, []string{"b", "d"}, []string{"new1", "new2"})
+	assert.Equal(t, []string{"a", "new1", "c", "new2"}, latest)
+	// The records drive the LostPodReplaced events, so they must name the
+	// slot and both pods.
+	assert.Equal(t, []podReplacement{{index: 1, lost: "b", replaced: "new1"}, {index: 3, lost: "d", replaced: "new2"}}, replaced)
+	// With fewer new pods than lost ones, unfilled lost names stay reserved.
+	latest, replaced = replaceLostPods([]string{"a", "b"}, []string{"a", "b"}, []string{"new1"})
+	assert.Equal(t, []string{"new1", "b"}, latest)
+	assert.Equal(t, []podReplacement{{index: 0, lost: "a", replaced: "new1"}}, replaced)
 }

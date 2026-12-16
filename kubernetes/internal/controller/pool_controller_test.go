@@ -614,7 +614,9 @@ var _ = Describe("Pool allocate", func() {
 			Expect(k8sClient.Delete(ctx, batchSandbox)).To(Succeed())
 		})
 
-		It("should keep the idle buffer within BufferMax after an allocated pod is deleted", func() {
+		// I-6 (#2928, #954): a pod deleted outside a handback is replaced in its
+		// alloc-status slot, and the stale reservation does not leak capacity.
+		It("I-6: rebinds a replacement in place when an allocated pod is deleted, without leaking capacity", func() {
 			batchSandbox := &sandboxv1alpha1.BatchSandbox{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "batch-sandbox-missing-pod-" + rand.String(8),
@@ -670,24 +672,61 @@ var _ = Describe("Pool allocate", func() {
 				g.Expect(pool.Status.Updated).To(Equal(int32(2)))
 			}, timeout, interval).Should(Succeed())
 
+			// expectRebound waits until the sandbox holds exactly want in its only
+			// slot and the pool counts one allocation, then checks that the pool
+			// never exceeds PoolMax (2) while it refills the buffer.
+			expectRebound := func(want string) {
+				Eventually(func(g Gomega) {
+					g.Expect(k8sClient.Get(ctx, kclient.ObjectKeyFromObject(batchSandbox), batchSandbox)).To(Succeed())
+					allocation, err := getSandboxAllocation(batchSandbox)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(allocation.Pods).To(Equal([]string{want}))
+					g.Expect(k8sClient.Get(ctx, typeNamespacedName, pool)).To(Succeed())
+					g.Expect(pool.Status.Allocated).To(Equal(int32(1)))
+					g.Expect(pool.Status.Total).To(Equal(int32(2)), "the replacement plus one refilled buffer pod")
+				}, timeout, interval).Should(Succeed())
+				Consistently(func(g Gomega) {
+					g.Expect(k8sClient.List(ctx, pods, podListOptions)).To(Succeed())
+					g.Expect(len(pods.Items)).To(BeNumerically("<=", 2), "PoolMax must hold while the buffer refills")
+				}, 3*time.Second, 500*time.Millisecond).Should(Succeed())
+			}
+
 			Expect(k8sClient.Delete(ctx, allocatedPod, kclient.GracePeriodSeconds(0))).To(Succeed())
+			expectRebound(idlePod.Name)
+			// The reset must be visible to whoever watches the sandbox.
 			Eventually(func(g Gomega) {
-				g.Expect(k8sClient.Get(ctx, typeNamespacedName, pool)).To(Succeed())
-				// The reservation still counts in Total after reconciliation observes the deletion.
-				g.Expect(pool.Status.Total - pool.Status.Updated).To(Equal(int32(1)))
-				g.Expect(pool.Status.Allocated).To(Equal(int32(1)))
+				events := &v1.EventList{}
+				g.Expect(k8sClient.List(ctx, events, kclient.InNamespace(batchSandbox.Namespace))).To(Succeed())
+				var found bool
+				for _, e := range events.Items {
+					if e.InvolvedObject.UID == batchSandbox.UID && e.Reason == eventReasonLostPodReplaced {
+						g.Expect(e.Type).To(Equal(v1.EventTypeWarning))
+						g.Expect(e.Message).To(ContainSubstring(allocatedPodName))
+						g.Expect(e.Message).To(ContainSubstring(idlePod.Name))
+						found = true
+					}
+				}
+				g.Expect(found).To(BeTrue(), "expected a LostPodReplaced warning on the sandbox")
 			}, timeout, interval).Should(Succeed())
 
-			Expect(k8sClient.List(ctx, pods, podListOptions)).To(Succeed())
-			Expect(pods.Items).To(HaveLen(1), "the pool should contain only the original idle pod")
-			Expect(pods.Items[0].Name).To(Equal(idlePod.Name))
-			Expect(pool.Status.Total).To(Equal(int32(2)))
-			Expect(pool.Status.Available).To(Equal(int32(1)))
-			Expect(k8sClient.Get(ctx, kclient.ObjectKeyFromObject(batchSandbox), batchSandbox)).To(Succeed())
-			Expect(batchSandbox.DeletionTimestamp.IsZero()).To(BeTrue())
-			allocation, err := getSandboxAllocation(batchSandbox)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(allocation.Pods).To(Equal([]string{allocatedPodName}))
+			// A second deletion must rebind again: a leaked reservation from the
+			// first round would leave no PoolMax budget for the buffer refill.
+			var bufferPod *v1.Pod
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.List(ctx, pods, podListOptions)).To(Succeed())
+				g.Expect(pods.Items).To(HaveLen(2))
+				for i := range pods.Items {
+					if pods.Items[i].Name != idlePod.Name {
+						bufferPod = &pods.Items[i]
+					}
+				}
+				g.Expect(bufferPod).NotTo(BeNil())
+			}, timeout, interval).Should(Succeed())
+			bufferPod.Status.Phase = v1.PodRunning
+			bufferPod.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
+			Expect(k8sClient.Status().Update(ctx, bufferPod)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, idlePod, kclient.GracePeriodSeconds(0))).To(Succeed())
+			expectRebound(bufferPod.Name)
 		})
 
 		It("should GC allocation when a pooled BatchSandbox detaches from its pool", func() {

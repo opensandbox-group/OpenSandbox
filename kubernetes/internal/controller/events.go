@@ -24,6 +24,9 @@ const (
 
 	// Pool allocation — recorded on BatchSandbox by pool-controller
 	eventReasonScheduled = "Scheduled"
+	// An allocated pod was deleted without a handback and a fresh pool pod
+	// took its slot; the sandbox runtime state was reset (Warning).
+	eventReasonLostPodReplaced = "LostPodReplaced"
 
 	// Pool assignment — recorded on BatchSandbox by batchsandbox-controller
 	eventReasonPoolAssigned     = "PoolAssigned"

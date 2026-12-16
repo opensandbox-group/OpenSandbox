@@ -3882,6 +3882,97 @@ var _ = Describe("Manager", Ordered, Label("Core"), func() {
 			_, _ = utils.Run(cmd)
 		})
 
+		// #954 / I-6: a pod deleted out from under a live BatchSandbox is replaced
+		// in its alloc-status slot, only once it is really gone, without leaking
+		// the pool's allocation count.
+		It("should rebind a replacement in place when an allocated pod of a live BatchSandbox is deleted", func() {
+			const poolName = "test-pai-rebind"
+			const bsName = "test-pai-rebind-bs"
+
+			applyTemplate("testdata/pool-basic.yaml", map[string]interface{}{
+				"PoolName":     poolName,
+				"SandboxImage": utils.SandboxImage,
+				"Namespace":    testNamespace,
+				"BufferMax":    1,
+				"BufferMin":    1,
+				"PoolMax":      4,
+				"PoolMin":      3,
+			}, poolName+".yaml")
+			waitPoolStable(poolName, testNamespace, 3*time.Minute)
+			applyTemplate("testdata/batchsandbox-pooled-no-expire.yaml", map[string]interface{}{
+				"BatchSandboxName": bsName,
+				"Namespace":        testNamespace,
+				"Replicas":         2,
+				"PoolName":         poolName,
+			}, bsName+".yaml")
+			DeferCleanup(func() {
+				_, _ = utils.Run(exec.Command("kubectl", "delete", "batchsandbox", bsName, "-n", testNamespace, "--ignore-not-found"))
+				_, _ = utils.Run(exec.Command("kubectl", "delete", "pool", poolName, "-n", testNamespace, "--ignore-not-found"))
+			})
+
+			kubectlGet := func(g Gomega, args ...string) string {
+				out, err := utils.Run(exec.Command("kubectl", append([]string{"get", "-n", testNamespace}, args...)...))
+				g.Expect(err).NotTo(HaveOccurred())
+				return out
+			}
+			expectSandboxReady := func() {
+				Eventually(func(g Gomega) {
+					g.Expect(kubectlGet(g, "batchsandbox", bsName, "-o", "jsonpath={.status.ready}")).To(Equal("2"))
+					g.Expect(kubectlGet(g, "pool", poolName, "-o", "jsonpath={.status.allocated}")).To(Equal("2"))
+				}, 3*time.Minute).Should(Succeed())
+			}
+			expectSandboxReady()
+			before := getAllocatedPods(bsName, testNamespace, 2)
+
+			By("force-deleting the second allocated pod")
+			_, err := utils.Run(exec.Command("kubectl", "delete", "pod", before[1], "-n", testNamespace, "--grace-period=0", "--force"))
+			Expect(err).NotTo(HaveOccurred())
+			var afterForce []string
+			Eventually(func(g Gomega) {
+				afterForce = getAllocatedPods(bsName, testNamespace, 2)
+				g.Expect(afterForce[0]).To(Equal(before[0]), "the surviving pod keeps its slot")
+				g.Expect(afterForce[1]).NotTo(Equal(before[1]), "the lost slot is refilled")
+			}, 3*time.Minute).Should(Succeed())
+			expectSandboxReady()
+			Eventually(func(g Gomega) {
+				out := kubectlGet(g, "events", "--field-selector",
+					"involvedObject.kind=BatchSandbox,involvedObject.name="+bsName+",reason=LostPodReplaced",
+					"-o", "jsonpath={range .items[*]}{.type} {.message}{\"\\n\"}{end}")
+				g.Expect(out).To(ContainSubstring("Warning"))
+				g.Expect(out).To(ContainSubstring(before[1]))
+			}, time.Minute).Should(Succeed())
+
+			By("gracefully deleting the first pod: no replacement while it is terminating")
+			// sleep ignores SIGTERM as PID 1, so the pod stays Terminating for the grace period.
+			_, err = utils.Run(exec.Command("kubectl", "delete", "pod", afterForce[0], "-n", testNamespace, "--grace-period=30", "--wait=false"))
+			Expect(err).NotTo(HaveOccurred())
+			Eventually(func(g Gomega) {
+				g.Expect(kubectlGet(g, "pod", afterForce[0], "-o", "jsonpath={.metadata.deletionTimestamp}")).NotTo(BeEmpty())
+			}, 30*time.Second).Should(Succeed())
+			Consistently(func(g Gomega) {
+				out, err := utils.Run(exec.Command("kubectl", "get", "pod", afterForce[0], "-n", testNamespace, "--ignore-not-found", "-o", "name"))
+				g.Expect(err).NotTo(HaveOccurred())
+				if out == "" {
+					return // gone: from here on a replacement is allowed
+				}
+				g.Expect(getAllocatedPods(bsName, testNamespace, 2)[0]).To(Equal(afterForce[0]))
+			}, 15*time.Second, 2*time.Second).Should(Succeed())
+			Eventually(func(g Gomega) {
+				pods := getAllocatedPods(bsName, testNamespace, 2)
+				g.Expect(pods[0]).NotTo(Equal(afterForce[0]))
+				g.Expect(pods[1]).To(Equal(afterForce[1]))
+			}, 3*time.Minute).Should(Succeed())
+			expectSandboxReady()
+
+			By("checking that no allocation leaked and PoolMax held")
+			Eventually(func(g Gomega) {
+				total := 0
+				fmt.Sscanf(kubectlGet(g, "pool", poolName, "-o", "jsonpath={.status.total}"), "%d", &total)
+				g.Expect(total).To(BeNumerically("<=", 4))
+				g.Expect(kubectlGet(g, "pool", poolName, "-o", "jsonpath={.status.allocated}")).To(Equal("2"))
+			}, time.Minute).Should(Succeed())
+		})
+
 		// Case 6: Rolling upgrade continuity
 		// During pool template rolling update, already-allocated pods must not be rebuilt
 		// and new BatchSandboxes must still be allocatable.

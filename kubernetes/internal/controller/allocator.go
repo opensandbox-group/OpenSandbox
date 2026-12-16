@@ -23,6 +23,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/retry"
@@ -429,18 +430,31 @@ type defaultAllocator struct {
 	store       allocationStore
 	syncer      allocationSyncer
 	client      client.Client
+	apiReader   client.Reader
 	algorithm   algorithm.Algorithm
 	recoverOnce sync.Once
 }
 
-// NewDefaultAllocator requires an uncached reader for release/finalizer retries.
+// NewDefaultAllocator requires an uncached reader for release/finalizer retries
+// and for confirming that an allocated pod is really gone.
 func NewDefaultAllocator(c client.Client, apiReader client.Reader) Allocator {
 	return &defaultAllocator{
 		store:     newInMemoryAllocationStore(),
 		syncer:    newAnnoAllocationSyncer(c, apiReader),
 		client:    c,
+		apiReader: apiReader,
 		algorithm: &algorithm.PackedSchedule{},
 	}
+}
+
+// poolView is the pool-wide state needed to tell a lost allocated pod from one
+// that is merely terminating or missing from a stale cache.
+type poolView struct {
+	namespace string
+	// allocation is the in-memory store snapshot (pod -> sandbox).
+	allocation map[string]string
+	// listed holds the pool pods passed to scheduling; it excludes terminating pods.
+	listed sets.Set[string]
 }
 
 func (allocator *defaultAllocator) Schedule(ctx context.Context, spec *allocSpec) (*algorithm.AllocAction, error) {
@@ -463,7 +477,12 @@ func (allocator *defaultAllocator) Schedule(ctx context.Context, spec *allocSpec
 	// handles them without any special-casing outside this function.
 	// Terminating sandboxes are handled inside getSandboxRequest: they receive no new supplement and
 	// task cleanup hands back pods before they can be recycled.
-	allRequest, err := allocator.getAllRequest(ctx, spec.Sandboxes, podAllocation)
+	listed := make(sets.Set[string], len(spec.Pods))
+	for _, pod := range spec.Pods {
+		listed.Insert(pod.Name)
+	}
+	view := &poolView{namespace: spec.Pool.Namespace, allocation: podAllocation, listed: listed}
+	allRequest, err := allocator.getAllRequest(ctx, spec.Sandboxes, view)
 	if err != nil {
 		return nil, err
 	}
@@ -476,6 +495,15 @@ func (allocator *defaultAllocator) Schedule(ctx context.Context, spec *allocSpec
 
 	// Run the allocation algorithm.
 	action := allocator.algorithm.Schedule(availablePods, allRequest)
+	for _, req := range allRequest {
+		if len(req.Lost) == 0 {
+			continue
+		}
+		if action.ToReplace == nil {
+			action.ToReplace = make(map[string][]string)
+		}
+		action.ToReplace[req.SandboxName] = req.Lost
+	}
 
 	return action, nil
 }
@@ -484,20 +512,20 @@ func (allocator *defaultAllocator) Schedule(ctx context.Context, spec *allocSpec
 // orphan entries for pods in podAllocation whose sandbox is no longer in the sandboxes list
 // (e.g. force-deleted). Orphan entries carry PodSupplement=0 and ToRelease set to the orphan
 // pods so the normal recycle path handles them without special-casing in the caller.
-func (allocator *defaultAllocator) getAllRequest(ctx context.Context, sandboxes []*sandboxv1alpha1.BatchSandbox, podAllocation map[string]string) ([]*algorithm.SandboxRequest, error) {
+func (allocator *defaultAllocator) getAllRequest(ctx context.Context, sandboxes []*sandboxv1alpha1.BatchSandbox, view *poolView) ([]*algorithm.SandboxRequest, error) {
 	log := logf.FromContext(ctx)
 	existingSandboxes := make(map[string]struct{}, len(sandboxes))
 	allRequest := make([]*algorithm.SandboxRequest, 0, len(sandboxes))
 	for _, sandbox := range sandboxes {
 		existingSandboxes[sandbox.Name] = struct{}{}
-		request, err := allocator.getSandboxRequest(ctx, sandbox)
+		request, err := allocator.getSandboxRequest(ctx, sandbox, view)
 		if err != nil {
 			return nil, err
 		}
 		allRequest = append(allRequest, request)
 	}
 	orphanToRelease := make(map[string][]string)
-	for podName, sandboxName := range podAllocation {
+	for podName, sandboxName := range view.allocation {
 		if _, exists := existingSandboxes[sandboxName]; !exists {
 			orphanToRelease[sandboxName] = append(orphanToRelease[sandboxName], podName)
 		}
@@ -513,7 +541,9 @@ func (allocator *defaultAllocator) getAllRequest(ctx context.Context, sandboxes 
 	return allRequest, nil
 }
 
-func (allocator *defaultAllocator) getSandboxRequest(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox) (*algorithm.SandboxRequest, error) {
+// getSandboxRequest builds the sandbox's allocation request. A nil view skips
+// lost-pod detection.
+func (allocator *defaultAllocator) getSandboxRequest(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, view *poolView) (*algorithm.SandboxRequest, error) {
 	allocated, err := allocator.GetSandboxAllocation(ctx, sandbox)
 	if err != nil {
 		return nil, err
@@ -544,9 +574,18 @@ func (allocator *defaultAllocator) getSandboxRequest(ctx context.Context, sandbo
 		}
 	}
 
+	var lost []string
+	if view != nil && !deleting && needsPoolReplacement(sandbox) {
+		handedBack := sets.New(release...).Union(releasedSet)
+		lost, err = allocator.findLostPods(ctx, sandbox, allocated, handedBack, view)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	var supplement int32
 	if !deleting && sandbox.Spec.Replicas != nil {
-		supplement = max(*sandbox.Spec.Replicas-int32(len(allocated)), 0)
+		supplement = max(*sandbox.Spec.Replicas-int32(len(allocated)-len(lost)), 0)
 	}
 	return &algorithm.SandboxRequest{
 		SandboxName:   sandbox.Name,
@@ -554,7 +593,56 @@ func (allocator *defaultAllocator) getSandboxRequest(ctx context.Context, sandbo
 		CurReleased:   released,
 		PodSupplement: supplement,
 		ToRelease:     toRelease,
+		Lost:          lost,
 	}, nil
+}
+
+// needsPoolReplacement mirrors when non-pooled mode recreates a missing pod.
+// Task sandboxes are excluded because the task scheduler already hands a
+// vanished pod back through alloc-release and must not see it re-run. Pausing
+// snapshots the original pod, and Completed or terminally failed sandboxes
+// must not restart their workload.
+func needsPoolReplacement(sandbox *sandboxv1alpha1.BatchSandbox) bool {
+	if sandbox.Spec.TaskTemplate != nil {
+		return false
+	}
+	switch sandbox.Status.Phase {
+	case sandboxv1alpha1.BatchSandboxPhasePausing,
+		sandboxv1alpha1.BatchSandboxPhasePaused,
+		sandboxv1alpha1.BatchSandboxPhaseCompleted:
+		return false
+	}
+	return !hasTerminalPodFailureCondition(sandbox.Status.Conditions)
+}
+
+// findLostPods returns, in alloc-status order, the allocated pods that were
+// deleted without being handed back. Requiring the in-memory store to still
+// map a pod to this sandbox keeps a stale cached alloc-status from reporting a
+// pod that an earlier round already replaced. Terminating pods are skipped
+// because the uncached read still finds them.
+func (allocator *defaultAllocator) findLostPods(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, allocated []string, handedBack sets.Set[string], view *poolView) ([]string, error) {
+	var lost []string
+	for _, podName := range allocated {
+		if handedBack.Has(podName) || view.listed.Has(podName) || view.allocation[podName] != sandbox.Name {
+			continue
+		}
+		if allocator.apiReader == nil {
+			return nil, fmt.Errorf("uncached API reader is not configured")
+		}
+		err := allocator.apiReader.Get(ctx, types.NamespacedName{Namespace: view.namespace, Name: podName}, &corev1.Pod{})
+		if err == nil {
+			continue
+		}
+		if !apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("confirm allocated pod %s of sandbox %s: %w", podName, sandbox.Name, err)
+		}
+		lost = append(lost, podName)
+	}
+	if len(lost) > 0 {
+		logf.FromContext(ctx).Info("Allocated pods deleted without handback, requesting replacements",
+			"sandbox", sandbox.Name, "pods", lost)
+	}
+	return lost, nil
 }
 
 func (allocator *defaultAllocator) GetSandboxAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox) ([]string, error) {

@@ -27,6 +27,10 @@ type SandboxRequest struct {
 	CurReleased   []string
 	PodSupplement int32
 	ToRelease     []string
+	// Lost lists allocated pods confirmed deleted outside a handback. They are
+	// excluded from PodSupplement's allocated count so the sandbox gets a
+	// replacement for each.
+	Lost []string
 }
 
 // AllocAction represents the result of a scheduling decision.
@@ -37,4 +41,7 @@ type AllocAction struct {
 	ToRelease map[string][]string
 	// pod request count
 	PodSupplement int32
+	// lost allocated pods per sandbox, filled by the allocator rather than the
+	// algorithm. Pods in ToAllocate take over these slots in alloc-status.
+	ToReplace map[string][]string
 }
