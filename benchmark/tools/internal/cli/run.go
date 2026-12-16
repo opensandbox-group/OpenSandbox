@@ -298,7 +298,7 @@ then the worker result); the worker's exit code is propagated (2 = suite or audi
 					a.Logger.Warn("failed to provision egress echo service; dataplane echo verification will be skipped", "error", echoErr)
 				} else {
 					egressEchoHost = host
-					a.Logger.Info("provisioned egress echo service for egress-scale", "host", host, "targetPort", echoPort)
+					a.Logger.Info("provisioned egress echo service", "host", host, "targetPort", echoPort, "suites", strings.Join(suiteNames, ","))
 					defer func() {
 						delCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 						defer cancel()

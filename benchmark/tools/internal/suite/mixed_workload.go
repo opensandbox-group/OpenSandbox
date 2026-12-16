@@ -235,21 +235,7 @@ type mixedResidentSandbox struct {
 
 func resolveMixedWorkloadSpec(rc RunContext, defaultOOMMode bool) profile.MixedWorkloadSuiteSpec {
 	measureRec := true
-	verifyOOMDefault := defaultOOMMode
-	defaultSteps := []int{200, 500, 800}
-	var (
-		defaultOvercommit float64
-		defaultBudgetMiB  int
-		defaultPostProbes int
-	)
-	if defaultOOMMode {
-		defaultSteps = []int{120, 240}
-		defaultOvercommit = defaultMixedOOMOvercommitMemoryRatio
-		defaultBudgetMiB = defaultMixedOOMTargetBudgetMiB
-		defaultPostProbes = defaultMixedPostOOMProbeCount
-	}
 	spec := profile.MixedWorkloadSuiteSpec{
-		Steps:                  defaultSteps,
 		DurationSecondsPerTier: defaultMixedDurationSecondsPerTier,
 		ActiveRatio:            defaultMixedActiveRatio,
 		BurstRatio:             defaultMixedBurstRatio,
@@ -271,12 +257,9 @@ func resolveMixedWorkloadSpec(rc RunContext, defaultOOMMode bool) profile.MixedW
 		MinStateRootFreeGiB:    defaultMixedMinStateRootFreeGiB,
 		ReadinessPollMs:        defaultMixedReadinessPollMs,
 		SandboxTimeoutSeconds:  defaultMixedSandboxTimeoutSeconds,
-		OvercommitMemoryRatio:  defaultOvercommit,
-		TargetBudgetMiB:        defaultBudgetMiB,
-		VerifyOOMIsolation:     &verifyOOMDefault,
-		PostOOMProbeCount:      defaultPostProbes,
 	}
 	if rc.Profile == nil {
+		profile.ApplyMixedSuiteDefaults(&spec, defaultOOMMode)
 		return spec
 	}
 	var raw *profile.MixedWorkloadSuiteSpec
@@ -286,6 +269,7 @@ func resolveMixedWorkloadSpec(rc RunContext, defaultOOMMode bool) profile.MixedW
 		raw = rc.Profile.Suites.MixedWorkload
 	}
 	if raw == nil {
+		profile.ApplyMixedSuiteDefaults(&spec, defaultOOMMode)
 		return spec
 	}
 	in := *raw
@@ -295,10 +279,6 @@ func resolveMixedWorkloadSpec(rc RunContext, defaultOOMMode bool) profile.MixedW
 	}
 	if len(in.Steps) > 0 {
 		spec.Steps = append([]int(nil), in.Steps...)
-	} else if spec.VerifyOOMIsolationEnabled(defaultOOMMode) {
-		spec.Steps = []int{120, 240}
-	} else {
-		spec.Steps = []int{200, 500, 800}
 	}
 	if in.DurationSecondsPerTier > 0 {
 		spec.DurationSecondsPerTier = in.DurationSecondsPerTier
@@ -370,31 +350,11 @@ func resolveMixedWorkloadSpec(rc RunContext, defaultOOMMode bool) profile.MixedW
 		spec.SandboxTimeoutSeconds = in.SandboxTimeoutSeconds
 	}
 	spec.SkipSingleNodeIsolation = in.SkipSingleNodeIsolation
-	if spec.VerifyOOMIsolationEnabled(defaultOOMMode) {
-		if in.OvercommitMemoryRatio > 0 {
-			spec.OvercommitMemoryRatio = in.OvercommitMemoryRatio
-		} else {
-			spec.OvercommitMemoryRatio = defaultMixedOOMOvercommitMemoryRatio
-		}
-		if in.TargetBudgetMiB > 0 {
-			spec.TargetBudgetMiB = in.TargetBudgetMiB
-		} else {
-			spec.TargetBudgetMiB = defaultMixedOOMTargetBudgetMiB
-		}
-		if in.PostOOMProbeCount > 0 {
-			spec.PostOOMProbeCount = in.PostOOMProbeCount
-		} else {
-			spec.PostOOMProbeCount = defaultMixedPostOOMProbeCount
-		}
-	} else {
-		spec.OvercommitMemoryRatio = in.OvercommitMemoryRatio
-		spec.TargetBudgetMiB = in.TargetBudgetMiB
-		spec.PostOOMProbeCount = in.PostOOMProbeCount
-		if (spec.OvercommitMemoryRatio > 0 || spec.TargetBudgetMiB > 0) && spec.PostOOMProbeCount <= 0 {
-			spec.PostOOMProbeCount = defaultMixedPostOOMProbeCount
-		}
-	}
+	spec.OvercommitMemoryRatio = in.OvercommitMemoryRatio
+	spec.TargetBudgetMiB = in.TargetBudgetMiB
+	spec.PostOOMProbeCount = in.PostOOMProbeCount
 	spec.TraceSamplerArg = in.TraceSamplerArg
+	profile.ApplyMixedSuiteDefaults(&spec, defaultOOMMode)
 	return spec
 }
 

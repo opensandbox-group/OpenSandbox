@@ -948,6 +948,23 @@ type mixedOOMIsolationView struct {
 	PostOOMProbesSucceeded   int     `json:"post_oom_probes_succeeded"`
 }
 
+func extraRatioPercent(extra map[string]any, key string) (int, bool) {
+	if extra == nil {
+		return 0, false
+	}
+	switch v := extra[key].(type) {
+	case float64:
+		if v >= 0 {
+			return int(v*100.0 + 0.5), true
+		}
+	case json.Number:
+		if f, err := v.Float64(); err == nil && f >= 0 {
+			return int(f*100.0 + 0.5), true
+		}
+	}
+	return 0, false
+}
+
 func renderMixedWorkloadMarkdown(b *strings.Builder, suiteNames []string, suites map[string]SuiteResult) {
 	for _, name := range suiteNames {
 		s := suites[name]
@@ -958,11 +975,19 @@ func renderMixedWorkloadMarkdown(b *strings.Builder, suiteNames []string, suites
 		if len(tiers) == 0 {
 			continue
 		}
+		actPct, hasAct := extraRatioPercent(s.Extra, "active_ratio")
+		burstPct, hasBurst := extraRatioPercent(s.Extra, "burst_ratio")
+		idlePct, hasIdle := extraRatioPercent(s.Extra, "idle_ratio")
+		if !hasAct && !hasBurst {
+			actPct, burstPct, idlePct = 50, 30, 20
+		} else if !hasIdle {
+			idlePct = max(0, 100-actPct-burstPct)
+		}
 		heading := "Realistic Mixed Workload"
 		if name == "mixed-oom-isolation" {
 			heading = "Mixed-Workload Sandbox OOM Isolation & Blast-Radius"
 		}
-		fmt.Fprintf(b, "### %s (`%s` — 50%% Active + 30%% Burst + 20%% Idle)\n\n", heading, name)
+		fmt.Fprintf(b, "### %s (`%s` — %d%% Active + %d%% Burst + %d%% Idle)\n\n", heading, name, actPct, burstPct, idlePct)
 		targetNode, _ := s.Extra["target_node"].(string)
 		targetPod, _ := s.Extra["target_fastlet_pod"].(string)
 		if targetNode != "" || targetPod != "" {
@@ -970,7 +995,7 @@ func renderMixedWorkloadMarkdown(b *strings.Builder, suiteNames []string, suites
 		}
 
 		b.WriteString("#### Burst Lifecycle & Heavy Execution\n\n")
-		b.WriteString("| Tier N (50/30/20) | Window (s) | Waves | Burst Create OK/Att (429) | Wave Create RPS (Mean/Peak) | Create API P50/P99 (ms) | Ready-to-Ping P50/P99 (ms) | Endpoint Δ P50/P99 (ms) | Burst Task OK / P50/P99 (ms) | Wave Teardown P50/P99 (ms) |\n")
+		fmt.Fprintf(b, "| Tier N (%d/%d/%d) | Window (s) | Waves | Burst Create OK/Att (429) | Wave Create RPS (Mean/Peak) | Create API P50/P99 (ms) | Ready-to-Ping P50/P99 (ms) | Endpoint Δ P50/P99 (ms) | Burst Task OK / P50/P99 (ms) | Wave Teardown P50/P99 (ms) |\n", actPct, burstPct, idlePct)
 		b.WriteString("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
 		for _, t := range tiers {
 			fmt.Fprintf(b, "| %d (%d/%d/%d) | %.0f | %d | %d/%d (%d) | %.1f / %.1f | %s | %s | %s | %d/%d (%s) | %s |\n",

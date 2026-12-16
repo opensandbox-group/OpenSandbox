@@ -488,13 +488,14 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 			switch {
 			case clients != nil && leakAuditor != nil:
 				var minStateRootFreeGiB float64
-				_, ranMixedOOM := rep.Suites["mixed-oom-isolation"]
-				if prof.Suites.HighDensitySoak != nil && prof.Suites.HighDensitySoak.MinStateRootFreeGiB > 0 {
-					minStateRootFreeGiB = float64(prof.Suites.HighDensitySoak.MinStateRootFreeGiB)
-				} else if ranMixedOOM && prof.Suites.MixedOOMIsolation != nil && prof.Suites.MixedOOMIsolation.MinStateRootFreeGiB > 0 {
-					minStateRootFreeGiB = float64(prof.Suites.MixedOOMIsolation.MinStateRootFreeGiB)
-				} else if prof.Suites.MixedWorkload != nil && prof.Suites.MixedWorkload.MinStateRootFreeGiB > 0 {
-					minStateRootFreeGiB = float64(prof.Suites.MixedWorkload.MinStateRootFreeGiB)
+				if _, ok := rep.Suites["high-density-soak"]; ok && prof.Suites.HighDensitySoak != nil && prof.Suites.HighDensitySoak.MinStateRootFreeGiB > 0 {
+					minStateRootFreeGiB = max(minStateRootFreeGiB, float64(prof.Suites.HighDensitySoak.MinStateRootFreeGiB))
+				}
+				if _, ok := rep.Suites["mixed-oom-isolation"]; ok && prof.Suites.MixedOOMIsolation != nil && prof.Suites.MixedOOMIsolation.MinStateRootFreeGiB > 0 {
+					minStateRootFreeGiB = max(minStateRootFreeGiB, float64(prof.Suites.MixedOOMIsolation.MinStateRootFreeGiB))
+				}
+				if _, ok := rep.Suites["mixed-workload"]; ok && prof.Suites.MixedWorkload != nil && prof.Suites.MixedWorkload.MinStateRootFreeGiB > 0 {
+					minStateRootFreeGiB = max(minStateRootFreeGiB, float64(prof.Suites.MixedWorkload.MinStateRootFreeGiB))
 				}
 				effectiveGrace := collector.AdaptiveLeakAuditGrace(gracePeriod, cyclePeakSandboxes)
 				auditTimeout := effectiveGrace + 45*time.Second
@@ -632,7 +633,7 @@ func hasObservedLeak(a *report.LeakAudit) bool {
 	if a == nil {
 		return false
 	}
-	return a.HostOOMKills > 0 ||
+	return max(0, a.HostOOMKills-a.ExpectedSandboxOOMKills) > 0 ||
 		a.PodCgroupOOMKills > 0 ||
 		a.ResidualSandboxCRs > 0 ||
 		a.ResidualSnapshotCRs > 0 ||

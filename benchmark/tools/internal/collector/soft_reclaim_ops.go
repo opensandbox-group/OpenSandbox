@@ -800,6 +800,7 @@ if [ -n "$POD_DIR" ]; then
   echo "cg_max_ev=$(awk '$1=="max"{print $2}' "$CG/memory.events" 2>/dev/null || echo 0)"
   echo "cg_oom=$(awk '$1=="oom"{print $2}' "$CG/memory.events" 2>/dev/null || echo 0)"
   echo "cg_oom_kill=$(awk '$1=="oom_kill"{print $2}' "$CG/memory.events" 2>/dev/null || echo 0)"
+  echo "pod_local_oom=$(awk '$1=="oom"{print $2}' "$POD_DIR/memory.events.local" 2>/dev/null || echo 0)"
   echo "pod_local_oom_kill=$(awk '$1=="oom_kill"{print $2}' "$POD_DIR/memory.events.local" 2>/dev/null || echo 0)"
   SIB=0
   for sub in "$POD_DIR"/*; do
@@ -835,7 +836,7 @@ echo "mem_avail_kb=$(awk '$1=="MemAvailable:"{print $2}' "$MEMINFO" 2>/dev/null 
 			snap.SandboxCgroupOOMEvents = kv["cg_oom"]
 			snap.SandboxCgroupOOMKills = kv["cg_oom_kill"]
 			snap.SiblingContainerOOMKills = kv["sib_oom_kill"]
-			snap.PodOuterLocalOOMKills = kv["pod_local_oom_kill"]
+			snap.PodOuterLocalOOMKills = max(kv["pod_local_oom"], kv["pod_local_oom_kill"])
 			snap.HostVmstatOOMKills = kv["host_oom_kill"]
 			if v, ok := kv["mem_total_kb"]; ok && v > 0 {
 				snap.HostMemTotalMiB = float64(v) / 1024.0

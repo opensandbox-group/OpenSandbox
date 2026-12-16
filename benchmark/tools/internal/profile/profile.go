@@ -418,6 +418,42 @@ func (m *MixedWorkloadSuiteSpec) VerifyOOMIsolationEnabled(defaultVal bool) bool
 	return *m.VerifyOOMIsolation
 }
 
+// ApplyMixedSuiteDefaults populates mode-specific default tiers, duration, and
+// OOM budget parameters on mw when fields are omitted (0 / empty / nil).
+func ApplyMixedSuiteDefaults(mw *MixedWorkloadSuiteSpec, defaultOOM bool) {
+	if mw == nil {
+		return
+	}
+	if mw.VerifyOOMIsolation == nil {
+		v := defaultOOM
+		mw.VerifyOOMIsolation = &v
+	}
+	if mw.DurationSecondsPerTier == 0 {
+		mw.DurationSecondsPerTier = 300
+	}
+	if mw.VerifyOOMIsolationEnabled(defaultOOM) {
+		if len(mw.Steps) == 0 {
+			mw.Steps = []int{120, 240}
+		}
+		if mw.OvercommitMemoryRatio == 0 {
+			mw.OvercommitMemoryRatio = 32
+		}
+		if mw.TargetBudgetMiB == 0 {
+			mw.TargetBudgetMiB = 102400
+		}
+		if mw.PostOOMProbeCount == 0 {
+			mw.PostOOMProbeCount = 8
+		}
+	} else {
+		if len(mw.Steps) == 0 {
+			mw.Steps = []int{200, 500, 800}
+		}
+		if (mw.OvercommitMemoryRatio > 0 || mw.TargetBudgetMiB > 0) && mw.PostOOMProbeCount == 0 {
+			mw.PostOOMProbeCount = 8
+		}
+	}
+}
+
 // Load reads and validates a BenchmarkProfile from a file path.
 // If path is empty, it loads the embedded default reference profile.
 func Load(path string) (*BenchmarkProfile, error) {
@@ -655,56 +691,8 @@ func (p *BenchmarkProfile) ApplyDefaults() {
 			sr.QuietHoldSeconds = 25
 		}
 	}
-	if mw := p.Suites.MixedWorkload; mw != nil {
-		if mw.VerifyOOMIsolation == nil {
-			v := false
-			mw.VerifyOOMIsolation = &v
-		}
-		if mw.DurationSecondsPerTier == 0 {
-			mw.DurationSecondsPerTier = 300
-		}
-		if mw.VerifyOOMIsolationEnabled(false) {
-			if len(mw.Steps) == 0 {
-				mw.Steps = []int{120, 240}
-			}
-			if mw.OvercommitMemoryRatio == 0 {
-				mw.OvercommitMemoryRatio = 32
-			}
-			if mw.TargetBudgetMiB == 0 {
-				mw.TargetBudgetMiB = 102400
-			}
-			if mw.PostOOMProbeCount == 0 {
-				mw.PostOOMProbeCount = 8
-			}
-		} else if len(mw.Steps) == 0 {
-			mw.Steps = []int{200, 500, 800}
-		}
-	}
-	if mo := p.Suites.MixedOOMIsolation; mo != nil {
-		if mo.VerifyOOMIsolation == nil {
-			v := true
-			mo.VerifyOOMIsolation = &v
-		}
-		if mo.DurationSecondsPerTier == 0 {
-			mo.DurationSecondsPerTier = 300
-		}
-		if mo.VerifyOOMIsolationEnabled(true) {
-			if len(mo.Steps) == 0 {
-				mo.Steps = []int{120, 240}
-			}
-			if mo.OvercommitMemoryRatio == 0 {
-				mo.OvercommitMemoryRatio = 32
-			}
-			if mo.TargetBudgetMiB == 0 {
-				mo.TargetBudgetMiB = 102400
-			}
-			if mo.PostOOMProbeCount == 0 {
-				mo.PostOOMProbeCount = 8
-			}
-		} else if len(mo.Steps) == 0 {
-			mo.Steps = []int{200, 500, 800}
-		}
-	}
+	ApplyMixedSuiteDefaults(p.Suites.MixedWorkload, false)
+	ApplyMixedSuiteDefaults(p.Suites.MixedOOMIsolation, true)
 }
 
 // Validate enforces fail-fast profile invariants from OSEP-0034.

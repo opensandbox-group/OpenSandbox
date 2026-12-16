@@ -603,6 +603,10 @@ func EvaluateLeakAudit(m LeakAuditMeasurements, minStateRootFreeGiB float64) *re
 			break
 		}
 	}
+	// ExpectedSandboxOOMKills records confirmed isolated Sandbox cgroup OOM kills
+	// inside mixed-oom-isolation's temporary SandboxPool (which is deleted before
+	// post-run LeakAudit executes). Net them only against node-wide /proc/vmstat
+	// HostOOMKills; surviving primary-pool Fastlet PodCgroupOOMKills must remain 0.
 	unintendedHostOOM := max(0, m.HostOOMKills-m.ExpectedSandboxOOMKills)
 	setCheck("host_oom", unintendedHostOOM > 0)
 	if unintendedHostOOM > 0 {
@@ -612,14 +616,9 @@ func EvaluateLeakAudit(m LeakAuditMeasurements, minStateRootFreeGiB float64) *re
 			fail(fmt.Sprintf("host OOM kills detected: %d (expected 0)", m.HostOOMKills))
 		}
 	}
-	unintendedPodOOM := max(0, m.PodCgroupOOMKills-m.ExpectedSandboxOOMKills)
-	setCheck("pod_cgroup_oom", unintendedPodOOM > 0)
-	if unintendedPodOOM > 0 {
-		if m.ExpectedSandboxOOMKills > 0 {
-			fail(fmt.Sprintf("unintended fastlet podcgroup OOM kills detected: %d (raw=%d, expected_sandbox=%d)", unintendedPodOOM, m.PodCgroupOOMKills, m.ExpectedSandboxOOMKills))
-		} else {
-			fail(fmt.Sprintf("fastlet podcgroup OOM kills detected: %d (expected 0)", m.PodCgroupOOMKills))
-		}
+	setCheck("pod_cgroup_oom", m.PodCgroupOOMKills > 0)
+	if m.PodCgroupOOMKills > 0 {
+		fail(fmt.Sprintf("fastlet podcgroup OOM kills detected: %d (expected 0)", m.PodCgroupOOMKills))
 	}
 	setCheck("sandbox_crs", m.ResidualSandboxCRs > 0)
 	if m.ResidualSandboxCRs > 0 {
