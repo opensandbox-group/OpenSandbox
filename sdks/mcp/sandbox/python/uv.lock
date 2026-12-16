@@ -581,23 +581,27 @@ name = "opensandbox"
 source = { editable = "../../../sandbox/python" }
 dependencies = [
     { name = "attrs" },
+    { name = "cryptography" },
     { name = "httpcore" },
     { name = "httpx" },
     { name = "httpx-sse" },
     { name = "opentelemetry-api" },
     { name = "pydantic" },
+    { name = "pyjwt", extra = ["crypto"] },
     { name = "python-dateutil" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "attrs", specifier = ">=21.3.0" },
+    { name = "cryptography", specifier = ">=43.0.0" },
     { name = "httpcore", specifier = ">=1.0.0,<2.0" },
     { name = "httpx", specifier = ">=0.27.0,<1.0" },
     { name = "httpx-sse", specifier = ">=0.4.3,<0.5" },
     { name = "opentelemetry-api", specifier = ">=1.20,<2.0" },
     { name = "pydantic", specifier = ">=2.4.2,<3.0" },
     { name = "pyjwt", marker = "extra == 'pool-redis'", specifier = ">=2.14.0" },
+    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.14.0" },
     { name = "python-dateutil", specifier = ">=2.8.2,<5.0" },
     { name = "redis", marker = "extra == 'pool-redis'", specifier = ">=5.0,<6.0" },
 ]

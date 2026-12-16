@@ -235,7 +235,7 @@ func (s *fastSandboxPolicyServer) persistPolicyCandidateLocked(
 	if err != nil {
 		return fmt.Errorf("policy file snapshot: %w", err)
 	}
-	state, err := persist(fs)
+	state, err := persist(wrapSnapshotReuse(fs, before))
 	switch {
 	case err == nil && state == policy.FileCommitted:
 		// Publication completed at the caller-selected durability tier.

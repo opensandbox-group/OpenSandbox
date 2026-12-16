@@ -77,6 +77,15 @@ class TestResolveConfig:
         assert result["default_image"] == "node:20"
         assert result["default_timeout"] == "15m"
 
+    @pytest.mark.parametrize(("raw", "expected"), [("2.9", 30), ("0.9", 30), ("2.0", 2)])
+    def test_file_timeout_is_not_truncated(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: str, expected: int
+    ) -> None:
+        monkeypatch.delenv("OPEN_SANDBOX_REQUEST_TIMEOUT", raising=False)
+        cfg = tmp_path / "config.toml"
+        cfg.write_text(f"[connection]\nrequest_timeout = {raw}\n")
+        assert resolve_config(config_path=cfg)["request_timeout"] == expected
+
     def test_env_overrides_file(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         cfg = tmp_path / "config.toml"
         cfg.write_text('[connection]\napi_key = "file-key"\ndomain = "file.host"\n')
@@ -158,12 +167,21 @@ class TestConfigSet:
             cli_main.cli, ["--config", str(cfg), "config", "set", key, value]
         )
 
-    def test_string_key_value_is_stored_verbatim(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("output_format", ["table", "json", "yaml"])
+    def test_api_key_is_stored_verbatim_and_masked_in_output(
+        self, tmp_path: Path, output_format: str
+    ) -> None:
         cfg = tmp_path / "config.toml"
         init_config_file(cfg)
-        result = self._invoke_set(cfg, "connection.api_key", "007123")
+        result = CliRunner().invoke(
+            cli_main.cli,
+            ["--config", str(cfg), "config", "set", "connection.api_key", "007123",
+             "-o", output_format],
+        )
         assert result.exit_code == 0
         assert load_config_file(cfg)["connection"]["api_key"] == "007123"
+        assert "007123" not in result.output
+        assert "Set connection.api_key = 00**23" in result.output
 
     def test_protocol_is_normalized_to_lowercase(self, tmp_path: Path) -> None:
         cfg = tmp_path / "config.toml"
@@ -193,6 +211,29 @@ class TestConfigSet:
         result = self._invoke_set(cfg, "connection.request_timeout", "abc")
         assert result.exit_code == 1
         assert "Must be a positive whole number" in result.stderr
+
+    @pytest.mark.parametrize(
+        "raw", ["1.00000000000000001", "1e1000000", "9223372036854775808", "1__0"]
+    )
+    def test_invalid_timeout_does_not_modify_config(self, tmp_path: Path, raw: str) -> None:
+        cfg = tmp_path / "config.toml"
+        init_config_file(cfg)
+        before = cfg.read_bytes()
+
+        result = self._invoke_set(cfg, "connection.request_timeout", raw)
+
+        assert result.exit_code == 1
+        assert "Must be a positive whole number" in result.stderr
+        assert cfg.read_bytes() == before
+
+    def test_large_integral_decimal_timeout_is_stored_exactly(self, tmp_path: Path) -> None:
+        cfg = tmp_path / "config.toml"
+        init_config_file(cfg)
+
+        result = self._invoke_set(cfg, "connection.request_timeout", "9007199254740993.0")
+
+        assert result.exit_code == 0
+        assert load_config_file(cfg)["connection"]["request_timeout"] == 9007199254740993
 
     def test_zero_request_timeout_is_rejected_cli(self, tmp_path: Path) -> None:
         cfg = tmp_path / "config.toml"
@@ -243,6 +284,8 @@ class TestConfigSet:
             ("FALSE", False),
             ("on", True),
             ("0", False),
+            ("1e0", True),
+            ("0.0", False),
         ],
     )
     def test_bool_keys_accept_bool_spellings(
@@ -253,6 +296,18 @@ class TestConfigSet:
         result = self._invoke_set(cfg, "output.color", raw)
         assert result.exit_code == 0
         assert load_config_file(cfg)["output"]["color"] is stored
+
+    @pytest.mark.parametrize("raw", ["1e-999", "1.00000000000000001", "1__0e-1", "NaN"])
+    def test_invalid_numeric_bool_preserves_config(self, tmp_path: Path, raw: str) -> None:
+        cfg = tmp_path / "config.toml"
+        init_config_file(cfg)
+        before = cfg.read_bytes()
+
+        result = self._invoke_set(cfg, "output.color", raw)
+
+        assert result.exit_code == 1
+        assert "Must be a boolean" in result.stderr
+        assert cfg.read_bytes() == before
 
     def test_bool_key_rejects_other_text(self, tmp_path: Path) -> None:
         cfg = tmp_path / "config.toml"

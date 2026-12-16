@@ -111,6 +111,7 @@ from opensandbox_server.api.lifecycle import router, sandbox_service, snapshot_s
 from opensandbox_server.api.proxy import router as proxy_router  # noqa: E402
 from opensandbox_server.api.network_policy import router as policy_router  # noqa: E402
 from opensandbox_server.api.credential_vault import router as credential_vault_router  # noqa: E402
+from opensandbox_server.api.jwks import router as jwks_router  # noqa: E402
 from opensandbox_server.api.templates import router as templates_router  # noqa: E402
 from opensandbox_server.integrations.otel import (  # noqa: E402
     setup_otel_metrics,
@@ -120,10 +121,16 @@ from opensandbox_server.integrations.otel import (  # noqa: E402
 )
 from opensandbox_server.integrations.renew_intent.proxy_renew import ProxyRenewCoordinator  # noqa: E402
 from opensandbox_server.middleware.auth import AuthMiddleware  # noqa: E402
+from opensandbox_server.middleware.concurrency_limit import (  # noqa: E402
+    ConcurrencyLimitMiddleware,
+)
 from opensandbox_server.middleware.date_header import DateHeaderMiddleware  # noqa: E402
 from opensandbox_server.middleware.http_metrics import HttpMetricsMiddleware  # noqa: E402
 from opensandbox_server.middleware.http_tracing import HttpTracingMiddleware  # noqa: E402
 from opensandbox_server.middleware.request_id import RequestIdMiddleware  # noqa: E402
+from opensandbox_server.repositories.lifecycle_history.factory import (  # noqa: E402
+    close_lifecycle_history_repository,
+)
 from opensandbox_server.repositories.snapshots.factory import close_snapshot_repository  # noqa: E402
 from opensandbox_server.services.constants import (  # noqa: E402
     OPEN_SANDBOX_ORIGIN_HEADER,
@@ -255,6 +262,7 @@ async def lifespan(app: FastAPI):
         sandbox_service.close()
     snapshot_service.close()
     close_snapshot_repository()
+    close_lifecycle_history_repository()
     from opensandbox_server.api.templates import close_template_service  # noqa: E402
 
     close_template_service()
@@ -276,6 +284,45 @@ app = _DateHeaderFastAPI(
 app.state.config = app_config
 app.state.tenant_provider = tenant_provider
 
+
+def _build_jwks_service():
+    from opensandbox_server.services.jwks import (
+        JWKSService,
+        build_k8s_secret_reader,
+        build_sidecar_only_jwks_service,
+    )
+
+    k8s_cfg = app_config.kubernetes
+    has_pool_secrets = bool(k8s_cfg and k8s_cfg.egress_signing_key_secrets)
+    has_egress = app_config.egress is not None
+    if not has_pool_secrets and not has_egress:
+        return None
+    if has_pool_secrets and k8s_cfg is not None:
+        namespace = k8s_cfg.namespace or "default"
+
+        def lazy_secret_reader(name: str):
+            k8s_service = getattr(sandbox_service, "_kubernetes", sandbox_service)
+            k8s_client = getattr(k8s_service, "k8s_client", None)
+            if k8s_client is None:
+                from opensandbox_server.services.k8s.client import K8sClient
+
+                k8s_client = K8sClient(k8s_cfg)
+            reader = build_k8s_secret_reader(k8s_client.get_core_v1_api(), namespace)
+            return reader(name)
+
+        service = JWKSService(
+            secret_names=k8s_cfg.egress_signing_key_secrets,
+            reader=lazy_secret_reader,
+            sidecar_reader=sandbox_service.get_egress_signing_jwk,
+        )
+    else:
+        service = build_sidecar_only_jwks_service(sandbox_service.get_egress_signing_jwk)
+    sandbox_service.set_jwks_invalidator(service.invalidate_sandbox)
+    return service
+
+
+app.state.jwks_service = _build_jwks_service()
+
 # User middleware run in reverse order of addition: last added = first to run.
 # DateHeaderMiddleware wraps the complete stack, including ServerErrorMiddleware.
 # Add auth and CORS first so they run after RequestIdMiddleware.
@@ -295,6 +342,14 @@ app.add_middleware(HttpTracingMiddleware)
 # RequestIdMiddleware wraps auth, CORS, and tracing so every response (including
 # 401 from AuthMiddleware) gets X-Request-ID and logs have request_id in context.
 app.add_middleware(RequestIdMiddleware)
+# ConcurrencyLimitMiddleware enforces server.limit_concurrency at the ASGI layer
+# (outside BaseHTTPMiddleware/auth to shed bursts cheaply, inside HttpMetricsMiddleware
+# so 503 rejections are recorded) while exempting /health and /version probes.
+if app_config.server.limit_concurrency is not None:
+    app.add_middleware(
+        ConcurrencyLimitMiddleware,
+        limit=app_config.server.limit_concurrency,
+    )
 # HttpMetricsMiddleware is the outermost user middleware so auth failures and
 # other early responses are included. Unmatched routes use the bounded "unknown" label.
 app.add_middleware(HttpMetricsMiddleware)
@@ -309,6 +364,7 @@ app.include_router(templates_router)
 app.include_router(proxy_router)
 app.include_router(policy_router)
 app.include_router(credential_vault_router)
+app.include_router(jwks_router)
 app.include_router(router, prefix="/v1")
 app.include_router(diagnostics_router, prefix="/v1")
 app.include_router(pool_router, prefix="/v1")
@@ -317,6 +373,7 @@ app.include_router(metrics_router, prefix="/v1")
 app.include_router(proxy_router, prefix="/v1")
 app.include_router(policy_router, prefix="/v1")
 app.include_router(credential_vault_router, prefix="/v1")
+app.include_router(jwks_router, prefix="/v1")
 
 DEFAULT_ERROR_CODE = "GENERAL::UNKNOWN_ERROR"
 DEFAULT_ERROR_MESSAGE = "An unexpected error occurred."

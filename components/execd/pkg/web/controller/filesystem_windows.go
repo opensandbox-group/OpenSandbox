@@ -51,6 +51,8 @@ func (c *FilesystemController) handleFileError(err error) {
 			model.ErrorCodeFileNotFound,
 			fmt.Sprintf("file not found. %v", err),
 		)
+	} else if errors.Is(err, errDestinationExists) {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
 	} else {
 		c.RespondError(
 			http.StatusInternalServerError,
@@ -84,6 +86,14 @@ func (c *FilesystemController) RemoveFiles() {
 	paths := c.ctx.QueryArray("path")
 	for _, filePath := range paths {
 		if err := DeleteFile(filePath); err != nil {
+			if errors.Is(err, errPathIsDirectory) {
+				c.RespondError(
+					http.StatusBadRequest,
+					model.ErrorCodeInvalidRequest,
+					fmt.Sprintf("%v; use DELETE /directories to remove a directory", err),
+				)
+				return
+			}
 			c.RespondError(
 				http.StatusInternalServerError,
 				model.ErrorCodeRuntimeError,
@@ -183,6 +193,16 @@ func (c *FilesystemController) RemoveDirs() {
 		}
 		if err := rejectStagingPath(resolvedDir); err != nil {
 			c.handleFileError(err)
+			return
+		}
+		// Stat follows a symbolic link, so a link to a directory is still
+		// accepted; RemoveAll then removes only the link.
+		if info, err := os.Stat(resolvedDir); err == nil && !info.IsDir() {
+			c.RespondError(
+				http.StatusBadRequest,
+				model.ErrorCodeInvalidRequest,
+				fmt.Sprintf("path is not a directory: %s; use DELETE /files to remove a file", dir),
+			)
 			return
 		}
 		if err := os.RemoveAll(resolvedDir); err != nil {
@@ -459,8 +479,14 @@ func (c *FilesystemController) ReplaceContent() {
 			return
 		}
 
-		if _, err = os.Stat(file); err != nil {
+		info, err := os.Stat(file)
+		if err != nil {
 			c.handleFileError(err)
+			return
+		}
+		if !info.Mode().IsRegular() {
+			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
+				fmt.Sprintf("path is not a regular file: %s", file))
 			return
 		}
 

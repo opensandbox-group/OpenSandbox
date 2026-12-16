@@ -209,6 +209,54 @@ def test_release_all_idle_parallel_rejects_nonpositive_workers() -> None:
         pool.release_all_idle_parallel(0)
 
 
+@pytest.mark.parametrize("policy", list(AcquirePolicy))
+@pytest.mark.parametrize("failure", ["remove_idle", "get_destroy_state"])
+def test_acquire_store_outage_after_stale_connect(
+    policy: AcquirePolicy, failure: str
+) -> None:
+    from opensandbox.exceptions import PoolStateStoreUnavailableException
+    from opensandbox.pool_types import PoolDestroyState
+
+    class OutageStore(InMemoryPoolStateStore):
+        offline = False
+
+        def remove_idle(self, pool_name: str, sandbox_id: str) -> None:
+            self.offline = True
+            if failure == "remove_idle":
+                raise PoolStateStoreUnavailableException(failure, OSError())
+            super().remove_idle(pool_name, sandbox_id)
+
+        def get_destroy_state(self, pool_name: str) -> PoolDestroyState:
+            if self.offline:
+                raise PoolStateStoreUnavailableException("get_destroy_state", OSError())
+            return super().get_destroy_state(pool_name)
+
+    FakeSandbox.reset()
+    store = OutageStore()
+    store.set_idle_entry_ttl("pool", timedelta(seconds=30))
+    store.put_idle("pool", "near")
+    store.set_idle_entry_ttl("pool", timedelta(hours=1))
+    store.put_idle("pool", "stale-1")
+    manager = FakeManager()
+    pool = _create_pool(max_idle=0, store=store, manager=manager)
+    pool.start()
+    try:
+        if policy in (
+            AcquirePolicy.DIRECT_CREATE,
+            AcquirePolicy.RETRY_NEXT_IDLE_THEN_CREATE,
+        ):
+            sandbox = pool.acquire(policy=policy)
+            assert sandbox.id == "created-1"
+        else:
+            with pytest.raises(PoolStateStoreUnavailableException):
+                pool.acquire(policy=policy)
+            assert FakeSandbox.created_count == 0
+
+        _eventually(lambda: sorted(manager.killed) == ["near", "stale-1"])
+    finally:
+        pool.shutdown(False)
+
+
 def test_acquire_fail_fast_stale_idle_raises_and_kills_candidate() -> None:
     store = InMemoryPoolStateStore()
     store.put_idle("pool", "stale-1")

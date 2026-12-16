@@ -149,7 +149,7 @@ func TestStagedWriteRejectsNonRegularDestination(t *testing.T) {
 
 	err := writeFileStaged(target, []byte("x"), 0o644, false, fileOwner{})
 	require.Error(t, err)
-	assert.ErrorIs(t, err, errNotRegularFile)
+	assert.ErrorIs(t, err, ErrNotRegularFile)
 
 	info, statErr := os.Stat(target)
 	require.NoError(t, statErr)

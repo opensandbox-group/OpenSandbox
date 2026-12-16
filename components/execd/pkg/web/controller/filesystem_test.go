@@ -17,15 +17,19 @@ package controller
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -105,6 +109,78 @@ func TestFilesystemControllerRenameFilesReturnsNotFoundForMissingSource(t *testi
 	var resp model.ErrorResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 	require.Equal(t, model.ErrorCodeFileNotFound, resp.Code)
+}
+
+func TestFilesystemControllerRenameFilesReturnsBadRequestForExistingDest(t *testing.T) {
+	tmpDir := t.TempDir()
+	src := filepath.Join(tmpDir, "src.txt")
+	dst := filepath.Join(tmpDir, "dest.txt")
+	require.NoError(t, os.WriteFile(src, []byte("src"), 0o644))
+	require.NoError(t, os.WriteFile(dst, []byte("dst"), 0o644))
+	payload, err := json.Marshal([]model.RenameFileItem{{Src: src, Dest: dst}})
+	require.NoError(t, err)
+	ctrl, rec := newFilesystemController(t, http.MethodPost, "/files/mv", payload)
+
+	ctrl.RenameFiles()
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+	require.Contains(t, resp.Message, "destination path already exists")
+	// Both files stay as they were.
+	content, err := os.ReadFile(dst)
+	require.NoError(t, err)
+	require.Equal(t, "dst", string(content))
+	require.FileExists(t, src)
+}
+
+func TestFilesystemControllerRemoveFilesReturnsBadRequestForDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "subdir")
+	require.NoError(t, os.Mkdir(dir, 0o755))
+	ctrl, rec := newFilesystemController(t, http.MethodDelete, "/files?path="+url.QueryEscape(dir), nil)
+
+	ctrl.RemoveFiles()
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+	require.Contains(t, resp.Message, "path is a directory")
+	require.DirExists(t, dir)
+}
+
+func TestFilesystemControllerRemoveDirsReturnsBadRequestForFile(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "keep.txt")
+	require.NoError(t, os.WriteFile(file, []byte("keep"), 0o644))
+	ctrl, rec := newFilesystemController(t, http.MethodDelete, "/directories?path="+url.QueryEscape(file), nil)
+
+	ctrl.RemoveDirs()
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+	require.Contains(t, resp.Message, "path is not a directory")
+	require.FileExists(t, file)
+}
+
+func TestFilesystemControllerRemoveDirsRemovesLinkToDirectory(t *testing.T) {
+	tmpDir := t.TempDir()
+	targetDir := filepath.Join(tmpDir, "target")
+	linkPath := filepath.Join(tmpDir, "link")
+	require.NoError(t, os.Mkdir(targetDir, 0o755))
+	if err := os.Symlink(targetDir, linkPath); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	ctrl, rec := newFilesystemController(t, http.MethodDelete, "/directories?path="+url.QueryEscape(linkPath), nil)
+
+	ctrl.RemoveDirs()
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	_, err := os.Lstat(linkPath)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.DirExists(t, targetDir)
 }
 
 func TestFilesystemControllerRenameFilesRejectsEmptyPaths(t *testing.T) {
@@ -277,6 +353,39 @@ func TestFilesystemControllerSearchFilesRejectsInvalidPattern(t *testing.T) {
 			require.Equal(t, "invalid pattern [", resp.Message)
 		})
 	}
+}
+
+func TestFilesystemControllerSearchFilesMatchesLiteralBang(t *testing.T) {
+	tmpDir := t.TempDir()
+	bang := filepath.Join(tmpDir, "report!.txt")
+	require.NoError(t, os.WriteFile(bang, []byte("bang"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "report.txt"), []byte("plain"), 0o644))
+
+	rawURL := fmt.Sprintf("/files/search?path=%s&pattern=%s", url.QueryEscape(tmpDir), url.QueryEscape("report!*"))
+	ctrl, rec := newFilesystemController(t, http.MethodGet, rawURL, nil)
+
+	ctrl.SearchFiles()
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var files []model.FileInfo
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &files))
+	require.Len(t, files, 1)
+	require.Equal(t, bang, files[0].Path)
+}
+
+func TestFilesystemControllerSearchFilesRejectsUnclosedNegation(t *testing.T) {
+	tmpDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "alpha.txt"), []byte("alpha"), 0o644))
+
+	rawURL := fmt.Sprintf("/files/search?path=%s&pattern=%s", url.QueryEscape(tmpDir), url.QueryEscape("!(*.log"))
+	ctrl, rec := newFilesystemController(t, http.MethodGet, rawURL, nil)
+
+	ctrl.SearchFiles()
+
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
 }
 
 func TestFilesystemControllerSearchFilesHidesUploadStaging(t *testing.T) {
@@ -886,6 +995,61 @@ func TestDownloadFileRangeHeader(t *testing.T) {
 	}
 }
 
+func TestDownloadFileConditionalRange(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "data.bin")
+	require.NoError(t, os.WriteFile(target, []byte("0123456789"), 0o644))
+	modified := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	require.NoError(t, os.Chtimes(target, modified, modified))
+	for _, tt := range []struct {
+		name, header, value string
+		status              int
+		body, contentRange  string
+	}{
+		{name: "ordinary range", status: 206, body: "2345", contentRange: "bytes 2-5/10"},
+		{name: "stale if-range tag", header: "If-Range", value: `"old"`, status: 200, body: "0123456789"},
+		{name: "stale if-range date", header: "If-Range", value: modified.Add(-time.Hour).Format(http.TimeFormat), status: 200, body: "0123456789"},
+		{name: "matching if-range date", header: "If-Range", value: modified.Format(http.TimeFormat), status: 206, body: "2345", contentRange: "bytes 2-5/10"},
+		{name: "not modified", header: "If-Modified-Since", value: modified.Format(http.TimeFormat), status: 304},
+		{name: "failed precondition", header: "If-Unmodified-Since", value: modified.Add(-time.Hour).Format(http.TimeFormat), status: 412},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, rec := newTestContext(http.MethodGet, "/files/download?path="+url.QueryEscape(target), nil)
+			ctx.Request.Header.Set("Range", "bytes=2-5")
+			if tt.header != "" {
+				ctx.Request.Header.Set(tt.header, tt.value)
+			}
+			NewFilesystemController(ctx).DownloadFile()
+			ctx.Writer.WriteHeaderNow()
+			require.Equal(t, tt.status, rec.Code)
+			require.Equal(t, tt.body, rec.Body.String())
+			require.Equal(t, tt.contentRange, rec.Header().Get("Content-Range"))
+		})
+	}
+}
+
+func TestDownloadFilePreconditionResponseFraming(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "data.bin")
+	require.NoError(t, os.WriteFile(target, []byte("0123456789"), 0o644))
+	modified := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	require.NoError(t, os.Chtimes(target, modified, modified))
+	router := gin.New()
+	router.GET("/files/download", func(ctx *gin.Context) { NewFilesystemController(ctx).DownloadFile() })
+	server := httptest.NewServer(router)
+	t.Cleanup(server.Close)
+	request, err := http.NewRequest(http.MethodGet, server.URL+"/files/download?path="+url.QueryEscape(target), nil)
+	require.NoError(t, err)
+	request.Header.Set("Range", "bytes=2-5")
+	request.Header.Set("If-Unmodified-Since", modified.Add(-time.Hour).Format(http.TimeFormat))
+	response, err := server.Client().Do(request)
+	require.NoError(t, err)
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusPreconditionFailed, response.StatusCode)
+	require.Empty(t, body)
+	require.NotEqual(t, "10", response.Header.Get("Content-Length"))
+}
+
 func TestDownloadFileInvalidOffset(t *testing.T) {
 	target := writeTestFileWithLines(t, []string{"line1"})
 	tests := []struct {
@@ -995,49 +1159,95 @@ func TestDownloadFileMalformedRangeErrorBody(t *testing.T) {
 	require.NoError(t, os.WriteFile(target, []byte("0123456789"), 0o644))
 	rawURL := fmt.Sprintf("/files/download?path=%s", url.QueryEscape(target))
 
-	for _, header := range []string{"bytes=abc", "2-5", "bytes=5-2", "bytes=a-b"} {
+	for _, header := range []string{"bytes=abc", "2-5", "bytes=5-2", "bytes=a-b", "bytes=99-", "bytes=-0"} {
 		t.Run(header, func(t *testing.T) {
 			ctx, rec := newTestContext(http.MethodGet, rawURL, nil)
 			ctx.Request.Header.Set("Range", header)
 			NewFilesystemController(ctx).DownloadFile()
 
 			require.Equal(t, http.StatusRequestedRangeNotSatisfiable, rec.Code)
+			require.Equal(t, "application/json; charset=utf-8", rec.Header().Get("Content-Type"))
+			require.NotContains(t, rec.Header(), "Content-Disposition")
+			require.NotContains(t, rec.Header(), "Content-Length")
+			if header == "bytes=99-" || header == "bytes=-0" {
+				require.Equal(t, "bytes */10", rec.Header().Get("Content-Range"))
+			} else {
+				require.Empty(t, rec.Header().Get("Content-Range"))
+			}
+
 			// The error schema in specs/execd-api.yaml requires both fields.
 			var body map[string]string
 			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
 			require.Equal(t, string(model.ErrorCodeUnknown), body["code"])
 			require.NotEmpty(t, body["message"])
 			require.Contains(t, body["message"], header)
+			if header == "bytes=99-" || header == "bytes=-0" {
+				require.Equal(t, "requested range not satisfiable: "+header, body["message"])
+			} else {
+				require.Equal(t, "invalid Range header: "+header, body["message"])
+			}
 		})
 	}
 }
 
 // The controls keep the paths around the directory check as they were: a
-// whole-file read, byte ranges, a range ServeContent answers itself, a symlink
+// whole-file read, byte ranges, an unsatisfiable range, a symlink
 // to a file and a missing file.
 func TestDownloadFileRegularFileControls(t *testing.T) {
 	tmpDir := t.TempDir()
 	target := filepath.Join(tmpDir, "data.bin")
 	require.NoError(t, os.WriteFile(target, []byte("0123456789"), 0o644))
+	modtime := time.Unix(1_700_000_000, 500_000_000)
+	require.NoError(t, os.Chtimes(target, modtime, modtime))
 	empty := filepath.Join(tmpDir, "empty.bin")
 	require.NoError(t, os.WriteFile(empty, nil, 0o644))
 	link := filepath.Join(tmpDir, "data-link.bin")
 	symlinked := os.Symlink(target, link) == nil
 
 	tests := []struct {
-		name       string
-		path       string
-		rng        string
-		wantStatus int
-		wantBody   string
-		wantRange  string
+		name              string
+		path              string
+		rng               string
+		ifMatch           string
+		ifRange           string
+		ifModifiedSince   string
+		ifNoneMatch       string
+		ifUnmodifiedSince string
+		wantStatus        int
+		wantBody          string
+		wantRange         string
 	}{
 		{name: "whole file", path: target, wantStatus: http.StatusOK, wantBody: "0123456789"},
 		{name: "empty file", path: empty, wantStatus: http.StatusOK},
 		{name: "first byte", path: target, rng: "bytes=0-0", wantStatus: http.StatusPartialContent, wantBody: "0", wantRange: "bytes 0-0/10"},
 		{name: "suffix", path: target, rng: "bytes=-3", wantStatus: http.StatusPartialContent, wantBody: "789", wantRange: "bytes 7-9/10"},
 		{name: "open ended", path: target, rng: "bytes=8-", wantStatus: http.StatusPartialContent, wantBody: "89", wantRange: "bytes 8-9/10"},
+		{name: "past end with neighbour", path: target, rng: "bytes=99-,0-1", wantStatus: http.StatusPartialContent, wantBody: "01", wantRange: "bytes 0-1/10"},
+		{name: "empty file open range", path: empty, rng: "bytes=0-", wantStatus: http.StatusOK},
+		{name: "empty file at one", path: empty, rng: "bytes=1-", wantStatus: http.StatusOK},
+		{name: "empty file past end", path: empty, rng: "bytes=99-", wantStatus: http.StatusOK},
+		{name: "empty file start-end", path: empty, rng: "bytes=2-5", wantStatus: http.StatusOK},
+		{name: "empty file suffix", path: empty, rng: "bytes=-5", wantStatus: http.StatusOK},
+		{name: "empty file zero suffix", path: empty, rng: "bytes=-0", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantRange: "bytes */0"},
+		{name: "zero suffix", path: target, rng: "bytes=-0", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantRange: "bytes */10"},
+		{name: "201 ranges ignored", path: target, rng: "bytes=" + strings.Repeat("99-,", 200) + "99-", wantStatus: http.StatusOK, wantBody: "0123456789"},
 		{name: "start past end", path: target, rng: "bytes=99-", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantRange: "bytes */10"},
+		{name: "past end If-Match etag", path: target, rng: "bytes=99-", ifMatch: `"etag"`, wantStatus: http.StatusPreconditionFailed},
+		{name: "past end If-Match before If-None-Match", path: target, rng: "bytes=99-", ifMatch: `"e"`, ifNoneMatch: "*", wantStatus: http.StatusPreconditionFailed},
+		{name: "past end If-Match wildcard before old If-Unmodified-Since", path: target, rng: "bytes=99-", ifMatch: "*", ifUnmodifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable, wantRange: "bytes */10"},
+		{name: "past end If-None-Match wildcard", path: target, rng: "bytes=99-", ifNoneMatch: " * ", wantStatus: http.StatusNotModified},
+		{name: "past end old If-Unmodified-Since", path: target, rng: "bytes=99-", ifUnmodifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusPreconditionFailed},
+		{name: "past end If-Unmodified-Since before If-None-Match", path: target, rng: "bytes=99-", ifUnmodifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), ifNoneMatch: "*", wantStatus: http.StatusPreconditionFailed},
+		{name: "past end If-None-Match before stale If-Modified-Since", path: target, rng: "bytes=99-", ifNoneMatch: "*", ifModifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusNotModified},
+		{name: "past end If-None-Match suppresses If-Modified-Since", path: target, rng: "bytes=99-", ifNoneMatch: `"etag"`, ifModifiedSince: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable, wantRange: "bytes */10"},
+		{name: "past end stale If-Range", path: target, rng: "bytes=99-", ifRange: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusOK, wantBody: "0123456789"},
+		{name: "past end If-Modified-Since", path: target, rng: "bytes=99-", ifModifiedSince: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusNotModified},
+		{name: "past end matching If-Range", path: target, rng: "bytes=99-", ifRange: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable, wantRange: "bytes */10"},
+		{name: "past end future If-Range", path: target, rng: "bytes=99-", ifRange: modtime.Add(time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusOK, wantBody: "0123456789"},
+		{name: "past end If-Modified-Since before If-Range", path: target, rng: "bytes=99-", ifModifiedSince: modtime.UTC().Format(http.TimeFormat), ifRange: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusNotModified},
+		{name: "past end strong If-Range", path: target, rng: "bytes=99-", ifRange: `"etag"`, wantStatus: http.StatusOK, wantBody: "0123456789"},
+		{name: "past end weak If-Range", path: target, rng: "bytes=99-", ifRange: `W/"etag"`, wantStatus: http.StatusOK, wantBody: "0123456789"},
+		{name: "past end invalid If-Range", path: target, rng: "bytes=99-", ifRange: "invalid", wantStatus: http.StatusOK, wantBody: "0123456789"},
 		{name: "symlink to file", path: link, wantStatus: http.StatusOK, wantBody: "0123456789"},
 	}
 	for _, tt := range tests {
@@ -1050,12 +1260,40 @@ func TestDownloadFileRegularFileControls(t *testing.T) {
 			if tt.rng != "" {
 				ctx.Request.Header.Set("Range", tt.rng)
 			}
+			if tt.ifMatch != "" {
+				ctx.Request.Header.Set("If-Match", tt.ifMatch)
+			}
+			if tt.ifRange != "" {
+				ctx.Request.Header.Set("If-Range", tt.ifRange)
+			}
+			if tt.ifModifiedSince != "" {
+				ctx.Request.Header.Set("If-Modified-Since", tt.ifModifiedSince)
+			}
+			if tt.ifNoneMatch != "" {
+				ctx.Request.Header.Set("If-None-Match", tt.ifNoneMatch)
+			}
+			if tt.ifUnmodifiedSince != "" {
+				ctx.Request.Header.Set("If-Unmodified-Since", tt.ifUnmodifiedSince)
+			}
 			NewFilesystemController(ctx).DownloadFile()
 
 			require.Equal(t, tt.wantStatus, rec.Code)
 			require.Equal(t, tt.wantRange, rec.Header().Get("Content-Range"))
-			if tt.wantStatus != http.StatusRequestedRangeNotSatisfiable {
+			require.Equal(t, tt.rng, ctx.Request.Header.Get("Range"))
+			if tt.wantStatus == http.StatusRequestedRangeNotSatisfiable {
+				require.Equal(t, "application/json; charset=utf-8", rec.Header().Get("Content-Type"))
+				var resp model.ErrorResponse
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+				require.Equal(t, model.ErrorCodeUnknown, resp.Code)
+				require.Equal(t, "requested range not satisfiable: "+tt.rng, resp.Message)
+			} else {
 				require.Equal(t, tt.wantBody, rec.Body.String())
+			}
+			if tt.wantStatus == http.StatusNotModified {
+				require.Equal(t, modtime.UTC().Format(http.TimeFormat), rec.Header().Get("Last-Modified"))
+				require.NotContains(t, rec.Header(), "Content-Type")
+				require.NotContains(t, rec.Header(), "Content-Disposition")
+				require.NotContains(t, rec.Header(), "Content-Length")
 			}
 		})
 	}

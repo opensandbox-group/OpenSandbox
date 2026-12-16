@@ -157,7 +157,12 @@ public interface IExecdCommands
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The execution result with stdout/stderr and completion status.</returns>
     /// <exception cref="InvalidArgumentException">Thrown when <paramref name="sessionId"/> or <paramref name="command"/> is null or empty.</exception>
-    /// <exception cref="SandboxException">Thrown when the execd service request fails.</exception>
+    /// <exception cref="SandboxException">
+    /// Thrown when the execd service request fails or when the stream ends normally
+    /// without a completion or execution error event.
+    /// For an incomplete stream, the error code is <see cref="SandboxErrorCodes.CommandStreamIncomplete"/>.
+    /// Handlers may have received partial output.
+    /// </exception>
     Task<Execution> RunInSessionAsync(
         string sessionId,
         string command,

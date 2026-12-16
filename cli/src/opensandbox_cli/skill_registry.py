@@ -98,11 +98,11 @@ BUILTIN_SKILLS: dict[str, SkillSpec] = {
         title="OpenSandbox Network Egress",
         summary=(
             "Inspect and patch sandbox runtime egress rules when the user "
-            "needs to allow or deny outbound domains."
+            "needs to allow or deny outbound domains or TCP port scopes."
         ),
         trigger_hint=(
             "Use when the user needs to view or modify outbound network access "
-            "for a sandbox, or debug domain allow and deny behavior."
+            "for a sandbox, or debug domain and TCP port allow and deny behavior."
         ),
         marker_id="opensandbox-network-egress",
     ),

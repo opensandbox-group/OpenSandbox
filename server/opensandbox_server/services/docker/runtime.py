@@ -19,6 +19,7 @@ import logging
 import posixpath
 import tarfile
 import time
+from contextlib import ExitStack
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -50,12 +51,11 @@ class DockerRuntimeMixin:
         if cache_key in self._execd_archive_cache:
             return self._execd_archive_cache[cache_key]
 
-        with self._execd_archive_lock:
+        with self._execd_archive_lock, ExitStack() as cleanup:
             # Double-check locking to ensure only one thread initializes the cache
             if cache_key in self._execd_archive_cache:
                 return self._execd_archive_cache[cache_key]
 
-            container = None
             docker_platform = None
             if platform is not None:
                 docker_platform = f"{platform.os}/{platform.arch}"
@@ -93,6 +93,7 @@ class DockerRuntimeMixin:
                     if docker_platform is not None:
                         create_kwargs["platform"] = docker_platform
                     container = self.docker_client.containers.create(**create_kwargs)
+                    cleanup.callback(self._remove_execd_cache_container, container)
                 with self._docker_operation("execd cache start container", "execd-cache"):
                     container.start()
                     container.reload()
@@ -182,19 +183,17 @@ class DockerRuntimeMixin:
                         "message": f"Failed to read execd artifacts: {str(exc)}",
                     },
                 ) from exc
-            finally:
-                if container:
-                    try:
-                        with self._docker_operation("execd cache cleanup container", "execd-cache"):
-                            container.remove(force=True)
-                    except DockerException as cleanup_exc:
-                        logger.warning(
-                            f"Failed to cleanup temporary execd container: {cleanup_exc}"
-                        )
 
             self._execd_archive_cache[cache_key] = data
             logger.info(f"Dumped execd archive to memory for platform key {cache_key}")
             return data
+
+    def _remove_execd_cache_container(self, container) -> None:
+        try:
+            with self._docker_operation("execd cache cleanup container", "execd-cache"):
+                container.remove(force=True)
+        except DockerException as exc:
+            logger.warning(f"Failed to remove temporary execd container: {exc}")
 
     def _ensure_directory(self, container, path: str, sandbox_id: Optional[str] = None) -> None:
         if not path or path == "/":

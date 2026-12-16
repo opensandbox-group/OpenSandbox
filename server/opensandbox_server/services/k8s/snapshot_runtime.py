@@ -32,7 +32,11 @@ from opensandbox_server.services.k8s.runtime_class import (
     is_gvisor_handler,
     source_pod_runtime,
 )
-from opensandbox_server.services.snapshot_models import SnapshotState
+from opensandbox_server.services.snapshot_models import (
+    SnapshotCreateSource,
+    SnapshotRestoreConfig,
+    SnapshotState,
+)
 from opensandbox_server.services.snapshot_runtime import (
     SnapshotRuntimePreflightError,
     SnapshotRuntimeStatus,
@@ -174,6 +178,7 @@ class KubernetesSnapshotRuntime:
         *,
         namespace: str | None = None,
         mode: str | None = None,
+        create_source: SnapshotCreateSource | None = None,
     ) -> Optional[SnapshotRuntimeStatus]:
         if not self.supports_create_snapshot():
             return SnapshotRuntimeStatus(
@@ -381,7 +386,9 @@ class KubernetesSnapshotRuntime:
         *,
         namespace: str | None = None,
         source_sandbox_id: str | None = None,
+        restore_config: Optional[SnapshotRestoreConfig] = None,
     ) -> None:
+        del image, source_sandbox_id, restore_config
         snapshot_name = build_public_snapshot_name(snapshot_id)
         fallback = namespace if namespace is not None else self._namespace
         ns = self._snapshot_namespaces.pop(snapshot_id, fallback)

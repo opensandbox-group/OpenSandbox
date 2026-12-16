@@ -60,6 +60,13 @@ type NodeResolver interface {
 	SandboxNodes(ctx context.Context, sandboxIDs []string) (map[string]string, error)
 }
 
+// PublishWaiter waits for a paused sandbox's background checkpoint upload (FSEP-0007
+// runtime.state == "Publishing") to reach Published/Paused so destructive local actions
+// such as cache eviction or source-node isolation do not violate Publishing affinity.
+type PublishWaiter interface {
+	WaitSandboxPublished(ctx context.Context, sandboxID string, pollInterval time.Duration) error
+}
+
 // RolloutTriggerOptions configures cluster rollout disruption operations invoked by rollout-disruption.
 type RolloutTriggerOptions struct {
 	PoolName       string
@@ -139,16 +146,116 @@ func (f StepTelemetrySamplerFunc) Snapshot(ctx context.Context) (*StepTelemetryS
 	return f(ctx)
 }
 
+// FastletPodRef identifies one running Fastlet Pod hosting an egress sidecar.
+type FastletPodRef struct {
+	Namespace string `json:"namespace"`
+	PodName   string `json:"pod_name"`
+	NodeName  string `json:"node_name"`
+	PodIP     string `json:"pod_ip,omitempty"`
+}
+
+// EgressContainerTelemetry mirrors cgroup/proc/nft counters sampled inside a Fastlet Pod container.
+type EgressContainerTelemetry struct {
+	Timestamp       time.Time `json:"timestamp"`
+	CPUUsageUsec    int64     `json:"cpu_usage_usec"`
+	CPUUserUsec     int64     `json:"cpu_user_usec,omitempty"`
+	CPUSystemUsec   int64     `json:"cpu_system_usec,omitempty"`
+	NrPeriods       int64     `json:"nr_periods,omitempty"`
+	NrThrottled     int64     `json:"nr_throttled,omitempty"`
+	ThrottledUsec   int64     `json:"throttled_usec,omitempty"`
+	CgroupMemMiB    float64   `json:"cgroup_mem_mib,omitempty"`
+	PrimaryRSSMiB   float64   `json:"primary_rss_mib,omitempty"`
+	PrimaryOpenFDs  int64     `json:"primary_open_fds,omitempty"`
+	PrimaryThreads  int64     `json:"primary_threads,omitempty"`
+	MitmRSSMiB      float64   `json:"mitm_rss_mib,omitempty"`
+	MitmOpenFDs     int64     `json:"mitm_open_fds,omitempty"`
+	MitmThreads     int64     `json:"mitm_threads,omitempty"`
+	MitmPIDCount    int       `json:"mitm_pid_count,omitempty"`
+	Goroutines      float64   `json:"goroutines,omitempty"`
+	PromCPUSeconds  float64   `json:"prom_cpu_seconds,omitempty"`
+	NftFastLines    int64     `json:"nft_fast_sandbox_lines,omitempty"`
+	NftMitmLines    int64     `json:"nft_mitm_lines,omitempty"`
+	NftGatewayLines int64     `json:"nft_gateway_dns_lines,omitempty"`
+}
+
+// EgressPodTelemetrySnapshot holds a synchronized egress + fastlet snapshot from one Fastlet Pod.
+type EgressPodTelemetrySnapshot struct {
+	Timestamp time.Time                `json:"timestamp"`
+	Namespace string                   `json:"namespace"`
+	PodName   string                   `json:"pod_name"`
+	NodeName  string                   `json:"node_name,omitempty"`
+	Egress    EgressContainerTelemetry `json:"egress"`
+	Fastlet   EgressContainerTelemetry `json:"fastlet"`
+	Warnings  []string                 `json:"warnings,omitempty"`
+}
+
+// EgressDenyFirstTiming records one parsed OnRegistered enforcement timing entry from egress logs.
+type EgressDenyFirstTiming struct {
+	SubjectUID    string  `json:"subject_uid"`
+	TotalMs       float64 `json:"total_ms"`
+	DenyFirstMs   float64 `json:"deny_first_ms"`
+	DNSRedirectMs float64 `json:"dns_redirect_ms"`
+	MitmMs        float64 `json:"mitm_ms"`
+}
+
+// EgressScaleTelemetry provides white-box single-fastlet egress/fastlet telemetry and log inspection.
+type EgressScaleTelemetry interface {
+	ListFastletPods(ctx context.Context) ([]FastletPodRef, error)
+	SnapshotPod(ctx context.Context, namespace, podName string) (*EgressPodTelemetrySnapshot, error)
+	ReadDenyFirstLogs(ctx context.Context, namespace, podName string, since time.Time) ([]EgressDenyFirstTiming, error)
+}
+
+// SoftReclaimPoolConfig configures a temporary single-Fastlet ResourceAware pool.
+type SoftReclaimPoolConfig struct {
+	Mode                  string
+	EnableSoftReclaim     bool
+	TargetBudgetMiB       int
+	MinSlots              int
+	TemplateVCPUs         int
+	TemplateMemoryMiB     int
+	OvercommitMemoryRatio float64
+	FastletImage          string
+	TargetNode            string
+}
+
+// SoftReclaimPoolInfo describes the active temporary SandboxPool and Fastlet Pod.
+type SoftReclaimPoolInfo struct {
+	PoolName, Namespace, FastletPodName, NodeName, KernelVersion, FastletImage string
+	BudgetMiB, SandboxMemoryMiB, MaxSlots                                      int
+	// CollectPromDeltas computes Prometheus metric deltas on this temporary Fastlet Pod
+	// relative to its post-ready baseline; must be called before cleanup deletes the pool.
+	CollectPromDeltas func(ctx context.Context) (map[string]float64, error)
+}
+
+// SoftReclaimMetrics holds point-in-time Fastlet cgroup and L1 reclaim metrics.
+type SoftReclaimMetrics struct {
+	AggregateMemoryMiB, AggregateLimitMiB              float64
+	BalloonInflatedMiB                                 float64
+	ReclaimedBytesBalloon, ReclaimedBytesCgroup        float64
+	GuestOOMEvents, HostOOMEvents, WaitDeflateTimeouts int64
+	MetricsPresent, EffectiveMemory, AdmissionBlocked  bool
+}
+
+// SoftReclaimOps manages single-node isolation, temporary bounded-budget SandboxPools, and Fastlet metrics.
+type SoftReclaimOps interface {
+	PrepareNode(ctx context.Context) (nodeName string, restore func(context.Context) error, err error)
+	CreateTempPool(ctx context.Context, cfg SoftReclaimPoolConfig) (*SoftReclaimPoolInfo, func(context.Context) error, error)
+	ScrapeFastlet(ctx context.Context, namespace, podName string, includeEffectiveMem bool) (*SoftReclaimMetrics, error)
+}
+
 // BenchHooks carries optional cluster-level hooks injected by the worker/integrator.
 // All fields are optional; suites degrade gracefully or report when a hook is absent.
 type BenchHooks struct {
 	CacheEvictor           CacheEvictor
 	NodeIsolator           NodeIsolator
 	NodeResolver           NodeResolver
+	PublishWaiter          PublishWaiter
 	RolloutTrigger         RolloutTrigger
 	MetricsSnapshotter     MetricsSnapshotter
 	SoakLoadSampler        SoakLoadSampler
 	StepTelemetrySampler   StepTelemetrySampler
+	EgressScaleTelemetry   EgressScaleTelemetry
+	SoftReclaimOps         SoftReclaimOps
 	ActiveSandboxReporter  func(count int)
 	SoakNodeMemoryMiB      int
 	SoakNodeMemorySource   string
@@ -156,6 +263,7 @@ type BenchHooks struct {
 	WakeResumeCounter      func(ctx context.Context) (int64, error)
 	WaitForPoolReplenished func(ctx context.Context) error
 	TemplateID             string
+	EgressEchoHost         string
 }
 
 type benchHooksContextKey struct{}
@@ -214,6 +322,12 @@ func resolveHooks(ctx context.Context, cfg suiteConfig) BenchHooks {
 	if cfg.hooks.StepTelemetrySampler != nil {
 		merged.StepTelemetrySampler = cfg.hooks.StepTelemetrySampler
 	}
+	if cfg.hooks.EgressScaleTelemetry != nil {
+		merged.EgressScaleTelemetry = cfg.hooks.EgressScaleTelemetry
+	}
+	if cfg.hooks.SoftReclaimOps != nil {
+		merged.SoftReclaimOps = cfg.hooks.SoftReclaimOps
+	}
 	if cfg.hooks.ActiveSandboxReporter != nil {
 		merged.ActiveSandboxReporter = cfg.hooks.ActiveSandboxReporter
 	}
@@ -231,6 +345,9 @@ func resolveHooks(ctx context.Context, cfg suiteConfig) BenchHooks {
 	}
 	if cfg.hooks.TemplateID != "" {
 		merged.TemplateID = cfg.hooks.TemplateID
+	}
+	if cfg.hooks.EgressEchoHost != "" {
+		merged.EgressEchoHost = cfg.hooks.EgressEchoHost
 	}
 	return merged
 }
@@ -900,7 +1017,7 @@ func (c *BenchClient) WaitSnapshotConsumable(ctx context.Context, snapshotID str
 
 // WaitSnapshotPublished polls GET /v1/snapshots/{id} until the snapshot is fully published
 // to remote storage, or enters a terminal error.
-// Note: FSEP-0007 servers (e.g. OpenSandbox PR #3439 / Aone control plane) expose locally
+// Note: FSEP-0007 servers (e.g. OpenSandbox PR #3439) expose locally
 // consumable snapshots as State == Ready with Reason == "snapshot_runtime_publishing" while
 // background OCI upload is still running; pre-FSEP-0007 servers only report State == Ready once
 // upload finishes, so the reason check is a safe no-op there.

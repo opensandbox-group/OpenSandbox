@@ -64,7 +64,7 @@ Example files: [`example.config.toml`](opensandbox_server/examples/example.confi
 | `max_sandbox_timeout_seconds` | integer \| omitted | `null` | Cap on the `timeout` field of **create** requests (≥ 60). Does not apply to renew-expiration or total lifetime. Omit to disable. |
 | `timeout_keep_alive` | integer | `30` | Idle keep-alive timeout (s) passed to uvicorn. |
 | `timeout_graceful_shutdown` | integer | `5` | Seconds uvicorn waits for in-flight requests before forcing shutdown. |
-| `limit_concurrency` | integer | `1024` | Max concurrent connections before 503 backpressure. `0` disables. |
+| `limit_concurrency` | integer | `1024` | Max concurrent in-flight HTTP requests before 503 backpressure (`/health` and `/version` are exempt). `0` disables. |
 | `backlog` | integer | `2048` | Socket listen backlog passed to uvicorn. |
 | `thread_pool_size` | integer | `200` | Anyio threadpool size for sync route handlers. |
 | `loop` | `"auto"` \| `"uvloop"` \| `"asyncio"` | `"auto"` | Event loop; `auto` prefers uvloop. |
@@ -180,6 +180,7 @@ The kubernetes runtime also serves fsb (`fsb-`) sandboxes side by side; these fi
 | `template_oci_publish_secret` | string \| omitted | `null` | Name of a `kubernetes.io/dockerconfigjson` Secret in each template's namespace, used as `output.publishSecretRef` for `format: overlaybd` SandboxTemplate builds (fast-sandbox OCI publication). Required when creating overlaybd templates; native templates keep using `template_s3_publish_secret`. See [OCI templates](../docs/guides/oci-templates.md) for setup. |
 | `template_mitm_ca_secret` | string \| omitted | `null` | Secret holding the pinned cluster MITM CA certificate (OSEP-0022). When set, server-created SandboxTemplates bake `spec.egressMitmCertificate` from it (certificate entry only, never the private key); unset keeps templates CA-free. The Secret must exist in each template's namespace (ops-runbook distribution); a missed copy fails the build observably. |
 | `template_mitm_ca_secret_key` | string | `"ca.crt"` | Secret entry holding the CA certificate when `template_mitm_ca_secret` is set. |
+| `egress_signing_key_secrets` | list of string | `[]` | Names of dedicated public-only Kubernetes Secrets in the server namespace holding Fast Sandbox pool ES512 public keys (`signing.pub` and `kid` entries only — keep private `signing.key` in a separate pool-mounted Secret, current version first) published at `GET /credential-vault/jwks/{kid}` (OSEP-0025). Entries must be non-empty, unique, and disjoint from `template_mitm_ca_secret`. Sidecar per-sandbox ES512 keys are provisioned automatically without listing them here. |
 
 ---
 
@@ -291,6 +292,7 @@ Persistence backend for server-managed resources (snapshot metadata today; futur
 | `postgresql.connect_timeout_seconds` | integer | `5` | Max time to establish initial connections. |
 | `postgresql.pool_timeout_seconds` | number | `5` | Max wait for a pooled connection. |
 | `postgresql.snapshot_recovery_interval_seconds` | number | `15` | Unfinished-snapshot recovery scan interval (takeover latency, not correctness). |
+| `lifecycle_history.enabled` | boolean | `false` | When `true` with `type = "postgresql"`, upsert sandbox create/delete into shared table `sandbox_lifecycle_history` (async, best-effort), including the sandbox `metadata` label map. A metadata patch updates that label map on the open row. Console BFF uses the same table and refreshes labels from live sandboxes. Does not change Lifecycle API behavior. |
 
 Notes:
 
@@ -301,6 +303,10 @@ Notes:
 ```toml
 [store]
 type = "postgresql"
+
+# Optional: durable sandbox lifecycle audit for Console (PostgreSQL only)
+# [store.lifecycle_history]
+# enabled = true
 ```
 
 ```bash
@@ -452,4 +458,4 @@ For API request fields (`networkPolicy`, volumes, etc.), see the OpenAPI specs u
 
 ### Administrator scan detection
 
-`[egress.scan_detection]` defaults to `mode = "off"`. Supported enabled modes are `detect` and `quarantine` with ordinary `dns+nft` or `forward` sidecars. This configuration requires a matching egress image; enabled deployments use a feature-specific readiness path. See [scan detection and quarantine](../docs/guides/scan-detection.md) for parameters, fixed sampling precedence, workload capability restrictions, supported creation paths, notification semantics, and rollback boundaries. None of these security settings are forwarded from request environment variables. Quarantine is incompatible with workloads requiring NET_RAW or SYS_ADMIN; detect mode adds no workload capability restriction.
+`[egress.scan_detection]` defaults to `mode = "off"`. Supported enabled modes are `detect` and `quarantine` with ordinary `dns+nft` or `forward` sidecars. This configuration requires a matching egress image; enabled deployments use a feature-specific readiness path. See [scan detection and quarantine](../docs/guides/scan-detection.md) for parameters, fixed sampling precedence, workload capability restrictions, supported creation paths, notification semantics, and rollback boundaries. None of these security settings are forwarded from request environment variables. Quarantine is incompatible with workloads requiring NET_RAW or SYS_ADMIN; detect mode adds no workload capability restriction. The internal threshold keys (`sample_rate`, `canary_cidr_hits`, `canary_port_hosts`, `port_fanout`, `ip_fanout`) are deprecated in `1.3.2` (logging a startup warning when set) and scheduled for removal in `1.4.0`.
