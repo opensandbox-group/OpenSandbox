@@ -72,6 +72,7 @@ type RolloutTriggerOptions struct {
 	PoolName          string
 	DaemonSetName     string
 	DeploymentName    string
+	NodeName          string
 	Timeout           time.Duration
 	ColocationHold    time.Duration
 	BlockedObserve    time.Duration
@@ -100,6 +101,7 @@ type RolloutTriggerResult struct {
 	ControllerReadyAt           time.Time `json:"controller_ready_at,omitempty"`
 	OldFastletPods              []string  `json:"old_fastlet_pods,omitempty"`
 	NewFastletPods              []string  `json:"new_fastlet_pods,omitempty"`
+	DrainingOldPods             []string  `json:"draining_old_pods,omitempty"`
 }
 
 // SandboxPlacement identifies which Fastlet Pod and node currently host a Sandbox.
@@ -117,6 +119,8 @@ type PoolRolloutSession interface {
 	OldFastletPods() []string
 	WaitDraining(ctx context.Context, timeout time.Duration) (*RolloutTriggerResult, error)
 	OldPodsAlive(ctx context.Context) (int, error)
+	PodAlive(ctx context.Context, podName string) (bool, error)
+	WaitPodsDeleted(ctx context.Context, podNames []string, timeout time.Duration) error
 	WaitCompleted(ctx context.Context, timeout time.Duration) (*RolloutTriggerResult, error)
 	Finish(rollback bool) error
 }
@@ -131,6 +135,9 @@ type RolloutTrigger interface {
 // StagedPoolRolloutTrigger is an optional extension implemented by cluster RolloutTriggers
 // that support staged SandboxPool rollout observation and sandbox Fastlet placement lookups.
 type StagedPoolRolloutTrigger interface {
+	PreparePoolRolloutTarget(ctx context.Context, opts RolloutTriggerOptions) (poolName string, isTemp bool, cleanup func() error, err error)
+	PrepareColocationNode(ctx context.Context, poolName, nodeName string) (restore func() error, err error)
+	PoolFastletPods(ctx context.Context, poolName string) ([]string, error)
 	BeginPoolRollout(ctx context.Context, opts RolloutTriggerOptions) (PoolRolloutSession, error)
 	SandboxPlacement(ctx context.Context, sandboxID string) (*SandboxPlacement, error)
 }

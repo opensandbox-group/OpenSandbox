@@ -840,6 +840,7 @@ func toSuiteRolloutResult(res *collector.RolloutTriggerResult) *suite.RolloutTri
 		ControllerReadyAt:           res.ControllerReadyAt,
 		OldFastletPods:              res.OldFastletPods,
 		NewFastletPods:              res.NewFastletPods,
+		DrainingOldPods:             res.DrainingOldPods,
 	}
 }
 
@@ -856,6 +857,12 @@ func (s *collectorPoolRolloutSession) WaitDraining(ctx context.Context, timeout 
 func (s *collectorPoolRolloutSession) OldPodsAlive(ctx context.Context) (int, error) {
 	return s.handle.OldPodsAlive(ctx)
 }
+func (s *collectorPoolRolloutSession) PodAlive(ctx context.Context, podName string) (bool, error) {
+	return s.handle.PodAlive(ctx, podName)
+}
+func (s *collectorPoolRolloutSession) WaitPodsDeleted(ctx context.Context, podNames []string, timeout time.Duration) error {
+	return s.handle.WaitPodsDeleted(ctx, podNames, timeout)
+}
 func (s *collectorPoolRolloutSession) WaitCompleted(ctx context.Context, timeout time.Duration) (*suite.RolloutTriggerResult, error) {
 	res, err := s.handle.WaitCompleted(ctx, timeout)
 	return toSuiteRolloutResult(res), err
@@ -869,6 +876,7 @@ func (t *collectorRolloutTrigger) TriggerRollout(ctx context.Context, scenario s
 		PoolName:          opts.PoolName,
 		DaemonSetName:     opts.DaemonSetName,
 		DeploymentName:    opts.DeploymentName,
+		NodeName:          opts.NodeName,
 		Timeout:           opts.Timeout,
 		ColocationHold:    opts.ColocationHold,
 		BlockedObserve:    opts.BlockedObserve,
@@ -876,6 +884,24 @@ func (t *collectorRolloutTrigger) TriggerRollout(ctx context.Context, scenario s
 		RelaxAntiAffinity: opts.RelaxAntiAffinity,
 	})
 	return toSuiteRolloutResult(res), err
+}
+
+func (t *collectorRolloutTrigger) PreparePoolRolloutTarget(ctx context.Context, opts suite.RolloutTriggerOptions) (string, bool, func() error, error) {
+	return t.ops.PreparePoolRolloutTarget(ctx, collector.RolloutTriggerOptions{
+		PoolName:          opts.PoolName,
+		NodeName:          opts.NodeName,
+		Timeout:           opts.Timeout,
+		PollInterval:      opts.PollInterval,
+		RelaxAntiAffinity: opts.RelaxAntiAffinity,
+	})
+}
+
+func (t *collectorRolloutTrigger) PrepareColocationNode(ctx context.Context, poolName, nodeName string) (func() error, error) {
+	return t.ops.PrepareColocationNode(ctx, poolName, nodeName)
+}
+
+func (t *collectorRolloutTrigger) PoolFastletPods(ctx context.Context, poolName string) ([]string, error) {
+	return t.ops.ListPoolFastletPodNames(ctx, poolName)
 }
 
 func (t *collectorRolloutTrigger) BeginPoolRollout(ctx context.Context, opts suite.RolloutTriggerOptions) (suite.PoolRolloutSession, error) {
