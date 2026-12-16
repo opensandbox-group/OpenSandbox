@@ -4,9 +4,17 @@
 
 > **Scaffold only.** Gate 0 of OSEP-0027 is pending. The binary loads and validates configuration and serves a liveness check. It registers no E2B routes and makes no calls to OpenSandbox or envd. This scaffold makes no SDK compatibility commitment.
 
-Two library packages support the planned adapter. [`pkg/rules`](pkg/rules) handles token derivation, template resolution, metadata encoding, timeouts and create options. [`pkg/native`](pkg/native) implements template-based create, get, delete, endpoint lookup and metadata patch against the [native lifecycle API](../../specs/sandbox-lifecycle.yml). The client retries selected read failures within a fixed attempt limit. It submits each mutation once. A lost response, a `429` on create or a `404` on metadata patch leaves the outcome ambiguous because the server may already have applied the write.
+[`pkg/rules`](pkg/rules) handles token derivation, template resolution, metadata encoding, timeouts and create options. [`pkg/native`](pkg/native) implements template-based create, get, delete, endpoint lookup and metadata patch against the [native lifecycle API](../../specs/sandbox-lifecycle.yml). The client retries selected read failures within a fixed attempt limit. It submits each mutation once. A lost response, a `429` on create or a `404` on metadata patch leaves the outcome ambiguous because the server may already have applied the write.
 
 The client honors the caller's context deadline. A positive `ClientConfig.RequestTimeout` overrides the supplied HTTP client's timeout. When both a deadline and a timeout apply, the earlier one wins. With neither set, each create request has 45 seconds and other requests have 15 seconds per attempt. These limits govern HTTP requests. The sandbox lifetime is set separately by `TimeoutSeconds`.
+
+[`pkg/adapter`](pkg/adapter) provides a standalone HTTP handler for one trusted administrative scope. It requires `X-API-KEY` and matches routes only under the configured compatibility prefix. Its constructor reserves the top-level `v1`, `v2` and `sandboxes` paths and requires an expected envd version in `MAJOR.MINOR.PATCH` format, at least `0.1.0`.
+
+- `POST /v2/sandboxes` validates options before allocation. It returns `201` after observing a running sandbox with a finite lifetime, initializing envd, confirming the native state again and opening route admission.
+- `DELETE /sandboxes/{id}` checks ownership and revokes access before requesting deletion. A `204` requires confirmed revocation. The native API must also accept the deletion or confirm that the sandbox has terminated or no longer exists. Physical cleanup can continue asynchronously.
+- A conflicting delete for the same ID on the same handler returns `409`. List, info, connect, pause and timeout changes return `501`.
+
+The caller supplies the native client, envd initializer and admission controller. Tests use an in-memory native backend and stand-ins for initialization and admission. Neither subcommand mounts this handler.
 
 Development commands and dependency guidelines: [DEVELOPMENT.md](DEVELOPMENT.md)
 
