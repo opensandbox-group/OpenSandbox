@@ -1562,14 +1562,18 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         self,
         sandbox_id: str,
         request: RenewSandboxExpirationRequest,
+        *,
+        extend_only: bool = False,
     ) -> RenewSandboxExpirationResponse:
         with self._sandbox_lifecycle_lock(sandbox_id):
-            return self._renew_expiration_locked(sandbox_id, request)
+            return self._renew_expiration_locked(sandbox_id, request, extend_only=extend_only)
 
     def _renew_expiration_locked(
         self,
         sandbox_id: str,
         request: RenewSandboxExpirationRequest,
+        *,
+        extend_only: bool,
     ) -> RenewSandboxExpirationResponse:
         container = self._get_container_by_sandbox_id(sandbox_id)
         new_expiration = ensure_future_expiration(request.expires_at)
@@ -1583,7 +1587,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     "message": f"Sandbox {sandbox_id} does not have automatic expiration enabled.",
                 },
             )
-        if self._get_tracked_expiration(sandbox_id, labels) is None:
+        current_expiration = self._get_tracked_expiration(sandbox_id, labels)
+        if current_expiration is None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={
@@ -1593,6 +1598,9 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     ),
                 },
             )
+
+        if extend_only and current_expiration >= new_expiration:
+            return RenewSandboxExpirationResponse(expires_at=current_expiration)
 
         try:
             self._schedule_expiration(sandbox_id, new_expiration, persist=True)
