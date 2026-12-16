@@ -14,6 +14,7 @@
 
 import logging
 import pytest
+import yaml
 from types import SimpleNamespace
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
@@ -878,6 +879,54 @@ spec:
             ("sandbox-config", "/etc/opensandbox/isolation.toml"),
             ("sandbox-config", "/etc/app/app.conf"),
         ]
+
+    @pytest.mark.parametrize(
+        "target, with_probe", [("sandbox", True), ("sandbox", False), ("other", True)]
+    )
+    def test_template_readiness_probe_only_applies_to_named_sandbox(
+        self, mock_k8s_client, tmp_path, target, with_probe
+    ):
+        template_file = tmp_path / "template.yaml"
+        probe = {
+            "httpGet": {"path": "/ping", "port": 44772},
+            "periodSeconds": 1,
+            "failureThreshold": 5,
+        }
+        containers = [
+            {"name": "sidecar", "readinessProbe": {"tcpSocket": {"port": 9000}}},
+            {"name": target, "image": "ignored:test"},
+        ]
+        if with_probe:
+            containers[1]["readinessProbe"] = probe
+        template_file.write_text(
+            yaml.safe_dump({"spec": {"template": {"spec": {"containers": containers}}}})
+        )
+        provider = BatchSandboxProvider(
+            mock_k8s_client, _app_config_with_template(str(template_file))
+        )
+        mock_k8s_client.create_custom_object.return_value = {
+            "metadata": {"name": "sandbox-test", "uid": "uid"}
+        }
+
+        provider.create_workload(
+            sandbox_id="test-id",
+            namespace="test-ns",
+            image_spec=ImageSpec(uri="python:3.11", auth=None),
+            entrypoint=["/bin/bash"],
+            env={},
+            resource_limits={},
+            labels={},
+            expires_at=None,
+            execd_image="execd:latest",
+        )
+
+        body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
+        (container,) = body["spec"]["template"]["spec"]["containers"]
+        assert container["image"] == "python:3.11"
+        if target == "sandbox" and with_probe:
+            assert container["readinessProbe"] == probe
+        else:
+            assert "readinessProbe" not in container
 
     def test_create_workload_applies_template_container_security_context(self, mock_k8s_client, tmp_path):
         template_file = tmp_path / "template.yaml"

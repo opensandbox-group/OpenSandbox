@@ -312,7 +312,7 @@ class BatchSandboxProvider(WorkloadProvider):
                 raise ValueError(f"{POD_NAME_PREFIX_KEY} must be a lowercase DNS subdomain of at most 126 characters")
         if not pool_ref:
             if extensions.get(BOOTSTRAP_EXECD_ISOLATION_KEY) == "enable":
-                _, _, security_context = self._extract_template_pod_extras()
+                _, _, security_context, _ = self._extract_template_pod_extras()
                 self._validate_execd_isolation_template(security_context)
             return None
         if is_egress_forward_mode(self.egress_config) or (self.egress_config is not None and self.egress_config.scan_detection.mode != "off"):
@@ -485,7 +485,9 @@ class BatchSandboxProvider(WorkloadProvider):
             raise ValueError("image is required when extensions.poolRef is not set.")
         entrypoint = entrypoint or []
 
-        extra_volumes, extra_mounts, extra_security_context = self._extract_template_pod_extras()
+        extra_volumes, extra_mounts, extra_security_context, readiness_probe = (
+            self._extract_template_pod_extras()
+        )
         isolation_enabled = extensions.get(BOOTSTRAP_EXECD_ISOLATION_KEY) == "enable"
         if isolation_enabled:
             self._validate_execd_isolation_template(extra_security_context)
@@ -536,6 +538,8 @@ class BatchSandboxProvider(WorkloadProvider):
         )
         
         containers = [_container_to_dict(main_container)]
+        if readiness_probe is not None:
+            containers[0].setdefault("readinessProbe", readiness_probe)
         pod_volumes = [
             {
                 "name": "opensandbox-bin",
@@ -849,8 +853,10 @@ class BatchSandboxProvider(WorkloadProvider):
 
     def _extract_template_pod_extras(
         self,
-    ) -> tuple[list[Dict[str, Any]], list[Dict[str, Any]], Optional[Dict[str, Any]]]:
-        """Extract extra template volumes, mounts, and container securityContext for runtime merge."""
+    ) -> tuple[
+        list[Dict[str, Any]], list[Dict[str, Any]], Optional[Dict[str, Any]], Optional[Dict[str, Any]]
+    ]:
+        """Extract template fields that would otherwise be lost when runtime lists replace them."""
         template = self.template_manager.get_base_template()
         spec = template.get("spec", {}) if isinstance(template, dict) else {}
         template_spec = spec.get("template", {}).get("spec", {})
@@ -858,12 +864,17 @@ class BatchSandboxProvider(WorkloadProvider):
 
         extra_mounts: list[Dict[str, Any]] = []
         extra_security_context: Optional[Dict[str, Any]] = None
+        readiness_probe = None
         containers = template_spec.get("containers", []) or []
         if containers:
             target = None
             for container in containers:
                 if container.get("name") == "sandbox":
                     target = container
+                    # Do not inherit a sidecar's probe through the first-container fallback.
+                    probe = container.get("readinessProbe")
+                    if isinstance(probe, dict):
+                        readiness_probe = probe
                     break
             if target is None:
                 target = containers[0]
@@ -876,7 +887,7 @@ class BatchSandboxProvider(WorkloadProvider):
             extra_volumes = []
         if not isinstance(extra_mounts, list):
             extra_mounts = []
-        return extra_volumes, extra_mounts, extra_security_context
+        return extra_volumes, extra_mounts, extra_security_context, readiness_probe
 
     def _merge_pod_spec_extras(
         self,
