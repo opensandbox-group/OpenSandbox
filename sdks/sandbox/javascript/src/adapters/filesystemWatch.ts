@@ -55,25 +55,31 @@ export async function* readFilesystemEvents(
   try {
     for await (const raw of parseJsonEventStream<ApiFilesystemEvent>(res, {
       fallbackErrorMessage: "Watch files failed",
+      strict: true,
     })) {
+      // Aborting does not stop events that were already received.
+      signal?.throwIfAborted();
       if (raw.type === "ping") continue;
       const event = toFilesystemEvent(raw);
       if (event.type === "init") {
         root = event.path;
-      } else if ((event.type === "remove" || event.type === "rename") && event.path === root) {
+      } else if ((event.type === "remove" || event.type === "rename") && root !== undefined && event.path === root) {
         rootGone = true;
       }
       yield event;
       if (event.type === "error") {
         throw new SandboxException({
-          message: `Filesystem watch ended: ${event.error ?? "no reason given"}`,
+          message: `Filesystem watch ended: ${event.error?.trim() ? event.error : "no reason given"}`,
           error: new SandboxError(SandboxError.FILESYSTEM_WATCH_FAILED, event.error),
         });
       }
     }
   } catch (err) {
     if (err instanceof SandboxException || signal?.aborted) throw err;
+    // The watch already ended; what broke afterwards loses nothing.
+    if (rootGone) return;
     throw watchInterrupted(err);
   }
+  signal?.throwIfAborted();
   if (!rootGone) throw watchInterrupted();
 }

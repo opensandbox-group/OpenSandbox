@@ -22,14 +22,24 @@ function tryParseJson(line: string): unknown | undefined {
   }
 }
 
+function requireJsonObject(text: string, parsed: unknown): object {
+  if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+  // Parse again for the SyntaxError, which says what is wrong with the text.
+  JSON.parse(text);
+  throw new SyntaxError(`Stream event is not a JSON object: ${text}`);
+}
+
 /**
  * Parses an SSE-like stream that may be either:
  * - SSE frames with one or more `data:` lines per JSON object
  * - newline-delimited JSON (one JSON object per line)
+ *
+ * Events that are not JSON objects are skipped, or with `strict` throw a
+ * `SyntaxError`.
  */
 export async function* parseJsonEventStream<T>(
   res: Response,
-  opts?: { fallbackErrorMessage?: string },
+  opts?: { fallbackErrorMessage?: string; strict?: boolean },
 ): AsyncIterable<T> {
   if (!res.ok) {
     const text = await res.text().catch(() => "");
@@ -73,10 +83,12 @@ export async function* parseJsonEventStream<T>(
         buf = buf.slice(idx + 1);
         if (skipLF) continue;
 
+        let text: string;
         let parsed: unknown;
         if (idx === 0) {
           if (!dataLines.length) continue;
-          parsed = tryParseJson(dataLines.join("\n"));
+          text = dataLines.join("\n");
+          parsed = tryParseJson(text);
           dataLines.length = 0;
         } else if (line.startsWith("data:")) {
           const data = line.slice("data:".length).trimStart();
@@ -87,13 +99,21 @@ export async function* parseJsonEventStream<T>(
           // Legacy streams send complete objects without blank separators.
           // Once an object spans lines, even a valid JSON fragment belongs to it.
           parsed = tryParseJson(data);
-          if (parsed === undefined && data.startsWith("{")) dataLines.push(data);
+          if (parsed === undefined && data.startsWith("{")) {
+            dataLines.push(data);
+            continue;
+          }
+          text = data;
         } else if (line.startsWith("{")) {
           // execd writes bare JSON objects. Deliver each one immediately.
           dataLines.length = 0;
-          parsed = tryParseJson(line);
+          text = line;
+          parsed = tryParseJson(text);
+        } else {
+          continue;
         }
-        if (parsed) yield parsed as T;
+        if (opts?.strict) yield requireJsonObject(text, parsed) as T;
+        else if (parsed) yield parsed as T;
       }
       if (done) break;
     }

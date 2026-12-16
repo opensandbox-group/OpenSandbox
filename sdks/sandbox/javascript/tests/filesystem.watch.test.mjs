@@ -34,7 +34,7 @@ function createAdapter(sseFetch) {
 
 // Answers a watch the way execd does: one JSON object per event, each
 // followed by a blank line. `tail` is written raw after the events, and
-// `failure` errors the body after them, as a dropped connection does.
+// `failure` errors the body once they are read, as a dropped connection does.
 function serveEvents(events, { tail = "", failure, onRequest, onCancel } = {}) {
   return async (url, init) => {
     onRequest?.(new URL(url), init);
@@ -42,8 +42,10 @@ function serveEvents(events, { tail = "", failure, onRequest, onCancel } = {}) {
     const body = new ReadableStream({
       start(controller) {
         controller.enqueue(new TextEncoder().encode(text));
+        if (!failure && !onCancel) controller.close();
+      },
+      pull(controller) {
         if (failure) controller.error(failure);
-        else if (!onCancel) controller.close();
       },
       cancel: onCancel,
     });
@@ -120,6 +122,7 @@ test("watch throws the error that ended the stream after delivering it", async (
   for (const [error, message] of [
     ["watch: watched directory is no longer available", /watched directory is no longer available/],
     [undefined, /no reason given/],
+    ["", /: no reason given$/],
   ]) {
     const adapter = createAdapter(serveEvents([init, { type: "error", error, timestamp: 2 }]));
 
@@ -140,6 +143,8 @@ test("watch reports a stream that was cut off", async () => {
     ["after init", [init], {}],
     ["after a child was removed", [init, { type: "remove", path: "/workspace/a", timestamp: 2 }], {}],
     ["in the last event", [init], { tail: '{"type":"remove","path":"/work' }],
+    ["in an event before the end", [init], { tail: '{"type":"cre\n\n' + JSON.stringify(rootRemoved) + "\n\n" }],
+    ["by an event that is not an object", [init], { tail: 'data: "oops"\n\n' + JSON.stringify(rootRemoved) + "\n\n" }],
     ["by a dropped connection", [init], { failure: new TypeError("terminated") }],
   ]) {
     const adapter = createAdapter(serveEvents(events, options));
@@ -148,6 +153,44 @@ test("watch reports a stream that was cut off", async () => {
 
     assertWatchError(err, SandboxError.FILESYSTEM_WATCH_INTERRUPTED);
     if (options.failure) assert.equal(err.cause, options.failure, name);
+    if (options.tail) assert.ok(err.cause instanceof SyntaxError, name);
+  }
+});
+
+test("watch does not take a removal without a path for the watched directory", async () => {
+  const adapter = createAdapter(serveEvents([{ type: "init", timestamp: 1 }, { type: "remove", timestamp: 2 }]));
+
+  const { err } = await collect(adapter.watch("/workspace"));
+
+  assertWatchError(err, SandboxError.FILESYSTEM_WATCH_INTERRUPTED);
+});
+
+test("watch ends normally when the connection drops after the watched directory went", async () => {
+  const adapter = createAdapter(serveEvents([init, rootRemoved], { failure: new TypeError("terminated") }));
+
+  const { got, err } = await collect(adapter.watch("/workspace"));
+
+  assert.equal(err, undefined);
+  assert.equal(got.at(-1).type, "remove");
+});
+
+test("aborting a watch stops events already received", async () => {
+  for (const [name, events] of [
+    ["while more are buffered", [init, { type: "create", path: "/workspace/a", timestamp: 2 }, rootRemoved]],
+    ["as the stream ends", [init]],
+  ]) {
+    const controller = new AbortController();
+    const adapter = createAdapter(serveEvents(events));
+
+    const { got, err } = await collect((async function* () {
+      for await (const event of adapter.watch("/workspace", { signal: controller.signal })) {
+        yield event;
+        controller.abort();
+      }
+    })());
+
+    assert.equal(got.length, 1, name);
+    assert.equal(err?.name, "AbortError", name);
   }
 });
 
