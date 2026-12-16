@@ -2605,21 +2605,25 @@ def test_pause_sandbox_pauses_main_before_egress_sidecar():
     assert events == ["main.pause", "sidecar.pause"]
 
 
-@pytest.mark.parametrize("outcome", ["not_applied", "applied", "late", "retry_response_lost"])
+@pytest.mark.parametrize("outcome", ["not_sent", "applied", "already_paused", "retry_response_lost"])
 def test_pause_sandbox_reconciles_interrupted_sidecar_by_id(outcome):
     service = DockerSandboxService(config=_app_config())
     main = _lifecycle_container("main-id", running=True, paused=False, egress_expected=True)
     sidecar = _lifecycle_container("side-id", running=True, paused=False)
     main.pause.side_effect = lambda: main.attrs["State"].update(Paused=True)
-    sidecar.pause.side_effect = requests.exceptions.ConnectionError("disconnected")
+    sidecar.pause.side_effect = (
+        requests.exceptions.ConnectionError("response lost")
+        if outcome == "applied"
+        else requests.exceptions.ConnectTimeout("not sent")
+    )
     # The original SDK sidecar object still has its pre-pause inspect data.
     fresh = _lifecycle_container("side-id", running=True, paused=outcome == "applied")
 
     def retry():
         fresh.attrs["State"]["Paused"] = True
-        if outcome == "late":
+        if outcome == "already_paused":
             raise APIError(
-                "late completion", response=MagicMock(status_code=409),
+                "already paused", response=MagicMock(status_code=409),
                 explanation="container side-id is already paused",
             )
         if outcome == "retry_response_lost":
@@ -2667,7 +2671,7 @@ def test_interrupted_pause_fails_closed_and_retries_only_unfinished_sidecar(faul
     first = _lifecycle_container("first", running=True, paused=False)
     first.pause.side_effect = lambda: first.attrs["State"].update(Paused=True)
     last = _lifecycle_container("last", running=True, paused=False)
-    last.pause.side_effect = requests.exceptions.ReadTimeout("lost response")
+    last.pause.side_effect = requests.exceptions.ConnectTimeout("not sent")
     fresh = _lifecycle_container("last", running=True, paused=False)
     fresh.pause.side_effect = lambda: fresh.attrs["State"].update(Paused=True)
     containers = {"main": main, "previous": previous, "first": first, "last": fresh}
@@ -2686,7 +2690,7 @@ def test_interrupted_pause_fails_closed_and_retries_only_unfinished_sidecar(faul
     elif fault == "restarting":
         fresh.attrs["State"]["Restarting"] = True
     elif fault == "retry":
-        fresh.pause.side_effect = requests.exceptions.ConnectionError("still offline")
+        fresh.pause.side_effect = requests.exceptions.ConnectTimeout("still offline")
     elif fault == "no_effect":
         fresh.pause.side_effect = None
 
@@ -2705,7 +2709,9 @@ def test_interrupted_pause_fails_closed_and_retries_only_unfinished_sidecar(faul
         with pytest.raises(HTTPException) as failure:
             service.pause_sandbox("sandbox-id")
         assert failure.value.status_code == 500
-        assert failure.value.detail["code"] == SandboxErrorCodes.SANDBOX_PAUSE_FAILED
+        detail = failure.value.detail
+        assert isinstance(detail, dict)
+        assert cast(dict[str, Any], detail)["code"] == SandboxErrorCodes.SANDBOX_PAUSE_FAILED
         assert fresh.pause.call_count == (1 if fault in ("retry", "no_effect") else 0)
         containers["previous"].pause.assert_not_called()
         paused_at = service._metadata_store.get_transition_time("sandbox-id", "Paused")
@@ -2739,13 +2745,83 @@ def test_interrupted_pause_fails_closed_and_retries_only_unfinished_sidecar(faul
         container.unpause.assert_not_called()
 
 
-@pytest.mark.parametrize("operation", ["resume", "delete"])
-def test_interrupted_pause_is_forgotten_after_resume_or_removal(operation):
+@pytest.mark.parametrize("timeout_on_retry", [False, True])
+def test_unconfirmed_sidecar_pause_blocks_resume_until_late_completion(timeout_on_retry):
+    service = DockerSandboxService(config=_app_config())
+    main = _lifecycle_container("main", running=True, paused=False, egress_expected=True)
+    sidecar = _lifecycle_container("side", running=True, paused=False)
+    main.pause.side_effect = lambda: main.attrs["State"].update(Paused=True)
+    main.unpause.side_effect = lambda: main.attrs["State"].update(Paused=False)
+    sidecar.unpause.side_effect = lambda: sidecar.attrs["State"].update(Paused=False)
+    outstanding = False
+
+    def pause():
+        nonlocal outstanding
+        if timeout_on_retry and sidecar.pause.call_count == 1:
+            raise requests.exceptions.ConnectTimeout("not sent")
+        if outstanding:
+            # A second send could see the first pause complete and mistake it for its own.
+            sidecar.attrs["State"]["Paused"] = True
+        outstanding = True
+        raise requests.exceptions.ReadTimeout("daemon still processing")
+
+    sidecar.pause.side_effect = pause
+    with (
+        patch.object(service, "_get_container_by_sandbox_id", return_value=main),
+        patch.object(service, "_get_egress_sidecars", return_value=[sidecar]),
+        patch.object(
+            service.docker_client.containers, "get",
+            side_effect={"main": main, "side": sidecar}.__getitem__,
+        ),
+    ):
+        for _ in range(2):
+            with pytest.raises(HTTPException) as failure:
+                service.pause_sandbox("sandbox-id")
+            assert failure.value.status_code == 500
+        with pytest.raises(HTTPException) as blocked:
+            service.resume_sandbox("sandbox-id")
+        assert blocked.value.status_code == 500
+        detail = blocked.value.detail
+        assert isinstance(detail, dict)
+        assert cast(dict[str, Any], detail)["code"] == SandboxErrorCodes.SANDBOX_RESUME_FAILED
+        assert sidecar.pause.call_count == (2 if timeout_on_retry else 1)
+        main.unpause.assert_not_called()
+        sidecar.unpause.assert_not_called()
+        assert "sandbox-id" in service._pending_sidecar_pauses
+
+        # A paused replacement does not confirm the request sent to the original ID.
+        replacement = _lifecycle_container("replacement", running=True, paused=True)
+        with patch.object(service, "_get_egress_sidecars", return_value=[replacement]):
+            with pytest.raises(HTTPException) as mismatch:
+                service.resume_sandbox("sandbox-id")
+            assert mismatch.value.status_code == 500
+            replacement.unpause.assert_not_called()
+            main.unpause.assert_not_called()
+
+        # Docker only commits the outstanding pause after the resume attempt.
+        assert outstanding
+        sidecar.attrs["State"]["Paused"] = True
+        assert main.attrs["State"]["Paused"] and sidecar.attrs["State"]["Paused"]
+        service.resume_sandbox("sandbox-id")
+
+    assert "sandbox-id" not in service._pending_sidecar_pauses
+    assert not main.attrs["State"]["Paused"] and not sidecar.attrs["State"]["Paused"]
+
+
+@pytest.mark.parametrize(
+    "operation,error",
+    [
+        ("resume", requests.exceptions.ConnectTimeout),
+        ("delete", requests.exceptions.ConnectTimeout),
+        ("delete", requests.exceptions.ConnectionError),
+    ],
+)
+def test_interrupted_pause_is_forgotten_after_safe_resume_or_removal(operation, error):
     service = DockerSandboxService(config=_app_config())
     main = _lifecycle_container("main", running=True, paused=False, egress_expected=True)
     main.pause.side_effect = lambda: main.attrs["State"].update(Paused=True)
     sidecar = _lifecycle_container("side", running=True, paused=False)
-    sidecar.pause.side_effect = requests.exceptions.ConnectionError("lost response")
+    sidecar.pause.side_effect = error("connection interrupted")
 
     with (
         patch.object(service, "_get_container_by_sandbox_id", return_value=main),

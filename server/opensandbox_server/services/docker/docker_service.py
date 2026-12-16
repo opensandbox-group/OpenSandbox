@@ -64,6 +64,7 @@ from opensandbox_server.services.docker.networking import (
     EGRESS_SIDECAR_LABEL,
     HOST_NETWORK_MODE,
     DockerNetworkingMixin,
+    PendingSidecarPause,
 )
 from opensandbox_server.services.docker.container_ops import DockerContainerOpsMixin
 from opensandbox_server.services.docker.metadata import DockerMetadataStore
@@ -1379,11 +1380,11 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             pending = self._pending_sidecar_pauses.get(sandbox_id)
             if (
                 pending is not None
-                and pending[0] == container.id
+                and pending.main_id == container.id
                 and state.get("Running")
                 and state.get("Paused")
             ):
-                if self._reconcile_sidecar_pause(sandbox_id, *pending):
+                if self._reconcile_sidecar_pause(sandbox_id, pending):
                     return
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -1407,7 +1408,10 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 },
             ) from exc
 
+        main_id = container.id
         try:
+            if not main_id:
+                raise DockerException("Cannot track a pause without the sandbox container ID.")
             with self._docker_operation("pause sandbox container", sandbox_id):
                 container.pause()
         except DockerException as exc:
@@ -1444,8 +1448,15 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     raise DockerException(
                         f"Egress sidecar {sidecar.id} is not in a running state."
                     )
-                with self._docker_operation("pause egress sidecar", sandbox_id):
-                    sidecar.pause()
+                try:
+                    with self._docker_operation("pause egress sidecar", sandbox_id):
+                        sidecar.pause()
+                except _PAUSE_TRANSPORT_ERRORS as exc:
+                    pending = PendingSidecarPause(main_id, was_paused)
+                    pending.record_interruption(sidecar.id, exc)
+                    self._pending_sidecar_pauses[sandbox_id] = pending
+                    self._reconcile_sidecar_pause(sandbox_id, pending)
+                    return
                 paused_sidecars.append(sidecar)
         except DockerException as exc:
             rollback_errors: list[str] = []
@@ -1480,49 +1491,51 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     "message": message,
                 },
             ) from exc
-        except _PAUSE_TRANSPORT_ERRORS:
-            # A lost response does not tell us whether the daemon applied the pause.
-            # Never unpause the main container while that operation may still complete.
-            self._pending_sidecar_pauses[sandbox_id] = (container.id, was_paused)
-            self._reconcile_sidecar_pause(sandbox_id, container.id, was_paused)
+
+    @staticmethod
+    def _confirmed_pause_state(container: Any) -> bool | None:
+        state = container.attrs.get("State") or {}
+        paused = state.get("Paused")
+        expected = "paused" if paused else "running"
+        if (
+            state.get("Running") is not True
+            or not isinstance(paused, bool)
+            or state.get("Restarting")
+            or state.get("Dead")
+            or state.get("Status", expected) != expected
+        ):
+            return None
+        return paused
 
     def _reconcile_sidecar_pause(
-        self, sandbox_id: str, main_id: str, was_paused: dict[str, bool],
+        self, sandbox_id: str, pending: PendingSidecarPause,
     ) -> bool:
         """Finish a pause under the lifecycle lock. False means it was already complete."""
 
         def inspect_original(container_id: str):
             current = self.docker_client.containers.get(container_id)
-            state = current.attrs.get("State") or {}
-            paused = state.get("Paused")
-            expected = "paused" if paused else "running"
-            if (
-                current.id != container_id
-                or state.get("Running") is not True
-                or not isinstance(paused, bool)
-                or state.get("Restarting")
-                or state.get("Dead")
-                or state.get("Status", expected) != expected
-            ):
+            if current.id != container_id or self._confirmed_pause_state(current) is None:
                 raise DockerException(f"Cannot confirm state of container {container_id}.")
             return current
 
         def running_sidecars() -> list[Any]:
-            if not inspect_original(main_id).attrs["State"]["Paused"]:
+            if not inspect_original(pending.main_id).attrs["State"]["Paused"]:
                 raise DockerException("Sandbox is no longer paused.")
             running = []
-            for sidecar_id, previously_paused in was_paused.items():
+            for sidecar_id, previously_paused in pending.was_paused.items():
                 sidecar = inspect_original(sidecar_id)
                 if sidecar.attrs["State"]["Paused"]:
                     continue
+                if sidecar_id == pending.unconfirmed_id:
+                    raise DockerException(f"Pause of sidecar {sidecar_id} is still unconfirmed.")
                 if previously_paused:
                     raise DockerException(f"Previously paused sidecar {sidecar_id} changed state.")
                 running.append(sidecar)
             return running
 
         try:
-            # One forward retry only. The first pause may finish between inspect
-            # and retry, so verify even an "already paused" response.
+            # Never send a second pause while the first might still execute.
+            # Verify the batch even after an "already paused" response.
             running = running_sidecars()
             for sidecar in running:
                 try:
@@ -1534,7 +1547,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                         or "already paused" not in (exc.explanation or "").lower()
                     ):
                         raise
-                except _PAUSE_TRANSPORT_ERRORS:
+                except _PAUSE_TRANSPORT_ERRORS as exc:
+                    pending.record_interruption(sidecar.id, exc)
                     break
             if running and running_sidecars():
                 raise DockerException("Egress sidecar still running after pause retry.")
@@ -1588,6 +1602,23 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     "message": "The expected egress sidecar was not found; sandbox remains paused.",
                 },
             )
+
+        pending = self._pending_sidecar_pauses.get(sandbox_id)
+        if pending and pending.unconfirmed_id is not None:
+            # An inspect showing Running cannot rule out a late pause. Wait for
+            # the one outstanding operation on the original sidecar to take effect.
+            if pending.main_id != container.id or not any(
+                sidecar.id == pending.unconfirmed_id and self._confirmed_pause_state(sidecar) is True
+                for sidecar in sidecars
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail={
+                        "code": SandboxErrorCodes.SANDBOX_RESUME_FAILED,
+                        "message": "Egress sidecar pause is unconfirmed; sandbox remains paused.",
+                    },
+                )
+            pending.unconfirmed_id = None
 
         resumed_sidecars: list[Any] = []
         resuming_main = False
