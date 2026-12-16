@@ -235,8 +235,14 @@ func (a *Applier) StartConnectionRefresh(ctx context.Context, sandboxMir func(co
 	})
 }
 
+// A fresh lease state is allocated after a binding is retired or its leases are cleared.
+type refreshCandidate struct {
+	s     subject.Subject
+	state *refreshState
+}
+
 type subjectRefreshPlan struct {
-	s   subject.Subject
+	refreshCandidate
 	ips []nftables.ResolvedIP
 }
 
@@ -257,9 +263,11 @@ func (a *Applier) refreshTick(ctx context.Context) {
 		a.mu.Unlock()
 		return
 	}
-	candidates := make([]subject.Subject, 0, len(a.states))
-	for s := range a.states {
-		candidates = append(candidates, s)
+	candidates := make([]refreshCandidate, 0, len(a.states))
+	for s, st := range a.states {
+		if _, isolated := a.quarantined[s]; st != nil && !isolated {
+			candidates = append(candidates, refreshCandidate{s: s, state: st})
+		}
 	}
 	srcIdx := a.buildSrcIndexLocked()
 	sandboxMir := a.sandboxMir
@@ -274,8 +282,10 @@ func (a *Applier) refreshTick(ctx context.Context) {
 		// No trustworthy activity data: drop the previous-activity set so no
 		// stale "was active" state keeps leases alive beyond their expiry.
 		a.mu.Lock()
-		for _, st := range a.states {
-			st.prev = make(map[netip.Addr]struct{})
+		for _, c := range candidates {
+			if a.states[c.s] == c.state {
+				c.state.prev = make(map[netip.Addr]struct{})
+			}
 		}
 		a.mu.Unlock()
 		log.Warnf("fastsandboxnft: conntrack read failed, skipping refresh: %v", err)
@@ -319,18 +329,32 @@ func (a *Applier) refreshTick(ctx context.Context) {
 		return
 	}
 	for _, p := range plans {
-		if err := sandboxMir(ctx, p.s, p.ips); err != nil {
-			log.Warnf("fastsandboxnft: sandbox mirror refresh for subject %s failed: %v", p.s, err)
-			a.markPendingRedelivery(p.s, p.ips)
+		a.mu.Lock()
+		current := a.states[p.s] == p.state
+		a.mu.Unlock()
+		if !current {
 			continue
 		}
-		a.clearPending(p.s, p.ips)
+		err := sandboxMir(ctx, p.s, p.ips)
+		if err != nil {
+			log.Warnf("fastsandboxnft: sandbox mirror refresh for subject %s failed: %v", p.s, err)
+		}
+		a.mu.Lock()
+		// The callback can outlive this binding, even if the Subject is already active again.
+		if a.states[p.s] == p.state {
+			if err != nil {
+				a.markPendingLocked(p.s, p.ips)
+			} else {
+				a.clearPendingLocked(p.s, p.ips)
+			}
+		}
+		a.mu.Unlock()
 	}
 }
 
 func (a *Applier) runOneRefreshChunk(
 	ctx context.Context,
-	candidates []subject.Subject,
+	candidates []refreshCandidate,
 	idx *int,
 	activeBySubject map[subject.Subject]map[netip.Addr]struct{},
 	now time.Time,
@@ -355,12 +379,13 @@ func (a *Applier) runOneRefreshChunk(
 		batchCompiled = true
 	)
 	for *idx < len(candidates) {
-		s := candidates[*idx]
+		candidate := candidates[*idx]
+		s := candidate.s
 		inst, ok := a.subjects[s]
 		st := a.states[s]
 		// Skip subjects removed, reset to deny-first, or cleared by an
 		// always-rules reload since the candidate snapshot was taken.
-		if !ok || inst.pol == nil || st == nil {
+		if !ok || inst.pol == nil || st != candidate.state {
 			*idx++
 			continue
 		}
@@ -386,7 +411,7 @@ func (a *Applier) runOneRefreshChunk(
 			batchBytes += fragBytes
 		}
 		st.applyPlan(planned, now)
-		chunkPlans = append(chunkPlans, subjectRefreshPlan{s: s, ips: planned.ips})
+		chunkPlans = append(chunkPlans, subjectRefreshPlan{refreshCandidate: candidate, ips: planned.ips})
 		b.WriteString(frag)
 		*idx++
 	}
@@ -453,14 +478,6 @@ func bucketActive(entries []conntrackEntry, srcIdx map[netip.Addr]subject.Subjec
 	return out
 }
 
-// markPendingRedelivery records IPs whose sandbox mirror delivery failed, so
-// the next tick re-adds them unconditionally.
-func (a *Applier) markPendingRedelivery(s subject.Subject, ips []nftables.ResolvedIP) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.markPendingLocked(s, ips)
-}
-
 func (a *Applier) markPendingLocked(s subject.Subject, ips []nftables.ResolvedIP) {
 	inst, ok := a.subjects[s]
 	if !ok || inst.pol == nil {
@@ -476,13 +493,6 @@ func (a *Applier) markPendingLocked(s subject.Subject, ips []nftables.ResolvedIP
 	for _, r := range ips {
 		st.pending[r.Addr.Unmap()] = struct{}{}
 	}
-}
-
-// clearPending drops IPs from the pending set after delivery succeeded.
-func (a *Applier) clearPending(s subject.Subject, ips []nftables.ResolvedIP) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.clearPendingLocked(s, ips)
 }
 
 func (a *Applier) clearPendingLocked(s subject.Subject, ips []nftables.ResolvedIP) {
