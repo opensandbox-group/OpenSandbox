@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1125,14 +1126,18 @@ func TestGetMetrics(t *testing.T) {
 	require.Equal(t, want, *got)
 }
 
-func TestGetMetricsWithThrottling(t *testing.T) {
-	// Keep an unkeyed literal to catch changes to the original Metrics shape.
+func TestGetMetricsWithPressureAndLegacyTypes(t *testing.T) {
+	// Keep unkeyed literals to catch changes to both original Metrics shapes.
 	want := Metrics{4, 25.5, 8192, 4096, 123}
+	zero, workloadTime := int64(0), int64(2800)
+	wantThrottling := MetricsWithThrottling{want, &zero, nil, nil, &workloadTime}
+	var requests atomic.Int32
 	_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
 		if r.URL.Path != "/metrics" {
 			t.Errorf("got path %q, want /metrics", r.URL.Path)
 		}
-		_, _ = w.Write([]byte(`{"cpu_count":4,"cpu_used_pct":25.5,"mem_total_mib":8192,"mem_used_mib":4096,"timestamp":123,"cpu_nr_throttled":0,"workload_cpu_throttled_usec":2800}`))
+		_, _ = w.Write([]byte(`{"cpu_count":4,"cpu_used_pct":25.5,"mem_total_mib":8192,"mem_used_mib":4096,"timestamp":123,"cpu_nr_throttled":0,"workload_cpu_throttled_usec":2800,"cpu_some_pressure_avg10":0,"io_full_pressure_avg10":7.25}`))
 	})
 	legacy, err := client.GetMetrics(context.Background())
 	require.NoError(t, err)
@@ -1141,13 +1146,17 @@ func TestGetMetricsWithThrottling(t *testing.T) {
 	sandbox := &Sandbox{execd: client}
 	got, err := sandbox.GetMetricsWithThrottling(context.Background())
 	require.NoError(t, err)
-	var basePeriods int64
-	workloadTime := int64(2800)
-	require.Equal(t, MetricsWithThrottling{
-		Metrics:                  want,
-		CPUNrThrottled:           &basePeriods,
-		WorkloadCPUThrottledUsec: &workloadTime,
-	}, *got)
+	require.Equal(t, wantThrottling, *got)
+
+	pressure, err := sandbox.GetMetricsWithPressure(context.Background())
+	require.NoError(t, err)
+	cpuPressure, ioPressure := 0.0, 7.25
+	require.Equal(t, MetricsWithPressure{
+		MetricsWithThrottling: wantThrottling,
+		CPUSomePressureAvg10:  &cpuPressure,
+		IOFullPressureAvg10:   &ioPressure,
+	}, *pressure)
+	require.Equal(t, int32(3), requests.Load())
 }
 
 func TestStreamSSE(t *testing.T) {

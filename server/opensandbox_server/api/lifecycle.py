@@ -14,7 +14,7 @@
 
 from typing import List, Optional
 
-from fastapi import APIRouter, Body, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, Body, Header, HTTPException, Query, Request, status
 from fastapi.responses import Response
 
 from opensandbox_server.extensions import validate_extensions, validate_renew_policy_conflict
@@ -33,6 +33,7 @@ from opensandbox_server.api.schema import (
     PatchSandboxMetadataRequest,
     RenewSandboxExpirationRequest,
     RenewSandboxExpirationResponse,
+    ResumeSandboxRequest,
     Sandbox,
     SandboxFilter,
     Snapshot,
@@ -46,7 +47,16 @@ from opensandbox_server.services.constants import (
     SandboxErrorCodes,
 )
 from opensandbox_server.services.factory import create_sandbox_service
-from opensandbox_server.services.snapshot_restore import resolve_sandbox_image_from_request
+from opensandbox_server.services.lifecycle_history import (
+    load_sandbox_for_history_delete,
+    schedule_lifecycle_history_create,
+    schedule_lifecycle_history_delete,
+    schedule_lifecycle_history_metadata,
+)
+from opensandbox_server.services.snapshot_restore import (
+    resolve_sandbox_image_from_request,
+    snapshot_restore_inflight,
+)
 from opensandbox_server.services.snapshot_service import create_snapshot_service
 from opensandbox_server.services.validators import normalize_network_policy_actions
 
@@ -86,6 +96,7 @@ snapshot_service.start_background_sync()
 )
 async def create_sandbox(
     request: CreateSandboxRequest,
+    background_tasks: BackgroundTasks,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
 ) -> CreateSandboxResponse:
     """Create a sandbox from an image, snapshot, template, or configured pool."""
@@ -94,9 +105,12 @@ async def create_sandbox(
     normalize_network_policy_actions(request.network_policy)
     # Resolve snapshotId before backend routing: the owning backend recorded
     # on the snapshot row selects the fsb vs pod backend for restores.
-    if not (request.template_id or "").strip():
-        request = await resolve_sandbox_image_from_request(request)
-    return await sandbox_service.create_sandbox(request)
+    with snapshot_restore_inflight(request.snapshot_id, template_id=request.template_id):
+        if not (request.template_id or "").strip():
+            request = await resolve_sandbox_image_from_request(request)
+        response = await sandbox_service.create_sandbox(request)
+    schedule_lifecycle_history_create(background_tasks, request, response)
+    return response
 
 
 @router.get(
@@ -190,6 +204,7 @@ def get_sandbox(
 )
 def patch_sandbox_metadata(
     sandbox_id: str,
+    background_tasks: BackgroundTasks,
     patch: PatchSandboxMetadataRequest = Body(...),
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
 ) -> Sandbox:
@@ -201,7 +216,9 @@ def patch_sandbox_metadata(
     so a concurrent PATCH may revert a value another PATCH changed or resurrect a key it deleted;
     a PATCH on an fsb sandbox sends only its own keys, fenced by the sandbox UID and generation.
     """
-    return sandbox_service.patch_sandbox_metadata(sandbox_id, patch)
+    sandbox = sandbox_service.patch_sandbox_metadata(sandbox_id, patch)
+    schedule_lifecycle_history_metadata(background_tasks, sandbox)
+    return sandbox
 
 
 @router.delete(
@@ -218,6 +235,7 @@ def patch_sandbox_metadata(
 )
 def delete_sandbox(
     sandbox_id: str,
+    background_tasks: BackgroundTasks,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
 ) -> Response:
     """
@@ -234,7 +252,11 @@ def delete_sandbox(
     currently no API operation that confirms execution termination; see
     issue #2396.
     """
+    final_sandbox = load_sandbox_for_history_delete(
+        lambda: sandbox_service.get_sandbox(sandbox_id)
+    )
     sandbox_service.delete_sandbox(sandbox_id)
+    schedule_lifecycle_history_delete(background_tasks, sandbox_id, final_sandbox)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -271,6 +293,7 @@ def pause_sandbox(
     status_code=status.HTTP_202_ACCEPTED,
     responses={
         202: {"description": "Resume operation accepted"},
+        400: {"model": ErrorResponse, "description": "The request is invalid or an explicit resume timeout is unsupported"},
         401: {"model": ErrorResponse, "description": "Authentication credentials are missing or invalid"},
         403: {"model": ErrorResponse, "description": "The authenticated user lacks permission for this operation"},
         404: {"model": ErrorResponse, "description": "The requested resource does not exist"},
@@ -291,14 +314,25 @@ def pause_sandbox(
 )
 def resume_sandbox(
     sandbox_id: str,
+    request: ResumeSandboxRequest | None = Body(None),
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
 ) -> Response:
     """
-    Resume a paused sandbox.
+    Resume a sandbox.
 
-    Resumes execution of a paused sandbox.
-    Poll GET /sandboxes/{sandboxId} to track state transition through Resuming and eventually Running.
+    Resume execution of a paused sandbox. An explicit retry is also accepted for
+    a Kubernetes BatchSandbox in Failed with ResumeFailed=True and no terminal Pod failure.
+    Other Failed sandboxes return 409 Conflict.
+    Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
     """
+    if request is not None and request.timeout is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": SandboxErrorCodes.API_NOT_SUPPORTED,
+                "message": "Setting a timeout on resume is not supported. Omit timeout or set it to null.",
+            },
+        )
     sandbox_service.resume_sandbox(sandbox_id)
     return Response(status_code=status.HTTP_202_ACCEPTED)
 

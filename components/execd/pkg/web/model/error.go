@@ -28,6 +28,7 @@ const (
 	ErrorCodeContextNotFound     ErrorCode = "CONTEXT_NOT_FOUND"
 	ErrorCodeNotSupported        ErrorCode = "NOT_SUPPORTED"
 	ErrorCodeServiceUnavailable  ErrorCode = "SERVICE_UNAVAILABLE"
+	ErrorCodeTooManyRequests     ErrorCode = "TOO_MANY_REQUESTS"
 	ErrorCodeSessionNotFound     ErrorCode = "SESSION_NOT_FOUND"
 	ErrorCodeCommandNotFound     ErrorCode = "COMMAND_NOT_FOUND"
 	ErrorCodeAlreadyInitialized  ErrorCode = "ALREADY_INITIALIZED"

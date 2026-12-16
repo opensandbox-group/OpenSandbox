@@ -1072,3 +1072,90 @@ func TestIsolatedUploadFileReturnsBadRequestForDirectory(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, info.IsDir(), "directory replaced")
 }
+
+// Options the caller got wrong are a bad request, not a server fault, even
+// when their message matches none of the strings classifyIsolatedCreateError
+// knows.
+func TestCreateIsolatedSession_InvalidOptionsAreBadRequest(t *testing.T) {
+	allowed, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	srcA := filepath.Join(allowed, "a")
+	srcB := filepath.Join(allowed, "b")
+	require.NoError(t, os.Mkdir(srcA, 0o755))
+	require.NoError(t, os.Mkdir(srcB, 0o755))
+	file := filepath.Join(allowed, "file")
+	require.NoError(t, os.WriteFile(file, []byte("x"), 0o644))
+
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:       t.TempDir(),
+			UpperMaxBytes:   8 << 30,
+			AllowedWritable: []string{allowed},
+		},
+	)
+	require.NoError(t, err)
+	t.Cleanup(runner.StopGC)
+
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	tests := []struct {
+		name string
+		opts runtime.IsolatedSessionOptions
+	}{
+		{
+			name: "duplicate_bind_destination",
+			opts: runtime.IsolatedSessionOptions{
+				Overlays: []runtime.IsolatedOverlayOptions{{Path: workspace, Mode: "rw"}},
+				Binds: []isolation.BindMount{
+					{Source: srcA, Dest: "/mnt/x"},
+					{Source: srcB, Dest: "/mnt/x"},
+				},
+			},
+		},
+		{
+			name: "workspace_is_a_file",
+			opts: runtime.IsolatedSessionOptions{
+				Overlays: []runtime.IsolatedOverlayOptions{{Path: filepath.Join(file, "ws"), Mode: "rw"}},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := tt.opts
+			_, err := runner.CreateIsolatedSession(&opts)
+			require.Error(t, err)
+			status, _ := classifyIsolatedCreateError(err)
+			require.Equal(t, http.StatusBadRequest, status, err.Error())
+		})
+	}
+}
+
+// A workspace the server fails to create for its own reasons (here a parent it
+// may not write; a full disk or EIO goes the same way) stays a server error,
+// since the same request can succeed once the filesystem recovers.
+func TestCreateIsolatedSession_WorkspaceCreateFailureIsServerError(t *testing.T) {
+	if os.Geteuid() <= 0 { // root ignores the mode; Windows reports -1
+		t.Skip("needs a non-root Unix user for the permission failure")
+	}
+	parent := t.TempDir()
+	require.NoError(t, os.Chmod(parent, 0o555))
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
+
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{UpperRoot: t.TempDir(), UpperMaxBytes: 8 << 30},
+	)
+	require.NoError(t, err)
+	t.Cleanup(runner.StopGC)
+
+	_, err = runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+		Overlays: []runtime.IsolatedOverlayOptions{{Path: filepath.Join(parent, "ws"), Mode: "rw"}},
+	})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, runtime.ErrInvalidIsolatedSessionOptions)
+	status, _ := classifyIsolatedCreateError(err)
+	require.Equal(t, http.StatusInternalServerError, status, err.Error())
+}

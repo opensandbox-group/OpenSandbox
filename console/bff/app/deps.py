@@ -19,7 +19,7 @@ from typing import Annotated
 from fastapi import Depends, HTTPException, Request, status
 
 from app.config import Settings, get_settings
-from app.session import decode_session
+from app.session import decode_session, session_credential_is_current
 
 
 def get_session_payload(
@@ -38,7 +38,7 @@ def get_session_payload(
             detail={"code": "UNAUTHORIZED", "message": "Session required"},
         )
     payload = decode_session(settings, cookie)
-    if payload is None:
+    if payload is None or not session_credential_is_current(settings, payload):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"code": "UNAUTHORIZED", "message": "Invalid or expired session"},

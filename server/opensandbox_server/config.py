@@ -1210,19 +1210,68 @@ class EgressUpstreamProxyConfig(BaseModel):
         return name
 
 
+_DEPRECATED_SCAN_DETECTION_FIELDS = frozenset(
+    {
+        "sample_rate",
+        "canary_cidr_hits",
+        "canary_port_hosts",
+        "port_fanout",
+        "ip_fanout",
+    }
+)
+_SCAN_THRESHOLD_DEPRECATION_MSG = (
+    "Deprecated in 1.3.2 and scheduled for removal in 1.4.0; omit to use built-in defaults."
+)
+
+
 class EgressScanConfig(BaseModel):
     """Administrator-owned scan detection and containment configuration."""
 
     mode: Literal["off", "detect", "quarantine"] = "off"
-    sample_rate: int = Field(default=20, ge=1, le=1000)
+    sample_rate: int = Field(
+        default=20,
+        ge=1,
+        le=1000,
+        description=_SCAN_THRESHOLD_DEPRECATION_MSG,
+        json_schema_extra={"deprecated": True},
+    )
     canary_cidrs: list[str] = Field(default_factory=lambda: ["169.254.169.254/32", "fd00:ec2::254/128"], max_length=64)
     canary_ports: list[int] = Field(default_factory=lambda: [22, 2375, 2376, 2379, 6443, 10250], max_length=256)
-    canary_cidr_hits: int = Field(default=5, ge=1, le=4096)
-    canary_port_hosts: int = Field(default=3, ge=1, le=4096)
-    port_fanout: int = Field(default=16, ge=1, le=4096)
-    ip_fanout: int = Field(default=32, ge=1, le=4096)
+    canary_cidr_hits: int = Field(
+        default=5,
+        ge=1,
+        le=4096,
+        description=_SCAN_THRESHOLD_DEPRECATION_MSG,
+        json_schema_extra={"deprecated": True},
+    )
+    canary_port_hosts: int = Field(
+        default=3,
+        ge=1,
+        le=4096,
+        description=_SCAN_THRESHOLD_DEPRECATION_MSG,
+        json_schema_extra={"deprecated": True},
+    )
+    port_fanout: int = Field(
+        default=16,
+        ge=1,
+        le=4096,
+        description=_SCAN_THRESHOLD_DEPRECATION_MSG,
+        json_schema_extra={"deprecated": True},
+    )
+    ip_fanout: int = Field(
+        default=32,
+        ge=1,
+        le=4096,
+        description=_SCAN_THRESHOLD_DEPRECATION_MSG,
+        json_schema_extra={"deprecated": True},
+    )
     allow_ingress_ports: list[int] = Field(default_factory=list, max_length=63)
     webhook: Optional[str] = None
+
+    def deprecated_fields_used(self) -> list[str]:
+        # Check model_fields_set rather than comparing values so explicit
+        # config.toml entries matching defaults still emit a migration warning.
+        return sorted(_DEPRECATED_SCAN_DETECTION_FIELDS & self.model_fields_set)
 
     @field_validator("canary_cidrs")
     @classmethod
@@ -1742,6 +1791,16 @@ class PostgreSQLStoreConfig(BaseModel):
         return self
 
 
+class LifecycleHistoryConfig(BaseModel):
+    enabled: bool = Field(
+        default=False,
+        description=(
+            "When true with store.type=postgresql, persist sandbox create/delete to "
+            "sandbox_lifecycle_history for Console history (async, best-effort)."
+        ),
+    )
+
+
 class StoreConfig(BaseModel):
     type: Literal["sqlite", "postgresql"] = Field(
         default="sqlite",
@@ -1759,6 +1818,10 @@ class StoreConfig(BaseModel):
         default_factory=PostgreSQLStoreConfig,
         description="PostgreSQL settings used when store.type is 'postgresql'.",
     )
+    lifecycle_history: LifecycleHistoryConfig = Field(
+        default_factory=LifecycleHistoryConfig,
+        description="Optional sandbox lifecycle history rows (PostgreSQL only).",
+    )
 
     @model_validator(mode="after")
     def require_postgresql_dsn(self) -> "StoreConfig":
@@ -1769,6 +1832,14 @@ class StoreConfig(BaseModel):
             raise ValueError(
                 "store.postgresql.dsn or "
                 f"{POSTGRESQL_DSN_ENV_VAR} must be set when store.type is 'postgresql'."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def require_postgresql_for_lifecycle_history(self) -> "StoreConfig":
+        if self.lifecycle_history.enabled and self.type != "postgresql":
+            raise ValueError(
+                "store.lifecycle_history.enabled requires store.type = 'postgresql'"
             )
         return self
 
@@ -1954,6 +2025,7 @@ class AppConfig(BaseModel):
 
 _config: AppConfig | None = None
 _config_path: Path | None = None
+_last_warned_scan_deprecations: tuple[Path, tuple[str, ...]] | None = None
 
 
 def _resolve_config_path(path: str | Path | None = None) -> Path:
@@ -2043,9 +2115,36 @@ def _apply_secure_access_env_overrides(config: AppConfig) -> None:
     )
 
 
+def _warn_deprecated_scan_detection_fields(resolved_path: Path, config: AppConfig) -> None:
+    global _last_warned_scan_deprecations
+    deprecated_used = (
+        tuple(config.egress.scan_detection.deprecated_fields_used())
+        if config.egress is not None
+        else ()
+    )
+    if not deprecated_used:
+        _last_warned_scan_deprecations = None
+        return
+    # CLI startup calls load_config() before uvicorn imports main.py, which calls
+    # load_config() again in the same process; suppress duplicate warnings for the
+    # same config file and deprecated key set.
+    key = (resolved_path, deprecated_used)
+    if key == _last_warned_scan_deprecations:
+        return
+    _last_warned_scan_deprecations = key
+    logger.warning(
+        "[egress.scan_detection] field(s) %s are deprecated in 1.3.2 and will be "
+        "removed in 1.4.0; omit them to use built-in defaults.",
+        ", ".join(deprecated_used),
+    )
+
+
 def load_config(path: str | Path | None = None) -> AppConfig:
     """Load configuration from TOML file and store it globally."""
-    global _config, _config_path
+    global _config, _config_path, _last_warned_scan_deprecations
+
+    if _config is None:
+        _last_warned_scan_deprecations = None
 
     resolved_path = _resolve_config_path(path)
     raw_data = _load_toml_data(resolved_path)
@@ -2059,6 +2158,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
 
     _apply_env_overrides(_config)
     _config_path = resolved_path
+    _warn_deprecated_scan_detection_fields(resolved_path, _config)
     return _config
 
 

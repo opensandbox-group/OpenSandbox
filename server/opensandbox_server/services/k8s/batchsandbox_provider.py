@@ -300,7 +300,7 @@ class BatchSandboxProvider(WorkloadProvider):
 
     def validate_create_request(
         self, request: CreateSandboxRequest, namespace: str
-    ) -> None:
+    ) -> dict[str, Any] | None:
         extensions = request.extensions or {}
         pool_ref = extensions.get("poolRef", "").strip()
         prefix = extensions.get(POD_NAME_PREFIX_KEY)
@@ -314,7 +314,7 @@ class BatchSandboxProvider(WorkloadProvider):
             if extensions.get(BOOTSTRAP_EXECD_ISOLATION_KEY) == "enable":
                 _, _, security_context = self._extract_template_pod_extras()
                 self._validate_execd_isolation_template(security_context)
-            return
+            return None
         if is_egress_forward_mode(self.egress_config) or (self.egress_config is not None and self.egress_config.scan_detection.mode != "off"):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -380,9 +380,10 @@ class BatchSandboxProvider(WorkloadProvider):
                 "Pool-level platform modeling is not available in this iteration."
             )
         if pool_ref != POOL_AUTO_ASSIGN_REF:
-            self._ensure_pool_ref_exists(pool_ref, namespace)
+            return self._ensure_pool_ref_exists(pool_ref, namespace)
+        return None
 
-    def _ensure_pool_ref_exists(self, pool_ref: str, namespace: str) -> None:
+    def _ensure_pool_ref_exists(self, pool_ref: str, namespace: str) -> dict[str, Any]:
         """Validate that the referenced Pool exists before creating a BatchSandbox."""
         try:
             pool = self.k8s_client.get_custom_object(
@@ -410,6 +411,7 @@ class BatchSandboxProvider(WorkloadProvider):
                     "message": f"Pool '{pool_ref}' not found.",
                 },
             )
+        return pool
 
     def get_allocation(self, workload: Any) -> Optional[AllocationSummary]:
         return extract_confirmed_pool_allocation_from_workload(workload)
@@ -1215,6 +1217,10 @@ class BatchSandboxProvider(WorkloadProvider):
 
         pause_failed = self._has_true_condition(conditions, "PauseFailed")
 
+        # GET reports Stopping once deletion starts, while status.phase still
+        # says Succeed until the Pod is gone.
+        if (batchsandbox.get("metadata") or {}).get("deletionTimestamp"):
+            raise ValueError("Cannot pause: sandbox is being deleted")
         if phase == "Succeed":
             pass
         elif phase == "Pausing":
@@ -1279,7 +1285,8 @@ class BatchSandboxProvider(WorkloadProvider):
         - Paused + ResumeFailed=True: allowed (retry after failure, server internally patches nil->false)
         - Resuming/Pausing: not allowed (operation in progress)
         - Succeed: not allowed (not paused)
-        - Failed: not allowed (sandbox unavailable)
+        - Failed + ResumeFailed=True: allowed unless a terminal Pod failure was recorded
+        - Other Failed: not allowed (sandbox unavailable)
         - Completed: not allowed (workload finished, terminal)
         """
         batchsandbox = self.get_workload(sandbox_id, namespace)
@@ -1291,10 +1298,16 @@ class BatchSandboxProvider(WorkloadProvider):
         conditions = status.get("conditions", [])
 
         resume_failed = self._has_true_condition(conditions, "ResumeFailed")
+        if phase == "Failed" and any(
+            condition.get("type") == "PodFailed"
+            and condition.get("status") == "True"
+            # Match the controller's terminal Pod failure reasons.
+            and condition.get("reason") in {"PodFailed", "PodDisrupted", "ContainerFailed", "InitContainerFailed"}
+            for condition in conditions
+        ):
+            raise ValueError("Cannot resume: sandbox is not available after a terminal Pod failure")
 
-        # Allow resume when Paused (or Paused with ResumeFailed for retry)
-        if phase == "Paused":
-            # Always allowed, even if ResumeFailed=True (retry scenario)
+        if phase == "Paused" or (phase == "Failed" and resume_failed):
             pass
         elif phase == "Resuming":
             raise ValueError(f"Cannot resume: operation in progress (phase={phase})")
@@ -1306,10 +1319,7 @@ class BatchSandboxProvider(WorkloadProvider):
                 f"Cannot resume sandbox in state {public_state}, expected Paused"
             )
         elif phase == "Failed":
-            if resume_failed:
-                raise ValueError("Cannot resume: sandbox is not available (resume caused pod start failure)")
-            else:
-                raise ValueError("Cannot resume: sandbox is not available")
+            raise ValueError("Cannot resume: sandbox is not available")
         elif phase == "Pending":
             raise ValueError(f"Cannot resume: sandbox is being created (phase={phase})")
         elif phase == "Completed":

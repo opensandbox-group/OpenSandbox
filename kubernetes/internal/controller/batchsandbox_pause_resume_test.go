@@ -872,7 +872,6 @@ func TestHandlePause_SucceededSnapshotRetry(t *testing.T) {
 // ---------- handleResume tests ----------
 
 func TestHandleResume_NormalFlow(t *testing.T) {
-	// handleResume now only ACKs Resuming phase and requeues
 	bs := &sandboxv1alpha1.BatchSandbox{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       "test-bs",
@@ -887,9 +886,21 @@ func TestHandleResume_NormalFlow(t *testing.T) {
 		Status: sandboxv1alpha1.BatchSandboxStatus{
 			PauseObservedGeneration: 1,
 			Phase:                   sandboxv1alpha1.BatchSandboxPhasePaused,
+			Conditions: []sandboxv1alpha1.BatchSandboxCondition{
+				{Type: sandboxv1alpha1.BatchSandboxConditionResumeFailed, Status: sandboxv1alpha1.ConditionTrue},
+			},
 		},
 	}
 	r := newTestReconciler(bs)
+	statusUpdates := 0
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if name == "status" {
+				statusUpdates++
+			}
+			return c.SubResource(name).Update(ctx, obj, opts...)
+		},
+	})
 
 	result, err := r.handleResume(context.Background(), bs)
 	require.NoError(t, err)
@@ -899,6 +910,8 @@ func TestHandleResume_NormalFlow(t *testing.T) {
 	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "test-bs"}, updated))
 	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseResuming, updated.Status.Phase)
 	assert.Equal(t, int64(2), updated.Status.PauseObservedGeneration)
+	assert.False(t, hasTrueBatchSandboxCondition(updated.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionResumeFailed))
+	assert.Equal(t, 1, statusUpdates, "clear a previous failure in the Resuming acknowledgement")
 }
 
 func TestContinueResume_NormalFlow(t *testing.T) {

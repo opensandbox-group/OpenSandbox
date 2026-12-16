@@ -33,6 +33,7 @@ from opensandbox_server.services.fast_sandbox.fastpath_client import (
     FastPathClient,
     FastPathConflict,
     FastPathError,
+    FastPathFailedPrecondition,
     FastPathInvalidArgument,
     FastPathNotFound,
     FastPathResourceExhausted,
@@ -70,7 +71,9 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
         self.last_snapshot_create: pb2.CreateSandboxSnapshotRequest | None = None
         self.last_snapshot_get: pb2.GetSandboxSnapshotRequest | None = None
         self.last_snapshot_delete: pb2.DeleteSandboxSnapshotRequest | None = None
+        self.last_manifest_delete: pb2.DeleteSnapshotManifestRequest | None = None
         self.snapshot_get_error: grpc.StatusCode | None = None
+        self.manifest_delete_error: tuple[grpc.StatusCode, str] | None = None
 
     def CreateSandbox(self, request, context):
         self.created.append(request)
@@ -161,6 +164,13 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
     def DeleteSandboxSnapshot(self, request, context):
         self.last_snapshot_delete = request
         return pb2.DeleteSandboxSnapshotResponse()
+
+    def DeleteSnapshotManifest(self, request, context):
+        self.last_manifest_delete = request
+        if self.manifest_delete_error is not None:
+            code, details = self.manifest_delete_error
+            context.abort(code, details)
+        return pb2.DeleteSnapshotManifestResponse()
 
 
 @pytest.fixture
@@ -337,6 +347,39 @@ def test_snapshot_lifecycle_round_trip(client_and_server):
     assert service.last_snapshot_get.snapshot.name == "osb-snap-abc"
     assert service.last_snapshot_delete.snapshot.namespaced_name.namespace == "ns-1"
     assert service.last_snapshot_delete.snapshot.namespaced_name.name == "osb-snap-abc"
+    assert service.last_snapshot_delete.retain_artifact is False
+
+    client.delete_sandbox_snapshot("ns-1", "osb-snap-abc", retain_artifact=True)
+    assert service.last_snapshot_delete.retain_artifact is True
+
+    digest = "a" * 64
+    manifest_ref = f"oci://registry.example.com/snapshots@sha256:{digest}"
+    client.delete_snapshot_manifest(
+        "ns-1",
+        pool_ref="pool-a",
+        manifest_ref=manifest_ref,
+        snapshot_id="pair-123",
+        artifact_digest=digest,
+    )
+    assert service.last_manifest_delete is not None
+    assert service.last_manifest_delete.namespace == "ns-1"
+    assert service.last_manifest_delete.pool_ref == "pool-a"
+    assert service.last_manifest_delete.manifest_ref == manifest_ref
+    assert service.last_manifest_delete.snapshot_id == "pair-123"
+    assert service.last_manifest_delete.artifact_digest == digest
+
+    service.manifest_delete_error = (
+        grpc.StatusCode.FAILED_PRECONDITION,
+        "snapshot manifest is in use: 1 sandbox(es)",
+    )
+    with pytest.raises(FastPathFailedPrecondition) as exc_info:
+        client.delete_snapshot_manifest(
+            "ns-1",
+            pool_ref="pool-a",
+            manifest_ref=manifest_ref,
+            snapshot_id="pair-123",
+        )
+    assert "snapshot manifest is in use" in exc_info.value.message
 
 
 def test_snapshot_not_found_is_typed(client_and_server):

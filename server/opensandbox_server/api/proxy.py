@@ -187,6 +187,7 @@ def _filter_proxy_headers(
     extra_excluded: Optional[set[str]] = None,
     connection_header: Optional[str] = None,
     internal: bool = False,
+    forward_secure_access: bool = False,
 ) -> dict[str, str]:
     """Drop transport/auth headers while preserving app-level headers.
 
@@ -194,8 +195,12 @@ def _filter_proxy_headers(
     credentials which callers must explicitly provide on server-proxy requests.
 
     When *internal* is True the call originates from a server-managed API route
-    (e.g. ``/networkpolicy``) rather than from the external ``/proxy/{port}``
-    path, so egress-auth credentials resolved from the endpoint are preserved.
+    (e.g. ``/networkpolicy`` or ``/credential-vault``) rather than from the
+    external ``/proxy/{port}`` path, so egress-auth credentials resolved from
+    the endpoint are preserved. When *forward_secure_access* is also True
+    (internal routes traversing the ingress gateway with ``resolve_internal``
+    disabled), the endpoint-resolved secure-access token is forwarded so the
+    gateway can authenticate the hop and strip it before reaching the workload.
     """
     excluded = (
         set(HOP_BY_HOP_HEADERS) | set(SENSITIVE_HEADERS) | set(FORWARDED_HEADERS) | PROXY_CONTROL_HEADERS
@@ -215,9 +220,10 @@ def _filter_proxy_headers(
 
     if endpoint_headers:
         endpoint_header_excluded = {
-            OPEN_SANDBOX_SECURE_ACCESS_HEADER.lower(),
             OPEN_SANDBOX_EXECD_ACCESS_TOKEN_HEADER.lower(),
         } | FORWARDED_HEADERS
+        if not (internal and forward_secure_access):
+            endpoint_header_excluded.add(OPEN_SANDBOX_SECURE_ACCESS_HEADER.lower())
         if not internal:
             endpoint_header_excluded.add(OPEN_SANDBOX_EGRESS_AUTH_HEADER.lower())
         else:
@@ -452,7 +458,8 @@ async def _proxy_http_request(
         resolve_internal=resolve_internal,
         use_proxy_host=not resolve_internal,
     )
-    _verify_secure_access(endpoint, request.headers)
+    if not internal:
+        _verify_secure_access(endpoint, request.headers)
     _schedule_proxy_renew(request, sandbox_id)
     query_string = request.scope.get("query_string", b"").decode()
     target_url = _build_proxy_target_url(endpoint, full_path, query_string, websocket=False)
@@ -474,6 +481,7 @@ async def _proxy_http_request(
             endpoint.headers,
             connection_header=request.headers.get("connection"),
             internal=internal,
+            forward_secure_access=internal and not resolve_internal,
         )
         # Forwarded headers are stripped above and rebuilt from the connection
         # observed by this trusted proxy, so clients cannot spoof transport state.

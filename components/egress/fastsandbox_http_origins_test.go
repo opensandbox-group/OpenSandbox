@@ -15,9 +15,11 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -89,4 +91,37 @@ func TestFastSandboxHTTPOriginsFollowInstalledSubject(t *testing.T) {
 	restored := scope()
 	require.NotNil(t, restored)
 	require.NotSame(t, replacement, restored)
+}
+
+func TestFastSandboxHTTPOriginBusyFollowsSubjectCommitStripe(t *testing.T) {
+	s, _, _ := fastSandboxTestServer(t)
+	subj := subject.FromSandboxUID(testUID)
+	check := httpOriginCheck{
+		Subject:     subj,
+		Source:      netip.MustParseAddr(testIP),
+		Destination: netip.MustParseAddrPort("192.0.2.19:80"),
+		Host:        "api.example.com",
+	}
+	decide := func() dnsproxy.HTTPOriginDecision { return s.checkHTTPOrigin(1, "Bearer token", check) }
+	require.Equal(t, dnsproxy.HTTPOriginDenied, decide(), "an unregistered subject is a settled denial")
+
+	var neighbor subject.Subject
+	for i := 0; neighbor == ""; i++ {
+		if candidate := subject.FromSandboxUID(fmt.Sprintf("neighbor-%d", i)); s.subjectCommitStripe(candidate) != s.subjectCommitStripe(subj) {
+			neighbor = candidate
+		}
+	}
+	holding := func(lock sync.Locker) dnsproxy.HTTPOriginDecision {
+		lock.Lock()
+		defer lock.Unlock()
+		return decide()
+	}
+	// A Policy or Vault commit on this subject holds the overlay read lock and
+	// the subject's stripe, so the overlay alone cannot detect it.
+	s.policyCommitMu.RLock()
+	require.Equal(t, dnsproxy.HTTPOriginBusy, holding(s.subjectCommitLock(subj)))
+	s.policyCommitMu.RUnlock()
+	require.Equal(t, dnsproxy.HTTPOriginBusy, holding(&s.policyCommitMu), "a whole-table overlay write is busy")
+	require.Equal(t, dnsproxy.HTTPOriginDenied, holding(s.subjectCommitLock(neighbor)), "another subject's commit does not make this check busy")
+	require.Equal(t, dnsproxy.HTTPOriginDenied, decide())
 }

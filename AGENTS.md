@@ -112,6 +112,7 @@ docs/
   sdks/                # SDK reference (one page per language + MCP & observability)
   api/                 # OpenAPI spec reference and implementation compatibility
   cli/                 # CLI reference (osb)
+  benchmarks/          # Performance baselines, benchmark suites, and opensandbox-bench overview
   examples/            # Concise runnable walkthroughs (one page per example)
   community/           # Contributing, code of conduct, versioning, release automation & verification
   reference/           # Migration guides

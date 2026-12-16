@@ -375,23 +375,18 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
 
     def replace_contents(self, entries: list[ContentReplaceEntry]) -> None:
         try:
-            from json import JSONDecodeError
-
             from opensandbox.api.execd.api.isolated_execution import (
                 isolated_replace_content,
             )
 
-            try:
-                response_obj = isolated_replace_content.sync_detailed(
-                    self._session_uuid,
-                    client=self._client,
-                    body=FilesystemModelConverter.to_api_isolated_replace_content_body(
-                        entries
-                    ),
-                )
-                handle_api_error(response_obj, "Replace contents")
-            except JSONDecodeError:
-                pass
+            response_obj = isolated_replace_content.sync_detailed(
+                self._session_uuid,
+                client=self._client,
+                body=FilesystemModelConverter.to_api_isolated_replace_content_body(
+                    entries
+                ),
+            )
+            handle_api_error(response_obj, "Replace contents")
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
@@ -409,6 +404,7 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
                 body=FilesystemModelConverter.to_api_isolated_replace_content_body(
                     entries
                 ),
+                verbose=True,
             )
             handle_api_error(response_obj, "Replace contents")
             return FilesystemModelConverter.to_replace_results(response_obj.parsed)

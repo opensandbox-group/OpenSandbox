@@ -554,6 +554,8 @@ class AgentSandboxProvider(WorkloadProvider):
         sandbox = self.get_workload(sandbox_id, namespace)
         if not sandbox:
             raise ValueError(f"Sandbox '{sandbox_id}' not found")
+        if (sandbox.get("metadata") or {}).get("deletionTimestamp"):
+            raise ValueError("Cannot pause: sandbox is being deleted")
 
         state = self.get_status(sandbox)["state"]
 

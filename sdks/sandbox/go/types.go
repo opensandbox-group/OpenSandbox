@@ -1042,3 +1042,12 @@ type MetricsWithThrottling struct {
 	WorkloadCPUNrThrottled   *int64 `json:"workload_cpu_nr_throttled,omitempty"`
 	WorkloadCPUThrottledUsec *int64 `json:"workload_cpu_throttled_usec,omitempty"`
 }
+
+// MetricsWithPressure extends a resource snapshot with optional kernel avg10
+// stall percentages. A nil field indicates an unavailable reading.
+type MetricsWithPressure struct {
+	MetricsWithThrottling
+	CPUSomePressureAvg10 *float64 `json:"cpu_some_pressure_avg10,omitempty"`
+	MemFullPressureAvg10 *float64 `json:"mem_full_pressure_avg10,omitempty"`
+	IOFullPressureAvg10  *float64 `json:"io_full_pressure_avg10,omitempty"`
+}
