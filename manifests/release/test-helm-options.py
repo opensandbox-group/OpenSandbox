@@ -440,6 +440,17 @@ class HelmOptionsTests(unittest.TestCase):
                     "runtime.overlaybd.recoveryMode must be off or auto", result.stderr
                 )
 
+    def test_fast_sandbox_controller_has_no_disruption_budget(self) -> None:
+        rendered = objects(CHARTS / "fast-sandbox")
+        self.assertFalse(any(obj["kind"] == "PodDisruptionBudget" for obj in rendered))
+        self.assertEqual(
+            deployment(rendered, "fast-sandbox-controller")["spec"]["strategy"],
+            {"type": "Recreate"},
+        )
+        result = render(CHARTS / "fast-sandbox", {"controller": {"replicaCount": 2}})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("controller.replicaCount must be 1", result.stderr)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

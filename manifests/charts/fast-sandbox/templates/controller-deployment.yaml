@@ -24,6 +24,7 @@ metadata:
     fast-sandbox.io/control-plane-role: all
 spec:
   replicas: {{ .Values.controller.replicaCount }}
+  # No PodDisruptionBudget: replicaCount is fixed at 1. Add one gated on replicaCount > 1 when leader election lands.
   strategy:
     type: Recreate
   selector:
