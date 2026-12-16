@@ -46,7 +46,7 @@ Under [OSEP-0022](0022-multi-sandbox-egress-control-plane.md), the Fast Sandbox 
 This OSEP introduces **opt-in, egress-owned AEAD envelope encryption** for Credential Vault persistence and snapshot transfers, paired with **fail-closed `VAULT_IMPORT` enforcement** in `fast-sandbox`:
 
 1. **100% opt-in egress-side sealing with zero mode toggles**: When an operator mounts a keyring Secret (`OPENSANDBOX_EGRESS_VAULT_KEYRING_FILE`), `components/egress` seals all local vault files and exported `vault.json` bundles in memory before a single byte hits host disk (`opensandbox.vault.sealed.v1`, AES-256-GCM envelope encryption with `kid` key rotation) while seamlessly dual-reading legacy unsealed v1 files during live enablement. Deployments without a keyring retain existing Plaintext v1 behavior with zero configuration or behavioral disruption.
-2. **Opaque artifact pipeline + dual-scope AAD (`checkpoint` vs `template`)**: `fast-sandbox` and `fsb-vm` hold zero vault keys and perform zero format inspection on `vault.json`, preserving pure opaque-file transport. To support both instance-private pause checkpoints and seal-free template snapshot carry (`templateStateExport`), a capability-gated `SnapshotTransfer.Scope` (`"checkpoint"` | `"template"`) lets Egress bind checkpoint ciphertexts to `("checkpoint", namespace, sandboxUID)` and template ciphertexts to `("template", namespace)`, blocking cross-sandbox, cross-namespace, and cross-kind downgrade replays.
+2. **Opaque artifact pipeline + dual-scope AAD (`checkpoint` vs `template`)**: `fast-sandbox` and `fsb-vm` hold zero vault keys and perform zero format inspection on `vault.json`, preserving pure opaque-file transport. To support both instance-private pause checkpoints and seal-free template snapshot carry (`templateStateExport`), a capability-gated `SnapshotTransfer.Scope` (`"checkpoint"` | `"template"`) lets Egress bind checkpoint ciphertexts to `("checkpoint", sandboxUID)` (leveraging globally unique `sandboxUID`) and template ciphertexts to `("template", "")` under the pool keyring, blocking cross-sandbox and cross-kind downgrade replays.
 3. **Fail-closed `VAULT_IMPORT` with clean VMM rollback and crash-recovery isolation**: When a checkpoint or template manifest declares `platform.stateFiles["vault.json"]`, `fast-sandbox` (`directvm` and `fastlet/action`) transitions `StateKindVault` import failures—including missing files, SHA-256 mismatches, missing handler capabilities, key mismatches, and AAD authentication failures—from degraded log warnings to fail-closed boot abort (`rollbackPostLaunch`), preserving one-shot checkpoints while isolating single-sandbox failures during Fastlet restart recovery.
 
 ## Motivation
@@ -66,7 +66,7 @@ This OSEP introduces **opt-in, egress-owned AEAD envelope encryption** for Crede
 [OSEP-0022](0022-multi-sandbox-egress-control-plane.md#vault-sealing-deferred) included a placeholder table sketching future vault sealing as `{"v": 2, "kid", "alg": "A256GCM", "ct": ...}` with `AAD = sandbox.uid` and degraded restore on decryption failure. Three subsequent architectural evolutions require a dedicated, updated design before implementation:
 
 1. **`VaultFileVersion2` (`"v": 2`) is already allocated**: `components/egress/pkg/credentialvault/vaultfile.go` subsequently claimed `"v": 2` (`vaultFileV2`) for strict Actions v2 lineage-aware vault state (`state`, `stateLineage`, `stateRevision`, `initializationId`). Overloading `"v": 2` for AEAD sealing would collide with `DecodeVaultFile` version discrimination and prevent sealing future v2 payloads.
-2. **Template snapshots now carry `vault.json` (`Seal=false`)**: Seal-free template state carry (`HandlerStatus.TemplateStateExport`, `ExportTemplateState` / `ImportTemplateState`) allows reusable template snapshots to carry `vault.json` into fresh clone sandboxes whose `sandbox.uid` differs from the source sandbox. Binding every exported `vault.json` to `AAD = sourceSandbox.uid` would break 100% of template clones, whereas relaxing checkpoint AAD to omit `sandbox.uid` would permit cross-sandbox replay within a namespace. Furthermore, `ImportState` (checkpoint resume) and `ImportTemplateState` (template clone) currently send byte-identical `VAULT_IMPORT` envelopes (`Seal == nil`), leaving Egress unable to enforce distinct AAD contracts against cross-kind downgrade attacks.
+2. **Template snapshots now carry `vault.json` (`Seal=false`)**: Seal-free template state carry (`HandlerStatus.TemplateStateExport`, `ExportTemplateState` / `ImportTemplateState`) allows reusable template snapshots to carry `vault.json` into fresh clone sandboxes whose `sandbox.uid` differs from the source sandbox. Binding every exported `vault.json` to `AAD = sourceSandbox.uid` would break 100% of template clones, whereas relaxing checkpoint AAD to omit `sandbox.uid` would permit cross-sandbox replay within the same pool. Furthermore, `ImportState` (checkpoint resume) and `ImportTemplateState` (template clone) currently send byte-identical `VAULT_IMPORT` envelopes (`Seal == nil`), leaving Egress unable to enforce distinct AAD contracts against cross-kind downgrade attacks.
 3. **Degraded `VAULT_IMPORT` silently breaks resumed workloads and consumes one-shot checkpoints**: Currently, `directvm.Coordinator` logs `ImportVault` errors via `OnImportStateError` and transitions the sandbox to `Running`. When a resumed guest's restored RAM expects active egress credentials, silent vault loss causes opaque outbound authentication failures while `FastPath` / Controller observes `RuntimeStateReady` and clears the one-shot `Sandbox.status.runtime.checkpoint`, preventing retry after fixing a misconfigured key.
 
 ### Goals
@@ -74,7 +74,7 @@ This OSEP introduces **opt-in, egress-owned AEAD envelope encryption** for Crede
 - Encrypt `vault.json` at rest using authenticated envelope encryption (AES-256-GCM) inside `components/egress` whenever opt-in sealing is configured, ensuring zero plaintext credential bytes ever touch host staging directories, node caches, `OPENSANDBOX_EGRESS_VAULT_DIR`, S3, or OCI registries.
 - Preserve **100% backward compatibility and opt-in activation**: deployments without a vault keyring continue operating with existing Plaintext v1 behavior, and existing deployments enabling a keyring mid-flight continue importing pre-existing Plaintext v1 checkpoints and templates without downtime or extra mode flags.
 - Keep `fast-sandbox` and `fsb-vm` completely decoupled from vault key custody and ciphertext schema details (zero publish-side format sniffing; `vault.json` remains an opaque manifest-hashed file).
-- Enforce distinct cryptographic scopes for local files (`local`), pause checkpoints (`checkpoint` bound to `(namespace, sandboxUID)`), and reusable templates (`template` bound to `(namespace)`), extending the Sandbox Actions protocol in a rolling-upgrade-safe, capability-gated manner.
+- Enforce distinct cryptographic scopes for local files (`local` bound to `sandboxUID`), pause checkpoints (`checkpoint` bound to `sandboxUID`), and reusable templates (`template` isolated by pool keyring and scope tag), extending the Sandbox Actions protocol in a rolling-upgrade-safe, capability-gated manner.
 - Support zero-downtime key rotation via `kid`-indexed Kubernetes `Secret` volume hot-reloading without restarting `Fastlet` / `Egress` Pods or terminating live microVMs, while structuring the envelope (`wrappedDek`) so external KMS wrappers can plug in cleanly later.
 - Harden `fast-sandbox` `StateKindVault` imports to fail closed—eliminating silent capability skips, rolling back half-restored VMMs without consuming one-shot checkpoints, and isolating per-sandbox failures during Fastlet crash recovery.
 
@@ -89,7 +89,7 @@ This OSEP introduces **opt-in, egress-owned AEAD envelope encryption** for Crede
 
 - **R1 (Zero plaintext on disk when enabled)**: When a keyring is configured on Egress, `VAULT_EXPORT` and local `vaultPersistence` writes must serialize and AEAD-seal in process memory before writing via `AtomicPolicyFile`.
 - **R2 (Opt-in zero-regression default)**: When no keyring is configured, Egress must read and write Plaintext v1 `VaultFile` identically to current releases; receiving a sealed envelope without a keyring must fail closed with a clear HTTP `400` / `409` diagnostic.
-- **R3 (Replay and cross-kind downgrade resistance)**: A sealed checkpoint `vault.json` exported for `(ns-a, uid-1)` must fail AEAD authentication if imported by `(ns-a, uid-2)`, `(ns-b, uid-1)`, or through a template clone (`ImportTemplateState`). A sealed template `vault.json` exported in `ns-a` must import cleanly into any fresh clone `(ns-a, uid-clone)` while failing AEAD authentication in `ns-b`.
+- **R3 (Replay and cross-kind downgrade resistance)**: A sealed checkpoint `vault.json` exported for `uid-1` must fail AEAD authentication if imported by `uid-2` or through a template clone (`ImportTemplateState`). A sealed template `vault.json` must import cleanly into any fresh clone `uid-clone` on a pool sharing the keyring while failing AEAD authentication on pools with different keyrings or if replayed as a checkpoint.
 - **R4 (Bidirectional rolling-upgrade wire compatibility)**: New Fastlet with old Egress (`DisallowUnknownFields`-safe) and old Fastlet with new Egress must interoperate without HTTP `400` errors during independent rollouts.
 - **R5 (Live key rotation without VM disruption)**: Rotating keys in the mounted Kubernetes `Secret` must take effect dynamically in running Egress containers without restarting `Fastlet` Pods.
 - **R6 (Fail-closed `StateKindVault` import & crash-recovery safety)**: Whenever an artifact carries `vault.json`, any integrity, capability, or handler import failure on `StateKindVault` must abort sandbox creation/restoration cleanly (`rollbackPostLaunch`) without clearing `Sandbox.status.runtime.checkpoint` and without blocking pod-wide `Coordinator.Recover()` on Fastlet restart.
@@ -110,17 +110,17 @@ sequenceDiagram
     Note over CP,ST: PauseSandbox (scope=checkpoint) or CreateSnapshot (scope=template)
     CP->>FL: CreateSnapshot(Checkpoint or Template)
     FL->>EG: GET /_fastlet/v1/actions/status (vaultTransfer, templateStateExport, scopedStateTransfer)
-    FL->>EG: POST /_fastlet/v1/actions (VAULT_EXPORT with uid, namespace, path, seal, scope)
+    FL->>EG: POST /_fastlet/v1/actions (VAULT_EXPORT with uid, path, seal, scope)
     EG->>EG: Verify runtime fence, generate 256-bit DEK, wrap under KEK[activeKid], AEAD-seal VaultFile with scope AAD
     EG->>ST: Atomic write sealed vault.json to stagingDir (0 plaintext bytes on disk)
     EG-->>FL: 200 OK (subject sealed on checkpoint, kept live on template)
     FL->>ST: Record vault.json SHA-256 in manifest.json platform.stateFiles and publish to S3 / OCI
 
     Note over CP,ST: ResumeSandbox (scope=checkpoint) or Clone CreateSandbox (scope=template)
-    CP->>FL: CreateSandbox(uid, namespace, restore or templateImage)
+    CP->>FL: CreateSandbox(uid, restore or templateImage)
     FL->>ST: Pull artifact, verify manifest owner and vault.json size + SHA-256
     FL->>FL: Restore or start Firecracker VMM (InstancePhaseStarting, PendingPlatformStateImport=true)
-    FL->>EG: POST /_fastlet/v1/actions (VAULT_IMPORT with uid, namespace, path, scope)
+    FL->>EG: POST /_fastlet/v1/actions (VAULT_IMPORT with uid, path, scope)
     alt Valid sealed envelope (matching kid + scope AAD) or legacy Plaintext v1
         EG->>EG: Unwrap DEK, open AEAD with caller-asserted scope AAD, re-stamp runtime fence
         EG-->>FL: 200 OK (re-sealed locally under activeKid)
@@ -177,7 +177,7 @@ To stay orthogonal to `VaultFileVersion = 1` and `VaultFileVersion2 = 2` (`pkg/c
 1. Serialize the inner `VaultFile` (`EncodeVaultFile` today; compatible with `EncodeVaultFileV2` in the future) and verify `len(plaintext) <= MaxEncodedVaultFileBytes`.
 2. Snapshot the active key `(activeKid, kek)` from the live keyring.
 3. Generate a cryptographically random 32-byte `DEK`, a 12-byte `dekNonce`, and a 12-byte payload `nonce` via `crypto/rand`.
-4. Compute canonical `aad` (Section 2) over `(format, alg, activeKid, scope, namespace, sandboxUID)`.
+4. Compute canonical `aad` (Section 2) over `(format, alg, activeKid, scope, sandboxUID)`.
 5. Wrap `DEK` under `AES-256-GCM(kek, dekNonce, plaintext=DEK, aad=aad)` to produce `wrappedDek` (binding the wrapped DEK itself to the exact same AAD and `kid`).
 6. Seal the `VaultFile` bytes under `AES-256-GCM(DEK, nonce, plaintext=vaultFileBytes, aad=aad)` to produce `ciphertext`, zeroing `DEK` in memory on return.
 7. Encode the outer JSON deterministically with a trailing newline (`\n`).
@@ -204,19 +204,16 @@ AAD = "osb-vault-aad-v1\x00"
    || u32be(len(alg))        || alg
    || u32be(len(kid))        || kid
    || u32be(len(scope))      || scope
-   || u32be(len(namespace))  || namespace
    || u32be(len(sandboxUID)) || sandboxUID
 ```
 
-Each persistence/transfer surface uses a dedicated `scope` value:
+Because `sandbox.uid` is globally unique and already mandatory on every Sandbox Actions envelope (`actionhandler.Envelope.ValidateVersion`), AAD does not depend on informational `namespace` metadata. Each persistence/transfer surface uses a dedicated `scope` value:
 
-| Scope | Producer | Consumer | `namespace` in AAD | `sandboxUID` in AAD | Security Boundary Enforced |
-|---|---|---|---|---|---|
-| `"local"` | `vaultPersistence` write (`<VAULT_DIR>/<uid>.json`) | `rehydrateVaultReload` / `exportSourceImageLocked` on same Pod | `""` | `sandbox.uid` | Encrypts Pod-local `emptyDir` files on node disk; prevents raw local files from being transplanted across UIDs or injected directly as snapshot bundles |
-| `"checkpoint"` | `VAULT_EXPORT` with `Scope="checkpoint"` (or legacy `Sealed()==true`) | `VAULT_IMPORT` with `Scope="checkpoint"` (`ResumeSandbox`) | `sandbox.namespace` | `sandbox.uid` | Binds pause checkpoints to the exact owning sandbox `(namespace, sandboxUID)`; rejects cross-sandbox, cross-namespace, and template-clone replay |
-| `"template"` | `VAULT_EXPORT` with `Scope="template"` (requires `Seal=false`) | `VAULT_IMPORT` with `Scope="template"` (clone `CreateSandbox`) | `sandbox.namespace` | `""` | Allows fresh clone sandboxes (`cloneUID != sourceUID`) in the same tenant `namespace` to inherit template vault state while blocking cross-namespace theft and cross-kind checkpoint downgrade |
-
-For `"checkpoint"` and `"template"` scopes when sealing is active, `strings.TrimSpace(env.Sandbox.Namespace)` MUST be non-empty; Egress rejects a blank namespace on sealed snapshot export/import with `400 Bad Request` rather than sealing under an empty tenant scope.
+| Scope | Producer | Consumer | `sandboxUID` in AAD | Security Boundary Enforced |
+|---|---|---|---|---|
+| `"local"` | `vaultPersistence` write (`<VAULT_DIR>/<uid>.json`) | `rehydrateVaultReload` / `exportSourceImageLocked` on same Pod | `sandbox.uid` | Encrypts Pod-local `emptyDir` files on node disk; prevents raw local files from being transplanted across UIDs or injected directly as snapshot bundles |
+| `"checkpoint"` | `VAULT_EXPORT` with `Scope="checkpoint"` (or legacy `Sealed()==true`) | `VAULT_IMPORT` with `Scope="checkpoint"` (`ResumeSandbox`) | `sandbox.uid` | Binds pause checkpoints to the exact owning `sandbox.uid`; rejects cross-sandbox replay and template-clone replay |
+| `"template"` | `VAULT_EXPORT` with `Scope="template"` (requires `Seal=false`) | `VAULT_IMPORT` with `Scope="template"` (clone `CreateSandbox`) | `""` | Allows fresh clone sandboxes (`cloneUID != sourceUID`) on pools sharing the pool keyring to inherit template vault state while pool-scoped keyrings isolate pools/tenants and `"template"` scope blocks cross-kind checkpoint downgrade |
 
 ### 3. Keyring configuration and zero-downtime hot-reload in Egress
 
@@ -276,7 +273,7 @@ To let Fastlet declare authoritative transfer scope on both export and import wi
 1. **No silent skips on `OperationVaultImport`**:
    In `internal/fastlet/action/vault_transfer.go`, `invokeStateTransfer` currently returns `nil` when `vaultHandler == ""`, when the Pool does not declare the handler, or when `!status.VaultTransfer` (and `invokeTemplateTransfer` returns `nil` when `vaultHandler == ""` or undeclared). That skip posture remains valid for **Export** (a pool without vault capability simply exports no `vault.json`), but for **Import** (`OperationVaultImport`)—which is invoked only when the artifact manifest or bundle carries `vault.json`—missing handler configuration or `!status.VaultTransfer` (or `!status.TemplateStateExport` on `ImportTemplateState`) must return a descriptive error instead of `nil`. Likewise, in `directvm.Coordinator.completePendingPlatformStateImport`, if `files[StateKindVault] != ""` and `c.stateMover == nil`, it must return an error rather than silently clearing `PendingPlatformStateImport`.
 2. **Decoupling `StateMover` from in-memory `action.Manager.states` for crash recovery**:
-   Extend `StateMover` (or introduce an optional `IdentityStateMover` / context carrier populated by `directvm.Coordinator` from the durable `InstanceRecord.Config.Identity` and `InstanceRecord.Allocation.Network`) carrying `(SandboxUID, Name, Namespace, FastletPodUID, RuntimeInstanceID, InstanceGeneration, AssignmentAttempt, RouteGeneration, AttachmentID)`. When `action.Manager.stateInvocation` runs during Fastlet startup `Recover()` before `RegisterDesired` has populated `m.states[sandboxUID]`, it builds the fenced request envelope from this durable runtime identity rather than failing with `"has no registered Action state"`.
+   Extend `StateMover` (or introduce an optional `IdentityStateMover` / context carrier populated by `directvm.Coordinator` from the durable `InstanceRecord.Config.Identity` and `InstanceRecord.Allocation.Network`) carrying the durable runtime fence `(SandboxUID, FastletPodUID, RuntimeInstanceID, InstanceGeneration, AssignmentAttempt, RouteGeneration, AttachmentID)`. When `action.Manager.stateInvocation` runs during Fastlet startup `Recover()` before `RegisterDesired` has populated `m.states[sandboxUID]`, it builds the fenced request envelope from this durable runtime identity rather than failing with `"has no registered Action state"`.
 3. **Fail-closed `StateKindVault` in `directvm` boot and retry**:
    Update `Coordinator.completePendingPlatformStateImport` and `importPlatformStateWith` (`internal/runtime/directvm/coordinator.go`) to return `error`:
    - If `importFn` fails for `runtimecontract.StateKindVault`, return the error immediately.
@@ -289,21 +286,21 @@ To let Fastlet declare authoritative transfer scope on both export and import wi
 
 ### 6. Symmetric checkpoint ownership verification on Native S3 restores
 
-In `internal/runtime/firecracker/artifact_store_oci.go` (`validateOCIResumeOwner` in `oci_checkpoint.go`), OCI checkpoint restores already verify that `manifest.Platform.Checkpoint` is non-nil on restore and matches `(config.Identity.SandboxUID, config.Identity.Namespace)`, and reject booting a checkpoint manifest as a normal template image (`config.Desired.Restore == nil && owner != nil`). Update `loadAndValidateNativeManifest` / `validateNativeManifestConstraints` in `internal/runtime/firecracker/artifact_store_native.go` to enforce the exact same ownership check against `config.Identity`, ensuring Native S3 and OCI providers share identical pre-launch ownership guarantees before `VAULT_IMPORT` even runs.
+In `internal/runtime/firecracker/artifact_store_oci.go` (`validateOCIResumeOwner` in `oci_checkpoint.go`), OCI checkpoint restores already verify that `manifest.Platform.Checkpoint` is non-nil on restore and matches the restoring `SandboxUID` (alongside any recorded owner metadata), and reject booting a checkpoint manifest as a normal template image (`config.Desired.Restore == nil && owner != nil`). Update `loadAndValidateNativeManifest` / `validateNativeManifestConstraints` in `internal/runtime/firecracker/artifact_store_native.go` to enforce the same checkpoint owner check against `config.Identity`, ensuring Native S3 and OCI providers share identical pre-launch ownership guarantees before `VAULT_IMPORT` even runs.
 
 ## Test Plan
 
 - **Egress unit tests (`components/egress`)**:
-  - `pkg/credentialvault`: AEAD seal/open round-trip for `VaultFile` v1; tamper rejection on every field (`format`, `alg`, `kid`, `scope`, `wrappedDek`, `dekNonce`, `nonce`, `ciphertext`); AAD rejection across mismatched `scope` (`local` vs `checkpoint` vs `template`), mismatched `namespace`, and mismatched `sandboxUID`; plain v1 passthrough when unsealed; fail-closed rejection when sealed input arrives without a keyring; size-cap enforcement at `MaxEncodedVaultFileBytes` (inner) and `MaxSealedVaultBundleBytes` (outer).
+  - `pkg/credentialvault`: AEAD seal/open round-trip for `VaultFile` v1; tamper rejection on every field (`format`, `alg`, `kid`, `scope`, `wrappedDek`, `dekNonce`, `nonce`, `ciphertext`); AAD rejection across mismatched `scope` (`local` vs `checkpoint` vs `template`) and mismatched `sandboxUID`; plain v1 passthrough when unsealed; fail-closed rejection when sealed input arrives without a keyring; size-cap enforcement at `MaxEncodedVaultFileBytes` (inner) and `MaxSealedVaultBundleBytes` (outer).
   - Keyring watcher: startup rejection on invalid keyring path/schema; live atomic symlink rotation (`k1` -> add `k2` -> flip `activeKid=k2` -> decrypt both `k1` and `k2` -> retire `k1`); preservation of last-known-good keyring and `vaultKeyringReloadError` surfacing on malformed live update.
-  - `fastsandbox_vault_snapshot_test.go` & `fastsandbox_vault_persist_test.go`: sealed local persistence across Egress restart (`rehydrateVaultReload`); sealed `VAULT_EXPORT` / `VAULT_IMPORT` round-trip for both `checkpoint` (`Seal=nil`, `Scope="checkpoint"`) and `template` (`Seal=false`, `Scope="template"` into a fresh `cloneUID` in the same `namespace`); `400`/`409` rejection on cross-sandbox checkpoint replay, cross-namespace template clone, and cross-kind downgrade (`checkpoint` bundle imported with `Scope="template"`).
+  - `fastsandbox_vault_snapshot_test.go` & `fastsandbox_vault_persist_test.go`: sealed local persistence across Egress restart (`rehydrateVaultReload`); sealed `VAULT_EXPORT` / `VAULT_IMPORT` round-trip for both `checkpoint` (`Seal=nil`, `Scope="checkpoint"`) and `template` (`Seal=false`, `Scope="template"` into a fresh `cloneUID`); `400`/`409` rejection on cross-sandbox checkpoint replay, mismatched pool key on template clone, and cross-kind downgrade (`checkpoint` bundle imported with `Scope="template"`).
 - **`fast-sandbox` unit tests**:
   - `internal/fastlet/action/vault_transfer_test.go`: `Scope` gating on `HandlerStatus.ScopedStateTransfer` (omitted when `false`, `"checkpoint"` / `"template"` when `true`); `OperationVaultImport` error when handler is undeclared or `vaultTransfer == false`; fallback envelope construction from durable `SandboxIdentity` when `m.states[uid]` is unpopulated.
   - `internal/runtime/directvm/lifecycle_test.go` & `recovery_test.go`: `StateKindVault` import failure aborts `EnsureSandbox`, runs `rollbackPostLaunch` (VMM stopped, network slot and disk released), and leaves `StateKindPolicy` failure in degraded-but-running posture; Fastlet restart `Recover()` with `PendingPlatformStateImport=true` succeeds using durable record identity, and a `StateKindVault` failure during `Recover()` transitions only that sandbox to `TerminalFailed` without failing `Coordinator.Recover()`.
-  - `internal/runtime/firecracker/artifact_store_test.go`: Native S3 restore rejects mismatched `manifest.Platform.Checkpoint` `(Namespace, SandboxUID)` and rejects booting a checkpoint manifest without `Desired.Restore`.
+  - `internal/runtime/firecracker/artifact_store_test.go`: Native S3 restore rejects mismatched `manifest.Platform.Checkpoint` (`SandboxUID`) and rejects booting a checkpoint manifest without `Desired.Restore`.
 - **End-to-end integration tests (`scripts/fast-sandbox-env` / Kind + Firecracker)**:
   - Opt-in encrypted pool: create sandbox with active Credential Vault -> `PauseSandbox` -> assert staged/cached/stored `vault.json` contains no plaintext secret substrings -> cross-Pod `ResumeSandbox` -> verify outbound credential injection succeeds.
-  - Template carry: `CreateSandboxSnapshot` on sandbox with active Vault -> clone new sandbox in same namespace (succeeds) -> attempt tampered/cross-sandbox import (fails closed without consuming original pause checkpoint).
+  - Template carry: `CreateSandboxSnapshot` on sandbox with active Vault -> clone new sandbox on the same pool (succeeds) -> attempt tampered/cross-sandbox/wrong-key import (fails closed without consuming original pause checkpoint).
   - Live key rotation: pause under `k1` -> pre-distribute `k2` and flip `activeKid=k2` via Secret patch (verify zero microVM restarts) -> resume `k1` checkpoint -> re-pause and assert `kid == "k2"`.
   - Opt-out regression: run existing `pool-firecracker-egress.yaml` E2E suite without keyring Secret unchanged.
 
@@ -321,7 +318,7 @@ In `internal/runtime/firecracker/artifact_store_oci.go` (`validateOCIResumeOwner
 - **Alternative 3: Introduce a `STRICT_ENCRYPTED_ONLY` toggle on Egress**:
   Rejected as unnecessary configuration surface. Because Kubernetes `Sandbox.status.runtime.checkpoint.artifactDigest` (and template snapshot digests) already pin the SHA-256 chain through `manifest.json` to `platform.stateFiles["vault.json"].sha256`, an S3/OCI storage attacker cannot downgrade a sealed artifact to forged plaintext v1, while unconditionally dual-reading legacy v1 makes mid-flight opt-in seamless.
 - **Alternative 4: Forbid `StateKindVault` in reusable Template Snapshots (`ExportTemplateState`)**:
-  Rejected. Existing workflows use seal-free template state carry (`templateStateExport`) to seed pre-configured credential vault bindings across same-tenant template clones; dual-scope AAD (`checkpoint` vs `template`) preserves this capability safely without weakening per-sandbox replay protection on `PauseSandbox` checkpoints.
+  Rejected. Existing workflows use seal-free template state carry (`templateStateExport`) to seed pre-configured credential vault bindings across template clones; pool-scoped keyrings combined with dual-scope AAD (`checkpoint` vs `template`) preserve this capability safely without weakening per-sandbox replay protection on `PauseSandbox` checkpoints.
 
 ## Infrastructure Needed
 
