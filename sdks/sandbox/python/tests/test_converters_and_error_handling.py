@@ -15,6 +15,7 @@
 #
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta
 
 import pytest
@@ -25,12 +26,16 @@ from opensandbox.adapters.converter.command_execution import (
     build_run_in_session_request_body,
     resolve_run_in_session_timeout,
 )
+from opensandbox.adapters.converter.event_node import EventNode
 from opensandbox.adapters.converter.exception_converter import (
     ExceptionConverter,
     parse_sandbox_error,
 )
 from opensandbox.adapters.converter.execution_converter import (
     ExecutionConverter,
+)
+from opensandbox.adapters.converter.execution_event_dispatcher import (
+    ExecutionEventDispatcher,
 )
 from opensandbox.adapters.converter.filesystem_model_converter import (
     FilesystemModelConverter,
@@ -52,7 +57,13 @@ from opensandbox.exceptions import (
     SandboxInternalException,
     SandboxRateLimitException,
 )
-from opensandbox.models.execd import RunCommandOpts
+from opensandbox.models.execd import (
+    Execution,
+    ExecutionHandlers,
+    ExecutionResult,
+    RunCommandOpts,
+)
+from opensandbox.models.execd_sync import ExecutionHandlersSync
 from opensandbox.models.sandboxes import (
     CredentialProxyConfig,
     LifecycleHook,
@@ -62,6 +73,9 @@ from opensandbox.models.sandboxes import (
     PlatformSpec,
     SandboxImageSpec,
     SandboxLifecycle,
+)
+from opensandbox.sync.adapters.converter.execution_event_dispatcher import (
+    ExecutionEventDispatcherSync,
 )
 
 
@@ -681,6 +695,25 @@ def test_metrics_converter_preserves_optional_throttling_counters(counters: dict
     }
 
 
+@pytest.mark.parametrize(
+    "pressure",
+    [
+        {},
+        {"cpu_some_pressure_avg10": 0.0, "io_full_pressure_avg10": 7.25},
+        {"cpu_some_pressure_avg10": 21.5, "mem_full_pressure_avg10": 3.125, "io_full_pressure_avg10": 7.25},
+    ],
+)
+def test_metrics_converter_preserves_optional_pressure(pressure: dict[str, float]) -> None:
+    from opensandbox.api.execd.models import Metrics
+
+    raw = {"cpu_count": 1.0, "cpu_used_pct": 2.0, "mem_total_mib": 3.0, "mem_used_mib": 4.0, "timestamp": 5, **pressure}
+    api_metrics = Metrics.from_dict(raw)
+    assert api_metrics.to_dict() == raw
+    metric = MetricsModelConverter.to_sandbox_metrics(api_metrics)
+    fields = ("cpu_some_pressure_avg10", "mem_full_pressure_avg10", "io_full_pressure_avg10")
+    assert {key: value for key, value in metric.model_dump(exclude_none=True).items() if key in fields} == pressure
+
+
 def test_sandbox_model_converter_to_api_create_request_and_renew_tz() -> None:
     from datetime import timezone
 
@@ -1157,3 +1190,76 @@ def test_network_rule_scoped_ipv6_prefix_with_ports_rejected() -> None:
         NetworkRule(action="allow", target="fe80::1%eth0/64", ports=[22])
     rule = NetworkRule(action="allow", target="fe80::1%eth0", ports=[22])
     assert rule.target == "fe80::1%eth0"
+
+
+def _mime_result_events() -> list[EventNode]:
+    return [
+        EventNode.model_validate(
+            {
+                "type": "result",
+                "timestamp": 1,
+                "results": {
+                    "text": "weekly",
+                    "text/plain": "alternate",
+                    "text/html": "<b>weekly</b>",
+                    "image/png": "iVBORw0KGgo=",
+                    "application/json": {"totals": [2, 5]},
+                },
+            }
+        ),
+        EventNode.model_validate(
+            {
+                "type": "result",
+                "timestamp": 2,
+                "results": {"image/png": "AAAA"},
+            }
+        ),
+        EventNode.model_validate({"type": "result", "timestamp": 3}),
+    ]
+
+
+def _assert_mime_results(execution: Execution, seen: list[ExecutionResult]) -> None:
+    assert len(execution.result) == 3
+    assert seen == execution.result
+    for expected, actual in zip(execution.result, seen, strict=True):
+        assert actual is expected
+
+    rich, image_only, empty = execution.result
+    assert rich.text == "weekly"
+    assert rich.extra_properties["text/plain"] == "alternate"
+    assert rich.extra_properties["text/html"] == "<b>weekly</b>"
+    assert rich.extra_properties["image/png"] == "iVBORw0KGgo="
+    assert json.loads(rich.extra_properties["application/json"]) == {"totals": [2, 5]}
+
+    assert image_only.text == ""
+    assert image_only.extra_properties == {"image/png": "AAAA"}
+
+    assert empty.text == ""
+    assert empty.extra_properties == {}
+
+
+@pytest.mark.asyncio
+async def test_execution_event_dispatcher_preserves_mime_properties() -> None:
+    seen: list[ExecutionResult] = []
+
+    async def on_result(value: ExecutionResult) -> None:
+        seen.append(value)
+
+    execution = Execution()
+    dispatcher = ExecutionEventDispatcher(execution, ExecutionHandlers(on_result=on_result))
+    for node in _mime_result_events():
+        await dispatcher.dispatch(node)
+
+    _assert_mime_results(execution, seen)
+
+
+def test_execution_event_dispatcher_sync_preserves_mime_properties() -> None:
+    seen: list[ExecutionResult] = []
+    execution = Execution()
+    dispatcher = ExecutionEventDispatcherSync(
+        execution, ExecutionHandlersSync(on_result=seen.append)
+    )
+    for node in _mime_result_events():
+        dispatcher.dispatch(node)
+
+    _assert_mime_results(execution, seen)

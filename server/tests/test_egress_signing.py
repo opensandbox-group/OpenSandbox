@@ -34,8 +34,8 @@ from opensandbox_server.services.constants import (
     EGRESS_SIGNING_KEY_FILE,
     EGRESS_SIGNING_KEY_MOUNT_PATH,
     EGRESS_SIGNING_KEY_VOLUME_NAME,
+    EGRESS_SIGNING_KID_FILE,
     OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR,
-    OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID,
 )
 from opensandbox_server.services.egress_signing import (
     ES512_COORD_BYTES,
@@ -183,13 +183,14 @@ def test_k8s_egress_mount_is_0400_egress_only_and_never_in_env():
         sandbox_id="sbx-1",
         pod_volumes=volumes,
     )
-    # Signing Secret volume uses defaultMode 0o400 and projects signing.key only.
+    # Signing Secret volume uses defaultMode 0o400 and projects signing.key and kid.
     signing_vols = [v for v in volumes if v["name"] == EGRESS_SIGNING_KEY_VOLUME_NAME]
     assert len(signing_vols) == 1
     assert signing_vols[0]["secret"]["secretName"] == "opensandbox-egress-signing-sbx-1"
     assert signing_vols[0]["secret"]["defaultMode"] == 0o400
     assert signing_vols[0]["secret"]["items"] == [
-        {"key": EGRESS_SIGNING_KEY_FILE, "path": EGRESS_SIGNING_KEY_FILE}
+        {"key": EGRESS_SIGNING_KEY_FILE, "path": EGRESS_SIGNING_KEY_FILE},
+        {"key": EGRESS_SIGNING_KID_FILE, "path": EGRESS_SIGNING_KID_FILE},
     ]
 
     # App container never mounts the signing volume.
@@ -197,7 +198,7 @@ def test_k8s_egress_mount_is_0400_egress_only_and_never_in_env():
         m["name"] == EGRESS_SIGNING_KEY_VOLUME_NAME for m in containers[0]["volumeMounts"]
     )
 
-    # Egress container mounts read-only and has only DIR + KID env (never private PEM).
+    # Egress container mounts read-only and has only DIR env (never KID env or private PEM).
     egress = containers[1]
     assert egress["name"] == "egress"
     assert {
@@ -207,13 +208,14 @@ def test_k8s_egress_mount_is_0400_egress_only_and_never_in_env():
     } in egress["volumeMounts"]
     env_map = {e["name"]: e["value"] for e in egress["env"]}
     assert env_map[OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR] == EGRESS_SIGNING_KEY_MOUNT_PATH
-    assert env_map[OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID] == material.kid
+    assert "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID" not in env_map
     assert "BEGIN PRIVATE KEY" not in json.dumps(containers)
 
-    # Owned Secret carries ownerReferences for auto-GC.
+    # Owned Secret carries ownerReferences for auto-GC and stores both signing.key and kid.
     secret = build_egress_signing_secret(
         sandbox_id="sbx-1",
         private_pem=material.private_pem,
+        kid=material.kid,
         owner_uid="uid-123",
         owner_api_version="sandbox.opensandbox.io/v1alpha1",
         owner_kind="BatchSandbox",
@@ -222,8 +224,9 @@ def test_k8s_egress_mount_is_0400_egress_only_and_never_in_env():
     assert secret.metadata.name == "opensandbox-egress-signing-sbx-1"
     assert secret.metadata.owner_references[0].uid == "uid-123"
     assert EGRESS_SIGNING_KEY_FILE in secret.data
+    assert base64.b64decode(secret.data[EGRESS_SIGNING_KID_FILE]).decode("ascii") == material.kid
 
-    # Resume rotation updates annotation and egress kid env.
+    # Resume rotation updates annotation and signing Secret volume reference.
     new_material = generate_sidecar_signing_material("sbx-1", scope="default")
     workload = {
         "metadata": {
@@ -234,27 +237,29 @@ def test_k8s_egress_mount_is_0400_egress_only_and_never_in_env():
         "spec": {
             "template": {
                 "metadata": {"annotations": {EGRESS_SIGNING_JWK_ANNOTATION: material.jwk_json}},
-                "spec": {"containers": containers},
+                "spec": {"containers": containers, "volumes": volumes},
             }
         },
     }
+    new_secret_name = build_egress_signing_secret_name("sbx-1", incarnation=new_material.incarnation)
     patch = build_egress_signing_rotation_patch(
         workload,
         "template",
-        new_kid=new_material.kid,
         new_jwk_json=new_material.jwk_json,
+        new_secret_name=new_secret_name,
     )
     assert patch["metadata"]["annotations"][EGRESS_SIGNING_JWK_ANNOTATION] == new_material.jwk_json
-    patched_egress = [
-        c for c in patch["spec"]["template"]["spec"]["containers"] if c["name"] == "egress"
-    ][0]
-    patched_env = {e["name"]: e["value"] for e in patched_egress["env"]}
-    assert patched_env[OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID] == new_material.kid
+    patched_vol = patch["spec"]["template"]["spec"]["volumes"][0]
+    assert patched_vol["secret"]["secretName"] == new_secret_name
+    assert patched_vol["secret"]["items"] == [
+        {"key": EGRESS_SIGNING_KEY_FILE, "path": EGRESS_SIGNING_KEY_FILE},
+        {"key": EGRESS_SIGNING_KID_FILE, "path": EGRESS_SIGNING_KID_FILE},
+    ]
 
 
 def test_docker_0400_signing_key_archive():
     material = generate_sidecar_signing_material("sbx-docker-1", scope="docker")
-    archive_bytes = build_docker_signing_key_archive(material.private_pem)
+    archive_bytes = build_docker_signing_key_archive(material.private_pem, kid=material.kid)
     with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as tar:
         members = {m.name: m for m in tar.getmembers()}
         assert "run/opensandbox" in members
@@ -268,6 +273,13 @@ def test_docker_0400_signing_key_archive():
         extracted = tar.extractfile(key_member)
         assert extracted is not None
         assert extracted.read().decode("ascii") == material.private_pem
+        kid_member = members["run/opensandbox/egress-signing/kid"]
+        assert kid_member.mode == 0o400
+        assert kid_member.uid == 0
+        assert kid_member.gid == 0
+        extracted_kid = tar.extractfile(kid_member)
+        assert extracted_kid is not None
+        assert extracted_kid.read().decode("ascii") == material.kid
 
 
 def test_validate_egress_signing_pod_spec_blocks_non_egress_mounts():
@@ -339,7 +351,6 @@ def test_k8s_batchsandbox_and_agentsandbox_resume_rotates_signing_key():
         "image": "egress:latest",
         "env": [
             {"name": OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR, "value": EGRESS_SIGNING_KEY_MOUNT_PATH},
-            {"name": OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID, "value": initial.kid},
         ],
     }
 
@@ -384,14 +395,20 @@ def test_k8s_batchsandbox_and_agentsandbox_resume_rotates_signing_key():
     assert created_secret.metadata.name.startswith("opensandbox-egress-signing-sbx-rot-1-")
     assert created_secret.metadata.name != initial_bs_secret
     assert EGRESS_SIGNING_KEY_FILE in created_secret.data
+    assert EGRESS_SIGNING_KID_FILE in created_secret.data
     assert bs_provider.patch_workload.call_count == 1
     rot_patch = bs_provider.patch_workload.call_args_list[0].args[2]
     assert rot_patch["metadata"]["resourceVersion"] == "42"
     new_jwk = json.loads(rot_patch["metadata"]["annotations"][EGRESS_SIGNING_JWK_ANNOTATION])
     assert new_jwk["kid"] != initial.kid
     assert new_jwk["kid"].startswith("sbx.default.sbx-rot-1.")
+    assert base64.b64decode(created_secret.data[EGRESS_SIGNING_KID_FILE]).decode("ascii") == new_jwk["kid"]
     patched_vols = rot_patch["spec"]["template"]["spec"]["volumes"]
     assert patched_vols[0]["secret"]["secretName"] == created_secret.metadata.name
+    assert patched_vols[0]["secret"]["items"] == [
+        {"key": EGRESS_SIGNING_KEY_FILE, "path": EGRESS_SIGNING_KEY_FILE},
+        {"key": EGRESS_SIGNING_KID_FILE, "path": EGRESS_SIGNING_KID_FILE},
+    ]
     assert rot_patch["spec"]["pause"] is False
     bs_provider.k8s_client.delete_secret.assert_called_once_with(
         namespace="default", name=initial_bs_secret
@@ -442,6 +459,7 @@ def test_k8s_batchsandbox_and_agentsandbox_resume_rotates_signing_key():
     as_new_jwk = json.loads(as_rot_patch["metadata"]["annotations"][EGRESS_SIGNING_JWK_ANNOTATION])
     assert as_new_jwk["kid"] != initial.kid
     assert as_new_jwk["kid"].startswith("sbx.default.sbx-rot-2.")
+    assert base64.b64decode(as_created_secret.data[EGRESS_SIGNING_KID_FILE]).decode("ascii") == as_new_jwk["kid"]
     assert as_rot_patch["spec"]["podTemplate"]["spec"]["volumes"][0]["secret"]["secretName"] == (
         as_created_secret.metadata.name
     )
@@ -458,7 +476,6 @@ def test_k8s_batchsandbox_and_agentsandbox_resume_rotates_signing_key():
         "image": "egress:latest",
         "env": [
             {"name": OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR, "value": EGRESS_SIGNING_KEY_MOUNT_PATH},
-            {"name": OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID, "value": initial.kid},
             {"name": "OPENSANDBOX_EGRESS_SCAN_DETECTION", "value": "quarantine"},
         ],
     }
@@ -502,7 +519,10 @@ def test_concurrent_k8s_resumes_never_mismatch_private_and_public_keys():
         initial_secret_name: {
             EGRESS_SIGNING_KEY_FILE: base64.b64encode(
                 initial.private_pem.encode("ascii")
-            ).decode("ascii")
+            ).decode("ascii"),
+            EGRESS_SIGNING_KID_FILE: base64.b64encode(
+                initial.kid.encode("ascii")
+            ).decode("ascii"),
         }
     }
     workload_store = {
@@ -525,10 +545,6 @@ def test_concurrent_k8s_resumes_never_mismatch_private_and_public_keys():
                                 {
                                     "name": OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR,
                                     "value": EGRESS_SIGNING_KEY_MOUNT_PATH,
-                                },
-                                {
-                                    "name": OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID,
-                                    "value": initial.kid,
                                 },
                             ],
                         }
@@ -562,8 +578,8 @@ def test_concurrent_k8s_resumes_never_mismatch_private_and_public_keys():
                 body["metadata"]["annotations"]
             )
             workload_store["spec"]["pause"] = body["spec"]["pause"]
-            workload_store["spec"]["template"]["spec"] = deepcopy(
-                body["spec"]["template"]["spec"]
+            workload_store["spec"]["template"]["spec"].update(
+                deepcopy(body["spec"]["template"]["spec"])
             )
             return deepcopy(workload_store)
 
@@ -590,20 +606,17 @@ def test_concurrent_k8s_resumes_never_mismatch_private_and_public_keys():
     with pytest.raises(ValueError, match="concurrent update conflict"):
         provider_b.resume_sandbox("sbx-race-1", "default")
 
-    # Mounted Secret, advertised JWK, and egress kid env all belong to the exact same keypair.
+    # Mounted Secret (signing.key + kid) and advertised JWK all belong to the exact same keypair.
     mounted_secret = workload_store["spec"]["template"]["spec"]["volumes"][0]["secret"][
         "secretName"
     ]
     assert list(secrets_store.keys()) == [mounted_secret]
     mounted_pem = base64.b64decode(secrets_store[mounted_secret][EGRESS_SIGNING_KEY_FILE])
+    mounted_kid = base64.b64decode(secrets_store[mounted_secret][EGRESS_SIGNING_KID_FILE]).decode("ascii")
     mounted_priv = load_pem_private_key(mounted_pem, password=None)
     assert isinstance(mounted_priv, ec.EllipticCurvePrivateKey)
     advertised_jwk = json.loads(
         workload_store["metadata"]["annotations"][EGRESS_SIGNING_JWK_ANNOTATION]
     )
-    egress_env = {
-        e["name"]: e["value"]
-        for e in workload_store["spec"]["template"]["spec"]["containers"][0]["env"]
-    }
-    assert egress_env[OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID] == advertised_jwk["kid"]
+    assert mounted_kid == advertised_jwk["kid"]
     assert ec_public_key_to_jwk(mounted_priv.public_key(), advertised_jwk["kid"]) == advertised_jwk

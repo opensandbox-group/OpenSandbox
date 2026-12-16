@@ -325,6 +325,59 @@ class HelmOptionsTests(unittest.TestCase):
             values["ingress-gateway"]["gateway"]["startupProbe"],
         )
 
+    def test_fast_sandbox_overlaybd_recovery(self) -> None:
+        def containers_by_name(values: dict[str, Any]) -> dict[str, dict[str, Any]]:
+            ds = resource(
+                objects(CHARTS / "fast-sandbox", values),
+                "DaemonSet",
+                "firecracker-runtime",
+            )
+            return {c["name"]: c for c in ds["spec"]["template"]["spec"]["containers"]}
+
+        def env_map(ctr: dict[str, Any]) -> dict[str, str]:
+            return {e["name"]: e["value"] for e in ctr.get("env", []) if "value" in e}
+
+        # Default auto mode and legacy recoveryTimeout override both use fixed 60s constants.
+        for overlaybd in (
+            {"enabled": True},
+            {"enabled": True, "recoveryMode": "auto", "recoveryTimeout": 120},
+        ):
+            with self.subTest(overlaybd=overlaybd):
+                ctrs = containers_by_name({"runtime": {"overlaybd": overlaybd}})
+                agent = ctrs["firecracker-agent"]
+                ublkd = ctrs["overlaybd-ublkd"]
+                for ctr in (agent, ublkd):
+                    env = env_map(ctr)
+                    self.assertEqual(env["OVERLAYBD_RECOVERY_MODE"], "auto")
+                    self.assertNotIn("OVERLAYBD_RECOVERY_TIMEOUT", env)
+                self.assertIn("seq 1 450", agent["args"][0])
+                self.assertEqual(ublkd["startupProbe"]["failureThreshold"], 18)
+
+        # Off mode omits startupProbe and uses the shorter 60s socket-wait window.
+        ctrs = containers_by_name(
+            {"runtime": {"overlaybd": {"enabled": True, "recoveryMode": "off"}}}
+        )
+        agent = ctrs["firecracker-agent"]
+        ublkd = ctrs["overlaybd-ublkd"]
+        for ctr in (agent, ublkd):
+            env = env_map(ctr)
+            self.assertEqual(env["OVERLAYBD_RECOVERY_MODE"], "off")
+            self.assertNotIn("OVERLAYBD_RECOVERY_TIMEOUT", env)
+        self.assertIn("seq 1 300", agent["args"][0])
+        self.assertNotIn("startupProbe", ublkd)
+
+        # Removed "manual" mode and unknown modes fail fast.
+        for mode in ("manual", "invalid"):
+            with self.subTest(mode=mode):
+                result = render(
+                    CHARTS / "fast-sandbox",
+                    {"runtime": {"overlaybd": {"enabled": True, "recoveryMode": mode}}},
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(
+                    "runtime.overlaybd.recoveryMode must be off or auto", result.stderr
+                )
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

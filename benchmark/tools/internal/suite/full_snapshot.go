@@ -319,6 +319,27 @@ func (s *fullSnapshotSuite) Run(ctx context.Context, rc RunContext) (*report.Sui
 	return res, samples, nil
 }
 
+// fullSnapshotCloneResourceLimits removes "disk" from template resourceLimits
+// before cloning a Full Snapshot: opensandbox-server requires resourceLimits on
+// snapshot restore but fixes resources to the snapshot's recorded cpu/memory
+// shape and rejects "disk" with HTTP 400.
+func fullSnapshotCloneResourceLimits(limits opensandbox.ResourceLimits) opensandbox.ResourceLimits {
+	if len(limits) == 0 {
+		return nil
+	}
+	out := make(opensandbox.ResourceLimits, len(limits))
+	for k, v := range limits {
+		if k == "disk" {
+			continue
+		}
+		out[k] = v
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (s *fullSnapshotSuite) runCase(
 	ctx context.Context,
 	client *BenchClient,
@@ -437,7 +458,7 @@ func (s *fullSnapshotSuite) runCase(
 	immStart := time.Now()
 	immClone, err := client.CreateSandbox(ctx, CreateOptions{
 		SnapshotID:            snapInfo.ID,
-		ResourceLimits:        limits,
+		ResourceLimits:        fullSnapshotCloneResourceLimits(limits),
 		ReadinessPollInterval: pollInterval,
 		SkipFirstExec:         true,
 		Metadata: map[string]string{
@@ -481,7 +502,7 @@ func (s *fullSnapshotSuite) runCase(
 	pubStart := time.Now()
 	pubClone, err := client.CreateSandbox(ctx, CreateOptions{
 		SnapshotID:            snapInfo.ID,
-		ResourceLimits:        limits,
+		ResourceLimits:        fullSnapshotCloneResourceLimits(limits),
 		ReadinessPollInterval: pollInterval,
 		SkipFirstExec:         true,
 		Metadata: map[string]string{
@@ -537,7 +558,7 @@ func (s *fullSnapshotSuite) runCase(
 		cnStart := time.Now()
 		cnClone, err := client.CreateSandbox(ctx, CreateOptions{
 			SnapshotID:            snapInfo.ID,
-			ResourceLimits:        limits,
+			ResourceLimits:        fullSnapshotCloneResourceLimits(limits),
 			ReadinessPollInterval: pollInterval,
 			SkipFirstExec:         true,
 			Metadata: map[string]string{
@@ -800,7 +821,7 @@ func (s *fullSnapshotSuite) runRepeatedSnapshots(
 		cloneStart := time.Now()
 		clone, cErr := client.CreateSandbox(ctx, CreateOptions{
 			SnapshotID:            lastSnapID,
-			ResourceLimits:        limits,
+			ResourceLimits:        fullSnapshotCloneResourceLimits(limits),
 			ReadinessPollInterval: pollInterval,
 			SkipFirstExec:         true,
 			Metadata: map[string]string{

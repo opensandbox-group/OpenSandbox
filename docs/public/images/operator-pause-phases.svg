@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="1500" height="728" viewBox="0 0 1500 728" role="img" aria-labelledby="title desc">
 <title id="title">Pause and resume phases</title>
-<desc id="desc">State machine of BatchSandbox phases: Pending becomes Succeed when a pod is ready. spec.pause=true moves Succeed through Pausing to Paused; failure records PauseFailed and returns to Succeed. spec.pause=false moves Paused through Resuming back to Succeed; failure records ResumeFailed and returns to Paused. Succeed can end in Failed on terminal runtime failure.</desc>
+<desc id="desc">A BatchSandbox goes from Pending to Succeed when its pod is ready. Pause moves through Pausing to Paused. Resume moves through Resuming to Succeed. A missing or unusable snapshot returns the sandbox to Paused. A pod start failure during restore can leave it Failed with ResumeFailed=True, allowing an explicit retry through Resuming.</desc>
 <defs>
 <marker id="control" markerWidth="9" markerHeight="8" refX="8" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L9 4L0 8Z" fill="#dc6b2e"/></marker>
 <marker id="data" markerWidth="9" markerHeight="8" refX="8" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L9 4L0 8Z" fill="#2563eb"/></marker>
@@ -51,17 +51,21 @@
 <text x="1104" y="276" class="edge" style="fill:#dc6b2e">committed</text>
 <path d="M1340 336V408H980V476" fill="none" stroke="#2563eb" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#data)"/>
 <text x="1010" y="400" class="edge" style="fill:#2563eb">spec.pause = false</text>
-<path d="M860 528H540V340" fill="none" stroke="#2563eb" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#data)"/>
-<text x="580" y="516" class="edge" style="fill:#2563eb">snapshot pod Ready</text>
+<path d="M910 480V450H560V340" fill="none" stroke="#2563eb" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#data)"/>
+<text x="572" y="442" class="edge" style="fill:#2563eb">snapshot pod Ready</text>
 <path d="M920 336V408H640V340" fill="none" stroke="#8b9aa7" stroke-width="2.3" stroke-dasharray="5 5" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#blocked)"/>
 <text x="670" y="400" class="edge" style="fill:#597080">PauseFailed</text>
-<path d="M1100 528H1340V340" fill="none" stroke="#8b9aa7" stroke-width="2.3" stroke-dasharray="5 5" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#blocked)"/>
-<text x="1140" y="516" class="edge" style="fill:#597080">ResumeFailed</text>
+<path d="M1100 528H1390V340" fill="none" stroke="#8b9aa7" stroke-width="2.3" stroke-dasharray="5 5" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#blocked)"/>
+<text x="1140" y="516" class="edge" style="fill:#597080">snapshot unavailable</text>
+<path d="M860 504H664" fill="none" stroke="#8b9aa7" stroke-width="2.3" stroke-dasharray="5 5" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#blocked)"/>
+<text x="680" y="493" class="edge" style="fill:#597080">pod start failure</text>
+<path d="M660 552H856" fill="none" stroke="#2563eb" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#data)"/>
+<text x="680" y="575" class="edge" style="fill:#2563eb">explicit retry</text>
 <path d="M480 336V476" fill="none" stroke="#8b9aa7" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#blocked)"/>
 <text x="320" y="412" class="edge" style="fill:#597080">terminal failure</text>
 
 <rect x="48" y="620" width="1404" height="64" rx="10" fill="#f7f9fc" stroke="#d6e1e9" stroke-width="1.5"/>
 <text x="72" y="648" class="heading">Lifecycle contract</text>
 <text x="280" y="648" class="body">spec.pause is the intent — the controller never clears it; progress is acked via status.pauseObservedGeneration</text>
-<text x="72" y="672" class="label">single-replica only (spec.replicas = 1) · pause/resume runs through an internal SandboxSnapshot</text>
+<text x="72" y="672" class="label">Single replica only · internal SandboxSnapshot · retry from Failed requires ResumeFailed=True</text>
 </svg>

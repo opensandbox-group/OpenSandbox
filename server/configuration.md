@@ -64,7 +64,7 @@ Example files: [`example.config.toml`](opensandbox_server/examples/example.confi
 | `max_sandbox_timeout_seconds` | integer \| omitted | `null` | Cap on the `timeout` field of **create** requests (≥ 60). Does not apply to renew-expiration or total lifetime. Omit to disable. |
 | `timeout_keep_alive` | integer | `30` | Idle keep-alive timeout (s) passed to uvicorn. |
 | `timeout_graceful_shutdown` | integer | `5` | Seconds uvicorn waits for in-flight requests before forcing shutdown. |
-| `limit_concurrency` | integer | `1024` | Max concurrent connections before 503 backpressure. `0` disables. |
+| `limit_concurrency` | integer | `1024` | Max concurrent in-flight HTTP requests before 503 backpressure (`/health` and `/version` are exempt). `0` disables. |
 | `backlog` | integer | `2048` | Socket listen backlog passed to uvicorn. |
 | `thread_pool_size` | integer | `200` | Anyio threadpool size for sync route handlers. |
 | `loop` | `"auto"` \| `"uvloop"` \| `"asyncio"` | `"auto"` | Event loop; `auto` prefers uvloop. |
@@ -292,6 +292,7 @@ Persistence backend for server-managed resources (snapshot metadata today; futur
 | `postgresql.connect_timeout_seconds` | integer | `5` | Max time to establish initial connections. |
 | `postgresql.pool_timeout_seconds` | number | `5` | Max wait for a pooled connection. |
 | `postgresql.snapshot_recovery_interval_seconds` | number | `15` | Unfinished-snapshot recovery scan interval (takeover latency, not correctness). |
+| `lifecycle_history.enabled` | boolean | `false` | When `true` with `type = "postgresql"`, upsert sandbox create/delete into shared table `sandbox_lifecycle_history` (async, best-effort), including the sandbox `metadata` label map. A metadata patch updates that label map on the open row. Console BFF uses the same table and refreshes labels from live sandboxes. Does not change Lifecycle API behavior. |
 
 Notes:
 
@@ -302,6 +303,10 @@ Notes:
 ```toml
 [store]
 type = "postgresql"
+
+# Optional: durable sandbox lifecycle audit for Console (PostgreSQL only)
+# [store.lifecycle_history]
+# enabled = true
 ```
 
 ```bash
@@ -453,4 +458,4 @@ For API request fields (`networkPolicy`, volumes, etc.), see the OpenAPI specs u
 
 ### Administrator scan detection
 
-`[egress.scan_detection]` defaults to `mode = "off"`. Supported enabled modes are `detect` and `quarantine` with ordinary `dns+nft` or `forward` sidecars. This configuration requires a matching egress image; enabled deployments use a feature-specific readiness path. See [scan detection and quarantine](../docs/guides/scan-detection.md) for parameters, fixed sampling precedence, workload capability restrictions, supported creation paths, notification semantics, and rollback boundaries. None of these security settings are forwarded from request environment variables. Quarantine is incompatible with workloads requiring NET_RAW or SYS_ADMIN; detect mode adds no workload capability restriction.
+`[egress.scan_detection]` defaults to `mode = "off"`. Supported enabled modes are `detect` and `quarantine` with ordinary `dns+nft` or `forward` sidecars. This configuration requires a matching egress image; enabled deployments use a feature-specific readiness path. See [scan detection and quarantine](../docs/guides/scan-detection.md) for parameters, fixed sampling precedence, workload capability restrictions, supported creation paths, notification semantics, and rollback boundaries. None of these security settings are forwarded from request environment variables. Quarantine is incompatible with workloads requiring NET_RAW or SYS_ADMIN; detect mode adds no workload capability restriction. The internal threshold keys (`sample_rate`, `canary_cidr_hits`, `canary_port_hosts`, `port_fanout`, `ip_fanout`) are deprecated in `1.3.2` (logging a startup warning when set) and scheduled for removal in `1.4.0`.

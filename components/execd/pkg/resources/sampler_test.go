@@ -227,6 +227,28 @@ func TestSamplerPrimesNewAllocationDuringPreviousCPUWindow(t *testing.T) {
 	})
 }
 
+type pressureBackend struct {
+	hostBackend
+	reads int
+}
+
+func (b *pressureBackend) pressure() Pressure {
+	b.reads++
+	return Pressure{CPUSomeAvg10: new(12.0)}
+}
+
+func TestSampleBackendSkipsPressureAfterBindingAndRollback(t *testing.T) {
+	source := &pressureBackend{}
+	previous := binding.Apply(&binding.RuntimeBinding{SandboxID: "pooled"})
+	defer binding.Apply(previous)
+	sample, _ := sampleBackend(t.Context(), time.Millisecond, source)
+	require.Empty(t, sample.Pressure)
+	binding.Apply(nil)
+	sample, _ = sampleBackend(t.Context(), time.Millisecond, source)
+	require.Empty(t, sample.Pressure)
+	require.Zero(t, source.reads)
+}
+
 func TestThrottlingBaselinesTrackCountersIndependently(t *testing.T) {
 	var baselines throttlingBaseline
 	raw := cpuThrottlingReadings{

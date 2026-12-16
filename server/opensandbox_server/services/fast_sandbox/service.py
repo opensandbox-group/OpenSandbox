@@ -465,14 +465,39 @@ class FastSandboxService(SandboxService, ExtensionService):
         # Template mode: the resolved artifact reference becomes
         # the FastPath image; workload shape comes from the golden image.
         template_entrypoint: Optional[list[str]] = None
+        audit_shape = None
+        template_id = (request.template_id or "").strip()
         pool_is_resource_aware = False
-        if request.template_id and request.template_id.strip():
-            template_id = request.template_id.strip()
-            image_ref, template_entrypoint, template_machine = await asyncio.to_thread(
-                lambda: self.resolve_template_service().resolve_template_artifact(
-                    template_id
+        from opensandbox_server.services.lifecycle_history import (
+            lifecycle_history_enabled,
+            publish_lifecycle_history_shape,
+            shape_from_template_spec,
+        )
+
+        if template_id:
+            if lifecycle_history_enabled():
+                resolved = await asyncio.to_thread(
+                    lambda: self.resolve_template_service().resolve_template_for_create(
+                        template_id
+                    )
                 )
-            )
+                image_ref = resolved.image_ref
+                template_entrypoint = resolved.entrypoint
+                template_machine = resolved.machine
+                audit_shape = shape_from_template_spec(
+                    resolved.source_image,
+                    resolved.machine,
+                    artifact_refs={
+                        "resolved_image": image_ref,
+                        "template_id": template_id,
+                    },
+                )
+            else:
+                image_ref, template_entrypoint, template_machine = await asyncio.to_thread(
+                    lambda: self.resolve_template_service().resolve_template_artifact(
+                        template_id
+                    )
+                )
             # OSEP-0026: pool mode is the forwarding gate for the template's
             # recorded machine shape.
             pool_is_resource_aware = (
@@ -523,14 +548,28 @@ class FastSandboxService(SandboxService, ExtensionService):
                         "message": str(exc),
                     },
                 ) from exc
+            if lifecycle_history_enabled():
+                observed_limits = request.resolved_snapshot_limits or pool.resources
+                pooled_limits = {
+                    key: str(value)
+                    for key, value in observed_limits.items()
+                    if key in {"cpu", "memory"} and value
+                }
+                if pooled_limits:
+                    from opensandbox_server.api.schema import ResourceLimits
+                    from opensandbox_server.services.lifecycle_history import LifecycleHistoryShape
+
+                    image = request.image.uri if request.image is not None else None
+                    audit_shape = LifecycleHistoryShape(
+                        image_uri=str(image) if image else None,
+                        resource_limits=ResourceLimits(root=pooled_limits),
+                    )
 
         rootfs_request = None
         # OSEP-0028: CreateRootfsSandbox is only accepted by FastPath on
         # ResourceAware Firecracker pools; LegacySlot pools restore RootfsOnly
         # snapshots through standard CreateSandbox with pool-fixed resources.
         if request._resolved_rootfs_only and pool_is_resource_aware:
-            from opensandbox_server.services.k8s.snapshot_runtime import build_public_snapshot_name
-
             if not request.snapshot_id:
                 raise HTTPException(status_code=400, detail="Missing RootfsOnly snapshot ID")
             limits = request.resource_limits.root if request.resource_limits is not None else None
@@ -542,45 +581,103 @@ class FastSandboxService(SandboxService, ExtensionService):
                 create_request.resources.limits.cpu = limits.get("cpu", "")
                 create_request.resources.limits.memory = limits.get("memory", "")
             rootfs_request = pb2.CreateRootfsSandboxRequest(create=create_request)
-            rootfs_request.snapshot_name = build_public_snapshot_name(request.snapshot_id)
+            manifest_ref = (request.resolved_snapshot_manifest_ref or "").strip()
+            artifact_digest = (request.resolved_snapshot_artifact_digest or "").strip()
+            if manifest_ref and artifact_digest:
+                rootfs_request.artifact.manifest_ref = manifest_ref
+                rootfs_request.artifact.artifact_digest = artifact_digest
+            else:
+                from opensandbox_server.services.k8s.snapshot_runtime import (
+                    build_public_snapshot_name,
+                )
+
+                rootfs_request.snapshot_name = build_public_snapshot_name(
+                    request.snapshot_id
+                )
             defaults = request.resolved_snapshot_limits or {}
             rootfs_request.source_limits.cpu = defaults.get("cpu", "")
             rootfs_request.source_limits.memory = defaults.get("memory", "")
+            if lifecycle_history_enabled() and limits:
+                caller_limits = {
+                    key: str(value)
+                    for key, value in limits.items()
+                    if key in {"cpu", "memory"} and str(value).strip()
+                }
+                if caller_limits:
+                    from opensandbox_server.api.schema import ResourceLimits
+                    from opensandbox_server.services.lifecycle_history import (
+                        LifecycleHistoryShape,
+                    )
+
+                    image = request.image.uri if request.image is not None else None
+                    audit_shape = LifecycleHistoryShape(
+                        image_uri=str(image) if image else None,
+                        resource_limits=ResourceLimits(root=caller_limits),
+                    )
 
         sandbox_id = create_request.request_id
         sync_started = time.perf_counter()
         rpc_ms = -1
 
+        from opensandbox_server.services.snapshot_restore import (
+            snapshot_restore_inflight,
+        )
+
         try:
-            rpc_started = time.perf_counter()
-            timeout_ms = int(self._k8s.fastpath_wait_ready_seconds * 1000)
-            if rootfs_request is not None:
-                create_rootfs_async = getattr(
-                    self._fastpath, "create_rootfs_sandbox_async", None
-                )
-                if inspect.iscoroutinefunction(create_rootfs_async):
-                    response = await create_rootfs_async(
-                        rootfs_request, wait_timeout_millis=timeout_ms
+            with snapshot_restore_inflight(
+                request.snapshot_id, template_id=template_id
+            ):
+                rpc_started = time.perf_counter()
+                timeout_ms = int(self._k8s.fastpath_wait_ready_seconds * 1000)
+                if rootfs_request is not None:
+                    create_rootfs_async = getattr(
+                        self._fastpath, "create_rootfs_sandbox_async", None
                     )
+
+                    async def _invoke_create_rootfs(req: pb2.CreateRootfsSandboxRequest):
+                        if inspect.iscoroutinefunction(create_rootfs_async):
+                            return await create_rootfs_async(
+                                req, wait_timeout_millis=timeout_ms
+                            )
+                        return await asyncio.to_thread(
+                            self._fastpath.create_rootfs_sandbox,
+                            req,
+                            wait_timeout_millis=timeout_ms,
+                        )
+
+                    try:
+                        response = await _invoke_create_rootfs(rootfs_request)
+                    except FastPathInvalidArgument as exc:
+                        if (
+                            rootfs_request.WhichOneof("source") == "artifact"
+                            and request.snapshot_id
+                            and "snapshot_name or template_name required" in exc.message
+                        ):
+                            from opensandbox_server.services.k8s.snapshot_runtime import (
+                                build_public_snapshot_name,
+                            )
+
+                            fallback_req = pb2.CreateRootfsSandboxRequest()
+                            fallback_req.CopyFrom(rootfs_request)
+                            fallback_req.snapshot_name = build_public_snapshot_name(
+                                request.snapshot_id
+                            )
+                            response = await _invoke_create_rootfs(fallback_req)
+                        else:
+                            raise
                 else:
-                    response = await asyncio.to_thread(
-                        self._fastpath.create_rootfs_sandbox,
-                        rootfs_request,
-                        wait_timeout_millis=timeout_ms,
-                    )
-            else:
-                create_async = getattr(self._fastpath, "create_sandbox_async", None)
-                if inspect.iscoroutinefunction(create_async):
-                    response = await create_async(
-                        create_request, wait_timeout_millis=timeout_ms
-                    )
-                else:
-                    response = await asyncio.to_thread(
-                        self._fastpath.create_sandbox,
-                        create_request,
-                        wait_timeout_millis=timeout_ms,
-                    )
-            rpc_ms = int((time.perf_counter() - rpc_started) * 1000)
+                    create_async = getattr(self._fastpath, "create_sandbox_async", None)
+                    if inspect.iscoroutinefunction(create_async):
+                        response = await create_async(
+                            create_request, wait_timeout_millis=timeout_ms
+                        )
+                    else:
+                        response = await asyncio.to_thread(
+                            self._fastpath.create_sandbox,
+                            create_request,
+                            wait_timeout_millis=timeout_ms,
+                        )
+                rpc_ms = int((time.perf_counter() - rpc_started) * 1000)
         except (
             FastPathInvalidArgument,
             FastPathConflict,
@@ -630,7 +727,7 @@ class FastSandboxService(SandboxService, ExtensionService):
                 idle_policy_annotation,
             )
 
-        return self._build_create_response(
+        create_response = self._build_create_response(
             request,
             info,
             sandbox_id=sandbox_id,
@@ -640,6 +737,13 @@ class FastSandboxService(SandboxService, ExtensionService):
             ),
             entrypoint=template_entrypoint,
         )
+        if audit_shape is not None and lifecycle_history_enabled():
+            publish_lifecycle_history_shape(
+                image_uri=audit_shape.image_uri,
+                resource_limits=audit_shape.resource_limits,
+                artifact_refs=audit_shape.artifact_refs,
+            )
+        return create_response
 
     def _build_create_response(
         self,

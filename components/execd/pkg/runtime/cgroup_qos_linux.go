@@ -216,7 +216,7 @@ func InitCgroupQoS(cfg isolation.Config, initMode bool, clone3Compat bool) error
 			return nil
 		}
 	}
-	resources.SetQoSCPUThrottlingBaseDir(baseDir)
+	resources.SetPreQoSBaseDir(baseDir)
 
 	if err := moveExistingBaseProcs(baseDir, systemDir, externalDir); err != nil {
 		msg := fmt.Sprintf("cannot move execd into %s: %v", systemDir, err)
@@ -338,7 +338,7 @@ func (s *cgroupQoSState) reset() {
 	s.workloadProcsPath = ""
 	s.mu.Unlock()
 	cgroupfs.ResetSandboxV2Scope()
-	resources.SetQoSCPUThrottlingBaseDir("")
+	resources.SetPreQoSBaseDir("")
 }
 
 func (s *cgroupQoSState) setState(st LayerState) {

@@ -914,8 +914,13 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Resume a paused sandbox
-         * @description Resume execution of a paused sandbox. Poll GET /sandboxes/{sandboxId} to track state transition through Resuming and eventually Running.
+         * Resume a sandbox
+         * @description Resume execution of a paused sandbox. An explicit retry is also accepted
+         *     for a Kubernetes BatchSandbox in Failed when its ResumeFailed condition
+         *     is True and no terminal Pod failure was recorded. Other Failed sandboxes
+         *     return 409 Conflict.
+         *     Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
+         *     If an explicit timeout is unsupported or outside the runtime's resume limits, return 400 without resuming the sandbox.
          */
         post: {
             parameters: {
@@ -927,12 +932,22 @@ export interface paths {
                 };
                 cookie?: never;
             };
-            requestBody?: never;
+            requestBody?: {
+                content: {
+                    /**
+                     * @example {
+                     *       "timeout": 3600
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ResumeSandboxRequest"];
+                };
+            };
             responses: {
                 /**
                  * @description Resume operation accepted.
                  *
-                 *     Sandbox will transition from Paused → Resuming → Running.
+                 *     A successful resume transitions from Paused through Resuming to Running.
+                 *     An eligible retry starts from Failed and follows the same path through Resuming.
                  *     Poll GET /sandboxes/{sandboxId} to track progress.
                  */
                 202: {
@@ -942,6 +957,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
@@ -1457,6 +1473,7 @@ export interface components {
          *     - Running → Pausing (when pause is requested)
          *     - Pausing → Paused (pause operation completes)
          *     - Paused → Resuming (when resume is requested)
+         *     - Failed → Resuming (when an explicit resume retry is accepted for a Kubernetes BatchSandbox with ResumeFailed=True and no terminal Pod failure)
          *     - Resuming → Running (when resume operation completes)
          *     - Running/Paused → Stopping (when kill is requested or TTL expires)
          *     - Stopping → Terminated (kill/timeout operation completes)
@@ -2003,6 +2020,16 @@ export interface components {
          */
         FsbTemplateResourceLimits: {
             [key: string]: string;
+        };
+        ResumeSandboxRequest: {
+            /**
+             * @description Sandbox lifetime in seconds, starting when the sandbox resumes.
+             *     Omit this field or set it to null to use the runtime's default resume behavior.
+             *     For CreateSandboxRequest.timeout, omission or null instead requests a sandbox without automatic expiration.
+             *     Resume accepts positive seconds as a signed 64-bit integer. Create's 60-second minimum and
+             *     server.max_sandbox_timeout_seconds do not automatically apply. A runtime may impose its own resume limits.
+             */
+            timeout?: number | null;
         };
         RenewSandboxExpirationRequest: {
             /**

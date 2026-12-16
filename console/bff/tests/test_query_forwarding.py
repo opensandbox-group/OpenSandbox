@@ -74,10 +74,10 @@ class QueryForwardingTests(unittest.TestCase):
                 return client.get(path)
 
     def _tenant_cookie(self) -> str:
-        return encode_session(self.settings, tenant_session("acme", "ns-acme"))
+        return encode_session(self.settings, tenant_session(self.settings, "acme", "ns-acme", "key-one"))
 
     def _admin_cookie(self) -> str:
-        return encode_session(self.settings, admin_session())
+        return encode_session(self.settings, admin_session(self.settings, self.settings.bff_admin_token))
 
     def test_tenant_sandbox_list_keeps_every_state(self) -> None:
         resp = self._get(self._tenant_cookie(), "/api/sandboxes?state=Running&state=Paused&page=2")

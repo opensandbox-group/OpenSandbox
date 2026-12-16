@@ -38,10 +38,11 @@ const (
 	PoolModeResourceAware       = "ResourceAware"
 	PoolModeLegacySlot          = "LegacySlot"
 
-	DefaultProfileName        = "fast-sandbox-overlaybd-ref"
-	DefaultRegistryHostPath   = "/var/lib/opensandbox-bench/registry"
-	DefaultPoolNetworkCIDR    = "172.16.0.0/20"
-	DefaultMaxSandboxesPerPod = 1000
+	DefaultProfileName                          = "fast-sandbox-overlaybd-ref"
+	DefaultRegistryHostPath                     = "/var/lib/opensandbox-bench/registry"
+	DefaultPoolNetworkCIDR                      = "172.16.0.0/20"
+	DefaultMaxSandboxesPerPod                   = 1000
+	DefaultEgressScaleEnforcementTimeoutSeconds = 90
 )
 
 // SupportedRuntimes lists every runtime a BenchmarkProfile may declare; Validate rejects others.
@@ -156,6 +157,7 @@ type FastSandboxPoolSpec struct {
 	EgressImage           string                  `yaml:"egressImage,omitempty" json:"egressImage,omitempty"`
 	NetworkCIDR           string                  `yaml:"networkCIDR,omitempty" json:"networkCIDR,omitempty"`
 	ImagePullSecrets      []string                `yaml:"imagePullSecrets,omitempty" json:"imagePullSecrets,omitempty"`
+	SoftMemoryReclaim     bool                    `yaml:"softMemoryReclaim,omitempty" json:"softMemoryReclaim,omitempty"`
 }
 
 type OvercommitRatioSpec struct {
@@ -185,6 +187,8 @@ type SuitesSpec struct {
 	DataplaneMicrobench *DataplaneMicrobenchSuiteSpec `yaml:"dataplaneMicrobench,omitempty" json:"dataplaneMicrobench,omitempty"`
 	NoisyNeighbor       *NoisyNeighborSuiteSpec       `yaml:"noisyNeighbor,omitempty" json:"noisyNeighbor,omitempty"`
 	RolloutDisruption   *RolloutDisruptionSuiteSpec   `yaml:"rolloutDisruption,omitempty" json:"rolloutDisruption,omitempty"`
+	EgressScale         *EgressScaleSuiteSpec         `yaml:"egressScale,omitempty" json:"egressScale,omitempty"`
+	SoftMemoryReclaim   *SoftMemoryReclaimSuiteSpec   `yaml:"softMemoryReclaim,omitempty" json:"softMemoryReclaim,omitempty"`
 	Custom              map[string]map[string]any     `yaml:"custom,omitempty" json:"custom,omitempty"`
 }
 
@@ -342,6 +346,32 @@ type RolloutDisruptionSuiteSpec struct {
 	DaemonSetName           string   `yaml:"daemonSetName,omitempty" json:"daemonSetName,omitempty"`
 	ReadinessPollMs         int      `yaml:"readinessPollMs,omitempty" json:"readinessPollMs,omitempty"`
 	TraceSamplerArg         *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
+}
+
+type EgressScaleSuiteSpec struct {
+	Steps                     []int    `yaml:"steps,omitempty" json:"steps,omitempty"`
+	BatchCreateConcurrency    int      `yaml:"batchCreateConcurrency,omitempty" json:"batchCreateConcurrency,omitempty"`
+	MaxBatchFailureRate       float64  `yaml:"maxBatchFailureRate,omitempty" json:"maxBatchFailureRate,omitempty"`
+	MarginalProbeCount        int      `yaml:"marginalProbeCount,omitempty" json:"marginalProbeCount,omitempty"`
+	UpdateWaveConcurrency     int      `yaml:"updateWaveConcurrency,omitempty" json:"updateWaveConcurrency,omitempty"`
+	EnforcementProbeCount     int      `yaml:"enforcementProbeCount,omitempty" json:"enforcementProbeCount,omitempty"`
+	EnforcementPollIntervalMs int      `yaml:"enforcementPollIntervalMs,omitempty" json:"enforcementPollIntervalMs,omitempty"`
+	EnforcementTimeoutSeconds int      `yaml:"enforcementTimeoutSeconds,omitempty" json:"enforcementTimeoutSeconds,omitempty"`
+	EchoServiceHost           string   `yaml:"echoServiceHost,omitempty" json:"echoServiceHost,omitempty"`
+	EchoListenPort            int      `yaml:"echoListenPort,omitempty" json:"echoListenPort,omitempty"`
+	ReadinessPollMs           int      `yaml:"readinessPollMs,omitempty" json:"readinessPollMs,omitempty"`
+	SandboxTimeoutSeconds     int      `yaml:"sandboxTimeoutSeconds,omitempty" json:"sandboxTimeoutSeconds,omitempty"`
+	SkipSingleNodeIsolation   bool     `yaml:"skipSingleNodeIsolation,omitempty" json:"skipSingleNodeIsolation,omitempty"`
+	TraceSamplerArg           *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
+}
+
+type SoftMemoryReclaimSuiteSpec struct {
+	Modes            []string `yaml:"modes,omitempty" json:"modes,omitempty"`
+	TargetBudgetMiB  int      `yaml:"targetBudgetMiB,omitempty" json:"targetBudgetMiB,omitempty"`
+	FleetSize        int      `yaml:"fleetSize,omitempty" json:"fleetSize,omitempty"`
+	QuietHoldSeconds int      `yaml:"quietHoldSeconds,omitempty" json:"quietHoldSeconds,omitempty"`
+	FastletImage     string   `yaml:"fastletImage,omitempty" json:"fastletImage,omitempty"`
+	TraceSamplerArg  *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
 }
 
 // Load reads and validates a BenchmarkProfile from a file path.
@@ -536,6 +566,49 @@ func (p *BenchmarkProfile) ApplyDefaults() {
 		}
 		if rd.ReadinessPollMs == 0 {
 			rd.ReadinessPollMs = 10
+		}
+	}
+	if es := p.Suites.EgressScale; es != nil {
+		if len(es.Steps) == 0 {
+			es.Steps = []int{32, 128, 512, 999}
+		}
+		if es.BatchCreateConcurrency == 0 {
+			es.BatchCreateConcurrency = 32
+		}
+		if es.MaxBatchFailureRate == 0 {
+			es.MaxBatchFailureRate = 0.05
+		}
+		if es.MarginalProbeCount == 0 {
+			es.MarginalProbeCount = 5
+		}
+		if es.EnforcementProbeCount == 0 {
+			es.EnforcementProbeCount = 4
+		}
+		if es.EnforcementPollIntervalMs == 0 {
+			es.EnforcementPollIntervalMs = 25
+		}
+		if es.EnforcementTimeoutSeconds == 0 {
+			es.EnforcementTimeoutSeconds = DefaultEgressScaleEnforcementTimeoutSeconds
+		}
+		if es.EchoListenPort == 0 {
+			es.EchoListenPort = 18088
+		}
+		if es.ReadinessPollMs == 0 {
+			es.ReadinessPollMs = 10
+		}
+		if es.SandboxTimeoutSeconds == 0 {
+			es.SandboxTimeoutSeconds = 3600
+		}
+	}
+	if sr := p.Suites.SoftMemoryReclaim; sr != nil {
+		if len(sr.Modes) == 0 {
+			sr.Modes = []string{"baseline", "reclaim"}
+		}
+		if sr.TargetBudgetMiB == 0 {
+			sr.TargetBudgetMiB = 12288
+		}
+		if sr.QuietHoldSeconds == 0 {
+			sr.QuietHoldSeconds = 25
 		}
 	}
 }
@@ -796,6 +869,61 @@ func (p *BenchmarkProfile) Validate() error {
 			}
 		}
 	}
+	if es := p.Suites.EgressScale; es != nil {
+		validateSampler("egressScale", es.TraceSamplerArg)
+		for i, st := range es.Steps {
+			if st <= 0 {
+				errs = append(errs, fmt.Errorf("suites.egressScale.steps[%d] must be > 0, got %d", i, st))
+			}
+		}
+		if es.BatchCreateConcurrency < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.batchCreateConcurrency must be >= 0, got %d", es.BatchCreateConcurrency))
+		}
+		if es.MaxBatchFailureRate < 0 || es.MaxBatchFailureRate > 1 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.maxBatchFailureRate must be in [0, 1], got %v", es.MaxBatchFailureRate))
+		}
+		if es.MarginalProbeCount < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.marginalProbeCount must be >= 0, got %d", es.MarginalProbeCount))
+		}
+		if es.UpdateWaveConcurrency < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.updateWaveConcurrency must be >= 0, got %d", es.UpdateWaveConcurrency))
+		}
+		if es.EnforcementProbeCount < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.enforcementProbeCount must be >= 0, got %d", es.EnforcementProbeCount))
+		}
+		if es.EnforcementPollIntervalMs < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.enforcementPollIntervalMs must be >= 0, got %d", es.EnforcementPollIntervalMs))
+		}
+		if es.EnforcementTimeoutSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.enforcementTimeoutSeconds must be >= 0, got %d", es.EnforcementTimeoutSeconds))
+		}
+		if es.EchoListenPort < 0 || es.EchoListenPort > 65535 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.echoListenPort must be in [0, 65535], got %d", es.EchoListenPort))
+		}
+		if es.ReadinessPollMs < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.readinessPollMs must be >= 0, got %d", es.ReadinessPollMs))
+		}
+		if es.SandboxTimeoutSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.sandboxTimeoutSeconds must be >= 0, got %d", es.SandboxTimeoutSeconds))
+		}
+	}
+	if sr := p.Suites.SoftMemoryReclaim; sr != nil {
+		validateSampler("softMemoryReclaim", sr.TraceSamplerArg)
+		for _, mode := range sr.Modes {
+			if mode != "baseline" && mode != "reclaim" {
+				errs = append(errs, fmt.Errorf("suites.softMemoryReclaim.modes contains unsupported mode %q (expected baseline or reclaim)", mode))
+			}
+		}
+		if sr.TargetBudgetMiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.softMemoryReclaim.targetBudgetMiB must be >= 0, got %d", sr.TargetBudgetMiB))
+		}
+		if sr.FleetSize < 0 || (sr.FleetSize > 0 && sr.FleetSize < 4) {
+			errs = append(errs, fmt.Errorf("suites.softMemoryReclaim.fleetSize must be 0 (auto) or >= 4, got %d", sr.FleetSize))
+		}
+		if sr.QuietHoldSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.softMemoryReclaim.quietHoldSeconds must be >= 0, got %d", sr.QuietHoldSeconds))
+		}
+	}
 
 	return errors.Join(errs...)
 }
@@ -846,6 +974,14 @@ func (p *BenchmarkProfile) EffectiveSamplerArg(suiteName string) float64 {
 	case "rollout-disruption":
 		if p.Suites.RolloutDisruption != nil && p.Suites.RolloutDisruption.TraceSamplerArg != nil {
 			return *p.Suites.RolloutDisruption.TraceSamplerArg
+		}
+	case "egress-scale":
+		if p.Suites.EgressScale != nil && p.Suites.EgressScale.TraceSamplerArg != nil {
+			return *p.Suites.EgressScale.TraceSamplerArg
+		}
+	case "soft-memory-reclaim":
+		if p.Suites.SoftMemoryReclaim != nil && p.Suites.SoftMemoryReclaim.TraceSamplerArg != nil {
+			return *p.Suites.SoftMemoryReclaim.TraceSamplerArg
 		}
 	}
 	return p.Environment.Tracing.DefaultSamplerArg

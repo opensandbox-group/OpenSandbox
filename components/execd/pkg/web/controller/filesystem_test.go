@@ -148,6 +148,39 @@ func TestFilesystemControllerRemoveFilesReturnsBadRequestForDirectory(t *testing
 	require.DirExists(t, dir)
 }
 
+func TestFilesystemControllerRemoveDirsReturnsBadRequestForFile(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "keep.txt")
+	require.NoError(t, os.WriteFile(file, []byte("keep"), 0o644))
+	ctrl, rec := newFilesystemController(t, http.MethodDelete, "/directories?path="+url.QueryEscape(file), nil)
+
+	ctrl.RemoveDirs()
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+	require.Contains(t, resp.Message, "path is not a directory")
+	require.FileExists(t, file)
+}
+
+func TestFilesystemControllerRemoveDirsRemovesLinkToDirectory(t *testing.T) {
+	tmpDir := t.TempDir()
+	targetDir := filepath.Join(tmpDir, "target")
+	linkPath := filepath.Join(tmpDir, "link")
+	require.NoError(t, os.Mkdir(targetDir, 0o755))
+	if err := os.Symlink(targetDir, linkPath); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	ctrl, rec := newFilesystemController(t, http.MethodDelete, "/directories?path="+url.QueryEscape(linkPath), nil)
+
+	ctrl.RemoveDirs()
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	_, err := os.Lstat(linkPath)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.DirExists(t, targetDir)
+}
+
 func TestFilesystemControllerRenameFilesRejectsEmptyPaths(t *testing.T) {
 	t.Setenv("EXECD_RENAME_EMPTY_PATH", "")
 	tests := []struct {
@@ -318,6 +351,39 @@ func TestFilesystemControllerSearchFilesRejectsInvalidPattern(t *testing.T) {
 			require.Equal(t, "invalid pattern [", resp.Message)
 		})
 	}
+}
+
+func TestFilesystemControllerSearchFilesMatchesLiteralBang(t *testing.T) {
+	tmpDir := t.TempDir()
+	bang := filepath.Join(tmpDir, "report!.txt")
+	require.NoError(t, os.WriteFile(bang, []byte("bang"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "report.txt"), []byte("plain"), 0o644))
+
+	rawURL := fmt.Sprintf("/files/search?path=%s&pattern=%s", url.QueryEscape(tmpDir), url.QueryEscape("report!*"))
+	ctrl, rec := newFilesystemController(t, http.MethodGet, rawURL, nil)
+
+	ctrl.SearchFiles()
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var files []model.FileInfo
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &files))
+	require.Len(t, files, 1)
+	require.Equal(t, bang, files[0].Path)
+}
+
+func TestFilesystemControllerSearchFilesRejectsUnclosedNegation(t *testing.T) {
+	tmpDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "alpha.txt"), []byte("alpha"), 0o644))
+
+	rawURL := fmt.Sprintf("/files/search?path=%s&pattern=%s", url.QueryEscape(tmpDir), url.QueryEscape("!(*.log"))
+	ctrl, rec := newFilesystemController(t, http.MethodGet, rawURL, nil)
+
+	ctrl.SearchFiles()
+
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
 }
 
 func TestFilesystemControllerSearchFilesHidesUploadStaging(t *testing.T) {

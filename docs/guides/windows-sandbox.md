@@ -1,231 +1,111 @@
 ---
 title: Windows Sandbox
-description: Run Windows guests inside Linux containers via KVM/QEMU, managed through the OpenSandbox lifecycle API.
+description: Run KVM/QEMU-backed Windows guests on Docker and Kubernetes BatchSandbox through the OpenSandbox lifecycle API.
 ---
 
 # Windows Sandbox
 
-A Windows sandbox runs a Windows guest in a Linux container via KVM/QEMU and is managed end-to-end through the OpenSandbox lifecycle API (create, expose endpoints, delete). The current Windows profile is based on [`dockur/windows`](https://github.com/dockur/windows), with service integration and capabilities provided by OpenSandbox.
+OpenSandbox runs Windows guests inside KVM/QEMU-enabled Linux containers (based on [`dockur/windows`](https://github.com/dockur/windows)) when a sandbox specifies `platform: {"os": "windows", "arch": "amd64"}`. The Lifecycle Server automatically wires `/dev/kvm`, `/dev/net/tun`, guest resource sizing, `execd`, and port forwarding so you can manage Windows instances through the standard SDKs and Lifecycle API.
 
-## Scope
+## Backend Support and Prerequisites
 
-This guide covers the OpenSandbox Server Windows profile (`platform.os=windows`):
+| Backend / Feature | Supported | Notes |
+|---|---|---|
+| **Docker** | Yes | Linux host must expose `/dev/kvm` and `/dev/net/tun`. |
+| **Kubernetes (`BatchSandbox`)** | Yes | Worker nodes must expose `/dev/kvm` and `/dev/net/tun` (Server adds `2 GiB` container memory overhead for QEMU). |
+| **Fast Sandbox / `agent-sandbox`** | No (`400 Bad Request`) | Rejected at creation time. |
+| **[Egress Forward Mode](/guides/egress-forward-mode) / [Scan Quarantine](/guides/scan-detection)** | No (`400 Bad Request`) | Incompatible with the Windows profile. |
 
-- Create a Windows sandbox
-- Check status and endpoints
-- Common resources and volume settings
-- Delete and cleanup
+### Resource and port rules
 
-## How it works
+- **Minimum `resourceLimits`**: `cpu >= 2`, `memory >= 4G`, and `disk >= 64G` (requests below these minimums fail with `INVALID_PARAMETER`). The server translates `resourceLimits` into `CPU_CORES`, `RAM_SIZE`, and `DISK_SIZE` automatically — do not set those three environment variables manually.
+- **Default exposed ports**: `44772` (`execd`), `8080`, `3389/tcp` & `3389/udp` (RDP), and `8006/tcp` (web VNC viewer), merged with any extra ports declared in `env["USER_PORTS"]`.
+- **Host storage allowlist**: Any `Host` volume bind (`/storage` for persistent Windows disk or `/boot.iso` for a local install ISO) must reside under a prefix listed in `[storage].allowed_host_paths` on the server.
 
-- **Runtime**: [`dockur/windows`](https://github.com/dockur/windows) runs the Windows guest in a Linux container (requires KVM/QEMU), using mount points such as `/storage` and `/boot.iso` for the system disk and install media.
-- **Control plane**: On create, OpenSandbox Server injects the Windows profile configuration (devices, capabilities, `execd`, port mappings) and enforces resource checks, state, and endpoint publication.
-- **Client**: You call the Lifecycle API or the Python SDK with `platform.os=windows`, then follow create → poll `Running` → get endpoints → use → delete.
+## Create and Connect to a Windows Sandbox
 
-## Prerequisites
+Windows first-boot installation takes several minutes unless you reuse a populated `/storage` directory or local `/boot.iso` image. Raise `ready_timeout` accordingly:
 
-- Reachable OpenSandbox Server (e.g. `http://localhost:8080`)
-- Host meets the Windows profile requirements:
-  - `/dev/kvm` present
-  - `/dev/net/tun` present
-- Server `storage.allowed_host_paths` configured for allowed host paths
-- A host directory to bind to `/storage` (recommended)
-- Optional: a local Windows ISO for `/boot.iso` (cuts repeated download time)
+::: code-group
 
-## Key settings and constraints
-
-### Platform and image
-
-- Set `platform: {"os":"windows","arch":"amd64"}` (`arm64` depends on the host)
-- Suggested image: `dockurr/windows:latest`; see [`dockur/windows` releases](https://github.com/dockur/windows/releases) and [Docker Hub tags](https://hub.docker.com/r/dockurr/windows/tags)
-
-### Minimum resources
-
-The Windows profile enforces:
-
-- `resourceLimits.cpu >= 2`
-- `resourceLimits.memory >= 4G`
-- `resourceLimits.disk >= 64G`
-
-### `resourceLimits` vs. environment variables
-
-If `resourceLimits` is set, the server maps it to and overwrites these env vars:
-
-- `CPU_CORES`
-- `RAM_SIZE`
-- `DISK_SIZE`
-
-Prefer `resourceLimits` only; do not set those three env vars manually.
-
-### Default ports and `USER_PORTS`
-
-The Windows profile wires these ports by default:
-
-- `44772` (execd)
-- `8080`
-- `3389/tcp`, `3389/udp` (RDP)
-- `8006/tcp` (typical web console)
-
-It also builds or merges `USER_PORTS` (often `44772,8080,3389,8006`).
-
-### Storage mounts
-
-- Bind a writable host directory to `/storage`
-- Optional: bind an ISO file to `/boot.iso` (`readOnly=true`)
-- Host paths must fall under `storage.allowed_host_paths` or the request is rejected
-
-## End-to-end example (Python)
-
-This flow:
-
-1. Create a Windows sandbox
-2. Wait until `Running`
-3. Get the `44772` endpoint
-4. Use the Python SDK against the sandbox
-5. Delete the sandbox
-
-### Minimal example
-
-```python
-import os
+```python [Python]
 from datetime import timedelta
-
 from opensandbox import SandboxSync
 from opensandbox.config import ConnectionConfigSync
-from opensandbox.models.sandboxes import PlatformSpec
+from opensandbox.models.sandboxes import Host, PlatformSpec, Volume
 
-BASE_URL = os.getenv("OPEN_SANDBOX_BASE_URL", "http://localhost:8080")
-API_KEY = os.getenv("OPEN_SANDBOX_API_KEY", "")
+config = ConnectionConfigSync(domain="localhost:8080", api_key="your-api-key")
 
-
-def main() -> None:
-    cfg = ConnectionConfigSync(
-        domain=BASE_URL,
-        api_key=API_KEY or None,
-    )
-
-    sbx = None
-    try:
-        sbx = SandboxSync.create(
-            image="dockurr/windows:latest",
-            timeout=timedelta(hours=12),
-            ready_timeout=timedelta(minutes=30),
-            resource={
-                "cpu": "4",
-                "memory": "8G",
-                "disk": "64G",
-            },
-            env={"VERSION": "11"},
-            entrypoint=["cmd", "/c", "echo OpenSandbox Windows profile"],
-            platform=PlatformSpec(os="windows", arch="amd64"),
-            connection_config=cfg,
-        )
-        print("created:", sbx.id)
-
-        endpoint = sbx.get_endpoint(44772)
-        print("execd endpoint:", endpoint.endpoint)
-        print("sdk health:", sbx.is_healthy())
-    finally:
-        if sbx is not None:
-            try:
-                sbx.kill()
-                print("deleted:", sbx.id)
-            finally:
-                sbx.close()
-
-
-if __name__ == "__main__":
-    main()
+sbx = SandboxSync.create(
+    "dockurr/windows:latest",
+    connection_config=config,
+    timeout=timedelta(hours=12),
+    ready_timeout=timedelta(minutes=30),
+    resource={"cpu": "4", "memory": "8G", "disk": "64G"},
+    platform=PlatformSpec(os="windows", arch="amd64"),
+    env={
+        "VERSION": "11",              # Or "11l", "10", or an https://... custom ISO URL
+        "USERNAME": "Admin",
+        "PASSWORD": "ChangeMe123!",
+    },
+    entrypoint=["cmd", "/c", "echo Windows ready"],
+    # Optional: persist disk state and supply a local ISO (paths must be in allowed_host_paths)
+    volumes=[
+        Volume(
+            name="win-storage",
+            host=Host(path="/data/opensandbox/win-storage"),
+            mount_path="/storage",
+            read_only=False,
+        ),
+        Volume(
+            name="win-iso",
+            host=Host(path="/data/iso/Win11_23H2.iso"),
+            mount_path="/boot.iso",
+            read_only=True,
+        ),
+    ],
+)
+try:
+    rdp = sbx.get_endpoint(3389)
+    viewer = sbx.get_endpoint(8006)
+    print("Web viewer:", viewer.endpoint, "RDP:", rdp.endpoint)
+finally:
+    sbx.destroy()
 ```
 
-> The sample keeps SDK health waiting (`ready_timeout=30m`). Windows cold start can be slow; increase `ready_timeout` as needed. For custom readiness logic, use `skip_health_check=True` and poll for `Running` in your app.
+```ts [TypeScript]
+import { ConnectionConfig, Sandbox } from "@alibaba-group/opensandbox";
 
-### Advanced options
+const config = new ConnectionConfig({ domain: "localhost:8080", apiKey: "your-api-key" });
 
-#### Persistent `/storage`
-
-Bind a host path to `/storage` for a persistent system/user data directory. The directory **need not exist** ahead of time: it may be created on bind mount (fresh), or reused if it already exists. `host.path` must still be under an allowed `storage.allowed_host_paths` prefix, regardless of whether the directory exists.
-
-```python
-from opensandbox.models.sandboxes import Host, Volume
-
-volumes = [
-    Volume(
-        name="win-storage",
-        host=Host(path="/data/opensandbox/windows-storage"),
-        mount_path="/storage",
-        read_only=False,
-    ),
-]
-# Pass as SandboxSync.create(..., volumes=volumes, ...)
-```
-
-#### Existing ISO on the host
-
-Bind a local Windows install ISO read-only to `/boot.iso` to avoid downloading media each time (also requires `allowed_host_paths`; the path must be a **file**):
-
-```python
-from opensandbox.models.sandboxes import Host, Volume
-
-volumes = [
-    Volume(
-        name="win-iso",
-        host=Host(path="/data/iso/Win11_23H2.iso"),
-        mount_path="/boot.iso",
-        read_only=True,
-    ),
-]
-```
-
-#### Customizing `dockur/windows`
-
-[`dockur/windows`](https://github.com/dockur/windows) is configured with **environment variables**. OpenSandbox passes your `env` into the container as documented upstream. **Install / UX** settings often include:
-
-- `VERSION`: Windows variant code (e.g. `11`, `11l`, `10` — full table in the project README) or, in some cases, a custom ISO `https://` URL
-- `USERNAME` / `PASSWORD`: first user and password (defaults in the image if omitted — see upstream)
-- `LANGUAGE`: install language (e.g. `English`, `Chinese`)
-- `REGION` / `KEYBOARD`: locale and layout (e.g. `en-US`, `zh-CN`)
-- Advanced cases may use `DHCP`, `ARGUMENTS` (extra QEMU args), etc. — see the [`dockur/windows` FAQ](https://github.com/dockur/windows)
-
-If you already set CPU, memory, and disk via `resourceLimits`, do **not** repeat the same **resource** keys in `env` as in the dockur docs; see [`resourceLimits` vs. environment variables](#resourcelimits-vs-environment-variables) above. Other non-resource keys can be combined freely.
-
-```python
-env = {
-    "VERSION": "11l",
-    "USERNAME": "Docker",
-    "PASSWORD": "your-secure-password",
-    "LANGUAGE": "Chinese",
-    "REGION": "zh-CN",
-    "KEYBOARD": "zh-CN",
+const sbx = await Sandbox.create({
+  connectionConfig: config,
+  image: "dockurr/windows:latest",
+  timeoutSeconds: 43200,
+  readyTimeoutSeconds: 1800,
+  resource: { cpu: "4", memory: "8G", disk: "64G" },
+  platform: { os: "windows", arch: "amd64" },
+  env: { VERSION: "11" },
+  entrypoint: ["cmd", "/c", "echo Windows ready"],
+});
+try {
+  const viewer = await sbx.getEndpoint(8006);
+  console.log("Web viewer:", viewer.endpoint);
+} finally {
+  await sbx.kill();
+  await sbx.close();
 }
 ```
 
-For the full list, defaults, and interactions, use the [`dockur/windows` repository](https://github.com/dockur/windows) and image tags.
+:::
 
-#### Using your own Windows image
+Additional [`dockur/windows` environment variables](https://github.com/dockur/windows) (such as `LANGUAGE`, `REGION`, `KEYBOARD`, or `ARGUMENTS` for extra QEMU flags) pass straight through `env`. When a local file is mounted at `/boot.iso`, `VERSION` is ignored in favor of that ISO.
 
-In [`dockur/windows` documentation](https://github.com/dockur/windows), **“your own”** usually means **which Windows install ISO to use** — not a custom recipe unrelated to upstream. The [custom install FAQ](https://github.com/dockur/windows#how-do-i-install-a-custom-image) states:
+## Troubleshooting
 
-- For an ISO **not** in the project’s version table, set `VERSION` to the ISO’s **download URL** (`https://...`); the container fetches and installs it.
-- If you **already have a local ISO file**, bind it to **`/boot.iso`** as in [Existing ISO on the host](#existing-iso-on-the-host) above; upstream documents that `VERSION` is then ignored.
-
-In OpenSandbox, set `VERSION` in `env` and, when needed, add a volume for the local ISO at `/boot.iso`, matching the upstream flow; keep `image` as `dockurr/windows` or another compatible upstream image, as in the other examples.
-
-Snippet for the **`VERSION` = ISO URL** case (same as passing `env` in the minimal example):
-
-```python
-env = {
-    "VERSION": "https://example.com/path/to/your.iso",
-    # same pattern as the minimal example for resource / platform / etc.
-}
-```
-
-## FAQ
-
-- `Unsupported platform.os 'windows'` on create — server build has no Windows profile; upgrade to a version that includes it.
-
-- `INVALID_PARAMETER` for `resourceLimits.*` — ensure `cpu >= 2`, `memory >= 4G`, `disk >= 64G`.
-
-- Stays `Pending` a long time — first Windows install is slow; check host resources and `/storage` space, and increase wait timeouts.
-
-- Status `Running` but endpoint unreachable — verify `GET /v1/sandboxes/{id}/endpoints/44772` returns a valid address; set `env.USER_PORTS` if you need more ports forwarded.
+| Symptom | Common Cause | Resolution |
+|---|---|---|
+| `INVALID_PARAMETER` on `resourceLimits` | Requested resources below Windows minimums | Set `cpu >= 2`, `memory >= 4G`, and `disk >= 64G`. |
+| Sandbox stays `Pending` or times out during readiness | Cold Windows installation or ISO download still running | Mount a local ISO to `/boot.iso`, reuse a warm `/storage` directory, and set `ready_timeout` to `30m+`. |
+| Volume mount rejected on create | Host path outside `[storage].allowed_host_paths`, or `/boot.iso` points to a directory instead of a file | Add the parent directory to `allowed_host_paths` in `config.toml` and ensure `/boot.iso` targets an `.iso` file. |
+| Custom guest port unreachable | Port not included in guest port forwarding | Pass `env={"USER_PORTS": "9000"}` (merged automatically with default ports `44772,8080,3389,8006`). |
