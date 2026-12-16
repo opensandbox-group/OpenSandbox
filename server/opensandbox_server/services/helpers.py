@@ -564,6 +564,10 @@ async def run_create_with_disconnect_rollback(
     if http_request is None:
         return await create_fn()
     from opensandbox_server.middleware.date_header import RAW_RECEIVE_SCOPE_KEY
+    from opensandbox_server.services.lifecycle_history import (
+        publish_lifecycle_history_shape,
+        take_lifecycle_history_shape,
+    )
 
     raw_receive = http_request.scope.get(RAW_RECEIVE_SCOPE_KEY, http_request.receive)
 
@@ -571,25 +575,35 @@ async def run_create_with_disconnect_rollback(
         while (await raw_receive()).get("type") != "http.disconnect":
             pass
 
+    async def _create_with_audit_shape() -> tuple[CreateSandboxResponse, Any]:
+        resp = await create_fn()
+        return resp, take_lifecycle_history_shape()
+
     disconnect_task = asyncio.create_task(_wait_disconnect())
-    work_task: asyncio.Task[CreateSandboxResponse] | None = None
+    work_task: asyncio.Task[tuple[CreateSandboxResponse, Any]] | None = None
     try:
         await asyncio.sleep(0)
         if disconnect_task.done():
             return Response(status_code=status.HTTP_408_REQUEST_TIMEOUT)
-        work_task = asyncio.create_task(create_fn())
+        work_task = asyncio.create_task(_create_with_audit_shape())
         done, _ = await asyncio.wait({work_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED)
         if work_task in done and not disconnect_task.done():
-            response = work_task.result()
+            response, audit_shape = work_task.result()
             await asyncio.sleep(0)
             if not disconnect_task.done():
+                if audit_shape is not None:
+                    publish_lifecycle_history_shape(
+                        image_uri=audit_shape.image_uri,
+                        resource_limits=audit_shape.resource_limits,
+                        artifact_refs=audit_shape.artifact_refs,
+                    )
                 return response
             await _rollback_undelivered_sandbox(service, response.id)
             return Response(status_code=status.HTTP_408_REQUEST_TIMEOUT)
         if not work_task.done():
             work_task.cancel()
         try:
-            response = await work_task
+            response, _ = await work_task
         except (asyncio.CancelledError, Exception):
             pass
         else:
@@ -598,7 +612,7 @@ async def run_create_with_disconnect_rollback(
     finally:
         if not disconnect_task.done():
             disconnect_task.cancel()
-            await asyncio.gather(disconnect_task, return_exceptions=True)
+        await asyncio.gather(disconnect_task, return_exceptions=True)
         if work_task is not None and not work_task.done():
             work_task.cancel()
             try:

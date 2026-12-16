@@ -55,6 +55,8 @@ class DateHeaderMiddleware:
             message = await asyncio.shield(disconnect_waiter)
             if message.get("type") == "http.disconnect":
                 disconnected = True
+            else:
+                disconnect_waiter = None
             return message
 
         async def send_with_date(message: Message) -> None:

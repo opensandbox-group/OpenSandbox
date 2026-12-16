@@ -810,3 +810,111 @@ def test_create_sandbox_client_disconnect_rolls_back_and_skips_history(
     assert rollbacks == expected
     assert history_scheduled == []
     assert sent_events[0] == ("http.response.start", 408)
+
+
+def test_create_sandbox_preserves_lifecycle_history_shape_across_disconnect_guard(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    from opensandbox_server.api.schema import ResourceLimits
+    from opensandbox_server.services import lifecycle_history as history_module
+
+    now = datetime.now(timezone.utc)
+    recorded: dict = {}
+
+    class _Repo:
+        def upsert_created(self, **kwargs: object) -> None:
+            recorded.update(kwargs)
+
+    class _StubService:
+        @staticmethod
+        async def create_sandbox(request) -> CreateSandboxResponse:
+            history_module.publish_lifecycle_history_shape(
+                image_uri="registry.example.com/template-src:1.0",
+                resource_limits=ResourceLimits(root={"cpu": "2", "memory": "4Gi"}),
+                artifact_refs={"template_id": "tpl-123", "resolved_image": "registry.example.com/baked:sha"},
+            )
+            return CreateSandboxResponse(
+                id="fsb-audit-1",
+                status=SandboxStatus(state="Running"),
+                metadata=None,
+                expiresAt=now + timedelta(hours=1),
+                createdAt=now,
+                entrypoint=["sleep", "60"],
+            )
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", _StubService())
+    monkeypatch.setattr(history_module, "lifecycle_history_enabled", lambda: True)
+    monkeypatch.setattr(history_module, "get_lifecycle_history_repository", lambda: _Repo())
+    monkeypatch.setattr(history_module, "_tenant_context", lambda: ("acme", "ns-acme"))
+
+    response = client.post("/v1/sandboxes", headers=auth_headers, json={"templateId": "tpl-123", "timeout": 60})
+    assert response.status_code == 202
+    assert recorded["image_uri"] == "registry.example.com/template-src:1.0"
+    assert recorded["cpu_limit"] == "2"
+    assert recorded["memory_gi"] == 4.0
+    assert recorded["create_request"]["artifact_refs"]["template_id"] == "tpl-123"
+
+
+def test_docker_create_sandbox_mid_flight_disconnect_rolls_back_without_loop_error() -> None:
+    import asyncio
+    import threading
+
+    from opensandbox_server.api.schema import ImageSpec, ResourceLimits
+
+    now = datetime.now(timezone.utc)
+    service = DockerSandboxService(config=AppConfig(runtime=RuntimeConfig(type="docker", execd_image="execd:test")))
+    service._validate_network_exists = lambda: None  # type: ignore[method-assign]
+    service._validate_volumes = lambda req, sid: ({}, [])  # type: ignore[method-assign]
+    release = threading.Event()
+    deleted: list[str] = []
+    entered_holder: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+
+    def slow_provision(sandbox_id, *args, **kwargs):
+        ev_loop, ev = entered_holder[0]
+        ev_loop.call_soon_threadsafe(ev.set)
+        assert release.wait(timeout=5)
+        return CreateSandboxResponse(
+            id=sandbox_id,
+            status=SandboxStatus(state="Running"),
+            createdAt=now,
+            entrypoint=["sleep", "60"],
+        )
+
+    service._provision_sandbox = slow_provision  # type: ignore[method-assign]
+    service.delete_sandbox = deleted.append  # type: ignore[method-assign]
+    req = CreateSandboxRequest(
+        image=ImageSpec(uri="python:3.11"),
+        entrypoint=["sleep", "60"],
+        timeout=60,
+        resourceLimits=ResourceLimits(root={"cpu": "500m", "memory": "512Mi"}),
+    )
+
+    async def run() -> list[dict]:
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        entered_holder.append((loop, entered))
+        loop_errors: list[dict] = []
+        loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
+        task = asyncio.create_task(service.create_sandbox(req))
+        wait_entered = asyncio.create_task(entered.wait())
+        try:
+            done, _ = await asyncio.wait({task, wait_entered}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+            if task in done:
+                task.result()
+            assert wait_entered in done
+            task.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+            await asyncio.sleep(0.02)
+            return loop_errors
+        finally:
+            release.set()
+            wait_entered.cancel()
+            await asyncio.gather(wait_entered, return_exceptions=True)
+
+    errors = asyncio.run(run())
+    assert len(deleted) == 1
+    assert errors == []
