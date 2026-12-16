@@ -20,11 +20,6 @@ from click.testing import CliRunner
 from opensandbox_cli.main import cli
 
 
-@pytest.fixture()
-def runner() -> CliRunner:
-    return CliRunner()
-
-
 class TestRootCLI:
     def test_help_lists_options_and_commands(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["--help"])
