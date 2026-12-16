@@ -139,7 +139,9 @@ rules:
   - patch
   - delete
 ---
-# Grants the FastPath gRPC API read access to Pools, Sandboxes and Snapshots.
+# Grants the FastPath gRPC API access to Pools, Sandboxes and Snapshots, plus
+# read-only Secret get so DeleteSnapshotManifest can resolve Pool-owned
+# <pool>-registry credentials after validating Pool ownership and repo allowlists.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

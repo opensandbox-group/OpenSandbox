@@ -1574,13 +1574,47 @@ def test_snapshot_cr_24h_ttl_retirement_and_manifest_delete_conflicts(
         # Simulate CR gone from etcd after retirement.
         fastpath.get_by_name.pop(("default", snap_name), None)
 
-        # 4. In-flight restore holds a lease -> concurrent delete returns 409 DELETE_CONFLICT and rolls back to READY.
-        with snapshot_restore_inflight(created.id):
-            with pytest.raises(HTTPException) as inflight_exc:
-                service.delete_snapshot(created.id)
-        assert inflight_exc.value.status_code == 409
-        assert inflight_exc.value.detail["code"] == "SNAPSHOT::DELETE_CONFLICT"
-        assert fastpath.deleted_manifests == []
+        # 4. In-flight restore holds a lease -> pre-CAS fast-reject returns 409 without flipping DB to DELETING.
+        cas_transitions: list[SnapshotState] = []
+        orig_update_if_state = repo.update_if_state
+
+        def _spy_update_if_state(record, expected_state, **kwargs):
+            cas_transitions.append(record.status.state)
+            return orig_update_if_state(record, expected_state, **kwargs)
+
+        repo.update_if_state = _spy_update_if_state  # type: ignore[method-assign]
+        try:
+            with snapshot_restore_inflight(created.id):
+                with pytest.raises(HTTPException) as inflight_exc:
+                    service.delete_snapshot(created.id)
+            assert inflight_exc.value.status_code == 409
+            assert inflight_exc.value.detail["code"] == "SNAPSHOT::DELETE_CONFLICT"
+            assert cas_transitions == [], "pre-CAS inflight check must not transiently flip DB to DELETING"
+            assert fastpath.deleted_manifests == []
+
+            # Post-CAS race (restore lease acquired concurrently during _mark_snapshot_deleting) rolls back DELETING -> READY.
+            entered_post_cas_lease = False
+
+            def _race_update_if_state(record, expected_state, **kwargs):
+                nonlocal entered_post_cas_lease
+                ok = orig_update_if_state(record, expected_state, **kwargs)
+                if ok and record.status.state == SnapshotState.DELETING and not entered_post_cas_lease:
+                    entered_post_cas_lease = True
+                    lease_cm.__enter__()
+                return ok
+
+            lease_cm = snapshot_restore_inflight(created.id)
+            repo.update_if_state = _race_update_if_state  # type: ignore[method-assign]
+            try:
+                with pytest.raises(HTTPException) as post_cas_exc:
+                    service.delete_snapshot(created.id)
+                assert post_cas_exc.value.status_code == 409
+                assert post_cas_exc.value.detail["code"] == "SNAPSHOT::DELETE_CONFLICT"
+            finally:
+                if entered_post_cas_lease:
+                    lease_cm.__exit__(None, None, None)
+        finally:
+            repo.update_if_state = orig_update_if_state  # type: ignore[method-assign]
         rolled_back = repo.get(created.id)
         assert rolled_back is not None and rolled_back.status.state == SnapshotState.READY
 
@@ -1644,3 +1678,49 @@ def test_legacy_oci_snapshot_without_pool_or_pair_id_skips_early_retirement_and_
         assert fastpath.deleted == [("default", legacy_name)]
     finally:
         service.close()
+
+
+def test_retire_cr_edge_cases_and_manifest_delete_generic_errors() -> None:
+    digest = "e" * 64
+    manifest_ref = f"oci://registry.example.com/sandbox/snapshots@sha256:{digest}"
+    fastpath = FakeFastPathClient()
+    runtime, _, _ = _runtime(fastpath=fastpath)
+
+    # 1. None restore_config and legacy rootfsOnly missing artifact_digest skip early CR retirement.
+    runtime.retire_snapshot_cr(SNAPSHOT_ID, restore_config=None)
+    runtime.retire_snapshot_cr(
+        SNAPSHOT_ID,
+        restore_config=SnapshotRestoreConfig(
+            image=manifest_ref,
+            backend="fsb",
+            manifest_ref=manifest_ref,
+            pool_ref="pool-a",
+            fsb_snapshot_id="pair-1",
+        ),
+        mode="rootfsOnly",
+    )
+    assert fastpath.retired_crs == []
+
+    # 2. Best-effort CR retirement tolerates FastPathNotFound and transient FastPathError without raising.
+    complete_cfg = SnapshotRestoreConfig(
+        image=manifest_ref,
+        backend="fsb",
+        manifest_ref=manifest_ref,
+        artifact_digest=digest,
+        pool_ref="pool-a",
+        fsb_snapshot_id="pair-1",
+    )
+    fastpath.delete_error = FastPathNotFound("NOT_FOUND", "already expired")
+    runtime.retire_snapshot_cr(SNAPSHOT_ID, restore_config=complete_cfg, mode="rootfsOnly")
+    fastpath.delete_error = FastPathError("UNAVAILABLE", "transient")
+    runtime.retire_snapshot_cr(SNAPSHOT_ID, restore_config=complete_cfg, mode="rootfsOnly")
+    fastpath.delete_error = None
+
+    # 3. Generic FastPathError on delete_snapshot_manifest raises RuntimeError.
+    fastpath.manifest_delete_error = FastPathError("INTERNAL", "registry 502")
+    with pytest.raises(RuntimeError, match="registry 502"):
+        runtime.delete_snapshot(
+            SNAPSHOT_ID,
+            image=manifest_ref,
+            restore_config=complete_cfg,
+        )
