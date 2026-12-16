@@ -214,6 +214,7 @@ var userFiles = sandbox.filesWithIdentity(1001, 1001);
 To follow changes under a directory, `watch` returns once the watch is live and calls the handler for each event on a background thread. `await()` returns when the directory itself is removed or moved away, and throws when execd reports an error or the stream breaks. A watch is never resumed, so after it ends, rescan and watch again.
 
 ```java
+import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.WatchOptions;
 import com.alibaba.opensandbox.sandbox.domain.services.FilesystemWatch;
 
 try (FilesystemWatch watch = sandbox.files().watch(

@@ -327,6 +327,7 @@ interface Filesystem {
      * @param handler Receives each event
      * @return A handle to wait for the end of the watch or to stop it
      * @throws SandboxException if the watch cannot be started
+     * @throws UnsupportedOperationException if this filesystem cannot watch, as in isolated sessions
      */
     fun watch(
         path: String,
@@ -358,11 +359,15 @@ interface FilesystemWatch : AutoCloseable {
      * [close]. Otherwise throws a [SandboxException] with
      * [SandboxError.FILESYSTEM_WATCH_FAILED] when execd ended the watch with an
      * `error` event, or [SandboxError.FILESYSTEM_WATCH_INTERRUPTED] when the stream
-     * ended for any other reason. An exception thrown by the handler is rethrown as is.
+     * ended for any other reason. An exception thrown by the handler is rethrown as is,
+     * also after [close].
      */
     fun await()
 
-    /** Stops the watch. A handler call already running is allowed to finish. */
+    /**
+     * Stops the watch. The handler may still be running, or about to be called with the
+     * event it was handed, when this returns; no later event is delivered.
+     */
     override fun close()
 }
 

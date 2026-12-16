@@ -25,6 +25,7 @@ import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.Filesystem
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.FilesystemEvent
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.WatchOptions
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
+import com.alibaba.opensandbox.sandbox.transport.RetryPolicy
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
@@ -37,6 +38,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.assertThrows
+import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -248,6 +250,48 @@ class FilesystemWatchTest {
 
         watch.await()
         assertEquals(listOf("init"), received.map { it.type })
+    }
+
+    @Test
+    fun `retries the open while the gateway wakes the sandbox`() {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(503)
+                .setHeader("OpenSandbox-Wake", "expired")
+                // Not 0: OkHttp itself retries a 503 once when Retry-After is 0.
+                .setHeader("Retry-After", "1"),
+        )
+        enqueueStream(
+            """{"type":"init","path":"/w","timestamp":1}""",
+            """{"type":"remove","path":"/w","timestamp":2}""",
+        )
+
+        adapter.watch("/w") { received += it }.await()
+
+        assertEquals(listOf("init", "remove"), received.map { it.type })
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun `a request deadline does not cut the stream short`() {
+        val address = "${server.hostName}:${server.port}"
+        val config =
+            ConnectionConfig.builder()
+                .domain(address)
+                .protocol("http")
+                .retryPolicy(RetryPolicy(overallDeadline = Duration.ofMillis(300)))
+                .build()
+        val deadlineAdapter = FilesystemAdapter(HttpClientProvider(config), SandboxEndpoint(address))
+        server.enqueue(
+            streamResponse(
+                """{"type":"init","path":"/w","timestamp":1}""",
+                """{"type":"remove","path":"/w","timestamp":2}""",
+            ).throttleBody(48, 400, TimeUnit.MILLISECONDS),
+        )
+
+        deadlineAdapter.watch("/w") { received += it }.await()
+
+        assertEquals(listOf("init", "remove"), received.map { it.type })
     }
 
     @Test
