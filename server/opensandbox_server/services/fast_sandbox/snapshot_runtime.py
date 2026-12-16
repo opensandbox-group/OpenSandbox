@@ -28,6 +28,7 @@ from __future__ import annotations
 import logging
 from dataclasses import replace
 from threading import Lock
+import time
 from typing import Callable, Iterable, Optional
 from uuid import UUID
 
@@ -37,6 +38,7 @@ from opensandbox_server.services.fast_sandbox.fastpath_client import (
     FastPathClient,
     FastPathError,
     FastPathFailedPrecondition,
+    FastPathInvalidArgument,
     FastPathNotFound,
     namespaced_reference,
 )
@@ -88,6 +90,7 @@ _BACKEND_FSB = "fsb"
 # so etcd never accumulates orphaned SandboxSnapshot CRs if active retirement is missed.
 SNAPSHOT_CR_TTL_SECONDS_AFTER_FINISHED = 24 * 60 * 60
 _MANIFEST_IN_USE_PREFIX = "snapshot manifest is in use"
+_RETAIN_ARTIFACT_CACHE_SECONDS = 30.0
 
 
 def snapshot_id_from_crd(obj: dict) -> Optional[str]:
@@ -129,6 +132,9 @@ class FastSandboxSnapshotRuntime:
         self._watched_namespaces: set[str] = set()
         self._watch_lock = Lock()
         self._on_change: Optional[Callable[[str, str], None]] = None
+        self._retain_artifact_lock = Lock()
+        self._peer_supports_retain_artifact: Optional[bool] = None
+        self._retain_artifact_reprobe_at: float = 0.0
 
     def supports_create_snapshot(self) -> bool:
         return True
@@ -411,7 +417,57 @@ class FastSandboxSnapshotRuntime:
             return
         snapshot_name = build_public_snapshot_name(snapshot_id)
         ns = namespace if namespace is not None else self._namespace
+        if not self._supports_retain_artifact(ns):
+            return
         self._delete_snapshot_cr_retaining_artifact(ns, snapshot_name)
+
+    def _supports_retain_artifact(self, namespace: str) -> bool:
+        """Verify the FastPath peer implements #461 before sending retain_artifact=True.
+
+        An older FastPath peer silently ignores proto3 field 2 (retain_artifact)
+        on DeleteSandboxSnapshotRequest and deletes the remote OCI manifests.
+        Probing DeleteSnapshotManifest with empty fields performs zero side
+        effects: >= #461 rejects with INVALID_ARGUMENT during input validation,
+        whereas < #461 rejects unknown RPCs with UNIMPLEMENTED.
+        """
+        now = time.monotonic()
+        with self._retain_artifact_lock:
+            if (
+                self._peer_supports_retain_artifact is not None
+                and now < self._retain_artifact_reprobe_at
+            ):
+                return self._peer_supports_retain_artifact
+        try:
+            self._fastpath.delete_snapshot_manifest(
+                namespace,
+                pool_ref="",
+                manifest_ref="",
+                snapshot_id="",
+            )
+        except FastPathInvalidArgument:
+            with self._retain_artifact_lock:
+                self._peer_supports_retain_artifact = True
+                self._retain_artifact_reprobe_at = (
+                    time.monotonic() + _RETAIN_ARTIFACT_CACHE_SECONDS
+                )
+            return True
+        except FastPathError as exc:
+            if exc.code == "UNIMPLEMENTED":
+                with self._retain_artifact_lock:
+                    self._peer_supports_retain_artifact = False
+                    self._retain_artifact_reprobe_at = (
+                        time.monotonic() + _RETAIN_ARTIFACT_CACHE_SECONDS
+                    )
+                logger.info(
+                    "FastPath peer does not support DeleteSnapshotManifest yet; "
+                    "skipping early SandboxSnapshot CR retirement."
+                )
+                return False
+            logger.warning(
+                f"Could not verify FastPath retain_artifact support in {namespace}: {exc}"
+            )
+            return False
+        return False
 
     @staticmethod
     def _can_retire_snapshot_cr(
@@ -498,11 +554,24 @@ class FastSandboxSnapshotRuntime:
                     f"Failed to delete fsb snapshot manifest {manifest_ref}: {exc}"
                 ) from exc
             except FastPathError as exc:
-                raise RuntimeError(
-                    f"Failed to delete fsb snapshot manifest {manifest_ref}: {exc}"
-                ) from exc
-            self._delete_snapshot_cr_retaining_artifact(ns, snapshot_name)
-            return
+                if exc.code == "UNIMPLEMENTED":
+                    with self._retain_artifact_lock:
+                        self._peer_supports_retain_artifact = False
+                        self._retain_artifact_reprobe_at = (
+                            time.monotonic() + _RETAIN_ARTIFACT_CACHE_SECONDS
+                        )
+                else:
+                    raise RuntimeError(
+                        f"Failed to delete fsb snapshot manifest {manifest_ref}: {exc}"
+                    ) from exc
+            else:
+                with self._retain_artifact_lock:
+                    self._peer_supports_retain_artifact = True
+                    self._retain_artifact_reprobe_at = (
+                        time.monotonic() + _RETAIN_ARTIFACT_CACHE_SECONDS
+                    )
+                self._delete_snapshot_cr_retaining_artifact(ns, snapshot_name)
+                return
 
         try:
             self._fastpath.delete_sandbox_snapshot(ns, snapshot_name)

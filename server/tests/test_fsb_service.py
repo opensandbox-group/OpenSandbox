@@ -160,6 +160,15 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
     def CreateRootfsSandbox(self, request, context):
         if getattr(self, "rootfs_rpc_unavailable", False):
             context.abort(grpc.StatusCode.UNIMPLEMENTED, "unknown method")
+        if (
+            getattr(self, "reject_rootfs_artifact_source", False)
+            and request.WhichOneof("source") == "artifact"
+        ):
+            self.rejected_artifact_request = request
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "snapshot_name or template_name required",
+            )
         if not self.pool_is_resource_aware:
             context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT,
@@ -2411,6 +2420,21 @@ def test_rootfs_http_uses_artifact_source_when_manifest_metadata_is_persisted(
     assert fake.rootfs_request.source_limits.memory == "1Gi"
     assert fake.rootfs_request.create.resources.limits.cpu == "2"
     assert fake.rootfs_request.create.resources.limits.memory == ""
+
+    from opensandbox_server.services.k8s.snapshot_runtime import build_public_snapshot_name
+
+    # Rolling-upgrade compatibility: an older (< #463) FastPath peer rejecting artifact
+    # falls back once to snapshot_name.
+    fake.reject_rootfs_artifact_source = True
+    fallback_response = client.post(
+        "/v1/sandboxes",
+        json={"snapshotId": record.id, "timeout": 600, "resourceLimits": {"cpu": "2"}},
+        headers={"OPEN-SANDBOX-API-KEY": "x"},
+    )
+    assert fallback_response.status_code == 202, fallback_response.text
+    assert fake.rejected_artifact_request.WhichOneof("source") == "artifact"
+    assert fake.rootfs_request.WhichOneof("source") == "snapshot_name"
+    assert fake.rootfs_request.snapshot_name == build_public_snapshot_name(record.id)
 
 
 def test_rootfs_http_legacy_pool_falls_back_to_standard_create_and_rejects_overrides(

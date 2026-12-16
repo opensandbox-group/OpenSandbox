@@ -633,16 +633,38 @@ class FastSandboxService(SandboxService, ExtensionService):
                     create_rootfs_async = getattr(
                         self._fastpath, "create_rootfs_sandbox_async", None
                     )
-                    if inspect.iscoroutinefunction(create_rootfs_async):
-                        response = await create_rootfs_async(
-                            rootfs_request, wait_timeout_millis=timeout_ms
-                        )
-                    else:
-                        response = await asyncio.to_thread(
+
+                    async def _invoke_create_rootfs(req: pb2.CreateRootfsSandboxRequest):
+                        if inspect.iscoroutinefunction(create_rootfs_async):
+                            return await create_rootfs_async(
+                                req, wait_timeout_millis=timeout_ms
+                            )
+                        return await asyncio.to_thread(
                             self._fastpath.create_rootfs_sandbox,
-                            rootfs_request,
+                            req,
                             wait_timeout_millis=timeout_ms,
                         )
+
+                    try:
+                        response = await _invoke_create_rootfs(rootfs_request)
+                    except FastPathInvalidArgument as exc:
+                        if (
+                            rootfs_request.WhichOneof("source") == "artifact"
+                            and request.snapshot_id
+                            and "snapshot_name or template_name required" in exc.message
+                        ):
+                            from opensandbox_server.services.k8s.snapshot_runtime import (
+                                build_public_snapshot_name,
+                            )
+
+                            fallback_req = pb2.CreateRootfsSandboxRequest()
+                            fallback_req.CopyFrom(rootfs_request)
+                            fallback_req.snapshot_name = build_public_snapshot_name(
+                                request.snapshot_id
+                            )
+                            response = await _invoke_create_rootfs(fallback_req)
+                        else:
+                            raise
                 else:
                     create_async = getattr(self._fastpath, "create_sandbox_async", None)
                     if inspect.iscoroutinefunction(create_async):
