@@ -55,6 +55,7 @@ from opensandbox_server.api.schema import (
 from opensandbox_server.services.k8s.image_pull_secret_helper import (
     build_image_pull_secret,
     build_image_pull_secret_name,
+    merge_image_pull_secrets,
 )
 from opensandbox_server.services.k8s.batchsandbox_template import BatchSandboxTemplateManager
 from opensandbox_server.services.k8s.client import (
@@ -586,10 +587,6 @@ class BatchSandboxProvider(WorkloadProvider):
         if self.runtime_class:
             pod_spec["runtimeClassName"] = self.runtime_class
 
-        if image_spec.auth:
-            secret_name = build_image_pull_secret_name(sandbox_id)
-            pod_spec["imagePullSecrets"] = [{"name": secret_name}]
-
         apply_egress_to_spec(
             containers=containers,
             egress_settings=egress_settings,
@@ -639,6 +636,12 @@ class BatchSandboxProvider(WorkloadProvider):
         )
         merged_spec = batchsandbox.get("spec") or {}
         merged_pod_spec = merged_spec.get("template", {}).get("spec", {})
+        if image_spec.auth:
+            # The template merge replaces lists, so append the request secret afterwards.
+            merged_pod_spec["imagePullSecrets"] = merge_image_pull_secrets(
+                merged_pod_spec.get("imagePullSecrets"),
+                build_image_pull_secret_name(sandbox_id),
+            )
         ensure_egress_runtime_compatible(
             egress_settings.network_policy if egress_settings is not None else None,
             effective_runtime_class=merged_pod_spec.get("runtimeClassName"),

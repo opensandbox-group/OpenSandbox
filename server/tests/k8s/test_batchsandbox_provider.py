@@ -3286,8 +3286,28 @@ spec:
         provider = BatchSandboxProvider(mock_k8s_client)
         assert provider.supports_image_auth() is True
 
-    def test_create_workload_with_image_auth_injects_image_pull_secrets(self, mock_k8s_client):
+    @pytest.mark.parametrize(
+        "template_names, expected_names",
+        [
+            ([], [f"{IMAGE_AUTH_SECRET_PREFIX}-test-id"]),
+            (
+                ["execd-regcred", "mirror-regcred"],
+                ["execd-regcred", "mirror-regcred", f"{IMAGE_AUTH_SECRET_PREFIX}-test-id"],
+            ),
+            (
+                [f"{IMAGE_AUTH_SECRET_PREFIX}-test-id", "execd-regcred"],
+                [f"{IMAGE_AUTH_SECRET_PREFIX}-test-id", "execd-regcred"],
+            ),
+        ],
+        ids=["request-only", "preserve-template", "already-referenced"],
+    )
+    def test_create_workload_with_image_auth_injects_image_pull_secrets(
+        self, mock_k8s_client, template_names, expected_names
+    ):
         provider = BatchSandboxProvider(mock_k8s_client)
+        if template_names:
+            template_spec = {"imagePullSecrets": [{"name": name} for name in template_names]}
+            provider.template_manager._template = {"spec": {"template": {"spec": template_spec}}}
         mock_k8s_client.create_custom_object.return_value = {
             "metadata": {"name": "test-id", "uid": "uid-123"}
         }
@@ -3309,7 +3329,7 @@ spec:
 
         body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
         pull_secrets = body["spec"]["template"]["spec"].get("imagePullSecrets")
-        assert pull_secrets == [{"name": f"{IMAGE_AUTH_SECRET_PREFIX}-test-id"}]
+        assert pull_secrets == [{"name": name} for name in expected_names]
 
     def test_create_workload_with_image_auth_creates_secret(self, mock_k8s_client):
         provider = BatchSandboxProvider(mock_k8s_client)
