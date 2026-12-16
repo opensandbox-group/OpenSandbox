@@ -36,3 +36,6 @@ export const CLIENT_IP_HEADER = "OPEN-SANDBOX-CLIENT-IP";
 
 // Response header reporting a sandbox's origin (see SandboxOrigin in models).
 export const OPEN_SANDBOX_ORIGIN_HEADER = "OPEN-SANDBOX-ORIGIN";
+
+// Response header declaring runtime egress policy routing mode (see EgressRouting in models).
+export const OPEN_SANDBOX_EGRESS_ROUTING_HEADER = "OPEN-SANDBOX-EGRESS-ROUTING";

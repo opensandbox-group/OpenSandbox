@@ -1679,6 +1679,14 @@ public class Endpoint
     /// </summary>
     [JsonIgnore]
     public string? Origin { get; set; }
+
+    /// <summary>
+    /// Gets or sets the egress policy routing mode taken from the server's
+    /// OPEN-SANDBOX-EGRESS-ROUTING response header (see <see cref="Models.EgressRouting"/>).
+    /// Null when the server does not send it.
+    /// </summary>
+    [JsonIgnore]
+    public string? EgressRouting { get; set; }
 }
 
 /// <summary>
@@ -1755,4 +1763,18 @@ public static class SandboxOrigin
     /// or an older server that does not send the header).
     /// </summary>
     public const string Unknown = "unknown";
+}
+
+/// <summary>
+/// Egress policy routing mode declared by the lifecycle server via
+/// <c>OPEN-SANDBOX-EGRESS-ROUTING</c>.
+/// </summary>
+public static class EgressRouting
+{
+    /// <summary>
+    /// Egress network policy operations are routed through the lifecycle
+    /// control plane (<c>/sandboxes/{sandboxId}/networkpolicy</c>) with no
+    /// sandbox-side egress sidecar on port 18080.
+    /// </summary>
+    public const string ControlPlane = "control-plane";
 }

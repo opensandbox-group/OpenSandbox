@@ -353,13 +353,30 @@ internal sealed class SandboxesAdapter : ISandboxes
         return ParseEndpointResponse(response, headers);
     }
 
+    private static string? ExtractHeader(IReadOnlyDictionary<string, string>? headers, string headerName)
+    {
+        if (headers == null)
+        {
+            return null;
+        }
+        if (headers.TryGetValue(headerName, out var exact) && !string.IsNullOrEmpty(exact))
+        {
+            return exact;
+        }
+        foreach (var kvp in headers)
+        {
+            if (string.Equals(kvp.Key, headerName, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(kvp.Value))
+            {
+                return kvp.Value;
+            }
+        }
+        return null;
+    }
+
     private static Endpoint ParseEndpointResponse(JsonElement response, IReadOnlyDictionary<string, string>? headers = null)
     {
-        string? origin = null;
-        if (headers != null && headers.TryGetValue(Constants.SandboxOriginHeader, out var originValue) && !string.IsNullOrEmpty(originValue))
-        {
-            origin = originValue;
-        }
+        var origin = ExtractHeader(headers, Constants.SandboxOriginHeader);
+        var egressRouting = ExtractHeader(headers, Constants.EgressRoutingHeader);
 
         return new Endpoint
         {
@@ -367,7 +384,8 @@ internal sealed class SandboxesAdapter : ISandboxes
             Headers = response.TryGetProperty("headers", out var headersElement) && headersElement.ValueKind == JsonValueKind.Object
                 ? headersElement.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetString() ?? string.Empty)
                 : new Dictionary<string, string>(),
-            Origin = origin
+            Origin = origin,
+            EgressRouting = egressRouting
         };
     }
 

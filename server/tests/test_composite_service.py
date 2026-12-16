@@ -157,3 +157,33 @@ def test_aclose_closes_fsb_async_channel_and_kubernetes() -> None:
 
     asyncio.run(run())
 
+
+def test_composite_delegates_control_plane_network_policy_by_sandbox_id() -> None:
+    from unittest.mock import Mock
+    from opensandbox_server.api.schema import NetworkPolicy, NetworkRule
+
+    kubernetes = Mock()
+    kubernetes.uses_control_plane_egress_routing.return_value = True
+    kubernetes.get_network_policy.return_value = {"status": "ok", "mode": "k8s"}
+    fsb = Mock()
+    fsb.uses_control_plane_egress_routing.return_value = True
+    fsb.get_network_policy.return_value = {"status": "ok", "mode": "fsb"}
+    composite = CompositeSandboxService(kubernetes=kubernetes, fsb=fsb)
+
+    assert composite.uses_control_plane_egress_routing("sbx-1") is True
+    assert composite.get_network_policy("sbx-1") == {"status": "ok", "mode": "k8s"}
+    kubernetes.get_network_policy.assert_called_once_with("sbx-1")
+    fsb.get_network_policy.assert_not_called()
+
+    policy = NetworkPolicy(defaultAction="deny", egress=[])
+    rules = [NetworkRule(action="allow", target="example.com")]
+    composite.replace_network_policy("sbx-1", policy)
+    composite.patch_network_policy("sbx-1", rules)
+    composite.delete_network_policy_rules("sbx-1", ["example.com"])
+    kubernetes.replace_network_policy.assert_called_once_with("sbx-1", policy)
+    kubernetes.patch_network_policy.assert_called_once_with("sbx-1", rules)
+    kubernetes.delete_network_policy_rules.assert_called_once_with("sbx-1", ["example.com"])
+
+    assert composite.get_network_policy("fsb-1") == {"status": "ok", "mode": "fsb"}
+    fsb.get_network_policy.assert_called_once_with("fsb-1")
+

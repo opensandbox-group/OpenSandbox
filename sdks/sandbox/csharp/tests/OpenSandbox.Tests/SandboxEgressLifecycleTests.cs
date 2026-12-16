@@ -627,6 +627,57 @@ public class SandboxEgressLifecycleTests
         sandbox.Origin.Should().Be(SandboxOrigin.Unknown);
     }
 
+    [Fact]
+    public async Task CreateAndConnectAsync_ShouldRouteEgressViaControlPlaneWithoutSettingTemplateOrigin()
+    {
+        var sandboxes = new StubSandboxes { ExecdEndpointEgressRouting = EgressRouting.ControlPlane };
+        var egress = new StubEgress();
+        var adapterFactory = new StubAdapterFactory(sandboxes, egress);
+
+        await using var created = await Sandbox.CreateAsync(new SandboxCreateOptions
+        {
+            Image = "python:3.12",
+            ConnectionConfig = new ConnectionConfig(new ConnectionConfigOptions
+            {
+                Domain = "127.0.0.1:8080",
+                Protocol = ConnectionProtocol.Http
+            }),
+            AdapterFactory = adapterFactory,
+            SkipHealthCheck = true,
+            Diagnostics = new SdkDiagnosticsOptions
+            {
+                LoggerFactory = NullLoggerFactory.Instance
+            }
+        });
+
+        created.Origin.Should().Be(SandboxOrigin.Unknown);
+        sandboxes.EndpointCalls.Should().Equal(Constants.DefaultExecdPort);
+        adapterFactory.EgressStackCallCount.Should().Be(0);
+        adapterFactory.NetworkPolicyStackCallCount.Should().Be(1);
+
+        sandboxes.EndpointCalls.Clear();
+        await using var connected = await Sandbox.ConnectAsync(new SandboxConnectOptions
+        {
+            SandboxId = "sandbox-test-id",
+            ConnectionConfig = new ConnectionConfig(new ConnectionConfigOptions
+            {
+                Domain = "127.0.0.1:8080",
+                Protocol = ConnectionProtocol.Http
+            }),
+            AdapterFactory = adapterFactory,
+            SkipHealthCheck = true,
+            Diagnostics = new SdkDiagnosticsOptions
+            {
+                LoggerFactory = NullLoggerFactory.Instance
+            }
+        });
+
+        connected.Origin.Should().Be(SandboxOrigin.Unknown);
+        sandboxes.EndpointCalls.Should().Equal(Constants.DefaultExecdPort);
+        adapterFactory.EgressStackCallCount.Should().Be(0);
+        adapterFactory.NetworkPolicyStackCallCount.Should().Be(2);
+    }
+
     private sealed class StubAdapterFactory : IAdapterFactory
     {
         private readonly ISandboxes _sandboxes;
@@ -706,6 +757,12 @@ public class SandboxEgressLifecycleTests
         /// </summary>
         public string? ExecdEndpointOrigin { get; set; }
 
+        /// <summary>
+        /// Egress routing mode reported by the execd endpoint fetch; null means
+        /// the server sends no OPEN-SANDBOX-EGRESS-ROUTING header.
+        /// </summary>
+        public string? ExecdEndpointEgressRouting { get; set; }
+
         public Task<CreateSandboxResponse> CreateSandboxAsync(CreateSandboxRequest request, CancellationToken cancellationToken = default)
         {
             LastCreateRequest = request;
@@ -764,7 +821,8 @@ public class SandboxEgressLifecycleTests
                 {
                     ["X-Port"] = port.ToString()
                 },
-                Origin = port == Constants.DefaultExecdPort ? ExecdEndpointOrigin : null
+                Origin = port == Constants.DefaultExecdPort ? ExecdEndpointOrigin : null,
+                EgressRouting = port == Constants.DefaultExecdPort ? ExecdEndpointEgressRouting : null
             });
         }
 

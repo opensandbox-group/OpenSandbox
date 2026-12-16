@@ -462,6 +462,7 @@ func (c *LifecycleClient) getEndpointFromServer(ctx context.Context, sandboxID s
 	var resp Endpoint
 	if err := c.doRequestCapture(ctx, "GET", path, nil, &resp, func(h http.Header) {
 		resp.Origin = SandboxOrigin(h.Get(SandboxOriginHeader))
+		resp.EgressRouting = EgressRouting(h.Get(EgressRoutingHeader))
 	}); err != nil {
 		return nil, err
 	}
@@ -476,6 +477,7 @@ func (c *LifecycleClient) GetSignedEndpoint(ctx context.Context, sandboxID strin
 	var resp Endpoint
 	if err := c.doRequestCapture(ctx, "GET", path, nil, &resp, func(h http.Header) {
 		resp.Origin = SandboxOrigin(h.Get(SandboxOriginHeader))
+		resp.EgressRouting = EgressRouting(h.Get(EgressRoutingHeader))
 	}); err != nil {
 		return nil, err
 	}

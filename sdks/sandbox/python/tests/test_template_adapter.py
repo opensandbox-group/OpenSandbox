@@ -652,3 +652,79 @@ def test_sync_endpoint_response_header_populates_origin(
     endpoint = adapter.get_sandbox_endpoint("sbx-plain", 8080)
 
     assert endpoint.origin is None
+    assert endpoint.egress_routing is None
+
+
+@pytest.mark.asyncio
+async def test_endpoint_response_header_populates_egress_routing_on_unsigned_and_signed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opensandbox.api.lifecycle.models.endpoint import Endpoint
+    from opensandbox.api.lifecycle.models.endpoint_headers import EndpointHeaders
+
+    class _RespWithHeaders:
+        def __init__(self, *, status_code: int, parsed, headers) -> None:
+            self.status_code = status_code
+            self.parsed = parsed
+            self.headers = headers
+
+    async def _fake_asyncio_detailed(*, client, sandbox_id, port, use_server_proxy, expires=None):
+        return _RespWithHeaders(
+            status_code=200,
+            parsed=Endpoint(
+                endpoint=f"sbx.internal:{port}",
+                headers=EndpointHeaders.from_dict({}),
+            ),
+            headers={"open-sandbox-egress-routing": "control-plane"},
+        )
+
+    monkeypatch.setattr(
+        "opensandbox.api.lifecycle.api.sandboxes.get_sandboxes_sandbox_id_endpoints_port.asyncio_detailed",
+        _fake_asyncio_detailed,
+    )
+
+    adapter = SandboxesAdapter(ConnectionConfig())
+    endpoint = await adapter.get_sandbox_endpoint("sbx-cp", 44772)
+    signed = await adapter.get_signed_sandbox_endpoint("sbx-cp", 44772, expires=9999999999)
+
+    assert endpoint.origin is None
+    assert endpoint.egress_routing == "control-plane"
+    assert signed.origin is None
+    assert signed.egress_routing == "control-plane"
+
+
+def test_sync_endpoint_response_header_populates_egress_routing_on_unsigned_and_signed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opensandbox.api.lifecycle.models.endpoint import Endpoint
+    from opensandbox.api.lifecycle.models.endpoint_headers import EndpointHeaders
+
+    class _RespWithHeaders:
+        def __init__(self, *, status_code: int, parsed, headers) -> None:
+            self.status_code = status_code
+            self.parsed = parsed
+            self.headers = headers
+
+    def _fake_sync_detailed(*, sandbox_id, port, client, use_server_proxy, expires=None):
+        return _RespWithHeaders(
+            status_code=200,
+            parsed=Endpoint(
+                endpoint=f"sbx.internal:{port}",
+                headers=EndpointHeaders.from_dict({}),
+            ),
+            headers={"Open-Sandbox-Egress-Routing": "control-plane"},
+        )
+
+    monkeypatch.setattr(
+        "opensandbox.api.lifecycle.api.sandboxes.get_sandboxes_sandbox_id_endpoints_port.sync_detailed",
+        _fake_sync_detailed,
+    )
+
+    adapter = SyncSandboxesAdapter(ConnectionConfigSync())
+    endpoint = adapter.get_sandbox_endpoint("sbx-cp", 44772)
+    signed = adapter.get_signed_sandbox_endpoint("sbx-cp", 44772, expires=9999999999)
+
+    assert endpoint.origin is None
+    assert endpoint.egress_routing == "control-plane"
+    assert signed.origin is None
+    assert signed.egress_routing == "control-plane"

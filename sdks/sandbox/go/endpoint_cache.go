@@ -61,7 +61,12 @@ func cloneEndpoint(ep *Endpoint) *Endpoint {
 	for k, v := range ep.Headers {
 		headers[k] = v
 	}
-	return &Endpoint{Endpoint: ep.Endpoint, Headers: headers, Origin: ep.Origin}
+	return &Endpoint{
+		Endpoint:      ep.Endpoint,
+		Headers:       headers,
+		Origin:        ep.Origin,
+		EgressRouting: ep.EgressRouting,
+	}
 }
 
 // EndpointCache is a thread-safe LRU+TTL cache for sandbox endpoints.

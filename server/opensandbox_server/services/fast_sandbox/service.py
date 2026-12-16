@@ -1047,6 +1047,9 @@ class FastSandboxService(SandboxService, ExtensionService):
 
     # -- endpoints ---------------------------------------------------------
 
+    def uses_control_plane_egress_routing(self, sandbox_id: str) -> bool:
+        return sandbox_id.startswith("fsb-")
+
     def get_network_policy(self, sandbox_id: str) -> dict:
         """Read recorded user policy; egress applies operator overlays separately."""
         return policy_relay.relay_get(self, sandbox_id)

@@ -54,7 +54,7 @@ import type {
   SandboxMetadataPatch,
   Volume,
 } from "./models/sandboxes.js";
-import { SandboxOrigin } from "./models/sandboxes.js";
+import { EgressRouting, SandboxOrigin } from "./models/sandboxes.js";
 import { ReadinessBudget, validatePollingInterval } from "./internal/readiness.js";
 import { validateIdlePolicy } from "./internal/idlePolicy.js";
 import { validateRenewalPolicy } from "./internal/renewalPolicy.js";
@@ -373,11 +373,20 @@ async function resolveEgressStack(
   lifecycleBaseUrl: string,
   sandboxId: SandboxId,
   endpointOrigin: string | undefined,
+  endpointEgressRouting: string | undefined,
   budget?: ReadinessBudget,
   interval?: number,
   signal?: AbortSignal,
 ): Promise<{ egress: Egress; credentialVault?: CredentialVault; origin: SandboxOrigin }> {
-  if (endpointOrigin === SandboxOrigin.TEMPLATE) {
+  const origin =
+    endpointOrigin === SandboxOrigin.TEMPLATE
+      ? SandboxOrigin.TEMPLATE
+      : SandboxOrigin.UNKNOWN;
+  const usesControlPlaneEgress =
+    origin === SandboxOrigin.TEMPLATE ||
+    endpointEgressRouting?.toLowerCase() === EgressRouting.CONTROL_PLANE;
+
+  if (usesControlPlaneEgress) {
     const stack = adapterFactory.createNetworkPolicyStack?.({
       connectionConfig,
       lifecycleBaseUrl,
@@ -385,7 +394,9 @@ async function resolveEgressStack(
     });
     if (!stack) {
       throw new Error(
-        "The sandbox is template-backed but the adapter factory does not provide createNetworkPolicyStack; cannot route egress policy operations."
+        origin === SandboxOrigin.TEMPLATE
+          ? "The sandbox is template-backed but the adapter factory does not provide createNetworkPolicyStack; cannot route egress policy operations."
+          : "The server requires control-plane egress routing (OPEN-SANDBOX-EGRESS-ROUTING: control-plane) but the adapter factory does not provide createNetworkPolicyStack; cannot route egress policy operations."
       );
     }
     return {
@@ -393,7 +404,7 @@ async function resolveEgressStack(
       credentialVault:
         stack.credentialVault ??
         unavailableCredentialVault(TEMPLATE_CREDENTIAL_VAULT_UNAVAILABLE),
-      origin: SandboxOrigin.TEMPLATE,
+      origin,
     };
   }
   const fetchEgressEndpoint = (fetchSignal?: AbortSignal) => sandboxes.getSandboxEndpoint(
@@ -674,6 +685,7 @@ export class Sandbox {
         lifecycleBaseUrl,
         sandboxId,
         endpoint.origin,
+        endpoint.egressRouting,
         undefined,
         undefined,
         opts.signal,
@@ -858,6 +870,7 @@ export class Sandbox {
         lifecycleBaseUrl,
         sandboxId,
         SandboxOrigin.TEMPLATE,
+        endpoint.egressRouting ?? EgressRouting.CONTROL_PLANE,
         undefined,
         undefined,
         opts.signal,
@@ -995,6 +1008,7 @@ export class Sandbox {
         lifecycleBaseUrl,
         opts.sandboxId,
         endpoint.origin,
+        endpoint.egressRouting,
         // Same readiness budget as the execd lookup: transient 404
         // POD_IP_NOT_AVAILABLE is retried and slow lookups stay bounded by
         // the remaining readyTimeoutSeconds.

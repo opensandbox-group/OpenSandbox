@@ -440,6 +440,23 @@ public class SandboxesAdapterTests
     }
 
     [Fact]
+    public async Task GetSandboxEndpointAsync_ShouldCaptureEgressRoutingHeaderWithoutSettingOrigin()
+    {
+        var handler = new CaptureEndpointHandler(origin: null, egressRouting: EgressRouting.ControlPlane);
+        var client = new HttpClient(handler);
+        var wrapper = new HttpClientWrapper(client, "http://localhost:8080/v1");
+        var adapter = new SandboxesAdapter(wrapper);
+
+        var endpoint = await adapter.GetSandboxEndpointAsync("sbx-cp", 44772);
+        var signed = await adapter.GetSignedSandboxEndpointAsync("sbx-cp", 44772, 1800000000);
+
+        endpoint.Origin.Should().BeNull();
+        endpoint.EgressRouting.Should().Be(EgressRouting.ControlPlane);
+        signed.Origin.Should().BeNull();
+        signed.EgressRouting.Should().Be(EgressRouting.ControlPlane);
+    }
+
+    [Fact]
     public async Task CreateSandboxAsync_ShouldSerializeTemplateId()
     {
         var handler = new CaptureCreateRequestHandler();
@@ -814,7 +831,7 @@ public class SandboxesAdapterTests
         }
     }
 
-    private sealed class CaptureEndpointHandler(string? origin) : HttpMessageHandler
+    private sealed class CaptureEndpointHandler(string? origin, string? egressRouting = null) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
@@ -828,6 +845,10 @@ public class SandboxesAdapterTests
             if (origin != null)
             {
                 response.Headers.Add(Constants.SandboxOriginHeader, origin);
+            }
+            if (egressRouting != null)
+            {
+                response.Headers.Add(Constants.EgressRoutingHeader, egressRouting);
             }
 
             return Task.FromResult(response);

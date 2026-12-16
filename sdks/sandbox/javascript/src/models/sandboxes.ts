@@ -766,6 +766,12 @@ export interface Endpoint extends Record<string, unknown> {
    * does not send it.
    */
   origin?: string;
+  /**
+   * Egress policy routing mode taken from the server's
+   * `OPEN-SANDBOX-EGRESS-ROUTING` response header (see {@link EgressRouting}).
+   * Omitted when the server does not send it.
+   */
+  egressRouting?: string;
 }
 
 /**
@@ -791,6 +797,19 @@ export enum SandboxOrigin {
    * or an older server that does not send the header).
    */
   UNKNOWN = "unknown",
+}
+
+/**
+ * Egress policy routing mode declared by the lifecycle server via
+ * `OPEN-SANDBOX-EGRESS-ROUTING`.
+ */
+export enum EgressRouting {
+  /**
+   * Egress network policy operations are routed through the lifecycle control
+   * plane (`/sandboxes/{sandboxId}/networkpolicy`) with no sandbox-side egress
+   * sidecar on port 18080.
+   */
+  CONTROL_PLANE = "control-plane",
 }
 
 export interface ListSandboxesParams {

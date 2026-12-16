@@ -1105,6 +1105,7 @@ export interface paths {
                     headers: {
                         "X-Request-ID": components["headers"]["XRequestId"];
                         "OPEN-SANDBOX-ORIGIN": components["headers"]["SandboxOrigin"];
+                        "OPEN-SANDBOX-EGRESS-ROUTING": components["headers"]["EgressRouting"];
                         [name: string]: unknown;
                     };
                     content: {
@@ -2731,11 +2732,25 @@ export interface components {
         /**
          * @description Origin of the sandbox: `template` when the sandbox runs on a fsb
          *     golden-image template (no sandbox-side egress sidecar; egress policy
-         *     is managed through the lifecycle control plane). The set of values
-         *     may grow over time; clients must treat a missing or unknown value as
-         *     "not template-backed" and keep using the egress sidecar.
+         *     and credential vault are managed through the lifecycle control plane).
+         *     Runtime egress policy routing is now declared explicitly via
+         *     `OPEN-SANDBOX-EGRESS-ROUTING`; `template` continues to identify fsb
+         *     golden-image templates and preserve compatibility with older clients.
+         *     The set of values may grow over time; clients must treat a missing or
+         *     unknown value as "not template-backed".
          */
         SandboxOrigin: string;
+        /**
+         * @description Egress network policy routing mode for the sandbox: `control-plane`
+         *     when runtime egress policy operations (`GET`/`PUT`/`PATCH`/`DELETE
+         *     /sandboxes/{sandboxId}/networkpolicy`) are handled by the lifecycle
+         *     control plane with no sandbox-side egress sidecar on port `18080`.
+         *     Clients must treat a missing, `sidecar`, or unknown value as
+         *     sidecar-routed and keep using the sandbox-side egress sidecar
+         *     (unless `OPEN-SANDBOX-ORIGIN: template` is set for backward
+         *     compatibility with older servers).
+         */
+        EgressRouting: string;
         /** @description Unique request identifier for tracing */
         XRequestId: string;
         /** @description URI of the newly created or related resource */

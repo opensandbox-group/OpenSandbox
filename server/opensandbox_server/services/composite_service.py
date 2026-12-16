@@ -25,6 +25,7 @@ from opensandbox_server.api.schema import (
     ListSandboxesRequest,
     ListSandboxesResponse,
     NetworkPolicy,
+    NetworkRule,
     PatchSandboxMetadataRequest,
     RenewSandboxExpirationRequest,
     RenewSandboxExpirationResponse,
@@ -148,17 +149,20 @@ class CompositeSandboxService(SandboxService, ExtensionService):
     def get_access_renew_extend_seconds(self, sandbox_id: str) -> int | None:
         return self._backend(sandbox_id).get_access_renew_extend_seconds(sandbox_id)
 
+    def uses_control_plane_egress_routing(self, sandbox_id: str) -> bool:
+        return self._backend(sandbox_id).uses_control_plane_egress_routing(sandbox_id)
+
     def get_network_policy(self, sandbox_id: str) -> dict:
-        return self._fsb.get_network_policy(sandbox_id)
+        return self._backend(sandbox_id).get_network_policy(sandbox_id)
 
     def replace_network_policy(self, sandbox_id: str, policy: NetworkPolicy) -> dict:
-        return self._fsb.replace_network_policy(sandbox_id, policy)
+        return self._backend(sandbox_id).replace_network_policy(sandbox_id, policy)
 
-    def patch_network_policy(self, sandbox_id: str, rules: list) -> dict:
-        return self._fsb.patch_network_policy(sandbox_id, rules)
+    def patch_network_policy(self, sandbox_id: str, rules: list[NetworkRule]) -> dict:
+        return self._backend(sandbox_id).patch_network_policy(sandbox_id, rules)
 
-    def delete_network_policy_rules(self, sandbox_id: str, targets: list) -> dict:
-        return self._fsb.delete_network_policy_rules(sandbox_id, targets)
+    def delete_network_policy_rules(self, sandbox_id: str, targets: list[str]) -> dict:
+        return self._backend(sandbox_id).delete_network_policy_rules(sandbox_id, targets)
 
     # -- credential vault (fsb relay only, OSEP-0022) -----------------------
 

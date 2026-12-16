@@ -41,6 +41,8 @@ from opensandbox_server.api.schema import (
 )
 from opensandbox_server.services.constants import (
     DEFAULT_EXECD_PORT,
+    EGRESS_ROUTING_CONTROL_PLANE,
+    OPEN_SANDBOX_EGRESS_ROUTING_HEADER,
     OPEN_SANDBOX_INGRESS_HEADER,
     OPEN_SANDBOX_ORIGIN_HEADER,
     SANDBOX_ORIGIN_TEMPLATE,
@@ -575,8 +577,14 @@ def get_sandbox_endpoint(
                 if key.lower() != OPEN_SANDBOX_INGRESS_HEADER.lower()
             } or None
 
-    # Template origin makes clients route egress operations through the control plane.
-    if response is not None and sandbox_id.startswith("fsb-"):
-        response.headers[OPEN_SANDBOX_ORIGIN_HEADER] = SANDBOX_ORIGIN_TEMPLATE
+    if response is not None:
+        is_fsb = sandbox_id.startswith("fsb-")
+        if is_fsb:
+            response.headers[OPEN_SANDBOX_ORIGIN_HEADER] = SANDBOX_ORIGIN_TEMPLATE
+        uses_cp = getattr(sandbox_service, "uses_control_plane_egress_routing", None)
+        if is_fsb or (callable(uses_cp) and uses_cp(sandbox_id) is True):
+            response.headers[OPEN_SANDBOX_EGRESS_ROUTING_HEADER] = (
+                EGRESS_ROUTING_CONTROL_PLANE
+            )
 
     return endpoint

@@ -458,8 +458,11 @@ internal object SandboxModelConverter {
     /**
      * API Endpoint -> Domain Endpoint
      */
-    fun Endpoint.toSandboxEndpoint(origin: String? = null): SandboxEndpoint {
-        return SandboxEndpoint(this.endpoint, this.headers ?: emptyMap(), origin)
+    fun Endpoint.toSandboxEndpoint(
+        origin: String? = null,
+        egressRouting: String? = null,
+    ): SandboxEndpoint {
+        return SandboxEndpoint(this.endpoint, this.headers ?: emptyMap(), origin, egressRouting)
     }
 
     /**

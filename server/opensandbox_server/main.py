@@ -133,6 +133,7 @@ from opensandbox_server.repositories.lifecycle_history.factory import (  # noqa:
 )
 from opensandbox_server.repositories.snapshots.factory import close_snapshot_repository  # noqa: E402
 from opensandbox_server.services.constants import (  # noqa: E402
+    OPEN_SANDBOX_EGRESS_ROUTING_HEADER,
     OPEN_SANDBOX_ORIGIN_HEADER,
     SandboxErrorCodes,
 )
@@ -333,7 +334,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=[OPEN_SANDBOX_ORIGIN_HEADER],
+    expose_headers=[OPEN_SANDBOX_ORIGIN_HEADER, OPEN_SANDBOX_EGRESS_ROUTING_HEADER],
 )
 # HttpTracingMiddleware runs inside RequestIdMiddleware (so request_id is
 # available as a span attribute) and outside CORS/AuthMiddleware (so auth
