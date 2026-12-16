@@ -1,14 +1,14 @@
 ---
-title: Opt-In Credential Vault At-Rest Encryption for Snapshot and Egress Persistence
+title: Credential Vault At-Rest Encryption for Snapshot and Egress Persistence
 authors:
   - "@Pangjiping"
   - "@fengcone"
 creation-date: 2026-12-15
-last-updated: 2026-12-15
+last-updated: 2026-12-16
 status: draft
 ---
 
-# OSEP-0038: Opt-In Credential Vault At-Rest Encryption for Snapshot and Egress Persistence
+# OSEP-0038: Credential Vault At-Rest Encryption for Snapshot and Egress Persistence
 
 <!-- toc -->
 - [Summary](#summary)
