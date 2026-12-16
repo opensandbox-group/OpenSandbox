@@ -721,7 +721,7 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 		if len(ids) > 0 {
 			deleteSandboxesBestEffort(client, ids, spec.BatchCreateConcurrency)
 			waitCtx, cancel := context.WithTimeout(context.Background(), defaultMixedDrainTimeout)
-			_ = waitSandboxesDeleted(waitCtx, client, ids, 500*time.Millisecond)
+			_, _ = waitSandboxesDeleted(waitCtx, client, ids, 500*time.Millisecond)
 			cancel()
 		}
 		if hooks.ActiveSandboxReporter != nil {
@@ -733,7 +733,7 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 	tierResults := make([]MixedWorkloadTierResult, 0, len(spec.Steps))
 
 	for tierIdx, targetTotal := range spec.Steps {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || earlyStopped {
 			break
 		}
 		tierStartedAt := time.Now()
@@ -1108,10 +1108,15 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 				createWG    sync.WaitGroup
 			)
 			createSem := make(chan struct{}, max(1, spec.BurstCreateConcurrency))
-			for i := 0; i < targetBurst; i++ {
+			launchCreate := func(staggerDelay time.Duration) {
 				createWG.Add(1)
 				go func() {
 					defer createWG.Done()
+					if staggerDelay > 0 {
+						if sleepWithContext(ctx, staggerDelay) != nil {
+							return
+						}
+					}
 					createSem <- struct{}{}
 					defer func() { <-createSem }()
 
@@ -1194,6 +1199,10 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 					waveMu.Unlock()
 				}()
 			}
+
+			for i := 0; i < targetBurst; i++ {
+				launchCreate(0)
+			}
 			createWG.Wait()
 			waveCreateSec := time.Since(waveCreateStart).Seconds()
 
@@ -1211,6 +1220,78 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			reportLiveCount(len(waveCreated))
 			if live := len(activeFleet) + len(idleFleet) + len(waveCreated); live > tierRes.PeakLiveSandboxes {
 				tierRes.PeakLiveSandboxes = live
+			}
+
+			var (
+				waveGuardProbed      atomic.Bool
+				waveAdmissionBlocked atomic.Bool
+			)
+			runOOMGuardProbes := func(waitForBlocked time.Duration) {
+				if !verifyOOM || ctx.Err() != nil {
+					return
+				}
+				obsMu.Lock()
+				alreadyAttempted := tierRes.OOMGuardProbeAttempted
+				obsMu.Unlock()
+				if alreadyAttempted >= 4 {
+					return
+				}
+				blockedDeadline := time.Now().Add(waitForBlocked)
+				blockedNow := false
+				for {
+					if fm := scrapeFastlet(ctx, false); fm != nil {
+						obsMu.Lock()
+						if fm.AggregateMemoryMiB > peakCgroupMemMiB {
+							peakCgroupMemMiB = fm.AggregateMemoryMiB
+						}
+						if fm.AggregateLimitMiB > 0 {
+							cgroupLimitMiB = fm.AggregateLimitMiB
+						}
+						if fm.AdmissionBlocked {
+							tierRes.AdmissionBlockedObserved = true
+							waveAdmissionBlocked.Store(true)
+							blockedNow = true
+						}
+						obsMu.Unlock()
+						if blockedNow {
+							break
+						}
+					}
+					if !time.Now().Before(blockedDeadline) || sleepWithContext(ctx, 400*time.Millisecond) != nil {
+						break
+					}
+				}
+				if !blockedNow || !waveGuardProbed.CompareAndSwap(false, true) {
+					return
+				}
+				for p := 0; p < 2 && ctx.Err() == nil; p++ {
+					obsMu.Lock()
+					if tierRes.OOMGuardProbeAttempted >= 4 {
+						obsMu.Unlock()
+						break
+					}
+					tierRes.OOMGuardProbeAttempted++
+					obsMu.Unlock()
+					pCtx, pCancel := context.WithTimeout(ctx, 20*time.Second)
+					pCr, pErr := client.CreateSandbox(pCtx, CreateOptions{
+						TemplateID:            templateID,
+						Image:                 baseImage,
+						TimeoutSeconds:        spec.SandboxTimeoutSeconds,
+						Extensions:            createExtensions,
+						ReadinessPollInterval: pollInterval,
+						ReadyTimeout:          15 * time.Second,
+						SkipFirstExec:         true,
+					})
+					pCancel()
+					if pCr != nil && pCr.SandboxID != "" {
+						client.BestEffortDelete(pCr.SandboxID)
+					}
+					if pErr != nil && (scaleIsHTTPStatus(pErr, http.StatusTooManyRequests) || (pCr != nil && pCr.Is429)) {
+						obsMu.Lock()
+						tierRes.OOMGuardProbeRejected429++
+						obsMu.Unlock()
+					}
+				}
 			}
 
 			// Synchronized heavy burst spike (1.25 vCPU + 1 GiB non-zero anon RAM + 64 MiB disk fsync/read) across all wave sandboxes.
@@ -1241,6 +1322,7 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 								}
 								if fm.AdmissionBlocked {
 									tierRes.AdmissionBlockedObserved = true
+									waveAdmissionBlocked.Store(true)
 								}
 								obsMu.Unlock()
 							}
@@ -1253,21 +1335,13 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 				execDone := make(chan struct{})
 				var watcherWG sync.WaitGroup
 				if useTempPool {
-					// Give Linux cgroup v2 direct reclaim enough headroom (up to BurstStressSeconds+45s) to
-					// exhaust reclaimable file cache and trigger mem_cgroup_out_of_memory, then abort dead
-					// TCP sockets of SIGKILLed MicroVMs shortly after oom_kill is observed.
+					// Watch sandbox cgroup v2 oom_kill continuously while burst VMs hold memory so we
+					// can exercise the ResourceAware 429 circuit breaker while Fastlet is still BLOCKED,
+					// then abort dead TCP sockets of SIGKILLed MicroVMs shortly afterward.
 					watcherWG.Add(1)
 					go func(prevOOMs int64) {
 						defer watcherWG.Done()
-						initWait := time.Duration(max(2, spec.BurstStressSeconds+2)) * time.Second
-						select {
-						case <-execDone:
-							return
-						case <-waveExecCtx.Done():
-							return
-						case <-time.After(initWait):
-						}
-						tk := time.NewTicker(2 * time.Second)
+						tk := time.NewTicker(1 * time.Second)
 						defer tk.Stop()
 						for {
 							select {
@@ -1286,14 +1360,34 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 										cgroupLimitMiB = wb.SandboxCgroupLimitMiB
 									}
 									obsMu.Unlock()
-									if wb.SandboxCgroupOOMKills > prevOOMs {
-										select {
-										case <-execDone:
-										case <-time.After(4 * time.Second):
-										}
-										waveExecCancel()
-										return
+								}
+								if fm := scrapeFastlet(ctx, false); fm != nil {
+									obsMu.Lock()
+									if fm.AggregateMemoryMiB > peakCgroupMemMiB {
+										peakCgroupMemMiB = fm.AggregateMemoryMiB
 									}
+									if fm.AggregateLimitMiB > 0 {
+										cgroupLimitMiB = fm.AggregateLimitMiB
+									}
+									if fm.AdmissionBlocked {
+										tierRes.AdmissionBlockedObserved = true
+										waveAdmissionBlocked.Store(true)
+									}
+									obsMu.Unlock()
+									if verifyOOM && fm.AdmissionBlocked && !waveGuardProbed.Load() {
+										runOOMGuardProbes(1500 * time.Millisecond)
+									}
+								}
+								if wb != nil && wb.SandboxCgroupOOMKills > prevOOMs {
+									if !waveGuardProbed.Load() {
+										runOOMGuardProbes(3500 * time.Millisecond)
+									}
+									select {
+									case <-execDone:
+									case <-time.After(1 * time.Second):
+									}
+									waveExecCancel()
+									return
 								}
 							}
 						}
@@ -1302,14 +1396,16 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 
 				execSem := make(chan struct{}, max(64, spec.BurstCreateConcurrency*4))
 				var (
-					execWG   sync.WaitGroup
-					execSucc atomic.Int64
-					execFail atomic.Int64
-					execMu   sync.Mutex
+					execWG        sync.WaitGroup
+					execAttempted atomic.Int64
+					execSucc      atomic.Int64
+					execFail      atomic.Int64
+					execMu        sync.Mutex
 				)
-				for _, bSbx := range waveCreated {
+				launchBurstExec := func(target mixedResidentSandbox) {
+					execAttempted.Add(1)
 					execWG.Add(1)
-					go func(target mixedResidentSandbox) {
+					go func(t mixedResidentSandbox) {
 						defer execWG.Done()
 						execSem <- struct{}{}
 						defer func() { <-execSem }()
@@ -1319,17 +1415,17 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 							eErr error
 						)
 						if useTempPool {
-							eRes, eErr = client.ExecCommand(waveExecCtx, target.execd, burstCmd)
+							eRes, eErr = client.ExecCommand(waveExecCtx, t.execd, burstCmd)
 						} else {
 							eCtx, eCancel := context.WithTimeout(waveExecCtx, execTimeout)
-							eRes, eErr = client.ExecCommandWithRetry(eCtx, target.execd, burstCmd, 2, 200*time.Millisecond)
+							eRes, eErr = client.ExecCommandWithRetry(eCtx, t.execd, burstCmd, 2, 200*time.Millisecond)
 							eCancel()
 						}
 						if eErr != nil {
 							execFail.Add(1)
 							rec.recordOp(OperationSample{
 								Operation:  fmt.Sprintf("mixed_burst_exec_%d", targetTotal),
-								SandboxID:  target.id,
+								SandboxID:  t.id,
 								Status:     "error",
 								ErrorCode:  scaleErrorCode(eErr),
 								StderrHead: scaleErrorStderrHead(eErr, 200),
@@ -1341,14 +1437,17 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 						rec.addLatency("burst_exec", eRes.DurationMs)
 						rec.recordOp(OperationSample{
 							Operation: fmt.Sprintf("mixed_burst_exec_%d", targetTotal),
-							SandboxID: target.id,
+							SandboxID: t.id,
 							LatencyMs: eRes.DurationMs,
 							Status:    "ok",
 						})
 						execMu.Lock()
 						tierBurstExecVals = append(tierBurstExecVals, eRes.DurationMs)
 						execMu.Unlock()
-					}(bSbx)
+					}(target)
+				}
+				for _, bSbx := range waveCreated {
+					launchBurstExec(bSbx)
 				}
 				execWG.Wait()
 				close(execDone)
@@ -1356,7 +1455,7 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 				watcherWG.Wait()
 				snapWG.Wait()
 
-				tierRes.BurstExecAttempted += len(waveCreated)
+				tierRes.BurstExecAttempted += int(execAttempted.Load())
 				tierRes.BurstExecSucceeded += int(execSucc.Load())
 				tierRes.BurstExecFailed += int(execFail.Load())
 			}
@@ -1380,52 +1479,15 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 				}
 				if waveNewOOMs > 0 {
 					tierRes.OOMWavesObserved++
-					// Wait up to 2.5s for Fastlet's 2s ResourceAware observer to transition to BLOCKED.
-					blockedDeadline := time.Now().Add(2500 * time.Millisecond)
-					blockedNow := false
-					for {
-						if fm := scrapeFastlet(ctx, false); fm != nil {
-							obsMu.Lock()
-							if fm.AggregateMemoryMiB > peakCgroupMemMiB {
-								peakCgroupMemMiB = fm.AggregateMemoryMiB
-							}
-							obsMu.Unlock()
-							if fm.AdmissionBlocked {
-								tierRes.AdmissionBlockedObserved = true
-								blockedNow = true
-								break
-							}
-						}
-						if !time.Now().Before(blockedDeadline) || sleepWithContext(ctx, 500*time.Millisecond) != nil {
-							break
-						}
-					}
-					if verifyOOM && blockedNow && tierRes.OOMGuardProbeAttempted < 4 {
-						for p := 0; p < 2 && ctx.Err() == nil; p++ {
-							tierRes.OOMGuardProbeAttempted++
-							pCtx, pCancel := context.WithTimeout(ctx, 20*time.Second)
-							pCr, pErr := client.CreateSandbox(pCtx, CreateOptions{
-								TemplateID:            templateID,
-								Image:                 baseImage,
-								TimeoutSeconds:        spec.SandboxTimeoutSeconds,
-								Extensions:            createExtensions,
-								ReadinessPollInterval: pollInterval,
-								ReadyTimeout:          15 * time.Second,
-								SkipFirstExec:         true,
-							})
-							pCancel()
-							if pCr != nil && pCr.SandboxID != "" {
-								client.BestEffortDelete(pCr.SandboxID)
-							}
-							if pErr != nil && (scaleIsHTTPStatus(pErr, http.StatusTooManyRequests) || (pCr != nil && pCr.Is429)) {
-								tierRes.OOMGuardProbeRejected429++
-							}
-						}
+					if !waveGuardProbed.Load() {
+						// Fallback probe if burst exec returned before the 1s watcher tick ran.
+						runOOMGuardProbes(2500 * time.Millisecond)
 					}
 				}
 			}
 
 			// Concurrently destroy the 30% burst wave and measure teardown convergence before next wave.
+			waveTeardownFailed := false
 			if len(waveCreated) > 0 {
 				waveIDs := make([]string, 0, len(waveCreated))
 				for _, bSbx := range waveCreated {
@@ -1434,60 +1496,93 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 				teardownStart := time.Now()
 				deleteSandboxesBestEffort(client, waveIDs, max(16, spec.BurstCreateConcurrency))
 				tdCtx, tdCancel := context.WithTimeout(ctx, defaultMixedWaveTeardownTimeout)
-				tdErr := waitSandboxesDeleted(tdCtx, client, waveIDs, 250*time.Millisecond)
+				remaining, tdErr := waitSandboxesDeleted(tdCtx, client, waveIDs, 250*time.Millisecond)
 				tdCancel()
+				if len(remaining) > 0 && ctx.Err() == nil {
+					// Retry DELETE once on any still-live burst sandboxes before declaring teardown failure.
+					deleteSandboxesBestEffort(client, remaining, max(16, spec.BurstCreateConcurrency))
+					retryCtx, retryCancel := context.WithTimeout(ctx, 20*time.Second)
+					remaining, tdErr = waitSandboxesDeleted(retryCtx, client, remaining, 500*time.Millisecond)
+					retryCancel()
+				}
 				teardownMs := msSince(teardownStart)
-				if tdErr == nil {
-					rec.addLatency("burst_wave_teardown", teardownMs)
-					tierTeardownVals = append(tierTeardownVals, teardownMs)
-				} else if rc.Logger != nil && ctx.Err() == nil {
-					rc.Logger.Warn("mixed-workload burst wave teardown did not fully converge before timeout", "tier", targetTotal, "wave", waveIndex, "elapsedMs", teardownMs, "error", tdErr)
+				remainingSet := make(map[string]struct{}, len(remaining))
+				for _, id := range remaining {
+					remainingSet[id] = struct{}{}
 				}
 				fleetMu.Lock()
 				for _, id := range waveIDs {
-					delete(inFlightBurstIDs, id)
+					if _, stillLive := remainingSet[id]; !stillLive {
+						delete(inFlightBurstIDs, id)
+					}
 				}
 				fleetMu.Unlock()
+				if tdErr == nil && len(remaining) == 0 {
+					rec.addLatency("burst_wave_teardown", teardownMs)
+					tierTeardownVals = append(tierTeardownVals, teardownMs)
+				} else if ctx.Err() == nil {
+					waveTeardownFailed = true
+					rec.recordOp(OperationSample{
+						Operation: fmt.Sprintf("mixed_burst_teardown_%d", targetTotal),
+						Status:    "error",
+						ErrorCode: "burst_teardown_timeout",
+					})
+					if rc.Logger != nil {
+						rc.Logger.Warn("mixed-workload burst wave teardown did not fully converge before timeout; retaining unresolved IDs and stopping tier",
+							"tier", targetTotal, "wave", waveIndex, "remaining", len(remaining), "elapsedMs", teardownMs, "error", tdErr)
+					}
+					if !earlyStopped {
+						earlyStopped = true
+						stopReason = fmt.Sprintf("tier %d wave %d burst teardown did not converge (%d/%d sandboxes remained live)", targetTotal, waveIndex, len(remaining), len(waveIDs))
+					}
+				}
 				reportLiveCount(0)
 			}
 
-			// After an OOM wave tears down, prune any OOM-killed resident sandboxes, wait for
-			// Fastlet ResourceAware admission to recover (BLOCKED -> OPEN), and replenish the 50/20 base.
-			if waveNewOOMs > 0 && ctx.Err() == nil {
-				fleetMu.Lock()
-				actCopy := append([]mixedResidentSandbox(nil), activeFleet...)
-				idleCopy := append([]mixedResidentSandbox(nil), idleFleet...)
-				fleetMu.Unlock()
+			// After an OOM or ResourceAware-blocked wave tears down, prune any OOM-killed resident
+			// sandboxes, wait for Fastlet ResourceAware admission to recover (BLOCKED -> OPEN), and
+			// replenish the 50/20 base before starting the next wave or tier.
+			if (waveNewOOMs > 0 || (useTempPool && waveAdmissionBlocked.Load())) && ctx.Err() == nil {
+				if waveNewOOMs > 0 {
+					fleetMu.Lock()
+					actCopy := append([]mixedResidentSandbox(nil), activeFleet...)
+					idleCopy := append([]mixedResidentSandbox(nil), idleFleet...)
+					fleetMu.Unlock()
 
-				keptAct, deadActIDs := sweepDeadResidentSandboxes(ctx, client, actCopy, true, spec.BatchCreateConcurrency)
-				keptIdle, deadIdleIDs := sweepDeadResidentSandboxes(ctx, client, idleCopy, false, spec.BatchCreateConcurrency)
-				tierRes.ActiveOOMVictims += len(deadActIDs)
-				tierRes.IdleOOMVictims += len(deadIdleIDs)
+					keptAct, deadActIDs := sweepDeadResidentSandboxes(ctx, client, actCopy, true, spec.BatchCreateConcurrency)
+					keptIdle, deadIdleIDs := sweepDeadResidentSandboxes(ctx, client, idleCopy, false, spec.BatchCreateConcurrency)
+					tierRes.ActiveOOMVictims += len(deadActIDs)
+					tierRes.IdleOOMVictims += len(deadIdleIDs)
 
-				fleetMu.Lock()
-				activeFleet = keptAct
-				idleFleet = keptIdle
-				fleetMu.Unlock()
-				reportLiveCount(0)
+					fleetMu.Lock()
+					activeFleet = keptAct
+					idleFleet = keptIdle
+					fleetMu.Unlock()
+					reportLiveCount(0)
 
-				deadResidentIDs := append(deadActIDs, deadIdleIDs...)
-				if len(deadResidentIDs) > 0 {
-					deleteSandboxesBestEffort(client, deadResidentIDs, spec.BatchCreateConcurrency)
-					wCtx, wCancel := context.WithTimeout(ctx, 25*time.Second)
-					_ = waitSandboxesDeleted(wCtx, client, deadResidentIDs, 300*time.Millisecond)
-					wCancel()
+					deadResidentIDs := append(deadActIDs, deadIdleIDs...)
+					if len(deadResidentIDs) > 0 {
+						deleteSandboxesBestEffort(client, deadResidentIDs, spec.BatchCreateConcurrency)
+						wCtx, wCancel := context.WithTimeout(ctx, 25*time.Second)
+						_, _ = waitSandboxesDeleted(wCtx, client, deadResidentIDs, 300*time.Millisecond)
+						wCancel()
+					}
 				}
 
 				recStart := time.Now()
-				recDeadline := recStart.Add(25 * time.Second)
+				recDeadline := recStart.Add(35 * time.Second)
 				recoveredOpen := false
 				for {
 					fm := scrapeFastlet(ctx, false)
-					if fm == nil || !fm.AdmissionBlocked {
+					if fm != nil && !fm.AdmissionBlocked {
 						recoveredOpen = true
 						break
 					}
-					tierRes.AdmissionBlockedObserved = true
+					if fm != nil {
+						obsMu.Lock()
+						tierRes.AdmissionBlockedObserved = true
+						obsMu.Unlock()
+					}
 					if !time.Now().Before(recDeadline) || sleepWithContext(ctx, time.Second) != nil {
 						break
 					}
@@ -1499,7 +1594,7 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 					admissionRecoveryVals = append(admissionRecoveryVals, recMs)
 				}
 
-				if tierCtx.Err() == nil {
+				if waveNewOOMs > 0 && tierCtx.Err() == nil && !waveTeardownFailed {
 					fleetMu.Lock()
 					missingAct := max(0, targetActive-len(activeFleet))
 					missingIdle := max(0, targetIdle-len(idleFleet))
@@ -1528,7 +1623,7 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			}
 
 			tierRes.WavesCompleted++
-			if tierCtx.Err() != nil {
+			if tierCtx.Err() != nil || waveTeardownFailed {
 				break
 			}
 			if spec.BurstCooldownSeconds > 0 {
@@ -1681,15 +1776,17 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			tierRes.AllDaemonsHealthy = tierEndBlast.AllHealthy() && tierRes.DaemonRestarts == 0 && tierRes.SiblingDaemonOOMKills == 0 && tierRes.PodOuterLocalOOMKills == 0
 		}
 
-		// Verify 100% post-OOM self-healing on fresh recovery sandboxes while the 70% resident fleet is still running.
-		if (verifyOOM || tierRes.SandboxCgroupOOMKills > 0) && tierRes.SandboxCgroupOOMKills > 0 && spec.PostOOMProbeCount > 0 && ctx.Err() == nil {
-			openDeadline := time.Now().Add(25 * time.Second)
+		// Verify 100% post-OOM / post-saturation self-healing on fresh recovery sandboxes while the 70% resident fleet is still running.
+		if (tierRes.SandboxCgroupOOMKills > 0 || (verifyOOM && tierRes.AdmissionBlockedObserved)) && spec.PostOOMProbeCount > 0 && ctx.Err() == nil {
+			openDeadline := time.Now().Add(35 * time.Second)
 			for {
 				fm := scrapeFastlet(ctx, false)
-				if fm == nil || !fm.AdmissionBlocked {
+				if fm != nil && !fm.AdmissionBlocked {
 					break
 				}
-				tierRes.AdmissionBlockedObserved = true
+				if fm != nil {
+					tierRes.AdmissionBlockedObserved = true
+				}
 				if !time.Now().Before(openDeadline) || sleepWithContext(ctx, time.Second) != nil {
 					break
 				}
@@ -1723,14 +1820,17 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 		// 5. Optional inter-tier drain or final-tier drain recovery timing.
 		isLastTier := tierIdx == len(spec.Steps)-1
 		measureRec := spec.MeasureRecovery == nil || *spec.MeasureRecovery
-		if spec.DrainBetweenTiers || (isLastTier && measureRec) {
+		if spec.DrainBetweenTiers || (isLastTier && measureRec) || earlyStopped {
 			fleetMu.Lock()
-			drainIDs := make([]string, 0, len(activeFleet)+len(idleFleet))
+			drainIDs := make([]string, 0, len(activeFleet)+len(idleFleet)+len(inFlightBurstIDs))
 			for _, sbx := range activeFleet {
 				drainIDs = append(drainIDs, sbx.id)
 			}
 			for _, sbx := range idleFleet {
 				drainIDs = append(drainIDs, sbx.id)
+			}
+			for id := range inFlightBurstIDs {
+				drainIDs = append(drainIDs, id)
 			}
 			activeFleet = nil
 			idleFleet = nil
@@ -1741,8 +1841,21 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 				deleteSandboxesBestEffort(client, drainIDs, spec.BatchCreateConcurrency)
 				reportLiveCount(0)
 				dCtx, dCancel := context.WithTimeout(ctx, defaultMixedDrainTimeout)
-				dErr := waitSandboxesDeleted(dCtx, client, drainIDs, 500*time.Millisecond)
+				remaining, dErr := waitSandboxesDeleted(dCtx, client, drainIDs, 500*time.Millisecond)
 				dCancel()
+				remainingSet := make(map[string]struct{}, len(remaining))
+				for _, id := range remaining {
+					remainingSet[id] = struct{}{}
+				}
+				fleetMu.Lock()
+				for _, id := range drainIDs {
+					if _, stillLive := remainingSet[id]; !stillLive {
+						delete(inFlightBurstIDs, id)
+					} else {
+						inFlightBurstIDs[id] = struct{}{}
+					}
+				}
+				fleetMu.Unlock()
 				if dErr != nil && ctx.Err() == nil {
 					rec.recordOp(OperationSample{
 						Operation: fmt.Sprintf("mixed_drain_%d", targetTotal),
@@ -1785,7 +1898,7 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			deleteSandboxesBestEffort(client, remIDs, spec.BatchCreateConcurrency)
 			reportLiveCount(0)
 			wCtx, wCancel := context.WithTimeout(context.Background(), defaultMixedDrainTimeout)
-			_ = waitSandboxesDeleted(wCtx, client, remIDs, 500*time.Millisecond)
+			_, _ = waitSandboxesDeleted(wCtx, client, remIDs, 500*time.Millisecond)
 			wCancel()
 		}
 		if tempPool.CollectPromDeltas != nil {
@@ -1827,6 +1940,7 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 		admissionBlockedObserved bool
 		totalGuardAttempted      int
 		totalGuardRejected429    int
+		totalAdmissionRecoveries int
 		totalPostOOMAttempted    int
 		totalPostOOMSucceeded    int
 	)
@@ -1849,6 +1963,7 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 		}
 		totalGuardAttempted += tr.OOMGuardProbeAttempted
 		totalGuardRejected429 += tr.OOMGuardProbeRejected429
+		totalAdmissionRecoveries += tr.AdmissionRecoveries
 		totalPostOOMAttempted += tr.PostOOMProbesAttempted
 		totalPostOOMSucceeded += tr.PostOOMProbesSucceeded
 		if initialBlastSnap == nil || finalBlastSnap == nil {
@@ -1901,8 +2016,17 @@ func (s *MixedWorkloadSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 		if totalPostOOMAttempted == 0 || totalPostOOMSucceeded < totalPostOOMAttempted {
 			failureReasons = append(failureReasons, fmt.Sprintf("post-OOM self-healing failed: %d/%d recovery sandboxes passed create+ping+exec+egress", totalPostOOMSucceeded, totalPostOOMAttempted))
 		}
+		if !admissionBlockedObserved {
+			failureReasons = append(failureReasons, "verifyOOMIsolation expected ResourceAware admission circuit breaker to enter BLOCKED after OOM, but BLOCKED state was never observed")
+		}
+		if totalGuardAttempted == 0 || totalGuardRejected429 == 0 {
+			failureReasons = append(failureReasons, fmt.Sprintf("verifyOOMIsolation expected ResourceAware OOM circuit breaker to reject create probe with HTTP 429, observed %d/%d rejected", totalGuardRejected429, totalGuardAttempted))
+		}
+		if totalAdmissionRecoveries == 0 {
+			failureReasons = append(failureReasons, "verifyOOMIsolation expected ResourceAware admission circuit breaker to recover from BLOCKED to OPEN after teardown, observed 0 recoveries")
+		}
 		for _, tr := range tierResults {
-			if tr.SandboxCgroupOOMKills == 0 {
+			if tr.SandboxCgroupOOMKills == 0 && !tr.AdmissionBlockedObserved {
 				if tr.ReadyActive > 0 {
 					deadWorkers := tr.ReadyActive - tr.ActiveWorkersAliveEnd
 					if float64(deadWorkers)/float64(tr.ReadyActive) > spec.MaxFailureRate {
@@ -2311,8 +2435,11 @@ func runPostOOMRecoveryProbes(
 		return 0, 0, nil, nil
 	}
 	checkCmd := `echo post-oom-ok`
+	expectedMarker := "post-oom-ok"
 	if egressURL != "" {
-		checkCmd = fmt.Sprintf(`python3 -c 'import sys, urllib.request; r = urllib.request.urlopen(%s, timeout=5); body = r.read(64); assert r.status == 200; print("post-oom-egress-ok")'`, shellQuoteSingle(egressURL))
+		const pyProbe = `import sys, urllib.request; r = urllib.request.urlopen(sys.argv[1], timeout=5); _ = r.read(64); assert r.status == 200; print("post-oom-egress-ok")`
+		checkCmd = fmt.Sprintf("python3 -c %s %s", shellQuoteSingle(pyProbe), shellQuoteSingle(egressURL))
+		expectedMarker = "post-oom-egress-ok"
 	}
 
 	var (
@@ -2356,13 +2483,31 @@ func runPostOOMRecoveryProbes(
 			eCtx, eCancel := context.WithTimeout(ctx, 15*time.Second)
 			eRes, eErr := client.ExecCommand(eCtx, cr.Execd, checkCmd)
 			eCancel()
-			if eErr != nil {
+			if eErr != nil || eRes == nil || (eRes.HasExit && eRes.ExitCode != 0) || !strings.Contains(eRes.Stdout, expectedMarker) {
+				errCode := scaleErrorCode(eErr)
+				stderrHead := scaleErrorStderrHead(eErr, 160)
+				if eErr == nil {
+					if eRes != nil && eRes.HasExit && eRes.ExitCode != 0 {
+						errCode = fmt.Sprintf("exit_%d", eRes.ExitCode)
+					} else {
+						errCode = "probe_marker_missing"
+					}
+					if eRes != nil {
+						stderrHead = strings.TrimSpace(eRes.Stderr)
+						if stderrHead == "" {
+							stderrHead = strings.TrimSpace(eRes.Stdout)
+						}
+						if len(stderrHead) > 160 {
+							stderrHead = stderrHead[:160]
+						}
+					}
+				}
 				rec.recordOp(OperationSample{
 					Operation:  fmt.Sprintf("mixed_post_oom_recovery_%d", tierTotal),
 					SandboxID:  cr.SandboxID,
 					Status:     "error",
-					ErrorCode:  scaleErrorCode(eErr),
-					StderrHead: scaleErrorStderrHead(eErr, 160),
+					ErrorCode:  errCode,
+					StderrHead: stderrHead,
 				})
 				return
 			}
@@ -2387,7 +2532,7 @@ func runPostOOMRecoveryProbes(
 	if len(idsToDel) > 0 {
 		deleteSandboxesBestEffort(client, idsToDel, max(8, probeCount))
 		wCtx, wCancel := context.WithTimeout(ctx, 45*time.Second)
-		_ = waitSandboxesDeleted(wCtx, client, idsToDel, 300*time.Millisecond)
+		_, _ = waitSandboxesDeleted(wCtx, client, idsToDel, 300*time.Millisecond)
 		wCancel()
 	}
 	if len(pingVals) > 0 {
@@ -2527,14 +2672,14 @@ func probeResidentCohort(
 	return pings, execs, failures
 }
 
-func waitSandboxesDeleted(ctx context.Context, client *BenchClient, ids []string, pollEvery time.Duration) error {
+func waitSandboxesDeleted(ctx context.Context, client *BenchClient, ids []string, pollEvery time.Duration) ([]string, error) {
 	if len(ids) == 0 {
-		return nil
+		return nil, nil
 	}
 	pending := append([]string(nil), ids...)
 	for len(pending) > 0 {
 		if err := ctx.Err(); err != nil {
-			return err
+			return pending, err
 		}
 		var (
 			mu   sync.Mutex
@@ -2571,13 +2716,13 @@ func waitSandboxesDeleted(ctx context.Context, client *BenchClient, ids []string
 		wg.Wait()
 		pending = next
 		if len(pending) == 0 {
-			return nil
+			return nil, nil
 		}
 		if err := sleepWithContext(ctx, pollEvery); err != nil {
-			return err
+			return pending, err
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func countEchoHits(srv *egressEchoServer) int64 {
@@ -2599,7 +2744,7 @@ func countEchoHits(srv *egressEchoServer) int64 {
 // holds non-zero resident anonymous memory (defeating zero-page & KSM), maintains rotating
 // writable-layer files, burns a staggered CPU duty cycle, and sends periodic outbound HTTP requests.
 func buildActiveSteadyWorkerCommand(memMiB int, cpuCores float64, diskMiB int, ttlSec int, egressURL string) string {
-	const pyScript = `import hashlib, os, random, sys, threading, time, urllib.request
+	const pyScript = `import hashlib, math, os, random, sys, threading, time, urllib.request
 mem_mib = max(0, int(sys.argv[1]))
 cpu_cores = max(0.0, float(sys.argv[2]))
 disk_mib = max(0, int(sys.argv[3]))
@@ -2633,24 +2778,23 @@ if file_bytes > 0:
             os.fsync(f.fileno())
 with open(os.path.join(work_dir, "ready"), "w") as rf:
     rf.write(str(os.getpid()))
-def burn(sec, payload):
+def burn(sec):
     end_t = time.monotonic() + sec
-    h = payload
     while time.monotonic() < end_t:
-        h = hashlib.sha256(h).digest()
+        # pbkdf2_hmac releases CPython's GIL inside OpenSSL C code without allocating large buffers.
+        hashlib.pbkdf2_hmac("sha256", b"opensandbox", b"mixed-cpu-burn", 2000)
 time.sleep(random.random())
 deadline = time.monotonic() + ttl_sec
-pay = os.urandom(1024)
 cycle = 0
-threads = 2 if cpu_cores > 0.95 else 1
+threads = max(1, int(math.ceil(cpu_cores))) if cpu_cores > 0 else 1
 per_thread_duty = min(0.98, cpu_cores / threads) if threads > 0 else 0.0
 while time.monotonic() < deadline:
     t0 = time.monotonic()
     if per_thread_duty > 0.001:
         if threads == 1:
-            burn(per_thread_duty, pay)
+            burn(per_thread_duty)
         else:
-            ts = [threading.Thread(target=burn, args=(per_thread_duty, pay)) for _ in range(threads)]
+            ts = [threading.Thread(target=burn, args=(per_thread_duty,)) for _ in range(threads)]
             for t in ts:
                 t.start()
             for t in ts:
@@ -2697,7 +2841,7 @@ while time.monotonic() < deadline:
 // allocates non-zero anonymous memory (default 1 GiB), writes + fsyncs + reads disk I/O (default 64 MiB),
 // burns multi-vCPU compute (default 1.25 vCPU across 2 threads), and fires outbound HTTP requests.
 func buildBurstSpikeCommand(memMiB int, cpuCores float64, diskMiB int, stressSec int, egressURL string) string {
-	const pyScript = `import hashlib, os, sys, threading, time, urllib.request
+	const pyScript = `import hashlib, math, os, sys, threading, time, urllib.request
 mem_mib = max(0, int(sys.argv[1]))
 cpu_cores = max(0.0, float(sys.argv[2]))
 disk_mib = max(0, int(sys.argv[3]))
@@ -2765,11 +2909,9 @@ if egress_url:
                 _ = resp.read(64)
         except Exception:
             pass
-threads = 2 if cpu_cores > 0.85 else 1
+threads = max(1, int(math.ceil(cpu_cores))) if cpu_cores > 0 else 1
 duty = min(1.0, cpu_cores / threads) if threads > 0 else 0.0
-pay = os.urandom(1024)
 def worker():
-    h = pay
     slice_sec = 0.20
     while True:
         now = time.monotonic()
@@ -2780,7 +2922,8 @@ def worker():
         if burn_for > 0.001:
             b_end = time.monotonic() + burn_for
             while time.monotonic() < b_end:
-                h = hashlib.sha256(h).digest()
+                # pbkdf2_hmac releases CPython's GIL inside OpenSSL C code for true multi-core load.
+                hashlib.pbkdf2_hmac("sha256", b"opensandbox", b"mixed-cpu-burn", 2000)
         sleep_for = rem - burn_for
         if sleep_for > 0.002 and time.monotonic() < deadline:
             time.sleep(min(sleep_for, max(0.0, deadline - time.monotonic())))
