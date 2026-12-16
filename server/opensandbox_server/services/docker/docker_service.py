@@ -478,15 +478,24 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         self._metadata_store.delete(sandbox_id)
 
     def _restore_existing_sandboxes(self) -> None:
-        """On startup, rebuild expiration timers for containers already running.
+        """Rebuild expiration timers and mount references from Docker list labels.
 
-        ``ignore_removed=True`` skips containers removed between the list
-        summary and the per-container inspect (same race as ``list_sandboxes``).
-        Any other Docker error is re-raised so startup fails instead of
-        serving with no expiration timers for existing sandboxes.
+        Sparse listing avoids inspecting every container on the daemon. Expiry
+        and orphan cleanup still look up the sandbox before removing resources.
+        A failed list must abort startup rather than leave sandboxes without timers.
         """
         try:
-            containers = self.docker_client.containers.list(all=True, ignore_removed=True)
+            containers = self.docker_client.containers.list(all=True, sparse=True)
+            # Recheck mount owners in one batch. A container removed after the
+            # first list would otherwise leave a reference no one can release.
+            mount_owners: set[str] = set()
+            if any((c.attrs.get("Labels") or {}).get(SANDBOX_OSSFS_MOUNTS_LABEL) for c in containers):
+                mount_owners = {
+                    c.id
+                    for c in self.docker_client.containers.list(
+                        all=True, sparse=True, filters={"label": SANDBOX_OSSFS_MOUNTS_LABEL}
+                    )
+                }
         except DockerException as exc:
             logger.error(f"Failed to restore existing sandboxes: {exc}")
             raise
@@ -494,6 +503,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         restored = 0
         seen_sidecars: set[str] = set()
         restored_mount_refs: dict[str, int] = {}
+        timers: list[tuple[str, datetime]] = []
         expired_entries: list[tuple[str, list[str]]] = []
         now = datetime.now(timezone.utc)
 
@@ -511,11 +521,9 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                         restored_mount_refs[key] = restored_mount_refs.get(key, 0) + 1
             return keys
 
-        # Pass 1: collect ref counts for ALL sandbox containers (alive + expired)
-        # and schedule timers for alive ones.  Expired sandboxes are deferred to
-        # pass 2 so that ref counts are fully populated before any release.
+        # Collect all references before even a short-lived timer can release one.
         for container in containers:
-            labels = container.attrs.get("Config", {}).get("Labels") or {}
+            labels = container.attrs.get("Labels") or {}
             sidecar_for = labels.get(EGRESS_SIDECAR_LABEL)
             if sidecar_for:
                 seen_sidecars.add(sidecar_for)
@@ -523,6 +531,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
 
             sandbox_id = labels.get(SANDBOX_ID_LABEL)
             if not sandbox_id:
+                continue
+            if labels.get(SANDBOX_OSSFS_MOUNTS_LABEL) and container.id not in mount_owners:
                 continue
 
             mount_keys = _parse_and_accumulate_mount_refs(labels)
@@ -543,14 +553,17 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 expired_entries.append((sandbox_id, mount_keys))
                 continue
 
-            with self._sandbox_lifecycle_lock(sandbox_id):
-                self._schedule_expiration(sandbox_id, expires_at)
+            timers.append((sandbox_id, expires_at))
             restored += 1
 
         # Populate ref counts before expiring anything so _release_ossfs_mount
         # can properly decrement and unmount.
         with self._ossfs_mount_lock:
             self._ossfs_mount_ref_counts = restored_mount_refs
+
+        for sandbox_id, expires_at in timers:
+            with self._sandbox_lifecycle_lock(sandbox_id):
+                self._schedule_expiration(sandbox_id, expires_at)
 
         # Pass 2: expire deferred sandboxes (ref counts are now available).
         # Cached mount keys are passed as fallback so that mounts are still
