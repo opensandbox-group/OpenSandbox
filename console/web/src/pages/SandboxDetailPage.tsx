@@ -67,17 +67,21 @@ export function SandboxDetailPage() {
       endpoint: (port: number) => sandboxApi.endpoint(id, port),
     };
   }, [adminTenant, id, isAdminProxy]);
+  const currentApi = useRef<typeof api>(null);
 
   // The route stays mounted when :id or ?tenant= changes: drop the previous sandbox and
   // invalidate its in-flight request so nothing from it shows under the new target.
   useEffect(() => {
+    currentApi.current = api;
     requestSeq.current += 1;
     setSandbox(null);
     setEndpointInfo(null);
   }, [api]);
 
   const load = useCallback(async () => {
-    if (!api) return;
+    // A pause/resume/renew started for a previous target may call its captured load() after
+    // the route moved on; it must not advance the sequence and invalidate the current request.
+    if (!api || currentApi.current !== api) return;
     const seq = ++requestSeq.current;
     setLoading(true);
     try {
@@ -132,7 +136,9 @@ export function SandboxDetailPage() {
   };
 
   const onRenew = async () => {
-    if (!api) return;
+    // The new expiry is computed from the loaded expiresAt; without a loaded sandbox it would
+    // fall back to now and could shorten the sandbox's lifetime.
+    if (!api || !sandbox) return;
     const parsed = sandbox?.expiresAt ? Date.parse(sandbox.expiresAt) : Number.NaN;
     const base = Number.isNaN(parsed) ? Date.now() : parsed;
     const expiresAt = new Date(base + renewHours * 3_600_000).toISOString();
@@ -241,7 +247,9 @@ export function SandboxDetailPage() {
                       </Descriptions.Item>
                     </Descriptions>
                     <Space style={{ marginTop: 16 }} wrap>
-                      <Button onClick={() => setRenewOpen(true)}>{t('common.renew')}</Button>
+                      <Button disabled={!sandbox} onClick={() => setRenewOpen(true)}>
+                        {t('common.renew')}
+                      </Button>
                       <Button danger loading={deleteLoading} onClick={onDelete}>
                         {t('common.delete')}
                       </Button>
