@@ -114,6 +114,12 @@ func TestCgroupMemoryLimit(t *testing.T) {
 			wantLimited: true,
 		},
 		{
+			name:        "v2 subtree mount resolves pod limit without host mount",
+			files:       subtreeV2CgroupFiles(),
+			wantLimit:   128 << 20,
+			wantLimited: true,
+		},
+		{
 			name:        "v2 Docker host cgroup namespace with namespace mount rooted at the parent slice",
 			files:       hostNamespaceV2CgroupFiles(),
 			wantLimit:   128 << 20,
@@ -358,6 +364,16 @@ func cgroupFixtureProber(t *testing.T, files map[string]string, readErrs map[str
 			}
 			return info, err
 		},
+	}
+}
+
+func subtreeV2CgroupFiles() map[string]string {
+	return map[string]string{
+		procCgroupPath:    "0::/kubepods.slice/pod.scope/container.scope\n",
+		procMountInfoPath: "36 25 0:31 /kubepods.slice /sys/fs/cgroup ro - cgroup2 cgroup2 rw\n",
+		"/sys/fs/cgroup/pod.scope/container.scope/memory.max": "268435456\n",
+		"/sys/fs/cgroup/pod.scope/memory.max":                 "134217728\n",
+		"/sys/fs/cgroup/memory.max":                           "536870912\n",
 	}
 }
 

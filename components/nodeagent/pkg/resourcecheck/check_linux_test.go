@@ -50,8 +50,17 @@ func TestReadUintAndDiskReserveLinux(t *testing.T) {
 }
 
 func TestValidateHostDockerHostCgroupNamespaceMemoryBudget(t *testing.T) {
+	checkSubtreeMemoryBudget(t, hostNamespaceV2CgroupFiles())
+}
+
+func TestValidateHostSubtreePodMemoryBudget(t *testing.T) {
+	checkSubtreeMemoryBudget(t, subtreeV2CgroupFiles())
+}
+
+func checkSubtreeMemoryBudget(t *testing.T, files map[string]string) {
+	t.Helper()
 	memoryLimit := func(hostCgroupRoot string) (uint64, bool, error) {
-		prober := cgroupFixtureProber(t, hostNamespaceV2CgroupFiles(), nil)
+		prober := cgroupFixtureProber(t, files, nil)
 		prober.hostCgroupRoot = hostCgroupRoot
 		return prober.memoryLimit()
 	}
