@@ -39,12 +39,14 @@ from opensandbox_server.services.fast_sandbox.fastpath_client import (
     FastPathClient,
     FastPathConflict,
     FastPathError,
+    FastPathFailedPrecondition,
     FastPathNotFound,
 )
 from opensandbox_server.services.fast_sandbox.generated import fastpath_pb2 as pb2
 from opensandbox_server.services.fast_sandbox.service import FastSandboxService
 from opensandbox_server.services.fast_sandbox.snapshot_runtime import (
     PLURAL,
+    SNAPSHOT_CR_TTL_SECONDS_AFTER_FINISHED,
     SNAPSHOT_ID_LABEL_KEY,
     SNAPSHOT_ID_METADATA_KEY,
     FastSandboxSnapshotRuntime,
@@ -59,7 +61,10 @@ from opensandbox_server.services.snapshot_models import (
     SnapshotStatusRecord,
 )
 from opensandbox_server.services.snapshot_repository import SnapshotListQuery
-from opensandbox_server.services.snapshot_restore import resolve_sandbox_image_from_request
+from opensandbox_server.services.snapshot_restore import (
+    resolve_sandbox_image_from_request,
+    snapshot_restore_inflight,
+)
 from opensandbox_server.services.snapshot_runtime import (
     SNAPSHOT_CREATE_CONFLICT_REASON,
     SNAPSHOT_PUBLISHING_REASON,
@@ -78,11 +83,14 @@ class FakeFastPathClient:
         self.create_requests: list = []
         self.restore_requests: list[pb2.CreateSandboxRequest] = []
         self.deleted: list[tuple[str, str]] = []
+        self.retired_crs: list[tuple[str, str]] = []
+        self.deleted_manifests: list[tuple[str, str, str, str, str]] = []
         self.get_by_name: dict[tuple[str, str], object] = {}
         self.get_snapshot_error: Exception | None = None
         self.create_error: Exception | None = None
         self.create_response: object | None = None
         self.delete_error: Exception | None = None
+        self.manifest_delete_error: Exception | None = None
         self.get_sandbox_error: Exception | None = None
         self.get_sandbox_error_after_submit: Exception | None = None
         self.get_sandbox_calls: list[tuple[str, str]] = []
@@ -154,10 +162,36 @@ class FakeFastPathClient:
             raise FastPathNotFound("NOT_FOUND", "no such snapshot")
         return info
 
-    def delete_sandbox_snapshot(self, namespace: str, snapshot_name: str, *, expected_uid: str = ""):
+    def delete_sandbox_snapshot(
+        self,
+        namespace: str,
+        snapshot_name: str,
+        *,
+        expected_uid: str = "",
+        retain_artifact: bool = False,
+    ):
+        del expected_uid
         if self.delete_error is not None:
             raise self.delete_error
-        self.deleted.append((namespace, snapshot_name))
+        if retain_artifact:
+            self.retired_crs.append((namespace, snapshot_name))
+        else:
+            self.deleted.append((namespace, snapshot_name))
+
+    def delete_snapshot_manifest(
+        self,
+        namespace: str,
+        *,
+        pool_ref: str,
+        manifest_ref: str,
+        snapshot_id: str,
+        artifact_digest: str = "",
+    ):
+        if self.manifest_delete_error is not None:
+            raise self.manifest_delete_error
+        self.deleted_manifests.append(
+            (namespace, pool_ref, manifest_ref, snapshot_id, artifact_digest)
+        )
 
 
 class _Info:
@@ -1478,3 +1512,135 @@ def test_rootfs_only_backfills_limits_on_convergence_with_bound_create_source(
     assert ready_row.restore_config.manifest_ref == manifest_ref
     assert ready_row.restore_config.artifact_digest == digest
     assert ready_row.restore_config.fsb_snapshot_id == "fsb-pair-backfill"
+    assert fastpath.retired_crs == [("default", snap_name)]
+
+
+def test_snapshot_cr_24h_ttl_retirement_and_manifest_delete_conflicts(
+    tmp_path: Path,
+) -> None:
+    digest = "c" * 64
+    fsb_snap_id = "fsb-pair-42"
+    manifest_ref = f"oci://registry.example.com/sandbox/snapshots@sha256:{digest}"
+    fastpath = FakeFastPathClient()
+    k8s = WatchRecordingK8sClient()
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
+        "oci://registry.example.com/templates/base@sha256:" + "3" * 64,
+        poolRef="pool-oci",
+        resources={"limits": {"cpu": "1", "memory": "2Gi"}},
+    )
+    runtime, _, _ = _runtime(fastpath=fastpath, k8s=k8s)
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    service = PersistedSnapshotService(repo, _RunningSandboxService(), snapshot_runtime=runtime)
+    try:
+        # 1. Create request always declares the hardcoded 24h CR TTL with delete_manifest_on_ttl=False.
+        created = service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest(name="oci-ttl"))
+        snap_name = build_public_snapshot_name(created.id)
+        sent = fastpath.create_requests[-1]
+        assert sent.ttl_seconds_after_finished == SNAPSHOT_CR_TTL_SECONDS_AFTER_FINISHED == 86400
+        assert sent.delete_manifest_on_ttl is False
+
+        # 2. Publishing state is not retired early and rejects DELETE with 409 INVALID_STATE.
+        fastpath.get_by_name[("default", snap_name)] = _Response(
+            _Info(
+                pb2.SNAPSHOT_PHASE_PUBLISHING,
+                manifest_ref=manifest_ref,
+                mode=pb2.SNAPSHOT_MODE_FULL,
+                local_consumable=True,
+                artifact_digest=digest,
+                snapshot_id=fsb_snap_id,
+            )
+        )
+        assert service.get_snapshot(created.id).status.reason == SNAPSHOT_PUBLISHING_REASON
+        assert fastpath.retired_crs == []
+
+        with pytest.raises(HTTPException) as pub_del_exc:
+            service.delete_snapshot(created.id)
+        assert pub_del_exc.value.status_code == 409
+        assert pub_del_exc.value.detail["code"] == "SNAPSHOT::INVALID_STATE"
+        assert fastpath.deleted_manifests == []
+
+        # 3. Converging to Succeeded immediately retires the SandboxSnapshot CR with retain_artifact=True.
+        fastpath.get_by_name[("default", snap_name)] = _Response(
+            _Info(
+                pb2.SNAPSHOT_PHASE_SUCCEEDED,
+                manifest_ref=manifest_ref,
+                mode=pb2.SNAPSHOT_MODE_FULL,
+                artifact_digest=digest,
+                snapshot_id=fsb_snap_id,
+            )
+        )
+        assert service.get_snapshot(created.id).status.reason == "snapshot_runtime_ready"
+        assert fastpath.retired_crs == [("default", snap_name)]
+        # Simulate CR gone from etcd after retirement.
+        fastpath.get_by_name.pop(("default", snap_name), None)
+
+        # 4. In-flight restore holds a lease -> concurrent delete returns 409 DELETE_CONFLICT and rolls back to READY.
+        with snapshot_restore_inflight(created.id):
+            with pytest.raises(HTTPException) as inflight_exc:
+                service.delete_snapshot(created.id)
+        assert inflight_exc.value.status_code == 409
+        assert inflight_exc.value.detail["code"] == "SNAPSHOT::DELETE_CONFLICT"
+        assert fastpath.deleted_manifests == []
+        rolled_back = repo.get(created.id)
+        assert rolled_back is not None and rolled_back.status.state == SnapshotState.READY
+
+        # 5. Active consumer on FastPath -> DeleteSnapshotManifest FailedPrecondition maps to 409 DELETE_CONFLICT and rolls back.
+        fastpath.manifest_delete_error = FastPathFailedPrecondition(
+            "FAILED_PRECONDITION",
+            f"snapshot manifest is in use: {manifest_ref} still referenced by 1 sandbox(es)",
+        )
+        with pytest.raises(HTTPException) as in_use_exc:
+            service.delete_snapshot(created.id)
+        assert in_use_exc.value.status_code == 409
+        assert in_use_exc.value.detail["code"] == "SNAPSHOT::DELETE_CONFLICT"
+        still_ready = repo.get(created.id)
+        assert still_ready is not None and still_ready.status.state == SnapshotState.READY
+
+        # 6. Non-consumer FailedPrecondition (e.g. missing pool registry Secret) raises 500 RuntimeError, not 409.
+        fastpath.manifest_delete_error = FastPathFailedPrecondition(
+            "FAILED_PRECONDITION",
+            "pool or registry credentials not found",
+        )
+        with pytest.raises(RuntimeError, match="pool or registry credentials not found"):
+            service.delete_snapshot(created.id)
+        # Recoverable DELETING row succeeds once credentials are restored and consumers are gone.
+        assert repo.get(created.id) is not None and repo.get(created.id).status.state == SnapshotState.DELETING
+
+        fastpath.manifest_delete_error = None
+        service.recover_unfinished_snapshots()
+        assert repo.get(created.id) is None
+        assert fastpath.deleted_manifests == [
+            ("default", "pool-oci", manifest_ref, fsb_snap_id, digest)
+        ]
+        assert fastpath.deleted == []
+    finally:
+        service.close()
+
+
+def test_legacy_oci_snapshot_without_pool_or_pair_id_skips_early_retirement_and_falls_back_on_delete(
+    tmp_path: Path,
+) -> None:
+    manifest_ref = "oci://registry.example.com/sandbox/snapshots@sha256:" + "d" * 64
+    legacy_id = "99999999-1111-4222-8333-444444444444"
+    legacy_name = build_public_snapshot_name(legacy_id)
+    fastpath = FakeFastPathClient()
+    fastpath.get_by_name[("default", legacy_name)] = _Response(
+        _Info(pb2.SNAPSHOT_PHASE_SUCCEEDED, manifest_ref=manifest_ref)
+    )
+    runtime, _, _ = _runtime(fastpath=fastpath)
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    # Pre-#3766 row converging without pool_ref or fsb_snapshot_id.
+    repo.create(_ready_record(legacy_id, "default", manifest_ref, SNAPSHOT_PUBLISHING_REASON))
+    service = PersistedSnapshotService(
+        repo, _RunningSandboxService(), snapshot_runtime=runtime, recover_unfinished_snapshots=False
+    )
+    try:
+        assert service.get_snapshot(legacy_id).status.reason == "snapshot_runtime_ready"
+        assert fastpath.retired_crs == []
+
+        service.delete_snapshot(legacy_id)
+        assert repo.get(legacy_id) is None
+        assert fastpath.deleted_manifests == []
+        assert fastpath.deleted == [("default", legacy_name)]
+    finally:
+        service.close()

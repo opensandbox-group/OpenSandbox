@@ -570,8 +570,6 @@ class FastSandboxService(SandboxService, ExtensionService):
         # ResourceAware Firecracker pools; LegacySlot pools restore RootfsOnly
         # snapshots through standard CreateSandbox with pool-fixed resources.
         if request._resolved_rootfs_only and pool_is_resource_aware:
-            from opensandbox_server.services.k8s.snapshot_runtime import build_public_snapshot_name
-
             if not request.snapshot_id:
                 raise HTTPException(status_code=400, detail="Missing RootfsOnly snapshot ID")
             limits = request.resource_limits.root if request.resource_limits is not None else None
@@ -583,7 +581,19 @@ class FastSandboxService(SandboxService, ExtensionService):
                 create_request.resources.limits.cpu = limits.get("cpu", "")
                 create_request.resources.limits.memory = limits.get("memory", "")
             rootfs_request = pb2.CreateRootfsSandboxRequest(create=create_request)
-            rootfs_request.snapshot_name = build_public_snapshot_name(request.snapshot_id)
+            manifest_ref = (request.resolved_snapshot_manifest_ref or "").strip()
+            artifact_digest = (request.resolved_snapshot_artifact_digest or "").strip()
+            if manifest_ref and artifact_digest:
+                rootfs_request.artifact.manifest_ref = manifest_ref
+                rootfs_request.artifact.artifact_digest = artifact_digest
+            else:
+                from opensandbox_server.services.k8s.snapshot_runtime import (
+                    build_public_snapshot_name,
+                )
+
+                rootfs_request.snapshot_name = build_public_snapshot_name(
+                    request.snapshot_id
+                )
             defaults = request.resolved_snapshot_limits or {}
             rootfs_request.source_limits.cpu = defaults.get("cpu", "")
             rootfs_request.source_limits.memory = defaults.get("memory", "")
@@ -609,36 +619,43 @@ class FastSandboxService(SandboxService, ExtensionService):
         sync_started = time.perf_counter()
         rpc_ms = -1
 
+        from opensandbox_server.services.snapshot_restore import (
+            snapshot_restore_inflight,
+        )
+
         try:
-            rpc_started = time.perf_counter()
-            timeout_ms = int(self._k8s.fastpath_wait_ready_seconds * 1000)
-            if rootfs_request is not None:
-                create_rootfs_async = getattr(
-                    self._fastpath, "create_rootfs_sandbox_async", None
-                )
-                if inspect.iscoroutinefunction(create_rootfs_async):
-                    response = await create_rootfs_async(
-                        rootfs_request, wait_timeout_millis=timeout_ms
+            with snapshot_restore_inflight(
+                request.snapshot_id, template_id=template_id
+            ):
+                rpc_started = time.perf_counter()
+                timeout_ms = int(self._k8s.fastpath_wait_ready_seconds * 1000)
+                if rootfs_request is not None:
+                    create_rootfs_async = getattr(
+                        self._fastpath, "create_rootfs_sandbox_async", None
                     )
+                    if inspect.iscoroutinefunction(create_rootfs_async):
+                        response = await create_rootfs_async(
+                            rootfs_request, wait_timeout_millis=timeout_ms
+                        )
+                    else:
+                        response = await asyncio.to_thread(
+                            self._fastpath.create_rootfs_sandbox,
+                            rootfs_request,
+                            wait_timeout_millis=timeout_ms,
+                        )
                 else:
-                    response = await asyncio.to_thread(
-                        self._fastpath.create_rootfs_sandbox,
-                        rootfs_request,
-                        wait_timeout_millis=timeout_ms,
-                    )
-            else:
-                create_async = getattr(self._fastpath, "create_sandbox_async", None)
-                if inspect.iscoroutinefunction(create_async):
-                    response = await create_async(
-                        create_request, wait_timeout_millis=timeout_ms
-                    )
-                else:
-                    response = await asyncio.to_thread(
-                        self._fastpath.create_sandbox,
-                        create_request,
-                        wait_timeout_millis=timeout_ms,
-                    )
-            rpc_ms = int((time.perf_counter() - rpc_started) * 1000)
+                    create_async = getattr(self._fastpath, "create_sandbox_async", None)
+                    if inspect.iscoroutinefunction(create_async):
+                        response = await create_async(
+                            create_request, wait_timeout_millis=timeout_ms
+                        )
+                    else:
+                        response = await asyncio.to_thread(
+                            self._fastpath.create_sandbox,
+                            create_request,
+                            wait_timeout_millis=timeout_ms,
+                        )
+                rpc_ms = int((time.perf_counter() - rpc_started) * 1000)
         except (
             FastPathInvalidArgument,
             FastPathConflict,
