@@ -151,3 +151,15 @@ suites:
     minStateRootFreeGiB: 10
     samplerIntervalSeconds: 2
     traceSamplerArg: 0.02
+  mixedWorkload:
+    steps: [200, 500, 800]
+    durationSecondsPerTier: 300
+    traceSamplerArg: 0.02
+  mixedOomIsolation:
+    steps: [120, 240]
+    durationSecondsPerTier: 300
+    overcommitMemoryRatio: 32
+    targetBudgetMiB: 102400
+    verifyOOMIsolation: true
+    postOomProbeCount: 8
+    traceSamplerArg: 0.02

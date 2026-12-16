@@ -111,7 +111,9 @@ type StepTelemetrySnapshot struct {
 	SReclaimableMiB        float64            `json:"sreclaimable_mib,omitempty"`
 	SUnreclaimMiB          float64            `json:"sunreclaim_mib,omitempty"`
 	FCPIDCount             int                `json:"fc_pid_count,omitempty"`
+	FCPssTotalMiB          float64            `json:"fc_pss_total_mib,omitempty"`
 	FCPssAvgMiB            float64            `json:"fc_pss_avg_mib,omitempty"`
+	FCRssTotalMiB          float64            `json:"fc_rss_total_mib,omitempty"`
 	FCRssAvgMiB            float64            `json:"fc_rss_avg_mib,omitempty"`
 	FastletRSSMiB          float64            `json:"fastlet_rss_mib,omitempty"`
 	EgressRSSMiB           float64            `json:"egress_rss_mib,omitempty"`
@@ -243,6 +245,88 @@ type SoftReclaimOps interface {
 	ScrapeFastlet(ctx context.Context, namespace, podName string, includeEffectiveMem bool) (*SoftReclaimMetrics, error)
 }
 
+// NodeLiveSample exposes cached 2-second single-node host readings from LoadSampler
+// without triggering synchronous per-PID smaps_rollup exec scans.
+type NodeLiveSample struct {
+	NodeName             string  `json:"node_name,omitempty"`
+	CPUUtilPct           float64 `json:"cpu_util_pct,omitempty"`
+	CPUIOWaitPct         float64 `json:"cpu_iowait_pct,omitempty"`
+	Load1m               float64 `json:"load_1m,omitempty"`
+	MemTotalMiB          float64 `json:"mem_total_mib,omitempty"`
+	MemAvailableMiB      float64 `json:"mem_available_mib,omitempty"`
+	SlabMiB              float64 `json:"slab_mib,omitempty"`
+	SUnreclaimMiB        float64 `json:"sunreclaim_mib,omitempty"`
+	CPUPressureSomeAvg10 float64 `json:"cpu_psi_some_avg10,omitempty"`
+	CPUPressureSomeAvg60 float64 `json:"cpu_psi_some_avg60,omitempty"`
+	MemPressureFullAvg10 float64 `json:"mem_psi_full_avg10,omitempty"`
+	MemPressureFullAvg60 float64 `json:"mem_psi_full_avg60,omitempty"`
+	IOPressureFullAvg10  float64 `json:"io_psi_full_avg10,omitempty"`
+	HostOOMKills         int64   `json:"host_oom_kills,omitempty"`
+	PodCgroupOOMKills    int64   `json:"pod_cgroup_oom_kills,omitempty"`
+	StateRootFreeGiB     float64 `json:"stateroot_free_gib,omitempty"`
+	ActiveUblkDevices    int     `json:"active_ublk_devices,omitempty"`
+	FirecrackerPIDCount  int     `json:"firecracker_pid_count,omitempty"`
+}
+
+// DaemonContainerHealth captures live container readiness, restart count, and OOMKilled history.
+type DaemonContainerHealth struct {
+	PodName               string `json:"pod_name"`
+	ContainerName         string `json:"container_name"`
+	Ready                 bool   `json:"ready"`
+	State                 string `json:"state"`
+	RestartCount          int32  `json:"restart_count"`
+	LastTerminationReason string `json:"last_termination_reason,omitempty"`
+	OOMKilled             bool   `json:"oom_killed,omitempty"`
+}
+
+// OOMBlastRadiusSnapshot captures cgroup v2 OOM isolation vs. daemon/host survival on a Fastlet node.
+type OOMBlastRadiusSnapshot struct {
+	Timestamp                time.Time               `json:"timestamp"`
+	NodeName                 string                  `json:"node_name"`
+	NodeReady                bool                    `json:"node_ready"`
+	NodeMemoryPressure       bool                    `json:"node_memory_pressure"`
+	FastletPodName           string                  `json:"fastlet_pod_name"`
+	FastletPodPhase          string                  `json:"fastlet_pod_phase"`
+	FastletPodReady          bool                    `json:"fastlet_pod_ready"`
+	RuntimePodName           string                  `json:"runtime_pod_name,omitempty"`
+	RuntimePodReady          bool                    `json:"runtime_pod_ready"`
+	Containers               []DaemonContainerHealth `json:"containers,omitempty"`
+	TotalRestarts            int32                   `json:"total_restarts"`
+	AnyContainerOOMKilled    bool                    `json:"any_container_oom_killed"`
+	SandboxCgroupMemMiB      float64                 `json:"sandbox_cgroup_mem_mib,omitempty"`
+	SandboxCgroupLimitMiB    float64                 `json:"sandbox_cgroup_limit_mib,omitempty"`
+	SandboxCgroupMaxEvents   int64                   `json:"sandbox_cgroup_max_events,omitempty"`
+	SandboxCgroupOOMEvents   int64                   `json:"sandbox_cgroup_oom_events"`
+	SandboxCgroupOOMKills    int64                   `json:"sandbox_cgroup_oom_kills"`
+	SiblingContainerOOMKills int64                   `json:"sibling_container_oom_kills"`
+	PodOuterLocalOOMKills    int64                   `json:"pod_outer_local_oom_kills"`
+	HostVmstatOOMKills       int64                   `json:"host_vmstat_oom_kills"`
+	HostMemTotalMiB          float64                 `json:"host_mem_total_mib,omitempty"`
+	HostMemAvailableMiB      float64                 `json:"host_mem_available_mib,omitempty"`
+	CgroupProbeSucceeded     bool                    `json:"cgroup_probe_succeeded"`
+	Warnings                 []string                `json:"warnings,omitempty"`
+}
+
+// AllHealthy reports whether the host node, Fastlet Pod (fastlet/egress/fastlet-proxy), and
+// firecracker-runtime Pod (firecracker-agent/overlaybd-ublkd/janitor) are all Ready without OOMKilled history.
+func (s *OOMBlastRadiusSnapshot) AllHealthy() bool {
+	if s == nil {
+		return false
+	}
+	if !s.NodeReady || s.NodeMemoryPressure || !s.FastletPodReady || s.AnyContainerOOMKilled {
+		return false
+	}
+	if s.RuntimePodName != "" && !s.RuntimePodReady {
+		return false
+	}
+	for _, c := range s.Containers {
+		if !c.Ready || c.OOMKilled {
+			return false
+		}
+	}
+	return true
+}
+
 // BenchHooks carries optional cluster-level hooks injected by the worker/integrator.
 // All fields are optional; suites degrade gracefully or report when a hook is absent.
 type BenchHooks struct {
@@ -254,8 +338,10 @@ type BenchHooks struct {
 	MetricsSnapshotter     MetricsSnapshotter
 	SoakLoadSampler        SoakLoadSampler
 	StepTelemetrySampler   StepTelemetrySampler
-	EgressScaleTelemetry   EgressScaleTelemetry
-	SoftReclaimOps         SoftReclaimOps
+	EgressScaleTelemetry     EgressScaleTelemetry
+	SoftReclaimOps           SoftReclaimOps
+	OOMBlastRadiusInspector  func(ctx context.Context, fastletNS, fastletPodName, nodeName string) (*OOMBlastRadiusSnapshot, error)
+	NodeLiveSampler          func(nodeName string) (NodeLiveSample, bool)
 	ActiveSandboxReporter  func(count int)
 	SoakNodeMemoryMiB      int
 	SoakNodeMemorySource   string
@@ -327,6 +413,12 @@ func resolveHooks(ctx context.Context, cfg suiteConfig) BenchHooks {
 	}
 	if cfg.hooks.SoftReclaimOps != nil {
 		merged.SoftReclaimOps = cfg.hooks.SoftReclaimOps
+	}
+	if cfg.hooks.OOMBlastRadiusInspector != nil {
+		merged.OOMBlastRadiusInspector = cfg.hooks.OOMBlastRadiusInspector
+	}
+	if cfg.hooks.NodeLiveSampler != nil {
+		merged.NodeLiveSampler = cfg.hooks.NodeLiveSampler
 	}
 	if cfg.hooks.ActiveSandboxReporter != nil {
 		merged.ActiveSandboxReporter = cfg.hooks.ActiveSandboxReporter

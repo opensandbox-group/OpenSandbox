@@ -75,6 +75,46 @@ type SoftReclaimMetrics struct {
 	AdmissionBlocked      bool
 }
 
+// DaemonContainerHealth captures live container readiness, restart count, and OOMKilled history.
+type DaemonContainerHealth struct {
+	PodName               string `json:"pod_name"`
+	ContainerName         string `json:"container_name"`
+	Ready                 bool   `json:"ready"`
+	State                 string `json:"state"`
+	RestartCount          int32  `json:"restart_count"`
+	LastTerminationReason string `json:"last_termination_reason,omitempty"`
+	OOMKilled             bool   `json:"oom_killed,omitempty"`
+}
+
+// OOMBlastRadiusSnapshot inspects sandbox-subtree cgroup OOM kills versus sibling Fastlet/Egress/Proxy
+// containers, node-level firecracker-runtime containers, and host /proc/vmstat + /proc/meminfo health.
+type OOMBlastRadiusSnapshot struct {
+	Timestamp                time.Time               `json:"timestamp"`
+	NodeName                 string                  `json:"node_name"`
+	NodeReady                bool                    `json:"node_ready"`
+	NodeMemoryPressure       bool                    `json:"node_memory_pressure"`
+	FastletPodName           string                  `json:"fastlet_pod_name"`
+	FastletPodPhase          string                  `json:"fastlet_pod_phase"`
+	FastletPodReady          bool                    `json:"fastlet_pod_ready"`
+	RuntimePodName           string                  `json:"runtime_pod_name,omitempty"`
+	RuntimePodReady          bool                    `json:"runtime_pod_ready"`
+	Containers               []DaemonContainerHealth `json:"containers,omitempty"`
+	TotalRestarts            int32                   `json:"total_restarts"`
+	AnyContainerOOMKilled    bool                    `json:"any_container_oom_killed"`
+	SandboxCgroupMemMiB      float64                 `json:"sandbox_cgroup_mem_mib,omitempty"`
+	SandboxCgroupLimitMiB    float64                 `json:"sandbox_cgroup_limit_mib,omitempty"`
+	SandboxCgroupMaxEvents   int64                   `json:"sandbox_cgroup_max_events,omitempty"`
+	SandboxCgroupOOMEvents   int64                   `json:"sandbox_cgroup_oom_events"`
+	SandboxCgroupOOMKills    int64                   `json:"sandbox_cgroup_oom_kills"`
+	SiblingContainerOOMKills int64                   `json:"sibling_container_oom_kills"`
+	PodOuterLocalOOMKills    int64                   `json:"pod_outer_local_oom_kills"`
+	HostVmstatOOMKills       int64                   `json:"host_vmstat_oom_kills"`
+	HostMemTotalMiB          float64                 `json:"host_mem_total_mib,omitempty"`
+	HostMemAvailableMiB      float64                 `json:"host_mem_available_mib,omitempty"`
+	CgroupProbeSucceeded     bool                    `json:"cgroup_probe_succeeded"`
+	Warnings                 []string                `json:"warnings,omitempty"`
+}
+
 // PrepareSoftReclaimNode selects the confirmed-idle Ready Firecracker node with the most
 // unallocated CPU, isolates it once for the entire A/B run (evicting its idle primary Fastlet Pod
 // without mutating the base SandboxPool), and returns a restore callback that removes the taint
@@ -184,6 +224,8 @@ func (c *ClusterOps) CreateTempSoftReclaimPool(ctx context.Context, spec SoftRec
 	tag := "reclaim"
 	if spec.Mode == "baseline" {
 		tag = "base"
+	} else if spec.Mode == "oom-isolation" || spec.Mode == "oom" {
+		tag = "oom"
 	}
 	tempName := fmt.Sprintf("bench-l1-%s-%x", tag, time.Now().UTC().UnixNano()&0xfffff)
 
@@ -618,7 +660,192 @@ func resolveTempPoolResources(primary *unstructured.Unstructured, spec SoftRecla
 		targetBudget = 12288
 	}
 	maxSlots = max(max(6, spec.MinSlots), int(math.Ceil(float64(targetBudget)/float64(reqMiB))))
+	if maxSlots > 1000 && spec.MinSlots <= 1000 {
+		maxSlots = 1000
+		reqMiB = max(1, int(math.Ceil(float64(targetBudget)/float64(maxSlots))))
+		overcommitMem = float64(memMiB) / float64(reqMiB)
+	}
 	return cpuStr, memMiB, cpuOvercommit, overcommitMem, maxSlots, maxSlots * reqMiB
+}
+
+func summarizeContainerStatuses(podName string, statuses []corev1.ContainerStatus) ([]DaemonContainerHealth, int32, bool) {
+	out := make([]DaemonContainerHealth, 0, len(statuses))
+	var totalRestarts int32
+	anyOOM := false
+	for _, cs := range statuses {
+		state := "unknown"
+		reason := ""
+		oomKilled := false
+		switch {
+		case cs.State.Running != nil:
+			state = "running"
+		case cs.State.Waiting != nil:
+			state = "waiting"
+			reason = cs.State.Waiting.Reason
+		case cs.State.Terminated != nil:
+			state = "terminated"
+			reason = cs.State.Terminated.Reason
+			if cs.State.Terminated.Reason == "OOMKilled" || cs.State.Terminated.ExitCode == 137 {
+				oomKilled = true
+			}
+		}
+		if cs.LastTerminationState.Terminated != nil {
+			if reason == "" {
+				reason = cs.LastTerminationState.Terminated.Reason
+			}
+			if cs.LastTerminationState.Terminated.Reason == "OOMKilled" || cs.LastTerminationState.Terminated.ExitCode == 137 {
+				oomKilled = true
+			}
+		}
+		totalRestarts += cs.RestartCount
+		if oomKilled {
+			anyOOM = true
+		}
+		out = append(out, DaemonContainerHealth{
+			PodName:               podName,
+			ContainerName:         cs.Name,
+			Ready:                 cs.Ready,
+			State:                 state,
+			RestartCount:          cs.RestartCount,
+			LastTerminationReason: reason,
+			OOMKilled:             oomKilled,
+		})
+	}
+	return out, totalRestarts, anyOOM
+}
+
+// InspectOOMBlastRadius captures container statuses on the Fastlet Pod and node firecracker-runtime Pod,
+// Node Ready/MemoryPressure conditions, and direct cgroup v2 memory.events + host /proc/vmstat readings.
+func (c *ClusterOps) InspectOOMBlastRadius(ctx context.Context, fastletNS, fastletPodName, nodeName string) (*OOMBlastRadiusSnapshot, error) {
+	if c.clients == nil || c.clients.Clientset == nil {
+		return nil, fmt.Errorf("InspectOOMBlastRadius requires kubernetes clientset")
+	}
+	if fastletNS == "" {
+		fastletNS = c.cfg.ResourceNamespace
+		if fastletNS == "" {
+			fastletNS = DefaultResourceNamespace
+		}
+	}
+	snap := &OOMBlastRadiusSnapshot{
+		Timestamp:      time.Now().UTC(),
+		NodeName:       nodeName,
+		FastletPodName: fastletPodName,
+	}
+
+	pod, err := c.clients.Clientset.CoreV1().Pods(fastletNS).Get(ctx, fastletPodName, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("get fastlet pod %s/%s: %w", fastletNS, fastletPodName, err)
+	}
+	if snap.NodeName == "" {
+		snap.NodeName = pod.Spec.NodeName
+	}
+	snap.FastletPodPhase = string(pod.Status.Phase)
+	snap.FastletPodReady = pod.DeletionTimestamp == nil && isPodContainersReady(pod)
+	flCtrs, flRestarts, flOOM := summarizeContainerStatuses(pod.Name, pod.Status.ContainerStatuses)
+	snap.Containers = append(snap.Containers, flCtrs...)
+	snap.TotalRestarts += flRestarts
+	if flOOM {
+		snap.AnyContainerOOMKilled = true
+	}
+
+	if snap.NodeName != "" {
+		if node, nErr := c.clients.Clientset.CoreV1().Nodes().Get(ctx, snap.NodeName, metav1.GetOptions{}); nErr == nil && node != nil {
+			for _, cond := range node.Status.Conditions {
+				switch cond.Type {
+				case corev1.NodeReady:
+					snap.NodeReady = cond.Status == corev1.ConditionTrue
+				case corev1.NodeMemoryPressure:
+					snap.NodeMemoryPressure = cond.Status == corev1.ConditionTrue
+				}
+			}
+		} else if nErr != nil {
+			snap.Warnings = append(snap.Warnings, fmt.Sprintf("get node %s: %v", snap.NodeName, nErr))
+		}
+
+		if rtPods, rtErr := listFirecrackerRuntimePods(ctx, c.clients.Clientset, c.cfg.SystemNamespace, c.cfg.ResourceNamespace); rtErr == nil {
+			for i := range rtPods {
+				if rtPods[i].Spec.NodeName == snap.NodeName {
+					snap.RuntimePodName = rtPods[i].Name
+					snap.RuntimePodReady = rtPods[i].DeletionTimestamp == nil && isPodContainersReady(&rtPods[i])
+					rtCtrs, rtRestarts, rtOOM := summarizeContainerStatuses(rtPods[i].Name, rtPods[i].Status.ContainerStatuses)
+					snap.Containers = append(snap.Containers, rtCtrs...)
+					snap.TotalRestarts += rtRestarts
+					if rtOOM {
+						snap.AnyContainerOOMKilled = true
+					}
+					break
+				}
+			}
+		} else {
+			snap.Warnings = append(snap.Warnings, fmt.Sprintf("list firecracker-runtime pods: %v", rtErr))
+		}
+	}
+
+	if c.clients.Execer != nil {
+		uid := string(pod.UID)
+		uidUS := strings.ReplaceAll(uid, "-", "_")
+		script := fmt.Sprintf(`POD_UID=%q; POD_UID_US=%q; POD_DIR=""
+if [ -d /host/sys/fs/cgroup ]; then
+  for d in $(find /host/sys/fs/cgroup -maxdepth 5 -type d \( -name "*${POD_UID}*" -o -name "*${POD_UID_US}*" \) 2>/dev/null); do
+    if [ -d "$d/fast-sandbox" ]; then POD_DIR="$d"; break; fi
+  done
+fi
+if [ -n "$POD_DIR" ]; then
+  CG="$POD_DIR/fast-sandbox"
+  echo "cg_found=1"
+  echo "cg_cur=$(cat "$CG/memory.current" 2>/dev/null || echo 0)"
+  MAXV=$(cat "$CG/memory.max" 2>/dev/null || echo 0)
+  [ "$MAXV" = "max" ] && MAXV=0
+  echo "cg_max=$MAXV"
+  echo "cg_max_ev=$(awk '$1=="max"{print $2}' "$CG/memory.events" 2>/dev/null || echo 0)"
+  echo "cg_oom=$(awk '$1=="oom"{print $2}' "$CG/memory.events" 2>/dev/null || echo 0)"
+  echo "cg_oom_kill=$(awk '$1=="oom_kill"{print $2}' "$CG/memory.events" 2>/dev/null || echo 0)"
+  echo "pod_local_oom_kill=$(awk '$1=="oom_kill"{print $2}' "$POD_DIR/memory.events.local" 2>/dev/null || echo 0)"
+  SIB=0
+  for sub in "$POD_DIR"/*; do
+    [ -d "$sub" ] || continue
+    [ "$(basename "$sub")" = "fast-sandbox" ] && continue
+    if [ -r "$sub/memory.events" ]; then
+      v=$(awk '$1=="oom_kill"{print $2}' "$sub/memory.events" 2>/dev/null || echo 0)
+      SIB=$((SIB + ${v:-0}))
+    fi
+  done
+  echo "sib_oom_kill=$SIB"
+fi
+VMSTAT=/proc/vmstat; [ -r /host/proc/vmstat ] && VMSTAT=/host/proc/vmstat
+MEMINFO=/proc/meminfo; [ -r /host/proc/meminfo ] && MEMINFO=/host/proc/meminfo
+echo "host_oom_kill=$(awk '$1=="oom_kill"{print $2}' "$VMSTAT" 2>/dev/null || echo 0)"
+echo "mem_total_kb=$(awk '$1=="MemTotal:"{print $2}' "$MEMINFO" 2>/dev/null || echo 0)"
+echo "mem_avail_kb=$(awk '$1=="MemAvailable:"{print $2}' "$MEMINFO" 2>/dev/null || echo 0)"`, uid, uidUS)
+		container := pickRuntimeContainer(pod, "fastlet", "fsb-fastlet")
+		stdout, stderr, execErr := execCommand(ctx, c.clients.Execer, pod.Namespace, pod.Name, container, []string{"/bin/sh", "-c", script}, 6*time.Second)
+		if execErr != nil {
+			snap.Warnings = append(snap.Warnings, fmt.Sprintf("cgroup blast-radius probe on %s/%s: %v (%s)", pod.Namespace, pod.Name, execErr, strings.TrimSpace(stderr)))
+		} else {
+			const mib = 1024.0 * 1024.0
+			kv := parseKeyValues(stdout)
+			snap.CgroupProbeSucceeded = kv["cg_found"] == 1
+			if v, ok := kv["cg_cur"]; ok && v > 0 {
+				snap.SandboxCgroupMemMiB = float64(v) / mib
+			}
+			if v, ok := kv["cg_max"]; ok && v > 0 {
+				snap.SandboxCgroupLimitMiB = float64(v) / mib
+			}
+			snap.SandboxCgroupMaxEvents = kv["cg_max_ev"]
+			snap.SandboxCgroupOOMEvents = kv["cg_oom"]
+			snap.SandboxCgroupOOMKills = kv["cg_oom_kill"]
+			snap.SiblingContainerOOMKills = kv["sib_oom_kill"]
+			snap.PodOuterLocalOOMKills = kv["pod_local_oom_kill"]
+			snap.HostVmstatOOMKills = kv["host_oom_kill"]
+			if v, ok := kv["mem_total_kb"]; ok && v > 0 {
+				snap.HostMemTotalMiB = float64(v) / 1024.0
+			}
+			if v, ok := kv["mem_avail_kb"]; ok && v > 0 {
+				snap.HostMemAvailableMiB = float64(v) / 1024.0
+			}
+		}
+	}
+	return snap, nil
 }
 
 func buildSoftReclaimPoolObject(primary *unstructured.Unstructured, name, ns, targetNode string, spec SoftReclaimPoolSpec, cpuStr string, sandboxMemMiB int, cpuOvercommit string, overcommitMem float64, maxSlots int) (*unstructured.Unstructured, string) {

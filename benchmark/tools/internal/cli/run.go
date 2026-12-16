@@ -255,23 +255,44 @@ then the worker result); the worker's exit code is propagated (2 = suite or audi
 			effectiveServer = defaultServerDomain(prof)
 		}
 		var egressEchoHost string
-		wantsEgressScale := false
+		wantsEgressEcho := false
+		wantsMixedEcho := false
+		wantsMixedOOMEcho := false
 		for _, sn := range suiteNames {
 			if sn == "egress-scale" {
-				wantsEgressScale = true
-				break
+				wantsEgressEcho = true
+			}
+			if sn == "mixed-workload" {
+				wantsMixedEcho = true
+			}
+			if sn == "mixed-oom-isolation" {
+				wantsMixedOOMEcho = true
 			}
 		}
-		if wantsEgressScale {
-			if prof.Suites.EgressScale != nil && strings.TrimSpace(prof.Suites.EgressScale.EchoServiceHost) != "" {
-				egressEchoHost = strings.TrimSpace(prof.Suites.EgressScale.EchoServiceHost)
+		if wantsEgressEcho || wantsMixedEcho || wantsMixedOOMEcho {
+			var configuredHost string
+			echoPort := 18088
+			if wantsEgressEcho && prof.Suites.EgressScale != nil {
+				configuredHost = strings.TrimSpace(prof.Suites.EgressScale.EchoServiceHost)
+				if prof.Suites.EgressScale.EchoListenPort > 0 {
+					echoPort = prof.Suites.EgressScale.EchoListenPort
+				}
+			} else if wantsMixedOOMEcho && prof.Suites.MixedOOMIsolation != nil {
+				configuredHost = strings.TrimSpace(prof.Suites.MixedOOMIsolation.EchoServiceHost)
+				if prof.Suites.MixedOOMIsolation.EchoListenPort > 0 {
+					echoPort = prof.Suites.MixedOOMIsolation.EchoListenPort
+				}
+			} else if wantsMixedEcho && prof.Suites.MixedWorkload != nil {
+				configuredHost = strings.TrimSpace(prof.Suites.MixedWorkload.EchoServiceHost)
+				if prof.Suites.MixedWorkload.EchoListenPort > 0 {
+					echoPort = prof.Suites.MixedWorkload.EchoListenPort
+				}
+			}
+			if configuredHost != "" {
+				egressEchoHost = configuredHost
 			} else if echoCreator, ok := rem.(interface {
 				EnsureEgressEchoService(ctx context.Context, ns, podName string, targetPort int) (string, func(context.Context) error, error)
 			}); ok {
-				echoPort := 18088
-				if prof.Suites.EgressScale != nil && prof.Suites.EgressScale.EchoListenPort > 0 {
-					echoPort = prof.Suites.EgressScale.EchoListenPort
-				}
 				host, cleanupEcho, echoErr := echoCreator.EnsureEgressEchoService(ctx, ns, podName, echoPort)
 				if echoErr != nil {
 					a.Logger.Warn("failed to provision egress echo service; dataplane echo verification will be skipped", "error", echoErr)

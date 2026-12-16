@@ -62,9 +62,10 @@ func AdaptiveLeakAuditGrace(base time.Duration, peakSandboxes int) time.Duration
 // LeakAuditOptions controls thresholds and baseline OOM/slot counts for post-run leak auditing.
 type LeakAuditOptions struct {
 	MinStateRootFreeGiB    float64
-	BaselineHostOOMKills   map[string]int64 // optional per-node /proc/vmstat oom_kill baseline
-	BaselineCgroupOOMKills int64            // optional fastlet podcgroup oom_kill baseline
-	BaselineCleanSlots     int              // optional pre-run fastlet admission clean slots baseline
+	BaselineHostOOMKills    map[string]int64 // optional per-node /proc/vmstat oom_kill baseline
+	BaselineCgroupOOMKills  int64            // optional fastlet podcgroup oom_kill baseline
+	ExpectedSandboxOOMKills int              // intentional sandbox-cgroup OOM kills verified by OOM-isolation suites
+	BaselineCleanSlots      int              // optional pre-run fastlet admission clean slots baseline
 	BaselineNonIdleUblk    map[string]int   // optional per-node pre-run max(0, /dev/ublkb* - poolIdle) baseline
 	CRLabelSelector        string           // optional label selector scoping audited CRs
 	GracePeriod            time.Duration    // CR convergence grace window; 0 checks immediately
@@ -86,9 +87,10 @@ type LeakAuditBaseline struct {
 
 // LeakAuditMeasurements holds raw observed counts before pass/fail gate evaluation.
 type LeakAuditMeasurements struct {
-	HostOOMKills           int
-	PodCgroupOOMKills      int
-	ResidualSandboxCRs     int
+	HostOOMKills            int
+	PodCgroupOOMKills       int
+	ExpectedSandboxOOMKills int
+	ResidualSandboxCRs      int
 	ResidualSnapshotCRs    int
 	StuckDeletingSlots     int
 	AdmissionSlotsByState  map[string]int
@@ -285,6 +287,7 @@ func extractAdmissionSlotsByState(snap *PromSnapshot) map[string]int {
 func (a *LeakAuditor) Audit(ctx context.Context, opts LeakAuditOptions) (*report.LeakAudit, error) {
 	var m LeakAuditMeasurements
 	m.BaselineCleanSlots = opts.BaselineCleanSlots
+	m.ExpectedSandboxOOMKills = opts.ExpectedSandboxOOMKills
 
 	// 1. Residual Sandbox & SandboxSnapshot CRs via dynamic client.
 	// Poll for CR convergence over opts.GracePeriod when residual CRs are finishing
@@ -545,9 +548,10 @@ func podCgroupOOMFromPromSnapshot(snap *PromSnapshot) (int64, bool) {
 func EvaluateLeakAudit(m LeakAuditMeasurements, minStateRootFreeGiB float64) *report.LeakAudit {
 	audit := &report.LeakAudit{
 		Passed:                 true,
-		HostOOMKills:           m.HostOOMKills,
-		PodCgroupOOMKills:      m.PodCgroupOOMKills,
-		ResidualSandboxCRs:     m.ResidualSandboxCRs,
+		HostOOMKills:            m.HostOOMKills,
+		PodCgroupOOMKills:       m.PodCgroupOOMKills,
+		ExpectedSandboxOOMKills: m.ExpectedSandboxOOMKills,
+		ResidualSandboxCRs:      m.ResidualSandboxCRs,
 		ResidualSnapshotCRs:    m.ResidualSnapshotCRs,
 		StuckDeletingSlots:     m.StuckDeletingSlots,
 		AdmissionSlotsByState:  m.AdmissionSlotsByState,
@@ -599,13 +603,23 @@ func EvaluateLeakAudit(m LeakAuditMeasurements, minStateRootFreeGiB float64) *re
 			break
 		}
 	}
-	setCheck("host_oom", m.HostOOMKills > 0)
-	if m.HostOOMKills > 0 {
-		fail(fmt.Sprintf("host OOM kills detected: %d (expected 0)", m.HostOOMKills))
+	unintendedHostOOM := max(0, m.HostOOMKills-m.ExpectedSandboxOOMKills)
+	setCheck("host_oom", unintendedHostOOM > 0)
+	if unintendedHostOOM > 0 {
+		if m.ExpectedSandboxOOMKills > 0 {
+			fail(fmt.Sprintf("unintended host OOM kills detected: %d (raw=%d, expected_sandbox=%d)", unintendedHostOOM, m.HostOOMKills, m.ExpectedSandboxOOMKills))
+		} else {
+			fail(fmt.Sprintf("host OOM kills detected: %d (expected 0)", m.HostOOMKills))
+		}
 	}
-	setCheck("pod_cgroup_oom", m.PodCgroupOOMKills > 0)
-	if m.PodCgroupOOMKills > 0 {
-		fail(fmt.Sprintf("fastlet podcgroup OOM kills detected: %d (expected 0)", m.PodCgroupOOMKills))
+	unintendedPodOOM := max(0, m.PodCgroupOOMKills-m.ExpectedSandboxOOMKills)
+	setCheck("pod_cgroup_oom", unintendedPodOOM > 0)
+	if unintendedPodOOM > 0 {
+		if m.ExpectedSandboxOOMKills > 0 {
+			fail(fmt.Sprintf("unintended fastlet podcgroup OOM kills detected: %d (raw=%d, expected_sandbox=%d)", unintendedPodOOM, m.PodCgroupOOMKills, m.ExpectedSandboxOOMKills))
+		} else {
+			fail(fmt.Sprintf("fastlet podcgroup OOM kills detected: %d (expected 0)", m.PodCgroupOOMKills))
+		}
 	}
 	setCheck("sandbox_crs", m.ResidualSandboxCRs > 0)
 	if m.ResidualSandboxCRs > 0 {

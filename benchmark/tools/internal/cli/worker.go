@@ -316,8 +316,9 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 		}
 
 		var (
-			firstErr           error
-			cyclePeakSandboxes int
+			firstErr                     error
+			cyclePeakSandboxes           int
+			cycleExpectedSandboxOOMKills int
 		)
 		for idx, s := range selected {
 			suiteName := s.Name()
@@ -370,6 +371,7 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 					loadSampler.Start(ctx)
 					suiteHooks.ActiveSandboxReporter = loadSampler.SetActiveSandboxes
 					suiteHooks.StepTelemetrySampler = newCollectorStepTelemetrySampler(loadSampler)
+					suiteHooks.NodeLiveSampler = newCollectorNodeLiveSampler(loadSampler)
 					if suiteName == "high-density-soak" {
 						suiteHooks.SoakLoadSampler = newCollectorSoakSampler(loadSampler, promScraper)
 					}
@@ -398,6 +400,22 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 			if res != nil {
 				if p := resolvePeakActiveSandboxes(res, opSamples, loadSampler, nil); p > cyclePeakSandboxes {
 					cyclePeakSandboxes = p
+				}
+				if res.Extra != nil {
+					switch v := res.Extra["expected_sandbox_oom_kills"].(type) {
+					case int:
+						if v > 0 {
+							cycleExpectedSandboxOOMKills += v
+						}
+					case int64:
+						if v > 0 {
+							cycleExpectedSandboxOOMKills += int(v)
+						}
+					case float64:
+						if v > 0 {
+							cycleExpectedSandboxOOMKills += int(math.Round(v))
+						}
+					}
 				}
 				if clients != nil {
 					if promAfter, sErr := promScraper.Snapshot(ctx); sErr == nil {
@@ -470,20 +488,26 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 			switch {
 			case clients != nil && leakAuditor != nil:
 				var minStateRootFreeGiB float64
+				_, ranMixedOOM := rep.Suites["mixed-oom-isolation"]
 				if prof.Suites.HighDensitySoak != nil && prof.Suites.HighDensitySoak.MinStateRootFreeGiB > 0 {
 					minStateRootFreeGiB = float64(prof.Suites.HighDensitySoak.MinStateRootFreeGiB)
+				} else if ranMixedOOM && prof.Suites.MixedOOMIsolation != nil && prof.Suites.MixedOOMIsolation.MinStateRootFreeGiB > 0 {
+					minStateRootFreeGiB = float64(prof.Suites.MixedOOMIsolation.MinStateRootFreeGiB)
+				} else if prof.Suites.MixedWorkload != nil && prof.Suites.MixedWorkload.MinStateRootFreeGiB > 0 {
+					minStateRootFreeGiB = float64(prof.Suites.MixedWorkload.MinStateRootFreeGiB)
 				}
 				effectiveGrace := collector.AdaptiveLeakAuditGrace(gracePeriod, cyclePeakSandboxes)
 				auditTimeout := effectiveGrace + 45*time.Second
 				auditCtx, cancel := context.WithTimeout(context.Background(), auditTimeout)
 				audit, auditErr := leakAuditor.Audit(auditCtx, collector.LeakAuditOptions{
-					MinStateRootFreeGiB:    minStateRootFreeGiB,
-					BaselineHostOOMKills:   leakBaseline.HostOOMKills,
-					BaselineCgroupOOMKills: leakBaseline.CgroupOOMKills,
-					BaselineCleanSlots:     leakBaseline.CleanSlots,
-					BaselineNonIdleUblk:    leakBaseline.BaselineNonIdleUblk,
-					GracePeriod:            effectiveGrace,
-					DegradedTelemetry:      degradedRun,
+					MinStateRootFreeGiB:     minStateRootFreeGiB,
+					BaselineHostOOMKills:    leakBaseline.HostOOMKills,
+					BaselineCgroupOOMKills:  leakBaseline.CgroupOOMKills,
+					ExpectedSandboxOOMKills: cycleExpectedSandboxOOMKills,
+					BaselineCleanSlots:      leakBaseline.CleanSlots,
+					BaselineNonIdleUblk:     leakBaseline.BaselineNonIdleUblk,
+					GracePeriod:             effectiveGrace,
+					DegradedTelemetry:       degradedRun,
 				})
 				cancel()
 				if auditErr != nil {
@@ -597,7 +621,7 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 
 func shouldRunLoadSampler(suiteName string) bool {
 	switch suiteName {
-	case "high-density-soak", "schedule-burst", "steady-churn", "density-ramp", "rollout-disruption", "egress-scale", "soft-memory-reclaim":
+	case "high-density-soak", "schedule-burst", "steady-churn", "density-ramp", "rollout-disruption", "egress-scale", "soft-memory-reclaim", "mixed-workload", "mixed-oom-isolation":
 		return true
 	default:
 		return false
@@ -726,6 +750,53 @@ func buildClusterBenchHooks(
 		RolloutTrigger:       &collectorRolloutTrigger{ops: ops},
 		EgressScaleTelemetry: &collectorEgressScaleTelemetry{probe: collector.NewEgressPodProbe(cfg, clients, scraper)},
 		SoftReclaimOps:       &collectorSoftReclaimOps{ops: ops, clients: clients, scraper: scraper},
+		OOMBlastRadiusInspector: func(rCtx context.Context, fastletNS, fastletPodName, nodeName string) (*suite.OOMBlastRadiusSnapshot, error) {
+			if ops == nil {
+				return nil, fmt.Errorf("cluster ops unavailable")
+			}
+			snap, err := ops.InspectOOMBlastRadius(rCtx, fastletNS, fastletPodName, nodeName)
+			if snap == nil {
+				return nil, err
+			}
+			ctrs := make([]suite.DaemonContainerHealth, 0, len(snap.Containers))
+			for _, c := range snap.Containers {
+				ctrs = append(ctrs, suite.DaemonContainerHealth{
+					PodName:               c.PodName,
+					ContainerName:         c.ContainerName,
+					Ready:                 c.Ready,
+					State:                 c.State,
+					RestartCount:          c.RestartCount,
+					LastTerminationReason: c.LastTerminationReason,
+					OOMKilled:             c.OOMKilled,
+				})
+			}
+			return &suite.OOMBlastRadiusSnapshot{
+				Timestamp:                snap.Timestamp,
+				NodeName:                 snap.NodeName,
+				NodeReady:                snap.NodeReady,
+				NodeMemoryPressure:       snap.NodeMemoryPressure,
+				FastletPodName:           snap.FastletPodName,
+				FastletPodPhase:          snap.FastletPodPhase,
+				FastletPodReady:          snap.FastletPodReady,
+				RuntimePodName:           snap.RuntimePodName,
+				RuntimePodReady:          snap.RuntimePodReady,
+				Containers:               ctrs,
+				TotalRestarts:            snap.TotalRestarts,
+				AnyContainerOOMKilled:    snap.AnyContainerOOMKilled,
+				SandboxCgroupMemMiB:      snap.SandboxCgroupMemMiB,
+				SandboxCgroupLimitMiB:    snap.SandboxCgroupLimitMiB,
+				SandboxCgroupMaxEvents:   snap.SandboxCgroupMaxEvents,
+				SandboxCgroupOOMEvents:   snap.SandboxCgroupOOMEvents,
+				SandboxCgroupOOMKills:    snap.SandboxCgroupOOMKills,
+				SiblingContainerOOMKills: snap.SiblingContainerOOMKills,
+				PodOuterLocalOOMKills:    snap.PodOuterLocalOOMKills,
+				HostVmstatOOMKills:       snap.HostVmstatOOMKills,
+				HostMemTotalMiB:          snap.HostMemTotalMiB,
+				HostMemAvailableMiB:      snap.HostMemAvailableMiB,
+				CgroupProbeSucceeded:     snap.CgroupProbeSucceeded,
+				Warnings:                 append([]string(nil), snap.Warnings...),
+			}, err
+		},
 		WakeResumeCounter: func(rCtx context.Context) (int64, error) {
 			snap, err := scraper.Snapshot(rCtx)
 			if err != nil || snap == nil || snap.Merged == nil {
@@ -1088,7 +1159,9 @@ func (c *collectorStepTelemetrySampler) SnapshotNodes(ctx context.Context, targe
 		SReclaimableMiB:        snap.SReclaimableMiB,
 		SUnreclaimMiB:          snap.SUnreclaimMiB,
 		FCPIDCount:             snap.FCPIDCount,
+		FCPssTotalMiB:          snap.FCPssTotalMiB,
 		FCPssAvgMiB:            snap.FCPssAvgMiB,
+		FCRssTotalMiB:          snap.FCRssTotalMiB,
 		FCRssAvgMiB:            snap.FCRssAvgMiB,
 		FastletRSSMiB:          snap.FastletRSSMiB,
 		EgressRSSMiB:           snap.EgressRSSMiB,
@@ -1106,6 +1179,38 @@ func (c *collectorStepTelemetrySampler) SnapshotNodes(ctx context.Context, targe
 
 func newCollectorStepTelemetrySampler(sampler *collector.LoadSampler) suite.StepTelemetrySampler {
 	return &collectorStepTelemetrySampler{sampler: sampler}
+}
+
+func newCollectorNodeLiveSampler(sampler *collector.LoadSampler) func(string) (suite.NodeLiveSample, bool) {
+	return func(nodeName string) (suite.NodeLiveSample, bool) {
+		if sampler == nil {
+			return suite.NodeLiveSample{}, false
+		}
+		h, ok := sampler.LatestNodeSnapshot(nodeName)
+		if !ok {
+			return suite.NodeLiveSample{}, false
+		}
+		return suite.NodeLiveSample{
+			NodeName:             h.NodeName,
+			CPUUtilPct:           h.CPUUtilPct,
+			CPUIOWaitPct:         h.CPUIOWaitPct,
+			Load1m:               h.Load1m,
+			MemTotalMiB:          h.MemTotalMiB,
+			MemAvailableMiB:      h.MemAvailableMiB,
+			SlabMiB:              h.SlabMiB,
+			SUnreclaimMiB:        h.SUnreclaimMiB,
+			CPUPressureSomeAvg10: h.CPUPSI.SomeAvg10,
+			CPUPressureSomeAvg60: h.CPUPSI.SomeAvg60,
+			MemPressureFullAvg10: h.MemoryPSI.FullAvg10,
+			MemPressureFullAvg60: h.MemoryPSI.FullAvg60,
+			IOPressureFullAvg10:  h.IOPSI.FullAvg10,
+			HostOOMKills:         h.OOMKillTotal,
+			PodCgroupOOMKills:    sampler.LatestPodCgroupOOMDelta(),
+			StateRootFreeGiB:     h.StateRootFreeGiB,
+			ActiveUblkDevices:    h.ActiveUblkDevices,
+			FirecrackerPIDCount:  h.FirecrackerPIDCount,
+		}, true
+	}
 }
 
 type collectorEgressScaleTelemetry struct {
