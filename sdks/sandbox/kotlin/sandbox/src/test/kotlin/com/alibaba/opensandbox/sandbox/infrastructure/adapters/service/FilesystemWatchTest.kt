@@ -197,6 +197,23 @@ class FilesystemWatchTest {
     }
 
     @Test
+    fun `ends normally when a truncated event follows the watched directory going`() {
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(
+                    "data: {\"type\":\"init\",\"path\":\"/w\",\"timestamp\":1}\n\n" +
+                        "data: {\"type\":\"remove\",\"path\":\"/w\",\"timestamp\":2}\n\n" +
+                        "data: {\"type\":\"cre\n\n",
+                ),
+        )
+
+        adapter.watch("/w") { received += it }.await()
+
+        assertEquals(listOf("init", "remove"), received.map { it.type })
+    }
+
+    @Test
     fun `reports a truncated event as interrupted`() {
         server.enqueue(
             MockResponse()
