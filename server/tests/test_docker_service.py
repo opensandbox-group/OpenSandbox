@@ -4104,13 +4104,14 @@ def test_access_renewal_uses_latest_manual_expiration(tmp_path, initial_minutes,
         patch.object(service, "get_sandbox", return_value=sandbox),
         patch.object(service, "get_access_renew_extend_seconds", renew_during_policy_lookup),
         patch.object(service, "_get_container_by_sandbox_id", return_value=container),
-        patch.object(service, "_schedule_expiration") as schedule,
+        patch.object(threading.Timer, "start") as start,
         patch.object(service, "_update_container_labels"),
     ):
         controller = AccessRenewController(service, service)
         assert controller._try_renew_sync("sandbox-1", source=RENEW_SOURCE_SERVER_PROXY)
 
-    schedule.assert_called_once_with("sandbox-1", manual)
+    start.assert_called_once()
+    assert service._sandbox_expirations["sandbox-1"] == manual
     assert service._metadata_store.get_expiration("sandbox-1") == manual.isoformat()
 
 
