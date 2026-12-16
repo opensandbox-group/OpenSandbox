@@ -360,7 +360,7 @@ When creating many `Sandbox` instances in one JVM, inject a shared OkHttp `Conne
 | `requestTimeout` | `30s` | — | Per-phase transport timeout (does not cut off active upload/download progress) |
 | `headers` | `{}` | — | Extra headers (OpenSandbox auth headers are stripped on cross-origin redirects) |
 | `connectionPool` | Per-instance | — | Shared `okhttp3.ConnectionPool` |
-| `retryPolicy` | `RetryPolicy()` | — | Automatic retry policy for non-streaming requests |
+| `retryPolicy` | `RetryPolicy()` | — | Automatic retry policy; streaming requests only get its wake retry |
 | `enableTracing` | `false` | — | Emit OpenTelemetry spans + SLF4J MDC during [pool warmup](/sdks/observability#pool-warmup-tracing) |
 | `disableMetrics` | `false` | `OPENSANDBOX_DISABLE_METRICS` | Opt out of [create-latency reporting](/sdks/observability#creation-metrics) |
 

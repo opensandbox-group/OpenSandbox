@@ -35,22 +35,22 @@ import java.time.Duration
 
 class HttpClientProviderTest {
     @Test
-    fun `SSE client disables all automatic retries for every retry policy`() {
+    fun `SSE client keeps only the wake retry for every retry policy`() {
         val policies =
-            listOf(
-                RetryPolicy(),
-                RetryPolicy.disabled(),
-                RetryPolicy(maxRetries = 0, overallDeadline = Duration.ofSeconds(5)),
+            mapOf(
+                RetryPolicy() to true,
+                RetryPolicy.disabled() to false,
+                RetryPolicy(maxRetries = 0, overallDeadline = Duration.ofSeconds(5)) to true,
             )
 
-        policies.forEach { policy ->
+        policies.forEach { (policy, wakeRetry) ->
             HttpClientProvider(
                 ConnectionConfig.builder()
                     .retryPolicy(policy)
                     .build(),
             ).use { provider ->
                 assertFalse(provider.sseClient.retryOnConnectionFailure)
-                assertFalse(provider.sseClient.interceptors.any { it is RetryInterceptor })
+                assertEquals(wakeRetry, provider.sseClient.interceptors.any { it is RetryInterceptor })
             }
         }
     }

@@ -20,6 +20,7 @@ import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.models.execd.EXECD_ACCESS_TOKEN_HEADER
 import com.alibaba.opensandbox.sandbox.domain.models.execd.SECURE_ACCESS_HEADER
 import com.alibaba.opensandbox.sandbox.transport.RetryInterceptor
+import com.alibaba.opensandbox.sandbox.transport.RetryPolicy
 import io.opentelemetry.api.GlobalOpenTelemetry
 import io.opentelemetry.context.Context
 import io.opentelemetry.context.propagation.TextMapPropagator
@@ -129,8 +130,9 @@ class HttpClientProvider(
 
     val authenticatedClient: OkHttpClient by authenticatedClientLazy
 
-    // Retrying streamed command POSTs can execute them twice.
-    // No total deadline; read timeout bounds gaps between SSE bytes.
+    // Only the wake retry applies: a generic retry of a streamed command POST
+    // could execute it twice. No total deadline; read timeout bounds gaps
+    // between SSE bytes.
     private val sseClientLazy =
         lazy {
             baseBuilder
@@ -142,6 +144,7 @@ class HttpClientProvider(
                 .writeTimeout(config.requestTimeout.toMillis(), TimeUnit.MILLISECONDS)
                 .callTimeout(0, TimeUnit.MILLISECONDS)
                 .retryOnConnectionFailure(false)
+                .addWakeRetryInterceptor()
                 .addInterceptor(ExtraHeadersInterceptor(getSseHeaders()))
                 .addLoggingInterceptor()
                 .build()
@@ -165,6 +168,30 @@ class HttpClientProvider(
         if (config.retryPolicy.wrapsTransport()) {
             retryOnConnectionFailure(false)
             addInterceptor(RetryInterceptor(config.retryPolicy))
+        }
+        return this
+    }
+
+    /**
+     * Installs a [RetryInterceptor] that only resends the gateway's wake-timeout
+     * answer (OSEP-0024). The marker proves the gateway parked the request and
+     * never forwarded it, so even a command POST cannot run twice. Generic
+     * retries and deadlines stay off: the interceptor would lower the read
+     * timeout for the whole stream.
+     */
+    private fun OkHttpClient.Builder.addWakeRetryInterceptor(): OkHttpClient.Builder {
+        val policy = config.retryPolicy
+        if (config.retryOnConnectionFailure && policy.wakeRetryEnabled) {
+            addInterceptor(
+                RetryInterceptor(
+                    RetryPolicy(
+                        maxRetries = 0,
+                        onRetry = policy.onRetry,
+                        wakeMaxAttempts = policy.wakeMaxAttempts,
+                        wakeOverallDeadline = policy.wakeOverallDeadline,
+                    ),
+                ),
+            )
         }
         return this
     }
