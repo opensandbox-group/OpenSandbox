@@ -135,35 +135,36 @@ class DockerVolumesMixin:
         already have passed ``_validate_volume_definitions``.
 
         Returns Docker volume details by claimName for ``_build_volume_binds``
-        and the names of volumes this sandbox should clean up.
+        and the names of volumes to delete on sandbox termination.
         """
         if not request.volumes:
             return {}, []
 
         allowed_prefixes = self.app_config.storage.allowed_host_paths
         pvc_inspect_cache: dict[str, dict] = {}
-        auto_created_volumes: list[str] = []
+        created_volumes: list[str] = []
+        delete_on_termination: list[str] = []
         try:
             for volume in request.volumes:
                 if volume.host is not None:
                     self._validate_host_volume(volume, allowed_prefixes)
                 elif volume.pvc is not None:
                     vol_info, was_created = self._inspect_or_create_pvc_volume(volume, sandbox_id)
-                    # A failed subPath check must also roll back the current volume.
-                    if was_created and volume.pvc.delete_on_sandbox_termination:
-                        auto_created_volumes.append(volume.pvc.claim_name)
+                    if was_created:
+                        created_volumes.append(volume.pvc.claim_name)
+                        if volume.pvc.delete_on_sandbox_termination:
+                            delete_on_termination.append(volume.pvc.claim_name)
                     self._validate_pvc_subpath(volume, vol_info)
                     pvc_inspect_cache[volume.pvc.claim_name] = vol_info
                 elif volume.ossfs is not None:
                     self._validate_ossfs_volume(volume)
         except Exception:
-            # If any subsequent volume validation fails, remove volumes we
-            # already auto-created so they don't leak — delete_sandbox will
-            # never run for a sandbox that was never provisioned.
-            self._cleanup_managed_volumes(sandbox_id, auto_created_volumes)
+            # Validation failed before provisioning. Roll back this attempt's
+            # volumes regardless of the requested termination policy.
+            self._cleanup_managed_volumes(sandbox_id, created_volumes)
             raise
 
-        return pvc_inspect_cache, auto_created_volumes
+        return pvc_inspect_cache, delete_on_termination
 
     @staticmethod
     def _validate_host_volume(volume, allowed_prefixes: Optional[list[str]]) -> None:
