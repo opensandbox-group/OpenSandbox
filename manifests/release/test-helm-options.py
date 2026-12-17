@@ -75,20 +75,144 @@ def config_checksum(rendered: list[dict[str, Any]]) -> str:
 
 class HelmOptionsTests(unittest.TestCase):
     def test_defaults(self) -> None:
-        server = deployment(objects(CHARTS / "server"), "opensandbox-server")
+        server_rendered = objects(CHARTS / "server")
+        server = deployment(server_rendered, "opensandbox-server")
         gateway = deployment(
             objects(CHARTS / "ingress-gateway"), "opensandbox-ingress-gateway"
         )
         self.assertEqual(server["spec"]["replicas"], 1)
         self.assertEqual(server["spec"]["strategy"], {"type": "Recreate"})
+        self.assertEqual(
+            server["spec"]["template"]["spec"]["terminationGracePeriodSeconds"], 45
+        )
+        self.assertEqual(
+            container(server)["lifecycle"],
+            {"preStop": {"exec": {"command": ["/bin/sh", "-c", "sleep 5"]}}},
+        )
+        self.assertEqual(
+            container(server)["resources"],
+            {
+                "limits": {"cpu": "4", "memory": "8Gi"},
+                "requests": {"cpu": "2", "memory": "4Gi"},
+            },
+        )
+        self.assertIn(
+            "timeout_graceful_shutdown = 30",
+            resource(server_rendered, "ConfigMap", "opensandbox-server-config")["data"][
+                "config.toml"
+            ],
+        )
+        cleared_server = deployment(
+            objects(
+                CHARTS / "server",
+                {
+                    "server": {
+                        "terminationGracePeriodSeconds": None,
+                        "lifecycle": None,
+                    }
+                },
+            ),
+            "opensandbox-server",
+        )
+        self.assertNotIn(
+            "terminationGracePeriodSeconds",
+            cleared_server["spec"]["template"]["spec"],
+        )
+        self.assertNotIn("lifecycle", container(cleared_server))
+        for custom_lifecycle in (
+            {"preStop": {"httpGet": {"path": "/health", "port": "http"}}},
+            {"preStop": {"sleep": {"seconds": 10}}},
+        ):
+            with self.subTest(lifecycle=custom_lifecycle):
+                overridden = deployment(
+                    objects(
+                        CHARTS / "server",
+                        {"server": {"lifecycle": custom_lifecycle}},
+                    ),
+                    "opensandbox-server",
+                )
+                self.assertEqual(container(overridden)["lifecycle"], custom_lifecycle)
+                self.assertNotIn("exec", container(overridden)["lifecycle"]["preStop"])
         self.assertNotIn("strategy", gateway["spec"])
-        for deploy in (server, gateway):
-            self.assertNotIn(
-                "terminationGracePeriodSeconds", deploy["spec"]["template"]["spec"]
-            )
-            self.assertNotIn("lifecycle", container(deploy))
+        self.assertNotIn(
+            "terminationGracePeriodSeconds", gateway["spec"]["template"]["spec"]
+        )
+        self.assertNotIn("lifecycle", container(gateway))
         self.assertNotIn("startupProbe", container(gateway))
         self.assertEqual(len(container(server)["volumeMounts"]), 1)
+
+    def test_core_chart_resource_grace_and_pdb_defaults(self) -> None:
+        fsb_rendered = objects(
+            CHARTS / "fast-sandbox", {"runtime": {"overlaybd": {"enabled": True}}}
+        )
+        self.assertFalse(
+            any(obj["kind"] == "PodDisruptionBudget" for obj in fsb_rendered),
+            "single-replica fast-sandbox-controller must not render a PodDisruptionBudget",
+        )
+        fsb_ctrl = deployment(fsb_rendered, "fast-sandbox-controller")
+        self.assertEqual(
+            fsb_ctrl["spec"]["template"]["spec"]["terminationGracePeriodSeconds"], 60
+        )
+        fsb_mgr = container(fsb_ctrl)
+        self.assertEqual(
+            fsb_mgr["resources"],
+            {
+                "limits": {"cpu": "4", "memory": "4Gi"},
+                "requests": {"cpu": "2", "memory": "2Gi"},
+            },
+        )
+        for expected_arg in (
+            "--kube-client-qps=100",
+            "--kube-client-burst=200",
+            "--fastlet-proxy-request-cpu=1",
+            "--fastlet-proxy-request-memory=512Mi",
+            "--fastlet-proxy-limit-cpu=2",
+            "--fastlet-proxy-limit-memory=1Gi",
+        ):
+            self.assertIn(expected_arg, fsb_mgr["args"])
+        fsb_ds = resource(fsb_rendered, "DaemonSet", "firecracker-runtime")
+        ublkd = next(
+            c
+            for c in fsb_ds["spec"]["template"]["spec"]["containers"]
+            if c["name"] == "overlaybd-ublkd"
+        )
+        self.assertEqual(
+            ublkd["resources"], {"requests": {"cpu": "2", "memory": "4Gi"}}
+        )
+
+        osb_ctrl = deployment(
+            objects(CHARTS / "controller"), "opensandbox-controller-manager"
+        )
+        self.assertEqual(
+            osb_ctrl["spec"]["template"]["spec"]["terminationGracePeriodSeconds"], 30
+        )
+        self.assertEqual(
+            container(osb_ctrl)["resources"],
+            {
+                "limits": {"cpu": "1", "memory": "1Gi"},
+                "requests": {"cpu": "500m", "memory": "512Mi"},
+            },
+        )
+
+        node_agent = resource(
+            objects(CHARTS / "node-agent"),
+            "DaemonSet",
+            "test-opensandbox-node-agent",
+        )
+        self.assertEqual(
+            node_agent["spec"]["updateStrategy"],
+            {"type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": 1}},
+        )
+        self.assertEqual(
+            node_agent["spec"]["template"]["spec"]["terminationGracePeriodSeconds"], 60
+        )
+        self.assertEqual(
+            container(node_agent)["resources"],
+            {
+                "limits": {"cpu": 1, "memory": "1Gi"},
+                "requests": {"cpu": "500m", "memory": "512Mi"},
+            },
+        )
 
     def test_server_strategy_with_legacy_values(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -156,6 +280,68 @@ class HelmOptionsTests(unittest.TestCase):
         self.assertEqual(container(deploy)["startupProbe"], probe)
         for key in ("livenessProbe", "readinessProbe"):
             self.assertEqual(container(deploy)[key], container(default)[key])
+
+    def test_gateway_rbac_and_fastpath_identity(self) -> None:
+        default_rendered = objects(CHARTS / "ingress-gateway")
+        default_deploy = deployment(default_rendered, "opensandbox-ingress-gateway")
+        self.assertTrue(
+            all(not arg.startswith("--namespace=") for arg in container(default_deploy)["args"])
+        )
+        default_role = resource(
+            default_rendered, "ClusterRole", "opensandbox-ingress-gateway-reader-full"
+        )
+        self.assertEqual(
+            default_role["rules"],
+            [
+                {
+                    "apiGroups": ["sandbox.opensandbox.io"],
+                    "resources": ["batchsandboxes", "batchsandboxes/status"],
+                    "verbs": ["get", "list", "watch"],
+                }
+            ],
+        )
+
+        agent_role = resource(
+            objects(CHARTS / "ingress-gateway", {"gateway": {"providerType": "agent-sandbox"}}),
+            "ClusterRole",
+            "opensandbox-ingress-gateway-reader-full",
+        )
+        self.assertEqual(
+            agent_role["rules"],
+            [
+                {
+                    "apiGroups": ["agents.x-k8s.io"],
+                    "resources": ["sandboxes"],
+                    "verbs": ["get", "list", "watch"],
+                }
+            ],
+        )
+
+        fsb_rendered = objects(
+            CHARTS / "ingress-gateway",
+            {
+                "fullnameOverride": "custom-gateway",
+                "gateway": {
+                    "providerType": "fast-sandbox",
+                    "fastpathEndpoint": "fast-sandbox-fastpath.opensandbox-system.svc:9090",
+                    "fastSandboxNamespace": "tenant-a",
+                    "fastpathAuth": {"enabled": True},
+                },
+            },
+        )
+        fsb_role = resource(fsb_rendered, "ClusterRole", "custom-gateway-reader-full")
+        self.assertEqual(fsb_role["rules"], [])
+        fsb_env = {
+            entry["name"]: entry["valueFrom"]["fieldRef"]["fieldPath"]
+            for entry in container(deployment(fsb_rendered, "custom-gateway"))["env"]
+        }
+        self.assertEqual(
+            fsb_env,
+            {
+                "POD_NAMESPACE": "metadata.namespace",
+                "POD_SERVICE_ACCOUNT": "spec.serviceAccountName",
+            },
+        )
 
     def test_extra_files_content_and_mounts(self) -> None:
         files = {

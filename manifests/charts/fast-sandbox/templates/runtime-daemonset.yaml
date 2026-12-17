@@ -290,6 +290,15 @@ spec:
               fieldPath: status.podIP
         securityContext:
           privileged: true
+        # Announce node-runtime drain before SIGTERM closes runtime.sock so
+        # Fastlets fence new unpinned creates while sockets are still live.
+        lifecycle:
+          preStop:
+            exec:
+              command:
+              - /bin/sh
+              - -ec
+              - {{ printf "mkdir -p %s; touch %s/draining; if [ \"$FAST_SANDBOX_OCI_ENABLED\" = true ] && [ -d /run/fast-sandbox/overlaybd ]; then touch /run/fast-sandbox/overlaybd/draining; fi; sleep 5" .Values.runtime.socketDir .Values.runtime.socketDir | quote }}
         readinessProbe:
           exec:
             # $POD_UID must expand inside sh (double quotes): a single-quoted
@@ -365,6 +374,15 @@ spec:
           value: {{ $overlaybdRecoveryMode | quote }}
         securityContext:
           privileged: true
+        # Hold off SIGTERM for the preStop drain window so ublkd.sock stays
+        # live while Fastlets observe the drain marker and stop new creates.
+        lifecycle:
+          preStop:
+            exec:
+              command:
+              - /bin/sh
+              - -ec
+              - 'if [ "$FAST_SANDBOX_OCI_ENABLED" = true ]; then mkdir -p /run/fast-sandbox/overlaybd; touch /run/fast-sandbox/overlaybd/draining; sleep 5; fi'
         {{- with .Values.runtime.resources.ublkd }}
         resources:
           {{- toYaml . | nindent 10 }}
@@ -441,6 +459,11 @@ spec:
           containerPort: 9092
         securityContext:
           privileged: true
+        # Keep the node-cleanup socket alive through the preStop drain window.
+        lifecycle:
+          preStop:
+            exec:
+              command: ["/bin/sh", "-ec", "sleep 5"]
         env:
         - name: NODE_NAME
           valueFrom:

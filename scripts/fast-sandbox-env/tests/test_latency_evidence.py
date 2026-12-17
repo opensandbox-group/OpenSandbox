@@ -167,11 +167,24 @@ STAGE_CUR_LABEL=rootfs-only
 : "${BASHPID:=$$}"
 ENV_PID="$BASHPID"
 now_ms() { printf '0'; }
+sleep() { :; }
 findmnt() { printf 'xfs'; }
 curl() { printf '{"id":"snapshot","status":{"state":"Creating"},"mode":"rootfsOnly"}'; }
 rootfs_only_wait_ready() { :; }
 kubectl_get() {
     case "$*" in
+        *checkpoint.manifestRef*)
+            local count=0
+            [[ -f "$CALLS.ckpt" ]] && count="$(cat "$CALLS.ckpt")"
+            count=$((count + 1))
+            printf '%s' "$count" > "$CALLS.ckpt"
+            if (( count <= ${PROVISIONAL_READS:-0} )); then
+                printf 'oci-provisional://pod-a/registry.local/sandbox/templates:snap-1'
+            elif [[ "$LANE" == native ]]; then
+                printf 's3://snapshot'
+            else
+                printf 'oci://snapshot'
+            fi ;;
         *manifestRef*) [[ "$LANE" == native ]] && printf 's3://snapshot' || printf 'oci://snapshot' ;;
         *spec.resources.limits.memory*) printf '768Mi' ;;
         *spec.resources.limits.cpu*) printf '2' ;;
@@ -249,6 +262,29 @@ trap 'on_error test' ERR
                         self.assertIn("sandbox create --snapshot-id snapshot --timeout 1h --inherit-snapshot-resources", calls)
                     self.assertLess(calls.index("get sandbox restored"), calls.index("sandbox pause"))
                     self.assertLess(calls.index("get sandbox restored"), calls.index("sandbox kill"))
+
+        for provisional_reads, expected in ((2, 0), (999, 1)):
+            with self.subTest(provisional_reads=provisional_reads):
+                self.calls.write_text("")
+                ckpt_counter = Path(f"{self.calls}.ckpt")
+                if ckpt_counter.exists():
+                    ckpt_counter.unlink()
+                proc = self.run_shell(
+                    'rootfs_only_verify "overlaybd-template"; failure_dump outside',
+                    definitions,
+                    LANE="overlaybd",
+                    FAIL_AT="",
+                    FAIL_MODE="explicit",
+                    LOGS_ERROR="0",
+                    POOL_MODE="resource-aware",
+                    PROVISIONAL_READS=str(provisional_reads),
+                )
+                self.assertEqual(proc.returncode, expected, proc.stdout + proc.stderr)
+                if expected == 0:
+                    self.assertEqual(ckpt_counter.read_text(), "3")
+                    self.assertIn("pause on the cold-booted descendant: full checkpoint durable", proc.stdout)
+                else:
+                    self.assertIn("recorded no durable checkpoint (manifestRef: oci-provisional://", proc.stderr)
 
 
 if __name__ == "__main__":

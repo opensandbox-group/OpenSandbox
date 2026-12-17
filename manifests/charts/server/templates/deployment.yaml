@@ -77,9 +77,19 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           imagePullPolicy: {{ include "opensandbox-server.imagePullPolicy" . }}
-          {{- with .Values.server.lifecycle }}
+          {{- if and (hasKey .Values.server "lifecycle") (ne .Values.server.lifecycle nil) }}
+          {{- if .Values.server.lifecycle }}
           lifecycle:
-            {{- toYaml . | nindent 12 }}
+            {{- toYaml .Values.server.lifecycle | nindent 12 }}
+          {{- else }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - sleep 5
+          {{- end }}
           {{- end }}
           args:
             - "--config"
