@@ -59,6 +59,7 @@ Set `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`) and
 | `controller.allocator.sync_alloc_result.duration` | Histogram | `s` | `namespace`, `pool_name`, `success` | Batch allocation sync round latency across pool sandboxes. |
 | `controller.allocator.sync_single_alloc_result.duration` | Histogram | `s` | `namespace`, `pool_name`, `success` | Per-sandbox allocation/release sync latency. |
 | `controller.pool.pods` | ObservableGauge | `{pod}` | `namespace`, `pool_name`, `state` (`total`/`allocated`/`available`/`updated`) | Leader-reported Pool pod counts. |
+| `controller.pool.capacity` | ObservableGauge | `{pod}` | `namespace`, `pool_name`, `bound` (`pool_min`/`pool_max`/`buffer_min`/`buffer_max`) | Configured Pool capacity bounds from `capacitySpec`, for joining against `controller.pool.pods` in saturation dashboards and alerts. |
 | `controller.pool.cpu.requested` / `controller.pool.memory.requested` | ObservableGauge | `{cpu}` / `By` | `namespace`, `pool_name`, `state` | Leader-reported Pool requested CPU and memory. |
 | `controller.batchsandbox.count` | ObservableGauge | `{batchsandbox}` | `namespace`, `phase`, `allocation_mode` (`pool`/`direct`) | Active `BatchSandbox` count by phase. |
 | `controller.batchsandbox.pods` | ObservableGauge | `{pod}` | `namespace`, `state` (`desired`/`current`/`allocated`/`ready`), `allocation_mode` | `BatchSandbox` Pod counts. |
