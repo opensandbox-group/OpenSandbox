@@ -734,10 +734,16 @@ await sandbox.credential_vault.create(
 
 #### Request-body digest signing (1.3.1)
 
-A typeless exchange binding can opt in to request-body signing: set `"bodyDigest": "sha256"` next to the credential reference (only the typeless form accepts it — a typed auth with `bodyDigest` is rejected client-side).
+A typeless exchange binding can opt in to request-body signing: set `"bodyDigest": "sha256"` next to the credential reference.
 
 ```python
 await sandbox.credential_vault.create(
+    credentials=[
+        Credential(
+            name="spi-signer",
+            source={"type": "exchange", "endpoint": "unix:///run/spi/spi.sock"},
+        )
+    ],
     bindings=[
         CredentialBinding(
             name="internal-api",

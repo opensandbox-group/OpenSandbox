@@ -329,7 +329,7 @@ _, err = sandbox.CreateCredentialVault(ctx, opensandbox.CredentialVaultCreateReq
 })
 ```
 
-A typeless exchange binding can also opt in to request-body signing (1.3.1): set `BodyDigest` to `"sha256"` on the typeless auth form — only the credential-only form accepts it (typed auth with `BodyDigest` is rejected client-side).
+A typeless exchange binding can also opt in to request-body signing (1.3.1): set `BodyDigest` to `"sha256"` on the typeless auth form — the digest only rides the credential-only form (a typed auth silently drops `BodyDigest` during serialization; egress validates the combination).
 
 ```go
 Auth: opensandbox.CredentialAuth{Credential: "spi-signer", BodyDigest: "sha256"},
