@@ -135,6 +135,10 @@ The following table lists the configurable parameters of the chart and their def
 | imagePullSecrets | list | `[]` | Image pull secrets for the server deployment. Each entry: {name: <secret-name>}. |
 | nameOverride | string | `""` | Override the name of the chart |
 | namespaceOverride | string | `""` | Override the namespace (default: opensandbox-system) |
+| rbac.clusterScoped | bool | `true` | Create a ClusterRole/ClusterRoleBinding (required for multi-tenant mode, cross-namespace workloads, or RuntimeClass validation). Set false to render namespace-scoped Role/RoleBinding resources instead. |
+| rbac.create | bool | `true` | Specifies whether RBAC resources should be created for the server ServiceAccount. |
+| rbac.tokenMinter.enabled | bool | `true` | Grant the server ServiceAccount permission to mint audience-scoped tokens for itself (serviceaccounts/token, resourceNames-fenced) when FastPath caller authentication is enabled. |
+| rbac.workloadNamespaces | list | `[]` | Target workload namespaces when rbac.clusterScoped is false. Empty defaults to the [kubernetes].namespace in configToml (or the release namespace when unset). |
 | server.affinity | object | `{}` | Affinity for the server pod. |
 | server.containerSecurityContext | object | `{}` | Container-level security context for the server container. |
 | server.env | list | `[]` | Additional environment variables for the server container. |

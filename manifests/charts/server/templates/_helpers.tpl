@@ -129,20 +129,111 @@ RBAC apiVersion
 {{- end }}
 
 {{/*
-ClusterRole name for server
+ClusterRole/Role name for server
 */}}
 {{- define "opensandbox-server.roleName" -}}
 {{- include "opensandbox-server.fullname" . }}-role
 {{- end }}
 
 {{/*
+Least-privilege workload rules shared by ClusterRole and namespace-scoped Role.
+*/}}
+{{- define "opensandbox-server.rbac.workloadRules" }}
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "delete", "get"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["create", "delete", "get", "list", "patch"]
+  - apiGroups: ["sandbox.opensandbox.io"]
+    resources: ["batchsandboxes"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: ["sandbox.opensandbox.io"]
+    resources: ["batchsandboxes/status"]
+    verbs: ["get"]
+  - apiGroups: ["sandbox.opensandbox.io"]
+    resources: ["pools"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: ["sandbox.opensandbox.io"]
+    resources: ["pools/status"]
+    verbs: ["get"]
+  - apiGroups: ["sandbox.opensandbox.io"]
+    resources: ["sandboxsnapshots"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: ["sandbox.opensandbox.io"]
+    resources: ["sandboxsnapshots/status"]
+    verbs: ["get"]
+  - apiGroups: ["agents.x-k8s.io"]
+    resources: ["sandboxes"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: ["agents.x-k8s.io"]
+    resources: ["sandboxes/status"]
+    verbs: ["get"]
+  - apiGroups: ["sandbox.fast.io"]
+    resources: ["sandboxes"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["sandbox.fast.io"]
+    resources: ["sandboxpools"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["sandbox.fast.io"]
+    resources: ["sandboxtemplates"]
+    verbs: ["create", "delete", "get", "list", "watch"]
+  - apiGroups: ["sandbox.fast.io"]
+    resources: ["sandboxsnapshots"]
+    verbs: ["get", "list", "watch"]
+{{- end }}
+
+{{/*
+Target workload namespaces for namespace-scoped RBAC (rbac.clusterScoped=false).
+Uses rbac.workloadNamespaces when provided; otherwise extracts [kubernetes].namespace
+from configToml or falls back to the release namespace.
+*/}}
+{{- define "opensandbox-server.workloadNamespaces" -}}
+{{- $rbac := .Values.rbac | default dict -}}
+{{- $explicit := $rbac.workloadNamespaces | default list -}}
+{{- if gt (len $explicit) 0 -}}
+{{- uniq $explicit | toJson -}}
+{{- else -}}
+{{- $toml := .Values.configToml | default "" -}}
+{{- $match := regexFind "(?m)^\\[kubernetes\\][\\s\\S]*?^[[:space:]]*namespace[[:space:]]*=[[:space:]]*\"([^\"]+)\"" $toml -}}
+{{- if $match -}}
+{{- $nsLine := regexFind "^[[:space:]]*namespace[[:space:]]*=[[:space:]]*\"([^\"]+)\"" (regexFind "(?m)^[[:space:]]*namespace[[:space:]]*=[[:space:]]*\"([^\"]+)\"" $match) -}}
+{{- $ns := regexReplaceAll "^[[:space:]]*namespace[[:space:]]*=[[:space:]]*\"([^\"]+)\"$" $nsLine "${1}" -}}
+{{- list $ns | toJson -}}
+{{- else -}}
+{{- list (include "opensandbox-server.namespace" .) | toJson -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Render [ingress] TOML block from server.gateway.
 When server.gateway.enabled=true: mode=gateway + gateway.address + gateway.route.mode; otherwise mode=direct.
+If configToml already defines an [ingress] section:
+- server.gateway.enabled=true fails fast to prevent duplicate TOML tables;
+- server.gateway.enabled=false omits the default block so user configToml wins cleanly.
 */}}
 {{- define "opensandbox-server.ingressConfigToml" -}}
 {{- if and .Values.server.gateway.secureAccess.keys .Values.server.gateway.secureAccess.existingSecret }}
 {{- fail "server.gateway.secureAccess: set either keys or existingSecret, not both" }}
 {{- end }}
+{{- $hasIngressSection := regexMatch "(?m)^[[:space:]]*\\[ingress(\\.|\\])" (.Values.configToml | default "") -}}
+{{- if and .Values.server.gateway.enabled $hasIngressSection }}
+{{- fail "configToml already defines an [ingress] section; remove [ingress] from configToml when server.gateway.enabled=true, or set server.gateway.enabled=false" }}
+{{- end }}
+{{- if not $hasIngressSection }}
 [ingress]
 mode = {{ .Values.server.gateway.enabled | ternary "gateway" "direct" | quote }}
 {{- if .Values.server.gateway.enabled }}
@@ -161,6 +252,7 @@ key = {{ .key | quote }}
 {{- end }}
 {{- end }}
 
+{{- end }}
 {{- end }}
 
 

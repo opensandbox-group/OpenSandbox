@@ -136,6 +136,38 @@ jobs:
             exit 1
           fi
 
+      - name: Verify server RBAC scoping and ingress configToml collision checks
+        run: |
+          set -euo pipefail
+          default_server="$(helm template opensandbox-server manifests/charts/server)"
+          grep -Fq -- 'apiGroups: ["agents.x-k8s.io"]' <<<"$default_server"
+          grep -Fq -- 'resources: ["serviceaccounts/token"]' <<<"$default_server"
+
+          # `helm upgrade --reuse-values` from a release without the rbac subtree.
+          helm template opensandbox-server manifests/charts/server --set rbac=null >/dev/null
+
+          namespaced_server="$(helm template opensandbox-server manifests/charts/server --set rbac.clusterScoped=false)"
+          if grep -Eq '^kind: ClusterRole(Binding)?$' <<<"$namespaced_server"; then
+            echo "::error::ClusterRole/ClusterRoleBinding must not render when rbac.clusterScoped=false"
+            exit 1
+          fi
+          grep -Fq -- 'namespace: opensandbox' <<<"$namespaced_server"
+
+          toml_with_ingress=$'[runtime]\ntype = "kubernetes"\nexecd_image = "execd:dev"\n\n[ingress]\nmode = "direct"\n'
+          custom_ingress="$(helm template opensandbox-server manifests/charts/server \
+            --set-string "configToml=${toml_with_ingress}")"
+          if [ "$(grep -c '^[[:space:]]*\[ingress\]$' <<<"$custom_ingress")" -ne 1 ]; then
+            echo "::error::Duplicate [ingress] table rendered when configToml already defines [ingress]"
+            exit 1
+          fi
+
+          if helm template opensandbox-server manifests/charts/server \
+            --set server.gateway.enabled=true \
+            --set-string "configToml=${toml_with_ingress}" >/dev/null 2>&1; then
+            echo "::error::Expected helm template to fail when server.gateway.enabled=true and configToml defines [ingress]"
+            exit 1
+          fi
+
       - name: Generate chart documentation
         working-directory: manifests
         run: |

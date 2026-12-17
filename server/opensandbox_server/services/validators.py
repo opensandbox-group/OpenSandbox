@@ -674,19 +674,53 @@ def ensure_volumes_valid(
             ensure_valid_ossfs_volume(volume.ossfs)
 
 
+def parse_metadata_query(
+    metadata: Optional[str],
+    *,
+    keep_empty: bool = False,
+) -> Optional[Dict[str, str]]:
+    """Parse URL-encoded metadata filter query string (`key=value&k2=v2`) into a dict."""
+    if not metadata:
+        return None
+    from urllib.parse import parse_qsl
+
+    try:
+        parsed = dict(parse_qsl(metadata, keep_blank_values=True, strict_parsing=True))
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "INVALID_METADATA_FORMAT",
+                "message": f"Invalid metadata format: {exc}",
+            },
+        ) from exc
+    if not parsed and not keep_empty:
+        return None
+    return parsed
+
+
 __all__ = [
+    "RESERVED_METADATA_LABEL_PREFIXES",
+    "calculate_expiration_or_raise",
+    "ensure_credential_proxy_configured",
+    "ensure_egress_configured",
+    "ensure_egress_runtime_compatible",
     "ensure_entrypoint",
     "ensure_future_expiration",
-    "ensure_valid_port",
-    "ensure_platform_valid",
     "ensure_metadata_labels",
-    "ensure_egress_configured",
-    "ensure_credential_proxy_configured",
-    "ensure_valid_volume_name",
-    "ensure_valid_mount_path",
-    "ensure_valid_sub_path",
+    "ensure_platform_valid",
+    "ensure_timeout_within_limit",
     "ensure_valid_host_path",
-    "ensure_valid_pvc_name",
+    "ensure_valid_mount_path",
     "ensure_valid_ossfs_volume",
+    "ensure_valid_port",
+    "ensure_valid_pvc_name",
+    "ensure_valid_sub_path",
+    "ensure_valid_volume_name",
     "ensure_volumes_valid",
+    "is_valid_label_key",
+    "is_valid_label_value",
+    "normalize_network_policy_action",
+    "normalize_network_policy_actions",
+    "parse_metadata_query",
 ]

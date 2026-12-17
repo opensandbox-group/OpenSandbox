@@ -677,10 +677,13 @@ class FastSandboxSnapshotRuntime:
             )
 
     def close(self) -> None:
-        """Stop informer threads owned by the runtime's dedicated client."""
+        """Stop informer threads and close FastPath gRPC channels owned by the runtime."""
         stop_informers = getattr(self._k8s_client, "stop_informers", None)
         if stop_informers is not None:
             stop_informers()
+        close_fastpath = getattr(self._fastpath, "close", None)
+        if callable(close_fastpath):
+            close_fastpath()
 
     # -- status mapping ------------------------------------------------------
 
@@ -777,6 +780,8 @@ def fsb_snapshot_mode(info) -> Optional[str]:
     both fall back to the persisted request mode (None = full).
     """
     mode = getattr(info, "mode", None)
+    if mode is None:
+        return None
     try:
         name = mode.name  # proto enum instance
     except AttributeError:
