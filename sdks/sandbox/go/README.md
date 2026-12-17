@@ -263,7 +263,8 @@ all rules through the lifecycle API. For incremental updates, pass
 `opensandbox.PolicyMutationOptions{DropEstablished: true}` to
 `sandbox.PatchEgressRulesWithOptions` or `sandbox.DeleteEgressRulesWithOptions`
 to ask a `dns+nft` sidecar to close connections to newly forbidden destinations.
-The response reports the best-effort count in `DroppedEstablished`.
+Template-backed Fast Sandbox sandboxes ignore this option. The response reports
+the best-effort count in `DroppedEstablished`.
 
 ### Use Credential Vault
 
