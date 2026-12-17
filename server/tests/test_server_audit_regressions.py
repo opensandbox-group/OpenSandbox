@@ -147,7 +147,7 @@ def test_log_config_validates_level_and_expands_tilde() -> None:
     resolved = cfg.resolved_file_path()
     assert resolved is not None
     assert not resolved.startswith("~")
-    assert resolved.endswith("osb-audit/server.log")
+    assert resolved.replace("\\", "/").endswith("osb-audit/server.log")
 
 
 def test_tenants_config_validates_http_url_and_auth_pair() -> None:
