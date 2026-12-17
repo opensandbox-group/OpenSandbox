@@ -169,6 +169,37 @@ test("DefaultAdapterFactory bounds pre-header hangs on commands.run, commands.ru
   await assert.rejects(() => session.run("echo hi"), /timed out/);
 });
 
+test("DefaultAdapterFactory watches as another identity over the SSE transport", { timeout: 5000 }, async (t) => {
+  _setClientIpForTest("127.0.0.1");
+  t.after(() => _resetClientIpCacheForTest());
+
+  let watchedPath;
+  const url = await startServer(t, (req, res) => {
+    watchedPath = new URL(req.url, "http://execd").pathname;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('{"type":"init","path":"/w","timestamp":1}\n\n');
+    const timer = setTimeout(() => res.end('{"type":"remove","path":"/w","timestamp":2}\n\n'), 400);
+    res.on("close", () => clearTimeout(timer));
+  });
+
+  const connectionConfig = new ConnectionConfig({
+    domain: url.replace(/^http:\/\//, ""),
+    requestTimeoutSeconds: 0.25,
+  }).withTransportIfMissing();
+  t.after(() => connectionConfig.closeTransport());
+
+  const stack = new DefaultAdapterFactory().createExecdStack({
+    connectionConfig,
+    execdBaseUrl: url,
+  });
+
+  const types = [];
+  for await (const event of stack.files.withIdentity(1000, 1001).watch("/w")) types.push(event.type);
+
+  assert.deepEqual(types, ["init", "remove"]);
+  assert.equal(watchedPath, "/v1/filesystem/1000/1001/files/watch");
+});
+
 test("DefaultAdapterFactory keeps SSE streams open past requestTimeoutSeconds once headers arrive", { timeout: 5000 }, async (t) => {
   _setClientIpForTest("127.0.0.1");
   t.after(() => _resetClientIpCacheForTest());

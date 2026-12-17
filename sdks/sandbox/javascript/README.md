@@ -242,6 +242,14 @@ console.log(files.map((f) => f.path));
 await sandbox.files.deleteDirectories(["/tmp/demo"]);
 ```
 
+`files.watch` follows changes under a directory. See [File Operations & Volumes](../../../docs/sdks/javascript.md#file-operations--volumes) for how a watch ends.
+
+```ts
+for await (const event of sandbox.files.watch!("/workspace", { recursive: true })) {
+  console.log(event.type, event.path, event.newPath);
+}
+```
+
 ### 5. Endpoints
 
 `getEndpoint()` returns an endpoint **without a scheme** (for example `"localhost:44772"`). Use `getEndpointUrl()` if you want a ready-to-use absolute URL (for example `"http://localhost:44772"`).

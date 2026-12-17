@@ -41,6 +41,24 @@ public object ExecdEventSupport {
     }
 
     /**
+     * The JSON payload of one SSE/NDJSON line: the text after `data:`, or the
+     * whole line for NDJSON. Returns null for blank, comment and other framing
+     * lines.
+     */
+    public fun eventPayload(line: String): String? {
+        val payload =
+            when {
+                line.startsWith(":") -> return null
+                line.startsWith("event:") -> return null
+                line.startsWith("id:") -> return null
+                line.startsWith("retry:") -> return null
+                line.startsWith("data:") -> line.drop(5).removePrefix(" ")
+                else -> line
+            }
+        return payload.ifBlank { null }
+    }
+
+    /**
      * Decode one SSE/NDJSON line into an [EventNode], skipping framing lines
      * and unwrapping the `data:` prefix. Returns null for non-payload lines.
      *
@@ -54,24 +72,7 @@ public object ExecdEventSupport {
         decodePayload: (String) -> EventNode = { jsonParser.decodeFromString(EventNode.serializer(), it) },
         onError: (String, Throwable) -> Unit,
     ): EventNode? {
-        if (line.isBlank()) {
-            return null
-        }
-
-        val payload =
-            when {
-                line.startsWith(":") -> return null
-                line.startsWith("event:") -> return null
-                line.startsWith("id:") -> return null
-                line.startsWith("retry:") -> return null
-                line.startsWith("data:") -> line.drop(5).removePrefix(" ")
-                else -> line
-            }
-
-        if (payload.isBlank()) {
-            return null
-        }
-
+        val payload = eventPayload(line) ?: return null
         return try {
             decodePayload(payload)
         } catch (e: Exception) {

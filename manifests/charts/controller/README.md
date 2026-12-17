@@ -99,7 +99,7 @@ The following table lists the configurable parameters of the chart and their def
 | controller.priorityClassName | string | `""` | Priority class name for controller pods |
 | controller.readinessProbe | object | `{"enabled":true,"failureThreshold":3,"httpGet":{"path":"/readyz","port":8081},"initialDelaySeconds":5,"periodSeconds":10,"successThreshold":1,"timeoutSeconds":1}` | Readiness probe configuration. Shares the health-probe port with livenessProbe. |
 | controller.replicaCount | int | `1` | Number of controller replicas |
-| controller.resources | object | `{"limits":{"cpu":"500m","memory":"128Mi"},"requests":{"cpu":"10m","memory":"64Mi"}}` | Resource requests and limits for the controller |
+| controller.resources | object | `{"limits":{"cpu":"1","memory":"1Gi"},"requests":{"cpu":"500m","memory":"512Mi"}}` | Resource requests and limits for the controller (1:2 overcommit ratio) |
 | controller.snapshot | object | `{"commitJobTimeout":"10m","containerdSocketPath":"","excludeContainers":[],"imageCommitterImage":"sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/image-committer:release-1.3.1","imageCommitterPodTemplate":{},"imageCommitterPullSecret":"","imageURITemplate":"","registry":"","registryInsecure":false,"resumePullSecret":"","snapshotPushSecret":""}` | Pause/Resume snapshot configuration |
 | controller.snapshot.commitJobTimeout | string | `"10m"` | Timeout duration for commit jobs |
 | controller.snapshot.containerdSocketPath | string | `""` | Containerd socket path of host. Defaults to empty so the controller uses its built-in default (/var/run/containerd/containerd.sock) without passing the `--containerd-socket-path` flag. |
@@ -112,6 +112,7 @@ The following table lists the configurable parameters of the chart and their def
 | controller.snapshot.registryInsecure | bool | `false` | Use insecure registry mode when pushing snapshot images. |
 | controller.snapshot.resumePullSecret | string | `""` | Secret name injected into resumed sandboxes for pulling snapshot images. |
 | controller.snapshot.snapshotPushSecret | string | `""` | Secret name used by commit Jobs to push snapshot images. |
+| controller.terminationGracePeriodSeconds | int | `30` | Pod termination grace period in seconds. Null keeps the Kubernetes default; zero is honored. |
 | controller.tolerations | list | `[]` | Tolerations for controller pod assignment |
 | extraContainers | list | `[]` | Additional sidecar containers |
 | extraEnv | list | `[]` | Additional environment variables for the controller |

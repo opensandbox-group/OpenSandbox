@@ -19,16 +19,20 @@ package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.api.execd.FilesystemApi
 import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
+import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.OutputHandler
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.ContentReplaceEntry
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.ContentReplaceResult
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.EntryInfo
+import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.FilesystemEvent
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.MoveEntry
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.ReadBytesResponse
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.SearchEntry
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.SetPermissionEntry
+import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.WatchOptions
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.WriteEntry
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
 import com.alibaba.opensandbox.sandbox.domain.services.Filesystem
+import com.alibaba.opensandbox.sandbox.domain.services.FilesystemWatch
 import com.alibaba.opensandbox.sandbox.domain.services.IdentityFilesystem
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.FilesystemConverter.toApiPermissionMap
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.FilesystemConverter.toApiRenameFileItems
@@ -68,9 +72,11 @@ internal class FilesystemAdapter(
     companion object {
         private const val FILESYSTEM_UPLOAD_PATH = "/files/upload"
         private const val FILESYSTEM_DOWNLOAD_PATH = "/files/download"
+        private const val FILESYSTEM_WATCH_PATH = "/files/watch"
     }
 
     private val logger = LoggerFactory.getLogger(FilesystemAdapter::class.java)
+    private val execdBaseUrl = httpClientProvider.config.resolveEndpointBaseUrl(execdEndpoint.endpoint)
     private val unscopedEndpoint =
         execdEndpoint.endpoint
             .substringBefore("/v1/filesystem/")
@@ -78,7 +84,7 @@ internal class FilesystemAdapter(
             .removeSuffix("/v1/filesystem")
     private val api =
         FilesystemApi(
-            "${httpClientProvider.config.protocol}://${execdEndpoint.endpoint}",
+            execdBaseUrl,
             httpClientProvider.httpClient.newBuilder()
                 .addInterceptor { chain ->
                     val requestBuilder = chain.request().newBuilder()
@@ -246,6 +252,8 @@ internal class FilesystemAdapter(
 
                                 override fun contentLength() = -1L
 
+                                override fun isOneShot() = true
+
                                 override fun writeTo(sink: BufferedSink) {
                                     data.source().use { source -> sink.writeAll(source) }
                                 }
@@ -258,7 +266,7 @@ internal class FilesystemAdapter(
 
             val request =
                 Request.Builder()
-                    .url("${httpClientProvider.config.protocol}://${execdEndpoint.endpoint}$FILESYSTEM_UPLOAD_PATH")
+                    .url("$execdBaseUrl$FILESYSTEM_UPLOAD_PATH")
                     .headers(execdEndpoint.headers.toHeaders())
                     .post(builder.build())
                     .build()
@@ -396,6 +404,35 @@ internal class FilesystemAdapter(
         }
     }
 
+    override fun watch(
+        path: String,
+        options: WatchOptions,
+        handler: OutputHandler<FilesystemEvent>,
+    ): FilesystemWatch {
+        return try {
+            val urlBuilder =
+                "${httpClientProvider.config.protocol}://${execdEndpoint.endpoint}$FILESYSTEM_WATCH_PATH".toHttpUrl()
+                    .newBuilder()
+                    .addQueryParameter("path", path)
+            if (options.recursive) {
+                urlBuilder.addQueryParameter("recursive", "true")
+            }
+            if (options.events.isNotEmpty()) {
+                urlBuilder.addQueryParameter("events", options.events.joinToString(",") { it.value })
+            }
+            val request =
+                Request.Builder()
+                    .url(urlBuilder.build())
+                    .headers(execdEndpoint.headers.toHeaders())
+                    .get()
+                    .build()
+            FilesystemWatchStream(httpClientProvider.sseClient.newCall(request), handler).also { it.start() }
+        } catch (e: Exception) {
+            logger.error("Failed to watch directory: {}", path, e)
+            throw e.toSandboxException()
+        }
+    }
+
     /**
      * Logs a failed read operation, distinguishing genuine failures from the expected
      * "file does not exist" case.
@@ -431,7 +468,7 @@ internal class FilesystemAdapter(
         offset: Int? = null,
         limit: Int? = null,
     ): Request {
-        val baseUrlString = "${httpClientProvider.config.protocol}://${execdEndpoint.endpoint}$FILESYSTEM_DOWNLOAD_PATH"
+        val baseUrlString = "$execdBaseUrl$FILESYSTEM_DOWNLOAD_PATH"
         val urlBuilder =
             baseUrlString.toHttpUrl()
                 .newBuilder()

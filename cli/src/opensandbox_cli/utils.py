@@ -99,6 +99,12 @@ class KeyValueType(click.ParamType):
         if "=" not in value:
             self.fail(f"Expected KEY=VALUE format, got '{value}'", param, ctx)
         key, _, val = value.partition("=")
+        if not key:
+            self.fail(
+                f"Expected non-empty KEY in KEY=VALUE format, got '{value}'",
+                param,
+                ctx,
+            )
         return (key, val)
 
 

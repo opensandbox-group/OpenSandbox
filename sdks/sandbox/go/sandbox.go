@@ -150,16 +150,22 @@ func (s *Sandbox) ID() string { return s.id }
 // lifecycle control plane (/sandboxes/{id}/networkpolicy) instead of the
 // sandbox-side egress sidecar.
 func (s *Sandbox) Origin() SandboxOrigin {
-	if s.origin == "" {
+	s.mu.Lock()
+	origin := s.origin
+	s.mu.Unlock()
+	if origin == "" {
 		return SandboxOriginUnknown
 	}
-	return s.origin
+	return origin
 }
 
 // templateBacked reports whether this sandbox runs on a fsb golden-image
 // template and therefore has no sandbox-side egress sidecar.
 func (s *Sandbox) templateBacked() bool {
-	return s.origin == SandboxOriginTemplate
+	s.mu.Lock()
+	origin := s.origin
+	s.mu.Unlock()
+	return origin == SandboxOriginTemplate
 }
 
 // CreateSandbox creates a new sandbox and waits for it to be ready.
@@ -240,7 +246,7 @@ func CreateSandbox(ctx context.Context, config ConnectionConfig, opts SandboxCre
 		return nil, fmt.Errorf("opensandbox: create sandbox: missing sandbox ID in response")
 	}
 
-	return finishCreate(ctx, config, lc, created, startupSource, SandboxOriginUnknown, opts.readyOptions())
+	return finishCreate(ctx, config, lc, created, startupSource, SandboxOriginUnknown, started, opts.readyOptions())
 }
 
 // SandboxFromTemplateOptions configures template-based sandbox creation.
@@ -316,8 +322,12 @@ func CreateSandboxFromTemplate(ctx context.Context, config ConnectionConfig, tem
 		reportSandboxCreateMetric(config, "", startupSource, time.Since(started).Milliseconds(), false)
 		return nil, fmt.Errorf("opensandbox: create sandbox from template: %w", err)
 	}
+	if created.ID == "" {
+		reportSandboxCreateMetric(config, "", startupSource, time.Since(started).Milliseconds(), false)
+		return nil, fmt.Errorf("opensandbox: create sandbox from template: missing sandbox ID in response")
+	}
 
-	return finishCreate(ctx, config, lc, created, startupSource, SandboxOriginTemplate, opts.readyOptions())
+	return finishCreate(ctx, config, lc, created, startupSource, SandboxOriginTemplate, started, opts.readyOptions())
 }
 
 // readyOptions is the shared subset of create options that controls the
@@ -353,9 +363,7 @@ func (o SandboxFromTemplateOptions) readyOptions() readyOptions {
 // caller created the sandbox from a template); the server can refine it via
 // the OPEN-SANDBOX-ORIGIN header during execd resolution. On failure the
 // created sandbox is deleted best-effort.
-func finishCreate(ctx context.Context, config ConnectionConfig, lc *LifecycleClient, created *SandboxInfo, startupSource string, origin SandboxOrigin, opts readyOptions) (*Sandbox, error) {
-	started := time.Now()
-
+func finishCreate(ctx context.Context, config ConnectionConfig, lc *LifecycleClient, created *SandboxInfo, startupSource string, origin SandboxOrigin, started time.Time, opts readyOptions) (*Sandbox, error) {
 	sb := &Sandbox{
 		id:        created.ID,
 		config:    &config,
@@ -461,9 +469,11 @@ func (s *Sandbox) waitForExecd(ctx context.Context, deadline time.Time, timeout,
 			}
 			lastErr = err
 		}
+		timer := time.NewTimer(readinessSleep(interval, deadline))
 		select {
 		case <-waitCtx.Done():
-		case <-time.After(readinessSleep(interval, deadline)):
+			timer.Stop()
+		case <-timer.C:
 		}
 	}
 }
@@ -475,6 +485,20 @@ func ResumeSandbox(ctx context.Context, config ConnectionConfig, sandboxID strin
 		return nil, fmt.Errorf("opensandbox: resume sandbox: %w", err)
 	}
 	return ConnectSandbox(ctx, config, sandboxID, opts...)
+}
+
+// ResumeSandboxWithTimeout resumes a Fast Sandbox with a new lifetime in seconds.
+// The lifetime is independent of the readiness budget in opts.
+func ResumeSandboxWithTimeout(ctx context.Context, config ConnectionConfig, sandboxID string, timeoutSeconds int, opts ...ReadyOptions) (*Sandbox, error) {
+	if err := config.lifecycleClient().ResumeSandboxWithTimeout(ctx, sandboxID, timeoutSeconds); err != nil {
+		return nil, fmt.Errorf("opensandbox: resume sandbox: %w", err)
+	}
+	return ConnectSandbox(ctx, config, sandboxID, opts...)
+}
+
+// ResumeWithTimeout resumes this Fast Sandbox with a new lifetime in seconds and reconnects.
+func (s *Sandbox) ResumeWithTimeout(ctx context.Context, timeoutSeconds int, opts ...ReadyOptions) (*Sandbox, error) {
+	return ResumeSandboxWithTimeout(ctx, *s.config, s.id, timeoutSeconds, opts...)
 }
 
 // Resume resumes this sandbox if it was paused and reconnects to it.
@@ -608,9 +632,11 @@ func (s *Sandbox) waitUntilReady(ctx context.Context, opts ReadyOptions, deadlin
 		if healthy && time.Now().Before(deadline) {
 			return nil
 		}
+		timer := time.NewTimer(readinessSleep(interval, deadline))
 		select {
 		case <-waitCtx.Done():
-		case <-time.After(readinessSleep(interval, deadline)):
+			timer.Stop()
+		case <-timer.C:
 		}
 	}
 	if ctx.Err() != nil {
@@ -658,9 +684,11 @@ func (s *Sandbox) waitForRunning(ctx context.Context, timeout time.Duration) err
 			return fmt.Errorf("opensandbox: sandbox %s entered terminal state: %s (%s)",
 				s.id, info.Status.State, info.Status.Reason)
 		}
+		timer := time.NewTimer(2 * time.Second)
 		select {
 		case <-waitCtx.Done():
-		case <-time.After(2 * time.Second):
+			timer.Stop()
+		case <-timer.C:
 		}
 	}
 }

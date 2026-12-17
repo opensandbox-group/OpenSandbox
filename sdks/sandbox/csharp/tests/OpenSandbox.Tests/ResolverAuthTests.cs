@@ -477,4 +477,102 @@ public sealed class ResolverAuthTests
             await clientOnlyTask;
         }
     }
+
+    [Fact]
+    public async Task VerifyCredentialAsync_RejectsInt64OverflowAndNonStringJtiOrSub()
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP521);
+        const string kid = "sbx.default.sbx-1.a1b2c3d4e5f6";
+        var aud = ResolverAuthVerifier.CanonicalResolverAudience("https://resolver.internal:443/");
+        var jwkJson = ExportPublicJwkJson(key, kid);
+        var cfg = new VerifierConfig("https://server.internal/v1/credential-vault", aud);
+
+        string SignClaims(object claimsObj)
+        {
+            var hB64 = Base64UrlEncoder.Encode(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { alg = "ES512", typ = "JWT", kid })));
+            var pB64 = Base64UrlEncoder.Encode(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(claimsObj)));
+            var sig = key.SignData(Encoding.ASCII.GetBytes($"{hB64}.{pB64}"), HashAlgorithmName.SHA512, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+            return $"{hB64}.{pB64}.{Base64UrlEncoder.Encode(sig)}";
+        }
+
+        var overflowWindowToken = SignClaims(new
+        {
+            iss = ResolverAuthVerifier.DefaultIssuer,
+            aud,
+            sub = "sbx-1",
+            iat = -10L,
+            exp = long.MaxValue,
+            jti = "n1",
+        });
+        (await FluentActions.Awaiting(() => ResolverAuthVerifier.VerifyCredentialAsync(overflowWindowToken, jwkJson, "sbx-1", cfg, 100))
+            .Should().ThrowAsync<VerifyException>()).Which.Code.Should().Be(ResolverAuthVerifier.ErrWindow);
+
+        var numericJtiToken = SignClaims(new
+        {
+            iss = ResolverAuthVerifier.DefaultIssuer,
+            aud,
+            sub = "sbx-1",
+            iat = 90L,
+            exp = 200L,
+            jti = 12345,
+        });
+        (await FluentActions.Awaiting(() => ResolverAuthVerifier.VerifyCredentialAsync(numericJtiToken, jwkJson, "sbx-1", cfg, 100))
+            .Should().ThrowAsync<VerifyException>()).Which.Code.Should().BeOneOf(ResolverAuthVerifier.ErrJtiMissing, ResolverAuthVerifier.ErrSignature);
+
+        const string poolKid = "pool.my-pool.v1";
+        var poolJwkJson = ExportPublicJwkJson(key, poolKid);
+        var poolHeaderB64 = Base64UrlEncoder.Encode(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { alg = "ES512", typ = "JWT", kid = poolKid })));
+        var poolPayloadB64 = Base64UrlEncoder.Encode(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
+        {
+            iss = ResolverAuthVerifier.DefaultIssuer,
+            aud,
+            sub = 123,
+            iat = 90L,
+            exp = 200L,
+            jti = "n1",
+        })));
+        var poolSig = key.SignData(Encoding.ASCII.GetBytes($"{poolHeaderB64}.{poolPayloadB64}"), HashAlgorithmName.SHA512, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+        var numericSubToken = $"{poolHeaderB64}.{poolPayloadB64}.{Base64UrlEncoder.Encode(poolSig)}";
+        (await FluentActions.Awaiting(() => ResolverAuthVerifier.VerifyCredentialAsync(numericSubToken, poolJwkJson, "123", cfg, 100))
+            .Should().ThrowAsync<VerifyException>()).Which.Code.Should().BeOneOf(ResolverAuthVerifier.ErrSubjectMismatch, ResolverAuthVerifier.ErrSignature);
+
+        FluentActions.Invoking(() => new JwksClient(new VerifierConfig("https://server.internal/v1?x=1", aud)))
+            .Should().Throw<ArgumentException>();
+        FluentActions.Invoking(() => new JwksClient(new VerifierConfig("https://user@server.internal/v1", aud)))
+            .Should().Throw<ArgumentException>();
+    }
+
+    [Fact]
+    public async Task JwksClient_EvictsLeastRecentlyUsedEntriesAtCacheCap()
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP521);
+        var aud = ResolverAuthVerifier.CanonicalResolverAudience("https://resolver.internal");
+        const long nowSec = 1790000100;
+
+        using var auth = new CredentialVaultCallerAuth(new CredentialVaultCallerAuthOptions
+        {
+            JwksBase = "https://server.internal/v1/credential-vault",
+            ExpectedAudience = aud,
+            CacheCap = 2,
+            Now = () => DateTimeOffset.FromUnixTimeSeconds(nowSec),
+            Transport = (url, _, _) =>
+            {
+                var k = url[(url.LastIndexOf('/') + 1)..];
+                return Task.FromResult(new JwksTransportResponse(200, Encoding.UTF8.GetBytes($"{{\"keys\":[{ExportPublicJwkJson(key, k)}]}}")));
+            },
+        });
+
+        await auth.VerifyCallerAsync(MintEs512(key, "pool.k1.v1", aud, nowSec), "sbx-1");
+        await auth.VerifyCallerAsync(MintEs512(key, "pool.k2.v1", aud, nowSec), "sbx-1");
+        // Touch k1 so k2 becomes LRU, then insert k3 to evict k2.
+        await auth.VerifyCallerAsync(MintEs512(key, "pool.k1.v1", aud, nowSec), "sbx-1");
+        await auth.VerifyCallerAsync(MintEs512(key, "pool.k3.v1", aud, nowSec), "sbx-1");
+        auth.JwksFetchCount.Should().Be(3);
+
+        // k1 is still cached; k2 was evicted and requires a re-fetch.
+        await auth.VerifyCallerAsync(MintEs512(key, "pool.k1.v1", aud, nowSec), "sbx-1");
+        auth.JwksFetchCount.Should().Be(3);
+        await auth.VerifyCallerAsync(MintEs512(key, "pool.k2.v1", aud, nowSec), "sbx-1");
+        auth.JwksFetchCount.Should().Be(4);
+    }
 }

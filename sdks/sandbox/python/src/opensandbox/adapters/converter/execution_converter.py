@@ -23,7 +23,6 @@ This converter is designed to work with openapi-python-client generated models.
 """
 
 from datetime import timedelta
-from typing import Any
 
 from opensandbox.api.execd.models.run_command_request import (
     RunCommandRequest as ApiRunCommandRequest,
@@ -89,15 +88,3 @@ class ExecutionConverter:
             envs=envs,
             # Note: handlers are not included in API request as they are for local processing
         )
-
-    @staticmethod
-    def to_api_run_command_json(command: str | list[str], opts: RunCommandOpts) -> dict[str, Any]:
-        """
-        Convert command + options to a plain JSON-serializable dict for httpx requests.
-        Centralizes the attrs/pydantic differences behind one callsite.
-        """
-        api_request = ExecutionConverter.to_api_run_command_request(command, opts)
-        if hasattr(api_request, "to_dict"):
-            return api_request.to_dict()
-        # Fallback (shouldn't normally happen for openapi-python-client models).
-        return dict(getattr(api_request, "__dict__", {}))
