@@ -356,6 +356,7 @@ class HelmOptionsTests(unittest.TestCase):
         flag = "--snapshot-exclude-containers"
         for snapshot, expected in (
             ({}, []),
+            ({"excludeContainers": None}, []),
             (
                 {"excludeContainers": [" egress ", "istio-proxy "]},
                 [f"{flag}=egress,istio-proxy"],

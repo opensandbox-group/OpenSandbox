@@ -624,7 +624,7 @@ func allocationIntersects(allocationPods, otherPods []string) bool {
 	return false
 }
 
-func calculatePoolRevision(pool *sandboxv1alpha1.Pool) (string, error) {
+func (r *PoolReconciler) calculateRevision(pool *sandboxv1alpha1.Pool) (string, error) {
 	template, err := json.Marshal(pool.Spec.Template)
 	if err != nil {
 		return "", err
@@ -1308,7 +1308,7 @@ func (r *PoolReconciler) applySchedule(ctx context.Context, spec *allocSpec, all
 }
 
 func (r *PoolReconciler) updatePool(ctx context.Context, pool *sandboxv1alpha1.Pool, pods []*corev1.Pod, idlePods []string) (*updateResult, error) {
-	updateRevision, err := calculatePoolRevision(pool)
+	updateRevision, err := r.calculateRevision(pool)
 	if err != nil {
 		return nil, err
 	}
@@ -1476,7 +1476,7 @@ func (r *PoolReconciler) refreshCapacityOnScheduleFailure(ctx context.Context, s
 	if pool.Status.Revision == "" || !pool.DeletionTimestamp.IsZero() {
 		return nil
 	}
-	revision, err := calculatePoolRevision(pool)
+	revision, err := r.calculateRevision(pool)
 	if err != nil {
 		return err
 	}

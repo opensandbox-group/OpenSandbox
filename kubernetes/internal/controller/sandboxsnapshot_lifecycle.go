@@ -19,7 +19,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	gerrors "errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -42,10 +41,6 @@ import (
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
 )
 
-const primarySandboxContainerName = "sandbox"
-
-var errUnverifiedSnapshotPrimary = gerrors.New("cannot verify primary workload container")
-
 // handlePending resolves the source Pod and creates the commit Job.
 func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
@@ -62,8 +57,8 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 		return ctrl.Result{}, err
 	}
 
-	if snapshot.Status.Phase == sandboxv1alpha1.SandboxSnapshotPhaseCommitting && len(snapshot.Status.Containers) == 0 {
-		return r.failSnapshotContainerFilter(ctx, snapshot, "", "no recorded snapshot targets; refusing to recreate the commit Job")
+	if len(r.excludedContainerSet) > 0 && snapshot.Status.Phase == sandboxv1alpha1.SandboxSnapshotPhaseCommitting && len(snapshot.Status.Containers) == 0 {
+		return r.failSnapshotContainerFilter(ctx, snapshot, "no recorded snapshot targets; refusing to recreate the commit Job")
 	}
 
 	if r.SnapshotRegistry == "" {
@@ -103,68 +98,35 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 
 	sourcePodName := pod.Name
 	sourceNodeName := pod.Spec.NodeName
-	recoveryPodUID := ""
-	if snapshot.Status.SourcePodName == "" || snapshot.Status.SourcePodName == sourcePodName {
-		recoveryPodUID = string(pod.UID)
+
+	sourceContainers := pod.Spec.Containers
+	if bs.Spec.Template != nil {
+		sourceContainers = bs.Spec.Template.Spec.Containers
 	}
 
-	excluded := r.excludedSnapshotContainerSet()
-	sourceContainers := pod.Spec.Containers
-	var shardPatchRaw []byte
-	exclusionApplies := false
-	if bs.Spec.Template != nil {
-		baseContainers := bs.Spec.Template.Spec.Containers
-		exclusionApplies = len(excluded) > 0 && (hasAnyExcludedContainer(baseContainers, excluded) || hasAnyExcludedContainer(pod.Spec.Containers, excluded))
-		if !exclusionApplies {
-			sourceContainers = baseContainers
-		} else {
-			var shardErr error
-			sourceContainers, shardPatchRaw, shardErr = snapshotSourceContainers(bs, pod)
-			if shardErr != nil {
-				return r.failSnapshotWithRecovery(ctx, snapshot, recoveryPodUID, "InvalidShardPatch", shardErr.Error())
-			}
-			if len(bs.Spec.ShardPatches) > 0 {
-				if err := validateSnapshotShardContainers(baseContainers, sourceContainers, shardPatchRaw, excluded, hasBatchSandboxControllerOwner(snapshot)); err != nil {
-					return r.failSnapshotContainerFilter(ctx, snapshot, recoveryPodUID, err.Error())
-				}
-			}
-		}
-	} else {
-		exclusionApplies = len(excluded) > 0 && hasAnyExcludedContainer(pod.Spec.Containers, excluded)
-	}
 	if len(sourceContainers) == 0 {
 		msg := fmt.Sprintf("no containers found in BatchSandbox %s template", bs.Name)
 		_ = r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "NoContainers", msg)
 		return ctrl.Result{}, nil
 	}
-	if exclusionApplies {
-		protected, err := r.protectedSnapshotContainerName(ctx, bs, pod, sourceContainers, workloadContract)
-		if gerrors.Is(err, errUnverifiedSnapshotPrimary) {
-			return r.failSnapshotContainerFilter(ctx, snapshot, recoveryPodUID, err.Error())
-		}
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if _, ok := excluded[protected]; ok {
+	if len(r.excludedContainerSet) > 0 {
+		protected := protectedSnapshotContainerName(pod, bs, sourceContainers)
+		if _, excluded := r.excludedContainerSet[protected]; excluded {
 			msg := fmt.Sprintf("primary workload container %q cannot be excluded by snapshot-exclude-containers", protected)
-			return r.failSnapshotContainerFilter(ctx, snapshot, recoveryPodUID, msg)
+			return r.failSnapshotContainerFilter(ctx, snapshot, msg)
+		}
+		sourceContainers = r.filterSnapshotContainers(sourceContainers)
+		if len(sourceContainers) == 0 {
+			return r.failSnapshotContainerFilter(ctx, snapshot, "all containers were excluded by snapshot-exclude-containers")
 		}
 	}
-	targetContainers, excludedContainers := filterSnapshotContainers(sourceContainers, excluded)
-	if len(excludedContainers) > 0 {
-		log.Info("Excluding containers from snapshot", "sandbox", bs.Name, "excludedContainers", excludedContainers)
-	}
-	if len(targetContainers) == 0 {
-		msg := fmt.Sprintf("all containers in BatchSandbox %s (%s) were excluded by snapshot-exclude-containers", bs.Name, strings.Join(excludedContainers, ", "))
-		return r.failSnapshotContainerFilter(ctx, snapshot, recoveryPodUID, msg)
+
+	// A controller restart can change or remove the filter while the Job is missing.
+	if recorded := snapshot.Status.Containers; len(recorded) > 0 && !sameSnapshotTargetNames(recorded, sourceContainers) {
+		return r.failSnapshotContainerFilter(ctx, snapshot, "resolved container names differ from the recorded snapshot targets; refusing to recreate the commit Job")
 	}
 
-	// A controller restart can change the filter between Job creation and recreation.
-	if recorded := snapshot.Status.Containers; len(recorded) > 0 && !sameSnapshotTargetNames(recorded, targetContainers) {
-		return r.failSnapshotContainerFilter(ctx, snapshot, recoveryPodUID, "resolved container names differ from the recorded snapshot targets; refusing to recreate the commit Job")
-	}
-
-	containers, vmStateImageURI, err := r.resolveSnapshotImages(snapshot, bs, targetContainers, workloadContract.Provider == snapshotcontract.ProviderQEMU)
+	containers, vmStateImageURI, err := r.resolveSnapshotImages(snapshot, bs, sourceContainers, workloadContract.Provider == snapshotcontract.ProviderQEMU)
 	if err != nil {
 		if statusErr := r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "InvalidSnapshotImage", err.Error()); statusErr != nil {
 			return ctrl.Result{}, fmt.Errorf("persist snapshot image validation failure: %w", statusErr)
@@ -1015,76 +977,37 @@ func imageCommitterEnvValue(job *batchv1.Job, name string) string {
 	return ""
 }
 
-func snapshotSourceContainers(bs *sandboxv1alpha1.BatchSandbox, pod *corev1.Pod) ([]corev1.Container, []byte, error) {
-	if bs.Spec.Template == nil {
-		return pod.Spec.Containers, nil, nil
+func protectedSnapshotContainerName(pod *corev1.Pod, bs *sandboxv1alpha1.BatchSandbox, sourceContainers []corev1.Container) string {
+	if strings.EqualFold(strings.TrimSpace(pod.Annotations[snapshotcontract.AnnotationCheckpointProvider]), snapshotcontract.ProviderQEMU) {
+		return strings.TrimSpace(pod.Annotations[snapshotcontract.AnnotationQEMUContainer])
 	}
-	if len(bs.Spec.ShardPatches) == 0 {
-		return bs.Spec.Template.Spec.Containers, nil, nil
+	for i := range sourceContainers {
+		if sourceContainers[i].Name == "sandbox" {
+			return "sandbox"
+		}
 	}
-	idx, err := parseIndex(pod)
-	if err != nil && pod.Labels[labelBatchSandboxPodIndexKey] == "" {
-		idx = batchSandboxFirstPodIndex
-	} else if err != nil || idx < 0 {
-		return nil, nil, fmt.Errorf("invalid shard index %q for Pod %s", pod.Labels[labelBatchSandboxPodIndexKey], pod.Name)
+	if bs != nil && bs.Spec.Template != nil && len(bs.Spec.Template.Spec.Containers) > 0 {
+		return bs.Spec.Template.Spec.Containers[0].Name
 	}
-	if idx >= len(bs.Spec.ShardPatches) {
-		return bs.Spec.Template.Spec.Containers, nil, nil
-	}
-
-	// Replay the provisioning patch, not admission-time sidecar injection.
-	patchRaw := bs.Spec.ShardPatches[idx].Raw
-	template := bs.Spec.Template.DeepCopy()
-	declared := &corev1.Pod{ObjectMeta: template.ObjectMeta, Spec: template.Spec}
-	if err := applyPodShardPatch(declared, patchRaw, idx); err != nil {
-		return nil, nil, err
-	}
-	return declared.Spec.Containers, patchRaw, nil
+	return sourceContainers[0].Name
 }
 
-// Resume updates images on the base template before replaying the shard patch,
-// so target image overrides are rejected for BatchSandbox pause snapshots.
-func validateSnapshotShardContainers(base, patched []corev1.Container, patchRaw []byte, excluded map[string]struct{}, rejectTargetImageOverride bool) error {
-	if len(base) != len(patched) {
-		return fmt.Errorf("shard patch changes container membership with snapshot exclusions enabled")
-	}
-	var explicitImage map[string]bool
-	if rejectTargetImageOverride && len(patchRaw) > 0 {
-		explicitImage = make(map[string]bool)
-		var patchDoc struct {
-			Spec struct {
-				Containers []struct {
-					Name  string  `json:"name"`
-					Image *string `json:"image"`
-				} `json:"containers"`
-			} `json:"spec"`
-		}
-		if err := json.Unmarshal(patchRaw, &patchDoc); err == nil {
-			for _, c := range patchDoc.Spec.Containers {
-				if c.Image != nil {
-					explicitImage[strings.TrimSpace(c.Name)] = true
-				}
+func (r *SandboxSnapshotReconciler) filterSnapshotContainers(source []corev1.Container) []corev1.Container {
+	var targets []corev1.Container
+	for i := range source {
+		if _, excluded := r.excludedContainerSet[source[i].Name]; excluded {
+			if targets == nil {
+				targets = make([]corev1.Container, i, len(source)-1)
+				copy(targets, source[:i])
 			}
+		} else if targets != nil {
+			targets = append(targets, source[i])
 		}
 	}
-	images := make(map[string]string, len(base))
-	for i := range base {
-		images[base[i].Name] = base[i].Image
+	if targets == nil {
+		return source
 	}
-	for i := range patched {
-		c := &patched[i]
-		image, ok := images[c.Name]
-		if !ok {
-			return fmt.Errorf("shard patch changes container membership at %q with snapshot exclusions enabled", c.Name)
-		}
-		delete(images, c.Name)
-		if rejectTargetImageOverride {
-			if _, skip := excluded[c.Name]; !skip && (c.Image != image || explicitImage[c.Name]) {
-				return fmt.Errorf("shard patch overrides the image of snapshot target %q", c.Name)
-			}
-		}
-	}
-	return nil
+	return targets
 }
 
 func sameSnapshotTargetNames(recorded []sandboxv1alpha1.ContainerSnapshot, resolved []corev1.Container) bool {
@@ -1095,125 +1018,15 @@ func sameSnapshotTargetNames(recorded []sandboxv1alpha1.ContainerSnapshot, resol
 	for _, c := range recorded {
 		names[c.ContainerName] = struct{}{}
 	}
-	for _, c := range resolved {
-		delete(names, strings.TrimSpace(c.Name))
+	for i := range resolved {
+		delete(names, resolved[i].Name)
 	}
 	return len(names) == 0
 }
 
-func hasAnyExcludedContainer(containers []corev1.Container, excluded map[string]struct{}) bool {
-	for i := range containers {
-		if _, ok := excluded[strings.TrimSpace(containers[i].Name)]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-func (r *SandboxSnapshotReconciler) failSnapshotContainerFilter(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot, sourcePodUID, message string) (ctrl.Result, error) {
-	return r.failSnapshotWithRecovery(ctx, snapshot, sourcePodUID, "InvalidSnapshotContainerFilter", message)
-}
-
-func (r *SandboxSnapshotReconciler) failSnapshotWithRecovery(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot, sourcePodUID, reason, message string) (ctrl.Result, error) {
-	if snapshot.Status.Phase == sandboxv1alpha1.SandboxSnapshotPhaseCommitting && len(snapshot.Status.Containers) > 0 && sourcePodUID != "" {
-		if err := r.ensureUnpauseJob(ctx, snapshot, sourcePodUID); err != nil {
-			logf.FromContext(ctx).Error(err, "Failed to create best-effort unpause job")
-		}
-	}
-	if err := r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, reason, message); err != nil {
-		return ctrl.Result{}, fmt.Errorf("persist snapshot failure (%s): %w", reason, err)
-	}
-	return ctrl.Result{}, nil
-}
-
-func (r *SandboxSnapshotReconciler) excludedSnapshotContainerSet() map[string]struct{} {
-	if len(r.SnapshotExcludeContainers) == 0 {
-		return nil
-	}
-	excluded := make(map[string]struct{}, len(r.SnapshotExcludeContainers))
-	for _, name := range r.SnapshotExcludeContainers {
-		if trimmed := strings.TrimSpace(name); trimmed != "" {
-			excluded[trimmed] = struct{}{}
-		}
-	}
-	if len(excluded) == 0 {
-		return nil
-	}
-	return excluded
-}
-
-func (r *SandboxSnapshotReconciler) protectedSnapshotContainerName(
-	ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, pod *corev1.Pod,
-	declared []corev1.Container, workloadContract snapshotcontract.WorkloadContract,
-) (string, error) {
-	if workloadContract.Provider == snapshotcontract.ProviderQEMU && workloadContract.QEMU != nil {
-		return strings.TrimSpace(workloadContract.QEMU.ContainerName), nil
-	}
-	if hasContainerNamed(declared, primarySandboxContainerName) {
-		return primarySandboxContainerName, nil
-	}
-
-	// A webhook can prepend a sidecar. For custom pools, use the Pool template
-	// only to identify the primary; the admitted Pod still supplies the targets.
-	if bs.Spec.Template == nil {
-		if bs.Spec.PoolRef == "" {
-			return "", fmt.Errorf("%w: BatchSandbox %s has no template or poolRef", errUnverifiedSnapshotPrimary, bs.Name)
-		}
-		pool := &sandboxv1alpha1.Pool{}
-		if err := r.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: bs.Spec.PoolRef}, pool); err != nil {
-			if !errors.IsNotFound(err) {
-				return "", err
-			}
-			return "", fmt.Errorf("%w: Pool %s not found", errUnverifiedSnapshotPrimary, bs.Spec.PoolRef)
-		}
-		if pool.Spec.Template == nil {
-			return "", fmt.Errorf("%w: Pool %s has no template", errUnverifiedSnapshotPrimary, pool.Name)
-		}
-		if podRev := strings.TrimSpace(pod.Labels[labelPoolRevision]); podRev != "" {
-			poolRev, err := calculatePoolRevision(pool)
-			if err != nil {
-				return "", err
-			}
-			if podRev != poolRev {
-				return "", fmt.Errorf("%w: Pod %s revision %q differs from Pool %s revision %q", errUnverifiedSnapshotPrimary, pod.Name, podRev, pool.Name, poolRev)
-			}
-		}
-		declared = pool.Spec.Template.Spec.Containers
-	}
-	for i := range pod.Spec.Containers {
-		if name := strings.TrimSpace(pod.Spec.Containers[i].Name); name != "" && hasContainerNamed(declared, name) {
-			return name, nil
-		}
-	}
-	if bs.Spec.Template == nil {
-		return "", fmt.Errorf("%w: Pod %s has no containers declared by Pool %s", errUnverifiedSnapshotPrimary, pod.Name, bs.Spec.PoolRef)
-	}
-	return strings.TrimSpace(declared[0].Name), nil
-}
-
-func hasContainerNamed(containers []corev1.Container, name string) bool {
-	for _, c := range containers {
-		if strings.TrimSpace(c.Name) == name {
-			return true
-		}
-	}
-	return false
-}
-
-func filterSnapshotContainers(sourceContainers []corev1.Container, excluded map[string]struct{}) ([]corev1.Container, []string) {
-	if len(excluded) == 0 {
-		return sourceContainers, nil
-	}
-	included := make([]corev1.Container, 0, len(sourceContainers))
-	var skipped []string
-	for _, c := range sourceContainers {
-		if _, ok := excluded[strings.TrimSpace(c.Name)]; ok {
-			skipped = append(skipped, c.Name)
-			continue
-		}
-		included = append(included, c)
-	}
-	return included, skipped
+func (r *SandboxSnapshotReconciler) failSnapshotContainerFilter(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot, message string) (ctrl.Result, error) {
+	// Without the commit Job we have no original Pod UID to target for unpause.
+	return ctrl.Result{}, r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "InvalidSnapshotContainerFilter", message)
 }
 
 func (r *SandboxSnapshotReconciler) getJobName(snapshot *sandboxv1alpha1.SandboxSnapshot) string {

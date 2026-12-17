@@ -52,8 +52,6 @@ Because pooled Pods start before a create request arrives, per-request `entrypoi
 
 During a pause, once the snapshot reaches `Succeed`, the controller releases the sandbox's Pod (freeing compute and pool slots); on resume, it recreates the Pod from the committed snapshot image while preserving the original sandbox ID.
 
-The controller can [exclude platform sidecars](/guides/pause-resume#excluding-sidecars) from snapshot commits (`--snapshot-exclude-containers`, Helm: `controller.snapshot.excludeContainers`). Excluded sidecars keep running during the commit and retain their current template images on resume. The primary workload container cannot be excluded.
-
 ## Related
 
 - [Kubernetes Deployment](/deployment/) — Installing the `base` CRDs and `opensandbox-controller` chart, cache scoping, and metrics

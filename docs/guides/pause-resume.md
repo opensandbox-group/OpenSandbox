@@ -190,16 +190,18 @@ controller:
 
 ### Excluding sidecars
 
-The controller neither freezes excluded containers nor pushes their writable layers. Invalid container names prevent the controller from starting.
+Set `--snapshot-exclude-containers` to a comma-separated list of sidecar names or use `controller.snapshot.excludeContainers` in Helm. The controller skips freezing and committing these sidecars, and resume keeps their current template images.
 
-Exactly one primary container is protected: the VM container for QEMU snapshots, otherwise `sandbox` if present, otherwise the first declared workload container in Pod order. The controller checks the template after applying `shardPatches`, or the Pool template for custom pooled workloads, so a prepended webhook sidecar does not take precedence. With exclusions enabled, the snapshot fails with `InvalidSnapshotContainerFilter` if the primary is excluded or cannot be verified, if a `shardPatches` entry changes container membership, or (for `BatchSandbox` pause snapshots) if a `shardPatches` entry explicitly sets a snapshot target's `image`.
+```yaml
+controller:
+  snapshot:
+    excludeContainers: ["egress"]
+```
 
-For repeated pauses after Pool detachment, name the custom Pool's primary container `sandbox` or configure admission to avoid injecting a sidecar at index 0.
-
-Exclusions apply only to future commits. Resume keeps the excluded container's **current** image in `BatchSandbox.spec.template`. An earlier unfiltered resume may already have written a sidecar snapshot digest there. To discard that digest and any policy it contains, recreate the sandbox or reset the sidecar image in the template to the intended base image.
+You cannot exclude the primary workload container or the VM container for QEMU snapshots.
 
 ::: warning Excluding `egress`
-Runtime policy updates stored only in the writable layer (for example, via `OPENSANDBOX_EGRESS_POLICY_FILE` on non-persistent storage) are not saved. On resume, `egress` may use an older policy from its image or the creation-time environment. Exclude it only if policy is persisted elsewhere, replayed on restore, or not needed across pauses.
+Policy updates stored only in the `egress` writable layer are lost on resume. Persist them elsewhere or reapply them on restore.
 :::
 
 ### Custom image names

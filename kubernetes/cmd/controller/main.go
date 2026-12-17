@@ -558,7 +558,7 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "controller", "Pool")
 		os.Exit(1)
 	}
-	if err := (&controller.SandboxSnapshotReconciler{
+	snapshotReconciler := &controller.SandboxSnapshotReconciler{
 		Client:                    mgr.GetClient(),
 		APIReader:                 mgr.GetAPIReader(),
 		Scheme:                    mgr.GetScheme(),
@@ -569,11 +569,12 @@ func main() {
 		SnapshotRegistry:          snapshotRegistry,
 		SnapshotImageURITemplate:  snapshotImageURITemplate,
 		SnapshotRegistryInsecure:  snapshotRegistryInsecure,
-		SnapshotExcludeContainers: snapshotExcludeContainers,
 		SnapshotPushSecret:        snapshotPushSecret,
 		ImageCommitterPullSecret:  imageCommitterPullSecret,
 		ImageCommitterPodTemplate: imageCommitterPodTemplate,
-	}).SetupWithManager(mgr); err != nil {
+	}
+	snapshotReconciler.SetSnapshotExcludeContainers(snapshotExcludeContainers)
+	if err := snapshotReconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "SandboxSnapshot")
 		os.Exit(1)
 	}
