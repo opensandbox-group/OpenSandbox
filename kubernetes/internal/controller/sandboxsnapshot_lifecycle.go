@@ -57,7 +57,7 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 		return ctrl.Result{}, err
 	}
 
-	if len(r.excludedContainerSet) > 0 && snapshot.Status.Phase == sandboxv1alpha1.SandboxSnapshotPhaseCommitting && len(snapshot.Status.Containers) == 0 {
+	if len(r.SnapshotExcludeContainers) > 0 && snapshot.Status.Phase == sandboxv1alpha1.SandboxSnapshotPhaseCommitting && len(snapshot.Status.Containers) == 0 {
 		return r.failSnapshotContainerFilter(ctx, snapshot, "no recorded snapshot targets; refusing to recreate the commit Job")
 	}
 
@@ -109,9 +109,9 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 		_ = r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "NoContainers", msg)
 		return ctrl.Result{}, nil
 	}
-	if len(r.excludedContainerSet) > 0 {
-		protected := protectedSnapshotContainerName(pod, bs, sourceContainers)
-		if _, excluded := r.excludedContainerSet[protected]; excluded {
+	if len(r.SnapshotExcludeContainers) > 0 {
+		protected := protectedSnapshotContainerName(workloadContract, sourceContainers)
+		if _, excluded := r.SnapshotExcludeContainers[protected]; excluded {
 			msg := fmt.Sprintf("primary workload container %q cannot be excluded by snapshot-exclude-containers", protected)
 			return r.failSnapshotContainerFilter(ctx, snapshot, msg)
 		}
@@ -471,6 +471,14 @@ func (r *SandboxSnapshotReconciler) buildCommitJob(snapshot *sandboxv1alpha1.San
 		env = append(env, corev1.EnvVar{Name: "SNAPSHOT_REGISTRY_INSECURE", Value: "true"})
 	}
 
+	// Internal QEMU pause snapshots keep the source VM frozen until the controller
+	// consumes the Job outcome; skip TTL cleanup so the Job stays owned by the
+	// SandboxSnapshot and is garbage-collected when the snapshot is deleted.
+	var ttlSecondsAfterFinished *int32
+	if workloadContract.Provider != snapshotcontract.ProviderQEMU || !hasBatchSandboxControllerOwner(snapshot) {
+		ttlSecondsAfterFinished = ptrToInt32(int32(defaultTTLSecondsAfterFinished))
+	}
+
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      jobName,
@@ -482,7 +490,7 @@ func (r *SandboxSnapshotReconciler) buildCommitJob(snapshot *sandboxv1alpha1.San
 		},
 		Spec: batchv1.JobSpec{
 			BackoffLimit:            ptrToInt32(DefaultCommitJobBackoffLimit),
-			TTLSecondsAfterFinished: ptrToInt32(int32(defaultTTLSecondsAfterFinished)),
+			TTLSecondsAfterFinished: ttlSecondsAfterFinished,
 			ActiveDeadlineSeconds:   ptrToInt64(int64(r.getCommitJobTimeout().Seconds())),
 			Template: corev1.PodTemplateSpec{
 				Spec: corev1.PodSpec{
@@ -977,35 +985,24 @@ func imageCommitterEnvValue(job *batchv1.Job, name string) string {
 	return ""
 }
 
-func protectedSnapshotContainerName(pod *corev1.Pod, bs *sandboxv1alpha1.BatchSandbox, sourceContainers []corev1.Container) string {
-	if strings.EqualFold(strings.TrimSpace(pod.Annotations[snapshotcontract.AnnotationCheckpointProvider]), snapshotcontract.ProviderQEMU) {
-		return strings.TrimSpace(pod.Annotations[snapshotcontract.AnnotationQEMUContainer])
+func protectedSnapshotContainerName(contract snapshotcontract.WorkloadContract, sourceContainers []corev1.Container) string {
+	if contract.Provider == snapshotcontract.ProviderQEMU && contract.QEMU != nil {
+		return contract.QEMU.ContainerName
 	}
 	for i := range sourceContainers {
 		if sourceContainers[i].Name == "sandbox" {
 			return "sandbox"
 		}
 	}
-	if bs != nil && bs.Spec.Template != nil && len(bs.Spec.Template.Spec.Containers) > 0 {
-		return bs.Spec.Template.Spec.Containers[0].Name
-	}
 	return sourceContainers[0].Name
 }
 
 func (r *SandboxSnapshotReconciler) filterSnapshotContainers(source []corev1.Container) []corev1.Container {
-	var targets []corev1.Container
+	targets := make([]corev1.Container, 0, len(source))
 	for i := range source {
-		if _, excluded := r.excludedContainerSet[source[i].Name]; excluded {
-			if targets == nil {
-				targets = make([]corev1.Container, i, len(source)-1)
-				copy(targets, source[:i])
-			}
-		} else if targets != nil {
+		if _, excluded := r.SnapshotExcludeContainers[source[i].Name]; !excluded {
 			targets = append(targets, source[i])
 		}
-	}
-	if targets == nil {
-		return source
 	}
 	return targets
 }

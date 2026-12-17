@@ -16,7 +16,6 @@ package controller
 
 import (
 	"context"
-	"strings"
 	"text/template"
 	"time"
 
@@ -94,21 +93,8 @@ type SandboxSnapshotReconciler struct {
 	// SnapshotRegistryInsecure controls whether image-committer uses insecure registry mode.
 	SnapshotRegistryInsecure bool
 
-	excludedContainerSet map[string]struct{}
-}
-
-// SetSnapshotExcludeContainers configures sidecar exclusions before the reconciler starts.
-func (r *SandboxSnapshotReconciler) SetSnapshotExcludeContainers(names []string) {
-	r.excludedContainerSet = nil
-	if len(names) == 0 {
-		return
-	}
-	r.excludedContainerSet = make(map[string]struct{}, len(names))
-	for _, name := range names {
-		if name = strings.TrimSpace(name); name != "" {
-			r.excludedContainerSet[name] = struct{}{}
-		}
-	}
+	// SnapshotExcludeContainers lists sidecar container names to skip during snapshot commits.
+	SnapshotExcludeContainers map[string]struct{}
 }
 
 // +kubebuilder:rbac:groups=sandbox.opensandbox.io,resources=sandboxsnapshots,verbs=get;list;watch;create;update;patch;delete

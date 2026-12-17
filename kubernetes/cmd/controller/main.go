@@ -19,8 +19,10 @@ import (
 	"crypto/tls"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -323,7 +325,7 @@ func main() {
 		os.Exit(1)
 	}
 	if len(snapshotExcludeContainers) > 0 {
-		setupLog.Info("excluding containers from SandboxSnapshot commits", "containers", snapshotExcludeContainers)
+		setupLog.Info("excluding containers from SandboxSnapshot commits", "containers", slices.Sorted(maps.Keys(snapshotExcludeContainers)))
 	}
 
 	otelShutdown := setupTelemetry()
@@ -572,8 +574,8 @@ func main() {
 		SnapshotPushSecret:        snapshotPushSecret,
 		ImageCommitterPullSecret:  imageCommitterPullSecret,
 		ImageCommitterPodTemplate: imageCommitterPodTemplate,
+		SnapshotExcludeContainers: snapshotExcludeContainers,
 	}
-	snapshotReconciler.SetSnapshotExcludeContainers(snapshotExcludeContainers)
 	if err := snapshotReconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "SandboxSnapshot")
 		os.Exit(1)
@@ -657,18 +659,17 @@ func parseCacheNamespaces(value string) map[string]cache.Config {
 }
 
 // parseSnapshotExcludeContainers converts a comma-separated list of Kubernetes
-// container names into a deduplicated slice preserving input order. An empty or
-// whitespace-only input returns nil. Non-empty input rejects empty entries (such
-// as "," or "egress,,metrics") and requires every entry to be a valid RFC 1123
-// DNS label so delimiter or case typos fail fast at startup instead of silently
-// leaving sidecars snapshotted.
-func parseSnapshotExcludeContainers(value string) ([]string, error) {
+// container names into a validated set. An empty or whitespace-only input
+// returns nil. Non-empty input rejects empty entries (such as "," or
+// "egress,,metrics") and requires every entry to be a valid RFC 1123 DNS label
+// so delimiter or case typos fail fast at startup instead of silently leaving
+// sidecars snapshotted.
+func parseSnapshotExcludeContainers(value string) (map[string]struct{}, error) {
 	if strings.TrimSpace(value) == "" {
 		return nil, nil
 	}
 	parts := strings.Split(value, ",")
-	seen := make(map[string]struct{}, len(parts))
-	out := make([]string, 0, len(parts))
+	out := make(map[string]struct{}, len(parts))
 	for _, part := range parts {
 		name := strings.TrimSpace(part)
 		if name == "" {
@@ -677,11 +678,7 @@ func parseSnapshotExcludeContainers(value string) ([]string, error) {
 		if errs := validation.IsDNS1123Label(name); len(errs) > 0 {
 			return nil, fmt.Errorf("invalid container name %q: %s", name, strings.Join(errs, "; "))
 		}
-		if _, exists := seen[name]; exists {
-			continue
-		}
-		seen[name] = struct{}{}
-		out = append(out, name)
+		out[name] = struct{}{}
 	}
 	return out, nil
 }

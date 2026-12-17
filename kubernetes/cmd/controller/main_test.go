@@ -177,11 +177,11 @@ func TestParseSnapshotExcludeContainers(t *testing.T) {
 
 	got, err = parseSnapshotExcludeContainers("egress")
 	require.NoError(t, err)
-	require.Equal(t, []string{"egress"}, got)
+	require.Equal(t, map[string]struct{}{"egress": {}}, got)
 
 	got, err = parseSnapshotExcludeContainers(" egress , task-executor , egress ")
 	require.NoError(t, err)
-	require.Equal(t, []string{"egress", "task-executor"}, got)
+	require.Equal(t, map[string]struct{}{"egress": {}, "task-executor": {}}, got)
 
 	for _, invalid := range []string{
 		",",

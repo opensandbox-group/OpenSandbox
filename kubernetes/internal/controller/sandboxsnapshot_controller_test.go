@@ -973,6 +973,17 @@ func useSnapshotQEMU(pod *corev1.Pod, vm string) {
 	}
 }
 
+func snapshotExcludeSet(names ...string) map[string]struct{} {
+	if len(names) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		set[name] = struct{}{}
+	}
+	return set
+}
+
 func requireSnapshotFilterFailure(t *testing.T, r *SandboxSnapshotReconciler, snapshot *sandboxv1alpha1.SandboxSnapshot, message string) {
 	t.Helper()
 	ctx := context.Background()
@@ -1008,8 +1019,8 @@ func TestSandboxSnapshotHandlePending_ContainerExclusions(t *testing.T) {
 			exclude: []string{"egress"}, want: []string{"worker", "metrics"},
 		},
 		{
-			name: "trim and deduplicate without reordering", containers: []string{"worker", "egress", "db", "metrics"},
-			exclude: []string{" egress ", "metrics", " ", "egress"}, want: []string{"worker", "db"},
+			name: "multiple exclusions preserve target order", containers: []string{"worker", "egress", "db", "metrics"},
+			exclude: []string{"egress", "metrics"}, want: []string{"worker", "db"},
 		},
 		{
 			name: "webhook prepends a sidecar", containers: []string{"worker", "egress"},
@@ -1038,7 +1049,7 @@ func TestSandboxSnapshotHandlePending_ContainerExclusions(t *testing.T) {
 			}
 			r := newTestSnapshotReconciler(bs, pod, snapshot)
 			r.SnapshotRegistry = "registry.internal/snapshots"
-			r.SetSnapshotExcludeContainers(tc.exclude)
+			r.SnapshotExcludeContainers = snapshotExcludeSet(tc.exclude...)
 			_, err := r.handlePending(ctx, snapshot)
 			require.NoError(t, err)
 			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
@@ -1106,7 +1117,7 @@ func TestSandboxSnapshotHandlePending_RejectsExcludedWorkload(t *testing.T) {
 			}
 			r := newTestSnapshotReconciler(bs, pod, snapshot)
 			r.SnapshotRegistry = "registry.internal/snapshots"
-			r.SetSnapshotExcludeContainers(tc.exclude)
+			r.SnapshotExcludeContainers = snapshotExcludeSet(tc.exclude...)
 			_, err := r.handlePending(context.Background(), snapshot)
 			require.NoError(t, err)
 			requireSnapshotFilterFailure(t, r, snapshot, fmt.Sprintf("primary workload container %q", tc.exclude[0]))
@@ -1124,7 +1135,6 @@ func TestSandboxSnapshotHandleCommitting_MissingJob(t *testing.T) {
 		failure  string
 	}{
 		{name: "default recreates with no recorded targets"},
-		{name: "empty normalized list recreates with no recorded targets", exclude: []string{" "}},
 		{
 			name: "configured filter needs recorded targets", exclude: []string{"egress"},
 			failure: "no recorded snapshot targets",
@@ -1171,7 +1181,7 @@ func TestSandboxSnapshotHandleCommitting_MissingJob(t *testing.T) {
 			}
 			r := newTestSnapshotReconciler(bs, pod, snapshot)
 			r.SnapshotRegistry = "registry.internal/snapshots"
-			r.SetSnapshotExcludeContainers(tc.exclude)
+			r.SnapshotExcludeContainers = snapshotExcludeSet(tc.exclude...)
 			_, err := r.handleCommitting(ctx, snapshot)
 			require.NoError(t, err)
 			if tc.failure != "" {
@@ -1207,7 +1217,7 @@ func TestSandboxSnapshotHandleCommitting_FilterRemovedBeforeURIRendering(t *test
 	tmpl, err := ParseSnapshotImageURITemplate("{{.Registry}}/{{.SandboxName}}:{{.SnapshotTag}}")
 	require.NoError(t, err)
 	r.SnapshotImageURITemplate = tmpl
-	r.SetSnapshotExcludeContainers([]string{"egress"})
+	r.SnapshotExcludeContainers = snapshotExcludeSet("egress")
 	_, err = r.handlePending(ctx, snapshot)
 	require.NoError(t, err)
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
@@ -1215,7 +1225,7 @@ func TestSandboxSnapshotHandleCommitting_FilterRemovedBeforeURIRendering(t *test
 	assert.Equal(t, "registry.internal/snapshots/workload:snap-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", snapshot.Status.Containers[0].ImageURI)
 
 	// With both containers selected the template would render duplicate URIs.
-	r.SetSnapshotExcludeContainers(nil)
+	r.SnapshotExcludeContainers = nil
 	_, err = r.handleCommitting(ctx, snapshot)
 	require.NoError(t, err)
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
@@ -1227,17 +1237,12 @@ func TestSandboxSnapshotHandleCommitting_FilterRemovedBeforeURIRendering(t *test
 	requireSnapshotFilterFailure(t, r, snapshot, "differ from the recorded")
 }
 
-func TestSandboxSnapshotHandleCommitting_OnlyRequiresIncludedDigests(t *testing.T) {
-	bs, pod, snapshot := snapshotFilterFixture("sandbox", "egress")
-	commitFilteredSnapshot(t, bs, pod, snapshot, "sha256:"+fmt.Sprintf("%064d", 9))
-}
-
 func commitFilteredSnapshot(t *testing.T, bs *sandboxv1alpha1.BatchSandbox, pod *corev1.Pod, snapshot *sandboxv1alpha1.SandboxSnapshot, digest string) {
 	t.Helper()
 	ctx := context.Background()
 	r := newTestSnapshotReconciler(bs, pod, snapshot)
 	r.SnapshotRegistry = "registry.internal/snapshots"
-	r.SetSnapshotExcludeContainers([]string{"egress"})
+	r.SnapshotExcludeContainers = snapshotExcludeSet("egress")
 	_, err := r.handlePending(ctx, snapshot)
 	require.NoError(t, err)
 	key := client.ObjectKeyFromObject(snapshot)
@@ -1275,7 +1280,7 @@ func TestSandboxSnapshotHandleCommitting_FilteredJobFailureUsesOriginalUID(t *te
 			}
 			r := newTestSnapshotReconciler(bs, pod, snapshot)
 			r.SnapshotRegistry = "registry.internal/snapshots"
-			r.SetSnapshotExcludeContainers([]string{"egress"})
+			r.SnapshotExcludeContainers = snapshotExcludeSet("egress")
 			_, err := r.handlePending(ctx, snapshot)
 			require.NoError(t, err)
 			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
@@ -1318,7 +1323,7 @@ func TestSandboxSnapshotHandlePending_RetriesFilterFailureStatusUpdateError(t *t
 	bs, pod, snapshot := snapshotFilterFixture("sandbox", "egress")
 	r := newTestSnapshotReconciler(bs, pod, snapshot)
 	r.SnapshotRegistry = "registry.internal/snapshots"
-	r.SetSnapshotExcludeContainers([]string{"sandbox"})
+	r.SnapshotExcludeContainers = snapshotExcludeSet("sandbox")
 	live := r.Client
 	r.Client = interceptor.NewClient(live.(client.WithWatch), interceptor.Funcs{
 		SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
@@ -1331,4 +1336,47 @@ func TestSandboxSnapshotHandlePending_RetriesFilterFailureStatusUpdateError(t *t
 	_, err = r.handlePending(context.Background(), snapshot)
 	require.NoError(t, err)
 	requireSnapshotFilterFailure(t, r, snapshot, "primary workload")
+}
+
+func TestSandboxSnapshotHandlePending_InternalQEMUPauseOmitsJobTTL(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		qemu     bool
+		internal bool
+		wantTTL  bool
+	}{
+		{name: "internal QEMU pause omits TTL", qemu: true, internal: true, wantTTL: false},
+		{name: "public QEMU snapshot keeps TTL", qemu: true, internal: false, wantTTL: true},
+		{name: "internal container pause keeps TTL", qemu: false, internal: true, wantTTL: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bs, pod, snapshot := snapshotFilterFixture("vm", "egress")
+			if tc.qemu {
+				useSnapshotQEMU(pod, "vm")
+			}
+			if tc.internal {
+				isController := true
+				snapshot.OwnerReferences = []metav1.OwnerReference{{
+					APIVersion: sandboxv1alpha1.SchemeBuilder.GroupVersion.String(),
+					Kind:       "BatchSandbox",
+					Name:       bs.Name,
+					UID:        bs.UID,
+					Controller: &isController,
+				}}
+			}
+			r := newTestSnapshotReconciler(bs, pod, snapshot)
+			r.SnapshotRegistry = "registry.internal/snapshots"
+			r.SnapshotExcludeContainers = snapshotExcludeSet("egress")
+			_, err := r.handlePending(context.Background(), snapshot)
+			require.NoError(t, err)
+			job := &batchv1.Job{}
+			require.NoError(t, r.Get(context.Background(), client.ObjectKey{Namespace: bs.Namespace, Name: r.getJobName(snapshot)}, job))
+			if tc.wantTTL {
+				require.NotNil(t, job.Spec.TTLSecondsAfterFinished)
+				assert.Equal(t, int32(defaultTTLSecondsAfterFinished), *job.Spec.TTLSecondsAfterFinished)
+			} else {
+				assert.Nil(t, job.Spec.TTLSecondsAfterFinished)
+			}
+		})
+	}
 }

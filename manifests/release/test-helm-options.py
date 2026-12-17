@@ -373,8 +373,8 @@ class HelmOptionsTests(unittest.TestCase):
         for value, message in (
             ("egress", "must be a list"),
             (["egress", 42], "entries must be strings"),
-            (["   "], "entries must be non-empty"),
-            (["egress,istio-proxy"], "without commas"),
+            (["   "], "valid RFC 1123 DNS labels"),
+            (["egress,istio-proxy"], "valid RFC 1123 DNS labels"),
             (["Egress"], "valid RFC 1123 DNS labels"),
             (["bad_name"], "valid RFC 1123 DNS labels"),
             (["$(POD_NAMESPACE)"], "valid RFC 1123 DNS labels"),
