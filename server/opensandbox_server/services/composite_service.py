@@ -126,6 +126,9 @@ class CompositeSandboxService(SandboxService, ExtensionService):
     def resume_sandbox(self, sandbox_id: str) -> None:
         self._backend(sandbox_id).resume_sandbox(sandbox_id)
 
+    def resume_sandbox_with_timeout(self, sandbox_id: str, timeout: int) -> None:
+        self._backend(sandbox_id).resume_sandbox_with_timeout(sandbox_id, timeout)
+
     def renew_expiration(
         self, sandbox_id: str, request: RenewSandboxExpirationRequest, *, extend_only: bool = False
     ) -> RenewSandboxExpirationResponse:
