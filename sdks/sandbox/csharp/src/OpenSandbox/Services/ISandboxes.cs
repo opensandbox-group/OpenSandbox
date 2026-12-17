@@ -217,3 +217,29 @@ public interface ISandboxes
         CancellationToken cancellationToken = default);
 
 }
+
+/// <summary>Optional adapter capability for explicit Fast Sandbox lifetimes.</summary>
+public interface IResumeSandboxWithTimeout
+{
+    /// <summary>Resumes a sandbox with a new lifetime in seconds.</summary>
+    Task ResumeSandboxWithTimeoutAsync(
+        string sandboxId,
+        long timeoutSeconds,
+        CancellationToken cancellationToken = default);
+}
+
+internal static class ResumeSandboxExtensions
+{
+    internal static Task ResumeWithLifetimeAsync(
+        this ISandboxes sandboxes,
+        string sandboxId,
+        long? timeoutSeconds,
+        CancellationToken cancellationToken)
+    {
+        if (timeoutSeconds is null)
+            return sandboxes.ResumeSandboxAsync(sandboxId, cancellationToken);
+        if (sandboxes is not IResumeSandboxWithTimeout adapter)
+            throw new NotSupportedException("This adapter does not support a resume lifetime.");
+        return adapter.ResumeSandboxWithTimeoutAsync(sandboxId, timeoutSeconds.Value, cancellationToken);
+    }
+}

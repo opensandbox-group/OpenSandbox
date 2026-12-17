@@ -715,7 +715,7 @@ public sealed class Sandbox : IAsyncDisposable
                 LoggerFactory = loggerFactory
             });
 
-            await lifecycleStack.Sandboxes.ResumeSandboxAsync(options.SandboxId, cancellationToken).ConfigureAwait(false);
+            await lifecycleStack.Sandboxes.ResumeWithLifetimeAsync(options.SandboxId, options.ResumeLifetimeSeconds, cancellationToken).ConfigureAwait(false);
             return await ConnectAsync(options, cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -810,7 +810,7 @@ public sealed class Sandbox : IAsyncDisposable
         SandboxResumeOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        await _sandboxes.ResumeSandboxAsync(Id, cancellationToken).ConfigureAwait(false);
+        await _sandboxes.ResumeWithLifetimeAsync(Id, options?.ResumeLifetimeSeconds, cancellationToken).ConfigureAwait(false);
 
         return await ConnectAsync(new SandboxConnectOptions
         {

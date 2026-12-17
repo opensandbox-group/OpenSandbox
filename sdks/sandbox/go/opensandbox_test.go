@@ -531,6 +531,24 @@ func TestCreateSnapshotKeepsUnsetModeOffTheWire(t *testing.T) {
 	require.Equal(t, SnapshotModeFull, created.Mode)
 }
 
+func TestResumeSandboxWithTimeout(t *testing.T) {
+	_, client := newLifecycleServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/sandboxes/sbx-paused/resume" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || strings.TrimSpace(string(body)) != `{"timeout":3600}` {
+			t.Errorf("unexpected resume body %s: %v", body, err)
+		}
+		w.WriteHeader(http.StatusAccepted)
+	})
+	ctx := context.Background()
+	require.NoError(t, client.ResumeSandboxWithTimeout(ctx, "sbx-paused", time.Hour))
+	for _, invalid := range []time.Duration{0, -time.Second, 1500 * time.Millisecond} {
+		require.Error(t, client.ResumeSandboxWithTimeout(ctx, "sbx-paused", invalid))
+	}
+}
+
 func TestResumeSandbox(t *testing.T) {
 	var resumed bool
 	_, client := newLifecycleServer(t, func(w http.ResponseWriter, r *http.Request) {
