@@ -66,6 +66,7 @@ from opensandbox_server.services.k8s.provider_common import (
 )
 from opensandbox_server.services.k8s.volume_helper import apply_volumes_to_pod_spec
 from opensandbox_server.services.k8s.workload_provider import (
+    CRDWorkloadProvider,
     EgressWorkloadSettings,
     WorkloadProvider,
 )
@@ -109,7 +110,7 @@ def _find_condition(
     return None
 
 
-class AgentSandboxProvider(WorkloadProvider):
+class AgentSandboxProvider(CRDWorkloadProvider):
     """Workload provider for agent-sandbox Sandbox CRDs."""
 
     expiration_field = "shutdownTime"
@@ -490,30 +491,6 @@ class AgentSandboxProvider(WorkloadProvider):
             names=self._resource_name_candidates(sandbox_id),
             callback=callback,
         )
-
-    def get_workload(
-        self,
-        sandbox_id: str,
-        namespace: str,
-        *,
-        allow_informer_start: bool = True,
-    ) -> Optional[Dict[str, Any]]:
-        """Get Sandbox CRD by sandbox ID, trying all candidate resource names."""
-        candidates = self._resource_name_candidates(sandbox_id)
-
-        for name in candidates:
-            workload = self.k8s_client.get_custom_object(
-                group=self.group,
-                version=self.version,
-                namespace=namespace,
-                plural=self.plural,
-                name=name,
-                allow_informer_start=allow_informer_start,
-            )
-            if workload:
-                return workload
-
-        return None
 
     def delete_workload(self, sandbox_id: str, namespace: str) -> None:
         """Delete the Sandbox CRD for the given sandbox ID."""
@@ -899,7 +876,32 @@ class AgentSandboxProvider(WorkloadProvider):
                 return Endpoint(endpoint=f"{host}:{port}")
         return None
 
-    def get_endpoint_info(self, workload: Dict[str, Any], port: int, sandbox_id: str) -> Optional[Endpoint]:
+    def get_endpoint_info(
+        self, workload: Dict[str, Any], port: int, sandbox_id: str
+    ) -> Optional[Endpoint]:
+        """Resolve the gateway, status IP, running Pod or service address, in that order."""
+        return self._resolve_endpoint(workload, port, sandbox_id)
+
+    def get_endpoint_info_after_refresh(
+        self, previous: Dict[str, Any], workload: Dict[str, Any], port: int, sandbox_id: str
+    ) -> Optional[Endpoint]:
+        """Resolve the refreshed workload without repeating an identical built-in Pod LIST."""
+        # A custom resolver may reject or remap the address instead of listing Pods.
+        if (
+            "get_endpoint_info" in vars(self)
+            or type(self).get_endpoint_info is not AgentSandboxProvider.get_endpoint_info
+        ):
+            return self.get_endpoint_info(workload, port, sandbox_id)
+        return self._resolve_endpoint(workload, port, sandbox_id, previous=previous)
+
+    def _resolve_endpoint(
+        self,
+        workload: Dict[str, Any],
+        port: int,
+        sandbox_id: str,
+        *,
+        previous: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Endpoint]:
         if self.ingress_enabled:
             ingress_endpoint = format_ingress_endpoint(self.ingress_config, sandbox_id, port)
             if ingress_endpoint:
@@ -909,10 +911,15 @@ class AgentSandboxProvider(WorkloadProvider):
         if internal_endpoint is not None:
             return internal_endpoint
 
-        status = workload.get("status", {})
+        status = workload.get("status") or {}
         selector = status.get("selector")
         namespace = workload.get("metadata", {}).get("namespace")
-        if selector and namespace:
+        already_listed = (
+            previous is not None
+            and selector == (previous.get("status") or {}).get("selector")
+            and namespace == previous.get("metadata", {}).get("namespace")
+        )
+        if selector and namespace and not already_listed:
             try:
                 pods = self.k8s_client.list_pods(
                     namespace=namespace,
