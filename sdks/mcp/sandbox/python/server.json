@@ -1,0 +1,38 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.opensandbox-group/opensandbox-mcp",
+  "title": "OpenSandbox",
+  "description": "Create and manage OpenSandbox sandboxes, run commands and read or write files.",
+  "repository": {
+    "url": "https://github.com/opensandbox-group/OpenSandbox",
+    "source": "github",
+    "subfolder": "sdks/mcp/sandbox/python"
+  },
+  "websiteUrl": "https://open-sandbox.ai",
+  "version": "1.3.1",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "opensandbox-mcp",
+      "version": "1.3.1",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "OPEN_SANDBOX_API_KEY",
+          "description": "OpenSandbox API key; needed when the server has an API key configured",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "OPEN_SANDBOX_DOMAIN",
+          "description": "OpenSandbox API domain. Include the scheme for HTTPS, for example https://api.opensandbox.io. Defaults to localhost:8080 over HTTP.",
+          "isRequired": false,
+          "default": "localhost:8080"
+        }
+      ]
+    }
+  ]
+}
