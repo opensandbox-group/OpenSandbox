@@ -65,6 +65,7 @@ from opensandbox_server.services.helpers import (
     format_ingress_endpoint,
     is_egress_forward_mode,
 )
+from opensandbox_server.services.k8s.batchsandbox_provider import WorkloadCreateRollbackError
 from opensandbox_server.services.k8s.create_helpers import _build_create_workload_context
 from opensandbox_server.services.k8s.error_helpers import (
     _build_k8s_api_error,
@@ -1302,28 +1303,36 @@ class KubernetesSandboxService(
                     self._ensure_pvc_volumes, request.volumes, sandbox_id
                 )
 
-            # ValueError means preflight rejected without creating a CR; other failures need rollback before PVC cleanup.
+            def create_workload_and_track() -> dict[str, Any]:
+                nonlocal workload_left_alive
+                try:
+                    return self.workload_provider.create_workload(
+                        sandbox_id=sandbox_id,
+                        namespace=self._resolve_namespace(),
+                        image_spec=request.image,
+                        entrypoint=request.entrypoint,
+                        env=context.sandbox_env,
+                        resource_limits=context.resource_limits,
+                        resource_requests=context.resource_requests or None,
+                        labels=context.labels,
+                        annotations=context.annotations or None,
+                        expires_at=context.expires_at,
+                        execd_image=self.execd_image,
+                        extensions=request.extensions,
+                        egress_settings=context.egress_settings,
+                        volumes=request.volumes,
+                        platform=request.platform,
+                        egress_signing_private_pem=context.egress_signing_private_pem,
+                    )
+                except WorkloadCreateRollbackError as exc:
+                    # Cancellation can hide the worker's exception from the caller.
+                    if exc.workload_rolled_back:
+                        workload_left_alive = False
+                    raise
+
             workload_left_alive = True
             try:
-                workload_info = await _finish_kubernetes_write(
-                    self.workload_provider.create_workload,
-                    sandbox_id=sandbox_id,
-                    namespace=self._resolve_namespace(),
-                    image_spec=request.image,
-                    entrypoint=request.entrypoint,
-                    env=context.sandbox_env,
-                    resource_limits=context.resource_limits,
-                    resource_requests=context.resource_requests or None,
-                    labels=context.labels,
-                    annotations=context.annotations or None,
-                    expires_at=context.expires_at,
-                    execd_image=self.execd_image,
-                    extensions=request.extensions,
-                    egress_settings=context.egress_settings,
-                    volumes=request.volumes,
-                    platform=request.platform,
-                    egress_signing_private_pem=context.egress_signing_private_pem,
-                )
+                workload_info = await _finish_kubernetes_write(create_workload_and_track)
                 context.egress_signing_private_pem = None
             except ValueError:
                 # Preflight failed; no CR. PVCs are safe to sweep.
@@ -1331,7 +1340,8 @@ class KubernetesSandboxService(
                 raise
             except Exception as create_ex:
                 quota_error_message = _quota_rejection_message(create_ex)
-                await _finish_kubernetes_write(rollback_workload)
+                if workload_left_alive:
+                    await _finish_kubernetes_write(rollback_workload)
                 if quota_error_message:
                     raise _build_quota_exceeded_error(quota_error_message)
                 raise

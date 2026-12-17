@@ -283,7 +283,8 @@ func (r *BatchSandboxReconciler) podRecoveryClock() time.Time {
 
 // recoverStuckPods replaces pods stuck in provisioning failures while the
 // sandbox has never been Ready; the scale path recreates them by index.
-func (r *BatchSandboxReconciler) recoverStuckPods(ctx context.Context, batchSbx *sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod) {
+func (r *BatchSandboxReconciler) recoverStuckPods(ctx context.Context, batchSbx *sandboxv1alpha1.BatchSandbox,
+	pods []*corev1.Pod, podIndex map[string]int, obs podReplacementObservation) {
 	key := controllerutils.GetControllerKey(batchSbx)
 	if batchSbx.DeletionTimestamp != nil {
 		podRecoveryBudgets.delete(key)
@@ -303,7 +304,7 @@ func (r *BatchSandboxReconciler) recoverStuckPods(ctx context.Context, batchSbx 
 
 	for _, pod := range pods {
 		failure, stuck := detectProvisioningFailure(pod)
-		if !stuck {
+		if !stuck || obs.protects(pod, podIndex) {
 			continue
 		}
 		// A broken image fails identically on every node; replacement cannot
@@ -331,7 +332,16 @@ func (r *BatchSandboxReconciler) recoverStuckPods(ctx context.Context, batchSbx 
 		}
 		// Skip graceful termination: on a broken node the kubelet may never
 		// confirm the delete, blocking the same-name recreation.
-		if err := r.Delete(ctx, pod, client.GracePeriodSeconds(0)); err != nil && !errors.IsNotFound(err) {
+		opts := []client.DeleteOption{client.GracePeriodSeconds(0)}
+		if obs.enforced {
+			opts = append(opts, client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion})
+		}
+		err := r.Delete(ctx, pod, opts...)
+		if obs.enforced && errors.IsConflict(err) {
+			durationStore.Push(key, time.Second)
+			continue
+		}
+		if err != nil && !errors.IsNotFound(err) {
 			log.Error(err, "Failed to delete stuck pod", "pod", pod.Name, "reason", failure.Reason)
 			r.Recorder.Eventf(batchSbx, corev1.EventTypeWarning, eventReasonFailedDelete,
 				"Failed to delete stuck pod %s: %v", pod.Name, err)

@@ -42,6 +42,7 @@ type runtimeView struct {
 
 const (
 	terminalPodFailedReason           = "PodFailed"
+	terminalPodLostReason             = "PodLost"
 	terminalPodDisruptedReason        = "PodDisrupted"
 	terminalContainerFailedReason     = "ContainerFailed"
 	terminalInitContainerFailedReason = "InitContainerFailed"
@@ -469,8 +470,16 @@ func (s podFailureSummary) message(duringResume bool) string {
 	return message
 }
 
-func buildRuntimeView(batchSbx *sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod) runtimeView {
+func computeRuntimeView(batchSbx *sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod, podIndex map[string]int, obs podReplacementObservation) runtimeView {
 	newStatus := batchSbx.Status.DeepCopy()
+	if !obs.enforced {
+		newStatus.StartedPods = nil
+	} else if newStatus.Phase != sandboxv1alpha1.BatchSandboxPhasePausing && newStatus.Phase != sandboxv1alpha1.BatchSandboxPhasePaused {
+		newStatus.StartedPods = obs.startedPods
+	}
+	if obs.enforced && newStatus.Phase == sandboxv1alpha1.BatchSandboxPhaseResuming {
+		pods = podsForCurrentResume(batchSbx, pods)
+	}
 	newStatus.ObservedGeneration = batchSbx.Generation
 	newStatus.Replicas = 0
 	newStatus.Allocated = 0
@@ -492,9 +501,14 @@ func buildRuntimeView(batchSbx *sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod
 	case sandboxv1alpha1.BatchSandboxPhasePausing, sandboxv1alpha1.BatchSandboxPhasePaused:
 		// Keep lifecycle-owned stable phases unchanged.
 	case sandboxv1alpha1.BatchSandboxPhaseResuming:
-		applyResumingRuntimePhase(newStatus, pods)
+		applyResumingRuntimePhase(newStatus, pods, obs)
 	default:
-		applySteadyRuntimePhase(batchSbx, newStatus, pods)
+		applySteadyRuntimePhase(batchSbx, newStatus, pods, podIndex, obs)
+	}
+
+	if len(obs.lostIndices) > 0 || hasPodLostCondition(newStatus.Conditions) {
+		newStatus.Ready = 0
+		ipList = []string{}
 	}
 
 	pending := newStatus.Phase == sandboxv1alpha1.BatchSandboxPhasePending
@@ -522,11 +536,20 @@ func buildRuntimeView(batchSbx *sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod
 // acknowledged, mirroring the dispatch table's resume detection. It is used to
 // preserve resume failure semantics when the cached phase lags behind.
 func isResumeInFlight(batchSbx *sandboxv1alpha1.BatchSandbox) bool {
+	if isPodReplacementNever(batchSbx) &&
+		batchSbx.Status.Phase != sandboxv1alpha1.BatchSandboxPhaseResuming &&
+		!canResumeUnderNever(batchSbx) {
+		return false
+	}
 	return batchSbx.Generation > batchSbx.Status.PauseObservedGeneration &&
 		batchSbx.Spec.Pause != nil && !*batchSbx.Spec.Pause
 }
 
-func applyResumingRuntimePhase(status *sandboxv1alpha1.BatchSandboxStatus, pods []*corev1.Pod) {
+func applyResumingRuntimePhase(status *sandboxv1alpha1.BatchSandboxStatus, pods []*corev1.Pod, obs podReplacementObservation) {
+	if len(obs.lostIndices) > 0 {
+		markPodLost(status, obs.lostIndices, true)
+		return
+	}
 	if summary, hasFailures := summarizePodFailures(pods); hasFailures {
 		setConditionInStatus(status, sandboxv1alpha1.BatchSandboxConditionResumeFailed, sandboxv1alpha1.ConditionTrue, summary.primaryReason, summary.message(true))
 		setConditionInStatus(status, sandboxv1alpha1.BatchSandboxConditionPodFailed, sandboxv1alpha1.ConditionTrue, summary.primaryReason, summary.message(false))
@@ -554,10 +577,15 @@ func applyResumingRuntimePhase(status *sandboxv1alpha1.BatchSandboxStatus, pods 
 	}
 }
 
-func applySteadyRuntimePhase(batchSbx *sandboxv1alpha1.BatchSandbox, status *sandboxv1alpha1.BatchSandboxStatus, pods []*corev1.Pod) {
+func applySteadyRuntimePhase(batchSbx *sandboxv1alpha1.BatchSandbox, status *sandboxv1alpha1.BatchSandboxStatus,
+	pods []*corev1.Pod, podIndex map[string]int, obs podReplacementObservation) {
+	if len(obs.lostIndices) > 0 || hasPodLostCondition(status.Conditions) {
+		markPodLost(status, obs.lostIndices, isResumeInFlight(batchSbx))
+		return
+	}
 	summary, hasFailures := summarizePodFailures(pods)
 	if batchSbx.Status.Phase == "" || batchSbx.Status.Phase == sandboxv1alpha1.BatchSandboxPhasePending {
-		summary, hasFailures = summarizeTerminalPodFailures(excludeAdmissionRecovery(pods))
+		summary, hasFailures = summarizeTerminalPodFailures(excludeAdmissionRecovery(pods, podIndex, obs))
 	}
 	if hasFailures {
 		if batchSbx.Status.Phase != sandboxv1alpha1.BatchSandboxPhaseFailed {
@@ -687,15 +715,24 @@ func isMainContainerRunning(pod *corev1.Pod) bool {
 
 // excludeAdmissionRecovery drops pods recoverable by pod recovery, so stuck
 // kubelet admission rejections do not freeze a never-Ready sandbox.
-func excludeAdmissionRecovery(pods []*corev1.Pod) []*corev1.Pod {
+func excludeAdmissionRecovery(pods []*corev1.Pod, podIndex map[string]int, obs podReplacementObservation) []*corev1.Pod {
 	filtered := make([]*corev1.Pod, 0, len(pods))
 	for _, pod := range pods {
-		if isRecoverableAdmissionFailure(pod) {
+		if isRecoverableAdmissionFailure(pod) && !obs.protects(pod, podIndex) {
 			continue
 		}
 		filtered = append(filtered, pod)
 	}
 	return filtered
+}
+
+func hasPodLostCondition(conditions []sandboxv1alpha1.BatchSandboxCondition) bool {
+	for _, c := range conditions {
+		if c.Type == sandboxv1alpha1.BatchSandboxConditionPodFailed && c.Status == sandboxv1alpha1.ConditionTrue && c.Reason == terminalPodLostReason {
+			return true
+		}
+	}
+	return false
 }
 
 func hasTerminalPodFailureCondition(conditions []sandboxv1alpha1.BatchSandboxCondition) bool {
@@ -704,7 +741,7 @@ func hasTerminalPodFailureCondition(conditions []sandboxv1alpha1.BatchSandboxCon
 			continue
 		}
 		switch condition.Reason {
-		case terminalPodFailedReason, terminalPodDisruptedReason, terminalContainerFailedReason, terminalInitContainerFailedReason:
+		case terminalPodLostReason, terminalPodFailedReason, terminalPodDisruptedReason, terminalContainerFailedReason, terminalInitContainerFailedReason:
 			return true
 		}
 	}
@@ -715,7 +752,8 @@ func hasTerminalPodFailureCondition(conditions []sandboxv1alpha1.BatchSandboxCon
 // and no pods have been allocated yet. In this case we skip writing the initial
 // Pending status — the next reconcile after allocation will write Succeed directly.
 func isInitialUnallocatedSandbox(batchSbx *sandboxv1alpha1.BatchSandbox, view runtimeView) bool {
-	return view.status.Replicas == 0 && batchSbx.Status.Phase == "" &&
+	return view.status.Phase == sandboxv1alpha1.BatchSandboxPhasePending &&
+		view.status.Replicas == 0 && batchSbx.Status.Phase == "" &&
 		batchSbx.Spec.Replicas != nil && *batchSbx.Spec.Replicas > 0 &&
 		!hasTrueBatchSandboxCondition(
 			view.status.Conditions,
@@ -828,13 +866,15 @@ func (r *BatchSandboxReconciler) updateStatus(ctx context.Context, batchSandbox 
 }
 
 // marshalStatusMergePatch encodes a JSON merge patch for BatchSandbox status.
-// Because FailedPodUIDs carries omitempty, clearing persisted UIDs requires an
+// Because both UID lists carry omitempty, clearing persisted UIDs requires an
 // explicit JSON null so the apiserver deletes the key instead of keeping it.
 func marshalStatusMergePatch(
 	batchSandbox *sandboxv1alpha1.BatchSandbox,
 	mergedStatus *sandboxv1alpha1.BatchSandboxStatus,
 ) ([]byte, error) {
-	if len(batchSandbox.Status.FailedPodUIDs) == 0 || len(mergedStatus.FailedPodUIDs) > 0 {
+	clearFailed := len(batchSandbox.Status.FailedPodUIDs) > 0 && len(mergedStatus.FailedPodUIDs) == 0
+	clearStarted := len(batchSandbox.Status.StartedPods) > 0 && len(mergedStatus.StartedPods) == 0
+	if !clearFailed && !clearStarted {
 		return json.Marshal(map[string]any{
 			"metadata": map[string]string{"resourceVersion": batchSandbox.ResourceVersion},
 			"status":   mergedStatus,
@@ -850,7 +890,12 @@ func marshalStatusMergePatch(
 	if err := decoder.Decode(&statusPatch); err != nil {
 		return nil, err
 	}
-	statusPatch["failedPodUIDs"] = nil
+	if clearFailed {
+		statusPatch["failedPodUIDs"] = nil
+	}
+	if clearStarted {
+		statusPatch["startedPods"] = nil
+	}
 	return json.Marshal(map[string]any{
 		"metadata": map[string]string{"resourceVersion": batchSandbox.ResourceVersion},
 		"status":   statusPatch,

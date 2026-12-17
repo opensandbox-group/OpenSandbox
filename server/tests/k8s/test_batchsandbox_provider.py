@@ -258,6 +258,88 @@ class TestBatchSandboxProvider:
         assert "containers" in body["spec"]["template"]["spec"]
         assert "volumes" in body["spec"]["template"]["spec"]
 
+    @pytest.mark.parametrize(
+        "template_policy,requested,expected",
+        [(None, None, None), ("Never", None, "Never"), ("Never", "Recreate", "Recreate"),
+         ("Recreate", "Never", "Never"), ("invalid", "Never", "Never")],
+    )
+    def test_pod_replacement_policy_precedence(
+        self, mock_k8s_client, tmp_path, template_policy, requested, expected
+    ):
+        template = tmp_path / "sandbox.yaml"
+        template.write_text(f"spec:\n  podReplacementPolicy: {template_policy}\n" if template_policy else "spec: {}\n")
+        provider = BatchSandboxProvider(mock_k8s_client, _app_config_with_template(str(template)))
+        extensions = {"kubernetes.podReplacementPolicy": requested} if requested else {}
+        request = CreateSandboxRequest.model_validate({
+            "image": {"uri": "alpine"}, "entrypoint": ["sleep"], "resourceLimits": {"cpu": "1"},
+            "extensions": extensions,
+        })
+        provider.validate_create_request(request, "ns")
+        mock_k8s_client.create_custom_object.return_value = {
+            "metadata": {"name": "sbx", "uid": "uid"}, "spec": {"podReplacementPolicy": expected},
+        }
+        provider.create_workload("sbx", "ns", request.image, ["sleep"], {}, {}, {}, None, "execd", extensions)
+        spec = mock_k8s_client.create_custom_object.call_args.kwargs["body"]["spec"]
+        if expected is None:
+            assert "podReplacementPolicy" not in spec
+        else:
+            assert spec["podReplacementPolicy"] == expected
+        mock_k8s_client.delete_custom_object.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "template_spec,extensions",
+        [
+            ("{}", {"kubernetes.podReplacementPolicy": ""}),
+            ("{}", {"kubernetes.podReplacementPolicy": "never"}),
+            ("{podReplacementPolicy: [Never]}", {}),
+            ("{poolRef: warm}", {"kubernetes.podReplacementPolicy": "Recreate"}),
+            ("{}", {"poolRef": "*", "kubernetes.podReplacementPolicy": "Recreate"}),
+            ("{}", {"poolRef": "warm", "kubernetes.podReplacementPolicy": "Never"}),
+        ],
+    )
+    def test_rejects_invalid_pod_replacement_policy_before_side_effects(
+        self, mock_k8s_client, tmp_path, template_spec, extensions
+    ):
+        template = tmp_path / "sandbox.yaml"
+        template.write_text(f"spec: {template_spec}\n")
+        provider = BatchSandboxProvider(mock_k8s_client, _app_config_with_template(str(template)))
+        request = CreateSandboxRequest.model_validate({
+            "image": {"uri": "alpine"}, "entrypoint": ["sleep"], "resourceLimits": {"cpu": "1"},
+            "extensions": extensions,
+        })
+        with pytest.raises(ValueError, match="podReplacementPolicy"):
+            provider.validate_create_request(request, "ns")
+        with pytest.raises(ValueError, match="podReplacementPolicy"):
+            provider.create_workload("sbx", "ns", request.image, ["sleep"], {}, {}, {}, None, "execd", extensions)
+        mock_k8s_client.get_custom_object.assert_not_called()
+        mock_k8s_client.create_custom_object.assert_not_called()
+
+    def test_pool_creation_ignores_dedicated_template_policy(self, mock_k8s_client, tmp_path):
+        template = tmp_path / "sandbox.yaml"
+        template.write_text("spec:\n  podReplacementPolicy: Never\n")
+        provider = BatchSandboxProvider(mock_k8s_client, _app_config_with_template(str(template)))
+        request = CreateSandboxRequest.model_validate({"extensions": {"poolRef": "*"}})
+        provider.validate_create_request(request, "ns")
+        mock_k8s_client.create_custom_object.return_value = {"metadata": {"name": "sbx", "uid": "uid"}}
+        provider.create_workload("sbx", "ns", None, None, {}, {}, {}, None, "execd", request.extensions)
+        spec = mock_k8s_client.create_custom_object.call_args.kwargs["body"]["spec"]
+        assert spec["poolRef"] == "*"
+        assert "podReplacementPolicy" not in spec
+        mock_k8s_client.delete_custom_object.assert_not_called()
+
+    def test_pruned_template_never_rolls_back_before_creating_secrets(self, mock_k8s_client, tmp_path):
+        template = tmp_path / "sandbox.yaml"
+        template.write_text("spec:\n  podReplacementPolicy: Never\n")
+        provider = BatchSandboxProvider(mock_k8s_client, _app_config_with_template(str(template)))
+        mock_k8s_client.create_custom_object.return_value = {"metadata": {"name": "sbx", "uid": "uid"}}
+        image = ImageSpec(uri="example.org/image", auth=ImageAuth(username="user", password="pass"))
+        with pytest.raises(HTTPException, match="podReplacementPolicy") as exc:
+            provider.create_workload("sbx", "ns", image, ["sleep"], {}, {}, {}, None, "execd")
+        assert exc.value.status_code == 500
+        mock_k8s_client.delete_custom_object.assert_called_once()
+        assert mock_k8s_client.delete_custom_object.call_args.kwargs["name"] == "sbx"
+        mock_k8s_client.create_secret.assert_not_called()
+
     def test_accepts_max_length_pod_name_prefix(self, mock_k8s_client):
         request = CreateSandboxRequest(
             image=ImageSpec(uri="alpine"), entrypoint=["sleep"], resourceLimits={"cpu": "1"},
@@ -3082,7 +3164,7 @@ spec:
         assert first_patch == {"spec": {"pause": None}}
         assert second_patch == {"spec": {"pause": False}}
 
-    @pytest.mark.parametrize("reason", ["PodFailed", "PodDisrupted", "ContainerFailed", "InitContainerFailed"])
+    @pytest.mark.parametrize("reason", ["PodFailed", "PodDisrupted", "PodLost", "ContainerFailed", "InitContainerFailed"])
     def test_resume_sandbox_rejects_terminal_pod_failure(self, mock_k8s_client, reason):
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.get_custom_object.return_value = {

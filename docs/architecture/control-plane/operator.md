@@ -30,6 +30,12 @@ The controller manager runs three independent, level-triggered reconcilers that 
 - **Task orchestration**: Optional `taskTemplate` (and `shardTaskPatches`) instructs an in-pod task executor to run structured workloads with `preStart`/`postStop` hooks and configurable post-completion retention (`Retain` or `Release`).
 - **Status reporting**: Separates infrastructure health (`Pending`, `Succeed` when Pods are running and ready, `Pausing`, `Paused`, `Resuming`, `Completed`, `Failed` with structured `PodFailed` conditions) from task execution counters.
 
+#### Dedicated Pod replacement
+
+`spec.podReplacementPolicy` defaults to `Recreate`, cannot be combined with `poolRef`, and is intended to be set at creation time (changing it after creation is unsupported). Set it to `Never` (or pass `extensions["kubernetes.podReplacementPolicy"] = "Never"` at creation) to prevent a fresh Pod from silently replacing a started sandbox. Once the controller records a replica's Pod UID in `status.startedPods`, deletion, termination, or a different UID transitions the sandbox to terminal `Failed` with `PodFailed=True`, reason `PodLost`. This policy is separate from the Pod's container `restartPolicy`.
+
+Provisioning retries remain possible before a start is recorded, and a successful pause clears `status.startedPods` so resume can restore from the snapshot. Upgrade CRDs first, then the controller, then the server and opt-in callers.
+
 ### `Pool` (Two-Level Pre-Warmed Capacity)
 
 Creating a Pod from scratch incurs Kubernetes scheduling, kubelet admission, and image-pull latency. `Pool` eliminates this cold-start path by holding pre-warmed Pods ready for constant-time assignment:

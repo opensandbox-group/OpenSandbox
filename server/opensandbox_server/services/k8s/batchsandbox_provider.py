@@ -123,6 +123,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 POD_NAME_PREFIX_KEY = "kubernetes.podNamePrefix"
+POD_REPLACEMENT_POLICY_KEY = "kubernetes.podReplacementPolicy"
+VALID_POD_REPLACEMENT_POLICIES = frozenset({"Recreate", "Never"})
 
 # The controller overlays these labels when recreating a dedicated Pod. Keeping
 # the overrides in object metadata avoids incrementing spec.generation, which
@@ -178,6 +180,17 @@ def _merge_security_context(
     return merged
 
 
+class WorkloadCreateRollbackError(HTTPException):
+    """Creation failed after the provider attempted to remove the workload."""
+
+    def __init__(self, message: str, *, workload_rolled_back: bool) -> None:
+        super().__init__(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"code": SandboxErrorCodes.K8S_API_ERROR, "message": message},
+        )
+        self.workload_rolled_back: bool = workload_rolled_back
+
+
 class BatchSandboxProvider(WorkloadProvider):
     expiration_field = "expireTime"
 
@@ -212,6 +225,9 @@ class BatchSandboxProvider(WorkloadProvider):
         self.plural = "batchsandboxes"
 
         self.template_manager = BatchSandboxTemplateManager(template_file_path)
+        template_spec = self.template_manager.get_base_template().get("spec") or {}
+        self._template_pod_replacement_policy = template_spec.get("podReplacementPolicy")
+        self._template_pool_ref = template_spec.get("poolRef")
         self._warn_on_restartable_template_policy()
 
     def set_execd_token_manager(self, manager: Optional[Any]) -> None:
@@ -301,15 +317,30 @@ class BatchSandboxProvider(WorkloadProvider):
                 },
             )
 
+    def _validate_pod_replacement_policy(self, extensions: Dict[str, str]) -> str | None:
+        if extensions.get("poolRef"):
+            # Pool creation bypasses the dedicated template.
+            if POD_REPLACEMENT_POLICY_KEY in extensions:
+                raise ValueError(f"{POD_REPLACEMENT_POLICY_KEY} cannot be used with poolRef")
+            return None
+        policy = extensions.get(POD_REPLACEMENT_POLICY_KEY, self._template_pod_replacement_policy)
+        if policy is None:
+            return None
+        if self._template_pool_ref:
+            raise ValueError(f"{POD_REPLACEMENT_POLICY_KEY} cannot be used with a template poolRef")
+        if not isinstance(policy, str) or policy not in VALID_POD_REPLACEMENT_POLICIES:
+            raise ValueError(f"{POD_REPLACEMENT_POLICY_KEY} must be Recreate or Never")
+        return policy
+
     def validate_create_request(
         self, request: CreateSandboxRequest, namespace: str
     ) -> dict[str, Any] | None:
         extensions = request.extensions or {}
+        self._validate_pod_replacement_policy(extensions)
         pool_ref = extensions.get("poolRef", "").strip()
         prefix = extensions.get(POD_NAME_PREFIX_KEY)
         if prefix is not None:
-            template_spec = self.template_manager.get_base_template().get("spec") or {}
-            if extensions.get("poolRef") or template_spec.get("poolRef"):
+            if extensions.get("poolRef") or self._template_pool_ref:
                 raise ValueError(f"{POD_NAME_PREFIX_KEY} cannot be used with a request or template poolRef")
             if len(prefix) > 126 or not DNS_SUBDOMAIN_RE.fullmatch(prefix):
                 raise ValueError(f"{POD_NAME_PREFIX_KEY} must be a lowercase DNS subdomain of at most 126 characters")
@@ -448,6 +479,7 @@ class BatchSandboxProvider(WorkloadProvider):
     ) -> Dict[str, Any]:
         """Create a BatchSandbox in template mode or pool mode."""
         extensions = extensions or {}
+        policy = self._validate_pod_replacement_policy(extensions)
         windows_profile = is_windows_profile(platform)
 
         if self.runtime_class:
@@ -613,6 +645,8 @@ class BatchSandboxProvider(WorkloadProvider):
 
         if POD_NAME_PREFIX_KEY in extensions:
             spec["podNamePrefix"] = extensions[POD_NAME_PREFIX_KEY]
+        if policy is not None:
+            spec["podReplacementPolicy"] = policy
 
         runtime_manifest = {
             "apiVersion": f"{self.group}/{self.version}",
@@ -679,6 +713,32 @@ class BatchSandboxProvider(WorkloadProvider):
             body=batchsandbox,
         )
 
+        def rollback_batchsandbox() -> bool:
+            try:
+                self.k8s_client.delete_custom_object(
+                    group=self.group,
+                    version=self.version,
+                    namespace=namespace,
+                    plural=self.plural,
+                    name=sandbox_id,
+                    grace_period_seconds=0,
+                    propagation_policy=self._deletion_propagation_policy(batchsandbox),
+                )
+            except Exception as del_exc:
+                if isinstance(del_exc, ApiException) and del_exc.status == 404:
+                    return True
+                logger.warning(f"Failed to rollback BatchSandbox {sandbox_id}: {del_exc}")
+                return False
+            return True
+
+        # Older CRDs silently prune unknown fields. Never opt callers into
+        # replacement when they explicitly depend on preserving Pod identity.
+        if policy == "Never" and (created.get("spec") or {}).get("podReplacementPolicy") != "Never":
+            raise WorkloadCreateRollbackError(
+                "Kubernetes did not retain podReplacementPolicy=Never. Upgrade the BatchSandbox CRD and controller.",
+                workload_rolled_back=rollback_batchsandbox(),
+            )
+
         if image_spec.auth:
             secret = build_image_pull_secret(
                 sandbox_id=sandbox_id,
@@ -693,18 +753,7 @@ class BatchSandboxProvider(WorkloadProvider):
                 logger.info(f"Created imagePullSecret for sandbox {sandbox_id}")
             except Exception:
                 logger.warning(f"Failed to create imagePullSecret for sandbox {sandbox_id}, rolling back BatchSandbox")
-                try:
-                    self.k8s_client.delete_custom_object(
-                        group=self.group,
-                        version=self.version,
-                        namespace=namespace,
-                        plural=self.plural,
-                        name=sandbox_id,
-                        grace_period_seconds=0,
-                        propagation_policy=self._deletion_propagation_policy(batchsandbox),
-                    )
-                except Exception as del_exc:
-                    logger.warning(f"Failed to rollback BatchSandbox {sandbox_id}: {del_exc}")
+                rollback_batchsandbox()
                 raise
 
         if egress_signing_private_pem and egress_settings is not None and egress_settings.signing_kid:
@@ -736,18 +785,7 @@ class BatchSandboxProvider(WorkloadProvider):
                         logger.warning(
                             f"Failed to cleanup imagePullSecret for sandbox {sandbox_id}: {secret_del_exc}"
                         )
-                try:
-                    self.k8s_client.delete_custom_object(
-                        group=self.group,
-                        version=self.version,
-                        namespace=namespace,
-                        plural=self.plural,
-                        name=sandbox_id,
-                        grace_period_seconds=0,
-                        propagation_policy=self._deletion_propagation_policy(batchsandbox),
-                    )
-                except Exception as del_exc:
-                    logger.warning(f"Failed to rollback BatchSandbox {sandbox_id}: {del_exc}")
+                rollback_batchsandbox()
                 raise
 
         return {
@@ -1302,7 +1340,7 @@ class BatchSandboxProvider(WorkloadProvider):
             condition.get("type") == "PodFailed"
             and condition.get("status") == "True"
             # Match the controller's terminal Pod failure reasons.
-            and condition.get("reason") in {"PodFailed", "PodDisrupted", "ContainerFailed", "InitContainerFailed"}
+            and condition.get("reason") in {"PodFailed", "PodDisrupted", "PodLost", "ContainerFailed", "InitContainerFailed"}
             for condition in conditions
         ):
             raise ValueError("Cannot resume: sandbox is not available after a terminal Pod failure")

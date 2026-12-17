@@ -86,14 +86,22 @@ spec:
           metadata:
             type: object
           spec:
+            allOf:
+            - not:
+                properties:
+                  poolRef:
+                    minLength: 1
+                required:
+                - poolRef
+                - podNamePrefix
+            - not:
+                properties:
+                  poolRef:
+                    minLength: 1
+                required:
+                - poolRef
+                - podReplacementPolicy
             description: BatchSandboxSpec defines the desired state of BatchSandbox.
-            not:
-              properties:
-                poolRef:
-                  minLength: 1
-              required:
-              - poolRef
-              - podNamePrefix
             properties:
               expireTime:
                 description: |-
@@ -118,6 +126,15 @@ spec:
                   Only supported when PoolRef is empty.
                 maxLength: 126
                 pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                type: string
+              podReplacementPolicy:
+                description: |-
+                  PodReplacementPolicy controls whether to recreate dedicated Pods that disappear
+                  after the controller records them as started. Only supported when PoolRef is
+                  empty and intended to be set at creation time. Defaults to Recreate when omitted.
+                enum:
+                - Recreate
+                - Never
                 type: string
               poolRef:
                 description: |-
@@ -245,6 +262,28 @@ spec:
                 description: Replicas is the number of actual Pods
                 format: int32
                 type: integer
+              startedPods:
+                description: |-
+                  StartedPods records started dedicated Pods in replica index order under
+                  PodReplacementPolicy Never. Cleared on pause or when leaving Never.
+                items:
+                  description: BatchSandboxStartedPod identifies a dedicated Pod observed
+                    to have started execution.
+                  properties:
+                    index:
+                      description: Index is the dedicated BatchSandbox replica index.
+                      format: int32
+                      minimum: 0
+                      type: integer
+                    uid:
+                      description: UID is the Kubernetes UID of the started Pod.
+                      minLength: 1
+                      type: string
+                  required:
+                  - index
+                  - uid
+                  type: object
+                type: array
               taskFailed:
                 description: TaskFailed is the number of Failed task
                 format: int32

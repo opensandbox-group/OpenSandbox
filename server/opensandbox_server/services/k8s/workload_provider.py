@@ -298,6 +298,11 @@ class WorkloadProvider(ABC):
                     ),
                 },
             )
+        if "kubernetes.podReplacementPolicy" in (request.extensions or {}):
+            raise ValueError(
+                f"kubernetes.podReplacementPolicy is not supported by workload provider "
+                f"'{self.__class__.__name__}'."
+            )
         return None
 
     def get_allocation(self, workload: Any) -> Optional[AllocationSummary]:

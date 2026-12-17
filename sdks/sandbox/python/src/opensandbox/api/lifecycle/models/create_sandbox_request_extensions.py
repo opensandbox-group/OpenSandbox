@@ -39,6 +39,11 @@ class CreateSandboxRequestExtensions:
     **Well-known keys**:
     - `kubernetes.podNamePrefix`: Optional DNS subdomain of up to 126 characters for dedicated BatchSandbox Pod names.
     The controller appends a stable suffix and replica index. Incompatible with `poolRef`.
+    - `kubernetes.podReplacementPolicy`: Dedicated BatchSandbox Pods only; incompatible with `poolRef`.
+      `Recreate` (default) replaces missing Pods. `Never` fails the sandbox with `PodLost`
+      instead once the controller has recorded a Pod as started. Unobserved starts,
+      provisioning retries, and intentional pause/resume are not protected.
+      Upgrade the CRDs first, then the controller, then the server and opt-in callers.
     - `access.renew.extend.seconds` (**deprecated**): Decimal integer
       string from **300** to **86400** (5 minutes to 24 hours
       inclusive). Opts the sandbox into OSEP-0009 renew-on-access and

@@ -18,6 +18,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // +kubebuilder:validation:Enum=Pending;Succeed;Pausing;Paused;Resuming;Failed;Completed
@@ -82,6 +83,15 @@ type BatchSandboxCondition struct {
 	LastTransitionTime *metav1.Time `json:"lastTransitionTime,omitempty"`
 }
 
+// BatchSandboxPodReplacementPolicy controls replacement of started dedicated Pods.
+// +kubebuilder:validation:Enum=Recreate;Never
+type BatchSandboxPodReplacementPolicy string
+
+const (
+	BatchSandboxPodReplacementPolicyRecreate BatchSandboxPodReplacementPolicy = "Recreate"
+	BatchSandboxPodReplacementPolicyNever    BatchSandboxPodReplacementPolicy = "Never"
+)
+
 // BatchSandboxSpec defines the desired state of BatchSandbox.
 type BatchSandboxSpec struct {
 	// Replicas is the number of desired replicas.
@@ -103,6 +113,11 @@ type BatchSandboxSpec struct {
 	// +kubebuilder:validation:MaxLength=126
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	PodNamePrefix string `json:"podNamePrefix,omitempty"`
+	// PodReplacementPolicy controls whether to recreate dedicated Pods that disappear
+	// after the controller records them as started. Only supported when PoolRef is
+	// empty and intended to be set at creation time. Defaults to Recreate when omitted.
+	// +optional
+	PodReplacementPolicy BatchSandboxPodReplacementPolicy `json:"podReplacementPolicy,omitempty"`
 	// +optional
 	// Template describes the pods that will be created.
 	// +kubebuilder:pruning:PreserveUnknownFields
@@ -158,6 +173,17 @@ const (
 	TaskResourcePolicyRelease TaskResourcePolicy = "Release"
 )
 
+// BatchSandboxStartedPod identifies a dedicated Pod observed to have started execution.
+type BatchSandboxStartedPod struct {
+	// Index is the dedicated BatchSandbox replica index.
+	// +kubebuilder:validation:Minimum=0
+	Index int32 `json:"index"`
+	// UID is the Kubernetes UID of the started Pod.
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MinLength=1
+	UID types.UID `json:"uid"`
+}
+
 // BatchSandboxStatus defines the observed state of BatchSandbox.
 type BatchSandboxStatus struct {
 	// ObservedGeneration is the most recent generation observed for this BatchSandbox. It corresponds to the
@@ -200,6 +226,11 @@ type BatchSandboxStatus struct {
 	// this field and remain terminal.
 	// +optional
 	FailedPodUIDs []string `json:"failedPodUIDs,omitempty"`
+
+	// StartedPods records started dedicated Pods in replica index order under
+	// PodReplacementPolicy Never. Cleared on pause or when leaving Never.
+	// +optional
+	StartedPods []BatchSandboxStartedPod `json:"startedPods,omitempty"`
 
 	// Conditions records lifecycle and operational state details.
 	// +optional

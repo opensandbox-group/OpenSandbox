@@ -1503,7 +1503,10 @@ export interface components {
              *
              *     When a Kubernetes sandbox is `Failed`, `reason` is the controller's active
              *     `PodFailed` condition reason, passed through unchanged. Examples include
-             *     `ContainerFailed`, `InitContainerFailed`, `PodFailed`, and `PodDisrupted`.
+             *     `ContainerFailed`, `InitContainerFailed`, `PodFailed`, `PodDisrupted`, and
+             *     `PodLost`. `PodLost` is terminal: a dedicated Pod recorded as started under
+             *     `kubernetes.podReplacementPolicy: Never` disappeared, began terminating,
+             *     or was replaced by a different Pod UID.
              *     Kubelet waiting reasons such as `CrashLoopBackOff` can also surface after a
              *     sandbox has been running. If no active `PodFailed` condition provides a reason,
              *     the API reports `FAILED`. Detect failures with `state == "Failed"` rather than
@@ -1945,6 +1948,11 @@ export interface components {
              *
              *     **Well-known keys**:
              *     - `kubernetes.podNamePrefix`: Optional DNS subdomain of up to 126 characters for dedicated BatchSandbox Pod names. The controller appends a stable suffix and replica index. Incompatible with `poolRef`.
+             *     - `kubernetes.podReplacementPolicy`: Dedicated BatchSandbox Pods only; incompatible with `poolRef`.
+             *       `Recreate` (default) replaces missing Pods. `Never` fails the sandbox with `PodLost`
+             *       instead once the controller has recorded a Pod as started. Unobserved starts,
+             *       provisioning retries, and intentional pause/resume are not protected.
+             *       Upgrade the CRDs first, then the controller, then the server and opt-in callers.
              *     - `access.renew.extend.seconds` (**deprecated**): Decimal integer
              *       string from **300** to **86400** (5 minutes to 24 hours
              *       inclusive). Opts the sandbox into OSEP-0009 renew-on-access and

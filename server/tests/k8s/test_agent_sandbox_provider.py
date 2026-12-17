@@ -1916,3 +1916,31 @@ class TestAgentSandboxProviderEgress:
         assert provider.create_pool_service("test-ns") is None
         assert provider.get_allocation({}) is None
         assert provider.get_allocated_pod_names({}) == []
+
+    def test_rejects_pod_replacement_policy(self, mock_k8s_client):
+        from opensandbox_server.api.schema import CreateSandboxRequest, ResourceLimits
+
+        provider = AgentSandboxProvider(mock_k8s_client)
+        request = CreateSandboxRequest(
+            image=ImageSpec(uri="python:3.11"),
+            entrypoint=["sleep", "1"],
+            resourceLimits=ResourceLimits(root={"cpu": "500m", "memory": "512Mi"}),
+            extensions={"kubernetes.podReplacementPolicy": "Never"},
+        )
+
+        with pytest.raises(ValueError, match="kubernetes.podReplacementPolicy is not supported"):
+            provider.validate_create_request(request, "test-ns")
+
+        with pytest.raises(ValueError, match="kubernetes.podReplacementPolicy is not supported"):
+            provider.create_workload(
+                sandbox_id="test-id",
+                namespace="test-ns",
+                image_spec=None,
+                entrypoint=None,
+                env={},
+                resource_limits={},
+                labels={},
+                expires_at=None,
+                execd_image="execd:latest",
+                extensions={"kubernetes.podReplacementPolicy": "Never"},
+            )

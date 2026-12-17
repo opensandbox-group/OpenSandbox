@@ -41,6 +41,10 @@ import (
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
 )
 
+func buildRuntimeView(bs *sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod) runtimeView {
+	return computeRuntimeView(bs, pods, nil, podReplacementObservation{})
+}
+
 type expiredStatusExpectation struct {
 	expectations.ResourceVersionExpectation
 }

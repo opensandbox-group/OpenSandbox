@@ -71,7 +71,10 @@ class SandboxStatus:
 
             When a Kubernetes sandbox is `Failed`, `reason` is the controller's active
             `PodFailed` condition reason, passed through unchanged. Examples include
-            `ContainerFailed`, `InitContainerFailed`, `PodFailed`, and `PodDisrupted`.
+            `ContainerFailed`, `InitContainerFailed`, `PodFailed`, `PodDisrupted`, and
+            `PodLost`. `PodLost` is terminal: a dedicated Pod recorded as started under
+            `kubernetes.podReplacementPolicy: Never` disappeared, began terminating,
+            or was replaced by a different Pod UID.
             Kubelet waiting reasons such as `CrashLoopBackOff` can also surface after a
             sandbox has been running. If no active `PodFailed` condition provides a reason,
             the API reports `FAILED`. Detect failures with `state == "Failed"` rather than

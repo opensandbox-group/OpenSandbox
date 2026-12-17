@@ -31,7 +31,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -155,6 +154,12 @@ func (r *BatchSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 	}
 
+	if isPodReplacementNever(batchSbx) {
+		if satisfied, _ := r.StatusRVExpectation.IsSatisfied(batchSbx); !satisfied {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+	}
+
 	taskStrategy := strategy.NewTaskSchedulingStrategy(batchSbx)
 
 	poolStrategy := strategy.NewPoolStrategy(batchSbx)
@@ -213,10 +218,30 @@ func (r *BatchSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to cal pod index %w", err)
 	}
-	slices.SortStableFunc(pods, utils.MultiPodSorter([]func(a, b *corev1.Pod) int{
-		utils.WithPodIndexSorter(podIndex),
-		utils.PodNameSorter,
-	}).Sort)
+	sortPods := func() {
+		slices.SortStableFunc(pods, utils.MultiPodSorter([]func(a, b *corev1.Pod) int{
+			utils.WithPodIndexSorter(podIndex),
+			utils.PodNameSorter,
+		}).Sort)
+	}
+	sortPods()
+	obs := observePodReplacement(batchSbx, pods, podIndex)
+	terminal := hasTerminalPodFailureCondition(batchSbx.Status.Conditions)
+	if len(obs.lostIndices) > 0 && (!terminal || len(batchSbx.Status.FailedPodUIDs) > 0) && r.APIReader != nil {
+		livePods, err := r.listLiveDedicatedPods(ctx, batchSbx)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		liveIndex, err := calPodIndex(poolStrategy, batchSbx, livePods)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		obs = recheckPodReplacementLiveness(batchSbx, obs, livePods, liveIndex)
+		if len(obs.lostIndices) == 0 {
+			pods, podIndex = livePods, liveIndex
+			sortPods()
+		}
+	}
 	// Normal mode owns pod lifecycle except while a sandbox is fully paused. In Paused, the
 	// snapshot-backed runtime is quiesced and pods must stay absent until resume rewrites the
 	// template images and transitions back through Resuming. Completed sandboxes skip scaling
@@ -224,16 +249,21 @@ func (r *BatchSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if !poolStrategy.IsPooledMode() &&
 		batchSbx.Status.Phase != sandboxv1alpha1.BatchSandboxPhasePaused &&
 		batchSbx.Status.Phase != sandboxv1alpha1.BatchSandboxPhaseCompleted &&
-		!hasTerminalPodFailureCondition(batchSbx.Status.Conditions) {
+		!terminal && len(obs.lostIndices) == 0 {
 		// Bounded replacement of stuck provisioning pods; scale recreates them.
-		r.recoverStuckPods(ctx, batchSbx, pods)
-		err := r.scaleBatchSandbox(ctx, batchSbx, batchSbx.Spec.Template, pods)
+		r.recoverStuckPods(ctx, batchSbx, pods, podIndex, obs)
+		err := r.scaleBatchSandbox(ctx, batchSbx, batchSbx.Spec.Template, pods, obs)
 		if err != nil {
+			if obs.enforced && !slices.Equal(obs.startedPods, batchSbx.Status.StartedPods) {
+				status := batchSbx.Status.DeepCopy()
+				status.StartedPods = obs.startedPods
+				_ = r.updateStatus(ctx, batchSbx, status)
+			}
 			return ctrl.Result{}, fmt.Errorf("failed to scale batch sandbox %w", err)
 		}
 	}
 
-	runtimeView := buildRuntimeView(batchSbx, pods)
+	runtimeView := computeRuntimeView(batchSbx, pods, podIndex, obs)
 	poolAllocationPending, err := r.applyFixedPoolCapacityCondition(ctx, batchSbx, runtimeView.status)
 	if err != nil {
 		aggErrors = append(aggErrors, err)
@@ -244,23 +274,27 @@ func (r *BatchSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	// Ensure PauseObservedGeneration is up-to-date so the status patch ACKs the
 	// current generation without requiring a dedicated API call.
-	// Skip during Resuming: a newer generation may carry a queued pause request
-	// that must remain unacknowledged until resume completes and handlePause runs.
-	if batchSbx.Status.Phase != sandboxv1alpha1.BatchSandboxPhaseResuming &&
+	// Stamping the restore UID advances generation, not resume intent. ACK
+	// that rewrite without consuming a queued pause, unless loss is terminal.
+	podLost := runtimeView.status.Phase == sandboxv1alpha1.BatchSandboxPhaseFailed &&
+		(hasPodLostCondition(runtimeView.status.Conditions) || len(obs.lostIndices) > 0)
+	restoreRewrite := obs.enforced && isResumeInFlight(batchSbx) && templateResumeSnapshotUID(batchSbx.Spec.Template) != ""
+	if (batchSbx.Status.Phase != sandboxv1alpha1.BatchSandboxPhaseResuming || restoreRewrite || podLost) &&
 		runtimeView.status.PauseObservedGeneration < batchSbx.Generation {
 		runtimeView.status.PauseObservedGeneration = batchSbx.Generation
 	}
 
-	// Completed is terminal like Paused: the runtime is gone, so task scheduling
-	// must stop and stale scheduler state must be cleared instead of re-polling
-	// (and possibly dispatching new work to an exited executor) until expireTime.
+	// Never dispatch tasks to an exited executor or a replacement Pod.
 	skipTaskScheduling := batchSbx.Status.Phase == sandboxv1alpha1.BatchSandboxPhasePaused ||
-		batchSbx.Status.Phase == sandboxv1alpha1.BatchSandboxPhaseCompleted
+		batchSbx.Status.Phase == sandboxv1alpha1.BatchSandboxPhaseCompleted || podLost || len(obs.lostIndices) > 0
 	if skipTaskScheduling {
 		r.deleteTaskScheduler(ctx, batchSbx)
 	}
 
 	if taskStrategy.NeedTaskScheduling() && !skipTaskScheduling {
+		if obs.enforced && batchSbx.Status.Phase == sandboxv1alpha1.BatchSandboxPhaseResuming {
+			pods = podsForCurrentResume(batchSbx, pods)
+		}
 		ts, err := r.reconcileTasks(ctx, batchSbx, pods)
 		if err != nil {
 			aggErrors = append(aggErrors, err)
@@ -458,6 +492,9 @@ func (r *BatchSandboxReconciler) listPods(ctx context.Context, poolStrategy stra
 		if r.APIReader == nil {
 			return nil, fmt.Errorf("uncached API reader is not configured")
 		}
+		if !poolStrategy.IsPooledMode() {
+			return r.listLiveDedicatedPods(ctx, batchSbx)
+		}
 		reader = r.APIReader
 	}
 	var ret []*corev1.Pod
@@ -495,12 +532,6 @@ func (r *BatchSandboxReconciler) listPods(ctx context.Context, poolStrategy stra
 		options := &client.ListOptions{
 			Namespace:     batchSbx.Namespace,
 			FieldSelector: fields.SelectorFromSet(fields.Set{fieldindex.IndexNameForOwnerRefUID: string(batchSbx.UID)}),
-		}
-		if batchSbx.DeletionTimestamp != nil {
-			// API reads cannot use the cache's owner index. Narrow by the label
-			// assigned at pod creation, then verify ownership below.
-			options.FieldSelector = nil
-			options.LabelSelector = labels.SelectorFromSet(labels.Set{labelBatchSandboxNameKey: batchSbx.Name})
 		}
 		if err := reader.List(ctx, podList, options); err != nil {
 			return nil, err
@@ -716,11 +747,11 @@ func applyPodLabelOverrides(batchSandbox *sandboxv1alpha1.BatchSandbox, pod *cor
 	return nil
 }
 
-func (r *BatchSandboxReconciler) scaleBatchSandbox(ctx context.Context, batchSandbox *sandboxv1alpha1.BatchSandbox, podTemplateSpec *corev1.PodTemplateSpec, pods []*corev1.Pod) error {
+func (r *BatchSandboxReconciler) scaleBatchSandbox(ctx context.Context, batchSandbox *sandboxv1alpha1.BatchSandbox,
+	podTemplateSpec *corev1.PodTemplateSpec, pods []*corev1.Pod, obs podReplacementObservation) error {
 	log := logf.FromContext(ctx)
 	indexedPodMap := map[int]*corev1.Pod{}
-	for i := range pods {
-		pod := pods[i]
+	for _, pod := range pods {
 		batchSandboxScaleExpectations.ObserveScale(controllerutils.GetControllerKey(batchSandbox), expectations.Create, pod.Name)
 		idx, err := parseIndex(pod)
 		if err != nil {
@@ -742,12 +773,10 @@ func (r *BatchSandboxReconciler) scaleBatchSandbox(ctx context.Context, batchSan
 			return nil
 		}
 	}
-	// TODO consider supply Pods if Pods is deleted unexpectedly
 	var needCreateIndex []int
-	for i := 0; i < int(*batchSandbox.Spec.Replicas); i++ {
-		_, ok := indexedPodMap[i]
-		if !ok {
-			needCreateIndex = append(needCreateIndex, i)
+	for i := range desiredDedicatedReplicas(batchSandbox) {
+		if _, ok := indexedPodMap[int(i)]; !ok && obs.startedByIndex[i] == "" {
+			needCreateIndex = append(needCreateIndex, int(i))
 		}
 	}
 	if len(needCreateIndex) > 0 {
@@ -783,6 +812,11 @@ func (r *BatchSandboxReconciler) scaleBatchSandbox(ctx context.Context, batchSan
 		pod.Labels[labelBatchSandboxNameKey] = batchSandbox.Name
 		pod.Namespace = batchSandbox.Namespace
 		pod.Name = batchSandboxPodName(batchSandbox, idx)
+		if obs.enforced {
+			if expected := templateResumeSnapshotUID(podTemplateSpec); expected != "" {
+				metav1.SetMetaDataAnnotation(&pod.ObjectMeta, resumeSnapshotUIDAnnotation, expected)
+			}
+		}
 		batchSandboxScaleExpectations.ExpectScale(controllerutils.GetControllerKey(batchSandbox), expectations.Create, pod.Name)
 		if err := r.Create(ctx, pod); err != nil {
 			batchSandboxScaleExpectations.ObserveScale(controllerutils.GetControllerKey(batchSandbox), expectations.Create, pod.Name)

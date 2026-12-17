@@ -81,6 +81,10 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 		_ = r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "SourcePodNotFound", msg)
 		return ctrl.Result{}, nil
 	}
+	if isPodReplacementNever(bs) && len(bs.Status.StartedPods) > 0 && !matchesRecordedStartedPod(bs, pod) {
+		return ctrl.Result{}, r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed,
+			"SourcePodLost", "The recorded source Pod is terminating or has been replaced")
+	}
 	workloadContract, err := snapshotcontract.ContractFromPod(pod)
 	if err != nil {
 		msg := fmt.Sprintf("invalid checkpoint contract: %v", err)

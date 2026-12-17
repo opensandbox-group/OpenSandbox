@@ -2142,6 +2142,7 @@ class TestGetSandbox:
         ("pod_condition_status", "pod_reason", "expected_reason"),
         [
             ("True", "PodDisrupted", "PodDisrupted"),
+            ("True", "PodLost", "PodLost"),
             ("True", "ContainerFailed", "ContainerFailed"),
             ("True", None, "FAILED"),
             ("False", "PodDisrupted", "FAILED"),
@@ -3106,6 +3107,89 @@ class TestCreateSandboxPvcFailureCleanup:
                     await k8s_service.create_sandbox(self._request_with_pvc())
 
         mock_cleanup.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("delete_status", [200, 404])
+    async def test_cancelled_pruned_never_sweeps_pvcs_after_provider_rollback(self, k8s_service, delete_status):
+        request = self._request_with_pvc()
+        request.extensions = {"kubernetes.podReplacementPolicy": "Never"}
+        kube = k8s_service.k8s_client
+        kube.get_pvc.return_value = None
+        kube.create_pvc.return_value = None
+        kube.create_custom_object.return_value = {"metadata": {"name": "sbx", "uid": "uid"}, "spec": {}}
+        kube.get_custom_object.side_effect = ApiException(status=503)
+        k8s_service.workload_provider = BatchSandboxProvider(kube)
+        loop = asyncio.get_running_loop()
+        deleting = asyncio.Event()
+        release = threading.Event()
+
+        def delete(**kwargs):
+            loop.call_soon_threadsafe(deleting.set)
+            if not release.wait(timeout=5):
+                raise TimeoutError("rollback was not released")
+            if delete_status == 404:
+                raise ApiException(status=404)
+
+        kube.delete_custom_object.side_effect = delete
+        with patch.object(k8s_service, "_cleanup_managed_pvcs") as cleanup:
+            creation = asyncio.create_task(k8s_service.create_sandbox(request))
+            try:
+                await asyncio.wait_for(deleting.wait(), timeout=5)
+                creation.cancel()
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(creation, timeout=5)
+            finally:
+                release.set()
+                if not creation.done():
+                    creation.cancel()
+                    await asyncio.gather(creation, return_exceptions=True)
+        kube.create_pvc.assert_called_once()
+        kube.delete_custom_object.assert_called_once()
+        kube.get_custom_object.assert_not_called()
+        cleanup.assert_called_once_with(kube.delete_custom_object.call_args.kwargs["name"])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "provider_status,service_status,cleanup_safe",
+        [(200, 503, True), (404, 503, True), (503, 200, True), (503, 503, False)],
+    )
+    async def test_pruned_never_preserves_pvcs_unless_rollback_is_safe(
+        self, k8s_service, provider_status, service_status, cleanup_safe
+    ):
+        request = self._request_with_pvc()
+        request.extensions = {"kubernetes.podReplacementPolicy": "Never"}
+        kube = k8s_service.k8s_client
+        kube.get_pvc.return_value = None
+        kube.create_pvc.return_value = None
+        kube.create_custom_object.return_value = {"metadata": {"name": "sbx", "uid": "uid"}, "spec": {}}
+        if provider_status in (200, 404):
+            kube.get_custom_object.side_effect = ApiException(status=503)
+        else:
+            kube.get_custom_object.return_value = kube.create_custom_object.return_value
+        kube.delete_custom_object.side_effect = [
+            None if status == 200 else ApiException(status=status)
+            for status in (provider_status, service_status)
+        ]
+        k8s_service.workload_provider = BatchSandboxProvider(kube)
+
+        with patch.object(k8s_service, "_cleanup_managed_pvcs") as cleanup:
+            with pytest.raises(HTTPException) as exc:
+                await k8s_service.create_sandbox(request)
+        assert exc.value.status_code == 500
+        detail = cast(dict[str, str], exc.value.detail)
+        assert detail["code"] == SandboxErrorCodes.K8S_API_ERROR
+        assert "podReplacementPolicy" in detail["message"]
+        kube.create_pvc.assert_called_once()
+        if provider_status in (200, 404):
+            kube.get_custom_object.assert_not_called()
+            kube.delete_custom_object.assert_called_once()
+        else:
+            assert kube.delete_custom_object.call_count == 2
+        if cleanup_safe:
+            cleanup.assert_called_once()
+        else:
+            cleanup.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_pvc_cleanup_runs_when_create_workload_raises_and_rollback_succeeds(
@@ -4328,7 +4412,7 @@ class TestSharedNamespaceTenantIsolation:
             self._clear_tenant(previous)
 
 
-@pytest.mark.parametrize("reason,expected_status", [("ContainerFailed", 409), ("PodDisrupted", 409), ("ErrImagePull", 202)])
+@pytest.mark.parametrize("reason,expected_status", [("ContainerFailed", 409), ("PodDisrupted", 409), ("PodLost", 409), ("ErrImagePull", 202)])
 def test_resume_failed_batchsandbox_http_response(
     k8s_service, client, auth_headers, monkeypatch, reason, expected_status
 ):

@@ -129,6 +129,7 @@ func (f fakeSchedulerTask) GetTerminatedMessage() string {
 
 type recordingTaskScheduler struct {
 	updatePodsCalls int
+	pods            []*corev1.Pod
 	scheduleCalls   int
 	stopCalls       int
 	tasks           []taskscheduler.Task
@@ -139,8 +140,9 @@ func (r *recordingTaskScheduler) Schedule() error {
 	return nil
 }
 
-func (r *recordingTaskScheduler) UpdatePods(_ []*corev1.Pod) {
+func (r *recordingTaskScheduler) UpdatePods(pods []*corev1.Pod) {
 	r.updatePodsCalls++
+	r.pods = pods
 }
 
 func (r *recordingTaskScheduler) ListTask() []taskscheduler.Task {
@@ -195,7 +197,7 @@ func TestScaleBatchSandboxRestoresMetadataLabelOverrides(t *testing.T) {
 		},
 	}
 	r := newTestReconciler(bs)
-	require.NoError(t, r.scaleBatchSandbox(context.Background(), bs, bs.Spec.Template, nil))
+	require.NoError(t, r.scaleBatchSandbox(context.Background(), bs, bs.Spec.Template, nil, podReplacementObservation{}))
 	pod := &corev1.Pod{}
 	require.NoError(t, r.Get(context.Background(), types.NamespacedName{
 		Namespace: "default", Name: "label-recreation-0",
@@ -954,7 +956,7 @@ func TestContinueResume_NormalFlow(t *testing.T) {
 	r := newTestReconciler(bs, snapshot)
 	r.ResumePullSecret = "my-pull-secret"
 
-	result, err := r.continueResume(context.Background(), bs)
+	result, _, err := r.continueResume(context.Background(), bs)
 	require.NoError(t, err)
 	assert.True(t, result.RequeueAfter > 0)
 
@@ -1010,7 +1012,7 @@ func TestContinueResume_PreservesExistingReplicas(t *testing.T) {
 	}
 	r := newTestReconciler(bs, snapshot)
 
-	result, err := r.continueResume(context.Background(), bs)
+	result, _, err := r.continueResume(context.Background(), bs)
 	require.NoError(t, err)
 	assert.True(t, result.RequeueAfter > 0)
 
@@ -1090,7 +1092,7 @@ func TestContinueResume_PoolMode(t *testing.T) {
 	}
 	r := newTestReconciler(bs, snapshot)
 
-	result, err := r.continueResume(context.Background(), bs)
+	result, _, err := r.continueResume(context.Background(), bs)
 	require.NoError(t, err)
 	assert.True(t, result.RequeueAfter > 0)
 
@@ -1168,7 +1170,7 @@ func TestContinueResume_UsesPatchedTemplateWhenCacheReturnsStaleObject(t *testin
 		StatusRVExpectation: expectations.NewResourceVersionExpectation(),
 	}
 
-	result, err := r.continueResume(context.Background(), bs)
+	result, _, err := r.continueResume(context.Background(), bs)
 	require.NoError(t, err)
 	assert.True(t, result.RequeueAfter > 0)
 	require.NotNil(t, bs.Spec.Template)
@@ -1202,7 +1204,7 @@ func TestContinueResume_SnapshotNotFound(t *testing.T) {
 	}
 	r := newTestReconciler(bs)
 
-	result, err := r.continueResume(context.Background(), bs)
+	result, _, err := r.continueResume(context.Background(), bs)
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
 
@@ -1252,7 +1254,7 @@ func TestContinueResume_SnapshotMissingButReadyPodTreatsResumeAsComplete(t *test
 	}
 	r := newTestReconciler(bs, pod)
 
-	result, err := r.continueResume(context.Background(), bs)
+	result, _, err := r.continueResume(context.Background(), bs)
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
 
@@ -1301,7 +1303,7 @@ func TestContinueResume_SnapshotNotReady(t *testing.T) {
 	}
 	r := newTestReconciler(bs, snapshot)
 
-	result, err := r.continueResume(context.Background(), bs)
+	result, _, err := r.continueResume(context.Background(), bs)
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
 
@@ -3876,7 +3878,7 @@ func TestContinueResume_QEMUMultiCycleRefreshesEmptyDirSizeLimitAndInitResources
 			current.Status.Phase = sandboxv1alpha1.BatchSandboxPhaseResuming
 			require.NoError(t, r.Status().Update(ctx, current))
 
-			res, err := r.continueResume(ctx, current)
+			res, _, err := r.continueResume(ctx, current)
 			require.NoError(t, err)
 			assert.Equal(t, time.Second, res.RequeueAfter)
 
@@ -3993,7 +3995,7 @@ func TestInjectQEMURestore_RejectsNonEmptyDirReservedVolume(t *testing.T) {
 	assert.Contains(t, err.Error(), "is not an emptyDir")
 
 	r := newTestReconciler(bs, snap)
-	res, err := r.continueResume(ctx, bs)
+	res, _, err := r.continueResume(ctx, bs)
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, res)
 
