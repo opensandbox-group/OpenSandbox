@@ -142,6 +142,11 @@ jobs:
           default_server="$(helm template opensandbox-server manifests/charts/server)"
           grep -Fq -- 'apiGroups: ["agents.x-k8s.io"]' <<<"$default_server"
           grep -Fq -- 'resources: ["serviceaccounts/token"]' <<<"$default_server"
+          grep -A1 -F -- 'resources: ["pods"]' <<<"$default_server" | grep -Fq -- '"patch"'
+
+          custom_sa_server="$(helm template opensandbox-server manifests/charts/server --set fullnameOverride=custom-osb-server)"
+          grep -Fq -- 'resourceNames: ["custom-osb-server"]' <<<"$custom_sa_server"
+          grep -A1 -F -- 'name: OPENSANDBOX_FASTPATH_CALLER_SA' <<<"$custom_sa_server" | grep -Fq -- 'value: "custom-osb-server"'
 
           # `helm upgrade --reuse-values` from a release without the rbac subtree.
           helm template opensandbox-server manifests/charts/server --set rbac=null >/dev/null
@@ -151,7 +156,7 @@ jobs:
             echo "::error::ClusterRole/ClusterRoleBinding must not render when rbac.clusterScoped=false"
             exit 1
           fi
-          grep -Fq -- 'namespace: opensandbox' <<<"$namespaced_server"
+          grep -Eq '^  namespace: opensandbox$' <<<"$namespaced_server"
 
           toml_with_ingress=$'[runtime]\ntype = "kubernetes"\nexecd_image = "execd:dev"\n\n[ingress]\nmode = "direct"\n'
           custom_ingress="$(helm template opensandbox-server manifests/charts/server \
@@ -161,12 +166,13 @@ jobs:
             exit 1
           fi
 
-          if helm template opensandbox-server manifests/charts/server \
+          if collision_err="$(helm template opensandbox-server manifests/charts/server \
             --set server.gateway.enabled=true \
-            --set-string "configToml=${toml_with_ingress}" >/dev/null 2>&1; then
+            --set-string "configToml=${toml_with_ingress}" 2>&1)"; then
             echo "::error::Expected helm template to fail when server.gateway.enabled=true and configToml defines [ingress]"
             exit 1
           fi
+          grep -Fq -- 'configToml already defines an [ingress] section' <<<"$collision_err"
 
       - name: Generate chart documentation
         working-directory: manifests

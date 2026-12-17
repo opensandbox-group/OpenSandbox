@@ -144,7 +144,7 @@ Missing table → defaults from `KubernetesRuntimeConfig`.
 | `workload_provider` | string \| omitted | `null` | **`batchsandbox`** (default) or **`agent-sandbox`**. |
 | `metadata_sync_pods` | boolean | `false` | When enabled, synchronize all accepted metadata label changes to dedicated BatchSandbox Pods and persist recreation overrides. Pooled Pods and other providers are excluded. See [Pod label updates](../docs/getting-started/configuration.md#updating-kubernetes-pod-labels-from-metadata). |
 | `batchsandbox_template_file` | string \| omitted | `null` | BatchSandbox CR YAML template path (batchsandbox only). |
-| `image_pull_policy` | string \| omitted | `"IfNotPresent"` | BatchSandbox main container pull policy (`Always`/`IfNotPresent`/`Never`). |
+| `image_pull_policy` | string \| omitted | `"IfNotPresent"` | Main sandbox container pull policy for BatchSandbox and agent-sandbox (`Always`/`IfNotPresent`/`Never`). |
 | `sandbox_create_timeout_seconds` | integer | `60` | Max wait for a new sandbox to become ready. |
 | `pool_acquisition_timeout_seconds` | integer | `30` | Max wait blocked by Pool capacity (does not extend create timeout). |
 | `sandbox_create_poll_interval_seconds` | float | `1.0` | Fallback status-check interval without informer events. |
@@ -162,7 +162,7 @@ Workloads are created by a **workload provider**; there is no `[batchsandbox]` t
 |--|------------------------|---------------|
 | Provider value | `"batchsandbox"` or omit | `"agent-sandbox"` |
 | Template file | `kubernetes.batchsandbox_template_file` | `[agent_sandbox].template_file` |
-| Image pull policy | `kubernetes.image_pull_policy` | Not used |
+| Image pull policy | `kubernetes.image_pull_policy` | `kubernetes.image_pull_policy` |
 | Extra TOML table | None | `[agent_sandbox]` required |
 
 All other `[kubernetes]` keys apply to both providers.
@@ -181,6 +181,7 @@ The kubernetes runtime also serves fsb (`fsb-`) sandboxes side by side; these fi
 | `fastpath_wait_ready_seconds` | number | `30.0` | Bounded readiness wait for DataPlaneReady after Create. |
 | `fastpath_checkpoint_timeout_seconds` | number | `120.0` | Per-RPC gRPC deadline for synchronous snapshot and pause operations. |
 | `fastpath_resource_pool` | string | `"default-pool"` | SandboxPool when `extensions.poolRef` is unset. |
+| `fastpath_caller_service_account` | string \| omitted | `null` | ServiceAccount name requested in Kubernetes `TokenRequest` for FastPath caller authentication; omitted uses `OPENSANDBOX_FASTPATH_CALLER_SA` or `"opensandbox-server"`. |
 | `template_s3_publish_secret` | string | `"sandbox-oss-credentials"` | Object-store credentials secret for server-created SandboxTemplates (`format: native`). |
 | `template_oci_publish_secret` | string \| omitted | `null` | Name of a `kubernetes.io/dockerconfigjson` Secret in each template's namespace, used as `output.publishSecretRef` for `format: overlaybd` SandboxTemplate builds (fast-sandbox OCI publication). Required when creating overlaybd templates; native templates keep using `template_s3_publish_secret`. See [OCI templates](../docs/guides/oci-templates.md) for setup. |
 | `template_mitm_ca_secret` | string \| omitted | `null` | Secret holding the pinned cluster MITM CA certificate (OSEP-0022). When set, server-created SandboxTemplates bake `spec.egressMitmCertificate` from it (certificate entry only, never the private key); unset keeps templates CA-free. The Secret must exist in each template's namespace (ops-runbook distribution); a missed copy fails the build observably. |
@@ -265,7 +266,7 @@ url = "http://proxy.example.com:3128"
 - Supported runtimes: Docker (`docker.network_mode = "bridge"`, `docker.drop_capabilities` dropping `NET_ADMIN` and `NET_RAW`) and Kubernetes non-pooled (`BatchSandbox` template mode and `AgentSandbox`). Requires `egress.image`, `upstream_proxy.url` and `upstream_proxy.authorization`; gVisor, Kubernetes pool mode (`extensions.poolRef`), Windows profile, pod templates enabling `shareProcessNamespace`/`hostPID`/`hostNetwork`/`privileged`/`NET_ADMIN`/`NET_RAW`, and Fast Sandbox are rejected.
 - Pre-workload enforcement: Docker waits for `/healthz` before starting the sandbox container; Kubernetes installs a bootstrap default-deny nftables fence in an `egress-init` initContainer before workload containers start, which the egress sidecar atomically replaces once initialized.
 - The sidecar reports ready only while the gateway is reachable, so creation fails if the gateway is not reachable within `readiness_timeout_seconds` (Docker) or `sandbox_create_timeout_seconds` (Kubernetes).
-- Creates with `networkPolicy`, `credentialProxy`, or env `OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT` / `_SSL_INSECURE` return `400`, as do `PUT`/`PATCH /sandboxes/{id}/networkpolicy`.
+- Creates with `networkPolicy`, `credentialProxy`, or env `OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT` / `_SSL_INSECURE` return `400`, as do all `/sandboxes/{id}/networkpolicy` (`GET`/`PUT`/`PATCH`/`DELETE`) and `/sandboxes/{id}/credential-vault*` operations.
 - Guide: [`docs/guides/egress-forward-mode.md`](../docs/guides/egress-forward-mode.md).
 
 **Runtime notes:** Docker — `networkPolicy` requires `docker.network_mode = "bridge"`; raise `readiness_timeout_seconds` if the sidecar starts slowly. Kubernetes — set `requests`/`limits` when namespace `LimitRange` defaults are too large. Sidecar behavior: [`components/egress/README.md`](../components/egress/README.md).

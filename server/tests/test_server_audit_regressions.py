@@ -1072,3 +1072,103 @@ def test_config_unknown_toml_warning_secret_repr_cors_and_idle_pause_namespaces(
     )
     monkeypatch.setattr(server_main, "app_config", k8s_explicit_ns)
     assert server_main._idle_pause_namespaces() == ["shared-fast", "ns-alpha", "ns-beta"]
+
+
+@pytest.mark.asyncio
+async def test_helm_pods_patch_rbac_socks_env_isolation_secret_repr_and_caller_sa(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+    import yaml
+
+    from opensandbox_server import main as server_main
+    from opensandbox_server.config import SecureAccessConfig, SecureAccessKey
+    from opensandbox_server.integrations.idle_pause.probe import ActivityProber
+    from opensandbox_server.services.fast_sandbox.auth import (
+        CALLER_SA_ENV_VAR,
+        DEFAULT_SERVER_CALLER_SA,
+    )
+
+    # F-1: Helm chart workload rules must retain "patch" on "pods" for metadata_sync_pods=true.
+    helpers_tpl = (
+        Path(__file__).resolve().parents[2]
+        / "manifests"
+        / "charts"
+        / "server"
+        / "templates"
+        / "_helpers.tpl"
+    ).read_text(encoding="utf-8")
+    _, after_def = helpers_tpl.split('{{- define "opensandbox-server.rbac.workloadRules" }}\n', 1)
+    rules_yaml, _ = after_def.split("\n{{- end }}", 1)
+    parsed_rules = yaml.safe_load(rules_yaml)
+    pods_rule = next(
+        rule for rule in parsed_rules if rule.get("apiGroups") == [""] and rule.get("resources") == ["pods"]
+    )
+    assert set(pods_rule["verbs"]) == {"get", "list", "patch"}
+
+    # F-2: Internal reverse-proxy and idle-pause prober must ignore ALL_PROXY=socks5://...
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:1080")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+
+    prober = ActivityProber(endpoint_builder=lambda _ns, _id, _port: Endpoint(endpoint="127.0.0.1:8080"))
+    try:
+        assert prober._client._trust_env is False
+    finally:
+        await prober._client.aclose()
+
+    monkeypatch.setattr(server_main, "api_key_confirm", lambda **_kw: None)
+    monkeypatch.setattr(server_main, "tenant_provider", None)
+    monkeypatch.setattr(server_main, "setup_otel_metrics", lambda *_a, **_kw: None)
+    monkeypatch.setattr(server_main, "setup_otel_tracing", lambda *_a, **_kw: None)
+    monkeypatch.setattr(server_main, "shutdown_otel_metrics", lambda *_a, **_kw: None)
+    monkeypatch.setattr(server_main, "shutdown_otel_tracing", lambda *_a, **_kw: None)
+    monkeypatch.setattr(server_main, "require_extension_service", lambda *_a, **_kw: MagicMock())
+    monkeypatch.setattr(
+        server_main,
+        "start_renew_intent_consumer",
+        AsyncMock(return_value=None),
+    )
+
+    prev_http_client = getattr(server_main.app.state, "http_client", None)
+    try:
+        async with server_main.lifespan(server_main.app):
+            assert server_main.app.state.http_client._trust_env is False
+    finally:
+        server_main.app.state.http_client = prev_http_client
+
+    # S-1: SecureAccessKey.key and TenantsConfig.auth_token must not leak in repr(AppConfig).
+    secret_b64 = base64.b64encode(b"super-secret-signing-key-bytes!!").decode("ascii")
+    sec_cfg = AppConfig(
+        runtime=RuntimeConfig(type="kubernetes", execd_image="execd:dev"),
+        tenants=TenantsConfig(
+            provider="http",
+            endpoint="https://tenants.internal/v1",
+            auth_header="Authorization",
+            auth_token="Bearer top-secret-tenant-token",
+        ),
+        ingress=IngressConfig(
+            mode=INGRESS_MODE_GATEWAY,
+            gateway=GatewayConfig(
+                address="gateway.opensandbox.io",
+                route=GatewayRouteModeConfig(mode=GATEWAY_ROUTE_MODE_URI),
+            ),
+            secure_access=SecureAccessConfig(
+                active_key="a",
+                keys=[SecureAccessKey(key_id="a", key=secret_b64)],
+            ),
+        ),
+    )
+    sec_repr = repr(sec_cfg)
+    assert secret_b64 not in sec_repr
+    assert "top-secret-tenant-token" not in sec_repr
+
+    # S-1: TokenSource caller ServiceAccount resolution order (explicit > env > default).
+    monkeypatch.delenv(CALLER_SA_ENV_VAR, raising=False)
+    assert TokenSource(MagicMock(), "ns-a")._service_account == DEFAULT_SERVER_CALLER_SA
+
+    monkeypatch.setenv(CALLER_SA_ENV_VAR, "custom-release-sa")
+    assert TokenSource(MagicMock(), "ns-a")._service_account == "custom-release-sa"
+    assert TokenSource(MagicMock(), "ns-a", "explicit-sa")._service_account == "explicit-sa"
+    with pytest.raises(ValueError, match="ServiceAccount"):
+        TokenSource(MagicMock(), "ns-a", "   ")

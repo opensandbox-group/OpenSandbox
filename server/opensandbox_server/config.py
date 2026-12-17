@@ -401,6 +401,7 @@ class SecureAccessKey(BaseModel):
     key: str = Field(
         ...,
         min_length=1,
+        repr=False,
         description="Base64-encoded signing key secret bytes.",
     )
 
@@ -887,6 +888,14 @@ class KubernetesRuntimeConfig(BaseModel):
     fastpath_resource_pool: str = Field(
         default="default-pool",
         description="Default fast-sandbox SandboxPool when extensions.poolRef is unset.",
+    )
+    fastpath_caller_service_account: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "ServiceAccount name requested via Kubernetes TokenRequest for FastPath "
+            "caller authentication. Defaults to OPENSANDBOX_FASTPATH_CALLER_SA or 'opensandbox-server'."
+        ),
     )
     template_s3_publish_secret: str = Field(
         default="sandbox-oss-credentials",
@@ -1906,6 +1915,7 @@ class TenantsConfig(BaseModel):
     )
     auth_token: Optional[str] = Field(
         default=None,
+        repr=False,
         description="Optional token value for provider-level authentication to HTTP endpoint.",
     )
 
