@@ -343,6 +343,22 @@ export interface SandboxCreateFromTemplateOptions {
   healthCheckPollingInterval?: number;
 }
 
+async function resolveCreatedEndpoint(
+  sandboxes: Sandboxes,
+  sandboxId: SandboxId,
+  useServerProxy: boolean,
+  opts: SandboxCreateOptions | SandboxCreateFromTemplateOptions,
+) {
+  const budget = new ReadinessBudget(opts.readyTimeoutSeconds ?? DEFAULT_READY_TIMEOUT_SECONDS, opts.signal);
+  const interval = opts.skipHealthCheck
+    ? DEFAULT_HEALTH_CHECK_POLLING_INTERVAL_MILLIS
+    : opts.healthCheckPollingInterval ?? DEFAULT_HEALTH_CHECK_POLLING_INTERVAL_MILLIS;
+  const endpoint = await budget.endpoint(signal => sandboxes.getSandboxEndpoint(
+    sandboxId, DEFAULT_EXECD_PORT, useServerProxy, signal,
+  ), interval);
+  return { endpoint, budget, interval };
+}
+
 function throwIfAborted(signal?: AbortSignal): void {
   signal?.throwIfAborted();
 }
@@ -361,10 +377,7 @@ function toImageSpec(
  * Template-backed sandboxes (origin `template`) have no sandbox-side egress
  * sidecar: policy operations go through the lifecycle control plane, and the
  * egress sidecar endpoint is never resolved. For any other origin the
- * sandbox-side egress sidecar endpoint is resolved and used; when a
- * `ReadinessBudget` is supplied (connect/resume), the lookup shares the execd
- * endpoint's budget so transient failures are retried within the remaining
- * `readyTimeoutSeconds`.
+ * sandbox-side egress lookup shares the execd endpoint's readiness budget.
  */
 async function resolveEgressStack(
   adapterFactory: AdapterFactory,
@@ -373,9 +386,8 @@ async function resolveEgressStack(
   lifecycleBaseUrl: string,
   sandboxId: SandboxId,
   endpointOrigin: string | undefined,
-  budget?: ReadinessBudget,
-  interval?: number,
-  signal?: AbortSignal,
+  budget: ReadinessBudget,
+  interval: number,
 ): Promise<{ egress: Egress; credentialVault?: CredentialVault; origin: SandboxOrigin }> {
   if (endpointOrigin === SandboxOrigin.TEMPLATE) {
     const stack = adapterFactory.createNetworkPolicyStack?.({
@@ -396,15 +408,9 @@ async function resolveEgressStack(
       origin: SandboxOrigin.TEMPLATE,
     };
   }
-  const fetchEgressEndpoint = (fetchSignal?: AbortSignal) => sandboxes.getSandboxEndpoint(
-    sandboxId,
-    DEFAULT_EGRESS_PORT,
-    connectionConfig.useServerProxy,
-    fetchSignal,
-  );
-  const egressEndpoint = budget && interval !== undefined
-    ? await budget.endpoint(fetchEgressEndpoint, interval)
-    : await fetchEgressEndpoint(signal);
+  const egressEndpoint = await budget.endpoint(signal => sandboxes.getSandboxEndpoint(
+    sandboxId, DEFAULT_EGRESS_PORT, connectionConfig.useServerProxy, signal,
+  ), interval);
   const stack = adapterFactory.createEgressStack({
     connectionConfig,
     egressBaseUrl: `${connectionConfig.protocol}://${egressEndpoint.endpoint}`,
@@ -655,11 +661,8 @@ export class Sandbox {
       const created = await sandboxes.createSandbox(req, opts.signal);
       sandboxId = created.id as SandboxId;
 
-      const endpoint = await sandboxes.getSandboxEndpoint(
-        sandboxId,
-        DEFAULT_EXECD_PORT,
-        connectionConfig.useServerProxy,
-        opts.signal,
+      const { endpoint, budget, interval } = await resolveCreatedEndpoint(
+        sandboxes, sandboxId, connectionConfig.useServerProxy, opts,
       );
       const execdBaseUrl = `${connectionConfig.protocol}://${endpoint.endpoint}`;
 
@@ -674,9 +677,8 @@ export class Sandbox {
         lifecycleBaseUrl,
         sandboxId,
         endpoint.origin,
-        undefined,
-        undefined,
-        opts.signal,
+        budget,
+        interval,
       );
 
       const execdStack =
@@ -708,15 +710,7 @@ export class Sandbox {
       });
 
       if (!(opts.skipHealthCheck ?? false)) {
-        await sbx.waitUntilReady({
-          readyTimeoutSeconds:
-            opts.readyTimeoutSeconds ?? DEFAULT_READY_TIMEOUT_SECONDS,
-          pollingIntervalMillis:
-            opts.healthCheckPollingInterval ??
-            DEFAULT_HEALTH_CHECK_POLLING_INTERVAL_MILLIS,
-          healthCheck: opts.healthCheck,
-          signal: opts.signal,
-        });
+        await sbx.checkReadiness(budget, interval, opts.healthCheck);
       }
 
       reportSandboxCreateMetric(connectionConfig, {
@@ -841,11 +835,8 @@ export class Sandbox {
       const created = await sandboxes.createSandboxFromTemplate(req, opts.signal);
       sandboxId = created.id as SandboxId;
 
-      const endpoint = await sandboxes.getSandboxEndpoint(
-        sandboxId,
-        DEFAULT_EXECD_PORT,
-        connectionConfig.useServerProxy,
-        opts.signal,
+      const { endpoint, budget, interval } = await resolveCreatedEndpoint(
+        sandboxes, sandboxId, connectionConfig.useServerProxy, opts,
       );
       const execdBaseUrl = `${connectionConfig.protocol}://${endpoint.endpoint}`;
 
@@ -858,9 +849,8 @@ export class Sandbox {
         lifecycleBaseUrl,
         sandboxId,
         SandboxOrigin.TEMPLATE,
-        undefined,
-        undefined,
-        opts.signal,
+        budget,
+        interval,
       );
 
       const execdStack =
@@ -892,15 +882,7 @@ export class Sandbox {
       });
 
       if (!(opts.skipHealthCheck ?? false)) {
-        await sbx.waitUntilReady({
-          readyTimeoutSeconds:
-            opts.readyTimeoutSeconds ?? DEFAULT_READY_TIMEOUT_SECONDS,
-          pollingIntervalMillis:
-            opts.healthCheckPollingInterval ??
-            DEFAULT_HEALTH_CHECK_POLLING_INTERVAL_MILLIS,
-          healthCheck: opts.healthCheck,
-          signal: opts.signal,
-        });
+        await sbx.checkReadiness(budget, interval, opts.healthCheck);
       }
 
       reportSandboxCreateMetric(connectionConfig, {
@@ -995,12 +977,8 @@ export class Sandbox {
         lifecycleBaseUrl,
         opts.sandboxId,
         endpoint.origin,
-        // Same readiness budget as the execd lookup: transient 404
-        // POD_IP_NOT_AVAILABLE is retried and slow lookups stay bounded by
-        // the remaining readyTimeoutSeconds.
         budget,
         interval,
-        opts.signal,
       );
 
       const execdStack =

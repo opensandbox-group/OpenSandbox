@@ -58,6 +58,57 @@ for (const result of [true, false, new Error("late custom failure")]) {
   });
 }
 
+function createOptions(calls, resolve) {
+  const opts = options(resolve, { readyTimeoutSeconds: 2 });
+  const create = async () => {
+    calls.push("create");
+    return { id: "sb" };
+  };
+  opts.adapterFactory.createLifecycleStack = () => ({
+    sandboxes: {
+      createSandbox: create,
+      createSandboxFromTemplate: create,
+      getSandboxEndpoint: resolve,
+      deleteSandbox: async id => calls.push(`delete ${id}`),
+    },
+  });
+  opts.adapterFactory.createNetworkPolicyStack = () => ({});
+  return opts;
+}
+
+for (const template of [false, true]) {
+  test(`${template ? "createFromTemplate" : "create"} retries only the unpublished endpoint`, async () => {
+    const calls = [];
+    const opts = createOptions(calls, async (_, port) => {
+      const firstLookup = !calls.includes(port);
+      calls.push(port);
+      if (firstLookup) throw unavailable();
+      return { endpoint: "localhost:44772", headers: { token: "new" } };
+    });
+    const sb = template
+      ? await Sandbox.createFromTemplate({ ...opts, templateId: "tpl", timeoutSeconds: 60 })
+      : await Sandbox.create({ ...opts, image: "ubuntu" });
+    await sb.close();
+    assert.deepEqual(calls, template ? ["create", 44772, 44772] : ["create", 44772, 44772, 18080, 18080]);
+  });
+}
+
+test("create cleans up once when egress exceeds the remaining endpoint budget", async (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const calls = [];
+  const opts = createOptions(calls, async (_, port) => {
+    calls.push(port);
+    now += 60;
+    return { endpoint: "localhost:44772", headers: { token: "new" } };
+  });
+  await assert.rejects(
+    Sandbox.create({ ...opts, image: "ubuntu", readyTimeoutSeconds: 0.1, skipHealthCheck: true }),
+    SandboxReadyTimeoutException,
+  );
+  assert.deepEqual(calls, ["create", 44772, 18080, "delete sb"]);
+});
+
 test("connect/resume retry only unresolved endpoint and keep fresh headers", async () => {
   for (const resume of [false, true]) {
     const calls = [];
