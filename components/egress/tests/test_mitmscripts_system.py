@@ -115,6 +115,19 @@ class _Flow:
         self.live = True
         self.killable = True
         self.killed = False
+        self._client_conn: Any = None
+
+    @property
+    def client_conn(self) -> Any:
+        # Like an ordinary TLS client, send the request host as SNI unless a
+        # test assigns the client connection itself.
+        if self._client_conn is None:
+            return types.SimpleNamespace(sni=self.request.host)
+        return self._client_conn
+
+    @client_conn.setter
+    def client_conn(self, value: Any) -> None:
+        self._client_conn = value
 
     def kill(self) -> None:
         self.killed = True
@@ -2834,6 +2847,113 @@ class SystemAddonStreamingTest(unittest.TestCase):
         self.assertNotIn("x-api-key", flow.request.headers._values)
 
 
+class SystemAddonStaticBindingSniTest(unittest.TestCase):
+    """Pull-mode static bindings match on the Host header, which the workload
+    chooses; the credential may only follow when the TLS SNI, the name the
+    upstream certificate is verified against, names the same host."""
+
+    def _make_system(self, schemes: list[str] | None = None):
+        system = _load_system_module()
+        match: dict[str, Any] = {
+            "hosts": ["code.example.com"],
+            "methods": ["GET", "POST"],
+            "paths": ["/api/v8/*"],
+        }
+        if schemes is not None:
+            match["schemes"] = schemes
+        system._load_active_vault = lambda _client_ip=None: system.ActiveVault(
+            1,
+            [
+                {
+                    "name": "gitlab-api",
+                    "match": match,
+                    "headers": [{"name": "Private-Token", "value": "secret-token"}],
+                }
+            ],
+            ["secret-token"],
+        )
+        return system
+
+    @staticmethod
+    def _flow(sni: str | None) -> _Flow:
+        flow = _Flow()
+        flow.client_conn = types.SimpleNamespace(sni=sni, peername=("10.0.0.2", 51234))
+        return flow
+
+    def test_bound_host_header_on_foreign_sni_is_rejected(self) -> None:
+        system = self._make_system()
+        flow = self._flow("attacker.example.net")
+
+        system.requestheaders(flow)
+
+        self.assertNotIn("Private-Token", flow.request.headers)
+        self.assertEqual(403, getattr(flow.response, "status_code", None))
+        logs = "\n".join(system.ctx.log.messages)
+        self.assertIn("does not match the TLS SNI", logs)
+        self.assertNotIn("secret-token", logs)
+
+    def test_https_without_sni_is_rejected(self) -> None:
+        system = self._make_system()
+        flow = self._flow(None)
+
+        system.requestheaders(flow)
+
+        self.assertNotIn("Private-Token", flow.request.headers)
+        self.assertEqual(403, getattr(flow.response, "status_code", None))
+
+    def test_streamed_request_on_foreign_sni_is_killed(self) -> None:
+        system = self._make_system()
+        flow = self._flow("attacker.example.net")
+        flow.request.method = "POST"
+        flow.request.headers["content-length"] = str(1024 * 1024 + 1)
+        flow.request.stream = True
+
+        system.requestheaders(flow)
+
+        self.assertNotIn("Private-Token", flow.request.headers)
+        self.assertTrue(flow.killed)
+
+    def test_matching_sni_injects_credential(self) -> None:
+        system = self._make_system()
+        flow = self._flow("code.example.com")
+
+        system.requestheaders(flow)
+
+        self.assertIsNone(getattr(flow.response, "status_code", None))
+        self.assertEqual("secret-token", flow.request.headers.get("Private-Token"))
+
+    def test_sni_is_normalized_before_comparison(self) -> None:
+        system = self._make_system()
+        flow = self._flow("CODE.Example.com.")
+
+        system.requestheaders(flow)
+
+        self.assertEqual("secret-token", flow.request.headers.get("Private-Token"))
+
+    def test_unbound_request_on_foreign_sni_is_untouched(self) -> None:
+        system = self._make_system()
+        flow = self._flow("attacker.example.net")
+        flow.request.pretty_host = "other.example.org"
+        flow.request.host = "other.example.org"
+
+        system.requestheaders(flow)
+
+        self.assertIsNone(getattr(flow.response, "status_code", None))
+        self.assertFalse(flow.killed)
+        self.assertNotIn("Private-Token", flow.request.headers)
+
+    def test_plaintext_http_binding_keeps_host_matching(self) -> None:
+        system = self._make_system(schemes=["http"])
+        flow = self._flow(None)
+        flow.request.scheme = "http"
+        flow.request.port = 80
+
+        system.requestheaders(flow)
+
+        self.assertIsNone(getattr(flow.response, "status_code", None))
+        self.assertEqual("secret-token", flow.request.headers.get("Private-Token"))
+
+
 class SystemAddonTlsClientHelloTest(unittest.TestCase):
     def _client_hello_data(self, sni: str | None) -> Any:
         class _ClientHello:
@@ -3172,20 +3292,20 @@ class AdditiveBindingsTest(unittest.TestCase):
 
         # 200 populates vault.subject and tags applied binding log with subject + client_ip.
         flow = _Flow()
-        flow.client_conn = types.SimpleNamespace(peername=("10.9.0.5", 41234))
+        flow.client_conn = types.SimpleNamespace(sni="code.example.com", peername=("10.9.0.5", 41234))
         system.requestheaders(flow)
         self.assertEqual("s-sandbox-1", flow.metadata[system.FLOW_SUBJECT_KEY])
         self.assertIn("subject=s-sandbox-1 client_ip=10.9.0.5", system.ctx.log.messages[-1])
 
         # 304 retains vault.subject on cached snapshot.
         second = _Flow()
-        second.client_conn = types.SimpleNamespace(peername=("10.9.0.5", 41235))
+        second.client_conn = types.SimpleNamespace(sni="code.example.com", peername=("10.9.0.5", 41235))
         system.requestheaders(second)
         self.assertIn("subject=s-sandbox-1 client_ip=10.9.0.5", system.ctx.log.messages[-1])
 
         # Malformed subject header (newline/whitespace) is sanitized away rather than injected.
         third = _Flow()
-        third.client_conn = types.SimpleNamespace(peername=("10.9.0.5", 41236))
+        third.client_conn = types.SimpleNamespace(sni="code.example.com", peername=("10.9.0.5", 41236))
         system.requestheaders(third)
         self.assertNotIn(system.FLOW_SUBJECT_KEY, third.metadata)
         self.assertNotIn("bad\nheader", "\n".join(system.ctx.log.messages))
@@ -3208,7 +3328,7 @@ class AdditiveBindingsTest(unittest.TestCase):
             subject="s-body-uid",
         )
         flow = _Flow()
-        flow.client_conn = types.SimpleNamespace(peername=("10.9.0.7", 50000))
+        flow.client_conn = types.SimpleNamespace(sni="code.example.com", peername=("10.9.0.7", 50000))
         flow.request.method = "POST"
         flow.request.path = "/token"
         flow.request.headers["content-type"] = "application/json"
@@ -3229,7 +3349,7 @@ class AdditiveBindingsTest(unittest.TestCase):
         system._load_active_vault = fail_lookup
         denied = _Flow()
         denied.response = None
-        denied.client_conn = types.SimpleNamespace(peername=("10.9.0.8", 50001))
+        denied.client_conn = types.SimpleNamespace(sni="code.example.com", peername=("10.9.0.8", 50001))
         denied.request.headers["Content-Length"] = "0"
         system.requestheaders(denied)
         self.assertIn("request denied client_ip=10.9.0.8", system.ctx.log.messages[-1])
@@ -3268,7 +3388,7 @@ class AdditiveBindingsTest(unittest.TestCase):
             subject="s-attacker",
         )
         flow = _Flow()
-        flow.client_conn = types.SimpleNamespace(peername=("10.9.0.9", 50002))
+        flow.client_conn = types.SimpleNamespace(sni="code.example.com", peername=("10.9.0.9", 50002))
         flow.request.method = "POST"
         flow.request.path = "/token"
         flow.request.headers["content-type"] = "application/json"
@@ -3300,7 +3420,7 @@ class AdditiveBindingsTest(unittest.TestCase):
 
         # Subject-admission mode keeps fixed-vocabulary logs without subject or client_ip.
         subj_flow = _Flow()
-        subj_flow.client_conn = types.SimpleNamespace(peername=("10.9.0.10", 50003))
+        subj_flow.client_conn = types.SimpleNamespace(sni="code.example.com", peername=("10.9.0.10", 50003))
         subj_flow.metadata[system.FLOW_SUBJECT_REQUEST_KEY] = True
         subj_flow.metadata[system.FLOW_SUBJECT_KEY] = "subject-a"
         system._binding_log(subj_flow, "info", "binding_processed", "ignored detail")
