@@ -305,7 +305,7 @@ func (p *Proxy) serveWithDialRetry(
 		}
 		interceptDialRetry = func(req *http.Request, err error) bool {
 			config := fastPathDialConfigFromContext(req.Context())
-			if !config.isPreConnectDialFailure() || sw.written || req.Context().Err() != nil {
+			if !config.isPreConnectDialFailure(err) || sw.written || req.Context().Err() != nil {
 				return false
 			}
 			if bodyTracker != nil && bodyTracker.didRead.Load() {
@@ -368,6 +368,9 @@ func (p *Proxy) finishWakeReplay(
 	p.serve(sw, r, target, host.info, sw.setOutcome, nil)
 }
 
+// bodyReadTracker detects whether attempt 1 read any bytes and suppresses
+// Close so the underlying server request body stays reusable across a single
+// pre-connect dial retry without relying on ReverseProxy's noopCloseReader.
 type bodyReadTracker struct {
 	io.ReadCloser
 	didRead atomic.Bool
@@ -376,6 +379,10 @@ type bodyReadTracker struct {
 func (b *bodyReadTracker) Read(p []byte) (int, error) {
 	b.didRead.Store(true)
 	return b.ReadCloser.Read(p)
+}
+
+func (*bodyReadTracker) Close() error {
+	return nil
 }
 
 func clearUpstreamHeaders(header http.Header, info *sandbox.EndpointInfo) {

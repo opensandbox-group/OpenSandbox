@@ -19,6 +19,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,12 +36,21 @@ type fastPathDialConfig struct {
 	onError       func(error)
 	notified      atomic.Bool
 	dialSucceeded atomic.Bool
+	connAcquired  atomic.Bool
 	dialErrMu     sync.Mutex
 	dialErr       error
 }
 
 func withFastPathDialConfig(ctx context.Context, config *fastPathDialConfig) context.Context {
-	return context.WithValue(ctx, fastPathDialConfigKey{}, config)
+	ctx = context.WithValue(ctx, fastPathDialConfigKey{}, config)
+	if config == nil {
+		return ctx
+	}
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) {
+			config.markConnAcquired()
+		},
+	})
 }
 
 func fastPathDialConfigFromContext(ctx context.Context) *fastPathDialConfig {
@@ -61,6 +71,12 @@ func (config *fastPathDialConfig) alreadyNotified() bool {
 	return config != nil && config.notified.Load()
 }
 
+func (config *fastPathDialConfig) markConnAcquired() {
+	if config != nil {
+		config.connAcquired.Store(true)
+	}
+}
+
 func (config *fastPathDialConfig) recordDialError(err error) {
 	if config == nil || err == nil || errors.Is(err, context.Canceled) {
 		return
@@ -72,16 +88,16 @@ func (config *fastPathDialConfig) recordDialError(err error) {
 	config.dialErrMu.Unlock()
 }
 
-// isPreConnectDialFailure reports whether TCP dial failed without any upstream
-// connection being established for this request attempt.
-func (config *fastPathDialConfig) isPreConnectDialFailure() bool {
-	if config == nil || config.dialSucceeded.Load() {
+// isPreConnectDialFailure reports whether roundTripErr came from a failed TCP
+// dial without this request ever acquiring a new or pooled upstream connection.
+func (config *fastPathDialConfig) isPreConnectDialFailure(roundTripErr error) bool {
+	if config == nil || roundTripErr == nil || config.dialSucceeded.Load() || config.connAcquired.Load() {
 		return false
 	}
 	config.dialErrMu.Lock()
-	err := config.dialErr
+	dialErr := config.dialErr
 	config.dialErrMu.Unlock()
-	return err != nil
+	return dialErr != nil && errors.Is(roundTripErr, dialErr)
 }
 
 func wrapFastPathDialContext(next func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
