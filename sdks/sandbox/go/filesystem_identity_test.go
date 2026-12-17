@@ -19,6 +19,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sync"
 	"testing"
 )
@@ -191,8 +192,8 @@ func TestFilesWithIdentityWatchesThroughIdentityRoute(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 2 {
-		t.Errorf("events = %v", events)
+	if want := []FilesystemEventType{FilesystemEventInit, FilesystemEventRemove}; !reflect.DeepEqual(events, want) {
+		t.Errorf("events = %v, want %v", events, want)
 	}
 	if path := <-paths; path != "/v1/filesystem/1001/2000/files/watch" {
 		t.Errorf("watch path = %s", path)
