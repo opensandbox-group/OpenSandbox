@@ -81,7 +81,7 @@ class SandboxService(ABC):
             if infos:
                 addr = infos[0][4][0]
                 if addr:
-                    return addr
+                    return str(addr)
         except OSError:
             pass
 

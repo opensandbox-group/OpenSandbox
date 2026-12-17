@@ -46,6 +46,7 @@ import logging
 import math
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional
 
@@ -66,11 +67,16 @@ class HTTPTenantProviderConfig:
     auth_token: Optional[str] = None
 
 
+_MAX_CACHED_KEYS = 10_000
+_STALE_RETRY_COOLDOWN_SECONDS = 2.0
+
+
 @dataclass
 class _CacheEntry:
     tenant: TenantEntry
     fetched_at: float
     ttl: float
+    retry_after: float = 0.0
 
 
 class _FlightEvent(threading.Event):
@@ -91,7 +97,7 @@ class HTTPTenantProvider:
     def __init__(self, config: HTTPTenantProviderConfig) -> None:
         self._config = config
         self._lock = threading.Lock()
-        self._cache: Dict[str, _CacheEntry] = {}
+        self._cache: "OrderedDict[str, _CacheEntry]" = OrderedDict()
         self._inflight: Dict[str, _FlightEvent] = {}
         self._ready = False
         self._callbacks: List[Callable[[List[TenantEntry]], None]] = []
@@ -102,17 +108,36 @@ class HTTPTenantProvider:
         """The HTTP provider only knows tenants seen in prior per-key lookups."""
         return False
 
+    def lookup_cached(self, api_key: str) -> tuple[bool, Optional[TenantEntry]]:
+        """Fast non-blocking cache check: returns (True, tenant) when fresh or in stale cooldown."""
+        now = time.monotonic()
+        with self._lock:
+            cached = self._cache.get(api_key)
+            if cached is None:
+                return False, None
+            age = now - cached.fetched_at
+            if age <= cached.ttl or (
+                now < cached.retry_after and age <= cached.ttl + self._config.max_stale_seconds
+            ):
+                self._cache.move_to_end(api_key)
+                return True, cached.tenant
+            return False, None
+
     def lookup(self, api_key: str) -> Optional[TenantEntry]:
         now = time.monotonic()
 
         with self._lock:
             cached = self._cache.get(api_key)
+            if cached is not None:
+                age = now - cached.fetched_at
+                if age <= cached.ttl or (
+                    now < cached.retry_after and age <= cached.ttl + self._config.max_stale_seconds
+                ):
+                    self._cache.move_to_end(api_key)
+                    return cached.tenant
 
         if cached is not None:
             age = now - cached.fetched_at
-            if age <= cached.ttl:
-                return cached.tenant
-
             # TTL expired — sync refresh
             try:
                 return self._fetch_and_cache(api_key, now)
@@ -122,10 +147,19 @@ class HTTPTenantProvider:
                 return None
             except Exception:
                 if age > cached.ttl + self._config.max_stale_seconds:
+                    with self._lock:
+                        self._cache.pop(api_key, None)
                     raise TenantProviderUnavailable(
                         f"HTTP tenant endpoint unreachable and cache stale "
                         f"beyond {self._config.max_stale_seconds}s"
                     )
+                with self._lock:
+                    current = self._cache.get(api_key)
+                    if current is not None:
+                        current.retry_after = time.monotonic() + min(
+                            _STALE_RETRY_COOLDOWN_SECONDS,
+                            max(0.0, self._config.max_stale_seconds),
+                        )
                 logger.warning(
                     f"HTTP tenant fetch failed, serving stale entry (age={age:.1f}s)"
                 )
@@ -140,10 +174,17 @@ class HTTPTenantProvider:
             raise TenantProviderUnavailable(f"HTTP tenant endpoint unreachable: {e}") from e
 
     def list_tenants(self) -> List[TenantEntry]:
+        now = time.monotonic()
         with self._lock:
-            seen = {}
-            for entry in self._cache.values():
+            expired_keys: list[str] = []
+            seen: Dict[str, TenantEntry] = {}
+            for key, entry in self._cache.items():
+                if now - entry.fetched_at > entry.ttl + self._config.max_stale_seconds:
+                    expired_keys.append(key)
+                    continue
                 seen[entry.tenant.name] = entry.tenant
+            for key in expired_keys:
+                self._cache.pop(key, None)
             return list(seen.values())
 
     def ready(self) -> bool:
@@ -186,17 +227,17 @@ class HTTPTenantProvider:
                 is_leader = True
 
         if not is_leader:
-            flight.wait(timeout=self._config.timeout_seconds)
+            completed = flight.wait(timeout=self._config.timeout_seconds)
+            if not completed:
+                raise TenantProviderUnavailable("Timed out waiting for in-flight tenant lookup")
             if flight.error is not None:
                 raise flight.error
-            with self._lock:
-                cached = self._cache.get(api_key)
-            if cached:
-                return cached.tenant
-            raise TenantProviderUnavailable("Timed out waiting for in-flight tenant lookup")
+            return flight.result
 
         try:
-            return self._do_fetch(api_key, now)
+            entry = self._do_fetch(api_key, now)
+            flight.result = entry
+            return entry
         except Exception as e:
             flight.error = e
             raise
@@ -234,6 +275,9 @@ class HTTPTenantProvider:
 
         with self._lock:
             self._cache[api_key] = _CacheEntry(tenant=entry, fetched_at=now, ttl=ttl)
+            self._cache.move_to_end(api_key)
+            while len(self._cache) > _MAX_CACHED_KEYS:
+                self._cache.popitem(last=False)
 
         return entry
 

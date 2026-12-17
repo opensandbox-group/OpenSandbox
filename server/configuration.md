@@ -26,8 +26,10 @@ Example files: [`example.config.toml`](opensandbox_server/examples/example.confi
 14. [`[renew_intent]`](#renew_intent)
 15. [`[automation]`](#automation)
 16. [`[otel]`](#otel)
-17. [Environment variables (outside TOML)](#environment-variables-outside-toml)
-18. [Cross-field validation rules](#cross-field-validation-rules)
+17. [`[execd]`](#execd)
+18. [`[tenants]`](#tenants)
+19. [Environment variables (outside TOML)](#environment-variables-outside-toml)
+20. [Cross-field validation rules](#cross-field-validation-rules)
 
 ---
 
@@ -50,6 +52,8 @@ Example files: [`example.config.toml`](opensandbox_server/examples/example.confi
 | `[renew_intent]` | No | Auto-renew on access |
 | `[automation]` | No | Lifecycle automation umbrella (idle auto-pause today) |
 | `[otel]` | No | OTLP export for Server metrics and distributed traces |
+| `[execd]` | No | Kubernetes-only HMAC signing key ring for execd authentication |
+| `[tenants]` | No | Multi-tenant API key resolution and namespace isolation (Kubernetes runtime only) |
 
 ---
 
@@ -60,6 +64,8 @@ Example files: [`example.config.toml`](opensandbox_server/examples/example.confi
 | `host` | string | `"0.0.0.0"` | HTTP API bind address. |
 | `port` | integer | `8080` | Listen port (1–65535). |
 | `api_key` | string \| omitted | `null` | If set, requests must send header `OPEN-SANDBOX-API-KEY` (public routes like `/health`, `/docs` excluded). If unset, API key checks are skipped, and startup requires explicit risk acknowledgment: interactive TTY `YES` or `OPENSANDBOX_INSECURE_SERVER=YES`. |
+| `cors_allow_origins` | array of strings | `["*"]` | Allowed CORS origins for browser requests. |
+| `cors_allow_credentials` | boolean | `false` | Whether CORS responses emit `Access-Control-Allow-Credentials`. Cannot be `true` when `cors_allow_origins` includes `"*"`. |
 | `eip` | string \| omitted | `null` | Public IP/hostname used as the host part of returned sandbox endpoint URLs (mainly Docker runtime). |
 | `max_sandbox_timeout_seconds` | integer \| omitted | `null` | Cap on the `timeout` field of **create** requests (≥ 60). Does not apply to renew-expiration or total lifetime. Omit to disable. |
 | `timeout_keep_alive` | integer | `30` | Idle keep-alive timeout (s) passed to uvicorn. |
@@ -74,9 +80,8 @@ Example files: [`example.config.toml`](opensandbox_server/examples/example.confi
 
 ## `[proxy]`
 
-::: warning Deprecated — maintenance mode
-The server-proxied data path (`/sandboxes/{id}/proxy/{port}`) is deprecated: no new features, security and bug fixes only. Route data-plane traffic through the ingress gateway instead. With `runtime.type = "docker"` the server accepts only `mode = "direct"` in [`[ingress]`](#ingress), so on Docker the data path off the server proxy is the direct endpoint the server returns for each sandbox; see [Single-Host Network (Docker)](../docs/architecture/network/single-host-network.md).
-:::
+> [!WARNING]
+> **Deprecated — maintenance mode:** The server-proxied data path (`/sandboxes/{id}/proxy/{port}`) is deprecated: no new features, security and bug fixes only. Route data-plane traffic through the ingress gateway instead. With `runtime.type = "docker"` the server accepts only `mode = "direct"` in [`[ingress]`](#ingress), so on Docker the data path off the server proxy is the direct endpoint the server returns for each sandbox; see [Single-Host Network (Docker)](../docs/architecture/network/single-host-network.md).
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -246,7 +251,7 @@ url = "http://proxy.example.com:3128"
 
 **`upstream_proxy` notes:**
 
-- Requires `mode = "dns+nft"`; applies only to sandboxes created with `networkPolicy`.
+- Requires `mode = "dns+nft"` (for `networkPolicy` + MITM chaining) or `mode = "forward"` (where all sandboxes tunnel TCP to the upstream proxy; see `forward` notes below).
 - Each such create must enable transparent MITM (`credentialProxy.enabled=true` or env `OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=true`), else `400`; `OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE` in request env is rejected.
 - Admin config only: the same env var names in request `env` are rejected. Fast sandboxes reject `networkPolicy` on create/patch while configured (pool mode already rejects it).
 - `url`: `http(s)://host[:port]` only; credentials, query, fragment, non-root paths, control/outside-charset characters rejected. Put credentials in `authorization` (injected as literal env var — visible in `docker inspect`/Pod spec; protect the config file).
@@ -264,6 +269,10 @@ url = "http://proxy.example.com:3128"
 - Guide: [`docs/guides/egress-forward-mode.md`](../docs/guides/egress-forward-mode.md).
 
 **Runtime notes:** Docker — `networkPolicy` requires `docker.network_mode = "bridge"`; raise `readiness_timeout_seconds` if the sidecar starts slowly. Kubernetes — set `requests`/`limits` when namespace `LimitRange` defaults are too large. Sidecar behavior: [`components/egress/README.md`](../components/egress/README.md).
+
+### Administrator scan detection (`[egress.scan_detection]`)
+
+`[egress.scan_detection]` defaults to `mode = "off"`. Supported enabled modes are `detect` and `quarantine` with ordinary `dns+nft` or `forward` sidecars. This configuration requires a matching egress image; enabled deployments use a feature-specific readiness path. See [scan detection and quarantine](../docs/guides/scan-detection.md) for parameters, fixed sampling precedence, workload capability restrictions, supported creation paths, notification semantics, and rollback boundaries. None of these security settings are forwarded from request environment variables. Quarantine is incompatible with workloads requiring NET_RAW or SYS_ADMIN; detect mode adds no workload capability restriction. The internal threshold keys (`sample_rate`, `canary_cidr_hits`, `canary_port_hosts`, `port_fanout`, `ip_fanout`) are deprecated in `1.3.2` (logging a startup warning when set) and scheduled for removal in `1.4.0`.
 
 ---
 
@@ -419,11 +428,26 @@ Key ring JSON format:
 
 ---
 
+## `[tenants]`
+
+Optional multi-tenant mode (`runtime.type = "kubernetes"` only; incompatible with `server.api_key`).
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `provider` | `"file"` \| `"http"` \| `"configmap"` | `"file"` | Tenant resolution backend: local `tenants.toml` (`file`), remote HTTP lookup (`http`), or labeled Kubernetes ConfigMaps holding API key digests (`configmap`). |
+| `endpoint` | string \| omitted | `null` | `http(s)://` lookup endpoint URL; **required** when `provider = "http"`. |
+| `max_stale_seconds` | float | `300.0` | Max seconds to serve stale tenant entries when the HTTP endpoint or Kubernetes watch is unreachable (`>= 0` for `http`, `>= 2` for `configmap`). |
+| `timeout_seconds` | float | `5.0` | HTTP tenant lookup timeout in seconds (`> 0`). |
+| `auth_header` / `auth_token` | string \| omitted | `null` | Optional provider-level authentication header name and token sent on `http` tenant lookups; both must be set together when used. |
+
+---
+
 ## Environment variables (outside TOML)
 
 | Variable | Where used | Description |
 |----------|------------|-------------|
 | `SANDBOX_CONFIG_PATH` | `config.py`, CLI | TOML file path; overrides default `~/.sandbox.toml`. |
+| `SANDBOX_TENANTS_CONFIG_PATH` | `tenants/file_provider.py` | Path to `tenants.toml` when `[tenants] provider = "file"`; overrides default `~/.opensandbox/tenants.toml`. |
 | `OPENSANDBOX_SERVER_API_KEY` | `config.py` | Overrides `server.api_key`. |
 | `OPENSANDBOX_INSECURE_SERVER` | `config.py` | `YES` acknowledges the risk of running without an API key. |
 | `OPENSANDBOX_STORE_POSTGRESQL_DSN` | `config.py` | Overrides `store.postgresql.dsn`. |
@@ -455,7 +479,3 @@ If this document and the running server disagree, prefer:
 3. **Release notes** — experimental flags and breaking changes.
 
 For API request fields (`networkPolicy`, volumes, etc.), see the OpenAPI specs under [`specs/`](../specs/) and the [Server README](README.md).
-
-### Administrator scan detection
-
-`[egress.scan_detection]` defaults to `mode = "off"`. Supported enabled modes are `detect` and `quarantine` with ordinary `dns+nft` or `forward` sidecars. This configuration requires a matching egress image; enabled deployments use a feature-specific readiness path. See [scan detection and quarantine](../docs/guides/scan-detection.md) for parameters, fixed sampling precedence, workload capability restrictions, supported creation paths, notification semantics, and rollback boundaries. None of these security settings are forwarded from request environment variables. Quarantine is incompatible with workloads requiring NET_RAW or SYS_ADMIN; detect mode adds no workload capability restriction. The internal threshold keys (`sample_rate`, `canary_cidr_hits`, `canary_port_hosts`, `port_fanout`, `ip_fanout`) are deprecated in `1.3.2` (logging a startup warning when set) and scheduled for removal in `1.4.0`.
