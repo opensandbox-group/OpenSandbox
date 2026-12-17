@@ -86,7 +86,6 @@ from opensandbox_server.services.k8s.status_helpers import (
     _is_pool_capacity_exhausted_status,
     _is_quota_exhausted_status,
     _is_unschedulable_status,
-    _normalize_create_status,
 )
 from opensandbox_server.services.k8s.workload_mapper import (
     _build_sandbox_from_workload,
@@ -442,8 +441,8 @@ class KubernetesSandboxService(
         workload_created: bool = False,
     ) -> Dict[str, Any]:
         """
-        Wait until the workload reports Running (or pool-Allocated), raising
-        early on terminal failure states.
+        Wait until the workload reports Running, raising early on terminal
+        failure states.
 
         Args:
             pool_acquisition_timeout_seconds: Maximum cumulative time to wait
@@ -573,8 +572,8 @@ class KubernetesSandboxService(
                     workload_seen = True
 
                     # Some providers list pods to report a status.
-                    status_info = _normalize_create_status(
-                        await asyncio.to_thread(self.workload_provider.get_status, workload)
+                    status_info = await asyncio.to_thread(
+                        self.workload_provider.get_status, workload
                     )
                     if (
                         status_info["state"] == "Pending"
@@ -587,7 +586,7 @@ class KubernetesSandboxService(
                             self.workload_provider.get_unschedulable_status, workload
                         )
                         if unschedulable_status is not None:
-                            status_info = _normalize_create_status(unschedulable_status)
+                            status_info = unschedulable_status
                     current_state = status_info["state"]
                     current_reason = status_info["reason"]
                     current_message = status_info["message"]
@@ -599,7 +598,7 @@ class KubernetesSandboxService(
                         last_state = current_state
                         last_message = current_message
 
-                    if current_state in ("Running", "Allocated"):
+                    if current_state == "Running":
                         return workload
                     if _is_unschedulable_status(status_info):
                         raise HTTPException(
@@ -1159,7 +1158,7 @@ class KubernetesSandboxService(
     async def create_sandbox(self, request: CreateSandboxRequest) -> CreateSandboxResponse:
         """
         Create a new sandbox workload via the workload provider and wait for
-        it to report Running (or pool-Allocated) before returning.
+        it to report Running before returning.
         """
         has_pool_ref = bool((request.extensions or {}).get("poolRef", "").strip())
         if has_pool_ref and is_egress_forward_mode(self.app_config.egress):
@@ -1309,9 +1308,7 @@ class KubernetesSandboxService(
                     workload_created=True,
                 )
                 
-                status_info = _normalize_create_status(
-                    self.workload_provider.get_status(workload)
-                )
+                status_info = self.workload_provider.get_status(workload)
                 effective_platform = _extract_platform_from_workload(workload)
                 if isinstance(workload, dict):
                     annotations = workload.get("metadata", {}).get("annotations") or {}

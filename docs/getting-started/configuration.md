@@ -65,7 +65,7 @@ For every key, type, default, and validation rule, see the complete [server conf
 
 ## Kubernetes Creation Wait
 
-For `batchsandbox` and `agent-sandbox` workloads, `Sandbox.create()` waits until the Kubernetes workload reaches `Running` or `Allocated` (container scheduling readiness, not application-port readiness inside the sandbox). Watch events wake pending creates immediately, with periodic fallback reads when watches are unavailable:
+For `batchsandbox` and `agent-sandbox` workloads, `Sandbox.create()` waits until the Kubernetes workload reaches `Running` (container scheduling readiness, not application-port readiness inside the sandbox). `Allocated` (Pod IP assigned but the Pod is not Ready) does not complete creation. Watch events wake pending creates immediately, with periodic fallback reads when watches are unavailable:
 
 | `[kubernetes]` Key | Default | Description |
 |--------------------|---------|-------------|
