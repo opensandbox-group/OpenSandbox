@@ -23,9 +23,14 @@ reporting whether snapshot creation is supported for the active backend.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 from typing import Optional, Protocol
 
-from opensandbox_server.services.snapshot_models import SnapshotState
+from opensandbox_server.services.snapshot_models import (
+    SnapshotCreateSource,
+    SnapshotRestoreConfig,
+    SnapshotState,
+)
 
 
 @dataclass(frozen=True)
@@ -43,6 +48,11 @@ class SnapshotRuntimeStatus:
     # ("full" | "rootfsOnly"); None when the runtime cannot report one and
     # the persisted request mode stays authoritative.
     mode: Optional[str] = None
+    create_source: SnapshotCreateSource | None = None
+    manifest_ref: Optional[str] = None
+    artifact_digest: Optional[str] = None
+    fsb_snapshot_id: Optional[str] = None
+    pool_ref: Optional[str] = None
 
 
 # Public snapshot mode values (wire names; see CreateSnapshotRequest).
@@ -76,6 +86,12 @@ def reject_rootfs_only_mode(backend_description: str, mode: Optional[str]) -> No
 # fence). Surfaced as 409 instead of 500 by the synchronous create path.
 SNAPSHOT_CREATE_CONFLICT_REASON = "snapshot_runtime_create_conflict"
 
+# FastPath rejected the source reference before writing a snapshot intent.
+SNAPSHOT_CREATE_SOURCE_UID_MISMATCH_REASON = "snapshot_runtime_create_source_uid_mismatch"
+
+# Marks READY rows still publishing remotely so sync/recovery keeps converging them.
+SNAPSHOT_PUBLISHING_REASON = "snapshot_runtime_publishing"
+
 
 class SnapshotRuntimePreflightError(RuntimeError):
     """Snapshot creation cannot safely start for the current source runtime."""
@@ -90,17 +106,20 @@ class SnapshotRuntime(Protocol):
         """
         Whether this runtime supports creating snapshots.
         """
+        ...
 
     def supports_synchronous_create(self) -> bool:
         """
         Whether ``create_snapshot`` is a fast, idempotent submit that can run
         inline before the snapshot row is persisted.
         """
+        ...
 
     def create_snapshot_unsupported_message(self) -> str:
         """
         Human-readable message used when snapshot creation is unsupported.
         """
+        ...
 
     def preflight_create_snapshot(
         self,
@@ -110,6 +129,7 @@ class SnapshotRuntime(Protocol):
         mode: str | None = None,
     ) -> None:
         """Validate source-specific compatibility before persisting a snapshot."""
+        ...
 
     def create_snapshot(
         self,
@@ -118,13 +138,16 @@ class SnapshotRuntime(Protocol):
         *,
         namespace: str | None = None,
         mode: str | None = None,
+        create_source: SnapshotCreateSource | None = None,
     ) -> Optional[SnapshotRuntimeStatus]:
         """Return a runtime observation; asynchronous backends may still be creating."""
+        ...
 
     def get_snapshot_status(self, snapshot_id: str) -> Optional[SnapshotRuntimeStatus]:
         """
         Return the most recent runtime view for a snapshot if known.
         """
+        ...
 
     def delete_snapshot(
         self,
@@ -133,6 +156,7 @@ class SnapshotRuntime(Protocol):
         *,
         namespace: str | None = None,
         source_sandbox_id: str | None = None,
+        restore_config: Optional[SnapshotRestoreConfig] = None,
     ) -> None:
         """
         Delete runtime-managed artifacts for a snapshot.
@@ -140,6 +164,7 @@ class SnapshotRuntime(Protocol):
         ``source_sandbox_id`` identifies the owning backend for composite
         dispatch; runtimes that serve one backend only ignore it.
         """
+        ...
 
     def inspect_snapshot(
         self,
@@ -152,6 +177,7 @@ class SnapshotRuntime(Protocol):
         """
         Inspect runtime-managed artifacts for startup recovery.
         """
+        ...
 
 
 def is_snapshot_source_state_supported(
@@ -171,6 +197,38 @@ def is_snapshot_source_state_supported(
     if checker is None:
         return state == "Running"
     return checker(sandbox_id, state, namespace=namespace)
+
+
+def invoke_snapshot_runtime_delete(
+    runtime: SnapshotRuntime,
+    snapshot_id: str,
+    image: Optional[str] = None,
+    *,
+    namespace: str | None = None,
+    source_sandbox_id: str | None = None,
+    restore_config: Optional[SnapshotRestoreConfig] = None,
+) -> None:
+    """Invoke ``runtime.delete_snapshot`` while tolerating legacy 4-arg test doubles."""
+    delete_fn = runtime.delete_snapshot
+    params = inspect.signature(delete_fn).parameters
+    accepts_restore_config = "restore_config" in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+    if accepts_restore_config:
+        delete_fn(
+            snapshot_id,
+            image=image,
+            namespace=namespace,
+            source_sandbox_id=source_sandbox_id,
+            restore_config=restore_config,
+        )
+        return
+    delete_fn(
+        snapshot_id,
+        image=image,
+        namespace=namespace,
+        source_sandbox_id=source_sandbox_id,
+    )
 
 
 class NoopSnapshotRuntime:
@@ -205,6 +263,7 @@ class NoopSnapshotRuntime:
         *,
         namespace: str | None = None,
         mode: str | None = None,
+        create_source: SnapshotCreateSource | None = None,
     ) -> Optional[SnapshotRuntimeStatus]:
         raise NotImplementedError(self.create_snapshot_unsupported_message())
 
@@ -218,7 +277,9 @@ class NoopSnapshotRuntime:
         *,
         namespace: str | None = None,
         source_sandbox_id: str | None = None,
+        restore_config: Optional[SnapshotRestoreConfig] = None,
     ) -> None:
+        del snapshot_id, image, namespace, source_sandbox_id, restore_config
         return None
 
     def inspect_snapshot(
@@ -238,10 +299,12 @@ class NoopSnapshotRuntime:
 
 __all__ = [
     "SNAPSHOT_CREATE_CONFLICT_REASON",
+    "SNAPSHOT_PUBLISHING_REASON",
     "SnapshotRuntime",
     "SnapshotRuntimePreflightError",
     "SnapshotRuntimeStatus",
     "SnapshotRuntimeUnsupportedError",
     "NoopSnapshotRuntime",
+    "invoke_snapshot_runtime_delete",
     "is_snapshot_source_state_supported",
 ]

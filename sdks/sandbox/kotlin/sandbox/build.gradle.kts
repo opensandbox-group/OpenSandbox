@@ -21,6 +21,9 @@ dependencies {
 
     implementation(libs.okhttp)
     implementation(libs.okhttp.logging)
+    implementation(libs.okhttp.tls)
+    implementation(libs.nimbus.jose.jwt)
+    implementation(libs.caffeine)
     implementation(libs.opentelemetry.api)
     compileOnly(libs.bundles.serialization)
 
@@ -49,9 +52,6 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile> {
         compilerOptions {
             jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
         }
-    }
-    compilerOptions {
-        javaParameters.set(true)
     }
 }
 

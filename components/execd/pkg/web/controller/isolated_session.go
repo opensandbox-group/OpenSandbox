@@ -133,6 +133,9 @@ func classifyIsolatedCreateError(err error) (int, model.ErrorCode) {
 		errors.Is(err, runtime.ErrIsolatedRunnerClosed) {
 		return http.StatusServiceUnavailable, model.ErrorCodeServiceUnavailable
 	}
+	if errors.Is(err, runtime.ErrInvalidIsolatedSessionOptions) {
+		return http.StatusBadRequest, model.ErrorCodeRuntimeError
+	}
 	if strings.Contains(err.Error(), "not in allowlist") ||
 		strings.Contains(err.Error(), "not allowed") ||
 		strings.Contains(err.Error(), "unknown isolation profile") ||
@@ -503,7 +506,7 @@ func (c *IsolatedSessionController) Capabilities() {
 			Message: hardeningReport.CgroupQoS.Message,
 		},
 	}
-	runtimeInit := &model.RuntimeInitStatus{Version: 1}
+	runtimeInit := &model.RuntimeInitStatus{Version: 1, CABundle: true}
 	if isolatedRunner == nil {
 		resp := model.CapabilitiesResponse{
 			Available:   false,

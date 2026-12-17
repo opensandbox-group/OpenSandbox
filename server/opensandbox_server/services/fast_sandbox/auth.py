@@ -32,6 +32,7 @@ from kubernetes.client import AuthenticationV1TokenRequest, V1TokenRequestSpec
 AUDIENCE = "fast-sandbox-fastpath"
 DEFAULT_AUTH_NAMESPACE = "opensandbox-system"
 DEFAULT_SERVER_CALLER_SA = "opensandbox-server"
+CALLER_SA_ENV_VAR = "OPENSANDBOX_FASTPATH_CALLER_SA"
 _INCLUSTER_NAMESPACE_PATH = Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,23 @@ def resolve_auth_namespace(*, in_cluster: bool = True) -> str:
     return DEFAULT_AUTH_NAMESPACE
 
 
+def resolve_caller_service_account(service_account: Optional[str] = None) -> str:
+    if service_account is not None:
+        return service_account.strip()
+    env_sa = os.getenv(CALLER_SA_ENV_VAR, "").strip()
+    if env_sa:
+        return env_sa
+    return DEFAULT_SERVER_CALLER_SA
+
+
+class _MintFlight:
+    __slots__ = ("done", "failed")
+
+    def __init__(self) -> None:
+        self.done = Event()
+        self.failed = False
+
+
 def _resolve_waiter(fut: asyncio.Future[None]) -> None:
     if not fut.done():
         fut.set_result(None)
@@ -61,7 +79,7 @@ class TokenSource:
         self,
         api: Callable,
         namespace: Optional[str] = None,
-        service_account: str = DEFAULT_SERVER_CALLER_SA,
+        service_account: Optional[str] = None,
         *,
         in_cluster: bool = True,
     ):
@@ -70,18 +88,19 @@ class TokenSource:
             if namespace is None
             else namespace.strip()
         )
-        if not resolved_namespace or not service_account:
+        resolved_service_account = resolve_caller_service_account(service_account)
+        if not resolved_namespace or not resolved_service_account:
             raise ValueError("FastPath caller namespace and ServiceAccount are required")
         self._api = api
         self._namespace = resolved_namespace
-        self._service_account = service_account
+        self._service_account = resolved_service_account
         self._lock = Lock()
         self._token = ""
         self._expires = 0.0
         self._refresh = 0.0
         self._retry = 0.0
         self._backoff = 1.0
-        self._flight: Optional[Event] = None
+        self._flight: Optional[_MintFlight] = None
         self._async_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = []
         self._now = time.time
 
@@ -89,7 +108,7 @@ class TokenSource:
         now = self._now()
         if bool(self._token) and now < self._expires - 5:
             if now >= self._refresh and now >= self._retry and self._flight is None:
-                flight = Event()
+                flight = _MintFlight()
                 self._flight = flight
                 Thread(target=self._mint, args=(flight,), daemon=True).start()
             return self._token
@@ -107,12 +126,16 @@ class TokenSource:
                         "FastPath TokenRequest failed; check Kubernetes credentials and token-minting RBAC"
                     )
                 if self._flight is None:
-                    flight = Event()
+                    flight = _MintFlight()
                     self._flight = flight
                     Thread(target=self._mint, args=(flight,), daemon=True).start()
                 else:
                     flight = self._flight
-            flight.wait()
+            flight.done.wait()
+            if flight.failed:
+                raise RuntimeError(
+                    "FastPath TokenRequest failed; check Kubernetes credentials and token-minting RBAC"
+                )
 
     async def atoken(self) -> str:
         """Async fast path: return cached token without thread hops; single-flight cold minting."""
@@ -128,14 +151,20 @@ class TokenSource:
                         "FastPath TokenRequest failed; check Kubernetes credentials and token-minting RBAC"
                     )
                 if self._flight is None:
-                    flight = Event()
+                    flight = _MintFlight()
                     self._flight = flight
                     Thread(target=self._mint, args=(flight,), daemon=True).start()
+                else:
+                    flight = self._flight
                 fut: asyncio.Future[None] = loop.create_future()
                 self._async_waiters.append((loop, fut))
             await fut
+            if flight.failed:
+                raise RuntimeError(
+                    "FastPath TokenRequest failed; check Kubernetes credentials and token-minting RBAC"
+                )
 
-    def _mint(self, done: Event) -> None:
+    def _mint(self, flight: _MintFlight) -> None:
         issued = None
         exc_caught: Optional[Exception] = None
         try:
@@ -163,6 +192,8 @@ class TokenSource:
             try:
                 if exc_caught is not None:
                     raise exc_caught
+                if issued is None or issued.status is None:
+                    raise ValueError("TokenRequest returned an empty response")
                 now = self._now()
                 expires = issued.status.expiration_timestamp.timestamp()
                 if not issued.status.token or expires <= now + 5:
@@ -174,21 +205,20 @@ class TokenSource:
                 self._retry = 0
                 self._backoff = 1
             except Exception as exc:
+                flight.failed = True
                 self._retry = self._now() + self._backoff
                 self._backoff = min(30, self._backoff * 2)
                 status = getattr(exc, "status", None)
                 logger.warning(
-                    "FastPath TokenRequest refresh failed: namespace=%s service_account=%s error_type=%s status=%s",
-                    self._namespace,
-                    self._service_account,
-                    type(exc).__name__,
-                    status,
+                    f"FastPath TokenRequest refresh failed: namespace={self._namespace} "
+                    f"service_account={self._service_account} error_type={type(exc).__name__} "
+                    f"status={status}"
                 )
             finally:
                 waiters = self._async_waiters
                 self._async_waiters = []
                 self._flight = None
-                done.set()
+                flight.done.set()
         for waiter_loop, fut in waiters:
             if not waiter_loop.is_closed():
                 try:
@@ -210,7 +240,7 @@ class CredentialInterceptor(grpc.UnaryUnaryClientInterceptor):
     def __init__(self, source: TokenSource):
         self._source = source
 
-    def intercept_unary_unary(self, continuation, details, request):
+    def intercept_unary_unary(self, continuation, client_call_details, request):
         from opensandbox_server.services.fast_sandbox.fastpath_client import FastPathUnavailable
 
         try:
@@ -219,16 +249,20 @@ class CredentialInterceptor(grpc.UnaryUnaryClientInterceptor):
             raise FastPathUnavailable(
                 "credentials-unavailable", "FastPath caller credential unavailable"
             ) from None
-        metadata = [(k, v) for k, v in (details.metadata or ()) if k.lower() != "authorization"]
+        metadata = [
+            (k, v)
+            for k, v in (client_call_details.metadata or ())
+            if k.lower() != "authorization"
+        ]
         metadata.append(("authorization", f"Bearer {token}"))
         return continuation(
             _Details(
-                details.method,
-                details.timeout,
+                client_call_details.method,
+                client_call_details.timeout,
                 metadata,
-                details.credentials,
-                details.wait_for_ready,
-                details.compression,
+                client_call_details.credentials,
+                client_call_details.wait_for_ready,
+                client_call_details.compression,
             ),
             request,
         )

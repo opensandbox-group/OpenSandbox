@@ -203,3 +203,50 @@ func TestInitFlagsInitAuthFromEnvAndCLI(t *testing.T) {
 		require.Panics(t, InitFlags)
 	})
 }
+
+func TestInitFlagsWatchSettings(t *testing.T) {
+	reset := func(t *testing.T, args ...string) {
+		t.Helper()
+		previousArgs := os.Args
+		previousCommandLine := flag.CommandLine
+		flag.CommandLine = flag.NewFlagSet(previousArgs[0], flag.ContinueOnError)
+		os.Args = append([]string{previousArgs[0]}, args...)
+		t.Cleanup(func() {
+			os.Args = previousArgs
+			flag.CommandLine = previousCommandLine
+		})
+	}
+
+	t.Run("defaults", func(t *testing.T) {
+		reset(t)
+		InitFlags()
+		require.Equal(t, 16, WatchMaxStreams)
+		require.Equal(t, 4096, WatchMaxDirectories)
+		require.Equal(t, 16384, WatchMaxTotalDirectories)
+		require.Equal(t, 4096, WatchQueueSize)
+	})
+
+	t.Run("env, then cli", func(t *testing.T) {
+		reset(t, "--watch-queue-size=8")
+		t.Setenv(watchMaxStreamsEnv, "0")
+		t.Setenv(watchQueueSizeEnv, "64")
+		InitFlags()
+		require.Equal(t, 0, WatchMaxStreams)
+		require.Equal(t, 8, WatchQueueSize)
+	})
+
+	t.Run("invalid env panics", func(t *testing.T) {
+		for _, raw := range []string{"many", "0"} {
+			reset(t)
+			t.Setenv(watchQueueSizeEnv, raw)
+			require.Panics(t, InitFlags, raw)
+		}
+	})
+
+	t.Run("invalid cli is an error", func(t *testing.T) {
+		reset(t)
+		InitFlags()
+		require.Error(t, flag.CommandLine.Parse([]string{"--watch-max-streams=-1"}))
+		require.Equal(t, 16, WatchMaxStreams)
+	})
+}

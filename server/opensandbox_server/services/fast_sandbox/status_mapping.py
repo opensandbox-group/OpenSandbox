@@ -33,9 +33,12 @@ from opensandbox_server.services.fast_sandbox.generated import fastpath_pb2 as p
 def map_state(info: pb2.SandboxInfo) -> str:
     if info.runtime.state == pb2.RUNTIME_STATE_STOPPED:
         return "Terminated"
-    # Pausing/Paused/Resuming precede the failure checks: an unavailable
-    # data plane is expected there, not a failure.
-    if info.runtime.state == pb2.RUNTIME_STATE_PAUSED:
+    # Pausing/Publishing/Paused/Resuming precede failure checks (unavailable
+    # data plane is expected); Publishing maps to Paused as it is resumable.
+    if info.runtime.state in (
+        pb2.RUNTIME_STATE_PAUSED,
+        pb2.RUNTIME_STATE_PUBLISHING,
+    ):
         return "Paused"
     if info.runtime.state == pb2.RUNTIME_STATE_PAUSING:
         return "Pausing"

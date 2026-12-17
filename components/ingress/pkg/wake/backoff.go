@@ -16,6 +16,7 @@ package wake
 
 import (
 	"context"
+	"math"
 	"math/rand/v2"
 	"time"
 )
@@ -73,7 +74,7 @@ func (b *backoff) next() time.Duration {
 	// Grow and clamp in float64: pow overflows int64 around attempt ~100
 	// and the converted Duration can turn negative before any clamp.
 	b.attempt++
-	delay := float64(b.interval) * pow(b.factor, float64(b.attempt-1))
+	delay := float64(b.interval) * math.Pow(b.factor, float64(b.attempt-1))
 	if ceiling := float64(maxBackoffStep); delay > ceiling {
 		delay = ceiling
 	}
@@ -87,14 +88,6 @@ func (b *backoff) next() time.Duration {
 		}
 	}
 	return time.Duration(delay)
-}
-
-func pow(base float64, exp float64) float64 {
-	result := 1.0
-	for ; exp >= 1; exp-- {
-		result *= base
-	}
-	return result
 }
 
 // sleepBackoff waits one backoff step; reports false only on ctx done.

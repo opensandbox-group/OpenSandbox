@@ -19,13 +19,20 @@ Isolated session adapter implementation (async).
 Adapter for /v1/isolated/* endpoints using direct httpx + SSE streaming.
 """
 
-import json
 import logging
+import weakref
+from urllib.parse import quote
 
 import httpx
 
-from opensandbox._httpx import build_async_redirect_client_options
-from opensandbox.adapters.converter.event_node import EventNode
+from opensandbox._httpx import (
+    build_async_redirect_client_options,
+    non_closing_async_transport,
+)
+from opensandbox.adapters.converter.command_execution import (
+    decode_sse_event_data,
+    infer_foreground_exit_code,
+)
 from opensandbox.adapters.converter.exception_converter import ExceptionConverter
 from opensandbox.adapters.converter.execution_event_dispatcher import (
     ExecutionEventDispatcher,
@@ -56,37 +63,11 @@ from opensandbox.services.isolated import (
     IsolationServiceMixin,
     IsolationSession,
 )
-from opensandbox.transport import streaming_transport
+from opensandbox.transport import sse_timeout, streaming_transport
 
 logger = logging.getLogger(__name__)
 
 TAIL_CURSOR_HEADER = "EXECD-ISOLATED-TAIL-CURSOR"
-
-
-def _decode_sse_event_data(data: str) -> EventNode | None:
-    if not data.strip():
-        return None
-    try:
-        event_dict = json.loads(data)
-        return EventNode(**event_dict)
-    except Exception as e:
-        logger.error(f"Failed to parse SSE event data: {data}", exc_info=e)
-        return None
-
-
-def _infer_exit_code(execution: Execution) -> int | None:
-    if execution.error is not None:
-        # Prefer the authoritative error.exit_code; fall back to parsing evalue
-        # for servers that predate it.
-        if execution.error.exit_code is not None:
-            return execution.error.exit_code
-        try:
-            return int(execution.error.value)
-        except (TypeError, ValueError):
-            return None
-    if execution.complete is not None:
-        return 0
-    return None
 
 
 # Creation-parameter fields execd may echo back in GET /v1/isolated/session/{id}.
@@ -160,7 +141,7 @@ class IsolationSessionHandle(IsolationSession):
     def __init__(self, info: IsolatedSessionInfo, adapter: "IsolatedSessionsAdapter"):
         self._info = info
         self._adapter = adapter
-        self._files: Filesystem | None = None
+        self._files: IsolatedFilesystemAdapter | None = None
 
     @property
     def session_id(self) -> str:
@@ -178,6 +159,7 @@ class IsolationSessionHandle(IsolationSession):
                 self._adapter.execd_endpoint,
                 self._info.session_id,
             )
+            self._adapter._register_session_files(self._files)
         return self._files
 
     async def run(
@@ -212,8 +194,14 @@ class IsolationSessionHandle(IsolationSession):
     async def get(self) -> IsolatedSessionState:
         return await self._adapter._get(self._info.session_id)
 
+    async def aclose(self) -> None:
+        """Close the lazily created session filesystem client, if any."""
+        if self._files is not None:
+            await self._files.aclose()
+
     async def delete(self) -> None:
-        return await self._adapter._delete(self._info.session_id)
+        await self._adapter._delete(self._info.session_id)
+        await self.aclose()
 
 
 class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
@@ -249,7 +237,7 @@ class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
             base_url=base_url,
             headers=headers,
             timeout=timeout,
-            transport=self.connection_config.transport,
+            transport=non_closing_async_transport(self.connection_config.transport),
             **build_async_redirect_client_options(self.connection_config, base_url),
         )
 
@@ -262,15 +250,35 @@ class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
         # status opt-in would cause duplicate execution on a resent SSE POST.
         self._sse_client = httpx.AsyncClient(
             headers=sse_headers,
-            timeout=httpx.Timeout(
-                connect=timeout_seconds,
-                read=None,
-                write=timeout_seconds,
-                pool=None,
+            timeout=sse_timeout(timeout_seconds),
+            transport=non_closing_async_transport(
+                streaming_transport(self.connection_config.transport)
             ),
-            transport=streaming_transport(self.connection_config.transport),
             **build_async_redirect_client_options(self.connection_config, base_url),
         )
+        self._session_files: weakref.WeakSet[IsolatedFilesystemAdapter] = (
+            weakref.WeakSet()
+        )
+
+    def _register_session_files(self, files: IsolatedFilesystemAdapter) -> None:
+        self._session_files.add(files)
+
+    async def aclose(self) -> None:
+        """Close adapter-owned HTTP, SSE, and session filesystem clients."""
+        try:
+            await self._httpx_client.aclose()
+        finally:
+            try:
+                await self._sse_client.aclose()
+            finally:
+                for files_adapter in list(self._session_files):
+                    try:
+                        await files_adapter.aclose()
+                    except Exception:
+                        logger.debug(
+                            "Error closing isolated session filesystem adapter",
+                            exc_info=True,
+                        )
 
     def _get_url(self, path: str) -> str:
         protocol = self.connection_config.protocol
@@ -297,7 +305,9 @@ class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
         if not (session_id and session_id.strip()):
             raise InvalidArgumentException("session_id cannot be empty")
         try:
-            url = self._get_url(self.SESSION_PATH.format(session_id=session_id))
+            url = self._get_url(
+                self.SESSION_PATH.format(session_id=quote(session_id, safe=""))
+            )
             response = await self._httpx_client.get(url)
             if response.status_code != 200:
                 raise build_api_exception_from_httpx(
@@ -312,7 +322,9 @@ class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
         if not (session_id and session_id.strip()):
             raise InvalidArgumentException("session_id cannot be empty")
         try:
-            url = self._get_url(self.SESSION_PATH.format(session_id=session_id))
+            url = self._get_url(
+                self.SESSION_PATH.format(session_id=quote(session_id, safe=""))
+            )
             response = await self._httpx_client.get(url)
             if response.status_code != 200:
                 raise build_api_exception_from_httpx(
@@ -342,7 +354,7 @@ class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
         if opts.timeout_seconds is not None:
             json_body["timeout_seconds"] = opts.timeout_seconds
 
-        url = self._get_url(self.RUN_PATH.format(session_id=session_id))
+        url = self._get_url(self.RUN_PATH.format(session_id=quote(session_id, safe="")))
 
         try:
             execution = Execution(id=None, execution_count=None, result=[], error=None)
@@ -357,12 +369,12 @@ class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
 
                 dispatcher = ExecutionEventDispatcher(execution, handlers)
                 async for event in aiter_sse_events(response):
-                    event_node = _decode_sse_event_data(event.data)
+                    event_node = decode_sse_event_data(event.data)
                     if event_node is None:
                         continue
                     await dispatcher.dispatch(event_node)
 
-            execution.exit_code = _infer_exit_code(execution)
+            execution.exit_code = infer_foreground_exit_code(execution)
             return execution
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
@@ -385,7 +397,7 @@ class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
             json_body["envs"] = opts.envs
         # timeout_seconds is foreground-only and deliberately not sent.
 
-        url = self._get_url(self.RUN_PATH.format(session_id=session_id))
+        url = self._get_url(self.RUN_PATH.format(session_id=quote(session_id, safe="")))
 
         try:
             response = await self._httpx_client.post(url, json=json_body)
@@ -406,7 +418,10 @@ class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
             raise InvalidArgumentException("run_id cannot be empty")
         try:
             url = self._get_url(
-                self.RUN_STATUS_PATH.format(session_id=session_id, run_id=run_id)
+                self.RUN_STATUS_PATH.format(
+                    session_id=quote(session_id, safe=""),
+                    run_id=quote(run_id, safe=""),
+                )
             )
             response = await self._httpx_client.get(url)
             if response.status_code != 200:
@@ -432,7 +447,10 @@ class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
             raise InvalidArgumentException("cursor cannot be negative")
         try:
             url = self._get_url(
-                self.RUN_LOGS_PATH.format(session_id=session_id, run_id=run_id)
+                self.RUN_LOGS_PATH.format(
+                    session_id=quote(session_id, safe=""),
+                    run_id=quote(run_id, safe=""),
+                )
             )
             params = {"cursor": cursor} if cursor else None
             response = await self._httpx_client.get(url, params=params)
@@ -456,7 +474,9 @@ class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
         if not (session_id and session_id.strip()):
             raise InvalidArgumentException("session_id cannot be empty")
         try:
-            url = self._get_url(self.SESSION_PATH.format(session_id=session_id))
+            url = self._get_url(
+                self.SESSION_PATH.format(session_id=quote(session_id, safe=""))
+            )
             response = await self._httpx_client.delete(url)
             if response.status_code not in (200, 204):
                 raise build_api_exception_from_httpx(

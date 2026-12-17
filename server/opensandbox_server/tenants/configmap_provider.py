@@ -133,6 +133,7 @@ class ConfigMapTenantProvider:
         self._callbacks: List[Callable[[List[TenantEntry]], None]] = []
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._active_watch: Optional[watch.Watch] = None
 
     @property
     def supports_enumeration(self) -> bool:
@@ -170,6 +171,13 @@ class ConfigMapTenantProvider:
 
     def close(self) -> None:
         self._stop.set()
+        with self._lock:
+            active_watch = self._active_watch
+        if active_watch is not None:
+            try:
+                active_watch.stop()
+            except Exception:
+                pass
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=5)
 
@@ -259,6 +267,15 @@ class ConfigMapTenantProvider:
     def _watch_once(self) -> None:
         assert self._core_v1_api is not None
         w = watch.Watch()
+        with self._lock:
+            self._active_watch = w
+            should_stop = self._stop.is_set()
+        if should_stop:
+            with self._lock:
+                if self._active_watch is w:
+                    self._active_watch = None
+            w.stop()
+            return
         try:
             for event in w.stream(
                 self._core_v1_api.list_config_map_for_all_namespaces,
@@ -275,6 +292,9 @@ class ConfigMapTenantProvider:
                     return
                 self._apply_event(event)
         finally:
+            with self._lock:
+                if self._active_watch is w:
+                    self._active_watch = None
             w.stop()
 
         # The stream ran to its server-side timeout, so the view is still current.

@@ -28,8 +28,8 @@ class ConnectionConfig private constructor(
     private val apiKey: String?,
     /** Base URL for the sandbox management API */
     private val domain: String?,
-    /** Protocol to use (http/https) */
-    val protocol: String,
+    /** Explicit protocol override (`http`/`https`), or null when inferred from [domain]. */
+    private val explicitProtocol: String?,
     /** Timeout for HTTP requests to the management API */
     val requestTimeout: Duration,
     /** Enable debug logging for HTTP requests */
@@ -89,6 +89,13 @@ class ConnectionConfig private constructor(
     /** Internal transport mode used only by staged pool warmup health probes. */
     internal val singleAttemptHealthChecks: Boolean = false,
 ) {
+    /** Protocol to use for data-plane endpoints and schemeless domains (`http` or `https`). */
+    val protocol: String
+        get() = protocolForDomain(getDomain())
+
+    internal fun protocolForDomain(currentDomain: String): String =
+        explicitProtocol ?: inferProtocolFromDomain(currentDomain) ?: DEFAULT_PROTOCOL
+
     /**
      * Creates a copy of this ConnectionConfig without copying the connectionPool.
      * The returned config will have connectionPool set to null and connectionPoolManagedByUser set to false.
@@ -97,7 +104,7 @@ class ConnectionConfig private constructor(
         ConnectionConfig(
             apiKey = this.apiKey,
             domain = this.domain,
-            protocol = this.protocol,
+            explicitProtocol = this.explicitProtocol,
             requestTimeout = this.requestTimeout,
             debug = this.debug,
             userAgent = this.userAgent,
@@ -129,7 +136,7 @@ class ConnectionConfig private constructor(
         ConnectionConfig(
             apiKey = this.apiKey,
             domain = this.domain,
-            protocol = this.protocol,
+            explicitProtocol = this.explicitProtocol,
             requestTimeout = this.requestTimeout,
             debug = this.debug,
             userAgent = this.userAgent,
@@ -156,7 +163,7 @@ class ConnectionConfig private constructor(
         ConnectionConfig(
             apiKey = this.apiKey,
             domain = this.domain,
-            protocol = this.protocol,
+            explicitProtocol = this.explicitProtocol,
             requestTimeout = this.requestTimeout,
             debug = this.debug,
             userAgent = this.userAgent,
@@ -185,7 +192,7 @@ class ConnectionConfig private constructor(
         ConnectionConfig(
             apiKey = this.apiKey,
             domain = this.domain,
-            protocol = this.protocol,
+            explicitProtocol = this.explicitProtocol,
             requestTimeout = this.requestTimeout,
             debug = this.debug,
             userAgent = this.userAgent,
@@ -211,11 +218,20 @@ class ConnectionConfig private constructor(
         private const val ENV_DOMAIN = "OPEN_SANDBOX_DOMAIN"
         internal const val ENV_DISABLE_METRICS = "OPENSANDBOX_DISABLE_METRICS"
 
-        private const val DEFAULT_USER_AGENT = "OpenSandbox-Kotlin-SDK/1.3.0"
+        private const val DEFAULT_USER_AGENT = "OpenSandbox-Kotlin-SDK/1.3.1"
         private const val API_VERSION = "v1"
 
         @JvmStatic
         fun builder(): Builder = Builder()
+
+        private fun inferProtocolFromDomain(domain: String): String? {
+            val trimmed = domain.trim()
+            return when {
+                trimmed.startsWith("https://", ignoreCase = true) -> "https"
+                trimmed.startsWith("http://", ignoreCase = true) -> "http"
+                else -> null
+            }
+        }
     }
 
     /**
@@ -241,13 +257,18 @@ class ConnectionConfig private constructor(
     }
 
     fun getBaseUrl(): String {
-        val currentDomain = getDomain()
+        val currentDomain = getDomain().trim()
         // Python semantics:
         // - If `domain` includes a scheme, treat it as a full base URL (without `/v1`) and append `/v1`.
         // - If `domain` does not include a scheme, build `protocol://domain/v1`.
         // Also normalize trailing slashes and avoid duplicating `/v1`.
-        if (currentDomain.startsWith("http://") || currentDomain.startsWith("https://")) {
-            val trimmed = currentDomain.removeSuffix("/")
+        if (currentDomain.startsWith("http://", ignoreCase = true) ||
+            currentDomain.startsWith("https://", ignoreCase = true)
+        ) {
+            val schemeEnd = currentDomain.indexOf("://")
+            val normalizedSchemeDomain =
+                currentDomain.substring(0, schemeEnd).lowercase() + currentDomain.substring(schemeEnd)
+            val trimmed = normalizedSchemeDomain.removeSuffix("/")
             return if (trimmed.endsWith("/$API_VERSION")) trimmed else "$trimmed/$API_VERSION"
         }
         val trimmed = currentDomain.removeSuffix("/")
@@ -259,6 +280,18 @@ class ConnectionConfig private constructor(
         } else {
             "$protocol://$trimmed/$API_VERSION"
         }
+    }
+
+    /**
+     * Resolves a data-plane endpoint (`host:port[/path]` or `http(s)://host:port[/path]`)
+     * into a normalized base URL without duplicating the scheme or trailing slash.
+     */
+    fun resolveEndpointBaseUrl(endpoint: String): String {
+        val trimmed = endpoint.trimEnd('/')
+        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            return trimmed
+        }
+        return "$protocol://$trimmed"
     }
 
     /**
@@ -287,7 +320,7 @@ class ConnectionConfig private constructor(
 
         private var domain: String? = null
 
-        private var protocol: String = DEFAULT_PROTOCOL
+        private var protocol: String? = null
 
         private var requestTimeout: Duration = Duration.ofSeconds(30)
 
@@ -355,6 +388,7 @@ class ConnectionConfig private constructor(
          * Off by default; pass `true` to opt in. Tracing is best-effort and no-ops
          * unless an OpenTelemetry SDK + exporter is on the classpath.
          */
+        @JvmOverloads
         fun enableTracing(enable: Boolean = true): Builder {
             this.enableTracing = enable
             return this
@@ -375,9 +409,9 @@ class ConnectionConfig private constructor(
          * Set the API domain (host[:port]) or a full base URL.
          *
          * Examples:
-         * - `pre-agent-sandbox.alibaba-inc.com`
+         * - `api.opensandbox.io`
          * - `localhost:8080`
-         * - `https://pre-agent-sandbox.alibaba-inc.com` (scheme included; [protocol] will be ignored)
+         * - `https://api.opensandbox.io` (scheme included; [protocol] will be ignored)
          *
          * If not set, the SDK falls back to environment variable `OPEN_SANDBOX_DOMAIN`
          * and then `localhost:8080`.
@@ -396,7 +430,11 @@ class ConnectionConfig private constructor(
          * the SDK will use that and ignore this value when building the base URL.
          */
         fun protocol(protocol: String): Builder {
-            this.protocol = protocol.lowercase()
+            val normalized = protocol.lowercase()
+            require(normalized == "http" || normalized == "https") {
+                "Protocol must be 'http' or 'https', got: $protocol"
+            }
+            this.protocol = normalized
             return this
         }
 
@@ -445,6 +483,7 @@ class ConnectionConfig private constructor(
          *
          * This is intended for local debugging. Sensitive headers will be redacted.
          */
+        @JvmOverloads
         fun debug(enable: Boolean = true): Builder {
             this.debug = enable
             return this
@@ -503,7 +542,7 @@ class ConnectionConfig private constructor(
             return ConnectionConfig(
                 apiKey = apiKey,
                 domain = domain,
-                protocol = protocol,
+                explicitProtocol = protocol,
                 requestTimeout = requestTimeout,
                 debug = debug,
                 userAgent = DEFAULT_USER_AGENT,

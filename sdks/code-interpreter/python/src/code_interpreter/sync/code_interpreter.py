@@ -29,7 +29,9 @@ from opensandbox.exceptions import (
     SandboxInternalException,
     SandboxReadyTimeoutException,
 )
+from opensandbox.internal.readiness import validate_polling_interval
 from opensandbox.sync.sandbox import SandboxSync
+from opensandbox.sync.services import CommandsSync, FilesystemSync, MetricsSync
 
 from code_interpreter.sync.adapters.factory import AdapterFactorySync
 from code_interpreter.sync.services.code import CodesSync
@@ -106,11 +108,11 @@ class CodeInterpreterSync:
         return self._sandbox.id
 
     @property
-    def files(self):
+    def files(self) -> FilesystemSync:
         return self._sandbox.files
 
     @property
-    def commands(self):
+    def commands(self) -> CommandsSync:
         return self._sandbox.commands
 
     def close(self) -> None:
@@ -132,7 +134,7 @@ class CodeInterpreterSync:
         self.close()
 
     @property
-    def metrics(self):
+    def metrics(self) -> MetricsSync:
         return self._sandbox.metrics
 
     @property
@@ -257,6 +259,8 @@ class CodeInterpreterSync:
         """
         if sandbox is None:
             raise InvalidArgumentException("Sandbox instance must be provided")
+        if not skip_health_check:
+            validate_polling_interval(health_check_polling_interval)
 
         logger.info(f"Creating code interpreter from sandbox: {sandbox.id}")
         factory = AdapterFactorySync(sandbox.connection_config)
@@ -268,7 +272,7 @@ class CodeInterpreterSync:
             try:
                 if not skip_health_check:
                     interpreter.check_ready(ready_timeout, health_check_polling_interval)
-            except Exception:
+            except BaseException:
                 # Don't leak the service's clients on a failed creation.
                 with contextlib.suppress(Exception):
                     interpreter.close()

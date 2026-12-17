@@ -14,7 +14,18 @@
 
 from __future__ import annotations
 
-from fastapi import HTTPException, status
+from collections.abc import Container
+
+from fastapi import HTTPException, Request, status
+
+
+def forwarded_query_params(
+    request: Request,
+    *,
+    exclude: Container[str] = (),
+) -> list[tuple[str, str]]:
+    """Query pairs to send upstream, keeping repeated keys such as ``state``."""
+    return [(key, value) for key, value in request.query_params.multi_items() if key not in exclude]
 
 
 def parse_query_int(

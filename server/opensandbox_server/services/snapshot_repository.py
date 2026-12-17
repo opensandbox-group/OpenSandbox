@@ -34,6 +34,7 @@ class SnapshotListQuery:
     source_sandbox_id: str | None = None
     name: str | None = None
     states: list[str] = field(default_factory=list)
+    reason: str | None = None
     namespace: str | None = None
     # Keyset cursor: when set, only rows that sort strictly after
     # (after_created_at, after_id) in the listing order
@@ -62,40 +63,50 @@ class SnapshotRepository(Protocol):
         """
         Persist a new snapshot record.
         """
+        ...
 
     def get(self, snapshot_id: str) -> SnapshotRecord | None:
         """
         Fetch a snapshot record by id.
         """
+        ...
 
     def list(self, query: SnapshotListQuery) -> SnapshotListResult:
         """
         List snapshot records with optional filtering and pagination.
         """
+        ...
 
     def update(self, record: SnapshotRecord) -> SnapshotRecord:
         """
         Replace the persisted contents of an existing snapshot record.
         """
+        ...
 
     def update_if_state(
         self,
         record: SnapshotRecord,
         expected_state: SnapshotState,
+        *,
+        expected_reason: str | None = None,
     ) -> bool:
         """
-        Replace a snapshot record only if its current state matches the expected state.
+        Replace a snapshot record only if its current state (and optional reason)
+        matches the expected values.
         """
+        ...
 
     def delete(self, snapshot_id: str) -> None:
         """
         Delete a snapshot record by id.
         """
+        ...
 
     def close(self) -> None:
         """
         Release resources owned by the repository.
         """
+        ...
 
 
 __all__ = [

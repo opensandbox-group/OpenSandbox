@@ -256,7 +256,7 @@ class WorkflowGuardTest(unittest.TestCase):
                 with open(path, "w") as handle:
                     handle.write("#!/bin/sh\nexec '%s' \"$@\"\n" % target)
                 os.chmod(path, 0o755)
-        env = dict(os.environ, PATH=bin_dir, **job["env"])
+        env = dict(os.environ, PATH=bin_dir, **job.get("env", {}))
         # GitHub runs `run:` steps with bash -e -o pipefail.
         proc = subprocess.run([bash, "-x", "-e", "-o", "pipefail", "-c", guard["run"]], cwd=REPO, env=env,
                               capture_output=True, text=True)

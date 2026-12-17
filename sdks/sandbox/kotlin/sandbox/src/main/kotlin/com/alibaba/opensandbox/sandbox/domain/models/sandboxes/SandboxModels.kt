@@ -59,7 +59,7 @@ object SandboxState {
  * @property states Filter by sandbox states (e.g., RUNNING, PAUSED)
  * @property metadata Filter by metadata key-value pairs
  * @property pageSize Number of items per page
- * @property page Page number (0-indexed)
+ * @property page Page number (1-indexed)
  */
 class SandboxFilter private constructor(
     val states: List<String>?,
@@ -188,6 +188,20 @@ class SandboxImageAuth private constructor(
     companion object {
         @JvmStatic
         fun builder(): Builder = Builder()
+
+        /** Lenient wire decoder: servers redact registry passwords on read-back. */
+        internal fun fromWire(
+            username: String?,
+            password: String?,
+        ): SandboxImageAuth? {
+            if (username.isNullOrBlank() && password.isNullOrBlank()) {
+                return null
+            }
+            return SandboxImageAuth(
+                username = username.orEmpty(),
+                password = password.orEmpty(),
+            )
+        }
     }
 
     class Builder {
@@ -1083,11 +1097,82 @@ class PaginationInfo(
  * @property memoryTotalInMiB Total memory available in Mebibytes
  * @property memoryUsedInMiB Memory currently used in Mebibytes
  * @property timestamp Timestamp of the metric collection (Unix epoch milliseconds)
+ * @property cpuNrThrottled Sandbox base throttled periods since the allocation baseline, if available
+ * @property cpuThrottledUsec Sandbox base throttled time in microseconds since the allocation baseline, if available
+ * @property workloadCpuNrThrottled Workload throttled periods since the allocation baseline, if available
+ * @property workloadCpuThrottledUsec Workload throttled time in microseconds since the allocation baseline, if available
+ * @property cpuSomePressureAvg10 Sandbox CPU some pressure avg10 percentage, if available
+ * @property memFullPressureAvg10 Sandbox memory full pressure avg10 percentage, if available
+ * @property ioFullPressureAvg10 Sandbox I/O full pressure avg10 percentage, if available
  */
-class SandboxMetrics(
+class SandboxMetrics private constructor(
     val cpuCount: Float,
     val cpuUsedPercentage: Float,
     val memoryTotalInMiB: Float,
     val memoryUsedInMiB: Float,
     val timestamp: Long,
-)
+    val cpuNrThrottled: Long?,
+    val cpuThrottledUsec: Long?,
+    val workloadCpuNrThrottled: Long?,
+    val workloadCpuThrottledUsec: Long?,
+    val cpuSomePressureAvg10: Double?,
+    val memFullPressureAvg10: Double?,
+    val ioFullPressureAvg10: Double?,
+) {
+    @JvmOverloads
+    constructor(
+        cpuCount: Float,
+        cpuUsedPercentage: Float,
+        memoryTotalInMiB: Float,
+        memoryUsedInMiB: Float,
+        timestamp: Long,
+        cpuNrThrottled: Long? = null,
+        cpuThrottledUsec: Long? = null,
+        workloadCpuNrThrottled: Long? = null,
+        workloadCpuThrottledUsec: Long? = null,
+    ) : this(
+        cpuCount,
+        cpuUsedPercentage,
+        memoryTotalInMiB,
+        memoryUsedInMiB,
+        timestamp,
+        cpuNrThrottled,
+        cpuThrottledUsec,
+        workloadCpuNrThrottled,
+        workloadCpuThrottledUsec,
+        null,
+        null,
+        null,
+    )
+
+    companion object {
+        internal fun fromWire(
+            cpuCount: Float,
+            cpuUsedPercentage: Float,
+            memoryTotalInMiB: Float,
+            memoryUsedInMiB: Float,
+            timestamp: Long,
+            cpuNrThrottled: Long?,
+            cpuThrottledUsec: Long?,
+            workloadCpuNrThrottled: Long?,
+            workloadCpuThrottledUsec: Long?,
+            cpuSomePressureAvg10: Double?,
+            memFullPressureAvg10: Double?,
+            ioFullPressureAvg10: Double?,
+        ): SandboxMetrics =
+            SandboxMetrics(
+                cpuCount,
+                cpuUsedPercentage,
+                memoryTotalInMiB,
+                memoryUsedInMiB,
+                timestamp,
+                cpuNrThrottled,
+                cpuThrottledUsec,
+                workloadCpuNrThrottled,
+                workloadCpuThrottledUsec,
+                cpuSomePressureAvg10,
+                memFullPressureAvg10,
+                ioFullPressureAvg10,
+            )
+    }
+}

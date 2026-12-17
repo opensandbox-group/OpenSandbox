@@ -18,20 +18,101 @@ Helpers for resolving sandbox create requests from snapshots.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from threading import Lock
+from typing import Callable, Iterator
+from weakref import WeakKeyDictionary
+
 from fastapi import HTTPException, status
 from starlette.concurrency import run_in_threadpool
 
 from opensandbox_server.api.schema import CreateSandboxRequest, ImageSpec
 from opensandbox_server.repositories.snapshots.factory import get_snapshot_repository
 from opensandbox_server.services.constants import SandboxErrorCodes
-from opensandbox_server.services.snapshot_models import SnapshotState
+from opensandbox_server.services.snapshot_models import SnapshotRecord, SnapshotState
+from opensandbox_server.services.snapshot_repository import SnapshotRepository
+from opensandbox_server.services.snapshot_runtime import SNAPSHOT_PUBLISHING_REASON
 from opensandbox_server.tenants.context import get_current_tenant
 
 DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT = ["tail", "-f", "/dev/null"]
 
+SnapshotRevalidator = Callable[[SnapshotRecord], SnapshotRecord]
+# Tracks restores between DB READY check and runtime intent creation so
+# concurrent DELETE /snapshots/{id} cannot delete the remote manifest mid-create.
+_INFLIGHT_RESTORES_LOCK = Lock()
+_INFLIGHT_SNAPSHOT_RESTORES: dict[str, int] = {}
+
+
+@contextmanager
+def snapshot_restore_inflight(
+    snapshot_id: str | None,
+    *,
+    template_id: str | None = None,
+) -> Iterator[None]:
+    normalized = "" if (template_id or "").strip() else (snapshot_id or "").strip()
+    if not normalized:
+        yield
+        return
+    with _INFLIGHT_RESTORES_LOCK:
+        _INFLIGHT_SNAPSHOT_RESTORES[normalized] = (
+            _INFLIGHT_SNAPSHOT_RESTORES.get(normalized, 0) + 1
+        )
+    try:
+        yield
+    finally:
+        with _INFLIGHT_RESTORES_LOCK:
+            remaining = _INFLIGHT_SNAPSHOT_RESTORES.get(normalized, 1) - 1
+            if remaining <= 0:
+                _INFLIGHT_SNAPSHOT_RESTORES.pop(normalized, None)
+            else:
+                _INFLIGHT_SNAPSHOT_RESTORES[normalized] = remaining
+
+
+def has_inflight_snapshot_restore(snapshot_id: str) -> bool:
+    normalized = (snapshot_id or "").strip()
+    if not normalized:
+        return False
+    with _INFLIGHT_RESTORES_LOCK:
+        return _INFLIGHT_SNAPSHOT_RESTORES.get(normalized, 0) > 0
+_SNAPSHOT_REVALIDATORS: WeakKeyDictionary[SnapshotRepository, SnapshotRevalidator] = (
+    WeakKeyDictionary()
+)
+
+
+def register_snapshot_revalidator(
+    repository: SnapshotRepository,
+    revalidator: SnapshotRevalidator,
+) -> None:
+    try:
+        _SNAPSHOT_REVALIDATORS[repository] = revalidator
+    except TypeError:
+        return
+
+
+def unregister_snapshot_revalidator(
+    repository: SnapshotRepository,
+    revalidator: SnapshotRevalidator,
+) -> None:
+    try:
+        if _SNAPSHOT_REVALIDATORS.get(repository) == revalidator:
+            _SNAPSHOT_REVALIDATORS.pop(repository, None)
+    except TypeError:
+        return
+
+
+def get_snapshot_revalidator(
+    repository: SnapshotRepository,
+) -> SnapshotRevalidator | None:
+    try:
+        return _SNAPSHOT_REVALIDATORS.get(repository)
+    except TypeError:
+        return None
+
 
 async def resolve_sandbox_image_from_request(
     request: CreateSandboxRequest,
+    *,
+    revalidate_snapshot: SnapshotRevalidator | None = None,
 ) -> CreateSandboxRequest:
     """
     Normalize a sandbox create request to an effective image-backed request.
@@ -80,6 +161,14 @@ async def resolve_sandbox_image_from_request(
             },
         )
 
+    if (
+        snapshot.status.state == SnapshotState.READY
+        and snapshot.status.reason == SNAPSHOT_PUBLISHING_REASON
+    ):
+        revalidator = revalidate_snapshot or get_snapshot_revalidator(snapshot_repository)
+        if revalidator is not None:
+            snapshot = await run_in_threadpool(revalidator, snapshot)
+
     if snapshot.status.state != SnapshotState.READY:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -115,6 +204,12 @@ async def resolve_sandbox_image_from_request(
         )
     if snapshot.restore_config.limits:
         request._resolved_snapshot_limits = dict(snapshot.restore_config.limits)
+    request._resolved_snapshot_manifest_ref = (
+        (snapshot.restore_config.manifest_ref or "").strip() or None
+    )
+    request._resolved_snapshot_artifact_digest = (
+        (snapshot.restore_config.artifact_digest or "").strip() or None
+    )
     if not request.entrypoint:
         request.entrypoint = list(DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT)
     return request
@@ -122,5 +217,10 @@ async def resolve_sandbox_image_from_request(
 
 __all__ = [
     "DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT",
+    "get_snapshot_revalidator",
+    "has_inflight_snapshot_restore",
+    "register_snapshot_revalidator",
     "resolve_sandbox_image_from_request",
+    "snapshot_restore_inflight",
+    "unregister_snapshot_revalidator",
 ]

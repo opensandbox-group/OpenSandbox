@@ -121,7 +121,16 @@ def _get_pool_service() -> "PoolService":
     with _service_lock:
         if _service is None and not _pool_unsupported:
             app_cfg = config if isinstance(config, AppConfig) else None
-            k8s_client = K8sClient(config.kubernetes)
+            from opensandbox_server.api import lifecycle as lifecycle_api
+
+            active_service = getattr(lifecycle_api, "sandbox_service", None)
+            k8s_service = getattr(active_service, "_kubernetes", active_service)
+            shared_client = (
+                getattr(k8s_service, "k8s_client", None)
+                if getattr(k8s_service, "app_config", None) is config
+                else None
+            )
+            k8s_client = shared_client if shared_client is not None else K8sClient(config.kubernetes)
             try:
                 provider = create_workload_provider(
                     provider_type=provider_type, k8s_client=k8s_client, app_config=app_cfg

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { ConnectionConfig } from "./config/connection.js";
+import { cloneConnectionConfig, ConnectionConfig } from "./config/connection.js";
 import {
   PoolAcquireFailedException,
   PoolDestroyedException,
@@ -160,23 +160,6 @@ class AsyncSemaphore {
 function makeOwnerId(): string {
   const random = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(16).slice(2);
   return `pool-owner-${random}`;
-}
-
-function cloneConnectionConfig(config: ConnectionConfig): ConnectionConfig {
-  return new ConnectionConfig({
-    domain: config.domain,
-    protocol: config.protocol,
-    apiKey: config.apiKey,
-    headers: { ...config.headers },
-    requestTimeoutSeconds: config.requestTimeoutSeconds,
-    debug: config.debug,
-    useServerProxy: config.useServerProxy,
-    endpointCacheTtlMs: config.endpointCacheTtlMs,
-    endpointCacheSize: config.endpointCacheSize,
-    endpointCacheDisabled: config.endpointCacheDisabled,
-    disableMetrics: config.disableMetrics,
-    enableTracing: config.enableTracing,
-  });
 }
 
 function requireNonNegative(value: number, name: string): void {
@@ -491,8 +474,8 @@ export class SandboxPool {
             error: cause,
           });
           await this.ensureAcquireStillRunning(generation);
-          await this.ensurePoolNamespaceActive();
-          if (!policyRetries(policy)) break;
+          const namespaceConfirmed = await this.ensurePoolNamespaceActiveForAcquire(policy);
+          if (!namespaceConfirmed || !policyRetries(policy)) break;
           continue;
         }
         try {
@@ -512,6 +495,8 @@ export class SandboxPool {
       }
 
       await this.ensurePoolNamespaceActiveForAcquire(policy);
+      await this.ensureAcquireStillRunning(generation);
+      options.signal?.throwIfAborted();
       const sandbox = await this.createSandbox(PooledSandboxCreateReason.DIRECT_CREATE, options.signal);
       try {
         if (!(options.skipHealthCheck ?? this.options.acquireSkipHealthCheck)) {
@@ -526,6 +511,7 @@ export class SandboxPool {
         await this.renewAcquired(sandbox, options.sandboxTimeoutSeconds);
         await this.ensurePoolNamespaceActiveForAcquire(policy);
         await this.ensureAcquireStillRunning(generation);
+        options.signal?.throwIfAborted();
         return sandbox;
       } catch (cause) {
         await this.killAndClose(sandbox);
@@ -681,15 +667,21 @@ export class SandboxPool {
 
   private async reconcile(): Promise<void> {
     const { poolName, ownerId, primaryLockTtlSeconds, stateStore } = this.options;
+    const generation = this.runGeneration;
+    const isCurrentRun = (): boolean =>
+      this.lifecycleState === PoolLifecycleState.RUNNING && generation === this.runGeneration;
+
     const destroyState = await stateStore.getDestroyState(poolName);
     if (destroyState !== PoolDestroyState.ACTIVE) {
       await this.stopAfterNamespaceDestroyed(destroyState);
       return;
     }
+    if (!isCurrentRun()) return;
     if (!(await stateStore.tryAcquirePrimaryLock(poolName, ownerId, primaryLockTtlSeconds))) {
       this.markPrimaryLost();
       return;
     }
+    if (!isCurrentRun()) return;
     this.markPrimaryAcquired();
 
     const reaped = await stateStore.reapExpiredIdleWithMinTtl(
@@ -697,25 +689,28 @@ export class SandboxPool {
       new Date(),
       this.options.acquireMinRemainingTtlSeconds,
     );
+    if (!isCurrentRun()) return;
     await this.killSandboxIds(reaped.discardedAliveSandboxIds);
+    if (!isCurrentRun()) return;
 
     const maxIdle = (await stateStore.getMaxIdle(poolName)) ?? this.options.maxIdle;
     let idleCount = (await stateStore.snapshotCounters(poolName)).idleCount;
-    while (idleCount > maxIdle) {
+    while (idleCount > maxIdle && isCurrentRun()) {
       const sandboxId = await stateStore.tryTakeIdle(poolName);
       if (!sandboxId) break;
       await this.killSandboxId(sandboxId);
       idleCount -= 1;
     }
+    if (!isCurrentRun()) return;
 
-    const warmingCount = [...this.warmupTasks.values()].filter((value) => value === this.runGeneration).length;
+    const warmingCount = [...this.warmupTasks.values()].filter((value) => value === generation).length;
     const deficit = Math.max(0, maxIdle - idleCount - warmingCount);
     const createCount = Math.min(deficit, this.options.warmupCreateQps);
-    const generation = this.runGeneration;
     const leaderEpoch = this.leaderEpoch;
     const signal = this.abortController?.signal;
     const postCreateSemaphore = this.postCreateSemaphore;
     for (let index = 0; index < createCount; index += 1) {
+      if (!isCurrentRun()) break;
       const taskAbortController = new AbortController();
       const unsubscribeAbort = subscribeAbort(
         signal,
@@ -735,8 +730,11 @@ export class SandboxPool {
           taskAbortController.signal,
         ),
       )
-        .then(() => this.recordSuccess())
+        .then(() => {
+          if (isCurrentRun()) this.recordSuccess();
+        })
         .catch((error: unknown) => {
+          if (!isCurrentRun()) return;
           this.recordFailure(error);
           this.options.logger?.warn?.("pool warmup sandbox creation failed", { poolName, error });
         })
@@ -1072,9 +1070,10 @@ export class SandboxPool {
     }
   }
 
-  private async ensurePoolNamespaceActiveForAcquire(policy: AcquirePolicy): Promise<void> {
+  private async ensurePoolNamespaceActiveForAcquire(policy: AcquirePolicy): Promise<boolean> {
     try {
       await this.ensurePoolNamespaceActive();
+      return true;
     } catch (error) {
       if (error instanceof PoolDestroyedException) throw error;
       if (!policyCreates(policy)) throw error;
@@ -1082,6 +1081,7 @@ export class SandboxPool {
         "pool state store unavailable during destroy-state check; falling back to direct create",
         { poolName: this.options.poolName, policy, error },
       );
+      return false;
     }
   }
 

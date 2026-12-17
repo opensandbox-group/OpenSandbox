@@ -5,150 +5,67 @@ description: Isolate sandbox workloads across Kubernetes namespaces with per-ten
 
 # Multi-Tenancy
 
-Multi-tenancy enables a single OpenSandbox Server deployment to serve multiple independent consumers, each isolated in its own Kubernetes namespace. Each tenant gets dedicated API key(s), and all sandbox lifecycle operations (create, list, get, delete) are automatically scoped to the tenant's namespace.
+Multi-tenancy lets a single Kubernetes-backed OpenSandbox Server serve multiple teams or customers, scoping each tenant's sandbox operations (`create`, `list`, `get`, `delete`, `pause`, `resume`) to its assigned Kubernetes namespace automatically based on `OPEN-SANDBOX-API-KEY`.
 
-## Requirements
+## Impact on API and SDK Callers
 
-- `opensandbox-server` >= 0.2.2
-- Kubernetes runtime (`runtime.type = "kubernetes"` in `server.toml`)
-- One Kubernetes namespace per tenant, **pre-created by a cluster admin**
-- Default Helm chart RBAC (already includes ClusterRole with cross-namespace access)
+- **Zero namespace parameters in client code**: Callers pass their tenant API key in `ConnectionConfig(api_key=...)` (`OPEN-SANDBOX-API-KEY` header). All sandboxes created or listed with that key are automatically isolated to that tenant.
+- **Required on Server proxy routes**: When multi-tenancy is enabled, requests through the Lifecycle Server's built-in reverse proxy (`/sandboxes/{id}/proxy/{port}/...`) must also include `OPEN-SANDBOX-API-KEY`.
+- **Kubernetes only**: Enabling `[tenants]` with `runtime.type = "docker"` or alongside `[server].api_key` fails server startup immediately. Pool management routes (`/pools`) remain platform-scoped rather than tenant-scoped.
 
-::: tip Proxy routes in multi-tenant mode
-Unlike single-tenant mode, proxy routes require `OPEN-SANDBOX-API-KEY` when multi-tenancy is enabled. Ensure clients include the header for proxy requests.
-:::
+## Choose a Tenant Provider
 
-::: warning Docker not supported
-Multi-tenancy requires Kubernetes namespace isolation. If `runtime.type = "docker"` is configured and tenants are enabled, the server refuses to start with a fatal error.
-:::
+Remove `api_key` from `[server]` in `config.toml` and configure `[tenants]` using one of three backends:
 
-## How It Works
+| Provider | Best For | Shared-Namespace Multi-Tenant (`opensandbox.io/tenant`) | Key Reload Latency |
+|---|---|---|---|
+| `file` (default) | Static / GitOps `tenants.toml` ConfigMap | Yes (multiple `name` entries can target one `namespace`) | ~2 seconds (file/symlink watcher) |
+| `http` | External IAM / key-management service | No (`tenant.name == namespace`, 1 tenant per namespace) | Per-key cache `ttl` (default `30s`) |
+| `configmap` | Per-namespace CI/CD provisioning | No (`tenant.name == namespace`, 1 tenant per namespace) | Immediate via Kubernetes API watch |
 
-```
-Request with OPEN-SANDBOX-API-KEY header
-       │
-       ├── Tenant provider configured?
-       │       ├── YES → lookup key in tenant provider
-       │       │       ├── found  → inject tenant context, route to tenant namespace
-       │       │       └── not found → 401 Unauthorized
-       │       └── NO  → validate against server.api_key (single-tenant legacy)
-```
+::: code-group
 
-When multi-tenancy is active:
-
-1. Auth middleware resolves the API key to a `TenantEntry` via the configured provider.
-2. The tenant's namespace is injected into a request-scoped `ContextVar`.
-3. Sandbox lifecycle operations (create/list/get/delete) use the resolved namespace.
-4. List operations only return sandboxes within the authenticated tenant's namespace.
-5. Create stamps `opensandbox.io/tenant=<name>` on the workload. When several tenants share one namespace, list/get/delete hide other tenants' labeled sandboxes (`404`). Unlabeled legacy sandboxes stay visible until they expire.
-
-## Configuration
-
-Multi-tenancy is enabled by adding a `[tenants]` section to `server.toml`. Three provider backends are available: **file** (local TOML), **http** (remote endpoint), and **configmap** (labeled ConfigMaps in tenant namespaces).
-
-### File Provider (default)
-
-Add to `server.toml`:
-
-```toml
+```toml [1. File Provider (config.toml + tenants.toml)]
+# In config.toml:
 [tenants]
 provider = "file"
-```
 
-Then create `tenants.toml` at one of these paths (checked in order):
-
-1. `$SANDBOX_TENANTS_CONFIG_PATH` environment variable
-2. `~/.opensandbox/tenants.toml`
-
-Example `tenants.toml`:
-
-```toml
+# In $SANDBOX_TENANTS_CONFIG_PATH (or ~/.opensandbox/tenants.toml):
 [[tenants]]
 name = "team-alpha"
-namespace = "sandbox-alpha"
-api_keys = ["sk-alpha-key-1", "sk-alpha-key-2"]
+namespace = "sandbox-alpha"          # Must exist at server startup
+api_keys = ["sk-alpha-1", "sk-alpha-2"]
 
 [[tenants]]
 name = "team-beta"
 namespace = "sandbox-beta"
-api_keys = ["sk-beta-key-1"]
+api_keys = ["sk-beta-1"]
 ```
 
-Each tenant entry requires:
-
-| Field | Description |
-|-------|-------------|
-| `name` | Unique human-readable tenant identifier |
-| `namespace` | Target Kubernetes namespace (must exist at server startup) |
-| `api_keys` | One or more API keys for this tenant (supports key rotation) |
-
-Constraints:
-- API keys must be unique across all tenants (duplicate → startup error).
-- Every tenant must have at least one key.
-- `server.api_key` in `server.toml` must be removed when using `[tenants]`.
-
-### HTTP Provider
-
-For environments where tenants are managed by an external IAM or tenant management system:
-
-```toml
+```toml [2. HTTP Provider (config.toml)]
 [tenants]
 provider = "http"
 endpoint = "https://iam.internal/opensandbox/tenant-lookup"
-max_stale_seconds = 300.0
 timeout_seconds = 5.0
-auth_header = "X-Internal-Auth"
-auth_token = "bearer-token-here"
+max_stale_seconds = 300.0            # Serve cached entries up to 300s during IAM outage, then 503
+auth_header = "X-Internal-Auth"      # Optional provider auth header
+auth_token = "bearer-token"
 ```
 
-| Field | Default | Description |
-|-------|---------|-------------|
-| `provider` | `"file"` | `"file"`, `"http"`, or `"configmap"` |
-| `endpoint` | — | Required for HTTP. URL the server GETs to resolve a key. |
-| `max_stale_seconds` | `300.0` | Max seconds to serve stale cache when endpoint is unreachable. |
-| `timeout_seconds` | `5.0` | HTTP request timeout. |
-| `auth_header` | — | Optional header name for provider-level auth. |
-| `auth_token` | — | Optional token value for that header. |
-
-**HTTP endpoint contract:**
-
-Request:
-```
-GET {endpoint}
-Header: OPEN-SANDBOX-API-KEY: <api_key>
-```
-
-Response (200):
-```json
-{
-  "namespace": "sandbox-alpha",
-  "ttl": 60
-}
-```
-
-Response (401):
-```json
-{
-  "code": "UNAUTHORIZED",
-  "message": "Invalid API key"
-}
-```
-
-The HTTP provider caches results per key using the server-suggested `ttl` (seconds; when it is omitted, `null`, non-numeric, negative, or non-finite, 30 seconds is used). On TTL expiry it re-fetches synchronously. If the endpoint is unreachable, stale entries are served up to `max_stale_seconds`, after which requests fail with 503.
-
-::: warning HTTP provider skips startup namespace validation
-The HTTP provider resolves tenants per API key and cannot enumerate all tenants at startup, so the fail-fast namespace check is skipped for it (a warning is logged instead). The file provider, which loads the full `tenants.toml` at startup, still fails fast when any tenant namespace is missing or inaccessible. With the HTTP provider, ensure namespaces exist and are accessible before issuing tenant API keys.
-:::
-
-### ConfigMap Provider
-
-For platforms that already provision each tenant namespace through a deploy pipeline. A cluster administrator labels the tenant namespace, and the pipeline drops a labeled ConfigMap holding API key digests into it; no shared file or resolver service is needed.
-
-```toml
+```toml [3. ConfigMap Provider (config.toml)]
 [tenants]
 provider = "configmap"
-max_stale_seconds = 300.0
+max_stale_seconds = 300.0            # Minimum 2.0
 ```
+
+:::
+
+### Provider contracts
+
+- **HTTP provider**: Server sends `GET {endpoint}` with `OPEN-SANDBOX-API-KEY: <key>`. Return `200 {"namespace": "sandbox-alpha", "ttl": 60}` for valid keys or `401` for invalid keys. Ensure target namespaces exist before issuing keys (startup namespace enumeration is skipped for `http`).
+- **ConfigMap provider**:
+  1. Cluster admin opts a namespace in by labeling it `opensandbox.io/tenant-keys=true`.
+  2. Issue high-entropy keys formatted as `<namespace>.<secret>` (e.g., `API_KEY="sandbox-alpha.$(openssl rand -base64 32 | tr -d '/+=')"`) and store only their **lowercase SHA-256 hex digest** (`printf %s "$API_KEY" | sha256sum`) in a ConfigMap labeled `opensandbox.io/tenant-keys=true` inside that namespace:
 
 ```yaml
 apiVersion: v1
@@ -156,7 +73,7 @@ kind: Namespace
 metadata:
   name: sandbox-alpha
   labels:
-    opensandbox.io/tenant-keys: "true"   # opts the namespace in; set by a cluster administrator
+    opensandbox.io/tenant-keys: "true"
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -166,188 +83,35 @@ metadata:
   labels:
     opensandbox.io/tenant-keys: "true"
 data:
-  key-2026-12: "<sha256 hex digest of the API key>"
+  key-2026-12: "<sha256-hex-digest-of-full-api-key>"
 ```
 
-API keys take the form `<namespace>.<secret>`, for example `sandbox-alpha.Q3vX9k...`. Generate the secret from at least 128 random bits and hash the whole key:
+## Prepare Tenant Namespaces
 
-```bash
-API_KEY="sandbox-alpha.$(openssl rand -base64 32 | tr -d '/+=')"
-printf %s "$API_KEY" | sha256sum | cut -d' ' -f1
-```
+The default `opensandbox-server` Helm chart already includes cross-namespace `ClusterRole` permissions. For each new tenant namespace:
 
-Rules:
-- The ConfigMap's namespace is the tenant namespace and the tenant name.
-- Only namespaces labeled `opensandbox.io/tenant-keys=true` are tenants. ConfigMaps in other namespaces are ignored. Removing the namespace label revokes its keys at the next watch stream (within `min(60, max_stale_seconds / 2)` seconds).
-- One tenant per namespace. Every labeled ConfigMap in a namespace belongs to the same tenant, so the shared-namespace mode (several tenants in one namespace, separated by the `opensandbox.io/tenant` label) is not available with this provider. Use the file or HTTP provider for that layout.
-- The namespace prefix selects the tenant: a key is checked only against digests in the namespace named before the first `.`. A key without a prefix is rejected.
-- Values must be lowercase SHA-256 hex digests; other values are skipped with a warning. Only digests are stored, so ConfigMap read access never reveals a usable key.
-- Digests are unsalted. Use high-entropy secrets as above; a short or guessable secret can be recovered from its digest by anyone who can read ConfigMaps.
-- A namespace may hold several values (or several labeled ConfigMaps) for key rotation.
-- The server lists labeled ConfigMaps across all namespaces once, then watches them; changes apply as soon as the API server reports them. It re-lists every 300 seconds as a safety resync and after a watch error (retrying with backoff up to 10 seconds). If the API server has not confirmed the view for longer than `max_stale_seconds`, requests fail with 503 instead of using outdated keys. `max_stale_seconds` must be at least 2 for this provider (startup error otherwise). If the first list at startup fails, the server exits.
-- Startup namespace validation runs as with the file provider.
-- RBAC: the default Helm ClusterRole already grants `list`/`watch` on `configmaps` and `list` on `namespaces` cluster-wide; Secrets access is not required.
-
-::: warning Sandbox placement
-Sandboxes are created in the namespace that holds the ConfigMap. If that namespace also runs application workloads, harden it before registering keys: by default, sandboxes can reach same-namespace pods by IP and can mount same-namespace PVCs by name. Disable token automount on the namespace's default ServiceAccount and grant it no RoleBindings, add NetworkPolicies between sandbox and application pods, and see [Network Security](/guides/network-security) for cluster-network isolation.
-:::
-
-::: warning Trust model
-A tenant key authenticates more than the tenant's own namespace: some routes, such as `/pools`, act on shared resources. Only a principal that can label Namespaces (a cluster-scoped permission) can make a namespace a tenant, so write access inside a namespace is not enough to obtain a key. Once namespace X is labeled, anyone who can create a labeled ConfigMap in X can register keys for tenant X; restrict that with an admission policy if only your provisioning pipeline should register keys. Copying another tenant's digest into namespace X has no effect, because that key's prefix names the other namespace.
-:::
-
-## Namespace Setup
-
-Before onboarding a tenant, the cluster admin must prepare the target namespace.
-
-### 1. Create namespace
-
-```bash
-kubectl create namespace sandbox-alpha
-```
-
-### 2. ResourceQuota (recommended)
-
-```yaml
-apiVersion: v1
-kind: ResourceQuota
-metadata:
-  name: tenant-quota
-  namespace: sandbox-alpha
-spec:
-  hard:
-    requests.cpu: "8"
-    requests.memory: 16Gi
-    limits.cpu: "16"
-    limits.memory: 32Gi
-    pods: "20"
-```
-
-#### Quota exhaustion behavior
-
-When the namespace quota is exhausted, `POST /v1/sandboxes` fails fast with `403 KUBERNETES::QUOTA_EXCEEDED` instead of waiting for the sandbox-creation timeout and returning `KUBERNETES::POD_READY_TIMEOUT`:
-
-- **Count quotas** (`count/sandboxes.agents.x-k8s.io`): the Sandbox create is rejected by Kubernetes admission immediately.
-- **Compute quotas** (`requests.cpu`, `requests.memory`, `pods`): the Sandbox is created, but its Pod cannot be admitted; the server surfaces the rejection from the workload status (`ReconcilerError`) as soon as the controller records it (typically within a second).
-
-The response body uses the standard `ErrorResponse` shape, and `message` carries the Kubernetes admission details, e.g. `exceeded quota: tenant-quota, requested: requests.cpu=1, used: requests.cpu=8, limited: requests.cpu=8`. SDK clients surface this as a typed error with HTTP status 403. Raise the quota or free capacity, then retry — no server restart is needed.
-
-This fail-fast contract currently applies to the `agent-sandbox` workload provider (`[kubernetes] workload_provider = "agent-sandbox"`). With the default `batchsandbox` provider, the controller does not yet propagate admission rejections onto the CR status, so quota exhaustion still waits for the sandbox creation timeout and returns `KUBERNETES::POD_READY_TIMEOUT`.
-
-### 3. LimitRange (recommended)
-
-```yaml
-apiVersion: v1
-kind: LimitRange
-metadata:
-  name: tenant-limits
-  namespace: sandbox-alpha
-spec:
-  limits:
-  - default:
-      cpu: "1"
-      memory: 2Gi
-    defaultRequest:
-      cpu: 250m
-      memory: 512Mi
-    type: Container
-```
-
-The `Container` defaults apply to every container that omits the corresponding resource setting, including the OpenSandbox egress sidecar. Configure smaller, sidecar-specific values in the lifecycle server so egress containers do not inherit defaults intended for sandbox workloads.
-
-### 4. Egress sidecar resources (recommended)
-
-Add Kubernetes resource settings to the server's `[egress]` configuration:
+1. **Create the namespace**: `kubectl create namespace sandbox-alpha` (keep tenant sandboxes in dedicated namespaces rather than sharing namespaces with business microservices; disable default ServiceAccount token automount and enforce [Sandbox Network Security](/guides/network-security)).
+2. **Attach `ResourceQuota` and `LimitRange`**:
+   - On `workload_provider = "agent-sandbox"`, quota exhaustion fails fast with `403 KUBERNETES::QUOTA_EXCEEDED` (`batchsandbox` currently surfaces quota exhaustion via `POD_READY_TIMEOUT`).
+   - Because `LimitRange` container defaults also apply to injected egress sidecars, set explicit lightweight sidecar requests/limits under `[egress]` in `config.toml`:
 
 ```toml
 [egress]
-image = "opensandbox/egress:v1.1.7"
+image = "opensandbox/egress:latest"
 requests = { cpu = "25m", memory = "64Mi" }
 limits = { cpu = "250m", memory = "256Mi" }
 ```
 
-Requests and limits can be configured independently. These values are a starting point for basic DNS/nft enforcement; benchmark your workload and allow more headroom when using Credential Vault or transparent mitmproxy. If your `LimitRange` defines minimum values, the egress settings must satisfy them.
+## Zero-Downtime Key Rotation and Single-Tenant Migration
 
-### 5. Server RBAC
-
-The default Helm chart (`opensandbox-server`) already deploys a ClusterRole + ClusterRoleBinding with cross-namespace access. No additional RBAC changes are needed for multi-tenancy — the server ServiceAccount can already operate in any namespace.
-
-## Hot Reload
-
-### File provider
-
-The file provider watches `tenants.toml` for changes (polls every 2 seconds). Changes take effect without server restart:
-
-- **New key added** → immediately valid on next request.
-- **Key removed** → immediately invalid (401).
-- **Parse error during reload** → previous config retained, warning logged.
-- **File deleted** → all tenant keys invalidated.
-
-The watcher monitors the parent directory to handle Kubernetes ConfigMap atomic symlink swaps.
-
-### HTTP provider
-
-No explicit reload needed — cache entries expire per their `ttl` and are re-fetched on next lookup.
-
-### ConfigMap provider
-
-Labeled ConfigMaps are watched. Added and removed digests take effect as soon as the watch event arrives; while the watch is failing, the previous state is kept up to `max_stale_seconds`.
-
-## Key Rotation
-
-Multi-tenancy supports multiple API keys per tenant specifically for zero-downtime key rotation:
-
-1. Add the new key to `tenants.toml`, issue it via the HTTP provider, or add its digest to the tenant's labeled ConfigMap.
-2. Wait for hot-reload (file), TTL expiry (HTTP), or the watch event (ConfigMap, usually within a second).
-3. Update clients to use the new key.
-4. Remove the old key from config.
-
-Both old and new keys are valid simultaneously during the transition window.
-
-## Migration from Single-Tenant
-
-1. Create target namespace(s) for your tenant(s).
-2. Write `tenants.toml` with your existing API key as a tenant entry, pointing to the existing namespace:
-   ```toml
-   [[tenants]]
-   name = "default"
-   namespace = "your-existing-namespace"
-   api_keys = ["your-existing-api-key"]
-   ```
-3. Add `[tenants]` section to `server.toml`:
-   ```toml
-   [tenants]
-   provider = "file"
-   ```
-4. Remove `api_key` from `[server]` in `server.toml`.
-5. Deploy. The existing key continues working, now as a tenant key.
-6. Add more tenants as needed.
-
-**Rollback:** Remove the `[tenants]` section from `server.toml`, restore `server.api_key`, restart.
-
-## Isolation Model
-
-The server itself does not enforce resource quotas or network policies. Isolation is delegated to Kubernetes:
-
-| Dimension | Kubernetes Mechanism | Scope |
-|-----------|---------------------|-------|
-| Resource quota | `ResourceQuota` | Per-namespace CPU, memory, storage |
-| Default limits | `LimitRange` | Per-namespace default container resources |
-| Network isolation | Egress sidecar | Per-sandbox outbound policy via egress proxy |
-| Sandbox count | `ResourceQuota` (pod count) | Per-namespace pod limit |
-| RBAC | `RoleBinding` | Per-namespace API access |
-
-::: info Pool APIs are not tenant-scoped
-Pool management routes (`/pools`) currently operate in the server's configured default namespace, not the authenticated tenant's namespace. Pools are shared resources. If you need per-tenant pool isolation, create separate server deployments or wait for future per-tenant pool support.
-:::
+- **Rotate a tenant API key**: Add the new key (or SHA-256 digest) alongside the old one, wait for reload (~2s for `file`, watch delivery for `configmap`, or `ttl` for `http`), roll clients over to the new key, then remove the old key.
+- **Migrate from single-tenant**: Put your existing `[server].api_key` into `tenants.toml` mapped to your current `[kubernetes].namespace`, enable `[tenants] provider = "file"`, and remove `api_key` from `[server]`.
 
 ## Troubleshooting
 
-| Symptom | Cause | Fix |
-|---------|-------|-----|
-| Server exits at startup: "Multi-tenancy requires Kubernetes namespaces" | `runtime.type = "docker"` with `[tenants]` configured | Use Kubernetes runtime or remove `[tenants]` |
-| Server exits: "Remove server.api_key from server.toml" | Both `server.api_key` and `[tenants]` present | Remove `api_key` from `[server]` section |
-| Server exits: namespace not found | Tenant namespace doesn't exist | `kubectl create namespace <ns>` before starting server |
-| 401 on valid key after config change | Hot-reload hasn't picked up change yet | Wait 2s (file) or TTL seconds (HTTP) |
-| 503 TENANT_PROVIDER_UNAVAILABLE | HTTP endpoint unreachable and cache expired past `max_stale_seconds` | Fix endpoint connectivity; increase `max_stale_seconds` |
-| Duplicate api_key error at startup | Same key assigned to multiple tenants | Ensure each key is unique across all tenants |
+| Symptom | Common Cause | Resolution |
+|---|---|---|
+| Server exits complaining about Docker or `server.api_key` | `runtime.type = "docker"` or `[server].api_key` still set alongside `[tenants]` | Use `runtime.type = "kubernetes"` and remove `api_key` from `[server]`. |
+| Server exits with namespace not found | Target namespace in `tenants.toml` or labeled `ConfigMap` is missing | Pre-create every tenant namespace with `kubectl create namespace`. |
+| `401 Unauthorized` right after adding a key | Reload window or `ConfigMap` key missing `<namespace>.` prefix / non-hex digest | Wait 2s (`file`) or `ttl` (`http`); for `configmap`, verify namespace label `opensandbox.io/tenant-keys=true`, `<namespace>.` key prefix, and lowercase SHA-256 digest. |
+| `503 TENANT_PROVIDER_UNAVAILABLE` | HTTP lookup endpoint or Kubernetes watch unreachable longer than `max_stale_seconds` | Restore provider connectivity or tune `max_stale_seconds`. |
