@@ -632,13 +632,13 @@ class LogConfig(BaseModel):
         """Return the effective file path, using default if file_enabled and not overridden."""
         if not self.file_enabled:
             return None
-        return str(Path(self.file_path or self.DEFAULT_FILE_PATH).expanduser())
+        return os.path.expanduser(self.file_path or self.DEFAULT_FILE_PATH)
 
     def resolved_access_file_path(self) -> Optional[str]:
         """Return the effective access file path (defaults to separate file when file_enabled)."""
         if not self.file_enabled:
             return None
-        return str(Path(self.access_file_path or self.DEFAULT_ACCESS_FILE_PATH).expanduser())
+        return os.path.expanduser(self.access_file_path or self.DEFAULT_ACCESS_FILE_PATH)
 
 
 class ServerConfig(BaseModel):
