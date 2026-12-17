@@ -15,10 +15,9 @@
 """
 Snapshot persistence backends.
 
-Exports are resolved lazily: importing ``factory`` eagerly imports the
-``services`` package, which eagerly imports the Docker and Kubernetes service
-stack and transitively returns to this package. Top-level imports here would
-fail when the CLI entry point loads this package before ``services``.
+Resolve backend exports lazily. The backends import service models, and
+service initialization loads the snapshot factory through snapshot_restore.
+Keep importing the package itself independent of service initialization.
 """
 
 from __future__ import annotations

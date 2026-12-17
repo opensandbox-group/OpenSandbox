@@ -33,7 +33,6 @@ import type {
   MoveEntry,
   Permission,
   RenameFileItem,
-  ReplaceFileContentItem,
   ReadBytesResponse,
   ReadBytesStream,
   SearchEntry,
@@ -41,6 +40,7 @@ import type {
   SetPermissionEntry,
   WriteEntry,
 } from "../models/filesystem.js";
+import { replaceItemsByPath } from "./replaceItems.js";
 import { throwOnUploadFailure } from "./uploadFailure.js";
 import { createReadBytesResponse, readResponseBody } from "./downloadResponse.js";
 
@@ -134,6 +134,8 @@ export class IsolatedFilesystemAdapter implements SandboxFiles {
       null as unknown as ExecdPaths["/v1/isolated/session/{sessionId}/files/info"]["get"]["responses"][200]["content"]["application/json"],
     ListDirectoryOk:
       null as unknown as ExecdPaths["/v1/isolated/session/{sessionId}/directories/list"]["get"]["responses"][200]["content"]["application/json"],
+    ReplaceContentsOk:
+      null as unknown as ExecdPaths["/v1/isolated/session/{sessionId}/files/replace"]["post"]["responses"][200]["content"]["application/json"],
   };
 
   constructor(
@@ -270,38 +272,53 @@ export class IsolatedFilesystemAdapter implements SandboxFiles {
   }
 
   async replaceContents(entries: ContentReplaceEntry[]): Promise<void> {
-    const req: Record<string, ReplaceFileContentItem> = {};
-    for (const e of entries) {
-      req[e.path] = { old: e.oldContent, new: e.newContent };
-    }
+    const req = replaceItemsByPath(entries);
     const { error, response } = await this.client.POST(
       "/v1/isolated/session/{sessionId}/files/replace",
       {
         params: { path: { sessionId: this.sessionId } },
         body: req as any,
+        parseAs: "text",
       },
     );
     throwOnOpenApiFetchError({ error, response }, "Replace contents failed");
   }
 
   async replaceContentsDetailed(entries: ContentReplaceEntry[]): Promise<ContentReplaceResult[]> {
-    const req: Record<string, ReplaceFileContentItem> = {};
-    for (const e of entries) {
-      req[e.path] = { old: e.oldContent, new: e.newContent };
-    }
+    const req = replaceItemsByPath(entries);
     const { data, error, response } = await this.client.POST(
       "/v1/isolated/session/{sessionId}/files/replace",
       {
-        params: { path: { sessionId: this.sessionId } },
+        params: { path: { sessionId: this.sessionId }, query: { verbose: true } },
         body: req as any,
+        parseAs: "text",
       },
     );
     throwOnOpenApiFetchError({ error, response }, "Replace contents failed");
-    if (!data) return [];
-    return Object.entries(data as Record<string, any>).map(([path, result]) => ({
-      path,
-      replacedCount: result.replacedCount,
-    }));
+
+    const text = data?.trim() ?? "";
+    if (!text) return [];
+
+    let ok: typeof IsolatedFilesystemAdapter.Api.ReplaceContentsOk | undefined;
+    try {
+      ok = JSON.parse(text) as typeof IsolatedFilesystemAdapter.Api.ReplaceContentsOk;
+    } catch (e) {
+      throw new Error(
+        `Replace contents failed: unexpected response shape (${e instanceof Error ? e.message : String(e)})`,
+      );
+    }
+    if (typeof ok !== "object" || ok === null || Array.isArray(ok)) {
+      throw new Error("Replace contents failed: unexpected response shape (expected object)");
+    }
+    return Object.entries(ok).map(([path, result]) => {
+      const replacedCount = (result as { replacedCount?: unknown } | null)?.replacedCount;
+      if (typeof replacedCount !== "number") {
+        throw new Error(
+          `Replace contents failed: unexpected response shape (invalid entry for ${path})`,
+        );
+      }
+      return { path, replacedCount };
+    });
   }
 
   async search(entry: SearchEntry): Promise<SearchFilesResponse> {

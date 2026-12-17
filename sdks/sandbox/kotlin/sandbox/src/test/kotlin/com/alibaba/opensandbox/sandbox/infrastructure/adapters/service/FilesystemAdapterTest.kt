@@ -18,9 +18,11 @@ package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
+import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxError
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.ByteRange
+import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.ContentReplaceEntry
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
 import com.alibaba.opensandbox.sandbox.domain.services.IdentityFilesystem
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.isFileNotFound
@@ -308,4 +310,37 @@ class FilesystemAdapterTest {
     fun `isFileNotFound is false for non-sandbox exceptions`() {
         assertFalse(RuntimeException("boom").isFileNotFound())
     }
+
+    @Test
+    fun `replaceContents rejects two entries for the same path before sending`() {
+        val entries = duplicatePathReplaceEntries()
+        val isolated =
+            IsolatedFilesystemAdapter(
+                httpClientProvider,
+                SandboxEndpoint("${mockWebServer.hostName}:${mockWebServer.port}"),
+                "0f7d1c1e-2a2c-4f0a-9b3e-3b6f3d8a1c2d",
+            )
+        // Would let a request through if validation were missing.
+        repeat(4) { mockWebServer.enqueue(MockResponse().setResponseCode(200).setBody("{}")) }
+
+        val calls =
+            listOf<() -> Unit>(
+                { filesystemAdapter.replaceContents(entries) },
+                { filesystemAdapter.replaceContentsDetailed(entries) },
+                { isolated.replaceContents(entries) },
+                { isolated.replaceContentsDetailed(entries) },
+            )
+        for (call in calls) {
+            val ex = assertThrows<InvalidArgumentException> { call() }
+            assertTrue(ex.message!!.contains("/tmp/a.txt"), ex.message)
+        }
+        assertEquals(0, mockWebServer.requestCount)
+    }
+
+    private fun duplicatePathReplaceEntries(): List<ContentReplaceEntry> =
+        listOf(
+            ContentReplaceEntry.builder().path("/tmp/a.txt").oldContent("one").newContent("1").build(),
+            ContentReplaceEntry.builder().path("/tmp/b.txt").oldContent("x").newContent("y").build(),
+            ContentReplaceEntry.builder().path("/tmp/a.txt").oldContent("two").newContent("2").build(),
+        )
 }

@@ -157,6 +157,68 @@ class HelmOptionsTests(unittest.TestCase):
         for key in ("livenessProbe", "readinessProbe"):
             self.assertEqual(container(deploy)[key], container(default)[key])
 
+    def test_gateway_rbac_and_fastpath_identity(self) -> None:
+        default_rendered = objects(CHARTS / "ingress-gateway")
+        default_deploy = deployment(default_rendered, "opensandbox-ingress-gateway")
+        self.assertTrue(
+            all(not arg.startswith("--namespace=") for arg in container(default_deploy)["args"])
+        )
+        default_role = resource(
+            default_rendered, "ClusterRole", "opensandbox-ingress-gateway-reader-full"
+        )
+        self.assertEqual(
+            default_role["rules"],
+            [
+                {
+                    "apiGroups": ["sandbox.opensandbox.io"],
+                    "resources": ["batchsandboxes", "batchsandboxes/status"],
+                    "verbs": ["get", "list", "watch"],
+                }
+            ],
+        )
+
+        agent_role = resource(
+            objects(CHARTS / "ingress-gateway", {"gateway": {"providerType": "agent-sandbox"}}),
+            "ClusterRole",
+            "opensandbox-ingress-gateway-reader-full",
+        )
+        self.assertEqual(
+            agent_role["rules"],
+            [
+                {
+                    "apiGroups": ["agents.x-k8s.io"],
+                    "resources": ["sandboxes"],
+                    "verbs": ["get", "list", "watch"],
+                }
+            ],
+        )
+
+        fsb_rendered = objects(
+            CHARTS / "ingress-gateway",
+            {
+                "fullnameOverride": "custom-gateway",
+                "gateway": {
+                    "providerType": "fast-sandbox",
+                    "fastpathEndpoint": "fast-sandbox-fastpath.opensandbox-system.svc:9090",
+                    "fastSandboxNamespace": "tenant-a",
+                    "fastpathAuth": {"enabled": True},
+                },
+            },
+        )
+        fsb_role = resource(fsb_rendered, "ClusterRole", "custom-gateway-reader-full")
+        self.assertEqual(fsb_role["rules"], [])
+        fsb_env = {
+            entry["name"]: entry["valueFrom"]["fieldRef"]["fieldPath"]
+            for entry in container(deployment(fsb_rendered, "custom-gateway"))["env"]
+        }
+        self.assertEqual(
+            fsb_env,
+            {
+                "POD_NAMESPACE": "metadata.namespace",
+                "POD_SERVICE_ACCOUNT": "spec.serviceAccountName",
+            },
+        )
+
     def test_extra_files_content_and_mounts(self) -> None:
         files = {
             "template.yaml": "# template\nkind: Pod\n",

@@ -69,13 +69,14 @@ func TestAgentSandboxProvider_Start_Success(t *testing.T) {
 	// Register explicitly: the fake client's plural guessing does not produce "sandboxes".
 	assert.NoError(t, fakeDyn.Tracker().Create(gvr, obj, namespace))
 
-	provider := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	provider, err := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	assert.NoError(t, err)
 	assert.Equal(t, gvr, provider.gvr)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	err := provider.Start(ctx)
+	err = provider.Start(ctx)
 	assert.NoError(t, err, "Start should succeed with fake dynamic informer")
 
 	key := obj.GetNamespace() + "/" + obj.GetName()
@@ -106,12 +107,13 @@ func TestAgentSandboxProvider_Start_ContextCancelled(t *testing.T) {
 		},
 	)
 
-	provider := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	provider, err := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	assert.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // cancel before start
 
-	err := provider.Start(ctx)
+	err = provider.Start(ctx)
 	assert.Error(t, err, "Start should fail when context already cancelled")
 }
 
@@ -141,11 +143,12 @@ func TestAgentSandboxProvider_GetEndpoint_ServiceFQDN(t *testing.T) {
 		},
 	)
 
-	provider := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	provider, err := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	assert.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err := provider.Start(ctx)
+	err = provider.Start(ctx)
 	assert.NoError(t, err)
 
 	// Seed store
@@ -171,11 +174,12 @@ func TestAgentSandboxProvider_GetEndpoint_NotFound(t *testing.T) {
 		},
 	)
 
-	provider := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	provider, err := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	assert.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err := provider.Start(ctx)
+	err = provider.Start(ctx)
 	assert.NoError(t, err)
 
 	_, err = provider.getEndpoint("missing")
@@ -201,11 +205,12 @@ func TestAgentSandboxProvider_GetEndpoint_NoServiceFQDN(t *testing.T) {
 		},
 	)
 
-	provider := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	provider, err := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	assert.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err := provider.Start(ctx)
+	err = provider.Start(ctx)
 	assert.NoError(t, err)
 
 	// Seed store
@@ -245,11 +250,12 @@ func TestAgentSandboxProvider_GetEndpoint_NotReadyCondition(t *testing.T) {
 		},
 	)
 
-	provider := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	provider, err := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	assert.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err := provider.Start(ctx)
+	err = provider.Start(ctx)
 	assert.NoError(t, err)
 
 	// Seed store
@@ -286,7 +292,8 @@ func TestAgentSandboxProvider_GetEndpoint_GlobalWatchAcrossNamespaces(t *testing
 			gvr: "SandboxList",
 		},
 	)
-	provider := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	provider, err := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	assert.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -333,7 +340,8 @@ func TestAgentSandboxProvider_GetEndpoint_AmbiguousAcrossNamespaces(t *testing.T
 			gvr: "SandboxList",
 		},
 	)
-	provider := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	provider, err := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	assert.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -341,7 +349,7 @@ func TestAgentSandboxProvider_GetEndpoint_AmbiguousAcrossNamespaces(t *testing.T
 	assert.NoError(t, provider.informer.GetStore().Add(first))
 	assert.NoError(t, provider.informer.GetStore().Add(second))
 
-	_, err := provider.getEndpoint(name)
+	_, err = provider.getEndpoint(name)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "ambiguous sandbox id")
 }

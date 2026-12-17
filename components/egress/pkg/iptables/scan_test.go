@@ -22,6 +22,7 @@ import (
 )
 
 func TestScanControlBypassIsOptIn(t *testing.T) {
+	t.Setenv(constants.EnvScanConfig, "")
 	for _, policyMode := range []string{"dns+nft", "forward"} {
 		t.Setenv(constants.EnvEgressMode, policyMode)
 		for _, mode := range []string{"off", "detect", "quarantine"} {
@@ -46,6 +47,7 @@ func TestScanControlBypassIsOptIn(t *testing.T) {
 }
 
 func TestScanControlRemovalAfterModeChange(t *testing.T) {
+	t.Setenv(constants.EnvScanConfig, "")
 	t.Setenv(constants.EnvScanDetection, "quarantine")
 	installed := append(dnsRedirectRules(15353, nil, "-A"), transparentHTTPRules(8080, 10042, "80,443", "-A")...)
 	for _, mode := range []string{"off", "detect"} {

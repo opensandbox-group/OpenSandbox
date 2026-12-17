@@ -1679,3 +1679,8 @@ func (q *subjectIntentQueue) contents() []fastSandboxSubjectIntent {
 	}
 	return entries
 }
+
+// A receiver fixture has no published mitmdump PID and cannot attest to HTTP sockets.
+func (s *fastSandboxPolicyServer) publishSubjectClient(client *revision.SubjectLifecycleClient, handoff mitmproxy.SubjectRevisionIPCConfig) {
+	s.publishSubjectProcess(client, handoff, 0)
+}

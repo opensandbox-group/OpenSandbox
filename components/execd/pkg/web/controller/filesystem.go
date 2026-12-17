@@ -220,6 +220,16 @@ func (c *FilesystemController) RemoveDirs() {
 			c.handleFileError(err)
 			return
 		}
+		// Stat follows a symbolic link, so a link to a directory is still
+		// accepted; RemoveAll then removes only the link.
+		if info, err := os.Stat(resolvedDir); err == nil && !info.IsDir() {
+			c.RespondError(
+				http.StatusBadRequest,
+				model.ErrorCodeInvalidRequest,
+				fmt.Sprintf("path is not a directory: %s; use DELETE /files to remove a file", dir),
+			)
+			return
+		}
 		if err := os.RemoveAll(resolvedDir); err != nil {
 			c.RespondError(
 				http.StatusInternalServerError,

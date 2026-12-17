@@ -58,10 +58,10 @@ gateway:
   # -- Gateway container port.
   port: 28888
 
-  # -- Namespace where the gateway dataplane workloads run.
+  # -- Deprecated and ignored; the gateway watches sandboxes across all namespaces (use gateway.fastSandboxNamespace to scope unsigned Fast Sandbox routing).
   dataplaneNamespace: "opensandbox"
 
-  # -- Gateway provider type (e.g. batchsandbox).
+  # -- Gateway provider type (batchsandbox, agent-sandbox, or fast-sandbox).
   providerType: "batchsandbox"
 
   # -- Routing mode: header (including wildcard hosts) or uri.
@@ -210,5 +210,5 @@ gateway:
 
 rbac:
   # -- Specifies whether the gateway RBAC resources (ClusterRole + binding for
-  # reading pods/services and BatchSandboxes) should be created.
+  # reading configured sandbox CRDs) should be created.
   create: true

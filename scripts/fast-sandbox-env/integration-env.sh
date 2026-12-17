@@ -4772,9 +4772,22 @@ rootfs_only_verify() {
 	fi
 	# Durability, not scheme: an OCI-backed sandbox publishes even a Full
 	# pause checkpoint through publishOCISnapshot() (oci:// ref); the native
-	# store would be s3://. Both mean the checkpoint is durable.
-	local checkpoint_ref
-	checkpoint_ref="$(kubectl_get "sandbox/$restore_id" '{.status.runtime.checkpoint.manifestRef}' 2>/dev/null)"
+	# store would be s3://. Server reports Paused during background OCI
+	# Publishing (oci-provisional:// ref), so poll until remote publication
+	# commits the durable manifestRef.
+	local checkpoint_ref checkpoint_attempt=0
+	while :; do
+		checkpoint_ref="$(kubectl_get "sandbox/$restore_id" '{.status.runtime.checkpoint.manifestRef}' 2>/dev/null || true)"
+		if [[ "$checkpoint_ref" == "s3://"* || "$checkpoint_ref" == "oci://"* ]]; then
+			break
+		fi
+		if [[ "$checkpoint_ref" != "oci-provisional://"* && -n "$checkpoint_ref" ]]; then
+			break
+		fi
+		checkpoint_attempt=$((checkpoint_attempt + 1))
+		(( checkpoint_attempt >= 120 )) && break
+		sleep 1
+	done
 	[[ "$checkpoint_ref" == "s3://"* || "$checkpoint_ref" == "oci://"* ]] \
 		|| fail "pause of the cold-booted sandbox recorded no durable checkpoint (manifestRef: ${checkpoint_ref:-<none>})"
 	pass "pause on the cold-booted descendant: full checkpoint durable, route released"
