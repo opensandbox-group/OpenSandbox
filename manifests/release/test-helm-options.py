@@ -119,6 +119,20 @@ class HelmOptionsTests(unittest.TestCase):
             cleared_server["spec"]["template"]["spec"],
         )
         self.assertNotIn("lifecycle", container(cleared_server))
+        for custom_lifecycle in (
+            {"preStop": {"httpGet": {"path": "/health", "port": "http"}}},
+            {"preStop": {"sleep": {"seconds": 10}}},
+        ):
+            with self.subTest(lifecycle=custom_lifecycle):
+                overridden = deployment(
+                    objects(
+                        CHARTS / "server",
+                        {"server": {"lifecycle": custom_lifecycle}},
+                    ),
+                    "opensandbox-server",
+                )
+                self.assertEqual(container(overridden)["lifecycle"], custom_lifecycle)
+                self.assertNotIn("exec", container(overridden)["lifecycle"]["preStop"])
         self.assertNotIn("strategy", gateway["spec"])
         self.assertNotIn(
             "terminationGracePeriodSeconds", gateway["spec"]["template"]["spec"]
