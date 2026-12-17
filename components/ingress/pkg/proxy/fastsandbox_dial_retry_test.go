@@ -17,6 +17,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -25,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -636,6 +638,169 @@ func TestFastSandboxPreConnectDialRetryModeURI(t *testing.T) {
 	require.Equal(t, "uri-ok", rec.Body.String())
 	require.Equal(t, int32(1), hits.Load())
 	require.Equal(t, int32(2), resolver.calls.Load())
+}
+
+// Reproduces the http.Transport race where a bodyless POST triggers a
+// speculative dial that fails while acquiring an idle pooled connection
+// returned by another request, and the backend then drops that reused
+// connection after executing the POST.
+func TestFastSandboxPreConnectDialRetryDoesNotReplayBodylessPostAfterPooledConnAndSpeculativeDialError(t *testing.T) {
+	holdEntered := make(chan struct{})
+	releaseHold := make(chan struct{})
+	dial2Started := make(chan struct{})
+	releaseDial2 := make(chan struct{})
+	dial2Failed := make(chan struct{})
+
+	var oldPostHits atomic.Int32
+	oldBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hold" {
+			close(holdEntered)
+			<-releaseHold
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		oldPostHits.Add(1)
+		// Wait until the speculative dial has failed and recorded dialErr on
+		// this request's fastPathDialConfig before dropping the reused conn.
+		<-dial2Failed
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		}
+	}))
+	defer oldBackend.Close()
+
+	var newHits atomic.Int32
+	newBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		newHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer newBackend.Close()
+
+	resolver := &switchingFastPathResolver{}
+	resolver.setRoute(oldBackend.URL, "cred-old")
+	provider := sandbox.NewFastSandboxProviderWithResolver(resolver, time.Second, fastpathv2.EndpointAccessMode_DIRECT_FASTLET_PROXY)
+	warmFastSandboxCache(t, provider)
+
+	var dialCount atomic.Int32
+	baseDialer := &net.Dialer{Timeout: 5 * time.Second}
+	transport := &http.Transport{
+		MaxIdleConns:        4,
+		MaxIdleConnsPerHost: 4,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			if dialCount.Add(1) == 2 {
+				close(dial2Started)
+				<-releaseDial2
+				return nil, syscall.ECONNREFUSED
+			}
+			return baseDialer.DialContext(ctx, network, address)
+		},
+	}
+	enableFastPathDialTimeout(transport)
+	// Wrap the enabled dialer to signal right after wrapFastPathDialContext has
+	// recorded dialErr on fastPathDialConfig.
+	wrappedDial := transport.DialContext
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := wrappedDial(ctx, network, address)
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			close(dial2Failed)
+		}
+		return conn, err
+	}
+
+	p := newTestFSBProxy(provider)
+	p.httpTransport = transport
+
+	// 1) Start GET /hold so conn #1 is established and currently busy.
+	holdDone := make(chan struct{})
+	go func() {
+		defer close(holdDone)
+		req := httptest.NewRequest(http.MethodGet, "http://ingress/hold", nil)
+		req.Header.Set(SandboxIngress, fsbScopeVector)
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+	}()
+	<-holdEntered
+
+	// Point resolver at newBackend so any erroneous retry would hit newBackend.
+	resolver.setRoute(newBackend.URL, "cred-new")
+
+	// 2) Start bodyless POST /mutate: hits stale cached oldBackend, sees no
+	//    idle conn yet, and kicks off speculative dial #2.
+	postRec := httptest.NewRecorder()
+	postDone := make(chan struct{})
+	go func() {
+		defer close(postDone)
+		req := httptest.NewRequest(http.MethodPost, "http://ingress/mutate", http.NoBody)
+		req.Header.Set(SandboxIngress, fsbScopeVector)
+		p.ServeHTTP(postRec, req)
+	}()
+	<-dial2Started
+
+	// 3) Finish GET /hold so conn #1 returns to the idle pool and is handed to
+	//    POST /mutate, then fail speculative dial #2.
+	close(releaseHold)
+	<-holdDone
+	close(releaseDial2)
+	<-postDone
+
+	require.Equal(t, http.StatusBadGateway, postRec.Code)
+	require.Equal(t, int32(1), oldPostHits.Load())
+	require.Equal(t, int32(0), newHits.Load(), "must not replay bodyless POST that already reached backend on a pooled conn")
+}
+
+type closeGuardedBody struct {
+	reader *strings.Reader
+	closed atomic.Bool
+}
+
+func (b *closeGuardedBody) Read(p []byte) (int, error) {
+	if b.closed.Load() {
+		return 0, http.ErrBodyReadAfterClose
+	}
+	return b.reader.Read(p)
+}
+
+func (b *closeGuardedBody) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
+func TestFastSandboxPreConnectDialRetryPreservesBodyAcrossClose(t *testing.T) {
+	underlying := &closeGuardedBody{reader: strings.NewReader("must-stay-open")}
+	tracker := &bodyReadTracker{ReadCloser: underlying}
+	require.NoError(t, tracker.Close())
+	require.False(t, underlying.closed.Load(), "bodyReadTracker.Close must not close the underlying request body")
+
+	deadURL := closedTCPURL(t)
+	var hits atomic.Int32
+	newBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		require.Equal(t, "must-stay-open", string(body))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer newBackend.Close()
+
+	resolver := &switchingFastPathResolver{}
+	resolver.setRoute(deadURL, "cred-old")
+	provider := sandbox.NewFastSandboxProviderWithResolver(resolver, time.Second, fastpathv2.EndpointAccessMode_DIRECT_FASTLET_PROXY)
+	warmFastSandboxCache(t, provider)
+	resolver.setRoute(newBackend.URL, "cred-new")
+
+	p := newTestFSBProxy(provider)
+	req := httptest.NewRequest(http.MethodPost, "http://ingress/command", underlying)
+	req.ContentLength = int64(len("must-stay-open"))
+	req.Header.Set(SandboxIngress, fsbScopeVector)
+	rec := httptest.NewRecorder()
+
+	p.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, int32(1), hits.Load())
 }
 
 type callbackLifecycle struct {
