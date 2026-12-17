@@ -511,10 +511,7 @@ func killCommandProcessGroup(pid int, sig syscall.Signal) error {
 
 // cancelCommandProcessGroup sends SIGKILL to the command's process group while
 // mp still owns the numeric PID/PGID, reporting whether a deadline cancellation
-// delivered the signal. On Linux without init mode, mp.Cancel relies on
-// managedProcess.Wait's waitid(WNOWAIT) exit barrier, which fails closed and
-// disables signaling if waitid is unavailable or denied (matching
-// RunManagedCommand).
+// delivered the signal.
 func cancelCommandProcessGroup(
 	ctx context.Context,
 	mp *managedProcess,
