@@ -441,12 +441,36 @@ class HelmOptionsTests(unittest.TestCase):
                 )
 
     def test_fast_sandbox_controller_has_no_disruption_budget(self) -> None:
+        def controller_budgets(rendered: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return [
+                obj
+                for obj in rendered
+                if obj["kind"] == "PodDisruptionBudget"
+                and (
+                    obj["metadata"]["name"] == "fast-sandbox-controller"
+                    or obj["spec"]
+                    .get("selector", {})
+                    .get("matchLabels", {})
+                    .get("app")
+                    == "fast-sandbox-controller"
+                )
+            ]
+
         rendered = objects(CHARTS / "fast-sandbox")
-        self.assertFalse(any(obj["kind"] == "PodDisruptionBudget" for obj in rendered))
+        self.assertEqual(controller_budgets(rendered), [])
         self.assertEqual(
             deployment(rendered, "fast-sandbox-controller")["spec"]["strategy"],
             {"type": "Recreate"},
         )
+        disabled = objects(CHARTS / "fast-sandbox", {"controller": {"enabled": False}})
+        self.assertFalse(
+            any(
+                obj["kind"] == "Deployment"
+                and obj["metadata"]["name"] == "fast-sandbox-controller"
+                for obj in disabled
+            )
+        )
+        self.assertEqual(controller_budgets(disabled), [])
         result = render(CHARTS / "fast-sandbox", {"controller": {"replicaCount": 2}})
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("controller.replicaCount must be 1", result.stderr)
