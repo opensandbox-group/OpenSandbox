@@ -14,9 +14,10 @@
 
 """Bounded subject installation owner with optional dispatch-only TLS registries.
 
-One operation lock owns routing, receiver calls, lifecycle publication and the
-terminal latch. No socket I/O happens under it. InstallationReceiver never
-performs admission; the optional registries consume only the dispatch view.
+The owner lock protects routing, publication and the terminal latch. Each
+registration serializes its own revision calls and lifecycle changes. Never
+wait for a registration lock while holding the owner lock. InstallationReceiver
+performs no admission. The optional registries consume only the dispatch view.
 With an attached admission runtime, lifecycle teardown is two-phase: fence
 under the lock, close and wait outside it, then publish the frozen receipt.
 Without one, an unload receipt proves installation cleanup only.
@@ -30,7 +31,7 @@ import json
 import sys
 import threading
 import time
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -139,6 +140,7 @@ class _Entry:
     prepared: Revision | None = None
     registry: SubjectRegistry | None = None
     publication: _Publication = field(default_factory=_Publication)
+    operation_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,7 +210,8 @@ class SubjectRevisionOwner:
 
     A receiver exception fences only its entry. An unexpected bookkeeping or
     result-publication exception latches the entire owner terminal before unlock.
-    Different subjects have separate revision state, but validation is serialized.
+    Each registration serializes revision operations with its lifecycle changes.
+    Snapshot validation for independent registrations can proceed concurrently.
     """
 
     def __init__(self, control_generation: str, *, max_subjects: int,
@@ -360,28 +363,37 @@ class SubjectRevisionOwner:
             raise SubjectError(503, "subject_failed")
         return entry
 
+    def _require_entry(self, entry: _Entry) -> _Entry:
+        current = self._lookup(entry.target)
+        if current is not entry:
+            # An identical target may have been unloaded and registered again.
+            raise SubjectError(409, "subject_generation_mismatch")
+        return entry
+
     def _call(self, entry: _Entry, operation: str, *args: Any) -> Any:
-        rejected = failed = False
         try:
             return getattr(entry.receiver, operation)(*args)
         except RevisionError:
             rejected = True
         except Exception:  # noqa: BLE001 - only a located receiver may fail independently
-            failed = True
+            rejected = False
         if rejected:
             raise SubjectError(409, "revision_rejected")
-        if failed:
+
+        def fence() -> None:
+            self._require_entry(entry)
             entry.failed = True
             entry.snapshot = None
             self._publish_entry(entry)
             ticket = self._fence_locked(targets=(entry.target,), addresses=entry.source_addresses)
             if ticket is not None:
                 self._deferred.append(ticket)
-            raise SubjectError(503, "subject_failed")
+        self._run(fence)
+        raise SubjectError(503, "subject_failed")
 
     def _revision_call(self, operation: str, target: Target, revision: Revision,
                        *args: Any) -> Revision:
-        def perform() -> Revision:
+        def pin() -> _Entry:
             if (type(revision) is not Revision
                     or not valid_identity(revision.control_generation, 128)
                     or not valid_identity(revision.subject_generation, 128)
@@ -390,23 +402,31 @@ class SubjectRevisionOwner:
             self._check_control(revision.control_generation)
             if target.subject_generation != revision.subject_generation:
                 raise SubjectError(409, "subject_generation_mismatch")
-            entry = self._lookup(target)
+            return self._lookup(target)
+
+        entry = self._run(pin)
+        with entry.operation_lock:
+            self._run(lambda: self._require_entry(entry))
             result = self._call(entry, operation, revision, *args)
             if operation == "prepare":
-                # An exact active retry is a receiver no-op: it must neither
-                # replace a pending candidate nor restore suspended authority.
-                if self._call(entry, "readback") != revision:
-                    entry.prepared = revision
+                active = self._call(entry, "readback")
             elif operation == "commit" and entry.prepared == revision:
-                entry.snapshot = self._call(entry, "acquire")
-                entry.prepared = None
-                # Synchronous: the registry request fence and retirement
-                # deadlines are published before this commit receipt returns.
-                self._publish_entry(entry)
-            elif operation == "abort" and entry.prepared == revision:
-                entry.prepared = None
-            return result
-        return self._run(perform)
+                snapshot = self._call(entry, "acquire")
+
+            def publish() -> Revision:
+                self._require_entry(entry)
+                if operation == "prepare":
+                    # Retrying the active revision cannot restore suspended authority.
+                    if active != revision:
+                        entry.prepared = revision
+                elif operation == "commit" and entry.prepared == revision:
+                    entry.snapshot = snapshot
+                    entry.prepared = None
+                    self._publish_entry(entry)
+                elif operation == "abort" and entry.prepared == revision:
+                    entry.prepared = None
+                return result
+            return self._run(publish)
 
     def prepare(self, target: Target, revision: Revision, payload: bytes) -> Revision:
         return self._revision_call("prepare", target, revision, payload)
@@ -418,7 +438,12 @@ class SubjectRevisionOwner:
         return self._revision_call("abort", target, revision)
 
     def readback(self, target: Target) -> Revision | None:
-        return self._run(lambda: self._call(self._lookup(target), "readback"))
+        entry = self._run(lambda: self._lookup(target))
+        with entry.operation_lock:
+            self._run(lambda: self._require_entry(entry))
+            result = self._call(entry, "readback")
+            self._run(lambda: self._require_entry(entry))
+            return result
 
     def acquire(self, target: Target) -> Snapshot | None:
         """In-process test inspection only; never exposes a registry or admission."""
@@ -442,7 +467,8 @@ class SubjectRevisionOwner:
         if self._entries.get(entry.target.subject_key) is not entry:
             return
         if entry.registry is not None:
-            entry.registry.publish_dispatch(entry.snapshot)
+            view = None if entry.snapshot is None else entry.receiver.active_selector_view(entry.snapshot.revision)
+            entry.registry.publish_dispatch(entry.snapshot, view)
         entry.publication.dispatch = SubjectDispatch(entry.target, entry.snapshot, entry.registry)
 
     def _revoke_entry(self, entry: _Entry) -> None:
@@ -594,7 +620,18 @@ class SubjectRevisionOwner:
         if type(sequence) is not int or not 1 <= sequence <= MAX_SEQUENCE:
             raise SubjectError(400, "malformed_request")
 
-        def perform() -> dict[str, Any]:
+        try:
+            target = Target.from_wire(value["target"])
+        except ValueError:
+            target = None
+        retry = object()
+
+        def pin() -> _Entry | None:
+            return None if target is None else self._entries.get(target.subject_key)
+
+        def perform() -> Any:
+            if self._pending is not None:
+                return retry
             last = self._last
             last_sequence = 0 if last is None else last.sequence
             if sequence == last_sequence:
@@ -605,10 +642,11 @@ class SubjectRevisionOwner:
                 raise SubjectError(409, "stale_lifecycle_sequence")
             if sequence != last_sequence + 1:
                 raise SubjectError(409, "sequence_gap")
-            try:
-                target = Target.from_wire(value["target"])
-            except ValueError:
+            if target is None:
                 result = _Result(400, "invalid_target")
+            elif self._entries.get(target.subject_key) is not entry:
+                # Membership changed while acquiring the registration lock.
+                return retry
             else:
                 if operation == "register":
                     result = self._register(target, addresses)
@@ -631,7 +669,14 @@ class SubjectRevisionOwner:
             self._last = record
             return receipt
 
-        outcome = self._run(perform, lifecycle=True)
+        while True:
+            # Wait for an earlier lifecycle receipt without blocking revision
+            # operations on the subject of this command.
+            entry = self._run(pin, lifecycle=True)
+            with entry.operation_lock if entry is not None else nullcontext():
+                outcome = self._run(perform)
+            if outcome is not retry:
+                break
         if type(outcome) is not _Pending:
             return outcome
         closed, remaining = self._settle(outcome.ticket)

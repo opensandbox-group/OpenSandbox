@@ -83,13 +83,16 @@ class SubjectRegistry(BoundConnectionRegistry):
         # an equal but distinct tuple must still take the validation path.
         return self._static_config.selectors
 
-    def publish_dispatch(self, snapshot):
+    def publish_dispatch(self, snapshot, view=None):
         revision = None if snapshot is None else snapshot.revision
         with self._lock:
             if self._closed or revision == self._dispatch_revision:
                 return
         # Compilation is on the install writer, before the short registry lock.
-        view = None if snapshot is None else compile_view(snapshot)
+        if view is None and snapshot is not None:
+            view = compile_view(snapshot)
+        elif view is not None and view.revision != revision:
+            raise ValueError("dispatch revision mismatch")
         with self._lock:
             # Compilation ran outside the lock; another writer or shutdown may
             # have published in the meantime. Keep the publication-time check.

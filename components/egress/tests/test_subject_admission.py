@@ -333,8 +333,7 @@ class SubjectAdmissionTest(unittest.TestCase):
         registry = self.owner.lookup_source("192.0.2.1").registry
         with patch.object(subject_admission, "compile_view", wraps=subject_admission.compile_view) as compile:
             self.install(f.B, epoch=2)
-            self.assertEqual(compile.call_count, 1)  # A is unchanged when B republishes the index.
-            compile.reset_mock()
+            compile.assert_not_called()  # Live dispatch reuses the prepared immutable selector view.
             snapshot = registry._dispatch_snapshot
             registry.publish_dispatch(snapshot)
             registry.deactivate()
@@ -505,8 +504,8 @@ class SubjectDrainTest(unittest.TestCase):
         order = []
         publish = registry.publish_dispatch
 
-        def observed(snapshot):
-            publish(snapshot)
+        def observed(snapshot, view):
+            publish(snapshot, view)
             # Fence is published while addresses still expose the old immutable view.
             order.append(("fence", self.owner.lookup_source("192.0.2.1") is old_view,
                           self.runtime.acquire_request(token).reason))
