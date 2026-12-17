@@ -203,6 +203,10 @@ err = sandbox.WatchFiles(ctx, "/workspace", opensandbox.WatchOptions{Recursive: 
 if errors.Is(err, opensandbox.ErrWatchInterrupted) {
     // rescan and watch again
 }
+
+// Watch as a specific Linux UID/GID
+err = userFiles.(opensandbox.WatchFilesystem).WatchFiles(ctx, "/home/app", opensandbox.WatchOptions{},
+    func(event opensandbox.FilesystemEvent) error { return nil })
 ```
 
 *(Use `sandbox.DownloadFileResponse(ctx, path, rangeHeader)` when you need HTTP status, `IsPartial()`, and `ContentRange` metadata alongside `Body`.)*
