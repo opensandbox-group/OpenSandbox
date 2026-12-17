@@ -76,6 +76,12 @@ class TestKeyValueType:
         result = KEY_VALUE.convert(t, None, None)  # type: ignore[arg-type]
         assert result is t
 
+    def test_rejects_empty_key(self) -> None:
+        import click
+
+        with pytest.raises(click.BadParameter, match="non-empty KEY"):
+            KEY_VALUE.convert("=val", None, None)
+
 
 class TestLoadJsonObject:
     def test_loads_object(self, tmp_path: Path) -> None:
@@ -92,7 +98,7 @@ class TestValidationMessage:
             image: str
 
         with pytest.raises(ValidationError) as exc_info:
-            _Model()
+            _Model.model_validate({})
         message = validation_message(exc_info.value)
         assert "image" in message
         assert ": " in message

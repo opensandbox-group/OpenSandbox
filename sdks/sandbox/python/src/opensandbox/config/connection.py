@@ -149,8 +149,12 @@ class ConnectionConfig(BaseModel):
     _API_VERSION = "v1"
 
     def model_post_init(self, __context: object) -> None:
-        # If the user explicitly provided `transport`, the SDK must not close it.
-        self._owns_transport = "transport" not in self.model_fields_set
+        # If the user explicitly provided a non-None `transport`, the SDK must not close it.
+        self._owns_transport = self.transport is None
+        if "protocol" not in self.model_fields_set:
+            inferred = _infer_protocol_from_domain(self.get_domain())
+            if inferred is not None:
+                self.protocol = inferred
         # Best-effort: attach the SDK host's own IP so the server can see the
         # client's self-reported address. Never overrides a user-supplied value
         # and is skipped silently when the IP cannot be determined.
@@ -277,11 +281,23 @@ class ConnectionConfig(BaseModel):
         """Get the full base URL for API requests."""
         # Ignore a trailing "/" or "/v1" like the other SDKs, so the version
         # prefix is never doubled ("//v1", "/v1/v1").
-        domain = self.get_domain().rstrip("/")
+        domain = self.get_domain().strip().rstrip("/")
         version_suffix = f"/{self._API_VERSION}"
         if domain.endswith(version_suffix):
             domain = domain[: -len(version_suffix)]
         # Allow domain to override protocol if it explicitly starts with a scheme
-        if domain.startswith("http://") or domain.startswith("https://"):
-            return f"{domain}/{self._API_VERSION}"
+        lowered = domain.lower()
+        if lowered.startswith("http://") or lowered.startswith("https://"):
+            scheme_end = domain.index("://")
+            normalized = f"{domain[:scheme_end].lower()}{domain[scheme_end:]}"
+            return f"{normalized}/{self._API_VERSION}"
         return f"{self.protocol}://{domain}/{self._API_VERSION}"
+
+
+def _infer_protocol_from_domain(domain: str) -> str | None:
+    lowered = domain.strip().lower()
+    if lowered.startswith("https://"):
+        return "https"
+    if lowered.startswith("http://"):
+        return "http"
+    return None

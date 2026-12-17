@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Awaitable, Optional, cast
 from urllib.parse import urlsplit
 
 import redis.asyncio as redis_async
@@ -32,8 +32,16 @@ def sanitize_dsn(dsn: str) -> str:
     """Strip credentials from a DSN for logging; unparsable -> placeholder."""
     try:
         parts = urlsplit(dsn.strip())
+        if not parts.scheme:
+            return "<unparsable-redis-dsn>"
+        if parts.scheme == "unix":
+            return f"unix://{parts.path}" if parts.path else "<unparsable-redis-dsn>"
+        hostname = parts.hostname
+        if not hostname:
+            return "<unparsable-redis-dsn>"
+        host = f"[{hostname}]" if ":" in hostname else hostname
         port = f":{parts.port}" if parts.port else ""
-        return f"{parts.scheme}://{parts.hostname}{port}{parts.path or ''}"
+        return f"{parts.scheme}://{host}{port}{parts.path or ''}"
     except ValueError:
         return "<unparsable-redis-dsn>"
 
@@ -56,7 +64,7 @@ async def connect_idle_pause_redis_from_config(
 
     client = redis_async.from_url(str(dsn).strip(), decode_responses=True)
     try:
-        await client.ping()
+        await cast(Awaitable[bool], client.ping())
     except BaseException:
         await client.aclose()
         raise

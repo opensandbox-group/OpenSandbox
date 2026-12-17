@@ -20,13 +20,14 @@ Implementation of FilesystemService that adapts openapi-python-client generated 
 This adapter handles file operations within sandboxes using the auto-generated API client.
 """
 
+import asyncio
 import json
 import logging
 import os
 import time
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator
-from io import IOBase, TextIOBase
+from io import BytesIO, IOBase, TextIOBase
 from typing import TypedDict
 
 import httpx
@@ -434,6 +435,7 @@ class FilesystemAdapter(Filesystem):
                         "File stream must be binary (opened with 'rb'). Text streams are not supported."
                     )
                 content = entry.data
+                _rewind_seekable_stream(content)
                 content_type = "application/octet-stream"
             else:
                 raise InvalidArgumentException(
@@ -516,7 +518,11 @@ class FilesystemAdapter(Filesystem):
                     yield content
                 else:
                     while True:
-                        chunk = content.read(64 * 1024)
+                        chunk = (
+                            content.read(64 * 1024)
+                            if isinstance(content, BytesIO)
+                            else await asyncio.to_thread(content.read, 64 * 1024)
+                        )
                         if not chunk:
                             break
                         if isinstance(chunk, str):

@@ -1811,6 +1811,14 @@ control_plane_up() {
 		--set runtime.overlaybd.poolLow=4 \
 		--set runtime.overlaybd.poolHigh=8 \
 		--set runtime.overlaybd.poolSizeGB=2 \
+		--set controller.resources.requests.cpu=100m \
+		--set controller.resources.requests.memory=128Mi \
+		--set controller.resources.limits.cpu=1 \
+		--set controller.resources.limits.memory=1Gi \
+		--set controller.fastletProxy.resources.requests.cpu=50m \
+		--set controller.fastletProxy.resources.requests.memory=64Mi \
+		--set controller.fastletProxy.resources.limits.cpu=500m \
+		--set controller.fastletProxy.resources.limits.memory=256Mi \
 		--set runtime.resources.agent.requests.cpu=250m \
 		--set runtime.resources.agent.requests.memory=256Mi \
 		--set runtime.resources.janitor.requests.cpu=50m \
@@ -3128,7 +3136,9 @@ node_agent_up() {
 		--set image.tag="$(image_tag "$IMG_NODEAGENT")" \
 		--set 'config.sources[0]=vm-console' \
 		--set config.clusterID="$NODEAGENT_CLUSTER_ID" \
-		--set hostPaths.vmConsole=/var/lib/fast-sandbox/firecracker
+		--set hostPaths.vmConsole=/var/lib/fast-sandbox/firecracker \
+		--set resources.requests.cpu=50m \
+		--set resources.requests.memory=128Mi
 	kubectl apply -f "$GEN_DIR/osb-node-agent.yaml" >/dev/null
 	wait_for "node-agent daemonset ready" 120 \
 		kubectl -n "$OSB_NS" rollout status daemonset/node-agent --timeout=10s
@@ -4772,9 +4782,22 @@ rootfs_only_verify() {
 	fi
 	# Durability, not scheme: an OCI-backed sandbox publishes even a Full
 	# pause checkpoint through publishOCISnapshot() (oci:// ref); the native
-	# store would be s3://. Both mean the checkpoint is durable.
-	local checkpoint_ref
-	checkpoint_ref="$(kubectl_get "sandbox/$restore_id" '{.status.runtime.checkpoint.manifestRef}' 2>/dev/null)"
+	# store would be s3://. Server reports Paused during background OCI
+	# Publishing (oci-provisional:// ref), so poll until remote publication
+	# commits the durable manifestRef.
+	local checkpoint_ref checkpoint_attempt=0
+	while :; do
+		checkpoint_ref="$(kubectl_get "sandbox/$restore_id" '{.status.runtime.checkpoint.manifestRef}' 2>/dev/null || true)"
+		if [[ "$checkpoint_ref" == "s3://"* || "$checkpoint_ref" == "oci://"* ]]; then
+			break
+		fi
+		if [[ "$checkpoint_ref" != "oci-provisional://"* && -n "$checkpoint_ref" ]]; then
+			break
+		fi
+		checkpoint_attempt=$((checkpoint_attempt + 1))
+		(( checkpoint_attempt >= 120 )) && break
+		sleep 1
+	done
 	[[ "$checkpoint_ref" == "s3://"* || "$checkpoint_ref" == "oci://"* ]] \
 		|| fail "pause of the cold-booted sandbox recorded no durable checkpoint (manifestRef: ${checkpoint_ref:-<none>})"
 	pass "pause on the cold-booted descendant: full checkpoint durable, route released"

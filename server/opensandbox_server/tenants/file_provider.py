@@ -23,9 +23,9 @@ from typing import Callable, Dict, List, Optional
 from opensandbox_server.tenants.models import TenantEntry
 
 try:
-    import tomllib
+    import tomllib  # type: ignore[attr-defined,import-not-found]
 except ModuleNotFoundError:
-    import tomli as tomllib  # type: ignore[import]
+    import tomli as tomllib  # type: ignore[import,no-redef]
 
 logger = logging.getLogger(__name__)
 
@@ -48,14 +48,23 @@ def _parse_tenants_file(path: Path) -> List[TenantEntry]:
 
     entries: List[TenantEntry] = []
     seen_keys: Dict[str, str] = {}
+    seen_names: set[str] = set()
 
     for raw in data.get("tenants", []):
         name = raw["name"]
         namespace = raw["namespace"]
         api_keys = raw["api_keys"]
 
-        if not namespace or not isinstance(namespace, str):
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Tenant name must be a non-empty string.")
+        name = name.strip()
+        if name in seen_names:
+            raise ValueError(f"Duplicate tenant name: '{name}'.")
+        seen_names.add(name)
+
+        if not isinstance(namespace, str) or not namespace.strip():
             raise ValueError(f"Tenant '{name}' namespace must be a non-empty string.")
+        namespace = namespace.strip()
 
         if not isinstance(api_keys, list):
             raise ValueError(f"Tenant '{name}' api_keys must be a list, got {type(api_keys).__name__}.")
@@ -170,26 +179,33 @@ class FileTenantProvider:
             logger.warning(
                 f"Tenants config deleted: {self._path} — all tenant keys invalidated"
             )
+            for cb in self._callbacks:
+                try:
+                    cb([])
+                except Exception:
+                    logger.exception("Tenant reload callback failed")
 
         except Exception:
             logger.exception("Failed to reload tenants config — keeping previous state")
 
     def _watch_loop(self) -> None:
-        last_mtime: Optional[float] = None
+        last_sig: Optional[tuple[int, int, int]] = None
         try:
-            last_mtime = self._path.stat().st_mtime
+            st = self._path.stat()
+            last_sig = (st.st_mtime_ns, st.st_ino, st.st_size)
         except OSError:
             pass
 
         while not self._watcher_stop.wait(timeout=2.0):
             try:
-                current_mtime = self._path.stat().st_mtime
+                st = self._path.stat()
+                current_sig = (st.st_mtime_ns, st.st_ino, st.st_size)
             except OSError:
-                if last_mtime is not None:
+                if last_sig is not None:
                     self._reload()
-                    last_mtime = None
+                    last_sig = None
                 continue
 
-            if last_mtime is None or current_mtime != last_mtime:
-                last_mtime = current_mtime
+            if last_sig is None or current_sig != last_sig:
+                last_sig = current_sig
                 self._reload()
