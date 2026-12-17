@@ -121,9 +121,9 @@ flowchart TB
         FCRoot["Jail Rootfs Drive: /rootfs.img (PUT /drives/rootfs -> /dev/vda)"]
     end
 
-    subgraph L3["3. KVM Host Local Storage & Fastlet Container"]
+    subgraph L3["3. KVM Host Local Storage & Fastlet / Runtime Pods"]
         StateRoot["Host Local XFS stateRoot: /var/lib/fast-sandbox/firecracker (Golden cache + jails/{uid}/root/)"]
-        Fastlet["Fastlet Container (mounts /var/lib/fast-sandbox/volumes with HostToContainer propagation)"]
+        Fastlet["Fastlet Container (mounts volumeStore via Pod Kernel-CSI RWX PVC or HostToContainer hostPath)"]
         NVMeCache["Optional Host Read/Slice Cache (e.g. JuiceFS NVMe cache with --free-space-ratio=0.15)"]
     end
 
@@ -144,7 +144,7 @@ flowchart TB
     ClaimMeta <-->|"Data-plane file-lock seatbelt + persistent metadata"| SharedBackend
     NVMeCache -.->|"4 MiB slice PUT / GET (JuiceFS profile)"| SharedBackend
 
-    ClaimImg -->|"2. HostToContainer view"| Fastlet
+    ClaimImg -->|"2. Pod Kernel-CSI PVC mount or HostToContainer view"| Fastlet
     Fastlet -->|"3. Pre-jailer single-file MS_BIND (+ MS_RDONLY if ROX)"| FCVol
     Fastlet -->|"CONNECT 1234 (mount_volumes)"| FCVsock
     FCVsock -->|"virtio-vsock (host CID 2)"| GCtrl
@@ -724,7 +724,8 @@ runtime:
     # Shared filesystem mount directory (auto-detected across Cloud NAS NFSv4.0+, host systemd JuiceFS, CephFS, Lustre/3FS, or local POSIX).
     # Used as hostPath (HostToContainer) when existingClaim is empty, and as container mountPath when existingClaim is set.
     mountPath: /var/lib/fast-sandbox/volumes
-    # Optional pre-created RWX PersistentVolumeClaim name for KERNEL-CLIENT CSI drivers (recommended zero-daemon path for Cloud NAS NFSv4.0+ CSI or kernel CephFS CSI).
+    # Optional pre-created RWX PersistentVolumeClaim name mounted directly into Pods for KERNEL-CLIENT CSI drivers (recommended zero-daemon path for Cloud NAS NFSv4.0+ CSI or kernel CephFS CSI).
+    # When systemNamespace (firecracker-runtime/janitor) and resourceNamespace (SandboxPool fastlet Pods) differ, bind a static PV/PVC pair with this same claim name in both namespaces pointing to the same shared export root.
     # Must remain empty ("") for FUSE-based backends such as JuiceFS (which require host systemd + hostPath; FUSE + existingClaim is rejected by preflight).
     existingClaim: ""
     # VolumeDriver profile: "auto" (default), "nfs4", "juicefs", "cephfs", or "posix".
@@ -734,8 +735,8 @@ runtime:
 ```
 
 When `runtime.volumeStore.enabled=true`:
-- If `existingClaim == ""` (`hostPath` mode, mandatory for JuiceFS / FUSE and also supported for `/etc/fstab` NFSv4.0+, CephFS, Lustre, or local POSIX): `firecracker-runtime` DaemonSet and volume-enabled `SandboxPool` `fastlet` containers mount `hostPath: {{ .Values.runtime.volumeStore.mountPath }}` (`type: DirectoryOrCreate`, `mountPropagation: HostToContainer`), setting `FAST_SANDBOX_VOLUME_MOUNT_PATH=/var/lib/fast-sandbox/volumes` and `FAST_SANDBOX_VOLUME_DELIVERY_MODE=hostpath`.
-- If `existingClaim != ""` (recommended zero-daemon Kernel-CSI `PVC` mode for Cloud NAS NFSv4.0+ / kernel CephFS / Lustre CSI): `firecracker-runtime` mounts `persistentVolumeClaim.claimName: {{ .Values.runtime.volumeStore.existingClaim }}` at `mountPath` (with a matching static `RWX` `PVC` pointing to the same backing share in `resourceNamespace` for `SandboxPool` `fastlet` Pods), setting `FAST_SANDBOX_VOLUME_DELIVERY_MODE=csi-pvc` (which `CheckVolumeStoreMount` rejects fail-closed if `statfs.Type == FUSE_SUPER_MAGIC`).
+- If `existingClaim == ""` (`hostPath` mode, mandatory for JuiceFS / FUSE and also supported for `/etc/fstab` NFSv4.0+, CephFS, Lustre, or local POSIX): `firecracker-runtime` DaemonSet (`systemNamespace`) and volume-enabled `SandboxPool.spec.fastletTemplate` `fastlet` containers (`resourceNamespace`) mount `hostPath: {{ .Values.runtime.volumeStore.mountPath }}` (`type: DirectoryOrCreate`, `mountPropagation: HostToContainer`), setting `FAST_SANDBOX_VOLUME_MOUNT_PATH=/var/lib/fast-sandbox/volumes` and `FAST_SANDBOX_VOLUME_DELIVERY_MODE=hostpath`.
+- If `existingClaim != ""` (recommended zero-daemon Kernel-CSI Pod `PVC` mode for Cloud NAS NFSv4.0+ / kernel CephFS / Lustre CSI): `kubelet` mounts `persistentVolumeClaim.claimName: {{ .Values.runtime.volumeStore.existingClaim }}` directly into both `firecracker-runtime` (`firecracker-agent` + `janitor` in `systemNamespace`) and `SandboxPool.spec.fastletTemplate` `fastlet` Pods (`resourceNamespace`, using a same-named static `RWX` `PVC` bound to the identical NAS/CephFS export path when the two namespaces differ; `Fastlet` spawns `jailer` inside its own container mount namespace so Firecracker inherits the single-file `MS_BIND` cleanly with zero host `systemd` mount), setting `FAST_SANDBOX_VOLUME_DELIVERY_MODE=csi-pvc` (which `CheckVolumeStoreMount` rejects fail-closed if `statfs.Type == FUSE_SUPER_MAGIC`).
 - Volume-enabled `SandboxPool`s add `fast-sandbox.io/volume-store-ready: "true"` to `spec.fastletTemplate.spec.nodeSelector`; `firecracker-runtime` raises its default `nodeReadiness.minMemory` to `6GiB` only when the active `volumeStore` mount is backed by host FUSE (`existingClaim == ""` and `statfs.Type == FUSE_SUPER_MAGIC` / `driver == "juicefs"`) unless explicitly overridden, keeping `nfs4` (both `existingClaim` CSI and host mounts under `driver: auto`), `cephfs`, and single-node `posix` CI/dev nodes lightweight, and retains its existing `fast-sandbox-firecracker-runtime` ClusterRole (`["get", "list"]` on `sandboxes`) with zero RBAC expansion.
 
 ## Test Plan
