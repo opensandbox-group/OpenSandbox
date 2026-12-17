@@ -20,6 +20,13 @@ from click.testing import CliRunner
 from opensandbox_cli.main import cli
 
 
+def test_resume_help_distinguishes_lifetime_from_readiness(runner: CliRunner) -> None:
+    result = runner.invoke(cli, ["sandbox", "resume", "--help"])
+    assert result.exit_code == 0
+    assert "--timeout" in result.output
+    assert "--resume-timeout" in result.output
+
+
 class TestRootCLI:
     def test_help_lists_options_and_commands(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["--help"])
