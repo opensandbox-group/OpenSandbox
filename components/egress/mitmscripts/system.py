@@ -921,23 +921,51 @@ class _ActiveVaultFlights:
                 batch = slot[0]
                 if batch[1] > 0:
                     cached = _vault_cache_by_ip.get(client_ip) if fast_sandbox else _vault_cache
+                    exec_fut = self._loop.run_in_executor(
+                        _get_active_vault_executor(),
+                        _fetch_active_vault,
+                        client_ip,
+                        cached,
+                    )
+                    # Retrieve any late worker exception if shutdown cancels _run_slot.
+                    exec_fut.add_done_callback(
+                        lambda f: None if f.cancelled() else f.exception()
+                    )
                     try:
                         vault = await asyncio.wait_for(
-                            self._loop.run_in_executor(
-                                _get_active_vault_executor(),
-                                _fetch_active_vault,
-                                client_ip,
-                                cached,
-                            ),
+                            asyncio.shield(exec_fut),
                             timeout=timeout,
                         )
-                    except Exception as exc:  # noqa: BLE001
-                        if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
-                            err = ActiveVaultLookupError("active vault lookup failed: timed out")
-                        elif isinstance(exc, ActiveVaultLookupError):
-                            err = exc
+                    except (TimeoutError, asyncio.TimeoutError):
+                        if self._slots.get(key) is not slot:
+                            return
+                        if fast_sandbox:
+                            _vault_cache_by_ip.pop(client_ip, None)
                         else:
-                            err = ActiveVaultLookupError(f"active vault lookup failed: {exc}")
+                            _vault_cache = None
+                        if not batch[0].done():
+                            batch[0].set_result(
+                                (
+                                    False,
+                                    ActiveVaultLookupError(
+                                        "active vault lookup failed: timed out"
+                                    ),
+                                )
+                            )
+                        # Keep the slot occupied until the worker exits so an
+                        # immediate retry cannot overlap with the in-flight I/O.
+                        with suppress(Exception):
+                            await exec_fut
+                        if self._slots.get(key) is not slot:
+                            return
+                    except Exception as exc:  # noqa: BLE001
+                        if self._slots.get(key) is not slot:
+                            return
+                        err = (
+                            exc
+                            if isinstance(exc, ActiveVaultLookupError)
+                            else ActiveVaultLookupError(f"active vault lookup failed: {exc}")
+                        )
                         if fast_sandbox:
                             _vault_cache_by_ip.pop(client_ip, None)
                         else:
@@ -945,6 +973,8 @@ class _ActiveVaultFlights:
                         if not batch[0].done():
                             batch[0].set_result((False, err))
                     else:
+                        if self._slots.get(key) is not slot:
+                            return
                         if fast_sandbox:
                             if vault is None:
                                 _vault_cache_by_ip.pop(client_ip, None)
