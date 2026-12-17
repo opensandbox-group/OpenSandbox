@@ -1811,6 +1811,14 @@ control_plane_up() {
 		--set runtime.overlaybd.poolLow=4 \
 		--set runtime.overlaybd.poolHigh=8 \
 		--set runtime.overlaybd.poolSizeGB=2 \
+		--set controller.resources.requests.cpu=100m \
+		--set controller.resources.requests.memory=128Mi \
+		--set controller.resources.limits.cpu=1 \
+		--set controller.resources.limits.memory=1Gi \
+		--set controller.fastletProxy.resources.requests.cpu=50m \
+		--set controller.fastletProxy.resources.requests.memory=64Mi \
+		--set controller.fastletProxy.resources.limits.cpu=500m \
+		--set controller.fastletProxy.resources.limits.memory=256Mi \
 		--set runtime.resources.agent.requests.cpu=250m \
 		--set runtime.resources.agent.requests.memory=256Mi \
 		--set runtime.resources.janitor.requests.cpu=50m \
@@ -3128,7 +3136,9 @@ node_agent_up() {
 		--set image.tag="$(image_tag "$IMG_NODEAGENT")" \
 		--set 'config.sources[0]=vm-console' \
 		--set config.clusterID="$NODEAGENT_CLUSTER_ID" \
-		--set hostPaths.vmConsole=/var/lib/fast-sandbox/firecracker
+		--set hostPaths.vmConsole=/var/lib/fast-sandbox/firecracker \
+		--set resources.requests.cpu=50m \
+		--set resources.requests.memory=128Mi
 	kubectl apply -f "$GEN_DIR/osb-node-agent.yaml" >/dev/null
 	wait_for "node-agent daemonset ready" 120 \
 		kubectl -n "$OSB_NS" rollout status daemonset/node-agent --timeout=10s
