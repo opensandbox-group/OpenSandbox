@@ -344,6 +344,9 @@ func (s *ossSink) Consume(ctx context.Context, batch api.Batch) error {
 	}
 	var previous uint64
 	if stream.Position > 0 {
+		if stream.OSSChecksum == nil {
+			return api.Permanent(fmt.Errorf("OSS checkpoint is missing CRC64 at position %d", stream.Position))
+		}
 		previous = stream.OSSChecksum.CRC64
 	}
 	expectedCRC := crc64.Update(previous, ecmaTable, data)
@@ -510,6 +513,9 @@ func (s *ossSink) closeGeneration(ctx context.Context, streamRef api.StreamRef, 
 	if err := s.reconcileObject(ctx, stream, streamRef, resource, streamMetadata, format); err != nil {
 		return err
 	}
+	if stream.OSSChecksum == nil {
+		return api.Permanent(fmt.Errorf("cannot close OSS generation %d without CRC64", stream.Generation))
+	}
 	object := state.ClosedObject{Key: stream.ObjectKey, Generation: stream.Generation, Size: stream.Position, CRC64: strconv.FormatUint(stream.OSSChecksum.CRC64, 10)}
 	if len(stream.ClosedObjects) == 0 || stream.ClosedObjects[len(stream.ClosedObjects)-1].Generation != object.Generation {
 		stream.ClosedObjects = append(stream.ClosedObjects, object)
@@ -553,6 +559,9 @@ func (s *ossSink) reconcileObject(ctx context.Context, stream *state.SinkStream,
 	if checksum := stream.OSSChecksum; checksum != nil && checksum.Generation == stream.Generation && checksum.Position == stream.Position {
 		expected := checksum.CRC64
 		if landed {
+			if checksum.ExpectedCRC64 == nil {
+				return api.Permanent(errors.New("OSS append intent is missing expected CRC64"))
+			}
 			expected = *checksum.ExpectedCRC64
 		}
 		if remote != expected {

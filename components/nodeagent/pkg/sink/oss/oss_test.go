@@ -523,6 +523,44 @@ func TestOSSRestartRejectsChangedCommittedBytes(t *testing.T) {
 	}
 }
 
+func TestOSSRejectsMissingCRC64BeforeUse(t *testing.T) {
+	db, err := state.Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cfg := testOSSConfig(db)
+	backend := newFakeBackend()
+	sink := newWithBackend(cfg, db, backend)
+	batch, resource := testOSSBatch()
+	format, _, data, err := streamformat.EncodeBatch(batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := objectKey(cfg.Prefix, resource, 0)
+	stream := state.SinkStream{StreamRef: batch.StreamRef.ID, ObjectKey: key}
+	err = sink.closeGeneration(t.Context(), batch.StreamRef, resource, batch.Metadata, format, &stream)
+	if err == nil || api.IsRetryableError(err) || !strings.Contains(err.Error(), "CRC64") {
+		t.Fatalf("close empty generation: %v", err)
+	}
+
+	backend.objects[key] = memoryObject{data: data, metadata: testOSSMetadata(cfg, batch.StreamRef, resource, 0), objectType: appendableObjectType}
+	stream.Position = int64(len(data))
+	sink.storeCachedStream(batch.StreamRef, stream, resource, batch.Metadata)
+	if err := sink.Consume(t.Context(), batch); err == nil || api.IsRetryableError(err) || !strings.Contains(err.Error(), "CRC64") {
+		t.Fatalf("append without committed CRC64: %v", err)
+	}
+
+	digest := sha256.Sum256(data)
+	stream.Position = 0
+	stream.AppendIntent = &state.AppendIntent{Length: int64(len(data)), SHA256: hex.EncodeToString(digest[:])}
+	stream.OSSChecksum = &state.OSSChecksumState{}
+	sink.storeCachedStream(batch.StreamRef, stream, resource, batch.Metadata)
+	if err := sink.Consume(t.Context(), batch); err == nil || api.IsRetryableError(err) || !strings.Contains(err.Error(), "expected CRC64") {
+		t.Fatalf("recover landed append without expected CRC64: %v", err)
+	}
+}
+
 func TestOSSCheckpointCRC64ValidationAndFakeBackendCorruption(t *testing.T) {
 	t.Run("rejects-file-sink-crc-state", func(t *testing.T) {
 		db, err := state.Open(t.TempDir(), "target", 1<<20)

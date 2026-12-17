@@ -16,6 +16,8 @@ package oss
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"hash/crc64"
@@ -93,7 +95,7 @@ func TestOSSCheckpointRollback(t *testing.T) {
 						t.Fatalf("step %d: %v", i, consumeErr)
 					}
 				} else {
-					appendLegacyOSS(t, dir, cfg, backend, batch, version == "main-stale")
+					appendLegacyOSS(t, dir, cfg, backend, batch, version)
 				}
 				want = append(want, mustEncodeBatch(t, batch)...)
 				if data := backend.objects[key].data; len(backend.objects) != 1 || !bytes.Equal(data, want) {
@@ -130,6 +132,81 @@ func TestOSSCheckpointRollback(t *testing.T) {
 	}
 }
 
+func TestOSSCheckpointRollbackPendingIntent(t *testing.T) {
+	for _, tc := range []struct{ pr, main string }{
+		{"before", "before"}, {"before", "after"}, {"after", "before"}, {"after", "after"},
+	} {
+		t.Run("PR-"+tc.pr+"-main-"+tc.main, func(t *testing.T) {
+			dir := t.TempDir()
+			db := openRollbackDB(t, dir)
+			backend := newFakeBackend()
+			cfg := testOSSConfig(db)
+			batch, resource := testOSSBatch()
+			key := objectKey(cfg.Prefix, resource, 0)
+			sink := newWithBackend(cfg, db, backend)
+			if err := sink.Consume(t.Context(), batch); err != nil {
+				t.Fatal(err)
+			}
+			want := mustEncodeBatch(t, batch)
+
+			batch.Items[0].Record.Body = []byte("interrupted PR append")
+			data := mustEncodeBatch(t, batch)
+			backend.appendResult = tc.pr
+			backend.headError = context.DeadlineExceeded
+			if err := sink.Consume(t.Context(), batch); err == nil || !api.IsRetryableError(err) {
+				t.Fatalf("expected ambiguous append failure, got %v", err)
+			}
+			backend.headError = nil
+			stream, found, err := db.GetSinkStream(name, batch.StreamRef.ID)
+			if closeErr := db.Close(); closeErr != nil {
+				t.Fatal(closeErr)
+			}
+			intent := rollbackIntent(int64(len(want)), data)
+			if err != nil || !found || stream.AppendIntent == nil || *stream.AppendIntent != intent || stream.OSSChecksum == nil || stream.OSSChecksum.ExpectedCRC64 == nil {
+				t.Fatalf("invalid pending PR checkpoint %+v, err=%v", stream, err)
+			}
+
+			// Each restart replays only a batch that did not land.
+			if tc.pr == "after" {
+				want = append(want, data...)
+				batch.Items[0].Record.Body = []byte("interrupted main append")
+				data = mustEncodeBatch(t, batch)
+			}
+			appendLegacyOSS(t, dir, cfg, backend, batch, "main-pending")
+			db = openRollbackDB(t, dir)
+			defer db.Close()
+			stream, found, err = db.GetSinkStream(name, batch.StreamRef.ID)
+			intent = rollbackIntent(int64(len(want)), data)
+			if err != nil || !found || stream.Position != intent.Position || stream.AppendIntent == nil || *stream.AppendIntent != intent || stream.OSSChecksum != nil {
+				t.Fatalf("invalid pending main checkpoint %+v, err=%v", stream, err)
+			}
+			if tc.main == "after" {
+				if _, _, err := backend.Append(t.Context(), key, data, stream.Position, "application/octet-stream", nil, 0); err != nil {
+					t.Fatal(err)
+				}
+				want = append(want, data...)
+				batch.Items[0].Record.Body = []byte("resumed PR append")
+			}
+			if err := newWithBackend(testOSSConfig(db), db, backend).Consume(t.Context(), batch); err != nil {
+				t.Fatal(err)
+			}
+			want = append(want, mustEncodeBatch(t, batch)...)
+			if got := backend.objects[key].data; len(backend.objects) != 1 || !bytes.Equal(got, want) {
+				t.Fatalf("recovered data %q, want %q", got, want)
+			}
+			stream, found, err = db.GetSinkStream(name, batch.StreamRef.ID)
+			sum := state.OSSChecksumState{Position: int64(len(want)), CRC64: crc64.Checksum(want, crc64.MakeTable(crc64.ECMA))}
+			if err != nil || !found || stream.Position != sum.Position || stream.AppendIntent != nil || stream.OSSChecksum == nil || *stream.OSSChecksum != sum {
+				t.Fatalf("invalid recovered checkpoint %+v, want checksum %+v, err=%v", stream, sum, err)
+			}
+		})
+	}
+}
+
+func rollbackIntent(position int64, data []byte) state.AppendIntent {
+	return state.AppendIntent{Position: position, Length: int64(len(data)), SHA256: fmt.Sprintf("%x", sha256.Sum256(data))}
+}
+
 func openRollbackDB(t *testing.T, dir string) *state.DB {
 	t.Helper()
 	db, err := state.Open(dir, "target", 1<<20)
@@ -139,7 +216,7 @@ func openRollbackDB(t *testing.T, dir string) *state.DB {
 	return db
 }
 
-func appendLegacyOSS(t *testing.T, dir string, cfg ossConfig, backend *fakeBackend, batch api.Batch, keepStale bool) {
+func appendLegacyOSS(t *testing.T, dir string, cfg ossConfig, backend *fakeBackend, batch api.Batch, version string) {
 	t.Helper()
 	data := mustEncodeBatch(t, batch)
 	db, err := bolt.Open(filepath.Join(dir, "checkpoint.db"), 0o600, &bolt.Options{Timeout: time.Second})
@@ -158,8 +235,33 @@ func appendLegacyOSS(t *testing.T, dir string, cfg ossConfig, backend *fakeBacke
 		if stream.Device != 0 || stream.Inode != 0 || len(stream.CRC64State) != 0 || stream.GenerationTransition != nil || stream.MarkerIntent != nil || stream.CleanupPhase != "" || stream.CleanupPath != "" {
 			return fmt.Errorf("OSS checkpoint contains file-sink-only state: %+v", stream)
 		}
-		if stream.SinkName != name || stream.StreamRef != batch.StreamRef.ID || stream.ObjectKey != objectKey(cfg.Prefix, resource, 0) || stream.Generation != 0 || stream.CurrentClosed || len(stream.ClosedObjects) != 0 || stream.AppendIntent != nil {
+		if stream.SinkName != name || stream.StreamRef != batch.StreamRef.ID || stream.ObjectKey != objectKey(cfg.Prefix, resource, 0) || stream.Generation != 0 || stream.CurrentClosed || len(stream.ClosedObjects) != 0 {
 			return fmt.Errorf("expected open generation zero: %+v", stream)
+		}
+		// main's getStream resolves the old intent by size before Consume
+		// persists its own intent without the unknown checksum field.
+		if intent := stream.AppendIntent; intent != nil {
+			head, err := backend.Head(t.Context(), stream.ObjectKey)
+			if err != nil {
+				return err
+			}
+			switch head.Size {
+			case intent.Position:
+			case intent.Position + intent.Length:
+				stream.Position = head.Size
+			default:
+				return fmt.Errorf("OSS append intent position conflict: %d", head.Size)
+			}
+			stream.AppendIntent = nil
+		}
+		if version == "main-pending" {
+			intent := rollbackIntent(stream.Position, data)
+			stream.AppendIntent = &intent
+			encoded, err := json.Marshal(stream)
+			if err != nil {
+				return err
+			}
+			return bucket.Put(key, encoded)
 		}
 		var metadata map[string]string
 		if stream.Position == 0 {
@@ -173,7 +275,7 @@ func appendLegacyOSS(t *testing.T, dir string, cfg ossConfig, backend *fakeBacke
 		// main drops unknown fields. Also exercise a writer that preserves
 		// the old checksum verbatim while advancing the committed position.
 		var row any = stream
-		if keepStale {
+		if version == "main-stale" {
 			var stale struct {
 				legacyOSSSinkStream
 				Checksum json.RawMessage `json:"oss_checksum"`
