@@ -1331,6 +1331,32 @@ def test_sync_failed_response_cleans_up_or_falls_back_to_persisted_row() -> None
     assert fallback.state == SnapshotState.CREATING and fallback.reason == "snapshot_runtime_submitted"
 
 
+@pytest.mark.parametrize("old_peer", [True, False])
+def test_oci_snapshot_rolls_back_when_metadata_insert_fails(
+    snapshot_stack: _SnapshotStack, monkeypatch: pytest.MonkeyPatch, old_peer: bool
+) -> None:
+    service, repo, fastpath, k8s = snapshot_stack
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
+        "oci://registry.example.com/templates/base", poolRef="pool-oci"
+    )
+    manifest_ref = "oci://registry.example.com/snapshots@sha256:" + "a" * 64
+    fastpath.create_response = _Response(
+        _Info(pb2.SNAPSHOT_PHASE_SUCCEEDED, manifest_ref=manifest_ref, snapshot_id="pair-1")
+    )
+    fastpath.manifest_delete_unimplemented = old_peer
+    monkeypatch.setattr(repo, "create", Mock(side_effect=sqlite3.OperationalError("insert failed")))
+
+    with pytest.raises(sqlite3.OperationalError, match="insert failed"):
+        service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest(name="rollback"))
+
+    snapshot_name = fastpath.create_requests[0].request_id
+    if old_peer:
+        assert fastpath.deleted == [("default", snapshot_name)]
+    else:
+        assert fastpath.deleted_manifests == [("default", "pool-oci", manifest_ref, "pair-1", "")]
+        assert fastpath.deleted == []
+
+
 def test_rootfs_only_snapshot_requires_uid_and_fences_recreated_sandbox(
     snapshot_stack: _SnapshotStack,
 ) -> None:
