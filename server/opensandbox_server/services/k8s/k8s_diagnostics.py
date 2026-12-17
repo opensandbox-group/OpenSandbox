@@ -509,7 +509,13 @@ class K8sStartupDiagnosticsMixin:
         return lines
 
     def collect_startup_failure_details(
-        self, sandbox_id: str, namespace: str, workload: dict[str, Any], deadline: float
+        self,
+        sandbox_id: str,
+        namespace: str,
+        workload: dict[str, Any],
+        deadline: float,
+        *,
+        include_empty: bool = True,
     ) -> str:
         """Read only Pods controlled by this instance of the workload."""
         # Keep the slot until the blocking call finishes even if asyncio timed out.
@@ -526,7 +532,8 @@ class K8sStartupDiagnosticsMixin:
             )
             parts: list[str] = []
             if not pods:
-                parts.append("no pod found for sandbox")
+                if include_empty:
+                    parts.append("no pod found for sandbox")
                 if pull_reason := _image_pull_reason(workload):
                     parts.append(f"workload {name}: {pull_reason}")
                 events = self._warning_events_for(namespace, name, uid, deadline)
@@ -548,7 +555,7 @@ class K8sStartupDiagnosticsMixin:
                 details.extend(self._warning_events_for(namespace, md.name, md.uid, deadline))
                 if details:
                     parts.append(f"pod {md.name}: " + "; ".join(map(_clip, details)))
-                else:
+                elif include_empty:
                     parts.append(f"pod {md.name}: no failure reason reported")
             return _clip(" | ".join(parts), _STARTUP_DETAIL_MAX_CHARS)
         finally:

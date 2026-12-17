@@ -63,6 +63,7 @@ from opensandbox_server.services.k8s.provider_common import (
     _container_to_dict,
     _create_workload_secret,
     _extract_platform_unschedulable_message_from_pod,
+    _pod_failure_status,
     _workload_platform_constraint_scope,
 )
 from opensandbox_server.services.k8s.volume_helper import apply_volumes_to_pod_spec
@@ -795,8 +796,12 @@ class AgentSandboxProvider(WorkloadProvider):
             state = "Terminated"
             message = message or "Sandbox pod completed successfully."
         elif reason == "PodFailed":
-            state = "Failed"
-            message = message or "Sandbox pod failed."
+            return _pod_failure_status(
+                reason=reason,
+                message=message,
+                fallback="Sandbox pod failed.",
+                last_transition_at=last_transition_at,
+            )
         elif cond_status == "False" and self.is_platform_unschedulable(
             reason,
             message,

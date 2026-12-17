@@ -67,6 +67,20 @@ _DISK_RESOURCE_LIMIT_KEYS = ("disk", "storage", "ephemeral-storage")
 _K8S_EPHEMERAL_STORAGE_RESOURCE = "ephemeral-storage"
 
 
+def _pod_failure_status(
+    *, reason: str, message: str | None, fallback: str, last_transition_at: Any
+) -> dict[str, Any]:
+    # An explicit controller message can have exactly the same text as the fallback.
+    has_message = bool(message and message.strip())
+    return {
+        "state": "Failed",
+        "reason": reason,
+        "message": message if has_message else fallback,
+        "message_is_fallback": not has_message,
+        "last_transition_at": last_transition_at,
+    }
+
+
 def _create_workload_secret(client: K8sClient, namespace: str, body: Any, purpose: str) -> None:
     """Capture the failed operation before provider rollback, without echoing Secret data."""
     try:

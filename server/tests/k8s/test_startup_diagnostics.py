@@ -90,6 +90,7 @@ async def test_early_exit_collected_once_before_rollback(startup, create_sandbox
     assert "container sandbox terminated (exit=1): Error" in detail["message"]
     assert calls == ["pods", "delete"]
     startup.k8s_client.list_pods.assert_called_once()
+    assert 0 < sum(startup.k8s_client.list_pods.call_args.kwargs["request_timeout"]) <= 1
 
 
 def test_create_error_over_http(startup, client, auth_headers, sample_sandbox_request, monkeypatch):
@@ -191,6 +192,82 @@ async def test_no_unrelated_evidence(startup, create_sandbox_request, mismatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "condition", "fallback"),
+    [
+        (BatchSandboxProvider, {"type": "PodFailed", "status": "True"}, "Operation failed"),
+        (
+            AgentSandboxProvider,
+            {"type": "Ready", "status": "False", "reason": "PodFailed"},
+            "Sandbox pod failed.",
+        ),
+    ],
+)
+@pytest.mark.parametrize("from_controller", [True, False])
+async def test_only_provider_fallback_needs_pod_details(
+    startup, mock_workload, create_sandbox_request, provider, condition, fallback, from_controller
+):
+    condition = {**condition, "message": fallback if from_controller else "  "}
+    mock_workload["status"]["conditions"] = [condition]
+    startup.workload_provider.get_status.side_effect = provider(startup.k8s_client).get_status
+    startup.k8s_client.list_pods.return_value = [_failed_pod()]
+
+    with pytest.raises(HTTPException) as error:
+        await startup.create_sandbox(create_sandbox_request)
+
+    assert error.value.status_code == 500
+    message = cast(dict[str, str], error.value.detail)["message"]
+    prefix = f"Sandbox test-sandbox-123 failed: {fallback}"
+    if from_controller:
+        assert message == prefix
+        startup.k8s_client.list_pods.assert_not_called()
+    else:
+        assert message.startswith(prefix.removesuffix(".") + ". Pod startup details:")
+        assert "container sandbox terminated (exit=1): Error" in message
+        startup.k8s_client.list_pods.assert_called_once()
+    startup.workload_provider.delete_workload.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("state", "reason", "message", "expected", "lookups"),
+    [
+        ("Failed", "ContainerFailed", "  ", "failed: ContainerFailed", 1),
+        ("Failed", None, "Mount rejected", "failed: Mount rejected", 0),
+        ("Failed", None, None, "failed: no failure details", 1),
+        ("Terminated", "SANDBOX_EXPIRED", "  ", "ready: SANDBOX_EXPIRED", 0),
+        ("Terminated", None, "Setup stopped", "ready: Setup stopped", 0),
+        ("Terminated", "Completed", "Finished", "ready: Completed (Finished)", 0),
+    ],
+)
+def test_terminal_message_and_single_rollback_over_http(
+    startup,
+    client,
+    auth_headers,
+    sample_sandbox_request,
+    monkeypatch,
+    state,
+    reason,
+    message,
+    expected,
+    lookups,
+):
+    monkeypatch.setattr(lifecycle, "sandbox_service", startup)
+    startup.workload_provider.get_status.return_value = {
+        "state": state,
+        "reason": reason,
+        "message": message,
+    }
+    startup.k8s_client.list_pods.return_value = []
+    response = client.post(
+        "/v1/sandboxes", headers=auth_headers, json={**sample_sandbox_request, "metadata": {}}
+    )
+    assert response.status_code == (500 if state == "Failed" else 409)
+    assert response.json()["message"].endswith(expected)
+    assert startup.k8s_client.list_pods.call_count == lookups
+    startup.workload_provider.delete_workload.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_pool_task_failure_uses_workload_only(startup, create_sandbox_request, mock_workload):
     mock_workload["spec"]["poolRef"] = "warm"
     mock_workload["status"] = {"phase": "Succeed", "taskFailed": 1, "ready": 1}
@@ -244,7 +321,7 @@ async def test_timed_out_read_does_not_start_an_event_lookup_after_rollback(
         release.wait(2)
         return [_failed_pod()]
 
-    monkeypatch.setattr(kubernetes_service, "_STARTUP_DETAILS_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(kubernetes_service, "_EARLY_FAILURE_DETAILS_TIMEOUT_SECONDS", 0.05)
     startup.k8s_client.list_pods.side_effect = slow_read
     try:
         started = time.monotonic()

@@ -140,7 +140,8 @@ _CLUSTER_LOOKUP_FORBIDDEN_BACKOFF_SECONDS = 600.0
 _UNSCHEDULABLE_PROBE_INTERVAL_SECONDS = 5.0
 
 
-#: Upper bound on the extra time a failed create spends reading Pod details.
+# A terminal failure should not pay the full readiness-timeout diagnostic budget.
+_EARLY_FAILURE_DETAILS_TIMEOUT_SECONDS = 1.0
 _STARTUP_DETAILS_TIMEOUT_SECONDS = 5.0
 
 
@@ -635,14 +636,14 @@ class KubernetesSandboxService(
                         if unschedulable_status is not None:
                             status_info = _normalize_create_status(unschedulable_status)
                     current_state = status_info["state"]
-                    current_reason = status_info["reason"]
-                    current_message = status_info["message"]
-                    if current_state == "Failed" and "sample detail=Pod " in (
-                        current_message or ""
-                    ):
-                        # The controller appends free-form termination output after the
-                        # structured exit summary. It can include application logs.
-                        current_message = current_message.partition(": ")[0]
+                    current_reason = status_info.get("reason")
+                    current_message = status_info.get("message")
+                    if current_state in ("Failed", "Terminated"):
+                        current_reason = (current_reason or "").strip()
+                        current_message = (current_message or "").strip()
+                        if current_state == "Failed" and "sample detail=Pod " in current_message:
+                            # The controller can append application output after the exit summary.
+                            current_message = current_message.partition(": ")[0]
 
                     if current_state != last_state or current_message != last_message:
                         logger.info(
@@ -669,21 +670,20 @@ class KubernetesSandboxService(
                             f"Sandbox {sandbox_id} failed: "
                             f"{current_message or current_reason or 'no failure details'}"
                         )
-                        if current_message == "Operation failed" and current_reason in (
-                            "PodFailed",
-                            "PodDisrupted",
-                            "ContainerFailed",
-                            "InitContainerFailed",
-                        ):
-                            message += f" ({current_reason})"
-                        # The controller can already supply the terminating container
-                        # and exit code. Avoid another read in that case.
-                        if current_reason != "TASK_FAILED" and " exited with code " not in message:
+                        if not current_message or status_info.get("message_is_fallback"):
+                            if current_message and current_reason in (
+                                "PodDisrupted",
+                                "ContainerFailed",
+                                "InitContainerFailed",
+                            ):
+                                message += f" ({current_reason})"
                             details = await self._startup_failure_details(
-                                sandbox_id, workload, created_workload
+                                sandbox_id, workload, created_workload, early_failure=True
                             )
                             if details:
-                                message += f". Pod startup details: {details}"
+                                message = (
+                                    f"{message.removesuffix('.')}. Pod startup details: {details}"
+                                )
                         raise HTTPException(
                             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                             detail={
@@ -698,15 +698,16 @@ class KubernetesSandboxService(
                     if current_state == "Terminated":
                         # expireTime can pass while the CR is still readable.
                         # That is already final; do not poll until POD_READY_TIMEOUT.
+                        terminal_detail = current_reason or current_message or current_state
+                        if current_reason and current_message:
+                            terminal_detail += f" ({current_message})"
                         raise HTTPException(
                             status_code=status.HTTP_409_CONFLICT,
                             detail={
                                 "code": SandboxErrorCodes.INVALID_PARAMETER,
                                 "message": (
                                     f"Sandbox {sandbox_id} reached a terminal state "
-                                    f"before it was ready: "
-                                    f"{current_reason or current_state}"
-                                    + (f" ({current_message})" if current_message else "")
+                                    f"before it was ready: {terminal_detail}"
                                 ),
                             },
                         )
@@ -789,14 +790,14 @@ class KubernetesSandboxService(
                 unsubscribe()
 
     async def _startup_failure_details(
-        self, sandbox_id: str, workload: Any, created_workload: dict[str, Any] | None
+        self,
+        sandbox_id: str,
+        workload: Any,
+        created_workload: dict[str, Any] | None,
+        *,
+        early_failure: bool = False,
     ) -> Optional[str]:
-        """Best-effort Pod failure reason before create rollback.
-
-        Never raises, and is bounded by ``_STARTUP_DETAILS_TIMEOUT_SECONDS``:
-        a failed or slow lookup must not change the create error or hold up
-        the rollback that follows it.
-        """
+        """Bound the lookup before rollback and preserve the original create error."""
         try:
             namespace = self._resolve_namespace()
             metadata = workload.get("metadata") if isinstance(workload, dict) else None
@@ -816,15 +817,21 @@ class KubernetesSandboxService(
             expires_at = self.workload_provider.get_expiration(workload)
             if isinstance(expires_at, datetime) and expires_at <= datetime.now(timezone.utc):
                 return None
+            budget = (
+                _EARLY_FAILURE_DETAILS_TIMEOUT_SECONDS
+                if early_failure
+                else _STARTUP_DETAILS_TIMEOUT_SECONDS
+            )
             return await asyncio.wait_for(
                 asyncio.to_thread(
                     self.collect_startup_failure_details,
                     sandbox_id,
                     namespace,
                     workload,
-                    time.monotonic() + _STARTUP_DETAILS_TIMEOUT_SECONDS,
+                    time.monotonic() + budget,
+                    include_empty=not early_failure,
                 ),
-                timeout=_STARTUP_DETAILS_TIMEOUT_SECONDS,
+                timeout=budget,
             )
         except Exception as exc:
             logger.warning(
