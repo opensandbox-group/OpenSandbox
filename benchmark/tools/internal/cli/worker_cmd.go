@@ -597,20 +597,27 @@ Exits 2 when the rollout stalls, times out, or trips the pending-pod storm circu
 	// pool subcommand
 	poolCmd := &cobra.Command{
 		Use:   "pool",
-		Short: "Trigger a SandboxPool fastletTemplate rollout with surge-pod storm abort and automatic rollback (JSON)",
+		Short: "Trigger a SandboxPool fastletTemplate rollout (in-place by default, or surge with --relax-anti-affinity) (JSON)",
 	}
 	var poolProfile, poolName string
 	var poolTimeout, poolPoll time.Duration
+	var poolRelaxAA bool
 	poolCmd.Flags().StringVar(&poolProfile, "profile", "", defaultProfileUsage)
 	poolCmd.Flags().StringVar(&poolName, "pool", "", "Target SandboxPool name (defaults to profile or first non-temp pool)")
+	poolCmd.Flags().BoolVar(&poolRelaxAA, "relax-anti-affinity", false, "Relax podAntiAffinity during rollout to allow same-node surge pods (false = in-place rollout with podAntiAffinity intact)")
 	poolCmd.Flags().DurationVar(&poolTimeout, "timeout", 3*time.Minute, "Max wait for replacement Fastlet Pods to become Ready")
 	poolCmd.Flags().DurationVar(&poolPoll, "poll-interval", time.Second, "Poll cadence while waiting for rollout completion")
 	addJSONOnlyFlag(poolCmd)
 	poolCmd.RunE = func(cmd *cobra.Command, _ []string) error {
-		return execRollout(cmd, poolProfile, collector.RolloutScenarioPool, collector.RolloutTriggerOptions{
-			PoolName:     poolName,
-			Timeout:      poolTimeout,
-			PollInterval: poolPoll,
+		scenario := collector.RolloutScenarioPoolInPlace
+		if poolRelaxAA {
+			scenario = collector.RolloutScenarioPool
+		}
+		return execRollout(cmd, poolProfile, scenario, collector.RolloutTriggerOptions{
+			PoolName:          poolName,
+			Timeout:           poolTimeout,
+			PollInterval:      poolPoll,
+			RelaxAntiAffinity: poolRelaxAA,
 		})
 	}
 

@@ -999,6 +999,8 @@ func (p *BenchmarkProfile) Validate() error {
 		}
 		if rd.BlockedObserveSeconds < 0 {
 			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.blockedObserveSeconds must be >= 0, got %d", rd.BlockedObserveSeconds))
+		} else if rd.BlockedObserveSeconds > 0 && rd.BlockedObserveSeconds <= 30 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.blockedObserveSeconds must be > 30 (exceeding poolUnschedulableWindow) when set, got %d", rd.BlockedObserveSeconds))
 		}
 		if rd.SurvivorCount < 0 {
 			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.survivorCount must be >= 0, got %d", rd.SurvivorCount))

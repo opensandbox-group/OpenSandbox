@@ -952,7 +952,7 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 					verifyMu.Unlock()
 
 					if phaseEgress != nil && s.HasEgressPolicy && execd != nil {
-						egCmd := buildInVMEgressVaultProbeCommand(allowEchoURL, denyEchoURL, "")
+						egCmd := buildInVMEgressProbeCommand(allowEchoURL, denyEchoURL)
 						egCtx, egCancel := context.WithTimeout(ctx, 12*time.Second)
 						egRes, egErr := client.ExecCommandWithRetry(egCtx, execd, egCmd, 1, 150*time.Millisecond)
 						egCancel()
@@ -980,7 +980,7 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 							}
 							recordError("survivor_egress_"+phaseName, "survivor_egress_probe_error", s.ID, detail)
 						} else {
-							out := parseEgressVaultProbeOutput(egRes.Stdout)
+							out := parseEgressProbeOutput(egRes.Stdout)
 							if out.AllowOK {
 								phaseEgress.AllowOK++
 							} else {
@@ -1197,9 +1197,9 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 		st *pauseMigrationState,
 		cohort []*rolloutSurvivor,
 		podAliveFn func(context.Context, string) (bool, error),
-	) {
+	) []string {
 		if len(cohort) == 0 {
-			return
+			return nil
 		}
 		pauseCount := len(cohort) / 2
 		if pauseCount == 0 {
@@ -1208,14 +1208,41 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 		pauseCohort := cohort[:pauseCount]
 		deleteCohort := cohort[pauseCount:]
 
+		var deletedIDs []string
+		recordDeleted := func(id string) {
+			if id == "" {
+				return
+			}
+			st.mu.Lock()
+			deletedIDs = append(deletedIDs, id)
+			st.mu.Unlock()
+		}
+
 		st.mu.Lock()
 		st.pm.Attempted += len(pauseCohort)
 		st.mu.Unlock()
 
-		// Delete the non-paused half first so paused survivor(s) become the sole remaining
-		// work on the draining old Pod, genuinely exercising Publishing retention.
-		for _, sv := range deleteCohort {
-			client.BestEffortDelete(sv.ID)
+		// Delete the non-paused half synchronously before pausing so paused survivor(s)
+		// become the sole remaining work on the draining old Pod and callers (e.g. node_drain)
+		// can wait for their teardown before evicting the Fastlet Pod.
+		if len(deleteCohort) > 0 {
+			var delWG sync.WaitGroup
+			for _, sv := range deleteCohort {
+				if sv == nil || sv.ID == "" {
+					continue
+				}
+				recordDeleted(sv.ID)
+				delWG.Add(1)
+				go func(id string) {
+					defer delWG.Done()
+					dCtx, dCancel := context.WithTimeout(context.Background(), defaultCleanupTimeout)
+					defer dCancel()
+					if dErr := client.Delete(dCtx, id); dErr != nil {
+						log.Warn("cohort sandbox delete failed", "op", opPrefix, "sandbox_id", id, "error", dErr)
+					}
+				}(sv.ID)
+			}
+			delWG.Wait()
 		}
 
 		pauseConc := spec.PauseConcurrency
@@ -1261,6 +1288,7 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 				prepCancel()
 				if prepErr != nil {
 					recordError(opPrefix+"_pause_prep", "pause_prep_error", target.ID, prepErr.Error())
+					recordDeleted(target.ID)
 					client.BestEffortDelete(target.ID)
 					return
 				}
@@ -1274,6 +1302,7 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 					mCancel()
 					if mErr != nil {
 						recordError(opPrefix+"_pause_mem_prep", "pause_mem_prep_error", target.ID, mErr.Error())
+						recordDeleted(target.ID)
 						client.BestEffortDelete(target.ID)
 						return
 					}
@@ -1292,6 +1321,7 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 					if !memReady {
 						recordError(opPrefix+"_pause_mem_prep", "pause_mem_ready_timeout", target.ID,
 							fmt.Sprintf("dirty guest memory (%d MiB) did not become ready before pause", spec.PauseDirtyMemoryMiB))
+						recordDeleted(target.ID)
 						client.BestEffortDelete(target.ID)
 						return
 					}
@@ -1311,6 +1341,7 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 				if pErr != nil {
 					code, _, _, _ := ClassifyError(pErr)
 					recordError(opPrefix+"_pause", code, target.ID, pErr.Error())
+					recordDeleted(target.ID)
 					client.BestEffortDelete(target.ID)
 					return
 				}
@@ -1359,6 +1390,7 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 					if pubErr != nil {
 						code, _, _, _ := ClassifyError(pubErr)
 						recordError(opPrefix+"_pause_publish", code, target.ID, pubErr.Error())
+						recordDeleted(target.ID)
 						client.BestEffortDelete(target.ID)
 						return
 					}
@@ -1380,6 +1412,7 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 			}(sv)
 		}
 		wg.Wait()
+		return deletedIDs
 	}
 
 	resumeAndVerifyCohort := func(
@@ -1501,12 +1534,12 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 				// Immediately verify Egress NetworkPolicy (allow + deny zero-escape) and
 				// Credential Vault continuity + live rotation on the NEW Fastlet after Resume.
 				if egressActive && target.HasEgressPolicy {
-					egCmd := buildInVMEgressVaultProbeCommand(allowEchoURL, denyEchoURL, "")
+					egCmd := buildInVMEgressProbeCommand(allowEchoURL, denyEchoURL)
 					egCtx, egCancel := context.WithTimeout(ctx, 12*time.Second)
 					egRes, egErr := client.ExecCommandWithRetry(egCtx, rRes.Execd, egCmd, 1, 150*time.Millisecond)
 					egCancel()
 					if egErr == nil && egRes != nil {
-						out := parseEgressVaultProbeOutput(egRes.Stdout)
+						out := parseEgressProbeOutput(egRes.Stdout)
 						if out.AllowOK && (!out.DenyChecked || out.DenyBlocked) {
 							st.mu.Lock()
 							st.pm.EgressPolicyIntact++
@@ -1746,7 +1779,7 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 				waveCohort = append(waveCohort, unassignedOld...)
 				unassignedOld = nil
 			}
-			pauseAndPublishCohort(opPrefix, migState, waveCohort, session.PodAlive)
+			_ = pauseAndPublishCohort(opPrefix, migState, waveCohort, session.PodAlive)
 
 			if len(curDraining) > 0 {
 				if wErr := session.WaitPodsDeleted(ctx, curDraining, waveTimeout); wErr != nil {
@@ -1833,10 +1866,29 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 	runNodeDrain := func(trigOpts RolloutTriggerOptions) RolloutPhaseResult {
 		stageStart := time.Now()
 		// Pick the Firecracker node hosting the most live survivors so real workloads are
-		// migrated off the cordoned node during maintenance drain.
+		// migrated off the cordoned node during maintenance drain. Lazily resolve any empty
+		// placement fields first so drained-node survivors are never misclassified as peers.
 		nodeCounts := make(map[string]int)
 		for _, sv := range survivors {
-			if sv.Alive && sv.NodeName != "" {
+			if !sv.Alive {
+				continue
+			}
+			if sv.NodeName == "" || sv.FastletPodName == "" {
+				plCtx, plCancel := context.WithTimeout(ctx, 5*time.Second)
+				if pl, err := stagedTrigger.SandboxPlacement(plCtx, sv.ID); err == nil && pl != nil {
+					if pl.FastletPodName != "" {
+						sv.FastletPodName = pl.FastletPodName
+					}
+					if pl.FastletPodUID != "" {
+						sv.FastletPodUID = pl.FastletPodUID
+					}
+					if pl.NodeName != "" {
+						sv.NodeName = pl.NodeName
+					}
+				}
+				plCancel()
+			}
+			if sv.NodeName != "" {
 				nodeCounts[sv.NodeName]++
 			}
 		}
@@ -1884,7 +1936,8 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 			if !sv.Alive {
 				continue
 			}
-			if sv.NodeName == drainedNode {
+			_, onDrainedPod := oldPodSet[sv.FastletPodName]
+			if sv.NodeName == drainedNode || onDrainedPod || (sv.NodeName == "" && sv.FastletPodName == "") {
 				nodeSurvivors = append(nodeSurvivors, sv)
 			} else {
 				peerSurvivors = append(peerSurvivors, sv)
@@ -1895,7 +1948,36 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 
 		migState := newPauseMigrationState()
 		// 1. Migrate survivors hosted on the cordoned node before graceful eviction.
-		pauseAndPublishCohort("node_drain", migState, nodeSurvivors, drainSess.PodAlive)
+		deletedIDs := pauseAndPublishCohort("node_drain", migState, nodeSurvivors, drainSess.PodAlive)
+		// Wait for any deleted sandboxes on the drained node to finish exiting before
+		// sending SIGTERM to the Fastlet Pod so teardown never races Pod eviction.
+		if len(deletedIDs) > 0 {
+			pending := make(map[string]struct{}, len(deletedIDs))
+			for _, id := range deletedIDs {
+				pending[id] = struct{}{}
+			}
+			waitDeadline := time.Now().Add(30 * time.Second)
+			for len(pending) > 0 && time.Now().Before(waitDeadline) && ctx.Err() == nil {
+				for id := range pending {
+					gCtx, gCancel := context.WithTimeout(ctx, 3*time.Second)
+					_, gErr := client.Lifecycle().GetSandbox(gCtx, id)
+					gCancel()
+					if gErr != nil {
+						code, _, _, _ := ClassifyError(gErr)
+						low := strings.ToLower(gErr.Error())
+						if code == "http_404" || strings.Contains(low, "not found") || strings.Contains(low, "404") {
+							delete(pending, id)
+						}
+					}
+				}
+				if len(pending) > 0 {
+					_ = sleepWithContext(ctx, 250*time.Millisecond)
+				}
+			}
+			if len(pending) > 0 {
+				log.Warn("node_drain deleted sandboxes still visible before Fastlet eviction", "node", drainedNode, "remaining", len(pending))
+			}
+		}
 
 		// 2. Gracefully evict Fastlet Pod(s) on the cordoned node (SIGTERM) before starting
 		//    post-eviction churn so no unmigrated churn sandbox races Fastlet Pod termination.
@@ -2031,19 +2113,43 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 				addCreatedSandbox(cRes.SandboxID)
 			}
 			if cErr != nil || cRes == nil {
+				code := "inflight_prep_error"
+				detail := "nil create result"
+				sbxID := ""
+				if cRes != nil {
+					sbxID = cRes.SandboxID
+				}
+				if cErr != nil {
+					code, _, _, _ = ClassifyError(cErr)
+					if code == "" {
+						code = "inflight_prep_error"
+					}
+					detail = cErr.Error()
+				}
+				recordError("controller_inflight_prep_"+role, code, sbxID, detail)
+				survivorSetupFailures.Add(1)
 				return nil
 			}
 			// Wait briefly for the Sandbox CR / API status to settle to Running so
 			// CreateSnapshot/Pause immediately accepted right before SIGTERM never hits 409.
+			settled := false
 			waitDeadline := time.Now().Add(10 * time.Second)
 			for time.Now().Before(waitDeadline) && ctx.Err() == nil {
 				gCtx, gCancel := context.WithTimeout(ctx, 3*time.Second)
 				info, gErr := client.Lifecycle().GetSandbox(gCtx, cRes.SandboxID)
 				gCancel()
 				if gErr == nil && info != nil && info.Status.State == opensandbox.StateRunning {
+					settled = true
 					break
 				}
 				_ = sleepWithContext(ctx, 100*time.Millisecond)
+			}
+			if !settled {
+				recordError("controller_inflight_prep_"+role, "inflight_prep_not_running", cRes.SandboxID,
+					"sandbox did not settle to Running within 10s before controller_rollout")
+				survivorSetupFailures.Add(1)
+				client.BestEffortDelete(cRes.SandboxID)
+				return nil
 			}
 			return &rolloutSurvivor{ID: cRes.SandboxID, Execd: cRes.Execd, Alive: true}
 		}
@@ -2055,145 +2161,195 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 		go func() { defer prepWG.Done(); snapTarget = prepInflightSbx("snapshot") }()
 		prepWG.Wait()
 
+		type timedInflightOp struct {
+			op    RolloutInflightOpResult
+			start time.Time
+			end   time.Time
+		}
 		var (
 			infMu           sync.Mutex
-			infOps          []RolloutInflightOpResult
+			timedOps        []timedInflightOp
 			createdInflight []string
 			snapInflightID  string
 			pauseInflightOK bool
 			snapInflightOK  bool
+			trigPatchAt     time.Time
+			trigTermAt      time.Time
 		)
 
 		pr := runPhase("controller_rollout", "disruption", "controller_rollout", nil, func(pCtx context.Context) (*RolloutTriggerResult, error) {
-			var infWG sync.WaitGroup
-			recordOp := func(op RolloutInflightOpResult) {
+			var (
+				infWG      sync.WaitGroup
+				launchOnce sync.Once
+			)
+			recordOp := func(op RolloutInflightOpResult, start, end time.Time) {
 				infMu.Lock()
-				infOps = append(infOps, op)
+				timedOps = append(timedOps, timedInflightOp{op: op, start: start, end: end})
 				infMu.Unlock()
 			}
 
-			if pauseTarget != nil {
-				infWG.Add(1)
-				go func(id string) {
-					defer infWG.Done()
-					t0 := time.Now()
-					opCtx, opCancel := context.WithTimeout(ctx, defaultPauseTimeout)
-					_, pErr := client.PauseImmediate(opCtx, id)
-					opCancel()
-					res := RolloutInflightOpResult{
-						Kind:      "pause",
-						SandboxID: id,
-						LatencyMs: msSince(t0),
-						OK:        pErr == nil,
+			launchInflight := func() {
+				launchOnce.Do(func() {
+					if pauseTarget != nil {
+						infWG.Add(1)
+						go func(id string) {
+							defer infWG.Done()
+							t0 := time.Now()
+							opCtx, opCancel := context.WithTimeout(ctx, defaultPauseTimeout)
+							_, pErr := client.PauseImmediate(opCtx, id)
+							opCancel()
+							t1 := time.Now()
+							res := RolloutInflightOpResult{
+								Kind:      "pause",
+								SandboxID: id,
+								LatencyMs: float64(t1.Sub(t0).Microseconds()) / 1000.0,
+								OK:        pErr == nil,
+							}
+							if pErr != nil {
+								res.ErrorCode, _, _, _ = ClassifyError(pErr)
+								res.ErrorDetail = truncateString(pErr.Error(), 200)
+								recordError("controller_inflight_pause", res.ErrorCode, id, pErr.Error())
+							} else {
+								infMu.Lock()
+								pauseInflightOK = true
+								infMu.Unlock()
+							}
+							recordOp(res, t0, t1)
+						}(pauseTarget.ID)
 					}
-					if pErr != nil {
-						res.ErrorCode, _, _, _ = ClassifyError(pErr)
-						res.ErrorDetail = truncateString(pErr.Error(), 200)
-						recordError("controller_inflight_pause", res.ErrorCode, id, pErr.Error())
-					} else {
-						infMu.Lock()
-						pauseInflightOK = true
-						infMu.Unlock()
+
+					if snapTarget != nil {
+						infWG.Add(1)
+						go func(id string) {
+							defer infWG.Done()
+							t0 := time.Now()
+							opCtx, opCancel := context.WithTimeout(ctx, defaultPauseTimeout)
+							snapName := fmt.Sprintf("bench-ctrl-inflight-%d", time.Now().UnixNano())
+							sInfo, sErr := client.Lifecycle().CreateSnapshot(opCtx, id, opensandbox.CreateSnapshotRequest{
+								Name: snapName,
+								Mode: opensandbox.SnapshotModeFull,
+							})
+							opCancel()
+							t1 := time.Now()
+							res := RolloutInflightOpResult{
+								Kind:      "snapshot",
+								SandboxID: id,
+								LatencyMs: float64(t1.Sub(t0).Microseconds()) / 1000.0,
+								OK:        sErr == nil && sInfo != nil && sInfo.ID != "",
+							}
+							if sInfo != nil {
+								res.SnapshotID = sInfo.ID
+							}
+							if sErr != nil {
+								res.ErrorCode, _, _, _ = ClassifyError(sErr)
+								res.ErrorDetail = truncateString(sErr.Error(), 200)
+								recordError("controller_inflight_snapshot", res.ErrorCode, id, sErr.Error())
+							} else if sInfo != nil && sInfo.ID != "" {
+								infMu.Lock()
+								snapInflightID = sInfo.ID
+								snapInflightOK = true
+								infMu.Unlock()
+							}
+							recordOp(res, t0, t1)
+						}(snapTarget.ID)
 					}
-					recordOp(res)
-				}(pauseTarget.ID)
+
+					createInflightCount := inflightN - 2
+					if createInflightCount < 1 {
+						createInflightCount = 1
+					}
+					for i := 0; i < createInflightCount; i++ {
+						infWG.Add(1)
+						go func(idx int) {
+							defer infWG.Done()
+							t0 := time.Now()
+							timeoutSec := defaultSandboxTTLSeconds
+							req := opensandbox.CreateSandboxRequest{
+								Timeout: &timeoutSec,
+								Metadata: map[string]string{
+									"bench-suite":  s.Name(),
+									"bench-run-id": rc.RunID,
+									"bench-role":   "controller-inflight-create",
+									"bench-idx":    strconv.Itoa(idx),
+								},
+							}
+							if templateID != "" {
+								req.TemplateID = templateID
+							} else {
+								img := baseImage
+								if img == "" {
+									img = "ubuntu:22.04"
+								}
+								req.Image = &opensandbox.ImageSpec{URI: img}
+								req.Entrypoint = opensandbox.DefaultEntrypoint
+								req.ResourceLimits = limits
+							}
+							opCtx, opCancel := context.WithTimeout(ctx, defaultRolloutCreateTimeout)
+							info, cErr := client.Lifecycle().CreateSandbox(opCtx, req)
+							opCancel()
+							t1 := time.Now()
+							res := RolloutInflightOpResult{
+								Kind:      "create",
+								LatencyMs: float64(t1.Sub(t0).Microseconds()) / 1000.0,
+								OK:        cErr == nil && info != nil && info.ID != "",
+							}
+							if info != nil && info.ID != "" {
+								res.SandboxID = info.ID
+								addCreatedSandbox(info.ID)
+								infMu.Lock()
+								createdInflight = append(createdInflight, info.ID)
+								infMu.Unlock()
+							}
+							if cErr != nil {
+								res.ErrorCode, _, _, _ = ClassifyError(cErr)
+								res.ErrorDetail = truncateString(cErr.Error(), 200)
+								recordError("controller_inflight_create", res.ErrorCode, res.SandboxID, cErr.Error())
+							}
+							recordOp(res, t0, t1)
+						}(i)
+					}
+
+					// Brief lead right before Deployment.Patch (after pre-patch K8s GET/LIST
+					// calls have already completed) so in-flight HTTP/gRPC requests enter
+					// FastPath right across the Patch / SIGTERM boundary.
+					_ = sleepWithContext(pCtx, 40*time.Millisecond)
+				})
 			}
 
-			if snapTarget != nil {
-				infWG.Add(1)
-				go func(id string) {
-					defer infWG.Done()
-					t0 := time.Now()
-					opCtx, opCancel := context.WithTimeout(ctx, defaultPauseTimeout)
-					snapName := fmt.Sprintf("bench-ctrl-inflight-%d", time.Now().UnixNano())
-					sInfo, sErr := client.Lifecycle().CreateSnapshot(opCtx, id, opensandbox.CreateSnapshotRequest{
-						Name: snapName,
-						Mode: opensandbox.SnapshotModeFull,
-					})
-					opCancel()
-					res := RolloutInflightOpResult{
-						Kind:      "snapshot",
-						SandboxID: id,
-						LatencyMs: msSince(t0),
-						OK:        sErr == nil && sInfo != nil && sInfo.ID != "",
-					}
-					if sInfo != nil {
-						res.SnapshotID = sInfo.ID
-					}
-					if sErr != nil {
-						res.ErrorCode, _, _, _ = ClassifyError(sErr)
-						res.ErrorDetail = truncateString(sErr.Error(), 200)
-						recordError("controller_inflight_snapshot", res.ErrorCode, id, sErr.Error())
-					} else if sInfo != nil && sInfo.ID != "" {
-						infMu.Lock()
-						snapInflightID = sInfo.ID
-						snapInflightOK = true
-						infMu.Unlock()
-					}
-					recordOp(res)
-				}(snapTarget.ID)
+			ctrlOpts := trigOpts
+			ctrlOpts.OnBeforePatch = launchInflight
+			trigRes, trigErr := hooks.RolloutTrigger.TriggerRollout(pCtx, "controller_rollout", ctrlOpts)
+			if trigRes != nil {
+				trigPatchAt = trigRes.ControllerPatchAt
+				trigTermAt = trigRes.ControllerTermAt
 			}
-
-			createInflightCount := inflightN - 2
-			if createInflightCount < 1 {
-				createInflightCount = 1
-			}
-			for i := 0; i < createInflightCount; i++ {
-				infWG.Add(1)
-				go func(idx int) {
-					defer infWG.Done()
-					t0 := time.Now()
-					timeoutSec := defaultSandboxTTLSeconds
-					req := opensandbox.CreateSandboxRequest{
-						Timeout: &timeoutSec,
-						Metadata: map[string]string{
-							"bench-suite":  s.Name(),
-							"bench-run-id": rc.RunID,
-							"bench-role":   "controller-inflight-create",
-							"bench-idx":    strconv.Itoa(idx),
-						},
-					}
-					if templateID != "" {
-						req.TemplateID = templateID
-					} else {
-						img := baseImage
-						if img == "" {
-							img = "ubuntu:22.04"
-						}
-						req.Image = &opensandbox.ImageSpec{URI: img}
-						req.Entrypoint = opensandbox.DefaultEntrypoint
-						req.ResourceLimits = limits
-					}
-					opCtx, opCancel := context.WithTimeout(ctx, defaultRolloutCreateTimeout)
-					info, cErr := client.Lifecycle().CreateSandbox(opCtx, req)
-					opCancel()
-					res := RolloutInflightOpResult{
-						Kind:      "create",
-						LatencyMs: msSince(t0),
-						OK:        cErr == nil && info != nil && info.ID != "",
-					}
-					if info != nil && info.ID != "" {
-						res.SandboxID = info.ID
-						addCreatedSandbox(info.ID)
-						infMu.Lock()
-						createdInflight = append(createdInflight, info.ID)
-						infMu.Unlock()
-					}
-					if cErr != nil {
-						res.ErrorCode, _, _, _ = ClassifyError(cErr)
-						res.ErrorDetail = truncateString(cErr.Error(), 200)
-						recordError("controller_inflight_create", res.ErrorCode, res.SandboxID, cErr.Error())
-					}
-					recordOp(res)
-				}(i)
-			}
-
-			// Brief lead so in-flight HTTP/gRPC requests enter FastPath before Deployment.Patch.
-			_ = sleepWithContext(pCtx, 40*time.Millisecond)
-			trigRes, trigErr := hooks.RolloutTrigger.TriggerRollout(pCtx, "controller_rollout", trigOpts)
 			infWG.Wait()
 			return trigRes, trigErr
 		})
+
+		infOps := make([]RolloutInflightOpResult, 0, len(timedOps))
+		overlappedPatchCount := 0
+		overlappedTermCount := 0
+		for _, to := range timedOps {
+			op := to.op
+			if !trigPatchAt.IsZero() {
+				ov := !to.end.Before(trigPatchAt)
+				op.OverlappedPatch = &ov
+				if ov {
+					overlappedPatchCount++
+				}
+			}
+			if !trigTermAt.IsZero() {
+				// K8s Pod DeletionTimestamp has 1-second resolution, so allow a 1s slack on
+				// op start to avoid false negatives when the request started in the same second.
+				ov := to.start.Before(trigTermAt.Add(time.Second)) && !to.end.Before(trigTermAt)
+				op.OverlappedTerm = &ov
+				if ov {
+					overlappedTermCount++
+				}
+			}
+			infOps = append(infOps, op)
+		}
 
 		// Post-restart async handoff verification: confirm in-flight Pause and Full Snapshot
 		// accepted right around SIGTERM finish Publishing -> Published under the NEW controller.
@@ -2257,6 +2413,8 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 			infSummary = &RolloutControllerInflightResult{}
 		}
 		infSummary.Attempted = len(infOps)
+		infSummary.OverlappedPatchCount = overlappedPatchCount
+		infSummary.OverlappedTermCount = overlappedTermCount
 		for _, op := range infOps {
 			if op.OK {
 				infSummary.Succeeded++

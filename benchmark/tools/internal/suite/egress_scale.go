@@ -16,7 +16,6 @@ package suite
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"math"
@@ -286,10 +285,7 @@ func (e *egressEchoServer) handleEcho(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Connection", "close")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"ok":            true,
-		"authorization": r.Header.Get("Authorization"),
-	})
+	_, _ = w.Write([]byte(`{"ok":true}`))
 }
 
 func (e *egressEchoServer) snapshotWaveTrack(wave, sbx string) (firstHit, lastHit time.Time, total int) {

@@ -77,6 +77,10 @@ type RolloutTriggerOptions struct {
 	PollInterval      time.Duration
 	RelaxAntiAffinity bool
 	AllowPreDrain     bool
+	// OnBeforePatch is an optional hook invoked immediately before Deployment.Patch
+	// in TriggerControllerRollout (after pre-patch K8s GET/LIST snapshots complete)
+	// so callers can launch in-flight FastPath RPCs right across the SIGTERM window.
+	OnBeforePatch func()
 }
 
 // RolloutTriggerResult summarizes a completed or timed-out rollout trigger operation.
@@ -133,6 +137,13 @@ func (c *ClusterOps) TriggerRollout(ctx context.Context, scenario string, opts R
 		return c.TriggerControllerRollout(ctx, opts)
 	case RolloutScenarioPool:
 		return c.TriggerFastletPoolRollout(ctx, opts)
+	case RolloutScenarioPoolInPlace:
+		opts.RelaxAntiAffinity = false
+		res, err := c.TriggerFastletPoolRollout(ctx, opts)
+		if res != nil {
+			res.Scenario = RolloutScenarioPoolInPlace
+		}
+		return res, err
 	case RolloutScenarioPoolBlocked:
 		return c.TriggerPoolRolloutBlocked(ctx, opts)
 	case RolloutScenarioMultiFastlet:
@@ -183,10 +194,8 @@ func (c *ClusterOps) TriggerControllerRollout(ctx context.Context, opts RolloutT
 	if c.clients.DynamicClient != nil {
 		poolObj, gvr, pErr := c.resolveSandboxPool(ctx, opts.PoolName)
 		if pErr != nil {
-			if strings.TrimSpace(opts.PoolName) != "" {
-				res.DurationSeconds = time.Since(start).Seconds()
-				return res, fmt.Errorf("snapshot SandboxPool before controller rollout: %w", pErr)
-			}
+			res.DurationSeconds = time.Since(start).Seconds()
+			return res, fmt.Errorf("snapshot SandboxPool before controller rollout: %w", pErr)
 		} else if poolObj != nil {
 			poolName = poolObj.GetName()
 			poolNS = poolObj.GetNamespace()
@@ -251,6 +260,9 @@ func (c *ClusterOps) TriggerControllerRollout(ctx context.Context, opts RolloutT
 		return res, err
 	}
 
+	if opts.OnBeforePatch != nil {
+		opts.OnBeforePatch()
+	}
 	res.ControllerPatchAt = time.Now()
 	patched, err := c.clients.Clientset.AppsV1().Deployments(sysNS).Patch(ctx, depName, types.MergePatchType, patchBytes, metav1.PatchOptions{})
 	if err != nil {
@@ -482,6 +494,8 @@ func (c *ClusterOps) TriggerPoolRolloutBlocked(ctx context.Context, opts Rollout
 	observeDur := opts.BlockedObserve
 	if observeDur <= 0 {
 		observeDur = 45 * time.Second
+	} else if observeDur <= 30*time.Second {
+		return nil, fmt.Errorf("TriggerPoolRolloutBlocked requires BlockedObserve > 30s (exceeding poolUnschedulableWindow), got %s", observeDur)
 	}
 	deadline := time.Now().Add(observeDur)
 
@@ -1142,14 +1156,12 @@ func (h *PoolRolloutHandle) Finish(rollback bool) error {
 	}
 	if rollback {
 		_ = h.ops.deletePendingSurgePods(h.ns, h.poolName, h.oldUIDs)
-		_ = h.ops.waitPoolRollbackConverged(h.gvr, h.ns, h.poolName, h.origFastletRev, restoredGen, h.expectedReady, 30*time.Second)
-		return nil
+		return h.ops.waitPoolRollbackConverged(h.gvr, h.ns, h.poolName, h.origFastletRev, restoredGen, h.expectedReady, 30*time.Second)
 	}
 	// When restoring podAntiAffinity on an idle pool after a successful relaxed rollout,
 	// wait up to 2m for the restored generation/revision to converge so subsequent suites
 	// never observe stale Completed status or lingering draining annotations.
-	_ = h.ops.waitPoolRollbackConverged(h.gvr, h.ns, h.poolName, h.origFastletRev, restoredGen, h.expectedReady, 2*time.Minute)
-	return nil
+	return h.ops.waitPoolRollbackConverged(h.gvr, h.ns, h.poolName, h.origFastletRev, restoredGen, h.expectedReady, 2*time.Minute)
 }
 
 // ListPoolFastletPodNames resolves the SandboxPool and returns its current Fastlet Pod names.

@@ -91,6 +91,7 @@ type RolloutTriggerOptions struct {
 	PollInterval      time.Duration
 	RelaxAntiAffinity bool
 	AllowPreDrain     bool
+	OnBeforePatch     func()
 }
 
 // RolloutTriggerResult summarizes a completed or timed-out cluster rollout disruption.

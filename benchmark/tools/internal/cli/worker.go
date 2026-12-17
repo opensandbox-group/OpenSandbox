@@ -957,6 +957,7 @@ func (t *collectorRolloutTrigger) TriggerRollout(ctx context.Context, scenario s
 		PollInterval:      opts.PollInterval,
 		RelaxAntiAffinity: opts.RelaxAntiAffinity,
 		AllowPreDrain:     opts.AllowPreDrain,
+		OnBeforePatch:     opts.OnBeforePatch,
 	})
 	return toSuiteRolloutResult(res), err
 }
@@ -1160,6 +1161,8 @@ func (r *collectorNodeResolver) waitSandboxPublished(
 		var runtimeState string
 		var checkpointPublishState string
 		var foundCR bool
+		var hasTransientErr bool
+		var lastGetErr error
 		for _, fetch := range []func() (*unstructured.Unstructured, error){
 			func() (*unstructured.Unstructured, error) {
 				return r.clients.DynamicClient.Resource(collector.SandboxGVRV1Alpha2).Namespace(r.resourceNS).Get(ctx, sandboxID, metav1.GetOptions{})
@@ -1170,6 +1173,10 @@ func (r *collectorNodeResolver) waitSandboxPublished(
 		} {
 			u, getErr := fetch()
 			if getErr != nil {
+				lastGetErr = getErr
+				if !apierrors.IsNotFound(getErr) {
+					hasTransientErr = true
+				}
 				continue
 			}
 			foundCR = true
@@ -1181,8 +1188,30 @@ func (r *collectorNodeResolver) waitSandboxPublished(
 			}
 			break
 		}
-		if !foundCR || (runtimeState == "" && checkpointPublishState == "") {
-			return preserved, checkedAny, nil
+		if !foundCR {
+			if !hasTransientErr {
+				return preserved, checkedAny, fmt.Errorf("sandbox %s CR not found while waiting for checkpoint publish: %w", sandboxID, lastGetErr)
+			}
+			select {
+			case <-ctx.Done():
+				return preserved, checkedAny, fmt.Errorf("wait for sandbox %s checkpoint publish (last get error: %v): %w", sandboxID, lastGetErr, ctx.Err())
+			case <-time.After(pollInterval):
+			}
+			continue
+		}
+		if runtimeState == "" && checkpointPublishState == "" {
+			if podChecked {
+				checkedAny = true
+				if !podAlive {
+					preserved = false
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return preserved, checkedAny, fmt.Errorf("wait for sandbox %s checkpoint publish (empty runtime status): %w", sandboxID, ctx.Err())
+			case <-time.After(pollInterval):
+			}
+			continue
 		}
 		if strings.EqualFold(checkpointPublishState, "failed") || strings.EqualFold(checkpointPublishState, "lost") {
 			if podChecked {

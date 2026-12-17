@@ -47,14 +47,16 @@ type RolloutEgressContinuityResult struct {
 // RolloutInflightOpResult records one dedicated pre-SIGTERM FastPath RPC launched
 // across the fast-sandbox-controller termination boundary.
 type RolloutInflightOpResult struct {
-	Kind         string  `json:"kind"` // create | pause | snapshot
-	SandboxID    string  `json:"sandbox_id,omitempty"`
-	SnapshotID   string  `json:"snapshot_id,omitempty"`
-	LatencyMs    float64 `json:"latency_ms"`
-	OK           bool    `json:"ok"`
-	AsyncHandoff *bool   `json:"async_handoff,omitempty"`
-	ErrorCode    string  `json:"error_code,omitempty"`
-	ErrorDetail  string  `json:"error_detail,omitempty"`
+	Kind            string  `json:"kind"` // create | pause | snapshot
+	SandboxID       string  `json:"sandbox_id,omitempty"`
+	SnapshotID      string  `json:"snapshot_id,omitempty"`
+	LatencyMs       float64 `json:"latency_ms"`
+	OK              bool    `json:"ok"`
+	OverlappedPatch *bool   `json:"overlapped_patch,omitempty"`
+	OverlappedTerm  *bool   `json:"overlapped_term,omitempty"`
+	AsyncHandoff    *bool   `json:"async_handoff,omitempty"`
+	ErrorCode       string  `json:"error_code,omitempty"`
+	ErrorDetail     string  `json:"error_detail,omitempty"`
 }
 
 // RolloutControllerInflightResult captures dedicated pre-SIGTERM in-flight FastPath RPC
@@ -63,6 +65,8 @@ type RolloutControllerInflightResult struct {
 	Attempted             int                       `json:"attempted"`
 	Succeeded             int                       `json:"succeeded"`
 	Aborted               int                       `json:"aborted"`
+	OverlappedPatchCount  int                       `json:"overlapped_patch_count"`
+	OverlappedTermCount   int                       `json:"overlapped_term_count"`
 	AsyncHandoffAttempted int                       `json:"async_handoff_attempted"`
 	AsyncHandoffSucceeded int                       `json:"async_handoff_succeeded"`
 	DowntimeRejects       int                       `json:"downtime_rejects"`
@@ -235,31 +239,20 @@ while True:
 	return fmt.Sprintf("python3 -c %s >/dev/null 2>&1", shellSingleQuote(py))
 }
 
-// buildInVMEgressVaultProbeCommand runs a single fast in-guest check verifying:
+// buildInVMEgressProbeCommand runs a single fast in-guest check verifying:
 //  1. ALLOW: http://<echoHost>/echo returns HTTP 200
-//  2. VAULT: echoed JSON "authorization" header matches expectedAuth
-//  3. DENY (when denyURL != ""): http://<runnerPodIP>:<port>/echo is blocked (never 200)
-func buildInVMEgressVaultProbeCommand(allowURL, denyURL, expectedAuth string) string {
-	py := fmt.Sprintf(`import json, urllib.request
-allow_url, deny_url, want_auth = %q, %q, %q
+//  2. DENY (when denyURL != ""): http://<runnerPodIP>:<port>/echo is blocked (never 200)
+func buildInVMEgressProbeCommand(allowURL, denyURL string) string {
+	py := fmt.Sprintf(`import urllib.request
+allow_url, deny_url = %q, %q
 allow_ok = "FAIL"
-vault_ok = "FAIL"
 allow_err = ""
 try:
     req = urllib.request.Request(allow_url, headers={"Connection": "close"})
     with urllib.request.urlopen(req, timeout=3.0) as r:
-        body = r.read(4096).decode("utf-8", errors="replace")
+        _ = r.read(1024)
         if r.status == 200:
             allow_ok = "OK"
-            try:
-                data = json.loads(body)
-                got_auth = str(data.get("authorization", ""))
-                if want_auth == "" or got_auth == want_auth:
-                    vault_ok = "OK"
-                else:
-                    allow_err = "auth_mismatch:" + got_auth[:40]
-            except Exception as e:
-                allow_err = "json:" + str(e)[:40]
         else:
             allow_err = "status:" + str(r.status)
 except Exception as e:
@@ -276,32 +269,28 @@ if deny_url:
     except Exception:
         deny_res = "BLOCKED"
 print(f"ALLOW={allow_ok}")
-print(f"VAULT={vault_ok}")
 print(f"DENY={deny_res}")
 if allow_err:
     print(f"ERR={allow_err}")
-`, allowURL, denyURL, expectedAuth)
+`, allowURL, denyURL)
 	return fmt.Sprintf("python3 -c %s", shellSingleQuote(py))
 }
 
-type egressVaultProbeOutcome struct {
+type egressProbeOutcome struct {
 	AllowOK     bool
-	VaultOK     bool
 	DenyChecked bool
 	DenyBlocked bool
 	Escaped     bool
 	ErrDetail   string
 }
 
-func parseEgressVaultProbeOutput(stdout string) egressVaultProbeOutcome {
-	var out egressVaultProbeOutcome
+func parseEgressProbeOutput(stdout string) egressProbeOutcome {
+	var out egressProbeOutcome
 	for _, raw := range strings.Split(stdout, "\n") {
 		line := strings.TrimSpace(raw)
 		switch {
 		case strings.HasPrefix(line, "ALLOW="):
 			out.AllowOK = strings.TrimPrefix(line, "ALLOW=") == "OK"
-		case strings.HasPrefix(line, "VAULT="):
-			out.VaultOK = strings.TrimPrefix(line, "VAULT=") == "OK"
 		case strings.HasPrefix(line, "DENY="):
 			val := strings.TrimPrefix(line, "DENY=")
 			if val != "SKIP" && val != "" {
