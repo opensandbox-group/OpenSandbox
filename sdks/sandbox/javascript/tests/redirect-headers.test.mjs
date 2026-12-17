@@ -793,3 +793,40 @@ test("isolated file uploads never follow redirects and surface the 3xx", async (
     await target.close();
   }
 });
+
+test("DefaultAdapterFactory strips the API key on cross-origin diagnostics redirects", async () => {
+  let sourceHeaders;
+  let targetHeaders;
+  const target = await startServer((req, res) => {
+    targetHeaders = req.headers;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  const source = await startServer((req, res) => {
+    sourceHeaders = req.headers;
+    res.writeHead(302, { location: `${target.origin}/sandboxes/sbx-1/diagnostics/context` });
+    res.end();
+  });
+
+  try {
+    const connectionConfig = new ConnectionConfig({
+      domain: "unused.test",
+      apiKey: "tenant-secret",
+    });
+    connectionConfig._fetch = fetch;
+
+    const { diagnostics } = new DefaultAdapterFactory().createLifecycleStack({
+      connectionConfig,
+      lifecycleBaseUrl: source.origin,
+    });
+
+    await diagnostics.getContext("sbx-1");
+    // The configured lifecycle origin still authenticates with the key...
+    assert.equal(sourceHeaders["open-sandbox-api-key"], "tenant-secret");
+    // ...but the cross-origin redirect target never receives it.
+    assert.equal(targetHeaders["open-sandbox-api-key"], undefined);
+  } finally {
+    await source.close();
+    await target.close();
+  }
+});

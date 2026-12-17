@@ -39,7 +39,7 @@ uv run pytest                 # full suite
 
 ## Guardrails
 
-**Always:** routes thin, runtime-specific logic in docker/k8s modules, snapshot state coordinated across layers, config defaults/examples/docs aligned, extend existing fixtures, regression tests with every fix.
+**Always:** routes thin, runtime-specific logic in docker/k8s modules, snapshot state coordinated across layers, config defaults/`configuration.md`/examples aligned (touch `../docs/` only when existing user-facing docs become inaccurate or a genuinely new public feature/config is added, per root `AGENTS.md`), extend existing fixtures, regression tests with every fix.
 
 **Ask first:** removing/renaming endpoints, config shape changes, new external deps, snapshot/pause/resume/egress/pool semantics changes, large reorgs.
 

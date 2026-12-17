@@ -23,7 +23,8 @@ import (
 
 // IdentityFilesystem exposes file operations bound to explicit Linux credentials.
 // It shares the sandbox transport without changing its default filesystem client.
-// For download metadata, use the optional DownloadFilesystem capability.
+// For download metadata or watching, use the optional DownloadFilesystem
+// or WatchFilesystem capability.
 type IdentityFilesystem interface {
 	GetFileInfo(context.Context, string) (map[string]FileInfo, error)
 	DeleteFiles(context.Context, []string) error

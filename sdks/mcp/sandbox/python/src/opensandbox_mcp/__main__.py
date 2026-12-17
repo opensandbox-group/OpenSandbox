@@ -57,13 +57,13 @@ def main() -> None:
     parser.add_argument(
         "--protocol",
         choices=("http", "https"),
-        default="http",
+        default=None,
         help="Protocol to use for API requests.",
     )
     parser.add_argument(
         "--request-timeout-seconds",
         type=float,
-        default=30,
+        default=None,
         help="HTTP request timeout in seconds.",
     )
     parser.add_argument(

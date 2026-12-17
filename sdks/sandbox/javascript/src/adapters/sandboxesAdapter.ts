@@ -338,9 +338,10 @@ export class SandboxesAdapter implements Sandboxes {
     throwOnOpenApiFetchError({ error, response }, "Pause sandbox failed");
   }
 
-  async resumeSandbox(sandboxId: SandboxId): Promise<void> {
+  async resumeSandbox(sandboxId: SandboxId, signal?: AbortSignal): Promise<void> {
     const { error, response } = await this.client.POST("/sandboxes/{sandboxId}/resume", {
       params: { path: { sandboxId } },
+      signal,
     });
     throwOnOpenApiFetchError({ error, response }, "Resume sandbox failed");
   }

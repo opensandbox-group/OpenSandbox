@@ -557,7 +557,7 @@ manifests/release/build-fast-sandbox.sh --list-images
 
 ### 2. Prepare the cluster
 
-Prepare each node's `runtime.stateRoot` (`fast-sandbox.runtime.stateRoot` in the umbrella chart) on a filesystem with reflink support before deploying the runtime. See the [state-disk operations guide](../docs/architecture/fast-sandbox/storage.md#prepare-the-node-state-disk) for dedicated-disk setup, the loop-backed XFS helper, sizing, and readiness checks.
+Prepare each node's `runtime.stateRoot` (`fast-sandbox.runtime.stateRoot` in the umbrella chart) on a filesystem with reflink support before deploying the runtime. See the [state-disk requirements](../docs/architecture/fast-sandbox/storage.md#node-state-root-requirements) for dedicated-disk setup, the loop-backed XFS helper, sizing, and readiness checks.
 
 ```bash
 # Nodes need bare-metal KVM (/dev/kvm); no manual labeling — the

@@ -24,14 +24,18 @@ persisted first and the commit runs in the service's background worker.
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Any, Optional
 
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound as DockerNotFound
 from fastapi import HTTPException, status
-from requests.exceptions import ConnectTimeout, ReadTimeout
+from requests.exceptions import ConnectTimeout, ReadTimeout, RequestException
 
 from opensandbox_server.services.constants import SANDBOX_ID_LABEL, SandboxErrorCodes
-from opensandbox_server.services.snapshot_models import SnapshotCreateSource, SnapshotState
+from opensandbox_server.services.snapshot_models import (
+    SnapshotCreateSource,
+    SnapshotRestoreConfig,
+    SnapshotState,
+)
 from opensandbox_server.services.snapshot_runtime import (
     SnapshotRuntimePreflightError,
     SnapshotRuntimeStatus,
@@ -180,7 +184,9 @@ class DockerSnapshotRuntime:
         *,
         namespace: str | None = None,
         source_sandbox_id: str | None = None,
+        restore_config: Optional[SnapshotRestoreConfig] = None,
     ) -> None:
+        del namespace, source_sandbox_id, restore_config
         image_ref = image or build_snapshot_image_ref(snapshot_id)
         try:
             self._docker_client.images.remove(image=image_ref)
@@ -243,10 +249,15 @@ class DockerSnapshotRuntime:
             container = self._get_container_by_sandbox_id(sandbox_id)
             self._ensure_gvisor_snapshot_safe(container, sandbox_id=sandbox_id)
             self._reject_gvisor_filestore_only_diff(container, sandbox_id=sandbox_id)
-            container.commit(
-                repository=SNAPSHOT_IMAGE_REPOSITORY,
-                tag=snapshot_id,
-            )
+            try:
+                container.commit(
+                    repository=SNAPSHOT_IMAGE_REPOSITORY,
+                    tag=snapshot_id,
+                )
+            except ReadTimeout:
+                # Docker can finish the commit before the client receives its response.
+                if not self._confirm_image_after_commit_timeout(image_ref):
+                    raise
         except (ReadTimeout, ConnectTimeout, TimeoutError) as exc:
             logger.warning(
                 f"Timed out creating Docker snapshot {snapshot_id} from sandbox {sandbox_id}: {exc}"
@@ -284,6 +295,16 @@ class DockerSnapshotRuntime:
             message="Docker snapshot image created successfully.",
         )
 
+    def _confirm_image_after_commit_timeout(self, image_ref: str) -> bool:
+        try:
+            self._docker_client.images.get(image_ref)
+        except ImageNotFound:
+            return False
+        except (DockerException, RequestException, TimeoutError) as exc:
+            logger.warning(f"Could not confirm Docker snapshot image {image_ref} after timeout: {exc}")
+            return False
+        logger.info(f"Docker confirmed snapshot image {image_ref} after a commit read timeout")
+        return True
 
     def _ensure_gvisor_snapshot_safe(self, container, *, sandbox_id: str) -> None:
         """Reject gVisor runtimes that keep writes outside Docker's commit view."""
@@ -387,9 +408,21 @@ class DockerSnapshotRuntime:
 
         return runtime_name, runtime_cfg
 
-    def _get_container_by_sandbox_id(self, sandbox_id: str):
+    def _get_container_by_sandbox_id(self, sandbox_id: str) -> Any:
         label_selector = f"{SANDBOX_ID_LABEL}={sandbox_id}"
         try:
+            get_fn = getattr(self._docker_client.containers, "get", None)
+            if callable(get_fn):
+                try:
+                    container = get_fn(f"sandbox-{sandbox_id}")
+                except DockerNotFound:
+                    container = None
+                if container is not None:
+                    attrs = getattr(container, "attrs", None)
+                    labels = (attrs.get("Config", {}).get("Labels") or {}) if isinstance(attrs, dict) else {}
+                    if labels.get(SANDBOX_ID_LABEL) == sandbox_id:
+                        return container
+
             containers = self._docker_client.containers.list(
                 all=True,
                 filters={"label": label_selector},

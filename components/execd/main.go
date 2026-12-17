@@ -30,6 +30,7 @@ import (
 	_ "github.com/alibaba/opensandbox/internal/safego"
 	_ "go.uber.org/automaxprocs/maxprocs"
 
+	"github.com/alibaba/opensandbox/execd/pkg/cabundle"
 	"github.com/alibaba/opensandbox/execd/pkg/clone3compat"
 	"github.com/alibaba/opensandbox/execd/pkg/ebpf"
 	"github.com/alibaba/opensandbox/execd/pkg/flag"
@@ -177,6 +178,7 @@ func run(startSampler func(context.Context) <-chan struct{}) int {
 	}
 
 	ctrl := controller.InitCodeRunner()
+	controller.InitFileWatches()
 	commandJanitorCtx, stopCommandJanitor := context.WithCancel(context.Background())
 	defer stopCommandJanitor()
 	if err := ctrl.StartCommandOutputJanitor(commandJanitorCtx); err != nil {
@@ -249,6 +251,7 @@ func run(startSampler func(context.Context) <-chan struct{}) int {
 		LaunchEntrypoint:        entryLauncher(startInitEntrypoint),
 		EntrypointArgs:          flag.Args(),
 		TemplateLifecycle:       lifecycleConfig,
+		CABundleManager:         cabundle.NewManager(cabundle.DefaultConfig()),
 		InitialSandboxID:        os.Getenv("OPENSANDBOX_ID"),
 		WaitForResourceSnapshot: waitForResourceSnapshot,
 		AppendStartupStatus: func(status string) error {
@@ -315,6 +318,9 @@ func runHTTPServer(
 		ctxSignals...,
 	)
 	defer stopSignals()
+	// Watch streams never end on their own, so end them when shutdown starts.
+	stopWatchesOnShutdown := context.AfterFunc(serverCtx, controller.StopFileWatches)
+	defer stopWatchesOnShutdown()
 	startup := func() error {
 		if flag.RuntimeInit {
 			// Runtime-init mode: preStart and the entrypoint are applied by

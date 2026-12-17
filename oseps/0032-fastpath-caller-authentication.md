@@ -4,8 +4,8 @@ description: Unified Kubernetes-backed authentication for in-cluster and externa
 authors:
   - "@Pangjiping"
 creation-date: 2026-11-20
-last-updated: 2026-11-23
-status: implementing
+last-updated: 2026-12-10
+status: implemented
 ---
 
 # OSEP-0032: FastPath Caller Authentication

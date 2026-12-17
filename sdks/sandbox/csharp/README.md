@@ -126,7 +126,7 @@ var sandbox = await Sandbox.CreateAsync(new SandboxCreateOptions
 });
 ```
 
-While a paused sandbox restores, the gateway parks the request and answers `503` with an `OpenSandbox-Wake: expired` marker — its presence proves the request was never forwarded, so the SDK resends it for any method after waiting per `Retry-After`, under a bounded budget (`WakeRetryEnabled` / `WakeMaxAttempts` / `WakeOverallDeadlineSeconds` on the connection config; defaults 5 attempts / 60 seconds; bare `503` responses are never affected). When the budget runs out, the request fails with `SandboxWakeTimeoutException`. Note: the request that starts a stream does not wake-retry in C# today — a marked `503` on a stream start fails fast instead.
+While a paused sandbox restores, the gateway parks the request and answers `503` with an `OpenSandbox-Wake: expired` marker — its presence proves the request was never forwarded, so the SDK resends it for any method (including stream-establishment requests whose bodies are replayable) after waiting per `Retry-After`, under a bounded budget (`WakeRetryEnabled` / `WakeMaxAttempts` / `WakeOverallDeadlineSeconds` on the connection config; defaults 5 attempts / 60 seconds; bare `503` responses are never affected). When the budget runs out, the request fails with `SandboxWakeTimeoutException`.
 
 ### Connect to an Existing Sandbox
 
@@ -196,7 +196,7 @@ Console.WriteLine($"running={status.Running}, cursor={logs.Cursor}");
 
 ### 4. Comprehensive File Operations
 
-Manage files and directories, including read, write, list/search, and delete.
+Manage files and directories, including read, write, list/search, delete, and watch.
 
 ```csharp
 await sandbox.Files.CreateDirectoriesAsync(new[]
@@ -222,6 +222,16 @@ await sandbox.Files.DeleteDirectoriesAsync(new[] { "/tmp/demo" });
 
 // Delete one or more files directly.
 await sandbox.Files.DeleteFilesAsync(new[] { "/tmp/demo/hello.txt" });
+```
+
+`WatchAsync` follows changes under a directory. See [File Operations](../../../docs/sdks/csharp.md#file-operations) for how a watch ends.
+
+```csharp
+await foreach (var ev in sandbox.Files.WatchAsync(
+    "/workspace", new WatchOptions { Recursive = true }, cancellationToken))
+{
+    Console.WriteLine($"{ev.Type} {ev.Path}");
+}
 ```
 
 ### 5. Snapshots

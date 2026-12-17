@@ -70,9 +70,9 @@ func TestTLSAdmissionEventStrictStructure(t *testing.T) {
 }
 
 // This exercises the real Python producer helper and child stdout pipe, the
-// Go log forwarding/parser, and OTLP counter export to a local test receiver.
-// Only the Python mitmproxy logging context is stubbed; no TLS handshake or
-// runtime admission behavior is claimed by this bridge test.
+// Go log forwarding/parser, and OTLP export to a local test receiver.
+// The gauge records below are synthetic. TestSubjectConnectionSampleLivePipe
+// checks the real mitmdump producer while the child is running.
 func TestTLSAdmissionPythonOutputReachesOTLP(t *testing.T) {
 	python := os.Getenv("OPENSANDBOX_TEST_PYTHON")
 	if python == "" {
@@ -136,6 +136,9 @@ print("credential proxy: tls-admission-v1 decrypt binding_host extra")
 print("credential proxy: tls-admission-v2 decrypt binding_host")
 # The existing forwarder strips trailing whitespace before parsing.
 print("credential proxy: tls-admission-v1 decrypt binding_host \t")
+print("[12:34:56.000] credential proxy: tls-connections-v1 3 1")
+print("credential proxy: tls-connections-v1 4 1")  # Over this child's budget.
+print("credential proxy: tls-connections-v1 1 0 extra")
 `, root)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -144,7 +147,9 @@ print("credential proxy: tls-admission-v1 decrypt binding_host \t")
 	require.NoError(t, cmd.Start())
 	// Consume until EOF before Wait closes StdoutPipe, exactly preserving every
 	// producer record instead of synthesizing a Go strings.Reader fixture.
-	forwardMitmdumpOutput(stdout)
+	sampler := telemetry.StartTLSConnectionSampler(4)
+	defer sampler.Stop()
+	forwardMitmdumpOutput(sampler, stdout)
 	require.NoError(t, cmd.Wait(), "Python producer failed: %s", stderr.String())
 	require.NoError(t, telemetry.ForceFlush(ctx))
 	select {
@@ -152,9 +157,20 @@ print("credential proxy: tls-admission-v1 decrypt binding_host \t")
 		var req collectormetrics.ExportMetricsServiceRequest
 		require.NoError(t, proto.Unmarshal(body, &req))
 		counts := map[string]int64{}
+		connections := map[string]int64{}
 		for _, resource := range req.ResourceMetrics {
 			for _, scope := range resource.ScopeMetrics {
 				for _, metric := range scope.Metrics {
+					if metric.Name == "egress.mitm.tls.active_connections" {
+						require.Equal(t, "{connection}", metric.Unit)
+						for _, point := range metric.GetGauge().DataPoints {
+							for _, attr := range point.Attributes {
+								if attr.Key == "state" {
+									connections[attr.Value.GetStringValue()] = point.GetAsInt()
+								}
+							}
+						}
+					}
 					if metric.Name != "egress.mitm.tls.connections_total" {
 						continue
 					}
@@ -179,6 +195,7 @@ print("credential proxy: tls-admission-v1 decrypt binding_host \t")
 		}
 		expected["decrypt/binding_host"] += 2 // Repeated helper event and normalized trailing whitespace.
 		require.Equal(t, expected, counts)
+		require.Equal(t, map[string]int64{"active": 3, "draining": 1}, connections)
 	case <-ctx.Done():
 		t.Fatal("Python TLS admission records never reached the OTLP receiver")
 	}

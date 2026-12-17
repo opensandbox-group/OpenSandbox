@@ -32,7 +32,11 @@ from opensandbox_server.services.k8s.runtime_class import (
     is_gvisor_handler,
     source_pod_runtime,
 )
-from opensandbox_server.services.snapshot_models import SnapshotCreateSource, SnapshotState
+from opensandbox_server.services.snapshot_models import (
+    SnapshotCreateSource,
+    SnapshotRestoreConfig,
+    SnapshotState,
+)
 from opensandbox_server.services.snapshot_runtime import (
     SnapshotRuntimePreflightError,
     SnapshotRuntimeStatus,
@@ -96,6 +100,7 @@ class KubernetesSnapshotRuntime:
             else PROVIDER_TYPE_BATCHSANDBOX
         )
         self._snapshot_namespaces: dict[str, str] = {}
+        self._namespace_lock = Lock()
         self._watched_namespaces: set[str] = set()
         self._watch_lock = Lock()
         self._on_change: Optional[Callable[[str, str], None]] = None
@@ -185,7 +190,8 @@ class KubernetesSnapshotRuntime:
         del mode  # rootfsOnly is rejected in preflight; rootfs commits are full.
         snapshot_name = build_public_snapshot_name(snapshot_id)
         ns = namespace if namespace is not None else self._namespace
-        self._snapshot_namespaces[snapshot_id] = ns
+        with self._namespace_lock:
+            self._snapshot_namespaces[snapshot_id] = ns
         # A fresh namespace may never have been watched; register before any
         # status can change so the reactor observes this snapshot's events.
         self._ensure_namespace_watch(ns)
@@ -372,7 +378,8 @@ class KubernetesSnapshotRuntime:
             stop_informers()
 
     def get_snapshot_status(self, snapshot_id: str) -> Optional[SnapshotRuntimeStatus]:
-        ns = self._snapshot_namespaces.get(snapshot_id)
+        with self._namespace_lock:
+            ns = self._snapshot_namespaces.get(snapshot_id)
         return self.inspect_snapshot(snapshot_id, namespace=ns)
 
     def delete_snapshot(
@@ -382,10 +389,13 @@ class KubernetesSnapshotRuntime:
         *,
         namespace: str | None = None,
         source_sandbox_id: str | None = None,
+        restore_config: Optional[SnapshotRestoreConfig] = None,
     ) -> None:
+        del image, source_sandbox_id, restore_config
         snapshot_name = build_public_snapshot_name(snapshot_id)
         fallback = namespace if namespace is not None else self._namespace
-        ns = self._snapshot_namespaces.pop(snapshot_id, fallback)
+        with self._namespace_lock:
+            ns = self._snapshot_namespaces.pop(snapshot_id, fallback)
         try:
             self._k8s_client.delete_custom_object(
                 group=_GROUP,
@@ -409,7 +419,11 @@ class KubernetesSnapshotRuntime:
         source_sandbox_id: str | None = None,
     ) -> SnapshotRuntimeStatus:
         snapshot_name = build_public_snapshot_name(snapshot_id)
-        ns = namespace or self._snapshot_namespaces.get(snapshot_id)
+        if namespace:
+            ns: str | None = namespace
+        else:
+            with self._namespace_lock:
+                ns = self._snapshot_namespaces.get(snapshot_id)
         try:
             snapshot = self._get_snapshot_cr(snapshot_name, namespace=ns)
         except Exception as exc:  # noqa: BLE001
@@ -421,7 +435,7 @@ class KubernetesSnapshotRuntime:
             )
 
         if snapshot is None:
-            return SnapshotRuntimeStatus(
+            result = SnapshotRuntimeStatus(
                 state=(
                     SnapshotState.CREATING
                     if self._postgresql_ha_enabled
@@ -437,8 +451,16 @@ class KubernetesSnapshotRuntime:
                     )
                 ),
             )
+            if result.state == SnapshotState.FAILED:
+                with self._namespace_lock:
+                    self._snapshot_namespaces.pop(snapshot_id, None)
+            return result
 
-        return self._snapshot_status_from_cr(snapshot)
+        result = self._snapshot_status_from_cr(snapshot)
+        if result.state in {SnapshotState.READY, SnapshotState.FAILED}:
+            with self._namespace_lock:
+                self._snapshot_namespaces.pop(snapshot_id, None)
+        return result
 
     def _build_snapshot_body(self, snapshot_id: str, sandbox_id: str, snapshot_name: str, *, namespace: str = "default") -> dict:
         return {

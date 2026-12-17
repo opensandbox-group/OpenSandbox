@@ -106,14 +106,16 @@ controller:
   nodeSelector: {}
   # -- Affinity for the controller pod.
   affinity: {}
-  # -- Resource requests and limits for the controller
+  # -- Pod termination grace period in seconds for the controller pod. Null keeps the Kubernetes default; zero is honored.
+  terminationGracePeriodSeconds: 60
+  # -- Resource requests and limits for the controller (1:2 overcommit ratio).
   resources:
     limits:
-      cpu: "1"
-      memory: 512Mi
+      cpu: "4"
+      memory: 4Gi
     requests:
-      cpu: 100m
-      memory: 128Mi
+      cpu: "2"
+      memory: 2Gi
   # -- Raw PodSpec fragment (YAML) merged into every SandboxTemplate build
   # Pod by the controller: whitelisted scheduling fields only (tolerations
   # appended; affinity and topologySpreadConstraints replaced). Rendered as
@@ -126,17 +128,17 @@ controller:
   # fastlet Pods. Defaults to the released companion image published by the
   # umbrella release (build-fast-sandbox.sh); override for clusters that
   # cannot pull from docker.io.
-  fastletProxyImage: opensandbox/fsb-fastlet-proxy:release-1.3.1-rc.4
+  fastletProxyImage: opensandbox/fsb-fastlet-proxy:release-1.3.1
   fastletProxy:
     # -- Resource requests and limits for the platform-owned Fastlet Proxy
-    # sidecar injected into every fastlet Pod.
+    # sidecar injected into every fastlet Pod (1:2 overcommit ratio).
     resources:
       requests:
-        cpu: 50m
-        memory: 64Mi
+        cpu: "1"
+        memory: 512Mi
       limits:
-        cpu: 250m
-        memory: 256Mi
+        cpu: "2"
+        memory: 1Gi
   # -- Namespaces the controller informer cache watches; empty watches the
   # whole cluster (upstream "--namespaces" flag, introduced at the f44561a
   # pin). When set, the list must cover every namespace holding
@@ -149,13 +151,14 @@ controller:
   namespaces: []
   # -- API-server client rate limit in queries per second for the shared
   # controller client (upstream "--kube-client-qps" flag; speeds up the
-  # initial cache-sync LISTs on large clusters; watches are exempt). Must
-  # be set together with kubeClientBurst; 0 keeps the client-go default.
-  kubeClientQPS: 0
+  # initial cache-sync LISTs and high-density status updates; watches are
+  # exempt). Must be set together with kubeClientBurst; 0 keeps the client-go
+  # default (5 QPS).
+  kubeClientQPS: 100
   # -- API-server client burst budget for the rate limiter (upstream
   # "--kube-client-burst" flag). Must be set together with kubeClientQPS;
-  # 0 keeps the client-go default.
-  kubeClientBurst: 0
+  # 0 keeps the client-go default (10).
+  kubeClientBurst: 200
 
 # Artifact store shared by the controller, the runtime-agent and golden-image
 # builds. Rendered into the fast-sandbox-artifact-store ConfigMap.
@@ -217,9 +220,7 @@ runtimeEnvironments: |-
             binaryPath: /opt/fast-sandbox/firecracker/firecracker
             vmmDir: /opt/fast-sandbox/firecracker
             jailerPath: /opt/fast-sandbox/firecracker/jailer
-            # No kernelPath: restore never boots a kernel (the bundled
-            # vmlinux.bin was dropped upstream); direct-boot operators
-            # pin one here explicitly.
+            kernelPath: /opt/fast-sandbox/firecracker/kernels
             rootfsPath: /var/lib/fast-sandbox/firecracker/rootfs
             stateRoot: /var/lib/fast-sandbox/firecracker
 
@@ -312,7 +313,7 @@ runtime:
     ublkd:
       requests:
         cpu: "2"
-        memory: 2Gi
+        memory: 4Gi
   # -- Secret carrying the compiled agent registry configuration
   # (registry.json key with artifact-store pull credentials); must be
   # provisioned by the operator.
@@ -364,10 +365,5 @@ runtime:
     # preserves live /dev/ublkbN devices across overlaybd-ublkd restarts/crashes
     # and requires Linux >= 6.6 with UBLK_F_USER_RECOVERY and
     # UBLK_F_USER_RECOVERY_REISSUE (fails fast on unsupported kernels; set "off"
-    # on pre-6.6 nodes). Allowed values: "off", "auto", "manual".
+    # on pre-6.6 nodes). Allowed values: "off", "auto".
     recoveryMode: "auto"
-    # -- Seconds to wait for ublk user-recovery at overlaybd-ublkd startup
-    # (OVERLAYBD_RECOVERY_TIMEOUT). Integer between 1 and 600. Also scales the
-    # firecracker-agent readiness timeout and overlaybd-ublkd startupProbe
-    # window when recoveryMode is not "off".
-    recoveryTimeout: 60
