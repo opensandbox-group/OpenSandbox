@@ -621,6 +621,7 @@ class Sandbox:
             health_check=health_check,
             health_check_polling_interval=health_check_polling_interval,
             skip_health_check=skip_health_check,
+            defer_egress_until_origin=image is None,
             create_call=lambda service: service.create_sandbox(
                 spec=image,
                 entrypoint=entrypoint,
@@ -779,6 +780,7 @@ class Sandbox:
         skip_health_check: bool,
         create_call: Callable[[Sandboxes], Awaitable[SandboxCreateResponse]],
         origin: str = SandboxOrigin.UNKNOWN,
+        defer_egress_until_origin: bool = False,
     ) -> "Sandbox":
         """Shared create flow: create remote sandbox, gather endpoints, attach, verify readiness."""
         factory = AdapterFactory(config)
@@ -811,6 +813,34 @@ class Sandbox:
                 )
                 egress_service = factory.create_network_policy_service(response.id)
                 created_services.append(egress_service)
+            elif defer_egress_until_origin or response.id.startswith("fsb-"):
+                # Snapshot restores and poolRef allocations may resolve to a
+                # template-backed microVM without a sidecar on port 18080; probe
+                # execd first so 18080 is skipped when origin is template
+                # (matching SandboxSync._launch).
+                execd_endpoint = await budget.endpoint(
+                    lambda: sandbox_service.get_sandbox_endpoint(
+                        response.id, DEFAULT_EXECD_PORT, config.use_server_proxy
+                    )
+                )
+                origin = execd_endpoint.origin or origin
+                if origin == SandboxOrigin.TEMPLATE:
+                    logger.info(
+                        "server reported origin=template for %s; routing "
+                        "egress policy through the lifecycle control plane",
+                        response.id,
+                    )
+                    egress_service = factory.create_network_policy_service(
+                        response.id
+                    )
+                else:
+                    egress_endpoint = await budget.endpoint(
+                        lambda: sandbox_service.get_sandbox_endpoint(
+                            response.id, DEFAULT_EGRESS_PORT, config.use_server_proxy
+                        )
+                    )
+                    egress_service = factory.create_egress_service(egress_endpoint)
+                created_services.append(egress_service)
             else:
                 execd_endpoint, egress_endpoint = await _gather_fail_fast(
                     budget.endpoint(lambda: sandbox_service.get_sandbox_endpoint(
@@ -820,12 +850,6 @@ class Sandbox:
                         response.id, DEFAULT_EGRESS_PORT, config.use_server_proxy
                     )),
                 )
-                # The server is authoritative about the runtime backing: for
-                # fsb- prefixed sandboxes it reports `template` even when the
-                # create used a snapshotId (a restore boots the template's
-                # published artifact set). Such sandboxes have no sidecar,
-                # so the egress service is swapped for the control-plane
-                # adapter and the fetched sidecar endpoint goes unused.
                 origin = execd_endpoint.origin or origin
                 if origin == SandboxOrigin.TEMPLATE:
                     logger.info(

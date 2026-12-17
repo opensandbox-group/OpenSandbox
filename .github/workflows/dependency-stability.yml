@@ -111,6 +111,7 @@ jobs:
           cache-dependency-path: |
             sdks/pnpm-lock.yaml
             tests/javascript/pnpm-lock.yaml
+            docs/pnpm-lock.yaml
 
       - name: Check pnpm-lock.yaml is in sync (sdks)
         working-directory: sdks

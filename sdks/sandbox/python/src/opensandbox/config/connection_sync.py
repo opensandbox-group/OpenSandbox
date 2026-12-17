@@ -251,7 +251,7 @@ class ConnectionConfigSync(BaseModel):
 
     def get_base_url(self) -> str:
         # Same normalization as ConnectionConfig.get_base_url().
-        domain = self.get_domain().rstrip("/")
+        domain = self.get_domain().strip().rstrip("/")
         version_suffix = f"/{self._API_VERSION}"
         if domain.endswith(version_suffix):
             domain = domain[: -len(version_suffix)]

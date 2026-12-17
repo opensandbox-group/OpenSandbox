@@ -65,11 +65,6 @@ internal class IsolatedFilesystemAdapter(
     private val execdEndpoint: SandboxEndpoint,
     private val sessionId: String,
 ) : Filesystem {
-    companion object {
-        private const val UPLOAD_PATH = "/v1/isolated/session/{sessionId}/files/upload"
-        private const val DOWNLOAD_PATH = "/v1/isolated/session/{sessionId}/files/download"
-    }
-
     private val logger = LoggerFactory.getLogger(IsolatedFilesystemAdapter::class.java)
     private val sessionUuid: UUID =
         try {

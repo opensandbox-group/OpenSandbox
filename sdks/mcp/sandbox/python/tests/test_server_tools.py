@@ -391,3 +391,55 @@ async def test_kill_during_inflight_connect_does_not_resurrect_sandbox(
 
     assert "sbx-kill-race" not in state.sandboxes
     assert created_sandboxes[0].closed is True
+
+
+@pytest.mark.asyncio
+async def test_explicit_sandbox_connect_killed_inflight_does_not_register(
+    server, monkeypatch
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    fake, state = server
+    release = asyncio.Event()
+    entered = asyncio.Event()
+    connected: list[_FakeSandbox] = []
+
+    class _InfoSandbox(_FakeSandbox):
+        async def get_info(self):
+            raise AssertionError("get_info must not run when killed during connect")
+
+    class _FakeServerSandboxModule:
+        @staticmethod
+        async def connect(sandbox_id, connection_config=None, **kwargs):
+            entered.set()
+            await release.wait()
+            sbx = _InfoSandbox(sandbox_id)
+            connected.append(sbx)
+            return sbx
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeServerSandboxModule)
+
+    inflight = asyncio.create_task(fake.tools["sandbox_connect"]("sbx-explicit-race"))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    await fake.tools["sandbox_kill"]("sbx-explicit-race")
+    release.set()
+
+    with pytest.raises(ToolError, match="killed while connection was in progress"):
+        await inflight
+
+    assert "sbx-explicit-race" not in state.sandboxes
+    assert connected[0].closed is True
+
+
+@pytest.mark.asyncio
+async def test_create_server_lifespan_closes_owned_transport_on_exit() -> None:
+    from opensandbox_mcp.server import create_server
+
+    cfg = ConnectionConfig().with_transport_if_missing()
+    spy = _SpyTransport(cfg.transport)
+    cfg.transport = spy
+
+    mcp = create_server(connection_config=cfg)
+    async with mcp._lowlevel_server.lifespan(mcp._lowlevel_server):
+        assert spy.closed is False
+    assert spy.closed is True

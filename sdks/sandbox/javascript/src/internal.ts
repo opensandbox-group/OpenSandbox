@@ -15,9 +15,12 @@
 /**
  * INTERNAL / ADVANCED ENTRYPOINT
  *
- * This subpath exposes low-level OpenAPI clients and adapters for advanced integrations.
+ * This subpath exposes low-level OpenAPI clients and adapters for advanced integrations
+ * and companion packages in this monorepo (`@alibaba-group/opensandbox-code-interpreter`).
  * It is intentionally NOT exported from the root entrypoint (`@alibaba-group/opensandbox`),
  * because generated OpenAPI types are not considered stable public API.
+ * Companion packages depend on `@alibaba-group/opensandbox` with a tilde range (`workspace:~`)
+ * and MUST be version-bumped and published in lockstep whenever `./internal` exports change.
  *
  * Import path:
  * - `@alibaba-group/opensandbox/internal`

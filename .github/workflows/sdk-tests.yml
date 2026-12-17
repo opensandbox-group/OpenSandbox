@@ -129,6 +129,7 @@ jobs:
         run: |
           uv run python scripts/generate_api.py
           git diff --exit-code -- src/opensandbox/api
+          test -z "$(git status --porcelain -- src/opensandbox/api)"
 
       - name: Run ruff
         working-directory: ${{ matrix.package_dir }}
@@ -198,6 +199,7 @@ jobs:
         run: |
           pnpm run build:js
           git diff --exit-code -- sandbox/javascript/src/api
+          test -z "$(git status --porcelain -- sandbox/javascript/src/api)"
 
       - name: Run eslint
         working-directory: ${{ matrix.package_dir }}

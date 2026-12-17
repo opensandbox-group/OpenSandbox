@@ -42,7 +42,7 @@ importers:
   code-interpreter/javascript:
     dependencies:
       '@alibaba-group/opensandbox':
-        specifier: workspace:^
+        specifier: workspace:~
         version: link:../../sandbox/javascript
     devDependencies:
       '@eslint/js':

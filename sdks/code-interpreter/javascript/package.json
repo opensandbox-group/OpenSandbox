@@ -45,7 +45,7 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "@alibaba-group/opensandbox": "workspace:^"
+    "@alibaba-group/opensandbox": "workspace:~"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.4",

@@ -15,7 +15,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 
@@ -82,7 +85,8 @@ class ServerState:
             sandboxes = list(self.sandboxes.values())
             self.sandboxes.clear()
         for sandbox in sandboxes:
-            await sandbox.close()
+            with contextlib.suppress(Exception):
+                await sandbox.close()
         await self.connection_config.close_transport_if_owned()
 
 
@@ -325,7 +329,8 @@ def register_tools(
             try:
                 await target.kill()
             finally:
-                await target.close()
+                with contextlib.suppress(Exception):
+                    await target.close()
             raise
         return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
 
@@ -356,6 +361,8 @@ def register_tools(
         Example:
             result = await sandbox_connect(sandbox_id="sbx_123")
         """
+        async with state.lock:
+            expected_epoch = state.kill_epochs.get(sandbox_id, 0)
         sandbox = await Sandbox.connect(
             sandbox_id,
             connection_config=_borrowed_config(state),
@@ -365,7 +372,23 @@ def register_tools(
             ),
             skip_health_check=skip_health_check,
         )
-        await state.add(sandbox)
+        old: Sandbox | None = None
+        killed_while_connecting = False
+        async with state.lock:
+            if state.kill_epochs.get(sandbox_id, 0) != expected_epoch:
+                killed_while_connecting = True
+            else:
+                old = state.sandboxes.get(sandbox.id)
+                state.sandboxes[sandbox.id] = sandbox
+        if killed_while_connecting:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+            raise ToolError(
+                f"Sandbox {sandbox_id} was killed while connection was in progress"
+            )
+        if old is not None and old is not sandbox:
+            with contextlib.suppress(Exception):
+                await old.close()
         try:
             info = await sandbox.get_info()
         except BaseException:
@@ -376,7 +399,8 @@ def register_tools(
                 else:
                     should_close = False
             if should_close:
-                await sandbox.close()
+                with contextlib.suppress(Exception):
+                    await sandbox.close()
             raise
         return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
 
@@ -928,6 +952,16 @@ def register_tools(
 
 def create_server(connection_config: ConnectionConfig | None = None) -> MCPServer:
     """Create the MCP server instance for OpenSandbox."""
+    states: list[ServerState] = []
+
+    @asynccontextmanager
+    async def _lifespan(_server: MCPServer) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            for s in states:
+                await s.aclose()
+
     mcp = MCPServer(
         "OpenSandbox Sandbox",
         instructions=(
@@ -940,6 +974,7 @@ def create_server(connection_config: ConnectionConfig | None = None) -> MCPServe
             "new output with command_get_logs, passing back the returned cursor; "
             "once the status reports running=false, read the logs one last time."
         ),
+        lifespan=_lifespan,
     )
-    register_tools(mcp, connection_config=connection_config)
+    states.append(register_tools(mcp, connection_config=connection_config))
     return mcp
