@@ -91,6 +91,10 @@ Served by [`execd`](/architecture/data-plane/execd) inside each sandbox. *(Note:
 
 For byte downloads, an `If-Range` validator that does not match causes the full file to be returned, while `If-Modified-Since` and `If-Unmodified-Since` can yield `304` and `412`, respectively. These conditions do not apply to line-based downloads. Multiple satisfiable byte ranges are ignored and served as a whole-file response.
 
+`GET /files/info` and `GET /files/download` (and their `/v1/filesystem/{uid}/{gid}` variants) expand `$VAR`, `${VAR}`, and a leading `~` in `path` by default, and reject a path that references an undefined variable. Pass `literal=true` to skip expansion and treat the path exactly as written — a file literally named `report-$VERSION.txt` stays that name.
+
+By default `GET /files/info` reports a symlink's own metadata (`Lstat` semantics). Pass `follow=true` to resolve symlinks the same way `GET /files/download` opens them: the target's metadata is reported, and a dangling link returns `404 FILE_NOT_FOUND` instead of claiming the file exists — so existence checks agree with what a download would serve.
+
 ### SSE Streaming Events
 
 Streaming execution endpoints (`POST /command`, `POST /session/{id}/run`, `POST /code`, `POST /v1/isolated/session/{id}/run`) emit Server-Sent Events with JSON payloads typed as `init`, `status`, `stdout`, `stderr`, `result`, `execution_count`, `execution_complete` (successful completion), or `error` (failure or timeout — connection EOF without a terminal event does not indicate success).
