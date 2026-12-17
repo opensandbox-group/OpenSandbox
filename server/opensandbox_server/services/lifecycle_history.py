@@ -327,13 +327,11 @@ def schedule_lifecycle_history_metadata(
     """Replace the open history row's label map with the sandbox's current metadata."""
     if not lifecycle_history_enabled():
         return
-    if sandbox.metadata is None:
-        return
-    labels = _history_metadata(sandbox.metadata)
+    labels = _history_metadata(sandbox.metadata) if sandbox.metadata is not None else {}
     background_tasks.add_task(
         _record_metadata,
         sandbox_id=sandbox.id,
-        metadata=labels,
+        metadata=labels or {},
     )
 
 
@@ -379,10 +377,13 @@ def _provenance_snapshot(
 ) -> dict[str, Any]:
     template_id = (request.template_id or "").strip()
     snapshot_id = (request.snapshot_id or "").strip()
+    pool_ref = ((request.extensions or {}).get("poolRef") or "").strip()
     if snapshot_id:
         kind = "snapshot"
     elif template_id:
         kind = "template"
+    elif pool_ref and request.image is None:
+        kind = "pool"
     else:
         kind = "image"
     provenance: dict[str, Any] = {"provisioning_kind": kind}
@@ -393,6 +394,8 @@ def _provenance_snapshot(
         provenance["template_id"] = template_id
     if snapshot_id:
         provenance["snapshot_id"] = snapshot_id
+    if pool_ref:
+        provenance["pool_ref"] = pool_ref
     if resolved_image_uri:
         provenance["resolved_image_uri"] = resolved_image_uri
     if artifact_refs:
@@ -408,8 +411,7 @@ def _record_create(**fields: Any) -> None:
         repo.upsert_created(**fields)
     except Exception:
         logger.exception(
-            "lifecycle history create failed for sandbox %s",
-            fields.get("sandbox_id"),
+            f"lifecycle history create failed for sandbox {fields.get('sandbox_id')}"
         )
 
 
@@ -420,7 +422,7 @@ def _record_metadata(*, sandbox_id: str, metadata: dict[str, str]) -> None:
             return
         repo.update_metadata(sandbox_id, metadata)
     except Exception:
-        logger.exception("lifecycle history metadata update failed for sandbox %s", sandbox_id)
+        logger.exception(f"lifecycle history metadata update failed for sandbox {sandbox_id}")
 
 
 def _record_delete(**fields: Any) -> None:
@@ -431,6 +433,5 @@ def _record_delete(**fields: Any) -> None:
         repo.mark_deleted(**fields)
     except Exception:
         logger.exception(
-            "lifecycle history delete failed for sandbox %s",
-            fields.get("sandbox_id"),
+            f"lifecycle history delete failed for sandbox {fields.get('sandbox_id')}"
         )

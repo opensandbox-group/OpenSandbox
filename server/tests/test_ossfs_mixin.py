@@ -143,10 +143,12 @@ def test_failed_unmount_does_not_abort_expired_sandbox_cleanup_on_restart() -> N
         FileNotFoundError("fusermount"),
         subprocess.TimeoutExpired("umount", 20),
         subprocess.CompletedProcess([], 0),
+        subprocess.CompletedProcess([], 0),
     ]
     with (
         patch("docker.from_env") as docker,
         patch.object(DockerSandboxService, "_cleanup_egress_sidecar"),
+        patch.object(DockerSandboxService, "_cleanup_windows_oem_volume") as cleanup_oem,
         patch.object(DockerSandboxService, "_cleanup_managed_volumes") as cleanup,
         patch.object(DockerMetadataStore, "get_expiration", return_value=None),
         patch.object(DockerMetadataStore, "delete") as delete,
@@ -160,12 +162,18 @@ def test_failed_unmount_does_not_abort_expired_sandbox_cleanup_on_restart() -> N
 
         service = DockerSandboxService()
 
+        # Only the failed mount should remain tracked for a later release.
+        assert service._ossfs_mount_ref_counts == {first: 1}
+        service._release_ossfs_mount(first)
+
     main.remove.assert_called_once_with(force=True)
     assert [c.args[0] for c in run.call_args_list] == [
         ["fusermount", "-u", first],
         ["umount", first],
         ["fusermount", "-u", second],
+        ["fusermount", "-u", first],
     ]
     assert service._ossfs_mount_ref_counts == {}
+    cleanup_oem.assert_called_once_with("expired", labels)
     cleanup.assert_called_once_with("expired", ["data"])
     delete.assert_called_once_with("expired")

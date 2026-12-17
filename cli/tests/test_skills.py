@@ -18,7 +18,7 @@ import importlib.resources
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from click import Command, Group, Option
@@ -45,11 +45,11 @@ def isolated_skill_targets(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
         scopes = {}
         for scope, scope_cfg in cfg["scopes"].items():
             root = tmp_path if scope == "project" else tmp_path / "home"
-            new_cfg = dict(scope_cfg)
+            new_cfg: dict[str, Any] = dict(scope_cfg)
             if "dest_dir" in new_cfg:
-                new_cfg["dest_dir"] = _rebase(new_cfg["dest_dir"], root)
+                new_cfg["dest_dir"] = _rebase(cast(Path, new_cfg["dest_dir"]), root)
             if "dest_file" in new_cfg:
-                new_cfg["dest_file"] = _rebase(new_cfg["dest_file"], root)
+                new_cfg["dest_file"] = _rebase(cast(Path, new_cfg["dest_file"]), root)
             scopes[scope] = new_cfg
         patched[name] = {**cfg, "scopes": scopes}
     monkeypatch.setattr(
@@ -316,6 +316,8 @@ class TestSkillsCommands:
         vault = runner.invoke(skills_group, ["show", "credential-vault"])
         assert vault.exit_code == 0
         assert "Skill: credential-vault" in vault.output
+        assert "Area: Security" in vault.output
+        assert "Quick Start:" in vault.output
         assert "osb credential-vault create" in vault.output
 
     def test_show_surfaces_json_shapes_for_lifecycle_skill(
@@ -326,6 +328,7 @@ class TestSkillsCommands:
         result = runner.invoke(skills_group, ["show", "sandbox-lifecycle"])
 
         assert result.exit_code == 0
+        assert "Quick Start:" in result.output
         assert "JSON Shapes:" in result.output
         assert '"defaultAction": "deny"' in result.output
         assert '"mountPath": "/workspace/data"' in result.output
@@ -404,6 +407,44 @@ class TestSkillsCommands:
         data = json.loads(uninstall_result.output)
         assert data["operations"][0]["status"] == "removed"
 
+    def test_uninstall_all_builtins_and_requires_explicit_selection(
+        self,
+        runner: CliRunner,
+        isolated_skill_targets: None,
+        tmp_path: Path,
+    ) -> None:
+        install = runner.invoke(
+            skills_group,
+            ["install", "--all-builtins", "--target", "codex", "--scope", "project"],
+        )
+        assert install.exit_code == 0
+
+        missing_name = runner.invoke(
+            skills_group,
+            ["uninstall", "--target", "codex", "--scope", "project"],
+        )
+        assert missing_name.exit_code == 2
+        assert "A skill name is required unless --all-builtins is used" in missing_name.output
+        assert (tmp_path / ".codex" / "skills" / "sandbox-troubleshooting" / "SKILL.md").exists()
+
+        both = runner.invoke(
+            skills_group,
+            ["uninstall", "sandbox-troubleshooting", "--all-builtins", "--target", "codex", "--scope", "project"],
+        )
+        assert both.exit_code == 2
+
+        uninstall_all = runner.invoke(
+            skills_group,
+            ["uninstall", "--all-builtins", "--target", "codex", "--scope", "project"],
+            obj=SimpleNamespace(output=OutputFormatter("json", color=False)),
+        )
+        assert uninstall_all.exit_code == 0
+        ops = json.loads(uninstall_all.output)["operations"]
+        assert len(ops) == len(list_builtin_skills())
+        assert all(op["status"] == "removed" for op in ops)
+        for skill in list_builtin_skills():
+            assert not (tmp_path / ".codex" / "skills" / skill.slug / "SKILL.md").exists()
+
     def test_reinstall_append_target_does_not_duplicate_skill_block(
         self,
         runner: CliRunner,
@@ -426,6 +467,31 @@ class TestSkillsCommands:
         content = dest.read_text(encoding="utf-8")
         assert content.count("<!-- BEGIN opensandbox-sandbox-troubleshooting -->") == 1
 
+    def test_append_target_ignores_reversed_markers_without_duplicating_text(
+        self,
+        runner: CliRunner,
+        isolated_skill_targets: None,
+        tmp_path: Path,
+    ) -> None:
+        dest = tmp_path / ".github" / "copilot-instructions.md"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        corrupted = (
+            "header\n"
+            "<!-- END opensandbox-network-egress -->\n"
+            "keep-middle\n"
+            "<!-- BEGIN opensandbox-network-egress -->\n"
+            "footer\n"
+        )
+        dest.write_text(corrupted, encoding="utf-8")
+
+        uninstall = runner.invoke(
+            skills_group,
+            ["uninstall", "network-egress", "--target", "copilot", "--scope", "project"],
+        )
+        assert uninstall.exit_code == 0
+        assert "not_installed" in uninstall.output
+        assert dest.read_text(encoding="utf-8") == corrupted
+
     def test_install_all_builtins_to_copy_target_creates_new_skill_files(
         self,
         runner: CliRunner,
@@ -444,9 +510,12 @@ class TestSkillsCommands:
         assert (tmp_path / ".claude" / "skills" / "sandbox-troubleshooting" / "SKILL.md").exists()
 
 
+_SKILLS_DIR = Path(__file__).resolve().parents[1] / "src" / "opensandbox_cli" / "skills"
+
+
 def _read_builtin_skill(package_file: str) -> str:
     resource = importlib.resources.files("opensandbox_cli") / "skills" / package_file
-    return Path(str(resource)).read_text(encoding="utf-8")
+    return resource.read_text(encoding="utf-8")
 
 
 def _command(path: list[str]) -> Command:
@@ -487,16 +556,17 @@ class TestSkillContentQuality:
         assert "## Symptom To Command Mapping" in content
 
     def test_builtin_skills_do_not_reference_legacy_devops_diagnostics(self) -> None:
-        skills_dir = Path("src/opensandbox_cli/skills")
         forbidden = (
             "osb devops inspect",
             "osb devops summary",
             "devops inspect",
             "devops summary",
         )
+        skill_paths = sorted(_SKILLS_DIR.glob("*.md"))
+        assert skill_paths
 
         violations: list[str] = []
-        for skill_path in sorted(skills_dir.glob("*.md")):
+        for skill_path in skill_paths:
             content = skill_path.read_text(encoding="utf-8")
             for term in forbidden:
                 if term in content:
@@ -602,10 +672,11 @@ class TestSkillCliAlignment:
         allowed_without_output = {
             "osb --version",
         }
-        skills_dir = Path("src/opensandbox_cli/skills")
+        skill_paths = sorted(_SKILLS_DIR.glob("*.md"))
+        assert skill_paths
 
         missing_output: list[str] = []
-        for skill_path in sorted(skills_dir.glob("*.md")):
+        for skill_path in skill_paths:
             in_block = False
             for line in skill_path.read_text(encoding="utf-8").splitlines():
                 stripped = line.strip()

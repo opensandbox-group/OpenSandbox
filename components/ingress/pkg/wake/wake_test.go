@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -643,11 +644,20 @@ func TestBackoffScheduleGrowsAndJitters(t *testing.T) {
 	previous := time.Duration(0)
 	for attempt := range 5 {
 		next := b.next()
-		base := time.Duration(float64(50*time.Millisecond) * pow(1.3, float64(attempt)))
+		base := time.Duration(float64(50*time.Millisecond) * math.Pow(1.3, float64(attempt)))
 		require.GreaterOrEqual(t, next, base)
 		require.LessOrEqual(t, next, time.Duration(float64(base)*1.1)+time.Millisecond)
 		require.Greater(t, next, previous)
 		previous = next
+	}
+}
+
+func TestNewWakerRejectsNonFiniteRetryParameters(t *testing.T) {
+	for _, nonFinite := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		_, err := NewWaker(Config{RetryFactor: nonFinite}, &scriptedLifecycle{}, nil, nil)
+		require.ErrorContains(t, err, "retry factor")
+		_, err = NewWaker(Config{RetryJitter: nonFinite}, &scriptedLifecycle{}, nil, nil)
+		require.ErrorContains(t, err, "retry jitter")
 	}
 }
 

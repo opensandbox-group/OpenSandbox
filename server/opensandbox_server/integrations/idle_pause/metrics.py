@@ -31,12 +31,30 @@ _pause_requests = None
 _probe_outcomes = None
 
 
+def reset_instruments() -> None:
+    """Clear cached Meter and Counters when OTel MeterProvider changes."""
+    global _meter, _pause_requests, _probe_outcomes
+    _meter = None
+    _pause_requests = None
+    _probe_outcomes = None
+
+
+def _resolve_meter() -> metrics.Meter:
+    global _meter
+    if _meter is not None:
+        return _meter
+    from opensandbox_server.integrations.otel.metrics import get_server_meter
+
+    server_meter = get_server_meter()
+    _meter = server_meter if server_meter is not None else metrics.get_meter("opensandbox.server")
+    return _meter
+
+
 def _counter():
-    global _meter, _pause_requests
+    global _pause_requests
     if _pause_requests is None:
         try:
-            meter = _meter or metrics.get_meter("opensandbox.server")
-            _meter = meter
+            meter = _resolve_meter()
             _pause_requests = meter.create_counter(
                 name=PAUSE_REQUESTS_COUNTER,
                 unit="{pause}",
@@ -60,11 +78,10 @@ def record_pause_request(*, outcome: str) -> None:
 
 
 def _probe_counter():
-    global _meter, _probe_outcomes
+    global _probe_outcomes
     if _probe_outcomes is None:
         try:
-            meter = _meter or metrics.get_meter("opensandbox.server")
-            _meter = meter
+            meter = _resolve_meter()
             _probe_outcomes = meter.create_counter(
                 name=PROBE_OUTCOME_COUNTER,
                 unit="{probe}",

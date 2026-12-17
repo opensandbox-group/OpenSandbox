@@ -8,7 +8,6 @@ You are working on the OpenSandbox CLI. Keep commands as thin, predictable wrapp
 - `tests/**`
 - `README.md`
 - `pyproject.toml` and `uv.lock` when CLI dependencies or release metadata change
-- `assets/**` only when screenshots or visual CLI documentation are intentionally refreshed
 
 If the task changes SDK-facing behavior, also read `../sdks/AGENTS.md`. If the task is driven by public API contracts, also read `../specs/AGENTS.md`.
 
