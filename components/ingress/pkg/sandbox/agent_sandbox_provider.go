@@ -54,16 +54,19 @@ type AgentSandboxProvider struct {
 	gvr             schema.GroupVersionResource
 }
 
-func NewAgentSandboxProvider(config *rest.Config, resyncPeriod time.Duration) *AgentSandboxProvider {
+func NewAgentSandboxProvider(config *rest.Config, resyncPeriod time.Duration) (*AgentSandboxProvider, error) {
+	if config == nil {
+		return nil, errors.New("kubernetes rest config is required")
+	}
 	dyn, err := dynamic.NewForConfig(config)
 	if err != nil {
-		panic(fmt.Sprintf("failed to create dynamic client: %v", err))
+		return nil, fmt.Errorf("create dynamic client: %w", err)
 	}
 
 	return newAgentSandboxProviderWithClient(dyn, resyncPeriod)
 }
 
-func newAgentSandboxProviderWithClient(dyn dynamic.Interface, resyncPeriod time.Duration) *AgentSandboxProvider {
+func newAgentSandboxProviderWithClient(dyn dynamic.Interface, resyncPeriod time.Duration) (*AgentSandboxProvider, error) {
 	gvr := schema.GroupVersionResource{
 		Group:    agentSandboxGroup,
 		Version:  agentSandboxVersion,
@@ -87,14 +90,14 @@ func newAgentSandboxProviderWithClient(dyn dynamic.Interface, resyncPeriod time.
 			return []string{u.GetName()}, nil
 		},
 	}); err != nil {
-		panic(fmt.Sprintf("failed to add AgentSandbox indexer: %v", err))
+		return nil, fmt.Errorf("add AgentSandbox indexer: %w", err)
 	}
 
 	return &AgentSandboxProvider{
 		informerFactory: factory,
 		informer:        informer,
 		gvr:             gvr,
-	}
+	}, nil
 }
 
 func agentSandboxResourceName(sandboxId string) string {
@@ -107,16 +110,19 @@ func toDNS1035Label(value, prefix string) string {
 	normalized = dns1035DuplicateHyphens.ReplaceAllString(normalized, "-")
 	normalized = strings.Trim(normalized, "-")
 
-	hash := sha256.Sum256([]byte(value))
-	suffix := hex.EncodeToString(hash[:])[:8]
+	hashSuffix := func() string {
+		hash := sha256.Sum256([]byte(value))
+		return hex.EncodeToString(hash[:])[:8]
+	}
 
 	if normalized == "" {
-		normalized = prefix + "-" + suffix
+		normalized = prefix + "-" + hashSuffix()
 	} else if !startsWithLetter(normalized) {
 		normalized = prefix + "-" + normalized
 	}
 
 	if len(normalized) > validation.DNS1035LabelMaxLength {
+		suffix := hashSuffix()
 		maxBase := validation.DNS1035LabelMaxLength - len(suffix) - 1
 		base := normalized
 		if len(base) > maxBase {

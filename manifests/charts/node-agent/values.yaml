@@ -102,14 +102,20 @@ hostPaths:
   # -- Host path for file sink data (must match sink.file.path).
   fileData: /var/lib/opensandbox/nodeagent-data
 
-# -- Resource requests and limits for the node agent DaemonSet.
+# -- Update strategy for the node agent DaemonSet.
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 1
+
+# -- Resource requests and limits for the node agent DaemonSet (1:2 overcommit ratio).
 resources:
   requests:
-    cpu: 50m
-    memory: 128Mi
+    cpu: 500m
+    memory: 512Mi
   limits:
     cpu: 1
-    memory: 512Mi
+    memory: 1Gi
 
 # -- Service account configuration.
 serviceAccount:

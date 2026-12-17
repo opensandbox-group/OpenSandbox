@@ -84,7 +84,12 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
         self.connection_config = connection_config
         self.execd_endpoint = execd_endpoint
         self._session_id = session_id
-        self._session_uuid = UUID(session_id)
+        try:
+            self._session_uuid = UUID(session_id)
+        except ValueError as e:
+            raise InvalidArgumentException(
+                f"Invalid session_id: {session_id}", cause=e
+            ) from e
 
         from opensandbox.api.execd import Client
 
@@ -114,8 +119,10 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
         self._httpx_client.close()
 
     def _get_url(self, path_template: str) -> str:
+        from urllib.parse import quote
+
         protocol = self.connection_config.protocol
-        path = path_template.format(session_id=self._session_id)
+        path = path_template.format(session_id=quote(self._session_id, safe=""))
         return f"{protocol}://{self.execd_endpoint.endpoint}{path}"
 
     def read_file(
@@ -224,11 +231,15 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
                     response, f"Stream file {path}"
                 )
 
-            return create_read_bytes_response(
-                response,
-                iter_response_bytes(response, chunk_size),
-                line_based=offset is not None or limit is not None,
-            )
+            try:
+                return create_read_bytes_response(
+                    response,
+                    iter_response_bytes(response, chunk_size),
+                    line_based=offset is not None or limit is not None,
+                )
+            except BaseException:
+                response.close()
+                raise
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
@@ -266,6 +277,8 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
                             "File stream must be binary (opened with 'rb'). Text streams are not supported."
                         )
                     content = entry.data
+                    if content.seekable():
+                        content.seek(0)
                     content_type = "application/octet-stream"
                 else:
                     raise InvalidArgumentException(

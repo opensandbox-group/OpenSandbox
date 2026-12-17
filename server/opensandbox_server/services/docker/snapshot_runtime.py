@@ -24,7 +24,7 @@ persisted first and the commit runs in the service's background worker.
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Any, Optional
 
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound as DockerNotFound
 from fastapi import HTTPException, status
@@ -408,9 +408,21 @@ class DockerSnapshotRuntime:
 
         return runtime_name, runtime_cfg
 
-    def _get_container_by_sandbox_id(self, sandbox_id: str):
+    def _get_container_by_sandbox_id(self, sandbox_id: str) -> Any:
         label_selector = f"{SANDBOX_ID_LABEL}={sandbox_id}"
         try:
+            get_fn = getattr(self._docker_client.containers, "get", None)
+            if callable(get_fn):
+                try:
+                    container = get_fn(f"sandbox-{sandbox_id}")
+                except DockerNotFound:
+                    container = None
+                if container is not None:
+                    attrs = getattr(container, "attrs", None)
+                    labels = (attrs.get("Config", {}).get("Labels") or {}) if isinstance(attrs, dict) else {}
+                    if labels.get(SANDBOX_ID_LABEL) == sandbox_id:
+                        return container
+
             containers = self._docker_client.containers.list(
                 all=True,
                 filters={"label": label_selector},

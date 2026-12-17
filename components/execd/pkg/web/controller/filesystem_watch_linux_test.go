@@ -20,6 +20,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -341,20 +342,17 @@ func TestWatchFilesDropsQueuedEventsWhenAccessChanges(t *testing.T) {
 
 // A client that stops reading does not keep its stream, and the stream's
 // slot, once access changes.
-func TestWatchFilesEndsForStalledClientWhenAccessChanges(t *testing.T) {
-	setWatchLimits(t, 1, 16)
-	previous := binding.Apply(&binding.RuntimeBinding{SandboxID: "sandbox", Generation: 1})
-	t.Cleanup(func() { binding.Apply(previous) })
-	root := t.TempDir()
-
+// openStalledWatch serves handle on a server with a small send buffer and
+// requests it from a client that never reads, so the server's writes soon
+// block.
+func openStalledWatch(t *testing.T, handle gin.HandlerFunc, query url.Values) {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	server := httptest.NewUnstartedServer(nil)
 	server.Listener = smallSendBufferListener{listener}
 	router := gin.New()
-	router.GET("/files/watch", func(ctx *gin.Context) {
-		NewFilesystemController(ctx).WatchFiles(binding.CurrentSnapshot())
-	})
+	router.GET("/files/watch", handle)
 	server.Config.Handler = router
 	server.Start()
 	t.Cleanup(server.Close)
@@ -367,18 +365,29 @@ func TestWatchFilesEndsForStalledClientWhenAccessChanges(t *testing.T) {
 	conn, err := dialer.Dial("tcp", listener.Addr().String())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
-	_, err = fmt.Fprintf(conn, "GET /files/watch?%s HTTP/1.1\r\nHost: x\r\n\r\n", url.Values{"path": {root}}.Encode())
+	_, err = fmt.Fprintf(conn, "GET /files/watch?%s HTTP/1.1\r\nHost: x\r\n\r\n", query.Encode())
 	require.NoError(t, err)
+}
+
+func watchStreamFree() bool {
+	if !watchStreams.Reserve(1) {
+		return false
+	}
+	watchStreams.Release(1)
+	return true
+}
+
+func TestWatchFilesEndsForStalledClientWhenAccessChanges(t *testing.T) {
+	setWatchLimits(t, 1, 16)
+	previous := binding.Apply(&binding.RuntimeBinding{SandboxID: "sandbox", Generation: 1})
+	t.Cleanup(func() { binding.Apply(previous) })
+	root := t.TempDir()
+	openStalledWatch(t, func(ctx *gin.Context) {
+		NewFilesystemController(ctx).WatchFiles(binding.CurrentSnapshot())
+	}, url.Values{"path": {root}})
 
 	// Never read, and change files until the server's writes block.
-	streamFree := func() bool {
-		if !watchStreams.Reserve(1) {
-			return false
-		}
-		watchStreams.Release(1)
-		return true
-	}
-	require.Eventually(t, func() bool { return !streamFree() }, 2*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return !watchStreamFree() }, 2*time.Second, 10*time.Millisecond)
 	stop := make(chan struct{})
 	writerDone := make(chan struct{})
 	go func() {
@@ -397,7 +406,31 @@ func TestWatchFilesEndsForStalledClientWhenAccessChanges(t *testing.T) {
 	<-writerDone
 
 	binding.Apply(&binding.RuntimeBinding{SandboxID: "other", Generation: 2})
-	require.Eventually(t, streamFree, 3*time.Second, 20*time.Millisecond, "the stalled stream kept its slot")
+	require.Eventually(t, watchStreamFree, 3*time.Second, 20*time.Millisecond, "the stalled stream kept its slot")
+}
+
+// A worker's stream is relayed by a reverse proxy that keeps writing to the
+// client; the stream must still end when access changes.
+func TestWatchFilesInWorkerEndsForStalledClientWhenAccessChanges(t *testing.T) {
+	setWatchLimits(t, 1, 16)
+	previous := binding.Apply(&binding.RuntimeBinding{SandboxID: "sandbox", Generation: 1})
+	t.Cleanup(func() { binding.Apply(previous) })
+	openStalledWatch(t, func(ctx *gin.Context) {
+		NewFilesystemController(ctx).WatchFilesInWorker(binding.CurrentSnapshot(), func(context.Context, WatchLimits) error {
+			chunk := make([]byte, 4096)
+			for {
+				if _, err := ctx.Writer.Write(chunk); err != nil {
+					return err
+				}
+				ctx.Writer.Flush()
+			}
+		})
+	}, url.Values{"path": {"/x"}})
+
+	require.Eventually(t, func() bool { return !watchStreamFree() }, 2*time.Second, 10*time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
+	binding.Apply(&binding.RuntimeBinding{SandboxID: "other", Generation: 2})
+	require.Eventually(t, watchStreamFree, 3*time.Second, 20*time.Millisecond, "the stalled stream kept its slot")
 }
 
 type smallSendBufferListener struct{ net.Listener }
@@ -421,4 +454,133 @@ func TestWatchFilesEndsOnShutdown(t *testing.T) {
 	StopFileWatches()
 	require.Equal(t, model.FilesystemWatchEvent{Type: "error", Error: errShuttingDown.Error()}, nextWatchEvent(t, events))
 	requireWatchEnded(t, events)
+}
+
+func TestWatchFilesInWorkerReservesTheWorkersLimits(t *testing.T) {
+	setWatchLimits(t, 4, 8)
+	flag.WatchMaxTotalDirectories = 9
+	InitFileWatches()
+
+	for _, tc := range []struct {
+		query     string
+		perStream int
+		reserved  int
+	}{
+		{query: "", perStream: 8, reserved: 1},
+		{query: "&recursive=true", perStream: 8, reserved: 8},
+		// Never more than all streams may watch together.
+		{query: "&recursive=true", perStream: 20, reserved: 9},
+	} {
+		flag.WatchMaxDirectories = tc.perStream
+		ctrl, rec := newFilesystemController(t, http.MethodGet, "/files/watch?path=/x"+tc.query, nil)
+		served := false
+		ctrl.WatchFilesInWorker(binding.CurrentSnapshot(), func(_ context.Context, limits WatchLimits) error {
+			served = true
+			require.Equal(t, WatchLimits{MaxDirectories: tc.reserved, QueueSize: 64}, limits)
+			require.True(t, watchDirs.Reserve(9-tc.reserved))
+			require.False(t, watchDirs.Reserve(1))
+			watchDirs.Release(9 - tc.reserved)
+			return nil
+		})
+		require.True(t, served, rec.Body.String())
+	}
+	// Everything is released once the stream ends.
+	require.True(t, watchStreams.Reserve(4))
+	require.True(t, watchDirs.Reserve(9))
+}
+
+func TestWatchFilesInWorkerRefusesBeforeStarting(t *testing.T) {
+	initial := binding.RuntimeBinding{SandboxID: "sandbox", Generation: 1}
+	previous := binding.Apply(&initial)
+	t.Cleanup(func() { binding.Apply(previous) })
+	admitted := binding.CurrentSnapshot()
+
+	for _, tc := range []struct {
+		name     string
+		query    string
+		prepare  func()
+		wantCode int
+	}{
+		{name: "disabled", query: "path=/x", prepare: func() { flag.WatchMaxStreams = 0 }, wantCode: http.StatusNotImplemented},
+		{name: "missing path", query: "recursive=true", wantCode: http.StatusBadRequest},
+		{name: "invalid recursive", query: "path=/x&recursive=maybe", wantCode: http.StatusBadRequest},
+		{name: "invalid events", query: "path=/x&events=bogus", wantCode: http.StatusBadRequest},
+		{name: "no stream slot", query: "path=/x", prepare: func() { watchStreams.Reserve(4) }, wantCode: http.StatusTooManyRequests},
+		{name: "no directories", query: "path=/x&recursive=true", prepare: func() { watchDirs.Reserve(1) }, wantCode: http.StatusServiceUnavailable},
+		{name: "access changed", query: "path=/x", prepare: func() {
+			binding.Apply(&binding.RuntimeBinding{SandboxID: "other", Generation: 1})
+		}, wantCode: http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setWatchLimits(t, 4, 8)
+			binding.Apply(&initial)
+			if tc.prepare != nil {
+				tc.prepare()
+			}
+			ctrl, rec := newFilesystemController(t, http.MethodGet, "/files/watch?"+tc.query, nil)
+			ctrl.WatchFilesInWorker(admitted, func(context.Context, WatchLimits) error {
+				t.Fatal("the worker was started")
+				return nil
+			})
+			require.Equal(t, tc.wantCode, rec.Code, rec.Body.String())
+		})
+	}
+}
+
+func TestWatchFilesInWorkerEndsTheStream(t *testing.T) {
+	setWatchLimits(t, 4, 8)
+	initial := binding.RuntimeBinding{SandboxID: "sandbox", Generation: 1}
+	previous := binding.Apply(&initial)
+	t.Cleanup(func() { binding.Apply(previous) })
+	savedShutdown, savedStop := watchShutdown, stopWatches
+	t.Cleanup(func() { watchShutdown, stopWatches = savedShutdown, savedStop })
+
+	for _, tc := range []struct {
+		name  string
+		end   func()
+		cause error
+	}{
+		{name: "access changed", end: func() {
+			binding.Apply(&binding.RuntimeBinding{SandboxID: "other", Generation: 1})
+		}, cause: errAccessChanged},
+		{name: "shutdown", end: StopFileWatches, cause: errShuttingDown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binding.Apply(&initial)
+			watchShutdown, stopWatches = context.WithCancel(context.Background())
+			ctrl, _ := newFilesystemController(t, http.MethodGet, "/files/watch?path=/x", nil)
+			ctrl.WatchFilesInWorker(binding.CurrentSnapshot(), func(ctx context.Context, _ WatchLimits) error {
+				tc.end()
+				select {
+				case <-ctx.Done():
+					require.ErrorIs(t, context.Cause(ctx), tc.cause)
+				case <-time.After(2 * time.Second):
+					t.Fatal("the stream was not canceled")
+				}
+				return nil
+			})
+		})
+	}
+}
+
+func TestWatchFilesInWorkerReportsABrokenStream(t *testing.T) {
+	setWatchLimits(t, 4, 8)
+	broken := errors.New("the worker's stream broke off")
+
+	ctrl, rec := newFilesystemController(t, http.MethodGet, "/files/watch?path=/x", nil)
+	ctrl.WatchFilesInWorker(binding.CurrentSnapshot(), func(context.Context, WatchLimits) error {
+		return broken
+	})
+	require.Contains(t, rec.Body.String(), `"type":"error"`)
+	require.Contains(t, rec.Body.String(), broken.Error())
+
+	// A stream that was ended on purpose is not reported.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	ctrl, rec = newFilesystemController(t, http.MethodGet, "/files/watch?path=/x", nil)
+	ctrl.ctx.Request = ctrl.ctx.Request.WithContext(ctx)
+	ctrl.WatchFilesInWorker(binding.CurrentSnapshot(), func(context.Context, WatchLimits) error {
+		return broken
+	})
+	require.NotContains(t, rec.Body.String(), `"type":"error"`)
 }

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using System.Globalization;
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -289,8 +290,10 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandbo
         ReadBytesOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        using var request = BuildDownloadRequest(path, options);
-        var response = await _client.SendTransferAsync(request, cancellationToken).ConfigureAwait(false);
+        var response = await _client.SendWithWakeRetryAsync(
+            () => BuildDownloadRequest(path, options),
+            cancellationToken,
+            _client.SendTransferAsync).ConfigureAwait(false);
 
         try
         {
@@ -522,8 +525,10 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandbo
 
     private static string GetFileName(string path)
     {
-        var parts = path.Split('/', '\\');
-        return parts.Length > 0 ? parts[^1] : "file";
+        var trimmed = path.TrimEnd('/', '\\');
+        var parts = trimmed.Split('/', '\\');
+        var fileName = parts.Length > 0 ? parts[^1] : string.Empty;
+        return string.IsNullOrEmpty(fileName) ? "file" : fileName;
     }
 
     private static string BuildRepeatedPathQuery(string route, string key, IEnumerable<string> values)
@@ -578,24 +583,45 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandbo
 
     private static SandboxFileInfo ParseFileInfo(JsonElement element)
     {
+        if (!element.TryGetProperty("path", out var pathElement) || pathElement.ValueKind != JsonValueKind.String)
+        {
+            throw new SandboxApiException("Missing path in file info response");
+        }
+
         return new SandboxFileInfo
         {
-            Path = element.GetProperty("path").GetString() ?? string.Empty,
-            Type = element.TryGetProperty("type", out var type) ? type.GetString() : null,
+            Path = pathElement.GetString() ?? string.Empty,
+            Type = element.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String ? type.GetString() : null,
             Size = element.TryGetProperty("size", out var size) && size.ValueKind == JsonValueKind.Number
                 ? size.GetInt64()
                 : null,
             ModifiedAt = element.TryGetProperty("modified_at", out var modifiedAt) && modifiedAt.ValueKind == JsonValueKind.String
-                ? DateTime.TryParse(modifiedAt.GetString(), out var modDate) ? modDate : null
+                ? ParseOptionalUtcDateTime(modifiedAt.GetString())
                 : null,
             CreatedAt = element.TryGetProperty("created_at", out var createdAt) && createdAt.ValueKind == JsonValueKind.String
-                ? DateTime.TryParse(createdAt.GetString(), out var createDate) ? createDate : null
+                ? ParseOptionalUtcDateTime(createdAt.GetString())
                 : null,
             Mode = element.TryGetProperty("mode", out var mode) && mode.ValueKind == JsonValueKind.Number
                 ? mode.GetInt32()
                 : null,
-            Owner = element.TryGetProperty("owner", out var owner) ? owner.GetString() : null,
-            Group = element.TryGetProperty("group", out var group) ? group.GetString() : null
+            Owner = element.TryGetProperty("owner", out var owner) && owner.ValueKind == JsonValueKind.String ? owner.GetString() : null,
+            Group = element.TryGetProperty("group", out var group) && group.ValueKind == JsonValueKind.String ? group.GetString() : null
         };
+    }
+
+    private static DateTime? ParseOptionalUtcDateTime(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return null;
+        }
+
+        return DateTimeOffset.TryParse(
+            value,
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+            out var dto)
+            ? dto.UtcDateTime
+            : null;
     }
 }
