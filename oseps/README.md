@@ -45,3 +45,4 @@ This is the complete list of OpenSandbox Enhancement Proposals:
 | [OSEP-0037](0037-shared-filesystem-virtio-blk-volumes-for-fast-sandbox.md) | Shared-Filesystem virtio-blk Volumes for Fast Sandbox | implementing | 2026-12-20 |
 | [OSEP-0038](0038-openkruise-agents-workload-provider.md) | OpenKruise Agents Workload Provider | draft | 2026-12-10 |
 | [OSEP-0039](0039-opt-in-pause-optimization.md) | Opt-In Pause Optimization | provisional | 2026-12-20 |
+| [OSEP-0048](0048-gvisor-memory-templates-for-kubernetes.md) | gVisor memory templates for Kubernetes | draft | 2026-12-17 |
