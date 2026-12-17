@@ -27,7 +27,6 @@ func TestDefaultConfig(t *testing.T) {
 	cfg := DefaultConfig()
 	assert.Equal(t, "/var/lib/execd/isolation", cfg.UpperRoot)
 	assert.Equal(t, int64(8*1024*1024*1024), cfg.UpperMaxBytes)
-	assert.Equal(t, int64(4*1024*1024*1024), cfg.DiffMaxBytes)
 	assert.Equal(t, []string{"/workspace", "/mnt", "/media", "/data"}, cfg.AllowedWritable)
 	assert.Nil(t, cfg.Seccomp)
 }
@@ -48,7 +47,6 @@ func TestLoadConfig_Valid(t *testing.T) {
 	content := `
 upper_root = "/data/isolation"
 upper_max_bytes = 1073741824
-diff_max_bytes = 536870912
 allowed_writable = ["/tmp", "/var/run"]
 
 [seccomp]
@@ -61,7 +59,6 @@ deny = ["mount", "ptrace"]
 
 	assert.Equal(t, "/data/isolation", cfg.UpperRoot)
 	assert.Equal(t, int64(1073741824), cfg.UpperMaxBytes)
-	assert.Equal(t, int64(536870912), cfg.DiffMaxBytes)
 	assert.Equal(t, []string{"/tmp", "/var/run"}, cfg.AllowedWritable)
 	require.NotNil(t, cfg.Seccomp)
 	assert.Equal(t, []string{"mount", "ptrace"}, cfg.Seccomp.Deny)
@@ -85,10 +82,17 @@ func TestLoadConfig_PartialFields(t *testing.T) {
 	assert.Equal(t, "/custom/path", cfg.UpperRoot)
 	// Missing fields keep defaults.
 	assert.Equal(t, int64(8*1024*1024*1024), cfg.UpperMaxBytes)
-	assert.Equal(t, int64(4*1024*1024*1024), cfg.DiffMaxBytes)
 	// Missing allowed_writable keeps the built-in default allowlist.
 	assert.Equal(t, []string{"/workspace", "/mnt", "/media", "/data"}, cfg.AllowedWritable)
 	assert.Nil(t, cfg.Seccomp)
+}
+
+func TestLoadConfig_IgnoresRemovedDiffMaxBytes(t *testing.T) {
+	path := writeTempTOML(t, "upper_root = \"/custom/path\"\ndiff_max_bytes = 536870912\n")
+
+	cfg, err := LoadConfig(path)
+	require.NoError(t, err)
+	assert.Equal(t, "/custom/path", cfg.UpperRoot)
 }
 
 func TestLoadConfig_SeccompReplace(t *testing.T) {
@@ -124,6 +128,85 @@ deny = []
 	require.NoError(t, err)
 	require.NotNil(t, cfg.Seccomp, "[seccomp] present → non-nil even if deny is empty")
 	assert.Empty(t, cfg.Seccomp.Deny)
+}
+
+func TestLoadConfigQoS(t *testing.T) {
+	defaultCgroup := DefaultConfig().QoS.Cgroup
+	for _, tc := range []struct {
+		name    string
+		content string
+		want    QoSConfig
+	}{
+		{"absent", "", QoSConfig{false, "standard", 19, "other", 500, defaultCgroup}},
+		{"empty", "[qos]", QoSConfig{false, "standard", 19, "other", 500, defaultCgroup}},
+		{"enabled", "[qos]\nenabled = true", QoSConfig{true, "standard", 19, "other", 500, defaultCgroup}},
+		{"disabled", "[qos]\nenabled = false", QoSConfig{false, "standard", 19, "other", 500, defaultCgroup}},
+		{"no implicit enable", "[qos]\nentrypoint = 'high'", QoSConfig{false, "high", 19, "other", 500, defaultCgroup}},
+		{"zero disables OOM", "[qos]\nenabled = true\noom_score_adj = 0", QoSConfig{true, "standard", 19, "other", 0, defaultCgroup}},
+		{"custom", "[qos]\nenabled = true\nentrypoint = 'high'\nnice = 1\nscheduler = 'idle'\noom_score_adj = 1000", QoSConfig{true, "high", 1, "idle", 1000, defaultCgroup}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := LoadConfig(writeTempTOML(t, tc.content))
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, cfg.QoS)
+			assert.Nil(t, cfg.Hardening)
+		})
+	}
+}
+
+func TestLoadConfigCgroupQoS(t *testing.T) {
+	cfg, err := LoadConfig(writeTempTOML(t, `
+[qos]
+entrypoint = "high"
+
+[qos.cgroup]
+enabled = true
+auto_mount = false
+workload_cpu_max_percent = 80
+memory_reserve_bytes = 268435456
+workload_pids_max = 2048
+`))
+	require.NoError(t, err)
+	assert.False(t, cfg.QoS.Enabled)
+	assert.Equal(t, "high", cfg.QoS.Entrypoint)
+	assert.Equal(t, CgroupQoSConfig{
+		Enabled:               true,
+		AutoMount:             false,
+		WorkloadCPUMaxPercent: 80,
+		MemoryReserveBytes:    268435456,
+		WorkloadPIDsMax:       2048,
+	}, cfg.QoS.Cgroup)
+}
+
+func TestLoadConfigCgroupQoSInvalid(t *testing.T) {
+	for _, value := range []string{
+		"workload_cpu_max_percent = -1",
+		"workload_cpu_max_percent = 100",
+		"memory_reserve_bytes = -1",
+		"workload_pids_max = -1",
+	} {
+		t.Run(value, func(t *testing.T) {
+			_, err := LoadConfig(writeTempTOML(t, "[qos.cgroup]\nenabled = true\n"+value))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "isolation config:")
+		})
+	}
+}
+
+func TestLoadConfigQoSInvalid(t *testing.T) {
+	for _, value := range []string{
+		"entrypoint = 'urgent'", "entrypoint = ''", "entrypoint = 1",
+		"scheduler = 'fifo'", "scheduler = ''", "scheduler = true",
+		"nice = 0", "nice = -1", "nice = 20", "nice = 1.5", "nice = '19'",
+		"oom_score_adj = -1", "oom_score_adj = 1001", "oom_score_adj = '500'",
+		"enabled = 'true'",
+	} {
+		t.Run(value, func(t *testing.T) {
+			_, err := LoadConfig(writeTempTOML(t, "[qos]\n"+value))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "isolation config:")
+		})
+	}
 }
 
 func writeTempTOML(t *testing.T, content string) string {

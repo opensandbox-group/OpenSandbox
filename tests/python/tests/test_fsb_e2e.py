@@ -105,7 +105,10 @@ WARM_READY_TIMEOUT = timedelta(minutes=5)
 
 def _connection_config() -> ConnectionConfig:
     return ConnectionConfig(
-        domain=FSB_DOMAIN, protocol=FSB_PROTOCOL, api_key=FSB_API_KEY
+        domain=FSB_DOMAIN,
+        protocol=FSB_PROTOCOL,
+        api_key=FSB_API_KEY,
+        request_timeout=timedelta(seconds=120),
     )
 
 
@@ -507,7 +510,19 @@ class TestFsbE2E:
 
             async def _reachable(sandbox: Sandbox, port: int) -> bool:
                 # Fresh curl processes avoid established-connection exemptions after policy updates.
-                args = ["curl", "-fsS", "-m", "8", "--noproxy", "*", "-o", "/dev/null"]
+                # Local echo fixture responds in <200ms; 2s connect / 3s total bounds denied-drop waits.
+                args = [
+                    "curl",
+                    "-fsS",
+                    "--connect-timeout",
+                    "2",
+                    "-m",
+                    "3",
+                    "--noproxy",
+                    "*",
+                    "-o",
+                    "/dev/null",
+                ]
                 if port == 443:
                     args += [
                         "--cacert",
@@ -528,19 +543,23 @@ class TestFsbE2E:
                 sandbox: Sandbox, expected: dict[int, bool], stage: str
             ) -> None:
                 async def _matches() -> bool:
-                    for port, reachable in expected.items():
-                        if await _reachable(sandbox, port) != reachable:
-                            return False
-                    return True
+                    results = await asyncio.gather(
+                        *(_reachable(sandbox, port) for port in expected)
+                    )
+                    return all(
+                        got == want for got, want in zip(results, expected.values())
+                    )
 
                 await _wait_until(_matches, timedelta(minutes=2), stage)
 
             all_allowed = {18082: True, 18083: True, 443: True}
 
             async def _expect_isolated(expected: dict[int, bool], stage: str) -> None:
-                await _expect_traffic(main, expected, f"{stage}: main")
-                await _expect_traffic(
-                    control, all_allowed, f"{stage}: control unchanged"
+                await asyncio.gather(
+                    _expect_traffic(main, expected, f"{stage}: main"),
+                    _expect_traffic(
+                        control, all_allowed, f"{stage}: control unchanged"
+                    ),
                 )
 
             # A healthy control distinguishes policy drops from fixture failures.
@@ -700,6 +719,47 @@ class TestFsbE2E:
         finally:
             await _kill_and_wait_gone(manager, sandbox.id)
 
+    @pytest.mark.timeout(1200)
+    async def test_03b_resume_lifetime(
+        self, manager: SandboxManager, connection_config
+    ) -> None:
+        """A short resume lifetime replaces the create deadline and actually expires."""
+        sandbox = await Sandbox.create_from_template(
+            FSB_TEMPLATE_ID,
+            timeout=timedelta(hours=1),
+            ready_timeout=COLD_READY_TIMEOUT,
+            connection_config=connection_config,
+        )
+        try:
+            await sandbox.pause()
+            await _wait_until(
+                lambda: _state_is(manager, sandbox.id, "Paused"),
+                timedelta(minutes=4),
+                "Paused",
+            )
+            lifetime = timedelta(seconds=60)
+            before = time.time()
+            await manager.resume_sandbox(sandbox.id, timeout=lifetime)
+            after = time.time()
+
+            async def running_with_new_expiry() -> bool:
+                info = await _get_sandbox_info(manager, sandbox.id)
+                if not info or info.status.state != "Running" or info.expires_at is None:
+                    return False
+                # Allow clock skew and informer lag, but exclude the old one-hour deadline.
+                start = info.expires_at.timestamp() - lifetime.total_seconds()
+                return before - 5 <= start <= after + 5
+
+            await _wait_until(running_with_new_expiry, lifetime, "Running with resume deadline")
+            await _wait_until(
+                lambda: _state_is(manager, sandbox.id, "Terminated"),
+                lifetime + timedelta(minutes=2),
+                "Terminated after resume deadline",
+            )
+            assert time.time() >= before + lifetime.total_seconds() - 5
+        finally:
+            await _kill_and_wait_gone(manager, sandbox.id)
+
     @pytest.mark.timeout(1800)
     async def test_04_snapshot_restore_minimal(
         self, manager: SandboxManager, connection_config
@@ -733,17 +793,18 @@ class TestFsbE2E:
 
             snapshot = await manager.create_snapshot(source.id, name="env-verify")
             snapshot_ids.append(snapshot.id)
-            assert snapshot.status.state == "Creating"
+            assert snapshot.status.state in ("Creating", "Ready")
 
-            async def _snapshot_ready(snapshot_id: str) -> bool:
-                info = await _get_snapshot(manager, snapshot_id)
-                return info is not None and info.status.state == "Ready"
+            if snapshot.status.state != "Ready":
+                async def _snapshot_ready(snapshot_id: str) -> bool:
+                    info = await _get_snapshot(manager, snapshot_id)
+                    return info is not None and info.status.state == "Ready"
 
-            await _wait_until(
-                lambda: _snapshot_ready(snapshot.id),
-                timedelta(minutes=5),
-                f"snapshot {snapshot.id} Ready",
-            )
+                await _wait_until(
+                    lambda: _snapshot_ready(snapshot.id),
+                    timedelta(minutes=5),
+                    f"snapshot {snapshot.id} Ready",
+                )
 
             restore = await Sandbox.create(
                 snapshot_id=snapshot.id,

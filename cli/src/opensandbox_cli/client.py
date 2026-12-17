@@ -21,6 +21,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.sync.manager import SandboxManagerSync
 from opensandbox.sync.sandbox import SandboxSync
@@ -39,6 +40,9 @@ class ClientContext:
     _connection_config: ConnectionConfigSync | None = field(
         default=None, init=False, repr=False
     )
+    _owned_transport: httpx.BaseTransport | None = field(
+        default=None, init=False, repr=False
+    )
     _manager: SandboxManagerSync | None = field(
         default=None, init=False, repr=False
     )
@@ -53,12 +57,18 @@ class ClientContext:
     def connection_config(self) -> ConnectionConfigSync:
         if self._connection_config is None:
             cfg = self.resolved_config
+            # Passing `transport` marks ConnectionConfigSync.owns_transport False so
+            # individual Sandbox/Manager close() calls do not tear down the shared
+            # pool mid-command; ClientContext.close() closes it at CLI exit.
+            transport = ConnectionConfigSync().new_owned_transport()
+            self._owned_transport = transport
             self._connection_config = ConnectionConfigSync(
                 api_key=cfg.get("api_key"),
                 domain=cfg.get("domain"),
                 protocol=cfg.get("protocol", "http"),
                 request_timeout=timedelta(seconds=cfg.get("request_timeout", 30)),
                 use_server_proxy=cfg.get("use_server_proxy", False),
+                transport=transport,
             )
         return self._connection_config
 
@@ -71,7 +81,6 @@ class ClientContext:
     def connect_sandbox(
         self, sandbox_id: str, *, skip_health_check: bool = True
     ) -> SandboxSync:
-        """Connect to an existing sandbox by ID."""
         return SandboxSync.connect(
             sandbox_id,
             connection_config=self.connection_config,
@@ -88,10 +97,13 @@ class ClientContext:
         return formatter
 
     def close(self) -> None:
-        """Release resources."""
         if self._manager is not None:
             self._manager.close()
             self._manager = None
-        if self._connection_config is not None:
-            self._connection_config.close_transport_if_owned()
-            self._connection_config = None
+        if self._owned_transport is not None:
+            try:
+                self._owned_transport.close()
+            except Exception:
+                pass
+            self._owned_transport = None
+        self._connection_config = None

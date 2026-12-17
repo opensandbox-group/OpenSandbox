@@ -15,6 +15,7 @@
 package constants
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
@@ -41,11 +42,14 @@ const (
 
 // Credential header resolver client (OSEP-0025); owned by
 // pkg/credentialvault/resolver_client.go — consumers use the client interface
-// only. Caller authentication (D5) is deferred: resolver dials carry no
-// Authorization header.
+// only. TCP resolvers authenticate callers with ES512 JWTs loaded from a
+// read-only signing key directory (never an env var holding private PEM).
 const (
 	EnvCredentialResolverTimeout        = "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT"         // seconds, 1..120
 	EnvCredentialResolverMaxConcurrency = "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY" // 1..1024
+	EnvCredentialResolverSigningKeyDir  = "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR"
+	CredentialResolverSigningKeyFile    = "signing.key"
+	CredentialResolverSigningKidFile    = "kid"
 )
 
 // Fast Sandbox profile: the egress control plane serves N sandboxes
@@ -152,7 +156,7 @@ const (
 	// EnvExperimentalRevisionRuntime enables the internal OSEP-0023
 	// per-mitmdump revision bootstrap path. It is not a public interception mode.
 	EnvExperimentalRevisionRuntime = "OPENSANDBOX_EGRESS_EXPERIMENTAL_REVISION_RUNTIME"
-	// Fast Sandbox operator-owned interception mode: all (default) or credential-bound.
+	// Fast Sandbox operator-owned mode: credential-bound when absent, or explicit all.
 	EnvFSBInterceptionMode = "OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE"
 	// B3b-1 is deliberately incomplete: handshake admission and dual budgets
 	// only; all decrypted HTTP/H2 requests are denied until B3b-2. Do not enable
@@ -204,7 +208,21 @@ const (
 const (
 	PolicyDnsOnly = "dns"
 	PolicyDnsNft  = "dns+nft"
+	// PolicyForward (OSEP-0030) relays all outbound TCP to the upstream
+	// gateway via CONNECT. Parsed strictly by IsForwardMode, never by
+	// ParseEgressMode, so it cannot fall back to dns-only.
+	PolicyForward = "forward"
 )
+
+// Forward-mode identity env (OSEP-0030), injected only by the server. Sent as
+// OpenSandbox-Sandbox-Namespace / OpenSandbox-Tenant-Name when non-empty.
+const (
+	EnvSandboxNamespace = "OPENSANDBOX_EGRESS_SANDBOX_NAMESPACE"
+	EnvTenantName       = "OPENSANDBOX_EGRESS_TENANT_NAME"
+)
+
+// DefaultForwarderPort is the loopback port the forward-mode forwarder listens on.
+const DefaultForwarderPort = 18082
 
 const (
 	DefaultEgressServerAddr      = ":18080"
@@ -222,6 +240,12 @@ const (
 	DefaultRevisionTLSCapacity         = 1024
 	DefaultRevisionRequestCapacity     = 4096
 	DefaultRevisionDrainTimeoutSeconds = 30
+	// OSEP-0023 Fast Sandbox credential-bound admission budgets. The process
+	// budget is sized from the measured 158-166 KB of egress memory per held
+	// decrypted connection: 32768 connections stay within an 8 GiB egress
+	// container with headroom for the process and other connection state.
+	DefaultFSBTLSCapacity        = 32
+	DefaultFSBProcessTLSCapacity = 32768
 )
 
 func EnvIntOrDefault(key string, defaultVal int) int {
@@ -262,3 +286,47 @@ func IsTruthy(v string) bool {
 
 // EnvMitmproxyPassthroughHosts configures live-only static TLS/443 selectors.
 const EnvMitmproxyPassthroughHosts = "OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS"
+
+// Scan settings are administrator-injected, never request-forwarded.
+const (
+	EnvScanDetection = "OPENSANDBOX_EGRESS_SCAN_DETECTION"
+	EnvScanConfig    = "OPENSANDBOX_EGRESS_SCAN_CONFIG"
+)
+
+// ScanDetectionMode resolves the active scan mode from EnvScanConfig (JSON,
+// authoritative when non-empty) with fallback to legacy EnvScanDetection.
+// Malformed JSON yields "" rather than falling back; startup validation fails closed.
+func ScanDetectionMode(lookup func(string) (string, bool)) string {
+	if raw, ok := lookup(EnvScanConfig); ok {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			var cfg struct {
+				Mode string `json:"mode"`
+			}
+			if err := json.Unmarshal([]byte(trimmed), &cfg); err != nil {
+				return ""
+			}
+			return strings.TrimSpace(cfg.Mode)
+		}
+	}
+	if raw, ok := lookup(EnvScanDetection); ok {
+		return strings.TrimSpace(raw)
+	}
+	return ""
+}
+
+func ScanControlMarks() []string {
+	switch ScanDetectionMode(os.LookupEnv) {
+	case "quarantine":
+		return []string{"0x8", "0x10"}
+	case "detect":
+		// Ordinary detect mode preserves NET_RAW compatibility; its workload
+		// therefore cannot be trusted not to forge a control mark. Forward
+		// mode already excludes both NET_ADMIN and NET_RAW.
+		if IsForwardMode(os.Getenv(EnvEgressMode)) {
+			return []string{"0x8", "0x10"}
+		}
+		return nil
+	default:
+		return nil
+	}
+}

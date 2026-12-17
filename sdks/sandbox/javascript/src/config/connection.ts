@@ -12,8 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {DEFAULT_USER_AGENT} from "../core/constants.js";
+import {DEFAULT_REQUEST_TIMEOUT_SECONDS, DEFAULT_USER_AGENT} from "../core/constants.js";
 import {ensureClientIpReady, withClientIp} from "./clientIp.js";
+import {
+  CROSS_ORIGIN_CREDENTIAL_HEADERS,
+  PROTECTED_HEADER_NAMES,
+  PROTECTED_HEADER_PREFIXES,
+} from "./redirectFetch.js";
 import {createWakeRetryFetch, type WakeRetryOptions} from "./wakeRetry.js";
 
 export type ConnectionProtocol = "http" | "https";
@@ -121,12 +126,24 @@ function isNodeRuntime(): boolean {
   return !!p?.versions?.node;
 }
 
+const REDACTED_LOG_HEADERS = new Set([
+  ...PROTECTED_HEADER_NAMES,
+  ...CROSS_ORIGIN_CREDENTIAL_HEADERS,
+  "set-cookie",
+]);
+
+function isSensitiveLogHeader(lowerName: string): boolean {
+  if (lowerName === "open-sandbox-client-ip") return false;
+  if (REDACTED_LOG_HEADERS.has(lowerName)) return true;
+  return PROTECTED_HEADER_PREFIXES.some((prefix) => lowerName.startsWith(prefix));
+}
+
 function redactHeaders(
   headers: Record<string, string>
 ): Record<string, string> {
   const out: Record<string, string> = { ...headers };
   for (const k of Object.keys(out)) {
-    if (k.toLowerCase() === "open-sandbox-api-key") out[k] = "***";
+    if (isSensitiveLogHeader(k.toLowerCase())) out[k] = "***";
   }
   return out;
 }
@@ -156,8 +173,8 @@ function normalizeDomainBase(input: string): {
   protocol?: ConnectionProtocol;
   domainBase: string;
 } {
-  // Accept a full URL and preserve its path prefix (if any).
-  if (input.startsWith("http://") || input.startsWith("https://")) {
+  // Accept a full URL (case-insensitive scheme) and preserve its path prefix (if any).
+  if (/^https?:\/\//i.test(input)) {
     const u = new URL(input);
     const proto = u.protocol === "https:" ? "https" : "http";
     // Keep origin + pathname, drop query/hash.
@@ -202,7 +219,8 @@ function createNodeFetch(opts: {
   const ensureDispatchers = (): Promise<void> => {
     dispatcherPromise ??= (async () => {
       try {
-        const mod = await import("undici");
+        const undiciModule = "undici";
+        const mod = await import(/* @vite-ignore */ undiciModule);
         const Agent = (mod as { Agent?: new (...args: any[]) => unknown }).Agent;
         if (!Agent) {
           return;
@@ -284,11 +302,14 @@ function createTimedFetch(opts: {
   const label = opts.label;
 
   return async (input: RequestInfo | URL, init?: RequestInit) => {
-    const method = init?.method ?? "GET";
+    const isRequestObj = typeof Request !== "undefined" && input instanceof Request;
+    const method = init?.method ?? (isRequestObj ? input.method : "GET");
     const url =
       typeof input === "string"
         ? input
-        : (input as any)?.toString?.() ?? String(input);
+        : isRequestObj
+          ? input.url
+          : (input as any)?.toString?.() ?? String(input);
 
     const ac = new AbortController();
     const requestSignal =
@@ -310,60 +331,50 @@ function createTimedFetch(opts: {
           )
         : undefined;
 
-    // Caller cancellation covers the response body too; only the SDK's
-    // response-header deadline is cleared when fetch resolves.
-    const signal = requestSignal
-      ? AbortSignal.any([requestSignal, ac.signal])
-      : ac.signal;
-
-    // Best-effort: attach the SDK host's own IP so the server can see the
-    // client's self-reported address. Applied per request (never overriding a
-    // caller-supplied value or dropping existing headers) and skipped silently
-    // when the IP is unavailable. Await the one-time detection so even the very
-    // first request carries the header (bounded by the probe timeout).
-    //
-    // Cross-origin redirect hops set SUPPRESS_CLIENT_IP so the SDK host's
-    // intranet address is not delivered to a redirect target.
-    const suppressClientIp =
-      (init as Record<PropertyKey, unknown> | undefined)?.[SUPPRESS_CLIENT_IP] === true;
-
-    let reqInput: RequestInfo | URL = input;
-    let effectiveInit: RequestInit | undefined = init;
-    if (!suppressClientIp) {
-      await ensureClientIpReady();
-      const withIp = withClientIp(input, init);
-      reqInput = withIp.input;
-      effectiveInit = withIp.init;
-    }
-    const mergedInit: RequestInit = {
-      ...(effectiveInit ?? {}),
-      signal,
-    };
-
-    if (debug) {
-      // Log the headers actually being sent: prefer the merged headers produced
-      // by withClientIp (which include the client-IP header), falling back to
-      // the request input's headers when it is a Request object.
-      const outgoing = new Headers(
-        effectiveInit?.headers ??
-          (typeof Request !== "undefined" && reqInput instanceof Request
-            ? reqInput.headers
-            : undefined)
-      );
-      const mergedHeaders: Record<string, string> = { ...defaultHeaders };
-      outgoing.forEach((value, key) => {
-        mergedHeaders[key] = value;
-      });
-      // eslint-disable-next-line no-console
-      console.log(
-        `[opensandbox:${label}] ->`,
-        method,
-        url,
-        redactHeaders(mergedHeaders)
-      );
-    }
-
     try {
+      // Caller cancellation covers the response body too; only the SDK's
+      // response-header deadline is cleared when fetch resolves.
+      const signal = requestSignal
+        ? AbortSignal.any([requestSignal, ac.signal])
+        : ac.signal;
+
+      // Cross-origin redirects suppress the client IP to avoid exposing an intranet address.
+      const suppressClientIp =
+        (init as Record<PropertyKey, unknown> | undefined)?.[SUPPRESS_CLIENT_IP] === true;
+
+      let reqInput: RequestInfo | URL = input;
+      let effectiveInit: RequestInit | undefined = init;
+      if (!suppressClientIp) {
+        await ensureClientIpReady();
+        const withIp = withClientIp(input, init);
+        reqInput = withIp.input;
+        effectiveInit = withIp.init;
+      }
+      const mergedInit: RequestInit = {
+        ...(effectiveInit ?? {}),
+        signal,
+      };
+
+      if (debug) {
+        const outgoing = new Headers(
+          effectiveInit?.headers ??
+            (typeof Request !== "undefined" && reqInput instanceof Request
+              ? reqInput.headers
+              : undefined)
+        );
+        const mergedHeaders: Record<string, string> = { ...defaultHeaders };
+        outgoing.forEach((value, key) => {
+          mergedHeaders[key] = value;
+        });
+        // eslint-disable-next-line no-console
+        console.log(
+          `[opensandbox:${label}] ->`,
+          method,
+          url,
+          redactHeaders(mergedHeaders)
+        );
+      }
+
       const res = await baseFetch(reqInput, mergedInit);
       if (debug) {
         // eslint-disable-next-line no-console
@@ -406,6 +417,10 @@ export class ConnectionConfig {
   private _transportInitialized = false;
   /** Whether this instance allocated the transport it wraps. */
   private _ownsTransport = false;
+  /** Whether the caller explicitly supplied an `open-sandbox-api-key` header in `opts.headers`. */
+  readonly _hasExplicitApiKeyHeader: boolean;
+  /** Whether the caller explicitly supplied `opts.protocol`. */
+  readonly _hasExplicitProtocol: boolean;
 
   /**
    * Create a connection configuration.
@@ -422,14 +437,15 @@ export class ConnectionConfig {
     const rawDomain = opts.domain ?? envDomain ?? "localhost:8080";
     const normalized = normalizeDomainBase(rawDomain);
 
-    // If the domain includes a scheme, it overrides `protocol`.
-    this.protocol = normalized.protocol ?? opts.protocol ?? "http";
+    this._hasExplicitProtocol = opts.protocol !== undefined;
+    // Explicit `opts.protocol` overrides data-plane protocol; otherwise infer from `domain` scheme.
+    this.protocol = opts.protocol ?? normalized.protocol ?? "http";
     this.domain = normalized.domainBase;
     this.apiKey = opts.apiKey ?? envApiKey;
     this.requestTimeoutSeconds =
       typeof opts.requestTimeoutSeconds === "number"
         ? opts.requestTimeoutSeconds
-        : 30;
+        : DEFAULT_REQUEST_TIMEOUT_SECONDS;
     this.debug = !!opts.debug;
     this.useServerProxy = !!opts.useServerProxy;
     this.endpointCacheTtlMs = opts.endpointCacheTtlMs ?? 600_000;
@@ -458,16 +474,18 @@ export class ConnectionConfig {
     };
 
     const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+    this._hasExplicitApiKeyHeader = Object.keys(headers).some(
+      (name) => name.toLowerCase() === "open-sandbox-api-key"
+    );
     // Attach API key via header unless the user already provided one.
-    if (this.apiKey && !Object.keys(headers).some((name) => name.toLowerCase() === "open-sandbox-api-key")) {
+    if (this.apiKey && !this._hasExplicitApiKeyHeader) {
       headers["OPEN-SANDBOX-API-KEY"] = this.apiKey;
     }
     // Best-effort user-agent (Node only).
     if (
       isNodeRuntime() &&
       this.userAgent &&
-      !headers["user-agent"] &&
-      !headers["User-Agent"]
+      !Object.keys(headers).some((name) => name.toLowerCase() === "user-agent")
     ) {
       headers["user-agent"] = this.userAgent;
     }
@@ -490,16 +508,8 @@ export class ConnectionConfig {
   }
 
   /**
-   * Fetch used for file uploads, which stream a caller-provided request body.
-   *
-   * The request timeout never caps a healthy body send: a large upload can
-   * legitimately take longer than that while the body keeps flowing. On
-   * Node.js a dedicated `undici` dispatcher bounds silence instead: once the
-   * body has been sent it waits at most `requestTimeoutSeconds` (default 30s)
-   * for response headers, and a transfer that stops making progress for that
-   * long is aborted rather than hanging - the same contract as the Go SDK's
-   * `ResponseHeaderTimeout`. Set `requestTimeoutSeconds` to 0 to disable the
-   * deadline.
+   * Streams uploads without a total request deadline. On Node.js, response
+   * headers are bounded by `requestTimeoutSeconds`; 0 disables that deadline.
    */
   get uploadFetch(): typeof fetch {
     return this._uploadFetch ?? fetch;
@@ -507,10 +517,7 @@ export class ConnectionConfig {
 
   getBaseUrl(): string {
     // If `domain` already contains a scheme, treat it as a full base URL prefix.
-    if (
-      this.domain.startsWith("http://") ||
-      this.domain.startsWith("https://")
-    ) {
+    if (/^https?:\/\//i.test(this.domain)) {
       return `${stripV1Suffix(this.domain)}/v1`;
     }
     return `${this.protocol}://${stripV1Suffix(this.domain)}/v1`;
@@ -537,18 +544,13 @@ export class ConnectionConfig {
     });
     const timedSseFetch = createTimedFetch({
       baseFetch,
-      timeoutSeconds: 0,
+      timeoutSeconds: this.requestTimeoutSeconds,
       debug: this.debug,
       defaultHeaders: this.headers,
       label: "sse",
     });
-    // The wake retry wraps the timed fetches so every attempt gets a fresh
-    // response-header timeout while the wake budget spans attempts. The SSE
-    // transport is wrapped too — commands.run() against a paused sandbox must
-    // wake it like any other request; an established stream is never
-    // re-dispatched because only the marked 503 connect replays. The upload
-    // transport stays unwrapped: upload bodies are streams and cannot be
-    // replayed.
+    // Wake retries reset each attempt's header timeout, not the overall wake budget.
+    // Upload streams are not replayable and remain unwrapped.
     const wrapWake = (f: typeof fetch): typeof fetch =>
       this.wakeRetry.enabled ? createWakeRetryFetch({ baseFetch: f, wakeRetry: this.wakeRetry }) : f;
     this._fetch = wrapWake(timedFetch);
@@ -599,24 +601,7 @@ export class ConnectionConfig {
   private cloneWithOptions(
     overrides: Partial<ConnectionConfigOptions> = {},
   ): ConnectionConfig {
-    return new ConnectionConfig({
-      domain: this.domain,
-      protocol: this.protocol,
-      apiKey: this.apiKey,
-      headers: { ...this.headers },
-      requestTimeoutSeconds: this.requestTimeoutSeconds,
-      debug: this.debug,
-      useServerProxy: this.useServerProxy,
-      endpointCacheTtlMs: this.endpointCacheTtlMs,
-      endpointCacheSize: this.endpointCacheSize,
-      endpointCacheDisabled: this.endpointCacheDisabled,
-      disableMetrics: this.disableMetrics,
-      enableTracing: this.enableTracing,
-      wakeRetryEnabled: this.wakeRetry.enabled,
-      wakeMaxAttempts: this.wakeRetry.maxAttempts,
-      wakeOverallDeadlineSeconds: this.wakeRetry.overallDeadlineSeconds,
-      ...overrides,
-    });
+    return cloneConnectionConfig(this, overrides);
   }
 
   /**
@@ -635,4 +620,36 @@ export class ConnectionConfig {
     this._closePromise ??= this._closeTransport();
     await this._closePromise;
   }
+}
+
+export function cloneConnectionConfig(
+  config: ConnectionConfig,
+  overrides: Partial<ConnectionConfigOptions> = {},
+): ConnectionConfig {
+  const clonedHeaders = { ...config.headers };
+  if (overrides.headers === undefined && !config._hasExplicitApiKeyHeader) {
+    for (const key of Object.keys(clonedHeaders)) {
+      if (key.toLowerCase() === "open-sandbox-api-key") {
+        delete clonedHeaders[key];
+      }
+    }
+  }
+  return new ConnectionConfig({
+    domain: config.domain,
+    ...(config._hasExplicitProtocol ? { protocol: config.protocol } : {}),
+    apiKey: config.apiKey,
+    headers: clonedHeaders,
+    requestTimeoutSeconds: config.requestTimeoutSeconds,
+    debug: config.debug,
+    useServerProxy: config.useServerProxy,
+    endpointCacheTtlMs: config.endpointCacheTtlMs,
+    endpointCacheSize: config.endpointCacheSize,
+    endpointCacheDisabled: config.endpointCacheDisabled,
+    disableMetrics: config.disableMetrics,
+    enableTracing: config.enableTracing,
+    wakeRetryEnabled: config.wakeRetry.enabled,
+    wakeMaxAttempts: config.wakeRetry.maxAttempts,
+    wakeOverallDeadlineSeconds: config.wakeRetry.overallDeadlineSeconds,
+    ...overrides,
+  });
 }

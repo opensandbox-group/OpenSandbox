@@ -30,6 +30,8 @@ from opensandbox.exceptions import (
 from opensandbox.transport._deadline_sync import DEADLINE_EXTENSION
 
 T = TypeVar("T")
+# Keep stalled health connections from consuming the whole readiness budget.
+HEALTH_PING_TIMEOUT = timedelta(seconds=5)
 _cancelled_tasks: set[asyncio.Future[Any]] = set()
 
 
@@ -124,8 +126,8 @@ class ReadinessBudget:
         finally:
             if not task.done():
                 task.cancel()
-            _cancelled_tasks.add(task)
-            task.add_done_callback(_observe_cancelled_task)
+                _cancelled_tasks.add(task)
+                task.add_done_callback(_observe_cancelled_task)
 
     async def endpoint(self, action: Callable[[], Awaitable[T]]) -> T:
         while True:
@@ -173,7 +175,9 @@ class ReadinessBudget:
             # budget's own timeout (raised by the readiness request hook when
             # the deadline passes mid-request) is not a real endpoint error:
             # keep the last real failure so the cause chain stays meaningful.
-            if not isinstance(error, SandboxReadyTimeoutException):
+            if not isinstance(error, SandboxReadyTimeoutException) and (
+                self.last_error is None or time.monotonic() < self.deadline
+            ):
                 self.last_error = error
             self.remaining()
             raise

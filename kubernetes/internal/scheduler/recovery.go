@@ -17,6 +17,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/go-logr/logr"
 	v1 "k8s.io/api/core/v1"
@@ -34,12 +35,12 @@ func (sch *defaultTaskScheduler) recover() error {
 	return nil
 }
 
-func (sch *defaultTaskScheduler) recoverTaskNodesStatus() error {
+func (sch *defaultTaskScheduler) recoverTaskNodesStatus() (err error) {
 	ips := make([]string, 0, len(sch.allPods)/2)
 	pods := make([]*v1.Pod, 0, len(sch.allPods)/2)
 	for i := range sch.allPods {
 		pod := sch.allPods[i]
-		if pod.Status.PodIP == "" {
+		if !hasTaskEndpoint(pod) {
 			continue
 		}
 		ips = append(ips, pod.Status.PodIP)
@@ -52,6 +53,8 @@ func (sch *defaultTaskScheduler) recoverTaskNodesStatus() error {
 	// the recovery may complete after the agent has already finished stopping the task and returned an empty task list.
 	// This could cause the scheduler to be unable to determine whether the task was never executed or has already completed.
 	// It might lead to duplicate execution, but it ensures at-least-once delivery semantics.
+	start := time.Now()
+	defer func() { recordStartup("recovery", start, err) }()
 	tasks, err := sch.taskStatusCollector.Collect(context.Background(), ips)
 	if err != nil {
 		return fmt.Errorf("collect task status during recovery: %w", err)
@@ -69,7 +72,7 @@ func (sch *defaultTaskScheduler) recoverTaskNodesStatus() error {
 			continue
 		}
 		if tNode := sch.taskNodeByNameIndex[task.Name]; tNode != nil {
-			recoverOneTaskNode(tNode, task, pod.Status.PodIP, pod.Name, sch.logger)
+			recoverOneTaskNode(tNode, task, pod, sch.logger)
 		} else {
 		}
 		// TODO do we need to stop tasks not belong us? e.g users ScaleIn []*sandboxv1alpha1.Task
@@ -77,11 +80,12 @@ func (sch *defaultTaskScheduler) recoverTaskNodesStatus() error {
 	return nil
 }
 
-func recoverOneTaskNode(tNode *taskNode, currentTask *api.Task, ip string, podName string, log logr.Logger) {
+func recoverOneTaskNode(tNode *taskNode, currentTask *api.Task, pod *v1.Pod, log logr.Logger) {
 	tNode.Status = currentTask
 	tNode.transTaskState(parseTaskState(currentTask), log)
-	tNode.IP = ip
-	tNode.PodName = podName
+	tNode.IP = pod.Status.PodIP
+	tNode.PodName = pod.Name
+	tNode.PodUID = pod.UID
 	if currentTask.DeletionTimestamp != nil {
 		tNode.transSchState(stateReleasing, log)
 	}

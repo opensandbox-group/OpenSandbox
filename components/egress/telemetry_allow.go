@@ -15,32 +15,40 @@
 package main
 
 import (
+	"os"
+	"strings"
+
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	inttelemetry "github.com/alibaba/opensandbox/internal/telemetry"
 )
 
+const sandboxHostLocalDomain = "sandbox.host.local"
+
 // telemetryAllowRules returns an always-allow egress rule for the OTLP
 // destination the exporter will dial, so metric export works under the default
 // deny-all policy without operator-provided allowlist rules. The destination
 // is the endpoint env URL (OTEL_EXPORTER_OTLP_METRICS_ENDPOINT /
-// OTEL_EXPORTER_OTLP_ENDPOINT, as required by otlpmetrichttp) or, only when
-// neither is set, the exporter fallback node IP (HOST_IP / /etc/hostinfo). A
-// set-but-unparseable endpoint never falls back to the node IP, so no rule is
-// injected. Operators can still block the target via deny.always, which takes
-// precedence. Returns nil when metrics are explicitly disabled or no OTLP
-// destination is configured.
+// OTEL_EXPORTER_OTLP_ENDPOINT, as required by the OTLP exporters) or, only when
+// neither is set, the node-IP fallback (HOST_IP / /etc/hostinfo). When the
+// fallback resolves from HOST_IP, sandbox.host.local is also allowed so sandbox
+// processes without HOST_IP can resolve it via egress DNS. A set-but-unparseable
+// endpoint never falls back, so no rule is injected. Operators can still block
+// the target via deny.always, which takes precedence. Returns nil when metrics
+// are explicitly disabled or no OTLP destination is configured.
 func telemetryAllowRules() []policy.EgressRule {
 	if inttelemetry.MetricsDisabled() {
 		return nil
 	}
+	usedFallback := false
 	host, port, ok := inttelemetry.OTLPEndpointHostPort()
 	if !ok {
 		if inttelemetry.OTLPEndpointEnvSet() {
 			log.Warnf("telemetry: configured OTLP endpoint is not a valid URL; skipping auto egress allow")
 			return nil
 		}
-		host, port, ok = inttelemetry.OTLPEndpointFallbackHostPort()
+		host, port, ok = inttelemetry.OTLPEndpointNodeFallbackHostPort()
+		usedFallback = ok
 	}
 	if !ok {
 		return nil
@@ -50,8 +58,14 @@ func telemetryAllowRules() []policy.EgressRule {
 		log.Warnf("telemetry: skipping auto egress allow for OTLP endpoint host %q: %v", host, err)
 		return nil
 	}
+	rules := []policy.EgressRule{rule}
+	if usedFallback && strings.TrimSpace(os.Getenv("HOST_IP")) == host {
+		if aliasRule, err := policy.ParseValidatedEgressRule(policy.ActionAllow, sandboxHostLocalDomain); err == nil {
+			rules = append(rules, aliasRule)
+		}
+	}
 	log.Infof("telemetry: auto-allowing egress to OTLP endpoint %s:%s (deny.always can override)", host, port)
-	return []policy.EgressRule{rule}
+	return rules
 }
 
 // withTelemetryAllow appends the auto-generated OTLP allow rule(s) to the

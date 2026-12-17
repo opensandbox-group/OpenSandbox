@@ -61,7 +61,7 @@ internal static class NetworkPolicyCodec
     /// — no target/ports, an empty or out-of-range ports list, duplicates,
     /// more than 256 ports, a domain target combined with ports — surface at
     /// the call site with the offending rule index instead of as a remote
-    /// 422. Every wire path that serializes rules validates through this.
+    /// 400. Every wire path that serializes rules validates through this.
     /// </summary>
     public static void ValidateRules(IReadOnlyList<NetworkRule> rules, string? paramName = null)
     {
@@ -198,7 +198,11 @@ internal static class NetworkPolicyCodec
 
     public static NetworkRule ParseNetworkRule(JsonElement element)
     {
-        var actionText = element.GetProperty("action").GetString();
+        if (!element.TryGetProperty("action", out var actionElement) || actionElement.ValueKind != JsonValueKind.String)
+        {
+            throw new SandboxApiException("Missing or invalid action in network rule");
+        }
+        var actionText = actionElement.GetString();
 
         // The sidecar marshals target without omitempty: a port-only rule
         // arrives as "target": "". Treat blank the same as absent; a

@@ -30,15 +30,17 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+var doubleQuotedReplacer = strings.NewReplacer(
+	`\`, `\\`,
+	`"`, `\"`,
+	"\n", `\n`,
+	"\r", `\r`,
+	"\t", `\t`,
+)
+
 // escapeDoubleQuoted escapes a value for the runtime env file's double-quoted form.
 func escapeDoubleQuoted(value string) string {
-	return strings.NewReplacer(
-		`\`, `\\`,
-		`"`, `\"`,
-		"\n", `\n`,
-		"\r", `\r`,
-		"\t", `\t`,
-	).Replace(value)
+	return doubleQuotedReplacer.Replace(value)
 }
 
 // buildSetEnvCommand builds the sandbox-side snippet that appends KEY=VALUE to
@@ -86,13 +88,10 @@ func (s *Sandbox) SetEnv(ctx context.Context, key, value string) error {
 	}
 
 	exec, err := s.RunCommand(ctx, command, nil)
-	if err != nil {
+	if err != nil && err != ErrIncompleteCommand {
 		return fmt.Errorf("opensandbox: SetEnv %q: %w", key, err)
 	}
-	// A foreground command only reports ExitCode 0 after a confirmed
-	// execution_complete event; a missing exit code (e.g. a dropped stream)
-	// is treated as failure because the append was never confirmed.
-	if exec.Error == nil && exec.ExitCode != nil && *exec.ExitCode == 0 {
+	if err == nil && exec.Error == nil && exec.ExitCode != nil && *exec.ExitCode == 0 {
 		return nil
 	}
 

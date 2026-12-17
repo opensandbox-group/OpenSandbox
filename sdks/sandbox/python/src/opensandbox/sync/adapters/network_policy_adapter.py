@@ -30,7 +30,10 @@ from urllib.parse import quote
 
 import httpx
 
-from opensandbox._httpx import build_redirect_client_options
+from opensandbox._httpx import (
+    build_redirect_client_options,
+    non_closing_sync_transport,
+)
 from opensandbox.adapters.converter.credential_payload import (
     dump_binding_mutation_set,
     dump_bindings,
@@ -73,6 +76,8 @@ _VAULT_PATH = "/sandboxes/{sandbox_id}/credential-vault"
 class NetworkPolicyAdapterSync(EgressSync):
     """Sync egress policy operations routed through the lifecycle control plane."""
 
+    # Error logs omit exception text because backend and validation errors can expose credentials.
+
     def __init__(
         self, connection_config: ConnectionConfigSync, sandbox_id: str
     ) -> None:
@@ -104,13 +109,17 @@ class NetworkPolicyAdapterSync(EgressSync):
             base_url=self.connection_config.get_base_url(),
             headers=headers,
             timeout=timeout,
-            transport=self.connection_config.transport,
+            transport=non_closing_sync_transport(self.connection_config.transport),
             **build_redirect_client_options(
                 self.connection_config,
                 self.connection_config.get_base_url(),
             ),
         )
         self._client.set_httpx_client(self._httpx_client)
+
+    def close(self) -> None:
+        """Close the adapter-owned HTTP client without closing shared transport."""
+        self._httpx_client.close()
 
     def _get_policy_payload(self):
         from opensandbox.api.lifecycle.api.sandboxes import (
@@ -133,9 +142,10 @@ class NetworkPolicyAdapterSync(EgressSync):
         )
         policy = parsed.policy
         if isinstance(policy, Unset):
-            raise ValueError(
+            raise SandboxApiException(
                 f"Network policy response for sandbox {self.sandbox_id} "
-                "is missing the policy payload"
+                "is missing the policy payload",
+                status_code=int(response_obj.status_code),
             )
         return policy
 
@@ -143,13 +153,9 @@ class NetworkPolicyAdapterSync(EgressSync):
         try:
             return NetworkPolicy.model_validate(self._get_policy_payload().to_dict())
         except SandboxApiException as e:
-            # Log the status only: the exception message can carry a
-            # backend error body that echoes submitted vault material.
             logger.warning("Failed to get network policy for sandbox %s: HTTP %s", self.sandbox_id, e.status_code)
             raise
         except Exception as e:
-            # Log the type only: pydantic ValidationError messages embed
-            # input_value (write-only credential values included).
             logger.warning("Failed to get network policy for sandbox %s: %s", self.sandbox_id, type(e).__name__)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
@@ -168,13 +174,9 @@ class NetworkPolicyAdapterSync(EgressSync):
                 response_obj, f"Patch network policy for sandbox {self.sandbox_id}"
             )
         except SandboxApiException as e:
-            # Log the status only: the exception message can carry a
-            # backend error body that echoes submitted vault material.
             logger.warning("Failed to patch network policy for sandbox %s: HTTP %s", self.sandbox_id, e.status_code)
             raise
         except Exception as e:
-            # Log the type only: pydantic ValidationError messages embed
-            # input_value (write-only credential values included).
             logger.warning("Failed to patch network policy for sandbox %s: %s", self.sandbox_id, type(e).__name__)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
@@ -194,13 +196,9 @@ class NetworkPolicyAdapterSync(EgressSync):
                 f"Delete network policy rules for sandbox {self.sandbox_id}",
             )
         except SandboxApiException as e:
-            # Log the status only: the exception message can carry a
-            # backend error body that echoes submitted vault material.
             logger.warning("Failed to delete network policy rules for sandbox %s: HTTP %s", self.sandbox_id, e.status_code)
             raise
         except Exception as e:
-            # Log the type only: pydantic ValidationError messages embed
-            # input_value (write-only credential values included).
             logger.warning("Failed to delete network policy rules for sandbox %s: %s", self.sandbox_id, type(e).__name__)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
@@ -216,7 +214,7 @@ class NetworkPolicyAdapterSync(EgressSync):
     ) -> object:
         path = _VAULT_PATH.format(sandbox_id=quote(self.sandbox_id, safe="")) + suffix
         response = self._httpx_client.request(method, path, json=json_body)
-        if response.status_code >= 400:
+        if response.status_code < 200 or response.status_code >= 300:
             logger.debug(f"{operation} failed with HTTP {response.status_code}")
             raise build_api_exception_from_httpx(response, operation)
         if response.status_code == 204 or not response.content:
@@ -241,13 +239,9 @@ class NetworkPolicyAdapterSync(EgressSync):
             )
             return CredentialVaultState.model_validate(payload)
         except SandboxApiException as e:
-            # Log the status only: the exception message can carry a
-            # backend error body that echoes submitted vault material.
             logger.warning("Failed to create credential vault for sandbox %s: HTTP %s", self.sandbox_id, e.status_code)
             raise
         except Exception as e:
-            # Log the type only: pydantic ValidationError messages embed
-            # input_value (write-only credential values included).
             logger.warning("Failed to create credential vault for sandbox %s: %s", self.sandbox_id, type(e).__name__)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
@@ -256,13 +250,9 @@ class NetworkPolicyAdapterSync(EgressSync):
             payload = self._vault_request("GET", "", operation="Get credential vault")
             return CredentialVaultState.model_validate(payload)
         except SandboxApiException as e:
-            # Log the status only: the exception message can carry a
-            # backend error body that echoes submitted vault material.
             logger.warning("Failed to get credential vault for sandbox %s: HTTP %s", self.sandbox_id, e.status_code)
             raise
         except Exception as e:
-            # Log the type only: pydantic ValidationError messages embed
-            # input_value (write-only credential values included).
             logger.warning("Failed to get credential vault for sandbox %s: %s", self.sandbox_id, type(e).__name__)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
@@ -291,13 +281,9 @@ class NetworkPolicyAdapterSync(EgressSync):
             )
             return CredentialVaultState.model_validate(payload)
         except SandboxApiException as e:
-            # Log the status only: the exception message can carry a
-            # backend error body that echoes submitted vault material.
             logger.warning("Failed to patch credential vault for sandbox %s: HTTP %s", self.sandbox_id, e.status_code)
             raise
         except Exception as e:
-            # Log the type only: pydantic ValidationError messages embed
-            # input_value (write-only credential values included).
             logger.warning("Failed to patch credential vault for sandbox %s: %s", self.sandbox_id, type(e).__name__)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
@@ -305,13 +291,9 @@ class NetworkPolicyAdapterSync(EgressSync):
         try:
             self._vault_request("DELETE", "", operation="Delete credential vault")
         except SandboxApiException as e:
-            # Log the status only: the exception message can carry a
-            # backend error body that echoes submitted vault material.
             logger.warning("Failed to delete credential vault for sandbox %s: HTTP %s", self.sandbox_id, e.status_code)
             raise
         except Exception as e:
-            # Log the type only: pydantic ValidationError messages embed
-            # input_value (write-only credential values included).
             logger.warning("Failed to delete credential vault for sandbox %s: %s", self.sandbox_id, type(e).__name__)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
@@ -324,13 +306,9 @@ class NetworkPolicyAdapterSync(EgressSync):
             )
             return CredentialListResponse.model_validate(payload).credentials
         except SandboxApiException as e:
-            # Log the status only: the exception message can carry a
-            # backend error body that echoes submitted vault material.
             logger.warning("Failed to list credential vault credentials for sandbox %s: HTTP %s", self.sandbox_id, e.status_code)
             raise
         except Exception as e:
-            # Log the type only: pydantic ValidationError messages embed
-            # input_value (write-only credential values included).
             logger.warning("Failed to list credential vault credentials for sandbox %s: %s", self.sandbox_id, type(e).__name__)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
@@ -343,13 +321,9 @@ class NetworkPolicyAdapterSync(EgressSync):
             )
             return CredentialMetadata.model_validate(payload)
         except SandboxApiException as e:
-            # Log the status only: the exception message can carry a
-            # backend error body that echoes submitted vault material.
             logger.warning("Failed to get credential vault credential for sandbox %s: HTTP %s", self.sandbox_id, e.status_code)
             raise
         except Exception as e:
-            # Log the type only: pydantic ValidationError messages embed
-            # input_value (write-only credential values included).
             logger.warning("Failed to get credential vault credential for sandbox %s: %s", self.sandbox_id, type(e).__name__)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
@@ -362,13 +336,9 @@ class NetworkPolicyAdapterSync(EgressSync):
             )
             return CredentialBindingListResponse.model_validate(payload).bindings
         except SandboxApiException as e:
-            # Log the status only: the exception message can carry a
-            # backend error body that echoes submitted vault material.
             logger.warning("Failed to list credential vault bindings for sandbox %s: HTTP %s", self.sandbox_id, e.status_code)
             raise
         except Exception as e:
-            # Log the type only: pydantic ValidationError messages embed
-            # input_value (write-only credential values included).
             logger.warning("Failed to list credential vault bindings for sandbox %s: %s", self.sandbox_id, type(e).__name__)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
@@ -381,12 +351,8 @@ class NetworkPolicyAdapterSync(EgressSync):
             )
             return CredentialBindingMetadata.model_validate(payload)
         except SandboxApiException as e:
-            # Log the status only: the exception message can carry a
-            # backend error body that echoes submitted vault material.
             logger.warning("Failed to get credential vault binding for sandbox %s: HTTP %s", self.sandbox_id, e.status_code)
             raise
         except Exception as e:
-            # Log the type only: pydantic ValidationError messages embed
-            # input_value (write-only credential values included).
             logger.warning("Failed to get credential vault binding for sandbox %s: %s", self.sandbox_id, type(e).__name__)
             raise ExceptionConverter.to_sandbox_exception(e) from e

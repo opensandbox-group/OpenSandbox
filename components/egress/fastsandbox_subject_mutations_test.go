@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -113,6 +114,634 @@ func TestFastSandboxSubjectSnapshotMutationLegacyVault(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFastSandboxAbsentVaultDeleteRequiresCurrentEmptyACK(t *testing.T) {
+	for _, version := range []string{"v1", "v2"} {
+		t.Run(version, func(t *testing.T) {
+			var srv *fastSandboxPolicyServer
+			var uid string
+			var remove func() int
+			if version == "v1" {
+				srv, _, _ = fastSandboxTestServer(t)
+				uid = testUID
+				require.Equal(t, http.StatusOK, doAction(t, srv, bindBody(t, uid, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+				remove = func() int { return doVault(t, srv, http.MethodDelete, uid, "", "").Code }
+			} else {
+				var owner actionhandler.Owner
+				srv, owner = writerTestServer(t)
+				uid = owner.SandboxUID
+				require.Equal(t, http.StatusOK, writerInit(t, srv, owner, true))
+				state := writerState(t, srv, owner)
+				remove = func() int { return writerMutation(t, srv, owner, http.MethodDelete, state, "") }
+			}
+			require.Equal(t, http.StatusNotFound, remove(), "without credential-bound admission")
+
+			// Model only the ACK state of an already absent Vault; no receiver
+			// process, IPC, or credentials are needed for this HTTP test.
+			subj := subject.FromSandboxUID(uid)
+			fence := srv.subjFence[subj]
+			current := &fastSandboxSubjectSnapshot{}
+			prior := &fastSandboxSubjectSnapshot{}
+			const epoch = "current-child"
+			ack := fastSandboxSubjectACK{fence: fence, controlEpoch: epoch, registration: 1, emptySnapshot: prior}
+			drain := &fastSandboxSubjectDrain{
+				tlsAdmission:  true,
+				current:       &fastSandboxSubjectEpoch{handoff: mitmproxy.SubjectRevisionIPCConfig{ControlGeneration: epoch}},
+				snapshots:     map[subject.Subject]*fastSandboxSubjectSnapshot{subj: current},
+				registrations: map[subject.Subject]uint64{subj: 1},
+				acked:         make(map[subject.Subject]fastSandboxSubjectACK),
+			}
+			srv.subjectDrain = drain
+			require.Equal(t, http.StatusServiceUnavailable, remove(), "missing ACK")
+			drain.acked[subj] = ack
+			require.Equal(t, http.StatusServiceUnavailable, remove(), "an identical predecessor is insufficient")
+			ack.emptySnapshot = current
+			drain.acked[subj] = ack
+			require.Equal(t, http.StatusNotFound, remove(), "current empty snapshot acknowledged")
+		})
+	}
+}
+
+func TestFastSandboxCredentialBoundVaultWriteACK(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		persistent bool
+		strict     bool
+		rejected   bool
+	}{
+		{name: "v1-memory"},
+		{name: "v1-persistent", persistent: true, rejected: true},
+		{name: "v2-writer", strict: true},
+		{name: "v2-rejected", strict: true, rejected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var s *fastSandboxPolicyServer
+			var remove func() int
+			uid, runtimeID, attachmentID := testUID, testFenceR, testFenceA
+			if tc.strict {
+				var owner actionhandler.Owner
+				s, owner = writerTestServer(t)
+				uid, runtimeID, attachmentID = owner.SandboxUID, owner.RuntimeInstanceID, owner.AttachmentID
+				require.Equal(t, 200, writerInit(t, s, owner, true))
+				require.Equal(t, 201, writerMutation(t, s, owner, http.MethodPost, writerState(t, s, owner), vaultCredential()))
+				state := writerState(t, s, owner)
+				remove = func() int { return writerMutation(t, s, owner, http.MethodDelete, state, "") }
+			} else {
+				s, _, _ = fastSandboxTestServer(t)
+				if tc.persistent {
+					mutationPersistence(t, s)
+				}
+				require.Equal(t, 200, doAction(t, s, bindBody(t, uid, testIP, runtimeID, attachmentID, 1, vaultAllowPolicy())).Code)
+				require.Equal(t, 201, doVault(t, s, http.MethodPost, uid, vaultCredential(), "").Code)
+				remove = func() int { return doVault(t, s, http.MethodDelete, uid, "", "").Code }
+			}
+
+			o := subjectTestOwner(t)
+			launch, configs := subjectAddonLauncher(t, o)
+			_, err := o.launch(context.Background(), mitmproxy.Config{}, launch)
+			require.NoError(t, err)
+			h := (*configs)[0].SubjectRevisionIPC
+			outcome := ""
+			if tc.rejected {
+				outcome = "revision_rejected"
+			}
+			fault, proxy := startSnapshotFaultForUID(t, h, uid, outcome, "vault-write")
+			proxy.TLSAdmission = true
+			client, err := revision.NewSubjectLifecycleClient(proxy.SocketPath, proxy.SessionToken, proxy.ControlGeneration)
+			require.NoError(t, err)
+			readinessDrain(t, s)
+			s.policyCommitMu.Lock()
+			s.recordBindingSnapshot(subject.FromSandboxUID(uid), subject.Fencing{RuntimeInstanceID: runtimeID, AttachmentID: attachmentID})
+			s.policyCommitMu.Unlock()
+			s.publishSubjectClient(client, proxy)
+			before := checkMutationInstalled(t, s, h, uid, runtimeID, attachmentID)
+			require.EqualValues(t, 1, before.VaultRevision)
+
+			result := make(chan int, 1)
+			go func() { result <- remove() }()
+			select {
+			case <-fault.retryReached:
+			case <-time.After(5 * time.Second):
+				t.Fatal("receiver did not receive the Vault delete snapshot")
+			}
+			select {
+			case status := <-result:
+				t.Fatalf("Vault DELETE returned %d before the receiver confirmed the snapshot", status)
+			case <-time.After(50 * time.Millisecond):
+			}
+			close(fault.retryRelease)
+			want := http.StatusNoContent
+			if tc.rejected {
+				want = http.StatusServiceUnavailable
+			}
+			select {
+			case status := <-result:
+				require.Equal(t, want, status)
+			case <-time.After(5 * time.Second):
+				t.Fatal("Vault delete did not return after the receiver answered")
+			}
+			if !tc.rejected {
+				s.mu.Lock()
+				ack := s.subjectDrain.acked[subject.FromSandboxUID(uid)]
+				s.mu.Unlock()
+				require.Greater(t, ack.identity.DecisionEpoch, before.DecisionEpoch)
+				require.Zero(t, ack.identity.VaultRevision)
+			}
+		})
+	}
+}
+
+func decodePolicyRelayDoc(t *testing.T, rec *httptest.ResponseRecorder) (policyRelayDocument, *policy.NetworkPolicy) {
+	t.Helper()
+	require.Equal(t, http.StatusOK, rec.Code, "policy GET body: %s", rec.Body.String())
+	var doc policyRelayDocument
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &doc))
+	pol, err := policy.ParsePolicy(string(doc.Policy))
+	require.NoError(t, err)
+	return doc, pol
+}
+
+func TestFastSandboxCredentialBoundPolicyWriteACK(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		method       string
+		body         string
+		tlsAdmission bool
+		rejected     bool
+		unconfirmed  bool
+		wantStatus   int
+	}{
+		{
+			name:         "put-confirmed",
+			method:       http.MethodPut,
+			body:         policyPutDoc(policyAllowAlt(), 0, false, false),
+			tlsAdmission: true,
+			wantStatus:   http.StatusOK,
+		},
+		{
+			name:         "patch-confirmed",
+			method:       http.MethodPatch,
+			body:         `{"egress":[{"action":"allow","target":"patch.example.com"}]}`,
+			tlsAdmission: true,
+			wantStatus:   http.StatusOK,
+		},
+		{
+			name:         "delete-confirmed",
+			method:       http.MethodDelete,
+			tlsAdmission: true,
+			wantStatus:   http.StatusNoContent,
+		},
+		{
+			name:         "put-rejected",
+			method:       http.MethodPut,
+			body:         policyPutDoc(policyAllowAlt(), 0, false, false),
+			tlsAdmission: true,
+			rejected:     true,
+			wantStatus:   http.StatusServiceUnavailable,
+		},
+		{
+			name:         "patch-rejected",
+			method:       http.MethodPatch,
+			body:         `{"egress":[{"action":"allow","target":"patch.example.com"}]}`,
+			tlsAdmission: true,
+			rejected:     true,
+			wantStatus:   http.StatusServiceUnavailable,
+		},
+		{
+			name:         "delete-rejected",
+			method:       http.MethodDelete,
+			tlsAdmission: true,
+			rejected:     true,
+			wantStatus:   http.StatusServiceUnavailable,
+		},
+		{
+			name:         "unconfirmed-deadline",
+			method:       http.MethodPut,
+			body:         policyPutDoc(policyAllowAlt(), 0, false, false),
+			tlsAdmission: true,
+			unconfirmed:  true,
+			wantStatus:   http.StatusServiceUnavailable,
+		},
+		{
+			name:         "non-tls-admission-immediate",
+			method:       http.MethodPut,
+			body:         policyPutDoc(policyAllowAlt(), 0, false, false),
+			tlsAdmission: false,
+			wantStatus:   http.StatusOK,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := fastSandboxTestServer(t)
+			uid, runtimeID, attachmentID := testUID, testFenceR, testFenceA
+			require.Equal(t, 200, doAction(t, s, bindBody(t, uid, testIP, runtimeID, attachmentID, 1, vaultAllowPolicy())).Code)
+			require.Equal(t, 200, doPolicy(t, s, http.MethodPut, uid, policyPutDoc(*vaultAllowPolicy(), 0, false, false), "").Code)
+
+			o := subjectTestOwner(t)
+			launch, configs := subjectAddonLauncher(t, o)
+			_, err := o.launch(context.Background(), mitmproxy.Config{}, launch)
+			require.NoError(t, err)
+			h := (*configs)[0].SubjectRevisionIPC
+			outcome := ""
+			if tc.rejected {
+				outcome = "revision_rejected"
+			}
+			fault, proxy := startSnapshotFaultForUID(t, h, uid, outcome, "vault-write")
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(fault.retryRelease) }) }
+			t.Cleanup(release)
+			proxy.TLSAdmission = tc.tlsAdmission
+			client, err := revision.NewSubjectLifecycleClient(proxy.SocketPath, proxy.SessionToken, proxy.ControlGeneration)
+			require.NoError(t, err)
+			s.startSubjectDrainWithTLSAdmission(tc.tlsAdmission)
+			t.Cleanup(func() { s.subjectDrain.cancel(); <-s.subjectDrain.done })
+			s.policyCommitMu.Lock()
+			s.recordBindingSnapshot(subject.FromSandboxUID(uid), subject.Fencing{RuntimeInstanceID: runtimeID, AttachmentID: attachmentID})
+			s.policyCommitMu.Unlock()
+			s.publishSubjectClient(client, proxy)
+			before := checkMutationInstalled(t, s, h, uid, runtimeID, attachmentID)
+
+			started := time.Now()
+			result := make(chan *httptest.ResponseRecorder, 1)
+			go func() { result <- doPolicy(t, s, tc.method, uid, tc.body, "") }()
+
+			select {
+			case <-fault.retryReached:
+			case <-time.After(5 * time.Second):
+				t.Fatal("receiver did not receive the policy snapshot")
+			}
+			if tc.tlsAdmission {
+				select {
+				case rec := <-result:
+					t.Fatalf("Policy %s returned %d before the receiver confirmed the snapshot", tc.method, rec.Code)
+				case <-time.After(50 * time.Millisecond):
+				}
+				// Verify the commit stripe is released while ACK is pending:
+				// a concurrent GET on the same subject must complete before retryRelease.
+				getDone := make(chan *httptest.ResponseRecorder, 1)
+				go func() { getDone <- doPolicy(t, s, http.MethodGet, uid, "", "") }()
+				select {
+				case getRec := <-getDone:
+					doc, _ := decodePolicyRelayDoc(t, getRec)
+					require.Equal(t, before.PolicyEpoch+1, doc.Revision)
+				case <-time.After(1 * time.Second):
+					t.Fatal("concurrent GET blocked while policy write awaited proxy ACK")
+				}
+				if !tc.unconfirmed {
+					release()
+				}
+			}
+			var rec *httptest.ResponseRecorder
+			waitBudget := 5 * time.Second
+			if tc.unconfirmed {
+				waitBudget = subjectLifecycleDeadline + 5*time.Second
+			}
+			select {
+			case rec = <-result:
+				require.Equal(t, tc.wantStatus, rec.Code)
+			case <-time.After(waitBudget):
+				t.Fatalf("Policy %s did not return", tc.method)
+			}
+			release()
+			if tc.unconfirmed {
+				require.GreaterOrEqual(t, time.Since(started), subjectLifecycleDeadline-100*time.Millisecond)
+			}
+			if tc.rejected || tc.unconfirmed {
+				require.Equal(t, policyProxyInstallationNotConfirmed+"\n", rec.Body.String())
+				// A 503 means proxy installation was not confirmed, not rollback:
+				// GET must return the new committed revision so callers can re-read
+				// before retrying with expectedRevision.
+				doc, pol := decodePolicyRelayDoc(t, doPolicy(t, s, http.MethodGet, uid, "", ""))
+				require.Equal(t, before.PolicyEpoch+1, doc.Revision)
+				if tc.method == http.MethodDelete {
+					require.Equal(t, policy.ActionDeny, pol.DefaultAction)
+					require.Empty(t, pol.Egress)
+				}
+			}
+			if tc.tlsAdmission && !tc.rejected && !tc.unconfirmed {
+				s.mu.Lock()
+				ack := s.subjectDrain.acked[subject.FromSandboxUID(uid)]
+				s.mu.Unlock()
+				require.Greater(t, ack.identity.DecisionEpoch, before.DecisionEpoch)
+				require.Equal(t, before.PolicyEpoch+1, ack.identity.PolicyEpoch)
+			}
+		})
+	}
+}
+
+func TestFastSandboxCredentialBoundPolicyWriteNonAuthoritativeVault(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		entry func(subject.Fencing) vaultEntry
+	}{
+		{
+			name: "vault-degraded",
+			entry: func(fence subject.Fencing) vaultEntry {
+				return vaultEntry{store: credentialvault.NewSubjectStore(), fence: fence, degraded: "vault file unreadable"}
+			},
+		},
+		{
+			name: "vault-unknown",
+			entry: func(fence subject.Fencing) vaultEntry {
+				return vaultEntry{store: credentialvault.NewSubjectStore(), fence: fence, vaultStateUnknown: true}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := fastSandboxTestServer(t)
+			uid, runtimeID, attachmentID := testUID, testFenceR, testFenceA
+			subj := subject.FromSandboxUID(uid)
+			fence := subject.Fencing{RuntimeInstanceID: runtimeID, AttachmentID: attachmentID}
+			require.Equal(t, 200, doAction(t, s, bindBody(t, uid, testIP, runtimeID, attachmentID, 1, vaultAllowPolicy())).Code)
+			require.Equal(t, 200, doPolicy(t, s, http.MethodPut, uid, policyPutDoc(*vaultAllowPolicy(), 0, false, false), "").Code)
+
+			o := subjectTestOwner(t)
+			launch, configs := subjectAddonLauncher(t, o)
+			child, err := o.launch(context.Background(), mitmproxy.Config{}, launch)
+			require.NoError(t, err)
+			h := (*configs)[0].SubjectRevisionIPC
+			session := o.sessions[child]
+			session.handoff.TLSAdmission = true
+			s.startSubjectDrainWithTLSAdmission(true)
+			t.Cleanup(func() { s.subjectDrain.cancel(); <-s.subjectDrain.done })
+			s.policyCommitMu.Lock()
+			s.recordBindingSnapshot(subj, fence)
+			s.policyCommitMu.Unlock()
+			s.publishSubjectClient(session.client, session.handoff)
+			before := checkMutationInstalled(t, s, h, uid, runtimeID, attachmentID)
+
+			s.mu.Lock()
+			s.setSubjectVaultEntryLocked(subj, tc.entry(fence))
+			s.mu.Unlock()
+
+			putRec := doPolicy(t, s, http.MethodPut, uid, policyPutDoc(policyAllowAlt(), 0, false, false), "")
+			require.Equal(t, http.StatusServiceUnavailable, putRec.Code)
+			require.Equal(t, policyProxyInstallationNotConfirmed+"\n", putRec.Body.String())
+			doc, _ := decodePolicyRelayDoc(t, doPolicy(t, s, http.MethodGet, uid, "", ""))
+			require.Equal(t, before.PolicyEpoch+1, doc.Revision)
+
+			delRec := doPolicy(t, s, http.MethodDelete, uid, "", "")
+			require.Equal(t, http.StatusServiceUnavailable, delRec.Code)
+			require.Equal(t, policyProxyInstallationNotConfirmed+"\n", delRec.Body.String())
+			doc, pol := decodePolicyRelayDoc(t, doPolicy(t, s, http.MethodGet, uid, "", ""))
+			require.Equal(t, before.PolicyEpoch+2, doc.Revision)
+			require.Equal(t, policy.ActionDeny, pol.DefaultAction)
+			require.Empty(t, pol.Egress)
+		})
+	}
+}
+
+func TestFastSandboxCredentialBoundVaultWriteCoalescedAndConcurrent(t *testing.T) {
+	t.Run("coalesced-with-policy-update", func(t *testing.T) {
+		s, h, fault := metricsSnapshotHarness(t, "", "", 100*time.Millisecond)
+		const targetUID, r2, a2 = "vault-coalesce", "r2", "a2"
+		require.Equal(t, 200, doAction(t, s, bindBody(t, targetUID, "10.0.0.9", r2, a2, 1, vaultAllowPolicy())).Code)
+		waitSubjectInstalled(t, h, lifecycleTarget(t, targetUID, r2, a2), latestSubjectSnapshot(t, s, targetUID))
+		// Hold the drain worker on another subject so targetUID's Vault and Policy updates coalesce in queue.
+		require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+		awaitMetricsFault(t, fault.reached, "blocker subject Commit")
+
+		vaultDone := make(chan int, 1)
+		go func() {
+			vaultDone <- doVault(t, s, http.MethodPost, targetUID, vaultCredential(), "").Code
+		}()
+		subj := subject.FromSandboxUID(targetUID)
+		require.Eventually(t, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.subjectDrain.queue.installs[subj] != nil && s.subjectDrain.snapshots[subj].vaultRevision == 1
+		}, 5*time.Second, 5*time.Millisecond)
+
+		// Supersede the queued Vault snapshot with a concurrent NetworkPolicy update.
+		policyDone := make(chan int, 1)
+		go func() {
+			policyDone <- doPolicy(t, s, http.MethodPut, targetUID, policyPutDoc(*vaultAllowPolicy(), 0, false, false), "").Code
+		}()
+		require.Eventually(t, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.subjectDrain.queue.installs[subj] != nil && s.subjectDrain.snapshots[subj].policyEpoch == 2
+		}, 5*time.Second, 5*time.Millisecond)
+		select {
+		case code := <-vaultDone:
+			t.Fatalf("Vault write returned %d before coalesced install was confirmed", code)
+		case code := <-policyDone:
+			t.Fatalf("Policy write returned %d before coalesced install was confirmed", code)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(fault.release)
+		select {
+		case code := <-vaultDone:
+			require.Equal(t, http.StatusCreated, code)
+		case <-time.After(5 * time.Second):
+			t.Fatal("Vault write did not complete after coalesced install")
+		}
+		select {
+		case code := <-policyDone:
+			require.Equal(t, http.StatusOK, code)
+		case <-time.After(5 * time.Second):
+			t.Fatal("Policy write did not complete after coalesced install")
+		}
+		installed := checkMutationInstalled(t, s, h, targetUID, r2, a2)
+		require.EqualValues(t, 1, installed.VaultRevision)
+		require.EqualValues(t, 2, installed.PolicyEpoch)
+	})
+
+	t.Run("coalesced-put-then-delete-with-revision-reset", func(t *testing.T) {
+		s, h, fault := metricsSnapshotHarness(t, "", "", 100*time.Millisecond)
+		const targetUID, r2, a2 = "vault-del-coalesce", "r2", "a2"
+		require.Equal(t, 200, doAction(t, s, bindBody(t, targetUID, "10.0.0.9", r2, a2, 1, vaultAllowPolicy())).Code)
+		waitSubjectInstalled(t, h, lifecycleTarget(t, targetUID, r2, a2), latestSubjectSnapshot(t, s, targetUID))
+		require.Equal(t, 201, doVault(t, s, http.MethodPost, targetUID, vaultCredential(), "").Code)
+		// Block the worker on another subject, then coalesce PUT (rev 2) -> DELETE (rev 0).
+		require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+		awaitMetricsFault(t, fault.reached, "blocker subject Commit")
+
+		subj := subject.FromSandboxUID(targetUID)
+		putDone := make(chan int, 1)
+		go func() { putDone <- doVault(t, s, http.MethodPut, targetUID, vaultPut("1"), "").Code }()
+		require.Eventually(t, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.subjectDrain.queue.installs[subj] != nil && s.subjectDrain.snapshots[subj].vaultRevision == 2
+		}, 5*time.Second, 5*time.Millisecond)
+
+		delDone := make(chan int, 1)
+		go func() { delDone <- doVault(t, s, http.MethodDelete, targetUID, "", "").Code }()
+		require.Eventually(t, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.subjectDrain.queue.installs[subj] != nil && s.subjectDrain.snapshots[subj].vaultRevision == 0
+		}, 5*time.Second, 5*time.Millisecond)
+
+		close(fault.release)
+		require.Equal(t, http.StatusOK, <-putDone)
+		require.Equal(t, http.StatusNoContent, <-delDone)
+		installed := checkMutationInstalled(t, s, h, targetUID, r2, a2)
+		require.Zero(t, installed.VaultRevision)
+	})
+
+	t.Run("superseded-after-install-before-recheck", func(t *testing.T) {
+		s, _, _ := fastSandboxTestServer(t)
+		o := subjectTestOwner(t)
+		o.cfg.tlsAdmission = true
+		launch, configs := subjectAddonLauncher(t, o)
+		child, err := o.launch(context.Background(), mitmproxy.Config{}, launch)
+		require.NoError(t, err)
+		o.attach(s, child)
+		t.Cleanup(o.stopDrain)
+		h := (*configs)[0].SubjectRevisionIPC
+
+		require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+		waitSubjectInstalled(t, h, lifecycleTarget(t, testUID, testFenceR, testFenceA), latestSubjectSnapshot(t, s, testUID))
+
+		subj := subject.FromSandboxUID(testUID)
+		fence := subject.Fencing{RuntimeInstanceID: testFenceR, AttachmentID: testFenceA}
+		s.mu.Lock()
+		first := s.recordSubjectSnapshotLocked(subj, fence)
+		s.mu.Unlock()
+		require.True(t, s.awaitVaultWriteACK(context.Background(), first))
+
+		// Replace d.snapshots[subj] with an unacknowledged newer policy snapshot
+		// before awaitVaultWriteACK runs for first.
+		s.mu.Lock()
+		s.subjectDrain.snapshots[subj] = &fastSandboxSubjectSnapshot{seq: first.snapshot.seq + 1, policyEpoch: 99}
+		s.mu.Unlock()
+		require.True(t, s.awaitVaultWriteACK(context.Background(), first))
+	})
+
+	t.Run("concurrent-policy-and-vault-updates-zero-503", func(t *testing.T) {
+		s, _, _ := fastSandboxTestServer(t)
+		o := subjectTestOwner(t)
+		o.cfg.tlsAdmission = true
+		launch, configs := subjectAddonLauncher(t, o)
+		child, err := o.launch(context.Background(), mitmproxy.Config{}, launch)
+		require.NoError(t, err)
+		o.attach(s, child)
+		t.Cleanup(o.stopDrain)
+		h := (*configs)[0].SubjectRevisionIPC
+
+		require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+		waitSubjectInstalled(t, h, lifecycleTarget(t, testUID, testFenceR, testFenceA), latestSubjectSnapshot(t, s, testUID))
+		require.Equal(t, 201, doVault(t, s, http.MethodPost, testUID, vaultCredential(), "").Code)
+
+		const rounds = 20
+		policyErrs := make(chan int, rounds)
+		vaultErrs := make(chan int, rounds)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for range rounds {
+				rec := doPolicy(t, s, http.MethodPut, testUID, policyPutDoc(*vaultAllowPolicy(), 0, false, false), "")
+				if rec.Code != http.StatusOK {
+					policyErrs <- rec.Code
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range rounds {
+				rec := doVault(t, s, http.MethodPut, testUID, vaultFullBody(), "")
+				if rec.Code != http.StatusOK {
+					vaultErrs <- rec.Code
+				}
+			}
+		}()
+		wg.Wait()
+		close(policyErrs)
+		close(vaultErrs)
+		for code := range policyErrs {
+			t.Errorf("unexpected policy PUT status: %d", code)
+		}
+		for code := range vaultErrs {
+			t.Errorf("unexpected vault PUT status: %d", code)
+		}
+		checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA)
+	})
+
+	t.Run("unload-and-suspend-still-return-503", func(t *testing.T) {
+		s, h, fault := metricsSnapshotHarness(t, "", "", 100*time.Millisecond)
+		const unloadUID, suspendUID = "vault-unload", "vault-suspend"
+		require.Equal(t, 200, doAction(t, s, bindBody(t, unloadUID, "10.0.0.8", "r2", "a2", 1, vaultAllowPolicy())).Code)
+		require.Equal(t, 200, doAction(t, s, bindBody(t, suspendUID, "10.0.0.9", "r3", "a3", 1, vaultAllowPolicy())).Code)
+		waitSubjectInstalled(t, h, lifecycleTarget(t, unloadUID, "r2", "a2"), latestSubjectSnapshot(t, s, unloadUID))
+		waitSubjectInstalled(t, h, lifecycleTarget(t, suspendUID, "r3", "a3"), latestSubjectSnapshot(t, s, suspendUID))
+		require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+		awaitMetricsFault(t, fault.reached, "blocker subject Commit")
+
+		unloadDone := make(chan int, 1)
+		go func() { unloadDone <- doVault(t, s, http.MethodPost, unloadUID, vaultCredential(), "").Code }()
+		suspendDone := make(chan int, 1)
+		go func() { suspendDone <- doVault(t, s, http.MethodPost, suspendUID, vaultCredential(), "").Code }()
+		uSubj, sSubj := subject.FromSandboxUID(unloadUID), subject.FromSandboxUID(suspendUID)
+		require.Eventually(t, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.subjectDrain.queue.installs[uSubj] != nil && s.subjectDrain.queue.installs[sSubj] != nil
+		}, 5*time.Second, 5*time.Millisecond)
+
+		require.Equal(t, 200, doAction(t, s, removeBody(t, unloadUID, "r2", "a2")).Code)
+		s.mu.Lock()
+		entry := s.vaults[sSubj]
+		entry.vaultStateUnknown = true
+		s.setSubjectVaultEntryLocked(sSubj, entry)
+		s.mu.Unlock()
+
+		select {
+		case code := <-unloadDone:
+			require.Equal(t, http.StatusServiceUnavailable, code)
+		case <-time.After(time.Second):
+			t.Fatal("unloaded Vault write did not fail promptly")
+		}
+		select {
+		case code := <-suspendDone:
+			require.Equal(t, http.StatusServiceUnavailable, code)
+		case <-time.After(time.Second):
+			t.Fatal("suspended Vault write did not fail promptly")
+		}
+		close(fault.release)
+	})
+
+	t.Run("rejected-install-returns-503-promptly", func(t *testing.T) {
+		s, _, _ := fastSandboxTestServer(t)
+		require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+		require.Equal(t, 201, doVault(t, s, http.MethodPost, testUID, vaultCredential(), "").Code)
+
+		o := subjectTestOwner(t)
+		launch, configs := subjectAddonLauncher(t, o)
+		_, err := o.launch(context.Background(), mitmproxy.Config{}, launch)
+		require.NoError(t, err)
+		h := (*configs)[0].SubjectRevisionIPC
+		fault, proxy := startSnapshotFaultForUID(t, h, testUID, "revision_rejected", "vault-write")
+		proxy.TLSAdmission = true
+		client, err := revision.NewSubjectLifecycleClient(proxy.SocketPath, proxy.SessionToken, proxy.ControlGeneration)
+		require.NoError(t, err)
+		readinessDrain(t, s)
+		s.policyCommitMu.Lock()
+		s.recordBindingSnapshot(subject.FromSandboxUID(testUID), subject.Fencing{RuntimeInstanceID: testFenceR, AttachmentID: testFenceA})
+		s.policyCommitMu.Unlock()
+		s.publishSubjectClient(client, proxy)
+		checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA)
+
+		done := make(chan int, 1)
+		go func() { done <- doVault(t, s, http.MethodDelete, testUID, "", "").Code }()
+		select {
+		case <-fault.retryReached:
+		case <-time.After(5 * time.Second):
+			t.Fatal("receiver did not receive the Vault delete snapshot")
+		}
+		started := time.Now()
+		close(fault.retryRelease)
+		select {
+		case code := <-done:
+			require.Equal(t, http.StatusServiceUnavailable, code)
+			require.Less(t, time.Since(started), subjectLifecycleDeadline, "terminal rejection must wake waiters promptly without waiting for deadline")
+		case <-time.After(5 * time.Second):
+			t.Fatal("rejected Vault write did not return")
+		}
+	})
 }
 
 func TestFastSandboxSubjectSnapshotMutationActivation(t *testing.T) {
@@ -241,7 +870,7 @@ func TestFastSandboxSubjectSnapshotMutationImports(t *testing.T) {
 			if when == "before-set" {
 				s.mu.Lock()
 				require.Empty(t, s.subjectDrain.snapshots)
-				require.Empty(t, s.subjectDrain.queue)
+				require.Empty(t, s.subjectDrain.queue.contents())
 				s.mu.Unlock()
 				waitSubjectKnown(t, h, lifecycleTarget(t, testUID, testFenceR, testFenceA), false)
 				set()
@@ -278,7 +907,7 @@ func TestFastSandboxSubjectSnapshotMutationCoalesce(t *testing.T) {
 	want := committedMutationSnapshot(t, s, testUID)
 	require.NotEqual(t, first.payload, want.payload)
 	s.mu.Lock()
-	queued := append([]fastSandboxSubjectIntent(nil), s.subjectDrain.queue...)
+	queued := s.subjectDrain.queue.contents()
 	s.mu.Unlock()
 	require.Len(t, queued, 1)
 	requireSnapshotContent(t, want, queued[0].snapshot)
@@ -330,6 +959,18 @@ func exerciseMutationHTTP(t *testing.T, s *fastSandboxPolicyServer, strict, file
 			payload, err := json.Marshal(map[string]any{"expectedState": state.Token, "vault": json.RawMessage(body)})
 			require.NoError(t, err)
 			observe(doActionsV2Relay(t, s, method, vaultStatePrefix+testUID, owner, string(payload)))
+		}
+		if !waitForACK && s.subjectDrain != nil {
+			// Exercise the injected Prepare rejection before authority loss
+			// can discard the pending installation.
+			require.Eventually(t, func() bool {
+				for _, reason := range s.subjectLifecycleDegraded() {
+					if reason == "subject_prepare_rejected" {
+						return true
+					}
+				}
+				return false
+			}, 5*time.Second, 5*time.Millisecond)
 		}
 		var before *fastSandboxSubjectSnapshot
 		if fileMetaMismatch {

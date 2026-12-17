@@ -12,13 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""
-Runtime preparation mixin for Docker sandboxes.
-
-Provides execd archive distribution and bootstrap launcher installation.
-Mixed into DockerSandboxService.
-"""
-
 from __future__ import annotations
 
 import io
@@ -26,7 +19,9 @@ import logging
 import posixpath
 import tarfile
 import time
-from typing import Any, Optional
+from contextlib import AbstractContextManager, ExitStack
+from threading import Lock
+from typing import TYPE_CHECKING, Any, Optional
 from uuid import uuid4
 
 from docker.errors import DockerException, NotFound as DockerNotFound
@@ -49,7 +44,24 @@ LAUNCHER_INSTALL_PATH = posixpath.join(OPENSANDBOX_DIR, "opensandbox-launcher")
 
 
 class DockerRuntimeMixin:
-    """Mixin providing execd distribution and bootstrap launcher installation."""
+    if TYPE_CHECKING:
+        docker_client: Any
+        docker_runtime: Optional[str]
+        execd_image: str
+        network_mode: str
+        _execd_archive_lock: Lock
+        _execd_archive_cache: dict[str, bytes]
+        _bootstrap_script_cache: dict[str, bytes]
+        _bwrap_archive_cache: dict[str, Optional[bytes]]
+        _session_gate_archive_cache: dict[str, Optional[bytes]]
+        _launcher_archive_cache: dict[str, Optional[bytes]]
+
+        def _normalize_platform_key(self, platform: Optional[PlatformSpec]) -> str: ...
+        def _ensure_image_available(self, *args: Any, **kwargs: Any) -> None: ...
+        def _docker_operation(
+            self, action: str, sandbox_id: Optional[str] = None
+        ) -> AbstractContextManager[object]: ...
+        def _profile_security_opts(self) -> list[str]: ...
 
 
     def _fetch_execd_archive(self, platform: Optional[PlatformSpec] = None) -> bytes:
@@ -58,12 +70,11 @@ class DockerRuntimeMixin:
         if cache_key in self._execd_archive_cache:
             return self._execd_archive_cache[cache_key]
 
-        with self._execd_archive_lock:
+        with self._execd_archive_lock, ExitStack() as cleanup:
             # Double-check locking to ensure only one thread initializes the cache
             if cache_key in self._execd_archive_cache:
                 return self._execd_archive_cache[cache_key]
 
-            container = None
             docker_platform = None
             if platform is not None:
                 docker_platform = f"{platform.os}/{platform.arch}"
@@ -101,6 +112,7 @@ class DockerRuntimeMixin:
                     if docker_platform is not None:
                         create_kwargs["platform"] = docker_platform
                     container = self.docker_client.containers.create(**create_kwargs)
+                    cleanup.callback(self._remove_execd_cache_container, container)
                 with self._docker_operation("execd cache start container", "execd-cache"):
                     container.start()
                     container.reload()
@@ -144,7 +156,7 @@ class DockerRuntimeMixin:
                         with self._docker_operation("execd cache read bwrap", "execd-cache"):
                             bwrap_stream, _ = container.get_archive("/usr/local/bin/bwrap")
                             self._bwrap_archive_cache[cache_key] = b"".join(bwrap_stream)
-                    except DockerException:
+                    except DockerNotFound:
                         logger.warning("bwrap not found in execd image — isolation will be unavailable, upgrade execd image to v1.1.0+")
                 # Cache the native workload gate independently so older execd
                 # images remain usable for legacy, non-lifecycle isolation.
@@ -190,19 +202,17 @@ class DockerRuntimeMixin:
                         "message": f"Failed to read execd artifacts: {str(exc)}",
                     },
                 ) from exc
-            finally:
-                if container:
-                    try:
-                        with self._docker_operation("execd cache cleanup container", "execd-cache"):
-                            container.remove(force=True)
-                    except DockerException as cleanup_exc:
-                        logger.warning(
-                            f"Failed to cleanup temporary execd container: {cleanup_exc}"
-                        )
 
             self._execd_archive_cache[cache_key] = data
             logger.info(f"Dumped execd archive to memory for platform key {cache_key}")
             return data
+
+    def _remove_execd_cache_container(self, container) -> None:
+        try:
+            with self._docker_operation("execd cache cleanup container", "execd-cache"):
+                container.remove(force=True)
+        except DockerException as exc:
+            logger.warning(f"Failed to remove temporary execd container: {exc}")
 
     def _ensure_directory(self, container, path: str, sandbox_id: Optional[str] = None) -> None:
         if not path or path == "/":

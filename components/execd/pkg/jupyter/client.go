@@ -135,13 +135,24 @@ func (c *Client) ConnectToKernel(kernelId string) error {
 		scheme = "wss"
 	}
 
-	wsURL := fmt.Sprintf("%s://%s/api/kernels/%s/channels", scheme, parsedURL.Host, kernelId)
-
+	query := url.Values{}
+	if sessionID := c.executeClient.SessionID(); sessionID != "" {
+		query.Set("session_id", sessionID)
+	}
 	if c.Auth.Token != "" {
-		wsURL = fmt.Sprintf("%s?token=%s", wsURL, c.Auth.Token)
+		query.Set("token", c.Auth.Token)
+	}
+
+	wsURL := fmt.Sprintf("%s://%s/api/kernels/%s/channels", scheme, parsedURL.Host, kernelId)
+	if encoded := query.Encode(); encoded != "" {
+		wsURL = fmt.Sprintf("%s?%s", wsURL, encoded)
 	}
 
 	return c.executeClient.Connect(wsURL)
+}
+
+func (c *Client) IsConnected() bool {
+	return c.executeClient.IsConnected()
 }
 
 func (c *Client) DisconnectFromKernel() {

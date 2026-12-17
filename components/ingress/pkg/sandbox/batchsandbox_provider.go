@@ -42,14 +42,23 @@ type BatchSandboxProvider struct {
 func NewBatchSandboxProvider(
 	config *rest.Config,
 	resyncPeriod time.Duration,
-) *BatchSandboxProvider {
-	clientset, err := clientset.NewForConfig(config)
-	if err != nil {
-		panic(fmt.Sprintf("failed to create sandbox clientset: %v", err))
+) (*BatchSandboxProvider, error) {
+	if config == nil {
+		return nil, errors.New("kubernetes rest config is required")
 	}
+	client, err := clientset.NewForConfig(config)
+	if err != nil {
+		return nil, fmt.Errorf("create sandbox clientset: %w", err)
+	}
+	return newBatchSandboxProviderWithClient(client, resyncPeriod)
+}
 
+func newBatchSandboxProviderWithClient(
+	client clientset.Interface,
+	resyncPeriod time.Duration,
+) (*BatchSandboxProvider, error) {
 	informerFactory := informers.NewSharedInformerFactoryWithOptions(
-		clientset,
+		client,
 		resyncPeriod,
 		informers.WithNamespace(metav1.NamespaceAll),
 	)
@@ -64,7 +73,7 @@ func NewBatchSandboxProvider(
 			return []string{bs.Name}, nil
 		},
 	}); err != nil {
-		panic(fmt.Sprintf("failed to add BatchSandbox indexer: %v", err))
+		return nil, fmt.Errorf("add BatchSandbox indexer: %w", err)
 	}
 
 	return &BatchSandboxProvider{
@@ -72,13 +81,12 @@ func NewBatchSandboxProvider(
 		lister:          batchSandboxInformer.Lister(),
 		informer:        batchSandboxInformer.Informer(),
 		informerSynced:  batchSandboxInformer.Informer().HasSynced,
-	}
+	}, nil
 }
 
 func (p *BatchSandboxProvider) Start(ctx context.Context) error {
 	p.informerFactory.Start(ctx.Done())
 
-	// Wait for cache sync
 	if !cache.WaitForCacheSync(ctx.Done(), p.informerSynced) {
 		return errors.New("failed to sync BatchSandbox informer cache")
 	}
@@ -130,8 +138,7 @@ func (p *BatchSandboxProvider) findBatchSandbox(sandboxId string) (*sandboxv1alp
 	return selected, nil
 }
 
-// GetEndpoint retrieves the endpoint IP for a BatchSandbox
-func (p *BatchSandboxProvider) GetEndpoint(sandboxId string) (*EndpointInfo, error) {
+func (p *BatchSandboxProvider) getEndpoint(sandboxId string) (*EndpointInfo, error) {
 	batchSandbox, err := p.findBatchSandbox(sandboxId)
 	if err != nil {
 		return nil, err
@@ -141,19 +148,16 @@ func (p *BatchSandboxProvider) GetEndpoint(sandboxId string) (*EndpointInfo, err
 		accessToken = strings.TrimSpace(batchSandbox.Annotations[AnnotationAccessToken])
 	}
 
-	// Check if BatchSandbox is ready
 	if batchSandbox.Status.Ready < 1 {
 		return nil, fmt.Errorf("%w: %s/%s (ready: %d/%d)",
 			ErrSandboxNotReady, batchSandbox.Namespace, sandboxId, batchSandbox.Status.Ready, batchSandbox.Status.Replicas)
 	}
 
-	// Get endpoints from BatchSandbox using kubernetes utils
 	endpoints, err := utils.GetEndpoints(batchSandbox)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s/%s: %w", ErrSandboxNotReady, batchSandbox.Namespace, sandboxId, err)
 	}
 
-	// Return the first available endpoint
 	return &EndpointInfo{
 		Endpoint:          endpoints[0],
 		SecureAccessToken: accessToken,
@@ -161,7 +165,7 @@ func (p *BatchSandboxProvider) GetEndpoint(sandboxId string) (*EndpointInfo, err
 }
 
 func (p *BatchSandboxProvider) ResolveEndpoint(_ context.Context, target EndpointTarget) (*EndpointInfo, error) {
-	return p.GetEndpoint(target.SandboxID)
+	return p.getEndpoint(target.SandboxID)
 }
 
 var _ Provider = (*BatchSandboxProvider)(nil)

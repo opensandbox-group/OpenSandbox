@@ -13,6 +13,8 @@
   "pnpm": {
     "overrides": {
       "minimatch@^5.0.0": "5.1.8",
+      "minimatch@^11.0.0": "11.0.12",
+      "cross-spawn@^7.0.0": "7.1.2",
       "rollup@^4.0.0": "4.60.2",
       "picomatch@^4.0.0": "4.0.4",
       "brace-expansion@^1.0.0": "1.1.21",
@@ -30,6 +32,6 @@
     "eslint": "^9.39.4",
     "globals": "^17.0.0",
     "typescript": "^5.7.2",
-    "typescript-eslint": "^8.59.0"
+    "typescript-eslint": "^8.73.0"
   }
 }

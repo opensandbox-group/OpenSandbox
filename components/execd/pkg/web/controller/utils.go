@@ -38,7 +38,8 @@ func DeleteFile(filePath string) error {
 		return fmt.Errorf("invalid path: %w", err)
 	}
 
-	fileInfo, err := os.Stat(absPath)
+	// Lstat, so a symbolic link is removed itself, as os.Remove does.
+	fileInfo, err := os.Lstat(absPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -47,7 +48,7 @@ func DeleteFile(filePath string) error {
 	}
 
 	if fileInfo.IsDir() {
-		return fmt.Errorf("path is a directory: %s", filePath)
+		return fmt.Errorf("%w: %s", errPathIsDirectory, filePath)
 	}
 
 	if err := os.Remove(absPath); err != nil {
@@ -83,25 +84,37 @@ func SetFileOwnership(absPath string, owner string, group string) error {
 
 	uid := -1
 	if owner != "" {
-		userInfo, err := user.Lookup(owner)
-		if err != nil {
-			return fmt.Errorf("failed to lookup user %s: %w", owner, err)
-		}
-		uid, err = strconv.Atoi(userInfo.Uid)
-		if err != nil {
-			return fmt.Errorf("failed to convert uid for user %s: %w", owner, err)
+		userInfo, lookupErr := user.Lookup(owner)
+		if lookupErr == nil {
+			var err error
+			uid, err = strconv.Atoi(userInfo.Uid)
+			if err != nil {
+				return fmt.Errorf("failed to convert uid for user %s: %w", owner, err)
+			}
+		} else {
+			var ok bool
+			uid, ok = parseOwnershipID(owner)
+			if !ok {
+				return fmt.Errorf("failed to lookup user %s: %w", owner, lookupErr)
+			}
 		}
 	}
 
 	gid := -1
 	if group != "" {
-		groupInfo, err := user.LookupGroup(group)
-		if err != nil {
-			return fmt.Errorf("failed to lookup group %s: %w", group, err)
-		}
-		gid, err = strconv.Atoi(groupInfo.Gid)
-		if err != nil {
-			return fmt.Errorf("failed to convert gid for group %s: %w", group, err)
+		groupInfo, lookupErr := user.LookupGroup(group)
+		if lookupErr == nil {
+			var err error
+			gid, err = strconv.Atoi(groupInfo.Gid)
+			if err != nil {
+				return fmt.Errorf("failed to convert gid for group %s: %w", group, err)
+			}
+		} else {
+			var ok bool
+			gid, ok = parseOwnershipID(group)
+			if !ok {
+				return fmt.Errorf("failed to lookup group %s: %w", group, lookupErr)
+			}
 		}
 	}
 
@@ -110,6 +123,12 @@ func SetFileOwnership(absPath string, owner string, group string) error {
 	}
 
 	return nil
+}
+
+func parseOwnershipID(value string) (int, bool) {
+	id, err := strconv.ParseUint(value, 10, 32)
+	// chown reserves (uid_t)-1 and (gid_t)-1 to leave ownership unchanged.
+	return int(id), err == nil && id != 1<<32-1
 }
 
 func RenameFile(item model.RenameFileItem) error {
@@ -123,7 +142,8 @@ func RenameFile(item model.RenameFileItem) error {
 		return fmt.Errorf("invalid destination path: %w", err)
 	}
 
-	if _, err := os.Stat(srcPath); os.IsNotExist(err) {
+	// Lstat, so a symbolic link is moved itself, as os.Rename does.
+	if _, err := os.Lstat(srcPath); os.IsNotExist(err) {
 		return fmt.Errorf("source path not found: %s: %w", item.Src, err)
 	}
 
@@ -133,8 +153,8 @@ func RenameFile(item model.RenameFileItem) error {
 		return fmt.Errorf("failed to create destination directory: %w", err)
 	}
 
-	if _, err := os.Stat(dstPath); err == nil {
-		return fmt.Errorf("destination path already exists: %s", item.Dest)
+	if _, err := os.Lstat(dstPath); err == nil {
+		return fmt.Errorf("%w: %s", errDestinationExists, item.Dest)
 	}
 
 	if err := os.Rename(srcPath, dstPath); err != nil {

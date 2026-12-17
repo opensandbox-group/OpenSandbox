@@ -21,6 +21,9 @@ dependencies {
 
     implementation(libs.okhttp)
     implementation(libs.okhttp.logging)
+    implementation(libs.okhttp.tls)
+    implementation(libs.nimbus.jose.jwt)
+    implementation(libs.caffeine)
     implementation(libs.opentelemetry.api)
     compileOnly(libs.bundles.serialization)
 
@@ -35,7 +38,6 @@ tasks.named<com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar>("shadowJ
     configurations = emptyList()
 }
 
-// Configure test tasks to use JDK 17
 tasks.withType<Test> {
     javaLauncher.set(
         javaToolchains.launcherFor {
@@ -45,15 +47,11 @@ tasks.withType<Test> {
     useJUnitPlatform()
 }
 
-// Configure test compilation to use JDK 17
 tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile> {
     if (name.contains("test", ignoreCase = true)) {
         compilerOptions {
             jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
         }
-    }
-    compilerOptions {
-        javaParameters.set(true)
     }
 }
 

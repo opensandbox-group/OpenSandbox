@@ -54,6 +54,7 @@ from opensandbox.models.sandboxes import (
     SandboxImageSpec,
     Volume,
 )
+from opensandbox.sync.services import WatchFilesystemSync
 from pydantic import ValidationError
 
 from tests.base_e2e_test import (
@@ -462,7 +463,7 @@ class TestSandboxE2ESync:
 
             # Domain + ports is rejected at validation time (the DNS layer
             # has no port dimension): the SDK's own model validation raises
-            # locally before any request, mirroring the server's 422.
+            # locally before any request, mirroring the server's 400.
             with pytest.raises((ValidationError, SandboxApiException)):
                 SandboxSync.create(
                     image=SandboxImageSpec(get_sandbox_image()),
@@ -1403,6 +1404,33 @@ class TestSandboxE2ESync:
         assert result == "line1\nline2"
 
         sandbox.files.delete_files([test_path])
+
+    @pytest.mark.timeout(120)
+    @pytest.mark.order(4)
+    def test_03b_watch_files(self) -> None:
+        TestSandboxE2ESync._ensure_sandbox_created()
+        sandbox = TestSandboxE2ESync.sandbox
+        assert sandbox is not None
+        files = sandbox.files
+        assert isinstance(files, WatchFilesystemSync)
+
+        directory = "/tmp/watch-e2e-sync"
+        path = f"{directory}/written.txt"
+        files.create_directories([WriteEntry(path=directory, mode=755)])
+
+        seen = []
+        with files.watch(directory) as events:
+            for event in events:
+                seen.append(event)
+                if event.type == "init":
+                    # The watch is live: write the file it should report.
+                    files.write_files([WriteEntry(path=path, data="watched")])
+                elif event.type == "create" and event.path == path:
+                    break
+
+        assert seen[0].type == "init" and seen[0].path == directory
+        assert seen[-1].is_dir is False
+        files.delete_directories([directory])
 
     @pytest.mark.timeout(360)
     @pytest.mark.order(5)

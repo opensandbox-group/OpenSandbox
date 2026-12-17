@@ -18,15 +18,29 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
 const disableMetricsEnv = "OPENSANDBOX_DISABLE_METRICS"
 
 const createMetricTimeout = 5 * time.Second
+
+var (
+	defaultMetricsTransportOnce sync.Once
+	defaultMetricsTransport     *http.Transport
+)
+
+func sharedMetricsTransport() *http.Transport {
+	defaultMetricsTransportOnce.Do(func() {
+		defaultMetricsTransport = DefaultTransport()
+	})
+	return defaultMetricsTransport
+}
 
 type sandboxCreateMetricsEvent struct {
 	EventType        string `json:"eventType"`
@@ -62,21 +76,43 @@ func reportSandboxCreateMetric(cfg ConnectionConfig, sandboxID, image string, du
 		return
 	}
 
+	url := cfg.GetBaseURL() + "/" + APIVersion + "/metrics/events"
+	authHeader := cfg.GetAuthHeader()
+	apiKey := cfg.GetAPIKey()
+	var headersCopy map[string]string
+	if len(cfg.Headers) > 0 {
+		headersCopy = make(map[string]string, len(cfg.Headers))
+		for k, v := range cfg.Headers {
+			headersCopy[k] = v
+		}
+	}
+	baseClient := cfg.HTTPClient
+	var customTransport *http.Transport
+	if baseClient == nil && cfg.Transport != nil {
+		customTransport = cfg.Transport.NewTransport()
+	}
+
 	go func() {
 		defer func() { _ = recover() }()
 
 		ctx, cancel := context.WithTimeout(context.Background(), createMetricTimeout)
 		defer cancel()
 
-		url := cfg.GetBaseURL() + "/" + APIVersion + "/metrics/events"
-		client := cfg.HTTPClient
+		client := baseClient
 		if client == nil {
-			client = &http.Client{Timeout: createMetricTimeout}
+			tr := customTransport
+			if tr == nil {
+				tr = sharedMetricsTransport()
+			}
+			client = &http.Client{
+				Timeout:   createMetricTimeout,
+				Transport: tr,
+			}
 		}
 		// Metrics bypass NewClient, but must apply the same redirect protection
 		// without changing a caller-owned client or its redirect policy.
 		cloned := *client
-		cloned.CheckRedirect = protectedHeaderRedirectPolicy(client.CheckRedirect, cfg.GetAuthHeader())
+		cloned.CheckRedirect = protectedHeaderRedirectPolicy(client.CheckRedirect, authHeader)
 		client = &cloned
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 		if err != nil {
@@ -84,14 +120,21 @@ func reportSandboxCreateMetric(cfg ConnectionConfig, sandboxID, image string, du
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", "OpenSandbox-Go-SDK/"+Version)
-		apiKey := cfg.GetAPIKey()
-		if apiKey != "" {
-			req.Header.Set(cfg.GetAuthHeader(), apiKey)
-		}
-		for k, v := range cfg.Headers {
+		for k, v := range headersCopy {
+			if strings.EqualFold(k, authHeader) {
+				// An explicit credential entry wins outright, including an
+				// empty one meant to suppress the configured key.
+				req.Header.Set(k, v)
+				continue
+			}
 			if req.Header.Get(k) == "" {
 				req.Header.Set(k, v)
 			}
+		}
+		// Presence-based precedence, matching the request builders: the
+		// configured key is only attached when no explicit entry exists.
+		if apiKey != "" && !hasHeaderName(req.Header, authHeader) {
+			req.Header.Set(authHeader, apiKey)
 		}
 		// This raw request bypasses NewClient (where the client IP is injected
 		// into Client.headers), so attach it here too. req.Header.Get is
@@ -103,6 +146,7 @@ func reportSandboxCreateMetric(cfg ConnectionConfig, sandboxID, image string, du
 		if err != nil {
 			return
 		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		_ = resp.Body.Close()
 	}()
 }

@@ -25,6 +25,7 @@ import (
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
+	"github.com/alibaba/opensandbox/egress/pkg/nftnetlink"
 )
 
 const dnsRedirectNftTable = "opensandbox_dns_redirect"
@@ -52,15 +53,19 @@ type redirectRunner struct {
 	runNft     nftRunner
 }
 
+var defaultRedirectNftRunner = nftnetlink.NewRunner(func(ctx context.Context, script string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "nft", "-f", "-")
+	cmd.Stdin = strings.NewReader(script)
+	return cmd.CombinedOutput()
+})
+
 func defaultRedirectRunner() redirectRunner {
 	return redirectRunner{
 		runCommand: func(ctx context.Context, args []string) ([]byte, error) {
 			return exec.CommandContext(ctx, args[0], args[1:]...).CombinedOutput()
 		},
 		runNft: func(ctx context.Context, script string) ([]byte, error) {
-			cmd := exec.CommandContext(ctx, "nft", "-f", "-")
-			cmd.Stdin = strings.NewReader(script)
-			return cmd.CombinedOutput()
+			return defaultRedirectNftRunner(ctx, script)
 		},
 	}
 }
@@ -84,6 +89,13 @@ func dnsRedirectRules(port int, exemptDst []netip.Addr, op string) [][]string {
 			)
 		}
 	}
+	for _, mark := range scanRuleMarks(op) {
+		for _, binary := range []string{"iptables", "ip6tables"} {
+			for _, proto := range []string{"udp", "tcp"} {
+				rules = append(rules, []string{binary, "-t", "nat", op, "OUTPUT", "-p", proto, "--dport", "53", "-m", "mark", "--mark", mark, "-j", "RETURN"})
+			}
+		}
+	}
 	markAndRedirect := [][]string{
 		{"iptables", "-t", "nat", op, "OUTPUT", "-p", "udp", "--dport", "53", "-m", "mark", "--mark", constants.MarkHex, "-j", "RETURN"},
 		{"iptables", "-t", "nat", op, "OUTPUT", "-p", "tcp", "--dport", "53", "-m", "mark", "--mark", constants.MarkHex, "-j", "RETURN"},
@@ -96,6 +108,15 @@ func dnsRedirectRules(port int, exemptDst []netip.Addr, op string) [][]string {
 	}
 	rules = append(rules, markAndRedirect...)
 	return rules
+}
+
+// Removal must also match this component's previously installed control rules
+// after a mode change. Exact tuples avoid flushing shared OUTPUT chains.
+func scanRuleMarks(op string) []string {
+	if op == "-D" {
+		return []string{"0x8", "0x10"}
+	}
+	return constants.ScanControlMarks()
 }
 
 func (r redirectRunner) runRedirectRules(ctx context.Context, rules [][]string) ([][]string, error) {
@@ -277,6 +298,11 @@ func dnsRedirectNftScript(port int, exemptDst []netip.Addr) string {
 		} else {
 			fmt.Fprintf(&b, "add rule ip6 %s output udp dport 53 ip6 daddr %s return\n", dnsRedirectNftTable, addr.String())
 			fmt.Fprintf(&b, "add rule ip6 %s output tcp dport 53 ip6 daddr %s return\n", dnsRedirectNftTable, addr.String())
+		}
+	}
+	for _, family := range []string{"ip", "ip6"} {
+		for _, mark := range constants.ScanControlMarks() {
+			fmt.Fprintf(&b, "add rule %s %s output meta mark %s return\n", family, dnsRedirectNftTable, mark)
 		}
 	}
 	fmt.Fprintf(&b, "add rule ip %s output meta mark %s udp dport 53 return\n", dnsRedirectNftTable, constants.MarkHex)

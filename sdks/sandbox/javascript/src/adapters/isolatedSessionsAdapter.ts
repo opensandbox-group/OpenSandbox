@@ -63,7 +63,7 @@ function utf8ByteLength(text: string): number {
 export interface IsolatedSessionsAdapterOptions {
   baseUrl: string;
   fetch?: typeof fetch;
-  /** Unbounded-timeout fetch for SSE streaming (run endpoint). Falls back to `fetch`. */
+  /** Fetch for SSE streaming (run endpoint): bounds headers, leaves body open. Falls back to `fetch`. */
   sseFetch?: typeof fetch;
   /**
    * No-overall-timeout fetch for uploads of caller-provided bodies. See
@@ -136,11 +136,9 @@ export class IsolatedSessionsAdapter implements IsolationService {
     body?: unknown,
   ): Promise<T> {
     const url = joinUrl(this.opts.baseUrl, pathname);
-    const headers: Record<string, string> = {
-      "content-type": "application/json",
-      accept: "application/json",
-      ...(this.opts.headers ?? {}),
-    };
+    const headers = new Headers(this.opts.headers);
+    headers.set("content-type", "application/json");
+    headers.set("accept", "application/json");
     const res = await this.fetch(url, {
       method,
       headers,
@@ -170,10 +168,7 @@ export class IsolatedSessionsAdapter implements IsolationService {
       "GET",
       `/v1/isolated/session/${encodeURIComponent(sessionId)}`,
     );
-    // Build an IsolatedSessionInfo from the SessionState response.
-    // Creation-parameter echo fields are optional; older execd builds omit
-    // them. Unknown/absent fields become `undefined` so the handle is still
-    // usable via sessionId for run/get/delete/files.
+    // Older execd builds omit creation fields; sessionId still permits operations on the handle.
     const info: IsolatedSessionInfo = {
       session_id: sessionId,
       created_at: state.created_at ?? "",
@@ -220,13 +215,12 @@ export class IsolatedSessionsAdapter implements IsolationService {
       this.opts.baseUrl,
       `/v1/isolated/session/${encodeURIComponent(sessionId)}/run`,
     );
+    const headers = new Headers(this.opts.headers);
+    headers.set("accept", "text/event-stream");
+    headers.set("content-type", "application/json");
     const res = await this.sseFetch(url, {
       method: "POST",
-      headers: {
-        accept: "text/event-stream",
-        "content-type": "application/json",
-        ...(this.opts.headers ?? {}),
-      },
+      headers,
       body: JSON.stringify(body),
       signal,
     });
@@ -268,13 +262,12 @@ export class IsolatedSessionsAdapter implements IsolationService {
     // timeout_seconds is foreground-only and deliberately not sent.
 
     const pathname = `/v1/isolated/session/${encodeURIComponent(sessionId)}/run`;
+    const headers = new Headers(this.opts.headers);
+    headers.set("accept", "application/json");
+    headers.set("content-type", "application/json");
     const res = await this.fetch(joinUrl(this.opts.baseUrl, pathname), {
       method: "POST",
-      headers: {
-        accept: "application/json",
-        "content-type": "application/json",
-        ...(this.opts.headers ?? {}),
-      },
+      headers,
       body: JSON.stringify(body),
     });
     if (res.status !== 202) {
@@ -312,12 +305,11 @@ export class IsolatedSessionsAdapter implements IsolationService {
     if (cursor > 0) {
       url.searchParams.set("cursor", String(cursor));
     }
+    const headers = new Headers(this.opts.headers);
+    headers.set("accept", "text/plain");
     const res = await this.fetch(url.toString(), {
       method: "GET",
-      headers: {
-        accept: "text/plain",
-        ...(this.opts.headers ?? {}),
-      },
+      headers,
     });
     if (!res.ok) {
       await throwOnFailedResponse(res, `GET ${pathname} failed (status=${res.status})`);

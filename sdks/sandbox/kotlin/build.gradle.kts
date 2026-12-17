@@ -205,10 +205,9 @@ subprojects {
             }
             developers {
                 developer {
-                    id.set("alibaba")
-                    name.set("Alibaba Group")
-                    url.set("https://github.com/alibaba")
-                    email.set("ninan.nn@alibaba-inc.com")
+                    id.set("opensandbox")
+                    name.set("The OpenSandbox Authors")
+                    url.set("https://github.com/opensandbox-group/OpenSandbox")
                 }
             }
             scm {

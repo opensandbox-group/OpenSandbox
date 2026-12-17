@@ -62,19 +62,14 @@ def generate_execd_api_client() -> None:
     temp_output = Path("temp_execd_client")
 
     if not spec_path.exists():
-        print(f"❌ OpenAPI spec not found at {spec_path}")
-        print("Please ensure the specs directory is available")
-        return
+        raise FileNotFoundError(f"OpenAPI spec not found at {spec_path}")
 
-    # Remove existing generated code
     if output_path.exists():
         shutil.rmtree(output_path)
 
-    # Remove temp directory if exists
     if temp_output.exists():
         shutil.rmtree(temp_output)
 
-    # Generate using openapi-python-client
     cmd = [
         "openapi-python-client",
         "generate",
@@ -87,11 +82,7 @@ def generate_execd_api_client() -> None:
         "--overwrite",
     ]
 
-    try:
-        run_command(cmd, "Generating execd API client")
-    except subprocess.CalledProcessError:
-        print("❌ Failed to generate execd API client")
-        return
+    run_command(cmd, "Generating execd API client")
 
     # Move generated files to correct location
     # openapi-python-client generates package inside the output directory
@@ -122,9 +113,7 @@ def generate_egress_api_client() -> None:
     temp_output = Path("temp_egress_client")
 
     if not spec_path.exists():
-        print(f"❌ OpenAPI spec not found at {spec_path}")
-        print("Please ensure the specs directory is available")
-        return
+        raise FileNotFoundError(f"OpenAPI spec not found at {spec_path}")
 
     if output_path.exists():
         shutil.rmtree(output_path)
@@ -144,11 +133,7 @@ def generate_egress_api_client() -> None:
         "--overwrite",
     ]
 
-    try:
-        run_command(cmd, "Generating egress API client")
-    except subprocess.CalledProcessError:
-        print("❌ Failed to generate egress API client")
-        return
+    run_command(cmd, "Generating egress API client")
 
     generated_package = temp_output / "opensandbox_api_egress"
     if generated_package.exists():
@@ -176,9 +161,7 @@ def generate_diagnostic_api_client() -> None:
     temp_output = Path("temp_diagnostic_client")
 
     if not spec_path.exists():
-        print(f"❌ OpenAPI spec not found at {spec_path}")
-        print("Please ensure the specs directory is available")
-        return
+        raise FileNotFoundError(f"OpenAPI spec not found at {spec_path}")
 
     if output_path.exists():
         shutil.rmtree(output_path)
@@ -198,11 +181,7 @@ def generate_diagnostic_api_client() -> None:
         "--overwrite",
     ]
 
-    try:
-        run_command(cmd, "Generating diagnostics API client")
-    except subprocess.CalledProcessError:
-        print("❌ Failed to generate diagnostics API client")
-        return
+    run_command(cmd, "Generating diagnostics API client")
 
     generated_package = temp_output / "opensandbox_api_diagnostic"
     if generated_package.exists():
@@ -230,18 +209,14 @@ def generate_sandbox_lifecycle_api() -> None:
     temp_output = Path("temp_lifecycle_client")
 
     if not spec_path.exists():
-        print(f"❌ OpenAPI spec not found at {spec_path}")
-        return
+        raise FileNotFoundError(f"OpenAPI spec not found at {spec_path}")
 
-    # Remove existing generated code
     if output_path.exists():
         shutil.rmtree(output_path)
 
-    # Remove temp directory if exists
     if temp_output.exists():
         shutil.rmtree(temp_output)
 
-    # Generate using openapi-python-client
     cmd = [
         "openapi-python-client",
         "generate",
@@ -254,11 +229,7 @@ def generate_sandbox_lifecycle_api() -> None:
         "--overwrite",
     ]
 
-    try:
-        run_command(cmd, "Generating sandbox lifecycle API client")
-    except subprocess.CalledProcessError:
-        print("❌ Failed to generate lifecycle API client")
-        return
+    run_command(cmd, "Generating sandbox lifecycle API client")
 
     # Move generated files to correct location
     generated_package = temp_output / "opensandbox_api_lifecycle"
@@ -315,15 +286,23 @@ def post_process_execd_filesystem(root: Path) -> None:
 
     # Execd returns an empty 200 body unless verbose is supported and enabled.
     # Preserve this compatibility fix whenever the transport is regenerated.
-    replace_operation = root / "api/filesystem/replace_content.py"
-    if replace_operation.exists():
-        content = replace_operation.read_text(encoding="utf-8")
-        branch = "    if response.status_code == 200:\n"
-        guarded_branch = branch + "        if not response.content:\n            return None\n"
-        if guarded_branch not in content:
-            if branch not in content:
-                raise ValueError("Generated replace_content has no expected 200 response branch")
-            replace_operation.write_text(content.replace(branch, guarded_branch, 1), encoding="utf-8")
+    for rel_path in (
+        "api/filesystem/replace_content.py",
+        "api/isolated_execution/isolated_replace_content.py",
+    ):
+        replace_operation = root / rel_path
+        if replace_operation.exists():
+            content = replace_operation.read_text(encoding="utf-8")
+            branch = "    if response.status_code == 200:\n"
+            guarded_branch = branch + "        if not response.content:\n            return None\n"
+            if guarded_branch not in content:
+                if branch not in content:
+                    raise ValueError(
+                        f"Generated {rel_path} has no expected 200 response branch"
+                    )
+                replace_operation.write_text(
+                    content.replace(branch, guarded_branch, 1), encoding="utf-8"
+                )
 
 
 _ERROR_RESPONSE_PARSE = re.compile(
@@ -353,6 +332,29 @@ def tolerate_unparsable_error_bodies(root: Path) -> None:
         updated = _ERROR_RESPONSE_PARSE.sub(replacement, content)
         if updated != content:
             path.write_text(updated, encoding="utf-8")
+
+
+def tolerate_legacy_pool_create_response(root: Path) -> None:
+    """Keep the ID from a successful pool allocation on older lifecycle servers."""
+    operation = root / "api/sandboxes/post_sandboxes.py"
+    content = operation.read_text(encoding="utf-8")
+    original = "        response_202 = CreateSandboxResponse.from_dict(response.json())"
+    replacement = '''        data = response.json()
+        if "entrypoint" not in data:
+            # Older servers omit an inherited entrypoint in a successful pool allocation.
+            from json import loads
+
+            request = loads(response.request.content)
+            if (
+                request.get("extensions", {}).get("poolRef", "").strip()
+                and request.keys().isdisjoint(("image", "snapshotId", "templateId", "entrypoint"))
+            ):
+                data["entrypoint"] = []
+        response_202 = CreateSandboxResponse.from_dict(data)'''
+    if replacement not in content:
+        if original not in content:
+            raise ValueError("Generated post_sandboxes has no expected 202 response parser")
+        operation.write_text(content.replace(original, replacement, 1), encoding="utf-8")
 
 
 def redact_credential_reprs() -> None:
@@ -397,6 +399,7 @@ def post_process_generated_code() -> None:
     """Post-process the generated code to ensure proper package structure."""
     print("\n🔧 Post-processing generated code...")
     post_process_execd_filesystem(Path("src/opensandbox/api/execd"))
+    tolerate_legacy_pool_create_response(Path("src/opensandbox/api/lifecycle"))
     redact_credential_reprs()
     tolerate_unparsable_error_bodies(Path("src/opensandbox/api"))
 
@@ -425,7 +428,6 @@ def main() -> None:
     print("Using openapi-python-client for httpx-based async clients")
     print("=" * 50)
 
-    # Check if openapi-python-client is available
     try:
         result = subprocess.run(
             ["openapi-python-client", "--version"], check=True, capture_output=True
@@ -438,10 +440,8 @@ def main() -> None:
         print("Or: uv add --dev openapi-python-client")
         sys.exit(1)
 
-    # Create API directories
     Path("src/opensandbox/api").mkdir(parents=True, exist_ok=True)
 
-    # Generate API clients
     generate_execd_api_client()
     generate_egress_api_client()
     generate_diagnostic_api_client()

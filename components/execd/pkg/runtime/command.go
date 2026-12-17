@@ -48,15 +48,7 @@ var forwardSignals = []os.Signal{
 	syscall.SIGWINCH,
 }
 
-// subscribeCommandSignals sets up the classic-mode subscription that
-// forwards application signals to a running /command process group, and
-// returns the signal channel plus a stop function. In init mode
-// (OSEP-0018) nothing is subscribed and the channel is nil: application
-// signals are owned by forwardInitSignals, which forwards them to the
-// entrypoint group (and SIGTERM triggers the shutdown sequence). An
-// additional subscription here would split each in-namespace signal
-// between two channels and leak HUP/USR*/WINCH into whatever /command
-// happens to be running.
+// Init mode reserves application signals for the entrypoint; another subscription would also forward them to unrelated commands.
 func subscribeCommandSignals() (chan os.Signal, func()) {
 	if initModeActive() {
 		return nil, func() {}
@@ -247,6 +239,10 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 		Credential: cred,
 	}
 
+	// The group watcher owns cancellation, including timeout classification.
+	// Disable the competing exec.Cmd watcher, which kills only the leader.
+	cmd.Cancel = nil
+
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
@@ -267,6 +263,15 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 		close(done)
 		wg.Wait()
 		startErr := credentialStartHint(err, cred)
+		// Recorded as finished, as a background command is, so the id the
+		// init event reports has a status.
+		c.storeCommandKernel(session, &commandKernel{
+			stdoutPath: stdoutPath,
+			stderrPath: stderrPath,
+			startedAt:  startAt,
+			content:    request.commandContent(),
+		})
+		c.markCommandFinished(session, 255, startErr.Error())
 		request.Hooks.OnExecuteInit(session)
 		request.Hooks.OnExecuteError(&execute.ErrorOutput{
 			EName:     "CommandExecError",
@@ -287,9 +292,11 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 		isBackground: false,
 	}
 	c.storeCommandKernel(session, kernel)
-	request.Hooks.OnExecuteInit(session)
 
+	var timedOut bool
+	watcherDone := make(chan struct{})
 	safego.Go(func() {
+		defer close(watcherDone)
 		for {
 			select {
 			case <-done:
@@ -315,9 +322,11 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 				// Genuine cancellation (timeout, client disconnect,
 				// Interrupt). Kill the whole process group so children
 				// don't outlive the cancelled context.
-				if cmd.Process != nil {
-					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-				}
+				deadline := errors.Is(ctx.Err(), context.DeadlineExceeded)
+				killErr := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				// Record delivered cancellation, not a deadline observed after Wait.
+				// An independent exit can still coincide with a successful signal.
+				timedOut = deadline && killErr == nil
 				return
 			case sig := <-signals:
 				if sig == nil {
@@ -331,43 +340,54 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 		}
 	})
 
-	err = mp.Wait()
-	close(done)
+	waitErr := errors.New("command wait did not complete")
+	safego.Go(func() {
+		defer close(done)
+		// Observe exit independently of blocked init or output callbacks.
+		waitErr = mp.Wait()
+	})
+
+	request.Hooks.OnExecuteInit(session)
+	<-done
+	<-watcherDone
 	wg.Wait()
-	if err != nil {
-		var eName, eValue string
-		var eCode int
-		var exitCodePtr *int
-		var traceback []string
-
-		var exitCodeErr exitCoder
-		if errors.As(err, &exitCodeErr) {
-			exitCode := exitCodeErr.ExitCode()
-			eName = "CommandExecError"
-			eValue = strconv.Itoa(exitCode)
-			eCode = exitCode
-			exitCodePtr = &exitCode
-		} else {
-			eName = "CommandExecError"
-			eValue = err.Error()
-			eCode = 1
-		}
-		traceback = []string{err.Error()}
-
-		request.Hooks.OnExecuteError(&execute.ErrorOutput{
-			EName:     eName,
-			EValue:    eValue,
-			Traceback: traceback,
-			ExitCode:  exitCodePtr,
-		})
-
-		log.ErrorWithCommandID(session, "command: run failed: %v", err)
-		c.markCommandFinished(session, eCode, err.Error())
+	if waitErr == nil {
+		c.markCommandFinished(session, 0, "")
+		request.Hooks.OnExecuteComplete(time.Since(startAt))
 		return nil
 	}
 
-	c.markCommandFinished(session, 0, "")
-	request.Hooks.OnExecuteComplete(time.Since(startAt))
+	var eName, eValue string
+	var eCode int
+	var exitCodePtr *int
+
+	var exitCodeErr exitCoder
+	if errors.As(waitErr, &exitCodeErr) {
+		exitCode := exitCodeErr.ExitCode()
+		eName = "CommandExecError"
+		eValue = strconv.Itoa(exitCode)
+		eCode = exitCode
+		exitCodePtr = &exitCode
+	} else {
+		eName = "CommandExecError"
+		eValue = waitErr.Error()
+		eCode = 1
+	}
+	errorMessage := waitErr.Error()
+	if timedOut {
+		eName = "CommandTimeout"
+		errorMessage = fmt.Sprintf("command timed out after %s: %s", request.Timeout, errorMessage)
+	}
+
+	request.Hooks.OnExecuteError(&execute.ErrorOutput{
+		EName:     eName,
+		EValue:    eValue,
+		Traceback: []string{errorMessage},
+		ExitCode:  exitCodePtr,
+	})
+
+	log.ErrorWithCommandID(session, "command: run failed: %s", errorMessage)
+	c.markCommandFinished(session, eCode, errorMessage)
 	return nil
 }
 
@@ -409,6 +429,11 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 		Credential: cred,
 	}
 
+	// The group watcher below owns cancellation. Disable the competing
+	// exec.Cmd watcher, which kills only the leader and, in init mode where
+	// Cmd.Wait is never called, never exits.
+	cmd.Cancel = nil
+
 	cmd.Stdout = pipe
 	cmd.Stderr = pipe
 
@@ -448,20 +473,29 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 	c.storeCommandKernel(session, kernel)
 
 	done := make(chan struct{})
+	watcherDone := make(chan struct{})
+	var timedOut bool
 	safego.Go(func() {
 		defer pipe.Close()
 
-		err = mp.Wait()
+		waitErr := mp.Wait()
 		close(done)
 		cancel()
-		if err != nil {
-			log.ErrorWithCommandID(session, "command: run failed: %v", err)
+		// The watcher has decided whether it killed the command at its
+		// deadline.
+		<-watcherDone
+		if waitErr != nil {
+			errorMessage := waitErr.Error()
+			if timedOut {
+				errorMessage = fmt.Sprintf("command timed out after %s: %s", request.Timeout, errorMessage)
+			}
+			log.ErrorWithCommandID(session, "command: run failed: %s", errorMessage)
 			exitCode := 1
 			var exitCodeErr exitCoder
-			if errors.As(err, &exitCodeErr) {
+			if errors.As(waitErr, &exitCodeErr) {
 				exitCode = exitCodeErr.ExitCode()
 			}
-			c.markCommandFinished(session, exitCode, err.Error())
+			c.markCommandFinished(session, exitCode, errorMessage)
 			return
 		}
 		c.markCommandFinished(session, 0, "")
@@ -469,6 +503,7 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 
 	// ensure we kill the whole process group if the context is cancelled (e.g., timeout).
 	safego.Go(func() {
+		defer close(watcherDone)
 		select {
 		case <-done:
 			// The command exited on its own (the cancel() above also fires
@@ -483,7 +518,9 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 			default:
 			}
 			if cmd.Process != nil {
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // best-effort
+				deadline := errors.Is(ctx.Err(), context.DeadlineExceeded)
+				killErr := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // best-effort
+				timedOut = deadline && killErr == nil
 			}
 		}
 	})

@@ -105,14 +105,8 @@ public class CodeInterpreterWaitUntilReadyOptions
 /// </remarks>
 public sealed class CodeInterpreter
 {
-    /// <summary>
-    /// Gets the underlying sandbox instance.
-    /// </summary>
     public Sandbox Sandbox { get; }
 
-    /// <summary>
-    /// Gets the codes service for code execution operations.
-    /// </summary>
     public ICodes Codes { get; }
 
     /// <summary>
@@ -120,19 +114,10 @@ public sealed class CodeInterpreter
     /// </summary>
     public string Id => Sandbox.Id;
 
-    /// <summary>
-    /// Gets the filesystem service.
-    /// </summary>
     public ISandboxFiles Files => Sandbox.Files;
 
-    /// <summary>
-    /// Gets the command execution service.
-    /// </summary>
     public IExecdCommands Commands => Sandbox.Commands;
 
-    /// <summary>
-    /// Gets the metrics service.
-    /// </summary>
     public IExecdMetrics Metrics => Sandbox.Metrics;
 
     private readonly ILogger _logger;
@@ -199,7 +184,8 @@ public sealed class CodeInterpreter
             sandbox.SharedHttpClientProvider.HttpClient,
             execdBaseUrl,
             execdHeaders,
-            loggerFactory.CreateLogger("OpenSandbox.CodeInterpreter.HttpClientWrapper"));
+            loggerFactory.CreateLogger("OpenSandbox.CodeInterpreter.HttpClientWrapper"),
+            wakeRetry: sandbox.ConnectionConfig.WakeRetry);
 
         var interpreter = new CodeInterpreter(sandbox, codes, logger, fallbackExecdClient);
 
@@ -253,11 +239,16 @@ public sealed class CodeInterpreter
     /// service's optional <see cref="IExecdHealth"/> capability; custom adapters that
     /// do not implement it fall back to a direct probe sharing the sandbox HTTP client.
     /// </summary>
+    private static readonly TimeSpan DefaultPingTimeout = TimeSpan.FromSeconds(5);
+
     private async Task<bool> PingExecdAsync(CancellationToken cancellationToken)
     {
+        using var pingCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        pingCts.CancelAfter(DefaultPingTimeout);
+
         if (Codes is IExecdHealth health)
         {
-            return await health.PingAsync(cancellationToken).ConfigureAwait(false);
+            return await health.PingAsync(pingCts.Token).ConfigureAwait(false);
         }
 
         if (_fallbackExecdClient == null)
@@ -267,7 +258,7 @@ public sealed class CodeInterpreter
 
         try
         {
-            await _fallbackExecdClient.GetAsync("/ping", cancellationToken: cancellationToken).ConfigureAwait(false);
+            await _fallbackExecdClient.GetAsync("/ping", cancellationToken: pingCts.Token).ConfigureAwait(false);
             return true;
         }
         catch (Exception ex)
@@ -296,6 +287,36 @@ public sealed class CodeInterpreter
         }
     }
 
+    private static readonly TimeSpan MaxProbeBudget = TimeSpan.FromMilliseconds(int.MaxValue);
+
+    /// <summary>
+    /// Runs <see cref="IsHealthyAsync"/> for at most <paramref name="budget"/>. Each probe
+    /// carries its own request timeout, so a stalled one could otherwise hold the caller
+    /// past the readiness deadline: when the time is up its token is canceled and the
+    /// attempt counts as unhealthy, even if the probe ignores the cancellation.
+    /// </summary>
+    private async Task<bool> IsHealthyWithinAsync(TimeSpan budget, CancellationToken cancellationToken)
+    {
+        using var probeDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        // CancelAfter rejects delays beyond int.MaxValue milliseconds (about 24.8 days); a budget
+        // that long cannot run out during a probe, so leave the probe unbounded instead.
+        if (budget < MaxProbeBudget)
+        {
+            probeDeadline.CancelAfter(budget > TimeSpan.Zero ? budget : TimeSpan.Zero);
+        }
+        var probe = IsHealthyAsync(probeDeadline.Token);
+        var expired = Task.Delay(Timeout.Infinite, probeDeadline.Token);
+        if (await Task.WhenAny(probe, expired).ConfigureAwait(false) != probe)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return false;
+        }
+
+        // Cancel the Infinite delay immediately once the probe completes.
+        probeDeadline.Cancel();
+        return await probe.ConfigureAwait(false);
+    }
+
     /// <summary>
     /// Waits until the strict health check passes (execd answers <c>GET /ping</c>
     /// and the interpreter runtime process is alive).
@@ -308,6 +329,19 @@ public sealed class CodeInterpreter
         CodeInterpreterWaitUntilReadyOptions options,
         CancellationToken cancellationToken = default)
     {
+        if (options == null)
+        {
+            throw new InvalidArgumentException("options cannot be null");
+        }
+        if (options.ReadyTimeoutSeconds <= 0)
+        {
+            throw new InvalidArgumentException($"ReadyTimeoutSeconds must be positive, got {options.ReadyTimeoutSeconds}");
+        }
+        if (options.PollingIntervalMillis <= 0)
+        {
+            throw new InvalidArgumentException($"PollingIntervalMillis must be positive, got {options.PollingIntervalMillis}");
+        }
+
         _logger.LogDebug(
             "Start readiness check for code interpreter {SandboxId} (timeoutSeconds={TimeoutSeconds})",
             Id, options.ReadyTimeoutSeconds);
@@ -331,7 +365,7 @@ public sealed class CodeInterpreter
 
             try
             {
-                if (await IsHealthyAsync(cancellationToken).ConfigureAwait(false))
+                if (await IsHealthyWithinAsync(timeout - stopwatch.Elapsed, cancellationToken).ConfigureAwait(false))
                 {
                     _logger.LogInformation("Code interpreter is ready: {SandboxId}", Id);
                     return;

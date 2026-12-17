@@ -190,7 +190,7 @@ sandbox.commands().run(request);
 
 ### 4. Comprehensive File Operations
 
-Manage files and directories, including read, write, list, delete, and search.
+Manage files and directories, including read, write, list, delete, search, and watch.
 
 ```java
 // 1. Write file
@@ -219,6 +219,17 @@ files.forEach(f -> System.out.println("Found: " + f.getPath()));
 sandbox.files().deleteFiles(List.of("/tmp/hello.txt"));
 ```
 
+`watch` follows changes under a directory. See [File Operations](../../../docs/sdks/kotlin.md#file-operations) for how a watch ends.
+
+```java
+try (FilesystemWatch watch = sandbox.files().watch(
+        "/tmp",
+        WatchOptions.builder().recursive(true).build(),
+        event -> System.out.println(event.getType() + " " + event.getPath()))) {
+    watch.await();
+}
+```
+
 ### 5. Snapshots
 
 Capture a sandbox's state and restore new sandboxes from it. Snapshots are administered through `SandboxManager` (the per-sandbox shortcut `sandbox.createSnapshot(name)` also exists):
@@ -234,6 +245,14 @@ SnapshotInfo ready = manager.waitForSnapshotReady(snapshot.getId());
 // List snapshots (filter fields are all optional)
 PagedSnapshotInfos page = manager.listSnapshots(
     SnapshotFilter.builder().pageSize(10).page(1).build()
+);
+```
+
+`createSnapshot` takes an optional `mode`: `"full"` (the default) also captures memory and process state, while `"rootfsOnly"` persists only the writable filesystem — restoring boots a fresh sandbox and re-runs the entrypoint, and requires the fast-sandbox backend (a deployment that cannot produce one fails the request instead of silently saving a full snapshot):
+
+```java
+SnapshotInfo rootfs = manager.createSnapshot(
+    sandboxId, "clean-baseline", "rootfsOnly"
 );
 ```
 
@@ -466,14 +485,14 @@ The `ConnectionConfig` class manages API server connection settings.
 
 Transfer timeouts:
 
-- `requestTimeout` bounds each transport phase - connecting, waiting for response headers, and waiting for more of a response body - but it never caps a healthy file upload or download that keeps making progress. A transfer that stalls for longer than the timeout, or an upload that gets no response headers within it after the body has been sent, fails instead of hanging (the Go SDK's `ResponseHeaderTimeout` contract). An explicit `RetryPolicy.overallDeadline` still caps the whole transfer.
+- `requestTimeout` bounds each transport phase - connecting, waiting for response headers, and waiting for more of a response body - but it never caps a healthy file upload or download that keeps making progress. A transfer that stalls for longer than the timeout, or an upload that gets no response headers within it after the body has been sent, fails instead of hanging (the Go SDK's `ResponseHeaderTimeout` contract). An explicit `RetryPolicy.overallDeadline` still caps the whole transfer. The built-in health check (`isHealthy()` and readiness checks without a custom `healthCheck`) caps the connect, read and write timeouts of each attempt at 5 seconds, even when `RetryPolicy.perAttemptTimeout` is longer, so a health connection that is accepted but never answered cannot use up the whole readiness budget. A shorter `requestTimeout` still applies.
 
 | Parameter        | Description                                | Default                      | Environment Variable   |
 | ---------------- | ------------------------------------------ | ---------------------------- | ---------------------- |
 | `apiKey`         | API Key for authentication                 | Required                     | `OPEN_SANDBOX_API_KEY` |
 | `domain`         | The endpoint domain of the sandbox service | Required (or localhost:8080) | `OPEN_SANDBOX_DOMAIN`  |
 | `protocol`       | HTTP protocol (http/https)                 | `http`                       | -                      |
-| `requestTimeout` | Timeout for API requests                   | 30 seconds                   | -                      |
+| `requestTimeout` | Timeout for API requests; command, code and isolated-session streams (SSE) wait at most `max(requestTimeout, 30s)` for the response and between stream bytes, with no cap on the whole stream | 30 seconds                   | -                      |
 | `debug`          | Enable debug logging for HTTP requests     | `false`                      | -                      |
 | `headers`        | Custom HTTP headers                        | Empty                        | -                      |
 | `connectionPool` | Shared OKHttp ConnectionPool               | SDK-created per instance     | -                      |

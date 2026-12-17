@@ -45,6 +45,11 @@ func TestCapacityMetricsExposePoolAndBatchSandboxState(t *testing.T) {
 
 	pool := &sandboxv1alpha1.Pool{
 		ObjectMeta: metav1.ObjectMeta{Name: "warm", Namespace: "tenant-a", UID: "warm-a"},
+		Spec: sandboxv1alpha1.PoolSpec{
+			CapacitySpec: sandboxv1alpha1.CapacitySpec{
+				PoolMin: 1, PoolMax: 10, BufferMin: 1, BufferMax: 3,
+			},
+		},
 		Status: sandboxv1alpha1.PoolStatus{
 			Total: 2, Allocated: 1, Available: 1, Updated: 2,
 		},
@@ -96,6 +101,12 @@ func TestCapacityMetricsExposePoolAndBatchSandboxState(t *testing.T) {
 		"namespace=tenant-a,pool_name=warm,state=updated":   2,
 	}, intGaugePoints(t, &rm, poolPodsMetricName))
 	require.Equal(t, map[string]int64{
+		"bound=buffer_max,namespace=tenant-a,pool_name=warm": 3,
+		"bound=buffer_min,namespace=tenant-a,pool_name=warm": 1,
+		"bound=pool_max,namespace=tenant-a,pool_name=warm":   10,
+		"bound=pool_min,namespace=tenant-a,pool_name=warm":   1,
+	}, intGaugePoints(t, &rm, poolCapacityMetricName))
+	require.Equal(t, map[string]int64{
 		"allocation_mode=direct,namespace=tenant-a,phase=Pending": 1,
 		"allocation_mode=pool,namespace=tenant-a,phase=Succeed":   1,
 	}, intGaugePoints(t, &rm, batchSandboxCountMetricName))
@@ -113,7 +124,7 @@ func TestCapacityMetricsExposePoolAndBatchSandboxState(t *testing.T) {
 	require.Contains(t, collectionDuration, "")
 	require.GreaterOrEqual(t, collectionDuration[""], float64(0))
 
-	for _, name := range []string{poolPodsMetricName, batchSandboxCountMetricName, batchSandboxPodsMetricName} {
+	for _, name := range []string{poolPodsMetricName, poolCapacityMetricName, batchSandboxCountMetricName, batchSandboxPodsMetricName} {
 		for key := range intGaugePoints(t, &rm, name) {
 			require.NotContains(t, key, "sandbox_id")
 			require.NotContains(t, key, "pod_name")
@@ -164,6 +175,32 @@ func TestCapacityMetricsUseSchedulerEquivalentPodRequests(t *testing.T) {
 		"namespace=tenant-a,pool_name=warm,state=available": 268435456,
 		"namespace=tenant-a,pool_name=warm,state=total":     1476395008,
 	}, intGaugePoints(t, &rm, poolMemoryRequestsMetricName))
+}
+
+func TestPoolResourceCapacityExcludesFinishedPods(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
+
+	pool := &sandboxv1alpha1.Pool{
+		ObjectMeta: metav1.ObjectMeta{Name: "warm", Namespace: "tenant-a", UID: "warm-a"},
+		Status:     sandboxv1alpha1.PoolStatus{Total: 1, Available: 1, Updated: 1},
+	}
+	running := poolPod("running", "warm", true, "1", "1Gi")
+	evicted := poolPod("evicted", "warm", false, "4", "4Gi")
+	evicted.Status.Phase = corev1.PodFailed
+	evicted.Status.Reason = "Evicted"
+	// A completed pod can keep a stale Ready condition; it still holds no
+	// capacity.
+	succeeded := poolPod("succeeded", "warm", true, "8", "8Gi")
+	succeeded.Status.Phase = corev1.PodSucceeded
+	setPoolOwner(pool, running, evicted, succeeded)
+	client := capacityMetricsClient(scheme, pool, running, evicted, succeeded)
+
+	capacity, err := collectPoolCapacity(context.Background(), client, capacityAllocationReaderStub{}, pool)
+	require.NoError(t, err)
+	require.Equal(t, map[string]float64{"total": 1, "allocated": 0, "available": 1}, capacity.cpu)
+	require.Equal(t, map[string]int64{"total": 1073741824, "allocated": 0, "available": 1073741824}, capacity.memory)
 }
 
 func TestCapacityMetricsRunnerRequiresLeaderElection(t *testing.T) {

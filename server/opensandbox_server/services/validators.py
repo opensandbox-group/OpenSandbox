@@ -36,6 +36,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+RESERVED_METADATA_LABEL_PREFIXES = (
+    RESERVED_LABEL_PREFIX,
+    "batch-sandbox.sandbox.opensandbox.io/",
+)
+
 
 def ensure_entrypoint(entrypoint: Sequence[str]) -> None:
     if not entrypoint:
@@ -100,13 +105,17 @@ def ensure_metadata_labels(metadata: Optional[Dict[str, str]]) -> None:
     if not metadata:
         return
     for key, value in metadata.items():
-        if key.startswith(RESERVED_LABEL_PREFIX):
+        reserved_prefix = next(
+            (prefix for prefix in RESERVED_METADATA_LABEL_PREFIXES if key.startswith(prefix)),
+            None,
+        )
+        if reserved_prefix is not None:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
                     "code": SandboxErrorCodes.INVALID_METADATA_LABEL,
                     "message": (
-                        f"Metadata key '{key}' uses the reserved prefix '{RESERVED_LABEL_PREFIX}'. "
+                        f"Metadata key '{key}' uses the reserved prefix '{reserved_prefix}'. "
                         "Keys under this prefix are managed by the system and cannot be set via metadata."
                     ),
                 },
@@ -564,11 +573,13 @@ def ensure_egress_runtime_compatible(
     network_policy: Optional["NetworkPolicy"],
     secure_runtime: Optional["SecureRuntimeConfig"] = None,
     effective_runtime_class: Optional[str] = None,
+    *,
+    egress_required: bool = False,
 ) -> None:
     """
-    Reject network_policy when the secure runtime cannot run the egress sidecar.
+    Reject egress attachment when the secure runtime cannot run the egress sidecar.
     """
-    if not network_policy:
+    if not network_policy and not egress_required:
         return
     runtime_type = None
     if secure_runtime is not None and secure_runtime.type:
@@ -578,15 +589,23 @@ def ensure_egress_runtime_compatible(
     if not runtime_type:
         return
     if runtime_type in _GVISOR_NAT_INCOMPATIBLE_RUNTIMES:
+        if egress_required and not network_policy:
+            message = (
+                f"egress forward mode is not compatible with runtime '{runtime_type}': "
+                "gVisor does not support the nftables rules required by the egress sidecar. "
+                "Use a compatible runtime (e.g. kata)."
+            )
+        else:
+            message = (
+                f"networkPolicy is not compatible with runtime '{runtime_type}': "
+                f"gVisor does not support the nftables rules required by the egress sidecar. "
+                f"Use a compatible runtime (e.g. kata) or remove networkPolicy."
+            )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
                 "code": SandboxErrorCodes.INVALID_PARAMETER,
-                "message": (
-                    f"networkPolicy is not compatible with runtime '{runtime_type}': "
-                    f"gVisor does not support the nftables rules required by the egress sidecar. "
-                    f"Use a compatible runtime (e.g. kata) or remove networkPolicy."
-                ),
+                "message": message,
             },
         )
 
@@ -655,19 +674,53 @@ def ensure_volumes_valid(
             ensure_valid_ossfs_volume(volume.ossfs)
 
 
+def parse_metadata_query(
+    metadata: Optional[str],
+    *,
+    keep_empty: bool = False,
+) -> Optional[Dict[str, str]]:
+    """Parse URL-encoded metadata filter query string (`key=value&k2=v2`) into a dict."""
+    if not metadata:
+        return None
+    from urllib.parse import parse_qsl
+
+    try:
+        parsed = dict(parse_qsl(metadata, keep_blank_values=True, strict_parsing=True))
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "INVALID_METADATA_FORMAT",
+                "message": f"Invalid metadata format: {exc}",
+            },
+        ) from exc
+    if not parsed and not keep_empty:
+        return None
+    return parsed
+
+
 __all__ = [
+    "RESERVED_METADATA_LABEL_PREFIXES",
+    "calculate_expiration_or_raise",
+    "ensure_credential_proxy_configured",
+    "ensure_egress_configured",
+    "ensure_egress_runtime_compatible",
     "ensure_entrypoint",
     "ensure_future_expiration",
-    "ensure_valid_port",
-    "ensure_platform_valid",
     "ensure_metadata_labels",
-    "ensure_egress_configured",
-    "ensure_credential_proxy_configured",
-    "ensure_valid_volume_name",
-    "ensure_valid_mount_path",
-    "ensure_valid_sub_path",
+    "ensure_platform_valid",
+    "ensure_timeout_within_limit",
     "ensure_valid_host_path",
-    "ensure_valid_pvc_name",
+    "ensure_valid_mount_path",
     "ensure_valid_ossfs_volume",
+    "ensure_valid_port",
+    "ensure_valid_pvc_name",
+    "ensure_valid_sub_path",
+    "ensure_valid_volume_name",
     "ensure_volumes_valid",
+    "is_valid_label_key",
+    "is_valid_label_value",
+    "normalize_network_policy_action",
+    "normalize_network_policy_actions",
+    "parse_metadata_query",
 ]

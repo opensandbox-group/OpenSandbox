@@ -15,7 +15,11 @@
 package nftables
 
 import (
+	"cmp"
+	"encoding/binary"
+	"math/bits"
 	"net/netip"
+	"slices"
 	"sort"
 	"time"
 
@@ -42,14 +46,12 @@ type EstablishedPortDrop struct {
 // order, and MatchesFlow mirrors it:
 //
 //  1. infrastructure accepts (mark, loopback, DNS redirect, ::1, upstream proxy)
-//  2. dyn_allow_v4/v6 established accepts
-//  3. Deny*: destinations the new policy explicitly denies — dropped
-//     unconditionally, so an overlapping allow can never shield them
-//  4. Keep*: destinations the new policy still allows (static allows minus
-//     portless denies, surviving domain-lease IPs, port-scoped allows) plus
-//     the static allow sets — accepted
-//  5. Addrs/Prefixes/PortDrops: allows the change removed — dropped
-//  6. CatchAll ? blanket established drop : blanket established accept
+//  2. explicit Deny* withdrawals, ahead of dyn_allow_v4/v6 established accepts
+//     (on an ordinary carry, the DNS bypass also checks fresh-flow denies)
+//  3. Keep*: surviving keeps and static allows, plus eligible established-only
+//     DNS history on an ordinary carry
+//  4. Addrs/Prefixes/PortDrops: allows the change removed — dropped
+//  5. CatchAll ? blanket established drop : blanket established accept
 type EstablishedDrops struct {
 	DenyAddrs     []netip.Addr
 	DenyPrefixes  []netip.Prefix
@@ -63,6 +65,9 @@ type EstablishedDrops struct {
 	KeepAddrs    []netip.Addr
 	KeepPrefixes []netip.Prefix
 	KeepPorts    []EstablishedPortDrop
+
+	guardWholeDNS bool
+	wholeDNSKeeps map[netip.Addr]wholeDNSEstablishedKeep // established-only history
 }
 
 // Empty reports whether there is nothing to drop. Keep entries alone never
@@ -95,6 +100,10 @@ func (d EstablishedDrops) MatchesFlow(addr netip.Addr, dport int) bool {
 		return true
 	}
 	if targetsMatch(d.KeepAddrs, d.KeepPrefixes, d.KeepPorts, addr, dport) {
+		return false
+	}
+	keep := d.wholeDNSKeeps[addr]
+	if keep.ports.contains(dport) || dport == 0 && keep.other {
 		return false
 	}
 	if d.CatchAll {
@@ -148,30 +157,45 @@ func portDropCoversPort(pd EstablishedPortDrop, dport int) bool {
 	return false
 }
 
-// SnapshotResolvedDomains returns a copy of the DNS-learned address map the
-// manager currently tracks. Not part of the policy server's nftApplier
-// interface: production code snapshots under the manager lock inside
-// ApplyStaticComputingEstablishedDrops.
+// SnapshotResolvedDomains returns DNS addresses still eligible for renewal.
 func (m *Manager) SnapshotResolvedDomains() map[string][]netip.Addr {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.snapshotResolvedDomainsLocked()
+	renewable, _ := m.snapshotResolvedDomainsLocked(time.Time{})
+	return renewable
 }
 
-func (m *Manager) snapshotResolvedDomainsLocked() map[string][]netip.Addr {
-	out := make(map[string][]netip.Addr, len(m.domains))
+// A teardown snapshot uses all tracked history to identify revoked grants,
+// but only live leases can keep a connection. A zero liveAt returns only
+// the renewal view.
+func (m *Manager) snapshotResolvedDomainsLocked(liveAt time.Time) (history, live map[string][]netip.Addr) {
+	history = make(map[string][]netip.Addr, len(m.domains))
+	teardown := !liveAt.IsZero()
+	if teardown {
+		live = make(map[string][]netip.Addr, len(m.domains))
+	}
 	for domain, entry := range m.domains {
 		if entry == nil || len(entry.addresses) == 0 {
 			continue
 		}
-		addrs := make([]netip.Addr, 0, len(entry.addresses))
-		for addr := range entry.addresses {
-			addrs = append(addrs, addr)
+		var addrs []netip.Addr
+		for addr, lease := range entry.addresses {
+			if teardown || lease.renewable {
+				addrs = append(addrs, addr)
+			}
+			if teardown && lease.deadline().After(liveAt) {
+				live[domain] = append(live[domain], addr)
+			}
 		}
-		sort.Slice(addrs, func(i, j int) bool { return addrs[i].Compare(addrs[j]) < 0 })
-		out[domain] = addrs
+		if len(addrs) == 0 {
+			continue
+		}
+		if !teardown {
+			sort.Slice(addrs, func(i, j int) bool { return addrs[i].Compare(addrs[j]) < 0 })
+		}
+		history[domain] = addrs
 	}
-	return out
+	return history, live
 }
 
 // ComputeEstablishedDrops derives the teardown set for oldPol → newPol.
@@ -184,13 +208,19 @@ func (m *Manager) snapshotResolvedDomainsLocked() map[string][]netip.Addr {
 // denies, surviving domain-lease IPs, and port-scoped allows (including
 // port-only ones) — so a removed prefix can never cut a flow newPol permits.
 func ComputeEstablishedDrops(oldPol, newPol *policy.NetworkPolicy, priorDomains map[string][]netip.Addr) EstablishedDrops {
+	return computeEstablishedDrops(oldPol, newPol, priorDomains, priorDomains)
+}
+
+func computeEstablishedDrops(oldPol, newPol *policy.NetworkPolicy, priorDomains, liveDomains map[string][]netip.Addr) EstablishedDrops {
 	if newPol == nil {
 		newPol = policy.DefaultDenyPolicy()
 	}
+	portFilter := newTeardownPortFilter(newPol)
+	ipPolicy := portFilter.ips
 
 	// IPs still covered by a surviving domain lease (and not explicitly denied).
 	survivingDomainIPs := make(map[netip.Addr]struct{})
-	for domain, ips := range priorDomains {
+	for domain, ips := range liveDomains {
 		if newPol.Evaluate(domain) != policy.ActionAllow {
 			continue
 		}
@@ -199,7 +229,7 @@ func ComputeEstablishedDrops(oldPol, newPol *policy.NetworkPolicy, priorDomains 
 				continue
 			}
 			ip = ip.Unmap()
-			if ipExplicitlyDenied(newPol, ip) {
+			if ipPolicy.denies(ip) {
 				continue
 			}
 			survivingDomainIPs[ip] = struct{}{}
@@ -224,7 +254,7 @@ func ComputeEstablishedDrops(oldPol, newPol *policy.NetworkPolicy, priorDomains 
 			if _, keep := survivingDomainIPs[ip]; keep {
 				continue
 			}
-			if newPol.EvaluateIP(ip) == policy.ActionAllow {
+			if ipPolicy.allows(ip) {
 				continue
 			}
 			removedAddrs.add(ip)
@@ -246,7 +276,7 @@ func ComputeEstablishedDrops(oldPol, newPol *policy.NetworkPolicy, priorDomains 
 				if _, keep := survivingDomainIPs[ip]; keep {
 					continue
 				}
-				ports, ranges := portsNoLongerAllowed(newPol, ip, r.Ports, r.PortRanges)
+				ports, ranges := portFilter.portsNoLongerAllowed(ip, r.Ports, r.PortRanges)
 				if len(ports) == 0 && len(ranges) == 0 {
 					continue
 				}
@@ -256,7 +286,7 @@ func ComputeEstablishedDrops(oldPol, newPol *policy.NetworkPolicy, priorDomains 
 				if !pfx.IsValid() {
 					continue
 				}
-				if portsFullyAllowedOnPrefix(newPol, pfx, r.Ports, r.PortRanges) {
+				if portFilter.portsFullyAllowedOnPrefix(pfx, r.Ports, r.PortRanges) {
 					continue
 				}
 				out.PortDrops = append(out.PortDrops, EstablishedPortDrop{
@@ -279,7 +309,7 @@ func ComputeEstablishedDrops(oldPol, newPol *policy.NetworkPolicy, priorDomains 
 				}
 				removedAddrs.add(ip)
 			case looksLikeCIDR(r):
-				for _, removed := range removedPrefixParts(newPol, parseRulePrefix(r)) {
+				for _, removed := range removedPrefixParts(&ipPolicy, parseRulePrefix(r)) {
 					removedPrefixes.add(removed)
 				}
 			}
@@ -301,8 +331,7 @@ func ComputeEstablishedDrops(oldPol, newPol *policy.NetworkPolicy, priorDomains 
 			denyPrefixes.add(parseRulePrefix(r))
 		}
 	}
-	portDeny, portAllow := newPol.PortScopedRules()
-	for _, r := range portDeny {
+	for _, r := range portFilter.rawDeny {
 		if pd, ok := portDropFromScoped(r); ok {
 			out.DenyPortDrops = append(out.DenyPortDrops, pd)
 		}
@@ -322,29 +351,8 @@ func ComputeEstablishedDrops(oldPol, newPol *policy.NetworkPolicy, priorDomains 
 		keepAddrs.add(ip)
 	}
 	keepPrefixes := newPrefixSet()
-	denyPfx := portlessDenyPrefixes(newPol)
-	for _, r := range newPol.Egress {
-		if r.Action != policy.ActionAllow || len(r.Ports) > 0 || len(r.PortRanges) > 0 {
-			continue
-		}
-		var pfx netip.Prefix
-		if looksLikeIP(r) {
-			pfx = hostPrefix(parseRuleIP(r))
-		} else if looksLikeCIDR(r) {
-			pfx = parseRulePrefix(r).Masked()
-		}
-		if !pfx.IsValid() {
-			continue
-		}
-		for _, part := range prefixDiff(pfx, denyPfx) {
-			if part.IsSingleIP() {
-				keepAddrs.add(part.Addr())
-			} else {
-				keepPrefixes.add(part)
-			}
-		}
-	}
-	for _, r := range portAllow {
+	ipPolicy.addKeeps(keepAddrs, keepPrefixes)
+	for _, r := range portFilter.rawAllow {
 		if pd, ok := portDropFromScoped(r); ok {
 			out.KeepPorts = append(out.KeepPorts, pd)
 		}
@@ -357,28 +365,28 @@ func ComputeEstablishedDrops(oldPol, newPol *policy.NetworkPolicy, priorDomains 
 // stillRelevant returns the part of a previously applied teardown set that
 // must be re-emitted when p is applied without dropEstablished, so the next
 // full ruleset rebuild does not silently reopen flows a dropEstablished commit
-// closed. Destinations p allows again stop being dropped, and keeps accumulate
-// (p's allows plus the currently learned domain IPs) so a destination that was
-// allowed at any point after the commit is never torn down by a later plain
-// apply the caller did not opt in to.
-func (d EstablishedDrops) stillRelevant(p *policy.NetworkPolicy, learned []netip.Addr) EstablishedDrops {
+// closed. Keeps accumulate from static allows; DNS history is carried
+// separately so it cannot revive denied siblings.
+func (d EstablishedDrops) stillRelevant(p *policy.NetworkPolicy) EstablishedDrops {
 	if d.Empty() {
 		return EstablishedDrops{}
 	}
 	if p == nil {
 		p = policy.DefaultDenyPolicy()
 	}
+	portFilter := newTeardownPortFilter(p)
+	ipPolicy := portFilter.ips
 	var out EstablishedDrops
 
 	// Deny bucket: only what p still explicitly denies (it precedes keeps).
 	denyAddrs := newAddrSet()
 	for _, a := range d.DenyAddrs {
-		if ipExplicitlyDenied(p, a) {
+		if ipPolicy.denies(a) {
 			denyAddrs.add(a)
 		}
 	}
 	denyPrefixes := newPrefixSet()
-	curDeny := portlessDenyPrefixes(p)
+	curDeny := ipPolicy.deny
 	for _, old := range d.DenyPrefixes {
 		for _, cur := range curDeny {
 			if !old.Overlaps(cur) {
@@ -391,9 +399,8 @@ func (d EstablishedDrops) stillRelevant(p *policy.NetworkPolicy, learned []netip
 			}
 		}
 	}
-	portDeny, portAllow := p.PortScopedRules()
 	for _, old := range d.DenyPortDrops {
-		for _, r := range portDeny {
+		for _, r := range portFilter.rawDeny {
 			if cur, ok := portDropFromScoped(r); ok && samePortDrop(old, cur) {
 				out.DenyPortDrops = append(out.DenyPortDrops, old)
 				break
@@ -413,19 +420,19 @@ func (d EstablishedDrops) stillRelevant(p *policy.NetworkPolicy, learned []netip
 	}
 	removedPrefixes := newPrefixSet()
 	for _, pfx := range d.Prefixes {
-		for _, part := range removedPrefixParts(p, pfx) {
+		for _, part := range removedPrefixParts(&ipPolicy, pfx) {
 			removedPrefixes.add(part)
 		}
 	}
 	for _, pd := range d.PortDrops {
 		switch {
 		case pd.Addr.IsValid():
-			ports, ranges := portsNoLongerAllowed(p, pd.Addr, pd.Ports, pd.Ranges)
+			ports, ranges := portFilter.portsNoLongerAllowed(pd.Addr, pd.Ports, pd.Ranges)
 			if len(ports) > 0 || len(ranges) > 0 {
 				out.PortDrops = append(out.PortDrops, EstablishedPortDrop{Addr: pd.Addr, Ports: ports, Ranges: ranges})
 			}
 		case pd.Prefix.IsValid():
-			if !portsFullyAllowedOnPrefix(p, pd.Prefix, pd.Ports, pd.Ranges) {
+			if !portFilter.portsFullyAllowedOnPrefix(pd.Prefix, pd.Ports, pd.Ranges) {
 				out.PortDrops = append(out.PortDrops, pd)
 			}
 		}
@@ -438,29 +445,20 @@ func (d EstablishedDrops) stillRelevant(p *policy.NetworkPolicy, learned []netip
 		return EstablishedDrops{}
 	}
 
-	// Keeps accumulate: previous keeps ∪ p's allows ∪ learned domain IPs.
-	fresh := ComputeEstablishedDrops(nil, p, nil)
+	// Keeps accumulate: previous keeps ∪ p's static allows.
 	keepAddrs := newAddrSet()
 	for _, a := range d.KeepAddrs {
-		keepAddrs.add(a)
-	}
-	for _, a := range fresh.KeepAddrs {
-		keepAddrs.add(a)
-	}
-	for _, a := range learned {
 		keepAddrs.add(a)
 	}
 	keepPrefixes := newPrefixSet()
 	for _, pfx := range d.KeepPrefixes {
 		keepPrefixes.add(pfx)
 	}
-	for _, pfx := range fresh.KeepPrefixes {
-		keepPrefixes.add(pfx)
-	}
+	ipPolicy.addKeeps(keepAddrs, keepPrefixes)
 	out.KeepAddrs = keepAddrs.sorted()
 	out.KeepPrefixes = keepPrefixes.sorted()
 	out.KeepPorts = append([]EstablishedPortDrop(nil), d.KeepPorts...)
-	for _, r := range portAllow {
+	for _, r := range portFilter.rawAllow {
 		cur, ok := portDropFromScoped(r)
 		if !ok {
 			continue
@@ -475,6 +473,11 @@ func (d EstablishedDrops) stillRelevant(p *policy.NetworkPolicy, learned []netip
 		if !dup {
 			out.KeepPorts = append(out.KeepPorts, cur)
 		}
+	}
+	if out.CatchAll || len(out.Addrs)+len(out.Prefixes)+len(out.PortDrops) != 0 {
+		out.guardWholeDNS = true
+		// Borrow the confirmed history; static planning projects it before writing.
+		out.wholeDNSKeeps = d.wholeDNSKeeps
 	}
 	return out
 }
@@ -518,41 +521,98 @@ func samePortDrop(a, b EstablishedPortDrop) bool {
 	return true
 }
 
-// ipExplicitlyDenied reports whether a portless IP/CIDR deny rule covers ip.
-func ipExplicitlyDenied(p *policy.NetworkPolicy, ip netip.Addr) bool {
-	if p == nil || !ip.IsValid() {
-		return false
-	}
-	ip = ip.Unmap()
-	for _, pfx := range portlessDenyPrefixes(p) {
-		if pfx.Contains(ip) {
-			return true
-		}
-	}
-	return false
+// Reuse the legacy portless rule prefixes for explicit denies and keep
+// construction. Address admission still uses the policy's typed EvaluateIP.
+type portlessIPPolicy struct {
+	allow         []teardownSelector
+	deny          []netip.Prefix
+	denyV4        []v4Span // sorted, merged, non-adjacent
+	denyV6        []v6Span // sorted, merged, non-adjacent
+	effAllowReady bool
+	effAllowV4    []v4Span // sorted, merged unzoned allow minus deny
+	effAllowV6    []v6Span // sorted, merged unzoned allow minus deny
+	policy        *policy.NetworkPolicy
 }
 
-// portlessDenyPrefixes returns newPol's portless IP/CIDR deny rules as prefixes.
-func portlessDenyPrefixes(p *policy.NetworkPolicy) []netip.Prefix {
+func compilePortlessIPPolicy(p *policy.NetworkPolicy) portlessIPPolicy {
 	if p == nil {
-		return nil
+		return portlessIPPolicy{}
 	}
-	var out []netip.Prefix
+	view := portlessIPPolicy{policy: p}
 	for _, r := range p.Egress {
-		if r.Action != policy.ActionDeny || len(r.Ports) > 0 || len(r.PortRanges) > 0 {
+		if len(r.Ports)+len(r.PortRanges) != 0 {
 			continue
 		}
-		if looksLikeIP(r) {
-			if pfx := hostPrefix(parseRuleIP(r)); pfx.IsValid() {
-				out = append(out, pfx)
-			}
-		} else if looksLikeCIDR(r) {
-			if pfx := parseRulePrefix(r); pfx.IsValid() {
-				out = append(out, pfx.Masked())
+		if s := teardownSelectorFor(r.Target); s.prefix.IsValid() {
+			switch r.Action {
+			case policy.ActionAllow:
+				view.allow = append(view.allow, s)
+			case policy.ActionDeny:
+				view.deny = append(view.deny, s.prefix)
+				if s.prefix.Addr().Is4() {
+					view.denyV4 = append(view.denyV4, v4SpanFor(s.prefix))
+				} else {
+					view.denyV6 = append(view.denyV6, v6SpanFor(s.prefix))
+				}
 			}
 		}
 	}
-	return out
+	view.denyV4 = mergeV4Spans(view.denyV4)
+	view.denyV6 = mergeV6Spans(view.denyV6)
+	return view
+}
+
+func (p portlessIPPolicy) denies(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.Zone() != "" {
+		return false
+	}
+	if addr.Is4() {
+		return v4SpansContain(p.denyV4, u32FromAddr(addr))
+	}
+	return v6SpansContain(p.denyV6, u128FromAddr(addr))
+}
+
+func (p *portlessIPPolicy) ensureEffectiveAllows() {
+	if p.effAllowReady {
+		return
+	}
+	p.effAllowReady = true
+	var rawV4 []v4Span
+	var rawV6 []v6Span
+	for _, s := range p.allow {
+		// Match oldPfx.Contains(s.literal): zoned IPv6 literals are never
+		// contained in an unzoned CIDR prefix and must not carve exceptions.
+		if s.literal.IsValid() && s.literal.Zone() != "" {
+			continue
+		}
+		if s.prefix.Addr().Is4() {
+			rawV4 = append(rawV4, v4SpanFor(s.prefix))
+		} else {
+			rawV6 = append(rawV6, v6SpanFor(s.prefix))
+		}
+	}
+	p.effAllowV4 = subtractV4Spans(mergeV4Spans(rawV4), p.denyV4)
+	p.effAllowV6 = subtractV6Spans(mergeV6Spans(rawV6), p.denyV6)
+}
+
+func (p portlessIPPolicy) allows(addr netip.Addr) bool {
+	return p.policy.EvaluateIP(addr) == policy.ActionAllow
+}
+
+func (p portlessIPPolicy) addKeeps(addrs *addrSet, prefixes *prefixSet) {
+	for _, allowed := range p.allow {
+		for _, part := range diffPrefixAgainstSpans(allowed.prefix, p.denyV4, p.denyV6) {
+			if part.IsSingleIP() {
+				addrs.add(part.Addr())
+			} else {
+				prefixes.add(part)
+			}
+		}
+	}
 }
 
 func hostPrefix(ip netip.Addr) netip.Prefix {
@@ -644,7 +704,7 @@ func parseRulePrefix(r policy.EgressRule) netip.Prefix {
 // removedPrefixParts returns the portions of oldPfx that newPol no longer
 // allows portlessly. When a retained allow covers only a subnet, the
 // complementary prefixes are returned instead of the whole old range.
-func removedPrefixParts(newPol *policy.NetworkPolicy, oldPfx netip.Prefix) []netip.Prefix {
+func removedPrefixParts(ipPolicy *portlessIPPolicy, oldPfx netip.Prefix) []netip.Prefix {
 	if !oldPfx.IsValid() {
 		return nil
 	}
@@ -652,191 +712,410 @@ func removedPrefixParts(newPol *policy.NetworkPolicy, oldPfx netip.Prefix) []net
 	// Under a default-allow new policy only the explicit portless denies stop
 	// traffic, and those already land in the Deny bucket; nothing else in the
 	// old range belongs in the removed bucket.
-	if newPol != nil && newPol.DefaultAction == policy.ActionAllow {
+	if ipPolicy.policy != nil && ipPolicy.policy.DefaultAction == policy.ActionAllow {
 		return nil
 	}
-	if prefixFullyAllowedPortless(newPol, oldPfx) {
-		return nil
-	}
-	keepers := overlappingPortlessAllows(newPol, oldPfx)
-	if len(keepers) == 0 {
-		return []netip.Prefix{oldPfx}
-	}
-	return prefixDiff(oldPfx, keepers)
+	ipPolicy.ensureEffectiveAllows()
+	return diffPrefixAgainstSpans(oldPfx, ipPolicy.effAllowV4, ipPolicy.effAllowV6)
 }
 
-func prefixFullyAllowedPortless(newPol *policy.NetworkPolicy, pfx netip.Prefix) bool {
-	if newPol == nil || !pfx.IsValid() {
-		return false
-	}
-	if newPol.EvaluateIP(pfx.Addr()) != policy.ActionAllow {
-		return false
-	}
-	for _, deny := range portlessDenyPrefixes(newPol) {
-		if deny.Overlaps(pfx) {
-			return false
-		}
-	}
-	last := lastAddr(pfx)
-	if last.IsValid() && last != pfx.Addr() && newPol.EvaluateIP(last) != policy.ActionAllow {
-		return false
-	}
-	return true
-}
-
-// overlappingPortlessAllows returns newPol's portless allows inside/overlapping
-// oldPfx, minus newPol's portless denies (a deny inside a retained allow is not
-// retained).
-func overlappingPortlessAllows(newPol *policy.NetworkPolicy, oldPfx netip.Prefix) []netip.Prefix {
-	if newPol == nil {
-		return nil
-	}
-	denies := portlessDenyPrefixes(newPol)
-	var allows []netip.Prefix
-	for _, a := range rawOverlappingPortlessAllows(newPol, oldPfx) {
-		allows = append(allows, prefixDiff(a, denies)...)
-	}
-	return allows
-}
-
-func rawOverlappingPortlessAllows(newPol *policy.NetworkPolicy, oldPfx netip.Prefix) []netip.Prefix {
-	var out []netip.Prefix
-	for _, r := range newPol.Egress {
-		if r.Action != policy.ActionAllow || len(r.Ports) > 0 || len(r.PortRanges) > 0 {
-			continue
-		}
-		if looksLikeIP(r) {
-			ip := parseRuleIP(r)
-			if ip.IsValid() && oldPfx.Contains(ip) {
-				bits := 32
-				if ip.Is6() {
-					bits = 128
-				}
-				p, err := ip.Prefix(bits)
-				if err == nil {
-					out = append(out, p)
-				}
-			}
-			continue
-		}
-		if looksLikeCIDR(r) {
-			pfx := parseRulePrefix(r).Masked()
-			if pfx.IsValid() && prefixesOverlap(oldPfx, pfx) {
-				out = append(out, pfx)
-			}
-		}
-	}
-	return out
-}
-
-func prefixesOverlap(a, b netip.Prefix) bool {
-	if !a.IsValid() || !b.IsValid() {
-		return false
-	}
-	return a.Overlaps(b)
-}
-
-// prefixDiff returns the parts of whole not covered by any keeper.
+// prefixDiff returns the maximal aligned prefixes of whole not covered by any
+// keeper, in ascending numerical order. Sorting and sweeping closed integer
+// ranges avoids the O(K^2 * W) fragmentation of subtracting keepers one by one.
 func prefixDiff(whole netip.Prefix, keepers []netip.Prefix) []netip.Prefix {
-	remaining := []netip.Prefix{whole.Masked()}
-	for _, k := range keepers {
-		if !k.IsValid() {
-			continue
-		}
-		k = k.Masked()
-		var next []netip.Prefix
-		for _, r := range remaining {
-			next = append(next, excludePrefix(r, k)...)
-		}
-		remaining = next
-		if len(remaining) == 0 {
-			break
-		}
-	}
-	return remaining
-}
-
-// excludePrefix returns the parts of whole that are not inside exclude.
-func excludePrefix(whole, exclude netip.Prefix) []netip.Prefix {
 	if !whole.IsValid() {
 		return nil
 	}
 	whole = whole.Masked()
-	if !exclude.IsValid() || !whole.Overlaps(exclude) {
+	if len(keepers) == 0 {
 		return []netip.Prefix{whole}
 	}
-	exclude = exclude.Masked()
-	// exclude covers whole entirely.
-	if exclude.Bits() <= whole.Bits() && exclude.Contains(whole.Addr()) {
-		return nil
+	if whole.Addr().Is4() {
+		w := v4SpanFor(whole)
+		var spans []v4Span
+		for _, k := range keepers {
+			if !k.IsValid() || !k.Addr().Is4() {
+				continue
+			}
+			s := v4SpanFor(k)
+			if s.hi < w.lo || s.lo > w.hi {
+				continue
+			}
+			s.lo = max(s.lo, w.lo)
+			s.hi = min(s.hi, w.hi)
+			if s.lo == w.lo && s.hi == w.hi {
+				return nil
+			}
+			spans = append(spans, s)
+		}
+		if len(spans) == 0 {
+			return []netip.Prefix{whole}
+		}
+		slices.SortFunc(spans, func(a, b v4Span) int { return cmp.Compare(a.lo, b.lo) })
+		return emitV4PrefixGaps(w, spans)
 	}
-	// whole is more specific than exclude and contained → fully excluded.
-	if whole.Bits() >= exclude.Bits() && exclude.Contains(whole.Addr()) {
-		return nil
-	}
-	// Bisect whole and recurse until exclude can be carved out.
-	if whole.Bits() >= bitLen(whole) {
-		if exclude.Contains(whole.Addr()) {
+	w := v6SpanFor(whole)
+	var spans []v6Span
+	for _, k := range keepers {
+		if !k.IsValid() || k.Addr().Is4() {
+			continue
+		}
+		s := v6SpanFor(k)
+		if s.hi.cmp(w.lo) < 0 || s.lo.cmp(w.hi) > 0 {
+			continue
+		}
+		if s.lo.cmp(w.lo) < 0 {
+			s.lo = w.lo
+		}
+		if s.hi.cmp(w.hi) > 0 {
+			s.hi = w.hi
+		}
+		if s.lo == w.lo && s.hi == w.hi {
 			return nil
 		}
+		spans = append(spans, s)
+	}
+	if len(spans) == 0 {
 		return []netip.Prefix{whole}
 	}
-	left, right := splitPrefix(whole)
-	var out []netip.Prefix
-	out = append(out, excludePrefix(left, exclude)...)
-	out = append(out, excludePrefix(right, exclude)...)
+	slices.SortFunc(spans, func(a, b v6Span) int { return a.lo.cmp(b.lo) })
+	return emitV6PrefixGaps(w, spans)
+}
+
+func diffPrefixAgainstSpans(whole netip.Prefix, v4 []v4Span, v6 []v6Span) []netip.Prefix {
+	if !whole.IsValid() {
+		return nil
+	}
+	whole = whole.Masked()
+	if whole.Addr().Is4() {
+		w := v4SpanFor(whole)
+		i := firstV4EndingAtOrAfter(v4, w.lo)
+		if i == len(v4) || v4[i].lo > w.hi {
+			return []netip.Prefix{whole}
+		}
+		if v4[i].lo <= w.lo && v4[i].hi >= w.hi {
+			return nil
+		}
+		return emitV4PrefixGaps(w, v4[i:])
+	}
+	w := v6SpanFor(whole)
+	i := firstV6EndingAtOrAfter(v6, w.lo)
+	if i == len(v6) || v6[i].lo.cmp(w.hi) > 0 {
+		return []netip.Prefix{whole}
+	}
+	if v6[i].lo.cmp(w.lo) <= 0 && v6[i].hi.cmp(w.hi) >= 0 {
+		return nil
+	}
+	return emitV6PrefixGaps(w, v6[i:])
+}
+
+type v4Span struct {
+	lo, hi uint32
+}
+
+func u32FromAddr(a netip.Addr) uint32 {
+	b := a.As4()
+	return binary.BigEndian.Uint32(b[:])
+}
+
+func v4SpanFor(p netip.Prefix) v4Span {
+	p = p.Masked()
+	lo := u32FromAddr(p.Addr())
+	return v4Span{lo: lo, hi: lo | (^uint32(0) >> p.Bits())}
+}
+
+func mergeV4Spans(spans []v4Span) []v4Span {
+	if len(spans) <= 1 {
+		return spans
+	}
+	slices.SortFunc(spans, func(a, b v4Span) int { return cmp.Compare(a.lo, b.lo) })
+	out := spans[:1]
+	for _, s := range spans[1:] {
+		last := &out[len(out)-1]
+		if last.hi == ^uint32(0) || s.lo <= last.hi+1 {
+			last.hi = max(last.hi, s.hi)
+		} else {
+			out = append(out, s)
+		}
+	}
 	return out
 }
 
-func bitLen(p netip.Prefix) int {
-	if p.Addr().Is4() {
-		return 32
-	}
-	return 128
+func firstV4EndingAtOrAfter(spans []v4Span, x uint32) int {
+	i, _ := slices.BinarySearchFunc(spans, x, func(s v4Span, target uint32) int {
+		return cmp.Compare(s.hi, target)
+	})
+	return i
 }
 
-func splitPrefix(p netip.Prefix) (netip.Prefix, netip.Prefix) {
-	bits := p.Bits() + 1
-	addr := p.Addr()
-	left, err := addr.Prefix(bits)
-	if err != nil {
-		return p, netip.Prefix{}
-	}
-	left = left.Masked()
-	// Flip the bit that distinguishes the two halves.
-	rightAddr := setHostBit(addr, bits)
-	right, err := rightAddr.Prefix(bits)
-	if err != nil {
-		return left, netip.Prefix{}
-	}
-	return left, right.Masked()
+func v4SpansContain(spans []v4Span, x uint32) bool {
+	i := firstV4EndingAtOrAfter(spans, x)
+	return i < len(spans) && spans[i].lo <= x
 }
 
-func setHostBit(addr netip.Addr, bitIndexAfterMSB int) netip.Addr {
-	// bitIndexAfterMSB is the new prefix length (1..bitLen); the bit at
-	// position (bitIndexAfterMSB-1) from the MSB is the one that splits the
-	// parent prefix into left (0) and right (1).
-	if addr.Is4() {
+func subtractV4Spans(allows, denies []v4Span) []v4Span {
+	if len(allows) == 0 || len(denies) == 0 {
+		return allows
+	}
+	var out []v4Span
+	j := firstV4EndingAtOrAfter(denies, allows[0].lo)
+	for _, a := range allows {
+		for j < len(denies) && denies[j].hi < a.lo {
+			j++
+		}
+		cur := a.lo
+		exhausted := false
+		for j < len(denies) && denies[j].lo <= a.hi {
+			if denies[j].lo > cur {
+				out = append(out, v4Span{lo: cur, hi: denies[j].lo - 1})
+			}
+			if denies[j].hi >= a.hi {
+				exhausted = true
+				break
+			}
+			cur = denies[j].hi + 1
+			j++
+		}
+		if !exhausted {
+			out = append(out, v4Span{lo: cur, hi: a.hi})
+		}
+	}
+	return out
+}
+
+func emitV4PrefixGaps(w v4Span, sorted []v4Span) []netip.Prefix {
+	var out []netip.Prefix
+	cur := w.lo
+	for _, iv := range sorted {
+		if iv.lo > w.hi {
+			break
+		}
+		if iv.hi < cur {
+			continue
+		}
+		if iv.lo > cur {
+			out = appendV4RangePrefixes(out, cur, iv.lo-1)
+		}
+		if iv.hi >= w.hi {
+			return out
+		}
+		cur = iv.hi + 1
+	}
+	return appendV4RangePrefixes(out, cur, w.hi)
+}
+
+func appendV4RangePrefixes(out []netip.Prefix, lo, hi uint32) []netip.Prefix {
+	for {
+		tz := bits.TrailingZeros32(lo)
+		rem := hi - lo
+		maxHost := 32
+		if rem != ^uint32(0) {
+			maxHost = bits.Len32(rem+1) - 1
+		}
+		prefixBits := 32 - min(tz, maxHost)
 		var b [4]byte
-		copy(b[:], addr.AsSlice())
-		bit := bitIndexAfterMSB - 1 // 0..31
-		b[bit/8] |= 1 << (7 - uint(bit%8))
-		return netip.AddrFrom4(b)
+		binary.BigEndian.PutUint32(b[:], lo)
+		out = append(out, netip.PrefixFrom(netip.AddrFrom4(b), prefixBits))
+		blockEnd := lo | (^uint32(0) >> prefixBits)
+		if blockEnd >= hi {
+			return out
+		}
+		lo = blockEnd + 1
 	}
+}
+
+type u128 struct {
+	hi, lo uint64
+}
+
+type v6Span struct {
+	lo, hi u128
+}
+
+func u128FromAddr(a netip.Addr) u128 {
+	b := a.As16()
+	return u128{
+		hi: binary.BigEndian.Uint64(b[:8]),
+		lo: binary.BigEndian.Uint64(b[8:]),
+	}
+}
+
+func (u u128) addr() netip.Addr {
 	var b [16]byte
-	copy(b[:], addr.AsSlice())
-	bit := bitIndexAfterMSB - 1 // 0..127
-	b[bit/8] |= 1 << (7 - uint(bit%8))
+	binary.BigEndian.PutUint64(b[:8], u.hi)
+	binary.BigEndian.PutUint64(b[8:], u.lo)
 	return netip.AddrFrom16(b)
+}
+
+func (u u128) cmp(o u128) int {
+	if c := cmp.Compare(u.hi, o.hi); c != 0 {
+		return c
+	}
+	return cmp.Compare(u.lo, o.lo)
+}
+
+func (u u128) isMax() bool {
+	return u.hi == ^uint64(0) && u.lo == ^uint64(0)
+}
+
+func (u u128) add1() u128 {
+	lo, carry := bits.Add64(u.lo, 1, 0)
+	return u128{hi: u.hi + carry, lo: lo}
+}
+
+func (u u128) sub1() u128 {
+	lo, borrow := bits.Sub64(u.lo, 1, 0)
+	return u128{hi: u.hi - borrow, lo: lo}
+}
+
+func (u u128) sub(o u128) u128 {
+	lo, borrow := bits.Sub64(u.lo, o.lo, 0)
+	return u128{hi: u.hi - o.hi - borrow, lo: lo}
+}
+
+func (u u128) trailingZeros() int {
+	if u.lo != 0 {
+		return bits.TrailingZeros64(u.lo)
+	}
+	return 64 + bits.TrailingZeros64(u.hi)
+}
+
+func (u u128) bitLen() int {
+	if u.hi != 0 {
+		return 64 + bits.Len64(u.hi)
+	}
+	return bits.Len64(u.lo)
+}
+
+func v6HostMask(prefixBits int) u128 {
+	if prefixBits == 0 {
+		return u128{hi: ^uint64(0), lo: ^uint64(0)}
+	}
+	if prefixBits < 64 {
+		return u128{hi: ^uint64(0) >> prefixBits, lo: ^uint64(0)}
+	}
+	return u128{hi: 0, lo: ^uint64(0) >> (prefixBits - 64)}
+}
+
+func v6SpanFor(p netip.Prefix) v6Span {
+	p = p.Masked()
+	lo := u128FromAddr(p.Addr())
+	m := v6HostMask(p.Bits())
+	return v6Span{lo: lo, hi: u128{hi: lo.hi | m.hi, lo: lo.lo | m.lo}}
+}
+
+func mergeV6Spans(spans []v6Span) []v6Span {
+	if len(spans) <= 1 {
+		return spans
+	}
+	slices.SortFunc(spans, func(a, b v6Span) int { return a.lo.cmp(b.lo) })
+	out := spans[:1]
+	for _, s := range spans[1:] {
+		last := &out[len(out)-1]
+		if last.hi.isMax() || s.lo.cmp(last.hi.add1()) <= 0 {
+			if s.hi.cmp(last.hi) > 0 {
+				last.hi = s.hi
+			}
+		} else {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func firstV6EndingAtOrAfter(spans []v6Span, x u128) int {
+	i, _ := slices.BinarySearchFunc(spans, x, func(s v6Span, target u128) int {
+		return s.hi.cmp(target)
+	})
+	return i
+}
+
+func v6SpansContain(spans []v6Span, x u128) bool {
+	i := firstV6EndingAtOrAfter(spans, x)
+	return i < len(spans) && spans[i].lo.cmp(x) <= 0
+}
+
+func subtractV6Spans(allows, denies []v6Span) []v6Span {
+	if len(allows) == 0 || len(denies) == 0 {
+		return allows
+	}
+	var out []v6Span
+	j := firstV6EndingAtOrAfter(denies, allows[0].lo)
+	for _, a := range allows {
+		for j < len(denies) && denies[j].hi.cmp(a.lo) < 0 {
+			j++
+		}
+		cur := a.lo
+		exhausted := false
+		for j < len(denies) && denies[j].lo.cmp(a.hi) <= 0 {
+			if denies[j].lo.cmp(cur) > 0 {
+				out = append(out, v6Span{lo: cur, hi: denies[j].lo.sub1()})
+			}
+			if denies[j].hi.cmp(a.hi) >= 0 {
+				exhausted = true
+				break
+			}
+			cur = denies[j].hi.add1()
+			j++
+		}
+		if !exhausted {
+			out = append(out, v6Span{lo: cur, hi: a.hi})
+		}
+	}
+	return out
+}
+
+func emitV6PrefixGaps(w v6Span, sorted []v6Span) []netip.Prefix {
+	var out []netip.Prefix
+	cur := w.lo
+	for _, iv := range sorted {
+		if iv.lo.cmp(w.hi) > 0 {
+			break
+		}
+		if iv.hi.cmp(cur) < 0 {
+			continue
+		}
+		if iv.lo.cmp(cur) > 0 {
+			out = appendV6RangePrefixes(out, cur, iv.lo.sub1())
+		}
+		if iv.hi.cmp(w.hi) >= 0 {
+			return out
+		}
+		cur = iv.hi.add1()
+	}
+	return appendV6RangePrefixes(out, cur, w.hi)
+}
+
+func appendV6RangePrefixes(out []netip.Prefix, lo, hi u128) []netip.Prefix {
+	for {
+		tz := lo.trailingZeros()
+		rem := hi.sub(lo)
+		maxHost := 128
+		if !rem.isMax() {
+			maxHost = rem.add1().bitLen() - 1
+		}
+		prefixBits := 128 - min(tz, maxHost)
+		out = append(out, netip.PrefixFrom(lo.addr(), prefixBits))
+		m := v6HostMask(prefixBits)
+		blockEnd := u128{hi: lo.hi | m.hi, lo: lo.lo | m.lo}
+		if blockEnd.cmp(hi) >= 0 {
+			return out
+		}
+		lo = blockEnd.add1()
+	}
 }
 
 // portsNoLongerAllowed returns the subset of ports/ranges that newPol no
 // longer admits for new TCP dials to addr, evaluated in chain order (port
 // deny, plain deny, port allow, plain allow, default).
-func portsNoLongerAllowed(newPol *policy.NetworkPolicy, addr netip.Addr, ports []int, ranges []policy.PortRange) ([]int, []policy.PortRange) {
+func (f *teardownPortFilter) portsNoLongerAllowed(addr netip.Addr, ports []int, ranges []policy.PortRange) ([]int, []policy.PortRange) {
+	if len(ports)+len(ranges) == 0 {
+		return nil, nil
+	}
+	denied := f.deniedWindow(addr, tcpRuleSpans(ports, ranges))
 	var outPorts []int
 	for _, p := range ports {
-		if !tcpPortAllowed(newPol, addr, p) {
+		if p < 1 || p > 65535 || denied.contains(p) {
 			outPorts = append(outPorts, p)
 		}
 	}
@@ -845,13 +1124,13 @@ func portsNoLongerAllowed(newPol *policy.NetworkPolicy, addr netip.Addr, ports [
 		// Expand small ranges into the ports still denied; for large floor
 		// ranges keep the whole range if any boundary port is denied.
 		if r.Hi-r.Lo > 64 {
-			if !tcpRangeAllowed(newPol, addr, r) {
+			if tail := denied.from(r.Lo); r.Lo < 1 || r.Hi > 65535 || len(tail) != 0 && tail[0].Lo <= r.Hi {
 				outRanges = append(outRanges, r)
 			}
 			continue
 		}
 		for p := r.Lo; p <= r.Hi; p++ {
-			if !tcpPortAllowed(newPol, addr, p) {
+			if p < 1 || p > 65535 || denied.contains(p) {
 				outPorts = append(outPorts, p)
 			}
 		}
@@ -859,31 +1138,7 @@ func portsNoLongerAllowed(newPol *policy.NetworkPolicy, addr netip.Addr, ports [
 	return outPorts, outRanges
 }
 
-// tcpRangeAllowed samples a large range at its bounds and at every port-scoped
-// rule boundary that falls inside it, which is where the verdict can change.
-func tcpRangeAllowed(newPol *policy.NetworkPolicy, addr netip.Addr, r policy.PortRange) bool {
-	samples := []int{r.Lo, r.Hi}
-	deny, allow := newPol.PortScopedRules()
-	for _, rule := range append(append([]policy.PortScopedRule(nil), deny...), allow...) {
-		for _, p := range rule.Ports {
-			samples = append(samples, p, p-1, p+1)
-		}
-		for _, rg := range rule.Ranges {
-			samples = append(samples, rg.Lo, rg.Hi, rg.Lo-1, rg.Hi+1)
-		}
-	}
-	for _, p := range samples {
-		if p < r.Lo || p > r.Hi {
-			continue
-		}
-		if !tcpPortAllowed(newPol, addr, p) {
-			return false
-		}
-	}
-	return true
-}
-
-func portsFullyAllowedOnPrefix(newPol *policy.NetworkPolicy, pfx netip.Prefix, ports []int, ranges []policy.PortRange) bool {
+func (f *teardownPortFilter) portsFullyAllowedOnPrefix(pfx netip.Prefix, ports []int, ranges []policy.PortRange) bool {
 	// Sample the network and last address plus every rule target inside the
 	// prefix (where the verdict can differ); if all still allow every listed
 	// port, treat the port-scoped allow as retained for the whole prefix.
@@ -892,84 +1147,35 @@ func portsFullyAllowedOnPrefix(newPol *policy.NetworkPolicy, pfx netip.Prefix, p
 	if last := lastAddr(pfx); last.IsValid() && last != pfx.Addr() {
 		samples = append(samples, last)
 	}
-	if newPol != nil {
-		for _, r := range newPol.Egress {
-			var t netip.Prefix
-			if looksLikeIP(r) {
-				t = hostPrefix(parseRuleIP(r))
-			} else if looksLikeCIDR(r) {
-				t = parseRulePrefix(r).Masked()
-			}
+	if f.policy != nil {
+		for _, r := range f.policy.Egress {
+			t := tcpPrefix(r.Target)
 			if t.IsValid() && t.Overlaps(pfx) {
-				if pfx.Contains(t.Addr()) {
-					samples = append(samples, t.Addr())
+				// Sample both each overlapping rule's interior endpoints and the
+				// adjacent addresses outside it so gaps between non-contiguous
+				// retained subnets are always probed.
+				if first := t.Addr(); pfx.Contains(first) {
+					samples = append(samples, first)
+					if prev := first.Prev(); pfx.Contains(prev) {
+						samples = append(samples, prev)
+					}
 				}
-				if l := lastAddr(t); pfx.Contains(l) {
-					samples = append(samples, l)
+				if last := lastAddr(t); pfx.Contains(last) {
+					samples = append(samples, last)
+					if next := last.Next(); pfx.Contains(next) {
+						samples = append(samples, next)
+					}
 				}
 			}
 		}
 	}
 	for _, addr := range samples {
-		leftPorts, leftRanges := portsNoLongerAllowed(newPol, addr, ports, ranges)
+		leftPorts, leftRanges := f.portsNoLongerAllowed(addr, ports, ranges)
 		if len(leftPorts) > 0 || len(leftRanges) > 0 {
 			return false
 		}
 	}
 	return true
-}
-
-// tcpPortAllowed mirrors the egress chain for a new TCP dial to addr:port:
-// port-scoped deny, plain deny set, port-scoped allow, plain allow set, then
-// the chain default. A portless allow therefore never overrides a port-scoped
-// deny (e.g. allow 1.2.3.4 + deny ports [8080] still denies :8080).
-func tcpPortAllowed(newPol *policy.NetworkPolicy, addr netip.Addr, port int) bool {
-	if newPol == nil || !addr.IsValid() || port < 1 || port > 65535 {
-		return false
-	}
-	addr = addr.Unmap()
-	deny, allow := newPol.PortScopedRules()
-	for _, r := range deny {
-		if portScopedMatches(r, addr, port) {
-			return false
-		}
-	}
-	if ipExplicitlyDenied(newPol, addr) {
-		return false
-	}
-	for _, r := range allow {
-		if portScopedMatches(r, addr, port) {
-			return true
-		}
-	}
-	return newPol.EvaluateIP(addr) == policy.ActionAllow
-}
-
-func portScopedMatches(r policy.PortScopedRule, addr netip.Addr, port int) bool {
-	if r.Target != "" {
-		if pfx, err := netip.ParsePrefix(r.Target); err == nil {
-			if !pfx.Contains(addr) {
-				return false
-			}
-		} else if ip, err := netip.ParseAddr(r.Target); err == nil {
-			if ip.Unmap() != addr {
-				return false
-			}
-		} else {
-			return false
-		}
-	}
-	for _, p := range r.Ports {
-		if p == port {
-			return true
-		}
-	}
-	for _, rg := range r.Ranges {
-		if rg.Contains(port) {
-			return true
-		}
-	}
-	return false
 }
 
 func lastAddr(pfx netip.Prefix) netip.Addr {

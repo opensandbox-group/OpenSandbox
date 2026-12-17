@@ -43,10 +43,11 @@ type SourceDependencies struct {
 	// Store is an isolated view of the node-local sandbox Pod cache for
 	// Pod-based Sources. These Sources must call Store.Forget after they no
 	// longer need a terminated Pod; filesystem-only Sources do not use Store.
-	Store   store.View
-	State   SourceState
-	Logger  logger.Logger
-	OnError func(error)
+	Store           store.View
+	State           SourceState
+	Logger          logger.Logger
+	OnError         func(error)
+	OnWatchOverflow func(bool)
 }
 
 // SinkDependencies carries everything a Sink factory needs.
@@ -93,7 +94,6 @@ func RegisterSink(name string, targetID sinkTargetID, factory sinkFactory) {
 	sinks[name] = sinkRegistration{targetID: targetID, factory: factory}
 }
 
-// BuildSource constructs the registered Source under name.
 func BuildSource(name string, dependencies SourceDependencies) (api.Source, error) {
 	if dependencies.State == nil || dependencies.Logger == nil || name != api.SourceNameVMConsole && dependencies.Store == nil {
 		return nil, errors.New("source dependencies require private State, Store, and Logger")
@@ -115,7 +115,6 @@ func TargetID(name string, cfg config.Config) (string, error) {
 	return registration.targetID(cfg)
 }
 
-// BuildSink constructs the registered Sink under name.
 func BuildSink(name string, dependencies SinkDependencies) (api.Sink, error) {
 	if dependencies.State == nil {
 		return nil, errors.New("sink dependencies require State")

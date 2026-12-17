@@ -20,17 +20,22 @@ Implementation of FilesystemService that adapts openapi-python-client generated 
 This adapter handles file operations within sandboxes using the auto-generated API client.
 """
 
+import asyncio
 import json
 import logging
 import os
 import time
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterator
-from io import IOBase, TextIOBase
+from io import BytesIO, IOBase, TextIOBase
 from typing import TypedDict
 
 import httpx
 
-from opensandbox._httpx import build_async_redirect_client_options
+from opensandbox._httpx import (
+    build_async_redirect_client_options,
+    non_closing_async_transport,
+)
 from opensandbox.adapters.converter.exception_converter import (
     ExceptionConverter,
 )
@@ -38,6 +43,7 @@ from opensandbox.adapters.converter.filesystem_model_converter import (
     FilesystemModelConverter,
 )
 from opensandbox.adapters.converter.response_handler import (
+    build_api_exception_from_httpx,
     extract_request_id,
     handle_api_error,
 )
@@ -46,9 +52,15 @@ from opensandbox.adapters.download_response import (
     iter_async_response_bytes,
 )
 from opensandbox.adapters.filesystem_identity import filesystem_identity_path
+from opensandbox.adapters.filesystem_watch import (
+    WATCH_PATH,
+    create_async_watch,
+    watch_params,
+)
 from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import InvalidArgumentException, SandboxApiException
 from opensandbox.models.filesystem import (
+    AsyncFilesystemWatch,
     AsyncReadBytesStream,
     ContentReplaceEntry,
     ContentReplaceResult,
@@ -62,6 +74,7 @@ from opensandbox.models.filesystem import (
 )
 from opensandbox.models.sandboxes import SandboxEndpoint
 from opensandbox.services.filesystem import Filesystem
+from opensandbox.transport import sse_timeout, streaming_transport
 
 logger = logging.getLogger(__name__)
 
@@ -126,7 +139,7 @@ class FilesystemAdapter(Filesystem):
             base_url=base_url,
             headers=headers,
             timeout=timeout,
-            transport=self.connection_config.transport,
+            transport=non_closing_async_transport(self.connection_config.transport),
             **build_async_redirect_client_options(self.connection_config, base_url),
         )
 
@@ -136,14 +149,43 @@ class FilesystemAdapter(Filesystem):
             follow_redirects=self.connection_config.follow_redirects,
         )
         self._client.set_async_httpx_client(self._httpx_client)
+        # Watch streams last as long as the caller reads them; the read timeout
+        # only bounds the gap between events, which execd's pings keep short.
+        self._sse_client = httpx.AsyncClient(
+            headers={**headers, "Accept": "text/event-stream", "Cache-Control": "no-cache"},
+            timeout=sse_timeout(timeout_seconds),
+            transport=non_closing_async_transport(
+                streaming_transport(self.connection_config.transport)
+            ),
+            **build_async_redirect_client_options(self.connection_config, base_url),
+        )
+        self._derived_adapters: weakref.WeakSet[FilesystemAdapter] = weakref.WeakSet()
 
     def with_identity(self, uid: int, gid: int) -> "FilesystemAdapter":
         """Create an independent filesystem client with explicit Linux credentials."""
-        return FilesystemAdapter(
+        adapter = FilesystemAdapter(
             self.connection_config,
             self.execd_endpoint,
             _identity_prefix=filesystem_identity_path(uid, gid),
         )
+        self._derived_adapters.add(adapter)
+        return adapter
+
+    async def aclose(self) -> None:
+        """Close adapter-owned HTTP clients and any derived identity clients."""
+        try:
+            try:
+                await self._httpx_client.aclose()
+            finally:
+                await self._sse_client.aclose()
+        finally:
+            for adapter in list(self._derived_adapters):
+                try:
+                    await adapter.aclose()
+                except Exception:
+                    logger.debug(
+                        "Error closing derived filesystem adapter", exc_info=True
+                    )
 
     def _get_execd_base_url(self) -> str:
         protocol = self.connection_config.protocol
@@ -233,7 +275,7 @@ class FilesystemAdapter(Filesystem):
                 line_based=offset is not None or limit is not None,
             )
         except Exception as e:
-            logger.error(f"Failed to read file {path}", exc_info=e)
+            logger.debug(f"Failed to read file {path}", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     async def read_bytes_stream(
@@ -304,10 +346,8 @@ class FilesystemAdapter(Filesystem):
                 finally:
                     await response.aclose()
 
-                raise SandboxApiException(
-                    f"Failed to stream file {path}: {response.status_code}",
-                    status_code=response.status_code,
-                    request_id=extract_request_id(response.headers),
+                raise build_api_exception_from_httpx(
+                    response, f"Stream file {path}"
                 )
             try:
                 return create_read_bytes_response(
@@ -319,7 +359,7 @@ class FilesystemAdapter(Filesystem):
                 await response.aclose()
                 raise
         except Exception as e:
-            logger.error(f"Failed to stream file {path}", exc_info=e)
+            logger.debug(f"Failed to stream file {path}", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     async def write_files(self, entries: list[WriteEntry]) -> None:
@@ -347,7 +387,7 @@ class FilesystemAdapter(Filesystem):
 
             response.raise_for_status()
         except Exception as e:
-            logger.error(f"Failed to write {len(entries)} files", exc_info=e)
+            logger.debug(f"Failed to write {len(entries)} files", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     async def _write_files_with_content_length(
@@ -395,6 +435,7 @@ class FilesystemAdapter(Filesystem):
                         "File stream must be binary (opened with 'rb'). Text streams are not supported."
                     )
                 content = entry.data
+                _rewind_seekable_stream(content)
                 content_type = "application/octet-stream"
             else:
                 raise InvalidArgumentException(
@@ -477,7 +518,11 @@ class FilesystemAdapter(Filesystem):
                     yield content
                 else:
                     while True:
-                        chunk = content.read(64 * 1024)
+                        chunk = (
+                            content.read(64 * 1024)
+                            if isinstance(content, BytesIO)
+                            else await asyncio.to_thread(content.read, 64 * 1024)
+                        )
                         if not chunk:
                             break
                         if isinstance(chunk, str):
@@ -537,7 +582,7 @@ class FilesystemAdapter(Filesystem):
             handle_api_error(response_obj, "Create directories")
 
         except Exception as e:
-            logger.error("Failed to create directories", exc_info=e)
+            logger.debug("Failed to create directories", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     async def delete_files(self, paths: list[str]) -> None:
@@ -554,7 +599,7 @@ class FilesystemAdapter(Filesystem):
             handle_api_error(response_obj, "Delete files")
 
         except Exception as e:
-            logger.error(f"Failed to delete {len(paths)} files", exc_info=e)
+            logger.debug(f"Failed to delete {len(paths)} files", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     async def delete_directories(self, paths: list[str]) -> None:
@@ -571,7 +616,7 @@ class FilesystemAdapter(Filesystem):
             handle_api_error(response_obj, "Delete directories")
 
         except Exception as e:
-            logger.error(f"Failed to delete {len(paths)} directories", exc_info=e)
+            logger.debug(f"Failed to delete {len(paths)} directories", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     async def move_files(self, entries: list[MoveEntry]) -> None:
@@ -596,7 +641,7 @@ class FilesystemAdapter(Filesystem):
             handle_api_error(response_obj, "Move files")
 
         except Exception as e:
-            logger.error("Failed to move files", exc_info=e)
+            logger.debug("Failed to move files", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     async def set_permissions(self, entries: list[SetPermissionEntry]) -> None:
@@ -613,7 +658,7 @@ class FilesystemAdapter(Filesystem):
             handle_api_error(response_obj, "Set permissions")
 
         except Exception as e:
-            logger.error("Failed to set permissions", exc_info=e)
+            logger.debug("Failed to set permissions", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     async def replace_contents(self, entries: list[ContentReplaceEntry]) -> None:
@@ -629,7 +674,7 @@ class FilesystemAdapter(Filesystem):
             handle_api_error(response_obj, "Replace contents")
 
         except Exception as e:
-            logger.error("Failed to replace contents", exc_info=e)
+            logger.debug("Failed to replace contents", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     async def replace_contents_detailed(self, entries: list[ContentReplaceEntry]) -> list[ContentReplaceResult]:
@@ -649,7 +694,7 @@ class FilesystemAdapter(Filesystem):
             return FilesystemModelConverter.to_replace_results(response_obj.parsed)
 
         except Exception as e:
-            logger.error("Failed to replace contents", exc_info=e)
+            logger.debug("Failed to replace contents", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     async def search(self, entry: SearchEntry) -> list[EntryInfo]:
@@ -679,7 +724,7 @@ class FilesystemAdapter(Filesystem):
             )
 
         except Exception as e:
-            logger.error("Failed to search files", exc_info=e)
+            logger.debug("Failed to search files", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     async def list_directory(self, entry: DirectoryListEntry) -> list[EntryInfo]:
@@ -710,8 +755,22 @@ class FilesystemAdapter(Filesystem):
             )
 
         except Exception as e:
-            logger.error("Failed to list directory", exc_info=e)
+            logger.debug("Failed to list directory", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
+
+    def watch(
+        self,
+        path: str,
+        *,
+        recursive: bool = False,
+        events: list[str] | None = None,
+    ) -> AsyncFilesystemWatch:
+        """Watch a directory; see :class:`opensandbox.services.WatchFilesystem`."""
+        return create_async_watch(
+            self._sse_client,
+            self._get_execd_url(WATCH_PATH),
+            watch_params(path, recursive, events),
+        )
 
     async def get_file_info(self, paths: list[str]) -> dict[str, EntryInfo]:
         """Get file information using auto-generated API."""
@@ -732,7 +791,7 @@ class FilesystemAdapter(Filesystem):
             return FilesystemModelConverter.to_entry_info_map(response_obj.parsed)
 
         except Exception as e:
-            logger.error(f"Failed to get file info for {len(paths)} paths", exc_info=e)
+            logger.debug(f"Failed to get file info for {len(paths)} paths", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def _build_download_request(

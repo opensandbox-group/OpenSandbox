@@ -162,6 +162,18 @@ class PostgreSQLSnapshotRepository:
         if query.states:
             clauses.append(sql.SQL("state = ANY(%(states)s)"))
             params["states"] = query.states
+        if query.reason is not None:
+            clauses.append(sql.SQL("reason = %(reason)s"))
+            params["reason"] = query.reason
+        if query.after_created_at is not None and query.after_id is not None:
+            clauses.append(
+                sql.SQL(
+                    "(created_at < %(after_created_at)s"
+                    " OR (created_at = %(after_created_at)s AND id < %(after_id)s))"
+                )
+            )
+            params["after_created_at"] = query.after_created_at
+            params["after_id"] = query.after_id
 
         where_sql = (
             sql.SQL("WHERE {}").format(sql.SQL(" AND ").join(clauses)) if clauses else sql.SQL("")
@@ -208,15 +220,21 @@ class PostgreSQLSnapshotRepository:
         self,
         record: SnapshotRecord,
         expected_state: SnapshotState,
+        *,
+        expected_reason: str | None = None,
     ) -> bool:
         params = self._to_db_params(record)
         params["expected_state"] = expected_state.value
+        where_clause = "WHERE id = %(id)s AND state = %(expected_state)s"
+        if expected_reason is not None:
+            params["expected_reason"] = expected_reason
+            where_clause += " AND reason = %(expected_reason)s"
         with self._pool.connection() as conn:
             row = conn.execute(
                 f"""
                 UPDATE snapshots
                 SET {_UPDATE_COLUMNS}
-                WHERE id = %(id)s AND state = %(expected_state)s
+                {where_clause}
                 RETURNING id
                 """,
                 params,

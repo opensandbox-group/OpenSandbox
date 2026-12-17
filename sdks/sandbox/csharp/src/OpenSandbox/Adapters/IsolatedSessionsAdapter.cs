@@ -124,6 +124,7 @@ internal sealed class IsolatedSessionsAdapter : IIsolatedSessions
     }
 
     private readonly WakeRetryOptions? _wakeRetry;
+    private readonly HttpClientWrapper _client;
 
     public IsolatedSessionsAdapter(
         HttpClient httpClient,
@@ -143,6 +144,14 @@ internal sealed class IsolatedSessionsAdapter : IIsolatedSessions
         _headers = headers ?? new Dictionary<string, string>();
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _wakeRetry = wakeRetry;
+        _client = new HttpClientWrapper(
+            _httpClient,
+            _baseUrl,
+            _headers,
+            _logger,
+            _transferHttpClient,
+            _transferHeaderTimeout,
+            _wakeRetry);
     }
 
     public async Task<IIsolationSession> CreateAsync(
@@ -151,13 +160,20 @@ internal sealed class IsolatedSessionsAdapter : IIsolatedSessions
     {
         var url = $"{_baseUrl}/v1/isolated/session";
         var json = JsonSerializer.Serialize(request, JsonOptions);
-        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, url);
-        httpRequest.Content = new StringContent(json, Encoding.UTF8, "application/json");
-        ApplyHeaders(httpRequest);
 
-        using var response = await _httpClient.SendAsync(httpRequest, cancellationToken);
-        await EnsureSuccessAsync(response, "create isolated session");
-        var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        using var response = await _client.SendWithWakeRetryAsync(
+            () =>
+            {
+                var httpRequest = new HttpRequestMessage(HttpMethod.Post, url)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json")
+                };
+                ApplyHeaders(httpRequest);
+                return httpRequest;
+            },
+            cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, "create isolated session", cancellationToken).ConfigureAwait(false);
+        var body = await HttpClientWrapper.ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         var info = DeserializeBody<IsolatedSessionInfo>(body, "create isolated session");
         return new IsolationSessionHandle(info, this);
     }
@@ -201,13 +217,22 @@ internal sealed class IsolatedSessionsAdapter : IIsolatedSessions
     private async Task<IsolatedSessionState> GetStateAsync(
         string sessionId, string operation, CancellationToken cancellationToken)
     {
-        var url = $"{_baseUrl}/v1/isolated/session/{Uri.EscapeDataString(sessionId)}";
-        using var httpRequest = new HttpRequestMessage(HttpMethod.Get, url);
-        ApplyHeaders(httpRequest);
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            throw new InvalidArgumentException("sessionId cannot be empty");
+        }
 
-        using var response = await _httpClient.SendAsync(httpRequest, cancellationToken);
-        await EnsureSuccessAsync(response, operation);
-        var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        var url = $"{_baseUrl}/v1/isolated/session/{Uri.EscapeDataString(sessionId)}";
+        using var response = await _client.SendWithWakeRetryAsync(
+            () =>
+            {
+                var httpRequest = new HttpRequestMessage(HttpMethod.Get, url);
+                ApplyHeaders(httpRequest);
+                return httpRequest;
+            },
+            cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, operation, cancellationToken).ConfigureAwait(false);
+        var body = await HttpClientWrapper.ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return DeserializeBody<IsolatedSessionState>(body, operation);
     }
 
@@ -215,19 +240,34 @@ internal sealed class IsolatedSessionsAdapter : IIsolatedSessions
         string sessionId, string code, IsolatedRunOpts? opts = null,
         ExecutionHandlers? handlers = null, CancellationToken cancellationToken = default)
     {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            throw new InvalidArgumentException("sessionId cannot be empty");
+        }
+        if (string.IsNullOrWhiteSpace(code))
+        {
+            throw new InvalidArgumentException("code cannot be empty");
+        }
+
         var url = $"{_baseUrl}/v1/isolated/session/{Uri.EscapeDataString(sessionId)}/run";
         var bodyObj = new Dictionary<string, object> { ["code"] = code };
         if (opts?.Envs != null) bodyObj["envs"] = opts.Envs;
         if (opts?.TimeoutSeconds != null) bodyObj["timeout_seconds"] = opts.TimeoutSeconds;
 
         var json = JsonSerializer.Serialize(bodyObj, JsonOptions);
-        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, url);
-        httpRequest.Content = new StringContent(json, Encoding.UTF8, "application/json");
-        httpRequest.Headers.Accept.ParseAdd("text/event-stream");
-        ApplyHeaders(httpRequest);
-
-        using var response = await _sseHttpClient.SendAsync(
-            httpRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        using var response = await _client.SendWithWakeRetryAsync(
+            () =>
+            {
+                var httpRequest = new HttpRequestMessage(HttpMethod.Post, url)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json")
+                };
+                httpRequest.Headers.Accept.ParseAdd("text/event-stream");
+                ApplyHeaders(httpRequest);
+                return httpRequest;
+            },
+            cancellationToken,
+            (req, ct) => _sseHttpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)).ConfigureAwait(false);
 
         var execution = new Execution();
         var dispatcher = new ExecutionEventDispatcher(execution, handlers);
@@ -261,20 +301,24 @@ internal sealed class IsolatedSessionsAdapter : IIsolatedSessions
         // timeout_seconds is foreground-only and deliberately not sent.
 
         var json = JsonSerializer.Serialize(bodyObj, JsonOptions);
-        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, url);
-        httpRequest.Content = new StringContent(json, Encoding.UTF8, "application/json");
-        ApplyHeaders(httpRequest);
 
-        using var response = await _httpClient.SendAsync(
-            httpRequest, cancellationToken).ConfigureAwait(false);
+        using var response = await _client.SendWithWakeRetryAsync(
+            () =>
+            {
+                var httpRequest = new HttpRequestMessage(HttpMethod.Post, url)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json")
+                };
+                ApplyHeaders(httpRequest);
+                return httpRequest;
+            },
+            cancellationToken).ConfigureAwait(false);
         if (response.StatusCode != HttpStatusCode.Accepted)
         {
-            var errorBody = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-            throw new SandboxApiException(
-                $"run background in isolated session failed. Status: {(int)response.StatusCode}, Body: {errorBody}",
-                (int)response.StatusCode);
+            var errorBody = await HttpClientWrapper.ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
+            throw BuildOperationApiException(response, "run background in isolated session", errorBody);
         }
-        var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        var body = await HttpClientWrapper.ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return DeserializeBody<IsolatedBackgroundRun>(body, "start isolated background run");
     }
 
@@ -292,13 +336,17 @@ internal sealed class IsolatedSessionsAdapter : IIsolatedSessions
 
         var url = $"{_baseUrl}/v1/isolated/session/{Uri.EscapeDataString(sessionId)}" +
                   $"/runs/{Uri.EscapeDataString(runId)}";
-        using var httpRequest = new HttpRequestMessage(HttpMethod.Get, url);
-        ApplyHeaders(httpRequest);
 
-        using var response = await _httpClient.SendAsync(
-            httpRequest, cancellationToken).ConfigureAwait(false);
-        await EnsureSuccessAsync(response, "get isolated run status").ConfigureAwait(false);
-        var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        using var response = await _client.SendWithWakeRetryAsync(
+            () =>
+            {
+                var httpRequest = new HttpRequestMessage(HttpMethod.Get, url);
+                ApplyHeaders(httpRequest);
+                return httpRequest;
+            },
+            cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, "get isolated run status", cancellationToken).ConfigureAwait(false);
+        var body = await HttpClientWrapper.ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return DeserializeBody<IsolatedRunStatus>(body, "get isolated run status");
     }
 
@@ -322,13 +370,17 @@ internal sealed class IsolatedSessionsAdapter : IIsolatedSessions
         var url = $"{_baseUrl}/v1/isolated/session/{Uri.EscapeDataString(sessionId)}" +
                   $"/runs/{Uri.EscapeDataString(runId)}/logs";
         if (cursor > 0) url += $"?cursor={cursor}";
-        using var httpRequest = new HttpRequestMessage(HttpMethod.Get, url);
-        ApplyHeaders(httpRequest);
 
-        using var response = await _httpClient.SendAsync(
-            httpRequest, cancellationToken).ConfigureAwait(false);
-        await EnsureSuccessAsync(response, "get isolated run logs").ConfigureAwait(false);
-        var bytes = await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+        using var response = await _client.SendWithWakeRetryAsync(
+            () =>
+            {
+                var httpRequest = new HttpRequestMessage(HttpMethod.Get, url);
+                ApplyHeaders(httpRequest);
+                return httpRequest;
+            },
+            cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, "get isolated run logs", cancellationToken).ConfigureAwait(false);
+        var bytes = await HttpClientWrapper.ReadContentBytesAsync(response.Content, cancellationToken).ConfigureAwait(false);
         var text = Encoding.UTF8.GetString(bytes);
 
         var cursorHeader = response.Headers.TryGetValues(TailCursorHeader, out var values)
@@ -344,24 +396,37 @@ internal sealed class IsolatedSessionsAdapter : IIsolatedSessions
     internal async Task DeleteInternalAsync(
         string sessionId, CancellationToken cancellationToken = default)
     {
-        var url = $"{_baseUrl}/v1/isolated/session/{Uri.EscapeDataString(sessionId)}";
-        using var httpRequest = new HttpRequestMessage(HttpMethod.Delete, url);
-        ApplyHeaders(httpRequest);
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            throw new InvalidArgumentException("sessionId cannot be empty");
+        }
 
-        using var response = await _httpClient.SendAsync(httpRequest, cancellationToken);
-        await EnsureSuccessAsync(response, "delete isolated session");
+        var url = $"{_baseUrl}/v1/isolated/session/{Uri.EscapeDataString(sessionId)}";
+        using var response = await _client.SendWithWakeRetryAsync(
+            () =>
+            {
+                var httpRequest = new HttpRequestMessage(HttpMethod.Delete, url);
+                ApplyHeaders(httpRequest);
+                return httpRequest;
+            },
+            cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, "delete isolated session", cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<IsolatedCapabilities> CapabilitiesAsync(
         CancellationToken cancellationToken = default)
     {
         var url = $"{_baseUrl}/v1/isolated/capabilities";
-        using var httpRequest = new HttpRequestMessage(HttpMethod.Get, url);
-        ApplyHeaders(httpRequest);
-
-        using var response = await _httpClient.SendAsync(httpRequest, cancellationToken);
-        await EnsureSuccessAsync(response, "get isolated capabilities");
-        var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        using var response = await _client.SendWithWakeRetryAsync(
+            () =>
+            {
+                var httpRequest = new HttpRequestMessage(HttpMethod.Get, url);
+                ApplyHeaders(httpRequest);
+                return httpRequest;
+            },
+            cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, "get isolated capabilities", cancellationToken).ConfigureAwait(false);
+        var body = await HttpClientWrapper.ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return DeserializeBody<IsolatedCapabilities>(body, "get isolation capabilities");
     }
 
@@ -369,18 +434,27 @@ internal sealed class IsolatedSessionsAdapter : IIsolatedSessions
         CancellationToken cancellationToken = default)
     {
         var url = $"{_baseUrl}/v1/isolated/sessions";
-        using var httpRequest = new HttpRequestMessage(HttpMethod.Get, url);
-        ApplyHeaders(httpRequest);
-
-        using var response = await _httpClient.SendAsync(httpRequest, cancellationToken);
-        await EnsureSuccessAsync(response, "list isolated sessions");
-        var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        using var response = await _client.SendWithWakeRetryAsync(
+            () =>
+            {
+                var httpRequest = new HttpRequestMessage(HttpMethod.Get, url);
+                ApplyHeaders(httpRequest);
+                return httpRequest;
+            },
+            cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, "list isolated sessions", cancellationToken).ConfigureAwait(false);
+        var body = await HttpClientWrapper.ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         var result = DeserializeBody<ListIsolatedSessionsResponse>(body, "list isolated sessions");
         return result.Sessions ?? new List<IsolatedSessionSummary>();
     }
 
     internal ISandboxFiles CreateFilesForSession(string sessionId)
     {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            throw new InvalidArgumentException("sessionId cannot be empty");
+        }
+
         var sessionBaseUrl = $"{_baseUrl}/v1/isolated/session/{Uri.EscapeDataString(sessionId)}";
         var clientWrapper = new HttpClientWrapper(
             _httpClient, sessionBaseUrl, _headers,
@@ -396,19 +470,37 @@ internal sealed class IsolatedSessionsAdapter : IIsolatedSessions
         }
     }
 
-    private static async Task EnsureSuccessAsync(HttpResponseMessage response, string operation)
+    private static async Task EnsureSuccessAsync(
+        HttpResponseMessage response,
+        string operation,
+        CancellationToken cancellationToken)
     {
         if (response.IsSuccessStatusCode) return;
-        var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-        throw new SandboxApiException(
-            $"{operation} failed. Status: {(int)response.StatusCode}, Body: {body}",
-            (int)response.StatusCode);
+        var body = await HttpClientWrapper.ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
+        throw BuildOperationApiException(response, operation, body);
+    }
+
+    private static SandboxApiException BuildOperationApiException(
+        HttpResponseMessage response,
+        string operation,
+        string body)
+    {
+        var parsed = HttpClientWrapper.CreateApiException(response, body);
+        var message = $"{operation} failed. Status: {(int)response.StatusCode}, Body: {body}";
+        return new SandboxApiException(
+            message: message,
+            statusCode: (int)response.StatusCode,
+            requestId: parsed.RequestId,
+            rawBody: parsed.RawBody,
+            error: new SandboxError(parsed.Error.Code, parsed.Error.Message));
     }
 
     private static int? InferExitCode(Execution execution)
     {
         if (execution.Error != null)
         {
+            if (execution.Error.ExitCode.HasValue)
+                return execution.Error.ExitCode.Value;
             if (int.TryParse(execution.Error.Value?.Trim(), out var code))
                 return code;
             return null;

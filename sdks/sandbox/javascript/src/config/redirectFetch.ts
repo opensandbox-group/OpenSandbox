@@ -15,6 +15,7 @@
 import { SandboxApiException } from "../core/exceptions.js";
 import { willInjectClientIp } from "./clientIp.js";
 import { SUPPRESS_CLIENT_IP } from "./connection.js";
+import { WAKE_BUDGET_HOOKS, type WakeRetryBudgetHooks } from "./wakeRetry.js";
 
 /**
  * Cross-origin redirect protection for protected OpenSandbox headers.
@@ -36,6 +37,13 @@ export const PROTECTED_HEADER_PREFIXES: readonly string[] = [
   "open-sandbox-",
   "opensandbox-",
 ];
+
+/**
+ * Lowercase names of credential headers that carry no OpenSandbox prefix. The
+ * execd access token is issued per sandbox by endpoint resolution, so it must
+ * never reach a redirect target on another origin either.
+ */
+export const PROTECTED_HEADER_NAMES: readonly string[] = ["x-execd-access-token"];
 
 /**
  * Standard credential headers that native `fetch` (and httpx) drop when a
@@ -116,7 +124,10 @@ export function isSameOrigin(a: URL, b: URL): boolean {
 
 function isProtectedHeaderName(name: string): boolean {
   const lower = name.toLowerCase();
-  return PROTECTED_HEADER_PREFIXES.some((prefix) => lower.startsWith(prefix));
+  return (
+    PROTECTED_HEADER_PREFIXES.some((prefix) => lower.startsWith(prefix)) ||
+    PROTECTED_HEADER_NAMES.includes(lower)
+  );
 }
 
 function normalizePort(url: URL): string {
@@ -285,59 +296,78 @@ export function createRedirectSafeFetch(
     // A single deadline for the whole chain: native follow uses one budget,
     // while each hop here re-enters the transport and re-arms its timeout.
     const chainController = overallTimeoutMs ? new AbortController() : undefined;
-    const chainTimer = chainController
-      ? setTimeout(
-          () =>
-            chainController.abort(
-              new Error(`Redirect chain timed out (overallTimeoutMs=${overallTimeoutMs})`),
-            ),
-          overallTimeoutMs,
-        )
+    let chainTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearChainTimer = (): void => {
+      if (chainTimer !== undefined) {
+        clearTimeout(chainTimer);
+        chainTimer = undefined;
+      }
+    };
+    const armChainTimer = (): void => {
+      clearChainTimer();
+      if (!chainController || chainController.signal.aborted || !overallTimeoutMs) return;
+      chainTimer = setTimeout(
+        () =>
+          chainController.abort(
+            new Error(`Redirect chain timed out (overallTimeoutMs=${overallTimeoutMs})`),
+          ),
+        overallTimeoutMs,
+      );
+    };
+    const wakeBudgetHooks: WakeRetryBudgetHooks | undefined = chainController
+      ? { pause: clearChainTimer, resume: armChainTimer }
       : undefined;
-    const hopSignal = combineSignals(signal, chainController?.signal);
 
-    // Materialized lazily: until a redirect is actually followed the caller's
-    // original header object is passed through unchanged.
-    let headers: Headers | undefined;
-    let suppressClientIp = false;
+    try {
+      armChainTimer();
+      const hopSignal = combineSignals(signal, chainController?.signal);
 
-    const buildHopInit = (
-      includeHeaders: boolean,
-      nextBody: BodyInit | null | undefined,
-    ): RequestInit => {
-      const hopInit: RequestInit = includeHeaders
+      // Materialized lazily: until a redirect is actually followed the caller's
+      // original header object is passed through unchanged.
+      let headers: Headers | undefined;
+      let suppressClientIp = false;
+
+      const buildHopInit = (
+        includeHeaders: boolean,
+        nextBody: BodyInit | null | undefined,
+      ): RequestInit => {
+        const hopInit: RequestInit = includeHeaders
+          ? {
+              ...baseInit,
+              method,
+              headers,
+              body: nextBody ?? undefined,
+              signal: hopSignal,
+              redirect: "manual",
+            }
+          : { ...baseInit, signal: hopSignal, redirect: "manual" };
+        if (nextBody == null) {
+          // `duplex` is body-coupled; some runtimes reject it on a body-less hop.
+          delete (hopInit as Record<string, unknown>).duplex;
+        }
+        if (suppressClientIp) {
+          (hopInit as Record<PropertyKey, unknown>)[SUPPRESS_CLIENT_IP] = true;
+        } else if (wakeBudgetHooks) {
+          (hopInit as Record<PropertyKey, unknown>)[WAKE_BUDGET_HOOKS] = wakeBudgetHooks;
+        }
+        return hopInit;
+      };
+
+      let hopInit: RequestInit = request
         ? {
             ...baseInit,
             method,
-            headers,
-            body: nextBody ?? undefined,
+            headers: initialHeaders,
+            body: body ?? undefined,
             signal: hopSignal,
             redirect: "manual",
           }
-        : { ...baseInit, signal: hopSignal, redirect: "manual" };
-      if (nextBody == null) {
-        // `duplex` is body-coupled; some runtimes reject it on a body-less hop.
-        delete (hopInit as Record<string, unknown>).duplex;
+        : buildHopInit(false, body);
+      if (body == null) delete (hopInit as Record<string, unknown>).duplex;
+      if (request && wakeBudgetHooks) {
+        (hopInit as Record<PropertyKey, unknown>)[WAKE_BUDGET_HOOKS] = wakeBudgetHooks;
       }
-      if (suppressClientIp) {
-        (hopInit as Record<PropertyKey, unknown>)[SUPPRESS_CLIENT_IP] = true;
-      }
-      return hopInit;
-    };
 
-    let hopInit: RequestInit = request
-      ? {
-          ...baseInit,
-          method,
-          headers: initialHeaders,
-          body: body ?? undefined,
-          signal: hopSignal,
-          redirect: "manual",
-        }
-      : buildHopInit(false, body);
-    if (body == null) delete (hopInit as Record<string, unknown>).duplex;
-
-    try {
       for (let hop = 0; ; hop++) {
         const response = await baseFetch(currentUrl, hopInit);
 
@@ -436,7 +466,7 @@ export function createRedirectSafeFetch(
         hopInit = buildHopInit(true, nextBody);
       }
     } finally {
-      if (chainTimer) clearTimeout(chainTimer);
+      clearChainTimer();
     }
   };
 }

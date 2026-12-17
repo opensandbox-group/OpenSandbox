@@ -71,7 +71,7 @@ export interface IsolatedSessionInfo {
 }
 
 export interface IsolatedSessionState {
-  status: "active" | "destroyed";
+  status: "active" | "dead" | "destroyed";
   created_at?: string;
   last_run_at?: string;
   idle_remaining_seconds?: number | null;
@@ -128,17 +128,18 @@ export interface IsolatedRunLogs {
 }
 
 export interface HardeningLayerState {
-  state: "active" | "disabled" | "degraded" | "unsupported" | string;
+  state: "active" | "disabled" | "degraded" | "unsupported" | (string & {});
   message?: string;
 }
 
 export interface HardeningStatus {
-  init_mode: "pid1" | "subreaper" | "none" | string;
+  init_mode: "pid1" | "subreaper" | "none" | (string & {});
   signal_shield: boolean;
   cap_drop?: HardeningLayerState;
   seccomp?: HardeningLayerState;
   landlock?: HardeningLayerState;
   ebpf?: HardeningLayerState;
+  cgroup_qos?: HardeningLayerState;
 }
 
 export interface IsolatedCapabilities {
@@ -147,18 +148,18 @@ export interface IsolatedCapabilities {
   version?: string;
   message?: string;
   setpriv_available?: boolean;
+  setpriv_net_available?: boolean;
   userns_available?: boolean;
-  commit_supported: boolean;
-  diff_supported: boolean;
+  userns_net_available?: boolean;
   hardening?: HardeningStatus;
 }
 
 export interface IsolatedSessionSummary {
   session_id: string;
-  status: string;
+  status: "active" | "dead" | "destroyed" | (string & {});
   created_at?: string;
   last_run_at?: string;
-  idle_remaining_seconds?: number;
+  idle_remaining_seconds?: number | null;
 }
 
 export interface ListIsolatedSessionsResponse {

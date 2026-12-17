@@ -105,7 +105,7 @@ func (s *fastSandboxPolicyServer) readWriterOwner(w http.ResponseWriter, r *http
 	}
 	record, err := s.readOwnerRecord(subj)
 	if err != nil || record == nil {
-		s.policyCommitMu.Lock()
+		unlockCommit := s.lockSubjectCommit(subj)
 		s.mu.Lock()
 		current, found = s.actionOwners[subj]
 		entry, exists := s.vaults[subj]
@@ -118,7 +118,7 @@ func (s *fastSandboxPolicyServer) readWriterOwner(w http.ResponseWriter, r *http
 			s.markSubjectVaultUnknownLocked(subj, expected)
 		}
 		s.mu.Unlock()
-		s.policyCommitMu.Unlock()
+		unlockCommit()
 		http.Error(w, "strict owner authority unavailable", 412)
 		return nil
 	}
@@ -166,8 +166,8 @@ func (s *fastSandboxPolicyServer) handleVaultInitialization(w http.ResponseWrite
 		return
 	}
 	respond := func() func() {
-		s.policyCommitMu.Lock()
-		defer s.policyCommitMu.Unlock()
+		unlockCommit := s.lockSubjectCommit(subj)
+		defer unlockCommit()
 		pol := s.vaultValidationPolicy(subj)
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -226,6 +226,7 @@ func (s *fastSandboxPolicyServer) handleVaultInitialization(w http.ResponseWrite
 				return func() { http.Error(w, "owner persistence unavailable", 503) }
 			}
 			state, saveErr := ownerFile.SaveRaw(data)
+			s.noteOwnerWrite(subj, state, saveErr)
 			if saveErr != nil || state != policy.FileCommitted {
 				if state != policy.FileUnchanged {
 					s.requireVaultRecoveryLocked("initialization owner persistence uncertain")
@@ -242,6 +243,7 @@ func (s *fastSandboxPolicyServer) handleVaultInitialization(w http.ResponseWrite
 			if saveErr != nil || state != policy.FileCommitted {
 				if state == policy.FileUnchanged {
 					rollbackState, rollbackErr := ownerFile.SaveRaw(beforeOwner)
+					s.noteOwnerWrite(subj, rollbackState, rollbackErr)
 					switch {
 					case rollbackErr == nil && rollbackState == policy.FileCommitted:
 						if hadEntry {
@@ -319,20 +321,19 @@ func (s *fastSandboxPolicyServer) handleVaultState(w http.ResponseWriter, r *htt
 		return
 	}
 	subj := subject.FromSandboxUID(uid)
-	gate := s.ownerLock(subj)
-	gate.RLock()
-	defer gate.RUnlock()
-	record := s.readWriterOwner(w, r, uid, nil)
-	if record == nil {
-		return
-	}
-	if record.VaultContract == nil {
-		http.Error(w, "Vault writer not selected", 404)
-		return
-	}
 	respond := func() func() {
-		s.policyCommitMu.Lock()
-		defer s.policyCommitMu.Unlock()
+		gate := s.ownerLock(subj)
+		gate.RLock()
+		defer gate.RUnlock()
+		record := s.readWriterOwner(w, r, uid, nil)
+		if record == nil {
+			return nil // readWriterOwner already sent the error
+		}
+		if record.VaultContract == nil {
+			return func() { http.Error(w, "Vault writer not selected", 404) }
+		}
+		unlockCommit := s.lockSubjectCommit(subj)
+		defer unlockCommit()
 		pol := s.vaultValidationPolicy(subj)
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -363,6 +364,9 @@ func (s *fastSandboxPolicyServer) handleVaultState(w http.ResponseWriter, r *htt
 		}
 		if req.ExpectedState != (vaultStateToken{vf.StateLineage, vf.StateRevision}) {
 			return func() { http.Error(w, "private state precondition mismatch", 412) }
+		}
+		if r.Method == http.MethodDelete && vf.State != credentialvault.FileStateActive {
+			return s.vaultDeleteNotFoundResponseLocked(w, subj, entry.fence)
 		}
 		if vf.StateRevision == math.MaxUint64 || r.Method == http.MethodPut && vf.Revision == math.MaxInt64 {
 			return func() { http.Error(w, "Vault sequence exhausted", 409) }
@@ -415,28 +419,32 @@ func (s *fastSandboxPolicyServer) handleVaultState(w http.ResponseWriter, r *htt
 		if err != nil {
 			return func() { http.Error(w, "Vault persistence not confirmed", 503) }
 		}
-		s.recordSubjectSnapshotLocked(subj, entry.fence)
+		logVaultCommitted(subj, vaultMutationAction(r.Method, candidate.Created()), state, vf.StateRevision)
 		status := http.StatusNoContent
 		if r.Method == http.MethodPost || r.Method == http.MethodPut && candidate.Created() {
 			status = http.StatusCreated
 		} else if r.Method == http.MethodPut {
 			status = http.StatusOK
 		}
-		return func() {
+		return s.vaultWriteResponseLocked(w, r, subj, entry.fence, func() {
 			if status == http.StatusNoContent {
 				w.WriteHeader(status)
 			} else {
 				writeJSON(w, status, state)
 			}
-		}
+		})
 	}()
-	respond()
+	if respond != nil {
+		respond()
+	}
 }
 
 // Called under the exclusive owner stripe after durable phase=retiring.
 // Keep the owner record indefinitely, but remove credential bytes only after
 // matching the contract. Missing bytes are acceptable for a retried removal.
 func (s *fastSandboxPolicyServer) retireWriterVault(subj subject.Subject, record *strictOwnerRecord) error {
+	unlockCommit := s.lockSubjectCommit(subj)
+	defer unlockCommit()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.vaultFiles == nil || s.vaultRecoveryActive() {

@@ -22,7 +22,10 @@ from urllib.parse import quote
 
 import httpx
 
-from opensandbox._httpx import build_async_redirect_client_options
+from opensandbox._httpx import (
+    build_async_redirect_client_options,
+    non_closing_async_transport,
+)
 from opensandbox.adapters.converter.credential_payload import (
     dump_binding_mutation_set,
     dump_bindings,
@@ -31,10 +34,12 @@ from opensandbox.adapters.converter.credential_payload import (
 )
 from opensandbox.adapters.converter.exception_converter import ExceptionConverter
 from opensandbox.adapters.converter.response_handler import (
+    build_api_exception_from_httpx,
     handle_api_error,
     require_parsed,
 )
 from opensandbox.config import ConnectionConfig
+from opensandbox.exceptions import SandboxApiException
 from opensandbox.models.sandboxes import (
     Credential,
     CredentialBinding,
@@ -78,10 +83,14 @@ class EgressAdapter(Egress):
             base_url=base_url,
             headers=headers,
             timeout=timeout,
-            transport=self.connection_config.transport,
+            transport=non_closing_async_transport(self.connection_config.transport),
             **build_async_redirect_client_options(self.connection_config, base_url),
         )
         self._client.set_async_httpx_client(self._httpx_client)
+
+    async def aclose(self) -> None:
+        """Close the adapter-owned HTTP client without closing shared transport."""
+        await self._httpx_client.aclose()
 
     async def _request_json(
         self,
@@ -92,9 +101,9 @@ class EgressAdapter(Egress):
         json_body: object | None = None,
     ) -> object:
         response = await self._httpx_client.request(method, path, json=json_body)
-        if response.status_code >= 400:
+        if response.status_code < 200 or response.status_code >= 300:
             logger.debug(f"{operation} failed with HTTP {response.status_code}")
-            response.raise_for_status()
+            raise build_api_exception_from_httpx(response, operation)
         if response.status_code == 204 or not response.content:
             return None
         return response.json()
@@ -118,7 +127,7 @@ class EgressAdapter(Egress):
             )
             return CredentialVaultState.model_validate(payload)
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to create credential vault via endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )
@@ -133,7 +142,7 @@ class EgressAdapter(Egress):
             )
             return CredentialVaultState.model_validate(payload)
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to get credential vault via endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )
@@ -164,7 +173,7 @@ class EgressAdapter(Egress):
             )
             return CredentialVaultState.model_validate(payload)
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to patch credential vault via endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )
@@ -178,7 +187,7 @@ class EgressAdapter(Egress):
                 operation="Delete credential vault",
             )
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to delete credential vault via endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )
@@ -193,7 +202,7 @@ class EgressAdapter(Egress):
             )
             return CredentialListResponse.model_validate(payload).credentials
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to list credential vault credentials via endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )
@@ -208,7 +217,7 @@ class EgressAdapter(Egress):
             )
             return CredentialMetadata.model_validate(payload)
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to get credential vault credential via endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )
@@ -223,7 +232,7 @@ class EgressAdapter(Egress):
             )
             return CredentialBindingListResponse.model_validate(payload).bindings
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to list credential vault bindings via endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )
@@ -238,7 +247,7 @@ class EgressAdapter(Egress):
             )
             return CredentialBindingMetadata.model_validate(payload)
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to get credential vault binding via endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )
@@ -262,12 +271,15 @@ class EgressAdapter(Egress):
             )
             policy = parsed.policy
             if isinstance(policy, Unset):
-                raise ValueError("Egress policy response missing policy payload")
+                raise SandboxApiException(
+                    "Egress policy response missing policy payload",
+                    status_code=int(response_obj.status_code),
+                )
             if not isinstance(policy, ApiNetworkPolicy):
                 raise TypeError(f"Expected NetworkPolicy, got {type(policy).__name__}")
             return NetworkPolicy.model_validate(policy.to_dict())
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to get egress policy from endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )
@@ -298,7 +310,7 @@ class EgressAdapter(Egress):
             )
             handle_api_error(response_obj, "Patch egress rules")
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to patch egress policy via endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )
@@ -314,7 +326,7 @@ class EgressAdapter(Egress):
             )
             handle_api_error(response_obj, "Delete egress rules")
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to delete egress rules via endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )

@@ -48,6 +48,7 @@ type fastSandboxSubjectSession struct {
 	parentInfo, directoryInfo os.FileInfo
 	cfg                       fastSandboxSubjectSessionConfig
 	handoff                   mitmproxy.SubjectRevisionIPCConfig
+	pid                       int
 	client                    *revision.SubjectLifecycleClient // used exclusively by the drain worker after publication
 }
 
@@ -115,8 +116,8 @@ func newFastSandboxSubjectSession(cfg fastSandboxSubjectSessionConfig) (*fastSan
 	}
 	if cfg.tlsAdmission {
 		s.handoff.TLSAdmission = true
-		s.handoff.TLSCapacity = constants.EnvIntRange(constants.EnvFSBTLSCapacity, 32, 1, 1<<20)
-		s.handoff.ProcessTLSCapacity = constants.EnvIntRange(constants.EnvFSBProcessTLSCapacity, 131072, 1, 1<<20)
+		s.handoff.TLSCapacity = constants.EnvIntRange(constants.EnvFSBTLSCapacity, constants.DefaultFSBTLSCapacity, 1, 1<<20)
+		s.handoff.ProcessTLSCapacity = constants.EnvIntRange(constants.EnvFSBProcessTLSCapacity, constants.DefaultFSBProcessTLSCapacity, 1, 1<<20)
 		// Same operator setting, default and range as the sidecar live bundle.
 		s.handoff.DrainTimeoutSeconds = constants.EnvIntRange(constants.EnvRevisionDrainTimeoutSeconds, constants.DefaultRevisionDrainTimeoutSeconds, 1, 300)
 	}
@@ -265,6 +266,9 @@ func (o *fastSandboxSubjectLaunchOwner) launch(ctx context.Context, cfg mitmprox
 		return nil, fmt.Errorf("subject receiver startup: %w", err)
 	}
 	o.mu.Lock()
+	if running.Cmd != nil && running.Cmd.Process != nil {
+		session.pid = running.Cmd.Process.Pid
+	}
 	o.sessions[running] = session
 	o.mu.Unlock()
 	return running, nil
@@ -289,12 +293,12 @@ func (o *fastSandboxSubjectLaunchOwner) close(running *mitmproxy.Running) error 
 
 // attach is called once after initial launch, before the watcher/actions start.
 func (o *fastSandboxSubjectLaunchOwner) attach(s *fastSandboxPolicyServer, running *mitmproxy.Running) {
-	s.startSubjectDrain()
+	s.startSubjectDrainWithTLSAdmission(o.cfg.tlsAdmission)
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.server = s
 	if session := o.sessions[running]; session != nil {
-		s.publishSubjectClient(session.client, session.handoff)
+		s.publishSubjectProcess(session.client, session.handoff, session.pid)
 	}
 }
 
@@ -309,7 +313,7 @@ func (o *fastSandboxSubjectLaunchOwner) published(running *mitmproxy.Running) {
 	defer o.mu.Unlock()
 	if o.server != nil {
 		if session := o.sessions[running]; session != nil {
-			o.server.publishSubjectClient(session.client, session.handoff)
+			o.server.publishSubjectProcess(session.client, session.handoff, session.pid)
 		}
 	}
 }

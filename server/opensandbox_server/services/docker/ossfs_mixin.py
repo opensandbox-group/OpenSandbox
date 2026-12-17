@@ -16,13 +16,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import os
 import posixpath
 import re
 import subprocess
 import tempfile
-from typing import Any, Optional
+from contextlib import contextmanager
+from threading import Lock
+from typing import TYPE_CHECKING, Any, Iterator, Optional
 from uuid import uuid4
 
 from fastapi import HTTPException, status
@@ -34,6 +38,14 @@ logger = logging.getLogger(__name__)
 
 
 class OSSFSMixin:
+    if TYPE_CHECKING:
+        from opensandbox_server.config import AppConfig
+
+        app_config: AppConfig
+        _ossfs_mount_lock: Lock
+        _ossfs_mount_ref_counts: dict[str, int]
+        _ossfs_mount_fingerprints: dict[str, str]
+        _ossfs_path_locks: Any
 
     @staticmethod
     def _validate_bucket_name(bucket: str) -> None:
@@ -62,7 +74,7 @@ class OSSFSMixin:
     @staticmethod
     def _validate_ossfs_option(option: str) -> None:
         """Validate OSSFS option to prevent command injection."""
-        dangerous_chars = [';', '&', '|', '`', '$', '(', ')', '<', '>', '\n', '\r']
+        dangerous_chars = [';', '&', '|', '`', '$', '(', ')', '<', '>', '\n', '\r', '\x00']
         for char in dangerous_chars:
             if char in option:
                 raise HTTPException(
@@ -70,7 +82,7 @@ class OSSFSMixin:
                     detail={
                         "code": SandboxErrorCodes.INVALID_PARAMETER,
                         "message": (
-                            f"Invalid OSSFS option: contains forbidden character '{char}'. "
+                            f"Invalid OSSFS option: contains forbidden character {char!r}. "
                             "Options must not contain shell metacharacters."
                         ),
                     },
@@ -96,7 +108,7 @@ class OSSFSMixin:
                 },
             )
 
-        dangerous_chars = [';', '&', '|', '`', '$', '(', ')', '<', '>', '\n', '\r']
+        dangerous_chars = [';', '&', '|', '`', '$', '(', ')', '<', '>', '\n', '\r', '\x00']
         for char in dangerous_chars:
             if char in path:
                 raise HTTPException(
@@ -104,7 +116,7 @@ class OSSFSMixin:
                     detail={
                         "code": SandboxErrorCodes.INVALID_PARAMETER,
                         "message": (
-                            f"Invalid mount path: contains forbidden character '{char}'. "
+                            f"Invalid mount path: contains forbidden character {char!r}. "
                             "Paths must not contain shell metacharacters."
                         ),
                     },
@@ -121,7 +133,7 @@ class OSSFSMixin:
                     "message": "Endpoint URL cannot be empty.",
                 },
             )
-        dangerous_chars = [';', '&', '|', '`', '$', '(', ')', '<', '>', '\n', '\r', ' ']
+        dangerous_chars = [';', '&', '|', '`', '$', '(', ')', '<', '>', '\n', '\r', ' ', '\x00']
         for char in dangerous_chars:
             if char in endpoint_url:
                 raise HTTPException(
@@ -129,11 +141,54 @@ class OSSFSMixin:
                     detail={
                         "code": SandboxErrorCodes.INVALID_PARAMETER,
                         "message": (
-                            f"Invalid endpoint URL: contains forbidden character '{char}'. "
+                            f"Invalid endpoint URL: contains forbidden character {char!r}. "
                             "URLs must not contain shell metacharacters or spaces."
                         ),
                     },
                 )
+
+    @staticmethod
+    def _validate_ossfs_credentials(
+        access_key_id: Optional[str],
+        access_key_secret: Optional[str],
+        version: Optional[str] = None,
+    ) -> None:
+        """Validate OSSFS credentials against config/passwd file injection."""
+        if (
+            not isinstance(access_key_id, str)
+            or not isinstance(access_key_secret, str)
+            or not access_key_id
+            or not access_key_secret
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_OSSFS_CREDENTIALS,
+                    "message": (
+                        "OSSFS inline credentials are required: "
+                        "accessKeyId and accessKeySecret must be provided."
+                    ),
+                },
+            )
+        forbidden = ("\n", "\r", "\x00")
+        if any(ch in access_key_id or ch in access_key_secret for ch in forbidden):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_OSSFS_CREDENTIALS,
+                    "message": (
+                        "OSSFS credentials must not contain newline or NUL characters."
+                    ),
+                },
+            )
+        if (version or "2.0") == "1.0" and ":" in access_key_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_OSSFS_CREDENTIALS,
+                    "message": "OSSFS v1.0 accessKeyId must not contain ':'.",
+                },
+            )
 
     @staticmethod
     def _normalize_ossfs_option(raw_option: str) -> str:
@@ -272,21 +327,49 @@ class OSSFSMixin:
                 },
             )
 
+    def _ossfs_volume_fingerprint(self, volume: Any) -> Optional[str]:
+        """Compute a digest of the OSSFS mount parameters for safe mount sharing."""
+        ossfs = getattr(volume, "ossfs", None) if volume is not None else None
+        if ossfs is None:
+            return None
+        access_key_id = getattr(ossfs, "access_key_id", None)
+        access_key_secret = getattr(ossfs, "access_key_secret", None)
+        endpoint = getattr(ossfs, "endpoint", None)
+        bucket = getattr(ossfs, "bucket", None)
+        if not (
+            isinstance(access_key_id, str)
+            and isinstance(access_key_secret, str)
+            and isinstance(endpoint, str)
+            and isinstance(bucket, str)
+        ):
+            return None
+        version = getattr(ossfs, "version", None) or "2.0"
+        sub_path = (getattr(volume, "sub_path", None) or "").strip("/")
+        raw_options = getattr(ossfs, "options", None) or []
+        normalized_options = sorted(
+            self._normalize_ossfs_option(opt)
+            for opt in raw_options
+            if self._normalize_ossfs_option(opt)
+        )
+        payload = "\x00".join(
+            [
+                str(version),
+                normalize_external_endpoint_url(endpoint),
+                bucket,
+                sub_path,
+                access_key_id,
+                access_key_secret,
+                "\x1f".join(normalized_options),
+            ]
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
     def _mount_ossfs_backend_path(self, volume, backend_path: str) -> None:
         """Mount OSS bucket/path to backend_path with version-specific OSSFS arguments."""
         access_key_id = volume.ossfs.access_key_id
         access_key_secret = volume.ossfs.access_key_secret
-        if not access_key_id or not access_key_secret:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "code": SandboxErrorCodes.INVALID_OSSFS_CREDENTIALS,
-                    "message": (
-                        "OSSFS inline credentials are required: "
-                        "accessKeyId and accessKeySecret must be provided."
-                    ),
-                },
-            )
+        version = volume.ossfs.version or "2.0"
+        self._validate_ossfs_credentials(access_key_id, access_key_secret, version)
         os.makedirs(backend_path, exist_ok=True)
 
         bucket = volume.ossfs.bucket
@@ -297,7 +380,6 @@ class OSSFSMixin:
 
         passwd_file: Optional[str] = None
         conf_file: Optional[str] = None
-        version = volume.ossfs.version or "2.0"
         try:
             if version == "1.0":
                 passwd_file = os.path.join(
@@ -360,6 +442,22 @@ class OSSFSMixin:
                 except OSError:
                     pass
 
+    @contextmanager
+    def _ossfs_path_lock(self, mount_key: str) -> Iterator[None]:
+        """Serialize mounting and unmounting one OSSFS path.
+
+        Other paths are not blocked by a slow mount or unmount; the shared
+        _ossfs_mount_lock only guards the ref counts and this lock table.
+        """
+        with self._ossfs_mount_lock:
+            lock = self._ossfs_path_locks.get(mount_key)
+            if lock is None:
+                lock = Lock()
+                self._ossfs_path_locks[mount_key] = lock
+        # Active and waiting calls retain the lock; idle entries disappear.
+        with lock:
+            yield
+
     def _ensure_ossfs_mounted(self, volume_or_mount_key) -> str:
         """Ensure OSSFS backend path is mounted and return mount key."""
         if isinstance(volume_or_mount_key, str):
@@ -371,11 +469,37 @@ class OSSFSMixin:
             backend_path, _ = self._resolve_ossfs_paths(volume)
             mount_key = backend_path
 
-        with self._ossfs_mount_lock:
-            current = self._ossfs_mount_ref_counts.get(mount_key, 0)
-            if current > 0:
-                self._ossfs_mount_ref_counts[mount_key] = current + 1
-                return mount_key
+        fingerprint = self._ossfs_volume_fingerprint(volume)
+        fingerprints: Optional[dict[str, str]] = getattr(
+            self, "_ossfs_mount_fingerprints", None
+        )
+        if fingerprints is None:
+            fingerprints = {}
+            self._ossfs_mount_fingerprints = fingerprints
+
+        with self._ossfs_path_lock(mount_key):
+            with self._ossfs_mount_lock:
+                current = self._ossfs_mount_ref_counts.get(mount_key, 0)
+                if current > 0:
+                    existing_fp = fingerprints.get(mount_key)
+                    if (
+                        fingerprint is not None
+                        and existing_fp is not None
+                        and not hmac.compare_digest(existing_fp, fingerprint)
+                    ):
+                        vol_name = getattr(volume, "name", mount_key)
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail={
+                                "code": SandboxErrorCodes.OSSFS_MOUNT_FAILED,
+                                "message": (
+                                    f"Volume '{vol_name}': OSSFS path '{mount_key}' is "
+                                    "already mounted with different credentials or options."
+                                ),
+                            },
+                        )
+                    self._ossfs_mount_ref_counts[mount_key] = current + 1
+                    return mount_key
 
             if not os.path.ismount(backend_path):
                 if volume is None:
@@ -391,30 +515,45 @@ class OSSFSMixin:
                     )
                 self._mount_ossfs_backend_path(volume, backend_path)
 
-            self._ossfs_mount_ref_counts[mount_key] = 1
+            with self._ossfs_mount_lock:
+                self._ossfs_mount_ref_counts[mount_key] = 1
+                if fingerprint is not None:
+                    fingerprints[mount_key] = fingerprint
             return mount_key
 
     def _release_ossfs_mount(self, mount_key: str) -> None:
-        """Release one reference and unmount when ref count reaches zero."""
+        """Release one reference and unmount when ref count reaches zero.
+
+        The unmount runs under the path lock, like the mount in
+        _ensure_ossfs_mounted, so a concurrent create of the same path waits
+        for it and mounts again instead of reusing a path that is being
+        unmounted.
+        """
         self._validate_mount_path(mount_key)
 
-        with self._ossfs_mount_lock:
-            current = self._ossfs_mount_ref_counts.get(mount_key, 0)
-            if current <= 0:
-                logger.warning(
-                    f"Skipping OSSFS unmount for untracked mount key '{mount_key}'."
-                )
-                return
-            if current == 1:
+        with self._ossfs_path_lock(mount_key):
+            with self._ossfs_mount_lock:
+                current = self._ossfs_mount_ref_counts.get(mount_key, 0)
+                if current <= 0:
+                    logger.warning(
+                        f"Skipping OSSFS unmount for untracked mount key '{mount_key}'."
+                    )
+                    return
+                if current > 1:
+                    self._ossfs_mount_ref_counts[mount_key] = current - 1
+                    return
+
+            if os.path.ismount(mount_key):
+                self._unmount_ossfs_path(mount_key)
+
+            with self._ossfs_mount_lock:
                 self._ossfs_mount_ref_counts.pop(mount_key, None)
-                should_unmount = True
-            else:
-                self._ossfs_mount_ref_counts[mount_key] = current - 1
-                should_unmount = False
+                fingerprints = getattr(self, "_ossfs_mount_fingerprints", None)
+                if fingerprints is not None:
+                    fingerprints.pop(mount_key, None)
 
-        if not should_unmount or not os.path.ismount(mount_key):
-            return
-
+    @staticmethod
+    def _unmount_ossfs_path(mount_key: str) -> None:
         errors: list[str] = []
         for cmd in (["fusermount", "-u", mount_key], ["umount", mount_key]):
             result = subprocess.run(
@@ -477,16 +616,10 @@ class OSSFSMixin:
                 },
             )
 
-        if not volume.ossfs.access_key_id or not volume.ossfs.access_key_secret:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "code": SandboxErrorCodes.INVALID_OSSFS_CREDENTIALS,
-                    "message": (
-                        "OSSFS inline credentials are required: "
-                        "accessKeyId and accessKeySecret must be provided."
-                    ),
-                },
-            )
+        self._validate_ossfs_credentials(
+            volume.ossfs.access_key_id,
+            volume.ossfs.access_key_secret,
+            volume.ossfs.version,
+        )
 
         self._resolve_ossfs_paths(volume)

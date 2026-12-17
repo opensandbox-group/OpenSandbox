@@ -35,7 +35,6 @@ class TenantRecord:
 
 
 def _load_toml(path: Path) -> dict:
-    """Parse TOML file: stdlib tomllib (3.11+) wants str; tomli backport wants bytes."""
     raw = path.read_bytes()
     try:
         return tomllib.loads(raw)
@@ -48,10 +47,22 @@ def _read_tenants_file(path: Path) -> list[TenantRecord]:
     records: list[TenantRecord] = []
     seen_keys: dict[str, str] = {}
 
-    for raw in data.get("tenants", []):
-        name = raw["name"]
-        namespace = raw["namespace"]
+    tenants = data.get("tenants", [])
+    if not isinstance(tenants, list):
+        raise ValueError("tenants must be an array of tables")
+    for raw in tenants:
+        if not isinstance(raw, dict):
+            raise ValueError("Each tenant must be a table")
+        name = raw.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Tenant name must be a non-empty string")
+        namespace = raw.get("namespace")
+        if not isinstance(namespace, str) or not namespace.strip():
+            raise ValueError(f"Tenant {name!r} namespace must be a non-empty string")
         api_keys = raw.get("api_keys") or []
+        # A string would otherwise be iterated, making each character a key.
+        if not isinstance(api_keys, list):
+            raise ValueError(f"Tenant {name!r} api_keys must be a list")
         if not api_keys:
             raise ValueError(f"Tenant {name!r} has no api_keys")
         for key in api_keys:

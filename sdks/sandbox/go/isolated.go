@@ -213,19 +213,20 @@ type HardeningStatus struct {
 	Seccomp      *HardeningLayerState `json:"seccomp"`
 	Landlock     *HardeningLayerState `json:"landlock"`
 	Ebpf         *HardeningLayerState `json:"ebpf"`
+	CgroupQoS    *HardeningLayerState `json:"cgroup_qos,omitempty"`
 }
 
 // IsolatedCapabilities reports isolation capabilities.
 type IsolatedCapabilities struct {
-	Available        bool             `json:"available"`
-	Isolator         string           `json:"isolator,omitempty"`
-	Version          string           `json:"version,omitempty"`
-	Message          string           `json:"message,omitempty"`
-	SetprivAvailable bool             `json:"setpriv_available"`
-	UsernsAvailable  bool             `json:"userns_available"`
-	CommitSupported  bool             `json:"commit_supported"`
-	DiffSupported    bool             `json:"diff_supported"`
-	Hardening        *HardeningStatus `json:"hardening,omitempty"`
+	Available           bool             `json:"available"`
+	Isolator            string           `json:"isolator,omitempty"`
+	Version             string           `json:"version,omitempty"`
+	Message             string           `json:"message,omitempty"`
+	SetprivAvailable    bool             `json:"setpriv_available"`
+	SetprivNetAvailable bool             `json:"setpriv_net_available"`
+	UsernsAvailable     bool             `json:"userns_available"`
+	UsernsNetAvailable  bool             `json:"userns_net_available"`
+	Hardening           *HardeningStatus `json:"hardening,omitempty"`
 }
 
 // IsolatedCreate creates an isolated bash session.
@@ -342,7 +343,9 @@ func (e *ExecdClient) IsolatedRunLogs(ctx context.Context, sessionID, runID stri
 		for k, v := range e.client.headers {
 			req.Header.Set(k, v)
 		}
-		if e.client.apiKey != "" {
+		// A caller-supplied auth header entry (any casing, including empty)
+		// takes precedence over the configured token.
+		if e.client.apiKey != "" && !hasHeaderName(req.Header, e.client.authHeader) {
 			req.Header.Set(e.client.authHeader, e.client.apiKey)
 		}
 		req.Header.Set("Accept", "text/plain")

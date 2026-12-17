@@ -399,9 +399,8 @@ def test_proxy_openapi_describes_transparent_responses(
     for status_code in ("default", "200"):
         assert responses[status_code]["description"]
         assert responses[status_code]["content"] == {"*/*": {}}
-    assert responses["422"]["content"] == {
-        "application/json": {"schema": {"$ref": "#/components/schemas/HTTPValidationError"}}
-    }
+    assert "422" not in responses
+    assert "400" not in responses
 
 
 @pytest.mark.parametrize(
@@ -471,8 +470,9 @@ def test_proxy_invalid_port_preserves_validation_error(
         f"{prefix}/sandboxes/sbx-123/proxy/not-a-port{suffix}", headers=auth_headers
     )
 
-    assert response.status_code == 422
+    assert response.status_code == 400
     assert response.headers["content-type"] == "application/json"
+    assert response.json()["code"] == "SANDBOX::INVALID_PARAMETER"
 
 
 @pytest.mark.parametrize(
@@ -541,6 +541,7 @@ def test_proxy_forwards_filtered_headers_and_query(
         "X-Forwarded-Host": "attacker.example",
         "X-Forwarded-Proto": "https",
         "X-Real-Ip": "203.0.113.99",
+        "X-EXECD-ACCESS-TOKEN": "execd-token",
     }
 
     response = client.post(
@@ -574,6 +575,7 @@ def test_proxy_forwards_filtered_headers_and_query(
     assert lowered_headers.get("x-forwarded-proto") == "http"
     assert lowered_headers.get("x-forwarded-host") != "attacker.example"
     assert lowered_headers.get("x-forwarded-for") != "203.0.113.99"
+    assert lowered_headers.get("x-execd-access-token") == "execd-token"
     assert fake_client.response.aclose_called is True
 
 
@@ -1560,6 +1562,45 @@ def test_proxy_websocket_forwards_encoded_path_unchanged(
     assert connector.calls[0]["uri"] == f"ws://10.57.1.91:40109/{suffix}"
 
 
+@pytest.mark.asyncio
+async def test_lifespan_configures_shared_http_client_connect_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+
+    import opensandbox_server.api.templates as templates_api
+    import opensandbox_server.main as main_module
+
+    async def _noop_async(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(main_module, "tenant_provider", None)
+    monkeypatch.setattr(main_module, "api_key_confirm", lambda **_kwargs: None)
+    monkeypatch.setattr(main_module, "validate_secure_runtime_on_startup", _noop_async)
+    monkeypatch.setattr(main_module, "require_extension_service", lambda _service: None)
+    monkeypatch.setattr(main_module, "start_renew_intent_consumer", _noop_async)
+    monkeypatch.setattr(main_module, "start_idle_pause_sweeper", _noop_async)
+    monkeypatch.setattr(main_module, "setup_otel_metrics", lambda _cfg: None)
+    monkeypatch.setattr(main_module, "shutdown_otel_metrics", lambda: None)
+    monkeypatch.setattr(main_module, "sandbox_service", SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(main_module, "snapshot_service", SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(main_module, "close_snapshot_repository", lambda: None)
+    monkeypatch.setattr(templates_api, "close_template_service", lambda: None)
+
+    test_app = FastAPI()
+    async with main_module.lifespan(test_app):
+        http_client = test_app.state.http_client
+        assert isinstance(http_client, httpx.AsyncClient)
+        assert http_client.timeout == httpx.Timeout(180.0, connect=10.0)
+        assert http_client.timeout.connect == 10.0
+        assert http_client.timeout.read == 180.0
+        assert http_client.timeout.write == 180.0
+        assert http_client.timeout.pool == 180.0
+        assert not http_client.is_closed
+
+    assert http_client.is_closed
+
+
 @pytest.mark.parametrize(
     "connection_error",
     [httpx.ConnectError("connection refused"), httpx.ConnectTimeout("connection timed out")],
@@ -1804,6 +1845,45 @@ def test_networkpolicy_route_forwards_egress_auth_header(
     assert egress_headers[0][1] == "injected-egress-token"
 
 
+@pytest.mark.parametrize(
+    ("method", "body"),
+    [("PATCH", [{"action": "deny", "target": "example.com"}]), ("DELETE", ["example.com"])],
+)
+def test_networkpolicy_route_forwards_drop_established(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+    method: str,
+    body: list,
+) -> None:
+    class StubService:
+        @staticmethod
+        def get_endpoint(sandbox_id: str, port: int, resolve_internal: bool = False, use_proxy_host: bool = False) -> Endpoint:
+            return Endpoint(endpoint="10.57.1.91:18080")
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+
+    fake_client = _FakeAsyncClient()
+    fake_client.response = _FakeStreamingResponse(
+        status_code=200,
+        headers={"content-type": "application/json"},
+        chunks=[b'{"status":"ok","droppedEstablished":0}'],
+    )
+    _set_http_client(client, fake_client)
+
+    response = client.request(
+        method,
+        "/v1/sandboxes/sbx-123/networkpolicy?dropEstablished=true",
+        headers=auth_headers,
+        json=body,
+    )
+
+    assert response.status_code == 200
+    assert fake_client.built is not None
+    assert fake_client.built["method"] == method
+    assert fake_client.built["url"] == "http://10.57.1.91:18080/policy?dropEstablished=true"
+
+
 def test_credential_vault_route_forwards_egress_auth_header(
     client: TestClient,
     auth_headers: dict,
@@ -1850,6 +1930,219 @@ def test_credential_vault_route_forwards_egress_auth_header(
     ]
     assert len(egress_headers) == 1
     assert egress_headers[0][1] == "injected-egress-token"
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "payload", "expected_backend_path"),
+    [
+        ("GET", "/v1/sandboxes/sbx-123/networkpolicy", None, "/policy"),
+        (
+            "PUT",
+            "/v1/sandboxes/sbx-123/networkpolicy",
+            {"defaultAction": "deny", "egress": [{"action": "allow", "target": "example.com"}]},
+            "/policy",
+        ),
+        (
+            "PATCH",
+            "/v1/sandboxes/sbx-123/networkpolicy",
+            [{"action": "deny", "target": "example.com"}],
+            "/policy",
+        ),
+        ("DELETE", "/v1/sandboxes/sbx-123/networkpolicy", ["example.com"], "/policy"),
+        (
+            "POST",
+            "/v1/sandboxes/sbx-123/credential-vault",
+            {"credentials": [], "bindings": []},
+            "/credential-vault",
+        ),
+        ("GET", "/v1/sandboxes/sbx-123/credential-vault", None, "/credential-vault"),
+        (
+            "PATCH",
+            "/v1/sandboxes/sbx-123/credential-vault",
+            {"credentials": {"delete": ["old-key"]}},
+            "/credential-vault",
+        ),
+        ("DELETE", "/v1/sandboxes/sbx-123/credential-vault", None, "/credential-vault"),
+        (
+            "GET",
+            "/v1/sandboxes/sbx-123/credential-vault/credentials",
+            None,
+            "/credential-vault/credentials",
+        ),
+        (
+            "GET",
+            "/v1/sandboxes/sbx-123/credential-vault/credentials/api-key",
+            None,
+            "/credential-vault/credentials/api-key",
+        ),
+        (
+            "GET",
+            "/v1/sandboxes/sbx-123/credential-vault/bindings",
+            None,
+            "/credential-vault/bindings",
+        ),
+        (
+            "GET",
+            "/v1/sandboxes/sbx-123/credential-vault/bindings/ext-api",
+            None,
+            "/credential-vault/bindings/ext-api",
+        ),
+    ],
+)
+def test_internal_control_routes_bypass_secure_access_and_strip_token_for_direct_pod(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+    method: str,
+    path: str,
+    payload: Any,
+    expected_backend_path: str,
+) -> None:
+    """API-key-authenticated internal control-plane routes (/networkpolicy,
+    /credential-vault) must not require callers to supply OpenSandbox-Secure-Access
+    and must not leak that gateway token when connecting directly to the pod."""
+
+    class StubService:
+        @staticmethod
+        def get_endpoint(
+            sandbox_id: str,
+            port: int,
+            resolve_internal: bool = False,
+            use_proxy_host: bool = False,
+        ) -> Endpoint:
+            assert sandbox_id == "sbx-123"
+            assert port == 18080
+            assert resolve_internal is True
+            assert use_proxy_host is False
+            return Endpoint(
+                endpoint="10.57.1.91:18080",
+                headers={
+                    OPEN_SANDBOX_EGRESS_AUTH_HEADER: "injected-egress-token",
+                    OPEN_SANDBOX_SECURE_ACCESS_HEADER: "secure-token",
+                },
+            )
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+
+    fake_client = _FakeAsyncClient()
+    fake_client.response = _FakeStreamingResponse(
+        status_code=200,
+        headers={"content-type": "application/json"},
+        chunks=[b'{"status":"ok"}'],
+    )
+    _set_http_client(client, fake_client)
+
+    request_kwargs: dict[str, Any] = {"headers": auth_headers}
+    if payload is not None:
+        request_kwargs["json"] = payload
+    response = client.request(method, path, **request_kwargs)
+
+    assert response.status_code == 200
+    assert fake_client.built is not None
+    assert fake_client.built["method"] == method
+    assert fake_client.built["url"] == f"http://10.57.1.91:18080{expected_backend_path}"
+    lowered_headers = {k.lower(): v for k, v in fake_client.built["headers"].items()}
+    assert lowered_headers[OPEN_SANDBOX_EGRESS_AUTH_HEADER.lower()] == "injected-egress-token"
+    assert OPEN_SANDBOX_SECURE_ACCESS_HEADER.lower() not in lowered_headers
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_backend_path"),
+    [
+        ("/v1/sandboxes/sbx-123/networkpolicy", "/policy"),
+        ("/v1/sandboxes/sbx-123/credential-vault", "/credential-vault"),
+    ],
+)
+def test_internal_control_routes_forward_trusted_secure_access_via_gateway(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+    path: str,
+    expected_backend_path: str,
+) -> None:
+    """When proxy.resolve_internal is False, internal control-plane routes traverse
+    the ingress gateway and must forward the trusted endpoint secure-access token
+    while discarding any caller-supplied value."""
+
+    class StubService:
+        @staticmethod
+        def get_endpoint(
+            sandbox_id: str,
+            port: int,
+            resolve_internal: bool = False,
+            use_proxy_host: bool = False,
+        ) -> Endpoint:
+            assert sandbox_id == "sbx-123"
+            assert port == 18080
+            assert resolve_internal is False
+            assert use_proxy_host is True
+            return Endpoint(
+                endpoint="gateway.internal:8080",
+                headers={
+                    OPEN_SANDBOX_INGRESS_HEADER: "sbx-123-18080",
+                    OPEN_SANDBOX_EGRESS_AUTH_HEADER: "injected-egress-token",
+                    OPEN_SANDBOX_SECURE_ACCESS_HEADER: "trusted-secure-token",
+                },
+            )
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(
+        proxy_api,
+        "get_config",
+        lambda: SimpleNamespace(proxy=SimpleNamespace(resolve_internal=False)),
+    )
+
+    fake_client = _FakeAsyncClient()
+    fake_client.response = _FakeStreamingResponse(
+        status_code=200,
+        headers={"content-type": "application/json"},
+        chunks=[b'{"status":"ok"}'],
+    )
+    _set_http_client(client, fake_client)
+
+    response = client.get(
+        path,
+        headers={
+            **auth_headers,
+            OPEN_SANDBOX_SECURE_ACCESS_HEADER.lower(): "caller-spoofed-token",
+            OPEN_SANDBOX_EGRESS_AUTH_HEADER.lower(): "caller-fake-egress",
+        },
+    )
+
+    assert response.status_code == 200
+    assert fake_client.built is not None
+    assert fake_client.built["url"] == f"http://gateway.internal:8080{expected_backend_path}"
+    secure_headers = [
+        (k, v)
+        for k, v in fake_client.built["headers"].items()
+        if k.lower() == OPEN_SANDBOX_SECURE_ACCESS_HEADER.lower()
+    ]
+    egress_headers = [
+        (k, v)
+        for k, v in fake_client.built["headers"].items()
+        if k.lower() == OPEN_SANDBOX_EGRESS_AUTH_HEADER.lower()
+    ]
+    assert len(secure_headers) == 1
+    assert secure_headers[0][1] == "trusted-secure-token"
+    assert len(egress_headers) == 1
+    assert egress_headers[0][1] == "injected-egress-token"
+
+
+def test_filter_proxy_headers_never_forwards_secure_access_for_external_proxy() -> None:
+    """Defense-in-depth: forward_secure_access has no effect unless internal=True."""
+    forwarded = proxy_api._filter_proxy_headers(
+        {OPEN_SANDBOX_SECURE_ACCESS_HEADER: "caller-token", "X-Trace": "1"},
+        {
+            OPEN_SANDBOX_INGRESS_HEADER: "sbx-123-8080",
+            OPEN_SANDBOX_SECURE_ACCESS_HEADER: "trusted-token",
+        },
+        internal=False,
+        forward_secure_access=True,
+    )
+    lowered = {k.lower(): v for k, v in forwarded.items()}
+    assert OPEN_SANDBOX_SECURE_ACCESS_HEADER.lower() not in lowered
+    assert lowered[OPEN_SANDBOX_INGRESS_HEADER.lower()] == "sbx-123-8080"
+    assert lowered["x-trace"] == "1"
 
 
 def test_credential_vault_route_forwards_exchange_payload_verbatim(

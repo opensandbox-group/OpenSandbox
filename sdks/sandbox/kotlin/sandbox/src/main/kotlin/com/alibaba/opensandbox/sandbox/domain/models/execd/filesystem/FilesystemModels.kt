@@ -49,8 +49,8 @@ data class ReadBytesResponse<T>(
  *
  * @property path Absolute path of the file or directory
  * @property mode Unix file mode/permissions as integer (e.g., 644 for rw-r--r--)
- * @property owner Owner username of the file or directory
- * @property group Group name of the file or directory
+ * @property owner Owner name or decimal UID string if unmapped on ordinary Unix routes
+ * @property group Group name or decimal GID string if unmapped on ordinary Unix routes
  * @property size Size of the file in bytes (0 for directories)
  * @property modifiedAt Timestamp when the entry was last modified
  * @property createdAt Timestamp when the entry was created
@@ -71,12 +71,13 @@ class EntryInfo(
  *
  * Creates or overwrites a file with the specified content, permissions, and ownership.
  * Supports both text and binary data through flexible data parameter.
+ * Isolated-session writes use session ownership.
  *
  * @property path Destination file path where content will be written
  * @property data Content to write - can be String or ByteArray
  * @property mode Unix file permissions as integer (default: 755)
- * @property owner Owner username to set (null to use default in sandbox)
- * @property group Group name to set (null to use default in sandbox)
+ * @property owner Owner name or decimal UID string on ordinary Unix routes (null to omit)
+ * @property group Group name or decimal GID string on ordinary Unix routes (null to omit)
  * @property encoding Character encoding for String data (default: UTF-8)
  */
 class WriteEntry private constructor(
@@ -196,10 +197,11 @@ class MoveEntry private constructor(
  *
  * Updates the permissions and/or ownership of an existing file or directory
  * without modifying its content. Only specified properties will be changed.
+ * Isolated-session permission updates ignore ownership fields.
  *
  * @property path Target path of the file or directory to modify
- * @property owner New owner username (null to keep current owner)
- * @property group New group name (null to keep current group)
+ * @property owner Owner name or decimal UID string on ordinary Unix routes (null to keep current owner)
+ * @property group Group name or decimal GID string on ordinary Unix routes (null to keep current group)
  * @property mode New Unix file permissions as integer (default: 755)
  */
 class SetPermissionEntry private constructor(
@@ -360,5 +362,72 @@ class SearchEntry private constructor(
                 pattern = patternValue,
             )
         }
+    }
+}
+
+/**
+ * One event of a filesystem watch.
+ *
+ * @property type `init`, `create`, `write`, `remove`, `rename`, `chmod`, `overflow` or
+ *   `error`. Newer servers may send other types, which callers should ignore.
+ *   `overflow` means events were lost: rescan what you care about.
+ * @property path The entry that changed, or the watched directory on `init`
+ * @property newPath Destination of a `rename` within the watched tree; null for a
+ *   move out of it. A move into the tree is reported as `create`.
+ * @property isDir Whether the entry is a directory, on change events
+ * @property recursive Whether subdirectories are watched, on `init`
+ * @property error Why the stream ended, on `error`
+ * @property timestamp When execd read the event, in Unix milliseconds
+ */
+data class FilesystemEvent(
+    val type: String,
+    val path: String? = null,
+    val newPath: String? = null,
+    val isDir: Boolean = false,
+    val recursive: Boolean = false,
+    val error: String? = null,
+    val timestamp: Long,
+)
+
+/** A kind of change a filesystem watch can be limited to. */
+enum class FilesystemChangeType(val value: String) {
+    CREATE("create"),
+    WRITE("write"),
+    REMOVE("remove"),
+    RENAME("rename"),
+    CHMOD("chmod"),
+}
+
+/**
+ * Options for a filesystem watch.
+ *
+ * @property recursive Also watch subdirectories, including ones created later
+ * @property events Kinds of change to deliver; empty means all. `init`, `overflow`,
+ *   `error` and the event that ends the stream are always delivered.
+ */
+class WatchOptions private constructor(
+    val recursive: Boolean,
+    val events: Set<FilesystemChangeType>,
+) {
+    companion object {
+        @JvmStatic
+        fun builder(): Builder = Builder()
+    }
+
+    class Builder {
+        private var recursive = false
+        private var events: Set<FilesystemChangeType> = emptySet()
+
+        fun recursive(recursive: Boolean): Builder {
+            this.recursive = recursive
+            return this
+        }
+
+        fun events(vararg events: FilesystemChangeType): Builder {
+            this.events = events.toSet()
+            return this
+        }
+
+        fun build(): WatchOptions = WatchOptions(recursive = recursive, events = events)
     }
 }

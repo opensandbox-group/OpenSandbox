@@ -18,19 +18,12 @@ set -euxo pipefail
 TAG=${TAG:-latest}
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SERVER_PID=""
 
+source "${REPO_ROOT}/scripts/common/docker-e2e-server.sh"
 source "${REPO_ROOT}/scripts/credential-vault-e2e-target.sh"
 
-cleanup_server() {
-  if [ -n "${SERVER_PID}" ]; then
-    kill "${SERVER_PID}" 2>/dev/null || true
-    wait "${SERVER_PID}" 2>/dev/null || true
-  fi
-}
-
 cleanup() {
-  cleanup_server
+  e2e_stop_server || true
   cleanup_credential_vault_e2e_target
 }
 trap cleanup EXIT
@@ -58,15 +51,7 @@ echo "-------- GO E2E test logs for execd --------" > /tmp/opensandbox-e2e/logs/
 export OPENSANDBOX_CREDENTIAL_VAULT_E2E_SANDBOX_IMAGE="${OPENSANDBOX_CREDENTIAL_VAULT_E2E_SANDBOX_IMAGE:-opensandbox/code-interpreter:${TAG}}"
 setup_credential_vault_e2e_target
 
-cd server
-export OPENSANDBOX_INSECURE_SERVER=YES
-uv sync
-uv run python -m opensandbox_server.main > server.log 2>&1 &
-SERVER_PID=$!
-cd ..
-
-# wait for server
-sleep 10
+e2e_start_server
 
 cd tests/go
 mkdir -p reports

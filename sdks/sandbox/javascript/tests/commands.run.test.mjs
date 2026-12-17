@@ -16,7 +16,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { CommandsAdapter, createExecdClient } from "../dist/internal.js";
-import { SandboxApiException } from "../dist/index.js";
+import { SandboxApiException, SandboxException } from "../dist/index.js";
 
 function createAdapter(responseBody, opts = {}) {
   const fetchImpl = async () =>
@@ -54,6 +54,16 @@ for (const explicitExitCode of [false, true]) {
     assert.equal(execution.exitCode, 0);
   });
 }
+
+test("CommandsAdapter.run rejects foreground EOF without a terminal event", async () => {
+  const adapter = createAdapter('data: {"type":"stdout","text":"partial"}\n\n');
+
+  await assert.rejects(adapter.run("echo test"), (error) => {
+    assert.ok(error instanceof SandboxException);
+    assert.equal(error.error.code, "COMMAND_STREAM_INCOMPLETE");
+    return true;
+  });
+});
 
 test("CommandsAdapter.run infers non-zero exitCode from final error state", async () => {
   const adapter = createAdapter(
@@ -263,21 +273,31 @@ test("CommandsAdapter.run propagates error.exit_code and prefers it over evalue"
   assert.equal(execution.exitCode, 3);
 });
 
-test("CommandsAdapter.run reports a signal kill (exit_code -1) as a failure", async () => {
-  const adapter = createAdapter(
-    [
-      'data: {"type":"init","text":"cmd-sig","timestamp":1}',
-      'data: {"type":"error","error":{"ename":"CommandExecError","evalue":"signal: terminated","traceback":["signal: terminated"],"exit_code":-1},"timestamp":2}',
-      "",
-    ].join("\n"),
-  );
+for (const [name, value, traceback, exitCode] of [
+  ["CommandExecError", "signal: terminated", ["signal: terminated"], -1],
+  ["CommandTimeout", "-1", ["signal: terminated"], -1],
+  ["CommandTimeout", "137", ["exit status 137"], 137],
+]) {
+  for (const inSession of [false, true]) {
+    test(`CommandsAdapter preserves ${name} fields: exitCode=${exitCode}, inSession=${inSession}`, async () => {
+      const error = { ename: name, evalue: value, traceback, exit_code: exitCode };
+      const adapter = createAdapter(
+        `data: ${JSON.stringify({ type: "error", error, timestamp: 2 })}\n\n`,
+      );
 
-  const execution = await adapter.run("kill -TERM $$");
+      const execution = inSession
+        ? await adapter.runInSession("sess-error", "cmd")
+        : await adapter.run("cmd");
 
-  assert.equal(execution.error?.exitCode, -1);
-  assert.equal(execution.exitCode, -1);
-  assert.equal(execution.complete, undefined);
-});
+      assert.equal(execution.error?.name, name);
+      assert.equal(execution.error?.value, value);
+      assert.deepEqual(execution.error?.traceback, traceback);
+      assert.equal(execution.error?.exitCode, exitCode);
+      assert.equal(execution.exitCode, exitCode);
+      assert.equal(execution.complete, undefined);
+    });
+  }
+}
 
 test("CommandsAdapter.run leaves exitCode null for start failures without exit_code", async () => {
   const adapter = createAdapter(
@@ -424,4 +444,146 @@ for (const failure of [false, true]) {
       assert.equal(stream.locked, false);
     });
   }
+}
+
+for (const faultCase of [
+  {
+    name: "empty_200_eof",
+    chunks: [],
+    failMidStream: false,
+    expectedStdout: [],
+    outcome: "incomplete",
+  },
+  {
+    name: "eof_after_init",
+    chunks: ['data: {"type":"init","text":"sess-init","timestamp":1}\n\n'],
+    failMidStream: false,
+    expectedStdout: [],
+    outcome: "incomplete",
+  },
+  {
+    name: "eof_after_partial_stdout",
+    chunks: [
+      'data: {"type":"init","text":"sess-part","timestamp":1}\n\n',
+      'data: {"type":"stdout","text":"part-1","timestamp":2}\n\n',
+      'data: {"type":"stdout","text":"part-2","timestamp":3}\n\n',
+    ],
+    failMidStream: false,
+    expectedStdout: ["part-1", "part-2"],
+    outcome: "incomplete",
+  },
+  {
+    name: "complete_after_stdout",
+    chunks: [
+      'data: {"type":"init","text":"sess-ok","timestamp":1}\n\n',
+      'data: {"type":"stdout","text":"done","timestamp":2}\n\n',
+      'data: {"type":"execution_complete","timestamp":3,"execution_time":4}\n\n',
+    ],
+    failMidStream: false,
+    expectedStdout: ["done"],
+    outcome: "complete",
+  },
+  {
+    name: "execution_error_terminal",
+    chunks: [
+      'data: {"type":"init","text":"sess-err","timestamp":1}\n\n',
+      'data: {"type":"error","error":{"ename":"CommandExecError","evalue":"9","traceback":["exit status 9"],"exit_code":9},"timestamp":2}\n\n',
+    ],
+    failMidStream: false,
+    expectedStdout: [],
+    outcome: "exec_error",
+  },
+  {
+    name: "transport_read_error_mid_stream",
+    chunks: [
+      'data: {"type":"init","text":"sess-drop","timestamp":1}\n\n',
+      'data: {"type":"stdout","text":"partial","timestamp":2}\n\n',
+    ],
+    failMidStream: true,
+    expectedStdout: ["partial"],
+    outcome: "transport_error",
+  },
+]) {
+  test(`CommandsAdapter.runInSession SSE fault matrix: ${faultCase.name}`, async () => {
+    let requestCount = 0;
+    const seenStdout = [];
+    const seenInit = [];
+    const encoder = new TextEncoder();
+    const encoded = faultCase.chunks.map((c) => encoder.encode(c));
+
+    const fetchImpl = async () => {
+      requestCount += 1;
+      let idx = 0;
+      const body = new ReadableStream({
+        pull(controller) {
+          if (idx < encoded.length) {
+            controller.enqueue(encoded[idx]);
+            idx += 1;
+            return;
+          }
+          if (faultCase.failMidStream) {
+            controller.error(new TypeError("terminated: socket hang up mid-stream"));
+            return;
+          }
+          controller.close();
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    };
+
+    const adapter = new CommandsAdapter(
+      {},
+      { baseUrl: "http://127.0.0.1:8080", fetch: fetchImpl },
+    );
+    const handlers = {
+      onInit: (ev) => {
+        seenInit.push(ev.id);
+      },
+      onStdout: (msg) => {
+        seenStdout.push(msg.text);
+      },
+    };
+
+    if (faultCase.outcome === "incomplete") {
+      await assert.rejects(
+        () => adapter.runInSession("sess-matrix", "export X=1", undefined, handlers),
+        (err) => {
+          assert.ok(err instanceof SandboxException);
+          assert.equal(err.error.code, "COMMAND_STREAM_INCOMPLETE");
+          return true;
+        },
+      );
+    } else if (faultCase.outcome === "transport_error") {
+      await assert.rejects(
+        () => adapter.runInSession("sess-matrix", "export X=1", undefined, handlers),
+        (err) => {
+          assert.ok(!(err instanceof SandboxException) || err.error.code !== "COMMAND_STREAM_INCOMPLETE");
+          assert.match(String(err), /mid-stream/);
+          return true;
+        },
+      );
+    } else if (faultCase.outcome === "complete") {
+      const execution = await adapter.runInSession("sess-matrix", "export X=1", undefined, handlers);
+      assert.equal(execution.id, "sess-ok");
+      assert.equal(execution.complete?.executionTimeMs, 4);
+      assert.equal(execution.error, undefined);
+      assert.equal(execution.exitCode, 0);
+      assert.deepEqual(execution.logs.stdout.map((m) => m.text), faultCase.expectedStdout);
+    } else if (faultCase.outcome === "exec_error") {
+      const execution = await adapter.runInSession("sess-matrix", "export X=1", undefined, handlers);
+      assert.equal(execution.id, "sess-err");
+      assert.equal(execution.complete, undefined);
+      assert.equal(execution.error?.exitCode, 9);
+      assert.equal(execution.exitCode, 9);
+    }
+
+    assert.deepEqual(seenStdout, faultCase.expectedStdout);
+    if (faultCase.name !== "empty_200_eof") {
+      assert.equal(seenInit.length, 1);
+    }
+    assert.equal(requestCount, 1);
+  });
 }

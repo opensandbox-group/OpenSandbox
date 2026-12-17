@@ -26,6 +26,27 @@ class ConnectionConfigUserAgentTest {
     fun `default userAgent matches package version`() {
         val config = ConnectionConfig.builder().build()
 
-        assertEquals("OpenSandbox-Kotlin-SDK/1.2.1", config.userAgent)
+        assertEquals("OpenSandbox-Kotlin-SDK/1.3.1", config.userAgent)
+    }
+
+    @Test
+    fun `protocol defaults from domain scheme unless explicitly overridden`() {
+        val inferred = ConnectionConfig.builder().domain("HTTPS://api.example.com:8443/").build()
+        assertEquals("https", inferred.protocol)
+        assertEquals("https://api.example.com:8443/v1", inferred.getBaseUrl())
+        assertEquals("https://10.0.0.1:44772", inferred.resolveEndpointBaseUrl("10.0.0.1:44772"))
+        assertEquals("https", inferred.copyWithoutConnectionPool().protocol)
+
+        val overridden =
+            ConnectionConfig.builder()
+                .domain("https://api.example.com:8443")
+                .protocol("http")
+                .build()
+        assertEquals("http", overridden.protocol)
+        assertEquals("https://api.example.com:8443/v1", overridden.getBaseUrl())
+        assertEquals("http://10.0.0.1:44772", overridden.resolveEndpointBaseUrl("10.0.0.1:44772"))
+
+        val envDefault = ConnectionConfig.builder().build()
+        assertEquals("https", envDefault.protocolForDomain("https://env.example.com"))
     }
 }

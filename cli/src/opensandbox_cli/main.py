@@ -35,7 +35,12 @@ from opensandbox_cli.commands.skills import skills_group
 from opensandbox_cli.commands.snapshot import snapshot_group
 from opensandbox_cli.commands.template import template_group
 from opensandbox_cli.commands.terminal import terminal
-from opensandbox_cli.config import _request_timeout_seconds, resolve_config
+from opensandbox_cli.config import (
+    _default_config_path,
+    _request_timeout_seconds,
+    resolve_config,
+)
+from opensandbox_cli.plugins import load_plugin_commands
 
 BANNER = r"""[bold cyan]
    ____                   _____                 _ _
@@ -90,8 +95,8 @@ class BannerGroup(click.Group):
 
 
 @click.group(cls=BannerGroup, context_settings={"help_option_names": ["-h", "--help"]})
-@click.option("--api-key", envvar="OPEN_SANDBOX_API_KEY", default=None, help="API key for authentication.")
-@click.option("--domain", envvar="OPEN_SANDBOX_DOMAIN", default=None, help="API server domain (e.g. localhost:8080).")
+@click.option("--api-key", default=None, help="API key for authentication.")
+@click.option("--domain", default=None, help="API server domain (e.g. localhost:8080).")
 @click.option("--protocol", type=click.Choice(["http", "https"]), default=None, help="Protocol (http/https).")
 @click.option("--request-timeout", type=int, default=None, help="Request timeout in seconds.")
 @click.option(
@@ -130,6 +135,7 @@ def cli(
         "protocol": protocol,
         "request_timeout": request_timeout,
         "use_server_proxy": use_server_proxy,
+        "no_color": no_color,
     }
 
     if ctx.invoked_subcommand == "config":
@@ -162,13 +168,14 @@ def cli(
             err=True,
         )
 
-    effective_config_path = config_path or Path.home() / ".opensandbox" / "config.toml"
-    ctx.obj = ClientContext(
+    effective_config_path = config_path or _default_config_path()
+    client_ctx = ClientContext(
         resolved_config=resolved,
         config_path=effective_config_path,
         cli_overrides=cli_overrides,
     )
-    ctx.call_on_close(lambda: ctx.obj.close())
+    ctx.obj = client_ctx
+    ctx.call_on_close(client_ctx.close)
 
 
 cli.add_command(sandbox_group)
@@ -182,3 +189,6 @@ cli.add_command(credential_vault_group)
 cli.add_command(config_group)
 cli.add_command(diagnostics_group)
 cli.add_command(skills_group)
+
+# Load third-party commands last so built-in command names always win.
+load_plugin_commands(cli)

@@ -12,10 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package activity records per-sandbox last-traffic observations in Redis as
-// a side effect of proxying (OSEP-0024 auto-pause). Writes are asynchronous,
-// coalesced per sandbox, and fire-and-forget: they never add synchronous
-// latency or failure modes to the proxy path.
+// Package activity records best-effort, asynchronous sandbox activity in Redis.
 package activity
 
 import (
@@ -67,7 +64,6 @@ type Recorder interface {
 	Record(namespace, sandboxID string)
 }
 
-// Noop is the disabled recorder.
 type Noop struct{}
 
 func (Noop) Record(string, string) {}
@@ -92,13 +88,13 @@ type observation struct {
 	atMillis  int64
 }
 
-// RedisRecorder is the Redis-backed activity writer.
 type RedisRecorder struct {
 	client    *redis.Client
 	cfg       RedisConfig
 	lastSent  sync.Map
 	ch        chan observation
 	stopped   atomic.Bool
+	workers   sync.WaitGroup
 	nowMillis func() int64
 
 	// scriptSHA caches the loaded Lua script; batches send EVALSHA and a
@@ -130,14 +126,22 @@ func NewRedisRecorder(ctx context.Context, client *redis.Client, cfg RedisConfig
 	}
 	r := &RedisRecorder{client: client, cfg: cfg, ch: make(chan observation, recordChanCap), nowMillis: nowMillis}
 	for range recordWorkers {
-		go r.runWorker(ctx)
+		r.workers.Add(1)
+		go func() {
+			defer r.workers.Done()
+			r.runWorker(ctx)
+		}()
 	}
 	go func() {
 		<-ctx.Done()
 		r.stopped.Store(true)
 	}()
 	if cfg.MinInterval > 0 {
-		go wait.UntilWithContext(ctx, r.runCleanupThrottle, cfg.MinInterval*2)
+		r.workers.Add(1)
+		go func() {
+			defer r.workers.Done()
+			wait.UntilWithContext(ctx, r.runCleanupThrottle, cfg.MinInterval*2)
+		}()
 	}
 	// Surface an unreachable Redis now; the recorder still starts — activity
 	// failures must never block the ingress.
@@ -148,12 +152,23 @@ func NewRedisRecorder(ctx context.Context, client *redis.Client, cfg RedisConfig
 	return r, nil
 }
 
+// Wait blocks until background workers exit after ctx cancellation.
+func (r *RedisRecorder) Wait() {
+	r.workers.Wait()
+}
+
 // runWorker drains observations into batches and flushes each batch as one
 // pipelined round trip. On shutdown it counts every observation still queued
 // so the dropped-writes metric matches the documented contract.
 func (r *RedisRecorder) runWorker(ctx context.Context) {
+	batch := make([]observation, 0, recordPipeBatchSize)
+	timer := time.NewTimer(recordPipeFlush)
+	timer.Stop()
+	defer timer.Stop()
+
 	for {
-		batch, ok := r.drainBatch(ctx)
+		var ok bool
+		batch, ok = r.drainBatch(ctx, batch[:0], timer)
 		if !ok {
 			break
 		}
@@ -171,33 +186,39 @@ func (r *RedisRecorder) runWorker(ctx context.Context) {
 	}
 }
 
-// drainBatch collects up to recordPipeBatchSize observations, returning
-// early on the flush window or shutdown. The bool reports whether the worker
-// should keep running.
-func (r *RedisRecorder) drainBatch(ctx context.Context) ([]observation, bool) {
-	batch := make([]observation, 0, recordPipeBatchSize)
-	timer := time.NewTimer(recordPipeFlush)
-	defer timer.Stop()
+// drainBatch blocks for the first observation without waking while idle, then
+// collects up to recordPipeBatchSize observations within recordPipeFlush.
+// The bool reports whether the worker should keep running.
+func (r *RedisRecorder) drainBatch(ctx context.Context, batch []observation, timer *time.Timer) ([]observation, bool) {
+	select {
+	case obs := <-r.ch:
+		batch = append(batch, obs)
+		if len(batch) >= recordPipeBatchSize {
+			return batch, true
+		}
+	case <-ctx.Done():
+		return nil, false
+	}
+
+	timer.Reset(recordPipeFlush)
 	for {
 		select {
 		case obs := <-r.ch:
 			batch = append(batch, obs)
 			if len(batch) >= recordPipeBatchSize {
+				timer.Stop()
 				return batch, true
 			}
 		case <-timer.C:
 			return batch, true
 		case <-ctx.Done():
-			if len(batch) == 0 {
-				return nil, false
-			}
+			timer.Stop()
 			return batch, true
 		}
 	}
 }
 
-// Record enqueues one observation, fire-and-forget: a full channel or
-// shutdown drops it, which can only delay a pause, never accelerate one.
+// Best-effort activity writes must not block the proxy path.
 func (r *RedisRecorder) Record(namespace, sandboxID string) {
 	if r.stopped.Load() {
 		return
@@ -213,10 +234,7 @@ func (r *RedisRecorder) Record(namespace, sandboxID string) {
 	}
 }
 
-// shouldRecord applies the per-sandbox min-interval coalescing; drops only
-// make the recorded last-active slightly stale. The compare-and-swap loop
-// keeps the bound exact under concurrency — a plain check-then-act would
-// let every request pass once the window reopens.
+// Compare-and-swap keeps min-interval coalescing exact under concurrent requests.
 func (r *RedisRecorder) shouldRecord(obs observation) bool {
 	if r.cfg.MinInterval <= 0 {
 		return true
@@ -244,7 +262,7 @@ func (r *RedisRecorder) doRecordBatch(batch []observation) {
 	for attempt := 0; ; attempt++ {
 		sha, err := r.loadedScriptSHA(ctx)
 		if err != nil {
-			r.dropBatch(batch, err)
+			r.dropBatch(len(batch), err)
 			return
 		}
 		pipe := r.client.Pipeline()
@@ -315,12 +333,12 @@ func isNoScriptErr(cmds []redis.Cmder, err error) bool {
 	return false
 }
 
-// dropBatch records a fully dropped batch; the first drop of a warn window
+// dropBatch records dropped activity writes; the first drop of a warn window
 // is escalated (sustained drops mean the sweeper is flying blind).
-func (r *RedisRecorder) dropBatch(batch []observation, err error) {
-	telemetry.RecordActivityWriteDropped(int64(len(batch)))
+func (r *RedisRecorder) dropBatch(dropped int, err error) {
+	telemetry.RecordActivityWriteDropped(int64(dropped))
 	fields := []logger.Field{
-		{Key: "batch", Value: len(batch)},
+		{Key: "batch", Value: dropped},
 		{Key: "error", Value: err},
 	}
 	now := time.Now().Unix()
@@ -333,30 +351,23 @@ func (r *RedisRecorder) dropBatch(batch []observation, err error) {
 
 func (r *RedisRecorder) reportBatchOutcome(batch []observation, cmds []redis.Cmder, err error) {
 	dropped := 0
-	if err != nil {
-		dropped = len(batch)
-	} else {
+	firstErr := err
+	if len(cmds) == len(batch) {
 		for _, cmd := range cmds {
-			if cmd.Err() != nil {
+			if cmdErr := cmd.Err(); cmdErr != nil {
 				dropped++
+				if firstErr == nil {
+					firstErr = cmdErr
+				}
 			}
 		}
 	}
+	if dropped == 0 && err != nil {
+		dropped = len(batch)
+	}
 	if dropped > 0 {
-		r.dropBatch(batch[:dropped], err)
+		r.dropBatch(dropped, firstErr)
 	}
-}
-
-// RedisClientFromDSN builds a Redis client from a redis:// DSN.
-func RedisClientFromDSN(dsn string) (*redis.Client, error) {
-	opts, err := redis.ParseURL(dsn)
-	if err != nil {
-		return nil, err
-	}
-	if opts == nil {
-		return nil, errors.New("activity: redis DSN produced nil options")
-	}
-	return redis.NewClient(opts), nil
 }
 
 func (r *RedisRecorder) runCleanupThrottle(_ context.Context) {

@@ -46,13 +46,14 @@ const streamResponseHeaderTimeout = 30 * time.Second
 
 // Client is the base HTTP client shared by LifecycleClient and EgressClient.
 type Client struct {
-	baseURL    string
-	apiKey     string
-	authHeader string
-	httpClient *http.Client
-	timeout    *time.Duration // stored separately, applied after all options
-	headers    map[string]string
-	retry      *RetryConfig
+	baseURL                  string
+	apiKey                   string
+	authHeader               string
+	protectedRedirectHeaders []string
+	httpClient               *http.Client
+	timeout                  *time.Duration // stored separately, applied after all options
+	headers                  map[string]string
+	retry                    *RetryConfig
 
 	// streamClient is a dedicated HTTP client for SSE streaming, created lazily.
 	// It disables connection pooling/keep-alive and has no overall request
@@ -70,12 +71,13 @@ type Client struct {
 func (c *Client) cloneWithBaseURL(baseURL string) *Client {
 	// Streaming state contains sync.Once and must never be copied from a live client.
 	cloned := &Client{
-		baseURL:    baseURL,
-		apiKey:     c.apiKey,
-		authHeader: c.authHeader,
-		httpClient: c.httpClient,
-		timeout:    c.timeout,
-		retry:      c.retry,
+		baseURL:                  baseURL,
+		apiKey:                   c.apiKey,
+		authHeader:               c.authHeader,
+		protectedRedirectHeaders: append([]string(nil), c.protectedRedirectHeaders...),
+		httpClient:               c.httpClient,
+		timeout:                  c.timeout,
+		retry:                    c.retry,
 	}
 	if c.headers != nil {
 		cloned.headers = make(map[string]string, len(c.headers))
@@ -84,6 +86,20 @@ func (c *Client) cloneWithBaseURL(baseURL string) *Client {
 		}
 	}
 	return cloned
+}
+
+// withTimeoutCap returns a client whose per-attempt timeout is at most d. The
+// copy shares the transport, so requests still use the same connection pool.
+func (c *Client) withTimeoutCap(d time.Duration) *Client {
+	if t := c.httpClient.Timeout; t > 0 && t <= d {
+		return c
+	}
+	capped := c.cloneWithBaseURL(c.baseURL)
+	httpClient := *c.httpClient
+	httpClient.Timeout = d
+	capped.httpClient = &httpClient
+	capped.timeout = &d
+	return capped
 }
 
 // streamHTTPClient returns a dedicated HTTP client for SSE streaming.
@@ -170,7 +186,9 @@ func WithTimeout(d time.Duration) Option {
 }
 
 // WithHeaders adds custom HTTP headers to all requests. These are applied
-// before the auth and content-type headers, so they cannot override those.
+// before the content-type and accept headers, so they cannot override those.
+// An entry matching the auth header name (case-insensitively) takes
+// precedence over the configured API key.
 func WithHeaders(headers map[string]string) Option {
 	return func(cl *Client) {
 		if cl.headers == nil {
@@ -178,6 +196,24 @@ func WithHeaders(headers map[string]string) Option {
 		}
 		for k, v := range headers {
 			cl.headers[k] = v
+		}
+	}
+}
+
+// hasHeaderName reports whether headers already carries a value for name,
+// matched case-insensitively via MIME canonicalization. A present-but-empty
+// value counts as present.
+func hasHeaderName(headers http.Header, name string) bool {
+	_, ok := headers[http.CanonicalHeaderKey(name)]
+	return ok
+}
+
+func withProtectedRedirectHeaders(names ...string) Option {
+	return func(cl *Client) {
+		for _, name := range names {
+			if name != "" {
+				cl.protectedRedirectHeaders = append(cl.protectedRedirectHeaders, name)
+			}
 		}
 	}
 }
@@ -220,7 +256,8 @@ func NewClient(baseURL, apiKey, authHeader string, opts ...Option) *Client {
 	if c.httpClient.Transport == nil {
 		c.httpClient.Transport = DefaultTransport()
 	}
-	c.httpClient.CheckRedirect = protectedHeaderRedirectPolicy(c.httpClient.CheckRedirect, authHeader, c.authHeader)
+	extraProtected := append([]string{authHeader, c.authHeader}, c.protectedRedirectHeaders...)
+	c.httpClient.CheckRedirect = protectedHeaderRedirectPolicy(c.httpClient.CheckRedirect, extraProtected...)
 	// Apply deferred timeout after all options so it works regardless of
 	// WithHTTPClient ordering and guards against a nil httpClient.
 	if c.timeout != nil {
@@ -401,7 +438,9 @@ func (c *Client) doRequestOnce(ctx context.Context, method, path string, body an
 	for k, v := range c.headers {
 		req.Header.Set(k, v)
 	}
-	if c.apiKey != "" {
+	// A caller-supplied auth header entry (any casing, including empty)
+	// takes precedence over the configured API key.
+	if c.apiKey != "" && !hasHeaderName(req.Header, c.authHeader) {
 		req.Header.Set(c.authHeader, c.apiKey)
 	}
 	if body != nil {
@@ -472,7 +511,9 @@ func (c *Client) doStreamRequest(ctx context.Context, method, path string, body 
 		for k, v := range c.headers {
 			req.Header.Set(k, v)
 		}
-		if c.apiKey != "" {
+		// A caller-supplied auth header entry (any casing, including empty)
+		// takes precedence over the configured API key.
+		if c.apiKey != "" && !hasHeaderName(req.Header, c.authHeader) {
 			req.Header.Set(c.authHeader, c.apiKey)
 		}
 		if body != nil {

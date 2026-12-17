@@ -41,7 +41,8 @@ func TestFSBInterceptionSessionUsesResolvedMode(t *testing.T) {
 	}{
 		{"new-bound", "credential-bound", "", "", true},
 		{"legacy-bound", "", "true", "true", true},
-		{"installation-only", "", "true", "", false},
+		{"default", "", "", "", true},
+		{"revision-only-now-bound", "", "true", "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clearFSBInterceptionEnv(t)
@@ -60,6 +61,7 @@ func TestFSBInterceptionSessionUsesResolvedMode(t *testing.T) {
 			// Mutating the raw gate after resolution must not alter this session or a
 			// replacement child: only the owner's captured launch config is consulted.
 			t.Setenv(constants.EnvExperimentalFSBTLSAdmission, "false")
+			t.Setenv(constants.EnvFSBInterceptionMode, "all")
 			t.Setenv(constants.EnvFSBTLSCapacity, "17")
 			t.Setenv(constants.EnvFSBProcessTLSCapacity, "100")
 			parent, err := os.MkdirTemp("", "r4-")
@@ -78,4 +80,20 @@ func TestFSBInterceptionSessionUsesResolvedMode(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Unset budgets fall back to the documented defaults (R8 measurement).
+func TestFSBTLSAdmissionBudgetDefaults(t *testing.T) {
+	clearFSBInterceptionEnv(t)
+	t.Setenv(constants.EnvFSBInterceptionMode, "credential-bound")
+	t.Setenv(constants.EnvFSBTLSCapacity, "")
+	t.Setenv(constants.EnvFSBProcessTLSCapacity, "")
+	parent, err := os.MkdirTemp("", "r8-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(parent)) })
+	session, err := newFastSandboxSubjectSession(fastSandboxSubjectSessionConfig{parent: parent, uid: os.Getuid(), gid: os.Getgid(), tlsAdmission: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, session.close()) })
+	require.Equal(t, 32, session.handoff.TLSCapacity)
+	require.Equal(t, 32768, session.handoff.ProcessTLSCapacity)
 }

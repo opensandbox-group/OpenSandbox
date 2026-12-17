@@ -21,10 +21,14 @@ import logging
 
 import httpx
 
-from opensandbox._httpx import build_redirect_client_options
+from opensandbox._httpx import (
+    build_redirect_client_options,
+    non_closing_sync_transport,
+)
 from opensandbox.adapters.converter.response_handler import handle_api_error
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.internal.readiness import (
+    HEALTH_PING_TIMEOUT,
     constrain_readiness_request,
     is_readiness_auth_error,
 )
@@ -43,7 +47,11 @@ class HealthAdapterSync(HealthSync):
         from opensandbox.api.execd import Client
 
         base_url = f"{self.connection_config.protocol}://{self.execd_endpoint.endpoint}"
-        timeout = httpx.Timeout(self.connection_config.request_timeout.total_seconds())
+        timeout_seconds = min(
+            self.connection_config.request_timeout.total_seconds(),
+            HEALTH_PING_TIMEOUT.total_seconds(),
+        )
+        timeout = httpx.Timeout(timeout_seconds)
         headers = self.execd_endpoint.build_request_headers(self.connection_config)
 
         self._client = Client(
@@ -55,7 +63,7 @@ class HealthAdapterSync(HealthSync):
             base_url=base_url,
             headers=headers,
             timeout=timeout,
-            transport=self.connection_config.transport,
+            transport=non_closing_sync_transport(self.connection_config.transport),
             **build_redirect_client_options(
                 self.connection_config,
                 base_url,
@@ -63,6 +71,10 @@ class HealthAdapterSync(HealthSync):
             ),
         )
         self._client.set_httpx_client(self._httpx_client)
+
+    def close(self) -> None:
+        """Close the adapter-owned HTTP client without closing shared transport."""
+        self._httpx_client.close()
 
     def ping(self, sandbox_id: str) -> bool:
         try:

@@ -51,7 +51,7 @@ SizeFn = Callable[[], tuple[int, int]]
 class WSDuplex(Protocol):
     """Minimal WebSocket surface used by the relay loop."""
 
-    def send(self, message: bytes | str) -> Awaitable[None]: ...
+    def send(self, message: bytes | str, /) -> Awaitable[None]: ...
 
     def __aiter__(self) -> AsyncIterator[bytes | str]: ...
 
@@ -60,9 +60,19 @@ def _ws_scheme(protocol: str) -> str:
     return "wss" if protocol == "https" else "ws"
 
 
-def _execd_base(endpoint: str) -> str:
-    """Normalize an execd endpoint (``host:port`` or ``host/proxy/path``)."""
-    return endpoint.rstrip("/")
+def _execd_bases(endpoint: str, protocol: str) -> tuple[str, str]:
+    """Build the execd HTTP and WebSocket base URLs.
+
+    The endpoint is usually ``host:port`` or ``host/proxy/path``; an explicit
+    ``http://`` or ``https://`` scheme on it takes precedence over ``protocol``.
+    """
+    base = endpoint.strip().rstrip("/")
+    for scheme in ("http", "https"):
+        prefix = f"{scheme}://"
+        if base[: len(prefix)].lower() == prefix:
+            protocol, base = scheme, base[len(prefix):]
+            break
+    return f"{protocol}://{base}", f"{_ws_scheme(protocol)}://{base}"
 
 
 def _create_pty_session(
@@ -89,7 +99,13 @@ def _create_pty_session(
         raise click.ClickException(
             f"Creating a PTY session failed with HTTP {response.status_code}: {detail}"
         )
-    session_id = response.json().get("session_id")
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise click.ClickException(
+            f"The execd PTY response was not valid JSON: {exc}"
+        ) from exc
+    session_id = payload.get("session_id") if isinstance(payload, dict) else None
     if not session_id:
         raise click.ClickException("The execd response did not include a session_id.")
     return str(session_id)
@@ -219,16 +235,21 @@ async def stream_pty(
                         frame = json.loads(message)
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(frame, dict):
+                        continue
                     frame_type = frame.get("type")
                     if frame_type == "exit":
-                        exit_code = int(frame.get("exit_code") or 0)
+                        try:
+                            exit_code = int(frame.get("exit_code") or 0)
+                        except (TypeError, ValueError):
+                            exit_code = 1
                         return
                     if frame_type == "error":
-                        message = str(frame.get("error") or "unknown error")
-                        errors.append(message)
+                        err_msg = str(frame.get("error") or "unknown error")
+                        errors.append(err_msg)
                         if error_write is not None:
                             # The terminal is in raw mode: CRLF, not LF.
-                            error_write(message.encode() + b"\r\n")
+                            error_write(err_msg.encode() + b"\r\n")
         except websockets.ConnectionClosed:
             # Abnormal close (e.g. execd START_FAILED): keep collected state.
             pass
@@ -341,10 +362,9 @@ def terminal(
         sandbox.close()
 
     headers = endpoint.build_request_headers(obj.connection_config)
-    protocol = obj.connection_config.protocol
-    base = _execd_base(endpoint.endpoint)
-    http_base = f"{protocol}://{base}"
-    ws_url = f"{_ws_scheme(protocol)}://{base}"
+    http_base, ws_url = _execd_bases(
+        endpoint.endpoint, obj.connection_config.protocol
+    )
 
     timeout = timedelta(seconds=obj.resolved_config.get("request_timeout", 30))
     session_id = _create_pty_session(

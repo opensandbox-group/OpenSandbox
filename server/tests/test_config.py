@@ -183,6 +183,22 @@ def test_runtime_execd_run_as_init_parses_from_toml(tmp_path):
     assert loaded_disabled.runtime.execd_run_as_init is False
 
 
+def test_runtime_execd_isolation_config_parses_from_toml(tmp_path, monkeypatch):
+    _reset_config(monkeypatch)
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        """
+        [runtime]
+        type = "docker"
+        execd_image = "opensandbox/execd:test"
+        execd_isolation_config = "/etc/opensandbox/operator.toml"
+        """
+    )
+
+    loaded = config_module.load_config(config_path)
+    assert loaded.runtime.execd_isolation_config == "/etc/opensandbox/operator.toml"
+
+
 def test_docker_pids_limit_zero_in_toml_disables_limit(tmp_path):
     """TOML has no null literal, so 0 is the documented way to disable the
     per-container PID limit."""
@@ -283,7 +299,7 @@ def test_server_config_uvicorn_tuning_overrides():
 
 def test_server_config_limit_concurrency_zero_disables_cap():
     """0 is the TOML-friendly disable sentinel and must collapse to None so
-    uvicorn applies no concurrency limit."""
+    no concurrency limit is applied."""
     cfg = ServerConfig(limit_concurrency=0)
     assert cfg.limit_concurrency is None
 
@@ -369,9 +385,19 @@ def test_idle_pause_defaults():
     ip = cfg.automation.idle_pause
     assert ip.enabled is False
     assert ip.sweep_interval_seconds == 15
+    assert ip.sweep_concurrency == 16
     assert ip.activity_ttl_seconds == 1800
     assert ip.redis.dsn is None
     assert ip.redis.lock_ttl_seconds == 30
+
+
+def test_idle_pause_sweep_concurrency_validation():
+    from opensandbox_server.config import IdlePauseConfig
+
+    for invalid in (0, -3, True, False):
+        with pytest.raises(ValidationError):
+            IdlePauseConfig(sweep_concurrency=invalid)  # type: ignore[arg-type]
+    assert IdlePauseConfig(sweep_concurrency=1).sweep_concurrency == 1
 
 
 def test_idle_pause_redis_requires_dsn_when_enabled():
@@ -396,6 +422,7 @@ def test_load_config_idle_pause_dotted_redis_keys(tmp_path, monkeypatch):
         [automation.idle_pause]
         enabled = true
         sweep_interval_seconds = 10
+        sweep_concurrency = 6
         activity_ttl_seconds = 3600
         redis.dsn = "redis://example:6379/2"
         redis.lock_ttl_seconds = 45
@@ -412,6 +439,7 @@ def test_load_config_idle_pause_dotted_redis_keys(tmp_path, monkeypatch):
     ip = loaded.automation.idle_pause
     assert ip.enabled is True
     assert ip.sweep_interval_seconds == 10
+    assert ip.sweep_concurrency == 6
     assert ip.activity_ttl_seconds == 3600
     assert ip.redis.dsn == "redis://example:6379/2"
     assert ip.redis.lock_ttl_seconds == 45

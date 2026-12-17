@@ -301,7 +301,9 @@ class _FakeRedis(Redis):
             min_remaining_ttl_ms = int(args[2]) if len(args) >= 3 else 0
             return self._take_idle(args[0], args[1], min_remaining_ttl_ms)
         if "RPUSH" in script:
-            return self._put_idle(args[0], args[1], args[2], args[3], int(args[4]))
+            return self._put_idle(
+                args[0], args[1], args[2], args[3], args[4], int(args[5])
+            )
         if "SET" in script and "NX" in script:
             return int(self._acquire_lock(args[0], args[1], args[2], int(args[3])))
         if "PEXPIRE" in script:
@@ -309,10 +311,19 @@ class _FakeRedis(Redis):
         if "HGETALL" in script:
             min_remaining_ttl_ms = int(args[2]) if len(args) >= 3 else 0
             return self._reap_expired(args[0], args[1], min_remaining_ttl_ms)
+        if "HDEL" in script and "LREM" in script:
+            self.hdel(args[1], args[2])
+            self.lrem(args[0], 0, args[2])
+            return 1
         if "DEL" in script and "GET" in script:
             return self._release_lock(args[0], args[1])
         if "destroy_state == ARGV[2]" in script:
             return self._begin_destroy(args[0], args[1], args[2], args[3], args[4])
+        if "tonumber(ARGV[3])" in script:
+            px = int(args[4])
+            self.set(args[0], args[2], px=px if px > 0 else None)
+            self.set(args[1], args[3], px=px if px > 0 else None)
+            return 1
         if "SET" in script:
             return self._set_value(args[0], args[1], args[2])
         raise NotImplementedError("unsupported Redis script")
@@ -402,18 +413,27 @@ class _FakeRedis(Redis):
         list_key: str,
         expires_key: str,
         destroy_state_key: str,
+        idle_ttl_key: str,
         sandbox_id: str,
-        ttl_ms: int,
+        default_ttl_ms: int,
     ) -> int:
         if self.get(destroy_state_key) is not None:
             return -1
         now = _now_ms()
+        raw_ttl = self.get(idle_ttl_key)
+        try:
+            ttl_ms = int(raw_ttl) if raw_ttl is not None else default_ttl_ms
+        except ValueError:
+            ttl_ms = default_ttl_ms
+        if ttl_ms <= 0:
+            ttl_ms = default_ttl_ms
         expires = self._hashes.setdefault(expires_key, {})
         current = expires.get(sandbox_id)
         if current is not None and int(current) > now:
             return 0
-        if current is None:
-            self._lists.setdefault(list_key, []).append(sandbox_id)
+        if current is not None:
+            self.lrem(list_key, 0, sandbox_id)
+        self._lists.setdefault(list_key, []).append(sandbox_id)
         expires[sandbox_id] = str(now + ttl_ms)
         return 1
 

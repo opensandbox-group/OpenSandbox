@@ -21,13 +21,23 @@ so multiple container runtimes (docker, kubernetes, etc.) can reuse them.
 
 from __future__ import annotations
 
+import asyncio
+from contextvars import copy_context
+from datetime import datetime, timezone
+from decimal import ROUND_CEILING, Decimal, localcontext
+from functools import partial
+import inspect
 import logging
 import math
 import re
-from datetime import datetime, timezone
-from typing import Dict, Optional
+from typing import Any, Callable, Coroutine, Dict, Optional
+
+import anyio
+from fastapi import HTTPException, Request, status
+from fastapi.responses import Response
 
 from opensandbox_server.api.schema import (
+    CreateSandboxResponse,
     Endpoint,
     ListSandboxesRequest,
     ListSandboxesResponse,
@@ -35,19 +45,23 @@ from opensandbox_server.api.schema import (
     PaginationRequest,
     Sandbox,
     SandboxFilter,
+    SandboxLifecycle,
 )
 from opensandbox_server.services.constants import (
     ALLOWED_EGRESS_ENV_VARS,
     EGRESS_ENV_PREFIX,
     EGRESS_UPSTREAM_EXTRA_CA_PATH,
+    OPENSANDBOX_EGRESS_DNS_UPSTREAM,
     OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
     OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_EXTRA_CA,
     OPENSANDBOX_EGRESS_UPSTREAM_PROXY,
     OPENSANDBOX_EGRESS_UPSTREAM_PROXY_AUTH,
+    OPENSANDBOX_LIFECYCLE,
     OPEN_SANDBOX_INGRESS_HEADER,
 )
 from opensandbox_server.config import (
+    EGRESS_MODE_FORWARD,
     GATEWAY_ROUTE_MODE_HEADER,
     GATEWAY_ROUTE_MODE_URI,
     GATEWAY_ROUTE_MODE_WILDCARD,
@@ -59,7 +73,10 @@ from opensandbox_server.config import (
 
 logger = logging.getLogger(__name__)
 
-MEMORY_PATTERN = re.compile(r"^\s*(\d+)([kmgti]i?|[kmgti]?b)?\s*$", re.IGNORECASE)
+EXECD_ISOLATION_CONFIG_ENV = "EXECD_ISOLATION_CONFIG"
+
+# The amount may be a decimal (``1.5Gi``, ``.5Gi``), as in Kubernetes quantities.
+MEMORY_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?|\.\d+)([kmgti]i?|[kmgti]?b)?\s*$", re.IGNORECASE)
 MEMORY_MULTIPLIERS: Dict[str, int] = {
     "": 1,
     "b": 1,
@@ -86,7 +103,7 @@ def parse_memory_limit(value: Optional[str]) -> Optional[int]:
     if not match:
         logger.warning(f"Invalid memory limit format '{value}'; ignoring.")
         return None
-    amount = int(match.group(1))
+    amount_text = match.group(1)
     unit = (match.group(2) or "").lower()
     multiplier = MEMORY_MULTIPLIERS.get(unit)
     if not multiplier:
@@ -94,11 +111,15 @@ def parse_memory_limit(value: Optional[str]) -> Optional[int]:
         return None
     # Docker HostConfig.Memory and DiskQuota are signed int64. An unbounded
     # Python int is accepted here and then fails inside the daemon as a 500.
-    result = amount * multiplier
+    with localcontext() as ctx:
+        # Exact product: the multiplier has at most 13 digits.
+        ctx.prec = len(amount_text) + 20
+        result = Decimal(amount_text) * multiplier
     if result > (1 << 63) - 1:
         logger.warning(f"Memory limit is too large. Got '{value}'. Ignoring.")
         return None
-    return result
+    # Fractional bytes round up, as Kubernetes does.
+    return int(result.to_integral_value(rounding=ROUND_CEILING))
 
 
 def parse_nano_cpus(value: Optional[str]) -> Optional[int]:
@@ -235,8 +256,16 @@ def build_list_sandboxes_response(
     request: ListSandboxesRequest,
 ) -> ListSandboxesResponse:
     """Filter, sort newest first and paginate sandboxes into a list response."""
+    min_utc = datetime.min.replace(tzinfo=timezone.utc)
     filtered = [sandbox for sandbox in sandboxes if matches_filter(sandbox, request.filter)]
-    filtered.sort(key=lambda s: s.created_at or datetime.min, reverse=True)
+    filtered.sort(
+        key=lambda s: (
+            s.created_at.replace(tzinfo=timezone.utc)
+            if s.created_at is not None and s.created_at.tzinfo is None
+            else (s.created_at or min_utc)
+        ),
+        reverse=True,
+    )
     pagination = request.pagination or PaginationRequest.model_validate({})
     start = (pagination.page - 1) * pagination.page_size
     return ListSandboxesResponse(
@@ -245,9 +274,6 @@ def build_list_sandboxes_response(
     )
 
 
-# ============================================================================
-# Ingress helpers
-# ============================================================================
 def format_ingress_endpoint(
     ingress_config: Optional[IngressConfig],
     sandbox_id: str,
@@ -325,6 +351,31 @@ def split_egress_env(
     return sandbox_env, egress_env
 
 
+def apply_execd_isolation_config(
+    env: dict[str, Optional[str]], config_path: Optional[str]
+) -> None:
+    """Apply an operator-configured path to the sandbox's environment."""
+    if config_path is None:
+        return
+    # Docker serializes the map as KEY=VALUE, so remove any alternate spelling
+    # that would become the same env key at that boundary.
+    for key in list(env):
+        if key.startswith(f"{EXECD_ISOLATION_CONFIG_ENV}="):
+            del env[key]
+    env[EXECD_ISOLATION_CONFIG_ENV] = config_path
+
+
+def apply_lifecycle_hooks(
+    env: dict[str, Optional[str]], lifecycle: Optional[SandboxLifecycle]
+) -> None:
+    # An empty payload would overwrite hooks persisted in the image or snapshot.
+    if lifecycle is None or not lifecycle.has_hooks:
+        return
+    env[OPENSANDBOX_LIFECYCLE] = lifecycle.model_dump_json(
+        include={"pre_start", "periodic"}, by_alias=True, exclude_none=True
+    )
+
+
 def _is_truthy(value: Optional[str]) -> bool:
     """Mirror the egress component's constants.IsTruthy."""
     return bool(value) and value.strip().lower() in {"1", "true", "yes", "y", "on"}
@@ -352,6 +403,34 @@ def upstream_proxy_egress_env(
     return env
 
 
+def is_egress_forward_mode(egress_config: Optional[EgressConfig]) -> bool:
+    """True when [egress] mode = "forward" (OSEP-0030)."""
+    return egress_config is not None and egress_config.mode == EGRESS_MODE_FORWARD
+
+
+def forward_mode_egress_env(egress_config: Optional[EgressConfig]) -> Dict[str, str]:
+    """Extra env for the egress sidecar in forward mode (policy DNS upstreams)."""
+    if egress_config is None or not is_egress_forward_mode(egress_config) or not egress_config.dns_upstreams:
+        return {}
+    return {OPENSANDBOX_EGRESS_DNS_UPSTREAM: ",".join(egress_config.dns_upstreams)}
+
+
+def validate_forward_identity_value(name: str, value: Optional[str]) -> Optional[str]:
+    """Validate a forward-mode identity header value (OSEP-0030).
+
+    Values must be empty/None or printable ASCII without whitespace or control
+    characters (0x21-0x7E) so they can never inject or split CONNECT headers.
+    Mirrors components/egress/pkg/forwarder.ValidateIdentityValue.
+    """
+    if value is None or value == "":
+        return None
+    if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in value):
+        raise ValueError(
+            f"{name} must be printable ASCII without whitespace or control characters"
+        )
+    return value
+
+
 def validate_upstream_proxy_request(
     egress_config: Optional[EgressConfig],
     *,
@@ -365,7 +444,29 @@ def validate_upstream_proxy_request(
     Chaining only exists inside the transparent mitmproxy path, so a sandbox
     with a networkPolicy must enable transparent MITM, and the ssl-insecure
     escape hatch is refused while a trusted upstream proxy chain is configured.
+
+    In forward mode the gateway is the only policy authority, so local
+    networkPolicy, Credential Vault and transparent MITM are rejected.
     """
+    if is_egress_forward_mode(egress_config):
+        if has_network_policy:
+            raise ValueError(
+                'networkPolicy is not supported when egress.mode = "forward"; '
+                "egress policy is enforced by the upstream gateway"
+            )
+        if credential_proxy_enabled:
+            raise ValueError(
+                'credentialProxy is not supported when egress.mode = "forward"'
+            )
+        for key in (
+            OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
+            OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE,
+        ):
+            if key in egress_env:
+                raise ValueError(
+                    f"'{key}' cannot be set when egress.mode = \"forward\""
+                )
+        return
     if (
         egress_config is None
         or egress_config.upstream_proxy is None
@@ -389,15 +490,159 @@ def validate_upstream_proxy_request(
         )
 
 
+def scan_detection_egress_env(egress_config: Optional[EgressConfig]) -> Dict[str, str]:
+    """Trusted settings appended after request env; never extend its allowlist."""
+    if egress_config is None or egress_config.scan_detection.mode == "off":
+        return {}
+    scan = egress_config.scan_detection
+    prefix = "OPENSANDBOX_EGRESS_"
+    env = {
+        prefix + "SCAN_DETECTION": scan.mode,
+        prefix + "DROP_TELEMETRY": "sample",
+        prefix + "DROP_LOG_RATE": f"{scan.sample_rate}/second",
+        prefix + "DROP_COUNTER_POLL": "15s",
+        prefix + "SCAN_CANARY_CIDRS": ",".join(scan.canary_cidrs),
+        prefix + "SCAN_CANARY_PORTS": ",".join(map(str, scan.canary_ports)),
+        prefix + "QUARANTINE_ALLOW_INGRESS_PORTS": ",".join(map(str, scan.allow_ingress_ports)),
+        prefix + "QUARANTINE_WEBHOOK": scan.webhook or "",
+    }
+    for field in ("canary_cidr_hits", "canary_port_hosts", "port_fanout", "ip_fanout"):
+        env[prefix + "SCAN_" + field.upper()] = str(getattr(scan, field))
+    return env
+
+
+def validate_scan_docker_host_config(config: Dict[str, Any]) -> None:
+    """Check the final workload HostConfig before container creation."""
+    if not str(config.get("network_mode", "")).startswith("container:"):
+        raise ValueError("quarantine requires the egress sidecar network namespace")
+    forbidden = {"NET_ADMIN", "NET_RAW", "ALL", "SYS_ADMIN"}
+    added = {cap.upper().removeprefix("CAP_") for cap in config.get("cap_add") or []}
+    dropped = {cap.upper().removeprefix("CAP_") for cap in config.get("cap_drop") or []}
+    if config.get("privileged") or added & forbidden or not ({"NET_ADMIN", "NET_RAW"} <= dropped or "ALL" in dropped):
+        raise ValueError("quarantine requires non-privileged workloads without NET_ADMIN, NET_RAW or SYS_ADMIN")
+    if config.get("pid_mode") in ("host",) or str(config.get("pid_mode", "")).startswith("container:"):
+        raise ValueError("quarantine requires an isolated workload PID namespace")
+
+
+async def await_shielded(future: asyncio.Future[Any]) -> Any:
+    """Settle an in-flight Future/Task across AnyIO scope and asyncio task cancels."""
+    with anyio.CancelScope(shield=True):
+        while not future.done():
+            try:
+                return await asyncio.shield(future)
+            except asyncio.CancelledError:
+                continue
+        return None if future.cancelled() else future.result()
+
+
+async def _rollback_undelivered_sandbox(service: Any, sandbox_id: str) -> None:
+    target = service._backend(sandbox_id) if hasattr(service, "_backend") else service
+    fsb_rollback = getattr(target, "_rollback_create_intent", None)
+    if inspect.iscoroutinefunction(fsb_rollback):
+        await fsb_rollback(target._resolve_namespace(), sandbox_id)
+        return
+    delete_fn = getattr(target, "delete_sandbox", None)
+    if not callable(delete_fn):
+        return
+    fut = asyncio.get_running_loop().run_in_executor(
+        None, copy_context().run, partial(delete_fn, sandbox_id)
+    )
+    try:
+        await await_shielded(fut)
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            logger.warning(f"Failed to roll back unacknowledged sandbox {sandbox_id}: {exc.detail}")
+    except Exception as exc:
+        logger.warning(f"Failed to roll back unacknowledged sandbox {sandbox_id}: {exc}")
+
+
+async def run_create_with_disconnect_rollback(
+    http_request: Optional[Request],
+    service: Any,
+    create_fn: Callable[[], Coroutine[Any, Any, CreateSandboxResponse]],
+) -> CreateSandboxResponse | Response:
+    """Cancel in-flight sandbox creation on client disconnect and roll back any undelivered sandboxId."""
+    if http_request is None:
+        return await create_fn()
+    from opensandbox_server.middleware.date_header import RAW_RECEIVE_SCOPE_KEY
+    from opensandbox_server.services.lifecycle_history import (
+        publish_lifecycle_history_shape,
+        take_lifecycle_history_shape,
+    )
+
+    raw_receive = http_request.scope.get(RAW_RECEIVE_SCOPE_KEY, http_request.receive)
+
+    async def _wait_disconnect() -> None:
+        while (await raw_receive()).get("type") != "http.disconnect":
+            pass
+
+    async def _create_with_audit_shape() -> tuple[CreateSandboxResponse, Any]:
+        resp = await create_fn()
+        return resp, take_lifecycle_history_shape()
+
+    disconnect_task = asyncio.create_task(_wait_disconnect())
+    work_task: asyncio.Task[tuple[CreateSandboxResponse, Any]] | None = None
+    try:
+        await asyncio.sleep(0)
+        if disconnect_task.done():
+            return Response(status_code=status.HTTP_408_REQUEST_TIMEOUT)
+        work_task = asyncio.create_task(_create_with_audit_shape())
+        done, _ = await asyncio.wait({work_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED)
+        if work_task in done and not disconnect_task.done():
+            response, audit_shape = work_task.result()
+            await asyncio.sleep(0)
+            if not disconnect_task.done():
+                if audit_shape is not None:
+                    publish_lifecycle_history_shape(
+                        image_uri=audit_shape.image_uri,
+                        resource_limits=audit_shape.resource_limits,
+                        artifact_refs=audit_shape.artifact_refs,
+                    )
+                return response
+            await _rollback_undelivered_sandbox(service, response.id)
+            return Response(status_code=status.HTTP_408_REQUEST_TIMEOUT)
+        if not work_task.done():
+            work_task.cancel()
+        try:
+            response, _ = await work_task
+        except (asyncio.CancelledError, Exception):
+            pass
+        else:
+            await _rollback_undelivered_sandbox(service, response.id)
+        return Response(status_code=status.HTTP_408_REQUEST_TIMEOUT)
+    finally:
+        if not disconnect_task.done():
+            disconnect_task.cancel()
+        await asyncio.gather(disconnect_task, return_exceptions=True)
+        if work_task is not None and not work_task.done():
+            work_task.cancel()
+            try:
+                await await_shielded(work_task)
+            except (asyncio.CancelledError, Exception):
+                pass
+
+
 __all__ = [
+    "EXECD_ISOLATION_CONFIG_ENV",
+    "apply_execd_isolation_config",
+    "apply_lifecycle_hooks",
+    "await_shielded",
+    "build_list_sandboxes_response",
+    "build_pagination_info",
+    "format_ingress_endpoint",
+    "forward_mode_egress_env",
+    "is_egress_forward_mode",
+    "matches_filter",
+    "normalize_external_endpoint_url",
+    "parse_gpu_request",
     "parse_memory_limit",
     "parse_nano_cpus",
-    "parse_gpu_request",
     "parse_timestamp",
-    "normalize_external_endpoint_url",
-    "format_ingress_endpoint",
-    "matches_filter",
+    "run_create_with_disconnect_rollback",
+    "scan_detection_egress_env",
     "split_egress_env",
     "upstream_proxy_egress_env",
+    "validate_forward_identity_value",
+    "validate_scan_docker_host_config",
     "validate_upstream_proxy_request",
 ]

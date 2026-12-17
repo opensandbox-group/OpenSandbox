@@ -12,42 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Fastlet Sandbox Actions Handler surface (sandbox.fast.io/actions/v1,
-// fast-sandbox docs/concepts/sandbox-actions.md): the Fastlet is the sole
-// lifecycle dispatcher and the egress process is the Handler. It replaces
-// the earlier file-driven slot-store observation: binding synchronization and
-// lifecycle checkpoints arrive over the Pod-loopback HTTP endpoints instead
-// of being polled from /run/fast-sandbox/network/*.json.
-//
-// Operation mapping:
-//
-//	SET_BINDING        register the subject (deny-first) and seed the input
-//	                   policy on a fresh subject (an existing record
-//	                   supersedes the input); activate immediately when the
-//	                   subject is already active. A JSON-null input removes
-//	                   the policy and reverts to deny-first. A key held by
-//	                   a different live subject is a stale-subject
-//	                   takeover (OSEP-0022): the previous owner goes first.
-//	LIFECYCLE_HOOK     sandbox.runtime-ready only confirms the deny-first
-//	                   install (idempotent); sandbox.data-plane-ready applies
-//	                   the pending policy -> active. Unknown Hooks are
-//	                   rejected, never silently ignored.
-//	REMOVE_BINDING     terminal cleanup; a fence mismatch (stale removal for
-//	                   a previous instance of the same UID) is ignored.
-//	VAULT_EXPORT       copy the vault file into the snapshot bundle and seal
-//	                   the subject — pause flow, before teardown.
-//	VAULT_IMPORT       land the bundle re-stamped with the restored fence —
-//	                   resume flow, before data-plane-ready.
-//	POLICY_EXPORT      copy the recorded policy file into the snapshot bundle
-//	                   and seal the subject — pause flow, before teardown.
-//	POLICY_IMPORT      land the policy bundle re-stamped with the restored
-//	                   fence — resume flow, before data-plane-ready.
-//
-// Fail-closed invariants: the subject is deny-first from registration until
-// its data-plane-ready Hook succeeds, so policy delivery can be late but
-// never early-open; enforcement failures return non-200 and are retryable
-// (at-least-once, same invocationId). Cancellation or terminal Delete may
-// stop retries; unfinished cleanup is not guaranteed to run again.
+// Subjects remain deny-first until data-plane-ready succeeds; canceled lifecycle delivery cannot guarantee cleanup retries.
 package main
 
 import (
@@ -57,7 +22,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -77,8 +41,7 @@ import (
 func newHandlerInstanceID() string {
 	var b [6]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		// crypto/rand failure is fatal enough that a deterministic fallback
-		// (pid + start time) still satisfies the incarnation contract.
+		// The incarnation ID is not a secret; PID and time still distinguish restarts.
 		return fmt.Sprintf("egress-%d-%d", os.Getpid(), time.Now().UnixNano())
 	}
 	return fmt.Sprintf("egress-%d-%s", os.Getpid(), hex.EncodeToString(b[:]))
@@ -165,7 +128,7 @@ func (s *fastSandboxPolicyServer) handleActions(w http.ResponseWriter, r *http.R
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxPolicyBodyBytes))
+	body, err := readBodyWithLimit(r.Body, maxPolicyBodyBytes)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("failed to read action body: %v", err), http.StatusBadRequest)
 		return
@@ -174,6 +137,11 @@ func (s *fastSandboxPolicyServer) handleActions(w http.ResponseWriter, r *http.R
 	if err != nil {
 		http.Error(w, fmt.Sprintf("invalid action envelope: %v", err), http.StatusBadRequest)
 		return
+	}
+	if env.Operation == actionhandler.OperationLifecycleHook && env.Hook != nil && env.Hook.Name == constants.HookDataPlaneReady {
+		// Before the action gate: other subjects' actions must not queue
+		// behind this wait. Actions v2 holds an owner stripe and is unchanged.
+		s.awaitSubjectReadyACK(r.Context(), subject.FromSandboxUID(env.Sandbox.UID), subject.FromRevision(env))
 	}
 	status, err := s.dispatchAction(r.Context(), env)
 	if err != nil {
@@ -190,7 +158,7 @@ func (s *fastSandboxPolicyServer) handleActionsV2(w http.ResponseWriter, r *http
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxPolicyBodyBytes))
+	body, err := readBodyWithLimit(r.Body, maxPolicyBodyBytes)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("failed to read action body: %v", err), http.StatusBadRequest)
 		return
@@ -204,7 +172,18 @@ func (s *fastSandboxPolicyServer) handleActionsV2(w http.ResponseWriter, r *http
 	ownerLock := s.ownerLock(subj)
 	ownerLock.Lock()
 	defer ownerLock.Unlock()
-	if err := s.validateActionsV2Owner(subj, env); err != nil {
+	// Only SET/REMOVE re-persist an unconfirmed owner image before acting on
+	// it; every other operation fails closed like readOwnerRecord.
+	record, err := s.loadOwnerRecord(subj)
+	unconfirmed := s.ownerDurabilityUnconfirmed(subj)
+	if err == nil && unconfirmed && env.Operation != actionhandler.OperationSetBinding && env.Operation != actionhandler.OperationRemoveBinding {
+		err = fmt.Errorf("strict owner persistence is unconfirmed")
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	if err := s.validateActionsV2Owner(subj, env, record); err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
@@ -218,21 +197,26 @@ func (s *fastSandboxPolicyServer) handleActionsV2(w http.ResponseWriter, r *http
 		http.Error(w, "live binding removal is unsupported; use Sandbox Delete", http.StatusNotImplemented)
 		return
 	}
-	record, err := s.readOwnerRecord(subj)
-	if err != nil {
-		http.Error(w, "owner persistence unavailable", http.StatusServiceUnavailable)
-		return
-	}
 	if env.Operation == actionhandler.OperationRemoveBinding && record != nil && record.Phase == "retired" {
+		// A visible retired record left by an uncertain write must be
+		// confirmed before it is reported as successful retirement.
+		if unconfirmed {
+			if _, err := s.writeOwnerRecordWithExisting(subj, record, *env.Owner, "retired"); err != nil {
+				http.Error(w, err.Error(), http.StatusServiceUnavailable)
+				return
+			}
+		}
 		writeJSON(w, http.StatusOK, struct{}{})
 		return
 	}
+	written := record
 	if env.Operation == actionhandler.OperationSetBinding || env.Operation == actionhandler.OperationRemoveBinding {
 		phase := "active"
 		if env.Operation == actionhandler.OperationRemoveBinding {
 			phase = "retiring"
 		}
-		if err := s.writeOwnerRecord(subj, *env.Owner, phase); err != nil {
+		written, err = s.writeOwnerRecordWithExisting(subj, written, *env.Owner, phase)
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
@@ -240,7 +224,7 @@ func (s *fastSandboxPolicyServer) handleActionsV2(w http.ResponseWriter, r *http
 	// An absent owner has no registered runtime to dispatch REMOVE to. Persist
 	// a terminal fence anyway, so a delayed initial SET cannot resurrect it.
 	if env.Operation == actionhandler.OperationRemoveBinding && record == nil {
-		if err := s.writeOwnerRecord(subj, *env.Owner, "retired"); err != nil {
+		if _, err := s.writeOwnerRecordWithExisting(subj, written, *env.Owner, "retired"); err != nil {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
@@ -260,7 +244,7 @@ func (s *fastSandboxPolicyServer) handleActionsV2(w http.ResponseWriter, r *http
 		return
 	}
 	if env.Operation == actionhandler.OperationRemoveBinding {
-		if err := s.writeOwnerRecord(subj, *env.Owner, "retired"); err != nil {
+		if _, err := s.writeOwnerRecordWithExisting(subj, written, *env.Owner, "retired"); err != nil {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
@@ -278,11 +262,7 @@ func (s *fastSandboxPolicyServer) handleActionsV2(w http.ResponseWriter, r *http
 	writeJSON(w, http.StatusOK, struct{}{})
 }
 
-func (s *fastSandboxPolicyServer) validateActionsV2Owner(subj subject.Subject, env *actionhandler.Envelope) error {
-	record, err := s.readOwnerRecord(subj)
-	if err != nil {
-		return err
-	}
+func (s *fastSandboxPolicyServer) validateActionsV2Owner(subj subject.Subject, env *actionhandler.Envelope, record *strictOwnerRecord) error {
 	if record == nil {
 		if env.Operation != actionhandler.OperationSetBinding && env.Operation != actionhandler.OperationRemoveBinding {
 			return fmt.Errorf("strict owner is not registered")
@@ -473,8 +453,8 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 	fence := subject.FromRevision(env)
 	att := env.Network()
 	// Serialize registration and rebind cleanup with policy and vault commits.
-	s.policyCommitMu.Lock()
-	defer s.policyCommitMu.Unlock()
+	unlockCommit := s.lockSubjectCommit(subj)
+	defer unlockCommit()
 	old, registered := s.reg.Fence(subj)
 	oldState, _ := s.reg.Get(subj)
 	if stale, ok := s.reg.Resolve(subject.SubjectKey{SourceIP: att.IP}); ok && stale != subj {
@@ -628,6 +608,15 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 	// action gate prevents a victim being re-registered before this purge.
 	for _, victim := range victims {
 		if _, exists := s.reg.Fence(victim); !exists {
+			// Serialize victim cleanup with any in-flight relay on victim's stripe.
+			// actionGate serializes all SET_BINDING callers, so holding subj's stripe
+			// while briefly acquiring a distinct victim stripe cannot form a cycle.
+			var unlockVictim func()
+			if s.subjectCommitStripe(victim) != s.subjectCommitStripe(subj) {
+				stripe := s.subjectCommitLock(victim)
+				stripe.Lock()
+				unlockVictim = stripe.Unlock
+			}
 			s.mu.Lock()
 			victimFence, known := s.subjFence[victim]
 			// Actual eviction is known outside the callback, even if a
@@ -637,6 +626,9 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 			}
 			s.mu.Unlock()
 			s.dropSubjectState(victim)
+			if unlockVictim != nil {
+				unlockVictim()
+			}
 		}
 	}
 	if err != nil {
@@ -717,8 +709,8 @@ func (s *fastSandboxPolicyServer) applyLifecycleHook(env *actionhandler.Envelope
 		// Active and updates enforcement in place) — it can never land
 		// after the activation as a pending-only write that nothing will
 		// ever consume.
-		s.policyCommitMu.Lock()
-		defer s.policyCommitMu.Unlock()
+		unlockCommit := s.lockSubjectCommit(subj)
+		defer unlockCommit()
 		// A failed activation rollback must be retried before the ACK gate,
 		// even while no child can acknowledge a snapshot. Do not infer this
 		// from registry Active: a healthy active subject may await a new ACK.
@@ -842,9 +834,9 @@ func (s *fastSandboxPolicyServer) applyRemoveBinding(env *actionhandler.Envelope
 		return purgeStatus, fmt.Errorf("binding removal blocked: %w", purgeErr)
 	}
 	if token == nil && !ok {
-		s.policyCommitMu.Lock()
+		unlockCommit := s.lockSubjectCommit(subj)
 		s.dropSubjectState(subj)
-		s.policyCommitMu.Unlock()
+		unlockCommit()
 		return http.StatusOK, nil
 	}
 	// expectedNew REMOVE cancels an unfinished registration intent, including
@@ -857,7 +849,7 @@ func (s *fastSandboxPolicyServer) applyRemoveBinding(env *actionhandler.Envelope
 	// Terminal file cleanup remains best-effort after Unregister. A failed
 	// delete leaves the file fenced to the old identity; this acknowledgement
 	// does not promise automatic cleanup retry.
-	s.policyCommitMu.Lock()
+	unlockCommit := s.lockSubjectCommit(subj)
 	s.mu.Lock()
 	if s.subjectDrain != nil {
 		// A pending rebind REMOVE may carry expectedNew while the actually
@@ -872,7 +864,7 @@ func (s *fastSandboxPolicyServer) applyRemoveBinding(env *actionhandler.Envelope
 	if err := s.dropSubjectStateLocked(subj); err != nil {
 		status := s.vaultPurgeFailureStatusLocked(subj)
 		s.mu.Unlock()
-		s.policyCommitMu.Unlock()
+		unlockCommit()
 		return status, fmt.Errorf("terminal state purge: %w", err)
 	}
 	cleared := token != nil && s.rebinds[subj] == token
@@ -880,7 +872,7 @@ func (s *fastSandboxPolicyServer) applyRemoveBinding(env *actionhandler.Envelope
 		delete(s.rebinds, subj)
 	}
 	s.mu.Unlock()
-	s.policyCommitMu.Unlock()
+	unlockCommit()
 	if cleared {
 		log.Infof("subject_rebind_cleared")
 	}

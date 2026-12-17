@@ -12,16 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""
-API routes for OpenSandbox Lifecycle API.
-
-This module defines FastAPI routes that map to the OpenAPI specification endpoints.
-All business logic is delegated to the service layer that backs each operation.
-"""
-
+import logging
 from typing import List, Optional
 
-from fastapi import APIRouter, Body, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, Body, Header, HTTPException, Query, Request, status
 from fastapi.responses import Response
 
 from opensandbox_server.extensions import validate_extensions, validate_renew_policy_conflict
@@ -40,22 +34,38 @@ from opensandbox_server.api.schema import (
     PatchSandboxMetadataRequest,
     RenewSandboxExpirationRequest,
     RenewSandboxExpirationResponse,
+    ResumeSandboxRequest,
     Sandbox,
     SandboxFilter,
     Snapshot,
     SnapshotFilter,
 )
 from opensandbox_server.services.constants import (
+    DEFAULT_EXECD_PORT,
     OPEN_SANDBOX_INGRESS_HEADER,
     OPEN_SANDBOX_ORIGIN_HEADER,
     SANDBOX_ORIGIN_TEMPLATE,
     SandboxErrorCodes,
 )
 from opensandbox_server.services.factory import create_sandbox_service
-from opensandbox_server.services.snapshot_restore import resolve_sandbox_image_from_request
+from opensandbox_server.services.helpers import run_create_with_disconnect_rollback
+from opensandbox_server.services.lifecycle_history import (
+    load_sandbox_for_history_delete,
+    schedule_lifecycle_history_create,
+    schedule_lifecycle_history_delete,
+    schedule_lifecycle_history_metadata,
+)
+from opensandbox_server.services.snapshot_restore import (
+    resolve_sandbox_image_from_request,
+    snapshot_restore_inflight,
+)
 from opensandbox_server.services.snapshot_service import create_snapshot_service
-from opensandbox_server.services.validators import normalize_network_policy_actions
+from opensandbox_server.services.validators import (
+    normalize_network_policy_actions,
+    parse_metadata_query,
+)
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Sandboxes"])
 
 sandbox_service = create_sandbox_service()
@@ -64,9 +74,6 @@ snapshot_service = create_snapshot_service(sandbox_service)
 snapshot_service.start_background_sync()
 
 
-# ============================================================================
-# Sandbox CRUD Operations
-# ============================================================================
 
 @router.post(
     "/sandboxes",
@@ -74,7 +81,15 @@ snapshot_service.start_background_sync()
     response_model_exclude_none=True,
     status_code=status.HTTP_202_ACCEPTED,
     responses={
-        202: {"description": "Sandbox created and provisioned successfully"},
+        202: {
+            "description": "Sandbox created and provisioned successfully",
+            "headers": {
+                "Location": {
+                    "description": "Canonical resource URL for the newly created sandbox",
+                    "schema": {"type": "string", "format": "uri-reference"},
+                }
+            },
+        },
         400: {"model": ErrorResponse, "description": "The request was invalid or malformed"},
         401: {"model": ErrorResponse, "description": "Authentication credentials are missing or invalid"},
         403: {"model": ErrorResponse, "description": "Namespace ResourceQuota exhausted — the sandbox was not admitted (KUBERNETES::QUOTA_EXCEEDED)"},
@@ -90,27 +105,35 @@ snapshot_service.start_background_sync()
             },
         },
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
+        503: {"model": ErrorResponse, "description": "Runtime backend or required affinity host is temporarily unavailable"},
     },
 )
 async def create_sandbox(
     request: CreateSandboxRequest,
+    background_tasks: BackgroundTasks,
+    response: Response = None,  # type: ignore[assignment]
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
-) -> CreateSandboxResponse:
-    """
-    Create a sandbox from a container image.
-
-    Creates a new sandbox from a container image with optional resource limits,
-    environment variables, and metadata. Sandboxes are provisioned directly from
-    the specified image without requiring a pre-created template.
-    """
+    http_request: Request = None,  # type: ignore[assignment]
+) -> CreateSandboxResponse | Response:
+    """Create a sandbox from an image, snapshot, template, or configured pool."""
     validate_extensions(request.extensions)
     validate_renew_policy_conflict(request.lifecycle, request.extensions)
     normalize_network_policy_actions(request.network_policy)
-    # Resolve snapshotId before backend routing: the owning backend recorded
-    # on the snapshot row selects the fsb vs pod backend for restores.
-    if not (request.template_id or "").strip():
-        request = await resolve_sandbox_image_from_request(request)
-    return await sandbox_service.create_sandbox(request)
+
+    async def _create() -> CreateSandboxResponse:
+        nonlocal request
+        with snapshot_restore_inflight(request.snapshot_id, template_id=request.template_id):
+            if not (request.template_id or "").strip():
+                request = await resolve_sandbox_image_from_request(request)
+            return await sandbox_service.create_sandbox(request)
+
+    result = await run_create_with_disconnect_rollback(http_request, sandbox_service, _create)
+    if isinstance(result, Response):
+        return result
+    if response is not None:
+        response.headers["Location"] = f"/v1/sandboxes/{result.id}"
+    schedule_lifecycle_history_create(background_tasks, request, result)
+    return result
 
 
 @router.get(
@@ -137,28 +160,14 @@ def list_sandboxes(
     List all sandboxes with optional filtering and pagination using query parameters.
     All filter conditions use AND logic. Multiple `state` parameters use OR logic within states.
     """
-    metadata_dict = {}
-    if metadata:
-        from urllib.parse import parse_qsl
-        try:
-            # strict_parsing=True rejects malformed segments like "a=1&broken"
-            parsed = parse_qsl(metadata, keep_blank_values=True, strict_parsing=True)
-            metadata_dict = dict(parsed)
-        except Exception as e:
-            from fastapi import HTTPException
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={"code": "INVALID_METADATA_FORMAT", "message": f"Invalid metadata format: {str(e)}"}
-            )
+    metadata_dict = parse_metadata_query(metadata, keep_empty=False)
 
     request = ListSandboxesRequest(
-        filter=SandboxFilter(state=state, metadata=metadata_dict if metadata_dict else None),
-        pagination=PaginationRequest(page=page, pageSize=page_size)
+        filter=SandboxFilter(state=state, metadata=metadata_dict),
+        pagination=PaginationRequest(page=page, page_size=page_size),
     )
 
-    import logging
-    logger = logging.getLogger(__name__)
-    logger.info(f"ListSandboxes: {request.filter}")
+    logger.debug(f"ListSandboxes: {request.filter}")
 
     return sandbox_service.list_sandboxes(request)
 
@@ -204,6 +213,7 @@ def get_sandbox(
 )
 def patch_sandbox_metadata(
     sandbox_id: str,
+    background_tasks: BackgroundTasks,
     patch: PatchSandboxMetadataRequest = Body(...),
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
 ) -> Sandbox:
@@ -215,7 +225,9 @@ def patch_sandbox_metadata(
     so a concurrent PATCH may revert a value another PATCH changed or resurrect a key it deleted;
     a PATCH on an fsb sandbox sends only its own keys, fenced by the sandbox UID and generation.
     """
-    return sandbox_service.patch_sandbox_metadata(sandbox_id, patch)
+    sandbox = sandbox_service.patch_sandbox_metadata(sandbox_id, patch)
+    schedule_lifecycle_history_metadata(background_tasks, sandbox)
+    return sandbox
 
 
 @router.delete(
@@ -232,6 +244,7 @@ def patch_sandbox_metadata(
 )
 def delete_sandbox(
     sandbox_id: str,
+    background_tasks: BackgroundTasks,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
 ) -> Response:
     """
@@ -248,13 +261,14 @@ def delete_sandbox(
     currently no API operation that confirms execution termination; see
     issue #2396.
     """
+    final_sandbox = load_sandbox_for_history_delete(
+        lambda: sandbox_service.get_sandbox(sandbox_id)
+    )
     sandbox_service.delete_sandbox(sandbox_id)
+    schedule_lifecycle_history_delete(background_tasks, sandbox_id, final_sandbox)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-# ============================================================================
-# Sandbox Lifecycle Operations
-# ============================================================================
 
 @router.post(
     "/sandboxes/{sandbox_id}/pause",
@@ -266,6 +280,7 @@ def delete_sandbox(
         404: {"model": ErrorResponse, "description": "The requested resource does not exist"},
         409: {"model": ErrorResponse, "description": "The operation conflicts with the current state"},
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
+        503: {"model": ErrorResponse, "description": "Runtime backend is temporarily unavailable"},
     },
 )
 def pause_sandbox(
@@ -287,24 +302,42 @@ def pause_sandbox(
     status_code=status.HTTP_202_ACCEPTED,
     responses={
         202: {"description": "Resume operation accepted"},
+        400: {"model": ErrorResponse, "description": "The request is invalid or an explicit resume timeout is unsupported"},
         401: {"model": ErrorResponse, "description": "Authentication credentials are missing or invalid"},
         403: {"model": ErrorResponse, "description": "The authenticated user lacks permission for this operation"},
         404: {"model": ErrorResponse, "description": "The requested resource does not exist"},
         409: {"model": ErrorResponse, "description": "The operation conflicts with the current state"},
+        429: {
+            "model": ErrorResponse,
+            "description": "Required resume capacity is temporarily exhausted",
+            "headers": {
+                "Retry-After": {
+                    "description": "Suggested delay in seconds before retrying",
+                    "schema": {"type": "integer", "minimum": 1},
+                }
+            },
+        },
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
+        503: {"model": ErrorResponse, "description": "Runtime backend or required affinity host is temporarily unavailable"},
     },
 )
 def resume_sandbox(
     sandbox_id: str,
+    request: ResumeSandboxRequest | None = Body(None),
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
 ) -> Response:
     """
-    Resume a paused sandbox.
+    Resume a sandbox.
 
-    Resumes execution of a paused sandbox.
-    Poll GET /sandboxes/{sandboxId} to track state transition through Resuming and eventually Running.
+    Resume execution of a paused sandbox. An explicit retry is also accepted for
+    a Kubernetes BatchSandbox in Failed with ResumeFailed=True and no terminal Pod failure.
+    Other Failed sandboxes return 409 Conflict.
+    Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
     """
-    sandbox_service.resume_sandbox(sandbox_id)
+    if request is not None and request.timeout is not None:
+        sandbox_service.resume_sandbox_with_timeout(sandbox_id, request.timeout)
+    else:
+        sandbox_service.resume_sandbox(sandbox_id)
     return Response(status_code=status.HTTP_202_ACCEPTED)
 
 
@@ -337,9 +370,6 @@ def renew_sandbox_expiration(
     return sandbox_service.renew_expiration(sandbox_id, request)
 
 
-# ============================================================================
-# Snapshot Operations
-# ============================================================================
 
 @router.post(
     "/sandboxes/{sandbox_id}/snapshots",
@@ -397,8 +427,8 @@ def list_snapshots(
     List snapshots with optional filtering and pagination.
     """
     request = ListSnapshotsRequest(
-        filter=SnapshotFilter(sandboxId=sandbox_id, name=name, state=state),
-        pagination=PaginationRequest(page=page, pageSize=page_size),
+        filter=SnapshotFilter(sandbox_id=sandbox_id, name=name, state=state),
+        pagination=PaginationRequest(page=page, page_size=page_size),
     )
     return snapshot_service.list_snapshots(request)
 
@@ -452,9 +482,6 @@ def delete_snapshot(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-# ============================================================================
-# Sandbox Endpoints
-# ============================================================================
 
 @router.get(
     "/sandboxes/{sandbox_id}/endpoints/{port}",
@@ -487,17 +514,15 @@ def get_sandbox_endpoint(
     response: Response = None,  # type: ignore[assignment]
 ) -> Endpoint:
     """
-    Get sandbox access endpoint.
+    Get the public access endpoint URL for accessing a service running on a specific port
+    within the sandbox. The service must be listening on the specified port inside
+    the sandbox for the endpoint to be available.
 
-    Returns the public access endpoint URL for accessing a service running on a specific port
-    within the sandbox. The service must be listening on the specified port inside the sandbox
-    for the endpoint to be available.
-
-    When the ``expires`` query parameter is provided, the endpoint is wrapped in a
-    cryptographically signed route token (OSEP-0011) instead of returning a plain URL.
-    This requires the ingress gateway to be configured with secure_access signing keys.
-    ``expires`` must be a non-negative Unix epoch second value; when omitted or
-    invalid, a plain (unsigned) endpoint is returned.
+    When ``expires`` is provided, the endpoint uses a signed route token (OSEP-0011).
+    This requires an ingress gateway configured with secure_access signing keys.
+    Invalid or unsupported signed-route expirations are rejected rather than returning
+    an unsigned route. Omit ``expires`` for the unsigned/legacy response shape.
+    Endpoint resolution does not perform a service health check.
     """
     if use_server_proxy and expires is not None:
         raise HTTPException(
@@ -511,6 +536,21 @@ def get_sandbox_endpoint(
             },
         )
 
+    if use_server_proxy and port == DEFAULT_EXECD_PORT:
+        cfg = get_config()
+        execd_cfg = getattr(cfg, "execd", None)
+        if execd_cfg and getattr(execd_cfg, "auth_signing_key_file", None):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": (
+                        "use_server_proxy is not supported for execd endpoints when "
+                        "execd.auth_signing_key_file is enabled."
+                    ),
+                },
+            )
+
     endpoint = sandbox_service.get_endpoint(sandbox_id, port, expires=expires)
 
     if use_server_proxy:
@@ -520,11 +560,7 @@ def get_sandbox_endpoint(
         if eip:
             base_url = eip
         else:
-            # Reflect how the client reached this API: same host AND same mount
-            # prefix (the API is served both bare and under /v1). Dropping the
-            # prefix pointed proxied traffic at whatever backend owns the root
-            # path on shared hosts (breaking HTTP with redirects and WebSocket
-            # handshakes outright).
+            # Preserve the mount prefix so shared hosts route proxy traffic to this API.
             mount_prefix = request.url.path.split("/sandboxes/", 1)[0]
             base_url = str(request.base_url).rstrip("/") + mount_prefix
         base_url = base_url.replace("https://", "").replace("http://", "")
@@ -536,11 +572,7 @@ def get_sandbox_endpoint(
                 if key.lower() != OPEN_SANDBOX_INGRESS_HEADER.lower()
             } or None
 
-    # Tell clients the origin of this sandbox. fsb sandboxes (id prefix,
-    # mirroring CompositeSandboxService._backend routing) run on golden-image
-    # templates and have no sandbox-side egress sidecar; the value space may
-    # grow (image/snapshot) as server-side origin tracking matures. Clients
-    # treat a missing/unknown value as "not template".
+    # Template origin makes clients route egress operations through the control plane.
     if response is not None and sandbox_id.startswith("fsb-"):
         response.headers[OPEN_SANDBOX_ORIGIN_HEADER] = SANDBOX_ORIGIN_TEMPLATE
 

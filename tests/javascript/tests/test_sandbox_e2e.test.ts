@@ -22,6 +22,7 @@ import {
   DEFAULT_EGRESS_PORT,
   SandboxManager,
   type ExecutionHandlers,
+  type FilesystemEvent,
   type ExecutionComplete,
   type ExecutionError,
   type ExecutionInit,
@@ -285,7 +286,6 @@ test("01b sandbox create with host volume mount (read-write)", async () => {
   try {
     expect(await volumeSandbox.isHealthy()).toBe(true);
 
-    // Step 1: Verify the host marker file is visible inside the sandbox
     // Retry: bind mount propagation can sometimes lag on first access
     let readMarker = await volumeSandbox.commands.run(
       `cat ${containerMountPath}/marker.txt`
@@ -301,13 +301,11 @@ test("01b sandbox create with host volume mount (read-write)", async () => {
     expect(readMarker.logs.stdout).toHaveLength(1);
     expect(readMarker.logs.stdout[0]?.text).toBe("opensandbox-e2e-marker\n");
 
-    // Step 2: Write a file from inside the sandbox to the mounted path
     const writeResult = await volumeSandbox.commands.run(
       `echo 'written-from-sandbox' > ${containerMountPath}/sandbox-output.txt`
     );
     expect(writeResult.error).toBeUndefined();
 
-    // Step 3: Verify the written file is readable
     // Retry: written data may not be immediately visible through bind mount
     let readBack = await volumeSandbox.commands.run(
       `cat ${containerMountPath}/sandbox-output.txt`
@@ -323,7 +321,6 @@ test("01b sandbox create with host volume mount (read-write)", async () => {
     expect(readBack.logs.stdout).toHaveLength(1);
     expect(readBack.logs.stdout[0]?.text).toBe("written-from-sandbox\n");
 
-    // Step 4: Verify the mount path is a proper directory
     let dirCheck = await volumeSandbox.commands.run(
       `test -d ${containerMountPath} && echo OK`
     );
@@ -368,7 +365,6 @@ test("01c sandbox create with host volume mount (read-only)", async () => {
   try {
     expect(await roSandbox.isHealthy()).toBe(true);
 
-    // Step 1: Verify the host marker file is readable
     // Retry: bind mount propagation can sometimes lag on first access
     let readMarker = await roSandbox.commands.run(
       `cat ${containerMountPath}/marker.txt`
@@ -384,7 +380,6 @@ test("01c sandbox create with host volume mount (read-only)", async () => {
     expect(readMarker.logs.stdout).toHaveLength(1);
     expect(readMarker.logs.stdout[0]?.text).toBe("opensandbox-e2e-marker\n");
 
-    // Step 2: Verify writing is denied on read-only mount
     const writeResult = await roSandbox.commands.run(
       `touch ${containerMountPath}/should-fail.txt`
     );
@@ -427,7 +422,6 @@ test("01d sandbox create with PVC named volume mount (read-write)", async () => 
   try {
     expect(await pvcSandbox.isHealthy()).toBe(true);
 
-    // Step 1: Verify the marker file seeded into the named volume is readable
     // Retry: bind mount propagation can sometimes lag on first access
     let readMarker = await pvcSandbox.commands.run(
       `cat ${containerMountPath}/marker.txt`
@@ -443,13 +437,11 @@ test("01d sandbox create with PVC named volume mount (read-write)", async () => 
     expect(readMarker.logs.stdout).toHaveLength(1);
     expect(readMarker.logs.stdout[0]?.text).toBe("pvc-marker-data\n");
 
-    // Step 2: Write a file from inside the sandbox to the named volume
     const writeResult = await pvcSandbox.commands.run(
       `echo 'written-to-pvc' > ${containerMountPath}/pvc-output.txt`
     );
     expect(writeResult.error).toBeUndefined();
 
-    // Step 3: Verify the written file is readable
     // Retry: written data may not be immediately visible through bind mount
     let readBack = await pvcSandbox.commands.run(
       `cat ${containerMountPath}/pvc-output.txt`
@@ -465,7 +457,6 @@ test("01d sandbox create with PVC named volume mount (read-write)", async () => 
     expect(readBack.logs.stdout).toHaveLength(1);
     expect(readBack.logs.stdout[0]?.text).toBe("written-to-pvc\n");
 
-    // Step 4: Verify the mount path is a proper directory
     let dirCheck = await pvcSandbox.commands.run(
       `test -d ${containerMountPath} && echo OK`
     );
@@ -510,7 +501,6 @@ test("01e sandbox create with PVC named volume mount (read-only)", async () => {
   try {
     expect(await roSandbox.isHealthy()).toBe(true);
 
-    // Step 1: Verify the marker file is readable
     // Retry: bind mount propagation can sometimes lag on first access
     let readMarker = await roSandbox.commands.run(
       `cat ${containerMountPath}/marker.txt`
@@ -526,7 +516,6 @@ test("01e sandbox create with PVC named volume mount (read-only)", async () => {
     expect(readMarker.logs.stdout).toHaveLength(1);
     expect(readMarker.logs.stdout[0]?.text).toBe("pvc-marker-data\n");
 
-    // Step 2: Verify writing is denied on read-only mount
     const writeResult = await roSandbox.commands.run(
       `touch ${containerMountPath}/should-fail.txt`
     );
@@ -570,7 +559,6 @@ test("01f sandbox create with PVC named volume subPath mount", async () => {
   try {
     expect(await subpathSandbox.isHealthy()).toBe(true);
 
-    // Step 1: Verify the subpath marker file is readable
     // Retry: bind mount propagation can sometimes lag on first access
     let readMarker = await subpathSandbox.commands.run(
       `cat ${containerMountPath}/marker.txt`
@@ -586,7 +574,6 @@ test("01f sandbox create with PVC named volume subPath mount", async () => {
     expect(readMarker.logs.stdout).toHaveLength(1);
     expect(readMarker.logs.stdout[0]?.text).toBe("pvc-subpath-marker\n");
 
-    // Step 2: Verify only subPath contents are visible (not the full volume)
     const lsResult = await subpathSandbox.commands.run(
       `ls ${containerMountPath}/`
     );
@@ -595,7 +582,7 @@ test("01f sandbox create with PVC named volume subPath mount", async () => {
     expect(lsOutput).toContain("marker.txt");
     expect(lsOutput).not.toContain("datasets");
 
-    // Step 3: Write a file and verify (retry read-back for transient SSE drops)
+    // Retry read-back for transient SSE drops.
     const writeResult = await subpathSandbox.commands.run(
       `echo 'subpath-write-test' > ${containerMountPath}/output.txt`
     );
@@ -1034,6 +1021,34 @@ test("03a line-based file reading with offset and limit", async () => {
   expect(result3).toBe("line1\nline2");
 
   await sandbox.files.deleteFiles([testPath]);
+});
+
+test("03b watch files", async () => {
+  if (!sandbox) throw new Error("sandbox not created");
+  const files = sandbox.files;
+  if (!files.watch) throw new Error("sandbox.files has no watch");
+
+  const directory = "/tmp/watch-e2e";
+  const path = `${directory}/written.txt`;
+  await files.createDirectories([{ path: directory, mode: 755 }]);
+
+  const seen: FilesystemEvent[] = [];
+  try {
+    for await (const event of files.watch(directory, { signal: AbortSignal.timeout(30_000) })) {
+      seen.push(event);
+      if (event.type === "init") {
+        // The watch is live: write the file it should report.
+        await files.writeFiles([{ path, data: "watched" }]);
+      } else if (event.type === "create" && event.path === path) {
+        break;
+      }
+    }
+  } finally {
+    await files.deleteDirectories([directory]);
+  }
+
+  expect(seen[0]).toMatchObject({ type: "init", path: directory });
+  expect(seen.at(-1)?.isDir).toBe(false);
 });
 
 test("04 interrupt command", async () => {

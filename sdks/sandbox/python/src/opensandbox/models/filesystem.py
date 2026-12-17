@@ -100,6 +100,74 @@ class AsyncReadBytesStream(Protocol):
     ) -> None: ...
 
 
+class FilesystemEvent(BaseModel):
+    """
+    One event of a filesystem watch.
+
+    ``type`` is ``init`` first, once the watch is live; then ``create``,
+    ``write``, ``remove``, ``rename`` or ``chmod`` for a change; ``overflow``
+    when events were lost, so rescan; and ``error`` when the stream ends with a
+    failure. A ``rename`` with ``new_path`` is a move within the watched tree;
+    without it, a move out of the tree. A move into the tree is a ``create``.
+    Types added by newer servers are passed through.
+    """
+
+    type: str = Field(description="Event type")
+    path: str | None = Field(
+        default=None,
+        description="Entry that changed, or the watched directory on init",
+    )
+    new_path: str | None = Field(
+        default=None, description="Destination of a rename within the watched tree"
+    )
+    is_dir: bool | None = Field(
+        default=None, description="Whether the entry is a directory, on change events"
+    )
+    recursive: bool | None = Field(
+        default=None, description="Whether subdirectories are watched, on init"
+    )
+    error: str | None = Field(default=None, description="Why the stream ended, on error")
+    timestamp: int = Field(description="When execd read the event (Unix milliseconds)")
+
+
+class FilesystemWatch(Protocol):
+    """Closeable synchronous stream of filesystem events."""
+
+    def __iter__(self) -> Iterator[FilesystemEvent]: ...
+
+    def __next__(self) -> FilesystemEvent: ...
+
+    def close(self) -> None: ...
+
+    def __enter__(self) -> "FilesystemWatch": ...
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: object | None,
+    ) -> None: ...
+
+
+class AsyncFilesystemWatch(Protocol):
+    """Closeable asynchronous stream of filesystem events."""
+
+    def __aiter__(self) -> AsyncIterator[FilesystemEvent]: ...
+
+    async def __anext__(self) -> FilesystemEvent: ...
+
+    async def aclose(self) -> None: ...
+
+    async def __aenter__(self) -> "AsyncFilesystemWatch": ...
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: object | None,
+    ) -> None: ...
+
+
 class EntryInfo(BaseModel):
     """
     Metadata information for a file or directory entry.
@@ -111,8 +179,12 @@ class EntryInfo(BaseModel):
     path: str = Field(description="Absolute path of the file or directory")
     entry_type: str | None = Field(default=None, description="Entry type", alias="type")
     mode: int = Field(description="Unix file mode/permissions as integer (e.g., 644)")
-    owner: str = Field(description="Owner username of the file or directory")
-    group: str = Field(description="Group name of the file or directory")
+    owner: str = Field(
+        description="Owner name or decimal UID string if unmapped on ordinary Unix routes"
+    )
+    group: str = Field(
+        description="Group name or decimal GID string if unmapped on ordinary Unix routes"
+    )
     size: int = Field(description="Size of the file in bytes (0 for directories)")
     modified_at: datetime = Field(
         description="Timestamp when entry was last modified", alias="modified_at"
@@ -130,6 +202,7 @@ class WriteEntry(BaseModel):
 
     Creates or overwrites a file with the specified content, permissions, and ownership.
     Supports both text and binary data through flexible data parameter.
+    Isolated-session writes use session ownership.
     """
 
     path: str = Field(description="Destination file path where content will be written")
@@ -137,8 +210,12 @@ class WriteEntry(BaseModel):
         default=None, description="Content to write - can be str or bytes"
     )
     mode: int = Field(default=755, description="Unix file permissions as integer")
-    owner: str | None = Field(default=None, description="Owner username to set")
-    group: str | None = Field(default=None, description="Group name to set")
+    owner: str | None = Field(
+        default=None, description="Owner name or decimal UID string on ordinary Unix routes"
+    )
+    group: str | None = Field(
+        default=None, description="Group name or decimal GID string on ordinary Unix routes"
+    )
     encoding: str = Field(
         default="utf-8", description="Character encoding for string data"
     )
@@ -228,11 +305,16 @@ class SetPermissionEntry(BaseModel):
 
     Updates the permissions and/or ownership of an existing file or directory
     without modifying its content. Only specified properties will be changed.
+    Isolated-session permission updates ignore ownership fields.
     """
 
     path: str = Field(description="Target path of the file or directory to modify")
-    owner: str | None = Field(default=None, description="New owner username")
-    group: str | None = Field(default=None, description="New group name")
+    owner: str | None = Field(
+        default=None, description="New owner name or decimal UID string on ordinary Unix routes"
+    )
+    group: str | None = Field(
+        default=None, description="New group name or decimal GID string on ordinary Unix routes"
+    )
     mode: int = Field(default=755, description="New Unix file permissions as integer")
 
     @field_validator("path")

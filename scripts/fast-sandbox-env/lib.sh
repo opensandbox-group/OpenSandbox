@@ -102,6 +102,10 @@ case "$EGRESS_INTERCEPTION_MODE" in
 		printf '[fast-sandbox-env] ERROR: EGRESS_INTERCEPTION_MODE must be empty, all or credential-bound (got: %s)\n' "$EGRESS_INTERCEPTION_MODE" >&2
 		exit 1 ;;
 esac
+# Keep raw empty for rendering; the runtime default still needs bound checks.
+effective_egress_interception_mode() {
+	printf '%s' "${EGRESS_INTERCEPTION_MODE:-credential-bound}"
+}
 MAX_SANDBOXES_PER_POD="${MAX_SANDBOXES_PER_POD:-8}"
 if [[ -n "${POOL_MIN:-}" && -n "${POOL_MAX:-}" ]]; then
 	:
@@ -165,12 +169,15 @@ KUBECTL_VERSION="${KUBECTL_VERSION:-v1.31.0}"
 HELM_VERSION="${HELM_VERSION:-v3.16.4}"
 
 # opensandbox CLI for the verify stages; installed by ensure_osb.
-OSB_PACKAGE="${OSB_PACKAGE:-opensandbox-cli}"
+OSB_PACKAGE="${OSB_PACKAGE:-$OSB_ROOT/cli}"
 OSB_BIN="${OSB_BIN:-}"
 OSB_VENV="$WORK/tools/osb-venv"
 
-# Internal goproxy mirrors can 500 on shared hosts; direct VCS just works there.
-FSB_GOPROXY="${FSB_GOPROXY:-direct}"
+# Default to the canonical Go module proxy with direct fallback: pure
+# GOPROXY=direct fails on dead vanity domains in fast-sandbox's dependency
+# tree (e.g. nhooyr.io/websocket), while internal mirrors can return 500 or
+# stale bytes.
+FSB_GOPROXY="${FSB_GOPROXY:-https://proxy.golang.org,direct}"
 export GOPROXY="$FSB_GOPROXY"
 
 AUTO_CLEAN=0
@@ -226,18 +233,8 @@ stage_unverified() { # <BLOCKED|NOT_RUN> <reason>
 	printf '\033[1;33m[fast-sandbox-env] %s: %s\033[0m\n' "$1" "$2" | tee -a "$WORK/run.log" >&2
 }
 
-run_blocked_stage() { # <description> <reason>
-	stage_begin "$1"
-	stage_unverified BLOCKED "$2"
-}
-
-# Exchange gate (mirrors integration-env.sh): exchange bindings are rejected
-# by decision snapshots under credential-bound (I1).
+# Both interception modes run the real per-request exchange stage.
 exchange_stage() { # <description> <template-id>
-	if [[ "$EGRESS_INTERCEPTION_MODE" == "credential-bound" ]]; then
-		run_blocked_stage "$1" "exchange under credential-bound (see I1)"
-		return 0
-	fi
 	run_stage "$1" exchange_resolver_verify "$2"
 }
 
@@ -457,7 +454,7 @@ ensure_osb() {
 		fi
 		command -v uv >/dev/null 2>&1 \
 			|| die "uv is required to install the opensandbox CLI (or set OSB_BIN)"
-		log "installing the latest $OSB_PACKAGE into $OSB_VENV (uv)"
+		log "installing $OSB_PACKAGE into $OSB_VENV (uv)"
 		: > "$LOGS_DIR/osb-install.log"
 		rm -rf "$OSB_VENV"
 		# Fresh venv at its final path: venv console-script shebangs embed the
@@ -487,10 +484,10 @@ ensure_image() { # image -> pull only when missing locally
 server_api() { # method path [json-body]
 	local method="$1" path="$2" body="${3:-}"
 	if [[ -n "$body" ]]; then
-		curl -fsS -m 60 -X "$method" -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" \
+		curl -fsS -m 120 -X "$method" -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" \
 			-H "Content-Type: application/json" -d "$body" "$SERVER_URL$path"
 	else
-		curl -fsS -m 60 -X "$method" -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" "$SERVER_URL$path"
+		curl -fsS -m 120 -X "$method" -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" "$SERVER_URL$path"
 	fi
 }
 
@@ -498,7 +495,7 @@ server_api() { # method path [json-body]
 # -o json parseable.
 osb_api() {
 	"$OSB_BIN" --no-color --domain "127.0.0.1:$SERVER_HOST_PORT" --protocol http \
-		--api-key "$SERVER_API_KEY" --request-timeout 60 "$@"
+		--api-key "$SERVER_API_KEY" --request-timeout 120 "$@"
 }
 
 # The server assigns the sandbox id (CreateSandboxRequest carries none);

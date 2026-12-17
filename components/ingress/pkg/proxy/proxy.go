@@ -15,7 +15,6 @@
 package proxy
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -25,9 +24,16 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	slogger "github.com/alibaba/opensandbox/internal/logger"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	oteltrace "go.opentelemetry.io/otel/trace"
 
 	"github.com/alibaba/opensandbox/ingress/pkg/activity"
 	"github.com/alibaba/opensandbox/ingress/pkg/renewintent"
@@ -38,7 +44,14 @@ import (
 	"github.com/alibaba/opensandbox/ingress/pkg/wake"
 )
 
-const httpScheme = "http"
+const (
+	httpScheme           = "http"
+	outcomeRoutingError  = "routing_error"
+	outcomeWakeError     = "wake_error"
+	outcomeUpstreamError = "upstream_error"
+)
+
+var ingressTracePropagator = propagation.TraceContext{}
 
 // Mode selects how the target sandbox is discovered from an incoming request.
 type Mode string
@@ -57,15 +70,22 @@ type Proxy struct {
 	activity             activity.Recorder
 	waker                *wake.Waker
 
-	secure *signature.Verifier
-	scope  *routescope.Verifier
+	secure               *signature.Verifier
+	scope                *routescope.Verifier
+	fastSandboxNamespace string
 
 	httpTransport             http.RoundTripper
+	grpcTransport             http.RoundTripper
+	fastPathHTTPTransport     http.RoundTripper
+	fastPathTransportOnce     sync.Once
 	websocketClient           *http.Client
+	fastPathWebSocketClient   *http.Client
+	fastPathWebSocketOnce     sync.Once
 	websocketMessageSizeLimit int64
+	wsSessions                *wsSessionRegistry
 }
 
-func NewProxy(_ context.Context, sandboxProvider sandbox.Provider, mode Mode, renewIntentPublisher renewintent.Publisher, secure *signature.Verifier, scope *routescope.Verifier, opts ...Option) *Proxy {
+func NewProxy(sandboxProvider sandbox.Provider, mode Mode, renewIntentPublisher renewintent.Publisher, secure *signature.Verifier, scope *routescope.Verifier, opts ...Option) *Proxy {
 	options := proxyOptions{webSocketMessageSizeLimit: defaultWebSocketMessageSizeLimit}
 	for _, opt := range opts {
 		opt(&options)
@@ -74,6 +94,20 @@ func NewProxy(_ context.Context, sandboxProvider sandbox.Provider, mode Mode, re
 		options.activity = activity.Noop{}
 	}
 
+	httpTransport := newHTTPTransport(options.connectObserver, options.httpConnectionPool)
+	if transport, ok := httpTransport.(*http.Transport); ok {
+		enableFastPathDialTimeout(transport)
+	}
+	grpcTransport := newGRPCTransport(options.connectObserver, options.httpConnectionPool)
+	if transport, ok := grpcTransport.(*http.Transport); ok {
+		enableFastPathDialTimeout(transport)
+	}
+	websocketClient := newObservedWebSocketHTTPClient(options.connectObserver)
+	if websocketClient != nil {
+		if transport, ok := websocketClient.Transport.(*http.Transport); ok {
+			enableFastPathDialTimeout(transport)
+		}
+	}
 	return &Proxy{
 		sandboxProvider:           sandboxProvider,
 		mode:                      mode,
@@ -82,32 +116,77 @@ func NewProxy(_ context.Context, sandboxProvider sandbox.Provider, mode Mode, re
 		waker:                     options.waker,
 		secure:                    secure,
 		scope:                     scope,
-		httpTransport:             newObservedHTTPTransport(options.connectObserver),
-		websocketClient:           newObservedWebSocketHTTPClient(options.connectObserver),
+		fastSandboxNamespace:      options.fastSandboxNamespace,
+		httpTransport:             httpTransport,
+		grpcTransport:             grpcTransport,
+		websocketClient:           websocketClient,
 		websocketMessageSizeLimit: options.webSocketMessageSizeLimit,
+		wsSessions:                newWSSessionRegistry(),
 	}
 }
 
+// Shutdown drains active hijacked WebSocket sessions by sending a 1001 GoingAway
+// close frame and waiting for sessions to exit within ctx's deadline.
+func (p *Proxy) Shutdown(ctx context.Context) error {
+	if p == nil || p.wsSessions == nil {
+		return nil
+	}
+	return p.wsSessions.shutdown(ctx)
+}
+
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Prevent net/http from closing a request body still being read by the upstream transport.
+	_ = http.NewResponseController(w).EnableFullDuplex()
+
 	start := time.Now()
-	sw := &statusCapturingResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
+	sw := &statusCapturingResponseWriter{ResponseWriter: w, statusCode: http.StatusOK, outcome: "ingress_error", http1: r.ProtoMajor == 1}
+	// Full duplex disables net/http's unread-body close announcement; restore it in the writer.
+	if r.Body != nil && r.ContentLength != 0 {
+		body := &requestBody{ReadCloser: r.Body, size: r.ContentLength}
+		r.Body = body
+		sw.requestBody = body
+	}
 	proxyType := httpScheme
 	if p.isWebSocketRequest(r) {
 		proxyType = "websocket"
 	}
 
+	parentCtx := ingressTracePropagator.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+	ctx, span := otel.Tracer(telemetry.TracerName).Start(
+		parentCtx,
+		r.Method,
+		oteltrace.WithSpanKind(oteltrace.SpanKindServer),
+		oteltrace.WithAttributes(
+			attribute.String("http.request.method", r.Method),
+			attribute.String("ingress.proxy_type", proxyType),
+		),
+	)
+	r = r.WithContext(ctx)
+
+	telemetry.RecordRequestDelta(proxyType, 1)
+	defer func() {
+		telemetry.RecordRequestDelta(proxyType, -1)
+		if r.Context().Err() != nil {
+			sw.outcome = "canceled"
+		}
+		span.SetAttributes(
+			attribute.Int("http.response.status_code", sw.statusCode),
+			attribute.String("ingress.outcome", sw.outcome),
+		)
+		if sw.statusCode >= http.StatusInternalServerError {
+			span.SetStatus(otelcodes.Error, http.StatusText(sw.statusCode))
+		}
+		span.End()
+		telemetry.RecordHTTPRequest(r.Method, sw.statusCode, proxyType, sw.outcome, float64(time.Since(start))/float64(time.Millisecond))
+	}()
 	defer func() {
 		if rcv := recover(); rcv != nil {
-			// httputil.ReverseProxy panics with http.ErrAbortHandler when
-			// the upstream connection drops while copying the response body
-			// (e.g. SSE stream interrupted). Re-panic to let Go's net/http
-			// handle it: it silently closes the connection without writing
-			// anything. Catching it here and calling http.Error() would
-			// leak the panic text ("net/http: abort Handler") into the
-			// already-committed response stream.
+			// Let net/http abort broken upstream streams without injecting an error body.
 			if err, ok := rcv.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+				sw.outcome = "stream_aborted"
 				panic(http.ErrAbortHandler)
 			}
+			sw.outcome = "ingress_error"
 
 			panicErr := fmt.Sprintf("%v", rcv)
 			if err, ok := rcv.(error); ok {
@@ -120,14 +199,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				slogger.Field{Key: "method", Value: r.Method},
 			).Errorf("ingress: proxy causes panic")
 
-			// Only write an error response if headers haven't been
-			// committed yet. Writing to an already-committed stream
-			// (e.g. an active SSE connection) would corrupt it.
+			// Never append an error to an already-committed stream.
 			if !sw.written {
-				http.Error(sw, panicErr, http.StatusBadGateway)
+				writeIngressError(sw, r, errors.New("internal proxy error"), http.StatusBadGateway)
 			}
 		}
-		telemetry.RecordHTTPRequest(r.Method, sw.statusCode, proxyType, float64(time.Since(start))/float64(time.Millisecond))
 	}()
 
 	p.handle(sw, r)
@@ -136,39 +212,44 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 	host, status, err := p.getSandboxHostDefinition(r)
 	if err != nil {
+		sw.outcome = outcomeRoutingError
+		var wakeErr *wakeGateError
+		if errors.As(err, &wakeErr) {
+			sw.outcome = outcomeWakeError
+		}
 		var detailed interface{ InternalCause() error }
 		if errors.As(err, &detailed) {
 			Logger.With(slogger.Field{Key: "error", Value: detailed.InternalCause()}).Errorf("ingress: provider resolution failed")
 		}
-		if respondWakeTimeout(sw, err) {
+		if respondWakeTimeout(sw, r, err) {
 			return
 		}
 		if status == 0 {
 			status = http.StatusBadRequest
 		}
-		if status == http.StatusServiceUnavailable {
-			sw.Header().Set("Retry-After", "1")
-		}
-		http.Error(sw, fmt.Sprintf("OpenSandbox Ingress: %v", err), status)
+		writeIngressError(sw, r, err, status)
 		return
 	}
 
-	// OSEP-0024: every routed request feeds the sandbox idle clock, renewal
-	// skip included. The activity-probe sentinel is the one opt-out.
-	// Fire-and-forget; failures are dropped.
+	// Skipping renewal does not suppress activity.
+	if span := oteltrace.SpanFromContext(r.Context()); span.IsRecording() {
+		span.SetAttributes(
+			attribute.String("fast_sandbox.namespace", host.namespace),
+			attribute.String("fast_sandbox.sandbox_name", host.ingressKey),
+			attribute.Int("fast_sandbox.target_port", host.port),
+		)
+	}
 	if p.activity != nil && !IsSkipActivity(r.Header) {
 		p.activity.Record(host.namespace, host.ingressKey)
 	}
 
 	targetURL, code, err := p.resolveRealHost(host, r.URL)
 	if err != nil {
-		http.Error(sw, fmt.Sprintf("OpenSandbox Ingress: %v", err), code)
+		sw.outcome = outcomeRoutingError
+		writeIngressError(sw, r, err, code)
 		return
 	}
 
-	// OSEP-0009 per-request opt-out: a request carrying
-	// "OpenSandbox-Access-Renew: skip" is proxied normally but must not
-	// publish a renew intent (and must not touch throttle state).
 	if p.renewIntentPublisher != nil && !IsAccessRenewSkip(r.Header) {
 		p.renewIntentPublisher.PublishIntent(host.namespace, host.ingressKey, host.port, host.requestURI)
 	}
@@ -189,78 +270,277 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 		slogger.Field{Key: "method", Value: r.Method},
 	).Infof("ingress requested")
 
-	// OSEP-0024 stale-route re-entry: a cached route can be paused between
-	// the cache hit and the forward. The wakeReplay writer parks such a
-	// request on the waker and the request is replayed once below.
+	// A cached route may be paused or migrated between resolution and forwarding.
+	isWS := p.isWebSocketRequest(r)
 	var replay *wakeReplay
-	if p.waker != nil && host.routeKind == sandbox.RouteKindFastSandbox && !p.isWebSocketRequest(r) {
+	if p.waker != nil && host.routeKind == sandbox.RouteKindFastSandbox && !isWS {
 		replay = newWakeReplay(p, sw, host, r, target)
 	}
-	if replay != nil {
-		p.serve(replay, r, target, replay.observeStale()) //nolint:bodyclose // httputil.ReverseProxy owns response bodies.
-	} else {
-		p.serve(sw, r, target) //nolint:bodyclose // httputil.ReverseProxy owns response bodies.
-	}
-
-	if replay == nil || !replay.intercepted.Load() {
+	if !p.serveWithDialRetry(sw, replay, r, host, target, originalURL, originalHost, targetURL, isWS) {
 		return
 	}
-	if replay.wakeErr != nil {
-		if status := httpStatusForWakeErr(replay.wakeErr); status != 0 {
-			if status == http.StatusServiceUnavailable {
-				sw.Header().Set("Retry-After", "1")
+	if replay != nil && replay.intercepted.Load() {
+		p.finishWakeReplay(sw, replay, r, host, target, originalURL, originalHost)
+	}
+}
+
+func (p *Proxy) serveWithDialRetry(
+	sw *statusCapturingResponseWriter,
+	replay *wakeReplay,
+	r *http.Request,
+	host *sandboxHost,
+	target sandbox.EndpointTarget,
+	originalURL url.URL,
+	originalHost string,
+	targetURL *url.URL,
+	isWS bool,
+) bool {
+	var dialRetryErr error
+	var bodyTracker *bodyReadTracker
+	var interceptDialRetry func(*http.Request, error) bool
+	if host.routeKind == sandbox.RouteKindFastSandbox && host.info != nil && host.info.FromCache {
+		if !isWS && r.Body != nil && r.Body != http.NoBody {
+			bodyTracker = &bodyReadTracker{ReadCloser: r.Body}
+			r.Body = bodyTracker
+		}
+		interceptDialRetry = func(req *http.Request, err error) bool {
+			config := fastPathDialConfigFromContext(req.Context())
+			if !config.isPreConnectDialFailure(err) || sw.written || req.Context().Err() != nil {
+				return false
 			}
-			http.Error(sw, fmt.Sprintf("OpenSandbox Ingress: %v", replay.wakeErr), status)
+			if bodyTracker != nil && bodyTracker.didRead.Load() {
+				return false
+			}
+			dialRetryErr = err
+			return true
+		}
+	}
+	p.serveAttempt(sw, replay, r, target, host.info, interceptDialRetry)
+	if bodyTracker != nil {
+		r.Body = bodyTracker.ReadCloser
+	}
+	if dialRetryErr == nil {
+		return true
+	}
+	return p.retryAfterPreConnectDialError(sw, replay, r, host, target, originalURL, originalHost, targetURL, isWS, dialRetryErr)
+}
+
+func (p *Proxy) finishWakeReplay(
+	sw *statusCapturingResponseWriter,
+	replay *wakeReplay,
+	r *http.Request,
+	host *sandboxHost,
+	target sandbox.EndpointTarget,
+	originalURL url.URL,
+	originalHost string,
+) {
+	if replay.wakeErr != nil {
+		sw.outcome = outcomeWakeError
+		if errors.Is(replay.wakeErr, wake.ErrSandboxNotWakeable) {
+			sw.outcome = outcomeRoutingError
+		}
+		if status := httpStatusForWakeErr(replay.wakeErr); status != 0 {
+			writeIngressError(sw, r, replay.wakeErr, status)
 		}
 		return
 	}
 
-	// The sandbox resumed while the request was parked. Replay once on a
-	// fresh route: nothing was written to the client and the body was fully
-	// buffered (replayable()).
+	// Replay once on a fresh route; the client has received nothing and the body is buffered.
 	*r.URL = originalURL
 	r.Host = originalHost
 	r.Body = io.NopCloser(bytes.NewReader(replay.copied))
-	endpoint, err := p.sandboxProvider.ResolveEndpoint(r.Context(), target)
+	endpoint, err := p.resolveEndpoint(r.Context(), target)
 	if err != nil {
-		status := providerErrHTTPStatus(err)
-		if status == http.StatusServiceUnavailable {
-			// A not-ready answer right after a resumed sandbox is exactly
-			// the window clients land in; keep the retry invitation every
-			// other 503 branch carries.
-			sw.Header().Set("Retry-After", "1")
-		}
-		http.Error(sw, fmt.Sprintf("OpenSandbox Ingress: %v", err), status)
+		sw.outcome = outcomeRoutingError
+		writeIngressError(sw, r, err, providerErrHTTPStatus(err))
 		return
 	}
+	clearUpstreamHeaders(r.Header, host.info)
 	host.info = endpoint
-	targetURL, code, err = p.resolveRealHost(host, r.URL)
+	host.endpoint = endpoint.Endpoint
+	targetURL, code, err := p.resolveRealHost(host, r.URL)
 	if err != nil {
-		http.Error(sw, fmt.Sprintf("OpenSandbox Ingress: %v", err), code)
+		sw.outcome = outcomeRoutingError
+		writeIngressError(sw, r, err, code)
 		return
 	}
 	p.applyUpstreamRequest(r, host, targetURL)
-	p.serve(sw, r, target)
+	p.serve(sw, r, target, host.info, sw.setOutcome, nil)
 }
 
-// applyUpstreamRequest rewrites r for the resolved upstream. It is
-// idempotent: headers are deleted before being re-added and URL fields are
-// assigned, so a stale-route replay can apply it a second time.
+// bodyReadTracker detects whether attempt 1 read any bytes and suppresses
+// Close so the underlying server request body stays reusable across a single
+// pre-connect dial retry without relying on ReverseProxy's noopCloseReader.
+type bodyReadTracker struct {
+	io.ReadCloser
+	didRead atomic.Bool
+}
+
+func (b *bodyReadTracker) Read(p []byte) (int, error) {
+	b.didRead.Store(true)
+	return b.ReadCloser.Read(p)
+}
+
+func (*bodyReadTracker) Close() error {
+	return nil
+}
+
+func clearUpstreamHeaders(header http.Header, info *sandbox.EndpointInfo) {
+	if info == nil {
+		return
+	}
+	for name := range info.UpstreamHeaders {
+		header.Del(name)
+	}
+}
+
+// sameDialAuthority reports whether two endpoints dial the same scheme+host.
+// Refreshing credentials for the same unreachable host cannot recover a TCP dial failure.
+func sameDialAuthority(a, b *sandbox.EndpointInfo) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.UpstreamURL != "" || b.UpstreamURL != "" {
+		ua, errA := url.Parse(a.UpstreamURL)
+		ub, errB := url.Parse(b.UpstreamURL)
+		if errA != nil || errB != nil {
+			return a.UpstreamURL == b.UpstreamURL
+		}
+		return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
+	}
+	return a.Endpoint == b.Endpoint
+}
+
+func (p *Proxy) serveAttempt(sw *statusCapturingResponseWriter, replay *wakeReplay, r *http.Request, target sandbox.EndpointTarget, expected *sandbox.EndpointInfo, interceptDialRetry func(*http.Request, error) bool) {
+	if replay != nil {
+		p.serve(replay, r, target, expected, sw.setOutcome, interceptDialRetry, replay.observeStale()) //nolint:bodyclose // httputil.ReverseProxy owns response bodies.
+		return
+	}
+	p.serve(sw, r, target, expected, sw.setOutcome, interceptDialRetry) //nolint:bodyclose // httputil.ReverseProxy owns response bodies.
+}
+
+// retryAfterPreConnectDialError invalidates a stale cached FastPath route and
+// retries the upstream forward at most once when re-resolution yields a fresh
+// dial authority (or wakes a paused sandbox). Returns true when a retry attempt
+// was executed.
+func (p *Proxy) retryAfterPreConnectDialError(
+	sw *statusCapturingResponseWriter,
+	replay *wakeReplay,
+	r *http.Request,
+	host *sandboxHost,
+	target sandbox.EndpointTarget,
+	originalURL url.URL,
+	originalHost string,
+	failedURL *url.URL,
+	isWS bool,
+	dialErr error,
+) bool {
+	p.invalidateRoute(target, host.info)
+
+	endpoint, woke, ok := p.resolveOrWakeForDialRetry(sw, r, target)
+	if !ok {
+		return false
+	}
+	if !woke && sameDialAuthority(host.info, endpoint) {
+		p.invalidateRoute(target, endpoint)
+		writePreConnectDialError(sw, r, isWS, dialErr)
+		return false
+	}
+
+	clearUpstreamHeaders(r.Header, host.info)
+	*r.URL = originalURL
+	r.Host = originalHost
+	host.info = endpoint
+	host.endpoint = endpoint.Endpoint
+	targetURL, code, err := p.resolveRealHost(host, r.URL)
+	if err != nil {
+		sw.outcome = outcomeRoutingError
+		writeIngressError(sw, r, err, code)
+		return false
+	}
+	p.applyUpstreamRequest(r, host, targetURL)
+
+	Logger.With(
+		slogger.Field{Key: "failed_target", Value: failedURL.String()},
+		slogger.Field{Key: "retry_target", Value: targetURL.String()},
+		slogger.Field{Key: "error", Value: fmt.Sprintf("%v", dialErr)},
+		slogger.Field{Key: "uri", Value: r.RequestURI},
+		slogger.Field{Key: "method", Value: r.Method},
+	).Infof("ingress: retrying FastPath request once after pre-connect dial error")
+
+	p.serveAttempt(sw, replay, r, target, host.info, nil)
+	return true
+}
+
+func (p *Proxy) resolveOrWakeForDialRetry(sw *statusCapturingResponseWriter, r *http.Request, target sandbox.EndpointTarget) (*sandbox.EndpointInfo, bool, bool) {
+	woke := false
+	endpoint, err := p.resolveEndpoint(r.Context(), target)
+	if err != nil && p.waker != nil && errors.Is(err, sandbox.ErrSandboxNotReady) {
+		if wakeErr := p.waker.Wake(r.Context(), target); wakeErr == nil {
+			woke = true
+			endpoint, err = p.resolveEndpoint(r.Context(), target)
+		} else {
+			p.writePreForwardWakeError(sw, r, target, wakeErr)
+			return nil, false, false
+		}
+	}
+	if err != nil {
+		if r.Context().Err() != nil {
+			return nil, false, false
+		}
+		sw.outcome = outcomeRoutingError
+		writeIngressError(sw, r, err, providerErrHTTPStatus(err))
+		return nil, false, false
+	}
+	return endpoint, woke, true
+}
+
+func (p *Proxy) writePreForwardWakeError(sw *statusCapturingResponseWriter, r *http.Request, target sandbox.EndpointTarget, wakeErr error) {
+	if errors.Is(wakeErr, wake.ErrSandboxNotWakeable) {
+		sw.outcome = outcomeRoutingError
+		writeIngressError(sw, r, wakeErr, httpStatusForWakeErr(wakeErr))
+		return
+	}
+	sw.outcome = outcomeWakeError
+	gateErr := &wakeGateError{target: target, err: fmt.Errorf("wake sandbox: %w", wakeErr)}
+	if respondWakeTimeout(sw, r, gateErr) {
+		return
+	}
+	if status := httpStatusForWakeErr(wakeErr); status != 0 {
+		writeIngressError(sw, r, gateErr, status)
+	}
+}
+
+func writePreConnectDialError(sw *statusCapturingResponseWriter, r *http.Request, isWS bool, err error) {
+	sw.setOutcome(outcomeUpstreamError)
+	if isWS {
+		Logger.With(slogger.Field{Key: "error", Value: err}).Errorf("WebSocketProxy: couldn't dial to remote backend")
+		http.Error(sw, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
+	Logger.With(
+		slogger.Field{Key: "error", Value: fmt.Sprintf("%v", err)},
+		slogger.Field{Key: "uri", Value: r.RequestURI},
+		slogger.Field{Key: "method", Value: r.Method},
+	).Errorf("ingress: reverse proxy upstream error")
+	if isGRPCRequest(r) {
+		writeGRPCTrailersOnly(sw, http.StatusBadGateway, "OpenSandbox Ingress: upstream unavailable")
+		return
+	}
+	sw.WriteHeader(http.StatusBadGateway)
+}
+
+// Rewriting must be idempotent for stale-route replay.
 func (p *Proxy) applyUpstreamRequest(r *http.Request, host *sandboxHost, targetURL *url.URL) {
-	r.URL.Scheme = targetURL.Scheme
-	r.URL.Host = targetURL.Host
-	r.URL.Path = targetURL.Path
-	r.URL.RawPath = targetURL.RawPath
-	r.URL.RawQuery = targetURL.RawQuery
-	r.Host = targetURL.Host
+	rewriteRequestURL(r, targetURL)
 	r.Header.Del(SandboxIngress)
 	r.Header.Del(DeprecatedSandboxIngress)
 	r.Header.Del(AccessRenew)
 	r.Header.Del(SkipActivity)
 	r.Header.Del(signature.OpenSandboxSecureAccessCanonical)
 	r.Header.Del(sandbox.FastSandboxCredential)
-	// Host is carried by r.Host, not r.Header. The Phase 1a Fast Sandbox provider
-	// accepts only the Fastlet route credential in UpstreamHeaders.
+	stripProtectedConnectionTokens(r.Header, host.info.UpstreamHeaders)
+	// Replace client-supplied credentials before injecting provider-owned values.
 	for name, values := range host.info.UpstreamHeaders {
 		r.Header.Del(name)
 		for _, value := range values {
@@ -269,7 +549,96 @@ func (p *Proxy) applyUpstreamRequest(r *http.Request, host *sandboxHost, targetU
 	}
 }
 
-func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, target sandbox.EndpointTarget, extraResponseObservers ...func(*http.Response)) {
+// stripProtectedConnectionTokens prevents client Connection headers from naming
+// provider-injected credentials or trace headers as hop-by-hop fields to strip.
+func stripProtectedConnectionTokens(header http.Header, upstreamHeaders http.Header) {
+	rawValues := header[hopByHopConnection]
+	if len(rawValues) == 0 {
+		return
+	}
+	isProtected := func(tok string) bool {
+		if strings.EqualFold(tok, sandbox.FastSandboxCredential) ||
+			strings.EqualFold(tok, "Traceparent") ||
+			strings.EqualFold(tok, "Tracestate") {
+			return true
+		}
+		for name := range upstreamHeaders {
+			if strings.EqualFold(name, tok) {
+				return true
+			}
+		}
+		return false
+	}
+	needsRewrite := false
+	for _, raw := range rawValues {
+		for _, tok := range strings.Split(raw, ",") {
+			if tok = strings.TrimSpace(tok); tok != "" && isProtected(tok) {
+				needsRewrite = true
+				break
+			}
+		}
+		if needsRewrite {
+			break
+		}
+	}
+	if !needsRewrite {
+		return
+	}
+	kept := make([]string, 0, len(rawValues))
+	for _, raw := range rawValues {
+		parts := make([]string, 0, 2)
+		for _, tok := range strings.Split(raw, ",") {
+			trimmed := strings.TrimSpace(tok)
+			if trimmed == "" || isProtected(trimmed) {
+				continue
+			}
+			parts = append(parts, trimmed)
+		}
+		if len(parts) > 0 {
+			kept = append(kept, strings.Join(parts, ", "))
+		}
+	}
+	if len(kept) == 0 {
+		header.Del(hopByHopConnection)
+		return
+	}
+	header[hopByHopConnection] = kept
+}
+
+//nolint:bodyclose // HTTP and WebSocket proxies own upstream response bodies.
+func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, target sandbox.EndpointTarget, expected *sandbox.EndpointInfo, recordOutcome func(string), interceptDialRetry func(*http.Request, error) bool, extraResponseObservers ...func(*http.Response)) {
+	recordOutcome("ingress_error")
+	errorObserver := p.upstreamErrorObserver(target, expected)
+	observeError := func(err error) {
+		recordOutcome(outcomeUpstreamError)
+		if errorObserver != nil {
+			errorObserver(err)
+		}
+	}
+	observeResponse := func(response *http.Response) {
+		recordOutcome("upstream_response")
+		if target.RouteKind == sandbox.RouteKindFastSandbox && response.StatusCode >= http.StatusBadRequest && sandbox.IsStaleFastPathResponse(response.Header) {
+			recordOutcome(outcomeRoutingError)
+		}
+	}
+	transport := p.httpTransport
+	websocketClient := p.websocketClient
+	if target.RouteKind == sandbox.RouteKindFastSandbox {
+		config := &fastPathDialConfig{timeout: fastPathDialTimeout, onError: errorObserver}
+		r = r.WithContext(withFastPathDialConfig(r.Context(), config))
+		if websocketClient == nil && p.isWebSocketRequest(r) {
+			p.fastPathWebSocketOnce.Do(func() {
+				p.fastPathWebSocketClient = &http.Client{Transport: cloneFastPathTransport(http.DefaultTransport)}
+			})
+			websocketClient = p.fastPathWebSocketClient
+		}
+		if transport == nil && !p.isWebSocketRequest(r) {
+			p.fastPathTransportOnce.Do(func() {
+				p.fastPathHTTPTransport = cloneFastPathTransport(http.DefaultTransport)
+			})
+			transport = p.fastPathHTTPTransport
+		}
+	}
 	if p.isWebSocketRequest(r) {
 		if r.URL == nil {
 			http.Error(w, "invalid request URL", http.StatusBadRequest)
@@ -288,10 +657,19 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, target sandbox.End
 				r.URL.Scheme = "ws"
 			}
 		}
-		websocketProxy := NewWebSocketProxy(r.URL, p.upstreamResponseObserver(target)) //nolint:bodyclose // Failed handshake bodies are closed by copyResponse.
-		websocketProxy.errorObserver = p.upstreamErrorObserver(target)
-		websocketProxy.httpClient = p.websocketClient
+		responseObserver := p.upstreamResponseObserver(target, expected)
+		websocketProxy := newWebSocketProxy(r.URL, func(response *http.Response) {
+			observeResponse(response)
+			if responseObserver != nil {
+				responseObserver(response)
+			}
+		})
+		websocketProxy.errorObserver = observeError
+		websocketProxy.outcomeObserver = recordOutcome
+		websocketProxy.interceptDialRetry = interceptDialRetry
+		websocketProxy.httpClient = websocketClient
 		websocketProxy.messageSizeLimit = p.websocketMessageSizeLimit
+		websocketProxy.sessions = p.wsSessions
 		websocketProxy.ServeHTTP(w, r)
 	} else {
 		if r.URL.Scheme == "" {
@@ -301,26 +679,40 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, target sandbox.End
 				r.URL.Scheme = httpScheme
 			}
 		}
-		httpProxy := NewHTTPProxy(append([]func(*http.Response){stripWakeMarkerObserver()}, append(extraResponseObservers, p.upstreamResponseObserver(target))...)...) //nolint:bodyclose // httputil.ReverseProxy owns response bodies.
-		httpProxy.errorObserver = p.upstreamErrorObserver(target)
-		httpProxy.transport = p.httpTransport
-		httpProxy.ServeHTTP(w, r)
+		observers := []func(*http.Response){observeResponse, stripWakeMarkerObserver()}
+		observers = append(observers, extraResponseObservers...)
+		observers = append(observers, p.upstreamResponseObserver(target, expected))
+		proxy := &httpProxy{
+			responseObservers:  observers,
+			errorObserver:      observeError,
+			transport:          p.requestTransport(r, transport),
+			interceptDialRetry: interceptDialRetry,
+		}
+		proxy.ServeHTTP(w, r)
 	}
 }
 
-func (p *Proxy) upstreamResponseObserver(target sandbox.EndpointTarget) func(*http.Response) {
+// requestTransport picks the upstream transport for r: native gRPC needs the
+// HTTP/2 transport, everything else keeps the transport serve selected.
+func (p *Proxy) requestTransport(r *http.Request, transport http.RoundTripper) http.RoundTripper {
+	if isGRPCRequest(r) && p.grpcTransport != nil {
+		return p.grpcTransport
+	}
+	return transport
+}
+
+func (p *Proxy) upstreamResponseObserver(target sandbox.EndpointTarget, expected *sandbox.EndpointInfo) func(*http.Response) {
 	if target.RouteKind != sandbox.RouteKindFastSandbox {
 		return nil
 	}
-	invalidator, ok := p.sandboxProvider.(sandbox.EndpointInvalidator)
-	if !ok {
-		return nil
-	}
 	return func(response *http.Response) {
-		if response.StatusCode < http.StatusBadRequest || !sandbox.IsStaleFastPathResponse(response.Header) {
+		stale := sandbox.IsStaleFastPathResponse(response.Header)
+		if response.StatusCode < http.StatusBadRequest || (!stale && !sandbox.IsTransientFastPathUpstreamResponse(response.Header)) {
 			return
 		}
-		invalidator.Invalidate(target)
+		if stale {
+			p.invalidateRoute(target, expected)
+		}
 		if response.Body != nil {
 			_ = response.Body.Close()
 		}
@@ -336,47 +728,45 @@ func (p *Proxy) upstreamResponseObserver(target sandbox.EndpointTarget) func(*ht
 	}
 }
 
-func (p *Proxy) upstreamErrorObserver(target sandbox.EndpointTarget) func(error) {
+func (p *Proxy) upstreamErrorObserver(target sandbox.EndpointTarget, expected *sandbox.EndpointInfo) func(error) {
 	if target.RouteKind != sandbox.RouteKindFastSandbox {
 		return nil
 	}
-	invalidator, ok := p.sandboxProvider.(sandbox.EndpointInvalidator)
+	_, ok := p.sandboxProvider.(sandbox.EndpointInvalidator)
 	if !ok {
 		return nil
 	}
 	return func(error) {
+		p.invalidateRoute(target, expected)
+	}
+}
+
+func (p *Proxy) invalidateRoute(target sandbox.EndpointTarget, expected *sandbox.EndpointInfo) {
+	if expected != nil {
+		if conditional, ok := p.sandboxProvider.(sandbox.ConditionalEndpointInvalidator); ok {
+			conditional.InvalidateIfCurrent(target, *expected)
+			return
+		}
+	}
+	if invalidator, ok := p.sandboxProvider.(sandbox.EndpointInvalidator); ok {
 		invalidator.Invalidate(target)
 	}
 }
 
-// isWebSocketRequest reports whether r is an HTTP/1.1 WebSocket upgrade
-// (RFC 6455). The Upgrade header must equal "websocket" and any Connection
-// header must carry an "upgrade" token, both matched case-insensitively;
-// some L7 proxies emit "Connection: keep-alive, Upgrade" which the previous
-// strict equality check in this package would have missed.
-//
-// The ingress does not natively accept RFC 8441 HTTP/2 Extended CONNECT
-// WebSocket upgrades — coder/websocket v1.8.15 only supports the HTTP/1.1
-// handshake shape (see accept.go:184-201). The L7 must ensure that the
-// ingress-facing WebSocket request uses the HTTP/1.1 Upgrade handshake;
-// translation and per-WebSocket fallback behavior are product-specific.
-// See "L7 Frontend Configuration for WebSocket" in docs/components/ingress.md.
+// Accept RFC 6455 GET upgrades, not RFC 8441 Extended CONNECT.
 func (p *Proxy) isWebSocketRequest(r *http.Request) bool {
 	if r.Method != http.MethodGet {
 		return false
 	}
-	if !strings.EqualFold(r.Header.Get(HopByHopUpgrade), "websocket") {
+	if !strings.EqualFold(r.Header.Get(hopByHopUpgrade), "websocket") {
 		return false
 	}
 	return connectionHasToken(r, "upgrade")
 }
 
-// connectionHasToken reports whether any Connection header value in r contains
-// the given token, matched case-insensitively after comma splitting. This
-// accepts "Connection: keep-alive, Upgrade" and other token-list forms allowed
-// by RFC 7230 §6.1.
+// Connection headers carry comma-separated tokens (RFC 7230 §6.1).
 func connectionHasToken(r *http.Request, token string) bool {
-	for _, v := range r.Header.Values(HopByHopConnection) {
+	for _, v := range r.Header.Values(hopByHopConnection) {
 		for _, tok := range strings.Split(v, ",") {
 			if strings.EqualFold(strings.TrimSpace(tok), token) {
 				return true
@@ -386,114 +776,14 @@ func connectionHasToken(r *http.Request, token string) bool {
 	return false
 }
 
-func (p *Proxy) resolveRealHost(host *sandboxHost, requestURL *url.URL) (*url.URL, int, error) {
-	if host.info == nil {
-		return nil, http.StatusBadGateway, errors.New("provider returned no endpoint information")
-	}
-	if host.info.UpstreamURL == "" {
-		if host.endpoint == "" {
-			return nil, http.StatusBadGateway, errors.New("provider returned an empty endpoint")
-		}
-		path := requestURL.Path
-		rawPath := requestURL.EscapedPath()
-		if host.requestURI != "" {
-			path = host.requestURI
-			rawPath = host.requestRawPath
-		}
-		return &url.URL{Host: fmt.Sprintf("%s:%d", host.endpoint, host.port), Path: path, RawPath: nonCanonicalRawPath(path, rawPath), RawQuery: requestURL.RawQuery}, 0, nil
-	}
-	upstream, err := url.Parse(host.info.UpstreamURL)
-	if err != nil {
-		return nil, http.StatusBadGateway, err
-	}
-	upstreamPath := upstream.Path
-	upstreamRawPath := upstream.EscapedPath()
-	requestPath := requestURL.Path
-	requestRawPath := requestURL.EscapedPath()
-	if host.requestURI != "" {
-		requestPath = host.requestURI
-		requestRawPath = host.requestRawPath
-	}
-	upstream.Path = joinURLPath(upstreamPath, requestPath)
-	joinedRawPath := joinURLPath(upstreamRawPath, requestRawPath)
-	upstream.RawPath = nonCanonicalRawPath(upstream.Path, joinedRawPath)
-	if upstream.RawQuery == "" {
-		upstream.RawQuery = requestURL.RawQuery
-	} else if requestURL.RawQuery != "" {
-		upstream.RawQuery += "&" + requestURL.RawQuery
-	}
-	return upstream, 0, nil
-}
-
-func nonCanonicalRawPath(path, escapedPath string) string {
-	if escapedPath == "" || escapedPath == (&url.URL{Path: path}).EscapedPath() {
-		return ""
-	}
-	return escapedPath
-}
-
-func joinURLPath(base, suffix string) string {
-	if base == "" {
-		base = "/"
-	}
-	if suffix == "" || suffix == "/" {
-		return strings.TrimRight(base, "/") + "/"
-	}
-	return strings.TrimRight(base, "/") + "/" + strings.TrimLeft(suffix, "/")
-}
-
-type statusCapturingResponseWriter struct {
-	http.ResponseWriter
-	statusCode int
-	written    bool
-}
-
-func (w *statusCapturingResponseWriter) WriteHeader(code int) {
-	// A 1xx other than 101, such as 103 Early Hints forwarded by
-	// ReverseProxy, is informational: the final status is still to come.
-	informational := code >= 100 && code < 200 && code != http.StatusSwitchingProtocols
-	if !w.written && !informational {
-		w.statusCode = code
-		w.written = true
-	}
-	w.ResponseWriter.WriteHeader(code)
-}
-
-func (w *statusCapturingResponseWriter) Write(b []byte) (int, error) {
-	if !w.written {
-		w.written = true
-	}
-	return w.ResponseWriter.Write(b)
-}
-
-func (w *statusCapturingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if hj, ok := w.ResponseWriter.(http.Hijacker); ok {
-		conn, buf, err := hj.Hijack()
-		if err == nil && !w.written {
-			w.statusCode = http.StatusSwitchingProtocols
-			w.written = true
-		}
-		return conn, buf, err
-	}
-	return nil, nil, errors.New("upstream ResponseWriter does not implement http.Hijacker")
-}
-
-func (w *statusCapturingResponseWriter) Flush() {
-	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
-		fl.Flush()
-	}
-}
-
-// getClientIP prefers the first X-Forwarded-For hop, then X-Real-IP, and
-// finally falls back to the remote address.
 func (p *Proxy) getClientIP(r *http.Request) string {
-	if xff := r.Header.Get(XForwardedFor); xff != "" {
+	if xff := r.Header.Get(xForwardedFor); xff != "" {
 		first, _, _ := strings.Cut(xff, ",")
 		if first = strings.TrimSpace(first); first != "" {
 			return first
 		}
 	}
-	if realIP := r.Header.Get(XRealIP); realIP != "" {
+	if realIP := r.Header.Get(xRealIP); realIP != "" {
 		return realIP
 	}
 	clientIP, _, _ := net.SplitHostPort(r.RemoteAddr)

@@ -16,6 +16,7 @@ import {
   DEFAULT_EXECD_PORT,
   DEFAULT_HEALTH_CHECK_POLLING_INTERVAL_MILLIS,
   DEFAULT_READY_TIMEOUT_SECONDS,
+  InvalidArgumentException,
   SandboxReadyTimeoutException,
 } from "@alibaba-group/opensandbox";
 import { createDataPlaneHeaders, createExecdClient } from "@alibaba-group/opensandbox/internal";
@@ -188,27 +189,59 @@ export class CodeInterpreter {
    */
   async isHealthy(signal?: AbortSignal): Promise<boolean> {
     try {
-      if (!(await this.pingExecd(signal))) {
-        return false;
-      }
-      return await this.isRuntimeServing(signal);
+      return await this.probeHealth(signal);
     } catch {
       return false;
     }
   }
 
-  private async isRuntimeServing(signal?: AbortSignal): Promise<boolean> {
-    try {
-      const execution = await this.sandbox.commands.run(
-        RUNTIME_CHECK_COMMAND,
-        undefined,
-        undefined,
-        signal,
-      );
-      // Only a confirmed exit code 0 counts; a dropped stream is unknown.
-      return execution.error == null && execution.exitCode === 0;
-    } catch {
+  private async probeHealth(signal?: AbortSignal): Promise<boolean> {
+    if (!(await this.pingExecd(signal))) {
       return false;
+    }
+    const execution = await this.sandbox.commands.run(
+      RUNTIME_CHECK_COMMAND,
+      undefined,
+      undefined,
+      signal,
+    );
+    // Only a confirmed exit code 0 counts; a dropped stream is unknown.
+    return execution.error == null && execution.exitCode === 0;
+  }
+
+  /**
+   * Run health probe for at most `ms`. Each probe carries its own request
+   * timeout, so a stalled one could otherwise hold the caller past the
+   * readiness deadline: when the time is up, or the caller aborts, its requests
+   * are aborted and the attempt counts as unhealthy, even if the probe ignores
+   * the abort.
+   */
+  private async isHealthyWithin(ms: number, signal?: AbortSignal): Promise<boolean> {
+    throwIfAborted(signal);
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    // Settles when the time is up or the caller aborts; the caller's reason is
+    // then thrown by waitUntilReady.
+    const expired = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve(false);
+      }, Math.max(0, ms));
+      onAbort = () => {
+        controller.abort(signal?.reason);
+        resolve(false);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+    const probe = this.isHealthy !== CodeInterpreter.prototype.isHealthy
+      ? this.isHealthy(controller.signal)
+      : this.probeHealth(controller.signal);
+    try {
+      return await Promise.race([probe, expired]);
+    } finally {
+      clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
     }
   }
 
@@ -222,16 +255,21 @@ export class CodeInterpreter {
     pollingIntervalMillis: number;
     signal?: AbortSignal;
   }): Promise<void> {
-    const deadline = Date.now() + opts.readyTimeoutSeconds * 1000;
+    if (opts.pollingIntervalMillis < 0) {
+      throw new InvalidArgumentException({
+        message: `Ready polling interval must not be negative, got: ${opts.pollingIntervalMillis}`,
+      });
+    }
+    const deadline = performance.now() + opts.readyTimeoutSeconds * 1000;
     let attempt = 0;
     let errorDetail = "Health check returned false continuously.";
 
     while (true) {
       throwIfAborted(opts.signal);
-      if (Date.now() >= deadline) break;
+      if (performance.now() >= deadline) break;
       attempt++;
       try {
-        const ok = await this.isHealthy(opts.signal);
+        const ok = await this.isHealthyWithin(deadline - performance.now(), opts.signal);
         throwIfAborted(opts.signal);
         if (ok) {
           return;
@@ -244,7 +282,7 @@ export class CodeInterpreter {
       }
       // Clamp the sleep to the remaining budget so the final failed check
       // does not overshoot the timeout by a full polling interval.
-      const remaining = deadline - Date.now();
+      const remaining = deadline - performance.now();
       if (remaining <= 0) break;
       await sleep(Math.min(opts.pollingIntervalMillis, remaining), opts.signal);
     }

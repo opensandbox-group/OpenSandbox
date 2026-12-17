@@ -16,15 +16,16 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+
 import pytest
+from docker.errors import DockerException, ImageNotFound
+from requests.exceptions import ConnectTimeout, ReadTimeout
 
 from opensandbox_server.services.docker.snapshot_runtime import (
     DockerSnapshotRuntime,
     build_snapshot_image_ref,
 )
 from opensandbox_server.services.snapshot_models import SnapshotState
-from requests.exceptions import ReadTimeout
-
 from opensandbox_server.services.snapshot_runtime import (
     SnapshotRuntimePreflightError,
     SnapshotRuntimeUnsupportedError,
@@ -32,7 +33,7 @@ from opensandbox_server.services.snapshot_runtime import (
 
 
 def _container(*, runtime: str | None = None, diff=None, commit=None, diff_error=None):
-    attrs = {"HostConfig": {}}
+    attrs = {"HostConfig": {}, "Config": {"Env": []}}
     if runtime is not None:
         attrs["HostConfig"]["Runtime"] = runtime
 
@@ -98,12 +99,14 @@ def test_create_snapshot_commits_container_and_marks_ready() -> None:
         commits.append((repository, tag))
 
     container = _container(runtime="runc", commit=commit)
+    container.attrs["Config"]["Env"] = ["OPENSANDBOX_LIFECYCLE_OTHER=value"]
     docker_client = _docker_client(
         containers=[container],
         runtimes={"runc": {"path": "runc"}},
     )
 
     runtime = DockerSnapshotRuntime(docker_client)
+    runtime.preflight_create_snapshot("sbx-001")
     status = runtime.create_snapshot("snap-001", "sbx-001")
 
     assert status is not None
@@ -111,6 +114,39 @@ def test_create_snapshot_commits_container_and_marks_ready() -> None:
     assert status.state == SnapshotState.READY
     assert status.image == build_snapshot_image_ref("snap-001")
     assert runtime.get_snapshot_status("snap-001") is None
+
+
+def test_lifecycle_hooks_block_snapshot_preflight_and_commit() -> None:
+    container = _container(commit=MagicMock())
+    container.attrs["Config"]["Env"] = [
+        "USER_ENV=value",
+        'OPENSANDBOX_LIFECYCLE={"preStart":{"command":["true"]}}',
+    ]
+    runtime = DockerSnapshotRuntime(_docker_client(containers=[container]))
+
+    with pytest.raises(SnapshotRuntimeUnsupportedError, match="lifecycle hooks"):
+        runtime.preflight_create_snapshot("sbx-001")
+
+    status = runtime.create_snapshot("snap-001", "sbx-001")
+    assert status is not None
+    assert status.state == SnapshotState.FAILED
+    assert status.reason == "snapshot_runtime_unsupported"
+    assert "lifecycle hooks" in (status.message or "")
+    container.commit.assert_not_called()
+
+
+@pytest.mark.parametrize("config", [None, {}, {"Env": "OPENSANDBOX_LIFECYCLE={}"}])
+def test_snapshot_requires_inspectable_container_environment(config) -> None:
+    container = _container(commit=MagicMock())
+    container.attrs["Config"] = config
+    runtime = DockerSnapshotRuntime(_docker_client(containers=[container]))
+
+    with pytest.raises(SnapshotRuntimePreflightError, match="Cannot verify lifecycle hooks"):
+        runtime.preflight_create_snapshot("sbx-001")
+
+    status = runtime.create_snapshot("snap-001", "sbx-001")
+    assert status is not None and status.state == SnapshotState.FAILED
+    container.commit.assert_not_called()
 
 
 def test_create_snapshot_marks_failed_when_sandbox_container_missing() -> None:
@@ -125,11 +161,14 @@ def test_create_snapshot_marks_failed_when_sandbox_container_missing() -> None:
     assert "DOCKER::SANDBOX_NOT_FOUND" in (status.message or "")
 
 
-def test_create_snapshot_marks_failed_on_timeout() -> None:
+@pytest.mark.parametrize("error_type", [TimeoutError, ConnectTimeout])
+def test_create_snapshot_marks_failed_without_inspecting_on_other_timeouts(
+    error_type: type[Exception],
+) -> None:
     timeout_seconds = 45
 
     def commit(*, repository: str, tag: str) -> None:
-        raise TimeoutError("timed out waiting for docker commit")
+        raise error_type("timed out waiting for docker commit")
 
     container = _container(runtime="runc", commit=commit)
     docker_client = _docker_client(
@@ -137,6 +176,7 @@ def test_create_snapshot_marks_failed_on_timeout() -> None:
         runtimes={"runc": {"path": "runc"}},
     )
     docker_client.api = SimpleNamespace(timeout=timeout_seconds)
+    docker_client.images = SimpleNamespace(get=MagicMock())
 
     runtime = DockerSnapshotRuntime(docker_client)
     status = runtime.create_snapshot("snap-timeout", "sbx-001")
@@ -145,6 +185,52 @@ def test_create_snapshot_marks_failed_on_timeout() -> None:
     assert status.state == SnapshotState.FAILED
     assert status.reason == "snapshot_runtime_timeout"
     assert str(timeout_seconds) in (status.message or "")
+    docker_client.images.get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "lookup_error",
+    [
+        pytest.param(None, id="image-exists"),
+        pytest.param(ImageNotFound("missing"), id="image-missing"),
+        pytest.param(DockerException("daemon unavailable"), id="daemon-error"),
+        pytest.param(ReadTimeout("image lookup timed out"), id="inspection-timeout"),
+    ],
+)
+def test_create_snapshot_checks_image_once_after_commit_read_timeout(
+    lookup_error: Exception | None,
+) -> None:
+    commit = MagicMock(side_effect=ReadTimeout("commit response timed out"))
+    get_image = MagicMock(side_effect=lookup_error)
+    docker_client = _docker_client(containers=[_container(runtime="runc", commit=commit)])
+    docker_client.images = SimpleNamespace(get=get_image)
+
+    result = DockerSnapshotRuntime(docker_client).create_snapshot("snap-timeout", "sbx-001")
+
+    assert result is not None
+    if lookup_error is None:
+        assert result.state == SnapshotState.READY
+        assert result.image == "opensandbox-snapshots:snap-timeout"
+    else:
+        assert result.state == SnapshotState.FAILED
+        assert result.reason == "snapshot_runtime_timeout"
+        assert "commit response timed out" in (result.message or "")
+        assert result.image is None
+    commit.assert_called_once_with(repository="opensandbox-snapshots", tag="snap-timeout")
+    get_image.assert_called_once_with("opensandbox-snapshots:snap-timeout")
+
+
+def test_create_snapshot_does_not_inspect_image_if_container_lookup_times_out() -> None:
+    docker_client = _docker_client(containers=[])
+    docker_client.containers.list = MagicMock(side_effect=ReadTimeout("container lookup timed out"))
+    docker_client.images = SimpleNamespace(get=MagicMock())
+
+    result = DockerSnapshotRuntime(docker_client).create_snapshot("snap-timeout", "sbx-001")
+
+    assert result is not None
+    assert result.state == SnapshotState.FAILED
+    assert result.reason == "snapshot_runtime_timeout"
+    docker_client.images.get.assert_not_called()
 
 
 def test_delete_snapshot_removes_image() -> None:
@@ -160,8 +246,6 @@ def test_delete_snapshot_removes_image() -> None:
 
 
 def test_delete_snapshot_ignores_missing_image() -> None:
-    from docker.errors import ImageNotFound
-
     def remove(*, image: str) -> None:
         raise ImageNotFound("missing")
 
@@ -174,8 +258,6 @@ def test_delete_snapshot_ignores_missing_image() -> None:
 
 
 def test_delete_snapshot_raises_on_docker_error() -> None:
-    from docker.errors import DockerException
-
     def remove(*, image: str) -> None:
         raise DockerException("daemon unavailable")
 
@@ -231,8 +313,6 @@ def test_inspect_snapshot_marks_ready_when_image_exists() -> None:
 
 
 def test_inspect_snapshot_marks_failed_when_image_missing() -> None:
-    from docker.errors import ImageNotFound
-
     def get(image: str) -> None:
         raise ImageNotFound("missing")
 
@@ -418,7 +498,7 @@ def test_create_snapshot_aborts_when_diff_api_unavailable() -> None:
 
     # No container.diff and no api.diff → safety check cannot run.
     container = SimpleNamespace(
-        attrs={"HostConfig": {"Runtime": "runc"}},
+        attrs={"HostConfig": {"Runtime": "runc"}, "Config": {"Env": []}},
         commit=commit,
         id="ctr-1",
     )

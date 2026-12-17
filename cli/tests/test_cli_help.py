@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests that all CLI commands register correctly and --help exits cleanly."""
-
 from __future__ import annotations
 
 import pytest
@@ -22,9 +20,11 @@ from click.testing import CliRunner
 from opensandbox_cli.main import cli
 
 
-@pytest.fixture()
-def runner() -> CliRunner:
-    return CliRunner()
+def test_resume_help_distinguishes_lifetime_from_readiness(runner: CliRunner) -> None:
+    result = runner.invoke(cli, ["sandbox", "resume", "--help"])
+    assert result.exit_code == 0
+    assert "--timeout" in result.output
+    assert "--resume-timeout" in result.output
 
 
 class TestRootCLI:
@@ -56,6 +56,11 @@ class TestRootCLI:
 
 
 class TestSandboxHelp:
+    def test_create_help_lists_snapshot_resource_option(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["sandbox", "create", "--help"])
+        assert result.exit_code == 0
+        assert "--inherit-snapshot-resources" in result.output
+
     def test_sandbox_help(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["sandbox", "--help"])
         assert result.exit_code == 0
@@ -69,6 +74,12 @@ class TestTemplateAndSnapshotHelp:
         assert result.exit_code == 0
         assert "oci://registry/repository" in result.output
         assert "no tag or digest" in " ".join(result.output.split())
+
+    def test_snapshot_create_help_lists_mode_option(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["snapshot", "create", "--help"])
+        assert result.exit_code == 0
+        assert "--mode" in result.output
+        assert "rootfsOnly" in result.output
 
     @pytest.mark.parametrize("group", ["template", "snapshot"])
     def test_group_help_lists_subcommands(self, runner: CliRunner, group: str) -> None:

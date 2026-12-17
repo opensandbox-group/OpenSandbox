@@ -133,6 +133,9 @@ func classifyIsolatedCreateError(err error) (int, model.ErrorCode) {
 		errors.Is(err, runtime.ErrIsolatedRunnerClosed) {
 		return http.StatusServiceUnavailable, model.ErrorCodeServiceUnavailable
 	}
+	if errors.Is(err, runtime.ErrInvalidIsolatedSessionOptions) {
+		return http.StatusBadRequest, model.ErrorCodeRuntimeError
+	}
 	if strings.Contains(err.Error(), "not in allowlist") ||
 		strings.Contains(err.Error(), "not allowed") ||
 		strings.Contains(err.Error(), "unknown isolation profile") ||
@@ -335,11 +338,11 @@ func (c *IsolatedSessionController) Run() {
 			// The session vanished after the probe (e.g. concurrent delete).
 			// SSE headers are already committed, so the failure must go out
 			// as a terminal stream event, not a JSON body.
-			telemetry.RecordIsolatedRun(ctx, "error", durationMs)
+			telemetry.RecordExecutionDuration(ctx, "run_isolated", "failure", durationMs)
 			c.writeIsolatedRunError("SessionNotFound", "session not found")
 			return
 		}
-		telemetry.RecordIsolatedRun(ctx, "error", durationMs)
+		telemetry.RecordExecutionDuration(ctx, "run_isolated", "failure", durationMs)
 		var exitErr *runtime.ExitCodeError
 		if errors.As(err, &exitErr) {
 			c.writeIsolatedRunError("ExitError", strconv.Itoa(exitErr.Code))
@@ -348,7 +351,7 @@ func (c *IsolatedSessionController) Run() {
 		c.writeIsolatedRunError("RuntimeError", err.Error())
 		return
 	}
-	telemetry.RecordIsolatedRun(ctx, "success", durationMs)
+	telemetry.RecordExecutionDuration(ctx, "run_isolated", "success", durationMs)
 	event := model.ServerStreamEvent{
 		Type:      model.StreamEventTypeComplete,
 		Timestamp: time.Now().UnixMilli(),
@@ -477,14 +480,6 @@ func classifyIsolatedDeleteError(err error) (int, model.ErrorCode) {
 	return http.StatusInternalServerError, model.ErrorCodeRuntimeError
 }
 
-func (c *IsolatedSessionController) Diff() {
-	c.RespondError(http.StatusServiceUnavailable, model.ErrorCodeNotSupported, "diff not implemented yet (phase 2)")
-}
-
-func (c *IsolatedSessionController) Commit() {
-	c.RespondError(http.StatusServiceUnavailable, model.ErrorCodeNotSupported, "commit not implemented yet (phase 2)")
-}
-
 func (c *IsolatedSessionController) Capabilities() {
 	hardeningReport := runtime.ReportHardening()
 	hardening := &model.HardeningStatus{
@@ -506,15 +501,17 @@ func (c *IsolatedSessionController) Capabilities() {
 			State:   hardeningReport.Ebpf.State,
 			Message: hardeningReport.Ebpf.Message,
 		},
+		CgroupQoS: &model.HardeningLayerState{
+			State:   hardeningReport.CgroupQoS.State,
+			Message: hardeningReport.CgroupQoS.Message,
+		},
 	}
-	runtimeInit := &model.RuntimeInitStatus{Version: 1}
+	runtimeInit := &model.RuntimeInitStatus{Version: 1, CABundle: true}
 	if isolatedRunner == nil {
 		resp := model.CapabilitiesResponse{
-			Available:       false,
-			CommitSupported: false,
-			DiffSupported:   false,
-			Hardening:       hardening,
-			RuntimeInit:     runtimeInit,
+			Available:   false,
+			Hardening:   hardening,
+			RuntimeInit: runtimeInit,
 		}
 		if isolatedProbeResult != nil {
 			resp.Isolator = isolatedProbeResult.Isolator
@@ -538,15 +535,9 @@ func (c *IsolatedSessionController) Capabilities() {
 		UsernsAvailable:     caps.UsernsAvailable,
 		SetprivNetAvailable: caps.SetprivNetAvailable,
 		UsernsNetAvailable:  caps.UsernsNetAvailable,
-		CommitSupported:     caps.CommitSupported,
-		DiffSupported:       caps.DiffSupported,
 		Hardening:           hardening,
 		RuntimeInit:         runtimeInit,
 	}
-	// Probe results indicate overlay capability, not diff/commit implementation.
-	// Diff and commit are Phase 2; do not advertise them as supported.
-	resp.CommitSupported = false
-	resp.DiffSupported = false
 	c.RespondSuccess(resp)
 }
 

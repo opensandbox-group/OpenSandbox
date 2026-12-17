@@ -45,10 +45,10 @@ type ExecutionError struct {
 	Value     string   `json:"value"`
 	Timestamp int64    `json:"timestamp"`
 	Traceback []string `json:"traceback"`
-	// ExitCode is the exit status reported by execd for a CommandExecError
-	// when the command ran and finished with a non-zero status (-1 when it was
-	// terminated by a signal). Nil when the process failed to start, for
-	// non-command errors, and on servers that predate error.exit_code.
+	// ExitCode is the exit status for CommandExecError or CommandTimeout after
+	// a command exits non-zero (-1 when terminated by a signal).
+	// Nil when the process failed to start, no exit status was observed, or
+	// the error is not from a command. Also nil on servers that predate error.exit_code.
 	ExitCode *int `json:"exit_code,omitempty"`
 }
 
@@ -151,13 +151,36 @@ type sseEvent struct {
 
 	// Nested error object (spec: {"type":"error","error":{...}})
 	Error *sseErrorPayload `json:"error,omitempty"`
-	// Nested results object (spec: {"type":"result","results":{"text/plain":"..."}})
-	Results map[string]string `json:"results,omitempty"`
+	// Nested results object (spec: {"type":"result","results":{"text/plain":"..."}}).
+	// Values stay raw because rich MIME outputs such as application/json are objects.
+	Results map[string]json.RawMessage `json:"results,omitempty"`
 
 	// Flat error fields kept for backward compatibility with older servers
 	EName     string   `json:"ename,omitempty"`
 	EValue    string   `json:"evalue,omitempty"`
 	Traceback []string `json:"traceback,omitempty"`
+}
+
+// decodeResults converts a result event's MIME map into ExecutionResult.Results.
+// String values are unquoted and other JSON values keep their encoded form.
+// execd sends Jupyter's "text/plain" output under "text"; it is also stored as
+// "text/plain" so Text() and MIME-keyed lookups work, unless the event already
+// carries a "text/plain" value. The "text" entry itself is kept as sent.
+func decodeResults(raw map[string]json.RawMessage) map[string]string {
+	results := make(map[string]string, len(raw)+1)
+	for key, value := range raw {
+		var text string
+		if err := json.Unmarshal(value, &text); err != nil {
+			text = string(value)
+		}
+		results[key] = text
+	}
+	if text, ok := results["text"]; ok {
+		if _, hasPlain := results["text/plain"]; !hasPlain {
+			results["text/plain"] = text
+		}
+	}
+	return results
 }
 
 // processStreamEvent parses a raw StreamEvent into the Execution accumulator
@@ -211,7 +234,7 @@ func processStreamEvent(exec *Execution, event StreamEvent, handlers *ExecutionH
 		res := ExecutionResult{Timestamp: ev.Timestamp}
 		if ev.Results != nil {
 			// Spec format: MIME-keyed map under "results"
-			res.Results = ev.Results
+			res.Results = decodeResults(ev.Results)
 		} else if ev.Text != "" {
 			// Legacy flat format: bare "text" field
 			res.Results = map[string]string{"text/plain": ev.Text}

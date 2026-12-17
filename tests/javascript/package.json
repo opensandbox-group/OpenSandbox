@@ -15,8 +15,10 @@
       "@humanfs/node": "0.16.8",
       "esbuild": "0.25.2",
       "postcss": "8.5.23",
-      "vite": "6.4.4",
-      "js-yaml": "5.4.1"
+      "vite": "6.4.5",
+      "js-yaml": "5.4.1",
+      "minimatch@^11.0.0": "11.0.12",
+      "cross-spawn@^7.0.0": "7.1.2"
     }
   },
   "scripts": {
@@ -37,8 +39,8 @@
     "eslint": "^9.39.4",
     "redis": "^5.12.1",
     "typescript": "^5.7.2",
-    "typescript-eslint": "^8.59.0",
-    "vite": "^6.4.4",
+    "typescript-eslint": "^8.73.0",
+    "vite": "^6.4.5",
     "vitest": "^4.1.12"
   }
 }

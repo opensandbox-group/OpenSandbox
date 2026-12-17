@@ -1,80 +1,66 @@
 ---
 title: Examples
-description: Real-world usage examples for OpenSandbox covering coding agents, browser automation, desktop environments, and training workloads.
+description: Ready-to-run OpenSandbox examples covering coding agents, browser automation, remote desktops, Kubernetes runtimes, and persistent storage.
 ---
 
 # Examples
 
-OpenSandbox provides ready-to-run examples covering SDK usage, agent integrations, browser automation, and training workloads.
-
-::: tip
-All example source code is available in the [`examples/`](https://github.com/opensandbox-group/OpenSandbox/tree/main/examples) directory on GitHub.
-:::
+Ready-to-run examples demonstrating SDK workflows, coding agents, browser/desktop environments, Kubernetes runtimes, and storage integrations. All runnable source code lives under [`examples/`](https://github.com/opensandbox-group/OpenSandbox/tree/main/examples).
 
 ## Coding Agents
 
-Run coding CLIs and AI agent frameworks inside isolated sandboxes.
-
 | Example | Description |
 |---------|-------------|
-| [Claude Code](/examples/claude-code) | Run Claude Code CLI in a sandbox |
-| [Gemini CLI](/examples/gemini-cli) | Run Gemini CLI in a sandbox |
-| [Codex CLI](/examples/codex-cli) | Run OpenAI Codex CLI in a sandbox |
-| [Apply Model Patches](/examples/apply-patch) | Apply Codex-style file patches with a custom sandbox image |
-| [OpenCode](/examples/opencode) | Run the OpenCode coding agent in a sandbox |
-| [Qwen Code](/examples/qwen-code) | Run Qwen Code CLI in a sandbox |
-| [Kimi CLI](/examples/kimi-cli) | Run Kimi CLI (Moonshot AI) in a sandbox |
-| [LangGraph](/examples/langgraph) | LangGraph state-machine workflow with sandbox |
-| [Deep Agents](/examples/deep-agents) | Deep Agents file/shell tools running in a sandbox |
-| [Google ADK](/examples/google-adk) | Google ADK agent using OpenSandbox tools |
-| [OpenClaw](/examples/openclaw) | OpenClaw Gateway inside a sandbox |
-| [DeerFlow](/examples/deer-flow) | DeerFlow agent turns with tools running in a sandbox |
+| [Claude Code](/examples/claude-code) | Run `@anthropic-ai/claude-code` in headless and multi-turn resume modes |
+| [Gemini CLI](/examples/gemini-cli) | Run `@google/gemini-cli` inside a sandbox |
+| [Codex CLI](/examples/codex-cli) | Run `@openai/codex` (`codex exec`) with JSONL sessions and resume |
+| [GitHub Copilot CLI](/examples/github-copilot-cli-sandbox) | Run GitHub Copilot CLI non-interactively (`copilot -sp`) |
+| [Apply Model Patches](/examples/apply-patch) | Apply Codex-style contextual file patches using a custom sandbox image |
+| [OpenCode](/examples/opencode) | Run the OpenCode CLI (`opencode run`) inside a sandbox |
+| [Qwen Code](/examples/qwen-code) | Run Qwen Code CLI against an OpenAI-compatible endpoint |
+| [Kimi CLI](/examples/kimi-cli) | Run Moonshot AI's Kimi Code CLI inside a sandbox |
+| [LangGraph](/examples/langgraph) | State-machine agent workflow orchestrating sandbox tasks and retries |
+| [Deep Agents](/examples/deep-agents) | LangChain Deep Agents backed by `langchain-sandbox-opensandbox` |
+| [Google ADK](/examples/google-adk) | Google Agent Development Kit native `OpenSandboxEnvironment` toolset |
+| [Microsoft Agent Framework](/examples/microsoft-agent-framework) | Microsoft Agent Framework functional workflow executing sandbox jobs |
+| [OpenClaw](/examples/openclaw) | Host an OpenClaw Gateway inside a network-restricted sandbox |
+| [DeerFlow](/examples/deer-flow) | Deep-research agent turns using DeerFlow's built-in `OpenSandboxProvider` |
 
 ## Browser & Desktop
 
-Execute browser workloads and host desktop environments in sandboxes.
-
 | Example | Description |
 |---------|-------------|
-| [Chrome](/examples/chrome) | Chromium sandbox with VNC and DevTools |
-| [Playwright](/examples/playwright) | Playwright + Chromium headless testing |
-| [Desktop](/examples/desktop) | Full desktop environment with VNC |
-| [VS Code](/examples/vscode) | VS Code Web (code-server) in a sandbox |
+| [Chrome](/examples/chrome) | Chromium with VNC (`5901`) and remote DevTools (`9222`) |
+| [Playwright](/examples/playwright) | Headless Chromium scraping and full-page screenshot capture |
+| [Desktop](/examples/desktop) | XFCE Linux desktop accessible via native VNC and browser noVNC |
+| [VS Code](/examples/vscode) | Browser-based `code-server` IDE running inside a sandbox |
 
 ## Core Usage
 
-Fundamental sandbox operations and SDK workflows.
-
 | Example | Description |
 |---------|-------------|
-| [Code Interpreter](/examples/code-interpreter) | End-to-end Code Interpreter SDK workflow |
-| [Scheduled Client Pool](/examples/client-pool-schedule) | Adjust idle capacity by business hours using Go's pool Resize API |
-| [AIO Sandbox](/examples/aio-sandbox) | All-in-One sandbox setup |
-| [Agent Sandbox](/examples/agent-sandbox) | Kubernetes agent-sandbox integration |
-| [AKS + Kata](/examples/aks-kata) | AKS deployment with Kata VM isolation, ingress, egress, and Credential Vault |
-| [ACK + PeerPods](/examples/ack-peerpods) | Run commands and file operations in an Intel TDX PodVM on ACK |
-| [Windows](/examples/windows) | Windows sandbox via KVM/QEMU |
-| [Harbor Evaluation](/examples/harbor-evaluation) | Run a Harbor agent evaluation, one sandbox per trial |
+| [Code Interpreter](/examples/code-interpreter) | Multi-language Jupyter execution via the Code Interpreter SDK (local & K8s Pool) |
+| [Scheduled Client Pool](/examples/client-pool-schedule) | Time-of-day idle capacity scaling with Go `SandboxPool.Resize` |
+| [AIO Sandbox](/examples/aio-sandbox) | Run and connect to `agent-infra/sandbox` via custom port resolution |
+| [Agent Sandbox](/examples/agent-sandbox) | Kubernetes `kubernetes-sigs/agent-sandbox` (`v1beta1`) workload provider |
+| [Agentgateway Egress](/examples/agentgateway-egress) | Centralized outbound control with `agentgateway` and Egress Forward Mode |
+| [AKS + Kata](/examples/aks-kata) | Azure AKS deployment combining Kata VMs, Ingress Secure Access, Egress, and Credential Vault |
+| [ACK + PeerPods](/examples/ack-peerpods) | Confidential Containers Intel TDX PodVMs (`kata-remote`) on Alibaba Cloud ACK |
+| [Windows](/examples/windows) | Windows 11 guest VM inside OpenSandbox via KVM/QEMU (`dockur/windows`) |
+| [Harbor Evaluation](/examples/harbor-evaluation) | Run Harbor agent benchmarks with one isolated sandbox per trial |
 
 ## Storage
 
-Persistent and shared storage patterns for sandboxes.
-
 | Example | Description |
 |---------|-------------|
-| [Host Volume Mount](/examples/host-volume-mount) | Mount host directories into sandboxes |
-| [Docker PVC Volume](/examples/docker-pvc-volume-mount) | Docker named volume mounts |
-| [Docker OSSFS Volume](/examples/docker-ossfs-volume-mount) | Docker OSSFS (OSS FUSE) mounts |
-| [rclone Volume Mount](/examples/rclone-volume-mount) | Remote storage through external Docker plugins or Kubernetes CSI volumes |
-| [Kubernetes PVC](/examples/kubernetes-pvc-volume-mount) | Kubernetes PersistentVolumeClaim mounts |
+| [Host Volume Mount](/examples/host-volume-mount) | Read-write, read-only, and `subPath` host directory bind mounts |
+| [Docker PVC Volume](/examples/docker-pvc-volume-mount) | Share data across Docker sandboxes using named volumes (`pvc` model) |
+| [Docker OSSFS Volume](/examples/docker-ossfs-volume-mount) | Mount Alibaba Cloud OSS buckets on demand via FUSE (`ossfs`) |
+| [rclone Volume Mount](/examples/rclone-volume-mount) | Attach rclone-backed Docker volumes or Kubernetes CSI PVCs |
+| [Kubernetes PVC](/examples/kubernetes-pvc-volume-mount) | Bring-your-own, server-provisioned persistent, and auto-cleaned ephemeral PVCs |
 
-## How to Run
+## General Setup
 
-1. Start the OpenSandbox server (see [Quick Start](/getting-started/))
-2. Set environment variables: `export SANDBOX_DOMAIN=...`, `export SANDBOX_API_KEY=...`
-3. Add provider-specific variables as needed (e.g., `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`)
-4. Navigate to the example directory and run: `python main.py`
-
-::: tip
-Most examples include a `main.py` entry point. Follow each example's run instructions for other languages. Some also include a `Dockerfile` for containerized execution.
-:::
+1. Start an OpenSandbox server locally (see [Quick Start](/getting-started/)).
+2. Configure the server address and API key (`SANDBOX_DOMAIN` / `SANDBOX_API_KEY` for standalone Python scripts, or SDK-standard `OPEN_SANDBOX_DOMAIN` / `OPEN_SANDBOX_API_KEY` where noted).
+3. Export any model-provider credentials required by the example and run its entry point from a repository checkout.

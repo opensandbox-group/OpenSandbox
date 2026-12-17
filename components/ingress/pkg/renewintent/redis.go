@@ -17,7 +17,6 @@ package renewintent
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,12 +52,18 @@ type RedisPublisher struct {
 	lastSent sync.Map
 	ch       chan intentReq
 	stopped  atomic.Bool
+	workers  sync.WaitGroup
 }
 
 func NewRedisPublisher(ctx context.Context, client *redis.Client, cfg RedisPublisherConfig) *RedisPublisher {
+	if cfg.Logger == nil {
+		cfg.Logger = logger.MustNew(logger.Config{Level: "info"})
+	}
 	p := &RedisPublisher{client: client, cfg: cfg, ch: make(chan intentReq, publishChanCap)}
 	for range publishWorkers {
+		p.workers.Add(1)
 		go func() {
+			defer p.workers.Done()
 			for {
 				select {
 				case req := <-p.ch:
@@ -76,44 +81,62 @@ func NewRedisPublisher(ctx context.Context, client *redis.Client, cfg RedisPubli
 	}()
 
 	if cfg.MinInterval > 0 {
-		go wait.UntilWithContext(ctx, p.runCleanupThrottle, cfg.MinInterval*2)
+		p.workers.Add(1)
+		go func() {
+			defer p.workers.Done()
+			wait.UntilWithContext(ctx, p.runCleanupThrottle, cfg.MinInterval*2)
+		}()
 	}
 	return p
 }
 
-func (p *RedisPublisher) shouldSendIntent(namespace, sandboxID string) bool {
+// Wait blocks until background workers exit after ctx cancellation.
+func (p *RedisPublisher) Wait() {
+	p.workers.Wait()
+}
+
+func (p *RedisPublisher) reserveIntentSlot(namespace, sandboxID string) (bool, func()) {
 	if p.cfg.MinInterval <= 0 {
-		return true
+		return true, nil
 	}
 
 	now := time.Now()
 	key := struct{ namespace, sandboxID string }{namespace: namespace, sandboxID: sandboxID}
-	prev, loaded := p.lastSent.LoadOrStore(key, now)
-	if !loaded {
-		return true
+	for {
+		prev, loaded := p.lastSent.LoadOrStore(key, now)
+		if !loaded {
+			return true, func() { p.lastSent.CompareAndDelete(key, now) }
+		}
+		if now.Sub(prev.(time.Time)) < p.cfg.MinInterval {
+			return false, nil
+		}
+		if p.lastSent.CompareAndSwap(key, prev, now) {
+			return true, func() { p.lastSent.CompareAndSwap(key, now, prev) }
+		}
 	}
-	if now.Sub(prev.(time.Time)) < p.cfg.MinInterval {
-		return false
-	}
-	p.lastSent.Store(key, now)
-	return true
 }
 
 func (p *RedisPublisher) PublishIntent(namespace, sandboxID string, port int, requestURI string) {
 	if p.stopped.Load() {
 		return
 	}
+	ok, rollback := p.reserveIntentSlot(namespace, sandboxID)
+	if !ok {
+		return
+	}
 	select {
 	case p.ch <- intentReq{namespace: namespace, sandboxID: sandboxID, port: port, requestURI: requestURI}:
 	default:
+		if rollback != nil {
+			rollback()
+		}
 	}
 }
 
 func (p *RedisPublisher) doPublish(namespace, sandboxID string, port int, requestURI string) {
-	if !p.shouldSendIntent(namespace, sandboxID) {
+	if p.client == nil {
 		return
 	}
-
 	intent := NewIntent(namespace, sandboxID, port, requestURI)
 	payload, err := json.Marshal(intent)
 	if err != nil {
@@ -146,17 +169,6 @@ func (p *RedisPublisher) doPublish(namespace, sandboxID string, port int, reques
 		logger.Field{Key: "sandbox_id", Value: sandboxID},
 		logger.Field{Key: "queue_key", Value: p.cfg.QueueKey},
 	).Debugf("renewintent: published")
-}
-
-func RedisClientFromDSN(dsn string) (*redis.Client, error) {
-	opts, err := redis.ParseURL(dsn)
-	if err != nil {
-		return nil, err
-	}
-	if opts == nil {
-		return nil, errors.New("renewintent: redis DSN produced nil options")
-	}
-	return redis.NewClient(opts), nil
 }
 
 func (p *RedisPublisher) runCleanupThrottle(_ context.Context) {

@@ -54,18 +54,11 @@ export function reportSandboxCreateMetric(
     createDurationMs: number;
     success: boolean;
   }
-): void {
+): Promise<void> {
   if (metricsDisabled(connectionConfig)) {
-    return;
+    return Promise.resolve();
   }
 
-  // Telemetry is best-effort and MUST NOT surface any exception to the
-  // caller. This function is also invoked from Sandbox.create's failure
-  // path; any exception thrown here — payload/URL/headers construction, a
-  // custom `fetch` that throws synchronously on an invalid URL, or
-  // `JSON.stringify` failing on an unserializable value — would otherwise
-  // replace the original create failure. Guard the whole body so every
-  // telemetry failure is swallowed.
   try {
     const payload: SandboxCreateMetricsPayload = {
       eventType: "sandbox.create",
@@ -101,10 +94,14 @@ export function reportSandboxCreateMetric(
 
     // Report through the redirect-safe transport so the API key is never
     // replayed if the lifecycle endpoint redirects cross-origin.
+    const timeoutMs =
+      connectionConfig.requestTimeoutSeconds > 0
+        ? Math.min(5_000, connectionConfig.requestTimeoutSeconds * 1000)
+        : 5_000;
     const fetchImpl = createRedirectSafeFetch(baseUrl, connectionConfig.fetch, {
-      overallTimeoutMs: connectionConfig.requestTimeoutSeconds * 1000,
+      overallTimeoutMs: timeoutMs,
     });
-    void fetchImpl(url, {
+    return fetchImpl(url, {
       method: "POST",
       headers,
       body: JSON.stringify(payload),
@@ -121,7 +118,7 @@ export function reportSandboxCreateMetric(
         // Metrics must never affect create UX.
       });
   } catch {
-    // Metrics must never affect create UX, including construction failures
-    // such as an invalid base URL or a custom `fetch` that throws synchronously.
+    // Construction failures must not mask the original sandbox creation error.
+    return Promise.resolve();
   }
 }

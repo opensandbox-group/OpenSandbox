@@ -1,0 +1,735 @@
+<!--
+Copyright 2026 The OpenSandbox Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+<!DOCTYPE html>
+<html lang="zh" data-lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PR #{{N}} Review · {{title}}</title>
+<!--
+  opensandbox-pr-review report skeleton (v1.4 — low-density, scannable layout).
+  Fill every {{placeholder}}. Keep sections 1–4 in order (1. Summary & Change,
+  2. Security [priority #2, mandatory], 3. Findings, 4. Verification & Environment).
+  Keep ONE value-card block and delete the other two. Keep section 5 (Evidence)
+  collapsed and only when a card row or finding depends on it.
+  Classes:
+    Verdict hero: .hero (default pass/green), .hero.v-warn (amber), .hero.v-fail (red)
+    Security header: .sec-head (default pass), .sec-head.s-warn, .sec-head.s-fail
+    Security tiles: .sec-tile (default touched), .sec-tile.is-na (softly dimmed),
+                    .sec-tile.is-warn, .sec-tile.is-fail
+    Finding items: .f-crit, .f-high, .f-med, .f-low, .f-none
+    Badges: .b-pass, .b-part, .b-warn, .b-med, .b-fail, .b-crit, .b-high, .b-low, .b-na
+  Human readability rules:
+    - Lead with a 1-sentence conclusion in the Hero + 4 short KPI tiles (2–5 words each).
+    - Keep each value-card row to 1 crisp sentence (≤2 lines); no repeated prose.
+    - Put human-readable check titles in the verification table and tuck verbose commands
+      into a muted subline (.cmd) so commands never drown out results.
+    - Keep environment essentials prominent (Mode, OS/Arch, Toolchains, OCR/Cleanup) and
+      tuck long IDs (template/sandbox/server) into a subtle monospace footer line (.env-meta).
+    - HTML-escape all untrusted values (<, >, &, ", '), including inside <pre>.
+-->
+<style>
+  :root {
+    --bg: #f6f8fb;
+    --surface: #ffffff;
+    --surface-sub: #f8fafc;
+    --surface-chip: #f1f5f9;
+    --fg: #0f172a;
+    --fg-body: #475569;
+    --muted: #64748b;
+    --subtle: #94a3b8;
+    --border: rgba(15, 23, 42, .08);
+    --border-strong: rgba(15, 23, 42, .13);
+    --code-bg: #f1f5f9;
+    --code-fg: #1e293b;
+    --accent: #2563eb;
+    --shadow: 0 1px 2px rgba(15, 23, 42, .04), 0 4px 14px rgba(15, 23, 42, .03);
+
+    --pass: #15803d; --pass-bg: #ecfdf5; --pass-bd: #bbf7d0; --pass-bar: #16a34a;
+    --warn: #a16207; --warn-bg: #fefce8; --warn-bd: #fde68a; --warn-bar: #d97706;
+    --med:  #c2410c; --med-bg:  #fff7ed; --med-bd:  #fed7aa; --med-bar:  #ea580c;
+    --fail: #b91c1c; --fail-bg: #fef2f2; --fail-bd: #fecaca; --fail-bar: #dc2626;
+    --na:   #64748b; --na-bg:   #f1f5f9; --na-bd:   #e2e8f0;
+
+    --add: #15803d;
+    --del: #b91c1c;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b0f17;
+      --surface: #111827;
+      --surface-sub: #151e30;
+      --surface-chip: #1e293b;
+      --fg: #f8fafc;
+      --fg-body: #cbd5e1;
+      --muted: #94a3b8;
+      --subtle: #64748b;
+      --border: rgba(148, 163, 184, .14);
+      --border-strong: rgba(148, 163, 184, .22);
+      --code-bg: rgba(148, 163, 184, .12);
+      --code-fg: #e2e8f0;
+      --accent: #60a5fa;
+      --shadow: 0 2px 10px rgba(0, 0, 0, .28);
+
+      --pass: #4ade80; --pass-bg: rgba(22, 163, 74, .14);  --pass-bd: rgba(74, 222, 128, .26);  --pass-bar: #22c55e;
+      --warn: #fbbf24; --warn-bg: rgba(217, 119, 6, .15);  --warn-bd: rgba(251, 191, 36, .28);  --warn-bar: #f59e0b;
+      --med:  #fb923c; --med-bg:  rgba(234, 88, 12, .15);  --med-bd:  rgba(251, 146, 60, .28);  --med-bar:  #f97316;
+      --fail: #f87171; --fail-bg: rgba(220, 38, 38, .16);  --fail-bd: rgba(248, 113, 113, .30); --fail-bar: #ef4444;
+      --na:   #94a3b8; --na-bg:   rgba(148, 163, 184, .10); --na-bd:  rgba(148, 163, 184, .18);
+
+      --add: #4ade80;
+      --del: #f87171;
+    }
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg-body);
+    font: 14.5px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Helvetica, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  main { max-width: 820px; margin: 0 auto; padding: 36px 24px 72px; }
+
+  /* Header: understated metadata so the Verdict Hero owns the eye */
+  .topbar {
+    display: flex; justify-content: space-between; align-items: center; gap: 12px;
+    margin-bottom: 10px;
+  }
+  .eyebrow {
+    display: inline-flex; align-items: center; gap: 8px;
+    font-size: 12.5px; color: var(--muted); font-weight: 500;
+  }
+  .pr-pill {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px; font-weight: 700; color: var(--fg);
+    background: var(--surface); border: 1px solid var(--border-strong);
+    padding: 2px 9px; border-radius: 999px;
+  }
+  h1 {
+    font-size: 22px; line-height: 1.32; font-weight: 750;
+    color: var(--fg); margin: 0 0 10px; letter-spacing: -.02em;
+  }
+  .meta-line {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+    font-size: 12.5px; color: var(--muted);
+  }
+  .sep { color: var(--subtle); opacity: .6; user-select: none; }
+  .stat-add { color: var(--add); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 650; }
+  .stat-del { color: var(--del); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 650; }
+
+  /* Language Toggle */
+  .toggle {
+    display: inline-flex; flex-shrink: 0; padding: 3px; gap: 2px;
+    background: var(--surface-chip); border: 1px solid var(--border); border-radius: 9px;
+  }
+  .toggle button {
+    background: transparent; color: var(--muted); border: 0; border-radius: 6px;
+    padding: 4px 11px; cursor: pointer; font-size: 12px; font-weight: 500;
+    transition: background .15s ease, color .15s ease;
+  }
+  .toggle button:hover { color: var(--fg); }
+  .toggle button.on {
+    background: var(--surface); color: var(--fg); font-weight: 650;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, .08);
+  }
+
+  /* Verdict Hero */
+  .hero {
+    --v-fg: var(--pass); --v-bg: var(--pass-bg); --v-bd: var(--pass-bd); --v-bar: var(--pass-bar);
+    margin: 22px 0 14px;
+    padding: 20px 22px;
+    background: var(--surface);
+    border: 1px solid var(--v-bd);
+    border-top: 4px solid var(--v-bar);
+    border-radius: 14px;
+    box-shadow: var(--shadow);
+  }
+  .hero.v-warn { --v-fg: var(--warn); --v-bg: var(--warn-bg); --v-bd: var(--warn-bd); --v-bar: var(--warn-bar); }
+  .hero.v-fail { --v-fg: var(--fail); --v-bg: var(--fail-bg); --v-bd: var(--fail-bd); --v-bar: var(--fail-bar); }
+  .hero-top {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    margin-bottom: 10px;
+  }
+  .verdict-title {
+    display: inline-flex; align-items: center; gap: 8px;
+    font-size: 20px; font-weight: 800; color: var(--v-fg);
+    letter-spacing: -.015em;
+  }
+  .cond-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 12px; font-weight: 650;
+    padding: 4px 10px; border-radius: 999px;
+    color: var(--warn); background: var(--warn-bg); border: 1px solid var(--warn-bd);
+  }
+  .cond-pill.is-block { color: var(--fail); background: var(--fail-bg); border-color: var(--fail-bd); }
+  .hero-summary {
+    font-size: 15px; line-height: 1.6; color: var(--fg); margin: 0;
+  }
+
+  /* 4-Tile KPI Strip: big clear numbers/status, zero clutter */
+  .kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    margin: 0 0 34px;
+  }
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 13px 15px;
+    box-shadow: var(--shadow);
+  }
+  .kpi-label {
+    font-size: 11.5px; font-weight: 600; color: var(--muted);
+    margin-bottom: 6px;
+  }
+  .kpi-val {
+    font-size: 15px; font-weight: 750; color: var(--fg); line-height: 1.3;
+  }
+  .kpi-sub {
+    font-size: 11.5px; color: var(--muted); margin-top: 3px; line-height: 1.35;
+  }
+  .kpi-val.c-pass { color: var(--pass); }
+  .kpi-val.c-warn { color: var(--warn); }
+  .kpi-val.c-fail { color: var(--fail); }
+
+  /* Sections */
+  section { margin: 34px 0; }
+  .sec-title {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding-bottom: 10px; margin: 0 0 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  h2 {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 16px; font-weight: 750; color: var(--fg);
+    margin: 0; letter-spacing: -.01em;
+  }
+  .sec-num {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 22px; height: 22px; border-radius: 6px;
+    background: var(--surface-chip); color: var(--muted);
+    font-size: 12px; font-weight: 750;
+  }
+  .sec-tag {
+    font-size: 11.5px; font-weight: 650; color: var(--muted);
+    background: var(--surface-chip); border: 1px solid var(--border);
+    padding: 2px 9px; border-radius: 999px;
+  }
+
+  /* Code */
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  code {
+    font-size: 12px; line-height: 1.4;
+    background: var(--code-bg); color: var(--code-fg);
+    padding: 1.5px 6px; border-radius: 5px;
+    overflow-wrap: anywhere;
+  }
+  pre {
+    margin: 10px 0 0; padding: 14px 16px; border-radius: 10px;
+    background: var(--surface-sub); border: 1px solid var(--border);
+    font-size: 12px; line-height: 1.55; overflow-x: auto; color: var(--fg);
+  }
+  pre code { background: none; padding: 0; font-size: inherit; }
+
+  /* Badges */
+  .badge {
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 750; line-height: 1;
+    padding: 3px 8px; border-radius: 999px;
+    white-space: nowrap; letter-spacing: .02em;
+    border: 1px solid transparent;
+  }
+  .b-pass { color: var(--pass); background: var(--pass-bg); border-color: var(--pass-bd); }
+  .b-part, .b-warn, .b-low { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-bd); }
+  .b-med  { color: var(--med);  background: var(--med-bg);  border-color: var(--med-bd); }
+  .b-fail, .b-high, .b-crit { color: var(--fail); background: var(--fail-bg); border-color: var(--fail-bd); }
+  .b-na   { color: var(--na);   background: var(--na-bg);   border-color: var(--na-bd); font-weight: 600; }
+
+  strong { color: var(--fg); font-weight: 650; }
+  .hl-red { color: var(--fail); font-weight: 700; }
+
+  /* Value Card: generous spacing, crisp 2-col layout */
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+  .row {
+    display: grid;
+    grid-template-columns: 124px minmax(0, 1fr);
+    gap: 16px;
+    padding: 14px 20px;
+    border-bottom: 1px solid var(--border);
+    align-items: baseline;
+  }
+  .row:last-child { border-bottom: 0; }
+  .row-k { font-size: 12.5px; font-weight: 650; color: var(--muted); }
+  .row-v { font-size: 14px; line-height: 1.65; color: var(--fg); min-width: 0; }
+
+  /* Compact Changed-Files Bar under Value Card */
+  .files-bar {
+    display: flex; flex-wrap: wrap; gap: 8px;
+    margin-top: 12px;
+  }
+  .file-chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 11px;
+    font-size: 12.5px; color: var(--fg-body);
+  }
+  .file-chip code { background: transparent; padding: 0; font-weight: 600; color: var(--fg); }
+
+  /* Security Report: 1 Verdict Banner + 2x2 Scannable Domain Grid */
+  .sec-head {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    padding: 14px 18px; margin-bottom: 12px;
+    background: var(--pass-bg); border: 1px solid var(--pass-bd);
+    border-radius: 12px; font-size: 14px; color: var(--fg);
+  }
+  .sec-head.s-warn { background: var(--warn-bg); border-color: var(--warn-bd); }
+  .sec-head.s-fail { background: var(--fail-bg); border-color: var(--fail-bd); }
+  .sec-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .sec-tile {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 13px 16px;
+    box-shadow: var(--shadow);
+  }
+  .sec-tile.is-na { opacity: .66; box-shadow: none; background: var(--surface-sub); }
+  .sec-tile.is-warn { border-color: var(--warn-bd); }
+  .sec-tile.is-fail { border-color: var(--fail-bd); }
+  .sec-tile-top {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-bottom: 6px;
+  }
+  .sec-tile-name { font-size: 13px; font-weight: 700; color: var(--fg); }
+  .sec-tile-desc { font-size: 12.5px; line-height: 1.55; color: var(--fg-body); margin: 0; }
+
+  /* Findings: clean 2-line cards (Line 1: badge + location + origin, Line 2: issue -> action) */
+  .findings { display: flex; flex-direction: column; gap: 10px; }
+  .finding {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--border-strong);
+    border-radius: 11px;
+    padding: 13px 16px;
+    box-shadow: var(--shadow);
+  }
+  .finding.f-crit, .finding.f-high { border-left-color: var(--fail-bar); }
+  .finding.f-med  { border-left-color: var(--med-bar); }
+  .finding.f-low  { border-left-color: var(--warn-bar); }
+  .finding.f-none { border-left-color: var(--pass-bar); padding: 11px 16px; }
+  .finding-head {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    margin-bottom: 6px;
+  }
+  .origin-tag {
+    margin-left: auto;
+    font-size: 11px; font-weight: 600; color: var(--muted);
+    background: var(--surface-chip); padding: 2px 8px; border-radius: 999px;
+  }
+  .finding-body { font-size: 13.5px; line-height: 1.6; color: var(--fg-body); margin: 0; }
+
+  /* Environment Card: clean 4-column essentials + subtle monospace meta footer */
+  .env-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: var(--shadow);
+    margin-bottom: 14px;
+    overflow: hidden;
+  }
+  .env-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    padding: 14px 18px;
+  }
+  .env-item-k { font-size: 11px; font-weight: 650; color: var(--muted); margin-bottom: 4px; }
+  .env-item-v { font-size: 13px; font-weight: 650; color: var(--fg); line-height: 1.4; }
+  .env-meta {
+    padding: 9px 18px;
+    background: var(--surface-sub);
+    border-top: 1px solid var(--border);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px; color: var(--muted); line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+
+  /* Verification Table: human-readable title first, command muted below */
+  .table-wrap {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: var(--shadow);
+    overflow-x: auto;
+  }
+  table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+  th, td { padding: 11px 16px; text-align: left; vertical-align: middle; border-bottom: 1px solid var(--border); }
+  tr:last-child td { border-bottom: 0; }
+  th {
+    background: var(--surface-sub); color: var(--muted);
+    font-size: 11.5px; font-weight: 650; letter-spacing: .02em;
+  }
+  .chk-name { font-weight: 600; color: var(--fg); line-height: 1.4; }
+  .chk-cmd {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px; color: var(--muted); margin-top: 2px;
+    overflow-wrap: anywhere;
+  }
+  .where-tag {
+    display: inline-block; font-size: 12px; color: var(--muted);
+    white-space: nowrap;
+  }
+  .res-cell { white-space: nowrap; text-align: right; }
+  .res-note { font-size: 12px; color: var(--muted); margin-left: 6px; }
+
+  /* Evidence Collapsible */
+  details {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+  summary {
+    cursor: pointer; list-style: none;
+    padding: 13px 18px; font-size: 13.5px; font-weight: 650; color: var(--fg);
+    display: flex; align-items: center; gap: 8px; user-select: none;
+  }
+  summary::-webkit-details-marker { display: none; }
+  summary::before {
+    content: "▸"; display: inline-block; color: var(--muted); font-size: 12px;
+    transition: transform .15s ease;
+  }
+  details[open] summary::before { transform: rotate(90deg); }
+  details[open] summary { border-bottom: 1px solid var(--border); }
+  .evidence-body { padding: 14px 18px 18px; font-size: 13px; }
+  .evidence-label { font-weight: 650; color: var(--fg); margin: 12px 0 4px; }
+  .evidence-label:first-child { margin-top: 0; }
+
+  @media (max-width: 720px) {
+    main { padding: 20px 14px 48px; }
+    .kpi-strip, .env-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .sec-grid { grid-template-columns: 1fr; }
+    .row { grid-template-columns: 1fr; gap: 4px; padding: 12px 16px; }
+    .res-cell { text-align: left; }
+  }
+
+  @media print {
+    body { background: #fff; }
+    main { max-width: none; padding: 0; }
+    .toggle { display: none; }
+    .hero, .kpi, .card, .sec-tile, .finding, .env-card, .table-wrap, details { box-shadow: none; }
+  }
+
+  html[data-lang="zh"] .en, html[data-lang="en"] .zh { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div class="topbar">
+    <div class="eyebrow">
+      <span class="pr-pill">PR #{{N}}</span>
+      <span class="zh">OpenSandbox 评审报告</span><span class="en">OpenSandbox Review Report</span>
+    </div>
+    <div class="toggle" role="group" aria-label="language">
+      <button type="button" id="btn-zh" class="on">中文</button>
+      <button type="button" id="btn-en">English</button>
+    </div>
+  </div>
+
+  <h1>{{title}}</h1>
+  <div class="meta-line">
+    <span>{{author}}</span>
+    <span class="sep">·</span>
+    <span><code>{{head branch}}</code> → <code>{{base}}</code></span>
+    <span class="sep">·</span>
+    <span>{{c}} commits · {{f}} files · <span class="stat-add">+{{a}}</span> <span class="stat-del">−{{d}}</span></span>
+    <span class="sep">·</span>
+    <span><code>{{base sha}}..{{head sha}}</code></span>
+  </div>
+
+  <!-- Verdict Hero: .hero (green), .hero.v-warn (amber), .hero.v-fail (red) -->
+  <div class="hero">
+    <div class="hero-top">
+      <div class="verdict-title"><span class="zh">{{✅ 推荐合入}}</span><span class="en">{{✅ Recommend merging}}</span></div>
+      <!-- Optional condition/blocker pill; delete if none -->
+      <span class="cond-pill"><span class="zh">{{⚠ 待 CI 触发通过}}</span><span class="en">{{⚠ Awaiting CI checks}}</span></span>
+    </div>
+    <p class="hero-summary"><span class="zh">{{一句话核心结论：直说为什么能合 / 不能合}}</span><span class="en">{{One-sentence bottom line: why to merge or block}}</span></p>
+  </div>
+
+  <!-- 4-Tile KPI Strip -->
+  <div class="kpi-strip">
+    <div class="kpi">
+      <div class="kpi-label"><span class="zh">变更验证</span><span class="en">Verification</span></div>
+      <div class="kpi-val c-pass"><span class="zh">{{复现并修复}}</span><span class="en">{{Reproduced &amp; Fixed}}</span></div>
+      <div class="kpi-sub"><span class="zh">{{Base 必败 · PR 3302 通过}}</span><span class="en">{{Fails on base · 3302 pass}}</span></div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label"><span class="zh">安全审计</span><span class="en">Security</span></div>
+      <div class="kpi-val c-pass">PASS</div>
+      <div class="kpi-sub"><span class="zh">{{无新增风险}}</span><span class="en">{{No new risks}}</span></div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label"><span class="zh">问题与建议</span><span class="en">Findings</span></div>
+      <div class="kpi-val"><span class="zh">{{0 阻断}}</span><span class="en">{{0 Blocking}}</span></div>
+      <div class="kpi-sub"><span class="zh">{{2 低危（基线已有）}}</span><span class="en">{{2 low (pre-existing)}}</span></div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label"><span class="zh">执行环境</span><span class="en">Environment</span></div>
+      <div class="kpi-val"><span class="zh">{{Dev-Studio 沙箱}}</span><span class="en">{{Dev-Studio Sandbox}}</span></div>
+      <div class="kpi-sub"><span class="zh">{{Ubuntu 24.04 + 宿主机 OCR}}</span><span class="en">{{Ubuntu 24.04 + Host OCR}}</span></div>
+    </div>
+  </div>
+</header>
+
+<section>
+  <div class="sec-title">
+    <h2><span class="sec-num">1</span><span class="zh">变更内容</span><span class="en">What changed</span></h2>
+    <span class="sec-tag">{{bugfix}}</span>
+  </div>
+
+  <!-- VALUE CARD: keep ONE of the three blocks below, delete the other two -->
+
+  <!-- bugfix card -->
+  <div class="card">
+    <div class="row">
+      <div class="row-k"><span class="zh">修复的问题</span><span class="en">Problem</span></div>
+      <div class="row-v"><span class="zh">{{1 句：什么坏了、影响谁}}</span><span class="en">{{1 sentence: what broke and impact}}</span></div>
+    </div>
+    <div class="row">
+      <div class="row-k"><span class="zh">问题成立？</span><span class="en">Is it real?</span></div>
+      <div class="row-v"><span class="badge b-pass">✓</span> <span class="zh">{{决定性复现证据}}</span><span class="en">{{decisive repro evidence}}</span></div>
+    </div>
+    <div class="row">
+      <div class="row-k"><span class="zh">修复方式</span><span class="en">Fix</span></div>
+      <div class="row-v"><span class="zh">{{核心机制 + file:line}}</span><span class="en">{{core mechanism + file:line}}</span></div>
+    </div>
+    <div class="row">
+      <div class="row-k"><span class="zh">引入成本</span><span class="en">Cost</span></div>
+      <div class="row-v"><span class="zh">性能 ✓ · 兼容 ✓ · 复杂度 ✓（一句总结）</span><span class="en">Perf ✓ · Compat ✓ · Complexity ✓ (one clause)</span></div>
+    </div>
+    <div class="row">
+      <div class="row-k"><span class="zh">测试覆盖</span><span class="en">Coverage</span></div>
+      <div class="row-v"><span class="badge b-pass">✓</span> <span class="zh">{{实测覆盖率 + 同类路径核对}}</span><span class="en">{{measured coverage + sibling check}}</span></div>
+    </div>
+  </div>
+
+  <!-- feature card -->
+  <div class="card">
+    <div class="row">
+      <div class="row-k"><span class="zh">动机与定位</span><span class="en">Motivation</span></div>
+      <div class="row-v"><span class="zh">{{为什么做：解决什么问题 / 业务场景 / 在 OSEP 或系列 PR 中的定位}}</span><span class="en">{{why: problem solved, user scenario, or role in OSEP / PR series}}</span></div>
+    </div>
+    <div class="row">
+      <div class="row-k"><span class="zh">新增公开面</span><span class="en">Public surface</span></div>
+      <div class="row-v"><span class="zh">{{配置键 / API / SDK 方法 + 类型与默认值}}</span><span class="en">{{config / API / SDK items + types &amp; defaults}}</span></div>
+    </div>
+    <div class="row">
+      <div class="row-k"><span class="zh">兼容性</span><span class="en">Compatibility</span></div>
+      <div class="row-v"><span class="zh">{{additive/breaking；未设置时旧行为是否保留}}</span><span class="en">{{additive/breaking; old behavior preserved when unset?}}</span></div>
+    </div>
+    <div class="row">
+      <div class="row-k"><span class="zh">契约同步</span><span class="en">Contract sync</span></div>
+      <div class="row-v"><span class="zh">spec ✓ · docs ✓ · SDK ✓ · CLI ✓</span><span class="en">spec ✓ · docs ✓ · SDK ✓ · CLI ✓</span></div>
+    </div>
+    <div class="row">
+      <div class="row-k"><span class="zh">测试覆盖</span><span class="en">Coverage</span></div>
+      <div class="row-v"><span class="badge b-pass">✓</span> <span class="zh">{{新项、默认值及生成物校验}}</span><span class="en">{{new items, defaults, generated outputs}}</span></div>
+    </div>
+  </div>
+
+  <!-- other card -->
+  <div class="card">
+    <div class="row">
+      <div class="row-k"><span class="zh">目的</span><span class="en">Purpose</span></div>
+      <div class="row-v"><span class="zh">{{为什么做}}</span><span class="en">{{why}}</span></div>
+    </div>
+    <div class="row">
+      <div class="row-k"><span class="zh">影响面与风险</span><span class="en">Impact &amp; risk</span></div>
+      <div class="row-v"><span class="zh">{{受影响模块与风险评估}}</span><span class="en">{{affected modules &amp; risk}}</span></div>
+    </div>
+    <div class="row">
+      <div class="row-k"><span class="zh">测试覆盖</span><span class="en">Coverage</span></div>
+      <div class="row-v"><span class="badge b-pass">✓</span> <span class="zh">{{行为有变化时填写}}</span><span class="en">{{fill when behavior changed}}</span></div>
+    </div>
+  </div>
+
+  <!-- Compact changed files bar (at most 5 chips; no repeated prose) -->
+  <div class="files-bar">
+    <span class="file-chip"><code>{{path:line}}</code> <span class="zh">{{一句话改动点}}</span><span class="en">{{short change note}}</span></span>
+  </div>
+</section>
+
+<section>
+  <div class="sec-title">
+    <h2><span class="sec-num">2</span><span class="zh">安全报告</span><span class="en">Security report</span></h2>
+    <span class="badge b-pass">{{PASS}}</span>
+  </div>
+
+  <!-- .sec-head (green), .sec-head.s-warn (amber), .sec-head.s-fail (red) -->
+  <div class="sec-head">
+    <span class="badge b-pass">{{✓ PASS}}</span>
+    <span><span class="zh">{{一句话安全结论}}</span><span class="en">{{one-sentence security summary}}</span></span>
+  </div>
+
+  <!-- 2x2 Domain Grid: untouched N/A tiles carry .is-na so active findings pop -->
+  <div class="sec-grid">
+    <div class="sec-tile is-na">
+      <div class="sec-tile-top">
+        <span class="sec-tile-name"><span class="zh">沙箱逃逸与内核隔离</span><span class="en">Sandbox &amp; kernel</span></span>
+        <span class="badge b-na">N/A</span>
+      </div>
+      <p class="sec-tile-desc"><span class="zh">{{简短核对结果}}</span><span class="en">{{short check note}}</span></p>
+    </div>
+    <div class="sec-tile is-na">
+      <div class="sec-tile-top">
+        <span class="sec-tile-name"><span class="zh">网络安全与边界</span><span class="en">Network boundary</span></span>
+        <span class="badge b-na">N/A</span>
+      </div>
+      <p class="sec-tile-desc"><span class="zh">{{简短核对结果}}</span><span class="en">{{short check note}}</span></p>
+    </div>
+    <div class="sec-tile is-na">
+      <div class="sec-tile-top">
+        <span class="sec-tile-name"><span class="zh">恶意脚本与注入</span><span class="en">Script &amp; injection</span></span>
+        <span class="badge b-na">N/A</span>
+      </div>
+      <p class="sec-tile-desc"><span class="zh">{{简短核对结果}}</span><span class="en">{{short check note}}</span></p>
+    </div>
+    <div class="sec-tile">
+      <div class="sec-tile-top">
+        <span class="sec-tile-name"><span class="zh">凭据、权限与多租户</span><span class="en">Secrets &amp; tenancy</span></span>
+        <span class="badge b-pass">✓</span>
+      </div>
+      <p class="sec-tile-desc"><span class="zh">{{简短核对结果 + file:line}}</span><span class="en">{{short check note + file:line}}</span></p>
+    </div>
+  </div>
+
+  <!-- Omit if no security findings; or keep single compact green bar when clean -->
+  <div class="findings">
+    <div class="finding f-none">
+      <span class="badge b-pass">NONE</span>
+      <span class="zh">无新增安全发现。</span><span class="en">No new security findings.</span>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="sec-title">
+    <h2><span class="sec-num">3</span><span class="zh">发现与建议</span><span class="en">Findings</span></h2>
+    <span class="sec-tag"><span class="zh">{{0 阻断 · 1 建议}}</span><span class="en">{{0 blocking · 1 follow-up}}</span></span>
+  </div>
+  <div class="findings">
+    <div class="finding f-low">
+      <div class="finding-head">
+        <span class="badge b-low">LOW</span>
+        <code>{{path:line}}</code>
+        <span class="origin-tag"><span class="zh">{{基线已有}}</span><span class="en">{{Pre-existing}}</span></span>
+      </div>
+      <p class="finding-body"><span class="zh">{{1 句现象}} → {{1 句建议}}</span><span class="en">{{1-line issue}} → {{1-line suggestion}}</span></p>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="sec-title">
+    <h2><span class="sec-num">4</span><span class="zh">验证记录与环境</span><span class="en">Verification &amp; Environment</span></h2>
+  </div>
+
+  <!-- Mandatory Environment Card (both Remote Sandbox and Local Host) -->
+  <div class="env-card">
+    <div class="env-grid">
+      <div>
+        <div class="env-item-k"><span class="zh">执行模式</span><span class="en">Mode</span></div>
+        <div class="env-item-v"><span class="zh">{{Dev-Studio 沙箱 / 本机 Worktree}}</span><span class="en">{{Dev-Studio Sandbox / Local Worktree}}</span></div>
+      </div>
+      <div>
+        <div class="env-item-k"><span class="zh">系统与架构</span><span class="en">OS / Arch</span></div>
+        <div class="env-item-v">{{Ubuntu 24.04 · x86_64}}</div>
+      </div>
+      <div>
+        <div class="env-item-k"><span class="zh">核心工具链</span><span class="en">Toolchains</span></div>
+        <div class="env-item-v">{{Python 3.10.22 · uv · pytest}}</div>
+      </div>
+      <div>
+        <div class="env-item-k"><span class="zh">OCR &amp; 清理</span><span class="en">OCR &amp; Cleanup</span></div>
+        <div class="env-item-v"><span class="zh">{{宿主机 OCR · 沙箱已销毁}}</span><span class="en">{{Host OCR · Sandbox killed}}</span></div>
+      </div>
+    </div>
+    <div class="env-meta">{{template=tpl_xxx · sandbox=sbx_xxx · server=host · kernel=Linux 6.x · host_ocr=macOS arm64 ocr v1.14.6}}</div>
+  </div>
+
+  <div class="table-wrap">
+    <table>
+      <tr>
+        <th><span class="zh">验证项</span><span class="en">Check</span></th>
+        <th><span class="zh">环境</span><span class="en">Where</span></th>
+        <th style="text-align:right"><span class="zh">结果</span><span class="en">Result</span></th>
+      </tr>
+      <tr>
+        <td>
+          <div class="chk-name"><span class="zh">{{人类可读检查名}}</span><span class="en">{{Human-readable check title}}</span></div>
+          <div class="chk-cmd">{{exact command}}</div>
+        </td>
+        <td><span class="where-tag"><span class="zh">{{沙箱 · PR head}}</span><span class="en">{{Sandbox · PR head}}</span></span></td>
+        <td class="res-cell"><span class="badge b-pass">PASS</span><span class="res-note">{{concise metric}}</span></td>
+      </tr>
+    </table>
+  </div>
+</section>
+
+<section>
+  <details>
+    <summary><span class="zh">5. 原始证据与日志（点击展开）</span><span class="en">5. Raw Evidence &amp; Logs (click to expand)</span></summary>
+    <div class="evidence-body">
+      <div class="evidence-label"><span class="zh">{{证据标题}}</span><span class="en">{{Evidence label}}</span></div>
+      <pre><code>{{command output}}</code></pre>
+    </div>
+  </details>
+</section>
+</main>
+<script>
+  (function () {
+    var root = document.documentElement, bz = document.getElementById('btn-zh'), be = document.getElementById('btn-en');
+    function setLang(lang) {
+      root.setAttribute('data-lang', lang); root.setAttribute('lang', lang);
+      bz.classList.toggle('on', lang === 'zh'); be.classList.toggle('on', lang === 'en');
+      try { localStorage.setItem('pr-review-lang', lang); } catch (e) {}
+    }
+    var saved = null; try { saved = localStorage.getItem('pr-review-lang'); } catch (e) {}
+    setLang(saved === 'en' ? 'en' : 'zh');
+    bz.addEventListener('click', function () { setLang('zh'); });
+    be.addEventListener('click', function () { setLang('en'); });
+  })();
+</script>
+</body>
+</html>

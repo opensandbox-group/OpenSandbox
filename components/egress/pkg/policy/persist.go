@@ -29,6 +29,11 @@ const (
 	PolicyFromFile    PolicyInitialSource = "policy_file"
 	PolicyFromEnv     PolicyInitialSource = "env"
 	PolicyFromDefault PolicyInitialSource = "default"
+	// PolicyFromInvalidFile reports a policy file that exists but cannot be
+	// read as a policy (empty or unparsable). This is an unknown policy state,
+	// not a missing one, so the loader fails closed instead of using the
+	// bootstrap env policy.
+	PolicyFromInvalidFile PolicyInitialSource = "invalid_policy_file"
 )
 
 func loadPolicyFromEnvVar(envName string) (*NetworkPolicy, error) {
@@ -73,14 +78,19 @@ func LoadInitialPolicyDetailed(policyFile, envName string) (*NetworkPolicy, Poli
 
 	raw := strings.TrimSpace(string(data))
 	if raw == "" {
-		log.Warnf("egress policy file %s is empty; falling back to %s", policyFile, envName)
-		return loadPolicyFromEnvWithSource(envName)
+		// The file exists, so it is the authoritative policy state; an
+		// interrupted in-place write (SavePolicyFile truncates before
+		// writing) leaves it empty. The bootstrap env policy predates every
+		// runtime change, so falling back to it would re-allow destinations
+		// the operator removed.
+		log.Errorf("egress policy file %s is empty; denying egress until a valid policy is restored (not falling back to %s)", policyFile, envName)
+		return DefaultDenyPolicy(), PolicyFromInvalidFile, nil
 	}
 
 	pol, err := ParsePolicy(raw)
 	if err != nil {
-		log.Warnf("egress policy file %s is invalid: %v; falling back to %s", policyFile, err, envName)
-		return loadPolicyFromEnvWithSource(envName)
+		log.Errorf("egress policy file %s is invalid: %v; denying egress until a valid policy is restored (not falling back to %s)", policyFile, err, envName)
+		return DefaultDenyPolicy(), PolicyFromInvalidFile, nil
 	}
 
 	log.Infof("loaded egress policy from %s: %s", policyFile, raw)

@@ -24,13 +24,12 @@
 # Parent directory for per-session overlay upper directories.
 upper_root = "/var/lib/execd/isolation"
 
-# Allocation-time threshold for total overlay upper-directory size (bytes).
-# Existing sessions can write beyond this value.
-# Default: 8 GiB. Set to 0 to disable the allocation check.
+# Soft allocation-time threshold for total overlay upper-directory size (bytes),
+# sampled asynchronously on a 5 s cache TTL. Admissions within a sampling window
+# are not blocked and existing sessions can write beyond this value; once a scan
+# commits usage at or above the limit (or fails), new sessions are rejected
+# until usage recovers. Default: 8 GiB. Set to 0 to disable the check.
 upper_max_bytes = 8589934592  # 8 GiB
-
-# Maximum tar.gz diff output size (bytes). Phase 2.
-diff_max_bytes = 4294967296  # 4 GiB
 
 # Host paths callers may request via extra_writable or binds. Sources are
 # enforced against the fully symlink-resolved real path; subpaths are allowed.
@@ -103,6 +102,36 @@ allowed_writable = ["/workspace", "/mnt", "/media", "/data"]
 # Missing runtime support (no CAP_SETPCAP, launcher binary absent) is
 # reported on GET /v1/isolated/capabilities under "hardening" and skipped,
 # never fatal.
+
+# Best-effort Linux process QoS, independent of [hardening].
+# QoS stays off unless enabled = true is set; invalid values fail startup.
+# Only an execd-managed ENTRYPOINT can retain baseline treatment with high.
+# Commands, sessions, PTYs, hooks and isolated workloads stay standard.
+# Without EXECD_INIT, the bootstrap ENTRYPOINT is outside QoS coverage.
+#
+# [qos]
+# enabled = false
+# entrypoint = "standard" # standard | high (trusted daemon and descendants)
+# nice = 19               # 1..19; used with scheduler = "other"
+# scheduler = "other"     # other | idle (SCHED_IDLE)
+# oom_score_adj = 500     # 0..1000; 0 disables, never lowers inherited value
+#
+# No extra capabilities or writable cgroup required. No resource reservation
+# or survival/latency guarantee; OOM adjustment is not locked. Unsupported
+# settings are logged and skipped without weakening existing hardening.
+#
+# Phase 2 cgroup v2 group isolation (OSEP-0031), independent of [qos].enabled.
+# Splits execd (+ high ENTRYPOINT) into opensandbox-system and standard
+# workloads into opensandbox-workload. Fails open when cgroup v2 is read-only
+# or unavailable. To defend against adversarial workloads, combine with a
+# non-root workload UID/GID, [hardening] (drops CAP_SYS_ADMIN), and [landlock].
+#
+# [qos.cgroup]
+# enabled = false
+# auto_mount = true                # auto-mount cgroup2 at /sys/fs/cgroup if unmounted (e.g. Firecracker)
+# workload_cpu_max_percent = 0     # 0 uses built-in 10:1 cpu.weight only; 1..99 also caps workload cpu.max
+# memory_reserve_bytes = 0         # 0 = auto clamp(total/8, 32MiB, 128MiB); >0 overrides reserve (system memory.low = reserve/2, workload memory.max = total - reserve)
+# workload_pids_max = 0            # >0 caps workload pids.max; 0 reserves 128 PIDs when parent pids.max is finite
 
 # Landlock filesystem confinement (OSEP-0018 §5) on top of [hardening].
 # Default OFF. When enabled, user-code processes are allowlisted: system

@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+ARG APT_MIRROR=
+
 FROM python:3.10-slim AS builder
+ARG APT_MIRROR
 
 # Optional: inject the release version when .git is unavailable so hatch-vcs
 # resolves the real version instead of falling back to 0.1.0.dev0. Passed by
@@ -28,7 +31,11 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
 
 WORKDIR /app
 
-RUN apt-get update \
+RUN if [ -n "${APT_MIRROR}" ]; then \
+        sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" \
+            /etc/apt/sources.list.d/debian.sources; \
+    fi \
+    && apt-get update \
     && apt-get install -y --no-install-recommends curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
@@ -45,6 +52,20 @@ COPY LICENSE README.md ./
 RUN uv pip install --no-deps --editable .
 
 FROM python:3.10-slim AS runtime
+ARG APT_MIRROR
+
+RUN if [ -n "${APT_MIRROR}" ]; then \
+        sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" \
+            /etc/apt/sources.list.d/debian.sources; \
+    fi \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        procps \
+        iproute2 \
+        strace \
+    && rm -rf /var/lib/apt/lists/*
 
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -62,6 +83,15 @@ COPY --from=builder /app/opensandbox_server/examples/example.config.k8s.zh.toml 
 COPY --from=builder /app/opensandbox_server/examples/example.batchsandbox-template.yaml /etc/opensandbox/example.batchsandbox-template.yaml
 COPY --from=builder /app/opensandbox_server/examples/e2e.batchsandbox-template.yaml /etc/opensandbox/e2e.batchsandbox-template.yaml
 COPY --from=builder /app/opensandbox_server/examples/e2e.batchsandbox-template-caps-drop.yaml /etc/opensandbox/e2e.batchsandbox-template-caps-drop.yaml
+
+# python:*-slim ships its standard library without bytecode, uv installs the venv without it, and
+# PYTHONDONTWRITEBYTECODE=1 keeps Python from caching any at runtime, so every Python process in this
+# image (each server start, a python-based health check) recompiles every module it imports.
+# Compile them once here.
+RUN python -m compileall -q -j 0 \
+        "$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
+        "$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
+        /app/opensandbox_server
 
 EXPOSE 8080
 

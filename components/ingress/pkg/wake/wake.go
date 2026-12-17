@@ -12,10 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package wake implements ingress wake-on-access for paused fast-sandbox
-// sandboxes (OSEP-0024): detect a paused sandbox on route resolution,
-// trigger ResumeSandbox through a per-sandbox singleflight, and park the
-// request for up to a bounded budget while the restore converges.
+// Package wake coordinates bounded request parking and per-sandbox resume flights.
 package wake
 
 import (
@@ -24,12 +21,16 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	slogger "github.com/alibaba/opensandbox/internal/logger"
+	oteltrace "go.opentelemetry.io/otel/trace"
+
 	"github.com/alibaba/opensandbox/ingress/pkg/sandbox"
 	"github.com/alibaba/opensandbox/ingress/pkg/telemetry"
-	slogger "github.com/alibaba/opensandbox/internal/logger"
 )
 
 var (
@@ -40,10 +41,14 @@ var (
 	// ErrParkingLotFull means the replica's park bound is reached; the
 	// request is shed before any ResumeSandbox is issued.
 	ErrParkingLotFull = errors.New("wake parking lot full")
+
+	// ErrSandboxNotWakeable marks readiness errors on sandboxes that were never paused.
+	ErrSandboxNotWakeable = errors.New("sandbox is not in a wakeable state")
 )
 
 const (
 	DefaultParkBudget     = 5 * time.Second
+	DefaultConvergeBudget = 2 * time.Second
 	DefaultParkMax        = 1024
 	DefaultRestoreMax     = 256
 	DefaultFlightLifetime = 5 * time.Minute
@@ -104,14 +109,16 @@ var Logger = slogger.MustNew(slogger.Config{Level: "info"})
 
 // Waker is the per-replica wake orchestrator, safe for concurrent use.
 type Waker struct {
-	cfg       Config
-	lifecycle Lifecycle
-	activity  ActivityWriter
-	policy    PolicySource
-	lot       *parkingLot
-	permits   chan struct{}
-	flights   flightRegistry
-	epoch     atomic.Uint64
+	cfg        Config
+	lifecycle  Lifecycle
+	activity   ActivityWriter
+	policy     PolicySource
+	lot        *parkingLot
+	permits    chan struct{}
+	flights    flightRegistry
+	convergeMu sync.Mutex
+	converging map[flightKey]*convergeCall
+	epoch      atomic.Uint64
 	// processUnique keeps request_ids collision-free across replicas; the
 	// epoch counter alone is process-local.
 	processUnique string
@@ -166,8 +173,14 @@ func NewWaker(cfg Config, lifecycle Lifecycle, activity ActivityWriter, policy P
 	if cfg.RetryInterval <= 0 {
 		cfg.RetryInterval = DefaultRetryInterval
 	}
+	if math.IsNaN(cfg.RetryFactor) || math.IsInf(cfg.RetryFactor, 0) {
+		return nil, errors.New("wake: retry factor must be finite")
+	}
 	if cfg.RetryFactor <= 1 {
 		cfg.RetryFactor = DefaultRetryFactor
+	}
+	if math.IsNaN(cfg.RetryJitter) || math.IsInf(cfg.RetryJitter, 0) {
+		return nil, errors.New("wake: retry jitter must be finite")
 	}
 	if cfg.RetryJitter < 0 {
 		cfg.RetryJitter = DefaultRetryJitter
@@ -180,6 +193,7 @@ func NewWaker(cfg Config, lifecycle Lifecycle, activity ActivityWriter, policy P
 		lot:           newParkingLot(cfg.ParkMax),
 		permits:       make(chan struct{}, cfg.RestoreMax),
 		flights:       flightRegistry{flights: make(map[flightKey]*flight)},
+		converging:    make(map[flightKey]*convergeCall),
 		processUnique: hex.EncodeToString(unique),
 		now:           time.Now,
 	}, nil
@@ -196,19 +210,28 @@ func (denyAllPolicy) WakeAllowed(context.Context, string, string) bool { return 
 // mapping happens at the call site: ErrSandboxNotFound -> 404,
 // ErrBudgetExhausted / ErrParkingLotFull -> 503 + Retry-After, else the
 // usual not-ready handling.
-func (w *Waker) Wake(ctx context.Context, target sandbox.EndpointTarget) error {
-	probe, err := w.lifecycle.ProbeSandbox(ctx, target)
+func (w *Waker) Wake(ctx context.Context, target sandbox.EndpointTarget) (err error) {
+	probe, joined, err := w.joinConverging(ctx, target)
+	if !joined {
+		probe, err = w.lifecycle.ProbeSandbox(ctx, target)
+		if err == nil && probe.Phase == sandbox.SandboxPhaseConverging {
+			probe, _, err = w.waitConverging(ctx, target, probe, false)
+		}
+	}
 	if err != nil {
+		if errors.Is(err, sandbox.ErrSandboxNotReady) {
+			return &notWakeableError{err: err}
+		}
 		return err
 	}
 	switch probe.Phase {
 	case sandbox.SandboxPhaseReady:
-		telemetry.RecordWakeFlight("none")
 		return nil
 	case sandbox.SandboxPhaseTerminal:
 		return fmt.Errorf("%w: sandbox is stopped or expired", sandbox.ErrSandboxNotFound)
-	case sandbox.SandboxPhaseNotReady:
-		return fmt.Errorf("%w: sandbox runtime is %s", sandbox.ErrSandboxNotReady, probe.RuntimeState)
+	case sandbox.SandboxPhaseNotReady, sandbox.SandboxPhaseConverging:
+		return &notWakeableError{err: probe.NotReadyError()}
+	case sandbox.SandboxPhaseWakeable:
 	}
 
 	// Opt-in gate: no policy keeps today's permanent 503. Runs before
@@ -224,31 +247,30 @@ func (w *Waker) Wake(ctx context.Context, target sandbox.EndpointTarget) error {
 		logFor(target).Debugf("wake shed: parking lot full")
 		return ErrParkingLotFull
 	}
-	defer w.lot.release()
+	start := w.now()
+	telemetry.RecordParkDelta(1)
+	defer func() {
+		w.lot.release()
+		telemetry.RecordParkDelta(-1)
+		telemetry.RecordParkWait(parkOutcome(err), w.now().Sub(start))
+	}()
 
 	// The request's own budget bounds the permit queue and the wait together.
-	deadline := w.now().Add(w.cfg.ParkBudget)
+	deadline := start.Add(w.cfg.ParkBudget)
 	flight, joined, err := w.acquireFlight(ctx, target, probe.CheckpointID, deadline)
 	if err != nil {
 		return err
 	}
 	if joined {
-		telemetry.RecordWakeFlight("joined")
 		logFor(target).Debugf("wake flight joined")
 	} else {
-		telemetry.RecordWakeFlight("triggered")
 		logFor(target).With(
 			slogger.Field{Key: "checkpoint_id", Value: probe.CheckpointID},
 			slogger.Field{Key: "epoch", Value: flight.epoch},
 		).Infof("wake flight started")
 	}
 
-	start := w.now()
-	telemetry.RecordParkDelta(1)
-	waitErr := flight.wait(ctx, deadline)
-	telemetry.RecordParkDelta(-1)
-	telemetry.RecordParkWait(parkOutcome(waitErr), w.now().Sub(start))
-	return waitErr
+	return flight.wait(ctx, deadline)
 }
 
 // acquireFlight returns the active flight, creating it under a restore
@@ -290,9 +312,11 @@ func (w *Waker) acquireFlight(ctx context.Context, target sandbox.EndpointTarget
 			w.flights.flights[key] = f
 			w.flights.mu.Unlock()
 			telemetry.RecordRestoreDelta(1)
-			// Background context: budget exhaustion or client disconnect must
-			// not cancel the resume.
-			go f.run(checkpointID)
+			// Detach cancellation from the caller while inheriting its trace
+			// context so budget exhaustion or disconnect never cancels the
+			// resume, and FastPath ResumeSandbox/GetSandbox stay on one trace.
+			traceCtx := oteltrace.ContextWithSpanContext(context.Background(), oteltrace.SpanContextFromContext(ctx))
+			go f.run(traceCtx, checkpointID)
 			return f, false, nil
 		case <-ctx.Done():
 			return nil, false, ctx.Err()
@@ -324,5 +348,112 @@ func parkOutcome(waitErr error) string {
 		return "canceled"
 	default:
 		return "error"
+	}
+}
+
+type notWakeableError struct{ err error }
+
+func (e *notWakeableError) Error() string        { return e.err.Error() }
+func (e *notWakeableError) Unwrap() error        { return e.err }
+func (e *notWakeableError) Is(target error) bool { return target == ErrSandboxNotWakeable }
+
+type convergeCall struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	closed  bool
+	probe   sandbox.SandboxProbe
+	err     error
+}
+
+func (w *Waker) joinConverging(ctx context.Context, target sandbox.EndpointTarget) (sandbox.SandboxProbe, bool, error) {
+	key := flightKey{namespace: target.Namespace, sandboxID: target.SandboxID}
+	w.convergeMu.Lock()
+	active := w.converging[key] != nil && !w.converging[key].closed
+	w.convergeMu.Unlock()
+	if !active {
+		return sandbox.SandboxProbe{}, false, nil
+	}
+	return w.waitConverging(ctx, target, sandbox.SandboxProbe{}, true)
+}
+
+func (w *Waker) waitConverging(ctx context.Context, target sandbox.EndpointTarget, initial sandbox.SandboxProbe, joinOnly bool) (sandbox.SandboxProbe, bool, error) {
+	if !w.lot.tryAcquire() {
+		telemetry.RecordParkShed()
+		return initial, true, &notWakeableError{err: ErrParkingLotFull}
+	}
+	telemetry.RecordParkDelta(1)
+	defer func() {
+		w.lot.release()
+		telemetry.RecordParkDelta(-1)
+	}()
+
+	key := flightKey{namespace: target.Namespace, sandboxID: target.SandboxID}
+	w.convergeMu.Lock()
+	call := w.converging[key]
+	if call != nil && !call.closed {
+		call.waiters++
+		w.convergeMu.Unlock()
+	} else if joinOnly {
+		w.convergeMu.Unlock()
+		return sandbox.SandboxProbe{}, false, nil
+	} else {
+		traceCtx := oteltrace.ContextWithSpanContext(context.Background(), oteltrace.SpanContextFromContext(ctx))
+		pollCtx, cancel := context.WithTimeout(traceCtx, min(w.cfg.ParkBudget, DefaultConvergeBudget))
+		call = &convergeCall{done: make(chan struct{}), cancel: cancel, waiters: 1, probe: initial}
+		w.converging[key] = call
+		w.convergeMu.Unlock()
+		go w.pollConverging(pollCtx, key, target, call)
+	}
+
+	select {
+	case <-call.done:
+		return call.probe, true, call.err
+	case <-ctx.Done():
+		var stop bool
+		w.convergeMu.Lock()
+		call.waiters--
+		if call.waiters == 0 && !call.closed {
+			stop = true
+			if w.converging[key] == call {
+				delete(w.converging, key)
+			}
+		}
+		w.convergeMu.Unlock()
+		if stop {
+			call.cancel()
+		}
+		return initial, true, ctx.Err()
+	}
+}
+
+func (w *Waker) pollConverging(waitCtx context.Context, key flightKey, target sandbox.EndpointTarget, call *convergeCall) {
+	defer call.cancel()
+	probe := call.probe
+	var callErr error
+	defer func() {
+		w.convergeMu.Lock()
+		call.probe = probe
+		call.err = callErr
+		call.closed = true
+		if w.converging[key] == call {
+			delete(w.converging, key)
+		}
+		w.convergeMu.Unlock()
+		close(call.done)
+	}()
+	backoff := newBackoff(w.cfg)
+	for probe.Phase == sandbox.SandboxPhaseConverging {
+		if !sleepBackoff(waitCtx, backoff) {
+			callErr = &notWakeableError{err: probe.NotReadyError()}
+			return
+		}
+		next, err := w.lifecycle.ProbeSandbox(waitCtx, target)
+		if err == nil {
+			probe = next
+		} else if errors.Is(err, sandbox.ErrSandboxNotFound) || errors.Is(err, sandbox.ErrSandboxLifecycleRejected) {
+			callErr = err
+			return
+		}
 	}
 }

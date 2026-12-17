@@ -25,6 +25,11 @@ public static class SandboxErrorCodes
     public const string InternalUnknownError = "INTERNAL_UNKNOWN_ERROR";
 
     /// <summary>
+    /// The foreground command stream ended without a completion or execution error event.
+    /// </summary>
+    public const string CommandStreamIncomplete = "COMMAND_STREAM_INCOMPLETE";
+
+    /// <summary>
     /// Timeout waiting for sandbox to become ready.
     /// </summary>
     public const string ReadyTimeout = "READY_TIMEOUT";
@@ -51,6 +56,17 @@ public static class SandboxErrorCodes
     /// manual retry is safe.
     /// </summary>
     public const string WakeTimeout = "WAKE_TIMEOUT";
+
+    /// <summary>
+    /// execd ended a filesystem watch with an <c>error</c> event.
+    /// </summary>
+    public const string FilesystemWatchFailed = "FILESYSTEM_WATCH_FAILED";
+
+    /// <summary>
+    /// A filesystem watch stream ended without the watched directory going away
+    /// or an <c>error</c> event, so changes after that point were not seen.
+    /// </summary>
+    public const string FilesystemWatchInterrupted = "FILESYSTEM_WATCH_INTERRUPTED";
 }
 
 /// <summary>

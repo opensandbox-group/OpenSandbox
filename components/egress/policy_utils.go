@@ -16,6 +16,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -31,8 +32,21 @@ import (
 
 const maxPolicyBodyBytes = 1 << 20
 
+// readBodyWithLimit reads at most limit bytes and fails when the body is
+// longer, instead of silently dropping the rest.
+func readBodyWithLimit(body io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("body exceeds %d bytes", limit)
+	}
+	return data, nil
+}
+
 func readPolicyRequestBody(r *http.Request) (string, error) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxPolicyBodyBytes))
+	body, err := readBodyWithLimit(r.Body, maxPolicyBodyBytes)
 	if err != nil {
 		return "", err
 	}

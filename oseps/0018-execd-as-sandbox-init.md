@@ -3,7 +3,7 @@ title: execd as Sandbox Init
 authors:
   - "@Pangjiping"
 creation-date: 2026-07-27
-last-updated: 2026-08-18
+last-updated: 2026-11-13
 status: implementing
 ---
 
@@ -461,7 +461,6 @@ So the common cases are one line each: `[hardening] enabled = true` to turn on t
 |---|---|---|---|---|
 | `upper_root` | string | `/var/lib/execd/isolation` | existing | Parent dir for per-session overlay upper dirs |
 | `upper_max_bytes` | int | `8589934592` (8 GiB) | existing | Cap on total upper size across sessions |
-| `diff_max_bytes` | int | `4294967296` (4 GiB) | existing | Cap on tar.gz diff output size |
 | `allowed_writable` | []string | `["/workspace","/mnt","/media","/data"]` | existing | Host paths callers may bind writable (replaces default, no merge; also the Landlock read/write base) |
 | `[seccomp] deny` | []string | *(absent → built-in denylist)* | existing | Replaces the built-in syscall denylist; also the workload seccomp floor when `[hardening]` is on. The launcher's exec syscall (`execve`) is rejected at load time (would deny its final exec, §4); `execveat` stays allowed |
 | `[hardening] enabled` | bool | `false` | new | Master switch: run all user code through the reduced floor (init + cap-drop + `no_new_privs` + seccomp). Paired with `EXECD_INIT` (§1) |

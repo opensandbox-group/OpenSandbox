@@ -35,7 +35,9 @@ from .create_snapshot_request import CreateSnapshotRequest
 from .create_snapshot_request_mode import CreateSnapshotRequestMode
 from .credential import Credential
 from .credential_auth import CredentialAuth
+from .credential_auth_body_digest import CredentialAuthBodyDigest
 from .credential_auth_metadata import CredentialAuthMetadata
+from .credential_auth_metadata_body_digest import CredentialAuthMetadataBodyDigest
 from .credential_auth_type import CredentialAuthType
 from .credential_binding import CredentialBinding
 from .credential_binding_list_response import CredentialBindingListResponse
@@ -55,6 +57,12 @@ from .credential_vault_create_request import CredentialVaultCreateRequest
 from .credential_vault_mutation_request import CredentialVaultMutationRequest
 from .credential_vault_state import CredentialVaultState
 from .custom_header_entry import CustomHeaderEntry
+from .egress_signing_jwk import EgressSigningJwk
+from .egress_signing_jwk_alg import EgressSigningJwkAlg
+from .egress_signing_jwk_crv import EgressSigningJwkCrv
+from .egress_signing_jwk_kty import EgressSigningJwkKty
+from .egress_signing_jwk_use import EgressSigningJwkUse
+from .egress_signing_jwks import EgressSigningJwks
 from .endpoint import Endpoint
 from .endpoint_headers import EndpointHeaders
 from .error_response import ErrorResponse
@@ -96,6 +104,7 @@ from .renew_sandbox_expiration_response import RenewSandboxExpirationResponse
 from .renewal_policy import RenewalPolicy
 from .resource_limits import ResourceLimits
 from .resource_requests import ResourceRequests
+from .resume_sandbox_request import ResumeSandboxRequest
 from .sandbox import Sandbox
 from .sandbox_extensions import SandboxExtensions
 from .sandbox_lifecycle import SandboxLifecycle
@@ -126,7 +135,9 @@ __all__ = (
     "CreateSnapshotRequestMode",
     "Credential",
     "CredentialAuth",
+    "CredentialAuthBodyDigest",
     "CredentialAuthMetadata",
+    "CredentialAuthMetadataBodyDigest",
     "CredentialAuthType",
     "CredentialBinding",
     "CredentialBindingListResponse",
@@ -146,6 +157,12 @@ __all__ = (
     "CredentialVaultMutationRequest",
     "CredentialVaultState",
     "CustomHeaderEntry",
+    "EgressSigningJwk",
+    "EgressSigningJwkAlg",
+    "EgressSigningJwkCrv",
+    "EgressSigningJwkKty",
+    "EgressSigningJwks",
+    "EgressSigningJwkUse",
     "Endpoint",
     "EndpointHeaders",
     "ErrorResponse",
@@ -187,6 +204,7 @@ __all__ = (
     "RenewSandboxExpirationResponse",
     "ResourceLimits",
     "ResourceRequests",
+    "ResumeSandboxRequest",
     "Sandbox",
     "SandboxExtensions",
     "SandboxLifecycle",

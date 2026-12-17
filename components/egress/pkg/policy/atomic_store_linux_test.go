@@ -27,7 +27,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
@@ -142,6 +144,15 @@ func injectAtomicPhase(s *AtomicPolicyFile, phase string, calls *[]string) {
 		if phase == "final-security" {
 			return policyFileSecurity{}, errAtomicInjected
 		}
+		if phase == "final-sync" {
+			// final-sync only runs when IMA/EVM integrity xattrs are present.
+			sec, err := real.security(fd)
+			if err != nil {
+				return policyFileSecurity{}, err
+			}
+			sec.ima = true
+			return sec, nil
+		}
 		return real.security(fd)
 	}
 	s.ops.syncFinal = func(f *os.File) error {
@@ -255,10 +266,22 @@ func TestAtomicPolicyFileRoundTripExactAndMetadata(t *testing.T) {
 			require.NoError(t, err)
 			var calls []string
 			injectAtomicPhase(s, "", &calls)
+			// finalizePolicyTemp branches on the temp inode's xattrs, not the original's.
+			var finalSecurity policyFileSecurity
+			injectedSecurity := s.ops.security
+			s.ops.security = func(fd int) (policyFileSecurity, error) {
+				sec, err := injectedSecurity(fd)
+				finalSecurity = sec
+				return sec, err
+			}
 			state, err := s.Save(nil)
 			require.NoError(t, err)
 			require.Equal(t, FileCommitted, state)
-			require.Equal(t, []string{"validate-directory", "snapshot", "create", "write", "ownership", "mode", "file-sync", "file-close", "final-open", "final-security", "final-sync", "final-close", "rename", "directory-sync", "directory-close"}, calls)
+			wantCalls := []string{"validate-directory", "snapshot", "create", "write", "ownership", "mode", "file-sync", "file-close", "final-open", "final-security", "final-close", "rename", "directory-sync", "directory-close"}
+			if finalSecurity.needsFinalSync() {
+				wantCalls = []string{"validate-directory", "snapshot", "create", "write", "ownership", "mode", "file-sync", "file-close", "final-open", "final-security", "final-sync", "final-close", "rename", "directory-sync", "directory-close"}
+			}
+			require.Equal(t, wantCalls, calls)
 			assertAtomicFileImage(t, path, atomicJSON(t, DefaultDenyPolicy()), true, mode)
 			oldStill, err := io.ReadAll(original)
 			require.NoError(t, err)
@@ -600,21 +623,87 @@ func TestAtomicPolicyFileDirectorySyncPreflight(t *testing.T) {
 				assertAtomicFileImage(t, path, original, exists, 0o640)
 				assertNoAtomicTemps(t, dir)
 
-				// An owner revalidating an already constructed store must also
-				// discover a lost capability before it starts external effects.
+				// Read-only Snapshot() on an already constructed store must not
+				// call dir.Sync() on repeated reads.
 				store, err = NewAtomicPolicyFile(path)
 				require.NoError(t, err)
 				store.ops = ops
-				snapshot, err := store.Snapshot()
-				require.Nil(t, snapshot)
-				require.ErrorIs(t, err, syncErr)
-				require.Equal(t, 2, syncs)
-				require.Equal(t, 2, closes)
+				for range 3 {
+					snapshot, err := store.Snapshot()
+					require.NoError(t, err)
+					require.NotNil(t, snapshot)
+				}
+				require.Equal(t, 1, syncs, "read-only Snapshot must not call dir.Sync")
+				require.Equal(t, 4, closes)
 				assertAtomicFileImage(t, path, original, exists, 0o640)
 				assertNoAtomicTemps(t, dir)
 			})
 		}
 	}
+}
+
+func TestAtomicPolicyFilePreflightCachedPerDirectoryAndFinalizeSkipsSyncWithoutIMAEVM(t *testing.T) {
+	t.Run("preflight-cached-per-directory", func(t *testing.T) {
+		dir := t.TempDir()
+		ops := defaultAtomicFileOps()
+		syncs := 0
+		realSyncDir := ops.syncDir
+		ops.syncDir = func(f *os.File) error {
+			syncs++
+			return realSyncDir(f)
+		}
+		storeA, err := newAtomicPolicyFileWithPreflight(filepath.Join(dir, "a.json"), ops, true)
+		require.NoError(t, err)
+		require.Equal(t, 1, syncs, "first construction in directory runs directory-sync preflight")
+
+		storeB, err := newAtomicPolicyFileWithPreflight(filepath.Join(dir, "b.json"), ops, true)
+		require.NoError(t, err)
+		require.Equal(t, 1, syncs, "second construction in same directory reuses cached preflight")
+
+		for range 3 {
+			_, err = storeA.Snapshot()
+			require.NoError(t, err)
+			_, err = storeB.Snapshot()
+			require.NoError(t, err)
+		}
+		require.Equal(t, 1, syncs, "repeated Snapshot calls must not call dir.Sync")
+
+		state, err := storeA.SaveRaw([]byte(`{"defaultAction":"deny"}`))
+		require.NoError(t, err)
+		require.Equal(t, FileCommitted, state)
+		require.Equal(t, 2, syncs, "durable SaveRaw must still fsync the parent directory")
+	})
+
+	t.Run("finalize-sync-only-when-ima-or-evm-present", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			sec      policyFileSecurity
+			wantSync int
+		}{
+			{"plain", policyFileSecurity{}, 0},
+			{"selinux-only", policyFileSecurity{selinux: "system_u:object_r:policy_t:s0\x00"}, 0},
+			{"ima", policyFileSecurity{ima: true}, 1},
+			{"evm", policyFileSecurity{evm: true}, 1},
+			{"ima-and-evm", policyFileSecurity{selinux: "label\x00", ima: true, evm: true}, 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "policy.json")
+				ops := atomicFileOpsWithSecurity(func(int) (policyFileSecurity, error) { return tc.sec, nil })
+				finalSyncs := 0
+				realSyncFinal := ops.syncFinal
+				ops.syncFinal = func(f *os.File) error {
+					finalSyncs++
+					return realSyncFinal(f)
+				}
+				store, err := newAtomicPolicyFile(path, ops)
+				require.NoError(t, err)
+				state, err := store.SaveRaw([]byte("payload"))
+				require.NoError(t, err)
+				require.Equal(t, FileCommitted, state)
+				require.Equal(t, tc.wantSync, finalSyncs)
+			})
+		}
+	})
 }
 
 // These fixtures emulate xattr syscall results, not SELinux enforcement or
@@ -926,4 +1015,126 @@ func TestAtomicPolicyXattrInspectionErrors(t *testing.T) {
 	require.Equal(t, 6, calls)
 	_, err = readPolicyXattrBytes(func([]byte) (int, error) { return 65537, nil })
 	require.Error(t, err)
+}
+
+func TestAtomicPolicyFileGroupDirSyncCoalescesConcurrentWriters(t *testing.T) {
+	dir := t.TempDir()
+	ops := defaultAtomicFileOps()
+	realSyncDir := ops.syncDir
+
+	var (
+		mu             sync.Mutex
+		armed          bool
+		syncCalls      int
+		firstEntered   = make(chan struct{})
+		releaseFirst   = make(chan struct{})
+		firstTriggered bool
+	)
+	ops.syncDir = func(f *os.File) error {
+		mu.Lock()
+		isArmed := armed
+		isFirst := false
+		if isArmed {
+			syncCalls++
+			if !firstTriggered {
+				firstTriggered = true
+				isFirst = true
+			}
+		}
+		mu.Unlock()
+		if isFirst {
+			close(firstEntered)
+			<-releaseFirst
+		}
+		return realSyncDir(f)
+	}
+
+	const writers = 8
+	stores := make([]*AtomicPolicyFile, writers+1)
+	for i := range stores {
+		var err error
+		stores[i], err = newAtomicPolicyFileWithOptions(filepath.Join(dir, fmt.Sprintf("s-%d.json", i)), ops, true, true)
+		require.NoError(t, err)
+	}
+	// Arm the barrier after one-time directory preflight completes.
+	mu.Lock()
+	armed = true
+	mu.Unlock()
+
+	var wg sync.WaitGroup
+	errs := make([]error, len(stores))
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, errs[0] = stores[0].SaveRaw([]byte(`{"rev":0}`))
+	}()
+	select {
+	case <-firstEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("leader did not enter syncDir")
+	}
+
+	for i := 1; i < len(stores); i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, errs[idx] = stores[idx].SaveRaw([]byte(fmt.Sprintf(`{"rev":%d}`, idx)))
+		}(i)
+	}
+
+	// Wait until all followers have finished rename and queued behind the active dirSyncGroup.
+	dirFile, err := ops.openDir(dir)
+	require.NoError(t, err)
+	id, ok := readPolicyDirSyncIdentity(dir, int(dirFile.Fd()))
+	require.NoError(t, dirFile.Close())
+	require.True(t, ok)
+	group := getDirSyncGroup(id)
+	require.Eventually(t, func() bool {
+		group.mu.Lock()
+		defer group.mu.Unlock()
+		return len(group.waiting) == writers
+	}, 5*time.Second, time.Millisecond)
+
+	close(releaseFirst)
+	wg.Wait()
+
+	for i, err := range errs {
+		require.NoError(t, err, "writer %d failed", i)
+		data, readErr := os.ReadFile(filepath.Join(dir, fmt.Sprintf("s-%d.json", i)))
+		require.NoError(t, readErr)
+		require.Equal(t, fmt.Sprintf(`{"rev":%d}`, i), string(data))
+	}
+
+	mu.Lock()
+	require.Equal(t, 2, syncCalls, "expected 1 leader fsync + 1 grouped fsync for all %d concurrent writers", writers)
+	mu.Unlock()
+}
+
+func TestAtomicPolicyFileSaveRawWithSnapshotSkipsDuplicateRead(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy.json")
+	require.NoError(t, os.WriteFile(path, []byte("initial"), 0o640))
+
+	ops := defaultAtomicFileOps()
+	realSnapshot := ops.snapshot
+	snapCalls := 0
+	ops.snapshot = func(d *os.File, name, p string) (*PolicyFileSnapshot, error) {
+		snapCalls++
+		return realSnapshot(d, name, p)
+	}
+
+	store, err := newAtomicPolicyFile(path, ops)
+	require.NoError(t, err)
+	require.Equal(t, 1, snapCalls, "constructor preflight reads once")
+
+	before, err := store.Snapshot()
+	require.NoError(t, err)
+	require.Equal(t, 2, snapCalls)
+
+	state, err := store.SaveRawWithSnapshot([]byte("updated"), before)
+	require.NoError(t, err)
+	require.Equal(t, FileCommitted, state)
+	require.Equal(t, 2, snapCalls, "SaveRawWithSnapshot must reuse caller snapshot without re-reading file")
+
+	assertAtomicFileImage(t, path, []byte("updated"), true, 0o640)
 }

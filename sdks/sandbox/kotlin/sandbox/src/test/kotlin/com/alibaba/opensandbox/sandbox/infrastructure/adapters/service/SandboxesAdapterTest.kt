@@ -17,6 +17,8 @@
 package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
+import com.alibaba.opensandbox.sandbox.api.SandboxesApi
+import com.alibaba.opensandbox.sandbox.api.models.ResumeSandboxRequest
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
@@ -46,6 +48,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -82,8 +85,36 @@ class SandboxesAdapterTest {
     }
 
     @Test
+    fun `resume keeps the default body empty and maps an explicit lifetime to seconds`() {
+        repeat(2) { mockWebServer.enqueue(MockResponse().setResponseCode(202)) }
+        sandboxesAdapter.resumeSandbox("sandbox-1")
+        sandboxesAdapter.resumeSandbox("sandbox-1", Duration.ofHours(1))
+        assertEquals("", mockWebServer.takeRequest().body.readUtf8())
+        assertEquals("""{"timeout":3600}""", mockWebServer.takeRequest().body.readUtf8())
+        assertThrows(InvalidArgumentException::class.java) {
+            sandboxesAdapter.resumeSandbox("sandbox-1", Duration.ofMillis(1500))
+        }
+    }
+
+    @Test
+    fun `generated resume client sends an optional timeout body`() {
+        repeat(3) { mockWebServer.enqueue(MockResponse().setResponseCode(202)) }
+        val api = SandboxesApi(mockWebServer.url("/v1").toString())
+
+        api.sandboxesSandboxIdResumePost("sandbox-1")
+        api.sandboxesSandboxIdResumePost("sandbox-1", ResumeSandboxRequest(timeout = 3600L))
+        api.sandboxesSandboxIdResumePost("sandbox-1", ResumeSandboxRequest())
+
+        for (expectedBody in listOf("", """{"timeout":3600}""", """{"timeout":null}""")) {
+            val request = mockWebServer.takeRequest()
+            assertEquals("POST", request.method)
+            assertEquals("/v1/sandboxes/sandbox-1/resume", request.path)
+            assertEquals(expectedBody, request.body.readUtf8())
+        }
+    }
+
+    @Test
     fun `createSandbox should send correct request and parse response`() {
-        // Mock response
         val responseBody =
             """
             {
@@ -97,7 +128,6 @@ class SandboxesAdapterTest {
             """.trimIndent()
         mockWebServer.enqueue(MockResponse().setBody(responseBody).setResponseCode(201))
 
-        // Execute
         val spec = SandboxImageSpec.builder().image("ubuntu:latest").build()
         val extensions = mapOf("storage.id" to "abc123", "debug" to "true")
         val networkPolicy =
@@ -147,7 +177,6 @@ class SandboxesAdapterTest {
                         .build(),
             )
 
-        // Verify request
         val request = mockWebServer.takeRequest()
         assertEquals("POST", request.method)
         assertEquals("/v1/sandboxes", request.path)
@@ -187,7 +216,6 @@ class SandboxesAdapterTest {
         assertEquals("true", gotCredentialProxy!!["enabled"]!!.jsonPrimitive.content)
         assertEquals("true", payload["secureAccess"]!!.jsonPrimitive.content)
 
-        // Verify response
         assertEquals("550e8400-e29b-41d4-a716-446655440000", result.id)
         assertEquals("amd64", result.platform?.arch)
     }
@@ -361,7 +389,8 @@ class SandboxesAdapterTest {
         val payload = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
         assertEquals("snap-123", payload["snapshotId"]!!.jsonPrimitive.content)
         assertEquals(JsonNull, payload["image"])
-        assertEquals(JsonNull, payload["entrypoint"])
+        assertFalse("entrypoint" in payload)
+        assertEquals(JsonNull, payload["timeout"])
     }
 
     @Test

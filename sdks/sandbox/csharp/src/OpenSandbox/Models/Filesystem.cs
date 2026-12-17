@@ -407,3 +407,122 @@ public class ReplaceFileContentResult
     [JsonPropertyName("replacedCount")]
     public int ReplacedCount { get; set; }
 }
+
+/// <summary>
+/// One event of a filesystem watch.
+/// </summary>
+public class FilesystemEvent
+{
+    /// <summary>
+    /// Gets or sets the event type. See <see cref="FilesystemEventTypes"/>; newer
+    /// servers may send other types, which callers should ignore.
+    /// </summary>
+    [JsonPropertyName("type")]
+    public required string Type { get; set; }
+
+    /// <summary>
+    /// Gets or sets the entry that changed, or the watched directory on <c>init</c>.
+    /// </summary>
+    [JsonPropertyName("path")]
+    public string? Path { get; set; }
+
+    /// <summary>
+    /// Gets or sets the destination of a <c>rename</c> within the watched tree.
+    /// It is null for a move out of the tree; a move into it is a <c>create</c>.
+    /// </summary>
+    [JsonPropertyName("new_path")]
+    public string? NewPath { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether the entry is a directory, on change events.
+    /// </summary>
+    [JsonPropertyName("is_dir")]
+    public bool IsDir { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether subdirectories are watched, on <c>init</c>.
+    /// </summary>
+    [JsonPropertyName("recursive")]
+    public bool Recursive { get; set; }
+
+    /// <summary>
+    /// Gets or sets why the stream ended, on <c>error</c>.
+    /// </summary>
+    [JsonPropertyName("error")]
+    public string? Error { get; set; }
+
+    /// <summary>
+    /// Gets or sets when execd read the event, in Unix milliseconds.
+    /// </summary>
+    [JsonPropertyName("timestamp")]
+    public long Timestamp { get; set; }
+}
+
+/// <summary>
+/// Known filesystem watch event types.
+/// </summary>
+public static class FilesystemEventTypes
+{
+    /// <summary>The first event: the watch is live.</summary>
+    public const string Init = "init";
+
+    /// <summary>An entry was created, or moved into the watched tree.</summary>
+    public const string Create = "create";
+
+    /// <summary>A file was written.</summary>
+    public const string Write = "write";
+
+    /// <summary>An entry was removed.</summary>
+    public const string Remove = "remove";
+
+    /// <summary>An entry was moved within the watched tree, or out of it.</summary>
+    public const string Rename = "rename";
+
+    /// <summary>The metadata of an entry changed.</summary>
+    public const string Chmod = "chmod";
+
+    /// <summary>Events were lost; rescan what you care about.</summary>
+    public const string Overflow = "overflow";
+
+    /// <summary>execd ended the watch; <see cref="FilesystemEvent.Error"/> says why.</summary>
+    public const string Error = "error";
+}
+
+/// <summary>
+/// A kind of change a filesystem watch can be limited to.
+/// </summary>
+public enum FilesystemChangeType
+{
+    /// <summary>See <see cref="FilesystemEventTypes.Create"/>.</summary>
+    Create,
+
+    /// <summary>See <see cref="FilesystemEventTypes.Write"/>.</summary>
+    Write,
+
+    /// <summary>See <see cref="FilesystemEventTypes.Remove"/>.</summary>
+    Remove,
+
+    /// <summary>See <see cref="FilesystemEventTypes.Rename"/>.</summary>
+    Rename,
+
+    /// <summary>See <see cref="FilesystemEventTypes.Chmod"/>.</summary>
+    Chmod
+}
+
+/// <summary>
+/// Options for a filesystem watch.
+/// </summary>
+public class WatchOptions
+{
+    /// <summary>
+    /// Gets or sets whether to also watch subdirectories, including ones created later.
+    /// </summary>
+    public bool Recursive { get; set; }
+
+    /// <summary>
+    /// Gets or sets the kinds of change to deliver; null or empty means all.
+    /// <c>init</c>, <c>overflow</c>, <c>error</c> and the event that ends the
+    /// stream are always delivered.
+    /// </summary>
+    public IReadOnlyCollection<FilesystemChangeType>? Events { get; set; }
+}

@@ -23,8 +23,14 @@ import httpx
 import pytest
 
 from opensandbox.config.connection_sync import ConnectionConfigSync
-from opensandbox.exceptions import InvalidArgumentException, SandboxConnectionException
-from opensandbox.models.execd import RunCommandOpts
+from opensandbox.exceptions import (
+    InvalidArgumentException,
+    SandboxConnectionException,
+    SandboxError,
+    SandboxInternalException,
+)
+from opensandbox.models.execd import OutputMessage, RunCommandOpts
+from opensandbox.models.execd_sync import ExecutionHandlersSync
 from opensandbox.models.sandboxes import SandboxEndpoint
 from opensandbox.sync.adapters.command_adapter import CommandsAdapterSync
 
@@ -381,6 +387,21 @@ def test_run_rejects_unsupported_command_types(command) -> None:
         adapter.run(command)
 
 
+def test_foreground_rejects_eof_without_terminal_event() -> None:
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=b'data: {"type":"stdout","text":"partial","timestamp":1}\n\n',
+        )
+    )
+    cfg = ConnectionConfigSync(protocol="http", transport=transport)
+    adapter = CommandsAdapterSync(cfg, SandboxEndpoint(endpoint="localhost:44772", port=44772))
+
+    with pytest.raises(SandboxInternalException, match="without a terminal event"):
+        adapter.run("echo test")
+
+
 @pytest.mark.parametrize("failure", [False, True])
 @pytest.mark.parametrize("late_output", [False, True])
 def test_foreground_drains_terminal_response_and_closes_stream(
@@ -434,7 +455,7 @@ def test_foreground_drains_terminal_response_and_closes_stream(
 
 
 class _ErrorEventTransport(httpx.BaseTransport):
-    """Replies to any request with a single CommandExecError event."""
+    """Replies to any request with a single execution error event."""
 
     def __init__(self, error: dict) -> None:
         self._error = error
@@ -460,6 +481,16 @@ class _ErrorEventTransport(httpx.BaseTransport):
     [
         ({"ename": "CommandExecError", "evalue": "3", "exit_code": 3}, 3, 3),
         ({"ename": "CommandExecError", "evalue": "-1", "exit_code": -1}, -1, -1),
+        (
+            {"ename": "CommandTimeout", "evalue": "-1", "traceback": ["signal: terminated"], "exit_code": -1},
+            -1,
+            -1,
+        ),
+        (
+            {"ename": "CommandTimeout", "evalue": "137", "traceback": ["exit status 137"], "exit_code": 137},
+            137,
+            137,
+        ),
         ({"ename": "CommandExecError", "evalue": "fork/exec /bin/sh: argument list too long"}, None, None),
         ({"ename": "CommandExecError", "evalue": "7"}, None, 7),
     ],
@@ -480,6 +511,145 @@ def test_error_exit_code_propagates_to_execution(
         execution = adapter.run("cmd")
 
     assert execution.error is not None
+    assert execution.error.name == error["ename"]
+    assert execution.error.value == error["evalue"]
+    assert execution.error.traceback == error.get("traceback", [])
     assert execution.error.exit_code == expected_error_exit_code
     assert execution.exit_code == expected_exit_code
     assert execution.complete is None
+
+
+class _FaultInjectedSyncStream(httpx.SyncByteStream):
+    def __init__(self, chunks: list[bytes], *, fail_mid_stream: bool = False) -> None:
+        self._chunks = chunks
+        self._fail_mid_stream = fail_mid_stream
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield from self._chunks
+        if self._fail_mid_stream:
+            raise httpx.RemoteProtocolError("incomplete chunked read mid-stream")
+
+
+@pytest.mark.parametrize(
+    ("case", "chunks", "fail_mid_stream", "expected_stdout", "expected_outcome"),
+    [
+        ("empty_200_eof", [], False, [], "incomplete"),
+        (
+            "eof_after_init",
+            [b'data: {"type":"init","text":"sess-init","timestamp":1}\n\n'],
+            False,
+            [],
+            "incomplete",
+        ),
+        (
+            "eof_after_partial_stdout",
+            [
+                b'data: {"type":"init","text":"sess-part","timestamp":1}\n\n',
+                b'data: {"type":"stdout","text":"part-1","timestamp":2}\n\n',
+                b'data: {"type":"stdout","text":"part-2","timestamp":3}\n\n',
+            ],
+            False,
+            ["part-1", "part-2"],
+            "incomplete",
+        ),
+        (
+            "complete_after_stdout",
+            [
+                b'data: {"type":"init","text":"sess-ok","timestamp":1}\n\n',
+                b'data: {"type":"stdout","text":"done","timestamp":2}\n\n',
+                b'data: {"type":"execution_complete","timestamp":3,"execution_time":4}\n\n',
+            ],
+            False,
+            ["done"],
+            "complete",
+        ),
+        (
+            "execution_error_terminal",
+            [
+                b'data: {"type":"init","text":"sess-err","timestamp":1}\n\n',
+                b'data: {"type":"error","error":{"ename":"CommandExecError","evalue":"9","exit_code":9},"timestamp":2}\n\n',
+            ],
+            False,
+            [],
+            "exec_error",
+        ),
+        (
+            "transport_read_error_mid_stream",
+            [
+                b'data: {"type":"init","text":"sess-drop","timestamp":1}\n\n',
+                b'data: {"type":"stdout","text":"partial","timestamp":2}\n\n',
+            ],
+            True,
+            ["partial"],
+            "transport_error",
+        ),
+    ],
+    ids=lambda val: val if isinstance(val, str) else None,
+)
+def test_sync_run_in_session_sse_fault_matrix(
+    case: str,
+    chunks: list[bytes],
+    fail_mid_stream: bool,
+    expected_stdout: list[str],
+    expected_outcome: str,
+) -> None:
+    requests: list[httpx.Request] = []
+    seen_stdout: list[str] = []
+    seen_init: list[str] = []
+
+    class _MatrixTransport(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                stream=_FaultInjectedSyncStream(
+                    chunks, fail_mid_stream=fail_mid_stream
+                ),
+                request=request,
+            )
+
+    def on_stdout(msg: OutputMessage) -> None:
+        seen_stdout.append(msg.text)
+
+    def on_init(init_ev) -> None:
+        seen_init.append(init_ev.id)
+
+    cfg = ConnectionConfigSync(protocol="http", transport=_MatrixTransport())
+    adapter = CommandsAdapterSync(
+        cfg, SandboxEndpoint(endpoint="localhost:44772", port=44772)
+    )
+    handlers = ExecutionHandlersSync(on_stdout=on_stdout, on_init=on_init)
+
+    if expected_outcome == "incomplete":
+        with pytest.raises(SandboxInternalException) as exc_info:
+            adapter.run_in_session("sess-matrix", "export X=1", handlers=handlers)
+        assert exc_info.value.error.code == SandboxError.COMMAND_STREAM_INCOMPLETE
+    elif expected_outcome == "transport_error":
+        with pytest.raises(SandboxConnectionException) as conn_exc:
+            adapter.run_in_session("sess-matrix", "export X=1", handlers=handlers)
+        assert conn_exc.value.error.code != SandboxError.COMMAND_STREAM_INCOMPLETE
+    elif expected_outcome == "complete":
+        execution = adapter.run_in_session(
+            "sess-matrix", "export X=1", handlers=handlers
+        )
+        assert execution.id == "sess-ok"
+        assert execution.complete is not None
+        assert execution.error is None
+        assert execution.exit_code == 0
+        assert [m.text for m in execution.logs.stdout] == expected_stdout
+    elif expected_outcome == "exec_error":
+        execution = adapter.run_in_session(
+            "sess-matrix", "export X=1", handlers=handlers
+        )
+        assert execution.id == "sess-err"
+        assert execution.complete is None
+        assert execution.error is not None
+        assert execution.error.exit_code == 9
+        assert execution.exit_code == 9
+
+    assert seen_stdout == expected_stdout
+    if case != "empty_200_eof":
+        assert len(seen_init) == 1
+    # Session commands mutate shell state and must never be auto-replayed.
+    assert len(requests) == 1, f"case={case} replayed session command"

@@ -17,6 +17,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -109,6 +110,7 @@ func sourcePodTemplateForPause(pod *corev1.Pod) *corev1.PodTemplateSpec {
 
 	spec := *pod.Spec.DeepCopy()
 	spec.NodeName = ""
+	pinPodNameSubPaths(&spec, pod.Name)
 
 	return &corev1.PodTemplateSpec{
 		ObjectMeta: metav1.ObjectMeta{
@@ -117,6 +119,69 @@ func sourcePodTemplateForPause(pod *corev1.Pod) *corev1.PodTemplateSpec {
 		},
 		Spec: spec,
 	}
+}
+
+// pinPodNameSubPaths freezes subPathExpr values derived from metadata.name. The
+// resumed Pod gets a different name, so an unresolved $(POD_NAME) would mount a
+// different directory than the paused Pod used. Volumes created per Pod start
+// empty on resume, so their mounts keep following the new Pod name.
+func pinPodNameSubPaths(spec *corev1.PodSpec, podName string) {
+	podScoped := map[string]bool{}
+	for _, volume := range spec.Volumes {
+		podScoped[volume.Name] = volume.EmptyDir != nil || volume.Ephemeral != nil || volume.CSI != nil
+	}
+	for i := range spec.InitContainers {
+		pinContainerPodNameSubPaths(&spec.InitContainers[i], podName, podScoped)
+	}
+	for i := range spec.Containers {
+		pinContainerPodNameSubPaths(&spec.Containers[i], podName, podScoped)
+	}
+}
+
+func pinContainerPodNameSubPaths(container *corev1.Container, podName string, podScoped map[string]bool) {
+	// The last definition of a name wins, as in kubelet env resolution.
+	podNameVars := map[string]bool{}
+	for _, env := range container.Env {
+		podNameVars[env.Name] = env.ValueFrom != nil && env.ValueFrom.FieldRef != nil &&
+			env.ValueFrom.FieldRef.FieldPath == "metadata.name"
+	}
+	for i := range container.VolumeMounts {
+		mount := &container.VolumeMounts[i]
+		if mount.SubPathExpr == "" || podScoped[mount.Name] {
+			continue
+		}
+		if resolved, ok := resolvePodNameSubPathExpr(mount.SubPathExpr, podNameVars, podName); ok {
+			// Kubernetes rejects a mount that sets both fields.
+			mount.SubPath = resolved
+			mount.SubPathExpr = ""
+		}
+	}
+}
+
+// resolvePodNameSubPathExpr resolves expressions made of literal text and
+// $(VAR) references to metadata.name env vars. Anything else, including $$
+// escapes and other variables, is reported as unsupported and left to kubelet.
+func resolvePodNameSubPathExpr(expr string, podNameVars map[string]bool, podName string) (string, bool) {
+	var resolved strings.Builder
+	for rest := expr; rest != ""; {
+		start := strings.IndexByte(rest, '$')
+		if start < 0 {
+			resolved.WriteString(rest)
+			break
+		}
+		resolved.WriteString(rest[:start])
+		rest = rest[start:]
+		if !strings.HasPrefix(rest, "$(") {
+			return "", false
+		}
+		end := strings.IndexByte(rest, ')')
+		if end < 0 || !podNameVars[rest[2:end]] {
+			return "", false
+		}
+		resolved.WriteString(podName)
+		rest = rest[end+1:]
+	}
+	return resolved.String(), true
 }
 
 func (r *BatchSandboxReconciler) deleteInternalPauseSnapshot(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox) error {
@@ -173,7 +238,7 @@ func (r *BatchSandboxReconciler) hasReadyResumePod(ctx context.Context, bs *sand
 	}
 
 	pod := &corev1.Pod{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: fmt.Sprintf("%s-%d", bs.Name, batchSandboxFirstPodIndex)}, pod); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: batchSandboxPodName(bs, batchSandboxFirstPodIndex)}, pod); err != nil {
 		if errors.IsNotFound(err) {
 			return false, nil
 		}
@@ -211,6 +276,25 @@ func (r *BatchSandboxReconciler) dispatchPauseResume(ctx context.Context, bs *sa
 
 	if generation > pauseObservedGen {
 		if pause != nil {
+			// Completed is terminal: pausing would snapshot a dead workload and
+			// resuming would re-run a finished one. Refuse the intent, keep the
+			// sticky phase, and ACK the generation so the request is not retried.
+			if bs.Status.Phase == sandboxv1alpha1.BatchSandboxPhaseCompleted {
+				log.Info("Dispatch: refusing pause/resume intent on a Completed sandbox", "generation", generation, "pause", *pause)
+				conditionType := sandboxv1alpha1.BatchSandboxConditionResumeFailed
+				operation := "resume"
+				if *pause {
+					conditionType = sandboxv1alpha1.BatchSandboxConditionPauseFailed
+					operation = "pause"
+				}
+				if err := r.ackPauseWithPhase(ctx, bs, sandboxv1alpha1.BatchSandboxPhaseCompleted, ""); err != nil {
+					return ctrl.Result{}, true, err
+				}
+				if err := r.setCondition(ctx, bs, conditionType, sandboxv1alpha1.ConditionTrue, "SandboxCompleted", fmt.Sprintf("Cannot %s: sandbox has completed", operation)); err != nil {
+					return ctrl.Result{}, true, err
+				}
+				return ctrl.Result{}, true, nil
+			}
 			if *pause {
 				if bs.Status.Phase == sandboxv1alpha1.BatchSandboxPhasePaused {
 					// Already paused: a generation bump (for example a renew-only spec
@@ -368,8 +452,6 @@ func (r *BatchSandboxReconciler) stopTasksBeforePause(ctx context.Context, bs *s
 func (r *BatchSandboxReconciler) handleResume(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
-	_ = r.setCondition(ctx, bs, sandboxv1alpha1.BatchSandboxConditionResumeFailed, sandboxv1alpha1.ConditionFalse, "", "")
-
 	log.Info("ACK Resuming phase")
 	if err := r.ackPauseWithPhase(ctx, bs, sandboxv1alpha1.BatchSandboxPhaseResuming, ""); err != nil {
 		return ctrl.Result{}, err
@@ -408,6 +490,12 @@ func (r *BatchSandboxReconciler) syncPauseOrClear(ctx context.Context, bs *sandb
 	case sandboxv1alpha1.SandboxSnapshotPhaseFailed:
 		msg := snapshotFailureMessage(snapshot)
 		log.Info("SandboxSnapshot Failed", "message", msg)
+
+		// The pause attempt stopped the tasks and left the scheduler marking the
+		// live Pods as released. The sandbox keeps running after a failed pause, so
+		// discard that scheduler; otherwise the next reconcile would release the
+		// still-live Pods back to their Pool.
+		r.deleteTaskScheduler(ctx, bs)
 
 		phase := sandboxv1alpha1.BatchSandboxPhaseSucceed
 		reason := "SnapshotFailed"
@@ -756,6 +844,7 @@ func ensureVMStateVolume(spec *corev1.PodSpec, sizeLimit resource.Quantity) erro
 		if spec.Volumes[i].EmptyDir == nil {
 			return fmt.Errorf("reserved VM state restore volume %q is not an emptyDir", vmStateRestoreVolumeName)
 		}
+		spec.Volumes[i].EmptyDir.SizeLimit = ptr.To(sizeLimit.DeepCopy())
 		return nil
 	}
 	spec.Volumes = append(spec.Volumes, corev1.Volume{
@@ -806,23 +895,28 @@ func setContainerEnv(container *corev1.Container, name, value string) {
 }
 
 func (r *BatchSandboxReconciler) ackPauseWithPhase(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, phase sandboxv1alpha1.BatchSandboxPhase, _ string) error {
+	applyAck := func(obj *sandboxv1alpha1.BatchSandbox) {
+		obj.Status.PauseObservedGeneration = obj.Generation
+		obj.Status.Phase = phase
+		if phase == sandboxv1alpha1.BatchSandboxPhaseResuming {
+			// Clear a previous failure atomically with the new resume attempt.
+			setConditionInStatus(&obj.Status, sandboxv1alpha1.BatchSandboxConditionResumeFailed, sandboxv1alpha1.ConditionFalse, "", "")
+		}
+		applyBatchSandboxPhaseConditions(&obj.Status)
+	}
 	var latest *sandboxv1alpha1.BatchSandbox
 	if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		latest = &sandboxv1alpha1.BatchSandbox{}
 		if err := r.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: bs.Name}, latest); err != nil {
 			return err
 		}
-		latest.Status.PauseObservedGeneration = latest.Generation
-		latest.Status.Phase = phase
-		applyBatchSandboxPhaseConditions(&latest.Status)
+		applyAck(latest)
 		return r.Status().Update(ctx, latest)
 	}); err != nil {
 		return err
 	}
 	r.StatusRVExpectation.Expect(latest)
-	bs.Status.PauseObservedGeneration = bs.Generation
-	bs.Status.Phase = phase
-	applyBatchSandboxPhaseConditions(&bs.Status)
+	applyAck(bs)
 	return nil
 }
 

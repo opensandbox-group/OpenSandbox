@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import importlib.resources
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -98,11 +99,11 @@ BUILTIN_SKILLS: dict[str, SkillSpec] = {
         title="OpenSandbox Network Egress",
         summary=(
             "Inspect and patch sandbox runtime egress rules when the user "
-            "needs to allow or deny outbound domains."
+            "needs to allow or deny outbound domains or TCP port scopes."
         ),
         trigger_hint=(
             "Use when the user needs to view or modify outbound network access "
-            "for a sandbox, or debug domain allow and deny behavior."
+            "for a sandbox, or debug domain and TCP port allow and deny behavior."
         ),
         marker_id="opensandbox-network-egress",
     ),
@@ -123,8 +124,6 @@ BUILTIN_SKILLS: dict[str, SkillSpec] = {
     ),
 }
 
-DEFAULT_SKILL = "sandbox-troubleshooting"
-
 
 def list_builtin_skills() -> list[SkillSpec]:
     """Return bundled skills in stable declaration order."""
@@ -132,22 +131,20 @@ def list_builtin_skills() -> list[SkillSpec]:
 
 
 def get_builtin_skill(slug: str) -> SkillSpec:
-    """Return a bundled skill definition."""
     return BUILTIN_SKILLS[slug]
 
 
 def get_builtin_skill_source(skill: SkillSpec) -> Path:
     """Locate the bundled skill file shipped with the CLI package."""
     pkg = importlib.resources.files("opensandbox_cli") / "skills" / skill.package_file
-    if hasattr(pkg, "__fspath__"):
-        return Path(str(pkg))
-    with importlib.resources.as_file(pkg) as resolved:
-        return Path(resolved)
+    if isinstance(pkg, os.PathLike):
+        return Path(os.fspath(pkg))
+    return Path(str(pkg))
 
 
 def read_skill_markdown(skill: SkillSpec) -> str:
-    """Load bundled skill markdown."""
-    return get_builtin_skill_source(skill).read_text(encoding="utf-8")
+    pkg = importlib.resources.files("opensandbox_cli") / "skills" / skill.package_file
+    return pkg.read_text(encoding="utf-8")
 
 
 def split_frontmatter(markdown: str) -> tuple[str | None, str]:
