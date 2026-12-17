@@ -43,6 +43,7 @@ type revisionProcessSession interface {
 	MitmproxyConfig() (*mitmproxy.RevisionIPCConfig, error)
 	Bootstrap(context.Context, credentialvault.ActiveSnapshot, int64) (revision.Identity, error)
 	ReconcileBootstrap(context.Context) (*revision.Identity, error)
+	ConfirmLiveAdmission(context.Context, revision.Identity) error
 	Close() error
 }
 
@@ -127,10 +128,13 @@ func (o *revisionLaunchOwner) launch(
 		return nil, cause
 	}
 
+	var active revision.Identity
 	for {
-		if _, err := session.Bootstrap(ctx, snapshot, policyEpoch); err == nil {
-			return &revisionLaunchResult{running: running, session: session, ticket: ticket}, nil
-		} else if !errors.Is(err, revision.ErrIndeterminate) {
+		active, err = session.Bootstrap(ctx, snapshot, policyEpoch)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, revision.ErrIndeterminate) {
 			return fail(fmt.Errorf("revision bootstrap: %w", err))
 		}
 
@@ -139,9 +143,16 @@ func (o *revisionLaunchOwner) launch(
 			return fail(fmt.Errorf("revision bootstrap reconcile: %w", err))
 		}
 		if resolved != nil {
-			return &revisionLaunchResult{running: running, session: session, ticket: ticket}, nil
+			active = *resolved
+			break
 		}
 	}
+	if o.config.LiveAdmission {
+		if err := session.ConfirmLiveAdmission(ctx, active); err != nil {
+			return fail(fmt.Errorf("revision live admission readback: %w", err))
+		}
+	}
+	return &revisionLaunchResult{running: running, session: session, ticket: ticket}, nil
 }
 
 // closeSession is called only after the exact child has been stopped/reaped, or

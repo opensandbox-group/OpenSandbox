@@ -212,7 +212,7 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if not self._authenticate():
             return
-        if self.path != "/v1/revisions/active":
+        if self.path not in ("/v1/revisions/active", "/v1/revisions/interception-mode"):
             self._reply(404, {"error": "not_found"})
             return
         lengths = self.headers.get_all("Content-Length", [])
@@ -225,7 +225,16 @@ class _Handler(BaseHTTPRequestHandler):
             self._reply(400, {"error": "malformed_request"})
             return
         try:
-            self._reply(200, {"revision": _to_wire(self.server.receiver.readback())})
+            receiver = self.server.receiver
+            active = receiver.readback()
+            if self.path == "/v1/revisions/interception-mode":
+                # Installation-only receivers also commit snapshots but never admit TLS.
+                if type(receiver) is not LiveReceiver or active is None:
+                    self._reply(503, {"error": "mode_unconfirmed"})
+                    return
+                self._reply(200, {"interceptionMode": "credential-bound", "revision": _to_wire(active)})
+            else:
+                self._reply(200, {"revision": _to_wire(active)})
         except RevisionError:
             self._reply(409, {"error": "revision_rejected"})
         except Exception:  # noqa: BLE001 - keep failure details private
