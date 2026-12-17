@@ -122,9 +122,12 @@ Emitted only when [Fast Sandbox credential-bound mode](/guides/credential-vault#
 | Metric | Type | Labels | Description |
 |---|---|---|---|
 | `egress.mitm.tls.connections_total` | Counter | `mode`, `decision` (`decrypt`/`passthrough`/`deny`), `reason` | Sidecar live-mode `ClientHello` admission decisions. |
+| `egress.mitm.tls.active_connections` | ObservableGauge | `profile=fast-sandbox`, `state` (`active`/`draining`) | Occupied TLS connection slots sampled about every five seconds in credential-bound Fast Sandbox. |
 | `egress.mitm.tls.registry.occupancy` / `configured_budget` | Histogram | `profile`, `scope` (`process`/`subject`) | Fast Sandbox decrypted-TLS slot usage and budget sampled at admission/release. |
 | `egress.credential_vault.transitions_total` / `transition.duration` | Counter / Histogram | `transition` (`register`/`install`/`suspend`/`unload`/`replay`), `result` (`ok`/`rejected`/`indeterminate`/`failed`) | Fast Sandbox worker IPC calls and durations (`s`). |
 | `egress.credential_vault.install.queue.duration` | Histogram | `transition` (`install`/`replay`) | Queue wait (`s`) before a Fast Sandbox credential snapshot dispatches to the installer. |
+
+Sum the two `state` values to get the process occupancy at the last sample. A connection counts once as `draining` if its registry has closed, it can no longer accept requests, or the connection or one of its requests has a retirement deadline. The split is approximate when connections open or close during a sweep. Both states report zero after the proxy exits and until its replacement sends its first sample.
 
 ## Ingress gateway
 

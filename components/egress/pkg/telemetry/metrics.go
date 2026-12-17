@@ -204,6 +204,12 @@ func registerEgressMetrics() error {
 	if err != nil {
 		return err
 	}
+	_, err = meter.Int64ObservableGauge("egress.mitm.tls.active_connections",
+		metric.WithDescription("Sampled Fast Sandbox decrypted TLS connections by drain state."),
+		metric.WithUnit("{connection}"), metric.WithInt64Callback(observeTLSConnections))
+	if err != nil {
+		return err
+	}
 	policyDenied, err = meter.Int64Counter(
 		"egress.policy.denied_total",
 		metric.WithDescription("DNS policy denials"),
