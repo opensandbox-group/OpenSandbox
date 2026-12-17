@@ -18,7 +18,7 @@ rbac:
   create: true
   # -- Create a ClusterRole/ClusterRoleBinding (required for multi-tenant mode, cross-namespace workloads, or RuntimeClass validation). Set false to render namespace-scoped Role/RoleBinding resources instead.
   clusterScoped: true
-  # -- Target workload namespaces when rbac.clusterScoped is false. Empty defaults to the [kubernetes].namespace in configToml (or the release namespace when unset).
+  # -- Target workload namespaces when rbac.clusterScoped is false. Empty defaults to [kubernetes].namespace in configToml (or "default" when unset, matching server runtime resolution).
   workloadNamespaces: []
   tokenMinter:
     # -- Grant the server ServiceAccount permission to mint audience-scoped tokens for itself (serviceaccounts/token, resourceNames-fenced) when FastPath caller authentication is enabled.
