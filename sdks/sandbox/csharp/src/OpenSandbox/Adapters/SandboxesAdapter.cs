@@ -183,7 +183,7 @@ internal sealed class SandboxesAdapter : ISandboxes, IResumeSandboxWithTimeout
 
     public async Task ResumeSandboxWithTimeoutAsync(
         string sandboxId,
-        long timeoutSeconds,
+        int timeoutSeconds,
         CancellationToken cancellationToken = default)
     {
         RequireNonBlank(sandboxId, nameof(sandboxId));

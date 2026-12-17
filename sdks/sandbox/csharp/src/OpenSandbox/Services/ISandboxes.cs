@@ -224,7 +224,7 @@ public interface IResumeSandboxWithTimeout
     /// <summary>Resumes a sandbox with a new lifetime in seconds.</summary>
     Task ResumeSandboxWithTimeoutAsync(
         string sandboxId,
-        long timeoutSeconds,
+        int timeoutSeconds,
         CancellationToken cancellationToken = default);
 }
 
@@ -233,7 +233,7 @@ internal static class ResumeSandboxExtensions
     internal static Task ResumeWithLifetimeAsync(
         this ISandboxes sandboxes,
         string sandboxId,
-        long? timeoutSeconds,
+        int? timeoutSeconds,
         CancellationToken cancellationToken)
     {
         if (timeoutSeconds is null)
