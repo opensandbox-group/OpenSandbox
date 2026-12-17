@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/gin-gonic/gin"
 
@@ -46,13 +47,14 @@ func NewFilesystemController(ctx *gin.Context) *FilesystemController {
 }
 
 func (c *FilesystemController) handleFileError(err error) {
-	if errors.Is(err, fs.ErrNotExist) {
+	// ENOTDIR: a parent in the path is a file, so nothing exists below it.
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		c.RespondError(
 			http.StatusNotFound,
 			model.ErrorCodeFileNotFound,
 			fmt.Sprintf("file not found. %v", err),
 		)
-	} else if errors.Is(err, errDestinationExists) {
+	} else if errors.Is(err, errNotDirectory) || errors.Is(err, errDestinationExists) {
 		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
 	} else {
 		c.RespondError(

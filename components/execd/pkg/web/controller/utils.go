@@ -150,7 +150,7 @@ func RenameFile(item model.RenameFileItem) error {
 	dstDir := filepath.Dir(dstPath)
 
 	if err := os.MkdirAll(dstDir, 0755); err != nil {
-		return fmt.Errorf("failed to create destination directory: %w", err)
+		return fmt.Errorf("failed to create destination directory: %w", notDirectoryError(err))
 	}
 
 	if _, err := os.Lstat(dstPath); err == nil {
@@ -225,7 +225,7 @@ func MakeDir(dir string, perm model.Permission) error {
 	existed := statErr == nil
 
 	if err := MkdirAllWithOwnership(abs, os.ModePerm, perm.Owner, perm.Group); err != nil {
-		return err
+		return notDirectoryError(err)
 	}
 
 	if !existed && perm.Mode != 0 {
