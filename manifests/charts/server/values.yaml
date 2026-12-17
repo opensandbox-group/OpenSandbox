@@ -40,14 +40,8 @@ server:
     type: Recreate
   # -- Pod termination grace period in seconds. Covers the 5s preStop endpoint-drain delay plus uvicorn's 30s graceful shutdown window. Null keeps the Kubernetes default; zero is honored.
   terminationGracePeriodSeconds: 45
-  # -- Container lifecycle hooks. Defaults to a 5s preStop delay so Service endpoints drain before uvicorn receives SIGTERM; set to null to omit. Hook commands must exist in the server image.
-  lifecycle:
-    preStop:
-      exec:
-        command:
-          - /bin/sh
-          - -c
-          - sleep 5
+  # -- Container lifecycle hooks. Empty (`{}`) uses a default 5s preStop exec sleep so Service endpoints drain before uvicorn receives SIGTERM; supply a custom lifecycle map to override without merging into the default hook, or set to null to omit lifecycle hooks. Hook commands must exist in the server image.
+  lifecycle: {}
 
   # -- Resource requests and limits (1:2 overcommit ratio).
   resources:

@@ -150,7 +150,7 @@ The following table lists the configurable parameters of the chart and their def
 | server.image.pullPolicy | string | `"IfNotPresent"` | Server image pull policy. |
 | server.image.repository | string | `"sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/server"` | Server image repository. |
 | server.image.tag | string | `""` | Server image tag. Empty uses the release-<appVersion> image tag published for this chart version. |
-| server.lifecycle | object | `{"preStop":{"exec":{"command":["/bin/sh","-c","sleep 5"]}}}` | Container lifecycle hooks. Defaults to a 5s preStop delay so Service endpoints drain before uvicorn receives SIGTERM; set to null to omit. Hook commands must exist in the server image. |
+| server.lifecycle | object | `{}` | Container lifecycle hooks. Empty (`{}`) uses a default 5s preStop exec sleep so Service endpoints drain before uvicorn receives SIGTERM; supply a custom lifecycle map to override without merging into the default hook, or set to null to omit lifecycle hooks. Hook commands must exist in the server image. |
 | server.nodeSelector | object | `{}` | Node selector for the server pod. |
 | server.podAnnotations | object | `{}` | Extra annotations for the server pod. |
 | server.podLabels | object | `{}` | Extra labels for the server pod. |
