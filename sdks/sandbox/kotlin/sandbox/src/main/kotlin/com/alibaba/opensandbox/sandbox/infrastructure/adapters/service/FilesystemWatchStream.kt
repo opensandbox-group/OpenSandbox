@@ -58,7 +58,13 @@ internal class FilesystemWatchStream(
                 }
             }
             events = readEvents(response).iterator()
-            if (!events.hasNext()) {
+            val opened =
+                try {
+                    events.hasNext()
+                } catch (e: IOException) {
+                    throw watchInterrupted(e)
+                }
+            if (!opened) {
                 throw watchInterrupted()
             }
         } catch (e: Throwable) {

@@ -39,6 +39,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.assertThrows
+import java.io.IOException
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -251,6 +252,21 @@ class FilesystemWatchTest {
         val error = assertThrows<SandboxException> { adapter.watch("/w") { received += it } }
 
         assertEquals(SandboxError.FILESYSTEM_WATCH_INTERRUPTED, error.error.code)
+        assertTrue(received.isEmpty())
+    }
+
+    @Test
+    fun `fails to start as interrupted when the connection drops before the first event`() {
+        server.enqueue(
+            streamResponse(
+                """{"type":"init","path":"/w/${"a".repeat(4096)}","timestamp":1}""",
+            ).setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY),
+        )
+
+        val error = assertThrows<SandboxException> { adapter.watch("/w") { received += it } }
+
+        assertEquals(SandboxError.FILESYSTEM_WATCH_INTERRUPTED, error.error.code)
+        assertTrue(error.cause is IOException, "cause: ${error.cause}")
         assertTrue(received.isEmpty())
     }
 
