@@ -90,6 +90,7 @@ type RolloutTriggerOptions struct {
 	BlockedObserve    time.Duration
 	PollInterval      time.Duration
 	RelaxAntiAffinity bool
+	AllowPreDrain     bool
 }
 
 // RolloutTriggerResult summarizes a completed or timed-out cluster rollout disruption.
@@ -110,6 +111,8 @@ type RolloutTriggerResult struct {
 	UnexpectedFastletPodChanges int       `json:"unexpected_fastlet_pod_changes,omitempty"`
 	OldPodsDraining             int       `json:"old_pods_draining,omitempty"`
 	BlockedLivelockDetected     bool      `json:"blocked_livelock_detected,omitempty"`
+	ControllerPatchAt           time.Time `json:"controller_patch_at,omitempty"`
+	ControllerTermAt            time.Time `json:"controller_term_at,omitempty"`
 	ControllerReadyAt           time.Time `json:"controller_ready_at,omitempty"`
 	OldFastletPods              []string  `json:"old_fastlet_pods,omitempty"`
 	NewFastletPods              []string  `json:"new_fastlet_pods,omitempty"`
@@ -137,6 +140,17 @@ type PoolRolloutSession interface {
 	Finish(rollback bool) error
 }
 
+// NodeDrainSession coordinates a real Kubernetes node maintenance cordon + drain cycle
+// (cordon node -> caller migrates/pauses survivors -> graceful Fastlet Pod eviction with
+// SIGTERM -> verify zero scheduling on drained node -> uncordon & wait for Fastlet restore).
+type NodeDrainSession interface {
+	TargetNode() string
+	FastletPods() []string
+	PodAlive(ctx context.Context, podName string) (bool, error)
+	EvictFastletPods(ctx context.Context, timeout time.Duration) error
+	Finish(ctx context.Context) error
+}
+
 // RolloutTrigger executes controlled cluster disruption scenarios (controller-only rollout,
 // SandboxPool rollout / blocked observation, same-node multi-Fastlet co-location, or
 // firecracker-runtime DaemonSet rolling restart).
@@ -145,12 +159,13 @@ type RolloutTrigger interface {
 }
 
 // StagedPoolRolloutTrigger is an optional extension implemented by cluster RolloutTriggers
-// that support staged SandboxPool rollout observation and sandbox Fastlet placement lookups.
+// that support staged SandboxPool rollout observation, node drain, and sandbox Fastlet placement lookups.
 type StagedPoolRolloutTrigger interface {
 	PreparePoolRolloutTarget(ctx context.Context, opts RolloutTriggerOptions) (poolName string, isTemp bool, cleanup func() error, err error)
 	PrepareColocationNode(ctx context.Context, poolName, nodeName string) (restore func() error, err error)
 	PoolFastletPods(ctx context.Context, poolName string) ([]string, error)
 	BeginPoolRollout(ctx context.Context, opts RolloutTriggerOptions) (PoolRolloutSession, error)
+	BeginNodeDrain(ctx context.Context, poolName, nodeName string) (NodeDrainSession, error)
 	SandboxPlacement(ctx context.Context, sandboxID string) (*SandboxPlacement, error)
 }
 
@@ -479,6 +494,8 @@ type CreateOptions struct {
 	ResourceLimits        opensandbox.ResourceLimits
 	Metadata              map[string]string
 	Extensions            map[string]string
+	NetworkPolicy         *opensandbox.NetworkPolicy
+	CredentialProxy       *opensandbox.CredentialProxyConfig
 	ReadinessPollInterval time.Duration
 	ReadyTimeout          time.Duration
 	FirstExecCommand      string
@@ -681,9 +698,11 @@ func (c *BenchClient) CreateSandbox(ctx context.Context, opts CreateOptions) (*C
 	}
 
 	req := opensandbox.CreateSandboxRequest{
-		Timeout:    &timeoutSec,
-		Metadata:   opts.Metadata,
-		Extensions: opts.Extensions,
+		Timeout:         &timeoutSec,
+		Metadata:        opts.Metadata,
+		Extensions:      opts.Extensions,
+		NetworkPolicy:   opts.NetworkPolicy,
+		CredentialProxy: opts.CredentialProxy,
 	}
 	if opts.SnapshotID != "" {
 		req.SnapshotID = opts.SnapshotID

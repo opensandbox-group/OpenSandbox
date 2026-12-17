@@ -837,6 +837,8 @@ func toSuiteRolloutResult(res *collector.RolloutTriggerResult) *suite.RolloutTri
 		UnexpectedFastletPodChanges: res.UnexpectedFastletPodChanges,
 		OldPodsDraining:             res.OldPodsDraining,
 		BlockedLivelockDetected:     res.BlockedLivelockDetected,
+		ControllerPatchAt:           res.ControllerPatchAt,
+		ControllerTermAt:            res.ControllerTermAt,
 		ControllerReadyAt:           res.ControllerReadyAt,
 		OldFastletPods:              res.OldFastletPods,
 		NewFastletPods:              res.NewFastletPods,
@@ -882,6 +884,7 @@ func (t *collectorRolloutTrigger) TriggerRollout(ctx context.Context, scenario s
 		BlockedObserve:    opts.BlockedObserve,
 		PollInterval:      opts.PollInterval,
 		RelaxAntiAffinity: opts.RelaxAntiAffinity,
+		AllowPreDrain:     opts.AllowPreDrain,
 	})
 	return toSuiteRolloutResult(res), err
 }
@@ -910,11 +913,36 @@ func (t *collectorRolloutTrigger) BeginPoolRollout(ctx context.Context, opts sui
 		Timeout:           opts.Timeout,
 		PollInterval:      opts.PollInterval,
 		RelaxAntiAffinity: opts.RelaxAntiAffinity,
+		AllowPreDrain:     opts.AllowPreDrain,
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &collectorPoolRolloutSession{handle: handle}, nil
+}
+
+type collectorNodeDrainSession struct {
+	handle *collector.NodeDrainHandle
+}
+
+func (s *collectorNodeDrainSession) TargetNode() string    { return s.handle.TargetNode() }
+func (s *collectorNodeDrainSession) FastletPods() []string { return s.handle.FastletPods() }
+func (s *collectorNodeDrainSession) PodAlive(ctx context.Context, podName string) (bool, error) {
+	return s.handle.PodAlive(ctx, podName)
+}
+func (s *collectorNodeDrainSession) EvictFastletPods(ctx context.Context, timeout time.Duration) error {
+	return s.handle.EvictFastletPods(ctx, timeout)
+}
+func (s *collectorNodeDrainSession) Finish(ctx context.Context) error {
+	return s.handle.Finish(ctx)
+}
+
+func (t *collectorRolloutTrigger) BeginNodeDrain(ctx context.Context, poolName, nodeName string) (suite.NodeDrainSession, error) {
+	handle, err := t.ops.BeginNodeDrain(ctx, poolName, nodeName)
+	if err != nil {
+		return nil, err
+	}
+	return &collectorNodeDrainSession{handle: handle}, nil
 }
 
 func (t *collectorRolloutTrigger) SandboxPlacement(ctx context.Context, sandboxID string) (*suite.SandboxPlacement, error) {

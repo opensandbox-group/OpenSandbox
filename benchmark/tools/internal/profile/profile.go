@@ -345,7 +345,15 @@ type RolloutDisruptionSuiteSpec struct {
 	SurvivorCount                   int      `yaml:"survivorCount,omitempty" json:"survivorCount,omitempty"`
 	SurvivorProbeIntervalMs         int      `yaml:"survivorProbeIntervalMs,omitempty" json:"survivorProbeIntervalMs,omitempty"`
 	DiskIOProbeIntervalMs           int      `yaml:"diskIoProbeIntervalMs,omitempty" json:"diskIoProbeIntervalMs,omitempty"`
+	DiskIOWriteKiB                  int      `yaml:"diskIoWriteKiB,omitempty" json:"diskIoWriteKiB,omitempty"`
 	PauseDirtyMiB                   int      `yaml:"pauseDirtyMiB,omitempty" json:"pauseDirtyMiB,omitempty"`
+	PauseDirtyMemoryMiB             int      `yaml:"pauseDirtyMemoryMiB,omitempty" json:"pauseDirtyMemoryMiB,omitempty"`
+	PauseConcurrency                int      `yaml:"pauseConcurrency,omitempty" json:"pauseConcurrency,omitempty"`
+	SurvivorCreateConcurrency       int      `yaml:"survivorCreateConcurrency,omitempty" json:"survivorCreateConcurrency,omitempty"`
+	ControllerInflightOps           int      `yaml:"controllerInflightOps,omitempty" json:"controllerInflightOps,omitempty"`
+	EgressVerify                    *bool    `yaml:"egressVerify,omitempty" json:"egressVerify,omitempty"`
+	EchoServiceHost                 string   `yaml:"echoServiceHost,omitempty" json:"echoServiceHost,omitempty"`
+	EchoListenPort                  int      `yaml:"echoListenPort,omitempty" json:"echoListenPort,omitempty"`
 	PoolName                        string   `yaml:"poolName,omitempty" json:"poolName,omitempty"`
 	DaemonSetName                   string   `yaml:"daemonSetName,omitempty" json:"daemonSetName,omitempty"`
 	ControllerDeploymentName        string   `yaml:"controllerDeploymentName,omitempty" json:"controllerDeploymentName,omitempty"`
@@ -548,8 +556,10 @@ func (p *BenchmarkProfile) ApplyDefaults() {
 				"controller_rollout",
 				"pool_rollout_blocked",
 				"pool_rollout",
+				"pool_rollout_inplace",
 				"multi_fastlet_colocation",
 				"daemonset_rollout",
+				"node_drain",
 			}
 		}
 		if rd.TargetRPS == 0 {
@@ -582,8 +592,27 @@ func (p *BenchmarkProfile) ApplyDefaults() {
 		if rd.DiskIOProbeIntervalMs == 0 {
 			rd.DiskIOProbeIntervalMs = 200
 		}
+		if rd.DiskIOWriteKiB == 0 {
+			rd.DiskIOWriteKiB = 4
+		}
 		if rd.PauseDirtyMiB == 0 {
 			rd.PauseDirtyMiB = 16
+		}
+		if rd.PauseConcurrency == 0 {
+			rd.PauseConcurrency = 2
+		}
+		if rd.SurvivorCreateConcurrency == 0 {
+			rd.SurvivorCreateConcurrency = 8
+		}
+		if rd.ControllerInflightOps == 0 {
+			rd.ControllerInflightOps = 4
+		}
+		if rd.EgressVerify == nil {
+			v := true
+			rd.EgressVerify = &v
+		}
+		if rd.EchoListenPort == 0 {
+			rd.EchoListenPort = 18088
 		}
 		if strings.TrimSpace(rd.DaemonSetName) == "" {
 			rd.DaemonSetName = "firecracker-runtime"
@@ -898,17 +927,35 @@ func (p *BenchmarkProfile) Validate() error {
 		if rd.DiskIOProbeIntervalMs < 0 {
 			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.diskIoProbeIntervalMs must be >= 0, got %d", rd.DiskIOProbeIntervalMs))
 		}
+		if rd.DiskIOWriteKiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.diskIoWriteKiB must be >= 0, got %d", rd.DiskIOWriteKiB))
+		}
 		if rd.PauseDirtyMiB < 0 {
 			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.pauseDirtyMiB must be >= 0, got %d", rd.PauseDirtyMiB))
+		}
+		if rd.PauseDirtyMemoryMiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.pauseDirtyMemoryMiB must be >= 0, got %d", rd.PauseDirtyMemoryMiB))
+		}
+		if rd.PauseConcurrency < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.pauseConcurrency must be >= 0, got %d", rd.PauseConcurrency))
+		}
+		if rd.SurvivorCreateConcurrency < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.survivorCreateConcurrency must be >= 0, got %d", rd.SurvivorCreateConcurrency))
+		}
+		if rd.ControllerInflightOps < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.controllerInflightOps must be >= 0, got %d", rd.ControllerInflightOps))
+		}
+		if rd.EchoListenPort < 0 || rd.EchoListenPort > 65535 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.echoListenPort must be in 0..65535, got %d", rd.EchoListenPort))
 		}
 		if rd.ReadinessPollMs < 0 {
 			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.readinessPollMs must be >= 0, got %d", rd.ReadinessPollMs))
 		}
 		for _, sc := range rd.Scenarios {
 			switch sc {
-			case "controller_rollout", "pool_rollout", "pool_rollout_blocked", "multi_fastlet_colocation", "daemonset_rollout":
+			case "controller_rollout", "pool_rollout", "pool_rollout_blocked", "pool_rollout_inplace", "multi_fastlet_colocation", "daemonset_rollout", "node_drain":
 			default:
-				errs = append(errs, fmt.Errorf("suites.rolloutDisruption.scenarios contains unsupported scenario %q (expected controller_rollout, pool_rollout, pool_rollout_blocked, multi_fastlet_colocation, or daemonset_rollout)", sc))
+				errs = append(errs, fmt.Errorf("suites.rolloutDisruption.scenarios contains unsupported scenario %q (expected controller_rollout, pool_rollout, pool_rollout_blocked, pool_rollout_inplace, multi_fastlet_colocation, daemonset_rollout, or node_drain)", sc))
 			}
 		}
 	}

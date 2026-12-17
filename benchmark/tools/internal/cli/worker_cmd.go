@@ -550,7 +550,7 @@ Exits 2 when the rollout stalls, times out, or trips the pending-pod storm circu
 		if opts.PollInterval <= 0 {
 			return fmt.Errorf("--poll-interval must be > 0, got %s", opts.PollInterval)
 		}
-		if scenario == collector.RolloutScenarioMultiFastlet && opts.ColocationHold <= 0 {
+		if (scenario == collector.RolloutScenarioMultiFastlet || scenario == collector.RolloutScenarioNodeDrain) && opts.ColocationHold <= 0 {
 			return fmt.Errorf("--hold must be > 0, got %s", opts.ColocationHold)
 		}
 		prof, err := profile.Load(profilePath)
@@ -700,7 +700,31 @@ Exits 2 when the rollout stalls, times out, or trips the pending-pod storm circu
 		})
 	}
 
-	cmd.AddCommand(ctrlCmd, poolCmd, blockedCmd, dsCmd, colocCmd)
+	// node-drain subcommand
+	drainCmd := &cobra.Command{
+		Use:   "node-drain",
+		Short: "Cordon a Firecracker node, gracefully evict its Fastlet Pod (SIGTERM), hold, uncordon, and wait for Fastlet restore (JSON)",
+	}
+	var drainProfile, drainPool, drainNode string
+	var drainHold, drainTimeout, drainPoll time.Duration
+	drainCmd.Flags().StringVar(&drainProfile, "profile", "", defaultProfileUsage)
+	drainCmd.Flags().StringVar(&drainPool, "pool", "", "Target SandboxPool name (defaults to profile or first non-temp pool)")
+	drainCmd.Flags().StringVar(&drainNode, "node", "", "Explicit Firecracker node to cordon/drain (defaults to first Ready Fastlet node)")
+	drainCmd.Flags().DurationVar(&drainHold, "hold", 10*time.Second, "Duration to keep the node cordoned and drained before uncordoning")
+	drainCmd.Flags().DurationVar(&drainTimeout, "timeout", 3*time.Minute, "Max wait for graceful Fastlet eviction and restore")
+	drainCmd.Flags().DurationVar(&drainPoll, "poll-interval", time.Second, "Poll cadence while waiting for eviction and restore")
+	addJSONOnlyFlag(drainCmd)
+	drainCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		return execRollout(cmd, drainProfile, collector.RolloutScenarioNodeDrain, collector.RolloutTriggerOptions{
+			PoolName:       drainPool,
+			NodeName:       drainNode,
+			ColocationHold: drainHold,
+			Timeout:        drainTimeout,
+			PollInterval:   drainPoll,
+		})
+	}
+
+	cmd.AddCommand(ctrlCmd, poolCmd, blockedCmd, dsCmd, colocCmd, drainCmd)
 	return cmd
 }
 

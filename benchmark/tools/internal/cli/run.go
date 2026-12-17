@@ -255,29 +255,41 @@ then the worker result); the worker's exit code is propagated (2 = suite or audi
 			effectiveServer = defaultServerDomain(prof)
 		}
 		var egressEchoHost string
+		wantsEcho := false
 		wantsEgressScale := false
+		wantsRolloutEcho := false
 		for _, sn := range suiteNames {
-			if sn == "egress-scale" {
+			switch sn {
+			case "egress-scale":
 				wantsEgressScale = true
-				break
+				wantsEcho = true
+			case "rollout-disruption":
+				if prof.Suites.RolloutDisruption == nil || prof.Suites.RolloutDisruption.EgressVerify == nil || *prof.Suites.RolloutDisruption.EgressVerify {
+					wantsRolloutEcho = true
+					wantsEcho = true
+				}
 			}
 		}
-		if wantsEgressScale {
-			if prof.Suites.EgressScale != nil && strings.TrimSpace(prof.Suites.EgressScale.EchoServiceHost) != "" {
+		if wantsEcho {
+			if wantsEgressScale && prof.Suites.EgressScale != nil && strings.TrimSpace(prof.Suites.EgressScale.EchoServiceHost) != "" {
 				egressEchoHost = strings.TrimSpace(prof.Suites.EgressScale.EchoServiceHost)
+			} else if wantsRolloutEcho && prof.Suites.RolloutDisruption != nil && strings.TrimSpace(prof.Suites.RolloutDisruption.EchoServiceHost) != "" {
+				egressEchoHost = strings.TrimSpace(prof.Suites.RolloutDisruption.EchoServiceHost)
 			} else if echoCreator, ok := rem.(interface {
 				EnsureEgressEchoService(ctx context.Context, ns, podName string, targetPort int) (string, func(context.Context) error, error)
 			}); ok {
 				echoPort := 18088
-				if prof.Suites.EgressScale != nil && prof.Suites.EgressScale.EchoListenPort > 0 {
+				if wantsEgressScale && prof.Suites.EgressScale != nil && prof.Suites.EgressScale.EchoListenPort > 0 {
 					echoPort = prof.Suites.EgressScale.EchoListenPort
+				} else if wantsRolloutEcho && prof.Suites.RolloutDisruption != nil && prof.Suites.RolloutDisruption.EchoListenPort > 0 {
+					echoPort = prof.Suites.RolloutDisruption.EchoListenPort
 				}
 				host, cleanupEcho, echoErr := echoCreator.EnsureEgressEchoService(ctx, ns, podName, echoPort)
 				if echoErr != nil {
 					a.Logger.Warn("failed to provision egress echo service; dataplane echo verification will be skipped", "error", echoErr)
 				} else {
 					egressEchoHost = host
-					a.Logger.Info("provisioned egress echo service for egress-scale", "host", host, "targetPort", echoPort)
+					a.Logger.Info("provisioned egress echo service", "host", host, "targetPort", echoPort)
 					defer func() {
 						delCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 						defer cancel()
