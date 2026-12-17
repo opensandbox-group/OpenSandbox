@@ -171,6 +171,13 @@ await sandbox.files.deleteDirectories(["/tmp/demo"]);
 
 // Run file operations as a specific Linux UID/GID
 const userFiles = sandbox.filesWithIdentity(1001, 1001);
+
+// Watch a directory. Events start with init; after an overflow, rescan.
+// Iteration ends when the directory is removed or moved. A stream that is
+// cut off throws FILESYSTEM_WATCH_INTERRUPTED: rescan and watch again.
+for await (const event of sandbox.files.watch!("/workspace", { recursive: true })) {
+  console.log(event.type, event.path, event.newPath);
+}
 ```
 
 For binary data, pass `Uint8Array` to `writeFiles` and download with `readBytes`, `readBytesStream`, or `readBytesDetailed` (with `{ range: "bytes=0-1023" }`). To mount `host`, `pvc`, or `ossfs` storage at creation time, pass `volumes` to `Sandbox.create()`.
