@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 
 import pytest
-import yaml
 from pydantic import BaseModel
 
 from opensandbox_cli.output import OutputFormatter
@@ -27,22 +26,6 @@ class FakeItem(BaseModel):
     id: str
     name: str
     score: int
-
-
-@pytest.mark.parametrize("fmt", ["json", "yaml"])
-@pytest.mark.parametrize("color", [False, True])
-@pytest.mark.parametrize("status", ["warning", "error"])
-def test_structured_diagnostics_go_to_stderr(
-    capsys: pytest.CaptureFixture[str], fmt: str, color: bool, status: str
-) -> None:
-    output = OutputFormatter(fmt, color=color)
-    emit = output.warning if status == "warning" else output.error
-    emit("sample unavailable")
-
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    parse = json.loads if fmt == "json" else yaml.safe_load
-    assert parse(captured.err) == {"status": status, "message": "sample unavailable"}
 
 
 class TestJsonOutput:
@@ -82,6 +65,17 @@ class TestJsonOutput:
         captured = capsys.readouterr()
         data = json.loads(captured.out)
         assert data == {"status": "ok", "message": "done"}
+
+    def test_warning_and_error_write_to_stderr_not_stdout(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        fmt = OutputFormatter("json", color=False)
+        fmt.warning("transient stream glitch")
+        fmt.error("already exists")
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "WARN: transient stream glitch" in captured.err
+        assert '"status": "error"' in captured.err
 
 
 class TestYamlOutput:

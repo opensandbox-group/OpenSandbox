@@ -56,14 +56,16 @@ func TestClassifySandboxInfoMapsLifecyclePhases(t *testing.T) {
 		expected  SandboxPhase
 	}{
 		{"ready", fastpathv2.RuntimeState_RUNTIME_STATE_READY, fastpathv2.DataPlaneState_DATA_PLANE_STATE_READY, SandboxPhaseReady},
-		{"runtime ready data plane publishing", fastpathv2.RuntimeState_RUNTIME_STATE_READY, fastpathv2.DataPlaneState_DATA_PLANE_STATE_PUBLISHING, SandboxPhaseNotReady},
+		{"runtime ready data plane publishing", fastpathv2.RuntimeState_RUNTIME_STATE_READY, fastpathv2.DataPlaneState_DATA_PLANE_STATE_PUBLISHING, SandboxPhaseConverging},
+		{"runtime ready data plane unavailable", fastpathv2.RuntimeState_RUNTIME_STATE_READY, fastpathv2.DataPlaneState_DATA_PLANE_STATE_UNAVAILABLE, SandboxPhaseConverging},
+		{"runtime ready data plane failed", fastpathv2.RuntimeState_RUNTIME_STATE_READY, fastpathv2.DataPlaneState_DATA_PLANE_STATE_FAILED, SandboxPhaseNotReady},
 		{"pausing", fastpathv2.RuntimeState_RUNTIME_STATE_PAUSING, fastpathv2.DataPlaneState_DATA_PLANE_STATE_READY, SandboxPhaseWakeable},
 		{"paused", fastpathv2.RuntimeState_RUNTIME_STATE_PAUSED, fastpathv2.DataPlaneState_DATA_PLANE_STATE_UNKNOWN, SandboxPhaseWakeable},
 		{"resuming", fastpathv2.RuntimeState_RUNTIME_STATE_RESUMING, fastpathv2.DataPlaneState_DATA_PLANE_STATE_PENDING, SandboxPhaseWakeable},
 		{"stopping", fastpathv2.RuntimeState_RUNTIME_STATE_STOPPING, fastpathv2.DataPlaneState_DATA_PLANE_STATE_READY, SandboxPhaseTerminal},
 		{"stopped", fastpathv2.RuntimeState_RUNTIME_STATE_STOPPED, fastpathv2.DataPlaneState_DATA_PLANE_STATE_UNKNOWN, SandboxPhaseTerminal},
 		{"failed", fastpathv2.RuntimeState_RUNTIME_STATE_FAILED, fastpathv2.DataPlaneState_DATA_PLANE_STATE_READY, SandboxPhaseNotReady},
-		{"creating", fastpathv2.RuntimeState_RUNTIME_STATE_CREATING, fastpathv2.DataPlaneState_DATA_PLANE_STATE_PENDING, SandboxPhaseNotReady},
+		{"creating", fastpathv2.RuntimeState_RUNTIME_STATE_CREATING, fastpathv2.DataPlaneState_DATA_PLANE_STATE_PENDING, SandboxPhaseConverging},
 		{"unspecified", fastpathv2.RuntimeState_RUNTIME_STATE_UNSPECIFIED, fastpathv2.DataPlaneState_DATA_PLANE_STATE_UNSPECIFIED, SandboxPhaseNotReady},
 	} {
 		t.Run(test.name, func(t *testing.T) {

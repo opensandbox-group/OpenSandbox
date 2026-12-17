@@ -63,7 +63,10 @@ spec:
                           type: array
                         maxRetries:
                           description: MaxRetries limits retries after the initial
-                            attempt.
+                            attempt; for runtime-init, positive values instead derive
+                            a total time budget from the original attempts and backoff,
+                            capping retry waits at 100ms for the first 5s before escalating
+                            back to 1s.
                           format: int32
                           maximum: 100
                           minimum: 0
@@ -916,8 +919,9 @@ spec:
                 type: array
               expireTime:
                 description: |-
-                  ExpireTime specifies when this sandbox should expire and be garbage collected.
-                  If not set, the sandbox will not expire automatically.
+                  ExpireTime specifies the active runtime deadline while the Sandbox is
+                  Running or Resuming. Pause suspends this deadline, and Resume replaces it
+                  atomically. If not set, the runtime does not expire automatically.
                 format: date-time
                 type: string
               failurePolicy:
@@ -932,6 +936,30 @@ spec:
               image:
                 minLength: 1
                 type: string
+              pausedRetention:
+                description: |-
+                  PausedRetention controls how long a paused Sandbox and its checkpoint
+                  remain resumable after each Pause is accepted. Immutable after creation
+                  by convention (enforced on FastPath; CRDs ship without CEL for Kubernetes
+                  1.22+ compatibility). When omitted on create, the control plane applies
+                  the cluster default.
+                properties:
+                  duration:
+                    description: |-
+                      Duration is the retention window applied from pause acceptance when Mode
+                      is Duration. Must be positive for Duration and omitted for Unlimited.
+                    type: string
+                  mode:
+                    description: |-
+                      PausedRetentionMode defines how a paused Sandbox and its checkpoint are
+                      retained before automatic expiration.
+                    enum:
+                    - Duration
+                    - Unlimited
+                    type: string
+                required:
+                - mode
+                type: object
               poolRef:
                 description: |-
                   PoolRef specifies which SandboxPool this sandbox should be scheduled to.
@@ -1259,6 +1287,14 @@ spec:
                       attempt never reuses a terminated task id. Reset clears it.
                     format: int64
                     type: integer
+                  pausedExpireTime:
+                    description: |-
+                      PausedExpireTime is the active paused-retention deadline for the current
+                      pause period (pauseAcceptedAt + pausedRetention.duration). It is set
+                      while Pausing, Publishing, or Paused under Duration retention and nil
+                      when Unlimited or not paused.
+                    format: date-time
+                    type: string
                   state:
                     description: RuntimeState is the lifecycle of the concrete Sandbox
                       runtime.
@@ -1337,6 +1373,14 @@ spec:
               (< 1.25) API servers, so the API server will accept spec edits; do not
               rely on API-level rejection.
             properties:
+              deleteManifestOnTTL:
+                description: |-
+                  DeleteManifestOnTTL controls whether automatic TTL expiration also
+                  deletes the published remote OCI manifest pair. Defaults to false
+                  when omitted so automatic CR cleanup frees etcd while retaining the
+                  remote artifact for out-of-band lifecycle management (for example via
+                  DeleteSnapshotManifest).
+                type: boolean
               mode:
                 default: Full
                 description: |-
@@ -1388,6 +1432,15 @@ spec:
                 maxLength: 255
                 pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*(/[a-zA-Z0-9._-]+)*(:[a-zA-Z0-9._-]{1,127})?$
                 type: string
+              ttlSecondsAfterFinished:
+                description: |-
+                  TTLSecondsAfterFinished limits the lifetime of a terminal
+                  (Succeeded or Failed) SandboxSnapshot CR after completion. When nil,
+                  automatic CR expiration is disabled; zero expires immediately after
+                  terminal acknowledgment.
+                format: int32
+                minimum: 0
+                type: integer
             required:
             - sandboxRef
             type: object

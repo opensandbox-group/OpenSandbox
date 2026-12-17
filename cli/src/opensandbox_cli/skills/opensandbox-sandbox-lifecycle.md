@@ -163,15 +163,19 @@ osb sandbox create --template <template-id> --timeout 30m -o json
 
 Template mode fixes the workload shape on the server: `--image`, `--env`, `--resource`, `--entrypoint`, `--volumes-file`, and `--credential-proxy` cannot be combined with `--template`. Only `--timeout` (required), `--metadata`, `--extension`, and `--network-policy-file` may accompany it.
 
-Snapshots capture a running sandbox's memory and disk state and can back new sandboxes:
+Snapshots capture a sandbox so new sandboxes can be restored from it. What is captured depends on the runtime and `--mode`:
 
 ```bash
 osb snapshot create <sandbox-id> --name golden -o json
+osb snapshot create <sandbox-id> --mode rootfsOnly -o json
 osb snapshot get <snapshot-id> -o json
 osb snapshot list --sandbox-id <sandbox-id> -o json
 osb snapshot delete <snapshot-id> -o json
 osb sandbox create --snapshot-id <snapshot-id> --timeout 30m -o json
 ```
+
+- `full` (default): the runtime's most complete capture. On fast-sandbox that includes memory and running processes; Docker and Kubernetes capture the filesystem only and do not restore processes.
+- `rootfsOnly` (fast-sandbox only; other runtimes reject it): the writable filesystem only. Restore cold-boots, re-runs the entrypoint, and loses memory and running processes.
 
 Template-based creation requires a Kubernetes-backed fast-sandbox runtime; snapshot flows depend on the runtime supporting checkpoint/restore.
 

@@ -16,9 +16,12 @@ package e2e
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/alibaba/OpenSandbox/sdks/sandbox/go"
 	"github.com/stretchr/testify/require"
@@ -259,4 +262,38 @@ func TestFilesystem_DownloadFileLineReading(t *testing.T) {
 	rc.Close()
 	require.NoError(t, err)
 	require.Equal(t, "line1\nline2", string(data))
+}
+
+func TestFilesystem_WatchFiles(t *testing.T) {
+	ctx, sb := createTestSandbox(t)
+
+	dir := "/tmp/go-e2e-watch"
+	require.NoError(t, sb.CreateDirectory(ctx, dir, 755))
+	path := dir + "/uploaded.txt"
+
+	watchCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	errSeen := errors.New("saw the upload")
+	var events []opensandbox.FilesystemEvent
+	err := sb.WatchFiles(watchCtx, dir, opensandbox.WatchOptions{}, func(event opensandbox.FilesystemEvent) error {
+		events = append(events, event)
+		switch {
+		case event.Type == opensandbox.FilesystemEventInit:
+			// The watch is live: write the file it should report.
+			return sb.UploadFile(watchCtx, strings.NewReader("watched"), opensandbox.UploadFileOptions{
+				FileName: "uploaded.txt",
+				Metadata: opensandbox.FileMetadata{Path: path},
+			})
+		case event.Path == path:
+			return errSeen
+		}
+		return nil
+	})
+	require.ErrorIs(t, err, errSeen, "events: %+v", events)
+	require.Equal(t, opensandbox.FilesystemEventInit, events[0].Type)
+	require.Equal(t, dir, events[0].Path)
+	// An upload is staged under another name and renamed into place, which
+	// the watch reports as the file appearing.
+	require.Equal(t, opensandbox.FilesystemEventCreate, events[len(events)-1].Type, "events: %+v", events)
+	require.False(t, events[len(events)-1].IsDir)
 }

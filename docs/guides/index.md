@@ -48,6 +48,7 @@ Configure multi-tenancy, cluster network guardrails, scheduling, and failure rec
 - [Chained Upstream Proxy](/guides/egress-upstream-proxy) — Route sandbox outbound traffic through a mandatory corporate forward proxy.
 - [Scan Detection and Quarantine](/guides/scan-detection) — Detect blocked network scans and automatically quarantine offending sidecars.
 - [Resource-Aware Scheduling](/guides/resource-aware-scheduling) — Configure `LegacySlot` or `ResourceAware` overcommit scheduling for Fast Sandbox pools.
+- [Soft Memory Reclamation](/guides/soft-memory-reclamation) — Opt-in watermark-driven L1 soft memory reclamation for short-idle Firecracker sandboxes on `ResourceAware` pools.
 - [Pod Provision Failure Recovery](/guides/pod-recovery) — Automatically replace BatchSandbox pods stuck in startup provisioning failures.
 - [Ingress HTTP Connection Pool](/guides/ingress-connection-pool) — Tune upstream idle connection pools for high-concurrency short-request workloads.
 

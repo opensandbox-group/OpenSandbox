@@ -21,10 +21,14 @@ from __future__ import annotations
 from typing import Callable, Iterable, Optional
 
 from opensandbox_server.config import AppConfig, KubernetesRuntimeConfig, get_config
-from opensandbox_server.services.snapshot_models import SnapshotCreateSource
+from opensandbox_server.services.snapshot_models import (
+    SnapshotCreateSource,
+    SnapshotRestoreConfig,
+)
 from opensandbox_server.services.snapshot_runtime import (
     SnapshotRuntime,
     SnapshotRuntimeStatus,
+    invoke_snapshot_runtime_delete,
     is_snapshot_source_state_supported,
 )
 
@@ -127,13 +131,36 @@ class CompositeSnapshotRuntime:
         *,
         namespace: str | None = None,
         source_sandbox_id: str | None = None,
+        restore_config: Optional[SnapshotRestoreConfig] = None,
     ) -> None:
-        self._for_source(source_sandbox_id).delete_snapshot(
+        invoke_snapshot_runtime_delete(
+            self._for_source(source_sandbox_id),
             snapshot_id,
-            image,
+            image=image,
             namespace=namespace,
             source_sandbox_id=source_sandbox_id,
+            restore_config=restore_config,
         )
+
+    def retire_snapshot_cr(
+        self,
+        snapshot_id: str,
+        *,
+        namespace: str | None = None,
+        source_sandbox_id: str | None = None,
+        restore_config: Optional[SnapshotRestoreConfig] = None,
+        mode: str | None = None,
+    ) -> None:
+        target = self._for_source(source_sandbox_id)
+        retire = getattr(target, "retire_snapshot_cr", None)
+        if retire is not None:
+            retire(
+                snapshot_id,
+                namespace=namespace,
+                source_sandbox_id=source_sandbox_id,
+                restore_config=restore_config,
+                mode=mode,
+            )
 
     def inspect_snapshot(
         self,

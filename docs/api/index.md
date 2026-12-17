@@ -89,6 +89,8 @@ Served by [`execd`](/architecture/data-plane/execd) inside each sandbox. *(Note:
 | **Isolated Sessions** | `GET /v1/isolated/capabilities`, `POST / GET /v1/isolated/session(s)`, `POST /v1/isolated/session/{id}/run`, `/runs/{runId}[/logs]`, `/files/*`, `/directories/*` | Per-session `bubblewrap` namespace execution and confined file APIs ([Isolation Sessions](/guides/isolation-sessions)) |
 | **System Metrics** | `GET /metrics`, `GET /metrics/watch` | Point-in-time and 1-second SSE-streamed sandbox CPU and memory snapshots |
 
+For byte downloads, an `If-Range` validator that does not match causes the full file to be returned, while `If-Modified-Since` and `If-Unmodified-Since` can yield `304` and `412`, respectively. These conditions do not apply to line-based downloads. Multiple satisfiable byte ranges are ignored and served as a whole-file response.
+
 ### SSE Streaming Events
 
 Streaming execution endpoints (`POST /command`, `POST /session/{id}/run`, `POST /code`, `POST /v1/isolated/session/{id}/run`) emit Server-Sent Events with JSON payloads typed as `init`, `status`, `stdout`, `stderr`, `result`, `execution_count`, `execution_complete` (successful completion), or `error` (failure or timeout — connection EOF without a terminal event does not indicate success).
