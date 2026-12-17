@@ -203,6 +203,24 @@ public class FilesystemAdapterTests
         entries.Should().BeEmpty();
     }
 
+    [Fact]
+    public async Task CreateDirectoriesAsync_ShouldSendDefaultModeWhenNull()
+    {
+        var handler = new CaptureJsonHandler("{}");
+        using var client = new HttpClient(handler);
+        var adapter = CreateAdapter(client);
+
+        await adapter.CreateDirectoriesAsync(new[]
+        {
+            new CreateDirectoryEntry { Path = "/workspace/new-dir", Mode = null }
+        });
+
+        Assert.Equal("/directories", handler.LastRequestUri?.AbsolutePath);
+        var expected = JsonNode.Parse("""{ "/workspace/new-dir": { "mode": 755 } }""");
+        var actual = JsonNode.Parse(handler.LastRequestBody!);
+        Assert.True(JsonNode.DeepEquals(expected, actual), $"Expected {expected}, got {actual}.");
+    }
+
     [Theory]
     [InlineData(644)]
     [InlineData(0)]

@@ -108,7 +108,8 @@ public class Permission
     /// <summary>
     /// Gets or sets the file mode (permissions).
     /// When unset, a permission update leaves the mode unchanged apart from any effects of changing ownership.
-    /// Set to <c>0</c> to request mode 0000.
+    /// Set to <c>0</c> to request mode 0000 from an execd that honors an explicit zero;
+    /// execd 1.3.1 and earlier skip <c>chmod</c> for mode <c>0</c>.
     /// </summary>
     [JsonPropertyName("mode")]
     public int? Mode { get; set; }
@@ -280,7 +281,8 @@ public class SetPermissionEntry
     /// <summary>
     /// Gets or sets the file mode (permissions).
     /// When unset, a permission update leaves the mode unchanged apart from any effects of changing ownership.
-    /// Set to <c>0</c> to request mode 0000.
+    /// Set to <c>0</c> to request mode 0000 from an execd that honors an explicit zero;
+    /// execd 1.3.1 and earlier skip <c>chmod</c> for mode <c>0</c>.
     /// </summary>
     public int? Mode { get; set; }
 
