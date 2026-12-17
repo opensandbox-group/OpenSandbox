@@ -45,13 +45,26 @@ type wsSession struct {
 	client      *websocket.Conn
 	backend     *websocket.Conn
 	cancelRelay context.CancelFunc
-	done        chan struct{}
 	closing     atomic.Bool
+	closeDone   chan struct{}
+}
+
+func newWSSession(client, backend *websocket.Conn, cancelRelay context.CancelFunc) *wsSession {
+	return &wsSession{
+		client:      client,
+		backend:     backend,
+		cancelRelay: cancelRelay,
+		closeDone:   make(chan struct{}),
+	}
 }
 
 func (s *wsSession) gracefulClose(ctx context.Context, handshakeTimeout time.Duration) {
 	if !s.closing.CompareAndSwap(false, true) {
 		return
+	}
+	defer close(s.closeDone)
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	if handshakeTimeout <= 0 {
 		handshakeTimeout = wsCloseHandshakeTimeout
@@ -60,11 +73,25 @@ func (s *wsSession) gracefulClose(ctx context.Context, handshakeTimeout time.Dur
 	defer cancel()
 
 	// Send 1001 GoingAway to both peers concurrently so clients can reconnect promptly.
-	go func() { _ = s.client.Close(websocket.StatusGoingAway, wsShutdownCloseReason) }()
-	go func() { _ = s.backend.Close(websocket.StatusGoingAway, wsShutdownCloseReason) }()
+	var closeWG sync.WaitGroup
+	closeWG.Add(2)
+	go func() {
+		defer closeWG.Done()
+		_ = s.client.Close(websocket.StatusGoingAway, wsShutdownCloseReason)
+	}()
+	go func() {
+		defer closeWG.Done()
+		_ = s.backend.Close(websocket.StatusGoingAway, wsShutdownCloseReason)
+	}()
+
+	closedAll := make(chan struct{})
+	go func() {
+		closeWG.Wait()
+		close(closedAll)
+	}()
 
 	select {
-	case <-s.done:
+	case <-closedAll:
 		return
 	case <-closeCtx.Done():
 		// Cancel active reads to tear down the underlying connections when a peer
@@ -82,9 +109,11 @@ func (s *wsSession) isClosing() bool {
 type wsSessionRegistry struct {
 	mu               sync.Mutex
 	draining         bool
+	shutdownCtx      context.Context
 	sessions         map[*wsSession]struct{}
 	wg               sync.WaitGroup
 	handshakeTimeout time.Duration
+	onBeforeAccept   func() // test hook invoked between beginAccept and websocket.Accept
 }
 
 func newWSSessionRegistry() *wsSessionRegistry {
@@ -103,7 +132,9 @@ func (r *wsSessionRegistry) isDraining() bool {
 	return r.draining
 }
 
-func (r *wsSessionRegistry) register(s *wsSession) bool {
+// beginAccept reserves a slot in r.wg before hijacking so shutdown cannot finish
+// while websocket.Accept is in progress or before the session is promoted.
+func (r *wsSessionRegistry) beginAccept() bool {
 	if r == nil {
 		return true
 	}
@@ -112,9 +143,28 @@ func (r *wsSessionRegistry) register(s *wsSession) bool {
 	if r.draining {
 		return false
 	}
-	r.sessions[s] = struct{}{}
 	r.wg.Add(1)
 	return true
+}
+
+func (r *wsSessionRegistry) abortAccept() {
+	if r == nil {
+		return
+	}
+	r.wg.Done()
+}
+
+func (r *wsSessionRegistry) promoteAccepted(s *wsSession) (bool, context.Context, time.Duration) {
+	if r == nil {
+		return true, nil, 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.draining {
+		return false, r.shutdownCtx, r.handshakeTimeout
+	}
+	r.sessions[s] = struct{}{}
+	return true, nil, 0
 }
 
 func (r *wsSessionRegistry) unregister(s *wsSession) {
@@ -135,6 +185,7 @@ func (r *wsSessionRegistry) shutdown(ctx context.Context) error {
 	}
 	r.mu.Lock()
 	r.draining = true
+	r.shutdownCtx = ctx
 	active := make([]*wsSession, 0, len(r.sessions))
 	for s := range r.sessions {
 		active = append(active, s)
@@ -242,6 +293,13 @@ func (w *webSocketProxy) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	}
 	backendConn.SetReadLimit(messageSizeLimit)
 
+	// Reject upgrades before copying backend cookies or hijacking if shutdown began during the dial.
+	if !w.sessions.beginAccept() {
+		rw.Header().Set("Connection", "close")
+		http.Error(rw, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
+
 	// Backends may refresh session cookies during the handshake.
 	upgradeResponseHeaders := http.Header{}
 	if backendResp != nil {
@@ -253,11 +311,8 @@ func (w *webSocketProxy) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		rw.Header()[k] = vs
 	}
 
-	// Reject upgrades before hijacking if shutdown began during the backend dial.
-	if w.sessions.isDraining() {
-		rw.Header().Set("Connection", "close")
-		http.Error(rw, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
-		return
+	if w.sessions != nil && w.sessions.onBeforeAccept != nil {
+		w.sessions.onBeforeAccept()
 	}
 
 	clientConn, acceptErr := websocket.Accept(rw, r, &websocket.AcceptOptions{
@@ -266,6 +321,7 @@ func (w *webSocketProxy) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		InsecureSkipVerify: true,
 	})
 	if acceptErr != nil {
+		w.sessions.abortAccept()
 		Logger.With(slogger.Field{Key: "error", Value: acceptErr}).Errorf("WebSocketProxy: couldn't upgrade client connection")
 		return
 	}
@@ -275,25 +331,19 @@ func (w *webSocketProxy) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	relayCtx, cancelRelay := context.WithCancel(r.Context())
 	defer cancelRelay()
 
-	session := &wsSession{
-		client:      clientConn,
-		backend:     backendConn,
-		cancelRelay: cancelRelay,
-		done:        make(chan struct{}),
-	}
-	if !w.sessions.register(session) {
-		// Shutdown raced with Accept; close gracefully with 1001 GoingAway immediately.
-		_ = clientConn.Close(websocket.StatusGoingAway, wsShutdownCloseReason)
-		_ = backendConn.Close(websocket.StatusGoingAway, wsShutdownCloseReason)
+	session := newWSSession(clientConn, backendConn, cancelRelay)
+	promoted, shutdownCtx, handshakeTimeout := w.sessions.promoteAccepted(session)
+	if !promoted {
+		// Shutdown raced with Accept; r.wg is already held so Shutdown waits
+		// for 1001 GoingAway to flush before exiting.
+		session.gracefulClose(shutdownCtx, handshakeTimeout)
+		w.sessions.abortAccept()
 		if w.outcomeObserver != nil {
 			w.outcomeObserver("upstream_response")
 		}
 		return
 	}
-	defer func() {
-		close(session.done)
-		w.sessions.unregister(session)
-	}()
+	defer w.sessions.unregister(session)
 
 	err := relayFrames(relayCtx, clientConn, backendConn, session)
 	if w.outcomeObserver != nil {
@@ -392,6 +442,11 @@ func relayFrames(ctx context.Context, client, backend *websocket.Conn, session *
 	go func() { errCh <- copyMessages(ctx, backend, client) }()
 
 	firstErr := <-errCh
+	if session.isClosing() {
+		// Wait for gracefulClose to finish emitting 1001 GoingAway (or time out)
+		// before CloseNow can preempt the close handshake.
+		<-session.closeDone
+	}
 	// Closing both connections unblocks the remaining pump's Read.
 	_ = client.CloseNow()
 	_ = backend.CloseNow()
