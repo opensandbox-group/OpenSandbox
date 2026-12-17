@@ -168,7 +168,7 @@ class SandboxPoolAsync:
         self._pool_connection_config: ConnectionConfig | None = None
         self._pool_transport_owner: ConnectionConfig | None = None
         self._warmup_tasks: set[asyncio.Task[None]] = set()
-        self._cleanup_tasks: set[asyncio.Task[object]] = set()
+        self._cleanup_tasks: set[asyncio.Task[None]] = set()
         self._run_generation = 0
         self._leader_epoch = 0
         self._primary_owned = False
@@ -558,7 +558,9 @@ class SandboxPoolAsync:
                 await self._close_provider()
                 return
             self._lifecycle_state = PoolLifecycleState.DRAINING
-            await self._stop_scheduler_only()
+            # DRAINING prevents new ticks. The current tick counts as in-flight:
+            # Redis may already have removed IDs whose reply is still pending.
+            # Drain the whole tick, including its deletes, under the same deadline.
         drained = await self._await_in_flight_drain(self._config.drain_timeout)
         if not drained:
             logger.warning(
@@ -569,6 +571,7 @@ class SandboxPoolAsync:
                 # A start() installed a newer run while this shutdown was
                 # draining; the new run owns the tasks and the terminal state.
                 return
+            await self._stop_scheduler_only()
             self._accept_warmup_commits = False
             await self._stop_reconcile(
                 wait_for_warmup=False, run_generation=run_generation
@@ -596,7 +599,7 @@ class SandboxPoolAsync:
                 return
             except (asyncio.TimeoutError, TimeoutError):
                 pass
-        while not stop_event.is_set():
+        while not stop_event.is_set() and stop_event is self._stop_event:
             await self._run_reconcile_tick()
             try:
                 await asyncio.wait_for(
@@ -643,6 +646,8 @@ class SandboxPoolAsync:
                 await self._end_operation()
 
     def _submit_warmups(self, count: int) -> None:
+        if self._lifecycle_state != PoolLifecycleState.RUNNING:
+            return
         generation = self._run_generation
         leader_epoch = self._leader_epoch
         for _ in range(count):
@@ -1203,16 +1208,12 @@ class SandboxPoolAsync:
         self._pool_transport_owner = owner
         self._pool_connection_config = shared
 
-    def _track_cleanup_task(self, task: asyncio.Task[object]) -> None:
-        self._cleanup_tasks.add(task)
-        task.add_done_callback(self._cleanup_tasks.discard)
-
     async def _discard_sandbox_callback(self, sandbox_id: str) -> None:
-        # The reconciler already removed this ID from the store. Cancelling the
-        # scheduler must leave the DELETE available for graceful shutdown to drain.
-        task = asyncio.create_task(self._kill_sandbox_best_effort(sandbox_id))
-        self._track_cleanup_task(task)
-        await asyncio.shield(task)
+        """``Callable[[str], Awaitable[None]]`` adapter for the reconciler's
+        ``on_discard_sandbox`` hook. Drops the bool return value of
+        :meth:`_kill_sandbox_best_effort`.
+        """
+        await self._kill_sandbox_best_effort(sandbox_id)
 
     async def _kill_sandbox_best_effort(self, sandbox_id: str) -> bool:
         """Best-effort kill a sandbox via the pool's manager.
@@ -1256,7 +1257,8 @@ class SandboxPoolAsync:
             )
             await self._kill_discarded_alive(pool_name, sandbox_ids, source)
             return
-        self._track_cleanup_task(task)
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._cleanup_tasks.discard)
 
     async def _kill_discarded_alive(
         self,
