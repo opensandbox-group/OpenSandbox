@@ -100,3 +100,25 @@ test("ConnectionConfig debug fetch redacts X-EXECD-ACCESS-TOKEN in logs", async 
   assert.ok(combined.includes('"***"'), "debug log must redact X-EXECD-ACCESS-TOKEN");
   assert.ok(combined.includes("visible"), "debug log must preserve non-sensitive headers");
 });
+
+test("ConnectionConfig infers data-plane protocol from domain scheme unless explicitly overridden", () => {
+  const inferred = new ConnectionConfig({
+    domain: "HTTPS://api.opensandbox.test",
+  });
+  assert.equal(inferred.protocol, "https");
+  assert.equal(inferred.getBaseUrl(), "https://api.opensandbox.test/v1");
+
+  const overridden = new ConnectionConfig({
+    domain: "https://api.opensandbox.test",
+    protocol: "http",
+  });
+  assert.equal(overridden.protocol, "http");
+  assert.equal(overridden.getBaseUrl(), "https://api.opensandbox.test/v1");
+  const withTransport = overridden.withTransportIfMissing();
+  try {
+    assert.equal(withTransport.protocol, "http");
+    assert.equal(withTransport.getBaseUrl(), "https://api.opensandbox.test/v1");
+  } finally {
+    void withTransport.closeTransport();
+  }
+});

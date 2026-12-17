@@ -16,6 +16,7 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using OpenSandbox.Core;
+using OpenSandbox.Internal;
 
 namespace OpenSandbox.Adapters;
 
@@ -47,7 +48,7 @@ internal static class SseParser
     {
         if (!response.IsSuccessStatusCode)
         {
-            var text = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            var text = await HttpClientWrapper.ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
             var requestId = response.Headers.TryGetValues(Constants.RequestIdHeader, out var values)
                 ? values.FirstOrDefault()
                 : null;
@@ -60,13 +61,21 @@ internal static class SseParser
             {
                 try
                 {
-                    parsed = JsonSerializer.Deserialize<Dictionary<string, object>>(text, JsonOptions);
-                    if (parsed is Dictionary<string, object> dict)
+                    var dict = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(text, JsonOptions);
+                    if (dict != null)
                     {
-                        if (dict.TryGetValue("message", out var msg))
-                            errorMessage = msg?.ToString();
-                        if (dict.TryGetValue("code", out var code))
-                            errorCode = code?.ToString();
+                        parsed = dict;
+                        if (dict.TryGetValue("message", out var msg) && msg.ValueKind == JsonValueKind.String)
+                            errorMessage = msg.GetString();
+                        if (dict.TryGetValue("error", out var err) && err.ValueKind == JsonValueKind.Object)
+                        {
+                            if (err.TryGetProperty("message", out var errMsg) && errMsg.ValueKind == JsonValueKind.String)
+                                errorMessage ??= errMsg.GetString();
+                            if (err.TryGetProperty("code", out var errCode) && errCode.ValueKind == JsonValueKind.String)
+                                errorCode = errCode.GetString();
+                        }
+                        if (dict.TryGetValue("code", out var code) && code.ValueKind == JsonValueKind.String)
+                            errorCode ??= code.GetString();
                     }
                 }
                 catch
@@ -87,17 +96,28 @@ internal static class SseParser
                 error: new SandboxError(sandboxErrorCode, errorMessage ?? message));
         }
 
-        var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+        using var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
         using var reader = new StreamReader(stream, Encoding.UTF8);
+#if !NET7_0_OR_GREATER
+        using var registration = cancellationToken.Register(stream.Dispose);
+#endif
 
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            string? line;
 #if NET7_0_OR_GREATER
-            var line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+            line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
 #else
-            var line = await reader.ReadLineAsync().ConfigureAwait(false);
+            try
+            {
+                line = await reader.ReadLineAsync().ConfigureAwait(false);
+            }
+            catch (Exception) when (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(cancellationToken);
+            }
 #endif
             if (line == null)
                 break;

@@ -97,19 +97,20 @@ class AsyncRedisPoolStateStore:
     async def put_idle(self, pool_name: str, sandbox_id: str) -> None:
         if not sandbox_id or not sandbox_id.strip():
             raise ValueError("sandbox_id must not be blank")
-        ttl_millis = max(1, _millis(await self._resolve_idle_ttl(pool_name)))
+        default_ttl_millis = max(1, _millis(self._default_idle_ttl))
         await self._execute(
             "put_idle",
             pool_name,
             lambda: self._eval_fenced_write(
                 pool_name,
-                3,
+                4,
                 RedisPoolStateStore._PUT_IDLE_SCRIPT,
                 self._idle_list_key(pool_name),
                 self._idle_expires_key(pool_name),
                 self._destroy_state_key(pool_name),
+                self._idle_ttl_key(pool_name),
                 sandbox_id,
-                str(ttl_millis),
+                str(default_ttl_millis),
             ),
         )
 
@@ -117,14 +118,14 @@ class AsyncRedisPoolStateStore:
         await self._execute(
             "remove_idle",
             pool_name,
-            lambda: _gather_tuple(
-                cast(
-                    Awaitable[Any],
-                    self._redis.hdel(self._idle_expires_key(pool_name), sandbox_id),
-                ),
-                cast(
-                    Awaitable[Any],
-                    self._redis.lrem(self._idle_list_key(pool_name), 0, sandbox_id),
+            lambda: cast(
+                Awaitable[Any],
+                self._redis.eval(
+                    RedisPoolStateStore._REMOVE_IDLE_SCRIPT,
+                    2,
+                    self._idle_list_key(pool_name),
+                    self._idle_expires_key(pool_name),
+                    sandbox_id,
                 ),
             ),
         )
@@ -380,23 +381,23 @@ class AsyncRedisPoolStateStore:
         if tombstone_ttl is not None and tombstone_ttl.total_seconds() <= 0:
             raise ValueError("tombstone_ttl must be positive")
 
-        async def op() -> None:
-            if tombstone_ttl is None:
-                await self._redis.set(
+        px = 0 if tombstone_ttl is None else max(1, _millis(tombstone_ttl))
+        await self._execute(
+            "mark_destroyed",
+            pool_name,
+            lambda: cast(
+                Awaitable[Any],
+                self._redis.eval(
+                    RedisPoolStateStore._MARK_DESTROYED_SCRIPT,
+                    2,
                     self._destroy_state_key(pool_name),
+                    self._destroy_owner_key(pool_name),
                     PoolDestroyState.DESTROYED.value,
-                )
-                await self._redis.set(self._destroy_owner_key(pool_name), owner_id)
-            else:
-                px = max(1, _millis(tombstone_ttl))
-                await self._redis.set(
-                    self._destroy_state_key(pool_name),
-                    PoolDestroyState.DESTROYED.value,
-                    px=px,
-                )
-                await self._redis.set(self._destroy_owner_key(pool_name), owner_id, px=px)
-
-        await self._execute("mark_destroyed", pool_name, op)
+                    owner_id,
+                    str(px),
+                ),
+            ),
+        )
 
     async def _resolve_idle_ttl(self, pool_name: str) -> timedelta:
         value = await self._execute(
@@ -441,6 +442,8 @@ class AsyncRedisPoolStateStore:
         )
         if result == -1 or result == b"-1":
             state = await self.get_destroy_state(pool_name)
+            if state is PoolDestroyState.ACTIVE:
+                state = PoolDestroyState.DESTROYED
             raise PoolDestroyedException(
                 f"Pool namespace is {state.value}: pool_name={pool_name}"
             )

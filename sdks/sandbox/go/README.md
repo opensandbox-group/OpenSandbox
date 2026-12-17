@@ -2,10 +2,11 @@
 
 Go client library for the [OpenSandbox](https://github.com/opensandbox-group/OpenSandbox) API.
 
-Covers all three OpenAPI specs:
+Covers all four OpenAPI specs:
 - **Lifecycle** — Create, manage, and destroy sandbox instances
 - **Execd** — Execute commands, manage files, monitor metrics inside sandboxes
 - **Egress** — Inspect and mutate sandbox network policy at runtime
+- **Diagnostics** — Retrieve sandbox diagnostic context, events, and logs
 
 ## Installation
 
@@ -679,7 +680,7 @@ client := opensandbox.NewExecdClient(url, token,
 )
 ```
 
-SDK-created HTTP clients enforce NIST 2030 minimum TLS certificate strength by default (RSA >= 2048, EC >= 224, DSA P >= 2048/Q >= 224, hash >= 224). If you must interoperate with legacy endpoints, set `AllowWeakServerCertKeyLengths: true` in `TransportConfig`.
+SDK-created HTTP clients enforce NIST 2030 minimum TLS certificate strength by default (RSA >= 2048, EC >= 224, Ed25519, hash >= 224; DSA keys are rejected). If you must interoperate with legacy endpoints, set `AllowWeakServerCertKeyLengths: true` in `TransportConfig`.
 
 ## Error Handling
 

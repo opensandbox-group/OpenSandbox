@@ -101,6 +101,9 @@ jobs:
           - package_name: code-interpreter
             package_dir: sdks/code-interpreter/python
             coverage_target: src/code_interpreter
+          - package_name: mcp
+            package_dir: sdks/mcp/sandbox/python
+            coverage_target: src/opensandbox_mcp
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -125,6 +128,7 @@ jobs:
         working-directory: sdks/sandbox/python
         run: |
           uv run python scripts/generate_api.py
+          git diff --exit-code -- src/opensandbox/api
 
       - name: Run ruff
         working-directory: ${{ matrix.package_dir }}
@@ -193,6 +197,7 @@ jobs:
         working-directory: sdks
         run: |
           pnpm run build:js
+          git diff --exit-code -- sandbox/javascript/src/api
 
       - name: Run eslint
         working-directory: ${{ matrix.package_dir }}
@@ -207,8 +212,9 @@ jobs:
       - name: Run tests
         working-directory: ${{ matrix.package_dir }}
         run: |
+          set -o pipefail
           mkdir -p reports
-          node --test tests/*.test.mjs > reports/test-output.txt
+          node --test tests/*.test.mjs | tee reports/test-output.txt
 
       - name: Upload JavaScript reports
         if: always()
@@ -239,7 +245,7 @@ jobs:
       - name: Run quality checks and tests
         working-directory: sdks/sandbox/kotlin
         run: |
-          ./gradlew spotlessCheck :sandbox:test :code-interpreter:test
+          ./gradlew spotlessCheck :sandbox:test :code-interpreter:test :sandbox-pool-redis:test
 
       - name: Upload Kotlin reports
         if: always()
@@ -312,10 +318,14 @@ jobs:
             ${{ matrix.package_dir }}/TestResults/**
 
   go-sdk-quality:
-    name: Go SDK Quality And Tests
+    name: Go SDK Quality And Tests (${{ matrix.go_version }})
     needs: changes
     if: needs.changes.outputs.relevant == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        go_version: ["1.20", "1.26.11"]
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -323,7 +333,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version: "1.20"
+          go-version: ${{ matrix.go_version }}
           cache-dependency-path: sdks/sandbox/go/go.sum
 
       - name: Check gofmt
@@ -334,6 +344,11 @@ jobs:
             echo "$files"
             exit 1
           fi
+
+      - name: Build packages
+        working-directory: sdks/sandbox/go
+        run: |
+          go build ./...
 
       - name: Run go vet
         working-directory: sdks/sandbox/go
@@ -351,7 +366,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: go-sdk-reports
+          name: go-sdk-reports-${{ matrix.go_version }}
           path: |
             sdks/sandbox/go/reports/**
 

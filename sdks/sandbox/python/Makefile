@@ -1,4 +1,4 @@
-.PHONY: help install dev-install format lint type-check test test-cov clean docs build publish
+.PHONY: help install dev-install format lint type-check test test-cov clean build publish check ci generate-api clean-api
 
 # Default target
 help: ## Show this help message
@@ -8,12 +8,12 @@ help: ## Show this help message
 install: ## Install package dependencies
 	uv sync
 
-dev-install: generate-api ## Install package with development dependencies
+dev-install: ## Install package with development dependencies and regenerate API clients
 	uv sync --all-extras
+	$(MAKE) generate-api
 
-format: ## Format code with black and isort
-	uv run black .
-	uv run isort .
+format: ## Format code with ruff
+	uv run ruff format .
 
 lint: ## Run linting with ruff
 	uv run ruff check .
@@ -37,9 +37,6 @@ clean: ## Clean build artifacts
 	find . -type d -name __pycache__ -exec rm -rf {} +
 	find . -name "*.pyc" -delete
 
-docs: ## Generate documentation
-	cd docs && uv run sphinx-build -b html . _build/html
-
 build: generate-api ## Build package with API generation
 	uv build
 
@@ -47,9 +44,9 @@ publish: ## Publish to PyPI (requires authentication)
 	uv publish
 
 # Development workflow targets
-check: format lint type-check ## Run all code quality checks
+check: lint type-check ## Run all code quality checks
 
-ci: generate-api dev-install check test ## Run CI pipeline locally
+ci: dev-install check test ## Run CI pipeline locally
 
 generate-api: ## Generate API clients from OpenAPI specs (using openapi-python-client)
 	uv run python scripts/generate_api.py
@@ -58,10 +55,4 @@ clean-api: ## Clean generated API client code
 	rm -rf src/opensandbox/api/execd/
 	rm -rf src/opensandbox/api/egress/
 	rm -rf src/opensandbox/api/lifecycle/
-
-# Docker targets
-docker-build: ## Build Docker image for development
-	docker build -t opensandbox-python-dev .
-
-docker-test: ## Run tests in Docker container
-	docker run --rm -v $(PWD):/app opensandbox-python-dev make test
+	rm -rf src/opensandbox/api/diagnostic/

@@ -26,7 +26,7 @@ import (
 	"time"
 )
 
-const inflightWakeBudget = 40 * time.Millisecond
+const inflightWakeBudget = 100 * time.Millisecond
 
 // newInflightWakeServer answers the first request with a marked wake timeout
 // and hands every later request to next.
@@ -292,7 +292,7 @@ func TestWakeOverallDeadline_RejectsGenericBackoffBeyondBudget(t *testing.T) {
 				_, err = client.GetSandbox(ctx, "sandbox-1")
 			}
 			if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
-				t.Errorf("40ms wake budget did not bound the generic wait: elapsed %v", elapsed)
+				t.Errorf("%v wake budget did not bound the generic wait: elapsed %v", inflightWakeBudget, elapsed)
 			}
 			var apiErr *APIError
 			if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadGateway || apiErr.RequestID != "ordinary-failure" {

@@ -53,6 +53,9 @@ export { CommandsAdapter } from "./adapters/commandsAdapter.js";
 export { IsolatedSessionsAdapter } from "./adapters/isolatedSessionsAdapter.js";
 export { IsolatedFilesystemAdapter } from "./adapters/isolatedFilesystemAdapter.js";
 export { EndpointCache } from "./core/endpointCache.js";
+export { cloneConnectionConfig } from "./config/connection.js";
+export { throwOnOpenApiFetchError } from "./adapters/openapiError.js";
+export { parseJsonEventStream } from "./adapters/sse.js";
 
 // Cross-origin redirect protection helpers (advanced/testing).
 export {

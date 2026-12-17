@@ -91,7 +91,7 @@ jobs:
           uv lock --check
 
   js-lockfile:
-    name: pnpm-lock.yaml (tests/javascript)
+    name: pnpm-lock.yaml
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -108,7 +108,14 @@ jobs:
         with:
           node-version: "20"
           cache: "pnpm"
-          cache-dependency-path: tests/javascript/pnpm-lock.yaml
+          cache-dependency-path: |
+            sdks/pnpm-lock.yaml
+            tests/javascript/pnpm-lock.yaml
+
+      - name: Check pnpm-lock.yaml is in sync (sdks)
+        working-directory: sdks
+        run: |
+          pnpm install --frozen-lockfile --lockfile-only --ignore-scripts
 
       - name: Check pnpm-lock.yaml is in sync (tests/javascript)
         working-directory: tests/javascript

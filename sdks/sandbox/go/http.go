@@ -46,13 +46,14 @@ const streamResponseHeaderTimeout = 30 * time.Second
 
 // Client is the base HTTP client shared by LifecycleClient and EgressClient.
 type Client struct {
-	baseURL    string
-	apiKey     string
-	authHeader string
-	httpClient *http.Client
-	timeout    *time.Duration // stored separately, applied after all options
-	headers    map[string]string
-	retry      *RetryConfig
+	baseURL                  string
+	apiKey                   string
+	authHeader               string
+	protectedRedirectHeaders []string
+	httpClient               *http.Client
+	timeout                  *time.Duration // stored separately, applied after all options
+	headers                  map[string]string
+	retry                    *RetryConfig
 
 	// streamClient is a dedicated HTTP client for SSE streaming, created lazily.
 	// It disables connection pooling/keep-alive and has no overall request
@@ -70,12 +71,13 @@ type Client struct {
 func (c *Client) cloneWithBaseURL(baseURL string) *Client {
 	// Streaming state contains sync.Once and must never be copied from a live client.
 	cloned := &Client{
-		baseURL:    baseURL,
-		apiKey:     c.apiKey,
-		authHeader: c.authHeader,
-		httpClient: c.httpClient,
-		timeout:    c.timeout,
-		retry:      c.retry,
+		baseURL:                  baseURL,
+		apiKey:                   c.apiKey,
+		authHeader:               c.authHeader,
+		protectedRedirectHeaders: append([]string(nil), c.protectedRedirectHeaders...),
+		httpClient:               c.httpClient,
+		timeout:                  c.timeout,
+		retry:                    c.retry,
 	}
 	if c.headers != nil {
 		cloned.headers = make(map[string]string, len(c.headers))
@@ -206,6 +208,16 @@ func hasHeaderName(headers http.Header, name string) bool {
 	return ok
 }
 
+func withProtectedRedirectHeaders(names ...string) Option {
+	return func(cl *Client) {
+		for _, name := range names {
+			if name != "" {
+				cl.protectedRedirectHeaders = append(cl.protectedRedirectHeaders, name)
+			}
+		}
+	}
+}
+
 // WithAuthHeader overrides the default auth header name. Use this when the
 // server expects a different header (e.g. "X-API-Key" instead of
 // "OPEN-SANDBOX-API-KEY").
@@ -244,7 +256,8 @@ func NewClient(baseURL, apiKey, authHeader string, opts ...Option) *Client {
 	if c.httpClient.Transport == nil {
 		c.httpClient.Transport = DefaultTransport()
 	}
-	c.httpClient.CheckRedirect = protectedHeaderRedirectPolicy(c.httpClient.CheckRedirect, authHeader, c.authHeader)
+	extraProtected := append([]string{authHeader, c.authHeader}, c.protectedRedirectHeaders...)
+	c.httpClient.CheckRedirect = protectedHeaderRedirectPolicy(c.httpClient.CheckRedirect, extraProtected...)
 	// Apply deferred timeout after all options so it works regardless of
 	// WithHTTPClient ordering and guards against a nil httpClient.
 	if c.timeout != nil {
