@@ -390,6 +390,16 @@ class IncrementalTest(unittest.TestCase):
 
 
 class ComplexityTest(unittest.TestCase):
+    def test_counted_commit_reuses_prepared_selector_view(self):
+        import bench_subject_revision as bench
+
+        owner = bench.seed(1)
+        self.addCleanup(owner.close)
+        counts = bench.sample_operation(owner, "commit", bench.payload(1), epoch=2, count=True)
+        self.assertEqual(counts["publish_dispatch_calls"], 1)
+        entry = owner._entries[bench.target(0).subject_key]
+        self.assertIs(entry.registry._view, entry.receiver.active_selector_view(entry.snapshot.revision))
+
     def test_subject_operations_have_constant_entry_and_publication_counts(self):
         for n in (1, 256, 2048, 4096):
             with self.subTest(subjects=n):
