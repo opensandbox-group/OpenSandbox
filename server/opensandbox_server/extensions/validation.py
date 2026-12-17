@@ -115,7 +115,20 @@ def _validate_access_renew_extend_seconds(extensions: Dict[str, str]) -> None:
                 ),
             },
         )
-    n = int(s)
+    try:
+        n = int(s)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": SandboxErrorCodes.INVALID_PARAMETER,
+                "message": (
+                    f'Invalid extensions["{key}"]: must be between {ACCESS_RENEW_EXTEND_SECONDS_MIN} and '
+                    f"{ACCESS_RENEW_EXTEND_SECONDS_MAX} seconds (5 minutes to 24 hours inclusive). "
+                    "Prefer lifecycle.renewalPolicy."
+                ),
+            },
+        ) from exc
     if n < ACCESS_RENEW_EXTEND_SECONDS_MIN or n > ACCESS_RENEW_EXTEND_SECONDS_MAX:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -194,7 +207,10 @@ def validate_renew_policy_conflict(
     raw_str = str(raw).strip()
     if not _ASCII_DIGITS_RE.fullmatch(raw_str):
         return
-    legacy = int(raw_str)
+    try:
+        legacy = int(raw_str)
+    except ValueError:
+        return
     if legacy != declared:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

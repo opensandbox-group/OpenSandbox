@@ -209,8 +209,9 @@ Least-privilege workload rules shared by ClusterRole and namespace-scoped Role.
 
 {{/*
 Target workload namespaces for namespace-scoped RBAC (rbac.clusterScoped=false).
-Uses rbac.workloadNamespaces when provided; otherwise extracts [kubernetes].namespace
-from configToml or falls back to the release namespace.
+Uses rbac.workloadNamespaces when provided; otherwise scans configToml for
+[kubernetes].namespace (or root-level kubernetes.namespace) across standard TOML
+quoting/whitespace/comment forms, or falls back to the release namespace.
 */}}
 {{- define "opensandbox-server.workloadNamespaces" -}}
 {{- $rbac := .Values.rbac | default dict -}}
@@ -219,11 +220,39 @@ from configToml or falls back to the release namespace.
 {{- uniq $explicit | toJson -}}
 {{- else -}}
 {{- $toml := .Values.configToml | default "" -}}
-{{- $match := regexFind "(?m)^\\[kubernetes\\][\\s\\S]*?^[[:space:]]*namespace[[:space:]]*=[[:space:]]*\"([^\"]+)\"" $toml -}}
-{{- if $match -}}
-{{- $nsLine := regexFind "^[[:space:]]*namespace[[:space:]]*=[[:space:]]*\"([^\"]+)\"" (regexFind "(?m)^[[:space:]]*namespace[[:space:]]*=[[:space:]]*\"([^\"]+)\"" $match) -}}
-{{- $ns := regexReplaceAll "^[[:space:]]*namespace[[:space:]]*=[[:space:]]*\"([^\"]+)\"$" $nsLine "${1}" -}}
-{{- list $ns | toJson -}}
+{{- $section := "" -}}
+{{- $resolvedNs := "" -}}
+{{- $hasNsAssignment := false -}}
+{{- range $rawLine := splitList "\n" $toml -}}
+{{- $line := trimSuffix "\r" $rawLine -}}
+{{- if not (regexMatch "^[[:space:]]*(#.*)?$" $line) -}}
+{{- if regexMatch "^[[:space:]]*\\[\\[?[[:space:]]*[^\\]]+[[:space:]]*\\]\\]?[[:space:]]*(#.*)?$" $line -}}
+{{- $hdr := regexReplaceAll "^[[:space:]]*\\[\\[?[[:space:]]*([^\\]]+?)[[:space:]]*\\]\\]?[[:space:]]*(#.*)?$" $line "${1}" | trim -}}
+{{- $hdr = regexReplaceAll "^[\"']([^\"']+)[\"']$" $hdr "${1}" -}}
+{{- $section = $hdr -}}
+{{- else -}}
+{{- $rhs := "" -}}
+{{- if and (eq $section "kubernetes") (regexMatch "^[[:space:]]*([\"']namespace[\"']|namespace)[[:space:]]*=" $line) -}}
+{{- $hasNsAssignment = true -}}
+{{- $rhs = regexReplaceAll "^[[:space:]]*(?:[\"']namespace[\"']|namespace)[[:space:]]*=[[:space:]]*(.*)$" $line "${1}" | trim -}}
+{{- else if and (eq $section "") (regexMatch "^[[:space:]]*([\"']kubernetes[\"']|kubernetes)[[:space:]]*\\.[[:space:]]*([\"']namespace[\"']|namespace)[[:space:]]*=" $line) -}}
+{{- $hasNsAssignment = true -}}
+{{- $rhs = regexReplaceAll "^[[:space:]]*(?:[\"']kubernetes[\"']|kubernetes)[[:space:]]*\\.[[:space:]]*(?:[\"']namespace[\"']|namespace)[[:space:]]*=[[:space:]]*(.*)$" $line "${1}" | trim -}}
+{{- end -}}
+{{- if ne $rhs "" -}}
+{{- if regexMatch "^\"([^\"\\\\]*)\"[[:space:]]*(#.*)?$" $rhs -}}
+{{- $resolvedNs = regexReplaceAll "^\"([^\"\\\\]*)\"[[:space:]]*(#.*)?$" $rhs "${1}" | trim -}}
+{{- else if regexMatch "^'([^']*)'[[:space:]]*(#.*)?$" $rhs -}}
+{{- $resolvedNs = regexReplaceAll "^'([^']*)'[[:space:]]*(#.*)?$" $rhs "${1}" | trim -}}
+{{- else -}}
+{{- fail "rbac.workloadNamespaces must be set explicitly when [kubernetes].namespace in configToml uses escapes, inline tables, or multi-line strings" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if and $hasNsAssignment (ne $resolvedNs "") -}}
+{{- list $resolvedNs | toJson -}}
 {{- else -}}
 {{- list (include "opensandbox-server.namespace" .) | toJson -}}
 {{- end -}}
@@ -241,7 +270,7 @@ If configToml already defines an [ingress] section:
 {{- if and .Values.server.gateway.secureAccess.keys .Values.server.gateway.secureAccess.existingSecret }}
 {{- fail "server.gateway.secureAccess: set either keys or existingSecret, not both" }}
 {{- end }}
-{{- $hasIngressSection := regexMatch "(?m)^[[:space:]]*\\[ingress(\\.|\\])" (.Values.configToml | default "") -}}
+{{- $hasIngressSection := regexMatch "(?m)^[[:space:]]*(\\[[[:space:]]*[\"']?ingress([[:space:]]*\\.|[\"']?[[:space:]]*\\])|[\"']?ingress[\"']?[[:space:]]*\\.)" (.Values.configToml | default "") -}}
 {{- if and .Values.server.gateway.enabled $hasIngressSection }}
 {{- fail "configToml already defines an [ingress] section; remove [ingress] from configToml when server.gateway.enabled=true, or set server.gateway.enabled=false" }}
 {{- end }}

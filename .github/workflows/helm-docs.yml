@@ -158,6 +158,22 @@ jobs:
           fi
           grep -Eq '^  namespace: opensandbox$' <<<"$namespaced_server"
 
+          single_quote_toml=$'[runtime]\ntype = "kubernetes"\nexecd_image = "execd:dev"\n\n  [ kubernetes ] # indented header\n  namespace = '\''tenant-single-quote'\'' # trailing comment\n\n[other]\nnamespace = "ignored-other-section"\n'
+          single_quote_rendered="$(helm template opensandbox-server manifests/charts/server \
+            --set rbac.clusterScoped=false \
+            --set-string "configToml=${single_quote_toml}")"
+          grep -Eq '^  namespace: tenant-single-quote$' <<<"$single_quote_rendered"
+          if grep -Eq '^  namespace: ignored-other-section$' <<<"$single_quote_rendered"; then
+            echo "::error::Namespace from non-[kubernetes] table leaked into RBAC Role"
+            exit 1
+          fi
+
+          dotted_ns_toml=$'kubernetes.namespace = '\''tenant-dotted'\''\n[runtime]\ntype = "kubernetes"\nexecd_image = "execd:dev"\n'
+          dotted_ns_rendered="$(helm template opensandbox-server manifests/charts/server \
+            --set rbac.clusterScoped=false \
+            --set-string "configToml=${dotted_ns_toml}")"
+          grep -Eq '^  namespace: tenant-dotted$' <<<"$dotted_ns_rendered"
+
           toml_with_ingress=$'[runtime]\ntype = "kubernetes"\nexecd_image = "execd:dev"\n\n[ingress]\nmode = "direct"\n'
           custom_ingress="$(helm template opensandbox-server manifests/charts/server \
             --set-string "configToml=${toml_with_ingress}")"
