@@ -116,6 +116,7 @@ Always:
 
 - For spec-driven changes, regenerate affected SDK code, update handwritten layers, then run affected language checks.
 - For MCP changes, keep tool schemas, client setup docs, and sandbox SDK dependency behavior aligned.
+- Keep `@alibaba-group/opensandbox` and `@alibaba-group/opensandbox-code-interpreter` versions in lockstep when changing `@alibaba-group/opensandbox/internal`.
 - Add a regression test for every bug fix.
 - Prefer tests for request mapping, response conversion, error mapping, streaming behavior, and resource cleanup.
 - Keep package-local validation fast before widening to multi-language verification.

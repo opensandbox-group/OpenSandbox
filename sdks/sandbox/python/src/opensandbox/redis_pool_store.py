@@ -504,19 +504,6 @@ return 1
             ),
         )
 
-    def _resolve_idle_ttl(self, pool_name: str) -> timedelta:
-        value = self._execute(
-            "resolve_idle_ttl",
-            pool_name,
-            lambda: self._redis.get(self._idle_ttl_key(pool_name)),
-        )
-        if value is None:
-            return self._default_idle_ttl
-        try:
-            return timedelta(milliseconds=max(1, int(_decode(value))))
-        except ValueError:
-            return self._default_idle_ttl
-
     def _idle_list_key(self, pool_name: str) -> str:
         return self._pool_key(pool_name, "idle:list")
 

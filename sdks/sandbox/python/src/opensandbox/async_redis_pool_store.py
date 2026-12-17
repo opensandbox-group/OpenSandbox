@@ -399,19 +399,6 @@ class AsyncRedisPoolStateStore:
             ),
         )
 
-    async def _resolve_idle_ttl(self, pool_name: str) -> timedelta:
-        value = await self._execute(
-            "resolve_idle_ttl",
-            pool_name,
-            lambda: self._redis.get(self._idle_ttl_key(pool_name)),
-        )
-        if value is None:
-            return self._default_idle_ttl
-        try:
-            return timedelta(milliseconds=max(1, int(_decode(value))))
-        except ValueError:
-            return self._default_idle_ttl
-
     def _idle_list_key(self, pool_name: str) -> str:
         return self._pool_key(pool_name, "idle:list")
 
@@ -467,12 +454,6 @@ class AsyncRedisPoolStateStore:
                 f"Redis pool state store operation failed: operation={operation} pool_name={pool_name}",
                 exc,
             ) from exc
-
-
-async def _gather_tuple(*awaitables: Awaitable[Any]) -> tuple[Any, ...]:
-    import asyncio
-
-    return tuple(await asyncio.gather(*awaitables))
 
 
 def _validate_async_redis_client(redis: Any) -> None:

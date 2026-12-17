@@ -627,11 +627,7 @@ export function cloneConnectionConfig(
   overrides: Partial<ConnectionConfigOptions> = {},
 ): ConnectionConfig {
   const clonedHeaders = { ...config.headers };
-  if (
-    overrides.headers === undefined &&
-    "apiKey" in overrides &&
-    !config._hasExplicitApiKeyHeader
-  ) {
+  if (overrides.headers === undefined && !config._hasExplicitApiKeyHeader) {
     for (const key of Object.keys(clonedHeaders)) {
       if (key.toLowerCase() === "open-sandbox-api-key") {
         delete clonedHeaders[key];

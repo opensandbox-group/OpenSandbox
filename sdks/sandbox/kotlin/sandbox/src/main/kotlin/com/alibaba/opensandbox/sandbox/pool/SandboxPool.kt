@@ -2374,24 +2374,35 @@ class SandboxPool internal constructor(
         releasePrimaryLockBestEffort(run)
     }
 
-    @Synchronized
     private fun stopAfterNamespaceDestroyed() {
-        if (!lifecycleState.compareAndSet(LifecycleState.RUNNING, LifecycleState.STOPPED)) return
-        val run = currentRun
-        run?.warmupSubmissionsOpen?.set(false)
-        retireRun(run)
-        reconcileTask?.cancel(false)
-        reconcileTask = null
-        primaryHeartbeatTask?.cancel(false)
-        primaryHeartbeatTask = null
-        warmupDispatcher?.shutdownNow()
-        warmupDispatcher = null
-        createExecutor?.let { completeDroppedTasks(it.shutdownNow()) }
-        createExecutor = null
-        warmupExecutor?.let { completeDroppedTasks(it.shutdownNow()) }
-        warmupExecutor = null
-        scheduler?.shutdown()
-        scheduler = null
+        if (lifecycleState.get() != LifecycleState.RUNNING) return
+        val run: RunContext?
+        val disp: ExecutorService?
+        val createExec: ExecutorService?
+        val warmupExec: ExecutorService?
+        val sched: ScheduledExecutorService?
+        synchronized(this) {
+            if (!lifecycleState.compareAndSet(LifecycleState.RUNNING, LifecycleState.STOPPED)) return
+            run = currentRun
+            run?.warmupSubmissionsOpen?.set(false)
+            retireRun(run)
+            reconcileTask?.cancel(false)
+            reconcileTask = null
+            primaryHeartbeatTask?.cancel(false)
+            primaryHeartbeatTask = null
+            disp = warmupDispatcher
+            warmupDispatcher = null
+            createExec = createExecutor
+            createExecutor = null
+            warmupExec = warmupExecutor
+            warmupExecutor = null
+            sched = scheduler
+            scheduler = null
+        }
+        disp?.shutdownNow()
+        createExec?.let { completeDroppedTasks(it.shutdownNow()) }
+        warmupExec?.let { completeDroppedTasks(it.shutdownNow()) }
+        sched?.shutdown()
         releasePrimaryLockBestEffort(run)
         closeProvider()
     }
@@ -2679,6 +2690,7 @@ class SandboxPool internal constructor(
             return this
         }
 
+        @JvmOverloads
         fun acquireSkipHealthCheck(acquireSkipHealthCheck: Boolean = true): Builder {
             configBuilder.acquireSkipHealthCheck(acquireSkipHealthCheck)
             return this
@@ -2724,6 +2736,7 @@ class SandboxPool internal constructor(
             return this
         }
 
+        @JvmOverloads
         fun warmupSkipHealthCheck(warmupSkipHealthCheck: Boolean = true): Builder {
             configBuilder.warmupSkipHealthCheck(warmupSkipHealthCheck)
             return this

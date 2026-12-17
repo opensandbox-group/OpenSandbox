@@ -281,7 +281,7 @@ class ConnectionConfig(BaseModel):
         """Get the full base URL for API requests."""
         # Ignore a trailing "/" or "/v1" like the other SDKs, so the version
         # prefix is never doubled ("//v1", "/v1/v1").
-        domain = self.get_domain().rstrip("/")
+        domain = self.get_domain().strip().rstrip("/")
         version_suffix = f"/{self._API_VERSION}"
         if domain.endswith(version_suffix):
             domain = domain[: -len(version_suffix)]
