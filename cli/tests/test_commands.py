@@ -1052,6 +1052,7 @@ class TestTemplateCommands:
             ({"warmup_seconds": False, "warmupSeconds": "30"}, 30),
             ({"warmupSeconds": None, "warmup_seconds": 30}, None),
             ({"warmupSeconds": 0, "warmup_seconds": -1}, 0),
+            ({"warmupSeconds": 30, "warmup_seconds": "abc"}, 30),
         ],
     )
     def test_create_from_file_preserves_readiness(
