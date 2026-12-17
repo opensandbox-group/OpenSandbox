@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -78,6 +79,7 @@ type Proxy struct {
 	fastPathWebSocketClient   *http.Client
 	fastPathWebSocketOnce     sync.Once
 	websocketMessageSizeLimit int64
+	wsSessions                *wsSessionRegistry
 }
 
 func NewProxy(sandboxProvider sandbox.Provider, mode Mode, renewIntentPublisher renewintent.Publisher, secure *signature.Verifier, scope *routescope.Verifier, opts ...Option) *Proxy {
@@ -116,7 +118,17 @@ func NewProxy(sandboxProvider sandbox.Provider, mode Mode, renewIntentPublisher 
 		grpcTransport:             grpcTransport,
 		websocketClient:           websocketClient,
 		websocketMessageSizeLimit: options.webSocketMessageSizeLimit,
+		wsSessions:                newWSSessionRegistry(),
 	}
+}
+
+// Shutdown drains active hijacked WebSocket sessions by sending a 1001 GoingAway
+// close frame and waiting for sessions to exit within ctx's deadline.
+func (p *Proxy) Shutdown(ctx context.Context) error {
+	if p == nil || p.wsSessions == nil {
+		return nil
+	}
+	return p.wsSessions.shutdown(ctx)
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -439,6 +451,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, target sandbox.End
 		websocketProxy.outcomeObserver = recordOutcome
 		websocketProxy.httpClient = websocketClient
 		websocketProxy.messageSizeLimit = p.websocketMessageSizeLimit
+		websocketProxy.sessions = p.wsSessions
 		websocketProxy.ServeHTTP(w, r)
 	} else {
 		if r.URL.Scheme == "" {
