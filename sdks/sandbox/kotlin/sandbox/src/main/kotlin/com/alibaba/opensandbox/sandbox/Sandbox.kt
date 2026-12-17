@@ -592,6 +592,7 @@ class Sandbox internal constructor(
             connectionConfig: ConnectionConfig,
             healthCheck: ((Sandbox) -> Boolean)? = null,
             resumeTimeout: Duration,
+            timeout: Duration?,
             healthCheckPollingInterval: Duration,
             skipHealthCheck: Boolean,
         ): Sandbox {
@@ -603,7 +604,11 @@ class Sandbox internal constructor(
                 healthCheckPollingInterval = healthCheckPollingInterval,
                 skipHealthCheck = skipHealthCheck,
             ) { sandboxService ->
-                sandboxService.resumeSandbox(sandboxId)
+                if (timeout == null) {
+                    sandboxService.resumeSandbox(sandboxId)
+                } else {
+                    sandboxService.resumeSandbox(sandboxId, timeout)
+                }
                 InitializationResult.ExistingSandbox(sandboxId)
             }
         }
@@ -1691,6 +1696,7 @@ class Sandbox internal constructor(
          * Max time to wait for the sandbox to become ready after resuming
          */
         private var resumeTimeout: Duration = Duration.ofSeconds(30)
+        private var timeout: Duration? = null
 
         /**
          * Polling interval for readiness/health check while waiting for resume
@@ -1729,6 +1735,12 @@ class Sandbox internal constructor(
          */
         fun connectionConfig(connectionConfig: ConnectionConfig): Resumer {
             this.connectionConfig = connectionConfig
+            return this
+        }
+
+        /** Set the new Fast Sandbox lifetime, separate from [resumeTimeout]. */
+        fun timeout(timeout: Duration): Resumer {
+            this.timeout = timeout
             return this
         }
 
@@ -1786,6 +1798,7 @@ class Sandbox internal constructor(
                 connectionConfig = connectionConfig ?: ConnectionConfig.builder().build(),
                 healthCheck = healthCheck,
                 resumeTimeout = resumeTimeout,
+                timeout = timeout,
                 healthCheckPollingInterval = healthCheckPollingInterval,
                 skipHealthCheck = skipHealthCheck,
             )

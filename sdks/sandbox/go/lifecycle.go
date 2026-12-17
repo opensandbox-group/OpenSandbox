@@ -400,7 +400,19 @@ func (c *LifecycleClient) PauseSandbox(ctx context.Context, id string) error {
 
 // ResumeSandbox resumes a paused sandbox.
 func (c *LifecycleClient) ResumeSandbox(ctx context.Context, id string) error {
-	if err := c.doRequest(ctx, "POST", "/sandboxes/"+url.PathEscape(id)+"/resume", nil, nil); err != nil {
+	return c.resumeSandbox(ctx, id, nil)
+}
+
+// ResumeSandboxWithTimeout sets a new Fast Sandbox lifetime on resume.
+func (c *LifecycleClient) ResumeSandboxWithTimeout(ctx context.Context, id string, timeout time.Duration) error {
+	if timeout <= 0 || timeout%time.Second != 0 {
+		return fmt.Errorf("opensandbox: resume lifetime must be a positive whole number of seconds")
+	}
+	return c.resumeSandbox(ctx, id, map[string]int64{"timeout": int64(timeout / time.Second)})
+}
+
+func (c *LifecycleClient) resumeSandbox(ctx context.Context, id string, body any) error {
+	if err := c.doRequest(ctx, "POST", "/sandboxes/"+url.PathEscape(id)+"/resume", body, nil); err != nil {
 		return err
 	}
 	if c.cache != nil {

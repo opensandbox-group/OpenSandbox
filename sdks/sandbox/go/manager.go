@@ -63,6 +63,11 @@ func (m *SandboxManager) ResumeSandbox(ctx context.Context, sandboxID string) er
 	return m.lifecycle.ResumeSandbox(ctx, sandboxID)
 }
 
+// ResumeSandboxWithTimeout resumes a Fast Sandbox with a new lifetime.
+func (m *SandboxManager) ResumeSandboxWithTimeout(ctx context.Context, sandboxID string, timeout time.Duration) error {
+	return m.lifecycle.ResumeSandboxWithTimeout(ctx, sandboxID, timeout)
+}
+
 // RenewSandbox extends a sandbox's expiration by the given duration from now.
 func (m *SandboxManager) RenewSandbox(ctx context.Context, sandboxID string, duration time.Duration) (*RenewExpirationResponse, error) {
 	return m.lifecycle.RenewExpiration(ctx, sandboxID, time.Now().Add(duration))
