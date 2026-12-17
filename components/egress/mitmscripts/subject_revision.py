@@ -259,6 +259,13 @@ class SubjectRevisionOwner:
     def control_generation(self) -> str:
         return self._control
 
+    def occupied_tls_slots(self) -> int:
+        accounting = self._accounting
+        if accounting is None:
+            return 0
+        with accounting._lock:
+            return accounting.occupied
+
     def attach_teardown(self, runtime: Any) -> None:
         """Admission-only: wire the transport runtime before IPC is served."""
         with self._operation_lock:

@@ -19,7 +19,9 @@ package web
 import (
 	"context"
 	"errors"
+	goflag "flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -31,11 +33,15 @@ import (
 	"github.com/gin-gonic/gin"
 	"golang.org/x/sys/unix"
 
+	"github.com/alibaba/opensandbox/execd/pkg/flag"
 	"github.com/alibaba/opensandbox/execd/pkg/runtime"
+	"github.com/alibaba/opensandbox/execd/pkg/web/controller"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
-func serveFilesystemIdentity(c *gin.Context, uid, gid uint32) {
+// serveFilesystemIdentity proxies the request to a worker running as
+// uid/gid, started with workerArgs after the identity.
+func serveFilesystemIdentity(c *gin.Context, uid, gid uint32, workerArgs ...string) {
 	fail := func(err error) {
 		c.JSON(http.StatusServiceUnavailable, model.ErrorResponse{
 			Code: "FILESYSTEM_IDENTITY_UNAVAILABLE", Message: err.Error(),
@@ -58,7 +64,8 @@ func serveFilesystemIdentity(c *gin.Context, uid, gid uint32) {
 	defer conn.Close()
 	// Re-exec the currently running inode, rather than resolving an executable
 	// through a workload-controlled PATH or a replaceable filesystem path.
-	cmd := exec.Command("/proc/self/exe", FilesystemWorkerArg, c.Param("uid"), c.Param("gid"))
+	args := append([]string{FilesystemWorkerArg, c.Param("uid"), c.Param("gid")}, workerArgs...)
+	cmd := exec.Command("/proc/self/exe", args...)
 	cmd.ExtraFiles = []*os.File{child}
 	cmd.Stderr = os.Stderr
 	stop, err := runtime.StartFilesystemWorker(cmd, uid, gid)
@@ -100,7 +107,7 @@ func serveFilesystemIdentity(c *gin.Context, uid, gid uint32) {
 // RunFilesystemWorker serves one HTTP request over inherited socket fd 3.
 // There is no listening network endpoint and no command/proxy route.
 func RunFilesystemWorker() error {
-	if len(os.Args) != 4 {
+	if len(os.Args) < 4 {
 		return fmt.Errorf("invalid filesystem worker arguments")
 	}
 	uid, err := parseFilesystemID(os.Args[2])
@@ -109,6 +116,9 @@ func RunFilesystemWorker() error {
 	}
 	gid, err := parseFilesystemID(os.Args[3])
 	if err != nil {
+		return err
+	}
+	if err := applyWorkerWatchLimits(os.Args[4:]); err != nil {
 		return err
 	}
 	if uint32(os.Getuid()) != uid || uint32(os.Geteuid()) != uid ||
@@ -142,11 +152,35 @@ func RunFilesystemWorker() error {
 	router := gin.New()
 	router.Use(gin.Recovery())
 	registerFilesystemRoutes(router.Group(""))
+	router.GET("/files/watch", func(ctx *gin.Context) {
+		// The parent checked access when it admitted the stream and ends it
+		// when access changes.
+		controller.NewFilesystemController(ctx).WatchFiles(nil)
+	})
 	server := &http.Server{Handler: router}
 	server.SetKeepAlivesEnabled(false)
 	if err := server.Serve(listener); err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
+	return nil
+}
+
+// applyWorkerWatchLimits sets the watch limits the parent passed for the one
+// watch this worker serves. Without them, watches stay disabled.
+func applyWorkerWatchLimits(args []string) error {
+	flags := goflag.NewFlagSet(FilesystemWorkerArg, goflag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.IntVar(&flag.WatchMaxDirectories, workerWatchMaxDirectoriesFlag, 0, "")
+	flags.IntVar(&flag.WatchQueueSize, workerWatchQueueSizeFlag, 0, "")
+	if err := flags.Parse(args); err != nil || flags.NArg() > 0 {
+		return fmt.Errorf("invalid filesystem worker arguments: %q", args)
+	}
+	flag.WatchMaxStreams = 0
+	if flag.WatchMaxDirectories > 0 {
+		flag.WatchMaxStreams = 1
+	}
+	flag.WatchMaxTotalDirectories = flag.WatchMaxDirectories
+	controller.InitFileWatches()
 	return nil
 }
 

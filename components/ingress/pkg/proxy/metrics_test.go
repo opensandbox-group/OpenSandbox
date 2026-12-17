@@ -247,7 +247,7 @@ func TestServeHTTPMetricsTerminalOutcomes(t *testing.T) {
 				return
 			}
 			collect := collectProxyMetrics(t)
-			p := NewProxy(context.Background(), stubNoSecureProvider{}, ModeHeader, nil, nil, nil)
+			p := NewProxy(stubNoSecureProvider{}, ModeHeader, nil, nil, nil)
 			p.httpTransport = tc.transport
 			req := httptest.NewRequest(http.MethodGet, "http://sandbox-8080.example.com/", nil)
 			// ReverseProxy only re-panics on copy errors when running in a server.
@@ -274,7 +274,7 @@ func TestServeHTTPMetricsActiveAndCancellation(t *testing.T) {
 				return
 			}
 			collect := collectProxyMetrics(t)
-			p := NewProxy(context.Background(), stubNoSecureProvider{}, ModeHeader, nil, nil, nil)
+			p := NewProxy(stubNoSecureProvider{}, ModeHeader, nil, nil, nil)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -354,7 +354,7 @@ func TestServeHTTPMetricsRoutingOnlyMeasuresProviderCalls(t *testing.T) {
 			}
 			collect := collectProxyMetrics(t)
 			provider := &metricFailingProvider{err: tc.err}
-			p := NewProxy(context.Background(), provider, ModeHeader, nil, nil, nil)
+			p := NewProxy(provider, ModeHeader, nil, nil, nil)
 			rec := httptest.NewRecorder()
 			p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.url, nil))
 			require.Equal(t, tc.status, rec.Code)
@@ -372,6 +372,7 @@ func TestServeHTTPMetricsWakeRouting(t *testing.T) {
 		responses []resolveAttempt
 		stale     bool
 		terminal  bool
+		notReady  bool
 		status    int
 		outcome   string
 		routing   map[string]uint64
@@ -390,6 +391,12 @@ func TestServeHTTPMetricsWakeRouting(t *testing.T) {
 			routing: map[string]uint64{"success": 2},
 		},
 		{
+			name:      "stale route non-wakeable",
+			responses: []resolveAttempt{{info: fsbInfo("http://127.0.0.1:8080")}}, stale: true, notReady: true,
+			status: http.StatusServiceUnavailable, outcome: "routing_error", forwards: 1,
+			routing: map[string]uint64{"success": 1},
+		},
+		{
 			name:      "wake failure",
 			responses: []resolveAttempt{{err: sandbox.ErrSandboxNotReady}}, terminal: true,
 			status: http.StatusNotFound, outcome: "wake_error",
@@ -405,6 +412,8 @@ func TestServeHTTPMetricsWakeRouting(t *testing.T) {
 			lifecycle := &fakeLifecycle{probes: []sandbox.SandboxProbe{{Phase: sandbox.SandboxPhaseWakeable}, {Phase: sandbox.SandboxPhaseReady}}}
 			if tc.terminal {
 				lifecycle.probes = []sandbox.SandboxProbe{{Phase: sandbox.SandboxPhaseTerminal}}
+			} else if tc.notReady {
+				lifecycle.probes = []sandbox.SandboxProbe{{Phase: sandbox.SandboxPhaseNotReady}}
 			}
 			p := newWakeTestProxy(t, provider, lifecycle, &recordingActivity{}, wake.Config{ParkBudget: time.Second, ParkMax: 8, RetryInterval: time.Millisecond})
 			forwards := 0
@@ -464,7 +473,7 @@ func TestServeHTTPMetricsWebSocketLifetime(t *testing.T) {
 			}))
 			defer backend.Close()
 			defer release()
-			p := NewProxy(context.Background(), stubNoSecureProvider{}, ModeHeader, nil, nil, nil)
+			p := NewProxy(stubNoSecureProvider{}, ModeHeader, nil, nil, nil)
 			done := make(chan struct{})
 			ingress := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				defer close(done)

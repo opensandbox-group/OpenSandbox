@@ -25,8 +25,17 @@ from opensandbox_server.services.constants import (
     SANDBOX_HTTP_PORT_LABEL,
 )
 from opensandbox_server.services.docker import DockerSandboxService
+from opensandbox_server.services.docker.metadata import DockerMetadataStore
 from opensandbox_server.services.docker.networking import EGRESS_SIDECAR_LABEL
 from opensandbox_server.config import AppConfig, RuntimeConfig, DockerConfig, ServerConfig
+
+
+@pytest.fixture(autouse=True)
+def _isolate_docker_metadata_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(
+        "opensandbox_server.services.docker.docker_service.DockerMetadataStore",
+        lambda root=None: DockerMetadataStore(root=root or (tmp_path / "metadata")),
+    )
 
 @pytest.fixture
 def mock_docker_service():

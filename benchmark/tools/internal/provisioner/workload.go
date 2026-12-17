@@ -617,6 +617,12 @@ func buildResourceAwarePoolCRWithPullSecrets(prof *profile.BenchmarkProfile, res
 			"value": strconv.FormatInt(pool.BlobCacheMaxBytes, 10),
 		})
 	}
+	if pool.SoftMemoryReclaim {
+		fastletEnv = append(fastletEnv, map[string]any{
+			"name":  "FAST_SANDBOX_EXPERIMENTAL_SOFT_MEMORY_RECLAIM",
+			"value": "true",
+		})
+	}
 	if tracingEnabled(prof) {
 		// fastlet-proxy inherits OTEL_* (except OTEL_SERVICE_NAME) from the fastlet container.
 		fastletEnv = append(fastletEnv, otelFastSandboxEnvMaps(prof, "fast-sandbox-fastlet")...)
@@ -965,6 +971,8 @@ func (p *OverlayBDProvisioner) deleteBenchResources(ctx context.Context, rc *res
 	}
 
 	// Runner RBAC & ServiceAccount.
+	ignoreNotFound(rc.kube.RbacV1().RoleBindings(systemNS).Delete(ctx, runnerSystemRoleName, metav1.DeleteOptions{}), "rolebinding/"+systemNS+"/"+runnerSystemRoleName)
+	ignoreNotFound(rc.kube.RbacV1().Roles(systemNS).Delete(ctx, runnerSystemRoleName, metav1.DeleteOptions{}), "role/"+systemNS+"/"+runnerSystemRoleName)
 	ignoreNotFound(rc.kube.RbacV1().RoleBindings(benchNS).Delete(ctx, runnerBenchRoleName, metav1.DeleteOptions{}), "rolebinding/"+benchNS+"/"+runnerBenchRoleName)
 	ignoreNotFound(rc.kube.RbacV1().Roles(benchNS).Delete(ctx, runnerBenchRoleName, metav1.DeleteOptions{}), "role/"+benchNS+"/"+runnerBenchRoleName)
 	ignoreNotFound(rc.kube.RbacV1().ClusterRoleBindings().Delete(ctx, runnerClusterRoleName, metav1.DeleteOptions{}), "clusterrolebinding/"+runnerClusterRoleName)

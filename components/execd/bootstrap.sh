@@ -182,6 +182,11 @@ trap '_shutdown_children INT' INT
 
 # Returns 0 if the value looks like a boolean "true" (1, true, yes, on).
 is_truthy() {
+	# The common init and egress flags need no pipeline or external tr.
+	case "${1:-}" in
+	1) return 0 ;;
+	0 | '') return 1 ;;
+	esac
 	case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in
 	1 | true | yes | on) return 0 ;;
 	*) return 1 ;;
@@ -876,7 +881,7 @@ EXECD="${EXECD:=/opt/opensandbox/execd}"
 if [ -z "${EXECD_ENVS:-}" ]; then
 	EXECD_ENVS="/opt/opensandbox/.env"
 fi
-if ! mkdir -p "$(dirname "$EXECD_ENVS")" 2>/dev/null; then
+if [ ! -d "${EXECD_ENVS%/*}" ] && ! mkdir -p "$(dirname "$EXECD_ENVS")" 2>/dev/null; then
 	echo "warning: failed to create dir for EXECD_ENVS=$EXECD_ENVS" >&2
 fi
 if ! touch "$EXECD_ENVS" 2>/dev/null; then

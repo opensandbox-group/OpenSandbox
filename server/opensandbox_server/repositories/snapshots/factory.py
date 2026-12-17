@@ -19,12 +19,14 @@ Factory for selecting the configured snapshot repository backend.
 from __future__ import annotations
 
 from functools import cache
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from opensandbox_server.config import AppConfig, get_config
-from opensandbox_server.repositories.snapshots.postgresql import PostgreSQLSnapshotRepository
-from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
-from opensandbox_server.services.snapshot_repository import SnapshotRepository
+
+# Backends import service models. Importing services also loads this factory
+# through snapshot_restore, so resolve the backend only when constructing it.
+if TYPE_CHECKING:
+    from opensandbox_server.services.snapshot_repository import SnapshotRepository
 
 
 def create_snapshot_repository(
@@ -38,8 +40,12 @@ def create_snapshot_repository(
     store_config = active_config.store
 
     if store_config.type == "sqlite":
+        from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
+
         return SQLiteSnapshotRepository(store_config.path)
     if store_config.type == "postgresql":
+        from opensandbox_server.repositories.snapshots.postgresql import PostgreSQLSnapshotRepository
+
         postgresql_config = store_config.postgresql
         dsn = postgresql_config.dsn
         if dsn is None:

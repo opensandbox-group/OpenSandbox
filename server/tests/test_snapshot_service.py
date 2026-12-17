@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from concurrent.futures import Future
+import sqlite3
 import threading
 from types import SimpleNamespace
 import time
@@ -474,6 +475,51 @@ def test_snapshot_service_fails_unconfirmed_rootfs_only_artifacts(
     assert fetched.status.reason == "snapshot_mode_unconfirmed"
     assert "rootfs-only" in (fetched.status.message or "")
     assert "upgrade" in (fetched.status.message or "")
+
+
+@pytest.mark.parametrize("operation", ["get", "list", "delete", "failed", "race"])
+def test_retry_worker_result_after_metadata_write_failure(tmp_path, monkeypatch, operation) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    runtime = StubSnapshotRuntime()
+    runtime.create_result = SnapshotRuntimeStatus(
+        state=SnapshotState.FAILED if operation == "failed" else SnapshotState.READY,
+        image=None if operation == "failed" else "registry:committed",
+        reason="commit_failed" if operation == "failed" else "commit_ready",
+    )
+    service = PersistedSnapshotService(
+        repo, StubSandboxService(), snapshot_runtime=runtime, snapshot_executor=ImmediateExecutor()
+    )
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(repo, "update_if_state", Mock(side_effect=OSError("write unavailable")))
+            created = service.create_snapshot("sbx-001", CreateSnapshotRequest(name="test"))
+            assert service.get_snapshot(created.id).status.state == "Creating"
+
+        if operation == "race":
+            stale = repo.get(created.id)
+            assert stale is not None
+            winner = _snapshot_record(created.id, SnapshotState.READY, image="registry:other")
+            repo.update(winner)
+            assert service.sync_snapshot_record(stale).restore_config.image == "registry:other"
+            assert runtime.delete_calls == []
+        elif operation == "delete":
+            service.delete_snapshot(created.id)
+            assert runtime.delete_calls == [(created.id, "registry:committed")]
+            assert repo.get(created.id) is None
+        else:
+            if operation == "list":
+                service.list_snapshots(ListSnapshotsRequest())
+            else:
+                service.get_snapshot(created.id)
+            stored = repo.get(created.id)
+            assert stored is not None
+            assert stored.status.state == runtime.create_result.state
+            assert stored.status.reason == runtime.create_result.reason
+            assert stored.restore_config.image == runtime.create_result.image
+        assert runtime.calls == [(created.id, "sbx-001")]
+        assert not service._pending_worker_results
+    finally:
+        service.close()
 
 
 def test_snapshot_service_marks_snapshot_ready_from_worker(tmp_path) -> None:
@@ -944,6 +990,76 @@ def test_recover_unfinished_snapshot_reschedules_creating_runtime_status_without
     assert stored is not None
     assert stored.status.state == SnapshotState.CREATING
     assert len(executor.submitted) == 1
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_recovery_keeps_snapshot_retryable_when_write_is_locked(
+    tmp_path, monkeypatch, persistent
+) -> None:
+    path = tmp_path / "snapshots.db"
+    repo = SQLiteSnapshotRepository(path)
+    runtime = StubSnapshotRuntime()
+    for snapshot_id in ("snap-a", "snap-b"):
+        repo.create(_snapshot_record(snapshot_id, SnapshotState.CREATING))
+        runtime.inspect_status_by_snapshot_id[snapshot_id] = SnapshotRuntimeStatus(
+            state=SnapshotState.READY, image=f"registry/test:{snapshot_id}"
+        )
+
+    # Hold a real writer lock for the first CAS or the entire recovery pass.
+    monkeypatch.setattr(
+        "opensandbox_server.repositories.snapshots.sqlite.SQLITE_BUSY_TIMEOUT_MS", 0
+    )
+    update = repo.update_if_state
+    blocked = []
+
+    def locked_update(record, *args, **kwargs):
+        try:
+            return update(record, *args, **kwargs)
+        except sqlite3.OperationalError:
+            blocked.append(record.id)
+            if not persistent:
+                writer.rollback()
+            raise
+
+    monkeypatch.setattr(repo, "update_if_state", locked_update)
+    with sqlite3.connect(path) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        service = PersistedSnapshotService(
+            repo, StubSandboxService(), snapshot_runtime=runtime
+        )
+
+    assert len(blocked) == (2 if persistent else 1)
+    pending = repo.get(blocked[0])
+    assert pending is not None and pending.status.state == SnapshotState.CREATING
+    if not persistent:
+        other = ({"snap-a", "snap-b"} - set(blocked)).pop()
+        completed = repo.get(other)
+        assert completed is not None and completed.status.state == SnapshotState.READY
+
+    service.recover_unfinished_snapshots()
+    for snapshot_id in ("snap-a", "snap-b"):
+        stored = repo.get(snapshot_id)
+        assert stored is not None and stored.status.state == SnapshotState.READY
+        assert stored.restore_config.image == f"registry/test:{snapshot_id}"
+    assert runtime.calls == []
+    assert runtime.delete_calls == []
+
+
+def test_recovery_does_not_repeat_runtime_delete_on_metadata_error(tmp_path, monkeypatch) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    repo.create(_snapshot_record("snap-delete", SnapshotState.DELETING, image="registry:test"))
+    runtime = StubSnapshotRuntime()
+    with monkeypatch.context() as patch:
+        patch.setattr(repo, "delete", Mock(side_effect=sqlite3.OperationalError("busy")))
+        service = PersistedSnapshotService(
+            repo, StubSandboxService(), snapshot_runtime=runtime
+        )
+
+    assert runtime.delete_calls == [("snap-delete", "registry:test")]
+    pending = repo.get("snap-delete")
+    assert pending is not None and pending.status.state == SnapshotState.DELETING
+    service.recover_unfinished_snapshots()
+    assert repo.get("snap-delete") is None
 
 
 def test_recovery_resubmits_unfinished_snapshots_beyond_first_page(

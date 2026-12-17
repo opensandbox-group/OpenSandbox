@@ -142,7 +142,14 @@ public record IsolatedCapabilities(
     [property: JsonPropertyName("setpriv_available")] bool SetprivAvailable = false,
     [property: JsonPropertyName("userns_available")] bool UsernsAvailable = false,
     [property: JsonPropertyName("hardening")] HardeningStatus? Hardening = null
-);
+)
+{
+    [JsonPropertyName("setpriv_net_available")]
+    public bool SetprivNetAvailable { get; init; }
+
+    [JsonPropertyName("userns_net_available")]
+    public bool UsernsNetAvailable { get; init; }
+}
 
 /// <summary>execd init-mode and workload-hardening state (OSEP-0018).</summary>
 public record HardeningStatus(

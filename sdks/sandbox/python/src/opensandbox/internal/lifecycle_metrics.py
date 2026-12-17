@@ -17,8 +17,10 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import os
+import ssl
 import threading
 from datetime import timedelta
 from typing import Any, Protocol
@@ -79,12 +81,17 @@ def _build_payload(
     return payload
 
 
+@functools.lru_cache(maxsize=1)
+def _default_ssl_context() -> ssl.SSLContext:
+    return httpx.create_ssl_context()
+
+
 def _headers(config: _MetricsConnection) -> dict[str, str]:
     headers = {"Content-Type": "application/json", **(config.headers or {})}
     api_key = config.get_api_key()
-    if api_key and "OPEN-SANDBOX-API-KEY" not in headers:
+    if api_key and not any(k.lower() == "open-sandbox-api-key" for k in headers):
         headers["OPEN-SANDBOX-API-KEY"] = api_key
-    if config.user_agent and "User-Agent" not in headers and "user-agent" not in headers:
+    if config.user_agent and not any(k.lower() == "user-agent" for k in headers):
         headers["User-Agent"] = config.user_agent
     return headers
 
@@ -104,6 +111,7 @@ def _post_sync(config: _MetricsConnection, payload: dict[str, Any]) -> None:
     url = f"{base_url}/metrics/events"
     with httpx.Client(
         timeout=_timeout_seconds(config),
+        verify=_default_ssl_context(),
         follow_redirects=config.follow_redirects,
         event_hooks=build_redirect_event_hooks(base_url),
     ) as client:
@@ -115,6 +123,7 @@ async def _post_async(config: _MetricsConnection, payload: dict[str, Any]) -> No
     url = f"{base_url}/metrics/events"
     async with httpx.AsyncClient(
         timeout=_timeout_seconds(config),
+        verify=_default_ssl_context(),
         follow_redirects=config.follow_redirects,
         event_hooks=build_async_redirect_event_hooks(base_url),
     ) as client:

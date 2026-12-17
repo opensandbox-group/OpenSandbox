@@ -151,6 +151,16 @@ class Codes(Protocol):
         handlers: ExecutionHandlers | None = None,
     ) -> Execution: ...
 
+    @overload
+    async def run(
+        self,
+        code: str,
+        *,
+        language: str | None = None,
+        context: CodeContext | None = None,
+        handlers: ExecutionHandlers | None = None,
+    ) -> Execution: ...
+
     async def run(
         self,
         code: str,

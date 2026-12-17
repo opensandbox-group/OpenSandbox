@@ -14,7 +14,7 @@ token rides along), preserving ``specs/egress-api.yaml`` semantics verbatim.
 import asyncio
 from urllib.parse import quote
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
 
 from opensandbox_server.api import lifecycle
@@ -28,9 +28,11 @@ from opensandbox_server.api.schema import (
     CredentialVaultMutationRequest,
     CredentialVaultState,
 )
+from opensandbox_server.config import get_config
 from opensandbox_server.services.composite_service import CompositeSandboxService
 from opensandbox_server.services.constants import SandboxErrorCodes
 from opensandbox_server.services.fast_sandbox import FastSandboxService
+from opensandbox_server.services.helpers import is_egress_forward_mode
 
 router = APIRouter(tags=["Sandboxes"])
 
@@ -38,8 +40,6 @@ router = APIRouter(tags=["Sandboxes"])
 def _fsb_service():
     service = lifecycle.sandbox_service
     if not isinstance(service, (FastSandboxService, CompositeSandboxService)):
-        from fastapi import HTTPException
-
         raise HTTPException(
             404,
             detail={
@@ -48,6 +48,21 @@ def _fsb_service():
             },
         )
     return service
+
+
+def _reject_in_forward_mode() -> None:
+    """Forward mode (OSEP-0030) disables local MITM and Credential Vault endpoints."""
+    if is_egress_forward_mode(get_config().egress):
+        raise HTTPException(
+            400,
+            detail={
+                "code": SandboxErrorCodes.INVALID_PARAMETER,
+                "message": (
+                    'Credential Vault operations are not supported when egress.mode = "forward"; '
+                    "outbound traffic is forwarded to the upstream gateway without local MITM."
+                ),
+            },
+        )
 
 
 def _quote_segment(name: str) -> str:
@@ -59,6 +74,7 @@ async def create_credential_vault(
     request: Request, sandbox_id: str, body: CredentialVaultCreateRequest
 ):
     """Create the initial Credential Vault revision (create-only)."""
+    _reject_in_forward_mode()
     if sandbox_id.startswith("fsb-"):
         return await asyncio.to_thread(_fsb_service().create_credential_vault, sandbox_id, body)
     return await _proxy_http_request(request, sandbox_id, 18080, "credential-vault", internal=True)
@@ -67,6 +83,7 @@ async def create_credential_vault(
 @router.get("/sandboxes/{sandbox_id}/credential-vault", response_model=CredentialVaultState, response_model_exclude_none=True)
 async def get_credential_vault(request: Request, sandbox_id: str):
     """Sanitized Credential Vault state (values never appear)."""
+    _reject_in_forward_mode()
     if sandbox_id.startswith("fsb-"):
         return await asyncio.to_thread(_fsb_service().get_credential_vault, sandbox_id)
     return await _proxy_http_request(request, sandbox_id, 18080, "credential-vault", internal=True)
@@ -77,6 +94,7 @@ async def patch_credential_vault(
     request: Request, sandbox_id: str, body: CredentialVaultMutationRequest
 ):
     """Atomically mutate credentials and bindings (server-side merge commit)."""
+    _reject_in_forward_mode()
     if sandbox_id.startswith("fsb-"):
         return await asyncio.to_thread(_fsb_service().patch_credential_vault, sandbox_id, body)
     return await _proxy_http_request(request, sandbox_id, 18080, "credential-vault", internal=True)
@@ -84,6 +102,7 @@ async def patch_credential_vault(
 
 @router.delete("/sandboxes/{sandbox_id}/credential-vault", status_code=204)
 async def delete_credential_vault(request: Request, sandbox_id: str):
+    _reject_in_forward_mode()
     if sandbox_id.startswith("fsb-"):
         await asyncio.to_thread(_fsb_service().delete_credential_vault, sandbox_id)
         return Response(status_code=204)
@@ -92,6 +111,7 @@ async def delete_credential_vault(request: Request, sandbox_id: str):
 
 @router.get("/sandboxes/{sandbox_id}/credential-vault/credentials", response_model=CredentialListResponse, response_model_exclude_none=True)
 async def list_credential_vault_credentials(request: Request, sandbox_id: str):
+    _reject_in_forward_mode()
     if sandbox_id.startswith("fsb-"):
         return await asyncio.to_thread(
             _fsb_service().list_credential_vault_credentials, sandbox_id
@@ -105,6 +125,7 @@ async def list_credential_vault_credentials(request: Request, sandbox_id: str):
 async def get_credential_vault_credential(
     request: Request, sandbox_id: str, credential_name: str
 ):
+    _reject_in_forward_mode()
     if sandbox_id.startswith("fsb-"):
         return await asyncio.to_thread(
             _fsb_service().get_credential_vault_credential, sandbox_id, credential_name
@@ -120,6 +141,7 @@ async def get_credential_vault_credential(
 
 @router.get("/sandboxes/{sandbox_id}/credential-vault/bindings", response_model=CredentialBindingListResponse, response_model_exclude_none=True)
 async def list_credential_vault_bindings(request: Request, sandbox_id: str):
+    _reject_in_forward_mode()
     if sandbox_id.startswith("fsb-"):
         return await asyncio.to_thread(_fsb_service().list_credential_vault_bindings, sandbox_id)
     return await _proxy_http_request(
@@ -129,6 +151,7 @@ async def list_credential_vault_bindings(request: Request, sandbox_id: str):
 
 @router.get("/sandboxes/{sandbox_id}/credential-vault/bindings/{binding_name}", response_model=CredentialBindingMetadata, response_model_exclude_none=True)
 async def get_credential_vault_binding(request: Request, sandbox_id: str, binding_name: str):
+    _reject_in_forward_mode()
     if sandbox_id.startswith("fsb-"):
         return await asyncio.to_thread(
             _fsb_service().get_credential_vault_binding, sandbox_id, binding_name

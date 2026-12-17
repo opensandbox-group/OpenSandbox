@@ -82,8 +82,9 @@ const (
 	NftOpUpstreamProxySync = "upstream_proxy_sync"
 	NftOpTelemetryAdd      = "telemetry_add"
 	// Fast Sandbox-profile operations (OSEP-0022).
-	NftOpReset     = "reset"
-	NftOpDenyFirst = "deny_first"
+	NftOpReset      = "reset"
+	NftOpDenyFirst  = "deny_first"
+	NftOpQuarantine = "quarantine"
 )
 
 var egressSharedAttrs = sync.OnceValue(func() []attribute.KeyValue {
@@ -200,6 +201,12 @@ func registerEgressMetrics() error {
 	tlsRegistryBudget, err = meter.Int64Histogram("egress.mitm.tls.registry.configured_budget",
 		metric.WithDescription("Configured connection budget at each Fast Sandbox admission/release observation; per-subject capacity is not reserved."),
 		metric.WithUnit("{slot}"), tlsSlotBuckets)
+	if err != nil {
+		return err
+	}
+	_, err = meter.Int64ObservableGauge("egress.mitm.tls.active_connections",
+		metric.WithDescription("Sampled Fast Sandbox decrypted TLS connections by drain state."),
+		metric.WithUnit("{connection}"), metric.WithInt64Callback(observeTLSConnections))
 	if err != nil {
 		return err
 	}

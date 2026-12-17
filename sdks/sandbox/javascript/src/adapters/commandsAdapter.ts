@@ -233,13 +233,12 @@ export class CommandsAdapter implements ExecdCommands {
     signal?: AbortSignal,
   ): AsyncIterable<ServerStreamEvent> {
     const url = joinUrl(this.opts.baseUrl, spec.pathname);
+    const headers = new Headers(this.opts.headers);
+    headers.set("accept", "text/event-stream");
+    headers.set("content-type", "application/json");
     const res = await this.fetch(url, {
       method: "POST",
-      headers: {
-        accept: "text/event-stream",
-        "content-type": "application/json",
-        ...(this.opts.headers ?? {}),
-      },
+      headers,
       body: JSON.stringify(spec.body),
       signal,
     });

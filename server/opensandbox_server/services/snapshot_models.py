@@ -22,7 +22,7 @@ from both API schemas and runtime-specific objects.
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, fields
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
@@ -46,6 +46,15 @@ class SnapshotCreateSource:
     image: str
 
 
+_OPTIONAL_RESTORE_CONFIG_FIELDS = (
+    "create_source",
+    "manifest_ref",
+    "artifact_digest",
+    "fsb_snapshot_id",
+    "pool_ref",
+)
+
+
 @dataclass(slots=True)
 class SnapshotRestoreConfig:
     """
@@ -61,13 +70,22 @@ class SnapshotRestoreConfig:
     backend: str | None = None
     # Source sandbox's per-sandbox limits, replayed on restore.
     limits: dict[str, str] | None = None
-    # Persisted alongside the captured limits while a Full submission can replay.
+    # Persisted alongside captured source metadata while a submission can replay.
     create_source: SnapshotCreateSource | None = None
+    # Published runtime manifest URI (immutable oci://...@sha256:... or native s3://...).
+    manifest_ref: str | None = None
+    # Hex-encoded sha256 digest of the published snapshot manifest document.
+    artifact_digest: str | None = None
+    # Fastlet-assigned snapshot pair ID (prefix of <id>_rootfs / <id>_snapfiles).
+    fsb_snapshot_id: str | None = None
+    # Source SandboxPool name owning the snapshot's registry credential scope.
+    pool_ref: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         values = asdict(self)
-        if self.create_source is None:
-            del values["create_source"]
+        for key in _OPTIONAL_RESTORE_CONFIG_FIELDS:
+            if values.get(key) is None:
+                del values[key]
         return values
 
     @classmethod
@@ -109,8 +127,8 @@ class SnapshotRecord:
     status: SnapshotStatusRecord = field(
         default_factory=lambda: SnapshotStatusRecord(state=SnapshotState.CREATING)
     )
-    created_at: datetime = field(default_factory=datetime.utcnow)
-    updated_at: datetime = field(default_factory=datetime.utcnow)
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 __all__ = [
