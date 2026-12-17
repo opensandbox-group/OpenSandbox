@@ -13,6 +13,8 @@
 
 It uses the OpenSandbox Python SDK under the hood and is intended to be the shortest path from a terminal to a working sandbox workflow.
 
+For Fast Sandbox, `osb sandbox resume <sandbox-id> --timeout 1h` sets a new lifetime. Use `--resume-timeout` separately to limit the readiness wait.
+
 ## Install
 
 Choose one:
