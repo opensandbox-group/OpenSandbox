@@ -21,6 +21,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -41,6 +42,30 @@ var proxyTransport = &http.Transport{
 	MaxIdleConns:        100,
 	MaxIdleConnsPerHost: 100,
 	IdleConnTimeout:     600 * time.Second,
+}
+
+// ReverseProxy is built per request, so share its response copy buffers
+// across requests. Match the default buffer size in net/http/httputil.
+const proxyBufferSize = 32 << 10
+
+var proxyBuffers proxyBufferPool
+
+type proxyBufferPool struct {
+	buffers sync.Pool
+}
+
+func (p *proxyBufferPool) Get() []byte {
+	if buf := p.buffers.Get(); buf != nil {
+		return buf.(*[proxyBufferSize]byte)[:]
+	}
+	return make([]byte, proxyBufferSize)
+}
+
+func (p *proxyBufferPool) Put(buf []byte) {
+	// Pool array pointers to avoid boxing a slice header on every Put.
+	if len(buf) == proxyBufferSize && cap(buf) == proxyBufferSize {
+		p.buffers.Put((*[proxyBufferSize]byte)(buf))
+	}
 }
 
 func ProxyMiddleware() gin.HandlerFunc {
@@ -125,6 +150,7 @@ func ProxyMiddleware() gin.HandlerFunc {
 		}
 
 		proxy.Transport = proxyTransport
+		proxy.BufferPool = &proxyBuffers
 
 		proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, err error) {
 			log.Error("proxy: %v (request: %s %s)", err, req.Method, req.RequestURI)
