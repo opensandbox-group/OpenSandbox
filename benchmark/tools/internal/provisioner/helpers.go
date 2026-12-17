@@ -67,6 +67,7 @@ const (
 	runnerServiceAccountName         = RunnerServiceAccountName
 	runnerClusterRoleName            = RunnerServiceAccountName
 	runnerBenchRoleName              = RunnerServiceAccountName + "-bench"
+	runnerSystemRoleName             = RunnerServiceAccountName + "-system"
 	ephemeralRegistryName            = "opensandbox-bench-registry"
 	ephemeralRegistryPort            = 5000
 	ephemeralRegistryTLSSecret       = "opensandbox-bench-registry-tls"
