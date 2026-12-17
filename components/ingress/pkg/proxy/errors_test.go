@@ -15,9 +15,13 @@
 package proxy
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -32,7 +36,7 @@ func TestWriteIngressError(t *testing.T) {
 	} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			writer := httptest.NewRecorder()
-			writeIngressError(writer, errors.New("route unavailable"), status)
+			writeIngressError(writer, httptest.NewRequest(http.MethodGet, "/", nil), errors.New("route unavailable"), status)
 			if writer.Code != status || writer.Body.String() != "OpenSandbox Ingress: route unavailable\n" {
 				t.Fatalf("response = %d %q", writer.Code, writer.Body.String())
 			}
@@ -45,4 +49,53 @@ func TestWriteIngressError(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServeHTTPPanicRecoveryRedactsInternalDetailsAndSupportsGRPC(t *testing.T) {
+	const secretPanic = "sensitive internal pointer 0xc000deadbeef"
+
+	t.Run("plain HTTP gets generic 502 without panic text", func(t *testing.T) {
+		p := NewProxy(stubNoSecureProvider{}, ModeHeader, nil, nil, nil)
+		p.httpTransport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+			panic(secretPanic)
+		})
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "http://sandbox-8080.example.com/", nil)
+		p.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadGateway)
+		}
+		if strings.Contains(rec.Body.String(), secretPanic) {
+			t.Fatalf("response body leaked internal panic detail: %q", rec.Body.String())
+		}
+		if rec.Body.String() != "OpenSandbox Ingress: internal proxy error\n" {
+			t.Fatalf("body = %q", rec.Body.String())
+		}
+	})
+
+	t.Run("native gRPC gets trailers-only Unavailable without panic text", func(t *testing.T) {
+		p := NewProxy(stubNoSecureProvider{}, ModeHeader, nil, nil, nil)
+		p.grpcTransport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+			panic(errors.New(secretPanic))
+		})
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "http://sandbox-8080.example.com/pkg.Svc/Call", io.NopCloser(strings.NewReader("")))
+		req.ProtoMajor = 2
+		req.Proto = "HTTP/2.0"
+		req.Header.Set("Content-Type", "application/grpc")
+		req = req.WithContext(context.Background())
+		p.ServeHTTP(rec, req)
+
+		msg, _ := url.PathUnescape(rec.Header().Get("Grpc-Message"))
+		if rec.Code != http.StatusOK || rec.Header().Get("Grpc-Status") != "14" {
+			t.Fatalf("gRPC panic response = HTTP %d Grpc-Status=%q", rec.Code, rec.Header().Get("Grpc-Status"))
+		}
+		if strings.Contains(msg, secretPanic) || msg != "OpenSandbox Ingress: internal proxy error" {
+			t.Fatalf("Grpc-Message = %q", msg)
+		}
+		if rec.Body.Len() != 0 {
+			t.Fatalf("trailers-only gRPC response wrote body %q", rec.Body.String())
+		}
+	})
 }

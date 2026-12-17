@@ -104,6 +104,15 @@ type SuiteResult struct {
 	Extra              map[string]any            `json:"extra,omitempty"`
 }
 
+// DensityRampMemoryDeltas is embedded in each density-ramp step. Nil coverage
+// denotes a legacy report, and nil deltas distinguish missing data from zero.
+type DensityRampMemoryDeltas struct {
+	MemoryDeltaCoveredSandboxes *int     `json:"memory_delta_covered_sandboxes,omitempty"`
+	DeltaMemAvailableMiBPerSbx  *float64 `json:"delta_mem_available_mib_per_sbx,omitempty"`
+	DeltaSlabMiBPerSbx          *float64 `json:"delta_slab_mib_per_sbx,omitempty"`
+	DeltaSUnreclaimMiBPerSbx    *float64 `json:"delta_sunreclaim_mib_per_sbx,omitempty"`
+}
+
 // LatencyDist uses nearest-rank percentiles matching OSEP-0034 §4.
 type LatencyDist struct {
 	Count  int     `json:"count"`
@@ -197,9 +206,10 @@ type DensityTierRow struct {
 type LeakAudit struct {
 	Passed                 bool           `json:"passed"`
 	Incomplete             bool           `json:"incomplete,omitempty"`
-	HostOOMKills           int            `json:"host_oom_kills"`
-	PodCgroupOOMKills      int            `json:"pod_cgroup_oom_kills"`
-	ResidualSandboxCRs     int            `json:"residual_sandbox_crs"`
+	HostOOMKills            int            `json:"host_oom_kills"`
+	PodCgroupOOMKills       int            `json:"pod_cgroup_oom_kills"`
+	ExpectedSandboxOOMKills int            `json:"expected_sandbox_oom_kills,omitempty"`
+	ResidualSandboxCRs      int            `json:"residual_sandbox_crs"`
 	ResidualSnapshotCRs    int            `json:"residual_snapshot_crs"`
 	StuckDeletingSlots     int            `json:"stuck_deleting_slots"`
 	AdmissionSlotsByState  map[string]int `json:"admission_slots_by_state,omitempty"`

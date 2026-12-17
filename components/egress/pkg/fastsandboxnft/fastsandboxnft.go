@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,7 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/droptelemetry"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/nftables"
+	"github.com/alibaba/opensandbox/egress/pkg/nftnetlink"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 	"github.com/alibaba/opensandbox/egress/pkg/telemetry"
@@ -84,11 +86,12 @@ const (
 	upstreamProxyV6Set = "upstream_proxy_v6"
 )
 
-// Runner executes an nft script; the default invokes `nft -f -`.
+// Runner executes an nft script; nil selects DefaultRunner.
 type Runner func(ctx context.Context, script string) ([]byte, error)
 
-// DefaultRunner runs the script through `nft -f -`.
-func DefaultRunner(ctx context.Context, script string) ([]byte, error) {
+var defaultNetlinkRunner = nftnetlink.NewRunner(cliRunner)
+
+func cliRunner(ctx context.Context, script string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(script)
 	output, err := cmd.CombinedOutput()
@@ -96,6 +99,11 @@ func DefaultRunner(ctx context.Context, script string) ([]byte, error) {
 		return output, fmt.Errorf("nft apply failed: %w (output: %s)", err, strings.TrimSpace(string(output)))
 	}
 	return output, nil
+}
+
+// DefaultRunner runs hot-path scripts via direct netlink with `nft -f -` fallback.
+func DefaultRunner(ctx context.Context, script string) ([]byte, error) {
+	return defaultNetlinkRunner(ctx, script)
 }
 
 // ErrUnknownSubject is returned when an operation targets a subject whose
@@ -112,6 +120,10 @@ var ErrLeaseRejected = fmt.Errorf("fastsandboxnft: DNS lease rejected by the ins
 // PortFloorDenyRanges at runtime.
 type Options struct {
 	DropTelemetry *droptelemetry.Runtime
+	// SubjectQuarantine enables persistent early hooks; state is loaded before reset.
+	SubjectQuarantine bool
+	Quarantined       map[subject.Subject]netip.Addr
+	QuarantineStatus  func(subject.Subject) (bool, error)
 
 	// BlockDoH443 drops TCP 443 to the DoH blocklist (or all TCP 443 when
 	// no blocklist is provided — strict mode). Same semantics as the sidecar
@@ -153,11 +165,12 @@ type installedSubject struct {
 // Applier applies per-subject rules to table TableName. All methods are safe
 // for concurrent use; each operation is one atomic nft transaction.
 type Applier struct {
-	mu         sync.Mutex
-	run        Runner
-	opts       Options
-	tableReady bool
-	subjects   map[subject.Subject]installedSubject
+	mu          sync.Mutex
+	run         Runner
+	opts        Options
+	tableReady  bool
+	subjects    map[subject.Subject]installedSubject
+	quarantined map[subject.Subject]netip.Addr
 
 	// Per-subject dynamic-lease mirror used by the connection refresh loop
 	// (refresh.go): which IPs each subject's dyn sets currently authorize and
@@ -181,6 +194,45 @@ type Applier struct {
 	// SeedUpstreamProxyIPs (injectable for tests). Past it the caller
 	// fails startup: fail closed, like every other initialization step.
 	upstreamSeedTimeout time.Duration
+
+	// ruleCount incrementally mirrors the sum of telemetry.NftRuleCountFromPolicy
+	// across all installed subjects so hot-path updates stay O(1) instead of O(N).
+	ruleCount int64
+
+	// policyBatchMu coordinates leader-follower micro-batching for concurrent
+	// ApplyPolicy mutations across distinct subjects. When a single caller
+	// arrives, it immediately leads with zero artificial delay; while a netlink
+	// commit is in flight, concurrent callers queue and commit together in one
+	// NFNL_MSG_BATCH transaction (bounded by maxPolicyBatch and wire bytes).
+	policyBatchMu     sync.Mutex
+	policyBatchActive bool
+	policyBatchQueue  []*policyBatchReq
+	maxPolicyBatch    int
+	maxPolicyBytes    int
+
+	// Refresh chunk bounds keep periodic connection refresh ticks within the
+	// direct netlink wire budget and release a.mu between chunks so policy
+	// mutations and DNS AddResolvedIPs can interleave without long stalls.
+	maxRefreshBatch   int
+	maxRefreshBytes   int
+	afterRefreshChunk func() // injectable for tests; runs between chunks with a.mu unlocked
+}
+
+const defaultMaxPolicyBatch = 16
+
+type policyBatchReq struct {
+	ctx      context.Context
+	subj     subject.Subject
+	pol      *policy.NetworkPolicy
+	done     chan error
+	lead     chan struct{}
+	popped   bool
+	isLeader bool
+}
+
+type preparedPolicyReq struct {
+	req      *policyBatchReq
+	fragment string
 }
 
 // NewApplier returns an Applier using r (nil selects DefaultRunner). Pass
@@ -197,9 +249,19 @@ func NewApplier(r Runner, opts ...Options) *Applier {
 		upstreamSeedTimeout: upstreamProxySeedTimeout,
 		conntrack:           readConntrack,
 		now:                 time.Now,
+		maxPolicyBatch:      defaultMaxPolicyBatch,
+		maxPolicyBytes:      nftnetlink.MaxBatchWireBytes,
+		maxRefreshBatch:     defaultMaxRefreshBatch,
+		maxRefreshBytes:     nftnetlink.MaxBatchWireBytes,
 	}
 	if len(opts) > 0 {
 		a.opts = opts[0]
+	}
+	if a.opts.SubjectQuarantine {
+		a.quarantined = make(map[subject.Subject]netip.Addr, len(a.opts.Quarantined))
+		for subj, ip := range a.opts.Quarantined {
+			a.quarantined[subj] = ip.Unmap()
+		}
 	}
 	if a.opts.DropTelemetry != nil {
 		a.run = func(ctx context.Context, script string) ([]byte, error) {
@@ -224,7 +286,7 @@ func (a *Applier) ApplyReset(ctx context.Context) error {
 	ctx, finish := a.opts.DropTelemetry.BeginReplacement(ctx)
 	defer finish()
 	var b strings.Builder
-	if err := a.writeTableHeader(&b); err != nil {
+	if err := a.writeTableHeader(&b, nil); err != nil {
 		return err
 	}
 	if err := a.applyWithMissingTableFallback(ctx, b.String()); err != nil {
@@ -234,23 +296,35 @@ func (a *Applier) ApplyReset(ctx context.Context) error {
 	a.tableReady = true
 	a.subjects = make(map[subject.Subject]installedSubject)
 	a.states = make(map[subject.Subject]*refreshState)
-	a.recordRuleCountLocked()
+	a.ruleCount = 0
+	telemetry.SetNftablesRuleCount(0)
 	telemetry.RecordNftablesUpdate()
 	return nil
 }
 
-// recordRuleCountLocked refreshes the egress.nftables.rules.count gauge:
-// summed across every installed subject's policy (0 for deny-first), so
-// deny-first installs, dispatch updates, and rebuilds never leave the gauge
-// drifting from the real rule count.
-func (a *Applier) recordRuleCountLocked() {
+// recomputeRuleCountLocked recalculates ruleCount from scratch after a
+// whole-table reload. Per-subject mutations adjust ruleCount incrementally.
+func (a *Applier) recomputeRuleCountLocked() {
 	var total int64
 	for _, inst := range a.subjects {
 		if inst.pol != nil {
 			total += telemetry.NftRuleCountFromPolicy(inst.pol)
 		}
 	}
+	a.ruleCount = total
 	telemetry.SetNftablesRuleCount(total)
+}
+
+func (a *Applier) adjustRuleCountLocked(oldPol, newPol *policy.NetworkPolicy) {
+	if oldPol != nil {
+		a.ruleCount -= telemetry.NftRuleCountFromPolicy(oldPol)
+	}
+	if newPol != nil {
+		a.ruleCount += telemetry.NftRuleCountFromPolicy(newPol)
+	}
+	if a.ruleCount < 0 {
+		a.ruleCount = 0
+	}
 }
 
 // applyWithMissingTableFallback runs the script; if the batch fails because
@@ -304,7 +378,7 @@ func (a *Applier) ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject
 		var finish func()
 		ctx, finish = a.opts.DropTelemetry.BeginReplacement(ctx)
 		defer finish()
-		if err := a.writeTableHeader(&b); err != nil {
+		if err := a.writeTableHeader(&b, &s); err != nil {
 			return err
 		}
 	}
@@ -317,6 +391,30 @@ func (a *Applier) ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject
 			return err
 		}
 	}
+	quarantined := false
+	if a.opts.SubjectQuarantine {
+		if err := a.checkQuarantineOwner(s, att.IP); err != nil {
+			return err
+		}
+		_, quarantined = a.quarantined[s]
+		if a.opts.QuarantineStatus != nil {
+			persisted, err := a.opts.QuarantineStatus(s)
+			if err != nil {
+				return err
+			}
+			// Rebinding cannot release an existing fence; only retirement can.
+			if quarantined && !persisted {
+				return fmt.Errorf("quarantine status missing for isolated subject %s", s)
+			}
+			quarantined = persisted
+		}
+		if old, ok := a.quarantined[s]; ok && a.tableReady && old != att.IP {
+			writeQuarantineElement(&b, "delete", old)
+		}
+		if quarantined {
+			writeQuarantineElement(&b, "add", att.IP)
+		}
+	}
 	if extraScript != "" {
 		b.WriteString(extraScript)
 	}
@@ -327,9 +425,16 @@ func (a *Applier) ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject
 		return err
 	}
 	a.tableReady = true
+	prevPol := a.subjects[s].pol
 	a.subjects[s] = installedSubject{att: att}
+	if quarantined {
+		a.quarantined[s] = att.IP
+	} else {
+		delete(a.quarantined, s)
+	}
 	delete(a.states, s) // deny-first: no policy, no leases (nft dyn sets were flushed)
-	a.recordRuleCountLocked()
+	a.adjustRuleCountLocked(prevPol, nil)
+	telemetry.SetNftablesRuleCount(a.ruleCount)
 	telemetry.RecordNftablesUpdate()
 	return nil
 }
@@ -337,29 +442,274 @@ func (a *Applier) ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject
 // ApplyPolicy swaps a subject's static sets and chain content atomically in
 // one transaction; dynamic DNS-learned sets are untouched. Deny-first
 // subjects move to active only via this call.
+//
+// Concurrent calls for distinct subjects automatically coalesce into a single
+// netlink batch (bounded by item count and wire bytes) with per-subject
+// fallback on batch error so an individual failure never aborts unrelated
+// subjects.
 func (a *Applier) ApplyPolicy(ctx context.Context, s subject.Subject, pol *policy.NetworkPolicy) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	inst, ok := a.subjects[s]
-	if !ok {
-		return ErrUnknownSubject
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if pol == nil {
 		pol = policy.DefaultDenyPolicy()
 	}
-	var b strings.Builder
-	if err := writeSubjectPolicySwapFragment(&b, s, pol, a.opts.MitmRedirectPort); err != nil {
-		return err
+	req := &policyBatchReq{
+		ctx:  ctx,
+		subj: s,
+		pol:  pol,
+		done: make(chan error, 1),
+		lead: make(chan struct{}, 1),
 	}
-	if _, err := a.run(ctx, b.String()); err != nil {
-		telemetry.RecordNftablesUpdateFailed(telemetry.NftOpStaticApply)
-		return err
+
+	a.policyBatchMu.Lock()
+	a.policyBatchQueue = append(a.policyBatchQueue, req)
+	leader := !a.policyBatchActive
+	if leader {
+		a.policyBatchActive = true
+		req.isLeader = true
 	}
+	a.policyBatchMu.Unlock()
+
+	if leader {
+		a.runOnePolicyBatch()
+		return <-req.done
+	}
+	select {
+	case err := <-req.done:
+		return err
+	case <-req.lead:
+		a.runOnePolicyBatch()
+		return <-req.done
+	case <-ctx.Done():
+		a.policyBatchMu.Lock()
+		if !req.popped {
+			if idx := slices.Index(a.policyBatchQueue, req); idx >= 0 {
+				a.policyBatchQueue = slices.Delete(a.policyBatchQueue, idx, idx+1)
+			}
+			if req.isLeader {
+				a.handoffPolicyBatchLeaderLocked()
+			}
+			a.policyBatchMu.Unlock()
+			return ctx.Err()
+		}
+		a.policyBatchMu.Unlock()
+		// Already popped into an active batch: wait for the batch outcome (and
+		// honor leadership handoff if returned to remaining) so caller return
+		// and persistence rollback stay strictly synchronized with kernel state.
+		select {
+		case err := <-req.done:
+			return err
+		case <-req.lead:
+			a.runOnePolicyBatch()
+			return <-req.done
+		}
+	}
+}
+
+func (a *Applier) runOnePolicyBatch() {
+	// Acquire and release a.mu for one batch so barrier operations (Remove,
+	// ApplyDenyFirst, ApplyAlwaysRulesReload, AddResolvedIPs) interleave
+	// fairly, and hand off leadership to the next queued waiter so the initial
+	// leader returns immediately after its own batch completes.
+	a.mu.Lock()
+	batch := a.popPolicyBatchLocked()
+	if len(batch) > 0 {
+		a.commitPolicyBatchLocked(batch)
+	}
+	a.mu.Unlock()
+
+	a.policyBatchMu.Lock()
+	a.handoffPolicyBatchLeaderLocked()
+	a.policyBatchMu.Unlock()
+}
+
+func (a *Applier) handoffPolicyBatchLeaderLocked() {
+	if len(a.policyBatchQueue) == 0 {
+		a.policyBatchActive = false
+		return
+	}
+	next := a.policyBatchQueue[0]
+	next.isLeader = true
+	select {
+	case next.lead <- struct{}{}:
+	default:
+	}
+}
+
+func (a *Applier) popPolicyBatchLocked() []preparedPolicyReq {
+	a.policyBatchMu.Lock()
+	pending := a.policyBatchQueue
+	a.policyBatchQueue = nil
+	for _, req := range pending {
+		req.popped = true
+	}
+	a.policyBatchMu.Unlock()
+
+	if len(pending) == 0 {
+		return nil
+	}
+
+	maxItems := a.maxPolicyBatch
+	if maxItems <= 0 {
+		maxItems = defaultMaxPolicyBatch
+	}
+	maxBytes := a.maxPolicyBytes
+	if maxBytes <= 0 {
+		maxBytes = nftnetlink.MaxBatchWireBytes
+	}
+
+	prepared := make([]preparedPolicyReq, 0, min(len(pending), maxItems))
+	seen := make(map[subject.Subject]struct{}, min(len(pending), maxItems))
+	var (
+		remaining     []*policyBatchReq
+		batchBytes    = nftnetlink.BatchEnvelopeWireBytes
+		batchCompiled = true
+	)
+
+	for i, req := range pending {
+		if err := req.ctx.Err(); err != nil {
+			req.done <- err
+			continue
+		}
+		if _, ok := a.subjects[req.subj]; !ok {
+			req.done <- ErrUnknownSubject
+			continue
+		}
+		if _, dup := seen[req.subj]; dup {
+			remaining = append(remaining, pending[i:]...)
+			break
+		}
+		var b strings.Builder
+		if err := writeSubjectPolicySwapFragment(&b, req.subj, req.pol, a.opts.MitmRedirectPort); err != nil {
+			req.done <- err
+			continue
+		}
+		frag := b.String()
+		fragBytes, fragCompiled := nftnetlink.EstimateInnerWireBytes(frag)
+
+		if len(prepared) > 0 {
+			// Split before exceeding item limit, wire-byte netlink budget, or
+			// mixing a non-netlink script into a direct-netlink batch.
+			if len(prepared) >= maxItems || !batchCompiled || !fragCompiled || batchBytes+fragBytes > maxBytes {
+				remaining = append(remaining, pending[i:]...)
+				break
+			}
+		} else {
+			batchCompiled = fragCompiled
+		}
+		if fragCompiled {
+			batchBytes += fragBytes
+		}
+		seen[req.subj] = struct{}{}
+		prepared = append(prepared, preparedPolicyReq{req: req, fragment: frag})
+	}
+
+	if len(remaining) > 0 {
+		requeue := remaining[:0]
+		for _, req := range remaining {
+			if err := req.ctx.Err(); err != nil {
+				req.done <- err
+				continue
+			}
+			requeue = append(requeue, req)
+		}
+		if len(requeue) > 0 {
+			a.policyBatchMu.Lock()
+			for _, req := range requeue {
+				req.popped = false
+				req.isLeader = false
+			}
+			a.policyBatchQueue = append(requeue, a.policyBatchQueue...)
+			a.policyBatchMu.Unlock()
+		}
+	}
+	return prepared
+}
+
+func (a *Applier) commitPolicyBatchLocked(batch []preparedPolicyReq) {
+	if len(batch) == 1 {
+		item := batch[0]
+		if _, err := a.run(item.req.ctx, item.fragment); err != nil {
+			telemetry.RecordNftablesUpdateFailed(telemetry.NftOpStaticApply)
+			item.req.done <- err
+			return
+		}
+		a.applyCommittedPolicyLocked(item.req.subj, item.req.pol)
+		telemetry.SetNftablesRuleCount(a.ruleCount)
+		telemetry.RecordNftablesUpdate()
+		item.req.done <- nil
+		return
+	}
+
+	var combined strings.Builder
+	totalLen := 0
+	for _, item := range batch {
+		totalLen += len(item.fragment)
+	}
+	combined.Grow(totalLen)
+	for _, item := range batch {
+		combined.WriteString(item.fragment)
+	}
+
+	batchCtx, cancel := batchContext(batch)
+	defer cancel()
+
+	if _, err := a.run(batchCtx, combined.String()); err == nil {
+		for _, item := range batch {
+			a.applyCommittedPolicyLocked(item.req.subj, item.req.pol)
+			item.req.done <- nil
+		}
+		telemetry.SetNftablesRuleCount(a.ruleCount)
+		telemetry.RecordNftablesUpdate()
+		return
+	}
+
+	// Batch failed: fall back to per-subject transactions so a single bad
+	// subject never aborts unrelated subjects sharing the batch.
+	for _, item := range batch {
+		if err := item.req.ctx.Err(); err != nil {
+			item.req.done <- err
+			continue
+		}
+		if _, err := a.run(item.req.ctx, item.fragment); err != nil {
+			telemetry.RecordNftablesUpdateFailed(telemetry.NftOpStaticApply)
+			item.req.done <- err
+			continue
+		}
+		a.applyCommittedPolicyLocked(item.req.subj, item.req.pol)
+		telemetry.RecordNftablesUpdate()
+		item.req.done <- nil
+	}
+	telemetry.SetNftablesRuleCount(a.ruleCount)
+}
+
+func (a *Applier) applyCommittedPolicyLocked(s subject.Subject, pol *policy.NetworkPolicy) {
+	inst := a.subjects[s]
+	a.adjustRuleCountLocked(inst.pol, pol)
 	inst.pol = pol
 	a.subjects[s] = inst
-	a.recordRuleCountLocked()
-	telemetry.RecordNftablesUpdate()
-	return nil
+}
+
+func batchContext(batch []preparedPolicyReq) (context.Context, context.CancelFunc) {
+	var (
+		hasDeadline bool
+		latest      time.Time
+	)
+	for _, item := range batch {
+		d, ok := item.req.ctx.Deadline()
+		if !ok {
+			return context.Background(), func() {}
+		}
+		if !hasDeadline || d.After(latest) {
+			latest = d
+			hasDeadline = true
+		}
+	}
+	if !hasDeadline {
+		return context.Background(), func() {}
+	}
+	return context.WithDeadline(context.Background(), latest)
 }
 
 // AddResolvedIPs adds DNS-learned IPs to a subject's dynamic allow sets with
@@ -382,11 +732,18 @@ func (a *Applier) AddResolvedIPs(ctx context.Context, s subject.Subject, domain 
 	// Serialized with ApplyAlwaysRulesReload; inst.pol carries the always
 	// overlay and Evaluate is what the DNS selector used at query time.
 	// Deny-first subjects admit no leases.
+	if _, quarantined := a.quarantined[s]; quarantined {
+		return ErrLeaseRejected
+	}
 	if inst.pol == nil || inst.pol.Evaluate(domain) == policy.ActionDeny {
 		return ErrLeaseRejected
 	}
+	clamped := clampResolvedIPs(ips)
+	if len(clamped) == 0 {
+		return nil
+	}
 	var b strings.Builder
-	writeResolvedIPsFragment(&b, s, ips)
+	writeClampedIPsFragment(&b, s, clamped)
 	if b.Len() == 0 {
 		return nil
 	}
@@ -394,30 +751,26 @@ func (a *Applier) AddResolvedIPs(ctx context.Context, s subject.Subject, domain 
 		telemetry.RecordNftablesUpdateFailed(telemetry.NftOpDynamicAdd)
 		return err
 	}
-	a.trackDynamicIPs(s, ips)
+	a.trackDynamicIPs(s, clamped)
 	telemetry.RecordNftablesUpdate()
 	return nil
 }
 
 // trackDynamicIPs mirrors the just-added leases into the refresh state, so
 // the connection refresh loop knows which IPs each subject's dyn sets carry
-// and when they expire (same clamping as the nft elements written above).
-func (a *Applier) trackDynamicIPs(s subject.Subject, ips []nftables.ResolvedIP) {
+// and when they expire (using the exact deduplicated clamped TTLs written above).
+func (a *Applier) trackDynamicIPs(s subject.Subject, ips []clampedResolvedIP) {
 	st := a.states[s]
 	if st == nil {
 		st = &refreshState{}
 		a.states[s] = st
 	}
+	if st.dyn == nil {
+		st.dyn = make(map[netip.Addr]time.Time, len(ips))
+	}
 	now := a.now()
 	for _, r := range ips {
-		addr := r.Addr.Unmap()
-		if !addr.IsValid() {
-			continue
-		}
-		if st.dyn == nil {
-			st.dyn = make(map[netip.Addr]time.Time)
-		}
-		st.dyn[addr] = now.Add(nftables.ClampTTL(r.TTL))
+		st.dyn[r.addr] = now.Add(r.ttl)
 	}
 }
 
@@ -437,11 +790,20 @@ func (a *Applier) Remove(ctx context.Context, s subject.Subject) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	inst, ok := a.subjects[s]
-	if !ok {
+	qip, quarantined := a.quarantined[s]
+	if !ok && !quarantined {
 		return nil
 	}
 	var b strings.Builder
-	writeSubjectRemoveFragment(&b, s, inst.att, a.opts.MitmRedirectPort)
+	if ok {
+		writeSubjectRemoveFragment(&b, s, inst.att, a.opts.MitmRedirectPort)
+	}
+	if quarantined {
+		if err := validateQuarantineAddress(qip); err != nil {
+			return err
+		}
+		writeQuarantineElement(&b, "delete", qip)
+	}
 	if _, err := a.run(ctx, b.String()); err != nil {
 		if ctx.Err() != nil {
 			telemetry.RecordNftablesUpdateFailed(telemetry.NftOpRemove)
@@ -454,9 +816,11 @@ func (a *Applier) Remove(ctx context.Context, s subject.Subject) error {
 		}
 	}
 	delete(a.subjects, s)
+	delete(a.quarantined, s)
 	delete(a.states, s)
 	a.tableReady = true
-	a.recordRuleCountLocked()
+	a.adjustRuleCountLocked(inst.pol, nil)
+	telemetry.SetNftablesRuleCount(a.ruleCount)
 	telemetry.RecordNftablesUpdate()
 	return nil
 }
@@ -468,7 +832,7 @@ func (a *Applier) rebuildWithoutSubjectLocked(ctx context.Context, exclude subje
 	ctx, finish := a.opts.DropTelemetry.BeginReplacement(ctx)
 	defer finish()
 	var b strings.Builder
-	if err := a.writeTableHeader(&b); err != nil {
+	if err := a.writeTableHeader(&b, &exclude); err != nil {
 		return err
 	}
 	now := a.now()
@@ -513,7 +877,7 @@ func (a *Applier) ApplyAlwaysRulesReload(ctx context.Context, portFloor []policy
 	previousFloor := a.opts.PortFloorDenyRanges
 	a.opts.PortFloorDenyRanges = portFloor
 	var b strings.Builder
-	if err := a.writeTableHeader(&b); err != nil {
+	if err := a.writeTableHeader(&b, nil); err != nil {
 		a.opts.PortFloorDenyRanges = previousFloor
 		return err
 	}
@@ -550,7 +914,7 @@ func (a *Applier) ApplyAlwaysRulesReload(ctx context.Context, portFloor []policy
 	}
 	a.states = make(map[subject.Subject]*refreshState) // leases cleared with the table; the refresh mirror renews, never re-learns
 	a.tableReady = true
-	a.recordRuleCountLocked()
+	a.recomputeRuleCountLocked()
 	telemetry.RecordNftablesUpdate()
 	return nil
 }
@@ -565,9 +929,14 @@ func (a *Applier) ApplyAlwaysRulesReload(ctx context.Context, portFloor []policy
 // global — they live in the master chain ahead of the dispatch vmaps, so they
 // apply to every subject regardless of policy, matching the sidecar profile's
 // semantics.
-func (a *Applier) writeTableHeader(b *strings.Builder) error {
+func (a *Applier) writeTableHeader(b *strings.Builder, omitQuarantine *subject.Subject) error {
 	fmt.Fprintf(b, "delete table inet %s\n", TableName)
 	fmt.Fprintf(b, "add table inet %s\n", TableName)
+	if a.opts.SubjectQuarantine {
+		if err := a.writeQuarantineHeader(b, omitQuarantine); err != nil {
+			return err
+		}
+	}
 	fmt.Fprintf(b, "add map inet %s %s { type ipv4_addr : verdict; }\n", TableName, dispatchV4Map)
 	fmt.Fprintf(b, "add map inet %s %s { type ipv6_addr : verdict; }\n", TableName, dispatchV6Map)
 	fmt.Fprintf(b, "add map inet %s %s { type ipv4_addr : verdict; }\n", TableName, markingV4Map)
@@ -1040,21 +1409,78 @@ func writeDeleteDispatchElements(b *strings.Builder, att actionhandler.NetworkAt
 	}
 }
 
-// writeResolvedIPsFragment adds or renews DNS-learned IPs in a subject's
-// dynamic sets with clamped TTLs (mirrors pkg/nftables lease behavior).
-func writeResolvedIPsFragment(b *strings.Builder, s subject.Subject, ips []nftables.ResolvedIP) {
+type clampedResolvedIP struct {
+	addr netip.Addr
+	ttl  time.Duration
+}
+
+// clampResolvedIPs unmaps, filters invalid addresses, clamps TTLs once, and
+// deduplicates repeated addresses by retaining the longest clamped TTL so
+// kernel nft writes and in-memory st.dyn mirrors always agree.
+func clampResolvedIPs(ips []nftables.ResolvedIP) []clampedResolvedIP {
+	if len(ips) == 0 {
+		return nil
+	}
+	out := make([]clampedResolvedIP, 0, len(ips))
+	idxByAddr := make(map[netip.Addr]int, len(ips))
 	for _, r := range ips {
 		addr := r.Addr.Unmap()
-		var set string
-		if addr.Is4() {
-			set = dynSetName(s, "v4")
-		} else if addr.Is6() {
-			set = dynSetName(s, "v6")
-		} else {
+		if !addr.IsValid() {
 			continue
 		}
-		nftables.WriteTimedElement(b, TableName, set, addr, nftables.ClampTTL(r.TTL))
+		ttl := nftables.ClampTTL(r.TTL)
+		if idx, seen := idxByAddr[addr]; seen {
+			if ttl > out[idx].ttl {
+				out[idx].ttl = ttl
+			}
+			continue
+		}
+		idxByAddr[addr] = len(out)
+		out = append(out, clampedResolvedIP{addr: addr, ttl: ttl})
 	}
+	return out
+}
+
+// writeResolvedIPsFragment adds or renews DNS-learned IPs in a subject's
+// dynamic sets with clamped TTLs (mirrors pkg/nftables lease behavior).
+// Addresses are grouped per family and deduplicated so multi-IP updates emit
+// one add/delete/add-timeout triple per set instead of three commands per IP.
+func writeResolvedIPsFragment(b *strings.Builder, s subject.Subject, ips []nftables.ResolvedIP) {
+	writeClampedIPsFragment(b, s, clampResolvedIPs(ips))
+}
+
+func writeClampedIPsFragment(b *strings.Builder, s subject.Subject, ips []clampedResolvedIP) {
+	var v4, v6 []clampedResolvedIP
+	for _, r := range ips {
+		if r.addr.Is4() {
+			v4 = append(v4, r)
+		} else if r.addr.Is6() {
+			v6 = append(v6, r)
+		}
+	}
+	writeGroupedTimedElements(b, dynSetName(s, "v4"), v4)
+	writeGroupedTimedElements(b, dynSetName(s, "v6"), v6)
+}
+
+func writeGroupedTimedElements(b *strings.Builder, set string, ips []clampedResolvedIP) {
+	if len(ips) == 0 {
+		return
+	}
+	if len(ips) == 1 {
+		nftables.WriteTimedElement(b, TableName, set, ips[0].addr, ips[0].ttl)
+		return
+	}
+	plain := make([]string, len(ips))
+	timed := make([]string, len(ips))
+	for i, r := range ips {
+		s := r.addr.String()
+		plain[i] = s
+		timed[i] = fmt.Sprintf("%s timeout %ds", s, int(r.ttl/time.Second))
+	}
+	joinedPlain := strings.Join(plain, ", ")
+	fmt.Fprintf(b, "add element inet %s %s { %s }\n", TableName, set, joinedPlain)
+	fmt.Fprintf(b, "delete element inet %s %s { %s }\n", TableName, set, joinedPlain)
+	fmt.Fprintf(b, "add element inet %s %s { %s }\n", TableName, set, strings.Join(timed, ", "))
 }
 
 // writeRemainingLeasesFragment re-adds a subject's unexpired DNS-learned IPs

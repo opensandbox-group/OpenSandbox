@@ -15,6 +15,8 @@ In addition to the Project Maintainers above:
 
 - [@Generalwin](https://github.com/Generalwin)
 - [@Spground](https://github.com/Spground)
+- [@Yeaury](https://github.com/Yeaury)
+- [@comqx](https://github.com/comqx)
 - [@fengcone](https://github.com/fengcone)
 - [@hpliStartAgain](https://github.com/hpliStartAgain)
 - [@jianpingpei](https://github.com/jianpingpei)

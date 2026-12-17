@@ -32,6 +32,7 @@ const (
 	StateRunning    SandboxState = "Running"
 	StatePausing    SandboxState = "Pausing"
 	StatePaused     SandboxState = "Paused"
+	StateResuming   SandboxState = "Resuming"
 	StateStopping   SandboxState = "Stopping"
 	StateTerminated SandboxState = "Terminated"
 	StateFailed     SandboxState = "Failed"
@@ -486,8 +487,10 @@ type ListSnapshotsOptions struct {
 	SandboxID string
 	Name      string
 	States    []SnapshotState
-	Page      int
-	PageSize  int
+	// Page number (1-based). Zero uses the server default.
+	Page int
+	// PageSize is the number of items per page. Zero uses the server default.
+	PageSize int
 }
 
 type Endpoint struct {
@@ -626,9 +629,9 @@ type TemplateInfo struct {
 type ListTemplatesOptions struct {
 	// Metadata filters by key-value metadata (AND logic).
 	Metadata map[string]string
-	// Page number (1-based). Defaults to 1.
+	// Page number (1-based). Zero uses the server default.
 	Page int
-	// PageSize is the number of items per page (1-200). Defaults to 20.
+	// PageSize is the number of items per page (1-200). Zero uses the server default.
 	PageSize int
 }
 
@@ -646,11 +649,12 @@ type RenewExpirationResponse struct {
 }
 
 type PolicyStatusResponse struct {
-	Status          string         `json:"status,omitempty"`
-	Mode            string         `json:"mode,omitempty"`
-	EnforcementMode string         `json:"enforcementMode,omitempty"`
-	Reason          string         `json:"reason,omitempty"`
-	Policy          *NetworkPolicy `json:"policy,omitempty"`
+	Status             string         `json:"status,omitempty"`
+	Mode               string         `json:"mode,omitempty"`
+	EnforcementMode    string         `json:"enforcementMode,omitempty"`
+	Reason             string         `json:"reason,omitempty"`
+	Policy             *NetworkPolicy `json:"policy,omitempty"`
+	DroppedEstablished *int           `json:"droppedEstablished,omitempty"`
 }
 
 type CredentialSourceType string
@@ -1029,4 +1033,23 @@ type Metrics struct {
 	MemTotalMB float64 `json:"mem_total_mib"`
 	MemUsedMB  float64 `json:"mem_used_mib"`
 	Timestamp  int64   `json:"timestamp"`
+}
+
+// MetricsWithThrottling extends a resource snapshot with allocation-relative
+// CPU throttling counters. A nil field indicates an unavailable counter.
+type MetricsWithThrottling struct {
+	Metrics
+	CPUNrThrottled           *int64 `json:"cpu_nr_throttled,omitempty"`
+	CPUThrottledUsec         *int64 `json:"cpu_throttled_usec,omitempty"`
+	WorkloadCPUNrThrottled   *int64 `json:"workload_cpu_nr_throttled,omitempty"`
+	WorkloadCPUThrottledUsec *int64 `json:"workload_cpu_throttled_usec,omitempty"`
+}
+
+// MetricsWithPressure extends a resource snapshot with optional kernel avg10
+// stall percentages. A nil field indicates an unavailable reading.
+type MetricsWithPressure struct {
+	MetricsWithThrottling
+	CPUSomePressureAvg10 *float64 `json:"cpu_some_pressure_avg10,omitempty"`
+	MemFullPressureAvg10 *float64 `json:"mem_full_pressure_avg10,omitempty"`
+	IOFullPressureAvg10  *float64 `json:"io_full_pressure_avg10,omitempty"`
 }

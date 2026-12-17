@@ -42,6 +42,7 @@ from opensandbox_cli.utils import (
     DURATION,
     KEY_VALUE,
     handle_errors,
+    load_json_file,
     load_json_object,
     output_option,
     parse_nullable_duration,
@@ -80,6 +81,15 @@ def _normalize_sandbox_states(states: tuple[str, ...]) -> list[str] | None:
     return normalized
 
 
+def _parse_default_timeout(raw: str) -> timedelta | None:
+    try:
+        return parse_nullable_duration(raw)
+    except click.BadParameter as exc:
+        raise click.ClickException(
+            f"Invalid defaults.timeout '{raw}' in CLI config: {exc.format_message()}"
+        ) from exc
+
+
 @sandbox_group.command("create")
 @click.option("--image", "-i", required=False, help="Container image (e.g. python:3.11). Defaults to config value if set.")
 @click.option(
@@ -102,6 +112,11 @@ def _normalize_sandbox_states(states: tuple[str, ...]) -> list[str] | None:
     "snapshot_id",
     default=None,
     help="Snapshot ID to restore the sandbox from. Mutually exclusive with --image and --template.",
+)
+@click.option(
+    "--inherit-snapshot-resources",
+    is_flag=True,
+    help="Omit resource limits so the backend can inherit them from the snapshot. Requires --snapshot-id; conflicts with --resource.",
 )
 @click.option(
     "--file",
@@ -133,14 +148,14 @@ def _normalize_sandbox_states(states: tuple[str, ...]) -> list[str] | None:
     multiple=True,
     help="Entrypoint argv item. Repeat to build the full entrypoint.",
 )
-@click.option("--network-policy-file", type=click.Path(exists=True), default=None, help="Network policy JSON file.")
+@click.option("--network-policy-file", type=click.Path(exists=True, dir_okay=False), default=None, help="Network policy JSON file.")
 @click.option(
     "--credential-proxy",
     is_flag=True,
     default=False,
     help="Enable Credential Vault transparent proxy support. Requires --network-policy-file.",
 )
-@click.option("--volumes-file", type=click.Path(exists=True), default=None, help="Volumes JSON file (list of volume objects).")
+@click.option("--volumes-file", type=click.Path(exists=True, dir_okay=False), default=None, help="Volumes JSON file (list of volume objects).")
 @click.option("--skip-health-check", is_flag=True, default=False, help="Skip waiting for sandbox readiness.")
 @click.option("--ready-timeout", type=DURATION, default=None, help="Max wait time for sandbox readiness (e.g. 30s).")
 @output_option("table", "json", "yaml")
@@ -153,6 +168,7 @@ def sandbox_create(
     image_auth_password: str | None,
     template: str | None,
     snapshot_id: str | None,
+    inherit_snapshot_resources: bool,
     request_file: str | None,
     timeout_raw: str | None,
     envs: tuple[tuple[str, str], ...],
@@ -182,6 +198,8 @@ def sandbox_create(
             file_conflicts.append("--template")
         if snapshot_id:
             file_conflicts.append("--snapshot-id")
+        if inherit_snapshot_resources:
+            file_conflicts.append("--inherit-snapshot-resources")
         if timeout_raw is not None:
             file_conflicts.append("--timeout")
         if envs:
@@ -205,13 +223,16 @@ def sandbox_create(
                 f"--file cannot be combined with: {', '.join(file_conflicts)}."
             )
         file_req = _parse_sandbox_request_file(request_file)
+        file_pool_ref = (file_req["extensions"] or {}).get("poolRef", "").strip()
         if (
             file_req["image"] is None
             and file_req["template"] is None
             and file_req["snapshot_id"] is None
+            and not file_pool_ref
         ):
             raise click.ClickException(
-                f"Request file '{request_file}' must set one of 'image', 'templateId', or 'snapshotId'."
+                f"Request file '{request_file}' must set one of 'image', 'templateId', "
+                "'snapshotId', or 'extensions.poolRef'."
             )
         image_spec: SandboxImageSpec | str | None = file_req["image"]
         template = file_req["template"]
@@ -221,7 +242,7 @@ def sandbox_create(
         if not timeout_is_set:
             default_timeout = obj.resolved_config.get("default_timeout")
             if default_timeout:
-                timeout = parse_nullable_duration(default_timeout)
+                timeout = _parse_default_timeout(default_timeout)
                 timeout_is_set = True
         env = file_req["env"]
         metadata = file_req["metadata"]
@@ -236,6 +257,10 @@ def sandbox_create(
         secure_access = file_req["secure_access"]
         lifecycle = file_req["lifecycle"]
     else:
+        if inherit_snapshot_resources and not snapshot_id:
+            raise click.ClickException("--inherit-snapshot-resources requires --snapshot-id.")
+        if inherit_snapshot_resources and resources_kv:
+            raise click.ClickException("--inherit-snapshot-resources and --resource are mutually exclusive.")
         if template and snapshot_id:
             raise click.ClickException("--template and --snapshot-id are mutually exclusive.")
 
@@ -268,9 +293,10 @@ def sandbox_create(
                     "--snapshot-id cannot be combined with image auth options."
                 )
         else:
-            if image is None:
+            pool_ref = dict(extensions_kv).get("poolRef", "").strip()
+            if image is None and not pool_ref:
                 image = obj.resolved_config.get("default_image")
-            if not image:
+            if not image and not pool_ref:
                 raise click.ClickException(
                     "Sandbox image is required. Pass --image, use --file, or set defaults.image in the CLI config."
                 )
@@ -278,6 +304,10 @@ def sandbox_create(
         if bool(image_auth_username) != bool(image_auth_password):
             raise click.ClickException(
                 "Pass both --image-auth-username and --image-auth-password together."
+            )
+        if (image_auth_username or image_auth_password) and not image:
+            raise click.ClickException(
+                "--image-auth-username and --image-auth-password require --image."
             )
         if credential_proxy and not network_policy_file:
             raise click.ClickException(
@@ -292,11 +322,11 @@ def sandbox_create(
             timeout = None
             default_timeout = obj.resolved_config.get("default_timeout")
             if default_timeout:
-                timeout = parse_nullable_duration(default_timeout)
+                timeout = _parse_default_timeout(default_timeout)
                 timeout_is_set = True
 
         image_spec = image
-        if image_auth_username and image_auth_password:
+        if image and image_auth_username and image_auth_password:
             image_spec = SandboxImageSpec(
                 image=image,
                 auth=SandboxImageAuth(
@@ -317,15 +347,7 @@ def sandbox_create(
         credential_proxy_config = (
             CredentialProxyConfig(enabled=True) if credential_proxy else None
         )
-        volumes = None
-        if volumes_file:
-            with open(volumes_file) as f:
-                raw_volumes = json.load(f)
-            if not isinstance(raw_volumes, list):
-                raise click.ClickException(
-                    f"Volumes file must contain a JSON array, got {type(raw_volumes).__name__}."
-                )
-            volumes = [Volume(**item) for item in raw_volumes]
+        volumes = _load_volumes(volumes_file) if volumes_file else None
         secure_access = False
         lifecycle = None
 
@@ -339,72 +361,82 @@ def sandbox_create(
             "--timeout is required when creating a sandbox from a template (e.g. --timeout 30m)."
         )
 
-    with obj.output.spinner("Creating sandbox..."):
-        if template:
-            if timeout is None:
-                if request_file is not None:
+    sandbox = None
+    try:
+        with obj.output.spinner("Creating sandbox..."):
+            if template:
+                if timeout is None:
+                    if request_file is not None:
+                        raise click.ClickException(
+                            "'timeout': null (manual cleanup) is not supported in template mode."
+                        )
                     raise click.ClickException(
-                        "'timeout': null (manual cleanup) is not supported in template mode."
+                        "--timeout none (manual cleanup) is not supported in template mode."
                     )
-                raise click.ClickException(
-                    "--timeout none (manual cleanup) is not supported in template mode."
+                template_kwargs: dict = {}
+                if ready_timeout is not None:
+                    template_kwargs["ready_timeout"] = ready_timeout
+                if metadata is not None:
+                    template_kwargs["metadata"] = metadata
+                if extensions is not None:
+                    template_kwargs["extensions"] = extensions
+                if network_policy is not None:
+                    template_kwargs["network_policy"] = network_policy
+                if lifecycle is not None and lifecycle.idle_policy is not None:
+                    template_kwargs["idle_policy"] = lifecycle.idle_policy
+                sandbox = SandboxSync.create_from_template(
+                    template,
+                    timeout=timeout,
+                    connection_config=obj.connection_config,
+                    skip_health_check=skip_health_check,
+                    **template_kwargs,
                 )
-            template_kwargs: dict = {}
-            if ready_timeout is not None:
-                template_kwargs["ready_timeout"] = ready_timeout
-            if metadata is not None:
-                template_kwargs["metadata"] = metadata
-            if extensions is not None:
-                template_kwargs["extensions"] = extensions
-            if network_policy is not None:
-                template_kwargs["network_policy"] = network_policy
-            sandbox = SandboxSync.create_from_template(
-                template,
-                timeout=timeout,
-                connection_config=obj.connection_config,
-                skip_health_check=skip_health_check,
-                **template_kwargs,
-            )
-        else:
-            kwargs: dict = {
-                "connection_config": obj.connection_config,
-                "skip_health_check": skip_health_check,
-            }
-            if snapshot_id:
-                kwargs["snapshot_id"] = snapshot_id
-            if timeout_is_set:
-                kwargs["timeout"] = timeout
-            if ready_timeout is not None:
-                kwargs["ready_timeout"] = ready_timeout
-            if env is not None:
-                kwargs["env"] = env
-            if metadata is not None:
-                kwargs["metadata"] = metadata
-            if extensions is not None:
-                kwargs["extensions"] = extensions
-            if resource is not None:
-                kwargs["resource"] = resource
-            if resource_requests is not None:
-                kwargs["resource_requests"] = resource_requests
-            if entrypoint_argv is not None:
-                kwargs["entrypoint"] = entrypoint_argv
-            if platform is not None:
-                kwargs["platform"] = platform
-            if network_policy is not None:
-                kwargs["network_policy"] = network_policy
-            if credential_proxy_config is not None:
-                kwargs["credential_proxy"] = credential_proxy_config
-            if volumes is not None:
-                kwargs["volumes"] = volumes
-            if secure_access:
-                kwargs["secure_access"] = True
-            if lifecycle is not None:
-                kwargs["lifecycle"] = lifecycle
+            else:
+                kwargs: dict = {
+                    "connection_config": obj.connection_config,
+                    "skip_health_check": skip_health_check,
+                }
+                if snapshot_id:
+                    kwargs["snapshot_id"] = snapshot_id
+                if inherit_snapshot_resources:
+                    kwargs["inherit_snapshot_resources"] = True
+                if timeout_is_set:
+                    kwargs["timeout"] = timeout
+                if ready_timeout is not None:
+                    kwargs["ready_timeout"] = ready_timeout
+                if env is not None:
+                    kwargs["env"] = env
+                if metadata is not None:
+                    kwargs["metadata"] = metadata
+                if extensions is not None:
+                    kwargs["extensions"] = extensions
+                if resource is not None:
+                    kwargs["resource"] = resource
+                if resource_requests is not None:
+                    kwargs["resource_requests"] = resource_requests
+                if entrypoint_argv is not None:
+                    kwargs["entrypoint"] = entrypoint_argv
+                if platform is not None:
+                    kwargs["platform"] = platform
+                if network_policy is not None:
+                    kwargs["network_policy"] = network_policy
+                if credential_proxy_config is not None:
+                    kwargs["credential_proxy"] = credential_proxy_config
+                if volumes is not None:
+                    kwargs["volumes"] = volumes
+                if secure_access:
+                    kwargs["secure_access"] = True
+                if lifecycle is not None:
+                    kwargs["lifecycle"] = lifecycle
 
-            sandbox = SandboxSync.create(image_spec, **kwargs)
+                sandbox = SandboxSync.create(image_spec, **kwargs)
+        sandbox_id = sandbox.id
+    finally:
+        if sandbox is not None:
+            sandbox.close()
 
     details: dict[str, Any] = {
-        "id": sandbox.id,
+        "id": sandbox_id,
         "status": "created",
         "timeout": _describe_create_timeout(timeout_is_set, timeout),
     }
@@ -414,10 +446,12 @@ def sandbox_create(
         details["template"] = template
     elif snapshot_id:
         details["snapshot_id"] = snapshot_id
-    else:
+    elif image_spec is not None:
         details["image"] = (
             image_spec.image if isinstance(image_spec, SandboxImageSpec) else image_spec
         )
+    elif extensions and extensions.get("poolRef"):
+        details["pool_ref"] = extensions["poolRef"]
     obj.output.success_panel(
         details,
         title="Sandbox Created",
@@ -425,8 +459,31 @@ def sandbox_create(
 
 
 def _load_network_policy(path: str) -> NetworkPolicy:
-    with open(path) as f:
-        return NetworkPolicy(**json.load(f))
+    data = load_json_object(path, "network policy file")
+    try:
+        return NetworkPolicy.model_validate(data)
+    except ValidationError as exc:
+        raise click.ClickException(
+            f"Invalid network policy file '{path}': {validation_message(exc)}"
+        ) from exc
+
+
+def _load_volumes(path: str) -> list[Volume]:
+    raw_volumes = load_json_file(path, "volumes file")
+    if not isinstance(raw_volumes, list):
+        raise click.ClickException(
+            f"Volumes file must contain a JSON array, got {type(raw_volumes).__name__}."
+        )
+    volumes = []
+    for index, item in enumerate(raw_volumes):
+        try:
+            volumes.append(Volume.model_validate(item))
+        except ValidationError as exc:
+            raise click.ClickException(
+                f"Invalid volume at index {index} in volumes file '{path}': "
+                f"{validation_message(exc)}"
+            ) from exc
+    return volumes
 
 
 _SANDBOX_REQUEST_FILE_FIELDS = (
@@ -449,7 +506,8 @@ _SANDBOX_REQUEST_FILE_FIELDS = (
 )
 
 # Rejected alongside templateId: template mode fixes the workload shape on
-# the server (metadata, extensions, networkPolicy and timeout stay allowed).
+# the server (metadata, extensions, networkPolicy, lifecycle.idlePolicy and
+# timeout stay allowed).
 _TEMPLATE_MODE_FORBIDDEN_FILE_FIELDS = (
     "resourceLimits",
     "resourceRequests",
@@ -459,7 +517,6 @@ _TEMPLATE_MODE_FORBIDDEN_FILE_FIELDS = (
     "platform",
     "credentialProxy",
     "secureAccess",
-    "lifecycle",
 )
 
 
@@ -612,25 +669,6 @@ def _parse_sandbox_request_file(path: str) -> dict[str, Any]:
                 "seconds, or null for manual cleanup."
             )
 
-    if req["template"] is not None:
-        def _is_set(name: str) -> bool:
-            # Explicit `secureAccess: false` is the documented default and
-            # stays allowed alongside templateId.
-            if name == "secureAccess":
-                return data.get(name) is True
-            return data.get(name) is not None
-
-        fixed_fields = [
-            f"'{name}'"
-            for name in _TEMPLATE_MODE_FORBIDDEN_FILE_FIELDS
-            if _is_set(name)
-        ]
-        if fixed_fields:
-            raise click.ClickException(
-                "Template mode fixes the workload shape on the server; "
-                f"request file cannot combine 'templateId' with {', '.join(fixed_fields)}."
-            )
-
     req["env"] = _file_str_dict(data, "env", path)
     req["metadata"] = _file_str_dict(data, "metadata", path)
     req["extensions"] = _file_str_dict(data, "extensions", path)
@@ -680,6 +718,38 @@ def _parse_sandbox_request_file(path: str) -> dict[str, Any]:
             raise click.ClickException(
                 f"Request file field 'credentialProxy' in '{path}' must be a boolean "
                 "or an object."
+            )
+
+    if req["template"] is not None:
+        def _is_set(name: str) -> bool:
+            # Explicit disabled defaults stay allowed alongside templateId.
+            if name == "secureAccess":
+                return req["secure_access"] is True
+            if name == "credentialProxy":
+                return (
+                    req["credential_proxy"] is not None
+                    and req["credential_proxy"].enabled
+                )
+            return data.get(name) is not None
+
+        fixed_fields = [
+            f"'{name}'"
+            for name in _TEMPLATE_MODE_FORBIDDEN_FILE_FIELDS
+            if _is_set(name)
+        ]
+        lifecycle_cfg: SandboxLifecycle | None = req["lifecycle"]
+        if lifecycle_cfg is not None:
+            for attr, wire_name in (
+                ("pre_start", "lifecycle.preStart"),
+                ("periodic", "lifecycle.periodic"),
+                ("renewal_policy", "lifecycle.renewalPolicy"),
+            ):
+                if getattr(lifecycle_cfg, attr) is not None:
+                    fixed_fields.append(f"'{wire_name}'")
+        if fixed_fields:
+            raise click.ClickException(
+                "Template mode fixes the workload shape on the server; "
+                f"request file cannot combine 'templateId' with {', '.join(fixed_fields)}."
             )
 
     if (
@@ -795,7 +865,8 @@ def sandbox_get(obj: ClientContext, sandbox_id: str, output_format: str | None) 
     """Get sandbox details."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
     mgr = obj.get_manager()
-    info = mgr.get_sandbox_info(sandbox_id)
+    with obj.output.spinner("Fetching sandbox..."):
+        info = mgr.get_sandbox_info(sandbox_id)
     d = info.model_dump(mode="json")
 
     if obj.output.fmt in ("json", "yaml"):
@@ -949,6 +1020,8 @@ def sandbox_health(
                 {"sandbox_id": sandbox_id, "healthy": healthy},
                 title="Health Check",
             )
+        if not healthy:
+            raise click.exceptions.Exit(1)
     finally:
         sandbox.close()
 
@@ -977,7 +1050,7 @@ def sandbox_metrics(
             return
 
         m = sandbox.get_metrics()
-        obj.output.print_model(m, title="Sandbox Metrics")
+        obj.output.print_dict(m.model_dump(mode="json", exclude_none=True), title="Sandbox Metrics")
     finally:
         sandbox.close()
 
@@ -1059,7 +1132,7 @@ def _render_stream_metric(obj: ClientContext, metric: SandboxMetrics) -> None:
         return
 
     if obj.output.fmt == "json":
-        click.echo(json.dumps(metric.model_dump(mode="json"), default=str))
+        click.echo(json.dumps(metric.model_dump(mode="json", exclude_none=True), default=str))
         return
 
-    obj.output.print_model(metric)
+    obj.output.print_dict(metric.model_dump(mode="json", exclude_none=True), yaml_document_start=True)

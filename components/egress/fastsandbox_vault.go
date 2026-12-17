@@ -164,49 +164,59 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		if s.subjectRebinding(subj) {
 			return func() { http.Error(w, "subject rebind in progress", http.StatusServiceUnavailable) }
 		}
-		s.policyCommitMu.Lock()
-		defer s.policyCommitMu.Unlock()
+		unlockCommit := s.lockSubjectCommit(subj)
+		defer unlockCommit()
 		effective := s.vaultValidationPolicy(subj)
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		if s.subjectRebindingLocked(subj) {
+			s.mu.Unlock()
 			return func() { http.Error(w, "subject rebind in progress", http.StatusServiceUnavailable) }
 		}
 		if !registered || !s.fenceMatchesLocked(subj, fence) {
+			s.mu.Unlock()
 			return func() { http.Error(w, "unknown subject", http.StatusNotFound) }
 		}
 		if inc := strings.TrimSpace(r.Header.Get(constants.EgressVaultIncarnationHeader)); inc != "" && inc != fence.RuntimeInstanceID {
+			s.mu.Unlock()
 			return func() { http.Error(w, "expectedIncarnation mismatch", http.StatusPreconditionFailed) }
 		}
 		if s.vaultSealedLocked(subj) {
+			s.mu.Unlock()
 			return func() {
 				http.Error(w, "subject vault is sealed (paused); the bundle copy is already taken", http.StatusConflict)
 			}
 		}
 		if recovery := s.vaultRecovery.Load(); recovery != nil {
+			s.mu.Unlock()
 			return func() {
 				http.Error(w, "vault persistence recovery required: "+recovery.reason, http.StatusServiceUnavailable)
 			}
 		}
 		store := s.vaultForLocked(subj, fence)
 		if store == nil {
+			s.mu.Unlock()
 			return func() { http.Error(w, "unknown subject", http.StatusNotFound) }
 		}
 		if s.vaultSealedLocked(subj) {
+			s.mu.Unlock()
 			return func() {
 				http.Error(w, "subject vault is sealed (paused); the bundle copy is already taken", http.StatusConflict)
 			}
 		}
 		if entry, ok := s.vaults[subj]; ok {
 			if entry.vaultStateUnknown {
+				s.mu.Unlock()
 				return func() { http.Error(w, "vault state is unknown; refusing mutation", http.StatusServiceUnavailable) }
 			}
 			if entry.fileMeta.version >= credentialvault.VaultFileVersion2 {
+				s.mu.Unlock()
 				return func() {
 					http.Error(w, "v2 vault state is read-only until lineage-aware writes are supported", http.StatusConflict)
 				}
 			}
 		}
+		vaultFiles := s.vaultFiles
+		s.mu.Unlock()
 		pol := effective
 
 		var (
@@ -223,7 +233,10 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		case http.MethodDelete:
 			candidate, err = store.PrepareDelete()
 			if errors.Is(err, credentialvault.ErrNotFound) {
-				return s.vaultDeleteNotFoundResponseLocked(w, subj, fence)
+				s.mu.Lock()
+				resp := s.vaultDeleteNotFoundResponseLocked(w, subj, fence)
+				s.mu.Unlock()
+				return resp
 			}
 		}
 		if err != nil {
@@ -239,8 +252,10 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 			}
 		}
 
-		if s.vaultFiles == nil {
-			// Memory-only (persistence disabled): direct commit.
+		if vaultFiles == nil {
+			// Memory-only (persistence disabled): direct commit under s.mu.
+			s.mu.Lock()
+			defer s.mu.Unlock()
 			state, commitErr := store.CommitCandidate(candidate)
 			if commitErr != nil {
 				return func() { writeVaultRelayError(w, commitErr) }
@@ -250,7 +265,8 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		}
 
 		// Persistence enabled: encode the candidate — stamped with the owning
-		// runtime fence — then run the commit protocol.
+		// runtime fence — then run the commit protocol outside s.mu (the
+		// subject commit stripe serializes all writers for this subject).
 		var payload []byte
 		if candidate.Exists() {
 			full, fullErr := candidate.Full()
@@ -267,8 +283,12 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 				return func() { http.Error(w, "vault persistence failure", http.StatusInternalServerError) }
 			}
 		}
-		var state credentialvault.State
-		err = s.persistVaultCandidateLocked(
+		var (
+			state credentialvault.State
+			resp  func()
+		)
+		err = s.persistVaultCandidate(
+			vaultFiles,
 			subj,
 			func(fs vaultFileStore) (policy.FileMutationState, error) {
 				if payload == nil {
@@ -277,9 +297,20 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 				return fs.SaveRaw(payload)
 			},
 			func() error {
+				s.mu.Lock()
+				defer s.mu.Unlock()
 				var commitErr error
 				state, commitErr = store.CommitCandidate(candidate)
-				return commitErr
+				if commitErr != nil {
+					return commitErr
+				}
+				s.clearVaultDegradedLocked(subj)
+				if r.Method == http.MethodDelete {
+					resp = s.vaultWriteResponseLocked(w, r, subj, fence, func() { w.WriteHeader(http.StatusNoContent) })
+				} else {
+					resp = s.vaultWriteResponseLocked(w, r, subj, fence, func() { writeVaultRelayWriteResponse(w, r, state, created) })
+				}
+				return nil
 			},
 		)
 		if err != nil {
@@ -294,29 +325,42 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		}
 		if r.Method == http.MethodDelete {
 			logVaultCommitted(subj, "delete", credentialvault.State{}, 0)
-			return s.vaultWriteResponseLocked(w, r, subj, fence, func() { w.WriteHeader(http.StatusNoContent) })
+		} else {
+			logVaultCommitted(subj, vaultMutationAction(r.Method, created), state, 0)
 		}
-		logVaultCommitted(subj, vaultMutationAction(r.Method, created), state, 0)
-		return s.vaultWriteResponseLocked(w, r, subj, fence, func() { writeVaultRelayWriteResponse(w, r, state, created) })
+		return resp
 	}()
 }
 
-// Capture the exact install while publishing the local mutation. Only the
-// response callback waits, after releasing the commit locks.
-func (s *fastSandboxPolicyServer) vaultWriteResponseLocked(w http.ResponseWriter, r *http.Request, subj subject.Subject, fence subject.Fencing, success func()) func() {
+// snapshotWriteResponseLocked captures the exact install while the caller holds
+// s.mu to publish a local mutation. Only the returned callback waits, after
+// releasing the commit locks.
+func (s *fastSandboxPolicyServer) snapshotWriteResponseLocked(
+	w http.ResponseWriter,
+	r *http.Request,
+	subj subject.Subject,
+	fence subject.Fencing,
+	unconfirmedMsg string,
+	success func(),
+) func() {
+	intent := s.recordSubjectSnapshotLocked(subj, fence)
 	d := s.subjectDrain
 	if d == nil || !d.tlsAdmission {
-		s.recordSubjectSnapshotLocked(subj, fence)
 		return success
 	}
-	intent := s.enqueueSubjectSnapshotLocked(subj, fence, make(chan bool, 1))
 	return func() {
 		if s.awaitVaultWriteACK(r.Context(), intent) {
 			success()
 			return
 		}
-		http.Error(w, vaultProxyInstallationNotConfirmed, http.StatusServiceUnavailable)
+		http.Error(w, unconfirmedMsg, http.StatusServiceUnavailable)
 	}
+}
+
+// Capture the exact install while publishing the local mutation. Only the
+// response callback waits, after releasing the commit locks.
+func (s *fastSandboxPolicyServer) vaultWriteResponseLocked(w http.ResponseWriter, r *http.Request, subj subject.Subject, fence subject.Fencing, success func()) func() {
+	return s.snapshotWriteResponseLocked(w, r, subj, fence, vaultProxyInstallationNotConfirmed, success)
 }
 
 // A local tombstone is not proof of proxy cutover. Under the commit locks,

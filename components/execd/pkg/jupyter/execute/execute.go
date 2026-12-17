@@ -183,7 +183,6 @@ func newStreamExecutionState(startTime time.Time) *streamExecutionState {
 		acknowledged: make(chan struct{}),
 		result: &ExecutionResult{
 			Status:        "ok",
-			Stream:        make([]*StreamOutput, 0),
 			ExecutionTime: 0,
 		},
 	}
@@ -355,7 +354,9 @@ func (c *Client) registerExecuteCodeStreamHandlersLocked(state *streamExecutionS
 		}
 	}
 	register(MsgExecuteInput, func(*Message) {})
-	register(MsgDisplayData, func(*Message) {})
+	register(MsgDisplayData, func(msg *Message) {
+		c.handleDisplayData(msg, state, resultChan)
+	})
 	register(MsgExecuteReply, func(msg *Message) {
 		c.handleExecuteReply(msg, state, resultChan)
 	})
@@ -473,6 +474,24 @@ func (c *Client) handleExecuteResult(msg *Message, state *streamExecutionState, 
 	state.resultMutex.Unlock()
 }
 
+func (c *Client) handleDisplayData(msg *Message, state *streamExecutionState, resultChan chan *ExecutionResult) {
+	if msg.ParentHeader.MessageID != state.requestID {
+		return
+	}
+
+	var display DisplayData
+	if err := json.Unmarshal(msg.Content, &display); err != nil {
+		return
+	}
+	if len(display.Data) == 0 {
+		return
+	}
+
+	state.sendOutput(resultChan, &ExecutionResult{
+		ExecutionData: display.Data,
+	})
+}
+
 func (c *Client) handleStreamOutput(msg *Message, state *streamExecutionState, resultChan chan *ExecutionResult) {
 	if msg.ParentHeader.MessageID != state.requestID {
 		return
@@ -483,11 +502,9 @@ func (c *Client) handleStreamOutput(msg *Message, state *streamExecutionState, r
 		return
 	}
 
-	// See handleExecuteResult: resultChan send must stay outside the lock.
-	state.resultMutex.Lock()
-	state.result.Stream = append(state.result.Stream, &stream)
-	state.resultMutex.Unlock()
-
+	// Deliver each stream chunk directly without retaining it on state.result:
+	// finalizeExecution never emits accumulated Stream history, and keeping
+	// every chunk in memory causes unbounded heap growth on chatty cells.
 	notify := &ExecutionResult{
 		Stream: []*StreamOutput{&stream},
 	}

@@ -18,6 +18,9 @@ SQLite-backed snapshot repository.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
@@ -67,7 +70,7 @@ class SQLiteSnapshotRepository:
         return self._db_path
 
     def create(self, record: SnapshotRecord) -> SnapshotRecord:
-        with self._connect() as conn:
+        with self._connection() as conn:
             conn.execute(
                 """
                 INSERT INTO snapshots (
@@ -91,7 +94,7 @@ class SQLiteSnapshotRepository:
         return record
 
     def get(self, snapshot_id: str) -> SnapshotRecord | None:
-        with self._connect() as conn:
+        with self._connection() as conn:
             row = conn.execute(
                 """
                 SELECT
@@ -135,6 +138,10 @@ class SQLiteSnapshotRepository:
             clauses.append(f"state IN ({', '.join('?' for _ in query.states)})")
             params.extend(query.states)
 
+        if query.reason is not None:
+            clauses.append("reason = ?")
+            params.append(query.reason)
+
         if query.after_created_at is not None and query.after_id is not None:
             after_created_at = self._datetime_to_str(query.after_created_at)
             clauses.append("(created_at < ? OR (created_at = ? AND id < ?))")
@@ -145,7 +152,7 @@ class SQLiteSnapshotRepository:
         page_size = max(query.page_size, 1)
         offset = (page - 1) * page_size
 
-        with self._connect() as conn:
+        with self._connection() as conn:
             total_items = conn.execute(
                 f"SELECT COUNT(*) FROM snapshots {where_clause}",
                 tuple(params),
@@ -180,7 +187,7 @@ class SQLiteSnapshotRepository:
         )
 
     def update(self, record: SnapshotRecord) -> SnapshotRecord:
-        with self._connect() as conn:
+        with self._connection() as conn:
             conn.execute(
                 """
                 UPDATE snapshots
@@ -207,10 +214,17 @@ class SQLiteSnapshotRepository:
         self,
         record: SnapshotRecord,
         expected_state: SnapshotState,
+        *,
+        expected_reason: str | None = None,
     ) -> bool:
-        with self._connect() as conn:
+        where_clause = "WHERE id = ? AND state = ?"
+        where_params: tuple[object, ...] = (record.id, expected_state.value)
+        if expected_reason is not None:
+            where_clause += " AND reason = ?"
+            where_params += (expected_reason,)
+        with self._connection() as conn:
             cursor = conn.execute(
-                """
+                f"""
                 UPDATE snapshots
                 SET
                     source_sandbox_id = ?,
@@ -225,21 +239,21 @@ class SQLiteSnapshotRepository:
                     last_transition_at = ?,
                     created_at = ?,
                     updated_at = ?
-                WHERE id = ? AND state = ?
+                {where_clause}
                 """,
-                self._to_update_tuple(record) + (record.id, expected_state.value),
+                self._to_update_tuple(record) + where_params,
             )
             return cursor.rowcount == 1
 
     def delete(self, snapshot_id: str) -> None:
-        with self._connect() as conn:
+        with self._connection() as conn:
             conn.execute("DELETE FROM snapshots WHERE id = ?", (snapshot_id,))
 
     def close(self) -> None:
         """SQLite connections are scoped to individual operations."""
 
     def _initialize_schema(self) -> None:
-        with self._connect() as conn:
+        with self._connection() as conn:
             # Serialize schema inspection and keep table replacement and index creation atomic.
             conn.execute("BEGIN IMMEDIATE")
             self._recover_interrupted_rebuild(conn)
@@ -322,6 +336,15 @@ class SQLiteSnapshotRepository:
         conn.row_factory = sqlite3.Row
         return conn
 
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
     def _to_db_tuple(self, record: SnapshotRecord) -> tuple[object, ...]:
         return (
             record.id,
@@ -344,12 +367,22 @@ class SQLiteSnapshotRepository:
         return self._to_db_tuple(record)[1:]
 
     @staticmethod
-    def _datetime_to_str(value) -> str | None:
-        return value.isoformat() if value is not None else None
+    def _datetime_to_str(value: datetime | None) -> str | None:
+        if value is None:
+            return None
+        utc_val = (
+            value.astimezone(timezone.utc)
+            if value.tzinfo is not None
+            else value.replace(tzinfo=timezone.utc)
+        )
+        return utc_val.isoformat(timespec="microseconds")
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> SnapshotRecord:
         restore_config = json.loads(row["restore_config"])
+        created_at = SQLiteSnapshotRepository._str_to_datetime(row["created_at"])
+        updated_at = SQLiteSnapshotRepository._str_to_datetime(row["updated_at"])
+        assert created_at is not None and updated_at is not None
         return SnapshotRecord(
             id=row["id"],
             source_sandbox_id=row["source_sandbox_id"],
@@ -366,15 +399,16 @@ class SQLiteSnapshotRepository:
                     row["last_transition_at"]
                 ),
             ),
-            created_at=SQLiteSnapshotRepository._str_to_datetime(row["created_at"]),
-            updated_at=SQLiteSnapshotRepository._str_to_datetime(row["updated_at"]),
+            created_at=created_at,
+            updated_at=updated_at,
         )
 
     @staticmethod
-    def _str_to_datetime(value: str | None):
-        from datetime import datetime
-
-        return datetime.fromisoformat(value) if value is not None else None
+    def _str_to_datetime(value: str | None) -> datetime | None:
+        if value is None:
+            return None
+        parsed = datetime.fromisoformat(value)
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
 __all__ = [

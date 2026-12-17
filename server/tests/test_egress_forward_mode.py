@@ -21,6 +21,7 @@ from fastapi import FastAPI, HTTPException, status
 from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
 
+from opensandbox_server.api import credential_vault as credential_vault_api
 from opensandbox_server.api import network_policy as network_policy_api
 from opensandbox_server.api.schema import (
     CreateSandboxRequest,
@@ -205,20 +206,58 @@ def test_forward_mode_allows_plain_request():
     )
 
 
-@pytest.mark.parametrize("method", ["put", "patch"])
-def test_network_policy_mutation_rejected_in_forward_mode(monkeypatch, method):
+@pytest.mark.parametrize("method", ["get", "put", "patch", "delete"])
+def test_network_policy_operations_rejected_in_forward_mode(monkeypatch, method):
     proxied = MagicMock()
     monkeypatch.setattr(network_policy_api, "_proxy_http_request", proxied)
     monkeypatch.setattr(network_policy_api, "get_config", lambda: _docker_app_config())
     app = FastAPI()
     app.include_router(network_policy_api.router)
-    body = {"defaultAction": "allow", "egress": []} if method == "put" else []
+    kwargs = {}
+    if method == "put":
+        kwargs["json"] = {"defaultAction": "allow", "egress": []}
+    elif method == "patch":
+        kwargs["json"] = []
+    elif method == "delete":
+        kwargs["json"] = ["example.com"]
 
-    resp = getattr(TestClient(app), method)("/sandboxes/sbx-1/networkpolicy", json=body)
+    resp = client_request(TestClient(app), method, "/sandboxes/sbx-1/networkpolicy", **kwargs)
 
     assert resp.status_code == status.HTTP_400_BAD_REQUEST
     assert resp.json()["detail"]["code"] == SandboxErrorCodes.INVALID_PARAMETER
     proxied.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("post", "/sandboxes/sbx-1/credential-vault", {"credentials": [], "bindings": []}),
+        ("get", "/sandboxes/sbx-1/credential-vault", None),
+        ("patch", "/sandboxes/sbx-1/credential-vault", {}),
+        ("delete", "/sandboxes/sbx-1/credential-vault", None),
+        ("get", "/sandboxes/sbx-1/credential-vault/credentials", None),
+        ("get", "/sandboxes/sbx-1/credential-vault/credentials/tok", None),
+        ("get", "/sandboxes/sbx-1/credential-vault/bindings", None),
+        ("get", "/sandboxes/sbx-1/credential-vault/bindings/api", None),
+    ],
+)
+def test_credential_vault_operations_rejected_in_forward_mode(monkeypatch, method, path, body):
+    proxied = MagicMock()
+    monkeypatch.setattr(credential_vault_api, "_proxy_http_request", proxied)
+    monkeypatch.setattr(credential_vault_api, "get_config", lambda: _docker_app_config())
+    app = FastAPI()
+    app.include_router(credential_vault_api.router)
+    kwargs = {"json": body} if body is not None else {}
+
+    resp = client_request(TestClient(app), method, path, **kwargs)
+
+    assert resp.status_code == status.HTTP_400_BAD_REQUEST
+    assert resp.json()["detail"]["code"] == SandboxErrorCodes.INVALID_PARAMETER
+    proxied.assert_not_called()
+
+
+def client_request(client: TestClient, method: str, path: str, **kwargs):
+    return client.request(method.upper(), path, **kwargs)
 
 
 # --- Docker attachment --------------------------------------------------------
@@ -380,3 +419,51 @@ async def test_forward_mode_unreachable_gateway_fails_create(mock_docker):
     assert exc.value.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
     assert mock_client.api.create_container.call_count == 1  # sidecar only
     sidecar.remove.assert_called_with(force=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("egress_mode", ["dns+nft", "forward"])
+@pytest.mark.parametrize("scan_mode", ["detect", "quarantine"])
+@patch("opensandbox_server.services.docker.docker_service.docker")
+async def test_scan_admin_config_reaches_docker_without_request_override(mock_docker, egress_mode, scan_mode):
+    from opensandbox_server.config import EgressScanConfig
+
+    client = _mock_docker_client(mock_docker)
+    scan = EgressScanConfig(mode=scan_mode)
+    egress = _forward_egress(scan_detection=scan) if egress_mode == "forward" else EgressConfig(image="egress:latest", mode="dns+nft", scan_detection=scan)
+    app = _docker_app_config(egress=egress)
+    if egress_mode != "forward":
+        app.docker.drop_capabilities = ["NET_ADMIN"]
+    service = DockerSandboxService(config=app)
+    request = _create_request(env={"OPENSANDBOX_EGRESS_DROP_TELEMETRY": "off", "OPENSANDBOX_EGRESS_DROP_LOG_RATE": "1/day"})
+    if egress_mode != "forward":
+        request.network_policy = NetworkPolicy(default_action="deny", egress=[])
+    await _create(service, request)
+    sidecar_env = client.api.create_container.call_args_list[0].kwargs["environment"]
+    assert sidecar_env.count("OPENSANDBOX_EGRESS_DROP_TELEMETRY=sample") == 1
+    assert "OPENSANDBOX_EGRESS_DROP_TELEMETRY=off" not in sidecar_env
+    assert "OPENSANDBOX_EGRESS_DROP_LOG_RATE=1/day" not in sidecar_env
+    assert f"OPENSANDBOX_EGRESS_SCAN_DETECTION={scan_mode}" in sidecar_env
+    main = client.api.create_container.call_args_list[1].kwargs["host_config"]
+    assert "NET_ADMIN" in main["cap_drop"]
+    assert ("NET_RAW" in main["cap_drop"]) == (egress_mode == "forward" or scan_mode == "quarantine")
+
+
+@pytest.mark.asyncio
+@patch("opensandbox_server.services.docker.docker_service.docker")
+async def test_scan_quarantine_rejects_final_privileged_workload(mock_docker):
+    from opensandbox_server.config import EgressScanConfig
+
+    client = _mock_docker_client(mock_docker)
+    app = _docker_app_config(egress=_forward_egress(scan_detection=EgressScanConfig(mode="quarantine")))
+    service = DockerSandboxService(config=app)
+    original = service._base_host_config_kwargs
+
+    def unsafe(*args, **kwargs):
+        config = original(*args, **kwargs)
+        config["privileged"] = True
+        return config
+
+    with patch.object(service, "_base_host_config_kwargs", side_effect=unsafe), pytest.raises(HTTPException):
+        await _create(service, _create_request())
+    assert client.api.create_container.call_count == 1  # Sidecar only; workload never created.

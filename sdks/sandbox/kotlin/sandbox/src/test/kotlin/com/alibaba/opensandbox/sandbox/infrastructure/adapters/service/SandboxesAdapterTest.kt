@@ -17,6 +17,8 @@
 package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
+import com.alibaba.opensandbox.sandbox.api.SandboxesApi
+import com.alibaba.opensandbox.sandbox.api.models.ResumeSandboxRequest
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
@@ -80,6 +82,23 @@ class SandboxesAdapterTest {
     fun tearDown() {
         mockWebServer.shutdown()
         httpClientProvider.close()
+    }
+
+    @Test
+    fun `generated resume client sends an optional timeout body`() {
+        repeat(3) { mockWebServer.enqueue(MockResponse().setResponseCode(202)) }
+        val api = SandboxesApi(mockWebServer.url("/v1").toString())
+
+        api.sandboxesSandboxIdResumePost("sandbox-1")
+        api.sandboxesSandboxIdResumePost("sandbox-1", ResumeSandboxRequest(timeout = 3600L))
+        api.sandboxesSandboxIdResumePost("sandbox-1", ResumeSandboxRequest())
+
+        for (expectedBody in listOf("", """{"timeout":3600}""", """{"timeout":null}""")) {
+            val request = mockWebServer.takeRequest()
+            assertEquals("POST", request.method)
+            assertEquals("/v1/sandboxes/sandbox-1/resume", request.path)
+            assertEquals(expectedBody, request.body.readUtf8())
+        }
     }
 
     @Test

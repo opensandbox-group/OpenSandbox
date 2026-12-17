@@ -1183,3 +1183,39 @@ func TestHandleDelete_PortOnlyRulesViaEmptyTarget(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Result().StatusCode)
 	require.Len(t, proxy.updated.Egress, 0, "port-only rules go with the empty entry, domain rule with its target")
 }
+
+func TestHandlePolicy_RejectsBodyOverLimit(t *testing.T) {
+	validPrefix := `{"defaultAction":"allow"}`
+	tests := map[string]string{
+		// A real policy that does not fit used to fail as truncated JSON.
+		"oversized policy": `{"defaultAction":"deny","egress":[` +
+			strings.Repeat(`{"action":"allow","target":"example.com"},`, maxPolicyBodyBytes/40) +
+			`{"action":"allow","target":"example.org"}]}`,
+		// Bytes past the limit used to be ignored, so this invalid body was applied.
+		"trailing data past limit": validPrefix +
+			strings.Repeat(" ", maxPolicyBodyBytes-len(validPrefix)) + "not json",
+	}
+	for name, body := range tests {
+		t.Run(name, func(t *testing.T) {
+			proxy := &stubProxy{updated: policy.DefaultDenyPolicy()}
+			srv := &policyServer{proxy: proxy, enforcementMode: "dns"}
+
+			req := httptest.NewRequest(http.MethodPost, "/policy", strings.NewReader(body))
+			w := httptest.NewRecorder()
+			srv.handlePolicy(w, req)
+
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			require.Contains(t, w.Body.String(), "exceeds")
+			require.Equal(t, policy.ActionDeny, proxy.updated.DefaultAction, "policy must be unchanged")
+		})
+	}
+}
+
+func TestReadBodyWithLimit(t *testing.T) {
+	data, err := readBodyWithLimit(strings.NewReader("12345"), 5)
+	require.NoError(t, err)
+	require.Equal(t, "12345", string(data))
+
+	_, err = readBodyWithLimit(strings.NewReader("123456"), 5)
+	require.EqualError(t, err, "body exceeds 5 bytes")
+}

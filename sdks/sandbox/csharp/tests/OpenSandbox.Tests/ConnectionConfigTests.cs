@@ -237,4 +237,23 @@ public class ConnectionConfigTests
         config.Headers.Should().HaveCount(1);
         config.Headers[Constants.ApiKeyHeader].Should().Be("explicit-key");
     }
+
+    [Fact]
+    public void Constructor_WithSchemeInDomain_InfersDataPlaneProtocolUnlessOverridden()
+    {
+        var inferred = new ConnectionConfig(new ConnectionConfigOptions
+        {
+            Domain = "HTTPS://api.example.com"
+        });
+        inferred.Protocol.Should().Be(ConnectionProtocol.Https);
+        inferred.GetBaseUrl().Should().Be("https://api.example.com/v1");
+
+        var overridden = new ConnectionConfig(new ConnectionConfigOptions
+        {
+            Domain = "https://api.example.com",
+            Protocol = ConnectionProtocol.Http
+        });
+        overridden.Protocol.Should().Be(ConnectionProtocol.Http);
+        overridden.GetBaseUrl().Should().Be("https://api.example.com/v1");
+    }
 }

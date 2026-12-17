@@ -32,6 +32,7 @@ import (
 )
 
 const internalInitPath = "/internal/init"
+const admittedRevisionKey = "admittedBindingRevision"
 
 // preInitPaths must pass the runtime-init gate before the RuntimeBinding is
 // applied: liveness, readiness, and the internal runtime-init call.
@@ -69,6 +70,13 @@ func NewRouter(accessToken string) *gin.Engine {
 
 	registerFilesystemRoutes(r.Group(""))
 	registerFilesystemRoutes(r.Group("/v1/filesystem/:uid/:gid", filesystemIdentityMiddleware()))
+	// Watches are admitted here rather than through registerFilesystemRoutes:
+	// this process enforces the limits shared across streams, including the
+	// ones a worker serves under the identity prefix.
+	r.GET("/files/watch", func(ctx *gin.Context) {
+		controller.NewFilesystemController(ctx).WatchFiles(admittedRevision(ctx))
+	})
+	r.GET(identityWatchPath, serveIdentityWatch)
 
 	registerExecutionRoutes(r)
 	return r
@@ -148,8 +156,6 @@ func registerExecutionRoutes(r *gin.Engine) {
 		isolated.GET("/session/:sessionId/runs/:runId", withIsolated(func(c *controller.IsolatedSessionController) { c.GetRunStatus() }))
 		isolated.GET("/session/:sessionId/runs/:runId/logs", withIsolated(func(c *controller.IsolatedSessionController) { c.GetRunLogs() }))
 		isolated.DELETE("/session/:sessionId", withIsolated(func(c *controller.IsolatedSessionController) { c.Delete() }))
-		isolated.GET("/session/:sessionId/diff", withIsolated(func(c *controller.IsolatedSessionController) { c.Diff() }))
-		isolated.POST("/session/:sessionId/commit", withIsolated(func(c *controller.IsolatedSessionController) { c.Commit() }))
 		isolated.GET("/session/:sessionId/files/info", withIsolated(func(c *controller.IsolatedSessionController) { c.GetFilesInfo() }))
 		isolated.GET("/session/:sessionId/files/download", withIsolated(func(c *controller.IsolatedSessionController) { c.DownloadFile() }))
 		isolated.POST("/session/:sessionId/files/upload", withIsolated(func(c *controller.IsolatedSessionController) { c.UploadFile() }))
@@ -180,8 +186,16 @@ func withCode(fn func(*controller.CodeInterpretingController)) gin.HandlerFunc {
 
 func withMetric(fn func(*controller.MetricController)) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
-		fn(controller.NewMetricController(ctx))
+		fn(controller.NewMetricController(ctx, admittedRevision(ctx)))
 	}
+}
+
+// admittedRevision returns the runtime binding the request was authorized
+// under, so what it serves later can be checked against the current binding.
+func admittedRevision(ctx *gin.Context) *binding.Snapshot {
+	value, _ := ctx.Get(admittedRevisionKey)
+	revision, _ := value.(*binding.Snapshot)
+	return revision
 }
 
 func withPTY(fn func(*controller.PTYController)) gin.HandlerFunc {
@@ -256,13 +270,17 @@ func accessTokenMiddleware(legacyToken string) gin.HandlerFunc {
 			return
 		}
 
-		currentBinding := binding.Current()
+		revision := binding.CurrentSnapshot()
+		currentBinding := revision.Binding()
 		if !verifyAccessToken(currentBinding, presented, legacyToken, expectedHash, isHashed, hashValid) {
 			abortUnauthorized(ctx)
 			return
 		}
-		if fullPath == internalInitPath {
+		switch fullPath {
+		case internalInitPath:
 			ctx.Set(controller.InitAuthBindingContextKey, currentBinding)
+		case "/metrics", "/metrics/watch", "/files/watch", identityWatchPath:
+			ctx.Set(admittedRevisionKey, revision)
 		}
 		ctx.Next()
 	}

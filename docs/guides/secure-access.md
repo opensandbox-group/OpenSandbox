@@ -1,154 +1,127 @@
 ---
 title: Secure Access
-description: Authenticate inbound HTTP and WebSocket traffic to sandbox endpoints using static header tokens or signed short-lived URLs.
+description: Authenticate inbound HTTP and WebSocket traffic to Kubernetes sandbox endpoints using static tokens or signed short-lived URLs.
 ---
 
 # Secure Access
 
-Secure Access is OpenSandbox's inbound access control for sandbox endpoints. When enabled on a sandbox, the ingress gateway requires every caller to prove they are authorized before HTTP or WebSocket traffic reaches the sandbox.
+Secure Access enforces **inbound** authentication on sandbox endpoints (HTTP and WebSocket) as well as pod-to-pod `execd` access. When `secureAccess: true` is enabled on a sandbox, every caller must present either a per-sandbox **static header token** or a **signed short-lived URL** before traffic reaches the workload.
 
-Its counterparts:
+- Looking to protect **outbound** API keys? See [Credential Vault](/guides/credential-vault).
+- Looking to isolate the **container runtime**? See [Secure Container Runtime](/guides/secure-container).
 
-- [Credential Vault](/guides/credential-vault) — protects **outbound** requests.
-- [Secure Container Runtime](/guides/secure-container) — isolates the **workload**.
+## Backend Support and Prerequisites
 
-## Requirements
-
-- Kubernetes runtime (Docker rejects `secureAccess: true` with `400`).
-- `[ingress] mode = "gateway"`.
-- Signed URLs additionally require `[ingress.secure_access]` with at least one signing key.
-
-## How It Works
+| Backend / Mode | `secureAccess: true` | Notes |
+|---|---|---|
+| **Kubernetes Pod (`BatchSandbox` / `agent-sandbox`, on-demand)** | Supported | Requires `[ingress] mode = "gateway"` (signed URLs also require `[ingress.secure_access]` keys). |
+| **Kubernetes `extensions.poolRef` (pre-warmed `Pool`)** | Rejected (`400`) | Pre-created pool Pods cannot receive per-sandbox `EXECD_ACCESS_TOKEN` at startup. |
+| **Docker / Fast Sandbox (`fsb-`)** | Rejected (`400`) | Not supported via per-sandbox `secureAccess: true`. |
 
 ![Secure Access request flow](../public/images/secure-access.svg)
 
-On the **control plane**, creating a sandbox with `secureAccess: true` and calling `GetEndpoint` yields a per-sandbox opaque `SecureAccessToken`. Passing `?expires=<unix_seconds>` also mints a signed, time-limited routing token using the active key under `[ingress.secure_access]`.
+## Enable and Call Secured Endpoints
 
-On the **data plane**, the ingress gateway evaluates two mechanisms in a fixed order:
+### 1. Create a sandbox with `secureAccess`
 
-1. **Header present** → constant-time compare against `SecureAccessToken`. Mismatch returns `401` immediately; there is **no** fallback to the signed-URL branch.
-2. **Header absent** → parse the signed token, check `now ≤ expires`, verify the signature.
+When `secureAccess` is enabled, `getEndpoint(port)` returns the static `OpenSandbox-Secure-Access` token in `endpoint.headers` (and SDKs automatically attach `X-EXECD-ACCESS-TOKEN` to all `execd` command/file calls, blocking unauthenticated peer Pods from reaching `execd` directly). To hand out a shareable browser or webhook URL without exposing the static token, call `getSignedEndpoint(port, expiresUnixSeconds)` (epoch **seconds**, not milliseconds):
 
-Requests that pass either check are forwarded upstream with the header or signed prefix stripped, so the workload never sees the credential.
+::: code-group
 
-## Static Header Token
+```python [Python]
+import time
+from opensandbox import Sandbox
 
-`GetEndpoint` returns an opaque `SecureAccessToken`. Clients attach it as:
+sandbox = await Sandbox.create(
+    "python:3.11",
+    connection_config=config,
+    secure_access=True,
+)
 
-```http
-OpenSandbox-Secure-Access: <token>
+# Option A: Static header token (returned in endpoint.headers["OpenSandbox-Secure-Access"])
+ep = await sandbox.get_endpoint(8080)
+# Pass ep.headers when calling https://{ep.endpoint}/ from your backend
+
+# Option B: Signed URL valid for 1 hour (no extra header required)
+signed = await sandbox.get_signed_endpoint(8080, expires=int(time.time()) + 3600)
+print(signed.endpoint)
 ```
 
-SDKs pick this header up from the endpoint response automatically, so application code usually does not touch it.
+```ts [TypeScript]
+import { Sandbox } from "@alibaba-group/opensandbox";
 
-## Signed Short-Lived URLs
+const sandbox = await Sandbox.create({
+  connectionConfig: config,
+  image: "python:3.11",
+  secureAccess: true,
+});
 
-Mint a signed URL by adding `?expires=<unix_seconds>` (decimal `uint64` epoch seconds, **not** milliseconds):
+// Option A: Static header token in ep.headers["OpenSandbox-Secure-Access"]
+const ep = await sandbox.getEndpoint(8080);
 
+// Option B: Signed URL valid for 1 hour (Unix epoch seconds)
+const expires = Math.floor(Date.now() / 1000) + 3600;
+const signed = await sandbox.getSignedEndpoint(8080, expires);
+console.log(signed.endpoint);
 ```
-GET /sandboxes/{sandboxId}/endpoints/{port}?expires=<unix_seconds>
+
+```go [Go]
+sandbox, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreateOptions{
+	Image:        "python:3.11",
+	SecureAccess: true,
+})
+if err != nil {
+	return err
+}
+defer sandbox.Close()
+
+// Option A: Static header token in ep.Headers["OpenSandbox-Secure-Access"]
+ep, err := sandbox.GetEndpoint(ctx, 8080)
+
+// Option B: Signed URL valid for 1 hour (Unix epoch seconds)
+signed, err := sandbox.GetSignedEndpoint(ctx, 8080, time.Now().Add(time.Hour).Unix())
 ```
 
-The returned routing token has the shape:
+:::
 
-```
-{sandbox_id}-{port}-{expires_b36}-{signature}
-```
+### 2. How the gateway evaluates credentials
 
-where `expires_b36` is base-36 seconds and `signature` is 8 hex digits plus the 1-character `key_id` that signed it. The gateway accepts it in three routing modes:
+The Ingress Gateway checks inbound requests in fixed order and strips authentication artifacts before forwarding to the sandbox:
 
-| Mode     | Where the token appears |
-|----------|------------------------|
-| wildcard | Host: `{token}.<parent>` |
-| header   | Value of the sandbox routing header |
-| uri      | Path prefix: `/{sandbox_id}/{port}/{expires_b36}/{signature}/…` |
+1. **`OpenSandbox-Secure-Access` header present**: Validated in constant time against the sandbox token. A mismatch returns `401 Unauthorized` immediately (no fallback to a signed URL).
+2. **Header absent**: Parses and verifies the signed route token (`{sandbox_id}-{port}-{expires_b36}-{signature}`) and checks `now <= expires`:
+   - `wildcard` route mode: `{token}.<gateway-domain>`
+   - `header` route mode: value of the sandbox routing header
+   - `uri` route mode: `/{sandbox_id}/{port}/{expires_b36}/{signature}/...`
 
-Use signed URLs to hand out shareable, time-limited endpoints without exposing the static token.
+## Server and Gateway Configuration (Administrators)
 
-## Server Configuration
-
-Signed URLs need signing keys; the static header token does not.
+Static header tokens work whenever `[ingress] mode = "gateway"` is enabled. Signed short-lived URLs additionally require at least one HMAC signing key shared between the Lifecycle Server and the Ingress Gateway:
 
 ```toml
-# ~/.sandbox.toml
 [ingress]
 mode = "gateway"
 
 [ingress.gateway]
-# Wildcard mode requires a wildcard address (e.g. *.sandbox.example.com);
-# header and uri modes take a plain host (e.g. sandbox.example.com).
-address = "*.sandbox.example.com"
+address = "*.sandbox.example.com"   # Wildcard host for "wildcard" mode, or plain host for "header"/"uri"
 
 [ingress.gateway.route]
-mode = "wildcard"   # or "header" or "uri"
+mode = "wildcard"                   # "wildcard", "header", or "uri"
 
 [ingress.secure_access]
-active_key = "a"    # 1 char [0-9a-z], must exist in keys
+active_key = "a"                    # 1-char [0-9a-z], must exist in keys
 
 [[ingress.secure_access.keys]]
 key_id = "a"
-key = "<base64-encoded-secret>"   # raw base64, no "base64:" prefix
+key = "<raw-base64-encoded-secret>"
 ```
 
-The `opensandbox-server` Helm chart exposes the same shape under `server.gateway.secureAccess` and wires the keys into both the server and the ingress gateway.
+- **Helm & Kubernetes Secrets**: Configure `server.gateway.secureAccess` (or `server.gateway.secureAccess.existingSecret`) on the `opensandbox-server` chart, or inject `OPENSANDBOX_SECURE_ACCESS_KEYS` (`a=<base64>[,b=...]`) and `OPENSANDBOX_SECURE_ACCESS_ACTIVE_KEY` (`a`) via environment variables (and `--secure-access-keys` on `opensandbox-ingress-gateway`).
+- **Zero-downtime key rotation**: Append a new `key_id` entry to both Server and Gateway, deploy, then switch `active_key` to the new ID. Keep the retired key entry until all previously issued signed URLs have expired.
 
-To keep key material out of the config file, the server also accepts the `OPENSANDBOX_SECURE_ACCESS_KEYS` (`a=<base64-secret>[,b=...]`) and `OPENSANDBOX_SECURE_ACCESS_ACTIVE_KEY` (`a`) environment variables, which override the TOML block; the chart's `server.gateway.secureAccess.existingSecret` option sources them from a Secret.
+## Troubleshooting
 
-**Key rotation.** Add a new key entry, deploy, then flip `active_key`. Verification loads every configured key, so tokens signed by older keys stay valid until you remove them — keep old entries until the longest possible token lifetime has elapsed.
-
-## Enabling It
-
-Set `secureAccess: true` on create. SDK equivalents: Python `secure_access=True`, JS/TS `secureAccess: true`, C# `SecureAccess = true`.
-
-```bash
-curl -X POST http://localhost:8080/v1/sandboxes \
-  -H "Content-Type: application/json" \
-  -d '{
-    "image": {"uri": "python:3.11"},
-    "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
-    "entrypoint": ["python", "/app/main.py"],
-    "secureAccess": true
-  }'
-```
-
-## Calling a Secured Endpoint
-
-With the static header token:
-
-```bash
-# Fetch endpoint; the response carries OpenSandbox-Secure-Access.
-curl -s http://localhost:8080/v1/sandboxes/${SANDBOX_ID}/endpoints/8080
-
-curl -H "OpenSandbox-Secure-Access: ${TOKEN}" \
-  https://${SANDBOX_ID}-8080.sandbox.example.com/
-```
-
-With a signed URL (valid for one hour):
-
-```bash
-EXPIRES=$(( $(date +%s) + 3600 ))
-curl -s "http://localhost:8080/v1/sandboxes/${SANDBOX_ID}/endpoints/8080?expires=${EXPIRES}"
-# → https://{sandbox_id}-8080-{expires_b36}-{signature}.sandbox.example.com/
-```
-
-## Errors
-
-| Code | Cause |
-|------|-------|
-| `400` | `secureAccess: true` on Docker; malformed `expires` or routing token; invalid `expires_b36` / `port` / `signature`. |
-| `401` | Header mismatch; signed URL expired; bad signature; unknown key ID; secure access required but no credential presented. |
-
-Omitting `expires` on `GetEndpoint` is not a `400` — it returns the unsigned response, still carrying the static `SecureAccessToken`.
-
-## Notes
-
-- Enforcement covers the ingress gateway, for both HTTP and WebSocket.
-- The gateway strips `OpenSandbox-Secure-Access` and any signed URI prefix before forwarding.
-- In URI mode, path segments that resemble `expires_b36/signature` are only interpreted as a signed prefix when the sandbox actually has secure access enabled; otherwise the full path is forwarded unchanged.
-- Secure Access is independent of the execd access token (`X-EXECD-ACCESS-TOKEN`) and Credential Vault; all can be used together.
-
-## See Also
-
-- [Credential Vault](/guides/credential-vault)
-- [Secure Container Runtime](/guides/secure-container)
-- [Ingress component](/architecture/network/ingress)
+| HTTP Status | Common Cause |
+|---|---|
+| `400 Bad Request` | `secureAccess: true` requested on Docker, Fast Sandbox, or with `extensions.poolRef`; or `expires` query parameter is malformed (must be Unix epoch **seconds**). |
+| `401 Unauthorized` | Missing credential, mismatched `OpenSandbox-Secure-Access` header, expired signed URL, or gateway missing the `key_id` configured on the server. |

@@ -20,6 +20,26 @@ import (
 	"strings"
 )
 
+func parsePressureAvg10(data []byte, stall string) *float64 {
+	for line := range strings.SplitSeq(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != stall {
+			continue
+		}
+		for _, field := range fields[1:] {
+			if raw, ok := strings.CutPrefix(field, "avg10="); ok {
+				value, err := strconv.ParseFloat(raw, 64)
+				if err == nil && value >= 0 && value <= 100 {
+					return &value
+				}
+				return nil
+			}
+		}
+		return nil
+	}
+	return nil
+}
+
 // parseMemoryStatField extracts one "<field> <value>" line from a cgroup
 // memory.stat file (v2 and v1 share the format).
 func parseMemoryStatField(data []byte, field string) (int64, bool) {
@@ -35,18 +55,44 @@ func parseMemoryStatField(data []byte, field string) (int64, bool) {
 	return 0, false
 }
 
-// parseCPUStatUsageUSec extracts usage_usec from a cgroup v2 cpu.stat.
-func parseCPUStatUsageUSec(data []byte) (uint64, bool) {
-	for _, line := range strings.Split(string(data), "\n") {
-		if fields := strings.Fields(line); len(fields) == 2 && fields[0] == "usage_usec" {
+// parseCPUStat reads usage and optionally throttling in one pass. Keep the
+// v1 time in nanoseconds until after delta and rollback detection.
+func parseCPUStat(data []byte, throttling *cpuStatThrottling, v1 bool) (usage uint64, usageOK bool) {
+	timeKey, timeBits := "throttled_usec", 63
+	if v1 {
+		timeKey, timeBits = "throttled_time", 64
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+		switch fields[0] {
+		case "usage_usec":
 			value, err := strconv.ParseUint(fields[1], 10, 64)
-			if err != nil {
-				return 0, false
+			usage, usageOK = value, err == nil
+			if throttling == nil {
+				return usage, usageOK
 			}
-			return value, true
+		case "nr_throttled":
+			if throttling != nil {
+				throttling.nrThrottled = parseThrottleCounter(fields[1], 63)
+			}
+		case timeKey:
+			if throttling != nil {
+				throttling.throttledTime = parseThrottleCounter(fields[1], timeBits)
+			}
 		}
 	}
-	return 0, false
+	return usage, usageOK
+}
+
+func parseThrottleCounter(field string, bits int) *uint64 {
+	value, err := strconv.ParseUint(field, 10, bits)
+	if err != nil {
+		return nil
+	}
+	return &value
 }
 
 // parseSingleUint parses a file holding one unsigned integer, e.g. the

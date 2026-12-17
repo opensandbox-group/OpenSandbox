@@ -38,10 +38,11 @@ const (
 	PoolModeResourceAware       = "ResourceAware"
 	PoolModeLegacySlot          = "LegacySlot"
 
-	DefaultProfileName        = "fast-sandbox-overlaybd-ref"
-	DefaultRegistryHostPath   = "/var/lib/opensandbox-bench/registry"
-	DefaultPoolNetworkCIDR    = "172.16.0.0/20"
-	DefaultMaxSandboxesPerPod = 1000
+	DefaultProfileName                          = "fast-sandbox-overlaybd-ref"
+	DefaultRegistryHostPath                     = "/var/lib/opensandbox-bench/registry"
+	DefaultPoolNetworkCIDR                      = "172.16.0.0/20"
+	DefaultMaxSandboxesPerPod                   = 1000
+	DefaultEgressScaleEnforcementTimeoutSeconds = 90
 )
 
 // SupportedRuntimes lists every runtime a BenchmarkProfile may declare; Validate rejects others.
@@ -119,10 +120,10 @@ type FastSandboxSpec struct {
 }
 
 type FastSandboxRuntimeSpec struct {
-	OCI OCIRuntimeSpec `yaml:"oci" json:"oci"`
+	OverlayBD OverlayBDRuntimeSpec `yaml:"overlaybd" json:"overlaybd"`
 }
 
-type OCIRuntimeSpec struct {
+type OverlayBDRuntimeSpec struct {
 	Enabled     bool `yaml:"enabled" json:"enabled"`
 	CacheSizeGB int  `yaml:"cacheSizeGB" json:"cacheSizeGB"`
 	PoolLow     int  `yaml:"poolLow" json:"poolLow"`
@@ -156,6 +157,7 @@ type FastSandboxPoolSpec struct {
 	EgressImage           string                  `yaml:"egressImage,omitempty" json:"egressImage,omitempty"`
 	NetworkCIDR           string                  `yaml:"networkCIDR,omitempty" json:"networkCIDR,omitempty"`
 	ImagePullSecrets      []string                `yaml:"imagePullSecrets,omitempty" json:"imagePullSecrets,omitempty"`
+	SoftMemoryReclaim     bool                    `yaml:"softMemoryReclaim,omitempty" json:"softMemoryReclaim,omitempty"`
 }
 
 type OvercommitRatioSpec struct {
@@ -177,6 +179,7 @@ type SuitesSpec struct {
 	ScheduleBurst       *ScheduleBurstSuiteSpec       `yaml:"scheduleBurst,omitempty" json:"scheduleBurst,omitempty"`
 	SteadyChurn         *SteadyChurnSuiteSpec         `yaml:"steadyChurn,omitempty" json:"steadyChurn,omitempty"`
 	PauseResume         *PauseResumeSuiteSpec         `yaml:"pauseResume,omitempty" json:"pauseResume,omitempty"`
+	FullSnapshot        *FullSnapshotSuiteSpec        `yaml:"fullSnapshot,omitempty" json:"fullSnapshot,omitempty"`
 	RootfsOnlyRestore   *RootfsOnlyRestoreSuiteSpec   `yaml:"rootfsOnlyRestore,omitempty" json:"rootfsOnlyRestore,omitempty"`
 	WakeStorm           *WakeStormSuiteSpec           `yaml:"wakeStorm,omitempty" json:"wakeStorm,omitempty"`
 	HighDensitySoak     *HighDensitySoakSuiteSpec     `yaml:"highDensitySoak,omitempty" json:"highDensitySoak,omitempty"`
@@ -184,6 +187,10 @@ type SuitesSpec struct {
 	DataplaneMicrobench *DataplaneMicrobenchSuiteSpec `yaml:"dataplaneMicrobench,omitempty" json:"dataplaneMicrobench,omitempty"`
 	NoisyNeighbor       *NoisyNeighborSuiteSpec       `yaml:"noisyNeighbor,omitempty" json:"noisyNeighbor,omitempty"`
 	RolloutDisruption   *RolloutDisruptionSuiteSpec   `yaml:"rolloutDisruption,omitempty" json:"rolloutDisruption,omitempty"`
+	EgressScale         *EgressScaleSuiteSpec         `yaml:"egressScale,omitempty" json:"egressScale,omitempty"`
+	SoftMemoryReclaim   *SoftMemoryReclaimSuiteSpec   `yaml:"softMemoryReclaim,omitempty" json:"softMemoryReclaim,omitempty"`
+	MixedWorkload       *MixedWorkloadSuiteSpec       `yaml:"mixedWorkload,omitempty" json:"mixedWorkload,omitempty"`
+	MixedOOMIsolation   *MixedWorkloadSuiteSpec       `yaml:"mixedOomIsolation,omitempty" json:"mixedOomIsolation,omitempty"`
 	Custom              map[string]map[string]any     `yaml:"custom,omitempty" json:"custom,omitempty"`
 }
 
@@ -201,12 +208,63 @@ type SteadyChurnSuiteSpec struct {
 	TraceSamplerArg *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
 }
 
+type PauseResumeHeavyCaseSpec struct {
+	Name           string `yaml:"name,omitempty" json:"name,omitempty"`
+	Mode           string `yaml:"mode,omitempty" json:"mode,omitempty"`
+	DirtyUpperMiB  int    `yaml:"dirtyUpperMiB" json:"dirtyUpperMiB"`
+	DirtyMemoryMiB int    `yaml:"dirtyMemoryMiB" json:"dirtyMemoryMiB"`
+	Incompressible bool   `yaml:"incompressible,omitempty" json:"incompressible,omitempty"`
+}
+
+type PauseResumeConcurrentSpec struct {
+	Concurrency    int  `yaml:"concurrency" json:"concurrency"`
+	DirtyUpperMiB  int  `yaml:"dirtyUpperMiB" json:"dirtyUpperMiB"`
+	DirtyMemoryMiB int  `yaml:"dirtyMemoryMiB" json:"dirtyMemoryMiB"`
+	Incompressible bool `yaml:"incompressible,omitempty" json:"incompressible,omitempty"`
+}
+
+type PauseResumeRapidLoopSpec struct {
+	Rounds                int  `yaml:"rounds" json:"rounds"`
+	InitialDirtyUpperMiB  int  `yaml:"initialDirtyUpperMiB,omitempty" json:"initialDirtyUpperMiB,omitempty"`
+	DeltaDirtyUpperMiB    int  `yaml:"deltaDirtyUpperMiB,omitempty" json:"deltaDirtyUpperMiB,omitempty"`
+	InitialDirtyMemoryMiB int  `yaml:"initialDirtyMemoryMiB,omitempty" json:"initialDirtyMemoryMiB,omitempty"`
+	DeltaDirtyMemoryMiB   int  `yaml:"deltaDirtyMemoryMiB,omitempty" json:"deltaDirtyMemoryMiB,omitempty"`
+	Incompressible        bool `yaml:"incompressible,omitempty" json:"incompressible,omitempty"`
+}
+
 type PauseResumeSuiteSpec struct {
-	Modes                        []string `yaml:"modes" json:"modes"`
-	DirtyUpperMiB                []int    `yaml:"dirtyUpperMiB" json:"dirtyUpperMiB"`
-	ChainSquashRounds            int      `yaml:"chainSquashRounds" json:"chainSquashRounds"`
-	ChainSquashTemplateMemoryMiB int      `yaml:"chainSquashTemplateMemoryMiB" json:"chainSquashTemplateMemoryMiB"`
-	TraceSamplerArg              *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
+	Modes                        []string                   `yaml:"modes" json:"modes"`
+	DirtyUpperMiB                []int                      `yaml:"dirtyUpperMiB" json:"dirtyUpperMiB"`
+	ChainSquashRounds            int                        `yaml:"chainSquashRounds" json:"chainSquashRounds"`
+	ChainSquashTemplateMemoryMiB int                        `yaml:"chainSquashTemplateMemoryMiB" json:"chainSquashTemplateMemoryMiB"`
+	HeavyCases                   []PauseResumeHeavyCaseSpec `yaml:"heavyCases,omitempty" json:"heavyCases,omitempty"`
+	ConcurrentPause              *PauseResumeConcurrentSpec `yaml:"concurrentPause,omitempty" json:"concurrentPause,omitempty"`
+	RapidImmediateLoop           *PauseResumeRapidLoopSpec  `yaml:"rapidImmediateLoop,omitempty" json:"rapidImmediateLoop,omitempty"`
+	TraceSamplerArg              *float64                   `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
+}
+
+type FullSnapshotCaseSpec struct {
+	Name           string `yaml:"name,omitempty" json:"name,omitempty"`
+	DirtyUpperMiB  int    `yaml:"dirtyUpperMiB" json:"dirtyUpperMiB"`
+	DirtyMemoryMiB int    `yaml:"dirtyMemoryMiB" json:"dirtyMemoryMiB"`
+	Incompressible bool   `yaml:"incompressible,omitempty" json:"incompressible,omitempty"`
+	CrossNode      bool   `yaml:"crossNode,omitempty" json:"crossNode,omitempty"`
+}
+
+type FullSnapshotRepeatedSpec struct {
+	Rounds                int  `yaml:"rounds" json:"rounds"`
+	InitialDirtyUpperMiB  int  `yaml:"initialDirtyUpperMiB,omitempty" json:"initialDirtyUpperMiB,omitempty"`
+	DeltaDirtyUpperMiB    int  `yaml:"deltaDirtyUpperMiB,omitempty" json:"deltaDirtyUpperMiB,omitempty"`
+	InitialDirtyMemoryMiB int  `yaml:"initialDirtyMemoryMiB,omitempty" json:"initialDirtyMemoryMiB,omitempty"`
+	DeltaDirtyMemoryMiB   int  `yaml:"deltaDirtyMemoryMiB,omitempty" json:"deltaDirtyMemoryMiB,omitempty"`
+	Incompressible        bool `yaml:"incompressible,omitempty" json:"incompressible,omitempty"`
+	CloneLast             bool `yaml:"cloneLast,omitempty" json:"cloneLast,omitempty"`
+}
+
+type FullSnapshotSuiteSpec struct {
+	Cases             []FullSnapshotCaseSpec    `yaml:"cases,omitempty" json:"cases,omitempty"`
+	RepeatedSnapshots *FullSnapshotRepeatedSpec `yaml:"repeatedSnapshots,omitempty" json:"repeatedSnapshots,omitempty"`
+	TraceSamplerArg   *float64                  `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
 }
 
 type ResourceOverrideSpec struct {
@@ -290,6 +348,110 @@ type RolloutDisruptionSuiteSpec struct {
 	DaemonSetName           string   `yaml:"daemonSetName,omitempty" json:"daemonSetName,omitempty"`
 	ReadinessPollMs         int      `yaml:"readinessPollMs,omitempty" json:"readinessPollMs,omitempty"`
 	TraceSamplerArg         *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
+}
+
+type EgressScaleSuiteSpec struct {
+	Steps                     []int    `yaml:"steps,omitempty" json:"steps,omitempty"`
+	BatchCreateConcurrency    int      `yaml:"batchCreateConcurrency,omitempty" json:"batchCreateConcurrency,omitempty"`
+	MaxBatchFailureRate       float64  `yaml:"maxBatchFailureRate,omitempty" json:"maxBatchFailureRate,omitempty"`
+	MarginalProbeCount        int      `yaml:"marginalProbeCount,omitempty" json:"marginalProbeCount,omitempty"`
+	UpdateWaveConcurrency     int      `yaml:"updateWaveConcurrency,omitempty" json:"updateWaveConcurrency,omitempty"`
+	EnforcementProbeCount     int      `yaml:"enforcementProbeCount,omitempty" json:"enforcementProbeCount,omitempty"`
+	EnforcementPollIntervalMs int      `yaml:"enforcementPollIntervalMs,omitempty" json:"enforcementPollIntervalMs,omitempty"`
+	EnforcementTimeoutSeconds int      `yaml:"enforcementTimeoutSeconds,omitempty" json:"enforcementTimeoutSeconds,omitempty"`
+	EchoServiceHost           string   `yaml:"echoServiceHost,omitempty" json:"echoServiceHost,omitempty"`
+	EchoListenPort            int      `yaml:"echoListenPort,omitempty" json:"echoListenPort,omitempty"`
+	ReadinessPollMs           int      `yaml:"readinessPollMs,omitempty" json:"readinessPollMs,omitempty"`
+	SandboxTimeoutSeconds     int      `yaml:"sandboxTimeoutSeconds,omitempty" json:"sandboxTimeoutSeconds,omitempty"`
+	SkipSingleNodeIsolation   bool     `yaml:"skipSingleNodeIsolation,omitempty" json:"skipSingleNodeIsolation,omitempty"`
+	TraceSamplerArg           *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
+}
+
+type SoftMemoryReclaimSuiteSpec struct {
+	Modes            []string `yaml:"modes,omitempty" json:"modes,omitempty"`
+	TargetBudgetMiB  int      `yaml:"targetBudgetMiB,omitempty" json:"targetBudgetMiB,omitempty"`
+	FleetSize        int      `yaml:"fleetSize,omitempty" json:"fleetSize,omitempty"`
+	QuietHoldSeconds int      `yaml:"quietHoldSeconds,omitempty" json:"quietHoldSeconds,omitempty"`
+	FastletImage     string   `yaml:"fastletImage,omitempty" json:"fastletImage,omitempty"`
+	TraceSamplerArg  *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
+}
+
+type MixedWorkloadSuiteSpec struct {
+	Steps                   []int    `yaml:"steps,omitempty" json:"steps,omitempty"`
+	DurationSecondsPerTier  int      `yaml:"durationSecondsPerTier,omitempty" json:"durationSecondsPerTier,omitempty"`
+	ActiveRatio             float64  `yaml:"activeRatio,omitempty" json:"activeRatio,omitempty"`
+	BurstRatio              float64  `yaml:"burstRatio,omitempty" json:"burstRatio,omitempty"`
+	ActiveCPUCores          float64  `yaml:"activeCpuCores,omitempty" json:"activeCpuCores,omitempty"`
+	ActiveMemoryMiB         int      `yaml:"activeMemoryMiB,omitempty" json:"activeMemoryMiB,omitempty"`
+	ActiveDiskMiB           int      `yaml:"activeDiskMiB,omitempty" json:"activeDiskMiB,omitempty"`
+	BurstCPUCores           float64  `yaml:"burstCpuCores,omitempty" json:"burstCpuCores,omitempty"`
+	BurstMemoryMiB          int      `yaml:"burstMemoryMiB,omitempty" json:"burstMemoryMiB,omitempty"`
+	BurstDiskMiB            int      `yaml:"burstDiskMiB,omitempty" json:"burstDiskMiB,omitempty"`
+	BurstStressSeconds      int      `yaml:"burstStressSeconds,omitempty" json:"burstStressSeconds,omitempty"`
+	BurstCooldownSeconds    int      `yaml:"burstCooldownSeconds,omitempty" json:"burstCooldownSeconds,omitempty"`
+	BurstCreateConcurrency  int      `yaml:"burstCreateConcurrency,omitempty" json:"burstCreateConcurrency,omitempty"`
+	BatchCreateConcurrency  int      `yaml:"batchCreateConcurrency,omitempty" json:"batchCreateConcurrency,omitempty"`
+	MaxFailureRate          float64  `yaml:"maxFailureRate,omitempty" json:"maxFailureRate,omitempty"`
+	ProbeSampleSize         int      `yaml:"probeSampleSize,omitempty" json:"probeSampleSize,omitempty"`
+	ProbeIntervalSeconds    int      `yaml:"probeIntervalSeconds,omitempty" json:"probeIntervalSeconds,omitempty"`
+	EchoServiceHost         string   `yaml:"echoServiceHost,omitempty" json:"echoServiceHost,omitempty"`
+	EchoListenPort          int      `yaml:"echoListenPort,omitempty" json:"echoListenPort,omitempty"`
+	DrainBetweenTiers       bool     `yaml:"drainBetweenTiers,omitempty" json:"drainBetweenTiers,omitempty"`
+	MeasureRecovery         *bool    `yaml:"measureRecovery,omitempty" json:"measureRecovery,omitempty"`
+	MinStateRootFreeGiB     int      `yaml:"minStateRootFreeGiB,omitempty" json:"minStateRootFreeGiB,omitempty"`
+	ReadinessPollMs         int      `yaml:"readinessPollMs,omitempty" json:"readinessPollMs,omitempty"`
+	SandboxTimeoutSeconds   int      `yaml:"sandboxTimeoutSeconds,omitempty" json:"sandboxTimeoutSeconds,omitempty"`
+	SkipSingleNodeIsolation bool     `yaml:"skipSingleNodeIsolation,omitempty" json:"skipSingleNodeIsolation,omitempty"`
+	OvercommitMemoryRatio   float64  `yaml:"overcommitMemoryRatio,omitempty" json:"overcommitMemoryRatio,omitempty"`
+	TargetBudgetMiB         int      `yaml:"targetBudgetMiB,omitempty" json:"targetBudgetMiB,omitempty"`
+	VerifyOOMIsolation      *bool    `yaml:"verifyOomIsolation,omitempty" json:"verifyOomIsolation,omitempty"`
+	PostOOMProbeCount       int      `yaml:"postOomProbeCount,omitempty" json:"postOomProbeCount,omitempty"`
+	TraceSamplerArg         *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
+}
+
+// VerifyOOMIsolationEnabled reports whether Sandbox OOM blast-radius isolation
+// verification is enabled (falling back to defaultVal when verifyOomIsolation is omitted).
+func (m *MixedWorkloadSuiteSpec) VerifyOOMIsolationEnabled(defaultVal bool) bool {
+	if m == nil || m.VerifyOOMIsolation == nil {
+		return defaultVal
+	}
+	return *m.VerifyOOMIsolation
+}
+
+// ApplyMixedSuiteDefaults populates mode-specific default tiers, duration, and
+// OOM budget parameters on mw when fields are omitted (0 / empty / nil).
+func ApplyMixedSuiteDefaults(mw *MixedWorkloadSuiteSpec, defaultOOM bool) {
+	if mw == nil {
+		return
+	}
+	if mw.VerifyOOMIsolation == nil {
+		v := defaultOOM
+		mw.VerifyOOMIsolation = &v
+	}
+	if mw.DurationSecondsPerTier == 0 {
+		mw.DurationSecondsPerTier = 300
+	}
+	if mw.VerifyOOMIsolationEnabled(defaultOOM) {
+		if len(mw.Steps) == 0 {
+			mw.Steps = []int{120, 240}
+		}
+		if mw.OvercommitMemoryRatio == 0 {
+			mw.OvercommitMemoryRatio = 32
+		}
+		if mw.TargetBudgetMiB == 0 {
+			mw.TargetBudgetMiB = 102400
+		}
+		if mw.PostOOMProbeCount == 0 {
+			mw.PostOOMProbeCount = 8
+		}
+	} else {
+		if len(mw.Steps) == 0 {
+			mw.Steps = []int{200, 500, 800}
+		}
+		if (mw.OvercommitMemoryRatio > 0 || mw.TargetBudgetMiB > 0) && mw.PostOOMProbeCount == 0 {
+			mw.PostOOMProbeCount = 8
+		}
+	}
 }
 
 // Load reads and validates a BenchmarkProfile from a file path.
@@ -486,6 +648,51 @@ func (p *BenchmarkProfile) ApplyDefaults() {
 			rd.ReadinessPollMs = 10
 		}
 	}
+	if es := p.Suites.EgressScale; es != nil {
+		if len(es.Steps) == 0 {
+			es.Steps = []int{32, 128, 512, 999}
+		}
+		if es.BatchCreateConcurrency == 0 {
+			es.BatchCreateConcurrency = 32
+		}
+		if es.MaxBatchFailureRate == 0 {
+			es.MaxBatchFailureRate = 0.05
+		}
+		if es.MarginalProbeCount == 0 {
+			es.MarginalProbeCount = 5
+		}
+		if es.EnforcementProbeCount == 0 {
+			es.EnforcementProbeCount = 4
+		}
+		if es.EnforcementPollIntervalMs == 0 {
+			es.EnforcementPollIntervalMs = 25
+		}
+		if es.EnforcementTimeoutSeconds == 0 {
+			es.EnforcementTimeoutSeconds = DefaultEgressScaleEnforcementTimeoutSeconds
+		}
+		if es.EchoListenPort == 0 {
+			es.EchoListenPort = 18088
+		}
+		if es.ReadinessPollMs == 0 {
+			es.ReadinessPollMs = 10
+		}
+		if es.SandboxTimeoutSeconds == 0 {
+			es.SandboxTimeoutSeconds = 3600
+		}
+	}
+	if sr := p.Suites.SoftMemoryReclaim; sr != nil {
+		if len(sr.Modes) == 0 {
+			sr.Modes = []string{"baseline", "reclaim"}
+		}
+		if sr.TargetBudgetMiB == 0 {
+			sr.TargetBudgetMiB = 12288
+		}
+		if sr.QuietHoldSeconds == 0 {
+			sr.QuietHoldSeconds = 25
+		}
+	}
+	ApplyMixedSuiteDefaults(p.Suites.MixedWorkload, false)
+	ApplyMixedSuiteDefaults(p.Suites.MixedOOMIsolation, true)
 }
 
 // Validate enforces fail-fast profile invariants from OSEP-0034.
@@ -515,22 +722,22 @@ func (p *BenchmarkProfile) Validate() error {
 	}
 
 	if p.Runtime == RuntimeFastSandboxOverlayBD {
-		oci := p.Stack.FastSandbox.Runtime.OCI
-		if !oci.Enabled {
-			errs = append(errs, errors.New("stack.fastSandbox.runtime.oci.enabled must be true for fast-sandbox-overlaybd runtime"))
+		obd := p.Stack.FastSandbox.Runtime.OverlayBD
+		if !obd.Enabled {
+			errs = append(errs, errors.New("stack.fastSandbox.runtime.overlaybd.enabled must be true for fast-sandbox-overlaybd runtime"))
 		}
-		if oci.PoolSizeGB <= 0 {
-			errs = append(errs, fmt.Errorf("stack.fastSandbox.runtime.oci.poolSizeGB must be > 0, got %d", oci.PoolSizeGB))
+		if obd.PoolSizeGB <= 0 {
+			errs = append(errs, fmt.Errorf("stack.fastSandbox.runtime.overlaybd.poolSizeGB must be > 0, got %d", obd.PoolSizeGB))
 		}
-		if oci.PoolLow < 0 || oci.PoolHigh < oci.PoolLow {
-			errs = append(errs, fmt.Errorf("invalid ublk pool bounds: poolLow=%d poolHigh=%d", oci.PoolLow, oci.PoolHigh))
+		if obd.PoolLow < 0 || obd.PoolHigh < obd.PoolLow {
+			errs = append(errs, fmt.Errorf("invalid ublk pool bounds: poolLow=%d poolHigh=%d", obd.PoolLow, obd.PoolHigh))
 		}
 		if p.Stack.Template.DiskGiB <= 0 {
 			errs = append(errs, fmt.Errorf("stack.template.diskGiB must be > 0, got %d", p.Stack.Template.DiskGiB))
 		}
 		// OSEP-0034 invariant: overlaybd-ublkd warm pool devices only match when poolSizeGB == template.diskGiB.
-		if oci.PoolSizeGB > 0 && p.Stack.Template.DiskGiB > 0 && oci.PoolSizeGB != p.Stack.Template.DiskGiB {
-			errs = append(errs, fmt.Errorf("stack.template.diskGiB (%d) must strictly equal stack.fastSandbox.runtime.oci.poolSizeGB (%d) to prevent silent ublk warm-pool fallback", p.Stack.Template.DiskGiB, oci.PoolSizeGB))
+		if obd.PoolSizeGB > 0 && p.Stack.Template.DiskGiB > 0 && obd.PoolSizeGB != p.Stack.Template.DiskGiB {
+			errs = append(errs, fmt.Errorf("stack.template.diskGiB (%d) must strictly equal stack.fastSandbox.runtime.overlaybd.poolSizeGB (%d) to prevent silent ublk warm-pool fallback", p.Stack.Template.DiskGiB, obd.PoolSizeGB))
 		}
 		pool := p.Stack.FastSandbox.Pool
 		switch pool.Mode {
@@ -576,6 +783,75 @@ func (p *BenchmarkProfile) Validate() error {
 	}
 	if p.Suites.PauseResume != nil {
 		validateSampler("pauseResume", p.Suites.PauseResume.TraceSamplerArg)
+		for i, hc := range p.Suites.PauseResume.HeavyCases {
+			if hc.DirtyUpperMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.pauseResume.heavyCases[%d].dirtyUpperMiB must be >= 0, got %d", i, hc.DirtyUpperMiB))
+			}
+			if hc.DirtyMemoryMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.pauseResume.heavyCases[%d].dirtyMemoryMiB must be >= 0, got %d", i, hc.DirtyMemoryMiB))
+			}
+			switch hc.Mode {
+			case "", "warm", "warm-settled", "immediate-resume", "cache-evicted", "cross-node":
+			default:
+				errs = append(errs, fmt.Errorf("suites.pauseResume.heavyCases[%d].mode must be one of warm|warm-settled|immediate-resume|cache-evicted|cross-node, got %q", i, hc.Mode))
+			}
+		}
+		if cp := p.Suites.PauseResume.ConcurrentPause; cp != nil {
+			if cp.Concurrency < 1 {
+				errs = append(errs, fmt.Errorf("suites.pauseResume.concurrentPause.concurrency must be >= 1, got %d", cp.Concurrency))
+			}
+			if cp.DirtyUpperMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.pauseResume.concurrentPause.dirtyUpperMiB must be >= 0, got %d", cp.DirtyUpperMiB))
+			}
+			if cp.DirtyMemoryMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.pauseResume.concurrentPause.dirtyMemoryMiB must be >= 0, got %d", cp.DirtyMemoryMiB))
+			}
+		}
+		if rl := p.Suites.PauseResume.RapidImmediateLoop; rl != nil {
+			if rl.Rounds < 1 {
+				errs = append(errs, fmt.Errorf("suites.pauseResume.rapidImmediateLoop.rounds must be >= 1, got %d", rl.Rounds))
+			}
+			if rl.InitialDirtyUpperMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.pauseResume.rapidImmediateLoop.initialDirtyUpperMiB must be >= 0, got %d", rl.InitialDirtyUpperMiB))
+			}
+			if rl.DeltaDirtyUpperMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.pauseResume.rapidImmediateLoop.deltaDirtyUpperMiB must be >= 0, got %d", rl.DeltaDirtyUpperMiB))
+			}
+			if rl.InitialDirtyMemoryMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.pauseResume.rapidImmediateLoop.initialDirtyMemoryMiB must be >= 0, got %d", rl.InitialDirtyMemoryMiB))
+			}
+			if rl.DeltaDirtyMemoryMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.pauseResume.rapidImmediateLoop.deltaDirtyMemoryMiB must be >= 0, got %d", rl.DeltaDirtyMemoryMiB))
+			}
+		}
+	}
+	if p.Suites.FullSnapshot != nil {
+		validateSampler("fullSnapshot", p.Suites.FullSnapshot.TraceSamplerArg)
+		for i, c := range p.Suites.FullSnapshot.Cases {
+			if c.DirtyUpperMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.fullSnapshot.cases[%d].dirtyUpperMiB must be >= 0, got %d", i, c.DirtyUpperMiB))
+			}
+			if c.DirtyMemoryMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.fullSnapshot.cases[%d].dirtyMemoryMiB must be >= 0, got %d", i, c.DirtyMemoryMiB))
+			}
+		}
+		if rs := p.Suites.FullSnapshot.RepeatedSnapshots; rs != nil {
+			if rs.Rounds < 1 {
+				errs = append(errs, fmt.Errorf("suites.fullSnapshot.repeatedSnapshots.rounds must be >= 1, got %d", rs.Rounds))
+			}
+			if rs.InitialDirtyUpperMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.fullSnapshot.repeatedSnapshots.initialDirtyUpperMiB must be >= 0, got %d", rs.InitialDirtyUpperMiB))
+			}
+			if rs.DeltaDirtyUpperMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.fullSnapshot.repeatedSnapshots.deltaDirtyUpperMiB must be >= 0, got %d", rs.DeltaDirtyUpperMiB))
+			}
+			if rs.InitialDirtyMemoryMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.fullSnapshot.repeatedSnapshots.initialDirtyMemoryMiB must be >= 0, got %d", rs.InitialDirtyMemoryMiB))
+			}
+			if rs.DeltaDirtyMemoryMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.fullSnapshot.repeatedSnapshots.deltaDirtyMemoryMiB must be >= 0, got %d", rs.DeltaDirtyMemoryMiB))
+			}
+		}
 	}
 	if p.Suites.RootfsOnlyRestore != nil {
 		validateSampler("rootfsOnlyRestore", p.Suites.RootfsOnlyRestore.TraceSamplerArg)
@@ -675,6 +951,158 @@ func (p *BenchmarkProfile) Validate() error {
 			}
 		}
 	}
+	if es := p.Suites.EgressScale; es != nil {
+		validateSampler("egressScale", es.TraceSamplerArg)
+		for i, st := range es.Steps {
+			if st <= 0 {
+				errs = append(errs, fmt.Errorf("suites.egressScale.steps[%d] must be > 0, got %d", i, st))
+			}
+		}
+		if es.BatchCreateConcurrency < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.batchCreateConcurrency must be >= 0, got %d", es.BatchCreateConcurrency))
+		}
+		if es.MaxBatchFailureRate < 0 || es.MaxBatchFailureRate > 1 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.maxBatchFailureRate must be in [0, 1], got %v", es.MaxBatchFailureRate))
+		}
+		if es.MarginalProbeCount < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.marginalProbeCount must be >= 0, got %d", es.MarginalProbeCount))
+		}
+		if es.UpdateWaveConcurrency < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.updateWaveConcurrency must be >= 0, got %d", es.UpdateWaveConcurrency))
+		}
+		if es.EnforcementProbeCount < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.enforcementProbeCount must be >= 0, got %d", es.EnforcementProbeCount))
+		}
+		if es.EnforcementPollIntervalMs < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.enforcementPollIntervalMs must be >= 0, got %d", es.EnforcementPollIntervalMs))
+		}
+		if es.EnforcementTimeoutSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.enforcementTimeoutSeconds must be >= 0, got %d", es.EnforcementTimeoutSeconds))
+		}
+		if es.EchoListenPort < 0 || es.EchoListenPort > 65535 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.echoListenPort must be in [0, 65535], got %d", es.EchoListenPort))
+		}
+		if es.ReadinessPollMs < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.readinessPollMs must be >= 0, got %d", es.ReadinessPollMs))
+		}
+		if es.SandboxTimeoutSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.sandboxTimeoutSeconds must be >= 0, got %d", es.SandboxTimeoutSeconds))
+		}
+	}
+	if sr := p.Suites.SoftMemoryReclaim; sr != nil {
+		validateSampler("softMemoryReclaim", sr.TraceSamplerArg)
+		for _, mode := range sr.Modes {
+			if mode != "baseline" && mode != "reclaim" {
+				errs = append(errs, fmt.Errorf("suites.softMemoryReclaim.modes contains unsupported mode %q (expected baseline or reclaim)", mode))
+			}
+		}
+		if sr.TargetBudgetMiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.softMemoryReclaim.targetBudgetMiB must be >= 0, got %d", sr.TargetBudgetMiB))
+		}
+		if sr.FleetSize < 0 || (sr.FleetSize > 0 && sr.FleetSize < 4) {
+			errs = append(errs, fmt.Errorf("suites.softMemoryReclaim.fleetSize must be 0 (auto) or >= 4, got %d", sr.FleetSize))
+		}
+		if sr.QuietHoldSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.softMemoryReclaim.quietHoldSeconds must be >= 0, got %d", sr.QuietHoldSeconds))
+		}
+	}
+	validateMixedSpec := func(suiteField string, mw *MixedWorkloadSuiteSpec) {
+		if mw == nil {
+			return
+		}
+		validateSampler(suiteField, mw.TraceSamplerArg)
+		for i, st := range mw.Steps {
+			if st < 4 {
+				errs = append(errs, fmt.Errorf("suites.%s.steps[%d] must be >= 4, got %d", suiteField, i, st))
+			}
+		}
+		if mw.DurationSecondsPerTier < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.durationSecondsPerTier must be >= 0, got %d", suiteField, mw.DurationSecondsPerTier))
+		}
+		if mw.ActiveRatio < 0 || mw.ActiveRatio > 1 {
+			errs = append(errs, fmt.Errorf("suites.%s.activeRatio must be in [0, 1], got %v", suiteField, mw.ActiveRatio))
+		}
+		if mw.BurstRatio < 0 || mw.BurstRatio > 1 {
+			errs = append(errs, fmt.Errorf("suites.%s.burstRatio must be in [0, 1], got %v", suiteField, mw.BurstRatio))
+		}
+		if mw.ActiveRatio+mw.BurstRatio > 1.000001 {
+			errs = append(errs, fmt.Errorf("suites.%s.activeRatio + burstRatio must be <= 1.0, got %v", suiteField, mw.ActiveRatio+mw.BurstRatio))
+		} else if mw.ActiveRatio > 0 || mw.BurstRatio > 0 {
+			effActive := mw.ActiveRatio
+			if effActive == 0 {
+				effActive = 0.50
+			}
+			effBurst := mw.BurstRatio
+			if effBurst == 0 {
+				effBurst = 0.30
+			}
+			if effActive+effBurst > 1.000001 {
+				errs = append(errs, fmt.Errorf("suites.%s effective activeRatio (%v) + burstRatio (%v) exceeds 1.0 after applying defaults; specify both ratios explicitly", suiteField, effActive, effBurst))
+			}
+		}
+		if mw.ActiveCPUCores < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.activeCpuCores must be >= 0, got %v", suiteField, mw.ActiveCPUCores))
+		}
+		if mw.ActiveMemoryMiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.activeMemoryMiB must be >= 0, got %d", suiteField, mw.ActiveMemoryMiB))
+		}
+		if mw.ActiveDiskMiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.activeDiskMiB must be >= 0, got %d", suiteField, mw.ActiveDiskMiB))
+		}
+		if mw.BurstCPUCores < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.burstCpuCores must be >= 0, got %v", suiteField, mw.BurstCPUCores))
+		}
+		if mw.BurstMemoryMiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.burstMemoryMiB must be >= 0, got %d", suiteField, mw.BurstMemoryMiB))
+		}
+		if mw.BurstDiskMiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.burstDiskMiB must be >= 0, got %d", suiteField, mw.BurstDiskMiB))
+		}
+		if mw.BurstStressSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.burstStressSeconds must be >= 0, got %d", suiteField, mw.BurstStressSeconds))
+		}
+		if mw.BurstCooldownSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.burstCooldownSeconds must be >= 0, got %d", suiteField, mw.BurstCooldownSeconds))
+		}
+		if mw.BurstCreateConcurrency < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.burstCreateConcurrency must be >= 0, got %d", suiteField, mw.BurstCreateConcurrency))
+		}
+		if mw.BatchCreateConcurrency < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.batchCreateConcurrency must be >= 0, got %d", suiteField, mw.BatchCreateConcurrency))
+		}
+		if mw.MaxFailureRate < 0 || mw.MaxFailureRate > 1 {
+			errs = append(errs, fmt.Errorf("suites.%s.maxFailureRate must be in [0, 1], got %v", suiteField, mw.MaxFailureRate))
+		}
+		if mw.ProbeSampleSize < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.probeSampleSize must be >= 0, got %d", suiteField, mw.ProbeSampleSize))
+		}
+		if mw.ProbeIntervalSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.probeIntervalSeconds must be >= 0, got %d", suiteField, mw.ProbeIntervalSeconds))
+		}
+		if mw.EchoListenPort < 0 || mw.EchoListenPort > 65535 {
+			errs = append(errs, fmt.Errorf("suites.%s.echoListenPort must be in [0, 65535], got %d", suiteField, mw.EchoListenPort))
+		}
+		if mw.MinStateRootFreeGiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.minStateRootFreeGiB must be >= 0, got %d", suiteField, mw.MinStateRootFreeGiB))
+		}
+		if mw.ReadinessPollMs < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.readinessPollMs must be >= 0, got %d", suiteField, mw.ReadinessPollMs))
+		}
+		if mw.SandboxTimeoutSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.sandboxTimeoutSeconds must be >= 0, got %d", suiteField, mw.SandboxTimeoutSeconds))
+		}
+		if mw.OvercommitMemoryRatio < 0 || (mw.OvercommitMemoryRatio > 0 && mw.OvercommitMemoryRatio < 1.0) {
+			errs = append(errs, fmt.Errorf("suites.%s.overcommitMemoryRatio must be 0 (default) or >= 1.0, got %v", suiteField, mw.OvercommitMemoryRatio))
+		}
+		if mw.TargetBudgetMiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.targetBudgetMiB must be >= 0, got %d", suiteField, mw.TargetBudgetMiB))
+		}
+		if mw.PostOOMProbeCount < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.postOomProbeCount must be >= 0, got %d", suiteField, mw.PostOOMProbeCount))
+		}
+	}
+	validateMixedSpec("mixedWorkload", p.Suites.MixedWorkload)
+	validateMixedSpec("mixedOomIsolation", p.Suites.MixedOOMIsolation)
 
 	return errors.Join(errs...)
 }
@@ -693,6 +1121,10 @@ func (p *BenchmarkProfile) EffectiveSamplerArg(suiteName string) float64 {
 	case "pause-resume":
 		if p.Suites.PauseResume != nil && p.Suites.PauseResume.TraceSamplerArg != nil {
 			return *p.Suites.PauseResume.TraceSamplerArg
+		}
+	case "full-snapshot":
+		if p.Suites.FullSnapshot != nil && p.Suites.FullSnapshot.TraceSamplerArg != nil {
+			return *p.Suites.FullSnapshot.TraceSamplerArg
 		}
 	case "rootfs-only-restore":
 		if p.Suites.RootfsOnlyRestore != nil && p.Suites.RootfsOnlyRestore.TraceSamplerArg != nil {
@@ -721,6 +1153,22 @@ func (p *BenchmarkProfile) EffectiveSamplerArg(suiteName string) float64 {
 	case "rollout-disruption":
 		if p.Suites.RolloutDisruption != nil && p.Suites.RolloutDisruption.TraceSamplerArg != nil {
 			return *p.Suites.RolloutDisruption.TraceSamplerArg
+		}
+	case "egress-scale":
+		if p.Suites.EgressScale != nil && p.Suites.EgressScale.TraceSamplerArg != nil {
+			return *p.Suites.EgressScale.TraceSamplerArg
+		}
+	case "soft-memory-reclaim":
+		if p.Suites.SoftMemoryReclaim != nil && p.Suites.SoftMemoryReclaim.TraceSamplerArg != nil {
+			return *p.Suites.SoftMemoryReclaim.TraceSamplerArg
+		}
+	case "mixed-workload":
+		if p.Suites.MixedWorkload != nil && p.Suites.MixedWorkload.TraceSamplerArg != nil {
+			return *p.Suites.MixedWorkload.TraceSamplerArg
+		}
+	case "mixed-oom-isolation":
+		if p.Suites.MixedOOMIsolation != nil && p.Suites.MixedOOMIsolation.TraceSamplerArg != nil {
+			return *p.Suites.MixedOOMIsolation.TraceSamplerArg
 		}
 	}
 	return p.Environment.Tracing.DefaultSamplerArg

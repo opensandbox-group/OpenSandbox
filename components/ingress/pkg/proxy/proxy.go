@@ -72,15 +72,17 @@ type Proxy struct {
 	fastSandboxNamespace string
 
 	httpTransport             http.RoundTripper
+	grpcTransport             http.RoundTripper
 	fastPathHTTPTransport     http.RoundTripper
 	fastPathTransportOnce     sync.Once
 	websocketClient           *http.Client
 	fastPathWebSocketClient   *http.Client
 	fastPathWebSocketOnce     sync.Once
 	websocketMessageSizeLimit int64
+	wsSessions                *wsSessionRegistry
 }
 
-func NewProxy(_ context.Context, sandboxProvider sandbox.Provider, mode Mode, renewIntentPublisher renewintent.Publisher, secure *signature.Verifier, scope *routescope.Verifier, opts ...Option) *Proxy {
+func NewProxy(sandboxProvider sandbox.Provider, mode Mode, renewIntentPublisher renewintent.Publisher, secure *signature.Verifier, scope *routescope.Verifier, opts ...Option) *Proxy {
 	options := proxyOptions{webSocketMessageSizeLimit: defaultWebSocketMessageSizeLimit}
 	for _, opt := range opts {
 		opt(&options)
@@ -91,6 +93,10 @@ func NewProxy(_ context.Context, sandboxProvider sandbox.Provider, mode Mode, re
 
 	httpTransport := newHTTPTransport(options.connectObserver, options.httpConnectionPool)
 	if transport, ok := httpTransport.(*http.Transport); ok {
+		enableFastPathDialTimeout(transport)
+	}
+	grpcTransport := newGRPCTransport(options.connectObserver, options.httpConnectionPool)
+	if transport, ok := grpcTransport.(*http.Transport); ok {
 		enableFastPathDialTimeout(transport)
 	}
 	websocketClient := newObservedWebSocketHTTPClient(options.connectObserver)
@@ -109,9 +115,20 @@ func NewProxy(_ context.Context, sandboxProvider sandbox.Provider, mode Mode, re
 		scope:                     scope,
 		fastSandboxNamespace:      options.fastSandboxNamespace,
 		httpTransport:             httpTransport,
+		grpcTransport:             grpcTransport,
 		websocketClient:           websocketClient,
 		websocketMessageSizeLimit: options.webSocketMessageSizeLimit,
+		wsSessions:                newWSSessionRegistry(),
 	}
+}
+
+// Shutdown drains active hijacked WebSocket sessions by sending a 1001 GoingAway
+// close frame and waiting for sessions to exit within ctx's deadline.
+func (p *Proxy) Shutdown(ctx context.Context) error {
+	if p == nil || p.wsSessions == nil {
+		return nil
+	}
+	return p.wsSessions.shutdown(ctx)
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -119,7 +136,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = http.NewResponseController(w).EnableFullDuplex()
 
 	start := time.Now()
-	sw := &statusCapturingResponseWriter{ResponseWriter: w, statusCode: http.StatusOK, outcome: "ingress_error"}
+	sw := &statusCapturingResponseWriter{ResponseWriter: w, statusCode: http.StatusOK, outcome: "ingress_error", http1: r.ProtoMajor == 1}
 	// Full duplex disables net/http's unread-body close announcement; restore it in the writer.
 	if r.Body != nil && r.ContentLength != 0 {
 		body := &requestBody{ReadCloser: r.Body, size: r.ContentLength}
@@ -181,7 +198,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 			// Never append an error to an already-committed stream.
 			if !sw.written {
-				http.Error(sw, panicErr, http.StatusBadGateway)
+				writeIngressError(sw, r, errors.New("internal proxy error"), http.StatusBadGateway)
 			}
 		}
 	}()
@@ -201,13 +218,13 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 		if errors.As(err, &detailed) {
 			Logger.With(slogger.Field{Key: "error", Value: detailed.InternalCause()}).Errorf("ingress: provider resolution failed")
 		}
-		if respondWakeTimeout(sw, err) {
+		if respondWakeTimeout(sw, r, err) {
 			return
 		}
 		if status == 0 {
 			status = http.StatusBadRequest
 		}
-		writeIngressError(sw, err, status)
+		writeIngressError(sw, r, err, status)
 		return
 	}
 
@@ -226,7 +243,7 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 	targetURL, code, err := p.resolveRealHost(host, r.URL)
 	if err != nil {
 		sw.outcome = outcomeRoutingError
-		writeIngressError(sw, err, code)
+		writeIngressError(sw, r, err, code)
 		return
 	}
 
@@ -266,8 +283,11 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 	}
 	if replay.wakeErr != nil {
 		sw.outcome = "wake_error"
+		if errors.Is(replay.wakeErr, wake.ErrSandboxNotWakeable) {
+			sw.outcome = outcomeRoutingError
+		}
 		if status := httpStatusForWakeErr(replay.wakeErr); status != 0 {
-			writeIngressError(sw, replay.wakeErr, status)
+			writeIngressError(sw, r, replay.wakeErr, status)
 		}
 		return
 	}
@@ -279,14 +299,14 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 	endpoint, err := p.resolveEndpoint(r.Context(), target)
 	if err != nil {
 		sw.outcome = outcomeRoutingError
-		writeIngressError(sw, err, providerErrHTTPStatus(err))
+		writeIngressError(sw, r, err, providerErrHTTPStatus(err))
 		return
 	}
 	host.info = endpoint
 	targetURL, code, err = p.resolveRealHost(host, r.URL)
 	if err != nil {
 		sw.outcome = outcomeRoutingError
-		writeIngressError(sw, err, code)
+		writeIngressError(sw, r, err, code)
 		return
 	}
 	p.applyUpstreamRequest(r, host, targetURL)
@@ -302,6 +322,7 @@ func (p *Proxy) applyUpstreamRequest(r *http.Request, host *sandboxHost, targetU
 	r.Header.Del(SkipActivity)
 	r.Header.Del(signature.OpenSandboxSecureAccessCanonical)
 	r.Header.Del(sandbox.FastSandboxCredential)
+	stripProtectedConnectionTokens(r.Header, host.info.UpstreamHeaders)
 	// Replace client-supplied credentials before injecting provider-owned values.
 	for name, values := range host.info.UpstreamHeaders {
 		r.Header.Del(name)
@@ -309,6 +330,62 @@ func (p *Proxy) applyUpstreamRequest(r *http.Request, host *sandboxHost, targetU
 			r.Header.Add(name, value)
 		}
 	}
+}
+
+// stripProtectedConnectionTokens prevents client Connection headers from naming
+// provider-injected credentials or trace headers as hop-by-hop fields to strip.
+func stripProtectedConnectionTokens(header http.Header, upstreamHeaders http.Header) {
+	rawValues := header[hopByHopConnection]
+	if len(rawValues) == 0 {
+		return
+	}
+	isProtected := func(tok string) bool {
+		if strings.EqualFold(tok, sandbox.FastSandboxCredential) ||
+			strings.EqualFold(tok, "Traceparent") ||
+			strings.EqualFold(tok, "Tracestate") {
+			return true
+		}
+		for name := range upstreamHeaders {
+			if strings.EqualFold(name, tok) {
+				return true
+			}
+		}
+		return false
+	}
+	needsRewrite := false
+	for _, raw := range rawValues {
+		for _, tok := range strings.Split(raw, ",") {
+			if tok = strings.TrimSpace(tok); tok != "" && isProtected(tok) {
+				needsRewrite = true
+				break
+			}
+		}
+		if needsRewrite {
+			break
+		}
+	}
+	if !needsRewrite {
+		return
+	}
+	kept := make([]string, 0, len(rawValues))
+	for _, raw := range rawValues {
+		parts := make([]string, 0, 2)
+		for _, tok := range strings.Split(raw, ",") {
+			trimmed := strings.TrimSpace(tok)
+			if trimmed == "" || isProtected(trimmed) {
+				continue
+			}
+			parts = append(parts, trimmed)
+		}
+		if len(parts) > 0 {
+			kept = append(kept, strings.Join(parts, ", "))
+		}
+	}
+	if len(kept) == 0 {
+		header.Del(hopByHopConnection)
+		return
+	}
+	header[hopByHopConnection] = kept
 }
 
 //nolint:bodyclose // HTTP and WebSocket proxies own upstream response bodies.
@@ -374,6 +451,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, target sandbox.End
 		websocketProxy.outcomeObserver = recordOutcome
 		websocketProxy.httpClient = websocketClient
 		websocketProxy.messageSizeLimit = p.websocketMessageSizeLimit
+		websocketProxy.sessions = p.wsSessions
 		websocketProxy.ServeHTTP(w, r)
 	} else {
 		if r.URL.Scheme == "" {
@@ -389,24 +467,33 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, target sandbox.End
 		proxy := &httpProxy{
 			responseObservers: observers,
 			errorObserver:     observeError,
-			transport:         transport,
+			transport:         p.requestTransport(r, transport),
 		}
 		proxy.ServeHTTP(w, r)
 	}
+}
+
+// requestTransport picks the upstream transport for r: native gRPC needs the
+// HTTP/2 transport, everything else keeps the transport serve selected.
+func (p *Proxy) requestTransport(r *http.Request, transport http.RoundTripper) http.RoundTripper {
+	if isGRPCRequest(r) && p.grpcTransport != nil {
+		return p.grpcTransport
+	}
+	return transport
 }
 
 func (p *Proxy) upstreamResponseObserver(target sandbox.EndpointTarget, expected *sandbox.EndpointInfo) func(*http.Response) {
 	if target.RouteKind != sandbox.RouteKindFastSandbox {
 		return nil
 	}
-	if _, ok := p.sandboxProvider.(sandbox.EndpointInvalidator); !ok {
-		return nil
-	}
 	return func(response *http.Response) {
-		if response.StatusCode < http.StatusBadRequest || !sandbox.IsStaleFastPathResponse(response.Header) {
+		stale := sandbox.IsStaleFastPathResponse(response.Header)
+		if response.StatusCode < http.StatusBadRequest || (!stale && !sandbox.IsTransientFastPathUpstreamResponse(response.Header)) {
 			return
 		}
-		p.invalidateRoute(target, expected)
+		if stale {
+			p.invalidateRoute(target, expected)
+		}
 		if response.Body != nil {
 			_ = response.Body.Close()
 		}

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using System.Globalization;
 using System.Text.Json;
 using System.Linq;
 using OpenSandbox.Core;
@@ -80,20 +81,40 @@ internal sealed class SandboxesAdapter : ISandboxes
         queryParts.Add($"{name}={value}");
     }
 
+    private static bool IsPoolOnlyWithoutEntrypoint(CreateSandboxRequest request)
+    {
+        return request.Image == null
+            && string.IsNullOrWhiteSpace(request.SnapshotId)
+            && string.IsNullOrWhiteSpace(request.TemplateId)
+            && request.Entrypoint == null
+            && request.Extensions != null
+            && request.Extensions.TryGetValue("poolRef", out var poolRef)
+            && !string.IsNullOrWhiteSpace(poolRef?.ToString());
+    }
+
+    private static void RequireNonBlank(string? value, string paramName)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            throw new InvalidArgumentException($"{paramName} cannot be empty");
+        }
+    }
+
     public async Task<CreateSandboxResponse> CreateSandboxAsync(
         CreateSandboxRequest request,
         CancellationToken cancellationToken = default)
     {
         var response = await _client.PostAsync<JsonElement>("/sandboxes", request, cancellationToken).ConfigureAwait(false);
-        return ParseCreateSandboxResponse(response);
+        return ParseWithApiErrorGuard(() => ParseCreateSandboxResponse(response, allowMissingEntrypoint: IsPoolOnlyWithoutEntrypoint(request)));
     }
 
     public async Task<SandboxInfo> GetSandboxAsync(
         string sandboxId,
         CancellationToken cancellationToken = default)
     {
+        RequireNonBlank(sandboxId, nameof(sandboxId));
         var response = await _client.GetAsync<JsonElement>($"/sandboxes/{Uri.EscapeDataString(sandboxId)}", cancellationToken: cancellationToken).ConfigureAwait(false);
-        return ParseSandboxInfo(response);
+        return ParseWithApiErrorGuard(() => ParseSandboxInfo(response));
     }
 
     public async Task<ListSandboxesResponse> ListSandboxesAsync(
@@ -120,7 +141,7 @@ internal sealed class SandboxesAdapter : ISandboxes
             : "/sandboxes";
 
         var response = await _client.GetAsync<JsonElement>(path, cancellationToken: cancellationToken).ConfigureAwait(false);
-        return ParseListSandboxesResponse(response);
+        return ParseWithApiErrorGuard(() => ParseListSandboxesResponse(response));
     }
 
     public async Task<SandboxInfo> PatchSandboxMetadataAsync(
@@ -128,17 +149,19 @@ internal sealed class SandboxesAdapter : ISandboxes
         IReadOnlyDictionary<string, string?> patch,
         CancellationToken cancellationToken = default)
     {
+        RequireNonBlank(sandboxId, nameof(sandboxId));
         var response = await _client.PatchAsync<JsonElement>(
             $"/sandboxes/{Uri.EscapeDataString(sandboxId)}/metadata",
             patch,
             cancellationToken).ConfigureAwait(false);
-        return ParseSandboxInfo(response);
+        return ParseWithApiErrorGuard(() => ParseSandboxInfo(response));
     }
 
     public async Task DeleteSandboxAsync(
         string sandboxId,
         CancellationToken cancellationToken = default)
     {
+        RequireNonBlank(sandboxId, nameof(sandboxId));
         await _client.DeleteAsync($"/sandboxes/{Uri.EscapeDataString(sandboxId)}", cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
@@ -146,6 +169,7 @@ internal sealed class SandboxesAdapter : ISandboxes
         string sandboxId,
         CancellationToken cancellationToken = default)
     {
+        RequireNonBlank(sandboxId, nameof(sandboxId));
         await _client.PostAsync($"/sandboxes/{Uri.EscapeDataString(sandboxId)}/pause", cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
@@ -153,6 +177,7 @@ internal sealed class SandboxesAdapter : ISandboxes
         string sandboxId,
         CancellationToken cancellationToken = default)
     {
+        RequireNonBlank(sandboxId, nameof(sandboxId));
         await _client.PostAsync($"/sandboxes/{Uri.EscapeDataString(sandboxId)}/resume", cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
@@ -161,12 +186,13 @@ internal sealed class SandboxesAdapter : ISandboxes
         RenewSandboxExpirationRequest request,
         CancellationToken cancellationToken = default)
     {
+        RequireNonBlank(sandboxId, nameof(sandboxId));
         var response = await _client.PostAsync<JsonElement>(
             $"/sandboxes/{Uri.EscapeDataString(sandboxId)}/renew-expiration",
             request,
             cancellationToken).ConfigureAwait(false);
 
-        return ParseRenewSandboxExpirationResponse(response);
+        return ParseWithApiErrorGuard(() => ParseRenewSandboxExpirationResponse(response));
     }
 
     public async Task<SnapshotInfo> CreateSnapshotAsync(
@@ -174,23 +200,25 @@ internal sealed class SandboxesAdapter : ISandboxes
         CreateSnapshotRequest? request = null,
         CancellationToken cancellationToken = default)
     {
+        RequireNonBlank(sandboxId, nameof(sandboxId));
         var response = await _client.PostAsync<JsonElement>(
             $"/sandboxes/{Uri.EscapeDataString(sandboxId)}/snapshots",
             request ?? new CreateSnapshotRequest(),
             cancellationToken).ConfigureAwait(false);
 
-        return ParseSnapshotInfo(response);
+        return ParseWithApiErrorGuard(() => ParseSnapshotInfo(response));
     }
 
     public async Task<SnapshotInfo> GetSnapshotAsync(
         string snapshotId,
         CancellationToken cancellationToken = default)
     {
+        RequireNonBlank(snapshotId, nameof(snapshotId));
         var response = await _client.GetAsync<JsonElement>(
             $"/snapshots/{Uri.EscapeDataString(snapshotId)}",
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
-        return ParseSnapshotInfo(response);
+        return ParseWithApiErrorGuard(() => ParseSnapshotInfo(response));
     }
 
     public async Task<ListSnapshotsResponse> ListSnapshotsAsync(
@@ -223,13 +251,14 @@ internal sealed class SandboxesAdapter : ISandboxes
             : "/snapshots";
 
         var response = await _client.GetAsync<JsonElement>(path, cancellationToken: cancellationToken).ConfigureAwait(false);
-        return ParseListSnapshotsResponse(response);
+        return ParseWithApiErrorGuard(() => ParseListSnapshotsResponse(response));
     }
 
     public async Task DeleteSnapshotAsync(
         string snapshotId,
         CancellationToken cancellationToken = default)
     {
+        RequireNonBlank(snapshotId, nameof(snapshotId));
         await _client.DeleteAsync($"/snapshots/{Uri.EscapeDataString(snapshotId)}", cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
@@ -238,15 +267,16 @@ internal sealed class SandboxesAdapter : ISandboxes
         CancellationToken cancellationToken = default)
     {
         var response = await _client.PostAsync<JsonElement>("/templates", request, cancellationToken).ConfigureAwait(false);
-        return ParseTemplateInfo(response);
+        return ParseWithApiErrorGuard(() => ParseTemplateInfo(response));
     }
 
     public async Task<TemplateInfo> GetTemplateAsync(
         string templateId,
         CancellationToken cancellationToken = default)
     {
+        RequireNonBlank(templateId, nameof(templateId));
         var response = await _client.GetAsync<JsonElement>($"/templates/{Uri.EscapeDataString(templateId)}", cancellationToken: cancellationToken).ConfigureAwait(false);
-        return ParseTemplateInfo(response);
+        return ParseWithApiErrorGuard(() => ParseTemplateInfo(response));
     }
 
     public async Task<ListTemplatesResponse> ListTemplatesAsync(
@@ -267,13 +297,14 @@ internal sealed class SandboxesAdapter : ISandboxes
             : "/templates";
 
         var response = await _client.GetAsync<JsonElement>(path, cancellationToken: cancellationToken).ConfigureAwait(false);
-        return ParseListTemplatesResponse(response);
+        return ParseWithApiErrorGuard(() => ParseListTemplatesResponse(response));
     }
 
     public async Task DeleteTemplateAsync(
         string templateId,
         CancellationToken cancellationToken = default)
     {
+        RequireNonBlank(templateId, nameof(templateId));
         await _client.DeleteAsync($"/templates/{Uri.EscapeDataString(templateId)}", cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
@@ -283,6 +314,7 @@ internal sealed class SandboxesAdapter : ISandboxes
         bool useServerProxy = false,
         CancellationToken cancellationToken = default)
     {
+        RequireNonBlank(sandboxId, nameof(sandboxId));
         if (_endpointCache != null)
         {
             var key = new EndpointCacheKey(sandboxId, port, useServerProxy);
@@ -313,7 +345,7 @@ internal sealed class SandboxesAdapter : ISandboxes
             queryParams,
             cancellationToken).ConfigureAwait(false);
 
-        return ParseEndpointResponse(response, headers);
+        return ParseWithApiErrorGuard(() => ParseEndpointResponse(response, headers));
     }
 
     public void InvalidateEndpointCache(string sandboxId)
@@ -328,6 +360,7 @@ internal sealed class SandboxesAdapter : ISandboxes
         bool useServerProxy = false,
         CancellationToken cancellationToken = default)
     {
+        RequireNonBlank(sandboxId, nameof(sandboxId));
         var queryParams = new Dictionary<string, string?>
         {
             ["use_server_proxy"] = useServerProxy ? "true" : "false",
@@ -339,7 +372,26 @@ internal sealed class SandboxesAdapter : ISandboxes
             queryParams,
             cancellationToken).ConfigureAwait(false);
 
-        return ParseEndpointResponse(response, headers);
+        return ParseWithApiErrorGuard(() => ParseEndpointResponse(response, headers));
+    }
+
+    private static T ParseWithApiErrorGuard<T>(Func<T> parse)
+    {
+        try
+        {
+            return parse();
+        }
+        catch (SandboxException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException or FormatException or JsonException)
+        {
+            throw new SandboxApiException(
+                message: $"Unexpected lifecycle response payload: {ex.Message}",
+                error: new SandboxError(SandboxErrorCodes.UnexpectedResponse, ex.Message),
+                innerException: ex);
+        }
     }
 
     private static Endpoint ParseEndpointResponse(JsonElement response, IReadOnlyDictionary<string, string>? headers = null)
@@ -362,18 +414,27 @@ internal sealed class SandboxesAdapter : ISandboxes
 
     private static DateTime ParseIsoDate(string fieldName, JsonElement element)
     {
+        if (element.ValueKind != JsonValueKind.String)
+        {
+            throw new SandboxApiException($"Invalid {fieldName}: expected ISO string, got {element.ValueKind}");
+        }
+
         var value = element.GetString();
         if (string.IsNullOrEmpty(value))
         {
             throw new SandboxApiException($"Invalid {fieldName}: expected ISO string, got null or empty");
         }
 
-        if (!DateTime.TryParse(value, out var date))
+        if (!DateTimeOffset.TryParse(
+                value,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                out var dto))
         {
             throw new SandboxApiException($"Invalid {fieldName}: {value}");
         }
 
-        return date.ToUniversalTime();
+        return dto.UtcDateTime;
     }
 
     private static DateTime? ParseOptionalIsoDate(string fieldName, JsonElement element)
@@ -400,7 +461,7 @@ internal sealed class SandboxesAdapter : ISandboxes
                 {
                     Uri = image.GetProperty("uri").GetString() ?? throw new SandboxApiException("Missing image.uri in response"),
                     Auth = image.TryGetProperty("auth", out var auth) && auth.ValueKind != JsonValueKind.Null
-                        ? JsonSerializer.Deserialize<ImageAuth>(auth.GetRawText(), JsonOptions)
+                        ? auth.Deserialize<ImageAuth>(JsonOptions)
                         : null
                 }
                 : null,
@@ -408,7 +469,7 @@ internal sealed class SandboxesAdapter : ISandboxes
                 ? snapshotId.GetString()
                 : null,
             Platform = element.TryGetProperty("platform", out var platform) && platform.ValueKind == JsonValueKind.Object
-                ? JsonSerializer.Deserialize<PlatformSpec>(platform.GetRawText(), JsonOptions)
+                ? platform.Deserialize<PlatformSpec>(JsonOptions)
                 : null,
             Allocation = element.TryGetProperty("allocation", out var allocation) && allocation.ValueKind == JsonValueKind.Object
                 ? new AllocationSummary
@@ -424,8 +485,11 @@ internal sealed class SandboxesAdapter : ISandboxes
             Status = new SandboxStatus
             {
                 State = status.GetProperty("state").GetString() ?? throw new SandboxApiException("Missing status.state in response"),
-                Reason = status.TryGetProperty("reason", out var reason) ? reason.GetString() : null,
-                Message = status.TryGetProperty("message", out var message) ? message.GetString() : null
+                Reason = status.TryGetProperty("reason", out var reason) && reason.ValueKind != JsonValueKind.Null ? reason.GetString() : null,
+                Message = status.TryGetProperty("message", out var message) && message.ValueKind != JsonValueKind.Null ? message.GetString() : null,
+                LastTransitionAt = status.TryGetProperty("lastTransitionAt", out var lastTransitionAt) && lastTransitionAt.ValueKind != JsonValueKind.Null
+                    ? ParseIsoDate("lastTransitionAt", lastTransitionAt)
+                    : null
             },
             CreatedAt = ParseIsoDate("createdAt", element.GetProperty("createdAt")),
             ExpiresAt = element.TryGetProperty("expiresAt", out var expiresAtElement)
@@ -434,9 +498,13 @@ internal sealed class SandboxesAdapter : ISandboxes
         };
     }
 
-    private static CreateSandboxResponse ParseCreateSandboxResponse(JsonElement element)
+    private static CreateSandboxResponse ParseCreateSandboxResponse(JsonElement element, bool allowMissingEntrypoint = false)
     {
         var status = element.GetProperty("status");
+        IReadOnlyList<string> entrypoint = allowMissingEntrypoint
+            && (!element.TryGetProperty("entrypoint", out var entrypointElement) || entrypointElement.ValueKind == JsonValueKind.Null)
+            ? (IReadOnlyList<string>)Array.Empty<string>()
+            : element.GetProperty("entrypoint").EnumerateArray().Select(e => e.GetString() ?? string.Empty).ToList();
 
         return new CreateSandboxResponse
         {
@@ -444,11 +512,14 @@ internal sealed class SandboxesAdapter : ISandboxes
             Status = new SandboxStatus
             {
                 State = status.GetProperty("state").GetString() ?? throw new SandboxApiException("Missing status.state in response"),
-                Reason = status.TryGetProperty("reason", out var reason) ? reason.GetString() : null,
-                Message = status.TryGetProperty("message", out var message) ? message.GetString() : null
+                Reason = status.TryGetProperty("reason", out var reason) && reason.ValueKind != JsonValueKind.Null ? reason.GetString() : null,
+                Message = status.TryGetProperty("message", out var message) && message.ValueKind != JsonValueKind.Null ? message.GetString() : null,
+                LastTransitionAt = status.TryGetProperty("lastTransitionAt", out var lastTransitionAt) && lastTransitionAt.ValueKind != JsonValueKind.Null
+                    ? ParseIsoDate("lastTransitionAt", lastTransitionAt)
+                    : null
             },
             Platform = element.TryGetProperty("platform", out var platform) && platform.ValueKind == JsonValueKind.Object
-                ? JsonSerializer.Deserialize<PlatformSpec>(platform.GetRawText(), JsonOptions)
+                ? platform.Deserialize<PlatformSpec>(JsonOptions)
                 : null,
             Metadata = ParseStringMap(element, "metadata"),
             Extensions = ParseStringMap(element, "extensions"),
@@ -456,7 +527,7 @@ internal sealed class SandboxesAdapter : ISandboxes
             ExpiresAt = element.TryGetProperty("expiresAt", out var expiresAtElement)
                 ? ParseOptionalIsoDate("expiresAt", expiresAtElement)
                 : null,
-            Entrypoint = element.GetProperty("entrypoint").EnumerateArray().Select(e => e.GetString() ?? string.Empty).ToList()
+            Entrypoint = entrypoint
         };
     }
 

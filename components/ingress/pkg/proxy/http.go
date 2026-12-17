@@ -22,6 +22,8 @@ import (
 
 	slogger "github.com/alibaba/opensandbox/internal/logger"
 	"go.opentelemetry.io/otel/propagation"
+
+	"github.com/alibaba/opensandbox/ingress/pkg/signature"
 )
 
 type httpProxy struct {
@@ -39,16 +41,19 @@ func (hp *httpProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (hp *httpProxy) newReverseProxy(targetURL *url.URL) *httputil.ReverseProxy {
-	proxy := httputil.NewSingleHostReverseProxy(targetURL)
+	proxy := &httputil.ReverseProxy{
+		Director: func(req *http.Request) {
+			rewriteRequestURL(req, targetURL)
+			req.Header.Del(SandboxIngress)
+			req.Header.Del(DeprecatedSandboxIngress)
+			req.Header.Del(AccessRenew)
+			req.Header.Del(SkipActivity)
+			req.Header.Del(signature.OpenSandboxSecureAccessCanonical)
+			ingressTracePropagator.Inject(req.Context(), propagation.HeaderCarrier(req.Header))
+		},
+	}
 	if hp.transport != nil {
 		proxy.Transport = hp.transport
-	}
-	proxy.Director = func(req *http.Request) {
-		rewriteRequestURL(req, targetURL)
-		req.Header.Del(SandboxIngress)
-		req.Header.Del(AccessRenew)
-		req.Header.Del(SkipActivity)
-		ingressTracePropagator.Inject(req.Context(), propagation.HeaderCarrier(req.Header))
 	}
 	proxy.ModifyResponse = func(response *http.Response) error {
 		for _, observe := range hp.responseObservers {
@@ -73,6 +78,10 @@ func (hp *httpProxy) newReverseProxy(targetURL *url.URL) *httputil.ReverseProxy 
 		}
 
 		// Attempt to set 502; this is a no-op if headers are already sent.
+		if isGRPCRequest(req) {
+			writeGRPCTrailersOnly(rw, http.StatusBadGateway, "OpenSandbox Ingress: upstream unavailable")
+			return
+		}
 		rw.WriteHeader(http.StatusBadGateway)
 	}
 	return proxy

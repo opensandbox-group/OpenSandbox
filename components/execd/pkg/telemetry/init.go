@@ -19,7 +19,9 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 
+	"github.com/alibaba/opensandbox/internal/safego"
 	inttelemetry "github.com/alibaba/opensandbox/internal/telemetry"
 	"github.com/alibaba/opensandbox/internal/version"
 	"go.opentelemetry.io/otel"
@@ -37,30 +39,72 @@ const (
 	envMetricsExtraAttr = "OPENSANDBOX_EXECD_METRICS_EXTRA_ATTRS"
 )
 
-var (
+type instruments struct {
 	httpRequestDuration metric.Float64Histogram
 	executionDuration   metric.Float64Histogram
 	oomKills            metric.Int64Counter
-)
+}
 
-func Init(ctx context.Context) (shutdown func(context.Context) error, err error) {
+// The DNS fallback can finish after the first request. Publish all three
+// instruments together only after registration succeeds.
+var active atomic.Pointer[instruments]
+
+func Init(ctx context.Context) (func(context.Context) error, error) {
 	var resourceAttrs []attribute.KeyValue
 	if id := strings.TrimSpace(os.Getenv(envSandboxID)); id != "" {
 		resourceAttrs = append(resourceAttrs, attribute.String("sandbox_id", id))
 	}
 
-	return inttelemetry.Init(ctx, inttelemetry.Config{
+	cfg := inttelemetry.Config{
 		ServiceName:        serviceName + "-" + version.Version,
 		ResourceAttributes: resourceAttrs,
-		RegisterMetrics:    registerExecdMetrics,
+		RegisterMetrics: func() error {
+			return registerExecdMetrics(resources.Latest)
+		},
+	}
+	return initMetrics(ctx, func(ctx context.Context) (func(context.Context) error, error) {
+		return inttelemetry.Init(ctx, cfg)
 	})
 }
 
-func registerExecdMetrics() error {
+func initMetrics(ctx context.Context, start func(context.Context) (func(context.Context) error, error)) (func(context.Context) error, error) {
+	if inttelemetry.MetricsDisabled() || inttelemetry.OTLPEndpointEnvSet() {
+		return start(ctx)
+	}
+	if _, _, ok := inttelemetry.OTLPEndpointNodeFallbackHostPort(); ok {
+		return start(ctx)
+	}
+
+	// Only sandbox.host.local discovery may block on a DNS/TCP timeout.
+	// Recorders stay inactive until the fallback provider is ready.
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	var shutdown func(context.Context) error
+	safego.Go(func() {
+		defer close(done)
+		var err error
+		shutdown, err = start(ctx)
+		if err != nil && ctx.Err() == nil {
+			log.Warn("otel: metrics disabled (continuing without OTLP): %v", err)
+		}
+	})
+	stop := func(stopCtx context.Context) error {
+		cancel()
+		<-done
+		if shutdown != nil {
+			return shutdown(stopCtx)
+		}
+		return nil
+	}
+	return stop, nil
+}
+
+func registerExecdMetrics(readSnapshot func() (resources.Snapshot, bool)) error {
 	meter := otel.Meter("opensandbox/execd")
 
 	var err error
-	httpRequestDuration, err = meter.Float64Histogram(
+	var m instruments
+	m.httpRequestDuration, err = meter.Float64Histogram(
 		"execd.http.request.duration",
 		metric.WithDescription("HTTP request duration by method and route template"),
 		metric.WithUnit("ms"),
@@ -69,7 +113,7 @@ func registerExecdMetrics() error {
 		return err
 	}
 
-	executionDuration, err = meter.Float64Histogram(
+	m.executionDuration, err = meter.Float64Histogram(
 		"execd.execution.duration",
 		metric.WithDescription("Code and command duration by operation and result; background commands measure submission only"),
 		metric.WithUnit("ms"),
@@ -79,11 +123,11 @@ func registerExecdMetrics() error {
 		return err
 	}
 
-	if err := registerSystemMetrics(meter); err != nil {
+	if err := registerSystemMetrics(meter, readSnapshot); err != nil {
 		return err
 	}
 
-	oomKills, err = meter.Int64Counter(
+	m.oomKills, err = meter.Int64Counter(
 		"execd.system.oom.kills",
 		metric.WithDescription("OOM kills observed in the sandbox cgroup"),
 		metric.WithUnit("{kill}"),
@@ -103,12 +147,15 @@ func registerExecdMetrics() error {
 			return nil
 		}),
 	)
+	if err == nil {
+		active.Store(&m)
+	}
 	return err
 }
 
 // registerSystemMetrics registers the periodic system-observability gauges
 // and counters: process/CPU/memory/network plus disk usage and IO.
-func registerSystemMetrics(meter metric.Meter) error {
+func registerSystemMetrics(meter metric.Meter, readSnapshot func() (resources.Snapshot, bool)) error {
 	_, err := meter.Int64ObservableGauge(
 		"execd.system.process.count",
 		metric.WithDescription("Current number of processes in the system"),
@@ -126,19 +173,10 @@ func registerSystemMetrics(meter metric.Meter) error {
 		return err
 	}
 
-	_, err = meter.Float64ObservableGauge(
+	cpuUsage, err := meter.Float64ObservableGauge(
 		"execd.system.cpu.usage",
 		metric.WithDescription("Sandbox CPU usage percentage (sandbox cgroup when limited, host fallback)"),
 		metric.WithUnit("%"),
-		metric.WithFloat64Callback(func(ctx context.Context, obs metric.Float64Observer) error {
-			usage, err := systemCPUUsagePercent()
-			if err != nil {
-				log.Warn("telemetry: CPU usage unavailable: %v", err)
-				return nil
-			}
-			obs.Observe(usage, metric.WithAttributes(sharedAttrs()...))
-			return nil
-		}),
 	)
 	if err != nil {
 		return err
@@ -161,16 +199,24 @@ func registerSystemMetrics(meter metric.Meter) error {
 		return err
 	}
 	_, err = meter.RegisterCallback(func(ctx context.Context, obs metric.Observer) error {
-		stats, err := systemMemoryStats()
-		if err != nil {
-			log.Warn("telemetry: memory stats unavailable: %v", err)
+		sample, ok := readSnapshot()
+		if !ok {
 			return nil
 		}
-		attrs := metric.WithAttributes(sharedAttrs()...)
-		obs.ObserveInt64(memoryUsage, stats.UsedBytes, attrs)
-		obs.ObserveInt64(memoryLimit, stats.TotalBytes, attrs)
+		attrs := metric.WithAttributes(sharedAttrsForBinding(sample.Binding)...)
+		if sample.CPUErr == nil {
+			obs.ObserveFloat64(cpuUsage, sample.CPUPercent, attrs)
+		} else {
+			log.Warn("telemetry: CPU usage unavailable: %v", sample.CPUErr)
+		}
+		if sample.MemoryErr == nil {
+			obs.ObserveInt64(memoryUsage, sample.Memory.UsedBytes, attrs)
+			obs.ObserveInt64(memoryLimit, sample.Memory.TotalBytes, attrs)
+		} else {
+			log.Warn("telemetry: memory stats unavailable: %v", sample.MemoryErr)
+		}
 		return nil
-	}, memoryUsage, memoryLimit)
+	}, cpuUsage, memoryUsage, memoryLimit)
 	if err != nil {
 		return err
 	}

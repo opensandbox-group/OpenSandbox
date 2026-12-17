@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Mapping, Optional
 
 from fastapi import HTTPException, status
 from kubernetes.client import (
@@ -173,7 +173,7 @@ def _build_execd_init_container(
 def _build_main_container(
     image_spec: ImageSpec,
     entrypoint: list[str],
-    env: Dict[str, str],
+    env: Mapping[str, Optional[str]],
     resource_limits: Dict[str, str],
     *,
     has_network_policy: bool = False,
@@ -186,15 +186,15 @@ def _build_main_container(
     env_vars.append(V1EnvVar(name="EXECD", value="/opt/opensandbox/execd"))
 
     translated_limits = _translate_resource_limits_for_k8s(resource_limits)
+    translated_requests = (
+        _translate_resource_limits_for_k8s(resource_requests)
+        if resource_requests
+        else translated_limits
+    )
     resources = None
-    if translated_limits:
-        translated_requests = (
-            _translate_resource_limits_for_k8s(resource_requests)
-            if resource_requests
-            else translated_limits
-        )
+    if translated_limits or translated_requests:
         resources = V1ResourceRequirements(
-            limits=translated_limits,
+            limits=translated_limits or None,
             requests=translated_requests,
         )
 
