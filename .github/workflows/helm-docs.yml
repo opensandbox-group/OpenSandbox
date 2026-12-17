@@ -158,7 +158,7 @@ jobs:
           fi
           grep -Eq '^  namespace: opensandbox$' <<<"$namespaced_server"
 
-          single_quote_toml=$'[runtime]\ntype = "kubernetes"\nexecd_image = "execd:dev"\n\n  [ kubernetes ] # indented header\n  namespace = '\''tenant-single-quote'\'' # trailing comment\n\n[other]\nnamespace = "ignored-other-section"\n'
+          single_quote_toml=$'[runtime]\ntype = "kubernetes"\nexecd_image = "execd:dev"\n\n  [ kubernetes ] # indented header\n  namespace = \'tenant-single-quote\' # trailing comment\n\n[other]\nnamespace = "ignored-other-section"\n'
           single_quote_rendered="$(helm template opensandbox-server manifests/charts/server \
             --set rbac.clusterScoped=false \
             --set-string "configToml=${single_quote_toml}")"
@@ -168,7 +168,7 @@ jobs:
             exit 1
           fi
 
-          dotted_ns_toml=$'kubernetes.namespace = '\''tenant-dotted'\''\n[runtime]\ntype = "kubernetes"\nexecd_image = "execd:dev"\n'
+          dotted_ns_toml=$'kubernetes.namespace = \'tenant-dotted\'\n[runtime]\ntype = "kubernetes"\nexecd_image = "execd:dev"\n'
           dotted_ns_rendered="$(helm template opensandbox-server manifests/charts/server \
             --set rbac.clusterScoped=false \
             --set-string "configToml=${dotted_ns_toml}")"
