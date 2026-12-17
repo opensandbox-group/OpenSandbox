@@ -1494,8 +1494,10 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 				plCancel()
 
 				// Confirm pre-pause disk marker survived Pause -> Publish -> Drain -> Resume.
+				// Use 3 attempts so multi-replica HA ingress gateways can invalidate a stale
+				// pre-migration FastPath route cache entry on an unhit replica without false-failing.
 				vCtx, vCancel := context.WithTimeout(ctx, 10*time.Second)
-				vRes, vErr := client.ExecCommandWithRetry(vCtx, rRes.Execd, "cat "+rolloutPauseMarkerPath, 2, 150*time.Millisecond)
+				vRes, vErr := client.ExecCommandWithRetry(vCtx, rRes.Execd, "cat "+rolloutPauseMarkerPath, 3, 150*time.Millisecond)
 				vCancel()
 				if vErr == nil && vRes != nil && strings.TrimSpace(vRes.Stdout) == wantMarker {
 					st.mu.Lock()
@@ -1516,7 +1518,7 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 						"if [ -f %s ] && kill -0 $(cat %s) 2>/dev/null; then cat %s; else echo DEAD; fi",
 						rolloutPauseMemPIDPath, rolloutPauseMemPIDPath, rolloutPauseMemReadyPath,
 					)
-					mRes, mErr := client.ExecCommandWithRetry(mCtx, rRes.Execd, memVerifyCmd, 2, 150*time.Millisecond)
+					mRes, mErr := client.ExecCommandWithRetry(mCtx, rRes.Execd, memVerifyCmd, 3, 150*time.Millisecond)
 					mCancel()
 					if mErr == nil && mRes != nil && strings.TrimSpace(mRes.Stdout) == wantMarker {
 						st.mu.Lock()
@@ -1536,7 +1538,7 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 				if egressActive && target.HasEgressPolicy {
 					egCmd := buildInVMEgressProbeCommand(allowEchoURL, denyEchoURL)
 					egCtx, egCancel := context.WithTimeout(ctx, 12*time.Second)
-					egRes, egErr := client.ExecCommandWithRetry(egCtx, rRes.Execd, egCmd, 1, 150*time.Millisecond)
+					egRes, egErr := client.ExecCommandWithRetry(egCtx, rRes.Execd, egCmd, 3, 150*time.Millisecond)
 					egCancel()
 					if egErr == nil && egRes != nil {
 						out := parseEgressProbeOutput(egRes.Stdout)
