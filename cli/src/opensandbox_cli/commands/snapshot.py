@@ -16,9 +16,12 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import click
 from opensandbox.models.sandboxes import SnapshotFilter
 
+from opensandbox_cli.client import ClientContext
 from opensandbox_cli.utils import (
     handle_errors,
     output_option,
@@ -37,22 +40,38 @@ def snapshot_group(ctx: click.Context) -> None:
 @snapshot_group.command("create")
 @click.argument("sandbox_id")
 @click.option("--name", default=None, help="Optional snapshot name.")
+@click.option(
+    "--mode",
+    type=click.Choice(["full", "rootfsOnly"]),
+    default=None,
+    help=(
+        "What the snapshot persists. 'full' (server default) is the runtime's most "
+        "complete capture; 'rootfsOnly' keeps only the writable filesystem, so a "
+        "restore cold-boots and re-runs the entrypoint. 'rootfsOnly' requires the "
+        "fast-sandbox backend."
+    ),
+)
 @output_option("table", "json", "yaml")
 @click.pass_obj
 @handle_errors
 def snapshot_create(
-    obj, sandbox_id: str, name: str | None, output_format: str | None
+    obj: ClientContext,
+    sandbox_id: str,
+    name: str | None,
+    mode: Literal["full", "rootfsOnly"] | None,
+    output_format: str | None,
 ) -> None:
     """Create a snapshot from a sandbox."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
     mgr = obj.get_manager()
     with obj.output.spinner("Creating snapshot..."):
-        info = mgr.create_snapshot(sandbox_id, name=name)
+        info = mgr.create_snapshot(sandbox_id, name=name, mode=mode)
     obj.output.success_panel(
         {
             "id": info.id,
             "sandbox_id": info.sandbox_id,
             "name": info.name,
+            "mode": info.mode,
             "status": info.status.state,
         },
         title="Snapshot Created",
@@ -64,7 +83,7 @@ def snapshot_create(
 @output_option("table", "json", "yaml")
 @click.pass_obj
 @handle_errors
-def snapshot_get(obj, snapshot_id: str, output_format: str | None) -> None:
+def snapshot_get(obj: ClientContext, snapshot_id: str, output_format: str | None) -> None:
     """Get snapshot details."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
     mgr = obj.get_manager()
@@ -89,14 +108,14 @@ def snapshot_get(obj, snapshot_id: str, output_format: str | None) -> None:
 @snapshot_group.command("list")
 @click.option("--sandbox-id", "sandbox_id", default=None, help="Filter by source sandbox ID.")
 @click.option("--name", default=None, help="Filter by exact snapshot name.")
-@click.option("--state", "states", multiple=True, help="Filter by snapshot state. Repeatable.")
+@click.option("--state", "-s", "states", multiple=True, help="Filter by snapshot state. Repeatable.")
 @click.option("--page", type=click.IntRange(min=1), default=None, help="Page number (1-indexed).")
 @click.option("--page-size", type=click.IntRange(min=1), default=None, help="Items per page.")
 @output_option("table", "json", "yaml")
 @click.pass_obj
 @handle_errors
 def snapshot_list(
-    obj,
+    obj: ClientContext,
     sandbox_id: str | None,
     name: str | None,
     states: tuple[str, ...],
@@ -161,7 +180,7 @@ def snapshot_list(
 @output_option("table", "json", "yaml")
 @click.pass_obj
 @handle_errors
-def snapshot_delete(obj, snapshot_id: str, output_format: str | None) -> None:
+def snapshot_delete(obj: ClientContext, snapshot_id: str, output_format: str | None) -> None:
     """Delete a snapshot by ID."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
     mgr = obj.get_manager()

@@ -153,6 +153,7 @@ class FastSandboxService(SandboxService, ExtensionService):
             token_source=(
                 TokenSource(
                     lambda: self._kubernetes_client().get_core_v1_api(),
+                    service_account=self._k8s.fastpath_caller_service_account,
                     in_cluster=not bool(self._k8s.kubeconfig_path),
                 )
                 if self._k8s.fastpath_auth_enabled
@@ -308,7 +309,10 @@ class FastSandboxService(SandboxService, ExtensionService):
     def resolve_template_service(self) -> FastSandboxTemplateService:
         with self._template_service_lock:
             if self._template_service is None:
-                self._template_service = FastSandboxTemplateService(self._app_config)
+                self._template_service = FastSandboxTemplateService(
+                    self._app_config,
+                    k8s_client=self._kubernetes_client(),
+                )
                 # Keep template rows converged even without /templates traffic
                 # (template-mode create resolves against the watch-converged row).
                 self._template_service.start_background_sync()
@@ -333,6 +337,34 @@ class FastSandboxService(SandboxService, ExtensionService):
             return tenant.namespace
         return self._k8s.namespace or "default"
 
+    def _resolve_sandbox_for_lookup(self, sandbox_id: str) -> tuple[str, Optional[Any]]:
+        from opensandbox_server.tenants.context import get_current_tenant
+
+        tenant = get_current_tenant()
+        if tenant is not None:
+            return tenant.namespace, None
+
+        default_namespace = self._k8s.namespace or "default"
+        if self._tenant_provider is None:
+            return default_namespace, None
+
+        namespaces = [default_namespace]
+        namespaces.extend(
+            entry.namespace
+            for entry in self._tenant_provider.list_tenants()
+            if entry.namespace != default_namespace
+        )
+        for namespace in namespaces:
+            try:
+                found = self._fastpath.get_sandbox(namespace, sandbox_id)
+            except FastPathNotFound:
+                continue
+            except FastPathError as exc:
+                raise self._fastpath_http_error(exc) from exc
+            return namespace, found
+
+        return default_namespace, None
+
     def _resolve_namespace_for_lookup(self, sandbox_id: str) -> str:
         """Resolve namespace with a cross-namespace fallback for background work.
 
@@ -340,30 +372,7 @@ class FastSandboxService(SandboxService, ExtensionService):
         scan the tenant provider's namespaces to find the sandbox before
         falling back to the global namespace.
         """
-        from opensandbox_server.tenants.context import get_current_tenant
-
-        tenant = get_current_tenant()
-        if tenant is not None:
-            return tenant.namespace
-
-        default_namespace = self._k8s.namespace or "default"
-        namespaces = [default_namespace]
-        if self._tenant_provider is not None:
-            namespaces.extend(
-                entry.namespace
-                for entry in self._tenant_provider.list_tenants()
-                if entry.namespace != default_namespace
-            )
-        for namespace in namespaces:
-            try:
-                self._fastpath.get_sandbox(namespace, sandbox_id)
-            except FastPathNotFound:
-                continue
-            except FastPathError as exc:
-                raise self._fastpath_http_error(exc) from exc
-            return namespace
-
-        return self._k8s.namespace or "default"
+        return self._resolve_sandbox_for_lookup(sandbox_id)[0]
 
     @staticmethod
     def _pool_is_resource_aware(pool: pb2.PoolInfo) -> bool:
@@ -408,7 +417,7 @@ class FastSandboxService(SandboxService, ExtensionService):
         get_cached = getattr(self._pool_reader, "get_cached", None)
         if callable(get_cached):
             cached = get_cached(namespace, pool_ref)
-            if cached is not None:
+            if isinstance(cached, PoolSnapshot):
                 self._pool_rbac_gap_warned = False
                 return cached
         try:
@@ -573,7 +582,13 @@ class FastSandboxService(SandboxService, ExtensionService):
         # snapshots through standard CreateSandbox with pool-fixed resources.
         if request._resolved_rootfs_only and pool_is_resource_aware:
             if not request.snapshot_id:
-                raise HTTPException(status_code=400, detail="Missing RootfsOnly snapshot ID")
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "code": SandboxErrorCodes.INVALID_PARAMETER,
+                        "message": "Missing RootfsOnly snapshot ID",
+                    },
+                )
             limits = request.resource_limits.root if request.resource_limits is not None else None
             allowed = {"cpu", "memory", "pids"}
             if limits is not None and (not limits or set(limits) - allowed or any(not v.strip() for v in limits.values())):
@@ -717,11 +732,9 @@ class FastSandboxService(SandboxService, ExtensionService):
             info = response.sandbox
         finally:
             self._cr_reader.invalidate(namespace)
+            total_ms = int((time.perf_counter() - sync_started) * 1000)
             logger.info(
-                "fsb create served: sandbox=%s total=%dms fastpath_rpc=%dms",
-                sandbox_id,
-                int((time.perf_counter() - sync_started) * 1000),
-                rpc_ms,
+                f"fsb create served: sandbox={sandbox_id} total={total_ms}ms fastpath_rpc={rpc_ms}ms"
             )
 
         if idle_policy_annotation is not None:
@@ -778,14 +791,14 @@ class FastSandboxService(SandboxService, ExtensionService):
                 state=map_state(info),
                 reason=map_reason(info),
                 message=None,
-                lastTransitionAt=None,
+                last_transition_at=None,
             ),
             metadata=request.metadata,
             extensions=request.extensions,
             platform=None,
-            expiresAt=expires_at,
-            createdAt=created_at,
-            entrypoint=entrypoint if entrypoint is not None else request.entrypoint,
+            expires_at=expires_at,
+            created_at=created_at,
+            entrypoint=entrypoint if entrypoint is not None else (request.entrypoint or []),
         )
 
     def get_sandbox(self, sandbox_id: str) -> Sandbox:
@@ -809,7 +822,17 @@ class FastSandboxService(SandboxService, ExtensionService):
         raise self._fastpath_http_error(FastPathNotFound("NOT_FOUND", "Sandbox not found."))
 
     def list_sandbox_objects(self) -> list[Sandbox]:
-        return [sandbox_from_cr(cr) for cr in self._cr_reader.list(self._resolve_namespace())]
+        sandboxes: list[Sandbox] = []
+        for cr in self._cr_reader.list(self._resolve_namespace()):
+            try:
+                sandboxes.append(sandbox_from_cr(cr))
+            except (KeyError, TypeError, ValueError) as exc:
+                cr_name = (
+                    ((cr.get("metadata") or {}).get("name") if isinstance(cr, dict) else None)
+                    or "<unknown>"
+                )
+                logger.warning(f"Skipping malformed fast-sandbox CR {cr_name}: {exc}")
+        return sandboxes
 
     def list_sandboxes(self, request: ListSandboxesRequest) -> ListSandboxesResponse:
         return build_list_sandboxes_response(self.list_sandbox_objects(), request)
@@ -828,7 +851,9 @@ class FastSandboxService(SandboxService, ExtensionService):
         except FastPathNotFound:
             pass
         except Exception as exc:
-            logger.warning("fsb create rollback failed: namespace=%s sandbox=%s error=%s", namespace, sandbox_id, exc)
+            logger.warning(
+                f"fsb create rollback failed: namespace={namespace} sandbox={sandbox_id} error={exc}"
+            )
         finally:
             self._cr_reader.invalidate(namespace)
 
@@ -889,14 +914,22 @@ class FastSandboxService(SandboxService, ExtensionService):
         self,
         sandbox_id: str,
         request: RenewSandboxExpirationRequest,
+        *,
+        extend_only: bool = False,
     ) -> RenewSandboxExpirationResponse:
         """Persist the absolute expiry on the Sandbox CRD."""
-        namespace = self._resolve_namespace_for_lookup(sandbox_id)
+        if extend_only:
+            raise NotImplementedError("Fast Sandbox does not support renew-on-access")
+        namespace, prefetched = self._resolve_sandbox_for_lookup(sandbox_id)
         normalized = ensure_future_expiration(request.expires_at)
         # The CRD stores whole seconds; report that value, as create does.
         expires_at_unix_seconds = int(normalized.timestamp())
         try:
-            current = self._fastpath.get_sandbox(namespace, sandbox_id)
+            current = (
+                prefetched
+                if prefetched is not None
+                else self._fastpath.get_sandbox(namespace, sandbox_id)
+            )
             self._fastpath.update_expiration(
                 namespace,
                 sandbox_id,
@@ -909,7 +942,7 @@ class FastSandboxService(SandboxService, ExtensionService):
         finally:
             self._cr_reader.invalidate(namespace)
         return RenewSandboxExpirationResponse(
-            expiresAt=datetime.fromtimestamp(expires_at_unix_seconds, tz=timezone.utc)
+            expires_at=datetime.fromtimestamp(expires_at_unix_seconds, tz=timezone.utc)
         )
 
     def patch_sandbox_metadata(

@@ -53,9 +53,6 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile> {
             jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
         }
     }
-    compilerOptions {
-        javaParameters.set(true)
-    }
 }
 
 tasks.withType<JavaCompile> {

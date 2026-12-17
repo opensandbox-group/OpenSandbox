@@ -66,6 +66,17 @@ class TestJsonOutput:
         data = json.loads(captured.out)
         assert data == {"status": "ok", "message": "done"}
 
+    def test_warning_and_error_write_to_stderr_not_stdout(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        fmt = OutputFormatter("json", color=False)
+        fmt.warning("transient stream glitch")
+        fmt.error("already exists")
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "WARN: transient stream glitch" in captured.err
+        assert '"status": "error"' in captured.err
+
 
 class TestYamlOutput:
     def test_print_dict(self, capsys: pytest.CaptureFixture[str]) -> None:

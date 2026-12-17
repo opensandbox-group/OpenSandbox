@@ -40,6 +40,7 @@ from opensandbox_server.services.egress_signing import (
     generate_sidecar_signing_material,
 )
 from opensandbox_server.services.helpers import (
+    _is_truthy,
     apply_execd_isolation_config,
     is_egress_forward_mode,
     split_egress_env,
@@ -134,7 +135,9 @@ def _build_create_workload_context(
             exclude={"idle_policy", "renewal_policy"},
         )
 
-    if credential_proxy_enabled and egress_env.get(OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE):
+    if credential_proxy_enabled and _is_truthy(
+        egress_env.get(OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE)
+    ):
         raise ValueError(
             f"'{OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE}' cannot be set when credential proxy is enabled"
         )
