@@ -43,9 +43,14 @@ func (s *defaultTaskSchedulingStrategy) NeedTaskScheduling() bool {
 
 // GenerateTaskSpecs generates task specifications for all replicas.
 func (s *defaultTaskSchedulingStrategy) GenerateTaskSpecs() ([]*api.Task, error) {
-	ret := make([]*api.Task, *s.Spec.Replicas)
-	for idx := range int(*s.Spec.Replicas) {
-		task, err := s.getTaskSpec(idx)
+	replicas := int(*s.Spec.Replicas)
+	ret := make([]*api.Task, replicas)
+	var baseTemplateJSON []byte
+	if replicas > 0 && len(s.Spec.ShardTaskPatches) > 0 && s.DeletionTimestamp == nil {
+		baseTemplateJSON, _ = json.Marshal(s.Spec.TaskTemplate)
+	}
+	for idx := range replicas {
+		task, err := s.getTaskSpec(idx, baseTemplateJSON)
 		if err != nil {
 			return ret, err
 		}
@@ -56,7 +61,7 @@ func (s *defaultTaskSchedulingStrategy) GenerateTaskSpecs() ([]*api.Task, error)
 
 // getTaskSpec generates a single task specification for the given index.
 // It applies ShardTaskPatches if available, otherwise uses the base TaskTemplate.
-func (s *defaultTaskSchedulingStrategy) getTaskSpec(idx int) (*api.Task, error) {
+func (s *defaultTaskSchedulingStrategy) getTaskSpec(idx int, baseTemplateJSON []byte) (*api.Task, error) {
 	task := &api.Task{
 		Name: fmt.Sprintf("%s-%d", s.Name, idx),
 	}
@@ -65,11 +70,9 @@ func (s *defaultTaskSchedulingStrategy) getTaskSpec(idx int) (*api.Task, error) 
 	if s.DeletionTimestamp != nil {
 		return task, nil
 	}
-	if len(s.Spec.ShardTaskPatches) > 0 && idx < len(s.Spec.ShardTaskPatches) {
-		taskTemplate := s.Spec.TaskTemplate.DeepCopy()
-		cloneBytes, _ := json.Marshal(taskTemplate)
+	if idx < len(s.Spec.ShardTaskPatches) {
 		patch := s.Spec.ShardTaskPatches[idx]
-		modified, err := strategicpatch.StrategicMergePatch(cloneBytes, patch.Raw, &sandboxv1alpha1.TaskTemplateSpec{})
+		modified, err := strategicpatch.StrategicMergePatch(baseTemplateJSON, patch.Raw, &sandboxv1alpha1.TaskTemplateSpec{})
 		if err != nil {
 			return nil, fmt.Errorf("batchsandbox: failed to merge patch raw %s, idx %d, err %w", patch.Raw, idx, err)
 		}

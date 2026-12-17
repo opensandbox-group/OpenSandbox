@@ -17,12 +17,14 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/golang/mock/gomock"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1540,79 +1542,210 @@ func Test_initTaskNodes(t *testing.T) {
 }
 
 func Test_addTasks(t *testing.T) {
+	first := &api.Task{Name: "sandbox-0", Process: &api.Process{Command: []string{"echo", "0"}}}
+	second := &api.Task{Name: "sandbox-1", PodTemplateSpec: &corev1.PodTemplateSpec{
+		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"original": "true"}},
+	}}
+	third := &api.Task{Name: "sandbox-2", Process: &api.Process{Command: []string{"echo", "2"}}}
+	fourth := &api.Task{Name: "sandbox-3"}
 	tests := []struct {
-		name          string
-		initial       []*api.Task
-		addTasks      []*api.Task
-		wantNodeNames []string
-		wantNodeCount int
+		name     string
+		initial  []*api.Task
+		addTasks []*api.Task
+		want     []*api.Task
 	}{
 		{
-			name: "scale-out: new tasks are appended, existing tasks are skipped",
-			initial: []*api.Task{
-				{Name: "sandbox-0", Process: &api.Process{Command: []string{"echo", "0"}}},
-			},
+			name:    "scale out and retry",
+			initial: []*api.Task{first, second},
 			addTasks: []*api.Task{
-				{Name: "sandbox-0", Process: &api.Process{Command: []string{"echo", "0"}}},
-				{Name: "sandbox-1", Process: &api.Process{Command: []string{"echo", "1"}}},
+				{Name: "sandbox-1"},
+				third,
+				{Name: "sandbox-0", Process: &api.Process{Command: []string{"replacement"}}},
+				{Name: "sandbox-2", Process: &api.Process{Command: []string{"duplicate"}}},
+				fourth,
 			},
-			wantNodeNames: []string{"sandbox-0", "sandbox-1"},
-			wantNodeCount: 2,
+			want: []*api.Task{first, second, third, fourth},
 		},
 		{
-			name: "no-op: add same tasks as already tracked",
-			initial: []*api.Task{
-				{Name: "sandbox-0"},
-				{Name: "sandbox-1"},
-			},
-			addTasks: []*api.Task{
-				{Name: "sandbox-0"},
-				{Name: "sandbox-1"},
-			},
-			wantNodeNames: []string{"sandbox-0", "sandbox-1"},
-			wantNodeCount: 2,
+			name:     "all names already registered",
+			initial:  []*api.Task{first, second},
+			addTasks: []*api.Task{{Name: "sandbox-0"}, {Name: "sandbox-1"}},
+			want:     []*api.Task{first, second},
 		},
 		{
-			name:    "empty scheduler: add initial tasks",
-			initial: []*api.Task{},
-			addTasks: []*api.Task{
-				{Name: "sandbox-0"},
-			},
-			wantNodeNames: []string{"sandbox-0"},
-			wantNodeCount: 1,
+			name:     "add to empty scheduler",
+			addTasks: []*api.Task{first},
+			want:     []*api.Task{first},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			initialNodes, err := initTaskNodes(tt.initial)
-			if err != nil {
-				t.Fatalf("initTaskNodes() error = %v", err)
-			}
+			require.NoError(t, err)
 			sch := &defaultTaskScheduler{
 				taskNodes:           initialNodes,
 				taskNodeByNameIndex: indexByName(initialNodes),
 				logger:              testLogger,
 			}
-
-			if err := sch.AddTasks(tt.addTasks); err != nil {
-				t.Fatalf("AddTasks() unexpected error = %v", err)
+			originals := make([]taskNode, len(initialNodes))
+			deleted := metav1.Now()
+			for i, node := range initialNodes {
+				node.Status = &api.Task{Name: node.Name, ProcessStatus: &api.ProcessStatus{Running: &api.Running{StartedAt: deleted}}}
+				node.tState = RunningTaskState
+				node.sState = stateReleasing
+				node.PodName = fmt.Sprintf("pod-%d", i)
+				node.PodUID = "pod-uid"
+				node.IP = "10.0.0.1"
+				node.DeletionTimestamp = &deleted
+				originals[i] = *node
 			}
-
-			if len(sch.taskNodes) != tt.wantNodeCount {
-				t.Errorf("AddTasks() taskNodes count = %d, want %d", len(sch.taskNodes), tt.wantNodeCount)
-			}
-
-			nodeNames := make([]string, len(sch.taskNodes))
-			for i, n := range sch.taskNodes {
-				nodeNames[i] = n.Name
-			}
-			if !reflect.DeepEqual(nodeNames, tt.wantNodeNames) {
-				t.Errorf("AddTasks() taskNode names = %v, want %v", nodeNames, tt.wantNodeNames)
-			}
-
-			if len(sch.taskNodeByNameIndex) != tt.wantNodeCount {
-				t.Errorf("AddTasks() taskNodeByNameIndex size = %d, want %d", len(sch.taskNodeByNameIndex), tt.wantNodeCount)
+			for range 2 {
+				require.NoError(t, sch.AddTasks(tt.addTasks))
+				require.Len(t, sch.taskNodes, len(tt.want))
+				require.Len(t, sch.taskNodeByNameIndex, len(tt.want))
+				for i, want := range tt.want {
+					node := sch.taskNodes[i]
+					require.Equal(t, want.Name, node.Name)
+					require.Equal(t, want.Process, node.Spec.Process)
+					require.Equal(t, want.PodTemplateSpec, node.Spec.PodTemplateSpec)
+					require.Same(t, node, sch.taskNodeByNameIndex[want.Name])
+				}
+				for i, original := range originals {
+					require.Same(t, initialNodes[i], sch.taskNodes[i])
+					require.Equal(t, original, *sch.taskNodes[i])
+				}
+				initialNodes = append([]*taskNode(nil), sch.taskNodes...)
+				for _, node := range initialNodes[len(originals):] {
+					originals = append(originals, *node)
+				}
 			}
 		})
+	}
+}
+
+func TestStopTaskAfterNameOnlyRecovery(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "executor-pod", UID: "executor-uid"},
+		Status:     corev1.PodStatus{PodIP: "10.0.0.1"},
+	}
+	running := &api.Task{
+		Name:          "sandbox-1",
+		ProcessStatus: &api.ProcessStatus{Running: &api.Running{StartedAt: metav1.Now()}},
+	}
+	mockClient := NewMocktaskClient(gomock.NewController(t))
+	gomock.InOrder(
+		mockClient.EXPECT().Get(gomock.Any()).Return(running, nil),
+		mockClient.EXPECT().Get(gomock.Any()).Return(running, nil),
+		mockClient.EXPECT().Set(gomock.Any(), nil).Return(nil, nil),
+		mockClient.EXPECT().Get(gomock.Any()).Return(nil, nil),
+	)
+	creator := func(ip string) taskClient {
+		if ip != pod.Status.PodIP {
+			t.Errorf("task client IP = %q, want %q", ip, pod.Status.PodIP)
+		}
+		return mockClient
+	}
+	nodes, err := initTaskNodes([]*api.Task{{Name: "sandbox-0"}, {Name: "sandbox-1"}})
+	require.NoError(t, err)
+	sch := &defaultTaskScheduler{
+		allPods:             []*corev1.Pod{pod},
+		taskNodes:           nodes,
+		taskNodeByNameIndex: indexByName(nodes),
+		maxConcurrency:      1,
+		taskStatusCollector: newTaskStatusCollector(creator, testLogger),
+		taskClientCreator:   creator,
+		logger:              testLogger,
+	}
+	require.NoError(t, sch.recover())
+	require.Empty(t, nodes[0].PodName)
+	recovered := nodes[1]
+	require.Same(t, running, recovered.Status)
+	require.Equal(t, RunningTaskState, recovered.GetState())
+	require.Equal(t, pod.Name, recovered.PodName)
+	require.Equal(t, pod.UID, recovered.PodUID)
+	require.Equal(t, pod.Status.PodIP, recovered.IP)
+	require.Nil(t, recovered.Spec.Process)
+	require.Nil(t, recovered.Spec.PodTemplateSpec)
+
+	sch.StopTask()
+	require.NoError(t, sch.Schedule())
+	require.False(t, recovered.IsResourceReleased())
+	require.NoError(t, sch.Schedule())
+	require.True(t, recovered.IsResourceReleased())
+	require.Nil(t, recovered.Status)
+}
+
+func BenchmarkAddTasks(b *testing.B) {
+	for _, replicas := range []int{10, 100, 1000} {
+		tasks := make([]*api.Task, replicas)
+		for i := range tasks {
+			tasks[i] = &api.Task{Name: fmt.Sprintf("sandbox-%d", i)}
+		}
+		for _, scenario := range []struct {
+			name       string
+			registered int
+		}{
+			{"all-registered", replicas},
+			{"add-one", replicas - 1},
+			{"all-new", 0},
+		} {
+			b.Run(fmt.Sprintf("%d/%s", replicas, scenario.name), func(b *testing.B) {
+				benchmarkAddTasks(b, tasks, scenario.registered)
+			})
+		}
+	}
+}
+
+func benchmarkAddTasks(b *testing.B, tasks []*api.Task, registered int) {
+	initial, err := initTaskNodes(tasks[:registered])
+	if err != nil {
+		b.Fatal(err)
+	}
+	newScheduler := func() defaultTaskScheduler {
+		sch := defaultTaskScheduler{
+			taskNodes:           make([]*taskNode, registered, len(tasks)),
+			taskNodeByNameIndex: make(map[string]*taskNode, len(tasks)),
+		}
+		copy(sch.taskNodes, initial)
+		for _, node := range initial {
+			sch.taskNodeByNameIndex[node.Name] = node
+		}
+		return sch
+	}
+	b.ReportAllocs()
+	if registered == len(tasks) {
+		sch := newScheduler()
+		for b.Loop() {
+			if err := sch.AddTasks(tasks); err != nil {
+				b.Fatal(err)
+			}
+		}
+		return
+	}
+
+	// Reset in batches so timer calls do not dominate the benchmark wall time.
+	var schedulers [64]defaultTaskScheduler
+	for i := range schedulers {
+		schedulers[i] = newScheduler()
+	}
+	next := 0
+	for b.Loop() {
+		if next == len(schedulers) {
+			b.StopTimer()
+			for i := range schedulers {
+				sch := &schedulers[i]
+				for _, node := range sch.taskNodes[registered:] {
+					delete(sch.taskNodeByNameIndex, node.Name)
+				}
+				clear(sch.taskNodes[registered:])
+				sch.taskNodes = sch.taskNodes[:registered]
+			}
+			next = 0
+			b.StartTimer()
+		}
+		if err := schedulers[next].AddTasks(tasks); err != nil {
+			b.Fatal(err)
+		}
+		next++
 	}
 }
