@@ -256,10 +256,17 @@ def test_http_tenant_provider_zero_ttl_singleflight_and_stale_cooldown() -> None
     assert stale_entry_again is not None and stale_entry_again.namespace == "ns-zero"
     assert calls == 2
 
-    # Age past max_stale_seconds -> omitted from list_tenants()
+    # Age past max_stale_seconds -> auth key evicted from _cache without leaking
+    # raw API keys, while _known_tenants preserves the namespace for background
+    # IdlePauseSweeper sweeps after auth-cache expiry.
     provider._cache["key-zero"].fetched_at -= 120.0
-    assert provider.list_tenants() == []
+    listed_after_expiry = provider.list_tenants()
+    assert "key-zero" not in provider._cache
+    assert len(listed_after_expiry) == 1
+    assert listed_after_expiry[0].namespace == "ns-zero"
+    assert listed_after_expiry[0].api_keys == ()
     provider.close()
+    assert provider.list_tenants() == []
 
 
 def test_file_tenant_provider_rejects_duplicate_name_and_notifies_on_delete(
@@ -306,6 +313,24 @@ def test_extensions_ascii_digits_and_annotation_length_validation() -> None:
     with pytest.raises(HTTPException) as long_exc:
         validate_extensions({f"{EXTENSIONS_ANNOTATION_PREFIX}{'a' * 60}": "val"})
     assert long_exc.value.status_code == 400
+
+    import sys
+    from opensandbox_server.api.schema import SandboxLifecycle
+    from opensandbox_server.extensions.validation import validate_renew_policy_conflict
+
+    max_digits = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else 4300
+    huge_digits = "9" * (max_digits + 500)
+    with pytest.raises(HTTPException) as huge_exc:
+        validate_extensions({ACCESS_RENEW_EXTEND_SECONDS_KEY: huge_digits})
+    assert huge_exc.value.status_code == 400
+    detail = huge_exc.value.detail
+    assert isinstance(detail, dict) and detail.get("code") == SandboxErrorCodes.INVALID_PARAMETER
+
+    # validate_renew_policy_conflict must defer over-limit digit strings cleanly without 500.
+    validate_renew_policy_conflict(
+        SandboxLifecycle.model_validate({"renewalPolicy": {"extendSeconds": 300}}),
+        {ACCESS_RENEW_EXTEND_SECONDS_KEY: "0" * (max_digits + 500) + "300"},
+    )
 
 
 @pytest.mark.asyncio
@@ -1172,3 +1197,54 @@ async def test_helm_pods_patch_rbac_socks_env_isolation_secret_repr_and_caller_s
     assert TokenSource(MagicMock(), "ns-a", "explicit-sa")._service_account == "explicit-sa"
     with pytest.raises(ValueError, match="ServiceAccount"):
         TokenSource(MagicMock(), "ns-a", "   ")
+
+    # HTTPTenantProvider retains SOCKS proxy support via httpx[socks], and
+    # IdlePauseSweeper keeps sweeping observed tenant namespaces after auth-cache expiry.
+    from opensandbox_server.integrations.idle_pause.sweeper import IdlePauseSweeper
+
+    http_tenant_provider = HTTPTenantProvider(
+        HTTPTenantProviderConfig(
+            endpoint="https://tenants.internal/v1/lookup",
+            max_stale_seconds=5.0,
+            timeout_seconds=1.0,
+        )
+    )
+    http_tenant_provider.start()  # ALL_PROXY=socks5://127.0.0.1:1080 is active here
+    try:
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"namespace": "ns-idle-tenant", "ttl": 1}
+        mock_resp.raise_for_status = MagicMock()
+        assert http_tenant_provider._client is not None
+        http_tenant_provider._client.get = MagicMock(return_value=mock_resp)
+
+        resolved = http_tenant_provider.lookup("tenant-secret-key")
+        assert resolved is not None and resolved.namespace == "ns-idle-tenant"
+
+        # Expire the per-key auth cache beyond ttl + max_stale_seconds.
+        http_tenant_provider._cache["tenant-secret-key"].fetched_at -= 60.0
+
+        k8s_multi_cfg = AppConfig(
+            runtime=RuntimeConfig(type="kubernetes", execd_image="execd:dev"),
+            kubernetes=KubernetesRuntimeConfig(namespace=None),
+        )
+        monkeypatch.setattr(server_main, "app_config", k8s_multi_cfg)
+        monkeypatch.setattr(server_main, "tenant_provider", http_tenant_provider)
+
+        swept_namespaces: list[str] = []
+        fake_inventory = MagicMock()
+        fake_inventory.snapshot.side_effect = (
+            lambda ns: swept_namespaces.append(ns) or []
+        )
+        sweeper = IdlePauseSweeper(
+            namespace_resolver=server_main._idle_pause_namespaces,
+            inventory=fake_inventory,
+            activity=MagicMock(ping=AsyncMock(return_value=None)),
+            locks=MagicMock(),
+            executor=MagicMock(),
+        )
+        await sweeper.sweep_once()
+        assert swept_namespaces == ["ns-idle-tenant"]
+        assert "tenant-secret-key" not in http_tenant_provider._cache
+    finally:
+        http_tenant_provider.close()

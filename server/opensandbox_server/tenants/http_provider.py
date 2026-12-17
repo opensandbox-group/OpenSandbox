@@ -68,6 +68,7 @@ class HTTPTenantProviderConfig:
 
 
 _MAX_CACHED_KEYS = 10_000
+_MAX_KNOWN_TENANTS = 10_000
 _STALE_RETRY_COOLDOWN_SECONDS = 2.0
 
 
@@ -98,10 +99,21 @@ class HTTPTenantProvider:
         self._config = config
         self._lock = threading.Lock()
         self._cache: "OrderedDict[str, _CacheEntry]" = OrderedDict()
+        # Separate key-free tenant registry so background sweepers (e.g.
+        # IdlePauseSweeper) keep inventorying observed tenant namespaces after
+        # per-key auth cache entries expire (TTL + max_stale_seconds).
+        self._known_tenants: "OrderedDict[str, TenantEntry]" = OrderedDict()
         self._inflight: Dict[str, _FlightEvent] = {}
         self._ready = False
         self._callbacks: List[Callable[[List[TenantEntry]], None]] = []
         self._client: Optional[httpx.Client] = None
+
+    def _record_known_tenant_locked(self, tenant: TenantEntry) -> None:
+        sanitized = TenantEntry(name=tenant.name, namespace=tenant.namespace, api_keys=())
+        self._known_tenants[sanitized.name] = sanitized
+        self._known_tenants.move_to_end(sanitized.name)
+        while len(self._known_tenants) > _MAX_KNOWN_TENANTS:
+            self._known_tenants.popitem(last=False)
 
     @property
     def supports_enumeration(self) -> bool:
@@ -177,15 +189,13 @@ class HTTPTenantProvider:
         now = time.monotonic()
         with self._lock:
             expired_keys: list[str] = []
-            seen: Dict[str, TenantEntry] = {}
             for key, entry in self._cache.items():
+                self._record_known_tenant_locked(entry.tenant)
                 if now - entry.fetched_at > entry.ttl + self._config.max_stale_seconds:
                     expired_keys.append(key)
-                    continue
-                seen[entry.tenant.name] = entry.tenant
             for key in expired_keys:
                 self._cache.pop(key, None)
-            return list(seen.values())
+            return list(self._known_tenants.values())
 
     def ready(self) -> bool:
         return self._ready
@@ -203,6 +213,7 @@ class HTTPTenantProvider:
     def close(self) -> None:
         with self._lock:
             self._cache.clear()
+            self._known_tenants.clear()
             self._ready = False
         if self._client:
             self._client.close()
@@ -278,6 +289,7 @@ class HTTPTenantProvider:
             self._cache.move_to_end(api_key)
             while len(self._cache) > _MAX_CACHED_KEYS:
                 self._cache.popitem(last=False)
+            self._record_known_tenant_locked(entry)
 
         return entry
 
