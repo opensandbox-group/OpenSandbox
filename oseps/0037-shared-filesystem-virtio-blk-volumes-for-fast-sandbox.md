@@ -3,7 +3,7 @@ title: Shared-Filesystem virtio-blk Volumes for Fast Sandbox
 authors:
   - "@Pangjiping"
 creation-date: 2026-12-12
-last-updated: 2026-12-16
+last-updated: 2026-12-17
 status: draft
 ---
 
@@ -109,7 +109,7 @@ The topology below maps how a persistent `Volume.pvc` (`disk.ext4`) flows across
 flowchart TB
     subgraph L5["5. Guest MicroVM Linux VFS (Firecracker Guest Kernel)"]
         GUser["User MountPath: /mnt/workspace (Agent / git / uv / SQLite / inotify / execd)"]
-        GStage["Transient Tier-1 Staging: /.fast/volumes/<fsUuid>/ (0700, MS_NOSUID|MS_NODEV, MNT_DETACHed)"]
+        GStage["Transient Tier-1 Staging: /.fast/volumes/{fsUuid}/ (0700, MS_NOSUID|MS_NODEV, MNT_DETACHed)"]
         GVdb["PCI Block Device: /dev/vdb (matched by raw ext4 superblock fsUuid)"]
         GCtrl["fsb-guest-control (root helper on virtio-vsock:1234, accepts host CID 2 only)"]
         GRoot["Guest Rootfs: / (mounted from /dev/vda, isolated from persistent volume)"]
@@ -122,15 +122,15 @@ flowchart TB
     end
 
     subgraph L3["3. KVM Host Local Storage & Fastlet Container"]
-        StateRoot["Host Local XFS stateRoot: /var/lib/fast-sandbox/firecracker (Golden cache + jails/<uid>/root/)"]
+        StateRoot["Host Local XFS stateRoot: /var/lib/fast-sandbox/firecracker (Golden cache + jails/{uid}/root/)"]
         Fastlet["Fastlet Container (mounts /var/lib/fast-sandbox/volumes with HostToContainer propagation)"]
         NVMeCache["Optional Host Read/Slice Cache (e.g. JuiceFS NVMe cache with --free-space-ratio=0.15)"]
     end
 
-    subgraph L2["2. Host Shared volumeStore Mount (/var/lib/fast-sandbox/volumes — Default: JuiceFS CE/EE; also NFSv4.1+ / CephFS / Lustre / 3FS)"]
+    subgraph L2["2. Host Shared volumeStore Mount (/var/lib/fast-sandbox/volumes — Default: JuiceFS CE/EE, also NFSv4.1+ / CephFS / Lustre / 3FS)"]
         Seeds[".seeds/ext4-{1Gi..50Gi}.seed (read-only pre-formatted ext4 with metadata_csum_seed)"]
-        ClaimImg["claims/<ns>/<claimName>/disk.ext4 (single host inode, sparse ext4 image)"]
-        ClaimMeta["claims/<ns>/<claimName>/{lock, meta.json (schemaVersion=1, fsUuid), leases/*.json}"]
+        ClaimImg["claims/{ns}/{claimName}/disk.ext4 (single host inode, sparse ext4 image)"]
+        ClaimMeta["claims/{ns}/{claimName}/{lock, meta.json (schemaVersion=1, fsUuid), leases/*.json}"]
     end
 
     subgraph L1["1. Operator-Managed Shared Storage & Artifact Backends"]
@@ -209,7 +209,7 @@ sequenceDiagram
         else Existing volume
             FL->>VS: Validate sizeBytes, load authoritative meta.json.fsUuid, bump volumeEpoch (if RWO)
         end
-        FL->>VS: Write leases/rw.json (or leases/ro-<sandboxUID>.json) & fdatasync
+        FL->>VS: Write leases/rw.json (or leases/ro-{sandboxUID}.json) & fdatasync
     end
 
     FL->>FL: Pre-jailer single-file MS_BIND: disk.ext4 -> jailRoot/volumes/vol-0.img (+ MS_RDONLY if ROX)
@@ -225,10 +225,10 @@ sequenceDiagram
 
     FL->>GC: CONNECT 1234 over guest-control.sock -> mount_volumes(epoch, volumes=[{fsUuid: meta.fsUuid, needsRecovery, mounts}])
     GC->>GC: Echo 1 > /sys/bus/pci/rescan, ensure /dev/vd[b-z], read offset 1024 superblock matching fsUuid
-    GC->>GC: Optional in-guest e2fsck -fp (if !ReadOnly && needsRecovery) + Tier-1 mount (0700, MS_NOSUID|MS_NODEV) -> /.fast/volumes/<fsUuid>
+    GC->>GC: Optional in-guest e2fsck -fp (if !ReadOnly && needsRecovery) + Tier-1 mount (0700, MS_NOSUID|MS_NODEV) -> /.fast/volumes/{fsUuid}
     GC->>GC: Tier-2 mount: os.OpenRoot + open_tree/mount_setattr(NOSUID|NODEV[|RDONLY]) + move_mount -> hold superblock fd & MNT_DETACH Tier-1
     alt Any mount step fails
-        GC->>GC: Close superblock fd & reverse-order umount(/mnt/workspace, /.fast/volumes/<fsUuid>)
+        GC->>GC: Close superblock fd & reverse-order umount(/mnt/workspace, /.fast/volumes/{fsUuid})
         GC-->>FL: Error response -> VMMEngine kills VMM, detaches jail bind & releases lease
         FL-->>FP: FailedPrecondition -> release VolumeClaimTracker reservation
         FP-->>S: FailedPrecondition
@@ -277,7 +277,7 @@ sequenceDiagram
     end
 
     FL->>FC: Stop Firecracker VMM process (SIGTERM / process exit)
-    Note over FC: Guest vCPUs halt (no further block writes); kernel auto-destroys VMM private CLONE_NEWNS mounts
+    Note over FC: Guest vCPUs halt (no further block writes), kernel auto-destroys VMM private CLONE_NEWNS mounts
 
     alt Volume attached in RWO (read-write) mode
         FL->>VS: fdatasync(volFd) on open disk.ext4 descriptor
@@ -291,13 +291,13 @@ sequenceDiagram
     FL->>FL: umount2(jailRoot/volumes/vol-0.img, MNT_DETACH) in Fastlet mntns (prevents EBUSY)
     FL->>FL: os.RemoveAll(jailRoot) to reclaim local stateRoot directory
 
-    FL->>VS: Acquire driver exclusive lock on leases/.ctl.lock & remove leases/rw.json (or ro-<sandboxUID>.json)
+    FL->>VS: Acquire driver exclusive lock on leases/.ctl.lock & remove leases/rw.json (or ro-{sandboxUID}.json)
     alt deleteOnSandboxTermination == true AND createdBySandboxUID == sandbox.UID AND leases/ is empty
-        FL->>VS: Atomic rename <claimDir> -> .deleting-<claimName>-<uid> & os.RemoveAll
+        FL->>VS: Atomic rename {claimDir} -> .deleting-{claimName}-{uid} & os.RemoveAll
         VS->>Obj: Unlink inode & reclaim backing storage blocks/slices
         FL->>VS: Close lock fd & remove .deleting directory
     else Retain persistent volume (default, pre-existing claim, or active ROX readers remain)
-        FL->>VS: Close lock fd (releases data-plane lock; disk.ext4 stays ready for cross-node attach)
+        FL->>VS: Close lock fd (releases data-plane lock, disk.ext4 stays ready for cross-node attach)
     end
 
     FL-->>FP: Teardown complete -> remove Sandbox finalizer & close VolumeClaimTracker Releasing channel
