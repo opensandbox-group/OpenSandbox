@@ -19,6 +19,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -149,6 +150,55 @@ func TestCancelCommandProcessGroup_SkipsAfterWait(t *testing.T) {
 	})
 }
 
+func TestCancelCommandProcessGroup_SkipsDuringOutputDrain(t *testing.T) {
+	// Leave stdout unread so Cmd.Wait cannot finish copying it after reaping the child.
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	cmd := exec.Command("sh", "-c", "printf hello")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdout = writer
+	mp, err := launchManaged(cmd)
+	require.NoError(t, err)
+	pid := cmd.Process.Pid
+
+	waitDone := make(chan error, 1)
+	go func() {
+		defer writer.Close()
+		waitDone <- mp.Wait()
+	}()
+
+	// WNOWAIT leaves reaping to mp.Wait. ECHILD confirms the child is already gone.
+	require.Eventually(t, func() bool {
+		var info unix.Siginfo
+		err := unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil)
+		return err == unix.ECHILD
+	}, 5*time.Second, time.Millisecond)
+	select {
+	case err := <-waitDone:
+		t.Fatalf("Wait returned before stdout was drained: %v", err)
+	default:
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 0)
+	defer cancel()
+	timedOut := cancelCommandProcessGroup(ctx, mp, pid, func(int, syscall.Signal) error {
+		t.Error("unexpected signal after reap while draining stdout")
+		return nil
+	})
+	require.False(t, timedOut)
+
+	output := make([]byte, len("hello"))
+	_, err = io.ReadFull(reader, output)
+	require.NoError(t, err)
+	require.Equal(t, "hello", string(output))
+	select {
+	case err := <-waitDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait did not return after stdout was drained")
+	}
+}
+
 func TestCancelCommandProcessGroup_WhileRunningClassifiesCancelAndDeadline(t *testing.T) {
 	runInBothModes(t, func(t *testing.T) {
 		mp, pid, wait := startManagedShellForTest(t, "sleep 30")
@@ -231,130 +281,6 @@ func TestForwardCommandSignal_FiltersAndSkipsAfterWait(t *testing.T) {
 		forwardCommandSignal(mp, pid, syscall.SIGTERM, record)
 		require.Empty(t, forwarded, "must not forward signals after mp.Wait")
 	})
-}
-
-func TestWaitDirect_BarrierUnavailablePreservesCancelAndPostWaitGuard(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		errno syscall.Errno
-	}{
-		{name: "eperm", errno: unix.EPERM},
-		{name: "eacces", errno: unix.EACCES},
-		{name: "enosys", errno: unix.ENOSYS},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cmd := exec.Command("sh", "-c", "sleep 2")
-			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-			mp, err := launchManaged(cmd)
-			require.NoError(t, err)
-			pid := cmd.Process.Pid
-
-			barrierDone := make(chan struct{})
-			waitDone := make(chan struct{})
-			var waitErr error
-			go func() {
-				defer close(waitDone)
-				waitErr = mp.waitDirect(
-					func(int) error { return tc.errno },
-					func() { close(barrierDone) },
-				)
-			}()
-			t.Cleanup(func() {
-				select {
-				case <-waitDone:
-					return
-				default:
-				}
-				_ = syscall.Kill(-pid, syscall.SIGKILL)
-				select {
-				case <-waitDone:
-				case <-time.After(2 * time.Second):
-				}
-			})
-
-			<-barrierDone
-			expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-			defer cancel()
-
-			timedOut := cancelCommandProcessGroup(expiredCtx, mp, pid, killCommandProcessGroup)
-			require.True(t, timedOut, "cancel must remain active when waitid barrier returns %v", tc.errno)
-
-			select {
-			case <-waitDone:
-			case <-time.After(1 * time.Second):
-				t.Fatal("command was not terminated promptly after barrier failure")
-			}
-			require.ErrorIs(t, waitErr, tc.errno, "barrier error reporting must be preserved")
-			var exitCodeErr exitCoder
-			require.ErrorAs(t, waitErr, &exitCodeErr)
-			require.Equal(t, -1, exitCodeErr.ExitCode())
-
-			calls := 0
-			timedOut = cancelCommandProcessGroup(expiredCtx, mp, pid, func(int, syscall.Signal) error {
-				calls++
-				return nil
-			})
-			require.Equal(t, 0, calls, "must not signal process group after waitDirect returns")
-			require.False(t, timedOut)
-		})
-	}
-}
-
-func TestWaitDirect_ECHILDFailsClosedBeforeReap(t *testing.T) {
-	cmd := exec.Command("sh", "-c", "sleep 2")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	mp, err := launchManaged(cmd)
-	require.NoError(t, err)
-	pid := cmd.Process.Pid
-
-	barrierDone := make(chan struct{})
-	waitDone := make(chan struct{})
-	var waitErr error
-	go func() {
-		defer close(waitDone)
-		waitErr = mp.waitDirect(
-			func(int) error { return unix.ECHILD },
-			func() { close(barrierDone) },
-		)
-	}()
-	t.Cleanup(func() {
-		select {
-		case <-waitDone:
-			return
-		default:
-		}
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
-		select {
-		case <-waitDone:
-		case <-time.After(2 * time.Second):
-		}
-	})
-
-	<-barrierDone
-	select {
-	case <-waitDone:
-		t.Fatalf("cmd.Wait returned unexpectedly early: %v", waitErr)
-	default:
-	}
-
-	expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-	defer cancel()
-
-	calls := 0
-	timedOut := cancelCommandProcessGroup(expiredCtx, mp, pid, func(int, syscall.Signal) error {
-		calls++
-		return nil
-	})
-	require.Equal(t, 0, calls, "ECHILD barrier failure must suppress numeric PID/PGID signaling")
-	require.False(t, timedOut)
-
-	require.NoError(t, syscall.Kill(-pid, syscall.SIGKILL))
-	select {
-	case <-waitDone:
-		require.ErrorIs(t, waitErr, unix.ECHILD)
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for waitDirect after cleanup kill")
-	}
 }
 
 func TestCommandTimeoutAndExitWithReaper(t *testing.T) {
