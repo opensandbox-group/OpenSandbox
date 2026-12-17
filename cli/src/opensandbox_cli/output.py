@@ -60,8 +60,8 @@ _DIM_COLUMNS = {"created_at", "expires_at", "modified_at", "updated_at"}
 _ID_COLUMNS = {"id", "sandbox_id", "execution_id", "context_id"}
 
 
-def _stdout_can_encode(text: str) -> bool:
-    encoding = getattr(sys.stdout, "encoding", None)
+def _stream_can_encode(text: str, *, stderr: bool) -> bool:
+    encoding = getattr(sys.stderr if stderr else sys.stdout, "encoding", None)
     if encoding is None:
         return True
     try:
@@ -108,10 +108,10 @@ class OutputFormatter:
         stderr: bool,
     ) -> None:
         if self.fmt == "json":
-            self._print_json({"status": status, "message": msg})
+            self._print_json({"status": status, "message": msg}, stderr=stderr)
             return
         if self.fmt == "yaml":
-            self._print_yaml({"status": status, "message": msg})
+            self._print_yaml({"status": status, "message": msg}, stderr=stderr)
             return
         if self.color:
             console = self._err_console if stderr else self.console
@@ -237,29 +237,30 @@ class OutputFormatter:
         else:
             self._print_kv_table(data, title=title)
 
-    def _print_json(self, data: Any) -> None:
+    def _print_json(self, data: Any, *, stderr: bool = False) -> None:
         if self.color:
             # Rich re-serializes the input. Let it escape characters before the
             # stream can turn them into invalid JSON escapes such as \x or \U.
             text = json.dumps(data, default=str, ensure_ascii=False)
-            self.console.print_json(text, ensure_ascii=not _stdout_can_encode(text))
+            console = self._err_console if stderr else self.console
+            console.print_json(text, ensure_ascii=not _stream_can_encode(text, stderr=stderr))
         else:
-            click.echo(json.dumps(data, indent=2, default=str))
+            click.echo(json.dumps(data, indent=2, default=str), err=stderr)
 
-    def _print_yaml(self, data: Any, *, explicit_start: bool = False) -> None:
+    def _print_yaml(self, data: Any, *, explicit_start: bool = False, stderr: bool = False) -> None:
         if yaml is None:
             click.secho(
                 "PyYAML is not installed. Use --output json instead.", fg="red", err=True
             )
             sys.exit(1)
         text = yaml.dump(data, default_flow_style=False, allow_unicode=True).rstrip()
-        if not _stdout_can_encode(text):
+        if not _stream_can_encode(text, stderr=stderr):
             # Escape non-ASCII to keep machine-readable output valid on
             # limited code pages.
             text = yaml.dump(
                 data, default_flow_style=False, allow_unicode=False
             ).rstrip()
-        click.echo(f"---\n{text}" if explicit_start else text)
+        click.echo(f"---\n{text}" if explicit_start else text, err=stderr)
 
     def _print_kv_table(self, data: dict[str, Any], *, title: str | None = None) -> None:
         table = Table(

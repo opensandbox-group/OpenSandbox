@@ -1032,10 +1032,7 @@ def _watch_sandbox_metrics(obj: ClientContext, sandbox) -> None:  # type: ignore
             for line in response.iter_lines():
                 metric, warning = _parse_metric_stream_line(line)
                 if warning:
-                    if obj.output.fmt in ("json", "yaml"):
-                        click.echo(f"WARN: {warning}", err=True)
-                    else:
-                        obj.output.warning(warning)
+                    obj.output.warning(warning)
                     continue
                 if metric is None:
                     continue

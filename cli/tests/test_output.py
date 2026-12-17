@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 
 import pytest
+import yaml
 from pydantic import BaseModel
 
 from opensandbox_cli.output import OutputFormatter
@@ -26,6 +27,22 @@ class FakeItem(BaseModel):
     id: str
     name: str
     score: int
+
+
+@pytest.mark.parametrize("fmt", ["json", "yaml"])
+@pytest.mark.parametrize("color", [False, True])
+@pytest.mark.parametrize("status", ["warning", "error"])
+def test_structured_diagnostics_go_to_stderr(
+    capsys: pytest.CaptureFixture[str], fmt: str, color: bool, status: str
+) -> None:
+    output = OutputFormatter(fmt, color=color)
+    emit = output.warning if status == "warning" else output.error
+    emit("sample unavailable")
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    parse = json.loads if fmt == "json" else yaml.safe_load
+    assert parse(captured.err) == {"status": status, "message": "sample unavailable"}
 
 
 class TestJsonOutput:

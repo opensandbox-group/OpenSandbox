@@ -404,6 +404,8 @@ Output selection is command-scoped, not global.
 - `yaml`: machine-readable YAML
 - `raw`: unformatted text or streaming output
 
+In JSON and YAML modes, the output formatter writes warning and error messages to stderr as structured objects with `status` and `message` fields. Results, success messages, and informational messages go to stdout.
+
 Examples:
 
 ```bash

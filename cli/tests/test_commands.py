@@ -1083,6 +1083,24 @@ class TestSandboxResume:
 
 class TestSandboxMetrics:
     @pytest.mark.parametrize("fmt", ["json", "yaml"])
+    def test_metrics_watch_warnings_only(self, runner: CliRunner, fmt: str) -> None:
+        sandbox = MagicMock()
+        response = sandbox.metrics._httpx_client.stream.return_value.__enter__.return_value
+        response.iter_lines.return_value = ['{"error": "sample unavailable"}']
+
+        result = _invoke(
+            runner, ["sandbox", "metrics", "sb-1", "--watch", "-o", fmt], sandbox=sandbox
+        )
+
+        assert result.exit_code == 0
+        assert result.stdout == ""
+        parse = json.loads if fmt == "json" else yaml.safe_load
+        assert parse(result.stderr) == {
+            "status": "warning",
+            "message": "Metrics stream error: sample unavailable",
+        }
+
+    @pytest.mark.parametrize("fmt", ["json", "yaml"])
     def test_metrics_watch_keeps_warnings_off_stdout(self, runner: CliRunner, fmt: str) -> None:
         sample = {"cpu_count": 2, "cpu_used_pct": 12.5, "mem_total_mib": 1024, "mem_used_mib": 256}
         sandbox = MagicMock()
