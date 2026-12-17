@@ -21,12 +21,15 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/telemetry"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
 	api "github.com/alibaba/OpenSandbox/sandbox-k8s/pkg/task-executor"
 )
@@ -39,6 +42,16 @@ var (
 	}
 )
 
+const startupMetricName = "controller.task.startup.duration"
+
+var startupDuration = telemetry.NewControllerDuration(startupMetricName,
+	"Time spent recovering task state or sending a newly assigned task to its executor")
+
+func recordStartup(stage string, start time.Time, err error) {
+	startupDuration.Record(context.Background(), time.Since(start).Seconds(), metric.WithAttributes(
+		attribute.String("stage", stage), attribute.Bool("success", err == nil)))
+}
+
 type taskSpec struct {
 	Process         *api.Process
 	PodTemplateSpec *corev1.PodTemplateSpec
@@ -49,10 +62,11 @@ type taskNode struct {
 	Spec taskSpec
 
 	// status
-	Status  *api.Task
-	IP      string
-	PodName string
-	PodUID  types.UID
+	Status        *api.Task
+	IP            string
+	PodName       string
+	PodUID        types.UID
+	newAssignment bool
 
 	// collect from endpoints
 	tState              TaskState
@@ -440,6 +454,7 @@ func assignTaskNodes(taskNodes []*taskNode, freePods []*corev1.Pod, log logr.Log
 		tNode.IP = pod.Status.PodIP
 		tNode.PodName = pod.Name
 		tNode.PodUID = pod.UID
+		tNode.newAssignment = true
 		freePods = freePods[1:]
 	}
 	return freePods
@@ -477,7 +492,13 @@ func scheduleSingleTaskNode(tNode *taskNode, taskClientCreator func(endpoint str
 					Process:         tNode.Spec.Process,
 					PodTemplateSpec: tNode.Spec.PodTemplateSpec,
 				}
+				start := time.Now()
 				_, err := setTask(taskClientCreator(tNode.IP), task, log)
+				// Set also runs on periodic resyncs. Count only the first attempt per binding.
+				if tNode.newAssignment {
+					tNode.newAssignment = false
+					recordStartup("dispatch", start, err)
+				}
 				if err != nil {
 					log.Error(err, "Failed to set task", "taskName", tNode.Name, "endpoint", tNode.IP)
 				}

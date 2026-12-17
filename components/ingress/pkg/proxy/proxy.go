@@ -79,9 +79,10 @@ type Proxy struct {
 	fastPathWebSocketClient   *http.Client
 	fastPathWebSocketOnce     sync.Once
 	websocketMessageSizeLimit int64
+	wsSessions                *wsSessionRegistry
 }
 
-func NewProxy(_ context.Context, sandboxProvider sandbox.Provider, mode Mode, renewIntentPublisher renewintent.Publisher, secure *signature.Verifier, scope *routescope.Verifier, opts ...Option) *Proxy {
+func NewProxy(sandboxProvider sandbox.Provider, mode Mode, renewIntentPublisher renewintent.Publisher, secure *signature.Verifier, scope *routescope.Verifier, opts ...Option) *Proxy {
 	options := proxyOptions{webSocketMessageSizeLimit: defaultWebSocketMessageSizeLimit}
 	for _, opt := range opts {
 		opt(&options)
@@ -117,7 +118,17 @@ func NewProxy(_ context.Context, sandboxProvider sandbox.Provider, mode Mode, re
 		grpcTransport:             grpcTransport,
 		websocketClient:           websocketClient,
 		websocketMessageSizeLimit: options.webSocketMessageSizeLimit,
+		wsSessions:                newWSSessionRegistry(),
 	}
+}
+
+// Shutdown drains active hijacked WebSocket sessions by sending a 1001 GoingAway
+// close frame and waiting for sessions to exit within ctx's deadline.
+func (p *Proxy) Shutdown(ctx context.Context) error {
+	if p == nil || p.wsSessions == nil {
+		return nil
+	}
+	return p.wsSessions.shutdown(ctx)
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -187,7 +198,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 			// Never append an error to an already-committed stream.
 			if !sw.written {
-				http.Error(sw, panicErr, http.StatusBadGateway)
+				writeIngressError(sw, r, errors.New("internal proxy error"), http.StatusBadGateway)
 			}
 		}
 	}()
@@ -272,6 +283,9 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 	}
 	if replay.wakeErr != nil {
 		sw.outcome = "wake_error"
+		if errors.Is(replay.wakeErr, wake.ErrSandboxNotWakeable) {
+			sw.outcome = outcomeRoutingError
+		}
 		if status := httpStatusForWakeErr(replay.wakeErr); status != 0 {
 			writeIngressError(sw, r, replay.wakeErr, status)
 		}
@@ -308,6 +322,7 @@ func (p *Proxy) applyUpstreamRequest(r *http.Request, host *sandboxHost, targetU
 	r.Header.Del(SkipActivity)
 	r.Header.Del(signature.OpenSandboxSecureAccessCanonical)
 	r.Header.Del(sandbox.FastSandboxCredential)
+	stripProtectedConnectionTokens(r.Header, host.info.UpstreamHeaders)
 	// Replace client-supplied credentials before injecting provider-owned values.
 	for name, values := range host.info.UpstreamHeaders {
 		r.Header.Del(name)
@@ -315,6 +330,62 @@ func (p *Proxy) applyUpstreamRequest(r *http.Request, host *sandboxHost, targetU
 			r.Header.Add(name, value)
 		}
 	}
+}
+
+// stripProtectedConnectionTokens prevents client Connection headers from naming
+// provider-injected credentials or trace headers as hop-by-hop fields to strip.
+func stripProtectedConnectionTokens(header http.Header, upstreamHeaders http.Header) {
+	rawValues := header[hopByHopConnection]
+	if len(rawValues) == 0 {
+		return
+	}
+	isProtected := func(tok string) bool {
+		if strings.EqualFold(tok, sandbox.FastSandboxCredential) ||
+			strings.EqualFold(tok, "Traceparent") ||
+			strings.EqualFold(tok, "Tracestate") {
+			return true
+		}
+		for name := range upstreamHeaders {
+			if strings.EqualFold(name, tok) {
+				return true
+			}
+		}
+		return false
+	}
+	needsRewrite := false
+	for _, raw := range rawValues {
+		for _, tok := range strings.Split(raw, ",") {
+			if tok = strings.TrimSpace(tok); tok != "" && isProtected(tok) {
+				needsRewrite = true
+				break
+			}
+		}
+		if needsRewrite {
+			break
+		}
+	}
+	if !needsRewrite {
+		return
+	}
+	kept := make([]string, 0, len(rawValues))
+	for _, raw := range rawValues {
+		parts := make([]string, 0, 2)
+		for _, tok := range strings.Split(raw, ",") {
+			trimmed := strings.TrimSpace(tok)
+			if trimmed == "" || isProtected(trimmed) {
+				continue
+			}
+			parts = append(parts, trimmed)
+		}
+		if len(parts) > 0 {
+			kept = append(kept, strings.Join(parts, ", "))
+		}
+	}
+	if len(kept) == 0 {
+		header.Del(hopByHopConnection)
+		return
+	}
+	header[hopByHopConnection] = kept
 }
 
 //nolint:bodyclose // HTTP and WebSocket proxies own upstream response bodies.
@@ -380,6 +451,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, target sandbox.End
 		websocketProxy.outcomeObserver = recordOutcome
 		websocketProxy.httpClient = websocketClient
 		websocketProxy.messageSizeLimit = p.websocketMessageSizeLimit
+		websocketProxy.sessions = p.wsSessions
 		websocketProxy.ServeHTTP(w, r)
 	} else {
 		if r.URL.Scheme == "" {
@@ -414,14 +486,14 @@ func (p *Proxy) upstreamResponseObserver(target sandbox.EndpointTarget, expected
 	if target.RouteKind != sandbox.RouteKindFastSandbox {
 		return nil
 	}
-	if _, ok := p.sandboxProvider.(sandbox.EndpointInvalidator); !ok {
-		return nil
-	}
 	return func(response *http.Response) {
-		if response.StatusCode < http.StatusBadRequest || !sandbox.IsStaleFastPathResponse(response.Header) {
+		stale := sandbox.IsStaleFastPathResponse(response.Header)
+		if response.StatusCode < http.StatusBadRequest || (!stale && !sandbox.IsTransientFastPathUpstreamResponse(response.Header)) {
 			return
 		}
-		p.invalidateRoute(target, expected)
+		if stale {
+			p.invalidateRoute(target, expected)
+		}
 		if response.Body != nil {
 			_ = response.Body.Close()
 		}

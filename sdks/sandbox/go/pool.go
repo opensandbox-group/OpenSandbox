@@ -39,6 +39,7 @@ type DefaultSandboxPool struct {
 	config  *PoolConfig
 	manager *SandboxManager
 
+	maxIdleMu      sync.Mutex // serializes SetMaxIdle + config.MaxIdle updates (lock before mu)
 	mu             sync.Mutex
 	lifecycleState PoolLifecycleState
 	healthState    PoolHealthState
@@ -91,7 +92,6 @@ func (p *DefaultSandboxPool) Start(ctx context.Context) error {
 	}
 
 	p.lifecycleState = PoolLifecycleStarting
-	startMaxIdle := p.config.MaxIdle
 	p.mu.Unlock()
 
 	// Refuse to bind a retired namespace. Only a definite fence blocks startup;
@@ -108,13 +108,19 @@ func (p *DefaultSandboxPool) Start(ctx context.Context) error {
 		}
 	}
 
-	if err := p.config.StateStore.SetMaxIdle(ctx, p.config.PoolName, startMaxIdle); err != nil {
+	p.maxIdleMu.Lock()
+	p.mu.Lock()
+	currentMaxIdle := p.config.MaxIdle
+	p.mu.Unlock()
+	setMaxIdleErr := p.config.StateStore.SetMaxIdle(ctx, p.config.PoolName, currentMaxIdle)
+	p.maxIdleMu.Unlock()
+	if setMaxIdleErr != nil {
 		p.mu.Lock()
 		if p.lifecycleState == PoolLifecycleStarting {
 			p.lifecycleState = PoolLifecycleNotStarted
 		}
 		p.mu.Unlock()
-		return fmt.Errorf("opensandbox: pool start: failed to set maxIdle: %w", err)
+		return fmt.Errorf("opensandbox: pool start: failed to set maxIdle: %w", setMaxIdleErr)
 	}
 	if err := p.config.StateStore.SetIdleEntryTTL(ctx, p.config.PoolName, p.config.IdleTimeout); err != nil {
 		p.mu.Lock()
@@ -706,6 +712,8 @@ func (p *DefaultSandboxPool) Resize(ctx context.Context, newMaxIdle int) error {
 	if newMaxIdle < 0 {
 		return fmt.Errorf("opensandbox: pool resize: maxIdle must be >= 0, got %d", newMaxIdle)
 	}
+	p.maxIdleMu.Lock()
+	defer p.maxIdleMu.Unlock()
 	if err := p.config.StateStore.SetMaxIdle(ctx, p.config.PoolName, newMaxIdle); err != nil {
 		return err
 	}
@@ -757,7 +765,8 @@ func (p *DefaultSandboxPool) SnapshotIdleEntries(ctx context.Context) ([]IdleEnt
 	return p.config.StateStore.SnapshotIdleEntries(ctx, p.config.PoolName)
 }
 
-// Shutdown stops the pool and releases idle sandboxes.
+// Shutdown stops the pool's background reconciliation; idle sandboxes remain in
+// the store unless explicitly released via ReleaseAllIdle or SandboxPoolManager.Destroy.
 func (p *DefaultSandboxPool) Shutdown(ctx context.Context, graceful bool) error {
 	p.mu.Lock()
 	if p.lifecycleState == PoolLifecycleStopped || p.lifecycleState == PoolLifecycleDraining {
@@ -848,8 +857,9 @@ func (p *DefaultSandboxPool) Shutdown(ctx context.Context, graceful bool) error 
 
 	// Wait for in-flight operations to drain.
 	var drainErr error
-	if p.config.DrainTimeout > 0 {
-		deadline := time.After(p.config.DrainTimeout)
+	if p.config.DrainTimeout > 0 && atomic.LoadInt32(&p.inFlight) > 0 {
+		deadlineTimer := time.NewTimer(p.config.DrainTimeout)
+		defer deadlineTimer.Stop()
 		pollTicker := time.NewTicker(100 * time.Millisecond)
 		defer pollTicker.Stop()
 		for atomic.LoadInt32(&p.inFlight) > 0 {
@@ -857,7 +867,7 @@ func (p *DefaultSandboxPool) Shutdown(ctx context.Context, graceful bool) error 
 			case <-ctx.Done():
 				drainErr = ctx.Err()
 				goto done
-			case <-deadline:
+			case <-deadlineTimer.C:
 				p.config.Logger.Warn("pool shutdown: drain timeout expired with in-flight operations",
 					"pool_name", p.config.PoolName,
 					"in_flight", atomic.LoadInt32(&p.inFlight))

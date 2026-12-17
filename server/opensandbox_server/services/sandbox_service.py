@@ -81,7 +81,7 @@ class SandboxService(ABC):
             if infos:
                 addr = infos[0][4][0]
                 if addr:
-                    return addr
+                    return str(addr)
         except OSError:
             pass
 
@@ -126,8 +126,10 @@ class SandboxService(ABC):
         self,
         sandbox_id: str,
         request: RenewSandboxExpirationRequest,
+        *,
+        extend_only: bool = False,
     ) -> RenewSandboxExpirationResponse:
-        """Set the requested absolute expiration; HTTPException reports a missing sandbox or renewal failure."""
+        """Set the expiration, preserving later deadlines for access-driven renewals."""
         pass
 
     @abstractmethod

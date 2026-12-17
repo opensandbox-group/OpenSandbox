@@ -63,7 +63,7 @@ jedis = { module = "redis.clients:jedis", version.ref = "jedis" }
 # Testing
 junit-jupiter = { module = "org.junit.jupiter:junit-jupiter", version.ref = "junit" }
 mockk = { module = "io.mockk:mockk", version.ref = "mockk" }
-junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher", version = "junit-platform" }
+junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher", version.ref = "junit-platform" }
 
 
 # Jackson(build-time)

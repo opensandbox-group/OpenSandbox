@@ -150,6 +150,11 @@ internal sealed class CommandsAdapter : IExecdCommands
 
     public async Task InterruptAsync(string sessionId, CancellationToken cancellationToken = default)
     {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            throw new InvalidArgumentException("sessionId cannot be empty");
+        }
+
         _logger.LogInformation("Interrupting execution: {ExecutionId}", sessionId);
         var queryParams = new Dictionary<string, string?> { ["id"] = sessionId };
         await _client.DeleteAsync("/command", queryParams, cancellationToken).ConfigureAwait(false);
@@ -261,13 +266,22 @@ internal sealed class CommandsAdapter : IExecdCommands
         var query = cursor.HasValue ? $"?cursor={cursor.Value}" : string.Empty;
         var url = $"{_baseUrl}{path}{query}";
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        using var response = await _client.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        using var response = await _client.SendWithWakeRetryAsync(
+            () =>
+            {
+                var request = new HttpRequestMessage(HttpMethod.Get, url);
+                foreach (var header in _headers)
+                {
+                    request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                }
+                return request;
+            },
+            cancellationToken).ConfigureAwait(false);
 
-        var content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        var content = await HttpClientWrapper.ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
-            throw CreateApiException(response, content);
+            throw HttpClientWrapper.CreateApiException(response, content);
         }
 
         var cursorHeader = response.Headers.TryGetValues("EXECD-COMMANDS-TAIL-CURSOR", out var values)
@@ -287,19 +301,25 @@ internal sealed class CommandsAdapter : IExecdCommands
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         var json = JsonSerializer.Serialize(spec.Body, JsonOptions);
-        using var request = new HttpRequestMessage(HttpMethod.Post, spec.Url)
-        {
-            Content = new StringContent(json, Encoding.UTF8, "application/json")
-        };
+        using var response = await _client.SendWithWakeRetryAsync(
+            () =>
+            {
+                var request = new HttpRequestMessage(HttpMethod.Post, spec.Url)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json")
+                };
 
-        request.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("text/event-stream"));
+                request.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("text/event-stream"));
 
-        foreach (var header in _headers)
-        {
-            request.Headers.TryAddWithoutValidation(header.Key, header.Value);
-        }
+                foreach (var header in _headers)
+                {
+                    request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                }
 
-        using var response = await _sseHttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+                return request;
+            },
+            cancellationToken,
+            (req, ct) => _sseHttpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)).ConfigureAwait(false);
 
         await foreach (var ev in SseParser.ParseJsonEventStreamAsync<ServerStreamEvent>(response, spec.ErrorMessage, cancellationToken).ConfigureAwait(false))
         {
@@ -408,7 +428,11 @@ internal sealed class CommandsAdapter : IExecdCommands
     {
         if (execution.Error != null)
         {
-            return int.TryParse(execution.Error.Value, out var exitCode) ? exitCode : null;
+            if (execution.Error.ExitCode.HasValue)
+            {
+                return execution.Error.ExitCode.Value;
+            }
+            return int.TryParse(execution.Error.Value?.Trim(), out var exitCode) ? exitCode : null;
         }
 
         return execution.Complete != null ? 0 : null;
@@ -456,49 +480,4 @@ internal sealed class CommandsAdapter : IExecdCommands
     }
 
     private sealed record StreamingRequestSpec(string Url, object Body, string ErrorMessage);
-
-    private static SandboxApiException CreateApiException(HttpResponseMessage response, string content)
-    {
-        var requestId = response.Headers.TryGetValues(Constants.RequestIdHeader, out var values)
-            ? values.FirstOrDefault()
-            : null;
-
-        string? errorMessage = null;
-        string? errorCode = null;
-        object? rawBody = content;
-
-        if (!string.IsNullOrEmpty(content))
-        {
-            try
-            {
-                var parsed = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(content, JsonOptions);
-                if (parsed != null)
-                {
-                    rawBody = parsed;
-                    if (parsed.TryGetValue("message", out var msg))
-                    {
-                        errorMessage = msg.GetString();
-                    }
-
-                    if (parsed.TryGetValue("code", out var code))
-                    {
-                        errorCode = code.GetString();
-                    }
-                }
-            }
-            catch
-            {
-                // Ignore JSON parse errors and fallback to raw body.
-            }
-        }
-
-        var message = errorMessage ?? $"Request failed with status code {(int)response.StatusCode}" +
-            (string.IsNullOrEmpty(content) ? string.Empty : $": {content}");
-        return new SandboxApiException(
-            message: message,
-            statusCode: (int)response.StatusCode,
-            requestId: requestId,
-            rawBody: rawBody,
-            error: new SandboxError(errorCode ?? SandboxErrorCodes.UnexpectedResponse, errorMessage ?? message));
-    }
 }

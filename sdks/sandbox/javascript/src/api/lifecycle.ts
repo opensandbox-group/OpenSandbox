@@ -563,12 +563,16 @@ export interface paths {
         /**
          * Delete a snapshot
          * @description Delete a persistent sandbox snapshot by id. Snapshots that are still
-         *     being created cannot be deleted.
+         *     being created, still publishing remote artifacts in the background, or
+         *     still referenced by active sandboxes or child snapshots cannot be
+         *     deleted (`409 Conflict`).
          *
-         *     For Kubernetes-backed snapshots, deletion removes OpenSandbox metadata
-         *     and Kubernetes coordination resources, but does not guarantee removal
-         *     of pushed OCI images from the configured registry. Use registry
-         *     retention or garbage collection policies for image lifecycle cleanup.
+         *     For Fast Sandbox OCI snapshots, deletion synchronously removes the
+         *     published OCI manifest pair once no active consumers remain. For
+         *     pod-based Kubernetes snapshots and native artifact stores, deletion
+         *     removes OpenSandbox metadata and Kubernetes coordination resources
+         *     while external registry or object-store retention policies govern
+         *     underlying layer cleanup.
          */
         delete: {
             parameters: {
@@ -920,6 +924,7 @@ export interface paths {
          *     is True and no terminal Pod failure was recorded. Other Failed sandboxes
          *     return 409 Conflict.
          *     Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
+         *     If an explicit timeout is unsupported or outside the runtime's resume limits, return 400 without resuming the sandbox.
          */
         post: {
             parameters: {
@@ -931,7 +936,16 @@ export interface paths {
                 };
                 cookie?: never;
             };
-            requestBody?: never;
+            requestBody?: {
+                content: {
+                    /**
+                     * @example {
+                     *       "timeout": 3600
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ResumeSandboxRequest"];
+                };
+            };
             responses: {
                 /**
                  * @description Resume operation accepted.
@@ -947,6 +961,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
@@ -1133,14 +1148,14 @@ export interface paths {
         /**
          * Create a fsb template
          * @description Declares a golden-image build executed by fast-sandbox.
-         *     Available on Kubernetes-backed runtimes (`kubernetes` and `fsb`);
+         *     Available on the Kubernetes runtime (`runtime.type = "kubernetes"` with FastPath configured);
          *     501 otherwise (e.g. the Docker runtime).
          *
          *     The build is asynchronous: the response carries `status.phase: Pending`;
          *     poll `GET /templates/{templateId}` until `Succeeded` (or `Failed` with
          *     `status.message`). Only `Succeeded` templates can back template-based
          *     sandbox creation. Kernel, execd and guest init are server-side build
-         *     inputs supplied from the `[fsb]` configuration, not client fields.
+         *     inputs supplied from the `[kubernetes]` configuration, not client fields.
          *
          *     Templates are tenant-private: every template is scoped to the
          *     requester's fast-sandbox namespace.
@@ -1157,7 +1172,7 @@ export interface paths {
             query?: never;
             header?: never;
             path: {
-                /** @description Template identifier (`tpl_<uuid>`) */
+                /** @description Template identifier (`tpl-<uuid>`) */
                 templateId: string;
             };
             cookie?: never;
@@ -2010,6 +2025,16 @@ export interface components {
         FsbTemplateResourceLimits: {
             [key: string]: string;
         };
+        ResumeSandboxRequest: {
+            /**
+             * @description Sandbox lifetime in seconds, starting when the sandbox resumes.
+             *     Omit this field or set it to null to use the runtime's default resume behavior.
+             *     For CreateSandboxRequest.timeout, omission or null instead requests a sandbox without automatic expiration.
+             *     Resume accepts positive seconds as a signed 64-bit integer. Create's 60-second minimum and
+             *     server.max_sandbox_timeout_seconds do not automatically apply. A runtime may impose its own resume limits.
+             */
+            timeout?: number | null;
+        };
         RenewSandboxExpirationRequest: {
             /**
              * Format: date-time
@@ -2494,7 +2519,7 @@ export interface components {
          *     The server persists the build intent, projects it onto a
          *     SandboxTemplate CRD, and reports the asynchronous build through the
          *     template status. Kernel, execd and guest init are server-side build
-         *     inputs supplied from the `[fsb]` configuration, not client fields.
+         *     inputs supplied from the `[kubernetes]` configuration, not client fields.
          */
         CreateFsbTemplateRequest: {
             /** @description Source OCI image reference the golden image is built from. */
@@ -2565,7 +2590,7 @@ export interface components {
          *     by fast-sandbox.
          */
         FsbTemplate: {
-            /** @description Server-generated template ID (`tpl_<uuid>`). */
+            /** @description Server-generated template ID (`tpl-<uuid>`). */
             templateId: string;
             /** @description Source OCI image reference. */
             image: string;
@@ -3431,7 +3456,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Template identifier (`tpl_<uuid>`) */
+                /** @description Template identifier (`tpl-<uuid>`) */
                 templateId: string;
             };
             cookie?: never;
@@ -3458,7 +3483,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Template identifier (`tpl_<uuid>`) */
+                /** @description Template identifier (`tpl-<uuid>`) */
                 templateId: string;
             };
             cookie?: never;

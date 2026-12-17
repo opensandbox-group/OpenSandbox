@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import inspect
 import logging
 import os
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 from fastapi import FastAPI, Request
@@ -26,7 +27,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp
 
-from opensandbox_server.config import load_config
+from opensandbox_server.config import AppConfig, KubernetesRuntimeConfig, load_config
 from opensandbox_server.integrations.idle_pause import start_idle_pause_sweeper
 from opensandbox_server.integrations.renew_intent import start_renew_intent_consumer
 from opensandbox_server.logging_config import configure_logging
@@ -59,7 +60,20 @@ _log_config = configure_logging(app_config.log)
 validate_tenant_config(app_config)
 
 
-def _build_tenant_provider(config) -> TenantProvider | None:
+def _get_shared_k8s_client(k8s_cfg: KubernetesRuntimeConfig | None = None):
+    """Return sandbox_service's K8sClient when available, else build one on demand."""
+    from opensandbox_server.services.k8s.client import K8sClient
+
+    active_service = globals().get("sandbox_service")
+    k8s_service = getattr(active_service, "_kubernetes", active_service)
+    k8s_client = getattr(k8s_service, "k8s_client", None)
+    if k8s_client is not None:
+        return k8s_client
+    effective_cfg = k8s_cfg or app_config.kubernetes or KubernetesRuntimeConfig()
+    return K8sClient(effective_cfg)
+
+
+def _build_tenant_provider(config: AppConfig) -> TenantProvider | None:
     if config.tenants is None:
         return None
     if config.tenants.provider == "http":
@@ -68,6 +82,7 @@ def _build_tenant_provider(config) -> TenantProvider | None:
             HTTPTenantProviderConfig,
         )
 
+        assert config.tenants.endpoint is not None
         http_cfg = HTTPTenantProviderConfig(
             endpoint=config.tenants.endpoint,
             max_stale_seconds=config.tenants.max_stale_seconds,
@@ -77,11 +92,10 @@ def _build_tenant_provider(config) -> TenantProvider | None:
         )
         return HTTPTenantProvider(http_cfg)
     if config.tenants.provider == "configmap":
-        from opensandbox_server.services.k8s.client import K8sClient
         from opensandbox_server.tenants.configmap_provider import ConfigMapTenantProvider
 
         return ConfigMapTenantProvider(
-            core_v1_api_factory=lambda: K8sClient(config.kubernetes).get_core_v1_api(),
+            core_v1_api_factory=lambda: _get_shared_k8s_client(config.kubernetes).get_core_v1_api(),
             max_stale_seconds=config.tenants.max_stale_seconds,
         )
     from opensandbox_server.tenants.file_provider import FileTenantProvider
@@ -93,15 +107,21 @@ tenant_provider: TenantProvider | None = _build_tenant_provider(app_config)
 
 
 def _idle_pause_namespaces() -> list[str]:
-    """Default fast-sandbox namespace plus every configured tenant namespace."""
-    default_namespace = (app_config.kubernetes.namespace if app_config.kubernetes else None) or "default"
-    namespaces = [default_namespace]
-    if tenant_provider is not None:
-        namespaces.extend(
-            entry.namespace
-            for entry in tenant_provider.list_tenants()
-            if entry.namespace != default_namespace
-        )
+    """Configured Kubernetes namespace (or 'default' in single-tenant mode) plus tenant namespaces."""
+    configured_namespace = (
+        (app_config.kubernetes.namespace or "").strip()
+        if app_config.kubernetes is not None
+        else ""
+    )
+    if tenant_provider is None:
+        return [configured_namespace or "default"]
+
+    namespaces: list[str] = []
+    if configured_namespace:
+        namespaces.append(configured_namespace)
+    for entry in tenant_provider.list_tenants():
+        if entry.namespace and entry.namespace not in namespaces:
+            namespaces.append(entry.namespace)
     return namespaces
 
 from opensandbox_server.api.diagnostics import router as diagnostics_router  # noqa: E402
@@ -127,7 +147,13 @@ from opensandbox_server.middleware.concurrency_limit import (  # noqa: E402
 from opensandbox_server.middleware.date_header import DateHeaderMiddleware  # noqa: E402
 from opensandbox_server.middleware.http_metrics import HttpMetricsMiddleware  # noqa: E402
 from opensandbox_server.middleware.http_tracing import HttpTracingMiddleware  # noqa: E402
-from opensandbox_server.middleware.request_id import RequestIdMiddleware  # noqa: E402
+from opensandbox_server.middleware.request_id import (  # noqa: E402
+    RequestIdMiddleware,
+    X_REQUEST_ID_HEADER,
+)
+from opensandbox_server.repositories.lifecycle_history.factory import (  # noqa: E402
+    close_lifecycle_history_repository,
+)
 from opensandbox_server.repositories.snapshots.factory import close_snapshot_repository  # noqa: E402
 from opensandbox_server.services.constants import (  # noqa: E402
     OPEN_SANDBOX_ORIGIN_HEADER,
@@ -135,6 +161,7 @@ from opensandbox_server.services.constants import (  # noqa: E402
 )
 from opensandbox_server.services.extension_service import require_extension_service  # noqa: E402
 from opensandbox_server.services.runtime_resolver import (  # noqa: E402
+    SecureRuntimeResolver,
     validate_secure_runtime_on_startup,
 )
 
@@ -146,6 +173,42 @@ class _DateHeaderFastAPI(FastAPI):
 
     def build_middleware_stack(self) -> ASGIApp:
         return DateHeaderMiddleware(super().build_middleware_stack())
+
+
+async def _shutdown_lifespan_resources(app: FastAPI) -> None:
+    """Tear down background workers, services, repositories, and HTTP clients safely."""
+    from opensandbox_server.api.templates import close_template_service  # noqa: E402
+
+    async def _run_step(label: str, fn: Callable[[], Any]) -> None:
+        try:
+            res = fn()
+            if inspect.isawaitable(res):
+                await res
+        except Exception:
+            logger.exception(f"Lifespan shutdown step failed: {label}")
+
+    idle_sweeper = getattr(app.state, "idle_pause_sweeper", None)
+    if idle_sweeper is not None:
+        await _run_step("idle_pause_sweeper.stop", idle_sweeper.stop)
+    consumer = getattr(app.state, "renew_intent_consumer", None)
+    if consumer is not None:
+        await _run_step("renew_intent_consumer.stop", consumer.stop)
+    await _run_step("shutdown_otel_tracing", shutdown_otel_tracing)
+    await _run_step("shutdown_otel_metrics", shutdown_otel_metrics)
+    aclose = getattr(sandbox_service, "aclose", None)
+    if inspect.iscoroutinefunction(aclose):
+        await _run_step("sandbox_service.aclose", aclose)
+    else:
+        await _run_step("sandbox_service.close", sandbox_service.close)
+    await _run_step("snapshot_service.close", snapshot_service.close)
+    await _run_step("close_snapshot_repository", close_snapshot_repository)
+    await _run_step("close_lifecycle_history_repository", close_lifecycle_history_repository)
+    await _run_step("close_template_service", close_template_service)
+    if tenant_provider is not None:
+        await _run_step("tenant_provider.close", tenant_provider.close)
+    http_client = getattr(app.state, "http_client", None)
+    if http_client is not None:
+        await _run_step("http_client.aclose", http_client.aclose)
 
 
 @asynccontextmanager
@@ -167,21 +230,18 @@ async def lifespan(app: FastAPI):
 
         if app_config.runtime.type == "kubernetes":
             # OSEP-0014: the Kubernetes backend validates every enumerable
-            # tenant namespace before serving traffic. Fsb CR readers are
-            # lazy and must not block a legacy-only deployment at startup.
+            # tenant namespace before serving traffic.
             try:
-                from opensandbox_server.services.k8s.client import K8sClient
-
-                core_v1_api = K8sClient(app_config.kubernetes).get_core_v1_api()
-                validate_tenant_namespaces_on_startup(tenant_provider, core_v1_api)
+                core_v1_api = _get_shared_k8s_client(app_config.kubernetes).get_core_v1_api()
+                await asyncio.to_thread(
+                    validate_tenant_namespaces_on_startup,
+                    tenant_provider,
+                    core_v1_api,
+                )
             except Exception as exc:
                 logger.error(f"Tenant namespace validation failed: {exc}")
+                tenant_provider.close()
                 os._exit(1)
-        else:
-            logger.warning(
-                "Skipping direct tenant namespace startup validation for the fsb runtime; "
-                "Cluster credentials and CR permissions are checked on first read."
-            )
 
     from anyio.to_thread import current_default_thread_limiter
 
@@ -189,82 +249,74 @@ async def lifespan(app: FastAPI):
 
     # Bound TCP connect separately so unreachable/evicted backends fail fast
     # instead of stalling ~127s on kernel SYN retries and holding pool slots.
-    app.state.http_client = httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=10.0))
+    # Ignore host HTTP(S)_PROXY / ALL_PROXY env vars so internal sandbox and
+    # sidecar hops never traverse external proxies or require optional socksio.
+    app.state.http_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(180.0, connect=10.0),
+        trust_env=False,
+    )
 
     try:
         docker_client = None
         k8s_client = None
         runtime_type = app_config.runtime.type
+        secure_runtime_enabled = SecureRuntimeResolver(app_config).is_enabled()
 
-        if runtime_type == "docker":
-            import docker
+        try:
+            if secure_runtime_enabled and runtime_type == "docker":
+                import docker
 
-            docker_client = docker.from_env()
-            logger.info("Validating secure runtime for Docker backend")
-        elif runtime_type == "kubernetes":
-            from opensandbox_server.services.k8s.client import K8sClient
+                docker_client = docker.from_env()
+                logger.info("Validating secure runtime for Docker backend")
+            elif secure_runtime_enabled and runtime_type == "kubernetes":
+                k8s_client = _get_shared_k8s_client(app_config.kubernetes)
+                logger.info("Validating secure runtime for Kubernetes backend")
 
-            k8s_client = K8sClient(app_config.kubernetes)
-            logger.info("Validating secure runtime for Kubernetes backend")
+            await validate_secure_runtime_on_startup(
+                app_config,
+                docker_client=docker_client,
+                k8s_client=k8s_client,
+            )
+        except Exception as exc:
+            logger.error(f"Secure runtime validation failed: {exc}")
+            raise
+        finally:
+            if docker_client is not None:
+                try:
+                    docker_client.close()
+                except Exception:
+                    logger.debug("Failed to close temporary startup Docker client", exc_info=True)
 
-        await validate_secure_runtime_on_startup(
-            app_config,
-            docker_client=docker_client,
-            k8s_client=k8s_client,
-        )
+        # Initialize OTel providers before starting background workers so early
+        # metrics/spans bind to the active MeterProvider/TracerProvider.
+        setup_otel_metrics(app_config.otel)
+        setup_otel_tracing(app_config.otel)
 
-    except Exception as exc:
-        logger.error(f"Secure runtime validation failed: {exc}")
-        raise
-
-    ext = require_extension_service(sandbox_service)
-    app.state.renew_intent_consumer = await start_renew_intent_consumer(
-        app_config,
-        sandbox_service,
-        ext,
-    )
-
-    app.state.proxy_renew_coordinator = ProxyRenewCoordinator(
-        app_config,
-        app.state.renew_intent_consumer,
-    )
-
-    if app_config.automation.idle_pause.enabled:
-        # Namespace list is re-resolved by the sweeper every sweep.
-        app.state.idle_pause_sweeper = await start_idle_pause_sweeper(
+        ext = require_extension_service(sandbox_service)
+        app.state.renew_intent_consumer = await start_renew_intent_consumer(
             app_config,
             sandbox_service,
-            namespace_resolver=_idle_pause_namespaces,
+            ext,
         )
-    else:
-        app.state.idle_pause_sweeper = None
 
-    setup_otel_metrics(app_config.otel)
-    setup_otel_tracing(app_config.otel)
+        app.state.proxy_renew_coordinator = ProxyRenewCoordinator(
+            app_config,
+            app.state.renew_intent_consumer,
+        )
 
-    yield
+        if app_config.automation.idle_pause.enabled:
+            # Namespace list is re-resolved by the sweeper every sweep.
+            app.state.idle_pause_sweeper = await start_idle_pause_sweeper(
+                app_config,
+                sandbox_service,
+                namespace_resolver=_idle_pause_namespaces,
+            )
+        else:
+            app.state.idle_pause_sweeper = None
 
-    idle_sweeper = getattr(app.state, "idle_pause_sweeper", None)
-    if idle_sweeper is not None:
-        await idle_sweeper.stop()
-    consumer = getattr(app.state, "renew_intent_consumer", None)
-    if consumer is not None:
-        await consumer.stop()
-    shutdown_otel_tracing()
-    shutdown_otel_metrics()
-    aclose = getattr(sandbox_service, "aclose", None)
-    if inspect.iscoroutinefunction(aclose):
-        await aclose()
-    else:
-        sandbox_service.close()
-    snapshot_service.close()
-    close_snapshot_repository()
-    from opensandbox_server.api.templates import close_template_service  # noqa: E402
-
-    close_template_service()
-    if tenant_provider is not None:
-        tenant_provider.close()
-    await app.state.http_client.aclose()
+        yield
+    finally:
+        await _shutdown_lifespan_resources(app)
 
 
 app = _DateHeaderFastAPI(
@@ -295,16 +347,14 @@ def _build_jwks_service():
         return None
     if has_pool_secrets and k8s_cfg is not None:
         namespace = k8s_cfg.namespace or "default"
+        cached_reader = None
 
         def lazy_secret_reader(name: str):
-            k8s_service = getattr(sandbox_service, "_kubernetes", sandbox_service)
-            k8s_client = getattr(k8s_service, "k8s_client", None)
-            if k8s_client is None:
-                from opensandbox_server.services.k8s.client import K8sClient
-
-                k8s_client = K8sClient(k8s_cfg)
-            reader = build_k8s_secret_reader(k8s_client.get_core_v1_api(), namespace)
-            return reader(name)
+            nonlocal cached_reader
+            if cached_reader is None:
+                k8s_client = _get_shared_k8s_client(k8s_cfg)
+                cached_reader = build_k8s_secret_reader(k8s_client.get_core_v1_api(), namespace)
+            return cached_reader(name)
 
         service = JWKSService(
             secret_names=k8s_cfg.egress_signing_key_secrets,
@@ -325,11 +375,11 @@ app.state.jwks_service = _build_jwks_service()
 app.add_middleware(AuthMiddleware, config=app_config, tenant_provider=tenant_provider)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=app_config.server.cors_allow_origins,
+    allow_credentials=app_config.server.cors_allow_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=[OPEN_SANDBOX_ORIGIN_HEADER],
+    expose_headers=[OPEN_SANDBOX_ORIGIN_HEADER, X_REQUEST_ID_HEADER],
 )
 # HttpTracingMiddleware runs inside RequestIdMiddleware (so request_id is
 # available as a span attribute) and outside CORS/AuthMiddleware (so auth
@@ -494,9 +544,10 @@ if __name__ == "__main__":
         "opensandbox_server.main:app",
         host=app_config.server.host,
         port=app_config.server.port,
-        reload=True,
+        reload=False,
         log_config=_log_config,
         timeout_keep_alive=app_config.server.timeout_keep_alive,
+        backlog=app_config.server.backlog,
         loop=app_config.server.loop,
         http=app_config.server.http,
         date_header=False,

@@ -38,8 +38,8 @@ const (
 	PoolModeResourceAware       = "ResourceAware"
 	PoolModeLegacySlot          = "LegacySlot"
 
-	DefaultProfileName        = "fast-sandbox-overlaybd-ref"
-	DefaultRegistryHostPath   = "/var/lib/opensandbox-bench/registry"
+	DefaultProfileName                          = "fast-sandbox-overlaybd-ref"
+	DefaultRegistryHostPath                     = "/var/lib/opensandbox-bench/registry"
 	DefaultPoolNetworkCIDR                      = "172.16.0.0/20"
 	DefaultMaxSandboxesPerPod                   = 1000
 	DefaultEgressScaleEnforcementTimeoutSeconds = 90
@@ -157,6 +157,7 @@ type FastSandboxPoolSpec struct {
 	EgressImage           string                  `yaml:"egressImage,omitempty" json:"egressImage,omitempty"`
 	NetworkCIDR           string                  `yaml:"networkCIDR,omitempty" json:"networkCIDR,omitempty"`
 	ImagePullSecrets      []string                `yaml:"imagePullSecrets,omitempty" json:"imagePullSecrets,omitempty"`
+	SoftMemoryReclaim     bool                    `yaml:"softMemoryReclaim,omitempty" json:"softMemoryReclaim,omitempty"`
 }
 
 type OvercommitRatioSpec struct {
@@ -187,6 +188,9 @@ type SuitesSpec struct {
 	NoisyNeighbor       *NoisyNeighborSuiteSpec       `yaml:"noisyNeighbor,omitempty" json:"noisyNeighbor,omitempty"`
 	RolloutDisruption   *RolloutDisruptionSuiteSpec   `yaml:"rolloutDisruption,omitempty" json:"rolloutDisruption,omitempty"`
 	EgressScale         *EgressScaleSuiteSpec         `yaml:"egressScale,omitempty" json:"egressScale,omitempty"`
+	SoftMemoryReclaim   *SoftMemoryReclaimSuiteSpec   `yaml:"softMemoryReclaim,omitempty" json:"softMemoryReclaim,omitempty"`
+	MixedWorkload       *MixedWorkloadSuiteSpec       `yaml:"mixedWorkload,omitempty" json:"mixedWorkload,omitempty"`
+	MixedOOMIsolation   *MixedWorkloadSuiteSpec       `yaml:"mixedOomIsolation,omitempty" json:"mixedOomIsolation,omitempty"`
 	Custom              map[string]map[string]any     `yaml:"custom,omitempty" json:"custom,omitempty"`
 }
 
@@ -361,6 +365,93 @@ type EgressScaleSuiteSpec struct {
 	SandboxTimeoutSeconds     int      `yaml:"sandboxTimeoutSeconds,omitempty" json:"sandboxTimeoutSeconds,omitempty"`
 	SkipSingleNodeIsolation   bool     `yaml:"skipSingleNodeIsolation,omitempty" json:"skipSingleNodeIsolation,omitempty"`
 	TraceSamplerArg           *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
+}
+
+type SoftMemoryReclaimSuiteSpec struct {
+	Modes            []string `yaml:"modes,omitempty" json:"modes,omitempty"`
+	TargetBudgetMiB  int      `yaml:"targetBudgetMiB,omitempty" json:"targetBudgetMiB,omitempty"`
+	FleetSize        int      `yaml:"fleetSize,omitempty" json:"fleetSize,omitempty"`
+	QuietHoldSeconds int      `yaml:"quietHoldSeconds,omitempty" json:"quietHoldSeconds,omitempty"`
+	FastletImage     string   `yaml:"fastletImage,omitempty" json:"fastletImage,omitempty"`
+	TraceSamplerArg  *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
+}
+
+type MixedWorkloadSuiteSpec struct {
+	Steps                   []int    `yaml:"steps,omitempty" json:"steps,omitempty"`
+	DurationSecondsPerTier  int      `yaml:"durationSecondsPerTier,omitempty" json:"durationSecondsPerTier,omitempty"`
+	ActiveRatio             float64  `yaml:"activeRatio,omitempty" json:"activeRatio,omitempty"`
+	BurstRatio              float64  `yaml:"burstRatio,omitempty" json:"burstRatio,omitempty"`
+	ActiveCPUCores          float64  `yaml:"activeCpuCores,omitempty" json:"activeCpuCores,omitempty"`
+	ActiveMemoryMiB         int      `yaml:"activeMemoryMiB,omitempty" json:"activeMemoryMiB,omitempty"`
+	ActiveDiskMiB           int      `yaml:"activeDiskMiB,omitempty" json:"activeDiskMiB,omitempty"`
+	BurstCPUCores           float64  `yaml:"burstCpuCores,omitempty" json:"burstCpuCores,omitempty"`
+	BurstMemoryMiB          int      `yaml:"burstMemoryMiB,omitempty" json:"burstMemoryMiB,omitempty"`
+	BurstDiskMiB            int      `yaml:"burstDiskMiB,omitempty" json:"burstDiskMiB,omitempty"`
+	BurstStressSeconds      int      `yaml:"burstStressSeconds,omitempty" json:"burstStressSeconds,omitempty"`
+	BurstCooldownSeconds    int      `yaml:"burstCooldownSeconds,omitempty" json:"burstCooldownSeconds,omitempty"`
+	BurstCreateConcurrency  int      `yaml:"burstCreateConcurrency,omitempty" json:"burstCreateConcurrency,omitempty"`
+	BatchCreateConcurrency  int      `yaml:"batchCreateConcurrency,omitempty" json:"batchCreateConcurrency,omitempty"`
+	MaxFailureRate          float64  `yaml:"maxFailureRate,omitempty" json:"maxFailureRate,omitempty"`
+	ProbeSampleSize         int      `yaml:"probeSampleSize,omitempty" json:"probeSampleSize,omitempty"`
+	ProbeIntervalSeconds    int      `yaml:"probeIntervalSeconds,omitempty" json:"probeIntervalSeconds,omitempty"`
+	EchoServiceHost         string   `yaml:"echoServiceHost,omitempty" json:"echoServiceHost,omitempty"`
+	EchoListenPort          int      `yaml:"echoListenPort,omitempty" json:"echoListenPort,omitempty"`
+	DrainBetweenTiers       bool     `yaml:"drainBetweenTiers,omitempty" json:"drainBetweenTiers,omitempty"`
+	MeasureRecovery         *bool    `yaml:"measureRecovery,omitempty" json:"measureRecovery,omitempty"`
+	MinStateRootFreeGiB     int      `yaml:"minStateRootFreeGiB,omitempty" json:"minStateRootFreeGiB,omitempty"`
+	ReadinessPollMs         int      `yaml:"readinessPollMs,omitempty" json:"readinessPollMs,omitempty"`
+	SandboxTimeoutSeconds   int      `yaml:"sandboxTimeoutSeconds,omitempty" json:"sandboxTimeoutSeconds,omitempty"`
+	SkipSingleNodeIsolation bool     `yaml:"skipSingleNodeIsolation,omitempty" json:"skipSingleNodeIsolation,omitempty"`
+	OvercommitMemoryRatio   float64  `yaml:"overcommitMemoryRatio,omitempty" json:"overcommitMemoryRatio,omitempty"`
+	TargetBudgetMiB         int      `yaml:"targetBudgetMiB,omitempty" json:"targetBudgetMiB,omitempty"`
+	VerifyOOMIsolation      *bool    `yaml:"verifyOomIsolation,omitempty" json:"verifyOomIsolation,omitempty"`
+	PostOOMProbeCount       int      `yaml:"postOomProbeCount,omitempty" json:"postOomProbeCount,omitempty"`
+	TraceSamplerArg         *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
+}
+
+// VerifyOOMIsolationEnabled reports whether Sandbox OOM blast-radius isolation
+// verification is enabled (falling back to defaultVal when verifyOomIsolation is omitted).
+func (m *MixedWorkloadSuiteSpec) VerifyOOMIsolationEnabled(defaultVal bool) bool {
+	if m == nil || m.VerifyOOMIsolation == nil {
+		return defaultVal
+	}
+	return *m.VerifyOOMIsolation
+}
+
+// ApplyMixedSuiteDefaults populates mode-specific default tiers, duration, and
+// OOM budget parameters on mw when fields are omitted (0 / empty / nil).
+func ApplyMixedSuiteDefaults(mw *MixedWorkloadSuiteSpec, defaultOOM bool) {
+	if mw == nil {
+		return
+	}
+	if mw.VerifyOOMIsolation == nil {
+		v := defaultOOM
+		mw.VerifyOOMIsolation = &v
+	}
+	if mw.DurationSecondsPerTier == 0 {
+		mw.DurationSecondsPerTier = 300
+	}
+	if mw.VerifyOOMIsolationEnabled(defaultOOM) {
+		if len(mw.Steps) == 0 {
+			mw.Steps = []int{120, 240}
+		}
+		if mw.OvercommitMemoryRatio == 0 {
+			mw.OvercommitMemoryRatio = 32
+		}
+		if mw.TargetBudgetMiB == 0 {
+			mw.TargetBudgetMiB = 102400
+		}
+		if mw.PostOOMProbeCount == 0 {
+			mw.PostOOMProbeCount = 8
+		}
+	} else {
+		if len(mw.Steps) == 0 {
+			mw.Steps = []int{200, 500, 800}
+		}
+		if (mw.OvercommitMemoryRatio > 0 || mw.TargetBudgetMiB > 0) && mw.PostOOMProbeCount == 0 {
+			mw.PostOOMProbeCount = 8
+		}
+	}
 }
 
 // Load reads and validates a BenchmarkProfile from a file path.
@@ -589,6 +680,19 @@ func (p *BenchmarkProfile) ApplyDefaults() {
 			es.SandboxTimeoutSeconds = 3600
 		}
 	}
+	if sr := p.Suites.SoftMemoryReclaim; sr != nil {
+		if len(sr.Modes) == 0 {
+			sr.Modes = []string{"baseline", "reclaim"}
+		}
+		if sr.TargetBudgetMiB == 0 {
+			sr.TargetBudgetMiB = 12288
+		}
+		if sr.QuietHoldSeconds == 0 {
+			sr.QuietHoldSeconds = 25
+		}
+	}
+	ApplyMixedSuiteDefaults(p.Suites.MixedWorkload, false)
+	ApplyMixedSuiteDefaults(p.Suites.MixedOOMIsolation, true)
 }
 
 // Validate enforces fail-fast profile invariants from OSEP-0034.
@@ -885,6 +989,120 @@ func (p *BenchmarkProfile) Validate() error {
 			errs = append(errs, fmt.Errorf("suites.egressScale.sandboxTimeoutSeconds must be >= 0, got %d", es.SandboxTimeoutSeconds))
 		}
 	}
+	if sr := p.Suites.SoftMemoryReclaim; sr != nil {
+		validateSampler("softMemoryReclaim", sr.TraceSamplerArg)
+		for _, mode := range sr.Modes {
+			if mode != "baseline" && mode != "reclaim" {
+				errs = append(errs, fmt.Errorf("suites.softMemoryReclaim.modes contains unsupported mode %q (expected baseline or reclaim)", mode))
+			}
+		}
+		if sr.TargetBudgetMiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.softMemoryReclaim.targetBudgetMiB must be >= 0, got %d", sr.TargetBudgetMiB))
+		}
+		if sr.FleetSize < 0 || (sr.FleetSize > 0 && sr.FleetSize < 4) {
+			errs = append(errs, fmt.Errorf("suites.softMemoryReclaim.fleetSize must be 0 (auto) or >= 4, got %d", sr.FleetSize))
+		}
+		if sr.QuietHoldSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.softMemoryReclaim.quietHoldSeconds must be >= 0, got %d", sr.QuietHoldSeconds))
+		}
+	}
+	validateMixedSpec := func(suiteField string, mw *MixedWorkloadSuiteSpec) {
+		if mw == nil {
+			return
+		}
+		validateSampler(suiteField, mw.TraceSamplerArg)
+		for i, st := range mw.Steps {
+			if st < 4 {
+				errs = append(errs, fmt.Errorf("suites.%s.steps[%d] must be >= 4, got %d", suiteField, i, st))
+			}
+		}
+		if mw.DurationSecondsPerTier < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.durationSecondsPerTier must be >= 0, got %d", suiteField, mw.DurationSecondsPerTier))
+		}
+		if mw.ActiveRatio < 0 || mw.ActiveRatio > 1 {
+			errs = append(errs, fmt.Errorf("suites.%s.activeRatio must be in [0, 1], got %v", suiteField, mw.ActiveRatio))
+		}
+		if mw.BurstRatio < 0 || mw.BurstRatio > 1 {
+			errs = append(errs, fmt.Errorf("suites.%s.burstRatio must be in [0, 1], got %v", suiteField, mw.BurstRatio))
+		}
+		if mw.ActiveRatio+mw.BurstRatio > 1.000001 {
+			errs = append(errs, fmt.Errorf("suites.%s.activeRatio + burstRatio must be <= 1.0, got %v", suiteField, mw.ActiveRatio+mw.BurstRatio))
+		} else if mw.ActiveRatio > 0 || mw.BurstRatio > 0 {
+			effActive := mw.ActiveRatio
+			if effActive == 0 {
+				effActive = 0.50
+			}
+			effBurst := mw.BurstRatio
+			if effBurst == 0 {
+				effBurst = 0.30
+			}
+			if effActive+effBurst > 1.000001 {
+				errs = append(errs, fmt.Errorf("suites.%s effective activeRatio (%v) + burstRatio (%v) exceeds 1.0 after applying defaults; specify both ratios explicitly", suiteField, effActive, effBurst))
+			}
+		}
+		if mw.ActiveCPUCores < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.activeCpuCores must be >= 0, got %v", suiteField, mw.ActiveCPUCores))
+		}
+		if mw.ActiveMemoryMiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.activeMemoryMiB must be >= 0, got %d", suiteField, mw.ActiveMemoryMiB))
+		}
+		if mw.ActiveDiskMiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.activeDiskMiB must be >= 0, got %d", suiteField, mw.ActiveDiskMiB))
+		}
+		if mw.BurstCPUCores < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.burstCpuCores must be >= 0, got %v", suiteField, mw.BurstCPUCores))
+		}
+		if mw.BurstMemoryMiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.burstMemoryMiB must be >= 0, got %d", suiteField, mw.BurstMemoryMiB))
+		}
+		if mw.BurstDiskMiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.burstDiskMiB must be >= 0, got %d", suiteField, mw.BurstDiskMiB))
+		}
+		if mw.BurstStressSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.burstStressSeconds must be >= 0, got %d", suiteField, mw.BurstStressSeconds))
+		}
+		if mw.BurstCooldownSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.burstCooldownSeconds must be >= 0, got %d", suiteField, mw.BurstCooldownSeconds))
+		}
+		if mw.BurstCreateConcurrency < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.burstCreateConcurrency must be >= 0, got %d", suiteField, mw.BurstCreateConcurrency))
+		}
+		if mw.BatchCreateConcurrency < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.batchCreateConcurrency must be >= 0, got %d", suiteField, mw.BatchCreateConcurrency))
+		}
+		if mw.MaxFailureRate < 0 || mw.MaxFailureRate > 1 {
+			errs = append(errs, fmt.Errorf("suites.%s.maxFailureRate must be in [0, 1], got %v", suiteField, mw.MaxFailureRate))
+		}
+		if mw.ProbeSampleSize < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.probeSampleSize must be >= 0, got %d", suiteField, mw.ProbeSampleSize))
+		}
+		if mw.ProbeIntervalSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.probeIntervalSeconds must be >= 0, got %d", suiteField, mw.ProbeIntervalSeconds))
+		}
+		if mw.EchoListenPort < 0 || mw.EchoListenPort > 65535 {
+			errs = append(errs, fmt.Errorf("suites.%s.echoListenPort must be in [0, 65535], got %d", suiteField, mw.EchoListenPort))
+		}
+		if mw.MinStateRootFreeGiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.minStateRootFreeGiB must be >= 0, got %d", suiteField, mw.MinStateRootFreeGiB))
+		}
+		if mw.ReadinessPollMs < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.readinessPollMs must be >= 0, got %d", suiteField, mw.ReadinessPollMs))
+		}
+		if mw.SandboxTimeoutSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.sandboxTimeoutSeconds must be >= 0, got %d", suiteField, mw.SandboxTimeoutSeconds))
+		}
+		if mw.OvercommitMemoryRatio < 0 || (mw.OvercommitMemoryRatio > 0 && mw.OvercommitMemoryRatio < 1.0) {
+			errs = append(errs, fmt.Errorf("suites.%s.overcommitMemoryRatio must be 0 (default) or >= 1.0, got %v", suiteField, mw.OvercommitMemoryRatio))
+		}
+		if mw.TargetBudgetMiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.targetBudgetMiB must be >= 0, got %d", suiteField, mw.TargetBudgetMiB))
+		}
+		if mw.PostOOMProbeCount < 0 {
+			errs = append(errs, fmt.Errorf("suites.%s.postOomProbeCount must be >= 0, got %d", suiteField, mw.PostOOMProbeCount))
+		}
+	}
+	validateMixedSpec("mixedWorkload", p.Suites.MixedWorkload)
+	validateMixedSpec("mixedOomIsolation", p.Suites.MixedOOMIsolation)
 
 	return errors.Join(errs...)
 }
@@ -939,6 +1157,18 @@ func (p *BenchmarkProfile) EffectiveSamplerArg(suiteName string) float64 {
 	case "egress-scale":
 		if p.Suites.EgressScale != nil && p.Suites.EgressScale.TraceSamplerArg != nil {
 			return *p.Suites.EgressScale.TraceSamplerArg
+		}
+	case "soft-memory-reclaim":
+		if p.Suites.SoftMemoryReclaim != nil && p.Suites.SoftMemoryReclaim.TraceSamplerArg != nil {
+			return *p.Suites.SoftMemoryReclaim.TraceSamplerArg
+		}
+	case "mixed-workload":
+		if p.Suites.MixedWorkload != nil && p.Suites.MixedWorkload.TraceSamplerArg != nil {
+			return *p.Suites.MixedWorkload.TraceSamplerArg
+		}
+	case "mixed-oom-isolation":
+		if p.Suites.MixedOOMIsolation != nil && p.Suites.MixedOOMIsolation.TraceSamplerArg != nil {
+			return *p.Suites.MixedOOMIsolation.TraceSamplerArg
 		}
 	}
 	return p.Environment.Tracing.DefaultSamplerArg

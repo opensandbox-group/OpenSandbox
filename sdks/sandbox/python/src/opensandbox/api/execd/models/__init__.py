@@ -35,6 +35,8 @@ from .error_response import ErrorResponse
 from .file_info import FileInfo
 from .file_info_type import FileInfoType
 from .file_metadata import FileMetadata
+from .filesystem_watch_event import FilesystemWatchEvent
+from .filesystem_watch_event_type import FilesystemWatchEventType
 from .get_files_info_response_200 import GetFilesInfoResponse200
 from .hardening_layer_state import HardeningLayerState
 from .hardening_layer_state_state import HardeningLayerStateState
@@ -104,6 +106,8 @@ __all__ = (
     "FileInfo",
     "FileInfoType",
     "FileMetadata",
+    "FilesystemWatchEvent",
+    "FilesystemWatchEventType",
     "GetFilesInfoResponse200",
     "HardeningLayerState",
     "HardeningLayerStateState",
