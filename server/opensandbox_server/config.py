@@ -1845,6 +1845,8 @@ class StoreConfig(BaseModel):
 
 
 class TenantsConfig(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     provider: Literal["file", "http", "configmap"] = Field(
         default="file",
         description=(
@@ -1877,6 +1879,24 @@ class TenantsConfig(BaseModel):
         default=None,
         description="Optional token value for provider-level authentication to HTTP endpoint.",
     )
+    admin_api_keys: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Optional list of read-only admin API keys for cross-tenant visibility. "
+            "Admin keys can read across tenant namespaces (GET/HEAD/OPTIONS) and are "
+            "rejected with 403 Forbidden on write and proxy operations."
+        ),
+    )
+
+    @field_validator("admin_api_keys")
+    @classmethod
+    def validate_admin_api_keys(cls, value: list[str]) -> list[str]:
+        for key in value:
+            if not key.strip():
+                raise ValueError(
+                    "[tenants] admin_api_keys must not contain empty or whitespace-only values."
+                )
+        return value
 
     @model_validator(mode="after")
     def require_endpoint_for_http(self) -> "TenantsConfig":

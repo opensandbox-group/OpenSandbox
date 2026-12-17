@@ -36,6 +36,7 @@ If `server.api_key` is unset, authentication is disabled. In non-interactive env
 | Section | Purpose |
 |---------|---------|
 | `[server]` | Bind host/port, API key, creation timeout cap (`max_sandbox_timeout_seconds`), and concurrency limits |
+| `[tenants]` | Multi-tenant provider configuration (`file`, `http`, `configmap`) and optional read-only `admin_api_keys` ([Multi-Tenancy](/guides/multi-tenancy)) |
 | `[runtime]` | **Required.** Runtime type (`docker` or `kubernetes`), `execd_image`, init mode, and isolation config path |
 | `[docker]` | Docker network mode (`host`, `bridge`, etc.), port allocation range, capabilities, and default binds/env |
 | `[kubernetes]` | Workload provider (`batchsandbox` or `agent-sandbox`), namespace, templates, creation timeouts, and Fast Sandbox (`fastpath_*`) settings |

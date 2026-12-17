@@ -340,7 +340,7 @@ class FastSandboxService(SandboxService, ExtensionService):
         scan the tenant provider's namespaces to find the sandbox before
         falling back to the global namespace.
         """
-        from opensandbox_server.tenants.context import get_current_tenant
+        from opensandbox_server.tenants.context import get_current_tenant, is_admin_context
 
         tenant = get_current_tenant()
         if tenant is not None:
@@ -363,7 +363,38 @@ class FastSandboxService(SandboxService, ExtensionService):
                 raise self._fastpath_http_error(exc) from exc
             return namespace
 
+        if (
+            is_admin_context()
+            and self._tenant_provider is not None
+            and not getattr(self._tenant_provider, "supports_enumeration", True)
+        ):
+            cr = self._find_cr_cluster_wide(sandbox_id)
+            if cr is not None:
+                found_ns = cr.get("metadata", {}).get("namespace")
+                if found_ns:
+                    return found_ns
+
         return self._k8s.namespace or "default"
+
+    def _find_cr_cluster_wide(self, sandbox_id: str) -> Optional[dict]:
+        """Locate a Fast Sandbox CR across all namespaces for non-enumerable providers."""
+        cr_reader = getattr(self, "_cr_reader", None)
+        if cr_reader is None:
+            return None
+        try:
+            items = cr_reader.list_all_namespaces()
+        except ApiException as exc:
+            if exc.status == 403:
+                logger.warning(
+                    "Cluster-wide admin fast-sandbox lookup denied (HTTP 403); "
+                    "cannot discover uncached tenant namespaces."
+                )
+                return None
+            raise cr_reader._read_error(exc) from exc
+        for cr in items:
+            if cr.get("metadata", {}).get("name") == sandbox_id:
+                return cr
+        return None
 
     @staticmethod
     def _pool_is_resource_aware(pool: pb2.PoolInfo) -> bool:
@@ -792,7 +823,7 @@ class FastSandboxService(SandboxService, ExtensionService):
         return sandbox_from_cr(self._get_cr(sandbox_id))
 
     def _get_cr(self, sandbox_id: str) -> dict:
-        from opensandbox_server.tenants.context import get_current_tenant
+        from opensandbox_server.tenants.context import get_current_tenant, is_admin_context
 
         namespace = self._resolve_namespace()
         if get_current_tenant() is not None or self._tenant_provider is None:
@@ -806,9 +837,41 @@ class FastSandboxService(SandboxService, ExtensionService):
             except HTTPException as exc:
                 if exc.status_code != 404:
                     raise
+        if (
+            is_admin_context()
+            and not getattr(self._tenant_provider, "supports_enumeration", True)
+        ):
+            cr = self._find_cr_cluster_wide(sandbox_id)
+            if cr is not None:
+                return cr
         raise self._fastpath_http_error(FastPathNotFound("NOT_FOUND", "Sandbox not found."))
 
     def list_sandbox_objects(self) -> list[Sandbox]:
+        from opensandbox_server.tenants.context import is_admin_context
+
+        if is_admin_context() and self._tenant_provider is not None:
+            if not getattr(self._tenant_provider, "supports_enumeration", True):
+                try:
+                    return [
+                        sandbox_from_cr(cr)
+                        for cr in self._cr_reader.list_all_namespaces()
+                    ]
+                except ApiException as exc:
+                    if exc.status != 403:
+                        raise self._cr_reader._read_error(exc) from exc
+                    logger.warning(
+                        "Cluster-wide admin fast-sandbox list denied (HTTP 403); falling back to "
+                        "known tenant namespaces only."
+                    )
+            default_namespace = self._resolve_namespace()
+            namespaces = dict.fromkeys(
+                [default_namespace]
+                + [entry.namespace for entry in self._tenant_provider.list_tenants()]
+            )
+            sandboxes: list[Sandbox] = []
+            for ns in namespaces:
+                sandboxes.extend(sandbox_from_cr(cr) for cr in self._cr_reader.list(ns))
+            return sandboxes
         return [sandbox_from_cr(cr) for cr in self._cr_reader.list(self._resolve_namespace())]
 
     def list_sandboxes(self, request: ListSandboxesRequest) -> ListSandboxesResponse:
@@ -987,7 +1050,7 @@ class FastSandboxService(SandboxService, ExtensionService):
     def _lifecycle_diagnostics(
         self, sandbox_id: str, kind: str, scope: str, limit: int = 50
     ) -> DiagnosticResult:
-        namespace = self._resolve_namespace()
+        namespace = self._resolve_namespace_for_lookup(sandbox_id)
         try:
             response = self._fastpath.get_sandbox_diagnostics(namespace, sandbox_id, limit)
         except FastPathError as exc:
