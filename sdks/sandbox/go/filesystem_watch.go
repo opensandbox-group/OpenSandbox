@@ -81,8 +81,8 @@ type WatchOptions struct {
 // WatchFiles watches the directory at path and calls handler for each event,
 // starting with init, until ctx ends, handler returns an error, or execd ends
 // the stream. A stream that execd ends with an error event returns that
-// error; one that ends because the directory was removed or moved returns
-// nil after delivering that event; one that stops otherwise returns
+// error; one that ends after the directory was removed or moved returns
+// nil once execd closes it; one that stops otherwise returns
 // [ErrWatchInterrupted]. The watch is never resumed: events in a gap would
 // be lost unseen, so after it ends, rescan and watch again.
 func (e *ExecdClient) WatchFiles(ctx context.Context, path string, opts WatchOptions, handler func(FilesystemEvent) error) error {

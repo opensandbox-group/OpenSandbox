@@ -228,7 +228,7 @@ func TestWatchFiles_ReportsABrokenStreamAsInterrupted(t *testing.T) {
 
 	got, err := collectWatch(t, client, WatchOptions{})
 	require.ErrorIs(t, err, ErrWatchInterrupted)
-	require.True(t, strings.Contains(err.Error(), "sse read"), err.Error())
+	require.ErrorIs(t, err, errSSERead)
 	require.Len(t, got, 1)
 }
 
