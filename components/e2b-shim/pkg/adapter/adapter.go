@@ -69,7 +69,7 @@ type Options struct {
 	// ReadinessTimeout covers all steps after native allocation through Open.
 	ReadinessTimeout      time.Duration
 	ReadinessPollInterval time.Duration
-	// CleanupTimeout applies independently to Close and DeleteSandbox.
+	// CleanupTimeout applies independently to Close and to native cleanup.
 	CleanupTimeout time.Duration
 	MaxBodyBytes   int64
 	Logger         *slog.Logger
@@ -91,7 +91,6 @@ type Handler struct {
 	maxBodyBytes                                            int64
 	clock                                                   func() time.Time
 	reqSeq                                                  *atomic.Uint64
-	escapedPrefix                                           string
 
 	// Serialize admission changes only while this handler is processing an
 	// ID. The native backend remains the source of truth for its lifetime.
@@ -181,7 +180,6 @@ func New(opts Options) (*Handler, error) {
 		maxBodyBytes:          positiveOr(opts.MaxBodyBytes, DefaultMaxBodyBytes),
 		clock:                 clk,
 		reqSeq:                new(atomic.Uint64),
-		escapedPrefix:         (&url.URL{Path: prefix + "/"}).EscapedPath(),
 		inFlight:              new(sync.Map),
 	}
 	return h, nil
@@ -211,7 +209,15 @@ func (h *Handler) Prefix() string {
 
 // Match the escaped path before decoding an ID. A cleaning redirect from
 // ServeMux could turn a malformed mutation path into a different request.
-func matchRoute(path string) (methods map[string]string, rawID string) {
+func (h *Handler) matchRoute(path string) (methods map[string]string, rawID string) {
+	// Split before unescaping so an encoded slash cannot supply a boundary.
+	for want := range strings.SplitSeq(h.prefix, "/") {
+		part, rest, ok := strings.Cut(path, "/")
+		if got, err := url.PathUnescape(part); !ok || err != nil || got != want {
+			return nil, ""
+		}
+		path = rest
+	}
 	parts := strings.SplitN(path, "/", 5)
 	switch {
 	case path == "v2/sandboxes":
@@ -239,9 +245,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	start, reqID := h.clock(), h.nextRequestID()
-	subpath, prefixed := strings.CutPrefix(r.URL.EscapedPath(), h.escapedPrefix)
-	methods, rawID := matchRoute(subpath)
-	if !prefixed || methods == nil {
+	methods, rawID := h.matchRoute(r.URL.EscapedPath())
+	if methods == nil {
 		h.respondError(w, start, reqID, opUnknown, "", http.StatusNotFound, "route not found", "not_found", false)
 		return
 	}
@@ -312,16 +317,17 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, start tim
 		return
 	}
 	defer h.inFlight.Delete(sandboxID)
+	a := allocation{id: sandboxID, revision: validated.Template.Revision}
 	failPostAlloc := func(errMsg, errCode string) {
-		h.cleanupOnCreateFailure(sandboxID)
-		h.respondError(w, start, reqID, opCreate, sandboxID, http.StatusServiceUnavailable, errMsg, errCode, true)
+		revoked, deletion := h.cleanupOnCreateFailure(&a)
+		h.respondError(w, start, reqID, opCreate, sandboxID, http.StatusServiceUnavailable, errMsg, errCode, true,
+			slog.Bool("admission_revoked", revoked), slog.String("native_delete", deletion))
 	}
 
 	// Native allocation has its own request timeout. Polling, endpoint lookup,
 	// initialization and admission share one subsequent readiness budget.
 	ctx, cancel := context.WithTimeout(r.Context(), h.readinessTimeout)
 	defer cancel()
-	revision := validated.Template.Revision
 	failReadiness := func(err error) {
 		if errors.Is(err, errIdentityChanged) {
 			// An ID alone is no longer enough to target a compensating delete.
@@ -331,8 +337,7 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, start tim
 		}
 		failPostAlloc("sandbox failed to reach Running readiness", "sandbox_readiness_failed")
 	}
-	before, err := h.waitForRunning(ctx, created, revision)
-	if err != nil {
+	if err := h.waitForRunning(ctx, &a, created.Status.State); err != nil {
 		failReadiness(err)
 		return
 	}
@@ -357,17 +362,15 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, start tim
 		failPostAlloc("failed to initialize sandbox envd daemon", "envd_init_failed")
 		return
 	}
-	// The create response and native GET can use different clocks. Compare
-	// two native observations across init, including on the fast Running path.
-	after, err := h.observeAllocation(ctx, sandboxID, revision, before)
-	if err != nil || after.Status.State != native.StateRunning || ctx.Err() != nil {
+	after, err := h.readAllocation(ctx, &a)
+	if err != nil || after.Status.State != native.StateRunning || !h.live(after) || ctx.Err() != nil {
 		failReadiness(err)
 		return
 	}
 	if err := h.admission.Open(ctx, AdmissionRecord{
-		SandboxID: sandboxID, TemplateRevision: revision,
+		SandboxID: sandboxID, TemplateRevision: a.revision,
 		EnvdVersion: initRes.EnvdVersion, Initialized: true,
-	}); err != nil || ctx.Err() != nil || !h.clock().Before(*after.ExpiresAt) {
+	}); err != nil || ctx.Err() != nil || !h.live(after) {
 		failPostAlloc("failed to open sandbox admission", "admission_open_failed")
 		return
 	}
@@ -426,31 +429,36 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request, start tim
 		h.respondNoContent(w, start, reqID, opDelete, sandboxID)
 	case native.IsNotFound(delErr) && sbx.Status.State == native.StateTerminated:
 		h.respondError(w, start, reqID, opDelete, "", http.StatusNotFound, "sandbox not found", "sandbox_not_found", false)
-	case native.IsNotFound(delErr):
-		h.respondNoContent(w, start, reqID, opDelete, sandboxID)
-	case native.IsConflict(delErr):
-		h.respondError(w, start, reqID, opDelete, sandboxID, http.StatusConflict, "sandbox lifecycle conflict", "lifecycle_conflict", false)
-	case native.IsDefiniteFailure(delErr):
+	case native.IsDefiniteFailure(delErr) && !native.IsNotFound(delErr):
 		st, errMsg, errCode, noRetry := mapNativeDefiniteError(delErr, false)
 		h.respondError(w, start, reqID, opDelete, sandboxID, st, errMsg, errCode, noRetry)
+	case h.deletionConfirmed(ctx, sbx):
+		h.respondNoContent(w, start, reqID, opDelete, sandboxID)
 	default:
-		// Ambiguous DELETE outcome: never replay DELETE; perform one read-only state check.
-		checkSbx, checkErr := h.native.GetSandbox(ctx, sandboxID)
-		terminated := checkErr == nil && checkSbx != nil && checkSbx.ID == sandboxID &&
-			checkSbx.CreatedAt.Equal(sbx.CreatedAt) && checkSbx.Status.State == native.StateTerminated
-		if native.IsNotFound(checkErr) || terminated {
-			h.respondNoContent(w, start, reqID, opDelete, sandboxID)
-			return
-		}
 		h.respondError(w, start, reqID, opDelete, sandboxID, http.StatusServiceUnavailable,
 			"sandbox deletion outcome is ambiguous", "delete_outcome_ambiguous", true)
 	}
 }
 
+// A missing DELETE route can return 404 even for a live sandbox. Reconcile
+// that response and ambiguous failures with a GET, without replaying DELETE.
+func (h *Handler) deletionConfirmed(ctx context.Context, before *native.Sandbox) bool {
+	after, err := h.native.GetSandbox(ctx, before.ID)
+	return native.IsNotFound(err) || (err == nil && after != nil && after.ID == before.ID &&
+		after.CreatedAt.Equal(before.CreatedAt) && after.Status.State == native.StateTerminated)
+}
+
 var errIdentityChanged = errors.New("adapter: sandbox identity changed")
 
-func (h *Handler) observeAllocation(ctx context.Context, id, revision string, before *native.Sandbox) (*native.Sandbox, error) {
-	sbx, err := h.native.GetSandbox(ctx, id)
+// Anchor CreatedAt on the first native GET. The create response may use
+// a different clock. Keep the anchor through readiness errors and cleanup.
+type allocation struct {
+	id, revision string
+	createdAt    time.Time
+}
+
+func (h *Handler) readAllocation(ctx context.Context, a *allocation) (*native.Sandbox, error) {
+	sbx, err := h.native.GetSandbox(ctx, a.id)
 	if err != nil {
 		return nil, err
 	}
@@ -458,50 +466,74 @@ func (h *Handler) observeAllocation(ctx context.Context, id, revision string, be
 		return nil, errors.New("adapter: backend returned no sandbox")
 	}
 	own := rules.DecodeSandboxOwnership(sbx.Metadata, h.adapterID, h.hmacKeyVersion, h.catalog)
-	if sbx.ID != id || !own.Owned || own.Revision != revision || (before != nil && !sbx.CreatedAt.Equal(before.CreatedAt)) {
+	if sbx.ID != a.id || !own.Owned || own.Revision != a.revision || sbx.CreatedAt.IsZero() ||
+		(!a.createdAt.IsZero() && !sbx.CreatedAt.Equal(a.createdAt)) {
 		return nil, errIdentityChanged
 	}
-	if sbx.ExpiresAt == nil || !h.clock().Before(*sbx.ExpiresAt) {
-		return nil, errors.New("adapter: sandbox requires a live finite expiration")
-	}
+	a.createdAt = sbx.CreatedAt
 	return sbx, nil
 }
 
-func (h *Handler) waitForRunning(ctx context.Context, created *native.CreateSandboxResult, revision string) (*native.Sandbox, error) {
-	if state := created.Status.State; state != native.StatePending && state != native.StateRunning {
-		return nil, fmt.Errorf("adapter: unexpected initial sandbox state %q", state)
+func (h *Handler) live(sbx *native.Sandbox) bool {
+	return sbx.ExpiresAt != nil && h.clock().Before(*sbx.ExpiresAt)
+}
+
+func (h *Handler) waitForRunning(ctx context.Context, a *allocation, state native.State) error {
+	if state != native.StatePending && state != native.StateRunning {
+		return fmt.Errorf("adapter: unexpected initial sandbox state %q", state)
 	}
-	var first *native.Sandbox
 	for {
-		sbx, err := h.observeAllocation(ctx, created.ID, revision, first)
+		sbx, err := h.readAllocation(ctx, a)
 		if err != nil {
-			return nil, err
+			return err
+		}
+		if !h.live(sbx) {
+			return errors.New("adapter: sandbox requires a live finite expiration")
 		}
 		switch sbx.Status.State {
 		case native.StateRunning:
-			return sbx, nil
+			return nil
 		case native.StatePending:
-			if first == nil {
-				first = sbx
-			}
 			select {
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return ctx.Err()
 			case <-time.After(h.readinessPollInterval):
 			}
 		default:
-			return nil, fmt.Errorf("adapter: sandbox transitioned to non-ready state %q", sbx.Status.State)
+			return fmt.Errorf("adapter: sandbox transitioned to non-ready state %q", sbx.Status.State)
 		}
 	}
 }
 
-func (h *Handler) cleanupOnCreateFailure(sandboxID string) {
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), h.cleanupTimeout)
-	_ = h.admission.Close(cleanupCtx, sandboxID)
+func (h *Handler) cleanupOnCreateFailure(a *allocation) (revoked bool, deletion string) {
+	ctx, cancel := context.WithTimeout(context.Background(), h.cleanupTimeout)
+	revoked = h.admission.Close(ctx, a.id) == nil
 	cancel()
-	cleanupCtx, cancel = context.WithTimeout(context.Background(), h.cleanupTimeout)
+
+	// Close can block or fail after Open has taken effect. Recheck identity
+	// after Close on a fresh budget, even when initialization itself failed.
+	ctx, cancel = context.WithTimeout(context.Background(), h.cleanupTimeout)
 	defer cancel()
-	_ = h.native.DeleteSandbox(cleanupCtx, sandboxID)
+	sbx, err := h.readAllocation(ctx, a)
+	switch {
+	case native.IsNotFound(err):
+		return revoked, "absent"
+	case err != nil || ctx.Err() != nil:
+		return revoked, "skipped_identity_unconfirmed"
+	case sbx.Status.State == native.StateTerminated:
+		return revoked, "confirmed"
+	}
+	err = h.native.DeleteSandbox(ctx, a.id)
+	switch {
+	case err == nil:
+		return revoked, "accepted"
+	case native.IsDefiniteFailure(err) && !native.IsNotFound(err):
+		return revoked, "rejected"
+	case h.deletionConfirmed(ctx, sbx):
+		return revoked, "confirmed"
+	default:
+		return revoked, "unconfirmed"
+	}
 }
 
 func (h *Handler) authenticate(r *http.Request) bool {
@@ -597,13 +629,13 @@ func (h *Handler) respondNoContent(w http.ResponseWriter, start time.Time, reqID
 	h.logRequest(start, reqID, op, "success", http.StatusNoContent, sandboxID, "")
 }
 
-func (h *Handler) respondError(w http.ResponseWriter, start time.Time, reqID, op, sandboxID string, status int, msg, errCode string, setNoRetry bool) {
+func (h *Handler) respondError(w http.ResponseWriter, start time.Time, reqID, op, sandboxID string, status int, msg, errCode string, setNoRetry bool, details ...slog.Attr) {
 	h.respondJSON(w, status, reqID, setNoRetry, errorResponse{Code: status, Message: msg, ErrorCode: errCode})
 	outcome := "error"
 	if status == http.StatusServiceUnavailable && setNoRetry {
 		outcome = "ambiguous_or_unavailable"
 	}
-	h.logRequest(start, reqID, op, outcome, status, sandboxID, errCode)
+	h.logRequest(start, reqID, op, outcome, status, sandboxID, errCode, details...)
 }
 
 func (h *Handler) respondJSON(w http.ResponseWriter, status int, reqID string, setNoRetry bool, payload any) {
@@ -622,7 +654,7 @@ func (h *Handler) respondJSON(w http.ResponseWriter, status int, reqID string, s
 	_, _ = w.Write(data)
 }
 
-func (h *Handler) logRequest(start time.Time, reqID, op, outcome string, status int, sandboxID, errCode string) {
+func (h *Handler) logRequest(start time.Time, reqID, op, outcome string, status int, sandboxID, errCode string, details ...slog.Attr) {
 	attrs := []slog.Attr{
 		slog.String("operation", op), slog.String("outcome", outcome),
 		slog.Int("status", status), slog.Int64("duration_ms", max(h.clock().Sub(start).Milliseconds(), 0)),
@@ -634,7 +666,7 @@ func (h *Handler) logRequest(start time.Time, reqID, op, outcome string, status 
 	if errCode != "" {
 		attrs = append(attrs, slog.String("error_code", errCode))
 	}
-	h.logger.LogAttrs(context.Background(), slog.LevelInfo, "e2b_request", attrs...)
+	h.logger.LogAttrs(context.Background(), slog.LevelInfo, "e2b_request", append(attrs, details...)...)
 }
 
 func isValidSandboxID(id string) bool {

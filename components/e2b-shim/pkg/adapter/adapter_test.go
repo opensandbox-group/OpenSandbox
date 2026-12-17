@@ -155,6 +155,7 @@ func (a *hookAdmission) Close(ctx context.Context, sandboxID string) error {
 
 type harness struct {
 	fakeNative                     *fakenative.Server
+	client                         *native.Client
 	createAttempts, deleteAttempts *atomic.Int32
 	shimHTTP                       *httptest.Server
 	init                           *fakeInitializer
@@ -169,6 +170,9 @@ type harnessOpts struct {
 	retainTerminated                        *bool
 	readinessTimeout, readinessPollInterval time.Duration
 	maxBodyBytes                            int64
+	cleanupTimeout                          time.Duration
+	clock                                   func() time.Time
+	observe                                 func(int, *native.Sandbox) *native.Sandbox
 }
 
 func newHarness(t *testing.T, ho harnessOpts) *harness {
@@ -238,13 +242,17 @@ func newHarnessWithKey(t *testing.T, ho harnessOpts, key string) (*harness, erro
 		t.Fatalf("native.NewClient: %v", err)
 	}
 
+	var lifecycle native.Lifecycle = nc
+	if ho.observe != nil {
+		lifecycle = &observedLifecycle{Lifecycle: nc, observe: ho.observe}
+	}
 	init, adm, logs := &fakeInitializer{}, newHookAdmission(), &syncLogBuffer{}
 	h, err := adapter.New(adapter.Options{
-		Config: cfg, Native: nc, Initializer: init, Admission: adm,
+		Config: cfg, Native: lifecycle, Initializer: init, Admission: adm, Clock: ho.clock,
 		Logger:                slog.New(slog.NewJSONHandler(logs, nil)),
 		ReadinessTimeout:      cmp.Or(ho.readinessTimeout, 2*time.Second),
 		ReadinessPollInterval: cmp.Or(ho.readinessPollInterval, 10*time.Millisecond),
-		CleanupTimeout:        2 * time.Second,
+		CleanupTimeout:        cmp.Or(ho.cleanupTimeout, 2*time.Second),
 		MaxBodyBytes:          ho.maxBodyBytes,
 	})
 	if err != nil {
@@ -252,7 +260,7 @@ func newHarnessWithKey(t *testing.T, ho harnessOpts, key string) (*harness, erro
 	}
 	shimSrv := httptest.NewServer(h)
 	t.Cleanup(shimSrv.Close)
-	return &harness{createAttempts: &creates, deleteAttempts: &deletes, fakeNative: fn, shimHTTP: shimSrv, init: init, admission: adm, logs: logs, cfg: cfg, handler: h}, nil
+	return &harness{createAttempts: &creates, deleteAttempts: &deletes, fakeNative: fn, client: nc, shimHTTP: shimSrv, init: init, admission: adm, logs: logs, cfg: cfg, handler: h}, nil
 }
 
 func (h *harness) addFault(t *testing.T, rule fakenative.FaultRule) {
@@ -264,11 +272,7 @@ func (h *harness) addFault(t *testing.T, rule fakenative.FaultRule) {
 
 func (h *harness) do(t *testing.T, method, path, apiKey, body string) (*http.Response, []byte) {
 	t.Helper()
-	var bodyReader io.Reader
-	if body != "" {
-		bodyReader = strings.NewReader(body)
-	}
-	req, err := http.NewRequest(method, h.shimHTTP.URL+path, bodyReader)
+	req, err := http.NewRequest(method, h.shimHTTP.URL+path, strings.NewReader(body))
 	if err != nil {
 		t.Fatalf("NewRequest(%s %s): %v", method, path, err)
 	}
@@ -311,65 +315,30 @@ func assertAPIError(t *testing.T, resp *http.Response, raw []byte, wantStatus in
 	return out
 }
 
-type nilSandboxLifecycle struct {
+// Exercise incomplete or changed GET results with real HTTP for all other calls.
+type observedLifecycle struct {
 	native.Lifecycle
-	events   []string
-	onDelete func(context.Context) error
+	reads   atomic.Int32
+	observe func(int, *native.Sandbox) *native.Sandbox
 }
 
-func (n *nilSandboxLifecycle) CreateTemplateSandbox(context.Context, native.CreateTemplateSandboxRequest) (*native.CreateSandboxResult, error) {
-	n.events = append(n.events, "create")
-	return &native.CreateSandboxResult{ID: "sbx-1", Status: native.SandboxStatus{State: native.StatePending}}, nil
-}
-func (n *nilSandboxLifecycle) GetSandbox(context.Context, string) (*native.Sandbox, error) {
-	n.events = append(n.events, "get")
-	return nil, nil
-}
-func (n *nilSandboxLifecycle) DeleteSandbox(ctx context.Context, _ string) error {
-	n.events = append(n.events, "delete")
-	return n.onDelete(ctx)
+func (n *observedLifecycle) GetSandbox(ctx context.Context, id string) (*native.Sandbox, error) {
+	sbx, err := n.Lifecycle.GetSandbox(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return n.observe(int(n.reads.Add(1)), sbx), nil
 }
 
-func TestNilSandboxAndIndependentCleanupContexts(t *testing.T) {
-	for _, scenario := range []string{"create", "delete", "create_slow_close"} {
-		t.Run(scenario, func(t *testing.T) {
-			base := newHarness(t, harnessOpts{})
-			n := &nilSandboxLifecycle{}
-			base.admission.onClose = func(ctx context.Context, _ string) error {
-				n.events = append(n.events, "close")
-				if scenario == "create_slow_close" {
-					<-ctx.Done()
-					return ctx.Err()
-				}
-				return nil
-			}
-			n.onDelete = func(ctx context.Context) error {
-				deadline, ok := ctx.Deadline()
-				if ctx.Err() != nil || !ok || !deadline.After(time.Now()) {
-					t.Fatalf("delete must receive its own live timeout: err=%v deadline=%v", ctx.Err(), deadline)
-				}
-				return nil
-			}
-			h, err := adapter.New(adapter.Options{Config: base.cfg, Native: n, Initializer: base.init, Admission: base.admission,
-				ReadinessPollInterval: time.Millisecond, CleanupTimeout: 20 * time.Millisecond})
-			if err != nil {
-				t.Fatal(err)
-			}
-			method, path, code := http.MethodPost, "/compat/e2b/v2/sandboxes", "sandbox_readiness_failed"
-			wantEvents := []string{"create", "get", "close", "delete"}
-			if scenario == "delete" {
-				method, path, code = http.MethodDelete, "/compat/e2b/sandboxes/sbx-1", "backend_unavailable"
-				wantEvents = []string{"get"}
-			}
-			r := httptest.NewRequest(method, path, strings.NewReader(`{"templateID":"tpl-base"}`))
-			r.Header.Set("X-API-KEY", testAdapterAPIKey)
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, r)
-			assertAPIError(t, w.Result(), w.Body.Bytes(), http.StatusServiceUnavailable, code, true)
-			if !slices.Equal(n.events, wantEvents) || len(base.init.Calls()) != 0 {
-				t.Fatalf("events=%v, want %v; initializer must not run", n.events, wantEvents)
-			}
-		})
+func TestNilSandbox(t *testing.T) {
+	h := newHarness(t, harnessOpts{observe: func(int, *native.Sandbox) *native.Sandbox { return nil }})
+	resp, raw := h.do(t, http.MethodPost, "/compat/e2b/v2/sandboxes", testAdapterAPIKey, `{"templateID":"tpl-base"}`)
+	assertAPIError(t, resp, raw, http.StatusServiceUnavailable, "sandbox_readiness_failed", true)
+	resp, raw = h.do(t, http.MethodDelete, "/compat/e2b/sandboxes/sbx-1", testAdapterAPIKey, "")
+	assertAPIError(t, resp, raw, http.StatusServiceUnavailable, "backend_unavailable", true)
+	if st := h.fakeNative.Stats(); st.Get != 3 || h.deleteAttempts.Load() != 0 ||
+		len(h.init.Calls()) != 0 || !slices.Equal(h.admission.Events(), []string{"close:sbx-1"}) {
+		t.Fatalf("stats=%+v init=%d events=%v", st, len(h.init.Calls()), h.admission.Events())
 	}
 }
 
@@ -419,14 +388,10 @@ func TestAdapterAPIKeyWhitespace(t *testing.T) {
 
 func TestNewValidationAndPorts(t *testing.T) {
 	base := newHarness(t, harnessOpts{})
-	nc, err := native.NewClient(native.ClientConfig{BaseURL: base.cfg.NativeAPIURL, APIKey: base.cfg.NativeAPIKey})
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, prefix := range []string{"/v1", "/v1/e2b", "/v2", "/v2/e2b", "/sandboxes", "/sandboxes/e2b", "/healthz", "/healthz/e2b", "/compat/e2b", "/V1/e2b", "/v10", "/compat/v2"} {
 		cfg := *base.cfg
 		cfg.CompatPrefix = prefix
-		_, err := adapter.New(adapter.Options{Config: &cfg, Native: nc, Initializer: base.init, Admission: base.admission})
+		_, err := adapter.New(adapter.Options{Config: &cfg, Native: base.client, Initializer: base.init, Admission: base.admission})
 		wantErr := slices.Contains([]string{"v1", "v2", "sandboxes", "healthz"}, strings.Split(prefix, "/")[1])
 		if (err != nil) != wantErr || (err != nil && strings.Contains(err.Error(), prefix)) {
 			t.Fatalf("prefix %q: error = %v, wantErr=%v (value-free)", prefix, err, wantErr)
@@ -436,7 +401,7 @@ func TestNewValidationAndPorts(t *testing.T) {
 		cfg := *base.cfg
 		cfg.Templates = slices.Clone(cfg.Templates)
 		cfg.Templates[0].ExpectedEnvdVersion = version
-		_, err := adapter.New(adapter.Options{Config: &cfg, Native: nc, Initializer: base.init, Admission: base.admission})
+		_, err := adapter.New(adapter.Options{Config: &cfg, Native: base.client, Initializer: base.init, Admission: base.admission})
 		wantErr := !slices.Contains([]string{"0.1.0", "0.8.0", "1.0.0"}, version)
 		if (err != nil) != wantErr || (err != nil && strings.Contains(err.Error(), version)) {
 			t.Fatalf("version %q: error = %v, wantErr=%v (value-free)", version, err, wantErr)
@@ -456,10 +421,23 @@ func TestNewValidationAndPorts(t *testing.T) {
 		"invalid_domain":  func(o *adapter.Options) { o.Config.Domain = "https://bad.example" },
 	} {
 		cfgCopy := *base.cfg
-		opts := adapter.Options{Config: &cfgCopy, Native: nc, Initializer: base.init, Admission: base.admission}
+		opts := adapter.Options{Config: &cfgCopy, Native: base.client, Initializer: base.init, Admission: base.admission}
 		mutate(&opts)
 		if _, err := adapter.New(opts); err == nil {
 			t.Errorf("%s: expected error, got nil", name)
+		}
+	}
+}
+
+func TestEquivalentPrefixEncodings(t *testing.T) {
+	h := newHarness(t, harnessOpts{compatPrefix: "/compat/e2b!"})
+	for prefix, want := range map[string]int{
+		h.handler.Prefix(): http.StatusCreated, "/compat/e2b%21": http.StatusCreated,
+		"/compat%2Fe2b!": http.StatusNotFound, "/compat/e2b%2521": http.StatusNotFound,
+	} {
+		resp, _ := h.do(t, http.MethodPost, prefix+"/v2/sandboxes", testAdapterAPIKey, `{"templateID":"tpl-base"}`)
+		if resp.StatusCode != want {
+			t.Errorf("POST under %q returned %d, want %d", prefix, resp.StatusCode, want)
 		}
 	}
 }
@@ -630,38 +608,27 @@ func TestCreateRejectionsBeforeAllocation(t *testing.T) {
 }
 
 func TestCreateHappyPathReadinessPollingAndAdmissionOrdering(t *testing.T) {
-	h := newHarness(t, harnessOpts{domain: "sandbox.example.internal"})
-	h.fakeNative.SetTemplate(fakenative.TemplateSpec{ID: "native-tpl-base", Ready: true, InitialState: native.StatePending})
-
-	var order []string
-	var orderMu sync.Mutex
-	pushOrder := func(step string) { orderMu.Lock(); order = append(order, step); orderMu.Unlock() }
-
-	go func() {
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			if _, ok := h.fakeNative.GetSandboxSnapshot("sbx-1"); ok {
-				_ = h.fakeNative.ScheduleTransitions("sbx-1", []fakenative.TransitionStep{
-					{State: native.StatePending}, {State: native.StateRunning},
-				})
-				return
+	var h *harness
+	h = newHarness(t, harnessOpts{domain: "sandbox.example.internal", observe: func(read int, s *native.Sandbox) *native.Sandbox {
+		if read == 1 {
+			if err := h.fakeNative.ScheduleTransitions(s.ID, []fakenative.TransitionStep{{State: native.StatePending}, {State: native.StateRunning}}); err != nil {
+				t.Error(err)
 			}
-			time.Sleep(5 * time.Millisecond)
 		}
-	}()
+		return s
+	}})
+	h.fakeNative.SetTemplate(fakenative.TemplateSpec{ID: "native-tpl-base", Ready: true, InitialState: native.StatePending})
 
 	h.init.fn = func(ctx context.Context, req adapter.EnvdInitRequest) (*adapter.EnvdInitResult, error) {
 		if openNow, err := h.admission.IsOpen(ctx, req.SandboxID); err != nil || openNow {
 			t.Errorf("admission IsOpen during Initialize = (%v, %v), want (false, nil)", openNow, err)
 		}
-		pushOrder("init")
 		return &adapter.EnvdInitResult{EnvdVersion: "0.1.4"}, nil
 	}
 	h.admission.onOpen = func(_ context.Context, rec adapter.AdmissionRecord) error {
-		if !rec.Initialized {
-			t.Error("AdmissionRecord.Initialized must be true")
+		if !rec.Initialized || len(h.init.Calls()) != 1 || h.fakeNative.Stats().Get != 4 {
+			t.Error("admission must follow Pending, Pending, Running, initialization and a final Running check")
 		}
-		pushOrder("admission_open")
 		return nil
 	}
 
@@ -690,12 +657,6 @@ func TestCreateHappyPathReadinessPollingAndAdmissionOrdering(t *testing.T) {
 		}
 	}
 
-	orderMu.Lock()
-	gotOrder := strings.Join(order, "->")
-	orderMu.Unlock()
-	if gotOrder != "init->admission_open" {
-		t.Fatalf("initialization/admission order = %q, want init->admission_open", gotOrder)
-	}
 	if isOpen, err := h.admission.IsOpen(context.Background(), "sbx-1"); err != nil || !isOpen {
 		t.Fatalf("admission IsOpen(sbx-1) = %v, %v; want true, nil", isOpen, err)
 	}
@@ -812,75 +773,124 @@ func TestCreateFailuresZeroReplayAndPostAllocationCleanup(t *testing.T) {
 	}
 }
 
-// Change only the selected GET result, keeping the real HTTP client for
-// create, endpoint resolution, cleanup and every other native observation.
-type observedLifecycle struct {
-	native.Lifecycle
-	reads    int
-	changeAt int
-	change   func(*native.Sandbox)
+func TestCreateCleanupRechecksOwnership(t *testing.T) {
+	revision := "tpl-capped.rev-1"
+	changes := native.MetadataPatch{rules.MetaKeyManaged: nil, rules.MetaKeyRevision: &revision}
+	for key, value := range changes {
+		t.Run(key, func(t *testing.T) {
+			h := newHarness(t, harnessOpts{})
+			h.init.fn = func(ctx context.Context, req adapter.EnvdInitRequest) (*adapter.EnvdInitResult, error) {
+				if _, err := h.client.PatchMetadata(ctx, req.SandboxID, native.MetadataPatch{key: value}); err != nil {
+					t.Error(err)
+				}
+				return nil, errors.New("init failed")
+			}
+			resp, raw := h.do(t, http.MethodPost, "/compat/e2b/v2/sandboxes", testAdapterAPIKey, `{"templateID":"tpl-base"}`)
+			assertAPIError(t, resp, raw, http.StatusServiceUnavailable, "envd_init_failed", true)
+			if !strings.Contains(h.logs.String(), `"native_delete":"skipped_identity_unconfirmed"`) {
+				t.Error("missing skipped delete outcome")
+			}
+			if st := h.fakeNative.Stats(); st.PatchMetadata != 1 || h.deleteAttempts.Load() != 0 || st.ActiveSandboxes != 1 {
+				t.Fatalf("deletes=%d stats=%+v", h.deleteAttempts.Load(), st)
+			}
+		})
+	}
 }
 
-func (n *observedLifecycle) GetSandbox(ctx context.Context, id string) (*native.Sandbox, error) {
-	sbx, err := n.Lifecycle.GetSandbox(ctx, id)
-	n.reads++
-	if err == nil && n.reads == n.changeAt {
-		n.change(sbx)
+func TestCreateCleanupOutcomes(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		revoked  bool
+		fault    fakenative.FaultRule
+		deletion string
+		active   int
+	}{
+		{"both_failed", false, fakenative.FaultRule{DropBeforeExecute: true}, "unconfirmed", 1},
+		{"only_revoked", true, fakenative.FaultRule{StatusCode: http.StatusNotFound}, "unconfirmed", 1},
+		{"delete_rejected", true, fakenative.FaultRule{StatusCode: http.StatusConflict}, "rejected", 1},
+		{"close_timed_out", false, fakenative.FaultRule{}, "accepted", 0},
+		{"lost_ack", true, fakenative.FaultRule{DropAfterExecute: true}, "confirmed", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, harnessOpts{cleanupTimeout: 200 * time.Millisecond})
+			h.admission.onOpen = func(_ context.Context, rec adapter.AdmissionRecord) error {
+				h.admission.mu.Lock()
+				h.admission.open[rec.SandboxID] = true
+				h.admission.mu.Unlock()
+				return errors.New("ack lost: " + testEnvSecretVal)
+			}
+			if !tc.revoked {
+				h.admission.onClose = func(ctx context.Context, _ string) error {
+					// Even if Close exhausts its deadline, native cleanup has its own budget.
+					if tc.name == "close_timed_out" {
+						<-ctx.Done()
+					}
+					return errors.New(testIngressToken)
+				}
+			}
+			tc.fault.Operation, tc.fault.Remaining, tc.fault.ErrorMessage = "delete", 1, testNativeAPIKey
+			h.addFault(t, tc.fault)
+			resp, raw := h.do(t, http.MethodPost, "/compat/e2b/v2/sandboxes", testAdapterAPIKey, `{"templateID":"tpl-base"}`)
+			assertAPIError(t, resp, raw, http.StatusServiceUnavailable, "admission_open_failed", true)
+			if open, _ := h.admission.IsOpen(t.Context(), "sbx-1"); open == tc.revoked || h.deleteAttempts.Load() != 1 || h.fakeNative.Stats().ActiveSandboxes != tc.active {
+				t.Fatalf("open=%v deletes=%d stats=%+v", open, h.deleteAttempts.Load(), h.fakeNative.Stats())
+			}
+			var log map[string]any
+			line := h.logs.String()
+			if strings.Contains(line+string(raw), "DO-NOT-LEAK") {
+				t.Fatal("cleanup leaked a backend error")
+			}
+			if json.Unmarshal([]byte(line), &log) != nil || log["request_id"] != resp.Header.Get("X-Request-ID") ||
+				log["sandbox_id"] != "sbx-1" || log["error_code"] != "admission_open_failed" ||
+				log["admission_revoked"] != tc.revoked || log["native_delete"] != tc.deletion {
+				t.Fatalf("unexpected cleanup log: %s", line)
+			}
+		})
 	}
-	return sbx, err
 }
 
 func TestCreateNativeReadinessBeforeAndAfterInit(t *testing.T) {
 	for _, tc := range []struct {
-		name            string
-		read            int
-		change          func(*native.Sandbox)
-		identityChanged bool
+		name    string
+		read    int
+		change  func(*native.Sandbox)
+		code    string
+		deletes int32
 	}{
-		{"missing_expiry", 1, func(s *native.Sandbox) { s.ExpiresAt = nil }, false},
-		{"wrong_owner", 1, func(s *native.Sandbox) { delete(s.Metadata, rules.MetaKeyManaged) }, true},
-		{"expired_during_init", 2, func(s *native.Sandbox) { s.ExpiresAt = &s.CreatedAt }, false},
-		{"different_revision", 2, func(s *native.Sandbox) { s.Metadata[rules.MetaKeyRevision] = "tpl-capped.rev-1" }, true},
-		{"different_created_at", 2, func(s *native.Sandbox) { s.CreatedAt = s.CreatedAt.Add(time.Second) }, true},
+		{"missing_expiry", 1, func(s *native.Sandbox) { s.ExpiresAt = nil }, "sandbox_readiness_failed", 1},
+		{"missing_created_at", 1, func(s *native.Sandbox) { s.CreatedAt = time.Time{} }, "sandbox_identity_unconfirmed", 0},
+		{"wrong_owner", 1, func(s *native.Sandbox) { delete(s.Metadata, rules.MetaKeyManaged) }, "sandbox_identity_unconfirmed", 0},
+		{"expired_during_init", 2, func(s *native.Sandbox) { s.ExpiresAt = &s.CreatedAt }, "sandbox_readiness_failed", 1},
+		{"owner_removed", 2, func(s *native.Sandbox) { delete(s.Metadata, rules.MetaKeyManaged) }, "sandbox_identity_unconfirmed", 0},
+		{"different_revision", 2, func(s *native.Sandbox) { s.Metadata[rules.MetaKeyRevision] = "tpl-capped.rev-1" }, "sandbox_identity_unconfirmed", 0},
+		{"different_created_at", 2, func(s *native.Sandbox) { s.CreatedAt = s.CreatedAt.Add(time.Second) }, "sandbox_identity_unconfirmed", 0},
+		{"replaced_before_cleanup", 2, func(s *native.Sandbox) { s.CreatedAt = s.CreatedAt.Add(time.Second) }, "envd_init_failed", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			base := newHarness(t, harnessOpts{})
-			client, err := native.NewClient(native.ClientConfig{BaseURL: base.cfg.NativeAPIURL, APIKey: base.cfg.NativeAPIKey})
-			if err != nil {
-				t.Fatal(err)
+			h := newHarness(t, harnessOpts{observe: func(read int, s *native.Sandbox) *native.Sandbox {
+				if read == tc.read {
+					tc.change(s)
+				}
+				return s
+			}})
+			if tc.code == "envd_init_failed" {
+				h.init.fn = func(context.Context, adapter.EnvdInitRequest) (*adapter.EnvdInitResult, error) {
+					return nil, errors.New("init failed")
+				}
 			}
-			n := &observedLifecycle{Lifecycle: client, changeAt: tc.read, change: tc.change}
-			h, err := adapter.New(adapter.Options{Config: base.cfg, Native: n, Admission: base.admission, Initializer: base.init})
-			if err != nil {
-				t.Fatal(err)
-			}
-			req := httptest.NewRequest(http.MethodPost, "/compat/e2b/v2/sandboxes", strings.NewReader(`{"templateID":"tpl-base"}`))
-			req.Header.Set("X-API-KEY", testAdapterAPIKey)
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, req)
-			wantCode, wantDeletes := "sandbox_readiness_failed", int32(1)
-			if tc.identityChanged {
-				wantCode, wantDeletes = "sandbox_identity_unconfirmed", 0
-			}
-			assertAPIError(t, w.Result(), w.Body.Bytes(), http.StatusServiceUnavailable, wantCode, true)
-			if n.reads != tc.read || len(base.init.Calls()) != tc.read-1 || base.deleteAttempts.Load() != wantDeletes || slices.Contains(base.admission.Events(), "open:sbx-1") {
-				t.Fatalf("reads=%d init=%d deletes=%d admission=%v", n.reads, len(base.init.Calls()), base.deleteAttempts.Load(), base.admission.Events())
+			resp, raw := h.do(t, http.MethodPost, "/compat/e2b/v2/sandboxes", testAdapterAPIKey, `{"templateID":"tpl-base"}`)
+			assertAPIError(t, resp, raw, http.StatusServiceUnavailable, tc.code, true)
+			if reads := h.fakeNative.Stats().Get; reads != tc.read+int(tc.deletes) || len(h.init.Calls()) != tc.read-1 ||
+				h.deleteAttempts.Load() != tc.deletes || slices.Contains(h.admission.Events(), "open:sbx-1") {
+				t.Fatalf("reads=%d init=%d deletes=%d admission=%v", reads, len(h.init.Calls()), h.deleteAttempts.Load(), h.admission.Events())
 			}
 		})
 	}
 }
 
 func TestAdmissionMustFinishWithinNativeLifetime(t *testing.T) {
-	base := newHarness(t, harnessOpts{})
-	client, err := native.NewClient(native.ClientConfig{BaseURL: base.cfg.NativeAPIURL, APIKey: base.cfg.NativeAPIKey})
-	if err != nil {
-		t.Fatal(err)
-	}
 	now := time.Now()
-	h, err := adapter.New(adapter.Options{Config: base.cfg, Native: client, Initializer: base.init, Admission: base.admission, Clock: func() time.Time { return now }})
-	if err != nil {
-		t.Fatal(err)
-	}
+	base := newHarness(t, harnessOpts{clock: func() time.Time { return now }})
 	var deadline time.Time
 	base.init.fn = func(ctx context.Context, req adapter.EnvdInitRequest) (*adapter.EnvdInitResult, error) {
 		deadline, _ = ctx.Deadline()
@@ -888,23 +898,18 @@ func TestAdmissionMustFinishWithinNativeLifetime(t *testing.T) {
 	}
 	base.admission.onOpen = func(ctx context.Context, rec adapter.AdmissionRecord) error {
 		if d, ok := ctx.Deadline(); !ok || !d.Equal(deadline) {
-			t.Fatal("init and admission must share the readiness deadline")
+			t.Error("init and admission must share the readiness deadline")
 		}
 		snap, ok := base.fakeNative.GetSandboxSnapshot(rec.SandboxID)
 		if !ok || snap.ExpiresAt == nil {
-			t.Fatal("missing fixture expiration")
+			t.Error("missing fixture expiration")
+			return errors.New("missing expiration")
 		}
 		now = *snap.ExpiresAt
 		return nil
 	}
-	req := httptest.NewRequest(http.MethodPost, "/compat/e2b/v2/sandboxes", strings.NewReader(`{"templateID":"tpl-base"}`))
-	req.Header.Set("X-API-KEY", testAdapterAPIKey)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, req)
-	if w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("create at expiry returned %d", w.Code)
-	}
-	assertAPIError(t, w.Result(), w.Body.Bytes(), http.StatusServiceUnavailable, "admission_open_failed", true)
+	resp, raw := base.do(t, http.MethodPost, "/compat/e2b/v2/sandboxes", testAdapterAPIKey, `{"templateID":"tpl-base"}`)
+	assertAPIError(t, resp, raw, http.StatusServiceUnavailable, "admission_open_failed", true)
 	if !slices.Equal(base.admission.Events(), []string{"open:sbx-1", "close:sbx-1"}) || base.deleteAttempts.Load() != 1 {
 		t.Fatalf("admission=%v deletes=%d", base.admission.Events(), base.deleteAttempts.Load())
 	}
@@ -1020,11 +1025,7 @@ func TestDeleteTwoConditionMatrix(t *testing.T) {
 			t.Fatal("residual admission for sbx-ghost should have been closed")
 		}
 
-		nc, err := native.NewClient(native.ClientConfig{BaseURL: h.cfg.NativeAPIURL, APIKey: h.cfg.NativeAPIKey})
-		if err != nil {
-			t.Fatal(err)
-		}
-		unowned, err := nc.CreateTemplateSandbox(context.Background(), native.CreateTemplateSandboxRequest{
+		unowned, err := h.client.CreateTemplateSandbox(context.Background(), native.CreateTemplateSandboxRequest{
 			TemplateID: "native-tpl-base", TimeoutSeconds: 300, Metadata: map[string]string{"owner": "native-team"},
 		})
 		if err != nil {
@@ -1052,37 +1053,49 @@ func TestDeleteTwoConditionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("ambiguous_delete_drop_after_execute_reconciles_to_204_zero_replay", func(t *testing.T) {
-		for _, retain := range []bool{true, false} {
-			retainVal := retain
-			h := newHarness(t, harnessOpts{retainTerminated: &retainVal})
+	expire := func(h *harness, id string) error {
+		return h.fakeNative.SetState(id, native.StateTerminated, "test", "expired")
+	}
+	for _, tc := range []struct {
+		name            string
+		retain          bool
+		fault           fakenative.FaultRule
+		counted, active int
+		afterGet        func(*harness, string) error
+	}{
+		{"lost_after_terminated", true, fakenative.FaultRule{DropAfterExecute: true}, 1, 0, nil},
+		{"lost_after_absent", false, fakenative.FaultRule{DropAfterExecute: true}, 1, 0, nil},
+		{"lost_before_running", true, fakenative.FaultRule{DropBeforeExecute: true}, 0, 1, nil},
+		{"delete_404_running", true, fakenative.FaultRule{StatusCode: http.StatusNotFound}, 1, 1, nil},
+		{"delete_404_unknown", true, fakenative.FaultRule{StatusCode: http.StatusNotFound}, 1, 1, func(h *harness, id string) error {
+			return h.fakeNative.AddFault(fakenative.FaultRule{Operation: "get", SandboxID: id, Remaining: 1, StatusCode: http.StatusForbidden})
+		}},
+		{"delete_404_terminated", true, fakenative.FaultRule{StatusCode: http.StatusNotFound}, 1, 0, expire},
+		{"delete_404_absent", false, fakenative.FaultRule{StatusCode: http.StatusNotFound}, 1, 0, expire},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, harnessOpts{retainTerminated: &tc.retain})
 			id := createOneSandbox(t, h)
 			previousGets := h.fakeNative.Stats().Get
-			h.addFault(t, fakenative.FaultRule{Operation: "delete", SandboxID: id, Remaining: 1, DropAfterExecute: true})
+			if tc.afterGet != nil {
+				h.admission.onClose = func(_ context.Context, id string) error { return tc.afterGet(h, id) }
+			}
+			tc.fault.Operation, tc.fault.SandboxID, tc.fault.Remaining = "delete", id, 1
+			h.addFault(t, tc.fault)
 			resp, raw := h.do(t, http.MethodDelete, "/compat/e2b/sandboxes/"+id, testAdapterAPIKey, "")
-			if resp.StatusCode != http.StatusNoContent || len(raw) != 0 {
-				t.Fatalf("retain=%v: status=%d body=%q, want 204", retainVal, resp.StatusCode, string(raw))
+			if tc.active != 0 {
+				assertAPIError(t, resp, raw, http.StatusServiceUnavailable, "delete_outcome_ambiguous", true)
+			} else if resp.StatusCode != http.StatusNoContent || len(raw) != 0 {
+				t.Fatalf("status=%d body=%q, want 204", resp.StatusCode, raw)
 			}
-			if st := h.fakeNative.Stats(); h.deleteAttempts.Load() != 1 || st.Delete != 1 || st.Get-previousGets != 2 {
-				t.Fatalf("retain=%v: stats=%+v, want Delete=1 and two additional GETs", retainVal, st)
+			if st := h.fakeNative.Stats(); h.deleteAttempts.Load() != 1 || st.Delete != tc.counted || st.Get-previousGets != 2 || st.ActiveSandboxes != tc.active {
+				t.Fatalf("deletes=%d stats=%+v, want one attempt and two additional GETs", h.deleteAttempts.Load(), st)
 			}
-		}
-	})
-
-	t.Run("ambiguous_delete_drop_before_execute_still_running_returns_503_no_retry", func(t *testing.T) {
-		h := newHarness(t, harnessOpts{})
-		id := createOneSandbox(t, h)
-		previousGets := h.fakeNative.Stats().Get
-		h.addFault(t, fakenative.FaultRule{Operation: "delete", SandboxID: id, Remaining: 1, DropBeforeExecute: true})
-		resp, raw := h.do(t, http.MethodDelete, "/compat/e2b/sandboxes/"+id, testAdapterAPIKey, "")
-		assertAPIError(t, resp, raw, http.StatusServiceUnavailable, "delete_outcome_ambiguous", true)
-		if st := h.fakeNative.Stats(); h.deleteAttempts.Load() != 1 || st.Delete != 0 || st.Get-previousGets != 2 {
-			t.Fatalf("stats = %+v, want Delete=0 and two additional GETs (zero replay)", st)
-		}
-		if openNow, _ := h.admission.IsOpen(context.Background(), id); openNow {
-			t.Fatal("admission must stay closed after ambiguous delete")
-		}
-	})
+			if open, _ := h.admission.IsOpen(t.Context(), id); open {
+				t.Fatal("admission must stay closed after delete")
+			}
+		})
+	}
 
 	t.Run("native_delete_409_conflict_returns_409", func(t *testing.T) {
 		h := newHarness(t, harnessOpts{})
@@ -1137,6 +1150,7 @@ func TestRedactionAndStructuredLogSafety(t *testing.T) {
 	allowedLogKeys := map[string]bool{
 		"time": true, "level": true, "msg": true, "operation": true, "outcome": true,
 		"status": true, "duration_ms": true, "request_id": true, "sandbox_id": true, "error_code": true,
+		"admission_revoked": true, "native_delete": true,
 	}
 	for _, line := range strings.Split(strings.TrimSpace(h.logs.String()), "\n") {
 		if line == "" {
