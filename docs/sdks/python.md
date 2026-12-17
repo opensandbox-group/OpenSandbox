@@ -341,7 +341,7 @@ await sandbox.patch_egress_rules([NetworkRule(action="allow", target="pypi.org")
 
 ### Client Pool & Observability
 
-Use `SandboxPoolAsync` or `SandboxPoolSync` to maintain a pre-warmed client-side buffer backed by in-memory or Redis state stores — see [Client Pool](/guides/client-pool) and [SDK Observability](/sdks/observability).
+Use `SandboxPoolAsync` or `SandboxPoolSync` to maintain a pre-warmed client-side buffer backed by in-memory or Redis state stores — see [Client Pool](/guides/client-pool) and [SDK Observability](/sdks/observability). When `sandbox_creator` provisions external per-slot resources (such as persistent volumes), register the optional `sandbox_destroyer` hook on both the pool (`SandboxPoolAsync` / `SandboxPoolSync`) and pool manager (`SandboxPoolManagerAsync` / `SandboxPoolManagerSync`) to receive detached post-kill cleanup notifications with `PooledSandboxDestroyReason` and `PooledSandboxKillOutcome` (`KILLED`, `NOT_FOUND`, or `FAILED` — defer destructive cleanup of attached resources such as RWO volumes on `FAILED`).
 
 ## Configuration & Retries
 

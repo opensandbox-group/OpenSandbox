@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 
 from opensandbox.pool_types import (
     PoolConfig,
+    PooledSandboxDestroyReason,
     PoolState,
     PoolStateStore,
 )
@@ -67,7 +68,7 @@ def run_reconcile_tick(
     *,
     config: PoolConfig,
     state_store: PoolStateStore,
-    on_discard_sandbox: Callable[[str], None],
+    on_discard_sandbox: Callable[[str, PooledSandboxDestroyReason], None],
     warming_count: int,
     submit_warmups: Callable[[int], None],
     on_primary_acquired: Callable[[], None] = lambda: None,
@@ -94,7 +95,7 @@ def _run_primary_replenish_once(
     *,
     config: PoolConfig,
     state_store: PoolStateStore,
-    on_discard_sandbox: Callable[[str], None],
+    on_discard_sandbox: Callable[[str, PooledSandboxDestroyReason], None],
     warming_count: int,
     submit_warmups: Callable[[int], None],
 ) -> None:
@@ -109,7 +110,11 @@ def _run_primary_replenish_once(
     for sandbox_id in discarded_alive:
         # Reaped near-expiry but server-side TTL has not yet elapsed; kill so the live
         # sandbox does not linger past its pool membership and consume quota.
-        on_discard_sandbox(sandbox_id)
+        _discard(
+            on_discard_sandbox,
+            sandbox_id,
+            PooledSandboxDestroyReason.RECONCILE_EXPIRED,
+        )
     counters = state_store.snapshot_counters(pool_name)
     excess = max(0, counters.idle_count - config.max_idle)
     to_remove = min(excess, int(config.warmup_concurrency or 1))
@@ -132,7 +137,7 @@ def _run_primary_replenish_once(
 def _shrink_excess_idle(
     config: PoolConfig,
     state_store: PoolStateStore,
-    on_discard_sandbox: Callable[[str], None],
+    on_discard_sandbox: Callable[[str, PooledSandboxDestroyReason], None],
     to_remove: int,
 ) -> None:
     pool_name = config.pool_name
@@ -148,16 +153,24 @@ def _shrink_excess_idle(
         sandbox_id = state_store.try_take_idle(pool_name)
         if sandbox_id is None:
             return
-        _discard(on_discard_sandbox, sandbox_id)
+        _discard(
+            on_discard_sandbox,
+            sandbox_id,
+            PooledSandboxDestroyReason.RECONCILE_EXCESS,
+        )
         removed += 1
 
     state_store.renew_primary_lock(pool_name, owner_id, ttl)
     logger.debug(f"Reconcile shrunk {removed} idle sandbox(es): pool_name={pool_name}")
 
 
-def _discard(on_discard_sandbox: Callable[[str], None], sandbox_id: str) -> None:
+def _discard(
+    on_discard_sandbox: Callable[[str, PooledSandboxDestroyReason], None],
+    sandbox_id: str,
+    reason: PooledSandboxDestroyReason,
+) -> None:
     try:
-        on_discard_sandbox(sandbox_id)
+        on_discard_sandbox(sandbox_id, reason)
     except Exception as exc:
         logger.warning(
             f"Reconcile sandbox cleanup failed: sandbox_id={sandbox_id} error={exc}"

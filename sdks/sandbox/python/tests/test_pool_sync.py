@@ -84,7 +84,7 @@ def test_reconcile_submits_at_most_warmup_create_qps_without_waiting() -> None:
     assert run_reconcile_tick(
         config=config,
         state_store=store,
-        on_discard_sandbox=lambda _sandbox_id: None,
+        on_discard_sandbox=lambda _sandbox_id, _reason: None,
         warming_count=0,
         submit_warmups=submitted.append,
     )
@@ -106,7 +106,7 @@ def test_reconcile_accounts_for_warming_before_admission() -> None:
     run_reconcile_tick(
         config=config,
         state_store=store,
-        on_discard_sandbox=lambda _sandbox_id: None,
+        on_discard_sandbox=lambda _sandbox_id, _reason: None,
         warming_count=1,
         submit_warmups=submitted.append,
     )
