@@ -109,7 +109,7 @@ type SandboxCreateOptions struct {
 	// "windows", "arch": "amd64"}). When nil the server applies its default.
 	Platform *PlatformSpec
 
-	// SkipHealthCheck skips the WaitUntilReady call after creation.
+	// SkipHealthCheck skips health probes but still waits for the execd endpoint.
 	SkipHealthCheck bool
 
 	// ReadyTimeout overrides DefaultReadyTimeoutSeconds.
@@ -150,16 +150,22 @@ func (s *Sandbox) ID() string { return s.id }
 // lifecycle control plane (/sandboxes/{id}/networkpolicy) instead of the
 // sandbox-side egress sidecar.
 func (s *Sandbox) Origin() SandboxOrigin {
-	if s.origin == "" {
+	s.mu.Lock()
+	origin := s.origin
+	s.mu.Unlock()
+	if origin == "" {
 		return SandboxOriginUnknown
 	}
-	return s.origin
+	return origin
 }
 
 // templateBacked reports whether this sandbox runs on a fsb golden-image
 // template and therefore has no sandbox-side egress sidecar.
 func (s *Sandbox) templateBacked() bool {
-	return s.origin == SandboxOriginTemplate
+	s.mu.Lock()
+	origin := s.origin
+	s.mu.Unlock()
+	return origin == SandboxOriginTemplate
 }
 
 // CreateSandbox creates a new sandbox and waits for it to be ready.
@@ -240,7 +246,7 @@ func CreateSandbox(ctx context.Context, config ConnectionConfig, opts SandboxCre
 		return nil, fmt.Errorf("opensandbox: create sandbox: missing sandbox ID in response")
 	}
 
-	return finishCreate(ctx, config, lc, created, startupSource, SandboxOriginUnknown, opts.readyOptions())
+	return finishCreate(ctx, config, lc, created, startupSource, SandboxOriginUnknown, started, opts.readyOptions())
 }
 
 // SandboxFromTemplateOptions configures template-based sandbox creation.
@@ -263,7 +269,7 @@ type SandboxFromTemplateOptions struct {
 	// accepts it.
 	IdlePolicy *IdlePolicy
 
-	// SkipHealthCheck skips the WaitUntilReady call after creation.
+	// SkipHealthCheck skips health probes but still waits for the execd endpoint.
 	SkipHealthCheck bool
 
 	// ReadyTimeout overrides DefaultReadyTimeoutSeconds.
@@ -316,8 +322,12 @@ func CreateSandboxFromTemplate(ctx context.Context, config ConnectionConfig, tem
 		reportSandboxCreateMetric(config, "", startupSource, time.Since(started).Milliseconds(), false)
 		return nil, fmt.Errorf("opensandbox: create sandbox from template: %w", err)
 	}
+	if created.ID == "" {
+		reportSandboxCreateMetric(config, "", startupSource, time.Since(started).Milliseconds(), false)
+		return nil, fmt.Errorf("opensandbox: create sandbox from template: missing sandbox ID in response")
+	}
 
-	return finishCreate(ctx, config, lc, created, startupSource, SandboxOriginTemplate, opts.readyOptions())
+	return finishCreate(ctx, config, lc, created, startupSource, SandboxOriginTemplate, started, opts.readyOptions())
 }
 
 // readyOptions is the shared subset of create options that controls the
@@ -353,9 +363,7 @@ func (o SandboxFromTemplateOptions) readyOptions() readyOptions {
 // caller created the sandbox from a template); the server can refine it via
 // the OPEN-SANDBOX-ORIGIN header during execd resolution. On failure the
 // created sandbox is deleted best-effort.
-func finishCreate(ctx context.Context, config ConnectionConfig, lc *LifecycleClient, created *SandboxInfo, startupSource string, origin SandboxOrigin, opts readyOptions) (*Sandbox, error) {
-	started := time.Now()
-
+func finishCreate(ctx context.Context, config ConnectionConfig, lc *LifecycleClient, created *SandboxInfo, startupSource string, origin SandboxOrigin, started time.Time, opts readyOptions) (*Sandbox, error) {
 	sb := &Sandbox{
 		id:        created.ID,
 		config:    &config,
@@ -370,19 +378,21 @@ func finishCreate(ctx context.Context, config ConnectionConfig, lc *LifecycleCli
 		return nil, err
 	}
 
-	if err := sb.resolveExecd(ctx); err != nil {
+	ready := ReadyOptions{
+		Timeout:         opts.readyTimeout,
+		PollingInterval: opts.healthCheckInterval,
+		HealthCheck:     opts.healthCheck,
+	}
+	timeout, interval := readinessDurations(ready)
+	deadline := time.Now().Add(timeout)
+	if err := sb.waitForExecd(ctx, deadline, timeout, interval); err != nil {
 		_ = lc.DeleteSandbox(context.Background(), created.ID)
 		reportSandboxCreateMetric(config, created.ID, startupSource, time.Since(started).Milliseconds(), false)
 		return nil, fmt.Errorf("opensandbox: resolve execd: %w", err)
 	}
 
 	if !opts.skipHealthCheck {
-		readyOpts := ReadyOptions{
-			Timeout:         opts.readyTimeout,
-			PollingInterval: opts.healthCheckInterval,
-			HealthCheck:     opts.healthCheck,
-		}
-		if err := sb.WaitUntilReady(ctx, readyOpts); err != nil {
+		if err := sb.waitUntilReady(ctx, ready, deadline, timeout); err != nil {
 			_ = lc.DeleteSandbox(context.Background(), created.ID)
 			reportSandboxCreateMetric(config, created.ID, startupSource, time.Since(started).Milliseconds(), false)
 			return nil, err
@@ -419,37 +429,8 @@ func ConnectSandbox(ctx context.Context, config ConnectionConfig, sandboxID stri
 	}
 	timeout, interval := readinessDurations(ready)
 	deadline := time.Now().Add(timeout)
-	waitCtx, cancel := context.WithDeadline(ctx, deadline)
-	defer cancel()
-	var lastErr error
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if !time.Now().Before(deadline) {
-			return nil, &SandboxReadyTimeoutError{SandboxID: sandboxID, Elapsed: timeout.String(), LastErr: lastErr}
-		}
-		err := sb.resolveExecd(waitCtx)
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if err == nil && time.Now().Before(deadline) {
-			break
-		}
-		if err != nil && waitCtx.Err() != nil && lastErr == nil {
-			lastErr = err
-		}
-		if err != nil && waitCtx.Err() == nil {
-			var apiErr *APIError
-			if !errors.As(err, &apiErr) || apiErr.StatusCode != 404 || apiErr.Response.Code != "KUBERNETES::POD_IP_NOT_AVAILABLE" {
-				return nil, err
-			}
-			lastErr = err
-		}
-		select {
-		case <-waitCtx.Done():
-		case <-time.After(readinessSleep(interval, deadline)):
-		}
+	if err := sb.waitForExecd(ctx, deadline, timeout, interval); err != nil {
+		return nil, err
 	}
 	if len(opts) > 0 {
 		if err := sb.waitUntilReady(ctx, ready, deadline, timeout); err != nil {
@@ -458,6 +439,43 @@ func ConnectSandbox(ctx context.Context, config ConnectionConfig, sandboxID stri
 	}
 
 	return sb, nil
+}
+
+func (s *Sandbox) waitForExecd(ctx context.Context, deadline time.Time, timeout, interval time.Duration) error {
+	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	var lastErr error
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			return &SandboxReadyTimeoutError{SandboxID: s.id, Elapsed: timeout.String(), LastErr: lastErr}
+		}
+		err := s.resolveExecd(waitCtx)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil && time.Now().Before(deadline) {
+			return nil
+		}
+		if err != nil && waitCtx.Err() != nil && lastErr == nil {
+			lastErr = err
+		}
+		if err != nil && waitCtx.Err() == nil {
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != 404 || apiErr.Response.Code != "KUBERNETES::POD_IP_NOT_AVAILABLE" {
+				return err
+			}
+			lastErr = err
+		}
+		timer := time.NewTimer(readinessSleep(interval, deadline))
+		select {
+		case <-waitCtx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
 }
 
 // ResumeSandbox resumes a paused sandbox and reconnects to it.
@@ -600,9 +618,11 @@ func (s *Sandbox) waitUntilReady(ctx context.Context, opts ReadyOptions, deadlin
 		if healthy && time.Now().Before(deadline) {
 			return nil
 		}
+		timer := time.NewTimer(readinessSleep(interval, deadline))
 		select {
 		case <-waitCtx.Done():
-		case <-time.After(readinessSleep(interval, deadline)):
+			timer.Stop()
+		case <-timer.C:
 		}
 	}
 	if ctx.Err() != nil {
@@ -650,9 +670,11 @@ func (s *Sandbox) waitForRunning(ctx context.Context, timeout time.Duration) err
 			return fmt.Errorf("opensandbox: sandbox %s entered terminal state: %s (%s)",
 				s.id, info.Status.State, info.Status.Reason)
 		}
+		timer := time.NewTimer(2 * time.Second)
 		select {
 		case <-waitCtx.Done():
-		case <-time.After(2 * time.Second):
+			timer.Stop()
+		case <-timer.C:
 		}
 	}
 }

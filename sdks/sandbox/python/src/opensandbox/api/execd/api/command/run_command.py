@@ -24,14 +24,17 @@ from ...client import AuthenticatedClient, Client
 from ...models.error_response import ErrorResponse
 from ...models.run_command_request import RunCommandRequest
 from ...models.server_stream_event import ServerStreamEvent
-from ...types import Response
+from ...types import UNSET, Response, Unset
 
 
 def _get_kwargs(
     *,
     body: RunCommandRequest,
+    x_request_id: str | Unset = UNSET,
 ) -> dict[str, Any]:
     headers: dict[str, Any] = {}
+    if not isinstance(x_request_id, Unset):
+        headers["X-Request-Id"] = x_request_id
 
     _kwargs: dict[str, Any] = {
         "method": "post",
@@ -91,6 +94,7 @@ def sync_detailed(
     *,
     client: AuthenticatedClient | Client,
     body: RunCommandRequest,
+    x_request_id: str | Unset = UNSET,
 ) -> Response[ErrorResponse | ServerStreamEvent]:
     r"""Execute shell command or native argv
 
@@ -108,6 +112,7 @@ def sync_detailed(
     with specific user/group IDs, and `envs` to inject environment variables.
 
     Args:
+        x_request_id (str | Unset):
         body (RunCommandRequest): Execute exactly one of command (shell text) or argv (native
             arguments).
 
@@ -121,6 +126,7 @@ def sync_detailed(
 
     kwargs = _get_kwargs(
         body=body,
+        x_request_id=x_request_id,
     )
 
     response = client.get_httpx_client().request(
@@ -134,6 +140,7 @@ def sync(
     *,
     client: AuthenticatedClient | Client,
     body: RunCommandRequest,
+    x_request_id: str | Unset = UNSET,
 ) -> ErrorResponse | ServerStreamEvent | None:
     r"""Execute shell command or native argv
 
@@ -151,6 +158,7 @@ def sync(
     with specific user/group IDs, and `envs` to inject environment variables.
 
     Args:
+        x_request_id (str | Unset):
         body (RunCommandRequest): Execute exactly one of command (shell text) or argv (native
             arguments).
 
@@ -165,6 +173,7 @@ def sync(
     return sync_detailed(
         client=client,
         body=body,
+        x_request_id=x_request_id,
     ).parsed
 
 
@@ -172,6 +181,7 @@ async def asyncio_detailed(
     *,
     client: AuthenticatedClient | Client,
     body: RunCommandRequest,
+    x_request_id: str | Unset = UNSET,
 ) -> Response[ErrorResponse | ServerStreamEvent]:
     r"""Execute shell command or native argv
 
@@ -189,6 +199,7 @@ async def asyncio_detailed(
     with specific user/group IDs, and `envs` to inject environment variables.
 
     Args:
+        x_request_id (str | Unset):
         body (RunCommandRequest): Execute exactly one of command (shell text) or argv (native
             arguments).
 
@@ -202,6 +213,7 @@ async def asyncio_detailed(
 
     kwargs = _get_kwargs(
         body=body,
+        x_request_id=x_request_id,
     )
 
     response = await client.get_async_httpx_client().request(**kwargs)
@@ -213,6 +225,7 @@ async def asyncio(
     *,
     client: AuthenticatedClient | Client,
     body: RunCommandRequest,
+    x_request_id: str | Unset = UNSET,
 ) -> ErrorResponse | ServerStreamEvent | None:
     r"""Execute shell command or native argv
 
@@ -230,6 +243,7 @@ async def asyncio(
     with specific user/group IDs, and `envs` to inject environment variables.
 
     Args:
+        x_request_id (str | Unset):
         body (RunCommandRequest): Execute exactly one of command (shell text) or argv (native
             arguments).
 
@@ -245,5 +259,6 @@ async def asyncio(
         await asyncio_detailed(
             client=client,
             body=body,
+            x_request_id=x_request_id,
         )
     ).parsed

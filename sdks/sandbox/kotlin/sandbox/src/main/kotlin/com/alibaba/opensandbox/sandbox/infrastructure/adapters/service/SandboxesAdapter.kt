@@ -219,7 +219,7 @@ internal class SandboxesAdapter(
                 )
             val isPoolOnly = spec == null && snapshotId.isNullOrBlank() && !extensions["poolRef"].isNullOrBlank()
             val apiResponse =
-                if (isPoolOnly || (snapshotId != null && entrypoint == null)) {
+                if (isPoolOnly || (snapshotId != null && (entrypoint == null || createRequest.resourceLimits == null))) {
                     postCreateSandbox(
                         createRequest = createRequest,
                         omitNullWorkloadFields = isPoolOnly,
@@ -248,6 +248,9 @@ internal class SandboxesAdapter(
         val encoded = json.encodeToJsonElement(CreateSandboxRequest.serializer(), createRequest).jsonObject.toMutableMap()
         if (createRequest.entrypoint == null) {
             encoded.remove("entrypoint")
+        }
+        if (createRequest.resourceLimits == null) {
+            encoded.remove("resourceLimits")
         }
         if (omitNullWorkloadFields) {
             for (key in listOf("image", "snapshotId", "templateId", "resourceLimits")) {
@@ -537,7 +540,8 @@ internal class SandboxesAdapter(
         logger.debug("Retrieving sandbox endpoint: {}, port {}", sandboxId, port)
         return try {
             RequestDeadline.execute(provider.authenticatedClient) { client ->
-                SandboxesApi(provider.config.getBaseUrl(), client)
+                val effectiveApi = if (client === provider.authenticatedClient) api else SandboxesApi(provider.config.getBaseUrl(), client)
+                effectiveApi
                     .sandboxesSandboxIdEndpointsPortGetWithHttpInfo(sandboxId, port, useServerProxy, null)
                     .toSandboxEndpointWithOrigin()
             }

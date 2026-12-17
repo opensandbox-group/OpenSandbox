@@ -40,13 +40,13 @@ level = "INFO"
 
 [runtime]
 type = "docker"
-execd_image = "opensandbox/execd:release-1.3.0"
+execd_image = "opensandbox/execd:release-1.3.1"
 # Set to the mounted TOML path inside sandboxes to reserve EXECD_ISOLATION_CONFIG.
 # execd_isolation_config = "/etc/opensandbox/isolation.toml"
 
 [storage]
 # Allowlist of host path prefixes permitted for bind mounts.
-# If empty, all host paths are allowed (not recommended for production).
+# Empty list [] rejects all host bind mounts (secure by default).
 # Example: allowed_host_paths = ["/data/opensandbox", "/tmp/sandbox"]
 allowed_host_paths = []
 
@@ -101,7 +101,7 @@ seccomp_profile = ""
 mode = "direct"
 
 [egress]
-image = "opensandbox/egress:release-1.3.0"
+image = "opensandbox/egress:release-1.3.1"
 mode = "dns"
 readiness_timeout_seconds = 30.0
 # Optional: export the egress sidecar's OpenTelemetry metrics (OTLP/HTTP only).
@@ -115,7 +115,7 @@ readiness_timeout_seconds = 30.0
 # addition to the system roots; mounted read-only into the egress sidecar only.
 # ca_cert_path = "/etc/ssl/private-ca/upstream-proxy-ca.pem"
 
-# Renew-on-access. Off by default — see server/README.md.
+# Renew-on-access. Off by default — see server/configuration.md.
 [renew_intent]
 enabled = false
 min_interval_seconds = 60

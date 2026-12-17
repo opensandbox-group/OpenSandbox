@@ -18,7 +18,20 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
+
+func TestParsePressureAvg10(t *testing.T) {
+	data := []byte("\nsome avg60=88.00 total=9 avg10=0.00 avg300=4.00\nfull avg100=9 avg10=13.42\n")
+	require.Equal(t, new(0.0), parsePressureAvg10(data, "some"))
+	require.Equal(t, new(13.42), parsePressureAvg10(data, "full"))
+	require.Nil(t, parsePressureAvg10(data, "missing"))
+	require.Equal(t, new(100.0), parsePressureAvg10([]byte("full avg10=100"), "full"))
+	for _, bad := range []string{"avg100=4", "avg10=", "avg10=NaN", "avg10=+Inf", "avg10=-Inf", "avg10=-0.01", "avg10=100.01"} {
+		require.Nil(t, parsePressureAvg10([]byte("full "+bad), "full"), bad)
+	}
+}
 
 func TestParseMemoryStatField(t *testing.T) {
 	data := []byte("anon 1000\nfile 2000\ninactive_file 1500\ntotal_inactive_file 3000\n")

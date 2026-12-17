@@ -28,6 +28,7 @@ import (
 	"github.com/alibaba/opensandbox/ingress/pkg/sandbox"
 	"github.com/alibaba/opensandbox/ingress/pkg/signature"
 	"github.com/alibaba/opensandbox/ingress/pkg/telemetry"
+	"github.com/alibaba/opensandbox/ingress/pkg/wake"
 )
 
 const execdInternalInitPath = "/internal/init"
@@ -86,6 +87,8 @@ func (p *Proxy) getSandboxHostDefinition(r *http.Request) (*sandboxHost, int, er
 		if p.waker != nil && pr.routeKind == sandbox.RouteKindFastSandbox && errors.Is(err, sandbox.ErrSandboxNotReady) {
 			if wakeErr := p.waker.Wake(r.Context(), target); wakeErr == nil {
 				endpoint, err = p.resolveEndpoint(r.Context(), target)
+			} else if errors.Is(wakeErr, wake.ErrSandboxNotWakeable) {
+				return nil, httpStatusForWakeErr(wakeErr), wakeErr
 			} else {
 				return nil, httpStatusForWakeErr(wakeErr), &wakeGateError{target: target, err: fmt.Errorf("wake sandbox: %w", wakeErr)}
 			}

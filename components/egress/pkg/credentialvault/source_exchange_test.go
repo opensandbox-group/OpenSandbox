@@ -29,6 +29,9 @@ func TestExchangeSourceFactoryAcceptsSupportedEndpoints(t *testing.T) {
 		"https://resolver.internal:8443",
 		"https://resolver.internal/prefix",
 		"https://resolver.internal/", // bare "/" is the empty prefix on the wire
+		"http://127.0.0.1:9000",
+		"http://localhost:8080/egress",
+		"http://[::1]:9000",
 	} {
 		t.Run(endpoint, func(t *testing.T) {
 			source, err := NewSourceRegistry().Create(mustMarshal(map[string]string{"type": "exchange", "endpoint": endpoint}))

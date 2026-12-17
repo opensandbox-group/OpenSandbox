@@ -19,9 +19,10 @@ import logging
 import os
 import socket
 import time
+from contextlib import AbstractContextManager
 import urllib.error
 import urllib.request
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from requests.exceptions import RequestException
 from docker.errors import DockerException, NotFound as DockerNotFound
@@ -31,8 +32,11 @@ from opensandbox_server.api.schema import Endpoint, NetworkPolicy
 from opensandbox_server.services.constants import (
     EGRESS_MODE_ENV,
     EGRESS_RULES_ENV,
+    EGRESS_SIGNING_JWK_ANNOTATION,
+    EGRESS_SIGNING_KEY_MOUNT_PATH,
     OTEL_EXPORTER_OTLP_ENDPOINT,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
+    OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR,
     OPENSANDBOX_EGRESS_SANDBOX_ID,
     OPENSANDBOX_EGRESS_TOKEN,
     EGRESS_UPSTREAM_EXTRA_CA_PATH,
@@ -41,6 +45,11 @@ from opensandbox_server.services.constants import (
     SANDBOX_EMBEDDING_PROXY_PORT_LABEL,
     SANDBOX_HTTP_PORT_LABEL,
     SandboxErrorCodes,
+)
+from opensandbox_server.services.egress_signing import (
+    DOCKER_SIGNING_SCOPE,
+    build_docker_signing_key_archive,
+    generate_sidecar_signing_material,
 )
 from opensandbox_server.services.docker.port_allocator import (
     normalize_container_port_spec,
@@ -78,6 +87,14 @@ _CONTAINER_RUNTIME_VALUES = frozenset(
 # Bind hosts that name the process's own loopback: inside a container they never reach the
 # host-mapped ports, so they must not switch ``[docker].host_ip`` off (see the resolvers below).
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _format_host_port(host: str, port: int) -> str:
+    """Format host:port, bracketing bare IPv6 literals."""
+    if ":" in host and not (host.startswith("[") and host.endswith("]")):
+        return f"[{host}]:{port}"
+    return f"{host}:{port}"
 
 
 
@@ -127,6 +144,21 @@ EGRESS_SIDECAR_LABEL = "opensandbox.io/egress-sidecar-for"
 
 
 class DockerNetworkingMixin:
+    if TYPE_CHECKING:
+        docker_client: Any
+        network_mode: str
+
+        @staticmethod
+        def validate_port(port: int) -> None: ...
+        @staticmethod
+        def _resolve_bind_ip(*args: Any, **kwargs: Any) -> str: ...
+        def _get_container_by_sandbox_id(self, sandbox_id: str) -> Any: ...
+        def _get_egress_sidecars(self, sandbox_id: str) -> list[Any]: ...
+        def _docker_operation(
+            self, action: str, sandbox_id: Optional[str] = None
+        ) -> AbstractContextManager[object]: ...
+        def _cleanup_managed_volumes(self, sandbox_id: str, volume_names: list[str]) -> None: ...
+        def _ensure_image_available(self, *args: Any, **kwargs: Any) -> None: ...
     """Mixin providing network validation, endpoint resolution, and egress sidecar."""
 
     app_config: AppConfig
@@ -282,16 +314,7 @@ class DockerNetworkingMixin:
                 },
             )
 
-        try:
-            self.validate_port(port)
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "code": SandboxErrorCodes.INVALID_PORT,
-                    "message": str(exc),
-                },
-            ) from exc
+        self.validate_port(port)
 
         if resolve_internal:
             container = self._get_container_by_sandbox_id(sandbox_id)
@@ -328,7 +351,7 @@ class DockerNetworkingMixin:
             public_host = self._resolve_public_host()
 
         if self.network_mode == HOST_NETWORK_MODE:
-            endpoint = Endpoint(endpoint=f"{public_host}:{port}")
+            endpoint = Endpoint(endpoint=_format_host_port(public_host, port))
             container = self._get_container_by_sandbox_id(sandbox_id)
             if use_proxy_host:
                 self._reject_proxy_unless_running(sandbox_id, container, port)
@@ -361,6 +384,18 @@ class DockerNetworkingMixin:
         ports are judged by the sandbox container.
         """
         labels = container.attrs.get("Config", {}).get("Labels") or {}
+        if (container.attrs.get("State") or {}).get("Running") is False:
+            # Every proxied port, the egress API included, is reached through
+            # execd's /proxy route in the sandbox container (host-mapped
+            # endpoint <execd port>/proxy/<port>), so an exited sandbox
+            # container cannot serve any of them, whatever the sidecar's state.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": SandboxErrorCodes.SANDBOX_NOT_RUNNING,
+                    "message": f"Sandbox {sandbox_id} is not running.",
+                },
+            )
         targets = [container]
         if port == 18080 and labels.get(SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY):
             try:
@@ -414,7 +449,7 @@ class DockerNetworkingMixin:
                         "message": "Missing host port mapping for container port 8080.",
                     },
                 )
-            endpoint = Endpoint(endpoint=f"{public_host}:{http_host_port}")
+            endpoint = Endpoint(endpoint=_format_host_port(public_host, http_host_port))
             if include_egress_auth_headers:
                 self._attach_egress_auth_headers(endpoint, labels, port)
             return endpoint
@@ -428,7 +463,9 @@ class DockerNetworkingMixin:
                 },
             )
 
-        endpoint = Endpoint(endpoint=f"{public_host}:{execd_host_port}/proxy/{port}")
+        endpoint = Endpoint(
+            endpoint=f"{_format_host_port(public_host, execd_host_port)}/proxy/{port}"
+        )
         if include_egress_auth_headers:
             self._attach_egress_auth_headers(endpoint, labels, port)
         return endpoint
@@ -503,7 +540,7 @@ class DockerNetworkingMixin:
             endpoint = Endpoint(endpoint=f"127.0.0.1:{port}")
         else:
             ip_address = self._extract_bridge_ip(container)
-            endpoint = Endpoint(endpoint=f"{ip_address}:{port}")
+            endpoint = Endpoint(endpoint=_format_host_port(ip_address, port))
         labels = container.attrs.get("Config", {}).get("Labels") or {}
         self._attach_egress_auth_headers(endpoint, labels, port)
         return endpoint
@@ -591,6 +628,17 @@ class DockerNetworkingMixin:
         if credential_proxy_enabled:
             sidecar_env.append(f"{OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT}=true")
 
+        # OSEP-0025 ES512 caller auth: inject 0400 signing.key and kid directly
+        # into the egress sidecar container via put_archive (never in env, never
+        # on host /tmp); record public JWK on the sidecar container label.
+        signing_material = generate_sidecar_signing_material(
+            sandbox_id, scope=DOCKER_SIGNING_SCOPE
+        )
+        sidecar_env.append(
+            f"{OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR}={EGRESS_SIGNING_KEY_MOUNT_PATH}"
+        )
+        sidecar_labels[EGRESS_SIGNING_JWK_ANNOTATION] = signing_material.jwk_json
+
         if extra_env:
             skip_keys = (
                 {OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT} if credential_proxy_enabled else set()
@@ -646,6 +694,7 @@ class DockerNetworkingMixin:
 
         sidecar_container = None
         sidecar_container_id: Optional[str] = None
+        retried_without_ipv6_sysctls = False
         try:
             try:
                 with self._docker_operation("create egress sidecar", sandbox_id):
@@ -669,6 +718,7 @@ class DockerNetworkingMixin:
                     f"sandbox={sandbox_id} | retry egress sidecar without "
                     f"IPv6 sysctls after daemon rejection: {exc}"
                 )
+                retried_without_ipv6_sysctls = True
                 sidecar_host_config = build_sidecar_host_config(include_ipv6_sysctls=False)
                 with self._docker_operation("create egress sidecar", sandbox_id):
                     sidecar_resp = self.docker_client.api.create_container(
@@ -692,8 +742,55 @@ class DockerNetworkingMixin:
                     },
                 )
             sidecar_container = self.docker_client.containers.get(sidecar_container_id)
-            with self._docker_operation("start egress sidecar", sandbox_id):
-                sidecar_container.start()
+            signing_archive = build_docker_signing_key_archive(
+                signing_material.private_pem, kid=signing_material.kid
+            )
+            with self._docker_operation("inject egress signing key", sandbox_id):
+                sidecar_container.put_archive(path="/", data=signing_archive)
+            try:
+                with self._docker_operation("start egress sidecar", sandbox_id):
+                    sidecar_container.start()
+            except DockerException as exc:
+                if not (
+                    include_ipv6_sysctls
+                    and not retried_without_ipv6_sysctls
+                    and _docker_error_indicates_unsupported_ipv6_sysctls(exc)
+                ):
+                    raise
+                logger.warning(
+                    f"sandbox={sandbox_id} | retry egress sidecar start without "
+                    f"IPv6 sysctls after OCI runtime rejection: {exc}"
+                )
+                with self._docker_operation("cleanup egress sidecar", sandbox_id):
+                    sidecar_container.remove(force=True)
+                sidecar_container = None
+                sidecar_container_id = None
+                sidecar_host_config = build_sidecar_host_config(include_ipv6_sysctls=False)
+                with self._docker_operation("create egress sidecar", sandbox_id):
+                    sidecar_resp = self.docker_client.api.create_container(
+                        image=egress_image,
+                        name=sidecar_name,
+                        host_config=sidecar_host_config,
+                        labels=sidecar_labels,
+                        environment=sidecar_env,
+                        ports=[
+                            normalize_container_port_spec(p) for p in sidecar_port_bindings.keys()
+                        ],
+                    )
+                sidecar_container_id = sidecar_resp.get("Id")
+                if not sidecar_container_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail={
+                            "code": SandboxErrorCodes.CONTAINER_START_FAILED,
+                            "message": "Docker did not return an egress sidecar container ID.",
+                        },
+                    )
+                sidecar_container = self.docker_client.containers.get(sidecar_container_id)
+                with self._docker_operation("inject egress signing key", sandbox_id):
+                    sidecar_container.put_archive(path="/", data=signing_archive)
+                with self._docker_operation("start egress sidecar", sandbox_id):
+                    sidecar_container.start()
             if egress_api_host_port is not None:
                 self._wait_for_egress_sidecar_ready(
                     sandbox_id,
@@ -740,7 +837,7 @@ class DockerNetworkingMixin:
         path = "/healthz"
         if self.app_config.egress and self.app_config.egress.scan_detection.mode != "off":
             path = "/scan/ready/" + self.app_config.egress.scan_detection.mode
-        url = f"http://{self._resolve_proxy_host()}:{host_port}{path}"
+        url = f"http://{_format_host_port(self._resolve_proxy_host(), host_port)}{path}"
         last_error: Exception | None = None
         while time.monotonic() < deadline:
             request = urllib.request.Request(
@@ -749,14 +846,9 @@ class DockerNetworkingMixin:
                 method="GET",
             )
             try:
-                with urllib.request.urlopen(request, timeout=1.0) as response:  # nosec B310 - local Docker endpoint
+                with _NO_PROXY_OPENER.open(request, timeout=1.0) as response:  # nosec B310 - local Docker endpoint
                     if 200 <= response.status < 300:
                         return
-            except urllib.error.HTTPError as exc:
-                last_error = exc
-                if exc.code >= 500:
-                    time.sleep(0.2)
-                    continue
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
             time.sleep(0.2)

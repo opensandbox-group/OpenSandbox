@@ -651,13 +651,19 @@ failure_dump() {
 	fi
 	{
 		echo "=== fast-sandbox-env failure: $task ($(date -u +%FT%TZ)) ==="
-		env | grep -E '^(KIND_(CLUSTER|SINGLE|RETAIN|NODE_IMAGE)=|FSB_DIR=|SBX_IMAGE=|IMG_[A-Z_]+=|EGRESS_(IMAGE|INTERCEPTION_MODE)=|EXECD=|WORK=|POOL_(NAME|MODE|MIN|MAX)=|INGRESS_IMAGE=|WARM_IMAGES=|XFS_(STATEROOT|SIZE)=|RUSTFS_(IMAGE|PORT|CONSOLE_PORT|BUCKET|CONTAINER|DATA|ENDPOINT)=|RC_IMAGE=|OCI_STACK=|MITM_(CA_SECRET|CA_DIR|ECHO_CONTAINER|ECHO_DOMAIN)=)' || true
+		env | grep -E '^(KIND_(CLUSTER|SINGLE|RETAIN|NODE_IMAGE)=|FSB_DIR=|SBX_IMAGE=|IMG_[A-Z_]+=|EGRESS_(IMAGE|INTERCEPTION_MODE)=|EXECD=|WORK=|POOL_(NAME|MODE|MIN|MAX)=|INGRESS_IMAGE=|WARM_IMAGES=|XFS_(STATEROOT|SIZE|MIN_FREE_GIB)=|RUSTFS_(IMAGE|PORT|CONSOLE_PORT|BUCKET|CONTAINER|DATA|ENDPOINT)=|RC_IMAGE=|OCI_STACK=|MITM_(CA_SECRET|CA_DIR|ECHO_CONTAINER|ECHO_DOMAIN)=)' || true
 		echo "--- fast-sandbox checkout ---"
 		git -C "$FSB_DIR" rev-parse HEAD 2>&1 || true
 		echo "--- kind-create.log (tail) ---"
 		tail -40 "$LOGS_DIR/kind-create.log" 2>&1 || true
 		echo "--- nodes ---"
 		kubectl get nodes -o wide 2>&1 || true
+		echo "--- node readiness & labels (FirecrackerReady + scheduling labels) ---"
+		kubectl get nodes -o json 2>/dev/null \
+			| jq -r '.items[] | {name: .metadata.name, labels: (.metadata.labels // {} | with_entries(select(.key | startswith("sandbox.fast.io/") or startswith("fast-sandbox.io/")))), firecrackerReady: ([.status.conditions[]? | select(.type == "FirecrackerReady") | {status, reason, message, lastTransitionTime}] | first), pressures: [.status.conditions[]? | select(.type != "Ready" and .type != "FirecrackerReady" and .status != "False") | {type, status, reason, message}]}' 2>&1 || true
+		echo "--- StateRoot disk usage ---"
+		df -h "$XFS_MOUNT_POINT" 2>&1 || true
+		findmnt -o TARGET,SOURCE,FSTYPE,OPTIONS "$XFS_MOUNT_POINT" 2>&1 || true
 		echo "--- pods ---"
 		kubectl get pods -n "$NS" -o wide 2>&1 || true
 		echo "--- controller logs (tail) ---"
@@ -1066,7 +1072,10 @@ build_images() {
 
 XFS_STATEROOT="${XFS_STATEROOT:-1}"
 XFS_LOOP_FILE="${XFS_LOOP_FILE:-$WORK/fast-sandbox.img}"
-XFS_SIZE="${XFS_SIZE:-24G}"
+# Both Kind nodes share this sparse XFS mount while hostready enforces a 10GiB
+# free-space floor; 48G leaves headroom for native + overlaybd templates, DART
+# caches, and snapshots without tripping the 5-minute readiness recheck.
+XFS_SIZE="${XFS_SIZE:-48G}"
 XFS_MOUNT_POINT="${XFS_MOUNT_POINT:-/var/lib/fast-sandbox}"
 
 ensure_xfsprogs() {
@@ -1123,7 +1132,8 @@ stateroot_xfs_up() {
 }
 
 # Purge per-node runtime caches in the mounted StateRoot (shared by down()
-# and the reuse branch of stateroot_xfs_up); snapshots/ leaks across runs.
+# and the reuse branch of stateroot_xfs_up); snapshots/ and overlaybd/ leak
+# across runs when left behind on a reused filesystem.
 stateroot_scrub() {
 	local node_dir
 	for node_dir in "$XFS_MOUNT_POINT"/*/; do
@@ -1133,7 +1143,11 @@ stateroot_scrub() {
 			"${node_dir}firecracker/agent" \
 			"${node_dir}firecracker/jails" \
 			"${node_dir}firecracker/cache" \
-			"${node_dir}firecracker/snapshots" 2>/dev/null || true
+			"${node_dir}firecracker/snapshots" \
+			"${node_dir}firecracker/overlaybd" \
+			"${node_dir}firecracker/oci" \
+			"${node_dir}firecracker/sandboxes" \
+			"${node_dir}firecracker/native-attempts" 2>/dev/null || true
 	done
 }
 
@@ -1141,11 +1155,39 @@ stateroot_scrub() {
 stateroot_free_gib() {
 	df -BG --output=avail "$XFS_MOUNT_POINT" 2>/dev/null | tail -1 | tr -dc '0-9' || echo 0
 }
-XFS_MIN_FREE_GIB="${XFS_MIN_FREE_GIB:-12}"
+XFS_MIN_FREE_GIB="${XFS_MIN_FREE_GIB:-28}"
+
+# True when $XFS_MOUNT_POINT is an XFS mount backed by $XFS_LOOP_FILE,
+# including a loop device whose backing file was unlinked while still mounted.
+stateroot_xfs_is_loop_mount() {
+	local fstype src backing
+	fstype="$(findmnt -no FSTYPE "$XFS_MOUNT_POINT" 2>/dev/null || true)"
+	[[ "$fstype" == "xfs" ]] || return 1
+	src="$(findmnt -no SOURCE "$XFS_MOUNT_POINT" 2>/dev/null || true)"
+	[[ -n "$src" ]] || return 1
+	if [[ "$src" == "$XFS_LOOP_FILE" ]]; then
+		return 0
+	fi
+	[[ "$src" == /dev/loop* ]] || return 1
+	if command -v losetup >/dev/null 2>&1; then
+		if sudo_ losetup -l -n -O NAME -j "$XFS_LOOP_FILE" 2>/dev/null | grep -Fxq "$src"; then
+			return 0
+		fi
+		backing="$(sudo_ losetup -l -n -O BACK-FILE "$src" 2>/dev/null | head -n 1 || true)"
+		backing="${backing% (deleted)}"
+		[[ "$backing" == "$XFS_LOOP_FILE" ]] && return 0
+	fi
+	if [[ -r "/sys/block/${src#/dev/}/loop/backing_file" ]]; then
+		backing="$(cat "/sys/block/${src#/dev/}/loop/backing_file" 2>/dev/null || true)"
+		backing="${backing% (deleted)}"
+		[[ "$backing" == "$XFS_LOOP_FILE" ]] && return 0
+	fi
+	return 1
+}
 
 stateroot_xfs_down() {
 	[[ "$XFS_STATEROOT" == 1 ]] || return 0
-	if findmnt -no SOURCE "$XFS_MOUNT_POINT" 2>/dev/null | grep -q "$(basename "$XFS_LOOP_FILE")"; then
+	if stateroot_xfs_is_loop_mount; then
 		log "unmounting XFS StateRoot $XFS_MOUNT_POINT"
 		sudo_ umount "$XFS_MOUNT_POINT"
 	fi
@@ -1769,6 +1811,14 @@ control_plane_up() {
 		--set runtime.overlaybd.poolLow=4 \
 		--set runtime.overlaybd.poolHigh=8 \
 		--set runtime.overlaybd.poolSizeGB=2 \
+		--set controller.resources.requests.cpu=100m \
+		--set controller.resources.requests.memory=128Mi \
+		--set controller.resources.limits.cpu=1 \
+		--set controller.resources.limits.memory=1Gi \
+		--set controller.fastletProxy.resources.requests.cpu=50m \
+		--set controller.fastletProxy.resources.requests.memory=64Mi \
+		--set controller.fastletProxy.resources.limits.cpu=500m \
+		--set controller.fastletProxy.resources.limits.memory=256Mi \
 		--set runtime.resources.agent.requests.cpu=250m \
 		--set runtime.resources.agent.requests.memory=256Mi \
 		--set runtime.resources.janitor.requests.cpu=50m \
@@ -2782,35 +2832,7 @@ VOLUMES
 			{ print }
 		' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
 	else
-		grep -v '^# @OCI_FASTLET_\|^# @GUEST_KERNEL_' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
-	fi
-	# Guest-kernel fragment (FSEP-0001): cold-boot restore resolves the
-	# kernel on the node under /usr/local/share/firecracker, so the fastlet
-	# mounts the staged node copy (rootfs_only_kernel_up). Inert for Full
-	# snapshots — the restore path is the only consumer. Staged on the OCI
-	# lane only in this environment; native-only stacks (OCI_STACK=0) skip
-	# it together with the native rootfs-only snapshot verify.
-	if [[ "$OCI_STACK" == 1 ]]; then
-		local gk_mounts gk_volumes
-		gk_mounts="$(cat <<'MOUNTS'
-        - name: guest-kernel
-          mountPath: /usr/local/share/firecracker/vmlinux.bin
-MOUNTS
-)"
-		gk_volumes="$(cat <<'VOLUMES'
-      - name: guest-kernel
-        hostPath:
-          path: /var/lib/fast-sandbox-env/vmlinux.bin
-          type: File
-VOLUMES
-)"
-		gk_mounts="$gk_mounts" gk_volumes="$gk_volumes" awk '
-			/^# @GUEST_KERNEL_MOUNTS@$/ { printf "%s\n", ENVIRON["gk_mounts"]; next }
-			/^# @GUEST_KERNEL_VOLUMES@$/ { printf "%s\n", ENVIRON["gk_volumes"]; next }
-			{ print }
-		' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
-	else
-		grep -v '^# @GUEST_KERNEL_' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
+		grep -v '^# @OCI_FASTLET_' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
 	fi
 	# Leftover-token guard: match only value positions (key: ...@T@...),
 	# never the header comments that document the tokens themselves.
@@ -3114,7 +3136,9 @@ node_agent_up() {
 		--set image.tag="$(image_tag "$IMG_NODEAGENT")" \
 		--set 'config.sources[0]=vm-console' \
 		--set config.clusterID="$NODEAGENT_CLUSTER_ID" \
-		--set hostPaths.vmConsole=/var/lib/fast-sandbox/firecracker
+		--set hostPaths.vmConsole=/var/lib/fast-sandbox/firecracker \
+		--set resources.requests.cpu=50m \
+		--set resources.requests.memory=128Mi
 	kubectl apply -f "$GEN_DIR/osb-node-agent.yaml" >/dev/null
 	wait_for "node-agent daemonset ready" 120 \
 		kubectl -n "$OSB_NS" rollout status daemonset/node-agent --timeout=10s
@@ -4758,9 +4782,22 @@ rootfs_only_verify() {
 	fi
 	# Durability, not scheme: an OCI-backed sandbox publishes even a Full
 	# pause checkpoint through publishOCISnapshot() (oci:// ref); the native
-	# store would be s3://. Both mean the checkpoint is durable.
-	local checkpoint_ref
-	checkpoint_ref="$(kubectl_get "sandbox/$restore_id" '{.status.runtime.checkpoint.manifestRef}' 2>/dev/null)"
+	# store would be s3://. Server reports Paused during background OCI
+	# Publishing (oci-provisional:// ref), so poll until remote publication
+	# commits the durable manifestRef.
+	local checkpoint_ref checkpoint_attempt=0
+	while :; do
+		checkpoint_ref="$(kubectl_get "sandbox/$restore_id" '{.status.runtime.checkpoint.manifestRef}' 2>/dev/null || true)"
+		if [[ "$checkpoint_ref" == "s3://"* || "$checkpoint_ref" == "oci://"* ]]; then
+			break
+		fi
+		if [[ "$checkpoint_ref" != "oci-provisional://"* && -n "$checkpoint_ref" ]]; then
+			break
+		fi
+		checkpoint_attempt=$((checkpoint_attempt + 1))
+		(( checkpoint_attempt >= 120 )) && break
+		sleep 1
+	done
 	[[ "$checkpoint_ref" == "s3://"* || "$checkpoint_ref" == "oci://"* ]] \
 		|| fail "pause of the cold-booted sandbox recorded no durable checkpoint (manifestRef: ${checkpoint_ref:-<none>})"
 	pass "pause on the cold-booted descendant: full checkpoint durable, route released"
@@ -4861,39 +4898,6 @@ idle_e2e() {
 	log "sdk e2e (idle-pause): template=$template_id server=$SERVER_URL rounds=$OPENSANDBOX_TEST_IDLE_ROUNDS -> tests/python/tests/test_fsb_idle_pause_e2e.py"
 	cd "$OSB_ROOT/tests/python" || die "tests/python not found under $OSB_ROOT"
 	uv run pytest tests/test_fsb_idle_pause_e2e.py
-}
-
-# --- FSEP-0001 guest-kernel staging (OCI lane) --------------------------------
-#
-# The only env-side prerequisite left: cold-boot restore resolves the guest
-# kernel on the node under /usr/local/share/firecracker (the manifest's
-# kernel.version is the builder's default vmlinux.bin filename), so the
-# builder image's kernel is extracted onto every kind node and hostPath-
-# mounted into fastlets. Everything else is deployment-derived upstream
-# (fast-sandbox#185): the capture qualification reads the kernel digest from
-# the template's boot provenance, the overlaybd digest + storage revision
-# from the deployed oci-tools bundle, and the VMM digest from the managed
-# selection; the node daemon self-attests the running ublkd process without
-# a configured digest. All of this is inert for Full snapshots.
-
-ROOTFS_KERNEL_HOST_DIR="/var/lib/fast-sandbox-env"
-
-rootfs_only_kernel_up() {
-	[[ "$OCI_STACK" == 1 ]] || return 0
-	log "rootfs-only: staging the guest kernel from $IMG_BUILDER onto every node"
-	local cid
-	cid="$(docker create --entrypoint /bin/true "$IMG_BUILDER" 2>/dev/null)" \
-		|| die "rootfs kernel staging: cannot create a container from $IMG_BUILDER"
-	docker cp "$cid:/usr/local/share/firecracker/vmlinux.bin" "$WORK/vmlinux.bin" >/dev/null \
-		|| { docker rm "$cid" >/dev/null 2>&1 || true; die "rootfs kernel staging: extraction from $IMG_BUILDER failed"; }
-	docker rm "$cid" >/dev/null 2>&1 || true
-	local node
-	for node in $(kind get nodes --name "$KIND_CLUSTER" 2>/dev/null); do
-		docker exec "$node" mkdir -p "$ROOTFS_KERNEL_HOST_DIR"
-		docker cp "$WORK/vmlinux.bin" "$node:$ROOTFS_KERNEL_HOST_DIR/vmlinux.bin" >/dev/null \
-			|| die "rootfs kernel staging: kernel placement on node $node failed"
-	done
-	pass "rootfs-only: guest kernel staged on $(kind get nodes --name "$KIND_CLUSTER" 2>/dev/null | wc -l | tr -d ' ') node(s)"
 }
 
 # --- verify actions (native / overlaybd) --------------------------------------
@@ -5061,13 +5065,14 @@ verify_overlaybd() {
 	credential_bound_stage "credential-bound interception verify (overlaybd template, OSEP-0023)" "$OCI_TEMPLATE_ID"
 	run_stage "idle-pause / wake-on-access verify (overlaybd template)" idle_pause_verify "$OCI_TEMPLATE_ID"
 	run_stage "snapshot verify (overlaybd template)" snapshot_verify "$OCI_TEMPLATE_ID"
-	# Rootfs-only verify (FSEP-0001), default-on: the fastlet-side kernel is
-	# staged by the up chain (rootfs_only_kernel_up), the capture
-	# qualification is deployment-derived upstream (fast-sandbox#185), and
-	# capture runs on the managed Firecracker 1.17.0 the pinned stack
-	# installs. The historically failing final recovery step (thaw after
-	# plain Pause -> Resume timed out over guest-control vsock on the
-	# legacy v1.16.1 capture version, fast-sandbox#187) is no longer
+	# Rootfs-only verify (FSEP-0001), default-on: guest kernels are
+	# distributed onto every node by firecracker-runtime into
+	# /opt/fast-sandbox/firecracker/kernels (mounted via firecracker.kernelPath,
+	# fast-sandbox#327), the capture qualification is deployment-derived
+	# upstream (fast-sandbox#185), and capture runs on the managed Firecracker
+	# 1.17.0 the pinned stack installs. The historically failing final recovery
+	# step (thaw after plain Pause -> Resume timed out over guest-control vsock
+	# on the legacy v1.16.1 capture version, fast-sandbox#187) is no longer
 	# reachable: fresh overlaybd template builds select the managed 1.17.0.
 	# ROOTFS_ONLY=0 skips the stage.
 	if [[ "${ROOTFS_ONLY:-1}" == "1" ]]; then
@@ -5756,7 +5761,6 @@ case "$ACTION" in
 		run_stage "RustFS + bucket" rustfs_up
 		run_stage "RustFS endpoint (kind network)" resolve_rustfs_endpoint
 		run_stage "OCI registry (in-cluster, TLS)" registry_up
-		run_stage "rootfs-only guest kernel staging (FSEP-0001 restore prerequisite)" rootfs_only_kernel_up
 		run_stage "CRDs + control plane" control_plane_up
 		run_stage "credentials (publish/pull)" credentials_up
 		run_stage "MITM CA material (OSEP-0022 trust anchor)" mitm_ca_up

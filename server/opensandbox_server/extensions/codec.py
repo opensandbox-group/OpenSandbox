@@ -66,7 +66,10 @@ def apply_access_renew_extend_seconds_to_mapping(
     s = str(raw).strip()
     if not s:
         return
-    mapping[metadata_key] = s
+    try:
+        mapping[metadata_key] = str(int(s))
+    except ValueError:
+        mapping[metadata_key] = s
 
 
 def apply_extensions_to_mapping(

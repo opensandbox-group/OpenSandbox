@@ -129,6 +129,7 @@ func TestDropTelemetryKernel(t *testing.T) {
 	tcp, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 15355})
 	require.NoError(t, err)
 	defer tcp.Close()
+	sentAfter := time.Now().Truncate(time.Second)
 	for i := 0; i < 8; i++ {
 		conn, e := net.Dial("udp4", "127.0.0.1:15354")
 		require.NoError(t, e)
@@ -157,6 +158,15 @@ collect:
 		case p := <-samples:
 			seen[string(p.Reason)+":"+p.Proto]++
 			require.True(t, p.SrcIP.IsLoopback())
+			require.True(t, p.HookKnown)
+			const nfInetLocalOut = 3
+			require.EqualValues(t, nfInetLocalOut, p.Hook)
+			if p.SampledAt.IsZero() {
+				t.Log("OUTPUT sample had no kernel timestamp")
+			} else {
+				require.False(t, p.SampledAt.Before(sentAfter))
+				require.False(t, p.SampledAt.After(time.Now()))
+			}
 		case <-deadline.C:
 			break collect
 		}
