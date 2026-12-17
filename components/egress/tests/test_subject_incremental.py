@@ -120,8 +120,8 @@ class IncrementalTest(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
         publish = registry.publish_dispatch
 
-        def blocked(snapshot):
-            publish(snapshot)
+        def blocked(snapshot, view):
+            publish(snapshot, view)
             entered.set()
             if not release.wait(5):
                 raise AssertionError("registry publication barrier timed out")
