@@ -71,9 +71,13 @@ internal class IsolatedFilesystemAdapter(
     }
 
     private val logger = LoggerFactory.getLogger(IsolatedFilesystemAdapter::class.java)
-    private val sessionUuid: UUID = UUID.fromString(sessionId)
-    private val execdBaseUrl =
-        "${httpClientProvider.config.protocol}://${execdEndpoint.endpoint}"
+    private val sessionUuid: UUID =
+        try {
+            UUID.fromString(sessionId)
+        } catch (e: IllegalArgumentException) {
+            throw InvalidArgumentException("Invalid isolated sessionId: $sessionId", e)
+        }
+    private val execdBaseUrl = httpClientProvider.config.resolveEndpointBaseUrl(execdEndpoint.endpoint)
     private val api =
         IsolatedExecutionApi(
             execdBaseUrl,
@@ -88,7 +92,12 @@ internal class IsolatedFilesystemAdapter(
                 .build(),
         )
 
-    private fun resolvedPath(template: String): String = template.replace("{sessionId}", sessionId)
+    private fun sessionFilesUrl(actionSegment: String) =
+        execdBaseUrl.toHttpUrl().newBuilder()
+            .addPathSegments("v1/isolated/session")
+            .addPathSegment(sessionId)
+            .addPathSegments("files/$actionSegment")
+            .build()
 
     override fun readFile(
         path: String,
@@ -218,6 +227,8 @@ internal class IsolatedFilesystemAdapter(
 
                                 override fun contentLength() = -1L
 
+                                override fun isOneShot() = true
+
                                 override fun writeTo(sink: BufferedSink) {
                                     data.source().use { source -> sink.writeAll(source) }
                                 }
@@ -227,10 +238,9 @@ internal class IsolatedFilesystemAdapter(
                 builder.addFormDataPart("file", path, fileBody)
             }
 
-            val url = "$execdBaseUrl${resolvedPath(UPLOAD_PATH)}"
             val request =
                 Request.Builder()
-                    .url(url)
+                    .url(sessionFilesUrl("upload"))
                     .headers(execdEndpoint.headers.toHeaders())
                     .post(builder.build())
                     .build()
@@ -396,9 +406,8 @@ internal class IsolatedFilesystemAdapter(
         offset: Int? = null,
         limit: Int? = null,
     ): Request {
-        val url = "$execdBaseUrl${resolvedPath(DOWNLOAD_PATH)}"
         val urlBuilder =
-            url.toHttpUrl().newBuilder()
+            sessionFilesUrl("download").newBuilder()
                 .addQueryParameter("path", path)
         if (offset != null) urlBuilder.addQueryParameter("offset", offset.toString())
         if (limit != null) urlBuilder.addQueryParameter("limit", limit.toString())

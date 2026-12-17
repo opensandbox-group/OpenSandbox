@@ -794,7 +794,12 @@ class Sandbox:
             response = await create_call(sandbox_service)
             sandbox_id = response.id
 
-            budget = ReadinessBudget(ready_timeout, health_check_polling_interval)
+            budget_interval = (
+                timedelta(milliseconds=200)
+                if skip_health_check and health_check_polling_interval < timedelta(0)
+                else health_check_polling_interval
+            )
+            budget = ReadinessBudget(ready_timeout, budget_interval)
             if origin == SandboxOrigin.TEMPLATE:
                 # Template-backed (fsb) sandboxes have no sandbox-side egress
                 # sidecar: policy operations go through the lifecycle control
@@ -929,7 +934,7 @@ class Sandbox:
             InvalidArgumentException: if required configuration is missing
             SandboxException: if sandbox connection fails
         """
-        if not sandbox_id:
+        if not sandbox_id or not str(sandbox_id).strip():
             raise InvalidArgumentException("Sandbox ID must be specified")
         sandbox_id = str(sandbox_id)
 
@@ -1015,7 +1020,7 @@ class Sandbox:
             health_check_polling_interval: Polling interval used while waiting for readiness/health.
             skip_health_check: Skip health checks; endpoint publication is still awaited.
         """
-        if not sandbox_id:
+        if not sandbox_id or not str(sandbox_id).strip():
             raise InvalidArgumentException("Sandbox ID must be specified")
         sandbox_id = str(sandbox_id)
         validate_polling_interval(health_check_polling_interval)

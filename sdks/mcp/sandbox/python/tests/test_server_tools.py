@@ -351,3 +351,43 @@ async def test_connect_failure_after_its_caller_cancelled_is_not_logged(
     await asyncio.sleep(0)
 
     assert reported == []
+
+
+@pytest.mark.asyncio
+async def test_kill_during_inflight_connect_does_not_resurrect_sandbox(
+    server, monkeypatch
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    fake, state = server
+    release = asyncio.Event()
+    entered = asyncio.Event()
+    created_sandboxes: list[_FakeSandbox] = []
+
+    class _MetricsSandbox(_FakeSandbox):
+        async def get_metrics(self):
+            return "metrics"
+
+    class _FakeServerSandboxModule:
+        @staticmethod
+        async def connect(sandbox_id, connection_config=None, **kwargs):
+            entered.set()
+            await release.wait()
+            sbx = _MetricsSandbox(sandbox_id)
+            created_sandboxes.append(sbx)
+            return sbx
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeServerSandboxModule)
+
+    inflight = asyncio.create_task(
+        fake.tools["sandbox_get_metrics"]("sbx-kill-race", connect_if_missing=True)
+    )
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    await fake.tools["sandbox_kill"]("sbx-kill-race")
+    release.set()
+
+    with pytest.raises(ToolError, match="killed while connection was in progress"):
+        await inflight
+
+    assert "sbx-kill-race" not in state.sandboxes
+    assert created_sandboxes[0].closed is True

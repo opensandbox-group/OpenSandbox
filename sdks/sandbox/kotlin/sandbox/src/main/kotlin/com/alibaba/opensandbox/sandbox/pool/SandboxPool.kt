@@ -329,6 +329,7 @@ class SandboxPool internal constructor(
      * @throws PoolAcquireFailedException when the effective policy throws and an idle candidate was attempted.
      * @throws SandboxException for lifecycle create/connect/renew errors.
      */
+    @JvmOverloads
     fun acquire(
         sandboxTimeout: Duration? = null,
         policy: AcquirePolicy = AcquirePolicy.DIRECT_CREATE,
@@ -717,6 +718,7 @@ class SandboxPool internal constructor(
      * acquire() is rejected while pool is not RUNNING. If [graceful] is false, stops immediately.
      */
     @Synchronized
+    @JvmOverloads
     fun shutdown(graceful: Boolean = true) {
         if (lifecycleState.get() == LifecycleState.STOPPED) return
         val run = currentRun
@@ -2372,6 +2374,7 @@ class SandboxPool internal constructor(
         releasePrimaryLockBestEffort(run)
     }
 
+    @Synchronized
     private fun stopAfterNamespaceDestroyed() {
         if (!lifecycleState.compareAndSet(LifecycleState.RUNNING, LifecycleState.STOPPED)) return
         val run = currentRun

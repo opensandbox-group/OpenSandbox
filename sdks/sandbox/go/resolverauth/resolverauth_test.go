@@ -369,3 +369,24 @@ func TestParsePublicECP521JWKAndJWKSValidation(t *testing.T) {
 		}
 	}
 }
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestNewJWKSClient_ToleratesWrappedDefaultTransport(t *testing.T) {
+	orig := http.DefaultTransport
+	http.DefaultTransport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return orig.RoundTrip(r)
+	})
+	defer func() { http.DefaultTransport = orig }()
+
+	client, err := NewJWKSClient(ClientOptions{
+		JWKSBase:         "https://example.com/.well-known",
+		ExpectedAudience: "https://resolver.example.com",
+	})
+	if err != nil {
+		t.Fatalf("NewJWKSClient failed with wrapped http.DefaultTransport: %v", err)
+	}
+	_ = client.Close()
+}

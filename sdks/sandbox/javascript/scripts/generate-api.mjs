@@ -155,9 +155,9 @@ function relaxDefaultedProperties(filePath) {
   const body = readFileSync(filePath, "utf8");
   const replacements = [
     // IdlePolicy.wakeOnAccess (spec: optional, default true).
-    [/^(\s*)wakeOnAccess: boolean;$/m, "$1wakeOnAccess?: boolean;"],
+    [/(IdlePolicy:\s*\{[\s\S]*?\n)(\s*)wakeOnAccess: boolean;(\n[\s\S]*?\n\s*\};)/m, "$1$2wakeOnAccess?: boolean;$3"],
     // ActivityProbe.timeoutSeconds (spec: optional, default 2).
-    [/^(\s*)timeoutSeconds: number;$/m, "$1timeoutSeconds?: number;"],
+    [/(ActivityProbe:\s*\{[\s\S]*?\n)(\s*)timeoutSeconds: number;(\n[\s\S]*?\n\s*\};)/m, "$1$2timeoutSeconds?: number;$3"],
   ];
   let updated = body;
   for (const [pattern, replacement] of replacements) {

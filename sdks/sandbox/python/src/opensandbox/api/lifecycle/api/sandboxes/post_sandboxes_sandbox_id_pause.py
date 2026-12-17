@@ -29,7 +29,6 @@ from ...types import Response
 def _get_kwargs(
     sandbox_id: str,
 ) -> dict[str, Any]:
-
     _kwargs: dict[str, Any] = {
         "method": "post",
         "url": "/sandboxes/{sandbox_id}/pause".format(
@@ -84,6 +83,14 @@ def _parse_response(*, client: AuthenticatedClient | Client, response: httpx.Res
             return None
 
         return response_500
+
+    if response.status_code == 503:
+        try:
+            response_503 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
+
+        return response_503
 
     if client.raise_on_unexpected_status:
         raise errors.UnexpectedStatus(response.status_code, response.content)

@@ -283,11 +283,15 @@ class FilesystemAdapterSync(FilesystemSync):
                     response, f"Stream file {path}"
                 )
 
-            return create_read_bytes_response(
-                response,
-                iter_response_bytes(response, chunk_size),
-                line_based=offset is not None or limit is not None,
-            )
+            try:
+                return create_read_bytes_response(
+                    response,
+                    iter_response_bytes(response, chunk_size),
+                    line_based=offset is not None or limit is not None,
+                )
+            except BaseException:
+                response.close()
+                raise
         except Exception as e:
             logger.debug(f"Failed to stream file {path}", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
@@ -357,6 +361,7 @@ class FilesystemAdapterSync(FilesystemSync):
                         "File stream must be binary (opened with 'rb'). Text streams are not supported."
                     )
                 content = entry.data
+                _rewind_seekable_stream(content)
                 content_type = "application/octet-stream"
             else:
                 raise InvalidArgumentException(

@@ -99,8 +99,8 @@ Kotlin sandbox SDK:
 
 ```bash
 cd sdks/sandbox/kotlin
-./gradlew :sandbox-api:generateLifecycleApi :sandbox-api:generateExecdApi :sandbox-api:generateEgressApi
-./gradlew spotlessApply :sandbox:test :code-interpreter:test
+./gradlew :sandbox-api:generateSandboxLifecycleApi :sandbox-api:generateExecdApi :sandbox-api:generateEgressApi :sandbox-api:generateDiagnosticApi
+./gradlew spotlessApply :sandbox:test :code-interpreter:test :sandbox-pool-redis:test
 ```
 
 Go sandbox SDK:

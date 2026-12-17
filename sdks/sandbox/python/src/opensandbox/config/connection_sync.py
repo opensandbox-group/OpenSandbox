@@ -139,7 +139,13 @@ class ConnectionConfigSync(BaseModel):
     _API_VERSION = "v1"
 
     def model_post_init(self, __context: object) -> None:
-        self._owns_transport = "transport" not in self.model_fields_set
+        self._owns_transport = self.transport is None
+        if "protocol" not in self.model_fields_set:
+            from opensandbox.config.connection import _infer_protocol_from_domain
+
+            inferred = _infer_protocol_from_domain(self.get_domain())
+            if inferred is not None:
+                self.protocol = inferred
         # Best-effort: attach the SDK host's own IP (see async ConnectionConfig).
         from opensandbox.config import client_ip
 
@@ -249,6 +255,9 @@ class ConnectionConfigSync(BaseModel):
         version_suffix = f"/{self._API_VERSION}"
         if domain.endswith(version_suffix):
             domain = domain[: -len(version_suffix)]
-        if domain.startswith("http://") or domain.startswith("https://"):
-            return f"{domain}/{self._API_VERSION}"
+        lowered = domain.lower()
+        if lowered.startswith("http://") or lowered.startswith("https://"):
+            scheme_end = domain.index("://")
+            normalized = f"{domain[:scheme_end].lower()}{domain[scheme_end:]}"
+            return f"{normalized}/{self._API_VERSION}"
         return f"{self.protocol}://{domain}/{self._API_VERSION}"
