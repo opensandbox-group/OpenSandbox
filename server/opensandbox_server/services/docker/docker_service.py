@@ -1202,7 +1202,18 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
 
         if expires_at is not None:
             with self._sandbox_lifecycle_lock(sandbox_id):
-                self._schedule_expiration(sandbox_id, expires_at)
+                try:
+                    self._schedule_expiration(sandbox_id, expires_at)
+                except Exception:
+                    # The container is running, but the caller has no sandbox ID yet.
+                    try:
+                        self._delete_sandbox_locked(sandbox_id)
+                    except Exception as cleanup_exc:  # noqa: BLE001
+                        logger.warning(
+                            f"sandbox={sandbox_id} | failed to roll back create "
+                            f"after expiration scheduling failed: {cleanup_exc}"
+                        )
+                    raise
 
         effective_platform = self._resolve_platform_for_container(created_container, labels)
         return CreateSandboxResponse(
