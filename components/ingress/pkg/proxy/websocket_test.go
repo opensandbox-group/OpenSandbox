@@ -560,3 +560,134 @@ func Test_WebSocketProxy_BackendHandshakeStripsWakeMarker(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
 	assert.Empty(t, resp.Header.Get(WakeMarkerHeader), "the gateway-owned wake marker must be stripped")
 }
+
+func Test_WebSocketProxy_ShutdownSendsGoingAwayAndDrains(t *testing.T) {
+	backendClosed := make(chan websocket.StatusCode, 1)
+	backendMux := http.NewServeMux()
+	backendMux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		for {
+			msgType, data, readErr := conn.Read(r.Context())
+			if readErr != nil {
+				backendClosed <- websocket.CloseStatus(readErr)
+				return
+			}
+			if writeErr := conn.Write(r.Context(), msgType, data); writeErr != nil {
+				backendClosed <- websocket.CloseStatus(writeErr)
+				return
+			}
+		}
+	})
+
+	backendSrv := httptest.NewServer(backendMux)
+	t.Cleanup(backendSrv.Close)
+	_, portStr, err := net.SplitHostPort(strings.TrimPrefix(backendSrv.URL, "http://"))
+	require.NoError(t, err)
+
+	provider := &mockProvider{endpoints: map[string]string{"test-sandbox": "127.0.0.1"}}
+	p := NewProxy(provider, ModeHeader, nil, nil, nil)
+	proxySrv := httptest.NewServer(p)
+	t.Cleanup(proxySrv.Close)
+	proxyURL := "ws" + strings.TrimPrefix(proxySrv.URL, "http")
+
+	h := http.Header{}
+	h.Set(SandboxIngress, "test-sandbox-"+portStr)
+	clientConn, _, err := websocket.Dial(context.Background(), proxyURL+"/ws", &websocket.DialOptions{HTTPHeader: h})
+	require.NoError(t, err)
+	defer func() { _ = clientConn.CloseNow() }()
+
+	// Exchange one message so the bidirectional relay is definitely established.
+	require.NoError(t, clientConn.Write(context.Background(), websocket.MessageText, []byte("ping")))
+	_, echoed, err := clientConn.Read(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "ping", string(echoed))
+
+	clientClosed := make(chan websocket.StatusCode, 1)
+	go func() {
+		_, _, readErr := clientConn.Read(context.Background())
+		clientClosed <- websocket.CloseStatus(readErr)
+	}()
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, p.Shutdown(shutdownCtx))
+
+	select {
+	case code := <-clientClosed:
+		assert.Equal(t, websocket.StatusGoingAway, code, "client must receive 1001 GoingAway during shutdown")
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for client close frame")
+	}
+
+	select {
+	case code := <-backendClosed:
+		assert.Equal(t, websocket.StatusGoingAway, code, "backend must receive 1001 GoingAway during shutdown")
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for backend close frame")
+	}
+
+	// New WebSocket upgrades after shutdown starts must be rejected with 503.
+	rejectedConn, resp, dialErr := websocket.Dial(context.Background(), proxyURL+"/ws", &websocket.DialOptions{HTTPHeader: h})
+	require.Error(t, dialErr)
+	if rejectedConn != nil {
+		_ = rejectedConn.CloseNow()
+	}
+	require.NotNil(t, resp)
+	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+	assert.True(t, resp.Close, "503 rejection during shutdown should signal connection close")
+}
+
+func Test_WebSocketProxy_ShutdownBoundsUnresponsivePeer(t *testing.T) {
+	backendMux := http.NewServeMux()
+	backendMux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		for {
+			msgType, data, readErr := conn.Read(r.Context())
+			if readErr != nil {
+				return
+			}
+			if writeErr := conn.Write(r.Context(), msgType, data); writeErr != nil {
+				return
+			}
+		}
+	})
+
+	backendSrv := httptest.NewServer(backendMux)
+	t.Cleanup(backendSrv.Close)
+	_, portStr, err := net.SplitHostPort(strings.TrimPrefix(backendSrv.URL, "http://"))
+	require.NoError(t, err)
+
+	provider := &mockProvider{endpoints: map[string]string{"test-sandbox": "127.0.0.1"}}
+	p := NewProxy(provider, ModeHeader, nil, nil, nil)
+	p.wsSessions.handshakeTimeout = 100 * time.Millisecond
+	proxySrv := httptest.NewServer(p)
+	t.Cleanup(proxySrv.Close)
+	proxyURL := "ws" + strings.TrimPrefix(proxySrv.URL, "http")
+
+	h := http.Header{}
+	h.Set(SandboxIngress, "test-sandbox-"+portStr)
+	clientConn, _, err := websocket.Dial(context.Background(), proxyURL+"/ws", &websocket.DialOptions{HTTPHeader: h})
+	require.NoError(t, err)
+	defer func() { _ = clientConn.CloseNow() }()
+
+	// Exchange one message, then deliberately stop reading on clientConn so it
+	// never responds to the proxy's 1001 GoingAway close frame.
+	require.NoError(t, clientConn.Write(context.Background(), websocket.MessageText, []byte("ping")))
+	_, echoed, err := clientConn.Read(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "ping", string(echoed))
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	require.NoError(t, p.Shutdown(shutdownCtx))
+	assert.Less(t, time.Since(start), 1500*time.Millisecond, "shutdown must bound unresponsive WebSocket peers via handshakeTimeout")
+}

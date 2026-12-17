@@ -22,6 +22,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	slogger "github.com/alibaba/opensandbox/internal/logger"
@@ -34,7 +36,129 @@ const (
 
 	// Bound full-message allocations while allowing terminal and Jupyter payloads.
 	defaultWebSocketMessageSizeLimit int64 = 64 << 20
+
+	wsCloseHandshakeTimeout = 5 * time.Second
+	wsShutdownCloseReason   = "server shutting down"
 )
+
+type wsSession struct {
+	client      *websocket.Conn
+	backend     *websocket.Conn
+	cancelRelay context.CancelFunc
+	done        chan struct{}
+	closing     atomic.Bool
+}
+
+func (s *wsSession) gracefulClose(ctx context.Context, handshakeTimeout time.Duration) {
+	if !s.closing.CompareAndSwap(false, true) {
+		return
+	}
+	if handshakeTimeout <= 0 {
+		handshakeTimeout = wsCloseHandshakeTimeout
+	}
+	closeCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
+
+	// Send 1001 GoingAway to both peers concurrently so clients can reconnect promptly.
+	go func() { _ = s.client.Close(websocket.StatusGoingAway, wsShutdownCloseReason) }()
+	go func() { _ = s.backend.Close(websocket.StatusGoingAway, wsShutdownCloseReason) }()
+
+	select {
+	case <-s.done:
+		return
+	case <-closeCtx.Done():
+		// Cancel active reads to tear down the underlying connections when a peer
+		// ignores the close frame or the shutdown deadline expires first.
+		s.cancelRelay()
+		go func() { _ = s.client.CloseNow() }()
+		go func() { _ = s.backend.CloseNow() }()
+	}
+}
+
+func (s *wsSession) isClosing() bool {
+	return s != nil && s.closing.Load()
+}
+
+type wsSessionRegistry struct {
+	mu               sync.Mutex
+	draining         bool
+	sessions         map[*wsSession]struct{}
+	wg               sync.WaitGroup
+	handshakeTimeout time.Duration
+}
+
+func newWSSessionRegistry() *wsSessionRegistry {
+	return &wsSessionRegistry{
+		sessions:         make(map[*wsSession]struct{}),
+		handshakeTimeout: wsCloseHandshakeTimeout,
+	}
+}
+
+func (r *wsSessionRegistry) isDraining() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.draining
+}
+
+func (r *wsSessionRegistry) register(s *wsSession) bool {
+	if r == nil {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.draining {
+		return false
+	}
+	r.sessions[s] = struct{}{}
+	r.wg.Add(1)
+	return true
+}
+
+func (r *wsSessionRegistry) unregister(s *wsSession) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if _, ok := r.sessions[s]; ok {
+		delete(r.sessions, s)
+		r.wg.Done()
+	}
+	r.mu.Unlock()
+}
+
+func (r *wsSessionRegistry) shutdown(ctx context.Context) error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	r.draining = true
+	active := make([]*wsSession, 0, len(r.sessions))
+	for s := range r.sessions {
+		active = append(active, s)
+	}
+	handshakeTimeout := r.handshakeTimeout
+	r.mu.Unlock()
+
+	for _, s := range active {
+		go s.gracefulClose(ctx, handshakeTimeout)
+	}
+
+	allDone := make(chan struct{})
+	go func() {
+		r.wg.Wait()
+		close(allDone)
+	}()
+
+	select {
+	case <-allDone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
 type webSocketProxy struct {
 	responseObserver func(*http.Response)
@@ -49,6 +173,8 @@ type webSocketProxy struct {
 
 	// messageSizeLimit bounds one complete message in either direction.
 	messageSizeLimit int64
+
+	sessions *wsSessionRegistry
 }
 
 func newWebSocketProxy(target *url.URL, responseObserver func(*http.Response)) *webSocketProxy {
@@ -70,6 +196,12 @@ func newWebSocketProxy(target *url.URL, responseObserver func(*http.Response)) *
 func (w *webSocketProxy) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	if w.backend == nil {
 		http.Error(rw, "WebSocketProxy: backend is not defined", http.StatusInternalServerError)
+		return
+	}
+
+	if w.sessions.isDraining() {
+		rw.Header().Set("Connection", "close")
+		http.Error(rw, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 		return
 	}
 
@@ -121,6 +253,13 @@ func (w *webSocketProxy) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		rw.Header()[k] = vs
 	}
 
+	// Reject upgrades before hijacking if shutdown began during the backend dial.
+	if w.sessions.isDraining() {
+		rw.Header().Set("Connection", "close")
+		http.Error(rw, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
+
 	clientConn, acceptErr := websocket.Accept(rw, r, &websocket.AcceptOptions{
 		Subprotocols: []string{backendConn.Subprotocol()},
 		// Host and Origin may differ; the fronting gateway must enforce origin policy.
@@ -133,7 +272,30 @@ func (w *webSocketProxy) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	defer func() { _ = clientConn.CloseNow() }()
 	clientConn.SetReadLimit(messageSizeLimit)
 
-	err := relayFrames(r.Context(), clientConn, backendConn)
+	relayCtx, cancelRelay := context.WithCancel(r.Context())
+	defer cancelRelay()
+
+	session := &wsSession{
+		client:      clientConn,
+		backend:     backendConn,
+		cancelRelay: cancelRelay,
+		done:        make(chan struct{}),
+	}
+	if !w.sessions.register(session) {
+		// Shutdown raced with Accept; close gracefully with 1001 GoingAway immediately.
+		_ = clientConn.Close(websocket.StatusGoingAway, wsShutdownCloseReason)
+		_ = backendConn.Close(websocket.StatusGoingAway, wsShutdownCloseReason)
+		if w.outcomeObserver != nil {
+			w.outcomeObserver("upstream_response")
+		}
+		return
+	}
+	defer func() {
+		close(session.done)
+		w.sessions.unregister(session)
+	}()
+
+	err := relayFrames(relayCtx, clientConn, backendConn, session)
 	if w.outcomeObserver != nil {
 		outcome := "upstream_response"
 		if err != nil {
@@ -224,7 +386,7 @@ func buildBackendRequestHeader(r *http.Request) http.Header {
 	return requestHeader
 }
 
-func relayFrames(ctx context.Context, client, backend *websocket.Conn) error {
+func relayFrames(ctx context.Context, client, backend *websocket.Conn, session *wsSession) error {
 	errCh := make(chan error, 2)
 	go func() { errCh <- copyMessages(ctx, client, backend) }()
 	go func() { errCh <- copyMessages(ctx, backend, client) }()
@@ -235,6 +397,9 @@ func relayFrames(ctx context.Context, client, backend *websocket.Conn) error {
 	_ = backend.CloseNow()
 	<-errCh
 
+	if session.isClosing() {
+		return nil
+	}
 	if firstErr != nil && !isBenignCloseError(firstErr) {
 		Logger.With(slogger.Field{Key: "error", Value: firstErr}).Warnf("WebSocketProxy: relay ended with error")
 		return firstErr
