@@ -345,12 +345,14 @@ class CommandsAdapterSync(CommandsSync):
         if not (command and command.strip()):
             raise InvalidArgumentException("command cannot be empty")
 
+        from urllib.parse import quote
+
         timeout_ms = _resolve_run_in_session_timeout(timeout)
         body = _build_run_in_session_request_body(
             command, working_directory, timeout_ms
         )
         url = self._get_execd_url(
-            self.RUN_IN_SESSION_PATH.format(session_id=session_id)
+            self.RUN_IN_SESSION_PATH.format(session_id=quote(session_id, safe=""))
         )
         try:
             execution = self._execute_streaming_request(

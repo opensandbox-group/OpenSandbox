@@ -218,13 +218,15 @@ type HardeningStatus struct {
 
 // IsolatedCapabilities reports isolation capabilities.
 type IsolatedCapabilities struct {
-	Available        bool             `json:"available"`
-	Isolator         string           `json:"isolator,omitempty"`
-	Version          string           `json:"version,omitempty"`
-	Message          string           `json:"message,omitempty"`
-	SetprivAvailable bool             `json:"setpriv_available"`
-	UsernsAvailable  bool             `json:"userns_available"`
-	Hardening        *HardeningStatus `json:"hardening,omitempty"`
+	Available           bool             `json:"available"`
+	Isolator            string           `json:"isolator,omitempty"`
+	Version             string           `json:"version,omitempty"`
+	Message             string           `json:"message,omitempty"`
+	SetprivAvailable    bool             `json:"setpriv_available"`
+	SetprivNetAvailable bool             `json:"setpriv_net_available"`
+	UsernsAvailable     bool             `json:"userns_available"`
+	UsernsNetAvailable  bool             `json:"userns_net_available"`
+	Hardening           *HardeningStatus `json:"hardening,omitempty"`
 }
 
 // IsolatedCreate creates an isolated bash session.

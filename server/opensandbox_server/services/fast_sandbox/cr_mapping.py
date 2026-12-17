@@ -60,7 +60,7 @@ def sandbox_from_cr(cr: dict) -> Sandbox:
     return Sandbox(
         id=metadata["name"],
         image=ImageSpec(uri=spec["image"], auth=None),
-        snapshotId=None,
+        snapshot_id=None,
         platform=None,
         allocation=None,
         entrypoint=list(spec.get("command") or []) + list(spec.get("args") or []),
@@ -70,13 +70,13 @@ def sandbox_from_cr(cr: dict) -> Sandbox:
             if key.startswith(METADATA_PREFIX)
         },
         extensions={"poolRef": spec["poolRef"]},
-        createdAt=metadata["creationTimestamp"],
-        expiresAt=spec.get("expireTime"),
+        created_at=metadata["creationTimestamp"],
+        expires_at=spec.get("expireTime"),
         status=SandboxStatus(
             state=state,
             reason=condition.get("reason") or map_reason(info),
             message=condition.get("message") or runtime.get("message"),
-            lastTransitionAt=condition.get("lastTransitionTime")
+            last_transition_at=condition.get("lastTransitionTime")
             or runtime.get("lastTransitionTime"),
         ),
     )

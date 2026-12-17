@@ -667,15 +667,21 @@ export class SandboxPool {
 
   private async reconcile(): Promise<void> {
     const { poolName, ownerId, primaryLockTtlSeconds, stateStore } = this.options;
+    const generation = this.runGeneration;
+    const isCurrentRun = (): boolean =>
+      this.lifecycleState === PoolLifecycleState.RUNNING && generation === this.runGeneration;
+
     const destroyState = await stateStore.getDestroyState(poolName);
     if (destroyState !== PoolDestroyState.ACTIVE) {
       await this.stopAfterNamespaceDestroyed(destroyState);
       return;
     }
+    if (!isCurrentRun()) return;
     if (!(await stateStore.tryAcquirePrimaryLock(poolName, ownerId, primaryLockTtlSeconds))) {
       this.markPrimaryLost();
       return;
     }
+    if (!isCurrentRun()) return;
     this.markPrimaryAcquired();
 
     const reaped = await stateStore.reapExpiredIdleWithMinTtl(
@@ -683,25 +689,28 @@ export class SandboxPool {
       new Date(),
       this.options.acquireMinRemainingTtlSeconds,
     );
+    if (!isCurrentRun()) return;
     await this.killSandboxIds(reaped.discardedAliveSandboxIds);
+    if (!isCurrentRun()) return;
 
     const maxIdle = (await stateStore.getMaxIdle(poolName)) ?? this.options.maxIdle;
     let idleCount = (await stateStore.snapshotCounters(poolName)).idleCount;
-    while (idleCount > maxIdle) {
+    while (idleCount > maxIdle && isCurrentRun()) {
       const sandboxId = await stateStore.tryTakeIdle(poolName);
       if (!sandboxId) break;
       await this.killSandboxId(sandboxId);
       idleCount -= 1;
     }
+    if (!isCurrentRun()) return;
 
-    const warmingCount = [...this.warmupTasks.values()].filter((value) => value === this.runGeneration).length;
+    const warmingCount = [...this.warmupTasks.values()].filter((value) => value === generation).length;
     const deficit = Math.max(0, maxIdle - idleCount - warmingCount);
     const createCount = Math.min(deficit, this.options.warmupCreateQps);
-    const generation = this.runGeneration;
     const leaderEpoch = this.leaderEpoch;
     const signal = this.abortController?.signal;
     const postCreateSemaphore = this.postCreateSemaphore;
     for (let index = 0; index < createCount; index += 1) {
+      if (!isCurrentRun()) break;
       const taskAbortController = new AbortController();
       const unsubscribeAbort = subscribeAbort(
         signal,
@@ -721,8 +730,11 @@ export class SandboxPool {
           taskAbortController.signal,
         ),
       )
-        .then(() => this.recordSuccess())
+        .then(() => {
+          if (isCurrentRun()) this.recordSuccess();
+        })
         .catch((error: unknown) => {
+          if (!isCurrentRun()) return;
           this.recordFailure(error);
           this.options.logger?.warn?.("pool warmup sandbox creation failed", { poolName, error });
         })

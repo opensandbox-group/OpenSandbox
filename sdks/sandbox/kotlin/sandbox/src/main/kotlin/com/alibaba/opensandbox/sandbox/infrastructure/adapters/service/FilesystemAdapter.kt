@@ -76,6 +76,7 @@ internal class FilesystemAdapter(
     }
 
     private val logger = LoggerFactory.getLogger(FilesystemAdapter::class.java)
+    private val execdBaseUrl = httpClientProvider.config.resolveEndpointBaseUrl(execdEndpoint.endpoint)
     private val unscopedEndpoint =
         execdEndpoint.endpoint
             .substringBefore("/v1/filesystem/")
@@ -83,7 +84,7 @@ internal class FilesystemAdapter(
             .removeSuffix("/v1/filesystem")
     private val api =
         FilesystemApi(
-            "${httpClientProvider.config.protocol}://${execdEndpoint.endpoint}",
+            execdBaseUrl,
             httpClientProvider.httpClient.newBuilder()
                 .addInterceptor { chain ->
                     val requestBuilder = chain.request().newBuilder()
@@ -251,6 +252,8 @@ internal class FilesystemAdapter(
 
                                 override fun contentLength() = -1L
 
+                                override fun isOneShot() = true
+
                                 override fun writeTo(sink: BufferedSink) {
                                     data.source().use { source -> sink.writeAll(source) }
                                 }
@@ -263,7 +266,7 @@ internal class FilesystemAdapter(
 
             val request =
                 Request.Builder()
-                    .url("${httpClientProvider.config.protocol}://${execdEndpoint.endpoint}$FILESYSTEM_UPLOAD_PATH")
+                    .url("$execdBaseUrl$FILESYSTEM_UPLOAD_PATH")
                     .headers(execdEndpoint.headers.toHeaders())
                     .post(builder.build())
                     .build()
@@ -465,7 +468,7 @@ internal class FilesystemAdapter(
         offset: Int? = null,
         limit: Int? = null,
     ): Request {
-        val baseUrlString = "${httpClientProvider.config.protocol}://${execdEndpoint.endpoint}$FILESYSTEM_DOWNLOAD_PATH"
+        val baseUrlString = "$execdBaseUrl$FILESYSTEM_DOWNLOAD_PATH"
         val urlBuilder =
             baseUrlString.toHttpUrl()
                 .newBuilder()

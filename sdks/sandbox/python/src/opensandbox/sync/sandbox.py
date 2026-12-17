@@ -776,7 +776,12 @@ class SandboxSync:
             created_services.append(sandbox_service)
             response = create_call(sandbox_service)
             sandbox_id = response.id
-            budget = ReadinessBudget(ready_timeout, health_check_polling_interval)
+            budget_interval = (
+                timedelta(milliseconds=200)
+                if skip_health_check and health_check_polling_interval < timedelta(0)
+                else health_check_polling_interval
+            )
+            budget = ReadinessBudget(ready_timeout, budget_interval)
             if origin == SandboxOrigin.TEMPLATE:
                 # Template-backed (fsb) sandboxes have no sandbox-side egress
                 # sidecar: policy operations go through the lifecycle control
@@ -794,17 +799,11 @@ class SandboxSync:
                         response.id, DEFAULT_EXECD_PORT, config.use_server_proxy
                     )
                 )
-                egress_endpoint = budget.endpoint_sync(
-                    lambda: sandbox_service.get_sandbox_endpoint(
-                        response.id, DEFAULT_EGRESS_PORT, config.use_server_proxy
-                    )
-                )
                 # The server is authoritative about the runtime backing: for
                 # fsb- prefixed sandboxes it reports `template` even when the
                 # create used a snapshotId (a restore boots the template's
                 # published artifact set). Such sandboxes have no sidecar,
-                # so the egress service is swapped for the control-plane
-                # adapter and the fetched sidecar endpoint goes unused.
+                # so avoid fetching the egress sidecar port.
                 origin = execd_endpoint.origin or origin
                 if origin == SandboxOrigin.TEMPLATE:
                     logger.info(
@@ -814,6 +813,11 @@ class SandboxSync:
                     )
                     egress_service = factory.create_network_policy_service(response.id)
                 else:
+                    egress_endpoint = budget.endpoint_sync(
+                        lambda: sandbox_service.get_sandbox_endpoint(
+                            response.id, DEFAULT_EGRESS_PORT, config.use_server_proxy
+                        )
+                    )
                     egress_service = factory.create_egress_service(egress_endpoint)
                 created_services.append(egress_service)
 
@@ -907,7 +911,7 @@ class SandboxSync:
             InvalidArgumentException: if required configuration is missing
             SandboxException: if sandbox connection fails
         """
-        if not sandbox_id:
+        if not sandbox_id or not str(sandbox_id).strip():
             raise InvalidArgumentException("Sandbox ID must be specified")
         sandbox_id = str(sandbox_id)
 
@@ -998,7 +1002,7 @@ class SandboxSync:
             health_check_polling_interval: Polling interval used while waiting for readiness/health.
             skip_health_check: Skip health checks; endpoint publication is still awaited.
         """
-        if not sandbox_id:
+        if not sandbox_id or not str(sandbox_id).strip():
             raise InvalidArgumentException("Sandbox ID must be specified")
 
         sandbox_id = str(sandbox_id)

@@ -69,11 +69,6 @@ def isolated_cli() -> Iterator[click.Group]:
         cli.commands.update(original)
 
 
-@pytest.fixture()
-def runner() -> CliRunner:
-    return CliRunner()
-
-
 class TestPluginLoading:
     def test_group_is_registered_and_listed(
         self, runner: CliRunner, isolated_cli: click.Group
