@@ -19,6 +19,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -30,9 +31,12 @@ const fastPathDialTimeout = 5 * time.Second
 type fastPathDialConfigKey struct{}
 
 type fastPathDialConfig struct {
-	timeout  time.Duration
-	onError  func(error)
-	notified atomic.Bool
+	timeout       time.Duration
+	onError       func(error)
+	notified      atomic.Bool
+	dialSucceeded atomic.Bool
+	dialErrMu     sync.Mutex
+	dialErr       error
 }
 
 func withFastPathDialConfig(ctx context.Context, config *fastPathDialConfig) context.Context {
@@ -57,6 +61,29 @@ func (config *fastPathDialConfig) alreadyNotified() bool {
 	return config != nil && config.notified.Load()
 }
 
+func (config *fastPathDialConfig) recordDialError(err error) {
+	if config == nil || err == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	config.dialErrMu.Lock()
+	if config.dialErr == nil {
+		config.dialErr = err
+	}
+	config.dialErrMu.Unlock()
+}
+
+// isPreConnectDialFailure reports whether TCP dial failed without any upstream
+// connection being established for this request attempt.
+func (config *fastPathDialConfig) isPreConnectDialFailure() bool {
+	if config == nil || config.dialSucceeded.Load() {
+		return false
+	}
+	config.dialErrMu.Lock()
+	err := config.dialErr
+	config.dialErrMu.Unlock()
+	return err != nil
+}
+
 func wrapFastPathDialContext(next func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		config := fastPathDialConfigFromContext(ctx)
@@ -66,7 +93,12 @@ func wrapFastPathDialContext(next func(context.Context, string, string) (net.Con
 		dialCtx, cancel := context.WithTimeout(ctx, config.timeout)
 		defer cancel()
 		conn, err := next(dialCtx, network, address)
-		config.notify(err)
+		if err == nil {
+			config.dialSucceeded.Store(true)
+		} else {
+			config.recordDialError(err)
+			config.notify(err)
+		}
 		return conn, err
 	}
 }

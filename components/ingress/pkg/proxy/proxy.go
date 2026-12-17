@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	slogger "github.com/alibaba/opensandbox/internal/logger"
@@ -267,15 +268,41 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 		slogger.Field{Key: "method", Value: r.Method},
 	).Infof("ingress requested")
 
-	// A cached route may be paused between resolution and forwarding.
+	// A cached route may be paused or migrated between resolution and forwarding.
+	isWS := p.isWebSocketRequest(r)
 	var replay *wakeReplay
-	if p.waker != nil && host.routeKind == sandbox.RouteKindFastSandbox && !p.isWebSocketRequest(r) {
+	if p.waker != nil && host.routeKind == sandbox.RouteKindFastSandbox && !isWS {
 		replay = newWakeReplay(p, sw, host, r, target)
 	}
-	if replay != nil {
-		p.serve(replay, r, target, host.info, sw.setOutcome, replay.observeStale()) //nolint:bodyclose // httputil.ReverseProxy owns response bodies.
-	} else {
-		p.serve(sw, r, target, host.info, sw.setOutcome) //nolint:bodyclose // httputil.ReverseProxy owns response bodies.
+	var dialRetryErr error
+	var bodyTracker *bodyReadTracker
+	var interceptDialRetry func(*http.Request, error) bool
+	if host.routeKind == sandbox.RouteKindFastSandbox && host.info != nil && host.info.FromCache {
+		if !isWS && r.Body != nil && r.Body != http.NoBody {
+			bodyTracker = &bodyReadTracker{ReadCloser: r.Body}
+			r.Body = bodyTracker
+		}
+		interceptDialRetry = func(req *http.Request, err error) bool {
+			config := fastPathDialConfigFromContext(req.Context())
+			if !config.isPreConnectDialFailure() || sw.written || req.Context().Err() != nil {
+				return false
+			}
+			if bodyTracker != nil && bodyTracker.didRead.Load() {
+				return false
+			}
+			dialRetryErr = err
+			return true
+		}
+	}
+	p.serveAttempt(sw, replay, r, target, host.info, interceptDialRetry)
+	if bodyTracker != nil {
+		r.Body = bodyTracker.ReadCloser
+	}
+
+	if dialRetryErr != nil {
+		if !p.retryAfterPreConnectDialError(sw, replay, r, host, target, originalURL, originalHost, targetURL, isWS, dialRetryErr) {
+			return
+		}
 	}
 
 	if replay == nil || !replay.intercepted.Load() {
@@ -302,6 +329,7 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 		writeIngressError(sw, r, err, providerErrHTTPStatus(err))
 		return
 	}
+	clearUpstreamHeaders(r.Header, host.info)
 	host.info = endpoint
 	targetURL, code, err = p.resolveRealHost(host, r.URL)
 	if err != nil {
@@ -310,7 +338,142 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 		return
 	}
 	p.applyUpstreamRequest(r, host, targetURL)
-	p.serve(sw, r, target, host.info, sw.setOutcome)
+	p.serve(sw, r, target, host.info, sw.setOutcome, nil)
+}
+
+type bodyReadTracker struct {
+	io.ReadCloser
+	didRead atomic.Bool
+}
+
+func (b *bodyReadTracker) Read(p []byte) (int, error) {
+	b.didRead.Store(true)
+	return b.ReadCloser.Read(p)
+}
+
+func clearUpstreamHeaders(header http.Header, info *sandbox.EndpointInfo) {
+	if info == nil {
+		return
+	}
+	for name := range info.UpstreamHeaders {
+		header.Del(name)
+	}
+}
+
+// sameDialAuthority reports whether two endpoints dial the same scheme+host.
+// Refreshing credentials for the same unreachable host cannot recover a TCP dial failure.
+func sameDialAuthority(a, b *sandbox.EndpointInfo) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.UpstreamURL != "" || b.UpstreamURL != "" {
+		ua, errA := url.Parse(a.UpstreamURL)
+		ub, errB := url.Parse(b.UpstreamURL)
+		if errA != nil || errB != nil {
+			return a.UpstreamURL == b.UpstreamURL
+		}
+		return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
+	}
+	return a.Endpoint == b.Endpoint
+}
+
+func (p *Proxy) serveAttempt(sw *statusCapturingResponseWriter, replay *wakeReplay, r *http.Request, target sandbox.EndpointTarget, expected *sandbox.EndpointInfo, interceptDialRetry func(*http.Request, error) bool) {
+	if replay != nil {
+		p.serve(replay, r, target, expected, sw.setOutcome, interceptDialRetry, replay.observeStale()) //nolint:bodyclose // httputil.ReverseProxy owns response bodies.
+		return
+	}
+	p.serve(sw, r, target, expected, sw.setOutcome, interceptDialRetry) //nolint:bodyclose // httputil.ReverseProxy owns response bodies.
+}
+
+// retryAfterPreConnectDialError invalidates a stale cached FastPath route and
+// retries the upstream forward at most once when re-resolution yields a fresh
+// dial authority (or wakes a paused sandbox). Returns true when a retry attempt
+// was executed.
+func (p *Proxy) retryAfterPreConnectDialError(
+	sw *statusCapturingResponseWriter,
+	replay *wakeReplay,
+	r *http.Request,
+	host *sandboxHost,
+	target sandbox.EndpointTarget,
+	originalURL url.URL,
+	originalHost string,
+	failedURL *url.URL,
+	isWS bool,
+	dialErr error,
+) bool {
+	p.invalidateRoute(target, host.info)
+
+	woke := false
+	endpoint, err := p.resolveEndpoint(r.Context(), target)
+	if err != nil && p.waker != nil && errors.Is(err, sandbox.ErrSandboxNotReady) {
+		if wakeErr := p.waker.Wake(r.Context(), target); wakeErr == nil {
+			woke = true
+			endpoint, err = p.resolveEndpoint(r.Context(), target)
+		} else {
+			sw.outcome = "wake_error"
+			if errors.Is(wakeErr, wake.ErrSandboxNotWakeable) {
+				sw.outcome = outcomeRoutingError
+			}
+			if status := httpStatusForWakeErr(wakeErr); status != 0 {
+				writeIngressError(sw, r, wakeErr, status)
+			}
+			return false
+		}
+	}
+	if err != nil {
+		if r.Context().Err() != nil {
+			return false
+		}
+		sw.outcome = outcomeRoutingError
+		writeIngressError(sw, r, err, providerErrHTTPStatus(err))
+		return false
+	}
+	if !woke && sameDialAuthority(host.info, endpoint) {
+		writePreConnectDialError(sw, r, isWS, dialErr)
+		return false
+	}
+
+	clearUpstreamHeaders(r.Header, host.info)
+	*r.URL = originalURL
+	r.Host = originalHost
+	host.info = endpoint
+	targetURL, code, err := p.resolveRealHost(host, r.URL)
+	if err != nil {
+		sw.outcome = outcomeRoutingError
+		writeIngressError(sw, r, err, code)
+		return false
+	}
+	p.applyUpstreamRequest(r, host, targetURL)
+
+	Logger.With(
+		slogger.Field{Key: "failed_target", Value: failedURL.String()},
+		slogger.Field{Key: "retry_target", Value: targetURL.String()},
+		slogger.Field{Key: "error", Value: fmt.Sprintf("%v", dialErr)},
+		slogger.Field{Key: "uri", Value: r.RequestURI},
+		slogger.Field{Key: "method", Value: r.Method},
+	).Infof("ingress: retrying FastPath request once after pre-connect dial error")
+
+	p.serveAttempt(sw, replay, r, target, host.info, nil)
+	return true
+}
+
+func writePreConnectDialError(sw *statusCapturingResponseWriter, r *http.Request, isWS bool, err error) {
+	sw.setOutcome("upstream_error")
+	if isWS {
+		Logger.With(slogger.Field{Key: "error", Value: err}).Errorf("WebSocketProxy: couldn't dial to remote backend")
+		http.Error(sw, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
+	Logger.With(
+		slogger.Field{Key: "error", Value: fmt.Sprintf("%v", err)},
+		slogger.Field{Key: "uri", Value: r.RequestURI},
+		slogger.Field{Key: "method", Value: r.Method},
+	).Errorf("ingress: reverse proxy upstream error")
+	if isGRPCRequest(r) {
+		writeGRPCTrailersOnly(sw, http.StatusBadGateway, "OpenSandbox Ingress: upstream unavailable")
+		return
+	}
+	sw.WriteHeader(http.StatusBadGateway)
 }
 
 // Rewriting must be idempotent for stale-route replay.
@@ -389,7 +552,7 @@ func stripProtectedConnectionTokens(header http.Header, upstreamHeaders http.Hea
 }
 
 //nolint:bodyclose // HTTP and WebSocket proxies own upstream response bodies.
-func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, target sandbox.EndpointTarget, expected *sandbox.EndpointInfo, recordOutcome func(string), extraResponseObservers ...func(*http.Response)) {
+func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, target sandbox.EndpointTarget, expected *sandbox.EndpointInfo, recordOutcome func(string), interceptDialRetry func(*http.Request, error) bool, extraResponseObservers ...func(*http.Response)) {
 	recordOutcome("ingress_error")
 	errorObserver := p.upstreamErrorObserver(target, expected)
 	observeError := func(err error) {
@@ -449,6 +612,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, target sandbox.End
 		})
 		websocketProxy.errorObserver = observeError
 		websocketProxy.outcomeObserver = recordOutcome
+		websocketProxy.interceptDialRetry = interceptDialRetry
 		websocketProxy.httpClient = websocketClient
 		websocketProxy.messageSizeLimit = p.websocketMessageSizeLimit
 		websocketProxy.sessions = p.wsSessions
@@ -465,9 +629,10 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, target sandbox.End
 		observers = append(observers, extraResponseObservers...)
 		observers = append(observers, p.upstreamResponseObserver(target, expected))
 		proxy := &httpProxy{
-			responseObservers: observers,
-			errorObserver:     observeError,
-			transport:         p.requestTransport(r, transport),
+			responseObservers:  observers,
+			errorObserver:      observeError,
+			transport:          p.requestTransport(r, transport),
+			interceptDialRetry: interceptDialRetry,
 		}
 		proxy.ServeHTTP(w, r)
 	}
