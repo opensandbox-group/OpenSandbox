@@ -388,12 +388,18 @@ def _pod_status_details(pod: Any) -> list[str]:
     main_running = any(
         cs.name == DEFAULT_LOG_CONTAINER and getattr(cs.state, "running", None) for cs in containers
     )
+    # Native sidecars remain part of Pod readiness after ordinary init has finished.
+    init_sidecars = {
+        container.name
+        for container in getattr(getattr(pod, "spec", None), "init_containers", None) or []
+        if getattr(container, "restart_policy", None) == "Always"
+    }
     for kind, statuses in (
         ("container", sorted(containers, key=lambda cs: cs.name != DEFAULT_LOG_CONTAINER)),
         ("init container", getattr(pod_status, "init_container_statuses", None)),
     ):
         for cs in statuses or []:
-            if kind == "init container" and main_running:
+            if kind == "init container" and main_running and cs.name not in init_sidecars:
                 continue
             waiting = getattr(cs.state, "waiting", None)
             terminated = getattr(cs.state, "terminated", None)

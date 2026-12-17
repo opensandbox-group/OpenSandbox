@@ -2038,6 +2038,48 @@ class TestCreateTimeoutStartupDetails:
         assert all(0 < value <= 5 for value in kwargs["_request_timeout"])
 
     @pytest.mark.asyncio
+    async def test_timeout_reports_restarting_init_sidecar_while_main_runs(
+        self, k8s_service, mock_workload
+    ):
+        pod = _waiting_pod()
+        pod.spec = SimpleNamespace(
+            init_containers=[
+                SimpleNamespace(name="installer", restart_policy=None),
+                SimpleNamespace(name="proxy", restart_policy="Always"),
+            ]
+        )
+        pod.status.conditions = []
+        pod.status.container_statuses[0].state = SimpleNamespace(running=SimpleNamespace())
+        pod.status.init_container_statuses = [
+            SimpleNamespace(
+                name="proxy",
+                state=SimpleNamespace(waiting=SimpleNamespace(reason="CrashLoopBackOff")),
+                restart_count=2,
+                last_state=SimpleNamespace(
+                    terminated=SimpleNamespace(exit_code=137, signal=9, reason="OOMKilled")
+                ),
+            ),
+            SimpleNamespace(
+                name="installer",
+                state=SimpleNamespace(terminated=SimpleNamespace(exit_code=1, reason="Error")),
+            ),
+        ]
+        k8s_service.k8s_client.list_pods.return_value = [pod]
+        core = k8s_service.k8s_client.get_core_v1_api.return_value
+        core.list_namespaced_event.side_effect = ApiException(status=403)
+
+        exc = await self._wait_timeout(k8s_service, mock_workload)
+
+        assert exc.status_code == 504
+        message = cast(dict[str, str], exc.detail)["message"]
+        assert "init container proxy waiting: CrashLoopBackOff" in message
+        assert (
+            "init container proxy previously terminated (exit=137, signal=9): OOMKilled" in message
+        )
+        assert "installer" not in message
+        assert "container sandbox" not in message
+
+    @pytest.mark.asyncio
     async def test_timeout_reports_missing_pod_with_workload_events(
         self, k8s_service, mock_workload
     ):
