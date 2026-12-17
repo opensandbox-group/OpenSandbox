@@ -211,7 +211,8 @@ Least-privilege workload rules shared by ClusterRole and namespace-scoped Role.
 Target workload namespaces for namespace-scoped RBAC (rbac.clusterScoped=false).
 Uses rbac.workloadNamespaces when provided; otherwise scans configToml for
 [kubernetes].namespace (or root-level kubernetes.namespace) across standard TOML
-quoting/whitespace/comment forms, or falls back to the release namespace.
+quoting/whitespace/comment forms, or falls back to "default" (matching
+KubernetesSandboxService when kubernetes.namespace is omitted or empty).
 */}}
 {{- define "opensandbox-server.workloadNamespaces" -}}
 {{- $rbac := .Values.rbac | default dict -}}
@@ -254,7 +255,7 @@ quoting/whitespace/comment forms, or falls back to the release namespace.
 {{- if and $hasNsAssignment (ne $resolvedNs "") -}}
 {{- list $resolvedNs | toJson -}}
 {{- else -}}
-{{- list (include "opensandbox-server.namespace" .) | toJson -}}
+{{- list "default" | toJson -}}
 {{- end -}}
 {{- end -}}
 {{- end }}
