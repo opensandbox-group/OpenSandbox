@@ -103,6 +103,8 @@ def config_show(obj: ClientContext, output_format: str | None) -> None:
         cli_use_server_proxy=obj.cli_overrides.get("use_server_proxy"),
         config_path=obj.config_path,
     )
+    if obj.cli_overrides.get("no_color"):
+        resolved["color"] = False
     obj.output.print_dict(
         {
             **_sanitize_config_for_display(resolved),

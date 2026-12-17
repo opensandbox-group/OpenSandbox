@@ -65,6 +65,7 @@ export async function* parseJsonEventStream<T>(
   const decoder = new TextDecoder("utf-8");
   const dataLines: string[] = [];
   let buf = "";
+  let scanOffset = 0;
   let afterCR = false;
 
   try {
@@ -72,17 +73,30 @@ export async function* parseJsonEventStream<T>(
       const { value, done } = await reader.read();
       // A clean EOF also ends the last line and frame for unterminated responses.
       buf += done ? decoder.decode() + "\n\n" : decoder.decode(value, { stream: true });
-      let idx: number;
 
-      while ((idx = buf.search(/[\r\n]/)) >= 0) {
+      while (scanOffset < buf.length) {
+        let idx = -1;
+        for (let i = scanOffset; i < buf.length; i += 1) {
+          const code = buf.charCodeAt(i);
+          if (code === 10 || code === 13) {
+            idx = i;
+            break;
+          }
+        }
+        if (idx < 0) {
+          scanOffset = buf.length;
+          break;
+        }
         // Process CR immediately. Its optional LF can arrive in a later chunk
         // and must not turn into a blank line ending a multiline event.
-        const skipLF = afterCR && idx === 0 && buf[idx] === "\n";
-        afterCR = buf[idx] === "\r";
-        const line = buf.slice(0, idx).trim();
+        const skipLF = afterCR && idx === 0 && buf.charCodeAt(idx) === 10;
+        afterCR = buf.charCodeAt(idx) === 13;
+        const rawLine = buf.slice(0, idx);
         buf = buf.slice(idx + 1);
+        scanOffset = 0;
         if (skipLF) continue;
 
+        const trimmed = rawLine.trim();
         let text: string;
         let parsed: unknown;
         if (idx === 0) {
@@ -90,8 +104,10 @@ export async function* parseJsonEventStream<T>(
           text = dataLines.join("\n");
           parsed = tryParseJson(text);
           dataLines.length = 0;
-        } else if (line.startsWith("data:")) {
-          const data = line.slice("data:".length).trimStart();
+        } else if (trimmed.startsWith("data:")) {
+          const colonIdx = rawLine.indexOf("data:");
+          const afterColon = rawLine.slice(colonIdx + 5);
+          const data = afterColon.startsWith(" ") ? afterColon.slice(1) : afterColon;
           if (dataLines.length) {
             dataLines.push(data);
             continue;
@@ -99,15 +115,15 @@ export async function* parseJsonEventStream<T>(
           // Legacy streams send complete objects without blank separators.
           // Once an object spans lines, even a valid JSON fragment belongs to it.
           parsed = tryParseJson(data);
-          if (parsed === undefined && data.startsWith("{")) {
+          if (parsed === undefined && data.trimStart().startsWith("{")) {
             dataLines.push(data);
             continue;
           }
           text = data;
-        } else if (line.startsWith("{")) {
+        } else if (trimmed.startsWith("{")) {
           // execd writes bare JSON objects. Deliver each one immediately.
           dataLines.length = 0;
-          text = line;
+          text = trimmed;
           parsed = tryParseJson(text);
         } else {
           continue;

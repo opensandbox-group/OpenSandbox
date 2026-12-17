@@ -209,7 +209,7 @@ func ExpectedHex8(inner []byte) string {
 // VerifySignature checks route signature and expiry (now must be before or at expires).
 func (v *Verifier) VerifySignature(signature, sandboxID string, port int, expiresB36 string) error {
 	if !v.Enabled() {
-		return nil
+		return ErrVerifierNotConfigured
 	}
 	if err := ValidateSignatureFormat(signature); err != nil {
 		return err

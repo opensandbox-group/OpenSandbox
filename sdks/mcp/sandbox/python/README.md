@@ -16,7 +16,7 @@ uv run opensandbox-mcp
 ### Package
 
 ```bash
-pip install opensandbox-mcp==1.3.0
+pip install opensandbox-mcp
 opensandbox-mcp
 ```
 

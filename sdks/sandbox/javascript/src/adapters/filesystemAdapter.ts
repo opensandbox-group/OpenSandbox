@@ -76,22 +76,31 @@ async function collectBytes(
 
   if (isReadableStream(source)) {
     const reader = source.getReader();
+    let completed = false;
     try {
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done) {
+          completed = true;
+          break;
+        }
         if (value) {
-          chunks.push(Uint8Array.from(value));
-          total += value.length;
+          const buf = value instanceof Uint8Array ? new Uint8Array(value) : Uint8Array.from(value);
+          chunks.push(buf);
+          total += buf.length;
         }
       }
     } finally {
+      if (!completed) {
+        await reader.cancel().catch(() => undefined);
+      }
       reader.releaseLock();
     }
   } else {
     for await (const chunk of source) {
-      chunks.push(Uint8Array.from(chunk));
-      total += chunk.length;
+      const buf = chunk instanceof Uint8Array ? new Uint8Array(chunk) : Uint8Array.from(chunk);
+      chunks.push(buf);
+      total += buf.length;
     }
   }
 
@@ -179,18 +188,25 @@ async function* multipartUploadBody(opts: {
 
   if (isReadableStream(opts.file)) {
     const reader = opts.file.getReader();
+    let completed = false;
     try {
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
-        if (value) yield Uint8Array.from(value);
+        if (done) {
+          completed = true;
+          break;
+        }
+        if (value) yield value instanceof Uint8Array ? new Uint8Array(value) : Uint8Array.from(value);
       }
     } finally {
+      if (!completed) {
+        await reader.cancel().catch(() => undefined);
+      }
       reader.releaseLock();
     }
   } else {
     for await (const chunk of opts.file) {
-      yield Uint8Array.from(chunk);
+      yield chunk instanceof Uint8Array ? new Uint8Array(chunk) : Uint8Array.from(chunk);
     }
   }
 
@@ -541,12 +557,11 @@ export class FilesystemAdapter implements SandboxFiles {
       });
       const stream = toReadableStream(bodyIt);
 
+      const headers = new Headers(this.opts.headers);
+      headers.set("content-type", `multipart/form-data; boundary=${boundary}`);
       const res = await this.uploadFetch(url, {
         method: "POST",
-        headers: {
-          "content-type": `multipart/form-data; boundary=${boundary}`,
-          ...(this.opts.headers ?? {}),
-        },
+        headers,
         body: stream as any,
         // Node fetch (undici) requires duplex for streaming request bodies.
         duplex: "half" as any,
@@ -579,11 +594,11 @@ export class FilesystemAdapter implements SandboxFiles {
       form.append("file", fileBlob, fileName);
     }
 
+    const headers = new Headers(this.opts.headers);
+    headers.delete("content-type");
     const res = await this.uploadFetch(url, {
       method: "POST",
-      headers: {
-        ...(this.opts.headers ?? {}),
-      },
+      headers,
       body: form,
       // Uploads never follow redirects (see the streaming path above).
       redirect: "manual",
@@ -641,12 +656,11 @@ export class FilesystemAdapter implements SandboxFiles {
       `?path=${encodeURIComponent(path)}`;
     if (opts?.offset != null) url += `&offset=${opts.offset}`;
     if (opts?.limit != null) url += `&limit=${opts.limit}`;
+    const headers = new Headers(this.opts.headers);
+    if (opts?.range) headers.set("Range", opts.range);
     const res = await this.fetch(url, {
       method: "GET",
-      headers: {
-        ...(this.opts.headers ?? {}),
-        ...(opts?.range ? { Range: opts.range } : {}),
-      },
+      headers,
     });
     if (!res.ok) {
       await throwOnFailedResponse(res, errorMessage);

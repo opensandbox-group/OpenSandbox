@@ -19,7 +19,6 @@ Synchronous adapter for code execution service (including SSE streaming).
 
 import json
 import logging
-import time
 
 import httpx
 from opensandbox._httpx import build_redirect_client_options
@@ -35,6 +34,7 @@ from opensandbox.adapters.converter.response_handler import (
     handle_api_error,
     require_parsed,
 )
+from opensandbox.adapters.sse import iter_sse_events
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import InvalidArgumentException
 from opensandbox.models.execd import Execution
@@ -43,28 +43,13 @@ from opensandbox.models.sandboxes import SandboxEndpoint
 from opensandbox.sync.adapters.converter.execution_event_dispatcher import (
     ExecutionEventDispatcherSync,
 )
-from opensandbox.transport import streaming_transport
+from opensandbox.transport import sse_timeout, streaming_transport
 
+from code_interpreter.adapters.code_adapter import _normalize_sse_event
 from code_interpreter.models.code_sync import CodeContextSync, SupportedLanguageSync
 from code_interpreter.sync.services.code import CodesSync
 
 logger = logging.getLogger(__name__)
-
-
-def _normalize_sse_event(event_dict: dict) -> dict:
-    if "type" in event_dict and "timestamp" in event_dict:
-        return event_dict
-    if "code" in event_dict and "message" in event_dict:
-        return {
-            "type": "error",
-            "timestamp": int(time.time() * 1000),
-            "error": {
-                "ename": str(event_dict["code"]),
-                "evalue": str(event_dict["message"]),
-                "traceback": [],
-            },
-        }
-    return event_dict
 
 
 class CodesAdapterSync(CodesSync):
@@ -140,9 +125,7 @@ class CodesAdapterSync(CodesSync):
         )
         self._sse_client = httpx.Client(
             headers=sse_headers,
-            timeout=httpx.Timeout(
-                connect=timeout_seconds, read=None, write=timeout_seconds, pool=None
-            ),
+            timeout=sse_timeout(timeout_seconds),
             transport=streaming_transport(sse_transport),
             **build_redirect_client_options(self.connection_config, base_url),
         )
@@ -326,17 +309,15 @@ class CodesAdapterSync(CodesSync):
                     response.read()
                     raise build_api_exception_from_httpx(response, "Run code")
 
-                for line in response.iter_lines():
-                    if not line or not line.strip():
+                for event in iter_sse_events(response):
+                    data = event.data
+                    if not data or not data.strip():
                         continue
-                    data = line
-                    if data.startswith("data:"):
-                        data = data[5:].strip()
                     try:
                         event_dict = _normalize_sse_event(json.loads(data))
                         event_node = EventNode(**event_dict)
                     except json.JSONDecodeError:
-                        logger.debug(f"Failed to parse SSE line: {line}")
+                        logger.debug(f"Failed to parse SSE event: {data}")
                         continue
                     except Exception as e:
                         logger.error(f"Failed to decode SSE event: {data}", exc_info=e)
