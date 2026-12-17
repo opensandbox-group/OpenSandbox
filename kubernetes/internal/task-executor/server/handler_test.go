@@ -20,12 +20,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/task-executor/config"
@@ -203,6 +206,175 @@ func TestHandler_ListTasks(t *testing.T) {
 	json.NewDecoder(w.Body).Decode(&resp)
 	if len(resp) != 2 {
 		t.Errorf("listTasks returned %d tasks, want 2", len(resp))
+	}
+}
+
+type orderedTaskManager struct {
+	*MockTaskManager
+	list []*types.Task
+}
+
+func (m orderedTaskManager) List(context.Context) ([]*types.Task, error) {
+	return m.list, nil
+}
+
+func newTaskListServer(tb testing.TB, tasks ...*types.Task) *httptest.Server {
+	tb.Helper()
+	mgr := orderedTaskManager{MockTaskManager: NewMockTaskManager(), list: tasks}
+	server := httptest.NewServer(NewRouter(NewHandler(mgr, &config.Config{})))
+	tb.Cleanup(server.Close)
+	return server
+}
+
+func getTaskListBody(tb testing.TB, server *httptest.Server, query string) []byte {
+	tb.Helper()
+	resp, err := server.Client().Get(server.URL + "/getTasks" + query)
+	require.NoError(tb, err)
+	defer resp.Body.Close()
+	require.Equal(tb, http.StatusOK, resp.StatusCode)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(tb, err)
+	return body
+}
+
+func TestHandler_ListTasksViews(t *testing.T) {
+	started := time.Unix(100, 0).UTC()
+	finished := started.Add(time.Second)
+	process := &types.Task{
+		Name:              "process-task",
+		DeletionTimestamp: &finished,
+		Process:           &api.Process{Command: []string{"sleep", "10"}},
+		Status: types.Status{
+			State: types.TaskStateFailed,
+			SubStatuses: []types.SubStatus{{
+				Reason: types.ReasonPreStartHookFailed, Message: "hook stderr", ExitCode: 42,
+				StartedAt: &started, FinishedAt: &finished,
+			}},
+		},
+	}
+	pod := &types.Task{
+		Name: "pod-task",
+		PodTemplateSpec: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "main", Image: "example"}},
+		}},
+		Status: types.Status{
+			State:       types.TaskStateRunning,
+			SubStatuses: []types.SubStatus{{Name: "main", StartedAt: &started}},
+		},
+	}
+	server := newTaskListServer(t, pod, process)
+	fullBody := getTaskListBody(t, server, "")
+	statusBody := getTaskListBody(t, server, "?view=status")
+	for _, query := range []string{"?view=", "?view=unknown"} {
+		assert.JSONEq(t, string(fullBody), string(getTaskListBody(t, server, query)))
+	}
+	assert.Less(t, len(statusBody), len(fullBody))
+	assert.NotContains(t, string(statusBody), `"process":`)
+	assert.NotContains(t, string(statusBody), `"podTemplateSpec":`)
+	for _, body := range [][]byte{fullBody, statusBody} {
+		assert.NotContains(t, string(body), `"deletionTimestamp":`)
+	}
+
+	var full, status []api.Task
+	require.NoError(t, json.Unmarshal(fullBody, &full))
+	require.NoError(t, json.Unmarshal(statusBody, &status))
+	require.Len(t, full, 2)
+	require.Len(t, status, 2)
+	require.Equal(t, []string{"pod-task", "process-task"}, []string{status[0].Name, status[1].Name})
+	require.Equal(t, pod.PodTemplateSpec, full[0].PodTemplateSpec)
+	require.Equal(t, process.Process, full[1].Process)
+
+	full[0].PodTemplateSpec = nil
+	full[1].Process = nil
+	require.Equal(t, full, status)
+	require.NotNil(t, status[0].PodStatus)
+	require.Len(t, status[0].PodStatus.Conditions, 2)
+	assert.Equal(t, corev1.PodReady, status[0].PodStatus.Conditions[0].Type)
+	assert.Equal(t, corev1.ConditionTrue, status[0].PodStatus.Conditions[0].Status)
+	require.NotNil(t, status[1].ProcessStatus)
+	require.NotNil(t, status[1].ProcessStatus.Terminated)
+	assert.Equal(t, int32(42), status[1].ProcessStatus.Terminated.ExitCode)
+	assert.Equal(t, "hook stderr", status[1].ProcessStatus.Terminated.Message)
+
+	empty := newTaskListServer(t)
+	for _, query := range []string{"", "?view=status"} {
+		assert.Equal(t, "[]", strings.TrimSpace(string(getTaskListBody(t, empty, query))))
+	}
+}
+
+func BenchmarkListTasksViews(b *testing.B) {
+	started := time.Unix(100, 0).UTC()
+	hook := &api.LifecycleHandler{Exec: &api.ExecAction{Command: []string{"sh", "-c", strings.Repeat("x", 8*1024)}}}
+	for _, sample := range []struct {
+		name    string
+		process *api.Process
+	}{
+		{"small", &api.Process{Command: []string{"sleep", "10"}}},
+		{"large", &api.Process{
+			Command:   []string{"sleep", "10"},
+			Env:       []corev1.EnvVar{{Name: "PAYLOAD", Value: strings.Repeat("x", 4*1024)}},
+			Lifecycle: &api.ProcessLifecycle{PreStart: hook, PostStop: hook},
+		}},
+	} {
+		b.Run(sample.name, func(b *testing.B) {
+			server := newTaskListServer(b, &types.Task{
+				Name:    "task-alpha",
+				Process: sample.process,
+				Status: types.Status{
+					State:       types.TaskStateRunning,
+					SubStatuses: []types.SubStatus{{StartedAt: &started}},
+				},
+			})
+			client := api.NewClient(server.URL)
+			fullBody := getTaskListBody(b, server, "")
+			statusBody := getTaskListBody(b, server, "?view=status")
+			require.Less(b, len(statusBody), len(fullBody))
+			var full, status []api.Task
+			require.NoError(b, json.Unmarshal(fullBody, &full))
+			require.NoError(b, json.Unmarshal(statusBody, &status))
+			require.Len(b, full, 1)
+			require.NotNil(b, full[0].Process)
+			full[0].Process = nil
+			require.Equal(b, full, status)
+
+			for _, view := range []struct {
+				name string
+				body []byte
+				get  func(context.Context) (*api.Task, error)
+			}{
+				{"full", fullBody, client.Get},
+				{"status", statusBody, client.GetStatus},
+			} {
+				b.Run(view.name, func(b *testing.B) {
+					var tasks []api.Task
+					require.NoError(b, json.Unmarshal(view.body, &tasks))
+					b.Run("encode", func(b *testing.B) {
+						encoder := json.NewEncoder(io.Discard)
+						for b.Loop() {
+							if err := encoder.Encode(tasks); err != nil {
+								b.Fatal(err)
+							}
+						}
+					})
+					b.Run("decode", func(b *testing.B) {
+						for b.Loop() {
+							var decoded []api.Task
+							if err := json.NewDecoder(bytes.NewReader(view.body)).Decode(&decoded); err != nil {
+								b.Fatal(err)
+							}
+						}
+					})
+					b.Run("loopback", func(b *testing.B) {
+						for b.Loop() {
+							if _, err := view.get(b.Context()); err != nil {
+								b.Fatal(err)
+							}
+						}
+						b.ReportMetric(float64(len(view.body)), "body-B/op")
+					})
+				})
+			}
+		})
 	}
 }
 

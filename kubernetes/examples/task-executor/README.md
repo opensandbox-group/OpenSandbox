@@ -222,40 +222,33 @@ Retrieves a list of all tasks currently managed by the `task-executor`.
 
 * **Method:** `GET`
 * **Path:** `/getTasks`
-* **Response Body (application/json):** An array of task objects.
+* **Query parameter:** `view=status` omits `process` and `podTemplateSpec` while keeping each task's name and status fields. An omitted, empty, or unrecognized `view` returns full task objects. Older executors ignore `view` and return full task objects.
+* **Response Body (application/json):** An array of task objects, or `[]` when there are no tasks.
 
     ```json
     [
       {
         "name": "task-alpha",
-        "spec": {
-          "process": {
-            "command": ["sleep", "10"]
-          }
+        "process": {
+          "command": ["sleep", "10"]
         },
-        "status": {
-          "state": {
-            "running": {
-              "startedAt": "2025-12-17T10:05:00Z"
-            }
+        "processStatus": {
+          "running": {
+            "startedAt": "2025-12-17T10:05:00Z"
           }
         }
       },
       {
         "name": "task-beta",
-        "spec": {
-          "process": {
-            "command": ["ls", "-l", "/tmp"]
-          }
+        "process": {
+          "command": ["ls", "-l", "/tmp"]
         },
-        "status": {
-          "state": {
-            "terminated": {
-              "exitCode": 0,
-              "reason": "Succeeded",
-              "startedAt": "2025-12-17T10:06:00Z",
-              "finishedAt": "2025-12-17T10:06:01Z"
-            }
+        "processStatus": {
+          "terminated": {
+            "exitCode": 0,
+            "reason": "Succeeded",
+            "startedAt": "2025-12-17T10:06:00Z",
+            "finishedAt": "2025-12-17T10:06:01Z"
           }
         }
       }
@@ -266,6 +259,7 @@ Retrieves a list of all tasks currently managed by the `task-executor`.
 
 ```bash
 curl http://localhost:5758/getTasks
+curl 'http://localhost:5758/getTasks?view=status'
 ```
 
 ### 6. `GET /health` - Health check

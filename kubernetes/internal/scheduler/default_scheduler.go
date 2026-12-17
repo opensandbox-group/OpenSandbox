@@ -161,7 +161,15 @@ const (
 )
 
 func newTaskClient(ip string) taskClient {
-	return api.NewClient(fmtEndpoint(ip))
+	return statusTaskClient{api.NewClient(fmtEndpoint(ip))}
+}
+
+type statusTaskClient struct {
+	*api.Client
+}
+
+func (c statusTaskClient) Get(ctx context.Context) (*api.Task, error) {
+	return c.GetStatus(ctx)
 }
 
 func fmtEndpoint(podIP string) string {
