@@ -67,7 +67,11 @@ func TestVaultFileConformanceVectors(t *testing.T) {
 		}
 		vf, body, err := DecodeVaultFile(raw)
 		require.NoError(t, err, name)
-		assert.Equal(t, VaultFileVersion, vf.Version, name)
+		expectedVersion := VaultFileVersion
+		if strings.HasPrefix(name, "v3-") {
+			expectedVersion = VaultFileVersion3
+		}
+		assert.Equal(t, expectedVersion, vf.Version, name)
 		assert.NotEmpty(t, vf.Incarnation, name)
 		assert.NotEmpty(t, vf.AttachmentID, name)
 		assert.GreaterOrEqual(t, vf.Revision, int64(1), name)
@@ -160,6 +164,39 @@ func TestVaultFileDecodeRejects(t *testing.T) {
 	// mutation, not the shape itself.
 	_, _, err = DecodeVaultFile(valid)
 	assert.NoError(t, err)
+}
+
+func TestVaultFileSelectorBodyUsesVersion3(t *testing.T) {
+	body := sampleVaultFileBody()
+	body.Bindings[0].Match.RequestHeaders = []RequestHeaderSelector{
+		{Name: "X-Tenant", Value: "tenant-a"},
+	}
+	raw, err := EncodeVaultFile("runtime-7", "attachment-3", 42, body)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"v":3`)
+	assert.NotContains(t, string(raw), `"v":1`)
+	// Builds that predate selectors gate any version above VaultFileVersion2
+	// as unsupported, so they preserve the file instead of quarantining it.
+	assert.Greater(t, VaultFileVersion3, VaultFileVersion2)
+
+	vf, decoded, err := DecodeVaultFile(raw)
+	require.NoError(t, err)
+	assert.Equal(t, VaultFileVersion3, vf.Version)
+	require.Len(t, decoded.Bindings, 1)
+	assert.Equal(t, body.Bindings[0].Match.RequestHeaders, decoded.Bindings[0].Match.RequestHeaders)
+
+	// A selector-free body keeps the v1 encoding that older builds can read.
+	body.Bindings[0].Match.RequestHeaders = nil
+	v1, err := EncodeVaultFile("runtime-7", "attachment-3", 42, body)
+	require.NoError(t, err)
+	assert.Contains(t, string(v1), `"v":1`)
+	assert.NotContains(t, string(v1), `"v":3`)
+}
+
+func TestVaultFileFutureVersionAfterV3IsUnsupported(t *testing.T) {
+	_, _, err := DecodeVaultFile([]byte(`{"v":4,"incarnation":"rt","attachmentId":"att","revision":1,"vault":{}}`))
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrUnsupportedFileVersion)
 }
 
 func TestVaultFileEncodeRejects(t *testing.T) {

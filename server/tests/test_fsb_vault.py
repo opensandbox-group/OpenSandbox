@@ -23,6 +23,7 @@ expectedRevision cross-replica backstop), the fsb routing, and the sidecar
 proxy fallback for non-fsb backends.
 """
 
+import copy
 from concurrent import futures
 from typing import Any
 import json
@@ -33,8 +34,10 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from kubernetes.client import V1APIResource, V1APIResourceList
+from pydantic import ValidationError
 
 from opensandbox_server.api import credential_vault, lifecycle
+from opensandbox_server.api.schema import CredentialVaultCreateRequest
 from opensandbox_server.middleware.request_id import RequestIdMiddleware
 from opensandbox_server.services.fast_sandbox.fastpath_client import (
     FastPathClient,
@@ -45,6 +48,7 @@ from opensandbox_server.services.fast_sandbox.generated import (
 )
 from opensandbox_server.services.composite_service import CompositeSandboxService
 from opensandbox_server.services.fast_sandbox.service import FastSandboxService
+from opensandbox_server.services.fast_sandbox.vault import sanitize_full_revision
 from opensandbox_server.services.k8s.client import K8sClient
 from opensandbox_server.config import (
     AppConfig,
@@ -133,6 +137,61 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
         return pb2.InvokeHandlerActionResponse(
             result=pb2.HandlerActionResult(status=status_code, body=body)
         )
+
+
+def test_credential_create_request_accepts_request_header_selectors():
+    request = CredentialVaultCreateRequest.model_validate(
+        {
+            "credentials": [
+                {"name": "tok", "source": {"type": "inline", "value": "secret"}}
+            ],
+            "bindings": [
+                {
+                    "name": "tenant-a",
+                    "match": {
+                        "hosts": ["ext.test"],
+                        "requestHeaders": [{"name": "X-Tenant", "value": "Alpha"}],
+                    },
+                    "auth": {"type": "apiKey", "name": "X-Api-Key", "credential": "tok"},
+                }
+            ],
+        }
+    )
+    dumped = request.model_dump(by_alias=True, exclude_none=True)
+    assert dumped["bindings"][0]["match"]["requestHeaders"] == [
+        {"name": "X-Tenant", "value": "Alpha"}
+    ]
+
+
+def test_credential_create_request_requires_request_header_selector_value():
+    with pytest.raises(ValidationError, match="selector value is required"):
+        CredentialVaultCreateRequest.model_validate(
+            {
+                "credentials": [
+                    {"name": "tok", "source": {"type": "inline", "value": "secret"}}
+                ],
+                "bindings": [
+                    {
+                        "name": "tenant-a",
+                        "match": {
+                            "hosts": ["ext.test"],
+                            "requestHeaders": [{"name": "X-Tenant"}],
+                        },
+                        "auth": {"type": "apiKey", "name": "X-Api-Key", "credential": "tok"},
+                    }
+                ],
+            }
+        )
+
+
+def test_sanitize_full_revision_strips_request_header_selector_values():
+    full = copy.deepcopy(_FULL_REVISION)
+    full["bindings"][0]["match"]["requestHeaders"] = [
+        {"name": "X-Tenant", "value": "selector-private-marker"}
+    ]
+    state = sanitize_full_revision(full)
+    assert state["bindings"][0]["match"]["requestHeaders"] == [{"name": "X-Tenant"}]
+    assert "selector-private-marker" not in json.dumps(state)
 
 
 def _vault_ack(revision: int = 3) -> bytes:

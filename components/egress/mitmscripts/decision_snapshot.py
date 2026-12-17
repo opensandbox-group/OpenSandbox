@@ -43,7 +43,9 @@ _FIELDS = {
     "redactions",
 }
 _MATCH_FIELDS = {"schemes", "hosts", "methods", "paths"}
+_SELECTOR_FIELDS = {"name", "value"}
 _HEADER = re.compile(r"[A-Za-z0-9!#$%&'*+\-.^_`|~]+")
+_CONTROL_CHAR = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _PERCENT_ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
 _RESERVED_HEADERS = {
     "host",
@@ -61,6 +63,7 @@ _RESERVED_HEADERS = {
     "x-forwarded-host",
     "x-forwarded-proto",
 }
+_SELECTOR_RESERVED_HEADERS = (_RESERVED_HEADERS - {"content-type"}) | {"cookie"}
 
 
 class DecisionSnapshotError(Exception):
@@ -184,8 +187,33 @@ def _binding(value: Any, redactions: set[str]) -> tuple[str, set[str]]:
     if type(name) is not str or not name or name != name.strip():
         raise _Invalid
     match = value["match"]
-    if type(match) is not dict or set(match) != _MATCH_FIELDS:
+    if type(match) is not dict or not (
+        set(match) == _MATCH_FIELDS
+        or set(match) == _MATCH_FIELDS | {"requestHeaders"}
+    ):
         raise _Invalid
+    if "requestHeaders" in match:
+        selectors = match["requestHeaders"]
+        if type(selectors) is not list or not 1 <= len(selectors) <= 4:
+            raise _Invalid
+        seen_selector_names = set()
+        for selector in selectors:
+            if type(selector) is not dict or set(selector) != _SELECTOR_FIELDS:
+                raise _Invalid
+            selector_name, selector_value = selector["name"], selector["value"]
+            key = selector_name.lower() if type(selector_name) is str else ""
+            if (
+                not key
+                or _HEADER.fullmatch(selector_name) is None
+                or key in _SELECTOR_RESERVED_HEADERS
+                or key in seen_selector_names
+                or type(selector_value) is not str
+                or not selector_value
+                or selector_value != selector_value.strip(" \t")
+                or _CONTROL_CHAR.search(selector_value) is not None
+            ):
+                raise _Invalid
+            seen_selector_names.add(key)
     schemes = _strings(match["schemes"], lambda item: item in {"http", "https"})
     hosts = _strings(match["hosts"], _host)
     _strings(match["methods"], lambda item: bool(item) and item == item.strip().upper())

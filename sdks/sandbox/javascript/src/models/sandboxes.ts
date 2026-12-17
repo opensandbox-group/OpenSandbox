@@ -127,7 +127,18 @@ export interface Credential extends Record<string, unknown> {
 
 export type CredentialMatchScheme = "https" | "http";
 
-export interface CredentialMatch extends Record<string, unknown> {
+export interface CredentialRequestHeaderSelector {
+  name: string;
+  /** Required when writing a binding. */
+  value: string;
+}
+
+export interface CredentialRequestHeaderSelectorMetadata {
+  name: string;
+  value?: never;
+}
+
+export interface CredentialMatchBase {
   /**
    * URL schemes to match. Defaults to HTTPS in the sidecar.
    */
@@ -148,6 +159,18 @@ export interface CredentialMatch extends Record<string, unknown> {
    * Request paths to match.
    */
   paths?: string[];
+}
+
+export interface CredentialMatch extends CredentialMatchBase, Record<string, unknown> {}
+
+export interface CredentialMatchMetadata extends CredentialMatch {
+  /** Selector names only; sanitized metadata never carries selector values. */
+  requestHeaders?: CredentialRequestHeaderSelectorMetadata[];
+}
+
+export interface CredentialMatchWrite extends CredentialMatch {
+  /** One to four AND-combined request header routing predicates. */
+  requestHeaders?: CredentialRequestHeaderSelector[];
 }
 
 export type CredentialSubstitutionSurface = "path" | "query" | "header" | "body";
@@ -227,7 +250,7 @@ export interface CredentialBinding extends Record<string, unknown> {
   /**
    * Request match for this binding.
    */
-  match: CredentialMatch;
+  match: CredentialMatchWrite;
   /**
    * Auth injection rule for this binding.
    */
@@ -262,7 +285,7 @@ export interface CredentialAuthMetadata {
 export interface CredentialBindingMetadata {
   name: string;
   revision: number;
-  match?: CredentialMatch;
+  match?: CredentialMatchMetadata;
   /**
    * Sanitized auth metadata. Plaintext credential references and values are not returned.
    */

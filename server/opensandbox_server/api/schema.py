@@ -460,6 +460,26 @@ CredentialAuth = (
 )
 
 
+class CredentialRequestHeaderSelector(BaseModel):
+    """One request-header routing predicate for a credential binding."""
+
+    name: str = Field(
+        ...,
+        pattern=r"^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$",
+        description="RFC 9110 field-name token; matching is ASCII case-insensitive.",
+    )
+    value: Optional[str] = Field(
+        default=None,
+        description="Required on writes; omitted from sanitized metadata.",
+    )
+
+    model_config = ConfigDict(
+        alias_generator=to_camel,
+        populate_by_name=True,
+        extra="forbid",
+    )
+
+
 class CredentialMatch(BaseModel):
     schemes: Optional[list[Literal["https", "http"]]] = Field(
         default=None, description="Schemes the binding matches; defaults to [https]."
@@ -477,6 +497,12 @@ class CredentialMatch(BaseModel):
     paths: Optional[list[str]] = Field(
         default=None, description="Path patterns the binding matches; defaults to ['/*']."
     )
+    request_headers: Optional[list[CredentialRequestHeaderSelector]] = Field(
+        default=None,
+        min_length=1,
+        max_length=4,
+        description="Optional request-header routing predicates; one to four, AND-combined.",
+    )
 
     model_config = ConfigDict(
         alias_generator=to_camel,
@@ -489,6 +515,13 @@ class CredentialBinding(BaseModel):
     name: str = Field(..., min_length=1, description="Unique binding name.")
     match: CredentialMatch = Field(..., description="Request matcher for credential injection.")
     auth: CredentialAuth = Field(..., description="Injected credential shape.")
+
+    @model_validator(mode="after")
+    def request_header_selectors_require_value(self) -> "CredentialBinding":
+        for selector in self.match.request_headers or []:
+            if selector.value is None:
+                raise ValueError("requestHeaders selector value is required")
+        return self
 
     model_config = ConfigDict(
         alias_generator=to_camel,

@@ -208,7 +208,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 				s.mu.Unlock()
 				return func() { http.Error(w, "vault state is unknown; refusing mutation", http.StatusServiceUnavailable) }
 			}
-			if entry.fileMeta.version >= credentialvault.VaultFileVersion2 {
+			if entry.fileMeta.version == credentialvault.VaultFileVersion2 {
 				s.mu.Unlock()
 				return func() {
 					http.Error(w, "v2 vault state is read-only until lineage-aware writes are supported", http.StatusConflict)

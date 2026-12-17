@@ -15,6 +15,8 @@
 import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 import { EgressAdapter } from "../dist/internal.js";
 
@@ -30,6 +32,7 @@ const binding = {
     hosts: ["api.example.com"],
     methods: ["GET", "POST"],
     paths: ["/v1/*"],
+    requestHeaders: [{ name: "X-Tenant", value: "selector-private-marker" }],
   },
   auth: {
     type: "apiKey",
@@ -52,6 +55,7 @@ const sanitizedBinding = {
     hosts: ["api.example.com"],
     methods: ["GET", "POST"],
     paths: ["/v1/*"],
+    requestHeaders: [{ name: "X-Tenant" }],
   },
   auth: {
     type: "apiKey",
@@ -71,6 +75,12 @@ function stateResponse() {
     bindings: [
       {
         ...sanitizedBinding,
+        match: {
+          ...sanitizedBinding.match,
+          requestHeaders: [
+            { name: "X-Tenant", value: "selector-private-marker" },
+          ],
+        },
         auth: {
           ...sanitizedBinding.auth,
           credential: "api-token",
@@ -240,13 +250,26 @@ test("Credential Vault state omits plaintext secret fields", async () => {
   assert.equal(Object.hasOwn(state.credentials[0], "source"), false);
   assert.equal(Object.hasOwn(state.bindings[0].auth, "credential"), false);
   assert.equal(Object.hasOwn(state.bindings[0].auth, "headers"), false);
+  assert.equal(
+    Object.hasOwn(state.bindings[0].match.requestHeaders[0], "value"),
+    false,
+  );
 
   const dts = await readDistDeclarations();
   const inlineCredentialSource = declarationBlock(dts, "InlineCredentialSource");
   const exchangeCredentialSource = declarationBlock(dts, "ExchangeCredentialSource");
   const credentialMetadata = declarationBlock(dts, "CredentialMetadata");
   const authMetadata = declarationBlock(dts, "CredentialAuthMetadata");
+  const binding = declarationBlock(dts, "CredentialBinding");
   const bindingMetadata = declarationBlock(dts, "CredentialBindingMetadata");
+  const matchRead = declarationBlock(dts, "CredentialMatch");
+  const matchBase = declarationBlock(dts, "CredentialMatchBase");
+  const matchMetadata = declarationBlock(dts, "CredentialMatchMetadata");
+  const matchWrite = declarationBlock(dts, "CredentialMatchWrite");
+  const selectorMetadata = declarationBlock(
+    dts,
+    "CredentialRequestHeaderSelectorMetadata",
+  );
 
   assert.match(inlineCredentialSource, /\btype\?: "inline"/);
   // Cross-variant keys stay compile errors: each source variant forbids the
@@ -263,8 +286,84 @@ test("Credential Vault state omits plaintext secret fields", async () => {
   assert.doesNotMatch(authMetadata, /\bheaders\s*[?:]/);
   assert.doesNotMatch(bindingMetadata, /extends Record/);
   assert.match(bindingMetadata, /\bauth\??: CredentialAuthMetadata/);
+  // Existing read helpers typed with CredentialMatch keep accepting metadata.
+  assert.match(bindingMetadata, /\bmatch\?: CredentialMatchMetadata\b/);
+  assert.match(matchBase, /\bhosts: string\[\]/);
+  assert.match(matchRead, /\binterface CredentialMatch extends CredentialMatchBase\b/);
+  assert.match(matchMetadata, /\binterface CredentialMatchMetadata extends CredentialMatch\b/);
+  assert.match(matchMetadata, /requestHeaders\?: CredentialRequestHeaderSelectorMetadata\[\]/);
+  assert.match(matchWrite, /\binterface CredentialMatchWrite extends CredentialMatch\b/);
+  assert.match(matchWrite, /requestHeaders\?: CredentialRequestHeaderSelector\[\]/);
+  assert.match(binding, /\bmatch: CredentialMatchWrite\b/);
+  assert.match(selectorMetadata, /\bvalue\?: never/);
   // Static-only auth fields stay compile errors on the typeless member.
   assert.match(dts, /type\?: never;\s*\n\s*name\?: never;\s*\n\s*headers\?: never;\s*\n\s*substitutions\?: never/);
+});
+
+test("CredentialMatch stays usable for reads while writes require selector values", () => {
+  const filename = fileURLToPath(new URL("./credential-vault-compatibility.mts", import.meta.url));
+  const source = `
+    import type {
+      CredentialBinding,
+      CredentialBindingMetadata,
+      CredentialMatch,
+      CredentialMatchWrite,
+    } from "../dist/index.js";
+
+    function scopeSummary(m: CredentialMatch) {
+      return m.hosts.join(", ");
+    }
+    declare const binding: CredentialBindingMetadata;
+    if (binding.match) scopeSummary(binding.match);
+
+    const legacyMatch: CredentialMatch = { hosts: ["api.example.com"] };
+    const legacyBinding: CredentialBinding = {
+      name: "api",
+      match: legacyMatch,
+      auth: { type: "bearer", credential: "tok" },
+    };
+    const writeMatch: CredentialMatchWrite = {
+      hosts: ["api.example.com"],
+      requestHeaders: [{ name: "X-Tenant", value: "tenant-a" }],
+    };
+    const writeBinding: CredentialBinding = {
+      name: "api",
+      match: writeMatch,
+      auth: { type: "bearer", credential: "tok" },
+    };
+    const badBinding: CredentialBinding = {
+      name: "api",
+      match: {
+        hosts: ["api.example.com"],
+        // @ts-expect-error request header selector values are required on writes
+        requestHeaders: [{ name: "X-Tenant" }],
+      },
+      auth: { type: "bearer", credential: "tok" },
+    };
+    void legacyBinding;
+    void writeBinding;
+    void badBinding;
+  `;
+  const options = {
+    strict: true,
+    noEmit: true,
+    skipLibCheck: true,
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.NodeNext,
+    moduleResolution: ts.ModuleResolutionKind.NodeNext,
+  };
+  const normalize = (path) => path.replaceAll("\\", "/");
+  const host = ts.createCompilerHost(options);
+  const getSourceFile = host.getSourceFile;
+  host.getSourceFile = (path, ...args) =>
+    normalize(path) === normalize(filename)
+      ? ts.createSourceFile(path, source, options.target, true)
+      : getSourceFile(path, ...args);
+  const program = ts.createProgram([filename], options, host);
+  const errors = ts.getPreEmitDiagnostics(program).map((diagnostic) =>
+    ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n"),
+  );
+  assert.deepEqual(errors, []);
 });
 
 test("Egress declarations keep Credential Vault optional for custom adapters", async () => {
@@ -402,7 +501,10 @@ async function readDistDeclarations() {
 }
 
 function declarationBlock(dts, name) {
-  const start = dts.indexOf(`interface ${name}`);
+  let start = dts.indexOf(`interface ${name} `);
+  if (start === -1) {
+    start = dts.indexOf(`interface ${name}{`);
+  }
   assert.notEqual(start, -1, `missing ${name} declaration`);
   const end = dts.indexOf("\n}", start);
   assert.notEqual(end, -1, `missing ${name} declaration end`);

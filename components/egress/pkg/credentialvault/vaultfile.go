@@ -27,11 +27,16 @@ import (
 	"strings"
 )
 
-// VaultFileVersion is the original write schema. This compatibility stage
-// keeps writing v1 while safely reading v2 as read-only state.
+// VaultFileVersion is the original write schema. Selector-free bodies keep
+// writing v1 while v2 stays read-only; selector-bearing bodies write v3.
 const VaultFileVersion = 1
 
 const VaultFileVersion2 = 2
+
+// VaultFileVersion3 is the v1 envelope/body extended with request-header
+// selectors on binding matches. Readers that predate selectors treat v3 as
+// unsupported and preserve the file instead of quarantining it.
+const VaultFileVersion3 = 3
 
 type FileState string
 
@@ -87,8 +92,18 @@ type VaultFileBody struct {
 	Bindings    []Binding    `json:"bindings"`
 }
 
+func vaultFileBodyHasRequestHeaders(body VaultFileBody) bool {
+	for i := range body.Bindings {
+		if len(body.Bindings[i].Match.RequestHeaders) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // EncodeVaultFile renders the canonical bytes: version pinned to
-// VaultFileVersion, the owning runtime fence, the revision, the vault body.
+// VaultFileVersion (or VaultFileVersion3 when the body carries request-header
+// selectors), the owning runtime fence, the revision, the vault body.
 // The output is deterministic (sorted content comes from the callers) and
 // ends with a trailing newline, matching the policy file convention.
 func EncodeVaultFile(incarnation, attachmentID string, revision int64, body VaultFileBody) ([]byte, error) {
@@ -107,8 +122,12 @@ func EncodeVaultFile(incarnation, attachmentID string, revision int64, body Vaul
 	if err != nil {
 		return nil, fmt.Errorf("encode vault file body: %w", err)
 	}
+	version := VaultFileVersion
+	if vaultFileBodyHasRequestHeaders(body) {
+		version = VaultFileVersion3
+	}
 	out, err := json.Marshal(VaultFile{
-		Version:      VaultFileVersion,
+		Version:      version,
 		Incarnation:  incarnation,
 		AttachmentID: attachmentID,
 		Revision:     revision,
@@ -120,9 +139,10 @@ func EncodeVaultFile(incarnation, attachmentID string, revision int64, body Vaul
 	return append(out, '\n'), nil
 }
 
-// DecodeVaultFile parses v1 and the read-only v2 envelope. Unknown versions
-// and v2 shapes this build cannot interpret are reported as unsupported so
-// callers preserve the original bytes rather than quarantine or rewrite them.
+// DecodeVaultFile parses v1, the selector-bearing v3 shape, and the read-only
+// v2 envelope. Unknown versions and v2 shapes this build cannot interpret are
+// reported as unsupported so callers preserve the original bytes rather than
+// quarantine or rewrite them.
 func DecodeVaultFile(data []byte) (VaultFile, VaultFileBody, error) {
 	var body VaultFileBody
 	trimmed := bytes.TrimSpace(data)
@@ -142,8 +162,8 @@ func DecodeVaultFile(data []byte) (VaultFile, VaultFileBody, error) {
 	if duplicateVersion && hasHintedVersion && hintedVersion >= VaultFileVersion2 {
 		return VaultFile{}, body, fmt.Errorf("%w %d (duplicate version fields are ambiguous)", ErrUnsupportedFileVersion, hintedVersion)
 	}
-	if disc.Version != nil && *disc.Version > VaultFileVersion2 {
-		return VaultFile{}, body, fmt.Errorf("%w %d (newer than supported %d)", ErrUnsupportedFileVersion, *disc.Version, VaultFileVersion2)
+	if disc.Version != nil && *disc.Version > VaultFileVersion3 {
+		return VaultFile{}, body, fmt.Errorf("%w %d (newer than supported %d)", ErrUnsupportedFileVersion, *disc.Version, VaultFileVersion3)
 	}
 	if disc.Version != nil && *disc.Version == VaultFileVersion2 {
 		vf, body, err := decodeVaultFileV2(trimmed)
@@ -158,8 +178,8 @@ func DecodeVaultFile(data []byte) (VaultFile, VaultFileBody, error) {
 	if err := dec.Decode(&vf); err != nil {
 		return VaultFile{}, body, fmt.Errorf("decode vault file envelope: %w", err)
 	}
-	if vf.Version != VaultFileVersion {
-		return VaultFile{}, body, fmt.Errorf("invalid vault file version %d (want %d)", vf.Version, VaultFileVersion)
+	if vf.Version != VaultFileVersion && vf.Version != VaultFileVersion3 {
+		return VaultFile{}, body, fmt.Errorf("invalid vault file version %d (want %d or %d)", vf.Version, VaultFileVersion, VaultFileVersion3)
 	}
 	if strings.TrimSpace(vf.Incarnation) == "" {
 		return VaultFile{}, body, fmt.Errorf("vault file incarnation cannot be blank")

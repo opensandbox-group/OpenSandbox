@@ -181,6 +181,26 @@ auth={
   - Multiple matching bindings compose additively only when their injected header names (case-insensitive) and substitution surfaces are **disjoint**; overlapping static headers (including wildcard + exact-host overlaps) are rejected with `400`.
   - Requests matching a binding that contain path-traversal primitives (`..`, `\`, `%5c`, or `%2f` crossing a binding boundary) fail closed with `403` (or connection drop for streamed bodies).
 
+### Request header selectors (`requestHeaders`)
+
+When two credentials share the same destination scope (scheme, host, method, path) and only differ by a caller-supplied request header, add one to four `match.requestHeaders` predicates:
+
+```python
+match={
+    "schemes": ["https"],
+    "hosts": ["api.example.com"],
+    "methods": ["POST"],
+    "paths": ["/v1/*"],
+    "requestHeaders": [{"name": "X-Tenant", "value": "tenant-a"}],
+}
+```
+
+- Predicates are AND-combined. Header names must be RFC 9110 field-name tokens and match ASCII case-insensitively; names are not trimmed. Values are compared case-sensitively after trimming only outer spaces and horizontal tabs (`SP`/`HTAB`).
+- A selector header must occur on exactly one field line. Missing or repeated field lines do not match; a single comma-containing field is compared as one complete value. `Authorization` and `Content-Type` are allowed; `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `TE`, `Trailer`, `Cookie`, `Proxy-Authorization`, `Proxy-Authenticate`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto` are rejected with `400`.
+- A binding whose selectors match is eligible for the normal additive composition rules. If a request matches at least one binding's base scope but no binding's selectors match, the request fails closed with `403` (or a connection drop for streamed bodies). Bindings without selectors match every request in their base scope.
+- Overlapping bindings that would inject the same header or substitute on the same surface are rejected with `400` unless their selectors are mutually exclusive: a shared header name with different canonical values. Selectors on different names, equal values, or a selector overlapping a selector-free binding do not disambiguate.
+- Selectors route requests only; they do not identify or authorize the caller. Sanitized binding metadata returns selector names but never selector values.
+
 ### Persistence across pause and resume
 
 - **Kubernetes Pod sandboxes**: Vault state lives only in egress sidecar memory. Pausing deletes the Pod, so **re-inject credentials after `resume` reaches `Running`**.

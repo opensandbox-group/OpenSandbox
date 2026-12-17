@@ -615,7 +615,7 @@ export interface components {
         CredentialBindingMetadata: {
             name: string;
             revision: number;
-            match?: components["schemas"]["CredentialMatch"];
+            match?: components["schemas"]["CredentialMatchMetadata"];
             auth?: components["schemas"]["CredentialAuthMetadata"];
         };
         Credential: {
@@ -686,6 +686,52 @@ export interface components {
              *     ]
              */
             paths: string[];
+            /** @description Optional routing selectors. Every predicate must match. Header names are ASCII case-insensitive RFC 9110 field-name tokens and are not trimmed. Values are compared case-sensitively after trimming only outer SP and HTAB. Authorization and Content-Type are allowed; Host, Content-Length, Transfer-Encoding, Connection, Upgrade, TE, Trailer, Cookie, Proxy-Authorization, Proxy-Authenticate, Forwarded, X-Forwarded-For, X-Forwarded-Host, and X-Forwarded-Proto are rejected. A selected header must occur exactly once; missing or repeated field lines do not match. A comma-containing single field is compared as one value. Selectors route requests and do not authorize users or processes. */
+            requestHeaders?: components["schemas"]["CredentialRequestHeaderSelector"][];
+        };
+        CredentialRequestHeaderSelector: {
+            /** @description RFC 9110 field-name token; matching is ASCII case-insensitive. */
+            name: string;
+            /** @description Required on writes. Must not be empty after trimming outer SP and HTAB. The remaining value is matched case-sensitively and is never returned in binding metadata. */
+            value: string;
+        };
+        /** @description Sanitized read shape of CredentialMatch returned in binding metadata. */
+        CredentialMatchMetadata: {
+            /**
+             * @default [
+             *       "https"
+             *     ]
+             */
+            schemes: ("https" | "http")[];
+            /**
+             * @deprecated
+             * @description Deprecated. Port is derived from scheme (https→443, http→80). Values other than 80 or 443 are rejected with a validation error. Standard values (80/443) are accepted but ignored.
+             */
+            ports?: number[];
+            hosts: string[];
+            /**
+             * @default [
+             *       "GET",
+             *       "POST",
+             *       "PUT",
+             *       "PATCH",
+             *       "DELETE"
+             *     ]
+             */
+            methods: string[];
+            /**
+             * @default [
+             *       "/*"
+             *     ]
+             */
+            paths: string[];
+            /** @description Optional routing selectors. Every predicate must match. Header names are ASCII case-insensitive RFC 9110 field-name tokens and are not trimmed. Values are compared case-sensitively after trimming only outer SP and HTAB. Sanitized metadata returns selector names only. */
+            requestHeaders?: components["schemas"]["CredentialRequestHeaderSelectorMetadata"][];
+        };
+        /** @description Sanitized request-header selector metadata; selector values are write-only and never returned. */
+        CredentialRequestHeaderSelectorMetadata: {
+            /** @description RFC 9110 field-name token; matching is ASCII case-insensitive. */
+            name: string;
         };
         /**
          * @description How a binding injects credential material. Exactly one auth kind:

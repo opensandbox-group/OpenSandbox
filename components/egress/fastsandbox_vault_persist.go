@@ -360,7 +360,7 @@ func (s *fastSandboxPolicyServer) inspectLazyVaultStateLocked(subj subject.Subje
 		return
 	}
 	vf, _, decodeErr := credentialvault.DecodeVaultFile(snapshot.Data())
-	if decodeErr == nil && vf.Version == credentialvault.VaultFileVersion {
+	if decodeErr == nil && (vf.Version == credentialvault.VaultFileVersion || vf.Version == credentialvault.VaultFileVersion3) {
 		return
 	}
 	entry.vaultStateProtected = true
@@ -402,7 +402,7 @@ func (s *fastSandboxPolicyServer) vaultPurgeStatusLocked(subj subject.Subject) (
 		if entry.vaultStateUnknown {
 			return http.StatusServiceUnavailable, errors.New("vault state is unknown; refusing lifecycle purge")
 		}
-		if entry.fileMeta.version >= credentialvault.VaultFileVersion2 {
+		if entry.fileMeta.version == credentialvault.VaultFileVersion2 {
 			return http.StatusConflict, errors.New("v2 vault state is read-only until lineage-aware lifecycle writes are supported")
 		}
 	}
@@ -424,7 +424,7 @@ func (s *fastSandboxPolicyServer) vaultPurgeStatusLocked(subj subject.Subject) (
 	if errors.Is(decodeErr, credentialvault.ErrUnsupportedFileVersion) {
 		return http.StatusServiceUnavailable, errors.New("vault file schema is unknown; refusing lifecycle purge")
 	}
-	if decodeErr == nil && vf.Version >= credentialvault.VaultFileVersion2 {
+	if decodeErr == nil && vf.Version == credentialvault.VaultFileVersion2 {
 		return http.StatusConflict, errors.New("v2 vault state is read-only until lineage-aware lifecycle writes are supported")
 	}
 	// Corrupt v1 files retain the pre-existing terminal cleanup behavior. A
@@ -673,10 +673,10 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 	default:
 		vf, body, decErr := credentialvault.DecodeVaultFile(snap.Data())
 		unsupported := errors.Is(decErr, credentialvault.ErrUnsupportedFileVersion)
-		if vf.Version >= credentialvault.VaultFileVersion2 || unsupported {
+		if vf.Version == credentialvault.VaultFileVersion2 || unsupported {
 			entry.vaultStateProtected = true
 		}
-		legacyDowngrade := protectedBefore && vf.Version < credentialvault.VaultFileVersion2 && !unsupported
+		legacyDowngrade := protectedBefore && vf.Version != credentialvault.VaultFileVersion2 && !unsupported
 		if !legacyDowngrade {
 			entry.fileMeta = vaultFileMetadata{
 				version: vf.Version, revision: vf.Revision, state: vf.State, lineage: vf.StateLineage,
@@ -707,7 +707,7 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 			// WITHOUT quarantining the file — a policy/vault relay write
 			// heals the slice.
 			entry.degraded = "held degraded: the recorded policy is degraded at this restart"
-			entry.vaultStateUnknown = vf.Version >= credentialvault.VaultFileVersion2
+			entry.vaultStateUnknown = vf.Version == credentialvault.VaultFileVersion2
 			log.Warnf("subject %s: %s (file kept)", subj, entry.degraded)
 		case vf.Version == credentialvault.VaultFileVersion2 && vf.State == credentialvault.FileStateEmpty:
 			// Empty is an explicit initialization decision, not a legacy
@@ -732,13 +732,13 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 				log.Infof("subject %s: deleted v2 vault state reloaded (stateRevision %d)", subj, vf.StateRevision)
 			} else if err := entry.store.Reload(vf.Revision, credentialvault.CreateRequest(body), pol); err != nil {
 				entry.degraded = fmt.Sprintf("vault file reload rejected: %v", err)
-				entry.vaultStateUnknown = vf.Version >= credentialvault.VaultFileVersion2
+				entry.vaultStateUnknown = vf.Version == credentialvault.VaultFileVersion2
 				log.Warnf("subject %s: %s (file kept; a policy/vault relay write heals the slice)", subj, entry.degraded)
 			} else {
 				log.Infof("subject %s: vault reloaded from file (version %d, revision %d, incarnation %s)", subj, vf.Version, vf.Revision, vf.Incarnation)
 			}
 		default:
-			if vf.Version >= credentialvault.VaultFileVersion2 {
+			if vf.Version == credentialvault.VaultFileVersion2 {
 				// A v2 file belongs to an unknown lineage/owner here. Preserve
 				// it and block relay reads/writes; this stage cannot safely
 				// infer a transfer or purge authorization from the file alone.
