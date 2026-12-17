@@ -52,9 +52,15 @@ from opensandbox.adapters.download_response import (
     iter_async_response_bytes,
 )
 from opensandbox.adapters.filesystem_identity import filesystem_identity_path
+from opensandbox.adapters.filesystem_watch import (
+    WATCH_PATH,
+    create_async_watch,
+    watch_params,
+)
 from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import InvalidArgumentException, SandboxApiException
 from opensandbox.models.filesystem import (
+    AsyncFilesystemWatch,
     AsyncReadBytesStream,
     ContentReplaceEntry,
     ContentReplaceResult,
@@ -68,6 +74,7 @@ from opensandbox.models.filesystem import (
 )
 from opensandbox.models.sandboxes import SandboxEndpoint
 from opensandbox.services.filesystem import Filesystem
+from opensandbox.transport import sse_timeout, streaming_transport
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +149,16 @@ class FilesystemAdapter(Filesystem):
             follow_redirects=self.connection_config.follow_redirects,
         )
         self._client.set_async_httpx_client(self._httpx_client)
+        # Watch streams last as long as the caller reads them; the read timeout
+        # only bounds the gap between events, which execd's pings keep short.
+        self._sse_client = httpx.AsyncClient(
+            headers={**headers, "Accept": "text/event-stream", "Cache-Control": "no-cache"},
+            timeout=sse_timeout(timeout_seconds),
+            transport=non_closing_async_transport(
+                streaming_transport(self.connection_config.transport)
+            ),
+            **build_async_redirect_client_options(self.connection_config, base_url),
+        )
         self._derived_adapters: weakref.WeakSet[FilesystemAdapter] = weakref.WeakSet()
 
     def with_identity(self, uid: int, gid: int) -> "FilesystemAdapter":
@@ -155,9 +172,12 @@ class FilesystemAdapter(Filesystem):
         return adapter
 
     async def aclose(self) -> None:
-        """Close adapter-owned HTTP client and any derived identity clients."""
+        """Close adapter-owned HTTP clients and any derived identity clients."""
         try:
-            await self._httpx_client.aclose()
+            try:
+                await self._httpx_client.aclose()
+            finally:
+                await self._sse_client.aclose()
         finally:
             for adapter in list(self._derived_adapters):
                 try:
@@ -737,6 +757,20 @@ class FilesystemAdapter(Filesystem):
         except Exception as e:
             logger.debug("Failed to list directory", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
+
+    def watch(
+        self,
+        path: str,
+        *,
+        recursive: bool = False,
+        events: list[str] | None = None,
+    ) -> AsyncFilesystemWatch:
+        """Watch a directory; see :class:`opensandbox.services.WatchFilesystem`."""
+        return create_async_watch(
+            self._sse_client,
+            self._get_execd_url(WATCH_PATH),
+            watch_params(path, recursive, events),
+        )
 
     async def get_file_info(self, paths: list[str]) -> dict[str, EntryInfo]:
         """Get file information using auto-generated API."""
