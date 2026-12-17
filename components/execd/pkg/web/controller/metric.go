@@ -93,24 +93,10 @@ func (c *MetricController) WatchMetrics() {
 	}
 }
 
-func (c *MetricController) canReadBinding(revision *binding.Snapshot) bool {
-	if c.revision == revision {
-		return true
-	}
-	if !c.revision.SameAllocation(revision) {
-		return false
-	}
-	// An already authorized request can continue across a renewal with the
-	// same credentials.
-	initial, current := c.revision.Binding(), revision.Binding()
-	return initial != nil && current != nil &&
-		initial.HasAccessToken == current.HasAccessToken && initial.AccessTokenHash == current.AccessTokenHash
-}
-
 func (c *MetricController) readMetrics() (*model.Metrics, error) {
 	sample, ok := c.readSnapshot()
 	revision := binding.CurrentSnapshot()
-	if !ok || !sample.Revision.SameAllocation(revision) || !c.canReadBinding(revision) {
+	if !ok || !sample.Revision.SameAllocation(revision) || !c.revision.SameAccess(revision) {
 		return nil, errMetricsUnavailable
 	}
 	if sample.CPUErr != nil {
@@ -129,5 +115,8 @@ func (c *MetricController) readMetrics() (*model.Metrics, error) {
 		CPUThrottledUsec:         sample.CPUThrottling.CPUThrottledUsec,
 		WorkloadCPUNrThrottled:   sample.CPUThrottling.WorkloadCPUNrThrottled,
 		WorkloadCPUThrottledUsec: sample.CPUThrottling.WorkloadCPUThrottledUsec,
+		CPUSomePressureAvg10:     sample.Pressure.CPUSomeAvg10,
+		MemFullPressureAvg10:     sample.Pressure.MemFullAvg10,
+		IOFullPressureAvg10:      sample.Pressure.IOFullAvg10,
 	}, nil
 }

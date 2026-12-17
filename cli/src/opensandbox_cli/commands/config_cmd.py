@@ -103,6 +103,8 @@ def config_show(obj: ClientContext, output_format: str | None) -> None:
         cli_use_server_proxy=obj.cli_overrides.get("use_server_proxy"),
         config_path=obj.config_path,
     )
+    if obj.cli_overrides.get("no_color"):
+        resolved["color"] = False
     obj.output.print_dict(
         {
             **_sanitize_config_for_display(resolved),
@@ -159,13 +161,15 @@ def _validated_config_value(key: str, raw: str) -> Any:
             return True
         if normalized in ("0", "false", "no", "off"):
             return False
-        as_number: float | None = None
         try:
-            as_number = float(raw)
-        except ValueError:
-            as_number = None
-        if as_number is not None and as_number in (0, 1):
-            return bool(as_number)
+            # Preserve the existing numeric spelling rules for underscores.
+            if "_" in raw:
+                float(raw)
+            number = Decimal(raw)
+        except (InvalidOperation, ValueError):
+            number = Decimal("NaN")
+        if number.is_finite() and number in (0, 1):
+            return number == 1
         raise click.ClickException(
             f"Invalid value for {key}: '{raw}'. Must be a boolean (true/false)."
         )

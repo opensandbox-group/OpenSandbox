@@ -30,29 +30,32 @@ mode = "dns+nft"   # or "forward"
 
 [egress.scan_detection]
 mode = "detect"    # "off" (default), "detect", or "quarantine"
-sample_rate = 20
-canary_cidrs = ["169.254.169.254/32", "fd00:ec2::254/128"]
-canary_ports = [22, 2375, 2376, 2379, 6443, 10250]
-canary_cidr_hits = 5
-canary_port_hosts = 3
-port_fanout = 16
-ip_fanout = 32
 allow_ingress_ports = []
 # webhook = "https://soc.internal.example/opensandbox-egress"
+# Optional canary overrides (omit to keep built-in defaults):
+# canary_cidrs = ["169.254.169.254/32", "fd00:ec2::254/128"]
+# canary_ports = [22, 2375, 2376, 2379, 6443, 10250]
 ```
 
 | Key | Bounds / Default | Description |
 |---|---|---|
 | `mode` | `"off"` \| `"detect"` \| `"quarantine"` | Detection and containment policy (cannot be overridden by callers). |
-| `sample_rate` | `1`–`1000` (default `20`) | Blocked packets sampled per second per rule (burst `2x`, capped at `1000`). |
-| `canary_cidrs` | Up to `64` CIDRs | High-signal target prefixes (such as cloud metadata IPs); `[]` disables CIDR canary checks. |
-| `canary_ports` | Up to `256` ports (`1`–`65535`) | High-signal target ports (SSH, Docker, etcd, Kubernetes API, kubelet); `[]` disables port canaries. |
-| `canary_cidr_hits` | `1`–`4096` (default `5`) | Blocked hits to `canary_cidrs` within the ~10s rolling window before triggering. |
-| `canary_port_hosts` | `1`–`4096` (default `3`) | Distinct hosts probed on `canary_ports` within the ~10s window before triggering. |
-| `port_fanout` | `1`–`4096` (default `16`) | Distinct blocked destination ports within the ~10s window before triggering. |
-| `ip_fanout` | `1`–`4096` (default `32`) | Distinct blocked destination IPs within the ~10s window before triggering. |
 | `allow_ingress_ports` | Up to `63` TCP ports | Extra inbound TCP ports (beyond the egress API and `execd` forensics) kept reachable during `quarantine`. |
 | `webhook` | HTTPS/HTTP URL | Optional JSON webhook (`{event, source, sandboxId, profile, trigger, evidence, timestamp}`, 5s timeout, up to 3 retries; in `dns+nft` `detect` mode, ensure the sandbox egress policy permits the webhook/OTLP host and DNS). |
+| `canary_cidrs` | Up to `64` CIDRs | Optional high-signal target prefixes (default: `["169.254.169.254/32", "fd00:ec2::254/128"]`); `[]` disables CIDR canary checks. |
+| `canary_ports` | Up to `256` ports (`1`–`65535`) | Optional high-signal target ports (default: `[22, 2375, 2376, 2379, 6443, 10250]`); `[]` disables port canaries. |
+
+### Deprecated Internal Threshold Keys
+
+The following low-level detector thresholds are **deprecated in `1.3.2`** and scheduled for **removal in `1.4.0`**. Specifying any of them in `config.toml` continues to work in `1.3.x` but emits a startup `WARNING`; omit them to use the built-in defaults:
+
+| Key | Bounds / Default | Description |
+|---|---|---|
+| `sample_rate` *(deprecated)* | `1`–`1000` (default `20`) | Blocked packets sampled per second per rule (burst `2x`, capped at `1000`). |
+| `canary_cidr_hits` *(deprecated)* | `1`–`4096` (default `5`) | Blocked hits to `canary_cidrs` within the ~10s rolling window before triggering. |
+| `canary_port_hosts` *(deprecated)* | `1`–`4096` (default `3`) | Distinct hosts probed on `canary_ports` within the ~10s window before triggering. |
+| `port_fanout` *(deprecated)* | `1`–`4096` (default `16`) | Distinct blocked destination ports within the ~10s window before triggering. |
+| `ip_fanout` *(deprecated)* | `1`–`4096` (default `32`) | Distinct blocked destination IPs within the ~10s window before triggering. |
 
 ## Observability and Incident Response
 

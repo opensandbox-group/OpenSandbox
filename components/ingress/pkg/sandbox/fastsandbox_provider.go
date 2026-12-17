@@ -349,6 +349,9 @@ func (p *FastSandboxProvider) runResolveFlight(rpcCtx context.Context, target En
 	request.Target = &fastpathv2.EndpointTarget{Target: &fastpathv2.EndpointTarget_Port{Port: uint32(target.Port)}}
 
 	response, err := p.resolver.ResolveEndpoint(rpcCtx, request)
+	if err != nil && isTransientResolveErr(err) && sleepRetry(rpcCtx, min(25*time.Millisecond, p.waitTimeout/4)) {
+		response, err = p.resolver.ResolveEndpoint(rpcCtx, request)
+	}
 	var info *EndpointInfo
 	if err != nil {
 		err = mapFastPathError(err)
@@ -479,13 +482,43 @@ func (p *FastSandboxProvider) endpointInfo(response *fastpathv2.ResolveEndpointR
 	}, nil
 }
 
+// isTransientResolveErr excludes unassigned/paused sandboxes ("assignment is not
+// ready"), which fast-sandbox reports as Unavailable and must enter Waker.Wake
+// without a pointless retry delay.
+func isTransientResolveErr(err error) bool {
+	switch status.Code(err) {
+	case codes.DeadlineExceeded, codes.ResourceExhausted:
+		return true
+	case codes.Unavailable:
+		return !strings.Contains(status.Convert(err).Message(), "assignment is not ready")
+	default:
+		return false
+	}
+}
+
+func sleepRetry(ctx context.Context, d time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return ctx.Err() == nil
+	case <-ctx.Done():
+		return false
+	}
+}
+
 func mapFastPathError(err error) error {
 	var public error
 	switch status.Code(err) {
 	case codes.NotFound:
 		public = fmt.Errorf("%w: sandbox not found", ErrSandboxNotFound)
-	case codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted, codes.FailedPrecondition:
+	case codes.FailedPrecondition, codes.Unavailable:
 		public = fmt.Errorf("%w: FastPath resolution temporarily unavailable", ErrSandboxNotReady)
+	case codes.DeadlineExceeded, codes.ResourceExhausted:
+		public = fmt.Errorf("%w: FastPath resolution temporarily unavailable", ErrResolutionUnavailable)
 	case codes.Canceled:
 		public = errors.New("FastPath resolution canceled")
 	default:
@@ -496,9 +529,13 @@ func mapFastPathError(err error) error {
 
 func IsStaleFastPathResponse(header http.Header) bool {
 	switch header.Get(FastSandboxProxyError) {
-	case fastSandboxStaleRoute, fastSandboxCredentialFail, fastSandboxRouteMissing, fastSandboxUpstreamFailed:
+	case fastSandboxStaleRoute, fastSandboxCredentialFail, fastSandboxRouteMissing:
 		return true
 	default:
 		return false
 	}
+}
+
+func IsTransientFastPathUpstreamResponse(header http.Header) bool {
+	return header.Get(FastSandboxProxyError) == fastSandboxUpstreamFailed
 }

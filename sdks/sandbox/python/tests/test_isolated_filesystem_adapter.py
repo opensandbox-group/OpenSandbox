@@ -28,8 +28,8 @@ import pytest
 from opensandbox.adapters.isolated_filesystem_adapter import IsolatedFilesystemAdapter
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
-from opensandbox.exceptions import SandboxApiException
-from opensandbox.models.filesystem import MoveEntry, WriteEntry
+from opensandbox.exceptions import SandboxApiException, SandboxException
+from opensandbox.models.filesystem import ContentReplaceEntry, MoveEntry, WriteEntry
 from opensandbox.models.sandboxes import SandboxEndpoint
 from opensandbox.sync.adapters.isolated_filesystem_adapter import (
     IsolatedFilesystemAdapterSync,
@@ -159,3 +159,138 @@ def test_sync_move_files_reports_server_error(
     assert exc_info.value.status_code == status
     assert exc_info.value.error.code == code
     assert message in str(exc_info.value)
+
+
+def _execd_isolated_replace_handler(
+    requests: list[httpx.Request],
+) -> httpx.MockTransport:
+    """Mirror execd IsolatedSessionController.ReplaceContent(): empty 200 unless verbose=true."""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.params.get("verbose") == "true":
+            return httpx.Response(
+                200,
+                json={"/workspace/app.txt": {"replacedCount": 3}},
+            )
+        return httpx.Response(200, content=b"")
+
+    return httpx.MockTransport(handle)
+
+
+@pytest.mark.asyncio
+async def test_async_isolated_replace_contents_detailed_sends_verbose_true() -> None:
+    requests: list[httpx.Request] = []
+    config = ConnectionConfig(
+        protocol="http",
+        transport=_execd_isolated_replace_handler(requests),
+    )
+    adapter = IsolatedFilesystemAdapter(config, _endpoint(), SESSION_ID)
+    entries = [
+        ContentReplaceEntry(
+            path="/workspace/app.txt", old_content="foo", new_content="bar"
+        )
+    ]
+    try:
+        await adapter.replace_contents(entries)
+        results = await adapter.replace_contents_detailed(entries)
+
+        expected_path = f"/v1/isolated/session/{SESSION_ID}/files/replace"
+        assert [r.url.path for r in requests] == [expected_path, expected_path]
+        assert "verbose" not in requests[0].url.params
+        assert requests[1].url.params.get("verbose") == "true"
+        assert [(r.path, r.replaced_count) for r in results] == [
+            ("/workspace/app.txt", 3)
+        ]
+    finally:
+        await adapter.aclose()
+
+
+def test_sync_isolated_replace_contents_detailed_sends_verbose_true() -> None:
+    requests: list[httpx.Request] = []
+    config = ConnectionConfigSync(
+        protocol="http",
+        transport=_execd_isolated_replace_handler(requests),
+    )
+    adapter = IsolatedFilesystemAdapterSync(config, _endpoint(), SESSION_ID)
+    entries = [
+        ContentReplaceEntry(
+            path="/workspace/app.txt", old_content="foo", new_content="bar"
+        )
+    ]
+    try:
+        adapter.replace_contents(entries)
+        results = adapter.replace_contents_detailed(entries)
+
+        expected_path = f"/v1/isolated/session/{SESSION_ID}/files/replace"
+        assert [r.url.path for r in requests] == [expected_path, expected_path]
+        assert "verbose" not in requests[0].url.params
+        assert requests[1].url.params.get("verbose") == "true"
+        assert [(r.path, r.replaced_count) for r in results] == [
+            ("/workspace/app.txt", 3)
+        ]
+    finally:
+        adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_async_isolated_replace_empty_200_and_bad_json() -> None:
+    empty_adapter = IsolatedFilesystemAdapter(
+        ConnectionConfig(
+            protocol="http",
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, content=b"")),
+        ),
+        _endpoint(),
+        SESSION_ID,
+    )
+    bad_json_adapter = IsolatedFilesystemAdapter(
+        ConnectionConfig(
+            protocol="http",
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, content=b"not-json")
+            ),
+        ),
+        _endpoint(),
+        SESSION_ID,
+    )
+    entries = [
+        ContentReplaceEntry(path="/workspace/app.txt", old_content="a", new_content="b")
+    ]
+    try:
+        assert await empty_adapter.replace_contents_detailed(entries) == []
+        with pytest.raises(SandboxException):
+            await bad_json_adapter.replace_contents(entries)
+    finally:
+        await empty_adapter.aclose()
+        await bad_json_adapter.aclose()
+
+
+def test_sync_isolated_replace_empty_200_and_bad_json() -> None:
+    empty_adapter = IsolatedFilesystemAdapterSync(
+        ConnectionConfigSync(
+            protocol="http",
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, content=b"")),
+        ),
+        _endpoint(),
+        SESSION_ID,
+    )
+    bad_json_adapter = IsolatedFilesystemAdapterSync(
+        ConnectionConfigSync(
+            protocol="http",
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, content=b"not-json")
+            ),
+        ),
+        _endpoint(),
+        SESSION_ID,
+    )
+    entries = [
+        ContentReplaceEntry(path="/workspace/app.txt", old_content="a", new_content="b")
+    ]
+    try:
+        assert empty_adapter.replace_contents_detailed(entries) == []
+        with pytest.raises(SandboxException):
+            bad_json_adapter.replace_contents(entries)
+    finally:
+        empty_adapter.close()
+        bad_json_adapter.close()

@@ -178,6 +178,7 @@ func run(startSampler func(context.Context) <-chan struct{}) int {
 	}
 
 	ctrl := controller.InitCodeRunner()
+	controller.InitFileWatches()
 	commandJanitorCtx, stopCommandJanitor := context.WithCancel(context.Background())
 	defer stopCommandJanitor()
 	if err := ctrl.StartCommandOutputJanitor(commandJanitorCtx); err != nil {
@@ -317,6 +318,9 @@ func runHTTPServer(
 		ctxSignals...,
 	)
 	defer stopSignals()
+	// Watch streams never end on their own, so end them when shutdown starts.
+	stopWatchesOnShutdown := context.AfterFunc(serverCtx, controller.StopFileWatches)
+	defer stopWatchesOnShutdown()
 	startup := func() error {
 		if flag.RuntimeInit {
 			// Runtime-init mode: preStart and the entrypoint are applied by

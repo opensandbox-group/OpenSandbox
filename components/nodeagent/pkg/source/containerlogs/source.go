@@ -44,7 +44,8 @@ import (
 )
 
 const (
-	sourceName = api.SourceNameContainerLogs
+	sourceName     = api.SourceNameContainerLogs
+	watchBatchSize = 4096
 	// This must not exceed the state package's on-disk checkpoint limit.
 	maxFingerprintHashBytes = 4096
 )
@@ -72,7 +73,9 @@ func init() {
 			return nil, err
 		}
 		cfg := dependencies.Config
-		return newSource(sourceConfig{LogRoot: cfg.LogRoot, MaxLineBytes: cfg.MaxLineBytes, PartialTimeout: cfg.PartialTimeout, ReconcileInterval: config.InternalReconcileInterval, EndedStateRetention: cfg.EndedStateRetention, PruneEndedState: pruneEndedState(cfg)}, dependencies.Store, checkpoints, dependencies.Logger, dependencies.OnError), nil
+		source := newSource(sourceConfig{LogRoot: cfg.LogRoot, MaxLineBytes: cfg.MaxLineBytes, PartialTimeout: cfg.PartialTimeout, ReconcileInterval: config.InternalReconcileInterval, EndedStateRetention: cfg.EndedStateRetention, PruneEndedState: pruneEndedState(cfg)}, dependencies.Store, checkpoints, dependencies.Logger, dependencies.OnError)
+		source.onWatchOverflow = dependencies.OnWatchOverflow
+		return source, nil
 	})
 }
 
@@ -102,11 +105,12 @@ type sourceConfig struct {
 }
 
 type containerLogSource struct {
-	cfg     sourceConfig
-	store   store.View
-	state   checkpointStore
-	log     logger.Logger
-	onError func(error)
+	cfg             sourceConfig
+	store           store.View
+	state           checkpointStore
+	log             logger.Logger
+	onError         func(error)
+	onWatchOverflow func(bool)
 
 	mu                           sync.Mutex
 	streams                      map[string]*streamRuntime
@@ -114,6 +118,7 @@ type containerLogSource struct {
 	cancel                       context.CancelFunc
 	done                         chan struct{}
 	scanCursor                   int
+	overflowScope                string
 	epochID                      string
 	watches                      map[string]watchIdentity
 	pendingRootWatchReplacements map[string]map[string]struct{}
@@ -601,7 +606,7 @@ func (s *containerLogSource) commitCompletedLocked(runtime *streamRuntime) error
 func (s *containerLogSource) run(ctx context.Context) {
 	defer close(s.done)
 	defer close(s.out)
-	watcher, err := fsnotify.NewWatcher()
+	watcher, err := fsnotify.NewBufferedWatcher(watchBatchSize)
 	if err != nil {
 		s.fail(err)
 		return
@@ -611,19 +616,16 @@ func (s *containerLogSource) run(ctx context.Context) {
 		s.fail(err)
 		return
 	}
-	if err := s.scanAll(ctx, watcher); err != nil {
-		s.fail(err)
-	}
 	ticker := time.NewTicker(s.cfg.ReconcileInterval)
 	defer ticker.Stop()
+	s.reconcile(ctx, watcher, false)
 	for {
+		var tick time.Time
+		var overflow bool
 		select {
 		case <-ctx.Done():
 			return
 		case <-s.store.Changes():
-			if err := s.scanAll(ctx, watcher); err != nil {
-				s.fail(err)
-			}
 		case event, ok := <-watcher.Events:
 			if !ok {
 				if err := s.recordWatchDiscontinuityAll("event-channel-closed"); err != nil {
@@ -632,14 +634,9 @@ func (s *containerLogSource) run(ctx context.Context) {
 				s.fail(errors.New("fsnotify event channel closed"))
 				return
 			}
-			if event.Name != "" {
-				if err := s.recordUnobservedWatchEvent(event); err != nil {
-					s.fail(err)
-					continue
-				}
-				if err := s.scanAll(ctx, watcher); err != nil {
-					s.fail(err)
-				}
+			if err := s.recordWatchBatch(watcher.Events, event); err != nil {
+				s.fail(err)
+				continue
 			}
 		case err, ok := <-watcher.Errors:
 			if !ok {
@@ -649,21 +646,92 @@ func (s *containerLogSource) run(ctx context.Context) {
 				s.fail(errors.New("fsnotify error channel closed"))
 				return
 			}
-			if err != nil {
+			if err == nil {
+				continue
+			}
+			if errors.Is(err, fsnotify.ErrEventOverflow) {
+				overflow = true
+			} else {
 				if recordErr := s.recordWatchDiscontinuityAll("watch-error-" + uuid.NewString()); recordErr != nil {
 					s.fail(recordErr)
 					return
 				}
 				s.fail(fmt.Errorf("fsnotify: %w", err))
-				if scanErr := s.scanAll(ctx, watcher); scanErr != nil {
-					s.fail(scanErr)
-				}
 			}
-		case now := <-ticker.C:
-			if err := s.scanAll(ctx, watcher); err != nil {
-				s.fail(err)
+		case tick = <-ticker.C:
+		}
+		s.reconcile(ctx, watcher, overflow)
+		if !tick.IsZero() {
+			s.flushExpired(ctx, tick)
+		}
+	}
+}
+
+func (s *containerLogSource) recordWatchBatch(events <-chan fsnotify.Event, first fsnotify.Event) error {
+	if err := s.recordUnobservedWatchEvent(first); err != nil {
+		return err
+	}
+	// Rescan at the first non-write event while rotated files may still exist.
+	if first.Op != fsnotify.Write {
+		return nil
+	}
+	pending := len(events)
+	if pending == 0 {
+		return nil
+	}
+	seen := map[fsnotify.Event]bool{first: true}
+	for range pending {
+		event := <-events
+		if event.Op != fsnotify.Write {
+			return s.recordUnobservedWatchEvent(event)
+		}
+		if !seen[event] {
+			seen[event] = true
+			if err := s.recordUnobservedWatchEvent(event); err != nil {
+				return err
 			}
-			s.flushExpired(ctx, now)
+		}
+	}
+	return nil
+}
+
+func (s *containerLogSource) recordOverflow(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// Reuse one gap until a complete scan succeeds, including for streams
+	// that start monitoring during an interrupted scan.
+	if s.overflowScope == "" {
+		s.overflowScope = "watch-error-" + uuid.NewString()
+		if s.onWatchOverflow != nil {
+			s.onWatchOverflow(true)
+		}
+		s.log.Warnf("container log watch overflow; recording coverage gap and rescanning: %v", fsnotify.ErrEventOverflow)
+	}
+	return s.recordWatchDiscontinuityAll(s.overflowScope)
+}
+
+func (s *containerLogSource) reconcile(ctx context.Context, watcher *fsnotify.Watcher, overflow bool) {
+	if overflow || s.overflowScope != "" {
+		if err := s.recordOverflow(ctx); err != nil {
+			s.fail(err)
+			return
+		}
+	}
+	if err := s.scanAll(ctx, watcher); err != nil {
+		// Yield to the event loop if finalization encounters another overflow.
+		if errors.Is(err, fsnotify.ErrEventOverflow) {
+			err = s.recordOverflow(ctx)
+		}
+		if err != nil {
+			s.fail(err)
+		}
+		return
+	}
+	if s.overflowScope != "" {
+		s.overflowScope = ""
+		if s.onWatchOverflow != nil {
+			s.onWatchOverflow(false)
 		}
 	}
 }
@@ -957,7 +1025,7 @@ func (s *containerLogSource) recordWatchDiscontinuity(runtime *streamRuntime, sc
 
 func (s *containerLogSource) drainWatcherSignals(watcher *fsnotify.Watcher, logDirectory string) (bool, error) {
 	hadRelevantActivity := false
-	for {
+	for range watchBatchSize {
 		select {
 		case event, ok := <-watcher.Events:
 			if !ok {
@@ -979,6 +1047,9 @@ func (s *containerLogSource) drainWatcherSignals(watcher *fsnotify.Watcher, logD
 				}
 				return true, errors.New("fsnotify error channel closed")
 			}
+			if errors.Is(watchErr, fsnotify.ErrEventOverflow) {
+				return true, watchErr
+			}
 			if watchErr != nil {
 				if err := s.recordWatchDiscontinuityAll("watch-error-" + uuid.NewString()); err != nil {
 					return true, err
@@ -989,6 +1060,7 @@ func (s *containerLogSource) drainWatcherSignals(watcher *fsnotify.Watcher, logD
 			return hadRelevantActivity, nil
 		}
 	}
+	return true, nil
 }
 
 func watchEventRelevantToStream(logDirectory, eventName string) bool {
