@@ -98,7 +98,21 @@ A watch is never resumed, because the events in the gap would be lost unseen. Af
 
 ## Watching as Another Identity
 
-Under `GET /v1/filesystem/{uid}/{gid}/files/watch`, the watch runs with that user's and group's credentials, so it only sees directories they can read. In Python, TypeScript, Java / Kotlin and C#, call `watch` on the client that `files_with_identity` / `filesWithIdentity` / `FilesWithIdentity` returns.
+Under `GET /v1/filesystem/{uid}/{gid}/files/watch`, the watch runs with that user's and group's credentials, so it only sees directories they can read. In each SDK, watch through the client that `files_with_identity` / `filesWithIdentity` / `FilesWithIdentity` returns. In Go, that client exposes watching through the optional `WatchFilesystem` capability:
+
+```go
+userFiles, err := sandbox.FilesWithIdentity(1001, 1001)
+if err != nil {
+    return err
+}
+if watcher, ok := userFiles.(opensandbox.WatchFilesystem); ok {
+    err = watcher.WatchFiles(ctx, "/home/app", opensandbox.WatchOptions{},
+        func(event opensandbox.FilesystemEvent) error {
+            fmt.Println(event.Type, event.Path)
+            return nil
+        })
+}
+```
 
 ## execd Configuration
 
