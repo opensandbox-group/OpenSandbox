@@ -576,6 +576,12 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 		poolRef string
 		// cohortOverride replaces the shared survivor slice for this phase only.
 		cohortOverride []*rolloutSurvivor
+		// Optional capture slices populated by runPhase for callers that stitch
+		// consecutive sub-windows (such as multi-wave pool rollouts) into one phase.
+		outAttempts  *[]rolloutCreateAttempt
+		outAPIAck    *[]float64
+		outFirstPing *[]float64
+		outPhaseEnd  *time.Time
 	}
 
 	runPhase := func(
@@ -949,6 +955,17 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 						diskIOErrors++
 						recordError("survivor_disk_io_"+phaseName, "survivor_disk_io_error", s.ID, eStr)
 					}
+					// If the background IO probe stayed alive across a multi-second window
+					// without emitting a single completion or error line, os.fsync likely hung.
+					stallMinWindow := time.Duration(ioIntervalS * 3.0 * float64(time.Second))
+					if stallMinWindow < 3*time.Second {
+						stallMinWindow = 3 * time.Second
+					}
+					if s.IOProbeStarted && procAlive && len(lats) == 0 && len(ioErrs) == 0 && phaseEnd.Sub(phaseStart) >= stallMinWindow {
+						diskIOErrors++
+						recordError("survivor_disk_io_"+phaseName, "survivor_disk_io_stalled", s.ID,
+							fmt.Sprintf("background disk IO probe produced 0 ops over %.1fs", phaseEnd.Sub(phaseStart).Seconds()))
+					}
 					verifyMu.Unlock()
 
 					if phaseEgress != nil && s.HasEgressPolicy && execd != nil {
@@ -1132,6 +1149,20 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 		}
 		if len(pErrCounts) > 0 {
 			pr.Errors = pErrCounts
+		}
+		if pHooks != nil {
+			if pHooks.outAttempts != nil {
+				*pHooks.outAttempts = append(*pHooks.outAttempts, attempts...)
+			}
+			if pHooks.outAPIAck != nil {
+				*pHooks.outAPIAck = append(*pHooks.outAPIAck, pAPIAck...)
+			}
+			if pHooks.outFirstPing != nil {
+				*pHooks.outFirstPing = append(*pHooks.outFirstPing, pFirstPing...)
+			}
+			if pHooks.outPhaseEnd != nil {
+				*pHooks.outPhaseEnd = phaseEnd
+			}
 		}
 		pMu.Unlock()
 
@@ -1690,12 +1721,22 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 		var drainingPodMu sync.RWMutex
 		var drainingActive atomic.Bool
 		var firstWaveDraining []string
+		var (
+			combinedAttempts  []rolloutCreateAttempt
+			combinedAPIAck    []float64
+			combinedFirstPing []float64
+			lastPhaseEnd      time.Time
+		)
 		pHooks := &phaseHooks{
 			oldPodSet:       drainingPodSet,
 			oldPodMu:        &drainingPodMu,
 			placementActive: &drainingActive,
 			poolRef:         poolRef,
 			cohortOverride:  poolSurvivors,
+			outAttempts:     &combinedAttempts,
+			outAPIAck:       &combinedAPIAck,
+			outFirstPing:    &combinedFirstPing,
+			outPhaseEnd:     &lastPhaseEnd,
 		}
 
 		drainHold := time.Duration(spec.DrainHoldSeconds) * time.Second
@@ -1768,63 +1809,115 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 		migState := newPauseMigrationState()
 		curDraining := firstWaveDraining
 		maxWaves := len(oldPodSet) + 2
-		var waveErr error
-		for wave := 0; wave < maxWaves && ctx.Err() == nil; wave++ {
-			var waveCohort []*rolloutSurvivor
-			for _, podName := range curDraining {
-				if list := survivorsByPod[podName]; len(list) > 0 {
-					waveCohort = append(waveCohort, list...)
-					delete(survivorsByPod, podName)
-				}
-			}
-			if len(unassignedOld) > 0 {
-				waveCohort = append(waveCohort, unassignedOld...)
-				unassignedOld = nil
-			}
-			_ = pauseAndPublishCohort(opPrefix, migState, waveCohort, session.PodAlive)
-
-			if len(curDraining) > 0 {
-				if wErr := session.WaitPodsDeleted(ctx, curDraining, waveTimeout); wErr != nil {
-					waveErr = wErr
-					break
-				}
-			}
-
-			aliveOld, aErr := session.OldPodsAlive(ctx)
-			if aErr == nil && aliveOld == 0 {
-				break
-			}
-
-			nextDrain, nErr := session.WaitDraining(ctx, waveTimeout)
-			if nErr != nil {
-				waveErr = nErr
-				break
-			}
-			if nextDrain == nil || len(nextDrain.DrainingOldPods) == 0 {
-				break
-			}
-			curDraining = nextDrain.DrainingOldPods
-		}
-		for podName, list := range survivorsByPod {
-			for _, sv := range list {
-				client.BestEffortDelete(sv.ID)
-			}
-			delete(survivorsByPod, podName)
-		}
-		for _, sv := range unassignedOld {
-			client.BestEffortDelete(sv.ID)
-		}
-		if migState.checkedPres {
-			preserved := migState.preservedAll
-			migState.pm.OldPodPreservedUntilPublish = &preserved
-		}
-
 		var compRes *RolloutTriggerResult
 		var compErr error
-		if waveErr != nil {
-			compErr = waveErr
-		} else {
-			compRes, compErr = session.WaitCompleted(ctx, waveTimeout)
+
+		// Keep incremental create and old-Pod placement probes running continuously
+		// across Pause-Drain migration, subsequent drain waves, old-Pod GC, and
+		// WaitCompleted (using an empty survivor override so paused survivors are not pinged).
+		stageBHooks := &phaseHooks{
+			oldPodSet:       drainingPodSet,
+			oldPodMu:        &drainingPodMu,
+			placementActive: &drainingActive,
+			poolRef:         poolRef,
+			cohortOverride:  []*rolloutSurvivor{},
+			outAttempts:     &combinedAttempts,
+			outAPIAck:       &combinedAPIAck,
+			outFirstPing:    &combinedFirstPing,
+			outPhaseEnd:     &lastPhaseEnd,
+		}
+		prB := runPhase(phaseName, "disruption", phaseName, stageBHooks, func(pCtx context.Context) (*RolloutTriggerResult, error) {
+			var waveErr error
+			for wave := 0; wave < maxWaves && pCtx.Err() == nil; wave++ {
+				var waveCohort []*rolloutSurvivor
+				for _, podName := range curDraining {
+					if list := survivorsByPod[podName]; len(list) > 0 {
+						waveCohort = append(waveCohort, list...)
+						delete(survivorsByPod, podName)
+					}
+				}
+				if len(unassignedOld) > 0 {
+					waveCohort = append(waveCohort, unassignedOld...)
+					unassignedOld = nil
+				}
+				_ = pauseAndPublishCohort(opPrefix, migState, waveCohort, session.PodAlive)
+
+				if len(curDraining) > 0 {
+					if wErr := session.WaitPodsDeleted(pCtx, curDraining, waveTimeout); wErr != nil {
+						waveErr = wErr
+						break
+					}
+				}
+
+				aliveOld, aErr := session.OldPodsAlive(pCtx)
+				if aErr == nil && aliveOld == 0 {
+					break
+				}
+
+				nextDrain, nErr := session.WaitDraining(pCtx, waveTimeout)
+				if nErr != nil {
+					waveErr = nErr
+					break
+				}
+				if nextDrain == nil || len(nextDrain.DrainingOldPods) == 0 {
+					break
+				}
+				curDraining = nextDrain.DrainingOldPods
+				drainingPodMu.Lock()
+				for _, p := range curDraining {
+					drainingPodSet[p] = struct{}{}
+				}
+				drainingPodMu.Unlock()
+			}
+			for podName, list := range survivorsByPod {
+				for _, sv := range list {
+					client.BestEffortDelete(sv.ID)
+				}
+				delete(survivorsByPod, podName)
+			}
+			for _, sv := range unassignedOld {
+				client.BestEffortDelete(sv.ID)
+			}
+			if migState.checkedPres {
+				preserved := migState.preservedAll
+				migState.pm.OldPodPreservedUntilPublish = &preserved
+			}
+
+			if waveErr != nil {
+				compErr = waveErr
+				return nil, waveErr
+			}
+			compRes, compErr = session.WaitCompleted(pCtx, waveTimeout)
+			return compRes, compErr
+		})
+
+		// Merge Stage B incremental create/placement telemetry into Stage A's phase result.
+		pr.TotalCreates += prB.TotalCreates
+		pr.SucceededCreates += prB.SucceededCreates
+		pr.FailedCreates += prB.FailedCreates
+		if pr.TotalCreates > 0 {
+			pr.CreateSuccessPct = float64(pr.SucceededCreates) * 100.0 / float64(pr.TotalCreates)
+		}
+		pr.CreatesCheckedPlacement += prB.CreatesCheckedPlacement
+		pr.CreatesOnOldPods += prB.CreatesOnOldPods
+		if len(combinedAttempts) > 0 {
+			pr.MaxOutageWindowMs = computeMaxOutageWindowMs(combinedAttempts, lastPhaseEnd)
+		} else if prB.MaxOutageWindowMs > pr.MaxOutageWindowMs {
+			pr.MaxOutageWindowMs = prB.MaxOutageWindowMs
+		}
+		if len(combinedAPIAck) > 0 {
+			pr.APIAck = report.ComputeLatencyDist(combinedAPIAck)
+		}
+		if len(combinedFirstPing) > 0 {
+			pr.FirstPing = report.ComputeLatencyDist(combinedFirstPing)
+		}
+		if len(prB.Errors) > 0 {
+			if pr.Errors == nil {
+				pr.Errors = make(map[string]int, len(prB.Errors))
+			}
+			for k, v := range prB.Errors {
+				pr.Errors[k] += v
+			}
 		}
 		if compRes != nil {
 			pr.UpgradePhases = compRes.UpgradePhases
@@ -2604,6 +2697,103 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 			}
 		}
 
+		if sc == "multi_fastlet_colocation" {
+			holdDur := trigOpts.ColocationHold
+			if holdDur <= 0 {
+				holdDur = 10 * time.Second
+			}
+			trigOpts.OnColocationReady = func(cCtx context.Context, colocPoolName string) error {
+				// Drive live sandbox create -> write+fsync -> delete workloads directly against
+				// the temporary co-located Fastlet pool so shared hostPath cache/GC contention
+				// between co-located Fastlets is actively exercised during the hold window.
+				holdCtx, holdCancel := context.WithTimeout(cCtx, holdDur)
+				defer holdCancel()
+
+				var (
+					wWG       sync.WaitGroup
+					wErrMu    sync.Mutex
+					firstErr  error
+					colocOK   atomic.Int32
+					colocFail atomic.Int32
+				)
+				for worker := 0; worker < 2; worker++ {
+					wWG.Add(1)
+					go func(idx int) {
+						defer wWG.Done()
+						for iter := 0; holdCtx.Err() == nil; iter++ {
+							opCtx, opCancel := context.WithTimeout(cCtx, defaultRolloutCreateTimeout)
+							cRes, cErr := client.CreateSandbox(opCtx, CreateOptions{
+								TemplateID:            templateID,
+								Image:                 baseImage,
+								ResourceLimits:        limits,
+								Extensions:            map[string]string{"poolRef": colocPoolName},
+								ReadinessPollInterval: pollInterval,
+								ReadyTimeout:          defaultRolloutCreateTimeout,
+								SkipFirstExec:         true,
+								Metadata: map[string]string{
+									"bench-suite":  s.Name(),
+									"bench-run-id": rc.RunID,
+									"bench-phase":  "multi_fastlet_colocation_pool",
+									"bench-worker": fmt.Sprintf("%d-%d", idx, iter),
+								},
+							})
+							if cErr != nil || cRes == nil || cRes.SandboxID == "" {
+								opCancel()
+								if cErr == nil {
+									cErr = fmt.Errorf("empty create response on co-located pool %s", colocPoolName)
+								}
+								colocFail.Add(1)
+								code, _, _, _ := ClassifyError(cErr)
+								if code == "" {
+									code = "colocation_create_error"
+								}
+								recordError("colocation_pool_workload", code, colocPoolName, cErr.Error())
+								wErrMu.Lock()
+								if firstErr == nil {
+									firstErr = cErr
+								}
+								wErrMu.Unlock()
+								return
+							}
+							sbxID := cRes.SandboxID
+							if execd, rErr := client.ResolveExecd(opCtx, sbxID); rErr == nil && execd != nil {
+								ioCmd := fmt.Sprintf("dd if=/dev/zero of=/var/tmp/coloc-%d.bin bs=1M count=4 conv=fsync status=none && sync", iter)
+								if _, eErr := client.ExecCommandWithRetry(opCtx, execd, ioCmd, 2, 150*time.Millisecond); eErr != nil {
+									colocFail.Add(1)
+									code, _, _, _ := ClassifyError(eErr)
+									if code == "" {
+										code = "colocation_exec_error"
+									}
+									recordError("colocation_pool_workload", code, sbxID, eErr.Error())
+									wErrMu.Lock()
+									if firstErr == nil {
+										firstErr = eErr
+									}
+									wErrMu.Unlock()
+								} else {
+									colocOK.Add(1)
+								}
+							} else {
+								colocOK.Add(1)
+							}
+							opCancel()
+							delCtx, delCancel := context.WithTimeout(context.Background(), 20*time.Second)
+							_ = client.Delete(delCtx, sbxID)
+							delCancel()
+						}
+					}(worker)
+				}
+				wWG.Wait()
+				if firstErr != nil {
+					return fmt.Errorf("co-located pool %s live workload failed (ok=%d fail=%d): %w", colocPoolName, colocOK.Load(), colocFail.Load(), firstErr)
+				}
+				if colocOK.Load() == 0 {
+					return fmt.Errorf("co-located pool %s completed 0 live sandboxes during hold", colocPoolName)
+				}
+				return nil
+			}
+		}
+
 		phases = append(phases, runPhase(sc, "disruption", sc, pHooks, func(pCtx context.Context) (*RolloutTriggerResult, error) {
 			return hooks.RolloutTrigger.TriggerRollout(pCtx, sc, trigOpts)
 		}))
@@ -2741,6 +2931,13 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 				failureReasons = append(failureReasons, fmt.Sprintf("controller_rollout: %d create(s) failed after FastPath reconnected", ph.PostReconnectCreateFailures))
 			}
 			if inf := ph.ControllerInflight; inf != nil {
+				if inf.Attempted > 0 && inf.OverlappedPatchCount == 0 {
+					failureReasons = append(failureReasons, fmt.Sprintf("controller_rollout: 0/%d in-flight FastPath RPC(s) overlapped Deployment.Patch", inf.Attempted))
+				}
+				if inf.Attempted > 0 && inf.OverlappedTermCount == 0 {
+					log.Warn("controller_rollout in-flight RPCs overlapped Patch but completed before observed Pod termination start",
+						"attempted", inf.Attempted, "overlapped_patch", inf.OverlappedPatchCount)
+				}
 				if inf.Aborted > 0 {
 					failureReasons = append(failureReasons, fmt.Sprintf("controller_rollout: %d/%d pre-SIGTERM in-flight FastPath RPC(s) aborted", inf.Aborted, inf.Attempted))
 				}
@@ -2819,31 +3016,41 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 			"recovery_t_first_ping":   report.ComputeLatencyDist(recoverFirstPing),
 		},
 		Extra: map[string]any{
-			"scenarios":                       spec.Scenarios,
-			"target_rps":                      spec.TargetRPS,
-			"survivor_count":                  spec.SurvivorCount,
-			"disk_io_probe_interval_ms":       spec.DiskIOProbeIntervalMs,
-			"disk_io_write_kib":               ioWriteKiB,
-			"pause_dirty_mib":                 spec.PauseDirtyMiB,
-			"pause_dirty_memory_mib":          spec.PauseDirtyMemoryMiB,
-			"pause_concurrency":               spec.PauseConcurrency,
-			"controller_inflight_ops":         spec.ControllerInflightOps,
-			"egress_verify_active":            egressActive,
-			"pool_name":                       spec.PoolName,
-			"daemonset_name":                  spec.DaemonSetName,
-			"controller_deployment_name":      spec.ControllerDeploymentName,
-			"phases":                          phases,
-			"worst_max_outage_window_ms":      worstOutageMs,
-			"worst_survivor_disk_io_stall_ms": worstDiskIOStallMs,
-			"min_create_success_pct":          minCreateSuccessPct,
-			"total_survivor_drops":            totalSurvivorDrops,
-			"total_long_proc_drops":           totalLongProcDrops,
-			"total_survivor_disk_io_errors":   totalDiskIOErrors,
-			"survivor_setup_failures":         setupFailCount,
-			"baseline_api_ack_p99_ms":         baseAckDist.P99Ms,
-			"baseline_first_ping_p99_ms":      basePingDist.P99Ms,
-			"post_rollout_create_success_pct": postRolloutSuccessPct,
-			"failure_reasons":                 failureReasons,
+			"scenarios":                            spec.Scenarios,
+			"target_rps":                           spec.TargetRPS,
+			"baseline_seconds":                     spec.BaselineSeconds,
+			"post_rollout_seconds":                 spec.PostRolloutSeconds,
+			"rollout_timeout_seconds":              spec.RolloutTimeoutSeconds,
+			"colocation_hold_seconds":              spec.ColocationHoldSeconds,
+			"drain_hold_seconds":                   spec.DrainHoldSeconds,
+			"blocked_observe_seconds":              spec.BlockedObserveSeconds,
+			"survivor_count":                       spec.SurvivorCount,
+			"survivor_probe_interval_ms":           spec.SurvivorProbeIntervalMs,
+			"survivor_create_concurrency":          spec.SurvivorCreateConcurrency,
+			"disk_io_probe_interval_ms":            spec.DiskIOProbeIntervalMs,
+			"disk_io_write_kib":                    ioWriteKiB,
+			"pause_dirty_mib":                      spec.PauseDirtyMiB,
+			"pause_dirty_memory_mib":               spec.PauseDirtyMemoryMiB,
+			"pause_concurrency":                    spec.PauseConcurrency,
+			"controller_inflight_ops":              spec.ControllerInflightOps,
+			"egress_verify_active":                 egressActive,
+			"relax_anti_affinity_for_pool_rollout": spec.RelaxAntiAffinityForPoolRollout == nil || *spec.RelaxAntiAffinityForPoolRollout,
+			"readiness_poll_ms":                    spec.ReadinessPollMs,
+			"pool_name":                            spec.PoolName,
+			"daemonset_name":                       spec.DaemonSetName,
+			"controller_deployment_name":           spec.ControllerDeploymentName,
+			"phases":                               phases,
+			"worst_max_outage_window_ms":           worstOutageMs,
+			"worst_survivor_disk_io_stall_ms":      worstDiskIOStallMs,
+			"min_create_success_pct":               minCreateSuccessPct,
+			"total_survivor_drops":                 totalSurvivorDrops,
+			"total_long_proc_drops":                totalLongProcDrops,
+			"total_survivor_disk_io_errors":        totalDiskIOErrors,
+			"survivor_setup_failures":              setupFailCount,
+			"baseline_api_ack_p99_ms":              baseAckDist.P99Ms,
+			"baseline_first_ping_p99_ms":           basePingDist.P99Ms,
+			"post_rollout_create_success_pct":      postRolloutSuccessPct,
+			"failure_reasons":                      failureReasons,
 		},
 	}
 	errMu.Lock()

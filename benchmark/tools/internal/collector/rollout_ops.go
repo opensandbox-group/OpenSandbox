@@ -81,6 +81,10 @@ type RolloutTriggerOptions struct {
 	// in TriggerControllerRollout (after pre-patch K8s GET/LIST snapshots complete)
 	// so callers can launch in-flight FastPath RPCs right across the SIGTERM window.
 	OnBeforePatch func()
+	// OnColocationReady is an optional hook invoked by TriggerMultiFastletColocation
+	// once the co-located temporary Fastlet Pod(s) are Ready on the target node and
+	// before cleanup begins, allowing callers to run live workloads against the pool.
+	OnColocationReady func(ctx context.Context, poolName string) error
 }
 
 // RolloutTriggerResult summarizes a completed or timed-out rollout trigger operation.
@@ -283,7 +287,16 @@ func (c *ClusterOps) TriggerControllerRollout(ctx context.Context, opts RolloutT
 					}
 					oldSeen++
 					if p.DeletionTimestamp != nil && !p.DeletionTimestamp.IsZero() {
-						res.ControllerTermAt = p.DeletionTimestamp.Time
+						// Kubernetes sets metadata.deletionTimestamp to the termination deadline
+						// (deletion start + grace period); subtract the grace period to recover
+						// the actual SIGTERM / graceful-shutdown start instant.
+						termStart := p.DeletionTimestamp.Time
+						if p.DeletionGracePeriodSeconds != nil && *p.DeletionGracePeriodSeconds > 0 {
+							termStart = termStart.Add(-time.Duration(*p.DeletionGracePeriodSeconds) * time.Second)
+						} else if p.Spec.TerminationGracePeriodSeconds != nil && *p.Spec.TerminationGracePeriodSeconds > 0 {
+							termStart = termStart.Add(-time.Duration(*p.Spec.TerminationGracePeriodSeconds) * time.Second)
+						}
+						res.ControllerTermAt = termStart
 						break
 					}
 				}
@@ -705,7 +718,9 @@ func (c *ClusterOps) PreparePoolRolloutTarget(ctx context.Context, opts RolloutT
 		return "", false, nil, fmt.Errorf("no Ready Firecracker node found for temporary rollout pool")
 	}
 
-	_ = c.waitNodeSandboxesGone(ctx, ns, targetNode, 30*time.Second)
+	if err := c.waitNodeSandboxesGone(ctx, ns, targetNode, 30*time.Second); err != nil {
+		return "", false, nil, fmt.Errorf("wait sandboxes on node %q to drain before temporary rollout pool: %w", targetNode, err)
+	}
 
 	isoState, isoErr := c.IsolateFastletNode(ctx, targetNode)
 	if isoErr != nil {
@@ -1745,7 +1760,9 @@ func (c *ClusterOps) PrepareColocationNode(ctx context.Context, poolName, nodeNa
 	if ns == "" {
 		ns = c.cfg.ResourceNamespace
 	}
-	_ = c.waitNodeSandboxesGone(ctx, ns, targetNode, 30*time.Second)
+	if err := c.waitNodeSandboxesGone(ctx, ns, targetNode, 30*time.Second); err != nil {
+		return nil, fmt.Errorf("wait sandboxes on node %q to drain before multi-fastlet co-location: %w", targetNode, err)
+	}
 
 	isoState, isoErr := c.IsolateFastletNode(ctx, targetNode)
 	if isoErr != nil {
@@ -1835,7 +1852,10 @@ func (c *ClusterOps) TriggerMultiFastletColocation(ctx context.Context, opts Rol
 		tolerateIsolation = true
 		desiredColocPods = 2
 		if !c.isNodeIsolated(ctx, targetNode) {
-			_ = c.waitNodeSandboxesGone(ctx, ns, targetNode, 30*time.Second)
+			if err := c.waitNodeSandboxesGone(ctx, ns, targetNode, 30*time.Second); err != nil {
+				res.DurationSeconds = time.Since(start).Seconds()
+				return res, fmt.Errorf("wait sandboxes on node %q to drain before multi-fastlet co-location: %w", targetNode, err)
+			}
 			isoState, isoErr := c.IsolateFastletNode(ctx, targetNode)
 			if isoErr != nil {
 				if isoState != nil && (isoState.TaintAdded || len(isoState.DeletedPods) > 0) {
@@ -1883,6 +1903,9 @@ func (c *ClusterOps) TriggerMultiFastletColocation(ctx context.Context, opts Rol
 		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cleanCancel()
 
+		if wErr := c.waitPoolSandboxesGone(cleanCtx, ns, colocName, gvr); wErr != nil {
+			errs = append(errs, wErr)
+		}
 		if delErr := c.clients.DynamicClient.Resource(gvr).Namespace(ns).Delete(cleanCtx, colocName, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
 			errs = append(errs, delErr)
 		}
@@ -1955,20 +1978,35 @@ func (c *ClusterOps) TriggerMultiFastletColocation(ctx context.Context, opts Rol
 		return res, fmt.Errorf("poll co-located fastlet pods (%s/%s on %s): %w", ns, colocName, targetNode, pollErr)
 	}
 
-	// Hold the co-located Fastlet(s) briefly while background traffic exercises the primary pool.
-	holdTimer := time.NewTimer(opts.ColocationHold)
-	select {
-	case <-ctx.Done():
-		holdTimer.Stop()
-		res.DurationSeconds = time.Since(start).Seconds()
-		return res, ctx.Err()
-	case <-holdTimer.C:
+	// Hold the co-located Fastlet(s) while exercising live workloads directly on the
+	// co-located pool (when OnColocationReady is supplied) or sleeping for ColocationHold.
+	var workloadErr error
+	if opts.OnColocationReady != nil {
+		workloadErr = opts.OnColocationReady(ctx, colocName)
+	} else {
+		holdTimer := time.NewTimer(opts.ColocationHold)
+		select {
+		case <-ctx.Done():
+			holdTimer.Stop()
+			res.DurationSeconds = time.Since(start).Seconds()
+			return res, ctx.Err()
+		case <-holdTimer.C:
+		}
 	}
 
 	if err := cleanup(); err != nil {
 		res.DurationSeconds = time.Since(start).Seconds()
+		if workloadErr != nil {
+			res.Detail = fmt.Sprintf("co-located fastlet(s) %s workload error: %v; cleanup error: %v", strings.Join(colocPodNames, ","), workloadErr, err)
+			return res, errors.Join(workloadErr, fmt.Errorf("cleanup temporary co-located pool %s/%s: %w", ns, colocName, err))
+		}
 		res.Detail = fmt.Sprintf("co-located fastlet(s) %s started on %s, cleanup error: %v", strings.Join(colocPodNames, ","), res.TargetNode, err)
 		return res, fmt.Errorf("cleanup temporary co-located pool %s/%s: %w", ns, colocName, err)
+	}
+	if workloadErr != nil {
+		res.DurationSeconds = time.Since(start).Seconds()
+		res.Detail = fmt.Sprintf("co-located fastlet(s) %s workload on %s failed: %v", strings.Join(colocPodNames, ","), res.TargetNode, workloadErr)
+		return res, workloadErr
 	}
 
 	res.RolloutCompleted = true

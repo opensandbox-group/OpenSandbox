@@ -958,6 +958,7 @@ func (t *collectorRolloutTrigger) TriggerRollout(ctx context.Context, scenario s
 		RelaxAntiAffinity: opts.RelaxAntiAffinity,
 		AllowPreDrain:     opts.AllowPreDrain,
 		OnBeforePatch:     opts.OnBeforePatch,
+		OnColocationReady: opts.OnColocationReady,
 	})
 	return toSuiteRolloutResult(res), err
 }

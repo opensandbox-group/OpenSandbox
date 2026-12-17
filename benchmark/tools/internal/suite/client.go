@@ -92,6 +92,7 @@ type RolloutTriggerOptions struct {
 	RelaxAntiAffinity bool
 	AllowPreDrain     bool
 	OnBeforePatch     func()
+	OnColocationReady func(ctx context.Context, poolName string) error
 }
 
 // RolloutTriggerResult summarizes a completed or timed-out cluster rollout disruption.
