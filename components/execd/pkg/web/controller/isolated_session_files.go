@@ -330,10 +330,8 @@ func (c *IsolatedSessionController) UploadFile() {
 
 		perm := os.FileMode(0o644)
 		if meta.Permission.Mode != 0 {
-			mode, convErr := strconv.ParseUint(strconv.Itoa(meta.Permission.Mode), 8, 32)
-			if convErr == nil {
-				perm = os.FileMode(mode)
-			}
+			// parseUploadMetadata has already refused a mode that does not parse.
+			perm, _ = parseMode(meta.Permission.Mode)
 		}
 
 		if _, err := mv.WriteFileReader(filePath, file, perm); err != nil {
@@ -525,10 +523,12 @@ func (c *IsolatedSessionController) MakeDirs() {
 	for dir, perm := range request {
 		mode := os.FileMode(0o755)
 		if perm.Mode != 0 {
-			parsed, err := strconv.ParseUint(strconv.Itoa(perm.Mode), 8, 32)
-			if err == nil {
-				mode = os.FileMode(parsed)
+			parsed, err := parseMode(perm.Mode)
+			if err != nil {
+				c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
+				return
 			}
+			mode = parsed
 		}
 		if err := mv.MkdirAll(dir, mode); err != nil {
 			if os.IsNotExist(err) {
