@@ -241,7 +241,7 @@ public class SandboxConnectOptions
     /// <summary>
     /// Optional new Fast Sandbox lifetime in seconds. Only used by ResumeAsync.
     /// </summary>
-    public long? ResumeLifetimeSeconds { get; set; }
+    public int? TimeoutSeconds { get; set; }
 
     /// <summary>
     /// Gets or sets the connection configuration.
@@ -294,7 +294,7 @@ public class SandboxResumeOptions
     /// <summary>
     /// Optional new Fast Sandbox lifetime in seconds. Only used by ResumeAsync.
     /// </summary>
-    public long? ResumeLifetimeSeconds { get; set; }
+    public int? TimeoutSeconds { get; set; }
 
     /// <summary>
     /// Gets or sets whether to skip health checks after resuming.

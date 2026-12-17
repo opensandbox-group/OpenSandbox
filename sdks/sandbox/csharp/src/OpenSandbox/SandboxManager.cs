@@ -201,7 +201,7 @@ public sealed class SandboxManager : IAsyncDisposable
     /// <summary>Resumes a Fast Sandbox with a new lifetime in seconds.</summary>
     public Task ResumeSandboxWithTimeoutAsync(
         string sandboxId,
-        long timeoutSeconds,
+        int timeoutSeconds,
         CancellationToken cancellationToken = default)
     {
         return _sandboxes.ResumeWithLifetimeAsync(sandboxId, timeoutSeconds, cancellationToken);

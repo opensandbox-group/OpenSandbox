@@ -543,8 +543,9 @@ func TestResumeSandboxWithTimeout(t *testing.T) {
 		w.WriteHeader(http.StatusAccepted)
 	})
 	ctx := context.Background()
-	require.NoError(t, client.ResumeSandboxWithTimeout(ctx, "sbx-paused", time.Hour))
-	for _, invalid := range []time.Duration{0, -time.Second, 1500 * time.Millisecond} {
+	opts := SandboxFromTemplateOptions{TimeoutSeconds: 3600}
+	require.NoError(t, client.ResumeSandboxWithTimeout(ctx, "sbx-paused", opts.TimeoutSeconds))
+	for _, invalid := range []int{0, -1} {
 		require.Error(t, client.ResumeSandboxWithTimeout(ctx, "sbx-paused", invalid))
 	}
 }

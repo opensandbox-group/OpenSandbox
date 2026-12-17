@@ -403,12 +403,12 @@ func (c *LifecycleClient) ResumeSandbox(ctx context.Context, id string) error {
 	return c.resumeSandbox(ctx, id, nil)
 }
 
-// ResumeSandboxWithTimeout sets a new Fast Sandbox lifetime on resume.
-func (c *LifecycleClient) ResumeSandboxWithTimeout(ctx context.Context, id string, timeout time.Duration) error {
-	if timeout <= 0 || timeout%time.Second != 0 {
-		return fmt.Errorf("opensandbox: resume lifetime must be a positive whole number of seconds")
+// ResumeSandboxWithTimeout sets a new Fast Sandbox lifetime in seconds on resume.
+func (c *LifecycleClient) ResumeSandboxWithTimeout(ctx context.Context, id string, timeoutSeconds int) error {
+	if timeoutSeconds <= 0 {
+		return &InvalidArgumentError{Field: "TimeoutSeconds", Message: "resume lifetime must be positive"}
 	}
-	return c.resumeSandbox(ctx, id, map[string]int64{"timeout": int64(timeout / time.Second)})
+	return c.resumeSandbox(ctx, id, map[string]int{"timeout": timeoutSeconds})
 }
 
 func (c *LifecycleClient) resumeSandbox(ctx context.Context, id string, body any) error {
