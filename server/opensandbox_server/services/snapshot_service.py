@@ -849,7 +849,12 @@ class PersistedSnapshotService(SnapshotService):
                 current_record.source_sandbox_id,
                 restore_config=current_record.restore_config,
             )
-            if self._preserve_deleting_on_cleanup_failure and not cleaned:
+            # A late observation can see a retired CR. Keep the snapshot
+            # pair ID until the runtime confirms cleanup.
+            if not cleaned and (
+                self._preserve_deleting_on_cleanup_failure
+                or current_record.restore_config.fsb_snapshot_id
+            ):
                 return
             if self._claimable_deleting_record(current_record.id) is not None:
                 self._snapshot_repository.delete(current_record.id)
