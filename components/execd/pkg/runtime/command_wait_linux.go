@@ -32,24 +32,34 @@ func waitCommandWithExitBarrier(
 	cmd *exec.Cmd,
 	markBeforeReap func(error),
 ) error {
+	return waitCommandWithExitBarrierUsing(cmd, waitidNoWait, markBeforeReap)
+}
+
+func waitidNoWait(pid int) error {
+	var info unix.Siginfo
+	return unix.Waitid(
+		unix.P_PID,
+		pid,
+		&info,
+		unix.WEXITED|unix.WNOWAIT,
+		nil,
+	)
+}
+
+func waitCommandWithExitBarrierUsing(
+	cmd *exec.Cmd,
+	waitidFn func(int) error,
+	markBeforeReap func(error),
+) error {
 	if cmd == nil || cmd.Process == nil {
 		err := errors.New("isolated session command was not started")
 		markBeforeReap(err)
 		return err
 	}
 
-	var (
-		info       unix.Siginfo
-		barrierErr error
-	)
+	var barrierErr error
 	for {
-		err := unix.Waitid(
-			unix.P_PID,
-			cmd.Process.Pid,
-			&info,
-			unix.WEXITED|unix.WNOWAIT,
-			nil,
-		)
+		err := waitidFn(cmd.Process.Pid)
 		if err == nil {
 			break
 		}

@@ -265,15 +265,44 @@ func (mp *managedProcess) deliver(ws syscall.WaitStatus) {
 	})
 }
 
+func (mp *managedProcess) markExited() {
+	mp.stateMu.Lock()
+	mp.exited = true
+	mp.stateMu.Unlock()
+}
+
+func isWaitBarrierUnavailable(err error) bool {
+	return errors.Is(err, unix.EPERM) ||
+		errors.Is(err, unix.EACCES) ||
+		errors.Is(err, unix.ENOSYS)
+}
+
+func (mp *managedProcess) waitDirect(waitidFn func(int) error, afterBarrier func()) error {
+	deferMark := false
+	err := waitCommandWithExitBarrierUsing(mp.cmd, waitidFn, func(barrierErr error) {
+		if barrierErr != nil && isWaitBarrierUnavailable(barrierErr) {
+			// waitid(WNOWAIT) was rejected or unsupported while the child is
+			// still owned by cmd.Wait(); keep Cancel enabled until cmd.Wait()
+			// returns, then fall back to post-Wait suppression below.
+			deferMark = true
+		} else {
+			// Success marks exit before reap. Other barrier errors (e.g. ECHILD)
+			// cannot prove ownership, so fail closed before reaping.
+			mp.markExited()
+		}
+		if afterBarrier != nil {
+			afterBarrier()
+		}
+	})
+	if deferMark {
+		mp.markExited()
+	}
+	return err
+}
+
 func (mp *managedProcess) Wait() error {
 	if initReaper == nil {
-		return waitCommandWithExitBarrier(mp.cmd, func(_ error) {
-			// Success marks exit before reap. A failed barrier cannot prove
-			// ownership, so also disable signaling rather than risk PID reuse.
-			mp.stateMu.Lock()
-			mp.exited = true
-			mp.stateMu.Unlock()
-		})
+		return mp.waitDirect(waitidNoWait, nil)
 	}
 	<-mp.done
 	return mp.exitErr

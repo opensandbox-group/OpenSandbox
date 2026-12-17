@@ -20,10 +20,15 @@
 
 package runtime
 
-import "os/exec"
+import (
+	"os/exec"
+	"sync"
+)
 
 type managedProcess struct {
-	cmd *exec.Cmd
+	cmd     *exec.Cmd
+	stateMu sync.Mutex
+	exited  bool
 }
 
 func newManagedProcess(cmd *exec.Cmd) *managedProcess {
@@ -31,7 +36,23 @@ func newManagedProcess(cmd *exec.Cmd) *managedProcess {
 }
 
 func (mp *managedProcess) Wait() error {
-	return mp.cmd.Wait()
+	err := mp.cmd.Wait()
+	mp.stateMu.Lock()
+	mp.exited = true
+	mp.stateMu.Unlock()
+	return err
+}
+
+// Cancel provides cross-platform compatibility and best-effort suppression of
+// signals after Wait returns. Non-Linux Unix platforms lack Linux's WNOWAIT
+// pre-reap barrier, so this does not provide Linux's pre-reap PID/PGID
+// serialization guarantee.
+func (mp *managedProcess) Cancel(cancel func()) {
+	mp.stateMu.Lock()
+	defer mp.stateMu.Unlock()
+	if !mp.exited {
+		cancel()
+	}
 }
 
 func (mp *managedProcess) ExitCode() int {
