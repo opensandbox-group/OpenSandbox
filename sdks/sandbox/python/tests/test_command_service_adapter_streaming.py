@@ -424,6 +424,7 @@ async def test_run_background_command_breaks_on_complete_before_terminator() -> 
         b'data: {"type":"error","timestamp":1,"error":{"evalue":"7","exit_code":null}}\n\n',
         b'data: {"type":"execution_complete","timestamp":1,"exit_code":false}\n\n',
         b'data: {"type":"error","timestamp":1,"error":{"exit_code":"7"}}\n\n',
+        b'data: {"type":"error","timestamp":1,"error":"malformed"}\n\n',
         b'data: {"type":"execution_complete","timestamp":1,"exit_code":0}\n',
         b'{"type":"error","timestamp":1,"error":{"exit_code":7}}\n',
     ],
@@ -469,18 +470,21 @@ async def test_foreground_rejects_eof_without_terminal_event() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [False, True])
 @pytest.mark.parametrize("late_output", [False, True])
-@pytest.mark.parametrize("null_exit_code", [False, True])
-async def test_foreground_drains_terminal_response_and_closes_stream(
-    failure: bool, late_output: bool, null_exit_code: bool
+@pytest.mark.parametrize("exit_code", ["missing", "null", "integer"])
+async def test_foreground_terminal_exit_code_controls_stream_closure(
+    failure: bool, late_output: bool, exit_code: str
 ) -> None:
-    """Legacy events with absent or null exit codes can precede trailing output."""
+    """Only explicit integer terminal codes cause trailing output to be discarded."""
     terminal = (
         {"type": "error", "error": {"ename": "CommandExecError", "evalue": "7", "traceback": []}}
         if failure else
         {"type": "execution_complete", "execution_time": 5}
     )
-    if null_exit_code:
-        (terminal["error"] if failure else terminal)["exit_code"] = None
+    explicit = exit_code == "integer"
+    expected_code = 7 if failure else 0
+    if exit_code != "missing":
+        payload = terminal["error"] if failure else terminal
+        payload["exit_code"] = expected_code if explicit else None
     output = [
         {"type": "stdout", "text": "last stdout"},
         {"type": "stderr", "text": "last stderr"},
@@ -514,11 +518,15 @@ async def test_foreground_drains_terminal_response_and_closes_stream(
 
     execution = await adapter.run("echo test")
 
-    assert [item.text for item in execution.logs.stdout] == ["last stdout"]
-    assert [item.text for item in execution.logs.stderr] == ["last stderr"]
-    assert execution.exit_code == (7 if failure else 0)
+    if explicit and late_output:
+        assert not execution.logs.stdout
+        assert not execution.logs.stderr
+    else:
+        assert [item.text for item in execution.logs.stdout] == ["last stdout"]
+        assert [item.text for item in execution.logs.stderr] == ["last stderr"]
+    assert execution.exit_code == expected_code
     assert (execution.complete is None) == failure
-    assert stream.exhausted
+    assert stream.exhausted == (not explicit)
     assert stream.closed
 
 

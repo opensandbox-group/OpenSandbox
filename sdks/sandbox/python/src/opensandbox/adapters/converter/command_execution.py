@@ -95,7 +95,14 @@ def build_run_in_session_request_body(
 def decode_sse_event_data(
     data: str, mode: CommandStreamMode
 ) -> tuple[EventNode, bool] | None:
-    """Decode an event and indicate whether to close the response after dispatch."""
+    """Decode an event and indicate whether to close the response after dispatch.
+
+    For foreground commands, a terminal frame with an explicit integer
+    ``execution_complete.exit_code`` of zero or a nonzero integer ``error.exit_code``
+    must be the last frame. The SDK closes the stream immediately
+    after dispatching it and discards any later output. If the exit code is
+    missing or ``null``, the SDK keeps draining the stream for legacy output.
+    """
     if not data.strip():
         return None
 
@@ -116,6 +123,8 @@ def decode_sse_event_data(
             code = event_dict.get("exit_code")
             return node, type(code) is int and code == 0
         if node.type == "error" and node.error is not None:
-            code = event_dict["error"].get("exit_code")
-            return node, type(code) is int and code != 0
+            raw_error = event_dict.get("error")
+            if isinstance(raw_error, dict):
+                code = raw_error.get("exit_code")
+                return node, type(code) is int and code != 0
     return node, False
