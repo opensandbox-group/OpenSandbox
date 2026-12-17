@@ -45,8 +45,10 @@ import (
 )
 
 const (
-	httpScheme          = "http"
-	outcomeRoutingError = "routing_error"
+	httpScheme           = "http"
+	outcomeRoutingError  = "routing_error"
+	outcomeWakeError     = "wake_error"
+	outcomeUpstreamError = "upstream_error"
 )
 
 var ingressTracePropagator = propagation.TraceContext{}
@@ -213,7 +215,7 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 		sw.outcome = outcomeRoutingError
 		var wakeErr *wakeGateError
 		if errors.As(err, &wakeErr) {
-			sw.outcome = "wake_error"
+			sw.outcome = outcomeWakeError
 		}
 		var detailed interface{ InternalCause() error }
 		if errors.As(err, &detailed) {
@@ -274,6 +276,25 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 	if p.waker != nil && host.routeKind == sandbox.RouteKindFastSandbox && !isWS {
 		replay = newWakeReplay(p, sw, host, r, target)
 	}
+	if !p.serveWithDialRetry(sw, replay, r, host, target, originalURL, originalHost, targetURL, isWS) {
+		return
+	}
+	if replay != nil && replay.intercepted.Load() {
+		p.finishWakeReplay(sw, replay, r, host, target, originalURL, originalHost)
+	}
+}
+
+func (p *Proxy) serveWithDialRetry(
+	sw *statusCapturingResponseWriter,
+	replay *wakeReplay,
+	r *http.Request,
+	host *sandboxHost,
+	target sandbox.EndpointTarget,
+	originalURL url.URL,
+	originalHost string,
+	targetURL *url.URL,
+	isWS bool,
+) bool {
 	var dialRetryErr error
 	var bodyTracker *bodyReadTracker
 	var interceptDialRetry func(*http.Request, error) bool
@@ -298,18 +319,23 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 	if bodyTracker != nil {
 		r.Body = bodyTracker.ReadCloser
 	}
-
-	if dialRetryErr != nil {
-		if !p.retryAfterPreConnectDialError(sw, replay, r, host, target, originalURL, originalHost, targetURL, isWS, dialRetryErr) {
-			return
-		}
+	if dialRetryErr == nil {
+		return true
 	}
+	return p.retryAfterPreConnectDialError(sw, replay, r, host, target, originalURL, originalHost, targetURL, isWS, dialRetryErr)
+}
 
-	if replay == nil || !replay.intercepted.Load() {
-		return
-	}
+func (p *Proxy) finishWakeReplay(
+	sw *statusCapturingResponseWriter,
+	replay *wakeReplay,
+	r *http.Request,
+	host *sandboxHost,
+	target sandbox.EndpointTarget,
+	originalURL url.URL,
+	originalHost string,
+) {
 	if replay.wakeErr != nil {
-		sw.outcome = "wake_error"
+		sw.outcome = outcomeWakeError
 		if errors.Is(replay.wakeErr, wake.ErrSandboxNotWakeable) {
 			sw.outcome = outcomeRoutingError
 		}
@@ -331,7 +357,8 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 	}
 	clearUpstreamHeaders(r.Header, host.info)
 	host.info = endpoint
-	targetURL, code, err = p.resolveRealHost(host, r.URL)
+	host.endpoint = endpoint.Endpoint
+	targetURL, code, err := p.resolveRealHost(host, r.URL)
 	if err != nil {
 		sw.outcome = outcomeRoutingError
 		writeIngressError(sw, r, err, code)
@@ -403,32 +430,12 @@ func (p *Proxy) retryAfterPreConnectDialError(
 ) bool {
 	p.invalidateRoute(target, host.info)
 
-	woke := false
-	endpoint, err := p.resolveEndpoint(r.Context(), target)
-	if err != nil && p.waker != nil && errors.Is(err, sandbox.ErrSandboxNotReady) {
-		if wakeErr := p.waker.Wake(r.Context(), target); wakeErr == nil {
-			woke = true
-			endpoint, err = p.resolveEndpoint(r.Context(), target)
-		} else {
-			sw.outcome = "wake_error"
-			if errors.Is(wakeErr, wake.ErrSandboxNotWakeable) {
-				sw.outcome = outcomeRoutingError
-			}
-			if status := httpStatusForWakeErr(wakeErr); status != 0 {
-				writeIngressError(sw, r, wakeErr, status)
-			}
-			return false
-		}
-	}
-	if err != nil {
-		if r.Context().Err() != nil {
-			return false
-		}
-		sw.outcome = outcomeRoutingError
-		writeIngressError(sw, r, err, providerErrHTTPStatus(err))
+	endpoint, woke, ok := p.resolveOrWakeForDialRetry(sw, r, target)
+	if !ok {
 		return false
 	}
 	if !woke && sameDialAuthority(host.info, endpoint) {
+		p.invalidateRoute(target, endpoint)
 		writePreConnectDialError(sw, r, isWS, dialErr)
 		return false
 	}
@@ -437,6 +444,7 @@ func (p *Proxy) retryAfterPreConnectDialError(
 	*r.URL = originalURL
 	r.Host = originalHost
 	host.info = endpoint
+	host.endpoint = endpoint.Endpoint
 	targetURL, code, err := p.resolveRealHost(host, r.URL)
 	if err != nil {
 		sw.outcome = outcomeRoutingError
@@ -457,8 +465,47 @@ func (p *Proxy) retryAfterPreConnectDialError(
 	return true
 }
 
+func (p *Proxy) resolveOrWakeForDialRetry(sw *statusCapturingResponseWriter, r *http.Request, target sandbox.EndpointTarget) (*sandbox.EndpointInfo, bool, bool) {
+	woke := false
+	endpoint, err := p.resolveEndpoint(r.Context(), target)
+	if err != nil && p.waker != nil && errors.Is(err, sandbox.ErrSandboxNotReady) {
+		if wakeErr := p.waker.Wake(r.Context(), target); wakeErr == nil {
+			woke = true
+			endpoint, err = p.resolveEndpoint(r.Context(), target)
+		} else {
+			p.writePreForwardWakeError(sw, r, target, wakeErr)
+			return nil, false, false
+		}
+	}
+	if err != nil {
+		if r.Context().Err() != nil {
+			return nil, false, false
+		}
+		sw.outcome = outcomeRoutingError
+		writeIngressError(sw, r, err, providerErrHTTPStatus(err))
+		return nil, false, false
+	}
+	return endpoint, woke, true
+}
+
+func (p *Proxy) writePreForwardWakeError(sw *statusCapturingResponseWriter, r *http.Request, target sandbox.EndpointTarget, wakeErr error) {
+	if errors.Is(wakeErr, wake.ErrSandboxNotWakeable) {
+		sw.outcome = outcomeRoutingError
+		writeIngressError(sw, r, wakeErr, httpStatusForWakeErr(wakeErr))
+		return
+	}
+	sw.outcome = outcomeWakeError
+	gateErr := &wakeGateError{target: target, err: fmt.Errorf("wake sandbox: %w", wakeErr)}
+	if respondWakeTimeout(sw, r, gateErr) {
+		return
+	}
+	if status := httpStatusForWakeErr(wakeErr); status != 0 {
+		writeIngressError(sw, r, gateErr, status)
+	}
+}
+
 func writePreConnectDialError(sw *statusCapturingResponseWriter, r *http.Request, isWS bool, err error) {
-	sw.setOutcome("upstream_error")
+	sw.setOutcome(outcomeUpstreamError)
 	if isWS {
 		Logger.With(slogger.Field{Key: "error", Value: err}).Errorf("WebSocketProxy: couldn't dial to remote backend")
 		http.Error(sw, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
@@ -556,7 +603,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, target sandbox.End
 	recordOutcome("ingress_error")
 	errorObserver := p.upstreamErrorObserver(target, expected)
 	observeError := func(err error) {
-		recordOutcome("upstream_error")
+		recordOutcome(outcomeUpstreamError)
 		if errorObserver != nil {
 			errorObserver(err)
 		}

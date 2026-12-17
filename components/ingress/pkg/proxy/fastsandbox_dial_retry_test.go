@@ -333,6 +333,18 @@ func TestFastSandboxPreConnectDialRetryDoesNotLoopOnSameAuthorityWithFreshCreden
 	require.Equal(t, http.StatusBadGateway, rec.Code)
 	require.Equal(t, int32(1), dialAttempts.Load(), "must not redial the same unreachable authority")
 	require.Equal(t, int32(2), resolver.calls.Load())
+
+	// The freshly re-cached dead authority must be evicted so the next caller
+	// does not inherit the stale dead route.
+	nextInfo, err := provider.ResolveEndpoint(context.Background(), sandbox.EndpointTarget{
+		RouteKind: sandbox.RouteKindFastSandbox,
+		Namespace: "tenant-a",
+		SandboxID: "sandbox-123",
+		Port:      sandbox.ExecdPort,
+	})
+	require.NoError(t, err)
+	require.False(t, nextInfo.FromCache)
+	require.Equal(t, int32(3), resolver.calls.Load())
 }
 
 func TestFastSandboxPreConnectDialRetrySkipsUncachedRoute(t *testing.T) {
@@ -554,6 +566,76 @@ func TestFastSandboxPreConnectDialRetryWithWaker(t *testing.T) {
 		require.Equal(t, int32(1), resumeCalls.Load())
 		require.Equal(t, int32(1), hits.Load())
 	})
+
+	t.Run("paused sandbox wake timeout after pre-connect dial error emits wake timeout marker", func(t *testing.T) {
+		deadURL := closedTCPURL(t)
+		resolver := &switchingFastPathResolver{}
+		resolver.setRoute(deadURL, "cred-old")
+		provider := sandbox.NewFastSandboxProviderWithResolver(resolver, time.Second, fastpathv2.EndpointAccessMode_DIRECT_FASTLET_PROXY)
+		warmFastSandboxCache(t, provider)
+		resolver.setErr(status.Error(codes.Unavailable, "assignment is not ready"))
+
+		lifecycle := &fakeLifecycle{
+			probes: []sandbox.SandboxProbe{{Phase: sandbox.SandboxPhaseWakeable}},
+		}
+		p := newWakeTestProxy(
+			t,
+			provider,
+			lifecycle,
+			&recordingActivity{},
+			wake.Config{ParkBudget: 20 * time.Millisecond, ParkMax: 4, RetryInterval: 5 * time.Millisecond},
+		)
+		req := httptest.NewRequest(http.MethodPost, "http://ingress/command", strings.NewReader("post-timeout"))
+		req.Header.Set(SandboxIngress, fsbScopeVector)
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		require.Equal(t, "1", rec.Header().Get("Retry-After"))
+		require.Equal(t, WakeMarkerExpired, rec.Header().Get(WakeMarkerHeader))
+		require.Contains(t, rec.Body.String(), WakeTimeoutCode)
+		require.Contains(t, rec.Body.String(), "sandbox-123")
+	})
+}
+
+func TestFastSandboxPreConnectDialRetryModeURI(t *testing.T) {
+	deadURL := closedTCPURL(t)
+	var hits atomic.Int32
+	newBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		require.Equal(t, http.MethodPost, r.Method)
+		require.Equal(t, "/v1/sandboxes/sandbox-123/ports/44772/command", r.URL.Path)
+		require.Equal(t, "cred-new", r.Header.Get(sandbox.FastSandboxCredential))
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		require.Equal(t, `{"command":"uri-ok"}`, string(body))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("uri-ok"))
+	}))
+	defer newBackend.Close()
+
+	resolver := &switchingFastPathResolver{}
+	resolver.setRoute(deadURL+"/v1/sandboxes/sandbox-123/ports/44772", "cred-old")
+	provider := sandbox.NewFastSandboxProviderWithResolver(resolver, time.Second, fastpathv2.EndpointAccessMode_DIRECT_FASTLET_PROXY)
+	warmFastSandboxCache(t, provider)
+	resolver.setRoute(newBackend.URL+"/v1/sandboxes/sandbox-123/ports/44772", "cred-new")
+
+	p := NewProxy(
+		provider,
+		ModeURI,
+		nil,
+		nil,
+		&routescope.Verifier{Keys: map[string][]byte{"k": []byte("shared-secret")}},
+	)
+	req := httptest.NewRequest(http.MethodPost, "http://ingress/"+fsbScopeVector+"/command", strings.NewReader(`{"command":"uri-ok"}`))
+	rec := httptest.NewRecorder()
+
+	p.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "uri-ok", rec.Body.String())
+	require.Equal(t, int32(1), hits.Load())
+	require.Equal(t, int32(2), resolver.calls.Load())
 }
 
 type callbackLifecycle struct {
