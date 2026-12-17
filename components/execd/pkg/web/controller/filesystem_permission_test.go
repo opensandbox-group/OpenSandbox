@@ -17,6 +17,7 @@ package controller
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -49,8 +50,38 @@ func assertInvalidPermissionMode(t *testing.T, rec *httptest.ResponseRecorder) {
 	assert.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
 }
 
+func TestPermissionFileModeLegacyGo(t *testing.T) {
+	for _, tt := range []struct {
+		digits int64
+		want   os.FileMode
+	}{
+		{4000777, os.ModeSticky | 0o777},
+		{20000775, os.ModeSetgid | 0o775},
+		{40000755, os.ModeSetuid | 0o755},
+		{1000000755, 0o755}, // ModeSymlink
+		{20000000000, 0},    // ModeDir alone
+		{20000000755, 0o755},
+		{20064000750, os.ModeSetuid | os.ModeSetgid | os.ModeSticky | 0o750},
+	} {
+		if tt.digits > math.MaxInt {
+			continue
+		}
+		got, err := permissionFileMode(int(tt.digits))
+		require.NoError(t, err, "mode %d", tt.digits)
+		require.Equal(t, tt.want, got, "mode %d", tt.digits)
+	}
+
+	// Mixed special bits, an undefined bit, ModeTemporary, ModeExclusive, ModeAppend and uint32 overflow.
+	for _, digits := range []int64{4001777, 4010777, 2000000755, 4000000755, 10000000755, 40000000755} {
+		if digits <= math.MaxInt {
+			_, err := permissionFileMode(int(digits))
+			require.Error(t, err, "mode %d", digits)
+		}
+	}
+}
+
 func TestFilesystemPermissionModesRejectInvalidBeforeChanges(t *testing.T) {
-	for _, mode := range []int{-1, 8, 9, 7778, 10000, 100644} {
+	for _, mode := range []int{-1, 8, 9, 7778, 10000, 100644, 4001777} {
 		t.Run(fmt.Sprintf("mode_%d", mode), func(t *testing.T) {
 			t.Run("directories", func(t *testing.T) {
 				parent := filepath.Join(t.TempDir(), "missing")

@@ -26,8 +26,18 @@ import (
 // into Go's permission flags, which store the special bits separately.
 func permissionFileMode(digits int) (os.FileMode, error) {
 	parsed, err := strconv.ParseUint(strconv.Itoa(digits), 8, 32)
-	if err != nil || parsed > 0o7777 {
+	if err != nil {
 		return 0, fmt.Errorf("%d is not octal digits between 0 and 7777, such as 644 or 4755", digits)
+	}
+	if parsed > 0o7777 {
+		// The Go SDK's OctalMode formats the entire FileMode. Ignore type bits
+		// but reject unknown flags and mixtures with Unix special bits.
+		const chmodBits = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+		legacy := os.FileMode(parsed)
+		if legacy&^(chmodBits|os.ModeType) != 0 {
+			return 0, fmt.Errorf("unsupported mode %d: use octal permission digits from 0 to 7777", digits)
+		}
+		return legacy & chmodBits, nil
 	}
 
 	mode := os.FileMode(parsed & 0o777)

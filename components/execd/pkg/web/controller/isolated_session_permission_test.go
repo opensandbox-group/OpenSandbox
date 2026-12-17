@@ -183,6 +183,7 @@ func TestIsolatedPermissionHelpersApplyExplicitModes(t *testing.T) {
 		want os.FileMode
 	}{
 		{2775, 0o775 | os.ModeSetgid},
+		{20000775, 0o775 | os.ModeSetgid},
 		{1777, 0o777 | os.ModeSticky},
 		{700, 0o700},
 		{0, 0},
@@ -213,7 +214,7 @@ func TestIsolatedPermissionHelpersApplyExplicitModes(t *testing.T) {
 }
 
 func TestIsolatedPermissionHelpersRejectInvalidBeforeChanges(t *testing.T) {
-	for _, mode := range []int{-1, 8, 7778, 10000, 100644} {
+	for _, mode := range []int{-1, 8, 7778, 10000, 100644, 4001777} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			view := &permissionView{root: t.TempDir()}
 			perm := permissionFromJSON(t, fmt.Sprintf(`{"mode":%d}`, mode))

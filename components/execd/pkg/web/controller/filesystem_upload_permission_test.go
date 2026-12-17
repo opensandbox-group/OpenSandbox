@@ -265,10 +265,8 @@ func TestUploadFileRejectsUnknownOwnerOrGroupBeforeWriting(t *testing.T) {
 	}
 }
 
-// A mode that is not octal digits between 0 and 7777 cannot be applied, so it
-// is rejected up front as well instead of after the content was written.
 func TestUploadFileRejectsInvalidModeBeforeWriting(t *testing.T) {
-	for _, mode := range []int{-1, 8, 9, 99, 7778, 10000, 100644} {
+	for _, mode := range []int{-1, 8, 9, 99, 7778, 10000, 100644, 4001777} {
 		t.Run(fmt.Sprintf("mode %d", mode), func(t *testing.T) {
 			dir := t.TempDir()
 
@@ -300,6 +298,7 @@ func TestUploadFileAppliesExplicitMode(t *testing.T) {
 		{600, 0o600},
 		{0, 0},
 		{4755, 0o755 | os.ModeSetuid},
+		{40000755, 0o755 | os.ModeSetuid},
 		{2755, 0o755 | os.ModeSetgid},
 		{1777, 0o777 | os.ModeSticky},
 		{6750, 0o750 | os.ModeSetuid | os.ModeSetgid},

@@ -34,6 +34,7 @@ func TestFilesystemMakeDirsAppliesExplicitMode(t *testing.T) {
 	}{
 		{2775, 0o775 | os.ModeSetgid},
 		{1777, 0o777 | os.ModeSticky},
+		{4000777, 0o777 | os.ModeSticky},
 		{0, 0},
 	} {
 		t.Run(fmt.Sprint(tt.mode), func(t *testing.T) {
@@ -87,6 +88,18 @@ func TestFilesystemMakeDirsPreservesExistingMode(t *testing.T) {
 	info, err := os.Stat(target)
 	require.NoError(t, err)
 	require.Equal(t, os.FileMode(0o750), info.Mode().Perm())
+}
+
+func TestFilesystemChmodFilesLegacyGoMode(t *testing.T) {
+	requireSpecialBitSupport(t)
+	target := t.TempDir()
+	rec := postPermissionRequest(t, "/files/permissions", map[string]any{
+		target: map[string]any{"mode": 4000777},
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	info, err := os.Stat(target)
+	require.NoError(t, err)
+	require.Equal(t, os.ModeDir|os.ModeSticky|0o777, info.Mode())
 }
 
 func TestFilesystemChmodFilesAppliesExplicitZero(t *testing.T) {

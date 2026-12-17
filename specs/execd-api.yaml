@@ -3114,10 +3114,13 @@ components:
           type: integer
           description: >-
             Octal permission digits 0-7777 written as a decimal integer (e.g., 644 or 4755).
-            The 4000/2000/1000 digits apply setuid/setgid/sticky bits. Explicit 0 requests mode 0000.
+            On Unix, the 4000/2000/1000 digits request setuid/setgid/sticky bits. Explicit 0 requests mode 0000.
             Omitting mode skips chmod on permission updates and uses the creation default on mkdir.
             Ordinary mkdir applies explicit modes only to new targets. Isolated-session operations keep session ownership.
-            Invalid digits or values outside this range return 400 INVALID_REQUEST_BODY before any target changes.
+            For compatibility with the Go SDK's OctalMode, larger values may encode a 32-bit Go FileMode
+            in octal digits. Only ModePerm, ModeType, ModeSetuid, ModeSetgid and ModeSticky are allowed.
+            Type bits are ignored. Mixing Go flags with Unix special-bit digits is invalid.
+            Invalid modes return 400 INVALID_REQUEST_BODY before any target changes.
           example: 755
         owner:
           type: string
@@ -3148,8 +3151,9 @@ components:
           type: integer
           description: >-
             Octal permission digits 0-7777 written as a decimal integer (e.g., 644 or 4755).
-            The 4000/2000/1000 digits apply setuid/setgid/sticky bits. Explicit 0 sets mode 0000;
-            omitting the field or sending null skips chmod, though chown can still clear existing special bits.
+            Regular uploads accept the same Unix special bits and legacy Go SDK encoding as Permission.mode.
+            Explicit 0 requests mode 0000. Omission or null skips chmod, though chown can clear special bits.
+            Invalid modes return 400 INVALID_FILE_METADATA before the affected pair changes its target.
           example: 755
 
     RenameFileItem:
