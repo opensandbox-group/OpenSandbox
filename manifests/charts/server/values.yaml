@@ -38,18 +38,24 @@ server:
   # -- Deployment update strategy. Recreate keeps one active server; changing this does not enable general multi-replica HA.
   strategy:
     type: Recreate
-  # -- Pod termination grace period in seconds. Null keeps the Kubernetes default; zero is honored.
-  terminationGracePeriodSeconds: null
-  # -- Container lifecycle hooks. Hook commands must exist in the server image.
-  lifecycle: {}
+  # -- Pod termination grace period in seconds. Covers the 5s preStop endpoint-drain delay plus uvicorn's 30s graceful shutdown window. Null keeps the Kubernetes default; zero is honored.
+  terminationGracePeriodSeconds: 45
+  # -- Container lifecycle hooks. Defaults to a 5s preStop delay so Service endpoints drain before uvicorn receives SIGTERM; set to null to omit. Hook commands must exist in the server image.
+  lifecycle:
+    preStop:
+      exec:
+        command:
+          - /bin/sh
+          - -c
+          - sleep 5
 
-  # -- Resource requests and limits
+  # -- Resource requests and limits (1:2 overcommit ratio).
   resources:
     limits:
-      cpu: "2"
+      cpu: "4"
       memory: 8Gi
     requests:
-      cpu: "1"
+      cpu: "2"
       memory: 4Gi
 
   service:
@@ -139,6 +145,7 @@ configToml: |
   host = "0.0.0.0"
   port = 80
   api_key = ""
+  timeout_graceful_shutdown = 30
 
   [log]
   level = "INFO"
