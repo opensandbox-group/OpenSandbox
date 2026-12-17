@@ -21,7 +21,7 @@ import logging
 import re
 from copy import deepcopy
 from datetime import datetime
-from typing import Callable, Dict, List, Any, Optional
+from typing import Callable, Dict, List, Any, Mapping, Optional
 
 from kubernetes.client import ApiException
 
@@ -130,11 +130,14 @@ class AgentSandboxProvider(WorkloadProvider):
         agent_config = app_config.agent_sandbox if app_config else None
 
         self.shutdown_policy = agent_config.shutdown_policy if agent_config else "Delete"
+        self.ingress_enabled = agent_config.ingress_enabled if agent_config else True
         self.template_manager = AgentSandboxTemplateManager(
             agent_config.template_file if agent_config else None
         )
+        self._warn_on_restartable_template_policy()
         self.ingress_config = app_config.ingress if app_config else None
         self.execd_init_resources = k8s_config.execd_init_resources if k8s_config else None
+        self.image_pull_policy = k8s_config.image_pull_policy if k8s_config else None
         self.execd_run_as_init = bool(app_config and app_config.runtime.execd_run_as_init)
         self._execd_token_manager: Optional[Any] = None
 
@@ -166,7 +169,7 @@ class AgentSandboxProvider(WorkloadProvider):
         namespace: str,
         image_spec: Optional[ImageSpec],
         entrypoint: Optional[List[str]],
-        env: Dict[str, str],
+        env: Mapping[str, Optional[str]],
         resource_limits: Dict[str, str],
         labels: Dict[str, str],
         expires_at: Optional[datetime],
@@ -324,6 +327,16 @@ class AgentSandboxProvider(WorkloadProvider):
                     f"Failed to create egress signing Secret for sandbox {sandbox_id}, "
                     "rolling back Sandbox CR"
                 )
+                if image_spec.auth:
+                    try:
+                        self.k8s_client.delete_secret(
+                            namespace=namespace,
+                            name=build_image_pull_secret_name(sandbox_id),
+                        )
+                    except Exception as secret_del_exc:
+                        logger.warning(
+                            f"Failed to cleanup imagePullSecret for sandbox {sandbox_id}: {secret_del_exc}"
+                        )
                 try:
                     self.k8s_client.delete_custom_object(
                         group=self.group,
@@ -348,6 +361,31 @@ class AgentSandboxProvider(WorkloadProvider):
         """agent-sandbox supports per-request image pull authentication."""
         return True
 
+    def _template_restart_policy(self) -> Optional[str]:
+        """Explicit restartPolicy from the user's Agent-sandbox template, if any."""
+        template = self.template_manager.peek_base_template()
+        template_spec = (
+            template.get("spec", {})
+            .get("podTemplate", {})
+            .get("spec", {})
+        )
+        if not isinstance(template_spec, dict):
+            return None
+        policy = template_spec.get("restartPolicy")
+        if isinstance(policy, str) and policy:
+            return policy
+        return None
+
+    def _warn_on_restartable_template_policy(self) -> None:
+        """Surface the in-place-restart footgun once at startup, at template load."""
+        policy = self._template_restart_policy()
+        if policy and policy != "Never":
+            logger.warning(
+                f"Agent-sandbox template sets restartPolicy={policy}: in-place container "
+                "restarts will silently reset sandbox state (writable layer, "
+                "in-memory data) while the sandbox keeps reporting healthy."
+            )
+
     def _apply_platform_node_selector(
         self,
         pod_spec: Dict[str, Any],
@@ -356,7 +394,7 @@ class AgentSandboxProvider(WorkloadProvider):
         if platform is None:
             return
 
-        template = self.template_manager.get_base_template()
+        template = self.template_manager.peek_base_template()
         template_spec = (
             template.get("spec", {})
             .get("podTemplate", {})
@@ -372,7 +410,7 @@ class AgentSandboxProvider(WorkloadProvider):
         self,
         image_spec: ImageSpec,
         entrypoint: List[str],
-        env: Dict[str, str],
+        env: Mapping[str, Optional[str]],
         resource_limits: Dict[str, str],
         execd_image: str,
         egress_settings: Optional[EgressWorkloadSettings] = None,
@@ -390,7 +428,7 @@ class AgentSandboxProvider(WorkloadProvider):
             self.execd_init_resources,
             disable_ipv6_for_egress=disable_ipv6_for_egress,
         )
-        main_env = dict(env)
+        main_env: Dict[str, Optional[str]] = dict(env)
         main_env["OPENSANDBOX_ID"] = sandbox_id
         if self._execd_token_manager is not None:
             main_env[EXECD_ACCESS_TOKEN_ENV] = self._execd_token_manager.mint_env_value()
@@ -407,6 +445,7 @@ class AgentSandboxProvider(WorkloadProvider):
             has_network_policy=has_egress,
             drop_net_raw=is_forward or (egress_settings is not None and egress_settings.scan_quarantine),
             isolation_enabled=(extensions or {}).get(BOOTSTRAP_EXECD_ISOLATION_KEY) == "enable",
+            image_pull_policy=self.image_pull_policy,
             resource_requests=resource_requests,
         )
         
@@ -427,6 +466,7 @@ class AgentSandboxProvider(WorkloadProvider):
             "initContainers": [_container_to_dict(init_container)],
             "containers": containers,
             "volumes": volumes,
+            "restartPolicy": self._template_restart_policy() or "Never",
         }
 
         if self.runtime_class:
@@ -564,6 +604,8 @@ class AgentSandboxProvider(WorkloadProvider):
         sandbox = self.get_workload(sandbox_id, namespace)
         if not sandbox:
             raise ValueError(f"Sandbox '{sandbox_id}' not found")
+        if (sandbox.get("metadata") or {}).get("deletionTimestamp"):
+            raise ValueError("Cannot resume: sandbox is being deleted")
 
         state = self.get_status(sandbox)["state"]
 
@@ -664,6 +706,14 @@ class AgentSandboxProvider(WorkloadProvider):
 
     def get_status(self, workload: Dict[str, Any]) -> Dict[str, Any]:
         """Derive sandbox state from the Sandbox CRD status conditions."""
+        deletion_timestamp = (workload.get("metadata") or {}).get("deletionTimestamp")
+        if deletion_timestamp:
+            return {
+                "state": "Stopping",
+                "reason": "DELETING",
+                "message": "Sandbox is being deleted",
+                "last_transition_at": deletion_timestamp,
+            }
         status = workload.get("status", {})
         conditions = status.get("conditions", [])
 
@@ -853,9 +903,14 @@ class AgentSandboxProvider(WorkloadProvider):
         return None
 
     def get_endpoint_info(self, workload: Dict[str, Any], port: int, sandbox_id: str) -> Optional[Endpoint]:
-        ingress_endpoint = format_ingress_endpoint(self.ingress_config, sandbox_id, port)
-        if ingress_endpoint:
-            return ingress_endpoint
+        if self.ingress_enabled:
+            ingress_endpoint = format_ingress_endpoint(self.ingress_config, sandbox_id, port)
+            if ingress_endpoint:
+                return ingress_endpoint
+
+        internal_endpoint = self.get_internal_endpoint(workload, port, sandbox_id)
+        if internal_endpoint is not None:
+            return internal_endpoint
 
         status = workload.get("status", {})
         selector = status.get("selector")
@@ -867,8 +922,24 @@ class AgentSandboxProvider(WorkloadProvider):
                     label_selector=selector,
                 )
                 for pod in pods:
-                    if pod.status and pod.status.pod_ip and pod.status.phase == "Running":
-                        pod_ip = pod.status.pod_ip
+                    pod_status = (
+                        pod.get("status")
+                        if isinstance(pod, dict)
+                        else getattr(pod, "status", None)
+                    )
+                    if not pod_status:
+                        continue
+                    pod_ip = (
+                        pod_status.get("podIP")
+                        if isinstance(pod_status, dict)
+                        else getattr(pod_status, "pod_ip", None)
+                    )
+                    pod_phase = (
+                        pod_status.get("phase")
+                        if isinstance(pod_status, dict)
+                        else getattr(pod_status, "phase", None)
+                    )
+                    if pod_ip and pod_phase == "Running":
                         host = f"[{pod_ip}]" if ":" in pod_ip else pod_ip
                         return Endpoint(endpoint=f"{host}:{port}")
             except Exception as e:

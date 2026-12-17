@@ -73,17 +73,31 @@ async function collectBytes(
   let total = 0;
   if (isReadableStream(source)) {
     const reader = source.getReader();
+    let completed = false;
     try {
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
-        if (value) { chunks.push(Uint8Array.from(value)); total += value.length; }
+        if (done) {
+          completed = true;
+          break;
+        }
+        if (value) {
+          const buf = value instanceof Uint8Array ? new Uint8Array(value) : Uint8Array.from(value);
+          chunks.push(buf);
+          total += buf.length;
+        }
       }
-    } finally { reader.releaseLock(); }
+    } finally {
+      if (!completed) {
+        await reader.cancel().catch(() => undefined);
+      }
+      reader.releaseLock();
+    }
   } else {
     for await (const chunk of source) {
-      chunks.push(Uint8Array.from(chunk));
-      total += chunk.length;
+      const buf = chunk instanceof Uint8Array ? new Uint8Array(chunk) : Uint8Array.from(chunk);
+      chunks.push(buf);
+      total += buf.length;
     }
   }
   const out = new Uint8Array(total);
@@ -365,9 +379,11 @@ export class IsolatedFilesystemAdapter implements SandboxFiles {
       form.append("file", fileBlob, fileName);
     }
 
+    const headers = new Headers(this.opts.headers);
+    headers.delete("content-type");
     const res = await this.uploadFetch(url, {
       method: "POST",
-      headers: { ...(this.opts.headers ?? {}) },
+      headers,
       body: form,
       // Uploads never follow redirects: the multipart body cannot always be
       // replayed, and a redirect could otherwise replay credentials. A 3xx is
@@ -429,12 +445,11 @@ export class IsolatedFilesystemAdapter implements SandboxFiles {
       ) + `?path=${encodeURIComponent(path)}`;
     if (opts?.offset != null) url += `&offset=${opts.offset}`;
     if (opts?.limit != null) url += `&limit=${opts.limit}`;
+    const headers = new Headers(this.opts.headers);
+    if (opts?.range) headers.set("Range", opts.range);
     const res = await this.fetch(url, {
       method: "GET",
-      headers: {
-        ...(this.opts.headers ?? {}),
-        ...(opts?.range ? { Range: opts.range } : {}),
-      },
+      headers,
     });
     if (!res.ok) {
       await throwOnFailedResponse(res, errorMessage);

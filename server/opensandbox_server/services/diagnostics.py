@@ -18,18 +18,19 @@ from dataclasses import dataclass
 from typing import Literal
 
 from fastapi import HTTPException, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
+from pydantic.alias_generators import to_camel
 
 
 class DiagnosticContext(BaseModel):
     """Backend routing context, available independently of execd readiness."""
 
-    model_config = ConfigDict(populate_by_name=True)
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
-    sandbox_id: str = Field(alias="sandboxId")
+    sandbox_id: str
     state: str | None = None
-    backend_type: str = Field(alias="backendType")
-    backend_identifiers: dict[str, str] = Field(alias="backendIdentifiers")
+    backend_type: str
+    backend_identifiers: dict[str, str]
 
 
 DiagnosticKind = Literal["logs", "events"]

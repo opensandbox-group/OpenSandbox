@@ -63,7 +63,10 @@ spec:
                           type: array
                         maxRetries:
                           description: MaxRetries limits retries after the initial
-                            attempt.
+                            attempt; for runtime-init, positive values instead derive
+                            a total time budget from the original attempts and backoff,
+                            capping retry waits at 100ms for the first 5s before escalating
+                            back to 1s.
                           format: int32
                           maximum: 100
                           minimum: 0

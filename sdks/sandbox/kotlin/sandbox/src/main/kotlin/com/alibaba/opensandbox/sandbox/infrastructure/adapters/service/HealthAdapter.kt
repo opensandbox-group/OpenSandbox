@@ -36,6 +36,7 @@ internal class HealthAdapter(
     internal val pingTimeout: Duration = HEALTH_PING_TIMEOUT,
 ) : Health {
     private val logger = LoggerFactory.getLogger(HealthAdapter::class.java)
+    private val execdBaseUrl = httpClientProvider.config.resolveEndpointBaseUrl(execdEndpoint.endpoint)
     private val client =
         (
             if (httpClientProvider.config.singleAttemptHealthChecks) {
@@ -48,13 +49,15 @@ internal class HealthAdapter(
             execdEndpoint.headers.forEach { (key, value) -> builder.header(key, value) }
             chain.proceed(builder.build())
         }.addInterceptor(TimeoutCapInterceptor(pingTimeout)).build()
+    private val defaultHealthApi = HealthApi(execdBaseUrl, client)
 
     override fun ping(sandboxId: String): Boolean {
         logger.debug("Checking health for sandbox: {}", sandboxId)
 
         return try {
             RequestDeadline.execute(client) { boundedClient ->
-                HealthApi("${httpClientProvider.config.protocol}://${execdEndpoint.endpoint}", boundedClient).ping()
+                val api = if (boundedClient === client) defaultHealthApi else HealthApi(execdBaseUrl, boundedClient)
+                api.ping()
             }
             logger.debug("Health check successful for sandbox {}", sandboxId)
             true

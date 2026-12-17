@@ -42,6 +42,7 @@ import com.alibaba.opensandbox.sandbox.infrastructure.factory.AdapterFactory
 import org.slf4j.LoggerFactory
 import java.time.Duration
 import java.time.OffsetDateTime
+import java.util.concurrent.TimeUnit
 
 /**
  * Sandbox management interface for administrative operations and monitoring sandbox instances.
@@ -323,12 +324,13 @@ class SandboxManager internal constructor(
         }
         logger.info("Waiting for snapshot {} to become ready (timeout: {}s)", snapshotId, timeout.seconds)
 
-        val deadline = System.currentTimeMillis() + timeout.toMillis()
+        val startNanos = System.nanoTime()
+        val timeoutNanos = timeout.toNanos()
         var attempt = 0
         while (true) {
             // Enforce the deadline before each poll so a snapshot that only turns Ready after the
             // timeout is reported as a timeout rather than a late success.
-            if (System.currentTimeMillis() >= deadline) {
+            if (System.nanoTime() - startNanos >= timeoutNanos) {
                 throw SandboxReadyTimeoutException(
                     "Snapshot $snapshotId did not become ready within ${timeout.seconds}s ($attempt attempts)",
                 )
@@ -339,7 +341,7 @@ class SandboxManager internal constructor(
                 SnapshotState.READY -> {
                     // getSnapshot itself may block past the deadline on a slow server; only accept
                     // READY if we are still within the timeout, otherwise surface a timeout.
-                    if (System.currentTimeMillis() >= deadline) {
+                    if (System.nanoTime() - startNanos >= timeoutNanos) {
                         throw SandboxReadyTimeoutException(
                             "Snapshot $snapshotId did not become ready within ${timeout.seconds}s ($attempt attempts)",
                         )
@@ -362,9 +364,9 @@ class SandboxManager internal constructor(
 
             // Sleep for at most the remaining window so we keep polling until the real deadline
             // instead of giving up a full interval early, and never sleep past it.
-            val remaining = deadline - System.currentTimeMillis()
-            if (remaining > 0) {
-                Thread.sleep(minOf(pollingInterval.toMillis(), remaining))
+            val remainingNanos = timeoutNanos - (System.nanoTime() - startNanos)
+            if (remainingNanos > 0) {
+                TimeUnit.NANOSECONDS.sleep(minOf(pollingInterval.toNanos(), remainingNanos))
             }
         }
     }

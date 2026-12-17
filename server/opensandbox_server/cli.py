@@ -18,6 +18,7 @@ import argparse
 import os
 import shutil
 import types
+from collections.abc import Mapping
 from importlib import resources
 from pathlib import Path
 from typing import Any, FrozenSet, Union, get_args, get_origin
@@ -27,17 +28,24 @@ from pydantic import BaseModel
 
 from opensandbox_server.config import (
     AgentSandboxRuntimeConfig,
+    AutomationConfig,
     CONFIG_ENV_VAR,
     DEFAULT_CONFIG_PATH,
     DockerConfig,
     EgressConfig,
+    ExecdConfig,
     IngressConfig,
     KubernetesRuntimeConfig,
+    LogConfig,
+    OtelConfig,
+    ProxyConfig,
     RenewIntentConfig,
     RuntimeConfig,
+    SecureRuntimeConfig,
     ServerConfig,
     StoreConfig,
     StorageConfig,
+    TenantsConfig,
     load_config,
 )
 from opensandbox_server.logging_config import configure_logging
@@ -145,7 +153,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def copy_example_config(
-    destination: str | Path | None = None, *, force: bool = False, kind: str = "default"
+    destination: str | Path | None = None, *, force: bool = False, kind: str = "docker"
 ) -> Path:
     """Copy a packaged example config template to the target path."""
     if kind not in EXAMPLE_FILE_MAP:
@@ -178,11 +186,13 @@ def render_full_config(destination: str | Path | None = None, *, force: bool = F
 
     def _placeholder_for_field(field) -> str:
         """Return a placeholder TOML value that is intentionally empty."""
-        ann = field.annotation
+        ann = _strip_optional(field.annotation)
         if ann is not None:
-            origin = getattr(ann, "__origin__", None)
+            origin = get_origin(ann)
             if ann is list or origin is list:
                 return "[]"
+            if ann is dict or origin in (dict, Mapping):
+                return "{}"
         return '""'  # string placeholder for scalars/bool/int; user must replace
 
     def _render_section(
@@ -235,8 +245,15 @@ def render_full_config(destination: str | Path | None = None, *, force: bool = F
             if not isinstance(inner, type) or not issubclass(inner, BaseModel):
                 continue
             nested_path = f"{section}.{field_name}"
+            sub_dotted = frozenset({"redis"}) if nested_path == "automation.idle_pause" else None
             nested_blocks.append(
-                _render_section(nested_path, inner, placeholders=None, extra_comments=None)
+                _render_section(
+                    nested_path,
+                    inner,
+                    placeholders=None,
+                    extra_comments=None,
+                    dotted_nested=sub_dotted,
+                )
             )
 
         if nested_blocks:
@@ -257,6 +274,13 @@ def render_full_config(destination: str | Path | None = None, *, force: bool = F
     sections = [
         "# Generated from OpenSandbox config schema. Remove sections you do not use.",
         _render_section("server", ServerConfig),
+        _render_section("proxy", ProxyConfig),
+        _render_section("log", LogConfig),
+        _render_section(
+            "tenants",
+            TenantsConfig,
+            extra_comments=["Optional multi-tenant mode (Kubernetes runtime only)."],
+        ),
         _render_section(
             "renew_intent",
             RenewIntentConfig,
@@ -266,6 +290,12 @@ def render_full_config(destination: str | Path | None = None, *, force: bool = F
             ],
             dotted_nested=frozenset({"redis"}),
         ),
+        _render_section(
+            "automation",
+            AutomationConfig,
+            extra_comments=["Lifecycle automation for fast sandboxes (Kubernetes runtime only)."],
+        ),
+        _render_section("otel", OtelConfig),
         _render_section("runtime", RuntimeConfig),
         _render_section("docker", DockerConfig),
         _render_section(
@@ -286,6 +316,8 @@ def render_full_config(destination: str | Path | None = None, *, force: bool = F
         _render_section("ingress", IngressConfig),
         _render_section("storage", StorageConfig),
         _render_section("store", StoreConfig),
+        _render_section("execd", ExecdConfig),
+        _render_section("secure_runtime", SecureRuntimeConfig),
     ]
 
     content = "\n\n".join(sections) + "\n"

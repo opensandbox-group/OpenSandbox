@@ -540,7 +540,8 @@ internal class SandboxesAdapter(
         logger.debug("Retrieving sandbox endpoint: {}, port {}", sandboxId, port)
         return try {
             RequestDeadline.execute(provider.authenticatedClient) { client ->
-                SandboxesApi(provider.config.getBaseUrl(), client)
+                val effectiveApi = if (client === provider.authenticatedClient) api else SandboxesApi(provider.config.getBaseUrl(), client)
+                effectiveApi
                     .sandboxesSandboxIdEndpointsPortGetWithHttpInfo(sandboxId, port, useServerProxy, null)
                     .toSandboxEndpointWithOrigin()
             }

@@ -284,7 +284,7 @@ func TestFilesystem_WatchFiles(t *testing.T) {
 				FileName: "uploaded.txt",
 				Metadata: opensandbox.FileMetadata{Path: path},
 			})
-		case event.Path == path:
+		case event.Type == opensandbox.FilesystemEventCreate && event.Path == path:
 			return errSeen
 		}
 		return nil
@@ -292,8 +292,5 @@ func TestFilesystem_WatchFiles(t *testing.T) {
 	require.ErrorIs(t, err, errSeen, "events: %+v", events)
 	require.Equal(t, opensandbox.FilesystemEventInit, events[0].Type)
 	require.Equal(t, dir, events[0].Path)
-	// An upload is staged under another name and renamed into place, which
-	// the watch reports as the file appearing.
-	require.Equal(t, opensandbox.FilesystemEventCreate, events[len(events)-1].Type, "events: %+v", events)
 	require.False(t, events[len(events)-1].IsDir)
 }

@@ -43,7 +43,10 @@ def _parse_rule(value: str) -> NetworkRule:
         raise click.BadParameter(
             f"Invalid rule action '{action}'. Use allow or deny."
         )
-    return NetworkRule(action=action, target=target)
+    try:
+        return NetworkRule(action=action, target=target)
+    except ValidationError as exc:
+        raise click.BadParameter(validation_message(exc)) from exc
 
 
 @click.group("egress", invoke_without_command=True)

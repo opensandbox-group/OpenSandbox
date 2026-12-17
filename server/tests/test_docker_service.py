@@ -4070,7 +4070,6 @@ def test_renew_expiration_sets_future_timestamp_without_create_limit(tmp_path, d
     with (
         patch.object(service, "_get_container_by_sandbox_id", return_value=container),
         patch.object(threading.Timer, "start") as start,
-        patch.object(service, "_update_container_labels") as mock_update,
     ):
         response = service.renew_expiration(
             "sandbox-1", RenewSandboxExpirationRequest(expiresAt=new_expiration)
@@ -4079,8 +4078,7 @@ def test_renew_expiration_sets_future_timestamp_without_create_limit(tmp_path, d
     assert response.expires_at == new_expiration
     start.assert_called_once()
     assert service._sandbox_expirations["sandbox-1"] == new_expiration
-    mock_update.assert_called_once_with(container, labels)
-    assert labels[SANDBOX_EXPIRES_AT_LABEL] == new_expiration.isoformat()
+    container.update.assert_not_called()
     assert service._metadata_store.get_expiration("sandbox-1") == new_expiration.isoformat()
 
 
@@ -4105,7 +4103,6 @@ def test_access_renewal_uses_latest_manual_expiration(tmp_path, initial_minutes,
         patch.object(service, "get_access_renew_extend_seconds", renew_during_policy_lookup),
         patch.object(service, "_get_container_by_sandbox_id", return_value=container),
         patch.object(threading.Timer, "start") as start,
-        patch.object(service, "_update_container_labels"),
     ):
         controller = AccessRenewController(service, service)
         assert controller._try_renew_sync("sandbox-1", source=RENEW_SOURCE_SERVER_PROXY)
@@ -4115,15 +4112,16 @@ def test_access_renewal_uses_latest_manual_expiration(tmp_path, initial_minutes,
     assert service._metadata_store.get_expiration("sandbox-1") == manual.isoformat()
 
 
-def test_renew_expiration_persists_override_when_label_refresh_fails(tmp_path):
+def test_renew_expiration_persists_override_without_updating_container_labels(tmp_path):
     service = DockerSandboxService(config=_app_config())
     service._metadata_store = DockerMetadataStore(root=tmp_path / "metadata")
+    original_label = datetime(2026, 7, 9, tzinfo=timezone.utc).isoformat()
     container = MagicMock()
     container.attrs = {
         "Config": {
             "Labels": {
                 SANDBOX_ID_LABEL: "sandbox-1",
-                SANDBOX_EXPIRES_AT_LABEL: datetime(2026, 7, 9, tzinfo=timezone.utc).isoformat(),
+                SANDBOX_EXPIRES_AT_LABEL: original_label,
             }
         }
     }
@@ -4133,12 +4131,13 @@ def test_renew_expiration_persists_override_when_label_refresh_fails(tmp_path):
     with (
         patch.object(service, "_get_container_by_sandbox_id", return_value=container),
         patch.object(threading.Timer, "start") as start,
-        patch.object(service, "_update_container_labels", side_effect=TypeError("labels unsupported")),
     ):
         response = service.renew_expiration("sandbox-1", request)
 
     start.assert_called_once()
     assert response.expires_at == new_expiration
+    container.update.assert_not_called()
+    assert container.attrs["Config"]["Labels"][SANDBOX_EXPIRES_AT_LABEL] == original_label
     assert service._metadata_store.get_expiration("sandbox-1") == new_expiration.isoformat()
 
 
@@ -4164,7 +4163,6 @@ def test_failed_renewal_keeps_original_timer_and_deadline(failure):
     try:
         with (
             patch.object(service, "_get_container_by_sandbox_id", return_value=container),
-            patch.object(service, "_update_container_labels") as update,
             patch.object(threading.Timer, "start", start_candidate),
             patch.object(service._metadata_store, "set_expiration", side_effect=OSError("disk full")) as write,
             pytest.raises(HTTPException) as error,
@@ -4172,7 +4170,7 @@ def test_failed_renewal_keeps_original_timer_and_deadline(failure):
             service.renew_expiration("sb", request)
         assert error.value.status_code == 500
         assert write.call_count == (1 if failure == "persist" else 0)
-        update.assert_not_called()
+        container.update.assert_not_called()
         assert service._expiration_timers["sb"] is old
         assert old.is_alive() and not old.finished.is_set()
         assert service._get_tracked_expiration("sb", {}) == original
@@ -4212,7 +4210,6 @@ def test_renewal_commit_serializes_with_delete_and_old_callback(contender):
     with (
         patch.object(threading.Timer, "start"),
         patch.object(service, "_get_container_by_sandbox_id", return_value=container) as lookup,
-        patch.object(service, "_update_container_labels"),
         patch.object(service, "_cleanup_egress_sidecar"),
         patch.object(service._metadata_store, "set_expiration", side_effect=delayed_write),
     ):
@@ -4348,7 +4345,6 @@ def test_renew_waits_for_inflight_expiration_before_reporting_success():
     with (
         patch.object(service, "_get_container_by_sandbox_id", side_effect=lookup),
         patch.object(service, "_schedule_expiration"),
-        patch.object(service, "_update_container_labels"),
         patch.object(service, "_cleanup_egress_sidecar"),
         patch.object(service, "_cleanup_windows_oem_volume"),
         patch.object(service, "_cleanup_managed_volumes"),

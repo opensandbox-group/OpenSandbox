@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -172,8 +173,14 @@ func NewWaker(cfg Config, lifecycle Lifecycle, activity ActivityWriter, policy P
 	if cfg.RetryInterval <= 0 {
 		cfg.RetryInterval = DefaultRetryInterval
 	}
+	if math.IsNaN(cfg.RetryFactor) || math.IsInf(cfg.RetryFactor, 0) {
+		return nil, errors.New("wake: retry factor must be finite")
+	}
 	if cfg.RetryFactor <= 1 {
 		cfg.RetryFactor = DefaultRetryFactor
+	}
+	if math.IsNaN(cfg.RetryJitter) || math.IsInf(cfg.RetryJitter, 0) {
+		return nil, errors.New("wake: retry jitter must be finite")
 	}
 	if cfg.RetryJitter < 0 {
 		cfg.RetryJitter = DefaultRetryJitter

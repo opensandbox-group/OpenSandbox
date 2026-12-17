@@ -247,7 +247,7 @@ func TestServeHTTPMetricsTerminalOutcomes(t *testing.T) {
 				return
 			}
 			collect := collectProxyMetrics(t)
-			p := NewProxy(context.Background(), stubNoSecureProvider{}, ModeHeader, nil, nil, nil)
+			p := NewProxy(stubNoSecureProvider{}, ModeHeader, nil, nil, nil)
 			p.httpTransport = tc.transport
 			req := httptest.NewRequest(http.MethodGet, "http://sandbox-8080.example.com/", nil)
 			// ReverseProxy only re-panics on copy errors when running in a server.
@@ -274,7 +274,7 @@ func TestServeHTTPMetricsActiveAndCancellation(t *testing.T) {
 				return
 			}
 			collect := collectProxyMetrics(t)
-			p := NewProxy(context.Background(), stubNoSecureProvider{}, ModeHeader, nil, nil, nil)
+			p := NewProxy(stubNoSecureProvider{}, ModeHeader, nil, nil, nil)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -354,7 +354,7 @@ func TestServeHTTPMetricsRoutingOnlyMeasuresProviderCalls(t *testing.T) {
 			}
 			collect := collectProxyMetrics(t)
 			provider := &metricFailingProvider{err: tc.err}
-			p := NewProxy(context.Background(), provider, ModeHeader, nil, nil, nil)
+			p := NewProxy(provider, ModeHeader, nil, nil, nil)
 			rec := httptest.NewRecorder()
 			p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.url, nil))
 			require.Equal(t, tc.status, rec.Code)
@@ -473,7 +473,7 @@ func TestServeHTTPMetricsWebSocketLifetime(t *testing.T) {
 			}))
 			defer backend.Close()
 			defer release()
-			p := NewProxy(context.Background(), stubNoSecureProvider{}, ModeHeader, nil, nil, nil)
+			p := NewProxy(stubNoSecureProvider{}, ModeHeader, nil, nil, nil)
 			done := make(chan struct{})
 			ingress := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				defer close(done)

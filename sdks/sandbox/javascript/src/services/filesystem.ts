@@ -18,11 +18,13 @@ import type {
   ContentReplaceResult,
   DirectoryListEntry,
   FileInfo,
+  FilesystemEvent,
   MoveEntry,
   ReadBytesResponse,
   ReadBytesStream,
   SearchEntry,
   SetPermissionEntry,
+  WatchOptions,
   WriteEntry,
 } from "../models/filesystem.js";
 
@@ -53,4 +55,21 @@ export interface SandboxFiles {
   replaceContents(entries: ContentReplaceEntry[]): Promise<void>;
   replaceContentsDetailed(entries: ContentReplaceEntry[]): Promise<ContentReplaceResult[]>;
   setPermissions(entries: SetPermissionEntry[]): Promise<void>;
+
+  /**
+   * Watches the directory at `path`, yielding its changes as they happen,
+   * starting with `init` once the watch is live.
+   *
+   * Iteration ends after the event that removes or moves the directory
+   * itself. Otherwise it throws a `SandboxException`: with code
+   * `FILESYSTEM_WATCH_FAILED` after an `error` event, or
+   * `FILESYSTEM_WATCH_INTERRUPTED` when the stream stops without execd ending
+   * it, while the directory may still be changing. A watch is never resumed,
+   * since events in the gap would be lost unseen: rescan and watch again.
+   * A failure to open the watch, such as a refused connection or an error
+   * response from execd, is thrown as other calls throw it.
+   *
+   * Stop watching with `break` or `opts.signal`.
+   */
+  watch?(path: string, opts?: WatchOptions): AsyncIterable<FilesystemEvent>;
 }
