@@ -23,6 +23,8 @@ rbac:
   tokenMinter:
     # -- Grant the server ServiceAccount permission to mint audience-scoped tokens for itself (serviceaccounts/token, resourceNames-fenced) when FastPath caller authentication is enabled.
     enabled: true
+    # -- Target ServiceAccount name fenced in resourceNames for FastPath TokenRequest minting. Empty defaults to the server's own ServiceAccount name.
+    serviceAccountName: ""
 
 # Server configuration
 server:

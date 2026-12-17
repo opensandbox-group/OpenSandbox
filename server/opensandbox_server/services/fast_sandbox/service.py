@@ -153,6 +153,7 @@ class FastSandboxService(SandboxService, ExtensionService):
             token_source=(
                 TokenSource(
                     lambda: self._kubernetes_client().get_core_v1_api(),
+                    service_account=self._k8s.fastpath_caller_service_account,
                     in_cluster=not bool(self._k8s.kubeconfig_path),
                 )
                 if self._k8s.fastpath_auth_enabled

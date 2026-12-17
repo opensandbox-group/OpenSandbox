@@ -244,6 +244,7 @@ def create_snapshot_runtime(
             token_source=(
                 TokenSource(
                     lambda: k8s_client.get_core_v1_api(),
+                    service_account=kubernetes_config.fastpath_caller_service_account,
                     in_cluster=not bool(kubernetes_config.kubeconfig_path),
                 )
                 if kubernetes_config.fastpath_auth_enabled

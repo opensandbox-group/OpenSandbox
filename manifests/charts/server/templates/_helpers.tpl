@@ -136,12 +136,24 @@ ClusterRole/Role name for server
 {{- end }}
 
 {{/*
+Target ServiceAccount name for FastPath TokenRequest minting.
+*/}}
+{{- define "opensandbox-server.tokenMinterServiceAccountName" -}}
+{{- $tokenMinter := ((.Values.rbac | default dict).tokenMinter | default dict) -}}
+{{- if $tokenMinter.serviceAccountName -}}
+{{- $tokenMinter.serviceAccountName -}}
+{{- else -}}
+{{- include "opensandbox-server.serviceAccountName" . -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Least-privilege workload rules shared by ClusterRole and namespace-scoped Role.
 */}}
 {{- define "opensandbox-server.rbac.workloadRules" }}
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list"]
+    verbs: ["get", "list", "patch"]
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]

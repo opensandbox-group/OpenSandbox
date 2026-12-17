@@ -32,6 +32,7 @@ from kubernetes.client import AuthenticationV1TokenRequest, V1TokenRequestSpec
 AUDIENCE = "fast-sandbox-fastpath"
 DEFAULT_AUTH_NAMESPACE = "opensandbox-system"
 DEFAULT_SERVER_CALLER_SA = "opensandbox-server"
+CALLER_SA_ENV_VAR = "OPENSANDBOX_FASTPATH_CALLER_SA"
 _INCLUSTER_NAMESPACE_PATH = Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
 
 logger = logging.getLogger(__name__)
@@ -49,6 +50,15 @@ def resolve_auth_namespace(*, in_cluster: bool = True) -> str:
         except OSError:
             pass
     return DEFAULT_AUTH_NAMESPACE
+
+
+def resolve_caller_service_account(service_account: Optional[str] = None) -> str:
+    if service_account is not None:
+        return service_account.strip()
+    env_sa = os.getenv(CALLER_SA_ENV_VAR, "").strip()
+    if env_sa:
+        return env_sa
+    return DEFAULT_SERVER_CALLER_SA
 
 
 class _MintFlight:
@@ -69,7 +79,7 @@ class TokenSource:
         self,
         api: Callable,
         namespace: Optional[str] = None,
-        service_account: str = DEFAULT_SERVER_CALLER_SA,
+        service_account: Optional[str] = None,
         *,
         in_cluster: bool = True,
     ):
@@ -78,11 +88,12 @@ class TokenSource:
             if namespace is None
             else namespace.strip()
         )
-        if not resolved_namespace or not service_account:
+        resolved_service_account = resolve_caller_service_account(service_account)
+        if not resolved_namespace or not resolved_service_account:
             raise ValueError("FastPath caller namespace and ServiceAccount are required")
         self._api = api
         self._namespace = resolved_namespace
-        self._service_account = service_account
+        self._service_account = resolved_service_account
         self._lock = Lock()
         self._token = ""
         self._expires = 0.0

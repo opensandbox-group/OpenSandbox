@@ -97,7 +97,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["serviceaccounts/token"]
-    resourceNames: [{{ include "opensandbox-server.serviceAccountName" . | quote }}]
+    resourceNames: [{{ include "opensandbox-server.tokenMinterServiceAccountName" . | quote }}]
     verbs: ["create"]
 ---
 apiVersion: {{ include "opensandbox-server.rbac.apiVersion" . }}
