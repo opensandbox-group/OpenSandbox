@@ -541,7 +541,10 @@ class CredentialBoundRuntimeTest(unittest.TestCase):
             self.connect(sni=BOUND, trust="mitm")
 
     def test_bound_sni_is_decrypted_and_receives_credential(self) -> None:
-        self.harness.install(1, [binding(SECRET_ONE)], [SECRET_ONE], 1)
+        mode_path = "/v1/revisions/interception-mode"
+        self.assertEqual(self.harness.command(mode_path), (503, {"error": "mode_unconfirmed"}))
+        envelope = self.harness.install(1, [binding(SECRET_ONE)], [SECRET_ONE], 1)
+        self.assertEqual(self.harness.command(mode_path), (200, {"interceptionMode": "credential-bound", "revision": envelope}))
         connection = self.connect(sni=BOUND, trust="mitm")
         status, payload = connection.request("GET", "/v1/data", BOUND)
         self.assertEqual(200, status)

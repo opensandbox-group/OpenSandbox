@@ -71,6 +71,47 @@ func startUnixHTTPServer(t *testing.T, handler http.Handler) string {
 	return path
 }
 
+func TestConfirmLiveAdmissionRequiresCurrentModeAndRevision(t *testing.T) {
+	expected := testIdentity()
+	encoded, err := json.Marshal(expected)
+	require.NoError(t, err)
+	older := expected
+	older.ControlGeneration = "old-child"
+	stale, err := json.Marshal(older)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name     string
+		response string
+		valid    bool
+	}{
+		{"active", `{"interceptionMode":"credential-bound","revision":` + string(encoded) + `}`, true},
+		{"ordinary_receipt", `{"revision":` + string(encoded) + `}`, false},
+		{"unknown_mode", `{"interceptionMode":"all","revision":` + string(encoded) + `}`, false},
+		{"old_child", `{"interceptionMode":"credential-bound","revision":` + string(stale) + `}`, false},
+		{"uncommitted", `{"interceptionMode":"credential-bound","revision":null}`, false},
+		{"duplicate_mode", `{"interceptionMode":"credential-bound","interceptionMode":"credential-bound","revision":` + string(encoded) + `}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := startUnixHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != interceptionModePath || r.Header.Get("Authorization") != "Bearer "+testSessionToken {
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tc.response)
+			}))
+			transport, err := NewUnixTransport(path, testSessionToken, 4096)
+			require.NoError(t, err)
+			err = transport.ConfirmLiveAdmission(context.Background(), expected)
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, ErrInvalidTransportResponse)
+			}
+		})
+	}
+}
+
 func writeTestAck(t *testing.T, w http.ResponseWriter, revision *Identity) {
 	t.Helper()
 	w.Header().Set("Content-Type", "application/json")
