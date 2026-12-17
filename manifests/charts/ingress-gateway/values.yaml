@@ -56,8 +56,8 @@ gateway:
   # worker cleanup. Null keeps the Kubernetes default; zero is honored.
   terminationGracePeriodSeconds: 60
   # -- Graceful HTTP and WebSocket shutdown timeout (Go duration, e.g. "45s").
-  # Empty uses the ingress binary default (45s) without passing
-  # --shutdown-timeout so released images remain compatible.
+  # Empty uses the ingress binary default (45s) without passing the
+  # `--shutdown-timeout` flag so released images remain compatible.
   shutdownTimeout: ""
   # -- Container lifecycle hooks. Empty (`{}`) uses a default 5s preStop exec
   # sleep so Service endpoints drain before the gateway receives SIGTERM; supply

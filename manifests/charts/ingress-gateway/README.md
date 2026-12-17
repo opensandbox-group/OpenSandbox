@@ -74,7 +74,7 @@ Kubernetes: `>=1.22.0-0`
 | gateway.service.nodePort | string | `""` | Static nodePort (used when the service type is NodePort or LoadBalancer). |
 | gateway.service.port | int | `80` | Service port. The targetPort always points to gateway.port. |
 | gateway.service.type | string | `"ClusterIP"` | Service type for the gateway. |
-| gateway.shutdownTimeout | string | `""` | shutdown-timeout so released images remain compatible. |
+| gateway.shutdownTimeout | string | `""` | Graceful HTTP and WebSocket shutdown timeout (Go duration, e.g. "45s"). Empty uses the ingress binary default (45s) without passing the `--shutdown-timeout` flag so released images remain compatible. |
 | gateway.startupProbe | object | `{}` | Optional startup probe to allow informer-cache sync before liveness/readiness probes run. |
 | gateway.strategy | object | `{}` | Deployment update strategy. Empty (`{}`) uses RollingUpdate with maxUnavailable 0 and maxSurge 1; supply a custom strategy map (e.g. `{type: Recreate}`) to override without merging rollingUpdate, or set to null to omit and use the Kubernetes default. |
 | gateway.terminationGracePeriodSeconds | int | `60` | Pod termination grace period in seconds. Covers the 5s preStop endpoint-drain delay, the 45s graceful shutdown window, and post-shutdown worker cleanup. Null keeps the Kubernetes default; zero is honored. |
