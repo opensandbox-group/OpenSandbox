@@ -721,9 +721,11 @@ def test_create_sandbox_pool_only_passes_resolution_untouched(
     assert calls[0].extensions == {"poolRef": "pool-a"}
 
 
+@pytest.mark.parametrize("trigger", ["client_disconnect", "request_cancel"])
 @pytest.mark.parametrize("mode", ["mid_flight", "late_race"])
-def test_create_sandbox_client_disconnect_rolls_back_and_skips_history(
+def test_create_sandbox_interrupted_request_rolls_back_and_skips_history(
     mode: str,
+    trigger: str,
     auth_headers: dict,
     sample_sandbox_request: dict,
     monkeypatch,
@@ -736,7 +738,7 @@ def test_create_sandbox_client_disconnect_rolls_back_and_skips_history(
     rollbacks: list[str] = []
     history_scheduled: list[str] = []
 
-    async def run() -> list[tuple[str, int | None]]:
+    async def run() -> None:
         entered = asyncio.Event()
         finish = asyncio.Event()
         disconnect = asyncio.Event()
@@ -801,15 +803,22 @@ def test_create_sandbox_client_disconnect_rolls_back_and_skips_history(
         await asyncio.wait_for(entered.wait(), timeout=5)
         if mode == "late_race":
             finish.set()
-        disconnect.set()
-        await asyncio.wait_for(req_task, timeout=5)
-        return sent
+        if trigger == "request_cancel":
+            req_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(req_task, timeout=5)
+            assert sent == []
+        else:
+            disconnect.set()
+            await asyncio.wait_for(req_task, timeout=5)
+            assert sent[0] == ("http.response.start", 408)
 
-    sent_events = asyncio.run(run())
-    expected = ["cancelled:fsb-orphan"] if mode == "mid_flight" else ["deleted:fsb-late-race"]
-    assert rollbacks == expected
-    assert history_scheduled == []
-    assert sent_events[0] == ("http.response.start", 408)
+        # asyncio.run() cancels leftover tasks on exit, which could mask a missed rollback.
+        expected = ["cancelled:fsb-orphan"] if mode == "mid_flight" else ["deleted:fsb-late-race"]
+        assert rollbacks == expected
+        assert history_scheduled == []
+
+    asyncio.run(run())
 
 
 def test_create_sandbox_preserves_lifecycle_history_shape_across_disconnect_guard(
