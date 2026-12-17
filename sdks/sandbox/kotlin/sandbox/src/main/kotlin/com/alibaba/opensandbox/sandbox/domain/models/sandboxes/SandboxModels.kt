@@ -59,7 +59,7 @@ object SandboxState {
  * @property states Filter by sandbox states (e.g., RUNNING, PAUSED)
  * @property metadata Filter by metadata key-value pairs
  * @property pageSize Number of items per page
- * @property page Page number (0-indexed)
+ * @property page Page number (1-indexed)
  */
 class SandboxFilter private constructor(
     val states: List<String>?,
@@ -188,6 +188,20 @@ class SandboxImageAuth private constructor(
     companion object {
         @JvmStatic
         fun builder(): Builder = Builder()
+
+        /** Lenient wire decoder: servers redact registry passwords on read-back. */
+        internal fun fromWire(
+            username: String?,
+            password: String?,
+        ): SandboxImageAuth? {
+            if (username.isNullOrBlank() && password.isNullOrBlank()) {
+                return null
+            }
+            return SandboxImageAuth(
+                username = username.orEmpty(),
+                password = password.orEmpty(),
+            )
+        }
     }
 
     class Builder {

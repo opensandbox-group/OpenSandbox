@@ -432,12 +432,7 @@ internal object SandboxModelConverter {
                 .image(uri)
 
         auth?.let { authInfo ->
-            val sandboxAuth =
-                SandboxImageAuth.builder()
-                    .username(authInfo.username.orEmpty())
-                    .password(authInfo.password.orEmpty())
-                    .build()
-            builder.auth(sandboxAuth)
+            SandboxImageAuth.fromWire(authInfo.username, authInfo.password)?.let(builder::auth)
         }
 
         return builder.build()

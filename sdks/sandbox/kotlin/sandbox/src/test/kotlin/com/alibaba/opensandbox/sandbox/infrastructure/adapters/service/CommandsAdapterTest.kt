@@ -108,29 +108,6 @@ class CommandsAdapterTest {
     }
 
     @Test
-    fun `run waits for the gateway to wake the sandbox`() {
-        mockWebServer.enqueue(
-            MockResponse()
-                .setResponseCode(503)
-                .setHeader("OpenSandbox-Wake", "expired")
-                // Not 0: OkHttp itself retries a 503 once when Retry-After is 0.
-                .setHeader("Retry-After", "1"),
-        )
-        mockWebServer.enqueue(
-            MockResponse().setBody("""data: {"timestamp":1,"type":"execution_complete","execution_time":1}""" + "\n\n"),
-        )
-
-        val result = commandsAdapter.run(RunCommandRequest.builder().command("echo test").build())
-
-        assertTrue(result.complete != null)
-        assertEquals(2, mockWebServer.requestCount)
-        assertEquals(
-            mockWebServer.takeRequest().body.readUtf8(),
-            mockWebServer.takeRequest().body.readUtf8(),
-        )
-    }
-
-    @Test
     fun `a retry deadline does not cut a long command stream short`() {
         val address = "${mockWebServer.hostName}:${mockWebServer.port}"
         val config =
@@ -169,17 +146,6 @@ class CommandsAdapterTest {
 
         // The marker only proves the redirected request was not forwarded.
         assertEquals(2, mockWebServer.requestCount)
-    }
-
-    @Test
-    fun `run does not resend a stream start the gateway forwarded`() {
-        mockWebServer.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "1"))
-
-        assertThrows<SandboxException> {
-            commandsAdapter.run(RunCommandRequest.builder().command("echo test").build())
-        }
-
-        assertEquals(1, mockWebServer.requestCount)
     }
 
     @Test

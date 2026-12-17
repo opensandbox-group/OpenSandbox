@@ -92,15 +92,39 @@ if destroy_state then
 end
 local redis_time = redis.call('TIME')
 local now_ms = tonumber(redis_time[1]) * 1000 + math.floor(tonumber(redis_time[2]) / 1000)
-local expires_at = now_ms + tonumber(ARGV[2])
+local raw_ttl = redis.call('GET', KEYS[4])
+local ttl_ms = tonumber(raw_ttl)
+if not ttl_ms or ttl_ms <= 0 then
+  ttl_ms = tonumber(ARGV[2])
+end
+local expires_at = now_ms + ttl_ms
 local current_expires_at = redis.call('HGET', KEYS[2], ARGV[1])
 if current_expires_at and tonumber(current_expires_at) > now_ms then
   return 0
 end
-if not current_expires_at then
-  redis.call('RPUSH', KEYS[1], ARGV[1])
+if current_expires_at then
+  redis.call('LREM', KEYS[1], 0, ARGV[1])
 end
+redis.call('RPUSH', KEYS[1], ARGV[1])
 redis.call('HSET', KEYS[2], ARGV[1], expires_at)
+return 1
+"""
+
+    _REMOVE_IDLE_SCRIPT = """
+redis.call('HDEL', KEYS[2], ARGV[1])
+redis.call('LREM', KEYS[1], 0, ARGV[1])
+return 1
+"""
+
+    _MARK_DESTROYED_SCRIPT = """
+local px = tonumber(ARGV[3]) or 0
+if px > 0 then
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', px)
+  redis.call('SET', KEYS[2], ARGV[2], 'PX', px)
+else
+  redis.call('SET', KEYS[1], ARGV[1])
+  redis.call('SET', KEYS[2], ARGV[2])
+end
 return 1
 """
 
@@ -216,19 +240,20 @@ return 1
     def put_idle(self, pool_name: str, sandbox_id: str) -> None:
         if not sandbox_id or not sandbox_id.strip():
             raise ValueError("sandbox_id must not be blank")
-        ttl_millis = max(1, _millis(self._resolve_idle_ttl(pool_name)))
+        default_ttl_millis = max(1, _millis(self._default_idle_ttl))
         self._execute(
             "put_idle",
             pool_name,
             lambda: self._eval_fenced_write(
                 pool_name,
-                3,
+                4,
                 self._PUT_IDLE_SCRIPT,
                 self._idle_list_key(pool_name),
                 self._idle_expires_key(pool_name),
                 self._destroy_state_key(pool_name),
+                self._idle_ttl_key(pool_name),
                 sandbox_id,
-                str(ttl_millis),
+                str(default_ttl_millis),
             ),
         )
 
@@ -236,9 +261,12 @@ return 1
         self._execute(
             "remove_idle",
             pool_name,
-            lambda: (
-                self._redis.hdel(self._idle_expires_key(pool_name), sandbox_id),
-                self._redis.lrem(self._idle_list_key(pool_name), 0, sandbox_id),
+            lambda: self._redis.eval(
+                self._REMOVE_IDLE_SCRIPT,
+                2,
+                self._idle_list_key(pool_name),
+                self._idle_expires_key(pool_name),
+                sandbox_id,
             ),
         )
 
@@ -461,36 +489,20 @@ return 1
         if tombstone_ttl is not None and tombstone_ttl.total_seconds() <= 0:
             raise ValueError("tombstone_ttl must be positive")
 
-        def op() -> None:
-            if tombstone_ttl is None:
-                self._redis.set(
-                    self._destroy_state_key(pool_name),
-                    PoolDestroyState.DESTROYED.value,
-                )
-                self._redis.set(self._destroy_owner_key(pool_name), owner_id)
-            else:
-                px = max(1, _millis(tombstone_ttl))
-                self._redis.set(
-                    self._destroy_state_key(pool_name),
-                    PoolDestroyState.DESTROYED.value,
-                    px=px,
-                )
-                self._redis.set(self._destroy_owner_key(pool_name), owner_id, px=px)
-
-        self._execute("mark_destroyed", pool_name, op)
-
-    def _resolve_idle_ttl(self, pool_name: str) -> timedelta:
-        value = self._execute(
-            "resolve_idle_ttl",
+        px = 0 if tombstone_ttl is None else max(1, _millis(tombstone_ttl))
+        self._execute(
+            "mark_destroyed",
             pool_name,
-            lambda: self._redis.get(self._idle_ttl_key(pool_name)),
+            lambda: self._redis.eval(
+                self._MARK_DESTROYED_SCRIPT,
+                2,
+                self._destroy_state_key(pool_name),
+                self._destroy_owner_key(pool_name),
+                PoolDestroyState.DESTROYED.value,
+                owner_id,
+                str(px),
+            ),
         )
-        if value is None:
-            return self._default_idle_ttl
-        try:
-            return timedelta(milliseconds=max(1, int(_decode(value))))
-        except ValueError:
-            return self._default_idle_ttl
 
     def _idle_list_key(self, pool_name: str) -> str:
         return self._pool_key(pool_name, "idle:list")
@@ -519,6 +531,8 @@ return 1
         result = self._redis.eval(script, numkeys, *args)
         if result == -1 or result == b"-1":
             state = self.get_destroy_state(pool_name)
+            if state is PoolDestroyState.ACTIVE:
+                state = PoolDestroyState.DESTROYED
             raise PoolDestroyedException(
                 f"Pool namespace is {state.value}: pool_name={pool_name}"
             )

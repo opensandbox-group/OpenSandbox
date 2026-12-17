@@ -23,6 +23,7 @@ import com.alibaba.opensandbox.sandbox.infrastructure.factory.AdapterFactory
 import com.alibaba.opensandbox.sandbox.transport.RetryInterceptor
 import com.alibaba.opensandbox.sandbox.transport.RetryPolicy
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -35,22 +36,88 @@ import java.time.Duration
 
 class HttpClientProviderTest {
     @Test
-    fun `SSE client keeps only the wake retry for every retry policy`() {
-        val policies =
-            mapOf(
-                RetryPolicy() to true,
-                RetryPolicy.disabled() to false,
-                RetryPolicy(maxRetries = 0, overallDeadline = Duration.ofSeconds(5)) to true,
+    fun `SSE client disables generic retries while preserving wake-timeout retry when enabled`() {
+        val wakeEnabledPolicies =
+            listOf(
+                RetryPolicy(),
+                RetryPolicy(maxRetries = 3, retryableStatusCodesNonIdempotent = setOf(503), overallDeadline = Duration.ofSeconds(5)),
             )
 
-        policies.forEach { (policy, wakeRetry) ->
+        wakeEnabledPolicies.forEach { policy ->
             HttpClientProvider(
                 ConnectionConfig.builder()
                     .retryPolicy(policy)
                     .build(),
             ).use { provider ->
                 assertFalse(provider.sseClient.retryOnConnectionFailure)
-                assertEquals(wakeRetry, provider.sseClient.interceptors.any { it is RetryInterceptor })
+                assertTrue(provider.sseClient.interceptors.any { it is RetryInterceptor })
+            }
+        }
+
+        HttpClientProvider(
+            ConnectionConfig.builder()
+                .retryPolicy(RetryPolicy.disabled())
+                .build(),
+        ).use { provider ->
+            assertFalse(provider.sseClient.retryOnConnectionFailure)
+            assertFalse(provider.sseClient.interceptors.any { it is RetryInterceptor })
+        }
+
+        HttpClientProvider(
+            ConnectionConfig.builder()
+                .retryPolicy(RetryPolicy())
+                .build()
+                .copyForSingleAttempt(),
+        ).use { provider ->
+            assertFalse(provider.sseClient.retryOnConnectionFailure)
+            assertFalse(provider.sseClient.interceptors.any { it is RetryInterceptor })
+        }
+    }
+
+    @Test
+    fun `SSE client retries marked wake 503 during stream bootstrap but never retries bare 503`() {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(503)
+                    .setHeader("OpenSandbox-Wake", "expired")
+                    .setHeader("Retry-After", "1"),
+            )
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "text/event-stream")
+                    .setBody("data: {\"type\":\"execution_complete\"}\n\n"),
+            )
+            server.enqueue(MockResponse().setResponseCode(503))
+
+            val config =
+                ConnectionConfig.builder()
+                    .domain("${server.hostName}:${server.port}")
+                    .retryPolicy(
+                        RetryPolicy(
+                            maxRetries = 3,
+                            retryableStatusCodesIdempotent = setOf(503),
+                            retryableStatusCodesNonIdempotent = setOf(503),
+                        ),
+                    )
+                    .build()
+
+            HttpClientProvider(config).use { provider ->
+                val postReq =
+                    Request.Builder()
+                        .url(server.url("/command"))
+                        .post("{\"command\":\"echo hi\"}".toRequestBody())
+                        .build()
+                provider.sseClient.newCall(postReq).execute().use { resp ->
+                    assertEquals(200, resp.code)
+                }
+                assertEquals(2, server.requestCount)
+
+                provider.sseClient.newCall(postReq).execute().use { resp ->
+                    assertEquals(503, resp.code)
+                }
+                assertEquals(3, server.requestCount)
             }
         }
     }

@@ -1187,6 +1187,10 @@ async def test_create_snapshot_restore_reports_template_origin_via_server_header
         async def get_sandbox_endpoint(
             self, _sandbox_id, port: int, _use_server_proxy: bool = False
         ):
+            if port == DEFAULT_EGRESS_PORT:
+                raise AssertionError(
+                    "port 18080 sidecar endpoint must not be queried for template-backed snapshot restore"
+                )
             return SandboxEndpoint(
                 endpoint=f"sbx.internal:{port}", origin=SandboxOrigin.TEMPLATE
             )

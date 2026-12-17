@@ -20,7 +20,6 @@ import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.models.execd.EXECD_ACCESS_TOKEN_HEADER
 import com.alibaba.opensandbox.sandbox.domain.models.execd.SECURE_ACCESS_HEADER
 import com.alibaba.opensandbox.sandbox.transport.RetryInterceptor
-import com.alibaba.opensandbox.sandbox.transport.RetryPolicy
 import io.opentelemetry.api.GlobalOpenTelemetry
 import io.opentelemetry.context.Context
 import io.opentelemetry.context.propagation.TextMapPropagator
@@ -76,9 +75,15 @@ class HttpClientProvider(
             return builder
         }
 
+    // Single root client so derived variants share one OkHttp Dispatcher and TLS context.
+    private val rootClientLazy =
+        lazy {
+            baseBuilder.build()
+        }
+
     private val httpClientLazy =
         lazy {
-            baseBuilder
+            rootClientLazy.value.newBuilder()
                 .applyStandardTimeouts()
                 .addRetryInterceptor()
                 .addLoggingInterceptor()
@@ -120,7 +125,7 @@ class HttpClientProvider(
 
     private val authenticatedClientLazy =
         lazy {
-            baseBuilder
+            rootClientLazy.value.newBuilder()
                 .applyStandardTimeouts()
                 .addRetryInterceptor()
                 .addInterceptor(AuthenticationInterceptor(config.getApiKey())) // Add auth before logging
@@ -130,12 +135,13 @@ class HttpClientProvider(
 
     val authenticatedClient: OkHttpClient by authenticatedClientLazy
 
-    // Only the wake retry applies: a generic retry of a streamed command POST
-    // could execute it twice. No total deadline; read timeout bounds gaps
-    // between SSE bytes.
+    // Generic status/transport retries stay disabled so streamed POSTs are never
+    // executed twice; only the OSEP-0024 wake marker (503 + OpenSandbox-Wake: expired)
+    // is retried during stream establishment because the gateway never forwarded it.
+    // No total deadline; read timeout bounds gaps between SSE bytes.
     private val sseClientLazy =
         lazy {
-            baseBuilder
+            rootClientLazy.value.newBuilder()
                 .connectTimeout(config.requestTimeout.toMillis(), TimeUnit.MILLISECONDS)
                 .readTimeout(
                     maxOf(config.requestTimeout, sseReadTimeoutFloor).toMillis(),
@@ -143,9 +149,8 @@ class HttpClientProvider(
                 )
                 .writeTimeout(config.requestTimeout.toMillis(), TimeUnit.MILLISECONDS)
                 .callTimeout(0, TimeUnit.MILLISECONDS)
-                .retryOnConnectionFailure(false)
-                .addWakeRetryInterceptor()
                 .addInterceptor(ExtraHeadersInterceptor(getSseHeaders()))
+                .addStreamingRetryInterceptor()
                 .addLoggingInterceptor()
                 .build()
         }
@@ -172,26 +177,14 @@ class HttpClientProvider(
         return this
     }
 
-    /**
-     * Installs a [RetryInterceptor] that only resends the gateway's wake-timeout
-     * answer (OSEP-0024). The marker proves the gateway parked the request and
-     * never forwarded it, so even a command POST cannot run twice. Generic
-     * retries and deadlines stay off: the interceptor would lower the read
-     * timeout for the whole stream.
-     */
-    private fun OkHttpClient.Builder.addWakeRetryInterceptor(): OkHttpClient.Builder {
-        val policy = config.retryPolicy
-        if (config.retryOnConnectionFailure && policy.wakeRetryEnabled) {
-            addInterceptor(
-                RetryInterceptor(
-                    RetryPolicy(
-                        maxRetries = 0,
-                        onRetry = policy.onRetry,
-                        wakeMaxAttempts = policy.wakeMaxAttempts,
-                        wakeOverallDeadline = policy.wakeOverallDeadline,
-                    ),
-                ),
-            )
+    private fun OkHttpClient.Builder.addStreamingRetryInterceptor(): OkHttpClient.Builder {
+        retryOnConnectionFailure(false)
+        if (!config.retryOnConnectionFailure) {
+            return this
+        }
+        val streamingPolicy = config.retryPolicy.forStreaming()
+        if (streamingPolicy.wrapsTransport()) {
+            addInterceptor(RetryInterceptor(streamingPolicy))
         }
         return this
     }
@@ -317,6 +310,7 @@ class HttpClientProvider(
      * Closes the underlying HTTP client and releases resources.
      */
     override fun close() {
+        shutdownClientQuietly(rootClientLazy, "root http client")
         shutdownClientQuietly(httpClientLazy, "http client")
         shutdownClientQuietly(authenticatedClientLazy, "authenticated client")
         shutdownClientQuietly(sseClientLazy, "sse client")

@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import asdict
 from pathlib import Path
 from typing import Literal, TypedDict, cast
@@ -27,7 +26,6 @@ from opensandbox_cli.client import ClientContext
 from opensandbox_cli.output import OutputFormatter
 from opensandbox_cli.skill_registry import (
     BUILTIN_SKILLS,
-    DEFAULT_SKILL,
     SkillSpec,
     extract_section,
     get_builtin_skill,
@@ -187,6 +185,7 @@ _SKILL_AREAS = {
     "command-execution": "Execution",
     "file-operations": "Files",
     "network-egress": "Network",
+    "credential-vault": "Security",
     "sandbox-troubleshooting": "Troubleshooting",
 }
 
@@ -299,20 +298,30 @@ def _emit_output(
         return
 
     if output.fmt == "json":
-        click.echo(json.dumps(data, indent=2, default=str))
+        output._print_json(data)
         return
 
     output._print_yaml(data)
 
 
+def _has_marked_block(existing: str, skill: SkillSpec) -> bool:
+    begin = _marker_begin(skill)
+    end = _marker_end(skill)
+    start = existing.find(begin)
+    return start != -1 and existing.find(end, start + len(begin)) != -1
+
+
 def _remove_marked_block(existing: str, skill: SkillSpec) -> str:
     begin = _marker_begin(skill)
     end = _marker_end(skill)
-    if begin not in existing or end not in existing:
+    start = existing.find(begin)
+    if start == -1:
+        return existing
+    end_idx = existing.find(end, start + len(begin))
+    if end_idx == -1:
         return existing
 
-    start = existing.index(begin)
-    finish = existing.index(end) + len(end)
+    finish = end_idx + len(end)
     before = existing[:start].rstrip("\n")
     after = existing[finish:].lstrip("\n")
 
@@ -331,7 +340,7 @@ def _is_installed(name: str, scope: str, skill: SkillSpec) -> bool:
         return True
 
     content = dest.read_text(encoding="utf-8")
-    return _marker_begin(skill) in content and _marker_end(skill) in content
+    return _has_marked_block(content, skill)
 
 
 def _build_marked_block(skill: SkillSpec, content: str) -> str:
@@ -348,7 +357,9 @@ def _install_copy(name: str, scope: str, skill: SkillSpec, content: str) -> tupl
         status = "installed"
     else:
         existing = dest.read_text(encoding="utf-8")
-        status = "already_present" if existing == content else "updated"
+        if existing == content:
+            return "already_present", dest
+        status = "updated"
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(content, encoding="utf-8")
     return status, dest
@@ -356,18 +367,15 @@ def _install_copy(name: str, scope: str, skill: SkillSpec, content: str) -> tupl
 
 def _install_append(name: str, scope: str, skill: SkillSpec, content: str) -> tuple[str, Path]:
     dest = _target_destination(name, scope, skill)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-
     existing = dest.read_text(encoding="utf-8") if dest.exists() else ""
+    had_block = _has_marked_block(existing, skill)
     cleaned = _remove_marked_block(existing, skill).rstrip("\n")
     marked_block = _build_marked_block(skill, content)
     new_content = f"{cleaned}\n\n{marked_block}" if cleaned else marked_block
-    if not existing:
-        status = "installed"
-    elif new_content == existing:
-        status = "already_present"
-    else:
-        status = "updated" if _is_installed(name, scope, skill) else "installed"
+    if new_content == existing and existing:
+        return "already_present", dest
+    status = "updated" if had_block else "installed"
+    dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(new_content, encoding="utf-8")
     return status, dest
 
@@ -413,14 +421,16 @@ def _resolve_skills(skill_name: str | None, install_all_builtins: bool) -> list[
 
 def _install_guidance_text() -> str:
     return (
-        "Install guidance:\n\n"
+        "Skill management guidance:\n\n"
         "  Discover bundled skills first:\n"
         "    osb skills list\n"
         "    osb skills show <skill-name>\n\n"
-        "  Install one skill for one tool:\n"
-        "    osb skills install <skill-name> --target <tool> --scope <scope>\n\n"
-        "  Install all bundled skills for one tool:\n"
-        "    osb skills install --all-builtins --target <tool> --scope <scope>\n\n"
+        "  Install or uninstall one skill for one tool:\n"
+        "    osb skills install <skill-name> --target <tool> --scope <scope>\n"
+        "    osb skills uninstall <skill-name> --target <tool> --scope <scope>\n\n"
+        "  Install or uninstall all bundled skills for one tool:\n"
+        "    osb skills install --all-builtins --target <tool> --scope <scope>\n"
+        "    osb skills uninstall --all-builtins --target <tool> --scope <scope>\n\n"
         f"  Available skills: {', '.join(_ALL_SKILL_NAMES)}\n"
         f"  Available targets: {', '.join(_ALL_TARGET_NAMES)}\n"
         f"  Available scopes: {', '.join(_ALL_SCOPE_NAMES)}"
@@ -567,6 +577,7 @@ def skills_show(skill_name: str, output_format: str | None) -> None:
     quick_start = None
     for heading in (
         "Triage Order",
+        "Golden Path",
         "Golden Paths",
         "Core Workflow",
         "Command Map",
@@ -705,8 +716,13 @@ def skills_list(output_format: str | None) -> None:
 @click.argument(
     "skill_name",
     required=False,
-    default=DEFAULT_SKILL,
     type=click.Choice(_ALL_SKILL_NAMES, case_sensitive=False),
+)
+@click.option(
+    "--all-builtins",
+    is_flag=True,
+    default=False,
+    help="Remove all bundled skills instead of a single skill.",
 )
 @click.option(
     "--target",
@@ -724,13 +740,16 @@ def skills_list(output_format: str | None) -> None:
 @output_option("table", "json", "yaml")
 @handle_errors
 def skills_uninstall(
-    skill_name: str,
+    skill_name: str | None,
+    all_builtins: bool,
     target: str | None,
     scope: str | None,
     output_format: str | None,
 ) -> None:
-    """Remove an installed OpenSandbox skill from one or more AI tools."""
+    """Remove one or more installed OpenSandbox skills from AI tools."""
     _prepare_skills_output(output_format)
+    if all_builtins and skill_name:
+        raise click.UsageError("Pass either a skill name or --all-builtins, not both.")
     if target is None:
         raise click.UsageError(
             "Missing required option '--target'.\n\n" + _install_guidance_text()
@@ -739,24 +758,30 @@ def skills_uninstall(
         raise click.UsageError(
             "Missing required option '--scope'.\n\n" + _install_guidance_text()
         )
-    skill = get_builtin_skill(skill_name)
+    if not all_builtins and skill_name is None:
+        raise click.UsageError(
+            "A skill name is required unless --all-builtins is used.\n\n"
+            + _install_guidance_text()
+        )
+    skills = _resolve_skills(skill_name, all_builtins)
     targets = _ALL_TARGET_NAMES if target == "all" else [target]
     results: list[UninstallResult] = []
 
-    for target_name in targets:
-        label = str(_TARGETS[target_name]["label"])
-        removed, dest = _uninstall_target(target_name, scope, skill)
-        results.append(
-            {
-                "skill": skill.slug,
-                "target": target_name,
-                "target_label": label,
-                "scope": scope,
-                "path": str(dest),
-                "status": "removed" if removed else "not_installed",
-                "requires_restart": True,
-            }
-        )
+    for skill in skills:
+        for target_name in targets:
+            label = str(_TARGETS[target_name]["label"])
+            removed, dest = _uninstall_target(target_name, scope, skill)
+            results.append(
+                {
+                    "skill": skill.slug,
+                    "target": target_name,
+                    "target_label": label,
+                    "scope": scope,
+                    "path": str(dest),
+                    "status": "removed" if removed else "not_installed",
+                    "requires_restart": True,
+                }
+            )
 
     def _render_table() -> None:
         for result in results:

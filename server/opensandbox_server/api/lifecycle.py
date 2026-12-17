@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from typing import List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Body, Header, HTTPException, Query, Request, status
@@ -59,8 +60,12 @@ from opensandbox_server.services.snapshot_restore import (
     snapshot_restore_inflight,
 )
 from opensandbox_server.services.snapshot_service import create_snapshot_service
-from opensandbox_server.services.validators import normalize_network_policy_actions
+from opensandbox_server.services.validators import (
+    normalize_network_policy_actions,
+    parse_metadata_query,
+)
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Sandboxes"])
 
 sandbox_service = create_sandbox_service()
@@ -76,7 +81,15 @@ snapshot_service.start_background_sync()
     response_model_exclude_none=True,
     status_code=status.HTTP_202_ACCEPTED,
     responses={
-        202: {"description": "Sandbox created and provisioned successfully"},
+        202: {
+            "description": "Sandbox created and provisioned successfully",
+            "headers": {
+                "Location": {
+                    "description": "Canonical resource URL for the newly created sandbox",
+                    "schema": {"type": "string", "format": "uri-reference"},
+                }
+            },
+        },
         400: {"model": ErrorResponse, "description": "The request was invalid or malformed"},
         401: {"model": ErrorResponse, "description": "Authentication credentials are missing or invalid"},
         403: {"model": ErrorResponse, "description": "Namespace ResourceQuota exhausted — the sandbox was not admitted (KUBERNETES::QUOTA_EXCEEDED)"},
@@ -98,6 +111,7 @@ snapshot_service.start_background_sync()
 async def create_sandbox(
     request: CreateSandboxRequest,
     background_tasks: BackgroundTasks,
+    response: Response = None,  # type: ignore[assignment]
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
     http_request: Request = None,  # type: ignore[assignment]
 ) -> CreateSandboxResponse | Response:
@@ -116,6 +130,8 @@ async def create_sandbox(
     result = await run_create_with_disconnect_rollback(http_request, sandbox_service, _create)
     if isinstance(result, Response):
         return result
+    if response is not None:
+        response.headers["Location"] = f"/v1/sandboxes/{result.id}"
     schedule_lifecycle_history_create(background_tasks, request, result)
     return result
 
@@ -144,28 +160,14 @@ def list_sandboxes(
     List all sandboxes with optional filtering and pagination using query parameters.
     All filter conditions use AND logic. Multiple `state` parameters use OR logic within states.
     """
-    metadata_dict = {}
-    if metadata:
-        from urllib.parse import parse_qsl
-        try:
-            # strict_parsing=True rejects malformed segments like "a=1&broken"
-            parsed = parse_qsl(metadata, keep_blank_values=True, strict_parsing=True)
-            metadata_dict = dict(parsed)
-        except Exception as e:
-            from fastapi import HTTPException
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={"code": "INVALID_METADATA_FORMAT", "message": f"Invalid metadata format: {str(e)}"}
-            )
+    metadata_dict = parse_metadata_query(metadata, keep_empty=False)
 
     request = ListSandboxesRequest(
-        filter=SandboxFilter(state=state, metadata=metadata_dict if metadata_dict else None),
-        pagination=PaginationRequest(page=page, pageSize=page_size)
+        filter=SandboxFilter(state=state, metadata=metadata_dict),
+        pagination=PaginationRequest(page=page, page_size=page_size),
     )
 
-    import logging
-    logger = logging.getLogger(__name__)
-    logger.info(f"ListSandboxes: {request.filter}")
+    logger.debug(f"ListSandboxes: {request.filter}")
 
     return sandbox_service.list_sandboxes(request)
 
@@ -430,8 +432,8 @@ def list_snapshots(
     List snapshots with optional filtering and pagination.
     """
     request = ListSnapshotsRequest(
-        filter=SnapshotFilter(sandboxId=sandbox_id, name=name, state=state),
-        pagination=PaginationRequest(page=page, pageSize=page_size),
+        filter=SnapshotFilter(sandbox_id=sandbox_id, name=name, state=state),
+        pagination=PaginationRequest(page=page, page_size=page_size),
     )
     return snapshot_service.list_snapshots(request)
 

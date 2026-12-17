@@ -178,7 +178,8 @@ internal sealed class ExecutionEventDispatcher
             Name = GetStringValue(ev.Error, "ename") ?? GetStringValue(ev.Error, "name") ?? string.Empty,
             Value = GetStringValue(ev.Error, "evalue") ?? GetStringValue(ev.Error, "value") ?? string.Empty,
             Timestamp = timestamp,
-            Traceback = GetStringArrayValue(ev.Error, "traceback") ?? Array.Empty<string>()
+            Traceback = GetStringArrayValue(ev.Error, "traceback") ?? Array.Empty<string>(),
+            ExitCode = GetIntValue(ev.Error, "exit_code") ?? GetIntValue(ev.Error, "exitCode")
         };
 
         _execution.Error = error;
@@ -211,6 +212,27 @@ internal sealed class ExecutionEventDispatcher
         if (dict.TryGetValue(key, out var value))
             return value?.ToString();
         return null;
+    }
+
+    private static int? GetIntValue(Dictionary<string, object> dict, string key)
+    {
+        if (!dict.TryGetValue(key, out var value) || value is null)
+            return null;
+
+        if (value is int intVal)
+            return intVal;
+        if (value is long longVal && longVal is >= int.MinValue and <= int.MaxValue)
+            return (int)longVal;
+        if (value is System.Text.Json.JsonElement jsonEl)
+        {
+            if (jsonEl.ValueKind == System.Text.Json.JsonValueKind.Number && jsonEl.TryGetInt32(out var parsed))
+                return parsed;
+            if (jsonEl.ValueKind == System.Text.Json.JsonValueKind.String && int.TryParse(jsonEl.GetString(), out var strParsed))
+                return strParsed;
+            return null;
+        }
+
+        return int.TryParse(value.ToString(), out var fallback) ? fallback : null;
     }
 
     private static IReadOnlyList<string>? GetStringArrayValue(Dictionary<string, object> dict, string key)
