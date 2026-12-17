@@ -40,19 +40,28 @@ export function SnapshotsPage() {
   const requestSeq = useRef(0);
   const appliedTenant = useRef<string | undefined>(undefined);
 
+  const applyTenant = useCallback((next: string | undefined) => {
+    if (appliedTenant.current === next) return;
+    appliedTenant.current = next;
+    // Drop the previous tenant's rows right away so they are never shown under the new tenant.
+    setItems([]);
+    setTotal(0);
+    setAdminTenant(next);
+    setPage(1);
+  }, []);
+
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      const next = tenantInput.trim() || undefined;
-      if (appliedTenant.current === next) return;
-      appliedTenant.current = next;
-      setAdminTenant(next);
-      setPage(1);
+      applyTenant(tenantInput.trim() || undefined);
     }, 300);
     return () => window.clearTimeout(timer);
-  }, [tenantInput]);
+  }, [applyTenant, tenantInput]);
 
   const load = useCallback(async () => {
     if (user?.role === 'admin' && !adminTenant) {
+      // Invalidate any in-flight request so a late response cannot repopulate the cleared list.
+      requestSeq.current += 1;
+      setLoading(false);
       setItems([]);
       setTotal(0);
       setUnavailable(false);
@@ -71,10 +80,10 @@ export function SnapshotsPage() {
       setTotal(data.pagination?.totalItems ?? data.items?.length ?? 0);
     } catch (e) {
       if (seq !== requestSeq.current) return;
+      setItems([]);
+      setTotal(0);
       if (snapshotUnavailable(e)) {
         setUnavailable(true);
-        setItems([]);
-        setTotal(0);
       } else {
         message.error(e instanceof Error ? e.message : 'Failed to load');
       }
@@ -162,12 +171,7 @@ export function SnapshotsPage() {
               style={{ width: 160 }}
               value={tenantInput}
               onChange={(e) => setTenantInput(e.target.value)}
-              onPressEnter={() => {
-                const next = tenantInput.trim() || undefined;
-                appliedTenant.current = next;
-                setAdminTenant(next);
-                setPage(1);
-              }}
+              onPressEnter={() => applyTenant(tenantInput.trim() || undefined)}
             />
           )}
           {(user?.role === 'tenant' || (user?.role === 'admin' && adminTenant)) && (

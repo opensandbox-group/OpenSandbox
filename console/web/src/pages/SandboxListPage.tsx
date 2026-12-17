@@ -50,6 +50,8 @@ export function SandboxListPage() {
       setTotal(data.pagination?.totalItems ?? data.items?.length ?? 0);
     } catch (e) {
       if (seq !== requestSeq.current) return;
+      setItems([]);
+      setTotal(0);
       message.error(e instanceof Error ? e.message : t('sandboxList.loadFailed'));
     } finally {
       if (seq === requestSeq.current) setLoading(false);

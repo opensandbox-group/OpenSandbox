@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import { Alert, Button, Card, Col, Descriptions, InputNumber, Modal, Row, Space, Tabs, Tag, Typography, message } from 'antd';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
 import { adminApi, sandboxApi } from '../api/client';
@@ -44,6 +44,7 @@ export function SandboxDetailPage() {
   const [renewLoading, setRenewLoading] = useState(false);
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [endpointLoading, setEndpointLoading] = useState(false);
+  const requestSeq = useRef(0);
 
   const api = useMemo(() => {
     if (!id) return null;
@@ -66,21 +67,39 @@ export function SandboxDetailPage() {
       endpoint: (port: number) => sandboxApi.endpoint(id, port),
     };
   }, [adminTenant, id, isAdminProxy]);
+  const currentApi = useRef<typeof api>(null);
+
+  // The route stays mounted when :id or ?tenant= changes: drop the previous sandbox and
+  // invalidate its in-flight request so nothing from it shows under the new target.
+  useEffect(() => {
+    currentApi.current = api;
+    requestSeq.current += 1;
+    setSandbox(null);
+    setEndpointInfo(null);
+  }, [api]);
 
   const load = useCallback(async () => {
-    if (!api) return;
+    // A pause/resume/renew started for a previous target may call its captured load() after
+    // the route moved on; it must not advance the sequence and invalidate the current request.
+    if (!api || currentApi.current !== api) return;
+    const seq = ++requestSeq.current;
     setLoading(true);
     try {
-      setSandbox(await api.get());
+      const data = await api.get();
+      if (seq !== requestSeq.current) return;
+      setSandbox(data);
     } catch (e) {
+      if (seq !== requestSeq.current) return;
+      setSandbox(null);
       message.error(e instanceof Error ? e.message : t('sandboxDetail.loadFailed'));
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current) setLoading(false);
     }
   }, [api, t]);
 
   useEffect(() => {
     if (user?.role === 'admin' && !adminTenant) {
+      requestSeq.current += 1;
       message.warning(t('sandboxDetail.adminTenantWarning'));
       setLoading(false);
       return;
@@ -117,7 +136,9 @@ export function SandboxDetailPage() {
   };
 
   const onRenew = async () => {
-    if (!api) return;
+    // The new expiry is computed from the loaded expiresAt; without a loaded sandbox it would
+    // fall back to now and could shorten the sandbox's lifetime.
+    if (!api || !sandbox) return;
     const parsed = sandbox?.expiresAt ? Date.parse(sandbox.expiresAt) : Number.NaN;
     const base = Number.isNaN(parsed) ? Date.now() : parsed;
     const expiresAt = new Date(base + renewHours * 3_600_000).toISOString();
@@ -226,7 +247,9 @@ export function SandboxDetailPage() {
                       </Descriptions.Item>
                     </Descriptions>
                     <Space style={{ marginTop: 16 }} wrap>
-                      <Button onClick={() => setRenewOpen(true)}>{t('common.renew')}</Button>
+                      <Button disabled={!sandbox} onClick={() => setRenewOpen(true)}>
+                        {t('common.renew')}
+                      </Button>
                       <Button danger loading={deleteLoading} onClick={onDelete}>
                         {t('common.delete')}
                       </Button>
