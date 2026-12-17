@@ -426,7 +426,7 @@ internal class FilesystemAdapter(
                     .headers(execdEndpoint.headers.toHeaders())
                     .get()
                     .build()
-            FilesystemWatchStream(httpClientProvider.watchClient.newCall(request), handler).also { it.start() }
+            FilesystemWatchStream(httpClientProvider.sseClient.newCall(request), handler).also { it.start() }
         } catch (e: Exception) {
             logger.error("Failed to watch directory: {}", path, e)
             throw e.toSandboxException()

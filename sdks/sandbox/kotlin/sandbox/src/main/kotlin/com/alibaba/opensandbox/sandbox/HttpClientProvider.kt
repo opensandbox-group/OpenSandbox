@@ -20,7 +20,6 @@ import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.models.execd.EXECD_ACCESS_TOKEN_HEADER
 import com.alibaba.opensandbox.sandbox.domain.models.execd.SECURE_ACCESS_HEADER
 import com.alibaba.opensandbox.sandbox.transport.RetryInterceptor
-import com.alibaba.opensandbox.sandbox.transport.RetryPolicy
 import io.opentelemetry.api.GlobalOpenTelemetry
 import io.opentelemetry.context.Context
 import io.opentelemetry.context.propagation.TextMapPropagator
@@ -157,32 +156,6 @@ class HttpClientProvider(
         }
 
     val sseClient: OkHttpClient by sseClientLazy
-
-    // A watch open may be replayed while the gateway wakes a paused sandbox, since
-    // nothing is delivered before `init`. Only the wake retry applies: generic
-    // retries and deadlines would lower the read timeout for the whole stream.
-    private val watchClientLazy =
-        lazy {
-            val policy = config.retryPolicy
-            sseClient.newBuilder()
-                .apply {
-                    if (config.retryOnConnectionFailure && policy.wakeRetryEnabled) {
-                        addInterceptor(
-                            RetryInterceptor(
-                                RetryPolicy(
-                                    maxRetries = 0,
-                                    onRetry = policy.onRetry,
-                                    wakeMaxAttempts = policy.wakeMaxAttempts,
-                                    wakeOverallDeadline = policy.wakeOverallDeadline,
-                                ),
-                            ),
-                        )
-                    }
-                }
-                .build()
-        }
-
-    internal val watchClient: OkHttpClient by watchClientLazy
 
     /**
      * Installs [RetryInterceptor] and disables OkHttp's built-in connection
