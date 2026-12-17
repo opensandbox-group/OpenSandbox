@@ -54,6 +54,8 @@ type proxyBufferPool struct {
 	buffers sync.Pool
 }
 
+// ReverseProxy writes only buf[:nr] from each read, so the unused tail
+// from a previous response is never forwarded.
 func (p *proxyBufferPool) Get() []byte {
 	if buf := p.buffers.Get(); buf != nil {
 		return buf.(*[proxyBufferSize]byte)[:]
@@ -62,10 +64,20 @@ func (p *proxyBufferPool) Get() []byte {
 }
 
 func (p *proxyBufferPool) Put(buf []byte) {
-	// Pool array pointers to avoid boxing a slice header on every Put.
+	// Pool only exact-size buffers; skip resliced or oversized buffers.
+	// Store array pointers to avoid boxing a slice header on every Put.
 	if len(buf) == proxyBufferSize && cap(buf) == proxyBufferSize {
 		p.buffers.Put((*[proxyBufferSize]byte)(buf))
 	}
+}
+
+func newReverseProxy(target *url.URL) *httputil.ReverseProxy {
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.Transport = proxyTransport
+	proxy.BufferPool = &proxyBuffers
+	// Flush SSE chunks promptly; a small interval avoids buffering breaks chunked streams.
+	proxy.FlushInterval = 200 * time.Millisecond
+	return proxy
 }
 
 func ProxyMiddleware() gin.HandlerFunc {
@@ -123,9 +135,7 @@ func ProxyMiddleware() gin.HandlerFunc {
 
 		isWebSocket := strings.ToLower(r.Header.Get("Upgrade")) == "websocket"
 
-		proxy := httputil.NewSingleHostReverseProxy(target)
-		// Flush SSE chunks promptly; a small interval avoids buffering breaks chunked streams.
-		proxy.FlushInterval = 200 * time.Millisecond
+		proxy := newReverseProxy(target)
 
 		proxy.Director = func(req *http.Request) {
 			req.URL.Scheme = "http"
@@ -148,9 +158,6 @@ func ProxyMiddleware() gin.HandlerFunc {
 				}
 			}
 		}
-
-		proxy.Transport = proxyTransport
-		proxy.BufferPool = &proxyBuffers
 
 		proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, err error) {
 			log.Error("proxy: %v (request: %s %s)", err, req.Method, req.RequestURI)

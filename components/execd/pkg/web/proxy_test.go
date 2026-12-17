@@ -30,8 +30,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
-
-	"github.com/alibaba/opensandbox/execd/pkg/log"
 )
 
 func TestProxyMiddlewareReturnsSidecarForbiddenForActiveVault(t *testing.T) {
@@ -268,6 +266,14 @@ func TestProxyMiddlewareAnnouncesCloseWhenRequestBodyIsLeftUnread(t *testing.T) 
 	}
 }
 
+func TestProxyUsesSharedResponseBufferPool(t *testing.T) {
+	// sync.Pool may drop entries at any GC, so check wiring rather than reuse.
+	proxy := newReverseProxy(&url.URL{Scheme: "http", Host: "127.0.0.1:8080"})
+	if proxy.BufferPool != &proxyBuffers {
+		t.Fatal("reverse proxy must use the shared response buffer pool")
+	}
+}
+
 func TestProxyMiddlewareStreamsConcurrentEvents(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	finish := make(chan struct{})
@@ -321,8 +327,6 @@ func TestProxyMiddlewareStreamsConcurrentEvents(t *testing.T) {
 }
 
 func BenchmarkProxyMiddlewareSSE(b *testing.B) {
-	gin.SetMode(gin.TestMode)
-	log.Init(3)
 	const events = "data: start\n\ndata: ok\n\ndata: done\n\n"
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/command" {
