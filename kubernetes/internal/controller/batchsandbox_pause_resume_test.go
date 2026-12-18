@@ -100,6 +100,15 @@ func (f *forbiddenTaskScheduler) AddTasks(_ []*taskexecutor.Task) error {
 	return nil
 }
 
+func (f *forbiddenTaskScheduler) NewBindings() map[string]string {
+	f.t.Fatalf("task scheduler should not report bindings while sandbox is paused")
+	return nil
+}
+
+func (f *forbiddenTaskScheduler) Dispatch(_ []string) {
+	f.t.Fatalf("task scheduler should not dispatch tasks while sandbox is paused")
+}
+
 type fakeSchedulerTask struct {
 	name     string
 	state    taskscheduler.TaskState
@@ -155,6 +164,12 @@ func (r *recordingTaskScheduler) StopTask() []taskscheduler.Task {
 func (r *recordingTaskScheduler) AddTasks(_ []*taskexecutor.Task) error {
 	return nil
 }
+
+func (r *recordingTaskScheduler) NewBindings() map[string]string {
+	return nil
+}
+
+func (r *recordingTaskScheduler) Dispatch(_ []string) {}
 
 // ---------- dispatchPauseResume 5-case tests ----------
 

@@ -530,7 +530,11 @@ func (r *BatchSandboxReconciler) getTaskScheduler(ctx context.Context, batchSbx 
 		if err != nil {
 			return nil, err
 		}
-		sc, err := taskscheduler.NewTaskScheduler(key, taskSpecs, pods, policy, log)
+		bindings, err := parseTaskBindings(batchSbx)
+		if err != nil {
+			return nil, err
+		}
+		sc, err := taskscheduler.NewTaskScheduler(key, taskSpecs, pods, policy, bindings, log)
 		if err != nil {
 			return nil, fmt.Errorf("new task scheduler err %w", err)
 		}
@@ -582,6 +586,9 @@ func (r *BatchSandboxReconciler) scheduleTasks(ctx context.Context, tSch tasksch
 	if err := tSch.Schedule(); err != nil {
 		return nil, err
 	}
+	if err := r.persistTaskBindings(ctx, tSch, batchSbx); err != nil {
+		return nil, err
+	}
 	tasks := tSch.ListTask()
 	toReleasedPods := []string{}
 	var (
@@ -631,6 +638,28 @@ func (r *BatchSandboxReconciler) scheduleTasks(ctx context.Context, tSch tasksch
 	}, nil
 }
 
+// patchFencedAnnotation sets one annotation, fenced on batchSbx's
+// resourceVersion. On success batchSbx takes the patched metadata, so the
+// status patch later in the same reconcile, guarded by the same
+// resourceVersion, neither conflicts with this write nor overwrites a
+// concurrent one.
+func (r *BatchSandboxReconciler) patchFencedAnnotation(ctx context.Context, batchSbx *sandboxv1alpha1.BatchSandbox, key, value string) error {
+	body := utils.DumpJSON(struct {
+		MetaData metav1.ObjectMeta `json:"metadata"`
+	}{
+		MetaData: metav1.ObjectMeta{
+			ResourceVersion: batchSbx.ResourceVersion,
+			Annotations:     map[string]string{key: value},
+		},
+	})
+	patched := &sandboxv1alpha1.BatchSandbox{ObjectMeta: metav1.ObjectMeta{Namespace: batchSbx.Namespace, Name: batchSbx.Name}}
+	if err := r.Client.Patch(ctx, patched, client.RawPatch(types.MergePatchType, []byte(body))); err != nil {
+		return err
+	}
+	batchSbx.ObjectMeta = patched.ObjectMeta
+	return nil
+}
+
 func (r *BatchSandboxReconciler) getTasksCleanupUnfinished(batchSbx *sandboxv1alpha1.BatchSandbox, tSch taskscheduler.TaskScheduler) []taskscheduler.Task {
 	var notReleased []taskscheduler.Task
 	for _, task := range tSch.ListTask() {
@@ -641,11 +670,7 @@ func (r *BatchSandboxReconciler) getTasksCleanupUnfinished(batchSbx *sandboxv1al
 	return notReleased
 }
 
-// releasePods adds toReleasePods to the release annotation. The patch carries
-// batchSbx's resourceVersion and, once it succeeds, batchSbx takes the patched
-// metadata, so the status patch later in this reconcile, which is guarded by
-// the same resourceVersion, neither conflicts with this write nor overwrites a
-// concurrent one.
+// releasePods adds toReleasePods to the release annotation.
 func (r *BatchSandboxReconciler) releasePods(ctx context.Context, batchSbx *sandboxv1alpha1.BatchSandbox, toReleasePods []string) error {
 	released, err := parseSandboxReleased(batchSbx)
 	if err != nil {
@@ -664,27 +689,10 @@ func (r *BatchSandboxReconciler) releasePods(ctx context.Context, batchSbx *sand
 	if err != nil {
 		return fmt.Errorf("Failed to marshal released pod names: %v", err)
 	}
-	body := utils.DumpJSON(struct {
-		MetaData metav1.ObjectMeta `json:"metadata"`
-	}{
-		MetaData: metav1.ObjectMeta{
-			ResourceVersion: batchSbx.ResourceVersion,
-			Annotations: map[string]string{
-				annoAllocReleaseKey: string(raw),
-			},
-		},
-	})
-	b := &sandboxv1alpha1.BatchSandbox{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: batchSbx.Namespace,
-			Name:      batchSbx.Name,
-		},
-	}
-	if err := r.Client.Patch(ctx, b, client.RawPatch(types.MergePatchType, []byte(body))); err != nil {
+	if err := r.patchFencedAnnotation(ctx, batchSbx, annoAllocReleaseKey, string(raw)); err != nil {
 		r.Recorder.Eventf(batchSbx, corev1.EventTypeWarning, eventReasonFailedRelease, "Failed to release pods: %v", err)
 		return err
 	}
-	batchSbx.ObjectMeta = b.ObjectMeta
 	r.Recorder.Eventf(batchSbx, corev1.EventTypeNormal, eventReasonPodReleased, "Released %d pod(s) back to pool: %v", len(newlyReleased), newlyReleased)
 	return nil
 }

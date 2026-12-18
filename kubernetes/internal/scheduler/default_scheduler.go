@@ -102,6 +102,10 @@ func (t *taskNode) GetTerminatedMessage() string {
 	return ""
 }
 
+func (t *taskNode) awaitingDispatch() bool {
+	return t.newAssignment && !t.IsResourceReleased()
+}
+
 func (t *taskNode) isTaskCompleted() bool {
 	return t.tState == SucceedTaskState || t.tState == FailedTaskState
 }
@@ -196,9 +200,10 @@ type defaultTaskScheduler struct {
 	resPolicyWhenTaskComplete sandboxv1alpha1.TaskResourcePolicy
 	name                      string
 	logger                    logr.Logger
+	persistBindings           bool
 }
 
-func newTaskScheduler(name string, tasks []*api.Task, pods []*corev1.Pod, resPolicyWhenTaskComplete sandboxv1alpha1.TaskResourcePolicy, logger logr.Logger) (*defaultTaskScheduler, error) {
+func newTaskScheduler(name string, tasks []*api.Task, pods []*corev1.Pod, resPolicyWhenTaskComplete sandboxv1alpha1.TaskResourcePolicy, persisted map[string]string, logger logr.Logger) (*defaultTaskScheduler, error) {
 	sch := &defaultTaskScheduler{
 		allPods:                   pods,
 		maxConcurrency:            defaultSchConcurrency,
@@ -207,6 +212,7 @@ func newTaskScheduler(name string, tasks []*api.Task, pods []*corev1.Pod, resPol
 		resPolicyWhenTaskComplete: resPolicyWhenTaskComplete,
 		name:                      name,
 		logger:                    logger,
+		persistBindings:           persisted != nil,
 	}
 	taskNodes, err := initTaskNodes(tasks)
 	if err != nil {
@@ -217,7 +223,7 @@ func newTaskScheduler(name string, tasks []*api.Task, pods []*corev1.Pod, resPol
 	logger.Info("successfully init task nodes", "scheduler", name, "size", len(taskNodes))
 	// TODO: Optimization – skip recovery for a brand-new scheduler.
 	// Recovery is unnecessary in this case and incurs significant overhead.
-	if err := sch.recover(); err != nil {
+	if err := sch.recover(persisted); err != nil {
 		return nil, fmt.Errorf("scheduler: failed to recover, err %w", err)
 	}
 	logger.Info("successfully recover", "scheduler", name)
@@ -257,6 +263,24 @@ func (sch *defaultTaskScheduler) AddTasks(tasks []*api.Task) error {
 		}
 	}
 	return nil
+}
+
+func (sch *defaultTaskScheduler) NewBindings() map[string]string {
+	bindings := make(map[string]string)
+	for _, tNode := range sch.taskNodes {
+		if tNode.awaitingDispatch() {
+			bindings[tNode.Name] = tNode.PodName
+		}
+	}
+	return bindings
+}
+
+func (sch *defaultTaskScheduler) Dispatch(taskNames []string) {
+	for _, name := range taskNames {
+		if tNode := sch.taskNodeByNameIndex[name]; tNode != nil {
+			scheduleSingleTaskNode(tNode, sch.taskClientCreator, sch.resPolicyWhenTaskComplete, sch.logger)
+		}
+	}
 }
 
 func (sch *defaultTaskScheduler) ListTask() []Task {
@@ -335,8 +359,10 @@ func (sch *defaultTaskScheduler) collectTaskStatus(taskNodes []*taskNode) {
 }
 
 // A terminating Pod can still report its IP after its network has been torn down.
+// A Failed or Succeeded Pod (e.g. evicted) keeps its IP but never runs again.
 func hasTaskEndpoint(pod *corev1.Pod) bool {
-	return pod.DeletionTimestamp == nil && pod.Status.PodIP != ""
+	return pod.DeletionTimestamp == nil && pod.Status.PodIP != "" &&
+		pod.Status.Phase != corev1.PodFailed && pod.Status.Phase != corev1.PodSucceeded
 }
 
 // hasValidPodBinding reports whether the pod the task node is bound to still
@@ -416,6 +442,9 @@ func (sch *defaultTaskScheduler) scheduleTaskNodes() error {
 			// that window requires owner fencing in the task-executor.
 			if node.IP != "" && !node.IsResourceReleased() && !sch.hasValidPodBinding(node) {
 				sch.releaseMissingPod(node)
+			}
+			if sch.persistBindings && node.awaitingDispatch() && node.DeletionTimestamp == nil {
+				return // sent by Dispatch once the binding is recorded
 			}
 			scheduleSingleTaskNode(node, sch.taskClientCreator, sch.resPolicyWhenTaskComplete, sch.logger)
 		}(tNode)
