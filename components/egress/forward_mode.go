@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
@@ -262,6 +263,76 @@ func newForwardHostResolver(
 	}
 }
 
+// newForwardTelemetryDialer isolates OTLP exporter resolution from the
+// workload-writable /etc/hosts and loopback DNS socket even when scan
+// detection is disabled (scan == nil), using the immutable hosts/resolv.conf
+// snapshots and populating the mark-scoped @telemetry_v4/v6 nft sets before dialing.
+func newForwardTelemetryDialer(
+	ep *nftables.UpstreamProxyEndpoint,
+	telemetryHost string,
+	resolvPath string,
+	resolveDomain func(ctx context.Context, name string) ([]nftables.ResolvedIP, error),
+	onResolved func(ctx context.Context, domain string, ips []nftables.ResolvedIP) error,
+	control func(string, string, syscall.RawConn) error,
+	rawDial func(ctx context.Context, network, address string) (net.Conn, error),
+) func(context.Context, string, string) (net.Conn, error) {
+	if ep == nil {
+		return nil
+	}
+	expectedPort := strconv.Itoa(ep.Port)
+	isLiteral := telemetryHost == ""
+	var expectedLiteral netip.Addr
+	var expectedHost string
+	var resolveHost func(context.Context, string) ([]netip.Addr, error)
+	if isLiteral {
+		if len(ep.IPs) == 0 {
+			return nil
+		}
+		expectedLiteral = ep.IPs[0].Unmap()
+		expectedHost = expectedLiteral.String()
+		pinned := append([]netip.Addr(nil), ep.IPs...)
+		resolveHost = func(context.Context, string) ([]netip.Addr, error) {
+			return pinned, nil
+		}
+	} else {
+		expectedHost = strings.TrimSuffix(telemetryHost, ".")
+		queryNames := dnsproxy.ExpandInfraDomainNames(telemetryHost, resolvPath)
+		resolveHost = newForwardHostResolver(ep.IPs, queryNames, resolveDomain, onResolved)
+	}
+
+	dialer := &net.Dialer{Timeout: 10 * time.Second, Control: control}
+	if rawDial == nil {
+		rawDial = dialer.DialContext
+	}
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		requestedHost, port, err := net.SplitHostPort(address)
+		if err != nil || port != expectedPort {
+			return nil, fmt.Errorf("unexpected telemetry destination %q", address)
+		}
+		if isLiteral {
+			reqIP, ipErr := netip.ParseAddr(requestedHost)
+			if ipErr != nil || reqIP.Unmap() != expectedLiteral {
+				return nil, fmt.Errorf("unexpected telemetry destination %q", address)
+			}
+		} else if !strings.EqualFold(strings.TrimSuffix(requestedHost, "."), expectedHost) {
+			return nil, fmt.Errorf("unexpected telemetry destination %q", address)
+		}
+		ips, err := resolveHost(ctx, expectedHost)
+		if err != nil {
+			return nil, err
+		}
+		var lastErr error = errors.New("telemetry destination has no address")
+		for _, ip := range ips {
+			conn, dialErr := rawDial(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
+}
+
 // runForwardSidecar installs the forward-mode data plane in order: default
 // deny filter, DNS proxy and redirect, forwarder, TCP capture, and only then
 // /healthz, so the server never starts the workload before capture is active
@@ -273,11 +344,49 @@ func runForwardSidecar(ctx context.Context, fm *forwardMode, scan *scanRuntime) 
 	hostsPath := preferSnapshotFile(forwardSnapshotHostsPath, "/etc/hosts")
 	resolvPath := preferSnapshotFile(forwardSnapshotResolvPath, "/etc/resolv.conf")
 
+	// No local domain policy: every query is forwarded (R7). Construct proxy
+	// ahead of OTLP exporter setup so telemetry hostname resolution uses
+	// proxy.ResolveInfra over the snapshot resolv.conf rather than stdlib
+	// resolution against workload-writable /etc/hosts.
+	allowAll, err := policy.ParsePolicy(`{"defaultAction":"allow"}`)
+	if err != nil {
+		log.Fatalf("forward mode: dns policy: %v", err)
+	}
+	proxy, err := dnsproxy.NewWithResolvPath(allowAll, "", nil, nil, resolvPath)
+	if err != nil {
+		log.Fatalf("failed to init dns proxy: %v", err)
+	}
+	proxy.SetRefusedFinal(fm.refusedFinal)
+
 	telemetryEP, telemetryHost := forwardTelemetryEndpoint()
 	if telemetryEP != nil && len(telemetryEP.IPs) == 0 && telemetryHost != "" {
 		telemetryEP.IPs = dnsproxy.HostsFileIPs(telemetryHost, hostsPath)
 	}
-	otelShutdown, err := telemetry.InitWithDialControl(ctx, forwarder.MarkControl(constants.TelemetryMarkValue), scan.telemetryDialer())
+	var nftMgr *nftables.Manager
+	addTelemetryIPs := func(addCtx context.Context, domain string, ips []nftables.ResolvedIP) error {
+		if nftMgr == nil {
+			return nil
+		}
+		if err := nftMgr.AddTelemetryIPs(addCtx, ips); err != nil && !errors.Is(err, nftables.ErrQuiesced) {
+			log.Warnf("forward mode: telemetry nft update for %q failed: %v", domain, err)
+			return err
+		}
+		return nil
+	}
+	telemetryControl := forwarder.MarkControl(constants.TelemetryMarkValue)
+	telemetryDial := scan.telemetryDialer()
+	if telemetryEP != nil {
+		telemetryDial = newForwardTelemetryDialer(
+			telemetryEP,
+			telemetryHost,
+			resolvPath,
+			proxy.ResolveInfra,
+			addTelemetryIPs,
+			telemetryControl,
+			nil,
+		)
+	}
+	otelShutdown, err := telemetry.InitWithDialControl(ctx, telemetryControl, telemetryDial)
 	if err != nil {
 		log.Warnf("OpenTelemetry metrics disabled (continuing without OTLP): %v", err)
 		otelShutdown = nil
@@ -298,7 +407,7 @@ func runForwardSidecar(ctx context.Context, fm *forwardMode, scan *scanRuntime) 
 		log.Fatalf("drop telemetry configuration: %v", err)
 	}
 	defer closeDrop()
-	nftMgr := nftables.NewManagerWithOptions(nftables.Options{
+	nftMgr = nftables.NewManagerWithOptions(nftables.Options{
 		DropTelemetry:           dropRuntime,
 		ControlTraffic:          scan != nil,
 		ContainmentIngressPorts: scan.controlReplyPorts(),
@@ -309,16 +418,6 @@ func runForwardSidecar(ctx context.Context, fm *forwardMode, scan *scanRuntime) 
 		log.Fatalf("forward mode: nftables apply failed: %v", err)
 	}
 
-	// No local domain policy: every query is forwarded (R7).
-	allowAll, err := policy.ParsePolicy(`{"defaultAction":"allow"}`)
-	if err != nil {
-		log.Fatalf("forward mode: dns policy: %v", err)
-	}
-	proxy, err := dnsproxy.NewWithResolvPath(allowAll, "", nil, nil, resolvPath)
-	if err != nil {
-		log.Fatalf("failed to init dns proxy: %v", err)
-	}
-	proxy.SetRefusedFinal(fm.refusedFinal)
 	if !gatewayIsLiteral {
 		addGatewayIPs := func(addCtx context.Context, domain string, ips []nftables.ResolvedIP) error {
 			if err := nftMgr.AddUpstreamProxyIPs(addCtx, ips); err != nil && !errors.Is(err, nftables.ErrQuiesced) {
@@ -338,9 +437,7 @@ func runForwardSidecar(ctx context.Context, fm *forwardMode, scan *scanRuntime) 
 		registerForwardInfraDomain(proxy, telemetryHost, resolvPath, func(domain string, ips []nftables.ResolvedIP) {
 			addCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if err := nftMgr.AddTelemetryIPs(addCtx, ips); err != nil && !errors.Is(err, nftables.ErrQuiesced) {
-				log.Warnf("forward mode: telemetry nft update for %q failed: %v", domain, err)
-			}
+			_ = addTelemetryIPs(addCtx, domain, ips)
 		})
 	}
 	scan.start(ctx, proxy)
