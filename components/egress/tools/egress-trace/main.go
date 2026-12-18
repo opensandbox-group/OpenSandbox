@@ -174,18 +174,24 @@ func (p *NetworkPolicy) fingerprint() string {
 // matchIP returns "" when no static IP/CIDR rule matches (any allow must then
 // be DNS-learned).
 func (p *NetworkPolicy) matchIP(ip netip.Addr) (string, string) {
-	if p == nil {
+	if p == nil || !ip.IsValid() {
 		return "", ""
 	}
+	unmapped := ip.Unmap()
 	for _, r := range p.Egress {
-		if a, err := netip.ParseAddr(r.Target); err == nil {
-			if a == ip.Unmap() || a == ip {
+		target := strings.TrimSpace(r.Target)
+		if a, err := netip.ParseAddr(target); err == nil && a.Zone() == "" {
+			if a.Unmap() == unmapped {
 				return r.Action, r.Target
 			}
 			continue
 		}
-		if pfx, err := netip.ParsePrefix(r.Target); err == nil {
-			if pfx.Contains(ip.Unmap()) || pfx.Contains(ip) {
+		if pfx, err := netip.ParsePrefix(target); err == nil && pfx.Addr().Zone() == "" {
+			masked := pfx.Masked()
+			if masked.Addr().Is4In6() {
+				masked = netip.PrefixFrom(masked.Addr().Unmap(), masked.Bits()-96)
+			}
+			if masked.Contains(unmapped) || pfx.Contains(ip) {
 				return r.Action, r.Target
 			}
 		}
@@ -194,13 +200,9 @@ func (p *NetworkPolicy) matchIP(ip netip.Addr) (string, string) {
 }
 
 // matchDomain mirrors the sidecar's first-match semantics, falling back to
-// defaultAction. Targets are classified in the evaluator's normalizePolicy
-// order: IP and CIDR rules are matched on the trimmed original target and
-// never here (they are enforced by matchIP and the nft sets), so a dotted
-// literal like "1.2.3.4." stays a domain rule because netip rejects the
-// trailing dot. Domain patterns are then normalized exactly like the
-// evaluator's normalizeDomainPattern (lowercase, drop one trailing root
-// dot), so the probe reports the same verdict as the sidecar's Evaluate.
+// defaultAction. Valid IP and CIDR rules are skipped here (they are enforced
+// by matchIP and the nft sets), while domain patterns are normalized like the
+// evaluator's normalizeDomainPattern (lowercase, drop one trailing root dot).
 func (p *NetworkPolicy) matchDomain(domain string) (string, string) {
 	if p == nil {
 		return "deny", "policy API unavailable"
@@ -211,11 +213,7 @@ func (p *NetworkPolicy) matchDomain(domain string) (string, string) {
 		if target == "" {
 			continue
 		}
-		// Classify the trimmed original in normalizePolicy's order: IP and
-		// CIDR rules are enforced by matchIP and the nft sets, never here.
-		// netip rejects a trailing root dot, so "1.2.3.4." stays a domain
-		// rule and matches, while "1.2.3.4" is skipped.
-		if mustAddr(target).IsValid() {
+		if a, err := netip.ParseAddr(target); err == nil && a.Zone() == "" {
 			continue
 		}
 		if _, err := netip.ParsePrefix(target); err == nil {

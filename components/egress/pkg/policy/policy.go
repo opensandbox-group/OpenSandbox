@@ -20,6 +20,8 @@ import (
 	"math"
 	"net/netip"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -184,14 +186,27 @@ func normalizePolicy(p *NetworkPolicy) error {
 			continue
 		}
 		if ip, err := netip.ParseAddr(r.Target); err == nil {
+			if ip.Zone() != "" {
+				return fmt.Errorf("egress target %q: IPv6 zone identifier is not supported", r.Target)
+			}
 			r.targetKind = targetIP
-			r.ip = ip
+			r.ip = ip.Unmap()
 			continue
 		}
 		if prefix, err := netip.ParsePrefix(r.Target); err == nil {
+			if prefix.Addr().Zone() != "" {
+				return fmt.Errorf("egress target %q: IPv6 zone identifier is not supported", r.Target)
+			}
+			pfx := prefix.Masked()
+			if pfx.Addr().Is4In6() {
+				pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96)
+			}
 			r.targetKind = targetCIDR
-			r.prefix = prefix
+			r.prefix = pfx
 			continue
+		}
+		if err := validateDomainTarget(r.Target); err != nil {
+			return err
 		}
 		r.targetKind = targetDomain
 		if len(r.Ports) > 0 {
@@ -199,6 +214,73 @@ func normalizePolicy(p *NetworkPolicy) error {
 		}
 	}
 	return nil
+}
+
+func validateDomainTarget(raw string) error {
+	if !utf8.ValidString(raw) {
+		return fmt.Errorf("egress target %q: invalid UTF-8", raw)
+	}
+	if strings.ContainsRune(raw, '/') {
+		return fmt.Errorf("egress target %q: invalid CIDR prefix", raw)
+	}
+	if strings.ContainsRune(raw, '%') {
+		return fmt.Errorf("egress target %q: IPv6 zone identifier is not supported", raw)
+	}
+	if strings.ContainsAny(raw, ":[]") {
+		return fmt.Errorf("egress target %q: invalid IP literal or host:port target", raw)
+	}
+
+	host := strings.TrimSuffix(raw, ".")
+	if host == "" || strings.HasSuffix(host, ".") {
+		return fmt.Errorf("egress target %q: invalid domain name", raw)
+	}
+	if strings.HasPrefix(host, "*.") {
+		host = strings.TrimPrefix(host, "*.")
+		if host == "" {
+			return fmt.Errorf("egress target %q: invalid wildcard domain", raw)
+		}
+	}
+	if strings.ContainsRune(host, '*') {
+		return fmt.Errorf("egress target %q: wildcard '*' is only supported as a leading '*.' prefix", raw)
+	}
+	if len(host) > 253 {
+		return fmt.Errorf("egress target %q: domain exceeds 253 bytes", raw)
+	}
+
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if label == "" || len(label) > 63 {
+			return fmt.Errorf("egress target %q: invalid domain label %q", raw, label)
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return fmt.Errorf("egress target %q: domain label %q cannot start or end with '-'", raw, label)
+		}
+		for _, ch := range label {
+			if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' {
+				continue
+			}
+			if ch >= 0x80 && !unicode.IsSpace(ch) && !unicode.IsControl(ch) {
+				continue
+			}
+			return fmt.Errorf("egress target %q: invalid character %q in domain", raw, ch)
+		}
+	}
+	if isAllASCIIDigits(labels[len(labels)-1]) {
+		return fmt.Errorf("egress target %q: invalid IP address or numeric TLD", raw)
+	}
+	return nil
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // maxPortsPerRule bounds one rule's inline nft dport set size.
@@ -242,6 +324,10 @@ func (p *NetworkPolicy) WithExtraAllowIPs(ips []netip.Addr) *NetworkPolicy {
 	out.Egress = make([]EgressRule, n, n+m)
 	copy(out.Egress, p.Egress)
 	for _, ip := range ips {
+		if !ip.IsValid() {
+			continue
+		}
+		ip = ip.Unmap().WithZone("")
 		out.Egress = append(out.Egress, EgressRule{
 			Action:     ActionAllow,
 			Target:     ip.String(),

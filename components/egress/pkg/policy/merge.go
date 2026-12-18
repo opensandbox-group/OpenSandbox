@@ -34,10 +34,11 @@ func CanonicalTargetKey(raw string) string {
 		return ip.Unmap().String()
 	}
 	if pfx, err := netip.ParsePrefix(trimmed); err == nil && pfx.Addr().Zone() == "" {
-		if pfx.Addr().Is4In6() {
-			return netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96).Masked().String()
+		masked := pfx.Masked()
+		if masked.Addr().Is4In6() {
+			return netip.PrefixFrom(masked.Addr().Unmap(), masked.Bits()-96).String()
 		}
-		return pfx.Masked().String()
+		return masked.String()
 	}
 	return strings.TrimSuffix(strings.ToLower(trimmed), ".")
 }
