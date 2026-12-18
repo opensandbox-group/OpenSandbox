@@ -32,6 +32,7 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/droptelemetry"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
+	"github.com/alibaba/opensandbox/egress/pkg/nftnetlink"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/egress/pkg/telemetry"
 )
@@ -87,6 +88,7 @@ var errStaticPlanExpired = errors.New("nftables replacement expired before submi
 
 type Manager struct {
 	run          runner // Raw nft runner; full table writes add telemetry at submission.
+	runDNSLease  runner
 	opts         Options
 	mu           sync.Mutex
 	quiesced     atomic.Bool
@@ -118,7 +120,9 @@ func NewManagerWithRunnerAndOptions(r runner, opts Options) *Manager {
 }
 
 func NewManagerWithOptions(opts Options) *Manager {
-	return newManager(defaultRunner, opts)
+	m := newManager(defaultRunner, opts)
+	m.runDNSLease = runner(nftnetlink.NewRunner(defaultRunner))
+	return m
 }
 
 func newManager(r runner, opts Options) *Manager {
@@ -481,7 +485,11 @@ func (m *Manager) addResolvedDeadlinesLocked(ctx context.Context, deadlines map[
 	}
 	script := b.String()
 	log.Debugf("nftables: adding %d resolved IP(s) to dynamic allow sets with script statement %s", len(deadlines), script)
-	_, err := m.run(ctx, script)
+	run := m.runDNSLease
+	if run == nil {
+		run = m.run
+	}
+	_, err := run(ctx, script)
 	if err != nil {
 		// The policy allows these destinations but the kernel does not know it yet, so
 		// the chain's final rule drops them. Indistinguishable from a policy denial

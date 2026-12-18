@@ -67,7 +67,7 @@ type compiler struct {
 	tableSeen map[string]struct{}
 }
 
-// CompileScript compiles the fast-sandbox hot-path script subset into netlink
+// CompileScript compiles the supported hot-path script subset into netlink
 // messages; returns ok=false when any statement requires CLI fallback.
 func CompileScript(script string) (CompiledBatch, bool, error) {
 	c := &compiler{
@@ -132,6 +132,13 @@ func (c *compiler) lookupSetMeta(table, name string) (setMeta, bool) {
 
 func knownSetMeta(table, name string) (setMeta, bool) {
 	switch table {
+	case "opensandbox":
+		switch name {
+		case "dyn_allow_v4":
+			return setMeta{hasTimeout: true}, true
+		case "dyn_allow_v6":
+			return setMeta{isV6: true, hasTimeout: true}, true
+		}
 	case "opensandbox-fast-sandbox":
 		switch name {
 		case "dispatch_v4", "marking_v4", "mitm_input_v4":
