@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -541,4 +542,28 @@ func TestPolicySnapshotSealSurvivesRestart(t *testing.T) {
 	e = srv2.policies[subj]
 	srv2.mu.Unlock()
 	assert.False(t, e.sealed)
+}
+
+func TestPolicySnapshotEmptyExportDefaultFactoryValidatesParentLinux(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("atomic bundle parent validation requires Linux")
+	}
+	srv, _, _ := fastSandboxTestServer(t)
+	pp, err := newPolicyPersistence(filepath.Join(t.TempDir(), "policy"))
+	require.NoError(t, err)
+	srv.SetPolicyFiles(pp)
+	subj := subject.FromSandboxUID(policyTestUID)
+	// Null binding registers subject without a persisted policy file (!snap.Exists()).
+	require.Equal(t, http.StatusOK, doAction(t, srv, bindBody(t, policyTestUID, vaultTestIP, testFenceR, testFenceA, 1, nil)).Code)
+
+	missingTarget := filepath.Join(t.TempDir(), "missing-parent", "policy.json")
+	rec := doAction(t, srv, policySnapshotBody(t, policyTestUID, testFenceR, testFenceA, "POLICY_EXPORT", missingTarget, nil))
+	require.Equal(t, http.StatusInternalServerError, rec.Code)
+	require.False(t, pp.isSealed(subj))
+
+	validDir := filepath.Join(t.TempDir(), "bundle")
+	require.NoError(t, os.MkdirAll(validDir, 0o700))
+	rec = doAction(t, srv, policySnapshotBody(t, policyTestUID, testFenceR, testFenceA, "POLICY_EXPORT", filepath.Join(validDir, "policy.json"), nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.True(t, pp.isSealed(subj))
 }

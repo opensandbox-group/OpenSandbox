@@ -18,6 +18,9 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -26,6 +29,7 @@ import (
 
 	"github.com/alibaba/opensandbox/egress/pkg/actionhandler"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 )
@@ -127,13 +131,18 @@ func TestFastSandboxShardedCommitLocksAllowConcurrentSubjectsAndReads(t *testing
 }
 
 type blockingVaultFileStore struct {
-	mu     sync.Mutex
-	data   []byte
-	exists bool
-	onSave func()
+	mu         sync.Mutex
+	data       []byte
+	exists     bool
+	onSave     func()
+	onSnapshot func()
+	onDelete   func()
 }
 
 func (b *blockingVaultFileStore) Snapshot() (*policy.PolicyFileSnapshot, error) {
+	if b.onSnapshot != nil {
+		b.onSnapshot()
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !b.exists {
@@ -172,6 +181,9 @@ func (b *blockingVaultFileStore) Restore(snap *policy.PolicyFileSnapshot) (polic
 }
 
 func (b *blockingVaultFileStore) Delete() (policy.FileMutationState, error) {
+	if b.onDelete != nil {
+		b.onDelete()
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.data = nil
@@ -300,6 +312,164 @@ func TestFastSandboxPolicyRelayPatchAndDeleteTargets(t *testing.T) {
 	badMethod := doPolicy(t, s, http.MethodPost, uid, `{}`, "")
 	require.Equal(t, http.StatusMethodNotAllowed, badMethod.Code)
 	require.Contains(t, badMethod.Header().Get("Allow"), "PATCH")
+}
+
+func TestFastSandboxServerMutexNotHeldAcrossLifecycleAndSnapshotDiskIO(t *testing.T) {
+	assertUnrelatedSubjectUnblocked := func(t *testing.T, s *fastSandboxPolicyServer, uidB, ipB string, entered <-chan struct{}, release chan<- struct{}) {
+		t.Helper()
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("subject A did not reach disk I/O hook")
+		}
+		gotRLock := s.mu.TryRLock()
+		if gotRLock {
+			s.mu.RUnlock()
+		}
+		require.True(t, gotRLock, "global s.mu must not be write-locked during subject A disk I/O")
+
+		doneB := make(chan [2]int, 1)
+		go func() {
+			getCode := doVault(t, s, http.MethodGet, uidB, "", "").Code
+			activeRec := httptest.NewRecorder()
+			s.handleCredentialVaultActive(activeRec, httptest.NewRequest(http.MethodGet, "/credential-vault/_active?clientIp="+ipB, nil))
+			doneB <- [2]int{getCode, activeRec.Code}
+		}()
+		select {
+		case codes := <-doneB:
+			require.Equal(t, [2]int{http.StatusOK, http.StatusOK}, codes)
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatal("unrelated subject B blocked while subject A performed disk I/O")
+		}
+		close(release)
+	}
+
+	t.Run("remove-binding-purge", func(t *testing.T) {
+		s, _, _ := fastSandboxTestServer(t)
+		uidA, uidB := "rm-io-a", "rm-io-b"
+		ipA, ipB := "10.99.5.10", "10.99.5.11"
+		subjA, subjB := subject.FromSandboxUID(uidA), subject.FromSandboxUID(uidB)
+		require.NotEqual(t, s.subjectCommitStripe(subjA), s.subjectCommitStripe(subjB))
+
+		storeA := &blockingVaultFileStore{}
+		vp := &vaultPersistence{
+			dir:     t.TempDir(),
+			files:   map[subject.Subject]vaultFileStore{subjA: storeA, subjB: &blockingVaultFileStore{}},
+			newFile: func(string) (vaultFileStore, error) { return &blockingVaultFileStore{}, nil },
+		}
+		s.SetVaultFiles(vp)
+
+		require.Equal(t, http.StatusOK, doAction(t, s, bindBody(t, uidA, ipA, "rt-a", "att-a", 1, vaultAllowPolicy())).Code)
+		require.Equal(t, http.StatusCreated, doVault(t, s, http.MethodPost, uidA, vaultCredential(), "").Code)
+		require.Equal(t, http.StatusOK, doAction(t, s, bindBody(t, uidB, ipB, "rt-b", "att-b", 1, vaultAllowPolicy())).Code)
+		require.Equal(t, http.StatusCreated, doVault(t, s, http.MethodPost, uidB, vaultCredential(), "").Code)
+
+		entered, release := make(chan struct{}), make(chan struct{})
+		storeA.onDelete = sync.OnceFunc(func() {
+			close(entered)
+			<-release
+		})
+		resA := make(chan int, 1)
+		go func() { resA <- doAction(t, s, removeBody(t, uidA, "rt-a", "att-a")).Code }()
+		assertUnrelatedSubjectUnblocked(t, s, uidB, ipB, entered, release)
+		require.Equal(t, http.StatusOK, <-resA)
+	})
+
+	t.Run("vault-export-and-import", func(t *testing.T) {
+		s, _, _ := fastSandboxTestServer(t)
+		uidA, uidB := "snap-io-a", "snap-io-b"
+		ipA, ipB := "10.99.6.10", "10.99.6.11"
+		subjA, subjB := subject.FromSandboxUID(uidA), subject.FromSandboxUID(uidB)
+		require.NotEqual(t, s.subjectCommitStripe(subjA), s.subjectCommitStripe(subjB))
+
+		storeA := &blockingVaultFileStore{}
+		bundleDir := t.TempDir()
+		bundlePath := filepath.Join(bundleDir, "bundle.json")
+		vp := &vaultPersistence{
+			dir:     t.TempDir(),
+			files:   map[subject.Subject]vaultFileStore{subjA: storeA, subjB: &blockingVaultFileStore{}},
+			newFile: func(path string) (vaultFileStore, error) { return policy.NewAtomicBundleFile(path) },
+		}
+		// Use an in-memory store for bundle writes on non-Linux hosts too.
+		bundleStore := &blockingVaultFileStore{}
+		vp.newFile = func(string) (vaultFileStore, error) { return bundleStore, nil }
+		s.SetVaultFiles(vp)
+
+		require.Equal(t, http.StatusOK, doAction(t, s, bindBody(t, uidA, ipA, "rt-a", "att-a", 1, vaultAllowPolicy())).Code)
+		require.Equal(t, http.StatusCreated, doVault(t, s, http.MethodPost, uidA, vaultCredential(), "").Code)
+		require.Equal(t, http.StatusOK, doAction(t, s, bindBody(t, uidB, ipB, "rt-b", "att-b", 1, vaultAllowPolicy())).Code)
+		require.Equal(t, http.StatusCreated, doVault(t, s, http.MethodPost, uidB, vaultCredential(), "").Code)
+
+		enteredExport, releaseExport := make(chan struct{}), make(chan struct{})
+		storeA.onSnapshot = sync.OnceFunc(func() {
+			close(enteredExport)
+			<-releaseExport
+		})
+		resExport := make(chan int, 1)
+		go func() {
+			resExport <- doAction(t, s, snapshotBody(t, uidA, "rt-a", "att-a", "VAULT_EXPORT", bundlePath)).Code
+		}()
+		assertUnrelatedSubjectUnblocked(t, s, uidB, ipB, enteredExport, releaseExport)
+		require.Equal(t, http.StatusOK, <-resExport)
+		storeA.onSnapshot = nil
+
+		// Stage real bundle bytes on disk for readVaultBundle during VAULT_IMPORT.
+		rawBundle, err := credentialvault.EncodeVaultFile("old-rt", "old-att", 5, bundleVaultBody(t))
+		require.NoError(t, err)
+		require.NoError(t, writeTestBundleFile(bundlePath, rawBundle))
+
+		enteredImport, releaseImport := make(chan struct{}), make(chan struct{})
+		storeA.onSave = sync.OnceFunc(func() {
+			close(enteredImport)
+			<-releaseImport
+		})
+		resImport := make(chan int, 1)
+		go func() {
+			resImport <- doAction(t, s, snapshotBody(t, uidA, "rt-a", "att-a", "VAULT_IMPORT", bundlePath)).Code
+		}()
+		assertUnrelatedSubjectUnblocked(t, s, uidB, ipB, enteredImport, releaseImport)
+		require.Equal(t, http.StatusOK, <-resImport)
+	})
+
+	t.Run("actions-v2-vault-writer", func(t *testing.T) {
+		srv, ownerA := writerTestServer(t)
+		ownerB := actionsV2Owner("b", "runtime-b", "attachment-b", 1)
+		subjA, subjB := subject.FromSandboxUID("a"), subject.FromSandboxUID("b")
+		require.NotEqual(t, srv.subjectCommitStripe(subjA), srv.subjectCommitStripe(subjB))
+		require.Equal(t, http.StatusOK, doActionsV2(t, srv, actionsV2Body(t, actionhandler.OperationSetBinding, ownerB, vaultAllowPolicy())).Code)
+		require.Equal(t, http.StatusCreated, doActionsV2Relay(t, srv, http.MethodPost, constants.ActionsV2VaultRelayPathPrefix+"b", ownerB, vaultCredential()).Code)
+
+		storeA := &blockingVaultFileStore{}
+		srv.vaultFiles.files[subjA] = storeA
+
+		enteredInit, releaseInit := make(chan struct{}), make(chan struct{})
+		storeA.onSave = sync.OnceFunc(func() {
+			close(enteredInit)
+			<-releaseInit
+		})
+		resInit := make(chan int, 1)
+		go func() { resInit <- writerInit(t, srv, ownerA, true) }()
+
+		select {
+		case <-enteredInit:
+		case <-time.After(5 * time.Second):
+			t.Fatal("writerInit did not reach vault file SaveRaw")
+		}
+		gotRLock := srv.mu.TryRLock()
+		if gotRLock {
+			srv.mu.RUnlock()
+		}
+		require.True(t, gotRLock, "global s.mu must not be held during writerInit SaveRaw")
+		recB := doActionsV2Relay(t, srv, http.MethodGet, constants.ActionsV2VaultRelayPathPrefix+"b", ownerB, "")
+		require.Equal(t, http.StatusOK, recB.Code)
+		close(releaseInit)
+		require.Equal(t, http.StatusOK, <-resInit)
+	})
+}
+
+func writeTestBundleFile(path string, data []byte) error {
+	return os.WriteFile(path, data, 0o600)
 }
 
 var _ fastSandboxNftApplier = (*blockingNftApplier)(nil)

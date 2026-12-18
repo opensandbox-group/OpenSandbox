@@ -162,27 +162,40 @@ type fastSandboxPolicyServer struct {
 	// uncertain outcome (e.g. FileUnknown after rename). Their visible owner
 	// image may not be durable; see readOwnerRecord.
 	ownerUnconfirmed sync.Map
+
+	retiredOwnerMu     sync.Mutex
+	retiredOwners      map[subject.Subject]time.Time
+	retiredOwnerSeed   bool
+	retiredOwnerWake   chan struct{}
+	retiredOwnerTTL    time.Duration
+	retiredOwnerMinAge time.Duration
+	maxRetiredOwners   int
 }
 
 func newFastSandboxPolicyServer(ctx context.Context, reg *subject.MemoryRegistry, nft fastSandboxNftApplier) *fastSandboxPolicyServer {
 	return &fastSandboxPolicyServer{
-		ctx:               ctx,
-		reg:               reg,
-		nft:               nft,
-		actionGate:        make(chan struct{}, 1),
-		rebinds:           make(map[subject.Subject]*subjectRebind),
-		vaults:            make(map[subject.Subject]vaultEntry),
-		pendingPolicies:   make(map[subject.Subject]*policy.NetworkPolicy),
-		policies:          make(map[subject.Subject]*policyEntry),
-		subjAtt:           make(map[subject.Subject]actionhandler.NetworkAttachment),
-		subjSandbox:       make(map[subject.Subject]string),
-		subjFence:         make(map[subject.Subject]subject.Fencing),
-		gatewayDNSRefs:    make(map[subject.Subject]netip.Addr),
-		dnsRedirectApply:  iptables.ReplaceGatewayDNSRedirects,
-		mitmEntries:       make(map[subject.Subject]iptables.MitmRedirectEntry),
-		instanceID:        newHandlerInstanceID(),
-		actionsAPIVersion: constants.ActionsAPIVersion,
-		actionOwners:      make(map[subject.Subject]actionhandler.Owner),
+		ctx:                ctx,
+		reg:                reg,
+		nft:                nft,
+		actionGate:         make(chan struct{}, 1),
+		rebinds:            make(map[subject.Subject]*subjectRebind),
+		vaults:             make(map[subject.Subject]vaultEntry),
+		pendingPolicies:    make(map[subject.Subject]*policy.NetworkPolicy),
+		policies:           make(map[subject.Subject]*policyEntry),
+		subjAtt:            make(map[subject.Subject]actionhandler.NetworkAttachment),
+		subjSandbox:        make(map[subject.Subject]string),
+		subjFence:          make(map[subject.Subject]subject.Fencing),
+		gatewayDNSRefs:     make(map[subject.Subject]netip.Addr),
+		dnsRedirectApply:   iptables.ReplaceGatewayDNSRedirects,
+		mitmEntries:        make(map[subject.Subject]iptables.MitmRedirectEntry),
+		instanceID:         newHandlerInstanceID(),
+		actionsAPIVersion:  constants.ActionsAPIVersion,
+		actionOwners:       make(map[subject.Subject]actionhandler.Owner),
+		retiredOwners:      make(map[subject.Subject]time.Time),
+		retiredOwnerWake:   make(chan struct{}, 1),
+		retiredOwnerTTL:    defaultRetiredOwnerTTL,
+		retiredOwnerMinAge: defaultRetiredOwnerMinAge,
+		maxRetiredOwners:   defaultMaxRetiredOwners,
 	}
 }
 
@@ -588,18 +601,59 @@ func (s *fastSandboxPolicyServer) withVaultAccess(
 	ip = ip.Unmap()
 	subj, resolved := s.reg.Resolve(subject.SubjectKey{SourceIP: ip})
 	fence, registered := s.reg.Fence(subj)
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
 	if !resolved {
+		s.mu.RUnlock()
 		return vaultAccessResult{err: &vaultAccessError{http.StatusNotFound, "no subject for clientIp"}}
 	}
 	if s.subjectRebindingLocked(subj) {
+		s.mu.RUnlock()
 		return vaultAccessResult{err: &vaultAccessError{http.StatusServiceUnavailable, "subject rebind in progress"}}
 	}
-	if !registered || !s.fenceMatchesLocked(subj, fence) || s.subjAtt[subj].IP.Unmap() != ip {
+	if !registered || !s.fenceMatchesLocked(subj, fence) || s.subjAtt[subj].IP.Unmap() != ip || fence == (subject.Fencing{}) {
+		s.mu.RUnlock()
 		return vaultAccessResult{err: &vaultAccessError{http.StatusNotFound, "no subject for clientIp"}}
 	}
-	store := s.vaultForLocked(subj, fence)
+	if entry, ok := s.vaults[subj]; ok && entry.fence == fence && !(entry.lazyVaultProbe && entry.vaultStateUnknown && !entry.vaultStateProtected) {
+		if entry.sealed {
+			s.mu.RUnlock()
+			return vaultAccessResult{err: &vaultAccessError{http.StatusConflict, "subject vault is sealed"}}
+		}
+		if entry.vaultStateUnknown {
+			s.mu.RUnlock()
+			return vaultAccessResult{err: &vaultAccessError{http.StatusServiceUnavailable, "vault state is unknown"}}
+		}
+		res := derive(entry.store, s.subjSandbox[subj])
+		res.subject = subj
+		s.mu.RUnlock()
+		return res
+	}
+	s.mu.RUnlock()
+
+	// Cold path: subject has not materialized a vault entry yet (e.g. null
+	// binding) or needs a lazy probe retry. Inspect disk outside s.mu under
+	// the subject's shared commit stripe.
+	unlockCommit := s.rlockSubjectCommit(subj)
+	defer unlockCommit()
+	subj2, resolved := s.reg.Resolve(subject.SubjectKey{SourceIP: ip})
+	fence, registered = s.reg.Fence(subj)
+	if !resolved || subj2 != subj || !registered {
+		return vaultAccessResult{err: &vaultAccessError{http.StatusNotFound, "no subject for clientIp"}}
+	}
+	s.mu.RLock()
+	vp := s.vaultFiles
+	s.mu.RUnlock()
+	probe := probeLazyVaultDiskState(vp, subj)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.subjectRebindingLocked(subj) {
+		return vaultAccessResult{err: &vaultAccessError{http.StatusServiceUnavailable, "subject rebind in progress"}}
+	}
+	if !s.fenceMatchesLocked(subj, fence) || s.subjAtt[subj].IP.Unmap() != ip {
+		return vaultAccessResult{err: &vaultAccessError{http.StatusNotFound, "no subject for clientIp"}}
+	}
+	store := s.materializeVaultEntryWithProbeLocked(subj, fence, probe)
 	if s.vaultSealedLocked(subj) {
 		return vaultAccessResult{err: &vaultAccessError{http.StatusConflict, "subject vault is sealed"}}
 	}
@@ -844,18 +898,50 @@ type vaultFileMetadata struct {
 // pre-read outside s.mu and checked against the published mirror under s.mu.
 func (s *fastSandboxPolicyServer) vaultFor(subj subject.Subject) *credentialvault.Store {
 	fence, registered := s.reg.Fence(subj)
+	if !registered {
+		return nil
+	}
+	s.mu.RLock()
+	if s.subjectRebindingLocked(subj) || !s.fenceMatchesLocked(subj, fence) {
+		s.mu.RUnlock()
+		return nil
+	}
+	vp := s.vaultFiles
+	s.mu.RUnlock()
+
+	probe := probeLazyVaultDiskState(vp, subj)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.subjectRebindingLocked(subj) {
+	if s.subjectRebindingLocked(subj) || !s.fenceMatchesLocked(subj, fence) {
 		return nil
 	}
-	if !registered || !s.fenceMatchesLocked(subj, fence) {
-		return nil
-	}
-	return s.vaultForLocked(subj, fence)
+	return s.materializeVaultEntryWithProbeLocked(subj, fence, probe)
 }
 
-// vaultForLocked implements vaultFor; callers hold s.mu.
+func (s *fastSandboxPolicyServer) materializeVaultEntryWithProbeLocked(subj subject.Subject, fence subject.Fencing, probe lazyVaultDiskProbe) *credentialvault.Store {
+	if fence == (subject.Fencing{}) {
+		return nil
+	}
+	if e, ok := s.vaults[subj]; ok {
+		if e.fence == fence {
+			if e.lazyVaultProbe && e.vaultStateUnknown && !e.vaultStateProtected {
+				applyLazyVaultDiskProbe(&e, probe)
+			} else if probe.checked && probe.sealed {
+				e.sealed = true
+			}
+			s.setSubjectVaultEntryLocked(subj, e)
+			return e.store
+		}
+		delete(s.vaults, subj)
+	}
+	v := credentialvault.NewSubjectStore()
+	e := vaultEntry{store: v, fence: fence, lazyVaultProbe: true}
+	applyLazyVaultDiskProbe(&e, probe)
+	s.setSubjectVaultEntryLocked(subj, e)
+	return v
+}
+
+// vaultForLocked implements vaultFor when the caller already holds s.mu.
 func (s *fastSandboxPolicyServer) vaultForLocked(subj subject.Subject, fence subject.Fencing) *credentialvault.Store {
 	if fence == (subject.Fencing{}) {
 		return nil
@@ -883,14 +969,27 @@ func (s *fastSandboxPolicyServer) vaultForLocked(subj subject.Subject, fence sub
 	return v
 }
 
-// dropVault purges the subject's vault slice (rebind cleanup): memory and,
-// when persistence is enabled, the per-subject file. The caller holds s.mu.
-func (s *fastSandboxPolicyServer) dropVault(subj subject.Subject) error {
-	if sandboxID := s.subjSandbox[subj]; sandboxID != "" {
+// detachSubjectMemoryStateLocked removes in-memory per-subject bookkeeping under
+// s.mu and returns any recorded wire sandboxId for post-unlock eviction.
+func (s *fastSandboxPolicyServer) detachSubjectMemoryStateLocked(subj subject.Subject) string {
+	sandboxID := s.subjSandbox[subj]
+	delete(s.vaults, subj)
+	delete(s.policies, subj)
+	delete(s.subjFence, subj)
+	delete(s.pendingPolicies, subj)
+	delete(s.subjAtt, subj)
+	delete(s.subjSandbox, subj)
+	return sandboxID
+}
+
+// purgeSubjectFiles performs best-effort file and credential-cache cleanup
+// outside s.mu while the caller holds the subject's commit lock.
+func (s *fastSandboxPolicyServer) purgeSubjectFiles(subj subject.Subject, sandboxID string) {
+	if sandboxID != "" {
 		credentialvault.EvictDefaultResolverCredentialSubject(sandboxID)
 	}
-	delete(s.vaults, subj)
-	return s.purgeVaultFile(subj)
+	_ = s.purgeVaultFile(subj)
+	s.purgePolicyFile(subj)
 }
 
 // OnRegistered installs deny-first enforcement (nft rules + gateway DNS
@@ -1099,41 +1198,27 @@ func (s *fastSandboxPolicyServer) takeoverStaleSubject(stale subject.Subject) er
 // policy record, pending policy, attachment) plus the persisted files —
 // terminal cleanup.
 //
-// Purges run after registry eviction, never in a registry callback.
-// The action gate prevents another registration from racing victim cleanup.
+// Purges run after registry eviction, never in a registry callback, and
+// filesystem unlinks run outside s.mu.
 func (s *fastSandboxPolicyServer) dropSubjectState(subj subject.Subject) {
+	if _, err := s.vaultPurgeStatus(subj); err != nil {
+		log.Warnf("subject %s: local state cleanup refused: %v", subj, err)
+		return
+	}
 	s.mu.Lock()
-	if err := s.dropSubjectStateLocked(subj); err != nil {
+	if _, err := s.vaultPurgeMemoryStatusLocked(subj); err != nil {
 		s.mu.Unlock()
 		log.Warnf("subject %s: local state cleanup refused: %v", subj, err)
 		return
 	}
+	sandboxID := s.detachSubjectMemoryStateLocked(subj)
 	cleared := s.rebinds[subj] != nil
 	delete(s.rebinds, subj)
 	s.mu.Unlock()
+	s.purgeSubjectFiles(subj, sandboxID)
 	if cleared {
 		log.Infof("subject_rebind_cleared")
 	}
-}
-
-// dropSubjectStateLocked preserves an in-flight rebind token. Superseding
-// SETs use it only after full kernel removal and Unregister; Vault must stay
-// guarded until the successor has completed local publication.
-func (s *fastSandboxPolicyServer) dropSubjectStateLocked(subj subject.Subject) error {
-	if _, err := s.vaultPurgeStatusLocked(subj); err != nil {
-		return err
-	}
-	// v1 lifecycle cleanup is intentionally best-effort: a failed unlink is
-	// already logged by purgeVaultFile and the remaining bytes stay fenced to
-	// their recorded owner. v2/unknown schemas were refused by the preflight.
-	_ = s.dropVault(subj)
-	delete(s.policies, subj)
-	s.purgePolicyFile(subj)
-	delete(s.subjFence, subj)
-	delete(s.pendingPolicies, subj)
-	delete(s.subjAtt, subj)
-	delete(s.subjSandbox, subj)
-	return nil
 }
 
 // recordBindingState records a validated network attempt before enforcement

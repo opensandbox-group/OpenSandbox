@@ -298,6 +298,7 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	log.Infof("fast-sandbox policy server listening on %s (Sandbox Actions Handler)", httpAddr)
 
 	fastSandboxSrv.startAlwaysRuleReloadJob()
+	fastSandboxSrv.startOwnerTombstoneGCJob()
 
 	// Per-subject connection refresh: active TCP connections keep their
 	// dynamic leases alive (bucketed by source IP from the Pod netns

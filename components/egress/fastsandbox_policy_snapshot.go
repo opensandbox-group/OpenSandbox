@@ -77,25 +77,26 @@ func (s *fastSandboxPolicyServer) applyPolicyExport(env *actionhandler.Envelope)
 	// but has not committed yet is either flushed before the snapshot (the
 	// copy carries its write) or blocked until phase 3.
 	unlockCommit := s.lockSubjectCommit(subj)
-	s.mu.Lock()
-	snap, status, err := s.policyExportSourceImageLocked(subj, fence, regFence, registered)
-	s.mu.Unlock()
+	snap, status, err := s.policyExportSourceImage(subj, fence, regFence, registered)
 	unlockCommit()
 	if err != nil {
 		return status, err
 	}
 
-	// Phase 2: no lock held across the driver-owned write. A relay commit
-	// here is caught by the phase-3 re-check (the copied image no longer
-	// matches the live file → 409, no seal).
+	// Phase 2: no lock held across the driver-owned write or stale-target cleanup.
 	if snap.Exists() {
-		bundle, err := s.policyFiles.newFile(target)
+		bundle, err := s.policyFiles.openBundleForWrite(target)
 		if err != nil {
 			return http.StatusInternalServerError, fmt.Errorf("policy bundle target unavailable: %w", err)
 		}
 		state, err := bundle.SaveRaw(snap.Data())
 		if err != nil || state != policy.FileCommitted {
 			return http.StatusInternalServerError, fmt.Errorf("policy bundle copy failed (state %v): %v", state, err)
+		}
+	} else {
+		state, err := s.policyFiles.removeBundleIfPresent(target)
+		if err != nil || (state != policy.FileCommitted && state != policy.FileUnchanged) {
+			return http.StatusInternalServerError, fmt.Errorf("policy bundle removal failed (state %v): %v", state, err)
 		}
 	}
 
@@ -107,27 +108,12 @@ func (s *fastSandboxPolicyServer) applyPolicyExport(env *actionhandler.Envelope)
 	regFence, registered = s.reg.Fence(subj)
 	unlockCommit = s.lockSubjectCommit(subj)
 	defer unlockCommit()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	live, status, err := s.policyExportSourceImageLocked(subj, fence, regFence, registered)
+	live, status, err := s.policyExportSourceImage(subj, fence, regFence, registered)
 	if err != nil {
 		return status, err
 	}
 	if live.Exists() != snap.Exists() || (snap.Exists() && !bytes.Equal(live.Data(), snap.Data())) {
 		return http.StatusConflict, fmt.Errorf("policy file changed during export for subject %s; bundle copy not sealed", subj)
-	}
-	if !snap.Exists() {
-		// Nothing to carry: a previous attempt may have left stale bytes at
-		// the target — remove them, or a later import would restore a policy
-		// deleted during the pause.
-		bundle, err := s.policyFiles.newFile(target)
-		if err != nil {
-			return http.StatusInternalServerError, fmt.Errorf("policy bundle target unavailable: %w", err)
-		}
-		state, err := bundle.Delete()
-		if err != nil || (state != policy.FileCommitted && state != policy.FileUnchanged) {
-			return http.StatusInternalServerError, fmt.Errorf("policy bundle removal failed (state %v): %v", state, err)
-		}
 	}
 	// Seal-free template carry: the record was copied verbatim and the
 	// source keeps full relay CRUD — no latch, bookkeeping untouched.
@@ -139,10 +125,16 @@ func (s *fastSandboxPolicyServer) applyPolicyExport(env *actionhandler.Envelope)
 		}
 		return http.StatusOK, nil
 	}
-	// Durable seal first: a restart before REMOVE_BINDING must reload the
-	// entry sealed, or relay writes would stale the taken bundle.
+	// Durable seal first (under lockSubjectCommit, outside s.mu): a restart
+	// before REMOVE_BINDING must reload the entry sealed, or relay writes
+	// would stale the taken bundle.
 	if err := s.policyFiles.seal(subj); err != nil {
 		return http.StatusInternalServerError, fmt.Errorf("policy seal marker: %w", err)
+	}
+	s.mu.Lock()
+	if !s.fenceMatchesLocked(subj, fence) {
+		s.mu.Unlock()
+		return http.StatusNotFound, fmt.Errorf("policy export for unknown subject %s", subj)
 	}
 	e := s.policies[subj]
 	if e == nil || e.fence != fence {
@@ -150,6 +142,7 @@ func (s *fastSandboxPolicyServer) applyPolicyExport(env *actionhandler.Envelope)
 	}
 	e.sealed = true
 	s.policies[subj] = e
+	s.mu.Unlock()
 	if snap.Exists() {
 		log.Infof("subject %s: policy exported to snapshot bundle, subject sealed", subj)
 	} else {
@@ -158,30 +151,34 @@ func (s *fastSandboxPolicyServer) applyPolicyExport(env *actionhandler.Envelope)
 	return http.StatusOK, nil
 }
 
-// policyExportSourceImageLocked runs the export guards and returns a
-// consistent image of the subject's policy file. regFence/registered are
-// the caller's pre-read of the registration (lock order: registry →
-// policyCommitMu → s.mu, see applyPolicyExport). Callers hold s.mu.
-func (s *fastSandboxPolicyServer) policyExportSourceImageLocked(subj subject.Subject, fence subject.Fencing, regFence subject.Fencing, registered bool) (*policy.PolicyFileSnapshot, int, error) {
+// policyExportSourceImage runs the export guards under s.mu.RLock and reads
+// the subject's policy file outside s.mu while the caller holds lockSubjectCommit.
+func (s *fastSandboxPolicyServer) policyExportSourceImage(subj subject.Subject, fence subject.Fencing, regFence subject.Fencing, registered bool) (*policy.PolicyFileSnapshot, int, error) {
+	s.mu.RLock()
 	if s.subjectRebindingLocked(subj) {
+		s.mu.RUnlock()
 		return nil, http.StatusServiceUnavailable, fmt.Errorf("subject rebind in progress")
 	}
 	if !registered {
+		s.mu.RUnlock()
 		return nil, http.StatusNotFound, fmt.Errorf("policy export for unknown subject %s", subj)
 	}
 	if !regFence.Matches(fence) {
+		s.mu.RUnlock()
 		return nil, http.StatusConflict, fmt.Errorf("stale policy export (fence mismatch) for subject %s", subj)
 	}
 	if !s.fenceMatchesLocked(subj, fence) {
-		// Purged between the pre-read and the lock — the stale envelope
-		// lost the race with a rebind. The registered-fence mismatch above
-		// already covers the plain stale case.
+		s.mu.RUnlock()
 		return nil, http.StatusNotFound, fmt.Errorf("policy export for unknown subject %s", subj)
 	}
 	if recovery := s.policyRecovery.Load(); recovery != nil {
+		s.mu.RUnlock()
 		return nil, http.StatusServiceUnavailable, fmt.Errorf("policy persistence recovery required: %s", recovery.reason)
 	}
-	fs, err := s.policyFiles.storeFor(subj)
+	pp := s.policyFiles
+	s.mu.RUnlock()
+
+	fs, err := pp.storeFor(subj)
 	if err != nil {
 		return nil, http.StatusInternalServerError, fmt.Errorf("policy file store unavailable: %w", err)
 	}
@@ -264,42 +261,36 @@ func (s *fastSandboxPolicyServer) applyPolicyImport(env *actionhandler.Envelope)
 	// trivially (see applyPolicyExport). An unknown fence (no record) means
 	// the subject is not registered: the bundle lands for the next
 	// registration.
-	s.mu.Lock()
+	s.mu.RLock()
 	if s.subjectRebindingLocked(subj) {
-		s.mu.Unlock()
+		s.mu.RUnlock()
 		return http.StatusServiceUnavailable, fmt.Errorf("subject rebind in progress")
 	}
-	// The latch freezes every policy file mutation; only a restart
-	// reconciles (relay-write parity).
 	if recovery := s.policyRecovery.Load(); recovery != nil {
-		s.mu.Unlock()
+		s.mu.RUnlock()
 		return http.StatusServiceUnavailable, fmt.Errorf("policy persistence recovery required: %s", recovery.reason)
 	}
-	// At-least-once delivery: never roll a newer local revision back. The
-	// guard requires the stored fence to match the envelope — a newer file
-	// under an old incarnation is stale local state the import must
-	// supersede, not ack.
-	if fs, fsErr := s.policyFiles.storeFor(subj); fsErr == nil {
+	registered := s.fenceMatchesLocked(subj, fence)
+	_, known := s.subjFence[subj]
+	sealed := false
+	if e := s.policies[subj]; e != nil && e.sealed {
+		sealed = true
+	}
+	pp := s.policyFiles
+	s.mu.RUnlock()
+	if known && !registered {
+		return http.StatusConflict, fmt.Errorf("stale policy import (fence mismatch) for subject %s", subj)
+	}
+	if fs, fsErr := pp.storeFor(subj); fsErr == nil {
 		if cur, snapErr := fs.Snapshot(); snapErr == nil && cur.Exists() {
 			if curPF, _, decErr := policy.DecodePolicyFile(cur.Data()); decErr == nil &&
 				curPF.Incarnation == fence.RuntimeInstanceID && curPF.AttachmentID == fence.AttachmentID &&
 				curPF.Revision > pf.Revision {
-				s.mu.Unlock()
 				log.Infof("subject %s: policy import superseded (local revision %d > bundle revision %d), idempotent ack", subj, curPF.Revision, pf.Revision)
 				return http.StatusOK, nil
 			}
 		}
 	}
-	registered := s.fenceMatchesLocked(subj, fence)
-	if _, known := s.subjFence[subj]; known && !registered {
-		s.mu.Unlock()
-		return http.StatusConflict, fmt.Errorf("stale policy import (fence mismatch) for subject %s", subj)
-	}
-	sealed := false
-	if e := s.policies[subj]; e != nil && e.sealed {
-		sealed = true
-	}
-	s.mu.Unlock()
 
 	err = s.persistPolicyCandidateLocked(
 		subj,

@@ -108,25 +108,29 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 
 	// Phase 1: guards + consistent source image, serialized with vault commits.
 	unlockCommit := s.lockSubjectCommit(subj)
-	s.mu.Lock()
-	snap, status, err := s.exportSourceImageLocked(subj, fence, regFence, registered)
+	snap, status, err := s.exportSourceImage(subj, fence, regFence, registered)
+	unlockCommit()
 	if err != nil {
-		s.mu.Unlock()
-		unlockCommit()
 		return status, err
 	}
-	s.mu.Unlock()
-	unlockCommit()
 
-	// Phase 2: no lock held across the driver-owned write.
+	// Phase 2: no lock held across the driver-owned write or stale-target cleanup.
 	if snap.Exists() {
-		bundle, err := s.vaultFiles.newFile(target)
+		bundle, err := s.vaultFiles.openBundleForWrite(target)
 		if err != nil {
 			return http.StatusInternalServerError, fmt.Errorf("vault bundle target unavailable: %w", err)
 		}
 		state, err := bundle.SaveRaw(snap.Data())
 		if err != nil || state != policy.FileCommitted {
 			return http.StatusInternalServerError, fmt.Errorf("vault bundle copy failed (state %v): %v", state, err)
+		}
+	} else {
+		// Nothing to carry: a previous attempt may have left stale bytes at
+		// the target — remove them without holding s.mu or running preflight
+		// dir.Sync when target does not exist on disk.
+		state, err := s.vaultFiles.removeBundleIfPresent(target)
+		if err != nil || (state != policy.FileCommitted && state != policy.FileUnchanged) {
+			return http.StatusInternalServerError, fmt.Errorf("vault bundle removal failed (state %v): %v", state, err)
 		}
 	}
 
@@ -135,33 +139,15 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 	regFence, registered = s.reg.Fence(subj)
 	unlockCommit = s.lockSubjectCommit(subj)
 	defer unlockCommit()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	live, status, err := s.exportSourceImageLocked(subj, fence, regFence, registered)
+	live, status, err := s.exportSourceImage(subj, fence, regFence, registered)
 	if err != nil {
 		return status, err
 	}
 	if live.Exists() != snap.Exists() || (snap.Exists() && !bytes.Equal(live.Data(), snap.Data())) {
 		return http.StatusConflict, fmt.Errorf("vault file changed during export for subject %s; bundle copy not sealed", subj)
 	}
-	if !snap.Exists() {
-		// Nothing to carry: a previous attempt may have left stale bytes at
-		// the target — remove them, or a later import would restore
-		// credentials deleted during the pause.
-		bundle, err := s.vaultFiles.newFile(target)
-		if err != nil {
-			return http.StatusInternalServerError, fmt.Errorf("vault bundle target unavailable: %w", err)
-		}
-		state, err := bundle.Delete()
-		if err != nil || (state != policy.FileCommitted && state != policy.FileUnchanged) {
-			return http.StatusInternalServerError, fmt.Errorf("vault bundle removal failed (state %v): %v", state, err)
-		}
-	}
 	// Seal-free template carry: the record was copied verbatim and the
-	// source keeps full relay CRUD — no latch, bookkeeping untouched. (The
-	// vault blob is carried as-is; encryption at rest is a deferred TODO in
-	// the vault persist layer, and clone isolation is key scoping, not the
-	// blob.)
+	// source keeps full relay CRUD — no latch, bookkeeping untouched.
 	if !env.Snapshot.Sealed() {
 		if snap.Exists() {
 			log.Infof("subject %s: vault exported to snapshot bundle, seal-free (template carry)", subj)
@@ -170,15 +156,31 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 		}
 		return http.StatusOK, nil
 	}
-	// Durable seal first: a restart before REMOVE_BINDING must reload the
-	// entry sealed, or relay writes would stale the taken bundle.
+	// Durable seal first (under lockSubjectCommit, outside s.mu): a restart
+	// before REMOVE_BINDING must reload the entry sealed, or relay writes
+	// would stale the taken bundle.
 	if err := s.vaultFiles.seal(subj); err != nil {
 		return http.StatusInternalServerError, fmt.Errorf("vault seal marker: %w", err)
 	}
-	s.vaultForLocked(subj, fence)
+	var lazyProbe lazyVaultDiskProbe
+	s.mu.RLock()
+	existing, hasEntry := s.vaults[subj]
+	needLazyProbe := !hasEntry || existing.fence != fence || (existing.lazyVaultProbe && existing.vaultStateUnknown && !existing.vaultStateProtected)
+	vp := s.vaultFiles
+	s.mu.RUnlock()
+	if needLazyProbe {
+		lazyProbe = probeLazyVaultDiskState(vp, subj)
+	}
+	s.mu.Lock()
+	if !s.fenceMatchesLocked(subj, fence) {
+		s.mu.Unlock()
+		return http.StatusNotFound, fmt.Errorf("vault export for unknown subject %s", subj)
+	}
+	s.materializeVaultEntryWithProbeLocked(subj, fence, lazyProbe)
 	e := s.vaults[subj]
 	e.sealed = true
 	s.setSubjectVaultEntryLocked(subj, e)
+	s.mu.Unlock()
 	if snap.Exists() {
 		log.Infof("subject %s: vault exported to snapshot bundle, subject sealed", subj)
 	} else {
@@ -187,38 +189,44 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 	return http.StatusOK, nil
 }
 
-// exportSourceImageLocked runs the export guards and returns a consistent
-// image of the subject's vault file. regFence/registered are the caller's
-// pre-read of the registration (lock order: registry → s.mu, see
-// applyVaultExport). Callers hold s.mu.
-func (s *fastSandboxPolicyServer) exportSourceImageLocked(subj subject.Subject, fence subject.Fencing, regFence subject.Fencing, registered bool) (*policy.PolicyFileSnapshot, int, error) {
+// exportSourceImage runs the export guards under s.mu.RLock and reads the
+// subject's vault file outside s.mu while the caller holds lockSubjectCommit.
+func (s *fastSandboxPolicyServer) exportSourceImage(subj subject.Subject, fence subject.Fencing, regFence subject.Fencing, registered bool) (*policy.PolicyFileSnapshot, int, error) {
+	s.mu.RLock()
 	if s.subjectRebindingLocked(subj) {
+		s.mu.RUnlock()
 		return nil, http.StatusServiceUnavailable, fmt.Errorf("subject rebind in progress")
 	}
 	if !registered {
+		s.mu.RUnlock()
 		return nil, http.StatusNotFound, fmt.Errorf("vault export for unknown subject %s", subj)
 	}
 	if !regFence.Matches(fence) {
+		s.mu.RUnlock()
 		return nil, http.StatusConflict, fmt.Errorf("stale vault export (fence mismatch) for subject %s", subj)
 	}
 	if !s.fenceMatchesLocked(subj, fence) {
-		// Purged between the pre-read and the lock — the stale envelope
-		// lost the race with a rebind. The registered-fence mismatch above
-		// already covers the plain stale case.
+		s.mu.RUnlock()
 		return nil, http.StatusNotFound, fmt.Errorf("vault export for unknown subject %s", subj)
 	}
 	if recovery := s.vaultRecovery.Load(); recovery != nil {
+		s.mu.RUnlock()
 		return nil, http.StatusServiceUnavailable, fmt.Errorf("vault persistence recovery required: %s", recovery.reason)
 	}
 	if entry, ok := s.vaults[subj]; ok {
 		if entry.vaultStateUnknown {
+			s.mu.RUnlock()
 			return nil, http.StatusServiceUnavailable, errors.New("vault state is unknown; refusing snapshot export")
 		}
 		if entry.fileMeta.version >= credentialvault.VaultFileVersion2 {
+			s.mu.RUnlock()
 			return nil, http.StatusConflict, errors.New("v2 vault state is read-only until lineage-aware restore is supported")
 		}
 	}
-	fs, err := s.vaultFiles.storeFor(subj)
+	vp := s.vaultFiles
+	s.mu.RUnlock()
+
+	fs, err := vp.storeFor(subj)
 	if err != nil {
 		return nil, http.StatusInternalServerError, fmt.Errorf("vault file store unavailable: %w", err)
 	}
@@ -309,32 +317,44 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 	unlockCommit := s.lockSubjectCommit(subj)
 	defer unlockCommit()
 	validation := s.vaultValidationPolicy(subj)
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
 	if s.subjectRebindingLocked(subj) {
+		s.mu.RUnlock()
 		return http.StatusServiceUnavailable, fmt.Errorf("subject rebind in progress")
 	}
 	// The latch freezes every vault file mutation; only a restart
 	// reconciles (relay-write parity).
 	if recovery := s.vaultRecovery.Load(); recovery != nil {
+		s.mu.RUnlock()
 		return http.StatusServiceUnavailable, fmt.Errorf("vault persistence recovery required: %s", recovery.reason)
 	}
 	if status, msg := s.vaultMitmWriteStatusLocked(); status != 0 {
+		s.mu.RUnlock()
 		return status, errors.New(msg)
 	}
 	if entry, ok := s.vaults[subj]; ok {
 		if entry.vaultStateUnknown {
+			s.mu.RUnlock()
 			return http.StatusServiceUnavailable, errors.New("vault state is unknown; refusing snapshot import")
 		}
 		if entry.fileMeta.version >= credentialvault.VaultFileVersion2 {
+			s.mu.RUnlock()
 			return http.StatusConflict, errors.New("v2 vault state is read-only until lineage-aware writes are supported")
 		}
 	}
+	registered := s.fenceMatchesLocked(subj, fence)
+	_, known := s.subjFence[subj]
+	vp := s.vaultFiles
+	s.mu.RUnlock()
+	if known && !registered {
+		return http.StatusConflict, fmt.Errorf("stale vault import (fence mismatch) for subject %s", subj)
+	}
+
 	// At-least-once delivery: never roll a newer local revision back. The
 	// guard requires the stored fence to match the envelope — a newer file
 	// under an old incarnation is stale local state the import must
 	// supersede, not ack.
-	fileStore, fsErr := s.vaultFiles.storeFor(subj)
+	fileStore, fsErr := vp.storeFor(subj)
 	if fsErr != nil {
 		return http.StatusInternalServerError, fmt.Errorf("vault file store unavailable: %w", fsErr)
 	}
@@ -355,13 +375,6 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 			return http.StatusOK, nil
 		}
 	}
-	// Commit-time fence re-validation against our own record (subjFence —
-	// see fenceMatchesLocked): an unknown fence means unregistered (the
-	// bundle lands for the next registration), a mismatched one is stale.
-	registered := s.fenceMatchesLocked(subj, fence)
-	if _, known := s.subjFence[subj]; known && !registered {
-		return http.StatusConflict, fmt.Errorf("stale vault import (fence mismatch) for subject %s", subj)
-	}
 	if registered {
 		// Validate before any durable effect — a permanently broken bundle
 		// is a 400 with last-good kept, never half-open.
@@ -369,7 +382,8 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 			return http.StatusBadRequest, fmt.Errorf("vault bundle rejected: %v", err)
 		}
 	}
-	err = s.persistVaultCandidateLocked(
+	err = s.persistVaultCandidate(
+		vp,
 		subj,
 		func(fs vaultFileStore) (policy.FileMutationState, error) {
 			return fs.SaveRaw(payload)
@@ -377,9 +391,9 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 		func() error {
 			if !registered {
 				// Before SET_BINDING: registration reloads and validates.
-				return s.vaultFiles.unseal(subj)
+				return vp.unseal(subj)
 			}
-			return s.installImportedVaultLocked(subj, fence, vf, body, validation)
+			return s.installImportedVault(subj, fence, vf, body, validation, vp)
 		},
 	)
 	if err != nil {
@@ -391,7 +405,6 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 		return status, errors.New("vault import persistence failure")
 	}
 	if registered {
-		s.recordSubjectSnapshotLocked(subj, fence)
 		log.Infof("subject %s: vault imported from snapshot bundle (revision %d, re-stamped to %s/%s)",
 			subj, vf.Revision, fence.RuntimeInstanceID, fence.AttachmentID)
 	} else {
@@ -401,28 +414,33 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 	return http.StatusOK, nil
 }
 
-// installImportedVaultLocked binds the imported revision into the live
-// per-subject slice under the restored fence, replacing any stale entry.
-// The slice is only replaced once Reload accepts — a failure leaves the live
-// entry untouched while the commit protocol rolls the file back.
-// validation is the caller's pre-computed vault validation policy
-// (lock order: registry → s.mu, see vaultValidationPolicy).
-func (s *fastSandboxPolicyServer) installImportedVaultLocked(subj subject.Subject, fence subject.Fencing, vf credentialvault.VaultFile, body credentialvault.VaultFileBody, validation *policy.NetworkPolicy) error {
-	pol := validation
-	entry, ok := s.vaults[subj]
-	if !ok || entry.fence != fence {
-		entry = vaultEntry{store: credentialvault.NewSubjectStore(), fence: fence}
-	}
-	if err := entry.store.Reload(vf.Revision, credentialvault.CreateRequest(body), pol); err != nil {
+// installImportedVault binds the imported revision into the live per-subject
+// slice under the restored fence. A fresh Store is populated and unsealed
+// outside s.mu and swapped atomically under s.mu.Lock so concurrent RLock
+// readers never observe uncommitted credentials and a failed unseal leaves the
+// live in-memory Store untouched when the file rolls back.
+func (s *fastSandboxPolicyServer) installImportedVault(subj subject.Subject, fence subject.Fencing, vf credentialvault.VaultFile, body credentialvault.VaultFileBody, validation *policy.NetworkPolicy, vp *vaultPersistence) error {
+	store := credentialvault.NewSubjectStore()
+	if err := store.Reload(vf.Revision, credentialvault.CreateRequest(body), validation); err != nil {
 		return err
 	}
 	// Unseal only after the store accepted — a failed apply rolls the file
-	// back and keeps the seal.
-	if err := s.vaultFiles.unseal(subj); err != nil {
+	// back and keeps both the seal and the previous in-memory Store intact.
+	if err := vp.unseal(subj); err != nil {
 		return err
 	}
+	s.mu.Lock()
+	entry, ok := s.vaults[subj]
+	if !ok || entry.fence != fence {
+		entry = vaultEntry{store: store, fence: fence}
+	} else {
+		entry.store = store
+	}
 	entry.sealed = false
+	entry.degraded = ""
 	s.setSubjectVaultEntryLocked(subj, entry)
+	s.recordSubjectSnapshotLocked(subj, fence)
+	s.mu.Unlock()
 	return nil
 }
 

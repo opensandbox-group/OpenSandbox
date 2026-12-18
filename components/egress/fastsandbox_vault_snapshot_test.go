@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -698,4 +699,67 @@ func TestVaultSnapshotImportUnseals(t *testing.T) {
 	assert.True(t, os.IsNotExist(statErr), "the import removes the seal marker")
 	rec = doVault(t, h.srv, http.MethodGet, snapshotTestUID, "", "")
 	assert.Equal(t, http.StatusOK, rec.Code)
+}
+
+func TestVaultSnapshotImportUnsealFailurePreservesLiveMemoryStoreAfterDiskRollback(t *testing.T) {
+	h := newVaultPersistHarness(t)
+	subj := h.snapshotSubject(t)
+
+	bundlePath := filepath.Join(t.TempDir(), "bundle", snapshotTestUID+".json")
+	raw, err := credentialvault.EncodeVaultFile(testFenceR, testFenceA, 9, credentialvault.VaultFileBody{})
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Dir(bundlePath), 0o700))
+	require.NoError(t, os.WriteFile(bundlePath, raw, 0o600))
+
+	// Replace the seal marker with a non-empty directory so vp.unseal fails
+	// deterministically after candidate Store.Reload succeeds, triggering
+	// persistVaultCandidate rollback.
+	marker, err := h.vp.markerFor(subj)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Join(marker, "blocker"), 0o700))
+	h.srv.mu.Lock()
+	e := h.srv.vaults[subj]
+	e.sealed = true
+	h.srv.setSubjectVaultEntryLocked(subj, e)
+	h.srv.mu.Unlock()
+
+	rec := doAction(t, h.srv, snapshotBody(t, snapshotTestUID, testFenceR, testFenceA, "VAULT_IMPORT", bundlePath))
+	require.Equal(t, http.StatusInternalServerError, rec.Code)
+
+	vf, diskBody := decodeFile(t, h.fileFor(snapshotTestUID))
+	assert.Equal(t, int64(1), vf.Revision)
+	require.Len(t, diskBody.Credentials, 1)
+
+	h.srv.mu.RLock()
+	liveEntry := h.srv.vaults[subj]
+	h.srv.mu.RUnlock()
+	assert.True(t, liveEntry.sealed)
+	full, fullErr := liveEntry.store.Full()
+	require.NoError(t, fullErr)
+	assert.Equal(t, int64(1), full.Revision, "live memory Store must remain at rev 1 alongside rolled-back disk file")
+	assert.Len(t, full.Credentials, 1)
+}
+
+func TestVaultSnapshotEmptyExportDefaultFactoryValidatesParentLinux(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("atomic bundle parent validation requires Linux")
+	}
+	srv, _, _ := fastSandboxTestServer(t)
+	vp, err := newVaultPersistence(filepath.Join(t.TempDir(), "vault"))
+	require.NoError(t, err)
+	srv.SetVaultFiles(vp)
+	subj := subject.FromSandboxUID(snapshotTestUID)
+	// Subject registered without any vault write (!snap.Exists()).
+	require.Equal(t, http.StatusOK, doAction(t, srv, bindBody(t, snapshotTestUID, snapshotTestIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+
+	missingTarget := filepath.Join(t.TempDir(), "missing-parent", "vault.json")
+	rec := doAction(t, srv, snapshotBody(t, snapshotTestUID, testFenceR, testFenceA, "VAULT_EXPORT", missingTarget))
+	require.Equal(t, http.StatusInternalServerError, rec.Code)
+	require.False(t, vp.isSealed(subj))
+
+	validDir := filepath.Join(t.TempDir(), "bundle")
+	require.NoError(t, os.MkdirAll(validDir, 0o700))
+	rec = doAction(t, srv, snapshotBody(t, snapshotTestUID, testFenceR, testFenceA, "VAULT_EXPORT", filepath.Join(validDir, "vault.json")))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.True(t, vp.isSealed(subj))
 }

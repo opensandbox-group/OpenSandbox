@@ -230,11 +230,16 @@ func TestTransitionTerminalPurgeIsBestEffortAfterUnregister(t *testing.T) {
 	probe := &transitionDeleteProbe{vaultFileStore: file}
 	probe.remove = func() (policy.FileMutationState, error) {
 		calls++
-		unlocked := h.srv.mu.TryLock()
-		if unlocked {
+		commitUnlocked := h.srv.subjectCommitLock(subj).TryLock()
+		if commitUnlocked {
+			h.srv.subjectCommitLock(subj).Unlock()
+		}
+		require.False(t, commitUnlocked, "all terminal cleanup attempts hold the subject commit stripe")
+		serverUnlocked := h.srv.mu.TryLock()
+		if serverUnlocked {
 			h.srv.mu.Unlock()
 		}
-		require.False(t, unlocked, "all terminal cleanup attempts share the subject lock")
+		require.True(t, serverUnlocked, "terminal file purge must not hold global server mutex s.mu")
 		_, registered := h.reg.Fence(subj)
 		require.False(t, registered, "terminal cleanup follows identity removal")
 		if fail {
