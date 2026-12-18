@@ -17,6 +17,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -526,6 +527,35 @@ func TestSyncSandboxReleased_SetFailed(t *testing.T) {
 
 	err := allocator.SyncSandboxReleased(context.Background(), sandbox, pods)
 	assert.Error(t, err)
+}
+
+type failingReleaseSyncer struct {
+	allocationSyncer
+	err error
+}
+
+func (s failingReleaseSyncer) GetRelease(context.Context, *sandboxv1alpha1.BatchSandbox) (*allocationRelease, error) {
+	return nil, s.err
+}
+
+func TestSandboxRequestIsolatesWrappedReleaseErrors(t *testing.T) {
+	sandbox := terminatingPoolSandbox("affected", "pool", nil)
+	sandbox.Spec.Replicas = ptr.To(int32(1))
+	for _, raw := range []string{"{", `{"pods":[42]}`} {
+		t.Run(raw, func(t *testing.T) {
+			var release allocationRelease
+			err := json.Unmarshal([]byte(raw), &release)
+			require.Error(t, err)
+			allocator := &defaultAllocator{syncer: failingReleaseSyncer{
+				allocationSyncer: &annoAllocationSyncer{},
+				err:              fmt.Errorf("decode release: %w", err),
+			}}
+			request, err := allocator.getSandboxRequest(t.Context(), sandbox, nil)
+			require.NoError(t, err)
+			require.Zero(t, request.PodSupplement)
+			require.Empty(t, request.ToRelease)
+		})
+	}
 }
 
 func TestScheduleIsolatesMalformedRelease(t *testing.T) {

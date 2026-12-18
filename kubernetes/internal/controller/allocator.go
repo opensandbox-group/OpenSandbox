@@ -17,6 +17,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -541,20 +542,20 @@ func (allocator *defaultAllocator) getSandboxRequest(ctx context.Context, sandbo
 
 	releasedSet := sets.New(released...)
 	if err != nil {
-		switch err.(type) {
-		case *json.SyntaxError, *json.UnmarshalTypeError:
-			// Skip both allocation and release for this sandbox only if the
-			// store still excludes its outstanding Pods from the free list.
-			for _, pod := range allocated {
-				if !releasedSet.Has(pod) && podAllocation[pod] != sandbox.Name {
-					return nil, fmt.Errorf("cannot verify reservation for pod %s of sandbox %s: %w", pod, sandbox.Name, err)
-				}
-			}
-			logf.FromContext(ctx).Error(err, "Skipping sandbox with malformed alloc-release", "sandbox", client.ObjectKeyFromObject(sandbox))
-			return request, nil
-		default:
+		var syntaxErr *json.SyntaxError
+		var typeErr *json.UnmarshalTypeError
+		if !errors.As(err, &syntaxErr) && !errors.As(err, &typeErr) {
 			return nil, err
 		}
+		// Skip both allocation and release for this sandbox only if the
+		// store still excludes its outstanding Pods from the free list.
+		for _, pod := range allocated {
+			if !releasedSet.Has(pod) && podAllocation[pod] != sandbox.Name {
+				return nil, fmt.Errorf("cannot verify reservation for pod %s of sandbox %s: %w", pod, sandbox.Name, err)
+			}
+		}
+		logf.FromContext(ctx).Error(err, "Skipping sandbox with malformed alloc-release", "sandbox", client.ObjectKeyFromObject(sandbox))
+		return request, nil
 	}
 
 	request.ToRelease = make([]string, 0, len(release))
