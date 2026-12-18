@@ -143,6 +143,8 @@ FLOW_SUBJECT_KEY = "opensandbox_credential_subject"
 FLOW_SUBJECT_REQUEST_KEY = "opensandbox_subject_request"
 FLOW_REQUEST_HANDLE_KEY = "opensandbox_credential_request_handle"
 FLOW_H2_AUTHORITY_KEY = "opensandbox_credential_h2_authority"
+FLOW_H2_END_STREAM_KEY = "opensandbox_credential_h2_end_stream"
+REQUEST_H2_END_STREAM_ATTR = "_opensandbox_h2_end_stream"
 FLOW_BODY_RESOLVE_KEY = "opensandbox_credential_body_resolve"
 HEADER_SUBSTITUTION_DENYLIST = {
     "host",
@@ -1832,23 +1834,37 @@ def _binding_matches(flow: http.HTTPFlow, binding: dict[str, Any]) -> tuple[bool
     return best_precedence > 0, best_precedence
 
 
+def _h2_request_end_stream(flow: http.HTTPFlow) -> bool:
+    """True when the H2 adapter confirmed END_STREAM on the HEADERS frame."""
+    if flow.metadata.get(FLOW_H2_END_STREAM_KEY) is True:
+        return True
+    if getattr(flow.request, REQUEST_H2_END_STREAM_ATTR, False) is True:
+        flow.metadata[FLOW_H2_END_STREAM_KEY] = True
+        return True
+    return False
+
+
 def _request_may_be_streamed(flow: http.HTTPFlow) -> bool:
     """True if mitmproxy may enable request-body streaming for this flow.
 
     Streaming is enabled whenever the body is expected to exceed
     ``stream_large_bodies`` (1 MiB), either up front (known Content-Length)
     or mid-upload once buffered bytes cross the threshold (chunked or
-    HTTP/2 bodies without Content-Length). A local response cannot be served
-    for such flows (mitmproxy 11.0.2 raises ``NotImplementedError``), so
-    they must be killed instead.
+    HTTP/2 bodies without Content-Length). HTTP/2 requests whose HEADERS
+    frame already carried ``END_STREAM`` have no DATA frames and can never
+    transition into request streaming. A local response cannot be served
+    for streamable flows (mitmproxy 11.0.2 raises ``NotImplementedError``),
+    so they must be killed instead.
     """
     if getattr(flow.request, "stream", False):
+        return True
+    if "transfer-encoding" in flow.request.headers:
         return True
     if "content-length" in flow.request.headers:
         return False
     if (flow.request.http_version or "").upper().startswith("HTTP/2"):
-        return True
-    return "transfer-encoding" in flow.request.headers
+        return not _h2_request_end_stream(flow)
+    return False
 
 
 def _reject_request(
@@ -2434,6 +2450,8 @@ def _requestheaders_live_h2(live: Any, flow: http.HTTPFlow) -> Awaitable[None] |
         ctx.log.warn(f"credential proxy: rejected invalid H2 request authority{_flow_identity_suffix(flow)}")
         return
     flow.metadata[FLOW_H2_AUTHORITY_KEY] = authority
+    if getattr(identity, "request_end_stream", False) is True:
+        flow.metadata[FLOW_H2_END_STREAM_KEY] = True
     try:
         vault = _live_snapshot_vault(admission.snapshot)
     except ActiveVaultLookupError:
@@ -2833,7 +2851,7 @@ def _digest_body_length(flow: http.HTTPFlow) -> int | None:
         if name.lower() == "content-length"
     ]
     if not lengths:
-        return 0  # HTTP/1 without length or transfer coding has no body.
+        return 0  # HTTP/1 without length/chunking or HTTP/2 with END_STREAM on HEADERS.
     if len(lengths) != 1 or re.fullmatch(r"[0-9]{1,19}", lengths[0]) is None:
         return None
     length = int(lengths[0])
