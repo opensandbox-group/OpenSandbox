@@ -24,9 +24,13 @@ EGRESS_IMG="${EGRESS_IMG:-opensandbox/egress:release-1.3.0}"
 GATEWAY_IMG="${GATEWAY_IMG:-cr.agentgateway.dev/agentgateway:v1.8.1}"
 PEER_IMG="${PEER_IMG:-python:3.12-alpine}"
 
-PREFIX="ag-build42-e2e"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ag-build42-e2e.XXXXXX")"
+CERTS_DIR="${WORK_DIR}/certs"
+mkdir -p "${CERTS_DIR}"
+
+PREFIX="$(basename "${WORK_DIR}" | tr '[:upper:].' '[:lower:]-' | tr -cd 'a-z0-9-')"
+NET="${PREFIX}-net"
 UPSTREAM="${PREFIX}-upstream"
-DNS="${PREFIX}-dns"
 GATEWAY="${PREFIX}-gateway"
 EGRESS_AUTH="${PREFIX}-egress-auth"
 EGRESS_OTHER="${PREFIX}-egress-other"
@@ -35,24 +39,15 @@ SBX_AUTH="${PREFIX}-sbx-auth"
 SBX_OTHER="${PREFIX}-sbx-other"
 SBX_BADAUTH="${PREFIX}-sbx-badauth"
 
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ag-build42-e2e.XXXXXX")"
-CERTS_DIR="${WORK_DIR}/certs"
-RECORDS_JSON="${WORK_DIR}/dns_records.json"
-mkdir -p "${CERTS_DIR}"
-
 cleanup() {
   docker rm -f \
     "${SBX_AUTH}" "${SBX_OTHER}" "${SBX_BADAUTH}" \
     "${EGRESS_AUTH}" "${EGRESS_OTHER}" "${EGRESS_BADAUTH}" \
-    "${GATEWAY}" "${DNS}" "${UPSTREAM}" >/dev/null 2>&1 || true
+    "${GATEWAY}" "${UPSTREAM}" >/dev/null 2>&1 || true
+  docker network rm "${NET}" >/dev/null 2>&1 || true
   rm -rf "${WORK_DIR}" || true
 }
 trap cleanup EXIT
-
-docker rm -f \
-  "${SBX_AUTH}" "${SBX_OTHER}" "${SBX_BADAUTH}" \
-  "${EGRESS_AUTH}" "${EGRESS_OTHER}" "${EGRESS_BADAUTH}" \
-  "${GATEWAY}" "${DNS}" "${UPSTREAM}" >/dev/null 2>&1 || true
 
 ip_of() {
   docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"
@@ -131,34 +126,25 @@ docker run --rm \
   "${GATEWAY_IMG}" \
   -f /etc/agentgateway/config.yaml --validate-only
 
-echo "=== 3. Starting upstream HTTPS build service and DNS responder ==="
+echo "=== 3. Creating isolated Docker network and starting upstream HTTPS build service ==="
+docker network create "${NET}" >/dev/null
+
 docker run -d --name "${UPSTREAM}" \
-  -v "${SCRIPT_DIR}/mock_services.py:/mock_services.py:ro" \
+  --network "${NET}" \
+  --network-alias api.internal.example.com \
+  --network-alias other.internal.example.com \
+  -e UPSTREAM_EXPECTED_API_KEY="build-42-secret-key" \
+  -v "${SCRIPT_DIR}/upstream.py:/upstream.py:ro" \
   -v "${CERTS_DIR}/upstream.crt:/certs/upstream.crt:ro" \
   -v "${CERTS_DIR}/upstream.key:/certs/upstream.key:ro" \
   "${PEER_IMG}" \
-  python -u /mock_services.py upstream /certs/upstream.crt /certs/upstream.key >/dev/null
+  python -u /upstream.py /certs/upstream.crt /certs/upstream.key >/dev/null
 wait_log "${UPSTREAM}" '"event": "listening"'
-UPSTREAM_IP="$(ip_of "${UPSTREAM}")"
-
-cat > "${RECORDS_JSON}" <<EOF
-{
-  "api.internal.example.com": "${UPSTREAM_IP}",
-  "other.internal.example.com": "${UPSTREAM_IP}"
-}
-EOF
-chmod 644 "${RECORDS_JSON}"
-docker run -d --name "${DNS}" \
-  -v "${SCRIPT_DIR}/mock_services.py:/mock_services.py:ro" \
-  -v "${RECORDS_JSON}:/dns_records.json:ro" \
-  "${PEER_IMG}" \
-  python -u /mock_services.py dns /dns_records.json >/dev/null
-wait_log "${DNS}" '"event": "listening"'
-DNS_IP="$(ip_of "${DNS}")"
 
 echo "=== 4. Starting agentgateway (${GATEWAY_IMG}) ==="
 docker run -d --name "${GATEWAY}" \
-  --dns "${DNS_IP}" \
+  --network "${NET}" \
+  --network-alias gateway.internal.test \
   -p 127.0.0.1::15021 \
   -v "${SCRIPT_DIR}/agentgateway.yaml:/etc/agentgateway/config.yaml:ro" \
   -v "${CERTS_DIR}:/etc/agentgateway/certs:ro" \
@@ -178,18 +164,11 @@ done
 }
 GATEWAY_IP="$(ip_of "${GATEWAY}")"
 
-cat > "${RECORDS_JSON}" <<EOF
-{
-  "api.internal.example.com": "${UPSTREAM_IP}",
-  "other.internal.example.com": "${UPSTREAM_IP}",
-  "gateway.internal.test": "${GATEWAY_IP}"
-}
-EOF
-
 echo "=== 5. Starting OpenSandbox egress sidecars (${EGRESS_IMG}) and sandboxes ==="
 start_pair() {
   local egress_name="$1" sbx_name="$2" sbx_id="$3" auth_hdr="$4"
   docker run -d --name "${egress_name}" \
+    --network "${NET}" \
     --cap-add=NET_ADMIN \
     --sysctl net.ipv6.conf.all.disable_ipv6=1 \
     --sysctl net.ipv6.conf.default.disable_ipv6=1 \
@@ -198,7 +177,6 @@ start_pair() {
     -e OPENSANDBOX_EGRESS_UPSTREAM_PROXY_AUTH="${auth_hdr}" \
     -e OPENSANDBOX_EGRESS_SANDBOX_ID="${sbx_id}" \
     -e OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_EXTRA_CA="/certs/outer-ca.crt" \
-    -e OPENSANDBOX_EGRESS_DNS_UPSTREAM="${DNS_IP}:53" \
     -v "${CERTS_DIR}/outer-ca.crt:/certs/outer-ca.crt:ro" \
     -p 127.0.0.1::18080 \
     "${EGRESS_IMG}" >/dev/null
@@ -209,7 +187,7 @@ start_pair() {
   docker run -d --name "${sbx_name}" \
     --network "container:${egress_name}" \
     --cap-drop NET_ADMIN --cap-drop NET_RAW \
-    -v "${SCRIPT_DIR}/mock_services.py:/mock_services.py:ro" \
+    -v "${SCRIPT_DIR}/client.py:/client.py:ro" \
     -v "${CERTS_DIR}/dynamic-ca.crt:/certs/dynamic-ca.crt:ro" \
     "${PEER_IMG}" \
     sleep infinity >/dev/null
@@ -219,7 +197,7 @@ start_pair "${EGRESS_AUTH}" "${SBX_AUTH}" "sbx-authorized" "Bearer opensandbox-d
 start_pair "${EGRESS_OTHER}" "${SBX_OTHER}" "sbx-other" "Bearer opensandbox-demo-token"
 start_pair "${EGRESS_BADAUTH}" "${SBX_BADAUTH}" "sbx-badauth" "Bearer wrong-token"
 
-echo "=== 6. Running scoped credential injection assertions ==="
+echo "=== 6. Running secret-isolation and scoped credential injection assertions ==="
 export UPSTREAM GATEWAY GATEWAY_IP SBX_AUTH SBX_OTHER SBX_BADAUTH
 
 python3 - <<'PY'
@@ -236,7 +214,7 @@ SBX_BADAUTH = os.environ["SBX_BADAUTH"]
 
 
 def exec_client(container: str, *args: str) -> tuple[int, dict]:
-    cmd = ["docker", "exec", container, "python", "/mock_services.py", *args]
+    cmd = ["docker", "exec", container, "python", "/client.py", *args]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     out = proc.stdout.strip()
     try:
@@ -263,6 +241,28 @@ def assert_true(cond: bool, msg: str) -> None:
     if not cond:
         raise AssertionError(msg)
 
+
+# 0. Verify no sandbox container has upstream helper code or demo credentials in files/env
+isolation_script = "\n".join([
+    "import os",
+    "assert not os.path.exists('/upstream.py') and not os.path.exists('/mock_services.py')",
+    "client_src = open('/client.py', encoding='utf-8').read()",
+    "env_blob = '\\n'.join(f'{k}={v}' for k, v in os.environ.items())",
+    "for secret in ('build-42-secret-key', 'opensandbox-demo-token'):",
+    "    assert secret not in client_src and secret not in env_blob, secret",
+    "print('ISOLATED')",
+])
+for sbx in (SBX_AUTH, SBX_OTHER, SBX_BADAUTH):
+    proc = subprocess.run(
+        ["docker", "exec", sbx, "python", "-c", isolation_script],
+        capture_output=True,
+        text=True,
+    )
+    assert_true(
+        proc.returncode == 0 and proc.stdout.strip() == "ISOLATED",
+        f"Secret isolation check failed in {sbx}: rc={proc.returncode} out={proc.stdout!r} err={proc.stderr!r}",
+    )
+print("[PASS] No sandbox contains upstream helper code or demo credentials in files or environment")
 
 # 1. Authorized sandbox + GET /v1/builds/42/status -> 200 with key injected
 prev_n = len(upstream_requests())

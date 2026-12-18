@@ -120,6 +120,8 @@ Run the self-contained Docker verification with `opensandbox/egress:release-1.3.
 
 See [dynamic-ca/agentgateway.yaml](https://github.com/opensandbox-group/OpenSandbox/blob/main/examples/agentgateway-egress/dynamic-ca/agentgateway.yaml) for the complete `v1.8.1` configuration. Returning `null` from `transformations.request.set` (or listing `x-api-key` under `transformations.request.remove` on fallback routes) ensures a sandbox cannot supply or retain its own `X-API-Key` header on unauthorized requests.
 
+Note that `verify.sh` launches `opensandbox/egress` sidecars directly with fixed fixture IDs (`sbx-authorized` and `sbx-other`) for a self-contained test; in real `opensandbox-server` deployments, match the platform-assigned sandbox ID (or namespace/tenant headers on Kubernetes) and bake or mount the `dynamicCa` root certificate into the workload image.
+
 ## Key Configuration Rules
 
 - **Use Tunnel mode (`tunnelProtocol: connect` / `connect.mode: Tunnel`)**: OpenSandbox forward mode dials numeric `CONNECT <IP>:<port>` authorities; Tunnel mode re-parses TLS SNI and HTTP `Host` headers so domain allowlists work without relying on raw destination IPs.
