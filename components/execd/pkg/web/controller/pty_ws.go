@@ -156,6 +156,8 @@ func PTYSessionWebSocket(ctx *gin.Context) {
 	cancelCh := make(chan struct{})
 	// The hijacked conn is ours to close. Closing it on every exit path also unblocks
 	// the read loop when a pump or ping write fails, so the WS lock is released at once.
+	// This defer must stay registered after the cleanup defer above so it runs first
+	// (LIFO): the close unblocks a pump stuck in WriteMessage before pumpWg.Wait().
 	cancelOnce := sync.OnceFunc(func() {
 		close(cancelCh)
 		_ = conn.Close()
