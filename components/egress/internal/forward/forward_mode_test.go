@@ -181,7 +181,12 @@ func TestForwardGatewayHealthRetriesAfterLastWaiterTimeout(t *testing.T) {
 }
 
 func TestForwardGatewayResolverAuthorizationFailure(t *testing.T) {
-	for _, authErr := range []error{nftables.ErrQuiesced, context.DeadlineExceeded, &nftables.ApplyError{Effect: nftables.ApplyUnknown, Err: errors.New("nft failed")}} {
+	for _, authErr := range []error{
+		nftables.ErrQuiesced,
+		context.DeadlineExceeded,
+		&nftables.ApplyError{Effect: nftables.ApplyUnknown, Err: errors.New("nft failed")},
+		errForwardGatewayResolutionInterrupted,
+	} {
 		t.Run(authErr.Error(), func(t *testing.T) {
 			ip := netip.MustParseAddr("192.0.2.10")
 			var calls atomic.Int32
@@ -196,6 +201,9 @@ func TestForwardGatewayResolverAuthorizationFailure(t *testing.T) {
 					if calls.Add(1) == 1 {
 						select {
 						case <-allow:
+							if authErr == errForwardGatewayResolutionInterrupted {
+								panic("gateway authorization panic")
+							}
 							return authErr
 						case <-ctx.Done():
 							return ctx.Err()

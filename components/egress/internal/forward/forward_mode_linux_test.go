@@ -42,9 +42,9 @@ import (
 	"github.com/alibaba/opensandbox/egress/internal/shared"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/dnsproxy"
-	"github.com/alibaba/opensandbox/egress/pkg/forwarder"
 	"github.com/alibaba/opensandbox/egress/pkg/firewall/iptables"
 	"github.com/alibaba/opensandbox/egress/pkg/firewall/nftables"
+	"github.com/alibaba/opensandbox/egress/pkg/forwarder"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 )
 
@@ -382,7 +382,7 @@ func TestForwardGatewayDialKernelPrivateNS(t *testing.T) {
 			awaitForwardGatewayTestValue(t, waiting)
 		}
 		require.Eventually(t, func() bool { return f.a.Load() == 1 && f.aaaa.Load() == 1 }, time.Second, time.Millisecond)
-		// Keep both answers pending past the default two-second timeout.
+		// Keep DNS pending and verify authorization and dialing wait for the answers.
 		time.Sleep(2300 * time.Millisecond)
 		require.Zero(t, f.nftUpdates.Load())
 		require.Zero(t, f.gatewayTCP.Load())
@@ -425,6 +425,8 @@ func TestForwardGatewayDialKernelPrivateNS(t *testing.T) {
 	})
 }
 
+// TestForwardGatewayDialTailLatencyKernelPrivateNS is a manual benchmark.
+// Run with scripts/ci-nft-go-test.sh ./internal/forward TestForwardGatewayDialTailLatencyKernelPrivateNS.
 func TestForwardGatewayDialTailLatencyKernelPrivateNS(t *testing.T) {
 	runForwardGatewayInNetNS(t, func(t *testing.T) {
 		f := newForwardGatewayFixture(t, nil)

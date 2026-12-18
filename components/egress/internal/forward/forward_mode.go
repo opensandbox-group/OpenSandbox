@@ -178,6 +178,10 @@ func registerForwardInfraDomain(proxy *dnsproxy.Proxy, host, resolvPath string, 
 
 const forwardGatewayResolveTimeout = 10 * time.Second
 
+var errForwardGatewayResolutionInterrupted = errors.New("forward gateway resolution interrupted")
+
+// Each resolver serves one configured gateway with fixed candidates. The host
+// argument only supplies error context. Returned addresses are read-only.
 func newForwardGatewayResolver(
 	sidecarCtx context.Context,
 	staticIPs []netip.Addr,
@@ -206,24 +210,33 @@ func newForwardGatewayResolver(
 		batch := pending
 		if batch == nil {
 			workCtx, cancel := context.WithTimeout(sidecarCtx, forwardGatewayResolveTimeout)
-			batch = &gatewayBatch{done: make(chan struct{}), cancel: cancel}
+			batch = &gatewayBatch{
+				done:   make(chan struct{}),
+				cancel: cancel,
+				err:    errForwardGatewayResolutionInterrupted,
+			}
 			pending = batch
-			go func() {
+			safego.Go(func() {
 				defer cancel()
-				batch.err = workCtx.Err()
-				if batch.err == nil {
-					batch.ips, batch.err = resolve(workCtx, host)
-					if batch.err == nil {
-						batch.err = workCtx.Err()
+				defer func() {
+					mu.Lock()
+					if pending == batch {
+						pending = nil
+					}
+					close(batch.done)
+					mu.Unlock()
+				}()
+				var ips []netip.Addr
+				err := workCtx.Err()
+				if err == nil {
+					ips, err = resolve(workCtx, host)
+					if err == nil {
+						err = workCtx.Err()
 					}
 				}
-				mu.Lock()
-				if pending == batch {
-					pending = nil
-				}
-				close(batch.done)
-				mu.Unlock()
-			}()
+				// Keep the interruption error if the worker panics before publishing.
+				batch.ips, batch.err = ips, err
+			})
 		}
 		batch.waiters++
 		mu.Unlock()
