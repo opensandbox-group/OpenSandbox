@@ -154,63 +154,27 @@ type fastSandboxPolicyServer struct {
 	// makes the Fastlet invalidate Binding readiness and replay SET_BINDING
 	// followed by the reached Hooks (restart recovery).
 	instanceID string
-	// actionsAPIVersion is one protocol for the whole shared Fastlet domain.
-	// V2 is explicit and default-off; in that mode v1 action and relay routes
-	// are not mounted, so older senders fail closed.
-	actionsAPIVersion string
-	actionOwners      map[subject.Subject]actionhandler.Owner
-	actionOwnerLocks  [256]sync.RWMutex
-	// ownerUnconfirmed holds subjects whose last owner write returned an
-	// uncertain outcome (e.g. FileUnknown after rename). Their visible owner
-	// image may not be durable; see readOwnerRecord.
-	ownerUnconfirmed sync.Map
-
-	retiredOwnerMu     sync.Mutex
-	retiredOwners      map[subject.Subject]time.Time
-	retiredOwnerSeed   bool
-	retiredOwnerWake   chan struct{}
-	retiredOwnerTTL    time.Duration
-	retiredOwnerMinAge time.Duration
-	maxRetiredOwners   int
 }
 
 func newFastSandboxPolicyServer(ctx context.Context, reg *subject.MemoryRegistry, nft fastSandboxNftApplier) *fastSandboxPolicyServer {
 	return &fastSandboxPolicyServer{
-		ctx:                ctx,
-		reg:                reg,
-		nft:                nft,
-		actionGate:         make(chan struct{}, 1),
-		rebinds:            make(map[subject.Subject]*subjectRebind),
-		vaults:             make(map[subject.Subject]vaultEntry),
-		pendingPolicies:    make(map[subject.Subject]*policy.NetworkPolicy),
-		policies:           make(map[subject.Subject]*policyEntry),
-		subjAtt:            make(map[subject.Subject]actionhandler.NetworkAttachment),
-		subjSandbox:        make(map[subject.Subject]string),
-		subjFence:          make(map[subject.Subject]subject.Fencing),
-		gatewayDNSRefs:     make(map[subject.Subject]netip.Addr),
-		dnsRedirectApply:   iptables.ReplaceGatewayDNSRedirects,
-		mitmEntries:        make(map[subject.Subject]iptables.MitmRedirectEntry),
-		maxEgressRules:     maxEgressRulesFromEnv(),
-		instanceID:         newHandlerInstanceID(),
-		actionsAPIVersion:  constants.ActionsAPIVersion,
-		actionOwners:       make(map[subject.Subject]actionhandler.Owner),
-		retiredOwners:      make(map[subject.Subject]time.Time),
-		retiredOwnerWake:   make(chan struct{}, 1),
-		retiredOwnerTTL:    defaultRetiredOwnerTTL,
-		retiredOwnerMinAge: defaultRetiredOwnerMinAge,
-		maxRetiredOwners:   defaultMaxRetiredOwners,
+		ctx:              ctx,
+		reg:              reg,
+		nft:              nft,
+		actionGate:       make(chan struct{}, 1),
+		rebinds:          make(map[subject.Subject]*subjectRebind),
+		vaults:           make(map[subject.Subject]vaultEntry),
+		pendingPolicies:  make(map[subject.Subject]*policy.NetworkPolicy),
+		policies:         make(map[subject.Subject]*policyEntry),
+		subjAtt:          make(map[subject.Subject]actionhandler.NetworkAttachment),
+		subjSandbox:      make(map[subject.Subject]string),
+		subjFence:        make(map[subject.Subject]subject.Fencing),
+		gatewayDNSRefs:   make(map[subject.Subject]netip.Addr),
+		dnsRedirectApply: iptables.ReplaceGatewayDNSRedirects,
+		mitmEntries:      make(map[subject.Subject]iptables.MitmRedirectEntry),
+		maxEgressRules:   maxEgressRulesFromEnv(),
+		instanceID:       newHandlerInstanceID(),
 	}
-}
-
-func (s *fastSandboxPolicyServer) SetActionsAPIVersion(version string) {
-	s.actionsAPIVersion = version
-}
-
-func (s *fastSandboxPolicyServer) ownerLock(subj subject.Subject) *sync.RWMutex {
-	// Subject names are caller-provided identifiers. A bounded stripe set
-	// prevents requests for arbitrary subjects from growing a lock map forever;
-	// hash collisions only serialize otherwise independent subjects.
-	return &s.actionOwnerLocks[crc32.ChecksumIEEE([]byte(subj))%uint32(len(s.actionOwnerLocks))]
 }
 
 func (s *fastSandboxPolicyServer) subjectCommitStripe(subj subject.Subject) uint32 {
@@ -222,7 +186,7 @@ func (s *fastSandboxPolicyServer) subjectCommitLock(subj subject.Subject) *sync.
 }
 
 // lockSubjectCommit acquires the global overlay read lock and the subject's
-// exclusive commit stripe. Lock order: ownerLock → policyCommitMu → subjectCommitLocks → s.mu.
+// exclusive commit stripe. Lock order: policyCommitMu → subjectCommitLocks → s.mu.
 func (s *fastSandboxPolicyServer) lockSubjectCommit(subj subject.Subject) func() {
 	s.policyCommitMu.RLock()
 	stripe := s.subjectCommitLock(subj)
@@ -443,20 +407,10 @@ func cloneGatewayDNSRefs(refs map[subject.Subject]netip.Addr) map[subject.Subjec
 // the healthz probe. No proxy-route surface.
 func (s *fastSandboxPolicyServer) Handler() http.Handler {
 	mux := http.NewServeMux()
-	if s.actionsAPIVersion == constants.ActionsAPIVersionV2 {
-		mux.HandleFunc(vaultInitializationPrefix, s.handleVaultInitialization)
-		mux.HandleFunc(vaultStatePrefix, s.handleVaultState)
-		mux.HandleFunc(constants.ActionsV2StatusPath, s.handleActionsV2Status)
-		mux.HandleFunc(constants.ActionsV2DispatchPath, s.handleActionsV2)
-		mux.HandleFunc(constants.ActionsV2OwnerPathPrefix, s.handleActionsV2Owner)
-		mux.HandleFunc(constants.ActionsV2VaultRelayPathPrefix, s.handleVaultRelay)
-		mux.HandleFunc(constants.ActionsV2PolicyRelayPathPrefix, s.handlePolicyRelay)
-	} else {
-		mux.HandleFunc(constants.ActionsStatusPath, s.handleActionsStatus)
-		mux.HandleFunc(constants.ActionsDispatchPath, s.handleActions)
-		mux.HandleFunc(constants.VaultRelayPathPrefix, s.handleVaultRelay)
-		mux.HandleFunc(constants.PolicyRelayPathPrefix, s.handlePolicyRelay)
-	}
+	mux.HandleFunc(constants.ActionsStatusPath, s.handleActionsStatus)
+	mux.HandleFunc(constants.ActionsDispatchPath, s.handleActions)
+	mux.HandleFunc(constants.VaultRelayPathPrefix, s.handleVaultRelay)
+	mux.HandleFunc(constants.PolicyRelayPathPrefix, s.handlePolicyRelay)
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	return traceFastSandboxHTTP(mux)
 }
@@ -617,7 +571,7 @@ func (s *fastSandboxPolicyServer) withVaultAccess(
 		s.mu.RUnlock()
 		return vaultAccessResult{err: &vaultAccessError{http.StatusNotFound, "no subject for clientIp"}}
 	}
-	if entry, ok := s.vaults[subj]; ok && entry.fence == fence && !(entry.lazyVaultProbe && entry.vaultStateUnknown && !entry.vaultStateProtected) {
+	if entry, ok := s.vaults[subj]; ok && entry.fence == fence && !(entry.lazyVaultProbe && entry.vaultStateUnknown) {
 		if entry.sealed {
 			s.mu.RUnlock()
 			return vaultAccessResult{err: &vaultAccessError{http.StatusConflict, "subject vault is sealed"}}
@@ -866,29 +820,10 @@ type vaultEntry struct {
 	fence             subject.Fencing
 	degraded          string
 	sealed            bool
-	fileMeta          vaultFileMetadata
 	vaultStateUnknown bool
-	v2Verified        bool
-	// vaultStateProtected records that this live fence previously observed a
-	// non-v1 or unreadable source. A later missing/legacy file cannot erase that
-	// provenance and reopen the v1 writer path.
-	vaultStateProtected bool
 	// lazyVaultProbe limits retry-on-read to entries first created without a
 	// binding reload; ordinary reload failures still require SET_BINDING replay.
 	lazyVaultProbe bool
-}
-
-// vaultFileMetadata keeps the complete decoded ordering/initialization
-// identity beside the read-only live slice. The source file remains the
-// durable authority; this metadata prevents a reload from silently dropping
-// lineage information even though OS-1 does not write v2 yet.
-type vaultFileMetadata struct {
-	version          int
-	revision         int64
-	state            credentialvault.FileState
-	lineage          string
-	stateRevision    uint64
-	initializationID string
 }
 
 // vaultFor returns nil for absent or rebinding subjects. Otherwise the vault
@@ -927,7 +862,7 @@ func (s *fastSandboxPolicyServer) materializeVaultEntryWithProbeLocked(subj subj
 	}
 	if e, ok := s.vaults[subj]; ok {
 		if e.fence == fence {
-			if e.lazyVaultProbe && e.vaultStateUnknown && !e.vaultStateProtected {
+			if e.lazyVaultProbe && e.vaultStateUnknown {
 				applyLazyVaultDiskProbe(&e, probe)
 			} else if probe.checked && probe.sealed {
 				e.sealed = true
@@ -951,7 +886,7 @@ func (s *fastSandboxPolicyServer) vaultForLocked(subj subject.Subject, fence sub
 	}
 	if e, ok := s.vaults[subj]; ok {
 		if e.fence == fence {
-			if e.lazyVaultProbe && e.vaultStateUnknown && !e.vaultStateProtected {
+			if e.lazyVaultProbe && e.vaultStateUnknown {
 				s.inspectLazyVaultStateLocked(subj, &e)
 			}
 			if s.vaultFiles != nil && s.vaultFiles.isSealed(subj) {

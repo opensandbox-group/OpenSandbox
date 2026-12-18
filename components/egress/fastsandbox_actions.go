@@ -18,13 +18,10 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/actionhandler"
@@ -106,19 +103,6 @@ func (s *fastSandboxPolicyServer) actionStatusResponse() fastSandboxActionStatus
 	return fastSandboxActionStatusResponse{StatusResponse: resp, SubjectLifecycleDegraded: s.subjectLifecycleDegraded()}
 }
 
-func (s *fastSandboxPolicyServer) handleActionsV2Status(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	resp := s.actionStatusResponse()
-	resp.APIVersion = constants.ActionsAPIVersionV2
-	resp.OwnerStatus = true
-	resp.VaultTransfer, resp.PolicyTransfer, resp.TemplateStateExport = false, false, false
-	writeJSON(w, http.StatusOK, resp)
-}
-
 // handleActions serves POST /_fastlet/v1/actions. HTTP 200 is success; any
 // other status is a failed attempt. Parse-level errors
 // are 400 (permanently invalid input); enforcement failures are 500 (retried).
@@ -140,7 +124,7 @@ func (s *fastSandboxPolicyServer) handleActions(w http.ResponseWriter, r *http.R
 	}
 	if env.Operation == actionhandler.OperationLifecycleHook && env.Hook != nil && env.Hook.Name == constants.HookDataPlaneReady {
 		// Before the action gate: other subjects' actions must not queue
-		// behind this wait (handleActionsV2 likewise waits before taking its owner stripe).
+		// behind this wait.
 		s.awaitSubjectReadyACK(r.Context(), subject.FromSandboxUID(env.Sandbox.UID), subject.FromRevision(env))
 	}
 	status, err := s.dispatchAction(r.Context(), env)
@@ -150,269 +134,6 @@ func (s *fastSandboxPolicyServer) handleActions(w http.ResponseWriter, r *http.R
 		return
 	}
 	writeJSON(w, http.StatusOK, struct{}{})
-}
-
-func (s *fastSandboxPolicyServer) handleActionsV2(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	body, err := readBodyWithLimit(r.Body, maxPolicyBodyBytes)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to read action body: %v", err), http.StatusBadRequest)
-		return
-	}
-	env, err := actionhandler.ParseEnvelopeV2(body)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("invalid Actions v2 envelope: %v", err), http.StatusBadRequest)
-		return
-	}
-	subj := subject.FromSandboxUID(env.Sandbox.UID)
-	if env.Operation == actionhandler.OperationLifecycleHook && env.Hook != nil && env.Hook.Name == constants.HookDataPlaneReady {
-		// Wait before taking the per-subject owner stripe or action gate so
-		// concurrent same-subject relay reads/writes and removals are not blocked.
-		s.awaitSubjectReadyACK(r.Context(), subj, subject.FromRevision(env))
-	}
-	ownerLock := s.ownerLock(subj)
-	ownerLock.Lock()
-	defer ownerLock.Unlock()
-	// Only SET/REMOVE re-persist an unconfirmed owner image before acting on
-	// it; every other operation fails closed like readOwnerRecord.
-	record, ownerStore, ownerSnap, err := s.loadOwnerRecordSnapshot(subj)
-	unconfirmed := s.ownerDurabilityUnconfirmed(subj)
-	if err == nil && unconfirmed && env.Operation != actionhandler.OperationSetBinding && env.Operation != actionhandler.OperationRemoveBinding {
-		err = fmt.Errorf("strict owner persistence is unconfirmed")
-	}
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
-		return
-	}
-	if err := s.validateActionsV2Owner(subj, env, record); err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
-		return
-	}
-	switch env.Operation {
-	case actionhandler.OperationSetBinding, actionhandler.OperationLifecycleHook, actionhandler.OperationRemoveBinding:
-	default:
-		http.Error(w, "snapshot and state-transfer operations are not supported by Actions v2", http.StatusNotImplemented)
-		return
-	}
-	if env.Operation == actionhandler.OperationSetBinding && env.Binding.IsRemoval() {
-		http.Error(w, "live binding removal is unsupported; use Sandbox Delete", http.StatusNotImplemented)
-		return
-	}
-	if env.Operation == actionhandler.OperationRemoveBinding && record != nil && record.Phase == "retired" {
-		// A visible retired record left by an uncertain write must be
-		// confirmed before it is reported as successful retirement.
-		if unconfirmed {
-			if _, err := s.writeOwnerRecordWithSnapshot(subj, record, ownerStore, ownerSnap, *env.Owner, "retired"); err != nil {
-				http.Error(w, err.Error(), http.StatusServiceUnavailable)
-				return
-			}
-		}
-		writeJSON(w, http.StatusOK, struct{}{})
-		return
-	}
-	// An absent owner has no registered runtime to dispatch REMOVE to. Persist
-	// a terminal retired fence directly in one durable write so a delayed
-	// initial SET cannot resurrect it without paying a redundant retiring fsync.
-	if env.Operation == actionhandler.OperationRemoveBinding && record == nil {
-		if _, err := s.writeOwnerRecordWithSnapshot(subj, nil, ownerStore, ownerSnap, *env.Owner, "retired"); err != nil {
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
-			return
-		}
-		writeJSON(w, http.StatusOK, struct{}{})
-		return
-	}
-	written := record
-	wroteInitial := false
-	if env.Operation == actionhandler.OperationSetBinding || env.Operation == actionhandler.OperationRemoveBinding {
-		phase := "active"
-		if env.Operation == actionhandler.OperationRemoveBinding {
-			phase = "retiring"
-		}
-		prev := written
-		written, err = s.writeOwnerRecordWithSnapshot(subj, written, ownerStore, ownerSnap, *env.Owner, phase)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
-			return
-		}
-		wroteInitial = written != prev
-	}
-	if env.Operation == actionhandler.OperationRemoveBinding && record != nil && record.VaultContract != nil {
-		if err := s.retireWriterVault(subj, record); err != nil {
-			http.Error(w, "Vault retirement requires recovery", http.StatusServiceUnavailable)
-			return
-		}
-	}
-	status, err := s.dispatchAction(r.Context(), env)
-	if err != nil {
-		logEgressUpdateFailedError(fmt.Sprintf("Actions v2 %s for sandbox %s failed: %v", env.Operation, env.Sandbox.UID, err))
-		http.Error(w, err.Error(), status)
-		return
-	}
-	if env.Operation == actionhandler.OperationRemoveBinding {
-		nextSnap := ownerSnap
-		if wroteInitial {
-			nextSnap = nil
-		}
-		if _, err := s.writeOwnerRecordWithSnapshot(subj, written, ownerStore, nextSnap, *env.Owner, "retired"); err != nil {
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
-			return
-		}
-	}
-	s.mu.Lock()
-	switch env.Operation {
-	case actionhandler.OperationSetBinding:
-		s.actionOwners[subj] = *env.Owner
-	case actionhandler.OperationRemoveBinding:
-		if current, ok := s.actionOwners[subj]; ok && current.Matches(*env.Owner) {
-			delete(s.actionOwners, subj)
-		}
-	}
-	s.mu.Unlock()
-	writeJSON(w, http.StatusOK, struct{}{})
-}
-
-func (s *fastSandboxPolicyServer) validateActionsV2Owner(subj subject.Subject, env *actionhandler.Envelope, record *strictOwnerRecord) error {
-	if record == nil {
-		if env.Operation != actionhandler.OperationSetBinding && env.Operation != actionhandler.OperationRemoveBinding {
-			return fmt.Errorf("strict owner is not registered")
-		}
-		return s.cleanOwnerSubject(subj)
-	}
-	if !record.Owner.Matches(*env.Owner) {
-		return fmt.Errorf("strict owner mismatch; rebind is unsupported")
-	}
-	if record.Phase != "active" && env.Operation != actionhandler.OperationRemoveBinding {
-		return fmt.Errorf("strict owner is retiring or retired")
-	}
-	return nil
-}
-
-func (s *fastSandboxPolicyServer) handleActionsV2Owner(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	uid := strings.TrimPrefix(r.URL.Path, constants.ActionsV2OwnerPathPrefix)
-	owner, err := ownerFromRequest(r)
-	if !validVaultSubjectID(uid) || err != nil || owner.SandboxUID != uid {
-		http.Error(w, "valid matching owner required", http.StatusBadRequest)
-		return
-	}
-	subj := subject.FromSandboxUID(uid)
-	lock := s.ownerLock(subj)
-	lock.RLock()
-	defer lock.RUnlock()
-	record, err := s.readOwnerRecord(subj)
-	if err != nil {
-		http.Error(w, "owner persistence unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	if record == nil {
-		if err := s.cleanOwnerSubject(subj); err != nil {
-			http.Error(w, err.Error(), http.StatusConflict)
-			return
-		}
-		writeJSON(w, http.StatusOK, actionhandler.OwnerObservation{State: "absent", Owner: owner})
-		return
-	}
-	if !record.Owner.Matches(owner) {
-		http.Error(w, "owner mismatch", http.StatusConflict)
-		return
-	}
-	state := "current"
-	if record.Phase == "retired" {
-		state = "retired"
-	}
-	writeJSON(w, http.StatusOK, actionhandler.OwnerObservation{State: state, Owner: owner})
-}
-
-func (s *fastSandboxPolicyServer) subjectHasLiveStateLocked(subj subject.Subject) bool {
-	_, rebind := s.rebinds[subj]
-	_, vault := s.vaults[subj]
-	_, policy := s.policies[subj]
-	_, pending := s.pendingPolicies[subj]
-	_, attachment := s.subjAtt[subj]
-	_, fence := s.subjFence[subj]
-	return rebind || vault || policy || pending || attachment || fence
-}
-
-func (s *fastSandboxPolicyServer) subjectHasPersistentState(subj subject.Subject) (bool, error) {
-	if s.vaultFiles != nil {
-		fs, err := s.vaultFiles.storeFor(subj)
-		if err != nil {
-			return false, err
-		}
-		snapshot, err := fs.Snapshot()
-		if err != nil {
-			return false, err
-		}
-		if snapshot.Exists() || s.vaultFiles.isSealed(subj) {
-			return true, nil
-		}
-	}
-	if s.policyFiles != nil {
-		fs, err := s.policyFiles.storeFor(subj)
-		if err != nil {
-			return false, err
-		}
-		snapshot, err := fs.Snapshot()
-		if err != nil {
-			return false, err
-		}
-		if snapshot.Exists() || s.policyFiles.isSealed(subj) {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-func ownerFromRequest(r *http.Request) (actionhandler.Owner, error) {
-	encoded := strings.TrimSpace(r.Header.Get(constants.EgressActionsOwnerHeader))
-	if encoded == "" {
-		return actionhandler.Owner{}, fmt.Errorf("owner header is required")
-	}
-	decoded, err := base64.RawURLEncoding.DecodeString(encoded)
-	if err != nil {
-		return actionhandler.Owner{}, err
-	}
-	var owner actionhandler.Owner
-	if err := json.Unmarshal(decoded, &owner); err != nil {
-		return owner, err
-	}
-	if !owner.Valid() || strings.TrimSpace(r.Header.Get(constants.EgressActionsSandboxUIDHeader)) != owner.SandboxUID {
-		return owner, fmt.Errorf("owner header is incomplete or disagrees with Sandbox UID header")
-	}
-	return owner, nil
-}
-
-func (s *fastSandboxPolicyServer) validateRelayOwner(w http.ResponseWriter, r *http.Request, uid string) bool {
-	if s.actionsAPIVersion != constants.ActionsAPIVersionV2 {
-		return true
-	}
-	owner, err := ownerFromRequest(r)
-	if err != nil || owner.SandboxUID != uid {
-		http.Error(w, "relay owner must match the path Sandbox UID", http.StatusBadRequest)
-		return false
-	}
-	subj := subject.FromSandboxUID(uid)
-	s.mu.RLock()
-	current, found := s.actionOwners[subj]
-	s.mu.RUnlock()
-	if !found || !current.Matches(owner) {
-		http.Error(w, "relay owner is not the current registered owner", http.StatusPreconditionFailed)
-		return false
-	}
-	record, recordErr := s.readOwnerRecord(subj)
-	if recordErr != nil || record == nil || record.Phase != "active" || !record.Owner.Matches(owner) {
-		http.Error(w, "strict owner is not active", http.StatusPreconditionFailed)
-		return false
-	}
-	return true
 }
 
 // dispatchAction validates effect-free input before entering the cancellable

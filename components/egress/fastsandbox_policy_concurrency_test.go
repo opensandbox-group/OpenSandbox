@@ -431,41 +431,6 @@ func TestFastSandboxServerMutexNotHeldAcrossLifecycleAndSnapshotDiskIO(t *testin
 		assertUnrelatedSubjectUnblocked(t, s, uidB, ipB, enteredImport, releaseImport)
 		require.Equal(t, http.StatusOK, <-resImport)
 	})
-
-	t.Run("actions-v2-vault-writer", func(t *testing.T) {
-		srv, ownerA := writerTestServer(t)
-		ownerB := actionsV2Owner("b", "runtime-b", "attachment-b", 1)
-		subjA, subjB := subject.FromSandboxUID("a"), subject.FromSandboxUID("b")
-		require.NotEqual(t, srv.subjectCommitStripe(subjA), srv.subjectCommitStripe(subjB))
-		require.Equal(t, http.StatusOK, doActionsV2(t, srv, actionsV2Body(t, actionhandler.OperationSetBinding, ownerB, vaultAllowPolicy())).Code)
-		require.Equal(t, http.StatusCreated, doActionsV2Relay(t, srv, http.MethodPost, constants.ActionsV2VaultRelayPathPrefix+"b", ownerB, vaultCredential()).Code)
-
-		storeA := &blockingVaultFileStore{}
-		srv.vaultFiles.files[subjA] = storeA
-
-		enteredInit, releaseInit := make(chan struct{}), make(chan struct{})
-		storeA.onSave = sync.OnceFunc(func() {
-			close(enteredInit)
-			<-releaseInit
-		})
-		resInit := make(chan int, 1)
-		go func() { resInit <- writerInit(t, srv, ownerA, true) }()
-
-		select {
-		case <-enteredInit:
-		case <-time.After(5 * time.Second):
-			t.Fatal("writerInit did not reach vault file SaveRaw")
-		}
-		gotRLock := srv.mu.TryRLock()
-		if gotRLock {
-			srv.mu.RUnlock()
-		}
-		require.True(t, gotRLock, "global s.mu must not be held during writerInit SaveRaw")
-		recB := doActionsV2Relay(t, srv, http.MethodGet, constants.ActionsV2VaultRelayPathPrefix+"b", ownerB, "")
-		require.Equal(t, http.StatusOK, recB.Code)
-		close(releaseInit)
-		require.Equal(t, http.StatusOK, <-resInit)
-	})
 }
 
 func writeTestBundleFile(path string, data []byte) error {

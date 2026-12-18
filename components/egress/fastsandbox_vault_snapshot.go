@@ -165,7 +165,7 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 	var lazyProbe lazyVaultDiskProbe
 	s.mu.RLock()
 	existing, hasEntry := s.vaults[subj]
-	needLazyProbe := !hasEntry || existing.fence != fence || (existing.lazyVaultProbe && existing.vaultStateUnknown && !existing.vaultStateProtected)
+	needLazyProbe := !hasEntry || existing.fence != fence || (existing.lazyVaultProbe && existing.vaultStateUnknown)
 	vp := s.vaultFiles
 	s.mu.RUnlock()
 	if needLazyProbe {
@@ -213,15 +213,9 @@ func (s *fastSandboxPolicyServer) exportSourceImage(subj subject.Subject, fence 
 		s.mu.RUnlock()
 		return nil, http.StatusServiceUnavailable, fmt.Errorf("vault persistence recovery required: %s", recovery.reason)
 	}
-	if entry, ok := s.vaults[subj]; ok {
-		if entry.vaultStateUnknown {
-			s.mu.RUnlock()
-			return nil, http.StatusServiceUnavailable, errors.New("vault state is unknown; refusing snapshot export")
-		}
-		if entry.fileMeta.version >= credentialvault.VaultFileVersion2 {
-			s.mu.RUnlock()
-			return nil, http.StatusConflict, errors.New("v2 vault state is read-only until lineage-aware restore is supported")
-		}
+	if entry, ok := s.vaults[subj]; ok && entry.vaultStateUnknown {
+		s.mu.RUnlock()
+		return nil, http.StatusServiceUnavailable, errors.New("vault state is unknown; refusing snapshot export")
 	}
 	vp := s.vaultFiles
 	s.mu.RUnlock()
@@ -235,13 +229,9 @@ func (s *fastSandboxPolicyServer) exportSourceImage(subj subject.Subject, fence 
 		return nil, http.StatusInternalServerError, fmt.Errorf("vault file snapshot: %w", err)
 	}
 	if snap.Exists() {
-		// The current reader can expose v2 state read-only but cannot restore
-		// its ordering lineage. Refuse before copying, sealing, or deleting a
-		// stale bundle; treating it as absent would make a successful snapshot
-		// impossible to restore.
 		vf, _, decErr := credentialvault.DecodeVaultFile(snap.Data())
-		if errors.Is(decErr, credentialvault.ErrUnsupportedFileVersion) || (decErr == nil && vf.Version >= credentialvault.VaultFileVersion2) {
-			return nil, http.StatusConflict, fmt.Errorf("v2 or unknown vault state cannot be exported before lineage-aware restore is supported")
+		if errors.Is(decErr, credentialvault.ErrUnsupportedFileVersion) {
+			return nil, http.StatusConflict, fmt.Errorf("unsupported vault file schema cannot be exported")
 		}
 		// Carry only bytes attributable to the registered fence: a leftover
 		// from a previous incarnation (purge failed) or a corrupt v1 file is
@@ -298,9 +288,6 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 	if err != nil {
 		return http.StatusBadRequest, fmt.Errorf("invalid vault bundle file: %v", err)
 	}
-	if vf.Version != credentialvault.VaultFileVersion {
-		return http.StatusConflict, fmt.Errorf("v%d vault bundles are read-only until lineage-aware import is supported", vf.Version)
-	}
 	// The authorized incarnation transfer.
 	payload, err := credentialvault.EncodeVaultFile(fence.RuntimeInstanceID, fence.AttachmentID, vf.Revision, body)
 	if err != nil {
@@ -332,15 +319,9 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 		s.mu.RUnlock()
 		return status, errors.New(msg)
 	}
-	if entry, ok := s.vaults[subj]; ok {
-		if entry.vaultStateUnknown {
-			s.mu.RUnlock()
-			return http.StatusServiceUnavailable, errors.New("vault state is unknown; refusing snapshot import")
-		}
-		if entry.fileMeta.version >= credentialvault.VaultFileVersion2 {
-			s.mu.RUnlock()
-			return http.StatusConflict, errors.New("v2 vault state is read-only until lineage-aware writes are supported")
-		}
+	if entry, ok := s.vaults[subj]; ok && entry.vaultStateUnknown {
+		s.mu.RUnlock()
+		return http.StatusServiceUnavailable, errors.New("vault state is unknown; refusing snapshot import")
 	}
 	registered := s.fenceMatchesLocked(subj, fence)
 	_, known := s.subjFence[subj]
@@ -366,9 +347,6 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 		curVF, _, decErr := credentialvault.DecodeVaultFile(current.Data())
 		if decErr != nil && errors.Is(decErr, credentialvault.ErrUnsupportedFileVersion) {
 			return http.StatusConflict, errors.New("local vault file uses an unsupported schema; refusing to overwrite it")
-		}
-		if decErr == nil && curVF.Version != credentialvault.VaultFileVersion {
-			return http.StatusConflict, errors.New("local v2 vault state is read-only until lineage-aware writes are supported")
 		}
 		if decErr == nil && curVF.Incarnation == fence.RuntimeInstanceID && curVF.AttachmentID == fence.AttachmentID && curVF.Revision > vf.Revision {
 			log.Infof("subject %s: vault import superseded (local revision %d > bundle revision %d), idempotent ack", subj, curVF.Revision, vf.Revision)

@@ -26,7 +26,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alibaba/opensandbox/egress/pkg/actionhandler"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
@@ -57,12 +56,6 @@ func readinessReceiver(t *testing.T, s *fastSandboxPolicyServer) *mitmproxy.Subj
 
 func readinessHook(t *testing.T, s *fastSandboxPolicyServer, uid, r, a string) *httptest.ResponseRecorder {
 	t.Helper()
-	if s.actionsAPIVersion == actionhandler.APIVersionV2 {
-		record, err := s.readOwnerRecord(subject.FromSandboxUID(uid))
-		require.NoError(t, err)
-		require.NotNil(t, record)
-		return doActionsV2(t, s, actionsV2Body(t, actionhandler.OperationLifecycleHook, record.Owner, nil))
-	}
 	return doAction(t, s, hookBody(t, uid, r, a, constants.HookDataPlaneReady))
 }
 
@@ -362,14 +355,11 @@ func readinessLegacySeed(t *testing.T) *fastSandboxPolicyServer {
 	return s
 }
 
-func readinessRestart(t *testing.T, seed *fastSandboxPolicyServer, strict bool) *fastSandboxPolicyServer {
+func readinessRestart(t *testing.T, seed *fastSandboxPolicyServer) *fastSandboxPolicyServer {
 	t.Helper()
 	s, _, _ := fastSandboxTestServer(t)
 	s.SetPolicyFiles(seed.policyFiles)
 	s.SetVaultFiles(seed.vaultFiles)
-	if strict {
-		s.SetActionsAPIVersion(actionhandler.APIVersionV2)
-	}
 	readinessDrain(t, s)
 	return s
 }
@@ -410,7 +400,7 @@ func TestFastSandboxSubjectReadinessAuthoritativeEmptyLegacyMatrix(t *testing.T)
 				require.NoError(t, e)
 				require.NoError(t, os.WriteFile(path, b, 0600))
 			}
-			s := readinessRestart(t, seed, false)
+			s := readinessRestart(t, seed)
 			require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, input)).Code)
 			subj := subject.FromSandboxUID(testUID)
 			if cell == "post-install-degraded" || cell == "post-install-unknown" {
@@ -483,82 +473,9 @@ func TestFastSandboxSubjectReadinessAuthoritativeEmptyLegacyMatrix(t *testing.T)
 	}
 }
 
-func TestFastSandboxSubjectReadinessStrictAuthorityMatrix(t *testing.T) {
-	for _, cell := range []string{"fresh", "deleted-v2", "pending-verify", "contract-file-missing", "unknown-version", "protected-disappeared", "stale-v2", "owner-unavailable", "post-install-unknown"} {
-		t.Run(cell, func(t *testing.T) {
-			seed, owner := writerTestServer(t)
-			require.Equal(t, 200, writerInit(t, seed, owner, true))
-			if cell == "deleted-v2" {
-				require.Equal(t, 201, writerMutation(t, seed, owner, "POST", writerState(t, seed, owner), vaultCredential()))
-				require.Equal(t, 204, writerMutation(t, seed, owner, "DELETE", writerState(t, seed, owner), ""))
-			}
-			path := filepath.Join(seed.vaultFiles.dir, owner.SandboxUID+".json")
-			raw, err := os.ReadFile(path)
-			require.NoError(t, err)
-			s := seed
-			if cell == "fresh" {
-				// Start a new strict subject with no contract; fresh explicitly commits empty.
-				other := actionsV2Owner("b", "runtime-b", "attachment-b", 1)
-				readinessDrain(t, s)
-				require.Equal(t, 200, doActionsV2(t, s, actionsV2Body(t, actionhandler.OperationSetBinding, other, vaultAllowPolicy())).Code)
-				require.Equal(t, 200, writerInit(t, s, other, true))
-				owner = other
-			} else {
-				if cell == "contract-file-missing" {
-					require.NoError(t, os.Remove(path))
-				}
-				if cell == "unknown-version" {
-					require.NoError(t, os.WriteFile(path, []byte(`{"version":99}`), 0600))
-				}
-				if cell == "stale-v2" {
-					vf, body, e := credentialvault.DecodeVaultFile(raw)
-					require.NoError(t, e)
-					vf.Incarnation = "stale"
-					b, e := credentialvault.EncodeVaultFileV2(vf, body)
-					require.NoError(t, e)
-					require.NoError(t, os.WriteFile(path, b, 0600))
-				}
-				s = readinessRestart(t, seed, true)
-				if cell == "owner-unavailable" {
-					ownerPath := filepath.Join(seed.policyFiles.dir, owner.SandboxUID+".json.owner")
-					ownerRaw, e := os.ReadFile(ownerPath)
-					require.NoError(t, e)
-					require.NoError(t, os.Remove(ownerPath))
-					// Exercise the actual rehydrate owner failure before restoring authority.
-					s.rehydrateVaultReload(subject.FromSandboxUID(owner.SandboxUID), subject.Fencing{RuntimeInstanceID: owner.RuntimeInstanceID, AttachmentID: owner.AttachmentID}, mustReadinessPolicy(t, *vaultAllowPolicy()), false)
-					require.NoError(t, os.WriteFile(ownerPath, ownerRaw, 0600))
-				}
-				require.Equal(t, 200, doActionsV2(t, s, actionsV2Body(t, actionhandler.OperationSetBinding, owner, vaultAllowPolicy())).Code)
-				if cell == "post-install-unknown" || cell == "protected-disappeared" {
-					require.Equal(t, 200, writerInit(t, s, owner, false))
-					h := readinessReceiver(t, s)
-					checkMutationInstalled(t, s, h, owner.SandboxUID, owner.RuntimeInstanceID, owner.AttachmentID)
-					waitReadiness(t, s, owner.SandboxUID, owner.RuntimeInstanceID, owner.AttachmentID)
-					if cell == "post-install-unknown" {
-						mismatchMutationVault(t, s, owner)
-					} else {
-						require.NoError(t, os.Remove(path))
-						require.Equal(t, 503, doActionsV2Relay(t, s, "GET", vaultStatePrefix+owner.SandboxUID, owner, "").Code)
-					}
-				}
-				requireReadinessBlocked(t, s, owner.SandboxUID, owner.RuntimeInstanceID, owner.AttachmentID)
-				if cell == "contract-file-missing" || cell == "unknown-version" || cell == "stale-v2" || cell == "protected-disappeared" {
-					require.NotEqual(t, 200, writerInit(t, s, owner, false))
-					require.NoError(t, os.WriteFile(path, raw, 0600))
-				}
-				require.Equal(t, 200, writerInit(t, s, owner, false))
-			}
-			h := readinessReceiver(t, s)
-			checkMutationInstalled(t, s, h, owner.SandboxUID, owner.RuntimeInstanceID, owner.AttachmentID)
-			waitReadiness(t, s, owner.SandboxUID, owner.RuntimeInstanceID, owner.AttachmentID)
-			require.Contains(t, string(latestSubjectSnapshot(t, s, owner.SandboxUID).payload), `"state":"active-empty"`)
-		})
-	}
-}
-
 func TestFastSandboxSubjectReadinessUnknownRebindAndChild(t *testing.T) {
 	seed := readinessLegacySeed(t)
-	s := readinessRestart(t, seed, false)
+	s := readinessRestart(t, seed)
 	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
 	readinessReceiver(t, s)
 	waitReadiness(t, s, testUID, testFenceR, testFenceA)
@@ -675,10 +592,10 @@ func TestFastSandboxSubjectReadinessHookPriorities(t *testing.T) {
 }
 
 func TestFastSandboxSubjectReadinessRebindPurgeRealState(t *testing.T) {
-	for _, cause := range []string{"unknown-entry", "v2-file"} {
+	for _, cause := range []string{"unknown-entry", "unsupported-file"} {
 		t.Run(cause, func(t *testing.T) {
 			seed := readinessLegacySeed(t)
-			s := readinessRestart(t, seed, false)
+			s := readinessRestart(t, seed)
 			require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
 			h := readinessReceiver(t, s)
 			waitReadiness(t, s, testUID, testFenceR, testFenceA)
@@ -699,24 +616,12 @@ func TestFastSandboxSubjectReadinessRebindPurgeRealState(t *testing.T) {
 				s.policyCommitMu.Unlock()
 				requireReadinessBlocked(t, s, testUID, testFenceR, testFenceA)
 			} else {
-				// A valid v2 file is protected even when the cached v1 entry is known.
-				vf, body, e := credentialvault.DecodeVaultFile(raw)
-				require.NoError(t, e)
-				vf.Version = credentialvault.VaultFileVersion2
-				vf.State = credentialvault.FileStateActive
-				vf.StateLineage = "lineage"
-				vf.StateRevision = 1
-				vf.InitializationID = "init"
-				b, e := credentialvault.EncodeVaultFileV2(vf, body)
-				require.NoError(t, e)
-				require.NoError(t, os.WriteFile(path, b, 0600))
+				// Reserved/unknown schema versions (including v2) are preserved on disk.
+				unsupported := []byte(`{"v":2,"incarnation":"runtime-1","attachmentId":"attachment-1","revision":1,"vault":{}}` + "\n")
+				require.NoError(t, os.WriteFile(path, unsupported, 0600))
 			}
 			response := doAction(t, s, bindBody(t, testUID, testIP, "next-r", "next-a", 2, vaultAllowPolicy()))
-			want := 503
-			if cause == "v2-file" {
-				want = 409
-			}
-			require.Equal(t, want, response.Code, response.Body.String())
+			require.Equal(t, 503, response.Code, response.Body.String())
 			current, ok := s.reg.Fence(subj)
 			require.True(t, ok)
 			require.Equal(t, subject.Fencing{RuntimeInstanceID: testFenceR, AttachmentID: testFenceA}, current)

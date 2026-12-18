@@ -220,12 +220,12 @@ func checkFastSandboxVaultMitmConfig() string {
 }
 
 // Emit only resolved vocabulary; operator values and selectors never enter this log.
-func logFastSandboxInterception(profile string, mode fastSandboxInterceptionMode, actionsVersion string, infof func(string, ...any)) {
+func logFastSandboxInterception(profile string, mode fastSandboxInterceptionMode, infof func(string, ...any)) {
 	if profile != constants.ProfileFastSandbox {
 		return
 	}
 	// Only credential-bound restricts decrypted connections to HTTP/1.1.
-	interception, protocols, source, actions := "all", "unrestricted", "default", "v1"
+	interception, protocols, source := "all", "unrestricted", "default"
 	if mode.credentialBound {
 		interception, protocols = "credential-bound", "http/1.1"
 	}
@@ -234,8 +234,5 @@ func logFastSandboxInterception(profile string, mode fastSandboxInterceptionMode
 	} else if mode.deprecatedAlias {
 		source = "legacy-alias"
 	}
-	if actionsVersion == constants.ActionsAPIVersionV2 {
-		actions = "v2"
-	}
-	infof("fast-sandbox interception resolved: mode=%s source=%s actions=%s bound-host-protocols=%s", interception, source, actions, protocols)
+	infof("fast-sandbox interception resolved: mode=%s source=%s actions=v1 bound-host-protocols=%s", interception, source, protocols)
 }
