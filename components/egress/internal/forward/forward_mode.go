@@ -29,6 +29,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"github.com/alibaba/opensandbox/egress/internal/scan"
 	"github.com/alibaba/opensandbox/egress/internal/shared"
 	"github.com/alibaba/opensandbox/egress/pkg/config"
@@ -174,6 +176,63 @@ func registerForwardInfraDomain(proxy *dnsproxy.Proxy, host, resolvPath string, 
 		proxy.SetInfraDomain(name, onResolved)
 	}
 	return names
+}
+
+const forwardGatewayResolveTimeout = 10 * time.Second
+
+func newForwardGatewayResolver(
+	sidecarCtx context.Context,
+	staticIPs []netip.Addr,
+	queryNames []string,
+	resolveDomain func(context.Context, string) ([]nftables.ResolvedIP, error),
+	onResolved func(context.Context, string, []nftables.ResolvedIP) error,
+) func(context.Context, string) ([]netip.Addr, error) {
+	resolve := shared.NewForwardHostResolver(staticIPs, queryNames, resolveDomain, onResolved)
+	if len(staticIPs) > 0 {
+		return resolve
+	}
+	var pending singleflight.Group
+	return func(ctx context.Context, host string) ([]netip.Addr, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		// The candidates belong to this gateway. A probe or dial can stop
+		// waiting without interrupting resolution and authorization for others.
+		result := pending.DoChan("gateway", func() (any, error) {
+			workCtx, cancel := context.WithTimeout(sidecarCtx, forwardGatewayResolveTimeout)
+			defer cancel()
+			if err := workCtx.Err(); err != nil {
+				return nil, err
+			}
+			ips, err := resolve(workCtx, host)
+			if err != nil {
+				return nil, err
+			}
+			return ips, workCtx.Err()
+		})
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case resolved := <-result:
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if resolved.Err != nil {
+				return nil, resolved.Err
+			}
+			return resolved.Val.([]netip.Addr), nil
+		}
+	}
+}
+
+func forwardGatewayAuthorizer(nftMgr *nftables.Manager) func(context.Context, string, []nftables.ResolvedIP) error {
+	return func(ctx context.Context, domain string, ips []nftables.ResolvedIP) error {
+		err := nftMgr.AddUpstreamProxyIPs(ctx, ips)
+		if err != nil && !errors.Is(err, nftables.ErrQuiesced) {
+			log.Warnf("forward mode: gateway nft update for %q failed: %v", domain, err)
+		}
+		return err
+	}
 }
 
 // newForwardTelemetryDialer isolates OTLP exporter resolution from the
@@ -330,19 +389,13 @@ func Run(ctx context.Context, cfg config.Config, fm *Mode, scanRt *scan.Runtime)
 	}
 
 	if !gatewayIsLiteral {
-		addGatewayIPs := func(addCtx context.Context, domain string, ips []nftables.ResolvedIP) error {
-			if err := nftMgr.AddUpstreamProxyIPs(addCtx, ips); err != nil && !errors.Is(err, nftables.ErrQuiesced) {
-				log.Warnf("forward mode: gateway nft update for %q failed: %v", domain, err)
-				return err
-			}
-			return nil
-		}
+		addGatewayIPs := forwardGatewayAuthorizer(nftMgr)
 		gatewayNames := registerForwardInfraDomain(proxy, fm.gateway.Host, resolvPath, func(domain string, ips []nftables.ResolvedIP) {
 			addCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_ = addGatewayIPs(addCtx, domain, ips)
 		})
-		fm.fwd.SetResolveHost(shared.NewForwardHostResolver(ep.IPs, gatewayNames, proxy.ResolveInfra, addGatewayIPs))
+		fm.fwd.SetResolveHost(newForwardGatewayResolver(ctx, ep.IPs, gatewayNames, proxy.ResolveInfra, addGatewayIPs))
 	}
 	if telemetryEP != nil && telemetryHost != "" {
 		registerForwardInfraDomain(proxy, telemetryHost, resolvPath, func(domain string, ips []nftables.ResolvedIP) {
