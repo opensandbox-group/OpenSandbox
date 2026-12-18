@@ -22,7 +22,7 @@ import {
   SandboxReadyTimeoutException,
 } from "./core/exceptions.js";
 import { subscribeAbort } from "./internal/abort.js";
-import { ReadinessBudget } from "./internal/readiness.js";
+import { isReadinessAuthError, ReadinessBudget } from "./internal/readiness.js";
 import { PoolTracer, POOL_WARMUP_SPANS } from "./internal/poolTracing.js";
 import { InMemoryPoolStateStore } from "./poolStore.js";
 import {
@@ -467,6 +467,8 @@ export class SandboxPool {
           await sandbox?.close().catch(() => undefined);
           void this.killSandboxId(result.sandboxId).catch(() => undefined);
           if (options.signal?.aborted) throw options.signal.reason;
+          // The taken idle needs cleanup to avoid a leak, but another idle cannot fix rejected credentials.
+          if (isReadinessAuthError(cause)) throw cause;
           this.options.logger?.warn?.("pool idle sandbox connect or health check failed", {
             poolName: this.options.poolName,
             sandboxId: result.sandboxId,
