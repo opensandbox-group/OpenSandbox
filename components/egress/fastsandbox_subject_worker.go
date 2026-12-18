@@ -55,7 +55,6 @@ type fastSandboxSubjectDrain struct {
 	// Child publication replaces the queue with the current replay set.
 	queue                subjectIntentQueue
 	degraded             map[string]bool
-	unknownVaults        map[subject.Subject]bool // live Vaults invalidated under the current registered fence
 	snapshotFailures     map[subject.Subject]bool // current committed inputs could not produce a replayable snapshot
 	revertPending        map[subject.Subject]bool // failed readiness rollback; retry before the next ACK gate
 	deadline             time.Duration
@@ -312,7 +311,6 @@ func (s *fastSandboxPolicyServer) recordSubjectIntentLocked(subj subject.Subject
 			delete(d.installFailed, subj)
 			delete(d.snapshots, subj)
 			delete(d.acked, subj)
-			delete(d.unknownVaults, subj)
 			delete(d.snapshotFailures, subj)
 			delete(d.revertPending, subj)
 			d.wakeACKWaitersLocked(subj)
@@ -323,7 +321,6 @@ func (s *fastSandboxPolicyServer) recordSubjectIntentLocked(subj subject.Subject
 			delete(d.authorityGenerations, subj)
 			delete(d.snapshots, subj)
 			delete(d.acked, subj)
-			delete(d.unknownVaults, subj)
 			delete(d.snapshotFailures, subj)
 			delete(d.revertPending, subj)
 			d.wakeACKWaitersLocked(subj)
@@ -410,7 +407,6 @@ func (s *fastSandboxPolicyServer) recordSubjectSnapshotLocked(subj subject.Subje
 	frozen := &fastSandboxSubjectSnapshot{payload: payload, digest: sha256.Sum256(payload), seq: d.nextSnapshotSeq, vaultRevision: snapshot.Revision, policyEpoch: policyEpoch}
 	d.snapshots[subj] = frozen
 	delete(d.snapshotFailures, subj)
-	delete(d.unknownVaults, subj)
 	return d.enqueueInstallLocked(fastSandboxSubjectIntent{subj: subj, fence: fence, target: mustSubjectTarget(subj, fence), epoch: d.current, snapshot: frozen, registration: d.registrations[subj]})
 }
 
@@ -519,31 +515,6 @@ func (d *fastSandboxSubjectDrain) degradeLocked(reason string) {
 	d.degraded[reason] = true
 }
 
-// Call only at a known/live-to-unknown transition under s.mu. Registration
-// checks bound the set to current subjects; bootstrap placeholders never enter.
-func (s *fastSandboxPolicyServer) markSubjectVaultUnknownLocked(subj subject.Subject, fence subject.Fencing) {
-	d := s.subjectDrain
-	if d == nil {
-		return
-	}
-	if current, ok := d.fences[subj]; !ok || !current.Matches(fence) {
-		return
-	}
-	if len(d.unknownVaults) == 0 {
-		log.Warnf("subject lifecycle degraded: vault_state_unknown")
-	}
-	if d.unknownVaults == nil {
-		d.unknownVaults = make(map[subject.Subject]bool)
-	}
-	d.unknownVaults[subj] = true
-}
-
-func (s *fastSandboxPolicyServer) clearSubjectVaultUnknownLocked(subj subject.Subject) {
-	if s.subjectDrain != nil {
-		delete(s.subjectDrain.unknownVaults, subj)
-	}
-}
-
 func (s *fastSandboxPolicyServer) subjectIntentCurrentLocked(intent fastSandboxSubjectIntent) bool {
 	fence, exists := s.subjectDrain.fences[intent.subj]
 	if intent.unload {
@@ -559,9 +530,6 @@ func (s *fastSandboxPolicyServer) subjectLifecycleDegraded() []string {
 		return nil
 	}
 	var reasons []string
-	if len(s.subjectDrain.unknownVaults) != 0 {
-		reasons = append(reasons, "vault_state_unknown")
-	}
 	for reason := range s.subjectDrain.degraded {
 		reasons = append(reasons, reason)
 	}

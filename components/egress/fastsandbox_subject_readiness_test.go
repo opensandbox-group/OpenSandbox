@@ -486,7 +486,6 @@ func TestFastSandboxSubjectReadinessUnknownRebindAndChild(t *testing.T) {
 	entry := s.vaults[subj]
 	entry.vaultStateUnknown = true
 	s.vaults[subj] = entry
-	s.markSubjectVaultUnknownLocked(subj, fence)
 	s.mu.Unlock()
 	s.policyCommitMu.Unlock()
 	requireReadinessBlocked(t, s, testUID, testFenceR, testFenceA)
@@ -495,18 +494,15 @@ func TestFastSandboxSubjectReadinessUnknownRebindAndChild(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, fence, current)
 	readinessReceiver(t, s)
-	require.Contains(t, s.subjectLifecycleDegraded(), "vault_state_unknown", "child publication retains Go authority state")
 	requireReadinessBlocked(t, s, testUID, testFenceR, testFenceA)
 	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 2, vaultAllowPolicy())).Code)
 	waitReadiness(t, s, testUID, testFenceR, testFenceA)
-	require.NotContains(t, s.subjectLifecycleDegraded(), "vault_state_unknown")
 	s.mu.Lock()
 	client := s.subjectDrain.current.client
 	s.mu.Unlock()
 	s.detachSubjectClient(client)
 	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, "next-r", "next-a", 3, vaultAllowPolicy())).Code)
 	requireReadinessBlocked(t, s, testUID, "next-r", "next-a")
-	require.NotContains(t, s.subjectLifecycleDegraded(), "vault_state_unknown", "successful rebind clears old bookkeeping")
 	readinessReceiver(t, s)
 	waitReadiness(t, s, testUID, "next-r", "next-a")
 }
@@ -611,7 +607,6 @@ func TestFastSandboxSubjectReadinessRebindPurgeRealState(t *testing.T) {
 				entry := s.vaults[subj]
 				entry.vaultStateUnknown = true
 				s.vaults[subj] = entry
-				s.markSubjectVaultUnknownLocked(subj, entry.fence)
 				s.mu.Unlock()
 				s.policyCommitMu.Unlock()
 				requireReadinessBlocked(t, s, testUID, testFenceR, testFenceA)
