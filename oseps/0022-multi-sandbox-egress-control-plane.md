@@ -204,12 +204,14 @@ Encrypting the vault at rest is **deferred, not v1 scope** — and deliberately 
 
 | Aspect | Decision (when sealing lands) |
 |--------|-------------------------------|
-| Envelope | file body becomes `{ "v": 2, "kid", "alg": "A256GCM", "ct": base64(nonce ‖ ciphertext ‖ tag) }` — one AEAD seal over the whole v1 JSON; **AAD = `sandbox.uid`** (a transplanted ciphertext fails to open); v1/v2 dual-read, always write v2 |
+| Envelope | file body becomes `{ "v": <TBD>, "kid", "alg": "A256GCM", "ct": base64(nonce ‖ ciphertext ‖ tag) }` — one AEAD seal over the whole v1 JSON; **AAD = `sandbox.uid`** (a transplanted ciphertext fails to open); version allocation and dual-read/write migration rules are **TBD** (must not reuse version `2`, see retirement note below) |
 | Key custody | per-pool `{kid, key}` entries in an egress Secret, read-only seed mount (pool-scoped on purpose — sealing keeps the blast radius at pool level, unlike the cluster-global CA) — **egress seals and opens; the server never holds a vault key**; cluster Secret encryption at rest (KMS envelope) becomes a prerequisite for sealed pools |
 | Rotation | writes always seal under the newest `kid` (write = re-seal, eager migration); the Secret carries the last N (default 3) kids decrypt-only, so idle vaults keep opening inside the window |
 | Migration | enabling = seal-key entries appear in the pool Secret; leftover v1 plaintext files re-seal lazily at reload (bounded per Pod) |
 | Not covered | relay bodies (loopback, same trust domain), egress memory, the server's transient `PATCH` view — sealing protects **at rest** only (volume, snapshot bundles, backups) |
 | Cross-pool restore | ciphertext binds to the pool key — restore into a different pool fails to open and lands in the existing degraded posture; unsupported unless pools share keys |
+
+> **Compatibility note (retired experimental Actions v2 / Vault writer v2):** The experimental strict Actions v2 domain (`sandbox.fast.io/actions/v2`) and Vault writer v2 (`sandbox.fast.io/vault-writer/v2`) have been retired in favor of Actions v1. Vault file version `2` remains reserved for existing persisted state from that experiment (`stateLineage`/`stateRevision`) and must not be reused by future sealing formats. Disabling the opt-in does not migrate an existing strict domain to Actions v1: egress refuses Actions v1 startup while `*.json.owner` records remain in the policy directory.
 
 ### MITM Trust Anchor
 
