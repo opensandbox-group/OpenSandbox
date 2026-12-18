@@ -43,6 +43,7 @@ import com.alibaba.opensandbox.sandbox.internal.PoolTracer
 import com.alibaba.opensandbox.sandbox.internal.WarmupTrace
 import com.alibaba.opensandbox.sandbox.internal.isCausedByInterruption
 import com.alibaba.opensandbox.sandbox.isAuthRejection
+import io.opentelemetry.context.Context
 import okhttp3.ConnectionPool
 import org.slf4j.LoggerFactory
 import java.time.Duration
@@ -579,7 +580,8 @@ class SandboxPool internal constructor(
                     }
                     // The store no longer owns this ID. Isolate the kill from caller
                     // interruption and join it before taking another ID or closing the manager.
-                    CompletableFuture.runAsync({ manager.killSandbox(sandboxId) }, worker).join()
+                    val kill = Context.current().wrap(Runnable { manager.killSandbox(sandboxId) })
+                    CompletableFuture.runAsync(kill, worker).join()
                 } catch (e: Exception) {
                     logger.warn(
                         "releaseAllIdle: failed to kill sandbox (best-effort): pool_name={} sandbox_id={} error={}",
