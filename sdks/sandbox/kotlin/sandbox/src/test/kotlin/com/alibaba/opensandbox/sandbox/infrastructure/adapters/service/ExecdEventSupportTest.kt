@@ -89,6 +89,15 @@ class ExecdEventSupportTest {
     }
 
     @Test
+    @Suppress("DEPRECATION")
+    fun `line-at-a-time helpers keep working for released callers`() {
+        val node = ExecdEventSupport.decodeEventLine("""data: {"type":"stdout","timestamp":1,"text":"hi"}""") { _, _ -> }
+        assertEquals("hi", node!!.text)
+        assertNull(ExecdEventSupport.eventPayload(": keep-alive"))
+        assertNull(ExecdEventSupport.eventPayload("data: "))
+    }
+
+    @Test
     fun `decodes a payload`() {
         val node = decode("""{"type":"stdout","timestamp":1,"text":"hi"}""")
         assertNotNull(node)

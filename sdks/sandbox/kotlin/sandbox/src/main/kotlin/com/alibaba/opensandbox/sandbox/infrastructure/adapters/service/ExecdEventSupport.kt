@@ -28,6 +28,23 @@ public object ExecdEventSupport {
     private val ignoredLinePrefixes = listOf(":", "event:", "id:", "retry:")
 
     /**
+     * Lines of an execd SSE/NDJSON response body. SSE allows one UTF-8 BOM at
+     * the start of the stream; Java's UTF-8 decoder keeps it, which would make
+     * the first line (usually the `init` event) unparseable. Drop it once.
+     */
+    public fun eventLines(reader: BufferedReader): Sequence<String> {
+        var first = true
+        return reader.lineSequence().map { line ->
+            if (first) {
+                first = false
+                line.removePrefix("\uFEFF")
+            } else {
+                line
+            }
+        }
+    }
+
+    /**
      * The JSON payload of each event in an execd SSE/NDJSON response body.
      *
      * execd writes one bare JSON object per line. A `data:` field is also
@@ -91,6 +108,33 @@ public object ExecdEventSupport {
             throw e
         }
 
+    /** The payload of one line, read on its own. Kept for released callers. */
+    @Deprecated(
+        "Reads one line at a time, so a data field split over several lines is lost. " +
+            "Use eventPayloads and decodeEvent.",
+    )
+    public fun eventPayload(line: String): String? {
+        val payload =
+            when {
+                ignoredLinePrefixes.any(line::startsWith) -> return null
+                line.startsWith("data:") -> line.drop(5).removePrefix(" ")
+                else -> line
+            }
+        return payload.ifBlank { null }
+    }
+
+    /** Decodes one line read on its own. Kept for released callers. */
+    @Deprecated(
+        "Reads one line at a time, so a data field split over several lines is lost. " +
+            "Use eventPayloads and decodeEvent.",
+    )
+    @Suppress("DEPRECATION")
+    public fun decodeEventLine(
+        line: String,
+        decodePayload: (String) -> EventNode = { jsonParser.decodeFromString(EventNode.serializer(), it) },
+        onError: (String, Throwable) -> Unit,
+    ): EventNode? = eventPayload(line)?.let { decodeEvent(it, decodePayload, onError) }
+
     /**
      * Prefers the authoritative wire exit_code (error.exitCode /
      * complete.exitCode) and falls back to parsing error.value for older
@@ -105,23 +149,6 @@ public object ExecdEventSupport {
         }
         val complete = execution.complete ?: return null
         return complete.exitCode ?: 0
-    }
-
-    /**
-     * Lines of the body. SSE allows one UTF-8 BOM at the start of the stream;
-     * Java's UTF-8 decoder keeps it, which would make the first line (usually
-     * the `init` event) unparseable. Drop it once.
-     */
-    private fun eventLines(reader: BufferedReader): Sequence<String> {
-        var first = true
-        return reader.lineSequence().map { line ->
-            if (first) {
-                first = false
-                line.removePrefix("\uFEFF")
-            } else {
-                line
-            }
-        }
     }
 
     /** A `data:` value that opens a JSON object without closing it. */
