@@ -17,13 +17,9 @@ package droptelemetry
 import (
 	"encoding/binary"
 	"net/netip"
-	"time"
 )
 
 type Packet struct {
-	SampledAt    time.Time // Kernel observation time; zero means unavailable.
-	Hook         uint8
-	HookKnown    bool
 	SrcIP, DstIP netip.Addr
 	DstPort      uint16
 	Proto        string

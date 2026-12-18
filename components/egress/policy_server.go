@@ -40,7 +40,6 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/egress/pkg/revision"
 	"github.com/alibaba/opensandbox/internal/safego"
-	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 type policyUpdater interface {
@@ -1086,7 +1085,22 @@ func (s *policyServer) commitPolicy(ctx context.Context, w http.ResponseWriter, 
 
 func (s *policyServer) startAlwaysRuleReloadJob() {
 	safego.Go(func() {
-		wait.Until(s.reloadAlwaysRulesJob, time.Minute, s.stopAlwaysReload)
+		select {
+		case <-s.stopAlwaysReload:
+			return
+		default:
+		}
+		s.reloadAlwaysRulesJob()
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.stopAlwaysReload:
+				return
+			case <-ticker.C:
+				s.reloadAlwaysRulesJob()
+			}
+		}
 	})
 }
 

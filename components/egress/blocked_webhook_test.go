@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -52,6 +53,21 @@ func (r *recordingBlockedWebhookNft) AddBlockedWebhookIPs(_ context.Context, ips
 		r.ips = append(r.ips, ip.Addr.Unmap())
 	}
 	return nil
+}
+
+func inOriginDNSFixture(t *testing.T) bool {
+	t.Helper()
+	// The DNS proxy caches nameserver exemptions process-wide. Isolate the
+	// loopback exemption so this fixture can forward without SO_MARK on Linux.
+	const childEnv = "OPENSANDBOX_TEST_DNS_EXEMPT_CHILD"
+	if os.Getenv(childEnv) != "1" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), childEnv+"=1", constants.EnvNameserverExempt+"=127.0.0.1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		return false
+	}
+	return true
 }
 
 func TestBlockedWebhookDoesNotRecurseThroughDNSProxyUnderDefaultDeny(t *testing.T) {

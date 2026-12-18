@@ -29,8 +29,24 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	slogger "github.com/alibaba/opensandbox/internal/logger"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap/zapcore"
 )
+
+type pipeWarnLogger struct {
+	slogger.Logger
+	w io.Writer
+}
+
+func (l pipeWarnLogger) Warnf(template string, args ...any) {
+	_, _ = fmt.Fprintf(l.w, " "+template+"\n", args...)
+}
+
+func (l pipeWarnLogger) With(fields ...slogger.Field) slogger.Logger {
+	return pipeWarnLogger{Logger: l.Logger.With(fields...), w: l.w}
+}
+
+func (l pipeWarnLogger) Named(name string) slogger.Logger {
+	return pipeWarnLogger{Logger: l.Logger.Named(name), w: l.w}
+}
 
 func TestApplyStatic_BuildsRuleset_DefaultDeny(t *testing.T) {
 	var rendered string
@@ -305,11 +321,8 @@ func TestDomainRefresh_StalledWarningDoesNotBlockAnotherDNSGrant(t *testing.T) {
 	rejectRenewal = true
 
 	r, w := io.Pipe()
-	core := zapcore.NewCore(zapcore.NewJSONEncoder(zapcore.EncoderConfig{MessageKey: "msg"}), zapcore.AddSync(w), zapcore.WarnLevel)
-	l, err := slogger.NewWithExtraCores(slogger.Config{Level: "info", OutputPaths: []string{"stdout"}}, core)
-	require.NoError(t, err)
 	previous := log.Logger
-	log.Logger = l
+	log.Logger = pipeWarnLogger{Logger: previous, w: w}
 	defer func() { log.Logger = previous }()
 	batchDone := make(chan struct{})
 	go func() {

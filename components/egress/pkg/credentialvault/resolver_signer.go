@@ -40,11 +40,6 @@ type ResolverCredentialSigner struct {
 // Kid returns the signer's platform identifier (JWKS lookup key).
 func (s *ResolverCredentialSigner) Kid() string { return s.kid }
 
-// PublicJWK returns the RFC 7517 public JWK for this signer.
-func (s *ResolverCredentialSigner) PublicJWK() (map[string]string, error) {
-	return ECPublicKeyToJWK(&s.key.PublicKey, s.kid)
-}
-
 // fingerprint identifies the loaded (kid, private key) pair so the lazy
 // process-wide provider detects key rotation and swaps its memoized manager.
 func (s *ResolverCredentialSigner) fingerprint() string {
