@@ -79,6 +79,20 @@ class ExecdEventSupportTest {
     }
 
     @Test
+    fun `delivers a malformed but closed data object on its own`() {
+        assertEquals(
+            listOf("{\"type\":]}", "{\"n\":2}"),
+            payloads("data: {\"type\":]}\ndata: {\"n\":2}\n"),
+        )
+    }
+
+    @Test
+    fun `braces inside strings do not keep a data object open`() {
+        val unbalancedText = """{"text":"{ \" {"}"""
+        assertEquals(listOf(unbalancedText, "{\"n\":2}"), payloads("data: $unbalancedText\ndata: {\"n\":2}\n"))
+    }
+
+    @Test
     fun `delivers a split data field cut off by the end of the stream`() {
         assertEquals(listOf("{\"n\":\n1}"), payloads("data: {\"n\":\ndata: 1}"))
     }

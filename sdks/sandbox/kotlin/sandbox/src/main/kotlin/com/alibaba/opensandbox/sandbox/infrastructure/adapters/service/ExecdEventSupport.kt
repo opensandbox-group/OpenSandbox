@@ -16,7 +16,6 @@ package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 import com.alibaba.opensandbox.sandbox.api.models.execd.EventNode
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.Execution
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.jsonParser
-import kotlinx.serialization.SerializationException
 import java.io.BufferedReader
 
 /**
@@ -67,7 +66,7 @@ public object ExecdEventSupport {
                     line.isBlank() -> Unit
                     line.startsWith("data:") -> {
                         val data = line.drop(5).removePrefix(" ")
-                        if (dataLines.isNotEmpty() || startsUnfinishedObject(data)) {
+                        if (dataLines.isNotEmpty() || opensUnclosedObject(data)) {
                             dataLines.add(data)
                         } else if (data.isNotBlank()) {
                             yield(data)
@@ -151,16 +150,28 @@ public object ExecdEventSupport {
         return complete.exitCode ?: 0
     }
 
-    /** A `data:` value that opens a JSON object without closing it. */
-    private fun startsUnfinishedObject(data: String): Boolean {
+    /**
+     * Whether a `data:` value opens a JSON object and leaves it open, so its
+     * event continues on the next `data:` line. Only brackets outside strings
+     * count, which lets a malformed but closed object through on its own.
+     */
+    private fun opensUnclosedObject(data: String): Boolean {
         if (!data.trimStart().startsWith("{")) {
             return false
         }
-        return try {
-            jsonParser.parseToJsonElement(data)
-            false
-        } catch (e: SerializationException) {
-            true
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (c in data) {
+            when {
+                escaped -> escaped = false
+                inString && c == '\\' -> escaped = true
+                c == '"' -> inString = !inString
+                inString -> Unit
+                c == '{' || c == '[' -> depth++
+                c == '}' || c == ']' -> depth--
+            }
         }
+        return depth > 0
     }
 }
