@@ -2,6 +2,7 @@
 title: Credential-Bound TLS Interception
 authors:
   - "@hpliStartAgain"
+  - "@Pangjiping"
 creation-date: 2026-09-04
 last-updated: 2026-12-18
 status: implementing
