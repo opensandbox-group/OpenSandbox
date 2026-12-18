@@ -65,14 +65,14 @@ type Proxy struct {
 	shutdownOnce            sync.Once
 
 	// When set, called synchronously for allowed A/AAAA answers; an installation error fails the DNS reply.
-	onResolved func(domain string, ips []nftables.ResolvedIP) error
+	onResolved atomic.Pointer[func(domain string, ips []nftables.ResolvedIP) error]
 
 	// infraDomains maps normalized infra FQDNs to their resolved-IP callback.
 	// These names resolve without sandbox policy evaluation and bypass
 	// onResolved, so their IPs never land in the sandbox allow sets.
 	infraDomains map[string]func(domain string, ips []nftables.ResolvedIP)
 	// Optional: async fan-out for denied lookups (e.g. webhook).
-	blockedBroadcaster *events.Broadcaster
+	blockedBroadcaster atomic.Pointer[events.Broadcaster]
 
 	// queryPolicySelector, when set, resolves the per-query policy (and
 	// per-query resolved-IP callback) from the client's source address. This
@@ -280,7 +280,7 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 	}
 
 	policyToEval := p.currentPolicy()
-	notifyResolved := p.onResolved
+	notifyResolved := p.loadOnResolved()
 	var origins *HTTPOrigins
 	if sel := p.queryPolicySelector; sel != nil {
 		qp, denyReason := sel(requestRemoteAddr(w))
@@ -304,7 +304,7 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		origins = qp.HTTPOrigins
 		notifyResolved = qp.OnResolved
 		if notifyResolved == nil {
-			notifyResolved = p.onResolved
+			notifyResolved = p.loadOnResolved()
 		}
 	}
 	if policyToEval != nil && policyToEval.Evaluate(domain) == policy.ActionDeny {
@@ -552,7 +552,7 @@ func (p *Proxy) maybeNotifyResolvedWith(domain string, resp *dns.Msg, fn func(st
 
 // maybeNotifyResolved calls the proxy-wide resolved callback.
 func (p *Proxy) maybeNotifyResolved(domain string, resp *dns.Msg) error {
-	return p.maybeNotifyResolvedWith(domain, resp, p.onResolved)
+	return p.maybeNotifyResolvedWith(domain, resp, p.loadOnResolved())
 }
 
 // forward returns the response, or the bounded failure reason (a telemetry.DNSFailure*
@@ -812,16 +812,28 @@ func (p *Proxy) SetRefusedFinal(final bool) {
 // SetOnResolved registers the dns+nft path (nil in dns-only). Invoked on the same
 // goroutine as serveDNS, before WriteMsg; an error returns SERVFAIL instead of addresses.
 func (p *Proxy) SetOnResolved(fn func(domain string, ips []nftables.ResolvedIP) error) {
-	p.onResolved = fn
+	if fn == nil {
+		p.onResolved.Store(nil)
+		return
+	}
+	p.onResolved.Store(&fn)
+}
+
+func (p *Proxy) loadOnResolved() func(domain string, ips []nftables.ResolvedIP) error {
+	if ptr := p.onResolved.Load(); ptr != nil {
+		return *ptr
+	}
+	return nil
 }
 
 // SetBlockedBroadcaster wires the optional publisher for policy-denied lookups.
 func (p *Proxy) SetBlockedBroadcaster(b *events.Broadcaster) {
-	p.blockedBroadcaster = b
+	p.blockedBroadcaster.Store(b)
 }
 
 func (p *Proxy) publishBlocked(domain string) {
-	if p.blockedBroadcaster == nil {
+	b := p.blockedBroadcaster.Load()
+	if b == nil {
 		return
 	}
 	normalized := strings.ToLower(strings.TrimSuffix(domain, "."))
@@ -829,7 +841,7 @@ func (p *Proxy) publishBlocked(domain string) {
 		return
 	}
 
-	p.blockedBroadcaster.Publish(events.BlockedEvent{
+	b.Publish(events.BlockedEvent{
 		Hostname:  normalized,
 		Timestamp: time.Now().UTC(),
 	})

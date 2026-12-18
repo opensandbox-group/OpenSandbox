@@ -82,8 +82,9 @@ func (st *refreshState) hasRevokedDomains(pol *policy.NetworkPolicy) bool {
 	return false
 }
 
-// survivingLeases returns unexpired clamped leases owned by at least one domain
-// still permitted under pol, preserving each surviving IP's remaining TTL.
+// survivingLeases returns unexpired leases owned by at least one domain still
+// permitted under pol, preserving each surviving IP's remaining TTL without
+// re-adding a fresh grace window.
 func (st *refreshState) survivingLeases(pol *policy.NetworkPolicy, now time.Time) []clampedResolvedIP {
 	if st == nil || pol == nil || len(st.domains) == 0 {
 		return nil
@@ -97,6 +98,10 @@ func (st *refreshState) survivingLeases(pol *policy.NetworkPolicy, now time.Time
 			if !exp.After(now) {
 				continue
 			}
+			addr = addr.Unmap()
+			if !addr.IsValid() {
+				continue
+			}
 			if prev, exists := bestExpiry[addr]; !exists || exp.After(prev) {
 				bestExpiry[addr] = exp
 			}
@@ -105,16 +110,20 @@ func (st *refreshState) survivingLeases(pol *policy.NetworkPolicy, now time.Time
 	if len(bestExpiry) == 0 {
 		return nil
 	}
-	raw := make([]nftables.ResolvedIP, 0, len(bestExpiry))
+	out := make([]clampedResolvedIP, 0, len(bestExpiry))
 	for addr, exp := range bestExpiry {
-		raw = append(raw, nftables.ResolvedIP{Addr: addr, TTL: exp.Sub(now)})
+		seconds := int((exp.Sub(now) + time.Second - 1) / time.Second)
+		if seconds < 1 {
+			seconds = 1
+		}
+		out = append(out, clampedResolvedIP{addr: addr, ttl: time.Duration(seconds) * time.Second})
 	}
-	return clampResolvedIPs(raw)
+	return out
 }
 
-// pruneForPolicy drops revoked domain records and evicts any dynamic IP no
-// longer backed by at least one allowed domain under pol.
-func (st *refreshState) pruneForPolicy(pol *policy.NetworkPolicy) {
+// pruneForPolicy drops revoked or expired domain records and derives dynamic IP
+// expiries solely from surviving allowed domains under pol.
+func (st *refreshState) pruneForPolicy(pol *policy.NetworkPolicy, now time.Time) {
 	if st == nil || len(st.domains) == 0 {
 		return
 	}
@@ -125,12 +134,16 @@ func (st *refreshState) pruneForPolicy(pol *policy.NetworkPolicy) {
 			continue
 		}
 		for addr, exp := range addrs {
-			if dynExp, ok := st.dyn[addr]; ok && dynExp.After(exp) {
-				exp = dynExp
+			if !exp.After(now) {
+				delete(addrs, addr)
+				continue
 			}
 			if prev, exists := nextDyn[addr]; !exists || exp.After(prev) {
 				nextDyn[addr] = exp
 			}
+		}
+		if len(addrs) == 0 {
+			delete(st.domains, domain)
 		}
 	}
 	for addr := range st.prev {
@@ -671,7 +684,7 @@ func (st *refreshState) applyPlanForPolicy(p computedRefreshPlan, now time.Time,
 		st.dyn = make(map[netip.Addr]time.Time)
 	}
 	if pol != nil && st.hasRevokedDomains(pol) {
-		st.pruneForPolicy(pol)
+		st.pruneForPolicy(pol, now)
 	}
 	for _, addr := range p.expired {
 		delete(st.dyn, addr)

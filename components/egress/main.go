@@ -218,12 +218,6 @@ func main() {
 			log.Infof("upstream proxy: registered infra DNS domain %q (uid-scoped nft only)", host)
 		}
 	}
-	scan.start(ctx, proxy)
-	if err := proxy.Start(ctx); err != nil {
-		log.Fatalf("failed to start dns proxy: %v", err)
-	}
-	log.Infof("dns proxy started on 127.0.0.1:15353")
-
 	logSkipPatterns, err := policy.LoadLogSkipFile()
 	if err != nil {
 		log.Fatalf("failed to load outbound log skip file: %v", err)
@@ -256,6 +250,12 @@ func main() {
 		defer blockedBroadcaster.Close()
 		log.Infof("denied hostname webhook enabled")
 	}
+
+	scan.start(ctx, proxy)
+	if err := proxy.Start(ctx); err != nil {
+		log.Fatalf("failed to start dns proxy: %v", err)
+	}
+	log.Infof("dns proxy started on 127.0.0.1:15353")
 
 	exemptDst := dnsproxy.ParseNameserverExemptList()
 	if len(exemptDst) > 0 {

@@ -61,7 +61,8 @@ remove_stale_iptables() {
       | awk '!/[\047"]/ && ( \
           (/--dport 53([[:space:]]|$)/ && /(-j REDIRECT|-j RETURN)/) || \
           (/-m multiport --dports/ && /-j REDIRECT --to-ports/ && /--uid-owner/) || \
-          (/^-A OUTPUT -d 127\.0\.0\.0\/8 -p tcp -j RETURN$/) \
+          (/^-A OUTPUT -d 127\.0\.0\.0\/8 -p tcp (-m multiport --dports [0-9,:-]+ )?-j RETURN$/) || \
+          (/^-A OUTPUT -p tcp -m mark --mark 0x(8|10|20)(\/0xffffffff)? -j RETURN$/) \
         ) {sub(/^-A/,"-D"); print}' \
       | while IFS= read -r rule; do
           (set -f; "$cmd" -t nat $rule) 2>/dev/null || true

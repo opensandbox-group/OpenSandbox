@@ -296,11 +296,15 @@ func TestTLSConnectionGaugePreservesSharedAttrsSortingAfterState(t *testing.T) {
 	t.Setenv(constants.EnvEgressMetricsExtraAttrs, "tenant=acme,zone=us-east")
 	prevShared, prevOpt := egressSharedAttrs, egressMetricOpt
 	egressSharedAttrs = sync.OnceValue(func() []attribute.KeyValue {
-		return []attribute.KeyValue{
+		// Allocate spare backing capacity (matching initEgressMetrics' append-grown
+		// slice) so in-place sorting by attribute.NewSet would corrupt shared[0:3]
+		// unless withSharedAttrs clones before appending per-metric attributes.
+		buf := make([]attribute.KeyValue, 0, 8)
+		return append(buf,
 			attribute.String("sandbox_id", "sbx-1"),
 			attribute.String("tenant", "acme"),
 			attribute.String("zone", "us-east"),
-		}
+		)
 	})
 	egressMetricOpt = sync.OnceValue(func() metric.MeasurementOption {
 		shared := egressSharedAttrs()
@@ -318,6 +322,11 @@ func TestTLSConnectionGaugePreservesSharedAttrsSortingAfterState(t *testing.T) {
 	t.Cleanup(func() { currentTLSConnectionSampler.Store(original) })
 	sampler := StartTLSConnectionSampler(8)
 	sampler.Record(3, 2)
+	require.Equal(t, []attribute.KeyValue{
+		attribute.String("sandbox_id", "sbx-1"),
+		attribute.String("tenant", "acme"),
+		attribute.String("zone", "us-east"),
+	}, egressSharedAttrs(), "shared attribute slice must not be mutated in place by attribute.NewSet")
 
 	var rm metricdata.ResourceMetrics
 	require.NoError(t, reader.Collect(context.Background(), &rm))

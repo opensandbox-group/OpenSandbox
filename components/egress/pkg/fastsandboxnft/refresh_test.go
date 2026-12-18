@@ -775,9 +775,10 @@ func TestApplyPolicyEvictsRevokedDomainLeasesAndStopsRenewal(t *testing.T) {
 	swapScript := runner.last()
 	require.Contains(t, swapScript, "flush set inet opensandbox-fast-sandbox subj_s_u_revoke_dyn_v4")
 	require.Contains(t, swapScript, "flush set inet opensandbox-fast-sandbox subj_s_u_revoke_dyn_v6")
-	require.Contains(t, swapScript, sharedIP.String(), "shared IP still backed by kept.example.com must be retained")
+	require.Contains(t, swapScript, sharedIP.String()+" timeout 180s", "shared IP must retain kept.example.com's shorter clamped TTL, not revoked.example.com's 240s")
 	require.Contains(t, swapScript, keptOnlyIP.String(), "kept.example.com IP must be retained")
 	require.NotContains(t, swapScript, revokedIP.String(), "revoked domain's exclusive IP must be evicted")
+	assert.Equal(t, now.Add(180*time.Second), a.states[s].dyn[sharedIP], "in-memory st.dyn must match surviving domain's shorter expiry rather than revoked domain's TTL")
 
 	// The swap script with flush + re-add must still compile cleanly to direct netlink.
 	_, compiled, compileErr := nftnetlink.CompileScript(swapScript)

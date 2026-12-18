@@ -696,7 +696,7 @@ func (a *Applier) applyCommittedPolicyLocked(s subject.Subject, pol *policy.Netw
 	inst.pol = pol
 	a.subjects[s] = inst
 	if st := a.states[s]; st != nil {
-		st.pruneForPolicy(pol)
+		st.pruneForPolicy(pol, a.now())
 	}
 }
 
