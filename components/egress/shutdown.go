@@ -24,25 +24,18 @@ import (
 
 	"github.com/alibaba/opensandbox/egress/pkg/dnsproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/events"
-	"github.com/alibaba/opensandbox/egress/pkg/iptables"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 )
 
 const (
 	defaultWebhookDrainTimeout   = 5 * time.Second
 	defaultPolicyShutdownTimeout = 5 * time.Second
-	defaultNftTeardownTimeout    = 5 * time.Second
 	defaultMitmShutdownTimeout   = 5 * time.Second
 )
 
-func waitForShutdown(ctx context.Context, proxy *dnsproxy.Proxy, policySrv *http.Server, exemptDst []netip.Addr, applier nftApplier, mitm *mitmTransparent, broadcaster *events.Broadcaster, owners ...*policyServer) {
+func waitForShutdown(ctx context.Context, proxy *dnsproxy.Proxy, policySrv *http.Server, _ []netip.Addr, _ nftApplier, mitm *mitmTransparent, broadcaster *events.Broadcaster, _ ...*policyServer) {
 	<-ctx.Done()
-	log.Infof("received shutdown signal; beginning graceful shutdown")
-	// Retain ordinary enforcement for the experimental runtime owner even on
-	// normal shutdown. Recovery can still arise during drain or session cleanup;
-	// a check-then-delete sequence could otherwise widen an unknown packet state.
-	// This does not install a normal-shutdown fence or promise restart safety.
-	retainEnforcement := len(owners) > 0 && owners[0] != nil && owners[0].quarantine != nil
+	log.Infof("received shutdown signal; beginning graceful shutdown (retaining kernel enforcement)")
 
 	// Keep DNS and enforcement alive while accepted notifications finish.
 	if broadcaster != nil {
@@ -69,25 +62,14 @@ func waitForShutdown(ctx context.Context, proxy *dnsproxy.Proxy, policySrv *http
 	}
 
 	if mitm != nil {
-		if !retainEnforcement {
-			iptables.RemoveTransparentHTTP(mitm.port, mitm.uid, mitm.dports)
-		}
 		mitm.shutdown(defaultMitmShutdownTimeout)
 	}
-	if retainEnforcement {
-		log.Infof("experimental runtime shutdown: retaining enforcement; no restart/recovery guarantee")
-		return
-	}
-	iptables.RemoveRedirect(15353, exemptDst)
 
-	if applier != nil {
-		nftCtx, nftCancel := context.WithTimeout(context.Background(), defaultNftTeardownTimeout)
-		defer nftCancel()
-		if err := applier.RemoveEnforcement(nftCtx); err != nil {
-			log.Errorf("nftables teardown error: %v", err)
-		}
-	}
-
-	log.Infof("egress shutdown complete")
+	// Intentionally retain DNS redirect, transparent MITM redirect, and nftables
+	// rules on exit so co-terminating workload containers remain fail-closed for
+	// the rest of the Pod termination grace window (matching forward and
+	// fast-sandbox profiles). An in-place sidecar restart idempotently replaces
+	// these rules during startup.
+	log.Infof("egress shutdown complete (kernel enforcement retained)")
 	_ = os.Stderr.Sync()
 }

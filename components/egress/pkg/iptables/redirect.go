@@ -348,6 +348,12 @@ func dnsRedirectNftScript(port int, exemptDst []netip.Addr) string {
 // SetupRedirect: OUTPUT 53 (udp/tcp) → port; sk_mark RETURN (proxy) and per-dst RETURN (exempt list) first.
 func SetupRedirect(port int, exemptDst []netip.Addr) error {
 	log.Infof("installing iptables DNS redirect: OUTPUT port 53 -> %d (mark %s bypass)", port, constants.MarkHex)
+	if redirectBackend() != backendNft {
+		// Remove any pre-existing duplicate rules retained from an earlier sidecar run.
+		for _, old := range dnsRedirectRules(port, exemptDst, "-D") {
+			_, _ = exec.Command(old[0], old[1:]...).CombinedOutput()
+		}
+	}
 	if err := defaultRedirectRunner().setupRedirect(context.Background(), port, exemptDst); err != nil {
 		return err
 	}
