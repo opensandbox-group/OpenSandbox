@@ -4284,3 +4284,59 @@ func TestBuildRuntimeView_ImagePullProgressOnlyMovesUp(t *testing.T) {
 		})
 	}
 }
+
+func TestBatchSandboxResume_PreservesExcludedEgressSidecarImage(t *testing.T) {
+	ctx := context.Background()
+	for _, pooled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pooled=%t", pooled), func(t *testing.T) {
+			bs, pod, snapshot := snapshotFilterFixture("sandbox", "egress")
+			bs.Spec.Pause = ptr.To(true)
+			bs.Spec.Replicas = ptr.To(int32(1))
+			bs.Status.Phase = sandboxv1alpha1.BatchSandboxPhasePausing
+			bs.Status.PauseObservedGeneration = bs.Generation
+			egress := corev1.Container{
+				Name:  "egress",
+				Image: "registry.internal/egress@sha256:" + strings.Repeat("b", 64),
+				Env:   []corev1.EnvVar{{Name: "OPENSANDBOX_EGRESS_MODE", Value: "dns+nft"}},
+			}
+			bs.Spec.Template.Spec.Containers[1] = egress
+			pod.Spec.Containers = bs.Spec.Template.Spec.Containers
+			snapshot.Name = internalPauseSnapshotName(bs.Name)
+			snapshot.OwnerReferences = []metav1.OwnerReference{{
+				APIVersion: sandboxv1alpha1.SchemeBuilder.GroupVersion.String(),
+				Kind:       "BatchSandbox",
+				Name:       bs.Name,
+				UID:        bs.UID,
+				Controller: ptr.To(true),
+			}}
+			pod.OwnerReferences = snapshot.OwnerReferences
+			if pooled {
+				useSnapshotPool(bs, pod)
+			}
+
+			digest := "sha256:" + strings.Repeat("a", 64)
+			commitFilteredSnapshot(t, bs, pod, snapshot, digest)
+			r := newTestReconciler(bs, pod, snapshot)
+			require.NoError(t, r.completePause(ctx, bs))
+
+			key := client.ObjectKeyFromObject(bs)
+			resuming := &sandboxv1alpha1.BatchSandbox{}
+			require.NoError(t, r.Get(ctx, key, resuming))
+			resuming.Spec.Pause = ptr.To(false)
+			require.NoError(t, r.Update(ctx, resuming))
+			_, err := r.handleResume(ctx, resuming)
+			require.NoError(t, err)
+			require.NoError(t, r.Get(ctx, key, resuming))
+			_, err = r.continueResume(ctx, resuming)
+			require.NoError(t, err)
+
+			updated := &sandboxv1alpha1.BatchSandbox{}
+			require.NoError(t, r.Get(ctx, key, updated))
+			assert.Empty(t, updated.Spec.PoolRef)
+			require.NotNil(t, updated.Spec.Template)
+			require.Len(t, updated.Spec.Template.Spec.Containers, 2)
+			assert.Equal(t, "registry.internal/snapshots/workload-sandbox@"+digest, updated.Spec.Template.Spec.Containers[0].Image)
+			assert.Equal(t, egress, updated.Spec.Template.Spec.Containers[1])
+		})
+	}
+}

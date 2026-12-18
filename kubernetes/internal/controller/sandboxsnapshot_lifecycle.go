@@ -105,6 +105,18 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 		_ = r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "NoContainers", msg)
 		return ctrl.Result{}, nil
 	}
+	if len(r.SnapshotExcludeContainers) > 0 {
+		protected := protectedSnapshotContainerName(workloadContract, sourceContainers)
+		if _, excluded := r.SnapshotExcludeContainers[protected]; excluded {
+			msg := fmt.Sprintf("primary workload container %q cannot be excluded by snapshot-exclude-containers", protected)
+			return r.failSnapshotContainerFilter(ctx, snapshot, msg)
+		}
+		sourceContainers = r.filterSnapshotContainers(sourceContainers)
+		if len(sourceContainers) == 0 {
+			return r.failSnapshotContainerFilter(ctx, snapshot, "all containers were excluded by snapshot-exclude-containers")
+		}
+	}
+
 	containers, vmStateImageURI, err := r.resolveSnapshotImages(snapshot, bs, sourceContainers, workloadContract.Provider == snapshotcontract.ProviderQEMU)
 	if err != nil {
 		if statusErr := r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "InvalidSnapshotImage", err.Error()); statusErr != nil {
@@ -954,6 +966,32 @@ func imageCommitterEnvValue(job *batchv1.Job, name string) string {
 		}
 	}
 	return ""
+}
+
+func protectedSnapshotContainerName(contract snapshotcontract.WorkloadContract, sourceContainers []corev1.Container) string {
+	if contract.Provider == snapshotcontract.ProviderQEMU && contract.QEMU != nil {
+		return contract.QEMU.ContainerName
+	}
+	for i := range sourceContainers {
+		if sourceContainers[i].Name == "sandbox" {
+			return "sandbox"
+		}
+	}
+	return sourceContainers[0].Name
+}
+
+func (r *SandboxSnapshotReconciler) filterSnapshotContainers(source []corev1.Container) []corev1.Container {
+	targets := make([]corev1.Container, 0, len(source))
+	for i := range source {
+		if _, excluded := r.SnapshotExcludeContainers[source[i].Name]; !excluded {
+			targets = append(targets, source[i])
+		}
+	}
+	return targets
+}
+
+func (r *SandboxSnapshotReconciler) failSnapshotContainerFilter(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot, message string) (ctrl.Result, error) {
+	return ctrl.Result{}, r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "InvalidSnapshotContainerFilter", message)
 }
 
 func (r *SandboxSnapshotReconciler) getJobName(snapshot *sandboxv1alpha1.SandboxSnapshot) string {
