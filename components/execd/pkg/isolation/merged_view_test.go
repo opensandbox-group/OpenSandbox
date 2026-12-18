@@ -810,3 +810,52 @@ func TestMergedView_WriteFileQuotaNilMeansUnlimited(t *testing.T) {
 	mv := NewMergedView(t.TempDir(), upper, WorkspaceOverlay, uint32(os.Getuid()), uint32(os.Getgid()))
 	require.NoError(t, mv.WriteFile("uncapped.bin", make([]byte, 128<<10), 0o644))
 }
+
+func newQuotaCopyUpView(t *testing.T, maxBytes int64) (*MergedView, *UpperManager, string) {
+	t.Helper()
+	mgr, err := NewUpperManager(filepath.Join(t.TempDir(), "isolation"), maxBytes)
+	require.NoError(t, err)
+	_, upper, _, err := mgr.Allocate()
+	require.NoError(t, err)
+	upper, err = filepath.EvalSymlinks(upper)
+	require.NoError(t, err)
+	lower, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	mv := NewMergedView(lower, upper, WorkspaceOverlay, uint32(os.Getuid()), uint32(os.Getgid()))
+	mv.Quota = mgr
+	return mv, mgr, lower
+}
+
+func TestMergedView_CopyUpQuotaRejectsOverBudget(t *testing.T) {
+	mv, _, lower := newQuotaCopyUpView(t, 1000)
+	require.NoError(t, os.WriteFile(filepath.Join(lower, "big.bin"), make([]byte, 1500), 0o644))
+
+	err := mv.Chmod("big.bin", 0o600)
+	require.ErrorIs(t, err, ErrUpperLimitExceeded)
+	_, statErr := os.Stat(filepath.Join(mv.UpperDir, "big.bin"))
+	require.True(t, os.IsNotExist(statErr), "rejected copy-up must not leave a file in upper")
+}
+
+func TestMergedView_CopyUpQuotaCountsBytes(t *testing.T) {
+	mv, _, lower := newQuotaCopyUpView(t, 1000)
+	require.NoError(t, os.WriteFile(filepath.Join(lower, "small.bin"), make([]byte, 700), 0o644))
+
+	require.NoError(t, mv.Chmod("small.bin", 0o600))
+	// The 700-byte copy-up consumes the budget: 700 + 400 > 1000.
+	require.ErrorIs(t, mv.WriteFile("extra.bin", make([]byte, 400), 0o644), ErrUpperLimitExceeded)
+	require.NoError(t, mv.WriteFile("extra.bin", make([]byte, 300), 0o644))
+}
+
+func TestMergedView_CopyUpTreeQuotaRollsBackPartialCopy(t *testing.T) {
+	mv, _, lower := newQuotaCopyUpView(t, 1000)
+	require.NoError(t, os.MkdirAll(filepath.Join(lower, "sub"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(lower, "sub", "a.bin"), make([]byte, 600), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(lower, "sub", "b.bin"), make([]byte, 600), 0o644))
+
+	err := mv.Rename("sub", "moved")
+	require.ErrorIs(t, err, ErrUpperLimitExceeded)
+	_, statErr := os.Stat(filepath.Join(mv.UpperDir, "sub"))
+	require.True(t, os.IsNotExist(statErr), "partial copy-up tree must be removed")
+	_, statErr = os.Stat(filepath.Join(lower, "sub", "b.bin"))
+	require.NoError(t, statErr, "lower tree must stay intact")
+}

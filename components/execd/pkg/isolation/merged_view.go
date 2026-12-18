@@ -49,9 +49,9 @@ type MergedView struct {
 	Mode     WorkspaceMode
 	// Quota optionally bounds mediated writes to UpperDir against the
 	// UpperManager's configured max_bytes. Checks are admission-time and
-	// best-effort, mirroring Allocate (fail-open on usage-walk failure).
-	// In-session kernel overlay writes are not visible to execd and remain
-	// unbounded regardless. Nil disables the check.
+	// best-effort; a usage-scan failure rejects the write. In-session kernel
+	// overlay writes are not visible to execd and remain unbounded regardless.
+	// Nil disables the check.
 	Quota *UpperManager
 }
 
@@ -383,8 +383,11 @@ func (m *MergedView) WriteFile(path string, data []byte, perm os.FileMode) error
 	if err := m.rejectSymlink(upperPath); err != nil {
 		return err
 	}
+	var replaced int64
 	if m.Quota != nil {
-		if err := m.Quota.CheckWriteBudget(upperPath, int64(len(data))); err != nil {
+		var err error
+		replaced, err = m.Quota.CheckWriteBudget(upperPath, int64(len(data)))
+		if err != nil {
 			return err
 		}
 	}
@@ -393,6 +396,9 @@ func (m *MergedView) WriteFile(path string, data []byte, perm os.FileMode) error
 	}
 	if err := writeFileStaged(upperPath, data, perm, false, newFileOwner(m.Uid, m.Gid)); err != nil {
 		return err
+	}
+	if m.Quota != nil {
+		m.Quota.RecordMediatedWrite(int64(len(data)) - replaced)
 	}
 	return nil
 }
@@ -415,10 +421,13 @@ func (m *MergedView) WriteFileReader(path string, r io.Reader, perm os.FileMode)
 	if err := m.rejectSymlink(upperPath); err != nil {
 		return 0, err
 	}
+	var replaced int64
 	if m.Quota != nil {
 		// The stream length is unknown before the copy; admit only when the
 		// budget is not already exhausted net of the file being replaced.
-		if err := m.Quota.CheckStreamingBudget(upperPath); err != nil {
+		var err error
+		replaced, err = m.Quota.CheckStreamingBudget(upperPath)
+		if err != nil {
 			return 0, err
 		}
 	}
@@ -426,7 +435,11 @@ func (m *MergedView) WriteFileReader(path string, r io.Reader, perm os.FileMode)
 		return 0, err
 	}
 
-	return writeReaderStaged(upperPath, r, perm, false, newFileOwner(m.Uid, m.Gid))
+	n, err := writeReaderStaged(upperPath, r, perm, false, newFileOwner(m.Uid, m.Gid))
+	if err == nil && m.Quota != nil {
+		m.Quota.RecordMediatedWrite(n - replaced)
+	}
+	return n, err
 }
 
 // Remove deletes a file. For overlay mode, creates a whiteout to hide
@@ -575,10 +588,18 @@ func (m *MergedView) Rename(oldPath, newPath string) error {
 func (m *MergedView) copyUpTree(rel string) error {
 	var c treeCopy
 	if err := m.copyUpSubtree(rel, false, &c); err != nil {
+		var cleanupErr error
 		for _, created := range c.created {
-			err = errors.Join(err, os.RemoveAll(m.resolveUpper(created)))
+			cleanupErr = errors.Join(cleanupErr, os.RemoveAll(m.resolveUpper(created)))
 		}
-		return err
+		if m.Quota != nil && c.bytes > 0 {
+			if cleanupErr == nil {
+				m.Quota.RecordMediatedWrite(-c.bytes)
+			} else {
+				m.Quota.invalidateUsage()
+			}
+		}
+		return errors.Join(err, cleanupErr)
 	}
 	for _, dir := range c.dirs {
 		if err := os.Chmod(m.resolveUpper(dir.rel), dir.mode); err != nil {
@@ -596,6 +617,8 @@ type treeCopy struct {
 	// dirs holds the copied directories and their lower modes, innermost
 	// first.
 	dirs []copiedDir
+	// bytes is the total size of regular files and symlinks copied so far.
+	bytes int64
 }
 
 type copiedDir struct {
@@ -618,9 +641,11 @@ func (m *MergedView) copyUpSubtree(rel string, parentCopied bool, c *treeCopy) e
 	}
 	copied := false
 	if _, err := os.Lstat(m.resolveUpper(rel)); errors.Is(err, fs.ErrNotExist) {
-		if err := m.copyUp(rel, info); err != nil {
+		n, err := m.copyUp(rel, info)
+		if err != nil {
 			return err
 		}
+		c.bytes += n
 		copied = true
 		if !parentCopied {
 			c.created = append(c.created, rel)
@@ -655,43 +680,73 @@ func (m *MergedView) copyUpSubtree(rel string, parentCopied bool, c *treeCopy) e
 // owner until the caller sets its mode. The copy belongs to the session's
 // UID/GID, like every write through this view. A copy that fails leaves
 // nothing in upper, so lower stays visible and a retry starts over.
-func (m *MergedView) copyUp(rel string, info os.FileInfo) error {
+func (m *MergedView) copyUp(rel string, info os.FileInfo) (int64, error) {
 	lowerPath := m.resolveLower(rel)
 	upperPath := m.resolveUpper(rel)
+	var (
+		replaced int64
+		written  int64
+		target   string
+	)
+	switch {
+	case info.Mode().IsRegular():
+		if m.Quota != nil {
+			var err error
+			replaced, err = m.Quota.CheckWriteBudget(upperPath, info.Size())
+			if err != nil {
+				return 0, err
+			}
+		}
+	case info.Mode()&os.ModeSymlink != 0:
+		var err error
+		target, err = os.Readlink(lowerPath)
+		if err != nil {
+			return 0, err
+		}
+		if m.Quota != nil {
+			replaced, err = m.Quota.CheckWriteBudget(upperPath, int64(len(target)))
+			if err != nil {
+				return 0, err
+			}
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(upperPath), 0o755); err != nil {
-		return err
+		return 0, err
 	}
 
 	switch {
 	case info.Mode().IsRegular():
 		in, err := os.Open(lowerPath)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		defer in.Close()
 		// Staged, so the file appears in upper only once fully copied.
-		_, err = writeReaderStaged(upperPath, in, info.Mode().Perm(), false, newFileOwner(m.Uid, m.Gid))
-		return err
+		n, err := writeReaderStaged(upperPath, in, info.Mode().Perm(), false, newFileOwner(m.Uid, m.Gid))
+		if err != nil {
+			return 0, err
+		}
+		written = n
 	case info.IsDir():
 		if err := os.Mkdir(upperPath, 0o700); err != nil {
-			return err
+			return 0, err
 		}
 	case info.Mode()&os.ModeSymlink != 0:
-		target, err := os.Readlink(lowerPath)
-		if err != nil {
-			return err
-		}
 		if err := os.Symlink(target, upperPath); err != nil {
-			return err
+			return 0, err
 		}
+		written = int64(len(target))
 	default:
-		return fmt.Errorf("cannot copy up %s: unsupported file type %s", rel, info.Mode().Type())
+		return 0, fmt.Errorf("cannot copy up %s: unsupported file type %s", rel, info.Mode().Type())
 	}
 	if err := os.Lchown(upperPath, int(m.Uid), int(m.Gid)); err != nil {
 		_ = os.Remove(upperPath)
-		return err
+		return 0, err
 	}
-	return nil
+	if m.Quota != nil && written != 0 {
+		m.Quota.RecordMediatedWrite(written - replaced)
+	}
+	return written, nil
 }
 
 // Chmod changes permissions on a path. Copy-up from lower if needed
@@ -725,7 +780,7 @@ func (m *MergedView) Chmod(path string, mode os.FileMode) error {
 			if info.Mode()&os.ModeSymlink != 0 {
 				return fmt.Errorf("symlink target denied: %s", path)
 			}
-			if err := m.copyUp(rel, info); err != nil {
+			if _, err := m.copyUp(rel, info); err != nil {
 				return err
 			}
 		}
