@@ -586,6 +586,11 @@ func (a *Applier) popPolicyBatchLocked() []preparedPolicyReq {
 			req.done <- err
 			continue
 		}
+		if st := a.states[req.subj]; st != nil && st.hasRevokedDomains(req.pol) {
+			fmt.Fprintf(&b, "flush set inet %s %s\n", TableName, dynSetName(req.subj, "v4"))
+			fmt.Fprintf(&b, "flush set inet %s %s\n", TableName, dynSetName(req.subj, "v6"))
+			writeClampedIPsFragment(&b, req.subj, st.survivingLeases(req.pol, a.now()))
+		}
 		frag := b.String()
 		fragBytes, fragCompiled := nftnetlink.EstimateInnerWireBytes(frag)
 
@@ -690,6 +695,9 @@ func (a *Applier) applyCommittedPolicyLocked(s subject.Subject, pol *policy.Netw
 	a.adjustRuleCountLocked(inst.pol, pol)
 	inst.pol = pol
 	a.subjects[s] = inst
+	if st := a.states[s]; st != nil {
+		st.pruneForPolicy(pol)
+	}
 }
 
 func batchContext(batch []preparedPolicyReq) (context.Context, context.CancelFunc) {
@@ -779,15 +787,15 @@ func (a *Applier) AddResolvedIPs(ctx context.Context, s subject.Subject, domain 
 		telemetry.RecordNftablesUpdateFailed(telemetry.NftOpDynamicAdd)
 		return err
 	}
-	a.trackDynamicIPs(s, clamped)
+	a.trackDynamicIPs(s, domain, clamped)
 	telemetry.RecordNftablesUpdate()
 	return nil
 }
 
-// trackDynamicIPs mirrors the just-added leases into the refresh state, so
-// the connection refresh loop knows which IPs each subject's dyn sets carry
-// and when they expire (using the exact deduplicated clamped TTLs written above).
-func (a *Applier) trackDynamicIPs(s subject.Subject, ips []clampedResolvedIP) {
+// trackDynamicIPs mirrors the just-added leases and their source domain into
+// the refresh state, so policy updates and the connection refresh loop can
+// revoke or re-authorize dynamic IPs per domain.
+func (a *Applier) trackDynamicIPs(s subject.Subject, domain string, ips []clampedResolvedIP) {
 	st := a.states[s]
 	if st == nil {
 		st = &refreshState{}
@@ -796,9 +804,29 @@ func (a *Applier) trackDynamicIPs(s subject.Subject, ips []clampedResolvedIP) {
 	if st.dyn == nil {
 		st.dyn = make(map[netip.Addr]time.Time, len(ips))
 	}
+	normDomain := normalizeLeaseDomain(domain)
+	var domainLeases map[netip.Addr]time.Time
+	if normDomain != "" {
+		if st.domains == nil {
+			st.domains = make(map[string]map[netip.Addr]time.Time)
+		}
+		domainLeases = st.domains[normDomain]
+		if domainLeases == nil {
+			domainLeases = make(map[netip.Addr]time.Time, len(ips))
+			st.domains[normDomain] = domainLeases
+		}
+	}
 	now := a.now()
 	for _, r := range ips {
-		st.dyn[r.addr] = now.Add(r.ttl)
+		exp := now.Add(r.ttl)
+		if prev, exists := st.dyn[r.addr]; !exists || exp.After(prev) {
+			st.dyn[r.addr] = exp
+		}
+		if domainLeases != nil {
+			if prev, exists := domainLeases[r.addr]; !exists || exp.After(prev) {
+				domainLeases[r.addr] = exp
+			}
+		}
 	}
 }
 
