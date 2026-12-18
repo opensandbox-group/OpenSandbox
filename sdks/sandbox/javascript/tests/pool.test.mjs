@@ -22,6 +22,7 @@ import {
   PoolEmptyException,
   PoolAcquireFailedException,
   PoolLifecycleState,
+  PoolNotRunningException,
   PoolStateStoreUnavailableException,
   PooledSandboxCreateReason,
   Sandbox,
@@ -645,6 +646,26 @@ test("acquire stops after the first idle sandbox rejects ping credentials", asyn
     assert.deepEqual((await pool.snapshotIdleEntries()).map(entry => entry.sandboxId), ["second"]);
     assert.equal(fixture.calls.some(call => call.method === "create"), false);
   }
+});
+
+test("pool shutdown during acquire takes precedence over a ping auth error", async (t) => {
+  let pool;
+  const denied = () => {
+    void pool.shutdown();
+    throw new SandboxApiException({ message: "ping denied", statusCode: 401 });
+  };
+  const fixture = createPoolFixture({ healthById: { first: denied } });
+  const store = new InMemoryPoolStateStore();
+  pool = SandboxPool.create({
+    poolName: "auth-shutdown", maxIdle: 0, stateStore: store,
+    connectionConfig: fixture.connectionConfig,
+    creationSpec: { image: "ubuntu", adapterFactory: fixture.adapterFactory },
+  });
+  t.after(() => pool.shutdown());
+  await pool.start();
+  await store.putIdle("auth-shutdown", "first");
+
+  await assert.rejects(pool.acquire(), PoolNotRunningException);
 });
 
 test("renew failure is terminal and does not consume another idle sandbox", async () => {

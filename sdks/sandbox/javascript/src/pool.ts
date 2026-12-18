@@ -467,8 +467,6 @@ export class SandboxPool {
           await sandbox?.close().catch(() => undefined);
           void this.killSandboxId(result.sandboxId).catch(() => undefined);
           if (options.signal?.aborted) throw options.signal.reason;
-          // The taken idle needs cleanup to avoid a leak, but another idle cannot fix rejected credentials.
-          if (isReadinessAuthError(cause)) throw cause;
           this.options.logger?.warn?.("pool idle sandbox connect or health check failed", {
             poolName: this.options.poolName,
             sandboxId: result.sandboxId,
@@ -476,6 +474,8 @@ export class SandboxPool {
             error: cause,
           });
           await this.ensureAcquireStillRunning(generation);
+          // The taken idle needs cleanup to avoid a leak, but another idle cannot fix rejected credentials.
+          if (isReadinessAuthError(cause)) throw cause;
           const namespaceConfirmed = await this.ensurePoolNamespaceActiveForAcquire(policy);
           if (!namespaceConfirmed || !policyRetries(policy)) break;
           continue;
