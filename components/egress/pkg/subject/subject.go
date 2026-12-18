@@ -30,7 +30,6 @@ import (
 	"net/netip"
 
 	"github.com/alibaba/opensandbox/egress/pkg/actionhandler"
-	"github.com/alibaba/opensandbox/egress/pkg/policy"
 )
 
 // Subject is the opaque unit of policy, credential, and rule ownership.
@@ -94,88 +93,12 @@ func (s State) String() string {
 }
 
 // SubjectKey is the platform-provided identity material used to dispatch a
-// hot-path event (packet, DNS query) to a subject. The registry indexes on
-// the key fields the adapter fills in.
+// hot-path event (packet, DNS query) to a subject.
 type SubjectKey struct {
-	NetNSPath string     // fast-sandbox: sandbox netns path (defense in depth)
-	SourceIP  netip.Addr // fast-sandbox: dispatch key (ip saddr)
-	UID       uint32     // bwrap setpriv
-	Cgroup    string     // bwrap userns (future)
+	SourceIP netip.Addr // fast-sandbox: dispatch key (ip saddr)
 }
 
 // ErrUnknownSubject is returned when an operation targets a subject with no
 // observed binding. Callers treat it as a failed operation (fail closed);
 // there is no pending-cache retry.
 var ErrUnknownSubject = errors.New("subject not registered")
-
-// Resolver is the hot path: pure lookup, must be cheap and race-free.
-type Resolver interface {
-	Resolve(key SubjectKey) (Subject, bool)
-}
-
-// Registry is the subject state store. All methods are safe for concurrent
-// use. RegisterAndEnforce/ApplyPolicy/UnsetPolicy/Unregister drive the state
-// machine; Resolve is the dispatch hot path.
-type Registry interface {
-	Resolver
-	// RegisterAndEnforce observes a binding for the subject and runs the
-	// deny-first install (via enforce) under the same lock that ApplyPolicy
-	// uses, so a policy push can never be clobbered by a retried install.
-	// enforce is skipped when the subject is already active. When the
-	// dispatch key is held by a different live subject (slot reuse),
-	// onTakeover tears that stale subject down under the same lock before
-	// the successor is indexed or installed (OSEP-0022 takeover); it is
-	// required for a takeover — a nil callback fails the registration
-	// rather than orphaning the evictee's kernel enforcement. Returns the
-	// state after registration.
-	RegisterAndEnforce(s Subject, key SubjectKey, fence Fencing, enforce func() error, onTakeover func(stale Subject) error) (State, error)
-	// Register is RegisterAndEnforce without platform hooks.
-	Register(s Subject, key SubjectKey, fence Fencing) State
-	// Get returns the current state.
-	Get(s Subject) (State, bool)
-	// Fence returns the fencing recorded at registration.
-	Fence(s Subject) (Fencing, bool)
-	// List returns all subjects with an observed binding.
-	List() []Subject
-	// ApplyPolicy stores the user policy and moves the subject to active.
-	// Returns ErrUnknownSubject when the binding has not been observed.
-	ApplyPolicy(s Subject, pol *policy.NetworkPolicy) error
-	// UnsetPolicy removes the user policy and returns the subject to
-	// deny-first (binding removed from a still-live sandbox). Returns
-	// ErrUnknownSubject when the subject has no binding.
-	UnsetPolicy(s Subject) error
-	// EffectiveOf merges the always rules into pol without committing it
-	// (used to apply nft before the registry state changes).
-	EffectiveOf(pol *policy.NetworkPolicy) *policy.NetworkPolicy
-	// UserPolicy returns the stored user policy (without the always overlay),
-	// or nil for unknown subjects.
-	UserPolicy(s Subject) *policy.NetworkPolicy
-	// EffectivePolicy returns the always-rule merged policy for a subject,
-	// or nil for unknown subjects. Nil while the subject is denying.
-	EffectivePolicy(s Subject) *policy.NetworkPolicy
-	// SetAlwaysRules replaces the always-deny/always-allow overlay used when
-	// computing effective policies.
-	SetAlwaysRules(alwaysDeny, alwaysAllow []policy.EgressRule)
-	// Unregister drops the subject (binding removed). Returns the prior state.
-	Unregister(s Subject) State
-}
-
-// LifecycleHooks are invoked by the caller at subject transitions driven by
-// the action protocol (the fast-sandbox control plane translates SET_BINDING,
-// LIFECYCLE_HOOK, and REMOVE_BINDING into these calls). The caller installs
-// the platform adapters here (deny-first nft rules, gateway DNS redirect,
-// MITM interception). A hook error must be treated as fail-closed: the
-// subject stays denying until the hook succeeds.
-type LifecycleHooks interface {
-	// OnRegistered fires when a binding is observed (SET_BINDING) and the
-	// subject entered denying. It must install deny-first enforcement; on
-	// failure the caller retries (the action is a failed attempt) and the
-	// subject never activates. Runs while the registry holds its write lock
-	// (atomic with ApplyPolicy), so it must not call back into registry
-	// methods.
-	OnRegistered(s Subject, att actionhandler.NetworkAttachment) error
-	// OnUnloaded fires when the binding is removed terminally (REMOVE_BINDING
-	// or the sandbox's binding is gone). Enforcement must be removed; att is
-	// the last observed network attachment (for gateway refcounts etc.).
-	OnUnloaded(s Subject, att actionhandler.NetworkAttachment) error
-}

@@ -19,7 +19,6 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/url"
@@ -28,7 +27,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-jose/go-jose/v4"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -266,31 +264,6 @@ func mintResolverCredential(key *ecdsa.PrivateKey, kid, subject, audience string
 		return "", fmt.Errorf("resolver credential: ES512 sign: %w", err)
 	}
 	return signed, nil
-}
-
-// ECPublicKeyToJWK encodes a P-521 public key as an RFC 7517 public JWK via go-jose/v4.
-func ECPublicKeyToJWK(pub *ecdsa.PublicKey, kid string) (map[string]string, error) {
-	if pub == nil || pub.Curve != elliptic.P521() {
-		return nil, fmt.Errorf("resolver credential: public key must be ECDSA P-521")
-	}
-	if !ValidCredentialKid(kid) {
-		return nil, fmt.Errorf("resolver credential: kid %q does not match grammar", kid)
-	}
-	jwk := jose.JSONWebKey{
-		Key:       pub,
-		KeyID:     kid,
-		Algorithm: string(jose.ES512),
-		Use:       "sig",
-	}
-	raw, err := jwk.Public().MarshalJSON()
-	if err != nil {
-		return nil, fmt.Errorf("resolver credential: marshal JWK: %w", err)
-	}
-	var out map[string]string
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 func newCredentialJTI() (string, error) {

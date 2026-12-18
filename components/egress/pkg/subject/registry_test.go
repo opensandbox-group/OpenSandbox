@@ -28,7 +28,7 @@ import (
 func TestRegistryLifecycle(t *testing.T) {
 	reg := NewRegistry(nil, nil)
 	s := FromSandboxUID("uid-1")
-	key := SubjectKey{NetNSPath: "/var/run/netns/ns1", SourceIP: netip.MustParseAddr("10.0.0.5")}
+	key := SubjectKey{SourceIP: netip.MustParseAddr("10.0.0.5")}
 	fence := Fencing{RuntimeInstanceID: "r-1", AttachmentID: "att-1"}
 
 	// absent -> denying on first observation
@@ -63,9 +63,6 @@ func TestRegistryLifecycle(t *testing.T) {
 	got, ok := reg.Resolve(SubjectKey{SourceIP: netip.MustParseAddr("10.0.0.5")})
 	require.True(t, ok)
 	assert.Equal(t, s, got)
-	got, ok = reg.Resolve(SubjectKey{NetNSPath: "/var/run/netns/ns1"})
-	require.True(t, ok)
-	assert.Equal(t, s, got)
 
 	// unload -> absent; dispatch no longer resolves
 	assert.Equal(t, StateActive, reg.Unregister(s))
@@ -95,7 +92,7 @@ func TestRegistryFencingRebindDiscardsPolicy(t *testing.T) {
 func TestRegistryTakeoverOnSlotReuse(t *testing.T) {
 	reg := NewRegistry(nil, nil)
 	ip := netip.MustParseAddr("10.0.0.5")
-	key := SubjectKey{SourceIP: ip, NetNSPath: "/var/run/netns/ns1"}
+	key := SubjectKey{SourceIP: ip}
 	stale := FromSandboxUID("stale")
 	fence := Fencing{RuntimeInstanceID: "r-1", AttachmentID: "att-1"}
 
@@ -129,9 +126,6 @@ func TestRegistryTakeoverOnSlotReuse(t *testing.T) {
 	_, ok := reg.Get(stale)
 	assert.False(t, ok, "the stale subject must be evicted")
 	got, ok := reg.Resolve(SubjectKey{SourceIP: ip})
-	require.True(t, ok)
-	assert.Equal(t, successor, got)
-	got, ok = reg.Resolve(SubjectKey{NetNSPath: "/var/run/netns/ns1"})
 	require.True(t, ok)
 	assert.Equal(t, successor, got)
 
@@ -190,7 +184,7 @@ func TestRegistryTakeoverCallbackFailureLeavesRegistryUntouched(t *testing.T) {
 func TestRegistryTakeoverNilCallbackRefused(t *testing.T) {
 	reg := NewRegistry(nil, nil)
 	ip := netip.MustParseAddr("10.0.0.5")
-	key := SubjectKey{SourceIP: ip, NetNSPath: "/var/run/netns/ns1"}
+	key := SubjectKey{SourceIP: ip}
 	stale := FromSandboxUID("stale")
 	require.Equal(t, StateDenying, reg.Register(stale, key, Fencing{RuntimeInstanceID: "r-1", AttachmentID: "att-1"}))
 
@@ -205,9 +199,6 @@ func TestRegistryTakeoverNilCallbackRefused(t *testing.T) {
 	got, ok := reg.Resolve(SubjectKey{SourceIP: ip})
 	require.True(t, ok)
 	assert.Equal(t, stale, got)
-	got, ok = reg.Resolve(SubjectKey{NetNSPath: "/var/run/netns/ns1"})
-	require.True(t, ok)
-	assert.Equal(t, stale, got)
 	_, ok = reg.Get(successor)
 	assert.False(t, ok)
 
@@ -215,56 +206,6 @@ func TestRegistryTakeoverNilCallbackRefused(t *testing.T) {
 	require.Equal(t, StateDenying, reg.Register(FromSandboxUID("third"), SubjectKey{SourceIP: netip.MustParseAddr("10.0.0.9")},
 		Fencing{RuntimeInstanceID: "r-3", AttachmentID: "att-3"}))
 	assert.Equal(t, StateAbsent, reg.Register(FromSandboxUID("third"), key, Fencing{RuntimeInstanceID: "r-3", AttachmentID: "att-3"}))
-}
-
-func TestRegistryTakeoverMultiEvicteePartialFailureStaysConsistent(t *testing.T) {
-	reg := NewRegistry(nil, nil)
-	ip := netip.MustParseAddr("10.0.0.5")
-	ipHolder := FromSandboxUID("ip-holder")
-	require.Equal(t, StateDenying, reg.Register(ipHolder, SubjectKey{SourceIP: ip}, Fencing{RuntimeInstanceID: "r-1", AttachmentID: "att-1"}))
-	netnsHolder := FromSandboxUID("netns-holder")
-	require.Equal(t, StateDenying, reg.Register(netnsHolder, SubjectKey{NetNSPath: "/var/run/netns/ns2"}, Fencing{RuntimeInstanceID: "r-2", AttachmentID: "att-2"}))
-
-	var tornDown []Subject
-	_, err := reg.RegisterAndEnforce(FromSandboxUID("successor"), SubjectKey{SourceIP: ip, NetNSPath: "/var/run/netns/ns2"},
-		Fencing{RuntimeInstanceID: "r-3", AttachmentID: "att-3"}, nil,
-		func(stale Subject) error {
-			tornDown = append(tornDown, stale)
-			if stale == netnsHolder {
-				return errors.New("nft removal failed")
-			}
-			return nil
-		})
-	require.Error(t, err)
-	assert.Equal(t, []Subject{ipHolder, netnsHolder}, tornDown, "both holders offered for teardown, in index order")
-
-	// the torn-down holder is evicted; the failed holder stays enforced
-	_, ok := reg.Get(ipHolder)
-	assert.False(t, ok)
-	require.Equal(t, StateDenying, mustState(reg.Get(netnsHolder)))
-	got, ok := reg.Resolve(SubjectKey{SourceIP: ip})
-	assert.False(t, ok)
-	got, ok = reg.Resolve(SubjectKey{NetNSPath: "/var/run/netns/ns2"})
-	require.True(t, ok)
-	assert.Equal(t, netnsHolder, got)
-	_, ok = reg.Get(FromSandboxUID("successor"))
-	assert.False(t, ok, "the registration failed whole")
-
-	// the retry converges: only the failed holder remains to take over
-	state, err := reg.RegisterAndEnforce(FromSandboxUID("successor"), SubjectKey{SourceIP: ip, NetNSPath: "/var/run/netns/ns2"},
-		Fencing{RuntimeInstanceID: "r-3", AttachmentID: "att-3"}, nil,
-		func(Subject) error { return nil })
-	require.NoError(t, err)
-	require.Equal(t, StateDenying, state)
-	assert.Equal(t, FromSandboxUID("successor"), mustResolve(reg, SubjectKey{NetNSPath: "/var/run/netns/ns2"}))
-}
-
-func mustResolve(reg *MemoryRegistry, key SubjectKey) Subject {
-	s, ok := reg.Resolve(key)
-	if !ok {
-		panic("key unresolved")
-	}
-	return s
 }
 
 func TestRegistryTakeoverEnforceFailureLeavesSuccessorDenying(t *testing.T) {

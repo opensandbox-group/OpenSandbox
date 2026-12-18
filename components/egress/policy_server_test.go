@@ -1271,3 +1271,85 @@ func TestHandlePost_EmptyBodyResetIncludesEnforcementMode(t *testing.T) {
 	require.Equal(t, "dns+nft", resp.EnforcementMode)
 	require.Equal(t, "deny_all", resp.Mode)
 }
+
+type throttledJitterAlwaysLoader struct {
+	mu              sync.Mutex
+	refreshInterval time.Duration
+	lastCheck       time.Time
+	calls           int
+	evaluated       int
+	throttled       int
+	evalCh          chan int
+}
+
+func (l *throttledJitterAlwaysLoader) CurrentRules() (deny, allow []policy.EgressRule) {
+	return nil, nil
+}
+
+func (l *throttledJitterAlwaysLoader) SetCurrentRules(deny, allow []policy.EgressRule) {}
+
+func (l *throttledJitterAlwaysLoader) RefreshIfDueWithApply(
+	now time.Time,
+	_ func(deny, allow []policy.EgressRule) error,
+) (deny, allow []policy.EgressRule, changed bool, err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls++
+	// Simulate pre-check lock/IPC delay on the first periodic tick so lastCheck
+	// advances past the wakeup grid; a non-sliding ticker would then fire the
+	// next tick before refreshInterval has elapsed and get throttled.
+	if l.calls == 2 {
+		time.Sleep(l.refreshInterval / 3)
+		now = time.Now()
+	}
+	if !l.lastCheck.IsZero() && now.Sub(l.lastCheck) < l.refreshInterval {
+		l.throttled++
+		return nil, nil, false, nil
+	}
+	l.lastCheck = now
+	l.evaluated++
+	select {
+	case l.evalCh <- l.evaluated:
+	default:
+	}
+	return nil, nil, false, nil
+}
+
+func TestStartAlwaysRuleReloadJob_SlidingTimerPreventsThrottleSkip(t *testing.T) {
+	const interval = 30 * time.Millisecond
+	loader := &throttledJitterAlwaysLoader{
+		refreshInterval: interval,
+		evalCh:          make(chan int, 8),
+	}
+	srv := &policyServer{
+		proxy:                &stubProxy{},
+		alwaysLoader:         loader,
+		alwaysReloadInterval: interval,
+		stopAlwaysReload:     make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		select {
+		case <-srv.stopAlwaysReload:
+		default:
+			close(srv.stopAlwaysReload)
+		}
+	})
+
+	srv.startAlwaysRuleReloadJob()
+
+	deadline := time.After(350 * time.Millisecond)
+	for want := 1; want <= 3; want++ {
+		select {
+		case got := <-loader.evalCh:
+			require.Equal(t, want, got)
+		case <-deadline:
+			t.Fatalf("timed out waiting for unthrottled reload evaluation #%d", want)
+		}
+	}
+	close(srv.stopAlwaysReload)
+
+	loader.mu.Lock()
+	throttled := loader.throttled
+	loader.mu.Unlock()
+	require.Zero(t, throttled, "sliding timer must never fire before AlwaysRuleLoader's refreshInterval")
+}

@@ -65,9 +65,9 @@ type alwaysRuleReloadLoader interface {
 	RefreshIfDueWithApply(now time.Time, apply func(deny, allow []policy.EgressRule) error) (deny, allow []policy.EgressRule, changed bool, err error)
 }
 
-// fastSandboxPolicyServer is the multi-subject control plane. It implements
-// subject.LifecycleHooks: OnRegistered installs deny-first enforcement
-// (nft + gateway DNS redirect + MITM interception) under the registry lock.
+// fastSandboxPolicyServer is the multi-subject control plane. OnRegistered
+// installs deny-first enforcement (nft + gateway DNS redirect + MITM
+// interception) under the registry lock.
 type fastSandboxPolicyServer struct {
 	ctx context.Context
 	reg *subject.MemoryRegistry
@@ -690,7 +690,6 @@ func (s *fastSandboxPolicyServer) resolveAdmittedVaultAccess(admission credentia
 // registry (and therefore DNS dispatch) on the previous policy, so the
 // documented atomic transition stays fail-closed.
 func (s *fastSandboxPolicyServer) applyPolicy(subj subject.Subject, pol *policy.NetworkPolicy) error {
-	s.replaceHTTPOrigins(subj)
 	eff := s.reg.EffectiveOf(pol)
 	// Bounded (policyApplyTimeout): prevents one stalled nft transaction from
 	// pinning the subject's commit stripe indefinitely.
@@ -764,7 +763,6 @@ func (s *fastSandboxPolicyServer) applyAlwaysOverlay(deny, allow []policy.Egress
 	s.policyCommitMu.Lock()
 	defer s.policyCommitMu.Unlock()
 
-	s.replaceOverlayHTTPOrigins()
 	pols := make(map[subject.Subject]*policy.NetworkPolicy)
 	for _, subj := range s.reg.List() {
 		if state, ok := s.reg.Get(subj); !ok || state != subject.StateActive {
@@ -895,9 +893,9 @@ func (s *fastSandboxPolicyServer) dropVault(subj subject.Subject) error {
 	return s.purgeVaultFile(subj)
 }
 
-// OnRegistered implements subject.LifecycleHooks: deny-first enforcement
-// (nft rules + gateway DNS redirect + MITM interception). Runs under the
-// registry write lock, so no registry calls here.
+// OnRegistered installs deny-first enforcement (nft rules + gateway DNS
+// redirect + MITM interception). Runs under the registry write lock, so no
+// registry calls here.
 func (s *fastSandboxPolicyServer) OnRegistered(subj subject.Subject, att actionhandler.NetworkAttachment) error {
 	// Bounded (policyApplyTimeout): SET_BINDING runs under policyCommitMu,
 	// so a slow deny-first install would head-of-line-block every subject's
@@ -1048,7 +1046,7 @@ func (s *fastSandboxPolicyServer) setMitmRedirect(subj subject.Subject, att acti
 	return nil
 }
 
-// OnUnloaded implements subject.LifecycleHooks: remove enforcement only.
+// OnUnloaded removes enforcement only.
 // The caller unregisters and then purges local state outside the registry lock.
 // Gateway membership is reconciled from the remaining subject owners; a
 // failed DNS update is returned so terminal cleanup can retry.
@@ -1200,7 +1198,6 @@ func (s *fastSandboxPolicyServer) pendingPolicy(subj subject.Subject) *policy.Ne
 // sandbox must be fully blocked again). nft commits before the registry
 // state, so the transition stays fail-closed.
 func (s *fastSandboxPolicyServer) revertToDenyFirst(subj subject.Subject, att actionhandler.NetworkAttachment) error {
-	s.replaceHTTPOrigins(subj)
 	nftCtx, cancel := context.WithTimeout(s.ctx, policyApplyTimeout)
 	defer cancel()
 	if err := s.nft.ApplyDenyFirst(nftCtx, subj, att); err != nil {
