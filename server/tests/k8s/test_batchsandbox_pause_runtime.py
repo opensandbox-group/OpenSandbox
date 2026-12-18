@@ -33,6 +33,7 @@ from urllib3.exceptions import ProtocolError
 from opensandbox_server.services.constants import SandboxErrorCodes
 from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
 from opensandbox_server.services.k8s.client import K8sClient
+from tests.k8s.fixtures.k8s_fixtures import mock_crd_read_with_source
 
 SANDBOX_ID = "test-id"
 NAMESPACE = "test-ns"
@@ -51,6 +52,7 @@ def _client(
         "metadata": {"name": SANDBOX_ID, "namespace": NAMESPACE, **(workload_metadata or {})},
         "status": {"phase": "Succeed", "conditions": conditions or []},
     }
+    client.get_custom_object_with_source = mock_crd_read_with_source(client)
     known_pods = (
         pods
         if pods is not None

@@ -19,12 +19,14 @@ import threading
 import time
 import anyio
 import pytest
+from collections.abc import Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
-from typing import cast
+from typing import Literal, cast
 from unittest.mock import MagicMock, patch
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from kubernetes.client import ApiException
 from pydantic import SecretStr
 
@@ -32,6 +34,8 @@ from opensandbox_server.services.k8s import kubernetes_service as kubernetes_ser
 from opensandbox_server.services.k8s.kubernetes_service import KubernetesSandboxService
 from opensandbox_server.services.k8s.agent_sandbox_provider import AgentSandboxProvider
 from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
+from opensandbox_server.services.k8s.informer import WorkloadInformer
+from opensandbox_server.services.k8s.workload_provider import WorkloadProvider
 from opensandbox_server.api import lifecycle
 from opensandbox_server.services.constants import (
     EXECD_ACCESS_TOKEN_ENV,
@@ -43,6 +47,7 @@ from opensandbox_server.services.constants import (
     SANDBOX_ID_LABEL,
     SANDBOX_MANAGED_VOLUMES_LABEL,
     SANDBOX_MANUAL_CLEANUP_LABEL,
+    SANDBOX_TENANT_LABEL,
     SandboxErrorCodes,
 )
 from opensandbox_server.api.schema import (
@@ -57,6 +62,7 @@ from opensandbox_server.api.schema import (
     SandboxLifecycle,
 )
 from opensandbox_server.config import (
+    AppConfig,
     EGRESS_MODE_DNS,
     EGRESS_MODE_DNS_NFT,
     EgressConfig,
@@ -1140,12 +1146,10 @@ spec:
         provider.create_workload.assert_not_called()
         provider.delete_workload.assert_not_called()
 
-    def test_create_sandbox_custom_provider_pool_ref_skips_opensandbox_pool_crd(
-        self, k8s_service, mock_workload, client, auth_headers, monkeypatch
-    ):
-        """A custom WorkloadProvider (e.g. SandboxSet-backed) validates its own pool CRD without querying OpenSandbox Pool."""
-        from opensandbox_server.services.k8s.workload_provider import WorkloadProvider
-
+    @pytest.fixture
+    def sandbox_set_provider(
+        self, k8s_service: KubernetesSandboxService, mock_workload: dict
+    ) -> WorkloadProvider:
         class _SandboxSetProvider(WorkloadProvider):
             def __init__(self, k8s_client):
                 self.k8s_client = k8s_client
@@ -1197,14 +1201,41 @@ spec:
                     "last_transition_at": datetime.now(timezone.utc),
                 }
 
-            def get_endpoint_info(self, workload, port, sandbox_id):
-                return Endpoint(endpoint=f"10.244.0.9:{port}")
+            def get_endpoint_info(
+                self, workload: dict, port: int, sandbox_id: str
+            ) -> Endpoint | None:
+                return Endpoint(endpoint=f"10.244.0.9:{port}") if port == 8080 else None
 
-        provider = _SandboxSetProvider(k8s_service.k8s_client)
-        k8s_service.workload_provider = provider
-        k8s_service.k8s_client.get_custom_object.return_value = {
-            "metadata": {"name": "kruise-set-1"}
-        }
+        return _SandboxSetProvider(k8s_service.k8s_client)
+
+    def test_custom_provider_missing_endpoint_does_not_refresh(
+        self, k8s_service: KubernetesSandboxService, sandbox_set_provider: WorkloadProvider
+    ) -> None:
+        # The original two-argument getter is authoritative, including on an endpoint miss.
+        k8s_service.workload_provider = sandbox_set_provider
+        endpoint = k8s_service.get_endpoint("test-sandbox-123", 8080)
+        assert endpoint.endpoint == "10.244.0.9:8080"
+
+        with pytest.raises(HTTPException) as exc:
+            k8s_service.get_endpoint("test-sandbox-123", 22)
+        assert exc.value.status_code == 404
+        assert cast(dict, exc.value.detail)["code"] == SandboxErrorCodes.K8S_POD_IP_NOT_AVAILABLE
+        client = cast(MagicMock, k8s_service.k8s_client)
+        client.get_custom_object.assert_not_called()
+        client.get_custom_object_with_source.assert_not_called()
+
+    def test_create_sandbox_custom_provider_pool_ref_skips_opensandbox_pool_crd(
+        self,
+        k8s_service: KubernetesSandboxService,
+        sandbox_set_provider: WorkloadProvider,
+        client: TestClient,
+        auth_headers: dict[str, str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A custom provider validates its own pool CRD without querying OpenSandbox Pool."""
+        k8s_service.workload_provider = sandbox_set_provider
+        get_object = cast(MagicMock, k8s_service.k8s_client.get_custom_object)
+        get_object.return_value = {"metadata": {"name": "kruise-set-1"}}
 
         monkeypatch.setattr(lifecycle, "sandbox_service", k8s_service)
         response = client.post(
@@ -1216,8 +1247,9 @@ spec:
         assert body["id"]
         assert body["status"]["state"] == "Running"
         assert body["entrypoint"] == []
-        assert provider.validated_pools == [(k8s_service.namespace, "kruise-set-1")]
-        k8s_service.k8s_client.get_custom_object.assert_called_once_with(
+        validated_pools = getattr(sandbox_set_provider, "validated_pools")
+        assert validated_pools == [(k8s_service.namespace, "kruise-set-1")]
+        get_object.assert_called_once_with(
             group="agents.kruise.io",
             version="v1alpha1",
             namespace=k8s_service.namespace,
@@ -3684,29 +3716,24 @@ class TestRenewExpiration:
         assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_STATE
         k8s_service.workload_provider.update_expiration.assert_not_called()
 
+
+def _signed_gateway(
+    route_mode: Literal["wildcard", "header", "uri"] = "wildcard",
+) -> IngressConfig:
+    address = "*.sandbox.example.com" if route_mode == "wildcard" else "gateway.sandbox.example.com"
+    return IngressConfig(
+        mode="gateway",
+        gateway=GatewayConfig(address=address, route=GatewayRouteModeConfig(mode=route_mode)),
+        secure_access=SecureAccessConfig(
+            active_key="a",
+            keys=[SecureAccessKey(key_id="a", key="bXktdGVzdC1zZWNyZXQ=")],
+        ),
+    )
+
+
 class TestSignedEndpoint:
-
-    BASE64_SECRET = "bXktdGVzdC1zZWNyZXQ="  # "my-test-secret"
-
-    def _setup_gateway_with_secure_access(self, k8s_service, route_mode="wildcard"):
-        """Helper to configure ingress gateway with secure_access on the service."""
-        address = "*.sandbox.example.com" if route_mode == "wildcard" else "gateway.sandbox.example.com"
-        k8s_service.ingress_config = IngressConfig(
-            mode="gateway",
-            gateway=GatewayConfig(
-                address=address,
-                route=GatewayRouteModeConfig(mode=route_mode),
-            ),
-            secure_access=SecureAccessConfig(
-                active_key="a",
-                keys=[
-                    SecureAccessKey(key_id="a", key=self.BASE64_SECRET),
-                ],
-            ),
-        )
-
     def test_signed_endpoint_embeds_token_in_url(self, k8s_service):
-        self._setup_gateway_with_secure_access(k8s_service)
+        k8s_service.ingress_config = _signed_gateway()
         k8s_service.workload_provider.get_workload.return_value = {
             "metadata": {"annotations": {}},
         }
@@ -3720,7 +3747,7 @@ class TestSignedEndpoint:
         assert len(parts) == 4  # sandbox_id-port-b36-signature
 
     def test_signed_endpoint_omits_secure_access_header(self, k8s_service):
-        self._setup_gateway_with_secure_access(k8s_service)
+        k8s_service.ingress_config = _signed_gateway()
         k8s_service.workload_provider.get_workload.return_value = {
             "metadata": {
                 "annotations": {
@@ -3737,7 +3764,7 @@ class TestSignedEndpoint:
             )
 
     def test_unsigned_endpoint_attaches_secure_access_header(self, k8s_service):
-        self._setup_gateway_with_secure_access(k8s_service)
+        k8s_service.ingress_config = _signed_gateway()
         k8s_service.workload_provider.get_workload.return_value = {
             "metadata": {
                 "annotations": {
@@ -3755,7 +3782,7 @@ class TestSignedEndpoint:
         assert endpoint.headers[OPEN_SANDBOX_SECURE_ACCESS_HEADER] == "static-token"
 
     def test_signed_endpoint_header_mode(self, k8s_service):
-        self._setup_gateway_with_secure_access(k8s_service, route_mode="header")
+        k8s_service.ingress_config = _signed_gateway("header")
         k8s_service.workload_provider.get_workload.return_value = {
             "metadata": {"annotations": {}},
         }
@@ -3770,7 +3797,7 @@ class TestSignedEndpoint:
         assert len(parts) == 4
 
     def test_signed_endpoint_uri_mode(self, k8s_service):
-        self._setup_gateway_with_secure_access(k8s_service, route_mode="uri")
+        k8s_service.ingress_config = _signed_gateway("uri")
         k8s_service.workload_provider.get_workload.return_value = {
             "metadata": {"annotations": {}},
         }
@@ -3835,7 +3862,7 @@ class TestSignedEndpoint:
         assert "secure_access" in exc.value.detail["message"].lower()
 
     def test_unsigned_endpoint_no_expires(self, k8s_service):
-        self._setup_gateway_with_secure_access(k8s_service)
+        k8s_service.ingress_config = _signed_gateway()
         k8s_service.workload_provider.get_workload.return_value = {
             "metadata": {"annotations": {}},
         }
@@ -3848,7 +3875,7 @@ class TestSignedEndpoint:
         assert endpoint.endpoint == "sbx-001-8080.sandbox.example.com"
 
     def test_signed_endpoint_different_expires_produces_different_endpoints(self, k8s_service):
-        self._setup_gateway_with_secure_access(k8s_service)
+        k8s_service.ingress_config = _signed_gateway()
         k8s_service.workload_provider.get_workload.return_value = {
             "metadata": {"annotations": {}},
         }
@@ -4185,6 +4212,443 @@ class TestMetadataPodLabelSync:
         pod_request.assert_not_called()
 
 
+EndpointRuntime = tuple[KubernetesSandboxService, WorkloadInformer, dict, MagicMock]
+
+_endpoint_routes = pytest.mark.parametrize(
+    "internal, port, expected",
+    [(False, 22, "10.0.0.1:22"), (True, 44772, "10.0.0.1:44772")],
+    ids=["external", "internal"],
+)
+
+
+def _install_override(
+    service: KubernetesSandboxService,
+    provider: WorkloadProvider,
+    binding: str,
+    method: Literal["get_workload", "get_endpoint_info"],
+) -> None:
+    if binding == "instance":
+        setattr(service.workload_provider, method, getattr(provider, method))
+    else:
+        service.workload_provider = provider
+
+
+class TestWorkloadEndpointCache:
+    @pytest.fixture(params=["batchsandbox", "agent-sandbox"])
+    def endpoint_runtime(
+        self,
+        request: pytest.FixtureRequest,
+        k8s_app_config: AppConfig,
+        agent_sandbox_app_config: AppConfig,
+        mock_batchsandbox_response: dict,
+    ) -> Iterator[EndpointRuntime]:
+        from opensandbox_server.tenants.context import get_current_tenant, set_current_tenant
+        from opensandbox_server.tenants.models import TenantEntry
+
+        agent = request.param == "agent-sandbox"
+        config = agent_sandbox_app_config if agent else k8s_app_config
+        with patch("kubernetes.config.load_kube_config"):
+            service = KubernetesSandboxService(config)
+        api = MagicMock()
+        service.k8s_client._custom_objects_api = api
+        live_get = api.get_namespaced_custom_object
+        ready_meta = mock_batchsandbox_response["metadata"]
+        ready_meta["resourceVersion"] = "102"
+        if agent:
+            ready_meta["annotations"] = {}
+            live_get.return_value = {
+                "metadata": ready_meta,
+                "status": {"podIPs": ["10.0.0.1"], "serviceFQDN": "test-id.test-namespace.svc"},
+            }
+        else:
+            live_get.return_value = mock_batchsandbox_response
+        ready_meta["annotations"][SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY] = "current"
+        pending = {
+            "metadata": {
+                "name": ready_meta["name"],
+                "namespace": ready_meta["namespace"],
+                "uid": ready_meta["uid"],
+                "resourceVersion": "101",
+                "annotations": {SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY: "old"},
+            }
+        }
+        informer = WorkloadInformer(
+            list_fn=lambda: {"items": [pending], "metadata": {"resourceVersion": "101"}},
+            enable_watch=False,
+        )
+        provider = service.workload_provider
+        namespace = ready_meta["namespace"]
+        key = (provider.group, provider.version, provider.plural, namespace)
+        service.k8s_client._informers[key] = informer
+        previous = get_current_tenant()
+        set_current_tenant(TenantEntry(name="owner", namespace=namespace, api_keys=("k",)))
+        try:
+            yield service, informer, pending, live_get
+        finally:
+            set_current_tenant(previous)
+
+    @pytest.mark.parametrize("source", ["list", "watch"])
+    @_endpoint_routes
+    def test_endpoint_after_ready_read_with_lagging_informer(
+        self,
+        endpoint_runtime: EndpointRuntime,
+        source: str,
+        internal: bool,
+        port: int,
+        expected: str,
+    ) -> None:
+        service, informer, pending, live_get = endpoint_runtime
+        if source == "watch":
+            informer.list_fn = lambda: {"items": [], "metadata": {"resourceVersion": "100"}}
+            informer._full_resync()
+        # A live read sees the controller's IP before LIST/WATCH delivers the create.
+        informer.track_write(pending)
+        ping = service.get_endpoint("test-id", 44772, resolve_internal=True)
+        assert ping.endpoint == "10.0.0.1:44772"
+        if source == "list":
+            informer._full_resync()
+        else:
+            informer._handle_event({"type": "ADDED", "object": pending})
+        live_get.reset_mock()
+
+        endpoint = service.get_endpoint("test-id", port, resolve_internal=internal)
+
+        assert endpoint.endpoint == expected
+        assert endpoint.headers == {OPEN_SANDBOX_SECURE_ACCESS_HEADER: "current"}
+        live_get.assert_called_once()
+        informer._handle_event({"type": "MODIFIED", "object": live_get.return_value})
+        live_get.reset_mock()
+        assert service.get_endpoint("test-id", port, resolve_internal=internal) == endpoint
+        live_get.assert_not_called()
+
+    @pytest.mark.parametrize("binding", ["class", "instance"])
+    def test_endpoint_respects_subclass_workload_filter(
+        self, endpoint_runtime: EndpointRuntime, binding: str
+    ) -> None:
+        service, informer, _, live_get = endpoint_runtime
+
+        def deny(
+            self: object, sandbox_id: str, namespace: str, *, allow_informer_start: bool = True
+        ) -> None:
+            return None
+
+        class FilteredBatch(BatchSandboxProvider):
+            get_workload = deny
+
+        class FilteredAgent(AgentSandboxProvider):
+            get_workload = deny
+
+        provider = (
+            FilteredAgent
+            if isinstance(service.workload_provider, AgentSandboxProvider)
+            else FilteredBatch
+        )
+        _install_override(service, provider(service.k8s_client), binding, "get_workload")
+        informer._full_resync()
+        with pytest.raises(HTTPException) as exc:
+            service.get_endpoint("test-id", 44772, resolve_internal=True)
+        assert exc.value.status_code == 404
+        assert cast(dict, exc.value.detail)["code"] == SandboxErrorCodes.K8S_SANDBOX_NOT_FOUND
+        live_get.assert_not_called()
+
+    @pytest.mark.parametrize("endpoint_runtime", ["agent-sandbox"], indirect=True)
+    @pytest.mark.parametrize("binding", ["class", "instance"])
+    def test_remapped_read_does_not_bypass_provider_on_endpoint_miss(
+        self, endpoint_runtime: EndpointRuntime, binding: str
+    ) -> None:
+        service, informer, _, live_get = endpoint_runtime
+
+        class RemappedAgent(AgentSandboxProvider):
+            def get_workload(
+                self, sandbox_id: str, namespace: str, *, allow_informer_start: bool = True
+            ) -> dict | None:
+                return super().get_workload(
+                    "test-id" if sandbox_id == "alias" else sandbox_id,
+                    namespace,
+                    allow_informer_start=allow_informer_start,
+                )
+
+        _install_override(service, RemappedAgent(service.k8s_client), binding, "get_workload")
+        informer._full_resync()
+        with pytest.raises(HTTPException) as exc:
+            service.get_endpoint("alias", 44772, resolve_internal=True)
+        assert exc.value.status_code == 404
+        assert cast(dict, exc.value.detail)["code"] == SandboxErrorCodes.K8S_POD_IP_NOT_AVAILABLE
+        live_get.assert_not_called()
+
+        informer._handle_event({"type": "MODIFIED", "object": live_get.return_value})
+        endpoint = service.get_endpoint("alias", 44772, resolve_internal=True)
+        assert endpoint.endpoint == "10.0.0.1:44772"
+        live_get.assert_not_called()
+
+    @pytest.mark.parametrize("status", [403, 500, 503, None], ids=["403", "500", "503", "timeout"])
+    def test_refresh_api_error_is_not_a_missing_endpoint(
+        self, endpoint_runtime: EndpointRuntime, status: int | None
+    ) -> None:
+        service, informer, _, live_get = endpoint_runtime
+        informer._full_resync()
+        live_get.side_effect = ApiException(status=status) if status else TimeoutError("timed out")
+
+        with pytest.raises(HTTPException) as exc:
+            service.get_endpoint("test-id", 22)
+
+        assert exc.value.status_code == 500
+        assert cast(dict, exc.value.detail)["code"] == SandboxErrorCodes.K8S_API_ERROR
+        live_get.assert_called_once()
+
+    def test_ingress_hit_needs_no_live_read(self, endpoint_runtime: EndpointRuntime) -> None:
+        service, informer, _, live_get = endpoint_runtime
+        provider = cast(BatchSandboxProvider | AgentSandboxProvider, service.workload_provider)
+        service.ingress_config = provider.ingress_config = _signed_gateway()
+        informer._full_resync()
+
+        assert service.get_endpoint("test-id", 22).endpoint == "test-id-22.sandbox.example.com"
+        live_get.assert_not_called()
+
+    @pytest.mark.parametrize("tenant", ["owner", "other"])
+    def test_signed_endpoint_checks_cached_owner_without_resolution(
+        self, endpoint_runtime: EndpointRuntime, tenant: str
+    ) -> None:
+        service, informer, pending, live_get = endpoint_runtime
+        # Only the service can sign. The provider has no gateway or ready address.
+        service.ingress_config = _signed_gateway()
+        pending["metadata"]["labels"] = {SANDBOX_TENANT_LABEL: tenant}
+        informer._full_resync()
+        expires = int(time.time()) + 3600
+
+        with patch.object(service.workload_provider, "get_endpoint_info") as resolve:
+            if tenant == "owner":
+                endpoint = service.get_endpoint("test-id", 22, expires=expires)
+                assert endpoint.endpoint.startswith("test-id-22-")
+                assert endpoint.endpoint.endswith(".sandbox.example.com")
+                assert OPEN_SANDBOX_SECURE_ACCESS_HEADER not in (endpoint.headers or {})
+            else:
+                with pytest.raises(HTTPException) as exc:
+                    service.get_endpoint("test-id", 22, expires=expires)
+                assert exc.value.status_code == 404
+                detail = cast(dict, exc.value.detail)
+                assert detail["code"] == SandboxErrorCodes.K8S_SANDBOX_NOT_FOUND
+        resolve.assert_not_called()
+        live_get.assert_not_called()
+
+    def test_source_read_respects_no_informer_start(
+        self, endpoint_runtime: EndpointRuntime
+    ) -> None:
+        service, informer, pending, live_get = endpoint_runtime
+        provider = service.workload_provider
+        namespace = pending["metadata"]["namespace"]
+        informer._full_resync()
+        with patch.object(service.k8s_client, "_get_informer", side_effect=AssertionError("start")):
+            cached, hit = provider.get_workload_with_source(
+                "test-id", namespace, allow_informer_start=False
+            )
+            assert hit and cached == pending
+            live_get.assert_not_called()
+            service.k8s_client._informers.clear()
+            fresh, hit = provider.get_workload_with_source(
+                "test-id", namespace, allow_informer_start=False
+            )
+            assert not hit and fresh["metadata"]["resourceVersion"] == "102"
+            live_get.assert_called_once()
+
+    @pytest.mark.parametrize("endpoint_runtime", ["agent-sandbox"], indirect=True)
+    @pytest.mark.parametrize("name", ["sandbox-1234", "1234"])
+    def test_refresh_uses_matching_agent_name(
+        self, endpoint_runtime: EndpointRuntime, name: str
+    ) -> None:
+        service, informer, pending, live_get = endpoint_runtime
+        pending["metadata"]["name"] = live_get.return_value["metadata"]["name"] = name
+        informer._full_resync()
+        if name == "1234":
+            live_get.side_effect = [ApiException(status=404), live_get.return_value]
+        assert service.get_endpoint("1234", 22, resolve_internal=True).endpoint == "10.0.0.1:22"
+        expected = ["sandbox-1234", "1234"] if name == "1234" else ["sandbox-1234"]
+        assert [call.kwargs["name"] for call in live_get.call_args_list] == expected
+
+    @pytest.mark.parametrize("endpoint_runtime", ["agent-sandbox"], indirect=True)
+    @pytest.mark.parametrize(
+        "old_selector, pod_ips, expected_selectors, expected_host",
+        [
+            (None, [], ["app=current"], "10.0.0.7"),
+            ("app=old", [], ["app=old", "app=current"], "10.0.0.7"),
+            ("app=current", [], ["app=current"], "test-id.test-namespace.svc"),
+            ("app=current", ["10.0.0.1"], ["app=current"], "10.0.0.1"),
+            ("app=old", ["10.0.0.1"], ["app=old"], "10.0.0.1"),
+        ],
+    )
+    def test_agent_external_lookup_lists_each_selector_once(
+        self,
+        endpoint_runtime: EndpointRuntime,
+        old_selector: str | None,
+        pod_ips: list[str],
+        expected_selectors: list[str],
+        expected_host: str,
+    ) -> None:
+        service, informer, pending, live_get = endpoint_runtime
+        pending["status"] = {"selector": old_selector}
+        live_get.return_value["status"].update(selector="app=current", podIPs=pod_ips)
+        informer._full_resync()
+        running = SimpleNamespace(status=SimpleNamespace(phase="Running", pod_ip="10.0.0.7"))
+        with patch.object(service.k8s_client, "list_pods") as pods:
+            pods.side_effect = [[], [running]] if old_selector else [[running]]
+            endpoint = service.get_endpoint("test-id", 22)
+        assert [c.kwargs["label_selector"] for c in pods.call_args_list] == expected_selectors
+        assert endpoint.endpoint == f"{expected_host}:22"
+        assert endpoint.headers == {OPEN_SANDBOX_SECURE_ACCESS_HEADER: "current"}
+        live_get.assert_called_once()
+
+    @pytest.mark.parametrize("endpoint_runtime", ["agent-sandbox"], indirect=True)
+    @pytest.mark.parametrize("allow", [False, True], ids=["deny", "custom-address"])
+    @pytest.mark.parametrize("binding", ["class", "instance"])
+    def test_agent_refresh_respects_custom_resolver(
+        self, endpoint_runtime: EndpointRuntime, allow: bool, binding: str
+    ) -> None:
+        service, informer, pending, live_get = endpoint_runtime
+        pending["status"] = {"selector": "app=current"}
+        live_get.return_value["status"]["selector"] = "app=current"
+        informer._full_resync()
+
+        class CustomAgent(AgentSandboxProvider):
+            def get_endpoint_info(
+                self, workload: dict, port: int, sandbox_id: str
+            ) -> Endpoint | None:
+                if allow and workload["status"].get("serviceFQDN"):
+                    return Endpoint(endpoint=f"custom.internal:{port}")
+                return None
+
+        _install_override(service, CustomAgent(service.k8s_client), binding, "get_endpoint_info")
+        if allow:
+            endpoint = service.get_endpoint("test-id", 22)
+            assert endpoint.endpoint == "custom.internal:22"
+            assert endpoint.headers == {OPEN_SANDBOX_SECURE_ACCESS_HEADER: "current"}
+        else:
+            with pytest.raises(HTTPException) as exc:
+                service.get_endpoint("test-id", 22)
+            assert exc.value.status_code == 404
+            assert cast(dict, exc.value.detail)["code"] == (
+                SandboxErrorCodes.K8S_POD_IP_NOT_AVAILABLE
+            )
+        live_get.assert_called_once()
+
+    @pytest.mark.parametrize("endpoint_runtime", ["agent-sandbox"], indirect=True)
+    def test_agent_running_pod_needs_no_workload_refresh(
+        self, endpoint_runtime: EndpointRuntime
+    ) -> None:
+        service, informer, pending, live_get = endpoint_runtime
+        pending["status"] = {"selector": "app=current"}
+        informer._full_resync()
+        running = SimpleNamespace(status=SimpleNamespace(phase="Running", pod_ip="10.0.0.7"))
+        with patch.object(service.k8s_client, "list_pods", return_value=[running]) as pods:
+            endpoint = service.get_endpoint("test-id", 22)
+        assert endpoint.endpoint == "10.0.0.7:22"
+        pods.assert_called_once()
+        live_get.assert_not_called()
+
+    @pytest.mark.parametrize("endpoint_runtime", ["agent-sandbox"], indirect=True)
+    def test_agent_pending_avoids_duplicate_pod_list(
+        self, endpoint_runtime: EndpointRuntime
+    ) -> None:
+        service, informer, pending, live_get = endpoint_runtime
+        pending["status"] = {"selector": "app=pending"}
+        live_get.return_value = pending
+        informer._full_resync()
+        with patch.object(service.k8s_client, "list_pods", return_value=[]) as pods:
+            with pytest.raises(HTTPException) as exc:
+                service.get_endpoint("test-id", 22)
+        assert exc.value.status_code == 404
+        assert cast(dict, exc.value.detail)["code"] == SandboxErrorCodes.K8S_POD_IP_NOT_AVAILABLE
+        live_get.assert_called_once()
+        pods.assert_called_once()
+
+    @_endpoint_routes
+    def test_legacy_cache_hit_refreshes_the_matched_name(
+        self, endpoint_runtime: EndpointRuntime, internal: bool, port: int, expected: str
+    ) -> None:
+        service, informer, pending, live_get = endpoint_runtime
+        pending["metadata"]["name"] = "sandbox-test-id"
+        informer._full_resync()
+        ready = live_get.return_value
+        ready["metadata"]["name"] = "sandbox-test-id"
+        live_get.side_effect = [ApiException(status=404), ready]
+
+        endpoint = service.get_endpoint("test-id", port, resolve_internal=internal)
+
+        assert endpoint.endpoint == expected
+        assert [call.kwargs["name"] for call in live_get.call_args_list] == [
+            "test-id", "sandbox-test-id"
+        ]
+
+    @_endpoint_routes
+    def test_patch_after_cache_hit_does_not_skip_live_read(
+        self, endpoint_runtime: EndpointRuntime, internal: bool, port: int, expected: str
+    ) -> None:
+        service, informer, _, live_get = endpoint_runtime
+        informer._full_resync()
+        read = informer.get_if_synced
+
+        def read_then_patch(name: str) -> dict | None:
+            cached = read(name)
+            informer.track_write({"metadata": {"name": name, "resourceVersion": "103"}})
+            return cached
+
+        with patch.object(informer, "get_if_synced", side_effect=read_then_patch):
+            endpoint = service.get_endpoint("test-id", port, resolve_internal=internal)
+
+        assert endpoint.endpoint == expected
+        live_get.assert_called_once()
+
+    def test_list_during_live_get_does_not_trigger_another_get(
+        self, endpoint_runtime: EndpointRuntime
+    ) -> None:
+        service, informer, pending, live_get = endpoint_runtime
+
+        def get_during_sync(**kwargs: object) -> dict:
+            informer._full_resync()
+            return pending
+
+        live_get.side_effect = get_during_sync
+        with pytest.raises(HTTPException) as exc:
+            service.get_endpoint("test-id", 22)
+
+        assert exc.value.status_code == 404
+        assert isinstance(exc.value.detail, dict)
+        assert exc.value.detail.get("code") == SandboxErrorCodes.K8S_POD_IP_NOT_AVAILABLE
+        live_get.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "outcome, code",
+        [
+            ("pending", SandboxErrorCodes.K8S_POD_IP_NOT_AVAILABLE),
+            ("uncached", SandboxErrorCodes.K8S_POD_IP_NOT_AVAILABLE),
+            ("deleted", SandboxErrorCodes.K8S_SANDBOX_NOT_FOUND),
+            ("replaced", SandboxErrorCodes.K8S_SANDBOX_NOT_FOUND),
+            ("other-tenant", SandboxErrorCodes.K8S_SANDBOX_NOT_FOUND),
+        ],
+    )
+    def test_endpoint_errors_use_one_live_read(
+        self, endpoint_runtime: EndpointRuntime, outcome: str, code: str
+    ) -> None:
+        service, informer, pending, live_get = endpoint_runtime
+        if outcome != "uncached":
+            informer._full_resync()
+        if outcome in ("pending", "uncached"):
+            live_get.return_value = pending
+        elif outcome == "deleted":
+            live_get.side_effect = ApiException(status=404)
+        elif outcome == "replaced":
+            live_get.return_value["metadata"]["uid"] = "new-uid"
+        else:
+            live_get.return_value["metadata"]["labels"][SANDBOX_TENANT_LABEL] = "other"
+
+        with pytest.raises(HTTPException) as exc:
+            service.get_endpoint("test-id", 22)
+
+        assert exc.value.status_code == 404
+        assert isinstance(exc.value.detail, dict)
+        assert exc.value.detail.get("code") == code
+        live_get.assert_called_once()
+
+
 class TestSharedNamespaceTenantIsolation:
     """Same-namespace tenants must only see sandboxes stamped with their name."""
 
@@ -4332,7 +4796,7 @@ class TestSharedNamespaceTenantIsolation:
 def test_resume_failed_batchsandbox_http_response(
     k8s_service, client, auth_headers, monkeypatch, reason, expected_status
 ):
-    k8s_client = MagicMock()
+    k8s_client = k8s_service.k8s_client
     k8s_client.get_custom_object.return_value = {
         "metadata": {"name": "sbx-001"},
         "status": {

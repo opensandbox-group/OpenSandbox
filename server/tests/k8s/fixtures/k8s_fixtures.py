@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from datetime import datetime, timezone, timedelta
+from functools import partial
 from unittest.mock import MagicMock
 
 import pytest
@@ -21,6 +22,14 @@ from opensandbox_server.api.schema import CreateSandboxRequest, ImageSpec
 from opensandbox_server.config import KubernetesRuntimeConfig
 from opensandbox_server.services.k8s.client import K8sClient
 from opensandbox_server.services.k8s.provider_factory import PROVIDER_TYPE_BATCHSANDBOX
+from opensandbox_server.services.k8s.workload_provider import WorkloadProvider
+
+
+def mock_crd_read_with_source(client: MagicMock) -> MagicMock:
+    """Use the current GET stub unless the test explicitly supplies a cache result."""
+    return MagicMock(
+        wraps=lambda *args, **kwargs: (client.get_custom_object(*args, **kwargs), False)
+    )
 
 
 @pytest.fixture
@@ -34,6 +43,7 @@ def mock_k8s_client():
     client.core_api = mock_core_api
     client.create_custom_object = MagicMock(return_value={"metadata": {"name": "test", "uid": "uid"}})
     client.get_custom_object = MagicMock(return_value=None)
+    client.get_custom_object_with_source = mock_crd_read_with_source(client)
     client.list_custom_objects = MagicMock(return_value=[])
     client.delete_custom_object = MagicMock()
     client.patch_custom_object = MagicMock()
@@ -198,9 +208,13 @@ def k8s_service(k8s_app_config):
          patch('opensandbox_server.services.k8s.kubernetes_service.create_workload_provider') as mock_create_provider:
 
         mock_k8s_client = MagicMock()
+        mock_k8s_client.get_custom_object_with_source = mock_crd_read_with_source(mock_k8s_client)
         mock_k8s_client_cls.return_value = mock_k8s_client
 
         mock_provider = MagicMock()
+        mock_provider.get_workload_with_source = MagicMock(
+            wraps=partial(WorkloadProvider.get_workload_with_source, mock_provider)
+        )
         # Like the base WorkloadProvider: no unschedulable verdict.
         mock_provider.get_unschedulable_status.return_value = None
         mock_create_provider.return_value = mock_provider
