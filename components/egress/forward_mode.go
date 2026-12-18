@@ -556,10 +556,12 @@ func (h *gatewayHealth) run(ctx context.Context, probe func(context.Context) err
 	}
 }
 
-// forwardHTTPHandler serves /healthz and refuses the policy API: forward
-// mode has no local policy, the gateway is the only policy authority.
-// /healthz is 503 while the gateway is unreachable (OSEP-0030 observability).
+// forwardHTTPHandler serves /healthz and refuses the policy and credential
+// vault APIs: forward mode has no local policy or MITM proxy, as the gateway
+// is the only policy authority. /healthz is 503 while the gateway is
+// unreachable (OSEP-0030 observability).
 func forwardHTTPHandler(gatewayErr func() error) http.Handler {
+	token := os.Getenv(constants.EnvEgressToken)
 	mux := http.NewServeMux()
 	health := func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -572,8 +574,70 @@ func forwardHTTPHandler(gatewayErr func() error) http.Handler {
 	}
 	mux.HandleFunc("/healthz", health)
 	registerScanReadiness(mux, health)
-	mux.HandleFunc("/policy", func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "policy API is disabled in egress forward mode", http.StatusConflict)
+	mux.HandleFunc("/policy", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeToken(r, token) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+			http.Error(w, "policy API is disabled in egress forward mode", http.StatusConflict)
+		default:
+			w.Header().Set("Allow", "GET, POST, PUT, PATCH, DELETE")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+	mux.HandleFunc("/credential-vault", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeToken(r, token) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet, http.MethodPost, http.MethodPatch, http.MethodDelete:
+			http.Error(w, "credential vault API is disabled in egress forward mode", http.StatusConflict)
+		default:
+			w.Header().Set("Allow", "GET, POST, PATCH, DELETE")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+	mux.HandleFunc("/credential-vault/", func(w http.ResponseWriter, r *http.Request) {
+		subpath := strings.TrimPrefix(r.URL.Path, "/credential-vault/")
+		switch subpath {
+		case "_active":
+			if r.Method != http.MethodGet {
+				w.Header().Set("Allow", "GET")
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		case "_resolve":
+			if r.Method != http.MethodPost {
+				w.Header().Set("Allow", "POST")
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if !authorizeToken(r, token) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case subpath == "credentials",
+			strings.HasPrefix(subpath, "credentials/") && subpath != "credentials/",
+			subpath == "bindings",
+			strings.HasPrefix(subpath, "bindings/") && subpath != "bindings/":
+			if r.Method != http.MethodGet {
+				w.Header().Set("Allow", "GET")
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			http.Error(w, "credential vault API is disabled in egress forward mode", http.StatusConflict)
+		default:
+			http.Error(w, "not found", http.StatusNotFound)
+		}
 	})
 	return mux
 }

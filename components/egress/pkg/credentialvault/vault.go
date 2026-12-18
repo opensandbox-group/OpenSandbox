@@ -626,6 +626,9 @@ func (v *Store) normalizeCredential(c Credential, revision int64) (record, error
 	if hasControlChar(name) {
 		return record{}, fmt.Errorf("credential name cannot contain control characters")
 	}
+	if strings.ContainsRune(name, '/') {
+		return record{}, fmt.Errorf("credential name cannot contain '/'")
+	}
 	raw := append(json.RawMessage(nil), c.Source...)
 	source, err := v.sources.Create(raw)
 	if err != nil {
@@ -642,6 +645,9 @@ func normalizeBinding(b Binding) (Binding, error) {
 	}
 	if hasControlChar(b.Name) {
 		return Binding{}, fmt.Errorf("binding name cannot contain control characters")
+	}
+	if strings.ContainsRune(b.Name, '/') {
+		return Binding{}, fmt.Errorf("binding name cannot contain '/'")
 	}
 	if err := normalizeMatch(&b.Match); err != nil {
 		return Binding{}, fmt.Errorf("binding %q: %w", b.Name, err)

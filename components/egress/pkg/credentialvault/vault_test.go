@@ -1279,6 +1279,30 @@ func TestCreateRejectsControlCharactersInNamesAndMatchFields(t *testing.T) {
 			want: "credential name cannot contain control characters",
 		},
 		{
+			name: "credential name slash",
+			req: CreateRequest{
+				Credentials: []Credential{{Name: "org/token", Source: validCred.Source}},
+				Bindings: []Binding{{
+					Name:  "api",
+					Match: validBinding.Match,
+					Auth:  Auth{Type: "bearer", Credential: "org/token"},
+				}},
+			},
+			want: "credential name cannot contain '/'",
+		},
+		{
+			name: "binding name slash",
+			req: CreateRequest{
+				Credentials: []Credential{validCred},
+				Bindings: []Binding{{
+					Name:  "org/api",
+					Match: validBinding.Match,
+					Auth:  validBinding.Auth,
+				}},
+			},
+			want: "binding name cannot contain '/'",
+		},
+		{
 			name: "match method control char",
 			req: CreateRequest{
 				Credentials: []Credential{validCred},

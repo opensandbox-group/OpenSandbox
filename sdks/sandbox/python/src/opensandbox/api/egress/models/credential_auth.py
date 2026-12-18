@@ -57,7 +57,12 @@ class CredentialAuth:
                 `basic` the referenced credential contains pre-encoded
                 base64(username:password). Required for `bearer`, `basic`,
                 `apiKey`, and the typeless exchange form; must be absent otherwise.
-            name (str | Unset): Request header name. Required for `apiKey`; must be absent otherwise.
+            name (str | Unset): Request header name. Required for `apiKey`; must be absent
+                otherwise. Reserved transport, framing, and forwarding headers
+                (`Host`, `Content-Length`, `Content-Type`, `Transfer-Encoding`,
+                `Connection`, `Upgrade`, `TE`, `Trailer`, `Proxy-Authorization`,
+                `Proxy-Authenticate`, `Forwarded`, `X-Forwarded-For`,
+                `X-Forwarded-Host`, `X-Forwarded-Proto`) are rejected with `400`.
             headers (list[CustomHeaderEntry] | Unset): Static header set. Required for `customHeaders`; must be absent
                 otherwise.
             body_digest (CredentialAuthBodyDigest | Unset): Optional. Typeless exchange auth only. Resolve after buffering a
