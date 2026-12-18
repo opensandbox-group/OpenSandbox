@@ -130,7 +130,7 @@ func TestIsolationRunBackground_ForegroundStreamFromOlderExecd(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
-		io.WriteString(w, `{"type":"init","text":"run-1","timestamp":1}`+"\n\n")
+		io.WriteString(w, `{"type":"stdout","text":"started","timestamp":1}`+"\n\n")
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()
 	}))
@@ -143,7 +143,8 @@ func TestIsolationRunBackground_ForegroundStreamFromOlderExecd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	run, err := session.RunBackground(ctx, "sleep 60")
-	require.Error(t, err)
+	require.ErrorIs(t, err, errUnexpectedEventStream)
+	require.True(t, strings.Contains(err.Error(), "does not support background runs"), err.Error())
 	require.True(t, run == nil, "RunBackground returned a handle for a foreground stream: %+v", run)
 	require.NoError(t, ctx.Err(), "RunBackground waited for the foreground stream to end")
 }

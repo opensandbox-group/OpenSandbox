@@ -16,6 +16,7 @@ package opensandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -285,6 +286,12 @@ func (e *ExecdClient) IsolatedRunBackground(ctx context.Context, sessionID, code
 	var result IsolatedBackgroundRun
 	path := "/v1/isolated/session/" + url.PathEscape(sessionID) + "/run"
 	err := e.client.doRequest(ctx, http.MethodPost, path, req, &result)
+	if errors.Is(err, errUnexpectedEventStream) {
+		// execd before v1.0.22 ignores the background flag and runs the code in
+		// the foreground, which stops once the stream is closed.
+		return nil, fmt.Errorf("opensandbox: execd does not support background runs (v1.0.22 or later): "+
+			"the code started in the foreground and was cancelled: %w", err)
+	}
 	if err != nil {
 		return nil, err
 	}
