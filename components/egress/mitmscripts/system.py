@@ -766,7 +766,7 @@ def _tls_clienthello_live(live: Any, data: ClientHelloData, *, subject: bool = F
         return
     if not subject:
         if not live.track(result.token, data.context.client):
-            live.registry.release(result.token)
+            live.release_untracked(result.token)
             _terminate_denied_handshake(live, data, subject=False)
 
 

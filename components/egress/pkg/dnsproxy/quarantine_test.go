@@ -15,7 +15,7 @@
 package dnsproxy
 
 import (
-	"github.com/alibaba/opensandbox/egress/pkg/nftables"
+	"github.com/alibaba/opensandbox/egress/pkg/firewall/nftables"
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
 	"net"

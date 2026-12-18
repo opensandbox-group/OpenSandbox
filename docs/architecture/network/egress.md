@@ -64,7 +64,7 @@ In quarantine mode, three filter chains in `inet opensandbox-fast-sandbox` run a
 
 The policy directory stores an atomic `<sandboxUID>.quarantine` marker for each isolated Subject. Startup restores isolation decisions and installs drops for markers with a slot address before replaying bindings. Takeover of a registered owner retires its marker. If the owner has yet to replay, egress persists the isolation decision without an address before releasing the old slot. When the owner registers again, the deny-first transaction isolates its new address and egress records that address in the marker.
 
-With credential-bound interception, the existing Subject worker queues `Suspend` after `Register`, invalidates snapshot acknowledgements and revokes DNS evidence for HTTP connections. Rebinding or replacing the proxy process repeats the sequence. The quarantine event waits for the nftables update and confirmation from the current proxy process and registration. A separate worker handles webhook delivery so other Subjects can proceed. See [Scan Detection and Quarantine](/guides/scan-detection) for configuration and sampling limits.
+With credential-bound interception, the existing Subject worker queues `Suspend` after `Register` and invalidates snapshot acknowledgements. Rebinding or replacing the proxy process repeats the sequence. The quarantine event waits for the nftables update and confirmation from the current proxy process and registration. A separate worker handles webhook delivery so other Subjects can proceed. See [Scan Detection and Quarantine](/guides/scan-detection) for configuration and sampling limits.
 
 ## Service Mesh Compatibility
 

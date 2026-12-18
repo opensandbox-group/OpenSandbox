@@ -23,7 +23,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # tests/ is two levels under repo root: components/egress/tests -> climb 3 levels.
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 
-IMG="opensandbox/egress:local"
+IMG="${IMG:-opensandbox/egress:local}"
 containerName="egress-smoke-dns"
 POLICY_PORT=18080
 POLICY_FILE_HOST="$(mktemp)"
@@ -36,8 +36,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-info "Building image ${IMG}"
-docker build -t "${IMG}" -f "${REPO_ROOT}/components/egress/Dockerfile" "${REPO_ROOT}"
+if [ "${SKIP_BUILD:-0}" != "1" ]; then
+  info "Building image ${IMG}"
+  docker build -t "${IMG}" -f "${REPO_ROOT}/components/egress/Dockerfile" "${REPO_ROOT}"
+fi
 
 info "Writing policy JSON to ${POLICY_FILE_HOST} (default deny; allow *.github.com)"
 printf '%s\n' '{"defaultAction":"deny","egress":[{"action":"allow","target":"*.github.com"}]}' >"${POLICY_FILE_HOST}"

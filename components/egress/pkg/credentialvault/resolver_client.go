@@ -33,6 +33,7 @@ import (
 
 	"golang.org/x/net/http/httpguts"
 
+	"github.com/alibaba/opensandbox/egress/pkg/config"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 )
 
@@ -48,6 +49,11 @@ const (
 	maxResolverRedactionCount = 64
 	// Caps the HTTP response header block itself, not the JSON body.
 	maxResolverResponseHeaderBytes = 8 << 10
+
+	// TCP/HTTPS connection pool bounds per cached resolver endpoint.
+	maxResolverIdleConns    = 64
+	resolverIdleConnTimeout = 90 * time.Second
+	resolverTCPKeepAlive    = 30 * time.Second
 )
 
 // ResolverErrorKind classifies a failed resolve; all kinds are per-request
@@ -191,6 +197,7 @@ func NewResolverClient(options ResolverClientOptions) (ResolverClient, error) {
 				return dialer.DialContext(ctx, "unix", socketPath)
 			},
 		}
+		client.closeAfterRequest = true
 		client.requestURL = (&url.URL{Scheme: "http", Host: "localhost", Path: parsed.resolvePath}).String()
 	} else {
 		if parsed.authority == "" {
@@ -200,10 +207,15 @@ func NewResolverClient(options ResolverClientOptions) (ResolverClient, error) {
 		if audErr != nil {
 			return nil, resolverErrorf(ResolverInvalidRequest, "invalid_tcp_audience")
 		}
+		maxIdle := min(options.MaxConcurrency, maxResolverIdleConns)
+		dialer := &net.Dialer{KeepAlive: resolverTCPKeepAlive}
 		// Proxy stays nil: resolver dials never traverse an outbound proxy.
 		transport = &http.Transport{
-			DisableKeepAlives:      true,
+			DialContext:            dialer.DialContext,
 			ForceAttemptHTTP2:      false,
+			MaxIdleConns:           maxIdle,
+			MaxIdleConnsPerHost:    maxIdle,
+			IdleConnTimeout:        resolverIdleConnTimeout,
 			MaxResponseHeaderBytes: maxResolverResponseHeaderBytes,
 		}
 		if parsed.scheme == "https" {
@@ -220,6 +232,7 @@ func NewResolverClient(options ResolverClientOptions) (ResolverClient, error) {
 	}
 	httpClient.Transport = transport
 	client.http = httpClient
+	client.transport = transport
 	return client, nil
 }
 
@@ -290,7 +303,7 @@ func parseResolverEndpoint(endpoint string) (*parsedResolverEndpoint, error) {
 // ResolverTimeoutFromEnv reads the timeout env (seconds); bad values keep
 // the default.
 func ResolverTimeoutFromEnv() time.Duration {
-	seconds := constants.EnvIntRange(
+	seconds := config.EnvIntRange(
 		constants.EnvCredentialResolverTimeout,
 		constants.DefaultCredentialResolverTimeoutSeconds,
 		1, 120,
@@ -301,7 +314,7 @@ func ResolverTimeoutFromEnv() time.Duration {
 // ResolverMaxConcurrencyFromEnv reads the concurrency env; bad values keep
 // the default.
 func ResolverMaxConcurrencyFromEnv() int {
-	return constants.EnvIntRange(
+	return config.EnvIntRange(
 		constants.EnvCredentialResolverMaxConcurrency,
 		constants.DefaultCredentialResolverMaxConcurrency,
 		1, 1024,
@@ -316,13 +329,21 @@ func NewResolverClientFromEnv(endpoint string) (ResolverClient, error) {
 
 // resolverClient is the UDS/TCP transport; construct via NewResolverClient.
 type resolverClient struct {
-	http         *http.Client
-	requestURL   string
-	hostHeader   string // tcp: endpoint authority; empty for unix (localhost)
-	audience     string // tcp: canonical aud claim; empty for unix
-	credProvider CredentialProvider
-	timeout      time.Duration
-	concurrency  chan struct{}
+	http              *http.Client
+	transport         *http.Transport
+	requestURL        string
+	hostHeader        string // tcp: endpoint authority; empty for unix (localhost)
+	audience          string // tcp: canonical aud claim; empty for unix
+	credProvider      CredentialProvider
+	timeout           time.Duration
+	concurrency       chan struct{}
+	closeAfterRequest bool
+}
+
+func (c *resolverClient) CloseIdleConnections() {
+	if c.transport != nil {
+		c.transport.CloseIdleConnections()
+	}
 }
 
 var _ ResolverClient = (*resolverClient)(nil)
@@ -364,7 +385,9 @@ func (c *resolverClient) Resolve(ctx context.Context, input ResolveInput) (*Reso
 		}
 		request.Header.Set(EgressCredentialHeader, token)
 	}
-	request.Close = true
+	if c.closeAfterRequest {
+		request.Close = true
+	}
 
 	response, err := c.http.Do(request)
 	if err != nil {
@@ -384,6 +407,7 @@ func (c *resolverClient) Resolve(ctx context.Context, input ResolveInput) (*Reso
 		return nil, &ResolverError{Kind: ResolverRejected, Status: response.StatusCode}
 	}
 	if mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type")); err != nil || mediaType != "application/json" {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxResolverResponseHeaderBytes))
 		return nil, resolverErrorf(ResolverInvalidResponse, "content_type_not_json")
 	}
 

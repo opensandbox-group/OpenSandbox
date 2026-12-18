@@ -26,7 +26,7 @@ import (
 	"testing"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
-	"github.com/alibaba/opensandbox/egress/pkg/mitmpassthrough"
+	"github.com/alibaba/opensandbox/egress/pkg/mitm/passthrough"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/stretchr/testify/require"
 )
@@ -858,7 +858,7 @@ func TestCredentialVaultLiveRevisionRuntimeExchangeAdmission(t *testing.T) {
 		for _, timeout := range []string{"5", "", "invalid", "not injected"} {
 			t.Run(operation+"/timeout="+timeout, func(t *testing.T) {
 				t.Setenv(constants.EnvCredentialResolverTimeout, timeout)
-				store := NewLiveStore(nil, func() bool { return true }, mitmpassthrough.Config{})
+				store := NewLiveStore(nil, func() bool { return true }, passthrough.Config{})
 				config, configErr := ResolverConfigFromEnv()
 				if timeout == "invalid" {
 					require.Error(t, configErr)
@@ -912,7 +912,7 @@ func TestCredentialVaultLiveRevisionRuntimeExchangeAdmission(t *testing.T) {
 		}
 	}
 	t.Run("static passthrough conflict", func(t *testing.T) {
-		config, err := mitmpassthrough.Parse(`["api.internal.example.com"]`, true)
+		config, err := passthrough.Parse(`["api.internal.example.com"]`, true)
 		require.NoError(t, err)
 		store := NewLiveStore(nil, func() bool { return true }, config)
 		store.SetResolverConfig(ResolverConfig{TimeoutConfigured: true})
@@ -924,7 +924,7 @@ func TestCredentialVaultLiveRevisionRuntimeExchangeAdmission(t *testing.T) {
 		require.ErrorIs(t, err, ErrNotFound)
 	})
 	t.Run("inline without resolver", func(t *testing.T) {
-		store := NewLiveStore(nil, func() bool { return true }, mitmpassthrough.Config{})
+		store := NewLiveStore(nil, func() bool { return true }, passthrough.Config{})
 		pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"code.example.com"}]}`)
 		_, err := store.Create(testCredentialVaultRequest(), pol)
 		require.NoError(t, err)
@@ -1279,6 +1279,42 @@ func TestCreateRejectsControlCharactersInNamesAndMatchFields(t *testing.T) {
 			want: "credential name cannot contain control characters",
 		},
 		{
+			name: "credential name slash",
+			req: CreateRequest{
+				Credentials: []Credential{{Name: "org/token", Source: validCred.Source}},
+				Bindings: []Binding{{
+					Name:  "api",
+					Match: validBinding.Match,
+					Auth:  Auth{Type: "bearer", Credential: "org/token"},
+				}},
+			},
+			want: "credential name cannot contain '/'",
+		},
+		{
+			name: "binding name slash",
+			req: CreateRequest{
+				Credentials: []Credential{validCred},
+				Bindings: []Binding{{
+					Name:  "org/api",
+					Match: validBinding.Match,
+					Auth:  validBinding.Auth,
+				}},
+			},
+			want: "binding name cannot contain '/'",
+		},
+		{
+			name: "binding host invalid punycode",
+			req: CreateRequest{
+				Credentials: []Credential{validCred},
+				Bindings: []Binding{{
+					Name:  "api",
+					Match: Match{Hosts: []string{"xn--.example.com"}},
+					Auth:  validBinding.Auth,
+				}},
+			},
+			want: "must be an FQDN",
+		},
+		{
 			name: "match method control char",
 			req: CreateRequest{
 				Credentials: []Credential{validCred},
@@ -1380,4 +1416,70 @@ func TestCredentialVaultDefenseInDepthControlsAndDeadCombinations(t *testing.T) 
 		},
 	}, pol)
 	require.ErrorContains(t, err, "combine bodyDigest exchange auth with body substitution")
+}
+
+func TestCreateNormalizesIDNABindingHostsAgainstUnicodePolicy(t *testing.T) {
+	store := NewStore(nil, nil)
+
+	pol, err := policy.ParsePolicy(`{
+		"defaultAction":"deny",
+		"egress":[
+			{"action":"allow","target":"bücher.example"},
+			{"action":"allow","target":"*.例子.测试"},
+			{"action":"allow","target":"İ.example.com"},
+			{"action":"allow","target":"FAẞ.de"}
+		]
+	}`)
+	require.NoError(t, err)
+
+	state, err := store.Create(CreateRequest{
+		Credentials: []Credential{{
+			Name:   "tok",
+			Source: mustMarshal(map[string]string{"type": "inline", "value": "secret-val"}),
+		}},
+		Bindings: []Binding{{
+			Name:  "intl",
+			Match: Match{Hosts: []string{"BÜCHER.example.", "*.例子.测试", "İ.example.com", "FAẞ.de"}},
+			Auth:  Auth{Type: "bearer", Credential: "tok"},
+		}},
+	}, pol)
+	require.NoError(t, err)
+	require.Len(t, state.Bindings, 1)
+	require.Equal(t, []string{
+		"xn--bcher-kva.example",
+		"*.xn--fsqu00a.xn--0zwm56d",
+		"xn--i-9bb.example.com",
+		"fass.de",
+	}, state.Bindings[0].Match.Hosts)
+}
+
+func TestCreateRejectsUTS46CaseFoldedIDNAHostDeniedByPolicy(t *testing.T) {
+	store := NewStore(nil, nil)
+
+	// Under UTS #46, 'İ' (U+0130) maps to 'i' + U+0307 -> xn--i-9bb, NOT ASCII 'i'.
+	// Pre-lowercasing UTF-8 before ToASCII would mis-map "İ.example.com" to
+	// "i.example.com" and bypass the deny rule under defaultAction=allow.
+	pol, err := policy.ParsePolicy(`{
+		"defaultAction":"allow",
+		"egress":[
+			{"action":"deny","target":"İ.example.com"},
+			{"action":"deny","target":"*.FAẞ.de"}
+		]
+	}`)
+	require.NoError(t, err)
+
+	for _, deniedHost := range []string{"İ.example.com", "*.FAẞ.de", "XN--.EXAMPLE.COM"} {
+		_, err := store.Create(CreateRequest{
+			Credentials: []Credential{{
+				Name:   "tok",
+				Source: mustMarshal(map[string]string{"type": "inline", "value": "secret-val"}),
+			}},
+			Bindings: []Binding{{
+				Name:  "denied",
+				Match: Match{Hosts: []string{deniedHost}},
+				Auth:  Auth{Type: "bearer", Credential: "tok"},
+			}},
+		}, pol)
+		require.Error(t, err, "host %q must be rejected", deniedHost)
+	}
 }
