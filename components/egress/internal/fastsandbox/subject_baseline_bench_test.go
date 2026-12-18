@@ -217,7 +217,7 @@ func subjectBenchLaunch(tb testing.TB, n int) (*subjectBenchChild, mitmproxy.Sub
 		tb.Fatal(err)
 	}
 	h := mitmproxy.SubjectRevisionIPCConfig{SocketPath: filepath.Join(tb.TempDir(), "subject.sock"), SessionToken: token, ControlGeneration: "subject-benchmark", MaxSnapshotBytes: 262144, TLSAdmission: true}
-	cmd := exec.Command("python3", "tests/bench_subject_revision.py", "--ipc")
+	cmd := exec.Command("python3", "../../tests/bench_subject_revision.py", "--ipc")
 	cmd.Stderr = os.Stderr
 	input, err := cmd.StdinPipe()
 	if err != nil {
