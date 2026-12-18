@@ -571,21 +571,6 @@ func (s *fastSandboxPolicyServer) persistVaultCandidate(
 	return nil
 }
 
-// persistVaultCandidateLocked runs the commit protocol for callers that still
-// hold s.mu across the transaction.
-func (s *fastSandboxPolicyServer) persistVaultCandidateLocked(
-	subj subject.Subject,
-	persist func(vaultFileStore) (policy.FileMutationState, error),
-	apply func() error,
-) error {
-	if err := s.persistVaultCandidate(s.vaultFiles, subj, persist, apply); err != nil {
-		return err
-	}
-	// Durable AND applied: a degraded vault recovers here.
-	s.clearVaultDegradedLocked(subj)
-	return nil
-}
-
 // restoreVaultFile reinstates the previous image and requires the machinery
 // to confirm durable completion.
 func restoreVaultFile(fs vaultFileStore, before *policy.PolicyFileSnapshot) error {

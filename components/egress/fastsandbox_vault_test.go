@@ -506,15 +506,15 @@ func TestLogVaultCommittedFormattingAndStateRevision(t *testing.T) {
 		},
 	}
 	subj := subject.FromSandboxUID("uid-42")
-	logVaultCommitted(subj, "replace", state, 7)
-	logVaultCommitted(subj, "delete", credentialvault.State{}, 8)
+	logVaultCommitted(subj, "replace", state)
+	logVaultCommitted(subj, "delete", credentialvault.State{})
 
 	require.NoError(t, log.Logger.Sync())
 	raw, err := os.ReadFile(logPath)
 	require.NoError(t, err)
 	logs := string(raw)
-	require.Contains(t, logs, "subject s-uid-42: vault committed (action=replace, revision=2, stateRevision=7, credentials=[ait-exchange:exchange, app-cred:inline], bindings=[ait-exchange(*.example.com/*), app-cred(hosts=api.example.com,git.example.com paths=/v1/*,/v2/*)])")
-	require.Contains(t, logs, "subject s-uid-42: vault committed (action=delete, stateRevision=8)")
+	require.Contains(t, logs, "subject s-uid-42: vault committed (action=replace, revision=2, credentials=[ait-exchange:exchange, app-cred:inline], bindings=[ait-exchange(*.example.com/*), app-cred(hosts=api.example.com,git.example.com paths=/v1/*,/v2/*)])")
+	require.Contains(t, logs, "subject s-uid-42: vault committed (action=delete)")
 
 	// Defense-in-depth: control characters in metadata never split audit log lines.
 	require.Equal(t, `bad\nline\r\x1b[31m`, sanitizeAuditValue("bad\nline\r\x1b[31m"))

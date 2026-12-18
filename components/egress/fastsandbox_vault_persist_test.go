@@ -358,15 +358,14 @@ func TestVaultPersistApplyFailureRollsBackFile(t *testing.T) {
 	// both sides), no latch (the restore is confirmed).
 	f := h.fileFor(vaultTestUID)
 	srv := h.srv
-	srv.mu.Lock()
-	err := srv.persistVaultCandidateLocked(
+	err := srv.persistVaultCandidate(
+		srv.vaultFiles,
 		subject.FromSandboxUID(vaultTestUID),
 		func(fs vaultFileStore) (policy.FileMutationState, error) {
 			return fs.SaveRaw([]byte(`{"v":1,"incarnation":"x","revision":9,"vault":{}}` + "\n"))
 		},
 		func() error { return errors.New("apply boom") },
 	)
-	srv.mu.Unlock()
 	require.Error(t, err)
 
 	assert.Equal(t, 1, f.restoreCalls)
@@ -376,15 +375,14 @@ func TestVaultPersistApplyFailureRollsBackFile(t *testing.T) {
 
 	// An inconclusive restore after a failed apply latches recovery.
 	f.restoreErr = errors.New("restore EIO")
-	srv.mu.Lock()
-	err = srv.persistVaultCandidateLocked(
+	err = srv.persistVaultCandidate(
+		srv.vaultFiles,
 		subject.FromSandboxUID(vaultTestUID),
 		func(fs vaultFileStore) (policy.FileMutationState, error) {
 			return fs.SaveRaw([]byte(`{"v":1,"incarnation":"x","revision":9,"vault":{}}` + "\n"))
 		},
 		func() error { return errors.New("apply boom") },
 	)
-	srv.mu.Unlock()
 	require.Error(t, err)
 	assert.True(t, srv.vaultRecoveryActive())
 }

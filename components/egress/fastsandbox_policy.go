@@ -270,7 +270,7 @@ func (s *fastSandboxPolicyServer) handlePolicyRelayWrite(w http.ResponseWriter, 
 	// The decision must be commit-atomic or two racing replaces could land
 	// the same revision. Enforcement in the apply closures never runs
 	// under s.mu (it takes the registry write lock). The returned response
-	// callback runs after releasing the commit stripe (and v2 owner stripe)
+	// callback runs after releasing the commit stripe
 	// so credential-bound ACK waits never hold commit locks.
 	unlockCommit := s.lockSubjectCommit(subj)
 	defer unlockCommit()

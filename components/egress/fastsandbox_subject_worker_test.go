@@ -214,7 +214,6 @@ func TestFastSandboxSubjectDrainPurgeFailureDefersUnload(t *testing.T) {
 					entry := s.vaults[subj]
 					entry.vaultStateUnknown = true
 					s.vaults[subj] = entry
-					s.markSubjectVaultUnknownLocked(subj, old)
 					s.mu.Unlock()
 				}
 				return fs, err
@@ -246,9 +245,6 @@ func TestFastSandboxSubjectDrainPurgeFailureDefersUnload(t *testing.T) {
 				}
 				require.Zero(t, queued, "no compensating Register or lifecycle oscillation")
 			}
-			if !reset {
-				require.Contains(t, s.subjectLifecycleDegraded(), "vault_state_unknown")
-			}
 			// Both reset retries keep the same child. Replacing it could hide a
 			// stale receiver target; only the non-reset control also checks replay.
 			if !reset {
@@ -276,7 +272,6 @@ func TestFastSandboxSubjectDrainPurgeFailureDefersUnload(t *testing.T) {
 			}
 			waitLifecycleIdle(t, s, h, sequence)
 			require.NotContains(t, s.subjectLifecycleDegraded(), "subject_conflict")
-			require.NotContains(t, s.subjectLifecycleDegraded(), "vault_state_unknown")
 		})
 	}
 }

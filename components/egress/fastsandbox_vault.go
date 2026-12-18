@@ -263,7 +263,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 				}
 			}
 			s.clearVaultDegradedLocked(subj)
-			logVaultCommitted(subj, vaultMutationAction(r.Method, created), state, 0)
+			logVaultCommitted(subj, vaultMutationAction(r.Method, created), state)
 			return s.vaultWriteResponseLocked(w, r, subj, fence, func() { writeVaultRelayWriteResponse(w, r, state, created) })
 		}
 
@@ -329,9 +329,9 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 			return func() { http.Error(w, "vault persistence failure", status) }
 		}
 		if r.Method == http.MethodDelete {
-			logVaultCommitted(subj, "delete", credentialvault.State{}, 0)
+			logVaultCommitted(subj, "delete", credentialvault.State{})
 		} else {
-			logVaultCommitted(subj, vaultMutationAction(r.Method, created), state, 0)
+			logVaultCommitted(subj, vaultMutationAction(r.Method, created), state)
 		}
 		return resp
 	}()
@@ -413,13 +413,9 @@ func vaultMutationAction(method string, created bool) string {
 // logVaultCommitted emits a sanitized INFO audit log after a vault mutation
 // commits. Only sanitized metadata (names, source types, hosts/paths, revisions)
 // is logged; credential values never appear.
-func logVaultCommitted(subj subject.Subject, action string, state credentialvault.State, stateRevision uint64) {
+func logVaultCommitted(subj subject.Subject, action string, state credentialvault.State) {
 	if action == "delete" {
-		if stateRevision > 0 {
-			log.Infof("subject %s: vault committed (action=delete, stateRevision=%d)", subj, stateRevision)
-		} else {
-			log.Infof("subject %s: vault committed (action=delete)", subj)
-		}
+		log.Infof("subject %s: vault committed (action=delete)", subj)
 		return
 	}
 	creds := make([]string, 0, len(state.Credentials))
@@ -429,11 +425,6 @@ func logVaultCommitted(subj subject.Subject, action string, state credentialvaul
 	bindings := make([]string, 0, len(state.Bindings))
 	for _, b := range state.Bindings {
 		bindings = append(bindings, formatVaultBindingSummary(b))
-	}
-	if stateRevision > 0 {
-		log.Infof("subject %s: vault committed (action=%s, revision=%d, stateRevision=%d, credentials=[%s], bindings=[%s])",
-			subj, action, state.Revision, stateRevision, strings.Join(creds, ", "), strings.Join(bindings, ", "))
-		return
 	}
 	log.Infof("subject %s: vault committed (action=%s, revision=%d, credentials=[%s], bindings=[%s])",
 		subj, action, state.Revision, strings.Join(creds, ", "), strings.Join(bindings, ", "))
