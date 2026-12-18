@@ -91,8 +91,8 @@ class RetryInterceptor
                     throw IOException("call cancelled")
                 }
                 val elapsedBefore = Duration.ofNanos(nanoTime() - start)
-                // Bail out before dispatching if the wall-clock budget is already
-                // gone; surface a timeout mapped to SandboxTimeoutException.
+                // The caller's overall deadline takes precedence if both budgets
+                // expire during the same wait.
                 policy.overallDeadline?.let { deadline ->
                     val remaining = deadline.minus(elapsedBefore)
                     if (remaining <= Duration.ZERO) {
@@ -194,11 +194,9 @@ class RetryInterceptor
                             responseBody = rawBody,
                         )
                     }
-                    // Clamp the wake sleep to the remaining generic
-                    // overallDeadline exactly like the regular path, so a long
-                    // Retry-After cannot push the request past the caller
-                    // budget and surface as a generic deadline error instead
-                    // of the typed wake exception.
+                    // A marked wake may spend the last of its budget waiting.
+                    // The pre-dispatch check then reports the timeout without
+                    // another request. The caller's deadline also caps this wait.
                     var sleepFor = retryAfter
                     policy.overallDeadline?.let { deadline ->
                         val remaining = deadline.minus(elapsedNow)
@@ -286,8 +284,8 @@ class RetryInterceptor
                     }
                 }
 
-                // Once a wake cycle starts, ordinary retries share its remaining time.
-                // Keep the response readable and do not announce a retry we cannot send.
+                // An ordinary retry must leave time to dispatch. If the wait
+                // would use it all, preserve the readable response or I/O error.
                 if (wakeAttemptsUsed > 0 && wakeDeadline != null && sleepFor >= wakeDeadline.minus(elapsedAfter)) {
                     if (exception != null) throw exception
                     return response!!

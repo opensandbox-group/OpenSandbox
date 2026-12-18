@@ -369,10 +369,11 @@ class WakeRetryInterceptorTest {
 
     private fun timedClient(
         deadline: Duration?,
+        overallDeadline: Duration? = null,
         advance: (Duration) -> Duration = { it },
     ): OkHttpClient {
         var now = 0L
-        val policy = RetryPolicy(wakeOverallDeadline = deadline)
+        val policy = RetryPolicy(wakeOverallDeadline = deadline, overallDeadline = overallDeadline)
         val retry = RetryInterceptor(policy, sleeper = { now += advance(it).toNanos() })
         return OkHttpClient.Builder()
             .retryOnConnectionFailure(false)
@@ -405,6 +406,35 @@ class WakeRetryInterceptorTest {
 
         assertThrows(RetryDeadlineExceededException::class.java) { client.newCall(request).execute().close() }
         assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun `a marked wait can use the last second but cannot dispatch at the wake deadline`() {
+        server.enqueue(marked("X-Request-ID" to "wake-id"))
+        server.enqueue(MockResponse().setResponseCode(200))
+        val deadline = Duration.ofSeconds(1)
+        val client = timedClient(deadline)
+
+        val failure =
+            assertThrows(SandboxWakeTimeoutException::class.java) {
+                post(client, "x".toRequestBody()).close()
+            }
+        assertEquals(deadline, failure.waited)
+        assertEquals("wake-id", failure.requestId)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun `overall deadline takes precedence when both deadlines expire during a wake wait`() {
+        server.enqueue(marked())
+        server.enqueue(MockResponse().setResponseCode(200))
+        val deadline = Duration.ofSeconds(1)
+        val client = timedClient(deadline, overallDeadline = deadline)
+
+        assertThrows(RetryDeadlineExceededException::class.java) {
+            post(client, "x".toRequestBody()).close()
+        }
+        assertEquals(1, server.requestCount)
     }
 
     @Test
