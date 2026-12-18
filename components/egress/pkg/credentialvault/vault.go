@@ -41,6 +41,7 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/mitmpassthrough"
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
+	"golang.org/x/net/http/httpguts"
 )
 
 const (
@@ -648,6 +649,9 @@ func normalizeBinding(b Binding) (Binding, error) {
 	if err := normalizeAuth(&b.Auth); err != nil {
 		return Binding{}, fmt.Errorf("binding %q: %w", b.Name, err)
 	}
+	if b.Auth.Type == "" && slices.Contains(b.Match.Schemes, "http") {
+		return Binding{}, fmt.Errorf("binding %q: typeless exchange auth only supports https scheme", b.Name)
+	}
 	return b, nil
 }
 
@@ -925,31 +929,45 @@ func renderInjectionHeaders(ctx context.Context, auth Auth, credentials map[stri
 			return nil, nil, err
 		}
 		rendered := "Bearer " + value
+		if !httpguts.ValidHeaderFieldValue(rendered) {
+			return nil, nil, fmt.Errorf("bearer credential contains invalid HTTP header characters")
+		}
 		headers = append(headers, InjectionHeader{Name: "Authorization", Value: rendered})
-		redactions = append(redactions, value, rendered)
+		redactions = append(redactions, substitutionRedactionVariants(value)...)
+		redactions = append(redactions, substitutionRedactionVariants(rendered)...)
 	case "basic":
 		value, err := resolveCredentialValue(ctx, auth.Credential, credentials)
 		if err != nil {
 			return nil, nil, err
 		}
 		rendered := "Basic " + value
+		if !httpguts.ValidHeaderFieldValue(rendered) {
+			return nil, nil, fmt.Errorf("basic credential contains invalid HTTP header characters")
+		}
 		headers = append(headers, InjectionHeader{Name: "Authorization", Value: rendered})
-		redactions = append(redactions, value, rendered)
+		redactions = append(redactions, substitutionRedactionVariants(value)...)
+		redactions = append(redactions, substitutionRedactionVariants(rendered)...)
 	case "apiKey":
 		value, err := resolveCredentialValue(ctx, auth.Credential, credentials)
 		if err != nil {
 			return nil, nil, err
 		}
+		if !httpguts.ValidHeaderFieldValue(value) {
+			return nil, nil, fmt.Errorf("apiKey credential contains invalid HTTP header characters")
+		}
 		headers = append(headers, InjectionHeader{Name: auth.Name, Value: value})
-		redactions = append(redactions, value)
+		redactions = append(redactions, substitutionRedactionVariants(value)...)
 	case "customHeaders":
 		for _, h := range auth.Headers {
 			value, err := resolveCredentialValue(ctx, h.Credential, credentials)
 			if err != nil {
 				return nil, nil, err
 			}
+			if !httpguts.ValidHeaderFieldValue(value) {
+				return nil, nil, fmt.Errorf("custom header %q credential contains invalid HTTP header characters", h.Name)
+			}
 			headers = append(headers, InjectionHeader{Name: h.Name, Value: value})
-			redactions = append(redactions, value)
+			redactions = append(redactions, substitutionRedactionVariants(value)...)
 		}
 	case "passthrough":
 	case "":
@@ -1476,6 +1494,12 @@ func bindingPairConflict(a, b Binding) error {
 
 	aSurfaces := bindingSubstitutionSurfaces(a.Auth)
 	bSurfaces := bindingSubstitutionSurfaces(b.Auth)
+	if _, bHasBodySub := bSurfaces["body"]; a.Auth.Type == "" && a.Auth.BodyDigest == "sha256" && bHasBodySub {
+		return fmt.Errorf("bindings %q and %q can match the same request and combine bodyDigest exchange auth with body substitution", a.Name, b.Name)
+	}
+	if _, aHasBodySub := aSurfaces["body"]; b.Auth.Type == "" && b.Auth.BodyDigest == "sha256" && aHasBodySub {
+		return fmt.Errorf("bindings %q and %q can match the same request and combine bodyDigest exchange auth with body substitution", a.Name, b.Name)
+	}
 	surfaceKeys := make([]string, 0, len(aSurfaces))
 	for surface := range aSurfaces {
 		surfaceKeys = append(surfaceKeys, surface)

@@ -307,6 +307,7 @@ func Launch(cfg Config) (*Running, error) {
 	cmd.Stderr = mitmIn
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Credential: &syscall.Credential{Uid: uid, Gid: gid},
+		Setpgid:    true,
 	}
 	// HOME determines mitm's confdir (~/.mitmproxy) which holds both the CA
 	// and the baked-in config.yaml.
@@ -409,10 +410,12 @@ func buildMitmdumpArgs(cfg Config) []string {
 }
 
 func buildMitmdumpEnv(base []string, home string, revisionIPC *RevisionIPCConfig) []string {
-	blocked := make(map[string]struct{}, len(revisionIPCEnvNames))
+	blocked := make(map[string]struct{}, len(revisionIPCEnvNames)+1)
 	for _, name := range revisionIPCEnvNames {
 		blocked[name] = struct{}{}
 	}
+	// Control-plane API authentication token is never needed by the unprivileged mitmproxy child.
+	blocked[constants.EnvEgressToken] = struct{}{}
 	env := make([]string, 0, len(base)+1+len(revisionIPCEnvNames))
 	for _, value := range base {
 		name, _, found := strings.Cut(value, "=")
