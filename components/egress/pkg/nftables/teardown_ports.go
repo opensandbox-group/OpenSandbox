@@ -27,7 +27,11 @@ func teardownSelectorFor(target string) teardownSelector {
 		return teardownSelector{literal: ip, prefix: netip.PrefixFrom(ip, ip.BitLen())}
 	}
 	prefix, _ := netip.ParsePrefix(target)
-	return teardownSelector{prefix: prefix.Masked()}
+	prefix = prefix.Masked()
+	if prefix.IsValid() && prefix.Addr().Is4In6() {
+		prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+	}
+	return teardownSelector{prefix: prefix}
 }
 
 // An omitted (wildcard) target is handled by the caller. An invalid or

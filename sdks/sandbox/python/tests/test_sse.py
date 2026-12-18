@@ -171,9 +171,8 @@ def test_normalizer_buffering_scales_linearly(legacy: bool) -> None:
         elapsed = process_time() - start
         # Also check that incremental scanning preserves all buffered bytes.
         suffix = b'"}\n\n' if legacy else b'{"text":"done"}\n\n'
-        assert normalizer.decode(suffix) == [
-            b"data: " + prefix + piece * chunks + suffix
-        ]
+        expected_body = (prefix + piece * chunks + suffix) if legacy else suffix
+        assert normalizer.decode(suffix) == [b"data: " + expected_body]
         assert normalizer.flush() == []
         return elapsed
 
@@ -213,6 +212,17 @@ def test_normalizer_detects_format_after_chunked_whitespace(legacy: bool) -> Non
         assert normalizer.decode(bytes([byte])) == []
 
     event = b'{}\n\n' if legacy else b'data: hello\n\n'
-    prefix = b"data: " if legacy else b""
-    assert normalizer.decode(event) == [prefix + whitespace + event]
+    expected = [b"data: " + event] if legacy else [whitespace + event]
+    assert normalizer.decode(event) == expected
     assert normalizer.flush() == []
+
+
+def test_iter_sse_events_parses_legacy_json_with_leading_newlines() -> None:
+    response = httpx.Response(
+        200,
+        headers={"Content-Type": "text/event-stream"},
+        content=b'\r\n\n{"type":"init","text":"id-1"}\n\n',
+        request=httpx.Request("POST", "http://localhost/command"),
+    )
+    events = list(iter_sse_events(response))
+    assert [e.data for e in events] == ['{"type":"init","text":"id-1"}']

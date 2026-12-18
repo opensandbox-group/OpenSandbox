@@ -65,14 +65,14 @@ type Proxy struct {
 	shutdownOnce            sync.Once
 
 	// When set, called synchronously for allowed A/AAAA answers; an installation error fails the DNS reply.
-	onResolved func(domain string, ips []nftables.ResolvedIP) error
+	onResolved atomic.Pointer[func(domain string, ips []nftables.ResolvedIP) error]
 
 	// infraDomains maps normalized infra FQDNs to their resolved-IP callback.
 	// These names resolve without sandbox policy evaluation and bypass
 	// onResolved, so their IPs never land in the sandbox allow sets.
 	infraDomains map[string]func(domain string, ips []nftables.ResolvedIP)
 	// Optional: async fan-out for denied lookups (e.g. webhook).
-	blockedBroadcaster *events.Broadcaster
+	blockedBroadcaster atomic.Pointer[events.Broadcaster]
 
 	// queryPolicySelector, when set, resolves the per-query policy (and
 	// per-query resolved-IP callback) from the client's source address. This
@@ -171,6 +171,7 @@ func (p *Proxy) Start(ctx context.Context) error {
 	for i := 0; i < len(p.servers); i++ {
 		select {
 		case err := <-errCh:
+			_ = p.Shutdown()
 			return fmt.Errorf("dns proxy failed: %w", err)
 		case <-readyCh:
 		}
@@ -249,8 +250,16 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
-	if len(r.Question) == 0 {
-		p.writeReply(w, r, new(dns.Msg), telemetry.DNSReplyStageMalformed)
+	if r.Opcode != dns.OpcodeQuery {
+		resp := new(dns.Msg)
+		resp.SetRcode(r, dns.RcodeNotImplemented)
+		p.writeReply(w, r, resp, telemetry.DNSReplyStageMalformed)
+		return
+	}
+	if len(r.Question) != 1 {
+		resp := new(dns.Msg)
+		resp.SetRcodeFormatError(r)
+		p.writeReply(w, r, resp, telemetry.DNSReplyStageMalformed)
 		return
 	}
 	q := r.Question[0]
@@ -271,7 +280,7 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 	}
 
 	policyToEval := p.currentPolicy()
-	notifyResolved := p.onResolved
+	notifyResolved := p.loadOnResolved()
 	var origins *HTTPOrigins
 	if sel := p.queryPolicySelector; sel != nil {
 		qp, denyReason := sel(requestRemoteAddr(w))
@@ -295,7 +304,7 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		origins = qp.HTTPOrigins
 		notifyResolved = qp.OnResolved
 		if notifyResolved == nil {
-			notifyResolved = p.onResolved
+			notifyResolved = p.loadOnResolved()
 		}
 	}
 	if policyToEval != nil && policyToEval.Evaluate(domain) == policy.ActionDeny {
@@ -340,7 +349,9 @@ func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host s
 		telemetry.RecordDNSForward(elapsed)
 	}
 	var received time.Time
-	if origins != nil && host != sandboxHostLocalDomain {
+	if host == sandboxHostLocalDomain {
+		origins = nil
+	} else if origins != nil {
 		received = origins.now()
 	}
 	if err := p.maybeNotifyResolvedWith(domain, resp, notify); err != nil {
@@ -362,7 +373,7 @@ func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host s
 }
 
 func (p *Proxy) writeForwardedReply(w dns.ResponseWriter, r, resp *dns.Msg, origins *HTTPOrigins, received time.Time) {
-	if received.IsZero() {
+	if origins == nil {
 		p.writeReply(w, r, resp, telemetry.DNSReplyStageAnswer)
 		return
 	}
@@ -464,6 +475,16 @@ func (p *Proxy) writeReply(w dns.ResponseWriter, r *dns.Msg, resp *dns.Msg, stag
 
 // requestRemoteAddr extracts the client IP from a DNS response writer.
 func requestRemoteAddr(w dns.ResponseWriter) netip.Addr {
+	switch addr := w.RemoteAddr().(type) {
+	case *net.UDPAddr:
+		if ip, ok := netip.AddrFromSlice(addr.IP); ok {
+			return ip.Unmap()
+		}
+	case *net.TCPAddr:
+		if ip, ok := netip.AddrFromSlice(addr.IP); ok {
+			return ip.Unmap()
+		}
+	}
 	host, _, err := net.SplitHostPort(w.RemoteAddr().String())
 	if err != nil {
 		host = w.RemoteAddr().String()
@@ -531,7 +552,7 @@ func (p *Proxy) maybeNotifyResolvedWith(domain string, resp *dns.Msg, fn func(st
 
 // maybeNotifyResolved calls the proxy-wide resolved callback.
 func (p *Proxy) maybeNotifyResolved(domain string, resp *dns.Msg) error {
-	return p.maybeNotifyResolvedWith(domain, resp, p.onResolved)
+	return p.maybeNotifyResolvedWith(domain, resp, p.loadOnResolved())
 }
 
 // forward returns the response, or the bounded failure reason (a telemetry.DNSFailure*
@@ -791,16 +812,28 @@ func (p *Proxy) SetRefusedFinal(final bool) {
 // SetOnResolved registers the dns+nft path (nil in dns-only). Invoked on the same
 // goroutine as serveDNS, before WriteMsg; an error returns SERVFAIL instead of addresses.
 func (p *Proxy) SetOnResolved(fn func(domain string, ips []nftables.ResolvedIP) error) {
-	p.onResolved = fn
+	if fn == nil {
+		p.onResolved.Store(nil)
+		return
+	}
+	p.onResolved.Store(&fn)
+}
+
+func (p *Proxy) loadOnResolved() func(domain string, ips []nftables.ResolvedIP) error {
+	if ptr := p.onResolved.Load(); ptr != nil {
+		return *ptr
+	}
+	return nil
 }
 
 // SetBlockedBroadcaster wires the optional publisher for policy-denied lookups.
 func (p *Proxy) SetBlockedBroadcaster(b *events.Broadcaster) {
-	p.blockedBroadcaster = b
+	p.blockedBroadcaster.Store(b)
 }
 
 func (p *Proxy) publishBlocked(domain string) {
-	if p.blockedBroadcaster == nil {
+	b := p.blockedBroadcaster.Load()
+	if b == nil {
 		return
 	}
 	normalized := strings.ToLower(strings.TrimSuffix(domain, "."))
@@ -808,7 +841,7 @@ func (p *Proxy) publishBlocked(domain string) {
 		return
 	}
 
-	p.blockedBroadcaster.Publish(events.BlockedEvent{
+	b.Publish(events.BlockedEvent{
 		Hostname:  normalized,
 		Timestamp: time.Now().UTC(),
 	})
@@ -816,7 +849,7 @@ func (p *Proxy) publishBlocked(domain string) {
 
 // extractResolvedIPs collects A/AAAA from resp.Answer with TTLs for dynamic nft elements.
 func extractResolvedIPs(resp *dns.Msg) []nftables.ResolvedIP {
-	if resp == nil || len(resp.Answer) == 0 {
+	if resp == nil || resp.Rcode != dns.RcodeSuccess || len(resp.Answer) == 0 {
 		return nil
 	}
 
@@ -827,8 +860,14 @@ func extractResolvedIPs(resp *dns.Msg) []nftables.ResolvedIP {
 		// Keep unsupported records on the original cheap type-switch path.
 		switch v := rr.(type) {
 		case *dns.A:
+			if v.Hdr.Class != 0 && v.Hdr.Class != dns.ClassINET {
+				continue
+			}
 			raw, ttl = v.A, v.Hdr.Ttl
 		case *dns.AAAA:
+			if v.Hdr.Class != 0 && v.Hdr.Class != dns.ClassINET {
+				continue
+			}
 			raw, ttl = v.AAAA, v.Hdr.Ttl
 		default:
 			continue
@@ -837,7 +876,6 @@ func extractResolvedIPs(resp *dns.Msg) []nftables.ResolvedIP {
 		if !ok {
 			continue
 		}
-		// Match net.IP.String's representation of mapped IPv4.
 		out = append(out, nftables.ResolvedIP{Addr: addr.Unmap(), TTL: time.Duration(ttl) * time.Second})
 	}
 	return out

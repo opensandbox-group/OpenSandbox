@@ -60,8 +60,9 @@ add rule inet opensandbox egress ip daddr @dyn_allow_v4 ct state established,rel
 add rule inet opensandbox egress ip6 daddr @dyn_allow_v6 ct state established,related accept
 add rule inet opensandbox egress ip daddr @allow_v4 ct state established,related accept
 add rule inet opensandbox egress ip6 daddr @allow_v6 ct state established,related accept
-add rule inet opensandbox egress ip daddr 203.0.113.1 ct state established,related drop
-add rule inet opensandbox egress ct state established,related drop
+add rule inet opensandbox egress ip daddr 203.0.113.1 ct direction original ct state established,related drop
+add rule inet opensandbox egress ct direction original ct state established,related drop
+add rule inet opensandbox egress ct direction reply ct state established,related accept
 add rule inet opensandbox egress tcp dport 853 drop
 add rule inet opensandbox egress udp dport 853 drop
 add rule inet opensandbox egress ip daddr @doh_block_v4 tcp dport 443 drop

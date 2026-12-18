@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/alibaba/opensandbox/execd/pkg/util/glob"
 	"github.com/alibaba/opensandbox/execd/pkg/vfs"
 )
 
@@ -274,8 +275,8 @@ func (c *ConfinedView) Open(path string) (*os.File, error) {
 // and are skipped) and returns root-relative paths; the router rebases
 // rewritten-route results onto the namespace mount path.
 func (c *ConfinedView) Search(rootPath, pattern string) ([]string, error) {
-	if _, err := filepath.Match(pattern, ""); err != nil {
-		return nil, err
+	if !glob.ValidPattern(pattern) {
+		return nil, filepath.ErrBadPattern
 	}
 	base, err := c.rel(rootPath)
 	if err != nil {
@@ -299,7 +300,7 @@ func (c *ConfinedView) Search(rootPath, pattern string) ([]string, error) {
 		if isStagingName(d.Name()) {
 			return nil
 		}
-		if matched, _ := filepath.Match(pattern, filepath.Base(p)); matched {
+		if matched, _ := glob.PathMatch(pattern, filepath.Base(p)); matched {
 			results = append(results, p)
 		}
 		return nil

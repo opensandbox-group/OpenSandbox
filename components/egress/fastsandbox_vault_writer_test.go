@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -40,6 +41,9 @@ import (
 
 func writerTestServer(t *testing.T) (*fastSandboxPolicyServer, actionhandler.Owner) {
 	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("atomic policy storage requires Linux")
+	}
 	srv, _, _ := fastSandboxTestServer(t)
 	srv.policyFiles.newFile = func(path string) (vaultFileStore, error) { return policy.NewAtomicPolicyFile(path) }
 	vp, err := newVaultPersistence(filepath.Join(t.TempDir(), "vault"))

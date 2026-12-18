@@ -81,9 +81,11 @@ const (
 	NftOpUpstreamProxyAdd  = "upstream_proxy_add"
 	NftOpUpstreamProxySync = "upstream_proxy_sync"
 	NftOpTelemetryAdd      = "telemetry_add"
+	NftOpBlockedWebhookAdd = "blocked_webhook_add"
 	// Fast Sandbox-profile operations (OSEP-0022).
-	NftOpReset     = "reset"
-	NftOpDenyFirst = "deny_first"
+	NftOpReset      = "reset"
+	NftOpDenyFirst  = "deny_first"
+	NftOpQuarantine = "quarantine"
 )
 
 var egressSharedAttrs = sync.OnceValue(func() []attribute.KeyValue {
@@ -95,7 +97,10 @@ var egressSharedAttrs = sync.OnceValue(func() []attribute.KeyValue {
 })
 
 var egressMetricOpt = sync.OnceValue(func() metric.MeasurementOption {
-	return metric.WithAttributes(egressSharedAttrs()...)
+	shared := egressSharedAttrs()
+	cloned := make([]attribute.KeyValue, len(shared))
+	copy(cloned, shared)
+	return metric.WithAttributes(cloned...)
 })
 
 // egressMetricOptWith adds one attribute to the shared set. It copies rather than
@@ -203,6 +208,12 @@ func registerEgressMetrics() error {
 	if err != nil {
 		return err
 	}
+	_, err = meter.Int64ObservableGauge("egress.mitm.tls.active_connections",
+		metric.WithDescription("Sampled Fast Sandbox decrypted TLS connections by drain state."),
+		metric.WithUnit("{connection}"), metric.WithInt64Callback(observeTLSConnections))
+	if err != nil {
+		return err
+	}
 	policyDenied, err = meter.Int64Counter(
 		"egress.policy.denied_total",
 		metric.WithDescription("DNS policy denials"),
@@ -227,7 +238,7 @@ func registerEgressMetrics() error {
 	}
 	credentialResolutions, err = meter.Int64Counter(
 		"egress.credential.resolutions_total",
-		metric.WithDescription("Credential header resolutions by closed-set outcome (resolved|denied|timeout); "+
+		metric.WithDescription("Credential header resolutions by closed-set outcome (resolved|denied|timeout|caller_auth_rejected); "+
 			"credential and binding names are never attached (OSEP-0025 R10)."),
 	)
 	if err != nil {
@@ -436,9 +447,10 @@ func RecordNftablesUpdateFailed(operation string) {
 // Closed-set credential resolution outcomes (OSEP-0025 R10); tenant-provided
 // names stay in audit logs, never metric dimensions.
 const (
-	ResolutionOutcomeResolved = "resolved"
-	ResolutionOutcomeDenied   = "denied"
-	ResolutionOutcomeTimeout  = "timeout"
+	ResolutionOutcomeResolved           = "resolved"
+	ResolutionOutcomeDenied             = "denied"
+	ResolutionOutcomeTimeout            = "timeout"
+	ResolutionOutcomeCallerAuthRejected = "caller_auth_rejected"
 )
 
 // RecordCredentialResolution records one resolve RPC outcome. outcome must be

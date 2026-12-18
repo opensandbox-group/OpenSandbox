@@ -54,8 +54,9 @@ type RunCommandRequest struct {
 	Cwd                string   `json:"cwd,omitempty"`
 	Background         bool     `json:"background,omitempty"`
 	CancelOnDisconnect bool     `json:"cancel_on_disconnect,omitempty"`
-	// TimeoutMs caps execution duration; 0 uses server default.
-	TimeoutMs int64 `json:"timeout,omitempty" validate:"omitempty,gte=1"`
+	// TimeoutMs caps execution duration; 0 uses server default. The upper
+	// bound is the largest millisecond count a time.Duration can hold.
+	TimeoutMs int64 `json:"timeout,omitempty" validate:"omitempty,gte=1,lte=9223372036854"`
 
 	Uid  *uint32           `json:"uid,omitempty"`
 	Gid  *uint32           `json:"gid,omitempty"`

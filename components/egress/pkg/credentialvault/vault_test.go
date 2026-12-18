@@ -639,7 +639,7 @@ func testExchangePolicy(t *testing.T) *policy.NetworkPolicy {
 
 func testResolverReadyStore() *Store {
 	store := NewStore(nil, func() bool { return true })
-	store.SetResolverConfig(ResolverConfig{TimeoutConfigured: true})
+	store.SetResolverConfig(ResolverConfig{TimeoutConfigured: true, SigningKeyReady: true})
 	return store
 }
 
@@ -1312,4 +1312,72 @@ func TestCreateRejectsControlCharactersInNamesAndMatchFields(t *testing.T) {
 			require.Contains(t, err.Error(), tc.want)
 		})
 	}
+}
+
+func TestCredentialVaultDefenseInDepthControlsAndDeadCombinations(t *testing.T) {
+	pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"api.example.com"}]}`)
+
+	// 1. Inline values reject all HTTP header CTLs (including BEL, ESC, DEL, CR, LF, NUL).
+	for _, badValue := range []string{"sec\x00ret", "sec\rret", "sec\nret", "sec\x07ret", "sec\x1bret", "sec\x7fret"} {
+		store := NewStore(nil, func() bool { return true })
+		_, err := store.Create(CreateRequest{
+			Credentials: []Credential{{Name: "tok", Source: mustMarshal(map[string]string{"type": "inline", "value": badValue})}},
+		}, pol)
+		require.ErrorContains(t, err, "invalid control characters")
+	}
+
+	// 2. Static header injections expand URL/form/JSON redaction variants just like substitutions and exchange headers.
+	store := NewStore(nil, func() bool { return true })
+	secret := `tok "a"&b+c`
+	_, err := store.Create(CreateRequest{
+		Credentials: []Credential{{Name: "tok", Source: mustMarshal(map[string]string{"type": "inline", "value": secret})}},
+		Bindings: []Binding{{
+			Name:  "api",
+			Match: Match{Hosts: []string{"api.example.com"}},
+			Auth:  Auth{Type: "apiKey", Name: "X-API-Key", Credential: "tok"},
+		}},
+	}, pol)
+	require.NoError(t, err)
+	snapshot, _, _, err := store.ActiveSnapshotIfChanged(context.Background(), "")
+	require.NoError(t, err)
+	for _, variant := range substitutionRedactionVariants(secret) {
+		require.Contains(t, snapshot.Redactions, variant)
+	}
+
+	// 3. Exchange bindings reject explicit http scheme (runtime requires TLS SNI proof).
+	store = testResolverReadyStore()
+	_, err = store.Create(CreateRequest{
+		Credentials: []Credential{testExchangeCredential("spi-signer")},
+		Bindings: []Binding{{
+			Name:  "http-exchange",
+			Match: Match{Hosts: []string{"api.example.com"}, Schemes: []string{"http"}},
+			Auth:  Auth{Credential: "spi-signer"},
+		}},
+	}, pol)
+	require.ErrorContains(t, err, "only supports https scheme")
+
+	// 4. Overlapping bodyDigest="sha256" exchange binding and static "body" substitution binding are rejected.
+	store = testResolverReadyStore()
+	_, err = store.Create(CreateRequest{
+		Credentials: []Credential{
+			testExchangeCredential("spi-signer"),
+			{Name: "body-tok", Source: mustMarshal(map[string]string{"type": "inline", "value": "body-secret"})},
+		},
+		Bindings: []Binding{
+			{
+				Name:  "exchange-digest",
+				Match: Match{Hosts: []string{"api.example.com"}, Methods: []string{"POST"}, Paths: []string{"/v1/*"}},
+				Auth:  Auth{Credential: "spi-signer", BodyDigest: "sha256"},
+			},
+			{
+				Name:  "body-sub",
+				Match: Match{Hosts: []string{"api.example.com"}, Methods: []string{"POST"}, Paths: []string{"/v1/items"}},
+				Auth: Auth{
+					Type:          "passthrough",
+					Substitutions: []Substitution{{Credential: "body-tok", Placeholder: "__TOK__", In: []string{"body"}}},
+				},
+			},
+		},
+	}, pol)
+	require.ErrorContains(t, err, "combine bodyDigest exchange auth with body substitution")
 }

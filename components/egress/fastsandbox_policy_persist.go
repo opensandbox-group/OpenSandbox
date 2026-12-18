@@ -235,7 +235,7 @@ func (s *fastSandboxPolicyServer) persistPolicyCandidateLocked(
 	if err != nil {
 		return fmt.Errorf("policy file snapshot: %w", err)
 	}
-	state, err := persist(fs)
+	state, err := persist(wrapSnapshotReuse(fs, before))
 	switch {
 	case err == nil && state == policy.FileCommitted:
 		// Publication completed at the caller-selected durability tier.
@@ -318,14 +318,18 @@ func (s *fastSandboxPolicyServer) clearPolicyRecordLocked(subj subject.Subject) 
 		}
 		return nil
 	}
-	s.mu.Lock()
-	delete(s.policies, subj)
-	delete(s.pendingPolicies, subj)
-	s.mu.Unlock()
 	if pp == nil {
+		s.mu.Lock()
+		delete(s.policies, subj)
+		delete(s.pendingPolicies, subj)
+		s.mu.Unlock()
 		return nil
 	}
 	if err := pp.purge(subj); err == nil {
+		s.mu.Lock()
+		delete(s.policies, subj)
+		delete(s.pendingPolicies, subj)
+		s.mu.Unlock()
 		return nil
 	} else {
 		log.Warnf("subject %s: policy file purge failed (%v); persisting a deny tombstone instead", subj, err)

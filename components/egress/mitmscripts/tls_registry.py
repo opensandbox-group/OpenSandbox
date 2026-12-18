@@ -12,11 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unused sidecar-only admission foundation for credential-bound TLS.
+"""TLS and HTTP request admission registry for credential-bound interception.
 
-RevisionPublisher provides optional internal joint Receiver publication. The
-standalone activate API still publishes only this registry. Neither path closes
-old connections nor authorizes a public mutation ACK.
+RevisionPublisher coordinates joint Receiver and TLSAdmissionRegistry updates,
+tracking decrypted connections and in-flight requests across revision drains.
 """
 
 from __future__ import annotations

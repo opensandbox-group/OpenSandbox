@@ -109,6 +109,16 @@ class CodesSync(Protocol):
         cancel_on_disconnect: bool = False,
     ) -> Execution: ...
 
+    @overload
+    def run(
+        self,
+        code: str,
+        *,
+        language: str | None = None,
+        context: CodeContextSync | None = None,
+        handlers: ExecutionHandlersSync | None = None,
+    ) -> Execution: ...
+
     def run(
         self,
         code: str,

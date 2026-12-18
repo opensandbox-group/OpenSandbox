@@ -15,6 +15,7 @@
 package constants
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
@@ -41,18 +42,20 @@ const (
 
 // Credential header resolver client (OSEP-0025); owned by
 // pkg/credentialvault/resolver_client.go — consumers use the client interface
-// only. Caller authentication (D5) is deferred: resolver dials carry no
-// Authorization header.
+// only. TCP resolvers authenticate callers with ES512 JWTs loaded from a
+// read-only signing key directory (never an env var holding private PEM).
 const (
 	EnvCredentialResolverTimeout        = "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT"         // seconds, 1..120
 	EnvCredentialResolverMaxConcurrency = "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY" // 1..1024
+	EnvCredentialResolverSigningKeyDir  = "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR"
+	CredentialResolverSigningKeyFile    = "signing.key"
+	CredentialResolverSigningKidFile    = "kid"
 )
 
 // Fast Sandbox profile: the egress control plane serves N sandboxes
 // sharing one host/network domain; sidecar remains the default profile.
 const (
-	EnvEgressProfile                                 = "OPENSANDBOX_EGRESS_PROFILE"
-	EnvFSBCredentialResolverMaxConcurrencyPerSandbox = "OPENSANDBOX_EGRESS_FSB_CREDENTIAL_RESOLVER_MAX_CONCURRENCY_PER_SANDBOX"
+	EnvEgressProfile = "OPENSANDBOX_EGRESS_PROFILE"
 )
 
 const (
@@ -155,10 +158,8 @@ const (
 	EnvExperimentalRevisionRuntime = "OPENSANDBOX_EGRESS_EXPERIMENTAL_REVISION_RUNTIME"
 	// Fast Sandbox operator-owned mode: credential-bound when absent, or explicit all.
 	EnvFSBInterceptionMode = "OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE"
-	// B3b-1 is deliberately incomplete: handshake admission and dual budgets
-	// only; all decrypted HTTP/H2 requests are denied until B3b-2. Do not enable
-	// in production before B4 opaque transport teardown. Defaults are experimental,
-	// unmeasured memory assumptions; B6 determines release budgets.
+	// Legacy alias for OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE=credential-bound
+	// when paired with OPENSANDBOX_EGRESS_EXPERIMENTAL_REVISION_RUNTIME=true.
 	EnvExperimentalFSBTLSAdmission = "OPENSANDBOX_EGRESS_EXPERIMENTAL_FSB_TLS_ADMISSION"
 	EnvFSBTLSCapacity              = "OPENSANDBOX_EGRESS_FSB_TLS_CAPACITY"
 	EnvFSBProcessTLSCapacity       = "OPENSANDBOX_EGRESS_FSB_PROCESS_TLS_CAPACITY"
@@ -285,10 +286,34 @@ func IsTruthy(v string) bool {
 const EnvMitmproxyPassthroughHosts = "OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS"
 
 // Scan settings are administrator-injected, never request-forwarded.
-const EnvScanDetection = "OPENSANDBOX_EGRESS_SCAN_DETECTION"
+const (
+	EnvScanDetection = "OPENSANDBOX_EGRESS_SCAN_DETECTION"
+	EnvScanConfig    = "OPENSANDBOX_EGRESS_SCAN_CONFIG"
+)
+
+// ScanDetectionMode resolves the active scan mode from EnvScanConfig (JSON,
+// authoritative when non-empty) with fallback to legacy EnvScanDetection.
+// Malformed JSON yields "" rather than falling back; startup validation fails closed.
+func ScanDetectionMode(lookup func(string) (string, bool)) string {
+	if raw, ok := lookup(EnvScanConfig); ok {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			var cfg struct {
+				Mode string `json:"mode"`
+			}
+			if err := json.Unmarshal([]byte(trimmed), &cfg); err != nil {
+				return ""
+			}
+			return strings.TrimSpace(cfg.Mode)
+		}
+	}
+	if raw, ok := lookup(EnvScanDetection); ok {
+		return strings.TrimSpace(raw)
+	}
+	return ""
+}
 
 func ScanControlMarks() []string {
-	switch strings.TrimSpace(os.Getenv(EnvScanDetection)) {
+	switch ScanDetectionMode(os.LookupEnv) {
 	case "quarantine":
 		return []string{"0x8", "0x10"}
 	case "detect":

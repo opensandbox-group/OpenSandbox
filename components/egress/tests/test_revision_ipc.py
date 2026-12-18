@@ -142,6 +142,7 @@ class RevisionIPCTest(unittest.TestCase):
     def test_go_wire_transaction_and_metadata_only_readback(self):
         self.start()
         self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+        self.assertEqual(self.request("GET", "/v1/revisions/interception-mode", token="wrong")[0], 401)
         payload = b""
         one = self.revision(1, 0, payload)
         prepare = {"revision": one, "payload": ""}  # Go's empty []byte encoding
@@ -335,6 +336,13 @@ class InstallationIPCTest(unittest.TestCase):
                             connection.close()
                     self.assertEqual(backend.acquire(), snapshot)
                     self.assertEqual(backend._publisher.registry._view.revision, snapshot.revision)
+                connection = UnixConnection(path)
+                try:
+                    connection.request("GET", "/v1/revisions/interception-mode", headers={"Authorization": "Bearer " + TOKEN})
+                    response = connection.getresponse()
+                    self.assertEqual((response.status, json.loads(response.read())), (503, {"error": "mode_unconfirmed"}))
+                finally:
+                    connection.close()
             finally:
                 server.close()
             self.assertFalse(os.path.exists(path))

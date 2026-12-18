@@ -147,6 +147,14 @@ func (c *CodeInterpretingController) RunCode() {
 	err = codeRunner.Execute(runCodeRequest)
 	if err != nil {
 		tracker.record("failure")
+		if errors.Is(err, runtime.ErrContextNotFound) && !c.streamStarted() {
+			c.RespondError(
+				http.StatusNotFound,
+				model.ErrorCodeContextNotFound,
+				fmt.Sprintf("context %s not found", request.Context.ID),
+			)
+			return
+		}
 		c.respondRunError(runCodeRequest.Hooks, tracker.done, fmt.Sprintf("error running codes %v", err))
 		return
 	}
@@ -281,6 +289,14 @@ func (c *CodeInterpretingController) CreateSession() {
 	sessionID, err := codeRunner.CreateBashSession(&runtime.CreateContextRequest{
 		Cwd: request.Cwd,
 	})
+	if errors.Is(err, runtime.ErrInvalidContextCwd) {
+		c.RespondError(
+			http.StatusBadRequest,
+			model.ErrorCodeInvalidRequest,
+			fmt.Sprintf("error creating session. %v", err),
+		)
+		return
+	}
 	if err != nil {
 		c.RespondError(
 			http.StatusInternalServerError,

@@ -32,6 +32,11 @@ var startupFSBInterceptionMode *fastSandboxInterceptionMode
 // preserve the original argv and child environment exactly.
 func resolveFastSandboxInterceptionMode(profile string) (fastSandboxInterceptionMode, error) {
 	var mode fastSandboxInterceptionMode
+	normalizedProfile, err := constants.ParseEgressProfile(profile)
+	if err != nil {
+		return mode, err
+	}
+	profile = normalizedProfile
 	raw, explicit := os.LookupEnv(constants.EnvFSBInterceptionMode)
 	mode.explicit = explicit
 	revision, revisionSet := os.LookupEnv(constants.EnvExperimentalRevisionRuntime)
@@ -80,9 +85,7 @@ func resolveFastSandboxInterceptionMode(profile string) (fastSandboxInterception
 		if !revisionOn {
 			return mode, fmt.Errorf("%s requires %s=true", constants.EnvExperimentalFSBTLSAdmission, constants.EnvExperimentalRevisionRuntime)
 		}
-		if profile != constants.ProfileFastSandbox {
-			return mode, fmt.Errorf("%s requires fast-sandbox profile", constants.EnvExperimentalFSBTLSAdmission)
-		}
+		return mode, fmt.Errorf("%s requires fast-sandbox profile", constants.EnvExperimentalFSBTLSAdmission)
 	}
 	return mode, nil
 }
@@ -173,6 +176,47 @@ func validateFastSandboxMitmproxyOptions(home string) error {
 		return fmt.Errorf("mitmproxy ssl_insecure is not supported with Fast Sandbox credential-bound")
 	}
 	return nil
+}
+
+// checkFastSandboxVaultMitmConfig verifies that mitmproxy's static config files
+// do not disable upstream TLS verification when Credential Vault writes are used
+// under FSB_INTERCEPTION_MODE=all (ignore_hosts remains validated per binding by
+// credentialvault).
+func checkFastSandboxVaultMitmConfig() string {
+	home, err := fsbMitmproxyHome()
+	if err != nil {
+		return "credential vault unavailable: mitmproxy configuration unavailable"
+	}
+	effective := make(map[string]any)
+	for _, name := range []string{"config.yaml", "config.yml"} {
+		content, err := os.ReadFile(filepath.Join(home, ".mitmproxy", name))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return "credential vault unavailable: cannot read mitmproxy configuration"
+		}
+		var options map[string]any
+		decoder := yaml.NewDecoder(bytes.NewReader(content))
+		if err := decoder.Decode(&options); err != nil && err != io.EOF {
+			return "credential vault unavailable: invalid mitmproxy configuration"
+		}
+		var extra any
+		if err := decoder.Decode(&extra); err != io.EOF {
+			return "credential vault unavailable: invalid mitmproxy configuration"
+		}
+		if value, present := options["ssl_insecure"]; present {
+			b, ok := value.(bool)
+			if !ok {
+				return "credential vault unavailable: invalid mitmproxy ssl_insecure"
+			}
+			effective["ssl_insecure"] = b
+		}
+	}
+	if effective["ssl_insecure"] == true {
+		return "credential vault rejects insecure upstream TLS mode"
+	}
+	return ""
 }
 
 // Emit only resolved vocabulary; operator values and selectors never enter this log.

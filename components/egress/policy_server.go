@@ -85,6 +85,28 @@ func startPolicyServer(
 	mitmGate *mitmproxy.HealthGate,
 	quarantineOwners ...*revisionQuarantine,
 ) (*http.Server, *policyServer, error) {
+	return startPolicyServerWithLoader(
+		proxy, nft, enforcementMode, addr, token, nameserverIPs, policyFile,
+		alwaysDeny, alwaysAllow, policy.NewAlwaysRuleLoader(time.Minute), mitmGate, quarantineOwners...,
+	)
+}
+
+func startPolicyServerWithLoader(
+	proxy policyUpdater,
+	nft nftApplier,
+	enforcementMode string,
+	addr string,
+	token string,
+	nameserverIPs []netip.Addr,
+	policyFile string,
+	alwaysDeny, alwaysAllow []policy.EgressRule,
+	alwaysLoader alwaysRulesLoader,
+	mitmGate *mitmproxy.HealthGate,
+	quarantineOwners ...*revisionQuarantine,
+) (*http.Server, *policyServer, error) {
+	if alwaysLoader == nil {
+		alwaysLoader = policy.NewAlwaysRuleLoader(time.Minute)
+	}
 	liveRevision := constants.IsTruthy(os.Getenv(constants.EnvExperimentalRevisionRuntime))
 	rawPassthrough, passthroughPresent := os.LookupEnv(constants.EnvMitmproxyPassthroughHosts)
 	if passthroughPresent && !liveRevision {
@@ -113,7 +135,7 @@ func startPolicyServer(
 		nameserverIPs:     nameserverIPs,
 		policyFile:        strings.TrimSpace(policyFile),
 		maxEgressRules:    maxEgressRules,
-		alwaysLoader:      policy.NewAlwaysRuleLoader(time.Minute),
+		alwaysLoader:      alwaysLoader,
 		stopAlwaysReload:  make(chan struct{}),
 		mitmGate:          mitmGate,
 	}
@@ -171,7 +193,25 @@ func startPolicyServer(
 		log.Infof("credential vault active API listening on unix socket %s", socketPath)
 	}
 
-	srv := &http.Server{Addr: addr, Handler: mux}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		if activeSrv != nil {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if cleanupErr := cleanupActiveSocket(shutdownCtx); cleanupErr != nil {
+				log.Errorf("credential vault active socket shutdown error: %v", cleanupErr)
+			}
+			cancel()
+		}
+		return nil, nil, err
+	}
+
+	srv := &http.Server{
+		Addr:              ln.Addr().String(),
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 	handler.server = srv
 	srv.RegisterOnShutdown(func() {
 		select {
@@ -188,32 +228,13 @@ func startPolicyServer(
 		}
 	})
 
-	errCh := make(chan error, 1)
+	handler.startAlwaysRuleReloadJob()
 	safego.Go(func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Errorf("policy server error: %v", err)
 		}
 	})
-
-	select {
-	case err := <-errCh:
-		if activeSrv != nil {
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			if cleanupErr := cleanupActiveSocket(shutdownCtx); cleanupErr != nil {
-				log.Errorf("credential vault active socket shutdown error: %v", cleanupErr)
-			}
-			cancel()
-		}
-		return nil, nil, err
-	case <-time.After(200 * time.Millisecond):
-		handler.startAlwaysRuleReloadJob()
-		safego.Go(func() {
-			if err := <-errCh; err != nil {
-				log.Errorf("policy server error: %v", err)
-			}
-		})
-		return srv, handler, nil
-	}
+	return srv, handler, nil
 }
 
 type policyServer struct {
@@ -319,7 +340,7 @@ func (s *policyServer) handleCredentialVault(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	if constants.IsTruthy(os.Getenv(constants.EnvExperimentalRevisionRuntime)) &&
+	if (s.liveRevision || s.revisionRecovery != nil || constants.IsTruthy(os.Getenv(constants.EnvExperimentalRevisionRuntime))) &&
 		(r.Method == http.MethodPost || r.Method == http.MethodPatch || r.Method == http.MethodDelete) {
 		s.handleCredentialVaultWriteRevision(w, r)
 		return
@@ -681,6 +702,9 @@ func (s *policyServer) resolveVaultAccess(r *http.Request) (credentialvault.Reso
 	if err != nil {
 		return credentialvault.ResolveAccess{}, &credentialvault.ResolveAccessError{Status: http.StatusBadRequest, Reason: "invalid resolve admission"}
 	}
+	if admission == nil && (s.liveRevision || s.revisionRecovery != nil) {
+		return credentialvault.ResolveAccess{}, &credentialvault.ResolveAccessError{Status: http.StatusBadRequest, Reason: "resolve admission required"}
+	}
 	var expected *int64
 	if admission != nil {
 		s.mu.Lock()
@@ -731,14 +755,13 @@ func (s *policyServer) handleGet(w http.ResponseWriter) {
 
 func (s *policyServer) handlePost(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
+	raw, err := readPolicyRequestBody(r)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.checkRevisionPolicyAvailableLocked(r.Context()); err != nil {
-		writeRevisionPolicyError(w, err)
+	if revErr := s.checkRevisionPolicyAvailableLocked(r.Context()); revErr != nil {
+		writeRevisionPolicyError(w, revErr)
 		return
 	}
-
-	raw, err := readPolicyRequestBody(r)
 	if err != nil {
 		logEgressUpdateFailedWarn(fmt.Sprintf("failed to read body: %v", err))
 		http.Error(w, fmt.Sprintf("failed to read body: %v", err), http.StatusBadRequest)
@@ -764,6 +787,7 @@ func (s *policyServer) handlePost(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, policyStatusResponse{
 			Status:             "ok",
 			Mode:               "deny_all",
+			EnforcementMode:    s.enforcementMode,
 			Reason:             "policy reset to default deny-all",
 			DroppedEstablished: dropped,
 		})
@@ -803,14 +827,13 @@ func (s *policyServer) handlePost(w http.ResponseWriter, r *http.Request) {
 
 func (s *policyServer) handlePatch(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
+	raw, err := readPolicyRequestBody(r)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.checkRevisionPolicyAvailableLocked(r.Context()); err != nil {
-		writeRevisionPolicyError(w, err)
+	if revErr := s.checkRevisionPolicyAvailableLocked(r.Context()); revErr != nil {
+		writeRevisionPolicyError(w, revErr)
 		return
 	}
-
-	raw, err := readPolicyRequestBody(r)
 	if err != nil {
 		logEgressUpdateFailedWarn(fmt.Sprintf("failed to read body: %v", err))
 		http.Error(w, fmt.Sprintf("failed to read body: %v", err), http.StatusBadRequest)
@@ -871,14 +894,13 @@ func (s *policyServer) handlePatch(w http.ResponseWriter, r *http.Request) {
 
 func (s *policyServer) handleDelete(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
+	raw, err := readPolicyRequestBody(r)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.checkRevisionPolicyAvailableLocked(r.Context()); err != nil {
-		writeRevisionPolicyError(w, err)
+	if revErr := s.checkRevisionPolicyAvailableLocked(r.Context()); revErr != nil {
+		writeRevisionPolicyError(w, revErr)
 		return
 	}
-
-	raw, err := readPolicyRequestBody(r)
 	if err != nil {
 		logEgressUpdateFailedWarn(fmt.Sprintf("failed to read body: %v", err))
 		http.Error(w, fmt.Sprintf("failed to read body: %v", err), http.StatusBadRequest)
@@ -1033,7 +1055,6 @@ func (s *policyServer) commitPolicy(ctx context.Context, w http.ResponseWriter, 
 	}
 	merged := policy.MergeAlwaysOverlay(pol, alwaysDeny, alwaysAllow)
 	if s.nft != nil {
-		s.invalidateRevisionBootstrapLocked()
 		nftCtx, nftCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer nftCancel()
 		effective := merged.WithExtraAllowIPs(s.nameserverIPs)
@@ -1093,7 +1114,31 @@ func fingerprintRules(deny, allow []policy.EgressRule) uint64 {
 	writeSet := func(rs []policy.EgressRule) {
 		keys := make([]string, len(rs))
 		for i, r := range rs {
-			keys[i] = r.Action + "|" + r.Target
+			var b strings.Builder
+			b.WriteString(r.Action)
+			b.WriteByte('|')
+			b.WriteString(r.Target)
+			if len(r.Ports) > 0 {
+				b.WriteString("|ports=")
+				ports := append([]int(nil), r.Ports...)
+				sort.Ints(ports)
+				for j, p := range ports {
+					if j > 0 {
+						b.WriteByte(',')
+					}
+					fmt.Fprintf(&b, "%d", p)
+				}
+			}
+			if len(r.PortRanges) > 0 {
+				b.WriteString("|ranges=")
+				for j, pr := range r.PortRanges {
+					if j > 0 {
+						b.WriteByte(',')
+					}
+					fmt.Fprintf(&b, "%d-%d", pr.Lo, pr.Hi)
+				}
+			}
+			keys[i] = b.String()
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
@@ -1228,7 +1273,13 @@ func (s *policyServer) authorize(r *http.Request) bool {
 }
 
 func credentialVaultWriteTransportAllowed(r *http.Request) bool {
-	if r.TLS != nil || isLoopbackRequest(r) {
+	if r.TLS != nil {
+		return true
+	}
+	if isLoopbackRequest(r) &&
+		strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")) == "" &&
+		strings.TrimSpace(r.Header.Get("X-Forwarded-For")) == "" &&
+		strings.TrimSpace(r.Header.Get("Forwarded")) == "" {
 		return true
 	}
 	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {

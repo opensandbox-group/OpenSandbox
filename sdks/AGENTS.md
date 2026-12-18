@@ -99,8 +99,8 @@ Kotlin sandbox SDK:
 
 ```bash
 cd sdks/sandbox/kotlin
-./gradlew :sandbox-api:generateLifecycleApi :sandbox-api:generateExecdApi :sandbox-api:generateEgressApi
-./gradlew spotlessApply :sandbox:test :code-interpreter:test
+./gradlew :sandbox-api:generateSandboxLifecycleApi :sandbox-api:generateExecdApi :sandbox-api:generateEgressApi :sandbox-api:generateDiagnosticApi
+./gradlew spotlessApply :sandbox:test :code-interpreter:test :sandbox-pool-redis:test
 ```
 
 Go sandbox SDK:
@@ -116,6 +116,7 @@ Always:
 
 - For spec-driven changes, regenerate affected SDK code, update handwritten layers, then run affected language checks.
 - For MCP changes, keep tool schemas, client setup docs, and sandbox SDK dependency behavior aligned.
+- Keep `@alibaba-group/opensandbox` and `@alibaba-group/opensandbox-code-interpreter` versions in lockstep when changing `@alibaba-group/opensandbox/internal`.
 - Add a regression test for every bug fix.
 - Prefer tests for request mapping, response conversion, error mapping, streaming behavior, and resource cleanup.
 - Keep package-local validation fast before widening to multi-language verification.

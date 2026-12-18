@@ -170,7 +170,8 @@ func validateSubjectRevisionIPCConfig(cfg Config) error {
 	}
 	if subject.TLSAdmission && (subject.TLSCapacity < 1 || subject.TLSCapacity > 1<<20 ||
 		subject.ProcessTLSCapacity < 1 || subject.ProcessTLSCapacity > 1<<20 ||
-		subject.DrainTimeoutSeconds < 1 || subject.DrainTimeoutSeconds > 300) {
+		subject.DrainTimeoutSeconds < 1 || subject.DrainTimeoutSeconds > 300 ||
+		constants.IsTruthy(os.Getenv(constants.EnvMitmproxySslInsecure))) {
 		return errInvalidRevisionIPCConfig
 	}
 	count := 0
@@ -207,14 +208,15 @@ func buildMitmdumpChildEnv(base []string, home string, cfg Config) []string {
 		// intentionally: the disabled path has no reader for this prefix.
 		return env
 	}
+	s := cfg.SubjectRevisionIPC
 	clean := make([]string, 0, len(env)+12)
 	for _, value := range env {
 		name, _, _ := strings.Cut(value, "=")
-		if !strings.HasPrefix(name, subjectRevisionEnvPrefix) {
-			clean = append(clean, value)
+		if strings.HasPrefix(name, subjectRevisionEnvPrefix) || (s.TLSAdmission && name == "PYTHONUNBUFFERED") {
+			continue
 		}
+		clean = append(clean, value)
 	}
-	s := cfg.SubjectRevisionIPC
 	clean = append(clean,
 		subjectRevisionEnvPrefix+"MODE=subject-v2",
 		subjectRevisionEnvPrefix+"SOCKET="+s.SocketPath,
@@ -225,7 +227,8 @@ func buildMitmdumpChildEnv(base []string, home string, cfg Config) []string {
 		subjectRevisionEnvPrefix+"RETAINED_PAYLOAD_BUDGET="+strconv.FormatInt(s.RetainedPayloadBudget, 10),
 	)
 	if s.TLSAdmission {
-		clean = append(clean, subjectRevisionEnvPrefix+"TLS_ADMISSION=true",
+		// mitmdump writes gauge samples to a pipe while the child is running.
+		clean = append(clean, "PYTHONUNBUFFERED=1", subjectRevisionEnvPrefix+"TLS_ADMISSION=true",
 			subjectRevisionEnvPrefix+"TLS_CAPACITY="+strconv.Itoa(s.TLSCapacity),
 			subjectRevisionEnvPrefix+"PROCESS_TLS_CAPACITY="+strconv.Itoa(s.ProcessTLSCapacity),
 			subjectRevisionEnvPrefix+"DRAIN_TIMEOUT_SECONDS="+strconv.Itoa(s.DrainTimeoutSeconds),
@@ -241,8 +244,9 @@ func buildMitmdumpChildEnv(base []string, home string, cfg Config) []string {
 
 // Running: child mitmdump; use GracefulShutdown to SIGTERM+reap before process exit.
 type Running struct {
-	Cmd  *exec.Cmd
-	done chan error
+	Cmd     *exec.Cmd
+	done    chan struct{}
+	exitErr error
 }
 
 func LookupUser(userName string) (uid, gid uint32, home string, err error) {
@@ -303,6 +307,7 @@ func Launch(cfg Config) (*Running, error) {
 	cmd.Stderr = mitmIn
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Credential: &syscall.Credential{Uid: uid, Gid: gid},
+		Setpgid:    true,
 	}
 	// HOME determines mitm's confdir (~/.mitmproxy) which holds both the CA
 	// and the baked-in config.yaml.
@@ -312,16 +317,22 @@ func Launch(cfg Config) (*Running, error) {
 		_ = mitmIn.Close()
 		return nil, fmt.Errorf("mitmproxy: start mitmdump: %w", err)
 	}
-	safego.Go(func() { forwardMitmdumpOutput(mitmOut) })
-	done := make(chan error, 1)
+	var sampler *telemetry.TLSConnectionSampler
+	if subject := cfg.SubjectRevisionIPC; subject != nil && subject.TLSAdmission {
+		sampler = telemetry.StartTLSConnectionSampler(int64(subject.ProcessTLSCapacity))
+	}
+	safego.Go(func() { forwardMitmdumpOutput(sampler, mitmOut) })
+	running := &Running{Cmd: cmd, done: make(chan struct{})}
 	onExit := cfg.OnExit
 	safego.Go(func() {
 		err := cmd.Wait()
+		sampler.Stop()
 		// cmd.Wait waits for the internal copy from the child to complete, so
 		// closing the write end here EOFs the reader only after the remaining
 		// mitmdump output has been drained.
 		_ = mitmIn.Close()
-		done <- err
+		running.exitErr = err
+		close(running.done)
 		if onExit != nil {
 			onExit(err)
 		}
@@ -334,7 +345,7 @@ func Launch(cfg Config) (*Running, error) {
 		hosts += " + " + listenHostLoopbackV6
 	}
 	log.Infof("[mitmproxy] mitmdump started (pid %d, transparent on %s:%d)", cmd.Process.Pid, hosts, cfg.ListenPort)
-	return &Running{Cmd: cmd, done: done}, nil
+	return running, nil
 }
 
 // loopbackV6Available reports whether ::1 can be bound (false with ipv6.disable=1 or no v6 stack).
@@ -399,10 +410,12 @@ func buildMitmdumpArgs(cfg Config) []string {
 }
 
 func buildMitmdumpEnv(base []string, home string, revisionIPC *RevisionIPCConfig) []string {
-	blocked := make(map[string]struct{}, len(revisionIPCEnvNames))
+	blocked := make(map[string]struct{}, len(revisionIPCEnvNames)+1)
 	for _, name := range revisionIPCEnvNames {
 		blocked[name] = struct{}{}
 	}
+	// Control-plane API authentication token is never needed by the unprivileged mitmproxy child.
+	blocked[constants.EnvEgressToken] = struct{}{}
 	env := make([]string, 0, len(base)+1+len(revisionIPCEnvNames))
 	for _, value := range base {
 		name, _, found := strings.Cut(value, "=")
@@ -436,7 +449,7 @@ func validateRevisionIPCConfig(cfg *RevisionIPCConfig) error {
 	if cfg == nil {
 		return nil
 	}
-	if !filepath.IsAbs(cfg.SocketPath) || strings.IndexByte(cfg.SocketPath, 0) >= 0 ||
+	if !filepath.IsAbs(cfg.SocketPath) || strings.IndexByte(cfg.SocketPath, 0) >= 0 || len(cfg.SocketPath) > 103 ||
 		!validRevisionIPCToken(cfg.SessionToken) ||
 		!validRevisionIPCGeneration(cfg.ControlGeneration) ||
 		!validRevisionIPCGeneration(cfg.SubjectGeneration) || cfg.MaxSnapshotBytes <= 0 {
@@ -482,13 +495,19 @@ func validRevisionIPCGeneration(value string) bool {
 // substitution audit lines, warn for rejections, failures, and diagnostics),
 // so they land in the same sink as egress logs (OPENSANDBOX_LOG_OUTPUT) while
 // mitmproxy's own high-volume flow logs are dropped.
-func forwardMitmdumpOutput(r io.ReadCloser) {
+func forwardMitmdumpOutput(sampler *telemetry.TLSConnectionSampler, r io.ReadCloser) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimRight(scanner.Text(), " \t\r")
 		msg, ok := credentialProxyMessage(line)
 		if !ok {
+			continue
+		}
+		if strings.HasPrefix(msg, "credential proxy: tls-connections-") {
+			if active, draining, ok := tlsConnectionsEvent(msg); ok {
+				sampler.Record(active, draining)
+			}
 			continue
 		}
 		if strings.HasPrefix(msg, "credential proxy: tls-budget-v1 ") {
@@ -530,6 +549,17 @@ func isCredentialProxyInfoMessage(msg string) bool {
 }
 
 const tlsAdmissionPrefix = "credential proxy: tls-admission-v1"
+
+func tlsConnectionsEvent(msg string) (active, draining int64, ok bool) {
+	payload, found := strings.CutPrefix(msg, "credential proxy: tls-connections-v1 ")
+	first, second, split := strings.Cut(payload, " ")
+	if !found || !split {
+		return 0, 0, false
+	}
+	a, errA := strconv.ParseUint(first, 10, 32)
+	d, errD := strconv.ParseUint(second, 10, 32)
+	return int64(a), int64(d), errA == nil && errD == nil && a+d <= 1<<20
+}
 
 func tlsBudgetEvent(msg string) (scope string, occupied, budget int64, ok bool) {
 	payload, found := strings.CutPrefix(msg, "credential proxy: tls-budget-v1 ")
@@ -573,6 +603,11 @@ func credentialProxyMessage(line string) (string, bool) {
 	}
 	if !strings.HasPrefix(line, "credential proxy:") {
 		return "", false
+	}
+	if strings.HasPrefix(line, "credential proxy: tls-connections-") {
+		if _, _, ok := tlsConnectionsEvent(line); !ok {
+			return "", false
+		}
 	}
 	if strings.HasPrefix(line, "credential proxy: tls-budget-") {
 		if _, _, _, ok := tlsBudgetEvent(line); !ok {

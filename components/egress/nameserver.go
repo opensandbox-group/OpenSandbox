@@ -70,11 +70,12 @@ func formatIPs(ips []netip.Addr) []string {
 }
 
 func allowIps() []netip.Addr {
-	upstreams, err := dnsproxy.DiscoverUpstreams()
+	resolvPath := preferSnapshotFile(forwardSnapshotResolvPath, "/etc/resolv.conf")
+	upstreams, err := dnsproxy.DiscoverUpstreamsFrom(resolvPath)
 	if err != nil {
 		log.Fatalf("failed to resolve DNS upstreams: %v", err)
 	}
-	allowIPs := AllowIPsForNft("/etc/resolv.conf")
+	allowIPs := AllowIPsForNft(resolvPath)
 	for _, addr := range dnsproxy.AllowIPsFromUpstreamAddrs(upstreams) {
 		if !containsAddr(allowIPs, addr) {
 			allowIPs = append(allowIPs, addr)

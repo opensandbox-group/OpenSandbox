@@ -76,18 +76,26 @@ func validHost(host string) bool {
 	if len(host) > 253 || !strings.Contains(host, ".") {
 		return false
 	}
-	if _, err := netip.ParseAddr(host); err == nil {
-		return false
-	}
-	for _, label := range strings.Split(host, ".") {
+	lastAllDigits := true
+	for label := range strings.SplitSeq(host, ".") {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
 		}
+		allDigits := true
 		for i := 0; i < len(label); i++ {
 			c := label[i]
 			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
 				return false
 			}
+			if c < '0' || c > '9' {
+				allDigits = false
+			}
+		}
+		lastAllDigits = allDigits
+	}
+	if lastAllDigits {
+		if _, err := netip.ParseAddr(host); err == nil {
+			return false
 		}
 	}
 	return true

@@ -33,7 +33,6 @@ import type {
   MoveEntry,
   Permission,
   RenameFileItem,
-  ReplaceFileContentItem,
   ReadBytesResponse,
   ReadBytesStream,
   SearchEntry,
@@ -41,6 +40,7 @@ import type {
   SetPermissionEntry,
   WriteEntry,
 } from "../models/filesystem.js";
+import { replaceItemsByPath } from "./replaceItems.js";
 import { throwOnUploadFailure } from "./uploadFailure.js";
 import { createReadBytesResponse, readResponseBody } from "./downloadResponse.js";
 
@@ -73,17 +73,31 @@ async function collectBytes(
   let total = 0;
   if (isReadableStream(source)) {
     const reader = source.getReader();
+    let completed = false;
     try {
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
-        if (value) { chunks.push(Uint8Array.from(value)); total += value.length; }
+        if (done) {
+          completed = true;
+          break;
+        }
+        if (value) {
+          const buf = value instanceof Uint8Array ? new Uint8Array(value) : Uint8Array.from(value);
+          chunks.push(buf);
+          total += buf.length;
+        }
       }
-    } finally { reader.releaseLock(); }
+    } finally {
+      if (!completed) {
+        await reader.cancel().catch(() => undefined);
+      }
+      reader.releaseLock();
+    }
   } else {
     for await (const chunk of source) {
-      chunks.push(Uint8Array.from(chunk));
-      total += chunk.length;
+      const buf = chunk instanceof Uint8Array ? new Uint8Array(chunk) : Uint8Array.from(chunk);
+      chunks.push(buf);
+      total += buf.length;
     }
   }
   const out = new Uint8Array(total);
@@ -134,6 +148,8 @@ export class IsolatedFilesystemAdapter implements SandboxFiles {
       null as unknown as ExecdPaths["/v1/isolated/session/{sessionId}/files/info"]["get"]["responses"][200]["content"]["application/json"],
     ListDirectoryOk:
       null as unknown as ExecdPaths["/v1/isolated/session/{sessionId}/directories/list"]["get"]["responses"][200]["content"]["application/json"],
+    ReplaceContentsOk:
+      null as unknown as ExecdPaths["/v1/isolated/session/{sessionId}/files/replace"]["post"]["responses"][200]["content"]["application/json"],
   };
 
   constructor(
@@ -270,38 +286,53 @@ export class IsolatedFilesystemAdapter implements SandboxFiles {
   }
 
   async replaceContents(entries: ContentReplaceEntry[]): Promise<void> {
-    const req: Record<string, ReplaceFileContentItem> = {};
-    for (const e of entries) {
-      req[e.path] = { old: e.oldContent, new: e.newContent };
-    }
+    const req = replaceItemsByPath(entries);
     const { error, response } = await this.client.POST(
       "/v1/isolated/session/{sessionId}/files/replace",
       {
         params: { path: { sessionId: this.sessionId } },
         body: req as any,
+        parseAs: "text",
       },
     );
     throwOnOpenApiFetchError({ error, response }, "Replace contents failed");
   }
 
   async replaceContentsDetailed(entries: ContentReplaceEntry[]): Promise<ContentReplaceResult[]> {
-    const req: Record<string, ReplaceFileContentItem> = {};
-    for (const e of entries) {
-      req[e.path] = { old: e.oldContent, new: e.newContent };
-    }
+    const req = replaceItemsByPath(entries);
     const { data, error, response } = await this.client.POST(
       "/v1/isolated/session/{sessionId}/files/replace",
       {
-        params: { path: { sessionId: this.sessionId } },
+        params: { path: { sessionId: this.sessionId }, query: { verbose: true } },
         body: req as any,
+        parseAs: "text",
       },
     );
     throwOnOpenApiFetchError({ error, response }, "Replace contents failed");
-    if (!data) return [];
-    return Object.entries(data as Record<string, any>).map(([path, result]) => ({
-      path,
-      replacedCount: result.replacedCount,
-    }));
+
+    const text = data?.trim() ?? "";
+    if (!text) return [];
+
+    let ok: typeof IsolatedFilesystemAdapter.Api.ReplaceContentsOk | undefined;
+    try {
+      ok = JSON.parse(text) as typeof IsolatedFilesystemAdapter.Api.ReplaceContentsOk;
+    } catch (e) {
+      throw new Error(
+        `Replace contents failed: unexpected response shape (${e instanceof Error ? e.message : String(e)})`,
+      );
+    }
+    if (typeof ok !== "object" || ok === null || Array.isArray(ok)) {
+      throw new Error("Replace contents failed: unexpected response shape (expected object)");
+    }
+    return Object.entries(ok).map(([path, result]) => {
+      const replacedCount = (result as { replacedCount?: unknown } | null)?.replacedCount;
+      if (typeof replacedCount !== "number") {
+        throw new Error(
+          `Replace contents failed: unexpected response shape (invalid entry for ${path})`,
+        );
+      }
+      return { path, replacedCount };
+    });
   }
 
   async search(entry: SearchEntry): Promise<SearchFilesResponse> {
@@ -348,9 +379,11 @@ export class IsolatedFilesystemAdapter implements SandboxFiles {
       form.append("file", fileBlob, fileName);
     }
 
+    const headers = new Headers(this.opts.headers);
+    headers.delete("content-type");
     const res = await this.uploadFetch(url, {
       method: "POST",
-      headers: { ...(this.opts.headers ?? {}) },
+      headers,
       body: form,
       // Uploads never follow redirects: the multipart body cannot always be
       // replayed, and a redirect could otherwise replay credentials. A 3xx is
@@ -412,12 +445,11 @@ export class IsolatedFilesystemAdapter implements SandboxFiles {
       ) + `?path=${encodeURIComponent(path)}`;
     if (opts?.offset != null) url += `&offset=${opts.offset}`;
     if (opts?.limit != null) url += `&limit=${opts.limit}`;
+    const headers = new Headers(this.opts.headers);
+    if (opts?.range) headers.set("Range", opts.range);
     const res = await this.fetch(url, {
       method: "GET",
-      headers: {
-        ...(this.opts.headers ?? {}),
-        ...(opts?.range ? { Range: opts.range } : {}),
-      },
+      headers,
     });
     if (!res.ok) {
       await throwOnFailedResponse(res, errorMessage);

@@ -753,4 +753,10 @@ await sandbox.credential_vault.create(
 )
 ```
 
+To verify incoming `OpenSandbox-Egress-Credential` ES512 caller tokens inside a Python HTTPS resolver with `opensandbox.resolver_auth.CredentialVaultCallerAuth`, install the optional extra:
+
+```bash
+pip install "opensandbox[resolver-auth]"
+```
+
 See [Credential Vault](../../../docs/guides/credential-vault.md) for auth types, binding guidance, and Git/curl examples.

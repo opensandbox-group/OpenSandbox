@@ -105,7 +105,7 @@ func (s *fastSandboxPolicyServer) readWriterOwner(w http.ResponseWriter, r *http
 	}
 	record, err := s.readOwnerRecord(subj)
 	if err != nil || record == nil {
-		s.policyCommitMu.Lock()
+		unlockCommit := s.lockSubjectCommit(subj)
 		s.mu.Lock()
 		current, found = s.actionOwners[subj]
 		entry, exists := s.vaults[subj]
@@ -118,7 +118,7 @@ func (s *fastSandboxPolicyServer) readWriterOwner(w http.ResponseWriter, r *http
 			s.markSubjectVaultUnknownLocked(subj, expected)
 		}
 		s.mu.Unlock()
-		s.policyCommitMu.Unlock()
+		unlockCommit()
 		http.Error(w, "strict owner authority unavailable", 412)
 		return nil
 	}
@@ -166,11 +166,14 @@ func (s *fastSandboxPolicyServer) handleVaultInitialization(w http.ResponseWrite
 		return
 	}
 	respond := func() func() {
-		s.policyCommitMu.Lock()
-		defer s.policyCommitMu.Unlock()
+		unlockCommit := s.lockSubjectCommit(subj)
+		defer unlockCommit()
 		pol := s.vaultValidationPolicy(subj)
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if status, msg := s.vaultMitmWriteStatusLocked(); status != 0 {
+			return func() { http.Error(w, msg, status) }
+		}
 		if s.vaultRecoveryActive() || s.vaultFiles == nil || s.subjectRebindingLocked(subj) || s.vaultSealedLocked(subj) {
 			return func() { http.Error(w, "Vault initialization unavailable", 503) }
 		}
@@ -332,8 +335,8 @@ func (s *fastSandboxPolicyServer) handleVaultState(w http.ResponseWriter, r *htt
 		if record.VaultContract == nil {
 			return func() { http.Error(w, "Vault writer not selected", 404) }
 		}
-		s.policyCommitMu.Lock()
-		defer s.policyCommitMu.Unlock()
+		unlockCommit := s.lockSubjectCommit(subj)
+		defer unlockCommit()
 		pol := s.vaultValidationPolicy(subj)
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -361,6 +364,9 @@ func (s *fastSandboxPolicyServer) handleVaultState(w http.ResponseWriter, r *htt
 			}
 			reply := s.writerReply(record, vf, full)
 			return func() { writeJSON(w, 200, reply) }
+		}
+		if status, msg := s.vaultMitmWriteStatusLocked(); status != 0 {
+			return func() { http.Error(w, msg, status) }
 		}
 		if req.ExpectedState != (vaultStateToken{vf.StateLineage, vf.StateRevision}) {
 			return func() { http.Error(w, "private state precondition mismatch", 412) }
@@ -443,6 +449,8 @@ func (s *fastSandboxPolicyServer) handleVaultState(w http.ResponseWriter, r *htt
 // Keep the owner record indefinitely, but remove credential bytes only after
 // matching the contract. Missing bytes are acceptable for a retried removal.
 func (s *fastSandboxPolicyServer) retireWriterVault(subj subject.Subject, record *strictOwnerRecord) error {
+	unlockCommit := s.lockSubjectCommit(subj)
+	defer unlockCommit()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.vaultFiles == nil || s.vaultRecoveryActive() {

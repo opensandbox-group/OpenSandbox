@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -28,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/dnsproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/nftables"
 )
 
@@ -303,4 +305,107 @@ func TestNewForwardHostResolverUsesStaticSnapshotAndInProcessDNS(t *testing.T) {
 	require.Equal(t, []string{"gateway.team-a.svc.cluster.local"}, queried)
 	require.Equal(t, "gateway.team-a.svc.cluster.local", installedDomain)
 	require.Len(t, installed, 2)
+}
+
+func TestNewForwardTelemetryDialerIsolatesHostsAndUpdatesNft(t *testing.T) {
+	dir := t.TempDir()
+	snapshotHosts := filepath.Join(dir, "snapshot-hosts")
+	resolvPath := filepath.Join(dir, "resolv.conf")
+	require.NoError(t, os.WriteFile(snapshotHosts, []byte("10.42.0.9 otel.monitoring.svc\n"), 0o600))
+	require.NoError(t, os.WriteFile(resolvPath, []byte("search monitoring.svc.cluster.local\nnameserver 10.96.0.10\n"), 0o600))
+
+	// 1. Static snapshot hosts entry pins the address in memory without DNS or /etc/hosts reads.
+	epStatic := &nftables.UpstreamProxyEndpoint{
+		Port: 4318,
+		Mark: constants.TelemetryMarkValue,
+		IPs:  dnsproxy.HostsFileIPs("otel.monitoring.svc", snapshotHosts),
+	}
+	var dialedAddr string
+	staticDial := newForwardTelemetryDialer(
+		epStatic,
+		"otel.monitoring.svc",
+		resolvPath,
+		func(context.Context, string) ([]nftables.ResolvedIP, error) {
+			t.Fatal("DNS must not run when immutable snapshot hosts provides static IPs")
+			return nil, nil
+		},
+		nil,
+		nil,
+		func(_ context.Context, _, address string) (net.Conn, error) {
+			dialedAddr = address
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		},
+	)
+	conn, err := staticDial(context.Background(), "tcp", "otel.monitoring.svc:4318")
+	require.NoError(t, err)
+	_ = conn.Close()
+	require.Equal(t, "10.42.0.9:4318", dialedAddr)
+
+	// Unexpected host or port must be rejected even if the caller tries to redirect.
+	_, err = staticDial(context.Background(), "tcp", "evil.example.com:4318")
+	require.Error(t, err)
+	_, err = staticDial(context.Background(), "tcp", "otel.monitoring.svc:9999")
+	require.Error(t, err)
+
+	// 2. Hostname without static snapshot entry resolves via in-process DNS,
+	// rejects loopback rebinding, and installs allowed IPs into nft before dialing.
+	epDNS := &nftables.UpstreamProxyEndpoint{Port: 4317, Mark: constants.TelemetryMarkValue}
+	var nftAdded []nftables.ResolvedIP
+	dnsDial := newForwardTelemetryDialer(
+		epDNS,
+		"collector",
+		resolvPath,
+		func(_ context.Context, name string) ([]nftables.ResolvedIP, error) {
+			if name == "collector.monitoring.svc.cluster.local" {
+				return []nftables.ResolvedIP{
+					{Addr: netip.MustParseAddr("127.0.0.1"), TTL: 60 * time.Second},
+					{Addr: netip.MustParseAddr("10.96.77.88"), TTL: 60 * time.Second},
+				}, nil
+			}
+			return nil, nil
+		},
+		func(_ context.Context, _ string, ips []nftables.ResolvedIP) error {
+			nftAdded = append(nftAdded, ips...)
+			return nil
+		},
+		nil,
+		func(_ context.Context, _, address string) (net.Conn, error) {
+			require.Len(t, nftAdded, 1, "nft telemetry allow set must be updated before dialing")
+			dialedAddr = address
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		},
+	)
+	conn, err = dnsDial(context.Background(), "tcp", "collector:4317")
+	require.NoError(t, err)
+	_ = conn.Close()
+	require.Equal(t, "10.96.77.88:4317", dialedAddr)
+
+	// 3. Literal IPv6 endpoint accepts uncompressed IPv6 spelling in DialContext.
+	epV6 := &nftables.UpstreamProxyEndpoint{
+		Port: 4318,
+		Mark: constants.TelemetryMarkValue,
+		IPs:  []netip.Addr{netip.MustParseAddr("2001:db8::1")},
+	}
+	v6Dial := newForwardTelemetryDialer(
+		epV6,
+		"",
+		resolvPath,
+		nil,
+		nil,
+		nil,
+		func(_ context.Context, _, address string) (net.Conn, error) {
+			dialedAddr = address
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		},
+	)
+	conn, err = v6Dial(context.Background(), "tcp", "[2001:0db8::1]:4318")
+	require.NoError(t, err)
+	_ = conn.Close()
+	require.Equal(t, "[2001:db8::1]:4318", dialedAddr)
 }

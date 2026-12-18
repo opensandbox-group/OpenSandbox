@@ -187,19 +187,25 @@ internal sealed class CodesAdapter : ICodes, IExecdHealth
         _logger.LogDebug("Running code stream (codeLength={CodeLength})", request.Code.Length);
         var json = JsonSerializer.Serialize(request, JsonOptions);
 
-        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, url)
-        {
-            Content = new StringContent(json, Encoding.UTF8, "application/json")
-        };
+        using var response = await _client.SendWithWakeRetryAsync(
+            () =>
+            {
+                var httpRequest = new HttpRequestMessage(HttpMethod.Post, url)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json")
+                };
 
-        httpRequest.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("text/event-stream"));
+                httpRequest.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("text/event-stream"));
 
-        foreach (var header in _headers)
-        {
-            httpRequest.Headers.TryAddWithoutValidation(header.Key, header.Value);
-        }
+                foreach (var header in _headers)
+                {
+                    httpRequest.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                }
 
-        using var response = await _sseHttpClient.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+                return httpRequest;
+            },
+            cancellationToken,
+            (req, ct) => _sseHttpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)).ConfigureAwait(false);
 
         await foreach (var ev in SseParser.ParseJsonEventStreamAsync<ServerStreamEvent>(response, "Run code failed", cancellationToken).ConfigureAwait(false))
         {
@@ -245,7 +251,8 @@ internal sealed class CodesAdapter : ICodes, IExecdHealth
         // Infer the exit code the same way CommandsAdapter does.
         if (execution.Error != null)
         {
-            execution.ExitCode = int.TryParse(execution.Error.Value, out var exitCode) ? exitCode : null;
+            execution.ExitCode = execution.Error.ExitCode
+                ?? (int.TryParse(execution.Error.Value?.Trim(), out var exitCode) ? exitCode : null);
         }
         else if (execution.Complete != null)
         {

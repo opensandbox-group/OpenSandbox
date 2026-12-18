@@ -59,20 +59,32 @@ func exchangeSourceFactory(raw json.RawMessage) (CredentialSource, error) {
 }
 
 func validateResolverEndpoint(endpoint string) (string, error) {
+	if strings.ContainsAny(endpoint, "?#") {
+		return "", fmt.Errorf("exchange credential endpoint %q must not carry a query or fragment", endpoint)
+	}
 	switch {
 	case strings.HasPrefix(endpoint, "unix://"):
+		parsed, err := url.Parse(endpoint)
+		if err != nil || parsed.Host != "" || parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
+			return "", fmt.Errorf("exchange credential endpoint %q must be an absolute unix:///path", endpoint)
+		}
 		path := strings.TrimPrefix(endpoint, "unix://")
-		if !strings.HasPrefix(path, "/") || len(path) < 2 {
+		if !strings.HasPrefix(path, "/") || len(path) < 2 || parsed.Path == "/" || strings.HasPrefix(path, "//") {
 			return "", fmt.Errorf("exchange credential endpoint %q must be an absolute unix:///path", endpoint)
 		}
 		return endpoint, nil
-	case strings.HasPrefix(endpoint, "https://"):
+	case strings.HasPrefix(endpoint, "https://"), strings.HasPrefix(endpoint, "http://"):
 		parsed, err := url.Parse(endpoint)
 		if err != nil {
-			return "", fmt.Errorf("exchange credential endpoint %q is not a valid https URL", endpoint)
+			return "", fmt.Errorf("exchange credential endpoint %q is not a valid URL", endpoint)
 		}
-		if parsed.Hostname() == "" || parsed.User != nil {
-			return "", fmt.Errorf("exchange credential endpoint %q must address https://host[:port]", endpoint)
+		scheme := strings.ToLower(parsed.Scheme)
+		host := parsed.Hostname()
+		if host == "" || parsed.User != nil {
+			return "", fmt.Errorf("exchange credential endpoint %q must address %s://host[:port]", endpoint, scheme)
+		}
+		if scheme == "http" && !isLoopbackHost(host) {
+			return "", fmt.Errorf("exchange credential endpoint %q uses http:// which is restricted to loopback hosts (localhost, 127.0.0.1, [::1])", endpoint)
 		}
 		if port := parsed.Port(); port != "" {
 			value, err := strconv.Atoi(port)
@@ -80,17 +92,20 @@ func validateResolverEndpoint(endpoint string) (string, error) {
 				return "", fmt.Errorf("exchange credential endpoint %q has an invalid port", endpoint)
 			}
 		}
-		if parsed.RawQuery != "" || parsed.Fragment != "" || parsed.RawFragment != "" {
+		if parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || parsed.RawFragment != "" {
 			return "", fmt.Errorf("exchange credential endpoint %q must not carry a query or fragment", endpoint)
 		}
-		// Aligned with parseResolverEndpoint: a prefix the transport rejects
-		// must fail at admission, not surface as per-request 503s. A bare "/"
-		// is the empty prefix and stays valid.
-		if path := parsed.EscapedPath(); path != "/" && strings.HasSuffix(path, "/") {
+		// Aligned with parseResolverEndpoint and CanonicalResolverAudience:
+		// encoded slashes (%2F) or trailing slashes must fail at admission.
+		escapedPath := parsed.EscapedPath()
+		if strings.Contains(strings.ToLower(escapedPath), "%2f") {
+			return "", fmt.Errorf("exchange credential endpoint %q path prefix must not contain encoded slashes", endpoint)
+		}
+		if (escapedPath != "/" && strings.HasSuffix(escapedPath, "/")) || (parsed.Path != "/" && strings.HasSuffix(parsed.Path, "/")) {
 			return "", fmt.Errorf("exchange credential endpoint %q path prefix must not end with /", endpoint)
 		}
 		return endpoint, nil
 	default:
-		return "", fmt.Errorf("exchange credential endpoint %q must use the unix:/// or https:// scheme", endpoint)
+		return "", fmt.Errorf("exchange credential endpoint %q must use unix:///, https://, or loopback http://", endpoint)
 	}
 }

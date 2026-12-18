@@ -912,6 +912,61 @@ func TestVaultPersistFailureResponseIsGeneric(t *testing.T) {
 	assert.NotContains(t, rec.Body.String(), "no space")
 }
 
+func TestVaultPersistDeleteHealsDegradedV1Subjects(t *testing.T) {
+	for _, cause := range []string{"corrupt-v1", "reload-rejected", "policy-degraded"} {
+		t.Run(cause, func(t *testing.T) {
+			h := newVaultPersistHarness(t)
+			h.srv.startSubjectDrainWithTLSAdmission(true)
+			t.Cleanup(func() { h.srv.subjectDrain.cancel(); <-h.srv.subjectDrain.done })
+			ipc := readinessReceiver(t, h.srv)
+
+			switch cause {
+			case "corrupt-v1":
+				h.fileFor(vaultTestUID).data = []byte("{corrupt json")
+				h.fileFor(vaultTestUID).exists = true
+			case "reload-rejected":
+				uncovered := `{"credentials":[{"name":"tok","source":{"type":"inline","value":"sekret"}}],` +
+					`"bindings":[{"name":"api","match":{"hosts":["other.example.com"]},"auth":{"type":"bearer","credential":"tok"}}]}`
+				h.seedVaultFile(vaultTestUID, testFenceR, testFenceA, 3, uncovered)
+			case "policy-degraded":
+				pp, err := newPolicyPersistence(t.TempDir())
+				require.NoError(t, err)
+				pf := &fakeVaultFile{data: []byte("{corrupt policy"), exists: true}
+				pp.newFile = func(string) (vaultFileStore, error) { return pf, nil }
+				h.srv.SetPolicyFiles(pp)
+				h.seedVaultFile(vaultTestUID, testFenceR, testFenceA, 2, vaultFullBody())
+			}
+
+			require.Equal(t, http.StatusOK, doAction(t, h.srv, bindBody(t, vaultTestUID, vaultTestIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+			require.Equal(t, http.StatusOK, doAction(t, h.srv, hookBody(t, vaultTestUID, testFenceR, testFenceA, constants.HookRuntimeReady)).Code)
+			requireReadinessBlocked(t, h.srv, vaultTestUID, testFenceR, testFenceA)
+			assert.Equal(t, []string{vaultTestUID}, mustStatus(t, h.srv).DegradedVaults)
+			if cause != "corrupt-v1" {
+				assert.True(t, h.fileFor(vaultTestUID).exists, "degraded v1 file starts kept on disk")
+			}
+
+			// DELETE /vault/{uid} must self-heal the degraded v1 slice: unlink
+			// any remaining v1 file, clear the degraded mark, publish and wait
+			// for the authoritative empty snapshot ACK, and return 204.
+			rec := doVault(t, h.srv, http.MethodDelete, vaultTestUID, "", "")
+			require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+			assert.False(t, h.fileFor(vaultTestUID).exists, "degraded v1 file must be unlinked on DELETE")
+			assert.Empty(t, mustStatus(t, h.srv).DegradedVaults)
+
+			// Once healed to authoritative empty, an immediate repeat DELETE returns 404.
+			rec = doVault(t, h.srv, http.MethodDelete, vaultTestUID, "", "")
+			assert.Equal(t, http.StatusNotFound, rec.Code)
+
+			if cause == "policy-degraded" {
+				// Heal the separate degraded policy slice before checking subject readiness.
+				require.Equal(t, http.StatusOK, doPolicy(t, h.srv, http.MethodPut, vaultTestUID, policyPutDoc(*vaultAllowPolicy(), 0, false, false), "").Code)
+			}
+			waitReadiness(t, h.srv, vaultTestUID, testFenceR, testFenceA)
+			waitSubjectInstalled(t, ipc, lifecycleTarget(t, vaultTestUID, testFenceR, testFenceA), latestSubjectSnapshot(t, h.srv, vaultTestUID))
+		})
+	}
+}
+
 // Shared helpers
 
 func mustRevision(t *testing.T, rec *httptest.ResponseRecorder) int64 {

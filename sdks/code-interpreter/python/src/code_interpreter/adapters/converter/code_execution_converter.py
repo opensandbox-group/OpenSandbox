@@ -98,19 +98,3 @@ class CodeExecutionConverter:
             id=context_id,
             language=api_context.language
         )
-
-    @staticmethod
-    def from_api_code_context_dict(api_context: dict[str, Any]) -> CodeContext:
-        """
-        Converts API code context dictionary to domain CodeContext.
-
-        Args:
-            api_context: API response dictionary containing context data
-
-        Returns:
-            Domain model code context
-        """
-        return CodeContext(
-            id=api_context.get("id"),
-            language=api_context.get("language", "python")
-        )

@@ -69,7 +69,9 @@ internal sealed class ProtectedRedirectHandler : DelegatingHandler
                 (status == 303 && request.Method != HttpMethod.Get && request.Method != HttpMethod.Head))
             {
                 request.Method = HttpMethod.Get;
+                var oldContent = request.Content;
                 request.Content = null;
+                oldContent?.Dispose();
                 request.Headers.TransferEncodingChunked = false;
             }
 

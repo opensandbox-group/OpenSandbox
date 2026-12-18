@@ -184,9 +184,19 @@ func chownConfCA(confDir string, uid, gid int) error {
 	if err := os.Chown(confDir, uid, gid); err != nil {
 		return fmt.Errorf("chown confdir %s: %w", confDir, err)
 	}
-	for _, name := range []string{confCAKeyName, mitmCACertName} {
-		if err := os.Chown(filepath.Join(confDir, name), uid, gid); err != nil {
-			return fmt.Errorf("chown %s: %w", name, err)
+	for _, item := range []struct {
+		name string
+		mode os.FileMode
+	}{
+		{confCAKeyName, 0o600},
+		{mitmCACertName, 0o644},
+	} {
+		path := filepath.Join(confDir, item.name)
+		if err := os.Chmod(path, item.mode); err != nil {
+			return fmt.Errorf("chmod %s: %w", item.name, err)
+		}
+		if err := os.Chown(path, uid, gid); err != nil {
+			return fmt.Errorf("chown %s: %w", item.name, err)
 		}
 	}
 	return nil

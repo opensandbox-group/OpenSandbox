@@ -3,23 +3,10 @@
 {{- $dartDiscover := printf "dns:dart.%s.svc.cluster.local:%d" $ns (int .Values.runtime.dartPeerPort) }}
 {{- $probeCmd := printf "curl -fsS -X POST --unix-socket %s/runtime.sock -H 'Content-Type: application/json' -d \"{\\\"podUid\\\":\\\"$POD_UID\\\",\\\"namespace\\\":\\\"%s\\\"}\" http://firecracker-agent/v1/health | grep -q '\"ok\":true'" .Values.runtime.socketDir $ns }}
 {{- $overlaybdRecoveryMode := "auto" }}
-{{- $overlaybdRecoveryTimeout := 60 }}
 {{- if .Values.runtime.overlaybd.enabled }}
 {{-   $overlaybdRecoveryMode = default "auto" .Values.runtime.overlaybd.recoveryMode }}
-{{-   if not (has $overlaybdRecoveryMode (list "off" "auto" "manual")) }}
-{{-     fail (printf "runtime.overlaybd.recoveryMode must be off, auto, or manual (got %v)" $overlaybdRecoveryMode) }}
-{{-   end }}
-{{-   if hasKey .Values.runtime.overlaybd "recoveryTimeout" }}
-{{-     if not (kindIs "invalid" .Values.runtime.overlaybd.recoveryTimeout) }}
-{{-       $rawTimeout := printf "%v" .Values.runtime.overlaybd.recoveryTimeout }}
-{{-       if not (regexMatch "^[1-9][0-9]*$" $rawTimeout) }}
-{{-         fail (printf "runtime.overlaybd.recoveryTimeout must be an integer between 1 and 600 (got %v)" .Values.runtime.overlaybd.recoveryTimeout) }}
-{{-       end }}
-{{-       $overlaybdRecoveryTimeout = int .Values.runtime.overlaybd.recoveryTimeout }}
-{{-     end }}
-{{-   end }}
-{{-   if or (lt $overlaybdRecoveryTimeout 1) (gt $overlaybdRecoveryTimeout 600) }}
-{{-     fail (printf "runtime.overlaybd.recoveryTimeout must be an integer between 1 and 600 (got %d)" $overlaybdRecoveryTimeout) }}
+{{-   if not (has $overlaybdRecoveryMode (list "off" "auto")) }}
+{{-     fail (printf "runtime.overlaybd.recoveryMode must be off or auto (got %v)" $overlaybdRecoveryMode) }}
 {{-   end }}
 {{- end }}
 ---
@@ -254,11 +241,12 @@ spec:
         imagePullPolicy: {{ .Values.runtime.image.pullPolicy }}
         {{- if .Values.runtime.overlaybd.enabled }}
         # The first host-readiness pass pings the node ublkd socket once;
-        # gate on it so the check doesn't race the sidecar's startup (including
-        # startup ublk recovery and pool prewarm when recovery is enabled).
+        # gate on it so the check doesn't race the sidecar's startup (60s when
+        # recovery is off; 90s when auto recovery is enabled to cover the
+        # built-in 60s recovery window plus 30s headroom).
         {{- $sockWaitIters := 300 }}
-        {{- if ne $overlaybdRecoveryMode "off" }}
-        {{-   $sockWaitIters = mul (add $overlaybdRecoveryTimeout 30) 5 }}
+        {{- if eq $overlaybdRecoveryMode "auto" }}
+        {{-   $sockWaitIters = 450 }}
         {{- end }}
         command: ["/bin/sh", "-ec"]
         args:
@@ -280,12 +268,10 @@ spec:
         # Relaxes the XFS/reflink node readiness requirement.
         - name: FAST_SANDBOX_OCI_ENABLED
           value: "true"
-        # Keep in sync with overlaybd-ublkd so readiness waits through the full
-        # startup recovery window when recoveryTimeout is customized.
+        # Keep in sync with overlaybd-ublkd so readiness waits through the
+        # built-in startup recovery window when auto recovery is enabled.
         - name: OVERLAYBD_RECOVERY_MODE
           value: {{ $overlaybdRecoveryMode | quote }}
-        - name: OVERLAYBD_RECOVERY_TIMEOUT
-          value: {{ $overlaybdRecoveryTimeout | quote }}
         {{- end }}
         - name: FAST_SANDBOX_AGENT_CONFIG
           value: /etc/fast-sandbox/agent-config/agent.yaml
@@ -304,6 +290,15 @@ spec:
               fieldPath: status.podIP
         securityContext:
           privileged: true
+        # Announce node-runtime drain before SIGTERM closes runtime.sock so
+        # Fastlets fence new unpinned creates while sockets are still live.
+        lifecycle:
+          preStop:
+            exec:
+              command:
+              - /bin/sh
+              - -ec
+              - {{ printf "mkdir -p %s; touch %s/draining; if [ \"$FAST_SANDBOX_OCI_ENABLED\" = true ] && [ -d /run/fast-sandbox/overlaybd ]; then touch /run/fast-sandbox/overlaybd/draining; fi; sleep 5" .Values.runtime.socketDir .Values.runtime.socketDir | quote }}
         readinessProbe:
           exec:
             # $POD_UID must expand inside sh (double quotes): a single-quoted
@@ -377,18 +372,26 @@ spec:
           value: {{ .Values.runtime.overlaybd.poolSizeGB | quote }}
         - name: OVERLAYBD_RECOVERY_MODE
           value: {{ $overlaybdRecoveryMode | quote }}
-        - name: OVERLAYBD_RECOVERY_TIMEOUT
-          value: {{ $overlaybdRecoveryTimeout | quote }}
         securityContext:
           privileged: true
+        # Hold off SIGTERM for the preStop drain window so ublkd.sock stays
+        # live while Fastlets observe the drain marker and stop new creates.
+        lifecycle:
+          preStop:
+            exec:
+              command:
+              - /bin/sh
+              - -ec
+              - 'if [ "$FAST_SANDBOX_OCI_ENABLED" = true ]; then mkdir -p /run/fast-sandbox/overlaybd; touch /run/fast-sandbox/overlaybd/draining; sleep 5; fi'
         {{- with .Values.runtime.resources.ublkd }}
         resources:
           {{- toYaml . | nindent 10 }}
         {{- end }}
-        {{- if ne $overlaybdRecoveryMode "off" }}
+        {{- if eq $overlaybdRecoveryMode "auto" }}
         # overlaybd-ublkd completes startup recovery and pool prewarm before
-        # binding ublkd.sock; hold off livenessProbe across the configured
-        # recovery window plus headroom so kubelet does not kill a recovering daemon.
+        # binding ublkd.sock; hold off livenessProbe across the built-in 60s
+        # recovery window plus 30s headroom (18 * 5s = 90s) so kubelet does not
+        # kill a recovering daemon.
         startupProbe:
           exec:
             command:
@@ -397,7 +400,7 @@ spec:
             - curl -fsS --max-time 2 --unix-socket /run/fast-sandbox/overlaybd/ublkd.sock http://localhost/v1/ping
           periodSeconds: 5
           timeoutSeconds: 3
-          failureThreshold: {{ div (add $overlaybdRecoveryTimeout 34) 5 }}
+          failureThreshold: 18
         {{- end }}
         readinessProbe:
           exec:
@@ -456,6 +459,11 @@ spec:
           containerPort: 9092
         securityContext:
           privileged: true
+        # Keep the node-cleanup socket alive through the preStop drain window.
+        lifecycle:
+          preStop:
+            exec:
+              command: ["/bin/sh", "-ec", "sleep 5"]
         env:
         - name: NODE_NAME
           valueFrom:

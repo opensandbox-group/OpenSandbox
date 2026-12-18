@@ -366,6 +366,39 @@ class ExchangeResolveTest(TestCase):
                 self.assertEqual(SECRET, flow.request.headers["authorization"])
                 self.assertIsNone(flow.response)
 
+    def test_h2_end_stream_bodyless_get_and_delete_resolve_body_digest(self) -> None:
+        binding = _exchange_binding()
+        binding["match"]["methods"] = ["GET", "DELETE"]
+        binding["exchange"]["bodyDigest"] = "sha256"
+        vault = self.system.ActiveVault(12, [binding], [])
+        self.system._load_active_vault = lambda _client_ip=None: vault
+
+        for method, mark_via_attr in (("GET", True), ("DELETE", False)):
+            with self.subTest(method=method):
+                self.system.ctx.options.scripts = []
+                flow = _Flow()
+                flow.request.method = method
+                flow.request.http_version = "HTTP/2.0"
+                if mark_via_attr:
+                    setattr(flow.request, self.system.REQUEST_H2_END_STREAM_ATTR, True)
+                else:
+                    flow.metadata[self.system.FLOW_H2_END_STREAM_KEY] = True
+                calls = self._decision_transport()
+
+                asyncio.run(self.system.requestheaders(flow))
+                self.assertFalse(flow.killed)
+                self.assertEqual([], calls)
+                self.assertIn(self.system.FLOW_BODY_RESOLVE_KEY, flow.metadata)
+
+                flow.request.raw_content = b""
+                asyncio.run(self.system.request(flow))
+
+                self.assertFalse(flow.killed)
+                self.assertIsNone(flow.response)
+                frame = calls[0][3]["request"]
+                self.assertEqual(hashlib.sha256(b"").hexdigest(), frame["bodySha256"])
+                self.assertEqual(SECRET, flow.request.headers["authorization"])
+
     def test_body_digest_rejects_unbounded_requests_before_resolution(self) -> None:
         for kind in ("chunked", "oversized", "streaming", "h2_unknown", "custom_script"):
             with self.subTest(kind=kind):
@@ -978,6 +1011,23 @@ class ExchangeResolveTest(TestCase):
         asyncio.run(self.system.requestheaders(flow))
 
         self.assertFalse(flow.killed)
+        self.assertEqual(407, flow.response.status_code)
+
+    def test_h2_end_stream_failure_without_content_length_is_buffered_407(self) -> None:
+        self._install_vault()
+        self._install_transport(
+            lambda payload: (_ for _ in ()).throw(
+                self.system.CredentialResolveError("http_409")
+            )
+        )
+        flow = _Flow()
+        flow.request.http_version = "HTTP/2.0"
+        setattr(flow.request, self.system.REQUEST_H2_END_STREAM_ATTR, True)
+
+        asyncio.run(self.system.requestheaders(flow))
+
+        self.assertFalse(flow.killed)
+        self.assertIsNotNone(flow.response)
         self.assertEqual(407, flow.response.status_code)
 
     # -- timeout budget derivation ---------------------------------------------

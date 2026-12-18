@@ -36,6 +36,12 @@ var ErrUidModeUnavailable = errors.New("requested uid mode is unavailable")
 // gate failure.
 var ErrSessionPrivateNetUnavailable = errors.New("requested private network namespace is unavailable")
 
+// ErrInvalidIsolatedSessionOptions indicates that an isolated session create
+// request names mounts the runner cannot honour: overlapping or shadowed bind
+// destinations, sources outside the allowlist, or a workspace path that can
+// never be a directory. Retrying the same request cannot succeed.
+var ErrInvalidIsolatedSessionOptions = errors.New("invalid isolated session options")
+
 // ErrSessionTeardownTimeout indicates that a session workload could not be
 // reaped within the bounded teardown window. The caller must retain ownership
 // and retry cleanup rather than treating deletion as successful.
@@ -68,9 +74,9 @@ var ErrSessionNotActive = errors.New("isolated session is not active")
 // offers no kernel for the requested language, so retrying cannot succeed.
 var ErrUnsupportedLanguage = errors.New("unsupported language")
 
-// ErrInvalidContextCwd indicates that a code context's working directory
-// cannot be resolved or created, so retrying the Jupyter request cannot help.
-var ErrInvalidContextCwd = errors.New("invalid code context cwd")
+// ErrInvalidContextCwd indicates that the working directory of a code context
+// or a bash session cannot be resolved or created, so retrying cannot help.
+var ErrInvalidContextCwd = errors.New("invalid cwd")
 
 // ExitCodeError reports that code run in an isolated session finished with a
 // non-zero exit status.

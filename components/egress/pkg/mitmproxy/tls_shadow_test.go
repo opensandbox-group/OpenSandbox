@@ -52,11 +52,11 @@ func TestShadowOutputReachesOTLP(t *testing.T) {
 	shutdown, err := telemetry.Init(context.Background())
 	require.NoError(t, err)
 	defer func() { require.NoError(t, shutdown(context.Background())) }()
-	forwardMitmdumpOutput(io.NopCloser(strings.NewReader(
-		"[12:34:56.000] credential proxy: tls-shadow binding_host\n" +
-			"credential proxy: tls-shadow binding_host\n" +
-			"credential proxy: tls-shadow lookup_failed\n" +
-			"credential proxy: tls-shadow secret.example.com\n" +
+	forwardMitmdumpOutput(nil, io.NopCloser(strings.NewReader(
+		"[12:34:56.000] credential proxy: tls-shadow binding_host\n"+
+			"credential proxy: tls-shadow binding_host\n"+
+			"credential proxy: tls-shadow lookup_failed\n"+
+			"credential proxy: tls-shadow secret.example.com\n"+
 			"10.0.0.1: GET /credential proxy: tls-shadow binding_host\n")))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

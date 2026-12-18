@@ -22,6 +22,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"time"
 )
 
 func StartActiveSocketServer(
@@ -32,7 +34,7 @@ func StartActiveSocketServer(
 	if activeHandler == nil {
 		return nil, nil, fmt.Errorf("active credential vault handler is required")
 	}
-	return startActiveSocketServer(func(w http.ResponseWriter, _ *http.Request) { activeHandler(w) }, nil, socketPath, socketGID)
+	return startActiveSocketServer(func(w http.ResponseWriter, _ *http.Request) { activeHandler(w) }, nil, nil, socketPath, socketGID)
 }
 
 // StartActiveSocketServerRequestAware passes the request to active-vault
@@ -49,12 +51,24 @@ func StartActiveSocketServerRequestAware(
 	if activeHandler == nil {
 		return nil, nil, fmt.Errorf("active credential vault handler is required")
 	}
-	return startActiveSocketServer(activeHandler, resolveHandler, socketPath, socketGID)
+	return startActiveSocketServer(activeHandler, resolveHandler, nil, socketPath, socketGID)
+}
+
+// StartFastSandboxActiveSocketServer also serves the subject receiver's private
+// per-request HTTP origin checks when originHandler is set.
+func StartFastSandboxActiveSocketServer(
+	activeHandler func(http.ResponseWriter, *http.Request),
+	resolveHandler, originHandler http.Handler, socketPath string, socketGID int,
+) (*http.Server, func(context.Context) error, error) {
+	if activeHandler == nil {
+		return nil, nil, fmt.Errorf("active credential vault handler is required")
+	}
+	return startActiveSocketServer(activeHandler, resolveHandler, originHandler, socketPath, socketGID)
 }
 
 func startActiveSocketServer(
 	activeHandler func(http.ResponseWriter, *http.Request),
-	resolveHandler http.Handler,
+	resolveHandler, originHandler http.Handler,
 	socketPath string,
 	socketGID int,
 ) (*http.Server, func(context.Context) error, error) {
@@ -123,7 +137,25 @@ func startActiveSocketServer(
 		resolveHandler.ServeHTTP(w, r)
 	})
 
-	srv := &http.Server{Handler: mux}
+	if originHandler != nil {
+		mux.Handle("POST /credential-vault/_http-origin", originHandler)
+	}
+	ownerUID := os.Geteuid()
+	authorizedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peer, _ := r.Context().Value(activePeerKey{}).(activeSocketPeer)
+		if !authorizeActiveSocketPeer(peer, socketGID, ownerUID, runtime.GOOS == "linux") {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+	srv := &http.Server{
+		Handler:           authorizedHandler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
+			return context.WithValue(ctx, activePeerKey{}, readActiveSocketPeer(conn))
+		},
+	}
 	errCh := make(chan error, 1)
 	go func() {
 		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -149,4 +181,22 @@ func startActiveSocketServer(
 		return nil
 	}
 	return srv, cleanup, nil
+}
+
+type activePeerKey struct{}
+
+// ActiveSocketPeerPID is set by the private Unix listener at accept. Zero means unknown.
+func ActiveSocketPeerPID(ctx context.Context) int {
+	peer, _ := ctx.Value(activePeerKey{}).(activeSocketPeer)
+	return peer.pid
+}
+
+func authorizeActiveSocketPeer(peer activeSocketPeer, socketGID, ownerUID int, isLinux bool) bool {
+	if !isLinux || socketGID < 0 {
+		return true
+	}
+	if !peer.known || peer.pid <= 0 {
+		return false
+	}
+	return int(peer.uid) == ownerUID || int(peer.gid) == socketGID
 }

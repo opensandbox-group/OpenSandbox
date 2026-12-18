@@ -83,6 +83,12 @@ func ProxyMiddleware() gin.HandlerFunc {
 		if len(parts) == 2 && parts[1] != "" {
 			path += parts[1]
 		}
+		// Cut the escaped path at the same slashes, so an escaped character
+		// such as %2F reaches the upstream as sent instead of decoded.
+		rawPath := "/"
+		if escaped := strings.SplitN(r.URL.EscapedPath(), "/", 4); len(escaped) == 4 {
+			rawPath += escaped[3]
+		}
 
 		target := &url.URL{
 			Scheme: "http",
@@ -101,7 +107,7 @@ func ProxyMiddleware() gin.HandlerFunc {
 			req.URL.Host = "127.0.0.1:" + port
 			req.URL.Path = path
 			req.URL.RawQuery = r.URL.RawQuery
-			req.URL.RawPath = ""
+			req.URL.RawPath = rawPath
 			req.RequestURI = ""
 
 			req.Header.Set("X-Forwarded-For", getClientIP(r))

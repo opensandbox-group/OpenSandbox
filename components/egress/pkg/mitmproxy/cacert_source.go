@@ -15,6 +15,7 @@
 package mitmproxy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -28,8 +29,15 @@ type caFileOpener func(*os.Root, string) (*os.File, error)
 // One deadline covers discovery and projected-version removal. Every attempt
 // reads the same descriptor whose identity was checked during rooted traversal.
 func readPrivateCACert(candidates []string, exportRoot string, deadline time.Time, openFile caFileOpener) ([]byte, error) {
+	return readPrivateCACertContext(context.Background(), candidates, exportRoot, deadline, openFile)
+}
+
+func readPrivateCACertContext(ctx context.Context, candidates []string, exportRoot string, deadline time.Time, openFile caFileOpener) ([]byte, error) {
 	lastErr := os.ErrNotExist
 	for time.Now().Before(deadline) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		for _, candidate := range candidates {
 			info, err := os.Stat(candidate)
 			if err != nil {
@@ -64,7 +72,15 @@ func readPrivateCACert(candidates []string, exportRoot string, deadline time.Tim
 			lastErr = err
 			break
 		}
-		time.Sleep(min(pollInterval, time.Until(deadline)))
+		wait := min(pollInterval, time.Until(deadline))
+		if wait <= 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
 	}
 	return nil, fmt.Errorf("mitmproxy CA not readable before startup deadline (tried: %v): %w", candidates, lastErr)
 }

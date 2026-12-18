@@ -129,7 +129,7 @@ export function SnapshotsPage() {
   const columns: ColumnsType<Snapshot> = [
     { title: 'ID', dataIndex: 'id' },
     { title: 'Name', dataIndex: 'name', render: (v) => v ?? '—' },
-    { title: 'Source Sandbox', dataIndex: 'sourceSandboxId' },
+    { title: 'Source Sandbox', dataIndex: 'sandboxId' satisfies keyof Snapshot },
     {
       title: 'Status',
       render: (_, r) => <SandboxStateTag state={r.status?.state} />,

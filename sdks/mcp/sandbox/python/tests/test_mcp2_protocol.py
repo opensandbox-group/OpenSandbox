@@ -72,6 +72,9 @@ class _FakeSandbox:
         self.id = sandbox_id
         self.commands = _FakeCommands()
 
+    async def close(self) -> None:
+        return None
+
 
 class _FakeSandboxModule:
     @staticmethod

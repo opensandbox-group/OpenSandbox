@@ -646,3 +646,34 @@ def test_isolated_capabilities_parse_mode_availability() -> None:
     assert capabilities.userns_available is True
     assert not hasattr(capabilities, "commit_supported")
     assert not hasattr(capabilities, "diff_supported")
+
+
+def test_secret_fields_and_vault_mutation_dicts_redact_repr() -> None:
+    from opensandbox.config import ConnectionConfig
+    from opensandbox.models import CredentialVaultPatchRequest
+
+    auth = SandboxImageAuth(username="u", password="registry-secret-value")
+    assert "registry-secret-value" not in repr(auth)
+
+    ossfs = OSSFS(
+        bucket="b",
+        endpoint="oss-cn-hangzhou.aliyuncs.com",
+        accessKeyId="ak",
+        accessKeySecret="oss-secret-value",
+    )
+    assert "oss-secret-value" not in repr(ossfs)
+
+    patch = CredentialVaultPatchRequest(
+        credentials={
+            "add": [
+                {
+                    "name": "api",
+                    "source": {"type": "inline", "value": "vault-inline-secret"},
+                }
+            ]
+        }
+    )
+    assert "vault-inline-secret" not in repr(patch)
+
+    cfg = ConnectionConfig(transport=None)
+    assert cfg.owns_transport is True
