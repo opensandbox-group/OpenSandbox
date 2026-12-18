@@ -4,9 +4,18 @@
 
 > **Scaffold only.** Gate 0 of OSEP-0027 is pending. The binary loads and validates configuration and serves a liveness check. It registers no E2B routes and makes no calls to OpenSandbox or envd. This scaffold makes no SDK compatibility commitment.
 
-Two library packages support the planned adapter. [`pkg/rules`](pkg/rules) handles token derivation, template resolution, metadata encoding, timeouts and create options. [`pkg/native`](pkg/native) implements template-based create, get, delete, endpoint lookup and metadata patch against the [native lifecycle API](../../specs/sandbox-lifecycle.yml). The client retries selected read failures within a fixed attempt limit. It submits each mutation once. A lost response, a `429` on create or a `404` on metadata patch leaves the outcome ambiguous because the server may already have applied the write.
+[`pkg/rules`](pkg/rules) handles token derivation, template resolution, metadata encoding, timeouts and create options. [`pkg/native`](pkg/native) implements template-based create, get, delete, endpoint lookup and metadata patch against the [native lifecycle API](../../specs/sandbox-lifecycle.yml). The client retries selected read failures within a fixed attempt limit. It submits each mutation once. A lost response, a `429` on create or a `404` on metadata patch leaves the outcome ambiguous because the server may already have applied the write.
 
 The client honors the caller's context deadline. A positive `ClientConfig.RequestTimeout` overrides the supplied HTTP client's timeout. When both a deadline and a timeout apply, the earlier one wins. With neither set, each create request has 45 seconds and other requests have 15 seconds per attempt. These limits govern HTTP requests. The sandbox lifetime is set separately by `TimeoutSeconds`.
+
+[`pkg/adapter`](pkg/adapter) provides a standalone HTTP handler for one trusted administrative scope. It requires `X-API-KEY` and matches routes only under the configured compatibility prefix. Its constructor reserves the top-level `v1`, `v2` and `sandboxes` paths and requires an expected envd version in `MAJOR.MINOR.PATCH` format, at least `0.1.0`.
+
+- `POST /v2/sandboxes` validates options before allocation. It returns `201` after observing a running sandbox with a finite lifetime, initializing envd, confirming the native state again and opening route admission.
+- If initialization or admission fails, the handler attempts to revoke access and reads native state again before cleanup. It skips deletion if it cannot verify ownership, the template revision or a previously observed creation time. The read and delete are separate operations, so an external writer can still change the sandbox between them. The request log records `admission_revoked` and `native_delete` independently when cleanup runs.
+- `DELETE /sandboxes/{id}` checks ownership and revokes access before requesting deletion. A `204` requires confirmed revocation and either native acceptance or confirmation that the sandbox has terminated or no longer exists. If DELETE returns `404` for a previously live sandbox or loses its reply, the handler checks native state without repeating the mutation. An unresolved outcome returns `503` with `Should-Retry: false`. Physical cleanup can continue asynchronously.
+- A conflicting delete for the same ID on the same handler returns `409`. List, info, connect, pause and timeout changes return `501`.
+
+The caller supplies the native client, envd initializer and admission controller. Tests use an in-memory native backend and stand-ins for initialization and admission. Neither subcommand mounts this handler.
 
 Development commands and dependency guidelines: [DEVELOPMENT.md](DEVELOPMENT.md)
 
@@ -133,11 +142,12 @@ Precedence, highest first: `--listen` flag, environment variable, configuration 
 - A secret comes from one source. Setting both `E2B_SHIM_X` and `E2B_SHIM_X_FILE` for the same secret is an error.
 - Missing, empty, or unreadable secrets are errors.
 - For file sources, one trailing `\n` or `\r\n` is removed. No other trimming is applied. Environment values are used as is.
+- The standalone handler constructor (`adapter.New`) rejects `adapter_api_key` values with control characters or leading or trailing ASCII spaces. Spaces inside the key are significant.
 - Loaded secrets are redacted in every formatted, JSON, and log output of the configuration.
 
 ## Limitations
 
-- No E2B API, command, or file operation is implemented. The pinned SDK candidate `e2b==2.62.1`, envd `0.8.0`, and Fast Sandbox backends are not tested.
+- The binary exposes no E2B routes. The handler tests use local fixtures and do not exercise the pinned SDK candidate `e2b==2.62.1`, envd `0.8.0`, or a Fast Sandbox backend.
 - `/healthz` is liveness only.
 - `timeout_max_seconds` is not checked against the native server.
 - Template mappings are not checked against native templates.
