@@ -57,10 +57,6 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 		return ctrl.Result{}, err
 	}
 
-	if len(r.SnapshotExcludeContainers) > 0 && snapshot.Status.Phase == sandboxv1alpha1.SandboxSnapshotPhaseCommitting && len(snapshot.Status.Containers) == 0 {
-		return r.failSnapshotContainerFilter(ctx, snapshot, "no recorded snapshot targets; refusing to recreate the commit Job")
-	}
-
 	if r.SnapshotRegistry == "" {
 		msg := "snapshot-registry not configured in controller manager"
 		log.Error(nil, msg)
@@ -119,11 +115,6 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 		if len(sourceContainers) == 0 {
 			return r.failSnapshotContainerFilter(ctx, snapshot, "all containers were excluded by snapshot-exclude-containers")
 		}
-	}
-
-	// A controller restart can change or remove the filter while the Job is missing.
-	if recorded := snapshot.Status.Containers; len(recorded) > 0 && !sameSnapshotTargetNames(recorded, sourceContainers) {
-		return r.failSnapshotContainerFilter(ctx, snapshot, "resolved container names differ from the recorded snapshot targets; refusing to recreate the commit Job")
 	}
 
 	containers, vmStateImageURI, err := r.resolveSnapshotImages(snapshot, bs, sourceContainers, workloadContract.Provider == snapshotcontract.ProviderQEMU)
@@ -999,22 +990,7 @@ func (r *SandboxSnapshotReconciler) filterSnapshotContainers(source []corev1.Con
 	return targets
 }
 
-func sameSnapshotTargetNames(recorded []sandboxv1alpha1.ContainerSnapshot, resolved []corev1.Container) bool {
-	if len(recorded) != len(resolved) {
-		return false
-	}
-	names := make(map[string]struct{}, len(recorded))
-	for _, c := range recorded {
-		names[c.ContainerName] = struct{}{}
-	}
-	for i := range resolved {
-		delete(names, resolved[i].Name)
-	}
-	return len(names) == 0
-}
-
 func (r *SandboxSnapshotReconciler) failSnapshotContainerFilter(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot, message string) (ctrl.Result, error) {
-	// Without the commit Job we have no original Pod UID to target for unpause.
 	return ctrl.Result{}, r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "InvalidSnapshotContainerFilter", message)
 }
 

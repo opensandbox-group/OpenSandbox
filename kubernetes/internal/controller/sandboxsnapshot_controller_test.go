@@ -1125,91 +1125,7 @@ func TestSandboxSnapshotHandlePending_RejectsExcludedWorkload(t *testing.T) {
 	}
 }
 
-func TestSandboxSnapshotHandleCommitting_MissingJob(t *testing.T) {
-	ctx := context.Background()
-	for _, tc := range []struct {
-		name     string
-		recorded []string
-		exclude  []string
-		qemu     bool
-		failure  string
-	}{
-		{name: "default recreates with no recorded targets"},
-		{
-			name: "configured filter needs recorded targets", exclude: []string{"egress"},
-			failure: "no recorded snapshot targets",
-		},
-		{
-			name: "same targets in a different order", recorded: []string{"metrics", "sandbox"},
-			exclude: []string{"egress"},
-		},
-		{
-			name: "different names with same count", recorded: []string{"sandbox", "metrics"},
-			exclude: []string{"metrics"}, failure: "differ from the recorded",
-		},
-		{
-			name: "filter removed", recorded: []string{"sandbox", "metrics"},
-			failure: "differ from the recorded",
-		},
-		{
-			name: "primary newly excluded", recorded: []string{"sandbox", "metrics"},
-			exclude: []string{"sandbox"}, failure: "primary workload",
-		},
-		{
-			name: "QEMU replacement on the same node", recorded: []string{"sandbox", "egress", "metrics"},
-			qemu: true, exclude: []string{"egress"}, failure: "differ from the recorded",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			bs, pod, snapshot := snapshotFilterFixture("sandbox", "egress", "metrics")
-			snapshot.Status = sandboxv1alpha1.SandboxSnapshotStatus{
-				Phase:          sandboxv1alpha1.SandboxSnapshotPhaseCommitting,
-				Format:         sandboxv1alpha1.SandboxSnapshotFormatRootfsV1,
-				SourcePodName:  pod.Name,
-				SourceNodeName: pod.Spec.NodeName,
-			}
-			for _, name := range tc.recorded {
-				snapshot.Status.Containers = append(snapshot.Status.Containers, sandboxv1alpha1.ContainerSnapshot{ContainerName: name})
-			}
-			if tc.qemu {
-				useSnapshotQEMU(pod, "sandbox")
-				snapshot.Status.Format = sandboxv1alpha1.SandboxSnapshotFormatQEMUV1
-			}
-			if tc.failure != "" {
-				// Status identifies the original Pod by name and node, not UID.
-				pod.UID = "replacement-uid"
-			}
-			r := newTestSnapshotReconciler(bs, pod, snapshot)
-			r.SnapshotRegistry = "registry.internal/snapshots"
-			r.SnapshotExcludeContainers = snapshotExcludeSet(tc.exclude...)
-			_, err := r.handleCommitting(ctx, snapshot)
-			require.NoError(t, err)
-			if tc.failure != "" {
-				requireSnapshotFilterFailure(t, r, snapshot, tc.failure)
-				return
-			}
-
-			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
-			require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, snapshot.Status.Phase)
-			want := []string{"sandbox", "egress", "metrics"}
-			if len(tc.recorded) > 0 {
-				want = []string{"sandbox", "metrics"}
-			}
-			job := &batchv1.Job{}
-			require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: bs.Namespace, Name: r.getJobName(snapshot)}, job))
-			args := job.Spec.Template.Spec.Containers[0].Args
-			require.Len(t, args, len(want)+2)
-			require.Len(t, snapshot.Status.Containers, len(want))
-			for i, name := range want {
-				target := snapshot.Status.Containers[i]
-				assert.Equal(t, name, target.ContainerName)
-				assert.Equal(t, name+":"+target.ImageURI, args[i+2])
-			}
-		})
-	}
-}
-
-func TestSandboxSnapshotHandleCommitting_FilterRemovedBeforeURIRendering(t *testing.T) {
+func TestSandboxSnapshotHandlePending_SingleContainerURITemplateAndExistingJob(t *testing.T) {
 	ctx := context.Background()
 	bs, pod, snapshot := snapshotFilterFixture("sandbox", "egress")
 	r := newTestSnapshotReconciler(bs, pod, snapshot)
@@ -1224,17 +1140,15 @@ func TestSandboxSnapshotHandleCommitting_FilterRemovedBeforeURIRendering(t *test
 	require.Len(t, snapshot.Status.Containers, 1)
 	assert.Equal(t, "registry.internal/snapshots/workload:snap-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", snapshot.Status.Containers[0].ImageURI)
 
-	// With both containers selected the template would render duplicate URIs.
+	// Changing or clearing exclusions while the commit Job still exists preserves the Job and recorded targets.
 	r.SnapshotExcludeContainers = nil
+	_, err = r.handlePending(ctx, snapshot)
+	require.NoError(t, err)
 	_, err = r.handleCommitting(ctx, snapshot)
 	require.NoError(t, err)
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
 	require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, snapshot.Status.Phase)
 	require.Len(t, snapshot.Status.Containers, 1)
-	require.NoError(t, r.Delete(ctx, &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: r.getJobName(snapshot), Namespace: snapshot.Namespace}}))
-	_, err = r.handleCommitting(ctx, snapshot)
-	require.NoError(t, err)
-	requireSnapshotFilterFailure(t, r, snapshot, "differ from the recorded")
 }
 
 func commitFilteredSnapshot(t *testing.T, bs *sandboxv1alpha1.BatchSandbox, pod *corev1.Pod, snapshot *sandboxv1alpha1.SandboxSnapshot, digest string) {
