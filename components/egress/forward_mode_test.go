@@ -112,19 +112,59 @@ func TestForwardHTTPHandler(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
 	require.JSONEq(t, `{"status":"ok","egressMode":"forward","gateway":"reachable"}`, rec.Body.String())
 
 	gatewayErr = errors.New("dial tcp: connection refused")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
 	require.JSONEq(t, `{"status":"unavailable","egressMode":"forward","gateway":"unreachable"}`, rec.Body.String())
 
-	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPatch, http.MethodDelete} {
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(method, "/policy", nil))
 		require.Equal(t, http.StatusConflict, rec.Code, method)
 	}
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPatch, http.MethodDelete} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(method, "/credential-vault", nil))
+		require.Equal(t, http.StatusConflict, rec.Code, method)
+	}
+	for _, path := range []string{
+		"/credential-vault/credentials",
+		"/credential-vault/credentials/tok",
+		"/credential-vault/bindings",
+		"/credential-vault/bindings/api",
+	} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, http.StatusConflict, rec.Code, path)
+	}
+
+	// Token-protected forward-mode control plane rejects unauthenticated requests before 409.
+	t.Setenv(constants.EnvEgressToken, "secret-token")
+	authed := forwardHTTPHandler(func() error { return nil })
+	for _, path := range []string{"/policy", "/credential-vault", "/credential-vault/credentials", "/credential-vault/bindings/api"} {
+		rec = httptest.NewRecorder()
+		authed.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, http.StatusUnauthorized, rec.Code, path)
+
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set(constants.EgressAuthTokenHeader, "secret-token")
+		rec = httptest.NewRecorder()
+		authed.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusConflict, rec.Code, path)
+	}
+
+	// Socket-only subpaths remain 403 on TCP even without an auth token.
+	rec = httptest.NewRecorder()
+	authed.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/credential-vault/_active", nil))
+	require.Equal(t, http.StatusForbidden, rec.Code)
+	rec = httptest.NewRecorder()
+	authed.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/credential-vault/_resolve", nil))
+	require.Equal(t, http.StatusForbidden, rec.Code)
 }
 
 func TestGatewayHealthStartsUnhealthyAndTracksProbe(t *testing.T) {

@@ -356,3 +356,42 @@ func TestTLSConnectionGaugePreservesSharedAttrsSortingAfterState(t *testing.T) {
 	}
 	require.Equal(t, map[string]int64{"active": 3, "draining": 2}, seen)
 }
+
+func TestTLSConnectionGaugeAndBudgetSupportSidecarProfile(t *testing.T) {
+	reader := tlsBudgetReader(t)
+	original := currentTLSConnectionSampler.Swap(nil)
+	t.Cleanup(func() { currentTLSConnectionSampler.Store(original) })
+
+	sampler := StartTLSConnectionSamplerForProfile("sidecar", 16)
+	sampler.Record(5, 2)
+	RecordTLSBudgetForProfile("sidecar", "process", 7, 16)
+	RecordTLSBudgetForProfile("sidecar", "subject", 7, 16) // must be ignored for sidecar
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+	gaugeSeen := map[string]int64{}
+	budgetCount := uint64(0)
+	for _, scope := range rm.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			switch m.Name {
+			case "egress.mitm.tls.active_connections":
+				for _, dp := range m.Data.(metricdata.Gauge[int64]).DataPoints {
+					profile, _ := dp.Attributes.Value("profile")
+					require.Equal(t, "sidecar", profile.AsString())
+					state, _ := dp.Attributes.Value("state")
+					gaugeSeen[state.AsString()] = dp.Value
+				}
+			case "egress.mitm.tls.registry.configured_budget":
+				for _, dp := range m.Data.(metricdata.Histogram[int64]).DataPoints {
+					profile, _ := dp.Attributes.Value("profile")
+					sc, _ := dp.Attributes.Value("scope")
+					require.Equal(t, "sidecar", profile.AsString())
+					require.Equal(t, "process", sc.AsString())
+					budgetCount += dp.Count
+				}
+			}
+		}
+	}
+	require.Equal(t, map[string]int64{"active": 5, "draining": 2}, gaugeSeen)
+	require.Equal(t, uint64(1), budgetCount)
+}

@@ -19,6 +19,8 @@ from opensandbox_server.api.schema import (
     CreateSandboxRequest,
     CreateSandboxResponse,
     CreateSnapshotRequest,
+    Credential,
+    CredentialBinding,
     CredentialProxyConfig,
     Host,
     ImageSpec,
@@ -1107,3 +1109,40 @@ class TestNetworkRuleReadModifyWriteAndClassification:
         """Bare zoned addresses parse in both netip.ParseAddr and ipaddress."""
         rule = NetworkRule.model_validate({"action": "allow", "target": "fe80::1%eth0", "ports": [22]})
         assert rule.target == "fe80::1%eth0"
+
+
+class TestCredentialVaultNameValidation:
+    """Credential and binding names at sandbox creation / lifecycle relay time
+    must enforce the same non-blank, no-control-char, no-'/' rules as egress."""
+
+    @pytest.mark.parametrize("bad_name", ["   ", "team/token", "a/b", "bad\nname", "bad\x00name", "bad\x7fname", "bad\u2028name"])
+    def test_credential_rejects_blank_slash_and_control_chars(self, bad_name: str):
+        with pytest.raises(ValidationError):
+            Credential.model_validate(
+                {"name": bad_name, "source": {"type": "inline", "value": "secret"}}
+            )
+
+    @pytest.mark.parametrize("bad_name", ["   ", "github/prod", "a/b", "bad\rname", "bad\x1fname", "bad\u0085name", "bad\u2029name"])
+    def test_binding_rejects_blank_slash_and_control_chars(self, bad_name: str):
+        with pytest.raises(ValidationError):
+            CredentialBinding.model_validate(
+                {
+                    "name": bad_name,
+                    "match": {"hosts": ["api.example.com"]},
+                    "auth": {"type": "bearer", "credential": "tok"},
+                }
+            )
+
+    def test_credential_and_binding_trim_surrounding_spaces(self):
+        cred = Credential.model_validate(
+            {"name": "  gh-token  ", "source": {"type": "inline", "value": "secret"}}
+        )
+        binding = CredentialBinding.model_validate(
+            {
+                "name": "  gh-api  ",
+                "match": {"hosts": ["api.example.com"]},
+                "auth": {"type": "bearer", "credential": "gh-token"},
+            }
+        )
+        assert cred.name == "gh-token"
+        assert binding.name == "gh-api"

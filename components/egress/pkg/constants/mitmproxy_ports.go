@@ -57,7 +57,12 @@ func BuildMitmproxyPorts(raw string) ([]int, error) {
 	if err != nil {
 		return nil, err
 	}
-	ports := []int{80, 443}
+	total := 2 + len(extras)
+	if total > iptablesMultiportMax {
+		return nil, fmt.Errorf("mitmproxy extra ports: total ports %d exceeds iptables multiport limit %d", total, iptablesMultiportMax)
+	}
+	ports := make([]int, 0, total)
+	ports = append(ports, 80, 443)
 	ports = append(ports, extras...)
 	return ports, nil
 }

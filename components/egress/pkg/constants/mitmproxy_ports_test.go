@@ -81,3 +81,18 @@ func TestBuildMitmproxyPortList_MaxAllowed(t *testing.T) {
 		t.Errorf("unexpected result at cap: %q", got)
 	}
 }
+
+func TestBuildMitmproxyPorts_EnforcesMultiportLimit(t *testing.T) {
+	ports, err := BuildMitmproxyPorts("1,2,3,4,5,6,7,8,9,10,11,12,13")
+	if err != nil {
+		t.Fatalf("unexpected err at 15-port cap: %v", err)
+	}
+	if len(ports) != 15 || ports[0] != 80 || ports[1] != 443 {
+		t.Fatalf("unexpected ports at cap: %v", ports)
+	}
+
+	_, err = BuildMitmproxyPorts("1,2,3,4,5,6,7,8,9,10,11,12,13,14")
+	if err == nil || !strings.Contains(err.Error(), "exceeds iptables multiport limit") {
+		t.Fatalf("expected multiport limit error for 16 total ports, got: %v", err)
+	}
+}

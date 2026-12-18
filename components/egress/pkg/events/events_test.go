@@ -161,4 +161,18 @@ func TestWebhookSubscriberSendsPayload(t *testing.T) {
 	require.Equal(t, webhookSource, gotPayload.Source, "expected source")
 	require.Equal(t, sandboxIDInitial, gotPayload.SandboxID, "expected sandboxId captured at init")
 	require.NotEmpty(t, gotPayload.Timestamp, "expected timestamp to be set")
+
+	// Per-event SandboxID (multi-tenant Fast Sandbox profile) must override the
+	// process-level default without mutating fallback behavior for events without it.
+	sub.HandleBlocked(context.Background(), BlockedEvent{
+		Hostname:  "tenant.denied.example",
+		Timestamp: ts,
+		SandboxID: "sbx-tenant-override",
+	})
+	require.Equal(t, "sbx-tenant-override", gotPayload.SandboxID)
+	sub.HandleBlocked(context.Background(), BlockedEvent{
+		Hostname:  "fallback.denied.example",
+		Timestamp: ts,
+	})
+	require.Equal(t, sandboxIDInitial, gotPayload.SandboxID)
 }

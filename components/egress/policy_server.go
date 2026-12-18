@@ -280,6 +280,7 @@ type policyStatusResponse struct {
 }
 
 func (s *policyServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	// Probes must not wait for the policy/effect barrier, even when MITM is optional.
 	if s.revisionRecoveryRequired.Load() {
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -1282,17 +1283,21 @@ func (s *policyServer) validateCredentialVaultPolicyUpdate(pol *policy.NetworkPo
 }
 
 func (s *policyServer) authorize(r *http.Request) bool {
-	if s.token == "" {
+	return authorizeToken(r, s.token)
+}
+
+func authorizeToken(r *http.Request, token string) bool {
+	if token == "" {
 		return true
 	}
 	provided := r.Header.Get(constants.EgressAuthTokenHeader)
 	if provided == "" {
 		return false
 	}
-	if len(provided) != len(s.token) {
+	if len(provided) != len(token) {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(provided), []byte(s.token)) == 1
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(token)) == 1
 }
 
 func credentialVaultWriteTransportAllowed(r *http.Request) bool {

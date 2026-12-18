@@ -140,7 +140,7 @@ func (s *fastSandboxPolicyServer) handleActions(w http.ResponseWriter, r *http.R
 	}
 	if env.Operation == actionhandler.OperationLifecycleHook && env.Hook != nil && env.Hook.Name == constants.HookDataPlaneReady {
 		// Before the action gate: other subjects' actions must not queue
-		// behind this wait. Actions v2 holds an owner stripe and is unchanged.
+		// behind this wait (handleActionsV2 likewise waits before taking its owner stripe).
 		s.awaitSubjectReadyACK(r.Context(), subject.FromSandboxUID(env.Sandbox.UID), subject.FromRevision(env))
 	}
 	status, err := s.dispatchAction(r.Context(), env)
@@ -169,6 +169,11 @@ func (s *fastSandboxPolicyServer) handleActionsV2(w http.ResponseWriter, r *http
 		return
 	}
 	subj := subject.FromSandboxUID(env.Sandbox.UID)
+	if env.Operation == actionhandler.OperationLifecycleHook && env.Hook != nil && env.Hook.Name == constants.HookDataPlaneReady {
+		// Wait before taking the per-subject owner stripe or action gate so
+		// concurrent same-subject relay reads/writes and removals are not blocked.
+		s.awaitSubjectReadyACK(r.Context(), subj, subject.FromRevision(env))
+	}
 	ownerLock := s.ownerLock(subj)
 	ownerLock.Lock()
 	defer ownerLock.Unlock()

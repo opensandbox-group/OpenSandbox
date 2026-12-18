@@ -281,6 +281,7 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 
 	policyToEval := p.currentPolicy()
 	notifyResolved := p.loadOnResolved()
+	var querySandboxID string
 	if sel := p.queryPolicySelector; sel != nil {
 		qp, denyReason := sel(requestRemoteAddr(w))
 		if qp == nil {
@@ -300,6 +301,7 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 			return
 		}
 		policyToEval = qp.Policy
+		querySandboxID = qp.SandboxID
 		notifyResolved = qp.OnResolved
 		if notifyResolved == nil {
 			notifyResolved = p.loadOnResolved()
@@ -307,7 +309,7 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 	}
 	if policyToEval != nil && policyToEval.Evaluate(domain) == policy.ActionDeny {
 		telemetry.RecordDNSDenied()
-		p.publishBlocked(domain)
+		p.publishBlocked(domain, querySandboxID)
 		deniedDNSLogger(cmp.Or(host, domain), telemetry.DNSReplyStageDeny).Warnf("[dns] denied by policy (remote=%s question=%q)",
 			requestRemoteAddr(w), host)
 		resp := new(dns.Msg)
@@ -489,6 +491,8 @@ func (p *Proxy) currentPolicy() *policy.NetworkPolicy {
 type QueryPolicy struct {
 	Policy     *policy.NetworkPolicy
 	OnResolved func(domain string, ips []nftables.ResolvedIP) error
+	// SandboxID attributes policy-denied webhook events to the querying sandbox in multi-tenant profiles.
+	SandboxID string
 }
 
 // SetQueryPolicySelector installs the per-query policy dispatch (fast-sandbox
@@ -809,12 +813,12 @@ func (p *Proxy) SetBlockedBroadcaster(b *events.Broadcaster) {
 	p.blockedBroadcaster.Store(b)
 }
 
-func (p *Proxy) publishBlocked(domain string) {
+func (p *Proxy) publishBlocked(domain, sandboxID string) {
 	b := p.blockedBroadcaster.Load()
 	if b == nil {
 		return
 	}
-	normalized := strings.ToLower(strings.TrimSuffix(domain, "."))
+	normalized := policy.NormalizeDomainQuery(domain)
 	if normalized == "" {
 		return
 	}
@@ -822,6 +826,7 @@ func (p *Proxy) publishBlocked(domain string) {
 	b.Publish(events.BlockedEvent{
 		Hostname:  normalized,
 		Timestamp: time.Now().UTC(),
+		SandboxID: sandboxID,
 	})
 }
 
@@ -1110,7 +1115,7 @@ func HostsFileIPs(host, hostsPath string) []netip.Addr {
 }
 
 func normalizeDNSHost(domain string) string {
-	return strings.ToLower(strings.TrimSuffix(domain, "."))
+	return policy.NormalizeDomainQuery(domain)
 }
 
 func resolvedIPStrings(resp *dns.Msg) []string {

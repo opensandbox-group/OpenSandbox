@@ -29,6 +29,7 @@ const defaultQueueSize = 128
 type BlockedEvent struct {
 	Hostname  string    `json:"hostname"`
 	Timestamp time.Time `json:"timestamp"`
+	SandboxID string    `json:"sandboxId,omitempty"`
 }
 
 type Subscriber interface {

@@ -319,7 +319,9 @@ func Launch(cfg Config) (*Running, error) {
 	}
 	var sampler *telemetry.TLSConnectionSampler
 	if subject := cfg.SubjectRevisionIPC; subject != nil && subject.TLSAdmission {
-		sampler = telemetry.StartTLSConnectionSampler(int64(subject.ProcessTLSCapacity))
+		sampler = telemetry.StartTLSConnectionSamplerForProfile("fast-sandbox", int64(subject.ProcessTLSCapacity))
+	} else if rev := cfg.RevisionIPC; rev != nil && rev.LiveAdmission {
+		sampler = telemetry.StartTLSConnectionSamplerForProfile("sidecar", int64(rev.TLSCapacity))
 	}
 	safego.Go(func() { forwardMitmdumpOutput(sampler, mitmOut) })
 	running := &Running{Cmd: cmd, done: make(chan struct{})}
@@ -513,7 +515,7 @@ func forwardMitmdumpOutput(sampler *telemetry.TLSConnectionSampler, r io.ReadClo
 		if strings.HasPrefix(msg, "credential proxy: tls-budget-v1 ") {
 			scope, occupied, budget, ok := tlsBudgetEvent(msg)
 			if ok {
-				telemetry.RecordTLSBudget(scope, occupied, budget)
+				telemetry.RecordTLSBudgetForProfile(sampler.Profile(), scope, occupied, budget)
 			}
 			continue
 		}

@@ -312,11 +312,39 @@ class ExchangeCredentialSource(BaseModel):
     )
 
 
+def _has_vault_control_char(value: str) -> bool:
+    for ch in value:
+        cp = ord(ch)
+        if cp < 0x20 or cp == 0x7F or (0x80 <= cp <= 0x9F) or ch in ("\u2028", "\u2029"):
+            return True
+    return False
+
+
+def _validate_vault_entry_name(value: str, kind: str) -> str:
+    if _has_vault_control_char(value):
+        raise ValueError(f"{kind} name cannot contain control characters")
+    trimmed = value.strip()
+    if not trimmed:
+        raise ValueError(f"{kind} name cannot be blank")
+    if "/" in trimmed:
+        raise ValueError(f"{kind} name cannot contain '/'")
+    return trimmed
+
+
 class Credential(BaseModel):
-    name: str = Field(..., min_length=1, description="Unique credential name.")
+    name: str = Field(
+        ...,
+        min_length=1,
+        description="Non-blank credential name; must not contain control characters or '/'.",
+    )
     source: InlineCredentialSource | ExchangeCredentialSource = Field(
         ..., description="Credential value source."
     )
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return _validate_vault_entry_name(value, "credential")
 
     model_config = ConfigDict(
         alias_generator=to_camel,
@@ -486,9 +514,18 @@ class CredentialMatch(BaseModel):
 
 
 class CredentialBinding(BaseModel):
-    name: str = Field(..., min_length=1, description="Unique binding name.")
+    name: str = Field(
+        ...,
+        min_length=1,
+        description="Non-blank binding name; must not contain control characters or '/'.",
+    )
     match: CredentialMatch = Field(..., description="Request matcher for credential injection.")
     auth: CredentialAuth = Field(..., description="Injected credential shape.")
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return _validate_vault_entry_name(value, "binding")
 
     model_config = ConfigDict(
         alias_generator=to_camel,

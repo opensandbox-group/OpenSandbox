@@ -684,3 +684,27 @@ func TestServeDNSForwardsTCPQueriesOverTCP(t *testing.T) {
 	require.False(t, tcpClient.msgs[0].Truncated)
 	require.Len(t, tcpClient.msgs[0].Answer, records)
 }
+
+func TestServeDNSEnforcesUnicodePolicyAndInfraDomainsOnPunycodeWire(t *testing.T) {
+	pol, err := policy.ParsePolicy(`{
+		"defaultAction":"allow",
+		"egress":[
+			{"action":"deny","target":"BÜCHER.example"}
+		]
+	}`)
+	require.NoError(t, err)
+	p := &Proxy{effectivePolicy: pol, userPolicy: pol}
+	p.SetInfraDomain("GATEWAY.例子.测试.", nil)
+	p.SetLogSkip([]string{"*.例子.测试"})
+
+	// Denied Unicode domain blocks wire Punycode A-label query with NXDOMAIN.
+	w := &fakeRespWriter{remote: &net.UDPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 5353}}
+	q := new(dns.Msg).SetQuestion("xn--bcher-kva.example.", dns.TypeA)
+	p.serveDNS(w, q)
+	require.Len(t, w.msgs, 1)
+	require.Equal(t, dns.RcodeNameError, w.msgs[0].Rcode)
+
+	// Infra domain and log-skip registered in Unicode match wire Punycode A-label.
+	require.NotNil(t, p.infraCallback("gateway.xn--fsqu00a.xn--0zwm56d"))
+	require.True(t, p.shouldSkipOutboundLog("gateway.xn--fsqu00a.xn--0zwm56d"))
+}

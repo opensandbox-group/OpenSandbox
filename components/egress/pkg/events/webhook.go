@@ -122,11 +122,15 @@ func NewControlledWebhookSubscriber(destination string, dialContext func(context
 }
 
 func (w *WebhookSubscriber) HandleBlocked(ctx context.Context, ev BlockedEvent) {
+	sandboxID := ev.SandboxID
+	if sandboxID == "" {
+		sandboxID = w.sandboxID
+	}
 	payload := webhookPayload{
 		Hostname:  ev.Hostname,
 		Timestamp: ev.Timestamp.UTC().Format(time.RFC3339),
 		Source:    webhookSource,
-		SandboxID: w.sandboxID,
+		SandboxID: sandboxID,
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
