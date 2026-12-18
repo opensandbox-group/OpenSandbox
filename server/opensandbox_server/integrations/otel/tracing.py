@@ -103,6 +103,9 @@ def setup_otel_tracing(config: OtelConfig) -> None:
     """Configure OTLP HTTP trace export when enabled; otherwise keep tracing noop."""
     global _tracer_provider, _tracer
 
+    if _tracer_provider is not None:
+        shutdown_otel_tracing()
+
     enabled, endpoint = _resolve_traces_config(config)
     if not enabled:
         _tracer_provider = None

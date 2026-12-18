@@ -52,7 +52,8 @@ jobs:
             const matchers = {
               server: (path) =>
                 workflowChanged(path, "server-test.yml") ||
-                path.startsWith("server/"),
+                path.startsWith("server/") ||
+                path.startsWith("specs/"),
               kubernetes: (path) =>
                 workflowChanged(path, "kubernetes-test.yml") ||
                 (path.startsWith("kubernetes/") &&

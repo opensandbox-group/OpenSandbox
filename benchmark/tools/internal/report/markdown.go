@@ -66,6 +66,7 @@ func RenderSummaryMarkdown(r *Report) string {
 	renderEgressScaleMarkdown(&b, suiteNames, r.Suites)
 	renderRootfsOnlyRestoreMarkdown(&b, suiteNames, r.Suites)
 	renderSoftMemoryReclaimMarkdown(&b, suiteNames, r.Suites)
+	renderMixedWorkloadMarkdown(&b, suiteNames, r.Suites)
 	renderErrorBreakdownMarkdown(&b, suiteNames, r.Suites)
 
 	for _, name := range suiteNames {
@@ -97,7 +98,12 @@ func RenderSummaryMarkdown(r *Report) string {
 			}
 		}
 		fmt.Fprintf(&b, "## Leak & Stability Audit: %s\n\n", status)
-		fmt.Fprintf(&b, "- Host OOM kills: `%d`, Pod cgroup OOM kills: `%d`\n", r.LeakAudit.HostOOMKills, r.LeakAudit.PodCgroupOOMKills)
+		if r.LeakAudit.ExpectedSandboxOOMKills > 0 {
+			fmt.Fprintf(&b, "- Host OOM kills: `%d` (expected isolated sandbox cgroup OOMs: `%d`), Pod cgroup OOM kills: `%d`\n",
+				r.LeakAudit.HostOOMKills, r.LeakAudit.ExpectedSandboxOOMKills, r.LeakAudit.PodCgroupOOMKills)
+		} else {
+			fmt.Fprintf(&b, "- Host OOM kills: `%d`, Pod cgroup OOM kills: `%d`\n", r.LeakAudit.HostOOMKills, r.LeakAudit.PodCgroupOOMKills)
+		}
 		fmt.Fprintf(&b, "- Residual CRs (Sandbox / Snapshot): `%d / %d`\n", r.LeakAudit.ResidualSandboxCRs, r.LeakAudit.ResidualSnapshotCRs)
 		if r.LeakAudit.CRConvergenceSeconds > 0 {
 			fmt.Fprintf(&b, "- CR cleanup convergence: `%.2fs`\n", r.LeakAudit.CRConvergenceSeconds)
@@ -402,6 +408,9 @@ func formatOptMs(v *float64) string {
 
 func renderEgressScaleMarkdown(b *strings.Builder, suiteNames []string, suites map[string]SuiteResult) {
 	for _, name := range suiteNames {
+		if name != "egress-scale" {
+			continue
+		}
 		s := suites[name]
 		if s.Extra == nil {
 			continue
@@ -838,5 +847,266 @@ func renderSoftMemoryReclaimMarkdown(b *strings.Builder, suiteNames []string, su
 			fmt.Fprintf(b, "- Failure (`restore`): %s\n", restoreErr)
 		}
 		b.WriteString("\n")
+	}
+}
+
+type mixedWorkloadTierView struct {
+	TargetTotal               int                  `json:"target_total"`
+	TargetActive              int                  `json:"target_active"`
+	TargetBurst               int                  `json:"target_burst"`
+	TargetIdle                int                  `json:"target_idle"`
+	ReadyActive               int                  `json:"ready_active"`
+	ReadyIdle                 int                  `json:"ready_idle"`
+	ActiveWorkersAliveEnd     int                  `json:"active_workers_alive_end"`
+	DurationSeconds           float64              `json:"duration_seconds"`
+	WavesCompleted            int                  `json:"waves_completed"`
+	BurstCreateAttempted      int                  `json:"burst_create_attempted"`
+	BurstCreateSucceeded      int                  `json:"burst_create_succeeded"`
+	BurstCreateFailed         int                  `json:"burst_create_failed"`
+	BurstAdmission429         int                  `json:"burst_admission_429"`
+	BurstWaveCreateMeanRPS    float64              `json:"burst_wave_create_mean_rps"`
+	BurstWaveCreatePeakRPS    float64              `json:"burst_wave_create_peak_rps"`
+	BurstCreateAPIAck         *LatencyDist         `json:"burst_create_api_ack"`
+	BurstCreateFirstPing      *LatencyDist         `json:"burst_create_first_ping"`
+	BurstEndpointResolveDelta *LatencyDist         `json:"burst_endpoint_resolve_delta"`
+	BurstExecAttempted        int                  `json:"burst_exec_attempted"`
+	BurstExecSucceeded        int                  `json:"burst_exec_succeeded"`
+	BurstExecFailed           int                  `json:"burst_exec_failed"`
+	BurstExecLatency          *LatencyDist         `json:"burst_exec_latency"`
+	BurstWaveTeardown         *LatencyDist         `json:"burst_wave_teardown_ms"`
+	SteadyActiveExec          *LatencyDist         `json:"steady_active_exec"`
+	MixedActiveExec           *LatencyDist         `json:"mixed_active_exec"`
+	ActiveExecP99Ratio        float64              `json:"active_exec_p99_ratio"`
+	SteadyActivePing          *LatencyDist         `json:"steady_active_ping"`
+	MixedActivePing           *LatencyDist         `json:"mixed_active_ping"`
+	SteadyIdlePing            *LatencyDist         `json:"steady_idle_ping"`
+	MixedIdlePing             *LatencyDist         `json:"mixed_idle_ping"`
+	IdlePingP99Ratio          float64              `json:"idle_ping_p99_ratio"`
+	ResidentProbeTotal        int                  `json:"resident_probe_total"`
+	ResidentProbeFailed       int                  `json:"resident_probe_failed"`
+	SteadyHostCPUPct          float64              `json:"steady_host_cpu_pct"`
+	SteadyMemUsedDeltaMiB     float64              `json:"steady_mem_used_delta_mib"`
+	MixedHostCPUMeanPct       float64              `json:"mixed_host_cpu_mean_pct"`
+	MixedHostCPUPeakPct       float64              `json:"mixed_host_cpu_peak_pct"`
+	MixedHostLoad1mPeak       float64              `json:"mixed_host_load1m_peak"`
+	CPUPressureSomeAvg10Peak  float64              `json:"cpu_psi_some_avg10_peak"`
+	MemPressureFullAvg10Peak  float64              `json:"mem_psi_full_avg10_peak"`
+	MemAvailableMinMiB        float64              `json:"mem_available_min_mib"`
+	PeakMemUsedDeltaMiB       float64              `json:"peak_mem_used_delta_mib"`
+	PeakFCPssTotalMiB         float64              `json:"peak_fc_pss_total_mib"`
+	PeakFCPssPerSbxMiB        float64              `json:"peak_fc_pss_per_sbx_mib"`
+	FastletDaemonCPUCores     float64              `json:"fastlet_daemon_cpu_cores"`
+	PodLoad                   *egressScaleLoadView `json:"pod_load"`
+	UblkdRSSPeakMiB           float64              `json:"ublkd_rss_peak_mib"`
+	ProxyRSSPeakMiB           float64              `json:"proxy_rss_peak_mib"`
+	OutboundEchoRequests      int64                `json:"outbound_echo_requests"`
+	HostOOMKills              int64                `json:"host_oom_kills"`
+	PodCgroupOOMKills         int64                `json:"pod_cgroup_oom_kills"`
+	CgroupMemoryLimitMiB      float64              `json:"cgroup_memory_limit_mib"`
+	CgroupMemoryPeakMiB       float64              `json:"cgroup_memory_peak_mib"`
+	SandboxCgroupOOMKills     int64                `json:"sandbox_cgroup_oom_kills"`
+	SiblingDaemonOOMKills     int64                `json:"sibling_daemon_oom_kills"`
+	EscapedHostOOMKills       int64                `json:"escaped_host_oom_kills"`
+	DaemonRestarts            int32                `json:"daemon_restarts"`
+	AllDaemonsHealthy         bool                 `json:"all_daemons_healthy"`
+	OOMWavesObserved          int                  `json:"oom_waves_observed"`
+	ActiveOOMVictims          int                  `json:"active_oom_victims"`
+	IdleOOMVictims            int                  `json:"idle_oom_victims"`
+	AdmissionBlockedObserved  bool                 `json:"admission_blocked_observed"`
+	OOMGuardProbeAttempted    int                  `json:"oom_guard_probe_attempted"`
+	OOMGuardProbeRejected429  int                  `json:"oom_guard_probe_rejected_429"`
+	AdmissionRecoveryMs       *LatencyDist         `json:"admission_recovery_ms"`
+	PostOOMProbesAttempted    int                  `json:"post_oom_probes_attempted"`
+	PostOOMProbesSucceeded    int                  `json:"post_oom_probes_succeeded"`
+	PostOOMCreateFirstPing    *LatencyDist         `json:"post_oom_create_first_ping"`
+	PostOOMExecLatency        *LatencyDist         `json:"post_oom_exec_latency"`
+	DrainRecoverySeconds      float64              `json:"drain_recovery_seconds"`
+	StoppedEarly              bool                 `json:"stopped_early"`
+}
+
+type mixedOOMIsolationView struct {
+	Enabled                     bool    `json:"enabled"`
+	TempPoolName                string  `json:"temp_pool_name"`
+	OvercommitMemoryRatio       float64 `json:"overcommit_memory_ratio"`
+	CgroupBudgetMiB             int     `json:"cgroup_budget_mib"`
+	MaxSlots                    int     `json:"max_slots"`
+	SandboxMemoryMiB            int     `json:"sandbox_memory_mib"`
+	TotalSandboxCgroupOOMEvents int64   `json:"total_sandbox_cgroup_oom_events"`
+	TotalSandboxCgroupOOMs      int64   `json:"total_sandbox_cgroup_oom_kills"`
+	TotalSiblingDaemonOOMs      int64   `json:"total_sibling_daemon_oom_kills"`
+	TotalPodOuterLocalOOMs      int64   `json:"total_pod_outer_local_oom_kills"`
+	TotalHostVmstatOOMDelta     int64   `json:"total_host_vmstat_oom_delta"`
+	TotalEscapedHostOOMs        int64   `json:"total_escaped_host_oom_kills"`
+	TotalBurstExecFailed        int     `json:"total_burst_exec_failed"`
+	TotalActiveOOMVictims       int     `json:"total_active_oom_victims"`
+	TotalIdleOOMVictims         int     `json:"total_idle_oom_victims"`
+	TotalDaemonRestarts         int32   `json:"total_daemon_restarts"`
+	AllDaemonsHealthy           bool    `json:"all_daemons_healthy"`
+	AdmissionBlockedObserved    bool    `json:"admission_blocked_observed"`
+	OOMGuardProbeAttempted      int     `json:"oom_guard_probe_attempted"`
+	OOMGuardProbeRejected429    int     `json:"oom_guard_probe_rejected_429"`
+	PostOOMProbesAttempted      int     `json:"post_oom_probes_attempted"`
+	PostOOMProbesSucceeded      int     `json:"post_oom_probes_succeeded"`
+}
+
+func extraRatioPercent(extra map[string]any, key string) (int, bool) {
+	if extra == nil {
+		return 0, false
+	}
+	switch v := extra[key].(type) {
+	case float64:
+		if v >= 0 {
+			return int(v*100.0 + 0.5), true
+		}
+	case json.Number:
+		if f, err := v.Float64(); err == nil && f >= 0 {
+			return int(f*100.0 + 0.5), true
+		}
+	}
+	return 0, false
+}
+
+func renderMixedWorkloadMarkdown(b *strings.Builder, suiteNames []string, suites map[string]SuiteResult) {
+	for _, name := range suiteNames {
+		s := suites[name]
+		if name != "mixed-workload" && name != "mixed-oom-isolation" {
+			continue
+		}
+		tiers := decodeExtraSlice[mixedWorkloadTierView](s.Extra, "tiers")
+		if len(tiers) == 0 {
+			continue
+		}
+		actPct, hasAct := extraRatioPercent(s.Extra, "active_ratio")
+		burstPct, hasBurst := extraRatioPercent(s.Extra, "burst_ratio")
+		idlePct, hasIdle := extraRatioPercent(s.Extra, "idle_ratio")
+		if !hasAct && !hasBurst {
+			actPct, burstPct, idlePct = 50, 30, 20
+		} else if !hasIdle {
+			idlePct = max(0, 100-actPct-burstPct)
+		}
+		heading := "Realistic Mixed Workload"
+		if name == "mixed-oom-isolation" {
+			heading = "Mixed-Workload Sandbox OOM Isolation & Blast-Radius"
+		}
+		fmt.Fprintf(b, "### %s (`%s` — %d%% Active + %d%% Burst + %d%% Idle)\n\n", heading, name, actPct, burstPct, idlePct)
+		targetNode, _ := s.Extra["target_node"].(string)
+		targetPod, _ := s.Extra["target_fastlet_pod"].(string)
+		if targetNode != "" || targetPod != "" {
+			fmt.Fprintf(b, "- **Single-Node Target**: node `%s`, Fastlet pod `%s`\n\n", targetNode, targetPod)
+		}
+
+		b.WriteString("#### Burst Lifecycle & Heavy Execution\n\n")
+		fmt.Fprintf(b, "| Tier N (%d/%d/%d) | Window (s) | Waves | Burst Create OK/Att (429) | Wave Create RPS (Mean/Peak) | Create API P50/P99 (ms) | Ready-to-Ping P50/P99 (ms) | Endpoint Δ P50/P99 (ms) | Burst Task OK / P50/P99 (ms) | Wave Teardown P50/P99 (ms) |\n", actPct, burstPct, idlePct)
+		b.WriteString("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+		for _, t := range tiers {
+			fmt.Fprintf(b, "| %d (%d/%d/%d) | %.0f | %d | %d/%d (%d) | %.1f / %.1f | %s | %s | %s | %d/%d (%s) | %s |\n",
+				t.TargetTotal, t.TargetActive, t.TargetBurst, t.TargetIdle,
+				t.DurationSeconds, t.WavesCompleted,
+				t.BurstCreateSucceeded, t.BurstCreateAttempted, t.BurstAdmission429,
+				t.BurstWaveCreateMeanRPS, t.BurstWaveCreatePeakRPS,
+				formatDistP50P99(t.BurstCreateAPIAck),
+				formatDistP50P99(t.BurstCreateFirstPing),
+				formatDistP50P99(t.BurstEndpointResolveDelta),
+				t.BurstExecSucceeded, t.BurstExecAttempted, formatDistP50P99(t.BurstExecLatency),
+				formatDistP50P99(t.BurstWaveTeardown))
+		}
+		b.WriteString("\n")
+
+		b.WriteString("#### Resident Active & Idle Tail-Latency Isolation\n\n")
+		b.WriteString("| Tier N | Ready (Act/Idle) | Active Workers Alive | 70% Steady Active Exec P50/P99 (ms) | 100% Mixed Active Exec P50/P99 (ms) | Exec P99 Ratio | Mixed Active Ping P50/P99 (ms) | 70% Steady Idle Ping P50/P99 (ms) | 100% Mixed Idle Ping P50/P99 (ms) | Probe Fail |\n")
+		b.WriteString("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+		for _, t := range tiers {
+			ratioStr := "-"
+			if t.ActiveExecP99Ratio > 0 {
+				ratioStr = fmt.Sprintf("%.2fx", t.ActiveExecP99Ratio)
+			}
+			fmt.Fprintf(b, "| %d | %d / %d | %d / %d | %s | %s | %s | %s | %s | %s | %d / %d |\n",
+				t.TargetTotal, t.ReadyActive, t.ReadyIdle,
+				t.ActiveWorkersAliveEnd, t.ReadyActive,
+				formatDistP50P99(t.SteadyActiveExec),
+				formatDistP50P99(t.MixedActiveExec),
+				ratioStr,
+				formatDistP50P99(t.MixedActivePing),
+				formatDistP50P99(t.SteadyIdlePing),
+				formatDistP50P99(t.MixedIdlePing),
+				t.ResidentProbeFailed, t.ResidentProbeTotal)
+		}
+		b.WriteString("\n")
+
+		b.WriteString("#### Single-Node Host & Component Resource Envelope\n\n")
+		b.WriteString("| Tier N | 70% Steady CPU / ΔMem | Mixed CPU (Mean/Peak) | Peak Load1m | Peak PSI (CPU/Mem) | Peak ΔMem / Min Avail (GiB) | Peak FC PSS (Total / Avg MiB) | Fastlet CPU / RSS | Egress CPU / RSS / Echo | Ublkd / Proxy RSS (MiB) | OOM (H/C) | Drain (s) |\n")
+		b.WriteString("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+		for _, t := range tiers {
+			flStr, egStr := "-", "-"
+			if t.PodLoad != nil {
+				flCPU := t.FastletDaemonCPUCores
+				if flCPU <= 0 {
+					flCPU = t.PodLoad.FastletCPUCores
+				}
+				flStr = fmt.Sprintf("%.2fc / %.0fM", flCPU, t.PodLoad.FastletRSSMiB)
+				egStr = fmt.Sprintf("%.2fc / %.0fM / %d", t.PodLoad.EgressCPUCores, t.PodLoad.EgressGoRSSMiB+t.PodLoad.EgressMitmRSSMiB, t.OutboundEchoRequests)
+			}
+			drainStr := "-"
+			if t.DrainRecoverySeconds > 0 {
+				drainStr = fmt.Sprintf("%.1f", t.DrainRecoverySeconds)
+			}
+			fmt.Fprintf(b, "| %d | %.1f%% / %.1fG | %.1f%% / %.1f%% | %.1f | %.1f%% / %.2f%% | %.1f / %.1f | %.0f / %.1f | %s | %s | %.0f / %.0f | %d / %d | %s |\n",
+				t.TargetTotal,
+				t.SteadyHostCPUPct, t.SteadyMemUsedDeltaMiB/1024.0,
+				t.MixedHostCPUMeanPct, t.MixedHostCPUPeakPct,
+				t.MixedHostLoad1mPeak,
+				t.CPUPressureSomeAvg10Peak, t.MemPressureFullAvg10Peak,
+				t.PeakMemUsedDeltaMiB/1024.0, t.MemAvailableMinMiB/1024.0,
+				t.PeakFCPssTotalMiB, t.PeakFCPssPerSbxMiB,
+				flStr, egStr,
+				t.UblkdRSSPeakMiB, t.ProxyRSSPeakMiB,
+				t.HostOOMKills, t.PodCgroupOOMKills,
+				drainStr)
+		}
+		b.WriteString("\n")
+
+		if oomView := decodeExtraObject[mixedOOMIsolationView](s.Extra, "oom_isolation"); oomView != nil && (oomView.Enabled || oomView.CgroupBudgetMiB > 0) {
+			b.WriteString("#### Sandbox OOM Isolation, Daemon Blast-Radius & Self-Healing\n\n")
+			fmt.Fprintf(b, "- **Cgroup Budget & Overcommit**: pool `%s`, `memory.max = %.1f GiB` (`%d MiB`, `%d` slots × `%d MiB` sandbox @ `%.1fx` memory overcommit)\n",
+				oomView.TempPoolName, float64(oomView.CgroupBudgetMiB)/1024.0, oomView.CgroupBudgetMiB, oomView.MaxSlots, oomView.SandboxMemoryMiB, oomView.OvercommitMemoryRatio)
+			fmt.Fprintf(b, "- **Blast-Radius Verdict**: sandbox cgroup OOM kills = `%d` (`oom` source events = `%d`), sibling daemon (`fastlet`/`egress`/`fastlet-proxy`) OOM kills = `%d`, outer pod OOM kills = `%d`, escaped non-sandbox host OOM kills = `%d`, daemon restarts = `%d`, all daemons & host healthy = `%v`\n\n",
+				oomView.TotalSandboxCgroupOOMs, oomView.TotalSandboxCgroupOOMEvents, oomView.TotalSiblingDaemonOOMs, oomView.TotalPodOuterLocalOOMs, oomView.TotalEscapedHostOOMs, oomView.TotalDaemonRestarts, oomView.AllDaemonsHealthy)
+
+			b.WriteString("| Tier N | Cgroup Peak / Limit (GiB) | OOM Waves | Sandbox Cgroup OOMs | Victims (Burst / Active / Idle) | Daemon & Host Escape (Sib / Host / Restarts) | ResourceAware Blocked / 429 Probe | Admission Recovery P50/P99 (ms) | Post-OOM Self-Heal OK (Ping / Exec+Egress P50/P99 ms) |\n")
+			b.WriteString("|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+			for _, t := range tiers {
+				guardStr := fmt.Sprintf("%v (%d/%d)", t.AdmissionBlockedObserved, t.OOMGuardProbeRejected429, t.OOMGuardProbeAttempted)
+				healStr := "-"
+				if t.PostOOMProbesAttempted > 0 {
+					healStr = fmt.Sprintf("%d/%d (%s / %s)",
+						t.PostOOMProbesSucceeded, t.PostOOMProbesAttempted,
+						formatDistP50P99(t.PostOOMCreateFirstPing), formatDistP50P99(t.PostOOMExecLatency))
+				}
+				fmt.Fprintf(b, "| %d | %.1f / %.1f | %d | %d | %d / %d / %d | %d / %d / %d | %s | %s | %s |\n",
+					t.TargetTotal,
+					t.CgroupMemoryPeakMiB/1024.0, t.CgroupMemoryLimitMiB/1024.0,
+					t.OOMWavesObserved,
+					t.SandboxCgroupOOMKills,
+					t.BurstExecFailed, t.ActiveOOMVictims, t.IdleOOMVictims,
+					t.SiblingDaemonOOMKills, t.EscapedHostOOMKills, t.DaemonRestarts,
+					guardStr,
+					formatDistP50P99(t.AdmissionRecoveryMs),
+					healStr)
+			}
+			b.WriteString("\n")
+		}
+		if rawReasons, ok := s.Extra["failure_reasons"]; ok && rawReasons != nil {
+			if rb, err := json.Marshal(rawReasons); err == nil {
+				var reasons []string
+				if json.Unmarshal(rb, &reasons) == nil {
+					for _, reason := range reasons {
+						fmt.Fprintf(b, "- Failure: %s\n", reason)
+					}
+					if len(reasons) > 0 {
+						b.WriteString("\n")
+					}
+				}
+			}
+		}
 	}
 }

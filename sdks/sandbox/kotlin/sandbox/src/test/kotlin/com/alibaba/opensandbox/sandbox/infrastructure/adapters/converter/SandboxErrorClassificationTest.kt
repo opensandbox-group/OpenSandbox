@@ -17,11 +17,15 @@
 package com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter
 
 import com.alibaba.opensandbox.sandbox.api.execd.infrastructure.ClientError
+import com.alibaba.opensandbox.sandbox.api.models.ImageSpec
+import com.alibaba.opensandbox.sandbox.api.models.ImageSpecAuth
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxBackendUnreachableException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxCapacityExceededException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxError
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxNotFoundException
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxRateLimitException
+import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.SandboxModelConverter.toImageSpec
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
 import okhttp3.Request
@@ -30,8 +34,13 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertInstanceOf
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import com.alibaba.opensandbox.sandbox.api.egress.infrastructure.ClientError as EgressClientError
+import com.alibaba.opensandbox.sandbox.api.egress.infrastructure.ClientException as EgressClientException
+import com.alibaba.opensandbox.sandbox.api.egress.infrastructure.ServerError as EgressServerError
+import com.alibaba.opensandbox.sandbox.api.egress.infrastructure.ServerException as EgressServerException
 
 class SandboxErrorClassificationTest {
     private fun errorResponse(
@@ -203,5 +212,67 @@ class SandboxErrorClassificationTest {
 
         assertInstanceOf(SandboxApiException::class.java, ex)
         assertEquals(SandboxError.UNEXPECTED_RESPONSE, ex.error.code)
+    }
+
+    @Test
+    fun `egress generated-client errors should map to SandboxApiException subtypes`() {
+        val rateLimited =
+            EgressClientException(
+                "Too Many Requests",
+                429,
+                EgressClientError<Unit>(
+                    message = "Too Many Requests",
+                    body = """{"code":"RATE_LIMIT","message":"slow down"}""",
+                    statusCode = 429,
+                    headers = mapOf("X-Request-ID" to listOf("egress-429"), "Retry-After" to listOf("3")),
+                ),
+            ).toSandboxException()
+
+        val rateLimitEx = assertInstanceOf(SandboxRateLimitException::class.java, rateLimited)
+        assertEquals(429, rateLimitEx.statusCode)
+        assertEquals("egress-429", rateLimitEx.requestId)
+        assertEquals(3L, rateLimitEx.retryAfter?.seconds)
+
+        val serverError =
+            EgressServerException(
+                "Service Unavailable",
+                503,
+                EgressServerError<Unit>(
+                    message = "Service Unavailable",
+                    body = """{"code":"UNAVAILABLE","message":"restarting"}""",
+                    statusCode = 503,
+                    headers = mapOf("X-Request-ID" to listOf("egress-503")),
+                ),
+            ).toSandboxException()
+
+        val apiEx = assertInstanceOf(SandboxApiException::class.java, serverError)
+        assertEquals(503, apiEx.statusCode)
+        assertEquals("UNAVAILABLE", apiEx.error.code)
+        assertTrue(apiEx.isRetryable)
+    }
+
+    @Test
+    fun `sanitized vault api exception keeps raw body out of error message`() {
+        val secretBody = "upstream gateway error echoing sk-live-secret-token"
+        val ex =
+            errorResponse(502, secretBody).toSanitizedSandboxApiException(secretBody) { statusCode, _ ->
+                "Create credential vault failed. Status code: $statusCode"
+            }
+
+        assertEquals(502, ex.statusCode)
+        assertEquals("Create credential vault failed. Status code: 502", ex.message)
+        assertNull(ex.error.message)
+        assertEquals(secretBody, ex.responseBody)
+    }
+
+    @Test
+    fun `toImageSpec tolerates redacted registry password on read-back`() {
+        val redacted = ImageSpec(uri = "registry.local/app:v1", auth = ImageSpecAuth(username = "puller", password = "")).toImageSpec()
+        assertEquals("registry.local/app:v1", redacted.image)
+        assertEquals("puller", redacted.auth?.username)
+        assertEquals("", redacted.auth?.password)
+
+        val emptyAuth = ImageSpec(uri = "registry.local/app:v1", auth = ImageSpecAuth(username = "", password = "")).toImageSpec()
+        assertNull(emptyAuth.auth)
     }
 }

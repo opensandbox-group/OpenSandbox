@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -223,12 +224,19 @@ class FastSandboxTemplateService:
         self._repository = repository
         self._k8s_client = k8s_client
         self._k8s_config = config.kubernetes or KubernetesRuntimeConfig()
+        self._init_lock = threading.Lock()
+        self._watch_lock = threading.Lock()
         self._watched_namespaces: set[str] = set()
 
     def close(self) -> None:
+        with self._watch_lock:
+            self._watched_namespaces.clear()
         if self._k8s_client is not None:
             self._k8s_client.stop_informers()
-        self._watched_namespaces.clear()
+        with self._init_lock:
+            repo = self._repository
+        if repo is not None:
+            repo.close()
 
     # -- watch reactor -----------------------------------------------------------
 
@@ -248,18 +256,19 @@ class FastSandboxTemplateService:
             self._ensure_namespace_watch(namespace)
 
     def _ensure_namespace_watch(self, namespace: str) -> None:
-        if namespace in self._watched_namespaces:
-            return
-        informer = self._kubernetes().watch_custom_objects(
-            GROUP, VERSION, namespace, PLURAL, self._on_template_event(namespace)
-        )
-        if informer is None:
-            logger.warning(
-                f"Template status watch failed to start for namespace {namespace!r}; "
-                "rows converge on reads only"
+        with self._watch_lock:
+            if namespace in self._watched_namespaces:
+                return
+            informer = self._kubernetes().watch_custom_objects(
+                GROUP, VERSION, namespace, PLURAL, self._on_template_event(namespace)
             )
-            return
-        self._watched_namespaces.add(namespace)
+            if informer is None:
+                logger.warning(
+                    f"Template status watch failed to start for namespace {namespace!r}; "
+                    "rows converge on reads only"
+                )
+                return
+            self._watched_namespaces.add(namespace)
 
     def _on_template_event(self, namespace: str):
         def handler(event_type: str, obj: dict) -> None:
@@ -296,12 +305,16 @@ class FastSandboxTemplateService:
 
     def _repo(self) -> FastSandboxTemplateRepository:
         if self._repository is None:
-            self._repository = create_fsb_template_repository(self._config)
+            with self._init_lock:
+                if self._repository is None:
+                    self._repository = create_fsb_template_repository(self._config)
         return self._repository
 
     def _kubernetes(self) -> K8sClient:
         if self._k8s_client is None:
-            self._k8s_client = K8sClient(self._k8s_config)
+            with self._init_lock:
+                if self._k8s_client is None:
+                    self._k8s_client = K8sClient(self._k8s_config)
         return self._k8s_client
 
     def _resolve_namespace(self) -> str:
@@ -464,6 +477,8 @@ class FastSandboxTemplateService:
         record = self._repo().get(template_id, namespace)
         if record is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_TEMPLATE_NOT_FOUND)
+        if record.phase in (FastSandboxTemplatePhase.PENDING, FastSandboxTemplatePhase.BUILDING):
+            self._ensure_namespace_watch(namespace)
         return record
 
     def list_templates(
@@ -482,6 +497,12 @@ class FastSandboxTemplateService:
                 page_size=page_size,
             )
         )
+        assert result is not None
+        if any(
+            item.phase in (FastSandboxTemplatePhase.PENDING, FastSandboxTemplatePhase.BUILDING)
+            for item in result.items
+        ):
+            self._ensure_namespace_watch(namespace)
         return result.items, result.total_items
 
     def delete_template(self, template_id: str) -> None:
@@ -673,9 +694,24 @@ def _map_phase(value) -> Optional[FastSandboxTemplatePhase]:
 
 
 def _failure_message(crd_status: dict) -> Optional[str]:
-    for condition in crd_status.get("conditions") or []:
-        if condition.get("type") == "Failed" or str(crd_status.get("phase")) == "Failed":
-            return condition.get("message") or condition.get("reason")
+    is_failed_phase = str(crd_status.get("phase")) == "Failed"
+    conditions = crd_status.get("conditions") or []
+    for condition in conditions:
+        cond_type = condition.get("type")
+        cond_status = condition.get("status")
+        if cond_type == "Failed" and cond_status != "False":
+            msg = condition.get("message") or condition.get("reason")
+            if msg:
+                return msg
+    if is_failed_phase:
+        for condition in conditions:
+            if condition.get("status") == "False":
+                msg = condition.get("message") or condition.get("reason")
+                if msg:
+                    return msg
+        top_msg = crd_status.get("message") or crd_status.get("reason")
+        if isinstance(top_msg, str) and top_msg.strip():
+            return top_msg
     return None
 
 
@@ -683,9 +719,9 @@ def template_to_response(record: FastSandboxTemplateRecord) -> FsbTemplate:
     limits = record.spec.get("resourceLimits")
     readiness = record.spec.get("readiness")
     return FsbTemplate(
-        templateId=record.template_id,
+        template_id=record.template_id,
         image=record.source_image,
-        resourceLimits=limits,  # type: ignore[arg-type]
+        resource_limits=limits,  # type: ignore[arg-type]
         entrypoint=record.spec.get("entrypoint"),
         env=record.spec.get("env"),
         metadata=record.metadata or None,
@@ -694,11 +730,11 @@ def template_to_response(record: FastSandboxTemplateRecord) -> FsbTemplate:
         format=record.spec.get("format", "overlaybd"),
         status=FsbTemplateStatus(
             phase=record.phase.value,
-            manifestRef=record.manifest_ref,
+            manifest_ref=record.manifest_ref,
             message=record.message,
         ),
-        createdAt=record.created_at or datetime.now(timezone.utc),
-        updatedAt=record.updated_at or datetime.now(timezone.utc),
+        created_at=record.created_at or datetime.now(timezone.utc),
+        updated_at=record.updated_at or datetime.now(timezone.utc),
     )
 
 

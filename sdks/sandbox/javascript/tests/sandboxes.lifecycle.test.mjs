@@ -54,6 +54,23 @@ test("Resume sends the optional timeout body through the lifecycle client", asyn
   }
 });
 
+test("Resume adapter keeps the lifetime separate from the abort signal", async () => {
+  const requests = [];
+  const adapter = new SandboxesAdapter(createLifecycleClient({
+    baseUrl: "http://sandbox.test/v1",
+    fetch: async (request) => {
+      requests.push(await request.text());
+      return new Response(null, { status: 202, headers: { "Content-Length": "0" } });
+    },
+  }));
+  await adapter.resumeSandbox("sandbox-1");
+  await adapter.resumeSandbox("sandbox-1", new AbortController().signal, 3600);
+  for (const invalid of [0, -1, 1.5, Infinity]) {
+    await assert.rejects(adapter.resumeSandbox("sandbox-1", undefined, invalid), RangeError);
+  }
+  assert.deepEqual(requests, ["", '{"timeout":3600}']);
+});
+
 function createAdapter() {
   const requests = [];
   const rawRequests = [];

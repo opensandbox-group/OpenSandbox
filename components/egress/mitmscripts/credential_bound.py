@@ -163,7 +163,8 @@ class LiveRuntime:
         # id(client_conn) -> (token, client_conn). Holding the connection
         # reference keeps the id unique while tracked.
         self._connections: dict[int, tuple[AdmissionToken, Any]] = {}
-        self._serials: dict[int, int] = {}
+        # The forward entry keeps the exact token alive for this reverse index.
+        self._token_clients: dict[int, Any] = {}
         # H2 protocol state belongs to one in-loop adapter per tracked client.
         # Transport observations are current tasks, never a request history.
         self._h2: dict[int, tuple[Any, Any]] = {}
@@ -236,7 +237,9 @@ class LiveRuntime:
             key = id(client_conn)
             previous = self._connections.get(key)
             self._connections[key] = (token, client_conn)
-            self._serials[token.serial] = key
+            if previous is not None and previous[0] is not token:
+                self._token_clients.pop(id(previous[0]), None)
+            self._token_clients[id(token)] = client_conn
         if previous is not None and previous[0] is not token:
             # A repeated handshake on one transport replaces its admission.
             self.registry.release(previous[0])
@@ -268,7 +271,7 @@ class LiveRuntime:
             or adapter.http_layer.context.client is not client_conn
             or not _exact_entry(adapter.http_layer.connections, client_conn, adapter)
             or self.token_for(client_conn) is not adapter.token
-            or self._connection_for_serial(adapter.token.serial) is not client_conn
+            or self._connection_for_token(adapter.token) is not client_conn
         ):
             raise ValueError(_H2_OWNERSHIP_ERROR)
         with self._lock:
@@ -289,7 +292,7 @@ class LiveRuntime:
             self._on_h2_loop() and not self._closed
             and self.h2_for(client) is adapter
             and self.token_for(client) is adapter.token
-            and self._connection_for_serial(adapter.token.serial) is client
+            and self._connection_for_token(adapter.token) is client
             and isinstance(handler, server.ConnectionHandler)
             and handler.client is client and root.context.client is client
             and any(node is root for node in _layer_chain(handler.layer))
@@ -374,8 +377,7 @@ class LiveRuntime:
         self, token: AdmissionToken | None, *, client_stream_id: int | None = None
     ) -> Any:
         """Delegate to the registry; see BoundConnectionRegistry.acquire_request."""
-        serial = getattr(token, "serial", None)
-        client = self._connection_for_serial(serial) if type(serial) is int else None
+        client = self._connection_for_token(token)
         adapter = self.h2_for(client)
         if adapter is not None and (
             adapter.client_closed or id(client) in self._h2_disconnected
@@ -426,7 +428,7 @@ class LiveRuntime:
             else:
                 entry = None
             if entry is not None:
-                self._serials.pop(entry[0].serial, None)
+                self._token_clients.pop(id(entry[0]), None)
         if entry is not None:
             self.registry.release(entry[0])
 
@@ -447,7 +449,7 @@ class LiveRuntime:
             return (
                 self._on_h2_loop()
                 and self.token_for(item.client) is item.token
-                and self._connection_for_serial(item.token.serial) is item.client
+                and self._connection_for_token(item.token) is item.client
                 and self.h2_for(item.client) is item.adapter
                 and item.adapter.runtime is self
                 and item.adapter.http_layer is root
@@ -611,7 +613,7 @@ class LiveRuntime:
         # completed task's physical ownership proof has become unverifiable.
         if (self.h2_for(item.client) is not item.adapter
                 or self.token_for(item.client) is not item.token
-                or self._connection_for_serial(item.token.serial) is not item.client):
+                or self._connection_for_token(item.token) is not item.client):
             return
         if not self._h2_ownership_current(item):
             self._block_h2_cleanup(item.adapter)
@@ -766,19 +768,21 @@ class LiveRuntime:
                 return attempts
             for token in tokens:
                 cursor = token.serial
-                client_conn = self._connection_for_serial(token.serial)
+                client_conn = self._connection_for_token(token)
                 if client_conn is None or self.h2_for(client_conn) is not None:
                     continue
                 # A scheduled close is not a confirmed close: retry every
                 # expired transport that is still registered until the
                 # client_disconnected hook releases it.
-                if self._close_established(client_conn):
+                if self._close_established(client_conn, expected_token=token):
                     attempts += 1
             if len(tokens) < _DRAIN_PAGE_LIMIT:
                 return attempts
 
-    def _close_established(self, client_conn: Any) -> bool:
-        """Force-close one established transport from the drain thread.
+    def _close_established(
+        self, client_conn: Any, *, expected_token: AdmissionToken | None = None
+    ) -> bool:
+        """Close an expired admission or unconditionally stop a failed transport.
 
         mitmproxy owns the socket inside its event loop; the supported path is
         the proxyserver connection registry, reached through a thread-safe
@@ -795,20 +799,43 @@ class LiveRuntime:
                     # retryable on the next sweep until client_disconnected
                     # releases the registry admission.
                     loop.call_soon_threadsafe(
-                        _invoke_handler_close, handler, client_conn
+                        self._invoke_handler_close, handler, client_conn, expected_token
                     )
                     return True
         except Exception:  # noqa: BLE001 - never raise into the drain loop
             pass
-        return close_connection(client_conn)
-
-    def _connection_for_serial(self, serial: int) -> Any:
+        if expected_token is None:
+            return close_connection(client_conn)
         with self._lock:
-            key = self._serials.get(serial)
-            if key is None:
+            return self._can_drain_locked(client_conn, expected_token) and close_connection(client_conn)
+
+    def _invoke_handler_close(
+        self, handler: Any, client_conn: Any, expected_token: AdmissionToken | None
+    ) -> None:
+        """Recheck a queued drain on the proxy loop, where admissions change."""
+        try:
+            if expected_token is not None:
+                with self._lock:
+                    if not self._can_drain_locked(client_conn, expected_token):
+                        return
+            handler.close_connection(client_conn)
+        except Exception:  # noqa: BLE001 - never raise into the event loop
+            pass
+
+    def _can_drain_locked(self, client_conn: Any, token: AdmissionToken) -> bool:
+        entry = self._connections.get(id(client_conn))
+        return (
+            entry is not None and entry[0] is token and entry[1] is client_conn
+            and id(client_conn) not in self._h2
+        )
+
+    def _connection_for_token(self, token: AdmissionToken | None) -> Any:
+        with self._lock:
+            client = self._token_clients.get(id(token))
+            entry = self._connections.get(id(client))
+            if entry is None or entry[0] is not token or entry[1] is not client:
                 return None
-            entry = self._connections.get(key)
-            return None if entry is None else entry[1]
+            return client
 
     # -- Shutdown ----------------------------------------------------------
 
@@ -824,14 +851,6 @@ class LiveRuntime:
             self._drain_thread.join(timeout=2)
         with self._lock:
             self._closed = True
-
-
-def _invoke_handler_close(handler: Any, client_conn: Any) -> None:
-    """Run inside the proxy event loop; never raise into it."""
-    try:
-        handler.close_connection(client_conn)
-    except Exception:  # noqa: BLE001 - transport errors are not actionable
-        pass
 
 
 def _mark_closed(client_conn: Any) -> None:

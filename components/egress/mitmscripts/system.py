@@ -74,6 +74,7 @@ import re
 import socket
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Awaitable, NoReturn
 from urllib.parse import quote, quote_plus, unquote
@@ -90,6 +91,9 @@ CREDENTIAL_PROXY_SOCKET_ENV = "OPENSANDBOX_CREDENTIAL_PROXY_SOCKET"
 DEFAULT_CREDENTIAL_PROXY_SOCKET = "/run/opensandbox/credential-proxy/active.sock"
 ACTIVE_VAULT_PATH = "/credential-vault/_active"
 ACTIVE_VAULT_SUBJECT_HEADER = "X-OpenSandbox-Subject"
+ACTIVE_VAULT_TIMEOUT_MS_ENV = "OPENSANDBOX_EGRESS_ACTIVE_VAULT_TIMEOUT_MS"
+DEFAULT_ACTIVE_VAULT_TIMEOUT_MS = 250
+ACTIVE_VAULT_TIMEOUT_MS_BOUNDS = (50, 30000)
 CREDENTIAL_RESOLVE_PATH = "/credential-vault/_resolve"
 # Mirrors the Go resolver timeout env (seconds, 1..120, default 2); the fixed
 # margin lets the egress deliver its own timeout classification first.
@@ -385,12 +389,25 @@ def _validate_live_options() -> None:
 def done() -> None:
     """Fence the receiver and remove only its owned socket during addon exit."""
     global _revision_receiver, _revision_server, _live_runtime, _live_vault_cache
+    global _vault_cache, _active_vault_flights_state, _active_vault_executor
     server = _revision_server
     runtime = _live_runtime
+    flights_state = _active_vault_flights_state
+    executor = _active_vault_executor
     _revision_receiver = None
     _revision_server = None
     _live_runtime = None
     _live_vault_cache = None
+    _vault_cache = None
+    _vault_cache_by_ip.clear()
+    _active_vault_flights_state = None
+    _active_vault_executor = None
+    if flights_state is not None:
+        with suppress(Exception):
+            flights_state[1].cancel_all()
+    if executor is not None:
+        with suppress(Exception):
+            executor.shutdown(wait=False, cancel_futures=True)
     if runtime is not None:
         try:
             runtime.close()
@@ -721,6 +738,17 @@ def _tls_clienthello_live(live: Any, data: ClientHelloData, *, subject: bool = F
         live.track(result.token, data.context.client)
 
 
+def _active_vault_timeout_seconds() -> float:
+    return (
+        _env_int_range(
+            ACTIVE_VAULT_TIMEOUT_MS_ENV,
+            DEFAULT_ACTIVE_VAULT_TIMEOUT_MS,
+            ACTIVE_VAULT_TIMEOUT_MS_BOUNDS,
+        )
+        / 1000.0
+    )
+
+
 def _load_active_vault(client_ip: str | None = None) -> ActiveVault | None:
     if _fast_sandbox_mode_enabled:
         return _load_active_vault_for_ip(client_ip)
@@ -771,7 +799,9 @@ def _fetch_active_vault(
         # fast-sandbox profile: one shared socket, dispatch inside — the handler
         # resolves clientIp -> subject -> that subject's vault snapshot
         path = f"{ACTIVE_VAULT_PATH}?clientIp={quote(client_ip)}"
-    connection = UnixSocketHTTPConnection(socket_path, timeout=0.25)
+    connection = UnixSocketHTTPConnection(
+        socket_path, timeout=_active_vault_timeout_seconds()
+    )
     try:
         headers = {}
         if cached is not None:
@@ -810,11 +840,215 @@ def _fetch_active_vault(
         return vault
     except ActiveVaultLookupError:
         raise
+    except (TimeoutError, asyncio.TimeoutError) as exc:
+        raise ActiveVaultLookupError("active vault lookup failed: timed out") from exc
     except Exception as exc:
         raise ActiveVaultLookupError(f"active vault lookup failed: {exc}") from exc
     finally:
         with suppress(Exception):
             connection.close()
+
+
+# Dedicated lazy pool so active-vault UDS lookups never starve the default
+# executor shared with exchange resolves.
+_active_vault_executor: ThreadPoolExecutor | None = None
+_active_vault_flights_state: (
+    tuple[asyncio.AbstractEventLoop, _ActiveVaultFlights] | None
+) = None
+
+
+def _get_active_vault_executor() -> ThreadPoolExecutor:
+    global _active_vault_executor
+    if _active_vault_executor is None:
+        _active_vault_executor = ThreadPoolExecutor(
+            max_workers=8, thread_name_prefix="active-vault"
+        )
+    return _active_vault_executor
+
+
+class _ActiveVaultFlights:
+    """Two-slot per-key single-flight on the proxy event loop.
+
+    Runs at most one UDS lookup per key (`in_flight`), keeping cache mutations
+    serialized on the event loop, while coalescing bursts into one `next_pending`
+    batch started after `in_flight` finishes to preserve revocation linearizability.
+    """
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        # key -> [in_flight, next_pending, task]; batch is [future, waiters].
+        self._slots: dict[tuple[bool, str | None], list[Any]] = {}
+
+    async def load(self, fast_sandbox: bool, client_ip: str | None) -> ActiveVault | None:
+        key = (fast_sandbox, client_ip if fast_sandbox else None)
+        timeout = _active_vault_timeout_seconds()
+        slot = self._slots.get(key)
+        if slot is None:
+            if fast_sandbox and len(self._slots) >= _VAULT_CACHE_MAX_IPS:
+                raise ActiveVaultLookupError("active vault lookup capacity exceeded")
+            batch = [self._loop.create_future(), 1]
+            slot = [batch, None, None]
+            self._slots[key] = slot
+            slot[2] = self._loop.create_task(self._run_slot(key, slot, timeout))
+            is_leader = True
+        else:
+            batch = slot[1]
+            if batch is None:
+                batch = [self._loop.create_future(), 0]
+                slot[1] = batch
+            batch[1] += 1
+            is_leader = False
+
+        try:
+            wait = asyncio.shield(batch[0])
+            ok, outcome = await (wait if is_leader else asyncio.wait_for(wait, timeout=timeout))
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            raise ActiveVaultLookupError("active vault lookup failed: timed out") from exc
+        finally:
+            batch[1] = max(0, batch[1] - 1)
+
+        if not ok:
+            raise outcome
+        return outcome
+
+    async def _run_slot(
+        self, key: tuple[bool, str | None], slot: list[Any], timeout: float
+    ) -> None:
+        global _vault_cache
+        fast_sandbox, client_ip = key
+        try:
+            while True:
+                batch = slot[0]
+                if batch[1] > 0:
+                    cached = _vault_cache_by_ip.get(client_ip) if fast_sandbox else _vault_cache
+                    exec_fut = self._loop.run_in_executor(
+                        _get_active_vault_executor(),
+                        _fetch_active_vault,
+                        client_ip,
+                        cached,
+                    )
+                    # Retrieve any late worker exception if shutdown cancels _run_slot.
+                    exec_fut.add_done_callback(
+                        lambda f: None if f.cancelled() else f.exception()
+                    )
+                    try:
+                        vault = await asyncio.wait_for(
+                            asyncio.shield(exec_fut),
+                            timeout=timeout,
+                        )
+                    except (TimeoutError, asyncio.TimeoutError):
+                        if self._slots.get(key) is not slot:
+                            return
+                        if fast_sandbox:
+                            _vault_cache_by_ip.pop(client_ip, None)
+                        else:
+                            _vault_cache = None
+                        if not batch[0].done():
+                            batch[0].set_result(
+                                (
+                                    False,
+                                    ActiveVaultLookupError(
+                                        "active vault lookup failed: timed out"
+                                    ),
+                                )
+                            )
+                        # Keep the slot occupied until the worker exits so an
+                        # immediate retry cannot overlap with the in-flight I/O.
+                        with suppress(Exception):
+                            await exec_fut
+                        if self._slots.get(key) is not slot:
+                            return
+                    except Exception as exc:  # noqa: BLE001
+                        if self._slots.get(key) is not slot:
+                            return
+                        err = (
+                            exc
+                            if isinstance(exc, ActiveVaultLookupError)
+                            else ActiveVaultLookupError(f"active vault lookup failed: {exc}")
+                        )
+                        if fast_sandbox:
+                            _vault_cache_by_ip.pop(client_ip, None)
+                        else:
+                            _vault_cache = None
+                        if not batch[0].done():
+                            batch[0].set_result((False, err))
+                    else:
+                        if self._slots.get(key) is not slot:
+                            return
+                        if fast_sandbox:
+                            if vault is None:
+                                _vault_cache_by_ip.pop(client_ip, None)
+                            else:
+                                if (
+                                    client_ip not in _vault_cache_by_ip
+                                    and len(_vault_cache_by_ip) >= _VAULT_CACHE_MAX_IPS
+                                ):
+                                    _vault_cache_by_ip.clear()
+                                _vault_cache_by_ip[client_ip] = vault
+                        else:
+                            _vault_cache = vault
+                        if not batch[0].done():
+                            batch[0].set_result((True, vault))
+                elif not batch[0].done():
+                    batch[0].set_result(
+                        (False, ActiveVaultLookupError("active vault lookup cancelled"))
+                    )
+
+                nxt = slot[1]
+                slot[1] = None
+                if nxt is None or nxt[1] <= 0:
+                    if nxt is not None and not nxt[0].done():
+                        nxt[0].set_result(
+                            (False, ActiveVaultLookupError("active vault lookup cancelled"))
+                        )
+                    slot[0] = None
+                    break
+                slot[0] = nxt
+                timeout = _active_vault_timeout_seconds()
+        finally:
+            for pending in (slot[0], slot[1]):
+                if pending is not None and not pending[0].done():
+                    pending[0].set_result(
+                        (False, ActiveVaultLookupError("active vault lookup cancelled"))
+                    )
+            if self._slots.get(key) is slot:
+                self._slots.pop(key, None)
+
+    def cancel_all(self) -> None:
+        for slot in list(self._slots.values()):
+            # Resolve pending futures here too: cancelling an unstarted task
+            # never enters _run_slot's finally block.
+            for pending in (slot[0], slot[1]):
+                if pending is not None and not pending[0].done():
+                    pending[0].set_result(
+                        (False, ActiveVaultLookupError("active vault lookup cancelled"))
+                    )
+            if slot[2] is not None and not slot[2].done():
+                slot[2].cancel()
+        self._slots.clear()
+
+
+def _active_vault_flights() -> _ActiveVaultFlights:
+    global _active_vault_flights_state
+    loop = asyncio.get_running_loop()
+    state = _active_vault_flights_state
+    if state is None or state[0] is not loop:
+        state = (loop, _ActiveVaultFlights(loop))
+        _active_vault_flights_state = state
+    return state[1]
+
+
+async def _load_active_vault_async(client_ip: str | None = None) -> ActiveVault | None:
+    if _load_active_vault is not _DEFAULT_LOAD_ACTIVE_VAULT:
+        return _load_active_vault(client_ip)
+    if _fast_sandbox_mode_enabled:
+        if not client_ip:
+            raise ActiveVaultLookupError("fast-sandbox vault lookup requires a client IP")
+        return await _active_vault_flights().load(True, client_ip)
+    return await _active_vault_flights().load(False, None)
+
+
+_DEFAULT_LOAD_ACTIVE_VAULT = _load_active_vault
 
 
 def _parse_active_vault(payload: Any) -> ActiveVault:
@@ -2207,11 +2441,10 @@ def _observe_tls_shadow(
             ctx.log.warn("credential proxy: tls-shadow observer_error")
 
 
-def _requestheaders_pull(flow: http.HTTPFlow) -> Awaitable[None] | None:
-    """Pull-mode processing; returns an awaitable only when an exchange
-    binding defers its resolve I/O to the caller."""
+async def _requestheaders_pull(flow: http.HTTPFlow) -> None:
+    """Pull-mode processing using non-blocking active-vault validation."""
     try:
-        vault = _load_active_vault(_flow_client_ip(flow))
+        vault = await _load_active_vault_async(_flow_client_ip(flow))
     except ActiveVaultLookupError as exc:
         _observe_tls_shadow(flow, None, lookup_failed=True)
         _emit_credential_log(
@@ -2222,13 +2455,15 @@ def _requestheaders_pull(flow: http.HTTPFlow) -> Awaitable[None] | None:
             b"credential proxy unavailable\n",
             status_code=503,
         )
-        return None
+        return
     _observe_tls_shadow(flow, vault)
     if vault is None:
-        return None
+        return
     if vault.subject:
         flow.metadata[FLOW_SUBJECT_KEY] = vault.subject
-    return _apply_vault_binding(flow, vault)
+    deferred = _apply_vault_binding(flow, vault)
+    if deferred is not None:
+        await deferred
 
 
 async def requestheaders(flow: http.HTTPFlow) -> None:
@@ -2242,8 +2477,8 @@ async def requestheaders(flow: http.HTTPFlow) -> None:
     snapshot (see :func:`_requestheaders_live`) instead of the pull cache.
 
     The hook is async because mitmproxy awaits it before the request
-    continues: exchange bindings defer resolve I/O to the single await
-    below; static bindings stay inline and never suspend.
+    continues: pull-mode active-vault lookups and exchange resolves run
+    without blocking the proxy event loop.
     """
     subject = _subject_admission_runtime()
     if subject is not None:
@@ -2466,8 +2701,33 @@ def _apply_vault_binding(
     if exchange_indices:
         return _apply_exchange_bindings(flow, vault, bindings, exchange_indices, live)
 
+    # Live admission binds the request authority to the SNI before binding
+    # selection; the resolve endpoint does the same for exchange bindings.
+    if live is None and _reject_static_binding_sni_mismatch(flow):
+        return None
     _commit_bindings(flow, vault, bindings, {})
     return None
+
+
+def _reject_static_binding_sni_mismatch(flow: http.HTTPFlow) -> bool:
+    """Pull-mode gate for static bindings. Bindings match the Host header,
+    which the workload chooses; only the SNI is the name mitmproxy verifies
+    the upstream certificate against, so an HTTPS credential is released only
+    when both name the same host. Plaintext HTTP has no peer identity to
+    check. Returns True when rejected."""
+    if (flow.request.scheme or "").lower() != "https":
+        return False
+    sni = _connection_sni(flow)
+    if sni is not None and sni == _request_host(flow):
+        return False
+    _reject_request(flow, b"request host does not match the TLS SNI\n")
+    _binding_log(
+        flow, "warn", "sni_mismatch",
+        "credential proxy: rejected request whose host does not match the TLS SNI: "
+        f"{flow.request.method} {_request_host(flow)}{_request_path(flow)} "
+        f"sni={sni or '-'}",
+    )
+    return True
 
 
 def _apply_exchange_bindings(
@@ -2732,11 +2992,11 @@ async def _resolve_exchange_bindings(
             decision["revision"] != vault.revision
             for decision in decisions_by_idx.values()
         ):
-            # A vault mutation occurred between _load_active_vault and Go's
+            # A vault mutation occurred between _load_active_vault_async and Go's
             # group capture; verify the rendered sibling static bindings are
             # still identical in the latest active snapshot (unrelated mutations
             # remain allowed).
-            fresh_vault = await asyncio.to_thread(_load_active_vault, client_ip)
+            fresh_vault = await _load_active_vault_async(client_ip)
             if (
                 fresh_vault is None
                 or (vault.subject and fresh_vault.subject != vault.subject)

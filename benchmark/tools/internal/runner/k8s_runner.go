@@ -558,7 +558,8 @@ func (r *K8sRunner) uploadGzipChunked(ctx context.Context, namespace, podName st
 				fmt.Sprintf("mkdir -p %s && cat > %s && sha256sum %s",
 					shellQuote(stagingDir), shellQuote(partPath), shellQuote(partPath)),
 			}
-			execErr := r.Execer.Exec(ctx, ExecRequest{
+			chunkCtx, chunkCancel := context.WithTimeout(ctx, 45*time.Second)
+			execErr := r.Execer.Exec(chunkCtx, ExecRequest{
 				Namespace: namespace,
 				PodName:   podName,
 				Container: DefaultRunnerContainerName,
@@ -567,6 +568,7 @@ func (r *K8sRunner) uploadGzipChunked(ctx context.Context, namespace, podName st
 				Stdout:    &stdout,
 				Stderr:    &stderr,
 			})
+			chunkCancel()
 			if execErr != nil {
 				lastErr = fmt.Errorf("exec error: %w (stderr: %s)", execErr, strings.TrimSpace(stderr.String()))
 			} else {

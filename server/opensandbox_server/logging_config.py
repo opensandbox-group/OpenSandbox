@@ -83,15 +83,18 @@ def _apply_stdout_config(log_config: dict, level: str) -> None:
     }
 
 
-def _apply_file_config(log_config: dict, log_cfg: LogConfig, level: str) -> None:
+def _apply_file_config(
+    log_config: dict,
+    log_cfg: LogConfig,
+    level: str,
+    file_path: str,
+) -> None:
     """
     Register file handlers and route all loggers to them.
 
     uvicorn.access is routed to access_file when resolved_access_file_path() returns
     a path, otherwise it shares the main file handler with the rest.
     """
-    # Use resolved paths (defaults applied when file_enabled=true and paths not set).
-    file_path = log_cfg.resolved_file_path()
     access_file_path = log_cfg.resolved_access_file_path()
 
     Path(file_path).parent.mkdir(parents=True, exist_ok=True)
@@ -135,8 +138,9 @@ def configure_logging(log_cfg: LogConfig) -> dict:
     # Register the request_id filter so any handler can reference it by name.
     log_config["filters"] = {"request_id": _REQUEST_ID_FILTER}
 
-    if log_cfg.resolved_file_path():
-        _apply_file_config(log_config, log_cfg, level)
+    resolved_file_path = log_cfg.resolved_file_path()
+    if resolved_file_path:
+        _apply_file_config(log_config, log_cfg, level, resolved_file_path)
     else:
         _apply_stdout_config(log_config, level)
 

@@ -77,12 +77,13 @@ def normalize_port_bindings(
     return normalized
 
 
-def _port_is_free(port: int, probe_host: str) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+def _port_is_free(port: int, probe_host: str, sock_type: int = socket.SOCK_STREAM) -> bool:
+    with socket.socket(socket.AF_INET, sock_type) as sock:
         try:
             # This does not listen for or accept connections; it mirrors the
             # later Docker publish binding to catch host-wide port conflicts.
+            # SO_REUSEADDR is intentionally omitted so active listeners on
+            # specific interfaces (e.g. 127.0.0.1) are detected by 0.0.0.0 probes.
             # codeql[py/bind-socket-all-network-interfaces]
             sock.bind((probe_host, port))
         except OSError as exc:
@@ -90,7 +91,7 @@ def _port_is_free(port: int, probe_host: str) -> bool:
                 # The publish host is not an address of this network namespace (the
                 # server runs in a container and publishes on the host's bridge
                 # gateway): the closest probe left is the wildcard, as before.
-                return _port_is_free(port, PORT_PROBE_HOST)
+                return _port_is_free(port, PORT_PROBE_HOST, sock_type)
             return False
     return True
 
@@ -100,15 +101,19 @@ def allocate_host_port(
     max_port: int = 60000,
     attempts: int = 50,
     probe_host: str = PORT_PROBE_HOST,
+    sock_type: int = socket.SOCK_STREAM,
 ) -> Optional[int]:
-    """Find a free TCP port in the range.
+    """Find a free port in the range.
 
     ``probe_host`` is the address Docker will publish on ([docker].publish_host),
     so the probe and the later binding see the same conflicts.
     """
     for _ in range(attempts):
         port = random.randint(min_port, max_port)
-        if _port_is_free(port, probe_host):
+        with _RESERVATION_LOCK:
+            if port in _RESERVED_HOST_PORTS:
+                continue
+        if _port_is_free(port, probe_host, sock_type):
             return port
     return None
 
@@ -118,14 +123,21 @@ def _reserve_host_port(
     max_port: int = 60000,
     attempts: int = 50,
     probe_host: str = PORT_PROBE_HOST,
+    sock_type: int = socket.SOCK_STREAM,
 ) -> Optional[int]:
-    for _ in range(attempts):
-        port = allocate_host_port(
-            min_port=min_port,
-            max_port=max_port,
-            attempts=attempts,
-            probe_host=probe_host,
-        )
+    # Retry a bounded number of times if another thread claimed the same
+    # probed port between allocate_host_port and _RESERVED_HOST_PORTS.add.
+    race_retries = max(1, min(attempts, 5))
+    for _ in range(race_retries):
+        alloc_kwargs: dict[str, int | str] = {
+            "min_port": min_port,
+            "max_port": max_port,
+            "attempts": attempts,
+            "probe_host": probe_host,
+        }
+        if sock_type != socket.SOCK_STREAM:
+            alloc_kwargs["sock_type"] = sock_type
+        port = allocate_host_port(**alloc_kwargs)  # type: ignore[arg-type]
         if port is None:
             return None
         with _RESERVATION_LOCK:
@@ -152,7 +164,17 @@ def allocate_port_bindings(
     completed = False
     try:
         for container_port in container_ports:
-            host_port = _reserve_host_port(min_port=min_port, max_port=max_port, probe_host=publish_host)
+            sock_type = (
+                socket.SOCK_DGRAM
+                if str(container_port).strip().lower().endswith("/udp")
+                else socket.SOCK_STREAM
+            )
+            host_port = _reserve_host_port(
+                min_port=min_port,
+                max_port=max_port,
+                probe_host=publish_host,
+                sock_type=sock_type,
+            )
             if host_port is None:
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

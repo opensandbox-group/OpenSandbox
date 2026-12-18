@@ -99,6 +99,8 @@ osb sandbox endpoint <sandbox-id> --port 8080 -o json
 osb sandbox pause <sandbox-id> -o json
 # Poll `osb sandbox get <sandbox-id>` until status.state == "Paused", then:
 osb sandbox resume <sandbox-id> --resume-timeout 60s -o json
+# Fast Sandbox only, with a new one-hour lifetime
+osb sandbox resume <sandbox-id> --timeout 1h -o json
 osb sandbox renew <sandbox-id> --timeout 30m -o json
 ```
 
@@ -114,6 +116,7 @@ osb template delete <template-id> -o json
 
 # Create and manage snapshots
 osb snapshot create <sandbox-id> --name golden -o json
+osb snapshot create <sandbox-id> --mode rootfsOnly -o json
 osb snapshot get <snapshot-id> -o json
 osb snapshot list --sandbox-id <sandbox-id> -o json
 osb snapshot delete <snapshot-id> -o json

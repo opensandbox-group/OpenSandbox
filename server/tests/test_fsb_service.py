@@ -1770,6 +1770,36 @@ def test_http_pause_and_resume_use_uid_fences_and_return_accepted(http_fsb):
     assert fake.pause_requests[0].sandbox.namespaced_name.name == sandbox_id
     assert fake.pause_requests[0].request_id != ""
     assert fake.resume_requests[0].sandbox.expected_uid == f"uid-{sandbox_id}"
+    assert not fake.resume_requests[0].HasField("expires_at_unix_seconds")
+
+
+def test_http_resume_null_timeout_preserves_fastpath_default(http_fsb):
+    client, fake, _ = http_fsb
+    sandbox_id = _create_fsb_sandbox(client)
+    assert client.post(f"/v1/sandboxes/{sandbox_id}/pause").status_code == 202
+    assert client.post(f"/v1/sandboxes/{sandbox_id}/resume", json={"timeout": None}).status_code == 202
+    assert not fake.resume_requests[0].HasField("expires_at_unix_seconds")
+
+
+@pytest.mark.parametrize("timeout", [1, 3600, 86400])
+def test_http_resume_sets_fastpath_deadline(http_fsb, timeout):
+    client, fake, _ = http_fsb
+    sandbox_id = _create_fsb_sandbox(client)
+    assert client.post(f"/v1/sandboxes/{sandbox_id}/pause").status_code == 202
+    before = datetime.now(timezone.utc).timestamp()
+    response = client.post(f"/v1/sandboxes/{sandbox_id}/resume", json={"timeout": timeout})
+    after = datetime.now(timezone.utc).timestamp()
+    assert response.status_code == 202
+    assert len(fake.resume_requests) == 1
+    assert before + timeout <= fake.resume_requests[0].expires_at_unix_seconds <= after + timeout + 1
+
+
+def test_http_resume_rejects_unrepresentable_deadline_before_rpc(http_fsb):
+    client, fake, _ = http_fsb
+    sandbox_id = _create_fsb_sandbox(client)
+    response = client.post(f"/v1/sandboxes/{sandbox_id}/resume", json={"timeout": 2**63 - 1})
+    assert response.status_code == 400
+    assert not fake.resume_requests
 
 
 def test_http_pause_maps_precondition_to_conflict_and_missing_to_not_found(http_fsb):
@@ -2279,6 +2309,10 @@ def test_composite_routes_only_fsb_prefix(sandbox_id, is_fsb):
     assert service.get_sandbox(sandbox_id) is expected.get_sandbox.return_value
     expected.get_sandbox.assert_called_once_with(sandbox_id)
     other.get_sandbox.assert_not_called()
+
+    service.resume_sandbox_with_timeout(sandbox_id, 120)
+    expected.resume_sandbox_with_timeout.assert_called_once_with(sandbox_id, 120)
+    other.resume_sandbox_with_timeout.assert_not_called()
 
 
 def test_fsb_list_excludes_old_prefix(persisted_fsb):

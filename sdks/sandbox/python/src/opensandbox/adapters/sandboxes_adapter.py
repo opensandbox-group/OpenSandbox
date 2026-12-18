@@ -688,7 +688,9 @@ class SandboxesAdapter(Sandboxes):
             logger.warning(f"Failed to initiate pause sandbox {sandbox_id}: {e}")
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
-    async def resume_sandbox(self, sandbox_id: str) -> None:
+    async def resume_sandbox(
+        self, sandbox_id: str, *, timeout: timedelta | None = None
+    ) -> None:
         """Resume a previously paused sandbox."""
         logger.info(f"Resuming sandbox: {sandbox_id}")
 
@@ -701,6 +703,7 @@ class SandboxesAdapter(Sandboxes):
             response_obj = await post_sandboxes_sandbox_id_resume.asyncio_detailed(
                 client=client,
                 sandbox_id=sandbox_id,
+                body=SandboxModelConverter.to_api_resume_request(timeout),
             )
 
             handle_api_error(response_obj, f"Resume sandbox {sandbox_id}")

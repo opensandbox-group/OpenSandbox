@@ -19,8 +19,9 @@ import logging
 import posixpath
 import tarfile
 import time
-from contextlib import ExitStack
-from typing import Any, Optional
+from contextlib import AbstractContextManager, ExitStack
+from threading import Lock
+from typing import TYPE_CHECKING, Any, Optional
 from uuid import uuid4
 
 from docker.errors import DockerException, NotFound as DockerNotFound
@@ -43,6 +44,24 @@ LAUNCHER_INSTALL_PATH = posixpath.join(OPENSANDBOX_DIR, "opensandbox-launcher")
 
 
 class DockerRuntimeMixin:
+    if TYPE_CHECKING:
+        docker_client: Any
+        docker_runtime: Optional[str]
+        execd_image: str
+        network_mode: str
+        _execd_archive_lock: Lock
+        _execd_archive_cache: dict[str, bytes]
+        _bootstrap_script_cache: dict[str, bytes]
+        _bwrap_archive_cache: dict[str, Optional[bytes]]
+        _session_gate_archive_cache: dict[str, Optional[bytes]]
+        _launcher_archive_cache: dict[str, Optional[bytes]]
+
+        def _normalize_platform_key(self, platform: Optional[PlatformSpec]) -> str: ...
+        def _ensure_image_available(self, *args: Any, **kwargs: Any) -> None: ...
+        def _docker_operation(
+            self, action: str, sandbox_id: Optional[str] = None
+        ) -> AbstractContextManager[object]: ...
+        def _profile_security_opts(self) -> list[str]: ...
 
 
     def _fetch_execd_archive(self, platform: Optional[PlatformSpec] = None) -> bytes:
@@ -137,7 +156,7 @@ class DockerRuntimeMixin:
                         with self._docker_operation("execd cache read bwrap", "execd-cache"):
                             bwrap_stream, _ = container.get_archive("/usr/local/bin/bwrap")
                             self._bwrap_archive_cache[cache_key] = b"".join(bwrap_stream)
-                    except DockerException:
+                    except DockerNotFound:
                         logger.warning("bwrap not found in execd image — isolation will be unavailable, upgrade execd image to v1.1.0+")
                 # Cache the native workload gate independently so older execd
                 # images remain usable for legacy, non-lifecycle isolation.
