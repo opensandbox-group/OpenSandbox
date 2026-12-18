@@ -1476,3 +1476,103 @@ func TestDirSize_SymlinksDeepNestingAndFileRoot(t *testing.T) {
 		t.Fatalf("dirSize(deepRoot) = (%d, %v), want (77, nil)", deepGot, err)
 	}
 }
+
+func TestUpperManager_CheckWriteBudget(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "isolation")
+	mgr, err := NewUpperManager(root, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, upper, _, err := mgr.Allocate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upper, "seed.bin"), make([]byte, 700), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	target := filepath.Join(upper, "target.bin")
+	// Fits: 700 + 250 = 950 <= 1000.
+	if err := mgr.CheckWriteBudget(target, 250); err != nil {
+		t.Fatalf("write within budget rejected: %v", err)
+	}
+	// Over: 700 + 400 = 1100 > 1000.
+	if err := mgr.CheckWriteBudget(target, 400); !errors.Is(err, ErrUpperLimitExceeded) {
+		t.Fatalf("got %v, want ErrUpperLimitExceeded", err)
+	}
+	// Replacement is counted net: 700 - 700 + 300 = 300 <= 1000.
+	if err := mgr.CheckWriteBudget(filepath.Join(upper, "seed.bin"), 300); err != nil {
+		t.Fatalf("shrinking replacement rejected: %v", err)
+	}
+	// Exact fit is allowed: 700 - 700 + 1000 = 1000, not > 1000.
+	if err := mgr.CheckWriteBudget(filepath.Join(upper, "seed.bin"), 1000); err != nil {
+		t.Fatalf("exact-fit write rejected: %v", err)
+	}
+
+	// maxBytes=0 disables the check entirely.
+	mgr0, err := NewUpperManager(filepath.Join(t.TempDir(), "isolation"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr0.CheckWriteBudget(filepath.Join(t.TempDir(), "any"), 1<<20); err != nil {
+		t.Fatalf("maxBytes=0 must disable the check: %v", err)
+	}
+}
+
+func TestUpperManager_CheckWriteBudgetFailsOpenOnWalkError(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "isolation")
+	mgr, err := NewUpperManager(root, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, upper, _, err := mgr.Allocate()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace the root with a regular file: the usage walk now fails with
+	// ENOTDIR (not ErrNotExist), which must fail open like Allocate does.
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(root, []byte("not a dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.CheckWriteBudget(filepath.Join(upper, "x.bin"), 5000); err != nil {
+		t.Fatalf("walk failure must fail open: %v", err)
+	}
+}
+
+func TestUpperManager_CheckStreamingBudget(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "isolation")
+	mgr, err := NewUpperManager(root, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, upper, _, err := mgr.Allocate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := filepath.Join(upper, "full.bin")
+	if err := os.WriteFile(full, make([]byte, 1000), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// At the limit with nothing to replace: a streaming write must be refused.
+	if err := mgr.CheckStreamingBudget(filepath.Join(upper, "new.bin")); !errors.Is(err, ErrUpperLimitExceeded) {
+		t.Fatalf("got %v, want ErrUpperLimitExceeded", err)
+	}
+	// Replacing the full file frees the budget: allowed.
+	if err := mgr.CheckStreamingBudget(full); err != nil {
+		t.Fatalf("budget-freeing replacement rejected: %v", err)
+	}
+
+	// maxBytes=0 disables the check entirely.
+	mgr0, err := NewUpperManager(filepath.Join(t.TempDir(), "isolation"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr0.CheckStreamingBudget(filepath.Join(t.TempDir(), "any")); err != nil {
+		t.Fatalf("maxBytes=0 must disable the check: %v", err)
+	}
+}

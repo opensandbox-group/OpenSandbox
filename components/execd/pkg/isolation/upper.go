@@ -721,6 +721,59 @@ func (m *UpperManager) MaxBytes() int64 {
 	return m.maxBytes
 }
 
+// CheckWriteBudget reports whether writing incoming bytes to a mediated path
+// (net of the file currently at path, if any) would keep total upper usage
+// within maxBytes. Semantics mirror Allocate: no check when maxBytes is unset,
+// and fail-open when the usage walk fails. Accounting is best-effort — it is
+// evaluated once per call, so concurrent writes can jointly cross the limit,
+// and in-session kernel overlay writes are not visible to execd at all.
+func (m *UpperManager) CheckWriteBudget(path string, incoming int64) error {
+	if m.maxBytes <= 0 {
+		return nil
+	}
+	usage, err := m.Usage()
+	if err != nil {
+		return nil
+	}
+	var existing int64
+	if st, statErr := os.Stat(path); statErr == nil && !st.IsDir() {
+		existing = st.Size()
+	}
+	if projected := usage - existing + incoming; projected > m.maxBytes {
+		return fmt.Errorf(
+			"%w: mediated write of %d byte(s) (replacing %d) would reach %d of %d bytes",
+			ErrUpperLimitExceeded, incoming, existing, projected, m.maxBytes,
+		)
+	}
+	return nil
+}
+
+// CheckStreamingBudget reports whether a mediated write of unknown length may
+// start at path. Because the length is unknown before the copy, it requires
+// the budget net of the file being replaced to be strictly below maxBytes,
+// mirroring Allocate's admission semantics. Fail-open and best-effort caveats
+// are the same as CheckWriteBudget's.
+func (m *UpperManager) CheckStreamingBudget(path string) error {
+	if m.maxBytes <= 0 {
+		return nil
+	}
+	usage, err := m.Usage()
+	if err != nil {
+		return nil
+	}
+	var existing int64
+	if st, statErr := os.Stat(path); statErr == nil && !st.IsDir() {
+		existing = st.Size()
+	}
+	if usage-existing >= m.maxBytes {
+		return fmt.Errorf(
+			"%w: mediated streaming write would start at %d of %d bytes (incoming size unknown)",
+			ErrUpperLimitExceeded, usage-existing, m.maxBytes,
+		)
+	}
+	return nil
+}
+
 func (m *UpperManager) cleanupSessionFiles(
 	id string,
 	sessionDir string,
