@@ -102,6 +102,24 @@ kubectl rollout status deployment/agentgateway-standalone -n opensandbox --timeo
 
 Then switch `[egress.upstream_proxy]` in `kubernetes/server.toml` to Option 2 (`url = "https://agentgateway-standalone.opensandbox.svc.cluster.local:3128"`, `ca_secret_name = "gateway-ca"`, commenting out Option 1's keys) and re-run `examples/agentgateway-egress/main.py`.
 
+## Option D: Scoped HTTPS Credential Injection (`dynamicCa`)
+
+To inject an upstream API key for specific HTTPS requests without exposing it to the sandbox—for example, allowing only one sandbox to read `GET /v1/builds/42/status` while withholding the key from `/v1/builds/43/status`, `POST` requests, and other sandboxes—terminate inner TLS on `agentgateway` with `tls.mode: dynamicCa` and gate `transformations.request.set` on `source.connectHeaders["opensandbox-sandbox-id"]`.
+
+This pattern uses three separate TLS trust boundaries:
+
+1. **Outer `CONNECT` tunnel (`outer-ca`)**: `opensandbox/egress` verifies `agentgateway`'s `:3128` listener certificate (`OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_EXTRA_CA`).
+2. **Inner `dynamicCa` (`dynamic-ca`)**: the sandbox workload trusts the gateway's dynamic signing CA (`dynamic-ca.crt`) instead of the upstream CA.
+3. **Upstream origin (`upstream-ca`)**: `agentgateway` verifies the build service certificate via `backendTLS.root`.
+
+Run the self-contained Docker verification with `opensandbox/egress:release-1.3.0` and `cr.agentgateway.dev/agentgateway:v1.8.1`:
+
+```shell
+./examples/agentgateway-egress/dynamic-ca/verify.sh
+```
+
+See [dynamic-ca/agentgateway.yaml](https://github.com/opensandbox-group/OpenSandbox/blob/main/examples/agentgateway-egress/dynamic-ca/agentgateway.yaml) for the complete `v1.8.1` configuration. Returning `null` from `transformations.request.set` (or listing `x-api-key` under `transformations.request.remove` on fallback routes) ensures a sandbox cannot supply or retain its own `X-API-Key` header on unauthorized requests.
+
 ## Key Configuration Rules
 
 - **Use Tunnel mode (`tunnelProtocol: connect` / `connect.mode: Tunnel`)**: OpenSandbox forward mode dials numeric `CONNECT <IP>:<port>` authorities; Tunnel mode re-parses TLS SNI and HTTP `Host` headers so domain allowlists work without relying on raw destination IPs.
