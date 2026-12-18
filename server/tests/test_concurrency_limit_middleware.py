@@ -91,7 +91,7 @@ async def test_concurrency_limit_exempts_health_and_version_when_saturated():
         ]
         await asyncio.wait_for(entered.wait(), timeout=2.0)
 
-        # Saturated: regular routes receive 503 with standard JSON ErrorResponse.
+        # /update also returns 503, but its own Retry-After is 15 seconds once admitted.
         rejected = await client.patch("/update")
         assert rejected.status_code == 503
         assert rejected.json()["code"] == CONCURRENCY_LIMIT_ERROR_CODE

@@ -76,7 +76,11 @@ Example files: [`example.config.toml`](opensandbox_server/examples/example.confi
 | `loop` | `"auto"` \| `"uvloop"` \| `"asyncio"` | `"auto"` | Event loop; `auto` prefers uvloop. |
 | `http` | `"auto"` \| `"httptools"` \| `"h11"` | `"auto"` | HTTP parser; `auto` prefers httptools. |
 
-For fleet updates, bound the total number of outstanding requests across both policy and vault operations. For example, updating both for 984 sandboxes can produce 1,968 requests. With the default cap, a shared client limit of 512 leaves room for other traffic. On `SERVER::CONCURRENCY_LIMIT_EXCEEDED`, wait at least the advertised delay and add jitter before retrying rejected items within a fixed deadline. A generic 503 does not establish whether a write ran.
+For fleet updates, bound the total number of outstanding requests across both policy and vault operations. For example, updating both for 984 sandboxes can produce 1,968 requests. With the default cap, a shared client limit of 512 leaves room for other traffic.
+
+An HTTP 503 with `SERVER::CONCURRENCY_LIMIT_EXCEEDED` means the middleware rejected the request before the handler ran. You can safely retry that rejected request even for a non-idempotent write. A generic 503 leaves the outcome of a write unknown.
+
+The server sends the same `Retry-After` delay to every client it rejects. To avoid retrying in lockstep, clients must wait at least the advertised delay and add random jitter. Retry only the rejected items within a fixed deadline.
 
 ---
 
