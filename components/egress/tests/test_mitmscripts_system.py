@@ -3547,7 +3547,7 @@ class SystemAddonAsyncPullModeTest(unittest.TestCase):
             def make_flow(ip: str) -> _Flow:
                 f = _Flow()
                 f.response = None
-                f.client_conn = types.SimpleNamespace(peername=(ip, 5000))
+                f.client_conn = types.SimpleNamespace(peername=(ip, 5000), sni=f.request.host)
                 return f
 
             flow_a1 = make_flow("10.0.0.5")
@@ -3775,7 +3775,9 @@ class SystemAddonAsyncPullModeTest(unittest.TestCase):
                         f.response = None
                         f.request.headers["Content-Length"] = "0"
                         if fast_sandbox:
-                            f.client_conn = types.SimpleNamespace(peername=("10.0.0.5", 5000))
+                            f.client_conn = types.SimpleNamespace(
+                                peername=("10.0.0.5", 5000), sni=f.request.host
+                            )
                         return f
 
                     with mock.patch.dict(
