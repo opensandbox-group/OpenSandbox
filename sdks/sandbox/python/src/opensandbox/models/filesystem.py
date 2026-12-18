@@ -209,12 +209,12 @@ class WriteEntry(BaseModel):
     data: str | bytes | IOBase | None = Field(
         default=None, description="Content to write - can be str or bytes"
     )
-    mode: int | None = Field(
-        default=None,
+    mode: int = Field(
+        default=755,
         description=(
             "Unix permissions as octal digits, for example 644 or 755. "
-            "Omit to let the sandbox choose: a new file uses 0666 masked "
-            "by umask, and an existing file keeps its mode."
+            "When omitted, upload metadata leaves the field out so a new "
+            "file uses 0666 masked by umask and an existing file keeps its mode."
         ),
     )
     owner: str | None = Field(
@@ -237,8 +237,8 @@ class WriteEntry(BaseModel):
 
     @field_validator("mode")
     @classmethod
-    def mode_must_be_non_negative(cls, v: int | None) -> int | None:
-        if v is not None and v < 0:
+    def mode_must_be_non_negative(cls, v: int) -> int:
+        if v < 0:
             raise ValueError("Mode must be non-negative")
         return v
 
@@ -259,7 +259,7 @@ class WriteEntry(BaseModel):
             "owner": self.owner,
             "group": self.group,
         }
-        if self.mode is not None:
+        if "mode" in self.model_fields_set:
             metadata["mode"] = self.mode
         return metadata
 
@@ -268,8 +268,6 @@ class WriteEntry(BaseModel):
 
         Directory creation keeps 755 when the caller does not set a mode.
         """
-        if self.mode is None:
-            return 755
         return self.mode
 
 

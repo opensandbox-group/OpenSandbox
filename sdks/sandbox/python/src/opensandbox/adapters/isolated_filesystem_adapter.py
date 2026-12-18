@@ -323,9 +323,14 @@ class IsolatedFilesystemAdapter(Filesystem):
         owner: str | None = None,
         group: str | None = None,
     ) -> None:
-        entry = WriteEntry(
-            path=path, data=data, mode=mode, owner=owner, group=group, encoding=encoding
-        )
+        if mode is None:
+            entry = WriteEntry(
+                path=path, data=data, owner=owner, group=group, encoding=encoding
+            )
+        else:
+            entry = WriteEntry(
+                path=path, data=data, mode=mode, owner=owner, group=group, encoding=encoding
+            )
         await self.write_files([entry])
 
     async def create_directories(self, entries: list[WriteEntry]) -> None:

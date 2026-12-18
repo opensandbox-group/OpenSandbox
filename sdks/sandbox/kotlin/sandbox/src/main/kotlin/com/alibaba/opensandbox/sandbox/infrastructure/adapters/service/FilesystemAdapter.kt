@@ -228,7 +228,7 @@ internal class FilesystemAdapter(
                         put("path", path)
                         put("owner", entry.owner)
                         put("group", entry.group)
-                        entry.mode?.let { put("mode", it) }
+                        if (entry.modeExplicit) put("mode", entry.mode)
                     }
 
                 val metadataJson = metadataJsonObject.toString()
@@ -290,7 +290,7 @@ internal class FilesystemAdapter(
                 entries.associate { entry ->
                     entry.path to
                         com.alibaba.opensandbox.sandbox.api.models.execd.Permission(
-                            mode = entry.mode ?: 755,
+                            mode = entry.mode,
                             group = entry.group,
                             owner = entry.owner,
                         )

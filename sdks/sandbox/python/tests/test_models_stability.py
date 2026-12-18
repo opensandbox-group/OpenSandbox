@@ -301,7 +301,7 @@ def test_filesystem_models_aliases_and_validation() -> None:
         WriteEntry(path="  ", data="x")
 
     plain = WriteEntry(path="/tmp/notes.txt", data="hello")
-    assert plain.mode is None
+    assert plain.mode == 755
     assert plain.upload_metadata() == {
         "path": "/tmp/notes.txt",
         "owner": None,
