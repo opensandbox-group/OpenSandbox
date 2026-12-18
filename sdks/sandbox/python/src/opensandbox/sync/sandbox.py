@@ -35,6 +35,7 @@ from opensandbox.internal.lifecycle_metrics import report_sandbox_create_metric
 from opensandbox.internal.readiness import (
     ReadinessBudget,
     validate_polling_interval,
+    validate_resume_timeout,
 )
 from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
 from opensandbox.models.sandboxes import (
@@ -1019,6 +1020,7 @@ class SandboxSync:
             raise InvalidArgumentException("Sandbox ID must be specified")
 
         sandbox_id = str(sandbox_id)
+        validate_resume_timeout(resume_timeout)
         validate_polling_interval(health_check_polling_interval)
 
         config = (
