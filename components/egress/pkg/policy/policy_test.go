@@ -418,3 +418,32 @@ func TestParsePolicy_UnmapsIPv4MappedIPv6Targets(t *testing.T) {
 	require.Equal(t, ActionAllow, validDomains.Evaluate("_sip._tcp.example.com"))
 	require.Equal(t, ActionAllow, validDomains.Evaluate("svc.ns1"))
 }
+
+func TestParsePolicy_NormalizesIDNAUnicodeAndPunycodeConsistently(t *testing.T) {
+	// Deny rule written in Unicode must block DNS wire Punycode A-label queries (no Fail-Open).
+	p, err := ParsePolicy(`{
+		"defaultAction":"allow",
+		"egress":[
+			{"action":"deny","target":"BÜCHER.example."},
+			{"action":"deny","target":"*.例子.测试"},
+			{"action":"deny","target":"_dmarc.faß.de"}
+		]
+	}`)
+	require.NoError(t, err)
+	require.Equal(t, ActionDeny, p.Evaluate("xn--bcher-kva.example."))
+	require.Equal(t, ActionDeny, p.Evaluate("bücher.example"))
+	require.Equal(t, ActionDeny, p.Evaluate("api.xn--fsqu00a.xn--0zwm56d."))
+	require.Equal(t, ActionDeny, p.Evaluate("api.例子.测试"))
+	require.Equal(t, ActionDeny, p.Evaluate("_dmarc.xn--fa-hia.de."))
+	require.Equal(t, ActionDeny, p.Evaluate("_dmarc.faß.de"))
+
+	// CanonicalTargetKey equates Unicode, fullwidth dots, and Punycode for PATCH/DELETE.
+	require.Equal(t, "xn--bcher-kva.example", CanonicalTargetKey("BÜCHER。example."))
+	require.Equal(t, "xn--bcher-kva.example", CanonicalTargetKey("XN--BCHER-KVA.EXAMPLE"))
+	require.True(t, p.AllowsEntireHostSelector("other.example.com"))
+	require.False(t, p.AllowsEntireHostSelector("*.xn--fsqu00a.xn--0zwm56d"))
+
+	// Invalid Punycode A-labels must fail closed at ParsePolicy time.
+	_, err = ParsePolicy(`{"defaultAction":"allow","egress":[{"action":"deny","target":"xn--.example.com"}]}`)
+	require.Error(t, err)
+}

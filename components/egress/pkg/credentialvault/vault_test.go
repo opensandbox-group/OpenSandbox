@@ -1303,6 +1303,18 @@ func TestCreateRejectsControlCharactersInNamesAndMatchFields(t *testing.T) {
 			want: "binding name cannot contain '/'",
 		},
 		{
+			name: "binding host invalid punycode",
+			req: CreateRequest{
+				Credentials: []Credential{validCred},
+				Bindings: []Binding{{
+					Name:  "api",
+					Match: Match{Hosts: []string{"xn--.example.com"}},
+					Auth:  validBinding.Auth,
+				}},
+			},
+			want: "must be an FQDN",
+		},
+		{
 			name: "match method control char",
 			req: CreateRequest{
 				Credentials: []Credential{validCred},
@@ -1404,4 +1416,32 @@ func TestCredentialVaultDefenseInDepthControlsAndDeadCombinations(t *testing.T) 
 		},
 	}, pol)
 	require.ErrorContains(t, err, "combine bodyDigest exchange auth with body substitution")
+}
+
+func TestCreateNormalizesIDNABindingHostsAgainstUnicodePolicy(t *testing.T) {
+	store := NewStore(nil, nil)
+
+	pol, err := policy.ParsePolicy(`{
+		"defaultAction":"deny",
+		"egress":[
+			{"action":"allow","target":"bücher.example"},
+			{"action":"allow","target":"*.例子.测试"}
+		]
+	}`)
+	require.NoError(t, err)
+
+	state, err := store.Create(CreateRequest{
+		Credentials: []Credential{{
+			Name:   "tok",
+			Source: mustMarshal(map[string]string{"type": "inline", "value": "secret-val"}),
+		}},
+		Bindings: []Binding{{
+			Name:  "intl",
+			Match: Match{Hosts: []string{"BÜCHER.example.", "*.例子.测试"}},
+			Auth:  Auth{Type: "bearer", Credential: "tok"},
+		}},
+	}, pol)
+	require.NoError(t, err)
+	require.Len(t, state.Bindings, 1)
+	require.Equal(t, []string{"xn--bcher-kva.example", "*.xn--fsqu00a.xn--0zwm56d"}, state.Bindings[0].Match.Hosts)
 }

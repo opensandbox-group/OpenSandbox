@@ -40,7 +40,7 @@ func CanonicalTargetKey(raw string) string {
 		}
 		return masked.String()
 	}
-	return strings.TrimSuffix(strings.ToLower(trimmed), ".")
+	return normalizeDomainPattern(trimmed)
 }
 
 func ruleScopeKey(r EgressRule) string {

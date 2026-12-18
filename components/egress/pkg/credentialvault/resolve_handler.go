@@ -827,11 +827,11 @@ func buildResolveTarget(document resolveEndpointRequest) (ResolveDestination, Re
 	if port < 1 || port > 65535 {
 		return ResolveDestination{}, ResolveRequestFrame{}, badRequest
 	}
-	host, err := normalizeCredentialHost(strings.TrimSpace(document.Request.Host))
+	host, err := normalizeWireCredentialHost(strings.TrimSpace(document.Request.Host))
 	if err != nil {
 		return ResolveDestination{}, ResolveRequestFrame{}, badRequest
 	}
-	sni, err := normalizeCredentialHost(strings.TrimSpace(document.SNI))
+	sni, err := normalizeWireCredentialHost(strings.TrimSpace(document.SNI))
 	if err != nil {
 		return ResolveDestination{}, ResolveRequestFrame{}, badRequest
 	}

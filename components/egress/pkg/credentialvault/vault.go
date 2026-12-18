@@ -42,6 +42,7 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"golang.org/x/net/http/httpguts"
+	"golang.org/x/net/idna"
 )
 
 const (
@@ -1270,13 +1271,29 @@ func cloneCredentialBindings(in map[string]Binding) map[string]Binding {
 	return out
 }
 
-func normalizeCredentialHost(host string) (string, error) {
-	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+var credentialHostIDNALookup = idna.New(idna.MapForLookup(), idna.Transitional(false), idna.BidiRule())
+
+func normalizeCredentialHost(rawHost string) (string, error) {
+	host := strings.TrimSpace(rawHost)
 	if host == "" {
 		return "", fmt.Errorf("host cannot be blank")
 	}
 	if strings.Contains(host, "://") || strings.Contains(host, "/") {
 		return "", fmt.Errorf("host %q must not include scheme or path", host)
+	}
+	hasUnicode := false
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			hasUnicode = true
+			break
+		}
+	}
+	if hasUnicode {
+		host = strings.NewReplacer("\u3002", ".", "\uff0e", ".", "\uff61", ".").Replace(host)
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if host == "" || strings.HasSuffix(host, ".") {
+		return "", fmt.Errorf("credential binding host %q must be an FQDN", rawHost)
 	}
 	if strings.HasPrefix(host, "*.") {
 		suffix := strings.TrimPrefix(host, "*.")
@@ -1286,8 +1303,15 @@ func normalizeCredentialHost(host string) (string, error) {
 		if _, err := netip.ParseAddr(suffix); err == nil {
 			return "", fmt.Errorf("wildcard host %q cannot target an IP address", host)
 		}
+		if hasUnicode || strings.Contains(suffix, "xn--") {
+			ascii, err := credentialHostIDNALookup.ToASCII(suffix)
+			if err != nil {
+				return "", fmt.Errorf("invalid wildcard host %q", rawHost)
+			}
+			suffix = strings.TrimSuffix(ascii, ".")
+		}
 		if !isValidCredentialFQDN(suffix) {
-			return "", fmt.Errorf("invalid wildcard host %q", host)
+			return "", fmt.Errorf("invalid wildcard host %q", rawHost)
 		}
 		return "*." + suffix, nil
 	}
@@ -1297,10 +1321,26 @@ func normalizeCredentialHost(host string) (string, error) {
 	if _, err := netip.ParseAddr(host); err == nil {
 		return "", fmt.Errorf("credential binding host %q must be an FQDN, not an IP address", host)
 	}
+	if hasUnicode || strings.Contains(host, "xn--") {
+		ascii, err := credentialHostIDNALookup.ToASCII(host)
+		if err != nil {
+			return "", fmt.Errorf("credential binding host %q must be an FQDN", rawHost)
+		}
+		host = strings.TrimSuffix(ascii, ".")
+	}
 	if !isValidCredentialFQDN(host) {
-		return "", fmt.Errorf("credential binding host %q must be an FQDN", host)
+		return "", fmt.Errorf("credential binding host %q must be an FQDN", rawHost)
 	}
 	return host, nil
+}
+
+func normalizeWireCredentialHost(rawHost string) (string, error) {
+	for i := 0; i < len(rawHost); i++ {
+		if rawHost[i] >= 0x80 {
+			return "", fmt.Errorf("wire host %q must be ASCII", rawHost)
+		}
+	}
+	return normalizeCredentialHost(rawHost)
 }
 
 func isValidCredentialFQDN(host string) bool {

@@ -1110,7 +1110,7 @@ func HostsFileIPs(host, hostsPath string) []netip.Addr {
 }
 
 func normalizeDNSHost(domain string) string {
-	return strings.ToLower(strings.TrimSuffix(domain, "."))
+	return policy.NormalizeDomainQuery(domain)
 }
 
 func resolvedIPStrings(resp *dns.Msg) []string {
