@@ -44,3 +44,4 @@ This is the complete list of OpenSandbox Enhancement Proposals:
 | [OSEP-0036](0036-filesystem-watch-api.md) | Filesystem Watch API | provisional | 2026-12-08 |
 | [OSEP-0037](0037-shared-filesystem-virtio-blk-volumes-for-fast-sandbox.md) | Shared-Filesystem virtio-blk Volumes for Fast Sandbox | draft | 2026-12-17 |
 | [OSEP-0044](0044-openkruise-agents-workload-provider.md) | OpenKruise Agents Workload Provider | draft | 2026-12-08 |
+| [OSEP-0047](0047-native-gvisor-rootfs-snapshots-for-kubernetes.md) | Native gVisor Rootfs Snapshots for Kubernetes | draft | 2026-12-17 |
