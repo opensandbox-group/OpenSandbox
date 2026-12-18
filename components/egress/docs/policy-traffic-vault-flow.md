@@ -151,9 +151,9 @@ sequenceDiagram
 
 | Concern | Implementation |
 |---|---|
-| Actions wire model + validation | `pkg/actionhandler` (envelope, operations, Hooks) |
-| Subject state machine | `pkg/subject` (`MemoryRegistry`, lifecycle hooks) |
-| Per-subject nft rules | `pkg/fastsandboxnft` (dispatch rules, atomic swap, reset) |
-| Actions endpoints + lifecycle mapping | `fastsandbox_actions.go` (SET_BINDING / LIFECYCLE_HOOK / REMOVE_BINDING) |
-| Policy/vault HTTP surface | `fastsandbox_server.go` (actions mux, per-subject vault; vault writes arrive via the OSEP-0022 relay surface) |
+| Actions wire model + validation | `pkg/fastsandbox/actionhandler` (envelope, operations, Hooks) |
+| Subject state machine | `pkg/fastsandbox/subject` (`MemoryRegistry`, lifecycle hooks) |
+| Per-subject nft rules | `pkg/firewall/fastsandboxnft` (dispatch rules, atomic swap, reset) |
+| Actions endpoints + lifecycle mapping | `internal/fastsandbox/actions.go` (SET_BINDING / LIFECYCLE_HOOK / REMOVE_BINDING) |
+| Policy/vault HTTP surface | `internal/fastsandbox/server.go` (actions mux, per-subject vault; vault writes arrive via the OSEP-0022 relay surface) |
 | DNS per-query dispatch | `pkg/dnsproxy` `SetQueryPolicySelector` |

@@ -35,19 +35,20 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/alibaba/opensandbox/egress/pkg/config"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
-	"github.com/alibaba/opensandbox/egress/pkg/hostselector"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
-	"github.com/alibaba/opensandbox/egress/pkg/mitmpassthrough"
-	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
+	"github.com/alibaba/opensandbox/egress/pkg/mitm/mitmproxy"
+	"github.com/alibaba/opensandbox/egress/pkg/mitm/passthrough"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
+	"github.com/alibaba/opensandbox/egress/pkg/policy/hostselector"
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/idna"
 )
 
 const (
 	maxCredentialVaultBodyBytes = 1 << 20
-	mitmproxyConfigPath         = "/var/lib/mitmproxy/.mitmproxy/config.yaml"
+	mitmproxyConfigPath         = constants.MitmproxyConfigPath
 )
 
 var (
@@ -91,7 +92,7 @@ type Store struct {
 	sources           *SourceRegistry
 	strictMatch       bool
 	liveAdmission     bool
-	staticPassthrough mitmpassthrough.Config
+	staticPassthrough passthrough.Config
 	resolverConfig    ResolverConfig
 }
 
@@ -268,7 +269,7 @@ type InjectionSubstitution struct {
 }
 
 // NewLiveStore freezes the live runtime's static passthrough policy.
-func NewLiveStore(gate *mitmproxy.HealthGate, requireToken func() bool, config mitmpassthrough.Config) *Store {
+func NewLiveStore(gate *mitmproxy.HealthGate, requireToken func() bool, config passthrough.Config) *Store {
 	store := NewStore(gate, requireToken)
 	store.liveAdmission = true
 	store.staticPassthrough = config
@@ -316,7 +317,7 @@ func NewStoreWithRegistry(mitmGate *mitmproxy.HealthGate, requireToken func() bo
 		mitmGate:     mitmGate,
 		requireToken: requireToken,
 		sources:      registry,
-		strictMatch:  constants.IsTruthy(os.Getenv(constants.EnvCredentialVaultRequireScopedMatch)),
+		strictMatch:  config.EnvBool(constants.EnvCredentialVaultRequireScopedMatch),
 	}
 }
 
@@ -513,13 +514,13 @@ func (v *Store) Ready(ctx context.Context) error {
 	if v.requireToken != nil && !v.requireToken() {
 		return fmt.Errorf("credential vault requires egress API auth token")
 	}
-	if !constants.IsTruthy(os.Getenv(constants.EnvMitmproxyTransparent)) {
+	if !config.EnvBool(constants.EnvMitmproxyTransparent) {
 		return fmt.Errorf("credential vault requires transparent mitmproxy")
 	}
-	if constants.IsTruthy(os.Getenv(constants.EnvMitmproxySslInsecure)) {
+	if config.EnvBool(constants.EnvMitmproxySslInsecure) {
 		return fmt.Errorf("credential vault rejects insecure upstream TLS mode")
 	}
-	if !constants.ModeUsesNft(os.Getenv(constants.EnvEgressMode)) {
+	if !config.ModeUsesNft(config.EnvRaw(constants.EnvEgressMode)) {
 		return fmt.Errorf("credential vault requires dns+nft egress enforcement")
 	}
 	if v.mitmGate != nil && !v.mitmGate.WaitReady(ctx) {

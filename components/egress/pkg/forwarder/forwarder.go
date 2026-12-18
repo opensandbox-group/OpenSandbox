@@ -36,14 +36,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 )
 
 // Identity headers sent on every CONNECT (closed set of platform-truth fields).
 const (
-	HeaderSandboxID        = "OpenSandbox-Sandbox-Id"
-	HeaderSandboxNamespace = "OpenSandbox-Sandbox-Namespace"
-	HeaderTenantName       = "OpenSandbox-Tenant-Name"
+	HeaderSandboxID        = constants.HeaderSandboxID
+	HeaderSandboxNamespace = constants.HeaderSandboxNamespace
+	HeaderTenantName       = constants.HeaderTenantName
 )
 
 const (

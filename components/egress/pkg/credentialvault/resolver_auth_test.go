@@ -39,7 +39,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
-	"github.com/alibaba/opensandbox/egress/pkg/telemetry"
+	"github.com/alibaba/opensandbox/egress/pkg/observability/telemetry"
 )
 
 func testP521Key(t *testing.T) *ecdsa.PrivateKey {
