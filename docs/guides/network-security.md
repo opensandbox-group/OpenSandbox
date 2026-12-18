@@ -113,6 +113,14 @@ data:
 - **Never mount with `subPath`**: Mount the whole ConfigMap volume at `/var/egress/rules` (`readOnly: true`, `optional: true`) so kubelet propagates updates.
 - **Clearing rules**: Deleting a mounted ConfigMap leaves stale files in running Pods; patch `data` keys to empty strings instead and wait ~2 minutes for reload.
 
+## Runtime Policy Persistence in Kubernetes
+
+The creation-time `networkPolicy` is the source of truth for a sandbox's egress rules. Runtime updates through `PATCH /policy` (or the SDK `patch_egress_rules` helpers) change the sidecar's in-memory policy for the current Pod only; they are not persisted across Pod deletion/recreation, and pause/resume snapshots cover the workload rootfs rather than egress sidecar state.
+
+For classic Pod sidecars, `OPENSANDBOX_EGRESS_POLICY_FILE` is an allowed sandbox environment variable and is forwarded to the egress sidecar only when the create request declares a `networkPolicy` (so the sidecar is injected). At startup the sidecar loads the policy file first, then `OPENSANDBOX_EGRESS_RULES`, then default deny; runtime `PATCH /policy` changes are written back to that file with fsync. The Kubernetes server does not mount a per-sandbox PVC into the egress sidecar, and template container `volumeMounts` apply only to the main container, so the path is only durable for storage that outlives the Pod if an operator provides it externally. A file on Pod-local storage (for example a shared `emptyDir`) can survive a sidecar container restart, but not Pod replacement or pause/resume.
+
+For workloads that need the same policy after Pod replacement or resume, keep the desired policy in your control plane and reapply it after the sandbox becomes `Running` (or recreate the sandbox with the same `networkPolicy`). Avoid relying on runtime `PATCH` mutations as durable state.
+
 ## Verification and Runtime Caveats
 
 - **Verify live nftables state**: Run `nft list table inet opensandbox` (sidecar) or `nft list table inet opensandbox-fast-sandbox` (Fastlet) to confirm the port-cap complement and deny sets, and monitor denied counters via [Telemetry](/guides/telemetry#egress-sidecar) and [Kernel Drop Telemetry](/guides/egress-drop-telemetry).
