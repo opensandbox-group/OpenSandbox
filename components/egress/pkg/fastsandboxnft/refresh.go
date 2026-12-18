@@ -482,6 +482,7 @@ func (a *Applier) runOneRefreshChunk(
 		b             strings.Builder
 		fragBuf       strings.Builder
 		chunkPlans    []subjectRefreshPlan
+		chunkBatches  []nftnetlink.CompiledBatch
 		batchBytes    = nftnetlink.BatchEnvelopeWireBytes
 		batchCompiled = true
 	)
@@ -505,7 +506,12 @@ func (a *Applier) runOneRefreshChunk(
 		fragBuf.Reset()
 		writeResolvedIPsFragment(&fragBuf, s, planned.ips)
 		frag := fragBuf.String()
-		fragBytes, fragCompiled := nftnetlink.EstimateInnerWireBytes(frag)
+		fragBatch, compileOK, compileErr := nftnetlink.CompileScript(frag)
+		fragCompiled := compileErr == nil && compileOK
+		fragBytes := 0
+		if fragCompiled {
+			fragBytes = fragBatch.InnerWireBytes()
+		}
 
 		if len(chunkPlans) > 0 &&
 			(len(chunkPlans) >= maxItems || !batchCompiled || !fragCompiled || batchBytes+fragBytes > maxBytes) {
@@ -516,6 +522,9 @@ func (a *Applier) runOneRefreshChunk(
 		}
 		if fragCompiled {
 			batchBytes += fragBytes
+			if a.runElemCompiled != nil {
+				chunkBatches = append(chunkBatches, fragBatch)
+			}
 		}
 		st.applyPlanForPolicy(planned, now, inst.pol)
 		chunkPlans = append(chunkPlans, subjectRefreshPlan{refreshCandidate: candidate, ips: planned.ips})
@@ -527,7 +536,16 @@ func (a *Applier) runOneRefreshChunk(
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, refreshOpTimeout)
-	_, err := a.run(runCtx, b.String())
+	var err error
+	if a.runElemCompiled != nil && batchCompiled {
+		if merged, ok := nftnetlink.MergeBatches(chunkBatches); ok {
+			_, err = a.runElemCompiled(runCtx, b.String(), merged)
+		} else {
+			_, err = a.run(runCtx, b.String())
+		}
+	} else {
+		_, err = a.run(runCtx, b.String())
+	}
 	cancel()
 	if err != nil {
 		// The lease mirror was already extended in the plan phase: mark every
