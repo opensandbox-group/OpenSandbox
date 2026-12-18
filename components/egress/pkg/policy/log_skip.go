@@ -31,7 +31,13 @@ const logSkipFilePath = "/var/egress/rules/log_skip.always"
 // "*.foo.com" (subdomain wildcard). IP/CIDR entries are rejected — only
 // host/domain entries are meaningful for matching against DNS query names.
 func LoadLogSkipFile() ([]string, error) {
-	return loadLogSkipFile(logSkipFilePath)
+	return LoadLogSkipFileFrom(logSkipFilePath)
+}
+
+// LoadLogSkipFileFrom reads an optional outbound-log skip pattern file at path.
+// A missing file returns (nil, nil).
+func LoadLogSkipFileFrom(path string) ([]string, error) {
+	return loadLogSkipFile(path)
 }
 
 func loadLogSkipFile(path string) ([]string, error) {

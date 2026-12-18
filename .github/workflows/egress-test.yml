@@ -447,6 +447,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.relevant == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -473,9 +474,11 @@ jobs:
       - name: Install mitmproxy (MITM smoke phase, mirrors the egress image)
         run: |
           PYTHON_BIN="$(command -v python)"
+          PIP_CACHE="$("$PYTHON_BIN" -m pip cache dir)"
           sudo useradd -r -u 10042 -d /var/lib/mitmproxy -s /usr/sbin/nologin mitmproxy
           sudo "$PYTHON_BIN" -m venv /opt/mitmproxy
-          sudo /opt/mitmproxy/bin/pip install --no-cache-dir -r components/egress/requirements-mitmproxy.txt
+          sudo env PIP_CACHE_DIR="$PIP_CACHE" /opt/mitmproxy/bin/pip install -r components/egress/requirements-mitmproxy.txt
+          sudo chown -R "$(id -u):$(id -g)" "$PIP_CACHE" || true
           sudo ln -sf /opt/mitmproxy/bin/mitmdump /usr/local/bin/mitmdump
 
       - name: Run fast-sandbox profile smoke test (dns+nft+mitm)

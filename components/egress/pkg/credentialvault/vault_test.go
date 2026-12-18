@@ -1425,7 +1425,9 @@ func TestCreateNormalizesIDNABindingHostsAgainstUnicodePolicy(t *testing.T) {
 		"defaultAction":"deny",
 		"egress":[
 			{"action":"allow","target":"bücher.example"},
-			{"action":"allow","target":"*.例子.测试"}
+			{"action":"allow","target":"*.例子.测试"},
+			{"action":"allow","target":"İ.example.com"},
+			{"action":"allow","target":"FAẞ.de"}
 		]
 	}`)
 	require.NoError(t, err)
@@ -1437,11 +1439,47 @@ func TestCreateNormalizesIDNABindingHostsAgainstUnicodePolicy(t *testing.T) {
 		}},
 		Bindings: []Binding{{
 			Name:  "intl",
-			Match: Match{Hosts: []string{"BÜCHER.example.", "*.例子.测试"}},
+			Match: Match{Hosts: []string{"BÜCHER.example.", "*.例子.测试", "İ.example.com", "FAẞ.de"}},
 			Auth:  Auth{Type: "bearer", Credential: "tok"},
 		}},
 	}, pol)
 	require.NoError(t, err)
 	require.Len(t, state.Bindings, 1)
-	require.Equal(t, []string{"xn--bcher-kva.example", "*.xn--fsqu00a.xn--0zwm56d"}, state.Bindings[0].Match.Hosts)
+	require.Equal(t, []string{
+		"xn--bcher-kva.example",
+		"*.xn--fsqu00a.xn--0zwm56d",
+		"xn--i-9bb.example.com",
+		"fass.de",
+	}, state.Bindings[0].Match.Hosts)
+}
+
+func TestCreateRejectsUTS46CaseFoldedIDNAHostDeniedByPolicy(t *testing.T) {
+	store := NewStore(nil, nil)
+
+	// Under UTS #46, 'İ' (U+0130) maps to 'i' + U+0307 -> xn--i-9bb, NOT ASCII 'i'.
+	// Pre-lowercasing UTF-8 before ToASCII would mis-map "İ.example.com" to
+	// "i.example.com" and bypass the deny rule under defaultAction=allow.
+	pol, err := policy.ParsePolicy(`{
+		"defaultAction":"allow",
+		"egress":[
+			{"action":"deny","target":"İ.example.com"},
+			{"action":"deny","target":"*.FAẞ.de"}
+		]
+	}`)
+	require.NoError(t, err)
+
+	for _, deniedHost := range []string{"İ.example.com", "*.FAẞ.de", "XN--.EXAMPLE.COM"} {
+		_, err := store.Create(CreateRequest{
+			Credentials: []Credential{{
+				Name:   "tok",
+				Source: mustMarshal(map[string]string{"type": "inline", "value": "secret-val"}),
+			}},
+			Bindings: []Binding{{
+				Name:  "denied",
+				Match: Match{Hosts: []string{deniedHost}},
+				Auth:  Auth{Type: "bearer", Credential: "tok"},
+			}},
+		}, pol)
+		require.Error(t, err, "host %q must be rejected", deniedHost)
+	}
 }

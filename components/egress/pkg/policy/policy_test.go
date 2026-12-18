@@ -440,6 +440,8 @@ func TestParsePolicy_NormalizesIDNAUnicodeAndPunycodeConsistently(t *testing.T) 
 	// CanonicalTargetKey equates Unicode, fullwidth dots, and Punycode for PATCH/DELETE.
 	require.Equal(t, "xn--bcher-kva.example", CanonicalTargetKey("BÜCHER。example."))
 	require.Equal(t, "xn--bcher-kva.example", CanonicalTargetKey("XN--BCHER-KVA.EXAMPLE"))
+	require.Equal(t, "xn--i-9bb.example.com", CanonicalTargetKey("İ.example.com"))
+	require.Equal(t, "fass.de", CanonicalTargetKey("FAẞ.de"))
 	require.True(t, p.AllowsEntireHostSelector("other.example.com"))
 	require.False(t, p.AllowsEntireHostSelector("*.xn--fsqu00a.xn--0zwm56d"))
 

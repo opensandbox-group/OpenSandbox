@@ -248,61 +248,37 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 			log.Infof("upstream proxy: literal endpoint %s:%d (profile-wide sandbox drop)", upstreamSpec.Host, upstreamSpec.Port)
 		}
 	}
-	proxy.SetQueryPolicySelector(func(remote netip.Addr) (*dnsproxy.QueryPolicy, string) {
-		s, ok := reg.Resolve(subject.SubjectKey{SourceIP: remote})
-		if !ok {
-			// Unknown source: deny (fail closed), never a default policy.
-			return nil, "unknown source"
-		}
-		eff := reg.EffectivePolicy(s)
-		if eff == nil {
-			return nil, "no effective policy for subject " + string(s)
-		}
-		return &dnsproxy.QueryPolicy{
-			Policy: eff,
-			OnResolved: func(domain string, ips []nftables.ResolvedIP) error {
-				addCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				defer cancel()
-				if err := podNft.AddResolvedIPs(addCtx, s, domain, ips); err != nil {
-					if errors.Is(err, fastsandboxnft.ErrLeaseRejected) || errors.Is(err, fastsandboxnft.ErrUnknownSubject) {
-						// Answer was in flight during a rule change: fail
-						// closed, quietly.
-						log.Infof("[dns] resolved IPs for subject %s domain %q not admitted (policy changed during resolution)", s, domain)
-						return err
-					}
-					log.Warnf("[dns] add resolved IPs to fast-sandbox nft failed for subject %s domain %q: %v", s, domain, err)
+	proxy.SetQueryPolicySelector(newFastSandboxQueryPolicySelector(
+		reg,
+		fastSandboxSrv,
+		func(s subject.Subject, domain string, ips []nftables.ResolvedIP) error {
+			addCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			if err := podNft.AddResolvedIPs(addCtx, s, domain, ips); err != nil {
+				if errors.Is(err, fastsandboxnft.ErrLeaseRejected) || errors.Is(err, fastsandboxnft.ErrUnknownSubject) {
+					// Answer was in flight during a rule change: fail
+					// closed, quietly.
+					log.Infof("[dns] resolved IPs for subject %s domain %q not admitted (policy changed during resolution)", s, domain)
 					return err
 				}
-				return nil
-			},
-		}, ""
-	})
-	logSkipPatterns, err := policy.LoadLogSkipFile()
+				log.Warnf("[dns] add resolved IPs to fast-sandbox nft failed for subject %s domain %q: %v", s, domain, err)
+				return err
+			}
+			return nil
+		},
+	))
+	closeDNSExtras, err := configureFastSandboxDNSExtras(
+		ctx,
+		proxy,
+		"/var/egress/rules/log_skip.always",
+		os.Getenv(constants.EnvBlockedWebhook),
+		"/etc/hosts",
+		"/etc/resolv.conf",
+	)
 	if err != nil {
-		log.Fatalf("failed to load outbound log skip file: %v", err)
+		log.Fatalf("%v", err)
 	}
-	if len(logSkipPatterns) > 0 {
-		proxy.SetLogSkip(logSkipPatterns)
-		log.Infof("loaded %d outbound log skip pattern(s) from /var/egress/rules/log_skip.always", len(logSkipPatterns))
-	}
-	if blockWebhookURL := strings.TrimSpace(os.Getenv(constants.EnvBlockedWebhook)); blockWebhookURL != "" {
-		webhookSub, err := newBlockedWebhookSubscriber(
-			blockWebhookURL,
-			"/etc/hosts",
-			"/etc/resolv.conf",
-			proxy,
-			nil,
-			nil,
-		)
-		if err != nil {
-			log.Fatalf("invalid %s: %v", constants.EnvBlockedWebhook, err)
-		}
-		blockedBroadcaster := events.NewBroadcaster(context.WithoutCancel(ctx), events.BroadcasterConfig{QueueSize: 256})
-		blockedBroadcaster.AddSubscriber(webhookSub)
-		proxy.SetBlockedBroadcaster(blockedBroadcaster)
-		defer blockedBroadcaster.Close()
-		log.Infof("denied hostname webhook notifications enabled (fast-sandbox)")
-	}
+	defer closeDNSExtras()
 	if err := proxy.Start(ctx); err != nil {
 		log.Fatalf("failed to start dns proxy: %v", err)
 	}
@@ -508,4 +484,68 @@ func unionResolvedIPs(ips []nftables.ResolvedIP) []nftables.ResolvedIP {
 		out = append(out, r)
 	}
 	return out
+}
+
+func newFastSandboxQueryPolicySelector(
+	reg *subject.MemoryRegistry,
+	fastSandboxSrv *fastSandboxPolicyServer,
+	onSubjectResolved func(s subject.Subject, domain string, ips []nftables.ResolvedIP) error,
+) func(netip.Addr) (*dnsproxy.QueryPolicy, string) {
+	return func(remote netip.Addr) (*dnsproxy.QueryPolicy, string) {
+		s, ok := reg.Resolve(subject.SubjectKey{SourceIP: remote})
+		if !ok {
+			// Unknown source: deny (fail closed), never a default policy.
+			return nil, "unknown source"
+		}
+		eff := reg.EffectivePolicy(s)
+		if eff == nil {
+			return nil, "no effective policy for subject " + string(s)
+		}
+		var onResolved func(string, []nftables.ResolvedIP) error
+		if onSubjectResolved != nil {
+			onResolved = func(domain string, ips []nftables.ResolvedIP) error {
+				return onSubjectResolved(s, domain, ips)
+			}
+		}
+		return &dnsproxy.QueryPolicy{
+			Policy:     eff,
+			SandboxID:  fastSandboxSrv.sandboxIDForSubject(s),
+			OnResolved: onResolved,
+		}, ""
+	}
+}
+
+func configureFastSandboxDNSExtras(
+	ctx context.Context,
+	proxy *dnsproxy.Proxy,
+	logSkipPath, blockWebhookURL, hostsPath, resolvPath string,
+) (func(), error) {
+	logSkipPatterns, err := policy.LoadLogSkipFileFrom(logSkipPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load outbound log skip file: %w", err)
+	}
+	if len(logSkipPatterns) > 0 {
+		proxy.SetLogSkip(logSkipPatterns)
+		log.Infof("loaded %d outbound log skip pattern(s) from %s", len(logSkipPatterns), logSkipPath)
+	}
+	trimmedWebhook := strings.TrimSpace(blockWebhookURL)
+	if trimmedWebhook == "" {
+		return func() {}, nil
+	}
+	webhookSub, err := newBlockedWebhookSubscriber(
+		trimmedWebhook,
+		hostsPath,
+		resolvPath,
+		proxy,
+		nil,
+		nil,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", constants.EnvBlockedWebhook, err)
+	}
+	blockedBroadcaster := events.NewBroadcaster(context.WithoutCancel(ctx), events.BroadcasterConfig{QueueSize: 256})
+	blockedBroadcaster.AddSubscriber(webhookSub)
+	proxy.SetBlockedBroadcaster(blockedBroadcaster)
+	log.Infof("denied hostname webhook notifications enabled (fast-sandbox)")
+	return blockedBroadcaster.Close, nil
 }

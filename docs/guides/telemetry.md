@@ -112,7 +112,7 @@ Configure per-sidecar OTLP export via `[egress].otlp_endpoint` in the server's `
 | `egress.nftables.rules.count` | ObservableGauge | `{element}` | Active static policy rule count. |
 | `egress.nftables.updates.count` / `updates.failed_total` | Counter | — | Successful nftables static applies and dynamic IP adds (unlabeled) and failed nftables updates by `operation` (`static_apply`, `dynamic_add`, `remove`, `upstream_proxy_add`, `upstream_proxy_sync`, `telemetry_add`, `blocked_webhook_add`, `reset`, `deny_first`, `quarantine`) — **alert on `dynamic_add` failures**. |
 | `egress.credential.resolutions_total` / `credential.resolution.duration` | Counter / Histogram | — / `s` | Exchange credential resolver RPC count and latency by `resolution` (`resolved`, `denied`, `timeout`, `caller_auth_rejected`). |
-| `egress.mitm.shadow.requests_total` | Counter | — | Request-weighted TLS host-scope shadow observations by `scope` (`covered`, `uncovered`). |
+| `egress.mitm.shadow.requests_total` | Counter | — | Request-weighted TLS host-scope shadow observations by `decision` (`decrypt`, `passthrough`, `unavailable`) and `reason`. |
 | `egress.blocked.packets` / `blocked.samples` | Counter | — | [Kernel drop telemetry](/guides/egress-drop-telemetry) counter deltas and sampled blocked packets by `reason`. |
 | `egress.drop_telemetry.sampler_up` | ObservableGauge | — | `1` when `NFLOG` sampling is active; `0` by `cause` (`disabled`, `bind`, `ruleset`, `receive`). |
 | `egress.quarantine.total` / `quarantine.active` | Counter / ObservableGauge | — | Sidecar [Scan detection](/guides/scan-detection) confirmed quarantines (`{profile="sidecar",trigger}`) and active containment state (`{profile="sidecar"}`). |

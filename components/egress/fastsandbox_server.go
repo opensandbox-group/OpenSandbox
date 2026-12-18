@@ -1239,6 +1239,19 @@ func (s *fastSandboxPolicyServer) recordBindingState(subj subject.Subject, att a
 	s.mu.Unlock()
 }
 
+// sandboxIDForSubject returns the wire sandboxId (SET_BINDING SandboxRef.Name)
+// recorded for subj, falling back to the subject's bare UID when no explicit
+// name was supplied so multi-tenant deny webhooks still attribute the subject.
+func (s *fastSandboxPolicyServer) sandboxIDForSubject(subj subject.Subject) string {
+	s.mu.RLock()
+	id := s.subjSandbox[subj]
+	s.mu.RUnlock()
+	if id != "" {
+		return id
+	}
+	return strings.TrimPrefix(string(subj), "s-")
+}
+
 // recordRegisteredFence publishes relay bookkeeping after registration succeeds.
 func (s *fastSandboxPolicyServer) recordRegisteredFence(subj subject.Subject, fence subject.Fencing) {
 	s.mu.Lock()
