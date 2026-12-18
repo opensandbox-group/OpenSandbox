@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func newIsolationSessionForTest(sb *Sandbox, sessionID string) *IsolationSession {
@@ -120,6 +121,31 @@ func TestIsolationRunBackground_NotFound(t *testing.T) {
 	var apiErr *APIError
 	require.ErrorAs(t, err, &apiErr)
 	require.Equal(t, http.StatusNotFound, apiErr.StatusCode)
+}
+
+// An execd from before background runs ignores the background flag and
+// streams the run in the foreground. RunBackground must fail at once instead
+// of returning an empty handle once the run ends.
+func TestIsolationRunBackground_ForegroundStreamFromOlderExecd(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, `{"type":"init","text":"run-1","timestamp":1}`+"\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	execd := NewExecdClient(srv.URL, "test-key")
+	sb := &Sandbox{id: "sbx-test", execd: execd}
+	session := newIsolationSessionForTest(sb, "sess-1")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	run, err := session.RunBackground(ctx, "sleep 60")
+	require.Error(t, err)
+	require.True(t, run == nil, "RunBackground returned a handle for a foreground stream: %+v", run)
+	require.NoError(t, ctx.Err(), "RunBackground waited for the foreground stream to end")
 }
 
 func TestIsolationGetRunStatus_ParsesRunningAndFinished(t *testing.T) {

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -206,6 +207,12 @@ func WithHeaders(headers map[string]string) Option {
 func hasHeaderName(headers http.Header, name string) bool {
 	_, ok := headers[http.CanonicalHeaderKey(name)]
 	return ok
+}
+
+// isEventStream reports whether a response is a server-sent event stream.
+func isEventStream(headers http.Header) bool {
+	mediaType, _, err := mime.ParseMediaType(headers.Get("Content-Type"))
+	return err == nil && mediaType == "text/event-stream"
 }
 
 func withProtectedRedirectHeaders(names ...string) Option {
@@ -461,6 +468,13 @@ func (c *Client) doRequestOnce(ctx context.Context, method, path string, body an
 
 	if resp.StatusCode >= 400 {
 		return handleError(resp)
+	}
+
+	// A JSON call answered with an event stream reached a server that does not
+	// support it, such as an execd that predates isolated background runs and
+	// runs the code in the foreground. Reading on would wait for the stream to end.
+	if result != nil && isEventStream(resp.Header) {
+		return fmt.Errorf("opensandbox: %s %s: expected a JSON response, got an event stream (status %d)", method, path, resp.StatusCode)
 	}
 
 	if capture != nil {
