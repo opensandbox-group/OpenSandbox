@@ -26,6 +26,7 @@ import java.time.OffsetDateTime
  * - Running: Sandbox is running and ready to accept requests
  * - Pausing: Sandbox is in the process of pausing
  * - Paused: Sandbox has been paused while retaining its state
+ * - Resuming: Sandbox is being restored after a pause
  * - Stopping: Sandbox is being terminated
  * - Terminated: Sandbox has been successfully terminated
  * - Failed: Sandbox encountered a critical error
@@ -34,10 +35,13 @@ import java.time.OffsetDateTime
  * - Pending → Running (after creation completes)
  * - Running → Pausing (when pause is requested)
  * - Pausing → Paused (pause operation completes)
- * - Paused → Running (when resume is requested)
+ * - Paused → Resuming (when resume is requested)
+ * - Failed → Resuming (when an explicit retry is accepted for a Kubernetes BatchSandbox
+ *   with ResumeFailed=True and no terminal Pod failure)
+ * - Resuming → Running (when resume completes)
  * - Running/Paused → Stopping (when kill is requested or TTL expires)
  * - Stopping → Terminated (kill/timeout operation completes)
- * - Pending/Running/Paused → Failed (on error)
+ * - Pending/Running/Paused/Resuming → Failed (on error)
  *
  * Note: New state values may be added in future versions.
  * Clients should handle unknown state values gracefully.
@@ -47,6 +51,7 @@ object SandboxState {
     const val RUNNING = "Running"
     const val PAUSING = "Pausing"
     const val PAUSED = "Paused"
+    const val RESUMING = "Resuming"
     const val STOPPING = "Stopping"
     const val TERMINATED = "Terminated"
     const val FAILED = "Failed"
