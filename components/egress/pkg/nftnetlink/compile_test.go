@@ -559,3 +559,77 @@ func TestNewRunnerFallbackAndErrorPropagation(t *testing.T) {
 		assert.Equal(t, 1, execCalls)
 	})
 }
+
+func TestCompileQuarantinedSetElementOps(t *testing.T) {
+	script := `
+add element inet opensandbox-fast-sandbox quarantined_v4 { 10.0.0.5 }
+delete element inet opensandbox-fast-sandbox quarantined_v4 { 10.0.0.5 }
+add element inet opensandbox-fast-sandbox quarantined_v6 { fd33:1::2 }
+delete element inet opensandbox-fast-sandbox quarantined_v6 { fd33:1::2 }
+`
+	batch, ok, err := CompileScript(script)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Len(t, batch.Messages, 4)
+	assert.Equal(t, []string{"opensandbox-fast-sandbox"}, batch.Tables)
+
+	assert.Equal(t, netlink.HeaderType((nfnlSubsysNftables<<8)|nftMsgNewSetElem), batch.Messages[0].Header.Type)
+	assert.Equal(t, netlink.HeaderType((nfnlSubsysNftables<<8)|nftMsgDelSetElem), batch.Messages[1].Header.Type)
+	assert.Equal(t, netlink.HeaderType((nfnlSubsysNftables<<8)|nftMsgNewSetElem), batch.Messages[2].Header.Type)
+	assert.Equal(t, netlink.HeaderType((nfnlSubsysNftables<<8)|nftMsgDelSetElem), batch.Messages[3].Header.Type)
+
+	v4Attrs := decodeAttrs(t, batch.Messages[0].Data[4:])
+	assert.Equal(t, "quarantined_v4\x00", string(v4Attrs[nftaSetElemListSet]))
+	_, hasSetID := v4Attrs[nftaSetElemListSetID]
+	assert.False(t, hasSetID)
+	v4Elems := decodeListElems(t, v4Attrs[nftaSetElemListElements])
+	require.Len(t, v4Elems, 1)
+	assert.Equal(t, []byte{10, 0, 0, 5}, decodeAttrs(t, decodeAttrs(t, v4Elems[0])[nftaSetElemKey])[nftaDataValue])
+
+	v6Attrs := decodeAttrs(t, batch.Messages[3].Data[4:])
+	assert.Equal(t, "quarantined_v6\x00", string(v6Attrs[nftaSetElemListSet]))
+	v6Elems := decodeListElems(t, v6Attrs[nftaSetElemListElements])
+	require.Len(t, v6Elems, 1)
+	wantV6 := netip.MustParseAddr("fd33:1::2").As16()
+	assert.Equal(t, wantV6[:], decodeAttrs(t, decodeAttrs(t, v6Elems[0])[nftaSetElemKey])[nftaDataValue])
+}
+
+func TestMergeBatchesMatchesSingleCompile(t *testing.T) {
+	frag1 := `
+flush chain inet opensandbox-fast-sandbox subj_a
+add element inet opensandbox-fast-sandbox subj_a_allow_v4 { 10.99.0.0/24 }
+add rule inet opensandbox-fast-sandbox subj_a ip daddr @subj_a_allow_v4 accept
+`
+	frag2 := `
+flush chain inet opensandbox-fast-sandbox subj_b
+add element inet opensandbox_gateway_dns gateways_v4 { 172.30.0.1 }
+add rule inet opensandbox-fast-sandbox subj_b drop
+`
+	b1, ok, err := CompileScript(frag1)
+	require.NoError(t, err)
+	require.True(t, ok)
+	b2, ok, err := CompileScript(frag2)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	merged, ok := MergeBatches([]CompiledBatch{b1, b2})
+	require.True(t, ok)
+
+	combined, ok, err := CompileScript(frag1 + frag2)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, combined.Messages, merged.Messages)
+	assert.Equal(t, combined.Tables, merged.Tables)
+	assert.Equal(t, combined.InnerWireBytes(), merged.InnerWireBytes())
+
+	// Batches containing add-set local IDs must not be blindly concatenated.
+	withAddSet, ok, err := CompileScript("add set inet opensandbox-fast-sandbox subj_c_dyn_v4 { type ipv4_addr; timeout 60s; }\n")
+	require.NoError(t, err)
+	require.True(t, ok)
+	_, ok = MergeBatches([]CompiledBatch{withAddSet, b1})
+	assert.False(t, ok)
+
+	// Empty slice rejected.
+	_, ok = MergeBatches(nil)
+	assert.False(t, ok)
+}

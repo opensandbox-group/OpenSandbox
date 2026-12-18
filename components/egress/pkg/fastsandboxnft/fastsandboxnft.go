@@ -90,7 +90,10 @@ const (
 // Runner executes an nft script; nil selects DefaultRunner.
 type Runner func(ctx context.Context, script string) ([]byte, error)
 
-var defaultNetlinkRunner = nftnetlink.NewRunner(cliRunner)
+var (
+	defaultNetlinkRunner         = nftnetlink.NewRunner(cliRunner)
+	defaultCompiledNetlinkRunner = nftnetlink.NewCompiledRunner(cliRunner)
+)
 
 func cliRunner(ctx context.Context, script string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "nft", "-f", "-")
@@ -166,12 +169,14 @@ type installedSubject struct {
 // Applier applies per-subject rules to table TableName. All methods are safe
 // for concurrent use; each operation is one atomic nft transaction.
 type Applier struct {
-	mu          sync.Mutex
-	run         Runner
-	opts        Options
-	tableReady  bool
-	subjects    map[subject.Subject]installedSubject
-	quarantined map[subject.Subject]netip.Addr
+	mu                sync.Mutex
+	run               Runner
+	runPolicyCompiled nftnetlink.CompiledRunner
+	runElemCompiled   nftnetlink.CompiledRunner
+	opts              Options
+	tableReady        bool
+	subjects          map[subject.Subject]installedSubject
+	quarantined       map[subject.Subject]netip.Addr
 
 	// Per-subject dynamic-lease mirror used by the connection refresh loop
 	// (refresh.go): which IPs each subject's dyn sets currently authorize and
@@ -232,14 +237,17 @@ type policyBatchReq struct {
 }
 
 type preparedPolicyReq struct {
-	req      *policyBatchReq
-	fragment string
+	req        *policyBatchReq
+	fragment   string
+	compiled   nftnetlink.CompiledBatch
+	compiledOK bool
 }
 
 // NewApplier returns an Applier using r (nil selects DefaultRunner). Pass
 // Options (DoH-443 blocking) to enable profile-wide master-chain rules.
 func NewApplier(r Runner, opts ...Options) *Applier {
-	if r == nil {
+	useDefaultRunner := r == nil
+	if useDefaultRunner {
 		r = DefaultRunner
 	}
 	a := &Applier{
@@ -267,6 +275,14 @@ func NewApplier(r Runner, opts ...Options) *Applier {
 	if a.opts.DropTelemetry != nil {
 		a.run = func(ctx context.Context, script string) ([]byte, error) {
 			return a.opts.DropTelemetry.Wrap(droptelemetry.Runner(r), dropReasons(script))(ctx, script)
+		}
+	}
+	if useDefaultRunner {
+		// Dynamic set element updates preserve counters and skip DropTelemetry
+		// rewriting; policy rule swaps only bypass DropTelemetry when disabled.
+		a.runElemCompiled = defaultCompiledNetlinkRunner
+		if !a.opts.DropTelemetry.Enabled() {
+			a.runPolicyCompiled = defaultCompiledNetlinkRunner
 		}
 	}
 	return a
@@ -592,7 +608,12 @@ func (a *Applier) popPolicyBatchLocked() []preparedPolicyReq {
 			writeClampedIPsFragment(&b, req.subj, st.survivingLeases(req.pol, a.now()))
 		}
 		frag := b.String()
-		fragBytes, fragCompiled := nftnetlink.EstimateInnerWireBytes(frag)
+		fragBatch, compileOK, compileErr := nftnetlink.CompileScript(frag)
+		fragCompiled := compileErr == nil && compileOK
+		fragBytes := 0
+		if fragCompiled {
+			fragBytes = fragBatch.InnerWireBytes()
+		}
 
 		if len(prepared) > 0 {
 			// Split before exceeding item limit, wire-byte netlink budget, or
@@ -608,7 +629,12 @@ func (a *Applier) popPolicyBatchLocked() []preparedPolicyReq {
 			batchBytes += fragBytes
 		}
 		seen[req.subj] = struct{}{}
-		prepared = append(prepared, preparedPolicyReq{req: req, fragment: frag})
+		prepared = append(prepared, preparedPolicyReq{
+			req:        req,
+			fragment:   frag,
+			compiled:   fragBatch,
+			compiledOK: fragCompiled,
+		})
 	}
 
 	if len(remaining) > 0 {
@@ -633,10 +659,19 @@ func (a *Applier) popPolicyBatchLocked() []preparedPolicyReq {
 	return prepared
 }
 
+func (a *Applier) execPolicyScriptLocked(ctx context.Context, script string, batch nftnetlink.CompiledBatch, batchOK bool) error {
+	if a.runPolicyCompiled != nil && batchOK {
+		_, err := a.runPolicyCompiled(ctx, script, batch)
+		return err
+	}
+	_, err := a.run(ctx, script)
+	return err
+}
+
 func (a *Applier) commitPolicyBatchLocked(batch []preparedPolicyReq) {
 	if len(batch) == 1 {
 		item := batch[0]
-		if _, err := a.run(item.req.ctx, item.fragment); err != nil {
+		if err := a.execPolicyScriptLocked(item.req.ctx, item.fragment, item.compiled, item.compiledOK); err != nil {
 			telemetry.RecordNftablesUpdateFailed(telemetry.NftOpStaticApply)
 			item.req.done <- err
 			return
@@ -654,14 +689,33 @@ func (a *Applier) commitPolicyBatchLocked(batch []preparedPolicyReq) {
 		totalLen += len(item.fragment)
 	}
 	combined.Grow(totalLen)
+	var compiledBatches []nftnetlink.CompiledBatch
+	allCompiled := a.runPolicyCompiled != nil
+	if allCompiled {
+		compiledBatches = make([]nftnetlink.CompiledBatch, 0, len(batch))
+	}
 	for _, item := range batch {
 		combined.WriteString(item.fragment)
+		if allCompiled {
+			if !item.compiledOK {
+				allCompiled = false
+			} else {
+				compiledBatches = append(compiledBatches, item.compiled)
+			}
+		}
+	}
+	var (
+		merged   nftnetlink.CompiledBatch
+		mergedOK bool
+	)
+	if allCompiled {
+		merged, mergedOK = nftnetlink.MergeBatches(compiledBatches)
 	}
 
 	batchCtx, cancel := batchContext(batch)
 	defer cancel()
 
-	if _, err := a.run(batchCtx, combined.String()); err == nil {
+	if err := a.execPolicyScriptLocked(batchCtx, combined.String(), merged, mergedOK); err == nil {
 		for _, item := range batch {
 			a.applyCommittedPolicyLocked(item.req.subj, item.req.pol)
 			item.req.done <- nil
@@ -678,7 +732,7 @@ func (a *Applier) commitPolicyBatchLocked(batch []preparedPolicyReq) {
 			item.req.done <- err
 			continue
 		}
-		if _, err := a.run(item.req.ctx, item.fragment); err != nil {
+		if err := a.execPolicyScriptLocked(item.req.ctx, item.fragment, item.compiled, item.compiledOK); err != nil {
 			telemetry.RecordNftablesUpdateFailed(telemetry.NftOpStaticApply)
 			item.req.done <- err
 			continue

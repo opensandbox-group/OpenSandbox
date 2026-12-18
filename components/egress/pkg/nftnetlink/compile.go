@@ -40,8 +40,18 @@ const (
 )
 
 type CompiledBatch struct {
-	Messages []netlink.Message
-	Tables   []string
+	Messages     []netlink.Message
+	Tables       []string
+	hasBatchSets bool
+}
+
+// InnerWireBytes returns the exact netlink wire byte size of b's inner
+// messages, excluding the shared NFNL_MSG_BATCH_BEGIN/END envelope.
+func (b CompiledBatch) InnerWireBytes() int {
+	if len(b.Messages) == 0 {
+		return 0
+	}
+	return batchWireBytes(b.Messages) - BatchEnvelopeWireBytes
 }
 
 type setKey struct {
@@ -93,7 +103,11 @@ func CompileScript(script string) (CompiledBatch, bool, error) {
 	if len(c.msgs) == 0 || batchWireBytes(c.msgs) > maxBatchWireBytes {
 		return CompiledBatch{}, false, nil
 	}
-	return CompiledBatch{Messages: c.msgs, Tables: c.tables}, true, nil
+	return CompiledBatch{
+		Messages:     c.msgs,
+		Tables:       c.tables,
+		hasBatchSets: len(c.batchSets) > 0,
+	}, true, nil
 }
 
 func batchWireBytes(msgs []netlink.Message) int {
@@ -112,7 +126,61 @@ func EstimateInnerWireBytes(script string) (int, bool) {
 	if err != nil || !ok {
 		return 0, false
 	}
-	return batchWireBytes(batch.Messages) - BatchEnvelopeWireBytes, true
+	return batch.InnerWireBytes(), true
+}
+
+// MergeBatches concatenates pre-compiled direct-netlink fragments into a
+// single NFNL_MSG_BATCH transaction without re-parsing script text. It returns
+// ok=false if any fragment allocated batch-local set IDs or if the combined
+// wire payload exceeds MaxBatchWireBytes.
+func MergeBatches(batches []CompiledBatch) (CompiledBatch, bool) {
+	if len(batches) == 0 {
+		return CompiledBatch{}, false
+	}
+	if len(batches) == 1 {
+		b := batches[0]
+		if len(b.Messages) == 0 || batchWireBytes(b.Messages) > maxBatchWireBytes {
+			return CompiledBatch{}, false
+		}
+		return b, true
+	}
+	totalMsgs := 0
+	totalBytes := BatchEnvelopeWireBytes
+	for _, b := range batches {
+		if len(b.Messages) == 0 || b.hasBatchSets {
+			return CompiledBatch{}, false
+		}
+		totalMsgs += len(b.Messages)
+		totalBytes += b.InnerWireBytes()
+		if totalBytes > maxBatchWireBytes {
+			return CompiledBatch{}, false
+		}
+	}
+	msgs := make([]netlink.Message, 0, totalMsgs)
+	var tables []string
+	var seen map[string]struct{}
+	for _, b := range batches {
+		msgs = append(msgs, b.Messages...)
+		for _, tbl := range b.Tables {
+			if len(tables) == 0 {
+				tables = append(tables, tbl)
+				continue
+			}
+			if len(tables) == 1 && seen == nil {
+				if tables[0] == tbl {
+					continue
+				}
+				seen = map[string]struct{}{tables[0]: {}, tbl: {}}
+				tables = append(tables, tbl)
+				continue
+			}
+			if _, dup := seen[tbl]; !dup {
+				seen[tbl] = struct{}{}
+				tables = append(tables, tbl)
+			}
+		}
+	}
+	return CompiledBatch{Messages: msgs, Tables: tables}, true
 }
 
 func (c *compiler) recordTable(table string) {
@@ -150,6 +218,10 @@ func knownSetMeta(table, name string) (setMeta, bool) {
 			return setMeta{isV6: false, hasTimeout: true}, true
 		case "upstream_proxy_v6":
 			return setMeta{isV6: true, hasTimeout: true}, true
+		case "quarantined_v4":
+			return setMeta{isV6: false}, true
+		case "quarantined_v6":
+			return setMeta{isV6: true}, true
 		}
 		if strings.HasPrefix(name, "subj_") {
 			switch {
