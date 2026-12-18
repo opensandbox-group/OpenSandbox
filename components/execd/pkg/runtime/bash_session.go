@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -230,6 +231,37 @@ func (s *bashSession) untrackRunProcess(pid int) {
 	delete(s.runPids, pid)
 }
 
+// detachRun hands a returned run's process group and stdout pipe to the
+// session while background jobs still hold the pipe. It reports false, after
+// killing the group, if the session was closed in the meantime; the caller then
+// keeps ownership of the pipe.
+func (s *bashSession) detachRun(pid int, stdout *os.File) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.started {
+		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
+			log.Warn("bash session: kill process group %d after close: %v", pid, err)
+		}
+		return false
+	}
+	if s.detached == nil {
+		s.detached = make(map[int]*os.File)
+	}
+	s.detached[pid] = stdout
+	return true
+}
+
+// releaseDetachedRun drops a detached run once its pipe is drained to EOF (the
+// jobs are gone) or closed by close().
+func (s *bashSession) releaseDetachedRun(pid int, stdout *os.File) {
+	s.mu.Lock()
+	if s.detached[pid] == stdout {
+		delete(s.detached, pid)
+	}
+	s.mu.Unlock()
+	_ = stdout.Close()
+}
+
 //nolint:gocognit
 func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) error {
 	s.mu.Lock()
@@ -266,7 +298,9 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 
-	script := buildWrappedScript(request.Code, envSnapshot, cwd)
+	// The per-run nonce keeps user output from forging the final wrapper line.
+	exitMarker := exitMarkerPrefix + uuidString() + ":"
+	script := buildWrappedScript(request.Code, envSnapshot, cwd, exitMarker)
 	scriptFile, err := os.CreateTemp("", "execd_bash_*.sh")
 	if err != nil {
 		return fmt.Errorf("create script file: %w", err)
@@ -310,7 +344,12 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	// scanner below see EOF as soon as the child (and its descendants that
 	// inherited stdout) exit.
 	_ = stdoutW.Close()
-	defer stdoutR.Close()
+	closeStdout := true
+	defer func() {
+		if closeStdout {
+			_ = stdoutR.Close()
+		}
+	}()
 	runPid := cmd.Process.Pid
 	s.trackRunProcess(runPid, interrupts)
 	defer s.untrackRunProcess(runPid)
@@ -362,8 +401,8 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		case content == envDumpEndMarker:
 			inEnv = false
 			return
-		case strings.HasPrefix(content, exitMarkerPrefix):
-			if code, err := strconv.Atoi(strings.TrimPrefix(content, exitMarkerPrefix)); err == nil {
+		case exitCode == nil && strings.HasPrefix(content, exitMarker):
+			if code, err := strconv.Atoi(strings.TrimPrefix(content, exitMarker)); err == nil {
 				exitCode = &code //nolint:ineffassign
 			}
 			return
@@ -381,26 +420,15 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		emit(fragment)
 	}
 
-	// carry holds the tail of an unfinished piece of a long line: the wrapper's
-	// env-dump marker follows output that lacks a trailing newline on the same
-	// line, so it can be split across two pieces. The scanner always passes
-	// another fragment after an unfinished piece, so carry is never left over.
-	var carry string
-	scanErr := scanLineFragments(stdoutR, func(fragment string, complete bool) {
-		fragment = carry + fragment
-		carry = ""
-		if !complete {
-			fragment, carry = holdBackMarkerPrefix(fragment, envDumpStartMarker)
-		}
-		handleFragment(fragment)
-	})
+	waitErr, scanErr, detached := s.collectRunOutput(mp, stdoutR, runPid, handleFragment)
+	if detached {
+		closeStdout = false
+	}
 	if inEnv {
 		// The run was killed before the dump ended. A partial dump must not
 		// replace the session environment.
 		envLines = nil
 	}
-
-	waitErr := mp.Wait()
 
 	if scanErr != nil {
 		log.Error("bash session: read stdout: %v (command: %q)", scanErr, log.SanitizeCommand(request.Code))
@@ -417,17 +445,83 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		exitCode = &code
 	}
 
+	s.applyRunState(envLines, pwdLine)
+
+	return reportRunResult(request, waitErr, exitCode, startAt)
+}
+
+// applyRunState stores the environment and working directory the wrapper
+// dumped at the end of a run, so the next run starts from them.
+func (s *bashSession) applyRunState(envLines []string, pwdLine string) {
 	updatedEnv := parseExportDump(envLines)
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if len(updatedEnv) > 0 {
 		s.env = updatedEnv
 	}
 	if pwdLine != "" {
 		s.cwd = pwdLine
 	}
-	s.mu.Unlock()
+}
 
-	return reportRunResult(request, waitErr, exitCode, startAt)
+// collectRunOutput feeds the run's stdout to handleFragment and waits for the
+// shell to exit. If background jobs that inherited stdout keep the pipe open
+// after the shell exits, the remaining output is drained briefly and the pipe
+// is handed to the session. detached reports that the
+// session now owns stdoutR, so the caller must not close it.
+func (s *bashSession) collectRunOutput(
+	mp *managedProcess,
+	stdoutR *os.File,
+	runPid int,
+	handleFragment func(fragment string),
+) (waitErr, scanErr error, detached bool) {
+	// carry holds the tail of an unfinished piece of a long line: the wrapper's
+	// env-dump marker follows output that lacks a trailing newline on the same
+	// line, so it can be split across two pieces. The scanner always passes
+	// another fragment after an unfinished piece, so carry is never left over.
+	var carry string
+	stdout := &sessionOutputReader{file: stdoutR}
+	scanDone := make(chan error, 1)
+	safego.Go(func() {
+		scanDone <- scanLineFragments(stdout, func(fragment string, complete bool) {
+			fragment = carry + fragment
+			carry = ""
+			if !complete {
+				fragment, carry = holdBackMarkerPrefix(fragment, envDumpStartMarker)
+			}
+			handleFragment(fragment)
+		})
+	})
+
+	waitErr = mp.Wait()
+
+	select {
+	case scanErr = <-scanDone:
+	default:
+		// The shell has exited, so the pipe stays open only for background
+		// jobs that inherited stdout (`server &`). That holds whether or not
+		// the wrapper printed its exit marker: a shell killed by a signal never
+		// does. The jobs must not hold the run open until they exit or the run
+		// times out; output they write shortly after (e.g. a `>(tee)`
+		// flushing) is kept.
+		stdout.startDrain()
+		scanErr = <-scanDone
+		if errors.Is(scanErr, os.ErrDeadlineExceeded) {
+			scanErr = nil
+			// Keep draining instead of closing: a closed read end would kill
+			// the jobs with SIGPIPE on their next write. The session keeps
+			// ownership of the jobs and the drain, so close() still ends them.
+			_ = stdoutR.SetReadDeadline(time.Time{})
+			if s.detachRun(runPid, stdoutR) {
+				detached = true
+				safego.Go(func() {
+					_, _ = io.Copy(io.Discard, stdoutR)
+					s.releaseDetachedRun(runPid, stdoutR)
+				})
+			}
+		}
+	}
+	return waitErr, scanErr, detached
 }
 
 // scanLineFragments reads r and calls onFragment for each fragment terminated
@@ -548,7 +642,7 @@ func killProcessGroupOnDone(ctx context.Context, pid int) (stop func()) {
 	return func() { close(done) }
 }
 
-func buildWrappedScript(command string, env map[string]string, cwd string) string {
+func buildWrappedScript(command string, env map[string]string, cwd, exitMarker string) string {
 	var b strings.Builder
 
 	keys := make([]string, 0, len(env))
@@ -585,7 +679,7 @@ func buildWrappedScript(command string, env map[string]string, cwd string) strin
 	b.WriteString("export -p\n")
 	b.WriteString("printf \"%s\\n\" \"" + envDumpEndMarker + "\"\n")
 	b.WriteString("printf \"" + pwdMarkerPrefix + "%s\\n\" \"$(pwd)\"\n")
-	b.WriteString("printf \"" + exitMarkerPrefix + "%s\\n\" \"$__USER_EXIT_CODE__\"\n")
+	b.WriteString("printf \"" + exitMarker + "%s\\n\" \"$__USER_EXIT_CODE__\"\n")
 	b.WriteString("exit \"$__USER_EXIT_CODE__\"\n")
 
 	return b.String()
@@ -777,9 +871,18 @@ func (s *bashSession) close() error {
 
 	s.killRunsLocked()
 	s.runPids = nil
+	detached := s.detached
+	s.detached = nil
 	s.started = false
 	s.env = nil
 	s.cwd = ""
+	for pid, stdout := range detached {
+		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
+			log.Warn("bash session: kill background jobs of group %d: %v (they may have already exited)", pid, err)
+		}
+		// Unblocks the drain goroutine even if a job left the group.
+		_ = stdout.Close()
+	}
 	return nil
 }
 
@@ -794,4 +897,77 @@ func (s *bashSession) killRunsLocked() {
 
 func uuidString() string {
 	return uuid.New().String()
+}
+
+const (
+	// sessionDrainIdle ends a run once the shell has exited and its stdout has
+	// been quiet this long; sessionDrainMax bounds the wait for a chatty job.
+	sessionDrainIdle = 100 * time.Millisecond
+	sessionDrainMax  = 2 * time.Second
+)
+
+// sessionOutputReader reads a run's stdout pipe. After startDrain, every read
+// is bounded by an idle deadline (and an overall cap), so descendants that
+// still hold the pipe cannot keep the run open.
+type sessionOutputReader struct {
+	file       *os.File
+	mu         sync.Mutex
+	drainUntil time.Time
+
+	// queued counts the bytes that were already in the pipe when the drain
+	// deadline first expired; they are still read (only by Read's goroutine).
+	queued      int
+	queuedKnown bool
+}
+
+func (r *sessionOutputReader) startDrain() {
+	r.mu.Lock()
+	r.drainUntil = time.Now().Add(sessionDrainMax)
+	r.mu.Unlock()
+	r.armDeadline()
+}
+
+func (r *sessionOutputReader) armDeadline() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.drainUntil.IsZero() {
+		return
+	}
+	deadline := time.Now().Add(sessionDrainIdle)
+	if deadline.After(r.drainUntil) {
+		deadline = r.drainUntil
+	}
+	_ = r.file.SetReadDeadline(deadline)
+}
+
+func (r *sessionOutputReader) Read(p []byte) (int, error) {
+	r.armDeadline()
+	n, err := r.file.Read(p)
+	if n == 0 && errors.Is(err, os.ErrDeadlineExceeded) {
+		return r.readQueued(p)
+	}
+	return n, err
+}
+
+// readQueued returns bytes that were already buffered in the pipe when the
+// deadline expired. An expired deadline fails a read even if data is waiting,
+// and the shell has exited by then, so that data includes the end of the
+// foreground output (e.g. an EXIT trap that ran after the exit marker while a
+// slow stdout hook held up the reader).
+func (r *sessionOutputReader) readQueued(p []byte) (int, error) {
+	if !r.queuedKnown {
+		r.queuedKnown = true
+		r.queued = pipeQueuedBytes(r.file)
+	}
+	if r.queued <= 0 {
+		return 0, os.ErrDeadlineExceeded
+	}
+	if len(p) > r.queued {
+		p = p[:r.queued]
+	}
+	// The bytes are already in the pipe, so this read does not block.
+	_ = r.file.SetReadDeadline(time.Time{})
+	n, err := r.file.Read(p)
+	r.queued -= n
+	return n, err
 }
