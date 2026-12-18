@@ -55,7 +55,7 @@ import type {
   Volume,
 } from "./models/sandboxes.js";
 import { SandboxOrigin } from "./models/sandboxes.js";
-import { ReadinessBudget, validatePollingInterval } from "./internal/readiness.js";
+import { ReadinessBudget, validatePollingInterval, validateResumeTimeout } from "./internal/readiness.js";
 import { validateIdlePolicy } from "./internal/idlePolicy.js";
 import { validateRenewalPolicy } from "./internal/renewalPolicy.js";
 
@@ -1108,6 +1108,7 @@ export class Sandbox {
       healthCheckPollingInterval?: number;
     } = {}
   ): Promise<Sandbox> {
+    validateResumeTimeout(opts.readyTimeoutSeconds);
     if (opts.healthCheckPollingInterval !== undefined) {
       validatePollingInterval(opts.healthCheckPollingInterval);
     }
@@ -1136,6 +1137,7 @@ export class Sandbox {
    */
   static async resume(opts: SandboxConnectOptions & { timeoutSeconds?: number }): Promise<Sandbox> {
     throwIfAborted(opts.signal);
+    validateResumeTimeout(opts.readyTimeoutSeconds);
     if (opts.healthCheckPollingInterval !== undefined) {
       validatePollingInterval(opts.healthCheckPollingInterval);
     }
