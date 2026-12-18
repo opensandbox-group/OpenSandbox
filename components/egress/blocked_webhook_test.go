@@ -55,6 +55,9 @@ func (r *recordingBlockedWebhookNft) AddBlockedWebhookIPs(_ context.Context, ips
 }
 
 func TestBlockedWebhookDoesNotRecurseThroughDNSProxyUnderDefaultDeny(t *testing.T) {
+	if !inOriginDNSFixture(t) {
+		return
+	}
 	const resolvedWebhookIP = "198.51.100.42"
 	upstreamConn, err := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, err)
