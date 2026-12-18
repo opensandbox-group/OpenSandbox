@@ -198,7 +198,7 @@ controller:
     excludeContainers: ["egress"]
 ```
 
-For QEMU snapshots, the VM container cannot be excluded. For container snapshots, the controller protects the container named `sandbox` when present, or otherwise the first container in the snapshot source list. Because exclusions match container names globally across the cluster, avoid listing names used as workload containers in custom templates or pools.
+For QEMU snapshots, the VM container cannot be excluded. For container snapshots, the controller protects the container named `sandbox` when present, or otherwise the first container in the snapshot source list. Because exclusions match container names globally across the cluster, avoid listing names used as workload containers in custom templates or pools. Wait for in-flight snapshots or pauses to complete before enabling or changing `excludeContainers`.
 
 ::: warning Excluding `egress`
 Policy updates stored only in the `egress` writable layer are lost on resume. Persist them elsewhere or reapply them on restore.

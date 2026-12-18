@@ -471,14 +471,6 @@ func (r *SandboxSnapshotReconciler) buildCommitJob(snapshot *sandboxv1alpha1.San
 		env = append(env, corev1.EnvVar{Name: "SNAPSHOT_REGISTRY_INSECURE", Value: "true"})
 	}
 
-	// Internal QEMU pause snapshots keep the source VM frozen until the controller
-	// consumes the Job outcome; skip TTL cleanup so the Job stays owned by the
-	// SandboxSnapshot and is garbage-collected when the snapshot is deleted.
-	var ttlSecondsAfterFinished *int32
-	if workloadContract.Provider != snapshotcontract.ProviderQEMU || !hasBatchSandboxControllerOwner(snapshot) {
-		ttlSecondsAfterFinished = ptrToInt32(int32(defaultTTLSecondsAfterFinished))
-	}
-
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      jobName,
@@ -490,7 +482,7 @@ func (r *SandboxSnapshotReconciler) buildCommitJob(snapshot *sandboxv1alpha1.San
 		},
 		Spec: batchv1.JobSpec{
 			BackoffLimit:            ptrToInt32(DefaultCommitJobBackoffLimit),
-			TTLSecondsAfterFinished: ttlSecondsAfterFinished,
+			TTLSecondsAfterFinished: ptrToInt32(int32(defaultTTLSecondsAfterFinished)),
 			ActiveDeadlineSeconds:   ptrToInt64(int64(r.getCommitJobTimeout().Seconds())),
 			Template: corev1.PodTemplateSpec{
 				Spec: corev1.PodSpec{
