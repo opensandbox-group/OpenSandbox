@@ -22,6 +22,8 @@ import (
 	"slices"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 	taskscheduler "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/scheduler"
@@ -60,5 +62,16 @@ func (r *BatchSandboxReconciler) persistTaskBindings(ctx context.Context, tSch t
 		return fmt.Errorf("persist task bindings: %w", err)
 	}
 	tSch.Dispatch(slices.Collect(maps.Keys(newBindings)))
+	return nil
+}
+
+func (r *BatchSandboxReconciler) clearTaskBindings(ctx context.Context, batchSbx *sandboxv1alpha1.BatchSandbox) error {
+	if _, ok := batchSbx.GetAnnotations()[annoTaskBindingsKey]; !ok {
+		return nil
+	}
+	patch := fmt.Appendf(nil, `{"metadata":{"annotations":{%q:null}}}`, annoTaskBindingsKey)
+	if err := r.Patch(ctx, batchSbx, client.RawPatch(types.MergePatchType, patch)); err != nil {
+		return fmt.Errorf("clear task bindings: %w", err)
+	}
 	return nil
 }

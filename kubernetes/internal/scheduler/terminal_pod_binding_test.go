@@ -73,3 +73,20 @@ func TestRecoveryReleasesOnlyTheTaskOnTheDeadPod(t *testing.T) {
 	require.Equal(t, FailedTaskState, onDead.GetState())
 	require.True(t, onDead.IsResourceReleased())
 }
+
+// A task released during recovery must not take a free Pod from a pending one.
+func TestRecoveredReleasedTaskIsNotReassigned(t *testing.T) {
+	free := terminalTestPod("pod-2", corev1.PodRunning)
+	collector := NewMocktaskStatusCollector(gomock.NewController(t))
+	collector.EXPECT().Collect(gomock.Any(), []string{free.Status.PodIP}).Return(map[string]*api.Task{free.Status.PodIP: nil}, nil)
+	sch := &defaultTaskScheduler{allPods: []*corev1.Pod{free}, taskStatusCollector: collector, logger: testLogger}
+	sch.taskNodes, _ = initTaskNodes(terminalTestTasks("sbx-0", "sbx-1"))
+	sch.taskNodeByNameIndex = indexByName(sch.taskNodes)
+	require.NoError(t, sch.recover(map[string]string{"sbx-0": "pod-0"}))
+
+	sch.refreshFreePods()
+	assignTaskNodes(sch.taskNodes, sch.freePods, testLogger)
+
+	require.Equal(t, "pod-0", sch.taskNodeByNameIndex["sbx-0"].PodName)
+	require.Equal(t, "pod-2", sch.taskNodeByNameIndex["sbx-1"].PodName)
+}

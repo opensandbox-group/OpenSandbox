@@ -582,6 +582,10 @@ func (r *BatchSandboxReconciler) completePause(ctx context.Context, bs *sandboxv
 	}
 
 	r.deleteTaskScheduler(ctx, bs)
+	// Resume starts new Pods; bindings to the paused ones would fail the tasks.
+	if err := r.clearTaskBindings(ctx, bs); err != nil {
+		return err
+	}
 
 	var latest *sandboxv1alpha1.BatchSandbox
 	if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {

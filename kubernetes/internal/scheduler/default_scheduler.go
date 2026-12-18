@@ -276,11 +276,15 @@ func (sch *defaultTaskScheduler) NewBindings() map[string]string {
 }
 
 func (sch *defaultTaskScheduler) Dispatch(taskNames []string) {
+	nodes := make([]*taskNode, 0, len(taskNames))
 	for _, name := range taskNames {
 		if tNode := sch.taskNodeByNameIndex[name]; tNode != nil {
-			scheduleSingleTaskNode(tNode, sch.taskClientCreator, sch.resPolicyWhenTaskComplete, sch.logger)
+			nodes = append(nodes, tNode)
 		}
 	}
+	sch.forEachConcurrently(nodes, func(node *taskNode) {
+		scheduleSingleTaskNode(node, sch.taskClientCreator, sch.resPolicyWhenTaskComplete, sch.logger)
+	})
 }
 
 func (sch *defaultTaskScheduler) ListTask() []Task {
@@ -427,30 +431,35 @@ func parsePodTaskState(status *corev1.PodStatus) TaskState {
 
 func (sch *defaultTaskScheduler) scheduleTaskNodes() error {
 	sch.freePods = assignTaskNodes(sch.taskNodes, sch.freePods, sch.logger)
+	sch.forEachConcurrently(sch.taskNodes, func(node *taskNode) {
+		// This sender-side snapshot check can race with Pod replacement; closing
+		// that window requires owner fencing in the task-executor.
+		if node.IP != "" && !node.IsResourceReleased() && !sch.hasValidPodBinding(node) {
+			sch.releaseMissingPod(node)
+		}
+		if sch.persistBindings && node.awaitingDispatch() && node.DeletionTimestamp == nil {
+			return // sent by Dispatch once the binding is recorded
+		}
+		scheduleSingleTaskNode(node, sch.taskClientCreator, sch.resPolicyWhenTaskComplete, sch.logger)
+	})
+	return nil
+}
+
+func (sch *defaultTaskScheduler) forEachConcurrently(nodes []*taskNode, fn func(*taskNode)) {
 	semaphore := make(chan struct{}, sch.maxConcurrency)
 	var wg sync.WaitGroup
-	for idx := range sch.taskNodes {
-		tNode := sch.taskNodes[idx]
+	for _, node := range nodes {
 		semaphore <- struct{}{}
 		wg.Add(1)
-		go func(node *taskNode) {
+		go func() {
 			defer func() {
 				<-semaphore
 				wg.Done()
 			}()
-			// This sender-side snapshot check can race with Pod replacement; closing
-			// that window requires owner fencing in the task-executor.
-			if node.IP != "" && !node.IsResourceReleased() && !sch.hasValidPodBinding(node) {
-				sch.releaseMissingPod(node)
-			}
-			if sch.persistBindings && node.awaitingDispatch() && node.DeletionTimestamp == nil {
-				return // sent by Dispatch once the binding is recorded
-			}
-			scheduleSingleTaskNode(node, sch.taskClientCreator, sch.resPolicyWhenTaskComplete, sch.logger)
-		}(tNode)
+			fn(node)
+		}()
 	}
 	wg.Wait()
-	return nil
 }
 
 func (sch *defaultTaskScheduler) refreshFreePods() {
@@ -475,7 +484,7 @@ func assignTaskNodes(taskNodes []*taskNode, freePods []*corev1.Pod, log logr.Log
 		if len(freePods) == 0 {
 			break
 		}
-		if tNode.IP != "" {
+		if tNode.IP != "" || tNode.IsResourceReleased() {
 			continue
 		}
 		pod := freePods[0]
