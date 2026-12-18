@@ -221,13 +221,13 @@ Under the `dns+nft` sidecar profile, the REDIRECT rewrites an intercepted flow's
 
 Startup flow (high level):
 
-1. Start mitmdump as user `mitmproxy`, listening on `127.0.0.1:<port>`.
+1. Start mitmdump as user `mitmproxy`, listening on `127.0.0.1:<port>` (plus `[::1]:<port>` when IPv6 loopback is available).
 2. Wait until the local listener is reachable.
-3. Apply IPv4 `iptables` redirect rules: except loopback and mitmproxy-owned traffic, redirect outbound `80/443` to mitm port.
+3. Apply transparent redirect rules (`iptables` IPv4 by default, or dual-stack `ip`/`ip6` when `OPENSANDBOX_EGRESS_REDIRECT_BACKEND=nft`): except loopback and mitmproxy-owned traffic, redirect outbound `80/443` (plus optional extra ports) to the mitm port.
 
 Limits:
 
-- Currently IPv4 `iptables` only; IPv6 is not automatically handled.
+- Default `iptables` redirect path is IPv4-only (`OPENSANDBOX_EGRESS_REDIRECT_BACKEND=nft` installs both IPv4 and IPv6 redirect tables).
 - Non-Linux environments (for example local macOS runtime) are not supported for transparent mode.
 - Full HTTPS decryption introduces CPU/memory and certificate trust overhead; benchmark before production rollout.
 
@@ -271,8 +271,8 @@ Kubernetes readiness probes that hit `/healthz` will stop routing traffic to the
 When the egress sidecar receives `SIGTERM` or `SIGINT`:
 
 1. The supervisor watcher goroutine exits (context cancelled).
-2. `iptables` transparent redirect rules are removed.
-3. `mitmdump` receives `SIGTERM`; if it does not exit within 5 seconds, `SIGKILL` is sent.
+2. `mitmdump` receives `SIGTERM`; if it does not exit within 5 seconds, `SIGKILL` is sent.
+3. Kernel redirect and `nftables` enforcement rules are intentionally **retained** (fail-closed) so sibling workload containers cannot bypass egress filtering during the Pod termination grace window.
 
 Any `OnExit` callbacks still blocked on the restart channel are unblocked via a dedicated shutdown channel, preventing goroutine leaks.
 

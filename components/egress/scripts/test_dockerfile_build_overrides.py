@@ -74,9 +74,9 @@ class DockerfileH2DependencyTests(unittest.TestCase):
                 self.assertFalse(any("==" in word for word in words))
         setups = re.findall(r"uses: actions/setup-python@[^\n]+\n(.*?)(?=\n      - name:)",
                             workflow, re.DOTALL)
-        self.assertEqual(len(setups), 3)
+        self.assertEqual(len(setups), 4)
         self.assertEqual([re.search(r"python-version: '([^']+)'", setup).group(1)
-                          for setup in setups], ["3.10", "3.11", "3.12"])
+                          for setup in setups], ["3.10", "3.11", "3.12", "3.11"])
         for setup in setups:
             self.assertIn("cache: pip", setup)
             self.assertIn("cache-dependency-path: components/egress/requirements-mitmproxy.txt", setup)

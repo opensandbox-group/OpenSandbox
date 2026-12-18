@@ -1,6 +1,6 @@
 module github.com/alibaba/opensandbox/egress
 
-go 1.26.0
+go 1.26.11
 
 require (
 	github.com/alibaba/opensandbox/internal v0.0.0
