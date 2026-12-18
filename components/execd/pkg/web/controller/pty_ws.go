@@ -154,7 +154,13 @@ func PTYSessionWebSocket(ctx *gin.Context) {
 	}()
 
 	cancelCh := make(chan struct{})
-	cancelOnce := sync.OnceFunc(func() { close(cancelCh) })
+	// The hijacked conn is ours to close. Closing it on every exit path also unblocks
+	// the read loop when a pump or ping write fails, so the WS lock is released at once.
+	cancelOnce := sync.OnceFunc(func() {
+		close(cancelCh)
+		_ = conn.Close()
+	})
+	defer cancelOnce()
 
 	// connMu serialises all writes to conn (gorilla/websocket requires single-writer).
 	var connMu sync.Mutex
