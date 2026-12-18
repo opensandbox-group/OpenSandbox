@@ -80,6 +80,9 @@ type Options struct {
 	// Telemetry, when set, adds a capability-gated (SO_MARK) and endpoint-scoped
 	// accept for the sidecar's own OTLP collector in forward mode (OSEP-0030).
 	Telemetry *UpstreamProxyEndpoint
+	// BlockedWebhook, when set, adds a capability-gated (SO_MARK) and
+	// endpoint-scoped accept for OPENSANDBOX_EGRESS_DENY_WEBHOOK delivery.
+	BlockedWebhook *UpstreamProxyEndpoint
 }
 
 var errStaticStateUncertain = errors.New("nftables policy state is uncertain; a successful policy apply is required")
@@ -638,6 +641,9 @@ func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops)
 	}
 	if ep := opts.Telemetry; ep != nil {
 		b.WriteString(buildTelemetryStatic(tableName, ep))
+	}
+	if ep := opts.BlockedWebhook; ep != nil {
+		b.WriteString(buildBlockedWebhookStatic(tableName, ep))
 	}
 	portDeny, portAllow := p.PortScopedRules()
 	// Explicit withdrawals precede DNS accepts so a shared address

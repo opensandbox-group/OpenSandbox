@@ -139,5 +139,12 @@ func parseNftOptions(upstream *mitmproxy.UpstreamProxySpec) (nftables.Options, e
 		}
 		opts.UpstreamProxy = ep
 	}
+	if rawWebhook := strings.TrimSpace(os.Getenv(constants.EnvBlockedWebhook)); rawWebhook != "" {
+		ep, _, _, err := parseBlockedWebhookEndpoint(rawWebhook, preferSnapshotFile(forwardSnapshotHostsPath, "/etc/hosts"))
+		if err != nil {
+			return opts, fmt.Errorf("%s: %w", constants.EnvBlockedWebhook, err)
+		}
+		opts.BlockedWebhook = ep
+	}
 	return opts, nil
 }

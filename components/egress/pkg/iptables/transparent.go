@@ -17,6 +17,7 @@ package iptables
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
@@ -39,6 +40,9 @@ func transparentHTTPRules(localPort int, mitmUID uint32, dports, op string) [][]
 	}
 	for _, mark := range scanRuleMarks(op) {
 		loopRules = append(loopRules, []string{"iptables", "-t", "nat", op, "OUTPUT", "-p", "tcp", "-m", "mark", "--mark", mark, "-j", "RETURN"})
+	}
+	if op == "-D" || strings.TrimSpace(os.Getenv(constants.EnvBlockedWebhook)) != "" {
+		loopRules = append(loopRules, []string{"iptables", "-t", "nat", op, "OUTPUT", "-p", "tcp", "-m", "mark", "--mark", constants.BlockedWebhookMarkHex, "-j", "RETURN"})
 	}
 	redir := [][]string{
 		{
@@ -71,6 +75,9 @@ func transparentNftScript(localPort int, mitmUID uint32, dports string) string {
 		}
 		for _, mark := range constants.ScanControlMarks() {
 			fmt.Fprintf(&b, "add rule %s %s output meta mark %s return\n", family, mitmRedirectNftTable, mark)
+		}
+		if strings.TrimSpace(os.Getenv(constants.EnvBlockedWebhook)) != "" {
+			fmt.Fprintf(&b, "add rule %s %s output meta mark %s return\n", family, mitmRedirectNftTable, constants.BlockedWebhookMarkHex)
 		}
 		fmt.Fprintf(&b, "add rule %s %s output meta skuid %s tcp dport { %s } return\n", family, mitmRedirectNftTable, uid, ports)
 		fmt.Fprintf(&b, "add rule %s %s output tcp dport { %s } redirect to :%d\n", family, mitmRedirectNftTable, ports, localPort)

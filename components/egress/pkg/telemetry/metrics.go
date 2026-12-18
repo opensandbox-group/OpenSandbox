@@ -81,6 +81,7 @@ const (
 	NftOpUpstreamProxyAdd  = "upstream_proxy_add"
 	NftOpUpstreamProxySync = "upstream_proxy_sync"
 	NftOpTelemetryAdd      = "telemetry_add"
+	NftOpBlockedWebhookAdd = "blocked_webhook_add"
 	// Fast Sandbox-profile operations (OSEP-0022).
 	NftOpReset      = "reset"
 	NftOpDenyFirst  = "deny_first"

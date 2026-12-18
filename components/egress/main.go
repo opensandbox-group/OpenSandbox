@@ -229,8 +229,23 @@ func main() {
 
 	var blockedBroadcaster *events.Broadcaster
 	if blockWebhookURL := strings.TrimSpace(os.Getenv(constants.EnvBlockedWebhook)); blockWebhookURL != "" {
+		var webhookDialControl func(string, string, syscall.RawConn) error
+		if nftMgr != nil || constants.IsTruthy(os.Getenv(constants.EnvMitmproxyTransparent)) {
+			webhookDialControl = forwarder.MarkControl(constants.BlockedWebhookMarkValue)
+		}
+		webhookSub, err := newBlockedWebhookSubscriber(
+			blockWebhookURL,
+			preferSnapshotFile(forwardSnapshotHostsPath, "/etc/hosts"),
+			resolvPath,
+			proxy,
+			nftMgr,
+			webhookDialControl,
+		)
+		if err != nil {
+			log.Fatalf("invalid %s: %v", constants.EnvBlockedWebhook, err)
+		}
 		blockedBroadcaster = events.NewBroadcaster(context.WithoutCancel(ctx), events.BroadcasterConfig{QueueSize: 256})
-		blockedBroadcaster.AddSubscriber(events.NewWebhookSubscriber(blockWebhookURL))
+		blockedBroadcaster.AddSubscriber(webhookSub)
 		proxy.SetBlockedBroadcaster(blockedBroadcaster)
 		defer blockedBroadcaster.Close()
 		log.Infof("denied hostname webhook enabled")
