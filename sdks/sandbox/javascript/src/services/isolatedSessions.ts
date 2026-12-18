@@ -32,6 +32,12 @@ export interface IsolationSession {
   readonly sessionId: string;
   readonly info: IsolatedSessionInfo;
   readonly files: SandboxFiles;
+  /**
+   * Run `code` inside the session, consume the stream, and build a structured execution result.
+   *
+   * @throws SandboxException with code `COMMAND_STREAM_INCOMPLETE` if the stream
+   * ends normally without a completion or execution error event. Handlers may have received partial output.
+   */
   run(
     code: string,
     opts?: IsolatedRunOpts,
