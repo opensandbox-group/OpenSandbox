@@ -70,6 +70,7 @@ class ConcurrencyLimitMiddleware:
             )
             response = JSONResponse(
                 status_code=503,
+                headers={"Retry-After": "1"},
                 content={
                     "code": CONCURRENCY_LIMIT_ERROR_CODE,
                     "message": CONCURRENCY_LIMIT_ERROR_MESSAGE,

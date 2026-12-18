@@ -18,7 +18,7 @@ from unittest.mock import MagicMock
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 
 from opensandbox_server import cli
 from opensandbox_server.config import AppConfig, RuntimeConfig, ServerConfig
@@ -69,6 +69,10 @@ def _build_test_app(limit: int | None):
         finally:
             in_handler -= 1
 
+    @app.patch("/update")
+    async def update():
+        return Response(status_code=503, headers={"Retry-After": "15"})
+
     @app.get("/boom")
     async def boom():
         raise RuntimeError("boom")
@@ -88,10 +92,11 @@ async def test_concurrency_limit_exempts_health_and_version_when_saturated():
         await asyncio.wait_for(entered.wait(), timeout=2.0)
 
         # Saturated: regular routes receive 503 with standard JSON ErrorResponse.
-        rejected = await client.get("/slow")
+        rejected = await client.patch("/update")
         assert rejected.status_code == 503
         assert rejected.json()["code"] == CONCURRENCY_LIMIT_ERROR_CODE
         assert "date" in rejected.headers
+        assert rejected.headers["retry-after"] == "1"
 
         # Prefix-similar routes must NOT bypass the concurrency limit.
         spoofed = await client.get("/health-extra")
@@ -114,6 +119,12 @@ async def test_concurrency_limit_exempts_health_and_version_when_saturated():
         # Slots are released after completion.
         follow_up = await client.get("/slow")
         assert follow_up.status_code == 200
+        assert "retry-after" not in follow_up.headers
+
+        # An admitted handler can return its own backoff policy.
+        downstream = await client.patch("/update")
+        assert downstream.status_code == 503
+        assert downstream.headers["retry-after"] == "15"
 
 
 @pytest.mark.asyncio
