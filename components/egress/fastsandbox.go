@@ -185,6 +185,11 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		}
 		// Pre-install an empty MITM table so stale entries are cleared and the first SET_BINDING avoids hook registration.
 		fastSandboxSrv.SetMitm(mitmGate, mitm.port, dports)
+		if !interceptionMode.credentialBound {
+			if issue := checkFastSandboxVaultMitmConfig(); issue != "" {
+				fastSandboxSrv.SetVaultInterceptionIssue(issue)
+			}
+		}
 		if err := iptables.InstallMitmRedirects(nil, mitm.port, dports); err != nil {
 			log.Warnf("fast-sandbox mitmproxy: startup redirect table init failed (will install on first subject): %v", err)
 		} else {

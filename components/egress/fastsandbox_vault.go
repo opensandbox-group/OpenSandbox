@@ -192,6 +192,10 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 				http.Error(w, "vault persistence recovery required: "+recovery.reason, http.StatusServiceUnavailable)
 			}
 		}
+		if status, msg := s.vaultMitmWriteStatusLocked(); status != 0 {
+			s.mu.Unlock()
+			return func() { http.Error(w, msg, status) }
+		}
 		store := s.vaultForLocked(subj, fence)
 		if store == nil {
 			s.mu.Unlock()

@@ -29,6 +29,7 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
+	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 	slogger "github.com/alibaba/opensandbox/internal/logger"
 )
@@ -521,4 +522,140 @@ func TestLogVaultCommittedFormattingAndStateRevision(t *testing.T) {
 		Name:  "api\nforged",
 		Match: credentialvault.Match{Hosts: []string{"api.example.com"}, Paths: []string{"/v1\r/*"}},
 	}))
+}
+
+func TestVaultWritesRequireHealthySecureMitm(t *testing.T) {
+	t.Run("mitm addon down rejects v1 relay writes and snapshot import with 503", func(t *testing.T) {
+		t.Setenv(constants.EnvMitmproxyTransparent, "true")
+		h := newVaultPersistHarness(t)
+		h.readySubject(t, vaultTestUID, vaultTestIP)
+
+		gate := mitmproxy.NewHealthGate()
+		gate.MarkDown("pinned CA unavailable: missing seed")
+		h.srv.SetMitm(gate, 0, nil)
+
+		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+			body := vaultCredential()
+			if method == http.MethodDelete {
+				body = ""
+			}
+			rec := doVault(t, h.srv, method, vaultTestUID, body, "")
+			require.Equal(t, http.StatusServiceUnavailable, rec.Code, method)
+			require.Contains(t, rec.Body.String(), "pinned CA unavailable")
+		}
+
+		// Policy actions and GET /vault/{uid} remain unaffected while MITM addon is down.
+		rec := doPolicy(t, h.srv, http.MethodPut, vaultTestUID, policyPutDoc(*vaultAllowPolicy(), 0, false, false), "")
+		require.Equal(t, http.StatusOK, rec.Code)
+		rec = doVault(t, h.srv, http.MethodGet, vaultTestUID, "", "")
+		require.Equal(t, http.StatusNotFound, rec.Code)
+
+		// VAULT_IMPORT must also fail closed when MITM addon is down.
+		bundlePath := filepath.Join(t.TempDir(), "bundle.json")
+		raw, err := credentialvault.EncodeVaultFile("old-rt", "old-att", 1, bundleVaultBody(t))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(bundlePath, raw, 0o600))
+		rec = doAction(t, h.srv, snapshotBody(t, vaultTestUID, testFenceR, testFenceA, "VAULT_IMPORT", bundlePath))
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	})
+
+	t.Run("mitm pending rejects writes until gate becomes ready", func(t *testing.T) {
+		t.Setenv(constants.EnvMitmproxyTransparent, "true")
+		srv, reg, _ := fastSandboxTestServer(t)
+		vaultReadySubject(t, srv, reg)
+
+		gate := mitmproxy.NewHealthGate()
+		gate.SetReady(false)
+		srv.SetMitm(gate, 18081, []int{80, 443})
+
+		rec := doVault(t, srv, http.MethodPost, vaultTestUID, vaultCredential(), "")
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		require.Contains(t, rec.Body.String(), "mitmproxy not ready")
+
+		gate.SetReady(true)
+		rec = doVault(t, srv, http.MethodPost, vaultTestUID, vaultCredential(), "")
+		require.Equal(t, http.StatusCreated, rec.Code)
+	})
+
+	t.Run("intercept-all security posture preconditions block unsafe vault writes with 412", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			setup   func(t *testing.T, srv *fastSandboxPolicyServer)
+			wantMsg string
+		}{
+			{
+				name: "transparent disabled via SetMitm(nil)",
+				setup: func(_ *testing.T, srv *fastSandboxPolicyServer) {
+					srv.SetMitm(nil, 0, nil)
+				},
+				wantMsg: "requires transparent mitmproxy",
+			},
+			{
+				name: "transparent env false",
+				setup: func(t *testing.T, _ *fastSandboxPolicyServer) {
+					t.Setenv(constants.EnvMitmproxyTransparent, "false")
+				},
+				wantMsg: "requires transparent mitmproxy",
+			},
+			{
+				name: "ssl_insecure env true",
+				setup: func(t *testing.T, _ *fastSandboxPolicyServer) {
+					t.Setenv(constants.EnvMitmproxyTransparent, "true")
+					t.Setenv(constants.EnvMitmproxySslInsecure, "true")
+				},
+				wantMsg: "rejects insecure upstream TLS mode",
+			},
+			{
+				name: "dns-only egress mode",
+				setup: func(t *testing.T, _ *fastSandboxPolicyServer) {
+					t.Setenv(constants.EnvMitmproxyTransparent, "true")
+					t.Setenv(constants.EnvEgressMode, "dns")
+				},
+				wantMsg: "requires dns+nft egress enforcement",
+			},
+			{
+				name: "ssl_insecure in mitmproxy config.yaml",
+				setup: func(t *testing.T, srv *fastSandboxPolicyServer) {
+					t.Setenv(constants.EnvMitmproxyTransparent, "true")
+					home := t.TempDir()
+					require.NoError(t, os.MkdirAll(filepath.Join(home, ".mitmproxy"), 0o700))
+					require.NoError(t, os.WriteFile(filepath.Join(home, ".mitmproxy", "config.yaml"), []byte("ignore_hosts: ['ok.example.com']\nssl_insecure: true\n"), 0o600))
+					old := fsbMitmproxyHome
+					fsbMitmproxyHome = func() (string, error) { return home, nil }
+					t.Cleanup(func() { fsbMitmproxyHome = old })
+					issue := checkFastSandboxVaultMitmConfig()
+					require.NotEmpty(t, issue)
+					srv.SetVaultInterceptionIssue(issue)
+				},
+				wantMsg: "rejects insecure upstream TLS mode",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv, reg, _ := fastSandboxTestServer(t)
+				vaultReadySubject(t, srv, reg)
+				tc.setup(t, srv)
+
+				rec := doVault(t, srv, http.MethodPost, vaultTestUID, vaultCredential(), "")
+				require.Equal(t, http.StatusPreconditionFailed, rec.Code)
+				require.Contains(t, rec.Body.String(), tc.wantMsg)
+			})
+		}
+	})
+
+	t.Run("v2 strict vault endpoints also enforce MITM security gates", func(t *testing.T) {
+		seed, owner := writerTestServer(t)
+		t.Setenv(constants.EnvMitmproxyTransparent, "true")
+		t.Setenv(constants.EnvMitmproxySslInsecure, "true")
+		require.Equal(t, http.StatusPreconditionFailed, writerInit(t, seed, owner, true))
+
+		t.Setenv(constants.EnvMitmproxySslInsecure, "false")
+		require.Equal(t, http.StatusOK, writerInit(t, seed, owner, true))
+		st := writerState(t, seed, owner)
+
+		gate := mitmproxy.NewHealthGate()
+		gate.MarkDown("pinned CA unavailable")
+		seed.SetMitm(gate, 0, nil)
+		require.Equal(t, http.StatusServiceUnavailable, writerMutation(t, seed, owner, http.MethodPost, st, vaultCredential()))
+	})
 }
