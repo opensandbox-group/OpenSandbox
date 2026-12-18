@@ -7,7 +7,7 @@ last-updated: 2026-12-10
 status: draft
 ---
 
-# OSEP-0044: OpenKruise Agents Workload Provider
+# OSEP-0038: OpenKruise Agents Workload Provider
 
 <!-- toc -->
 
