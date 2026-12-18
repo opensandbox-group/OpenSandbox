@@ -153,12 +153,42 @@ func TestFastSandboxHTTPOriginsDuringVaultExport(t *testing.T) {
 	}
 	pin := pinAddress()
 
-	entered, resume := make(chan struct{}), make(chan struct{})
+	// Unrelated subject export holds only its own commit stripe (not global s.mu),
+	// so testUID's DNS must remain fully operational without degrading to WithdrawalsOnly.
+	require.NotEqual(t, s.subjectCommitStripe(subject.FromSandboxUID(snapshotTestUID)), s.subjectCommitStripe(subj))
+	otherEntered, otherResume := make(chan struct{}), make(chan struct{})
 	h.fileFor(snapshotTestUID).onSnapshot = sync.OnceFunc(func() {
+		close(otherEntered)
+		<-otherResume
+	})
+	otherExport := snapshotBody(t, snapshotTestUID, testFenceR, testFenceA, "VAULT_EXPORT", filepath.Join(t.TempDir(), "other-vault.json"))
+	otherResult := make(chan int, 1)
+	go func() { otherResult <- doAction(t, s, otherExport).Code }()
+	finishOtherExport := sync.OnceFunc(func() {
+		close(otherResume)
+		require.Equal(t, http.StatusOK, <-otherResult)
+	})
+	defer finishOtherExport()
+	select {
+	case <-otherEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("unrelated Vault export did not reach its source snapshot")
+	}
+	setNXDOMAIN(true)
+	query(dns.RcodeNameError)
+	require.Eventually(t, func() bool { return !scope.Allows(pin, host) }, time.Second, 5*time.Millisecond)
+	setNXDOMAIN(false)
+	pin = pinAddress()
+	finishOtherExport()
+
+	// Same-subject export holds testUID's commit stripe, so testUID degrades to
+	// WithdrawalsOnly while its own export snapshot is in flight.
+	entered, resume := make(chan struct{}), make(chan struct{})
+	h.fileFor(testUID).onSnapshot = sync.OnceFunc(func() {
 		close(entered)
 		<-resume
 	})
-	export := snapshotBody(t, snapshotTestUID, testFenceR, testFenceA, "VAULT_EXPORT", filepath.Join(t.TempDir(), "vault.json"))
+	export := snapshotBody(t, testUID, testFenceR, testFenceA, "VAULT_EXPORT", filepath.Join(t.TempDir(), "vault.json"))
 	result := make(chan int, 1)
 	go func() { result <- doAction(t, s, export).Code }()
 	finishExport := sync.OnceFunc(func() {

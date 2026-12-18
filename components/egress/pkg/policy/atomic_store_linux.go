@@ -181,6 +181,13 @@ func NewAtomicPolicyFile(path string) (*AtomicPolicyFile, error) {
 	return newAtomicPolicyFileWithOptions(path, defaultAtomicFileOps(), true, true)
 }
 
+// NewAtomicBundleFile constructs an AtomicPolicyFile for one-shot ephemeral
+// snapshot staging paths without inserting the parent directory into process-wide
+// preflight or group-sync maps.
+func NewAtomicBundleFile(path string) (*AtomicPolicyFile, error) {
+	return newAtomicPolicyFileWithOptions(path, defaultAtomicFileOps(), false, false)
+}
+
 func newAtomicPolicyFile(path string, ops atomicFileOps) (*AtomicPolicyFile, error) {
 	return newAtomicPolicyFileWithOptions(path, ops, false, false)
 }
@@ -417,6 +424,18 @@ func (s *AtomicPolicyFile) replaceNonDurable(dir *os.File, data []byte, metadata
 // FileUnchanged with a nil error; a failed unlink or directory sync is
 // FileUnknown (the unlink may still have taken effect).
 func (s *AtomicPolicyFile) Delete() (FileMutationState, error) {
+	return s.deleteFile(true)
+}
+
+// DeleteNonDurable unlinks the authoritative path without a parent-directory
+// fsync barrier. Only valid when an unconfirmed unlink across power loss is
+// harmless (e.g. terminal cleanup of files fenced by a retired incarnation or
+// expired tombstones).
+func (s *AtomicPolicyFile) DeleteNonDurable() (FileMutationState, error) {
+	return s.deleteFile(false)
+}
+
+func (s *AtomicPolicyFile) deleteFile(durable bool) (FileMutationState, error) {
 	return s.withDirectory(func(dir *os.File) (FileMutationState, error) {
 		current, err := s.ops.snapshot(dir, s.name, s.path)
 		if err != nil {
@@ -428,8 +447,10 @@ func (s *AtomicPolicyFile) Delete() (FileMutationState, error) {
 		if err := s.ops.remove(dir, s.name); err != nil {
 			return FileUnknown, atomicFileError("unlink", err)
 		}
-		if err := s.syncParentDir(dir); err != nil {
-			return FileUnknown, atomicFileError("directory-sync", err)
+		if durable {
+			if err := s.syncParentDir(dir); err != nil {
+				return FileUnknown, atomicFileError("directory-sync", err)
+			}
 		}
 		return FileCommitted, nil
 	})
@@ -782,6 +803,24 @@ func readAtomicPolicySnapshot(dir *os.File, name, path string, readSecurity func
 	return &PolicyFileSnapshot{path: path, exists: true, data: data, mode: mode, uid: int(opened.Uid), gid: int(opened.Gid), security: security}, nil
 }
 
+type fdatasyncTempFile struct {
+	*os.File
+}
+
+// Sync flushes file data and required size metadata via fdatasync(2), avoiding
+// unnecessary timestamp-only inode journal flushes on newly created temp files.
+func (f fdatasyncTempFile) Sync() error {
+	for {
+		err := unix.Fdatasync(int(f.Fd()))
+		if !errors.Is(err, unix.EINTR) {
+			if err != nil {
+				return &os.PathError{Op: "fdatasync", Path: f.Name(), Err: err}
+			}
+			return nil
+		}
+	}
+}
+
 func createAtomicPolicyTemp(dir *os.File, readSecurity func(int) (policyFileSecurity, error)) (atomicTempFile, error) {
 	for range 10 {
 		var suffix [16]byte
@@ -801,7 +840,7 @@ func createAtomicPolicyTemp(dir *os.File, readSecurity func(int) (policyFileSecu
 			removeErr := unix.Unlinkat(int(dir.Fd()), name, 0)
 			return nil, errors.Join(err, closeErr, removeErr)
 		}
-		return os.NewFile(uintptr(fd), name), nil
+		return fdatasyncTempFile{File: os.NewFile(uintptr(fd), name)}, nil
 	}
 	return nil, errors.New("could not allocate a unique temporary policy file")
 }

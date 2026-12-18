@@ -56,11 +56,20 @@ type vaultStateReply struct {
 	Vault             *credentialvault.FullRevision `json:"vault,omitempty"`
 }
 
-func (s *fastSandboxPolicyServer) writerFile(subj subject.Subject, record *strictOwnerRecord) (credentialvault.VaultFile, credentialvault.VaultFileBody, error) {
-	if s.vaultFiles == nil || record == nil || record.VaultContract == nil {
+func decodeWriterFileBytes(data []byte, record *strictOwnerRecord) (credentialvault.VaultFile, credentialvault.VaultFileBody, error) {
+	vf, body, err := credentialvault.DecodeVaultFile(data)
+	c := record.VaultContract
+	if err == nil && (vf.Version != 2 || vf.InitializationID != c.InitializationID || vf.StateLineage != c.Lineage || vf.Incarnation != record.Owner.RuntimeInstanceID || vf.AttachmentID != record.Owner.AttachmentID) {
+		err = errors.New("Vault contract or owner mismatch")
+	}
+	return vf, body, err
+}
+
+func writerFileFromPersistence(vp *vaultPersistence, subj subject.Subject, record *strictOwnerRecord) (credentialvault.VaultFile, credentialvault.VaultFileBody, error) {
+	if vp == nil || record == nil || record.VaultContract == nil {
 		return credentialvault.VaultFile{}, credentialvault.VaultFileBody{}, errors.New("writer persistence unavailable")
 	}
-	f, err := s.vaultFiles.storeFor(subj)
+	f, err := vp.storeFor(subj)
 	if err != nil {
 		return credentialvault.VaultFile{}, credentialvault.VaultFileBody{}, err
 	}
@@ -71,12 +80,14 @@ func (s *fastSandboxPolicyServer) writerFile(subj subject.Subject, record *stric
 	if !snap.Exists() {
 		return credentialvault.VaultFile{}, credentialvault.VaultFileBody{}, errors.New("initialized Vault file is missing")
 	}
-	vf, body, err := credentialvault.DecodeVaultFile(snap.Data())
-	c := record.VaultContract
-	if err == nil && (vf.Version != 2 || vf.InitializationID != c.InitializationID || vf.StateLineage != c.Lineage || vf.Incarnation != record.Owner.RuntimeInstanceID || vf.AttachmentID != record.Owner.AttachmentID) {
-		err = errors.New("Vault contract or owner mismatch")
-	}
-	return vf, body, err
+	return decodeWriterFileBytes(snap.Data(), record)
+}
+
+func (s *fastSandboxPolicyServer) writerFile(subj subject.Subject, record *strictOwnerRecord) (credentialvault.VaultFile, credentialvault.VaultFileBody, error) {
+	s.mu.RLock()
+	vp := s.vaultFiles
+	s.mu.RUnlock()
+	return writerFileFromPersistence(vp, subj, record)
 }
 
 // readWriterOwner validates request identity before consulting durable authority.
@@ -89,10 +100,10 @@ func (s *fastSandboxPolicyServer) readWriterOwner(w http.ResponseWriter, r *http
 		return nil
 	}
 	subj := subject.FromSandboxUID(uid)
-	s.mu.Lock()
+	s.mu.RLock()
 	current, found := s.actionOwners[subj]
 	entry := s.vaults[subj]
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	if !found || !current.Matches(owner) {
 		http.Error(w, "relay owner is not the current registered owner", 412)
 		return nil
@@ -169,31 +180,37 @@ func (s *fastSandboxPolicyServer) handleVaultInitialization(w http.ResponseWrite
 		unlockCommit := s.lockSubjectCommit(subj)
 		defer unlockCommit()
 		pol := s.vaultValidationPolicy(subj)
-		s.mu.Lock()
-		defer s.mu.Unlock()
+		expected := subject.Fencing{RuntimeInstanceID: record.Owner.RuntimeInstanceID, AttachmentID: record.Owner.AttachmentID}
+
+		s.mu.RLock()
 		if status, msg := s.vaultMitmWriteStatusLocked(); status != 0 {
+			s.mu.RUnlock()
 			return func() { http.Error(w, msg, status) }
 		}
 		if s.vaultRecoveryActive() || s.vaultFiles == nil || s.subjectRebindingLocked(subj) || s.vaultSealedLocked(subj) {
+			s.mu.RUnlock()
 			return func() { http.Error(w, "Vault initialization unavailable", 503) }
 		}
-		// Registry's published mirror is checked without adopting a new owner.
-		expected := subject.Fencing{RuntimeInstanceID: record.Owner.RuntimeInstanceID, AttachmentID: record.Owner.AttachmentID}
 		if !s.fenceMatchesLocked(subj, expected) {
+			s.mu.RUnlock()
 			return func() { http.Error(w, "owner not registered", 412) }
 		}
-		previous, existed := s.vaults[subj]
-		wasKnown := existed && previous.fence == expected && !previous.vaultStateUnknown
-		markUnknown := func() {
+		vp := s.vaultFiles
+		beforeEntry, hadEntry := s.vaults[subj]
+		wasKnown := hadEntry && beforeEntry.fence == expected && !beforeEntry.vaultStateUnknown
+		s.mu.RUnlock()
+
+		markUnknownLocked := func() {
 			if wasKnown && s.vaults[subj].vaultStateUnknown {
 				s.markSubjectVaultUnknownLocked(subj, expected)
 			}
 		}
+
 		if req.Fresh {
 			if record.VaultContract != nil {
 				return func() { http.Error(w, "initialization grant already consumed; verify instead", 409) }
 			}
-			fs, openErr := s.vaultFiles.storeFor(subj)
+			fs, openErr := vp.storeFor(subj)
 			if openErr != nil {
 				return func() { http.Error(w, "Vault persistence unavailable", 503) }
 			}
@@ -201,9 +218,9 @@ func (s *fastSandboxPolicyServer) handleVaultInitialization(w http.ResponseWrite
 			if snapErr != nil || snap.Exists() {
 				return func() { http.Error(w, "fresh requires a confirmed empty source", 409) }
 			}
-			if entry, ok := s.vaults[subj]; ok {
-				_, fullErr := entry.store.Full()
-				if !errors.Is(fullErr, credentialvault.ErrNotFound) || entry.vaultStateUnknown || entry.vaultStateProtected {
+			if hadEntry {
+				_, fullErr := beforeEntry.store.Full()
+				if !errors.Is(fullErr, credentialvault.ErrNotFound) || beforeEntry.vaultStateUnknown || beforeEntry.vaultStateProtected {
 					return func() { http.Error(w, "fresh cannot replace existing state", 409) }
 				}
 			}
@@ -213,18 +230,13 @@ func (s *fastSandboxPolicyServer) handleVaultInitialization(w http.ResponseWrite
 			if marshalErr != nil {
 				return func() { http.Error(w, "invalid owner record", 500) }
 			}
-			beforeEntry, hadEntry := s.vaults[subj]
 			// Persist identity before publishing empty. Any gap remains unavailable.
 			record.VaultContract = &req.Contract
 			data, marshalErr := json.Marshal(record)
 			if marshalErr != nil {
 				return func() { http.Error(w, "invalid owner record", 500) }
 			}
-			// ownerFile takes s.mu; release only while the exclusive owner stripe and
-			// policy commit gate prevent competing management operations.
-			s.mu.Unlock()
 			ownerFile, ownerErr := s.ownerFile(subj)
-			s.mu.Lock()
 			if ownerErr != nil {
 				return func() { http.Error(w, "owner persistence unavailable", 503) }
 			}
@@ -236,17 +248,22 @@ func (s *fastSandboxPolicyServer) handleVaultInitialization(w http.ResponseWrite
 				}
 				return func() { http.Error(w, "initialization owner persistence not confirmed", 503) }
 			}
+			s.mu.Lock()
 			s.setSubjectVaultEntryLocked(subj, vaultEntry{store: credentialvault.NewSubjectStore(), fence: expected, vaultStateUnknown: true, vaultStateProtected: true})
+			s.mu.Unlock()
 			payload, encodeErr := credentialvault.EncodeVaultFileV2(credentialvault.VaultFile{Incarnation: expected.RuntimeInstanceID, AttachmentID: expected.AttachmentID, State: credentialvault.FileStateEmpty, StateLineage: req.Contract.Lineage, StateRevision: 1, InitializationID: req.Contract.InitializationID}, credentialvault.VaultFileBody{})
 			if encodeErr != nil {
-				markUnknown()
+				s.mu.Lock()
+				markUnknownLocked()
+				s.mu.Unlock()
 				return func() { http.Error(w, "invalid initial state", 500) }
 			}
-			state, saveErr = fs.SaveRaw(payload)
+			state, saveErr = wrapSnapshotReuse(fs, snap).SaveRaw(payload)
 			if saveErr != nil || state != policy.FileCommitted {
 				if state == policy.FileUnchanged {
 					rollbackState, rollbackErr := ownerFile.SaveRaw(beforeOwner)
 					s.noteOwnerWrite(subj, rollbackState, rollbackErr)
+					s.mu.Lock()
 					switch {
 					case rollbackErr == nil && rollbackState == policy.FileCommitted:
 						if hadEntry {
@@ -262,31 +279,43 @@ func (s *fastSandboxPolicyServer) handleVaultInitialization(w http.ResponseWrite
 					default:
 						s.requireVaultRecoveryLocked("initialization owner rollback uncertain")
 					}
+					markUnknownLocked()
+					s.mu.Unlock()
 				} else {
 					s.requireVaultRecoveryLocked("initial Vault persistence uncertain")
+					s.mu.Lock()
+					markUnknownLocked()
+					s.mu.Unlock()
 				}
-				markUnknown()
 				return func() { http.Error(w, "initial Vault persistence not confirmed", 503) }
 			}
 		} else if record.VaultContract == nil || *record.VaultContract != req.Contract {
 			return func() { http.Error(w, "initialization contract mismatch", 412) }
 		}
+		s.mu.Lock()
 		s.setSubjectVaultEntryLocked(subj, vaultEntry{store: credentialvault.NewSubjectStore(), fence: expected, vaultStateUnknown: true, vaultStateProtected: true})
-		vf, body, err := s.writerFile(subj, record)
+		s.mu.Unlock()
+		vf, body, err := writerFileFromPersistence(vp, subj, record)
 		if err != nil {
-			markUnknown()
+			s.mu.Lock()
+			markUnknownLocked()
+			s.mu.Unlock()
 			return func() { http.Error(w, "Vault verification requires recovery", 503) }
 		}
 		store := credentialvault.NewSubjectStore()
 		if vf.State == credentialvault.FileStateActive {
 			if err := store.Reload(vf.Revision, credentialvault.CreateRequest(body), pol); err != nil {
-				markUnknown()
+				s.mu.Lock()
+				markUnknownLocked()
+				s.mu.Unlock()
 				return func() { http.Error(w, "Vault verification rejected", 503) }
 			}
 		}
+		s.mu.Lock()
 		s.setSubjectVaultEntryLocked(subj, vaultEntry{store: store, fence: expected, fileMeta: metadataForWriter(vf), vaultStateProtected: true, v2Verified: true})
 		s.clearSubjectVaultUnknownLocked(subj)
 		s.recordSubjectSnapshotLocked(subj, expected)
+		s.mu.Unlock()
 		reply := s.writerReply(record, vf, nil)
 		return func() { writeJSON(w, 200, reply) }
 	}()
@@ -338,19 +367,30 @@ func (s *fastSandboxPolicyServer) handleVaultState(w http.ResponseWriter, r *htt
 		unlockCommit := s.lockSubjectCommit(subj)
 		defer unlockCommit()
 		pol := s.vaultValidationPolicy(subj)
-		s.mu.Lock()
-		defer s.mu.Unlock()
+		s.mu.RLock()
 		entry, ok := s.vaults[subj]
 		if !ok || !entry.v2Verified || entry.vaultStateUnknown || entry.sealed || s.vaultRecoveryActive() || s.subjectRebindingLocked(subj) {
+			s.mu.RUnlock()
 			return func() { http.Error(w, "Vault verification required", 503) }
 		}
-		vf, _, err := s.writerFile(subj, record)
+		mitmStatus, mitmMsg := 0, ""
+		if r.Method != http.MethodGet {
+			mitmStatus, mitmMsg = s.vaultMitmWriteStatusLocked()
+		}
+		vp := s.vaultFiles
+		s.mu.RUnlock()
+
+		vf, _, err := writerFileFromPersistence(vp, subj, record)
 		if err != nil || metadataForWriter(vf) != entry.fileMeta {
-			entry.v2Verified = false
-			entry.vaultStateUnknown = true
-			entry.store = credentialvault.NewSubjectStore()
-			s.setSubjectVaultEntryLocked(subj, entry)
-			s.markSubjectVaultUnknownLocked(subj, entry.fence)
+			s.mu.Lock()
+			if cur, exists := s.vaults[subj]; exists && cur.fence == entry.fence {
+				cur.v2Verified = false
+				cur.vaultStateUnknown = true
+				cur.store = credentialvault.NewSubjectStore()
+				s.setSubjectVaultEntryLocked(subj, cur)
+				s.markSubjectVaultUnknownLocked(subj, cur.fence)
+			}
+			s.mu.Unlock()
 			return func() { http.Error(w, "Vault persistent state requires recovery", 503) }
 		}
 		if r.Method == http.MethodGet {
@@ -365,14 +405,17 @@ func (s *fastSandboxPolicyServer) handleVaultState(w http.ResponseWriter, r *htt
 			reply := s.writerReply(record, vf, full)
 			return func() { writeJSON(w, 200, reply) }
 		}
-		if status, msg := s.vaultMitmWriteStatusLocked(); status != 0 {
-			return func() { http.Error(w, msg, status) }
+		if mitmStatus != 0 {
+			return func() { http.Error(w, mitmMsg, mitmStatus) }
 		}
 		if req.ExpectedState != (vaultStateToken{vf.StateLineage, vf.StateRevision}) {
 			return func() { http.Error(w, "private state precondition mismatch", 412) }
 		}
 		if r.Method == http.MethodDelete && vf.State != credentialvault.FileStateActive {
-			return s.vaultDeleteNotFoundResponseLocked(w, subj, entry.fence)
+			s.mu.Lock()
+			resp := s.vaultDeleteNotFoundResponseLocked(w, subj, entry.fence)
+			s.mu.Unlock()
+			return resp
 		}
 		if vf.StateRevision == math.MaxUint64 || r.Method == http.MethodPut && vf.Revision == math.MaxInt64 {
 			return func() { http.Error(w, "Vault sequence exhausted", 409) }
@@ -412,33 +455,45 @@ func (s *fastSandboxPolicyServer) handleVaultState(w http.ResponseWriter, r *htt
 		if err != nil {
 			return func() { http.Error(w, "invalid Vault state", 500) }
 		}
-		var state credentialvault.State
-		err = s.persistVaultCandidateLocked(subj, func(f vaultFileStore) (policy.FileMutationState, error) { return f.SaveRaw(payload) }, func() error {
-			var commitErr error
-			state, commitErr = entry.store.CommitCandidate(candidate)
-			if commitErr == nil {
-				entry.fileMeta = metadataForWriter(vf)
-				s.setSubjectVaultEntryLocked(subj, entry)
-			}
-			return commitErr
-		})
-		if err != nil {
-			return func() { http.Error(w, "Vault persistence not confirmed", 503) }
-		}
-		logVaultCommitted(subj, vaultMutationAction(r.Method, candidate.Created()), state, vf.StateRevision)
 		status := http.StatusNoContent
 		if r.Method == http.MethodPost || r.Method == http.MethodPut && candidate.Created() {
 			status = http.StatusCreated
 		} else if r.Method == http.MethodPut {
 			status = http.StatusOK
 		}
-		return s.vaultWriteResponseLocked(w, r, subj, entry.fence, func() {
-			if status == http.StatusNoContent {
-				w.WriteHeader(status)
-			} else {
-				writeJSON(w, status, state)
-			}
-		})
+		var (
+			state credentialvault.State
+			resp  func()
+		)
+		err = s.persistVaultCandidate(
+			vp,
+			subj,
+			func(f vaultFileStore) (policy.FileMutationState, error) { return f.SaveRaw(payload) },
+			func() error {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				var commitErr error
+				state, commitErr = entry.store.CommitCandidate(candidate)
+				if commitErr == nil {
+					entry.fileMeta = metadataForWriter(vf)
+					entry.degraded = ""
+					s.setSubjectVaultEntryLocked(subj, entry)
+					resp = s.vaultWriteResponseLocked(w, r, subj, entry.fence, func() {
+						if status == http.StatusNoContent {
+							w.WriteHeader(status)
+						} else {
+							writeJSON(w, status, state)
+						}
+					})
+				}
+				return commitErr
+			},
+		)
+		if err != nil {
+			return func() { http.Error(w, "Vault persistence not confirmed", 503) }
+		}
+		logVaultCommitted(subj, vaultMutationAction(r.Method, candidate.Created()), state, vf.StateRevision)
+		return resp
 	}()
 	if respond != nil {
 		respond()
@@ -451,12 +506,14 @@ func (s *fastSandboxPolicyServer) handleVaultState(w http.ResponseWriter, r *htt
 func (s *fastSandboxPolicyServer) retireWriterVault(subj subject.Subject, record *strictOwnerRecord) error {
 	unlockCommit := s.lockSubjectCommit(subj)
 	defer unlockCommit()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.vaultFiles == nil || s.vaultRecoveryActive() {
+	s.mu.RLock()
+	vp := s.vaultFiles
+	recovery := s.vaultRecoveryActive()
+	s.mu.RUnlock()
+	if vp == nil || recovery {
 		return errors.New("Vault recovery required")
 	}
-	f, err := s.vaultFiles.storeFor(subj)
+	f, err := vp.storeFor(subj)
 	if err != nil {
 		return err
 	}
@@ -465,7 +522,7 @@ func (s *fastSandboxPolicyServer) retireWriterVault(subj subject.Subject, record
 		return err
 	}
 	if snap.Exists() {
-		if _, _, err := s.writerFile(subj, record); err != nil {
+		if _, _, err := decodeWriterFileBytes(snap.Data(), record); err != nil {
 			return err
 		}
 		state, err := f.Delete()
@@ -476,8 +533,10 @@ func (s *fastSandboxPolicyServer) retireWriterVault(subj subject.Subject, record
 			return fmt.Errorf("Vault removal not confirmed: %v", err)
 		}
 	}
+	s.mu.Lock()
 	delete(s.vaults, subj)
 	s.clearSubjectVaultUnknownLocked(subj)
+	s.mu.Unlock()
 	return nil
 }
 

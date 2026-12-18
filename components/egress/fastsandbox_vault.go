@@ -167,6 +167,15 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		unlockCommit := s.lockSubjectCommit(subj)
 		defer unlockCommit()
 		effective := s.vaultValidationPolicy(subj)
+		var lazyProbe lazyVaultDiskProbe
+		s.mu.RLock()
+		existing, hasEntry := s.vaults[subj]
+		needLazyProbe := !hasEntry || existing.fence != fence || (existing.lazyVaultProbe && existing.vaultStateUnknown && !existing.vaultStateProtected)
+		vp := s.vaultFiles
+		s.mu.RUnlock()
+		if needLazyProbe {
+			lazyProbe = probeLazyVaultDiskState(vp, subj)
+		}
 		s.mu.Lock()
 		if s.subjectRebindingLocked(subj) {
 			s.mu.Unlock()
@@ -196,7 +205,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 			s.mu.Unlock()
 			return func() { http.Error(w, msg, status) }
 		}
-		store := s.vaultForLocked(subj, fence)
+		store := s.materializeVaultEntryWithProbeLocked(subj, fence, lazyProbe)
 		if store == nil {
 			s.mu.Unlock()
 			return func() { http.Error(w, "unknown subject", http.StatusNotFound) }
@@ -516,12 +525,51 @@ func (s *fastSandboxPolicyServer) readRelayVault(r *http.Request, subj subject.S
 		return credentialvault.FullRevision{}, http.StatusServiceUnavailable, "subject rebind in progress", nil
 	}
 	fence, registered := s.reg.Fence(subj)
+	s.mu.RLock()
+	if s.subjectRebindingLocked(subj) {
+		s.mu.RUnlock()
+		return credentialvault.FullRevision{}, http.StatusServiceUnavailable, "subject rebind in progress", nil
+	}
+	if !registered || !s.fenceMatchesLocked(subj, fence) || fence == (subject.Fencing{}) {
+		s.mu.RUnlock()
+		return credentialvault.FullRevision{}, http.StatusNotFound, "unknown subject", nil
+	}
+	if inc := strings.TrimSpace(r.Header.Get(constants.EgressVaultIncarnationHeader)); inc != "" && inc != fence.RuntimeInstanceID {
+		s.mu.RUnlock()
+		return credentialvault.FullRevision{}, http.StatusPreconditionFailed, "expectedIncarnation mismatch", nil
+	}
+	if entry, ok := s.vaults[subj]; ok && entry.fence == fence && !(entry.lazyVaultProbe && entry.vaultStateUnknown && !entry.vaultStateProtected) {
+		if entry.sealed {
+			s.mu.RUnlock()
+			return credentialvault.FullRevision{}, http.StatusConflict, "subject vault is sealed (paused); the bundle copy is already taken", nil
+		}
+		if entry.vaultStateUnknown {
+			s.mu.RUnlock()
+			return credentialvault.FullRevision{}, http.StatusServiceUnavailable, "vault state is unknown; refusing to treat it as absent", nil
+		}
+		full, err := entry.store.Full()
+		s.mu.RUnlock()
+		return full, 0, "", err
+	}
+	s.mu.RUnlock()
+
+	unlockCommit := s.rlockSubjectCommit(subj)
+	defer unlockCommit()
+	fence, registered = s.reg.Fence(subj)
+	if !registered || fence == (subject.Fencing{}) {
+		return credentialvault.FullRevision{}, http.StatusNotFound, "unknown subject", nil
+	}
+	s.mu.RLock()
+	vp := s.vaultFiles
+	s.mu.RUnlock()
+	probe := probeLazyVaultDiskState(vp, subj)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.subjectRebindingLocked(subj) {
 		return credentialvault.FullRevision{}, http.StatusServiceUnavailable, "subject rebind in progress", nil
 	}
-	if !registered || !s.fenceMatchesLocked(subj, fence) {
+	if !s.fenceMatchesLocked(subj, fence) {
 		return credentialvault.FullRevision{}, http.StatusNotFound, "unknown subject", nil
 	}
 	if inc := strings.TrimSpace(r.Header.Get(constants.EgressVaultIncarnationHeader)); inc != "" && inc != fence.RuntimeInstanceID {
@@ -530,7 +578,7 @@ func (s *fastSandboxPolicyServer) readRelayVault(r *http.Request, subj subject.S
 	if s.vaultSealedLocked(subj) {
 		return credentialvault.FullRevision{}, http.StatusConflict, "subject vault is sealed (paused); the bundle copy is already taken", nil
 	}
-	store := s.vaultForLocked(subj, fence)
+	store := s.materializeVaultEntryWithProbeLocked(subj, fence, probe)
 	if store == nil {
 		return credentialvault.FullRevision{}, http.StatusNotFound, "unknown subject", nil
 	}
@@ -560,9 +608,9 @@ func (s *fastSandboxPolicyServer) vaultValidationPolicy(subj subject.Subject) *p
 	if effective != nil {
 		return effective
 	}
-	s.mu.Lock()
+	s.mu.RLock()
 	pending := s.pendingPolicies[subj]
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	if pending != nil {
 		return s.reg.EffectiveOf(pending)
 	}

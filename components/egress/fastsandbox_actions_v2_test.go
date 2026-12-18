@@ -21,10 +21,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/actionhandler"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
@@ -354,19 +356,17 @@ func TestActionsV2SetBindingReplaySkipsRedundantOwnerSaveAndReadsOnce(t *testing
 
 	set := actionsV2Body(t, actionhandler.OperationSetBinding, owner, vaultAllowPolicy())
 
-	// Initial SET_BINDING: reads owner once and writes active owner once.
+	// Initial SET_BINDING: constructs cached owner store once and writes active owner once.
 	require.Equal(t, http.StatusOK, doActionsV2(t, srv, set).Code)
 	require.Equal(t, 1, fakeOwner.saveCalls, "initial SET_BINDING must persist active owner")
 	initialOpens := ownerOpens
-	require.Equal(t, 2, initialOpens, "initial SET_BINDING opens owner for read and initial write only")
+	require.Equal(t, 1, initialOpens, "initial SET_BINDING constructs and caches the owner store once")
 
-	// Replay SET_BINDING with unchanged active owner: must not rewrite owner file.
+	// Replay SET_BINDING with unchanged active owner: reuses cached owner store and skips rewrite.
 	ownerOpens = 0
 	require.Equal(t, http.StatusOK, doActionsV2(t, srv, set).Code)
 	require.Equal(t, 1, fakeOwner.saveCalls, "duplicate SET_BINDING with unchanged active owner must skip SaveRaw")
-	// Exactly the single readOwnerRecord in handleActionsV2; validateActionsV2Owner
-	// and writeOwnerRecordWithExisting neither re-read nor write.
-	require.Equal(t, 1, ownerOpens, "replay SET_BINDING must not multiply owner reads")
+	require.Equal(t, 0, ownerOpens, "replay SET_BINDING must reuse cached owner store without reconstructing it")
 
 	// A restarted process flushes earlier renames through its first
 	// directory-sync preflight, so an unchanged replay skips SaveRaw while still
@@ -471,4 +471,135 @@ func TestActionsV2RemoveRetryAfterUncertainRetiredRepersistsBeforeAck(t *testing
 	// Once confirmed, idempotent REMOVE replays no longer rewrite.
 	require.Equal(t, http.StatusOK, doActionsV2(t, srv, remove).Code)
 	require.Equal(t, 4, fakeOwner.saveCalls)
+}
+
+func TestActionsV2AbsentOwnerRemovePersistsRetiredInSingleWrite(t *testing.T) {
+	srv, _, _ := fastSandboxTestServer(t)
+	srv.SetActionsAPIVersion(actionhandler.APIVersionV2)
+	owner := actionsV2Owner("absent-u", "runtime-a", "attachment-a", 1)
+	ownerFile, err := srv.ownerFile(subject.FromSandboxUID("absent-u"))
+	require.NoError(t, err)
+	fakeOwner := ownerFile.(*fakeVaultFile)
+
+	require.Equal(t, http.StatusOK, doActionsV2(t, srv, actionsV2Body(t, actionhandler.OperationRemoveBinding, owner, nil)).Code)
+	require.Equal(t, 1, fakeOwner.saveCalls, "absent-owner REMOVE_BINDING must write retired directly without an intermediate retiring fsync")
+	record, err := srv.readOwnerRecord(subject.FromSandboxUID("absent-u"))
+	require.NoError(t, err)
+	require.NotNil(t, record)
+	require.Equal(t, "retired", record.Phase)
+}
+
+func TestActionsV2RelayRejectsUnregisteredOwnerWithoutTouchingDisk(t *testing.T) {
+	srv, _, _ := fastSandboxTestServer(t)
+	srv.SetActionsAPIVersion(actionhandler.APIVersionV2)
+	baseFactory := srv.policyFiles.newFile
+	diskOpens := 0
+	srv.policyFiles.newFile = func(path string) (vaultFileStore, error) {
+		diskOpens++
+		return baseFactory(path)
+	}
+
+	unregistered := actionsV2Owner("never-bound", "rt-1", "att-1", 1)
+	rec := doActionsV2Relay(t, srv, http.MethodGet, constants.ActionsV2PolicyRelayPathPrefix+"never-bound", unregistered, "")
+	require.Equal(t, http.StatusPreconditionFailed, rec.Code)
+	rec = doActionsV2Relay(t, srv, http.MethodGet, constants.ActionsV2VaultRelayPathPrefix+"never-bound", unregistered, "")
+	require.Equal(t, http.StatusPreconditionFailed, rec.Code)
+	require.Zero(t, diskOpens, "unregistered owner relay requests must fail fast in memory without constructing owner file stores")
+}
+
+func TestActionsV2RetiredOwnerTombstoneEvictionByCapAndTTL(t *testing.T) {
+	srv, _, _ := fastSandboxTestServer(t)
+	srv.SetActionsAPIVersion(actionhandler.APIVersionV2)
+	srv.policyFiles.newFile = func(path string) (vaultFileStore, error) {
+		return newDiskBackedFakeVaultFile(path), nil
+	}
+	srv.maxRetiredOwners = 2
+	srv.retiredOwnerTTL = time.Hour
+
+	base := time.Now()
+	retireSubject := func(uid string, offset time.Duration) actionhandler.Owner {
+		t.Helper()
+		owner := actionsV2Owner(uid, "rt-"+uid, "att-"+uid, 1)
+		require.Equal(t, http.StatusOK, doActionsV2(t, srv, actionsV2Body(t, actionhandler.OperationRemoveBinding, owner, nil)).Code)
+		subj := subject.FromSandboxUID(uid)
+		srv.retiredOwnerMu.Lock()
+		srv.retiredOwners[subj] = base.Add(offset)
+		srv.retiredOwnerMu.Unlock()
+		return owner
+	}
+
+	retireSubject("u1", 1*time.Minute)
+	retireSubject("u2", 2*time.Minute)
+	retireSubject("u3", 3*time.Minute)
+	// Keep one active owner and one retiring owner — neither may ever be evicted.
+	activeOwner := actionsV2Owner("active-u", "rt-act", "att-act", 1)
+	require.Equal(t, http.StatusOK, doActionsV2(t, srv, actionsV2Body(t, actionhandler.OperationSetBinding, activeOwner, vaultAllowPolicy())).Code)
+	retiringOwner := actionsV2Owner("retiring-u", "rt-ret", "att-ret", 1)
+	require.NoError(t, srv.writeOwnerRecord(subject.FromSandboxUID("retiring-u"), retiringOwner, "retiring"))
+
+	// Capacity prune (maxRetiredOwners=2): oldest u1 is evicted; u2, u3, active-u, retiring-u remain.
+	evicted := srv.pruneRetiredOwnerRecords(base.Add(10 * time.Minute))
+	require.Equal(t, 1, evicted)
+	require.NoFileExists(t, filepath.Join(srv.policyFiles.dir, "u1.json.owner"))
+	require.FileExists(t, filepath.Join(srv.policyFiles.dir, "u2.json.owner"))
+	require.FileExists(t, filepath.Join(srv.policyFiles.dir, "u3.json.owner"))
+	require.FileExists(t, filepath.Join(srv.policyFiles.dir, "active-u.json.owner"))
+	require.FileExists(t, filepath.Join(srv.policyFiles.dir, "retiring-u.json.owner"))
+	srv.policyFiles.mu.Lock()
+	_, u1Cached := srv.policyFiles.ownerFiles[subject.FromSandboxUID("u1")]
+	srv.policyFiles.mu.Unlock()
+	require.False(t, u1Cached, "evicted retired owner must also release cached ownerFiles entry")
+
+	// TTL prune while active-u is still live: both expired retired tombstones (u2, u3) are evicted.
+	evicted = srv.pruneRetiredOwnerRecords(base.Add(2 * time.Hour))
+	require.Equal(t, 2, evicted)
+	require.NoFileExists(t, filepath.Join(srv.policyFiles.dir, "u2.json.owner"))
+	require.NoFileExists(t, filepath.Join(srv.policyFiles.dir, "u3.json.owner"))
+	require.FileExists(t, filepath.Join(srv.policyFiles.dir, "active-u.json.owner"))
+	require.FileExists(t, filepath.Join(srv.policyFiles.dir, "retiring-u.json.owner"))
+
+	// Retire active-u and retiring-u; once zero active/retiring owners remain,
+	// TTL eviction still retains 1 newest .json.owner sentinel so validateOwnerDomain
+	// continues preventing accidental downgrade to Actions v1.
+	require.Equal(t, http.StatusOK, doActionsV2(t, srv, actionsV2Body(t, actionhandler.OperationRemoveBinding, activeOwner, nil)).Code)
+	require.NoError(t, srv.writeOwnerRecord(subject.FromSandboxUID("retiring-u"), retiringOwner, "retired"))
+	srv.retiredOwnerMu.Lock()
+	srv.retiredOwners[subject.FromSandboxUID("active-u")] = base.Add(3 * time.Hour)
+	srv.retiredOwners[subject.FromSandboxUID("retiring-u")] = base.Add(4 * time.Hour)
+	srv.retiredOwnerMu.Unlock()
+
+	evicted = srv.pruneRetiredOwnerRecords(base.Add(10 * time.Hour))
+	require.Equal(t, 1, evicted)
+	require.NoFileExists(t, filepath.Join(srv.policyFiles.dir, "active-u.json.owner"))
+	require.FileExists(t, filepath.Join(srv.policyFiles.dir, "retiring-u.json.owner"))
+	require.Error(t, validateOwnerDomain(srv.policyFiles.dir, constants.ActionsAPIVersion))
+}
+
+type diskBackedFakeVaultFile struct {
+	*fakeVaultFile
+}
+
+func newDiskBackedFakeVaultFile(path string) *diskBackedFakeVaultFile {
+	f := newFakeVaultFile(path)
+	if raw, err := os.ReadFile(path); err == nil {
+		f.data = raw
+		f.exists = true
+	}
+	return &diskBackedFakeVaultFile{fakeVaultFile: f}
+}
+
+func (f *diskBackedFakeVaultFile) SaveRaw(data []byte) (policy.FileMutationState, error) {
+	state, err := f.fakeVaultFile.SaveRaw(data)
+	if err == nil && state == policy.FileCommitted {
+		_ = os.WriteFile(f.path, data, 0o600)
+	}
+	return state, err
+}
+
+func (f *diskBackedFakeVaultFile) Delete() (policy.FileMutationState, error) {
+	state, err := f.fakeVaultFile.Delete()
+	if err == nil && (state == policy.FileCommitted || state == policy.FileUnchanged) {
+		_ = os.Remove(f.path)
+	}
+	return state, err
 }

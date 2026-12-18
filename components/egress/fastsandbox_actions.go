@@ -174,7 +174,7 @@ func (s *fastSandboxPolicyServer) handleActionsV2(w http.ResponseWriter, r *http
 	defer ownerLock.Unlock()
 	// Only SET/REMOVE re-persist an unconfirmed owner image before acting on
 	// it; every other operation fails closed like readOwnerRecord.
-	record, err := s.loadOwnerRecord(subj)
+	record, ownerStore, ownerSnap, err := s.loadOwnerRecordSnapshot(subj)
 	unconfirmed := s.ownerDurabilityUnconfirmed(subj)
 	if err == nil && unconfirmed && env.Operation != actionhandler.OperationSetBinding && env.Operation != actionhandler.OperationRemoveBinding {
 		err = fmt.Errorf("strict owner persistence is unconfirmed")
@@ -201,7 +201,7 @@ func (s *fastSandboxPolicyServer) handleActionsV2(w http.ResponseWriter, r *http
 		// A visible retired record left by an uncertain write must be
 		// confirmed before it is reported as successful retirement.
 		if unconfirmed {
-			if _, err := s.writeOwnerRecordWithExisting(subj, record, *env.Owner, "retired"); err != nil {
+			if _, err := s.writeOwnerRecordWithSnapshot(subj, record, ownerStore, ownerSnap, *env.Owner, "retired"); err != nil {
 				http.Error(w, err.Error(), http.StatusServiceUnavailable)
 				return
 			}
@@ -209,27 +209,31 @@ func (s *fastSandboxPolicyServer) handleActionsV2(w http.ResponseWriter, r *http
 		writeJSON(w, http.StatusOK, struct{}{})
 		return
 	}
-	written := record
-	if env.Operation == actionhandler.OperationSetBinding || env.Operation == actionhandler.OperationRemoveBinding {
-		phase := "active"
-		if env.Operation == actionhandler.OperationRemoveBinding {
-			phase = "retiring"
-		}
-		written, err = s.writeOwnerRecordWithExisting(subj, written, *env.Owner, phase)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
-			return
-		}
-	}
 	// An absent owner has no registered runtime to dispatch REMOVE to. Persist
-	// a terminal fence anyway, so a delayed initial SET cannot resurrect it.
+	// a terminal retired fence directly in one durable write so a delayed
+	// initial SET cannot resurrect it without paying a redundant retiring fsync.
 	if env.Operation == actionhandler.OperationRemoveBinding && record == nil {
-		if _, err := s.writeOwnerRecordWithExisting(subj, written, *env.Owner, "retired"); err != nil {
+		if _, err := s.writeOwnerRecordWithSnapshot(subj, nil, ownerStore, ownerSnap, *env.Owner, "retired"); err != nil {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
 		writeJSON(w, http.StatusOK, struct{}{})
 		return
+	}
+	written := record
+	wroteInitial := false
+	if env.Operation == actionhandler.OperationSetBinding || env.Operation == actionhandler.OperationRemoveBinding {
+		phase := "active"
+		if env.Operation == actionhandler.OperationRemoveBinding {
+			phase = "retiring"
+		}
+		prev := written
+		written, err = s.writeOwnerRecordWithSnapshot(subj, written, ownerStore, ownerSnap, *env.Owner, phase)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		wroteInitial = written != prev
 	}
 	if env.Operation == actionhandler.OperationRemoveBinding && record != nil && record.VaultContract != nil {
 		if err := s.retireWriterVault(subj, record); err != nil {
@@ -244,7 +248,11 @@ func (s *fastSandboxPolicyServer) handleActionsV2(w http.ResponseWriter, r *http
 		return
 	}
 	if env.Operation == actionhandler.OperationRemoveBinding {
-		if _, err := s.writeOwnerRecordWithExisting(subj, written, *env.Owner, "retired"); err != nil {
+		nextSnap := ownerSnap
+		if wroteInitial {
+			nextSnap = nil
+		}
+		if _, err := s.writeOwnerRecordWithSnapshot(subj, written, ownerStore, nextSnap, *env.Owner, "retired"); err != nil {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
@@ -387,16 +395,16 @@ func (s *fastSandboxPolicyServer) validateRelayOwner(w http.ResponseWriter, r *h
 		return false
 	}
 	subj := subject.FromSandboxUID(uid)
+	s.mu.RLock()
+	current, found := s.actionOwners[subj]
+	s.mu.RUnlock()
+	if !found || !current.Matches(owner) {
+		http.Error(w, "relay owner is not the current registered owner", http.StatusPreconditionFailed)
+		return false
+	}
 	record, recordErr := s.readOwnerRecord(subj)
 	if recordErr != nil || record == nil || record.Phase != "active" || !record.Owner.Matches(owner) {
 		http.Error(w, "strict owner is not active", http.StatusPreconditionFailed)
-		return false
-	}
-	s.mu.Lock()
-	current, found := s.actionOwners[subj]
-	s.mu.Unlock()
-	if !found || !current.Matches(owner) {
-		http.Error(w, "relay owner is not the current registered owner", http.StatusPreconditionFailed)
 		return false
 	}
 	return true
@@ -458,12 +466,30 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 	old, registered := s.reg.Fence(subj)
 	oldState, _ := s.reg.Get(subj)
 	if stale, ok := s.reg.Resolve(subject.SubjectKey{SourceIP: att.IP}); ok && stale != subj {
-		s.mu.Lock()
-		status, purgeErr := s.vaultPurgeStatusLocked(stale)
-		s.mu.Unlock()
+		var unlockStale func()
+		if s.subjectCommitStripe(stale) != s.subjectCommitStripe(subj) {
+			stripe := s.subjectCommitLock(stale)
+			stripe.RLock()
+			unlockStale = stripe.RUnlock
+		}
+		status, purgeErr := s.vaultPurgeStatus(stale)
+		if unlockStale != nil {
+			unlockStale()
+		}
 		if purgeErr != nil {
 			return status, fmt.Errorf("stale subject cleanup blocked: %w", purgeErr)
 		}
+	}
+	s.mu.RLock()
+	tokenSnapshot := s.rebinds[subj]
+	s.mu.RUnlock()
+	mightPurge := (tokenSnapshot != nil && (!tokenSnapshot.expectedNew.Matches(fence) || !tokenSnapshot.purged)) || (tokenSnapshot == nil && registered && !old.Matches(fence))
+	var (
+		precheckedPurgeStatus int
+		precheckedPurgeErr    error
+	)
+	if mightPurge {
+		precheckedPurgeStatus, precheckedPurgeErr = s.vaultPurgeStatus(subj)
 	}
 	s.mu.Lock()
 	// Waiting for an in-progress Vault commit may outlive the request too.
@@ -490,10 +516,13 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 	}
 	willPurge := (token != nil && (!token.expectedNew.Matches(fence) || !token.purged)) || (token == nil && registered && !old.Matches(fence))
 	if willPurge {
-		status, purgeErr := s.vaultPurgeStatusLocked(subj)
-		if purgeErr != nil {
+		if memStatus, memErr := s.vaultPurgeMemoryStatusLocked(subj); memErr != nil {
 			s.mu.Unlock()
-			return status, fmt.Errorf("subject rebind blocked: %w", purgeErr)
+			return memStatus, fmt.Errorf("subject rebind blocked: %w", memErr)
+		}
+		if mightPurge && precheckedPurgeErr != nil {
+			s.mu.Unlock()
+			return precheckedPurgeStatus, fmt.Errorf("subject rebind blocked: %w", precheckedPurgeErr)
 		}
 	}
 	// A null binding may omit attachment only for its own known identity.
@@ -532,31 +561,57 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 				return http.StatusInternalServerError, fmt.Errorf("superseded registration reset: %w", err)
 			}
 			s.reg.Unregister(subj)
+			purgeStatus, purgeErr := s.vaultPurgeStatus(subj)
 			s.mu.Lock()
 			// The registry has retired this fence even if the local purge fails.
 			s.recordSubjectIntentLocked(subj, token.old, true)
-			if err := s.dropSubjectStateLocked(subj); err != nil { // preserve this exact token through C publication
-				status := s.vaultPurgeFailureStatusLocked(subj)
-				s.mu.Unlock()
-				return status, fmt.Errorf("subject reset purge: %w", err)
+			if purgeErr == nil {
+				purgeStatus, purgeErr = s.vaultPurgeMemoryStatusLocked(subj)
 			}
+			if purgeErr != nil { // preserve this exact token through C publication
+				s.mu.Unlock()
+				return normalizePurgeFailureStatus(purgeStatus), fmt.Errorf("subject reset purge: %w", purgeErr)
+			}
+			sandboxID := s.detachSubjectMemoryStateLocked(subj)
 			token.needsReset = false
 			token.oldRemoved = true
 			token.purged = true
 			s.mu.Unlock()
+			s.purgeSubjectFiles(subj, sandboxID)
 		}
+		s.mu.RLock()
+		needPurge := !token.purged
+		s.mu.RUnlock()
+		var (
+			rebindPurgeStatus int
+			rebindPurgeErr    error
+		)
+		if needPurge {
+			rebindPurgeStatus, rebindPurgeErr = s.vaultPurgeStatus(subj)
+		}
+		var (
+			doFilePurge bool
+			sandboxID   string
+		)
 		s.mu.Lock()
 		if !token.purged {
-			if err := s.dropSubjectStateLocked(subj); err != nil {
-				status := s.vaultPurgeFailureStatusLocked(subj)
-				s.mu.Unlock()
-				return status, fmt.Errorf("subject rebind purge: %w", err)
+			if rebindPurgeErr == nil {
+				rebindPurgeStatus, rebindPurgeErr = s.vaultPurgeMemoryStatusLocked(subj)
 			}
+			if rebindPurgeErr != nil {
+				s.mu.Unlock()
+				return normalizePurgeFailureStatus(rebindPurgeStatus), fmt.Errorf("subject rebind purge: %w", rebindPurgeErr)
+			}
+			sandboxID = s.detachSubjectMemoryStateLocked(subj)
 			s.recordSubjectIntentLocked(subj, token.old, true)
 			token.purged = true
+			doFilePurge = true
 		}
 		removeOld := token.removeOld && !token.oldRemoved
 		s.mu.Unlock()
+		if doFilePurge {
+			s.purgeSubjectFiles(subj, sandboxID)
+		}
 		if removeOld {
 			nftCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 			err := s.nft.Remove(nftCtx, subj)
@@ -827,9 +882,9 @@ func (s *fastSandboxPolicyServer) applyRemoveBinding(env *actionhandler.Envelope
 		log.Infof("subject %s: stale REMOVE_BINDING ignored (fence mismatch)", subj)
 		return http.StatusOK, nil
 	}
-	s.mu.Lock()
-	purgeStatus, purgeErr := s.vaultPurgeStatusLocked(subj)
-	s.mu.Unlock()
+	rlock := s.rlockSubjectCommit(subj)
+	purgeStatus, purgeErr := s.vaultPurgeStatus(subj)
+	rlock()
 	if purgeErr != nil {
 		return purgeStatus, fmt.Errorf("binding removal blocked: %w", purgeErr)
 	}
@@ -850,6 +905,7 @@ func (s *fastSandboxPolicyServer) applyRemoveBinding(env *actionhandler.Envelope
 	// delete leaves the file fenced to the old identity; this acknowledgement
 	// does not promise automatic cleanup retry.
 	unlockCommit := s.lockSubjectCommit(subj)
+	purgeStatus, purgeErr = s.vaultPurgeStatus(subj)
 	s.mu.Lock()
 	if s.subjectDrain != nil {
 		// A pending rebind REMOVE may carry expectedNew while the actually
@@ -861,17 +917,21 @@ func (s *fastSandboxPolicyServer) applyRemoveBinding(env *actionhandler.Envelope
 			s.recordSubjectIntentLocked(subj, mirroredFence, true)
 		}
 	}
-	if err := s.dropSubjectStateLocked(subj); err != nil {
-		status := s.vaultPurgeFailureStatusLocked(subj)
+	if purgeErr == nil {
+		purgeStatus, purgeErr = s.vaultPurgeMemoryStatusLocked(subj)
+	}
+	if purgeErr != nil {
 		s.mu.Unlock()
 		unlockCommit()
-		return status, fmt.Errorf("terminal state purge: %w", err)
+		return normalizePurgeFailureStatus(purgeStatus), fmt.Errorf("terminal state purge: %w", purgeErr)
 	}
+	sandboxID := s.detachSubjectMemoryStateLocked(subj)
 	cleared := token != nil && s.rebinds[subj] == token
 	if cleared {
 		delete(s.rebinds, subj)
 	}
 	s.mu.Unlock()
+	s.purgeSubjectFiles(subj, sandboxID)
 	unlockCommit()
 	if cleared {
 		log.Infof("subject_rebind_cleared")

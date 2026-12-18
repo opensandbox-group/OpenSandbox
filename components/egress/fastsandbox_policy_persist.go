@@ -40,10 +40,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
@@ -55,6 +57,11 @@ type policyRecoveryState struct {
 	reason string
 }
 
+type cachedOwnerStore struct {
+	store      vaultFileStore
+	factoryPtr uintptr
+}
+
 // policyPersistence owns the per-subject policy files: <dir>/<sandboxUid>.json,
 // with lazily constructed, cached file stores. The file store seam is the
 // same vaultFileStore contract — one atomic-file abstraction serves both
@@ -62,10 +69,12 @@ type policyRecoveryState struct {
 type policyPersistence struct {
 	dir string
 	// newFile is injectable for tests; the default is the atomic file machinery.
-	newFile func(path string) (vaultFileStore, error)
+	newFile           func(path string) (vaultFileStore, error)
+	defaultNewFilePtr uintptr
 
-	mu    sync.Mutex
-	files map[subject.Subject]vaultFileStore
+	mu         sync.Mutex
+	files      map[subject.Subject]vaultFileStore
+	ownerFiles map[subject.Subject]cachedOwnerStore
 }
 
 // newPolicyPersistence prepares the policy directory (0700) and sweeps
@@ -74,11 +83,86 @@ func newPolicyPersistence(dir string) (*policyPersistence, error) {
 	if err := prepareStateDir(dir, "policy"); err != nil {
 		return nil, err
 	}
+	defaultFactory := func(path string) (vaultFileStore, error) { return policy.NewAtomicPolicyFile(path) }
 	return &policyPersistence{
-		dir:     dir,
-		newFile: func(path string) (vaultFileStore, error) { return policy.NewAtomicPolicyFile(path) },
-		files:   make(map[subject.Subject]vaultFileStore),
+		dir:               dir,
+		newFile:           defaultFactory,
+		defaultNewFilePtr: newFileFuncPtr(defaultFactory),
+		files:             make(map[subject.Subject]vaultFileStore),
+		ownerFiles:        make(map[subject.Subject]cachedOwnerStore),
 	}, nil
+}
+
+func (p *policyPersistence) isDefaultNewFile() bool {
+	return p != nil && p.defaultNewFilePtr != 0 && newFileFuncPtr(p.newFile) == p.defaultNewFilePtr
+}
+
+func (p *policyPersistence) openBundleForWrite(target string) (vaultFileStore, error) {
+	if p.isDefaultNewFile() {
+		return policy.NewAtomicBundleFile(target)
+	}
+	return p.newFile(target)
+}
+
+func (p *policyPersistence) removeBundleIfPresent(target string) (policy.FileMutationState, error) {
+	if p.isDefaultNewFile() {
+		if _, err := os.Lstat(target); errors.Is(err, fs.ErrNotExist) {
+			return policy.FileUnchanged, nil
+		}
+		bundle, err := policy.NewAtomicBundleFile(target)
+		if err != nil {
+			return policy.FileUnchanged, err
+		}
+		return bundle.Delete()
+	}
+	bundle, err := p.newFile(target)
+	if err != nil {
+		return policy.FileUnchanged, err
+	}
+	return bundle.Delete()
+}
+
+func (p *policyPersistence) ownerStoreFor(subj subject.Subject) (vaultFileStore, error) {
+	p.mu.Lock()
+	factory := p.newFile
+	ptr := newFileFuncPtr(factory)
+	if p.ownerFiles != nil {
+		if cached, ok := p.ownerFiles[subj]; ok && cached.factoryPtr == ptr {
+			p.mu.Unlock()
+			return cached.store, nil
+		}
+	}
+	path, err := p.pathFor(subj)
+	p.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	store, err := factory(filepath.Clean(path) + ".owner")
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	if p.ownerFiles == nil {
+		p.ownerFiles = make(map[subject.Subject]cachedOwnerStore)
+	}
+	if newFileFuncPtr(p.newFile) == ptr {
+		if existing, ok := p.ownerFiles[subj]; ok && existing.factoryPtr == ptr {
+			p.mu.Unlock()
+			return existing.store, nil
+		}
+		p.ownerFiles[subj] = cachedOwnerStore{store: store, factoryPtr: ptr}
+	}
+	p.mu.Unlock()
+	return store, nil
+}
+
+func (p *policyPersistence) evictOwnerStore(subj subject.Subject) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	delete(p.ownerFiles, subj)
+	p.mu.Unlock()
 }
 
 func (p *policyPersistence) pathFor(subj subject.Subject) (string, error) {
@@ -109,16 +193,30 @@ func (p *policyPersistence) storeFor(subj subject.Subject) (vaultFileStore, erro
 	return fs, nil
 }
 
-// purge removes the subject's file and evicts the cached store. An
-// already-absent file is a complete purge; an uncertain outcome is reported —
-// the leftover stays fenced out by its recorded runtime fence either way.
-// The seal marker (if any) goes with it.
+// purge durably removes the subject's file and evicts the cached store. Used
+// when the same runtime fence remains live (e.g. clearPolicyRecordLocked) so a
+// power loss cannot resurrect the removed policy.
 func (p *policyPersistence) purge(subj subject.Subject) error {
+	return p.purgeWithMode(subj, true)
+}
+
+// purgeNonDurable removes the subject's file without a directory-fsync barrier
+// for terminal teardown where the recorded fence already prevents resurrection.
+func (p *policyPersistence) purgeNonDurable(subj subject.Subject) error {
+	return p.purgeWithMode(subj, false)
+}
+
+func (p *policyPersistence) purgeWithMode(subj subject.Subject, durable bool) error {
 	fs, err := p.storeFor(subj)
 	if err != nil {
 		return err
 	}
-	state, err := fs.Delete()
+	var state policy.FileMutationState
+	if durable {
+		state, err = fs.Delete()
+	} else {
+		state, err = deleteFileNonDurable(fs)
+	}
 	if err == nil || state == policy.FileUnchanged {
 		p.mu.Lock()
 		delete(p.files, subj)
@@ -190,8 +288,12 @@ func (p *policyPersistence) reservesPath(path string) bool {
 // without it), so every assembled server carries a store.
 func (s *fastSandboxPolicyServer) SetPolicyFiles(pp *policyPersistence) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.policyFiles = pp
+	s.mu.Unlock()
+	s.retiredOwnerMu.Lock()
+	s.retiredOwnerSeed = false
+	s.retiredOwners = make(map[subject.Subject]time.Time)
+	s.retiredOwnerMu.Unlock()
 }
 
 // reservesStatePath reports whether a driver-provided snapshot path
@@ -212,10 +314,13 @@ func (s *fastSandboxPolicyServer) reservesStatePath(path string) bool {
 // cleanup). Best effort: a failed purge leaves a file that its recorded
 // fence keeps out of every later registration.
 func (s *fastSandboxPolicyServer) purgePolicyFile(subj subject.Subject) {
-	if s.policyFiles == nil {
+	s.mu.RLock()
+	pp := s.policyFiles
+	s.mu.RUnlock()
+	if pp == nil {
 		return
 	}
-	if err := s.policyFiles.purge(subj); err != nil {
+	if err := pp.purgeNonDurable(subj); err != nil {
 		log.Errorf("subject %s: policy file purge failed (leftover stays fenced out): %v", subj, err)
 	}
 }
@@ -385,30 +490,42 @@ func (s *fastSandboxPolicyServer) clearPolicyRecordLocked(subj subject.Subject) 
 // (fresh subject).
 func (s *fastSandboxPolicyServer) rehydratePolicyReload(subj subject.Subject, fence subject.Fencing) (seed *policy.NetworkPolicy, degraded bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if e := s.policies[subj]; e != nil {
 		if e.fence == fence {
+			s.mu.Unlock()
 			return nil, false
 		}
 		delete(s.policies, subj)
 	}
-	fs, err := s.policyFiles.storeFor(subj)
-	if err != nil {
-		s.degradePolicyReloadLocked(subj, fence, fmt.Sprintf("policy file store unavailable: %v", err))
+	pp := s.policyFiles
+	s.mu.Unlock()
+	if pp == nil {
+		return nil, false
+	}
+	degrade := func(reason string) (*policy.NetworkPolicy, bool) {
+		sealed := pp.isSealed(subj)
+		s.mu.Lock()
+		s.degradePolicyReloadWithSealLocked(subj, fence, reason, sealed)
+		s.mu.Unlock()
 		return policy.DefaultDenyPolicy(), true
+	}
+	fs, err := pp.storeFor(subj)
+	if err != nil {
+		return degrade(fmt.Sprintf("policy file store unavailable: %v", err))
 	}
 	snap, err := fs.Snapshot()
 	if err != nil {
-		s.degradePolicyReloadLocked(subj, fence, fmt.Sprintf("policy file unreadable: %v", err))
-		return policy.DefaultDenyPolicy(), true
+		return degrade(fmt.Sprintf("policy file unreadable: %v", err))
 	}
 	if !snap.Exists() {
 		// Fresh subject: the binding input seeds. A durable seal marker (an
 		// export that sealed a file-less subject) still gates the relay
-		// ops — the seed entry carries it (caller holds s.mu).
-		if s.policyFiles.isSealed(subj) {
+		// ops — the seed entry carries it.
+		if pp.isSealed(subj) {
+			s.mu.Lock()
 			s.policies[subj] = &policyEntry{fence: fence, sealed: true}
 			s.pendingPolicies[subj] = policy.DefaultDenyPolicy()
+			s.mu.Unlock()
 			log.Infof("subject %s: seal restored from marker (file-less subject)", subj)
 			return policy.DefaultDenyPolicy(), true
 		}
@@ -416,23 +533,15 @@ func (s *fastSandboxPolicyServer) rehydratePolicyReload(subj subject.Subject, fe
 	}
 	pf, body, decErr := policy.DecodePolicyFile(snap.Data())
 	if decErr != nil {
-		// Fail closed: the file may carry an acknowledged runtime change
-		// (e.g. a tightening) that this egress can no longer read — seeding
-		// the bootstrap input would silently undo it. Corrupt files are
-		// quarantined; newer-schema files stay for the newer writer. A
-		// relay PUT heals the subject.
 		if !errors.Is(decErr, policy.ErrUnsupportedPolicyFileVersion) {
 			if _, delErr := fs.Delete(); delErr != nil {
 				log.Errorf("subject %s: unreadable policy file quarantine failed (file left in place): %v", subj, delErr)
 			}
 		}
-		s.degradePolicyReloadLocked(subj, fence, fmt.Sprintf("policy file unusable (%v)", decErr))
-		return policy.DefaultDenyPolicy(), true
+		return degrade(fmt.Sprintf("policy file unusable (%v)", decErr))
 	}
 	recorded := subject.Fencing{RuntimeInstanceID: pf.Incarnation, AttachmentID: pf.AttachmentID}
 	if !recorded.Matches(fence) {
-		// Stale: discard durably. A failed purge is harmless — the recorded
-		// fence mismatches every later registration regardless.
 		if _, delErr := fs.Delete(); delErr != nil {
 			log.Warnf("subject %s: stale policy file purge failed (stays fenced out): %v", subj, delErr)
 		} else {
@@ -444,22 +553,19 @@ func (s *fastSandboxPolicyServer) rehydratePolicyReload(subj subject.Subject, fe
 	if parseErr != nil {
 		if _, delErr := fs.Delete(); delErr != nil {
 			log.Errorf("subject %s: unparseable policy file quarantine failed (file left in place): %v", subj, delErr)
-			s.degradePolicyReloadLocked(subj, fence, fmt.Sprintf("policy file quarantine failed: %v", delErr))
-			return policy.DefaultDenyPolicy(), true
+			return degrade(fmt.Sprintf("policy file quarantine failed: %v", delErr))
 		}
-		s.degradePolicyReloadLocked(subj, fence, fmt.Sprintf("policy file content rejected (%v)", parseErr))
-		return policy.DefaultDenyPolicy(), true
+		return degrade(fmt.Sprintf("policy file content rejected (%v)", parseErr))
 	}
 	entry := &policyEntry{revision: pf.Revision, fence: fence}
-	// A durable seal marker (export acked, teardown not yet delivered)
-	// restores the sealed entry across a restart: relay ops stay 409 until
-	// REMOVE_BINDING purges or an import unseals.
-	if s.policyFiles.isSealed(subj) {
+	if pp.isSealed(subj) {
 		entry.sealed = true
 		log.Infof("subject %s: policy seal restored from marker (exported bundle pending)", subj)
 	}
+	s.mu.Lock()
 	s.policies[subj] = entry
 	s.pendingPolicies[subj] = pol
+	s.mu.Unlock()
 	log.Infof("subject %s: policy reloaded from file (revision %d, incarnation %s); binding input superseded", subj, pf.Revision, pf.Incarnation)
 	return pol, false
 }
@@ -544,10 +650,11 @@ func (s *fastSandboxPolicyServer) applyBindingPolicyLocked(subj subject.Subject,
 // inside rehydratePolicyReload, before RegisterAndEnforce (same point as
 // the healthy reload).
 func (s *fastSandboxPolicyServer) degradePolicyReloadLocked(subj subject.Subject, fence subject.Fencing, reason string) {
-	entry := &policyEntry{fence: fence, degraded: reason}
-	if s.policyFiles.isSealed(subj) {
-		entry.sealed = true
-	}
+	s.degradePolicyReloadWithSealLocked(subj, fence, reason, s.policyFiles != nil && s.policyFiles.isSealed(subj))
+}
+
+func (s *fastSandboxPolicyServer) degradePolicyReloadWithSealLocked(subj subject.Subject, fence subject.Fencing, reason string, sealed bool) {
+	entry := &policyEntry{fence: fence, degraded: reason, sealed: sealed}
 	s.policies[subj] = entry
 	s.pendingPolicies[subj] = policy.DefaultDenyPolicy()
 	log.Warnf("subject %s: policy degraded fail-closed (%s); default-deny pending until a relay write heals it", subj, reason)
