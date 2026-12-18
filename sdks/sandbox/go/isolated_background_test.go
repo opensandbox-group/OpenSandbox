@@ -143,7 +143,7 @@ func TestIsolationRunBackground_ForegroundStreamFromOlderExecd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	run, err := session.RunBackground(ctx, "sleep 60")
-	require.ErrorIs(t, err, errUnexpectedEventStream)
+	require.ErrorIs(t, err, ErrUnexpectedEventStream)
 	require.True(t, strings.Contains(err.Error(), "does not support background runs"), err.Error())
 	require.True(t, run == nil, "RunBackground returned a handle for a foreground stream: %+v", run)
 	require.NoError(t, ctx.Err(), "RunBackground waited for the foreground stream to end")

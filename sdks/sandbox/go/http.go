@@ -209,8 +209,10 @@ func hasHeaderName(headers http.Header, name string) bool {
 	return ok
 }
 
-// errUnexpectedEventStream reports a JSON call that got an event stream back.
-var errUnexpectedEventStream = errors.New("expected a JSON response, got an event stream")
+// ErrUnexpectedEventStream is returned when a call that expects a JSON response
+// gets an event stream instead, for example from an execd too old to support
+// the request. The stream is closed without being read.
+var ErrUnexpectedEventStream = errors.New("opensandbox: expected a JSON response, got an event stream")
 
 // isEventStream reports whether a response is a server-sent event stream.
 func isEventStream(headers http.Header) bool {
@@ -475,9 +477,10 @@ func (c *Client) doRequestOnce(ctx context.Context, method, path string, body an
 
 	// A JSON call answered with an event stream reached a server that does not
 	// support it, such as an execd that predates isolated background runs and
-	// runs the code in the foreground. Reading on would wait for the stream to end.
+	// runs the code in the foreground. Reading on would wait for the stream to
+	// end; closing it instead also cancels that foreground run.
 	if result != nil && isEventStream(resp.Header) {
-		return fmt.Errorf("opensandbox: %s %s: %w (status %d)", method, path, errUnexpectedEventStream, resp.StatusCode)
+		return fmt.Errorf("%w: %s %s returned status %d", ErrUnexpectedEventStream, method, path, resp.StatusCode)
 	}
 
 	if capture != nil {
