@@ -335,11 +335,26 @@ class PersistedSnapshotService(SnapshotService):
                     restore_config=record.restore_config,
                 )
             except Exception as cleanup_exc:  # noqa: BLE001 - best effort
-                logger.warning(
-                    f"Failed to clean up orphaned runtime snapshot {record.id} "
-                    f"after persist failure: {cleanup_exc}",
-                    exc_info=True,
-                )
+                if (
+                    record.restore_config.fsb_snapshot_id
+                    and isinstance(cleanup_exc, HTTPException)
+                    and isinstance(cleanup_exc.detail, dict)
+                    and cleanup_exc.detail.get("code") == SnapshotErrorCodes.UNSUPPORTED_RUNTIME
+                ):
+                    # No row exists for recovery. Omit manifest metadata so the
+                    # old FastPath peer can clean up through the still-live CR.
+                    self._cleanup_runtime_artifact(
+                        record.id,
+                        record.restore_config.image,
+                        record.namespace,
+                        record.source_sandbox_id,
+                    )
+                else:
+                    logger.warning(
+                        f"Failed to clean up orphaned runtime snapshot {record.id} "
+                        f"after persist failure: {cleanup_exc}",
+                        exc_info=True,
+                    )
             raise
         self._retire_runtime_snapshot_cr(record)
         return record
@@ -849,7 +864,12 @@ class PersistedSnapshotService(SnapshotService):
                 current_record.source_sandbox_id,
                 restore_config=current_record.restore_config,
             )
-            if self._preserve_deleting_on_cleanup_failure and not cleaned:
+            # A late observation can see a retired CR. Keep the snapshot
+            # pair ID until the runtime confirms cleanup.
+            if not cleaned and (
+                self._preserve_deleting_on_cleanup_failure
+                or current_record.restore_config.fsb_snapshot_id
+            ):
                 return
             if self._claimable_deleting_record(current_record.id) is not None:
                 self._snapshot_repository.delete(current_record.id)
