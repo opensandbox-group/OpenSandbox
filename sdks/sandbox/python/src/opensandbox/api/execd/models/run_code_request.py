@@ -41,10 +41,14 @@ class RunCodeRequest:
             print(result)
             .
         context (CodeContext | Unset): Code execution context with session identifier
+        cancel_on_disconnect (bool | Unset): When true, cancel the foreground execution when the HTTP/SSE client
+            disconnects. Default false keeps foreground execution decoupled from client disconnects. Ignored for background-
+            command execution. Default: False.
     """
 
     code: str
     context: CodeContext | Unset = UNSET
+    cancel_on_disconnect: bool | Unset = False
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -53,6 +57,8 @@ class RunCodeRequest:
         context: dict[str, Any] | Unset = UNSET
         if not isinstance(self.context, Unset):
             context = self.context.to_dict()
+
+        cancel_on_disconnect = self.cancel_on_disconnect
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
@@ -63,6 +69,8 @@ class RunCodeRequest:
         )
         if context is not UNSET:
             field_dict["context"] = context
+        if cancel_on_disconnect is not UNSET:
+            field_dict["cancel_on_disconnect"] = cancel_on_disconnect
 
         return field_dict
 
@@ -80,9 +88,12 @@ class RunCodeRequest:
         else:
             context = CodeContext.from_dict(_context)
 
+        cancel_on_disconnect = d.pop("cancel_on_disconnect", UNSET)
+
         run_code_request = cls(
             code=code,
             context=context,
+            cancel_on_disconnect=cancel_on_disconnect,
         )
 
         run_code_request.additional_properties = d

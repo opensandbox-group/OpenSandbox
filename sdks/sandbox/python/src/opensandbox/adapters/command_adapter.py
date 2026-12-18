@@ -21,7 +21,6 @@ This adapter handles command execution within sandboxes, providing both
 synchronous and streaming execution modes with proper session management.
 """
 
-import asyncio
 import logging
 from datetime import timedelta
 
@@ -168,7 +167,6 @@ class CommandsAdapter(Commands):
         infer_exit_code: bool,
         failure_message: str,
         is_background: bool = False,
-        interrupt_on_cancel: bool = False,
     ) -> Execution:
         execution = Execution(
             id=None,
@@ -178,45 +176,28 @@ class CommandsAdapter(Commands):
         )
         client = await self._get_sse_client()
 
-        try:
-            async with client.stream("POST", url, json=json_body) as response:
-                if response.status_code != 200:
-                    await response.aread()
-                    logger.debug(
-                        f"{failure_message}. Status: {response.status_code}, Body: {response.text}"
-                    )
-                    raise build_api_exception_from_httpx(response, failure_message)
+        async with client.stream("POST", url, json=json_body) as response:
+            if response.status_code != 200:
+                await response.aread()
+                logger.debug(
+                    f"{failure_message}. Status: {response.status_code}, Body: {response.text}"
+                )
+                raise build_api_exception_from_httpx(response, failure_message)
 
-                dispatcher = ExecutionEventDispatcher(execution, handlers)
-                async for event in aiter_sse_events(response):
-                    event_node = _decode_sse_event_data(event.data)
-                    if event_node is None:
-                        continue
-                    await dispatcher.dispatch(event_node)
-                    # Foreground responses drain to EOF (no break below): older
-                    # servers may emit trailing output after the completion event.
-                    if is_background and event_node.type == "execution_complete":
-                        # Background commands are done once execution_complete
-                        # arrives; do not wait for the chunked terminator, which
-                        # older execd versions delay with a grace-period sleep and can
-                        # be lost if the connection is closed early (#1528).
-                        break
-        except asyncio.CancelledError:
-            # Release the SSE connection before the interrupt needs a pool slot.
-            if (
-                interrupt_on_cancel
-                and execution.id
-                and execution.complete is None
-                and execution.error is None
-            ):
-                try:
-                    await asyncio.wait_for(
-                        self.interrupt(execution.id),
-                        timeout=self.connection_config.request_timeout.total_seconds(),
-                    )
-                except Exception:
-                    logger.debug("Failed to interrupt cancelled command", exc_info=True)
-            raise
+            dispatcher = ExecutionEventDispatcher(execution, handlers)
+            async for event in aiter_sse_events(response):
+                event_node = _decode_sse_event_data(event.data)
+                if event_node is None:
+                    continue
+                await dispatcher.dispatch(event_node)
+                # Foreground responses drain to EOF (no break below): older
+                # servers may emit trailing output after the completion event.
+                if is_background and event_node.type == "execution_complete":
+                    # Background commands are done once execution_complete
+                    # arrives; do not wait for the chunked terminator, which
+                    # older execd versions delay with a grace-period sleep and can
+                    # be lost if the connection is closed early (#1528).
+                    break
 
         if infer_exit_code:
             execution.exit_code = _infer_foreground_exit_code(execution)
@@ -261,7 +242,6 @@ class CommandsAdapter(Commands):
                 infer_exit_code=not opts.background,
                 failure_message="Failed to run command",
                 is_background=opts.background,
-                interrupt_on_cancel=opts.interrupt_on_cancel and not opts.background,
             )
 
         except Exception as e:

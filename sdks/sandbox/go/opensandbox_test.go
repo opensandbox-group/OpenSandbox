@@ -2927,6 +2927,29 @@ func TestRunCommand_Background(t *testing.T) {
 	require.Len(t, events, 2)
 }
 
+func TestRunCommand_CancelOnDisconnect(t *testing.T) {
+	ssePayload := `{"type":"init","text":"cmd-cancel-123","timestamp":1000}` + "\n\n" +
+		`{"type":"execution_complete","timestamp":1001,"execution_time":0}` + "\n\n"
+
+	for _, optIn := range []bool{false, true} {
+		_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+			var req RunCommandRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			require.Equal(t, optIn, req.CancelOnDisconnect)
+
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(ssePayload))
+		})
+
+		err := client.RunCommand(context.Background(), RunCommandRequest{
+			Command:            "echo hi",
+			CancelOnDisconnect: optIn,
+		}, func(event StreamEvent) error { return nil })
+		require.NoError(t, err)
+	}
+}
+
 func TestCreateSandbox_WithNetworkPolicy(t *testing.T) {
 	_, client := newLifecycleServer(t, func(w http.ResponseWriter, r *http.Request) {
 		var req CreateSandboxRequest

@@ -314,9 +314,9 @@ class RunCommandOpts(BaseModel):
     background: bool = Field(
         default=False, description="Whether to run in background (detached)"
     )
-    interrupt_on_cancel: bool = Field(
+    cancel_on_disconnect: bool = Field(
         default=False,
-        description="Request an interrupt when the async task awaiting a foreground command is cancelled after receiving its ID. Ignored for background and synchronous calls.",
+        description="Cancel the foreground command when the HTTP/SSE client disconnects. Ignored when background is true.",
     )
     working_directory: str | None = Field(
         default=None,

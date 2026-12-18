@@ -86,6 +86,12 @@ public class RunCodeRequest
     /// </summary>
     [JsonPropertyName("context")]
     public required CodeContext Context { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether to cancel a foreground execution when the HTTP/SSE client disconnects.
+    /// </summary>
+    [JsonPropertyName("cancel_on_disconnect")]
+    public bool? CancelOnDisconnect { get; set; }
 }
 
 /// <summary>
@@ -114,6 +120,11 @@ public class RunCodeOptions
     /// Gets or sets the execution event handlers.
     /// </summary>
     public OpenSandbox.Models.ExecutionHandlers? Handlers { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether to cancel a foreground execution when the HTTP/SSE client disconnects.
+    /// </summary>
+    public bool CancelOnDisconnect { get; set; }
 }
 
 /// <summary>

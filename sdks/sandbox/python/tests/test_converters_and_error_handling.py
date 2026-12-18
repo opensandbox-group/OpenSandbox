@@ -483,6 +483,17 @@ def test_execution_converter_to_api_run_command_request() -> None:
     # background defaults to False in domain opts; when False we omit it from the API request.
     assert d2.get("background", UNSET) is UNSET
 
+    cancel_on_disconnect = ExecutionConverter.to_api_run_command_request(
+        "sleep 10", RunCommandOpts(cancel_on_disconnect=True)
+    ).to_dict()
+    assert cancel_on_disconnect["cancel_on_disconnect"] is True
+    assert (
+        "cancel_on_disconnect"
+        not in ExecutionConverter.to_api_run_command_request(
+            "x", RunCommandOpts()
+        ).to_dict()
+    )
+
     from datetime import timedelta
 
     api3 = ExecutionConverter.to_api_run_command_request(

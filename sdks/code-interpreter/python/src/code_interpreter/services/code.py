@@ -140,6 +140,7 @@ class Codes(Protocol):
         *,
         context: CodeContext,
         handlers: ExecutionHandlers | None = None,
+        cancel_on_disconnect: bool = False,
     ) -> Execution: ...
 
     @overload
@@ -149,6 +150,7 @@ class Codes(Protocol):
         *,
         language: str,
         handlers: ExecutionHandlers | None = None,
+        cancel_on_disconnect: bool = False,
     ) -> Execution: ...
 
     async def run(
@@ -158,6 +160,7 @@ class Codes(Protocol):
         language: str | None = None,
         context: CodeContext | None = None,
         handlers: ExecutionHandlers | None = None,
+        cancel_on_disconnect: bool = False,
     ) -> Execution:
         """
         Executes code within the specified context.
@@ -182,6 +185,7 @@ class Codes(Protocol):
                 provided, they must match.
             context: Execution context (language + optional id). If None, the default Python context is used.
             handlers: Optional streaming handlers for stdout/stderr/events.
+            cancel_on_disconnect: Cancel the foreground execution when the HTTP/SSE client disconnects.
 
         Returns:
             Execution with stdout, stderr, exit code, and execution metadata

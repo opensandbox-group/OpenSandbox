@@ -67,11 +67,12 @@ function toRunCommandRequest(command: string | string[], opts?: RunCommandOpts):
     throw new Error("uid is required when gid is provided");
   }
 
-  const body: ApiRunCommandRequest = {
+  const body = {
     ...(typeof command === "string" ? { command } : { argv: command }),
     cwd: opts?.workingDirectory,
     background: !!opts?.background,
-  };
+    ...(opts?.cancelOnDisconnect ? { cancel_on_disconnect: true } : {}),
+  } as ApiRunCommandRequest;
   if (opts?.timeoutSeconds != null) {
     body.timeout = toTimeoutMilliseconds(opts.timeoutSeconds);
   }

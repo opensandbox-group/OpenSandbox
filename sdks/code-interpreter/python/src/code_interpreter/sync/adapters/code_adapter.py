@@ -265,6 +265,7 @@ class CodesAdapterSync(CodesSync):
         language: str | None = None,
         context: CodeContextSync | None = None,
         handlers: ExecutionHandlersSync | None = None,
+        cancel_on_disconnect: bool = False,
     ) -> Execution:
         """
         Execute code within the specified context using SSE streaming (sync).
@@ -307,6 +308,7 @@ class CodesAdapterSync(CodesSync):
                     "language": context.language,
                     **({"id": context.id} if context.id else {}),
                 },
+                **({"cancel_on_disconnect": True} if cancel_on_disconnect else {}),
             }
 
             url = self._get_execd_url(self.RUN_CODE_PATH)

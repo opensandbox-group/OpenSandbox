@@ -114,10 +114,12 @@ class CodeContext private constructor(
  * @property code The source code to execute
  * @property context Execution context; defaults to a fresh Python context when
  *   omitted (the server creates/reuses a default session per language)
+ * @property cancelOnDisconnect Cancel a foreground execution when the HTTP/SSE client disconnects
  */
 class RunCodeRequest private constructor(
     val code: String,
     val context: CodeContext,
+    val cancelOnDisconnect: Boolean,
     val handlers: ExecutionHandlers?,
 ) {
     companion object {
@@ -128,6 +130,7 @@ class RunCodeRequest private constructor(
     class Builder {
         private var code: String? = null
         private var context: CodeContext = CodeContext.builder().build()
+        private var cancelOnDisconnect: Boolean = false
         private var handlers: ExecutionHandlers? = null
 
         fun code(code: String): Builder {
@@ -141,6 +144,11 @@ class RunCodeRequest private constructor(
             return this
         }
 
+        fun cancelOnDisconnect(cancelOnDisconnect: Boolean): Builder {
+            this.cancelOnDisconnect = cancelOnDisconnect
+            return this
+        }
+
         fun handlers(handlers: ExecutionHandlers?): Builder {
             this.handlers = handlers
             return this
@@ -151,6 +159,7 @@ class RunCodeRequest private constructor(
             return RunCodeRequest(
                 code = codeValue,
                 context = context,
+                cancelOnDisconnect = cancelOnDisconnect,
                 handlers = handlers,
             )
         }

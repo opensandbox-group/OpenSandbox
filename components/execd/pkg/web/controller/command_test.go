@@ -61,6 +61,18 @@ func TestBuildExecuteCommandRequestForwardsEnvsBackground(t *testing.T) {
 	require.True(t, reflect.DeepEqual(execReq.Envs, envs), "expected envs to be forwarded")
 }
 
+func TestBuildExecuteCommandRequestForwardsCancelOnDisconnect(t *testing.T) {
+	ctrl := &CodeInterpretingController{}
+	req := model.RunCommandRequest{Command: "echo hi", CancelOnDisconnect: true}
+
+	execReq := ctrl.buildExecuteCommandRequest(req)
+	require.True(t, execReq.CancelOnDisconnect)
+
+	req.Background = true
+	execReq = ctrl.buildExecuteCommandRequest(req)
+	require.False(t, execReq.CancelOnDisconnect, "background commands stay detached")
+}
+
 func setupCommandController(method, path string) (*CodeInterpretingController, *httptest.ResponseRecorder) {
 	ctx, w := newTestContext(method, path, nil)
 	ctrl := NewCodeInterpretingController(ctx)

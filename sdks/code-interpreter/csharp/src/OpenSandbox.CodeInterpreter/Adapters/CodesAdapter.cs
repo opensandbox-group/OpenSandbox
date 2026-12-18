@@ -229,7 +229,8 @@ internal sealed class CodesAdapter : ICodes, IExecdHealth
         var request = new RunCodeRequest
         {
             Code = code,
-            Context = context
+            Context = context,
+            CancelOnDisconnect = options?.CancelOnDisconnect == true ? true : null
         };
 
         var execution = new Execution();

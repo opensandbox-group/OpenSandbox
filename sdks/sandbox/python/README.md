@@ -349,11 +349,12 @@ result = await sandbox.commands.run(
 print(f"exit_code: {result.exit_code}")
 ```
 
-#### Cancelling a foreground command
+#### Cancelling a foreground command on disconnect
 
-Closing the output stream leaves the remote command running. Pass
-`RunCommandOpts(interrupt_on_cancel=True)` to ask the async SDK to interrupt
-a foreground command when its asyncio task is cancelled.
+By default, closing the output stream leaves the remote command running. Pass
+`RunCommandOpts(cancel_on_disconnect=True)` to have execd cancel a foreground
+command when the HTTP/SSE client disconnects. Background commands stay
+detached even when the option is set.
 
 ```python
 from datetime import timedelta
@@ -361,16 +362,13 @@ from opensandbox.models.execd import RunCommandOpts
 
 await sandbox.commands.run(
     "sleep 30",
-    opts=RunCommandOpts(interrupt_on_cancel=True, timeout=timedelta(seconds=45)),
+    opts=RunCommandOpts(cancel_on_disconnect=True, timeout=timedelta(seconds=45)),
 )
 ```
 
-The SDK uses the command ID from the `init` event to request
-`DELETE /command?id={id}` before a terminal event arrives. It waits up to
-`request_timeout` for the interrupt and propagates `asyncio.CancelledError`
-even if the interrupt fails. Set a command timeout to limit the process
-lifetime if cancellation precedes `init` or the network is unavailable.
-Synchronous calls and background commands are unaffected.
+The option is sent as `cancel_on_disconnect` in the execd request and requires
+an execd version that supports it; older servers ignore the field. Default
+behavior is unchanged when the option is omitted.
 
 ### 4. Comprehensive File Operations
 

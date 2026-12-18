@@ -282,6 +282,7 @@ class CodesAdapter(Codes):
         language: str | None = None,
         context: CodeContext | None = None,
         handlers: ExecutionHandlers | None = None,
+        cancel_on_disconnect: bool = False,
     ) -> Execution:
         """
         Executes code within the specified context using SSE streaming.
@@ -306,7 +307,9 @@ class CodesAdapter(Codes):
             # When context.id is omitted, execd will create/reuse a default session per language.
             if context is None:
                 context = CodeContext(language=language or SupportedLanguage.PYTHON)
-            api_request = CodeExecutionConverter.to_api_run_code_request(code, context)
+            api_request = CodeExecutionConverter.to_api_run_code_request(
+                code, context, cancel_on_disconnect=cancel_on_disconnect
+            )
 
             # Prepare URL
             url = self._get_execd_url(self.RUN_CODE_PATH)

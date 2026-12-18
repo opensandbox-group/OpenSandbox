@@ -15,6 +15,7 @@
 package runtime
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"time"
@@ -51,7 +52,14 @@ type ExecuteCodeRequest struct {
 	// into the launched shell argv so runtime audit events (Tetragon
 	// process_exec) can be correlated to the ingress request.
 	RequestID string `json:"request_id,omitempty"`
-	Hooks     ExecuteResultHook
+	// CancelOnDisconnect binds a foreground execution to RequestContext so a
+	// client disconnect cancels it. The default leaves execution detached.
+	CancelOnDisconnect bool `json:"cancel_on_disconnect,omitempty"`
+	// RequestContext is the caller's HTTP request context. It is only used
+	// when CancelOnDisconnect is true and the execution is foreground; it is
+	// not part of the wire schema.
+	RequestContext context.Context `json:"-"`
+	Hooks          ExecuteResultHook
 }
 
 // SetDefaultHooks installs stdout logging fallbacks for unset hooks.
