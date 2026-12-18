@@ -201,7 +201,11 @@ function sleep(milliseconds: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-/** A client-side buffer of clean, ready sandboxes. */
+/**
+ * A client-side buffer of clean, ready sandboxes.
+ * Forced shutdown skips the graceful drain, so a live sandbox already removed
+ * from the idle store may keep running until it expires or is deleted manually.
+ */
 export class SandboxPool {
   private readonly options: ResolvedPoolOptions;
   private manager?: SandboxManager;
