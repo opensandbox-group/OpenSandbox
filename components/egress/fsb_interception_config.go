@@ -32,6 +32,11 @@ var startupFSBInterceptionMode *fastSandboxInterceptionMode
 // preserve the original argv and child environment exactly.
 func resolveFastSandboxInterceptionMode(profile string) (fastSandboxInterceptionMode, error) {
 	var mode fastSandboxInterceptionMode
+	normalizedProfile, err := constants.ParseEgressProfile(profile)
+	if err != nil {
+		return mode, err
+	}
+	profile = normalizedProfile
 	raw, explicit := os.LookupEnv(constants.EnvFSBInterceptionMode)
 	mode.explicit = explicit
 	revision, revisionSet := os.LookupEnv(constants.EnvExperimentalRevisionRuntime)

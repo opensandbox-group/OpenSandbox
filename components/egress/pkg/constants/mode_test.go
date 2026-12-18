@@ -20,6 +20,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestParseEgressProfile(t *testing.T) {
+	for _, raw := range []string{"", "   ", "sidecar", " sidecar "} {
+		got, err := ParseEgressProfile(raw)
+		require.NoError(t, err)
+		require.Equal(t, ProfileSidecar, got)
+	}
+	got, err := ParseEgressProfile(" fast-sandbox ")
+	require.NoError(t, err)
+	require.Equal(t, ProfileFastSandbox, got)
+
+	for _, invalid := range []string{"fast_sandbox", "fastsandbox", "gateway", "unknown"} {
+		_, err := ParseEgressProfile(invalid)
+		require.Errorf(t, err, "profile %q must be rejected", invalid)
+	}
+}
+
 func TestParseEgressMode(t *testing.T) {
 	s, err := ParseEgressMode("")
 	require.NoError(t, err)

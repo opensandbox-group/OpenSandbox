@@ -50,7 +50,7 @@ type revisionQuarantine struct {
 }
 
 func newRevisionQuarantine() (*revisionQuarantine, error) {
-	if !constants.IsTruthy(os.Getenv(constants.EnvExperimentalRevisionRuntime)) || !constants.ModeUsesNft(parseMode()) {
+	if !constants.IsTruthy(os.Getenv(constants.EnvExperimentalRevisionRuntime)) || !constants.ModeUsesNft(os.Getenv(constants.EnvEgressMode)) {
 		return nil, nil
 	}
 	target, err := quarantine.PinNamespace()

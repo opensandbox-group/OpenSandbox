@@ -62,9 +62,12 @@ func main() {
 	// configured proxy without transparent mitmproxy (and, outside
 	// fast-sandbox, without dns+nft enforcement) fails startup instead of
 	// being silently ignored.
-	profile := strings.TrimSpace(os.Getenv(constants.EnvEgressProfile))
-	// Forward mode (OSEP-0030) is parsed strictly and dispatched before the
-	// legacy mode parsing below, which would fall back to dns-only.
+	profile, err := constants.ParseEgressProfile(os.Getenv(constants.EnvEgressProfile))
+	if err != nil {
+		log.Fatalf("invalid %s: %v", constants.EnvEgressProfile, err)
+	}
+	// Forward mode (OSEP-0030) is parsed strictly and dispatched before
+	// ParseEgressMode below.
 	rawMode := os.Getenv(constants.EnvEgressMode)
 	scanCfg, scanErr := scanConfigForStartup(profile, rawMode, os.LookupEnv)
 	if scanErr != nil {
@@ -92,6 +95,10 @@ func main() {
 	fsbMode, err := revisionRuntimeStartup(profile)
 	if err != nil {
 		log.Fatalf("invalid live revision runtime configuration: %v", err)
+	}
+	mode, err := parseMode()
+	if err != nil {
+		log.Fatalf("invalid %s: %v", constants.EnvEgressMode, err)
 	}
 	startupFSBInterceptionMode = &fsbMode
 	if fsbMode.deprecatedAlias {
@@ -170,7 +177,6 @@ func main() {
 
 	resolvPath := preferSnapshotFile(forwardSnapshotResolvPath, "/etc/resolv.conf")
 	allowIPs := allowIps()
-	mode := parseMode()
 	log.Infof("enforcement mode: %s", mode)
 
 	// upstreamSpec was already validated at startup; it scopes the infra nft
@@ -359,12 +365,6 @@ func containsAddr(addrs []netip.Addr, a netip.Addr) bool {
 	return false
 }
 
-func parseMode() string {
-	raw := os.Getenv(constants.EnvEgressMode)
-	normalized, err := constants.ParseEgressMode(raw)
-	if err != nil {
-		log.Warnf("invalid %s=%q: %v; falling back to %s", constants.EnvEgressMode, raw, err, constants.PolicyDnsOnly)
-		return constants.PolicyDnsOnly
-	}
-	return normalized
+func parseMode() (string, error) {
+	return constants.ParseEgressMode(os.Getenv(constants.EnvEgressMode))
 }
