@@ -22,13 +22,24 @@ from urllib.parse import quote
 
 import httpx
 
-from opensandbox._httpx import build_redirect_client_options
+from opensandbox._httpx import (
+    build_redirect_client_options,
+    non_closing_sync_transport,
+)
+from opensandbox.adapters.converter.credential_payload import (
+    dump_binding_mutation_set,
+    dump_bindings,
+    dump_credential_mutation_set,
+    dump_credentials,
+)
 from opensandbox.adapters.converter.exception_converter import ExceptionConverter
 from opensandbox.adapters.converter.response_handler import (
+    build_api_exception_from_httpx,
     handle_api_error,
     require_parsed,
 )
 from opensandbox.config.connection_sync import ConnectionConfigSync
+from opensandbox.exceptions import SandboxApiException
 from opensandbox.models.sandboxes import (
     Credential,
     CredentialBinding,
@@ -46,58 +57,6 @@ from opensandbox.models.sandboxes import (
 from opensandbox.sync.services.egress import EgressSync
 
 logger = logging.getLogger(__name__)
-
-
-def _dump_credentials(
-    items: list[Credential | dict[str, object]],
-) -> list[dict[str, object]]:
-    return [
-        Credential.model_validate(item).model_dump(by_alias=True, exclude_none=True)
-        for item in items
-    ]
-
-
-def _dump_bindings(
-    items: list[CredentialBinding | dict[str, object]],
-) -> list[dict[str, object]]:
-    return [
-        CredentialBinding.model_validate(item).model_dump(
-            by_alias=True, exclude_none=True
-        )
-        for item in items
-    ]
-
-
-def _dump_credential_mutations(
-    mutations: CredentialMutationSet | dict[str, object] | None,
-) -> dict[str, object] | None:
-    if mutations is None:
-        return None
-    parsed = CredentialMutationSet.model_validate(mutations)
-    out: dict[str, object] = {}
-    if parsed.add is not None:
-        out["add"] = _dump_credentials(parsed.add)
-    if parsed.replace is not None:
-        out["replace"] = _dump_credentials(parsed.replace)
-    if parsed.delete is not None:
-        out["delete"] = list(parsed.delete)
-    return out
-
-
-def _dump_binding_mutations(
-    mutations: CredentialBindingMutationSet | dict[str, object] | None,
-) -> dict[str, object] | None:
-    if mutations is None:
-        return None
-    parsed = CredentialBindingMutationSet.model_validate(mutations)
-    out: dict[str, object] = {}
-    if parsed.add is not None:
-        out["add"] = _dump_bindings(parsed.add)
-    if parsed.replace is not None:
-        out["replace"] = _dump_bindings(parsed.replace)
-    if parsed.delete is not None:
-        out["delete"] = list(parsed.delete)
-    return out
 
 
 class EgressAdapterSync(EgressSync):
@@ -124,10 +83,14 @@ class EgressAdapterSync(EgressSync):
             base_url=base_url,
             headers=headers,
             timeout=timeout,
-            transport=self.connection_config.transport,
+            transport=non_closing_sync_transport(self.connection_config.transport),
             **build_redirect_client_options(self.connection_config, base_url),
         )
         self._client.set_httpx_client(self._httpx_client)
+
+    def close(self) -> None:
+        """Close the adapter-owned HTTP client without closing shared transport."""
+        self._httpx_client.close()
 
     def _request_json(
         self,
@@ -138,9 +101,9 @@ class EgressAdapterSync(EgressSync):
         json_body: object | None = None,
     ) -> object:
         response = self._httpx_client.request(method, path, json=json_body)
-        if response.status_code >= 400:
+        if response.status_code < 200 or response.status_code >= 300:
             logger.debug(f"{operation} failed with HTTP {response.status_code}")
-            response.raise_for_status()
+            raise build_api_exception_from_httpx(response, operation)
         if response.status_code == 204 or not response.content:
             return None
         return response.json()
@@ -153,8 +116,8 @@ class EgressAdapterSync(EgressSync):
     ) -> CredentialVaultState:
         try:
             body = {
-                "credentials": _dump_credentials(credentials),
-                "bindings": _dump_bindings(bindings),
+                "credentials": dump_credentials(credentials),
+                "bindings": dump_bindings(bindings),
             }
             payload = self._request_json(
                 "POST",
@@ -196,10 +159,10 @@ class EgressAdapterSync(EgressSync):
             body: dict[str, object] = {}
             if expected_revision is not None:
                 body["expectedRevision"] = expected_revision
-            credential_mutations = _dump_credential_mutations(credentials)
+            credential_mutations = dump_credential_mutation_set(credentials)
             if credential_mutations is not None:
                 body["credentials"] = credential_mutations
-            binding_mutations = _dump_binding_mutations(bindings)
+            binding_mutations = dump_binding_mutation_set(bindings)
             if binding_mutations is not None:
                 body["bindings"] = binding_mutations
             payload = self._request_json(
@@ -308,7 +271,10 @@ class EgressAdapterSync(EgressSync):
             )
             policy = parsed.policy
             if isinstance(policy, Unset):
-                raise ValueError("Egress policy response missing policy payload")
+                raise SandboxApiException(
+                    "Egress policy response missing policy payload",
+                    status_code=int(response_obj.status_code),
+                )
             if not isinstance(policy, ApiNetworkPolicy):
                 raise TypeError(f"Expected NetworkPolicy, got {type(policy).__name__}")
             return NetworkPolicy.model_validate(policy.to_dict())

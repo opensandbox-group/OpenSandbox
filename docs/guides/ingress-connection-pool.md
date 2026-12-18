@@ -1,72 +1,34 @@
 ---
 title: Ingress HTTP Connection Pool
-description: Size each ingress replica's upstream idle connection pool for workloads that make frequent short HTTP requests to many sandboxes.
+description: Tune upstream idle HTTP connection pools on Ingress Gateway replicas for high-concurrency short-request workloads.
 ---
 
-# Ingress HTTP connection pool
+# Ingress HTTP Connection Pool
 
-Each ingress replica shares one upstream HTTP connection pool across sandbox requests. The defaults keep up to 100 idle connections in total, up to 2 per upstream host, for at most 90 seconds of idle time.
+Each `opensandbox-ingress-gateway` replica shares one upstream HTTP connection pool across proxied sandbox HTTP, SSE, and gRPC requests (WebSocket upgrades use a separate transport). By default, each replica retains up to **1024** total idle connections and up to **128** per upstream sandbox endpoint for **90s**.
 
-When one replica frequently polls more distinct upstream hosts than the total idle limit, connections can be evicted before their next request and opened again. This can increase TCP connection attempts, TIME_WAIT sockets, and node conntrack usage. Size the pool for the distinct upstream hosts and request concurrency handled by each replica; sandbox count alone does not establish whether tuning is needed.
+When each gateway replica frequently polls more distinct sandbox endpoints than `maxIdleConns`, idle connections are evicted and re-dialed — increasing upstream connect latency, `TIME_WAIT` sockets, and node `conntrack` table usage. Size the pool according to the **active distinct upstreams and per-upstream concurrency handled by each gateway replica** (remember that larger pools consume more file descriptors and memory per replica, and idle timeouts never cut active in-flight SSE streams).
 
-## Configure the pool
+## Helm and Flag Configuration
 
-The ingress binary accepts these nonnegative values:
-
-| Flag | Default | Meaning of zero |
-|---|---|---|
-| `--http-max-idle-conns` | `100` | No total idle connection limit |
-| `--http-max-idle-conns-per-host` | `2` | Use Go's default of 2 idle connections per upstream host |
-| `--http-idle-conn-timeout` | `90s` | No idle expiration |
-
-Negative values are rejected at startup. The timeout uses Go duration syntax, such as `30s`, `2m`, or `0s`.
-
-The chart's default `release-1.3.0-rc.2` image does not support these flags. Default-valued arguments are omitted so existing default installations keep working. To tune the pool, select an ingress image built from a revision that includes the connection-pool flags; replace `YOUR_COMPATIBLE_IMAGE_TAG` below with that image's tag.
-
-For the standalone `ingress-gateway` Helm chart, set:
+Configure `gateway.httpConnectionPool` on the standalone `ingress-gateway` chart (or nest under `ingress-gateway.gateway.httpConnectionPool` in the `opensandbox` umbrella chart):
 
 ```yaml
 gateway:
-  image:
-    tag: YOUR_COMPATIBLE_IMAGE_TAG
   httpConnectionPool:
     maxIdleConns: 2048
     maxIdleConnsPerHost: 4
     idleConnTimeout: "90s"
 ```
 
-For the `opensandbox` umbrella chart, nest the same values under the subchart name:
+| Helm Value (`gateway.httpConnectionPool.*`) | CLI Flag | Default | Zero (`0` / `"0s"`) Behavior |
+|---|---|---|---|
+| `maxIdleConns` | `--http-max-idle-conns` | `1024` | Unlimited total idle connections |
+| `maxIdleConnsPerHost` | `--http-max-idle-conns-per-host` | `128` | Uses Go `net/http` default (`2` per host) |
+| `idleConnTimeout` | `--http-idle-conn-timeout` | `"90s"` | No idle expiration (Go duration syntax, e.g., `"30s"`, `"2m"`) |
 
-```yaml
-ingress-gateway:
-  enabled: true
-  gateway:
-    image:
-      tag: YOUR_COMPATIBLE_IMAGE_TAG
-    httpConnectionPool:
-      maxIdleConns: 2048
-      maxIdleConnsPerHost: 4
-      idleConnTimeout: "90s"
-```
+Negative values fail gateway startup.
 
-This example targets a many-upstream polling workload; choose capacities for the upstream hosts and request concurrency handled by each replica. Each argument is emitted only when its value differs from the declared default; explicit zero values are passed through by both charts. With no overrides, existing default capacities and idle expiration are preserved.
+## Verify Connection Reuse
 
-## Scope and resource cost
-
-The settings apply to the upstream HTTP pool, including SSE requests, regardless of whether connection observation is enabled. Idle expiration only applies after a connection becomes idle; it does not impose a lifetime on an active SSE stream. WebSocket connections use their existing separate transport.
-
-A larger idle pool retains more sockets, file descriptors, and memory per replica. It can reduce repeated connections for short request/response traffic, but long-running SSE and WebSocket traffic does not have the same idle-pool churn. Keep a finite capacity unless the deployment has a deliberate resource budget for unlimited idle connections.
-
-## Verify the effect
-
-Compare the count rate from the `ingress.upstream.connect.duration` histogram with the rate of `ingress.http.request.count`, selecting `proxy_type="http"` and summing across outcomes, before and after tuning under the same request pattern. Also monitor open file descriptors, TIME_WAIT sockets, and node conntrack usage. A local multi-upstream connection-count benchmark demonstrates reuse; cluster latency and conntrack improvements require measurements on the target workload.
-
-To reproduce the local benchmark from `components/ingress`, run:
-
-```sh
-go test ./pkg/proxy -run '^$' -bench '^BenchmarkHTTPConnectionPool$' -benchtime=10x -benchmem -count=1
-```
-
-Each benchmark iteration requests every upstream once. Compare `new-conns/req` across the default and enlarged capacities; `ns/op`, bytes, and allocations are reported per full round, not per request.
-
-See [Ingress architecture](/architecture/network/ingress) for routing behavior and [Telemetry](/guides/telemetry#ingress-gateway) for the metric reference.
+Compare the rate of new upstream TCP dials (`ingress.upstream.connect.duration` count) against total HTTP requests (`ingress.http.request.count{proxy_type="http"}`) before and after tuning, alongside replica open file descriptors, `TIME_WAIT` sockets, and node `conntrack` utilization. See [Ingress Architecture](/architecture/network/ingress) and [Telemetry](/guides/telemetry#ingress-gateway).

@@ -807,6 +807,19 @@ func ComputeDeltas(before, after *PromSnapshot) map[string]float64 {
 		deltas["egress_policy_denied_total"] = v
 	}
 
+	// 5. Experimental L1 soft memory reclamation metrics (fast-sandbox#341 / #344 / #458).
+	addCounterWithLabelBreakdown(deltas, beforeMS, afterMS, "fast_sandbox_soft_memory_reclaimed_bytes_total", "method")
+	addCounterWithMultiLabelBreakdown(deltas, beforeMS, afterMS, "fast_sandbox_soft_memory_reclaim_oom_events_total", []string{"scope", "reclaim_state"})
+	addHistogramDeltaByLabel(deltas, beforeMS, afterMS, "fast_sandbox_soft_memory_reclaim_balloon_api_duration_seconds", "operation")
+	if len(afterMS.Samples["fast_sandbox_soft_memory_reclaim_balloon_inflated_mib"]) > 0 {
+		deltas["fast_sandbox_soft_memory_reclaim_balloon_inflated_mib"] = afterMS.Sum("fast_sandbox_soft_memory_reclaim_balloon_inflated_mib", nil)
+	}
+	for state, val := range afterMS.SumByLabel("fast_sandbox_soft_memory_reclaim_sandboxes", "state") {
+		if state != "" {
+			deltas[fmt.Sprintf("fast_sandbox_soft_memory_reclaim_sandboxes{state=%q}", state)] = val
+		}
+	}
+
 	return deltas
 }
 

@@ -530,10 +530,18 @@ func (s *pauseResumeSuite) runMatrixCase(
 	}
 
 	// Mode-specific pre-resume action.
-	// On FSEP-0007, Pause returns once the checkpoint is locally consumable (runtime.state=Publishing)
-	// while the remote OCI upload continues in the background. Both cache-evicted and cross-node
-	// modes discard or isolate the source node's local state, so wait until the upload finishes.
-	if (mode == "cache-evicted" || mode == "cross-node") && hooks.PublishWaiter != nil {
+	// On FSEP-0007 / provisional checkpoints, Pause returns once the checkpoint is locally consumable
+	// (runtime.state=Publishing) while background pack, reaper, and remote OCI upload continue.
+	// warm-settled requires PublishWaiter and waits until Published so same-node Resume measures pure
+	// warm restore without colliding with background pack/reaper; cache-evicted and cross-node wait
+	// because they discard or isolate the source node's local state.
+	if mode == "warm-settled" && hooks.PublishWaiter == nil {
+		err := fmt.Errorf("warm-settled mode requires PublishWaiter hook (in-cluster collector unavailable)")
+		caseRes.Error = err.Error()
+		samples = append(samples, newOperationSample("pause_publish_wait_"+mode, cRes.SandboxID, 0, "", err))
+		return caseRes, samples, err
+	}
+	if (mode == "warm-settled" || mode == "cache-evicted" || mode == "cross-node") && hooks.PublishWaiter != nil {
 		pubCtx, pubCancel := context.WithTimeout(ctx, defaultPauseTimeout)
 		pubErr := hooks.PublishWaiter.WaitSandboxPublished(pubCtx, cRes.SandboxID, pollInterval)
 		pubCancel()
@@ -588,10 +596,11 @@ func (s *pauseResumeSuite) runMatrixCase(
 		return caseRes, samples, err
 	}
 
-	// Verify node placement for cross-node mode.
+	// Verify node placement for cross-node and warm-settled modes.
 	afterNode, _ := client.GetSandboxNode(ctx, cRes.SandboxID)
 	caseRes.AfterNode = afterNode
-	if mode == "cross-node" {
+	switch mode {
+	case "cross-node":
 		if beforeNode == "" || afterNode == "" || beforeNode == afterNode {
 			err := fmt.Errorf("cross-node placement assertion failed: before_node=%q after_node=%q", beforeNode, afterNode)
 			caseRes.Error = err.Error()
@@ -599,6 +608,15 @@ func (s *pauseResumeSuite) runMatrixCase(
 			return caseRes, samples, err
 		}
 		caseRes.CrossNodeVerified = true
+	case "warm-settled":
+		// Published checkpoints drop hard source-Fastlet affinity to soft affinity; fail the case if
+		// placement is unresolved or drifted to another node so remote restores do not skew warm timings.
+		if beforeNode == "" || afterNode == "" || beforeNode != afterNode {
+			err := fmt.Errorf("warm-settled same-node placement assertion failed: before_node=%q after_node=%q", beforeNode, afterNode)
+			caseRes.Error = err.Error()
+			samples = append(samples, newOperationSample("resume_"+mode, cRes.SandboxID, caseRes.ResumeFirstPingMs, "", err))
+			return caseRes, samples, err
+		}
 	}
 
 	// Verify disk marker integrity and live in-memory process continuity.

@@ -26,7 +26,10 @@ from datetime import timedelta
 
 import httpx
 
-from opensandbox._httpx import build_async_redirect_client_options
+from opensandbox._httpx import (
+    build_async_redirect_client_options,
+    non_closing_async_transport,
+)
 from opensandbox.adapters.converter.command_execution import (
     build_run_command_request_body as _build_run_command_request_body,
 )
@@ -124,7 +127,7 @@ class CommandsAdapter(Commands):
             base_url=base_url,
             headers=headers,
             timeout=timeout,
-            transport=self.connection_config.transport,
+            transport=non_closing_async_transport(self.connection_config.transport),
             **build_async_redirect_client_options(self.connection_config, base_url),
         )
         self._client.set_async_httpx_client(self._httpx_client)
@@ -141,9 +144,18 @@ class CommandsAdapter(Commands):
         self._sse_client = httpx.AsyncClient(
             headers=sse_headers,
             timeout=sse_timeout(timeout_seconds),
-            transport=streaming_transport(self.connection_config.transport),
+            transport=non_closing_async_transport(
+                streaming_transport(self.connection_config.transport)
+            ),
             **build_async_redirect_client_options(self.connection_config, base_url),
         )
+
+    async def aclose(self) -> None:
+        """Close adapter-owned HTTP and SSE clients without closing shared transport."""
+        try:
+            await self._httpx_client.aclose()
+        finally:
+            await self._sse_client.aclose()
 
     async def _get_client(self):
         """Return the client for execd API."""
@@ -369,15 +381,17 @@ class CommandsAdapter(Commands):
         if not (command and command.strip()):
             raise InvalidArgumentException("command cannot be empty")
 
+        from urllib.parse import quote
+
         timeout_ms = _resolve_run_in_session_timeout(timeout)
         body = _build_run_in_session_request_body(
             command, working_directory, timeout_ms
         )
         url = self._get_execd_url(
-            self.RUN_IN_SESSION_PATH.format(session_id=session_id)
+            self.RUN_IN_SESSION_PATH.format(session_id=quote(session_id, safe=""))
         )
         try:
-            return await self._execute_streaming_request(
+            execution = await self._execute_streaming_request(
                 url=url,
                 json_body=body.to_dict(),
                 handlers=handlers,
@@ -386,6 +400,8 @@ class CommandsAdapter(Commands):
             )
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
+        require_command_terminal(execution)
+        return execution
 
     async def delete_session(self, session_id: str) -> None:
         if not (session_id and session_id.strip()):

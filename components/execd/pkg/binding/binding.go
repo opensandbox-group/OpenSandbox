@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"maps"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -50,6 +51,14 @@ type RuntimeBinding struct {
 	// TelemetryAttrs are extra observability attributes (tenant, plan, ...)
 	// attached to metrics alongside sandbox_id/generation.
 	TelemetryAttrs map[string]string
+
+	// CABundlePath points to the combined system+custom CA bundle published by
+	// /internal/init (empty when no custom CAs are active).
+	CABundlePath string
+	// CAExtraPath points to the custom-only CA bundle (used for NODE_EXTRA_CA_CERTS).
+	CAExtraPath string
+	// CAFingerprints holds lowercase SHA-256 hex fingerprints of active custom CAs.
+	CAFingerprints []string
 }
 
 // Snapshot identifies one publication of a runtime binding, including a
@@ -64,6 +73,13 @@ type Snapshot struct {
 type allocation struct{ _ byte }
 
 var current atomic.Pointer[Snapshot]
+
+var (
+	changedMu sync.Mutex
+	// changed is made by the first caller of Changed and closed by the next
+	// apply, so applying a binding that nobody waits for makes no channel.
+	changed chan struct{}
+)
 
 // CurrentSnapshot returns the binding and both identities from one load.
 func CurrentSnapshot() *Snapshot {
@@ -92,6 +108,31 @@ func (s *Snapshot) TelemetryRevision() uint64 {
 		return 0
 	}
 	return s.telemetryRevision
+}
+
+// SameAccess reports whether a request admitted under s may go on under other:
+// other is s, or a renewal of the same allocation with the same access token.
+func (s *Snapshot) SameAccess(other *Snapshot) bool {
+	if s == other {
+		return true
+	}
+	if !s.SameAllocation(other) {
+		return false
+	}
+	initial, current := s.Binding(), other.Binding()
+	return initial != nil && current != nil &&
+		initial.HasAccessToken == current.HasAccessToken && initial.AccessTokenHash == current.AccessTokenHash
+}
+
+// Changed returns a channel that is closed when the next binding is applied.
+// Take it before reading the binding, so that no change is missed.
+func Changed() <-chan struct{} {
+	changedMu.Lock()
+	defer changedMu.Unlock()
+	if changed == nil {
+		changed = make(chan struct{})
+	}
+	return changed
 }
 
 // Current returns the active binding, or nil before the first /internal/init.
@@ -126,6 +167,12 @@ func apply(b *RuntimeBinding, preserveRuntime bool) *RuntimeBinding {
 			}
 		}
 		if current.CompareAndSwap(previous, next) {
+			changedMu.Lock()
+			if changed != nil {
+				close(changed)
+				changed = nil
+			}
+			changedMu.Unlock()
 			return old
 		}
 	}

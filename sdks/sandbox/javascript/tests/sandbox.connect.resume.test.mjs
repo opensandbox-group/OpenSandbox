@@ -32,8 +32,8 @@ function createAdapterFactory() {
         headers: { "x-port": String(port) },
       };
     },
-    async resumeSandbox(sandboxId) {
-      calls.push({ method: "resumeSandbox", args: [sandboxId] });
+    async resumeSandbox(...args) {
+      calls.push({ method: "resumeSandbox", args });
     },
     async getSandbox() {
       throw new Error("not implemented");
@@ -137,4 +137,8 @@ test("Sandbox.resume refreshes endpoints through connect after resuming lifecycl
       ["sbx-2", DEFAULT_EGRESS_PORT],
     ],
   );
+
+  calls.length = 0;
+  await sandbox.resume({ skipHealthCheck: true, timeoutSeconds: 120 });
+  assert.deepEqual(calls[0].args, ["sbx-2", undefined, 120]);
 });

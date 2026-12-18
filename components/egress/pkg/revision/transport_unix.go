@@ -31,6 +31,7 @@ import (
 )
 
 const maxIPCResponseBytes = 4096
+const interceptionModePath = "/v1/revisions/interception-mode"
 
 var (
 	ErrInvalidTransport         = errors.New("invalid revision IPC input")
@@ -83,11 +84,21 @@ func decodeStrictObject(data []byte, fields map[string]func(*json.Decoder) error
 	return nil
 }
 
-func decodeIPCResponse(data []byte) (*ipcResponse, error) {
+func decodeIPCResponse(data []byte, modeReceipt bool) (*ipcResponse, error) {
 	var raw json.RawMessage
-	if err := decodeStrictObject(data, map[string]func(*json.Decoder) error{
+	fields := map[string]func(*json.Decoder) error{
 		"revision": func(decoder *json.Decoder) error { return decoder.Decode(&raw) },
-	}); err != nil {
+	}
+	if modeReceipt {
+		fields["interceptionMode"] = func(decoder *json.Decoder) error {
+			var mode string
+			if err := decoder.Decode(&mode); err != nil || mode != "credential-bound" {
+				return ErrInvalidTransportResponse
+			}
+			return nil
+		}
+	}
+	if err := decodeStrictObject(data, fields); err != nil {
 		return nil, err
 	}
 	response := &ipcResponse{}
@@ -211,6 +222,22 @@ func (t *UnixTransport) Readback(ctx context.Context) (*Identity, error) {
 	return response.Revision, nil
 }
 
+// ConfirmLiveAdmission verifies that the live TLS admission receiver published the
+// exact expected revision. An ordinary active-revision receipt cannot establish this.
+func (t *UnixTransport) ConfirmLiveAdmission(ctx context.Context, expected Identity) error {
+	if !validIPCIdentity(expected) {
+		return ErrInvalidTransport
+	}
+	response, err := t.do(ctx, http.MethodGet, interceptionModePath, nil)
+	if err != nil {
+		return err
+	}
+	if response.Revision == nil || *response.Revision != expected {
+		return ErrInvalidTransportResponse
+	}
+	return nil
+}
+
 func (t *UnixTransport) command(ctx context.Context, method, path string, value any) (Identity, error) {
 	var revision Identity
 	switch typed := value.(type) {
@@ -274,5 +301,5 @@ func (t *UnixTransport) do(ctx context.Context, method, path string, value any) 
 	if err != nil || len(data) > maxIPCResponseBytes {
 		return nil, ErrInvalidTransportResponse
 	}
-	return decodeIPCResponse(data)
+	return decodeIPCResponse(data, path == interceptionModePath)
 }

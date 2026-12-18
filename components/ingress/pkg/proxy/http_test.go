@@ -20,10 +20,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/alibaba/opensandbox/ingress/pkg/sandbox"
 	"github.com/stretchr/testify/assert"
@@ -94,60 +92,56 @@ func httpProxyWithHeaderMode(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	proxy := NewProxy(ctx, provider, ModeHeader, nil, nil, nil)
+	proxy := NewProxy(provider, ModeHeader, nil, nil, nil)
+	proxyServer := httptest.NewServer(proxy)
+	defer proxyServer.Close()
 
-	mux := http.NewServeMux()
-	mux.Handle("/", proxy)
-	port, err := findAvailablePort()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, proxyServer.URL+"/hello", nil)
 	assert.Nil(t, err)
-
-	go func() {
-		assert.NoError(t, http.ListenAndServe(":"+strconv.Itoa(port), mux))
-	}()
-
-	time.Sleep(2 * time.Second)
-
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%v/hello", port), nil)
-	assert.Nil(t, err)
-	response, err := http.DefaultClient.Do(request)
+	response, err := proxyServer.Client().Do(request)
 	assert.Nil(t, err)
 	assert.Equal(t, http.StatusBadRequest, response.StatusCode)
 	bytes, _ := io.ReadAll(response.Body)
+	_ = response.Body.Close()
 	t.Log(string(bytes))
 
-	request, err = http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%v/hello", port), nil)
-	request.Header.Set(SandboxIngress, fmt.Sprintf("non-existent-%v", port))
-	response, err = http.DefaultClient.Do(request)
+	request, err = http.NewRequestWithContext(ctx, http.MethodGet, proxyServer.URL+"/hello", nil)
+	assert.Nil(t, err)
+	request.Header.Set(SandboxIngress, "non-existent-"+serverPort)
+	response, err = proxyServer.Client().Do(request)
 	assert.Nil(t, err)
 	assert.Equal(t, http.StatusNotFound, response.StatusCode) // ErrSandboxNotFound -> 404
 	bytes, _ = io.ReadAll(response.Body)
+	_ = response.Body.Close()
 	t.Log(string(bytes))
 
-	request, err = http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%v/hello?a=1&b=2", port), nil)
+	request, err = http.NewRequestWithContext(ctx, http.MethodGet, proxyServer.URL+"/hello?a=1&b=2", nil)
 	assert.Nil(t, err)
 
 	request.Header.Set(SandboxIngress, fmt.Sprintf("test-sandbox-%v", serverPort))
-	response, err = http.DefaultClient.Do(request)
+	response, err = proxyServer.Client().Do(request)
 	assert.Nil(t, err)
 	if response.StatusCode != http.StatusOK {
 		bytes, err := io.ReadAll(response.Body)
 		assert.Nil(t, err)
 		t.Log(string(bytes))
 	}
+	_ = response.Body.Close()
 	assert.Equal(t, http.StatusOK, response.StatusCode)
 
 	// Compatible Host parsing for reverse proxy mode
-	request, err = http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%v/hello?a=1&b=2", port), nil)
+	request, err = http.NewRequestWithContext(ctx, http.MethodGet, proxyServer.URL+"/hello?a=1&b=2", nil)
 	assert.Nil(t, err)
 
-	request.Host = fmt.Sprintf("test-sandbox-%v.sandbox.alibaba-inc.com", serverPort)
-	response, err = http.DefaultClient.Do(request)
+	request.Host = fmt.Sprintf("test-sandbox-%v.sandbox.example.com", serverPort)
+	response, err = proxyServer.Client().Do(request)
 	assert.Nil(t, err)
 	if response.StatusCode != http.StatusOK {
 		bytes, err := io.ReadAll(response.Body)
 		assert.Nil(t, err)
 		t.Log(string(bytes))
 	}
+	_ = response.Body.Close()
 	assert.Equal(t, http.StatusOK, response.StatusCode)
 }
 
@@ -163,43 +157,38 @@ func httpProxyWithURIMode(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	proxy := NewProxy(ctx, provider, ModeURI, nil, nil, nil)
+	proxy := NewProxy(provider, ModeURI, nil, nil, nil)
+	proxyServer := httptest.NewServer(proxy)
+	defer proxyServer.Close()
 
-	mux := http.NewServeMux()
-	mux.Handle("/", proxy)
-	port, err := findAvailablePort()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, proxyServer.URL, nil)
 	assert.Nil(t, err)
-
-	go func() {
-		assert.NoError(t, http.ListenAndServe(":"+strconv.Itoa(port), mux))
-	}()
-
-	time.Sleep(2 * time.Second)
-
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%v", port), nil)
-	assert.Nil(t, err)
-	response, err := http.DefaultClient.Do(request)
+	response, err := proxyServer.Client().Do(request)
 	assert.Nil(t, err)
 	assert.Equal(t, http.StatusBadRequest, response.StatusCode)
 	bytes, _ := io.ReadAll(response.Body)
+	_ = response.Body.Close()
 	t.Log(string(bytes))
 
-	request, err = http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%v/non-existent-xxx/80/hello", port), nil)
-	response, err = http.DefaultClient.Do(request)
+	request, err = http.NewRequestWithContext(ctx, http.MethodGet, proxyServer.URL+"/non-existent-xxx/80/hello", nil)
+	assert.Nil(t, err)
+	response, err = proxyServer.Client().Do(request)
 	assert.Nil(t, err)
 	assert.Equal(t, http.StatusNotFound, response.StatusCode) // ErrSandboxNotFound -> 404
 	bytes, _ = io.ReadAll(response.Body)
+	_ = response.Body.Close()
 	t.Log(string(bytes))
 
-	request, err = http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%v/test-sandbox/%v/hello?a=1&b=2", port, serverPort), nil)
+	request, err = http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/test-sandbox/%v/hello?a=1&b=2", proxyServer.URL, serverPort), nil)
 	assert.Nil(t, err)
-	response, err = http.DefaultClient.Do(request)
+	response, err = proxyServer.Client().Do(request)
 	assert.Nil(t, err)
 	if response.StatusCode != http.StatusOK {
 		bytes, err := io.ReadAll(response.Body)
 		assert.Nil(t, err)
 		t.Log(string(bytes))
 	}
+	_ = response.Body.Close()
 	assert.Equal(t, http.StatusOK, response.StatusCode)
 }
 

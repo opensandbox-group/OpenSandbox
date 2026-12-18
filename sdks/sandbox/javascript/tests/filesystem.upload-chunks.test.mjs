@@ -198,6 +198,7 @@ test("Node streaming upload cancels its source while a read is pending", async (
   ]));
   assert.equal(bodyCancellationCompleted, true);
   assert.equal(sourceCancelled, true);
+  assert.equal(source.locked, false);
 });
 
 test("Node streaming upload does not prefetch async iterable chunks", async () => {

@@ -259,6 +259,8 @@ paths:
                 $ref: "#/components/schemas/ServerStreamEvent"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -333,6 +335,8 @@ paths:
         Executes a shell command in an existing bash session and streams the output in real-time via SSE
         (Server-Sent Events). The session must have been created by create_session. Supports
         optional working directory override and timeout (milliseconds).
+        If the session's working directory no longer exists, the run fails without
+        running the command; pass `cwd` to continue in another directory.
         The run streams a single merged `stdout` event stream (session stderr is merged into it).
         Stdout event text preserves the original line endings (`\n`, `\r`, or `\r\n`). Concatenate
         text from the stdout events to recover the run's output; blank lines appear as events
@@ -426,6 +430,23 @@ paths:
       operationId: runCommand
       tags:
         - Command
+      parameters:
+        - name: X-Request-Id
+          in: header
+          required: false
+          schema:
+            type: string
+            maxLength: 128
+            pattern: "^[A-Za-z0-9._-]+$"
+          description: |
+            Optional end-to-end request id. When present, execd exports it as the
+            `SANDBOX_REQUEST_ID` environment variable for the command and its descendant
+            processes; on POSIX shells (shell-mode commands) it is also included in the
+            launched shell's argv so process-level audit can correlate executions to the
+            calling request, while on Windows it propagates via the environment only.
+            Ids longer than 128 characters or containing characters outside
+            `[A-Za-z0-9._-]` are dropped (no propagation, no error); absent headers leave
+            the command byte-for-byte unchanged.
       requestBody:
         required: true
         content:
@@ -473,6 +494,8 @@ paths:
       description: |
         Interrupts the currently running command execution in the specified context.
         This sends a signal to terminate the execution process and releases associated resources.
+        For a shell session created with `POST /session`, only the running command is
+        stopped; the session stays open. Use `DELETE /session/{sessionId}` to end it.
       operationId: interruptCommand
       tags:
         - Command
@@ -655,6 +678,8 @@ paths:
       responses:
         "200":
           description: Files deleted successfully
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -911,6 +936,9 @@ paths:
           schema:
             type: string
           example: "bytes=0-1023"
+        - $ref: "#/components/parameters/DownloadIfRange"
+        - $ref: "#/components/parameters/DownloadIfModifiedSince"
+        - $ref: "#/components/parameters/DownloadIfUnmodifiedSince"
       responses:
         "200":
           description: |
@@ -934,6 +962,10 @@ paths:
               schema:
                 type: integer
               description: File size in bytes (byte-range mode only)
+        "304":
+          description: File has not changed since the supplied conditional date.
+        "412":
+          description: Download precondition failed.
         "206":
           description: Partial file content (when Range header is provided)
           content:
@@ -1076,6 +1108,7 @@ paths:
       description: |
         Recursively deletes one or multiple directories and all their contents.
         Similar to rm -rf. Use with caution as this operation cannot be undone.
+        Only removes directories, not files. Use RemoveFiles for file removal.
       operationId: removeDirs
       tags:
         - Filesystem
@@ -1094,8 +1127,93 @@ paths:
       responses:
         "200":
           description: Directories deleted successfully
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "500":
           $ref: "#/components/responses/InternalServerError"
+
+  /files/watch:
+    get:
+      summary: Watch a directory for changes
+      description: |
+        Streams the changes under a directory as they happen: entries created,
+        written, removed, renamed, or having their metadata changed. The path is
+        checked as `/directories/list` checks it, so a path that is missing, not
+        a directory, or a symbolic link fails with a JSON error before the
+        stream starts.
+
+        The first event is `init`, sent once the watch is live. Change events
+        follow, with a `ping` every 3 seconds. `overflow` means events were
+        lost; clients rescan what they care about. The stream ends after the
+        `remove` or `rename` of the watched directory itself, or with an
+        `error` event when the watch cannot go on: the directory became
+        unavailable or unreadable, a limit was reached, execd is shutting
+        down, or `POST /internal/init` moved the sandbox to another allocation
+        or rotated its access token.
+
+        A `write` can arrive while the writer is still writing, `chmod` covers
+        any metadata change, and the same `create` may be reported twice for an
+        entry found in a directory that was just created. Clients must ignore
+        event types and fields they do not know. Requires Linux.
+      operationId: watchFiles
+      tags:
+        - Filesystem
+      parameters:
+        - name: path
+          in: query
+          required: true
+          description: Directory to watch
+          schema:
+            type: string
+          example: /workspace/project
+        - name: recursive
+          in: query
+          required: false
+          description: Also watch the directories below `path`. Symbolic links are not followed.
+          schema:
+            type: boolean
+            default: false
+        - name: events
+          in: query
+          required: false
+          description: |
+            Comma-separated kinds of change to deliver; all of them by default.
+            `init`, `ping`, `overflow`, `error` and the event that ends the
+            stream are always delivered.
+          schema:
+            type: string
+          example: create,write
+      responses:
+        "200":
+          description: Stream of filesystem watch events
+          content:
+            text/event-stream:
+              schema:
+                $ref: "#/components/schemas/FilesystemWatchEvent"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          description: Too many watch streams are open.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "501":
+          description: Filesystem watch is disabled or requires Linux.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: The limit on watched directories, or the kernel's, was reached.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /v1/filesystem/{uid}/{gid}/files/info:
     description: |
@@ -1531,6 +1649,9 @@ paths:
           schema:
             type: string
           example: "bytes=0-1023"
+        - $ref: "#/components/parameters/DownloadIfRange"
+        - $ref: "#/components/parameters/DownloadIfModifiedSince"
+        - $ref: "#/components/parameters/DownloadIfUnmodifiedSince"
       responses:
         "501":
           description: Filesystem execution identity requires Linux.
@@ -1558,6 +1679,10 @@ paths:
               schema:
                 type: integer
               description: File size in bytes (byte-range mode only)
+        "304":
+          description: File has not changed since the supplied conditional date.
+        "412":
+          description: Download precondition failed.
         "206":
           description: Partial file content (when Range header is provided)
           content:
@@ -1580,6 +1705,85 @@ paths:
           $ref: "#/components/responses/NotFound"
         "416":
           description: Requested range not satisfiable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /v1/filesystem/{uid}/{gid}/files/watch:
+    description: |
+      Runs this filesystem operation in a separate process as the selected UID/GID.
+      Supplementary groups are resolved from the selected system account; an unknown
+      UID receives no supplementary groups. Lookup and credential setup errors fail
+      closed. Target owner/group/mode metadata never changes the execution identity.
+      Keep API credentials in a trusted backend that selects identities. Unsupported
+      servers return an unknown route; callers must not retry an unprefixed route.
+    parameters:
+      - $ref: '#/components/parameters/FilesystemUid'
+      - $ref: '#/components/parameters/FilesystemGid'
+    get:
+      summary: Watch a directory for changes
+      description: |
+        Streams the changes under a directory as `GET /files/watch` does, with
+        the watch running as the selected UID/GID, so a directory that identity
+        cannot read cannot be watched. A watched directory whose permissions
+        change so that the identity can no longer read it is dropped with an
+        `overflow` event, or ends the stream with an `error` event if it is the
+        watched directory itself.
+
+        The stream counts against the same stream limit as `GET /files/watch`.
+        For the limit on watched directories across all streams, a recursive
+        watch counts as the whole per-stream directory limit and a watch of the
+        directory alone as one. The stream ends without an `error` event when
+        execd shuts down or `POST /internal/init` moves the sandbox to another
+        allocation or rotates its access token.
+      operationId: identityWatchFiles
+      tags:
+        - FilesystemIdentity
+      parameters:
+        - name: path
+          in: query
+          required: true
+          description: Directory to watch
+          schema:
+            type: string
+          example: /workspace/project
+        - name: recursive
+          in: query
+          required: false
+          description: Also watch the directories below `path`. Symbolic links are not followed.
+          schema:
+            type: boolean
+            default: false
+        - name: events
+          in: query
+          required: false
+          description: |
+            Comma-separated kinds of change to deliver; all of them by default.
+            `init`, `ping`, `overflow`, `error` and the event that ends the
+            stream are always delivered.
+          schema:
+            type: string
+          example: create,write
+      responses:
+        "501":
+          description: Filesystem watch is disabled, or filesystem execution identity or filesystem watch requires Linux.
+        "503":
+          description: The limit on watched directories, or the kernel's, was reached; or the requested identity could not be established or the worker failed, with no fallback to Execd identity.
+        "200":
+          description: Stream of filesystem watch events
+          content:
+            text/event-stream:
+              schema:
+                $ref: "#/components/schemas/FilesystemWatchEvent"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          description: Too many watch streams are open.
           content:
             application/json:
               schema:
@@ -2162,6 +2366,9 @@ paths:
           description: HTTP Range header for partial content requests. Mutually exclusive with offset/limit.
           schema:
             type: string
+        - $ref: "#/components/parameters/DownloadIfRange"
+        - $ref: "#/components/parameters/DownloadIfModifiedSince"
+        - $ref: "#/components/parameters/DownloadIfUnmodifiedSince"
       responses:
         "200":
           description: File content
@@ -2174,6 +2381,10 @@ paths:
               schema:
                 type: string
                 description: Line-based content returned when offset/limit parameters are used
+        "304":
+          description: File has not changed since the supplied conditional date.
+        "412":
+          description: Download precondition failed.
         "206":
           description: Partial file content (when Range header is provided)
           content:
@@ -2222,6 +2433,8 @@ paths:
       responses:
         "200":
           description: File uploaded
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -2344,6 +2557,8 @@ paths:
                 type: object
                 additionalProperties:
                   $ref: "#/components/schemas/ReplaceFileContentResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -2384,6 +2599,8 @@ paths:
                   $ref: "#/components/schemas/FileInfo"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -2486,6 +2703,27 @@ paths:
 
 components:
   parameters:
+    DownloadIfRange:
+      name: If-Range
+      in: header
+      required: false
+      description: Return the full file if the supplied validator does not match; applies to byte downloads only.
+      schema:
+        type: string
+    DownloadIfModifiedSince:
+      name: If-Modified-Since
+      in: header
+      required: false
+      description: Return 304 when the file has not changed since this HTTP date; applies to byte downloads only.
+      schema:
+        type: string
+    DownloadIfUnmodifiedSince:
+      name: If-Unmodified-Since
+      in: header
+      required: false
+      description: Return 412 when the file changed since this HTTP date; applies to byte downloads only.
+      schema:
+        type: string
     FilesystemUid:
       name: uid
       in: path
@@ -2768,6 +3006,54 @@ components:
               description: "Exit status of a command that ran and finished with a non-zero status (-1 when it was terminated by a signal). Present only on `CommandExecError` and `CommandTimeout` events emitted after the process ran; omitted when the process failed to start, no exit status was observed, or the error is not from a command."
               example: 3
 
+    FilesystemWatchEvent:
+      type: object
+      description: One event of a filesystem watch stream
+      properties:
+        type:
+          type: string
+          enum:
+            - init
+            - create
+            - write
+            - remove
+            - rename
+            - chmod
+            - overflow
+            - error
+            - ping
+          description: |
+            `rename` with `new_path` is a move within the watched tree; without
+            it, a move out of the tree. A move into the tree is a `create`.
+            `ping` events have the fields of `ServerStreamEvent`.
+          example: create
+        path:
+          type: string
+          description: Absolute path of the entry, or of the watched directory on `init`
+          example: /workspace/project/out.txt
+        new_path:
+          type: string
+          description: Destination of a `rename` within the watched tree
+          example: /workspace/project/renamed.txt
+        is_dir:
+          type: boolean
+          description: Whether the entry is a directory, on change events
+          example: false
+        recursive:
+          type: boolean
+          description: Whether subdirectories are watched, on `init`
+          example: true
+        error:
+          type: string
+          description: Why the stream ended, on `error`
+          example: "watch: watched directory is no longer available"
+        timestamp:
+          type: integer
+          format: int64
+          description: When execd read the event (Unix milliseconds)
+          example: 1700000000000
+      required: [type, timestamp]
+
     FileInfo:
       type: object
       description: File metadata including path and permissions
@@ -2902,6 +3188,8 @@ components:
         System resource usage metrics. Optional CPU throttling counters are relative to
         the first valid reading for the current sandbox allocation. Unavailable counters
         are omitted. Workload counters require a configured and active workload CPU quota.
+        Optional pressure values are kernel avg10 percentages from the dedicated sandbox
+        base cgroup (Linux cgroup v2 only, before runtime binding).
       properties:
         cpu_count:
           type: number
@@ -2929,6 +3217,24 @@ components:
           type: integer
           format: int64
           description: Time throttled by the workload CPU quota, in microseconds (cgroup v2 only).
+        cpu_some_pressure_avg10:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+          description: Sandbox CPU some pressure avg10 percentage.
+        mem_full_pressure_avg10:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+          description: Sandbox memory full pressure avg10 percentage.
+        io_full_pressure_avg10:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+          description: Sandbox I/O full pressure avg10 percentage.
         mem_total_mib:
           type: number
           format: float

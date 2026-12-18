@@ -1249,6 +1249,126 @@ func TestValidateFormatMetadataKey(t *testing.T) {
 	}
 }
 
+func TestOSSVMConsoleValidationAndMetadata(t *testing.T) {
+	db, err := state.Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	cfg := testOSSConfig(db)
+	cfg.MaxObjectBytes = 64
+	backend := newFakeBackend()
+	sink := newWithBackend(cfg, db, backend)
+
+	vmRef := api.StreamRef{ID: "vm-console/vm-uid-1", Kind: api.RecordKindVMConsole}
+	vmMeta := api.StreamMetadata{"sandbox-uid": "vm-uid-1"}
+	vmResource := api.Resource{SandboxID: "sb-vm", ClusterName: cfg.ClusterID, Namespace: "ns", NodeName: "node-1"}
+
+	spoofBatch := api.Batch{
+		StreamRef: vmRef,
+		Metadata:  api.StreamMetadata{"sandbox-uid": "vm-uid-1", "k8s-pod-name": "spoof"},
+		Items:     []api.BatchItem{{RecordID: "1", Record: api.Record{Kind: api.RecordKindVMConsole, Body: []byte("boot\n"), Resource: vmResource}}},
+	}
+	if err := sink.Consume(context.Background(), spoofBatch); err == nil || api.IsRetryableError(err) || !strings.Contains(err.Error(), "overrides reserved key") {
+		t.Fatalf("spoof metadata err=%v retryable=%v", err, api.IsRetryableError(err))
+	}
+
+	badPodASCII := vmResource
+	badPodASCII.PodName = "pod\nname"
+	badASCIIBatch := api.Batch{
+		StreamRef: vmRef,
+		Metadata:  vmMeta,
+		Items:     []api.BatchItem{{RecordID: "1", Record: api.Record{Kind: api.RecordKindVMConsole, Body: []byte("boot\n"), Resource: badPodASCII}}},
+	}
+	if err := sink.Consume(context.Background(), badASCIIBatch); err == nil || api.IsRetryableError(err) || !strings.Contains(err.Error(), "non-visible-ASCII") {
+		t.Fatalf("bad optional PodName ASCII err=%v retryable=%v", err, api.IsRetryableError(err))
+	}
+
+	for _, field := range []string{"PodName", "PodUID", "Container"} {
+		podBatch, podRes := testOSSBatch()
+		switch field {
+		case "PodName":
+			podRes.PodName = ""
+		case "PodUID":
+			podRes.PodUID = ""
+		case "Container":
+			podRes.Container = ""
+		}
+		podBatch.Items[0].Record.Resource = podRes
+		if err := sink.Consume(context.Background(), podBatch); err == nil || api.IsRetryableError(err) {
+			t.Fatalf("empty %s on container-logs unexpectedly succeeded: %v", field, err)
+		}
+	}
+
+	chunks := [][]byte{
+		[]byte("booting microvm\r\n\x00ttyS0 ready\r\n"),
+		[]byte("init started; pid=1; status=healthy\r\n"),
+		[]byte("shutdown complete\r\n"),
+	}
+	for i, chunk := range chunks {
+		batch := api.Batch{
+			StreamRef: vmRef,
+			Metadata:  vmMeta,
+			Items: []api.BatchItem{{
+				RecordID: fmt.Sprintf("vm-%d", i),
+				Record:   api.Record{Kind: api.RecordKindVMConsole, Body: chunk, Resource: vmResource},
+			}},
+		}
+		if err := sink.Consume(context.Background(), batch); err != nil {
+			t.Fatalf("VM console Consume(%d): %v", i, err)
+		}
+	}
+	const family = "logs/prod-a/_streams/vm-console/ns/sb-vm/vm-uid-1"
+	vmDataKey := objectlayout.DataKey(family, "console", 0)
+	if _, found := backend.objects[vmDataKey]; !found {
+		t.Fatalf("missing VM console object %q", vmDataKey)
+	}
+	backend.objects[vmDataKey].metadata["k8s-pod-name"] = "unexpected-pod"
+	req := api.FinalizeRequest{
+		FinalizeID:        "vm-final",
+		TargetID:          cfg.TargetID,
+		StreamRef:         vmRef,
+		Revision:          1,
+		CoverageStartedAt: time.Date(2026, 7, 23, 9, 58, 0, 0, time.UTC),
+		Resource:          vmResource,
+		Metadata:          vmMeta,
+		FinalizedAt:       time.Date(2026, 7, 23, 10, 5, 0, 0, time.UTC),
+	}
+	if err := sink.Finalize(context.Background(), req); err == nil || api.IsRetryableError(err) || !strings.Contains(err.Error(), "k8s-pod-name") {
+		t.Fatalf("unexpected k8s-pod-name header accepted: err=%v", err)
+	}
+	delete(backend.objects[vmDataKey].metadata, "k8s-pod-name")
+	if err := sink.Finalize(context.Background(), req); err != nil {
+		t.Fatalf("valid VM console Finalize: %v", err)
+	}
+	decoded, err := marker.Decode(backend.objects[objectlayout.MarkerKey(family, "console", 1)].data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.StreamRef != vmRef.ID || len(decoded.Objects) != 2 {
+		t.Fatalf("unexpected VM console marker: %+v", decoded)
+	}
+	var got []byte
+	for i, obj := range decoded.Objects {
+		if obj.Key != objectlayout.DataKey(family, "console", uint64(i)) {
+			t.Fatalf("unexpected VM console object %q", obj.Key)
+		}
+		stored := backend.objects[obj.Key]
+		for _, key := range []string{"k8s-pod-name", "k8s-pod-uid", "k8s-container-name"} {
+			if _, found := stored.metadata[key]; found {
+				t.Fatalf("%q unexpectedly contains %q", obj.Key, key)
+			}
+		}
+		if stored.metadata["sandbox-uid"] != "vm-uid-1" || stored.contentType != "application/octet-stream" {
+			t.Fatalf("VM console metadata=%v content type=%q", stored.metadata, stored.contentType)
+		}
+		got = append(got, stored.data...)
+	}
+	if want := bytes.Join(chunks, nil); !bytes.Equal(got, want) {
+		t.Fatalf("VM console bytes=%q want=%q", got, want)
+	}
+}
+
 func testOSSConfig(db *state.DB) ossConfig {
 	return ossConfig{Prefix: "logs", ClusterID: "prod-a", WriterID: db.WriterID(), TargetID: db.TargetID(), MaxObjectBytes: 1 << 20, Timeout: time.Second}
 }
