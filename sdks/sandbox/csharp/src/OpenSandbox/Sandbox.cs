@@ -685,7 +685,7 @@ public sealed class Sandbox : IAsyncDisposable
     {
         if (readyTimeoutSeconds is <= 0)
         {
-            throw new InvalidArgumentException("ReadyTimeoutSeconds must be positive when resuming a sandbox.");
+            throw new InvalidArgumentException($"ReadyTimeoutSeconds must be positive when resuming a sandbox, got: {readyTimeoutSeconds}.");
         }
     }
 

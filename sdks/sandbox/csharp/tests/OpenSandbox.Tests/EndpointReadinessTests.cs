@@ -105,7 +105,8 @@ public class EndpointReadinessTests
             TimeoutSeconds = lifetime, ReadyTimeoutSeconds = readyTimeout, SkipHealthCheck = skipHealthCheck
         };
 
-        await Assert.ThrowsAsync<InvalidArgumentException>(() => Sandbox.ResumeAsync(options));
+        var ex = await Assert.ThrowsAsync<InvalidArgumentException>(() => Sandbox.ResumeAsync(options));
+        Assert.Contains($"got: {readyTimeout}", ex.Message);
         Assert.Empty(sandboxes.Invocations);
     }
 
@@ -124,10 +125,11 @@ public class EndpointReadinessTests
         });
         sandboxes.Invocations.Clear();
 
-        await Assert.ThrowsAsync<InvalidArgumentException>(() => sandbox.ResumeAsync(new SandboxResumeOptions
+        var ex = await Assert.ThrowsAsync<InvalidArgumentException>(() => sandbox.ResumeAsync(new SandboxResumeOptions
         {
             TimeoutSeconds = lifetime, ReadyTimeoutSeconds = readyTimeout, SkipHealthCheck = skipHealthCheck
         }));
+        Assert.Contains($"got: {readyTimeout}", ex.Message);
         Assert.Empty(sandboxes.Invocations);
     }
 
