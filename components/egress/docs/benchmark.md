@@ -95,12 +95,12 @@ python3.10 -m venv "$egress_bench_venv"
 python3 -m pip install -r requirements-mitmproxy.txt
 
 python3 tests/bench_subject_revision.py --repeats 5 > subject-python.jsonl
-SUBJECT_BENCH_SIZES=2,4096 go test -tags subjectbench . \
+SUBJECT_BENCH_SIZES=2,4096 go test -tags subjectbench ./internal/fastsandbox \
   -run '^TestSubjectBaselineQueueShape$' -bench '^BenchmarkSubjectEnqueue$' \
   -benchmem -benchtime=200ms -count=3
-go test -tags subjectbench -run '^$' -bench '^BenchmarkSubjectRecordSnapshot$' -benchtime=100ms -count=5 .
-go test -tags subjectbench -run '^$' -bench 'BenchmarkSubjectWorkerIPC$' -benchtime=1x -count=5 -timeout=60m .
-SUBJECT_BENCH_SIZES=2 go test -tags subjectbench . -run '^$' \
+go test -tags subjectbench -run '^$' -bench '^BenchmarkSubjectRecordSnapshot$' -benchtime=100ms -count=5 ./internal/fastsandbox
+go test -tags subjectbench -run '^$' -bench 'BenchmarkSubjectWorkerIPC$' -benchtime=1x -count=5 -timeout=60m ./internal/fastsandbox
+SUBJECT_BENCH_SIZES=2 go test -tags subjectbench ./internal/fastsandbox -run '^$' \
   -bench '^BenchmarkSubjectReconcileBlocking$/^N=2$/^B=16$' \
   -benchtime=100x -count=3 -timeout=10m
 ```
