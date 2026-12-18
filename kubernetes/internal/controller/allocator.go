@@ -82,14 +82,22 @@ func (store *inMemoryAllocationStore) Recover(ctx context.Context, c client.Clie
 	newPools := make(map[string]*poolEntry)
 
 	for _, sbx := range batchSandboxList.Items {
-		poolRef := sbx.Spec.PoolRef
-		if poolRef == "" {
-			continue
-		}
 		allocation, err := store.syncer.GetAllocation(ctx, &sbx)
 		if err != nil {
 			log.Error(err, "Failed to unmarshal sandbox allocation during recovery", "sandbox", sbx.Name)
 			return err
+		}
+		poolRef := sbx.Spec.PoolRef
+		detached := poolRef == ""
+		if detached {
+			// completePause detaches a pooled sandbox by clearing spec.poolRef but keeps
+			// alloc-status until the pool recycler hands the former Pods back. The
+			// recorded pool still owns them, so recover them as reserved instead of
+			// letting the pool treat the dirty Pods as clean buffer Pods.
+			poolRef = allocation.PoolRef
+			if poolRef == "" {
+				continue
+			}
 		}
 		key := store.poolKey(sbx.Namespace, poolRef)
 		entry, exists := newPools[key]
@@ -101,6 +109,14 @@ func (store *inMemoryAllocationStore) Recover(ctx context.Context, c client.Clie
 		}
 
 		for _, podName := range allocation.Pods {
+			// An attached sandbox still lists the Pod as active; a detached sandbox only
+			// keeps the record until recycling finishes, so never let it steal a Pod that
+			// another live sandbox has already reclaimed.
+			if detached {
+				if owner, claimed := entry.data[podName]; claimed && owner != sbx.Name {
+					continue
+				}
+			}
 			entry.data[podName] = sbx.Name
 		}
 		// Filter pods that have already been released (alloc-released records completed recycle).
@@ -638,6 +654,15 @@ func (allocator *defaultAllocator) SyncSandboxReleased(ctx context.Context, sand
 	log := logf.FromContext(ctx)
 	log.Info("Syncing sandbox released", "sandbox", sandbox.Name, "pods", pods)
 	poolRef := sandbox.Spec.PoolRef
+	if poolRef == "" {
+		// A detached sandbox keeps its alloc-status until the former Pool Pods are
+		// recycled; release the Pods from the pool recorded there.
+		allocation, err := allocator.syncer.GetAllocation(ctx, sandbox)
+		if err != nil {
+			return fmt.Errorf("failed to get allocation for detached sandbox: %w", err)
+		}
+		poolRef = allocation.PoolRef
+	}
 
 	// Phase 1: persist to sandbox annotation.
 	released := &allocationReleased{Pods: pods}
@@ -649,6 +674,14 @@ func (allocator *defaultAllocator) SyncSandboxReleased(ctx context.Context, sand
 	// Phase 2: release from in-memory store only after the annotation is durably committed.
 	allocator.store.ReleaseAllocation(ctx, sandbox.Namespace, poolRef, pods)
 	return nil
+}
+
+// Recover performs the one-time allocation state recovery. The pool controller
+// registers it as a startup runnable so recovery observes the state at process
+// start: a sandbox detached before a restart is recovered, while a live
+// detachment is left to the pool's normal GC path.
+func (allocator *defaultAllocator) Recover(ctx context.Context) error {
+	return allocator.checkRecovery(ctx)
 }
 
 // checkRecovery runs the one-time state recovery. If recovery fails the process
