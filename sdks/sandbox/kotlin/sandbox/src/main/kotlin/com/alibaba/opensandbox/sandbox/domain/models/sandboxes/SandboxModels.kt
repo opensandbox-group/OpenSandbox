@@ -31,6 +31,8 @@ import java.time.OffsetDateTime
  * - Terminated: Sandbox has been successfully terminated
  * - Failed: Sandbox encountered a critical error
  *
+ * Sandbox listings can report [RESUMING] during restore. You can filter for it with [SandboxFilter].
+ *
  * State transitions:
  * - Pending → Running (after creation completes)
  * - Running → Pausing (when pause is requested)
