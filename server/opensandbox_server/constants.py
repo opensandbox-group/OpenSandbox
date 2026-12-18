@@ -14,6 +14,9 @@
 
 """Dependency-free constants shared across server layers."""
 
+DNS_LABEL_PATTERN = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
+DNS_SUBDOMAIN_PATTERN = rf"^(?:{DNS_LABEL_PATTERN}\.)*{DNS_LABEL_PATTERN}$"
+
 # Server-injected transport for execd lifecycle hooks; not user-settable.
 OPENSANDBOX_LIFECYCLE = "OPENSANDBOX_LIFECYCLE"
 

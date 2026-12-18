@@ -2437,7 +2437,7 @@ export interface components {
             /**
              * @description Name of the volume on the target platform.
              *     In Kubernetes this is the PVC name; in Docker this is the named
-             *     volume name. Must be a valid DNS label.
+             *     volume name. Must be a valid DNS subdomain (dots allowed).
              */
             claimName: string;
             /**

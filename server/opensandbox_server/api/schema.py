@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, RootModel, field
 from pydantic.alias_generators import to_camel
 
 from opensandbox_server.constants import (
+    DNS_SUBDOMAIN_PATTERN,
     IDLE_TIMEOUT_MAX_SECONDS,
     IDLE_TIMEOUT_MIN_SECONDS,
     PROBE_TIMEOUT_MAX_SECONDS,
@@ -919,9 +920,10 @@ class PVC(BaseModel):
         ...,
         description=(
             "Name of the volume on the target platform. "
-            "In Kubernetes this is the PVC name; in Docker this is the named volume name."
+            "In Kubernetes this is the PVC name; in Docker this is the named volume name. "
+            "Must be a valid DNS subdomain (dots allowed)."
         ),
-        pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+        pattern=DNS_SUBDOMAIN_PATTERN,
         max_length=253,
     )
 
