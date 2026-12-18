@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -50,7 +51,7 @@ type forwardGatewayWaitingContext struct {
 }
 
 func (ctx forwardGatewayWaitingContext) Done() <-chan struct{} {
-	// The resolver asks for Done after DoChan registers this waiter.
+	// The resolver asks for Done after registering this waiter.
 	ctx.waiting <- struct{}{}
 	return ctx.Context.Done()
 }
@@ -111,26 +112,72 @@ func TestForwardGatewayResolverWaiterCancellation(t *testing.T) {
 	deadline, ok := workCtx.Deadline()
 	require.True(t, ok)
 	require.WithinDuration(t, time.Now().Add(10*time.Second), deadline, time.Second)
-	lastCtx, cancelLast := context.WithCancel(context.Background())
-	defer cancelLast()
-	last := join(lastCtx)
-	cancelFirst()
-	cancelLast()
-	for _, finished := range []<-chan result{first, last} {
-		got := awaitForwardGatewayTestValue(t, finished)
-		require.ErrorIs(t, got.err, context.Canceled)
-		require.Empty(t, got.ips)
-	}
-	require.NoError(t, workCtx.Err())
 	survivor := join(context.Background())
+	cancelFirst()
+	got := awaitForwardGatewayTestValue(t, first)
+	require.ErrorIs(t, got.err, context.Canceled)
+	require.Empty(t, got.ips)
+	require.NoError(t, workCtx.Err())
 	close(release)
-	got := awaitForwardGatewayTestValue(t, survivor)
+	got = awaitForwardGatewayTestValue(t, survivor)
 	require.NoError(t, got.err)
 	require.Equal(t, []netip.Addr{ip}, got.ips)
 	_, err := resolve(context.Background(), "gateway.example.")
 	require.NoError(t, err)
 	require.EqualValues(t, 2, queries.Load())
 	require.EqualValues(t, 2, authorizations.Load())
+}
+
+func TestForwardGatewayHealthRetriesAfterLastWaiterTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(context.Background())
+		defer stop()
+		lateReply := make(chan struct{}, 1)
+		defer close(lateReply)
+		var queries, authorizations atomic.Int32
+		var firstLookup context.Context
+		resolve := newForwardGatewayResolver(ctx, nil, []string{"gateway.example."},
+			func(ctx context.Context, _ string) ([]nftables.ResolvedIP, error) {
+				if queries.Add(1) == 1 {
+					firstLookup = ctx
+					<-lateReply
+				}
+				return []nftables.ResolvedIP{{Addr: netip.MustParseAddr("192.0.2.10")}}, nil
+			},
+			func(context.Context, string, []nftables.ResolvedIP) error {
+				authorizations.Add(1)
+				return nil
+			},
+		)
+		health := &gatewayHealth{}
+		handler := forwardHTTPHandler(health.err)
+		go health.run(ctx, func(probeCtx context.Context) error {
+			_, err := resolve(probeCtx, "gateway.example.")
+			return err
+		})
+		synctest.Wait()
+		require.EqualValues(t, 1, queries.Load())
+
+		time.Sleep(gatewayProbeTimeout)
+		synctest.Wait()
+		require.ErrorIs(t, health.err(), context.DeadlineExceeded)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+
+		time.Sleep(gatewayProbeUnhealthyPeriod)
+		synctest.Wait()
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.EqualValues(t, 2, queries.Load())
+		require.EqualValues(t, 1, authorizations.Load())
+		require.ErrorIs(t, firstLookup.Err(), context.Canceled)
+
+		lateReply <- struct{}{}
+		synctest.Wait()
+		require.EqualValues(t, 1, authorizations.Load(), "the abandoned lookup must not authorize a late answer")
+	})
 }
 
 func TestForwardGatewayResolverAuthorizationFailure(t *testing.T) {

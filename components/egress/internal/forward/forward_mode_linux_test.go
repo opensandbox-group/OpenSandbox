@@ -232,7 +232,7 @@ func newForwardGatewayFixture(t *testing.T, dnsRelease <-chan struct{}) *forward
 		_ = dnsServer.Shutdown()
 	})
 	t.Setenv(constants.EnvDNSUpstream, packet.LocalAddr().String())
-	t.Setenv(constants.EnvDNSUpstreamTimeout, "8s")
+	t.Setenv(constants.EnvDNSUpstreamTimeout, "8")
 	resolvPath := filepath.Join(t.TempDir(), "resolv.conf")
 	require.NoError(t, os.WriteFile(resolvPath, nil, 0600))
 	allowAll, err := policy.ParsePolicy(`{"defaultAction":"allow"}`)
@@ -381,6 +381,9 @@ func TestForwardGatewayDialKernelPrivateNS(t *testing.T) {
 		for range gatewayTestSize {
 			awaitForwardGatewayTestValue(t, waiting)
 		}
+		require.Eventually(t, func() bool { return f.a.Load() == 1 && f.aaaa.Load() == 1 }, time.Second, time.Millisecond)
+		// Keep both answers pending past the default two-second timeout.
+		time.Sleep(2300 * time.Millisecond)
 		require.Zero(t, f.nftUpdates.Load())
 		require.Zero(t, f.gatewayTCP.Load())
 		close(dnsRelease)
@@ -396,15 +399,20 @@ func TestForwardGatewayDialKernelPrivateNS(t *testing.T) {
 		require.EqualValues(t, gatewayTestSize, f.gatewayTCP.Load())
 		f.requireLeases(t)
 
-		fail := &forwardGatewayNftGate{entered: make(chan struct{}, 1), release: make(chan struct{}), reject: true}
+		const failedBatchSize = 8
+		fail := &forwardGatewayNftGate{entered: make(chan struct{}, failedBatchSize), release: make(chan struct{}), reject: true}
 		f.nftGate.Store(fail)
-		client := f.dialBurst(1)
-		awaitForwardGatewayTestValue(t, waiting)
+		failed := f.dialBurst(failedBatchSize)
+		for range failedBatchSize {
+			awaitForwardGatewayTestValue(t, waiting)
+		}
 		awaitForwardGatewayTestValue(t, fail.entered)
 		f.requireLeases(t)
 		require.Never(t, func() bool { return f.gatewayTCP.Load() != gatewayTestSize }, 100*time.Millisecond, 5*time.Millisecond)
 		close(fail.release)
-		require.ErrorIs(t, awaitForwardGatewayTestValue(t, client).err, unix.ECONNRESET)
+		for range failedBatchSize {
+			require.ErrorIs(t, awaitForwardGatewayTestValue(t, failed).err, unix.ECONNRESET)
+		}
 		require.EqualValues(t, gatewayTestSize, f.gatewayTCP.Load())
 		require.EqualValues(t, 2, f.nftUpdates.Load())
 		f.requireLeases(t)
@@ -413,7 +421,7 @@ func TestForwardGatewayDialKernelPrivateNS(t *testing.T) {
 		require.NoError(t, awaitForwardGatewayTestValue(t, f.dialBurst(1)).err)
 		require.EqualValues(t, 3, f.nftUpdates.Load())
 		require.EqualValues(t, gatewayTestSize+1, f.gatewayTCP.Load())
-		t.Log("verified A=1 AAAA=1 nft=1 echoes=128; failed renewal admitted zero gateway connections; next renewal succeeded")
+		t.Log("verified delayed DNS: A=1 AAAA=1 nft=1 echoes=128; failed renewal rejected all eight tunnels; next renewal succeeded")
 	})
 }
 

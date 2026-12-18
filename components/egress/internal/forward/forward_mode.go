@@ -29,8 +29,6 @@ import (
 	"syscall"
 	"time"
 
-	"golang.org/x/sync/singleflight"
-
 	"github.com/alibaba/opensandbox/egress/internal/scan"
 	"github.com/alibaba/opensandbox/egress/internal/shared"
 	"github.com/alibaba/opensandbox/egress/pkg/config"
@@ -191,36 +189,64 @@ func newForwardGatewayResolver(
 	if len(staticIPs) > 0 {
 		return resolve
 	}
-	var pending singleflight.Group
+	type gatewayBatch struct {
+		done    chan struct{}
+		cancel  context.CancelFunc
+		waiters int
+		ips     []netip.Addr
+		err     error
+	}
+	var mu sync.Mutex
+	var pending *gatewayBatch
 	return func(ctx context.Context, host string) ([]netip.Addr, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		// The candidates belong to this gateway. A probe or dial can stop
-		// waiting without interrupting resolution and authorization for others.
-		result := pending.DoChan("gateway", func() (any, error) {
+		mu.Lock()
+		batch := pending
+		if batch == nil {
 			workCtx, cancel := context.WithTimeout(sidecarCtx, forwardGatewayResolveTimeout)
-			defer cancel()
-			if err := workCtx.Err(); err != nil {
-				return nil, err
-			}
-			ips, err := resolve(workCtx, host)
-			if err != nil {
-				return nil, err
-			}
-			return ips, workCtx.Err()
-		})
+			batch = &gatewayBatch{done: make(chan struct{}), cancel: cancel}
+			pending = batch
+			go func() {
+				defer cancel()
+				batch.err = workCtx.Err()
+				if batch.err == nil {
+					batch.ips, batch.err = resolve(workCtx, host)
+					if batch.err == nil {
+						batch.err = workCtx.Err()
+					}
+				}
+				mu.Lock()
+				if pending == batch {
+					pending = nil
+				}
+				close(batch.done)
+				mu.Unlock()
+			}()
+		}
+		batch.waiters++
+		mu.Unlock()
+
 		select {
 		case <-ctx.Done():
+			mu.Lock()
+			batch.waiters--
+			if pending == batch && batch.waiters == 0 {
+				// A new probe can retry while the abandoned lookup unwinds.
+				pending = nil
+				batch.cancel()
+			}
+			mu.Unlock()
 			return nil, ctx.Err()
-		case resolved := <-result:
+		case <-batch.done:
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if resolved.Err != nil {
-				return nil, resolved.Err
+			if batch.err != nil {
+				return nil, batch.err
 			}
-			return resolved.Val.([]netip.Addr), nil
+			return batch.ips, nil
 		}
 	}
 }
