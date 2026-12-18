@@ -242,26 +242,38 @@ def assert_true(cond: bool, msg: str) -> None:
         raise AssertionError(msg)
 
 
-# 0. Verify no sandbox container has upstream helper code or demo credentials in files/env
-isolation_script = "\n".join([
-    "import os",
-    "assert not os.path.exists('/upstream.py') and not os.path.exists('/mock_services.py')",
-    "client_src = open('/client.py', encoding='utf-8').read()",
-    "env_blob = '\\n'.join(f'{k}={v}' for k, v in os.environ.items())",
-    "for secret in ('build-42-secret-key', 'opensandbox-demo-token'):",
-    "    assert secret not in client_src and secret not in env_blob, secret",
-    "print('ISOLATED')",
+# 0. Collect file/env metadata inside each sandbox without passing secret literals,
+#    then perform all credential-absence assertions on the host.
+collect_script = "\n".join([
+    "import json, os",
+    "print(json.dumps({",
+    "    'upstream_exists': os.path.exists('/upstream.py'),",
+    "    'mock_exists': os.path.exists('/mock_services.py'),",
+    "    'client_src': open('/client.py', encoding='utf-8').read(),",
+    "    'env': dict(os.environ),",
+    "}))",
 ])
 for sbx in (SBX_AUTH, SBX_OTHER, SBX_BADAUTH):
     proc = subprocess.run(
-        ["docker", "exec", sbx, "python", "-c", isolation_script],
+        ["docker", "exec", sbx, "python", "-c", collect_script],
         capture_output=True,
         text=True,
     )
     assert_true(
-        proc.returncode == 0 and proc.stdout.strip() == "ISOLATED",
-        f"Secret isolation check failed in {sbx}: rc={proc.returncode} out={proc.stdout!r} err={proc.stderr!r}",
+        proc.returncode == 0,
+        f"Secret isolation probe failed in {sbx}: rc={proc.returncode} out={proc.stdout!r} err={proc.stderr!r}",
     )
+    snap = json.loads(proc.stdout)
+    assert_true(
+        not snap["upstream_exists"] and not snap["mock_exists"],
+        f"Unexpected upstream helper found in {sbx}: {snap}",
+    )
+    env_blob = "\n".join(f"{k}={v}" for k, v in snap["env"].items())
+    for secret in ("build-42-secret-key", "opensandbox-demo-token"):
+        assert_true(
+            secret not in snap["client_src"] and secret not in env_blob,
+            f"Secret {secret!r} leaked into {sbx}",
+        )
 print("[PASS] No sandbox contains upstream helper code or demo credentials in files or environment")
 
 # 1. Authorized sandbox + GET /v1/builds/42/status -> 200 with key injected
