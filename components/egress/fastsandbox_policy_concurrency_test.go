@@ -247,7 +247,7 @@ func TestFastSandboxPolicyRelayPatchAndDeleteTargets(t *testing.T) {
 		strPtr(`{"defaultAction":"allow","egress":[{"action":"deny","target":"a.com"},{"action":"allow","target":"b.com"},{"action":"deny","ports":[25,587]}]}`))).Code)
 	require.Equal(t, http.StatusOK, doAction(t, s, hookBody(t, uid, "rt-1", "att-1", constants.HookDataPlaneReady)).Code)
 
-	// Merge rules in a single PATCH hop: in-place replace, first-wins, append new.
+	// Merge rules in a single PATCH hop: incoming rules prepended (first-wins), existing same-scope evicted.
 	rec := doPolicy(t, s, http.MethodPatch, uid, `{
 		"expectedRevision": 1,
 		"egress": [
@@ -266,10 +266,10 @@ func TestFastSandboxPolicyRelayPatchAndDeleteTargets(t *testing.T) {
 	require.Len(t, got.Egress, 4)
 	require.Equal(t, "allow", got.Egress[0].Action)
 	require.Equal(t, "A.COM", got.Egress[0].Target)
-	require.Equal(t, "b.com", got.Egress[1].Target)
-	require.Equal(t, "allow", got.Egress[2].Action)
-	require.Equal(t, []int{587, 25}, got.Egress[2].Ports)
-	require.Equal(t, "c.com", got.Egress[3].Target)
+	require.Equal(t, "allow", got.Egress[1].Action)
+	require.Equal(t, []int{587, 25}, got.Egress[1].Ports)
+	require.Equal(t, "c.com", got.Egress[2].Target)
+	require.Equal(t, "b.com", got.Egress[3].Target)
 
 	// Stale expectedRevision returns 412 without mutating.
 	stale := doPolicy(t, s, http.MethodPatch, uid, `{"expectedRevision":1,"egress":[{"action":"allow","target":"d.com"}]}`, "rt-1")
@@ -284,8 +284,8 @@ func TestFastSandboxPolicyRelayPatchAndDeleteTargets(t *testing.T) {
 	require.NoError(t, json.Unmarshal(doc.Policy, &afterDel))
 	require.Equal(t, policy.ActionAllow, afterDel.DefaultAction)
 	require.Len(t, afterDel.Egress, 2)
-	require.Equal(t, "b.com", afterDel.Egress[0].Target)
-	require.Equal(t, "c.com", afterDel.Egress[1].Target)
+	require.Equal(t, "c.com", afterDel.Egress[0].Target)
+	require.Equal(t, "b.com", afterDel.Egress[1].Target)
 
 	// Validation errors return 400.
 	require.Equal(t, http.StatusBadRequest, doPolicy(t, s, http.MethodPatch, uid, `{}`, "").Code)

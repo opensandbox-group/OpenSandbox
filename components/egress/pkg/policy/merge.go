@@ -96,23 +96,24 @@ func ValidatePatchRules(rules []EgressRule) ([]EgressRule, error) {
 }
 
 // MergeRules applies sidecar/server PATCH merge semantics onto base:
-//   - Incoming rules replace every existing rule sharing the same
-//     (case-insensitive target, sorted ports) scope at the first match's slot.
+//   - Incoming rules are prepended ahead of existing rules (incoming priority,
+//     matching specs/egress-api.yaml and sidecar mergeEgressRules) and evict
+//     every existing rule sharing the same (canonical target, sorted ports) scope.
 //   - Within one patch payload, the first rule for a scope wins.
-//   - Existing rules for other scopes remain untouched (duplicates included),
-//     and base.DefaultAction is preserved.
+//   - Existing rules for other scopes remain in their original relative order
+//     (untouched duplicates included), and base.DefaultAction is preserved.
 func MergeRules(base *NetworkPolicy, rules []EgressRule) (*NetworkPolicy, error) {
 	normalizedIncoming, err := ValidatePatchRules(rules)
 	if err != nil {
 		return nil, err
 	}
-	incoming := make(map[string]EgressRule, len(normalizedIncoming))
-	incomingOrder := make([]string, 0, len(normalizedIncoming))
+	patched := make(map[string]struct{}, len(normalizedIncoming))
+	dedupedIncoming := make([]EgressRule, 0, len(normalizedIncoming))
 	for _, r := range normalizedIncoming {
 		key := ruleScopeKey(r)
-		if _, exists := incoming[key]; !exists {
-			incoming[key] = r
-			incomingOrder = append(incomingOrder, key)
+		if _, exists := patched[key]; !exists {
+			patched[key] = struct{}{}
+			dedupedIncoming = append(dedupedIncoming, cloneRule(r))
 		}
 	}
 
@@ -125,23 +126,11 @@ func MergeRules(base *NetworkPolicy, rules []EgressRule) (*NetworkPolicy, error)
 		baseRules = base.Egress
 	}
 
-	merged := make([]EgressRule, 0, len(baseRules)+len(incomingOrder))
-	replaced := make(map[string]bool, len(incomingOrder))
+	merged := make([]EgressRule, 0, len(dedupedIncoming)+len(baseRules))
+	merged = append(merged, dedupedIncoming...)
 	for _, r := range baseRules {
-		key := ruleScopeKey(r)
-		inc, ok := incoming[key]
-		if !ok {
+		if _, replaced := patched[ruleScopeKey(r)]; !replaced {
 			merged = append(merged, cloneRule(r))
-			continue
-		}
-		if !replaced[key] {
-			merged = append(merged, cloneRule(inc))
-			replaced[key] = true
-		}
-	}
-	for _, key := range incomingOrder {
-		if !replaced[key] {
-			merged = append(merged, cloneRule(incoming[key]))
 		}
 	}
 
