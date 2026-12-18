@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/mdlayher/netlink"
 )
 
@@ -200,11 +201,11 @@ func (c *compiler) lookupSetMeta(table, name string) (setMeta, bool) {
 
 func knownSetMeta(table, name string) (setMeta, bool) {
 	switch table {
-	case "opensandbox":
+	case constants.NftTableSidecar:
 		switch name {
-		case "dyn_allow_v4":
+		case constants.NftSetDynamicAllowV4:
 			return setMeta{hasTimeout: true}, true
-		case "dyn_allow_v6":
+		case constants.NftSetDynamicAllowV6:
 			return setMeta{isV6: true, hasTimeout: true}, true
 		}
 	case "opensandbox-fast-sandbox":

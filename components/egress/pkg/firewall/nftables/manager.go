@@ -91,7 +91,7 @@ var errStaticPlanExpired = errors.New("nftables replacement expired before submi
 
 type Manager struct {
 	run          runner // Raw nft runner; full table writes add telemetry at submission.
-	runDNSLease  runner
+	runDNSLease  runner // Netlink runner for DNS lease writes. If nil, use run.
 	opts         Options
 	mu           sync.Mutex
 	quiesced     atomic.Bool
