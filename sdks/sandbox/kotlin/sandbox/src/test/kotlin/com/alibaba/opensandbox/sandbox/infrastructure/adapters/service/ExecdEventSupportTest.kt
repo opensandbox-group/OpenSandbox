@@ -16,6 +16,7 @@
 
 package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 
+import com.alibaba.opensandbox.sandbox.api.models.execd.EventNode
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.Execution
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.ExecutionComplete
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.ExecutionError
@@ -29,11 +30,66 @@ import org.junit.jupiter.api.assertThrows
 class ExecdEventSupportTest {
     private val reported = mutableListOf<Pair<String, Throwable>>()
 
-    private fun decode(line: String): com.alibaba.opensandbox.sandbox.api.models.execd.EventNode? =
-        ExecdEventSupport.decodeEventLine(line) { line, error -> reported.add(line to error) }
+    private fun payloads(body: String): List<String> = ExecdEventSupport.eventPayloads(body.reader().buffered()).toList()
+
+    private fun decode(payload: String): EventNode? =
+        ExecdEventSupport.decodeEvent(payload) { failing, error -> reported.add(failing to error) }
 
     @Test
-    fun `decodes bare NDJSON payload lines`() {
+    fun `payloads are bare NDJSON lines`() {
+        assertEquals(
+            listOf("""{"type":"stdout","text":"a"}""", """{"type":"stdout","text":"b"}"""),
+            payloads("{\"type\":\"stdout\",\"text\":\"a\"}\n\n{\"type\":\"stdout\",\"text\":\"b\"}\n"),
+        )
+    }
+
+    @Test
+    fun `payloads are the same with CRLF line endings`() {
+        assertEquals(listOf("{\"n\":1}", "{\"n\":2}"), payloads("{\"n\":1}\r\n\r\n{\"n\":2}\r\n"))
+    }
+
+    @Test
+    fun `data fields drop the prefix and only one space`() {
+        assertEquals(
+            listOf("{\"n\":1}", "{\"n\":2}", " {\"n\":3}"),
+            payloads("data:{\"n\":1}\n\ndata: {\"n\":2}\n\ndata:  {\"n\":3}\n\n"),
+        )
+    }
+
+    @Test
+    fun `skips SSE framing and blank lines`() {
+        assertEquals(emptyList<String>(), payloads(": keep-alive\nevent: stdout\nid: 42\nretry: 3000\n\n   \n"))
+    }
+
+    @Test
+    fun `joins a data field split over several lines at the blank line`() {
+        val body = "data: {\"type\":\"stdout\",\ndata: \"text\":\"hi\",\"timestamp\":2}\n\n"
+
+        val payload = payloads(body).single()
+        val node = decode(payload)
+
+        assertEquals("{\"type\":\"stdout\",\n\"text\":\"hi\",\"timestamp\":2}", payload)
+        assertEquals("hi", node!!.text)
+        assertTrue(reported.isEmpty())
+    }
+
+    @Test
+    fun `delivers complete data objects that have no blank line between them`() {
+        assertEquals(listOf("{\"n\":1}", "{\"n\":2}"), payloads("data: {\"n\":1}\ndata: {\"n\":2}\n"))
+    }
+
+    @Test
+    fun `delivers a split data field cut off by the end of the stream`() {
+        assertEquals(listOf("{\"n\":\n1}"), payloads("data: {\"n\":\ndata: 1}"))
+    }
+
+    @Test
+    fun `drops only one BOM at the start of the stream`() {
+        assertEquals(listOf("\uFEFFfirst", "\uFEFFsecond"), payloads("\uFEFF\uFEFFfirst\n\uFEFFsecond\n"))
+    }
+
+    @Test
+    fun `decodes a payload`() {
         val node = decode("""{"type":"stdout","timestamp":1,"text":"hi"}""")
         assertNotNull(node)
         assertEquals("stdout", node!!.type)
@@ -42,48 +98,11 @@ class ExecdEventSupportTest {
     }
 
     @Test
-    fun `decodes data-prefixed frames with and without the single space`() {
-        val noSpace = decode("""data:{"type":"stdout","timestamp":1,"text":"a"}""")
-        assertNotNull(noSpace)
-        assertEquals("a", noSpace!!.text)
-
-        val oneSpace = decode("""data: {"type":"stdout","timestamp":2,"text":"b"}""")
-        assertNotNull(oneSpace)
-        assertEquals("b", oneSpace!!.text)
-        assertTrue(reported.isEmpty())
-    }
-
-    @Test
-    fun `preserves interior whitespace after the data prefix`() {
-        // Only one leading space is SSE framing; the payload keeps its whitespace.
-        val node = decode("""data:  {"type":"stdout","timestamp":3,"text":"  spaced  "}""")
-        assertNotNull(node)
-        assertEquals("  spaced  ", node!!.text)
-        assertTrue(reported.isEmpty())
-    }
-
-    @Test
-    fun `skips SSE framing lines`() {
-        assertNull(decode(": keep-alive comment"))
-        assertNull(decode("event: stdout"))
-        assertNull(decode("id: 42"))
-        assertNull(decode("retry: 3000"))
-        assertTrue(reported.isEmpty())
-    }
-
-    @Test
-    fun `skips blank lines`() {
-        assertNull(decode(""))
-        assertNull(decode("   "))
-        assertTrue(reported.isEmpty())
-    }
-
-    @Test
-    fun `reports malformed payload lines through onError and returns null`() {
-        val node = decode("data: {not json")
+    fun `reports malformed payloads through onError and returns null`() {
+        val node = decode("{not json")
         assertNull(node)
         assertEquals(1, reported.size)
-        assertEquals("data: {not json", reported[0].first)
+        assertEquals("{not json", reported[0].first)
         assertTrue(reported[0].second is Exception)
     }
 
@@ -91,36 +110,20 @@ class ExecdEventSupportTest {
     fun `reports linkage errors through onError and rethrows them`() {
         val boom = AbstractMethodError("missing typeParametersSerializers()")
         val linkageReported = mutableListOf<Pair<String, Throwable>>()
-        val rawLine = """data: {"type":"error","timestamp":1}"""
+        val payload = """{"type":"error","timestamp":1}"""
 
         val thrown =
             assertThrows<AbstractMethodError> {
-                ExecdEventSupport.decodeEventLine(
-                    rawLine,
+                ExecdEventSupport.decodeEvent(
+                    payload,
                     decodePayload = { throw boom },
-                ) { line, error -> linkageReported.add(line to error) }
+                ) { failing, error -> linkageReported.add(failing to error) }
             }
 
         assertEquals(boom, thrown)
         assertEquals(1, linkageReported.size)
-        assertEquals(rawLine, linkageReported[0].first)
+        assertEquals(payload, linkageReported[0].first)
         assertEquals(boom, linkageReported[0].second)
-    }
-
-    @Test
-    fun `decodes payload lines the same way regardless of line endings`() {
-        // Adapters feed reader.lineSequence() output: CRLF is already stripped.
-        val node = decode("""{"type":"complete","timestamp":4}""")
-        assertNotNull(node)
-        assertEquals("complete", node!!.type)
-        assertTrue(reported.isEmpty())
-    }
-
-    @Test
-    fun `event lines drop only one BOM at the start of the stream`() {
-        val body = "\uFEFF\uFEFFfirst\n\uFEFFsecond\n"
-        val lines = ExecdEventSupport.eventLines(body.reader().buffered()).toList()
-        assertEquals(listOf("\uFEFFfirst", "\uFEFFsecond"), lines)
     }
 
     @Test
