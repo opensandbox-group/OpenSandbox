@@ -319,6 +319,9 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 	if recovery := s.vaultRecovery.Load(); recovery != nil {
 		return http.StatusServiceUnavailable, fmt.Errorf("vault persistence recovery required: %s", recovery.reason)
 	}
+	if status, msg := s.vaultMitmWriteStatusLocked(); status != 0 {
+		return status, errors.New(msg)
+	}
 	if entry, ok := s.vaults[subj]; ok {
 		if entry.vaultStateUnknown {
 			return http.StatusServiceUnavailable, errors.New("vault state is unknown; refusing snapshot import")

@@ -262,12 +262,11 @@ func MergeAlwaysOverlay(user *NetworkPolicy, alwaysDeny, alwaysAllow []EgressRul
 		user = DefaultDenyPolicy()
 	}
 	out := *user
-	out.Egress = append([]EgressRule(nil), user.Egress...)
-	n := len(alwaysDeny) + len(alwaysAllow) + len(out.Egress)
+	n := len(alwaysDeny) + len(alwaysAllow) + len(user.Egress)
 	merged := make([]EgressRule, 0, n)
 	merged = append(merged, alwaysDeny...)
 	merged = append(merged, alwaysAllow...)
-	merged = append(merged, out.Egress...)
+	merged = append(merged, user.Egress...)
 	out.Egress = merged
 	warnPortAllowRulesBlockedByCap(user.Egress, alwaysDeny)
 	return ensureDefaults(&out)

@@ -17,6 +17,7 @@ package iptables
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
@@ -35,10 +36,13 @@ func transparentHTTPRules(localPort int, mitmUID uint32, dports, op string) [][]
 	target := strconv.Itoa(localPort)
 	uid := strconv.FormatUint(uint64(mitmUID), 10)
 	loopRules := [][]string{
-		{"iptables", "-t", "nat", op, "OUTPUT", "-p", "tcp", "-d", "127.0.0.0/8", "-j", "RETURN"},
+		{"iptables", "-t", "nat", op, "OUTPUT", "-p", "tcp", "-d", "127.0.0.0/8", "-m", "multiport", "--dports", dports, "-j", "RETURN"},
 	}
 	for _, mark := range scanRuleMarks(op) {
 		loopRules = append(loopRules, []string{"iptables", "-t", "nat", op, "OUTPUT", "-p", "tcp", "-m", "mark", "--mark", mark, "-j", "RETURN"})
+	}
+	if op == "-D" || strings.TrimSpace(os.Getenv(constants.EnvBlockedWebhook)) != "" {
+		loopRules = append(loopRules, []string{"iptables", "-t", "nat", op, "OUTPUT", "-p", "tcp", "-m", "mark", "--mark", constants.BlockedWebhookMarkHex, "-j", "RETURN"})
 	}
 	redir := [][]string{
 		{
@@ -72,6 +76,9 @@ func transparentNftScript(localPort int, mitmUID uint32, dports string) string {
 		for _, mark := range constants.ScanControlMarks() {
 			fmt.Fprintf(&b, "add rule %s %s output meta mark %s return\n", family, mitmRedirectNftTable, mark)
 		}
+		if strings.TrimSpace(os.Getenv(constants.EnvBlockedWebhook)) != "" {
+			fmt.Fprintf(&b, "add rule %s %s output meta mark %s return\n", family, mitmRedirectNftTable, constants.BlockedWebhookMarkHex)
+		}
 		fmt.Fprintf(&b, "add rule %s %s output meta skuid %s tcp dport { %s } return\n", family, mitmRedirectNftTable, uid, ports)
 		fmt.Fprintf(&b, "add rule %s %s output tcp dport { %s } redirect to :%d\n", family, mitmRedirectNftTable, ports, localPort)
 	}
@@ -81,6 +88,9 @@ func transparentNftScript(localPort int, mitmUID uint32, dports string) string {
 func setupTransparentNft(ctx context.Context, r redirectRunner, localPort int, mitmUID uint32, dports string) error {
 	script := transparentNftScript(localPort, mitmUID, dports)
 	output, err := r.runNft(ctx, script)
+	if err != nil && isNftMissingTableErrorFor(output, err, mitmRedirectNftTable) {
+		output, err = r.runNft(ctx, removeNftDeleteTableLineForOutput(script, mitmRedirectNftTable, output))
+	}
 	if err != nil && isNftMissingTableErrorFor(output, err, mitmRedirectNftTable) {
 		output, err = r.runNft(ctx, removeNftDeleteTableLineFor(script, mitmRedirectNftTable))
 	}
@@ -124,7 +134,16 @@ func SetupTransparentHTTP(localPort int, mitmUID uint32, dports string) error {
 	if redirectBackend() == backendNft {
 		return setupTransparentNft(ctx, r, localPort, mitmUID, dports)
 	}
+	removeTransparentNft(ctx, r)
 	log.Infof("installing iptables transparent: OUTPUT tcp dport %s -> 127.0.0.1:%s (skip uid %s)", dports, target, uid)
+
+	// Remove any pre-existing duplicate rules (including legacy unscoped loopback RETURN) before appending.
+	for _, old := range append(
+		[][]string{{"iptables", "-t", "nat", "-D", "OUTPUT", "-p", "tcp", "-d", "127.0.0.0/8", "-j", "RETURN"}},
+		transparentHTTPRules(localPort, mitmUID, dports, "-D")...,
+	) {
+		_, _ = exec.Command(old[0], old[1:]...).CombinedOutput()
+	}
 
 	rules := transparentHTTPRules(localPort, mitmUID, dports, "-A")
 	var applied [][]string
@@ -158,9 +177,6 @@ func RemoveTransparentHTTP(localPort int, mitmUID uint32, dports string) {
 		return
 	}
 	removeTransparentNft(context.Background(), defaultRedirectRunner())
-	if redirectBackend() == backendNft {
-		return
-	}
 	rules := transparentHTTPRules(localPort, mitmUID, dports, "-D")
 	for i := len(rules) - 1; i >= 0; i-- {
 		args := rules[i]

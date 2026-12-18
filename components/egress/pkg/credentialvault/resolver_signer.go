@@ -107,10 +107,6 @@ func LoadResolverCredentialSigner() (*ResolverCredentialSigner, error) {
 	return loadResolverCredentialSignerWithGen(os.Getenv, os.ReadFile, realSignerDirSnapshot)
 }
 
-func loadResolverCredentialSigner(getenv func(string) string, readFile func(string) ([]byte, error)) (*ResolverCredentialSigner, error) {
-	return loadResolverCredentialSignerWithGen(getenv, readFile, nil)
-}
-
 func loadResolverCredentialSignerWithGen(
 	getenv func(string) string,
 	readFile func(string) ([]byte, error),

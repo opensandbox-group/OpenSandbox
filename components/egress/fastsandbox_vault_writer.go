@@ -171,6 +171,9 @@ func (s *fastSandboxPolicyServer) handleVaultInitialization(w http.ResponseWrite
 		pol := s.vaultValidationPolicy(subj)
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if status, msg := s.vaultMitmWriteStatusLocked(); status != 0 {
+			return func() { http.Error(w, msg, status) }
+		}
 		if s.vaultRecoveryActive() || s.vaultFiles == nil || s.subjectRebindingLocked(subj) || s.vaultSealedLocked(subj) {
 			return func() { http.Error(w, "Vault initialization unavailable", 503) }
 		}
@@ -361,6 +364,9 @@ func (s *fastSandboxPolicyServer) handleVaultState(w http.ResponseWriter, r *htt
 			}
 			reply := s.writerReply(record, vf, full)
 			return func() { writeJSON(w, 200, reply) }
+		}
+		if status, msg := s.vaultMitmWriteStatusLocked(); status != 0 {
+			return func() { http.Error(w, msg, status) }
 		}
 		if req.ExpectedState != (vaultStateToken{vf.StateLineage, vf.StateRevision}) {
 			return func() { http.Error(w, "private state precondition mismatch", 412) }

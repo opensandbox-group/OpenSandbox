@@ -36,6 +36,14 @@ const (
 	TelemetryMarkHex   = "0x8"
 )
 
+// BlockedWebhookMarkValue is the SO_MARK set on the egress sidecar's own
+// denied-hostname webhook sockets so notifications bypass transparent MITM
+// capture and reach only the operator-configured webhook endpoint.
+const (
+	BlockedWebhookMarkValue = 0x20
+	BlockedWebhookMarkHex   = "0x20"
+)
+
 const (
 	EgressAuthTokenHeader = "OPENSANDBOX-EGRESS-AUTH"
 )

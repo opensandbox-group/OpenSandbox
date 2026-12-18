@@ -335,14 +335,9 @@ def resume_sandbox(
     Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
     """
     if request is not None and request.timeout is not None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={
-                "code": SandboxErrorCodes.API_NOT_SUPPORTED,
-                "message": "Setting a timeout on resume is not supported. Omit timeout or set it to null.",
-            },
-        )
-    sandbox_service.resume_sandbox(sandbox_id)
+        sandbox_service.resume_sandbox_with_timeout(sandbox_id, request.timeout)
+    else:
+        sandbox_service.resume_sandbox(sandbox_id)
     return Response(status_code=status.HTTP_202_ACCEPTED)
 
 

@@ -21,6 +21,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -30,6 +31,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -158,7 +160,11 @@ func (p *NetworkPolicy) summary() string {
 }
 
 func (p *NetworkPolicy) fingerprint() string {
+	if p == nil {
+		return ""
+	}
 	var b strings.Builder
+	fmt.Fprintf(&b, "default=%s;", p.DefaultAction)
 	for _, r := range p.Egress {
 		fmt.Fprintf(&b, "%s:%s;", r.Action, r.Target)
 	}
@@ -168,18 +174,24 @@ func (p *NetworkPolicy) fingerprint() string {
 // matchIP returns "" when no static IP/CIDR rule matches (any allow must then
 // be DNS-learned).
 func (p *NetworkPolicy) matchIP(ip netip.Addr) (string, string) {
-	if p == nil {
+	if p == nil || !ip.IsValid() {
 		return "", ""
 	}
+	unmapped := ip.Unmap()
 	for _, r := range p.Egress {
-		if a, err := netip.ParseAddr(r.Target); err == nil {
-			if a == ip.Unmap() || a == ip {
+		target := strings.TrimSpace(r.Target)
+		if a, err := netip.ParseAddr(target); err == nil && a.Zone() == "" {
+			if a.Unmap() == unmapped {
 				return r.Action, r.Target
 			}
 			continue
 		}
-		if pfx, err := netip.ParsePrefix(r.Target); err == nil {
-			if pfx.Contains(ip.Unmap()) || pfx.Contains(ip) {
+		if pfx, err := netip.ParsePrefix(target); err == nil && pfx.Addr().Zone() == "" {
+			masked := pfx.Masked()
+			if masked.Addr().Is4In6() {
+				masked = netip.PrefixFrom(masked.Addr().Unmap(), masked.Bits()-96)
+			}
+			if masked.Contains(unmapped) || pfx.Contains(ip) {
 				return r.Action, r.Target
 			}
 		}
@@ -188,13 +200,9 @@ func (p *NetworkPolicy) matchIP(ip netip.Addr) (string, string) {
 }
 
 // matchDomain mirrors the sidecar's first-match semantics, falling back to
-// defaultAction. Targets are classified in the evaluator's normalizePolicy
-// order: IP and CIDR rules are matched on the trimmed original target and
-// never here (they are enforced by matchIP and the nft sets), so a dotted
-// literal like "1.2.3.4." stays a domain rule because netip rejects the
-// trailing dot. Domain patterns are then normalized exactly like the
-// evaluator's normalizeDomainPattern (lowercase, drop one trailing root
-// dot), so the probe reports the same verdict as the sidecar's Evaluate.
+// defaultAction. Valid IP and CIDR rules are skipped here (they are enforced
+// by matchIP and the nft sets), while domain patterns are normalized like the
+// evaluator's normalizeDomainPattern (lowercase, drop one trailing root dot).
 func (p *NetworkPolicy) matchDomain(domain string) (string, string) {
 	if p == nil {
 		return "deny", "policy API unavailable"
@@ -205,11 +213,7 @@ func (p *NetworkPolicy) matchDomain(domain string) (string, string) {
 		if target == "" {
 			continue
 		}
-		// Classify the trimmed original in normalizePolicy's order: IP and
-		// CIDR rules are enforced by matchIP and the nft sets, never here.
-		// netip rejects a trailing root dot, so "1.2.3.4." stays a domain
-		// rule and matches, while "1.2.3.4" is skipped.
-		if mustAddr(target).IsValid() {
+		if a, err := netip.ParseAddr(target); err == nil && a.Zone() == "" {
 			continue
 		}
 		if _, err := netip.ParsePrefix(target); err == nil {
@@ -398,10 +402,16 @@ func (w *nftWatcher) hasIP(ip string) (bool, float64) {
 }
 
 func execCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
-	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	cmd := exec.CommandContext(ctx, name, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "),
-			err, strings.TrimSpace(string(out)))
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = strings.TrimSpace(string(out))
+		}
+		return nil, fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, detail)
 	}
 	return out, nil
 }
@@ -412,12 +422,26 @@ type flowKey struct {
 }
 
 type flowWatcher struct {
-	proc  string
-	flows map[flowKey]string
+	proc          string
+	listenerPorts map[string]struct{}
+	flows         map[flowKey]string
 }
 
-func newFlowWatcher(proc string) *flowWatcher {
-	return &flowWatcher{proc: proc, flows: map[flowKey]string{}}
+func newFlowWatcher(proc string, extraListenerPorts ...string) *flowWatcher {
+	ports := map[string]struct{}{
+		"15353": {},
+		"18080": {},
+		"18081": {},
+	}
+	if mp := strings.TrimSpace(os.Getenv("OPENSANDBOX_EGRESS_MITMPROXY_PORT")); mp != "" {
+		ports[mp] = struct{}{}
+	}
+	for _, p := range extraListenerPorts {
+		if p != "" {
+			ports[p] = struct{}{}
+		}
+	}
+	return &flowWatcher{proc: proc, listenerPorts: ports, flows: map[flowKey]string{}}
 }
 
 func (w *flowWatcher) poll() (established, closed []flowKey, err error) {
@@ -436,7 +460,7 @@ func (w *flowWatcher) poll() (established, closed []flowKey, err error) {
 				continue
 			}
 			_, lport, ok := parseProcAddr(fields[1])
-			if !ok || isEgressListener(lport) {
+			if !ok || w.isListenerPort(lport) {
 				continue
 			}
 			ip, port, ok := parseProcAddr(fields[2])
@@ -444,17 +468,13 @@ func (w *flowWatcher) poll() (established, closed []flowKey, err error) {
 				continue
 			}
 			st := fields[3]
-			if st == "01" || st == "02" {
+			if st == "01" {
 				current[flowKey{ip, port}] = st
 			}
 		}
 	}
-	for k, st := range current {
-		old, seen := w.flows[k]
-		if st == "02" && !seen {
-			continue
-		}
-		if st == "01" && (!seen || old != "01") {
+	for k := range current {
+		if _, seen := w.flows[k]; !seen {
 			established = append(established, k)
 		}
 	}
@@ -500,13 +520,28 @@ func isLoopback(ip string) bool {
 	return err != nil || addr.IsLoopback() || addr.IsUnspecified()
 }
 
-// isEgressListener drops inbound legs: accepted sockets on the sidecar's own
+// isListenerPort drops inbound legs: accepted sockets on the sidecar's own
 // listeners have the listener port as the LOCAL port.
-func isEgressListener(port string) bool {
-	return port == "18080" || port == "15353"
+func (w *flowWatcher) isListenerPort(port string) bool {
+	if w != nil && w.listenerPorts != nil {
+		_, ok := w.listenerPorts[port]
+		return ok
+	}
+	return port == "18080" || port == "18081" || port == "15353"
+}
+
+func addrPortFromURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.Port()
 }
 
 func runTrace(addr, nftBin string, interval time.Duration, proc string) {
+	if interval <= 0 {
+		interval = time.Second
+	}
 	bar := paint(cDim, "─────────────────────────────────────────────────────────────")
 	fmt.Println(bar)
 	fmt.Printf(" %s %s\n", paint(cBold, "egress-trace"),
@@ -523,7 +558,7 @@ func runTrace(addr, nftBin string, interval time.Duration, proc string) {
 	var lastSummary string
 
 	nftw := newNftWatcher(nftBin)
-	floww := newFlowWatcher(proc)
+	floww := newFlowWatcher(proc, addrPortFromURL(addr))
 
 	// First snapshot is the baseline: existing sets are state, not events.
 	if _, _, err := nftw.poll(); err != nil {
@@ -548,13 +583,15 @@ func runTrace(addr, nftBin string, interval time.Duration, proc string) {
 				fmt.Printf("%s %s %s %s\n", stampDim(), paint(cBold, "POLICY"),
 					paint(cBold, "mode="+st.Mode),
 					paint(cDim, pol.summary()))
-				for _, r := range pol.Egress {
-					color := cGreen
-					if orDeny(r.Action) == "deny" {
-						color = cRed
+				if pol != nil {
+					for _, r := range pol.Egress {
+						color := cGreen
+						if orDeny(r.Action) == "deny" {
+							color = cRed
+						}
+						fmt.Printf("         %s %s\n", paint(color, fmt.Sprintf("%-5s", orDeny(r.Action))),
+							paint(cBold, r.Target))
 					}
-					fmt.Printf("         %s %s\n", paint(color, fmt.Sprintf("%-5s", orDeny(r.Action))),
-						paint(cBold, r.Target))
 				}
 				lastSummary = sum
 			}
@@ -575,7 +612,11 @@ func runTrace(addr, nftBin string, interval time.Duration, proc string) {
 						srcColor = cGreen
 					}
 				} else if strings.Contains(lc.IP, "/") || strings.Contains(lc.IP, "-") {
-					src, srcColor = "static CIDR rule", cGreen
+					if strings.Contains(lc.Set, "deny") {
+						src, srcColor = "static CIDR deny", cRed
+					} else {
+						src, srcColor = "static CIDR rule", cGreen
+					}
 				}
 				ttl := ""
 				if lc.Expires > 0 {
@@ -617,7 +658,7 @@ func runTrace(addr, nftBin string, interval time.Duration, proc string) {
 				fmt.Printf("%s %s %s %s %s\n",
 					stampDim(),
 					paint(cBold+cCyan, "FLOW  "),
-					paint(cBold, f.IP+":"+f.Port),
+					paint(cBold, net.JoinHostPort(f.IP, f.Port)),
 					paint(cGreen, "ESTABLISHED"),
 					paint(noteColor, note))
 			}
@@ -625,7 +666,7 @@ func runTrace(addr, nftBin string, interval time.Duration, proc string) {
 				fmt.Printf("%s %s %s %s\n",
 					stampDim(),
 					paint(cDim, "FLOW  "),
-					paint(cDim, f.IP+":"+f.Port),
+					paint(cDim, net.JoinHostPort(f.IP, f.Port)),
 					paint(cDim, "closed"))
 			}
 		}

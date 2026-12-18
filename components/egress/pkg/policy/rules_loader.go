@@ -22,7 +22,6 @@ import (
 
 type alwaysRuleFileState struct {
 	path    string
-	action  string
 	load    func(path string) ([]EgressRule, error)
 	exists  bool
 	modTime time.Time
@@ -53,8 +52,8 @@ func newAlwaysRuleLoader(refreshInterval time.Duration, denyPath, allowPath, por
 	}
 	return &AlwaysRuleLoader{
 		refreshInterval: refreshInterval,
-		denyState:       alwaysRuleFileState{path: denyPath, action: ActionDeny, load: loadAlwaysRuleFileWithAction(ActionDeny)},
-		allowState:      alwaysRuleFileState{path: allowPath, action: ActionAllow, load: loadAlwaysRuleFileWithAction(ActionAllow)},
+		denyState:       alwaysRuleFileState{path: denyPath, load: loadAlwaysRuleFileWithAction(ActionDeny)},
+		allowState:      alwaysRuleFileState{path: allowPath, load: loadAlwaysRuleFileWithAction(ActionAllow)},
 		portsState:      alwaysRuleFileState{path: portsPath, load: loadPortFloorRules},
 	}
 }

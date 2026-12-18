@@ -17,6 +17,7 @@ package nftables
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 )
 
 // normalizeNFTIntervalSet drops entries that are redundant for nftables sets with
@@ -64,14 +65,13 @@ func parseAsPrefix(s string) (netip.Prefix, error) {
 }
 
 func uniquePrefixes(prefs []netip.Prefix) []netip.Prefix {
-	seen := make(map[string]struct{}, len(prefs))
+	seen := make(map[netip.Prefix]struct{}, len(prefs))
 	out := make([]netip.Prefix, 0, len(prefs))
 	for _, p := range prefs {
-		k := p.String()
-		if _, ok := seen[k]; ok {
+		if _, ok := seen[p]; ok {
 			continue
 		}
-		seen[k] = struct{}{}
+		seen[p] = struct{}{}
 		out = append(out, p)
 	}
 	return out
@@ -80,7 +80,7 @@ func uniquePrefixes(prefs []netip.Prefix) []netip.Prefix {
 // strictSupernet reports whether super covers all addresses of sub, with super
 // strictly larger (smaller prefix length) than sub.
 func strictSupernet(super, sub netip.Prefix) bool {
-	if super.Addr().Is4() != sub.Addr().Is4() {
+	if !super.IsValid() || super.Addr().Is4() != sub.Addr().Is4() {
 		return false
 	}
 	if super.Bits() >= sub.Bits() {
@@ -90,16 +90,46 @@ func strictSupernet(super, sub netip.Prefix) bool {
 }
 
 func removeStrictSubnets(prefs []netip.Prefix) []netip.Prefix {
-	out := make([]netip.Prefix, 0, len(prefs))
-	for _, p := range prefs {
-		redundant := false
-		for _, q := range prefs {
-			if strictSupernet(q, p) {
-				redundant = true
-				break
+	if len(prefs) <= 1 {
+		return prefs
+	}
+	sorted := slices.Clone(prefs)
+	slices.SortFunc(sorted, func(a, b netip.Prefix) int {
+		if a.Addr().Is4() != b.Addr().Is4() {
+			if a.Addr().Is4() {
+				return -1
 			}
+			return 1
 		}
-		if !redundant {
+		if c := a.Addr().Compare(b.Addr()); c != 0 {
+			return c
+		}
+		if a.Bits() != b.Bits() {
+			if a.Bits() < b.Bits() {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+	var redundant map[netip.Prefix]struct{}
+	var activeSuper netip.Prefix
+	for _, p := range sorted {
+		if strictSupernet(activeSuper, p) {
+			if redundant == nil {
+				redundant = make(map[netip.Prefix]struct{})
+			}
+			redundant[p] = struct{}{}
+			continue
+		}
+		activeSuper = p
+	}
+	if len(redundant) == 0 {
+		return prefs
+	}
+	out := make([]netip.Prefix, 0, len(prefs)-len(redundant))
+	for _, p := range prefs {
+		if _, drop := redundant[p]; !drop {
 			out = append(out, p)
 		}
 	}

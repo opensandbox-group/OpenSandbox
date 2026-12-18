@@ -81,18 +81,18 @@ func purgeStaleExportedCAFrom(rootDir string) {
 	}
 }
 
-func SyncRootCA(confDirEnv, home string) error {
-	return SyncRootCAContext(context.Background(), confDirEnv, home)
-}
-
 // SyncRootCAContext lets a Classic sidecar abandon its wait for a prior trust-store writer.
 func SyncRootCAContext(ctx context.Context, confDirEnv, home string) error {
-	return exportRootCA(confDirEnv, home, constants.OpenSandboxRootDir, func(cert []byte) error {
+	return exportRootCAContext(ctx, confDirEnv, home, constants.OpenSandboxRootDir, func(cert []byte) error {
 		return installMitmCAInSystemTrust(ctx, cert)
 	})
 }
 
 func exportRootCA(confDirEnv, home, rootDir string, installTrust func([]byte) error) error {
+	return exportRootCAContext(context.Background(), confDirEnv, home, rootDir, installTrust)
+}
+
+func exportRootCAContext(ctx context.Context, confDirEnv, home, rootDir string, installTrust func([]byte) error) error {
 	deadline := time.Now().Add(waitCACert)
 	if err := os.MkdirAll(rootDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", rootDir, err)
@@ -105,7 +105,7 @@ func exportRootCA(confDirEnv, home, rootDir string, installTrust func([]byte) er
 	if err != nil {
 		return fmt.Errorf("resolve shared CA export directory: %w", err)
 	}
-	cert, err := readPrivateCACert(candidateCACertPaths(confDirEnv, home), exportRoot, deadline, (*os.Root).Open)
+	cert, err := readPrivateCACertContext(ctx, candidateCACertPaths(confDirEnv, home), exportRoot, deadline, (*os.Root).Open)
 	if err != nil {
 		return err
 	}

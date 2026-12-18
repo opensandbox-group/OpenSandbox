@@ -525,7 +525,7 @@ func TestWholeDNSHistoryUsesOnlyConfirmedLiveGrants(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(1000, 0)
 	m, w := staticHistoryManager(&now, Options{})
-	old := mustPolicy(t, `{"egress":[{"action":"allow","target":"*.example"},{"action":"deny","target":"::ffff:198.18.0.2","ports":[8443]},{"action":"deny","target":"2001:db8::2%origin0","ports":[8443]},{"action":"deny","ports":[9443]}]}`)
+	old := mustPolicy(t, `{"egress":[{"action":"allow","target":"*.example"},{"action":"deny","target":"::ffff:198.18.0.2","ports":[8443]},{"action":"deny","target":"2001:db8::99","ports":[8443]},{"action":"deny","ports":[9443]}]}`)
 	closed := mustPolicy(t, `{"defaultAction":"deny"}`)
 	require.NoError(t, m.ApplyStatic(ctx, old))
 	expired, pending := netip.MustParseAddr("198.18.0.3"), netip.MustParseAddr("198.18.0.4")
@@ -545,8 +545,10 @@ func TestWholeDNSHistoryUsesOnlyConfirmedLiveGrants(t *testing.T) {
 	w.err = nil
 	m.setLastDropsLocked(EstablishedDrops{CatchAll: true, guardWholeDNS: true}, now)
 	require.NoError(t, m.ApplyStatic(ctx, closed))
+	require.True(t, m.lastDrops.MatchesFlow(v4, 8443), "mapped IPv4 deny normalizes to IPv4 packet identity")
+	require.False(t, m.lastDrops.MatchesFlow(v4, 443), "admitted port on confirmed IPv4 DNS grant is kept")
+	require.False(t, m.lastDrops.MatchesFlow(v6, 8443), "unrelated IPv6 host deny must not drop v6 grant")
 	for _, addr := range []netip.Addr{v4, v6} {
-		require.False(t, m.lastDrops.MatchesFlow(addr, 8443), "mapped or zoned literal must not deny a different packet identity: %s", addr)
 		require.True(t, m.lastDrops.MatchesFlow(addr, 9443), "targetless deny still applies")
 		require.False(t, m.lastDrops.MatchesFlow(addr, 0), "whole admission includes the TCP-zero companion")
 	}

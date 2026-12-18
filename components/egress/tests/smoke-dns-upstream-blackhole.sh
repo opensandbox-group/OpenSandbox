@@ -45,8 +45,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 IMG="opensandbox/egress:local"
 containerName="egress-smoke-dns-upstream-blackhole"
 POLICY_PORT=18080
-# Overwritten each run; inspect locally after failure.
-EGRESS_LOG_FILE="${SCRIPT_DIR}/egress-smoke-dns-upstream-blackhole.egress.log"
+# Overwritten each run; inspect locally after failure (removed on clean pass).
+EGRESS_LOG_FILE="${TMPDIR:-/tmp}/egress-smoke-dns-upstream-blackhole.egress.log"
 
 # Local upstreams: distinct loopback IPs (whole 127/8 is local on lo).
 UPSTREAM_A="127.0.0.2"

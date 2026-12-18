@@ -22,6 +22,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -243,6 +244,9 @@ func TestActionsV2RequiresModeBeforeSideEffects(t *testing.T) {
 }
 
 func TestActionsV2RetirementSurvivesRestartAndRejectsOldSet(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("atomic policy storage requires Linux")
+	}
 	srv, _, _ := fastSandboxTestServer(t)
 	// Exercise actual atomic files, not just the in-memory file seam.
 	srv.policyFiles.newFile = func(path string) (vaultFileStore, error) { return policy.NewAtomicPolicyFile(path) }

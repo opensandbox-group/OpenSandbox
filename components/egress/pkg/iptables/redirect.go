@@ -142,7 +142,12 @@ func (r redirectRunner) setupRedirect(ctx context.Context, port int, exemptDst [
 		script := dnsRedirectNftScript(port, exemptDst)
 		if output, nftErr := r.runNft(ctx, script); nftErr != nil {
 			if isNftMissingTableError(output, nftErr) {
-				if retryOutput, retryErr := r.runNft(ctx, removeNftDeleteTableLine(script)); retryErr != nil {
+				retryScript := removeNftDeleteTableLineForOutput(script, dnsRedirectNftTable, output)
+				retryOutput, retryErr := r.runNft(ctx, retryScript)
+				if retryErr != nil && isNftMissingTableError(retryOutput, retryErr) {
+					retryOutput, retryErr = r.runNft(ctx, removeNftDeleteTableLine(script))
+				}
+				if retryErr != nil {
 					return fmt.Errorf("nft DNS redirect failed: %w (output: %s)", retryErr, strings.TrimSpace(string(retryOutput)))
 				}
 			} else {
@@ -165,7 +170,12 @@ func (r redirectRunner) setupRedirect(ctx context.Context, port int, exemptDst [
 		script := dnsRedirectNftScript(port, exemptDst)
 		if output, nftErr := r.runNft(ctx, script); nftErr != nil {
 			if isNftMissingTableError(output, nftErr) {
-				if retryOutput, retryErr := r.runNft(ctx, removeNftDeleteTableLine(script)); retryErr == nil {
+				retryScript := removeNftDeleteTableLineForOutput(script, dnsRedirectNftTable, output)
+				retryOutput, retryErr := r.runNft(ctx, retryScript)
+				if retryErr != nil && isNftMissingTableError(retryOutput, retryErr) {
+					retryOutput, retryErr = r.runNft(ctx, removeNftDeleteTableLine(script))
+				}
+				if retryErr == nil {
 					log.Infof("nft DNS redirect fallback installed successfully after missing-table retry")
 					return nil
 				} else {
@@ -258,6 +268,25 @@ func removeNftDeleteTableLine(script string) string {
 	return removeNftDeleteTableLineFor(script, dnsRedirectNftTable)
 }
 
+func removeNftDeleteTableLineForOutput(script, table string, output []byte) string {
+	lower := strings.ToLower(string(output))
+	lowerTable := strings.ToLower(table)
+	// Only strip ip6 alone when ip6 specifically failed after ip's delete passed;
+	// when ip (first line) is missing, strip all delete lines for a single clean create.
+	if strings.Contains(lower, "delete table ip6 "+lowerTable) && !strings.Contains(lower, "delete table ip "+lowerTable) {
+		targetLine := "delete table ip6 " + table
+		var lines []string
+		for _, line := range strings.Split(script, "\n") {
+			if strings.TrimSpace(line) == targetLine || strings.TrimSpace(line) == "" {
+				continue
+			}
+			lines = append(lines, line)
+		}
+		return strings.Join(lines, "\n") + "\n"
+	}
+	return removeNftDeleteTableLineFor(script, table)
+}
+
 func removeNftDeleteTableLineFor(script string, table string) string {
 	var lines []string
 	for _, line := range strings.Split(script, "\n") {
@@ -319,6 +348,12 @@ func dnsRedirectNftScript(port int, exemptDst []netip.Addr) string {
 // SetupRedirect: OUTPUT 53 (udp/tcp) → port; sk_mark RETURN (proxy) and per-dst RETURN (exempt list) first.
 func SetupRedirect(port int, exemptDst []netip.Addr) error {
 	log.Infof("installing iptables DNS redirect: OUTPUT port 53 -> %d (mark %s bypass)", port, constants.MarkHex)
+	if redirectBackend() != backendNft {
+		// Remove any pre-existing duplicate rules retained from an earlier sidecar run.
+		for _, old := range dnsRedirectRules(port, exemptDst, "-D") {
+			_, _ = exec.Command(old[0], old[1:]...).CombinedOutput()
+		}
+	}
 	if err := defaultRedirectRunner().setupRedirect(context.Background(), port, exemptDst); err != nil {
 		return err
 	}

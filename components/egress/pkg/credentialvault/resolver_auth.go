@@ -152,7 +152,11 @@ func IsTCPResolverEndpoint(endpoint string) bool {
 // Default ports (:443 for https, :80 for http), bare "/", and trailing slashes
 // are omitted.
 func CanonicalResolverAudience(endpoint string) (string, error) {
-	raw, err := url.Parse(strings.TrimSpace(endpoint))
+	trimmed := strings.TrimSpace(endpoint)
+	if strings.ContainsAny(trimmed, "?#") {
+		return "", fmt.Errorf("canonical audience: endpoint %q must not carry query or fragment", endpoint)
+	}
+	raw, err := url.Parse(trimmed)
 	if err != nil {
 		return "", fmt.Errorf("canonical audience: parse %q: %w", endpoint, err)
 	}
@@ -193,7 +197,11 @@ func CanonicalResolverAudience(endpoint string) (string, error) {
 	} else {
 		authority = host
 	}
-	pathPrefix := strings.TrimRight(raw.EscapedPath(), "/")
+	escapedPath := raw.EscapedPath()
+	if strings.Contains(strings.ToLower(escapedPath), "%2f") {
+		return "", fmt.Errorf("canonical audience: endpoint %q path prefix must not contain encoded slashes", endpoint)
+	}
+	pathPrefix := strings.TrimRight(escapedPath, "/")
 	return "credential-resolver@" + scheme + "://" + authority + pathPrefix, nil
 }
 

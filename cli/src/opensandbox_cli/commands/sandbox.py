@@ -922,6 +922,7 @@ def sandbox_pause(obj: ClientContext, sandbox_id: str, output_format: str | None
 @sandbox_group.command("resume")
 @click.argument("sandbox_id")
 @click.option("--skip-health-check", is_flag=True, default=False, help="Skip waiting for sandbox readiness after resume.")
+@click.option("--timeout", "-t", type=DURATION, default=None, help="Fast Sandbox lifetime after resume (e.g. 1h).")
 @click.option("--resume-timeout", type=DURATION, default=None, help="Max wait time for sandbox readiness after resume (e.g. 30s).")
 @output_option("table", "json", "yaml")
 @click.pass_obj
@@ -930,6 +931,7 @@ def sandbox_resume(
     obj: ClientContext,
     sandbox_id: str,
     skip_health_check: bool,
+    timeout: timedelta | None,
     resume_timeout: timedelta | None,
     output_format: str | None,
 ) -> None:
@@ -944,6 +946,8 @@ def sandbox_resume(
             "connection_config": obj.connection_config,
             "skip_health_check": skip_health_check,
         }
+        if timeout is not None:
+            kwargs["timeout"] = timeout
         if resume_timeout is not None:
             kwargs["resume_timeout"] = resume_timeout
 

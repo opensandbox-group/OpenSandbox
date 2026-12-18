@@ -80,6 +80,9 @@ type Options struct {
 	// Telemetry, when set, adds a capability-gated (SO_MARK) and endpoint-scoped
 	// accept for the sidecar's own OTLP collector in forward mode (OSEP-0030).
 	Telemetry *UpstreamProxyEndpoint
+	// BlockedWebhook, when set, adds a capability-gated (SO_MARK) and
+	// endpoint-scoped accept for OPENSANDBOX_EGRESS_DENY_WEBHOOK delivery.
+	BlockedWebhook *UpstreamProxyEndpoint
 }
 
 var errStaticStateUncertain = errors.New("nftables policy state is uncertain; a successful policy apply is required")
@@ -275,7 +278,7 @@ func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *polic
 	m.setLastDropsLocked(plan.drops, committedAt)
 	telemetry.SetNftablesRuleCount(telemetry.NftRuleCountFromPolicy(p))
 	telemetry.RecordNftablesUpdate()
-	matched := countMatchingConntrackFlowsData(flows, plan.drops)
+	matched := countMatchingConntrackFlowsDataWithLocal(flows, plan.drops, localInterfaceAddrs())
 	log.Infof("nftables: static policy applied successfully (established_drop_flows=%d)", matched)
 	return matched, nil
 }
@@ -639,6 +642,9 @@ func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops)
 	if ep := opts.Telemetry; ep != nil {
 		b.WriteString(buildTelemetryStatic(tableName, ep))
 	}
+	if ep := opts.BlockedWebhook; ep != nil {
+		b.WriteString(buildBlockedWebhookStatic(tableName, ep))
+	}
 	portDeny, portAllow := p.PortScopedRules()
 	// Explicit withdrawals precede DNS accepts so a shared address
 	// cannot resurrect a flow the caller asked to kill.
@@ -662,7 +668,8 @@ func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops)
 	fmt.Fprintf(&b, "add rule inet %s %s ip6 daddr @%s ct state established,related accept\n", tableName, chainName, allowV6Set)
 	writeEstablishedTargets(&b, drops.Addrs, drops.Prefixes, drops.PortDrops, "drop")
 	if drops.CatchAll {
-		fmt.Fprintf(&b, "add rule inet %s %s ct state established,related drop\n", tableName, chainName)
+		fmt.Fprintf(&b, "add rule inet %s %s ct direction original ct state established,related drop\n", tableName, chainName)
+		fmt.Fprintf(&b, "add rule inet %s %s ct direction reply ct state established,related accept\n", tableName, chainName)
 	} else {
 		fmt.Fprintf(&b, "add rule inet %s %s ct state established,related accept\n", tableName, chainName)
 	}
@@ -714,15 +721,23 @@ func writeEstablishedTargets(b *strings.Builder, addrs []netip.Addr, prefixes []
 	}
 }
 
+func establishedMatchVerdict(verb string) string {
+	if verb == "drop" {
+		return "ct direction original ct state established,related drop"
+	}
+	return "ct state established,related " + verb
+}
+
 func writeEstablishedAddrRule(b *strings.Builder, addr netip.Addr, verb string) {
 	if !addr.IsValid() {
 		return
 	}
 	addr = addr.Unmap()
+	clause := establishedMatchVerdict(verb)
 	if addr.Is4() {
-		fmt.Fprintf(b, "add rule inet %s %s ip daddr %s ct state established,related %s\n", tableName, chainName, addr, verb)
+		fmt.Fprintf(b, "add rule inet %s %s ip daddr %s %s\n", tableName, chainName, addr, clause)
 	} else if addr.Is6() {
-		fmt.Fprintf(b, "add rule inet %s %s ip6 daddr %s ct state established,related %s\n", tableName, chainName, addr, verb)
+		fmt.Fprintf(b, "add rule inet %s %s ip6 daddr %s %s\n", tableName, chainName, addr, clause)
 	}
 }
 
@@ -731,10 +746,11 @@ func writeEstablishedPrefixRule(b *strings.Builder, pfx netip.Prefix, verb strin
 		return
 	}
 	pfx = pfx.Masked()
+	clause := establishedMatchVerdict(verb)
 	if pfx.Addr().Is4() {
-		fmt.Fprintf(b, "add rule inet %s %s ip daddr %s ct state established,related %s\n", tableName, chainName, pfx, verb)
+		fmt.Fprintf(b, "add rule inet %s %s ip daddr %s %s\n", tableName, chainName, pfx, clause)
 	} else if pfx.Addr().Is6() {
-		fmt.Fprintf(b, "add rule inet %s %s ip6 daddr %s ct state established,related %s\n", tableName, chainName, pfx, verb)
+		fmt.Fprintf(b, "add rule inet %s %s ip6 daddr %s %s\n", tableName, chainName, pfx, clause)
 	}
 }
 
@@ -750,6 +766,7 @@ func writeEstablishedPortRule(b *strings.Builder, pd EstablishedPortDrop, verb s
 		return
 	}
 	portsClause := strings.Join(members, ", ")
+	clause := establishedMatchVerdict(verb)
 	switch {
 	case pd.Addr.IsValid():
 		addr := pd.Addr.Unmap()
@@ -757,19 +774,19 @@ func writeEstablishedPortRule(b *strings.Builder, pd EstablishedPortDrop, verb s
 		if addr.Is6() {
 			daddr = "ip6 daddr"
 		}
-		fmt.Fprintf(b, "add rule inet %s %s %s %s tcp dport { %s } ct state established,related %s\n",
-			tableName, chainName, daddr, addr, portsClause, verb)
+		fmt.Fprintf(b, "add rule inet %s %s %s %s tcp dport { %s } %s\n",
+			tableName, chainName, daddr, addr, portsClause, clause)
 	case pd.Prefix.IsValid():
 		pfx := pd.Prefix.Masked()
 		daddr := "ip daddr"
 		if pfx.Addr().Is6() {
 			daddr = "ip6 daddr"
 		}
-		fmt.Fprintf(b, "add rule inet %s %s %s %s tcp dport { %s } ct state established,related %s\n",
-			tableName, chainName, daddr, pfx, portsClause, verb)
+		fmt.Fprintf(b, "add rule inet %s %s %s %s tcp dport { %s } %s\n",
+			tableName, chainName, daddr, pfx, portsClause, clause)
 	default:
-		fmt.Fprintf(b, "add rule inet %s %s tcp dport { %s } ct state established,related %s\n",
-			tableName, chainName, portsClause, verb)
+		fmt.Fprintf(b, "add rule inet %s %s tcp dport { %s } %s\n",
+			tableName, chainName, portsClause, clause)
 	}
 }
 
@@ -829,11 +846,18 @@ func runNftCommand(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 	return output.Bytes(), nil
 }
 
+var deleteTableRegexCache sync.Map
+
 // deleteTableStatement matches `delete table inet <table>` naming the whole
 // table, so the statement for "opensandbox" does not also match
 // "opensandbox-fast-sandbox".
 func deleteTableStatement(table string) *regexp.Regexp {
-	return regexp.MustCompile(`delete table inet ` + regexp.QuoteMeta(table) + `(?:[^A-Za-z0-9_./-]|$)`)
+	if cached, ok := deleteTableRegexCache.Load(table); ok {
+		return cached.(*regexp.Regexp)
+	}
+	compiled := regexp.MustCompile(`delete table inet ` + regexp.QuoteMeta(table) + `(?:[^A-Za-z0-9_./-]|$)`)
+	actual, _ := deleteTableRegexCache.LoadOrStore(table, compiled)
+	return actual.(*regexp.Regexp)
 }
 
 // IsMissingTableError reports whether a batch failed because its

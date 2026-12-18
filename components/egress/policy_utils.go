@@ -109,7 +109,7 @@ func removeRulesByTarget(rules []policy.EgressRule, targets []string) (kept, rem
 	removeSet := make(map[string]struct{}, len(targets))
 	removePortOnly := false
 	for _, t := range targets {
-		key := strings.ToLower(strings.TrimSpace(t))
+		key := policy.CanonicalTargetKey(t)
 		if key == "" {
 			removePortOnly = true
 			continue
@@ -118,8 +118,8 @@ func removeRulesByTarget(rules []policy.EgressRule, targets []string) (kept, rem
 	}
 	kept = make([]policy.EgressRule, 0, len(rules))
 	for _, r := range rules {
-		_, targetListed := removeSet[strings.ToLower(r.Target)]
-		if targetListed || (removePortOnly && r.Target == "") {
+		_, targetListed := removeSet[policy.CanonicalTargetKey(r.Target)]
+		if targetListed || (removePortOnly && strings.TrimSpace(r.Target) == "") {
 			removed = append(removed, r)
 		} else {
 			kept = append(kept, r)
@@ -128,10 +128,10 @@ func removeRulesByTarget(rules []policy.EgressRule, targets []string) (kept, rem
 	return kept, removed
 }
 
-// mergeKey: (lowercased target, sorted ports) — differently-scoped rules
+// mergeKey: (canonical target, sorted ports) — differently-scoped rules
 // must not evict each other.
 func mergeKey(r policy.EgressRule) string {
-	key := strings.ToLower(r.Target)
+	key := policy.CanonicalTargetKey(r.Target)
 	if len(r.Ports) == 0 {
 		return key
 	}

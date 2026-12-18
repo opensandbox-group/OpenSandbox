@@ -312,6 +312,10 @@ func (e *Envelope) requireAttachment() error {
 	if e.Attachment.Network.HostVeth == "" {
 		return fmt.Errorf("attachment.network.hostVeth is required")
 	}
+	e.Attachment.Network.IP = e.Attachment.Network.IP.Unmap()
+	if e.Attachment.Network.Gateway.IsValid() {
+		e.Attachment.Network.Gateway = e.Attachment.Network.Gateway.Unmap()
+	}
 	return nil
 }
 
@@ -321,11 +325,6 @@ func (e *Envelope) Network() NetworkAttachment {
 		return NetworkAttachment{}
 	}
 	return e.Attachment.Network
-}
-
-// Fencing returns the identity fence for this envelope.
-func (e *Envelope) Fencing() (runtimeInstanceID, attachmentID string) {
-	return e.Revision.RuntimeInstanceID, e.Revision.AttachmentID
 }
 
 // StatusResponse is the body of GET /_fastlet/v1/actions/status. instanceId

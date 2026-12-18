@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -60,6 +61,9 @@ func assertRevisionPolicyIPCIdentity(t *testing.T, child *revisionIPCChild, snap
 }
 
 func TestRevisionPolicyIPCRealHandlersAndEpochContinuity(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("atomic policy storage requires Linux")
+	}
 	s, _, child, nft := revisionPolicyIPCFixture(t, true)
 	s.policyFile = filepath.Join(t.TempDir(), "policy.json")
 	before, err := s.credentialVault.FreezeForPolicy(s.proxy.CurrentPolicy())
@@ -181,6 +185,9 @@ func TestRevisionPolicyIPCLostCommitReplyHoldsPublicationBarrier(t *testing.T) {
 }
 
 func TestRevisionPolicyIPCDroppedPrepareUsesLocalEffectClassification(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("atomic policy storage requires Linux")
+	}
 	for _, withNft := range []bool{false, true} {
 		t.Run(map[bool]string{false: "no-network-effect", true: "committed-nft"}[withNft], func(t *testing.T) {
 			s, m, child, nft := revisionPolicyIPCFixture(t, true)

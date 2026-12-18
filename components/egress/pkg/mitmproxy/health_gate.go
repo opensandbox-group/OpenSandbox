@@ -108,17 +108,22 @@ func (g *HealthGate) CAFingerprint() string {
 	return g.caFp
 }
 
-// WaitReady polls until the gate is ready, ctx is cancelled, or 30s elapses.
+// WaitReady polls until the gate is ready, permanently marked down, ctx is cancelled, or 30s elapses.
 func (g *HealthGate) WaitReady(ctx context.Context) bool {
-	deadline := time.After(30 * time.Second)
+	deadline := time.NewTimer(30 * time.Second)
+	defer deadline.Stop()
 	for g.MitmPending() {
+		if _, down := g.DownReason(); down {
+			return false
+		}
 		select {
 		case <-ctx.Done():
 			return false
-		case <-deadline:
+		case <-deadline.C:
 			return false
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	return true
+	_, down := g.DownReason()
+	return !down
 }

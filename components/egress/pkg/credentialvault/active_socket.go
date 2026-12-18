@@ -22,6 +22,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"time"
 )
 
 func StartActiveSocketServer(
@@ -138,11 +140,21 @@ func startActiveSocketServer(
 	if originHandler != nil {
 		mux.Handle("POST /credential-vault/_http-origin", originHandler)
 	}
-	srv := &http.Server{Handler: mux}
-	if originHandler != nil {
-		srv.ConnContext = func(ctx context.Context, conn net.Conn) context.Context {
-			return context.WithValue(ctx, activePeerKey{}, activeSocketPID(conn))
+	ownerUID := os.Geteuid()
+	authorizedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peer, _ := r.Context().Value(activePeerKey{}).(activeSocketPeer)
+		if !authorizeActiveSocketPeer(peer, socketGID, ownerUID, runtime.GOOS == "linux") {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
 		}
+		mux.ServeHTTP(w, r)
+	})
+	srv := &http.Server{
+		Handler:           authorizedHandler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
+			return context.WithValue(ctx, activePeerKey{}, readActiveSocketPeer(conn))
+		},
 	}
 	errCh := make(chan error, 1)
 	go func() {
@@ -175,6 +187,16 @@ type activePeerKey struct{}
 
 // ActiveSocketPeerPID is set by the private Unix listener at accept. Zero means unknown.
 func ActiveSocketPeerPID(ctx context.Context) int {
-	pid, _ := ctx.Value(activePeerKey{}).(int)
-	return pid
+	peer, _ := ctx.Value(activePeerKey{}).(activeSocketPeer)
+	return peer.pid
+}
+
+func authorizeActiveSocketPeer(peer activeSocketPeer, socketGID, ownerUID int, isLinux bool) bool {
+	if !isLinux || socketGID < 0 {
+		return true
+	}
+	if !peer.known || peer.pid <= 0 {
+		return false
+	}
+	return int(peer.uid) == ownerUID || int(peer.gid) == socketGID
 }

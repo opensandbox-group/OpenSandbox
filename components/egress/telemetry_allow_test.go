@@ -201,6 +201,9 @@ func TestWithTelemetryAllowAppends(t *testing.T) {
 	require.Equal(t, policy.ActionDeny, merged.Evaluate("other.example.com."))
 	require.Equal(t, policy.ActionAllow, merged.Evaluate("a.example.com."))
 	require.Equal(t, policy.ActionAllow, merged.Evaluate("collector.example."))
+
+	// Repeated reloads must be idempotent and never duplicate the OTLP rule.
+	require.Equal(t, rules, withTelemetryAllow(rules))
 }
 
 func TestTelemetryDisabledDoesNotAutoAllowCollector(t *testing.T) {

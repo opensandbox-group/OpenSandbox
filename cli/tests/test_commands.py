@@ -1175,7 +1175,7 @@ class TestSandboxResume:
             mock_resolve.return_value = mock_ctx.resolved_config
             result = runner.invoke(
                 cli,
-                ["sandbox", "resume", "sb-123", "--skip-health-check", "--resume-timeout", "45s"],
+                ["sandbox", "resume", "sb-123", "--skip-health-check", "--resume-timeout", "45s", "--timeout", "1h"],
                 catch_exceptions=False,
             )
 
@@ -1185,6 +1185,7 @@ class TestSandboxResume:
             connection_config=mock_ctx.connection_config,
             skip_health_check=True,
             resume_timeout=timedelta(seconds=45),
+            timeout=timedelta(hours=1),
         )
         mock_sb.close.assert_called_once()
 

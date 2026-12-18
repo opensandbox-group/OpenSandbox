@@ -158,10 +158,8 @@ const (
 	EnvExperimentalRevisionRuntime = "OPENSANDBOX_EGRESS_EXPERIMENTAL_REVISION_RUNTIME"
 	// Fast Sandbox operator-owned mode: credential-bound when absent, or explicit all.
 	EnvFSBInterceptionMode = "OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE"
-	// B3b-1 is deliberately incomplete: handshake admission and dual budgets
-	// only; all decrypted HTTP/H2 requests are denied until B3b-2. Do not enable
-	// in production before B4 opaque transport teardown. Defaults are experimental,
-	// unmeasured memory assumptions; B6 determines release budgets.
+	// Legacy alias for OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE=credential-bound
+	// when paired with OPENSANDBOX_EGRESS_EXPERIMENTAL_REVISION_RUNTIME=true.
 	EnvExperimentalFSBTLSAdmission = "OPENSANDBOX_EGRESS_EXPERIMENTAL_FSB_TLS_ADMISSION"
 	EnvFSBTLSCapacity              = "OPENSANDBOX_EGRESS_FSB_TLS_CAPACITY"
 	EnvFSBProcessTLSCapacity       = "OPENSANDBOX_EGRESS_FSB_PROCESS_TLS_CAPACITY"

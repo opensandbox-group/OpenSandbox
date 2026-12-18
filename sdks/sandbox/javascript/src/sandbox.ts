@@ -1101,6 +1101,8 @@ export class Sandbox {
    */
   async resume(
     opts: {
+      /** New Fast Sandbox lifetime, independent of the readiness wait. */
+      timeoutSeconds?: number;
       skipHealthCheck?: boolean;
       readyTimeoutSeconds?: number;
       healthCheckPollingInterval?: number;
@@ -1110,7 +1112,11 @@ export class Sandbox {
       validatePollingInterval(opts.healthCheckPollingInterval);
     }
     this.sandboxes.invalidateEndpointCache?.(this.id);
-    await this.sandboxes.resumeSandbox(this.id);
+    if (opts.timeoutSeconds === undefined) {
+      await this.sandboxes.resumeSandbox(this.id);
+    } else {
+      await this.sandboxes.resumeSandbox(this.id, undefined, opts.timeoutSeconds);
+    }
     const resumeConfig = this.connectionConfig.withFreshTransport();
     return await Sandbox.connect({
       sandboxId: this.id,
@@ -1128,7 +1134,7 @@ export class Sandbox {
   /**
    * Resume a paused sandbox by id, then connect to its execd endpoint.
    */
-  static async resume(opts: SandboxConnectOptions): Promise<Sandbox> {
+  static async resume(opts: SandboxConnectOptions & { timeoutSeconds?: number }): Promise<Sandbox> {
     throwIfAborted(opts.signal);
     if (opts.healthCheckPollingInterval !== undefined) {
       validatePollingInterval(opts.healthCheckPollingInterval);
@@ -1148,7 +1154,9 @@ export class Sandbox {
         connectionConfig,
         lifecycleBaseUrl,
       });
-      if (opts.signal !== undefined) {
+      if (opts.timeoutSeconds !== undefined) {
+        await sandboxes.resumeSandbox(opts.sandboxId, opts.signal, opts.timeoutSeconds);
+      } else if (opts.signal !== undefined) {
         await sandboxes.resumeSandbox(opts.sandboxId, opts.signal);
       } else {
         await sandboxes.resumeSandbox(opts.sandboxId);

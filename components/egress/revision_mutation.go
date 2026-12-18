@@ -41,9 +41,9 @@ import (
 // status codes survive without exposing arbitrary prepare error text.
 //
 // Lock order is policy barrier -> exclusive process lease. Both stay held from
-// candidate preparation through local finalization or terminal cleanup. Unlike
-// withRevisionMutationSession, this owner can detach failed resources without a
-// lock upgrade. A terminal detach first latches sticky recovery (its remote
+// candidate preparation through local finalization or terminal cleanup. This
+// owner can detach failed resources without a lock upgrade. A terminal detach
+// first latches sticky recovery (its remote
 // effects are unprovable), then stops/reaps the exact child before closing its
 // session and discarding the candidate; the same sidecar never restarts from
 // prior state. It never calls lifecycle lock methods. IPC is context-bounded,

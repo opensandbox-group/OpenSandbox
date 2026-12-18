@@ -33,6 +33,7 @@ import (
 // and decision before it is sent upstream. A query that outlives a mutation
 // holds a revoked scope and cannot populate the successor.
 func (s *fastSandboxPolicyServer) httpOriginsForDNS(subj subject.Subject, source netip.Addr, effective *policy.NetworkPolicy) *dnsproxy.HTTPOrigins {
+	source = source.Unmap()
 	d := s.subjectDrain // attached before DNS starts
 	if d == nil {
 		return nil
@@ -164,7 +165,8 @@ func (s *fastSandboxPolicyServer) checkHTTPOrigin(pid int, authorization string,
 		return dnsproxy.HTTPOriginBusy
 	}
 	defer unlockCommit()
-	live, ok := s.reg.Resolve(subject.SubjectKey{SourceIP: check.Source})
+	source := check.Source.Unmap()
+	live, ok := s.reg.Resolve(subject.SubjectKey{SourceIP: source})
 	if !ok || live != check.Subject {
 		return dnsproxy.HTTPOriginDenied
 	}
@@ -180,7 +182,7 @@ func (s *fastSandboxPolicyServer) checkHTTPOrigin(pid int, authorization string,
 		return dnsproxy.HTTPOriginBusy
 	}
 	defer s.mu.RUnlock()
-	origins := s.currentHTTPOriginsLocked(live, check.Source, fence)
+	origins := s.currentHTTPOriginsLocked(live, source, fence)
 	if origins == nil {
 		return dnsproxy.HTTPOriginDenied
 	}

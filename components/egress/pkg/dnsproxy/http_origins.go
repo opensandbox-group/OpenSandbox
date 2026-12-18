@@ -163,14 +163,18 @@ func (o *HTTPOrigins) observe(query, reply *dns.Msg, received time.Time) {
 		o.byIP = nil
 		return
 	}
-	// A replacement RRset withdraws omitted addresses immediately. NXDOMAIN
-	// withdraws both families for the queried name.
+	// A replacement RRset withdraws omitted addresses' grants immediately while
+	// retaining the lease until expires so shared-IP reuse stays fenced.
 	for ip, prior := range o.byIP {
 		if prior.host != host || (reply.Rcode != dns.RcodeNameError && (query.Question[0].Qtype == dns.TypeA) != ip.Is4()) {
 			continue
 		}
 		if _, exists := addresses[ip]; !exists {
-			delete(o.byIP, ip)
+			if now.Before(prior.expires) {
+				prior.grantUntil = time.Time{}
+			} else {
+				delete(o.byIP, ip)
+			}
 		}
 	}
 	for ip, ttl := range addresses {

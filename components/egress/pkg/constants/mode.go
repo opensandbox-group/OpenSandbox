@@ -19,6 +19,20 @@ import (
 	"strings"
 )
 
+// ParseEgressProfile validates OPENSANDBOX_EGRESS_PROFILE. Empty or whitespace
+// defaults to ProfileSidecar; unknown values return an error instead of
+// silently falling back to sidecar.
+func ParseEgressProfile(raw string) (string, error) {
+	switch strings.TrimSpace(raw) {
+	case "", ProfileSidecar:
+		return ProfileSidecar, nil
+	case ProfileFastSandbox:
+		return ProfileFastSandbox, nil
+	default:
+		return "", fmt.Errorf("unsupported egress profile (expected %q or %q)", ProfileSidecar, ProfileFastSandbox)
+	}
+}
+
 // ParseEgressMode: tokens "dns" (required) and "nft", joined with +, order-free. Empty env → dns-only.
 func ParseEgressMode(raw string) (string, error) {
 	seen, err := parseModeTokens(raw)

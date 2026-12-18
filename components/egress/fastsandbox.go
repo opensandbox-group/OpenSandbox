@@ -85,7 +85,7 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		log.Fatalf("drop telemetry configuration: %v", err)
 	}
 	defer closeDrop()
-	nftOptions := fastSandboxNftOptions(upstreamSpec)
+	nftOptions := fastSandboxNftOptions(upstreamSpec, alwaysDeny)
 	nftOptions.DropTelemetry = dropRuntime
 	podNft := fastsandboxnft.NewApplier(nil, nftOptions)
 	// Construct the resolver without starting its listener. Seed hostname
@@ -185,6 +185,11 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		}
 		// Pre-install an empty MITM table so stale entries are cleared and the first SET_BINDING avoids hook registration.
 		fastSandboxSrv.SetMitm(mitmGate, mitm.port, dports)
+		if !interceptionMode.credentialBound {
+			if issue := checkFastSandboxVaultMitmConfig(); issue != "" {
+				fastSandboxSrv.SetVaultInterceptionIssue(issue)
+			}
+		}
 		if err := iptables.InstallMitmRedirects(nil, mitm.port, dports); err != nil {
 			log.Warnf("fast-sandbox mitmproxy: startup redirect table init failed (will install on first subject): %v", err)
 		} else {
@@ -345,26 +350,11 @@ func sameStateDir(a, b string) bool {
 // enforcement chain for intercepted (DNATed) traffic; 0 when MITM is off),
 // and — when a chained upstream proxy is configured — the profile-wide
 // endpoint drop. Same semantics as the sidecar profile for the shared parts.
-func fastSandboxNftOptions(upstreamSpec *mitmproxy.UpstreamProxySpec) fastsandboxnft.Options {
+func fastSandboxNftOptions(upstreamSpec *mitmproxy.UpstreamProxySpec, alwaysDeny []policy.EgressRule) fastsandboxnft.Options {
 	opts := fastSandboxDoHOptions()
 	opts.UpstreamProxy = fastSandboxUpstreamEndpoint(upstreamSpec)
-	opts.PortFloorDenyRanges = fastSandboxPortFloor()
+	opts.PortFloorDenyRanges = alwaysFloorRanges(alwaysDeny)
 	return opts
-}
-
-// fastSandboxPortFloor reads reachable.ports.cap and returns its complement
-// as the profile-wide drop intervals. Load errors fail closed (the floor is
-// a platform control, not an optimization); a missing or empty file means
-// no floor.
-func fastSandboxPortFloor() []policy.PortRange {
-	allowed, err := policy.LoadReachablePortsCap()
-	if err != nil {
-		log.Fatalf("failed to load %s: %v", "reachable.ports.cap", err)
-	}
-	if len(allowed) == 0 {
-		return nil
-	}
-	return policy.DenyRangesForAllowedPorts(allowed)
 }
 
 // fastSandboxUpstreamEndpoint translates the validated chained upstream
@@ -395,7 +385,7 @@ func fastSandboxDoHOptions() fastsandboxnft.Options {
 		opts.DoHBlocklistV4, opts.DoHBlocklistV6 = parseDoHBlocklist(raw)
 	}
 	if constants.IsTruthy(os.Getenv(constants.EnvMitmproxyTransparent)) {
-		opts.MitmRedirectPort = constants.EnvIntOrDefault(constants.EnvMitmproxyPort, constants.DefaultMitmproxyPort)
+		opts.MitmRedirectPort = constants.EnvIntRange(constants.EnvMitmproxyPort, constants.DefaultMitmproxyPort, 1, 65535)
 	}
 	return opts
 }
