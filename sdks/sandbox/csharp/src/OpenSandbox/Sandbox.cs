@@ -681,6 +681,14 @@ public sealed class Sandbox : IAsyncDisposable
         }
     }
 
+    private static void ValidateResumeReadinessTimeout(int? readyTimeoutSeconds)
+    {
+        if (readyTimeoutSeconds is <= 0)
+        {
+            throw new InvalidArgumentException("ReadyTimeoutSeconds must be positive when resuming a sandbox.");
+        }
+    }
+
     /// <summary>
     /// Resumes a paused sandbox by ID.
     /// </summary>
@@ -697,6 +705,8 @@ public sealed class Sandbox : IAsyncDisposable
         {
             throw new InvalidArgumentException("SandboxId must be specified.");
         }
+        ValidateResumeReadinessTimeout(options.ReadyTimeoutSeconds);
+
         var connectionConfig = options.ConnectionConfig ?? new ConnectionConfig();
         var loggerFactory = options.Diagnostics?.LoggerFactory ?? NullLoggerFactory.Instance;
         var logger = loggerFactory.CreateLogger("OpenSandbox.Sandbox");
@@ -803,6 +813,7 @@ public sealed class Sandbox : IAsyncDisposable
     /// <param name="options">Optional resume options.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A new sandbox instance with refreshed connections.</returns>
+    /// <exception cref="InvalidArgumentException">Thrown when the readiness timeout is not positive.</exception>
     /// <exception cref="SandboxApiException">Thrown when the sandbox API returns an error.</exception>
     /// <exception cref="SandboxReadyTimeoutException">Thrown when readiness checks exceed timeout.</exception>
     /// <exception cref="SandboxException">Thrown when sandbox resume fails.</exception>
@@ -810,6 +821,7 @@ public sealed class Sandbox : IAsyncDisposable
         SandboxResumeOptions? options = null,
         CancellationToken cancellationToken = default)
     {
+        ValidateResumeReadinessTimeout(options?.ReadyTimeoutSeconds);
         await _sandboxes.ResumeWithLifetimeAsync(Id, options?.TimeoutSeconds, cancellationToken).ConfigureAwait(false);
 
         return await ConnectAsync(new SandboxConnectOptions

@@ -92,6 +92,45 @@ public class EndpointReadinessTests
         factory.Verify(f => f.CreateExecdStack(It.Is<CreateExecdStackOptions>(o => o.ExecdHeaders!["token"] == "new")), Times.Once);
     }
 
+    [Theory]
+    [InlineData(0, 60, true)]
+    [InlineData(-1, null, false)]
+    public async Task ResumeByIdRejectsInvalidReadinessTimeoutBeforeDispatch(int readyTimeout, int? lifetime, bool skipHealthCheck)
+    {
+        var sandboxes = new Mock<ISandboxes>();
+        sandboxes.As<IResumeSandboxWithTimeout>();
+        var options = new SandboxConnectOptions
+        {
+            SandboxId = "sb", AdapterFactory = Factory(sandboxes.Object).Object,
+            TimeoutSeconds = lifetime, ReadyTimeoutSeconds = readyTimeout, SkipHealthCheck = skipHealthCheck
+        };
+
+        await Assert.ThrowsAsync<InvalidArgumentException>(() => Sandbox.ResumeAsync(options));
+        Assert.Empty(sandboxes.Invocations);
+    }
+
+    [Theory]
+    [InlineData(0, null, false)]
+    [InlineData(-1, 60, true)]
+    public async Task InstanceResumeRejectsInvalidReadinessTimeoutBeforeDispatch(int readyTimeout, int? lifetime, bool skipHealthCheck)
+    {
+        var sandboxes = new Mock<ISandboxes>();
+        sandboxes.As<IResumeSandboxWithTimeout>();
+        sandboxes.Setup(s => s.GetSandboxEndpointAsync("sb", It.IsAny<int>(), false, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Endpoint { EndpointAddress = "localhost:44772" });
+        await using var sandbox = await Sandbox.ConnectAsync(new SandboxConnectOptions
+        {
+            SandboxId = "sb", AdapterFactory = Factory(sandboxes.Object).Object, SkipHealthCheck = true
+        });
+        sandboxes.Invocations.Clear();
+
+        await Assert.ThrowsAsync<InvalidArgumentException>(() => sandbox.ResumeAsync(new SandboxResumeOptions
+        {
+            TimeoutSeconds = lifetime, ReadyTimeoutSeconds = readyTimeout, SkipHealthCheck = skipHealthCheck
+        }));
+        Assert.Empty(sandboxes.Invocations);
+    }
+
     [Fact]
     public async Task ResumeForwardsTimeoutSecondsIndependentlyOfReadinessBudget()
     {
