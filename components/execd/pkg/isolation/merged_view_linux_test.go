@@ -17,6 +17,7 @@
 package isolation
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -107,4 +108,29 @@ func TestMergedView_PartialDirectoryCopyUpIsRemoved(t *testing.T) {
 	info, err := mv.Stat("d")
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o751), info.Mode().Perm(), "the lower directory stays visible")
+}
+
+// A lookup that fails for another reason than a missing path must not read
+// as a file that is already gone: callers treat that as a successful delete.
+func TestMergedView_RemoveReportsUnsearchableParent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	for _, layer := range []string{"lower", "upper"} {
+		t.Run(layer, func(t *testing.T) {
+			mv := newTestMergedView(t, WorkspaceRW)
+			parent := filepath.Join(mv.LowerDir, "locked")
+			if layer == "upper" {
+				parent = filepath.Join(mv.UpperDir, "locked")
+			}
+			require.NoError(t, os.Mkdir(parent, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(parent, "file.txt"), []byte("x"), 0o644))
+			require.NoError(t, os.Chmod(parent, 0))
+			t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
+
+			err := mv.Remove("locked/file.txt")
+
+			require.ErrorIs(t, err, fs.ErrPermission)
+		})
+	}
 }
