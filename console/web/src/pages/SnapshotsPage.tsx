@@ -43,6 +43,8 @@ export function SnapshotsPage() {
   const applyTenant = useCallback((next: string | undefined) => {
     if (appliedTenant.current === next) return;
     appliedTenant.current = next;
+    // Invalidate the previous tenant's in-flight request before the next load starts.
+    requestSeq.current += 1;
     // Drop the previous tenant's rows right away so they are never shown under the new tenant.
     setItems([]);
     setTotal(0);
