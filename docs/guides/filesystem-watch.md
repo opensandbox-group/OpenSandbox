@@ -80,7 +80,7 @@ Change events carry `is_dir`. execd also sends a `ping` every 3 seconds to keep 
 A watch ends in one of three ways:
 
 - **The watched directory was removed or moved away.** Its `remove` or `rename` is delivered, then the watch ends normally.
-- **execd ended it with an `error` event**, delivered first. This happens when the directory becomes unreadable, a limit is reached, execd shuts down, or the sandbox moves to another allocation or rotates its access token.
+- **execd ended it with an `error` event**, delivered first. This happens when the directory becomes unreadable or a limit is reached. On `GET /files/watch` it also happens when execd shuts down, or the sandbox moves to another allocation or rotates its access token; a [watch as another identity](#watching-as-another-identity) is cut off in those cases instead, without an `error` event.
 - **The stream was cut off**, for example by a dropped connection. Events may have been lost in between.
 
 | SDK | Directory removed or moved | `error` event | Cut off |
@@ -89,7 +89,7 @@ A watch ends in one of three ways:
 | Java / Kotlin | `await()` returns | `await()` throws `SandboxException` with `FILESYSTEM_WATCH_FAILED` | `await()` throws `SandboxException` with `FILESYSTEM_WATCH_INTERRUPTED` |
 | Go | `WatchFiles` returns `nil` | `WatchFiles` returns an error naming the reason | `WatchFiles` returns an error matching `opensandbox.ErrWatchInterrupted` |
 
-A watch is never resumed, because the events in the gap would be lost unseen. After a watch fails or is cut off, rescan the directory and watch it again. To stop a watch yourself, leave the loop, call `close()` (Java / Kotlin), return an error from the handler (Go, which returns it), or cancel the context, token or abort signal; a cancellation is reported the way the language usually reports one.
+A watch is never resumed, because the events in the gap would be lost unseen. After a watch fails or is cut off, rescan the directory and watch it again. To stop a watch yourself, leave the loop (TypeScript, C#), call `close()` (Java / Kotlin), return an error from the handler (Go, which returns it), or cancel the context, token or abort signal; a cancellation is reported the way the language usually reports one. In Python, leaving the loop is not enough: leave the watch's `async with` / `with` block or call `aclose()` / `close()` from the task that reads it, or cancel that task. Until then the stream stays open and counts against `EXECD_WATCH_MAX_STREAMS`.
 
 ## Options
 
@@ -98,7 +98,7 @@ A watch is never resumed, because the events in the gap would be lost unseen. Af
 
 ## Watching as Another Identity
 
-Under `GET /v1/filesystem/{uid}/{gid}/files/watch`, the watch runs with that user's and group's credentials, so it only sees directories they can read. In each SDK, watch through the client that `files_with_identity` / `filesWithIdentity` / `FilesWithIdentity` returns. In Go, that client exposes watching through the optional `WatchFilesystem` capability:
+Under `GET /v1/filesystem/{uid}/{gid}/files/watch`, the watch runs with that user's and group's credentials, so it only sees directories they can read. Keep the API credentials in a trusted backend that selects the identity. In each SDK, watch through the client that `files_with_identity` / `filesWithIdentity` / `FilesWithIdentity` returns. In Python, that client is typed as `Filesystem`, so check it with `isinstance(user_files, WatchFilesystem)` (`WatchFilesystemSync` from `opensandbox.sync.services` for `SandboxSync`), as in the quick start. In Go, it exposes watching through the optional `WatchFilesystem` capability:
 
 ```go
 userFiles, err := sandbox.FilesWithIdentity(1001, 1001)
@@ -125,7 +125,7 @@ inotify watches come from a kernel budget the workload shares, so execd bounds t
 | `EXECD_WATCH_MAX_TOTAL_DIRECTORIES` | `--watch-max-total-directories` | `16384` | Directories all streams may watch together. |
 | `EXECD_WATCH_QUEUE_SIZE` | `--watch-queue-size` | `4096` | Events one stream holds for a slow client before reporting `overflow`. |
 
-Opening a watch fails with `429` when too many streams are open, `501` when watching is disabled or execd is not on Linux, and `503` when the directory limit or the kernel's is reached. A limit reached after the watch started ends it with an `error` event instead. An `execd` without watch support answers `404`.
+Opening a watch fails with `429` when too many streams are open, `501` when watching is disabled or execd is not on Linux, and `503` when the directory limit or the kernel's is reached. On the identity route, `503` also means the identity could not be established or its worker failed; execd does not fall back to its own identity. A recursive watch as another identity counts as the full `EXECD_WATCH_MAX_DIRECTORIES` against `EXECD_WATCH_MAX_TOTAL_DIRECTORIES` from the start, so with the defaults at most four fit at once. A limit reached after the watch started ends it with an `error` event instead. An `execd` without watch support answers `404`.
 
 ## Limitations
 
