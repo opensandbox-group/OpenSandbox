@@ -275,7 +275,7 @@ func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *polic
 	m.setLastDropsLocked(plan.drops, committedAt)
 	telemetry.SetNftablesRuleCount(telemetry.NftRuleCountFromPolicy(p))
 	telemetry.RecordNftablesUpdate()
-	matched := countMatchingConntrackFlowsData(flows, plan.drops)
+	matched := countMatchingConntrackFlowsDataWithLocal(flows, plan.drops, localInterfaceAddrs())
 	log.Infof("nftables: static policy applied successfully (established_drop_flows=%d)", matched)
 	return matched, nil
 }
@@ -662,7 +662,8 @@ func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops)
 	fmt.Fprintf(&b, "add rule inet %s %s ip6 daddr @%s ct state established,related accept\n", tableName, chainName, allowV6Set)
 	writeEstablishedTargets(&b, drops.Addrs, drops.Prefixes, drops.PortDrops, "drop")
 	if drops.CatchAll {
-		fmt.Fprintf(&b, "add rule inet %s %s ct state established,related drop\n", tableName, chainName)
+		fmt.Fprintf(&b, "add rule inet %s %s ct direction original ct state established,related drop\n", tableName, chainName)
+		fmt.Fprintf(&b, "add rule inet %s %s ct direction reply ct state established,related accept\n", tableName, chainName)
 	} else {
 		fmt.Fprintf(&b, "add rule inet %s %s ct state established,related accept\n", tableName, chainName)
 	}
@@ -714,15 +715,23 @@ func writeEstablishedTargets(b *strings.Builder, addrs []netip.Addr, prefixes []
 	}
 }
 
+func establishedMatchVerdict(verb string) string {
+	if verb == "drop" {
+		return "ct direction original ct state established,related drop"
+	}
+	return "ct state established,related " + verb
+}
+
 func writeEstablishedAddrRule(b *strings.Builder, addr netip.Addr, verb string) {
 	if !addr.IsValid() {
 		return
 	}
 	addr = addr.Unmap()
+	clause := establishedMatchVerdict(verb)
 	if addr.Is4() {
-		fmt.Fprintf(b, "add rule inet %s %s ip daddr %s ct state established,related %s\n", tableName, chainName, addr, verb)
+		fmt.Fprintf(b, "add rule inet %s %s ip daddr %s %s\n", tableName, chainName, addr, clause)
 	} else if addr.Is6() {
-		fmt.Fprintf(b, "add rule inet %s %s ip6 daddr %s ct state established,related %s\n", tableName, chainName, addr, verb)
+		fmt.Fprintf(b, "add rule inet %s %s ip6 daddr %s %s\n", tableName, chainName, addr, clause)
 	}
 }
 
@@ -731,10 +740,11 @@ func writeEstablishedPrefixRule(b *strings.Builder, pfx netip.Prefix, verb strin
 		return
 	}
 	pfx = pfx.Masked()
+	clause := establishedMatchVerdict(verb)
 	if pfx.Addr().Is4() {
-		fmt.Fprintf(b, "add rule inet %s %s ip daddr %s ct state established,related %s\n", tableName, chainName, pfx, verb)
+		fmt.Fprintf(b, "add rule inet %s %s ip daddr %s %s\n", tableName, chainName, pfx, clause)
 	} else if pfx.Addr().Is6() {
-		fmt.Fprintf(b, "add rule inet %s %s ip6 daddr %s ct state established,related %s\n", tableName, chainName, pfx, verb)
+		fmt.Fprintf(b, "add rule inet %s %s ip6 daddr %s %s\n", tableName, chainName, pfx, clause)
 	}
 }
 
@@ -750,6 +760,7 @@ func writeEstablishedPortRule(b *strings.Builder, pd EstablishedPortDrop, verb s
 		return
 	}
 	portsClause := strings.Join(members, ", ")
+	clause := establishedMatchVerdict(verb)
 	switch {
 	case pd.Addr.IsValid():
 		addr := pd.Addr.Unmap()
@@ -757,19 +768,19 @@ func writeEstablishedPortRule(b *strings.Builder, pd EstablishedPortDrop, verb s
 		if addr.Is6() {
 			daddr = "ip6 daddr"
 		}
-		fmt.Fprintf(b, "add rule inet %s %s %s %s tcp dport { %s } ct state established,related %s\n",
-			tableName, chainName, daddr, addr, portsClause, verb)
+		fmt.Fprintf(b, "add rule inet %s %s %s %s tcp dport { %s } %s\n",
+			tableName, chainName, daddr, addr, portsClause, clause)
 	case pd.Prefix.IsValid():
 		pfx := pd.Prefix.Masked()
 		daddr := "ip daddr"
 		if pfx.Addr().Is6() {
 			daddr = "ip6 daddr"
 		}
-		fmt.Fprintf(b, "add rule inet %s %s %s %s tcp dport { %s } ct state established,related %s\n",
-			tableName, chainName, daddr, pfx, portsClause, verb)
+		fmt.Fprintf(b, "add rule inet %s %s %s %s tcp dport { %s } %s\n",
+			tableName, chainName, daddr, pfx, portsClause, clause)
 	default:
-		fmt.Fprintf(b, "add rule inet %s %s tcp dport { %s } ct state established,related %s\n",
-			tableName, chainName, portsClause, verb)
+		fmt.Fprintf(b, "add rule inet %s %s tcp dport { %s } %s\n",
+			tableName, chainName, portsClause, clause)
 	}
 }
 

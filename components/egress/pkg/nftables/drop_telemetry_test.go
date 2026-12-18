@@ -104,11 +104,11 @@ func TestDropTelemetryEveryDrop(t *testing.T) {
 
 func TestDropTelemetryAlternateDropForms(t *testing.T) {
 	cases := map[string]droptelemetry.Reason{
-		"add rule inet opensandbox egress tcp dport 443 drop":                                          "doh",
-		"add rule inet opensandbox egress tcp dport { 1-21, 444-65535 } drop":                          "port_deny",
-		"add rule inet opensandbox egress ip6 daddr 2001:db8::1 tcp dport { 22 } drop":                 "port_deny",
-		"add rule inet opensandbox egress ip6 daddr 2001:db8::/64 ct state established,related drop":   "established_revoke",
-		"add rule inet opensandbox egress tcp dport { 22, 100-200 } ct state established,related drop": "established_revoke",
+		"add rule inet opensandbox egress tcp dport 443 drop":                                                                "doh",
+		"add rule inet opensandbox egress tcp dport { 1-21, 444-65535 } drop":                                                "port_deny",
+		"add rule inet opensandbox egress ip6 daddr 2001:db8::1 tcp dport { 22 } drop":                                       "port_deny",
+		"add rule inet opensandbox egress ip6 daddr 2001:db8::/64 ct direction original ct state established,related drop":   "established_revoke",
+		"add rule inet opensandbox egress tcp dport { 22, 100-200 } ct direction original ct state established,related drop": "established_revoke",
 	}
 	for line, reason := range cases {
 		require.Equal(t, reason, dropReason(line))
