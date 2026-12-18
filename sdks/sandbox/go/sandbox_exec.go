@@ -20,9 +20,9 @@ import (
 	"fmt"
 )
 
-// ErrIncompleteCommand indicates that a foreground command stream ended
+// ErrIncompleteCommand indicates that a command stream ended
 // without a completion or execution error event.
-var ErrIncompleteCommand = errors.New("opensandbox: foreground command stream ended without a terminal event")
+var ErrIncompleteCommand = errors.New("opensandbox: command stream ended without a terminal event")
 
 func isIncompleteCommandStream(exec *Execution, err error) bool {
 	return (err == nil || errors.Is(err, errEmptySSEStream)) && exec.Complete == nil && exec.Error == nil
@@ -34,7 +34,7 @@ func (s *Sandbox) RunCommand(ctx context.Context, command string, handlers *Exec
 }
 
 // RunCommandWithOpts executes a command with full options.
-// If a foreground stream ends normally without a completion or execution error
+// If the stream ends normally without a completion or execution error
 // event, it returns the result collected so far and [ErrIncompleteCommand].
 func (s *Sandbox) RunCommandWithOpts(ctx context.Context, req RunCommandRequest, handlers *ExecutionHandlers) (*Execution, error) {
 	if s.execd == nil {
@@ -48,7 +48,8 @@ func (s *Sandbox) RunCommandWithOpts(ctx context.Context, req RunCommandRequest,
 	if req.Background {
 		// Completion acknowledges startup, not the background process exit.
 		exec.ExitCode = nil
-	} else if isIncompleteCommandStream(exec, err) {
+	}
+	if isIncompleteCommandStream(exec, err) {
 		err = ErrIncompleteCommand
 	}
 	return exec, err

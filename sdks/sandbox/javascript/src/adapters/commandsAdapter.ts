@@ -112,7 +112,7 @@ function assertNonBlank(value: string, field: string): void {
 function requireTerminalEvent(execution: CommandExecution): void {
   if (execution.complete == null && execution.error == null) {
     throw new SandboxException({
-      message: "Foreground command stream ended without a terminal event",
+      message: "Command stream ended without a terminal event",
       error: new SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
     });
   }
@@ -373,9 +373,7 @@ export class CommandsAdapter implements ExecdCommands {
       !background,
       background,
     );
-    if (!background) {
-      requireTerminalEvent(execution);
-    }
+    requireTerminalEvent(execution);
     return execution;
   }
 

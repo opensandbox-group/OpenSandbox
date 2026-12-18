@@ -119,6 +119,18 @@ class CommandsAdapterTest {
     }
 
     @Test
+    fun `background rejects EOF without a terminal event`() {
+        mockWebServer.enqueue(MockResponse().setBody("""data: {"type":"init","text":"cmd-1","timestamp":1}""" + "\n\n"))
+
+        val error =
+            assertThrows<SandboxException> {
+                commandsAdapter.run(RunCommandRequest.builder().command("echo test").background(true).build())
+            }
+
+        assertEquals("COMMAND_STREAM_INCOMPLETE", error.error.code)
+    }
+
+    @Test
     fun `foreground drains immediate EOF and output after terminal`() {
         for (failure in listOf(false, true)) {
             for (late in listOf(false, true)) {

@@ -46,7 +46,7 @@ def resolve_run_in_session_timeout(timeout: timedelta | None) -> int | None:
 def require_command_terminal(execution: Execution) -> None:
     if execution.complete is None and execution.error is None:
         raise SandboxInternalException(
-            "Foreground command stream ended without a terminal event",
+            "Command stream ended without a terminal event",
             error=SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
         )
 

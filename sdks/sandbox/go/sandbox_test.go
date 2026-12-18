@@ -30,13 +30,16 @@ import (
 func TestSandboxRunCommandRequiresTerminalEvent(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
+		background bool
 		events     string
 		wantStdout string
 		wantErr    error
 	}{
-		{"empty stream", "", "", ErrIncompleteCommand},
-		{"incomplete stream", `data: {"type":"stdout","text":"partial"}` + "\n\n", "partial", ErrIncompleteCommand},
-		{"execution error without exit code", `data: {"type":"error","error":{"ename":"CommandExecError","evalue":"permission denied"}}` + "\n\n", "", nil},
+		{"empty stream", false, "", "", ErrIncompleteCommand},
+		{"incomplete stream", false, `data: {"type":"stdout","text":"partial"}` + "\n\n", "partial", ErrIncompleteCommand},
+		{"execution error without exit code", false, `data: {"type":"error","error":{"ename":"CommandExecError","evalue":"permission denied"}}` + "\n\n", "", nil},
+		{"background init only", true, `data: {"type":"init","text":"exec-1","timestamp":1}` + "\n\n", "", ErrIncompleteCommand},
+		{"background startup error", true, `data: {"type":"error","error":{"ename":"RuntimeError","evalue":"failed to start"}}` + "\n\n", "", nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, client := newExecdServer(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -44,10 +47,13 @@ func TestSandboxRunCommandRequiresTerminalEvent(t *testing.T) {
 				fmt.Fprint(w, tt.events)
 			})
 			sandbox := &Sandbox{execd: client}
-			result, err := sandbox.RunCommandWithOpts(context.Background(), RunCommandRequest{Command: "echo example"}, nil)
+			result, err := sandbox.RunCommandWithOpts(context.Background(), RunCommandRequest{Command: "echo example", Background: tt.background}, nil)
 			require.ErrorIs(t, err, tt.wantErr)
 			require.NotNil(t, result)
 			require.Equal(t, tt.wantStdout, result.Text())
+			if tt.wantErr == nil {
+				require.NotNil(t, result.Error)
+			}
 		})
 	}
 }

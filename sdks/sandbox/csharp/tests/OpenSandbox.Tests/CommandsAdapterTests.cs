@@ -75,19 +75,25 @@ public class CommandsAdapterTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ForegroundCommand_RejectsEofWithoutTerminalEvent(bool argv)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Command_RejectsEofWithoutTerminalEvent(bool argv, bool background)
     {
+        var options = new RunCommandOptions { Background = background };
+        var frame = background
+            ? "data: {\"type\":\"init\",\"text\":\"cmd-1\"}\n\n"
+            : "data: {\"type\":\"stdout\",\"text\":\"partial\"}\n\n";
         var adapter = CreateAdapter(new StubHttpMessageHandler((_, _) =>
             Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new StringContent("data: {\"type\":\"stdout\",\"text\":\"partial\"}\n\n", Encoding.UTF8, "text/event-stream")
+                Content = new StringContent(frame, Encoding.UTF8, "text/event-stream")
             })));
 
         var error = await Assert.ThrowsAsync<SandboxException>(() => argv
-            ? adapter.RunAsync(new[] { "echo", "test" })
-            : adapter.RunAsync("echo test"));
+            ? adapter.RunAsync(new[] { "echo", "test" }, options)
+            : adapter.RunAsync("echo test", options));
 
         error.Error.Code.Should().Be("COMMAND_STREAM_INCOMPLETE");
     }

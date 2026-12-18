@@ -442,19 +442,27 @@ async def test_run_rejects_unsupported_command_types(command) -> None:
 
 
 @pytest.mark.asyncio
-async def test_foreground_rejects_eof_without_terminal_event() -> None:
+@pytest.mark.parametrize(
+    ("background", "events"),
+    [
+        (False, b'data: {"type":"stdout","text":"partial","timestamp":1}\n\n'),
+        (True, b'data: {"type":"init","text":"exec-1","timestamp":1}\n\n'),
+    ],
+)
+async def test_run_rejects_eof_without_terminal_event(background: bool, events: bytes) -> None:
     transport = httpx.MockTransport(
         lambda _: httpx.Response(
             200,
             headers={"Content-Type": "text/event-stream"},
-            content=b'data: {"type":"stdout","text":"partial","timestamp":1}\n\n',
+            content=events,
         )
     )
     cfg = ConnectionConfig(protocol="http", transport=transport)
     adapter = CommandsAdapter(cfg, SandboxEndpoint(endpoint="localhost:44772", port=44772))
 
-    with pytest.raises(SandboxInternalException, match="without a terminal event"):
-        await adapter.run("echo test")
+    with pytest.raises(SandboxInternalException, match="without a terminal event") as exc_info:
+        await adapter.run("echo test", opts=RunCommandOpts(background=background))
+    assert exc_info.value.error.code == SandboxError.COMMAND_STREAM_INCOMPLETE
 
 
 @pytest.mark.asyncio

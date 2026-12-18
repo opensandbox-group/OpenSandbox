@@ -55,15 +55,20 @@ for (const explicitExitCode of [false, true]) {
   });
 }
 
-test("CommandsAdapter.run rejects foreground EOF without a terminal event", async () => {
-  const adapter = createAdapter('data: {"type":"stdout","text":"partial"}\n\n');
+for (const [background, frame] of [
+  [false, 'data: {"type":"stdout","text":"partial"}\n\n'],
+  [true, 'data: {"type":"init","text":"cmd-1"}\n\n'],
+]) {
+  test(`CommandsAdapter.run rejects ${background ? "background" : "foreground"} EOF without a terminal event`, async () => {
+    const adapter = createAdapter(frame);
 
-  await assert.rejects(adapter.run("echo test"), (error) => {
-    assert.ok(error instanceof SandboxException);
-    assert.equal(error.error.code, "COMMAND_STREAM_INCOMPLETE");
-    return true;
+    await assert.rejects(adapter.run("echo test", { background }), (error) => {
+      assert.ok(error instanceof SandboxException);
+      assert.equal(error.error.code, "COMMAND_STREAM_INCOMPLETE");
+      return true;
+    });
   });
-});
+}
 
 test("CommandsAdapter.run infers non-zero exitCode from final error state", async () => {
   const adapter = createAdapter(

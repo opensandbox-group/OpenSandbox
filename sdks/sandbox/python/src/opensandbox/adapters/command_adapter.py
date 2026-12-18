@@ -229,10 +229,8 @@ class CommandsAdapter(Commands):
         from the execd service.
         """
         opts = opts or RunCommandOpts()
-        background = opts.background
         execution = await self._run_command(command, opts, handlers)
-        if not background:
-            require_command_terminal(execution)
+        require_command_terminal(execution)
         return execution
 
     async def _run_command(

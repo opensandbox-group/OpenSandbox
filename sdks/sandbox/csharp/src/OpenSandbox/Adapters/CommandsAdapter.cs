@@ -464,15 +464,15 @@ internal sealed class CommandsAdapter : IExecdCommands
                 break;
         }
 
+        if (requireTerminal && execution.Complete == null && execution.Error == null)
+        {
+            throw new SandboxException(
+                "Command stream ended without a terminal event",
+                error: new SandboxError(SandboxErrorCodes.CommandStreamIncomplete));
+        }
+
         if (!isBackground)
         {
-            if (requireTerminal && execution.Complete == null && execution.Error == null)
-            {
-                throw new SandboxException(
-                    "Foreground command stream ended without a terminal event",
-                    error: new SandboxError(SandboxErrorCodes.CommandStreamIncomplete));
-            }
-
             execution.ExitCode = InferForegroundExitCode(execution);
         }
 

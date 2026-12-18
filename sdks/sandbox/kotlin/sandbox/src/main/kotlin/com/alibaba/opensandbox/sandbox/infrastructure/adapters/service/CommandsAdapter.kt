@@ -136,16 +136,14 @@ internal class CommandsAdapter(
 
     override fun run(request: RunCommandRequest): Execution {
         val execution = runCommand(request)
-        if (!request.background) {
-            requireTerminalEvent(execution)
-        }
+        requireTerminalEvent(execution)
         return execution
     }
 
     private fun requireTerminalEvent(execution: Execution) {
         if (execution.complete == null && execution.error == null) {
             throw SandboxException(
-                message = "Foreground command stream ended without a terminal event",
+                message = "Command stream ended without a terminal event",
                 error = SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
             )
         }
