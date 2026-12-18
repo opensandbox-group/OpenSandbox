@@ -27,6 +27,9 @@ func atomicPolicyPlatformError() error {
 
 func NewAtomicPolicyFile(string) (*AtomicPolicyFile, error) { return nil, atomicPolicyPlatformError() }
 func NewAtomicBundleFile(string) (*AtomicPolicyFile, error) { return nil, atomicPolicyPlatformError() }
+func DeleteAtomicBundleIfPresent(string) (FileMutationState, error) {
+	return FileUnchanged, atomicPolicyPlatformError()
+}
 func (*AtomicPolicyFile) Snapshot() (*PolicyFileSnapshot, error) {
 	return nil, atomicPolicyPlatformError()
 }

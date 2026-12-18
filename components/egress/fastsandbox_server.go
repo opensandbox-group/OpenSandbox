@@ -163,37 +163,39 @@ type fastSandboxPolicyServer struct {
 	// image may not be durable; see readOwnerRecord.
 	ownerUnconfirmed sync.Map
 
-	retiredOwnerMu   sync.Mutex
-	retiredOwners    map[subject.Subject]time.Time
-	retiredOwnerSeed bool
-	retiredOwnerWake chan struct{}
-	retiredOwnerTTL  time.Duration
-	maxRetiredOwners int
+	retiredOwnerMu     sync.Mutex
+	retiredOwners      map[subject.Subject]time.Time
+	retiredOwnerSeed   bool
+	retiredOwnerWake   chan struct{}
+	retiredOwnerTTL    time.Duration
+	retiredOwnerMinAge time.Duration
+	maxRetiredOwners   int
 }
 
 func newFastSandboxPolicyServer(ctx context.Context, reg *subject.MemoryRegistry, nft fastSandboxNftApplier) *fastSandboxPolicyServer {
 	return &fastSandboxPolicyServer{
-		ctx:               ctx,
-		reg:               reg,
-		nft:               nft,
-		actionGate:        make(chan struct{}, 1),
-		rebinds:           make(map[subject.Subject]*subjectRebind),
-		vaults:            make(map[subject.Subject]vaultEntry),
-		pendingPolicies:   make(map[subject.Subject]*policy.NetworkPolicy),
-		policies:          make(map[subject.Subject]*policyEntry),
-		subjAtt:           make(map[subject.Subject]actionhandler.NetworkAttachment),
-		subjSandbox:       make(map[subject.Subject]string),
-		subjFence:         make(map[subject.Subject]subject.Fencing),
-		gatewayDNSRefs:    make(map[subject.Subject]netip.Addr),
-		dnsRedirectApply:  iptables.ReplaceGatewayDNSRedirects,
-		mitmEntries:       make(map[subject.Subject]iptables.MitmRedirectEntry),
-		instanceID:        newHandlerInstanceID(),
-		actionsAPIVersion: constants.ActionsAPIVersion,
-		actionOwners:      make(map[subject.Subject]actionhandler.Owner),
-		retiredOwners:     make(map[subject.Subject]time.Time),
-		retiredOwnerWake:  make(chan struct{}, 1),
-		retiredOwnerTTL:   defaultRetiredOwnerTTL,
-		maxRetiredOwners:  defaultMaxRetiredOwners,
+		ctx:                ctx,
+		reg:                reg,
+		nft:                nft,
+		actionGate:         make(chan struct{}, 1),
+		rebinds:            make(map[subject.Subject]*subjectRebind),
+		vaults:             make(map[subject.Subject]vaultEntry),
+		pendingPolicies:    make(map[subject.Subject]*policy.NetworkPolicy),
+		policies:           make(map[subject.Subject]*policyEntry),
+		subjAtt:            make(map[subject.Subject]actionhandler.NetworkAttachment),
+		subjSandbox:        make(map[subject.Subject]string),
+		subjFence:          make(map[subject.Subject]subject.Fencing),
+		gatewayDNSRefs:     make(map[subject.Subject]netip.Addr),
+		dnsRedirectApply:   iptables.ReplaceGatewayDNSRedirects,
+		mitmEntries:        make(map[subject.Subject]iptables.MitmRedirectEntry),
+		instanceID:         newHandlerInstanceID(),
+		actionsAPIVersion:  constants.ActionsAPIVersion,
+		actionOwners:       make(map[subject.Subject]actionhandler.Owner),
+		retiredOwners:      make(map[subject.Subject]time.Time),
+		retiredOwnerWake:   make(chan struct{}, 1),
+		retiredOwnerTTL:    defaultRetiredOwnerTTL,
+		retiredOwnerMinAge: defaultRetiredOwnerMinAge,
+		maxRetiredOwners:   defaultMaxRetiredOwners,
 	}
 }
 

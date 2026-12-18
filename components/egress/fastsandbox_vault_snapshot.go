@@ -332,7 +332,6 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 		s.mu.RUnlock()
 		return status, errors.New(msg)
 	}
-	var existingStore *credentialvault.Store
 	if entry, ok := s.vaults[subj]; ok {
 		if entry.vaultStateUnknown {
 			s.mu.RUnlock()
@@ -341,9 +340,6 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 		if entry.fileMeta.version >= credentialvault.VaultFileVersion2 {
 			s.mu.RUnlock()
 			return http.StatusConflict, errors.New("v2 vault state is read-only until lineage-aware writes are supported")
-		}
-		if entry.fence == fence {
-			existingStore = entry.store
 		}
 	}
 	registered := s.fenceMatchesLocked(subj, fence)
@@ -397,7 +393,7 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 				// Before SET_BINDING: registration reloads and validates.
 				return vp.unseal(subj)
 			}
-			return s.installImportedVault(subj, fence, vf, body, validation, existingStore, vp)
+			return s.installImportedVault(subj, fence, vf, body, validation, vp)
 		},
 	)
 	if err != nil {
@@ -419,17 +415,17 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 }
 
 // installImportedVault binds the imported revision into the live per-subject
-// slice under the restored fence, keeping Reload and unseal outside s.mu.
-func (s *fastSandboxPolicyServer) installImportedVault(subj subject.Subject, fence subject.Fencing, vf credentialvault.VaultFile, body credentialvault.VaultFileBody, validation *policy.NetworkPolicy, existingStore *credentialvault.Store, vp *vaultPersistence) error {
-	store := existingStore
-	if store == nil {
-		store = credentialvault.NewSubjectStore()
-	}
+// slice under the restored fence. A fresh Store is populated and unsealed
+// outside s.mu and swapped atomically under s.mu.Lock so concurrent RLock
+// readers never observe uncommitted credentials and a failed unseal leaves the
+// live in-memory Store untouched when the file rolls back.
+func (s *fastSandboxPolicyServer) installImportedVault(subj subject.Subject, fence subject.Fencing, vf credentialvault.VaultFile, body credentialvault.VaultFileBody, validation *policy.NetworkPolicy, vp *vaultPersistence) error {
+	store := credentialvault.NewSubjectStore()
 	if err := store.Reload(vf.Revision, credentialvault.CreateRequest(body), validation); err != nil {
 		return err
 	}
 	// Unseal only after the store accepted — a failed apply rolls the file
-	// back and keeps the seal.
+	// back and keeps both the seal and the previous in-memory Store intact.
 	if err := vp.unseal(subj); err != nil {
 		return err
 	}

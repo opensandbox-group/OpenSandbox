@@ -15,6 +15,7 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -514,6 +515,7 @@ func TestActionsV2RetiredOwnerTombstoneEvictionByCapAndTTL(t *testing.T) {
 		return newDiskBackedFakeVaultFile(path), nil
 	}
 	srv.maxRetiredOwners = 2
+	srv.retiredOwnerMinAge = 5 * time.Minute
 	srv.retiredOwnerTTL = time.Hour
 
 	base := time.Now()
@@ -522,6 +524,10 @@ func TestActionsV2RetiredOwnerTombstoneEvictionByCapAndTTL(t *testing.T) {
 		owner := actionsV2Owner(uid, "rt-"+uid, "att-"+uid, 1)
 		require.Equal(t, http.StatusOK, doActionsV2(t, srv, actionsV2Body(t, actionhandler.OperationRemoveBinding, owner, nil)).Code)
 		subj := subject.FromSandboxUID(uid)
+		srv.policyFiles.mu.Lock()
+		_, cachedAfterRetire := srv.policyFiles.ownerFiles[subj]
+		srv.policyFiles.mu.Unlock()
+		require.False(t, cachedAfterRetire, "confirmed retirement must immediately evict cached ownerFiles entry")
 		srv.retiredOwnerMu.Lock()
 		srv.retiredOwners[subj] = base.Add(offset)
 		srv.retiredOwnerMu.Unlock()
@@ -537,7 +543,11 @@ func TestActionsV2RetiredOwnerTombstoneEvictionByCapAndTTL(t *testing.T) {
 	retiringOwner := actionsV2Owner("retiring-u", "rt-ret", "att-ret", 1)
 	require.NoError(t, srv.writeOwnerRecord(subject.FromSandboxUID("retiring-u"), retiringOwner, "retiring"))
 
-	// Capacity prune (maxRetiredOwners=2): oldest u1 is evicted; u2, u3, active-u, retiring-u remain.
+	// Minimum age floor (5m): u1 is only 3m old at base+4m, so capacity overflow must not evict it prematurely.
+	require.Zero(t, srv.pruneRetiredOwnerRecords(base.Add(4*time.Minute)))
+	require.FileExists(t, filepath.Join(srv.policyFiles.dir, "u1.json.owner"))
+
+	// Capacity prune once u1 exceeds minAge (base+10m, maxRetiredOwners=2): oldest u1 is evicted; u2, u3, active-u, retiring-u remain.
 	evicted := srv.pruneRetiredOwnerRecords(base.Add(10 * time.Minute))
 	require.Equal(t, 1, evicted)
 	require.NoFileExists(t, filepath.Join(srv.policyFiles.dir, "u1.json.owner"))
@@ -545,10 +555,6 @@ func TestActionsV2RetiredOwnerTombstoneEvictionByCapAndTTL(t *testing.T) {
 	require.FileExists(t, filepath.Join(srv.policyFiles.dir, "u3.json.owner"))
 	require.FileExists(t, filepath.Join(srv.policyFiles.dir, "active-u.json.owner"))
 	require.FileExists(t, filepath.Join(srv.policyFiles.dir, "retiring-u.json.owner"))
-	srv.policyFiles.mu.Lock()
-	_, u1Cached := srv.policyFiles.ownerFiles[subject.FromSandboxUID("u1")]
-	srv.policyFiles.mu.Unlock()
-	require.False(t, u1Cached, "evicted retired owner must also release cached ownerFiles entry")
 
 	// TTL prune while active-u is still live: both expired retired tombstones (u2, u3) are evicted.
 	evicted = srv.pruneRetiredOwnerRecords(base.Add(2 * time.Hour))
@@ -573,6 +579,37 @@ func TestActionsV2RetiredOwnerTombstoneEvictionByCapAndTTL(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(srv.policyFiles.dir, "active-u.json.owner"))
 	require.FileExists(t, filepath.Join(srv.policyFiles.dir, "retiring-u.json.owner"))
 	require.Error(t, validateOwnerDomain(srv.policyFiles.dir, constants.ActionsAPIVersion))
+}
+
+func TestActionsV2OwnerTombstoneGCJobWakeupAndShutdown(t *testing.T) {
+	srv, reg, nft := fastSandboxTestServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	gcSrv := newFastSandboxPolicyServer(ctx, reg, nft)
+	gcSrv.SetPolicyFiles(srv.policyFiles)
+	gcSrv.SetActionsAPIVersion(actionhandler.APIVersionV2)
+	gcSrv.policyFiles.newFile = func(path string) (vaultFileStore, error) {
+		return newDiskBackedFakeVaultFile(path), nil
+	}
+	gcSrv.maxRetiredOwners = 1
+	gcSrv.retiredOwnerMinAge = 0
+	gcSrv.retiredOwnerTTL = time.Hour
+	gcSrv.startOwnerTombstoneGCJob()
+
+	for _, uid := range []string{"w1", "w2", "w3"} {
+		owner := actionsV2Owner(uid, "rt-"+uid, "att-"+uid, 1)
+		require.Equal(t, http.StatusOK, doActionsV2(t, gcSrv, actionsV2Body(t, actionhandler.OperationRemoveBinding, owner, nil)).Code)
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	require.Eventually(t, func() bool {
+		_, err1 := os.Stat(filepath.Join(gcSrv.policyFiles.dir, "w1.json.owner"))
+		_, err2 := os.Stat(filepath.Join(gcSrv.policyFiles.dir, "w2.json.owner"))
+		_, err3 := os.Stat(filepath.Join(gcSrv.policyFiles.dir, "w3.json.owner"))
+		return os.IsNotExist(err1) && os.IsNotExist(err2) && err3 == nil
+	}, 2*time.Second, 10*time.Millisecond, "background GC job must wake on capacity overflow and evict oldest tombstones")
+
+	cancel()
 }
 
 type diskBackedFakeVaultFile struct {

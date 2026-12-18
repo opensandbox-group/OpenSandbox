@@ -501,8 +501,9 @@ func (s *fastSandboxPolicyServer) handleVaultState(w http.ResponseWriter, r *htt
 }
 
 // Called under the exclusive owner stripe after durable phase=retiring.
-// Keep the owner record indefinitely, but remove credential bytes only after
-// matching the contract. Missing bytes are acceptable for a retried removal.
+// Retain the owner record across retirement (until bounded tombstone GC), and
+// remove credential bytes only after matching the contract. Missing bytes are
+// acceptable for a retried removal.
 func (s *fastSandboxPolicyServer) retireWriterVault(subj subject.Subject, record *strictOwnerRecord) error {
 	unlockCommit := s.lockSubjectCommit(subj)
 	defer unlockCommit()

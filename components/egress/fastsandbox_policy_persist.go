@@ -40,7 +40,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -106,14 +105,7 @@ func (p *policyPersistence) openBundleForWrite(target string) (vaultFileStore, e
 
 func (p *policyPersistence) removeBundleIfPresent(target string) (policy.FileMutationState, error) {
 	if p.isDefaultNewFile() {
-		if _, err := os.Lstat(target); errors.Is(err, fs.ErrNotExist) {
-			return policy.FileUnchanged, nil
-		}
-		bundle, err := policy.NewAtomicBundleFile(target)
-		if err != nil {
-			return policy.FileUnchanged, err
-		}
-		return bundle.Delete()
+		return policy.DeleteAtomicBundleIfPresent(target)
 	}
 	bundle, err := p.newFile(target)
 	if err != nil {
@@ -642,17 +634,11 @@ func (s *fastSandboxPolicyServer) applyBindingPolicyLocked(subj subject.Subject,
 	)
 }
 
-// degradePolicyReloadLocked materializes the subject's record as a degraded
-// default-deny entry: the pending policy is default-deny (the
+// degradePolicyReloadWithSealLocked materializes the subject's record as a
+// degraded default-deny entry: the pending policy is default-deny (the
 // data-plane-ready barrier activates deny, never a stale or permissive
 // policy) and the degraded mark surfaces on the actions status until a
-// successful relay write heals it. Callers hold s.mu — the reload runs
-// inside rehydratePolicyReload, before RegisterAndEnforce (same point as
-// the healthy reload).
-func (s *fastSandboxPolicyServer) degradePolicyReloadLocked(subj subject.Subject, fence subject.Fencing, reason string) {
-	s.degradePolicyReloadWithSealLocked(subj, fence, reason, s.policyFiles != nil && s.policyFiles.isSealed(subj))
-}
-
+// successful relay write heals it. Callers hold s.mu.
 func (s *fastSandboxPolicyServer) degradePolicyReloadWithSealLocked(subj subject.Subject, fence subject.Fencing, reason string, sealed bool) {
 	entry := &policyEntry{fence: fence, degraded: reason, sealed: sealed}
 	s.policies[subj] = entry

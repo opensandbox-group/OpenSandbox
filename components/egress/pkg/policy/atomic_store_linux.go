@@ -188,6 +188,23 @@ func NewAtomicBundleFile(path string) (*AtomicPolicyFile, error) {
 	return newAtomicPolicyFileWithOptions(path, defaultAtomicFileOps(), false, false)
 }
 
+// DeleteAtomicBundleIfPresent validates the target path and its pinned parent
+// directory (no-follow, trusted ownership/permissions, mount identity) and
+// unlinks target if present. When target is already absent it returns
+// FileUnchanged without running a directory-sync preflight or populating
+// process-wide directory maps.
+func DeleteAtomicBundleIfPresent(path string) (FileMutationState, error) {
+	return deleteAtomicBundleIfPresent(path, defaultAtomicFileOps())
+}
+
+func deleteAtomicBundleIfPresent(path string, ops atomicFileOps) (FileMutationState, error) {
+	s, err := buildAtomicPolicyFile(path, ops, false)
+	if err != nil {
+		return FileUnchanged, err
+	}
+	return s.Delete()
+}
+
 func newAtomicPolicyFile(path string, ops atomicFileOps) (*AtomicPolicyFile, error) {
 	return newAtomicPolicyFileWithOptions(path, ops, false, false)
 }
@@ -196,7 +213,7 @@ func newAtomicPolicyFileWithPreflight(path string, ops atomicFileOps, cachePrefl
 	return newAtomicPolicyFileWithOptions(path, ops, cachePreflight, false)
 }
 
-func newAtomicPolicyFileWithOptions(path string, ops atomicFileOps, cachePreflight, groupDirSync bool) (*AtomicPolicyFile, error) {
+func buildAtomicPolicyFile(path string, ops atomicFileOps, groupDirSync bool) (*AtomicPolicyFile, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil, atomicFileError("validate", errors.New("empty policy path"))
@@ -210,12 +227,19 @@ func newAtomicPolicyFileWithOptions(path string, ops atomicFileOps, cachePreflig
 	if err != nil {
 		return nil, atomicFileError("validate", err)
 	}
-	s := &AtomicPolicyFile{
+	return &AtomicPolicyFile{
 		path:         absolute,
 		dir:          filepath.Dir(absolute),
 		name:         filepath.Base(absolute),
 		ops:          ops,
 		groupDirSync: groupDirSync,
+	}, nil
+}
+
+func newAtomicPolicyFileWithOptions(path string, ops atomicFileOps, cachePreflight, groupDirSync bool) (*AtomicPolicyFile, error) {
+	s, err := buildAtomicPolicyFile(path, ops, groupDirSync)
+	if err != nil {
+		return nil, err
 	}
 	if _, err := s.snapshot(true, cachePreflight); err != nil {
 		return nil, err

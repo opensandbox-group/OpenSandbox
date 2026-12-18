@@ -32,13 +32,15 @@ import (
 )
 
 const (
-	defaultRetiredOwnerTTL  = 24 * time.Hour
-	defaultMaxRetiredOwners = 4096
-	retiredOwnerGCTick      = 10 * time.Minute
+	defaultRetiredOwnerTTL    = 24 * time.Hour
+	defaultRetiredOwnerMinAge = 5 * time.Minute
+	defaultMaxRetiredOwners   = 16384
+	retiredOwnerGCTick        = 10 * time.Minute
 )
 
-// Owner records outlive policy/Vault deletion. A retired UID is not reusable
-// in this first strict slice; callers create a new UID instead of rebinding.
+// Owner records outlive policy/Vault deletion until bounded retired-tombstone
+// GC evicts them. A retired UID is not reusable in this strict slice; callers
+// create a new UID instead of rebinding.
 type strictOwnerRecord struct {
 	Version       string               `json:"version"`
 	Mode          string               `json:"mode"`
@@ -132,8 +134,13 @@ func (s *fastSandboxPolicyServer) writeOwnerRecord(subj subject.Subject, owner a
 	return err
 }
 
-func (s *fastSandboxPolicyServer) writeOwnerRecordWithExisting(subj subject.Subject, existing *strictOwnerRecord, owner actionhandler.Owner, phase string) (*strictOwnerRecord, error) {
-	return s.writeOwnerRecordWithSnapshot(subj, existing, nil, nil, owner, phase)
+func (s *fastSandboxPolicyServer) evictOwnerStore(subj subject.Subject) {
+	s.mu.RLock()
+	pp := s.policyFiles
+	s.mu.RUnlock()
+	if pp != nil {
+		pp.evictOwnerStore(subj)
+	}
 }
 
 func (s *fastSandboxPolicyServer) writeOwnerRecordWithSnapshot(subj subject.Subject, existing *strictOwnerRecord, f vaultFileStore, snap *policy.PolicyFileSnapshot, owner actionhandler.Owner, phase string) (*strictOwnerRecord, error) {
@@ -145,6 +152,7 @@ func (s *fastSandboxPolicyServer) writeOwnerRecordWithSnapshot(subj subject.Subj
 	// directory-sync preflight.
 	if existing != nil && existing.Phase == phase && existing.Version == constants.ActionsAPIVersionV2 && existing.Mode == "legacy" && !s.ownerDurabilityUnconfirmed(subj) {
 		if phase == "retired" {
+			s.evictOwnerStore(subj)
 			s.noteOwnerRetired(subj, time.Now())
 		}
 		return existing, nil
@@ -177,6 +185,7 @@ func (s *fastSandboxPolicyServer) writeOwnerRecordWithSnapshot(subj subject.Subj
 		return nil, fmt.Errorf("strict owner persistence not confirmed (state %v): %v", state, err)
 	}
 	if phase == "retired" {
+		s.evictOwnerStore(subj)
 		s.noteOwnerRetired(subj, time.Now())
 	} else {
 		s.clearOwnerRetired(subj)
@@ -323,6 +332,7 @@ func (s *fastSandboxPolicyServer) pruneRetiredOwnerRecords(now time.Time) int {
 
 	s.retiredOwnerMu.Lock()
 	ttl := s.retiredOwnerTTL
+	minAge := s.retiredOwnerMinAge
 	maxCount := s.maxRetiredOwners
 	candidates := make([]retiredOwnerCandidate, 0, len(s.retiredOwners))
 	for subj, retiredAt := range s.retiredOwners {
@@ -355,8 +365,9 @@ func (s *fastSandboxPolicyServer) pruneRetiredOwnerRecords(now time.Time) int {
 		if evicted >= maxDeletable {
 			break
 		}
-		overCap := maxCount >= 0 && remaining > maxCount
 		expired := ttl > 0 && !cand.retiredAt.IsZero() && !now.Before(cand.retiredAt.Add(ttl))
+		pastMinAge := minAge <= 0 || cand.retiredAt.IsZero() || !now.Before(cand.retiredAt.Add(minAge))
+		overCap := maxCount >= 0 && remaining > maxCount && pastMinAge
 		if !overCap && !expired {
 			continue
 		}

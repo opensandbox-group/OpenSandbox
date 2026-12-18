@@ -152,14 +152,7 @@ func (p *vaultPersistence) openBundleForWrite(target string) (vaultFileStore, er
 
 func (p *vaultPersistence) removeBundleIfPresent(target string) (policy.FileMutationState, error) {
 	if p.isDefaultNewFile() {
-		if _, err := os.Lstat(target); errors.Is(err, fs.ErrNotExist) {
-			return policy.FileUnchanged, nil
-		}
-		bundle, err := policy.NewAtomicBundleFile(target)
-		if err != nil {
-			return policy.FileUnchanged, err
-		}
-		return bundle.Delete()
+		return policy.DeleteAtomicBundleIfPresent(target)
 	}
 	bundle, err := p.newFile(target)
 	if err != nil {
