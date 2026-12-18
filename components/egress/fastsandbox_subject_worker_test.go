@@ -209,11 +209,13 @@ func TestFastSandboxSubjectDrainPurgeFailureDefersUnload(t *testing.T) {
 				fs, err := constructor(path)
 				if err == nil {
 					calls++
-					// applySetBinding holds s.mu at this constructor invocation.
+					// vaultPurgeStatus invokes storeFor outside s.mu under the subject commit stripe.
+					s.mu.Lock()
 					entry := s.vaults[subj]
 					entry.vaultStateUnknown = true
 					s.vaults[subj] = entry
 					s.markSubjectVaultUnknownLocked(subj, old)
+					s.mu.Unlock()
 				}
 				return fs, err
 			}

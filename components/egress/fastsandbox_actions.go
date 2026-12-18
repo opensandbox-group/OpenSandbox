@@ -516,13 +516,14 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 	}
 	willPurge := (token != nil && (!token.expectedNew.Matches(fence) || !token.purged)) || (token == nil && registered && !old.Matches(fence))
 	if willPurge {
-		if memStatus, memErr := s.vaultPurgeMemoryStatusLocked(subj); memErr != nil {
+		if mightPurge {
+			if precheckedPurgeErr != nil {
+				s.mu.Unlock()
+				return precheckedPurgeStatus, fmt.Errorf("subject rebind blocked: %w", precheckedPurgeErr)
+			}
+		} else if memStatus, memErr := s.vaultPurgeMemoryStatusLocked(subj); memErr != nil {
 			s.mu.Unlock()
 			return memStatus, fmt.Errorf("subject rebind blocked: %w", memErr)
-		}
-		if mightPurge && precheckedPurgeErr != nil {
-			s.mu.Unlock()
-			return precheckedPurgeStatus, fmt.Errorf("subject rebind blocked: %w", precheckedPurgeErr)
 		}
 	}
 	// A null binding may omit attachment only for its own known identity.
