@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -35,7 +36,7 @@ import (
 
 const (
 	// EgressCredentialHeader is the single header carrying the compact JWT.
-	EgressCredentialHeader = "OpenSandbox-Egress-Credential"
+	EgressCredentialHeader = constants.EgressCredentialHeader
 	// CredentialIssuer is the platform identifier matched by the resolver SDK.
 	CredentialIssuer = "opensandbox"
 	// CredentialAlgES512 is the pinned JOSE algorithm identifier.

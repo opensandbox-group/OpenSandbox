@@ -33,6 +33,7 @@ import (
 
 	"golang.org/x/net/http/httpguts"
 
+	"github.com/alibaba/opensandbox/egress/pkg/config"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 )
 
@@ -302,7 +303,7 @@ func parseResolverEndpoint(endpoint string) (*parsedResolverEndpoint, error) {
 // ResolverTimeoutFromEnv reads the timeout env (seconds); bad values keep
 // the default.
 func ResolverTimeoutFromEnv() time.Duration {
-	seconds := constants.EnvIntRange(
+	seconds := config.EnvIntRange(
 		constants.EnvCredentialResolverTimeout,
 		constants.DefaultCredentialResolverTimeoutSeconds,
 		1, 120,
@@ -313,7 +314,7 @@ func ResolverTimeoutFromEnv() time.Duration {
 // ResolverMaxConcurrencyFromEnv reads the concurrency env; bad values keep
 // the default.
 func ResolverMaxConcurrencyFromEnv() int {
-	return constants.EnvIntRange(
+	return config.EnvIntRange(
 		constants.EnvCredentialResolverMaxConcurrency,
 		constants.DefaultCredentialResolverMaxConcurrency,
 		1, 1024,

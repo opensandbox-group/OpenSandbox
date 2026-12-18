@@ -149,9 +149,16 @@ func MergeRules(base *NetworkPolicy, rules []EgressRule) (*NetworkPolicy, error)
 // case-insensitively (an empty target drops all port-only rules), preserving
 // base.DefaultAction.
 func DeleteRuleTargets(base *NetworkPolicy, targets []string) (*NetworkPolicy, error) {
-	removed := make(map[string]struct{}, len(targets))
+	pol, _, err := DeleteRuleTargetsDetailed(base, targets)
+	return pol, err
+}
+
+// DeleteRuleTargetsDetailed removes all rules matching targets and returns both
+// the normalized resulting policy and the removed rules for audit logging.
+func DeleteRuleTargetsDetailed(base *NetworkPolicy, targets []string) (*NetworkPolicy, []EgressRule, error) {
+	removeSet := make(map[string]struct{}, len(targets))
 	for _, t := range targets {
-		removed[CanonicalTargetKey(t)] = struct{}{}
+		removeSet[CanonicalTargetKey(t)] = struct{}{}
 	}
 	defaultAction := ActionDeny
 	var baseRules []EgressRule
@@ -162,8 +169,11 @@ func DeleteRuleTargets(base *NetworkPolicy, targets []string) (*NetworkPolicy, e
 		baseRules = base.Egress
 	}
 	kept := make([]EgressRule, 0, len(baseRules))
+	var removed []EgressRule
 	for _, r := range baseRules {
-		if _, drop := removed[CanonicalTargetKey(r.Target)]; !drop {
+		if _, drop := removeSet[CanonicalTargetKey(r.Target)]; drop {
+			removed = append(removed, cloneRule(r))
+		} else {
 			kept = append(kept, cloneRule(r))
 		}
 	}
@@ -172,7 +182,7 @@ func DeleteRuleTargets(base *NetworkPolicy, targets []string) (*NetworkPolicy, e
 		Egress:        kept,
 	}
 	if err := normalizePolicy(out); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return ensureDefaults(out), nil
+	return ensureDefaults(out), removed, nil
 }

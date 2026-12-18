@@ -28,6 +28,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"net"
 	"net/http"
 	"net/netip"
@@ -43,11 +44,11 @@ import (
 )
 
 const (
-	dnsProxyAddr  = "127.0.0.1:15353"
-	nftTableName  = "opensandbox"
-	authHeader    = "OPENSANDBOX-EGRESS-AUTH"
-	tokenEnv      = "OPENSANDBOX_EGRESS_TOKEN"
-	httpAddrEnv   = "OPENSANDBOX_EGRESS_HTTP_ADDR"
+	dnsProxyAddr  = constants.DefaultDNSProxyListenAddr
+	nftTableName  = constants.NftTableSidecar
+	authHeader    = constants.EgressAuthTokenHeader
+	tokenEnv      = constants.EnvEgressToken
+	httpAddrEnv   = constants.EnvEgressHTTPAddr
 	probeTimeout  = 3 * time.Second
 	policyTimeout = 2 * time.Second
 )
@@ -433,7 +434,7 @@ func newFlowWatcher(proc string, extraListenerPorts ...string) *flowWatcher {
 		"18080": {},
 		"18081": {},
 	}
-	if mp := strings.TrimSpace(os.Getenv("OPENSANDBOX_EGRESS_MITMPROXY_PORT")); mp != "" {
+	if mp := strings.TrimSpace(os.Getenv(constants.EnvMitmproxyPort)); mp != "" {
 		ports[mp] = struct{}{}
 	}
 	for _, p := range extraListenerPorts {

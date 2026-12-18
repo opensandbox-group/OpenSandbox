@@ -26,7 +26,7 @@ import (
 	"testing"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
-	"github.com/alibaba/opensandbox/egress/pkg/mitmpassthrough"
+	"github.com/alibaba/opensandbox/egress/pkg/mitm/passthrough"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/stretchr/testify/require"
 )
@@ -858,7 +858,7 @@ func TestCredentialVaultLiveRevisionRuntimeExchangeAdmission(t *testing.T) {
 		for _, timeout := range []string{"5", "", "invalid", "not injected"} {
 			t.Run(operation+"/timeout="+timeout, func(t *testing.T) {
 				t.Setenv(constants.EnvCredentialResolverTimeout, timeout)
-				store := NewLiveStore(nil, func() bool { return true }, mitmpassthrough.Config{})
+				store := NewLiveStore(nil, func() bool { return true }, passthrough.Config{})
 				config, configErr := ResolverConfigFromEnv()
 				if timeout == "invalid" {
 					require.Error(t, configErr)
@@ -912,7 +912,7 @@ func TestCredentialVaultLiveRevisionRuntimeExchangeAdmission(t *testing.T) {
 		}
 	}
 	t.Run("static passthrough conflict", func(t *testing.T) {
-		config, err := mitmpassthrough.Parse(`["api.internal.example.com"]`, true)
+		config, err := passthrough.Parse(`["api.internal.example.com"]`, true)
 		require.NoError(t, err)
 		store := NewLiveStore(nil, func() bool { return true }, config)
 		store.SetResolverConfig(ResolverConfig{TimeoutConfigured: true})
@@ -924,7 +924,7 @@ func TestCredentialVaultLiveRevisionRuntimeExchangeAdmission(t *testing.T) {
 		require.ErrorIs(t, err, ErrNotFound)
 	})
 	t.Run("inline without resolver", func(t *testing.T) {
-		store := NewLiveStore(nil, func() bool { return true }, mitmpassthrough.Config{})
+		store := NewLiveStore(nil, func() bool { return true }, passthrough.Config{})
 		pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"code.example.com"}]}`)
 		_, err := store.Create(testCredentialVaultRequest(), pol)
 		require.NoError(t, err)

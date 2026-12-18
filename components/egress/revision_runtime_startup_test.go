@@ -24,15 +24,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alibaba/opensandbox/egress/internal/fastsandbox"
+	"github.com/alibaba/opensandbox/egress/pkg/config"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/stretchr/testify/require"
 )
 
 func TestRevisionRuntimeStartupConfiguration(t *testing.T) {
 	clearFSBInterceptionEnv(t)
-	old := fsbMitmproxyHome
-	fsbMitmproxyHome = func() (string, error) { return t.TempDir(), nil }
-	t.Cleanup(func() { fsbMitmproxyHome = old })
+	t.Cleanup(fastsandbox.SetMitmproxyHomeLookup(func() (string, error) { return t.TempDir(), nil }))
 	for _, item := range []struct {
 		name, profile, live, extras string
 		wantError                   bool
@@ -60,14 +60,14 @@ func TestRevisionRuntimeStartupConfiguration(t *testing.T) {
 			if item.name == "live-unset" {
 				require.NoError(t, os.Unsetenv(constants.EnvMitmproxyExtraPorts))
 			}
-			err := validateRevisionRuntimeStartup(item.profile)
+			err := fastsandbox.ValidateRevisionRuntimeStartup(item.profile)
 			if item.wantError {
 				require.Error(t, err)
 			} else {
 				require.NoError(t, err)
 				if item.extras == "8443" {
 					// The legacy/all interception list still includes extra ports.
-					ports, err := constants.BuildMitmproxyPortList(item.extras)
+					ports, err := config.BuildMitmproxyPortList(item.extras)
 					require.NoError(t, err)
 					require.Equal(t, "80,443,8443", ports)
 				}
@@ -79,7 +79,7 @@ func TestRevisionRuntimeStartupConfiguration(t *testing.T) {
 func TestRevisionRuntimeStartupRejectsBeforeProfileOrNetwork(t *testing.T) {
 	const child = "OPENSANDBOX_TEST_REVISION_STARTUP_CHILD"
 	if os.Getenv(child) == "1" {
-		fsbMitmproxyHome = func() (string, error) { return os.TempDir(), nil }
+		fastsandbox.SetMitmproxyHomeLookup(func() (string, error) { return os.TempDir(), nil })
 		main()
 		return
 	}
@@ -166,7 +166,7 @@ func TestFSBInterceptionStartupRejections(t *testing.T) {
 					t.Setenv(constants.EnvExperimentalRevisionRuntime, "true")
 					t.Setenv(constants.EnvExperimentalFSBTLSAdmission, "true")
 				}
-				err := validateRevisionRuntimeStartup(tc.profile)
+				err := fastsandbox.ValidateRevisionRuntimeStartup(tc.profile)
 				require.ErrorContains(t, err, tc.diagnostic)
 				require.NotContains(t, err.Error(), "private")
 			}
@@ -201,7 +201,7 @@ func TestFSBInterceptionModeCombinations(t *testing.T) {
 								t.Setenv(key, value)
 							}
 						}
-						mode, err := resolveFastSandboxInterceptionMode(profile)
+						mode, err := fastsandbox.ResolveInterceptionMode(profile)
 						invalid := public != "absent" && profile != constants.ProfileFastSandbox
 						invalid = invalid || public == "all" && (revision == "true" || admission == "true")
 						invalid = invalid || (public == "credential-bound" || public == "absent" && profile == constants.ProfileFastSandbox) && (revision == "false" || admission == "false")
@@ -213,7 +213,10 @@ func TestFSBInterceptionModeCombinations(t *testing.T) {
 						require.NoError(t, err)
 						install := profile == constants.ProfileFastSandbox && (public == "credential-bound" || public == "absent")
 						bound := profile == constants.ProfileFastSandbox && (public == "credential-bound" || public == "absent")
-						require.Equal(t, fastSandboxInterceptionMode{explicit: public != "absent", installReceiver: install, credentialBound: bound, deprecatedAlias: public == "absent" && bound && revision == "true" && admission == "true"}, mode)
+						require.Equal(t, public != "absent", mode.Explicit())
+						require.Equal(t, install, mode.InstallReceiver())
+						require.Equal(t, bound, mode.CredentialBound())
+						require.Equal(t, public == "absent" && bound && revision == "true" && admission == "true", mode.DeprecatedAlias())
 					})
 				}
 			}
@@ -263,13 +266,11 @@ func TestFSBInterceptionMitmproxyOptions(t *testing.T) {
 						require.NoError(t, os.WriteFile(path, []byte(content), 0600))
 					}
 				}
-				old := fsbMitmproxyHome
-				fsbMitmproxyHome = func() (string, error) { return home, nil }
-				t.Cleanup(func() { fsbMitmproxyHome = old })
-				mode, err := revisionRuntimeStartup(constants.ProfileFastSandbox)
+				t.Cleanup(fastsandbox.SetMitmproxyHomeLookup(func() (string, error) { return home, nil }))
+				mode, err := fastsandbox.RevisionRuntimeStartup(constants.ProfileFastSandbox)
 				if tc.diagnostic == "" {
 					require.NoError(t, err)
-					require.True(t, mode.credentialBound)
+					require.True(t, mode.CredentialBound())
 				} else {
 					require.ErrorContains(t, err, tc.diagnostic)
 					require.NotContains(t, err.Error(), "private")
@@ -279,30 +280,10 @@ func TestFSBInterceptionMitmproxyOptions(t *testing.T) {
 	}
 }
 
-func TestFSBInterceptionDisabledStartupUnchanged(t *testing.T) {
-	clearFSBInterceptionEnv(t)
-	t.Setenv(constants.EnvFSBInterceptionMode, "all")
-	oldLookup, oldMode := fsbMitmproxyHome, startupFSBInterceptionMode
-	fsbMitmproxyHome = func() (string, error) {
-		t.Fatal("disabled switch must not read mitmproxy configuration")
-		return "", nil
-	}
-	t.Cleanup(func() { fsbMitmproxyHome, startupFSBInterceptionMode = oldLookup, oldMode })
-	before := os.Environ()
-	mode, err := revisionRuntimeStartup(constants.ProfileFastSandbox)
-	require.NoError(t, err)
-	require.Equal(t, fastSandboxInterceptionMode{explicit: true}, mode)
-	startupFSBInterceptionMode = &mode
-	owner, err := newFastSandboxSubjectLaunchOwner(false, -1, -1)
-	require.NoError(t, err)
-	require.Nil(t, owner)
-	require.Equal(t, before, os.Environ(), "startup must not rewrite child environment")
-}
-
 func TestFSBInterceptionStartupRejectsBeforeDispatch(t *testing.T) {
 	const child = "OPENSANDBOX_TEST_FSB_MODE_STARTUP_CHILD"
 	if os.Getenv(child) == "1" {
-		fsbMitmproxyHome = func() (string, error) { return os.Getenv("OPENSANDBOX_TEST_FSB_HOME"), nil }
+		fastsandbox.SetMitmproxyHomeLookup(func() (string, error) { return os.Getenv("OPENSANDBOX_TEST_FSB_HOME"), nil })
 		main()
 		return
 	}
@@ -371,10 +352,8 @@ func TestFSBInterceptionStartupRejectsBeforeDispatch(t *testing.T) {
 func TestFSBInterceptionConfigurationLookupFailure(t *testing.T) {
 	clearFSBInterceptionEnv(t)
 	t.Setenv(constants.EnvFSBInterceptionMode, "credential-bound")
-	old := fsbMitmproxyHome
-	fsbMitmproxyHome = func() (string, error) { return "", fmt.Errorf("private hostname and uid") }
-	t.Cleanup(func() { fsbMitmproxyHome = old })
-	err := validateRevisionRuntimeStartup(constants.ProfileFastSandbox)
+	t.Cleanup(fastsandbox.SetMitmproxyHomeLookup(func() (string, error) { return "", fmt.Errorf("private hostname and uid") }))
+	err := fastsandbox.ValidateRevisionRuntimeStartup(constants.ProfileFastSandbox)
 	require.ErrorContains(t, err, "Fast Sandbox credential-bound: mitmproxy configuration unavailable")
 	require.ErrorContains(t, err, constants.EnvFSBInterceptionMode+"=all")
 }

@@ -29,20 +29,21 @@ import (
 
 	"github.com/miekg/dns"
 
+	"github.com/alibaba/opensandbox/egress/pkg/config"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
-	"github.com/alibaba/opensandbox/egress/pkg/events"
+	"github.com/alibaba/opensandbox/egress/pkg/firewall/nftables"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
-	"github.com/alibaba/opensandbox/egress/pkg/nftables"
+	"github.com/alibaba/opensandbox/egress/pkg/observability/events"
+	"github.com/alibaba/opensandbox/egress/pkg/observability/telemetry"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
-	"github.com/alibaba/opensandbox/egress/pkg/telemetry"
 	slogger "github.com/alibaba/opensandbox/internal/logger"
 	"github.com/alibaba/opensandbox/internal/safego"
 )
 
 const (
-	defaultListenAddr      = "127.0.0.1:15353"
-	sandboxHostLocalDomain = "sandbox.host.local"
-	envHostIP              = "HOST_IP"
+	defaultListenAddr      = constants.DefaultDNSProxyListenAddr
+	sandboxHostLocalDomain = constants.SandboxHostLocalDomain
+	envHostIP              = constants.EnvHostIP
 	sandboxHostLocalTTL    = 300
 )
 
@@ -134,7 +135,7 @@ func (p *Proxy) refreshEffectivePolicy() {
 }
 
 func upstreamExchangeTimeoutFromEnv() time.Duration {
-	s := strings.TrimSpace(os.Getenv(constants.EnvDNSUpstreamTimeout))
+	s := config.EnvGet(constants.EnvDNSUpstreamTimeout)
 	if s == "" {
 		return time.Duration(constants.DefaultDNSUpstreamTimeoutSec) * time.Second
 	}
@@ -367,7 +368,7 @@ func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host s
 }
 
 func resolveSandboxHostLocalIP() (netip.Addr, bool) {
-	raw := strings.TrimSpace(os.Getenv(envHostIP))
+	raw := config.EnvGet(envHostIP)
 	if raw == "" {
 		return netip.Addr{}, false
 	}
@@ -873,7 +874,7 @@ func DiscoverUpstreams() ([]string, error) {
 
 // DiscoverUpstreamsFrom is env OPENSANDBOX_EGRESS_DNS_UPSTREAM if set, else resolvPath (with caps/fallbacks).
 func DiscoverUpstreamsFrom(resolvPath string) ([]string, error) {
-	raw := strings.TrimSpace(os.Getenv(constants.EnvDNSUpstream))
+	raw := config.EnvGet(constants.EnvDNSUpstream)
 	if raw != "" {
 		return parseEnvDNSUpstreams(raw)
 	}
