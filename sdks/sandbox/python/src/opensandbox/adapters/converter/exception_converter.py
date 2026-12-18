@@ -44,6 +44,10 @@ from httpx import (
     WriteTimeout,
 )
 
+from opensandbox.api.diagnostic.errors import (
+    UnexpectedStatus as DiagnosticUnexpectedStatus,
+)
+from opensandbox.api.egress.errors import UnexpectedStatus as EgressUnexpectedStatus
 from opensandbox.api.execd.errors import UnexpectedStatus as ExecdUnexpectedStatus
 from opensandbox.api.lifecycle.errors import (
     UnexpectedStatus as LifecycleUnexpectedStatus,
@@ -62,7 +66,12 @@ from opensandbox.transport._decision import parse_retry_after
 
 logger = logging.getLogger(__name__)
 
-UNEXPECTED_STATUS_TYPES = (LifecycleUnexpectedStatus, ExecdUnexpectedStatus)
+UNEXPECTED_STATUS_TYPES = (
+    LifecycleUnexpectedStatus,
+    ExecdUnexpectedStatus,
+    EgressUnexpectedStatus,
+    DiagnosticUnexpectedStatus,
+)
 
 
 class ExceptionConverter:

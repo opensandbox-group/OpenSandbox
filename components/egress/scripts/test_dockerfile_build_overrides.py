@@ -132,6 +132,10 @@ class DockerfileBuildOverrideTests(unittest.TestCase):
                      'if [ "$1" = env ]; then exit "$ENV_STATUS"; fi\n')
         self.command("sed", 'echo "sed" >> "$EVENTS"\n'
                      'if [ "$SED_STATUS" -ne 0 ]; then exit "$SED_STATUS"; fi\n'
+                     'if ! "$REAL_SED" --version >/dev/null 2>&1 && [ "${1:-}" = "-i" ]; then\n'
+                     '  shift\n'
+                     '  exec "$REAL_SED" -i "" "$@"\n'
+                     'fi\n'
                      'exec "$REAL_SED" "$@"\n')
         self.command("next-step", 'echo next-step >> "$EVENTS"\n')
 

@@ -350,9 +350,9 @@ func TestSetOnResolved(t *testing.T) {
 	proxy, err := New(policy.DefaultDenyPolicy(), "", nil, nil)
 	require.NoError(t, err)
 	proxy.SetOnResolved(func(_ string, _ []nftables.ResolvedIP) error { return nil })
-	require.NotNil(t, proxy.onResolved, "SetOnResolved did not set callback")
+	require.NotNil(t, proxy.loadOnResolved(), "SetOnResolved did not set callback")
 	proxy.SetOnResolved(nil)
-	require.Nil(t, proxy.onResolved, "SetOnResolved(nil) did not clear callback")
+	require.Nil(t, proxy.loadOnResolved(), "SetOnResolved(nil) did not clear callback")
 }
 
 func TestMaybeNotifyResolved_CallsCallbackWhenAOrAAAA(t *testing.T) {

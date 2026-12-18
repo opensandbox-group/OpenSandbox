@@ -46,18 +46,17 @@ class CodesAdapter(
 ) : Codes {
     companion object {
         private const val RUN_CODE_PATH = "/code"
+        private val jsonParser =
+            Json {
+                ignoreUnknownKeys = true
+                isLenient = true
+                encodeDefaults = true
+                coerceInputValues = true
+            }
     }
 
-    private val jsonParser =
-        Json {
-            ignoreUnknownKeys = true
-            isLenient = true
-            encodeDefaults = true
-            coerceInputValues = true
-        }
-
     private val logger = LoggerFactory.getLogger(CodesAdapter::class.java)
-    private val baseUrl = "${httpClientProvider.config.protocol}://${execdEndpoint.endpoint}"
+    private val baseUrl = httpClientProvider.config.resolveEndpointBaseUrl(execdEndpoint.endpoint)
     private val apiClient =
         httpClientProvider.httpClient.newBuilder()
             .addInterceptor { chain ->

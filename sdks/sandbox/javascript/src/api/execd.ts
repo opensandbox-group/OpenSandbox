@@ -2083,6 +2083,12 @@ export interface components {
         };
     };
     parameters: {
+        /** @description Return the full file if the supplied validator does not match; applies to byte downloads only. */
+        DownloadIfRange: string;
+        /** @description Return 304 when the file has not changed since this HTTP date; applies to byte downloads only. */
+        DownloadIfModifiedSince: string;
+        /** @description Return 412 when the file changed since this HTTP date; applies to byte downloads only. */
+        DownloadIfUnmodifiedSince: string;
         /** @description Linux UID performing the operation, separate from target-file ownership. */
         FilesystemUid: number;
         /** @description Primary Linux GID performing the operation. */
@@ -2807,6 +2813,12 @@ export interface operations {
                  * @example bytes=0-1023
                  */
                 Range?: string;
+                /** @description Return the full file if the supplied validator does not match; applies to byte downloads only. */
+                "If-Range"?: components["parameters"]["DownloadIfRange"];
+                /** @description Return 304 when the file has not changed since this HTTP date; applies to byte downloads only. */
+                "If-Modified-Since"?: components["parameters"]["DownloadIfModifiedSince"];
+                /** @description Return 412 when the file changed since this HTTP date; applies to byte downloads only. */
+                "If-Unmodified-Since"?: components["parameters"]["DownloadIfUnmodifiedSince"];
             };
             path?: never;
             cookie?: never;
@@ -2843,8 +2855,22 @@ export interface operations {
                     "application/octet-stream": string;
                 };
             };
+            /** @description File has not changed since the supplied conditional date. */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             400: components["responses"]["BadRequest"];
             404: components["responses"]["NotFound"];
+            /** @description Download precondition failed. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Requested range not satisfiable */
             416: {
                 headers: {
@@ -3460,6 +3486,12 @@ export interface operations {
                  * @example bytes=0-1023
                  */
                 Range?: string;
+                /** @description Return the full file if the supplied validator does not match; applies to byte downloads only. */
+                "If-Range"?: components["parameters"]["DownloadIfRange"];
+                /** @description Return 304 when the file has not changed since this HTTP date; applies to byte downloads only. */
+                "If-Modified-Since"?: components["parameters"]["DownloadIfModifiedSince"];
+                /** @description Return 412 when the file changed since this HTTP date; applies to byte downloads only. */
+                "If-Unmodified-Since"?: components["parameters"]["DownloadIfUnmodifiedSince"];
             };
             path: {
                 /** @description Linux UID performing the operation, separate from target-file ownership. */
@@ -3501,8 +3533,22 @@ export interface operations {
                     "application/octet-stream": string;
                 };
             };
+            /** @description File has not changed since the supplied conditional date. */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             400: components["responses"]["BadRequest"];
             404: components["responses"]["NotFound"];
+            /** @description Download precondition failed. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Requested range not satisfiable */
             416: {
                 headers: {
@@ -4084,6 +4130,12 @@ export interface operations {
             header?: {
                 /** @description HTTP Range header for partial content requests. Mutually exclusive with offset/limit. */
                 Range?: string;
+                /** @description Return the full file if the supplied validator does not match; applies to byte downloads only. */
+                "If-Range"?: components["parameters"]["DownloadIfRange"];
+                /** @description Return 304 when the file has not changed since this HTTP date; applies to byte downloads only. */
+                "If-Modified-Since"?: components["parameters"]["DownloadIfModifiedSince"];
+                /** @description Return 412 when the file changed since this HTTP date; applies to byte downloads only. */
+                "If-Unmodified-Since"?: components["parameters"]["DownloadIfUnmodifiedSince"];
             };
             path: {
                 sessionId: string;
@@ -4111,7 +4163,21 @@ export interface operations {
                     "application/octet-stream": string;
                 };
             };
+            /** @description File has not changed since the supplied conditional date. */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             404: components["responses"]["NotFound"];
+            /** @description Download precondition failed. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Requested range not satisfiable */
             416: {
                 headers: {

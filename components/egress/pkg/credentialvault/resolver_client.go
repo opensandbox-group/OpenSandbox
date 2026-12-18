@@ -234,16 +234,20 @@ type parsedResolverEndpoint struct {
 // parseResolverEndpoint derives the D15 framing: tcp targets are
 // prefix + "/resolve"; unix endpoints carry no prefix.
 func parseResolverEndpoint(endpoint string) (*parsedResolverEndpoint, error) {
-	raw, err := url.Parse(strings.TrimSpace(endpoint))
+	trimmed := strings.TrimSpace(endpoint)
+	if strings.ContainsAny(trimmed, "?#") {
+		return nil, resolverErrorf(ResolverInvalidRequest, "endpoint_rejects_query_or_fragment")
+	}
+	raw, err := url.Parse(trimmed)
 	if err != nil {
 		return nil, fmt.Errorf("invalid resolver endpoint %q: %w", endpoint, err)
 	}
 	switch strings.ToLower(raw.Scheme) {
 	case "uds", "unix":
-		if raw.Host != "" {
+		if raw.Host != "" || raw.User != nil || raw.RawQuery != "" || raw.ForceQuery || raw.Fragment != "" {
 			return nil, resolverErrorf(ResolverInvalidRequest, "uds_endpoint_requires_empty_authority")
 		}
-		if !filepath.IsAbs(raw.Path) {
+		if !filepath.IsAbs(raw.Path) || raw.Path == "/" {
 			return nil, resolverErrorf(ResolverInvalidRequest, "uds_endpoint_requires_absolute_path")
 		}
 		return &parsedResolverEndpoint{
@@ -259,8 +263,11 @@ func parseResolverEndpoint(endpoint string) (*parsedResolverEndpoint, error) {
 		if scheme == "http" && !isLoopbackHost(raw.Hostname()) {
 			return nil, resolverErrorf(ResolverInvalidRequest, "http_endpoint_requires_loopback")
 		}
-		if raw.RawQuery != "" || raw.Fragment != "" || raw.User != nil {
+		if raw.RawQuery != "" || raw.ForceQuery || raw.Fragment != "" || raw.User != nil {
 			return nil, resolverErrorf(ResolverInvalidRequest, "https_endpoint_rejects_query_fragment_userinfo")
+		}
+		if strings.Contains(strings.ToLower(raw.EscapedPath()), "%2f") {
+			return nil, resolverErrorf(ResolverInvalidRequest, "https_endpoint_prefix_rejects_encoded_slash")
 		}
 		prefix := raw.Path
 		if prefix == "/" {

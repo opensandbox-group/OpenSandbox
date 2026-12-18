@@ -22,6 +22,7 @@ import (
 	"hash/crc32"
 	"net/http"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -131,16 +132,18 @@ type fastSandboxPolicyServer struct {
 	// Under mitmMu, track per-subject MITM entries; nil mitmInstall disables interception.
 	// When mitmIncremental is true (wired via SetMitm), OnRegistered folds O(1) set/map
 	// element updates into ApplyDenyFirst's nft batch and unload uses O(1) delete element.
-	mitmMu          sync.Mutex
-	mitmEntries     map[subject.Subject]iptables.MitmRedirectEntry
-	mitmInstall     func(entries []iptables.MitmRedirectEntry) error
-	mitmRemove      func() error
-	mitmDeleteEntry func(entry iptables.MitmRedirectEntry) error
-	mitmGate        *mitmproxy.HealthGate // nil when MITM disabled
-	mitmPort        int
-	mitmDports      []int
-	mitmIncremental bool
-	mitmTableReady  bool
+	mitmMu                 sync.Mutex
+	mitmEntries            map[subject.Subject]iptables.MitmRedirectEntry
+	mitmInstall            func(entries []iptables.MitmRedirectEntry) error
+	mitmRemove             func() error
+	mitmDeleteEntry        func(entry iptables.MitmRedirectEntry) error
+	mitmGate               *mitmproxy.HealthGate // nil when MITM disabled
+	mitmPort               int
+	mitmDports             []int
+	mitmIncremental        bool
+	mitmTableReady         bool
+	mitmConfigured         bool
+	vaultInterceptionIssue string
 
 	// alwaysLoader polls the operator always-rule files; nil disables the
 	// reload job. Wired by SetAlwaysRuleLoader at profile assembly.
@@ -252,7 +255,15 @@ func (s *fastSandboxPolicyServer) tryRLockSubjectCommit(subj subject.Subject) (f
 // /healthz and the actions status payload surface the down reason, while the
 // lifecycle hooks skip interception.
 func (s *fastSandboxPolicyServer) SetMitm(gate *mitmproxy.HealthGate, port int, dports []int) {
+	s.mitmConfigured = true
 	s.mitmGate = gate
+	s.mitmPort = 0
+	s.mitmDports = nil
+	s.mitmIncremental = false
+	s.mitmTableReady = false
+	s.mitmInstall = nil
+	s.mitmDeleteEntry = nil
+	s.mitmRemove = nil
 	if gate == nil || port <= 0 {
 		return
 	}
@@ -265,6 +276,43 @@ func (s *fastSandboxPolicyServer) SetMitm(gate *mitmproxy.HealthGate, port int, 
 	}
 	s.mitmDeleteEntry = iptables.DeleteMitmRedirectEntry
 	s.mitmRemove = iptables.RemoveMitmRedirects
+}
+
+// SetVaultInterceptionIssue records a static MITM configuration issue (such as
+// ssl_insecure in config.yaml under FSB_INTERCEPTION_MODE=all) that leaves
+// policy actions functional while failing Credential Vault writes closed.
+func (s *fastSandboxPolicyServer) SetVaultInterceptionIssue(reason string) {
+	s.vaultInterceptionIssue = strings.TrimSpace(reason)
+}
+
+// vaultMitmWriteStatusLocked checks that transparent MITM interception and
+// upstream TLS verification are active and healthy before permitting any
+// Credential Vault write. Returns (0, "") when writes are allowed.
+func (s *fastSandboxPolicyServer) vaultMitmWriteStatusLocked() (int, string) {
+	if val, ok := os.LookupEnv(constants.EnvMitmproxyTransparent); ok && !constants.IsTruthy(val) {
+		return http.StatusPreconditionFailed, "credential vault requires transparent mitmproxy"
+	}
+	if constants.IsTruthy(os.Getenv(constants.EnvMitmproxySslInsecure)) {
+		return http.StatusPreconditionFailed, "credential vault rejects insecure upstream TLS mode"
+	}
+	if val, ok := os.LookupEnv(constants.EnvEgressMode); ok && strings.TrimSpace(val) != "" && !constants.ModeUsesNft(val) {
+		return http.StatusPreconditionFailed, "credential vault requires dns+nft egress enforcement"
+	}
+	if s.vaultInterceptionIssue != "" {
+		return http.StatusPreconditionFailed, s.vaultInterceptionIssue
+	}
+	if s.mitmGate != nil {
+		if reason, down := s.mitmGate.DownReason(); down {
+			return http.StatusServiceUnavailable, "credential vault unavailable: mitmproxy addon down: " + reason
+		}
+		if s.mitmGate.MitmPending() {
+			return http.StatusServiceUnavailable, "credential vault unavailable: mitmproxy not ready"
+		}
+	}
+	if s.mitmConfigured && (s.mitmGate == nil || s.mitmPort <= 0) {
+		return http.StatusPreconditionFailed, "credential vault requires transparent mitmproxy"
+	}
+	return 0, ""
 }
 
 // MarkMitmTableReady marks opensandbox_gateway_mitm as pre-installed at startup.
@@ -494,6 +542,7 @@ func (s *fastSandboxPolicyServer) handleCredentialVaultActive(w http.ResponseWri
 		http.Error(w, fmt.Sprintf("invalid clientIp %q", raw), http.StatusBadRequest)
 		return
 	}
+	ip = ip.Unmap()
 	result := s.withVaultAccess(ip, func(store *credentialvault.Store, _ string) vaultAccessResult {
 		return vaultAccessResult{respond: captureActiveVaultSnapshot(r, store)}
 	})
@@ -537,6 +586,7 @@ func (s *fastSandboxPolicyServer) withVaultAccess(
 	ip netip.Addr,
 	derive func(store *credentialvault.Store, sandboxID string) vaultAccessResult,
 ) vaultAccessResult {
+	ip = ip.Unmap()
 	subj, resolved := s.reg.Resolve(subject.SubjectKey{SourceIP: ip})
 	fence, registered := s.reg.Fence(subj)
 	s.mu.Lock()
@@ -547,7 +597,7 @@ func (s *fastSandboxPolicyServer) withVaultAccess(
 	if s.subjectRebindingLocked(subj) {
 		return vaultAccessResult{err: &vaultAccessError{http.StatusServiceUnavailable, "subject rebind in progress"}}
 	}
-	if !registered || !s.fenceMatchesLocked(subj, fence) || s.subjAtt[subj].IP != ip {
+	if !registered || !s.fenceMatchesLocked(subj, fence) || s.subjAtt[subj].IP.Unmap() != ip {
 		return vaultAccessResult{err: &vaultAccessError{http.StatusNotFound, "no subject for clientIp"}}
 	}
 	if s.scan.isIsolated(subj) {

@@ -75,9 +75,15 @@ class HttpClientProvider(
             return builder
         }
 
+    // Single root client so derived variants share one OkHttp Dispatcher and TLS context.
+    private val rootClientLazy =
+        lazy {
+            baseBuilder.build()
+        }
+
     private val httpClientLazy =
         lazy {
-            baseBuilder
+            rootClientLazy.value.newBuilder()
                 .applyStandardTimeouts()
                 .addRetryInterceptor()
                 .addLoggingInterceptor()
@@ -119,7 +125,7 @@ class HttpClientProvider(
 
     private val authenticatedClientLazy =
         lazy {
-            baseBuilder
+            rootClientLazy.value.newBuilder()
                 .applyStandardTimeouts()
                 .addRetryInterceptor()
                 .addInterceptor(AuthenticationInterceptor(config.getApiKey())) // Add auth before logging
@@ -129,11 +135,13 @@ class HttpClientProvider(
 
     val authenticatedClient: OkHttpClient by authenticatedClientLazy
 
-    // Retrying streamed command POSTs can execute them twice.
+    // Generic status/transport retries stay disabled so streamed POSTs are never
+    // executed twice; only the OSEP-0024 wake marker (503 + OpenSandbox-Wake: expired)
+    // is retried during stream establishment because the gateway never forwarded it.
     // No total deadline; read timeout bounds gaps between SSE bytes.
     private val sseClientLazy =
         lazy {
-            baseBuilder
+            rootClientLazy.value.newBuilder()
                 .connectTimeout(config.requestTimeout.toMillis(), TimeUnit.MILLISECONDS)
                 .readTimeout(
                     maxOf(config.requestTimeout, sseReadTimeoutFloor).toMillis(),
@@ -141,8 +149,8 @@ class HttpClientProvider(
                 )
                 .writeTimeout(config.requestTimeout.toMillis(), TimeUnit.MILLISECONDS)
                 .callTimeout(0, TimeUnit.MILLISECONDS)
-                .retryOnConnectionFailure(false)
                 .addInterceptor(ExtraHeadersInterceptor(getSseHeaders()))
+                .addStreamingRetryInterceptor()
                 .addLoggingInterceptor()
                 .build()
         }
@@ -165,6 +173,18 @@ class HttpClientProvider(
         if (config.retryPolicy.wrapsTransport()) {
             retryOnConnectionFailure(false)
             addInterceptor(RetryInterceptor(config.retryPolicy))
+        }
+        return this
+    }
+
+    private fun OkHttpClient.Builder.addStreamingRetryInterceptor(): OkHttpClient.Builder {
+        retryOnConnectionFailure(false)
+        if (!config.retryOnConnectionFailure) {
+            return this
+        }
+        val streamingPolicy = config.retryPolicy.forStreaming()
+        if (streamingPolicy.wrapsTransport()) {
+            addInterceptor(RetryInterceptor(streamingPolicy))
         }
         return this
     }
@@ -290,6 +310,7 @@ class HttpClientProvider(
      * Closes the underlying HTTP client and releases resources.
      */
     override fun close() {
+        shutdownClientQuietly(rootClientLazy, "root http client")
         shutdownClientQuietly(httpClientLazy, "http client")
         shutdownClientQuietly(authenticatedClientLazy, "authenticated client")
         shutdownClientQuietly(sseClientLazy, "sse client")

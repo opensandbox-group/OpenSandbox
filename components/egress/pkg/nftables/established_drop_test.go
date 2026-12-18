@@ -179,8 +179,8 @@ func TestApplyStaticDropEstablished_EmitsDropsBeforeEstablishedAccept(t *testing
 
 	script := scripts[0]
 	dynAllow := strings.Index(script, "ip daddr @dyn_allow_v4 ct state established,related accept")
-	dropIP := strings.Index(script, "ip daddr 203.0.113.10 ct state established,related drop")
-	dropCIDR := strings.Index(script, "ip daddr 198.51.100.0/24 ct state established,related drop")
+	dropIP := strings.Index(script, "ip daddr 203.0.113.10 ct direction original ct state established,related drop")
+	dropCIDR := strings.Index(script, "ip daddr 198.51.100.0/24 ct direction original ct state established,related drop")
 	established := strings.Index(script, "ct state established,related accept\n")
 	// Find the blanket accept (last established accept without daddr).
 	blanket := strings.LastIndex(script, "add rule inet opensandbox egress ct state established,related accept\n")
@@ -210,7 +210,8 @@ func TestApplyStaticDropEstablished_CatchAllEmitsDrop(t *testing.T) {
 	require.NoError(t, err)
 	script := scripts[0]
 	require.Contains(t, script, "ip daddr 1.1.1.1 ct state established,related accept")
-	require.Contains(t, script, "add rule inet opensandbox egress ct state established,related drop\n")
+	require.Contains(t, script, "add rule inet opensandbox egress ct direction original ct state established,related drop\n")
+	require.Contains(t, script, "add rule inet opensandbox egress ct direction reply ct state established,related accept\n")
 	require.NotContains(t, script, "add rule inet opensandbox egress ct state established,related accept\n")
 }
 
@@ -230,7 +231,7 @@ func TestApplyStaticDropEstablished_PortDropRule(t *testing.T) {
 		}},
 	})
 	require.NoError(t, err)
-	require.Contains(t, scripts[0], "ip daddr 1.1.1.1 tcp dport { 443 } ct state established,related drop")
+	require.Contains(t, scripts[0], "ip daddr 1.1.1.1 tcp dport { 443 } ct direction original ct state established,related drop")
 }
 
 func TestApplyStaticComputingEstablishedDrops_AtomicWithDomainMap(t *testing.T) {
@@ -256,7 +257,7 @@ func TestApplyStaticComputingEstablishedDrops_AtomicWithDomainMap(t *testing.T) 
 	require.NoError(t, err)
 	require.Equal(t, 0, matched)
 	require.GreaterOrEqual(t, len(scripts), 2)
-	require.Contains(t, scripts[len(scripts)-1], "ip daddr 203.0.113.10 ct state established,related drop")
+	require.Contains(t, scripts[len(scripts)-1], "ip daddr 203.0.113.10 ct direction original ct state established,related drop")
 }
 
 func TestCountMatchingConntrackFlowsData(t *testing.T) {
@@ -285,6 +286,17 @@ ipv4     2 udp      17 30 src=10.0.0.2 dst=203.0.113.10 sport=53 dport=53 [UNREP
 		}},
 	})
 	require.Equal(t, 0, n)
+
+	// TIME_WAIT/CLOSE entries and inbound connections targeting local interface IPs
+	// must not be counted as outbound flows torn down by ct direction original drops.
+	mixed := []byte(`
+ipv4     2 tcp      6 431999 ESTABLISHED src=10.0.0.2 dst=203.0.113.10 sport=12345 dport=80 src=203.0.113.10 dst=10.0.0.2 sport=80 dport=12345 [ASSURED] mark=0 zone=0 use=2
+ipv4     2 tcp      6 119 TIME_WAIT src=10.0.0.2 dst=203.0.113.10 sport=12346 dport=80 src=203.0.113.10 dst=10.0.0.2 sport=80 dport=12346 [ASSURED] mark=0 zone=0 use=2
+ipv4     2 tcp      6 9 CLOSE src=10.0.0.2 dst=203.0.113.10 sport=12347 dport=80 src=203.0.113.10 dst=10.0.0.2 sport=80 dport=12347 mark=0 zone=0 use=2
+ipv4     2 tcp      6 431999 ESTABLISHED src=203.0.113.10 dst=10.0.0.2 sport=54321 dport=18080 src=10.0.0.2 dst=203.0.113.10 sport=18080 dport=54321 [ASSURED] mark=0 zone=0 use=2
+`)
+	local := map[netip.Addr]struct{}{netip.MustParseAddr("10.0.0.2"): {}}
+	require.Equal(t, 1, countMatchingConntrackFlowsDataWithLocal(mixed, EstablishedDrops{CatchAll: true}, local))
 }
 
 func TestPrefixDiff_Basic(t *testing.T) {
@@ -350,7 +362,7 @@ func TestOrdinaryReloadConsistentDNSDenies(t *testing.T) {
 			_, rest, ok := strings.Cut(script, "add rule inet opensandbox egress ip daddr @dyn_allow_v4 ct state established,related jump ")
 			require.True(t, ok, "expected a guarded IPv4 DNS rule")
 			guard, _, _ := strings.Cut(rest, "\n")
-			lateDrop := ruleIndex(t, script, "ip daddr 192.0.2.20 tcp dport { 8443 } ct state established,related drop")
+			lateDrop := ruleIndex(t, script, "ip daddr 192.0.2.20 tcp dport { 8443 } ct direction original ct state established,related drop")
 			require.Less(t, lateDrop, ruleIndex(t, script, "ct state established,related accept"))
 			require.True(t, m.lastDrops.MatchesFlow(netip.MustParseAddr("192.0.2.20"), 8443), "this withdrawal has no separate keep")
 			for _, dest := range []string{"ip daddr @dyn_allow_v4", "ip6 daddr @dyn_allow_v6"} {
@@ -412,8 +424,8 @@ func TestBuildRuleset_InfraAcceptsPrecedeEstablishedTeardown(t *testing.T) {
 	require.NoError(t, err)
 	script := (*scripts)[len(*scripts)-1]
 
-	firstDrop := ruleIndex(t, script, "ip daddr 9.9.9.9 ct state established,related drop")
-	blanketDrop := ruleIndex(t, script, "ct state established,related drop")
+	firstDrop := ruleIndex(t, script, "ip daddr 9.9.9.9 ct direction original ct state established,related drop")
+	blanketDrop := ruleIndex(t, script, "ct direction original ct state established,related drop")
 	for _, infra := range []string{
 		"meta mark 0x1 accept",
 		`oifname "lo" accept`,
@@ -457,7 +469,7 @@ func TestComputeEstablishedDrops_AllowDenyOverlapTearsDownDeny(t *testing.T) {
 	_, err := m.ApplyStaticComputingEstablishedDrops(context.Background(), oldPol, newPol)
 	require.NoError(t, err)
 	script := (*scripts)[len(*scripts)-1]
-	deny := ruleIndex(t, script, "ip daddr 1.2.3.4 ct state established,related drop")
+	deny := ruleIndex(t, script, "ip daddr 1.2.3.4 ct direction original ct state established,related drop")
 	require.Less(t, deny, ruleIndex(t, script, "ip daddr @dyn_allow_v4 ct state established,related accept"),
 		"explicit deny teardown must precede the DNS-learned established accept")
 	require.Less(t, deny, ruleIndex(t, script, "ip daddr @allow_v4 ct state established,related accept"),
@@ -500,7 +512,7 @@ func TestComputeEstablishedDrops_SurvivingDomainLeaseInsideRemovedPrefix(t *test
 	script := (*scripts)[len(*scripts)-1]
 	require.Less(t,
 		ruleIndex(t, script, "ip daddr 10.1.2.3 ct state established,related accept"),
-		ruleIndex(t, script, "ip daddr 10.0.0.0/8 ct state established,related drop"))
+		ruleIndex(t, script, "ip daddr 10.0.0.0/8 ct direction original ct state established,related drop"))
 }
 
 func TestComputeEstablishedDrops_SurvivingDomainLeaseInsideRemovedPortPrefix(t *testing.T) {
@@ -530,7 +542,7 @@ func TestComputeEstablishedDrops_CatchAllKeepsPortOnlyAllow(t *testing.T) {
 	script := (*scripts)[len(*scripts)-1]
 	require.Less(t,
 		ruleIndex(t, script, "tcp dport { 443 } ct state established,related accept"),
-		ruleIndex(t, script, "ct state established,related drop"))
+		ruleIndex(t, script, "ct direction original ct state established,related drop"))
 }
 
 func TestComputeEstablishedDrops_PortlessToPortScopedAllowKeepsPort(t *testing.T) {
@@ -581,7 +593,7 @@ func TestComputeEstablishedDrops_PortDenyOnAllowedIP(t *testing.T) {
 	require.NoError(t, err)
 	script := (*scripts)[len(*scripts)-1]
 	require.Less(t,
-		ruleIndex(t, script, "tcp dport { 8080 } ct state established,related drop"),
+		ruleIndex(t, script, "tcp dport { 8080 } ct direction original ct state established,related drop"),
 		ruleIndex(t, script, "ip daddr @allow_v4 ct state established,related accept"))
 
 	// Old port-scoped allow on the same IP: only the newly denied port drops.
@@ -597,7 +609,7 @@ func TestApplyStatic_ReemitsStillRelevantDrops(t *testing.T) {
 	m, scripts := recordingManager()
 	oldPol := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"203.0.113.10"},{"action":"allow","target":"example.com"}]}`)
 	newPol := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"example.com"}]}`)
-	dropRule := "add rule inet opensandbox egress ip daddr 203.0.113.10 ct state established,related drop\n"
+	dropRule := "add rule inet opensandbox egress ip daddr 203.0.113.10 ct direction original ct state established,related drop\n"
 
 	_, err := m.ApplyStaticComputingEstablishedDrops(context.Background(), oldPol, newPol)
 	require.NoError(t, err)
@@ -629,7 +641,7 @@ func TestApplyStatic_ReemitsCatchAllUntilDefaultAllow(t *testing.T) {
 	m, scripts := recordingManager()
 	oldPol := mustPolicy(t, `{"defaultAction":"allow","egress":[]}`)
 	newPol := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"1.1.1.1"}]}`)
-	blanketDrop := "add rule inet opensandbox egress ct state established,related drop\n"
+	blanketDrop := "add rule inet opensandbox egress ct direction original ct state established,related drop\n"
 
 	_, err := m.ApplyStaticComputingEstablishedDrops(context.Background(), oldPol, newPol)
 	require.NoError(t, err)
@@ -670,7 +682,7 @@ func TestApplyStatic_CarryAgesOutAfterConntrackTimeout(t *testing.T) {
 	require.False(t, m.lastDrops.Empty())
 	committed := m.lastDropsAt
 
-	const drop = "ip daddr 203.0.113.10 ct state established,related drop"
+	const drop = "ip daddr 203.0.113.10 ct direction original ct state established,related drop"
 	now = now.Add(time.Minute)
 	require.NoError(t, m.ApplyStatic(context.Background(), newPol))
 	require.Contains(t, (*scripts)[len(*scripts)-1], drop, "carry is re-emitted inside the window")

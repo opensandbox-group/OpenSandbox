@@ -1127,10 +1127,10 @@ func ResolverConfigFromEnv() (ResolverConfig, error) {
 			diags = append(diags, fmt.Sprintf("%s value is not an integer in [1,120]", constants.EnvCredentialResolverTimeout))
 		}
 	}
-	signer, err := LoadResolverCredentialSigner()
+	mgr, err := processDefaultCredentialProvider.managerForEnv()
 	if err != nil {
 		diags = append(diags, err.Error())
-	} else if signer != nil {
+	} else if mgr != nil {
 		config.SigningKeyReady = true
 	}
 	if len(diags) > 0 {

@@ -22,11 +22,12 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from redis.exceptions import RedisError
 
 from opensandbox_server.config import AppConfig
+from opensandbox_server.integrations.idle_pause.redis_client import sanitize_dsn
 from opensandbox_server.integrations.renew_intent.constants import (
     BRPOP_TIMEOUT_SECONDS,
     INTENT_MAX_AGE_SECONDS,
@@ -90,7 +91,9 @@ class RenewIntentConsumer:
         self._processor_count = max(1, ri.redis.consumer_concurrency)
         self._min_interval = float(ri.min_interval_seconds)
         self._controller = AccessRenewController(sandbox_service, extension_service)
-        self._work_queue: asyncio.Queue[RenewWorkItem] = asyncio.Queue()
+        self._work_queue: asyncio.Queue[RenewWorkItem] = asyncio.Queue(
+            maxsize=max(1024, self._processor_count * 256)
+        )
         self._stop = asyncio.Event()
         self._tasks: list[asyncio.Task[None]] = []
         self._mem_states: OrderedDict[str, _MemSandboxState] = OrderedDict()
@@ -110,14 +113,18 @@ class RenewIntentConsumer:
         if app_config.renew_intent.redis.enabled:
             try:
                 redis_client = await connect_renew_intent_redis_from_config(app_config)
-            except (RedisError, OSError, TimeoutError) as exc:
+            except (RedisError, OSError, TimeoutError, ValueError) as exc:
+                safe_dsn = sanitize_dsn(str(app_config.renew_intent.redis.dsn or ""))
                 line, ex = renew_bundle(
                     event=RENEW_EVENT_WORKERS_NOT_STARTED,
                     source=RENEW_SOURCE_REDIS_QUEUE,
                     skip_reason="redis_connect_failed",
                     error_type=type(exc).__name__,
                 )
-                logger.error(f"renew_intent {line} error={exc!s}", extra=ex)
+                logger.error(
+                    f"renew_intent {line} dsn={safe_dsn}",
+                    extra=ex,
+                )
                 redis_client = None
             if redis_client is None and app_config.renew_intent.redis.enabled:
                 line, ex = renew_bundle(
@@ -153,21 +160,26 @@ class RenewIntentConsumer:
 
     def submit_from_proxy(self, sandbox_id: str) -> None:
         """Enqueue renew work from ``/sandboxes/.../proxy/...`` (non-blocking)."""
-        if not self._app_config.renew_intent.enabled:
+        if not self._app_config.renew_intent.enabled or self._stop.is_set():
             return
-        asyncio.create_task(
-            self._enqueue_proxy(sandbox_id),
-            name=f"renew_intent_proxy_enqueue_{sandbox_id}",
+        st = self._mem_states.get(sandbox_id)
+        if (
+            st is not None
+            and st.last_success_monotonic is not None
+            and (time.monotonic() - st.last_success_monotonic) < self._min_interval
+        ):
+            return
+        item = RenewWorkItem(
+            source=RENEW_SOURCE_SERVER_PROXY,
+            sandbox_id=sandbox_id,
+            observed_at=datetime.now(timezone.utc),
         )
-
-    async def _enqueue_proxy(self, sandbox_id: str) -> None:
-        await self._work_queue.put(
-            RenewWorkItem(
-                source=RENEW_SOURCE_SERVER_PROXY,
-                sandbox_id=sandbox_id,
-                observed_at=datetime.now(timezone.utc),
+        try:
+            self._work_queue.put_nowait(item)
+        except asyncio.QueueFull:
+            logger.debug(
+                f"renew_intent proxy queue full; dropping renew work for sandbox_id={sandbox_id}"
             )
-        )
 
     def _spawn_tasks(self) -> None:
         for i in range(self._processor_count):
@@ -218,10 +230,11 @@ class RenewIntentConsumer:
         assert self._redis is not None
         while not self._stop.is_set():
             try:
-                result = await self._redis.brpop(
+                brpop_coro: Any = self._redis.brpop(
                     self._queue_key,
                     BRPOP_TIMEOUT_SECONDS,
                 )
+                result = await brpop_coro
             except asyncio.CancelledError:
                 raise
             except (RedisError, OSError) as exc:
@@ -287,6 +300,8 @@ class RenewIntentConsumer:
 
     async def _process_work(self, work: RenewWorkItem) -> None:
         if self._redis is None and work.source != RENEW_SOURCE_SERVER_PROXY:
+            return
+        if isinstance(work.observed_at, datetime) and self._is_stale(work.observed_at):
             return
 
         st = self._ensure_mru_mem(work.sandbox_id)

@@ -45,10 +45,12 @@ type UpstreamProxyEndpoint struct {
 }
 
 const (
-	upstreamProxyV4Set = "upstream_proxy_v4"
-	upstreamProxyV6Set = "upstream_proxy_v6"
-	telemetryV4Set     = "telemetry_v4"
-	telemetryV6Set     = "telemetry_v6"
+	upstreamProxyV4Set  = "upstream_proxy_v4"
+	upstreamProxyV6Set  = "upstream_proxy_v6"
+	telemetryV4Set      = "telemetry_v4"
+	telemetryV6Set      = "telemetry_v6"
+	blockedWebhookV4Set = "blocked_webhook_v4"
+	blockedWebhookV6Set = "blocked_webhook_v6"
 )
 
 // buildUpstreamProxyStatic renders the scoped sets, literal-IP seed elements,
@@ -60,6 +62,10 @@ func buildUpstreamProxyStatic(table string, ep *UpstreamProxyEndpoint) string {
 
 func buildTelemetryStatic(table string, ep *UpstreamProxyEndpoint) string {
 	return buildScopedEndpointStatic(table, telemetryV4Set, telemetryV6Set, ep)
+}
+
+func buildBlockedWebhookStatic(table string, ep *UpstreamProxyEndpoint) string {
+	return buildScopedEndpointStatic(table, blockedWebhookV4Set, blockedWebhookV6Set, ep)
 }
 
 func buildScopedEndpointStatic(table, v4Set, v6Set string, ep *UpstreamProxyEndpoint) string {
@@ -98,6 +104,12 @@ func (m *Manager) AddUpstreamProxyIPs(ctx context.Context, ips []ResolvedIP) err
 // mark-scoped telemetry sets (forward mode, OSEP-0030).
 func (m *Manager) AddTelemetryIPs(ctx context.Context, ips []ResolvedIP) error {
 	return m.addScopedEndpointIPs(ctx, m.opts.Telemetry, telemetryV4Set, telemetryV6Set, telemetry.NftOpTelemetryAdd, ips)
+}
+
+// AddBlockedWebhookIPs feeds DNS-learned denied-hostname webhook addresses into
+// the mark-scoped blocked_webhook sets.
+func (m *Manager) AddBlockedWebhookIPs(ctx context.Context, ips []ResolvedIP) error {
+	return m.addScopedEndpointIPs(ctx, m.opts.BlockedWebhook, blockedWebhookV4Set, blockedWebhookV6Set, telemetry.NftOpBlockedWebhookAdd, ips)
 }
 
 func (m *Manager) addScopedEndpointIPs(ctx context.Context, ep *UpstreamProxyEndpoint, v4Set, v6Set, metricOp string, ips []ResolvedIP) error {

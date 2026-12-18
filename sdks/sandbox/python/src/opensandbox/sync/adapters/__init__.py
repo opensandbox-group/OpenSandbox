@@ -22,7 +22,12 @@ from opensandbox.sync.adapters.egress_adapter import EgressAdapterSync
 from opensandbox.sync.adapters.factory import AdapterFactorySync
 from opensandbox.sync.adapters.filesystem_adapter import FilesystemAdapterSync
 from opensandbox.sync.adapters.health_adapter import HealthAdapterSync
+from opensandbox.sync.adapters.isolated_adapter import IsolatedSessionsAdapterSync
+from opensandbox.sync.adapters.isolated_filesystem_adapter import (
+    IsolatedFilesystemAdapterSync,
+)
 from opensandbox.sync.adapters.metrics_adapter import MetricsAdapterSync
+from opensandbox.sync.adapters.network_policy_adapter import NetworkPolicyAdapterSync
 from opensandbox.sync.adapters.sandboxes_adapter import SandboxesAdapterSync
 
 __all__ = [
@@ -30,7 +35,10 @@ __all__ = [
     "EgressAdapterSync",
     "FilesystemAdapterSync",
     "HealthAdapterSync",
+    "IsolatedFilesystemAdapterSync",
+    "IsolatedSessionsAdapterSync",
     "MetricsAdapterSync",
+    "NetworkPolicyAdapterSync",
     "SandboxesAdapterSync",
     "AdapterFactorySync",
 ]

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from opensandbox_server.services.snapshot_models import (
     SnapshotRecord,
@@ -41,7 +41,7 @@ def test_snapshot_record_defaults_are_runtime_agnostic() -> None:
 
 
 def test_snapshot_record_supports_ready_restore_config() -> None:
-    ready_at = datetime.utcnow()
+    ready_at = datetime.now(timezone.utc)
 
     record = SnapshotRecord(
         id="snap-002",

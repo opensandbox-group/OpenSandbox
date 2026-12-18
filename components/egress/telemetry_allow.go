@@ -70,7 +70,7 @@ func telemetryAllowRules() []policy.EgressRule {
 
 // withTelemetryAllow appends the auto-generated OTLP allow rule(s) to the
 // always-allow list so every effective-policy merge (startup, policy updates,
-// always-file reloads) keeps telemetry egress open.
+// always-file reloads) keeps telemetry egress open without duplicating rules.
 func withTelemetryAllow(allow []policy.EgressRule) []policy.EgressRule {
 	rules := telemetryAllowRules()
 	if len(rules) == 0 {
@@ -78,5 +78,18 @@ func withTelemetryAllow(allow []policy.EgressRule) []policy.EgressRule {
 	}
 	out := make([]policy.EgressRule, 0, len(allow)+len(rules))
 	out = append(out, allow...)
-	return append(out, rules...)
+	for _, rule := range rules {
+		key := policy.CanonicalTargetKey(rule.Target)
+		exists := false
+		for _, existing := range out {
+			if existing.Action == policy.ActionAllow && len(existing.Ports) == 0 && policy.CanonicalTargetKey(existing.Target) == key {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			out = append(out, rule)
+		}
+	}
+	return out
 }

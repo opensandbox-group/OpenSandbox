@@ -15,14 +15,13 @@
 package proxy
 
 import (
-	"context"
-
 	slogger "github.com/alibaba/opensandbox/internal/logger"
 )
 
-var Logger slogger.Logger
+var Logger = slogger.MustNew(slogger.Config{Level: "info"})
 
-func WithLogger(ctx context.Context, logger slogger.Logger) context.Context {
-	Logger = logger
-	return ctx
+func SetLogger(logger slogger.Logger) {
+	if logger != nil {
+		Logger = logger
+	}
 }

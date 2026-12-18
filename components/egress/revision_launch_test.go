@@ -79,11 +79,28 @@ func TestRevisionLaunchReconcilesLostCommitAcknowledgement(t *testing.T) {
 		reconcile:     []*revision.Identity{identity},
 	}
 	owner := fakeRevisionLaunchOwner(session)
+	owner.config.LiveAdmission = true
 
 	_, err := owner.launch(context.Background(), mitmproxy.Config{ListenPort: 18081}, fakeMitmLaunch)
 	require.NoError(t, err)
 	require.Equal(t, 1, session.bootstrapCalls)
 	require.Equal(t, 1, session.reconcileCalls)
+	require.Equal(t, identity, session.checkedModeRevision)
+}
+
+func TestRevisionLaunchRefusesUnconfirmedLiveAdmission(t *testing.T) {
+	session := &fakeRevisionProcessSession{config: validFakeRevisionIPCConfig(), modeErr: revision.ErrTransportRejected}
+	owner := fakeRevisionLaunchOwner(session)
+	owner.config.LiveAdmission = true
+	stopped := false
+	owner.stop = func(*mitmproxy.Running) { stopped = true }
+
+	result, err := owner.launch(context.Background(), mitmproxy.Config{ListenPort: 18081}, fakeMitmLaunch)
+	require.ErrorIs(t, err, revision.ErrTransportRejected)
+	require.Nil(t, result)
+	require.Equal(t, &revision.Identity{DecisionEpoch: 1}, session.checkedModeRevision)
+	require.True(t, stopped)
+	require.Equal(t, 1, session.closeCalls)
 }
 
 func TestRevisionLaunchRetriesAfterConfirmedAbort(t *testing.T) {
@@ -265,6 +282,8 @@ type fakeRevisionProcessSession struct {
 	events                  *[]string
 	snapshots               []credentialvault.ActiveSnapshot
 	policyEpochs            []int64
+	checkedModeRevision     *revision.Identity
+	modeErr                 error
 	bootstrapCalls          int
 	reconcileCalls          int
 	closeCalls              int
@@ -314,6 +333,11 @@ func (s *fakeRevisionProcessSession) ReconcileBootstrap(context.Context) (*revis
 		return nil, revision.ErrIndeterminate
 	}
 	return s.reconcile[index], nil
+}
+
+func (s *fakeRevisionProcessSession) ConfirmLiveAdmission(_ context.Context, identity revision.Identity) error {
+	s.checkedModeRevision = &identity
+	return s.modeErr
 }
 
 func (s *fakeRevisionProcessSession) Update(

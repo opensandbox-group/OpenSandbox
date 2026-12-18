@@ -49,7 +49,33 @@ const (
 const (
 	defaultDialTimeout      = 10 * time.Second
 	defaultHandshakeTimeout = 10 * time.Second
+	maxConnectResponseBytes = 64 * 1024
 )
+
+var connectReaderPool = sync.Pool{
+	New: func() any { return bufio.NewReaderSize(nil, 4096) },
+}
+
+type headerCapReader struct {
+	r         io.Reader
+	remaining int64
+	capped    bool
+}
+
+func (h *headerCapReader) Read(p []byte) (int, error) {
+	if !h.capped {
+		return h.r.Read(p)
+	}
+	if h.remaining <= 0 {
+		return 0, errors.New("CONNECT response header exceeds 64 KiB limit")
+	}
+	if int64(len(p)) > h.remaining {
+		p = p[:h.remaining]
+	}
+	n, err := h.r.Read(p)
+	h.remaining -= int64(n)
+	return n, err
+}
 
 // Identity is the server-assigned sandbox identity asserted on the tunnel.
 // SandboxID is required; Namespace and TenantName are sent only when set.
@@ -166,16 +192,19 @@ func (f *Forwarder) handle(client net.Conn) {
 		reset(client)
 		return
 	}
-	if !dst.IsValid() || dst.Addr().IsLoopback() || dst.Addr().IsUnspecified() ||
-		dst.Addr().IsLinkLocalUnicast() || dst.Addr().IsLinkLocalMulticast() {
-		// Loopback and link-local are never redirected; a direct dial to the
-		// forwarder port must not be relayed as if it were sandbox egress.
+	dst = netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port())
+	addr := dst.Addr()
+	if !dst.IsValid() || dst.Port() == 0 || addr.IsLoopback() || addr.IsUnspecified() ||
+		addr.IsLinkLocalUnicast() || addr.IsMulticast() ||
+		addr == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
+		// Loopback, link-local, multicast, and broadcast are never redirected;
+		// a direct dial to the forwarder port must not be relayed as egress.
 		log.Warnf("[forward] refusing non-routable destination %s", dst)
 		reset(client)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), f.dialTimeout+f.handshakeTimeout)
-	upstream, br, err := f.openTunnel(ctx, dst)
+	upstream, upstreamReader, err := f.openTunnel(ctx, dst)
 	cancel()
 	if err != nil {
 		log.Warnf("[forward] tunnel to %s via gateway failed: %v", dst, err)
@@ -183,13 +212,13 @@ func (f *Forwarder) handle(client net.Conn) {
 		return
 	}
 	log.Debugf("[forward] tunnel established to %s", dst)
-	relay(client, upstream, br)
+	relay(client, upstream, upstreamReader)
 }
 
 // openTunnel dials the gateway and completes the CONNECT handshake. The
 // returned reader must be used for upstream reads: it may already hold bytes
 // the origin sent right after the 2xx response.
-func (f *Forwarder) openTunnel(ctx context.Context, dst netip.AddrPort) (net.Conn, *bufio.Reader, error) {
+func (f *Forwarder) openTunnel(ctx context.Context, dst netip.AddrPort) (net.Conn, io.Reader, error) {
 	upstream, err := f.dialGateway(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("dial gateway: %w", err)
@@ -201,20 +230,32 @@ func (f *Forwarder) openTunnel(ctx context.Context, dst netip.AddrPort) (net.Con
 		_ = upstream.Close()
 		return nil, nil, fmt.Errorf("write CONNECT: %w", err)
 	}
-	br := bufio.NewReader(upstream)
+	capped := &headerCapReader{r: upstream, remaining: maxConnectResponseBytes, capped: true}
+	br := connectReaderPool.Get().(*bufio.Reader)
+	br.Reset(capped)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
 	if err != nil {
+		br.Reset(nil)
+		connectReaderPool.Put(br)
 		_ = upstream.Close()
 		return nil, nil, fmt.Errorf("read CONNECT response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		br.Reset(nil)
+		connectReaderPool.Put(br)
 		_ = upstream.Close()
 		return nil, nil, fmt.Errorf("gateway answered %s", resp.Status)
 	}
 	// RFC 9110 §9.3.6: ignore any Content-Length/Transfer-Encoding framing on a
 	// 2xx CONNECT response. Do not call resp.Body.Close(), which would drain
 	// tunnel bytes (or block on client-first protocols) from br.
+	capped.capped = false
 	_ = upstream.SetDeadline(time.Time{})
+	if br.Buffered() == 0 {
+		br.Reset(nil)
+		connectReaderPool.Put(br)
+		return upstream, upstream, nil
+	}
 	return upstream, br, nil
 }
 
@@ -378,10 +419,14 @@ func relay(client, upstream net.Conn, upstreamReader io.Reader) {
 	_ = upstream.Close()
 }
 
-// reset closes c with SO_LINGER 0 so the sandbox sees an RST, not a clean EOF.
+// reset closes c with SO_LINGER 0 so the peer sees an RST, not a clean EOF.
 func reset(c net.Conn) {
-	if tc, ok := c.(*net.TCPConn); ok {
+	raw := c
+	if tlsConn, ok := c.(*tls.Conn); ok {
+		raw = tlsConn.NetConn()
+	}
+	if tc, ok := raw.(*net.TCPConn); ok {
 		_ = tc.SetLinger(0)
 	}
-	_ = c.Close()
+	_ = raw.Close()
 }

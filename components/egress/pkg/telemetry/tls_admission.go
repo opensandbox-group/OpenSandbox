@@ -16,6 +16,7 @@ package telemetry
 
 import (
 	"context"
+	"sync/atomic"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -43,7 +44,9 @@ func RecordTLSAdmission(decision, reason string) {
 	if !valid || tlsAdmissionConnections == nil {
 		return
 	}
-	attrs := append([]attribute.KeyValue(nil), egressSharedAttrs()...)
+	shared := egressSharedAttrs()
+	attrs := make([]attribute.KeyValue, 0, len(shared)+3)
+	attrs = append(attrs, shared...)
 	attrs = append(attrs, attribute.String("mode", "credential-bound"),
 		attribute.String("decision", decision), attribute.String("reason", reason))
 	tlsAdmissionConnections.Add(context.Background(), 1, metric.WithAttributes(attrs...))
@@ -56,9 +59,65 @@ func RecordTLSBudget(scope string, occupied, budget int64) {
 		occupied < 0 || occupied > budget || tlsRegistryOccupancy == nil || tlsRegistryBudget == nil {
 		return
 	}
-	attrs := append([]attribute.KeyValue(nil), egressSharedAttrs()...)
+	shared := egressSharedAttrs()
+	attrs := make([]attribute.KeyValue, 0, len(shared)+2)
+	attrs = append(attrs, shared...)
 	attrs = append(attrs, attribute.String("profile", "fast-sandbox"), attribute.String("scope", scope))
 	opts := metric.WithAttributes(attrs...)
 	tlsRegistryOccupancy.Record(context.Background(), occupied, opts)
 	tlsRegistryBudget.Record(context.Background(), budget, opts)
+}
+
+// TLSConnectionSampler belongs to one credential-bound mitmdump incarnation.
+type TLSConnectionSampler struct {
+	budget int64
+	latest atomic.Pointer[tlsConnectionCounts]
+}
+
+type tlsConnectionCounts struct{ active, draining int64 }
+
+var currentTLSConnectionSampler atomic.Pointer[TLSConnectionSampler]
+
+func StartTLSConnectionSampler(budget int64) *TLSConnectionSampler {
+	sampler := &TLSConnectionSampler{budget: budget}
+	currentTLSConnectionSampler.Store(sampler)
+	return sampler
+}
+
+func (s *TLSConnectionSampler) Record(active, draining int64) {
+	if s == nil || active < 0 || draining < 0 || draining > s.budget || active > s.budget-draining {
+		return
+	}
+	s.latest.Store(&tlsConnectionCounts{active: active, draining: draining})
+}
+
+func (s *TLSConnectionSampler) Stop() {
+	if s != nil {
+		// Keep exporting zero until a new child owns the sample. Late log
+		// lines and shutdown from older incarnations cannot replace its data.
+		currentTLSConnectionSampler.CompareAndSwap(s, &TLSConnectionSampler{})
+	}
+}
+
+func observeTLSConnections(_ context.Context, observer metric.Int64Observer) error {
+	sampler := currentTLSConnectionSampler.Load()
+	if sampler == nil {
+		return nil
+	}
+	var counts tlsConnectionCounts
+	if sample := sampler.latest.Load(); sample != nil {
+		counts = *sample
+	}
+	// attribute.NewSet sorts its input slice in place, so each observation must
+	// own a dedicated backing array; sharing spare capacity corrupts attributes.
+	shared := egressSharedAttrs()
+	activeAttrs := make([]attribute.KeyValue, 0, len(shared)+2)
+	activeAttrs = append(activeAttrs, shared...)
+	activeAttrs = append(activeAttrs, attribute.String("profile", "fast-sandbox"), attribute.String("state", "active"))
+	drainingAttrs := make([]attribute.KeyValue, 0, len(shared)+2)
+	drainingAttrs = append(drainingAttrs, shared...)
+	drainingAttrs = append(drainingAttrs, attribute.String("profile", "fast-sandbox"), attribute.String("state", "draining"))
+	observer.Observe(counts.active, metric.WithAttributes(activeAttrs...))
+	observer.Observe(counts.draining, metric.WithAttributes(drainingAttrs...))
+	return nil
 }

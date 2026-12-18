@@ -15,6 +15,7 @@
 package mitmproxy
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"syscall"
@@ -33,15 +34,15 @@ func GracefulShutdown(r *Running, timeout time.Duration) {
 	}
 
 	select {
-	case err := <-r.done:
-		if err != nil {
-			log.Warnf("[mitmproxy] mitmdump already exited: %v", err)
+	case <-r.done:
+		if r.exitErr != nil && !isSigKillOrTerm(r.exitErr) {
+			log.Warnf("[mitmproxy] mitmdump already exited: %v", r.exitErr)
 		}
 		return
 	default:
 	}
 
-	if err := r.Cmd.Process.Signal(syscall.SIGTERM); err != nil {
+	if err := signalMitmdump(r.Cmd, syscall.SIGTERM); err != nil {
 		log.Warnf("[mitmproxy] SIGTERM mitmdump: %v", err)
 	}
 
@@ -49,9 +50,9 @@ func GracefulShutdown(r *Running, timeout time.Duration) {
 	defer timer.Stop()
 
 	select {
-	case err := <-r.done:
-		if err != nil && !isSigKillOrTerm(err) {
-			log.Warnf("[mitmproxy] mitmdump exited: %v", err)
+	case <-r.done:
+		if r.exitErr != nil && !isSigKillOrTerm(r.exitErr) {
+			log.Warnf("[mitmproxy] mitmdump exited: %v", r.exitErr)
 		} else {
 			log.Infof("[mitmproxy] mitmdump stopped")
 		}
@@ -60,12 +61,25 @@ func GracefulShutdown(r *Running, timeout time.Duration) {
 	}
 
 	log.Warnf("[mitmproxy] mitmdump did not exit within %v; sending SIGKILL", timeout)
-	if err := r.Cmd.Process.Kill(); err != nil {
+	if err := signalMitmdump(r.Cmd, syscall.SIGKILL); err != nil {
 		log.Warnf("[mitmproxy] kill mitmdump: %v", err)
 	}
-	if err := <-r.done; err != nil && !isSigKillOrTerm(err) {
-		log.Warnf("[mitmproxy] mitmdump exited after kill: %v", err)
+	<-r.done
+	if r.exitErr != nil && !isSigKillOrTerm(r.exitErr) {
+		log.Warnf("[mitmproxy] mitmdump exited after kill: %v", r.exitErr)
 	}
+}
+
+func signalMitmdump(cmd *exec.Cmd, sig syscall.Signal) error {
+	if cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid && cmd.Process.Pid > 0 {
+		if err := syscall.Kill(-cmd.Process.Pid, sig); err == nil || errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+	}
+	if sig == syscall.SIGKILL {
+		return cmd.Process.Kill()
+	}
+	return cmd.Process.Signal(sig)
 }
 
 func isSigKillOrTerm(err error) bool {

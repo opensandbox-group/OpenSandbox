@@ -34,10 +34,12 @@ from opensandbox.adapters.converter.credential_payload import (
 )
 from opensandbox.adapters.converter.exception_converter import ExceptionConverter
 from opensandbox.adapters.converter.response_handler import (
+    build_api_exception_from_httpx,
     handle_api_error,
     require_parsed,
 )
 from opensandbox.config import ConnectionConfig
+from opensandbox.exceptions import SandboxApiException
 from opensandbox.models.sandboxes import (
     Credential,
     CredentialBinding,
@@ -99,9 +101,9 @@ class EgressAdapter(Egress):
         json_body: object | None = None,
     ) -> object:
         response = await self._httpx_client.request(method, path, json=json_body)
-        if response.status_code >= 400:
+        if response.status_code < 200 or response.status_code >= 300:
             logger.debug(f"{operation} failed with HTTP {response.status_code}")
-            response.raise_for_status()
+            raise build_api_exception_from_httpx(response, operation)
         if response.status_code == 204 or not response.content:
             return None
         return response.json()
@@ -269,7 +271,10 @@ class EgressAdapter(Egress):
             )
             policy = parsed.policy
             if isinstance(policy, Unset):
-                raise ValueError("Egress policy response missing policy payload")
+                raise SandboxApiException(
+                    "Egress policy response missing policy payload",
+                    status_code=int(response_obj.status_code),
+                )
             if not isinstance(policy, ApiNetworkPolicy):
                 raise TypeError(f"Expected NetworkPolicy, got {type(policy).__name__}")
             return NetworkPolicy.model_validate(policy.to_dict())

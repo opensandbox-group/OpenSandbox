@@ -62,9 +62,7 @@ def generate_execd_api_client() -> None:
     temp_output = Path("temp_execd_client")
 
     if not spec_path.exists():
-        print(f"❌ OpenAPI spec not found at {spec_path}")
-        print("Please ensure the specs directory is available")
-        return
+        raise FileNotFoundError(f"OpenAPI spec not found at {spec_path}")
 
     if output_path.exists():
         shutil.rmtree(output_path)
@@ -84,11 +82,7 @@ def generate_execd_api_client() -> None:
         "--overwrite",
     ]
 
-    try:
-        run_command(cmd, "Generating execd API client")
-    except subprocess.CalledProcessError:
-        print("❌ Failed to generate execd API client")
-        return
+    run_command(cmd, "Generating execd API client")
 
     # Move generated files to correct location
     # openapi-python-client generates package inside the output directory
@@ -119,9 +113,7 @@ def generate_egress_api_client() -> None:
     temp_output = Path("temp_egress_client")
 
     if not spec_path.exists():
-        print(f"❌ OpenAPI spec not found at {spec_path}")
-        print("Please ensure the specs directory is available")
-        return
+        raise FileNotFoundError(f"OpenAPI spec not found at {spec_path}")
 
     if output_path.exists():
         shutil.rmtree(output_path)
@@ -141,11 +133,7 @@ def generate_egress_api_client() -> None:
         "--overwrite",
     ]
 
-    try:
-        run_command(cmd, "Generating egress API client")
-    except subprocess.CalledProcessError:
-        print("❌ Failed to generate egress API client")
-        return
+    run_command(cmd, "Generating egress API client")
 
     generated_package = temp_output / "opensandbox_api_egress"
     if generated_package.exists():
@@ -173,9 +161,7 @@ def generate_diagnostic_api_client() -> None:
     temp_output = Path("temp_diagnostic_client")
 
     if not spec_path.exists():
-        print(f"❌ OpenAPI spec not found at {spec_path}")
-        print("Please ensure the specs directory is available")
-        return
+        raise FileNotFoundError(f"OpenAPI spec not found at {spec_path}")
 
     if output_path.exists():
         shutil.rmtree(output_path)
@@ -195,11 +181,7 @@ def generate_diagnostic_api_client() -> None:
         "--overwrite",
     ]
 
-    try:
-        run_command(cmd, "Generating diagnostics API client")
-    except subprocess.CalledProcessError:
-        print("❌ Failed to generate diagnostics API client")
-        return
+    run_command(cmd, "Generating diagnostics API client")
 
     generated_package = temp_output / "opensandbox_api_diagnostic"
     if generated_package.exists():
@@ -227,8 +209,7 @@ def generate_sandbox_lifecycle_api() -> None:
     temp_output = Path("temp_lifecycle_client")
 
     if not spec_path.exists():
-        print(f"❌ OpenAPI spec not found at {spec_path}")
-        return
+        raise FileNotFoundError(f"OpenAPI spec not found at {spec_path}")
 
     if output_path.exists():
         shutil.rmtree(output_path)
@@ -248,11 +229,7 @@ def generate_sandbox_lifecycle_api() -> None:
         "--overwrite",
     ]
 
-    try:
-        run_command(cmd, "Generating sandbox lifecycle API client")
-    except subprocess.CalledProcessError:
-        print("❌ Failed to generate lifecycle API client")
-        return
+    run_command(cmd, "Generating sandbox lifecycle API client")
 
     # Move generated files to correct location
     generated_package = temp_output / "opensandbox_api_lifecycle"

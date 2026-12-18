@@ -29,7 +29,7 @@ dependencies = [
     "pytest-timeout>=2.1.0",
     "pytest-order>=1.2.0",
     "pydantic>=2.0.0",
-    "opensandbox",
+    "opensandbox[resolver-auth]",
     "opensandbox-code-interpreter",
     "opensandbox-cli",
     "redis>=5.0,<6.0",
@@ -45,6 +45,7 @@ dev = [
 # This is a test runner project (no importable package); don't try to build/install it.
 package = false
 constraint-dependencies = [
+    "cryptography>=43.0.0",
     "pyjwt>=2.14.0",
 ]
 

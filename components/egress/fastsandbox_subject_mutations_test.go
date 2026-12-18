@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -51,6 +52,9 @@ func attachMutationReceiver(t *testing.T, s *fastSandboxPolicyServer) *mitmproxy
 
 func mutationPersistence(t *testing.T, s *fastSandboxPolicyServer) {
 	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("atomic policy storage requires Linux")
+	}
 	s.policyFiles.newFile = func(path string) (vaultFileStore, error) { return policy.NewAtomicPolicyFile(path) }
 	vp, err := newVaultPersistence(filepath.Join(t.TempDir(), "vault"))
 	require.NoError(t, err)

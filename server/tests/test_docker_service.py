@@ -46,6 +46,7 @@ from opensandbox_server.services.constants import (
     OTEL_EXPORTER_OTLP_ENDPOINT,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
     OPENSANDBOX_EGRESS_SANDBOX_ID,
+    OPENSANDBOX_LIFECYCLE,
     OPENSANDBOX_RUNTIME_MOUNT_PATH,
     OPENSANDBOX_EGRESS_TOKEN,
 )
@@ -78,7 +79,6 @@ from opensandbox_server.api.schema import (
     Host,
     IdlePolicy,
     ImageSpec,
-    LifecycleHook,
     ListSandboxesRequest,
     NetworkPolicy,
     OSSFS,
@@ -593,28 +593,63 @@ async def test_create_sandbox_rejects_pool_ref_on_docker(mock_docker):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hooks", [
+    {"preStart": {"command": ["echo", "a=b"], "timeoutSeconds": 30}},
+    {"periodic": [{"name": "sync", "schedule": "@hourly", "command": ["sync"]}]},
+])
 @patch("opensandbox_server.services.docker.docker_service.docker")
-async def test_create_sandbox_rejects_lifecycle_hooks_on_docker(mock_docker):
-    mock_client = MagicMock()
-    mock_client.containers.list.return_value = []
-    mock_docker.from_env.return_value = mock_client
-
+async def test_create_sandbox_transports_only_lifecycle_hooks(mock_docker, hooks):
+    client = mock_docker.from_env.return_value
+    client.containers.list.return_value = []
+    client.api.create_container.return_value = {"Id": "cid"}
     service = DockerSandboxService(config=_app_config())
-    request = CreateSandboxRequest(
-        image=ImageSpec(uri="python:3.11"),
-        entrypoint=["python"],
-        resourceLimits=ResourceLimits(root={}),
-        lifecycle=SandboxLifecycle(
-            preStart=LifecycleHook(command=["true"]),
-        ),
-    )
+    request = CreateSandboxRequest.model_validate({
+        "image": {"uri": "python:3.11"},
+        "entrypoint": ["python"],
+        "resourceLimits": {},
+        "env": {"USER_ENV": "value"},
+        "lifecycle": {**hooks, "renewalPolicy": {"extendSeconds": 3600}},
+    })
 
-    with pytest.raises(HTTPException) as exc:
+    with (
+        patch.object(service, "_ensure_image_available"),
+        patch.object(service, "_prepare_sandbox_runtime"),
+    ):
         await service.create_sandbox(request)
 
+    kwargs = client.api.create_container.call_args.kwargs
+    assert kwargs["labels"][ACCESS_RENEW_EXTEND_SECONDS_METADATA_KEY] == "3600"
+    assert "USER_ENV=value" in kwargs["environment"]
+    prefix = f"{OPENSANDBOX_LIFECYCLE}="
+    payloads = [
+        entry.removeprefix(prefix) for entry in kwargs["environment"] if entry.startswith(prefix)
+    ]
+    assert [json.loads(payload) for payload in payloads] == [hooks]
+
+
+@pytest.mark.asyncio
+async def test_create_sandbox_rejects_lifecycle_hooks_on_windows():
+    service = DockerSandboxService(config=_app_config())
+    request = CreateSandboxRequest.model_validate({
+        "image": {"uri": "dockurr/windows:latest"},
+        "entrypoint": ["cmd"],
+        "resourceLimits": {},
+        "platform": {"os": "windows", "arch": "amd64"},
+        "lifecycle": {"preStart": {"command": ["whoami"]}},
+    })
+
+    with (
+        patch.object(service, "_validate_network_exists") as validate_network,
+        pytest.raises(HTTPException) as exc,
+    ):
+        await service.create_sandbox(request)
+
+    validate_network.assert_not_called()
     assert exc.value.status_code == status.HTTP_400_BAD_REQUEST
-    assert exc.value.detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
-    mock_client.containers.create.assert_not_called()
+    detail = cast(dict[str, Any], exc.value.detail)
+    assert detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
+    assert "Windows" in detail["message"]
+    assert "hooks" in detail["message"]
 
 
 @pytest.mark.asyncio
@@ -2986,25 +3021,36 @@ def test_build_labels_stores_renewal_policy_from_lifecycle():
         lifecycle=SandboxLifecycle(renewalPolicy={"extendSeconds": 3600}),
     )
 
-    labels, _ = service._build_labels_and_env("sandbox-renew", request, None)
+    labels, environment = service._build_labels_and_env("sandbox-renew", request, None)
 
     assert labels[ACCESS_RENEW_EXTEND_SECONDS_METADATA_KEY] == "3600"
+    assert not any(entry.startswith(f"{OPENSANDBOX_LIFECYCLE}=") for entry in environment)
 
 
-def test_docker_create_rejects_lifecycle_hooks():
+@pytest.mark.parametrize(
+    "key", [OPENSANDBOX_LIFECYCLE, "opensandbox_lifecycle", "OPENSANDBOX_LIFECYCLE={}"]
+)
+def test_docker_rejects_reserved_lifecycle_env(sample_sandbox_request, key):
     service = DockerSandboxService(config=_app_config())
-    request = CreateSandboxRequest(
-        image=ImageSpec(uri="python:3.11"),
-        resourceLimits=ResourceLimits(root={}),
-        env={},
-        entrypoint=["python"],
-        lifecycle=SandboxLifecycle(preStart=LifecycleHook(command=["true"])),
-    )
+    request = CreateSandboxRequest.model_validate(sample_sandbox_request)
+    request.env = {key: "value"}
 
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(service.create_sandbox(request))
-    assert exc.value.status_code == 400
-    assert "hooks" in exc.value.detail["message"]
+        service._build_labels_and_env("sandbox-env", request, None)
+    assert exc.value.status_code == status.HTTP_400_BAD_REQUEST
+    assert OPENSANDBOX_LIFECYCLE in str(exc.value.detail)
+
+
+def test_docker_ignores_reserved_lifecycle_env_in_defaults(sample_sandbox_request):
+    config = _app_config()
+    config.docker.sandbox_env = {OPENSANDBOX_LIFECYCLE: "{}", "KEEP": "yes"}
+    service = DockerSandboxService(config=config)
+    request = CreateSandboxRequest.model_validate(sample_sandbox_request)
+
+    _, environment = service._build_labels_and_env("sandbox-env", request, None)
+
+    assert "KEEP=yes" in environment
+    assert not any(entry.startswith(f"{OPENSANDBOX_LIFECYCLE}=") for entry in environment)
 
 
 def test_docker_create_rejects_idle_policy():
@@ -4070,7 +4116,6 @@ def test_renew_expiration_sets_future_timestamp_without_create_limit(tmp_path, d
     with (
         patch.object(service, "_get_container_by_sandbox_id", return_value=container),
         patch.object(threading.Timer, "start") as start,
-        patch.object(service, "_update_container_labels") as mock_update,
     ):
         response = service.renew_expiration(
             "sandbox-1", RenewSandboxExpirationRequest(expiresAt=new_expiration)
@@ -4079,8 +4124,7 @@ def test_renew_expiration_sets_future_timestamp_without_create_limit(tmp_path, d
     assert response.expires_at == new_expiration
     start.assert_called_once()
     assert service._sandbox_expirations["sandbox-1"] == new_expiration
-    mock_update.assert_called_once_with(container, labels)
-    assert labels[SANDBOX_EXPIRES_AT_LABEL] == new_expiration.isoformat()
+    container.update.assert_not_called()
     assert service._metadata_store.get_expiration("sandbox-1") == new_expiration.isoformat()
 
 
@@ -4105,7 +4149,6 @@ def test_access_renewal_uses_latest_manual_expiration(tmp_path, initial_minutes,
         patch.object(service, "get_access_renew_extend_seconds", renew_during_policy_lookup),
         patch.object(service, "_get_container_by_sandbox_id", return_value=container),
         patch.object(threading.Timer, "start") as start,
-        patch.object(service, "_update_container_labels"),
     ):
         controller = AccessRenewController(service, service)
         assert controller._try_renew_sync("sandbox-1", source=RENEW_SOURCE_SERVER_PROXY)
@@ -4115,15 +4158,16 @@ def test_access_renewal_uses_latest_manual_expiration(tmp_path, initial_minutes,
     assert service._metadata_store.get_expiration("sandbox-1") == manual.isoformat()
 
 
-def test_renew_expiration_persists_override_when_label_refresh_fails(tmp_path):
+def test_renew_expiration_persists_override_without_updating_container_labels(tmp_path):
     service = DockerSandboxService(config=_app_config())
     service._metadata_store = DockerMetadataStore(root=tmp_path / "metadata")
+    original_label = datetime(2026, 7, 9, tzinfo=timezone.utc).isoformat()
     container = MagicMock()
     container.attrs = {
         "Config": {
             "Labels": {
                 SANDBOX_ID_LABEL: "sandbox-1",
-                SANDBOX_EXPIRES_AT_LABEL: datetime(2026, 7, 9, tzinfo=timezone.utc).isoformat(),
+                SANDBOX_EXPIRES_AT_LABEL: original_label,
             }
         }
     }
@@ -4133,12 +4177,13 @@ def test_renew_expiration_persists_override_when_label_refresh_fails(tmp_path):
     with (
         patch.object(service, "_get_container_by_sandbox_id", return_value=container),
         patch.object(threading.Timer, "start") as start,
-        patch.object(service, "_update_container_labels", side_effect=TypeError("labels unsupported")),
     ):
         response = service.renew_expiration("sandbox-1", request)
 
     start.assert_called_once()
     assert response.expires_at == new_expiration
+    container.update.assert_not_called()
+    assert container.attrs["Config"]["Labels"][SANDBOX_EXPIRES_AT_LABEL] == original_label
     assert service._metadata_store.get_expiration("sandbox-1") == new_expiration.isoformat()
 
 
@@ -4164,7 +4209,6 @@ def test_failed_renewal_keeps_original_timer_and_deadline(failure):
     try:
         with (
             patch.object(service, "_get_container_by_sandbox_id", return_value=container),
-            patch.object(service, "_update_container_labels") as update,
             patch.object(threading.Timer, "start", start_candidate),
             patch.object(service._metadata_store, "set_expiration", side_effect=OSError("disk full")) as write,
             pytest.raises(HTTPException) as error,
@@ -4172,7 +4216,7 @@ def test_failed_renewal_keeps_original_timer_and_deadline(failure):
             service.renew_expiration("sb", request)
         assert error.value.status_code == 500
         assert write.call_count == (1 if failure == "persist" else 0)
-        update.assert_not_called()
+        container.update.assert_not_called()
         assert service._expiration_timers["sb"] is old
         assert old.is_alive() and not old.finished.is_set()
         assert service._get_tracked_expiration("sb", {}) == original
@@ -4212,7 +4256,6 @@ def test_renewal_commit_serializes_with_delete_and_old_callback(contender):
     with (
         patch.object(threading.Timer, "start"),
         patch.object(service, "_get_container_by_sandbox_id", return_value=container) as lookup,
-        patch.object(service, "_update_container_labels"),
         patch.object(service, "_cleanup_egress_sidecar"),
         patch.object(service._metadata_store, "set_expiration", side_effect=delayed_write),
     ):
@@ -4348,7 +4391,6 @@ def test_renew_waits_for_inflight_expiration_before_reporting_success():
     with (
         patch.object(service, "_get_container_by_sandbox_id", side_effect=lookup),
         patch.object(service, "_schedule_expiration"),
-        patch.object(service, "_update_container_labels"),
         patch.object(service, "_cleanup_egress_sidecar"),
         patch.object(service, "_cleanup_windows_oem_volume"),
         patch.object(service, "_cleanup_managed_volumes"),

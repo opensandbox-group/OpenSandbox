@@ -67,13 +67,21 @@ func RecordBlockedSample(reason string) {
 	}
 }
 func SetDropSampler(up bool, cause string) {
+	wantVal := int64(0)
+	if up {
+		wantVal = 1
+	}
+	wantCause := normalizeDropCause(cause)
+	dropSamplerMu.RLock()
+	unchanged := dropSamplerValue == wantVal && dropSamplerCause == wantCause
+	dropSamplerMu.RUnlock()
+	if unchanged {
+		return
+	}
 	dropSamplerMu.Lock()
 	defer dropSamplerMu.Unlock()
-	dropSamplerValue = 0
-	if up {
-		dropSamplerValue = 1
-	}
-	dropSamplerCause = normalizeDropCause(cause)
+	dropSamplerValue = wantVal
+	dropSamplerCause = wantCause
 }
 
 var dropReasons = []string{

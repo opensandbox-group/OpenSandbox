@@ -4,10 +4,16 @@
 package mitmproxy
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/stretchr/testify/require"
@@ -99,4 +105,66 @@ func TestSubjectAdmissionHTTP1OnlyAndDisabledExactArgs(t *testing.T) {
 	require.Equal(t, expected, buildMitmdumpArgs(off))
 	require.Equal(t, expectedEnv, buildMitmdumpChildEnv([]string{"PATH=/bin", "KEEP=value"}, "/home", off))
 	require.NotContains(t, buildMitmdumpArgs(Config{ListenPort: 18080}), "http2=false")
+}
+
+func TestSubjectConnectionSampleFraming(t *testing.T) {
+	for _, suffix := range []string{"v2 0 0", "v1 0 1 host", "v1 -1 2", "v1 1048576 1", "v1 user 1"} {
+		_, ok := credentialProxyMessage("credential proxy: tls-connections-" + suffix)
+		require.False(t, ok)
+	}
+	active, draining, ok := tlsConnectionsEvent("credential proxy: tls-connections-v1 4 2")
+	require.True(t, ok)
+	require.EqualValues(t, 4, active)
+	require.EqualValues(t, 2, draining)
+}
+
+func TestUnbufferedSubjectOutput(t *testing.T) {
+	inherited := []string{"PYTHONUNBUFFERED=", "PYTHONUNBUFFERED=0"}
+	subject := subjectLaunchHandoff()
+	cfg := Config{SubjectRevisionIPC: &subject}
+	require.Subset(t, buildMitmdumpChildEnv(inherited, "/home", Config{}), inherited)
+	require.Subset(t, buildMitmdumpChildEnv(inherited, "/home", cfg), inherited)
+	subject.TLSAdmission = true
+	env := buildMitmdumpChildEnv(inherited, "/home", cfg)
+	require.Contains(t, env, "PYTHONUNBUFFERED=1")
+	for _, entry := range inherited {
+		require.NotContains(t, env, entry)
+	}
+}
+
+func TestSubjectConnectionSampleLivePipe(t *testing.T) {
+	bin, err := exec.LookPath("mitmdump")
+	if err != nil {
+		t.Skip("mitmdump required for live child gauge")
+	}
+	dir, err := os.MkdirTemp("", "gauge-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	addon, err := filepath.Abs("../../mitmscripts/subject_runtime.py")
+	require.NoError(t, err)
+	subject := subjectLaunchHandoff()
+	subject.SocketPath = filepath.Join(dir, "s")
+	subject.TLSAdmission, subject.TLSCapacity, subject.ProcessTLSCapacity, subject.DrainTimeoutSeconds = true, 32, 32, 1
+	cfg, err := WithSubjectRevision(Config{}, subject)
+	require.NoError(t, err)
+	t.Setenv("PYTHONUNBUFFERED", "")
+	t.Setenv("PYTHONPATH", filepath.Dir(addon))
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "--listen-host", "127.0.0.1", "--listen-port", "0",
+		"--set", "confdir="+dir, "--set", "connection_strategy=lazy", "--set", "http2=false", "-s", addon)
+	cmd.Env = buildMitmdumpChildEnv(os.Environ(), dir, cfg)
+	stdout, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	defer func() { cancel(); _ = cmd.Wait() }()
+	lines := bufio.NewScanner(stdout)
+	for lines.Scan() {
+		msg, ok := credentialProxyMessage(strings.TrimRight(lines.Text(), " \t\r"))
+		if ok && msg == "credential proxy: tls-connections-v1 0 0" {
+			require.NoError(t, ctx.Err())
+			return
+		}
+	}
+	t.Fatalf("no live connection sample on stdout (scan=%v, deadline=%v)", lines.Err(), ctx.Err())
 }

@@ -211,6 +211,20 @@ var userFiles = sandbox.filesWithIdentity(1001, 1001);
 
 *(For HTTP status and `Content-Range` metadata on partial downloads, use `readByteArrayDetailed` or `readStreamDetailed` inside `try-with-resources`.)*
 
+To follow changes under a directory, `watch` returns once the watch is live and calls the handler for each event on a background thread. `await()` returns when the directory itself is removed or moved away, and throws when execd reports an error or the stream breaks. A watch is never resumed, so after it ends, rescan and watch again.
+
+```java
+import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.WatchOptions;
+import com.alibaba.opensandbox.sandbox.domain.services.FilesystemWatch;
+
+try (FilesystemWatch watch = sandbox.files().watch(
+        "/workspace",
+        WatchOptions.builder().recursive(true).build(),
+        event -> System.out.println(event.getType() + " " + event.getPath()))) {
+    watch.await();
+}
+```
+
 ### Administration & Metrics (`SandboxManager`)
 
 ```java

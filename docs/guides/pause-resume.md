@@ -24,6 +24,10 @@ Pause and resume share the same SDK, CLI, and Lifecycle API across backends, but
 | **Environment variables** | Preserved | Preserved (from Pod template) | Preserved |
 | **[Credential Vault](/guides/credential-vault) secrets** | Preserved (exported/imported across pause/resume) | Cleared (sidecar recreated) — re-inject after resume | Preserved while sidecar stays up |
 
+## Resume lifetime
+
+On Fast Sandbox, use `osb sandbox resume <sandbox-id> --timeout 1h --resume-timeout 60s` to set a new one-hour lifetime and wait up to one minute for readiness. The lifetime includes the time spent restoring the sandbox. Use a FastPath controller that supports resume deadlines. Omit `--timeout` to keep the runtime's default behavior. Docker and Kubernetes BatchSandbox reject an explicit lifetime.
+
 ## Pause and Resume a Sandbox
 
 Keep two rules in mind when calling pause and resume:

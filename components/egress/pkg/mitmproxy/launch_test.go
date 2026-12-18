@@ -18,9 +18,12 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
@@ -296,9 +299,9 @@ func TestForwardMitmdumpOutputKeepsSafeUpstreamTLSFailure(t *testing.T) {
 	t.Cleanup(func() { log.Logger = previous })
 
 	const event = `{"level":"warn","component":"egress","event":"upstream_tls_failure","reason":"self_signed","connection_id":"97de1c95-1bd9-49bc-bc0f-ec8f9cb3acbd"}`
-	forwardMitmdumpOutput(io.NopCloser(strings.NewReader(
-		"[12:34:56.789] Server TLS handshake failed. raw-peer-detail\n" +
-			"[12:34:56.790] credential proxy: upstream-tls-failure " + event + "\n",
+	forwardMitmdumpOutput(nil, io.NopCloser(strings.NewReader(
+		"[12:34:56.789] Server TLS handshake failed. raw-peer-detail\n"+
+			"[12:34:56.790] credential proxy: upstream-tls-failure "+event+"\n",
 	)))
 	require.NoError(t, log.Logger.Sync())
 	data, err := os.ReadFile(path)
@@ -318,13 +321,13 @@ func TestForwardMitmdumpOutputRoutesInfoAndWarnLevels(t *testing.T) {
 	log.Logger = slogger.MustNew(slogger.Config{Level: "info", OutputPaths: []string{path}})
 	t.Cleanup(func() { log.Logger = previous })
 
-	forwardMitmdumpOutput(io.NopCloser(strings.NewReader(
-		"[12:34:56.001] 10.0.0.2:12345: GET https://example.com/\n" +
-			"[12:34:56.002] credential proxy: applied binding=app-cred,ait-exchange revision=2 host=api.example.com method=GET headers=Private-Token,X-Workload-Id exchange=1 subject=s-uid1 client_ip=10.0.0.2\n" +
-			"[12:34:56.003] credential proxy: applied body substitutions binding=body-sub host=api.example.com method=POST subject=s-uid1 client_ip=10.0.0.2\n" +
-			"[12:34:56.004] credential proxy: substitution miss binding=sub-b revision=2 host=api.example.com method=GET subject=s-uid1 client_ip=10.0.0.2\n" +
-			"[12:34:56.005] credential proxy: subject request reason=binding_processed\n" +
-			"[12:34:56.006] credential proxy: ambiguous binding match for GET api.example.com/v1 subject=s-uid1 client_ip=10.0.0.2\n" +
+	forwardMitmdumpOutput(nil, io.NopCloser(strings.NewReader(
+		"[12:34:56.001] 10.0.0.2:12345: GET https://example.com/\n"+
+			"[12:34:56.002] credential proxy: applied binding=app-cred,ait-exchange revision=2 host=api.example.com method=GET headers=Private-Token,X-Workload-Id exchange=1 subject=s-uid1 client_ip=10.0.0.2\n"+
+			"[12:34:56.003] credential proxy: applied body substitutions binding=body-sub host=api.example.com method=POST subject=s-uid1 client_ip=10.0.0.2\n"+
+			"[12:34:56.004] credential proxy: substitution miss binding=sub-b revision=2 host=api.example.com method=GET subject=s-uid1 client_ip=10.0.0.2\n"+
+			"[12:34:56.005] credential proxy: subject request reason=binding_processed\n"+
+			"[12:34:56.006] credential proxy: ambiguous binding match for GET api.example.com/v1 subject=s-uid1 client_ip=10.0.0.2\n"+
 			"[12:34:56.007] credential proxy: exchange resolve failed binding=ait-exchange reason=http_504 subject=s-uid1 client_ip=10.0.0.2\n",
 	)))
 	require.NoError(t, log.Logger.Sync())
@@ -495,4 +498,33 @@ func TestStaticPassthroughNonemptyHandoffAndChainedProxy(t *testing.T) {
 	require.Error(t, validateRevisionIPCConfig(&cfg))
 	cfg.StaticPassthrough = mitmpassthrough.Config{}
 	require.NoError(t, validateRevisionIPCConfig(&cfg))
+}
+
+func TestBuildMitmdumpEnvStripsControlPlaneTokenAndGracefulShutdownSignalsProcessGroup(t *testing.T) {
+	base := []string{
+		"PATH=/usr/bin",
+		constants.EnvEgressToken + "=top-secret-control-token",
+		"KEEP=1",
+	}
+	env := buildMitmdumpChildEnv(base, "/var/lib/mitmproxy", Config{})
+	for _, kv := range env {
+		require.False(t, strings.HasPrefix(kv, constants.EnvEgressToken+"="), "control-plane token must not leak to mitmproxy child env")
+		require.NotContains(t, kv, "top-secret-control-token")
+	}
+	require.Contains(t, env, "KEEP=1")
+
+	cmd := exec.Command("sh", "-c", "sleep 30 & wait")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	require.NoError(t, cmd.Start())
+	running := &Running{Cmd: cmd, done: make(chan struct{})}
+	go func() {
+		running.exitErr = cmd.Wait()
+		close(running.done)
+	}()
+	GracefulShutdown(running, 2*time.Second)
+	select {
+	case <-running.done:
+	default:
+		t.Fatal("GracefulShutdown did not reap process-group child")
+	}
 }

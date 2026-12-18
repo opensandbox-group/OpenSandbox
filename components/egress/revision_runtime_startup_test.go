@@ -374,3 +374,63 @@ func TestFSBInterceptionConfigurationLookupFailure(t *testing.T) {
 	require.ErrorContains(t, err, "Fast Sandbox credential-bound: mitmproxy configuration unavailable")
 	require.ErrorContains(t, err, constants.EnvFSBInterceptionMode+"=all")
 }
+
+func TestStartupRejectsInvalidProfileAndModeFailClosed(t *testing.T) {
+	const child = "OPENSANDBOX_TEST_INVALID_PROFILE_MODE_CHILD"
+	if os.Getenv(child) == "1" {
+		main()
+		return
+	}
+	cases := []struct {
+		name       string
+		env        map[string]string
+		diagnostic string
+	}{
+		{
+			name:       "invalid profile",
+			env:        map[string]string{constants.EnvEgressProfile: "fast_sandbox"},
+			diagnostic: "invalid " + constants.EnvEgressProfile,
+		},
+		{
+			name:       "unknown profile",
+			env:        map[string]string{constants.EnvEgressProfile: "unknown-profile"},
+			diagnostic: "invalid " + constants.EnvEgressProfile,
+		},
+		{
+			name:       "sidecar invalid mode typo dns_nft",
+			env:        map[string]string{constants.EnvEgressProfile: constants.ProfileSidecar, constants.EnvEgressMode: "dns_nft"},
+			diagnostic: "invalid " + constants.EnvEgressMode,
+		},
+		{
+			name:       "default profile invalid mode nft-only",
+			env:        map[string]string{constants.EnvEgressMode: "nft"},
+			diagnostic: "invalid " + constants.EnvEgressMode,
+		},
+		{
+			name: "fast-sandbox intercept-all invalid mode typo",
+			env: map[string]string{
+				constants.EnvEgressProfile:       constants.ProfileFastSandbox,
+				constants.EnvFSBInterceptionMode: "all",
+				constants.EnvEgressMode:          "dns_nft",
+			},
+			diagnostic: "invalid " + constants.EnvEgressMode,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearFSBInterceptionEnv(t)
+			t.Setenv(child, "1")
+			t.Setenv(constants.EnvEgressProfile, "")
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			out, err := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStartupRejectsInvalidProfileAndModeFailClosed$").CombinedOutput()
+			require.Error(t, err, "startup must fail closed; output: %s", string(out))
+			require.NoError(t, ctx.Err())
+			require.Contains(t, string(out), tc.diagnostic)
+			require.NotContains(t, string(out), "falling back to dns")
+		})
+	}
+}

@@ -31,25 +31,36 @@ var subjectQuarantineActive atomic.Int64
 
 func registerQuarantineMetrics() error {
 	quarantineTotal = nil
-	profile := "sidecar"
+	profile := constants.ProfileSidecar
 	active := &quarantineActive
+	totalDescription := "Sidecar scan-containment quarantine transitions by trigger"
+	activeDescription := "Whether sidecar scan-containment quarantine is currently enforced"
 	if strings.TrimSpace(os.Getenv(constants.EnvEgressProfile)) == constants.ProfileFastSandbox {
 		if mode := constants.ScanDetectionMode(os.LookupEnv); mode != "detect" && mode != "quarantine" {
 			return nil
 		}
 		profile = constants.ProfileFastSandbox
 		active = &subjectQuarantineActive
+		totalDescription = "Fast Sandbox Subject quarantine transitions by trigger"
+		activeDescription = "Number of quarantined Fast Sandbox Subjects"
 	}
 	meter := otel.Meter("opensandbox/egress")
 	var err error
-	quarantineTotal, err = meter.Int64Counter("egress.quarantine.total")
+	quarantineTotal, err = meter.Int64Counter(
+		"egress.quarantine.total",
+		metric.WithDescription(totalDescription),
+	)
 	if err != nil {
 		return err
 	}
-	_, err = meter.Int64ObservableGauge("egress.quarantine.active", metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
-		o.Observe(active.Load(), egressMetricOptWith(attribute.String("profile", profile)))
-		return nil
-	}))
+	_, err = meter.Int64ObservableGauge(
+		"egress.quarantine.active",
+		metric.WithDescription(activeDescription),
+		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+			o.Observe(active.Load(), egressMetricOptWith(attribute.String("profile", profile)))
+			return nil
+		}),
+	)
 	return err
 }
 
@@ -62,8 +73,8 @@ func SetQuarantineActive(active bool) {
 }
 
 func SetSubjectQuarantineActive(n int64)     { subjectQuarantineActive.Store(n) }
-func RecordSubjectQuarantine(trigger string) { recordQuarantine("fast-sandbox", trigger) }
-func RecordQuarantine(trigger string)        { recordQuarantine("sidecar", trigger) }
+func RecordSubjectQuarantine(trigger string) { recordQuarantine(constants.ProfileFastSandbox, trigger) }
+func RecordQuarantine(trigger string)        { recordQuarantine(constants.ProfileSidecar, trigger) }
 func recordQuarantine(profile, trigger string) {
 	switch trigger {
 	case "canary_cidr", "canary_port", "port_fanout", "ip_fanout":
@@ -71,6 +82,10 @@ func recordQuarantine(profile, trigger string) {
 		trigger = "unknown"
 	}
 	if quarantineTotal != nil {
-		quarantineTotal.Add(context.Background(), 1, metric.WithAttributes(append(append([]attribute.KeyValue(nil), egressSharedAttrs()...), attribute.String("profile", profile), attribute.String("trigger", trigger))...))
+		shared := egressSharedAttrs()
+		attrs := make([]attribute.KeyValue, 0, len(shared)+2)
+		attrs = append(attrs, shared...)
+		attrs = append(attrs, attribute.String("profile", profile), attribute.String("trigger", trigger))
+		quarantineTotal.Add(context.Background(), 1, metric.WithAttributes(attrs...))
 	}
 }

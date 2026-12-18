@@ -212,6 +212,8 @@ Fast Sandbox takes the effective mode from operator-owned Pool/profile configura
 
 ### Effective Mode Verification
 
+The experimental sidecar launcher checks each new child before reporting readiness. After bootstrap, the authenticated Unix endpoint `GET /v1/revisions/interception-mode` must confirm live `credential-bound` admission and return the exact committed revision, including its digest. A child without this endpoint cannot confirm readiness. Ship the launcher and addon together.
+
 **Current status:** R18 and the response-verification design below apply only if a public mode field is introduced by a later design. They are not prerequisites for the operator-owned Fast Sandbox rollout and do not add SDK behavior or server changes to 1.2.2. The following paragraphs retain the future public-field design for reference.
 
 Keep the existing create route. Add `credentialProxy.interceptionMode` to create and sandbox-get responses as a runtime-confirmed effective value, not a copy of the request. The server obtains it from the egress runtime after mode initialization and readiness; unsupported or unconfirmed runtime configuration must fail creation rather than echo the requested value.
@@ -516,12 +518,13 @@ The `opensandbox/egress` meter exports the following instruments. Names and sema
 | Metric | Instrument / unit | Attributes beyond shared attributes | Actual observation |
 |---|---|---|---|
 | `egress.mitm.tls.connections_total` | Counter | `mode=credential-bound`, `decision`, `reason` | Final ClientHello admission decisions: `decrypt`, `passthrough`, or `deny`; not successful handshakes, HTTP requests, or unique transport lifetimes |
+| `egress.mitm.tls.active_connections` | Gauge / `{connection}` | `profile=fast-sandbox`, `state=active\|draining` | Occupied TLS admission slots sampled about every five seconds. The states sum to shared process occupancy. Their split is approximate during churn. Child exit resets both states to zero. |
 | `egress.mitm.tls.registry.occupancy` | Histogram / `{slot}` | `profile=fast-sandbox`, `scope=process\|subject` | Occupied decrypted-connection slots at admission/release observations; subject observations are pooled samples, not an aggregate gauge |
 | `egress.mitm.tls.registry.configured_budget` | Histogram / `{slot}` | `profile=fast-sandbox`, `scope=process\|subject` | Configured limit at each corresponding observation; per-subject capacity is not reserved |
 | `egress.credential_vault.transitions_total` | Counter | `transition`, `result` | Completed Fast Sandbox credential-bound worker calls: lifecycle command, snapshot Apply, or Reconcile; retries and reconciles count separately |
 | `egress.credential_vault.transition.duration` | Histogram / `s` | `transition`, `result` | Elapsed seconds for the same worker call, excluding FIFO queueing and retry delay; not end-to-end mutation ACK or drain latency |
 
-`egress.mitm.tls.active_connections` is not implemented. The previously proposed `egress.mitm.registry.entries` / `egress.mitm.registry.capacity` names are not exported; the slot histograms above are the implemented registry observations, not time-weighted occupancy or RSS.
+The previously proposed `egress.mitm.registry.entries` / `egress.mitm.registry.capacity` names are not exported; the slot histograms above are the implemented registry observations, not time-weighted occupancy or RSS.
 
 TLS decision/reason pairs are closed: decrypt accepts `binding_host`; passthrough accepts `ech`, `no_sni`, `static_ignore`, `no_binding_host`; deny accepts `unknown_identity`, `invalid_sni`, `snapshot_missing`, `generation_mismatch`, `invalid_input`, `non_canonical_port`, `registry_exhausted`, `admission_disabled`, `ssl_insecure`, `malformed_extensions`. Registry `profile` is fixed to `fast-sandbox` and `scope` to `process` or `subject`. Transitions are `register`, `install`, `suspend`, `unload`, `replay`; results are `ok`, `rejected`, `indeterminate`, `failed`. Out-of-set transition/result inputs become `unknown`, never caller-provided label text. These are worker operations, not host-add/remove or credential-only business-operation labels.
 

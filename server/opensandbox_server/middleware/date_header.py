@@ -71,6 +71,7 @@ class DateHeaderMiddleware:
         try:
             await self.app(scope, tracked_receive, send_with_date)
         finally:
-            if disconnect_waiter is not None and not disconnect_waiter.done():
-                disconnect_waiter.cancel()
+            if disconnect_waiter is not None:
+                if not disconnect_waiter.done():
+                    disconnect_waiter.cancel()
                 await asyncio.gather(disconnect_waiter, return_exceptions=True)

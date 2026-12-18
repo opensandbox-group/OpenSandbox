@@ -55,7 +55,7 @@ func TestHandleDelete_DropEstablishedPreservesAllowedSingletonPort(t *testing.T)
 			if addr.Is4() {
 				family = "ip"
 			}
-			require.Contains(t, script, family+" daddr "+subnet+" tcp dport { 443 } ct state established,related drop")
+			require.Contains(t, script, family+" daddr "+subnet+" tcp dport { 443 } ct direction original ct state established,related drop")
 			for _, line := range strings.Split(script, "\n") {
 				if strings.Contains(line, "ct state established,related drop") {
 					require.NotContains(t, line, "8443", "DELETE must leave the admitted port alone")

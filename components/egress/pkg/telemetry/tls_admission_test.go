@@ -18,10 +18,14 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"sync"
 	"testing"
 
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
@@ -245,4 +249,110 @@ func TestTLSBudgetBeforeInitialization(t *testing.T) {
 		}
 		require.NotPanics(t, func() { RecordTLSBudget("subject", 0, 32) })
 	}
+}
+
+func TestTLSConnectionGaugeFencesChildSamples(t *testing.T) {
+	reader := tlsBudgetReader(t)
+	original := currentTLSConnectionSampler.Swap(nil)
+	t.Cleanup(func() { currentTLSConnectionSampler.Store(original) })
+	values := func() map[string]int64 {
+		var rm metricdata.ResourceMetrics
+		require.NoError(t, reader.Collect(context.Background(), &rm))
+		got := make(map[string]int64)
+		for _, scope := range rm.ScopeMetrics {
+			for _, m := range scope.Metrics {
+				if m.Name != "egress.mitm.tls.active_connections" {
+					continue
+				}
+				for _, dp := range m.Data.(metricdata.Gauge[int64]).DataPoints {
+					profile, _ := dp.Attributes.Value("profile")
+					require.Equal(t, "fast-sandbox", profile.AsString())
+					state, _ := dp.Attributes.Value("state")
+					got[state.AsString()] = dp.Value
+				}
+			}
+		}
+		return got
+	}
+	require.Empty(t, values())
+	first := StartTLSConnectionSampler(4)
+	first.Record(3, 1)
+	first.Record(3, 2)
+	first.Record(-1, 0)
+	require.Equal(t, map[string]int64{"active": 3, "draining": 1}, values())
+	second := StartTLSConnectionSampler(4)
+	require.Equal(t, map[string]int64{"active": 0, "draining": 0}, values())
+	second.Record(1, 0)
+	first.Record(0, 4)
+	first.Stop()
+	require.Equal(t, map[string]int64{"active": 1, "draining": 0}, values())
+	second.Stop()
+	second.Record(1, 1)
+	require.Equal(t, map[string]int64{"active": 0, "draining": 0}, values())
+}
+
+func TestTLSConnectionGaugePreservesSharedAttrsSortingAfterState(t *testing.T) {
+	t.Setenv(constants.EnvSandboxID, "sbx-1")
+	t.Setenv(constants.EnvEgressMetricsExtraAttrs, "tenant=acme,zone=us-east")
+	prevShared, prevOpt := egressSharedAttrs, egressMetricOpt
+	egressSharedAttrs = sync.OnceValue(func() []attribute.KeyValue {
+		// Allocate spare backing capacity (matching initEgressMetrics' append-grown
+		// slice) so in-place sorting by attribute.NewSet would corrupt shared[0:3]
+		// unless withSharedAttrs clones before appending per-metric attributes.
+		buf := make([]attribute.KeyValue, 0, 8)
+		return append(buf,
+			attribute.String("sandbox_id", "sbx-1"),
+			attribute.String("tenant", "acme"),
+			attribute.String("zone", "us-east"),
+		)
+	})
+	egressMetricOpt = sync.OnceValue(func() metric.MeasurementOption {
+		shared := egressSharedAttrs()
+		cloned := make([]attribute.KeyValue, len(shared))
+		copy(cloned, shared)
+		return metric.WithAttributes(cloned...)
+	})
+	t.Cleanup(func() {
+		egressSharedAttrs = prevShared
+		egressMetricOpt = prevOpt
+	})
+
+	reader := tlsBudgetReader(t)
+	original := currentTLSConnectionSampler.Swap(nil)
+	t.Cleanup(func() { currentTLSConnectionSampler.Store(original) })
+	sampler := StartTLSConnectionSampler(8)
+	sampler.Record(3, 2)
+	require.Equal(t, []attribute.KeyValue{
+		attribute.String("sandbox_id", "sbx-1"),
+		attribute.String("tenant", "acme"),
+		attribute.String("zone", "us-east"),
+	}, egressSharedAttrs(), "shared attribute slice must not be mutated in place by attribute.NewSet")
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+	seen := map[string]int64{}
+	for _, scope := range rm.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if m.Name != "egress.mitm.tls.active_connections" {
+				continue
+			}
+			for _, dp := range m.Data.(metricdata.Gauge[int64]).DataPoints {
+				state, ok := dp.Attributes.Value("state")
+				require.True(t, ok)
+				seen[state.AsString()] = dp.Value
+				for k, want := range map[string]string{
+					"profile":    "fast-sandbox",
+					"sandbox_id": "sbx-1",
+					"tenant":     "acme",
+					"zone":       "us-east",
+				} {
+					got, exists := dp.Attributes.Value(attribute.Key(k))
+					require.Truef(t, exists, "missing %s on state=%s", k, state.AsString())
+					require.Equalf(t, want, got.AsString(), "corrupted %s on state=%s", k, state.AsString())
+				}
+				require.Equal(t, 5, dp.Attributes.Len())
+			}
+		}
+	}
+	require.Equal(t, map[string]int64{"active": 3, "draining": 2}, seen)
 }

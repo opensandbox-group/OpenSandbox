@@ -267,6 +267,18 @@ func (s *ProcessSession) Coordinator() (*revision.Coordinator, error) {
 	return s.coordinator, nil
 }
 
+// ConfirmLiveAdmission checks the bootstrap receipt against this child's live TLS admission registry.
+func (s *ProcessSession) ConfirmLiveAdmission(ctx context.Context, expected revision.Identity) error {
+	config, err := s.MitmproxyConfig()
+	if err != nil {
+		return err
+	}
+	if !config.LiveAdmission || expected.ControlGeneration != config.ControlGeneration || expected.SubjectGeneration != config.SubjectGeneration {
+		return revision.ErrInvalid
+	}
+	return s.transport.ConfirmLiveAdmission(ctx, expected)
+}
+
 // WaitReady waits for the authenticated endpoint and accepts only a fresh
 // receiver with no installed revision. A reused or foreign receiver is never
 // treated as a successful process launch.
