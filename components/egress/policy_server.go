@@ -249,8 +249,9 @@ type policyServer struct {
 	maxEgressRules    int        // 0 = unlimited; cap len(Egress) for POST/PATCH
 	mu                sync.Mutex // serializes /policy updates with effective-policy reads and Vault writes
 
-	alwaysLoader     alwaysRulesLoader
-	stopAlwaysReload chan struct{}
+	alwaysLoader         alwaysRulesLoader
+	alwaysReloadInterval time.Duration
+	stopAlwaysReload     chan struct{}
 
 	lastAlwaysFP              uint64
 	lastAlwaysFPSet           bool
@@ -1084,6 +1085,10 @@ func (s *policyServer) commitPolicy(ctx context.Context, w http.ResponseWriter, 
 }
 
 func (s *policyServer) startAlwaysRuleReloadJob() {
+	interval := s.alwaysReloadInterval
+	if interval <= 0 {
+		interval = time.Minute
+	}
 	safego.Go(func() {
 		select {
 		case <-s.stopAlwaysReload:
@@ -1091,14 +1096,18 @@ func (s *policyServer) startAlwaysRuleReloadJob() {
 		default:
 		}
 		s.reloadAlwaysRulesJob()
-		ticker := time.NewTicker(time.Minute)
-		defer ticker.Stop()
+		// Reset a sliding timer after each job finishes so pre-check lock/IPC
+		// latency on tick k cannot make tick k+1 arrive slightly before
+		// AlwaysRuleLoader's refreshInterval has elapsed since lastCheck.
+		timer := time.NewTimer(interval)
+		defer timer.Stop()
 		for {
 			select {
 			case <-s.stopAlwaysReload:
 				return
-			case <-ticker.C:
+			case <-timer.C:
 				s.reloadAlwaysRulesJob()
+				timer.Reset(interval)
 			}
 		}
 	})

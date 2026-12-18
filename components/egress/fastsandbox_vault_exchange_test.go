@@ -612,11 +612,11 @@ func TestFastSandboxSubjectExchangeRebindWireAdmission(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	rec = doAction(t, s, hookBody(t, testUID, newRuntime, newAttachment, constants.HookRuntimeReady))
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	waitReadiness(t, s, testUID, newRuntime, newAttachment)
 	rec = doVault(t, s, http.MethodPost, testUID, exchangeVaultBody(resolver.endpoint()), "")
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 	wire := waitSubjectInstalled(t, receiver, lifecycleTarget(t, testUID, newRuntime, newAttachment), latestSubjectSnapshot(t, s, testUID))
 	require.Greater(t, wire.DecisionEpoch, first.DecisionEpoch, "rebind must advance the receiver's epoch in the same child")
-	waitReadiness(t, s, testUID, newRuntime, newAttachment)
 
 	subj := subject.FromSandboxUID(testUID)
 	s.mu.Lock()

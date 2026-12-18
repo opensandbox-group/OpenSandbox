@@ -1002,6 +1002,7 @@ func TestFastSandboxServerHealthzAddonDown(t *testing.T) {
 }
 
 func TestFastSandboxServerStatusPinnedCaObservability(t *testing.T) {
+	t.Setenv(constants.EnvMitmproxyTransparent, "")
 	srv, _, _ := fastSandboxTestServer(t)
 	gate := mitmproxy.NewHealthGate()
 	gate.SetCAFingerprint("deadbeef")

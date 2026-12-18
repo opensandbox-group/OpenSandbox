@@ -35,6 +35,7 @@ import (
 
 func setForwardEnv(t *testing.T) {
 	t.Helper()
+	t.Setenv(constants.EnvMitmproxyTransparent, "")
 	t.Setenv(constants.EnvEgressMode, constants.PolicyForward)
 	t.Setenv(constants.EnvUpstreamProxy, "https://gateway.example.com:3000")
 	t.Setenv(constants.EnvUpstreamProxyAuth, "Bearer token")
