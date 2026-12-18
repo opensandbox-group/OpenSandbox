@@ -149,6 +149,26 @@ func TestLoadRejectsInvalidIdentityAndBudget(t *testing.T) {
 	}
 }
 
+func TestValidateReservesEncodingWorkspaceForMaxLine(t *testing.T) {
+	cfg := validConfig()
+	cfg.MaxLineBytes = 1 << 20
+	cfg.MemoryBudgetBytes = 2 << 20
+	cfg.PerSandboxQueueBytes = 2 << 20
+	if err := errorsContaining(cfg.validate(), "plus record overhead"); err == "" {
+		t.Fatal("max line fits as a payload but leaves no encoding workspace")
+	}
+}
+
+func TestValidateRejectsVMConsoleBudgetBelowRecordOverhead(t *testing.T) {
+	cfg := validConfig()
+	cfg.Sources = []string{"vm-console"}
+	cfg.VMConsoleRoot = "/var/lib/firecracker"
+	cfg.PerSandboxQueueBytes = 2048
+	if err := errorsContaining(cfg.validate(), "vm-console requires a per-sandbox queue"); err == "" {
+		t.Fatal("VM console budget leaves no room for its token or payload")
+	}
+}
+
 func TestValidateRejectsConflictingServerAddresses(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -235,8 +255,8 @@ func validConfig() Config {
 		Sink:                 SinkFile,
 		LogRoot:              "/var/log/pods",
 		StateDir:             "/var/lib/opensandbox/nodeagent",
-		MemoryBudgetBytes:    1024,
-		PerSandboxQueueBytes: 1024,
+		MemoryBudgetBytes:    8192,
+		PerSandboxQueueBytes: 8192,
 		MaxLineBytes:         1,
 		DropPolicy:           "block",
 		FileMaxFiles:         1,

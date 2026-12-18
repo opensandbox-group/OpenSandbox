@@ -103,9 +103,15 @@ Ensure the `node-agent` DaemonSet's `nodeSelector` and `tolerations` cover your 
 | `config.clusterID` | `"dev-cluster"` | Immutable cluster identifier in object keys and target identity. |
 | `config.sources` | `["container-logs"]` | Active sources (`container-logs`, `syscalls`, `vm-console`). |
 | `config.stateDir` / `hostPaths.state` | `/var/lib/opensandbox/nodeagent` | Persistent `hostPath` for checkpoints and finalize intents (**never delete or rotate while running**). |
-| `config.memoryBudgetBytes` / `perSandboxQueueBytes` | `256 MiB` / `16 MiB` | Global and per-sandbox memory queue caps. |
+| `config.memoryBudgetBytes` / `perSandboxQueueBytes` | `256 MiB` / `16 MiB` | Estimated global and per-sandbox memory budgets for outstanding records. |
 | `config.dropPolicy` | `"block"` | `"block"` applies backpressure; `"drop"` discards excess records and marks the stream gap. |
 | `config.maxLineBytes` | `1 MiB` | Maximum single log line size before accounted drop. |
 | `extraEnv` (`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`) | Unset | Explicit OTLP endpoint required to export `opensandbox.nodeagent.*` [metrics](/guides/telemetry#node-agent). |
+
+Node Agent estimates the memory held by each record until acknowledgement. At the default `GOGC=100`, it budgets four times the body buffer capacity for the original, encoded output and growth between garbage collections. It budgets eight times the token buffer capacity for source tracking, acknowledgement and temporary copies, including GC growth. It also counts record and metadata overhead.
+
+Allow additional container memory for the Go runtime, Kubernetes discovery and filesystem cache. Higher `GOGC` values or disabled garbage collection can increase peak memory. Existing budgets may trigger backpressure sooner. Startup validation includes truncation and continuation markers and encoding buffers. Tokens and metadata can require more space. VM console queues require at least 4 KiB. Increase custom budgets if validation fails.
+
+At startup, Node Agent sets the Go soft memory limit to 80% of the finite cgroup limit it detects (409.6 MiB in a 512 MiB container). Set `GOMEMLIMIT` to override it or `GOMEMLIMIT=off` to disable it. Without a detected limit, Node Agent leaves the runtime setting unchanged. The check does not track later changes or tighter ancestor limits. The soft limit guides garbage collection without enforcing a container cap or changing queue budgets.
 
 - **Changing `sink.*` or `config.clusterID`**: Scale the DaemonSet to `0` so open streams finalize, drain/clean up the old target, then update values and redeploy.

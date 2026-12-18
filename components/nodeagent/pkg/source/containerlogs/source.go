@@ -599,6 +599,7 @@ func (s *containerLogSource) commitCompletedLocked(runtime *streamRuntime) error
 	}
 	runtime.persisted = next
 	runtime.outcome = outcomeFromState(next)
+	clear(runtime.pending[:count])
 	runtime.pending = runtime.pending[count:]
 	return nil
 }
@@ -1568,7 +1569,7 @@ func (s *containerLogSource) scanFile(ctx context.Context, streamRef api.StreamR
 			flushedMalformedLines = malformedLines
 			malformedLines = 0
 		}
-		runtime.pending = append(runtime.pending, &pendingSpan{span: span, file: fileState})
+		appendPendingSpan(runtime, fileState, line, span)
 		record := runtime.assembler.consume(line, span, time.Now())
 		runtime.mu.Unlock()
 		if flushedMalformedLines > 0 {
@@ -1592,6 +1593,25 @@ func (s *containerLogSource) scanFile(ctx context.Context, streamRef api.StreamR
 	return changed, nil
 }
 
+func appendPendingSpan(runtime *streamRuntime, file *fileRuntime, line criLine, span sourceSpan) {
+	key := partialKey{restart: span.restart, stream: line.Stream, repairGapID: span.RepairGapID}
+	current := runtime.assembler.streams[key]
+	if current != nil && len(runtime.pending) > 0 {
+		last := runtime.pending[len(runtime.pending)-1]
+		// Only extend the same unfinished logical record. Physical fragment
+		// counting stays in the assembler, including its 4097-fragment limit.
+		if last.file == file && last.tokenID == "" && !last.complete &&
+			sameSpan(last.span, current.spans[len(current.spans)-1]) &&
+			last.span.EndOffset == span.StartOffset && last.span.FileID == span.FileID &&
+			last.span.Path == span.Path && last.span.RepairGapID == span.RepairGapID &&
+			last.span.fingerprint == span.fingerprint {
+			last.span.EndOffset = span.EndOffset
+			return
+		}
+	}
+	runtime.pending = append(runtime.pending, &pendingSpan{span: span, file: file})
+}
+
 func appendCompletedDrop(runtime *streamRuntime, file *fileRuntime, span sourceSpan, reason string) {
 	if len(runtime.pending) > 0 {
 		last := runtime.pending[len(runtime.pending)-1]
@@ -1609,7 +1629,7 @@ func readPhysicalLine(reader *bufio.Reader, retainLimit int) ([]byte, int64, boo
 	if retainLimit < 1 {
 		retainLimit = 1
 	}
-	retained := make([]byte, 0, min(retainLimit, 4096))
+	var retained []byte
 	var consumed int64
 	for {
 		fragment, err := reader.ReadSlice('\n')

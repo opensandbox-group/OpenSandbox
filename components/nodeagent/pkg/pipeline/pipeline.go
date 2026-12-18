@@ -29,6 +29,7 @@ import (
 	"github.com/alibaba/opensandbox/internal/safego"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/api"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/identity"
+	"github.com/alibaba/opensandbox/nodeagent/pkg/internal/recordcost"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/state"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -412,8 +413,10 @@ func (p *Pipeline) runWorker(ctx context.Context, worker *worker) error {
 		if err := p.consumeWithRetry(ctx, worker.streamRef, worker.metadata, items); err != nil {
 			return err
 		}
-		for _, item := range items {
-			p.release(item.bytes, item.sandboxID)
+		for i := range items {
+			bytes, sandboxID := items[i].bytes, items[i].sandboxID
+			items[i] = pending{}
+			p.release(bytes, sandboxID)
 		}
 		items = items[:0]
 		return nil
@@ -924,14 +927,7 @@ func (w *worker) mergeDropOutcome(outcome api.SourceOutcome) api.SourceOutcome {
 }
 
 func eventBytes(delivery *api.Delivery) int64 {
-	size := int64(512 + len(delivery.Record.Body) + len(delivery.RecordID) + len(delivery.AckToken.Value))
-	for key, value := range delivery.Record.Attributes {
-		size += int64(len(key) + len(value))
-	}
-	for key, value := range delivery.Metadata {
-		size += int64(len(key) + len(value))
-	}
-	return size
+	return recordcost.Delivery(delivery)
 }
 
 func newPipelineMetrics() (pipelineMetrics, error) {

@@ -18,10 +18,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/alibaba/opensandbox/internal/logger"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/api"
@@ -1544,9 +1546,65 @@ func TestEventBytesIncludesStreamMetadata(t *testing.T) {
 	delivery := &api.Delivery{Metadata: api.StreamMetadata{"format-key": "format-value"}}
 	withoutMetadata := *delivery
 	withoutMetadata.Metadata = nil
-	if got, want := eventBytes(delivery)-eventBytes(&withoutMetadata), int64(len("format-key")+len("format-value")); got != want {
+	if got, want := eventBytes(delivery)-eventBytes(&withoutMetadata), int64(64+len("format-key")+len("format-value")); got != want {
 		t.Fatalf("metadata bytes = %d, want %d", got, want)
 	}
+}
+
+type discardingSink struct{ fakeSink }
+
+func (*discardingSink) Consume(context.Context, api.Batch) error { return nil }
+
+func TestPipelineReleasesIdleBatchPayloadsAfterAcknowledgement(t *testing.T) {
+	db, err := state.Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	source := &fakeSource{acked: make(chan []api.AckResult, 1)}
+	log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+	cfg := testConfig()
+	cfg.BatchMaxItems = 2
+	cfg.PerSandboxQueueBytes = 2 << 20
+	cfg.MemoryBudgetBytes = 4 << 20
+	p, err := New(cfg, source, &discardingSink{}, db, "target", log, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	events := make(chan api.SourceEvent)
+	done := make(chan error, 1)
+	go func() { done <- p.Run(ctx, events) }()
+	defer func() {
+		cancel()
+		<-done
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), time.Second)
+		defer closeCancel()
+		if err := p.Close(closeCtx); err != nil {
+			t.Error(err)
+		}
+	}()
+	enqueue := func(id string) weak.Pointer[byte] {
+		body := make([]byte, 64<<10)
+		ref := testStreamRef()
+		events <- api.SourceEvent{Delivery: &api.Delivery{StreamRef: ref, RecordID: id, AckToken: api.AckToken{ID: id, Source: "fake", StreamRef: ref}, Record: api.Record{Kind: ref.Kind, Body: body, Resource: api.Resource{SandboxID: "sb"}}}}
+		return weak.Make(&body[0])
+	}
+	first, second := enqueue("first"), enqueue("second")
+	select {
+	case <-source.acked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("acknowledgement timed out")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		runtime.GC()
+		if first.Value() == nil && second.Value() == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("idle worker retained acknowledged batch payloads")
 }
 
 func TestPipelineKeepsLimiterWhileSandboxHasAnotherWorker(t *testing.T) {

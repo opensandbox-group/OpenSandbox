@@ -32,6 +32,7 @@ import (
 
 	"github.com/alibaba/opensandbox/nodeagent/pkg/api"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/identity"
+	"github.com/alibaba/opensandbox/nodeagent/pkg/internal/recordcost"
 )
 
 // Sink names supported by the compiled-in registrations.
@@ -166,8 +167,8 @@ func (c Config) validate() []error {
 	}
 	containerLogsEnabled := c.HasSource(api.SourceNameContainerLogs)
 	if c.HasSource(api.SourceNameVMConsole) {
-		if c.PerSandboxQueueBytes <= 1024 {
-			errs = append(errs, errors.New("vm-console requires a per-sandbox queue larger than 1024 bytes"))
+		if c.PerSandboxQueueBytes < recordcost.MinVMConsoleQueueBytes {
+			errs = append(errs, fmt.Errorf("vm-console requires a per-sandbox queue of at least %d bytes", recordcost.MinVMConsoleQueueBytes))
 		}
 		if err := validateAbsolutePath(c.VMConsoleRoot); err != nil {
 			errs = append(errs, fmt.Errorf("NODEAGENT_VM_CONSOLE_ROOT: %w", err))
@@ -219,7 +220,7 @@ func (c Config) validate() []error {
 	if containerLogsEnabled {
 		if c.MaxLineBytes > 1<<30 {
 			errs = append(errs, errors.New("NODEAGENT_MAX_LINE_BYTES must not exceed 1 GiB"))
-		} else if int64(c.MaxLineBytes)+512 > c.PerSandboxQueueBytes {
+		} else if recordcost.ContainerLogBytes(int64(c.MaxLineBytes)) > c.PerSandboxQueueBytes {
 			errs = append(errs, errors.New("NODEAGENT_MAX_LINE_BYTES plus record overhead must fit the per-sandbox queue budget"))
 		}
 	}
