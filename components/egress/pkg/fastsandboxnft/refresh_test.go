@@ -734,3 +734,71 @@ func TestAddResolvedIPsDuplicateIPUsesMaxTTLInScriptAndMirror(t *testing.T) {
 	assert.Equal(t, now.Add(300*time.Second), a.states[s].dyn[addr],
 		"st.dyn mirror must match the max clamped TTL written to nftables")
 }
+
+func TestApplyPolicyEvictsRevokedDomainLeasesAndStopsRenewal(t *testing.T) {
+	runner := &fakeRunner{}
+	a := NewApplier(runner.Run)
+	now := time.Date(2026, 12, 18, 8, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+
+	s := subject.FromSandboxUID("u-revoke")
+	ctx := context.Background()
+	require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot("u-revoke", "10.42.0.5")))
+
+	wide, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[
+		{"action":"allow","target":"revoked.example.com"},
+		{"action":"allow","target":"kept.example.com"}
+	]}`)
+	require.NoError(t, err)
+	require.NoError(t, a.ApplyPolicy(ctx, s, wide))
+
+	revokedIP := netip.MustParseAddr("93.184.216.34")
+	sharedIP := netip.MustParseAddr("198.51.100.10")
+	keptOnlyIP := netip.MustParseAddr("203.0.113.20")
+
+	require.NoError(t, a.AddResolvedIPs(ctx, s, "revoked.example.com", []nftables.ResolvedIP{
+		{Addr: revokedIP, TTL: 180 * time.Second},
+		{Addr: sharedIP, TTL: 180 * time.Second},
+	}))
+	require.NoError(t, a.AddResolvedIPs(ctx, s, "kept.example.com", []nftables.ResolvedIP{
+		{Addr: sharedIP, TTL: 120 * time.Second},
+		{Addr: keptOnlyIP, TTL: 120 * time.Second},
+	}))
+
+	// Tighten policy to revoke revoked.example.com while keeping kept.example.com.
+	tight, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[
+		{"action":"allow","target":"kept.example.com"}
+	]}`)
+	require.NoError(t, err)
+	require.NoError(t, a.ApplyPolicy(ctx, s, tight))
+
+	swapScript := runner.last()
+	require.Contains(t, swapScript, "flush set inet opensandbox-fast-sandbox subj_s_u_revoke_dyn_v4")
+	require.Contains(t, swapScript, "flush set inet opensandbox-fast-sandbox subj_s_u_revoke_dyn_v6")
+	require.Contains(t, swapScript, sharedIP.String()+" timeout 180s", "shared IP must retain kept.example.com's shorter clamped TTL, not revoked.example.com's 240s")
+	require.Contains(t, swapScript, keptOnlyIP.String(), "kept.example.com IP must be retained")
+	require.NotContains(t, swapScript, revokedIP.String(), "revoked domain's exclusive IP must be evicted")
+	assert.Equal(t, now.Add(180*time.Second), a.states[s].dyn[sharedIP], "in-memory st.dyn must match surviving domain's shorter expiry rather than revoked domain's TTL")
+
+	// The swap script with flush + re-add must still compile cleanly to direct netlink.
+	_, compiled, compileErr := nftnetlink.CompileScript(swapScript)
+	require.NoError(t, compileErr)
+	require.True(t, compiled, "revoked-domain dyn flush + re-add must compile to direct netlink:\n%s", swapScript)
+
+	// Even with an active conntrack connection to revokedIP, refreshTick must never renew it.
+	a.conntrack = func(context.Context) ([]conntrackEntry, error) {
+		return []conntrackEntry{
+			{src: netip.MustParseAddr("10.42.0.5"), dst: revokedIP, state: "ESTABLISHED"},
+			{src: netip.MustParseAddr("10.42.0.5"), dst: keptOnlyIP, state: "ESTABLISHED"},
+		}, nil
+	}
+	runner.mu.Lock()
+	runner.scripts = nil
+	runner.mu.Unlock()
+
+	a.refreshTick(ctx)
+	require.Len(t, runner.scripts, 1)
+	require.Contains(t, runner.scripts[0], keptOnlyIP.String())
+	require.NotContains(t, runner.scripts[0], revokedIP.String(), "active connection to revoked domain IP must not renew lease")
+	assert.NotContains(t, a.states[s].dyn, revokedIP)
+}

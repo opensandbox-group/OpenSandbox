@@ -406,6 +406,7 @@ func scanControlDNS(destination, hostsPath, resolvPath string, control func(stri
 		return nil, err
 	}
 	host := u.Hostname()
+	literalHost := strings.ReplaceAll(host, "%25", "%")
 	expectedPort := u.Port()
 	if expectedPort == "" {
 		expectedPort = "80"
@@ -414,7 +415,7 @@ func scanControlDNS(destination, hostsPath, resolvPath string, control func(stri
 		}
 	}
 	pinned := dnsproxy.HostsFileIPs(host, hostsPath)
-	if ip, err := netip.ParseAddr(host); err == nil {
+	if ip, err := netip.ParseAddr(literalHost); err == nil {
 		pinned = []netip.Addr{ip}
 	}
 	names := dnsproxy.ExpandInfraDomainNames(host, resolvPath)
@@ -448,7 +449,10 @@ func scanControlDNS(destination, hostsPath, resolvPath string, control func(stri
 								ip = a.AAAA
 							}
 							if parsed, ok := netip.AddrFromSlice(ip); ok && len(ips) < 16 {
-								ips = append(ips, parsed.Unmap())
+								unmapped := parsed.Unmap()
+								if !unmapped.IsUnspecified() && !unmapped.IsMulticast() {
+									ips = append(ips, unmapped)
+								}
 							}
 						}
 					}

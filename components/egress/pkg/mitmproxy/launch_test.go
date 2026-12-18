@@ -18,9 +18,12 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
@@ -495,4 +498,33 @@ func TestStaticPassthroughNonemptyHandoffAndChainedProxy(t *testing.T) {
 	require.Error(t, validateRevisionIPCConfig(&cfg))
 	cfg.StaticPassthrough = mitmpassthrough.Config{}
 	require.NoError(t, validateRevisionIPCConfig(&cfg))
+}
+
+func TestBuildMitmdumpEnvStripsControlPlaneTokenAndGracefulShutdownSignalsProcessGroup(t *testing.T) {
+	base := []string{
+		"PATH=/usr/bin",
+		constants.EnvEgressToken + "=top-secret-control-token",
+		"KEEP=1",
+	}
+	env := buildMitmdumpChildEnv(base, "/var/lib/mitmproxy", Config{})
+	for _, kv := range env {
+		require.False(t, strings.HasPrefix(kv, constants.EnvEgressToken+"="), "control-plane token must not leak to mitmproxy child env")
+		require.NotContains(t, kv, "top-secret-control-token")
+	}
+	require.Contains(t, env, "KEEP=1")
+
+	cmd := exec.Command("sh", "-c", "sleep 30 & wait")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	require.NoError(t, cmd.Start())
+	running := &Running{Cmd: cmd, done: make(chan struct{})}
+	go func() {
+		running.exitErr = cmd.Wait()
+		close(running.done)
+	}()
+	GracefulShutdown(running, 2*time.Second)
+	select {
+	case <-running.done:
+	default:
+		t.Fatal("GracefulShutdown did not reap process-group child")
+	}
 }

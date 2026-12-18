@@ -18,10 +18,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
@@ -52,19 +57,68 @@ type webhookPayload struct {
 	SandboxID string `json:"sandboxId"`
 }
 
+// ValidateWebhookURL validates an operator-configured HTTP(S) webhook endpoint
+// and returns its parsed URL and destination TCP port.
+func ValidateWebhookURL(destination string) (*url.URL, int, error) {
+	if strings.ContainsAny(destination, "\r\n") {
+		return nil, 0, errors.New("invalid webhook URL")
+	}
+	u, err := url.Parse(destination)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" {
+		return nil, 0, errors.New("webhook must be an http(s) URL without credentials or fragment")
+	}
+	portStr := u.Port()
+	if portStr == "" {
+		if u.Scheme == "https" {
+			return u, 443, nil
+		}
+		return u, 80, nil
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, 0, errors.New("invalid webhook port")
+	}
+	return u, port, nil
+}
+
 // NewWebhookSubscriber posts JSON to url with small retry/backoff (default queue consumer).
 func NewWebhookSubscriber(url string) *WebhookSubscriber {
 	if url == "" {
 		return nil
 	}
 	return &WebhookSubscriber{
-		url:        url,
-		client:     &http.Client{},
+		url: url,
+		client: &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 		timeout:    defaultWebhookTimeout,
 		maxRetries: defaultWebhookRetries,
 		backoff:    defaultWebhookBackoff,
 		sandboxID:  os.Getenv(constants.EnvSandboxID),
 	}
+}
+
+// NewControlledWebhookSubscriber creates a WebhookSubscriber bound to a
+// caller-supplied DialContext that bypasses sandbox DNS/proxy interception and
+// refuses HTTP redirects and environment proxy variables.
+func NewControlledWebhookSubscriber(destination string, dialContext func(context.Context, string, string) (net.Conn, error)) (*WebhookSubscriber, error) {
+	if _, _, err := ValidateWebhookURL(destination); err != nil {
+		return nil, err
+	}
+	if dialContext == nil {
+		dialContext = (&net.Dialer{Timeout: defaultWebhookTimeout}).DialContext
+	}
+	transport := &http.Transport{
+		DialContext:     dialContext,
+		MaxIdleConns:    2,
+		IdleConnTimeout: 30 * time.Second,
+	}
+	w := NewWebhookSubscriber(destination)
+	w.client = &http.Client{
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return w, nil
 }
 
 func (w *WebhookSubscriber) HandleBlocked(ctx context.Context, ev BlockedEvent) {
@@ -105,7 +159,7 @@ func (w *WebhookSubscriber) send(ctx context.Context, body []byte, label string)
 
 		resp, err := w.client.Do(req)
 		if err == nil {
-			_, _ = io.Copy(io.Discard, resp.Body)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			if resp.StatusCode < 300 {
 				cancel()
@@ -113,7 +167,11 @@ func (w *WebhookSubscriber) send(ctx context.Context, body []byte, label string)
 			}
 			if resp.StatusCode < 500 {
 				cancel()
-				log.Warnf("[webhook] non-retriable status %d for hostname %s", resp.StatusCode, label)
+				if w.redactErrors {
+					log.Warnf("[webhook] non-retriable status %d for %s", resp.StatusCode, label)
+				} else {
+					log.Warnf("[webhook] non-retriable status %d for hostname %s", resp.StatusCode, label)
+				}
 				return
 			}
 			err = fmt.Errorf("status %d", resp.StatusCode)

@@ -192,6 +192,10 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 				http.Error(w, "vault persistence recovery required: "+recovery.reason, http.StatusServiceUnavailable)
 			}
 		}
+		if status, msg := s.vaultMitmWriteStatusLocked(); status != 0 {
+			s.mu.Unlock()
+			return func() { http.Error(w, msg, status) }
+		}
 		store := s.vaultForLocked(subj, fence)
 		if store == nil {
 			s.mu.Unlock()
@@ -203,6 +207,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 				http.Error(w, "subject vault is sealed (paused); the bundle copy is already taken", http.StatusConflict)
 			}
 		}
+		degraded := false
 		if entry, ok := s.vaults[subj]; ok {
 			if entry.vaultStateUnknown {
 				s.mu.Unlock()
@@ -214,6 +219,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 					http.Error(w, "v2 vault state is read-only until lineage-aware writes are supported", http.StatusConflict)
 				}
 			}
+			degraded = entry.degraded != ""
 		}
 		vaultFiles := s.vaultFiles
 		s.mu.Unlock()
@@ -233,20 +239,29 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		case http.MethodDelete:
 			candidate, err = store.PrepareDelete()
 			if errors.Is(err, credentialvault.ErrNotFound) {
-				s.mu.Lock()
-				resp := s.vaultDeleteNotFoundResponseLocked(w, subj, fence)
-				s.mu.Unlock()
-				return resp
+				if !degraded {
+					s.mu.Lock()
+					resp := s.vaultDeleteNotFoundResponseLocked(w, subj, fence)
+					s.mu.Unlock()
+					return resp
+				}
+				// A degraded v1 vault holds an empty in-memory store (and may
+				// still retain a kept or unquarantined v1 file on disk). Allow
+				// DELETE to durably unlink any remaining v1 file, clear the
+				// degraded mark, and publish the authoritative empty snapshot.
+				err = nil
 			}
 		}
 		if err != nil {
 			return func() { writeVaultRelayError(w, err) }
 		}
-		defer candidate.Discard()
+		if candidate != nil {
+			defer candidate.Discard()
+		}
 
 		// Rendering is required before commit; an unresolvable credential is a
 		// NACK before anything durable happens.
-		if candidate.Exists() {
+		if candidate != nil && candidate.Exists() {
 			if _, err = candidate.ActiveSnapshot(r.Context()); err != nil {
 				return func() { http.Error(w, "credential vault candidate cannot be rendered", http.StatusBadRequest) }
 			}
@@ -256,10 +271,15 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 			// Memory-only (persistence disabled): direct commit under s.mu.
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			state, commitErr := store.CommitCandidate(candidate)
-			if commitErr != nil {
-				return func() { writeVaultRelayError(w, commitErr) }
+			var state credentialvault.State
+			if candidate != nil {
+				var commitErr error
+				state, commitErr = store.CommitCandidate(candidate)
+				if commitErr != nil {
+					return func() { writeVaultRelayError(w, commitErr) }
+				}
 			}
+			s.clearVaultDegradedLocked(subj)
 			logVaultCommitted(subj, vaultMutationAction(r.Method, created), state, 0)
 			return s.vaultWriteResponseLocked(w, r, subj, fence, func() { writeVaultRelayWriteResponse(w, r, state, created) })
 		}
@@ -268,7 +288,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		// runtime fence — then run the commit protocol outside s.mu (the
 		// subject commit stripe serializes all writers for this subject).
 		var payload []byte
-		if candidate.Exists() {
+		if candidate != nil && candidate.Exists() {
 			full, fullErr := candidate.Full()
 			if fullErr != nil {
 				log.Errorf("subject %s: vault candidate read failed: %v", subj, fullErr)
@@ -299,10 +319,15 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 			func() error {
 				s.mu.Lock()
 				defer s.mu.Unlock()
-				var commitErr error
-				state, commitErr = store.CommitCandidate(candidate)
-				if commitErr != nil {
-					return commitErr
+				if candidate != nil {
+					var commitErr error
+					state, commitErr = store.CommitCandidate(candidate)
+					if commitErr != nil {
+						return commitErr
+					}
+				}
+				if r.Method == http.MethodDelete {
+					s.resetV1VaultFileMetaLocked(subj)
 				}
 				s.clearVaultDegradedLocked(subj)
 				if r.Method == http.MethodDelete {

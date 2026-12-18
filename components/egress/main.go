@@ -62,9 +62,12 @@ func main() {
 	// configured proxy without transparent mitmproxy (and, outside
 	// fast-sandbox, without dns+nft enforcement) fails startup instead of
 	// being silently ignored.
-	profile := strings.TrimSpace(os.Getenv(constants.EnvEgressProfile))
-	// Forward mode (OSEP-0030) is parsed strictly and dispatched before the
-	// legacy mode parsing below, which would fall back to dns-only.
+	profile, err := constants.ParseEgressProfile(os.Getenv(constants.EnvEgressProfile))
+	if err != nil {
+		log.Fatalf("invalid %s: %v", constants.EnvEgressProfile, err)
+	}
+	// Forward mode (OSEP-0030) is parsed strictly and dispatched before
+	// ParseEgressMode below.
 	rawMode := os.Getenv(constants.EnvEgressMode)
 	scanCfg, scanErr := scanConfigForStartup(profile, rawMode, os.LookupEnv)
 	if scanErr != nil {
@@ -92,6 +95,10 @@ func main() {
 	fsbMode, err := revisionRuntimeStartup(profile)
 	if err != nil {
 		log.Fatalf("invalid live revision runtime configuration: %v", err)
+	}
+	mode, err := parseMode()
+	if err != nil {
+		log.Fatalf("invalid %s: %v", constants.EnvEgressMode, err)
 	}
 	startupFSBInterceptionMode = &fsbMode
 	if fsbMode.deprecatedAlias {
@@ -161,14 +168,15 @@ func main() {
 	}
 	logEgressLoaded(initialRules)
 
-	alwaysDeny, alwaysAllow, err := policy.LoadAlwaysRuleFiles()
+	alwaysLoader := policy.NewAlwaysRuleLoader(time.Minute)
+	alwaysDeny, alwaysAllow, _, err := alwaysLoader.RefreshIfDue(time.Now())
 	if err != nil {
 		log.Fatalf("failed to load always allow/deny rule files: %v", err)
 	}
 	alwaysAllow = withTelemetryAllow(alwaysAllow)
 
+	resolvPath := preferSnapshotFile(forwardSnapshotResolvPath, "/etc/resolv.conf")
 	allowIPs := allowIps()
-	mode := parseMode()
 	log.Infof("enforcement mode: %s", mode)
 
 	// upstreamSpec was already validated at startup; it scopes the infra nft
@@ -187,7 +195,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("nftables options: %v", err)
 	}
-	proxy, err := dnsproxy.New(initialRules, "", alwaysDeny, alwaysAllow)
+	proxy, err := dnsproxy.NewWithResolvPath(initialRules, "", alwaysDeny, alwaysAllow, resolvPath)
 	if err != nil {
 		log.Fatalf("failed to init dns proxy: %v", err)
 	}
@@ -210,12 +218,6 @@ func main() {
 			log.Infof("upstream proxy: registered infra DNS domain %q (uid-scoped nft only)", host)
 		}
 	}
-	scan.start(ctx, proxy)
-	if err := proxy.Start(ctx); err != nil {
-		log.Fatalf("failed to start dns proxy: %v", err)
-	}
-	log.Infof("dns proxy started on 127.0.0.1:15353")
-
 	logSkipPatterns, err := policy.LoadLogSkipFile()
 	if err != nil {
 		log.Fatalf("failed to load outbound log skip file: %v", err)
@@ -227,12 +229,33 @@ func main() {
 
 	var blockedBroadcaster *events.Broadcaster
 	if blockWebhookURL := strings.TrimSpace(os.Getenv(constants.EnvBlockedWebhook)); blockWebhookURL != "" {
+		var webhookDialControl func(string, string, syscall.RawConn) error
+		if nftMgr != nil || constants.IsTruthy(os.Getenv(constants.EnvMitmproxyTransparent)) {
+			webhookDialControl = forwarder.MarkControl(constants.BlockedWebhookMarkValue)
+		}
+		webhookSub, err := newBlockedWebhookSubscriber(
+			blockWebhookURL,
+			preferSnapshotFile(forwardSnapshotHostsPath, "/etc/hosts"),
+			resolvPath,
+			proxy,
+			nftMgr,
+			webhookDialControl,
+		)
+		if err != nil {
+			log.Fatalf("invalid %s: %v", constants.EnvBlockedWebhook, err)
+		}
 		blockedBroadcaster = events.NewBroadcaster(context.WithoutCancel(ctx), events.BroadcasterConfig{QueueSize: 256})
-		blockedBroadcaster.AddSubscriber(events.NewWebhookSubscriber(blockWebhookURL))
+		blockedBroadcaster.AddSubscriber(webhookSub)
 		proxy.SetBlockedBroadcaster(blockedBroadcaster)
 		defer blockedBroadcaster.Close()
 		log.Infof("denied hostname webhook enabled")
 	}
+
+	scan.start(ctx, proxy)
+	if err := proxy.Start(ctx); err != nil {
+		log.Fatalf("failed to start dns proxy: %v", err)
+	}
+	log.Infof("dns proxy started on 127.0.0.1:15353")
 
 	exemptDst := dnsproxy.ParseNameserverExemptList()
 	if len(exemptDst) > 0 {
@@ -247,7 +270,7 @@ func main() {
 
 	httpAddr := envOrDefault(constants.EnvEgressHTTPAddr, constants.DefaultEgressServerAddr)
 	mitmGate := mitmproxy.NewHealthGate()
-	policySrv, policyHandler, err := startPolicyServer(proxy, nftMgr, mode, httpAddr, os.Getenv(constants.EnvEgressToken), allowIPs, os.Getenv(constants.EnvEgressPolicyFile), alwaysDeny, alwaysAllow, mitmGate, quarantineOwner)
+	policySrv, policyHandler, err := startPolicyServerWithLoader(proxy, nftMgr, mode, httpAddr, os.Getenv(constants.EnvEgressToken), allowIPs, os.Getenv(constants.EnvEgressPolicyFile), alwaysDeny, alwaysAllow, alwaysLoader, mitmGate, quarantineOwner)
 	if err != nil {
 		log.Fatalf("failed to start policy server: %v", err)
 	}
@@ -342,12 +365,6 @@ func containsAddr(addrs []netip.Addr, a netip.Addr) bool {
 	return false
 }
 
-func parseMode() string {
-	raw := os.Getenv(constants.EnvEgressMode)
-	normalized, err := constants.ParseEgressMode(raw)
-	if err != nil {
-		log.Warnf("invalid %s=%q: %v; falling back to %s", constants.EnvEgressMode, raw, err, constants.PolicyDnsOnly)
-		return constants.PolicyDnsOnly
-	}
-	return normalized
+func parseMode() (string, error) {
+	return constants.ParseEgressMode(os.Getenv(constants.EnvEgressMode))
 }

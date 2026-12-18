@@ -48,7 +48,7 @@ func startFastSandboxMitmproxyIfEnabled(gate *mitmproxy.HealthGate) (*mitmTransp
 		return nil, nil
 	}
 
-	mpPort := constants.EnvIntOrDefault(constants.EnvMitmproxyPort, constants.DefaultMitmproxyPort)
+	mpPort := constants.EnvIntRange(constants.EnvMitmproxyPort, constants.DefaultMitmproxyPort, 1, 65535)
 	mpUID, mpGID, mpHome, err := mitmproxy.LookupUser(mitmproxy.RunAsUser)
 	if err != nil {
 		return nil, fmt.Errorf("lookup user %q: %w (ensure this user exists in the image)", mitmproxy.RunAsUser, err)
@@ -107,6 +107,8 @@ func startFastSandboxMitmproxyIfEnabled(gate *mitmproxy.HealthGate) (*mitmTransp
 	// 0.0.0.0 covers loopback, so the loopback wait check still works.
 	waitAddr := fmt.Sprintf("127.0.0.1:%d", mpPort)
 	if err := mitmproxy.WaitListenPort(waitAddr, 15*time.Second); err != nil {
+		close(shutdownCh)
+		mitmproxy.GracefulShutdown(running, 2*time.Second)
 		return nil, fmt.Errorf("wait listen %s: %w", waitAddr, err)
 	}
 	log.Infof("fast-sandbox mitmproxy: shared transparent listener on 0.0.0.0:%d (interception via per-subject prerouting DNAT)", mpPort)
@@ -118,6 +120,7 @@ func startFastSandboxMitmproxyIfEnabled(gate *mitmproxy.HealthGate) (*mitmTransp
 	// a CA was generated or swapped behind our back. Fail the addon closed.
 	if err := mitmproxy.VerifyConfdirPinnedCA(confDir, fp); err != nil {
 		gate.MarkDown(fmt.Sprintf("confdir CA mismatch: %v", err))
+		close(shutdownCh)
 		mitmproxy.GracefulShutdown(running, 2*time.Second)
 		return nil, fmt.Errorf("pinned CA consistency check: %w", err)
 	}

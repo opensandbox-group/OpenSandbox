@@ -29,9 +29,11 @@ import hmac
 import json
 import math
 import os
+import socket
 import socketserver
 import stat
 import threading
+import time
 from http.server import BaseHTTPRequestHandler
 from typing import Any
 
@@ -97,11 +99,91 @@ def _to_wire(revision: Revision | None) -> dict[str, Any] | None:
     }
 
 
-class _UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    daemon_threads = True
+class _UnixServer(socketserver.UnixStreamServer):
+    """Bounded concurrent worker pool with clean join before receiver teardown."""
+
+    def __init__(
+        self,
+        path: str,
+        handler: type,
+        *,
+        request_timeout: float,
+        max_concurrent_requests: int = 16,
+    ) -> None:
+        self.request_timeout = request_timeout
+        self._permits = threading.BoundedSemaphore(max_concurrent_requests)
+        self._stopping = threading.Event()
+        self._workers_lock = threading.Lock()
+        self._workers: set[threading.Thread] = set()
+        self._connections: set[socket.socket] = set()
+        super().__init__(path, handler)
+
+    def process_request(self, request: socket.socket, client_address: Any) -> None:
+        deadline = time.monotonic() + self.request_timeout
+        acquired = False
+        while not self._stopping.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            acquired = self._permits.acquire(timeout=min(remaining, 0.05))
+            if acquired:
+                break
+        if not acquired:
+            self.shutdown_request(request)
+            return
+        if self._stopping.is_set():
+            self._permits.release()
+            self.shutdown_request(request)
+            return
+        thread = None
+        try:
+            thread = threading.Thread(
+                target=self._worker,
+                args=(request, client_address),
+                name="revision-ipc-request",
+                daemon=True,
+            )
+            with self._workers_lock:
+                self._workers.add(thread)
+                self._connections.add(request)
+            thread.start()
+        except Exception:
+            with self._workers_lock:
+                self._workers.discard(thread)
+                self._connections.discard(request)
+            self._permits.release()
+            self.shutdown_request(request)
+            raise
+
+    def _worker(self, request: socket.socket, address: Any) -> None:
+        try:
+            self.finish_request(request, address)
+        except Exception:  # noqa: BLE001 - no payload or token logging
+            pass
+        finally:
+            try:
+                self.shutdown_request(request)
+            finally:
+                with self._workers_lock:
+                    self._connections.discard(request)
+                    self._workers.discard(threading.current_thread())
+                self._permits.release()
 
     def handle_error(self, _request: object, _address: object) -> None:
         pass
+
+    def stop_workers(self) -> None:
+        self._stopping.set()
+        with self._workers_lock:
+            connections = tuple(self._connections)
+            workers = tuple(self._workers)
+        for connection in connections:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        for thread in workers:
+            thread.join()
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -296,7 +378,9 @@ class Server:
         ):
             raise ServerError("revision IPC socket path unavailable")
         try:
-            server = _UnixServer(socket_path, _Handler)
+            server = _UnixServer(
+                socket_path, _Handler, request_timeout=float(request_timeout)
+            )
         except OSError:
             raise ServerError("revision IPC socket unavailable") from None
         try:
@@ -351,6 +435,7 @@ class Server:
         if thread is not None and thread.is_alive():
             self._server.shutdown()
         self._server.server_close()
+        self._server.stop_workers()
         self._receiver.close()
         try:
             current = os.lstat(self._path)

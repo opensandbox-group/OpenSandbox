@@ -152,7 +152,7 @@ func TestSubjectConnectionSampleLivePipe(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "--listen-host", "127.0.0.1", "--listen-port", "0",
-		"--set", "confdir="+dir, "--set", "http2=false", "-s", addon)
+		"--set", "confdir="+dir, "--set", "connection_strategy=lazy", "--set", "http2=false", "-s", addon)
 	cmd.Env = buildMitmdumpChildEnv(os.Environ(), dir, cfg)
 	stdout, err := cmd.StdoutPipe()
 	require.NoError(t, err)

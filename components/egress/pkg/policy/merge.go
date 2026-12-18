@@ -16,13 +16,35 @@ package policy
 
 import (
 	"fmt"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
 )
 
+// CanonicalTargetKey normalizes an egress rule target so semantically identical
+// domains (trailing root dot, case), IP literals (IPv6 compression, mapped v4),
+// and CIDRs (unmasked host bits) compare equal during PATCH merge and DELETE.
+func CanonicalTargetKey(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if ip, err := netip.ParseAddr(trimmed); err == nil && ip.Zone() == "" {
+		return ip.Unmap().String()
+	}
+	if pfx, err := netip.ParsePrefix(trimmed); err == nil && pfx.Addr().Zone() == "" {
+		masked := pfx.Masked()
+		if masked.Addr().Is4In6() {
+			return netip.PrefixFrom(masked.Addr().Unmap(), masked.Bits()-96).String()
+		}
+		return masked.String()
+	}
+	return strings.TrimSuffix(strings.ToLower(trimmed), ".")
+}
+
 func ruleScopeKey(r EgressRule) string {
-	target := strings.ToLower(strings.TrimSpace(r.Target))
+	target := CanonicalTargetKey(r.Target)
 	if len(r.Ports) == 0 {
 		return target
 	}
@@ -75,23 +97,24 @@ func ValidatePatchRules(rules []EgressRule) ([]EgressRule, error) {
 }
 
 // MergeRules applies sidecar/server PATCH merge semantics onto base:
-//   - Incoming rules replace every existing rule sharing the same
-//     (case-insensitive target, sorted ports) scope at the first match's slot.
+//   - Incoming rules are prepended ahead of existing rules (incoming priority,
+//     matching specs/egress-api.yaml and sidecar mergeEgressRules) and evict
+//     every existing rule sharing the same (canonical target, sorted ports) scope.
 //   - Within one patch payload, the first rule for a scope wins.
-//   - Existing rules for other scopes remain untouched (duplicates included),
-//     and base.DefaultAction is preserved.
+//   - Existing rules for other scopes remain in their original relative order
+//     (untouched duplicates included), and base.DefaultAction is preserved.
 func MergeRules(base *NetworkPolicy, rules []EgressRule) (*NetworkPolicy, error) {
 	normalizedIncoming, err := ValidatePatchRules(rules)
 	if err != nil {
 		return nil, err
 	}
-	incoming := make(map[string]EgressRule, len(normalizedIncoming))
-	incomingOrder := make([]string, 0, len(normalizedIncoming))
+	patched := make(map[string]struct{}, len(normalizedIncoming))
+	dedupedIncoming := make([]EgressRule, 0, len(normalizedIncoming))
 	for _, r := range normalizedIncoming {
 		key := ruleScopeKey(r)
-		if _, exists := incoming[key]; !exists {
-			incoming[key] = r
-			incomingOrder = append(incomingOrder, key)
+		if _, exists := patched[key]; !exists {
+			patched[key] = struct{}{}
+			dedupedIncoming = append(dedupedIncoming, cloneRule(r))
 		}
 	}
 
@@ -104,23 +127,11 @@ func MergeRules(base *NetworkPolicy, rules []EgressRule) (*NetworkPolicy, error)
 		baseRules = base.Egress
 	}
 
-	merged := make([]EgressRule, 0, len(baseRules)+len(incomingOrder))
-	replaced := make(map[string]bool, len(incomingOrder))
+	merged := make([]EgressRule, 0, len(dedupedIncoming)+len(baseRules))
+	merged = append(merged, dedupedIncoming...)
 	for _, r := range baseRules {
-		key := ruleScopeKey(r)
-		inc, ok := incoming[key]
-		if !ok {
+		if _, replaced := patched[ruleScopeKey(r)]; !replaced {
 			merged = append(merged, cloneRule(r))
-			continue
-		}
-		if !replaced[key] {
-			merged = append(merged, cloneRule(inc))
-			replaced[key] = true
-		}
-	}
-	for _, key := range incomingOrder {
-		if !replaced[key] {
-			merged = append(merged, cloneRule(incoming[key]))
 		}
 	}
 
@@ -140,7 +151,7 @@ func MergeRules(base *NetworkPolicy, rules []EgressRule) (*NetworkPolicy, error)
 func DeleteRuleTargets(base *NetworkPolicy, targets []string) (*NetworkPolicy, error) {
 	removed := make(map[string]struct{}, len(targets))
 	for _, t := range targets {
-		removed[strings.ToLower(strings.TrimSpace(t))] = struct{}{}
+		removed[CanonicalTargetKey(t)] = struct{}{}
 	}
 	defaultAction := ActionDeny
 	var baseRules []EgressRule
@@ -152,7 +163,7 @@ func DeleteRuleTargets(base *NetworkPolicy, targets []string) (*NetworkPolicy, e
 	}
 	kept := make([]EgressRule, 0, len(baseRules))
 	for _, r := range baseRules {
-		if _, drop := removed[strings.ToLower(strings.TrimSpace(r.Target))]; !drop {
+		if _, drop := removed[CanonicalTargetKey(r.Target)]; !drop {
 			kept = append(kept, cloneRule(r))
 		}
 	}

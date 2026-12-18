@@ -831,16 +831,10 @@ func (d *fastSandboxSubjectDrain) run(ctx context.Context, s *fastSandboxPolicyS
 			s.mu.Lock()
 			if d.current == epoch {
 				_, registered := d.fences[intent.subj]
+				_, hasReg := d.registrations[intent.subj]
 				// Rebind can still be between old Unload and new publication.
 				// Its token and queued Register also reserve the counter.
-				registered = registered || s.rebinds[intent.subj] != nil
-				for entry := d.queue.fifo.Front(); entry != nil; entry = entry.Next() {
-					queued := entry.Value.(*fastSandboxSubjectIntent)
-					if queued.subj == intent.subj && !queued.unload && queued.snapshot == nil && (queued.epoch == nil || queued.epoch == epoch) {
-						registered = true
-						break
-					}
-				}
+				registered = registered || hasReg || s.rebinds[intent.subj] != nil
 				if !registered {
 					delete(epochs, intent.subj)
 				}

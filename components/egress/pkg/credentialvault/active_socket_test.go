@@ -190,3 +190,16 @@ func httpPostUnix(t *testing.T, socketPath, target, contentType, body string) (*
 	require.NoError(t, err)
 	return resp, string(raw)
 }
+
+func TestAuthorizeActiveSocketPeer(t *testing.T) {
+	// Non-Linux or unconfigured GID (<0) stays permissive for cross-platform unit tests.
+	require.True(t, authorizeActiveSocketPeer(activeSocketPeer{}, 10042, 0, false))
+	require.True(t, authorizeActiveSocketPeer(activeSocketPeer{}, -1, 0, true))
+
+	// On Linux with configured mitmproxy GID: allow only mitmproxy GID or egress owner UID with a valid PID.
+	require.True(t, authorizeActiveSocketPeer(activeSocketPeer{pid: 123, uid: 10042, gid: 10042, known: true}, 10042, 0, true))
+	require.True(t, authorizeActiveSocketPeer(activeSocketPeer{pid: 456, uid: 0, gid: 0, known: true}, 10042, 0, true))
+	require.False(t, authorizeActiveSocketPeer(activeSocketPeer{pid: 789, uid: 1000, gid: 1000, known: true}, 10042, 0, true))
+	require.False(t, authorizeActiveSocketPeer(activeSocketPeer{pid: 0, uid: 10042, gid: 10042, known: true}, 10042, 0, true))
+	require.False(t, authorizeActiveSocketPeer(activeSocketPeer{pid: 123, uid: 10042, gid: 10042, known: false}, 10042, 0, true))
+}

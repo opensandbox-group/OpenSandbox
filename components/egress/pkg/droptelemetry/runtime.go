@@ -15,6 +15,7 @@
 package droptelemetry
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/log"
@@ -49,12 +51,16 @@ var errCounterTableMissing = errors.New("drop counter table is absent")
 func New(c Config, table string) *Runtime {
 	r := &Runtime{config: c, enabled: c.Mode != Off && c.Mode != "", table: table, last: make(map[string]uint64), record: func(reason Reason, n uint64) { telemetry.RecordBlockedPackets(string(reason), n) }}
 	r.read = func(ctx context.Context) (map[string]uint64, error) {
-		out, e := exec.CommandContext(ctx, "nft", "-j", "list", "counters", "table", "inet", table).CombinedOutput()
+		cmd := exec.CommandContext(ctx, "nft", "-j", "list", "counters", "table", "inet", table)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, e := cmd.Output()
 		if e != nil {
-			if strings.Contains(string(out), "No such file or directory") {
+			combined := stderr.String() + " " + string(out)
+			if strings.Contains(combined, "No such file or directory") {
 				return nil, errCounterTableMissing
 			}
-			return nil, fmt.Errorf("read drop counters: %w: %s", e, out)
+			return nil, fmt.Errorf("read drop counters: %w: %s", e, strings.TrimSpace(combined))
 		}
 		return ParseCounters(out)
 	}
@@ -182,17 +188,13 @@ func (r *Runtime) Start(ctx context.Context, run Runner, bind Binder, onPacket f
 		return func() {}
 	}
 	stop := func() {}
-	stopped := false
-	samplingReady := false
+	stopCh := make(chan struct{})
+	var stopped atomic.Bool
+	var samplingReady atomic.Bool
 	if cfg.Mode == Sample {
 		closeNF, err := bind(ctx, cfg, func(p Packet) {
-			r.mu.Lock()
-			active := samplingReady && !stopped && r.config.Mode == Sample && ctx.Err() == nil
-			if active {
+			if samplingReady.Load() && !stopped.Load() && ctx.Err() == nil {
 				telemetry.SetDropSampler(true, "")
-			}
-			r.mu.Unlock()
-			if active {
 				onPacket(p)
 			}
 		}, func(err error) {
@@ -217,9 +219,7 @@ func (r *Runtime) Start(ctx context.Context, run Runner, bind Binder, onPacket f
 			telemetry.SetDropSampler(false, cause)
 			log.Warnf("drop telemetry: sampling disabled (cause=%s): %v", cause, err)
 		} else {
-			r.mu.Lock()
-			samplingReady = true
-			r.mu.Unlock()
+			samplingReady.Store(true)
 			stop = closeNF
 			telemetry.SetDropSampler(true, "")
 		}
@@ -231,15 +231,17 @@ func (r *Runtime) Start(ctx context.Context, run Runner, bind Binder, onPacket f
 		defer ticker.Stop()
 		for {
 			select {
+			case <-stopCh:
+				return
 			case <-ctx.Done():
-				r.mu.Lock()
-				if !stopped {
-					stopped = true
+				if stopped.CompareAndSwap(false, true) {
 					telemetry.SetDropSampler(false, "disabled")
 				}
-				r.mu.Unlock()
 				return
 			case <-ticker.C:
+				if stopped.Load() {
+					return
+				}
 				pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				r.Poll(pollCtx)
 				cancel()
@@ -247,10 +249,10 @@ func (r *Runtime) Start(ctx context.Context, run Runner, bind Binder, onPacket f
 		}
 	})
 	return sync.OnceFunc(func() {
-		r.mu.Lock()
-		stopped = true
-		telemetry.SetDropSampler(false, "disabled")
-		r.mu.Unlock()
+		if stopped.CompareAndSwap(false, true) {
+			telemetry.SetDropSampler(false, "disabled")
+		}
+		close(stopCh)
 		if stop != nil {
 			stop()
 		}

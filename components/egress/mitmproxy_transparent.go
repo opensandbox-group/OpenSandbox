@@ -69,7 +69,7 @@ func (m *mitmTransparent) publishRunning(
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.stopping || (m.revisionOwner != nil && m.revisionOwner.server != nil) ||
-		(m.subjectOwner != nil && (m.launchExited || m.launchGen != gen)) {
+		(m.launchGen != 0 && (m.launchExited || m.launchGen != gen)) {
 		return false
 	}
 	m.running = r
@@ -386,7 +386,7 @@ func startMitmproxyTransparentIfEnabled(
 		return nil, nil
 	}
 
-	mpPort := constants.EnvIntOrDefault(constants.EnvMitmproxyPort, constants.DefaultMitmproxyPort)
+	mpPort := constants.EnvIntRange(constants.EnvMitmproxyPort, constants.DefaultMitmproxyPort, 1, 65535)
 	mpUID, _, mpHome, err := mitmproxy.LookupUser(mitmproxy.RunAsUser)
 	if err != nil {
 		return nil, fmt.Errorf("lookup user %q: %w (ensure this user exists in the image)", mitmproxy.RunAsUser, err)

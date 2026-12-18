@@ -548,6 +548,15 @@ func (s *fastSandboxPolicyServer) clearVaultDegradedLocked(subj subject.Subject)
 	}
 }
 
+// resetV1VaultFileMetaLocked clears cached v1 file metadata when DELETE unlinks
+// the persisted v1 vault file.
+func (s *fastSandboxPolicyServer) resetV1VaultFileMetaLocked(subj subject.Subject) {
+	if e, ok := s.vaults[subj]; ok && e.fileMeta.version < credentialvault.VaultFileVersion2 {
+		e.fileMeta = vaultFileMetadata{}
+		s.setSubjectVaultEntryLocked(subj, e)
+	}
+}
+
 // degradedVaultUIDs lists the subjects with a degraded vault, as raw sandbox
 // UIDs, sorted for stable surfacing.
 func (s *fastSandboxPolicyServer) degradedVaultUIDs() []string {

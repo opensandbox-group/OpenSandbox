@@ -28,6 +28,7 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/nftables"
 	"github.com/alibaba/opensandbox/egress/pkg/nftnetlink"
+	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 	"github.com/alibaba/opensandbox/egress/pkg/telemetry"
 	"github.com/alibaba/opensandbox/internal/safego"
@@ -60,8 +61,114 @@ type conntrackEntry struct {
 // set of IPs whose redelivery to the sandbox layer is still owed.
 type refreshState struct {
 	dyn     map[netip.Addr]time.Time
+	domains map[string]map[netip.Addr]time.Time
 	prev    map[netip.Addr]struct{}
 	pending map[netip.Addr]struct{}
+}
+
+func normalizeLeaseDomain(domain string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+}
+
+func (st *refreshState) hasRevokedDomains(pol *policy.NetworkPolicy) bool {
+	if st == nil || len(st.domains) == 0 {
+		return false
+	}
+	for domain := range st.domains {
+		if pol == nil || pol.Evaluate(domain) != policy.ActionAllow {
+			return true
+		}
+	}
+	return false
+}
+
+// survivingLeases returns unexpired leases owned by at least one domain still
+// permitted under pol, preserving each surviving IP's remaining TTL without
+// re-adding a fresh grace window.
+func (st *refreshState) survivingLeases(pol *policy.NetworkPolicy, now time.Time) []clampedResolvedIP {
+	if st == nil || pol == nil || len(st.domains) == 0 {
+		return nil
+	}
+	bestExpiry := make(map[netip.Addr]time.Time)
+	for domain, addrs := range st.domains {
+		if pol.Evaluate(domain) != policy.ActionAllow {
+			continue
+		}
+		for addr, exp := range addrs {
+			if !exp.After(now) {
+				continue
+			}
+			addr = addr.Unmap()
+			if !addr.IsValid() {
+				continue
+			}
+			if prev, exists := bestExpiry[addr]; !exists || exp.After(prev) {
+				bestExpiry[addr] = exp
+			}
+		}
+	}
+	if len(bestExpiry) == 0 {
+		return nil
+	}
+	out := make([]clampedResolvedIP, 0, len(bestExpiry))
+	for addr, exp := range bestExpiry {
+		seconds := int((exp.Sub(now) + time.Second - 1) / time.Second)
+		if seconds < 1 {
+			seconds = 1
+		}
+		out = append(out, clampedResolvedIP{addr: addr, ttl: time.Duration(seconds) * time.Second})
+	}
+	return out
+}
+
+// pruneForPolicy drops revoked or expired domain records and derives dynamic IP
+// expiries solely from surviving allowed domains under pol.
+func (st *refreshState) pruneForPolicy(pol *policy.NetworkPolicy, now time.Time) {
+	if st == nil || len(st.domains) == 0 {
+		return
+	}
+	nextDyn := make(map[netip.Addr]time.Time, len(st.dyn))
+	for domain, addrs := range st.domains {
+		if pol == nil || pol.Evaluate(domain) != policy.ActionAllow {
+			delete(st.domains, domain)
+			continue
+		}
+		for addr, exp := range addrs {
+			if !exp.After(now) {
+				delete(addrs, addr)
+				continue
+			}
+			if prev, exists := nextDyn[addr]; !exists || exp.After(prev) {
+				nextDyn[addr] = exp
+			}
+		}
+		if len(addrs) == 0 {
+			delete(st.domains, domain)
+		}
+	}
+	for addr := range st.prev {
+		if _, kept := nextDyn[addr]; !kept {
+			delete(st.prev, addr)
+		}
+	}
+	for addr := range st.pending {
+		if _, kept := nextDyn[addr]; !kept {
+			delete(st.pending, addr)
+		}
+	}
+	st.dyn = nextDyn
+}
+
+func (st *refreshState) addrAuthorizedByPolicy(addr netip.Addr, pol *policy.NetworkPolicy) bool {
+	if pol == nil || len(st.domains) == 0 {
+		return true
+	}
+	for domain, addrs := range st.domains {
+		if _, ok := addrs[addr]; ok && pol.Evaluate(domain) == policy.ActionAllow {
+			return true
+		}
+	}
+	return false
 }
 
 // readConntrack streams the Pod netns conntrack table and returns only active
@@ -389,9 +496,9 @@ func (a *Applier) runOneRefreshChunk(
 			*idx++
 			continue
 		}
-		planned := st.computePlan(activeBySubject[s], now)
+		planned := st.computePlanForPolicy(activeBySubject[s], now, inst.pol)
 		if len(planned.ips) == 0 {
-			st.applyPlan(planned, now)
+			st.applyPlanForPolicy(planned, now, inst.pol)
 			*idx++
 			continue
 		}
@@ -410,7 +517,7 @@ func (a *Applier) runOneRefreshChunk(
 		if fragCompiled {
 			batchBytes += fragBytes
 		}
-		st.applyPlan(planned, now)
+		st.applyPlanForPolicy(planned, now, inst.pol)
 		chunkPlans = append(chunkPlans, subjectRefreshPlan{refreshCandidate: candidate, ips: planned.ips})
 		b.WriteString(frag)
 		*idx++
@@ -514,8 +621,16 @@ type computedRefreshPlan struct {
 // computePlan derives the refresh actions for one subject without mutating st,
 // allowing chunked callers to defer a subject to the next batch cleanly.
 func (st *refreshState) computePlan(active map[netip.Addr]struct{}, now time.Time) computedRefreshPlan {
+	return st.computePlanForPolicy(active, now, nil)
+}
+
+func (st *refreshState) computePlanForPolicy(active map[netip.Addr]struct{}, now time.Time, pol *policy.NetworkPolicy) computedRefreshPlan {
 	var expired []netip.Addr
 	for addr, expiresAt := range st.dyn {
+		if !st.addrAuthorizedByPolicy(addr, pol) {
+			expired = append(expired, addr)
+			continue
+		}
 		if expiresAt.After(now) {
 			continue
 		}
@@ -531,7 +646,7 @@ func (st *refreshState) computePlan(active map[netip.Addr]struct{}, now time.Tim
 	current := make(map[netip.Addr]struct{}, len(active))
 	refresh := make(map[netip.Addr]struct{})
 	for addr := range active {
-		if _, ok := st.dyn[addr]; ok {
+		if _, ok := st.dyn[addr]; ok && st.addrAuthorizedByPolicy(addr, pol) {
 			current[addr] = struct{}{}
 			refresh[addr] = struct{}{}
 		}
@@ -542,13 +657,15 @@ func (st *refreshState) computePlan(active map[netip.Addr]struct{}, now time.Tim
 		if _, stillActive := current[addr]; stillActive {
 			continue
 		}
-		if _, known := st.dyn[addr]; known {
+		if _, known := st.dyn[addr]; known && st.addrAuthorizedByPolicy(addr, pol) {
 			refresh[addr] = struct{}{}
 		}
 	}
-	// Pending redelivery: owed regardless of conntrack activity.
+	// Pending redelivery: owed regardless of conntrack activity if still authorized.
 	for addr := range st.pending {
-		refresh[addr] = struct{}{}
+		if st.addrAuthorizedByPolicy(addr, pol) {
+			refresh[addr] = struct{}{}
+		}
 	}
 
 	ips := make([]nftables.ResolvedIP, 0, len(refresh))
@@ -559,15 +676,34 @@ func (st *refreshState) computePlan(active map[netip.Addr]struct{}, now time.Tim
 }
 
 func (st *refreshState) applyPlan(p computedRefreshPlan, now time.Time) {
+	st.applyPlanForPolicy(p, now, nil)
+}
+
+func (st *refreshState) applyPlanForPolicy(p computedRefreshPlan, now time.Time, pol *policy.NetworkPolicy) {
 	if st.dyn == nil {
 		st.dyn = make(map[netip.Addr]time.Time)
 	}
+	if pol != nil && st.hasRevokedDomains(pol) {
+		st.pruneForPolicy(pol, now)
+	}
 	for _, addr := range p.expired {
 		delete(st.dyn, addr)
+		delete(st.pending, addr)
+		for domain, addrs := range st.domains {
+			delete(addrs, addr)
+			if len(addrs) == 0 {
+				delete(st.domains, domain)
+			}
+		}
 	}
 	expiry := now.Add(time.Duration(dynSetTimeoutS) * time.Second)
 	for _, r := range p.ips {
 		st.dyn[r.Addr] = expiry
+		for domain, addrs := range st.domains {
+			if _, ok := addrs[r.Addr]; ok && (pol == nil || pol.Evaluate(domain) == policy.ActionAllow) {
+				addrs[r.Addr] = expiry
+			}
+		}
 	}
 	st.prev = p.current
 }

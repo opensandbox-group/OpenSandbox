@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -98,4 +99,36 @@ func TestRuntimeQuarantineShutdownNeverDeletesEnforcement(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSidecarShutdownAlwaysRetainsKernelEnforcement(t *testing.T) {
+	dir := t.TempDir()
+	commands := filepath.Join(dir, "commands")
+	for _, name := range []string{"nft", "iptables", "ip6tables"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\necho called >> '"+commands+"'\n"), 0o700))
+	}
+	t.Setenv("PATH", dir)
+
+	n := &quarantineCleanupNft{}
+	s := &policyServer{} // non-experimental sidecar: s.quarantine == nil
+	m := &mitmTransparent{port: 18081, uid: 10042, dports: "80,443"}
+	exempt := []netip.Addr{netip.MustParseAddr("10.0.0.53")}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		waitForShutdown(ctx, &dnsproxy.Proxy{}, nil, exempt, n, m, nil, s)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown blocked")
+	}
+
+	require.False(t, n.removed, "non-experimental sidecar shutdown must retain nftables enforcement")
+	_, err := os.Stat(commands)
+	require.True(t, os.IsNotExist(err), "non-experimental sidecar shutdown must retain DNS and transparent MITM redirects")
 }

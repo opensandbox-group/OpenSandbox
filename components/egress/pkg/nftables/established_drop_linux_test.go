@@ -76,8 +76,8 @@ func TestNftEstablishedDropKernelRuleOrder(t *testing.T) {
 		return -1
 	}
 
-	denyDrop := index("ip daddr 198.51.100.7 ct state established,related drop")
-	removedDrop := index("ip daddr 203.0.113.10 ct state established,related drop")
+	denyDrop := index("ip daddr 198.51.100.7 ct direction original ct state established,related drop")
+	removedDrop := index("ip daddr 203.0.113.10 ct direction original ct state established,related drop")
 	dynAccept := index("ip daddr @dyn_allow_v4 ct state established,related accept")
 	staticAccept := index("ip daddr @allow_v4 ct state established,related accept")
 	blanket := index("ct state established,related accept")
