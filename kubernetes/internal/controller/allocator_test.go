@@ -23,10 +23,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/algorithm"
@@ -526,6 +528,48 @@ func TestSyncSandboxReleased_SetFailed(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestScheduleIsolatesMalformedRelease(t *testing.T) {
+	ctx := context.Background()
+	pool := recycleGuardTestPool(sandboxv1alpha1.RecycleTypeNoop)
+	held := recycleGuardTestPod(t, pool, "held")
+	free := recycleGuardTestPod(t, pool, "free")
+	affected := terminatingPoolSandbox("affected", pool.Name, nil)
+	affected.Spec.Replicas = ptr.To(int32(3))
+	affected.Annotations = map[string]string{
+		annoAllocStatusKey:   `{"pods":["held","free"]}`,
+		annoAllocReleasedKey: `{"pods":["free"]}`,
+		annoAllocReleaseKey:  `{"pods":["held",42]}`,
+	}
+	healthy := terminatingPoolSandbox("healthy", pool.Name, nil)
+	healthy.Spec.Replicas = ptr.To(int32(1))
+	r := newRecycleGuardTestReconciler(pool, affected, healthy, held, free)
+	spec := &allocSpec{
+		Pool:      pool,
+		Pods:      []*corev1.Pod{held, free},
+		Sandboxes: []*sandboxv1alpha1.BatchSandbox{affected, healthy},
+	}
+	action, err := r.Allocator.Schedule(ctx, spec)
+	require.NoError(t, err)
+	require.Equal(t, map[string][]string{healthy.Name: {free.Name}}, action.ToAllocate)
+	require.Empty(t, action.ToRelease)
+	require.Zero(t, action.PodSupplement)
+
+	for _, key := range []string{annoAllocStatusKey, annoAllocReleasedKey} {
+		corrupt := affected.DeepCopy()
+		corrupt.Annotations[key] = "{"
+		_, err := r.Allocator.Schedule(ctx, &allocSpec{
+			Pool: pool, Pods: spec.Pods, Sandboxes: []*sandboxv1alpha1.BatchSandbox{corrupt, healthy},
+		})
+		require.Error(t, err, "corrupt %s must still block scheduling", key)
+	}
+
+	// A missing reservation would let the healthy sandbox acquire the held Pod.
+	r.Allocator.ReleasePodsAllocation(ctx, pool.Namespace, pool.Name, []string{held.Name})
+	action, err = r.Allocator.Schedule(ctx, spec)
+	require.Error(t, err)
+	require.Nil(t, action)
+}
+
 func TestTerminatingTaskAllocationHandoff(t *testing.T) {
 	now := metav1.Now()
 	replicas := int32(5)
@@ -554,7 +598,7 @@ func TestTerminatingTaskAllocationHandoff(t *testing.T) {
 			}
 			c := fake.NewClientBuilder().WithScheme(testscheme).Build()
 			allocator := NewDefaultAllocator(c, c).(*defaultAllocator)
-			request, err := allocator.getSandboxRequest(context.Background(), sandbox)
+			request, err := allocator.getSandboxRequest(context.Background(), sandbox, nil)
 			if !assert.NoError(t, err) {
 				return
 			}

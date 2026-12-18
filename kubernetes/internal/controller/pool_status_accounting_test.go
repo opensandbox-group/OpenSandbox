@@ -135,13 +135,14 @@ func TestPoolScheduleFailurePreservesLastKnownStatus(t *testing.T) {
 			pool.Status.Revision = pod.Labels[labelPoolRevision]
 			pool.Status.Total = 1
 			tc.change(pool, pod)
-			sandbox := &sandboxv1alpha1.BatchSandbox{
-				ObjectMeta: metav1.ObjectMeta{Name: "pending", Namespace: pool.Namespace, Annotations: map[string]string{annoAllocReleaseKey: "{"}},
-				Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: pool.Name},
-			}
-			r := newRecycleGuardTestReconciler(pool, sandbox, pod)
-			_, err := r.reconcilePool(ctx, pool, []*sandboxv1alpha1.BatchSandbox{sandbox}, []*corev1.Pod{pod}, 1)
-			require.Error(t, err)
+			r := newRecycleGuardTestReconciler(pool, pod)
+			allocator := NewMockAllocator(gomock.NewController(t))
+			r.Allocator = allocator
+			scheduleErr := errors.New("schedule failed")
+			allocator.EXPECT().GetPoolAllocation(ctx, gomock.Any()).Return(map[string]string{}, nil).AnyTimes()
+			allocator.EXPECT().Schedule(ctx, gomock.Any()).Return(nil, scheduleErr)
+			_, err := r.reconcilePool(ctx, pool, nil, []*corev1.Pod{pod}, 1)
+			require.ErrorIs(t, err, scheduleErr)
 			latest := &sandboxv1alpha1.Pool{}
 			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pool), latest))
 			require.Equal(t, pool.Status, latest.Status)
