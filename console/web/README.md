@@ -47,3 +47,17 @@ Output in `dist/`; serve via nginx or ingress (same origin as BFF recommended).
 | `/admin/sandboxes` | Admin global list |
 | `/snapshots`, `/pools`, `/diagnostics` | Admin / ops |
 | `/platform/*` | Health, version, K8s (when RBAC enabled) |
+
+## Pause and resume regression checks
+
+From `console/web`, use a Python virtual environment to run the built page against a mocked BFF. The script intercepts all browser requests and advances Chromium's clock for polling and timeouts. No cluster, tenant key or running server is needed.
+
+```bash
+npm ci
+npm run build
+python -m pip install playwright==1.62.0
+python -m playwright install chromium
+python tests/pause_resume.py -v
+```
+
+To use an existing Chromium installation, set `CHROMIUM_PATH` to its executable path and skip the browser installation step.
