@@ -7261,6 +7261,48 @@ async def test_create_sandbox_cleans_up_after_egress_sidecar_start_failure(
     client.api.remove_volume.assert_called_once_with(runtime_volume)
 
 
+@pytest.mark.parametrize("remove_fails", [False, True])
+@pytest.mark.asyncio
+async def test_create_sandbox_rolls_back_when_expiration_timer_fails_to_start(
+    egress_port_retry_sandbox, egress_port_binding_sets, remove_fails
+):
+    service, request, client = egress_port_retry_sandbox
+    request = request.model_copy(update={"timeout": 60})
+    bindings = egress_port_binding_sets[0]
+    sandbox_id = "timer-failure"
+    main = _mock_container(sandbox_id)
+    sidecar = MagicMock(id="sidecar")
+    client.api.create_container.return_value = {"Id": "main"}
+    client.containers.get.return_value = main
+    client.containers.list.return_value = [sidecar]
+    if remove_fails:
+        main.remove.side_effect = DockerException("container removal failed")
+
+    timer_error = RuntimeError("can't start new thread")
+    with (
+        patch.object(service, "generate_sandbox_id", return_value=sandbox_id),
+        patch.object(docker_service, "allocate_port_bindings", return_value=bindings),
+        patch.object(docker_service, "release_port_bindings") as release,
+        patch.object(service, "_start_egress_sidecar", return_value=sidecar),
+        patch.object(threading.Timer, "start", side_effect=timer_error),
+        pytest.raises(RuntimeError) as exc,
+    ):
+        await service.create_sandbox(request)
+
+    assert exc.value is timer_error
+    main.start.assert_called_once_with()
+    main.remove.assert_called_once_with(force=True)
+    release.assert_called_once_with(bindings)
+    assert sandbox_id not in service._expiration_timers
+    assert sandbox_id not in service._sandbox_expirations
+    if remove_fails:
+        sidecar.remove.assert_not_called()
+        client.api.remove_volume.assert_not_called()
+    else:
+        sidecar.remove.assert_called_once_with(force=True)
+        client.api.remove_volume.assert_called_once_with(f"opensandbox-runtime-{sandbox_id}")
+
+
 @pytest.mark.parametrize("failed_operation", [None, "kill", "remove"])
 def test_delete_preserves_dependencies_until_application_removal(tmp_path, failed_operation):
     docker_client = MagicMock()
