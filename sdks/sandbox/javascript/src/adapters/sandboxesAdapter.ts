@@ -345,6 +345,8 @@ export class SandboxesAdapter implements Sandboxes {
     const { error, response } = await this.client.POST("/sandboxes/{sandboxId}/resume", {
       params: { path: { sandboxId } },
       ...(timeoutSeconds === undefined ? {} : { body: { timeout: timeoutSeconds } }),
+      // A 202 acknowledgement can be empty even without Content-Length.
+      parseAs: "text",
       signal,
     });
     throwOnOpenApiFetchError({ error, response }, "Resume sandbox failed");

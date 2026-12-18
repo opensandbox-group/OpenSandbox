@@ -250,3 +250,38 @@ for (const [name, makeResponse] of [
     });
   });
 }
+
+for (const timeout of [undefined, 60]) {
+  test(`resume accepts an empty 202 without Content-Length (timeout=${timeout})`, async () => {
+    const requests = [];
+    const adapter = new SandboxesAdapter(createLifecycleClient({
+      baseUrl: "http://sandbox.test/v1",
+      fetch: async (request) => {
+        requests.push(await request.text());
+        return new Response("", { status: 202 });
+      },
+    }));
+
+    await adapter.resumeSandbox("fsb-test", undefined, timeout);
+    assert.deepEqual(requests, [timeout === undefined ? "" : '{"timeout":60}']);
+  });
+}
+
+test("resume preserves a structured rejection without Content-Length", async () => {
+  const error = { code: "INVALID_PARAMETER", message: "Resume timeout is too large." };
+  const adapter = new SandboxesAdapter(createLifecycleClient({
+    baseUrl: "http://sandbox.test/v1",
+    fetch: async () => new Response(JSON.stringify(error), {
+      status: 400,
+      headers: { "Content-Type": "application/json", "X-Request-ID": "resume-1" },
+    }),
+  }));
+
+  await assert.rejects(adapter.resumeSandbox("fsb-test", undefined, 60), (err) => {
+    assert.ok(err instanceof SandboxApiException);
+    assert.equal(err.statusCode, 400);
+    assert.equal(err.error.code, error.code);
+    assert.equal(err.requestId, "resume-1");
+    return true;
+  });
+});
