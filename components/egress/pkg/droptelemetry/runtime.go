@@ -144,9 +144,14 @@ func (r *Runtime) BeginReplacement(ctx context.Context) (context.Context, func()
 	return context.WithValue(ctx, replacementContextKey{}, r), sync.OnceFunc(r.mu.Unlock)
 }
 
+// Enabled reports whether drop counter or packet-sample instrumentation is active.
+func (r *Runtime) Enabled() bool {
+	return r != nil && r.enabled
+}
+
 // Replacement callers must acquire BeginReplacement before rendering their script.
 func (r *Runtime) Wrap(run Runner, reasonFor func(string) Reason) Runner {
-	if r == nil || !r.enabled {
+	if !r.Enabled() {
 		return run
 	}
 	return func(ctx context.Context, script string) ([]byte, error) {

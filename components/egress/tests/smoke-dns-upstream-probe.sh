@@ -29,7 +29,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 
-IMG="opensandbox/egress:local"
+IMG="${IMG:-opensandbox/egress:local}"
 containerName="egress-smoke-dns-upstream-probe"
 POLICY_PORT=18080
 # Overwritten each run; inspect locally after failure (removed on clean pass).
@@ -46,8 +46,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-info "Building image ${IMG}"
-docker build -t "${IMG}" -f "${REPO_ROOT}/components/egress/Dockerfile" "${REPO_ROOT}"
+if [ "${SKIP_BUILD:-0}" != "1" ]; then
+  info "Building image ${IMG}"
+  docker build -t "${IMG}" -f "${REPO_ROOT}/components/egress/Dockerfile" "${REPO_ROOT}"
+fi
 
 info "Starting ${containerName} (dead upstream 127.0.0.1:${DEAD_PORT} then ${GOOD_DNS}:53)"
 docker run -d --name "${containerName}" \

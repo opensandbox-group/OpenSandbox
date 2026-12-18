@@ -25,7 +25,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"time"
@@ -149,20 +148,15 @@ func fastSandboxActiveSocketPath() string {
 // startFastSandboxActiveSocket starts the subject-aware active vault API on the
 // shared unix socket: one socket, dispatch inside (clientIp -> subject ->
 // vault snapshot). Cleaned up on ctx cancellation.
-func startFastSandboxActiveSocket(ctx context.Context, srv *fastSandboxPolicyServer, credentialBound bool) {
+func startFastSandboxActiveSocket(ctx context.Context, srv *fastSandboxPolicyServer) {
 	_, mitmGID, _, err := mitmproxy.LookupUser(mitmproxy.RunAsUser)
 	if err != nil {
 		log.Fatalf("lookup credential proxy user %q: %v (ensure this user exists in the image)", mitmproxy.RunAsUser, err)
 	}
-	var origins http.Handler
-	if credentialBound {
-		origins = srv.httpOriginHandler()
-	}
 	socketPath := fastSandboxActiveSocketPath()
-	activeSrv, cleanup, err := credentialvault.StartFastSandboxActiveSocketServer(
+	activeSrv, cleanup, err := credentialvault.StartActiveSocketServerRequestAware(
 		srv.handleCredentialVaultActive,
 		credentialvault.NewFastSandboxResolveHandler(srv.resolveVaultAccess),
-		origins,
 		socketPath, int(mitmGID))
 	if err != nil {
 		log.Fatalf("credential vault active socket: %v", err)

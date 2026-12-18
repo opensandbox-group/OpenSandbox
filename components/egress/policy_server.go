@@ -40,7 +40,6 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/egress/pkg/revision"
 	"github.com/alibaba/opensandbox/internal/safego"
-	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 type policyUpdater interface {
@@ -250,8 +249,9 @@ type policyServer struct {
 	maxEgressRules    int        // 0 = unlimited; cap len(Egress) for POST/PATCH
 	mu                sync.Mutex // serializes /policy updates with effective-policy reads and Vault writes
 
-	alwaysLoader     alwaysRulesLoader
-	stopAlwaysReload chan struct{}
+	alwaysLoader         alwaysRulesLoader
+	alwaysReloadInterval time.Duration
+	stopAlwaysReload     chan struct{}
 
 	lastAlwaysFP              uint64
 	lastAlwaysFPSet           bool
@@ -1085,8 +1085,31 @@ func (s *policyServer) commitPolicy(ctx context.Context, w http.ResponseWriter, 
 }
 
 func (s *policyServer) startAlwaysRuleReloadJob() {
+	interval := s.alwaysReloadInterval
+	if interval <= 0 {
+		interval = time.Minute
+	}
 	safego.Go(func() {
-		wait.Until(s.reloadAlwaysRulesJob, time.Minute, s.stopAlwaysReload)
+		select {
+		case <-s.stopAlwaysReload:
+			return
+		default:
+		}
+		s.reloadAlwaysRulesJob()
+		// Reset a sliding timer after each job finishes so pre-check lock/IPC
+		// latency on tick k cannot make tick k+1 arrive slightly before
+		// AlwaysRuleLoader's refreshInterval has elapsed since lastCheck.
+		timer := time.NewTimer(interval)
+		defer timer.Stop()
+		for {
+			select {
+			case <-s.stopAlwaysReload:
+				return
+			case <-timer.C:
+				s.reloadAlwaysRulesJob()
+				timer.Reset(interval)
+			}
+		}
 	})
 }
 

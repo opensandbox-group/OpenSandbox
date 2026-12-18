@@ -272,7 +272,7 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 	// infra name stays resolvable even under a deny-all policy; reachability
 	// remains gated by the uid-scoped nft rule, not by DNS secrecy.
 	if cb := p.infraCallback(host); cb != nil {
-		p.forwardAndReply(w, r, domain, host, false, nil, func(domain string, ips []nftables.ResolvedIP) error {
+		p.forwardAndReply(w, r, domain, host, false, func(domain string, ips []nftables.ResolvedIP) error {
 			cb(domain, ips)
 			return nil
 		})
@@ -281,7 +281,6 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 
 	policyToEval := p.currentPolicy()
 	notifyResolved := p.loadOnResolved()
-	var origins *HTTPOrigins
 	if sel := p.queryPolicySelector; sel != nil {
 		qp, denyReason := sel(requestRemoteAddr(w))
 		if qp == nil {
@@ -301,7 +300,6 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 			return
 		}
 		policyToEval = qp.Policy
-		origins = qp.HTTPOrigins
 		notifyResolved = qp.OnResolved
 		if notifyResolved == nil {
 			notifyResolved = p.loadOnResolved()
@@ -318,14 +316,14 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
-	p.forwardAndReply(w, r, domain, host, policyToEval != nil, origins, notifyResolved)
+	p.forwardAndReply(w, r, domain, host, policyToEval != nil, notifyResolved)
 }
 
 // forwardAndReply resolves r (locally for sandbox.host.local, otherwise upstream)
 // and answers w; a successful answer feeds notify (infra callback or the policy's
 // resolved-IP callback) before the reply is written. Failed policy installation
 // returns SERVFAIL without addresses.
-func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host string, policyEvaluated bool, origins *HTTPOrigins, notify func(string, []nftables.ResolvedIP) error) {
+func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host string, policyEvaluated bool, notify func(string, []nftables.ResolvedIP) error) {
 	// The root's policy key is empty, but its name in a log record is ".".
 	logHost := cmp.Or(host, domain)
 	var resp *dns.Msg
@@ -348,12 +346,6 @@ func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host s
 		}
 		telemetry.RecordDNSForward(elapsed)
 	}
-	var received time.Time
-	if host == sandboxHostLocalDomain {
-		origins = nil
-	} else if origins != nil {
-		received = origins.now()
-	}
 	if err := p.maybeNotifyResolvedWith(domain, resp, notify); err != nil {
 		// The resolver succeeded: do not classify grant installation as an
 		// upstream failure or retry another resolver.
@@ -369,19 +361,7 @@ func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host s
 	if upstreamNetwork(w) == "udp" && r.IsEdns0() == nil {
 		fitClassicUDPReply(resp)
 	}
-	p.writeForwardedReply(w, r, resp, origins, received)
-}
-
-func (p *Proxy) writeForwardedReply(w dns.ResponseWriter, r, resp *dns.Msg, origins *HTTPOrigins, received time.Time) {
-	if origins == nil {
-		p.writeReply(w, r, resp, telemetry.DNSReplyStageAnswer)
-		return
-	}
-	origins.replyMu.Lock()
-	defer origins.replyMu.Unlock()
-	if p.writeReply(w, r, resp, telemetry.DNSReplyStageAnswer) {
-		origins.observe(r, resp, received)
-	}
+	p.writeReply(w, r, resp, telemetry.DNSReplyStageAnswer)
 }
 
 func resolveSandboxHostLocalIP() (netip.Addr, bool) {
@@ -507,10 +487,8 @@ func (p *Proxy) currentPolicy() *policy.NetworkPolicy {
 // callback selected by SetQueryPolicySelector. Installation must succeed before
 // the reply is sent. OnResolved may be nil; the proxy then uses its global callback.
 type QueryPolicy struct {
-	// HTTPOrigins belongs to the exact subject registration and decision chosen at query start.
-	HTTPOrigins *HTTPOrigins
-	Policy      *policy.NetworkPolicy
-	OnResolved  func(domain string, ips []nftables.ResolvedIP) error
+	Policy     *policy.NetworkPolicy
+	OnResolved func(domain string, ips []nftables.ResolvedIP) error
 }
 
 // SetQueryPolicySelector installs the per-query policy dispatch (fast-sandbox

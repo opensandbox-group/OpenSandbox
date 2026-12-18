@@ -37,9 +37,9 @@ type entry struct {
 }
 
 // MemoryRegistry is the in-memory subject registry implementation. The
-// dispatch hot path is two map lookups (source IP, netns path) under a read
-// lock; every mutation is serialized by a single mutex, which is fine at the
-// target density (64 subjects/Pod, point-to-point pushes).
+// dispatch hot path is a single source-IP map lookup under a read lock; every
+// mutation is serialized by a single mutex, which is fine at the target
+// density (64 subjects/Pod, point-to-point pushes).
 //
 // Concurrency contract between deny-first enforcement and policy apply:
 // RegisterAndEnforce runs the deny-first install under the same write lock
@@ -51,7 +51,6 @@ type MemoryRegistry struct {
 	mu          sync.RWMutex
 	bySubject   map[Subject]*entry
 	byIP        map[netip.Addr]Subject
-	byNetns     map[string]Subject
 	alwaysDeny  []policy.EgressRule
 	alwaysAllow []policy.EgressRule
 }
@@ -62,13 +61,10 @@ func NewRegistry(alwaysDeny, alwaysAllow []policy.EgressRule) *MemoryRegistry {
 	return &MemoryRegistry{
 		bySubject:   make(map[Subject]*entry),
 		byIP:        make(map[netip.Addr]Subject),
-		byNetns:     make(map[string]Subject),
 		alwaysDeny:  append([]policy.EgressRule(nil), alwaysDeny...),
 		alwaysAllow: append([]policy.EgressRule(nil), alwaysAllow...),
 	}
 }
-
-var _ Registry = (*MemoryRegistry)(nil)
 
 // Register observes a slot for the subject without running platform hooks.
 // See RegisterAndEnforce for the enforced variant. It cannot take over a held
@@ -155,81 +151,49 @@ func (r *MemoryRegistry) RegisterAndEnforce(s Subject, key SubjectKey, fence Fen
 // touched subject consistent (registered + enforced, or evicted + torn down).
 // Callers hold the write lock.
 func (r *MemoryRegistry) takeoverKey(owner Subject, key SubjectKey, onTakeover func(stale Subject) error) error {
-	var evictees []*entry
-	seen := map[Subject]bool{owner: true}
-	add := func(st Subject) {
-		if seen[st] {
-			return
-		}
-		e, ok := r.bySubject[st]
-		if !ok || e == nil {
-			return
-		}
-		seen[st] = true
-		evictees = append(evictees, e)
+	if !key.SourceIP.IsValid() {
+		return nil
 	}
-	if key.SourceIP.IsValid() {
-		if st, ok := r.byIP[key.SourceIP]; ok {
-			add(st)
-		}
+	st, ok := r.byIP[key.SourceIP]
+	if !ok || st == owner {
+		return nil
 	}
-	if key.NetNSPath != "" {
-		if st, ok := r.byNetns[key.NetNSPath]; ok {
-			add(st)
-		}
-	}
-	if len(evictees) == 0 {
+	e, ok := r.bySubject[st]
+	if !ok || e == nil {
 		return nil
 	}
 	if onTakeover == nil {
 		// Evicting without a teardown callback would orphan the evictee's
 		// kernel enforcement — fail instead.
-		return fmt.Errorf("dispatch key held by %s and no takeover callback: refusing to evict", evictees[0].subject)
+		return fmt.Errorf("dispatch key held by %s and no takeover callback: refusing to evict", e.subject)
 	}
-	evicted := 0
-	for _, e := range evictees {
-		if err := onTakeover(e.subject); err != nil {
-			for _, done := range evictees[:evicted] {
-				r.dropIndex(done)
-				delete(r.bySubject, done.subject)
-			}
-			return fmt.Errorf("stale-subject takeover of %s: %w", e.subject, err)
-		}
-		evicted++
+	if err := onTakeover(e.subject); err != nil {
+		return fmt.Errorf("stale-subject takeover of %s: %w", e.subject, err)
 	}
-	for _, e := range evictees {
-		r.dropIndex(e)
-		delete(r.bySubject, e.subject)
-	}
+	r.dropIndex(e)
+	delete(r.bySubject, e.subject)
 	return nil
 }
 
 func keyEquals(a, b SubjectKey) bool {
-	return a.NetNSPath == b.NetNSPath && a.SourceIP == b.SourceIP &&
-		a.UID == b.UID && a.Cgroup == b.Cgroup
+	return a.SourceIP == b.SourceIP
 }
 
 func newEntry(s Subject, key SubjectKey, fence Fencing) *entry {
 	return &entry{subject: s, key: key, fence: fence, state: StateDenying}
 }
 
-// addIndex registers the dispatch indexes for an entry.
+// addIndex registers the dispatch index for an entry.
 func (r *MemoryRegistry) addIndex(e *entry) {
 	if e.key.SourceIP.IsValid() {
 		r.byIP[e.key.SourceIP] = e.subject
 	}
-	if e.key.NetNSPath != "" {
-		r.byNetns[e.key.NetNSPath] = e.subject
-	}
 }
 
-// dropIndex removes the dispatch indexes for an entry (keeps bySubject).
+// dropIndex removes the dispatch index for an entry (keeps bySubject).
 func (r *MemoryRegistry) dropIndex(e *entry) {
 	if e.key.SourceIP.IsValid() {
 		delete(r.byIP, e.key.SourceIP)
-	}
-	if e.key.NetNSPath != "" {
-		delete(r.byNetns, e.key.NetNSPath)
 	}
 }
 
@@ -266,19 +230,13 @@ func (r *MemoryRegistry) List() []Subject {
 	return out
 }
 
-// Resolve dispatches a hot-path event to its subject. The source IP is the
-// primary key for fast-sandbox; the netns path is the defense-in-depth key.
+// Resolve dispatches a hot-path event to its subject by source IP.
 func (r *MemoryRegistry) Resolve(key SubjectKey) (Subject, bool) {
 	key = normalizeSubjectKey(key)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if key.SourceIP.IsValid() {
 		if s, ok := r.byIP[key.SourceIP]; ok {
-			return s, true
-		}
-	}
-	if key.NetNSPath != "" {
-		if s, ok := r.byNetns[key.NetNSPath]; ok {
 			return s, true
 		}
 	}
