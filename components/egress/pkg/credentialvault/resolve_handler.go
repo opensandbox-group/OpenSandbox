@@ -281,11 +281,14 @@ func (h *ResolveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client, err := h.clientFor(capture.Endpoint)
+	client, cached, err := h.clientFor(capture.Endpoint)
 	if err != nil {
 		log.Warnf("credential resolver client unavailable: %v", err)
 		writeResolveError(w, http.StatusServiceUnavailable, "resolver unavailable")
 		return
+	}
+	if !cached {
+		defer closeIdleResolverClient(client)
 	}
 	resolveCtx, cancelResolve := context.WithTimeout(r.Context(), h.timeout)
 	defer cancelResolve()
@@ -394,6 +397,12 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 	}
 	clients := make([]ResolverClient, len(group.Exchanges))
 	frames := make([]ResolveRequestFrame, len(group.Exchanges))
+	var uncachedClients []ResolverClient
+	defer func() {
+		for _, c := range uncachedClients {
+			closeIdleResolverClient(c)
+		}
+	}()
 	for i, capture := range group.Exchanges {
 		events[i].Credential = capture.Credential
 		frames[i], err = capture.requestFrame(frame)
@@ -401,11 +410,14 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 			writeResolveError(w, http.StatusBadRequest, "request body digest required")
 			return
 		}
-		client, clientErr := h.clientFor(capture.Endpoint)
+		client, cached, clientErr := h.clientFor(capture.Endpoint)
 		if clientErr != nil {
 			log.Warnf("credential resolver client unavailable: %v", clientErr)
 			writeResolveError(w, http.StatusServiceUnavailable, "resolver unavailable")
 			return
+		}
+		if !cached {
+			uncachedClients = append(uncachedClients, client)
 		}
 		clients[i] = client
 	}
@@ -508,25 +520,37 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 }
 
 // maxCachedResolverClients bounds the never-evicted per-endpoint cache; past
-// the cap, clients are rebuilt per request (construction is parse-only). The
-// handler semaphore keeps the process-wide concurrency bound either way.
+// the cap, one-shot clients are built per request and close idle pooled
+// connections on return. The handler semaphore keeps the process-wide
+// concurrency bound either way.
 const maxCachedResolverClients = 64
 
+type idleConnCloser interface {
+	CloseIdleConnections()
+}
+
+func closeIdleResolverClient(client ResolverClient) {
+	if closer, ok := client.(idleConnCloser); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
 // clientFor caches one ResolverClient per endpoint; the env never changes.
-func (h *ResolveHandler) clientFor(endpoint string) (ResolverClient, error) {
+func (h *ResolveHandler) clientFor(endpoint string) (ResolverClient, bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if client, ok := h.clients[endpoint]; ok {
-		return client, nil
+		return client, true, nil
 	}
 	client, err := h.newClient(endpoint)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if len(h.clients) < maxCachedResolverClients {
 		h.clients[endpoint] = client
+		return client, true, nil
 	}
-	return client, nil
+	return client, false, nil
 }
 
 // resolveFailureResponse maps resolver error classes to contract statuses and

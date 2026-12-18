@@ -154,80 +154,6 @@ jobs:
             TestQuarantineFenceKernelTraffic \
             TestQuarantineFenceKernelFaults
 
-      - name: Run real runtime recovery quarantine image regression
-        run: |
-          docker build -f components/egress/Dockerfile \
-            -t opensandbox-egress:quarantine-ci .
-          python components/egress/scripts/test_quarantine_image.py \
-            --image opensandbox-egress:quarantine-ci --artifacts /tmp/quarantine-image-evidence
-
-      - name: Run production CA trust recovery regressions
-        working-directory: components/egress
-        run: |
-          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/mitmproxy-ca.test" ./pkg/mitmproxy
-          docker run --rm --network none --user 65534:65534 \
-            -v "$RUNNER_TEMP/mitmproxy-ca.test:/ca-tests:ro" \
-            -e OPENSANDBOX_TEST_DEBIAN_CA_UPDATER=/usr/sbin/update-ca-certificates \
-            --entrypoint /ca-tests opensandbox-egress:quarantine-ci \
-            -test.run '^TestMitmCApath' -test.v -test.count=1 -test.timeout=90s
-
-      - name: Upload quarantine image evidence
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: quarantine-image-evidence
-          path: /tmp/quarantine-image-evidence
-          if-no-files-found: ignore
-          retention-days: 5
-
-      - name: Run live vault binding image regression
-        run: |
-          docker build -f components/egress/Dockerfile \
-            -t opensandbox-egress:live-vault-ci .
-          python components/egress/scripts/test_live_vault_image.py \
-            --image opensandbox-egress:live-vault-ci --artifacts /tmp/live-vault-image-evidence
-
-      - name: Upload live vault image evidence
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: live-vault-image-evidence
-          path: /tmp/live-vault-image-evidence
-          if-no-files-found: ignore
-          retention-days: 5
-
-      - name: Run exchange sidecar resolver image regression
-        run: |
-          docker build -f components/egress/Dockerfile \
-            -t opensandbox-egress:exchange-sidecar-ci .
-          python components/egress/scripts/test_exchange_sidecar_image.py \
-            --image opensandbox-egress:exchange-sidecar-ci --artifacts /tmp/exchange-sidecar-image-evidence
-
-      - name: Upload exchange sidecar image evidence
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: exchange-sidecar-image-evidence
-          path: /tmp/exchange-sidecar-image-evidence
-          if-no-files-found: ignore
-          retention-days: 5
-
-      - name: Run live exchange sidecar resolver image regression
-        run: |
-          python components/egress/scripts/test_exchange_sidecar_image.py \
-            --profile live \
-            --image opensandbox-egress:exchange-sidecar-ci \
-            --artifacts /tmp/exchange-sidecar-live-image-evidence
-
-      - name: Upload live exchange sidecar image evidence
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: exchange-sidecar-live-image-evidence
-          path: /tmp/exchange-sidecar-live-image-evidence
-          if-no-files-found: ignore
-          retention-days: 5
-
       - name: Run mitmscripts unit and runtime tests
         working-directory: components/egress
         run: |
@@ -369,16 +295,109 @@ jobs:
             test_system_h2.SystemH2Hooks.test_unsupported_interpreter_denies_before_adapter_or_request_admission \
             test_credential_bound_h2_lifecycle.H2RuntimeLifecycleTest.test_actual_system_rejects_unsupported_interpreter_without_retaining_tls
 
+  image-test:
+    needs: changes
+    if: needs.changes.outputs.relevant == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.11'
+          cache-dependency-path: components/egress/go.sum
+
+      - name: Build egress runtime image
+        run: |
+          docker build -f components/egress/Dockerfile \
+            -t opensandbox-egress:ci .
+
+      - name: Run real runtime recovery quarantine image regression
+        run: |
+          python3 components/egress/scripts/test_quarantine_image.py \
+            --image opensandbox-egress:ci --artifacts /tmp/quarantine-image-evidence
+
+      - name: Run production CA trust recovery regressions
+        working-directory: components/egress
+        run: |
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/mitmproxy-ca.test" ./pkg/mitmproxy
+          docker run --rm --network none --user 65534:65534 \
+            -v "$RUNNER_TEMP/mitmproxy-ca.test:/ca-tests:ro" \
+            -e OPENSANDBOX_TEST_DEBIAN_CA_UPDATER=/usr/sbin/update-ca-certificates \
+            --entrypoint /ca-tests opensandbox-egress:ci \
+            -test.run '^TestMitmCApath' -test.v -test.count=1 -test.timeout=90s
+
+      - name: Upload quarantine image evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: quarantine-image-evidence
+          path: /tmp/quarantine-image-evidence
+          if-no-files-found: ignore
+          retention-days: 5
+
+      - name: Run live vault binding image regression
+        run: |
+          python3 components/egress/scripts/test_live_vault_image.py \
+            --image opensandbox-egress:ci --artifacts /tmp/live-vault-image-evidence
+
+      - name: Upload live vault image evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: live-vault-image-evidence
+          path: /tmp/live-vault-image-evidence
+          if-no-files-found: ignore
+          retention-days: 5
+
+      - name: Run exchange sidecar resolver image regression
+        run: |
+          python3 components/egress/scripts/test_exchange_sidecar_image.py \
+            --image opensandbox-egress:ci --artifacts /tmp/exchange-sidecar-image-evidence
+
+      - name: Upload exchange sidecar image evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: exchange-sidecar-image-evidence
+          path: /tmp/exchange-sidecar-image-evidence
+          if-no-files-found: ignore
+          retention-days: 5
+
+      - name: Run live exchange sidecar resolver image regression
+        run: |
+          python3 components/egress/scripts/test_exchange_sidecar_image.py \
+            --profile live \
+            --image opensandbox-egress:ci \
+            --artifacts /tmp/exchange-sidecar-live-image-evidence
+
+      - name: Upload live exchange sidecar image evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: exchange-sidecar-live-image-evidence
+          path: /tmp/exchange-sidecar-live-image-evidence
+          if-no-files-found: ignore
+          retention-days: 5
+
   smoke:
     needs: changes
     if: needs.changes.outputs.relevant == 'true'
     runs-on: self-hosted
+    env:
+      SKIP_BUILD: '1'
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
 
       - name: Clean Docker runner cache
         run: bash scripts/ci-docker-cleanup.sh
+
+      - name: Build local egress image
+        run: docker build -t opensandbox/egress:local -f components/egress/Dockerfile .
 
       - name: Run dns test
         working-directory: components/egress
@@ -469,7 +488,7 @@ jobs:
   required:
     name: Egress CI
     if: always()
-    needs: [changes, test, smoke, fast-sandbox-smoke]
+    needs: [changes, test, image-test, smoke, fast-sandbox-smoke]
     runs-on: ubuntu-latest
     steps:
       - name: Verify required jobs
@@ -477,6 +496,7 @@ jobs:
           RELEVANT: ${{ needs.changes.outputs.relevant }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           TEST_RESULT: ${{ needs.test.result }}
+          IMAGE_TEST_RESULT: ${{ needs.image-test.result }}
           SMOKE_RESULT: ${{ needs.smoke.result }}
           FAST_SANDBOX_SMOKE_RESULT: ${{ needs.fast-sandbox-smoke.result }}
         run: |
@@ -485,7 +505,7 @@ jobs:
             exit 1
           fi
           if [[ "$RELEVANT" == "true" ]]; then
-            [[ "$TEST_RESULT" == "success" && "$SMOKE_RESULT" == "success" && "$FAST_SANDBOX_SMOKE_RESULT" == "success" ]]
+            [[ "$TEST_RESULT" == "success" && "$IMAGE_TEST_RESULT" == "success" && "$SMOKE_RESULT" == "success" && "$FAST_SANDBOX_SMOKE_RESULT" == "success" ]]
           else
-            [[ "$RELEVANT" == "false" && "$TEST_RESULT" == "skipped" && "$SMOKE_RESULT" == "skipped" && "$FAST_SANDBOX_SMOKE_RESULT" == "skipped" ]]
+            [[ "$RELEVANT" == "false" && "$TEST_RESULT" == "skipped" && "$IMAGE_TEST_RESULT" == "skipped" && "$SMOKE_RESULT" == "skipped" && "$FAST_SANDBOX_SMOKE_RESULT" == "skipped" ]]
           fi
