@@ -35,14 +35,21 @@ func registerQuarantineMetrics() error {
 	}
 	meter := otel.Meter("opensandbox/egress")
 	var err error
-	quarantineTotal, err = meter.Int64Counter("egress.quarantine.total")
+	quarantineTotal, err = meter.Int64Counter(
+		"egress.quarantine.total",
+		metric.WithDescription("Sidecar scan-containment quarantine transitions by trigger"),
+	)
 	if err != nil {
 		return err
 	}
-	_, err = meter.Int64ObservableGauge("egress.quarantine.active", metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
-		o.Observe(quarantineActive.Load(), egressMetricOptWith(attribute.String("profile", "sidecar")))
-		return nil
-	}))
+	_, err = meter.Int64ObservableGauge(
+		"egress.quarantine.active",
+		metric.WithDescription("Whether sidecar scan-containment quarantine is currently enforced"),
+		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+			o.Observe(quarantineActive.Load(), egressMetricOptWith(attribute.String("profile", "sidecar")))
+			return nil
+		}),
+	)
 	return err
 }
 
@@ -61,6 +68,10 @@ func RecordQuarantine(trigger string) {
 		trigger = "unknown"
 	}
 	if quarantineTotal != nil {
-		quarantineTotal.Add(context.Background(), 1, metric.WithAttributes(append(append([]attribute.KeyValue(nil), egressSharedAttrs()...), attribute.String("profile", "sidecar"), attribute.String("trigger", trigger))...))
+		shared := egressSharedAttrs()
+		attrs := make([]attribute.KeyValue, 0, len(shared)+2)
+		attrs = append(attrs, shared...)
+		attrs = append(attrs, attribute.String("profile", "sidecar"), attribute.String("trigger", trigger))
+		quarantineTotal.Add(context.Background(), 1, metric.WithAttributes(attrs...))
 	}
 }

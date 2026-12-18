@@ -56,8 +56,9 @@ type credentialCacheKey struct {
 }
 
 type cachedCredentialEntry struct {
-	jwt      string
-	mintedAt time.Time
+	jwt        string
+	mintedAt   time.Time
+	refreshing bool
 }
 
 var _ CredentialProvider = (*resolverCredentialManager)(nil)
@@ -106,7 +107,8 @@ func (m *resolverCredentialManager) Credential(subject, audience string) (string
 		age := now.Sub(entry.mintedAt)
 		if age < credentialSyncRefreshAge {
 			jwt := entry.jwt
-			if age >= CredentialRefreshAge {
+			if age >= CredentialRefreshAge && !entry.refreshing {
+				entry.refreshing = true
 				epoch := m.evictEpoch[subject]
 				m.inflightSubject[subject]++
 				go m.refreshAsync(key, epoch)
@@ -152,11 +154,14 @@ func (m *resolverCredentialManager) refreshAsync(key credentialCacheKey, epoch u
 		}()
 		now := m.now()
 		jwt, err := m.mint(key.subject, key.audience, now)
-		if err != nil {
-			return nil, err
-		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		if err != nil {
+			if entry, ok := m.lru.Peek(key); ok {
+				entry.refreshing = false
+			}
+			return nil, err
+		}
 		if m.evictEpoch[key.subject] == epoch && m.lru.Contains(key) {
 			m.upsertLocked(key, jwt, now)
 		}
@@ -221,6 +226,7 @@ func (m *resolverCredentialManager) Len() int {
 // dial and swaps its memoized manager automatically if the mounted signing key
 // rotates on disk, using cheap stat/inode checks on the hot path.
 type lazyDefaultCredentialProvider struct {
+	loadMu      sync.Mutex
 	mu          sync.Mutex
 	dir         string
 	sandboxID   string
@@ -243,10 +249,10 @@ func sameFileSnapshot(a, b os.FileInfo) bool {
 	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
-func (p *lazyDefaultCredentialProvider) Credential(subject, audience string) (string, error) {
+func (p *lazyDefaultCredentialProvider) managerForEnv() (*resolverCredentialManager, error) {
 	dir := strings.TrimSpace(os.Getenv(constants.EnvCredentialResolverSigningKeyDir))
 	if dir == "" {
-		return "", fmt.Errorf("resolver caller-auth signing key is not configured")
+		return nil, nil
 	}
 	sandboxID := strings.TrimSpace(os.Getenv(constants.EnvSandboxID))
 
@@ -264,17 +270,43 @@ func (p *lazyDefaultCredentialProvider) Credential(subject, audience string) (st
 			sameFileSnapshot(p.kidFileInfo, kidInfo) {
 			mgr := p.manager
 			p.mu.Unlock()
-			return mgr.Credential(subject, audience)
+			return mgr, nil
+		}
+		p.mu.Unlock()
+	}
+
+	// Serialize reloads under loadMu so a slower concurrent loader can never
+	// overwrite a freshly rotated signer with an older generation.
+	p.loadMu.Lock()
+	defer p.loadMu.Unlock()
+
+	keyInfo, keyStatErr = os.Stat(keyPath)
+	kidInfo, kidStatErr = os.Stat(kidPath)
+	if keyStatErr == nil && kidStatErr == nil {
+		p.mu.Lock()
+		if p.manager != nil &&
+			p.dir == dir &&
+			p.sandboxID == sandboxID &&
+			sameFileSnapshot(p.keyFileInfo, keyInfo) &&
+			sameFileSnapshot(p.kidFileInfo, kidInfo) {
+			mgr := p.manager
+			p.mu.Unlock()
+			return mgr, nil
 		}
 		p.mu.Unlock()
 	}
 
 	signer, err := LoadResolverCredentialSigner()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if signer == nil {
-		return "", fmt.Errorf("resolver caller-auth signing key is not configured")
+		return nil, nil
+	}
+	postKeyInfo, postKeyErr := os.Stat(keyPath)
+	postKidInfo, postKidErr := os.Stat(kidPath)
+	if postKeyErr != nil || postKidErr != nil {
+		postKeyInfo, postKidInfo = nil, nil
 	}
 	fp := signer.fingerprint()
 	p.mu.Lock()
@@ -284,10 +316,21 @@ func (p *lazyDefaultCredentialProvider) Credential(subject, audience string) (st
 	}
 	p.dir = dir
 	p.sandboxID = sandboxID
-	p.keyFileInfo = keyInfo
-	p.kidFileInfo = kidInfo
+	p.keyFileInfo = postKeyInfo
+	p.kidFileInfo = postKidInfo
 	mgr := p.manager
 	p.mu.Unlock()
+	return mgr, nil
+}
+
+func (p *lazyDefaultCredentialProvider) Credential(subject, audience string) (string, error) {
+	mgr, err := p.managerForEnv()
+	if err != nil {
+		return "", err
+	}
+	if mgr == nil {
+		return "", fmt.Errorf("resolver caller-auth signing key is not configured")
+	}
 	return mgr.Credential(subject, audience)
 }
 

@@ -33,9 +33,9 @@ func GracefulShutdown(r *Running, timeout time.Duration) {
 	}
 
 	select {
-	case err := <-r.done:
-		if err != nil {
-			log.Warnf("[mitmproxy] mitmdump already exited: %v", err)
+	case <-r.done:
+		if r.exitErr != nil && !isSigKillOrTerm(r.exitErr) {
+			log.Warnf("[mitmproxy] mitmdump already exited: %v", r.exitErr)
 		}
 		return
 	default:
@@ -49,9 +49,9 @@ func GracefulShutdown(r *Running, timeout time.Duration) {
 	defer timer.Stop()
 
 	select {
-	case err := <-r.done:
-		if err != nil && !isSigKillOrTerm(err) {
-			log.Warnf("[mitmproxy] mitmdump exited: %v", err)
+	case <-r.done:
+		if r.exitErr != nil && !isSigKillOrTerm(r.exitErr) {
+			log.Warnf("[mitmproxy] mitmdump exited: %v", r.exitErr)
 		} else {
 			log.Infof("[mitmproxy] mitmdump stopped")
 		}
@@ -63,8 +63,9 @@ func GracefulShutdown(r *Running, timeout time.Duration) {
 	if err := r.Cmd.Process.Kill(); err != nil {
 		log.Warnf("[mitmproxy] kill mitmdump: %v", err)
 	}
-	if err := <-r.done; err != nil && !isSigKillOrTerm(err) {
-		log.Warnf("[mitmproxy] mitmdump exited after kill: %v", err)
+	<-r.done
+	if r.exitErr != nil && !isSigKillOrTerm(r.exitErr) {
+		log.Warnf("[mitmproxy] mitmdump exited after kill: %v", r.exitErr)
 	}
 }
 

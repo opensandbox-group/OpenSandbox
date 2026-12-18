@@ -15,6 +15,7 @@
 package credentialvault
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -747,6 +748,12 @@ func normalizeAuth(a *Auth) error {
 		if a.Credential == "" {
 			return fmt.Errorf("%s auth requires credential", a.Type)
 		}
+		if strings.TrimSpace(a.Name) != "" {
+			return fmt.Errorf("%s auth does not accept name", a.Type)
+		}
+		if len(a.Headers) != 0 {
+			return fmt.Errorf("%s auth does not accept headers", a.Type)
+		}
 	case "apiKey":
 		a.Name = canonicalHeaderName(strings.TrimSpace(a.Name))
 		if err := validateCredentialHeaderName(a.Name); err != nil {
@@ -756,7 +763,16 @@ func normalizeAuth(a *Auth) error {
 		if a.Credential == "" {
 			return fmt.Errorf("%s auth requires credential", a.Type)
 		}
+		if len(a.Headers) != 0 {
+			return fmt.Errorf("apiKey auth does not accept headers")
+		}
 	case "customHeaders":
+		if strings.TrimSpace(a.Credential) != "" {
+			return fmt.Errorf("customHeaders auth does not accept credential")
+		}
+		if strings.TrimSpace(a.Name) != "" {
+			return fmt.Errorf("customHeaders auth does not accept name")
+		}
 		if len(a.Headers) == 0 {
 			return fmt.Errorf("customHeaders auth requires headers")
 		}
@@ -1289,24 +1305,52 @@ func explicitAllowCoversHost(pol *policy.NetworkPolicy, host string) bool {
 	return pol.Evaluate(host) == policy.ActionAllow
 }
 
+type cachedIgnoreHosts struct {
+	mu       sync.Mutex
+	path     string
+	info     os.FileInfo
+	compiled []*regexp.Regexp
+}
+
+var ignoreHostsCache cachedIgnoreHosts
+
+func compiledIgnoreHosts(path string) []*regexp.Regexp {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil
+	}
+	ignoreHostsCache.mu.Lock()
+	defer ignoreHostsCache.mu.Unlock()
+	if ignoreHostsCache.path == path && sameFileSnapshot(ignoreHostsCache.info, info) {
+		return ignoreHostsCache.compiled
+	}
+	patterns := parseMitmproxyIgnoreHosts(readMitmproxyConfig(path))
+	compiled := make([]*regexp.Regexp, 0, len(patterns))
+	for _, part := range patterns {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if re, err := regexp.Compile(part); err == nil {
+			compiled = append(compiled, re)
+		}
+	}
+	ignoreHostsCache.path = path
+	ignoreHostsCache.info = info
+	ignoreHostsCache.compiled = compiled
+	return compiled
+}
+
 func bindingHostMatchesIgnoreHosts(host string) bool {
-	patterns := parseMitmproxyIgnoreHosts(readMitmproxyConfig(mitmproxyConfigPath))
-	if len(patterns) == 0 {
+	compiled := compiledIgnoreHosts(mitmproxyConfigPath)
+	if len(compiled) == 0 {
 		return false
 	}
 	candidates := []string{host}
 	if strings.HasPrefix(host, "*.") {
 		candidates = append(candidates, "probe."+strings.TrimPrefix(host, "*."))
 	}
-	for _, part := range patterns {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		re, err := regexp.Compile(part)
-		if err != nil {
-			continue
-		}
+	for _, re := range compiled {
 		for _, candidate := range candidates {
 			if re.MatchString(candidate) {
 				return true
@@ -1540,11 +1584,6 @@ func pathPatternOverlaps(a, b string) bool {
 			return true
 		}
 	}
-	if strings.HasSuffix(a, "*") && strings.HasSuffix(b, "*") {
-		pa := strings.TrimSuffix(a, "*")
-		pb := strings.TrimSuffix(b, "*")
-		return strings.HasPrefix(pa, pb) || strings.HasPrefix(pb, pa)
-	}
 	return false
 }
 
@@ -1580,10 +1619,20 @@ func dedupeStringsInPlace(values *[]string) {
 
 func ReadJSON(r *http.Request, dst any) error {
 	defer r.Body.Close()
-	dec := json.NewDecoder(io.LimitReader(r.Body, maxCredentialVaultBodyBytes))
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxCredentialVaultBodyBytes+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) > maxCredentialVaultBodyBytes {
+		return fmt.Errorf("request body exceeds %d bytes", maxCredentialVaultBodyBytes)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return fmt.Errorf("unexpected trailing JSON data")
 	}
 	return nil
 }

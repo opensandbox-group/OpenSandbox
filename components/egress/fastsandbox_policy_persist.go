@@ -318,14 +318,18 @@ func (s *fastSandboxPolicyServer) clearPolicyRecordLocked(subj subject.Subject) 
 		}
 		return nil
 	}
-	s.mu.Lock()
-	delete(s.policies, subj)
-	delete(s.pendingPolicies, subj)
-	s.mu.Unlock()
 	if pp == nil {
+		s.mu.Lock()
+		delete(s.policies, subj)
+		delete(s.pendingPolicies, subj)
+		s.mu.Unlock()
 		return nil
 	}
 	if err := pp.purge(subj); err == nil {
+		s.mu.Lock()
+		delete(s.policies, subj)
+		delete(s.pendingPolicies, subj)
+		s.mu.Unlock()
 		return nil
 	} else {
 		log.Warnf("subject %s: policy file purge failed (%v); persisting a deny tombstone instead", subj, err)

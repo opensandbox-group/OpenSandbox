@@ -105,7 +105,7 @@ func (w *WebhookSubscriber) send(ctx context.Context, body []byte, label string)
 
 		resp, err := w.client.Do(req)
 		if err == nil {
-			_, _ = io.Copy(io.Discard, resp.Body)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			if resp.StatusCode < 300 {
 				cancel()
@@ -113,7 +113,11 @@ func (w *WebhookSubscriber) send(ctx context.Context, body []byte, label string)
 			}
 			if resp.StatusCode < 500 {
 				cancel()
-				log.Warnf("[webhook] non-retriable status %d for hostname %s", resp.StatusCode, label)
+				if w.redactErrors {
+					log.Warnf("[webhook] non-retriable status %d for %s", resp.StatusCode, label)
+				} else {
+					log.Warnf("[webhook] non-retriable status %d for hostname %s", resp.StatusCode, label)
+				}
 				return
 			}
 			err = fmt.Errorf("status %d", resp.StatusCode)

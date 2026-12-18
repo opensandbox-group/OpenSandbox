@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -1218,4 +1219,55 @@ func TestReadBodyWithLimit(t *testing.T) {
 
 	_, err = readBodyWithLimit(strings.NewReader("123456"), 5)
 	require.EqualError(t, err, "body exceeds 5 bytes")
+}
+
+func TestCredentialVaultWriteTransportAllowed_LoopbackForwardedHeaders(t *testing.T) {
+	t.Setenv(constants.EnvCredentialVaultTrustedProxyCIDRs, "")
+
+	direct := httptest.NewRequest(http.MethodPost, "/credential-vault", nil)
+	direct.RemoteAddr = "127.0.0.1:54321"
+	require.True(t, credentialVaultWriteTransportAllowed(direct), "direct loopback without forwarding headers is allowed")
+
+	proxiedHTTP := httptest.NewRequest(http.MethodPost, "/credential-vault", nil)
+	proxiedHTTP.RemoteAddr = "127.0.0.1:54321"
+	proxiedHTTP.Header.Set("X-Forwarded-Proto", "http")
+	proxiedHTTP.Header.Set("X-Forwarded-For", "10.0.0.2")
+	require.False(t, credentialVaultWriteTransportAllowed(proxiedHTTP), "reverse-proxied plain HTTP over loopback must not bypass TLS requirement")
+
+	proxiedHTTPSUntrusted := httptest.NewRequest(http.MethodPost, "/credential-vault", nil)
+	proxiedHTTPSUntrusted.RemoteAddr = "127.0.0.1:54321"
+	proxiedHTTPSUntrusted.Header.Set("X-Forwarded-Proto", "https")
+	proxiedHTTPSUntrusted.Header.Set("X-Forwarded-For", "10.0.0.2")
+	require.False(t, credentialVaultWriteTransportAllowed(proxiedHTTPSUntrusted), "forwarded HTTPS over loopback requires trusted proxy CIDR")
+
+	t.Setenv(constants.EnvCredentialVaultTrustedProxyCIDRs, "127.0.0.0/8")
+	require.True(t, credentialVaultWriteTransportAllowed(proxiedHTTPSUntrusted), "trusted loopback proxy forwarding HTTPS is allowed")
+}
+
+func TestResolveVaultAccess_RequiresAdmissionInLiveRevisionMode(t *testing.T) {
+	t.Setenv(constants.EnvSandboxID, "sbx-1")
+	srv := &policyServer{
+		liveRevision:    true,
+		credentialVault: credentialvault.NewStore(nil, nil),
+	}
+	req := httptest.NewRequest(http.MethodPost, "/credential-vault/_resolve", nil)
+	_, accessErr := srv.resolveVaultAccess(req)
+	require.NotNil(t, accessErr)
+	require.Equal(t, http.StatusBadRequest, accessErr.Status)
+	require.Equal(t, "resolve admission required", accessErr.Reason)
+}
+
+func TestHandlePost_EmptyBodyResetIncludesEnforcementMode(t *testing.T) {
+	proxy := &stubProxy{updated: &policy.NetworkPolicy{DefaultAction: policy.ActionAllow}}
+	srv := &policyServer{proxy: proxy, enforcementMode: "dns+nft"}
+
+	req := httptest.NewRequest(http.MethodPost, "/policy", strings.NewReader(""))
+	w := httptest.NewRecorder()
+	srv.handlePolicy(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	var resp policyStatusResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, "dns+nft", resp.EnforcementMode)
+	require.Equal(t, "deny_all", resp.Mode)
 }

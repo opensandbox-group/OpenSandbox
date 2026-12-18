@@ -372,7 +372,14 @@ def _live_admission_requested() -> bool:
 
 def configure(updated: set) -> None:
     """Fence insecure TLS and native pre-TLS bypasses in the live runtime."""
-    if not {"ssl_insecure", "ignore_hosts", "allow_hosts"}.intersection(updated):
+    if not {
+        "ssl_insecure",
+        "ignore_hosts",
+        "allow_hosts",
+        "tcp_hosts",
+        "udp_hosts",
+        "connection_strategy",
+    }.intersection(updated):
         return
     if (_live_runtime is None and not _live_admission_requested()
             and _subject_admission_runtime() is None):
@@ -389,11 +396,12 @@ def _validate_live_options() -> None:
 def done() -> None:
     """Fence the receiver and remove only its owned socket during addon exit."""
     global _revision_receiver, _revision_server, _live_runtime, _live_vault_cache
-    global _vault_cache, _active_vault_flights_state, _active_vault_executor
+    global _vault_cache, _active_vault_flights_state, _active_vault_executor, _resolve_executor
     server = _revision_server
     runtime = _live_runtime
     flights_state = _active_vault_flights_state
     executor = _active_vault_executor
+    resolve_executor = _resolve_executor
     _revision_receiver = None
     _revision_server = None
     _live_runtime = None
@@ -402,12 +410,16 @@ def done() -> None:
     _vault_cache_by_ip.clear()
     _active_vault_flights_state = None
     _active_vault_executor = None
+    _resolve_executor = None
     if flights_state is not None:
         with suppress(Exception):
             flights_state[1].cancel_all()
     if executor is not None:
         with suppress(Exception):
             executor.shutdown(wait=False, cancel_futures=True)
+    if resolve_executor is not None:
+        with suppress(Exception):
+            resolve_executor.shutdown(wait=False, cancel_futures=True)
     if runtime is not None:
         try:
             runtime.close()
@@ -521,13 +533,29 @@ def tls_clienthello(data: ClientHelloData) -> None:
     if not patterns:
         return
 
+    for compiled in _compiled_ignore_hosts(tuple(patterns)):
+        if compiled.search(sni):
+            data.ignore_connection = True
+            return
+
+
+_ignore_hosts_cache: tuple[tuple[str, ...], tuple[re.Pattern[str], ...]] | None = None
+
+
+def _compiled_ignore_hosts(patterns: tuple[str, ...]) -> tuple[re.Pattern[str], ...]:
+    global _ignore_hosts_cache
+    cached = _ignore_hosts_cache
+    if cached is not None and cached[0] == patterns:
+        return cached[1]
+    compiled: list[re.Pattern[str]] = []
     for pattern in patterns:
         try:
-            if re.search(pattern, sni):
-                data.ignore_connection = True
-                return
+            compiled.append(re.compile(pattern))
         except re.error:
             pass
+    result = tuple(compiled)
+    _ignore_hosts_cache = (patterns, result)
+    return result
 
 
 def _install_upstream_failure_h2(data: Any) -> None:
@@ -735,7 +763,9 @@ def _tls_clienthello_live(live: Any, data: ClientHelloData, *, subject: bool = F
         _terminate_denied_handshake(live, data, subject=subject)
         return
     if not subject:
-        live.track(result.token, data.context.client)
+        if not live.track(result.token, data.context.client):
+            live.registry.release(result.token)
+            _terminate_denied_handshake(live, data, subject=False)
 
 
 def _active_vault_timeout_seconds() -> float:
@@ -1409,6 +1439,21 @@ def _resolve_budget_seconds() -> float:
 # Concurrency aligned with the Go endpoint's semaphore; keyed by loop
 # because tests and script reloads swap event loops.
 _resolve_limiter_state: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
+_resolve_executor: ThreadPoolExecutor | None = None
+
+
+def _get_resolve_executor() -> ThreadPoolExecutor:
+    global _resolve_executor
+    if _resolve_executor is None:
+        workers = _env_int_range(
+            CREDENTIAL_RESOLVER_MAX_CONCURRENCY_ENV,
+            DEFAULT_CREDENTIAL_RESOLVER_CONCURRENCY,
+            CREDENTIAL_RESOLVER_CONCURRENCY_BOUNDS,
+        )
+        _resolve_executor = ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="exchange-resolve"
+        )
+    return _resolve_executor
 
 
 def _resolve_limiter() -> asyncio.Semaphore:
@@ -2009,37 +2054,41 @@ def _encoded_substitution_value(value: str, surface: str, content_type: str = ""
 def _replace_literals_once(text: str, replacements: list[tuple[str, str]]) -> tuple[str, list[int]]:
     # Apply replacements against the original text so inserted credential values
     # are never scanned again for later placeholders.
-    if not replacements:
+    if not replacements or not text:
         return text, []
 
-    parts: list[str] = []
+    present = [
+        (index, placeholder, replacement)
+        for index, (placeholder, replacement) in enumerate(replacements)
+        if placeholder and placeholder in text
+    ]
+    if not present:
+        return text, []
+
+    # Longest placeholder wins at each position; earlier index wins ties.
+    present.sort(key=lambda item: (-len(item[1]), item[0]))
+    by_placeholder: dict[str, tuple[int, str]] = {}
+    ordered_patterns: list[str] = []
+    for index, placeholder, replacement in present:
+        if placeholder not in by_placeholder:
+            by_placeholder[placeholder] = (index, replacement)
+            ordered_patterns.append(re.escape(placeholder))
+
     applied: list[int] = []
     applied_set: set[int] = set()
-    i = 0
-    while i < len(text):
-        selected_index = -1
-        selected_placeholder = ""
-        selected_replacement = ""
-        for index, (placeholder, replacement) in enumerate(replacements):
-            if len(placeholder) <= len(selected_placeholder):
-                continue
-            if text.startswith(placeholder, i):
-                selected_index = index
-                selected_placeholder = placeholder
-                selected_replacement = replacement
-        if selected_index >= 0:
-            parts.append(selected_replacement)
-            if selected_index not in applied_set:
-                applied.append(selected_index)
-                applied_set.add(selected_index)
-            i += len(selected_placeholder)
-            continue
-        parts.append(text[i])
-        i += 1
+    pattern = re.compile("|".join(ordered_patterns))
 
+    def _sub(match: re.Match[str]) -> str:
+        idx, repl = by_placeholder[match.group(0)]
+        if idx not in applied_set:
+            applied.append(idx)
+            applied_set.add(idx)
+        return repl
+
+    updated = pattern.sub(_sub, text)
     if not applied:
         return text, []
-    return "".join(parts), applied
+    return updated, applied
 
 
 def _substitution_replacements(
@@ -2959,14 +3008,20 @@ async def _resolve_exchange_bindings(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise CredentialResolveError("deadline")
+            loop = asyncio.get_running_loop()
+            exec_fut = loop.run_in_executor(
+                _get_resolve_executor(),
+                _resolve_exchange_http,
+                socket_path,
+                remaining,
+                path,
+                req_payload,
+            )
+            exec_fut.add_done_callback(
+                lambda f: None if f.cancelled() else f.exception()
+            )
             return await asyncio.wait_for(
-                asyncio.to_thread(
-                    _resolve_exchange_http,
-                    socket_path,
-                    remaining,
-                    path,
-                    req_payload,
-                ),
+                asyncio.shield(exec_fut),
                 timeout=remaining,
             )
 
@@ -3293,14 +3348,22 @@ def _redact_response_headers(flow: http.HTTPFlow) -> None:
     redactions = flow.metadata.get(FLOW_REDACTIONS_KEY, [])
     if not redactions or flow.response is None:
         return
+    ordered = _prepare_redactions(redactions)
+    if not ordered:
+        return
     for name, value in list(flow.response.headers.items()):
-        redacted = _redact_text(value, redactions)
+        redacted = _redact_text(value, ordered)
         if redacted != value:
             flow.response.headers[name] = redacted
 
 
-def _redact_text(text: str, values: list[str]) -> str:
+def _prepare_redactions(values: Iterable[str]) -> tuple[str, ...]:
+    return tuple(sorted({value for value in values if value}, key=len, reverse=True))
+
+
+def _redact_text(text: str, values: Iterable[str]) -> str:
+    ordered = values if type(values) is tuple else _prepare_redactions(values)
     out = text
-    for value in sorted({value for value in values if value}, key=len, reverse=True):
+    for value in ordered:
         out = out.replace(value, "[REDACTED]")
     return out

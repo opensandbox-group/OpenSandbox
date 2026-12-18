@@ -99,7 +99,15 @@ func (r *MemoryRegistry) Register(s Subject, key SubjectKey, fence Fencing) Stat
 // succeeded, StateActive when the subject was already active under the same
 // fencing (deny-first skipped: a policy is already enforced), and
 // StateAbsent when enforce is nil and the subject could not be registered.
+func normalizeSubjectKey(key SubjectKey) SubjectKey {
+	if key.SourceIP.IsValid() {
+		key.SourceIP = key.SourceIP.Unmap()
+	}
+	return key
+}
+
 func (r *MemoryRegistry) RegisterAndEnforce(s Subject, key SubjectKey, fence Fencing, enforce func() error, onTakeover func(stale Subject) error) (State, error) {
+	key = normalizeSubjectKey(key)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -261,6 +269,7 @@ func (r *MemoryRegistry) List() []Subject {
 // Resolve dispatches a hot-path event to its subject. The source IP is the
 // primary key for fast-sandbox; the netns path is the defense-in-depth key.
 func (r *MemoryRegistry) Resolve(key SubjectKey) (Subject, bool) {
+	key = normalizeSubjectKey(key)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if key.SourceIP.IsValid() {

@@ -80,9 +80,7 @@ func resolveFastSandboxInterceptionMode(profile string) (fastSandboxInterception
 		if !revisionOn {
 			return mode, fmt.Errorf("%s requires %s=true", constants.EnvExperimentalFSBTLSAdmission, constants.EnvExperimentalRevisionRuntime)
 		}
-		if profile != constants.ProfileFastSandbox {
-			return mode, fmt.Errorf("%s requires fast-sandbox profile", constants.EnvExperimentalFSBTLSAdmission)
-		}
+		return mode, fmt.Errorf("%s requires fast-sandbox profile", constants.EnvExperimentalFSBTLSAdmission)
 	}
 	return mode, nil
 }

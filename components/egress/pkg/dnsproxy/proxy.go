@@ -171,6 +171,7 @@ func (p *Proxy) Start(ctx context.Context) error {
 	for i := 0; i < len(p.servers); i++ {
 		select {
 		case err := <-errCh:
+			_ = p.Shutdown()
 			return fmt.Errorf("dns proxy failed: %w", err)
 		case <-readyCh:
 		}
@@ -249,8 +250,16 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
-	if len(r.Question) == 0 {
-		p.writeReply(w, r, new(dns.Msg), telemetry.DNSReplyStageMalformed)
+	if r.Opcode != dns.OpcodeQuery {
+		resp := new(dns.Msg)
+		resp.SetRcode(r, dns.RcodeNotImplemented)
+		p.writeReply(w, r, resp, telemetry.DNSReplyStageMalformed)
+		return
+	}
+	if len(r.Question) != 1 {
+		resp := new(dns.Msg)
+		resp.SetRcodeFormatError(r)
+		p.writeReply(w, r, resp, telemetry.DNSReplyStageMalformed)
 		return
 	}
 	q := r.Question[0]
@@ -466,6 +475,16 @@ func (p *Proxy) writeReply(w dns.ResponseWriter, r *dns.Msg, resp *dns.Msg, stag
 
 // requestRemoteAddr extracts the client IP from a DNS response writer.
 func requestRemoteAddr(w dns.ResponseWriter) netip.Addr {
+	switch addr := w.RemoteAddr().(type) {
+	case *net.UDPAddr:
+		if ip, ok := netip.AddrFromSlice(addr.IP); ok {
+			return ip.Unmap()
+		}
+	case *net.TCPAddr:
+		if ip, ok := netip.AddrFromSlice(addr.IP); ok {
+			return ip.Unmap()
+		}
+	}
 	host, _, err := net.SplitHostPort(w.RemoteAddr().String())
 	if err != nil {
 		host = w.RemoteAddr().String()
@@ -818,7 +837,7 @@ func (p *Proxy) publishBlocked(domain string) {
 
 // extractResolvedIPs collects A/AAAA from resp.Answer with TTLs for dynamic nft elements.
 func extractResolvedIPs(resp *dns.Msg) []nftables.ResolvedIP {
-	if resp == nil || len(resp.Answer) == 0 {
+	if resp == nil || resp.Rcode != dns.RcodeSuccess || len(resp.Answer) == 0 {
 		return nil
 	}
 
@@ -829,8 +848,14 @@ func extractResolvedIPs(resp *dns.Msg) []nftables.ResolvedIP {
 		// Keep unsupported records on the original cheap type-switch path.
 		switch v := rr.(type) {
 		case *dns.A:
+			if v.Hdr.Class != 0 && v.Hdr.Class != dns.ClassINET {
+				continue
+			}
 			raw, ttl = v.A, v.Hdr.Ttl
 		case *dns.AAAA:
+			if v.Hdr.Class != 0 && v.Hdr.Class != dns.ClassINET {
+				continue
+			}
 			raw, ttl = v.AAAA, v.Hdr.Ttl
 		default:
 			continue
@@ -839,7 +864,6 @@ func extractResolvedIPs(resp *dns.Msg) []nftables.ResolvedIP {
 		if !ok {
 			continue
 		}
-		// Match net.IP.String's representation of mapped IPv4.
 		out = append(out, nftables.ResolvedIP{Addr: addr.Unmap(), TTL: time.Duration(ttl) * time.Second})
 	}
 	return out

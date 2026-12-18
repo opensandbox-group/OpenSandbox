@@ -170,7 +170,8 @@ func validateSubjectRevisionIPCConfig(cfg Config) error {
 	}
 	if subject.TLSAdmission && (subject.TLSCapacity < 1 || subject.TLSCapacity > 1<<20 ||
 		subject.ProcessTLSCapacity < 1 || subject.ProcessTLSCapacity > 1<<20 ||
-		subject.DrainTimeoutSeconds < 1 || subject.DrainTimeoutSeconds > 300) {
+		subject.DrainTimeoutSeconds < 1 || subject.DrainTimeoutSeconds > 300 ||
+		constants.IsTruthy(os.Getenv(constants.EnvMitmproxySslInsecure))) {
 		return errInvalidRevisionIPCConfig
 	}
 	count := 0
@@ -243,8 +244,9 @@ func buildMitmdumpChildEnv(base []string, home string, cfg Config) []string {
 
 // Running: child mitmdump; use GracefulShutdown to SIGTERM+reap before process exit.
 type Running struct {
-	Cmd  *exec.Cmd
-	done chan error
+	Cmd     *exec.Cmd
+	done    chan struct{}
+	exitErr error
 }
 
 func LookupUser(userName string) (uid, gid uint32, home string, err error) {
@@ -319,7 +321,7 @@ func Launch(cfg Config) (*Running, error) {
 		sampler = telemetry.StartTLSConnectionSampler(int64(subject.ProcessTLSCapacity))
 	}
 	safego.Go(func() { forwardMitmdumpOutput(sampler, mitmOut) })
-	done := make(chan error, 1)
+	running := &Running{Cmd: cmd, done: make(chan struct{})}
 	onExit := cfg.OnExit
 	safego.Go(func() {
 		err := cmd.Wait()
@@ -328,7 +330,8 @@ func Launch(cfg Config) (*Running, error) {
 		// closing the write end here EOFs the reader only after the remaining
 		// mitmdump output has been drained.
 		_ = mitmIn.Close()
-		done <- err
+		running.exitErr = err
+		close(running.done)
 		if onExit != nil {
 			onExit(err)
 		}
@@ -341,7 +344,7 @@ func Launch(cfg Config) (*Running, error) {
 		hosts += " + " + listenHostLoopbackV6
 	}
 	log.Infof("[mitmproxy] mitmdump started (pid %d, transparent on %s:%d)", cmd.Process.Pid, hosts, cfg.ListenPort)
-	return &Running{Cmd: cmd, done: done}, nil
+	return running, nil
 }
 
 // loopbackV6Available reports whether ::1 can be bound (false with ipv6.disable=1 or no v6 stack).
@@ -443,7 +446,7 @@ func validateRevisionIPCConfig(cfg *RevisionIPCConfig) error {
 	if cfg == nil {
 		return nil
 	}
-	if !filepath.IsAbs(cfg.SocketPath) || strings.IndexByte(cfg.SocketPath, 0) >= 0 ||
+	if !filepath.IsAbs(cfg.SocketPath) || strings.IndexByte(cfg.SocketPath, 0) >= 0 || len(cfg.SocketPath) > 103 ||
 		!validRevisionIPCToken(cfg.SessionToken) ||
 		!validRevisionIPCGeneration(cfg.ControlGeneration) ||
 		!validRevisionIPCGeneration(cfg.SubjectGeneration) || cfg.MaxSnapshotBytes <= 0 {

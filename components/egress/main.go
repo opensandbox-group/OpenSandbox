@@ -161,12 +161,14 @@ func main() {
 	}
 	logEgressLoaded(initialRules)
 
-	alwaysDeny, alwaysAllow, err := policy.LoadAlwaysRuleFiles()
+	alwaysLoader := policy.NewAlwaysRuleLoader(time.Minute)
+	alwaysDeny, alwaysAllow, _, err := alwaysLoader.RefreshIfDue(time.Now())
 	if err != nil {
 		log.Fatalf("failed to load always allow/deny rule files: %v", err)
 	}
 	alwaysAllow = withTelemetryAllow(alwaysAllow)
 
+	resolvPath := preferSnapshotFile(forwardSnapshotResolvPath, "/etc/resolv.conf")
 	allowIPs := allowIps()
 	mode := parseMode()
 	log.Infof("enforcement mode: %s", mode)
@@ -187,7 +189,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("nftables options: %v", err)
 	}
-	proxy, err := dnsproxy.New(initialRules, "", alwaysDeny, alwaysAllow)
+	proxy, err := dnsproxy.NewWithResolvPath(initialRules, "", alwaysDeny, alwaysAllow, resolvPath)
 	if err != nil {
 		log.Fatalf("failed to init dns proxy: %v", err)
 	}
@@ -247,7 +249,7 @@ func main() {
 
 	httpAddr := envOrDefault(constants.EnvEgressHTTPAddr, constants.DefaultEgressServerAddr)
 	mitmGate := mitmproxy.NewHealthGate()
-	policySrv, policyHandler, err := startPolicyServer(proxy, nftMgr, mode, httpAddr, os.Getenv(constants.EnvEgressToken), allowIPs, os.Getenv(constants.EnvEgressPolicyFile), alwaysDeny, alwaysAllow, mitmGate, quarantineOwner)
+	policySrv, policyHandler, err := startPolicyServerWithLoader(proxy, nftMgr, mode, httpAddr, os.Getenv(constants.EnvEgressToken), allowIPs, os.Getenv(constants.EnvEgressPolicyFile), alwaysDeny, alwaysAllow, alwaysLoader, mitmGate, quarantineOwner)
 	if err != nil {
 		log.Fatalf("failed to start policy server: %v", err)
 	}

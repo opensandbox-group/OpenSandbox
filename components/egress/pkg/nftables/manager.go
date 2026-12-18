@@ -829,11 +829,18 @@ func runNftCommand(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 	return output.Bytes(), nil
 }
 
+var deleteTableRegexCache sync.Map
+
 // deleteTableStatement matches `delete table inet <table>` naming the whole
 // table, so the statement for "opensandbox" does not also match
 // "opensandbox-fast-sandbox".
 func deleteTableStatement(table string) *regexp.Regexp {
-	return regexp.MustCompile(`delete table inet ` + regexp.QuoteMeta(table) + `(?:[^A-Za-z0-9_./-]|$)`)
+	if cached, ok := deleteTableRegexCache.Load(table); ok {
+		return cached.(*regexp.Regexp)
+	}
+	compiled := regexp.MustCompile(`delete table inet ` + regexp.QuoteMeta(table) + `(?:[^A-Za-z0-9_./-]|$)`)
+	actual, _ := deleteTableRegexCache.LoadOrStore(table, compiled)
+	return actual.(*regexp.Regexp)
 }
 
 // IsMissingTableError reports whether a batch failed because its

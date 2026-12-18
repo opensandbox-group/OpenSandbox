@@ -27,6 +27,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/actionhandler"
@@ -692,24 +693,51 @@ func (a *Applier) applyCommittedPolicyLocked(s subject.Subject, pol *policy.Netw
 }
 
 func batchContext(batch []preparedPolicyReq) (context.Context, context.CancelFunc) {
+	if len(batch) == 0 {
+		return context.Background(), func() {}
+	}
+	if len(batch) == 1 {
+		return context.WithCancel(batch[0].req.ctx)
+	}
 	var (
-		hasDeadline bool
-		latest      time.Time
+		allHaveDeadline = true
+		latest          time.Time
 	)
 	for _, item := range batch {
 		d, ok := item.req.ctx.Deadline()
 		if !ok {
-			return context.Background(), func() {}
+			allHaveDeadline = false
+			continue
 		}
-		if !hasDeadline || d.After(latest) {
+		if d.After(latest) {
 			latest = d
-			hasDeadline = true
 		}
 	}
-	if !hasDeadline {
-		return context.Background(), func() {}
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+	)
+	if allHaveDeadline {
+		ctx, cancel = context.WithDeadline(context.Background(), latest)
+	} else {
+		ctx, cancel = context.WithCancel(context.Background())
 	}
-	return context.WithDeadline(context.Background(), latest)
+	var remaining atomic.Int32
+	remaining.Store(int32(len(batch)))
+	stops := make([]func() bool, 0, len(batch))
+	for _, item := range batch {
+		stops = append(stops, context.AfterFunc(item.req.ctx, func() {
+			if remaining.Add(-1) == 0 {
+				cancel()
+			}
+		}))
+	}
+	return ctx, func() {
+		for _, stop := range stops {
+			stop()
+		}
+		cancel()
+	}
 }
 
 // AddResolvedIPs adds DNS-learned IPs to a subject's dynamic allow sets with

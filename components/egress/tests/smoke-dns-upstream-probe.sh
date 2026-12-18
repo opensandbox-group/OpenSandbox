@@ -32,8 +32,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 IMG="opensandbox/egress:local"
 containerName="egress-smoke-dns-upstream-probe"
 POLICY_PORT=18080
-# Overwritten each run; inspect locally after failure.
-EGRESS_LOG_FILE="${SCRIPT_DIR}/egress-smoke-dns-upstream-probe.egress.log"
+# Overwritten each run; inspect locally after failure (removed on clean pass).
+EGRESS_LOG_FILE="${TMPDIR:-/tmp}/egress-smoke-dns-upstream-probe.egress.log"
 
 # Nothing listens here; probes and forwards should skip it quickly once marked dead.
 DEAD_PORT="${DEAD_PORT:-59123}"
@@ -101,9 +101,10 @@ info "Saving egress container logs to ${EGRESS_LOG_FILE}"
 docker logs "${containerName}"
 docker logs "${containerName}" >"${EGRESS_LOG_FILE}" 2>&1
 
-if ! grep -q '\[dns\] upstream probe' "${EGRESS_LOG_FILE}"; then
-  fail "expected log line containing \"[dns] upstream probe\" (dead upstream probe failure); see ${EGRESS_LOG_FILE}"
+if ! grep -q '\[dns\] upstream probe' "${EGRESS_LOG_FILE}" || ! grep -q '\[dns\] upstream unreachable:' "${EGRESS_LOG_FILE}"; then
+  fail "expected log lines containing \"[dns] upstream probe\" and \"[dns] upstream unreachable:\"; see ${EGRESS_LOG_FILE}"
 fi
-pass "egress log contains \"[dns] upstream probe\" (saved in ${EGRESS_LOG_FILE})"
+rm -f "${EGRESS_LOG_FILE}"
+pass "egress log contains \"[dns] upstream probe\" and \"[dns] upstream unreachable:\""
 
 info "All smoke tests passed."

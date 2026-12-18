@@ -16,6 +16,8 @@ package main
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
@@ -76,4 +78,42 @@ func TestMatchDomainNilPolicyDenies(t *testing.T) {
 	action, matched := (*NetworkPolicy)(nil).matchDomain("pypi.org")
 	require.Equal(t, "deny", action)
 	require.Equal(t, "policy API unavailable", matched)
+	require.Equal(t, "", (*NetworkPolicy)(nil).fingerprint())
+	require.NotEqual(t, (&NetworkPolicy{DefaultAction: "allow"}).fingerprint(), (&NetworkPolicy{DefaultAction: "deny"}).fingerprint())
+}
+
+func TestFlowWatcherIgnoresSynSentAndMitmListener(t *testing.T) {
+	proc := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(proc, "net"), 0o755))
+	tcpPath := filepath.Join(proc, "net", "tcp")
+	// 0100007F:46A1 = 127.0.0.1:18081 (transparent mitmdump listener), 020011AC:C350 = 172.17.0.2:50000
+	// 020011AC:C351 = 172.17.0.2:50001 -> 01010101:01BB = 1.1.1.1:443
+	require.NoError(t, os.WriteFile(tcpPath, []byte(
+		"  sl  local_address rem_address   st tx_queue rx_queue\n"+
+			"   0: 0100007F:46A1 020011AC:C350 01 00000000:00000000\n"+
+			"   1: 020011AC:C351 01010101:01BB 02 00000000:00000000\n",
+	), 0o600))
+	fw := newFlowWatcher(proc)
+	est, closed, err := fw.poll()
+	require.NoError(t, err)
+	require.Empty(t, est)
+	require.Empty(t, closed)
+
+	// SYN_SENT timing out must not emit a phantom closed event.
+	require.NoError(t, os.WriteFile(tcpPath, []byte("  sl  local_address rem_address   st\n"), 0o600))
+	est, closed, err = fw.poll()
+	require.NoError(t, err)
+	require.Empty(t, est)
+	require.Empty(t, closed)
+
+	// Established connection superimposed with a concurrent SYN_SENT to same remote must stay established.
+	require.NoError(t, os.WriteFile(tcpPath, []byte(
+		"  sl  local_address rem_address   st\n"+
+			"   0: 020011AC:C351 01010101:01BB 01\n"+
+			"   1: 020011AC:C352 01010101:01BB 02\n",
+	), 0o600))
+	est, closed, err = fw.poll()
+	require.NoError(t, err)
+	require.Equal(t, []flowKey{{IP: "1.1.1.1", Port: "443"}}, est)
+	require.Empty(t, closed)
 }

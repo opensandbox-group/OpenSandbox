@@ -493,6 +493,7 @@ func (s *fastSandboxPolicyServer) handleCredentialVaultActive(w http.ResponseWri
 		http.Error(w, fmt.Sprintf("invalid clientIp %q", raw), http.StatusBadRequest)
 		return
 	}
+	ip = ip.Unmap()
 	result := s.withVaultAccess(ip, func(store *credentialvault.Store, _ string) vaultAccessResult {
 		return vaultAccessResult{respond: captureActiveVaultSnapshot(r, store)}
 	})
@@ -536,6 +537,7 @@ func (s *fastSandboxPolicyServer) withVaultAccess(
 	ip netip.Addr,
 	derive func(store *credentialvault.Store, sandboxID string) vaultAccessResult,
 ) vaultAccessResult {
+	ip = ip.Unmap()
 	subj, resolved := s.reg.Resolve(subject.SubjectKey{SourceIP: ip})
 	fence, registered := s.reg.Fence(subj)
 	s.mu.Lock()
@@ -546,7 +548,7 @@ func (s *fastSandboxPolicyServer) withVaultAccess(
 	if s.subjectRebindingLocked(subj) {
 		return vaultAccessResult{err: &vaultAccessError{http.StatusServiceUnavailable, "subject rebind in progress"}}
 	}
-	if !registered || !s.fenceMatchesLocked(subj, fence) || s.subjAtt[subj].IP != ip {
+	if !registered || !s.fenceMatchesLocked(subj, fence) || s.subjAtt[subj].IP.Unmap() != ip {
 		return vaultAccessResult{err: &vaultAccessError{http.StatusNotFound, "no subject for clientIp"}}
 	}
 	store := s.vaultForLocked(subj, fence)

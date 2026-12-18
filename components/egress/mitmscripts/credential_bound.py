@@ -905,9 +905,14 @@ def validate_live_options(options: Any | None = None) -> None:
     """Native pre-TLS selectors must never bypass live admission."""
     if options is None:
         options = ctx.options
-    if any(getattr(options, name, ()) for name in ("ignore_hosts", "allow_hosts")):
+    if any(
+        getattr(options, name, ())
+        for name in ("ignore_hosts", "allow_hosts", "tcp_hosts", "udp_hosts")
+    ):
         raise SystemExit(NATIVE_OPTIONS_ERROR) from None
     if getattr(options, "ssl_insecure", False):
+        _fatal()
+    if getattr(options, "connection_strategy", "lazy") != "lazy":
         _fatal()
 
 

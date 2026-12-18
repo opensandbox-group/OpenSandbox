@@ -16,13 +16,34 @@ package policy
 
 import (
 	"fmt"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
 )
 
+// CanonicalTargetKey normalizes an egress rule target so semantically identical
+// domains (trailing root dot, case), IP literals (IPv6 compression, mapped v4),
+// and CIDRs (unmasked host bits) compare equal during PATCH merge and DELETE.
+func CanonicalTargetKey(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if ip, err := netip.ParseAddr(trimmed); err == nil && ip.Zone() == "" {
+		return ip.Unmap().String()
+	}
+	if pfx, err := netip.ParsePrefix(trimmed); err == nil && pfx.Addr().Zone() == "" {
+		if pfx.Addr().Is4In6() {
+			return netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96).Masked().String()
+		}
+		return pfx.Masked().String()
+	}
+	return strings.TrimSuffix(strings.ToLower(trimmed), ".")
+}
+
 func ruleScopeKey(r EgressRule) string {
-	target := strings.ToLower(strings.TrimSpace(r.Target))
+	target := CanonicalTargetKey(r.Target)
 	if len(r.Ports) == 0 {
 		return target
 	}
@@ -140,7 +161,7 @@ func MergeRules(base *NetworkPolicy, rules []EgressRule) (*NetworkPolicy, error)
 func DeleteRuleTargets(base *NetworkPolicy, targets []string) (*NetworkPolicy, error) {
 	removed := make(map[string]struct{}, len(targets))
 	for _, t := range targets {
-		removed[strings.ToLower(strings.TrimSpace(t))] = struct{}{}
+		removed[CanonicalTargetKey(t)] = struct{}{}
 	}
 	defaultAction := ActionDeny
 	var baseRules []EgressRule
@@ -152,7 +173,7 @@ func DeleteRuleTargets(base *NetworkPolicy, targets []string) (*NetworkPolicy, e
 	}
 	kept := make([]EgressRule, 0, len(baseRules))
 	for _, r := range baseRules {
-		if _, drop := removed[strings.ToLower(strings.TrimSpace(r.Target))]; !drop {
+		if _, drop := removed[CanonicalTargetKey(r.Target)]; !drop {
 			kept = append(kept, cloneRule(r))
 		}
 	}
