@@ -589,3 +589,20 @@ func TestPolicyRelayRebindResetsRecord(t *testing.T) {
 	rec = doPolicy(t, srv, http.MethodPut, policyTestUID, policyPutDoc(policyAllow(), 1, false, true), testFenceR)
 	require.Equal(t, http.StatusPreconditionFailed, rec.Code)
 }
+
+func TestPolicyRelayEnforcesMaxEgressRules(t *testing.T) {
+	t.Setenv(constants.EnvMaxEgressRules, "1")
+	srv, reg, _ := fastSandboxTestServer(t)
+	setBindingAndReady(t, srv, reg, policyTestUID, vaultTestIP, strPtr(policyAllow()))
+
+	// PUT with 2 rules exceeds cap of 1 -> 413.
+	twoRules := `{"defaultAction":"deny","egress":[{"action":"allow","target":"a.example.com"},{"action":"allow","target":"b.example.com"}]}`
+	rec := doPolicy(t, srv, http.MethodPut, policyTestUID, policyPutDoc(twoRules, 0, false, false), "")
+	require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+	assert.Contains(t, rec.Body.String(), "exceeds limit 1")
+
+	// PATCH merging a new rule onto existing 1-rule policy exceeds cap of 1 -> 413.
+	rec = doPolicy(t, srv, http.MethodPatch, policyTestUID, `{"egress":[{"action":"allow","target":"b.example.com"}]}`, "")
+	require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+	assert.Contains(t, rec.Body.String(), "exceeds limit 1")
+}

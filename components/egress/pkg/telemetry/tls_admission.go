@@ -55,14 +55,22 @@ func RecordTLSAdmission(decision, reason string) {
 // RecordTLSBudget observes current slots without retaining subject identities.
 // Histograms are event observations, not time-weighted occupancy or RSS.
 func RecordTLSBudget(scope string, occupied, budget int64) {
-	if (scope != "process" && scope != "subject") || budget < 1 || budget > 1<<20 ||
-		occupied < 0 || occupied > budget || tlsRegistryOccupancy == nil || tlsRegistryBudget == nil {
+	RecordTLSBudgetForProfile("fast-sandbox", scope, occupied, budget)
+}
+
+// RecordTLSBudgetForProfile observes current slots tagged with the owning egress
+// profile ("fast-sandbox" or "sidecar"). Sidecar only admits process-scoped observations.
+func RecordTLSBudgetForProfile(profile, scope string, occupied, budget int64) {
+	validScope := scope == "process" || (profile == "fast-sandbox" && scope == "subject")
+	if (profile != "fast-sandbox" && profile != "sidecar") || !validScope ||
+		budget < 1 || budget > 1<<20 || occupied < 0 || occupied > budget ||
+		tlsRegistryOccupancy == nil || tlsRegistryBudget == nil {
 		return
 	}
 	shared := egressSharedAttrs()
 	attrs := make([]attribute.KeyValue, 0, len(shared)+2)
 	attrs = append(attrs, shared...)
-	attrs = append(attrs, attribute.String("profile", "fast-sandbox"), attribute.String("scope", scope))
+	attrs = append(attrs, attribute.String("profile", profile), attribute.String("scope", scope))
 	opts := metric.WithAttributes(attrs...)
 	tlsRegistryOccupancy.Record(context.Background(), occupied, opts)
 	tlsRegistryBudget.Record(context.Background(), budget, opts)
@@ -70,8 +78,9 @@ func RecordTLSBudget(scope string, occupied, budget int64) {
 
 // TLSConnectionSampler belongs to one credential-bound mitmdump incarnation.
 type TLSConnectionSampler struct {
-	budget int64
-	latest atomic.Pointer[tlsConnectionCounts]
+	profile string
+	budget  int64
+	latest  atomic.Pointer[tlsConnectionCounts]
 }
 
 type tlsConnectionCounts struct{ active, draining int64 }
@@ -79,9 +88,23 @@ type tlsConnectionCounts struct{ active, draining int64 }
 var currentTLSConnectionSampler atomic.Pointer[TLSConnectionSampler]
 
 func StartTLSConnectionSampler(budget int64) *TLSConnectionSampler {
-	sampler := &TLSConnectionSampler{budget: budget}
+	return StartTLSConnectionSamplerForProfile("fast-sandbox", budget)
+}
+
+func StartTLSConnectionSamplerForProfile(profile string, budget int64) *TLSConnectionSampler {
+	if profile != "sidecar" {
+		profile = "fast-sandbox"
+	}
+	sampler := &TLSConnectionSampler{profile: profile, budget: budget}
 	currentTLSConnectionSampler.Store(sampler)
 	return sampler
+}
+
+func (s *TLSConnectionSampler) Profile() string {
+	if s == nil || s.profile == "" {
+		return "fast-sandbox"
+	}
+	return s.profile
 }
 
 func (s *TLSConnectionSampler) Record(active, draining int64) {
@@ -95,7 +118,7 @@ func (s *TLSConnectionSampler) Stop() {
 	if s != nil {
 		// Keep exporting zero until a new child owns the sample. Late log
 		// lines and shutdown from older incarnations cannot replace its data.
-		currentTLSConnectionSampler.CompareAndSwap(s, &TLSConnectionSampler{})
+		currentTLSConnectionSampler.CompareAndSwap(s, &TLSConnectionSampler{profile: s.Profile()})
 	}
 }
 
@@ -108,15 +131,16 @@ func observeTLSConnections(_ context.Context, observer metric.Int64Observer) err
 	if sample := sampler.latest.Load(); sample != nil {
 		counts = *sample
 	}
+	profile := sampler.Profile()
 	// attribute.NewSet sorts its input slice in place, so each observation must
 	// own a dedicated backing array; sharing spare capacity corrupts attributes.
 	shared := egressSharedAttrs()
 	activeAttrs := make([]attribute.KeyValue, 0, len(shared)+2)
 	activeAttrs = append(activeAttrs, shared...)
-	activeAttrs = append(activeAttrs, attribute.String("profile", "fast-sandbox"), attribute.String("state", "active"))
+	activeAttrs = append(activeAttrs, attribute.String("profile", profile), attribute.String("state", "active"))
 	drainingAttrs := make([]attribute.KeyValue, 0, len(shared)+2)
 	drainingAttrs = append(drainingAttrs, shared...)
-	drainingAttrs = append(drainingAttrs, attribute.String("profile", "fast-sandbox"), attribute.String("state", "draining"))
+	drainingAttrs = append(drainingAttrs, attribute.String("profile", profile), attribute.String("state", "draining"))
 	observer.Observe(counts.active, metric.WithAttributes(activeAttrs...))
 	observer.Observe(counts.draining, metric.WithAttributes(drainingAttrs...))
 	return nil

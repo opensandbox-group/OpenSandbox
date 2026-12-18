@@ -588,3 +588,32 @@ class BoundConnectionRegistry:
     def count(self) -> int:
         with self._lock:
             return len(self._entries)
+
+    def draining_connections(self) -> int:
+        with self._lock:
+            if self._closed:
+                return len(self._entries)
+            draining = self._request_fenced.union(self._connection_deadlines)
+            draining.update(self._requests[serial].connection.serial for serial in self._request_deadlines)
+            return len(draining)
+
+    def connection_counts(self) -> tuple[int, int]:
+        """Return lock-consistent (active, draining) decrypted connection counts."""
+        with self._lock:
+            occupied = len(self._entries)
+            if self._closed:
+                return 0, occupied
+            draining = self._request_fenced.union(self._connection_deadlines)
+            draining.update(self._requests[serial].connection.serial for serial in self._request_deadlines)
+            draining_count = min(len(draining), occupied)
+            return occupied - draining_count, draining_count
+
+    def budget_observations(self) -> tuple[tuple[str, int, int], ...]:
+        if self._accounting is not None:
+            with self._lock, self._accounting._lock:
+                return (
+                    ("process", self._accounting.occupied, self._accounting.capacity),
+                    ("subject", len(self._entries), self._capacity),
+                )
+        with self._lock:
+            return (("process", len(self._entries), self._capacity),)

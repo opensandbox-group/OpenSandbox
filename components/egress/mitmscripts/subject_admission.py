@@ -133,19 +133,6 @@ class SubjectRegistry(BoundConnectionRegistry):
         # Never consult receiver installation state or source-IP pull caches.
         return self._dispatch_snapshot
 
-    def draining_connections(self) -> int:
-        with self._lock:
-            if self._closed:
-                return len(self._entries)
-            draining = self._request_fenced.union(self._connection_deadlines)
-            draining.update(self._requests[serial].connection.serial for serial in self._request_deadlines)
-            return len(draining)
-
-    def budget_observations(self):
-        with self._lock, self._accounting._lock:
-            return (("process", self._accounting.occupied, self._accounting.capacity),
-                    ("subject", len(self._entries), self._capacity))
-
 
 def admit_source(owner, address, sni, *, ech_hidden=False, destination_port=None):
     dispatch = owner.lookup_source(address)

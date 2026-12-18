@@ -148,6 +148,8 @@ type fastSandboxPolicyServer struct {
 	// reload job. Wired by SetAlwaysRuleLoader at profile assembly.
 	alwaysLoader alwaysRuleReloadLoader
 
+	maxEgressRules int // 0 = unlimited; cap len(Egress) for relay PUT/PATCH
+
 	// instanceID identifies this Handler process incarnation; a changed value
 	// makes the Fastlet invalidate Binding readiness and replay SET_BINDING
 	// followed by the reached Hooks (restart recovery).
@@ -188,6 +190,7 @@ func newFastSandboxPolicyServer(ctx context.Context, reg *subject.MemoryRegistry
 		gatewayDNSRefs:     make(map[subject.Subject]netip.Addr),
 		dnsRedirectApply:   iptables.ReplaceGatewayDNSRedirects,
 		mitmEntries:        make(map[subject.Subject]iptables.MitmRedirectEntry),
+		maxEgressRules:     maxEgressRulesFromEnv(),
 		instanceID:         newHandlerInstanceID(),
 		actionsAPIVersion:  constants.ActionsAPIVersion,
 		actionOwners:       make(map[subject.Subject]actionhandler.Owner),

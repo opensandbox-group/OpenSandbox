@@ -169,6 +169,11 @@ func (s *fastSandboxPolicyServer) handleActionsV2(w http.ResponseWriter, r *http
 		return
 	}
 	subj := subject.FromSandboxUID(env.Sandbox.UID)
+	if env.Operation == actionhandler.OperationLifecycleHook && env.Hook != nil && env.Hook.Name == constants.HookDataPlaneReady {
+		// Wait before taking the per-subject owner stripe or action gate so
+		// concurrent same-subject relay reads/writes and removals are not blocked.
+		s.awaitSubjectReadyACK(r.Context(), subj, subject.FromRevision(env))
+	}
 	ownerLock := s.ownerLock(subj)
 	ownerLock.Lock()
 	defer ownerLock.Unlock()

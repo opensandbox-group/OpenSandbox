@@ -30,6 +30,7 @@ import (
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/dnsproxy"
+	"github.com/alibaba/opensandbox/egress/pkg/events"
 	"github.com/alibaba/opensandbox/egress/pkg/fastsandboxnft"
 	"github.com/alibaba/opensandbox/egress/pkg/iptables"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
@@ -115,6 +116,9 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	}
 
 	fastSandboxSrv := newFastSandboxPolicyServer(ctx, reg, podNft)
+	if fastSandboxSrv.maxEgressRules > 0 {
+		log.Infof("fast-sandbox policy relay: max egress rules per policy (PUT/PATCH) = %d (set %s=0 to disable)", fastSandboxSrv.maxEgressRules, constants.EnvMaxEgressRules)
+	}
 	fastSandboxSrv.SetActionsAPIVersion(actionsAPIVersion)
 	// The startup snapshot above is re-staged by the reload job every minute,
 	// so configmap-mounted rule changes need no restart.
@@ -273,6 +277,32 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 			},
 		}, ""
 	})
+	logSkipPatterns, err := policy.LoadLogSkipFile()
+	if err != nil {
+		log.Fatalf("failed to load outbound log skip file: %v", err)
+	}
+	if len(logSkipPatterns) > 0 {
+		proxy.SetLogSkip(logSkipPatterns)
+		log.Infof("loaded %d outbound log skip pattern(s) from /var/egress/rules/log_skip.always", len(logSkipPatterns))
+	}
+	if blockWebhookURL := strings.TrimSpace(os.Getenv(constants.EnvBlockedWebhook)); blockWebhookURL != "" {
+		webhookSub, err := newBlockedWebhookSubscriber(
+			blockWebhookURL,
+			"/etc/hosts",
+			"/etc/resolv.conf",
+			proxy,
+			nil,
+			nil,
+		)
+		if err != nil {
+			log.Fatalf("invalid %s: %v", constants.EnvBlockedWebhook, err)
+		}
+		blockedBroadcaster := events.NewBroadcaster(context.WithoutCancel(ctx), events.BroadcasterConfig{QueueSize: 256})
+		blockedBroadcaster.AddSubscriber(webhookSub)
+		proxy.SetBlockedBroadcaster(blockedBroadcaster)
+		defer blockedBroadcaster.Close()
+		log.Infof("denied hostname webhook notifications enabled (fast-sandbox)")
+	}
 	if err := proxy.Start(ctx); err != nil {
 		log.Fatalf("failed to start dns proxy: %v", err)
 	}

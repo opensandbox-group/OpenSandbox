@@ -640,3 +640,31 @@ func (f *diskBackedFakeVaultFile) Delete() (policy.FileMutationState, error) {
 	}
 	return state, err
 }
+
+func TestActionsV2DataPlaneReadyWaitsForSubjectSnapshotACK(t *testing.T) {
+	srv, _, _ := fastSandboxTestServer(t)
+	srv.SetActionsAPIVersion(actionhandler.APIVersionV2)
+	mutationPersistence(t, srv)
+	readinessDrain(t, srv)
+	srv.mu.Lock()
+	srv.subjectDrain.readyWait = 10 * time.Second
+	srv.mu.Unlock()
+
+	owner := actionsV2Owner("a", "runtime-a", "attachment-a", 1)
+	require.Equal(t, http.StatusOK, doActionsV2(t, srv, actionsV2Body(t, actionhandler.OperationSetBinding, owner, vaultAllowPolicy())).Code)
+
+	hookBodyStr := actionsV2Body(t, actionhandler.OperationLifecycleHook, owner, nil)
+	out := make(chan *httptest.ResponseRecorder, 1)
+	go func() { out <- doActionsV2(t, srv, hookBodyStr) }()
+	require.Eventually(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		_, waiting := srv.subjectDrain.ackWaiters[subject.FromSandboxUID("a")]
+		return waiting
+	}, 5*time.Second, time.Millisecond, "Actions v2 data-plane-ready must park on the ACK wait")
+
+	h := readinessReceiver(t, srv)
+	waitSubjectInstalled(t, h, lifecycleTarget(t, "a", "runtime-a", "attachment-a"), latestSubjectSnapshot(t, srv, "a"))
+	rec := requireReadyHookResult(t, out, http.StatusOK)
+	require.Equal(t, http.StatusOK, rec.Code)
+}

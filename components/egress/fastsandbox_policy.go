@@ -248,6 +248,10 @@ func (s *fastSandboxPolicyServer) handlePolicyRelayWrite(w http.ResponseWriter, 
 			http.Error(w, fmt.Sprintf("policy body exceeds %d bytes", policy.MaxPolicyBodyBytes), http.StatusBadRequest)
 			return nil
 		}
+		if s.maxEgressRules > 0 && len(pol.Egress) > s.maxEgressRules {
+			s.writeEgressRuleLimitExceeded(w, len(pol.Egress))
+			return nil
+		}
 		var perr error
 		expected, perr = relayPolicyPrecondition(&doc)
 		if perr != nil {
@@ -350,6 +354,10 @@ func (s *fastSandboxPolicyServer) handlePolicyRelayWrite(w http.ResponseWriter, 
 		if err != nil {
 			msg := "invalid policy patch: " + err.Error()
 			return func() { http.Error(w, msg, http.StatusBadRequest) }
+		}
+		if s.maxEgressRules > 0 && len(pol.Egress) > s.maxEgressRules {
+			count := len(pol.Egress)
+			return func() { s.writeEgressRuleLimitExceeded(w, count) }
 		}
 		encoded, err := json.Marshal(pol)
 		if err != nil {
@@ -478,6 +486,12 @@ func putResponseStatus(created bool) int {
 		return http.StatusCreated
 	}
 	return http.StatusOK
+}
+
+func (s *fastSandboxPolicyServer) writeEgressRuleLimitExceeded(w http.ResponseWriter, egressCount int) {
+	msg := fmt.Sprintf("egress rule total count %d exceeds limit %d", egressCount, s.maxEgressRules)
+	logEgressUpdateFailedWarn(msg)
+	http.Error(w, msg, http.StatusRequestEntityTooLarge)
 }
 
 // deleteRelayPolicy commits deletion as an authoritative default-deny
