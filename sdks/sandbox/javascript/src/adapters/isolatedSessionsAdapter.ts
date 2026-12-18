@@ -19,7 +19,7 @@ import { parseJsonEventStream } from "./sse.js";
 import type { components as ExecdComponents } from "../api/execd.js";
 import type { CommandExecution, ServerStreamEvent } from "../models/execd.js";
 import type { ExecutionHandlers } from "../models/execution.js";
-import { inferExecutionExitCode } from "../models/execution.js";
+import { inferExecutionExitCode, requireTerminalEvent } from "../models/execution.js";
 import { ExecutionEventDispatcher } from "../models/executionEventDispatcher.js";
 import type { SandboxFiles } from "../services/filesystem.js";
 import type {
@@ -237,6 +237,7 @@ export class IsolatedSessionsAdapter implements IsolationService {
       await dispatcher.dispatch(ev as any);
     }
 
+    requireTerminalEvent(execution);
     execution.exitCode = inferExecutionExitCode(execution);
     return execution;
   }

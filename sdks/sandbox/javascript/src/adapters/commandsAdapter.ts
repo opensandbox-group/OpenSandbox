@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { SandboxError, SandboxException } from "../core/exceptions.js";
 import type { ExecdClient } from "../openapi/execdClient.js";
 import { throwOnOpenApiFetchError } from "./openapiError.js";
 import { parseJsonEventStream } from "./sse.js";
@@ -26,7 +25,7 @@ import type {
 } from "../models/execd.js";
 import type { ExecdCommands } from "../services/execdCommands.js";
 import type { ExecutionHandlers } from "../models/execution.js";
-import { inferExecutionExitCode } from "../models/execution.js";
+import { inferExecutionExitCode, requireTerminalEvent } from "../models/execution.js";
 import { ExecutionEventDispatcher } from "../models/executionEventDispatcher.js";
 
 function joinUrl(baseUrl: string, pathname: string): string {
@@ -106,15 +105,6 @@ function toRunInSessionRequest(
 function assertNonBlank(value: string, field: string): void {
   if (!value.trim()) {
     throw new Error(`${field} cannot be empty`);
-  }
-}
-
-function requireTerminalEvent(execution: CommandExecution): void {
-  if (execution.complete == null && execution.error == null) {
-    throw new SandboxException({
-      message: "Foreground command stream ended without a terminal event",
-      error: new SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
-    });
   }
 }
 
