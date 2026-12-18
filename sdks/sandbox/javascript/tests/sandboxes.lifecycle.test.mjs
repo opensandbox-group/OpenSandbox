@@ -251,6 +251,20 @@ for (const [name, makeResponse] of [
   });
 }
 
+test("pause accepts an empty 202 without Content-Length", async () => {
+  const requests = [];
+  const adapter = new SandboxesAdapter(createLifecycleClient({
+    baseUrl: "http://sandbox.test/v1",
+    fetch: async (request) => {
+      requests.push([request.method, request.url, await request.text()]);
+      return new Response("", { status: 202 });
+    },
+  }));
+
+  await adapter.pauseSandbox("fsb-test");
+  assert.deepEqual(requests, [["POST", "http://sandbox.test/v1/sandboxes/fsb-test/pause", ""]]);
+});
+
 for (const timeout of [undefined, 60]) {
   test(`resume accepts an empty 202 without Content-Length (timeout=${timeout})`, async () => {
     const requests = [];
