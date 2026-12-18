@@ -21,32 +21,30 @@ func TestFSBInterceptionStartupLog(t *testing.T) {
 		{"explicit-all", "all", "explicit", "all", "unrestricted", false},
 		{"alias", "", "legacy-alias", "credential-bound", "http/1.1", true},
 	} {
-		for _, version := range []struct{ api, label string }{{constants.ActionsAPIVersion, "v1"}, {constants.ActionsAPIVersionV2, "v2"}} {
-			t.Run(tc.name+"/"+version.label, func(t *testing.T) {
-				clearFSBInterceptionEnv(t)
-				if tc.mode != "" {
-					t.Setenv(constants.EnvFSBInterceptionMode, tc.mode)
-				}
-				if tc.alias {
-					t.Setenv(constants.EnvExperimentalRevisionRuntime, "true")
-					t.Setenv(constants.EnvExperimentalFSBTLSAdmission, "true")
-				}
-				old := fsbMitmproxyHome
-				fsbMitmproxyHome = func() (string, error) { return t.TempDir(), nil }
-				t.Cleanup(func() { fsbMitmproxyHome = old })
-				mode, err := revisionRuntimeStartup(constants.ProfileFastSandbox)
-				require.NoError(t, err)
-				var lines []string
-				logFastSandboxInterception(constants.ProfileFastSandbox, mode, version.api, func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) })
-				require.Equal(t, []string{fmt.Sprintf("fast-sandbox interception resolved: mode=%s source=%s actions=%s bound-host-protocols=%s", tc.wantMode, tc.source, version.label, tc.protocols)}, lines)
-			})
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			clearFSBInterceptionEnv(t)
+			if tc.mode != "" {
+				t.Setenv(constants.EnvFSBInterceptionMode, tc.mode)
+			}
+			if tc.alias {
+				t.Setenv(constants.EnvExperimentalRevisionRuntime, "true")
+				t.Setenv(constants.EnvExperimentalFSBTLSAdmission, "true")
+			}
+			old := fsbMitmproxyHome
+			fsbMitmproxyHome = func() (string, error) { return t.TempDir(), nil }
+			t.Cleanup(func() { fsbMitmproxyHome = old })
+			mode, err := revisionRuntimeStartup(constants.ProfileFastSandbox)
+			require.NoError(t, err)
+			var lines []string
+			logFastSandboxInterception(constants.ProfileFastSandbox, mode, func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) })
+			require.Equal(t, []string{fmt.Sprintf("fast-sandbox interception resolved: mode=%s source=%s actions=v1 bound-host-protocols=%s", tc.wantMode, tc.source, tc.protocols)}, lines)
+		})
 	}
 }
 
 func TestFSBInterceptionStartupLogSidecar(t *testing.T) {
 	for _, profile := range []string{"", "sidecar"} {
-		logFastSandboxInterception(profile, fastSandboxInterceptionMode{}, constants.ActionsAPIVersion, func(string, ...any) { t.Fatal("sidecar emitted Fast Sandbox startup log") })
+		logFastSandboxInterception(profile, fastSandboxInterceptionMode{}, func(string, ...any) { t.Fatal("sidecar emitted Fast Sandbox startup log") })
 	}
 }
 

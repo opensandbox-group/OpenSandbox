@@ -188,7 +188,7 @@ func TestFastSandboxSubjectDrainPurgeFailureDefersUnload(t *testing.T) {
 		reset := name != "rebind"
 		t.Run(name, func(t *testing.T) {
 			seed := readinessLegacySeed(t)
-			s := readinessRestart(t, seed, false)
+			s := readinessRestart(t, seed)
 			require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
 			h := readinessReceiver(t, s)
 			waitReadiness(t, s, testUID, testFenceR, testFenceA)

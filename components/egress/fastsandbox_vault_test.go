@@ -642,20 +642,4 @@ func TestVaultWritesRequireHealthySecureMitm(t *testing.T) {
 			})
 		}
 	})
-
-	t.Run("v2 strict vault endpoints also enforce MITM security gates", func(t *testing.T) {
-		seed, owner := writerTestServer(t)
-		t.Setenv(constants.EnvMitmproxyTransparent, "true")
-		t.Setenv(constants.EnvMitmproxySslInsecure, "true")
-		require.Equal(t, http.StatusPreconditionFailed, writerInit(t, seed, owner, true))
-
-		t.Setenv(constants.EnvMitmproxySslInsecure, "false")
-		require.Equal(t, http.StatusOK, writerInit(t, seed, owner, true))
-		st := writerState(t, seed, owner)
-
-		gate := mitmproxy.NewHealthGate()
-		gate.MarkDown("pinned CA unavailable")
-		seed.SetMitm(gate, 0, nil)
-		require.Equal(t, http.StatusServiceUnavailable, writerMutation(t, seed, owner, http.MethodPost, st, vaultCredential()))
-	})
 }

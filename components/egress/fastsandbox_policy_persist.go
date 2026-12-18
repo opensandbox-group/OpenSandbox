@@ -44,7 +44,6 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
-	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
@@ -54,11 +53,6 @@ import (
 // policyRecoveryState is the recovery latch payload.
 type policyRecoveryState struct {
 	reason string
-}
-
-type cachedOwnerStore struct {
-	store      vaultFileStore
-	factoryPtr uintptr
 }
 
 // policyPersistence owns the per-subject policy files: <dir>/<sandboxUid>.json,
@@ -71,9 +65,8 @@ type policyPersistence struct {
 	newFile           func(path string) (vaultFileStore, error)
 	defaultNewFilePtr uintptr
 
-	mu         sync.Mutex
-	files      map[subject.Subject]vaultFileStore
-	ownerFiles map[subject.Subject]cachedOwnerStore
+	mu    sync.Mutex
+	files map[subject.Subject]vaultFileStore
 }
 
 // newPolicyPersistence prepares the policy directory (0700) and sweeps
@@ -88,7 +81,6 @@ func newPolicyPersistence(dir string) (*policyPersistence, error) {
 		newFile:           defaultFactory,
 		defaultNewFilePtr: newFileFuncPtr(defaultFactory),
 		files:             make(map[subject.Subject]vaultFileStore),
-		ownerFiles:        make(map[subject.Subject]cachedOwnerStore),
 	}, nil
 }
 
@@ -112,49 +104,6 @@ func (p *policyPersistence) removeBundleIfPresent(target string) (policy.FileMut
 		return policy.FileUnchanged, err
 	}
 	return bundle.Delete()
-}
-
-func (p *policyPersistence) ownerStoreFor(subj subject.Subject) (vaultFileStore, error) {
-	p.mu.Lock()
-	factory := p.newFile
-	ptr := newFileFuncPtr(factory)
-	if p.ownerFiles != nil {
-		if cached, ok := p.ownerFiles[subj]; ok && cached.factoryPtr == ptr {
-			p.mu.Unlock()
-			return cached.store, nil
-		}
-	}
-	path, err := p.pathFor(subj)
-	p.mu.Unlock()
-	if err != nil {
-		return nil, err
-	}
-	store, err := factory(filepath.Clean(path) + ".owner")
-	if err != nil {
-		return nil, err
-	}
-	p.mu.Lock()
-	if p.ownerFiles == nil {
-		p.ownerFiles = make(map[subject.Subject]cachedOwnerStore)
-	}
-	if newFileFuncPtr(p.newFile) == ptr {
-		if existing, ok := p.ownerFiles[subj]; ok && existing.factoryPtr == ptr {
-			p.mu.Unlock()
-			return existing.store, nil
-		}
-		p.ownerFiles[subj] = cachedOwnerStore{store: store, factoryPtr: ptr}
-	}
-	p.mu.Unlock()
-	return store, nil
-}
-
-func (p *policyPersistence) evictOwnerStore(subj subject.Subject) {
-	if p == nil {
-		return
-	}
-	p.mu.Lock()
-	delete(p.ownerFiles, subj)
-	p.mu.Unlock()
 }
 
 func (p *policyPersistence) pathFor(subj subject.Subject) (string, error) {
@@ -282,10 +231,6 @@ func (s *fastSandboxPolicyServer) SetPolicyFiles(pp *policyPersistence) {
 	s.mu.Lock()
 	s.policyFiles = pp
 	s.mu.Unlock()
-	s.retiredOwnerMu.Lock()
-	s.retiredOwnerSeed = false
-	s.retiredOwners = make(map[subject.Subject]time.Time)
-	s.retiredOwnerMu.Unlock()
 }
 
 // reservesStatePath reports whether a driver-provided snapshot path

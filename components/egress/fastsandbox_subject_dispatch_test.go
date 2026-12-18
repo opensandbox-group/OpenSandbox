@@ -9,7 +9,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -17,10 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alibaba/opensandbox/egress/pkg/actionhandler"
-	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
-	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/egress/pkg/revision"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 	"github.com/stretchr/testify/require"
@@ -54,19 +50,15 @@ func dispatchPause(t *testing.T, s *fastSandboxPolicyServer, uid, r, a string) {
 }
 
 func TestFastSandboxSubjectDispatchRehydrateMatrix(t *testing.T) {
-	for _, cell := range []string{"store-unavailable", "unreadable", "corrupt", "unsupported", "policy-held-v1", "reload-rejected-v1", "empty-v2", "policy-held-v2", "reload-rejected-v2", "stale-v2", "protected-missing", "protected-downgrade", "strict-owner", "strict-verify"} {
+	for _, cell := range []string{"store-unavailable", "unreadable", "corrupt", "unsupported", "policy-held-v1", "reload-rejected-v1"} {
 		t.Run(cell, func(t *testing.T) {
 			s := readinessLegacySeed(t)
 			subj := subject.FromSandboxUID(testUID)
 			fence := subject.Fencing{RuntimeInstanceID: testFenceR, AttachmentID: testFenceA}
 			dispatchPause(t, s, testUID, testFenceR, testFenceA)
 			path := filepath.Join(s.vaultFiles.dir, testUID+".json")
-			raw, err := os.ReadFile(path)
-			require.NoError(t, err)
-			vf, body, err := credentialvault.DecodeVaultFile(raw)
-			require.NoError(t, err)
 			pol := mustReadinessPolicy(t, *vaultAllowPolicy())
-			if cell == "reload-rejected-v1" || cell == "reload-rejected-v2" {
+			if cell == "reload-rejected-v1" {
 				pol = mustReadinessPolicy(t, policyAllowAlt())
 			}
 			s.mu.Lock()
@@ -85,49 +77,10 @@ func TestFastSandboxSubjectDispatchRehydrateMatrix(t *testing.T) {
 			case "corrupt":
 				require.NoError(t, os.WriteFile(path, []byte("{bad"), 0600))
 			case "unsupported":
-				require.NoError(t, os.WriteFile(path, []byte(`{"version":99}`), 0600))
-			case "strict-owner":
-				s.SetActionsAPIVersion(actionhandler.APIVersionV2)
-				require.NoError(t, os.WriteFile(filepath.Join(s.policyFiles.dir, testUID+".json.owner"), []byte("{bad"), 0600))
-			case "strict-verify":
-				strict, owner := writerTestServer(t)
-				require.Equal(t, 200, writerInit(t, strict, owner, true))
-				dispatchPause(t, strict, owner.SandboxUID, owner.RuntimeInstanceID, owner.AttachmentID)
-				strict.mu.Lock()
-				delete(strict.vaults, subject.FromSandboxUID(owner.SandboxUID))
-				strict.mu.Unlock()
-				strict.rehydrateVaultReload(subject.FromSandboxUID(owner.SandboxUID), subject.Fencing{RuntimeInstanceID: owner.RuntimeInstanceID, AttachmentID: owner.AttachmentID}, pol, false)
-				require.Equal(t, 1, dispatchSuspendCount(strict))
-				return
-			case "protected-missing", "protected-downgrade":
-				// First discover real protected bytes through the lazy relay seam.
-				require.NoError(t, os.WriteFile(path, []byte(`{"version":99}`), 0600))
-				s.mu.Lock()
-				s.vaultForLocked(subj, fence)
-				s.mu.Unlock()
-				require.Equal(t, 1, dispatchSuspendCount(s))
-				if cell == "protected-missing" {
-					require.NoError(t, os.Remove(path))
-				} else {
-					require.NoError(t, os.WriteFile(path, raw, 0600))
-				}
-			case "empty-v2", "policy-held-v2", "reload-rejected-v2", "stale-v2":
-				vf.StateLineage, vf.StateRevision, vf.InitializationID = "lineage", 1, "init"
-				vf.State = credentialvault.FileStateActive
-				if cell == "empty-v2" {
-					vf.State = credentialvault.FileStateEmpty
-					vf.Revision = 0
-					body = credentialvault.VaultFileBody{}
-				}
-				if cell == "stale-v2" {
-					vf.Incarnation = "other"
-				}
-				data, e := credentialvault.EncodeVaultFileV2(vf, body)
-				require.NoError(t, e)
-				require.NoError(t, os.WriteFile(path, data, 0600))
+				require.NoError(t, os.WriteFile(path, []byte(`{"v":2,"incarnation":"rt","attachmentId":"att","revision":1,"vault":{}}`), 0600))
 			}
 			s.policyCommitMu.Lock()
-			s.rehydrateVaultReload(subj, fence, pol, cell == "policy-held-v1" || cell == "policy-held-v2")
+			s.rehydrateVaultReload(subj, fence, pol, cell == "policy-held-v1")
 			s.policyCommitMu.Unlock()
 			require.Equal(t, 1, dispatchSuspendCount(s), "exactly one authority loss, including false-to-false recovery")
 			s.mu.Lock()
@@ -139,7 +92,7 @@ func TestFastSandboxSubjectDispatchRehydrateMatrix(t *testing.T) {
 }
 
 func TestFastSandboxSubjectDispatchLazyMatrix(t *testing.T) {
-	for _, cell := range []string{"store-unavailable", "unreadable", "protected", "v2"} {
+	for _, cell := range []string{"store-unavailable", "unreadable", "unsupported"} {
 		t.Run(cell, func(t *testing.T) {
 			s := readinessLegacySeed(t)
 			dispatchPause(t, s, testUID, testFenceR, testFenceA)
@@ -156,77 +109,11 @@ func TestFastSandboxSubjectDispatchLazyMatrix(t *testing.T) {
 			case "unreadable":
 				require.NoError(t, os.Remove(path))
 				require.NoError(t, os.Mkdir(path, 0700))
-			case "protected":
-				require.NoError(t, os.WriteFile(path, []byte(`{"version":99}`), 0600))
-			case "v2":
-				data, e := credentialvault.EncodeVaultFileV2(credentialvault.VaultFile{Incarnation: testFenceR, AttachmentID: testFenceA, State: credentialvault.FileStateEmpty, StateLineage: "lineage", StateRevision: 1, InitializationID: "init"}, credentialvault.VaultFileBody{})
-				require.NoError(t, e)
-				require.NoError(t, os.WriteFile(path, data, 0600))
+			case "unsupported":
+				require.NoError(t, os.WriteFile(path, []byte(`{"v":2,"incarnation":"rt","attachmentId":"att","revision":1,"vault":{}}`), 0600))
 			}
 			rec := doVault(t, s, "GET", testUID, "", "")
 			require.Equal(t, 503, rec.Code)
-			require.Equal(t, 1, dispatchSuspendCount(s))
-		})
-	}
-}
-
-func TestFastSandboxSubjectDispatchWriterMatrix(t *testing.T) {
-	for _, cell := range []string{"owner-lost", "state-mismatch", "verify-missing", "rollback-restored-entry", "rollback-restored-absence", "rollback-unpublished", "rollback-uncertain", "vault-uncertain"} {
-		t.Run(cell, func(t *testing.T) {
-			s, owner := writerTestServer(t)
-			subj := subject.FromSandboxUID(owner.SandboxUID)
-			if cell == "owner-lost" || cell == "state-mismatch" || cell == "verify-missing" {
-				require.Equal(t, 200, writerInit(t, s, owner, true))
-			}
-			dispatchPause(t, s, owner.SandboxUID, owner.RuntimeInstanceID, owner.AttachmentID)
-			switch cell {
-			case "owner-lost":
-				require.NoError(t, os.Remove(filepath.Join(s.policyFiles.dir, "a.json.owner")))
-				require.Equal(t, 412, doActionsV2Relay(t, s, "GET", vaultStatePrefix+"a", owner, "").Code)
-			case "state-mismatch":
-				mismatchMutationVault(t, s, owner)
-				require.Equal(t, 503, doActionsV2Relay(t, s, "GET", vaultStatePrefix+"a", owner, "").Code)
-			case "verify-missing":
-				require.NoError(t, os.Remove(filepath.Join(s.vaultFiles.dir, "a.json")))
-				require.Equal(t, 503, writerInit(t, s, owner, false))
-			default:
-				if cell == "rollback-restored-absence" {
-					s.mu.Lock()
-					delete(s.vaults, subj)
-					s.mu.Unlock()
-				}
-				before, e := os.ReadFile(filepath.Join(s.policyFiles.dir, "a.json.owner"))
-				require.NoError(t, e)
-				ownerFile := newFakeVaultFile("owner")
-				ownerFile.exists, ownerFile.data = true, before
-				s.policyFiles.newFile = func(string) (vaultFileStore, error) { return ownerFile, nil }
-				file := newFakeVaultFile("vault")
-				file.saveErr = errors.New("injected persistence failure")
-				file.saveState = policy.FileUnchanged
-				if cell == "vault-uncertain" {
-					file.saveState = policy.FileUnknown
-				}
-				file.onSave = func() {
-					if cell == "rollback-unpublished" || cell == "rollback-uncertain" {
-						ownerFile.saveErr = errors.New("injected rollback failure")
-						ownerFile.saveState = policy.FileUnchanged
-						if cell == "rollback-uncertain" {
-							ownerFile.saveState = policy.FileUnknown
-						}
-					}
-				}
-				s.vaultFiles.files[subj] = file
-				require.Equal(t, 503, writerInit(t, s, owner, true))
-				if cell == "rollback-restored-entry" || cell == "rollback-restored-absence" {
-					s.mu.Lock()
-					authoritative := s.subjectVaultAuthoritativeLocked(subj)
-					q := s.subjectDrain.queue.contents()
-					s.mu.Unlock()
-					require.True(t, authoritative)
-					require.GreaterOrEqual(t, len(q), 2)
-					require.NotNil(t, q[len(q)-1].snapshot, "confirmed rollback must restore installation after suspend")
-				}
-			}
 			require.Equal(t, 1, dispatchSuspendCount(s))
 		})
 	}
@@ -423,31 +310,6 @@ func TestSubjectDispatchLifecycleClient(t *testing.T) {
 	require.ErrorIs(t, e, revision.ErrTransportRejected, "quarantine still consumes the second slot")
 }
 
-func TestFastSandboxSubjectDispatchWorkerSuspend(t *testing.T) {
-	s, owner := writerTestServer(t)
-	require.Equal(t, 200, writerInit(t, s, owner, true))
-	readinessDrain(t, s)
-	s.recordBindingSnapshot(subject.FromSandboxUID(owner.SandboxUID), subject.Fencing{RuntimeInstanceID: owner.RuntimeInstanceID, AttachmentID: owner.AttachmentID})
-	h := readinessReceiver(t, s)
-	waitReadiness(t, s, owner.SandboxUID, owner.RuntimeInstanceID, owner.AttachmentID)
-	mismatchMutationVault(t, s, owner)
-	require.Equal(t, 503, doActionsV2Relay(t, s, "GET", vaultStatePrefix+owner.SandboxUID, owner, "").Code)
-	waitLifecycleIdle(t, s, h, 2)
-	probe := &subjectIPCChild{socket: h.SocketPath, token: h.SessionToken}
-	raw, _ := json.Marshal(map[string]string{"controlGeneration": h.ControlGeneration})
-	_, body := probe.response(t, "/v2/subjects/lifecycle-status", raw, h.SessionToken, false)
-	var receipt struct {
-		Operation string
-		Result    revision.LifecycleResult
-	}
-	require.NoError(t, json.Unmarshal(body, &receipt))
-	require.Equal(t, "suspend", receipt.Operation)
-	require.Equal(t, "suspended", receipt.Result.Outcome)
-	requireReadinessBlocked(t, s, owner.SandboxUID, owner.RuntimeInstanceID, owner.AttachmentID)
-	require.Equal(t, 200, writerInit(t, s, owner, false))
-	waitReadiness(t, s, owner.SandboxUID, owner.RuntimeInstanceID, owner.AttachmentID)
-}
-
 func TestFastSandboxSubjectDispatchWorkerFailedUnload(t *testing.T) {
 	c := launchSubjectIPCChild(t)
 	s, _, _ := fastSandboxTestServer(t)
@@ -468,64 +330,4 @@ func TestFastSandboxSubjectDispatchWorkerFailedUnload(t *testing.T) {
 	next := lifecycleTarget(t, "successor", "r2", "a2")
 	require.Equal(t, &next, view.Target)
 	require.NotNil(t, view.Revision)
-}
-
-func TestFastSandboxSubjectDispatchSuspendFencesInflightACK(t *testing.T) {
-	s, h, fault := snapshotFaultHarness(t, "held", "suspend-ack")
-	mutationPersistence(t, s)
-	s.SetActionsAPIVersion(actionhandler.APIVersionV2)
-	owner := actionsV2Owner(testUID, testFenceR, testFenceA, 1)
-	s.mu.Lock()
-	s.subjectDrain.deadline = 30 * time.Second // channels, not deadlines, order this test
-	s.mu.Unlock()
-	released, retryReleased := false, false
-	defer func() {
-		if !released {
-			close(fault.release)
-		}
-		if !retryReleased {
-			close(fault.retryRelease)
-		}
-	}()
-	wait := func(ch <-chan struct{}, message string) {
-		t.Helper()
-		select {
-		case <-ch:
-		case <-time.After(10 * time.Second):
-			t.Fatal(message)
-		}
-	}
-	require.Equal(t, 200, doActionsV2(t, s, actionsV2Body(t, actionhandler.OperationSetBinding, owner, vaultAllowPolicy())).Code)
-	wait(fault.reached, "old Commit response not held")
-	subj := subject.FromSandboxUID(testUID)
-	before := latestSubjectSnapshot(t, s, testUID)
-	// Real fresh initialization transiently revokes authority and restores the
-	// same empty snapshot while the earlier applied Commit response is held.
-	require.Equal(t, 200, writerInit(t, s, owner, true))
-	require.Equal(t, before.digest, latestSubjectSnapshot(t, s, testUID).digest)
-	requireReadinessBlocked(t, s, testUID, testFenceR, testFenceA)
-	close(fault.release)
-	released = true
-	// Reaching the recovery Prepare proves the old ACK path and the queued
-	// Suspend have both completed; the recovery install has not applied yet.
-	wait(fault.retryReached, "post-suspend recovery Prepare not held")
-	s.mu.Lock()
-	_, acked := s.subjectDrain.acked[subj]
-	s.mu.Unlock()
-	// Check the real hook even on the red tree, where the old ACK reappears.
-	rec := readinessHook(t, s, testUID, testFenceR, testFenceA)
-	require.False(t, acked, "pre-suspend install must not resurrect its ACK; readiness=%d %s", rec.Code, rec.Body.String())
-	require.Equal(t, 503, rec.Code, rec.Body.String())
-	require.Contains(t, rec.Body.String(), "subject snapshot not acknowledged")
-	fault.mu.Lock()
-	paths := make([]string, len(fault.events))
-	for i, event := range fault.events {
-		paths[i] = event.Path
-	}
-	fault.mu.Unlock()
-	require.Equal(t, []string{"/v2/subjects/register", "/v2/revisions/prepare", "/v2/revisions/commit", "/v2/subjects/suspend", "/v2/revisions/prepare"}, paths)
-	close(fault.retryRelease)
-	retryReleased = true
-	waitReadiness(t, s, testUID, testFenceR, testFenceA)
-	waitSubjectInstalled(t, h, lifecycleTarget(t, testUID, testFenceR, testFenceA), before)
 }

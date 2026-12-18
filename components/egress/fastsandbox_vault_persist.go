@@ -382,12 +382,10 @@ func (p *vaultPersistence) isSealed(subj subject.Subject) bool {
 }
 
 type lazyVaultDiskProbe struct {
-	checked             bool
-	sealed              bool
-	degraded            string
-	vaultStateUnknown   bool
-	vaultStateProtected bool
-	fileMeta            vaultFileMetadata
+	checked           bool
+	sealed            bool
+	degraded          string
+	vaultStateUnknown bool
 }
 
 func probeLazyVaultDiskState(vp *vaultPersistence, subj subject.Subject) lazyVaultDiskProbe {
@@ -417,13 +415,8 @@ func probeLazyVaultDiskState(vp *vaultPersistence, subj subject.Subject) lazyVau
 	if decodeErr == nil && vf.Version == credentialvault.VaultFileVersion {
 		return out
 	}
-	out.vaultStateProtected = true
 	out.vaultStateUnknown = true
-	out.degraded = "unreadable or non-v1 vault state requires a lineage-aware reload"
-	out.fileMeta = vaultFileMetadata{
-		version: vf.Version, revision: vf.Revision, state: vf.State, lineage: vf.StateLineage,
-		stateRevision: vf.StateRevision, initializationID: vf.InitializationID,
-	}
+	out.degraded = "unreadable or unsupported vault file schema"
 	return out
 }
 
@@ -434,15 +427,8 @@ func applyLazyVaultDiskProbe(entry *vaultEntry, probe lazyVaultDiskProbe) {
 	if probe.sealed {
 		entry.sealed = true
 	}
-	if entry.vaultStateProtected {
-		return
-	}
 	entry.degraded = probe.degraded
 	entry.vaultStateUnknown = probe.vaultStateUnknown
-	if probe.vaultStateProtected {
-		entry.vaultStateProtected = true
-		entry.fileMeta = probe.fileMeta
-	}
 }
 
 // inspectLazyVaultStateLocked discovers only whether a lazy vault must stay
@@ -450,7 +436,7 @@ func applyLazyVaultDiskProbe(entry *vaultEntry, probe lazyVaultDiskProbe) {
 // which to reload legacy contents, so this deliberately does not import or
 // quarantine v1 files. Callers hold s.mu.
 func (s *fastSandboxPolicyServer) inspectLazyVaultStateLocked(subj subject.Subject, entry *vaultEntry) {
-	if s.vaultFiles == nil || entry.vaultStateProtected {
+	if s.vaultFiles == nil {
 		return
 	}
 	probe := probeLazyVaultDiskState(s.vaultFiles, subj)
@@ -485,13 +471,8 @@ func (s *fastSandboxPolicyServer) purgeVaultFile(subj subject.Subject) error {
 
 // vaultPurgeMemoryStatusLocked checks in-memory vault entry protection under s.mu.
 func (s *fastSandboxPolicyServer) vaultPurgeMemoryStatusLocked(subj subject.Subject) (int, error) {
-	if entry, ok := s.vaults[subj]; ok {
-		if entry.vaultStateUnknown {
-			return http.StatusServiceUnavailable, errors.New("vault state is unknown; refusing lifecycle purge")
-		}
-		if entry.fileMeta.version >= credentialvault.VaultFileVersion2 {
-			return http.StatusConflict, errors.New("v2 vault state is read-only until lineage-aware lifecycle writes are supported")
-		}
+	if entry, ok := s.vaults[subj]; ok && entry.vaultStateUnknown {
+		return http.StatusServiceUnavailable, errors.New("vault state is unknown; refusing lifecycle purge")
 	}
 	return 0, nil
 }
@@ -518,15 +499,12 @@ func (s *fastSandboxPolicyServer) vaultPurgeStatus(subj subject.Subject) (int, e
 	if !snapshot.Exists() {
 		return 0, nil
 	}
-	vf, _, decodeErr := credentialvault.DecodeVaultFile(snapshot.Data())
+	_, _, decodeErr := credentialvault.DecodeVaultFile(snapshot.Data())
 	if errors.Is(decodeErr, credentialvault.ErrUnsupportedFileVersion) {
 		return http.StatusServiceUnavailable, errors.New("vault file schema is unknown; refusing lifecycle purge")
 	}
-	if decodeErr == nil && vf.Version >= credentialvault.VaultFileVersion2 {
-		return http.StatusConflict, errors.New("v2 vault state is read-only until lineage-aware lifecycle writes are supported")
-	}
-	// Corrupt v1 files retain the pre-existing terminal cleanup behavior. A
-	// recognized v2/unknown schema is never deleted through this v1 path.
+	// Corrupt v1 files retain the pre-existing terminal cleanup behavior.
+	// Unknown/higher schema versions (including reserved v2) are preserved.
 	return 0, nil
 }
 
@@ -642,15 +620,6 @@ func (s *fastSandboxPolicyServer) clearVaultDegradedLocked(subj subject.Subject)
 	}
 }
 
-// resetV1VaultFileMetaLocked clears cached v1 file metadata when DELETE unlinks
-// the persisted v1 vault file.
-func (s *fastSandboxPolicyServer) resetV1VaultFileMetaLocked(subj subject.Subject) {
-	if e, ok := s.vaults[subj]; ok && e.fileMeta.version < credentialvault.VaultFileVersion2 {
-		e.fileMeta = vaultFileMetadata{}
-		s.setSubjectVaultEntryLocked(subj, e)
-	}
-}
-
 // degradedVaultUIDs lists the subjects with a degraded vault, as raw sandbox
 // UIDs, sorted for stable surfacing.
 func (s *fastSandboxPolicyServer) degradedVaultUIDs() []string {
@@ -708,53 +677,16 @@ func (s *fastSandboxPolicyServer) degradedVaultUIDsLocked() []string {
 func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fence subject.Fencing, pol *policy.NetworkPolicy, policyDegraded bool) {
 	s.mu.RLock()
 	vp := s.vaultFiles
-	actionsVer := s.actionsAPIVersion
+	if e, live := s.vaults[subj]; live && e.fence == fence && !e.vaultStateUnknown {
+		s.mu.RUnlock()
+		return
+	}
 	s.mu.RUnlock()
 	if vp == nil {
 		return
 	}
-	// The strict writer never infers initialization/recovery from file absence.
-	// Its separate verify operation must re-establish the in-process ACK.
-	if actionsVer == "sandbox.fast.io/actions/v2" {
-		record, err := s.readOwnerRecord(subj)
-		if err != nil {
-			s.mu.Lock()
-			entry, live := s.vaults[subj]
-			if !live || entry.fence != fence {
-				s.setSubjectVaultEntryLocked(subj, vaultEntry{store: credentialvault.NewSubjectStore(), fence: fence, vaultStateUnknown: true, degraded: "strict owner authority unavailable"})
-			}
-			s.mu.Unlock()
-			return
-		}
-		if record != nil && record.VaultContract != nil {
-			s.mu.Lock()
-			entry, live := s.vaults[subj]
-			if !live || entry.fence != fence || !entry.v2Verified {
-				s.setSubjectVaultEntryLocked(subj, vaultEntry{store: credentialvault.NewSubjectStore(), fence: fence, vaultStateUnknown: true, vaultStateProtected: true, degraded: "Vault initialization verification required"})
-			}
-			s.mu.Unlock()
-			return
-		}
-	}
-	s.mu.RLock()
-	protectedBefore := false
-	previousMeta := vaultFileMetadata{}
-	if e, live := s.vaults[subj]; live {
-		if e.fence == fence && !e.vaultStateUnknown {
-			s.mu.RUnlock()
-			return
-		}
-		if e.fence == fence {
-			protectedBefore = e.vaultStateProtected
-			previousMeta = e.fileMeta
-		}
-	}
-	s.mu.RUnlock()
 
-	entry := vaultEntry{
-		store: credentialvault.NewSubjectStore(), fence: fence,
-		fileMeta: previousMeta, vaultStateProtected: protectedBefore,
-	}
+	entry := vaultEntry{store: credentialvault.NewSubjectStore(), fence: fence}
 	fs, err := vp.storeFor(subj)
 	if err != nil {
 		entry.degraded = fmt.Sprintf("vault file store unavailable: %v", err)
@@ -774,39 +706,16 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 		entry.vaultStateUnknown = true
 		log.Warnf("subject %s: %s", subj, entry.degraded)
 	case !snap.Exists():
-		if entry.vaultStateProtected {
-			// A previously observed v2/unsupported file disappearing is not
-			// evidence of a fresh v1 subject. Keep its provenance sticky for
-			// this fence so a relay write cannot replace it with v1.
-			entry.degraded = "previously protected vault state disappeared; refusing legacy fallback"
-			entry.vaultStateUnknown = true
-			log.Warnf("subject %s: %s", subj, entry.degraded)
-		}
-		// Otherwise a fresh subject has nothing persisted to recover.
+		// Fresh subject has nothing persisted to recover.
 	default:
 		vf, body, decErr := credentialvault.DecodeVaultFile(snap.Data())
-		unsupported := errors.Is(decErr, credentialvault.ErrUnsupportedFileVersion)
-		if vf.Version >= credentialvault.VaultFileVersion2 || unsupported {
-			entry.vaultStateProtected = true
-		}
-		legacyDowngrade := protectedBefore && vf.Version < credentialvault.VaultFileVersion2 && !unsupported
-		if !legacyDowngrade {
-			entry.fileMeta = vaultFileMetadata{
-				version: vf.Version, revision: vf.Revision, state: vf.State, lineage: vf.StateLineage,
-				stateRevision: vf.StateRevision, initializationID: vf.InitializationID,
-			}
-		}
 		switch {
-		case legacyDowngrade:
-			entry.degraded = "previously protected vault state was replaced by a legacy file; refusing downgrade"
-			entry.vaultStateUnknown = true
-			log.Warnf("subject %s: %s", subj, entry.degraded)
 		case decErr != nil && errors.Is(decErr, credentialvault.ErrUnsupportedFileVersion):
-			// A newer or unreadable v2 state must remain available for a
-			// compatible reader; never quarantine or expose it as absent.
+			// A newer/unsupported schema (including reserved version 2) must
+			// remain preserved on disk; never quarantine or expose it as absent.
 			entry.degraded = fmt.Sprintf("vault file version not readable by this egress: %v", decErr)
 			entry.vaultStateUnknown = true
-			log.Warnf("subject %s: %s (file preserved for the newer writer)", subj, entry.degraded)
+			log.Warnf("subject %s: %s (file preserved)", subj, entry.degraded)
 		case decErr != nil:
 			// Structurally corrupt: quarantine so the degradation cannot
 			// outlive this process via the file.
@@ -820,35 +729,19 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 			// WITHOUT quarantining the file — a policy/vault relay write
 			// heals the slice.
 			entry.degraded = "held degraded: the recorded policy is degraded at this restart"
-			entry.vaultStateUnknown = vf.Version >= credentialvault.VaultFileVersion2
-			log.Warnf("subject %s: %s (file kept)", subj, entry.degraded)
-		case vf.Version == credentialvault.VaultFileVersion2 && vf.State == credentialvault.FileStateEmpty:
-			// Empty is an explicit initialization decision, not a legacy
-			// absence. This stage cannot verify its mode/owner contract.
-			entry.degraded = "explicit empty vault state requires the strict mode protocol"
-			entry.vaultStateUnknown = true
 			log.Warnf("subject %s: %s (file kept)", subj, entry.degraded)
 		case (subject.Fencing{RuntimeInstanceID: vf.Incarnation, AttachmentID: vf.AttachmentID}).Matches(fence):
-			if vf.Version == credentialvault.VaultFileVersion2 && vf.State == credentialvault.FileStateDeleted {
-				log.Infof("subject %s: deleted v2 vault state reloaded (stateRevision %d)", subj, vf.StateRevision)
-			} else if err := entry.store.Reload(vf.Revision, credentialvault.CreateRequest(body), pol); err != nil {
+			if err := entry.store.Reload(vf.Revision, credentialvault.CreateRequest(body), pol); err != nil {
 				entry.degraded = fmt.Sprintf("vault file reload rejected: %v", err)
-				entry.vaultStateUnknown = vf.Version >= credentialvault.VaultFileVersion2
 				log.Warnf("subject %s: %s (file kept; a policy/vault relay write heals the slice)", subj, entry.degraded)
 			} else {
 				log.Infof("subject %s: vault reloaded from file (version %d, revision %d, incarnation %s)", subj, vf.Version, vf.Revision, vf.Incarnation)
 			}
 		default:
-			if vf.Version >= credentialvault.VaultFileVersion2 {
-				entry.degraded = "v2 vault file owner does not match the current runtime fence"
-				entry.vaultStateUnknown = true
-				log.Warnf("subject %s: %s (file preserved)", subj, entry.degraded)
+			if _, delErr := fs.Delete(); delErr != nil {
+				log.Warnf("subject %s: stale vault file purge failed (stays fenced out): %v", subj, delErr)
 			} else {
-				if _, delErr := fs.Delete(); delErr != nil {
-					log.Warnf("subject %s: stale vault file purge failed (stays fenced out): %v", subj, delErr)
-				} else {
-					log.Infof("subject %s: stale vault file discarded (fence %s/%s ≠ %s/%s)", subj, vf.Incarnation, vf.AttachmentID, fence.RuntimeInstanceID, fence.AttachmentID)
-				}
+				log.Infof("subject %s: stale vault file discarded (fence %s/%s ≠ %s/%s)", subj, vf.Incarnation, vf.AttachmentID, fence.RuntimeInstanceID, fence.AttachmentID)
 			}
 		}
 	}

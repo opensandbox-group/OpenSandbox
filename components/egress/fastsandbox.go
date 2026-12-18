@@ -49,15 +49,11 @@ import (
 // on the shared dnsproxy.
 func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.UpstreamProxySpec, interceptionMode fastSandboxInterceptionMode) {
 	log.Infof("egress profile: fast-sandbox (multi-sandbox control plane)")
-	actionsAPIVersion, err := constants.ParseFastSandboxActionsAPIVersion(os.Getenv(constants.EnvFastSandboxActionsAPIVersion))
-	if err != nil {
-		log.Fatalf("fast-sandbox Actions protocol: %v", err)
-	}
-	if err := validateOwnerDomain(os.Getenv(constants.EnvEgressPolicyDir), actionsAPIVersion); err != nil {
+	if err := rejectStrictOwnerRecords(os.Getenv(constants.EnvEgressPolicyDir)); err != nil {
 		log.Fatalf("fast-sandbox Actions domain: %v", err)
 	}
 
-	logFastSandboxInterception(constants.ProfileFastSandbox, interceptionMode, actionsAPIVersion, log.Infof)
+	logFastSandboxInterception(constants.ProfileFastSandbox, interceptionMode, log.Infof)
 
 	otelShutdown, err := telemetry.InitWithTracing(ctx)
 	if err != nil {
@@ -119,7 +115,6 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	if fastSandboxSrv.maxEgressRules > 0 {
 		log.Infof("fast-sandbox policy relay: max egress rules per policy (PUT/PATCH) = %d (set %s=0 to disable)", fastSandboxSrv.maxEgressRules, constants.EnvMaxEgressRules)
 	}
-	fastSandboxSrv.SetActionsAPIVersion(actionsAPIVersion)
 	// The startup snapshot above is re-staged by the reload job every minute,
 	// so configmap-mounted rule changes need no restart.
 	fastSandboxSrv.SetAlwaysRuleLoader(loader)
@@ -304,7 +299,6 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	log.Infof("fast-sandbox policy server listening on %s (Sandbox Actions Handler)", httpAddr)
 
 	fastSandboxSrv.startAlwaysRuleReloadJob()
-	fastSandboxSrv.startOwnerTombstoneGCJob()
 
 	// Per-subject connection refresh: active TCP connections keep their
 	// dynamic leases alive (bucketed by source IP from the Pod netns
@@ -331,6 +325,27 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	// ApplyReset before serving.
 	log.Infof("fast-sandbox profile shutdown complete")
 	_ = os.Stderr.Sync()
+}
+
+// rejectStrictOwnerRecords prevents Actions v1 from opening a policy directory
+// that still holds retired experimental Actions v2 owner records.
+func rejectStrictOwnerRecords(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".json.owner") {
+			return fmt.Errorf("strict owner records exist; Actions v1 cannot open this domain")
+		}
+	}
+	return nil
 }
 
 // sameStateDir reports whether two state-directory paths resolve to the

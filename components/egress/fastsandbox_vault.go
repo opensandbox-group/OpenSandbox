@@ -64,37 +64,17 @@ func validVaultSubjectID(uid string) bool {
 // handleVaultRelay serves /vault/{sandboxUid} for all four relay verbs.
 func (s *fastSandboxPolicyServer) handleVaultRelay(w http.ResponseWriter, r *http.Request) {
 	var respond func()
-	// In v2 compatibility mode release the owner stripe before waiting for IPC.
 	defer func() {
 		if respond != nil {
 			respond()
 		}
 	}()
-	prefix := constants.VaultRelayPathPrefix
-	if s.actionsAPIVersion == constants.ActionsAPIVersionV2 {
-		prefix = constants.ActionsV2VaultRelayPathPrefix
-	}
-	uid := strings.TrimPrefix(r.URL.Path, prefix)
+	uid := strings.TrimPrefix(r.URL.Path, constants.VaultRelayPathPrefix)
 	if !validVaultSubjectID(uid) {
 		http.Error(w, "missing or invalid sandbox uid in path", http.StatusBadRequest)
 		return
 	}
-	if s.actionsAPIVersion == constants.ActionsAPIVersionV2 {
-		ownerLock := s.ownerLock(subject.FromSandboxUID(uid))
-		ownerLock.RLock()
-		defer ownerLock.RUnlock()
-	}
-	if !s.validateRelayOwner(w, r, uid) {
-		return
-	}
 	subj := subject.FromSandboxUID(uid)
-	if s.actionsAPIVersion == constants.ActionsAPIVersionV2 && r.Method != http.MethodGet {
-		record, err := s.readOwnerRecord(subj)
-		if err != nil || record != nil && record.VaultContract != nil {
-			http.Error(w, "Vault writer requires the conditional state endpoint", http.StatusPreconditionRequired)
-			return
-		}
-	}
 	switch r.Method {
 	case http.MethodGet:
 		full, status, msg, err := s.readRelayVault(r, subj)
@@ -170,7 +150,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		var lazyProbe lazyVaultDiskProbe
 		s.mu.RLock()
 		existing, hasEntry := s.vaults[subj]
-		needLazyProbe := !hasEntry || existing.fence != fence || (existing.lazyVaultProbe && existing.vaultStateUnknown && !existing.vaultStateProtected)
+		needLazyProbe := !hasEntry || existing.fence != fence || (existing.lazyVaultProbe && existing.vaultStateUnknown)
 		vp := s.vaultFiles
 		s.mu.RUnlock()
 		if needLazyProbe {
@@ -221,12 +201,6 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 			if entry.vaultStateUnknown {
 				s.mu.Unlock()
 				return func() { http.Error(w, "vault state is unknown; refusing mutation", http.StatusServiceUnavailable) }
-			}
-			if entry.fileMeta.version >= credentialvault.VaultFileVersion2 {
-				s.mu.Unlock()
-				return func() {
-					http.Error(w, "v2 vault state is read-only until lineage-aware writes are supported", http.StatusConflict)
-				}
 			}
 			degraded = entry.degraded != ""
 		}
@@ -334,9 +308,6 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 					if commitErr != nil {
 						return commitErr
 					}
-				}
-				if r.Method == http.MethodDelete {
-					s.resetV1VaultFileMetaLocked(subj)
 				}
 				s.clearVaultDegradedLocked(subj)
 				if r.Method == http.MethodDelete {
@@ -538,7 +509,7 @@ func (s *fastSandboxPolicyServer) readRelayVault(r *http.Request, subj subject.S
 		s.mu.RUnlock()
 		return credentialvault.FullRevision{}, http.StatusPreconditionFailed, "expectedIncarnation mismatch", nil
 	}
-	if entry, ok := s.vaults[subj]; ok && entry.fence == fence && !(entry.lazyVaultProbe && entry.vaultStateUnknown && !entry.vaultStateProtected) {
+	if entry, ok := s.vaults[subj]; ok && entry.fence == fence && !(entry.lazyVaultProbe && entry.vaultStateUnknown) {
 		if entry.sealed {
 			s.mu.RUnlock()
 			return credentialvault.FullRevision{}, http.StatusConflict, "subject vault is sealed (paused); the bundle copy is already taken", nil

@@ -86,7 +86,7 @@ func TestRevisionRuntimeStartupRejectsBeforeProfileOrNetwork(t *testing.T) {
 	clearFSBInterceptionEnv(t)
 	for _, item := range []struct{ name, profile, extras, diagnostic string }{
 		{"sidecar-extra", "", "8443", constants.EnvMitmproxyExtraPorts},
-		{"fast-live", constants.ProfileFastSandbox, "", "fast-sandbox Actions protocol:"},
+		{"fast-live", constants.ProfileFastSandbox, "", "fast-sandbox Actions domain:"},
 	} {
 		t.Run(item.name, func(t *testing.T) {
 			t.Setenv(child, "1")
@@ -94,8 +94,10 @@ func TestRevisionRuntimeStartupRejectsBeforeProfileOrNetwork(t *testing.T) {
 			t.Setenv(constants.EnvEgressProfile, item.profile)
 			t.Setenv(constants.EnvMitmproxyExtraPorts, item.extras)
 			if item.profile == constants.ProfileFastSandbox {
-				// Reach profile dispatch, but stop before any network setup.
-				t.Setenv(constants.EnvFastSandboxActionsAPIVersion, "invalid")
+				// Reach profile dispatch, but stop before any network setup via the retired strict-owner guard.
+				policyDir := t.TempDir()
+				require.NoError(t, os.WriteFile(filepath.Join(policyDir, "sentinel.json.owner"), []byte("{}"), 0o600))
+				t.Setenv(constants.EnvEgressPolicyDir, policyDir)
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -313,8 +315,8 @@ func TestFSBInterceptionStartupRejectsBeforeDispatch(t *testing.T) {
 		{"ignore", "", "", "ignore_hosts: ['private.invalid']", "ignore_hosts"},
 		{"allow", "", "", "allow_hosts: ['private.invalid']", "allow_hosts"},
 		{"alias", constants.EnvFSBInterceptionMode, "all", "", constants.EnvExperimentalRevisionRuntime},
-		{"deprecated", "", "", "", "fast-sandbox Actions protocol:"},
-		{"default-ready", "", "", "", "fast-sandbox Actions protocol:"},
+		{"deprecated", "", "", "", "fast-sandbox Actions domain:"},
+		{"default-ready", "", "", "", "fast-sandbox Actions domain:"},
 		{"revision-false", constants.EnvExperimentalRevisionRuntime, "false", "", constants.EnvExperimentalRevisionRuntime},
 		{"admission-false", constants.EnvExperimentalFSBTLSAdmission, "false", "", constants.EnvExperimentalFSBTLSAdmission},
 		{"malformed", "", "", "private: [", "invalid mitmproxy configuration"},
@@ -327,7 +329,9 @@ func TestFSBInterceptionStartupRejectsBeforeDispatch(t *testing.T) {
 				if entry == "explicit" {
 					t.Setenv(constants.EnvFSBInterceptionMode, "credential-bound")
 				}
-				t.Setenv(constants.EnvFastSandboxActionsAPIVersion, "invalid")
+				policyDir := t.TempDir()
+				require.NoError(t, os.WriteFile(filepath.Join(policyDir, "sentinel.json.owner"), []byte("{}"), 0o600))
+				t.Setenv(constants.EnvEgressPolicyDir, policyDir)
 				home := t.TempDir()
 				t.Setenv("OPENSANDBOX_TEST_FSB_HOME", home)
 				require.NoError(t, os.Mkdir(filepath.Join(home, ".mitmproxy"), 0700))

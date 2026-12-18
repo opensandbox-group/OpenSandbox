@@ -72,26 +72,16 @@ func classifyFastSandboxRoute(path string) (route string, sandboxUID string, isP
 		return "/healthz", "", true
 	case constants.ActionsStatusPath:
 		return constants.ActionsStatusPath, "", true
-	case constants.ActionsV2StatusPath:
-		return constants.ActionsV2StatusPath, "", true
 	case constants.ActionsDispatchPath:
 		return constants.ActionsDispatchPath, "", false
-	case constants.ActionsV2DispatchPath:
-		return constants.ActionsV2DispatchPath, "", false
 	}
 
 	for _, candidate := range []struct {
 		prefix string
 		route  string
 	}{
-		{constants.ActionsV2PolicyRelayPathPrefix, constants.ActionsV2PolicyRelayPathPrefix + "{uid}"},
-		{constants.ActionsV2VaultRelayPathPrefix, constants.ActionsV2VaultRelayPathPrefix + "{uid}"},
-		{constants.ActionsV2OwnerPathPrefix, constants.ActionsV2OwnerPathPrefix + "{uid}"},
 		{constants.PolicyRelayPathPrefix, constants.PolicyRelayPathPrefix + "{uid}"},
 		{constants.VaultRelayPathPrefix, constants.VaultRelayPathPrefix + "{uid}"},
-		{"/vault-state/", "/vault-state/{uid}"},
-		{vaultInitializationPrefix, vaultInitializationPrefix + "{uid}"},
-		{vaultStatePrefix, vaultStatePrefix + "{uid}"},
 	} {
 		if strings.HasPrefix(path, candidate.prefix) {
 			uid := strings.Trim(strings.TrimPrefix(path, candidate.prefix), "/")

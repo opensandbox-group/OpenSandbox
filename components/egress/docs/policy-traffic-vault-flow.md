@@ -6,7 +6,7 @@ The sidecar profile differs (single policy, `hook output`, iptables DNS REDIRECT
 
 ## 1. Subject lifecycle: fastlet action protocol → deny-first → active
 
-The Fastlet is the sole lifecycle dispatcher (Sandbox Actions Handler protocol, `sandbox.fast.io/actions/v1`, or `sandbox.fast.io/actions/v2` when `OPENSANDBOX_EGRESS_FAST_SANDBOX_ACTIONS_API_VERSION=sandbox.fast.io/actions/v2`). The egress Handler implements `GET /_fastlet/v1/actions/status` (process incarnation probe) and `POST /_fastlet/v1/actions` (`SET_BINDING` / `LIFECYCLE_HOOK` / `REMOVE_BINDING`, plus their `/_fastlet/v2/` strict-owner counterparts). The binding input seeds the initial policy for a fresh subject; once persisted via the policy relay (`/policy/{sandboxUid}` under `OPENSANDBOX_EGRESS_POLICY_DIR`), recorded relay state supersedes bootstrap binding input across restarts. The attachment block carries the network identity (source IP, gateway, veth, private CIDR).
+The Fastlet is the sole lifecycle dispatcher (Sandbox Actions Handler protocol, `sandbox.fast.io/actions/v1`). The egress Handler implements `GET /_fastlet/v1/actions/status` (process incarnation probe) and `POST /_fastlet/v1/actions` (`SET_BINDING` / `LIFECYCLE_HOOK` / `REMOVE_BINDING`). The binding input seeds the initial policy for a fresh subject; once persisted via the policy relay (`/policy/{sandboxUid}` under `OPENSANDBOX_EGRESS_POLICY_DIR`), recorded relay state supersedes bootstrap binding input across restarts. The attachment block carries the network identity (source IP, gateway, veth, private CIDR).
 
 A subject is fail-closed from the moment `SET_BINDING` registers it until its `sandbox.data-plane-ready` Hook succeeds: registration installs deny-first rules immediately, the policy is held pending, and DNS keeps denying.
 
@@ -28,7 +28,7 @@ Recovery after egress restart: `ApplyReset` wipes the table, the Handler serves 
 
 The egress listener binds the Pod netns loopback only. It serves the action endpoints (Fastlet) and `/healthz` — there is no sandbox-reachable control surface and no proxy-route surface (the earlier fastlet-proxy channel was superseded: identity validation moved from a proxy-injected header into the FastPath control plane).
 
-Two concerns, unified relay persistence: `SET_BINDING` seeds initial policy on create, while runtime policy mutations (`PUT` / `PATCH` / `DELETE`) ride the FastPath handler-relay to `/policy/{sandboxUid}` (or `/_fastlet/v2/relay/policy/{sandboxUid}`) and persist one atomic policy file per subject under `OPENSANDBOX_EGRESS_POLICY_DIR`. The credential vault is likewise egress-held and rides the FastPath handler-relay (`InvokeHandlerAction`) to `/vault/{sandboxUid}` (or the v2 conditional writer endpoints), storing vault state in egress memory plus an egress-local per-subject file under `OPENSANDBOX_EGRESS_VAULT_DIR` (OSEP-0022).
+Two concerns, unified relay persistence: `SET_BINDING` seeds initial policy on create, while runtime policy mutations (`PUT` / `PATCH` / `DELETE`) ride the FastPath handler-relay to `/policy/{sandboxUid}` and persist one atomic policy file per subject under `OPENSANDBOX_EGRESS_POLICY_DIR`. The credential vault is likewise egress-held and rides the FastPath handler-relay (`InvokeHandlerAction`) to `/vault/{sandboxUid}`, storing vault state in egress memory plus an egress-local per-subject file under `OPENSANDBOX_EGRESS_VAULT_DIR` (OSEP-0022).
 
 ```mermaid
 sequenceDiagram
