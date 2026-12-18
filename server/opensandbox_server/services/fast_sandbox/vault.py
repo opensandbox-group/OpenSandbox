@@ -28,7 +28,9 @@ vault state is persisted server-side.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
+from threading import Lock
 from typing import Any, Optional
 
 from fastapi import HTTPException
@@ -338,28 +340,82 @@ def _relay(
 
 
 _WRITER_VERSION = "sandbox.fast.io/vault-writer/v2"
+_V2_WRITER_CACHE_MAX_UIDS = 4096
 
 
-def _read_writer_state(service, sandbox_id: str) -> Optional[dict]:
-    """Read once before constructing a write; never refresh a stale token.
+class _BoundedUIDSet:
+    """Thread-safe bounded LRU set tracking Sandbox UIDs confirmed on vault-writer/v2."""
 
-    Only 404 means this endpoint is not selected/supported. All uncertainty
-    fails closed. Even on fallback an initialized v2 receiver rejects the
-    legacy mutation endpoint, so an old server cannot write without a token.
+    def __init__(self, maxsize: int = _V2_WRITER_CACHE_MAX_UIDS) -> None:
+        self._maxsize = maxsize
+        self._lock = Lock()
+        self._uids: OrderedDict[str, None] = OrderedDict()
+
+    def contains(self, uid: str) -> bool:
+        with self._lock:
+            if uid not in self._uids:
+                return False
+            self._uids.move_to_end(uid)
+            return True
+
+    def add(self, uid: str) -> None:
+        with self._lock:
+            self._uids[uid] = None
+            self._uids.move_to_end(uid)
+            if len(self._uids) > self._maxsize:
+                self._uids.popitem(last=False)
+
+
+def new_v2_writer_cache(maxsize: int = _V2_WRITER_CACHE_MAX_UIDS) -> _BoundedUIDSet:
+    return _BoundedUIDSet(maxsize=maxsize)
+
+
+def _is_v2_writer(service, uid: str) -> bool:
+    cache = getattr(service, "_v2_vault_writer_uids", None)
+    return isinstance(cache, _BoundedUIDSet) and cache.contains(uid)
+
+
+def _remember_v2_writer(service, uid: str) -> None:
+    cache = getattr(service, "_v2_vault_writer_uids", None)
+    if isinstance(cache, _BoundedUIDSet):
+        cache.add(uid)
+
+
+def _read_writer_state(
+    service,
+    sandbox_id: str,
+    *,
+    target: Optional[tuple[str, str]] = None,
+) -> dict:
+    """Read verified v2 writer state once before constructing a write; never refresh a stale token.
+
+    Called only after ``/vault/{uid}`` signals 428 Precondition Required or once
+    the Sandbox UID has already been confirmed on ``vault-writer/v2``. All
+    uncertainty (including an inconsistent 404 on ``/vault-state/{uid}``) fails
+    closed without falling back to the legacy endpoint.
     """
-    target = _resolve_subject(service, sandbox_id)
+    resolved_target = target or _resolve_subject(service, sandbox_id)
     try:
-        _, body = _relay(service, sandbox_id, method="GET", state_endpoint=True, target=target)
+        _, body = _relay(
+            service,
+            sandbox_id,
+            method="GET",
+            state_endpoint=True,
+            target=resolved_target,
+        )
     except HTTPException as exc:
-        if exc.status_code == 404:
-            return None
+        if exc.status_code == status.HTTP_404_NOT_FOUND:
+            raise vault_relay_error(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "Credential Vault internal state was invalid.",
+            ) from exc
         raise
     try:
         result = json.loads(body)
         token = result["token"]
         if (
             result["version"] != _WRITER_VERSION
-            or result["owner"]["sandboxUid"] != target[1]
+            or result["owner"]["sandboxUid"] != resolved_target[1]
             or not isinstance(result["initializationId"], str)
             or not result["initializationId"]
             or not isinstance(token["lineage"], str)
@@ -372,7 +428,8 @@ def _read_writer_state(service, sandbox_id: str) -> Optional[dict]:
             raise ValueError("invalid state")
     except (UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
         raise vault_relay_error(503, "Credential Vault internal state was invalid.") from exc
-    result["_target"] = target
+    _remember_v2_writer(service, resolved_target[1])
+    result["_target"] = resolved_target
     return result
 
 
@@ -397,18 +454,36 @@ def relay_create(
     service, sandbox_id: str, request: CredentialVaultCreateRequest
 ) -> dict:
     """POST create-only; 409 when a vault already exists."""
-    state = _read_writer_state(service, sandbox_id)
-    if state is not None:
-        body = _writer_mutation(service, sandbox_id, "POST", state, request.model_dump(by_alias=True, exclude_none=True))
-    else:
+    target = _resolve_subject(service, sandbox_id)
+    if not _is_v2_writer(service, target[1]):
         payload = request.model_dump_json(by_alias=True, exclude_none=True).encode("utf-8")
-        _, body = _relay(service, sandbox_id, method="POST", payload=payload)
+        try:
+            _, body = _relay(
+                service, sandbox_id, method="POST", payload=payload, target=target
+            )
+            return _normalize_ack(body)
+        except HTTPException as exc:
+            if exc.status_code != status.HTTP_428_PRECONDITION_REQUIRED:
+                raise
+    state = _read_writer_state(service, sandbox_id, target=target)
+    body = _writer_mutation(
+        service,
+        sandbox_id,
+        "POST",
+        state,
+        request.model_dump(by_alias=True, exclude_none=True),
+    )
     return _normalize_ack(body)
 
 
-def _relay_get_full(service, sandbox_id: str) -> dict:
+def _relay_get_full(
+    service,
+    sandbox_id: str,
+    *,
+    target: Optional[tuple[str, str]] = None,
+) -> dict:
     """Relay GET of the full revision INCLUDING values — internal only."""
-    _, body = _relay(service, sandbox_id, method="GET")
+    _, body = _relay(service, sandbox_id, method="GET", target=target)
     try:
         return json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -420,9 +495,16 @@ def _relay_get_full(service, sandbox_id: str) -> dict:
 
 def relay_get(service, sandbox_id: str) -> dict:
     """Public read: the full revision sanitized (values stripped)."""
-    state = _read_writer_state(service, sandbox_id)
-    full = _require_active(state) if state is not None else _relay_get_full(service, sandbox_id)
-    return sanitize_full_revision(full)
+    target = _resolve_subject(service, sandbox_id)
+    if not _is_v2_writer(service, target[1]):
+        try:
+            full = _relay_get_full(service, sandbox_id, target=target)
+            return sanitize_full_revision(full)
+        except HTTPException as exc:
+            if exc.status_code != status.HTTP_428_PRECONDITION_REQUIRED:
+                raise
+    state = _read_writer_state(service, sandbox_id, target=target)
+    return sanitize_full_revision(_require_active(state))
 
 
 def relay_patch(
@@ -435,25 +517,41 @@ def relay_patch(
     commit and the stale PATCH sees 412).
     """
     with service.vault_lock(sandbox_id):
-        state = _read_writer_state(service, sandbox_id)
-        full = _require_active(state) if state is not None else _relay_get_full(service, sandbox_id)
+        target = _resolve_subject(service, sandbox_id)
+        if not _is_v2_writer(service, target[1]):
+            try:
+                full = _relay_get_full(service, sandbox_id, target=target)
+                merged = merge_mutation(full, request)
+                _, ack = _relay(
+                    service,
+                    sandbox_id,
+                    method="PUT",
+                    payload=json.dumps(merged).encode("utf-8"),
+                    target=target,
+                )
+                return _normalize_ack(ack)
+            except HTTPException as exc:
+                if exc.status_code != status.HTTP_428_PRECONDITION_REQUIRED:
+                    raise
+        state = _read_writer_state(service, sandbox_id, target=target)
+        full = _require_active(state)
         merged = merge_mutation(full, request)
-        if state is not None:
-            ack = _writer_mutation(service, sandbox_id, "PUT", state, merged)
-        else:
-            _, ack = _relay(
-                service, sandbox_id, method="PUT", payload=json.dumps(merged).encode("utf-8")
-            )
+        ack = _writer_mutation(service, sandbox_id, "PUT", state, merged)
     return _normalize_ack(ack)
 
 
 def relay_delete(service, sandbox_id: str) -> None:
-    state = _read_writer_state(service, sandbox_id)
-    if state is not None:
-        # A local tombstone cannot confirm cutover; the writer owns that check.
-        _writer_mutation(service, sandbox_id, "DELETE", state, {})
-    else:
-        _relay(service, sandbox_id, method="DELETE")
+    target = _resolve_subject(service, sandbox_id)
+    if not _is_v2_writer(service, target[1]):
+        try:
+            _relay(service, sandbox_id, method="DELETE", target=target)
+            return
+        except HTTPException as exc:
+            if exc.status_code != status.HTTP_428_PRECONDITION_REQUIRED:
+                raise
+    state = _read_writer_state(service, sandbox_id, target=target)
+    # A local tombstone cannot confirm cutover; the writer owns that check.
+    _writer_mutation(service, sandbox_id, "DELETE", state, {})
 
 
 def _project(state: dict, records_key: str) -> dict:

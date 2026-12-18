@@ -186,6 +186,7 @@ class FastSandboxService(SandboxService, ExtensionService):
         # merged PUT stays the cross-replica backstop either way.
         self._vault_locks = [Lock() for _ in range(_VAULT_LOCK_SHARDS)]
         self._policy_locks = [Lock() for _ in range(_POLICY_LOCK_SHARDS)]
+        self._v2_vault_writer_uids = vault_relay.new_v2_writer_cache()
 
     def vault_lock(self, sandbox_id: str) -> Lock:
         """Return the process-local PATCH shard lock for one sandbox."""

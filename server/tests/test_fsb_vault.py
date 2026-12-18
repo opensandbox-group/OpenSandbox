@@ -112,17 +112,26 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
         self.writer = None
 
     def InvokeHandlerAction(self, request, context):
-        if request.path.startswith("/vault-state/"):
-            if self.writer is None:
-                return pb2.InvokeHandlerActionResponse(result=pb2.HandlerActionResult(status=404, body=b"not selected"))
-            self.calls.append((request.method, request.path, request.sandbox.expected_uid))
-            self.payloads.append(request.payload)
-            status_code, body = self.writer(request)
-            return pb2.InvokeHandlerActionResponse(result=pb2.HandlerActionResult(status=status_code, body=body))
         self.calls.append(
             (request.method, request.path, request.sandbox.expected_uid)
         )
         self.payloads.append(request.payload)
+        if request.path.startswith("/vault-state/"):
+            if self.writer is None:
+                return pb2.InvokeHandlerActionResponse(
+                    result=pb2.HandlerActionResult(status=404, body=b"not selected")
+                )
+            status_code, body = self.writer(request)
+            return pb2.InvokeHandlerActionResponse(
+                result=pb2.HandlerActionResult(status=status_code, body=body)
+            )
+        if self.writer is not None and not self.outcomes and request.path.startswith("/vault/"):
+            return pb2.InvokeHandlerActionResponse(
+                result=pb2.HandlerActionResult(
+                    status=428,
+                    body=b"Vault writer requires the conditional state endpoint",
+                )
+            )
         if self.outcomes:
             outcome = self.outcomes.pop(0)
         else:
@@ -790,7 +799,11 @@ def test_writer_patch_preserves_first_read_token_across_recreate(vault_fsb):
     assert response.status_code == 412
     assert len(writes) == 1
     assert writes[0]["expectedState"] == original["token"]
-    assert [c[0] for c in fake.calls] == ["GET", "PUT"]
+    assert fake.calls == [
+        ("GET", f"/vault/{_SANDBOX_UID}", _SANDBOX_UID),
+        ("GET", f"/vault-state/{_SANDBOX_UID}", _SANDBOX_UID),
+        ("PUT", f"/vault-state/{_SANDBOX_UID}", _SANDBOX_UID),
+    ]
     assert successor["vault"]["bindings"] == _FULL_REVISION["bindings"]
 
 
@@ -801,8 +814,18 @@ def test_writer_absence_is_public_404_but_create_uses_token(vault_fsb, state):
     fake.writer = lambda request: (200, json.dumps(internal).encode()) if request.method == "GET" else (201, _vault_ack(1))
     path = f"/v1/sandboxes/{_SANDBOX_ID}/credential-vault"
     assert client.get(path).status_code == 404
+    # First access upgraded on 428 and cached the UID; subsequent create skips /vault/{uid}.
+    assert fake.calls == [
+        ("GET", f"/vault/{_SANDBOX_UID}", _SANDBOX_UID),
+        ("GET", f"/vault-state/{_SANDBOX_UID}", _SANDBOX_UID),
+    ]
+    fake.calls.clear()
     response = client.post(path, json={"credentials": [], "bindings": []})
     assert response.status_code == 201
+    assert fake.calls == [
+        ("GET", f"/vault-state/{_SANDBOX_UID}", _SANDBOX_UID),
+        ("POST", f"/vault-state/{_SANDBOX_UID}", _SANDBOX_UID),
+    ]
     assert json.loads(fake.payloads[-1])["expectedState"] == internal["token"]
     assert "token" not in response.text and "lineage" not in response.text
 
@@ -816,7 +839,12 @@ def test_writer_read_sanitizes_and_delete_carries_token(vault_fsb):
     assert response.status_code == 200
     for private in ("sekrit", "lineage", "initializationId", "owner", "token"):
         assert private not in response.text
+    fake.calls.clear()
     assert client.delete(path).status_code == 204
+    assert fake.calls == [
+        ("GET", f"/vault-state/{_SANDBOX_UID}", _SANDBOX_UID),
+        ("DELETE", f"/vault-state/{_SANDBOX_UID}", _SANDBOX_UID),
+    ]
     assert json.loads(fake.payloads[-1])["expectedState"] == internal["token"]
 
 
@@ -836,17 +864,26 @@ def test_writer_delete_uses_ack_status_for_absent_state(vault_fsb, state, writer
     fake.writer = writer
     path = f"/v1/sandboxes/{_SANDBOX_ID}/credential-vault"
     assert client.delete(path).status_code == writer_status
-    assert [call[0] for call in fake.calls] == ["GET", "DELETE"]
+    assert fake.calls == [
+        ("DELETE", f"/vault/{_SANDBOX_UID}", _SANDBOX_UID),
+        ("GET", f"/vault-state/{_SANDBOX_UID}", _SANDBOX_UID),
+        ("DELETE", f"/vault-state/{_SANDBOX_UID}", _SANDBOX_UID),
+    ]
 
 
-@pytest.mark.parametrize("failure", [503, 412])
+@pytest.mark.parametrize("failure", [503, 412, 404])
 def test_writer_uncertainty_does_not_fallback_or_retry(vault_fsb, failure):
-    client, fake, _ = vault_fsb
+    client, fake, service = vault_fsb
     fake.writer = lambda request: (failure, b"unavailable")
     response = client.post(f"/v1/sandboxes/{_SANDBOX_ID}/credential-vault", json={"credentials": [], "bindings": []})
-    assert response.status_code == failure
-    assert len(fake.calls) == 1
-    assert fake.calls[0][1].startswith("/vault-state/")
+    expected_status = 503 if failure == 404 else failure
+    assert response.status_code == expected_status
+    assert fake.calls == [
+        ("POST", f"/vault/{_SANDBOX_UID}", _SANDBOX_UID),
+        ("GET", f"/vault-state/{_SANDBOX_UID}", _SANDBOX_UID),
+    ]
+    # Unverified writer state must not poison the v2 writer UID cache.
+    assert not service._v2_vault_writer_uids.contains(_SANDBOX_UID)
 
 
 def test_writer_lost_mutation_ack_is_not_retried(vault_fsb):
@@ -854,4 +891,62 @@ def test_writer_lost_mutation_ack_is_not_retried(vault_fsb):
     fake.writer = lambda request: (200, json.dumps(_writer_state()).encode()) if request.method == "GET" else (503, b"ack lost")
     response = client.patch(f"/v1/sandboxes/{_SANDBOX_ID}/credential-vault", json={"bindings": {"delete": ["ext"]}})
     assert response.status_code == 503
-    assert [c[0] for c in fake.calls] == ["GET", "PUT"]
+    assert fake.calls == [
+        ("GET", f"/vault/{_SANDBOX_UID}", _SANDBOX_UID),
+        ("GET", f"/vault-state/{_SANDBOX_UID}", _SANDBOX_UID),
+        ("PUT", f"/vault-state/{_SANDBOX_UID}", _SANDBOX_UID),
+    ]
+
+
+def test_default_v1_404_does_not_probe_vault_state(vault_fsb):
+    client, fake, _ = vault_fsb
+    fake.outcome = (404, b"credential vault not found")
+    path = f"/v1/sandboxes/{_SANDBOX_ID}/credential-vault"
+    assert client.get(path).status_code == 404
+    assert client.delete(path).status_code == 404
+    assert fake.calls == [
+        ("GET", f"/vault/{_SANDBOX_UID}", _SANDBOX_UID),
+        ("DELETE", f"/vault/{_SANDBOX_UID}", _SANDBOX_UID),
+    ]
+
+
+def test_patch_mid_flight_writer_cutover_discards_v1_read_and_uses_token(vault_fsb):
+    client, fake, service = vault_fsb
+    internal = _writer_state(sequence=9)
+    fake.outcomes = [
+        (200, json.dumps(_FULL_REVISION).encode()),
+        (428, b"Vault writer requires the conditional state endpoint"),
+    ]
+    fake.writer = (
+        lambda request: (200, json.dumps(internal).encode())
+        if request.method == "GET"
+        else (200, _vault_ack(2))
+    )
+    response = client.patch(
+        f"/v1/sandboxes/{_SANDBOX_ID}/credential-vault",
+        json={"bindings": {"delete": ["ext"]}},
+    )
+    assert response.status_code == 200
+    assert fake.calls == [
+        ("GET", f"/vault/{_SANDBOX_UID}", _SANDBOX_UID),
+        ("PUT", f"/vault/{_SANDBOX_UID}", _SANDBOX_UID),
+        ("GET", f"/vault-state/{_SANDBOX_UID}", _SANDBOX_UID),
+        ("PUT", f"/vault-state/{_SANDBOX_UID}", _SANDBOX_UID),
+    ]
+    submitted = json.loads(fake.payloads[-1])
+    assert submitted["expectedState"] == internal["token"]
+    assert submitted["vault"]["expectedRevision"] == 1
+    assert service._v2_vault_writer_uids.contains(_SANDBOX_UID)
+
+
+def test_v2_writer_uid_cache_evicts_lru_entries():
+    from opensandbox_server.services.fast_sandbox.vault import new_v2_writer_cache
+
+    cache = new_v2_writer_cache(maxsize=2)
+    cache.add("u1")
+    cache.add("u2")
+    assert cache.contains("u1")  # Touches u1 so u2 becomes LRU.
+    cache.add("u3")
+    assert cache.contains("u1")
+    assert not cache.contains("u2")
+    assert cache.contains("u3")

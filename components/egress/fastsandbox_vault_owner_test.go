@@ -244,6 +244,7 @@ func TestVaultWriterRehydrateTransientOwnerRead(t *testing.T) {
 				require.Equal(t, 503, doActionsV2Relay(t, srv, "PUT", constants.ActionsV2VaultRelayPathPrefix+"a", owner, vaultCredential()).Code)
 			} else if kind == "writer-cold" || kind == "protected-unknown" {
 				// A known writer contract rejects the v1 route before live state.
+				require.Equal(t, 428, doActionsV2Relay(t, srv, "GET", constants.ActionsV2VaultRelayPathPrefix+"a", owner, "").Code)
 				require.Equal(t, 428, doActionsV2Relay(t, srv, "PUT", constants.ActionsV2VaultRelayPathPrefix+"a", owner, vaultCredential()).Code)
 				require.Equal(t, 503, doActionsV2Relay(t, srv, "GET", vaultStatePrefix+"a", owner, "").Code)
 			}

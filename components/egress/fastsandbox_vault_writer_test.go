@@ -88,10 +88,11 @@ func TestVaultWriterCRUDAndABA(t *testing.T) {
 	empty := writerState(t, srv, owner)
 	require.EqualValues(t, "empty", empty.State)
 	require.EqualValues(t, 1, empty.Token.Sequence)
-	require.Equal(t, 404, doActionsV2Relay(t, srv, "GET", constants.ActionsV2VaultRelayPathPrefix+"a", owner, "").Code)
+	require.Equal(t, 428, doActionsV2Relay(t, srv, "GET", constants.ActionsV2VaultRelayPathPrefix+"a", owner, "").Code)
 	require.Equal(t, 201, writerMutation(t, srv, owner, "POST", empty, vaultCredential()))
 	active := writerState(t, srv, owner)
 	require.EqualValues(t, 1, active.Vault.Revision)
+	require.Equal(t, 428, doActionsV2Relay(t, srv, "GET", constants.ActionsV2VaultRelayPathPrefix+"a", owner, "").Code)
 	require.Equal(t, 204, writerMutation(t, srv, owner, "DELETE", active, ""))
 	deleted := writerState(t, srv, owner)
 	require.EqualValues(t, "deleted", deleted.State)
@@ -118,6 +119,39 @@ func TestVaultWriterCRUDAndABA(t *testing.T) {
 	require.FileExists(t, filepath.Join(srv.policyFiles.dir, "a.json.owner"))
 	require.Equal(t, 409, doActionsV2(t, srv, actionsV2Body(t, actionhandler.OperationSetBinding, owner, vaultAllowPolicy())).Code)
 	require.Equal(t, 200, doActionsV2(t, srv, remove).Code)
+}
+func TestVaultWriterLegacyRelayRejectsAllMethodsWith428(t *testing.T) {
+	srv, _, _ := fastSandboxTestServer(t)
+	vp, err := newVaultPersistence(filepath.Join(t.TempDir(), "vault"))
+	require.NoError(t, err)
+	files := make(map[string]*fakeVaultFile)
+	vp.newFile = func(path string) (vaultFileStore, error) {
+		f, ok := files[path]
+		if !ok {
+			f = newFakeVaultFile(path)
+			files[path] = f
+		}
+		return f, nil
+	}
+	srv.SetVaultFiles(vp)
+	srv.SetActionsAPIVersion(actionhandler.APIVersionV2)
+	owner := actionsV2Owner("a", "runtime-a", "attachment-a", 1)
+	require.Equal(t, 200, doActionsV2(t, srv, actionsV2Body(t, actionhandler.OperationSetBinding, owner, vaultAllowPolicy())).Code)
+	require.Equal(t, 200, doActionsV2(t, srv, actionsV2Body(t, actionhandler.OperationLifecycleHook, owner, nil)).Code)
+
+	// Before writer initialization, the v2 legacy relay surface serves normally.
+	require.Equal(t, 404, doActionsV2Relay(t, srv, "GET", constants.ActionsV2VaultRelayPathPrefix+"a", owner, "").Code)
+
+	require.Equal(t, 200, writerInit(t, srv, owner, true))
+	for _, method := range []string{"GET", "POST", "PUT", "DELETE"} {
+		body := ""
+		if method == "POST" || method == "PUT" {
+			body = vaultCredential()
+		}
+		require.Equal(t, 428, doActionsV2Relay(t, srv, method, constants.ActionsV2VaultRelayPathPrefix+"a", owner, body).Code, method)
+	}
+	require.Equal(t, 201, writerMutation(t, srv, owner, "POST", writerState(t, srv, owner), vaultCredential()))
+	require.Equal(t, 428, doActionsV2Relay(t, srv, "GET", constants.ActionsV2VaultRelayPathPrefix+"a", owner, "").Code)
 }
 func TestVaultWriterRestartAndMissingFile(t *testing.T) {
 	srv, owner := writerTestServer(t)
