@@ -25,6 +25,7 @@ package fastsandbox
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -211,47 +212,48 @@ func (s *fastSandboxPolicyServer) policyExportSourceImage(subj subject.Subject, 
 // Unregistered (before SET_BINDING), only the file lands — the
 // registration-time reload validates it; registered, the policy installs
 // into the live record and a rejected bundle is a 400 with last-good kept.
-func (s *fastSandboxPolicyServer) applyPolicyImport(env *actionhandler.Envelope) (int, error) {
+func (s *fastSandboxPolicyServer) applyPolicyImport(ctx context.Context, env *actionhandler.Envelope) (int, error, func() (int, error)) {
 	subj := subject.FromSandboxUID(env.Sandbox.UID)
 	fence := subject.FromRevision(env)
 	source := strings.TrimSpace(env.Snapshot.Path)
 	if s.reservesStatePath(source) {
-		return http.StatusBadRequest, fmt.Errorf("policy bundle source %q must not live under a per-subject state directory", source)
+		return http.StatusBadRequest, fmt.Errorf("policy bundle source %q must not live under a per-subject state directory", source), nil
 	}
 
 	// Read before locking; a missing/oversized/unreadable source is
 	// permanent — the fastlet retry cannot repair it.
 	data, err := readPolicyBundle(source)
 	if errors.Is(err, fs.ErrNotExist) {
-		return http.StatusNotFound, fmt.Errorf("policy bundle file %q does not exist", source)
+		return http.StatusNotFound, fmt.Errorf("policy bundle file %q does not exist", source), nil
 	}
 	if errors.Is(err, errPolicySnapshotTooLarge) {
-		return http.StatusBadRequest, err
+		return http.StatusBadRequest, err, nil
 	}
 	if err != nil {
-		return http.StatusInternalServerError, fmt.Errorf("policy bundle read failed: %w", err)
+		return http.StatusInternalServerError, fmt.Errorf("policy bundle read failed: %w", err), nil
 	}
 	pf, body, err := policy.DecodePolicyFile(data)
 	if err != nil {
-		return http.StatusBadRequest, fmt.Errorf("invalid policy bundle file: %v", err)
+		return http.StatusBadRequest, fmt.Errorf("invalid policy bundle file: %v", err), nil
 	}
 	pol, parseErr := policy.ParsePolicy(string(body))
 	if parseErr != nil {
-		return http.StatusBadRequest, fmt.Errorf("invalid policy bundle content: %v", parseErr)
+		return http.StatusBadRequest, fmt.Errorf("invalid policy bundle content: %v", parseErr), nil
 	}
 	// The authorized incarnation transfer.
 	payload, err := policy.EncodePolicyFile(fence.RuntimeInstanceID, fence.AttachmentID, pf.Revision, body)
 	if err != nil {
-		return http.StatusInternalServerError, fmt.Errorf("policy bundle re-stamp failed: %w", err)
+		return http.StatusInternalServerError, fmt.Errorf("policy bundle re-stamp failed: %w", err), nil
 	}
 
 	if s.subjectRebinding(subj) {
-		return http.StatusServiceUnavailable, fmt.Errorf("subject rebind in progress")
+		return http.StatusServiceUnavailable, fmt.Errorf("subject rebind in progress"), nil
 	}
 	// Serialize the commit against relay writes; guards run under s.mu
 	// inside (the ordering policyCommitMu → subjectCommitLocks → s.mu).
 	unlockCommit := s.lockSubjectCommit(subj)
 	defer unlockCommit()
+	regState, _ := s.reg.Get(subj)
 
 	// The registration fence re-validation happens under s.mu against our
 	// own recorded fence (subjFence) — no registry read is needed in this
@@ -262,11 +264,11 @@ func (s *fastSandboxPolicyServer) applyPolicyImport(env *actionhandler.Envelope)
 	s.mu.RLock()
 	if s.subjectRebindingLocked(subj) {
 		s.mu.RUnlock()
-		return http.StatusServiceUnavailable, fmt.Errorf("subject rebind in progress")
+		return http.StatusServiceUnavailable, fmt.Errorf("subject rebind in progress"), nil
 	}
 	if recovery := s.policyRecovery.Load(); recovery != nil {
 		s.mu.RUnlock()
-		return http.StatusServiceUnavailable, fmt.Errorf("policy persistence recovery required: %s", recovery.reason)
+		return http.StatusServiceUnavailable, fmt.Errorf("policy persistence recovery required: %s", recovery.reason), nil
 	}
 	registered := s.fenceMatchesLocked(subj, fence)
 	_, known := s.subjFence[subj]
@@ -277,15 +279,24 @@ func (s *fastSandboxPolicyServer) applyPolicyImport(env *actionhandler.Envelope)
 	pp := s.policyFiles
 	s.mu.RUnlock()
 	if known && !registered {
-		return http.StatusConflict, fmt.Errorf("stale policy import (fence mismatch) for subject %s", subj)
+		return http.StatusConflict, fmt.Errorf("stale policy import (fence mismatch) for subject %s", subj), nil
 	}
 	if fs, fsErr := pp.storeFor(subj); fsErr == nil {
 		if cur, snapErr := fs.Snapshot(); snapErr == nil && cur.Exists() {
 			if curPF, _, decErr := policy.DecodePolicyFile(cur.Data()); decErr == nil &&
 				curPF.Incarnation == fence.RuntimeInstanceID && curPF.AttachmentID == fence.AttachmentID &&
 				curPF.Revision > pf.Revision {
+				var confirm func() (int, error)
+				if registered && regState == subject.StateActive {
+					s.mu.Lock()
+					intent, confirmed := s.currentSnapshotIntentLocked(subj, fence)
+					s.mu.Unlock()
+					if !confirmed {
+						confirm = s.confirmSnapshotAction(ctx, intent, policyProxyInstallationNotConfirmed, nil)
+					}
+				}
 				log.Infof("subject %s: policy import superseded (local revision %d > bundle revision %d), idempotent ack", subj, curPF.Revision, pf.Revision)
-				return http.StatusOK, nil
+				return http.StatusOK, nil, confirm
 			}
 		}
 	}
@@ -322,17 +333,23 @@ func (s *fastSandboxPolicyServer) applyPolicyImport(env *actionhandler.Envelope)
 		if recovery := s.policyRecovery.Load(); recovery != nil {
 			status = http.StatusServiceUnavailable
 		}
-		return status, errors.New("policy import persistence failure")
+		return status, errors.New("policy import persistence failure"), nil
 	}
+	var confirm func() (int, error)
 	if registered {
-		s.recordBindingSnapshot(subj, fence)
+		s.mu.Lock()
+		intent := s.recordSubjectSnapshotLocked(subj, fence)
+		if regState == subject.StateActive && s.subjectDrain != nil && s.subjectDrain.tlsAdmission {
+			confirm = s.confirmSnapshotAction(ctx, intent, policyProxyInstallationNotConfirmed, nil)
+		}
+		s.mu.Unlock()
 		log.Infof("subject %s: policy imported from snapshot bundle (revision %d, re-stamped to %s/%s)",
 			subj, pf.Revision, fence.RuntimeInstanceID, fence.AttachmentID)
 	} else {
 		log.Infof("subject %s: policy bundle landed for the next registration (revision %d, re-stamped to %s/%s)",
 			subj, pf.Revision, fence.RuntimeInstanceID, fence.AttachmentID)
 	}
-	return http.StatusOK, nil
+	return http.StatusOK, nil, confirm
 }
 
 // installImportedPolicyLocked binds the imported revision into the live
