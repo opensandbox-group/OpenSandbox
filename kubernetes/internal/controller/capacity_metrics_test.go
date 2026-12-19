@@ -16,6 +16,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -205,6 +206,32 @@ func TestPoolResourceCapacityExcludesFinishedPods(t *testing.T) {
 
 func TestCapacityMetricsRunnerRequiresLeaderElection(t *testing.T) {
 	require.True(t, (&capacityMetricsRunner{}).NeedLeaderElection())
+}
+
+type failingPoolAllocationReader struct {
+	failedPool string
+}
+
+func (r failingPoolAllocationReader) GetPoolAllocation(_ context.Context, pool *sandboxv1alpha1.Pool) (map[string]string, error) {
+	if pool.Name == r.failedPool {
+		return nil, errors.New("pool recovery failed")
+	}
+	return map[string]string{}, nil
+}
+
+func TestCapacityMetricsSkipsPoolWithRecoveryFailure(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
+
+	healthyPool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: "healthy", Namespace: "tenant-a"}}
+	brokenPool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: "broken", Namespace: "tenant-a"}}
+	c := capacityMetricsClient(scheme, healthyPool, brokenPool)
+
+	snapshot, err := collectCapacitySnapshot(context.Background(), c, failingPoolAllocationReader{failedPool: "broken"})
+	require.NoError(t, err)
+	require.Len(t, snapshot.pools, 1)
+	require.Equal(t, "healthy", snapshot.pools[0].name)
 }
 
 func poolPod(name, pool string, ready bool, cpu, memory string) *corev1.Pod {
