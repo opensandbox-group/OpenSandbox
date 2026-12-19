@@ -173,10 +173,16 @@ func (h *handler) listTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	statusOnly := r.URL.Query().Get("view") == "status"
 	response := make([]api.Task, 0, len(tasks))
 	for _, task := range tasks {
 		if task != nil {
-			response = append(response, *convertInternalToAPITask(task))
+			apiTask := convertInternalToAPITask(task)
+			if statusOnly {
+				apiTask.Process = nil
+				apiTask.PodTemplateSpec = nil
+			}
+			response = append(response, *apiTask)
 		}
 	}
 
