@@ -58,6 +58,7 @@ from opensandbox.models.sandboxes import (
     SandboxImageAuth,
     SandboxImageSpec,
     SandboxInfo,
+    SandboxState,
     SandboxStatus,
     Volume,
 )
@@ -212,6 +213,11 @@ def test_sandbox_image_auth_rejects_blank_username_and_password() -> None:
         SandboxImageAuth(username=" ", password="x")
     with pytest.raises(ValueError):
         SandboxImageAuth(username="u", password=" ")
+
+
+def test_sandbox_states_include_resuming() -> None:
+    assert SandboxState.RESUMING == "Resuming"
+    assert "Resuming" in SandboxState.values()
 
 
 def test_sandbox_filter_validations() -> None:
