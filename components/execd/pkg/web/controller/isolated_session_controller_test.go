@@ -1135,7 +1135,8 @@ func TestCreateIsolatedSession_InvalidOptionsAreBadRequest(t *testing.T) {
 		{
 			name: "duplicate_bind_destination",
 			opts: runtime.IsolatedSessionOptions{
-				Overlays: []runtime.IsolatedOverlayOptions{{Path: workspace, Mode: "rw"}},
+				WorkspacePath: workspace,
+				WorkspaceMode: "rw",
 				Binds: []isolation.BindMount{
 					{Source: srcA, Dest: "/mnt/x"},
 					{Source: srcB, Dest: "/mnt/x"},
@@ -1186,4 +1187,78 @@ func TestCreateIsolatedSession_WorkspaceCreateFailureIsServerError(t *testing.T)
 	require.NotErrorIs(t, err, runtime.ErrInvalidIsolatedSessionOptions)
 	status, _ := classifyIsolatedCreateError(err)
 	require.Equal(t, http.StatusInternalServerError, status, err.Error())
+}
+
+// newModeTestSession starts an isolated session over a fresh rw workspace.
+func newModeTestSession(t *testing.T) (sessionID, workspace string) {
+	t.Helper()
+	previousRunner := isolatedRunner
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{UpperRoot: t.TempDir(), UpperMaxBytes: 8 << 30},
+	)
+	require.NoError(t, err)
+	isolatedRunner = runner
+	t.Cleanup(func() {
+		runner.StopGC()
+		isolatedRunner = previousRunner
+	})
+
+	workspace, err = filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	sessionID, err = runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+		WorkspacePath: workspace,
+		WorkspaceMode: "rw",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+	return sessionID, workspace
+}
+
+func TestIsolatedMakeDirsRejectsNonOctalModeBeforeCreating(t *testing.T) {
+	sessionID, workspace := newModeTestSession(t)
+	dir := filepath.Join(workspace, "new")
+	valid := filepath.Join(workspace, "valid")
+	payload := []byte(`{"` + filepath.ToSlash(valid) + `": {"mode": 755}, "` + filepath.ToSlash(dir) + `": {"mode": 789}}`)
+	ctx, rec := newTestContext(http.MethodPost, "/v1/isolated/session/"+sessionID+"/directories", payload)
+	ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+
+	NewIsolatedSessionController(ctx).MakeDirs()
+
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	for _, p := range []string{dir, valid} {
+		ctx, rec = newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/files/info?path="+p, nil)
+		ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+		NewIsolatedSessionController(ctx).GetFilesInfo()
+		require.Equal(t, http.StatusNotFound, rec.Code, "a refused request left %s behind: %s", p, rec.Body.String())
+	}
+}
+
+func TestIsolatedUploadFileRejectsNonOctalMode(t *testing.T) {
+	sessionID, workspace := newModeTestSession(t)
+	target := filepath.Join(workspace, "uploaded.txt")
+
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+	metadata, err := writer.CreateFormFile("metadata", "metadata")
+	require.NoError(t, err)
+	_, err = metadata.Write([]byte(`{"path":"` + filepath.ToSlash(target) + `","mode":789}`))
+	require.NoError(t, err)
+	filePart, err := writer.CreateFormFile("file", "uploaded.txt")
+	require.NoError(t, err)
+	_, err = filePart.Write([]byte("payload"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	ctx, rec := newTestContext(http.MethodPost, "/v1/isolated/session/"+sessionID+"/files/upload", body.Bytes())
+	ctx.Request.Header.Set("Content-Type", writer.FormDataContentType())
+	ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+
+	NewIsolatedSessionController(ctx).UploadFile()
+
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeInvalidFileMetadata, resp.Code)
 }

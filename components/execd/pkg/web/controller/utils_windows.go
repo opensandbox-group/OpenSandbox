@@ -64,11 +64,11 @@ func ChmodFile(file string, perms model.Permission) error {
 	}
 
 	if perms.Mode != 0 {
-		mode, err := strconv.ParseUint(strconv.Itoa(perms.Mode), 8, 32)
+		mode, err := parseMode(perms.Mode)
 		if err != nil {
 			return err
 		}
-		err = os.Chmod(abs, os.FileMode(mode))
+		err = os.Chmod(abs, mode)
 		if err != nil {
 			return err
 		}
@@ -168,6 +168,11 @@ func MakeDir(dir string, perm model.Permission) error {
 	if err := rejectStagingPath(abs); err != nil {
 		return err
 	}
+	// Parse the mode before creating anything, so a bad one leaves no directory.
+	mode, err := parseMode(perm.Mode)
+	if err != nil {
+		return err
+	}
 
 	_, statErr := os.Stat(abs)
 	existed := statErr == nil
@@ -177,11 +182,7 @@ func MakeDir(dir string, perm model.Permission) error {
 	}
 
 	if !existed && perm.Mode != 0 {
-		mode, err := strconv.ParseUint(strconv.Itoa(perm.Mode), 8, 32)
-		if err != nil {
-			return err
-		}
-		return os.Chmod(abs, os.FileMode(mode))
+		return os.Chmod(abs, mode)
 	}
 	return nil
 }
