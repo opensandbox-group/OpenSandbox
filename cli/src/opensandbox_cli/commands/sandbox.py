@@ -1054,6 +1054,9 @@ def sandbox_metrics(
             return
 
         m = sandbox.get_metrics()
+        if obj.output.fmt == "raw":
+            _render_stream_metric(obj, m)
+            return
         obj.output.print_dict(m.model_dump(mode="json", exclude_none=True), title="Sandbox Metrics")
     finally:
         sandbox.close()

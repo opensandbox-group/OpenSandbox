@@ -1219,6 +1219,29 @@ class TestSandboxMetrics:
         assert "mem_full_pressure_avg10" not in data
         assert data["io_full_pressure_avg10"] == 7.25
 
+    @pytest.mark.parametrize("fmt", ["raw", "table", None])
+    def test_metrics_snapshot_display(self, runner: CliRunner, fmt: str | None) -> None:
+        mock_sb = MagicMock()
+        mock_sb.get_metrics.return_value = SandboxMetrics(
+            cpu_count=2, cpu_used_percentage=12.5, memory_total_in_mib=1024,
+            memory_used_in_mib=256, timestamp=1710000000000,
+            cpu_nr_throttled=5, io_full_pressure_avg10=7.25,
+        )
+        args = ["sandbox", "metrics", "sb-1"]
+        if fmt:
+            args.extend(["-o", fmt])
+        result = _invoke(runner, args, sandbox=mock_sb)
+
+        assert result.exit_code == 0
+        assert result.stderr == ""
+        mock_sb.get_metrics.assert_called_once_with()
+        mock_sb.close.assert_called_once_with()
+        if fmt == "raw":
+            assert result.stdout == "[2024-03-09T16:00:00+00:00] cpu=12.50% cores=2 mem=256.00/1024.00MiB\n"
+        else:
+            assert "Sandbox Metrics" in result.stdout
+            assert "cpu_nr_throttled" in result.stdout
+
     @pytest.mark.parametrize("fmt", ["json", "yaml", "raw", "table"])
     def test_metrics_watch_streams_samples(self, runner: CliRunner, fmt: str) -> None:
         class _FakeResponse:
