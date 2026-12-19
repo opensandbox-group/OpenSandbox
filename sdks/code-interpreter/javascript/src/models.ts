@@ -32,4 +32,5 @@ export interface CodeContext {
 export interface RunCodeRequest {
   code: string;
   context: CodeContext;
+  cancel_on_disconnect?: boolean;
 }

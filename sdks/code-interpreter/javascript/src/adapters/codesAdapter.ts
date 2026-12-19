@@ -36,8 +36,12 @@ type ApiGetContextOk =
   ExecdPaths["/code/contexts/{context_id}"]["get"]["responses"][200]["content"]["application/json"];
 type ApiListContextsOk =
   ExecdPaths["/code/contexts"]["get"]["responses"][200]["content"]["application/json"];
-type ApiRunCodeRequest =
-  ExecdPaths["/code"]["post"]["requestBody"]["content"]["application/json"];
+type ApiRunCodeRequest = Omit<
+  ExecdPaths["/code"]["post"]["requestBody"]["content"]["application/json"],
+  "cancel_on_disconnect"
+> & {
+  cancel_on_disconnect?: boolean;
+};
 
 /**
  * Single-layer codes adapter for the Code Interpreter SDK.
@@ -168,7 +172,13 @@ export class CodesAdapter implements Codes {
 
   async run(
     code: string,
-    opts: { context?: CodeContext; language?: SupportedLanguage; handlers?: ExecutionHandlers; signal?: AbortSignal } = {},
+    opts: {
+      context?: CodeContext;
+      language?: SupportedLanguage;
+      handlers?: ExecutionHandlers;
+      signal?: AbortSignal;
+      cancelOnDisconnect?: boolean;
+    } = {},
   ): Promise<Execution> {
     if (!code.trim()) {
       throw new InvalidArgumentException({ message: "Code cannot be empty" });
@@ -189,10 +199,11 @@ export class CodesAdapter implements Codes {
         : { language: "python" });
 
     // Make the OpenAPI contract explicit so backend schema changes surface quickly.
-    const req: ApiRunCodeRequest = {
+    const req = {
       code,
       context: { id: context.id, language: context.language },
-    };
+      ...(opts.cancelOnDisconnect ? { cancel_on_disconnect: true } : {}),
+    } as ApiRunCodeRequest;
 
     const execution: Execution = {
       logs: { stdout: [], stderr: [] },

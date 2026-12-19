@@ -182,6 +182,15 @@ func TestBuildExecuteCodeRequestRespectsLanguage(t *testing.T) {
 	require.Equal(t, runtime.Language("python"), execReq.Language)
 }
 
+func TestBuildExecuteCodeRequestForwardsCancelOnDisconnect(t *testing.T) {
+	ctrl := &CodeInterpretingController{}
+	req := model.RunCodeRequest{Code: "echo 1", CancelOnDisconnect: true}
+
+	execReq := ctrl.buildExecuteCodeRequest(req)
+
+	require.True(t, execReq.CancelOnDisconnect)
+}
+
 func TestGetContext_NotFoundReturns404(t *testing.T) {
 	ctx, w := newTestContext(http.MethodGet, "/code/contexts/missing", nil)
 	ctx.Params = append(ctx.Params, gin.Param{Key: "contextId", Value: "missing"})

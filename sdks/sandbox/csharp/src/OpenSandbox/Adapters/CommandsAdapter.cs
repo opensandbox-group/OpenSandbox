@@ -405,6 +405,7 @@ internal sealed class CommandsAdapter : IExecdCommands
             Command = command,
             Cwd = options?.WorkingDirectory,
             Background = options?.Background,
+            CancelOnDisconnect = options?.CancelOnDisconnect == true ? true : null,
             Timeout = options?.TimeoutSeconds.HasValue == true ? options.TimeoutSeconds.Value * 1000L : null,
             Uid = options?.Uid,
             Gid = options?.Gid,

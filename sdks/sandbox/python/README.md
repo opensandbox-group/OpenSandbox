@@ -349,6 +349,27 @@ result = await sandbox.commands.run(
 print(f"exit_code: {result.exit_code}")
 ```
 
+#### Cancelling a foreground command on disconnect
+
+By default, closing the output stream leaves the remote command running. Pass
+`RunCommandOpts(cancel_on_disconnect=True)` to have execd cancel a foreground
+command when the HTTP/SSE client disconnects. Background commands stay
+detached even when the option is set.
+
+```python
+from datetime import timedelta
+from opensandbox.models.execd import RunCommandOpts
+
+await sandbox.commands.run(
+    "sleep 30",
+    opts=RunCommandOpts(cancel_on_disconnect=True, timeout=timedelta(seconds=45)),
+)
+```
+
+The option is sent as `cancel_on_disconnect` in the execd request and requires
+an execd version that supports it; older servers ignore the field. Default
+behavior is unchanged when the option is omitted.
+
 ### 4. Comprehensive File Operations
 
 Manage files and directories, including read, write, list, delete, and search.

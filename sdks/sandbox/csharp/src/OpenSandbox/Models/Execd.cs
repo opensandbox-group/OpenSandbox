@@ -142,6 +142,12 @@ public class RunCommandRequest
     public bool? Background { get; set; }
 
     /// <summary>
+    /// Gets or sets whether to cancel a foreground command when the HTTP/SSE client disconnects.
+    /// </summary>
+    [JsonPropertyName("cancel_on_disconnect")]
+    public bool? CancelOnDisconnect { get; set; }
+
+    /// <summary>
     /// Gets or sets the maximum execution time in milliseconds.
     /// </summary>
     [JsonPropertyName("timeout")]
@@ -181,6 +187,11 @@ public class RunCommandOptions
     /// Gets or sets whether to run the command in detached mode.
     /// </summary>
     public bool Background { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether to cancel a foreground command when the HTTP/SSE client disconnects.
+    /// </summary>
+    public bool CancelOnDisconnect { get; set; }
 
     /// <summary>
     /// Gets or sets the maximum execution time in seconds.
