@@ -437,18 +437,22 @@ func (r *PoolReconciler) reconcilePool(ctx context.Context, pool *sandboxv1alpha
 		}
 
 		// 5. Handle pool scale
-		toDeletePods := append(updateResult.ToDeletePods, schedResult.ToDelete...)
 		// Scheduling identifies idle pods from schedulePods before the rolling update.
 		// Its complement counts only allocations with a pod in that same population.
 		allocatedCnt := int32(len(schedulePods) - len(schedResult.IdlePods))
+		// The update's deletions are passed apart from the recycle handler's
+		// (previously both were merged into toDeletePods): scalePool only
+		// deletes the update's ready pods while scale-up can start their
+		// replacements, whereas recycle deletions always go ahead.
 		args := &scaleArgs{
-			updateRevision: updateResult.UpdateRevision,
-			pods:           schedulePods,
-			totalPodCnt:    totalPodCnt,
-			allocatedCnt:   allocatedCnt,
-			idlePods:       updateResult.IdlePods,
-			toDeletePods:   toDeletePods,
-			supplyCnt:      schedResult.SupplyCnt + updateResult.SupplyUpdateRevision,
+			updateRevision:   updateResult.UpdateRevision,
+			pods:             schedulePods,
+			totalPodCnt:      totalPodCnt,
+			allocatedCnt:     allocatedCnt,
+			idlePods:         updateResult.IdlePods,
+			toDeletePods:     schedResult.ToDelete,
+			updateDeletePods: updateResult.ToDeletePods,
+			supplyCnt:        schedResult.SupplyCnt + updateResult.SupplyUpdateRevision,
 		}
 
 		scalePending, err := r.scalePool(ctx, latestPool, args)
@@ -1331,7 +1335,12 @@ type scaleArgs struct {
 	allocatedCnt   int32
 	supplyCnt      int32 // to create
 	idlePods       []string
-	toDeletePods   []string
+	toDeletePods   []string // deleted unconditionally (e.g. recycle handler decisions)
+	// updateDeletePods are the old-revision idle pods the template update
+	// wants to recreate. Unready ones are deleted unconditionally; ready ones
+	// only while the scale-up rate limit leaves room to start replacements,
+	// see keepBackfillableUpdateDeletes.
+	updateDeletePods []string
 }
 
 type scheduleResult struct {
@@ -1380,7 +1389,6 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 	// allocation until the sandbox hands it back, and one the update already
 	// retired is replaced through its own supply, so both stay out of this loop.
 	idlePods := sets.New(args.idlePods...)
-	toDeletePods := args.toDeletePods
 	var finishedPods []*corev1.Pod
 	schedulablePods := make([]*corev1.Pod, 0, len(pods))
 	for _, pod := range pods {
@@ -1407,6 +1415,33 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 	podCntForMax := totalPodCnt - int32(len(finishedPods))
 	maxNewPods := max(pool.Spec.CapacitySpec.PoolMax-podCntForMax, 0)
 
+	// Use one scale-up budget for creation and ready Pod updates. Unready
+	// allocations use a slot, but finished idle Pods are reaped separately
+	// and cannot occupy a slot needed for a replacement.
+	scaleMaxUnavailable := r.getScaleMaxUnavailable(pool, desiredSchedulableCnt)
+	notReadyCnt := r.countNotReadyPods(schedulablePods)
+	createRoom := max(scaleMaxUnavailable-notReadyCnt, 0)
+
+	// Without this gate, an update kept deleting ready idle pods while
+	// scale-up could not start their replacements: the update's own budget
+	// only sees idle pods that exist, so every round found the same budget
+	// free again and deleted another ready pod until the warm buffer was
+	// empty. PoolMax headroom is deliberately not part of createRoom: the
+	// deletions themselves free it, and delete expectations hold the next
+	// round until the pod is gone, so a full pool still rolls forward.
+	// supplyCnt above still counts deferred pods; that only raises the
+	// desired count, and creation stays capped by the same createRoom.
+	// Reuse the same Pod lookup when counting planned deletions against PoolMax.
+	podMap := podsByName(pods)
+	updateDeletePods := keepBackfillableUpdateDeletes(podMap, args.updateDeletePods, createRoom)
+	if deferred := len(args.updateDeletePods) - len(updateDeletePods); deferred > 0 {
+		log.Info("Deferring update deletions until scale-up can start replacements", "pool", pool.Name,
+			"deferred", deferred, "createRoom", createRoom, "scaleMaxUnavailable", scaleMaxUnavailable, "notReadyCnt", notReadyCnt)
+	}
+	// Update deletions go first, as they did when reconcilePool merged the
+	// two lists, so the delete limit below preserves the original order.
+	toDeletePods := append(updateDeletePods, args.toDeletePods...)
+
 	log.Info("Scale pool decision", "pool", pool.Name,
 		"totalPodCnt", totalPodCnt, "schedulableCnt", schedulableCnt,
 		"allocatedCnt", allocatedCnt, "bufferCnt", bufferCnt,
@@ -1417,14 +1452,11 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 
 	if desiredSchedulableCnt > schedulableCnt && maxNewPods > 0 {
 		createCnt := min(desiredSchedulableCnt-schedulableCnt, maxNewPods)
-		scaleMaxUnavailable := r.getScaleMaxUnavailable(pool, desiredSchedulableCnt)
-		notReadyCnt := r.countNotReadyPods(schedulablePods)
-		limitedCreateCnt := scaleMaxUnavailable - notReadyCnt
-		createCnt = max(0, min(createCnt, limitedCreateCnt))
+		createCnt = min(createCnt, createRoom)
 		if createCnt > 0 {
 			log.Info("Scaling up pool with constraint", "pool", pool.Name,
 				"createCnt", createCnt, "scaleMaxUnavailable", scaleMaxUnavailable,
-				"notReadyCnt", notReadyCnt, "desiredSchedulableCnt", desiredSchedulableCnt, "limitedCreateCnt", limitedCreateCnt)
+				"notReadyCnt", notReadyCnt, "desiredSchedulableCnt", desiredSchedulableCnt, "limitedCreateCnt", createRoom)
 			for range createCnt {
 				if err := r.createPoolPod(ctx, pool, args.updateRevision); err != nil {
 					log.Error(err, "Failed to create pool pod")
@@ -1440,14 +1472,13 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 	}
 	// Idle pods above a lowered PoolMax are excess too: scale-up only stops
 	// creating them. Pods already planned for deletion count toward it.
-	planned := int32(len(plannedDeletions(podsByName(pods), toDeletePods)))
+	planned := int32(len(plannedDeletions(podMap, toDeletePods)))
 	scaleIn = max(scaleIn, schedulableCnt-planned-pool.Spec.CapacitySpec.PoolMax)
 	if scaleIn > 0 || len(toDeletePods) > 0 || len(finishedPods) > 0 {
 		podsToDelete := r.pickPodsToDelete(pods, args.idlePods, toDeletePods, scaleIn)
 		// maxUnavailable throttles available capacity going away, and a finished pod
 		// is not available, so finished pods are deleted on top of that budget.
-		maxDeleteCnt := r.getScaleMaxUnavailable(pool, desiredSchedulableCnt)
-		podsToDelete = withFinishedPods(limitDeleteBudget(podsToDelete, maxDeleteCnt), finishedPods)
+		podsToDelete = withFinishedPods(limitDeleteBudget(podsToDelete, scaleMaxUnavailable), finishedPods)
 		log.Info("Scaling down pool", "pool", pool.Name, "scaleIn", scaleIn, "toDeletePods", len(toDeletePods), "podsToDelete", len(podsToDelete))
 		for _, pod := range podsToDelete {
 			log.Info("Deleting pool pod", "pool", pool.Name, "pod", pod.Name)
@@ -1680,6 +1711,29 @@ func (r *PoolReconciler) pickPodsToDelete(pods []*corev1.Pod, idlePodNames []str
 		scaleIn -= 1
 	}
 	return podsToDelete
+}
+
+// keepBackfillableUpdateDeletes returns the template update's deletions to
+// carry out this round, in their original order. Unready pods serve no
+// allocation, so they are always kept. Ready pods are kept only up to
+// createRoom, the number of replacements scale-up may still start: a ready pod
+// deleted beyond that leaves a gap the update's budget cannot see next round
+// (it counts only idle pods that exist), so the update would delete another
+// ready pod every round and drain the warm buffer. Dropped pods stay idle and
+// are picked again by a later round, once replacements can be started.
+func keepBackfillableUpdateDeletes(podMap map[string]*corev1.Pod, updateDeletePods []string, createRoom int32) []string {
+	kept := make([]string, 0, len(updateDeletePods))
+	for _, name := range updateDeletePods {
+		// A name missing from pods is kept as is; pickPodsToDelete skips it.
+		if pod, ok := podMap[name]; ok && utils.IsPodReady(pod) {
+			if createRoom <= 0 {
+				continue
+			}
+			createRoom--
+		}
+		kept = append(kept, name)
+	}
+	return kept
 }
 
 func desiredBufferCount(readyBufferCnt, bufferMin, bufferMax int32) int32 {
