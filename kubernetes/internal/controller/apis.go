@@ -26,6 +26,7 @@ const (
 	annoAllocStatusKey           = "sandbox.opensandbox.io/alloc-status"
 	annoAllocReleaseKey          = "sandbox.opensandbox.io/alloc-release"
 	annoAllocReleasedKey         = "sandbox.opensandbox.io/alloc-released"
+	annoTaskBindingsKey          = "sandbox.opensandbox.io/task-bindings"
 	labelBatchSandboxPodIndexKey = "batch-sandbox.sandbox.opensandbox.io/pod-index"
 	labelBatchSandboxNameKey     = "batch-sandbox.sandbox.opensandbox.io/name"
 	labelPrivilegedNodeAccess    = "sandbox.opensandbox.io/privileged-node-access"

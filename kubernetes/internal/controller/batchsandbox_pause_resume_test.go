@@ -100,6 +100,15 @@ func (f *forbiddenTaskScheduler) AddTasks(_ []*taskexecutor.Task) error {
 	return nil
 }
 
+func (f *forbiddenTaskScheduler) NewBindings() map[string]string {
+	f.t.Fatalf("task scheduler should not report bindings while sandbox is paused")
+	return nil
+}
+
+func (f *forbiddenTaskScheduler) Dispatch(_ []string) {
+	f.t.Fatalf("task scheduler should not dispatch tasks while sandbox is paused")
+}
+
 type fakeSchedulerTask struct {
 	name     string
 	state    taskscheduler.TaskState
@@ -155,6 +164,12 @@ func (r *recordingTaskScheduler) StopTask() []taskscheduler.Task {
 func (r *recordingTaskScheduler) AddTasks(_ []*taskexecutor.Task) error {
 	return nil
 }
+
+func (r *recordingTaskScheduler) NewBindings() map[string]string {
+	return nil
+}
+
+func (r *recordingTaskScheduler) Dispatch(_ []string) {}
 
 // ---------- dispatchPauseResume 5-case tests ----------
 
@@ -1615,7 +1630,8 @@ func TestCompletePause_PooledModeClearsTaskScheduler(t *testing.T) {
 			Generation: 3,
 			UID:        "test-uid",
 			Annotations: map[string]string{
-				annoAllocStatusKey: `{"pods":["pool-pod"]}`,
+				annoAllocStatusKey:  `{"pods":["pool-pod"]}`,
+				annoTaskBindingsKey: `{"test-bs-0":"pool-pod"}`,
 			},
 		},
 		Spec: sandboxv1alpha1.BatchSandboxSpec{
@@ -1662,6 +1678,7 @@ func TestCompletePause_PooledModeClearsTaskScheduler(t *testing.T) {
 	require.NotNil(t, updated.Spec.Template)
 	assert.Equal(t, "pool-image:latest", updated.Spec.Template.Spec.Containers[0].Image)
 	assert.NotContains(t, updated.Annotations, annoAllocReleaseKey)
+	assert.NotContains(t, updated.Annotations, annoTaskBindingsKey, "resume must not recover bindings to the paused Pods")
 
 	_, ok := r.taskSchedulers.Load(key)
 	assert.False(t, ok, "completePause should clear the stale in-memory task scheduler")
