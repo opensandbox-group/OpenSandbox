@@ -219,7 +219,7 @@ opensandbox-bench trace ./traces-dump --trace-id <trace_id> --json
 
 ## Reference ACK Environment
 
-Archived `fast-sandbox` OverlayBD baselines run on a standardized two-node ACK bare-metal environment (`2× ecs.ebmg9ae.48xlarge`, 192 vCPU / ~755 GiB RAM, Lifsea 3, KVM + `ublk_drv.ublks_max=65535`):
+Archived `fast-sandbox` OverlayBD baselines run on a standardized two-node ACK bare-metal environment (`2× ecs.ebmg9ae.48xlarge`, 192 vCPU / ~755 GiB RAM, Lifsea 3, KVM + `ublk_drv.ublks_max=65535`, kubelet `podPidsLimit>=65536` or `-1` for `500–1,000` MicroVMs per Fastlet Pod):
 
 ```mermaid
 flowchart TB
@@ -259,3 +259,13 @@ flowchart TB
 
 - **Guest network CIDR**: `FAST_SANDBOX_NETWORK_CIDR` uses a `/20` block (4,094 IPs) propagated by `fast-sandbox-controller` to remove the default `/24` ceiling; each Fastlet `fsb0` bridge remains bounded by Linux `BR_MAX_PORTS=1024` (max 1,023 sandboxes/pod).
 - **Local registry & warm caches**: In-cluster `registry:2` (`plainHTTP: true`) keeps template/snapshot pulls on the cluster network, paired with pre-warmed `overlaybd-ublkd` device pools, OCI blob caches, and `WarmupRuns=2` before timed measurements. See each report's methodology card and [`tools/Makefile`](./tools/Makefile) for exact parameters and build targets.
+- **Kubelet PID ceiling**: ACK managed bare-metal nodes default to `podPidsLimit: 16384` in `/var/lib/kubelet/ack-managed-config.yaml`, but all nested Firecracker MicroVM sub-cgroups (`<pod-slice>/fast-sandbox/fsb-*`) share the parent Fastlet Pod slice's cgroup v2 `pids.max` with `fastlet`, `egress`, and `fastlet-proxy`. High-density runs hosting `500–1,000` MicroVMs per Fastlet Pod (`maxSandboxesPerPod`) require `podPidsLimit >= 65536` (or `-1` / unlimited); otherwise burst create/teardown can reject forks with `cgroup: fork rejected by pids controller` and abort `fastlet-proxy` with `fatal error: newosproc`.
+
+Verify each benchmark node's effective ceilings before a high-density run (`max` means `-1` / unlimited):
+
+```bash
+sudo grep -E '^[[:space:]]*podPidsLimit:' /var/lib/kubelet/ack-managed-config.yaml /var/lib/kubelet/config.yaml 2>/dev/null
+for slice in /sys/fs/cgroup/kubepods.slice/kubepods-*.slice/kubepods-*-pod*.slice; do
+  [ -r "$slice/pids.max" ] && echo "$(basename "$slice"): $(cat "$slice/pids.max")"
+done
+```

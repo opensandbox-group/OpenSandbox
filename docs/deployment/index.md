@@ -11,6 +11,7 @@ This guide covers deploying OpenSandbox on Kubernetes using the official Helm ch
 
 - Kubernetes 1.22+
 - Helm 3.x and `kubectl` configured for your cluster
+- For high-density Fast Sandbox deployments (`maxSandboxesPerPod` of `500–1,000` per Fastlet Pod), bare-metal KVM worker nodes with kubelet `podPidsLimit` set to `>= 65536` (or `-1` for unlimited); see [Fast Sandbox node prerequisites](#fast-sandbox-node-prerequisites)
 
 ## Deployment Order
 
@@ -186,6 +187,19 @@ For signed, expiring sandbox URLs, configure matching signing keys on both `ingr
 ### Optional: Fast Sandbox runtime and system authentication
 
 Deploy `manifests/charts/fast-sandbox` on bare-metal KVM nodes **before** `ingress-gateway` and `opensandbox-server`, and point `gateway.fastpathEndpoint` at `fast-sandbox-fastpath.opensandbox-system.svc:9090`. To enable verified TLS and Kubernetes ServiceAccount caller tokens on FastPath gRPC, follow [Fast Sandbox System Authentication](/guides/fast-sandbox-system-auth).
+
+### Fast Sandbox node prerequisites
+
+For high-density nodes hosting `500–1,000` Firecracker MicroVMs per Fastlet Pod (`maxSandboxesPerPod`), ensure kubelet `podPidsLimit` is at least `65536` or `-1` (unlimited). All nested MicroVM sub-cgroups (`<pod-slice>/fast-sandbox/fsb-*`) share the parent Fastlet Pod slice's cgroup v2 `pids.max`, which kubelet caps across `fastlet`, `egress`, `fastlet-proxy`, and every MicroVM. Be aware that although container-level `pids.max` (`3355441`) and `ulimit -u` (`unlimited`) look unbounded inside a container, the parent Pod slice still enforces the kubelet ceiling. ACK managed nodes default to `podPidsLimit: 16384` in `/var/lib/kubelet/ack-managed-config.yaml`, which causes burst create/teardown forks to fail with `cgroup: fork rejected by pids controller` and can abort `fastlet-proxy` with `fatal error: newosproc`; see [ACK Deployment](/deployment/ack) for ACK node bootstrap guidance.
+
+Verify the configured kubelet limit and the resulting parent Pod slice `pids.max` on each worker node (`max` means `-1` / unlimited):
+
+```bash
+sudo grep -E '^[[:space:]]*podPidsLimit:' /var/lib/kubelet/ack-managed-config.yaml /var/lib/kubelet/config.yaml 2>/dev/null
+for slice in /sys/fs/cgroup/kubepods.slice/kubepods-*.slice/kubepods-*-pod*.slice; do
+  [ -r "$slice/pids.max" ] && echo "$(basename "$slice"): $(cat "$slice/pids.max")"
+done
+```
 
 ### Graceful shutdown and gateway probes
 

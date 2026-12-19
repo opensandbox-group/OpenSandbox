@@ -27,6 +27,19 @@ Isolate sandbox workloads from control-plane components using dedicated ACK node
   1. **Bare-metal instances (`ecs.ebm*`)**: Firecracker requires `/dev/kvm` hardware virtualization.
   2. **Homogeneous CPU model**: Every node in a `SandboxPool` must share the same CPU identity (`fast-sandbox.io/cpu-identity`, vendor-family-model) so microVM memory snapshots can resume across nodes. Pin a single bare-metal instance type per node pool.
   3. **Load `kvm` kernel modules at boot**: ACK bare-metal OS images often do not load `kvm` automatically, causing `firecracker-runtime` readiness to fail with `/dev/kvm unusable`. Add `modprobe kvm && (modprobe kvm_intel || modprobe kvm_amd)` to the node pool's **bootstrap / user-data script** (or custom image) so it persists across reboots. If enabling manually on running nodes, restart the DaemonSet afterward (`kubectl rollout restart daemonset/firecracker-runtime -n opensandbox-system`).
+  4. **Raise kubelet `podPidsLimit` for high-density nodes**: All nested Firecracker MicroVM sub-cgroups (`<pod-slice>/fast-sandbox/fsb-*`) share the parent Fastlet Pod slice's cgroup v2 `pids.max`, which kubelet caps across `fastlet`, `egress` (`supervisor` + `egress` + `mitmdump`), `fastlet-proxy`, and every MicroVM. ACK managed bare-metal nodes default to `podPidsLimit: 16384` in `/var/lib/kubelet/ack-managed-config.yaml`; on nodes hosting `500–1,000` MicroVMs per Fastlet Pod (`maxSandboxesPerPod`), set it to `>= 65536` (or `-1` for unlimited) in the node bootstrap / custom image and restart kubelet. With the default `16384` ceiling, burst create or teardown can exhaust the parent Pod slice and reject forks with `cgroup: fork rejected by pids controller`, aborting `fastlet-proxy` with `fatal error: newosproc`.
+
+Verify the effective ceilings on each worker node (a finite parent slice `pids.max` must be at least `65536`; `max` indicates `-1` / unlimited):
+
+```bash
+# Inspect kubelet's configured pod PID ceiling (ACK managed nodes default to 16384)
+sudo grep -E '^[[:space:]]*podPidsLimit:' /var/lib/kubelet/ack-managed-config.yaml /var/lib/kubelet/config.yaml 2>/dev/null
+
+# Inspect the parent Pod slice pids.max on a cgroup v2 node
+for slice in /sys/fs/cgroup/kubepods.slice/kubepods-*.slice/kubepods-*-pod*.slice; do
+  [ -r "$slice/pids.max" ] && echo "$(basename "$slice"): $(cat "$slice/pids.max")"
+done
+```
 
 ## 3. Fast Sandbox Artifact Store on OSS
 
