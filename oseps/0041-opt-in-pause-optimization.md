@@ -7,7 +7,7 @@ last-updated: 2026-12-19
 status: draft
 ---
 
-# OSEP-0039: Opt-In Pause Optimization
+# OSEP-0041: Opt-In Pause Optimization
 
 <!-- toc -->
 - [Summary](#summary)
