@@ -157,8 +157,77 @@ func TestRedirectCustomPolicyStopsRequests(t *testing.T) {
 	}
 }
 
+func TestUploadFileRejectsRedirects(t *testing.T) {
+	for _, status := range []int{301, 302, 303, 307, 308} {
+		for _, origin := range []string{"same-origin", "cross-origin"} {
+			t.Run(http.StatusText(status)+"/"+origin, func(t *testing.T) {
+				target := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					t.Errorf("unexpected redirected %s request", r.Method)
+					w.WriteHeader(http.StatusOK)
+				})
+				location := "/target"
+				if origin == "cross-origin" {
+					server := httptest.NewServer(target)
+					defer server.Close()
+					location = server.URL
+				}
+				_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/target" {
+						target(w, r)
+						return
+					}
+					_, _ = io.Copy(io.Discard, r.Body)
+					http.Redirect(w, r, location, status)
+				})
+
+				err := client.UploadFile(context.Background(), strings.NewReader("upload"),
+					UploadFileOptions{Metadata: FileMetadata{Path: "/file"}})
+				var apiErr *APIError
+				require.ErrorAs(t, err, &apiErr)
+				require.Equal(t, status, apiErr.StatusCode)
+			})
+		}
+	}
+}
+
+func TestUploadFilePreservesRedirectRejection(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		http.Redirect(w, r, "/target", http.StatusFound)
+	}))
+	defer server.Close()
+	sentinel := errors.New("redirect rejected")
+	client := NewExecdClient(server.URL, "", WithHTTPClient(&http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return sentinel },
+	}))
+
+	err := client.UploadFile(context.Background(), strings.NewReader("upload"),
+		UploadFileOptions{Metadata: FileMetadata{Path: "/file"}})
+	require.ErrorIs(t, err, sentinel)
+}
+
+func TestUploadFileDoesNotWaitForRedirectBody(t *testing.T) {
+	_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("X-Request-Id", "upload-redirect")
+		http.Redirect(w, r, "/target", http.StatusTemporaryRedirect)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	err := client.UploadFile(ctx, strings.NewReader("upload"),
+		UploadFileOptions{Metadata: FileMetadata{Path: "/file"}})
+	require.NoError(t, ctx.Err())
+	var apiErr *APIError
+	require.ErrorAs(t, err, &apiErr)
+	require.Equal(t, http.StatusTemporaryRedirect, apiErr.StatusCode)
+	require.Equal(t, "upload-redirect", apiErr.RequestID)
+}
+
 func TestRedirectRequestPaths(t *testing.T) {
-	for _, path := range []string{"lifecycle", "execd", "proxy-execd", "egress", "download", "upload", "SSE"} {
+	for _, path := range []string{"lifecycle", "execd", "proxy-execd", "egress", "download", "SSE"} {
 		for _, sameOrigin := range []bool{true, false} {
 			name := path + "/cross-origin"
 			if sameOrigin {
@@ -239,10 +308,6 @@ func TestRedirectRequestPaths(t *testing.T) {
 					require.NoError(t, err)
 					require.NoError(t, reader.Close())
 					require.Equal(t, "file content", string(content))
-				case "upload":
-					err := NewExecdClient(source.URL, "execd-token", opts...).UploadFile(ctx, strings.NewReader("upload"),
-						UploadFileOptions{FileName: "file", Metadata: FileMetadata{Path: "/file"}})
-					require.NoError(t, err)
 				case "SSE":
 					events := 0
 					err := NewExecdClient(source.URL, "execd-token", opts...).WatchMetrics(ctx, func(event StreamEvent) error {

@@ -545,7 +545,8 @@ func (c *Client) doStreamRequest(ctx context.Context, method, path string, body 
 	return streamSSE(ctx, resp, handler)
 }
 
-// handleError reads the response body and returns an *APIError.
+// handleError returns an *APIError for a failed HTTP response.
+// The caller must close resp.Body even when handleError leaves it unread.
 // It captures the Retry-After header for use by the retry loop and the
 // gateway-owned OSEP-0024 wake marker for the wake retry contract.
 func handleError(resp *http.Response) error {
@@ -565,6 +566,11 @@ func handleError(resp *http.Response) error {
 		RetryAfter:        retryAfter,
 		RetryAfterPresent: retryAfterPresent,
 		WakeExpired:       wakeExpired,
+	}
+	// A rejected redirect needs no body, which may stream indefinitely on a transfer.
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		apiErr.Response = ErrorResponse{Code: http.StatusText(resp.StatusCode), Message: "unexpected HTTP redirect"}
+		return apiErr
 	}
 	data, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {

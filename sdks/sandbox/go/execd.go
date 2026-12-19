@@ -379,12 +379,21 @@ func (e *ExecdClient) UploadFiles(ctx context.Context, entries []UploadFileEntry
 		req.Header.Set(e.client.authHeader, e.client.apiKey)
 	}
 
-	resp, err := e.client.transferHTTPClient().Do(req)
+	client := *e.client.transferHTTPClient()
+	checkRedirect := client.CheckRedirect // NewClient always installs protectedHeaderRedirectPolicy.
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := checkRedirect(req, via); err != nil {
+			return err
+		}
+		// Redirects can turn the POST into a GET or require replaying the multipart stream.
+		return http.ErrUseLastResponse
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("opensandbox: do request: %w", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return handleError(resp)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
