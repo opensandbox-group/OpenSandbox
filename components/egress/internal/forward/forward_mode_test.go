@@ -23,7 +23,9 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -41,6 +43,247 @@ func setForwardEnv(t *testing.T) {
 	t.Setenv(constants.EnvUpstreamProxy, "https://gateway.example.com:3000")
 	t.Setenv(constants.EnvUpstreamProxyAuth, "Bearer token")
 	t.Setenv(constants.EnvSandboxID, "sbx-1")
+}
+
+type forwardGatewayWaitingContext struct {
+	context.Context
+	waiting chan<- struct{}
+}
+
+func (ctx forwardGatewayWaitingContext) Done() <-chan struct{} {
+	// The resolver asks for Done after registering this waiter.
+	ctx.waiting <- struct{}{}
+	return ctx.Context.Done()
+}
+
+func awaitForwardGatewayTestValue[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for gateway test event")
+		var zero T
+		return zero
+	}
+}
+
+func TestForwardGatewayResolverWaiterCancellation(t *testing.T) {
+	sidecarCtx, stop := context.WithCancel(context.Background())
+	defer stop()
+	started := make(chan context.Context, 1)
+	release := make(chan struct{})
+	var queries, authorizations atomic.Int32
+	ip := netip.MustParseAddr("192.0.2.10")
+	resolve := newForwardGatewayResolver(sidecarCtx, nil, []string{"gateway.example."},
+		func(ctx context.Context, _ string) ([]nftables.ResolvedIP, error) {
+			queries.Add(1)
+			started <- ctx
+			select {
+			case <-release:
+				return []nftables.ResolvedIP{{Addr: ip}}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+		func(context.Context, string, []nftables.ResolvedIP) error {
+			authorizations.Add(1)
+			return nil
+		},
+	)
+	type result struct {
+		ips []netip.Addr
+		err error
+	}
+	join := func(parent context.Context) <-chan result {
+		waiting := make(chan struct{}, 1)
+		finished := make(chan result, 1)
+		go func() {
+			ips, err := resolve(forwardGatewayWaitingContext{parent, waiting}, "gateway.example.")
+			finished <- result{ips, err}
+		}()
+		awaitForwardGatewayTestValue(t, waiting)
+		return finished
+	}
+	firstCtx, cancelFirst := context.WithTimeout(context.Background(), gatewayProbeTimeout)
+	defer cancelFirst()
+	first := join(firstCtx)
+	workCtx := awaitForwardGatewayTestValue(t, started)
+	deadline, ok := workCtx.Deadline()
+	require.True(t, ok)
+	require.WithinDuration(t, time.Now().Add(10*time.Second), deadline, time.Second)
+	survivor := join(context.Background())
+	cancelFirst()
+	got := awaitForwardGatewayTestValue(t, first)
+	require.ErrorIs(t, got.err, context.Canceled)
+	require.Empty(t, got.ips)
+	require.NoError(t, workCtx.Err())
+	close(release)
+	got = awaitForwardGatewayTestValue(t, survivor)
+	require.NoError(t, got.err)
+	require.Equal(t, []netip.Addr{ip}, got.ips)
+	_, err := resolve(context.Background(), "gateway.example.")
+	require.NoError(t, err)
+	require.EqualValues(t, 2, queries.Load())
+	require.EqualValues(t, 2, authorizations.Load())
+}
+
+func TestForwardGatewayHealthRetriesAfterLastWaiterTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(context.Background())
+		defer stop()
+		lateReply := make(chan struct{}, 1)
+		defer close(lateReply)
+		var queries, authorizations atomic.Int32
+		var firstLookup context.Context
+		resolve := newForwardGatewayResolver(ctx, nil, []string{"gateway.example."},
+			func(ctx context.Context, _ string) ([]nftables.ResolvedIP, error) {
+				if queries.Add(1) == 1 {
+					firstLookup = ctx
+					<-lateReply
+				}
+				return []nftables.ResolvedIP{{Addr: netip.MustParseAddr("192.0.2.10")}}, nil
+			},
+			func(context.Context, string, []nftables.ResolvedIP) error {
+				authorizations.Add(1)
+				return nil
+			},
+		)
+		health := &gatewayHealth{}
+		handler := forwardHTTPHandler(health.err)
+		go health.run(ctx, func(probeCtx context.Context) error {
+			_, err := resolve(probeCtx, "gateway.example.")
+			return err
+		})
+		synctest.Wait()
+		require.EqualValues(t, 1, queries.Load())
+
+		time.Sleep(gatewayProbeTimeout)
+		synctest.Wait()
+		require.ErrorIs(t, health.err(), context.DeadlineExceeded)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+
+		time.Sleep(gatewayProbeUnhealthyPeriod)
+		synctest.Wait()
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.EqualValues(t, 2, queries.Load())
+		require.EqualValues(t, 1, authorizations.Load())
+		require.ErrorIs(t, firstLookup.Err(), context.Canceled)
+
+		lateReply <- struct{}{}
+		synctest.Wait()
+		require.EqualValues(t, 1, authorizations.Load(), "the abandoned lookup must not authorize a late answer")
+	})
+}
+
+func TestForwardGatewayResolverAuthorizationFailure(t *testing.T) {
+	for _, authErr := range []error{
+		nftables.ErrQuiesced,
+		context.DeadlineExceeded,
+		&nftables.ApplyError{Effect: nftables.ApplyUnknown, Err: errors.New("nft failed")},
+		errForwardGatewayResolutionInterrupted,
+	} {
+		t.Run(authErr.Error(), func(t *testing.T) {
+			ip := netip.MustParseAddr("192.0.2.10")
+			var calls atomic.Int32
+			allow := make(chan struct{})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			resolve := newForwardGatewayResolver(ctx, nil, []string{"gateway.example."},
+				func(context.Context, string) ([]nftables.ResolvedIP, error) {
+					return []nftables.ResolvedIP{{Addr: ip}}, nil
+				},
+				func(ctx context.Context, _ string, _ []nftables.ResolvedIP) error {
+					if calls.Add(1) == 1 {
+						select {
+						case <-allow:
+							if authErr == errForwardGatewayResolutionInterrupted {
+								panic("gateway authorization panic")
+							}
+							return authErr
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+					return nil
+				},
+			)
+			waiting := make(chan struct{}, 2)
+			type result struct {
+				ips []netip.Addr
+				err error
+			}
+			finished := make(chan result, 2)
+			for range 2 {
+				go func() {
+					ips, err := resolve(forwardGatewayWaitingContext{ctx, waiting}, "gateway.example.")
+					finished <- result{ips, err}
+				}()
+				awaitForwardGatewayTestValue(t, waiting)
+			}
+			close(allow)
+			for range 2 {
+				got := awaitForwardGatewayTestValue(t, finished)
+				require.Equal(t, authErr, got.err)
+				require.Empty(t, got.ips)
+			}
+			require.EqualValues(t, 1, calls.Load())
+			ips, err := resolve(ctx, "gateway.example.")
+			require.NoError(t, err)
+			require.Equal(t, []netip.Addr{ip}, ips)
+			require.EqualValues(t, 2, calls.Load())
+		})
+	}
+}
+
+func TestForwardGatewayResolverQuiescedManager(t *testing.T) {
+	manager := nftables.NewManagerWithOptions(nftables.Options{})
+	manager.Quiesce()
+	resolve := newForwardGatewayResolver(context.Background(), nil, []string{"gateway.example."},
+		func(context.Context, string) ([]nftables.ResolvedIP, error) {
+			return []nftables.ResolvedIP{{Addr: netip.MustParseAddr("192.0.2.10")}}, nil
+		}, forwardGatewayAuthorizer(manager))
+	ips, err := resolve(context.Background(), "gateway.example.")
+	require.ErrorIs(t, err, nftables.ErrQuiesced)
+	require.Empty(t, ips)
+}
+
+func TestForwardGatewayResolverSidecarCancellationAndIsolation(t *testing.T) {
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	started := make(chan struct{}, 1)
+	ip := netip.MustParseAddr("192.0.2.10")
+	names := []string{"gateway.example."}
+	authorize := func(context.Context, string, []nftables.ResolvedIP) error { return nil }
+	first := newForwardGatewayResolver(ctx, nil, names, func(ctx context.Context, _ string) ([]nftables.ResolvedIP, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}, authorize)
+	second := newForwardGatewayResolver(context.Background(), nil, names, func(context.Context, string) ([]nftables.ResolvedIP, error) {
+		return []nftables.ResolvedIP{{Addr: ip}}, nil
+	}, authorize)
+	failed := make(chan error, 1)
+	go func() {
+		_, err := first(context.Background(), names[0])
+		failed <- err
+	}()
+	awaitForwardGatewayTestValue(t, started)
+	otherCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	ips, err := second(otherCtx, names[0])
+	require.NoError(t, err)
+	require.Equal(t, []netip.Addr{ip}, ips)
+	stop()
+	require.ErrorIs(t, awaitForwardGatewayTestValue(t, failed), context.Canceled)
+	ips, err = first(context.Background(), names[0])
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, ips)
+	require.Empty(t, started)
 }
 
 func TestForwardModeFromEnvAccepts(t *testing.T) {
