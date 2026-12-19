@@ -200,7 +200,9 @@ func TestInMemoryAllocationStore_Recover(t *testing.T) {
 	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
 	ctx := context.Background()
 
-	err := store.Recover(ctx, client)
+	err := store.RecoverPool(ctx, client, "default", "pool1")
+	assert.NoError(t, err)
+	err = store.RecoverPool(ctx, client, "default", "pool2")
 	assert.NoError(t, err)
 
 	assert.Equal(t, "sandbox1", store.pools["default/pool1"].data["pod1"])
@@ -260,7 +262,7 @@ func TestInMemoryAllocationStore_Recover_ReleaseOnlyOwnPods(t *testing.T) {
 	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
 	ctx := context.Background()
 
-	err := store.Recover(ctx, client)
+	err := store.RecoverPool(ctx, client, "default", "pool1")
 	assert.NoError(t, err)
 
 	assert.Equal(t, "sandbox2", store.pools["default/pool1"].data["pod1"])
@@ -325,7 +327,7 @@ func TestInMemoryAllocationStore_Recover_ReleasePodReassignedMultipleTimes(t *te
 	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
 	ctx := context.Background()
 
-	err := store.Recover(ctx, client)
+	err := store.RecoverPool(ctx, client, "default", "pool1")
 	assert.NoError(t, err)
 
 	assert.Equal(t, "sandbox3", store.pools["default/pool1"].data["pod1"])
@@ -362,7 +364,7 @@ func TestInMemoryAllocationStore_Recover_ClearsExisting(t *testing.T) {
 		WithObjects(sandbox).
 		Build()
 
-	err := store.Recover(ctx, client)
+	err := store.RecoverPool(ctx, client, "default", "pool1")
 	assert.NoError(t, err)
 
 	_, exists := store.pools["default/pool1"].data["old-pod"]

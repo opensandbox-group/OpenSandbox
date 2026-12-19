@@ -266,7 +266,7 @@ func TestSchedule(t *testing.T) {
 
 			allocator, store, syncer := newTestAllocator(ctrl)
 
-			store.EXPECT().Recover(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+			store.EXPECT().RecoverPool(gomock.Any(), gomock.Any(), tt.spec.Pool.Namespace, tt.spec.Pool.Name).Return(nil).Times(1)
 			store.EXPECT().GetAllocation(gomock.Any(), gomock.Any()).Return(tt.poolAlloc, nil).Times(1)
 
 			for _, sbx := range tt.spec.Sandboxes {
@@ -301,7 +301,7 @@ func TestGetPoolAllocation_Empty(t *testing.T) {
 	pool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: "pool1"}}
 
 	// The store is recovered before it is first read.
-	store.EXPECT().Recover(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+	store.EXPECT().RecoverPool(gomock.Any(), gomock.Any(), "", "pool1").Return(nil).Times(1)
 	store.EXPECT().GetAllocation(gomock.Any(), pool).Return(nil, nil).Times(1)
 
 	alloc, err := allocator.GetPoolAllocation(context.Background(), pool)

@@ -18,7 +18,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"sync"
 	"time"
 
@@ -44,7 +43,7 @@ type allocationStore interface {
 	// ReleaseSandboxAllocation releases all pods allocated to the given sandbox name.
 	// This is used when a BatchSandbox is deleted and its allocation needs to be cleaned up.
 	ReleaseSandboxAllocation(ctx context.Context, ns string, poolName string, sandboxName string)
-	Recover(ctx context.Context, c client.Client) error
+	RecoverPool(ctx context.Context, c client.Client, ns string, poolName string) error
 }
 
 // poolEntry represents a single pool's allocation data with its own lock for fine-grained concurrency control
@@ -67,64 +66,52 @@ func newInMemoryAllocationStore() allocationStore {
 	}
 }
 
-// Recover builds the allocation map from all BatchSandboxes
-// This should be called once during controller initialization before reconcile starts
-func (store *inMemoryAllocationStore) Recover(ctx context.Context, c client.Client) error {
+// RecoverPool builds the allocation map for one namespace/Pool from its BatchSandboxes.
+// The snapshot is published only after every matching sandbox has been decoded, so a
+// malformed record keeps that Pool unavailable without disturbing healthy Pools or
+// replacing its last complete allocation with an empty one.
+func (store *inMemoryAllocationStore) RecoverPool(ctx context.Context, c client.Client, ns, poolName string) error {
 	log := logf.FromContext(ctx)
-	log.Info("Starting allocation recovery from BatchSandboxes")
 
 	batchSandboxList := &sandboxv1alpha1.BatchSandboxList{}
 	if err := c.List(ctx, batchSandboxList); err != nil {
 		return fmt.Errorf("failed to list batch sandboxes for recovery: %w", err)
 	}
 
-	// Build new pools map first without holding the lock
-	newPools := make(map[string]*poolEntry)
-
-	for _, sbx := range batchSandboxList.Items {
-		poolRef := sbx.Spec.PoolRef
-		if poolRef == "" {
+	// Build the complete snapshot before publishing it to the store.
+	data := make(map[string]string)
+	for i := range batchSandboxList.Items {
+		sbx := &batchSandboxList.Items[i]
+		if sbx.Namespace != ns || sbx.Spec.PoolRef != poolName {
 			continue
 		}
-		allocation, err := store.syncer.GetAllocation(ctx, &sbx)
+		allocation, err := store.syncer.GetAllocation(ctx, sbx)
 		if err != nil {
-			log.Error(err, "Failed to unmarshal sandbox allocation during recovery", "sandbox", sbx.Name)
-			return err
+			return fmt.Errorf("failed to unmarshal sandbox allocation %s/%s during recovery: %w", sbx.Namespace, sbx.Name, err)
 		}
-		key := store.poolKey(sbx.Namespace, poolRef)
-		entry, exists := newPools[key]
-		if !exists {
-			entry = &poolEntry{
-				data: make(map[string]string),
-			}
-			newPools[key] = entry
-		}
-
 		for _, podName := range allocation.Pods {
-			entry.data[podName] = sbx.Name
+			data[podName] = sbx.Name
 		}
 		// Filter pods that have already been released (alloc-released records completed recycle).
 		// alloc-release (in-progress) pods must NOT be filtered: the recycle handler is still
 		// processing them and they are still "in use" from the pool's perspective.
-		allocReleased, err := store.syncer.GetReleased(ctx, &sbx)
+		allocReleased, err := store.syncer.GetReleased(ctx, sbx)
 		if err != nil {
-			log.Error(err, "Failed to unmarshal sandbox released during recovery", "sandbox", sbx.Name)
-			return err
+			return fmt.Errorf("failed to unmarshal sandbox released %s/%s during recovery: %w", sbx.Namespace, sbx.Name, err)
 		}
 		for _, podName := range allocReleased.Pods {
-			if entry.data[podName] == sbx.Name {
-				delete(entry.data, podName)
+			if data[podName] == sbx.Name {
+				delete(data, podName)
 			}
 		}
-
-		log.Info("Recovered sandbox allocation", "pool", poolRef, "sandbox", sbx.Name, "pods", len(allocation.Pods))
 	}
 
-	store.poolsMu.Lock()
-	store.pools = newPools
-	store.poolsMu.Unlock()
+	entry := store.getOrCreatePool(ns, poolName)
+	entry.mu.Lock()
+	entry.data = data
+	entry.mu.Unlock()
 
-	log.Info("Allocation recovery completed", "totalPools", len(store.pools))
+	log.Info("Allocation recovery completed", "pool", store.poolKey(ns, poolName), "pods", len(data))
 	return nil
 }
 
@@ -426,27 +413,29 @@ type Allocator interface {
 }
 
 type defaultAllocator struct {
-	store       allocationStore
-	syncer      allocationSyncer
-	client      client.Client
-	algorithm   algorithm.Algorithm
-	recoverOnce sync.Once
+	store          allocationStore
+	syncer         allocationSyncer
+	client         client.Client
+	algorithm      algorithm.Algorithm
+	recoveryMu     sync.Mutex
+	recoveredPools map[string]bool
 }
 
 // NewDefaultAllocator requires an uncached reader for release/finalizer retries.
 func NewDefaultAllocator(c client.Client, apiReader client.Reader) Allocator {
 	return &defaultAllocator{
-		store:     newInMemoryAllocationStore(),
-		syncer:    newAnnoAllocationSyncer(c, apiReader),
-		client:    c,
-		algorithm: &algorithm.PackedSchedule{},
+		store:          newInMemoryAllocationStore(),
+		syncer:         newAnnoAllocationSyncer(c, apiReader),
+		client:         c,
+		algorithm:      &algorithm.PackedSchedule{},
+		recoveredPools: make(map[string]bool),
 	}
 }
 
 func (allocator *defaultAllocator) Schedule(ctx context.Context, spec *allocSpec) (*algorithm.AllocAction, error) {
 	log := logf.FromContext(ctx)
 	log.Info("Schedule started", "pool", spec.Pool.Name, "totalPods", len(spec.Pods), "sandboxes", len(spec.Sandboxes))
-	if err := allocator.checkRecovery(ctx); err != nil {
+	if err := allocator.checkRecovery(ctx, spec.Pool); err != nil {
 		return nil, err
 	}
 
@@ -583,7 +572,7 @@ func (allocator *defaultAllocator) GetSandboxReleased(ctx context.Context, sandb
 
 func (allocator *defaultAllocator) GetPoolAllocation(ctx context.Context, pool *sandboxv1alpha1.Pool) (map[string]string, error) {
 	// Eviction and the capacity metrics read the store before the first Schedule.
-	if err := allocator.checkRecovery(ctx); err != nil {
+	if err := allocator.checkRecovery(ctx, pool); err != nil {
 		return nil, err
 	}
 	alloc, err := allocator.store.GetAllocation(ctx, pool)
@@ -597,7 +586,13 @@ func (allocator *defaultAllocator) GetPoolAllocation(ctx context.Context, pool *
 }
 
 func (allocator *defaultAllocator) ClearPoolAllocation(ctx context.Context, ns string, poolName string) error {
-	return allocator.store.ClearAllocation(ctx, ns, poolName)
+	if err := allocator.store.ClearAllocation(ctx, ns, poolName); err != nil {
+		return err
+	}
+	allocator.recoveryMu.Lock()
+	delete(allocator.recoveredPools, ns+"/"+poolName)
+	allocator.recoveryMu.Unlock()
+	return nil
 }
 
 func (allocator *defaultAllocator) ReleasePodsAllocation(ctx context.Context, ns string, poolName string, pods []string) {
@@ -651,18 +646,30 @@ func (allocator *defaultAllocator) SyncSandboxReleased(ctx context.Context, sand
 	return nil
 }
 
-// checkRecovery runs the one-time state recovery. If recovery fails the process
-// is terminated via os.Exit(1) because the allocator cannot operate with an
-// inconsistent in-memory state. The error return is kept for interface compatibility
-// but will never actually be returned.
-func (allocator *defaultAllocator) checkRecovery(ctx context.Context) error {
-	allocator.recoverOnce.Do(func() {
-		log := logf.FromContext(ctx)
-		if err := allocator.store.Recover(ctx, allocator.client); err != nil {
-			log.Error(err, "Fatal: allocator state recovery failed, exiting")
-			os.Exit(1)
-		}
-	})
+// checkRecovery recovers a Pool's allocation state on first use. Recovery is scoped
+// per Pool: a malformed record leaves only that Pool unavailable and returns a
+// retryable error, while healthy Pools keep operating. The caller's reconcile error
+// drives the retry backoff for the affected Pool.
+func (allocator *defaultAllocator) checkRecovery(ctx context.Context, pool *sandboxv1alpha1.Pool) error {
+	if pool == nil {
+		return nil
+	}
+	key := pool.Namespace + "/" + pool.Name
+	allocator.recoveryMu.Lock()
+	defer allocator.recoveryMu.Unlock()
+	if allocator.recoveredPools == nil {
+		allocator.recoveredPools = make(map[string]bool)
+	}
+	if allocator.recoveredPools[key] {
+		return nil
+	}
+	log := logf.FromContext(ctx)
+	if err := allocator.store.RecoverPool(ctx, allocator.client, pool.Namespace, pool.Name); err != nil {
+		log.Error(err, "Allocator state recovery failed for pool", "pool", key)
+		return fmt.Errorf("recover allocator state for pool %s: %w", key, err)
+	}
+	allocator.recoveredPools[key] = true
+	log.Info("Allocator state recovered", "pool", key)
 	return nil
 }
 
