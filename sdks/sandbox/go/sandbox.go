@@ -28,6 +28,8 @@ import (
 // the tenant API key in this header; direct-mode requests must not carry it.
 const serverProxyAuthHeader = "OPEN-SANDBOX-API-KEY"
 
+const secureAccessHeader = "OpenSandbox-Secure-Access"
+
 // hasHeaderFold reports whether headers already carries name under any HTTP
 // casing. Header names are case-insensitive, and endpoint-provided headers may
 // use any casing, so a plain map lookup would add a second, conflicting entry.
