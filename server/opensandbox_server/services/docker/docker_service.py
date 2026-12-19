@@ -30,6 +30,7 @@ from weakref import WeakValueDictionary
 import docker
 from docker.errors import APIError, DockerException, NotFound as DockerNotFound
 from fastapi import HTTPException, status
+from requests.exceptions import ConnectionError as RequestsConnectionError, Timeout as RequestsTimeout
 
 from opensandbox_server.extensions import (
     ACCESS_RENEW_EXTEND_SECONDS_METADATA_KEY,
@@ -414,6 +415,30 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         with self._sandbox_lifecycle_lock(sandbox_id):
             self._expire_sandbox_locked(sandbox_id, fallback_mount_keys)
 
+    def _retry_expiration_lookup(
+        self,
+        sandbox_id: str,
+        exc: Exception,
+        fallback_mount_keys: Optional[list[str]],
+    ) -> None:
+        with self._expiration_lock:
+            current_expires = self._sandbox_expirations.get(sandbox_id)
+        now = datetime.now(timezone.utc)
+        if current_expires and current_expires > now:
+            logger.info(f"Sandbox {sandbox_id} expiration was renewed; skipping retry.")
+            return
+
+        logger.warning(
+            f"Failed to fetch sandbox {sandbox_id} for expiration: {exc} - "
+            "scheduling retry in 30s"
+        )
+        self._schedule_expiration(
+            sandbox_id,
+            now + timedelta(seconds=30),
+            update_expiration=False,
+            fallback_mount_keys=fallback_mount_keys,
+        )
+
     def _expire_sandbox_locked(
         self,
         sandbox_id: str,
@@ -433,25 +458,10 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     self._release_ossfs_mounts(fallback_mount_keys)
                 self._metadata_store.delete(sandbox_id)
             else:
-                with self._expiration_lock:
-                    current_expires = self._sandbox_expirations.get(sandbox_id)
-                now = datetime.now(timezone.utc)
-                if current_expires and current_expires > now:
-                    logger.info(
-                        f"Sandbox {sandbox_id} expiration was renewed; skipping retry."
-                    )
-                else:
-                    logger.warning(
-                        f"Failed to fetch sandbox {sandbox_id} for expiration: {exc.detail} — "
-                        "scheduling retry in 30s"
-                    )
-                    retry_at = now + timedelta(seconds=30)
-                    self._schedule_expiration(
-                        sandbox_id,
-                        retry_at,
-                        update_expiration=False,
-                        fallback_mount_keys=fallback_mount_keys,
-                    )
+                self._retry_expiration_lookup(sandbox_id, exc, fallback_mount_keys)
+            return
+        except (RequestsTimeout, RequestsConnectionError) as exc:
+            self._retry_expiration_lookup(sandbox_id, exc, fallback_mount_keys)
             return
 
         labels = container.attrs.get("Config", {}).get("Labels") or {}
