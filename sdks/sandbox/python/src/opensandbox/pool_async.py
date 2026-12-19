@@ -558,7 +558,9 @@ class SandboxPoolAsync:
                 await self._close_provider()
                 return
             self._lifecycle_state = PoolLifecycleState.DRAINING
-            await self._stop_scheduler_only()
+            # DRAINING prevents new ticks. The current tick counts as in-flight:
+            # Redis may already have removed IDs whose reply is still pending.
+            # Drain the whole tick, including its deletes, under the same deadline.
         drained = await self._await_in_flight_drain(self._config.drain_timeout)
         if not drained:
             logger.warning(
@@ -569,6 +571,7 @@ class SandboxPoolAsync:
                 # A start() installed a newer run while this shutdown was
                 # draining; the new run owns the tasks and the terminal state.
                 return
+            await self._stop_scheduler_only()
             self._accept_warmup_commits = False
             await self._stop_reconcile(
                 wait_for_warmup=False, run_generation=run_generation
@@ -596,7 +599,7 @@ class SandboxPoolAsync:
                 return
             except (asyncio.TimeoutError, TimeoutError):
                 pass
-        while not stop_event.is_set():
+        while not stop_event.is_set() and stop_event is self._stop_event:
             await self._run_reconcile_tick()
             try:
                 await asyncio.wait_for(
@@ -643,6 +646,8 @@ class SandboxPoolAsync:
                 await self._end_operation()
 
     def _submit_warmups(self, count: int) -> None:
+        if self._lifecycle_state != PoolLifecycleState.RUNNING:
+            return
         generation = self._run_generation
         leader_epoch = self._leader_epoch
         for _ in range(count):
