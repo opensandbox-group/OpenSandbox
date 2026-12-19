@@ -29,20 +29,21 @@ import (
 
 	"github.com/miekg/dns"
 
+	"github.com/alibaba/opensandbox/egress/pkg/config"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
-	"github.com/alibaba/opensandbox/egress/pkg/events"
+	"github.com/alibaba/opensandbox/egress/pkg/firewall/nftables"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
-	"github.com/alibaba/opensandbox/egress/pkg/nftables"
+	"github.com/alibaba/opensandbox/egress/pkg/observability/events"
+	"github.com/alibaba/opensandbox/egress/pkg/observability/telemetry"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
-	"github.com/alibaba/opensandbox/egress/pkg/telemetry"
 	slogger "github.com/alibaba/opensandbox/internal/logger"
 	"github.com/alibaba/opensandbox/internal/safego"
 )
 
 const (
-	defaultListenAddr      = "127.0.0.1:15353"
-	sandboxHostLocalDomain = "sandbox.host.local"
-	envHostIP              = "HOST_IP"
+	defaultListenAddr      = constants.DefaultDNSProxyListenAddr
+	sandboxHostLocalDomain = constants.SandboxHostLocalDomain
+	envHostIP              = constants.EnvHostIP
 	sandboxHostLocalTTL    = 300
 )
 
@@ -134,7 +135,7 @@ func (p *Proxy) refreshEffectivePolicy() {
 }
 
 func upstreamExchangeTimeoutFromEnv() time.Duration {
-	s := strings.TrimSpace(os.Getenv(constants.EnvDNSUpstreamTimeout))
+	s := config.EnvGet(constants.EnvDNSUpstreamTimeout)
 	if s == "" {
 		return time.Duration(constants.DefaultDNSUpstreamTimeoutSec) * time.Second
 	}
@@ -281,6 +282,7 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 
 	policyToEval := p.currentPolicy()
 	notifyResolved := p.loadOnResolved()
+	var querySandboxID string
 	if sel := p.queryPolicySelector; sel != nil {
 		qp, denyReason := sel(requestRemoteAddr(w))
 		if qp == nil {
@@ -300,6 +302,7 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 			return
 		}
 		policyToEval = qp.Policy
+		querySandboxID = qp.SandboxID
 		notifyResolved = qp.OnResolved
 		if notifyResolved == nil {
 			notifyResolved = p.loadOnResolved()
@@ -307,7 +310,7 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 	}
 	if policyToEval != nil && policyToEval.Evaluate(domain) == policy.ActionDeny {
 		telemetry.RecordDNSDenied()
-		p.publishBlocked(domain)
+		p.publishBlocked(domain, querySandboxID)
 		deniedDNSLogger(cmp.Or(host, domain), telemetry.DNSReplyStageDeny).Warnf("[dns] denied by policy (remote=%s question=%q)",
 			requestRemoteAddr(w), host)
 		resp := new(dns.Msg)
@@ -365,7 +368,7 @@ func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host s
 }
 
 func resolveSandboxHostLocalIP() (netip.Addr, bool) {
-	raw := strings.TrimSpace(os.Getenv(envHostIP))
+	raw := config.EnvGet(envHostIP)
 	if raw == "" {
 		return netip.Addr{}, false
 	}
@@ -489,6 +492,8 @@ func (p *Proxy) currentPolicy() *policy.NetworkPolicy {
 type QueryPolicy struct {
 	Policy     *policy.NetworkPolicy
 	OnResolved func(domain string, ips []nftables.ResolvedIP) error
+	// SandboxID attributes policy-denied webhook events to the querying sandbox in multi-tenant profiles.
+	SandboxID string
 }
 
 // SetQueryPolicySelector installs the per-query policy dispatch (fast-sandbox
@@ -809,12 +814,12 @@ func (p *Proxy) SetBlockedBroadcaster(b *events.Broadcaster) {
 	p.blockedBroadcaster.Store(b)
 }
 
-func (p *Proxy) publishBlocked(domain string) {
+func (p *Proxy) publishBlocked(domain, sandboxID string) {
 	b := p.blockedBroadcaster.Load()
 	if b == nil {
 		return
 	}
-	normalized := strings.ToLower(strings.TrimSuffix(domain, "."))
+	normalized := policy.NormalizeDomainQuery(domain)
 	if normalized == "" {
 		return
 	}
@@ -822,6 +827,7 @@ func (p *Proxy) publishBlocked(domain string) {
 	b.Publish(events.BlockedEvent{
 		Hostname:  normalized,
 		Timestamp: time.Now().UTC(),
+		SandboxID: sandboxID,
 	})
 }
 
@@ -868,7 +874,7 @@ func DiscoverUpstreams() ([]string, error) {
 
 // DiscoverUpstreamsFrom is env OPENSANDBOX_EGRESS_DNS_UPSTREAM if set, else resolvPath (with caps/fallbacks).
 func DiscoverUpstreamsFrom(resolvPath string) ([]string, error) {
-	raw := strings.TrimSpace(os.Getenv(constants.EnvDNSUpstream))
+	raw := config.EnvGet(constants.EnvDNSUpstream)
 	if raw != "" {
 		return parseEnvDNSUpstreams(raw)
 	}
@@ -1110,7 +1116,7 @@ func HostsFileIPs(host, hostsPath string) []netip.Addr {
 }
 
 func normalizeDNSHost(domain string) string {
-	return strings.ToLower(strings.TrimSuffix(domain, "."))
+	return policy.NormalizeDomainQuery(domain)
 }
 
 func resolvedIPStrings(resp *dns.Msg) []string {

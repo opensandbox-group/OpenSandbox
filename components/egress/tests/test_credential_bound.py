@@ -1621,6 +1621,41 @@ class CredentialBoundDrainPagingTest(unittest.TestCase):
         self.system.client_disconnected(pairs[0][1])
         self.assertEqual(3, self.runtime.registry.count)
 
+    def test_sidecar_live_connection_gauge_and_budget_events(self) -> None:
+        self.system.ctx.log.messages.clear()
+        pairs = self._admit(2)
+        capacity = self.runtime.registry._capacity
+        self.assertIn(
+            f"credential proxy: tls-budget-v1 process 1 {capacity}",
+            self.system.ctx.log.messages,
+        )
+        self.assertIn(
+            f"credential proxy: tls-budget-v1 process 2 {capacity}",
+            self.system.ctx.log.messages,
+        )
+
+        with self.assertLogs("credential_bound", level="WARNING") as captured:
+            self.runtime.drain_sweep_once(sample=True)
+        self.assertEqual(
+            [rec.getMessage() for rec in captured.records],
+            ["credential proxy: tls-connections-v1 2 0"],
+        )
+
+        self._expire([pairs[0]], offset=60)
+        with self.assertLogs("credential_bound", level="WARNING") as captured:
+            self.runtime.drain_sweep_once(sample=True)
+        self.assertEqual(
+            [rec.getMessage() for rec in captured.records],
+            ["credential proxy: tls-connections-v1 1 1"],
+        )
+
+        self.system.ctx.log.messages.clear()
+        self.system.client_disconnected(pairs[0][1])
+        self.assertIn(
+            f"credential proxy: tls-budget-v1 process 1 {capacity}",
+            self.system.ctx.log.messages,
+        )
+
 
 class CredentialBoundModuleIsolationTest(unittest.TestCase):
     def test_restores_preloaded_modules_even_when_setup_fails(self) -> None:

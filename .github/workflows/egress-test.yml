@@ -84,14 +84,14 @@ jobs:
       - name: Run privileged private CA mount regression
         working-directory: components/egress
         run: |
-          bash scripts/ci-privileged-go-test.sh ./pkg/mitmproxy \
+          bash scripts/ci-privileged-go-test.sh ./pkg/mitm/mitmproxy \
             TestPrivateCACertDirectoryBindMountRejected
 
       - name: Run privileged atomic policy owner regressions
         working-directory: components/egress
         shell: bash
         run: |
-          bash scripts/ci-privileged-go-test.sh . \
+          bash scripts/ci-privileged-go-test.sh ./internal/sidecar \
             TestRevisionAtomicPolicyDirectoryBindMount \
             TestRevisionAtomicPolicySingleFileBindMountRejected
 
@@ -100,7 +100,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y nftables iproute2 util-linux
-          bash scripts/ci-nft-go-test.sh ./pkg/nftables \
+          bash scripts/ci-nft-go-test.sh ./pkg/firewall/nftables \
             TestDynamicElementRenewal \
             TestNftDomainAnswerDoesNotShortenSharedLease \
             TestNftPolicyReplacementKeepsOnlySurvivingDomainLeases \
@@ -115,14 +115,15 @@ jobs:
             TestNftRemovedSingletonPortAtOptIn \
             TestNftEstablishedDropKernelRuleOrder \
             TestNftOrdinaryPortDenyPreservesLiveDNSStream
-          bash scripts/ci-nft-go-test.sh ./pkg/fastsandboxnft \
+          bash scripts/ci-nft-go-test.sh ./pkg/firewall/fastsandboxnft \
             TestResolvedIPRenewalExtendsKernelExpiry \
             TestNetlinkFastPathMitmKernelPrivateNS \
             TestSubjectQuarantineKernelPrivateNS
-          bash scripts/ci-nft-go-test.sh ./pkg/iptables \
+          bash scripts/ci-nft-go-test.sh ./pkg/firewall/iptables \
             TestGatewayDNSRedirectKernelPrivateNS
-          bash scripts/ci-nft-go-test.sh . \
-            TestRevisionNftEffectsRealFileAndKernel \
+          bash scripts/ci-nft-go-test.sh ./internal/sidecar \
+            TestRevisionNftEffectsRealFileAndKernel
+          bash scripts/ci-nft-go-test.sh ./internal/fastsandbox \
             TestTransitionRealNftChangedIPKernelRules
 
       - name: Run privileged drop telemetry regressions
@@ -130,7 +131,7 @@ jobs:
         run: |
           # Built-in support also works when modprobe is unavailable.
           sudo modprobe nfnetlink_log || true
-          bash scripts/ci-nft-go-test.sh ./pkg/droptelemetry \
+          bash scripts/ci-nft-go-test.sh ./pkg/observability/droptelemetry \
             TestDropTelemetryKernel \
             TestDropTelemetryRulesetKernel \
             TestDropTelemetrySidecarDataPlaneKernel \
@@ -143,14 +144,14 @@ jobs:
       - name: Run privileged scan containment regressions
         working-directory: components/egress
         run: |
-          bash scripts/ci-nft-go-test.sh ./pkg/containment \
+          bash scripts/ci-nft-go-test.sh ./pkg/firewall/containment \
             TestContainmentKernelPrivateNS \
             TestContainmentIPv6KernelPrivateNS
 
       - name: Run privileged quarantine packet regressions
         working-directory: components/egress
         run: |
-          bash scripts/ci-nft-go-test.sh ./pkg/quarantine \
+          bash scripts/ci-nft-go-test.sh ./pkg/firewall/quarantine \
             TestQuarantineFenceKernelTraffic \
             TestQuarantineFenceKernelFaults
 
@@ -323,7 +324,7 @@ jobs:
       - name: Run production CA trust recovery regressions
         working-directory: components/egress
         run: |
-          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/mitmproxy-ca.test" ./pkg/mitmproxy
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/mitmproxy-ca.test" ./pkg/mitm/mitmproxy
           docker run --rm --network none --user 65534:65534 \
             -v "$RUNNER_TEMP/mitmproxy-ca.test:/ca-tests:ro" \
             -e OPENSANDBOX_TEST_DEBIAN_CA_UPDATER=/usr/sbin/update-ca-certificates \
@@ -447,6 +448,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.relevant == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -457,6 +459,13 @@ jobs:
           go-version: '1.26.11'
           cache-dependency-path: components/egress/go.sum
 
+      - name: Set up Python (mirrors the Debian Bookworm egress image runtime)
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: components/egress/requirements-mitmproxy.txt
+
       - name: Install nftables
         run: sudo apt-get update && sudo apt-get install -y nftables
 
@@ -465,10 +474,12 @@ jobs:
 
       - name: Install mitmproxy (MITM smoke phase, mirrors the egress image)
         run: |
-          sudo apt-get install -y python3-venv
+          PYTHON_BIN="$(command -v python)"
+          PIP_CACHE="$("$PYTHON_BIN" -m pip cache dir)"
           sudo useradd -r -u 10042 -d /var/lib/mitmproxy -s /usr/sbin/nologin mitmproxy
-          sudo python3 -m venv /opt/mitmproxy
-          sudo /opt/mitmproxy/bin/pip install --no-cache-dir -r components/egress/requirements-mitmproxy.txt
+          sudo "$PYTHON_BIN" -m venv /opt/mitmproxy
+          sudo env PIP_CACHE_DIR="$PIP_CACHE" /opt/mitmproxy/bin/pip install -r components/egress/requirements-mitmproxy.txt
+          sudo chown -R "$(id -u):$(id -g)" "$PIP_CACHE" || true
           sudo ln -sf /opt/mitmproxy/bin/mitmdump /usr/local/bin/mitmdump
 
       - name: Run fast-sandbox profile smoke test (dns+nft+mitm)

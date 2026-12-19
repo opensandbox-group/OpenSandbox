@@ -3101,6 +3101,7 @@ components:
         name:
           type: string
           minLength: 1
+          description: Non-blank credential name; must not contain control characters or `/`.
         source:
           $ref: '#/components/schemas/CredentialSource'
       required: [name, source]
@@ -3145,6 +3146,7 @@ components:
         name:
           type: string
           minLength: 1
+          description: Non-blank binding name; must not contain control characters or `/`.
         match:
           $ref: '#/components/schemas/CredentialMatch'
         auth:

@@ -2247,6 +2247,7 @@ export interface components {
             bodyDigest?: "sha256";
         };
         Credential: {
+            /** @description Non-blank credential name; must not contain control characters or `/`. */
             name: string;
             source: components["schemas"]["CredentialSource"];
         };
@@ -2281,6 +2282,7 @@ export interface components {
             endpoint?: string;
         };
         CredentialBinding: {
+            /** @description Non-blank binding name; must not contain control characters or `/`. */
             name: string;
             match: components["schemas"]["CredentialMatch"];
             auth: components["schemas"]["CredentialAuth"];

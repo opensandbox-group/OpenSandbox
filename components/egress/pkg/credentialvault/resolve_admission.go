@@ -8,7 +8,7 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/alibaba/opensandbox/egress/pkg/revision"
+	"github.com/alibaba/opensandbox/egress/pkg/mitm/revision"
 )
 
 // ResolveAdmission identifies the request's pinned decision snapshot on the
