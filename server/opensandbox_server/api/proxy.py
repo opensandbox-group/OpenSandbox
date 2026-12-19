@@ -48,6 +48,7 @@ from opensandbox_server.services.constants import (
     DEFAULT_EXECD_PORT,
     OPEN_SANDBOX_EGRESS_AUTH_HEADER,
     OPEN_SANDBOX_EXECD_ACCESS_TOKEN_HEADER,
+    OPEN_SANDBOX_INGRESS_HEADER,
     OPEN_SANDBOX_SECURE_ACCESS_HEADER,
     SandboxErrorCodes,
 )
@@ -87,10 +88,17 @@ ACCESS_RENEW_SKIP_VALUE = "skip"
 # the ingress.
 SKIP_ACTIVITY_HEADER = "opensandbox-skip-activity"  # "OpenSandbox-Skip-Activity"
 
-# Hop-control headers consumed by the proxy itself; never forwarded upstream.
+# Legacy ingress routing header still accepted as a fallback by components/ingress.
+DEPRECATED_SANDBOX_INGRESS_HEADER = "open-sandbox-ingress"
+
+# Hop-control headers consumed by the proxy or ingress itself; never forwarded
+# from caller requests. Endpoint resolution injects OpenSandbox-Ingress-To when
+# routing through the ingress gateway.
 PROXY_CONTROL_HEADERS = {
     ACCESS_RENEW_HEADER,
     SKIP_ACTIVITY_HEADER,
+    OPEN_SANDBOX_INGRESS_HEADER.lower(),
+    DEPRECATED_SANDBOX_INGRESS_HEADER,
 }
 
 SENSITIVE_HEADERS = {
@@ -208,6 +216,8 @@ def _filter_proxy_headers(
     excluded = (
         set(HOP_BY_HOP_HEADERS) | set(SENSITIVE_HEADERS) | set(FORWARDED_HEADERS) | PROXY_CONTROL_HEADERS
     )
+    if internal:
+        excluded.add(OPEN_SANDBOX_EGRESS_AUTH_HEADER.lower())
     if extra_excluded:
         excluded.update(extra_excluded)
     if connection_header:
@@ -229,21 +239,21 @@ def _filter_proxy_headers(
             endpoint_header_excluded.add(OPEN_SANDBOX_SECURE_ACCESS_HEADER.lower())
         if not internal:
             endpoint_header_excluded.add(OPEN_SANDBOX_EGRESS_AUTH_HEADER.lower())
-        else:
-            # Strip any inbound egress auth header so caller-supplied values cannot
-            # shadow or duplicate the trusted endpoint token.
+        injected = {
+            key: value
+            for key, value in endpoint_headers.items()
+            if key.lower() not in endpoint_header_excluded
+        }
+        if injected:
+            # Strip case-insensitive matches before merging so ASGI-lowercased
+            # caller headers cannot precede or duplicate endpoint headers on the wire.
+            injected_lower = {key.lower() for key in injected}
             forwarded = {
                 k: v
                 for k, v in forwarded.items()
-                if k.lower() != OPEN_SANDBOX_EGRESS_AUTH_HEADER.lower()
+                if k.lower() not in injected_lower
             }
-        forwarded.update(
-            {
-                key: value
-                for key, value in endpoint_headers.items()
-                if key.lower() not in endpoint_header_excluded
-            }
-        )
+            forwarded.update(injected)
     return forwarded
 
 

@@ -22,8 +22,10 @@ import httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from starlette.datastructures import Headers as StarletteHeaders
 from starlette.requests import ClientDisconnect
 from starlette.types import Message
+from websockets.datastructures import Headers as WSHeaders
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 from websockets.frames import Close, CloseCode
 from websockets.typing import Origin
@@ -2321,3 +2323,187 @@ def test_fsb_routes_without_fast_sandbox_return_structured_not_found(
         "code": SandboxErrorCodes.FSB_SANDBOX_NOT_FOUND,
         "message": "Fsb sandbox not found.",
     }
+
+
+def test_filter_proxy_headers_replaces_endpoint_headers_case_insensitively() -> None:
+    """ASGI lowercases incoming header names; endpoint headers must replace
+    caller values case-insensitively instead of emitting duplicate wire headers."""
+    incoming = StarletteHeaders(
+        raw=[
+            (b"opensandbox-ingress-to", b"victim-sb-44772"),
+            (b"open-sandbox-ingress", b"victim-sb-44772"),
+            (b"x-endpoint-route", b"caller-value"),
+            (b"x-trace", b"trace-1"),
+        ]
+    )
+    forwarded = proxy_api._filter_proxy_headers(
+        incoming,
+        {
+            OPEN_SANDBOX_INGRESS_HEADER: "sbx-123-44772",
+            "X-Endpoint-Route": "trusted-value",
+        },
+    )
+
+    assert httpx.Headers(forwarded).get_list(OPEN_SANDBOX_INGRESS_HEADER) == [
+        "sbx-123-44772"
+    ]
+    assert httpx.Headers(forwarded).get_list("Open-Sandbox-Ingress") == []
+    assert httpx.Headers(forwarded).get_list("X-Endpoint-Route") == ["trusted-value"]
+    assert httpx.Headers(forwarded).get_list("X-Trace") == ["trace-1"]
+    assert WSHeaders(forwarded).get_all(OPEN_SANDBOX_INGRESS_HEADER) == [
+        "sbx-123-44772"
+    ]
+    assert WSHeaders(forwarded).get_all("Open-Sandbox-Ingress") == []
+    assert WSHeaders(forwarded).get_all("X-Endpoint-Route") == ["trusted-value"]
+
+
+def test_filter_proxy_headers_strips_ingress_and_internal_egress_without_endpoint_headers() -> None:
+    """Caller-supplied ingress routing headers are always dropped, and internal
+    routes drop caller-supplied egress auth even when endpoint_headers is None."""
+    incoming = {
+        "opensandbox-ingress-to": "victim-sb-44772",
+        "open-sandbox-ingress": "victim-sb-44772",
+        OPEN_SANDBOX_EGRESS_AUTH_HEADER.lower(): "caller-egress-token",
+        "x-trace": "trace-2",
+    }
+
+    external = proxy_api._filter_proxy_headers(incoming, None, internal=False)
+    external_lower = {k.lower(): v for k, v in external.items()}
+    assert OPEN_SANDBOX_INGRESS_HEADER.lower() not in external_lower
+    assert "open-sandbox-ingress" not in external_lower
+    assert external_lower[OPEN_SANDBOX_EGRESS_AUTH_HEADER.lower()] == "caller-egress-token"
+    assert external_lower["x-trace"] == "trace-2"
+
+    internal = proxy_api._filter_proxy_headers(incoming, None, internal=True)
+    internal_lower = {k.lower(): v for k, v in internal.items()}
+    assert OPEN_SANDBOX_INGRESS_HEADER.lower() not in internal_lower
+    assert "open-sandbox-ingress" not in internal_lower
+    assert OPEN_SANDBOX_EGRESS_AUTH_HEADER.lower() not in internal_lower
+    assert internal_lower["x-trace"] == "trace-2"
+
+
+def test_proxy_http_cannot_shadow_endpoint_ingress_header(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    class StubService:
+        @staticmethod
+        def get_endpoint(
+            sandbox_id: str,
+            port: int,
+            resolve_internal: bool = False,
+            use_proxy_host: bool = False,
+        ) -> Endpoint:
+            return Endpoint(
+                endpoint="gateway.internal:8080",
+                headers={OPEN_SANDBOX_INGRESS_HEADER: "sbx-123-44772"},
+            )
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    fake_client = _proxy_ok_fake()
+    _set_http_client(client, fake_client)
+
+    response = client.get(
+        "/v1/sandboxes/sbx-123/proxy/44772/status",
+        headers={
+            **auth_headers,
+            OPEN_SANDBOX_INGRESS_HEADER: "victim-sb-44772",
+            "Open-Sandbox-Ingress": "victim-sb-44772",
+        },
+    )
+
+    assert response.status_code == 200
+    assert fake_client.built is not None
+    wire_headers = httpx.Headers(fake_client.built["headers"])
+    assert wire_headers.get_list(OPEN_SANDBOX_INGRESS_HEADER) == ["sbx-123-44772"]
+    assert wire_headers.get_list("Open-Sandbox-Ingress") == []
+
+
+def test_proxy_websocket_cannot_shadow_endpoint_ingress_header(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    class StubService:
+        @staticmethod
+        def get_endpoint(
+            sandbox_id: str,
+            port: int,
+            resolve_internal: bool = False,
+            use_proxy_host: bool = False,
+        ) -> Endpoint:
+            return Endpoint(
+                endpoint="gateway.internal:8080",
+                headers={OPEN_SANDBOX_INGRESS_HEADER: "sbx-123-44772"},
+            )
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    backend = _FakeBackendWebSocket()
+    connector = _FakeWebSocketConnector(backend)
+    monkeypatch.setattr(proxy_api.websockets, "connect", connector)
+
+    with client.websocket_connect(
+        "/v1/sandboxes/sbx-123/proxy/44772/ws",
+        headers={
+            **auth_headers,
+            OPEN_SANDBOX_INGRESS_HEADER: "victim-sb-44772",
+            "Open-Sandbox-Ingress": "victim-sb-44772",
+        },
+    ) as websocket:
+        assert websocket.receive_text() == "backend-ready"
+
+    ws_headers = WSHeaders(connector.calls[0]["additional_headers"])
+    assert ws_headers.get_all(OPEN_SANDBOX_INGRESS_HEADER) == ["sbx-123-44772"]
+    assert ws_headers.get_all("Open-Sandbox-Ingress") == []
+
+
+def test_internal_route_cannot_shadow_endpoint_ingress_header_in_gateway_mode(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    class StubService:
+        @staticmethod
+        def get_endpoint(
+            sandbox_id: str,
+            port: int,
+            resolve_internal: bool = False,
+            use_proxy_host: bool = False,
+        ) -> Endpoint:
+            return Endpoint(
+                endpoint="gateway.internal:8080",
+                headers={
+                    OPEN_SANDBOX_INGRESS_HEADER: "sbx-123-18080",
+                    OPEN_SANDBOX_EGRESS_AUTH_HEADER: "trusted-egress",
+                },
+            )
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(
+        proxy_api,
+        "get_config",
+        lambda: SimpleNamespace(proxy=SimpleNamespace(resolve_internal=False)),
+    )
+    fake_client = _FakeAsyncClient()
+    fake_client.response = _FakeStreamingResponse(
+        status_code=200,
+        headers={"content-type": "application/json"},
+        chunks=[b'{"defaultAction":"allow","egress":[]}'],
+    )
+    _set_http_client(client, fake_client)
+
+    response = client.get(
+        "/v1/sandboxes/sbx-123/networkpolicy",
+        headers={
+            **auth_headers,
+            OPEN_SANDBOX_INGRESS_HEADER: "victim-sb-18080",
+            "Open-Sandbox-Ingress": "victim-sb-18080",
+        },
+    )
+
+    assert response.status_code == 200
+    assert fake_client.built is not None
+    wire_headers = httpx.Headers(fake_client.built["headers"])
+    assert wire_headers.get_list(OPEN_SANDBOX_INGRESS_HEADER) == ["sbx-123-18080"]
+    assert wire_headers.get_list("Open-Sandbox-Ingress") == []
