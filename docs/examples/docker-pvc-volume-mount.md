@@ -17,6 +17,8 @@ OpenSandbox's `pvc` volume backend is runtime-neutral: on Kubernetes it mounts a
 
 *(Note: `mountPath` must be a unique, normalized non-root POSIX path without `:` and must not collide with internal runtime mounts.)*
 
+For `local` driver volumes backed by a custom host directory or network mount, use Docker Engine 26.0 or newer (API 1.45+) with `subPath`. Docker mounts the named volume and resolves the subdirectory within it. Create the subdirectory in the volume before starting the sandbox.
+
 ## Run the Example
 
 ```shell
