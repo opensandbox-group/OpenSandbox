@@ -104,12 +104,15 @@ def _build_sandbox_from_workload(workload: Any, workload_provider: Any) -> Sandb
 
 
 def _request_entrypoint(annotations: Any, container_command: Any) -> list[str]:
-    """Return the entrypoint as given at create, not the pod command that wraps it."""
+    """Return the entrypoint as given at create, not the pod command that wraps it.
+
+    An empty list means none was requested, matching the create response.
+    """
     raw = annotations.get(SANDBOX_ENTRYPOINT_ANNOTATION) if isinstance(annotations, dict) else None
     if raw:
         try:
             recorded = json.loads(raw)
-        except ValueError:
+        except (TypeError, ValueError):
             recorded = None
         if isinstance(recorded, list) and all(isinstance(arg, str) for arg in recorded):
             return recorded
