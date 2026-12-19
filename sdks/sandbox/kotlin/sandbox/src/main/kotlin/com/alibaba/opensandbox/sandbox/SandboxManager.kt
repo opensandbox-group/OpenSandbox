@@ -224,6 +224,14 @@ class SandboxManager internal constructor(
         sandboxService.resumeSandbox(sandboxId)
     }
 
+    /** Resume a Fast Sandbox with a new lifetime in whole seconds. */
+    fun resumeSandbox(
+        sandboxId: String,
+        timeout: Duration,
+    ) {
+        sandboxService.resumeSandbox(sandboxId, timeout)
+    }
+
     /**
      * Creates a new fsb golden-image template.
      *

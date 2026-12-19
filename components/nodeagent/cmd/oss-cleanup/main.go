@@ -33,6 +33,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alibaba/opensandbox/nodeagent/pkg/api"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/identity"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/marker"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/objectlayout"
@@ -56,8 +57,8 @@ type manifest struct {
 func main() {
 	endpoint := flag.String("endpoint", "", "OSS HTTPS endpoint")
 	bucketName := flag.String("bucket", "", "OSS bucket")
-	familyPrefix := flag.String("family-prefix", "", "object-family prefix ending at pod UID")
-	container := flag.String("container", "sandbox", "container object-family name")
+	familyPrefix := flag.String("family-prefix", "", "object-family prefix ending at the Pod UID or VM sandbox UID")
+	container := flag.String("container", "sandbox", "object-family name (use console for VM console streams)")
 	targetID := flag.String("target-id", "", "expected Node Agent target ID")
 	confirmDrain := flag.String("confirm-target-drained", "", "must exactly equal target-id after the operator completes target-wide drain")
 	stateFile := flag.String("state-file", "", "durable local cleanup task database")
@@ -266,6 +267,24 @@ func validateMarkerIdentity(value marker.Marker, key, targetID, familyPrefix, co
 		return errors.New("marker key is outside the requested object family")
 	}
 	segments := strings.Split(familyPrefix, "/")
+	if strings.HasPrefix(value.StreamRef, api.SourceNameVMConsole+"/") {
+		if len(segments) < 6 || segments[len(segments)-5] != "_streams" || segments[len(segments)-4] != string(api.RecordKindVMConsole) || container != "console" {
+			return errors.New("VM console marker is outside the requested object family")
+		}
+		cluster := segments[len(segments)-6]
+		namespace := segments[len(segments)-3]
+		sandboxID := segments[len(segments)-2]
+		sandboxUID := segments[len(segments)-1]
+		expectedStreamRef := api.SourceNameVMConsole + "/" + sandboxUID
+		resource := value.Resource
+		if value.TargetID != targetID || value.Revision != expectedRevision ||
+			resource.ClusterName != cluster || resource.Namespace != namespace || resource.SandboxID != sandboxID ||
+			value.StreamRef != expectedStreamRef ||
+			value.FinalizeID != identity.FinalizeID(expectedStreamRef, expectedRevision, targetID) {
+			return errors.New("marker identity does not match cleanup target")
+		}
+		return nil
+	}
 	if len(segments) < 4 {
 		return errors.New("object family prefix does not contain cluster, namespace, sandbox, and pod UID")
 	}

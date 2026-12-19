@@ -487,6 +487,20 @@ func ResumeSandbox(ctx context.Context, config ConnectionConfig, sandboxID strin
 	return ConnectSandbox(ctx, config, sandboxID, opts...)
 }
 
+// ResumeSandboxWithTimeout resumes a Fast Sandbox with a new lifetime in seconds.
+// The lifetime is independent of the readiness budget in opts.
+func ResumeSandboxWithTimeout(ctx context.Context, config ConnectionConfig, sandboxID string, timeoutSeconds int, opts ...ReadyOptions) (*Sandbox, error) {
+	if err := config.lifecycleClient().ResumeSandboxWithTimeout(ctx, sandboxID, timeoutSeconds); err != nil {
+		return nil, fmt.Errorf("opensandbox: resume sandbox: %w", err)
+	}
+	return ConnectSandbox(ctx, config, sandboxID, opts...)
+}
+
+// ResumeWithTimeout resumes this Fast Sandbox with a new lifetime in seconds and reconnects.
+func (s *Sandbox) ResumeWithTimeout(ctx context.Context, timeoutSeconds int, opts ...ReadyOptions) (*Sandbox, error) {
+	return ResumeSandboxWithTimeout(ctx, *s.config, s.id, timeoutSeconds, opts...)
+}
+
 // Resume resumes this sandbox if it was paused and reconnects to it.
 func (s *Sandbox) Resume(ctx context.Context, opts ...ReadyOptions) (*Sandbox, error) {
 	return ResumeSandbox(ctx, *s.config, s.id, opts...)

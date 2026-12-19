@@ -30,6 +30,7 @@ from functools import partial
 import inspect
 import json
 import logging
+import math
 from threading import Lock
 import time
 from typing import Any, Optional
@@ -890,14 +891,30 @@ class FastSandboxService(SandboxService, ExtensionService):
             self._cr_reader.invalidate(namespace)
 
     def resume_sandbox(self, sandbox_id: str) -> None:
+        self._resume_sandbox(sandbox_id, None)
+
+    def resume_sandbox_with_timeout(self, sandbox_id: str, timeout: int) -> None:
+        self._resume_sandbox(sandbox_id, timeout)
+
+    def _resume_sandbox(self, sandbox_id: str, timeout: int | None) -> None:
         """Persist the resume intent; fast-sandbox restores the checkpoint
         (possibly on another Fastlet) and routes must be re-resolved."""
         metadata = self._get_cr(sandbox_id)["metadata"]
         namespace = metadata["namespace"]
+        deadline = None
+        if timeout is not None:
+            # Round up to whole seconds so a one-second lifetime stays in the future.
+            deadline = math.ceil(time.time()) + timeout
+            if deadline > 253_402_300_799:  # Last representable RFC 3339 second.
+                raise HTTPException(
+                    status_code=400,
+                    detail={"code": SandboxErrorCodes.INVALID_PARAMETER, "message": "Resume timeout is too large."},
+                )
         try:
             self._fastpath.resume_sandbox(
                 namespace,
                 sandbox_id,
+                expires_at_unix_seconds=deadline,
                 expected_uid=metadata["uid"],
                 request_id=get_request_id() or "",
             )

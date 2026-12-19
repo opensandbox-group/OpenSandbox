@@ -252,18 +252,24 @@ class SandboxManagerSync:
         logger.info(f"Pausing sandbox: {sandbox_id}")
         self._sandbox_service.pause_sandbox(sandbox_id)
 
-    def resume_sandbox(self, sandbox_id: str) -> None:
+    def resume_sandbox(
+        self, sandbox_id: str, *, timeout: timedelta | None = None
+    ) -> None:
         """
         Resume a previously paused sandbox.
 
         Args:
             sandbox_id: Sandbox ID to resume
+            timeout: Optional Fast Sandbox lifetime after resume, in whole seconds.
 
         Raises:
             SandboxException: if the operation fails
         """
         logger.info(f"Resuming sandbox: {sandbox_id}")
-        self._sandbox_service.resume_sandbox(sandbox_id)
+        if timeout is None:
+            self._sandbox_service.resume_sandbox(sandbox_id)
+        else:
+            self._sandbox_service.resume_sandbox(sandbox_id, timeout=timeout)
 
     def create_snapshot(
         self,

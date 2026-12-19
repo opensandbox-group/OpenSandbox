@@ -532,6 +532,7 @@ class FastPathClient:
         expected_uid: str = "",
         expected_checkpoint_id: str = "",
         request_id: str = "",
+        expires_at_unix_seconds: int | None = None,
     ) -> fastpath_pb2.ResumeSandboxResponse:
         """Persist the resume intent; completion (READY) is observed via get_sandbox."""
         request = fastpath_pb2.ResumeSandboxRequest(
@@ -539,6 +540,8 @@ class FastPathClient:
             expected_checkpoint_id=expected_checkpoint_id,
             request_id=request_id,
         )
+        if expires_at_unix_seconds is not None:
+            request.expires_at_unix_seconds = expires_at_unix_seconds
         return self._call(
             lambda: self._require_stub().ResumeSandbox(request, timeout=self._timeout_seconds)
         )

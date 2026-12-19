@@ -39,8 +39,9 @@ class PolicyStatusResponse:
         enforcement_mode (str | Unset): Egress sidecar enforcement backend mode. Example: dns.
         reason (str | Unset): Optional human-readable reason when the sidecar returns extra context.
         policy (NetworkPolicy | Unset): Egress network policy matching the sidecar `/policy` request body.
-            If `defaultAction` is omitted, the sidecar defaults to "deny"; passing an empty
-            object or null results in allow-all behavior at startup.
+            If `defaultAction` is omitted, or if an empty object, empty body, or
+            `null` is supplied, the sidecar defaults to deny-all behavior
+            (`defaultAction: "deny"` with no egress rules).
         dropped_established (int | Unset): Present when the request set `dropEstablished=true`. Best-effort count of
             TCP conntrack flows whose original destination matched destinations the
             new policy no longer allows. The sidecar also installs nft drop rules

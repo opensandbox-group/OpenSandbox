@@ -48,6 +48,9 @@ func originalDst(c net.Conn) (netip.AddrPort, error) {
 		return netip.AddrPort{}, fmt.Errorf("SO_ORIGINAL_DST: %w", opErr)
 	}
 	b := mreq.Multiaddr
+	if !((b[0] == unix.AF_INET && b[1] == 0) || (b[0] == 0 && b[1] == unix.AF_INET)) {
+		return netip.AddrPort{}, fmt.Errorf("SO_ORIGINAL_DST: unexpected address family [%d %d]", b[0], b[1])
+	}
 	port := uint16(b[2])<<8 | uint16(b[3])
 	addr := netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]})
 	return netip.AddrPortFrom(addr, port), nil

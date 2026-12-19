@@ -888,26 +888,147 @@ type collectorRolloutTrigger struct {
 	ops *collector.ClusterOps
 }
 
-func (t *collectorRolloutTrigger) TriggerRollout(ctx context.Context, scenario string, opts suite.RolloutTriggerOptions) (*suite.RolloutTriggerResult, error) {
-	res, err := t.ops.TriggerRollout(ctx, scenario, collector.RolloutTriggerOptions{
-		PoolName:       opts.PoolName,
-		DaemonSetName:  opts.DaemonSetName,
-		Timeout:        opts.Timeout,
-		ColocationHold: opts.ColocationHold,
-		PollInterval:   opts.PollInterval,
-	})
+func toSuiteRolloutResult(res *collector.RolloutTriggerResult) *suite.RolloutTriggerResult {
 	if res == nil {
-		return nil, err
+		return nil
 	}
 	return &suite.RolloutTriggerResult{
-		Scenario:         res.Scenario,
-		Target:           res.Target,
-		TargetNode:       res.TargetNode,
-		DurationSeconds:  res.DurationSeconds,
-		AffectedPods:     res.AffectedPods,
-		RolloutCompleted: res.RolloutCompleted,
-		Detail:           res.Detail,
-	}, err
+		Scenario:                    res.Scenario,
+		Target:                      res.Target,
+		TargetNode:                  res.TargetNode,
+		DurationSeconds:             res.DurationSeconds,
+		AffectedPods:                res.AffectedPods,
+		RolloutCompleted:            res.RolloutCompleted,
+		Detail:                      res.Detail,
+		UpgradePhases:               res.UpgradePhases,
+		FinalUpgradePhase:           res.FinalUpgradePhase,
+		SurgeReadySeconds:           res.SurgeReadySeconds,
+		DrainCompleteSeconds:        res.DrainCompleteSeconds,
+		PoolFastletPodsUnchanged:    res.PoolFastletPodsUnchanged,
+		PoolRevisionUnchanged:       res.PoolRevisionUnchanged,
+		UnexpectedFastletPodChanges: res.UnexpectedFastletPodChanges,
+		OldPodsDraining:             res.OldPodsDraining,
+		BlockedLivelockDetected:     res.BlockedLivelockDetected,
+		ControllerPatchAt:           res.ControllerPatchAt,
+		ControllerTermAt:            res.ControllerTermAt,
+		ControllerReadyAt:           res.ControllerReadyAt,
+		OldFastletPods:              res.OldFastletPods,
+		NewFastletPods:              res.NewFastletPods,
+		DrainingOldPods:             res.DrainingOldPods,
+	}
+}
+
+type collectorPoolRolloutSession struct {
+	handle *collector.PoolRolloutHandle
+}
+
+func (s *collectorPoolRolloutSession) Target() string           { return s.handle.Target() }
+func (s *collectorPoolRolloutSession) OldFastletPods() []string { return s.handle.OldFastletPods() }
+func (s *collectorPoolRolloutSession) WaitDraining(ctx context.Context, timeout time.Duration) (*suite.RolloutTriggerResult, error) {
+	res, err := s.handle.WaitDraining(ctx, timeout)
+	return toSuiteRolloutResult(res), err
+}
+func (s *collectorPoolRolloutSession) OldPodsAlive(ctx context.Context) (int, error) {
+	return s.handle.OldPodsAlive(ctx)
+}
+func (s *collectorPoolRolloutSession) PodAlive(ctx context.Context, podName string) (bool, error) {
+	return s.handle.PodAlive(ctx, podName)
+}
+func (s *collectorPoolRolloutSession) WaitPodsDeleted(ctx context.Context, podNames []string, timeout time.Duration) error {
+	return s.handle.WaitPodsDeleted(ctx, podNames, timeout)
+}
+func (s *collectorPoolRolloutSession) WaitCompleted(ctx context.Context, timeout time.Duration) (*suite.RolloutTriggerResult, error) {
+	res, err := s.handle.WaitCompleted(ctx, timeout)
+	return toSuiteRolloutResult(res), err
+}
+func (s *collectorPoolRolloutSession) Finish(rollback bool) error {
+	return s.handle.Finish(rollback)
+}
+
+func (t *collectorRolloutTrigger) TriggerRollout(ctx context.Context, scenario string, opts suite.RolloutTriggerOptions) (*suite.RolloutTriggerResult, error) {
+	res, err := t.ops.TriggerRollout(ctx, scenario, collector.RolloutTriggerOptions{
+		PoolName:          opts.PoolName,
+		DaemonSetName:     opts.DaemonSetName,
+		DeploymentName:    opts.DeploymentName,
+		NodeName:          opts.NodeName,
+		Timeout:           opts.Timeout,
+		ColocationHold:    opts.ColocationHold,
+		BlockedObserve:    opts.BlockedObserve,
+		PollInterval:      opts.PollInterval,
+		RelaxAntiAffinity: opts.RelaxAntiAffinity,
+		AllowPreDrain:     opts.AllowPreDrain,
+		OnBeforePatch:     opts.OnBeforePatch,
+		OnColocationReady: opts.OnColocationReady,
+	})
+	return toSuiteRolloutResult(res), err
+}
+
+func (t *collectorRolloutTrigger) PreparePoolRolloutTarget(ctx context.Context, opts suite.RolloutTriggerOptions) (string, bool, func() error, error) {
+	return t.ops.PreparePoolRolloutTarget(ctx, collector.RolloutTriggerOptions{
+		PoolName:          opts.PoolName,
+		NodeName:          opts.NodeName,
+		Timeout:           opts.Timeout,
+		PollInterval:      opts.PollInterval,
+		RelaxAntiAffinity: opts.RelaxAntiAffinity,
+	})
+}
+
+func (t *collectorRolloutTrigger) PrepareColocationNode(ctx context.Context, poolName, nodeName string) (func() error, error) {
+	return t.ops.PrepareColocationNode(ctx, poolName, nodeName)
+}
+
+func (t *collectorRolloutTrigger) PoolFastletPods(ctx context.Context, poolName string) ([]string, error) {
+	return t.ops.ListPoolFastletPodNames(ctx, poolName)
+}
+
+func (t *collectorRolloutTrigger) BeginPoolRollout(ctx context.Context, opts suite.RolloutTriggerOptions) (suite.PoolRolloutSession, error) {
+	handle, err := t.ops.BeginPoolRollout(ctx, collector.RolloutTriggerOptions{
+		PoolName:          opts.PoolName,
+		Timeout:           opts.Timeout,
+		PollInterval:      opts.PollInterval,
+		RelaxAntiAffinity: opts.RelaxAntiAffinity,
+		AllowPreDrain:     opts.AllowPreDrain,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &collectorPoolRolloutSession{handle: handle}, nil
+}
+
+type collectorNodeDrainSession struct {
+	handle *collector.NodeDrainHandle
+}
+
+func (s *collectorNodeDrainSession) TargetNode() string    { return s.handle.TargetNode() }
+func (s *collectorNodeDrainSession) FastletPods() []string { return s.handle.FastletPods() }
+func (s *collectorNodeDrainSession) PodAlive(ctx context.Context, podName string) (bool, error) {
+	return s.handle.PodAlive(ctx, podName)
+}
+func (s *collectorNodeDrainSession) EvictFastletPods(ctx context.Context, timeout time.Duration) error {
+	return s.handle.EvictFastletPods(ctx, timeout)
+}
+func (s *collectorNodeDrainSession) Finish(ctx context.Context) error {
+	return s.handle.Finish(ctx)
+}
+
+func (t *collectorRolloutTrigger) BeginNodeDrain(ctx context.Context, poolName, nodeName string) (suite.NodeDrainSession, error) {
+	handle, err := t.ops.BeginNodeDrain(ctx, poolName, nodeName)
+	if err != nil {
+		return nil, err
+	}
+	return &collectorNodeDrainSession{handle: handle}, nil
+}
+
+func (t *collectorRolloutTrigger) SandboxPlacement(ctx context.Context, sandboxID string) (*suite.SandboxPlacement, error) {
+	podName, podUID, nodeName, err := t.ops.ResolveSandboxPlacement(ctx, sandboxID)
+	if err != nil {
+		return nil, err
+	}
+	return &suite.SandboxPlacement{
+		FastletPodName: podName,
+		FastletPodUID:  podUID,
+		NodeName:       nodeName,
+	}, nil
 }
 
 type collectorNodeResolver struct {
@@ -1004,15 +1125,45 @@ func (r *collectorNodeResolver) SandboxNodes(ctx context.Context, sandboxIDs []s
 }
 
 func (r *collectorNodeResolver) WaitSandboxPublished(ctx context.Context, sandboxID string, pollInterval time.Duration) error {
+	_, _, err := r.waitSandboxPublished(ctx, sandboxID, pollInterval, nil)
+	return err
+}
+
+func (r *collectorNodeResolver) WaitSandboxPublishedWithObserver(
+	ctx context.Context,
+	sandboxID string,
+	pollInterval time.Duration,
+	probePodAlive func(context.Context) (alive bool, checked bool),
+) (bool, bool, error) {
+	return r.waitSandboxPublished(ctx, sandboxID, pollInterval, probePodAlive)
+}
+
+func (r *collectorNodeResolver) waitSandboxPublished(
+	ctx context.Context,
+	sandboxID string,
+	pollInterval time.Duration,
+	probePodAlive func(context.Context) (alive bool, checked bool),
+) (preserved bool, checkedAny bool, err error) {
+	preserved = true
 	if r.clients == nil || r.clients.DynamicClient == nil || strings.TrimSpace(sandboxID) == "" {
-		return nil
+		return preserved, false, nil
 	}
 	if pollInterval < 200*time.Millisecond {
 		pollInterval = 200 * time.Millisecond
 	}
 	for {
+		// Sample Pod liveness strictly BEFORE reading the Sandbox CR: monotonic state
+		// transitions guarantee that (!podAlive && CR != Published) proves premature Pod
+		// deletion, whereas a Pod deleted immediately after Published will not false-fail.
+		var podAlive, podChecked bool
+		if probePodAlive != nil {
+			podAlive, podChecked = probePodAlive(ctx)
+		}
 		var runtimeState string
+		var checkpointPublishState string
 		var foundCR bool
+		var hasTransientErr bool
+		var lastGetErr error
 		for _, fetch := range []func() (*unstructured.Unstructured, error){
 			func() (*unstructured.Unstructured, error) {
 				return r.clients.DynamicClient.Resource(collector.SandboxGVRV1Alpha2).Namespace(r.resourceNS).Get(ctx, sandboxID, metav1.GetOptions{})
@@ -1021,30 +1172,103 @@ func (r *collectorNodeResolver) WaitSandboxPublished(ctx context.Context, sandbo
 				return r.clients.DynamicClient.Resource(collector.SandboxGVRV1Alpha1).Namespace(r.resourceNS).Get(ctx, sandboxID, metav1.GetOptions{})
 			},
 		} {
-			u, err := fetch()
-			if err != nil {
+			u, getErr := fetch()
+			if getErr != nil {
+				lastGetErr = getErr
+				if !apierrors.IsNotFound(getErr) {
+					hasTransientErr = true
+				}
 				continue
 			}
 			foundCR = true
 			if v, ok, _ := unstructured.NestedString(u.Object, "status", "runtime", "state"); ok {
 				runtimeState = strings.TrimSpace(v)
 			}
+			if v, ok, _ := unstructured.NestedString(u.Object, "status", "runtime", "checkpoint", "publishState"); ok {
+				checkpointPublishState = strings.TrimSpace(v)
+			}
 			break
 		}
-		if !foundCR || runtimeState == "" {
-			return nil
-		}
-		switch strings.ToLower(runtimeState) {
-		case "publishing", "pausing":
+		if !foundCR {
+			if !hasTransientErr {
+				return preserved, checkedAny, fmt.Errorf("sandbox %s CR not found while waiting for checkpoint publish: %w", sandboxID, lastGetErr)
+			}
 			select {
 			case <-ctx.Done():
-				return fmt.Errorf("wait for sandbox %s checkpoint publish (last runtime.state=%s): %w", sandboxID, runtimeState, ctx.Err())
+				return preserved, checkedAny, fmt.Errorf("wait for sandbox %s checkpoint publish (last get error: %v): %w", sandboxID, lastGetErr, ctx.Err())
+			case <-time.After(pollInterval):
+			}
+			continue
+		}
+		if runtimeState == "" && checkpointPublishState == "" {
+			if podChecked {
+				checkedAny = true
+				if !podAlive {
+					preserved = false
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return preserved, checkedAny, fmt.Errorf("wait for sandbox %s checkpoint publish (empty runtime status): %w", sandboxID, ctx.Err())
+			case <-time.After(pollInterval):
+			}
+			continue
+		}
+		if strings.EqualFold(checkpointPublishState, "failed") || strings.EqualFold(checkpointPublishState, "lost") {
+			if podChecked {
+				checkedAny = true
+				if !podAlive {
+					preserved = false
+				}
+			}
+			return preserved, checkedAny, fmt.Errorf("sandbox %s checkpoint publish entered state=%s", sandboxID, checkpointPublishState)
+		}
+		if strings.EqualFold(checkpointPublishState, "published") {
+			if podChecked && podAlive {
+				checkedAny = true
+			}
+			return preserved, checkedAny, nil
+		}
+		if strings.EqualFold(checkpointPublishState, "publishing") {
+			if podChecked {
+				checkedAny = true
+				if !podAlive {
+					preserved = false
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return preserved, checkedAny, fmt.Errorf("wait for sandbox %s checkpoint publish (checkpoint.publishState=%s): %w", sandboxID, checkpointPublishState, ctx.Err())
+			case <-time.After(pollInterval):
+			}
+			continue
+		}
+		switch strings.ToLower(runtimeState) {
+		case "publishing", "pausing", "running", "ready", "creating", "pending", "starting":
+			if podChecked {
+				checkedAny = true
+				if !podAlive {
+					preserved = false
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return preserved, checkedAny, fmt.Errorf("wait for sandbox %s checkpoint publish (last runtime.state=%s): %w", sandboxID, runtimeState, ctx.Err())
 			case <-time.After(pollInterval):
 			}
 		case "failed", "stopped", "unavailable":
-			return fmt.Errorf("sandbox %s entered runtime.state=%s while waiting for checkpoint publish", sandboxID, runtimeState)
+			if podChecked {
+				checkedAny = true
+				if !podAlive {
+					preserved = false
+				}
+			}
+			return preserved, checkedAny, fmt.Errorf("sandbox %s entered runtime.state=%s while waiting for checkpoint publish", sandboxID, runtimeState)
 		default:
-			return nil
+			if podChecked && podAlive {
+				checkedAny = true
+			}
+			return preserved, checkedAny, nil
 		}
 	}
 }

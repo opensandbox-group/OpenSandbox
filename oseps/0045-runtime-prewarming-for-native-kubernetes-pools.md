@@ -3,7 +3,7 @@ title: Runtime Prewarming for Native Kubernetes Pools
 authors:
   - "@Aias00"
 creation-date: 2026-12-16
-last-updated: 2026-12-16
+last-updated: 2026-12-18
 status: draft
 ---
 
@@ -96,7 +96,7 @@ Release         controller -> revoke routing -> delete Pod -> replenish
 
 ### Notes/Constraints/Caveats
 
-[OSEP-0035](0035-near-end-runtime-init-for-fast-sandbox.md) describes local runtime initialization for Fast Sandbox. Here the Pod-local supervisor owns the last hop. The Server does not call an address supplied by a user or require a public route to initialize a sandbox. [OSEP-0044](0044-openkruise-agents-workload-provider.md) describes a different provider that can prewarm an application and start execd after the claim. This proposal prewarms execd and defers the application.
+[OSEP-0035](0035-near-end-runtime-init-for-fast-sandbox.md) describes local runtime initialization for Fast Sandbox. Here the Pod-local supervisor owns the last hop. The Server does not call an address supplied by a user or require a public route to initialize a sandbox. [OSEP-0038](0038-openkruise-agents-workload-provider.md) describes a different provider that can prewarm an application and start execd after the claim. This proposal prewarms execd and defers the application.
 
 ### Risks and Mitigations
 

@@ -223,6 +223,7 @@ On every matching request, egress calls `POST /resolve` on the resolver with `{s
 | `OPENSANDBOX_EGRESS_CREDENTIAL_VAULT_REQUIRE_SCOPED_MATCH` | `off` | Reject bindings that omit `match.methods` or `match.paths`, or use host-wide `/*`. |
 | `OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT` | `2` | Integer seconds (`1`–`120`) per exchange `POST /resolve` call. |
 | `OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY` | `32` | Process-wide concurrent exchange resolves (`1`–`1024`); Fast Sandbox automatically derives a per-sandbox cap of `max(1, limit/4)` when `limit > 1` (`8` by default). |
+| `OPENSANDBOX_EGRESS_ACTIVE_VAULT_TIMEOUT_MS` | `250` | Integer milliseconds (`50`–`30000`) total wait budget per request for active-vault UDS lookups in classic pull mode (including requests coalesced behind an in-flight lookup); raise under heavy CPU contention to reduce fail-closed `503` spikes. |
 
 ### Fast Sandbox: Credential-Bound Vault Usage (Experimental)
 

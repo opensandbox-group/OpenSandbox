@@ -338,9 +338,13 @@ export class SandboxesAdapter implements Sandboxes {
     throwOnOpenApiFetchError({ error, response }, "Pause sandbox failed");
   }
 
-  async resumeSandbox(sandboxId: SandboxId, signal?: AbortSignal): Promise<void> {
+  async resumeSandbox(sandboxId: SandboxId, signal?: AbortSignal, timeoutSeconds?: number): Promise<void> {
+    if (timeoutSeconds !== undefined && (!Number.isSafeInteger(timeoutSeconds) || timeoutSeconds <= 0)) {
+      throw new RangeError("Resume lifetime must be a positive whole number of seconds");
+    }
     const { error, response } = await this.client.POST("/sandboxes/{sandboxId}/resume", {
       params: { path: { sandboxId } },
+      ...(timeoutSeconds === undefined ? {} : { body: { timeout: timeoutSeconds } }),
       signal,
     });
     throwOnOpenApiFetchError({ error, response }, "Resume sandbox failed");
