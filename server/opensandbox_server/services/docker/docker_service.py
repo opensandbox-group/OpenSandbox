@@ -1286,10 +1286,6 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
     ) -> None:
         """Map known main-container races using the sequential error envelope."""
         if isinstance(exc, DockerNotFound):
-            if operation == "delete":
-                self._cleanup_egress_sidecar(sandbox_id)
-                if self._jwks_invalidator is not None:
-                    self._jwks_invalidator(sandbox_id)
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={
@@ -1354,6 +1350,29 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         with self._sandbox_lifecycle_lock(sandbox_id):
             self._delete_sandbox_locked(sandbox_id)
 
+    def _cleanup_deleted_sandbox_resources(
+        self,
+        sandbox_id: str,
+        *,
+        labels: Optional[Dict[str, str]] = None,
+        mount_keys: Optional[list[str]] = None,
+        managed_volumes: Optional[list[str]] = None,
+    ) -> None:
+        self._remove_expiration_tracking(sandbox_id)
+        self._cleanup_egress_sidecar(sandbox_id)
+        if self._jwks_invalidator is not None:
+            self._jwks_invalidator(sandbox_id)
+        self._cleanup_windows_oem_volume(sandbox_id, labels)
+        if mount_keys is not None:
+            self._release_ossfs_mounts(mount_keys)
+        if managed_volumes is not None:
+            self._cleanup_managed_volumes(sandbox_id, managed_volumes)
+        try:
+            self._metadata_store.delete(sandbox_id)
+        except ValueError:
+            # User-supplied 404 sandbox IDs (e.g. reserved store names) have no metadata files.
+            pass
+
     def _delete_sandbox_locked(self, sandbox_id: str) -> None:
         """Delete a sandbox's container, then run the remaining cleanup.
 
@@ -1367,9 +1386,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             container = self._get_container_by_sandbox_id(sandbox_id)
         except HTTPException as exc:
             if exc.status_code == status.HTTP_404_NOT_FOUND:
-                self._cleanup_egress_sidecar(sandbox_id)
-                if self._jwks_invalidator is not None:
-                    self._jwks_invalidator(sandbox_id)
+                self._cleanup_deleted_sandbox_resources(sandbox_id)
             raise
         labels = container.attrs.get("Config", {}).get("Labels") or {}
         mount_keys_raw = labels.get(SANDBOX_OSSFS_MOUNTS_LABEL, "[]")
@@ -1393,6 +1410,17 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             with self._docker_operation("remove sandbox container", sandbox_id):
                 container.remove(force=True)
         except DockerException as exc:
+            if isinstance(exc, DockerNotFound):
+                # Under _sandbox_lifecycle_lock, an earlier in-process delete or
+                # expiration would have forced this call into the lookup-404 branch
+                # above (without mount_keys); reaching DockerNotFound here means
+                # out-of-band removal, so this call still owns the parsed cleanup.
+                self._cleanup_deleted_sandbox_resources(
+                    sandbox_id,
+                    labels=labels,
+                    mount_keys=mount_keys,
+                    managed_volumes=managed_volumes,
+                )
             self._raise_if_lifecycle_race(sandbox_id, exc, "delete")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1401,14 +1429,12 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     "message": f"Failed to delete sandbox container: {str(exc)}",
                 },
             ) from exc
-        self._remove_expiration_tracking(sandbox_id)
-        self._cleanup_egress_sidecar(sandbox_id)
-        if self._jwks_invalidator is not None:
-            self._jwks_invalidator(sandbox_id)
-        self._cleanup_windows_oem_volume(sandbox_id, labels)
-        self._release_ossfs_mounts(mount_keys)
-        self._cleanup_managed_volumes(sandbox_id, managed_volumes)
-        self._metadata_store.delete(sandbox_id)
+        self._cleanup_deleted_sandbox_resources(
+            sandbox_id,
+            labels=labels,
+            mount_keys=mount_keys,
+            managed_volumes=managed_volumes,
+        )
 
     def pause_sandbox(self, sandbox_id: str) -> None:
         with self._sandbox_lifecycle_lock(sandbox_id):
