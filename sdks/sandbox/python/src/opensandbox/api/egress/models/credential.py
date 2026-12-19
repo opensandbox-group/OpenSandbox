@@ -32,7 +32,7 @@ T = TypeVar("T", bound="Credential")
 class Credential:
     """
     Attributes:
-        name (str):
+        name (str): Non-blank credential name; must not contain control characters or `/`.
         source (CredentialSource): Where the credential material comes from. Exactly one kind, selected
             by `type`:
 
@@ -41,8 +41,9 @@ class Credential:
             - `exchange`: no local material. Egress resolves header sets per
               request from a header-resolver service addressed by `endpoint`.
               Supported endpoint forms are `unix:///absolute/path` (HTTP over a
-              Unix domain socket) and `https://host[:port]` (TLS); anything else
-              is rejected with 400.
+              Unix domain socket), `https://host[:port][/prefix]` (TLS), and
+              loopback-only `http://` (`localhost`, `127.0.0.1`, or `[::1]`);
+              anything else is rejected with 400.
 
             Fields of the other kind must be absent; for example `value` together
             with `type: exchange` is rejected with 400.

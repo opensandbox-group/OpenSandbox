@@ -14,10 +14,11 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 import logging
 import os
 import posixpath
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from docker.errors import DockerException, NotFound as DockerNotFound
 from fastapi import HTTPException, status
@@ -53,7 +54,27 @@ def _clean_mount_path(path: str) -> str:
     return posixpath.normpath("/" + path.lstrip("/"))
 
 
+def _parse_bind_container_path(bind: str) -> Optional[str]:
+    """Extract container destination from ``host_path:container_path[:mode]``."""
+    if len(bind) >= 3 and bind[0].isalpha() and bind[1] == ":" and bind[2] in ("/", "\\"):
+        parts = bind[2:].split(":")
+        return parts[1] if len(parts) > 1 and parts[1] else None
+    parts = bind.split(":")
+    return parts[1] if len(parts) > 1 and parts[1] else None
+
+
 class DockerVolumesMixin:
+    if TYPE_CHECKING:
+        from opensandbox_server.config import AppConfig
+
+        app_config: AppConfig
+        docker_client: Any
+
+        def _validate_ossfs_volume(self, *args: Any, **kwargs: Any) -> None: ...
+        def _resolve_ossfs_paths(self, *args: Any, **kwargs: Any) -> tuple[str, str]: ...
+        def _docker_operation(
+            self, action: str, sandbox_id: Optional[str] = None
+        ) -> AbstractContextManager[object]: ...
 
 
     def _validate_volume_definitions(self, request: CreateSandboxRequest) -> None:
@@ -109,10 +130,9 @@ class DockerVolumesMixin:
         """Container paths the server mounts itself for this request."""
         paths: set[str] = set()
         for bind in self.app_config.docker.sandbox_binds or []:
-            # host_path:container_path[:mode]
-            parts = bind.split(":")
-            if len(parts) > 1:
-                paths.add(_clean_mount_path(parts[1]))
+            container_path = _parse_bind_container_path(bind)
+            if container_path:
+                paths.add(_clean_mount_path(container_path))
         if (request.extensions or {}).get(BOOTSTRAP_EXECD_ISOLATION_KEY) == "enable":
             paths.add(ISOLATION_UPPER_MOUNT_PATH)
         if is_windows_platform(request.platform):

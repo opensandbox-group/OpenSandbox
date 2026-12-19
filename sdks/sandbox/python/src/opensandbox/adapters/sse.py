@@ -50,7 +50,8 @@ class _LegacyJsonSseNormalizer:
                 del self._buffer[: len(BOM_UTF8)]
             self._at_start = False
         if self._legacy is None:
-            first = self._buffer[self._detect_offset :].lstrip()[:1]
+            stripped = self._buffer[self._detect_offset :].lstrip()
+            first = stripped[:1]
             if not first:
                 self._detect_offset = len(self._buffer)
                 return []
@@ -59,6 +60,11 @@ class _LegacyJsonSseNormalizer:
                 data = bytes(self._buffer)
                 self._buffer.clear()
                 return [data]
+            leading_ws = len(self._buffer) - len(stripped)
+            if leading_ws:
+                del self._buffer[:leading_ws]
+            self._detect_offset = 0
+            self._scan_offset = 0
 
         output: list[bytes] = []
         separator = b"\n\n"

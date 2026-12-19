@@ -70,11 +70,13 @@ func NewRouter(accessToken string) *gin.Engine {
 
 	registerFilesystemRoutes(r.Group(""))
 	registerFilesystemRoutes(r.Group("/v1/filesystem/:uid/:gid", filesystemIdentityMiddleware()))
-	// Not under the identity prefix: the worker process there cannot see the
-	// limits this process enforces across streams.
+	// Watches are admitted here rather than through registerFilesystemRoutes:
+	// this process enforces the limits shared across streams, including the
+	// ones a worker serves under the identity prefix.
 	r.GET("/files/watch", func(ctx *gin.Context) {
 		controller.NewFilesystemController(ctx).WatchFiles(admittedRevision(ctx))
 	})
+	r.GET(identityWatchPath, serveIdentityWatch)
 
 	registerExecutionRoutes(r)
 	return r
@@ -277,7 +279,7 @@ func accessTokenMiddleware(legacyToken string) gin.HandlerFunc {
 		switch fullPath {
 		case internalInitPath:
 			ctx.Set(controller.InitAuthBindingContextKey, currentBinding)
-		case "/metrics", "/metrics/watch", "/files/watch":
+		case "/metrics", "/metrics/watch", "/files/watch", identityWatchPath:
 			ctx.Set(admittedRevisionKey, revision)
 		}
 		ctx.Next()

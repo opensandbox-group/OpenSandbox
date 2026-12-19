@@ -8,27 +8,51 @@
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.cts",
+        "default": "./dist/cjs/index.cjs"
+      },
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "require": "./dist/cjs/index.cjs",
       "default": "./dist/index.js"
     },
     "./internal": {
+      "import": {
+        "types": "./dist/internal.d.ts",
+        "default": "./dist/internal.js"
+      },
+      "require": {
+        "types": "./dist/cjs/internal.d.cts",
+        "default": "./dist/cjs/internal.cjs"
+      },
       "types": "./dist/internal.d.ts",
-      "import": "./dist/internal.js",
-      "require": "./dist/cjs/internal.cjs",
       "default": "./dist/internal.js"
     },
     "./pool-redis": {
+      "import": {
+        "types": "./dist/poolRedis.d.ts",
+        "default": "./dist/poolRedis.js"
+      },
+      "require": {
+        "types": "./dist/cjs/poolRedis.d.cts",
+        "default": "./dist/cjs/poolRedis.cjs"
+      },
       "types": "./dist/poolRedis.d.ts",
-      "import": "./dist/poolRedis.js",
-      "require": "./dist/cjs/poolRedis.cjs",
       "default": "./dist/poolRedis.js"
     },
     "./resolver-auth": {
+      "import": {
+        "types": "./dist/resolverAuth.d.ts",
+        "default": "./dist/resolverAuth.js"
+      },
+      "require": {
+        "types": "./dist/cjs/resolverAuth.d.cts",
+        "default": "./dist/cjs/resolverAuth.cjs"
+      },
       "types": "./dist/resolverAuth.d.ts",
-      "import": "./dist/resolverAuth.js",
-      "require": "./dist/cjs/resolverAuth.cjs",
       "default": "./dist/resolverAuth.js"
     }
   },
@@ -43,8 +67,7 @@
   },
   "homepage": "https://open-sandbox.ai",
   "files": [
-    "dist",
-    "src"
+    "dist"
   ],
   "engines": {
     "node": ">=20"
@@ -61,7 +84,6 @@
   "dependencies": {
     "@opentelemetry/api": "^1.9.0",
     "jose": "^5.10.0",
-    "lru-cache": "^10.4.3",
     "openapi-fetch": "^0.14.1",
     "undici": "^7.30.1"
   },

@@ -186,6 +186,21 @@ class RetryPolicy
                 retryableStatusCodesNonIdempotent
             }
 
+        /**
+         * Derives the streaming (SSE) policy: disables generic status/transport retries
+         * and attempt/total deadline overrides while preserving OSEP-0024 wake retry.
+         */
+        internal fun forStreaming(): RetryPolicy =
+            RetryPolicy(
+                maxRetries = 0,
+                overallDeadline = null,
+                perAttemptTimeout = null,
+                onRetry = if (wakeRetryEnabled) onRetry else null,
+                wakeRetryEnabled = wakeRetryEnabled,
+                wakeMaxAttempts = wakeMaxAttempts,
+                wakeOverallDeadline = wakeOverallDeadline,
+            )
+
         companion object {
             const val DEFAULT_MAX_RETRIES = 3
 

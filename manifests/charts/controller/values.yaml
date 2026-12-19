@@ -31,14 +31,17 @@ controller:
   # -- Number of controller replicas
   replicaCount: 1
 
-  # -- Resource requests and limits for the controller
+  # -- Pod termination grace period in seconds. Null keeps the Kubernetes default; zero is honored.
+  terminationGracePeriodSeconds: 30
+
+  # -- Resource requests and limits for the controller (1:2 overcommit ratio)
   resources:
     limits:
-      cpu: 500m
-      memory: 128Mi
+      cpu: "1"
+      memory: 1Gi
     requests:
-      cpu: 10m
-      memory: 64Mi
+      cpu: 500m
+      memory: 512Mi
 
   # -- Log level for zap logger (debug, info, error)
   logLevel: info

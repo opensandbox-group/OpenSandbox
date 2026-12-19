@@ -104,61 +104,16 @@ func (m *taskManager) Create(ctx context.Context, task *types.Task) (*types.Task
 		return nil, fmt.Errorf("task name cannot be empty")
 	}
 
+	received := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if _, exists := m.tasks[task.Name]; exists {
-		return nil, fmt.Errorf("task %s already exists", task.Name)
+	if err := m.createTaskLocked(ctx, task, received); err != nil {
+		return nil, err
 	}
-
-	if m.countActiveTasks() >= maxConcurrentTasks {
-		return nil, fmt.Errorf("maximum concurrent tasks (%d) reached, cannot create new task", maxConcurrentTasks)
-	}
-
-	if err := m.store.Create(ctx, task); err != nil {
-		return nil, fmt.Errorf("failed to persist task: %w", err)
-	}
-
-	if err := m.executor.Start(ctx, task); err != nil {
-		// Persist the task in Failed state so the scheduler can observe the failure
-		// and surface it in BatchSandbox status, rather than silently discarding it.
-		reason := "StartFailed"
-		var startErr *types.StartError
-		if errors.As(err, &startErr) {
-			reason = startErr.Reason
-		}
-		now := time.Now()
-		task.Status = types.Status{
-			State: types.TaskStateFailed,
-			SubStatuses: []types.SubStatus{{
-				Reason:     reason,
-				Message:    err.Error(),
-				ExitCode:   1,
-				FinishedAt: &now,
-			}},
-		}
-		if updateErr := m.store.Update(ctx, task); updateErr != nil {
-			klog.ErrorS(updateErr, "failed to persist failed task status after Start error", "name", task.Name)
-		}
-		m.tasks[task.Name] = task
-		return nil, fmt.Errorf("failed to start task: %w", err)
-	}
-
-	if status, err := m.executor.Inspect(ctx, task); err == nil {
-		task.Status = *status
-		// Persist the PID and initial status
-		if err := m.store.Update(ctx, task); err != nil {
-			klog.ErrorS(err, "failed to persist initial task status", "name", task.Name)
-		}
-	} else {
-		klog.ErrorS(err, "failed to inspect task after start", "name", task.Name)
-	}
-
 	if task.Status.State == "" {
 		task.Status.State = types.TaskStatePending
 	}
-
-	m.tasks[task.Name] = task
 
 	klog.InfoS("task created successfully", "name", task.Name)
 	return task, nil
@@ -170,6 +125,7 @@ func (m *taskManager) Sync(ctx context.Context, desired []*types.Task) ([]*types
 		return nil, fmt.Errorf("desired task list cannot be nil")
 	}
 
+	received := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -193,7 +149,7 @@ func (m *taskManager) Sync(ctx context.Context, desired []*types.Task) ([]*types
 
 	for name, task := range desiredMap {
 		if _, exists := m.tasks[name]; !exists {
-			if err := m.createTaskLocked(ctx, task); err != nil {
+			if err := m.createTaskLocked(ctx, task, received); err != nil {
 				klog.ErrorS(err, "failed to create task during sync", "name", name)
 				syncErrors = append(syncErrors, fmt.Errorf("failed to create task %s: %w", name, err))
 			}
@@ -284,7 +240,7 @@ func (m *taskManager) Stop() {
 }
 
 // createTaskLocked creates a task without acquiring the lock
-func (m *taskManager) createTaskLocked(ctx context.Context, task *types.Task) error {
+func (m *taskManager) createTaskLocked(ctx context.Context, task *types.Task, received time.Time) error {
 	if task == nil || task.Name == "" {
 		return fmt.Errorf("invalid task")
 	}
@@ -297,11 +253,20 @@ func (m *taskManager) createTaskLocked(ctx context.Context, task *types.Task) er
 		return fmt.Errorf("maximum concurrent tasks (%d) reached, cannot create new task", maxConcurrentTasks)
 	}
 
+	persistAt := time.Now()
 	if err := m.store.Create(ctx, task); err != nil {
+		klog.InfoS("task startup", "name", task.Name, "managerReceivedAt", received.UTC().Format(time.RFC3339Nano),
+			"beforePersist", persistAt.Sub(received), "persist", time.Since(persistAt), "success", false)
 		return fmt.Errorf("failed to persist task: %w", err)
 	}
 
-	if err := m.executor.Start(ctx, task); err != nil {
+	startAt := time.Now()
+	err := m.executor.Start(ctx, task)
+	startDuration := time.Since(startAt)
+	klog.InfoS("task startup", "name", task.Name, "managerReceivedAt", received.UTC().Format(time.RFC3339Nano),
+		"beforePersist", persistAt.Sub(received), "persist", startAt.Sub(persistAt), "start", startDuration, "success", err == nil)
+	if err != nil {
+		// Persist the failure so the scheduler can surface it in BatchSandbox status.
 		reason := "StartFailed"
 		var startErr *types.StartError
 		if errors.As(err, &startErr) {

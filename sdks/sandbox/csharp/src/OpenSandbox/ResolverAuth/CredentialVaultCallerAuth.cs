@@ -17,8 +17,6 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
-using Microsoft.Extensions.Caching.Memory;
-using Microsoft.Extensions.Internal;
 using Microsoft.IdentityModel.Tokens;
 
 namespace OpenSandbox.ResolverAuth;
@@ -67,15 +65,98 @@ public sealed class CredentialVaultCallerAuthOptions
     public int MaxConcurrentFetches { get; set; } = JwksClient.DefaultMaxConcurrentFetches;
 }
 
-internal sealed class DelegateSystemClock : ISystemClock
+internal sealed class BoundedTtlCache<TValue>
 {
+    private readonly struct Entry
+    {
+        public Entry(string key, TValue value, DateTimeOffset expiresAt)
+        {
+            Key = key;
+            Value = value;
+            ExpiresAt = expiresAt;
+        }
+
+        public string Key { get; }
+        public TValue Value { get; }
+        public DateTimeOffset ExpiresAt { get; }
+    }
+
+    private readonly int _capacity;
     private readonly Func<DateTimeOffset> _now;
-    public DelegateSystemClock(Func<DateTimeOffset> now) => _now = now;
-    public DateTimeOffset UtcNow => _now();
+    private readonly Dictionary<string, LinkedListNode<Entry>> _map = new(StringComparer.Ordinal);
+    private readonly LinkedList<Entry> _lru = new();
+
+    public BoundedTtlCache(int capacity, Func<DateTimeOffset> now)
+    {
+        _capacity = capacity;
+        _now = now;
+    }
+
+    public bool TryGetValue(string key, out TValue value)
+    {
+        if (!_map.TryGetValue(key, out var node))
+        {
+            value = default!;
+            return false;
+        }
+
+        if (_now() >= node.Value.ExpiresAt)
+        {
+            _lru.Remove(node);
+            _map.Remove(key);
+            value = default!;
+            return false;
+        }
+
+        _lru.Remove(node);
+        _lru.AddFirst(node);
+        value = node.Value.Value;
+        return true;
+    }
+
+    public void Set(string key, TValue value, TimeSpan ttl)
+    {
+        if (ttl <= TimeSpan.Zero)
+        {
+            Remove(key);
+            return;
+        }
+
+        var expiresAt = _now() + ttl;
+        if (_map.TryGetValue(key, out var existing))
+        {
+            _lru.Remove(existing);
+            _map.Remove(key);
+        }
+        else if (_map.Count >= _capacity && _lru.Last is { } oldest)
+        {
+            _lru.RemoveLast();
+            _map.Remove(oldest.Value.Key);
+        }
+
+        var node = new LinkedListNode<Entry>(new Entry(key, value, expiresAt));
+        _lru.AddFirst(node);
+        _map[key] = node;
+    }
+
+    public void Remove(string key)
+    {
+        if (_map.TryGetValue(key, out var node))
+        {
+            _lru.Remove(node);
+            _map.Remove(key);
+        }
+    }
+
+    public void Clear()
+    {
+        _lru.Clear();
+        _map.Clear();
+    }
 }
 
 /// <summary>
-/// Bounded-caching RFC 7517 JWKS client backed by <see cref="MemoryCache"/> and <see cref="JsonWebKeySet"/>.
+/// Bounded-caching RFC 7517 JWKS client backed by <see cref="JsonWebKeySet"/>.
 /// </summary>
 public sealed class JwksClient : IDisposable
 {
@@ -96,9 +177,9 @@ public sealed class JwksClient : IDisposable
     private readonly TimeSpan _fetchTimeout;
 
     private readonly object _lock = new();
-    private readonly MemoryCache _keys;
-    private readonly MemoryCache _misses;
-    private readonly Dictionary<string, Task<string?>> _inflight = new(StringComparer.Ordinal);
+    private readonly BoundedTtlCache<JsonWebKey> _keys;
+    private readonly BoundedTtlCache<bool> _misses;
+    private readonly Dictionary<string, Task<JsonWebKey?>> _inflight = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _fetchSemaphore;
     private int _totalFetches;
     private bool _disposed;
@@ -106,9 +187,17 @@ public sealed class JwksClient : IDisposable
     public JwksClient(VerifierConfig config, CredentialVaultCallerAuthOptions? options = null)
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
-        if (!config.JwksBase.StartsWith("https://", StringComparison.Ordinal))
+        if (!config.JwksBase.StartsWith("https://", StringComparison.Ordinal) ||
+            config.JwksBase.IndexOf('?') >= 0 ||
+            config.JwksBase.IndexOf('#') >= 0 ||
+            !Uri.TryCreate(config.JwksBase, UriKind.Absolute, out var jwksUri) ||
+            !string.Equals(jwksUri.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal) ||
+            !string.IsNullOrEmpty(jwksUri.UserInfo) ||
+            !string.IsNullOrEmpty(jwksUri.Query) ||
+            !string.IsNullOrEmpty(jwksUri.Fragment) ||
+            string.IsNullOrEmpty(jwksUri.DnsSafeHost))
         {
-            throw new ArgumentException("jwksBase must be an https:// URL; TLS verification is never disabled", nameof(config));
+            throw new ArgumentException("jwksBase must be a valid https:// URL without userinfo, query, or fragment; TLS verification is never disabled", nameof(config));
         }
 
         var cacheCap = options?.CacheCap ?? DefaultCacheCap;
@@ -122,9 +211,8 @@ public sealed class JwksClient : IDisposable
         }
 
         _now = options?.Now ?? (() => DateTimeOffset.UtcNow);
-        var clock = new DelegateSystemClock(_now);
-        _keys = new MemoryCache(new MemoryCacheOptions { SizeLimit = cacheCap, Clock = clock });
-        _misses = new MemoryCache(new MemoryCacheOptions { SizeLimit = cacheCap, Clock = clock });
+        _keys = new BoundedTtlCache<JsonWebKey>(cacheCap, _now);
+        _misses = new BoundedTtlCache<bool>(cacheCap, _now);
         _fetchSemaphore = new SemaphoreSlim(maxConcurrent, maxConcurrent);
 
         if (options?.Transport is not null)
@@ -143,12 +231,18 @@ public sealed class JwksClient : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        lock (_lock)
         {
-            return;
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _keys.Clear();
+            _misses.Clear();
         }
 
-        _disposed = true;
         _ownedHttpClient?.Dispose();
         if (_ownedCerts is not null)
         {
@@ -158,8 +252,6 @@ public sealed class JwksClient : IDisposable
             }
         }
 
-        _keys.Dispose();
-        _misses.Dispose();
         _fetchSemaphore.Dispose();
     }
 
@@ -170,10 +262,10 @@ public sealed class JwksClient : IDisposable
         CancellationToken cancellationToken = default)
     {
         var precheck = ResolverAuthVerifier.PrecheckCredentialHeader(credential, documentSubject, _config);
-        string? jwkJson;
+        JsonWebKey? jwk;
         try
         {
-            jwkJson = await GetKeyForKidAsync(precheck.ParsedKid.Raw, cancellationToken).ConfigureAwait(false);
+            jwk = await GetKeyForKidAsync(precheck.ParsedKid.Raw, cancellationToken).ConfigureAwait(false);
         }
         catch (VerifyException)
         {
@@ -184,38 +276,44 @@ public sealed class JwksClient : IDisposable
             throw new VerifyException(ResolverAuthVerifier.ErrUnknownKid, ex.Message, ex);
         }
 
-        return await ResolverAuthVerifier.VerifyCredentialAsync(
+        return await ResolverAuthVerifier.VerifyPrecheckedCredentialAsync(
+            precheck,
             credential,
-            jwkJson,
+            jwk,
             documentSubject,
             _config,
             nowEpochSeconds ?? _now().ToUnixTimeSeconds()).ConfigureAwait(false);
     }
 
-    private async Task<string?> GetKeyForKidAsync(string kid, CancellationToken cancellationToken)
+    private async Task<JsonWebKey?> GetKeyForKidAsync(string kid, CancellationToken cancellationToken)
     {
         if (!ResolverAuthVerifier.IsValidKid(kid))
         {
             throw new VerifyException(ResolverAuthVerifier.ErrKidGrammar, "kid does not match grammar");
         }
 
-        Task<string?> flightTask;
-        TaskCompletionSource<string?>? ownerTcs = null;
+        Task<JsonWebKey?> flightTask;
+        TaskCompletionSource<JsonWebKey?>? ownerTcs = null;
         lock (_lock)
         {
-            if (_keys.TryGetValue(kid, out string? cached))
+            if (_disposed)
+            {
+                throw new ObjectDisposedException(nameof(JwksClient));
+            }
+
+            if (_keys.TryGetValue(kid, out var cached))
             {
                 return cached;
             }
 
-            if (_misses.TryGetValue(kid, out bool _))
+            if (_misses.TryGetValue(kid, out _))
             {
                 return null;
             }
 
             if (!_inflight.TryGetValue(kid, out flightTask!))
             {
-                ownerTcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                ownerTcs = new TaskCompletionSource<JsonWebKey?>(TaskCreationOptions.RunContinuationsAsynchronously);
                 flightTask = ownerTcs.Task;
                 _inflight[kid] = flightTask;
             }
@@ -243,7 +341,7 @@ public sealed class JwksClient : IDisposable
         return await flightTask.ConfigureAwait(false);
     }
 
-    private async Task RunFetchAsync(string kid, TaskCompletionSource<string?> tcs)
+    private async Task RunFetchAsync(string kid, TaskCompletionSource<JsonWebKey?> tcs)
     {
         try
         {
@@ -258,7 +356,7 @@ public sealed class JwksClient : IDisposable
         }
     }
 
-    private void RemoveInflight(string kid, Task<string?> task)
+    private void RemoveInflight(string kid, Task<JsonWebKey?> task)
     {
         lock (_lock)
         {
@@ -269,9 +367,19 @@ public sealed class JwksClient : IDisposable
         }
     }
 
-    private async Task<string?> FetchKeyInternalAsync(string kid)
+    private async Task<JsonWebKey?> FetchKeyInternalAsync(string kid)
     {
-        if (!await _fetchSemaphore.WaitAsync(_fetchTimeout).ConfigureAwait(false))
+        bool acquired;
+        try
+        {
+            acquired = await _fetchSemaphore.WaitAsync(_fetchTimeout).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException ex)
+        {
+            throw new JwksFetchException("JWKS client disposed", ex);
+        }
+
+        if (!acquired)
         {
             throw new JwksFetchException("JWKS fetch concurrency budget exhausted");
         }
@@ -294,28 +402,41 @@ public sealed class JwksClient : IDisposable
         }
         finally
         {
-            _fetchSemaphore.Release();
+            try
+            {
+                _fetchSemaphore.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Disposed while an unawaited background fetch completed.
+            }
         }
 
         Interlocked.Increment(ref _totalFetches);
         if (response.StatusCode == 200)
         {
-            var jwkJson = ParseJwks(response.Body, kid);
+            var jwk = ParseJwks(response.Body, kid);
             lock (_lock)
             {
-                _keys.Set(kid, jwkJson, new MemoryCacheEntryOptions { Size = 1, AbsoluteExpirationRelativeToNow = _maxCacheAge });
-                _misses.Remove(kid);
+                if (!_disposed)
+                {
+                    _keys.Set(kid, jwk, _maxCacheAge);
+                    _misses.Remove(kid);
+                }
             }
 
-            return jwkJson;
+            return jwk;
         }
 
         if (response.StatusCode == 404)
         {
             lock (_lock)
             {
-                _misses.Set(kid, true, new MemoryCacheEntryOptions { Size = 1, AbsoluteExpirationRelativeToNow = _negativeTtl });
-                _keys.Remove(kid);
+                if (!_disposed)
+                {
+                    _misses.Set(kid, true, _negativeTtl);
+                    _keys.Remove(kid);
+                }
             }
 
             return null;
@@ -324,7 +445,7 @@ public sealed class JwksClient : IDisposable
         throw new JwksFetchException($"JWKS fetch returned HTTP {response.StatusCode}");
     }
 
-    private static string ParseJwks(byte[] body, string kid)
+    private static JsonWebKey ParseJwks(byte[] body, string kid)
     {
         var rawStr = Encoding.UTF8.GetString(body);
         JsonWebKeySet jwks;
@@ -362,7 +483,7 @@ public sealed class JwksClient : IDisposable
                     throw new JwksFetchException("JWKS entry must not carry private coordinate d");
                 }
 
-                return entry.GetRawText();
+                return matches[0];
             }
         }
 

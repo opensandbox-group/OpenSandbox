@@ -48,6 +48,7 @@ from opensandbox.adapters.download_response import (
     iter_response_bytes,
 )
 from opensandbox.adapters.filesystem_identity import filesystem_identity_path
+from opensandbox.adapters.filesystem_watch import WATCH_PATH, create_watch, watch_params
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import InvalidArgumentException, SandboxApiException
 from opensandbox.models.filesystem import (
@@ -55,6 +56,7 @@ from opensandbox.models.filesystem import (
     ContentReplaceResult,
     DirectoryListEntry,
     EntryInfo,
+    FilesystemWatch,
     MoveEntry,
     ReadBytesResponse,
     ReadBytesStream,
@@ -64,6 +66,7 @@ from opensandbox.models.filesystem import (
 )
 from opensandbox.models.sandboxes import SandboxEndpoint
 from opensandbox.sync.services.filesystem import FilesystemSync
+from opensandbox.transport import sse_timeout, streaming_transport
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +123,16 @@ class FilesystemAdapterSync(FilesystemSync):
             follow_redirects=self.connection_config.follow_redirects,
         )
         self._client.set_httpx_client(self._httpx_client)
+        # Watch streams last as long as the caller reads them; the read timeout
+        # only bounds the gap between events, which execd's pings keep short.
+        self._sse_client = httpx.Client(
+            headers={**headers, "Accept": "text/event-stream", "Cache-Control": "no-cache"},
+            timeout=sse_timeout(timeout_seconds),
+            transport=non_closing_sync_transport(
+                streaming_transport(self.connection_config.transport)
+            ),
+            **build_redirect_client_options(self.connection_config, base_url),
+        )
         self._derived_adapters: weakref.WeakSet[FilesystemAdapterSync] = (
             weakref.WeakSet()
         )
@@ -135,9 +148,12 @@ class FilesystemAdapterSync(FilesystemSync):
         return adapter
 
     def close(self) -> None:
-        """Close adapter-owned HTTP client and any derived identity clients."""
+        """Close adapter-owned HTTP clients and any derived identity clients."""
         try:
-            self._httpx_client.close()
+            try:
+                self._httpx_client.close()
+            finally:
+                self._sse_client.close()
         finally:
             for adapter in list(self._derived_adapters):
                 try:
@@ -283,11 +299,15 @@ class FilesystemAdapterSync(FilesystemSync):
                     response, f"Stream file {path}"
                 )
 
-            return create_read_bytes_response(
-                response,
-                iter_response_bytes(response, chunk_size),
-                line_based=offset is not None or limit is not None,
-            )
+            try:
+                return create_read_bytes_response(
+                    response,
+                    iter_response_bytes(response, chunk_size),
+                    line_based=offset is not None or limit is not None,
+                )
+            except BaseException:
+                response.close()
+                raise
         except Exception as e:
             logger.debug(f"Failed to stream file {path}", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
@@ -357,6 +377,7 @@ class FilesystemAdapterSync(FilesystemSync):
                         "File stream must be binary (opened with 'rb'). Text streams are not supported."
                     )
                 content = entry.data
+                _rewind_seekable_stream(content)
                 content_type = "application/octet-stream"
             else:
                 raise InvalidArgumentException(
@@ -615,6 +636,20 @@ class FilesystemAdapterSync(FilesystemSync):
         except Exception as e:
             logger.debug("Failed to list directory", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
+
+    def watch(
+        self,
+        path: str,
+        *,
+        recursive: bool = False,
+        events: list[str] | None = None,
+    ) -> FilesystemWatch:
+        """Watch a directory; see :class:`opensandbox.sync.services.WatchFilesystemSync`."""
+        return create_watch(
+            self._sse_client,
+            self._get_execd_url(WATCH_PATH),
+            watch_params(path, recursive, events),
+        )
 
     def get_file_info(self, paths: list[str]) -> dict[str, EntryInfo]:
         try:

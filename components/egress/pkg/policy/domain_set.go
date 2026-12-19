@@ -46,12 +46,16 @@ func NewDomainSet(patterns []string) *DomainSet {
 }
 
 // Match reports whether host matches any pattern in the set. Hosts are
-// normalised by lowercasing and stripping a trailing dot before lookup.
+// normalised via NormalizeDomainQuery (lowercasing, trailing-dot stripping, and
+// UTS #46 IDNA ToASCII conversion) before lookup.
 func (d *DomainSet) Match(host string) bool {
 	if d == nil || d.idx == nil || host == "" {
 		return false
 	}
-	h := strings.ToLower(strings.TrimSuffix(host, "."))
+	h := NormalizeDomainQuery(host)
+	if h == "" {
+		return false
+	}
 	_, ok := d.idx.match(h)
 	return ok
 }

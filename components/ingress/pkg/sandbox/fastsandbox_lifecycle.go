@@ -39,8 +39,10 @@ const (
 	// SandboxPhaseTerminal means the sandbox is stopping, stopped, or an
 	// expired retained CR; requests fail fast with 404 and never resume.
 	SandboxPhaseTerminal
-	// SandboxPhaseNotReady covers every other transient state; requests keep
-	// today's not-ready behavior (503).
+	// SandboxPhaseConverging means the runtime is running or starting while its
+	// data plane is transiently converging; callers wait briefly without resuming.
+	SandboxPhaseConverging
+	// SandboxPhaseNotReady covers non-recoverable or non-converging states (503).
 	SandboxPhaseNotReady
 )
 
@@ -52,6 +54,8 @@ func (p SandboxPhase) String() string {
 		return "wakeable"
 	case SandboxPhaseTerminal:
 		return "terminal"
+	case SandboxPhaseConverging:
+		return "converging"
 	default:
 		return "not_ready"
 	}
@@ -63,6 +67,14 @@ type SandboxProbe struct {
 	RuntimeState   fastpathv2.RuntimeState
 	DataPlaneState fastpathv2.DataPlaneState
 	CheckpointID   string
+}
+
+func (p SandboxProbe) NotReadyError() error {
+	if p.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_READY ||
+		p.DataPlaneState != fastpathv2.DataPlaneState_DATA_PLANE_STATE_UNSPECIFIED {
+		return fmt.Errorf("%w: sandbox runtime is %s, data plane is %s", ErrSandboxNotReady, p.RuntimeState, p.DataPlaneState)
+	}
+	return fmt.Errorf("%w: sandbox runtime is %s", ErrSandboxNotReady, p.RuntimeState)
 }
 
 // ResumeOutcome classifies one ResumeSandbox call.
@@ -195,11 +207,18 @@ func ClassifySandboxInfo(info *fastpathv2.SandboxInfo) SandboxProbe {
 		CheckpointID:   info.GetCheckpoint().GetCheckpointId(),
 	}
 	switch probe.RuntimeState {
-	case fastpathv2.RuntimeState_RUNTIME_STATE_READY:
-		if probe.DataPlaneState == fastpathv2.DataPlaneState_DATA_PLANE_STATE_READY {
+	case fastpathv2.RuntimeState_RUNTIME_STATE_READY,
+		fastpathv2.RuntimeState_RUNTIME_STATE_PENDING,
+		fastpathv2.RuntimeState_RUNTIME_STATE_CREATING:
+		switch {
+		case probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_READY &&
+			probe.DataPlaneState == fastpathv2.DataPlaneState_DATA_PLANE_STATE_READY:
 			probe.Phase = SandboxPhaseReady
-		} else {
+		case probe.DataPlaneState == fastpathv2.DataPlaneState_DATA_PLANE_STATE_FAILED,
+			probe.DataPlaneState == fastpathv2.DataPlaneState_DATA_PLANE_STATE_DRAINING:
 			probe.Phase = SandboxPhaseNotReady
+		default:
+			probe.Phase = SandboxPhaseConverging
 		}
 	case fastpathv2.RuntimeState_RUNTIME_STATE_PAUSING,
 		fastpathv2.RuntimeState_RUNTIME_STATE_PAUSED,

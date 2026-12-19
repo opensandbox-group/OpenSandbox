@@ -35,9 +35,10 @@ import javax.net.ssl.SSLHandshakeException
 /**
  * OkHttp application interceptor enforcing a [RetryPolicy].
  *
- * Installed on the SDK's non-streaming clients only. SSE clients are deliberately
- * excluded because they hold the response body open and their request bodies are
- * not safely replayable for a non-idempotent status opt-in.
+ * Non-streaming clients install the full policy; SSE clients install
+ * [RetryPolicy.forStreaming] so generic retries and total deadlines stay
+ * disabled while OSEP-0024 wake-timeout responses (`503` with
+ * `OpenSandbox-Wake: expired`) are retried during stream establishment.
  *
  * OkHttp `RequestBody` is re-readable by default (`isOneShot() == false`), so
  * replay is safe. Streaming bodies with unknown content length
@@ -154,11 +155,14 @@ class RetryInterceptor
                     val retryAfter = resolveWakeRetryAfter(response.header("Retry-After"))
                     val elapsedNow = Duration.ofNanos(System.nanoTime() - start)
                     if (!shouldRetryWake(wakeAttemptsUsed, policy, elapsedNow, retryAfter)) {
+                        val requestId = response.header("X-Request-ID")
                         val rawBody =
-                            try {
-                                response.body?.string()
-                            } catch (_: IOException) {
-                                null
+                            response.use {
+                                try {
+                                    it.body?.string()
+                                } catch (_: IOException) {
+                                    null
+                                }
                             }
                         throw SandboxWakeTimeoutException(
                             message =
@@ -166,7 +170,7 @@ class RetryInterceptor
                                     "the request was never forwarded and is safe to retry",
                             attempts = wakeAttemptsUsed,
                             waited = elapsedNow,
-                            requestId = response.header("X-Request-ID"),
+                            requestId = requestId,
                             responseBody = rawBody,
                         )
                     }
@@ -262,6 +266,7 @@ class RetryInterceptor
                 // Do not sleep when the call has been cancelled: this avoids a
                 // pointless wait when the caller already requested termination.
                 if (chain.call().isCanceled()) {
+                    response?.close()
                     lastException?.let { throw it }
                     throw IOException("call cancelled")
                 }
