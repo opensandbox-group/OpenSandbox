@@ -16,6 +16,8 @@
 
 package com.alibaba.opensandbox.sandbox.domain.services
 
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxError
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxException
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.Execution
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.BindMount
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.CreateIsolatedSessionRequest
@@ -38,6 +40,12 @@ interface IsolationSession {
     val info: IsolatedSessionInfo
     val files: Filesystem
 
+    /**
+     * Runs code in this session and waits for it to finish.
+     *
+     * @throws SandboxException with code [SandboxError.COMMAND_STREAM_INCOMPLETE] if the stream
+     *         ends normally without a completion or execution error event.
+     */
     fun run(request: IsolatedRunRequest): Execution
 
     fun run(code: String): Execution = run(IsolatedRunRequest(code = code))
