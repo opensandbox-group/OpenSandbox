@@ -68,7 +68,14 @@ class FakeK8sClient:
         return deepcopy(pod) if pod is not None else None
 
     def list_pods(self, namespace: str, label_selector: str = ""):
-        return [deepcopy(pod) for pod in self.pods.values()]
+        if "=" not in label_selector:
+            return [deepcopy(pod) for pod in self.pods.values()]
+        key, expected = label_selector.split("=", 1)
+        return [
+            deepcopy(pod)
+            for pod in self.pods.values()
+            if ((pod.get("metadata") or {}).get("labels") or {}).get(key) == expected
+        ]
 
     def read_runtime_class(self, name: str):
         runtime_class = self.runtime_classes.get(name)
@@ -257,6 +264,35 @@ def test_preflight_skips_pool_pod_released_back_to_the_pool() -> None:
     }
     k8s_client.pods["pool-pod-2"] = {"spec": {}, "status": {"phase": "Running"}}
     k8s_client.runtime_classes["sandboxed"] = {"handler": "runsc"}
+    runtime = KubernetesSnapshotRuntime(k8s_client, namespace="default")
+
+    runtime.preflight_create_snapshot(SANDBOX_ID)
+
+
+def test_preflight_of_resumed_pooled_sandbox_ignores_recycled_pool_pod() -> None:
+    k8s_client = FakeK8sClient()
+    k8s_client.workloads[SANDBOX_ID] = {
+        "metadata": {
+            "annotations": {
+                "sandbox.opensandbox.io/alloc-status": (
+                    '{"pods":["pool-pod-1"],"poolRef":"gvisor-pool"}'
+                ),
+            },
+        },
+        "spec": {"template": {"spec": {"runtimeClassName": "native"}}},
+    }
+    k8s_client.pods["pool-pod-1"] = {
+        "metadata": {"labels": {"sandbox.opensandbox.io/pool-name": "gvisor-pool"}},
+        "spec": {"runtimeClassName": "sandboxed"},
+        "status": {"phase": "Running"},
+    }
+    k8s_client.pods[f"{SANDBOX_ID}-0"] = {
+        "metadata": {"labels": {"batch-sandbox.sandbox.opensandbox.io/name": SANDBOX_ID}},
+        "spec": {"runtimeClassName": "native"},
+        "status": {"phase": "Running"},
+    }
+    k8s_client.runtime_classes["sandboxed"] = {"handler": "runsc"}
+    k8s_client.runtime_classes["native"] = {"handler": "runc"}
     runtime = KubernetesSnapshotRuntime(k8s_client, namespace="default")
 
     runtime.preflight_create_snapshot(SANDBOX_ID)

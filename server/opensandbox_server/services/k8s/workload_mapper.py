@@ -356,13 +356,31 @@ def allocated_pod_names(workload: Any) -> list[str]:
 
     Pool pods come from the Pool's template, so they don't carry the sandbox
     ID label; the alloc-status annotation is the only link from the sandbox to
-    them. Pods being released or already released go back to the pool and may
-    belong to another sandbox, so they are left out, as the operator does.
+    them. Once a pooled BatchSandbox detaches from its Pool (for example on
+    pause, which clears ``spec.poolRef`` and populates ``spec.template``), a
+    leftover ``alloc-status`` annotation points at pods already returned to the
+    Pool and must be ignored. Pods being released or already released are also
+    left out, as the operator does.
     """
     if not isinstance(workload, dict):
         return []
-    annotations = (workload.get("metadata") or {}).get("annotations") or {}
-    allocated = _annotation_pod_names(annotations, "sandbox.opensandbox.io/alloc-status")
+    spec = workload.get("spec")
+    if not isinstance(spec, dict) or spec.get("template") is not None:
+        return []
+    raw_pool_ref = spec.get("poolRef")
+    if not isinstance(raw_pool_ref, str):
+        return []
+    pool_ref = raw_pool_ref.strip()
+    if not pool_ref or pool_ref == "*":
+        return []
+
+    metadata = workload.get("metadata")
+    annotations = metadata.get("annotations") if isinstance(metadata, dict) else None
+    if annotations is None:
+        return []
+    if not isinstance(annotations, dict):
+        return []
+    allocated = _alloc_status_pod_names(annotations, pool_ref)
     if allocated is None:
         return []
     released: set[str] = set()
@@ -374,6 +392,32 @@ def allocated_pod_names(workload: Any) -> list[str]:
             return []
         released.update(pods)
     return [name for name in allocated if name not in released]
+
+
+def _alloc_status_pod_names(
+    annotations: dict[Any, Any],
+    expected_pool_ref: str,
+) -> Optional[list[str]]:
+    """Pod names from ``alloc-status``: ``[]`` if absent, ``None`` if malformed or mismatched."""
+    raw = annotations.get("sandbox.opensandbox.io/alloc-status")
+    if raw is None or raw == "":
+        return []
+    if not isinstance(raw, str):
+        return None
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    if "poolRef" in value:
+        annotation_pool_ref = value.get("poolRef")
+        if not isinstance(annotation_pool_ref, str) or annotation_pool_ref != expected_pool_ref:
+            return None
+    pod_names = value.get("pods", [])
+    if not isinstance(pod_names, list):
+        return None
+    return [name for name in pod_names if isinstance(name, str) and name]
 
 
 def _annotation_pod_names(annotations: Any, key: str) -> Optional[list[str]]:

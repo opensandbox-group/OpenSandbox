@@ -135,11 +135,16 @@ def _pooled_service(
     batch_provider = BatchSandboxProvider(service.k8s_client)
     service.workload_provider = MagicMock()
     service.workload_provider.get_workload.return_value = {
-        "metadata": {"annotations": annotations},
+        "metadata": {"name": "sbx-1", "uid": "uid-sbx-1", "annotations": annotations},
+        "spec": {"poolRef": "pool-a"},
     }
     service.workload_provider.get_allocated_pod_names.side_effect = (
         batch_provider.get_allocated_pod_names
     )
+    if hasattr(batch_provider, "list_workload_pods"):
+        service.workload_provider.list_workload_pods.side_effect = (
+            batch_provider.list_workload_pods
+        )
     return service
 
 
@@ -186,6 +191,136 @@ def test_find_pod_returns_404_when_allocated_pod_is_gone() -> None:
     with pytest.raises(HTTPException) as not_found:
         service._find_pod_for_sandbox("sbx-1")
     assert not_found.value.status_code == 404
+
+
+def test_paused_pooled_sandbox_does_not_leak_recycled_pool_pod_logs_or_context() -> None:
+    from opensandbox_server.services.constants import BATCHSANDBOX_NAME_LABEL
+    from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
+
+    service = _DiagnosticsService([])
+    service._resolve_namespace_for_lookup = lambda _sandbox_id: "sandbox-system"
+    batch_provider = BatchSandboxProvider(service.k8s_client)
+    service.workload_provider = batch_provider
+    detached_workload = {
+        "metadata": {
+            "name": "sbx-1",
+            "namespace": "sandbox-system",
+            "uid": "uid-sbx-1",
+            "creationTimestamp": "2026-01-01T00:00:00Z",
+            "labels": {SANDBOX_ID_LABEL: "sbx-1"},
+            "annotations": {
+                "sandbox.opensandbox.io/alloc-status": json.dumps(
+                    {"pods": ["pool-pod-7"], "poolRef": "pool-a", "generation": 1}
+                ),
+            },
+        },
+        "spec": {
+            "replicas": 1,
+            "pause": True,
+            "template": {"spec": {"containers": [{"name": "sandbox", "image": "python:3.12"}]}},
+        },
+        "status": {"phase": "Paused"},
+    }
+    service.k8s_client.get_custom_object.return_value = detached_workload
+    recycled_other_tenant_pod = _pod()
+    recycled_other_tenant_pod.metadata.name = "pool-pod-7"
+    recycled_other_tenant_pod.metadata.labels = {"sandbox.opensandbox.io/pool-name": "pool-a"}
+    service.k8s_client.read_pod.return_value = recycled_other_tenant_pod
+    service.core_v1.read_namespaced_pod_log.return_value = "other-tenant-secret-log"
+
+    context = service.get_sandbox_diagnostic_context("sbx-1")
+    assert "podName" not in context.backend_identifiers
+
+    with pytest.raises(HTTPException) as not_found:
+        service.get_sandbox_logs("sbx-1")
+    assert not_found.value.status_code == 404
+    service.k8s_client.read_pod.assert_not_called()
+    assert service.k8s_client.list_pods.call_args_list == [
+        call(namespace="sandbox-system", label_selector=f"{SANDBOX_ID_LABEL}=sbx-1"),
+        call(namespace="sandbox-system", label_selector=f"{BATCHSANDBOX_NAME_LABEL}=sbx-1"),
+    ]
+
+
+def test_resumed_pooled_sandbox_reads_owned_dedicated_pod_instead_of_recycled_pool_pod() -> None:
+    from opensandbox_server.services.constants import BATCHSANDBOX_NAME_LABEL
+    from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
+
+    service = _DiagnosticsService([])
+    batch_provider = BatchSandboxProvider(service.k8s_client)
+    service.workload_provider = batch_provider
+    resumed_workload = {
+        "metadata": {
+            "name": "sbx-1",
+            "namespace": "sandbox-system",
+            "uid": "uid-sbx-1",
+            "creationTimestamp": "2026-01-01T00:00:00Z",
+            "labels": {SANDBOX_ID_LABEL: "sbx-1"},
+            "annotations": {
+                "sandbox.opensandbox.io/alloc-status": json.dumps(
+                    {"pods": ["pool-pod-7"], "poolRef": "pool-a", "generation": 1}
+                ),
+                "sandbox.opensandbox.io/endpoints": '["10.244.0.9"]',
+            },
+        },
+        "spec": {
+            "replicas": 1,
+            "pause": False,
+            "template": {
+                "spec": {"containers": [{"name": "sandbox", "image": "registry/snap:v1"}]}
+            },
+        },
+        "status": {"phase": "Succeed", "ready": 1, "allocated": 1},
+    }
+    service.k8s_client.get_custom_object.return_value = resumed_workload
+
+    stale_foreign_pod = _pod()
+    stale_foreign_pod.metadata.name = "sbx-1-0-old"
+    stale_foreign_pod.metadata.labels = {BATCHSANDBOX_NAME_LABEL: "sbx-1"}
+    stale_foreign_pod.metadata.owner_references = [
+        SimpleNamespace(controller=True, uid="older-uid")
+    ]
+
+    resumed_pod = _pod()
+    resumed_pod.metadata.name = "sbx-1-0"
+    resumed_pod.metadata.labels = {BATCHSANDBOX_NAME_LABEL: "sbx-1"}
+    resumed_pod.metadata.owner_references = [
+        SimpleNamespace(controller=True, uid="uid-sbx-1")
+    ]
+
+    def _list_pods(*, namespace: str, label_selector: str = ""):
+        assert namespace == "sandbox-system"
+        if label_selector == f"{SANDBOX_ID_LABEL}=sbx-1":
+            return []
+        if label_selector == f"{BATCHSANDBOX_NAME_LABEL}=sbx-1":
+            return [stale_foreign_pod, resumed_pod]
+        return []
+
+    service.k8s_client.list_pods.side_effect = _list_pods
+    recycled_pool_pod = _pod()
+    recycled_pool_pod.metadata.name = "pool-pod-7"
+    service.k8s_client.read_pod.return_value = recycled_pool_pod
+    service.core_v1.read_namespaced_pod_log.side_effect = (
+        lambda **kwargs: "resumed sandbox log"
+        if kwargs["name"] == "sbx-1-0"
+        else "other-tenant-secret-log"
+    )
+
+    assert service.get_sandbox_logs("sbx-1", tail=20) == "resumed sandbox log"
+    service.core_v1.list_namespaced_event.return_value = SimpleNamespace(items=[])
+    assert service.get_sandbox_events("sbx-1") == "(no events)"
+    service.k8s_client.read_pod.assert_not_called()
+    service.core_v1.read_namespaced_pod_log.assert_called_once_with(
+        name="sbx-1-0",
+        namespace="sandbox-system",
+        container="main",
+        tail_lines=20,
+        timestamps=True,
+    )
+    service.core_v1.list_namespaced_event.assert_called_once_with(
+        namespace="sandbox-system",
+        field_selector="involvedObject.name=sbx-1-0",
+        limit=50,
+    )
 
 
 def test_find_pod_uses_resolved_tenant_namespace() -> None:
