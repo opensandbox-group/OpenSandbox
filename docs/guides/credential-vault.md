@@ -227,9 +227,22 @@ On every matching request, egress calls `POST /resolve` on the resolver with `{s
 
 ### Prepare for scoped-match enforcement
 
-With enforcement off, egress logs one warning when it commits a vault write containing bindings that strict mode would reject. The warning counts bindings with missing or empty `match.methods`, missing or empty `match.paths`, or an explicit `/*` path. A binding can contribute to multiple counts. Fast Sandbox sends a complete replacement on each patch, so an unchanged wildcard can trigger another warning.
+With enforcement off, egress emits one migration warning when a committed write includes any binding that strict mode would reject. The logger may sample repeated warnings, so log counts cannot tell you how many writes were affected. Reloads emit no migration warnings.
 
-Before setting `OPENSANDBOX_EGRESS_CREDENTIAL_VAULT_REQUIRE_SCOPED_MATCH=true`, specify the required methods and limit paths to the intended endpoints, for example `"methods": ["GET"], "paths": ["/v1/models"]`. Check existing Fast Sandbox vaults even if you see no warnings. Reloads are silent, and persisted bindings contain the expanded defaults. An omitted path list becomes `["/*"]`, which strict mode rejects on reload. Update those bindings before restarting with enforcement enabled.
+Each warning counts bindings with missing or empty `match.methods`, missing or empty `match.paths`, or an explicit `/*` path. A binding can contribute to multiple counts. A direct sidecar patch checks only added or replaced bindings. Fast Sandbox sends a full replacement on each patch, so even a credential rotation can trigger a warning for an unchanged wildcard.
+
+Before setting `OPENSANDBOX_EGRESS_CREDENTIAL_VAULT_REQUIRE_SCOPED_MATCH=true`, check both the requests that write bindings and the existing vault. Specify the required methods and restrict paths to the intended endpoints, for example `"methods": ["GET"], "paths": ["/v1/models"]`. Persisted bindings contain the expanded defaults, so an omitted path list becomes `["/*"]` and fails strict reload.
+
+Use the async Python SDK to find bindings with missing or host-wide paths. Update these bindings before restarting with enforcement enabled.
+
+```python
+state = await sandbox.credential_vault.get()
+bindings_to_review = [
+    binding.name
+    for binding in state.bindings
+    if binding.match is None or not binding.match.paths or "/*" in binding.match.paths
+]
+```
 
 ### Fast Sandbox: Credential-Bound Vault Usage (Experimental)
 

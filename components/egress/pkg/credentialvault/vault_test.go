@@ -25,12 +25,13 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/mitm/passthrough"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	slogger "github.com/alibaba/opensandbox/internal/logger"
-	"github.com/stretchr/testify/require"
 )
 
 type countingCredentialSource struct {
@@ -389,19 +390,18 @@ func (l *scopeWarningLogger) Warnf(format string, args ...any) {
 	l.warnings = append(l.warnings, fmt.Sprintf(format, args...))
 }
 
-func captureScopeWarnings(t *testing.T) *scopeWarningLogger {
+func setupScopeWarningTest(t *testing.T) (*Store, *policy.NetworkPolicy, *scopeWarningLogger) {
 	t.Helper()
 	t.Setenv(constants.EnvCredentialVaultRequireScopedMatch, "false")
 	logger := &scopeWarningLogger{Logger: log.Logger}
 	log.Logger = logger
 	t.Cleanup(func() { log.Logger = logger.Logger })
-	return logger
+	pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"code.example.com"}]}`)
+	return NewSubjectStore(), pol, logger
 }
 
 func TestCredentialVaultScopeWarnings(t *testing.T) {
-	logger := captureScopeWarnings(t)
-	store := NewSubjectStore()
-	pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"code.example.com"}]}`)
+	store, pol, logger := setupScopeWarningTest(t)
 	req := testCredentialVaultRequest()
 	req.Bindings[0].Match.Methods = nil
 	_, err := store.Create(req, pol)
@@ -442,9 +442,7 @@ func TestCredentialVaultScopeWarnings(t *testing.T) {
 }
 
 func TestCredentialVaultScopeWarningsOnReplace(t *testing.T) {
-	logger := captureScopeWarnings(t)
-	store := NewSubjectStore()
-	pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"code.example.com"}]}`)
+	store, pol, logger := setupScopeWarningTest(t)
 	req := ReplaceRequest{CreateRequest: testCredentialVaultRequest()}
 	req.Bindings[0].Match.Paths = []string{"/*"}
 	_, _, err := store.Replace(req, pol)
@@ -466,9 +464,7 @@ func TestCredentialVaultScopeWarningsOnReplace(t *testing.T) {
 }
 
 func TestCredentialVaultScopeWarningsOnlyOnCommit(t *testing.T) {
-	logger := captureScopeWarnings(t)
-	store := NewSubjectStore()
-	pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"code.example.com"}]}`)
+	store, pol, logger := setupScopeWarningTest(t)
 	req := testCredentialVaultRequest()
 	req.Bindings[0].Match.Paths = nil
 	create, err := store.PrepareCreate(req, pol)

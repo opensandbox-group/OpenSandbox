@@ -672,8 +672,8 @@ func normalizeBinding(b Binding) (Binding, error) {
 	return b, nil
 }
 
-// Count only submitted bindings. Normalization fills missing methods and paths,
-// so inspecting the published state would lose the reason for a warning.
+// normalizeBinding works on a clone, so the submitted bindings still distinguish
+// omitted methods and paths from explicit values after validation.
 type scopeWarnings struct {
 	implicitMethods int
 	implicitPaths   int
@@ -688,6 +688,7 @@ func (w *scopeWarnings) collect(bindings []Binding) {
 		if len(binding.Match.Paths) == 0 {
 			w.implicitPaths++
 		} else if slices.ContainsFunc(binding.Match.Paths, func(path string) bool {
+			// Strict mode compares paths after normalizeMatch trims them.
 			return strings.TrimSpace(path) == "/*"
 		}) {
 			w.hostWidePaths++
