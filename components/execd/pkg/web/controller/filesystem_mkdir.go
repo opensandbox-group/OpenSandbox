@@ -16,16 +16,20 @@ package controller
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 
 	"github.com/alibaba/opensandbox/execd/pkg/util/pathutil"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
+
+var errConflictingDirectoryPermissions = errors.New("conflicting permissions for the same directory")
 
 func (c *FilesystemController) MakeDirs() {
 	var request map[string]model.Permission
@@ -39,6 +43,10 @@ func (c *FilesystemController) MakeDirs() {
 	}
 
 	if err := makeDirs(request); err != nil {
+		if errors.Is(err, errConflictingDirectoryPermissions) {
+			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
+			return
+		}
 		c.handleFileError(err)
 		return
 	}
@@ -59,7 +67,7 @@ type requestedDir struct {
 }
 
 func makeDirs(request map[string]model.Permission) error {
-	dirs := make([]requestedDir, 0, len(request))
+	pending := make(map[string]model.Permission, len(request))
 	for path, perm := range request {
 		abs, err := pathutil.ExpandAbsPath(path)
 		if err != nil {
@@ -71,8 +79,15 @@ func makeDirs(request map[string]model.Permission) error {
 		if info, err := os.Stat(abs); err == nil && info.IsDir() {
 			continue
 		}
+		if prior, ok := pending[abs]; ok && prior != perm {
+			return errConflictingDirectoryPermissions
+		}
+		pending[abs] = perm
+	}
 
-		// A retry skips existing directories, so validate before creating any.
+	// A retry skips existing directories, so validate before creating any.
+	dirs := make([]requestedDir, 0, len(pending))
+	for abs, perm := range pending {
 		mode, err := strconv.ParseUint(strconv.Itoa(perm.Mode), 8, 32)
 		if err != nil {
 			return err
@@ -95,7 +110,7 @@ func makeDirs(request map[string]model.Permission) error {
 
 	var firstErr error
 	for i := range dirs {
-		if err := dirs[i].create(); err != nil {
+		if err := dirs[i].create(i < len(dirs)-1); err != nil {
 			firstErr = err
 			break
 		}
@@ -110,7 +125,7 @@ func makeDirs(request map[string]model.Permission) error {
 	return firstErr
 }
 
-func (dir *requestedDir) create() error {
+func (dir *requestedDir) create(mayHaveChildren bool) error {
 	if err := MkdirAllWithOwnership(filepath.Dir(dir.path), os.ModePerm, dir.owner, dir.group); err != nil {
 		return err
 	}
@@ -122,11 +137,23 @@ func (dir *requestedDir) create() error {
 	}
 	if err := os.Mkdir(dir.path, mode); err != nil {
 		if info, statErr := os.Stat(dir.path); statErr == nil && info.IsDir() {
+			// A concurrent creator owns the permissions, even if our initial stat missed it.
 			return nil
 		}
 		return err
 	}
 	dir.created = true
+	// Linux can inherit setgid even for a 0700 directory. An explicit mode
+	// clears that bit, so do it before children inherit the parent's group.
+	if runtime.GOOS == "linux" && mayHaveChildren && dir.mode != 0 {
+		info, err := os.Stat(dir.path)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSetgid != 0 {
+			return os.Chmod(dir.path, info.Mode().Perm())
+		}
+	}
 	return nil
 }
 

@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -91,11 +92,50 @@ func TestFilesystemControllerMakeDirsRejectsInvalidPermissionsOnRetry(t *testing
 	}
 }
 
+func TestFilesystemControllerMakeDirsDuplicatePaths(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		alias  string
+		perm   model.Permission
+		status int
+	}{
+		{"identical", "$EXECD_ROOT/dir", model.Permission{Mode: 711}, http.StatusOK},
+		{"mode", "$EXECD_ROOT/dir", model.Permission{Mode: 750}, http.StatusBadRequest},
+		{"owner", "$EXECD_ROOT/a/../dir", model.Permission{Mode: 711, Owner: "0"}, http.StatusBadRequest},
+		{"group", "$EXECD_ROOT/./dir", model.Permission{Mode: 711, Group: "0"}, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("EXECD_ROOT", root)
+			target := filepath.Join(root, "dir")
+			payload, err := json.Marshal(map[string]model.Permission{
+				target:                   {Mode: 711},
+				tc.alias:                 tc.perm,
+				filepath.Join(root, "a"): {Mode: 755},
+			})
+			require.NoError(t, err)
+			ctrl, rec := newFilesystemController(t, http.MethodPost, "/directories", payload)
+			ctrl.MakeDirs()
+
+			require.Equal(t, tc.status, rec.Code, rec.Body.String())
+			if tc.status == http.StatusBadRequest {
+				entries, err := os.ReadDir(root)
+				require.NoError(t, err)
+				require.Empty(t, entries)
+				return
+			}
+			info, err := os.Stat(target)
+			require.NoError(t, err)
+			require.Equal(t, os.FileMode(0o711), info.Mode().Perm())
+		})
+	}
+}
+
 func TestFilesystemControllerMakeDirsAppliesModeOnPartialFailure(t *testing.T) {
 	root := t.TempDir()
 	created := filepath.Join(root, "dir")
-	blocked := filepath.Join(root, "existing-file")
-	require.NoError(t, os.WriteFile(blocked, nil, 0o600))
+	// An overlong child name fails after its parent has been created.
+	blocked := filepath.Join(created, strings.Repeat("x", 300))
 	payload, err := json.Marshal(map[string]model.Permission{
 		created: {Mode: 711},
 		blocked: {Mode: 750},
