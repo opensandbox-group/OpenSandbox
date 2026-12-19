@@ -24,9 +24,13 @@ from opensandbox.models.sandboxes import SnapshotFilter
 from opensandbox_cli.client import ClientContext
 from opensandbox_cli.utils import (
     handle_errors,
+    normalize_state_filters,
     output_option,
     prepare_output,
 )
+
+# Snapshot states from the lifecycle spec's SnapshotState.
+_SNAPSHOT_STATES = ("Creating", "Deleting", "Ready", "Failed")
 
 
 @click.group("snapshot", invoke_without_command=True)
@@ -129,7 +133,7 @@ def snapshot_list(
     filt = SnapshotFilter(
         sandbox_id=sandbox_id,
         name=name,
-        states=list(states) if states else None,
+        states=normalize_state_filters(states, _SNAPSHOT_STATES, "snapshot"),
         page=page,
         page_size=page_size,
     )
