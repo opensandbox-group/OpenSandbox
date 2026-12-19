@@ -247,7 +247,11 @@ class ConnectionConfigSync(BaseModel):
         return self.api_key or os.getenv(self._ENV_API_KEY, "")
 
     def get_domain(self) -> str:
-        return self.domain or os.getenv(self._ENV_DOMAIN, self._DEFAULT_DOMAIN)
+        return (
+            (self.domain or "").strip()
+            or os.getenv(self._ENV_DOMAIN, "").strip()
+            or self._DEFAULT_DOMAIN
+        )
 
     def get_base_url(self) -> str:
         # Same normalization as ConnectionConfig.get_base_url().
