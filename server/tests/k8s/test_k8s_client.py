@@ -621,6 +621,21 @@ class TestK8sClient:
         with pytest.raises(Exception, match="network error"):
             c.list_pods("ns")
 
+    def test_bounded_pod_list_skips_retries_and_rate_limit_wait(self, k8s_runtime_config):
+        c = self._make_client(k8s_runtime_config)
+        c._read_limiter = MagicMock()
+        api = c.get_core_v1_api(retry=False)
+        assert api.api_client.configuration.retries == 0
+        with patch.object(api, "list_namespaced_pod") as read:
+            c.list_pods("ns", "app=foo", limit=3, request_timeout=(0.5, 1.0))
+            c._read_limiter.try_acquire.return_value = False
+            with pytest.raises(TimeoutError):
+                c.list_pods("ns", "app=foo", limit=3, request_timeout=(0.5, 1.0))
+        read.assert_called_once_with(
+            namespace="ns", label_selector="app=foo", limit=3, _request_timeout=(0.5, 1.0)
+        )
+        c._read_limiter.acquire.assert_not_called()
+
     def test_read_pod_returns_pod_and_maps_not_found_to_none(self, k8s_runtime_config):
         c = self._make_client(k8s_runtime_config)
         pod = MagicMock()
