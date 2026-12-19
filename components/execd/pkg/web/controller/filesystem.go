@@ -402,10 +402,13 @@ func (c *FilesystemController) SearchFiles() {
 		if err != nil {
 			return fmt.Errorf("error accessing path %s: %w", filePath, err)
 		}
-		if entry.IsDir() {
+		if isAnyStagingName(entry.Name()) {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
 			return nil
 		}
-		if isAnyStagingName(entry.Name()) {
+		if entry.IsDir() {
 			return nil
 		}
 

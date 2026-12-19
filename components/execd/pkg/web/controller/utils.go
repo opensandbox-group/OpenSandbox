@@ -157,7 +157,7 @@ func RenameFile(item model.RenameFileItem) error {
 		return fmt.Errorf("%w: %s", errDestinationExists, item.Dest)
 	}
 
-	if err := os.Rename(srcPath, dstPath); err != nil {
+	if err := moveFile(srcPath, dstPath); err != nil {
 		return fmt.Errorf("failed to rename file: %w", err)
 	}
 
