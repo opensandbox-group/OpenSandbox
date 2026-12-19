@@ -16,7 +16,7 @@
 Agent-sandbox template loader and merger.
 """
 
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from opensandbox_server.services.k8s.template_manager import BaseSandboxTemplateManager
 
@@ -28,3 +28,30 @@ class AgentSandboxTemplateManager(BaseSandboxTemplateManager):
 
     def __init__(self, template_file_path: Optional[str] = None):
         super().__init__(template_file_path, template_kind="Agent-sandbox")
+
+    def get_readiness_probe(self) -> Optional[Dict[str, Any]]:
+        """Keep the sandbox probe when the runtime replaces the template container list."""
+        spec = self.get_base_template().get("spec") or {}
+        pod_template = spec.get("podTemplate") or {}
+        pod_spec = pod_template.get("spec") or {}
+        for container in pod_spec.get("containers") or []:
+            if not isinstance(container, dict) or container.get("name") != "sandbox":
+                continue
+            probe = container.get("readinessProbe")
+            if not isinstance(probe, dict):
+                return None
+
+            # The generated container omits template ports. Resolve names on this
+            # container only, without importing unrelated ports or sidecars.
+            action = probe.get("httpGet") or probe.get("tcpSocket")
+            if not isinstance(action, dict) or not isinstance(action.get("port"), str):
+                return probe
+            for port in container.get("ports") or []:
+                if not isinstance(port, dict) or port.get("name") != action["port"]:
+                    continue
+                number = port.get("containerPort")
+                if isinstance(number, int):
+                    action["port"] = number
+                    break
+            return probe
+        return None

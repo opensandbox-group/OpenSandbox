@@ -194,7 +194,7 @@ The kubernetes runtime also serves fsb (`fsb-`) sandboxes side by side; these fi
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `template_file` | string \| omitted | `null` | Sandbox CR YAML template path. |
+| `template_file` | string \| omitted | `null` | Sandbox CR YAML template path. The server preserves the `readinessProbe` on the container named `sandbox` in `spec.podTemplate.spec.containers`. Named HTTP and TCP probe ports resolve against that container’s `ports`. No probe is added by default. |
 | `shutdown_policy` | string | `"Delete"` | **`Delete`** or **`Retain`** when the sandbox expires. |
 | `ingress_enabled` | boolean | `true` | Whether ingress routing to agent-sandbox pods is expected. |
 
