@@ -99,7 +99,7 @@ func RenameFile(item model.RenameFileItem) error {
 
 	// Checked before the destination's parents are created, so a refused
 	// move leaves nothing behind inside the source.
-	if isBelow(srcPath, dstPath) {
+	if srcInfo, err := os.Lstat(srcPath); err == nil && movesIntoItself(srcPath, dstPath, srcInfo) {
 		return fmt.Errorf("%w: %s -> %s", errMoveIntoItself, item.Src, item.Dest)
 	}
 

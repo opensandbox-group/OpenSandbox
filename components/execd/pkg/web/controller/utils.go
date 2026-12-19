@@ -143,13 +143,14 @@ func RenameFile(item model.RenameFileItem) error {
 	}
 
 	// Lstat, so a symbolic link is moved itself, as os.Rename does.
-	if _, err := os.Lstat(srcPath); os.IsNotExist(err) {
+	srcInfo, err := os.Lstat(srcPath)
+	if os.IsNotExist(err) {
 		return fmt.Errorf("source path not found: %s: %w", item.Src, err)
 	}
 
 	// Checked before the destination's parents are created, so a refused
 	// move leaves nothing behind inside the source.
-	if isBelow(srcPath, dstPath) {
+	if err == nil && movesIntoItself(srcPath, dstPath, srcInfo) {
 		return fmt.Errorf("%w: %s -> %s", errMoveIntoItself, item.Src, item.Dest)
 	}
 
