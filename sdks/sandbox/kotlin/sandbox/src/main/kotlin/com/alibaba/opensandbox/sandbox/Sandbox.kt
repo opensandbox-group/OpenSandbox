@@ -233,21 +233,12 @@ class Sandbox internal constructor(
 
                 val sandboxId = initResult.id
 
-                val budget =
-                    if (initResult is InitializationResult.ExistingSandbox) {
-                        ReadinessBudget(
-                            timeout,
-                            healthCheckPollingInterval,
-                        )
-                    } else {
-                        null
-                    }
+                val budget = ReadinessBudget(timeout, healthCheckPollingInterval)
                 val endpointService = sandboxService
 
-                fun resolveEndpoint(port: Int): SandboxEndpoint {
-                    val action = { endpointService.getSandboxEndpoint(sandboxId, port, connectionConfig.useServerProxy) }
-                    return budget?.endpoint(action) ?: action()
-                }
+                fun resolveEndpoint(port: Int): SandboxEndpoint =
+                    budget.endpoint { endpointService.getSandboxEndpoint(sandboxId, port, connectionConfig.useServerProxy) }
+
                 val execdEndpoint = resolveEndpoint(execdPort)
                 // The server-reported origin is authoritative: template-backed sandboxes
                 // (fsb golden images, including snapshot restores) have no egress sidecar,
@@ -288,7 +279,7 @@ class Sandbox internal constructor(
                     )
 
                 if (!skipHealthCheck) {
-                    sandbox.checkReady(budget ?: ReadinessBudget(timeout, healthCheckPollingInterval))
+                    sandbox.checkReady(budget)
                     logger.info("{} operation completed for sandbox {}", operationName, sandboxId)
                 } else {
                     logger.info(
