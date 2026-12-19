@@ -26,6 +26,8 @@ from opensandbox_server.api.schema import (
 )
 from opensandbox_server.services.constants import SandboxErrorCodes
 from opensandbox_server.services.k8s.pool_service import PoolService
+from opensandbox_server.tenants.context import get_current_tenant, set_current_tenant
+from opensandbox_server.tenants.models import TenantEntry
 from fastapi import HTTPException
 
 
@@ -135,6 +137,20 @@ class TestPoolFromRaw:
 
 
 class TestCreatePool:
+    def test_create_pool_follows_current_tenant(self):
+        svc, api = _make_pool_service(namespace="platform")
+        api.create_namespaced_custom_object.return_value = _make_raw_pool()
+        request = CreatePoolRequest(name="my-pool", template={}, capacity_spec=_capacity_spec())
+        previous = get_current_tenant()
+        try:
+            for namespace in ("team-a", "team-b", None):
+                set_current_tenant(TenantEntry(name=namespace, namespace=namespace) if namespace else None)
+                svc.create_pool(request)
+                call = api.create_namespaced_custom_object.call_args.kwargs
+                assert call["namespace"] == call["body"]["metadata"]["namespace"] == (namespace or "platform")
+        finally:
+            set_current_tenant(previous)
+
     def test_create_pool_calls_k8s_api_with_correct_manifest(self):
         svc, mock_api = _make_pool_service(namespace="opensandbox")
         raw = _make_raw_pool(name="ci-pool", namespace="opensandbox")

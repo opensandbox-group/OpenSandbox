@@ -44,7 +44,7 @@ Clients never hardcode network topology. `GET /v1/sandboxes/{id}/endpoints/{port
 
 ### Fail-fast security and namespace multi-tenancy
 
-Rather than degrading silently on misconfiguration, the server refuses to boot if authentication is omitted in non-interactive environments without explicit acknowledgement, if runtime settings conflict, or if configured tenant namespaces are unreachable. When [Multi-Tenancy](/guides/multi-tenancy) is enabled on Kubernetes, each tenant's API key maps strictly to its own Kubernetes namespace so sandbox creation, lookup, and mutation are isolated at the cluster API boundary.
+Rather than degrading silently on misconfiguration, the server refuses to boot if authentication is omitted in non-interactive environments without explicit acknowledgement, if runtime settings conflict, or if configured tenant namespaces are unreachable. When [Multi-Tenancy](/guides/multi-tenancy) is enabled on Kubernetes, each tenant's API key maps strictly to its own Kubernetes namespace so sandbox creation, lookup, and mutation are isolated at the cluster API boundary. Pool management and sandbox pool references use that same tenant namespace.
 
 ### Scoped persistence and single-active topology
 
