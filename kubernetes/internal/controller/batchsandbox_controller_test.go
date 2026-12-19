@@ -746,6 +746,44 @@ func TestBatchSandboxReconciler_scheduleTasks(t *testing.T) {
 	}
 }
 
+func TestListPodsChecksControllerUIDWhenKeepingSourcePool(t *testing.T) {
+	ctx := context.Background()
+	source := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "default", Name: "source", UID: "source-uid",
+	}}
+	sandbox := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Namespace: source.Namespace, Name: "sandbox"},
+		Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: "target"},
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Namespace: source.Namespace, Name: "pod",
+		OwnerReferences: []metav1.OwnerReference{
+			*metav1.NewControllerRef(source, sandboxv1alpha1.GroupVersion.WithKind("Pool")),
+		},
+	}}
+	setSandboxAllocation(sandbox, sandboxAllocation{PoolRef: source.Name, Pods: []string{pod.Name}})
+	c := fake.NewClientBuilder().WithScheme(testscheme).WithObjects(source, pod).Build()
+	r := &BatchSandboxReconciler{Client: c, APIReader: c}
+
+	pods, err := r.listPods(ctx, strategy.NewPoolStrategy(sandbox), sandbox)
+	require.NoError(t, err)
+	require.Len(t, pods, 1)
+	require.Equal(t, pod.Name, pods[0].Name)
+
+	require.NoError(t, c.Delete(ctx, source))
+	pods, err = r.listPods(ctx, strategy.NewPoolStrategy(sandbox), sandbox)
+	require.NoError(t, err)
+	require.Len(t, pods, 1)
+
+	replacement := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{
+		Namespace: source.Namespace, Name: source.Name, UID: "replacement-uid",
+	}}
+	require.NoError(t, c.Create(ctx, replacement))
+	pods, err = r.listPods(ctx, strategy.NewPoolStrategy(sandbox), sandbox)
+	require.NoError(t, err)
+	require.Empty(t, pods)
+}
+
 func TestFindBatchSandboxesForPooledPod(t *testing.T) {
 	ctx := context.Background()
 	allocated := &sandboxv1alpha1.BatchSandbox{

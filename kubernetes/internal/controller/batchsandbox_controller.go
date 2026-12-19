@@ -234,13 +234,19 @@ func (r *BatchSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	runtimeView := buildRuntimeView(batchSbx, pods)
+	if poolRef := utils.EffectivePoolRef(batchSbx); poolRef != batchSbx.Spec.PoolRef &&
+		r.Recorder != nil && batchSbx.Status.ObservedGeneration != batchSbx.Generation {
+		r.Recorder.Eventf(batchSbx, corev1.EventTypeWarning, "PoolRefUpdateRejected",
+			"BatchSandbox remains allocated to Pool %q; restore spec.poolRef from %q to %q",
+			poolRef, batchSbx.Spec.PoolRef, poolRef)
+	}
 	poolAllocationPending, err := r.applyFixedPoolCapacityCondition(ctx, batchSbx, runtimeView.status)
 	if err != nil {
 		aggErrors = append(aggErrors, err)
 	}
 	if poolAllocationPending {
 		durationStore.Push(req.String(), poolAllocationRetryTime)
-		log.Info("Sandbox is waiting for Pool capacity", "pool", batchSbx.Spec.PoolRef)
+		log.Info("Sandbox is waiting for Pool capacity", "pool", utils.EffectivePoolRef(batchSbx))
 	}
 	// Ensure PauseObservedGeneration is up-to-date so the status patch ACKs the
 	// current generation without requiring a dedicated API call.
@@ -346,7 +352,8 @@ func (r *BatchSandboxReconciler) applyFixedPoolCapacityCondition(
 		)
 		return false, nil
 	}
-	if batchSbx.Spec.PoolRef == "" || batchSbx.Spec.PoolRef == poolAutoAssignRef {
+	poolRef := utils.EffectivePoolRef(batchSbx)
+	if poolRef == "" || poolRef == poolAutoAssignRef {
 		setConditionInStatus(
 			status,
 			sandboxv1alpha1.BatchSandboxConditionPoolAllocationPending,
@@ -374,7 +381,7 @@ func (r *BatchSandboxReconciler) applyFixedPoolCapacityCondition(
 	}
 
 	pool := &sandboxv1alpha1.Pool{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: batchSbx.Namespace, Name: batchSbx.Spec.PoolRef}, pool); err != nil {
+	if err := r.Get(ctx, client.ObjectKey{Namespace: batchSbx.Namespace, Name: poolRef}, pool); err != nil {
 		if errors.IsNotFound(err) {
 			setConditionInStatus(
 				status,
@@ -385,7 +392,7 @@ func (r *BatchSandboxReconciler) applyFixedPoolCapacityCondition(
 			)
 			return false, nil
 		}
-		return false, fmt.Errorf("failed to inspect pool %s/%s capacity: %w", batchSbx.Namespace, batchSbx.Spec.PoolRef, err)
+		return false, fmt.Errorf("failed to inspect pool %s/%s capacity: %w", batchSbx.Namespace, poolRef, err)
 	}
 
 	available := max(pool.Spec.CapacitySpec.PoolMax-pool.Status.Allocated, 0)
@@ -479,6 +486,22 @@ func (r *BatchSandboxReconciler) listPods(ctx context.Context, poolStrategy stra
 		releasedSet.Insert(released.Pods...)
 
 		activePods := allocSet.Difference(releasedSet)
+		var sourcePool *sandboxv1alpha1.Pool
+		sourceRef := alloc.EffectivePoolRef(batchSbx.Spec.PoolRef)
+		verifySource := sourceRef != batchSbx.Spec.PoolRef && len(activePods) != 0
+		if verifySource {
+			sourcePool = &sandboxv1alpha1.Pool{}
+			key := client.ObjectKey{Namespace: batchSbx.Namespace, Name: sourceRef}
+			poolReader := reader
+			if r.APIReader != nil {
+				poolReader = r.APIReader
+			}
+			if err := poolReader.Get(ctx, key, sourcePool); errors.IsNotFound(err) {
+				sourcePool = nil
+			} else if err != nil {
+				return nil, fmt.Errorf("verify source pool %s: %w", key, err)
+			}
+		}
 		for name := range activePods {
 			pod := &corev1.Pod{}
 			// TODO maybe performance is problem
@@ -487,6 +510,9 @@ func (r *BatchSandboxReconciler) listPods(ctx context.Context, poolStrategy stra
 					continue
 				}
 				return nil, err
+			}
+			if verifySource && !podBelongsToSourcePool(pod, sourceRef, sourcePool) {
+				continue
 			}
 			ret = append(ret, pod)
 		}
@@ -512,6 +538,13 @@ func (r *BatchSandboxReconciler) listPods(ctx context.Context, poolStrategy stra
 		}
 	}
 	return ret, nil
+}
+
+func podBelongsToSourcePool(pod *corev1.Pod, sourceRef string, pool *sandboxv1alpha1.Pool) bool {
+	owner := metav1.GetControllerOfNoCopy(pod)
+	return owner != nil && owner.APIVersion == sandboxv1alpha1.GroupVersion.String() &&
+		owner.Kind == "Pool" && owner.Name == sourceRef && owner.UID != "" &&
+		(pool == nil || owner.UID == pool.UID)
 }
 
 func (r *BatchSandboxReconciler) getTaskScheduler(ctx context.Context, batchSbx *sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod) (taskscheduler.TaskScheduler, error) {
@@ -876,9 +909,10 @@ func allocatedPoolPodKeys(obj client.Object) []string {
 		// Reconcile reports parse errors outside the cache write lock.
 		return nil
 	}
+	poolRef := allocation.EffectivePoolRef(batchSandbox.Spec.PoolRef)
 	keys := make([]string, 0, len(allocation.Pods))
 	for _, podName := range allocation.Pods {
-		keys = append(keys, allocatedPoolPodKey(batchSandbox.Spec.PoolRef, podName))
+		keys = append(keys, allocatedPoolPodKey(poolRef, podName))
 	}
 	return keys
 }

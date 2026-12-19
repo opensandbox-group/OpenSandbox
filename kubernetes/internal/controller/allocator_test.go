@@ -21,8 +21,10 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/golang/mock/gomock"
@@ -427,58 +429,44 @@ func TestSyncSandboxAllocation_Success(t *testing.T) {
 	}
 	newPods := []string{"pod1", "pod2"}
 
-	// Phase 1: snapshot old state, then update memory.
-	syncer.EXPECT().GetAllocation(gomock.Any(), sandbox).Return(&sandboxAllocation{Pods: []string{}}, nil).Times(1)
-	store.EXPECT().UpdateAllocation(gomock.Any(), "ns1", "pool1", "sbx1", newPods).Times(1)
-	// Phase 2: persist to annotation.
-	syncer.EXPECT().SetAllocation(gomock.Any(), sandbox, gomock.Any()).DoAndReturn(
-		func(ctx context.Context, sbx *sandboxv1alpha1.BatchSandbox, alloc *sandboxAllocation) error {
-			assert.Equal(t, newPods, alloc.Pods)
-			return nil
-		}).Times(1)
+	gomock.InOrder(
+		syncer.EXPECT().SetAllocation(gomock.Any(), sandbox, gomock.Any()).DoAndReturn(
+			func(ctx context.Context, sbx *sandboxv1alpha1.BatchSandbox, alloc *sandboxAllocation) error {
+				assert.Equal(t, newPods, alloc.Pods)
+				alloc.PoolRef = "pool1"
+				return nil
+			}),
+		store.EXPECT().UpdateAllocation(gomock.Any(), "ns1", "pool1", "sbx1", newPods),
+	)
 
 	err := allocator.SyncSandboxAllocation(context.Background(), sandbox, newPods)
 	assert.NoError(t, err)
 }
 
-func TestSyncSandboxAllocation_GetFailed(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	allocator, _, syncer := newTestAllocator(ctrl)
+func TestSyncSandboxAllocation_StalePoolChangeDoesNotUpdateStore(t *testing.T) {
 	sandbox := &sandboxv1alpha1.BatchSandbox{
-		ObjectMeta: metav1.ObjectMeta{Name: "sbx1", Namespace: "ns1"},
+		ObjectMeta: metav1.ObjectMeta{Name: "sbx1", Namespace: "default"},
 		Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: "pool1"},
 	}
-
-	// GetAllocation fails: should return early without touching store or SetAllocation.
-	syncer.EXPECT().GetAllocation(gomock.Any(), sandbox).Return(nil, assert.AnError).Times(1)
-
-	err := allocator.SyncSandboxAllocation(context.Background(), sandbox, []string{"pod1"})
-	assert.Error(t, err)
-}
-
-func TestSyncSandboxAllocation_SetFailed_Rollback(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	allocator, store, syncer := newTestAllocator(ctrl)
-	sandbox := &sandboxv1alpha1.BatchSandbox{
-		ObjectMeta: metav1.ObjectMeta{Name: "sbx1", Namespace: "ns1"},
-		Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: "pool1"},
+	syncer, current := newTestSyncer(sandbox)
+	stale := current.DeepCopy()
+	current.Spec.PoolRef = "pool2"
+	ctx := context.Background()
+	if err := syncer.client.Update(ctx, current); err != nil {
+		t.Fatal(err)
 	}
-	oldPods := []string{"pod-old"}
-	newPods := []string{"pod1"}
 
-	syncer.EXPECT().GetAllocation(gomock.Any(), sandbox).Return(&sandboxAllocation{Pods: oldPods}, nil).Times(1)
-	// Phase 1: optimistic memory update.
-	store.EXPECT().UpdateAllocation(gomock.Any(), "ns1", "pool1", "sbx1", newPods).Times(1)
-	// Phase 2: annotation fails → rollback memory to old state.
-	syncer.EXPECT().SetAllocation(gomock.Any(), sandbox, gomock.Any()).Return(assert.AnError).Times(1)
-	store.EXPECT().UpdateAllocation(gomock.Any(), "ns1", "pool1", "sbx1", oldPods).Times(1)
-
-	err := allocator.SyncSandboxAllocation(context.Background(), sandbox, newPods)
-	assert.Error(t, err)
+	allocator := &defaultAllocator{syncer: syncer, store: newInMemoryAllocationStore()}
+	err := allocator.SyncSandboxAllocation(ctx, stale, []string{"pod1"})
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("SyncSandboxAllocation error = %v, want conflict", err)
+	}
+	pool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: "pool1", Namespace: current.Namespace}}
+	allocation, err := allocator.store.GetAllocation(ctx, pool)
+	assert.NoError(t, err)
+	assert.Empty(t, allocation.PodAllocation)
+	assert.NoError(t, syncer.client.Get(ctx, client.ObjectKeyFromObject(current), current))
+	assert.Empty(t, current.Annotations[annoAllocStatusKey])
 }
 
 // --- SyncSandboxReleased ---
