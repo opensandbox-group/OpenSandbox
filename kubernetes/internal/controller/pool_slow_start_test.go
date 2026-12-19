@@ -211,28 +211,45 @@ func TestCreatePoolPodsCancelsInflightBatch(t *testing.T) {
 	r, pool := slowStartTestReconciler(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	entered := make(chan struct{})
-	var active atomic.Int32
+	started := make(chan poolCreateAttempt, 10)
+	var active, calls atomic.Int32
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-		Create: func(ctx context.Context, _ client.WithWatch, _ client.Object, _ ...client.CreateOption) error {
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			calls.Add(1)
 			active.Add(1)
 			defer active.Add(-1)
-			close(entered)
-			<-ctx.Done()
-			return ctx.Err()
+			attempt := poolCreateAttempt{release: make(chan struct{})}
+			started <- attempt
+			select {
+			case <-attempt.release:
+				return c.Create(ctx, obj, opts...)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		},
 	})
 	done := make(chan error, 1)
 	go func() { done <- r.createPoolPods(ctx, pool, "revision", 10) }()
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for create")
-	}
+	close(nextPoolCreate(t, started).release)
+	nextPoolCreate(t, started)
+	nextPoolCreate(t, started)
+	require.EqualValues(t, 2, active.Load())
 	cancel()
-	require.ErrorIs(t, <-done, context.Canceled)
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for canceled creates to exit")
+	}
 	require.Zero(t, active.Load())
-	require.Empty(t, poolScaleExpectations.GetExpectations(controllerutils.GetControllerKey(pool)))
+	require.EqualValues(t, 3, calls.Load())
+
+	var pods corev1.PodList
+	require.NoError(t, r.List(context.Background(), &pods))
+	require.Len(t, pods.Items, 1)
+	expected := poolScaleExpectations.GetExpectations(controllerutils.GetControllerKey(pool))[expectations.Create]
+	require.Len(t, expected, 1)
+	require.True(t, expected.Has(pods.Items[0].Name))
 }
 
 func TestScalePoolConcurrentCreatePreservesCapacityBudget(t *testing.T) {
