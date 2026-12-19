@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import { Alert, Button, Card, Col, Descriptions, InputNumber, Modal, Row, Space, Tabs, Tag, Typography, message } from 'antd';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
 import { adminApi, sandboxApi } from '../api/client';
@@ -25,13 +25,22 @@ import { statusLabel, useI18n } from '../i18n';
 import { formatDuration, sandboxDisplayName } from '../utils/format';
 import { ShellLink } from '../components/ShellLink';
 
+const POLL_INTERVAL_MS = 2_000;
+const POLL_TIMEOUT_MS = 120_000;
+
 export function SandboxDetailPage() {
   const { id } = useParams<{ id: string }>();
+  const [searchParams] = useSearchParams();
+  const tenant = searchParams.get('tenant') ?? '';
+  if (!id) return null;
+  return <SandboxDetail key={JSON.stringify([id, tenant])} id={id} adminTenant={tenant} />;
+}
+
+function SandboxDetail({ id, adminTenant }: { id: string; adminTenant: string }) {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const { user } = useAuth();
   const { t } = useI18n();
-  const adminTenant = searchParams.get('tenant') ?? '';
   const isAdminProxy = user?.role === 'admin' && Boolean(adminTenant);
   const defaultTab = searchParams.get('tab') === 'logs' ? 'logs' : 'overview';
   const [sandbox, setSandbox] = useState<Sandbox | null>(null);
@@ -45,11 +54,14 @@ export function SandboxDetailPage() {
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [endpointLoading, setEndpointLoading] = useState(false);
 
+  const [revision, reload] = useReducer((n: number) => n + 1, 0);
+  const [tracking, setTracking] = useState(false);
+  const pendingFrom = useRef<string>();
+
   const api = useMemo(() => {
-    if (!id) return null;
     if (isAdminProxy) {
       return {
-        get: () => adminApi.getSandbox(id, adminTenant),
+        get: (signal: AbortSignal) => adminApi.getSandbox(id, adminTenant, signal),
         remove: () => adminApi.removeSandbox(id, adminTenant),
         renew: (expiresAt: string) => adminApi.renewSandbox(id, adminTenant, expiresAt),
         pause: () => adminApi.pauseSandbox(id, adminTenant),
@@ -58,7 +70,7 @@ export function SandboxDetailPage() {
       };
     }
     return {
-      get: () => sandboxApi.get(id),
+      get: (signal: AbortSignal) => sandboxApi.get(id, signal),
       remove: () => sandboxApi.remove(id),
       renew: (expiresAt: string) => sandboxApi.renewExpiration(id, expiresAt),
       pause: () => sandboxApi.pause(id),
@@ -67,31 +79,64 @@ export function SandboxDetailPage() {
     };
   }, [adminTenant, id, isAdminProxy]);
 
-  const load = useCallback(async () => {
-    if (!api) return;
-    setLoading(true);
-    try {
-      setSandbox(await api.get());
-    } catch (e) {
-      message.error(e instanceof Error ? e.message : t('sandboxDetail.loadFailed'));
-    } finally {
-      setLoading(false);
-    }
-  }, [api, t]);
-
   useEffect(() => {
     if (user?.role === 'admin' && !adminTenant) {
       message.warning(t('sandboxDetail.adminTenantWarning'));
-      setLoading(false);
       return;
     }
-    void load();
-  }, [load, user?.role, adminTenant, t]);
+
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer: number | undefined;
+    const deadline = window.setTimeout(() => {
+      controller.abort();
+      window.clearTimeout(timer);
+      pendingFrom.current = undefined;
+      setLoading(false);
+      setTracking(false);
+      message.warning(t('sandboxDetail.statusTimeout'));
+    }, POLL_TIMEOUT_MS);
+
+    async function readStatus() {
+      try {
+        const next = await api.get(signal);
+        if (signal.aborted) return;
+        setSandbox(next);
+        setLoading(false);
+
+        // A 202 can arrive before the controller publishes the intermediate state.
+        const phase = next.status?.state;
+        const wasTracking = !!pendingFrom.current || timer !== undefined;
+        if (phase !== pendingFrom.current) pendingFrom.current = undefined;
+        if (pendingFrom.current || phase === 'Pausing' || phase === 'Resuming') {
+          setTracking(true);
+          timer = window.setTimeout(readStatus, POLL_INTERVAL_MS);
+          return;
+        }
+        if (wasTracking && phase === 'Failed') {
+          message.error(next.status?.message || t('sandboxDetail.actionFailed'));
+        }
+      } catch (e) {
+        if (signal.aborted) return;
+        message.error(e instanceof Error ? e.message : t('sandboxDetail.loadFailed'));
+      }
+      window.clearTimeout(deadline);
+      pendingFrom.current = undefined;
+      setLoading(false);
+      setTracking(false);
+    }
+
+    void readStatus();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      window.clearTimeout(deadline);
+    };
+  }, [api, revision, user?.role, adminTenant, t]);
 
   const state = sandbox?.status?.state;
 
   const onDelete = () => {
-    if (!api) return;
     Modal.confirm({
       title: t('sandboxDetail.deleteTitle'),
       content: t('sandboxDetail.deleteContent'),
@@ -117,7 +162,6 @@ export function SandboxDetailPage() {
   };
 
   const onRenew = async () => {
-    if (!api) return;
     const parsed = sandbox?.expiresAt ? Date.parse(sandbox.expiresAt) : Number.NaN;
     const base = Number.isNaN(parsed) ? Date.now() : parsed;
     const expiresAt = new Date(base + renewHours * 3_600_000).toISOString();
@@ -126,7 +170,7 @@ export function SandboxDetailPage() {
       await api.renew(expiresAt);
       message.success(t('sandboxDetail.renewed'));
       setRenewOpen(false);
-      await load();
+      reload();
     } catch (e) {
       message.error(e instanceof Error ? e.message : t('sandboxDetail.renewFailed'));
     } finally {
@@ -135,7 +179,6 @@ export function SandboxDetailPage() {
   };
 
   const onPauseResume = async (action: 'pause' | 'resume') => {
-    if (!api) return;
     setActionLoading(true);
     try {
       if (action === 'pause') await api.pause();
@@ -143,7 +186,9 @@ export function SandboxDetailPage() {
       message.success(
         action === 'pause' ? t('sandboxDetail.pauseRequested') : t('sandboxDetail.resumeRequested'),
       );
-      await load();
+      pendingFrom.current = state;
+      setTracking(true);
+      reload();
     } catch (e) {
       message.error(e instanceof Error ? e.message : t('sandboxDetail.actionFailed'));
     } finally {
@@ -152,7 +197,6 @@ export function SandboxDetailPage() {
   };
 
   const fetchEndpoint = async () => {
-    if (!api) return;
     setEndpointLoading(true);
     try {
       setEndpointInfo(await api.endpoint(endpointPort));
@@ -163,8 +207,6 @@ export function SandboxDetailPage() {
       setEndpointLoading(false);
     }
   };
-
-  if (!id) return null;
 
   if (user?.role === 'admin' && !adminTenant) {
     return (
@@ -231,23 +273,23 @@ export function SandboxDetailPage() {
                         {t('common.delete')}
                       </Button>
                       <Button
-                        disabled={state !== 'Running'}
+                        disabled={tracking || state !== 'Running'}
                         loading={actionLoading}
                         onClick={() => void onPauseResume('pause')}
                       >
                         {t('common.pause')}
                       </Button>
                       <Button
-                        disabled={state !== 'Paused'}
+                        disabled={tracking || state !== 'Paused'}
                         loading={actionLoading}
                         onClick={() => void onPauseResume('resume')}
                       >
                         {t('common.resume')}
                       </Button>
-                      <Button onClick={() => void load()}>{t('common.refresh')}</Button>
+                      <Button onClick={reload}>{t('common.refresh')}</Button>
                       <ShellLink
-                        sandboxId={id ?? ''}
-                        state={state}
+                        sandboxId={id}
+                        state={tracking ? undefined : state}
                         tenant={isAdminProxy ? adminTenant : undefined}
                         variant="button"
                       />

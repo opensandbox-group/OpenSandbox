@@ -135,7 +135,8 @@ export const sandboxApi = {
     const qs = params.toString();
     return apiRequest<PaginatedSandboxes>(`/api/sandboxes${qs ? `?${qs}` : ''}`);
   },
-  get: (id: string) => apiRequest<Sandbox>(`/api/sandboxes/${encodeURIComponent(id)}`),
+  get: (id: string, signal?: AbortSignal) =>
+    apiRequest<Sandbox>(`/api/sandboxes/${encodeURIComponent(id)}`, { signal }),
   create: (body: Record<string, unknown>) =>
     apiRequest<Sandbox>('/api/sandboxes', { method: 'POST', body: JSON.stringify(body) }),
   remove: (id: string) =>
@@ -207,9 +208,10 @@ export const adminApi = {
     );
   },
   platformSummary: () => apiRequest<PlatformSummary>('/api/admin/platform/summary'),
-  getSandbox: (id: string, tenant: string) =>
+  getSandbox: (id: string, tenant: string, signal?: AbortSignal) =>
     apiRequest<Sandbox>(
       `/api/admin/sandboxes/${encodeURIComponent(id)}?tenant=${encodeURIComponent(tenant)}`,
+      { signal },
     ),
   removeSandbox: (id: string, tenant: string) =>
     apiRequest<void>(

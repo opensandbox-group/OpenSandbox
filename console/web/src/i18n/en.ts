@@ -104,6 +104,7 @@ export const en = {
   'sandboxCreate.namePlaceholder': 'name',
 
   // Sandbox detail page.
+  'sandboxDetail.statusTimeout': 'Status refresh timed out. Refresh to check the latest sandbox state.',
   'sandboxDetail.loadFailed': 'Failed to load',
   'sandboxDetail.adminTenantWarning':
     'Admins must include the tenant= URL parameter to view details',
