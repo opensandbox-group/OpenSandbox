@@ -401,15 +401,16 @@ func (c *IsolatedSessionController) ChmodFiles() {
 		return
 	}
 
+	if err := validateModes(request); err != nil {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
+		return
+	}
+
 	for file, item := range request {
 		if item.Mode != 0 {
-			mode, err := strconv.ParseUint(strconv.Itoa(item.Mode), 8, 32)
-			if err != nil {
-				c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
-					fmt.Sprintf("invalid mode for %s: %v", file, err))
-				return
-			}
-			if err := mv.Chmod(file, os.FileMode(mode)); err != nil {
+			// validateModes has already refused a mode that does not parse.
+			mode, _ := parseMode(item.Mode)
+			if err := mv.Chmod(file, mode); err != nil {
 				c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
 				return
 			}
@@ -534,15 +535,16 @@ func (c *IsolatedSessionController) MakeDirs() {
 		return
 	}
 
+	if err := validateModes(request); err != nil {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
+		return
+	}
+
 	for dir, perm := range request {
 		mode := os.FileMode(0o755)
 		if perm.Mode != 0 {
-			parsed, err := parseMode(perm.Mode)
-			if err != nil {
-				c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
-				return
-			}
-			mode = parsed
+			// validateModes has already refused a mode that does not parse.
+			mode, _ = parseMode(perm.Mode)
 		}
 		if err := mv.MkdirAll(dir, mode); err != nil {
 			if os.IsNotExist(err) {

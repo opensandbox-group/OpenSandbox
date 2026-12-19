@@ -126,16 +126,17 @@ func (c *FilesystemController) ChmodFiles() {
 		return
 	}
 
+	if err := validateModes(request); err != nil {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
+		return
+	}
+
 	for file, item := range request {
 		if err := rejectStagingPath(file); err != nil {
 			c.handleFileError(err)
 			return
 		}
 		err := ChmodFile(file, item)
-		if errors.Is(err, errInvalidMode) {
-			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
-			return
-		}
 		if err != nil {
 			c.RespondError(
 				http.StatusInternalServerError,
@@ -191,6 +192,11 @@ func (c *FilesystemController) MakeDirs() {
 			model.ErrorCodeInvalidRequest,
 			fmt.Sprintf("error parsing request, MAYBE invalid body format. %v", err),
 		)
+		return
+	}
+
+	if err := validateModes(request); err != nil {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
 		return
 	}
 

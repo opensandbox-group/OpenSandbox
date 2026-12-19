@@ -574,7 +574,8 @@ func TestIsolatedDownloadFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
-		Overlays: []runtime.IsolatedOverlayOptions{{Path: workspace, Mode: "rw"}},
+		WorkspacePath: workspace,
+		WorkspaceMode: "rw",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -979,7 +980,8 @@ func TestIsolatedSearchMissingPathReturnsNotFound(t *testing.T) {
 	workspace, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
 	sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
-		Overlays: []runtime.IsolatedOverlayOptions{{Path: workspace, Mode: "rw"}},
+		WorkspacePath: workspace,
+		WorkspaceMode: "rw",
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
@@ -1066,7 +1068,8 @@ func TestIsolatedUploadFileReturnsBadRequestForDirectory(t *testing.T) {
 	target := filepath.Join(workspace, "target")
 	require.NoError(t, os.Mkdir(target, 0o755))
 	sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
-		Overlays: []runtime.IsolatedOverlayOptions{{Path: workspace, Mode: "rw"}},
+		WorkspacePath: workspace,
+		WorkspaceMode: "rw",
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
@@ -1132,7 +1135,8 @@ func TestCreateIsolatedSession_InvalidOptionsAreBadRequest(t *testing.T) {
 		{
 			name: "duplicate_bind_destination",
 			opts: runtime.IsolatedSessionOptions{
-				Overlays: []runtime.IsolatedOverlayOptions{{Path: workspace, Mode: "rw"}},
+				WorkspacePath: workspace,
+				WorkspaceMode: "rw",
 				Binds: []isolation.BindMount{
 					{Source: srcA, Dest: "/mnt/x"},
 					{Source: srcB, Dest: "/mnt/x"},
@@ -1204,7 +1208,8 @@ func newModeTestSession(t *testing.T) (sessionID, workspace string) {
 	workspace, err = filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
 	sessionID, err = runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
-		Overlays: []runtime.IsolatedOverlayOptions{{Path: workspace, Mode: "rw"}},
+		WorkspacePath: workspace,
+		WorkspaceMode: "rw",
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
@@ -1214,17 +1219,20 @@ func newModeTestSession(t *testing.T) (sessionID, workspace string) {
 func TestIsolatedMakeDirsRejectsNonOctalModeBeforeCreating(t *testing.T) {
 	sessionID, workspace := newModeTestSession(t)
 	dir := filepath.Join(workspace, "new")
-	payload := []byte(`{"` + filepath.ToSlash(dir) + `": {"mode": 789}}`)
+	valid := filepath.Join(workspace, "valid")
+	payload := []byte(`{"` + filepath.ToSlash(valid) + `": {"mode": 755}, "` + filepath.ToSlash(dir) + `": {"mode": 789}}`)
 	ctx, rec := newTestContext(http.MethodPost, "/v1/isolated/session/"+sessionID+"/directories", payload)
 	ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
 
 	NewIsolatedSessionController(ctx).MakeDirs()
 
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-	ctx, rec = newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/files/info?path="+dir, nil)
-	ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
-	NewIsolatedSessionController(ctx).GetFilesInfo()
-	require.Equal(t, http.StatusNotFound, rec.Code, "a refused request left the directory behind: %s", rec.Body.String())
+	for _, p := range []string{dir, valid} {
+		ctx, rec = newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/files/info?path="+p, nil)
+		ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+		NewIsolatedSessionController(ctx).GetFilesInfo()
+		require.Equal(t, http.StatusNotFound, rec.Code, "a refused request left %s behind: %s", p, rec.Body.String())
+	}
 }
 
 func TestIsolatedUploadFileRejectsNonOctalMode(t *testing.T) {

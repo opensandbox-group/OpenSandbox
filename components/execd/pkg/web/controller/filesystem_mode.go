@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+
+	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
 // errInvalidMode marks a permission mode that is not written in octal digits.
@@ -31,4 +33,15 @@ func parseMode(mode int) (os.FileMode, error) {
 		return 0, fmt.Errorf("%w %d: must be octal digits", errInvalidMode, mode)
 	}
 	return os.FileMode(parsed), nil
+}
+
+// validateModes checks every mode in a request before any path is touched, so a
+// 400 always means nothing changed.
+func validateModes(request map[string]model.Permission) error {
+	for path, perm := range request {
+		if _, err := parseMode(perm.Mode); err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+	}
+	return nil
 }

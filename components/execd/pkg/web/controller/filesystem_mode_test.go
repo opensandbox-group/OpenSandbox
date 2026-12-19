@@ -38,26 +38,37 @@ func TestParseMode(t *testing.T) {
 }
 
 func TestFilesystemControllerChmodFilesRejectsNonOctalMode(t *testing.T) {
-	target := filepath.Join(t.TempDir(), "f")
+	root := t.TempDir()
+	target := filepath.Join(root, "f")
+	valid := filepath.Join(root, "g")
 	require.NoError(t, os.WriteFile(target, nil, 0o644))
-	payload := []byte(`{"` + filepath.ToSlash(target) + `": {"mode": 789}}`)
+	require.NoError(t, os.WriteFile(valid, nil, 0o644))
+	// A valid entry beside the bad one must stay unchanged, whatever the map order.
+	payload := []byte(`{"` + filepath.ToSlash(valid) + `": {"mode": 600}, "` + filepath.ToSlash(target) + `": {"mode": 789}}`)
 	ctrl, rec := newFilesystemController(t, http.MethodPost, "/files/permissions", payload)
 
 	ctrl.ChmodFiles()
 
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	info, err := os.Stat(valid)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o644), info.Mode().Perm(), "a refused request changed another entry")
 }
 
 func TestFilesystemControllerMakeDirsRejectsNonOctalModeBeforeCreating(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "new")
-	payload := []byte(`{"` + filepath.ToSlash(dir) + `": {"mode": 789}}`)
+	root := t.TempDir()
+	dir := filepath.Join(root, "new")
+	valid := filepath.Join(root, "valid")
+	payload := []byte(`{"` + filepath.ToSlash(valid) + `": {"mode": 755}, "` + filepath.ToSlash(dir) + `": {"mode": 789}}`)
 	ctrl, rec := newFilesystemController(t, http.MethodPost, "/directories", payload)
 
 	ctrl.MakeDirs()
 
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-	_, err := os.Stat(dir)
-	require.True(t, os.IsNotExist(err), "a refused request left the directory behind: %v", err)
+	for _, p := range []string{dir, valid} {
+		_, err := os.Stat(p)
+		require.True(t, os.IsNotExist(err), "a refused request left %s behind: %v", p, err)
+	}
 }
 
 func TestUploadFileRejectsNonOctalModeBeforeWriting(t *testing.T) {
