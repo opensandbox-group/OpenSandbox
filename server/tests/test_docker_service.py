@@ -7261,6 +7261,62 @@ async def test_create_sandbox_cleans_up_after_egress_sidecar_start_failure(
     client.api.remove_volume.assert_called_once_with(runtime_volume)
 
 
+@pytest.mark.parametrize("failure", ["timer", "timer-after-cancel", "platform"])
+@pytest.mark.asyncio
+async def test_create_rolls_back_after_container_start(
+    egress_port_retry_sandbox, egress_port_binding_sets, failure
+):
+    service, request, client = egress_port_retry_sandbox
+    request = request.model_copy(update={"timeout": 60})
+    container = MagicMock()
+    timer_entered = threading.Event()
+    release_timer = threading.Event()
+    error = RuntimeError("creation failed after container start")
+
+    def start_container(sandbox_id, image_uri, entrypoint, labels, *args, **kwargs):
+        container.attrs = {"Config": {"Labels": dict(labels)}}
+        return container
+
+    def start_timer():
+        timer_entered.set()
+        assert release_timer.wait(5)
+        raise error
+
+    with (
+        patch.object(docker_service, "allocate_port_bindings", return_value=egress_port_binding_sets[0]),
+        patch.object(docker_service, "release_port_bindings"),
+        patch.object(service, "_start_egress_sidecar"),
+        patch.object(service, "_create_and_start_container", side_effect=start_container),
+        patch.object(service, "_get_container_by_sandbox_id", return_value=container),
+        patch.object(service, "_cleanup_egress_sidecar") as cleanup_sidecar,
+        patch.object(service, "_resolve_platform_for_container") as resolve_platform,
+        patch.object(docker_service, "Timer") as timer,
+    ):
+        if failure == "platform":
+            resolve_platform.side_effect = error
+        else:
+            timer.return_value.start.side_effect = start_timer
+        task = asyncio.create_task(service.create_sandbox(request))
+        if failure == "timer-after-cancel":
+            assert await asyncio.to_thread(timer_entered.wait, 5)
+            task.cancel()
+            release_timer.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            release_timer.set()
+            with pytest.raises(RuntimeError) as exc:
+                await task
+            assert exc.value is error
+
+    sandbox_id = container.attrs["Config"]["Labels"][SANDBOX_ID_LABEL]
+    container.remove.assert_called_once_with(force=True)
+    cleanup_sidecar.assert_called_once_with(sandbox_id)
+    client.api.remove_volume.assert_called_once_with(f"opensandbox-runtime-{sandbox_id}")
+    assert service._expiration_timers == {}
+    assert service._sandbox_expirations == {}
+
+
 @pytest.mark.parametrize("failed_operation", [None, "kill", "remove"])
 def test_delete_preserves_dependencies_until_application_removal(tmp_path, failed_operation):
     docker_client = MagicMock()

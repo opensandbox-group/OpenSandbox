@@ -751,15 +751,6 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         cancelled = False
         provisioned = False
 
-        def _rollback_cancelled() -> None:
-            try:
-                self.delete_sandbox(sandbox_id)
-            except HTTPException as exc:
-                if exc.status_code != 404:
-                    logger.warning(f"sandbox={sandbox_id} | failed to roll back cancelled create: {exc.detail}")
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"sandbox={sandbox_id} | failed to roll back cancelled create: {exc}")
-
         def _run() -> None:
             nonlocal provisioned
             auto_created_volumes: list[str] = []
@@ -805,7 +796,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     pass
             finally:
                 if should_rollback:
-                    _rollback_cancelled()
+                    self._rollback_started_sandbox(sandbox_id)
                 try:
                     loop.call_soon_threadsafe(
                         lambda: settled.set_result(None) if not settled.done() else None
@@ -822,7 +813,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 already_provisioned = provisioned
             await await_shielded(settled)
             if already_provisioned:
-                await await_shielded(loop.run_in_executor(None, _rollback_cancelled))
+                await await_shielded(loop.run_in_executor(None, self._rollback_started_sandbox, sandbox_id))
             raise
         except ValueError as e:
             raise HTTPException(
@@ -832,6 +823,16 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     "message": str(e),
                 },
             ) from e
+
+    def _rollback_started_sandbox(self, sandbox_id: str) -> None:
+        """Clean up a started container without masking the original create failure."""
+        try:
+            self.delete_sandbox(sandbox_id)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                logger.warning("sandbox=%s | failed to roll back create: %s", sandbox_id, exc.detail)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("sandbox=%s | failed to roll back create: %s", sandbox_id, exc)
 
     def _prepare_resource_limits(
         self, request: CreateSandboxRequest
@@ -1196,28 +1197,33 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             if reserved_port_bindings:
                 release_port_bindings(reserved_port_bindings)
 
-        status_info = SandboxStatus(
-            state="Running",
-            reason="CONTAINER_RUNNING",
-            message="Sandbox container started successfully.",
-            last_transition_at=created_at,
-        )
+        try:
+            status_info = SandboxStatus(
+                state="Running",
+                reason="CONTAINER_RUNNING",
+                message="Sandbox container started successfully.",
+                last_transition_at=created_at,
+            )
 
-        if expires_at is not None:
-            with self._sandbox_lifecycle_lock(sandbox_id):
-                self._schedule_expiration(sandbox_id, expires_at)
+            if expires_at is not None:
+                with self._sandbox_lifecycle_lock(sandbox_id):
+                    self._schedule_expiration(sandbox_id, expires_at)
 
-        effective_platform = self._resolve_platform_for_container(created_container, labels)
-        return CreateSandboxResponse(
-            id=sandbox_id,
-            status=status_info,
-            metadata=request.metadata,
-            extensions=extract_extensions_from_mapping(labels),
-            platform=effective_platform or request.platform,
-            expires_at=expires_at,
-            created_at=created_at,
-            entrypoint=entrypoint,
-        )
+            effective_platform = self._resolve_platform_for_container(created_container, labels)
+            return CreateSandboxResponse(
+                id=sandbox_id,
+                status=status_info,
+                metadata=request.metadata,
+                extensions=extract_extensions_from_mapping(labels),
+                platform=effective_platform or request.platform,
+                expires_at=expires_at,
+                created_at=created_at,
+                entrypoint=entrypoint,
+            )
+        except Exception:
+            # The worker only records successful provisioning after this method returns.
+            self._rollback_started_sandbox(sandbox_id)
+            raise
 
     def list_sandboxes(self, request: ListSandboxesRequest) -> ListSandboxesResponse:
         """List sandboxes with optional filtering and pagination.
