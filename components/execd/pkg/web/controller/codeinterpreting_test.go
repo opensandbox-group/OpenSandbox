@@ -38,6 +38,7 @@ type fakeCodeRunner struct {
 	execute                func(request *runtime.ExecuteCodeRequest) error
 	runInBashSession       func(_ context.Context, _ *runtime.ExecuteCodeRequest) error
 	validateBashSessionCwd func(_, _ string) error
+	seekBackgroundOutput   func(_ string, _ int64) ([]byte, int64, error)
 }
 
 func (f *fakeCodeRunner) CreateContext(ctx context.Context, req *runtime.CreateContextRequest) (string, error) {
@@ -92,7 +93,10 @@ func (f *fakeCodeRunner) ValidateBashSessionCwd(sessionID, cwd string) error {
 	return nil
 }
 
-func (f *fakeCodeRunner) SeekBackgroundCommandOutput(_ string, _ int64) ([]byte, int64, error) {
+func (f *fakeCodeRunner) SeekBackgroundCommandOutput(session string, cursor int64) ([]byte, int64, error) {
+	if f.seekBackgroundOutput != nil {
+		return f.seekBackgroundOutput(session, cursor)
+	}
 	return nil, 0, nil
 }
 
