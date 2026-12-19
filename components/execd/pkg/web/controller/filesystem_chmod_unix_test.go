@@ -17,13 +17,99 @@
 package controller
 
 import (
+	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
+
+func TestFilesystemControllerMakeDirsNestedModes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode int
+		want os.FileMode
+	}{
+		{"writable parent", 711, 0o711},
+		{"read-only parent", 555, 0o555},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			existing := t.TempDir()
+			require.NoError(t, os.Chmod(existing, 0o700))
+			parent := filepath.Join(existing, "parent")
+			child := filepath.Join(parent, "child")
+			t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
+
+			t.Setenv("EXECD_PARENT", parent)
+			payload, err := json.Marshal(map[string]model.Permission{
+				"$EXECD_PARENT/child": {Mode: 750},
+				parent:                {Mode: tc.mode},
+				existing:              {Mode: 789, Owner: "-1"},
+			})
+			require.NoError(t, err)
+			ctrl, rec := newFilesystemController(t, http.MethodPost, "/directories", payload)
+			ctrl.MakeDirs()
+
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			for path, want := range map[string]os.FileMode{existing: 0o700, parent: tc.want, child: 0o750} {
+				info, err := os.Stat(path)
+				require.NoError(t, err)
+				require.Equalf(t, want, info.Mode().Perm(), "%s: got %o, want %o", path, info.Mode().Perm(), want)
+			}
+		})
+	}
+}
+
+func TestFilesystemControllerMakeDirsRejectsInvalidPermissionsOnRetry(t *testing.T) {
+	for name, perm := range map[string]model.Permission{
+		"mode":  {Mode: 789},
+		"owner": {Owner: "-1", Mode: 751},
+		"group": {Group: "-1", Mode: 751},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			payload, err := json.Marshal(map[string]model.Permission{
+				filepath.Join(root, "valid"):     {Mode: 755},
+				filepath.Join(root, "invalid-a"): perm,
+				filepath.Join(root, "invalid-b"): perm,
+			})
+			require.NoError(t, err)
+
+			for range 2 {
+				ctrl, rec := newFilesystemController(t, http.MethodPost, "/directories", payload)
+				ctrl.MakeDirs()
+				require.NotEqual(t, http.StatusOK, rec.Code, rec.Body.String())
+			}
+			entries, err := os.ReadDir(root)
+			require.NoError(t, err)
+			require.Empty(t, entries)
+		})
+	}
+}
+
+func TestFilesystemControllerMakeDirsAppliesModeOnPartialFailure(t *testing.T) {
+	root := t.TempDir()
+	created := filepath.Join(root, "dir")
+	blocked := filepath.Join(root, "existing-file")
+	require.NoError(t, os.WriteFile(blocked, nil, 0o600))
+	payload, err := json.Marshal(map[string]model.Permission{
+		created: {Mode: 711},
+		blocked: {Mode: 750},
+	})
+	require.NoError(t, err)
+
+	ctrl, rec := newFilesystemController(t, http.MethodPost, "/directories", payload)
+	ctrl.MakeDirs()
+
+	require.Equal(t, http.StatusInternalServerError, rec.Code)
+	info, err := os.Stat(created)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o711), info.Mode().Perm())
+}
 
 func TestFilesystemControllerChmodFilesEmptyPathLeavesWorkingDirectory(t *testing.T) {
 	t.Setenv("EXECD_CHMOD_EMPTY_PATH", "")

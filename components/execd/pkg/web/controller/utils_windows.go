@@ -82,6 +82,14 @@ func SetFileOwnership(_ string, _ string, _ string) error {
 	return nil
 }
 
+type fileOwnership struct{}
+
+func resolveFileOwnership(_, _ string) (fileOwnership, error) {
+	return fileOwnership{}, nil
+}
+
+func (fileOwnership) apply(_ string) error { return nil }
+
 func RenameFile(item model.RenameFileItem) error {
 	srcPath, err := pathutil.ExpandAbsPath(item.Src)
 	if err != nil {
@@ -156,32 +164,6 @@ func MkdirAllWithOwnership(targetDir string, dirPerm os.FileMode, owner, group s
 		if err := SetFileOwnership(cur, owner, group); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-func MakeDir(dir string, perm model.Permission) error {
-	abs, err := pathutil.ExpandAbsPath(dir)
-	if err != nil {
-		return err
-	}
-	if err := rejectStagingPath(abs); err != nil {
-		return err
-	}
-
-	_, statErr := os.Stat(abs)
-	existed := statErr == nil
-
-	if err := MkdirAllWithOwnership(abs, os.ModePerm, perm.Owner, perm.Group); err != nil {
-		return err
-	}
-
-	if !existed && perm.Mode != 0 {
-		mode, err := strconv.ParseUint(strconv.Itoa(perm.Mode), 8, 32)
-		if err != nil {
-			return err
-		}
-		return os.Chmod(abs, os.FileMode(mode))
 	}
 	return nil
 }
