@@ -76,7 +76,7 @@ func TestReconciler_FillDeficit(t *testing.T) {
 		created = append(created, id)
 		return id, nil
 	}
-	deleteFn := func(sandboxID string) {}
+	deleteFn := func(sandboxID string, _ PooledSandboxDestroyReason) {}
 
 	reconcileTick(context.Background(), cfg, store, state, testLogger, createFn, deleteFn)
 
@@ -108,7 +108,7 @@ func TestReconciler_WarmupConcurrency(t *testing.T) {
 		n := createCount.Add(1)
 		return fmt.Sprintf("sbx-%d", n), nil
 	}
-	deleteFn := func(sandboxID string) {}
+	deleteFn := func(sandboxID string, _ PooledSandboxDestroyReason) {}
 
 	reconcileTick(context.Background(), cfg, store, state, testLogger, createFn, deleteFn)
 
@@ -134,7 +134,7 @@ func TestReconciler_NoDeficit(t *testing.T) {
 		createCount.Add(1)
 		return "sbx-new", nil
 	}
-	deleteFn := func(sandboxID string) {}
+	deleteFn := func(sandboxID string, _ PooledSandboxDestroyReason) {}
 
 	reconcileTick(context.Background(), cfg, store, state, testLogger, createFn, deleteFn)
 
@@ -160,7 +160,7 @@ func TestReconciler_LockFailure(t *testing.T) {
 		createCount.Add(1)
 		return "sbx-new", nil
 	}
-	deleteFn := func(sandboxID string) {}
+	deleteFn := func(sandboxID string, _ PooledSandboxDestroyReason) {}
 
 	reconcileTick(context.Background(), cfg, store, state, testLogger, createFn, deleteFn)
 
@@ -264,7 +264,7 @@ func TestReconciler_ShrinkExcess(t *testing.T) {
 	createFn := func(ctx context.Context, reason PooledSandboxCreateReason) (string, error) {
 		return "", errors.New("should not create")
 	}
-	deleteFn := func(sandboxID string) {
+	deleteFn := func(sandboxID string, _ PooledSandboxDestroyReason) {
 		mu.Lock()
 		defer mu.Unlock()
 		deleted = append(deleted, sandboxID)
@@ -307,7 +307,7 @@ func TestReconciler_ReapKillsDiscardedAlive(t *testing.T) {
 	createFn := func(ctx context.Context, reason PooledSandboxCreateReason) (string, error) {
 		return fmt.Sprintf("sbx-new-%d", time.Now().UnixNano()), nil
 	}
-	deleteFn := func(sandboxID string) {
+	deleteFn := func(sandboxID string, _ PooledSandboxDestroyReason) {
 		mu.Lock()
 		defer mu.Unlock()
 		deleted = append(deleted, sandboxID)
@@ -356,7 +356,7 @@ func TestReconciler_ContextCancellation(t *testing.T) {
 			return fmt.Sprintf("sbx-%d", n), nil
 		}
 	}
-	deleteFn := func(sandboxID string) {}
+	deleteFn := func(sandboxID string, _ PooledSandboxDestroyReason) {}
 
 	reconcileTick(ctx, cfg, store, state, testLogger, createFn, deleteFn)
 

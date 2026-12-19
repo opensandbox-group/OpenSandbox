@@ -224,6 +224,7 @@ type PoolConfig struct {
 	WarmupHealthCheck     func(ctx context.Context, sb *Sandbox) error
 	WarmupSandboxPreparer func(ctx context.Context, sb *Sandbox) error
 	SandboxCreator        PooledSandboxCreator
+	SandboxDestroyer      PooledSandboxDestroyer
 
 	WarmupSkipHealthCheck  bool
 	AcquireMinRemainingTTL time.Duration
