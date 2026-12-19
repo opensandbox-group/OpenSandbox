@@ -45,7 +45,7 @@ function mockFetchForSession(sessionId, opts = {}) {
       if (opts.runFails) {
         return new Response("internal error", { status: 500 });
       }
-      const body = 'data: {"type":"complete"}\n\n';
+      const body = 'data: {"type":"execution_complete","timestamp":1}\n\n';
       return new Response(body, {
         status: 200,
         headers: { "content-type": "text/event-stream" },
