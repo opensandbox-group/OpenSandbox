@@ -191,6 +191,24 @@ _ = sandbox.DeleteFiles(ctx, []string{"/tmp/demo.txt"})
 
 // Run file operations as a specific Linux UID/GID
 userFiles, err := sandbox.FilesWithIdentity(1001, 1001)
+
+// Watch a directory. Events start with init; after an overflow, rescan.
+// The watch is not resumed once it ends: nil means the directory was removed
+// or moved, ErrWatchInterrupted means the stream was cut off.
+err = sandbox.WatchFiles(ctx, "/workspace", opensandbox.WatchOptions{Recursive: true},
+    func(event opensandbox.FilesystemEvent) error {
+        fmt.Println(event.Type, event.Path, event.NewPath)
+        return nil
+    })
+if errors.Is(err, opensandbox.ErrWatchInterrupted) {
+    // rescan and watch again
+}
+
+// Watch as a specific Linux UID/GID through the optional WatchFilesystem capability
+if watcher, ok := userFiles.(opensandbox.WatchFilesystem); ok {
+    err = watcher.WatchFiles(ctx, "/home/app", opensandbox.WatchOptions{},
+        func(event opensandbox.FilesystemEvent) error { return nil })
+}
 ```
 
 *(Use `sandbox.DownloadFileResponse(ctx, path, rangeHeader)` when you need HTTP status, `IsPartial()`, and `ContentRange` metadata alongside `Body`.)*

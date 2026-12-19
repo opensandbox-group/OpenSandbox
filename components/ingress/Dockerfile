@@ -66,6 +66,7 @@ RUN if [ -n "${CC}" ]; then export CC; fi; \
 FROM debian:bookworm-slim
 
 ARG APT_MIRROR=
+ARG USERID=65532
 
 # debian-slim ships no CA bundle; the static Go binary needs it for https upstreams.
 RUN if [ -n "${APT_MIRROR}" ]; then \
@@ -75,12 +76,10 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates \
-        curl \
-        procps \
-        iproute2 \
-        strace \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /build/ingress .
+WORKDIR /workspace
+COPY --from=builder /build/ingress /workspace/ingress
+USER $USERID:$USERID
 
-ENTRYPOINT ["./ingress"]
+ENTRYPOINT ["/workspace/ingress"]

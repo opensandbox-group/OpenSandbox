@@ -82,7 +82,7 @@ class ImageSpec(BaseModel):
         description="Container image URI in standard format (e.g., 'python:3.11', 'gcr.io/my-project/app:v1.0')",
     )
     auth: Optional[ImageAuth] = Field(
-        None,
+        default=None,
         description="Registry authentication credentials (required for private registries)",
     )
 
@@ -131,7 +131,7 @@ class ResourceLimits(RootModel[Dict[str, str]]):
     """
     root: Dict[str, str] = Field(
         default_factory=dict,
-        example={"cpu": "500m", "memory": "512Mi", "gpu": "1"},
+        json_schema_extra={"example": {"cpu": "500m", "memory": "512Mi", "gpu": "1"}},
     )
 
 
@@ -151,7 +151,7 @@ class FsbTemplateResourceLimits(RootModel[Dict[str, str]]):
     """
     root: Dict[str, str] = Field(
         default_factory=dict,
-        example={"cpu": "1", "memory": "512Mi", "disk": "2Gi"},
+        json_schema_extra={"example": {"cpu": "1", "memory": "512Mi", "disk": "2Gi"}},
     )
 
 
@@ -169,7 +169,7 @@ class ResourceRequests(RootModel[Dict[str, str]]):
     """
     root: Dict[str, str] = Field(
         default_factory=dict,
-        example={"cpu": "500m", "memory": "512Mi"},
+        json_schema_extra={"example": {"cpu": "500m", "memory": "512Mi"}},
     )
 
 
@@ -180,7 +180,7 @@ class NetworkRule(BaseModel):
 
     action: str = Field(..., description="Whether to allow or deny matching targets (allow | deny).")
     target: Optional[str] = Field(
-        None,
+        default=None,
         description=(
             "FQDN, wildcard domain (e.g., 'example.com', '*.example.com'), IP address, or CIDR. "
             "May be omitted when `ports` is set; otherwise required. Blank normalizes to omitted "
@@ -188,7 +188,7 @@ class NetworkRule(BaseModel):
         ),
     )
     ports: Optional[List[int]] = Field(
-        None,
+        default=None,
         min_length=1,
         max_length=256,
         description=(
@@ -264,7 +264,7 @@ class CredentialProxyConfig(BaseModel):
     """
 
     enabled: bool = Field(
-        False,
+        default=False,
         description=(
             "When true, the server enables transparent MITM support required by "
             "Credential Vault injection. Plain egress network policy does not enable "
@@ -312,11 +312,39 @@ class ExchangeCredentialSource(BaseModel):
     )
 
 
+def _has_vault_control_char(value: str) -> bool:
+    for ch in value:
+        cp = ord(ch)
+        if cp < 0x20 or cp == 0x7F or (0x80 <= cp <= 0x9F) or ch in ("\u2028", "\u2029"):
+            return True
+    return False
+
+
+def _validate_vault_entry_name(value: str, kind: str) -> str:
+    if _has_vault_control_char(value):
+        raise ValueError(f"{kind} name cannot contain control characters")
+    trimmed = value.strip()
+    if not trimmed:
+        raise ValueError(f"{kind} name cannot be blank")
+    if "/" in trimmed:
+        raise ValueError(f"{kind} name cannot contain '/'")
+    return trimmed
+
+
 class Credential(BaseModel):
-    name: str = Field(..., min_length=1, description="Unique credential name.")
+    name: str = Field(
+        ...,
+        min_length=1,
+        description="Non-blank credential name; must not contain control characters or '/'.",
+    )
     source: InlineCredentialSource | ExchangeCredentialSource = Field(
         ..., description="Credential value source."
     )
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return _validate_vault_entry_name(value, "credential")
 
     model_config = ConfigDict(
         alias_generator=to_camel,
@@ -486,9 +514,18 @@ class CredentialMatch(BaseModel):
 
 
 class CredentialBinding(BaseModel):
-    name: str = Field(..., min_length=1, description="Unique binding name.")
+    name: str = Field(
+        ...,
+        min_length=1,
+        description="Non-blank binding name; must not contain control characters or '/'.",
+    )
     match: CredentialMatch = Field(..., description="Request matcher for credential injection.")
     auth: CredentialAuth = Field(..., description="Injected credential shape.")
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return _validate_vault_entry_name(value, "binding")
 
     model_config = ConfigDict(
         alias_generator=to_camel,
@@ -653,7 +690,7 @@ class LifecycleHook(BaseModel):
     """Command executed by execd before the user entrypoint starts."""
 
     command: List[str] = Field(..., min_length=1)
-    timeout_seconds: Optional[int] = Field(None, ge=1, le=10800)
+    timeout_seconds: Optional[int] = Field(default=None, ge=1, le=10800)
 
     @model_validator(mode="after")
     def validate_command(self) -> "LifecycleHook":
@@ -674,7 +711,7 @@ class PeriodicLifecycleHook(BaseModel):
     name: str = Field(..., min_length=1)
     schedule: str = Field(..., min_length=1)
     command: List[str] = Field(..., min_length=1)
-    timeout_seconds: Optional[int] = Field(None, ge=1, le=300)
+    timeout_seconds: Optional[int] = Field(default=None, ge=1, le=300)
 
     @model_validator(mode="after")
     def normalize_and_validate(self) -> "PeriodicLifecycleHook":
@@ -705,7 +742,7 @@ class ActivityProbe(BaseModel):
     port: int = Field(..., ge=1, le=65535)
     path: str = Field(..., min_length=1, max_length=512)
     timeout_seconds: Optional[int] = Field(
-        None,
+        default=None,
         ge=PROBE_TIMEOUT_MIN_SECONDS,
         le=PROBE_TIMEOUT_MAX_SECONDS,
     )
@@ -736,23 +773,23 @@ class IdlePolicy(BaseModel):
     """
 
     idle_timeout_seconds: Optional[int] = Field(
-        None,
+        default=None,
         ge=IDLE_TIMEOUT_MIN_SECONDS,
         le=IDLE_TIMEOUT_MAX_SECONDS,
         description="Idle threshold X in seconds. Absent means a wake-only policy.",
     )
     on_idle: Optional[Literal["pause"]] = Field(
-        None,
+        default=None,
         description="Action taken at the idle threshold; only 'pause' exists today.",
     )
     wake_on_access: bool = Field(
-        True,
+        default=True,
         description=(
             "Whether traffic may wake the sandbox from Paused. False keeps "
             "today's manual-resume-only behavior."
         ),
     )
-    active_probe: Optional[ActivityProbe] = Field(None)
+    active_probe: Optional[ActivityProbe] = Field(default=None)
 
     @model_validator(mode="after")
     def validate_pairing(self) -> "IdlePolicy":
@@ -810,14 +847,14 @@ class SandboxLifecycle(BaseModel):
     control-plane state and never reach it.
     """
 
-    pre_start: Optional[LifecycleHook] = Field(None)
+    pre_start: Optional[LifecycleHook] = Field(default=None)
     periodic: Optional[List[PeriodicLifecycleHook]] = None
     idle_policy: Optional[IdlePolicy] = Field(
-        None,
+        default=None,
         description="Auto-pause and wake-on-access behavior (fast-sandbox backend only).",
     )
     renewal_policy: Optional[RenewalPolicy] = Field(
-        None,
+        default=None,
         description=(
             "Renew-on-access behavior (OSEP-0009); control-plane state. "
             "Supersedes the deprecated access.renew.extend.seconds extensions key."
@@ -889,14 +926,14 @@ class PVC(BaseModel):
     )
 
     create_if_not_exists: bool = Field(
-        True,
+        default=True,
         description=(
             "When true, the volume is automatically created if it does not exist. "
             "When false, referencing a non-existent volume fails with an error."
         ),
     )
     delete_on_sandbox_termination: bool = Field(
-        False,
+        default=False,
         description=(
             "When true, the volume is removed when the sandbox is "
             "deleted. Only applies to volumes that were created by the server "
@@ -909,14 +946,14 @@ class PVC(BaseModel):
     # Provisioning hints — used only when auto-creating a new volume.
     # Ignored if the volume already exists on the platform.
     storage_class: Optional[str] = Field(
-        None,
+        default=None,
         description=(
             "Kubernetes StorageClass name for auto-created PVCs. "
             "None means use the cluster default. Ignored for Docker volumes."
         ),
     )
     storage: Optional[str] = Field(
-        None,
+        default=None,
         description=(
             "Storage capacity request for auto-created PVCs (e.g. '1Gi', '10Gi'). "
             "Defaults to server-side configured value when omitted. "
@@ -925,7 +962,7 @@ class PVC(BaseModel):
         pattern=r"^\d+(\.\d+)?(Ki|Mi|Gi|Ti|Pi|Ei)?$",
     )
     access_modes: Optional[List[str]] = Field(
-        None,
+        default=None,
         description=(
             "Access modes for auto-created PVCs (e.g. ['ReadWriteOnce']). "
             "Defaults to ['ReadWriteOnce'] when omitted. Ignored for Docker volumes."
@@ -961,11 +998,11 @@ class OSSFS(BaseModel):
         min_length=1,
     )
     version: Literal["1.0", "2.0"] = Field(
-        "2.0",
+        default="2.0",
         description="ossfs major version used by runtime mount integration.",
     )
     options: Optional[List[str]] = Field(
-        None,
+        default=None,
         description=(
             "Additional ossfs mount options. Runtime encodes options by version: "
             "1.0 => 'ossfs ... -o <option>', 2.0 => 'ossfs2 config line --<option>'. "
@@ -973,12 +1010,12 @@ class OSSFS(BaseModel):
         ),
     )
     access_key_id: Optional[str] = Field(
-        None,
+        default=None,
         description="OSS access key ID for inline credentials mode.",
         min_length=1,
     )
     access_key_secret: Optional[str] = Field(
-        None,
+        default=None,
         description="OSS access key secret for inline credentials mode.",
         min_length=1,
     )
@@ -1015,15 +1052,15 @@ class Volume(BaseModel):
         max_length=63,
     )
     host: Optional[Host] = Field(
-        None,
+        default=None,
         description="Host path bind mount backend.",
     )
     pvc: Optional[PVC] = Field(
-        None,
+        default=None,
         description="Platform-managed named volume backend (PVC in Kubernetes, named volume in Docker).",
     )
     ossfs: Optional[OSSFS] = Field(
-        None,
+        default=None,
         description="OSSFS mount backend.",
     )
     mount_path: str = Field(
@@ -1032,11 +1069,11 @@ class Volume(BaseModel):
         pattern=r"^/.*",
     )
     read_only: bool = Field(
-        False,
+        default=False,
         description="If true, the volume is mounted as read-only. Defaults to false (read-write).",
     )
     sub_path: Optional[str] = Field(
-        None,
+        default=None,
         description="Optional subdirectory under the backend path to mount.",
     )
 
@@ -1068,15 +1105,15 @@ class SandboxStatus(BaseModel):
         description="Current lifecycle state (Pending, Running, Pausing, Paused, Resuming, Stopping, Terminated, Failed)",
     )
     reason: Optional[str] = Field(
-        None,
+        default=None,
         description="Short machine-readable reason code for the current state",
     )
     message: Optional[str] = Field(
-        None,
+        default=None,
         description="Human-readable message describing the current state or reason for state transition",
     )
     last_transition_at: Optional[datetime] = Field(
-        None,
+        default=None,
         description="Timestamp of the last state transition",
     )
 
@@ -1102,15 +1139,15 @@ class CreateSandboxRequest(BaseModel):
     _resolved_snapshot_artifact_digest: Optional[str] = PrivateAttr(default=None)
 
     image: Optional[ImageSpec] = Field(
-        None,
+        default=None,
         description="Container image specification for the sandbox",
     )
     snapshot_id: Optional[str] = Field(
-        None,
+        default=None,
         description="Snapshot identifier to restore from",
     )
     platform: Optional[PlatformSpec] = Field(
-        None,
+        default=None,
         description=(
             "Optional platform constraint for sandbox scheduling/runtime selection. "
             "If omitted, runtime default behavior applies (runtime-specific and not a fixed "
@@ -1119,7 +1156,7 @@ class CreateSandboxRequest(BaseModel):
         ),
     )
     timeout: Optional[int] = Field(
-        None,
+        default=None,
         ge=60,
         description=(
             "Sandbox timeout in seconds (minimum 60). "
@@ -1130,11 +1167,11 @@ class CreateSandboxRequest(BaseModel):
         ),
     )
     resource_limits: Optional[ResourceLimits] = Field(
-        None,
+        default=None,
         description="Runtime resource constraints (hard caps) for the sandbox instance. Optional when poolRef is provided.",
     )
     resource_requests: Optional[ResourceRequests] = Field(
-        None,
+        default=None,
         description=(
             "Resource reservations (guaranteed minimums) for the sandbox instance. "
             "When provided, used as Kubernetes resource requests, enabling Burstable QoS. "
@@ -1143,29 +1180,29 @@ class CreateSandboxRequest(BaseModel):
         ),
     )
     env: Optional[Dict[str, Optional[str]]] = Field(
-        None,
+        default=None,
         description="Environment variables to inject into the sandbox runtime",
     )
     metadata: Optional[Dict[str, str]] = Field(
-        None,
+        default=None,
         description="Custom key-value metadata for management, filtering, and tagging",
     )
     lifecycle: Optional[SandboxLifecycle] = Field(
-        None,
+        default=None,
         description="Optional declarative lifecycle hooks executed by execd.",
     )
     entrypoint: Optional[List[str]] = Field(
-        None,
+        default=None,
         min_length=1,
         description=(
             "The command to execute as the sandbox's entry process. "
             "Required when image is provided. Optional when snapshotId is provided; "
             'the server defaults to ["tail", "-f", "/dev/null"] when omitted.'
         ),
-        example=["python", "/app/main.py"],
+        json_schema_extra={"example": ["python", "/app/main.py"]},
     )
     network_policy: Optional[NetworkPolicy] = Field(
-        None,
+        default=None,
         description=(
             "Optional outbound network policy. Shape matches the egress sidecar /policy endpoint. "
             "Empty/omitted means allow-all until updated. Not supported together with "
@@ -1173,14 +1210,14 @@ class CreateSandboxRequest(BaseModel):
         ),
     )
     credential_proxy: Optional[CredentialProxyConfig] = Field(
-        None,
+        default=None,
         description=(
             "Optional Credential Vault proxy startup settings. Set enabled=true to "
             "enable transparent MITM support for credential injection."
         ),
     )
     secure_access: bool = Field(
-        False,
+        default=False,
         description=(
             "Opts the sandbox into secured access for endpoint access. "
             "Currently supported only for Kubernetes sandboxes exposed through ingress gateway mode. "
@@ -1188,27 +1225,28 @@ class CreateSandboxRequest(BaseModel):
         ),
     )
     volumes: Optional[List[Volume]] = Field(
-        None,
+        default=None,
         description=(
             "Storage mounts for the sandbox. Each volume entry specifies a named backend-specific "
             "storage source and common mount settings. Exactly one backend type must be specified per volume entry."
         ),
     )
     extensions: Optional[Dict[str, str]] = Field(
-        None,
+        default=None,
         description="Opaque container for provider-specific or transient parameters not covered by the core API",
     )
     template_id: Optional[str] = Field(
-        None,
+        default=None,
         min_length=1,
         description=(
             "Fsb template to create the sandbox from. Mutually "
             "exclusive with image and snapshotId; in template mode the workload "
             "shape is fixed by the template's golden image, so entrypoint, env, "
-            "resourceLimits, resourceRequests, volumes, platform, credentialProxy, "
-            "secureAccess and lifecycle hooks are rejected. lifecycle.idlePolicy "
-            "is allowed (control-plane state, not workload shape). timeout is "
-            "required."
+            "resourceLimits, resourceRequests, volumes, platform, "
+            "secureAccess and lifecycle hooks are rejected. credentialProxy is "
+            "accepted and ignored at create time (configured post-create via the "
+            "Credential Vault API). lifecycle.idlePolicy is allowed (control-plane "
+            "state, not workload shape). timeout is required."
         ),
     )
 
@@ -1222,7 +1260,8 @@ class CreateSandboxRequest(BaseModel):
 
         # Template mode (fsb): workload-shaping fields are rejected, not
         # ignored; idlePolicy is control-plane state, so a hooks-free
-        # lifecycle may carry it.
+        # lifecycle may carry it. credentialProxy is accepted and ignored at
+        # create time per OSEP-0022.
         if self.template_id is not None and self.template_id.strip():
             conflicts = {
                 "image": self.image is not None,
@@ -1233,7 +1272,6 @@ class CreateSandboxRequest(BaseModel):
                 "resourceRequests": self.resource_requests is not None,
                 "volumes": self.volumes is not None,
                 "platform": self.platform is not None,
-                "credentialProxy": self.credential_proxy is not None,
                 "secureAccess": self.secure_access,
                 "lifecycle": self.lifecycle is not None and self.lifecycle.has_hooks,
             }
@@ -1326,24 +1364,24 @@ class CreateSandboxResponse(BaseModel):
     """
     id: str = Field(..., description="Unique sandbox identifier")
     status: SandboxStatus = Field(..., description="Current lifecycle status and detailed state information")
-    metadata: Optional[Dict[str, str]] = Field(None, description="Custom metadata from creation request")
+    metadata: Optional[Dict[str, str]] = Field(default=None, description="Custom metadata from creation request")
     extensions: Optional[Dict[str, str]] = Field(
-        None,
+        default=None,
         description="Opaque extension data restored from provider-specific storage",
     )
     platform: Optional[PlatformSpec] = Field(
-        None,
+        default=None,
         description=(
             "Platform constraint echoed from request or workload template. "
             "Null when no scheduling constraint is provided."
         ),
     )
     expires_at: Optional[datetime] = Field(
-        None,
+        default=None,
         description="Timestamp when sandbox will auto-terminate. Null when manual cleanup is enabled.",
     )
     created_at: datetime = Field(...,  description="Sandbox creation timestamp")
-    entrypoint: List[str] = Field(description="Sandbox entrypoint, or an empty list when the command is not reported")
+    entrypoint: List[str] = Field(..., description="Sandbox entrypoint, or an empty list when the command is not reported")
 
     model_config = ConfigDict(
         alias_generator=to_camel,
@@ -1353,9 +1391,9 @@ class CreateSandboxResponse(BaseModel):
 
 class AllocationSummary(BaseModel):
     """Current runtime-confirmed pool allocation summary."""
-    mode: Literal["pool"] = Field("pool", description="Allocation mode.")
+    mode: Literal["pool"] = Field(default="pool", description="Allocation mode.")
     pool_ref: str = Field(...,  description="Concrete pool reference currently allocated.")
-    state: Literal["allocated"] = Field("allocated", description="Current confirmed allocation state.")
+    state: Literal["allocated"] = Field(default="allocated", description="Current confirmed allocation state.")
 
     model_config = ConfigDict(
         alias_generator=to_camel,
@@ -1371,35 +1409,35 @@ class Sandbox(BaseModel):
     This is the complete representation of the sandbox resource.
     """
     id: str = Field(..., description="Unique sandbox identifier")
-    image: Optional[ImageSpec] = Field(None, description="Container image specification used to provision this sandbox")
+    image: Optional[ImageSpec] = Field(default=None, description="Container image specification used to provision this sandbox")
     snapshot_id: Optional[str] = Field(
-        None,
+        default=None,
         description="Snapshot identifier used to restore this sandbox",
     )
     platform: Optional[PlatformSpec] = Field(
-        None,
+        default=None,
         description=(
             "Platform constraint echoed from request or workload template. "
             "Null when no scheduling constraint is provided."
         ),
     )
     status: SandboxStatus = Field(..., description="Current lifecycle status and detailed state information")
-    metadata: Optional[Dict[str, str]] = Field(None, description="Custom metadata from creation request")
+    metadata: Optional[Dict[str, str]] = Field(default=None, description="Custom metadata from creation request")
     extensions: Optional[Dict[str, str]] = Field(
-        None,
+        default=None,
         description="Opaque extension data restored from provider-specific storage",
     )
     allocation: Optional[AllocationSummary] = Field(
-        None,
+        default=None,
         description=(
             "Current runtime-confirmed pool allocation summary. Omitted unless the runtime confirms "
             "an active pool allocation; it is not a request echo, allocation history, readiness signal, "
             "or Kubernetes introspection result."
         ),
     )
-    entrypoint: Optional[List[str]] = Field(None, description="The command to execute as the sandbox's entry process")
+    entrypoint: Optional[List[str]] = Field(default=None, description="The command to execute as the sandbox's entry process")
     expires_at: Optional[datetime] = Field(
-        None,
+        default=None,
         description="Timestamp when sandbox will auto-terminate. Null when manual cleanup is enabled.",
     )
     created_at: datetime = Field(...,  description="Sandbox creation timestamp")
@@ -1424,15 +1462,15 @@ class SnapshotStatus(BaseModel):
         description="Current snapshot lifecycle state (Creating, Deleting, Ready, Failed)",
     )
     reason: Optional[str] = Field(
-        None,
+        default=None,
         description="Short machine-readable reason code for the current state",
     )
     message: Optional[str] = Field(
-        None,
+        default=None,
         description="Human-readable message describing the current state or failure reason",
     )
     last_transition_at: Optional[datetime] = Field(
-        None,
+        default=None,
         description="Timestamp of the last state transition",
     )
 
@@ -1447,12 +1485,12 @@ class CreateSnapshotRequest(BaseModel):
     Request to create a snapshot from a sandbox.
     """
     name: Optional[str] = Field(
-        None,
+        default=None,
         min_length=1,
         description="Optional human-readable snapshot name",
     )
     mode: Optional[Literal["full", "rootfsOnly"]] = Field(
-        None,
+        default=None,
         description=(
             "What the snapshot persists. 'full' (default) is the most "
             "complete capture the runtime supports: on the fast-sandbox "
@@ -1484,11 +1522,11 @@ class Snapshot(BaseModel):
         description="Source sandbox identifier used to create this snapshot",
     )
     name: Optional[str] = Field(
-        None,
+        default=None,
         description="Optional human-readable snapshot name",
     )
     mode: Literal["full", "rootfsOnly"] = Field(
-        "full",
+        default="full",
         description=(
             "Artifact class of the snapshot: 'full' is the runtime's most "
             "complete capture (memory and process state on fast-sandbox; "
@@ -1517,15 +1555,15 @@ class SnapshotFilter(BaseModel):
     Filtering criteria for listing snapshots.
     """
     sandbox_id: Optional[str] = Field(
-        None,
+        default=None,
         description="Filter snapshots by source sandbox identifier",
     )
     name: Optional[str] = Field(
-        None,
+        default=None,
         description="Filter snapshots by exact snapshot name",
     )
     state: Optional[List[str]] = Field(
-        None,
+        default=None,
         min_length=1,
         description="Filter by snapshot lifecycle state (status.state) - supports OR logic",
     )
@@ -1533,6 +1571,7 @@ class SnapshotFilter(BaseModel):
     model_config = ConfigDict(
         alias_generator=to_camel,
         populate_by_name=True,
+        extra="forbid",
     )
 
 
@@ -1544,7 +1583,11 @@ class ListSnapshotsRequest(BaseModel):
         default_factory=SnapshotFilter,
         description="Filtering criteria (all conditions combined with AND logic)",
     )
-    pagination: Optional["PaginationRequest"] = Field(None, description="Pagination parameters")
+    pagination: Optional["PaginationRequest"] = Field(default=None, description="Pagination parameters")
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
 
 
 class ListSnapshotsResponse(BaseModel):
@@ -1561,13 +1604,17 @@ class SandboxFilter(BaseModel):
     Filtering criteria for listing sandboxes.
     """
     state: Optional[List[str]] = Field(
-        None,
+        default=None,
         min_length=1,
         description="Filter by lifecycle state (status.state) - supports OR logic",
     )
     metadata: Optional[Dict[str, str]] = Field(
-        None,
+        default=None,
         description="Filter by metadata key-value pairs (AND logic)",
+    )
+
+    model_config = ConfigDict(
+        extra="forbid",
     )
 
 
@@ -1575,9 +1622,9 @@ class PaginationRequest(BaseModel):
     """
     Pagination parameters for list requests.
     """
-    page: int = Field(1, ge=1, description="Page number")
+    page: int = Field(default=1, ge=1, description="Page number")
     page_size: int = Field(
-        20,
+        default=20,
         ge=1,
         le=200,
         description="Number of items per page",
@@ -1586,6 +1633,7 @@ class PaginationRequest(BaseModel):
     model_config = ConfigDict(
         alias_generator=to_camel,
         populate_by_name=True,
+        extra="forbid",
     )
 
 
@@ -1597,7 +1645,11 @@ class ListSandboxesRequest(BaseModel):
         default_factory=SandboxFilter,
         description="Filtering criteria (all conditions combined with AND logic)",
     )
-    pagination: Optional[PaginationRequest] = Field(None, description="Pagination parameters")
+    pagination: Optional[PaginationRequest] = Field(default=None, description="Pagination parameters")
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
 
 
 class PaginationInfo(BaseModel):
@@ -1833,11 +1885,11 @@ class PoolResponse(BaseModel):
         description="Capacity configuration of the pool.",
     )
     status: Optional[PoolStatus] = Field(
-        None,
+        default=None,
         description="Observed runtime state of the pool. May be absent if not yet reconciled.",
     )
     created_at: Optional[datetime] = Field(
-        None,
+        default=None,
         description="Pool creation timestamp.",
     )
 
@@ -1860,14 +1912,14 @@ class FsbTemplateReadiness(BaseModel):
     Build-side readiness gate for a fsb template.
     """
     probe: Optional[str] = Field(
-        None,
+        default=None,
         description=(
             "Readiness probe checked first during the golden-image build; "
             "e.g. 'tcp://127.0.0.1:44772' or 'cmd://<command>'."
         ),
     )
     warmup_seconds: Optional[int] = Field(
-        None,
+        default=None,
         ge=0,
         description="Fallback warmup window in seconds (default 60).",
     )
@@ -1875,6 +1927,7 @@ class FsbTemplateReadiness(BaseModel):
     model_config = ConfigDict(
         alias_generator=to_camel,
         populate_by_name=True,
+        extra="forbid",
     )
 
 
@@ -1893,7 +1946,7 @@ class CreateFsbTemplateRequest(BaseModel):
         description="Source OCI image reference the golden image is built from",
     )
     resource_limits: Optional[FsbTemplateResourceLimits] = Field(
-        None,
+        default=None,
         description=(
             "Guest machine sizing: cpu -> guest vCPUs, memory -> guest memory, "
             "disk -> logical size of the guest rootfs. The artifact set is "
@@ -1905,12 +1958,12 @@ class CreateFsbTemplateRequest(BaseModel):
         ),
     )
     entrypoint: Optional[List[str]] = Field(
-        None,
+        default=None,
         min_length=1,
         description="Guest business command (argv); empty defaults to ['tail', '-f', '/dev/null'].",
     )
     env: Optional[Dict[str, str]] = Field(
-        None,
+        default=None,
         description=(
             "Environment variables baked into the golden image (injected as "
             "/etc/sandbox-init.env in the guest; literal values only). The "
@@ -1921,11 +1974,11 @@ class CreateFsbTemplateRequest(BaseModel):
         ),
     )
     metadata: Optional[Dict[str, str]] = Field(
-        None,
+        default=None,
         description="Custom key-value metadata for management, filtering, and tagging",
     )
     readiness: Optional[FsbTemplateReadiness] = Field(
-        None,
+        default=None,
         description="Optional build-side readiness gate",
     )
     publish: str = Field(
@@ -1938,7 +1991,7 @@ class CreateFsbTemplateRequest(BaseModel):
         ),
     )
     format: Literal["native", "overlaybd"] = Field(
-        "overlaybd",
+        default="overlaybd",
         description="Storage encoding of the produced snapshot set",
     )
 
@@ -1958,7 +2011,7 @@ class FsbTemplateStatus(BaseModel):
         description="Build lifecycle phase",
     )
     manifest_ref: Optional[str] = Field(
-        None,
+        default=None,
         description=(
             "Published artifact reference — oci://...@sha256 for "
             "format=overlaybd, s3://.../manifest.json for native; present "
@@ -1966,7 +2019,7 @@ class FsbTemplateStatus(BaseModel):
         ),
     )
     message: Optional[str] = Field(
-        None,
+        default=None,
         description="Failure reason when phase is Failed",
     )
 
@@ -1981,15 +2034,15 @@ class FsbTemplate(BaseModel):
     A fsb template: a golden image whose build is declared and executed
     by fast-sandbox.
     """
-    template_id: str = Field(...,  description="Server-generated template ID (tpl_<uuid>)")
+    template_id: str = Field(...,  description="Server-generated template ID (tpl-<uuid>)")
     image: str = Field(..., description="Source OCI image reference")
-    resource_limits: Optional[FsbTemplateResourceLimits] = Field(None)
-    entrypoint: Optional[List[str]] = Field(None, description="Guest business command (argv)")
+    resource_limits: Optional[FsbTemplateResourceLimits] = Field(default=None)
+    entrypoint: Optional[List[str]] = Field(default=None, description="Guest business command (argv)")
     env: Optional[Dict[str, str]] = Field(
-        None, description="Environment variables baked into the golden image"
+        default=None, description="Environment variables baked into the golden image"
     )
-    metadata: Optional[Dict[str, str]] = Field(None, description="Custom metadata from the creation request")
-    readiness: Optional[FsbTemplateReadiness] = Field(None, description="Build-side readiness gate")
+    metadata: Optional[Dict[str, str]] = Field(default=None, description="Custom metadata from the creation request")
+    readiness: Optional[FsbTemplateReadiness] = Field(default=None, description="Build-side readiness gate")
     publish: str = Field(
         ...,
         description=(

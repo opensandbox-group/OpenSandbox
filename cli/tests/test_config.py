@@ -134,6 +134,49 @@ class TestResolveConfig:
         assert result["domain"] == "12345"
         assert result["default_timeout"] == "300"
 
+    def test_protocol_is_normalized_and_validated(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cfg = tmp_path / "config.toml"
+        cfg.write_text('[connection]\nprotocol = "HTTPS"\n')
+        assert resolve_config(config_path=cfg)["protocol"] == "https"
+
+        monkeypatch.setenv("OPEN_SANDBOX_PROTOCOL", "ftp")
+        with pytest.raises(click.ClickException, match="Protocol must be 'http' or 'https'"):
+            resolve_config(config_path=cfg)
+
+    def test_default_config_path_follows_runtime_home(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        written = init_config_file()
+        assert written == tmp_path / ".opensandbox" / "config.toml"
+        written.write_text('[connection]\ndomain = "home.host"\n', encoding="utf-8")
+        assert load_config_file()["connection"]["domain"] == "home.host"
+
+    @pytest.mark.parametrize(
+        ("var_name", "raw", "match"),
+        [
+            ("OPEN_SANDBOX_REQUEST_TIMEOUT", "abc", "positive whole number"),
+            ("OPEN_SANDBOX_REQUEST_TIMEOUT", "0", "positive number of seconds"),
+            ("OPEN_SANDBOX_USE_SERVER_PROXY", "maybe", "must be a boolean"),
+        ],
+    )
+    def test_invalid_env_vars_fail_loudly(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        var_name: str,
+        raw: str,
+        match: str,
+    ) -> None:
+        cfg = tmp_path / "empty.toml"
+        cfg.write_text("", encoding="utf-8")
+        monkeypatch.setenv(var_name, raw)
+        with pytest.raises(click.ClickException, match=match):
+            resolve_config(config_path=cfg)
+
 
 class TestInitConfigFile:
     def test_creates_default_config(self, tmp_path: Path) -> None:

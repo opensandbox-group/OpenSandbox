@@ -342,7 +342,8 @@ class CodeInterpreter internal constructor(
          *
          * @param skipHealthCheck Whether to skip the readiness check
          */
-        fun skipHealthCheck(skipHealthCheck: Boolean): Builder {
+        @JvmOverloads
+        fun skipHealthCheck(skipHealthCheck: Boolean = true): Builder {
             this.skipHealthCheck = skipHealthCheck
             return this
         }

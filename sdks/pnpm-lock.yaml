@@ -42,7 +42,7 @@ importers:
   code-interpreter/javascript:
     dependencies:
       '@alibaba-group/opensandbox':
-        specifier: workspace:^
+        specifier: workspace:~
         version: link:../../sandbox/javascript
     devDependencies:
       '@eslint/js':
@@ -51,6 +51,9 @@ importers:
       eslint:
         specifier: ^9.39.4
         version: 9.39.4
+      globals:
+        specifier: ^17.0.0
+        version: 17.0.0
       tsup:
         specifier: ^8.5.1
         version: 8.5.1(typescript@5.9.3)
@@ -69,9 +72,6 @@ importers:
       jose:
         specifier: ^5.10.0
         version: 5.10.0
-      lru-cache:
-        specifier: ^10.4.3
-        version: 10.4.3
       openapi-fetch:
         specifier: ^0.14.1
         version: 0.14.1
@@ -879,9 +879,6 @@ packages:
 
   lodash.merge@4.6.2:
     resolution: {integrity: sha512-0KpjqXRVvrYyCsX1swR/XTK0va6VQkQM6MNo7PqW77ByjAhoARA8EfrP1N4+KlKj8YS0ZUCtRT/YUuhyYDujIQ==}
-
-  lru-cache@10.4.3:
-    resolution: {integrity: sha512-JNAzZcXrCt42VGLuYz0zfAzDfAvJWW6AfYlDBQyDV5DClI2m5sAmK+OIO7s59XfsRsWHp02jAJrRadPRGTt6SQ==}
 
   magic-string@0.30.21:
     resolution: {integrity: sha512-vd2F4YUyEXKGcLHoq+TEyCjxueSeHnFxyyjNp80yg0XV4vUhnDer/lvvlqM/arB5bXQN5K2/3oinyCRyx8T2CQ==}
@@ -1822,8 +1819,6 @@ snapshots:
       p-locate: 5.0.0
 
   lodash.merge@4.6.2: {}
-
-  lru-cache@10.4.3: {}
 
   magic-string@0.30.21:
     dependencies:

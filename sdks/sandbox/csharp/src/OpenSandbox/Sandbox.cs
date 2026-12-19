@@ -410,7 +410,7 @@ public sealed class Sandbox : IAsyncDisposable
                 connectionConfig.UseServerProxy,
                 token), interval).ConfigureAwait(false);
             var execdBaseUrl = $"{protocol}://{endpoint.EndpointAddress}";
-            var execdHeaders = MergeHeaders(connectionConfig.Headers, endpoint.Headers);
+            var execdHeaders = DefaultAdapterFactory.BuildDataPlaneHeaders(connectionConfig, endpoint.Headers);
 
             var execdStack = factory.CreateExecdStack(new CreateExecdStackOptions
             {
@@ -454,7 +454,7 @@ public sealed class Sandbox : IAsyncDisposable
                     connectionConfig.UseServerProxy,
                     token), interval).ConfigureAwait(false);
                 var egressBaseUrl = $"{protocol}://{egressEndpoint.EndpointAddress}";
-                var egressHeaders = MergeHeaders(connectionConfig.Headers, egressEndpoint.Headers);
+                var egressHeaders = DefaultAdapterFactory.BuildDataPlaneHeaders(connectionConfig, egressEndpoint.Headers);
 
                 var egressStack = factory.CreateEgressStack(new CreateEgressStackOptions
                 {
@@ -548,6 +548,10 @@ public sealed class Sandbox : IAsyncDisposable
         SandboxConnectOptions options,
         CancellationToken cancellationToken = default)
     {
+        if (options == null || string.IsNullOrWhiteSpace(options.SandboxId))
+        {
+            throw new InvalidArgumentException("SandboxId must be specified.");
+        }
         var connectionConfig = options.ConnectionConfig ?? new ConnectionConfig();
         var loggerFactory = options.Diagnostics?.LoggerFactory ?? NullLoggerFactory.Instance;
         var logger = loggerFactory.CreateLogger("OpenSandbox.Sandbox");
@@ -588,7 +592,7 @@ public sealed class Sandbox : IAsyncDisposable
                 token), interval).ConfigureAwait(false);
             var protocol = connectionConfig.Protocol == ConnectionProtocol.Https ? "https" : "http";
             var execdBaseUrl = $"{protocol}://{endpoint.EndpointAddress}";
-            var execdHeaders = MergeHeaders(connectionConfig.Headers, endpoint.Headers);
+            var execdHeaders = DefaultAdapterFactory.BuildDataPlaneHeaders(connectionConfig, endpoint.Headers);
 
             var execdStack = adapterFactory.CreateExecdStack(new CreateExecdStackOptions
             {
@@ -629,7 +633,7 @@ public sealed class Sandbox : IAsyncDisposable
                     connectionConfig.UseServerProxy,
                     token), interval).ConfigureAwait(false);
                 var egressBaseUrl = $"{protocol}://{egressEndpoint.EndpointAddress}";
-                var egressHeaders = MergeHeaders(connectionConfig.Headers, egressEndpoint.Headers);
+                var egressHeaders = DefaultAdapterFactory.BuildDataPlaneHeaders(connectionConfig, egressEndpoint.Headers);
 
                 var egressStack = adapterFactory.CreateEgressStack(new CreateEgressStackOptions
                 {
@@ -689,6 +693,10 @@ public sealed class Sandbox : IAsyncDisposable
         SandboxConnectOptions options,
         CancellationToken cancellationToken = default)
     {
+        if (options == null || string.IsNullOrWhiteSpace(options.SandboxId))
+        {
+            throw new InvalidArgumentException("SandboxId must be specified.");
+        }
         var connectionConfig = options.ConnectionConfig ?? new ConnectionConfig();
         var loggerFactory = options.Diagnostics?.LoggerFactory ?? NullLoggerFactory.Instance;
         var logger = loggerFactory.CreateLogger("OpenSandbox.Sandbox");
@@ -707,7 +715,7 @@ public sealed class Sandbox : IAsyncDisposable
                 LoggerFactory = loggerFactory
             });
 
-            await lifecycleStack.Sandboxes.ResumeSandboxAsync(options.SandboxId, cancellationToken).ConfigureAwait(false);
+            await lifecycleStack.Sandboxes.ResumeWithLifetimeAsync(options.SandboxId, options.TimeoutSeconds, cancellationToken).ConfigureAwait(false);
             return await ConnectAsync(options, cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -802,7 +810,7 @@ public sealed class Sandbox : IAsyncDisposable
         SandboxResumeOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        await _sandboxes.ResumeSandboxAsync(Id, cancellationToken).ConfigureAwait(false);
+        await _sandboxes.ResumeWithLifetimeAsync(Id, options?.TimeoutSeconds, cancellationToken).ConfigureAwait(false);
 
         return await ConnectAsync(new SandboxConnectOptions
         {

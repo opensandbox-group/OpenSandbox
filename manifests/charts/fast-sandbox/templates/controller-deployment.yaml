@@ -45,6 +45,9 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      {{- if ne .Values.controller.terminationGracePeriodSeconds nil }}
+      terminationGracePeriodSeconds: {{ .Values.controller.terminationGracePeriodSeconds }}
+      {{- end }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -176,18 +179,4 @@ spec:
         configMap:
           name: fast-sandbox-builder-pod-template
           optional: true
----
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata:
-  name: fast-sandbox-controller
-  namespace: {{ include "fast-sandbox.namespace" . }}
-  labels:
-    {{- include "fast-sandbox.labels" . | nindent 4 }}
-    app.kubernetes.io/component: controller
-spec:
-  minAvailable: 1
-  selector:
-    matchLabels:
-      {{- include "fast-sandbox.controllerSelectorLabels" . | nindent 6 }}
 {{- end }}

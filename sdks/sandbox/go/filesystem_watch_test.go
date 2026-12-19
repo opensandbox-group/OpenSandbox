@@ -68,6 +68,7 @@ func TestWatchFiles_DeliversEvents(t *testing.T) {
 		`{"type":"overflow","timestamp":8}`,
 		`{"type":"remove","path":"/workspace/a","is_dir":true,"timestamp":9}`,
 		`{"type":"future","path":"/workspace/x","timestamp":10}`,
+		`{"type":"remove","path":"/workspace","is_dir":true,"timestamp":11}`,
 	)
 
 	got, err := collectWatch(t, client, WatchOptions{})
@@ -82,6 +83,7 @@ func TestWatchFiles_DeliversEvents(t *testing.T) {
 		{Type: FilesystemEventOverflow, Timestamp: 8},
 		{Type: FilesystemEventRemove, Path: "/workspace/a", IsDir: true, Timestamp: 9},
 		{Type: "future", Path: "/workspace/x", Timestamp: 10},
+		{Type: FilesystemEventRemove, Path: "/workspace", IsDir: true, Timestamp: 11},
 	}, got)
 }
 
@@ -102,7 +104,7 @@ func TestWatchFiles_SendsOptions(t *testing.T) {
 			var query url.Values
 			client := serveWatchEvents(t, &query, `{"type":"init","path":"/workspace","timestamp":1}`)
 			_, err := collectWatch(t, client, tc.opts)
-			require.NoError(t, err)
+			require.ErrorIs(t, err, ErrWatchInterrupted)
 			require.Equal(t, tc.want, query)
 		})
 	}
@@ -162,14 +164,128 @@ func TestWatchFiles_EndsWithTheContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	err := client.WatchFiles(ctx, "/workspace", WatchOptions{}, func(event FilesystemEvent) error {
 		if event.Type == FilesystemEventInit {
-			cancel()
+			// Cancel while the next read is waiting on the connection.
+			time.AfterFunc(50*time.Millisecond, cancel)
 		}
 		return nil
 	})
 	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, !errors.Is(err, ErrWatchInterrupted), err.Error())
 	select {
 	case <-released:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the connection was not released")
 	}
+}
+
+func TestWatchFiles_ReturnsNilWhenTheWatchedDirectoryGoes(t *testing.T) {
+	for _, end := range []string{
+		`{"type":"remove","path":"/workspace","is_dir":true,"timestamp":2}`,
+		`{"type":"rename","path":"/workspace","is_dir":true,"timestamp":2}`,
+	} {
+		client := serveWatchEvents(t, nil, `{"type":"init","path":"/workspace","timestamp":1}`, end)
+		_, err := collectWatch(t, client, WatchOptions{})
+		require.NoError(t, err)
+	}
+}
+
+// Only execd ends a watch on its own with nothing to say: a stream that
+// stops otherwise was cut off, and the directory may still be changing.
+func TestWatchFiles_ReportsAStreamThatWasCutOff(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		events []string
+	}{
+		{name: "before init"},
+		{name: "after init", events: []string{`{"type":"init","path":"/workspace","timestamp":1}`}},
+		{name: "after a child was removed", events: []string{
+			`{"type":"init","path":"/workspace","timestamp":1}`,
+			`{"type":"remove","path":"/workspace/a","timestamp":2}`,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := serveWatchEvents(t, nil, tc.events...)
+			_, err := collectWatch(t, client, WatchOptions{})
+			require.ErrorIs(t, err, ErrWatchInterrupted)
+		})
+	}
+}
+
+func TestWatchFiles_ReportsABrokenStreamAsInterrupted(t *testing.T) {
+	_, client := newExecdServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"type":"init","path":"/workspace","timestamp":1}` + "\n\n"))
+		w.(http.Flusher).Flush()
+		// Drop the connection mid-body, before the chunked response ends.
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		_ = conn.Close()
+	})
+
+	got, err := collectWatch(t, client, WatchOptions{})
+	require.ErrorIs(t, err, ErrWatchInterrupted)
+	require.ErrorIs(t, err, errSSERead)
+	require.Len(t, got, 1)
+}
+
+func TestWatchFiles_ReportsATruncatedEventAsInterrupted(t *testing.T) {
+	client := serveWatchEvents(t, nil,
+		`{"type":"init","path":"/workspace","timestamp":1}`,
+		`{"type":"create","path":"/work`,
+	)
+	_, err := collectWatch(t, client, WatchOptions{})
+	require.ErrorIs(t, err, ErrWatchInterrupted)
+}
+
+func TestWatchFiles_RemembersThatTheWatchedDirectoryWent(t *testing.T) {
+	client := serveWatchEvents(t, nil,
+		`{"type":"init","path":"/workspace","timestamp":1}`,
+		`{"type":"remove","path":"/workspace","is_dir":true,"timestamp":2}`,
+		`{"type":"remove","path":"/workspace/a","timestamp":3}`,
+	)
+	_, err := collectWatch(t, client, WatchOptions{})
+	require.NoError(t, err)
+}
+
+func TestWatchFiles_DoesNotTakeARemovalWithoutAPathForTheWatchedDirectory(t *testing.T) {
+	client := serveWatchEvents(t, nil,
+		`{"type":"init","timestamp":1}`,
+		`{"type":"remove","timestamp":2}`,
+	)
+	_, err := collectWatch(t, client, WatchOptions{})
+	require.ErrorIs(t, err, ErrWatchInterrupted)
+}
+
+func TestWatchFiles_EndsNormallyWhenTheStreamBreaksAfterTheWatchedDirectoryWent(t *testing.T) {
+	const initEvent = `{"type":"init","path":"/workspace","timestamp":1}`
+	const rootRemoved = `{"type":"remove","path":"/workspace","is_dir":true,"timestamp":2}`
+	t.Run("connection dropped", func(t *testing.T) {
+		_, client := newExecdServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(initEvent + "\n\n" + rootRemoved + "\n\n"))
+			w.(http.Flusher).Flush()
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			_ = conn.Close()
+		})
+
+		got, err := collectWatch(t, client, WatchOptions{})
+		require.NoError(t, err)
+		require.Len(t, got, 2)
+	})
+	t.Run("event cut short", func(t *testing.T) {
+		client := serveWatchEvents(t, nil, initEvent, rootRemoved, `{"type":"create","path":"/work`)
+
+		got, err := collectWatch(t, client, WatchOptions{})
+		require.NoError(t, err)
+		require.Len(t, got, 2)
+	})
 }

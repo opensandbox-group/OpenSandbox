@@ -42,11 +42,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 
-IMG="opensandbox/egress:local"
+IMG="${IMG:-opensandbox/egress:local}"
 containerName="egress-smoke-dns-upstream-blackhole"
 POLICY_PORT=18080
-# Overwritten each run; inspect locally after failure.
-EGRESS_LOG_FILE="${SCRIPT_DIR}/egress-smoke-dns-upstream-blackhole.egress.log"
+# Overwritten each run; inspect locally after failure (removed on clean pass).
+EGRESS_LOG_FILE="${TMPDIR:-/tmp}/egress-smoke-dns-upstream-blackhole.egress.log"
 
 # Local upstreams: distinct loopback IPs (whole 127/8 is local on lo).
 UPSTREAM_A="127.0.0.2"
@@ -91,8 +91,10 @@ run_dig() {
   info "${label}: NOERROR in ${qt} msec (${min_ms}-${max_ms})"
 }
 
-info "Building image ${IMG}"
-docker build -t "${IMG}" -f "${REPO_ROOT}/components/egress/Dockerfile" "${REPO_ROOT}"
+if [ "${SKIP_BUILD:-0}" != "1" ]; then
+  info "Building image ${IMG}"
+  docker build -t "${IMG}" -f "${REPO_ROOT}/components/egress/Dockerfile" "${REPO_ROOT}"
+fi
 
 info "Starting ${containerName} (local upstreams ${UPSTREAM_A}:${UPSTREAM_A_PORT}, ${UPSTREAM_B}:${UPSTREAM_B_PORT}, timeout=${UPSTREAM_TIMEOUT}s, probe=${PROBE_INTERVAL}s, A silent after ${SILENT_AFTER}s)"
 docker run -d --name "${containerName}" \

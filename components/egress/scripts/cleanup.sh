@@ -55,19 +55,17 @@ try() { "$@" 2>&1 | sed 's/^/  /' >&2; return 0; }
 remove_stale_iptables() {
   for cmd in iptables ip6tables; do
     command -v "$cmd" >/dev/null 2>&1 || continue
-    # Delete all nat/OUTPUT rules that redirect port 53 (DNS proxy).
+    # Delete all nat/OUTPUT rules produced by DNS redirect or mitmproxy
+    # transparent setup without using eval on untrusted rule text.
     "$cmd" -t nat -S OUTPUT 2>/dev/null \
-      | awk '/--dport 53/ {sub(/^-A/,"-D"); print}' \
+      | awk '!/[\047"]/ && ( \
+          (/--dport 53([[:space:]]|$)/ && /(-j REDIRECT|-j RETURN)/) || \
+          (/-m multiport --dports/ && /-j REDIRECT --to-ports/ && /--uid-owner/) || \
+          (/^-A OUTPUT -d 127\.0\.0\.0\/8 -p tcp (-m multiport --dports [0-9,:-]+ )?-j RETURN$/) || \
+          (/^-A OUTPUT -p tcp -m mark --mark 0x(8|10|20)(\/0xffffffff)? -j RETURN$/) \
+        ) {sub(/^-A/,"-D"); print}' \
       | while IFS= read -r rule; do
-          eval "$cmd -t nat $rule" 2>/dev/null || true
-        done
-    # Delete all nat/OUTPUT REDIRECT rules produced by the mitmproxy transparent
-    # setup. Port-agnostic: any multiport --dports list + REDIRECT --to-ports
-    # (with --uid-owner) matches, so custom EXTRA_PORTS lists get cleaned too.
-    "$cmd" -t nat -S OUTPUT 2>/dev/null \
-      | awk '/-m multiport --dports/ && /-j REDIRECT --to-ports/ && /--uid-owner/ {sub(/^-A/,"-D"); print}' \
-      | while IFS= read -r rule; do
-          eval "$cmd -t nat $rule" 2>/dev/null || true
+          (set -f; "$cmd" -t nat $rule) 2>/dev/null || true
         done
   done
   log "stale iptables rules removed (best-effort)"
@@ -98,7 +96,7 @@ kill_stray_mitmdump() {
 }
 
 main() {
-  log "starting (worker_exit_code=${WORKER_EXIT_CODE:-?} signal=${WORKER_SIGNAL:-?} attempt=${WORKER_ATTEMPT:-?})"
+  log "starting"
   remove_stale_dns_redirect_nft
   remove_stale_iptables
   kill_stray_mitmdump
@@ -106,7 +104,5 @@ main() {
   exit 0
 }
 
-# Trap unexpected interpreter errors so we still exit 0.
-trap 'log "cleanup hit shell error on line $LINENO; exiting 0 anyway"; exit 0' HUP INT TERM
 main "$@" || true
 exit 0

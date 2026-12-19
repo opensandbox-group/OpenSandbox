@@ -110,7 +110,7 @@ class Docker:
         try:
             result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise Failure(f"Docker command failed: {command[:3]}: {exc}") from exc
+            raise Failure(f"Docker command failed: {command[:3]}: {sanitize(str(exc))}") from None
         with (self.artifacts / "commands.jsonl").open("a") as stream:
             stream.write(json.dumps({
                 "command": [sanitize(arg) for arg in command],
@@ -1094,7 +1094,7 @@ def main(argv=None):
                 "required live vault RUN/PASS evidence is incomplete")
         success = True
     except (Failure, ValueError, KeyError) as exc:
-        print("Live vault image validation FAILED: " + str(exc), file=sys.stderr)
+        print("Live vault image validation FAILED: " + sanitize(str(exc)), file=sys.stderr)
     finally:
         cleanup_entries = list(runtime.cleanup_report) if runtime is not None else []
         if image_built and shutil.which("docker"):

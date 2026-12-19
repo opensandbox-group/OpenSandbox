@@ -563,12 +563,16 @@ export interface paths {
         /**
          * Delete a snapshot
          * @description Delete a persistent sandbox snapshot by id. Snapshots that are still
-         *     being created cannot be deleted.
+         *     being created, still publishing remote artifacts in the background, or
+         *     still referenced by active sandboxes or child snapshots cannot be
+         *     deleted (`409 Conflict`).
          *
-         *     For Kubernetes-backed snapshots, deletion removes OpenSandbox metadata
-         *     and Kubernetes coordination resources, but does not guarantee removal
-         *     of pushed OCI images from the configured registry. Use registry
-         *     retention or garbage collection policies for image lifecycle cleanup.
+         *     For Fast Sandbox OCI snapshots, deletion synchronously removes the
+         *     published OCI manifest pair once no active consumers remain. For
+         *     pod-based Kubernetes snapshots and native artifact stores, deletion
+         *     removes OpenSandbox metadata and Kubernetes coordination resources
+         *     while external registry or object-store retention policies govern
+         *     underlying layer cleanup.
          */
         delete: {
             parameters: {
@@ -1144,14 +1148,14 @@ export interface paths {
         /**
          * Create a fsb template
          * @description Declares a golden-image build executed by fast-sandbox.
-         *     Available on Kubernetes-backed runtimes (`kubernetes` and `fsb`);
+         *     Available on the Kubernetes runtime (`runtime.type = "kubernetes"` with FastPath configured);
          *     501 otherwise (e.g. the Docker runtime).
          *
          *     The build is asynchronous: the response carries `status.phase: Pending`;
          *     poll `GET /templates/{templateId}` until `Succeeded` (or `Failed` with
          *     `status.message`). Only `Succeeded` templates can back template-based
          *     sandbox creation. Kernel, execd and guest init are server-side build
-         *     inputs supplied from the `[fsb]` configuration, not client fields.
+         *     inputs supplied from the `[kubernetes]` configuration, not client fields.
          *
          *     Templates are tenant-private: every template is scoped to the
          *     requester's fast-sandbox namespace.
@@ -1168,7 +1172,7 @@ export interface paths {
             query?: never;
             header?: never;
             path: {
-                /** @description Template identifier (`tpl_<uuid>`) */
+                /** @description Template identifier (`tpl-<uuid>`) */
                 templateId: string;
             };
             cookie?: never;
@@ -2243,6 +2247,7 @@ export interface components {
             bodyDigest?: "sha256";
         };
         Credential: {
+            /** @description Non-blank credential name; must not contain control characters or `/`. */
             name: string;
             source: components["schemas"]["CredentialSource"];
         };
@@ -2277,6 +2282,7 @@ export interface components {
             endpoint?: string;
         };
         CredentialBinding: {
+            /** @description Non-blank binding name; must not contain control characters or `/`. */
             name: string;
             match: components["schemas"]["CredentialMatch"];
             auth: components["schemas"]["CredentialAuth"];
@@ -2515,7 +2521,7 @@ export interface components {
          *     The server persists the build intent, projects it onto a
          *     SandboxTemplate CRD, and reports the asynchronous build through the
          *     template status. Kernel, execd and guest init are server-side build
-         *     inputs supplied from the `[fsb]` configuration, not client fields.
+         *     inputs supplied from the `[kubernetes]` configuration, not client fields.
          */
         CreateFsbTemplateRequest: {
             /** @description Source OCI image reference the golden image is built from. */
@@ -2586,7 +2592,7 @@ export interface components {
          *     by fast-sandbox.
          */
         FsbTemplate: {
-            /** @description Server-generated template ID (`tpl_<uuid>`). */
+            /** @description Server-generated template ID (`tpl-<uuid>`). */
             templateId: string;
             /** @description Source OCI image reference. */
             image: string;
@@ -3452,7 +3458,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Template identifier (`tpl_<uuid>`) */
+                /** @description Template identifier (`tpl-<uuid>`) */
                 templateId: string;
             };
             cookie?: never;
@@ -3479,7 +3485,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Template identifier (`tpl_<uuid>`) */
+                /** @description Template identifier (`tpl-<uuid>`) */
                 templateId: string;
             };
             cookie?: never;

@@ -15,14 +15,17 @@
 package manager
 
 import (
+	"bytes"
 	"context"
 	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/klog/v2"
 
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/task-executor/config"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/task-executor/runtime"
@@ -224,6 +227,39 @@ func TestNewTaskManager(t *testing.T) {
 				t.Error("NewTaskManager() returned nil manager")
 			}
 		})
+	}
+}
+
+func TestTaskStartupTiming(t *testing.T) {
+	state := klog.CaptureState()
+	t.Cleanup(state.Restore)
+	var logs bytes.Buffer
+	klog.LogToStderr(false)
+	klog.SetOutput(&logs)
+	for _, direct := range []bool{true, false} {
+		logs.Reset()
+		cfg := &config.Config{DataDir: t.TempDir()}
+		taskStore, err := store.NewFileStore(cfg.DataDir)
+		require.NoError(t, err)
+		exec := newFakeExecutor()
+		mgr, err := NewTaskManager(cfg, taskStore, exec)
+		require.NoError(t, err)
+		ctx := context.Background()
+		task := &types.Task{Name: "example", Process: &api.Process{Command: []string{"echo", "private-argument"}}}
+		if direct {
+			_, err = mgr.Create(ctx, task)
+			require.NoError(t, err)
+		}
+		for range 2 {
+			_, err = mgr.Sync(ctx, []*types.Task{task})
+			require.NoError(t, err)
+		}
+		require.Equal(t, 1, exec.StartCount())
+		require.Equal(t, 1, strings.Count(logs.String(), "task startup"))
+		for _, field := range []string{"managerReceivedAt=", "beforePersist=", "persist=", "start=", "success=true"} {
+			require.Contains(t, logs.String(), field)
+		}
+		require.NotContains(t, logs.String(), "private-argument")
 	}
 }
 

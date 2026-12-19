@@ -445,15 +445,19 @@ export interface Volume extends Record<string, unknown> {
 }
 
 export type SandboxState =
+  | "Pending"
   | "Creating"
   | "Running"
   | "Pausing"
   | "Paused"
   | "Resuming"
+  | "Stopping"
+  | "Terminated"
+  | "Failed"
   | "Deleting"
   | "Deleted"
   | "Error"
-  | string;
+  | (string & {});
 
 export interface SandboxStatus extends Record<string, unknown> {
   state: SandboxState;

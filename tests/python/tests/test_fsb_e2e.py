@@ -719,6 +719,47 @@ class TestFsbE2E:
         finally:
             await _kill_and_wait_gone(manager, sandbox.id)
 
+    @pytest.mark.timeout(1200)
+    async def test_03b_resume_lifetime(
+        self, manager: SandboxManager, connection_config
+    ) -> None:
+        """A short resume lifetime replaces the create deadline and actually expires."""
+        sandbox = await Sandbox.create_from_template(
+            FSB_TEMPLATE_ID,
+            timeout=timedelta(hours=1),
+            ready_timeout=COLD_READY_TIMEOUT,
+            connection_config=connection_config,
+        )
+        try:
+            await sandbox.pause()
+            await _wait_until(
+                lambda: _state_is(manager, sandbox.id, "Paused"),
+                timedelta(minutes=4),
+                "Paused",
+            )
+            lifetime = timedelta(seconds=60)
+            before = time.time()
+            await manager.resume_sandbox(sandbox.id, timeout=lifetime)
+            after = time.time()
+
+            async def running_with_new_expiry() -> bool:
+                info = await _get_sandbox_info(manager, sandbox.id)
+                if not info or info.status.state != "Running" or info.expires_at is None:
+                    return False
+                # Allow clock skew and informer lag, but exclude the old one-hour deadline.
+                start = info.expires_at.timestamp() - lifetime.total_seconds()
+                return before - 5 <= start <= after + 5
+
+            await _wait_until(running_with_new_expiry, lifetime, "Running with resume deadline")
+            await _wait_until(
+                lambda: _state_is(manager, sandbox.id, "Terminated"),
+                lifetime + timedelta(minutes=2),
+                "Terminated after resume deadline",
+            )
+            assert time.time() >= before + lifetime.total_seconds() - 5
+        finally:
+            await _kill_and_wait_gone(manager, sandbox.id)
+
     @pytest.mark.timeout(1800)
     async def test_04_snapshot_restore_minimal(
         self, manager: SandboxManager, connection_config

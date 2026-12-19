@@ -856,6 +856,12 @@ public class SandboxStatus
     /// </summary>
     [JsonPropertyName("message")]
     public string? Message { get; set; }
+
+    /// <summary>
+    /// Gets or sets the timestamp of the last state transition (UTC).
+    /// </summary>
+    [JsonPropertyName("lastTransitionAt")]
+    public DateTime? LastTransitionAt { get; set; }
 }
 
 /// <summary>

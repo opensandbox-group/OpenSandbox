@@ -19,6 +19,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 type inlineSource struct {
@@ -44,6 +46,9 @@ func inlineSourceFactory(raw json.RawMessage) (CredentialSource, error) {
 	}
 	if src.Value == "" {
 		return nil, fmt.Errorf("inline credential value cannot be empty")
+	}
+	if !httpguts.ValidHeaderFieldValue(src.Value) {
+		return nil, fmt.Errorf("inline credential value contains invalid control characters")
 	}
 	return &inlineSource{value: src.Value}, nil
 }

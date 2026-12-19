@@ -89,6 +89,7 @@ class WorkloadInformer:
         self._write_sequence = 0
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._active_watch: Optional[watch.Watch] = None
         # Only the informer thread reads or writes this flag.
         self._missing_resource_reported = False
 
@@ -112,6 +113,10 @@ class WorkloadInformer:
 
     def stop(self) -> None:
         self._stop_event.set()
+        with self._lock:
+            active_watch = self._active_watch
+        if active_watch is not None:
+            active_watch.stop()
 
     def get_if_synced(self, name: str) -> Optional[Dict[str, Any]]:
         """Return a cached object only while the cache is safe to publish."""
@@ -247,10 +252,11 @@ class WorkloadInformer:
         tokens = self._pending_writes.get(name)
         if tokens is None:
             return
+        if deleted:
+            self._pending_writes.pop(name, None)
+            return
         if resource_version:
             tokens.pop(resource_version, None)
-        if deleted:
-            tokens.pop(_DELETED, None)
         if not tokens:
             del self._pending_writes[name]
 
@@ -387,6 +393,11 @@ class WorkloadInformer:
 
     def _run_watch_loop(self, timeout_seconds: int) -> None:
         w = watch.Watch()
+        with self._lock:
+            self._active_watch = w
+            if self._stop_event.is_set():
+                self._active_watch = None
+                return
         try:
             for event in w.stream(
                 self.list_fn,
@@ -404,6 +415,9 @@ class WorkloadInformer:
                     raise TypeError("Informer watch returned a non-dict event")
                 self._handle_event(event)
         finally:
+            with self._lock:
+                if self._active_watch is w:
+                    self._active_watch = None
             w.stop()
 
         # The stream ran to completion, so the API server is still reachable.

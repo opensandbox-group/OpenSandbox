@@ -40,13 +40,13 @@ level = "INFO"
 
 [runtime]
 type = "kubernetes"
-execd_image = "opensandbox/execd:release-1.3.0"
+execd_image = "opensandbox/execd:release-1.3.1"
 # Set to the mounted TOML path inside sandboxes to reserve EXECD_ISOLATION_CONFIG.
 # execd_isolation_config = "/etc/opensandbox/isolation.toml"
 
 [storage]
 # Allowlist of host path prefixes permitted for bind mounts.
-# If empty, all host paths are allowed (not recommended for production).
+# Empty list [] rejects all host bind mounts (secure by default).
 # Example: allowed_host_paths = ["/data/opensandbox", "/tmp/sandbox"]
 allowed_host_paths = []
 
@@ -68,8 +68,8 @@ path = "~/.opensandbox/opensandbox.db"
 # enabled = true
 
 [kubernetes]
-# Path to kubeconfig file. Leave as null to use in-cluster configuration
-kubeconfig_path = "~/.kube/config"
+# Path to kubeconfig file. Omit or comment out to use in-cluster configuration.
+# kubeconfig_path = "~/.kube/config"
 
 # Namespace for sandbox workloads
 namespace = "opensandbox"
@@ -90,14 +90,16 @@ workload_provider = "batchsandbox"
 # Values: "Always", "IfNotPresent", "Never".
 image_pull_policy = "IfNotPresent"
 
-# Path to the BatchSandbox template file
-batchsandbox_template_file = "~/batchsandbox-template.yaml"
+# Optional path to a custom BatchSandbox template file.
+# Omit to use the built-in default template, or point to a mounted YAML file
+# (e.g. "/etc/opensandbox/example.batchsandbox-template.yaml" in the server image).
+# batchsandbox_template_file = "/etc/opensandbox/example.batchsandbox-template.yaml"
 
 [ingress]
 mode = "direct"
 
 [egress]
-image = "opensandbox/egress:release-1.3.0"
+image = "opensandbox/egress:release-1.3.1"
 mode = "dns"
 # Default is true (recommended for dual-stack CNI). Set false only if you need IPv6 in the netns (see server/configuration.md).
 # disable_ipv6 = false
@@ -118,7 +120,7 @@ mode = "dns"
 # "ca.crt"; mounted read-only into the egress sidecar only.
 # ca_secret_name = "corp-proxy-ca"
 
-# Renew-on-access. Off by default — see server/README.md.
+# Renew-on-access. Off by default — see server/configuration.md.
 [renew_intent]
 enabled = false
 min_interval_seconds = 60

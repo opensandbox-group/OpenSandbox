@@ -951,3 +951,126 @@ def test_template_mode_create_runs_resolve_template_service_off_event_loop():
     assert resp.id.startswith("fsb-")
     assert len(resolve_threads) == 1
     assert resolve_threads[0] != loop_thread
+
+
+def test_delete_sandbox_async_sends_namespaced_reference(client_and_server):
+    client, service = client_and_server
+
+    async def run():
+        try:
+            await client.delete_sandbox_async("ns-1", "fsb-del-1", expected_uid="uid-123")
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+    assert service.last_delete is not None
+    assert service.last_delete.sandbox.namespaced_name.name == "fsb-del-1"
+    assert service.last_delete.sandbox.expected_uid == "uid-123"
+
+
+@pytest.mark.parametrize("cancellation_mode", ["asyncio", "anyio"])
+@pytest.mark.parametrize("stage", ["create_rpc", "get_recovery", "idle_annotation", "conflict"])
+def test_fsb_create_cancellation_rollback_and_rejection_guard(cancellation_mode: str, stage: str):
+    import anyio
+    from fastapi import HTTPException
+
+    from opensandbox_server.api.schema import (
+        CreateSandboxRequest,
+        IdlePolicy,
+        ImageSpec,
+        ResourceLimits,
+        SandboxLifecycle,
+    )
+    from opensandbox_server.config import AppConfig, KubernetesRuntimeConfig, RuntimeConfig
+    from opensandbox_server.services.fast_sandbox.cr_reader import PoolSnapshot
+    from opensandbox_server.services.fast_sandbox.service import FastSandboxService
+
+    release_sync = Event()
+    deleted: list[tuple[str, str]] = []
+    created_ids: list[str] = []
+    entered_holder: list[asyncio.Event] = []
+    loop_holder: list[asyncio.AbstractEventLoop] = []
+
+    class _CancelFastPath:
+        async def create_sandbox_async(self, request, *, wait_timeout_millis=None):
+            if stage == "conflict":
+                raise FastPathConflict("ALREADY_EXISTS", "existing")
+            created_ids.append(request.request_id)
+            if stage == "create_rpc":
+                entered_holder[0].set()
+                await asyncio.Future()
+            if stage == "get_recovery":
+                raise FastPathUnavailable("DEADLINE_EXCEEDED", "rpc timed out")
+            return pb2.CreateSandboxResponse(sandbox=_sandbox(request.request_id), generation=1)
+
+        async def get_sandbox_async(self, namespace: str, sandbox_name: str):
+            entered_holder[0].set()
+            await asyncio.Future()
+
+        async def delete_sandbox_async(self, namespace: str, sandbox_name: str, *, expected_uid: str = ""):
+            await asyncio.sleep(0)
+            deleted.append((namespace, sandbox_name))
+            raise FastPathNotFound("NOT_FOUND", "already absent")
+
+        def close(self):
+            pass
+
+    config = AppConfig(
+        runtime=RuntimeConfig(type="kubernetes", execd_image="opensandbox/execd:test"),
+        kubernetes=KubernetesRuntimeConfig(namespace="ns-1", fastpath_resource_pool="default-pool"),
+    )
+    service = FastSandboxService(config, fastpath_client=_CancelFastPath())  # type: ignore[arg-type]
+    pool_snap = PoolSnapshot("default-pool", "ns-1", True, {"cpu": "500m", "memory": "512Mi"}, ())
+    service._pool_reader = SimpleNamespace(get_cached=lambda ns, name: pool_snap)  # type: ignore[assignment]
+    invalidations: list[str] = []
+    service._cr_reader = SimpleNamespace(invalidate=invalidations.append, close=lambda: None)  # type: ignore[assignment]
+    recorded: list[str] = []
+    service._record_activity = recorded.append  # type: ignore[method-assign]
+    if stage == "idle_annotation":
+        service._persist_idle_policy_annotation = lambda *_: (  # type: ignore[method-assign]
+            loop_holder[0].call_soon_threadsafe(entered_holder[0].set),
+            release_sync.wait(timeout=5),
+        )
+
+    req = CreateSandboxRequest(
+        image=ImageSpec(uri="python:3.11"),
+        entrypoint=["sleep", "60"],
+        timeout=60,
+        resourceLimits=ResourceLimits({"cpu": "500m", "memory": "512Mi"}),
+        lifecycle=SandboxLifecycle(idlePolicy=IdlePolicy(idleTimeoutSeconds=300, onIdle="pause"))
+        if stage == "idle_annotation"
+        else None,
+    )
+    if stage == "conflict":
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(service.create_sandbox(req))
+        assert exc_info.value.status_code == 409 and deleted == []
+        return
+
+    async def run():
+        entered = asyncio.Event()
+        entered_holder.append(entered)
+        loop_holder.append(asyncio.get_running_loop())
+        try:
+            if cancellation_mode == "anyio":
+                async with anyio.create_task_group() as group:
+                    group.start_soon(service.create_sandbox, req)
+                    await asyncio.wait_for(entered.wait(), timeout=5)
+                    group.cancel_scope.cancel()
+                    with anyio.CancelScope(shield=True):
+                        await asyncio.sleep(0)
+                        release_sync.set()
+            else:
+                task = asyncio.create_task(service.create_sandbox(req))
+                await asyncio.wait_for(entered.wait(), timeout=5)
+                task.cancel()
+                await asyncio.sleep(0)
+                release_sync.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5)
+        finally:
+            release_sync.set()
+
+    asyncio.run(run())
+    assert deleted == [("ns-1", created_ids[0])]
+    assert "ns-1" in invalidations and recorded == []

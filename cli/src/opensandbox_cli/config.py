@@ -42,6 +42,11 @@ else:
 DEFAULT_CONFIG_DIR = Path.home() / ".opensandbox"
 DEFAULT_CONFIG_PATH = DEFAULT_CONFIG_DIR / "config.toml"
 
+
+def _default_config_path() -> Path:
+    """Resolve the default config file path against the current home directory."""
+    return Path.home() / ".opensandbox" / "config.toml"
+
 DEFAULT_CONFIG_TEMPLATE = """\
 # OpenSandbox CLI configuration
 # Priority: CLI flags > environment variables > this file > SDK defaults
@@ -65,7 +70,7 @@ DEFAULT_CONFIG_TEMPLATE = """\
 
 def load_config_file(config_path: Path | None = None) -> dict[str, Any]:
     """Load the TOML config file; return {} when it does not exist."""
-    path = config_path or DEFAULT_CONFIG_PATH
+    path = config_path or _default_config_path()
     if tomllib is None:
         return {}
     # Open directly: exists() raises on an unsearchable parent directory.
@@ -126,6 +131,18 @@ def resolve_config(
     output_cfg = file_cfg.get("output", {})
     defaults = file_cfg.get("defaults", {})
 
+    raw_protocol = (
+        cli_protocol
+        or os.getenv("OPEN_SANDBOX_PROTOCOL")
+        or _str_or_none(conn.get("protocol"))
+        or "http"
+    )
+    protocol = raw_protocol.strip().lower()
+    if protocol not in ("http", "https"):
+        raise click.ClickException(
+            f"Invalid protocol '{raw_protocol}'. Protocol must be 'http' or 'https'."
+        )
+
     return {
         "api_key": cli_api_key
         or os.getenv("OPEN_SANDBOX_API_KEY")
@@ -133,18 +150,15 @@ def resolve_config(
         "domain": cli_domain
         or os.getenv("OPEN_SANDBOX_DOMAIN")
         or _str_or_none(conn.get("domain")),
-        "protocol": cli_protocol
-        or os.getenv("OPEN_SANDBOX_PROTOCOL")
-        or _str_or_none(conn.get("protocol"))
-        or "http",
+        "protocol": protocol,
         "request_timeout": _request_timeout_seconds(
             cli_timeout,
-            _int_or_none(os.getenv("OPEN_SANDBOX_REQUEST_TIMEOUT")),
+            _env_int("OPEN_SANDBOX_REQUEST_TIMEOUT"),
             _int_or_none(conn.get("request_timeout")),
         ),
         "use_server_proxy": _coalesce(
             cli_use_server_proxy,
-            _bool_or_none(os.getenv("OPEN_SANDBOX_USE_SERVER_PROXY")),
+            _env_bool("OPEN_SANDBOX_USE_SERVER_PROXY"),
             _bool_or_none(conn.get("use_server_proxy")),
             False,
         ),
@@ -156,13 +170,13 @@ def resolve_config(
 
 def init_config_file(config_path: Path | None = None, *, force: bool = False) -> Path:
     """Create a default config file. Returns the path written."""
-    path = config_path or DEFAULT_CONFIG_PATH
+    path = config_path or _default_config_path()
     if path.exists() and not force:
         raise FileExistsError(
             f"Config file already exists at {path}. Use --force to overwrite."
         )
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(DEFAULT_CONFIG_TEMPLATE)
+    path.write_text(DEFAULT_CONFIG_TEMPLATE, encoding="utf-8")
     return path
 
 
@@ -178,6 +192,32 @@ def _request_timeout_seconds(*candidates: int | None) -> int:
             )
         return value
     return 30
+
+
+def _env_int(var_name: str) -> int | None:
+    """Parse an integer environment variable; fail loudly on non-integer text."""
+    raw = os.getenv(var_name)
+    if raw is None or not raw.strip():
+        return None
+    parsed = _int_or_none(raw.strip())
+    if parsed is None:
+        raise click.ClickException(
+            f"Invalid {var_name} '{raw}': must be a positive whole number of seconds."
+        )
+    return parsed
+
+
+def _env_bool(var_name: str) -> bool | None:
+    """Parse a boolean environment variable; fail loudly on unrecognized text."""
+    raw = os.getenv(var_name)
+    if raw is None or not raw.strip():
+        return None
+    parsed = _bool_or_none(raw)
+    if parsed is None:
+        raise click.ClickException(
+            f"Invalid {var_name} '{raw}': must be a boolean (true/false)."
+        )
+    return parsed
 
 
 def _int_or_none(value: Any) -> int | None:

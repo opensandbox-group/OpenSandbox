@@ -22,12 +22,15 @@ import (
 
 	slogger "github.com/alibaba/opensandbox/internal/logger"
 	"go.opentelemetry.io/otel/propagation"
+
+	"github.com/alibaba/opensandbox/ingress/pkg/signature"
 )
 
 type httpProxy struct {
-	responseObservers []func(*http.Response)
-	errorObserver     func(error)
-	transport         http.RoundTripper
+	responseObservers  []func(*http.Response)
+	errorObserver      func(error)
+	transport          http.RoundTripper
+	interceptDialRetry func(*http.Request, error) bool
 }
 
 func (hp *httpProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -39,16 +42,19 @@ func (hp *httpProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (hp *httpProxy) newReverseProxy(targetURL *url.URL) *httputil.ReverseProxy {
-	proxy := httputil.NewSingleHostReverseProxy(targetURL)
+	proxy := &httputil.ReverseProxy{
+		Director: func(req *http.Request) {
+			rewriteRequestURL(req, targetURL)
+			req.Header.Del(SandboxIngress)
+			req.Header.Del(DeprecatedSandboxIngress)
+			req.Header.Del(AccessRenew)
+			req.Header.Del(SkipActivity)
+			req.Header.Del(signature.OpenSandboxSecureAccessCanonical)
+			ingressTracePropagator.Inject(req.Context(), propagation.HeaderCarrier(req.Header))
+		},
+	}
 	if hp.transport != nil {
 		proxy.Transport = hp.transport
-	}
-	proxy.Director = func(req *http.Request) {
-		rewriteRequestURL(req, targetURL)
-		req.Header.Del(SandboxIngress)
-		req.Header.Del(AccessRenew)
-		req.Header.Del(SkipActivity)
-		ingressTracePropagator.Inject(req.Context(), propagation.HeaderCarrier(req.Header))
 	}
 	proxy.ModifyResponse = func(response *http.Response) error {
 		for _, observe := range hp.responseObservers {
@@ -61,6 +67,9 @@ func (hp *httpProxy) newReverseProxy(targetURL *url.URL) *httputil.ReverseProxy 
 	}
 	// Avoid writing an error body into an already-streaming response.
 	proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, err error) {
+		if req.Context().Err() == nil && hp.interceptDialRetry != nil && hp.interceptDialRetry(req, err) {
+			return
+		}
 		Logger.With(
 			slogger.Field{Key: "error", Value: fmt.Sprintf("%v", err)},
 			slogger.Field{Key: "uri", Value: req.RequestURI},

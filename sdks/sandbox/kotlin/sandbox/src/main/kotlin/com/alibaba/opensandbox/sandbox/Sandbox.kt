@@ -592,6 +592,7 @@ class Sandbox internal constructor(
             connectionConfig: ConnectionConfig,
             healthCheck: ((Sandbox) -> Boolean)? = null,
             resumeTimeout: Duration,
+            timeout: Duration?,
             healthCheckPollingInterval: Duration,
             skipHealthCheck: Boolean,
         ): Sandbox {
@@ -603,7 +604,11 @@ class Sandbox internal constructor(
                 healthCheckPollingInterval = healthCheckPollingInterval,
                 skipHealthCheck = skipHealthCheck,
             ) { sandboxService ->
-                sandboxService.resumeSandbox(sandboxId)
+                if (timeout == null) {
+                    sandboxService.resumeSandbox(sandboxId)
+                } else {
+                    sandboxService.resumeSandbox(sandboxId, timeout)
+                }
                 InitializationResult.ExistingSandbox(sandboxId)
             }
         }
@@ -909,6 +914,11 @@ class Sandbox internal constructor(
          * See [Sandbox.checkReady] for custom health-check timeout limits.
          */
         fun connectTimeout(timeout: Duration): Connector {
+            if (timeout.isNegative || timeout.isZero) {
+                throw InvalidArgumentException(
+                    message = "Connect timeout must be positive, got: $timeout",
+                )
+            }
             this.connectTimeout = timeout
             return this
         }
@@ -917,6 +927,11 @@ class Sandbox internal constructor(
          * Sets the polling interval used while waiting for readiness after connecting.
          */
         fun healthCheckPollingInterval(pollingInterval: Duration): Connector {
+            if (pollingInterval.isNegative || pollingInterval.isZero) {
+                throw InvalidArgumentException(
+                    message = "Ready polling interval must be positive, got: $pollingInterval",
+                )
+            }
             this.healthCheckPollingInterval = pollingInterval
             return this
         }
@@ -924,6 +939,7 @@ class Sandbox internal constructor(
         /**
          * Skip health checks; required endpoints are still resolved.
          */
+        @JvmOverloads
         fun skipHealthCheck(skip: Boolean = true): Connector {
             this.skipHealthCheck = skip
             return this
@@ -1126,6 +1142,7 @@ class Sandbox internal constructor(
             return this
         }
 
+        @JvmOverloads
         fun rootfsSnapshot(
             snapshotId: String,
             limits: Map<String, String> = emptyMap(),
@@ -1546,6 +1563,7 @@ class Sandbox internal constructor(
         /**
          * Skip readiness/health check during [build]. The returned sandbox may not be ready yet.
          */
+        @JvmOverloads
         fun skipHealthCheck(skip: Boolean = true): Builder {
             this.skipHealthCheck = skip
             return this
@@ -1678,6 +1696,7 @@ class Sandbox internal constructor(
          * Max time to wait for the sandbox to become ready after resuming
          */
         private var resumeTimeout: Duration = Duration.ofSeconds(30)
+        private var timeout: Duration? = null
 
         /**
          * Polling interval for readiness/health check while waiting for resume
@@ -1719,11 +1738,22 @@ class Sandbox internal constructor(
             return this
         }
 
+        /** Set the new Fast Sandbox lifetime, separate from [resumeTimeout]. */
+        fun timeout(timeout: Duration): Resumer {
+            this.timeout = timeout
+            return this
+        }
+
         /**
          * Total budget for endpoint publication and health checks after resuming.
          * See [Sandbox.checkReady] for custom health-check timeout limits.
          */
         fun resumeTimeout(timeout: Duration): Resumer {
+            if (timeout.isNegative || timeout.isZero) {
+                throw InvalidArgumentException(
+                    message = "Resume timeout must be positive, got: $timeout",
+                )
+            }
             this.resumeTimeout = timeout
             return this
         }
@@ -1732,6 +1762,11 @@ class Sandbox internal constructor(
          * Sets the polling interval used while waiting for readiness after resuming.
          */
         fun healthCheckPollingInterval(pollingInterval: Duration): Resumer {
+            if (pollingInterval.isNegative || pollingInterval.isZero) {
+                throw InvalidArgumentException(
+                    message = "Ready polling interval must be positive, got: $pollingInterval",
+                )
+            }
             this.healthCheckPollingInterval = pollingInterval
             return this
         }
@@ -1739,6 +1774,7 @@ class Sandbox internal constructor(
         /**
          * Skip health checks; required endpoints are still resolved.
          */
+        @JvmOverloads
         fun skipHealthCheck(skip: Boolean = true): Resumer {
             this.skipHealthCheck = skip
             return this
@@ -1762,6 +1798,7 @@ class Sandbox internal constructor(
                 connectionConfig = connectionConfig ?: ConnectionConfig.builder().build(),
                 healthCheck = healthCheck,
                 resumeTimeout = resumeTimeout,
+                timeout = timeout,
                 healthCheckPollingInterval = healthCheckPollingInterval,
                 skipHealthCheck = skipHealthCheck,
             )
@@ -2015,6 +2052,7 @@ class Sandbox internal constructor(
         /**
          * Skip readiness/health check during [create]. The returned sandbox may not be ready yet.
          */
+        @JvmOverloads
         fun skipHealthCheck(skip: Boolean = true): TemplateLauncher {
             this.skipHealthCheck = skip
             return this
