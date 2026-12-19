@@ -107,6 +107,10 @@ class InMemoryAsyncPoolStateStore:
             state.queue.append(sandbox_id)
             state.entries[sandbox_id] = IdleEntry(sandbox_id, expires_at)
 
+    async def try_put_idle_for_warmup(self, pool_name: str, sandbox_id: str) -> bool:
+        await self.put_idle(pool_name, sandbox_id)
+        return True
+
     async def remove_idle(self, pool_name: str, sandbox_id: str) -> None:
         async with self._lock:
             state = self._pools.get(pool_name)

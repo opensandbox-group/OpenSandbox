@@ -109,6 +109,10 @@ class InMemoryPoolStateStore:
             state.queue.append(sandbox_id)
             state.entries[sandbox_id] = IdleEntry(sandbox_id, expires_at)
 
+    def try_put_idle_for_warmup(self, pool_name: str, sandbox_id: str) -> bool:
+        self.put_idle(pool_name, sandbox_id)
+        return True
+
     def remove_idle(self, pool_name: str, sandbox_id: str) -> None:
         with self._lock:
             state = self._pools.get(pool_name)

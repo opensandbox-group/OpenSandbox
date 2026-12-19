@@ -102,6 +102,12 @@ local current_expires_at = redis.call('HGET', KEYS[2], ARGV[1])
 if current_expires_at and tonumber(current_expires_at) > now_ms then
   return 0
 end
+-- Only warmups supply KEYS[5]. Another node may resize during creation.
+local max_idle = KEYS[5] and tonumber(redis.call('GET', KEYS[5]))
+local added = current_expires_at and 0 or 1
+if max_idle and redis.call('HLEN', KEYS[2]) + added > max_idle then
+  return -2
+end
 if current_expires_at then
   redis.call('LREM', KEYS[1], 0, ARGV[1])
 end
@@ -238,24 +244,39 @@ return 1
         return _decode_take_idle_result(result)
 
     def put_idle(self, pool_name: str, sandbox_id: str) -> None:
+        self._put_idle(pool_name, sandbox_id, enforce_max_idle=False)
+
+    def try_put_idle_for_warmup(self, pool_name: str, sandbox_id: str) -> bool:
+        """Return False if the shared idle limit prevents this warmup from committing."""
+        return self._put_idle(pool_name, sandbox_id, enforce_max_idle=True)
+
+    def _put_idle(
+        self, pool_name: str, sandbox_id: str, *, enforce_max_idle: bool
+    ) -> bool:
         if not sandbox_id or not sandbox_id.strip():
             raise ValueError("sandbox_id must not be blank")
         default_ttl_millis = max(1, _millis(self._default_idle_ttl))
-        self._execute(
+        keys = [
+            self._idle_list_key(pool_name),
+            self._idle_expires_key(pool_name),
+            self._destroy_state_key(pool_name),
+            self._idle_ttl_key(pool_name),
+        ]
+        if enforce_max_idle:
+            keys.append(self._max_idle_key(pool_name))
+        result = self._execute(
             "put_idle",
             pool_name,
             lambda: self._eval_fenced_write(
                 pool_name,
-                4,
+                len(keys),
                 self._PUT_IDLE_SCRIPT,
-                self._idle_list_key(pool_name),
-                self._idle_expires_key(pool_name),
-                self._destroy_state_key(pool_name),
-                self._idle_ttl_key(pool_name),
+                *keys,
                 sandbox_id,
                 str(default_ttl_millis),
             ),
         )
+        return result not in (-2, b"-2")
 
     def remove_idle(self, pool_name: str, sandbox_id: str) -> None:
         self._execute(
