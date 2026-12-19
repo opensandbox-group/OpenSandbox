@@ -76,6 +76,8 @@ const (
 	defaultSyncSandboxAllocConcurrency = 256
 	envSyncSandboxAllocConcurrency     = "SYNC_SANDBOX_ALLOC_CONCURRENCY"
 
+	maxPoolCreateConcurrency = 16
+
 	defaultRecyclePodConcurrency = 64
 	envRecyclePodConcurrency     = "RECYCLE_POD_CONCURRENCY"
 )
@@ -1425,11 +1427,9 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 			log.Info("Scaling up pool with constraint", "pool", pool.Name,
 				"createCnt", createCnt, "scaleMaxUnavailable", scaleMaxUnavailable,
 				"notReadyCnt", notReadyCnt, "desiredSchedulableCnt", desiredSchedulableCnt, "limitedCreateCnt", limitedCreateCnt)
-			for range createCnt {
-				if err := r.createPoolPod(ctx, pool, args.updateRevision); err != nil {
-					log.Error(err, "Failed to create pool pod")
-					errs = append(errs, err)
-				}
+			if err := r.createPoolPods(ctx, pool, args.updateRevision, createCnt); err != nil {
+				log.Error(err, "Failed to create pool pods")
+				errs = append(errs, err)
 			}
 		}
 	}
@@ -1775,6 +1775,43 @@ func (r *PoolReconciler) countNotReadyPods(pods []*corev1.Pod) int32 {
 		}
 	}
 	return count
+}
+
+// createPoolPods increases concurrency only after a successful batch, so an
+// admission failure stops subsequent batches without abandoning in-flight creates.
+func (r *PoolReconciler) createPoolPods(ctx context.Context, pool *sandboxv1alpha1.Pool, updateRevision string, count int32) error {
+	for remaining, batchSize := count, int32(1); remaining > 0; batchSize = min(batchSize*2, maxPoolCreateConcurrency) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		batchSize = min(batchSize, remaining)
+		if batchSize == 1 {
+			if err := r.createPoolPod(ctx, pool, updateRevision); err != nil {
+				return err
+			}
+			remaining--
+			continue
+		}
+		errs := make([]error, batchSize)
+		var wg sync.WaitGroup
+		for i := range batchSize {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := ctx.Err(); err != nil {
+					errs[i] = err
+					return
+				}
+				errs[i] = r.createPoolPod(ctx, pool, updateRevision)
+			}()
+		}
+		wg.Wait()
+		if err := gerrors.Join(errs...); err != nil {
+			return err
+		}
+		remaining -= batchSize
+	}
+	return nil
 }
 
 func (r *PoolReconciler) createPoolPod(ctx context.Context, pool *sandboxv1alpha1.Pool, updateRevision string) error {
