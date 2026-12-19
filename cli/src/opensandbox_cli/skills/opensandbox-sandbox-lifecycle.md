@@ -249,7 +249,7 @@ Use:
 - `sandbox get` to inspect the current lifecycle state and metadata
 - `sandbox health` to confirm the sandbox is usable
 - `sandbox metrics` for a point-in-time resource snapshot
-- `sandbox metrics --watch` when the user wants live CPU and memory updates while diagnosing load or pressure
+- `sandbox metrics --watch` when the user wants live CPU and memory updates while diagnosing load or pressure. For scripts, use `--watch -o json` and parse stdout one line at a time. Keep warnings on stderr separate.
 
 If the user needs a public or routed port, verify it explicitly:
 
