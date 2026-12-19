@@ -65,6 +65,7 @@ interface SandboxExceptionOpts {
   cause?: unknown;
   error?: SandboxError;
   requestId?: string;
+  executionId?: string;
 }
 
 /**
@@ -77,12 +78,15 @@ export class SandboxException extends Error {
   readonly error: SandboxError;
   readonly cause?: unknown;
   readonly requestId?: string;
+  /** Command ID received before an incomplete stream ended. Absent for bash sessions. */
+  readonly executionId?: string;
 
   constructor(opts: SandboxExceptionOpts = {}) {
     super(opts.message);
     this.cause = opts.cause;
     this.error = opts.error ?? new SandboxError(SandboxError.INTERNAL_UNKNOWN_ERROR);
     this.requestId = opts.requestId;
+    this.executionId = opts.executionId;
   }
 }
 

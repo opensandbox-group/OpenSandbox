@@ -14,11 +14,16 @@
 #
 from __future__ import annotations
 
+from contextlib import aclosing
+
+import httpx
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
+from opensandbox.adapters.command_adapter import CommandsAdapter
 from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import SandboxApiException
 from opensandbox.models.execd import CommandLogs, CommandStatus, Execution
+from opensandbox.models.sandboxes import SandboxEndpoint
 
 from opensandbox_mcp.server import register_tools
 
@@ -205,6 +210,25 @@ async def test_connect_if_missing_registers_sandbox(server, monkeypatch) -> None
         ("get_command_status", "cmd-1"),
         ("get_background_command_logs", "cmd-1", None),
     ]
+
+
+async def test_background_run_reports_id_on_incomplete_startup(server) -> None:
+    fake, _, sandbox = server
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=b'data: {"type":"init","text":"exec-bg","timestamp":1}\n\n',
+        )
+    )
+    sandbox.commands = CommandsAdapter(
+        ConnectionConfig(protocol="http", transport=transport),
+        SandboxEndpoint(endpoint="localhost:44772"),
+    )
+
+    async with aclosing(sandbox.commands):
+        with pytest.raises(ToolError, match="exec-bg"):
+            await fake.tools["command_run"]("sbx-1", "make build", background=True)
 
 
 async def test_background_workflow_keeps_existing_command_tools(server) -> None:

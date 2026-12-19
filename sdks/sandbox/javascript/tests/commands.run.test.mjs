@@ -55,6 +55,18 @@ for (const explicitExitCode of [false, true]) {
   });
 }
 
+test("CommandsAdapter.run rejects background EOF after init and reports the command ID", async () => {
+  const adapter = createAdapter('data: {"type":"init","text":"exec-bg","timestamp":1}\n\n');
+
+  await assert.rejects(adapter.run("sleep 30", { background: true }), (error) => {
+    assert.ok(error instanceof SandboxException);
+    assert.equal(error.error.code, "COMMAND_STREAM_INCOMPLETE");
+    assert.equal(error.executionId, "exec-bg");
+    assert.match(error.message, /exec-bg/);
+    return true;
+  });
+});
+
 test("CommandsAdapter.run rejects foreground EOF without a terminal event", async () => {
   const adapter = createAdapter('data: {"type":"stdout","text":"partial"}\n\n');
 
@@ -553,6 +565,9 @@ for (const faultCase of [
         (err) => {
           assert.ok(err instanceof SandboxException);
           assert.equal(err.error.code, "COMMAND_STREAM_INCOMPLETE");
+          assert.equal(err.executionId, undefined);
+          assert.match(err.message, /session_id=sess-matrix/);
+          assert.doesNotMatch(err.message, /execution_id=/);
           return true;
         },
       );
