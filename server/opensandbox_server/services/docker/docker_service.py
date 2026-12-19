@@ -201,6 +201,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         self._execd_archive_lock = Lock()
         self._sandbox_expirations: Dict[str, datetime] = {}
         self._expiration_timers: Dict[str, Timer] = {}
+        # OSSFS references owned by a pending expiration retry whose lookup failed.
+        self._expiration_fallback_mount_keys: Dict[str, list[str]] = {}
         self._ossfs_mount_lock = Lock()
         self._ossfs_mount_ref_counts: Dict[str, int] = {}
         self._ossfs_mount_fingerprints: Dict[str, str] = {}
@@ -348,6 +350,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 with self._expiration_lock:
                     if self._closed or self._expiration_timers.get(sandbox_id) is not timer:
                         return
+                    # Ownership of cached references moves to this callback.
+                    self._expiration_fallback_mount_keys.pop(sandbox_id, None)
                 # A capped wait can end before expiry even when Docker is unavailable.
                 if interval < delay and expires_at > datetime.now(timezone.utc):
                     self._schedule_expiration(
@@ -376,6 +380,11 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             if update_expiration:
                 self._sandbox_expirations[sandbox_id] = expires_at
             self._expiration_timers[sandbox_id] = timer
+            fallback_mount_keys = expire_kwargs.get("fallback_mount_keys")
+            if fallback_mount_keys:
+                self._expiration_fallback_mount_keys[sandbox_id] = list(fallback_mount_keys)
+            else:
+                self._expiration_fallback_mount_keys.pop(sandbox_id, None)
 
     def _remove_expiration_tracking(self, sandbox_id: str) -> None:
         with self._expiration_lock:
@@ -1358,12 +1367,22 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         mount_keys: Optional[list[str]] = None,
         managed_volumes: Optional[list[str]] = None,
     ) -> None:
+        """Release sandbox resources after its container is gone.
+
+        ``mount_keys=None`` means the container was not found, so only OSSFS
+        references cached by a pending expiration retry are released; that
+        retry is cancelled here and would otherwise never release them.
+        """
+        with self._expiration_lock:
+            fallback_mount_keys = self._expiration_fallback_mount_keys.pop(sandbox_id, None)
         self._remove_expiration_tracking(sandbox_id)
         self._cleanup_egress_sidecar(sandbox_id)
         if self._jwks_invalidator is not None:
             self._jwks_invalidator(sandbox_id)
         self._cleanup_windows_oem_volume(sandbox_id, labels)
-        if mount_keys is not None:
+        if mount_keys is None:
+            mount_keys = fallback_mount_keys or []
+        if mount_keys:
             self._release_ossfs_mounts(mount_keys)
         if managed_volumes is not None:
             self._cleanup_managed_volumes(sandbox_id, managed_volumes)
@@ -1411,14 +1430,15 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 container.remove(force=True)
         except DockerException as exc:
             if isinstance(exc, DockerNotFound):
-                # Under _sandbox_lifecycle_lock, an earlier in-process delete or
-                # expiration would have forced this call into the lookup-404 branch
-                # above (without mount_keys); reaching DockerNotFound here means
-                # out-of-band removal, so this call still owns the parsed cleanup.
+                # Another owner may already have released this container's OSSFS
+                # references (e.g. create rollback, which does not take the
+                # lifecycle lock), so keep them: a leaked reference only defers
+                # unmount, while a second release can unmount a path another
+                # sandbox still uses. The other cleanup steps are idempotent.
                 self._cleanup_deleted_sandbox_resources(
                     sandbox_id,
                     labels=labels,
-                    mount_keys=mount_keys,
+                    mount_keys=[],
                     managed_volumes=managed_volumes,
                 )
             self._raise_if_lifecycle_race(sandbox_id, exc, "delete")

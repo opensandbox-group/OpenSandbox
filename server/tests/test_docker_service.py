@@ -2448,7 +2448,7 @@ def test_delete_sandbox_concurrent_outcomes(
         jwks_invalidator.assert_called_once_with("sandbox-id")
         remove_tracking.assert_called_once_with("sandbox-id")
         cleanup_oem.assert_called_once_with("sandbox-id", main.attrs["Config"]["Labels"])
-        release_mounts.assert_called_once_with([])
+        release_mounts.assert_not_called()
         cleanup_volumes.assert_called_once_with("sandbox-id", [])
         assert service._metadata_store.get_expiration("sandbox-id") is None
     else:
@@ -2540,7 +2540,9 @@ def test_delete_sandbox_lookup_not_found_ignores_invalid_metadata_id(sandbox_id)
 
 
 @pytest.mark.parametrize("failed_operation", ["kill", "remove"])
-def test_delete_sandbox_mid_delete_not_found_cleans_parsed_resources(tmp_path, failed_operation):
+def test_delete_sandbox_mid_delete_not_found_cleans_resources_but_keeps_ossfs_refs(
+    tmp_path, failed_operation
+):
     mock_client = MagicMock()
     mock_client.containers.list.return_value = []
     sandbox_id = "sandbox-mid-race"
@@ -2604,8 +2606,8 @@ def test_delete_sandbox_mid_delete_not_found_cleans_parsed_resources(tmp_path, f
     assert sandbox_id not in service._sandbox_expirations
     cleanup_sidecar.assert_called_once_with(sandbox_id)
     jwks_invalidator.assert_called_once_with(sandbox_id)
-    assert mount_key not in service._ossfs_mount_ref_counts
-    mock_unmount.assert_called_once()
+    assert service._ossfs_mount_ref_counts[mount_key] == 1
+    mock_unmount.assert_not_called()
     removed_volumes = [c.args[0] for c in mock_client.api.remove_volume.call_args_list]
     assert f"opensandbox-win-oem-{sandbox_id}" in removed_volumes
     assert "auto-vol" in removed_volumes
@@ -2688,6 +2690,214 @@ def test_delete_sandbox_concurrent_serialized_calls_release_shared_ossfs_once(tm
     assert sorted(str(x) for x in outcomes) == ["404", "ok"]
     assert service._ossfs_mount_ref_counts[mount_key] == 1
     mock_unmount.assert_not_called()
+
+
+def test_delete_sandbox_create_rollback_race_releases_shared_ossfs_once(tmp_path):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    sandbox_id = "sandbox-create-rollback-race"
+    mount_key = "/mnt/ossfs/bucket-create-race/prefix"
+
+    with patch("docker.from_env", return_value=mock_client):
+        service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(tmp_path / "metadata")
+    # Another live sandbox already owns one reference to this shared mount.
+    service._ossfs_mount_ref_counts[mount_key] = 1
+
+    created = _lifecycle_container("created-id", running=False, paused=False)
+    created.attrs["Config"]["Labels"].update(
+        {
+            SANDBOX_ID_LABEL: sandbox_id,
+            SANDBOX_OSSFS_MOUNTS_LABEL: json.dumps([mount_key]),
+        }
+    )
+
+    container_visible = False
+    delete_looked_up = threading.Event()
+    create_removed_container = threading.Event()
+    delete_started = threading.Event()
+    delete_outcomes: list[int] = []
+
+    def prepare_mounts(_volumes):
+        service._ossfs_mount_ref_counts[mount_key] += 1
+        return [mount_key]
+
+    def lookup(_sid: str):
+        if not container_visible:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={
+                    "code": SandboxErrorCodes.SANDBOX_NOT_FOUND,
+                    "message": f"Sandbox {sandbox_id} not found.",
+                },
+            )
+        delete_looked_up.set()
+        return created
+
+    def kill_container():
+        assert create_removed_container.wait(timeout=5)
+        raise DockerNotFound("No such container: created-id")
+
+    created.kill.side_effect = kill_container
+
+    def run_delete():
+        delete_started.set()
+        try:
+            service.delete_sandbox(sandbox_id)
+        except HTTPException as exc:
+            delete_outcomes.append(exc.status_code)
+
+    delete_thread = threading.Thread(target=run_delete)
+
+    def create_and_start_failing(*_args, **_kwargs):
+        nonlocal container_visible
+        container_visible = True
+        delete_thread.start()
+        assert delete_started.wait(timeout=5)
+        # Provisioning does not hold _sandbox_lifecycle_lock, so DELETE can see
+        # the half-created container before startup failure removes it.
+        assert delete_looked_up.wait(timeout=5)
+        container_visible = False
+        create_removed_container.set()
+        raise DockerException("container start failed")
+
+    request = CreateSandboxRequest(
+        image=ImageSpec(uri="python:3.11"),
+        timeout=60,
+        resourceLimits=ResourceLimits(root={}),
+        entrypoint=["python"],
+    )
+
+    with (
+        patch.object(service, "_prepare_ossfs_mounts", side_effect=prepare_mounts),
+        patch.object(service, "_create_and_start_container", side_effect=create_and_start_failing),
+        patch.object(service, "_get_container_by_sandbox_id", side_effect=lookup),
+        patch.object(service, "_cleanup_egress_sidecar"),
+        patch.object(service, "_cleanup_windows_oem_volume"),
+        patch("opensandbox_server.services.docker.ossfs_mixin.os.path.ismount", return_value=True),
+        patch("opensandbox_server.services.docker.ossfs_mixin.subprocess.run") as mock_unmount,
+    ):
+        with pytest.raises(DockerException, match="container start failed"):
+            service._provision_sandbox(
+                sandbox_id,
+                request,
+                datetime.now(timezone.utc),
+                datetime.now(timezone.utc) + timedelta(seconds=60),
+                (None, None, None, None),
+            )
+        delete_thread.join(timeout=5)
+
+    assert delete_outcomes == [status.HTTP_404_NOT_FOUND]
+    assert service._ossfs_mount_ref_counts[mount_key] == 1
+    mock_unmount.assert_not_called()
+
+
+def test_delete_sandbox_lookup_not_found_drains_expiration_retry_fallback_mounts(tmp_path):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    sandbox_id = "sandbox-retry-fallback"
+    mount_key = "/mnt/ossfs/bucket-retry/prefix"
+
+    with patch("docker.from_env", return_value=mock_client):
+        service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(tmp_path / "metadata")
+    service._ossfs_mount_ref_counts[mount_key] = 1
+
+    transient_error = HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail={"code": SandboxErrorCodes.CONTAINER_QUERY_FAILED, "message": "daemon timeout"},
+    )
+    not_found = HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail={
+            "code": SandboxErrorCodes.SANDBOX_NOT_FOUND,
+            "message": f"Sandbox {sandbox_id} not found.",
+        },
+    )
+
+    try:
+        with (
+            patch.object(
+                service,
+                "_get_container_by_sandbox_id",
+                side_effect=[transient_error, not_found, not_found],
+            ),
+            patch.object(service, "_cleanup_egress_sidecar"),
+            patch.object(service, "_cleanup_windows_oem_volume"),
+            patch("opensandbox_server.services.docker.ossfs_mixin.os.path.ismount", return_value=True),
+            patch(
+                "opensandbox_server.services.docker.ossfs_mixin.subprocess.run",
+                return_value=MagicMock(returncode=0, stderr=""),
+            ) as mock_unmount,
+        ):
+            # Startup-restored expired sandbox fails its first lookup and schedules
+            # a retry carrying fallback_mount_keys.
+            service._expire_sandbox(sandbox_id, fallback_mount_keys=[mount_key])
+            assert sandbox_id in service._expiration_timers
+
+            # Subsequent DELETE hits lookup-stage 404, cancels the retry timer,
+            # and drains the cached fallback mount keys once.
+            with pytest.raises(HTTPException) as exc_info:
+                service.delete_sandbox(sandbox_id)
+            assert exc_info.value.status_code == status.HTTP_404_NOT_FOUND
+            assert sandbox_id not in service._expiration_timers
+            assert mount_key not in service._ossfs_mount_ref_counts
+            mock_unmount.assert_called_once()
+
+            # A repeated 404 DELETE stays idempotent and does not release again.
+            with pytest.raises(HTTPException) as exc_info:
+                service.delete_sandbox(sandbox_id)
+            assert exc_info.value.status_code == status.HTTP_404_NOT_FOUND
+            mock_unmount.assert_called_once()
+    finally:
+        service.close()
+
+
+def test_delete_sandbox_with_pending_retry_fallback_does_not_double_release(tmp_path):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    sandbox_id = "sandbox-retry-present"
+    mount_key = "/mnt/ossfs/bucket-retry-shared/prefix"
+
+    with patch("docker.from_env", return_value=mock_client):
+        service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(tmp_path / "metadata")
+    service._ossfs_mount_ref_counts[mount_key] = 2
+
+    main = _lifecycle_container("main-id", running=True, paused=False)
+    main.attrs["Config"]["Labels"].update(
+        {
+            SANDBOX_ID_LABEL: sandbox_id,
+            SANDBOX_OSSFS_MOUNTS_LABEL: json.dumps([mount_key]),
+        }
+    )
+    transient_error = HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail={"code": SandboxErrorCodes.CONTAINER_QUERY_FAILED, "message": "daemon timeout"},
+    )
+
+    try:
+        with (
+            patch.object(
+                service,
+                "_get_container_by_sandbox_id",
+                side_effect=[transient_error, main],
+            ),
+            patch.object(service, "_cleanup_egress_sidecar"),
+            patch.object(service, "_cleanup_windows_oem_volume"),
+            patch("opensandbox_server.services.docker.ossfs_mixin.os.path.ismount", return_value=True),
+            patch("opensandbox_server.services.docker.ossfs_mixin.subprocess.run") as mock_unmount,
+        ):
+            service._expire_sandbox(sandbox_id, fallback_mount_keys=[mount_key])
+            assert sandbox_id in service._expiration_timers
+
+            service.delete_sandbox(sandbox_id)
+
+        assert sandbox_id not in service._expiration_timers
+        assert service._ossfs_mount_ref_counts[mount_key] == 1
+        mock_unmount.assert_not_called()
+    finally:
+        service.close()
 
 
 @pytest.mark.parametrize("operation", ["pause", "resume"])
