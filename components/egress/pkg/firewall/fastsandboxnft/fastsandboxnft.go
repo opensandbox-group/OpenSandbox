@@ -898,18 +898,28 @@ func (a *Applier) trackDynamicIPs(s subject.Subject, domain string, ips []clampe
 // its kernel entries survive would turn the retry into a no-op that blocks
 // reuse of the same IP by a successor.
 func (a *Applier) Remove(ctx context.Context, s subject.Subject) error {
+	return a.remove(ctx, s, false)
+}
+
+// RemoveKeepingQuarantine retires policy rules while retaining the isolation
+// element until the caller confirms durable marker deletion or finishes rebind.
+func (a *Applier) RemoveKeepingQuarantine(ctx context.Context, s subject.Subject) error {
+	return a.remove(ctx, s, true)
+}
+
+func (a *Applier) remove(ctx context.Context, s subject.Subject, keepQuarantine bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	inst, ok := a.subjects[s]
 	qip, quarantined := a.quarantined[s]
-	if !ok && !quarantined {
+	if !ok && (!quarantined || keepQuarantine) {
 		return nil
 	}
 	var b strings.Builder
 	if ok {
 		writeSubjectRemoveFragment(&b, s, inst.att, a.opts.MitmRedirectPort)
 	}
-	if quarantined {
+	if quarantined && !keepQuarantine {
 		if err := validateQuarantineAddress(qip); err != nil {
 			return err
 		}
@@ -921,13 +931,15 @@ func (a *Applier) Remove(ctx context.Context, s subject.Subject) error {
 			return err
 		}
 		log.Warnf("fastsandboxnft: incremental remove for %s failed (%v); falling back to full table rebuild", s, err)
-		if rebuildErr := a.rebuildWithoutSubjectLocked(ctx, s); rebuildErr != nil {
+		if rebuildErr := a.rebuildWithoutSubjectLocked(ctx, s, keepQuarantine); rebuildErr != nil {
 			telemetry.RecordNftablesUpdateFailed(telemetry.NftOpRemove)
 			return rebuildErr
 		}
 	}
 	delete(a.subjects, s)
-	delete(a.quarantined, s)
+	if !keepQuarantine {
+		delete(a.quarantined, s)
+	}
 	delete(a.states, s)
 	a.tableReady = true
 	a.adjustRuleCountLocked(inst.pol, nil)
@@ -939,11 +951,15 @@ func (a *Applier) Remove(ctx context.Context, s subject.Subject) error {
 // rebuildWithoutSubjectLocked atomically replaces the entire table from
 // in-memory state excluding s, preserving remaining subjects' policies and
 // unexpired DNS leases. Callers must hold a.mu.
-func (a *Applier) rebuildWithoutSubjectLocked(ctx context.Context, exclude subject.Subject) error {
+func (a *Applier) rebuildWithoutSubjectLocked(ctx context.Context, exclude subject.Subject, keepQuarantine bool) error {
 	ctx, finish := a.opts.DropTelemetry.BeginReplacement(ctx)
 	defer finish()
 	var b strings.Builder
-	if err := a.writeTableHeader(&b, &exclude); err != nil {
+	var omit *subject.Subject
+	if !keepQuarantine {
+		omit = &exclude
+	}
+	if err := a.writeTableHeader(&b, omit); err != nil {
 		return err
 	}
 	now := a.now()

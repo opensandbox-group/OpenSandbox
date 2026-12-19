@@ -15,8 +15,11 @@
 package dnsproxy
 
 import (
+	"github.com/alibaba/opensandbox/egress/pkg/firewall/nftables"
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
+	"net"
+	"net/netip"
 	"testing"
 )
 
@@ -27,6 +30,20 @@ func TestQuarantineRefusesBeforeInfraResolution(t *testing.T) {
 		q := new(dns.Msg)
 		q.SetQuestion(name, dns.TypeA)
 		w := &fakeRespWriter{}
+		p.serveDNS(w, q)
+		require.Len(t, w.msgs, 1)
+		require.Equal(t, dns.RcodeRefused, w.msgs[0].Rcode)
+	}
+}
+
+func TestSubjectQuarantineRefusesBeforeInfraResolution(t *testing.T) {
+	p := &Proxy{}
+	p.SetInfraDomain("collector.example", func(string, []nftables.ResolvedIP) { t.Fatal("quarantined query resolved") })
+	p.SetQueryQuarantineSelector(func(netip.Addr) bool { return true })
+	for _, name := range []string{"collector.example.", "ordinary.example."} {
+		q := new(dns.Msg)
+		q.SetQuestion(name, dns.TypeA)
+		w := &fakeRespWriter{remote: &net.UDPAddr{IP: net.ParseIP("198.18.1.2"), Port: 53000}}
 		p.serveDNS(w, q)
 		require.Len(t, w.msgs, 1)
 		require.Equal(t, dns.RcodeRefused, w.msgs[0].Rcode)

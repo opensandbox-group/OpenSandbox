@@ -70,9 +70,10 @@ type alwaysRuleReloadLoader interface {
 // installs deny-first enforcement (nft + gateway DNS redirect + MITM
 // interception) under the registry lock.
 type fastSandboxPolicyServer struct {
-	ctx context.Context
-	reg *subject.MemoryRegistry
-	nft fastSandboxNftApplier
+	ctx  context.Context
+	reg  *subject.MemoryRegistry
+	nft  fastSandboxNftApplier
+	scan *subjectScanRuntime
 
 	// actionGate serializes registry writers without making cancellation wait
 	// for a mutex holder. Vault transactions use mu, never this gate.
@@ -572,6 +573,10 @@ func (s *fastSandboxPolicyServer) withVaultAccess(
 		s.mu.RUnlock()
 		return vaultAccessResult{err: &vaultAccessError{http.StatusNotFound, "no subject for clientIp"}}
 	}
+	if s.scan.isIsolated(subj) {
+		s.mu.RUnlock()
+		return vaultAccessResult{err: &vaultAccessError{http.StatusConflict, "subject quarantined"}}
+	}
 	if entry, ok := s.vaults[subj]; ok && entry.fence == fence && !(entry.lazyVaultProbe && entry.vaultStateUnknown) {
 		if entry.sealed {
 			s.mu.RUnlock()
@@ -610,6 +615,9 @@ func (s *fastSandboxPolicyServer) withVaultAccess(
 	}
 	if !s.fenceMatchesLocked(subj, fence) || s.subjAtt[subj].IP.Unmap() != ip {
 		return vaultAccessResult{err: &vaultAccessError{http.StatusNotFound, "no subject for clientIp"}}
+	}
+	if s.scan.isIsolated(subj) {
+		return vaultAccessResult{err: &vaultAccessError{http.StatusConflict, "subject quarantined"}}
 	}
 	store := s.materializeVaultEntryWithProbeLocked(subj, fence, probe)
 	if s.vaultSealedLocked(subj) {
@@ -713,6 +721,7 @@ func (s *fastSandboxPolicyServer) applyPolicy(subj subject.Subject, pol *policy.
 	if err := s.reg.ApplyPolicy(subj, pol); err != nil {
 		return err
 	}
+	s.scan.setActive(subj, true)
 	log.Infof("subject %s: policy applied (defaultAction=%s, rules=%d)", subj, pol.DefaultAction, len(pol.Egress))
 	return nil
 }
@@ -970,6 +979,9 @@ func (s *fastSandboxPolicyServer) OnRegistered(subj subject.Subject, att actionh
 			return err
 		}
 	}
+	if err := s.scan.updateAddress(subj, att.IP); err != nil {
+		return err
+	}
 	log.Infof("subject %s deny-first enforced (nft + gateway redirect + mitm redirect) total=%dms denyFirst=%dms dnsRedirect=%dms mitm=%dms",
 		subj, time.Since(denyFirstStarted).Milliseconds(), dnsStarted.Sub(denyFirstStarted).Milliseconds(), dnsRedirect.Milliseconds(), time.Since(mitmStarted).Milliseconds())
 	return nil
@@ -1108,7 +1120,7 @@ func (s *fastSandboxPolicyServer) OnUnloaded(subj subject.Subject, _ actionhandl
 func (s *fastSandboxPolicyServer) unloadEnforcement(subj subject.Subject) error {
 	nftCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 	defer cancel()
-	if err := s.nft.Remove(nftCtx, subj); err != nil {
+	if err := s.removeSubjectRules(nftCtx, subj); err != nil {
 		return err
 	}
 	if err := s.releaseGatewayDNSRedirect(nftCtx, subj); err != nil {
@@ -1127,6 +1139,9 @@ func (s *fastSandboxPolicyServer) unloadEnforcement(subj subject.Subject) error 
 // failure fails the successor's registration (the Fastlet retries).
 func (s *fastSandboxPolicyServer) takeoverStaleSubject(stale subject.Subject) error {
 	if err := s.unloadEnforcement(stale); err != nil {
+		return err
+	}
+	if err := s.clearSubjectScan(stale); err != nil {
 		return err
 	}
 	log.Infof("subject %s taken over (dispatch key claimed by successor)", stale)
@@ -1192,6 +1207,7 @@ func (s *fastSandboxPolicyServer) sandboxIDForSubject(subj subject.Subject) stri
 func (s *fastSandboxPolicyServer) recordRegisteredFence(subj subject.Subject, fence subject.Fencing) {
 	s.mu.Lock()
 	s.subjFence[subj] = fence
+	s.scan.registered(subj, fence, s.subjAtt[subj].IP, s.subjAtt[subj].Gateway)
 	s.recordSubjectIntentLocked(subj, fence, false)
 	s.mu.Unlock()
 }
@@ -1240,7 +1256,15 @@ func (s *fastSandboxPolicyServer) revertToDenyFirst(subj subject.Subject, att ac
 	if err := s.nft.ApplyDenyFirst(nftCtx, subj, att); err != nil {
 		return fmt.Errorf("revert to deny-first: %w", err)
 	}
-	return s.reg.UnsetPolicy(subj)
+	return s.unsetPolicy(subj)
+}
+
+func (s *fastSandboxPolicyServer) unsetPolicy(subj subject.Subject) error {
+	if err := s.reg.UnsetPolicy(subj); err != nil {
+		return err
+	}
+	s.scan.setActive(subj, false)
+	return nil
 }
 
 // removeMitmRedirect drops the subject's interception entry, using O(1)

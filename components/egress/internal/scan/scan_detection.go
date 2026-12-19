@@ -125,8 +125,8 @@ func ConfigFromEnv(profile, mode string, lookup func(string) (string, bool)) (Co
 	if c.Mode != "detect" && c.Mode != "quarantine" {
 		return c, fmt.Errorf("invalid scan mode")
 	}
-	if profile == constants.ProfileFastSandbox || (!config.ModeUsesNft(mode) && mode != constants.PolicyForward) {
-		return c, fmt.Errorf("scan detection requires an nft-enabled ordinary sidecar")
+	if profile != constants.ProfileFastSandbox && !config.ModeUsesNft(mode) && mode != constants.PolicyForward {
+		return c, fmt.Errorf("scan detection requires an nft-enabled profile")
 	}
 	drop, err := droptelemetry.Parse(get)
 	if err != nil || drop.Mode != droptelemetry.Sample {
@@ -226,17 +226,26 @@ func ConfigFromEnv(profile, mode string, lookup func(string) (string, bool)) (Co
 	if _, err := scandetection.New(c.Detector); err != nil {
 		return c, err
 	}
-	_, port, err := net.SplitHostPort(envValue(get, constants.EnvEgressHTTPAddr, constants.DefaultEgressServerAddr))
-	if err != nil {
-		return c, err
-	}
-	ports, err := parsePorts(port)
-	if err != nil || len(ports) != 1 {
-		return c, fmt.Errorf("invalid egress API port")
-	}
-	c.Ingress = append(c.Ingress, ports[0])
-	if _, err := containment.New(c.Ingress, nil); err != nil {
-		return c, err
+	if profile == constants.ProfileFastSandbox {
+		if c.Mode == "quarantine" && get(constants.EnvEgressPolicyDir) == "" {
+			return c, fmt.Errorf("subject quarantine requires POLICY_DIR")
+		}
+		if len(c.Ingress) != 0 {
+			return c, fmt.Errorf("subject quarantine has no ingress exceptions")
+		}
+	} else {
+		_, port, err := net.SplitHostPort(envValue(get, constants.EnvEgressHTTPAddr, constants.DefaultEgressServerAddr))
+		if err != nil {
+			return c, err
+		}
+		ports, err := parsePorts(port)
+		if err != nil || len(ports) != 1 {
+			return c, fmt.Errorf("invalid egress API port")
+		}
+		c.Ingress = append(c.Ingress, ports[0])
+		if _, err := containment.New(c.Ingress, nil); err != nil {
+			return c, err
+		}
 	}
 	if c.Webhook != "" {
 		if _, err := events.NewScanWebhook(c.Webhook, nil); err != nil {

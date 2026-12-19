@@ -56,6 +56,16 @@ To balance L7 visibility against resource overhead and blast radius, OpenSandbox
 - **Intercept-all (`all`)**: Decrypts all permitted HTTPS traffic on intercepted ports, providing full L7 visibility for custom `mitmproxy` addons and request auditing alongside Credential Vault injection.
 - **Credential-bound (`credential-bound`)**: Default on Fast Sandbox (and available experimentally on container sidecars via OSEP-0023). Only TLS handshakes whose SNI matches an active Credential Vault binding are decrypted (bounded by per-sandbox and per-process connection budgets); unbound permitted HTTPS flows pass through opaquely without TLS termination, and uncertain runtime state triggers fail-closed transport fencing. See [Credential Vault](/guides/credential-vault) for operational trade-offs and HTTP/1.1 boundaries.
 
+## Fast Sandbox Subject Containment
+
+The Fast Sandbox profile shares one egress process across multiple sandboxes. The registry maps a sampled source address to the active Subject and its current binding. The detector accepts only samples with a known kernel hook and an observation time after the most recent activation. Returning to deny-first invalidates the cutoff until reactivation. Policy updates on an active binding preserve the cutoff. A new binding starts with an empty detection window. A pending decision follows the Subject across a rebind.
+
+In quarantine mode, three filter chains in `inet opensandbox-fast-sandbox` run at priority `-150`. The `quarantine_in`, `quarantine_fwd`, and `quarantine_out` chains check IPv4 and IPv6 address sets before ordinary policy, including established connections and gateway DNS after DNAT. An atomic nftables update isolates the slot and flushes its dynamic leases. The shared DNS proxy refuses queries from that Subject before checking infrastructure domains.
+
+The policy directory stores an atomic `<sandboxUID>.quarantine` marker for each isolated Subject. Startup restores isolation decisions and installs drops for markers with a slot address before replaying bindings. Takeover of a registered owner retires its marker. If the owner has yet to replay, egress persists the isolation decision without an address before releasing the old slot. When the owner registers again, the deny-first transaction isolates its new address and egress records that address in the marker.
+
+With credential-bound interception, the existing Subject worker queues `Suspend` after `Register` and invalidates snapshot acknowledgements. Rebinding or replacing the proxy process repeats the sequence. The quarantine event waits for the nftables update and confirmation from the current proxy process and registration. A separate worker handles webhook delivery so other Subjects can proceed. See [Scan Detection and Quarantine](/guides/scan-detection) for configuration and sampling limits.
+
 ## Service Mesh Compatibility
 
 ::: warning Incompatible with Transparent Mesh Sidecars and gVisor
