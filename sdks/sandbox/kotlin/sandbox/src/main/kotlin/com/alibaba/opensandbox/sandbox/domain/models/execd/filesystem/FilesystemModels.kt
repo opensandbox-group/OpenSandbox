@@ -75,7 +75,10 @@ class EntryInfo(
  *
  * @property path Destination file path where content will be written
  * @property data Content to write - can be String or ByteArray
- * @property mode Unix file permissions as integer (default: 755)
+ * @property mode Unix file permissions as octal digits in a decimal integer,
+ *   for example 644 or 755 (default: 755). An explicitly set mode is applied
+ *   after the write; when omitted, upload metadata leaves the field out so a
+ *   new file uses 0666 masked by umask and an existing file keeps its mode.
  * @property owner Owner name or decimal UID string on ordinary Unix routes (null to omit)
  * @property group Group name or decimal GID string on ordinary Unix routes (null to omit)
  * @property encoding Character encoding for String data (default: UTF-8)
@@ -84,6 +87,7 @@ class WriteEntry private constructor(
     val path: String,
     val data: Any?,
     val mode: Int,
+    internal val modeExplicit: Boolean,
     val owner: String?,
     val group: String?,
     val encoding: String,
@@ -97,6 +101,7 @@ class WriteEntry private constructor(
         private var path: String? = null
         private var data: Any? = null
         private var mode: Int = 755
+        private var modeExplicit: Boolean = false
         private var owner: String? = null
         private var group: String? = null
         private var encoding: String = "UTF-8"
@@ -115,6 +120,7 @@ class WriteEntry private constructor(
         fun mode(mode: Int): Builder {
             require(mode >= 0) { "Mode must be non-negative" }
             this.mode = mode
+            this.modeExplicit = true
             return this
         }
 
@@ -139,6 +145,7 @@ class WriteEntry private constructor(
                 path = path ?: throw IllegalArgumentException("Path must be specified"),
                 data = data,
                 mode = mode,
+                modeExplicit = modeExplicit,
                 owner = owner,
                 group = group,
                 encoding = encoding,

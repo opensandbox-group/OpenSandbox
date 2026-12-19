@@ -408,13 +408,7 @@ class FilesystemAdapter(Filesystem):
             if entry.data is None:
                 raise InvalidArgumentException("File data cannot be null")
 
-            metadata = {
-                "path": entry.path,
-                "owner": entry.owner,
-                "group": entry.group,
-                "mode": entry.mode,
-            }
-            metadata_json = json.dumps(metadata)
+            metadata_json = json.dumps(entry.upload_metadata())
             multipart_parts.append(
                 ("metadata", ("metadata", metadata_json, "application/json"))
             )
@@ -469,13 +463,7 @@ class FilesystemAdapter(Filesystem):
                 if entry.data is None:
                     raise InvalidArgumentException("File data cannot be null")
 
-                metadata = {
-                    "path": entry.path,
-                    "owner": entry.owner,
-                    "group": entry.group,
-                    "mode": entry.mode,
-                }
-                metadata_json = json.dumps(metadata)
+                metadata_json = json.dumps(entry.upload_metadata())
 
                 content: bytes | str | IOBase
                 content_type: str
@@ -546,19 +534,28 @@ class FilesystemAdapter(Filesystem):
         data: str | bytes | IOBase,
         *,
         encoding: str = "utf-8",
-        mode: int = 755,
+        mode: int | None = None,
         owner: str | None = None,
         group: str | None = None,
     ) -> None:
         """Write single file (convenience method)."""
-        entry = WriteEntry(
-            path=path,
-            data=data,
-            mode=mode,
-            owner=owner,
-            group=group,
-            encoding=encoding,
-        )
+        if mode is None:
+            entry = WriteEntry(
+                path=path,
+                data=data,
+                owner=owner,
+                group=group,
+                encoding=encoding,
+            )
+        else:
+            entry = WriteEntry(
+                path=path,
+                data=data,
+                mode=mode,
+                owner=owner,
+                group=group,
+                encoding=encoding,
+            )
         await self.write_files([entry])
 
     async def create_directories(self, entries: list[WriteEntry]) -> None:
