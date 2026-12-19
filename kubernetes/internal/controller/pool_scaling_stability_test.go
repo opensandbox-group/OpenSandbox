@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -447,7 +448,8 @@ func (a *stabilityAllocator) Schedule(context.Context, *allocSpec) (*algorithm.A
 	return &algorithm.AllocAction{}, nil
 }
 
-func TestRecreatedPoolDoesNotWaitForOldPodCreate(t *testing.T) {
+func newPoolEnvtestReconciler(t *testing.T, opts cache.Options) *PoolReconciler {
+	t.Helper()
 	env := &envtest.Environment{
 		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
 		ErrorIfCRDPathMissing: true,
@@ -457,14 +459,11 @@ func TestRecreatedPoolDoesNotWaitForOldPodCreate(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, env.Stop()) })
 
-	// Keep created Pods out of the cache to model informer lag without racing
-	// the watch. Drive Reconcile explicitly so it never sees the deletion.
+	// Run the informer cache and drive Reconcile explicitly to control event order.
 	mgr, err := ctrl.NewManager(config, ctrl.Options{
 		Scheme:  testscheme,
 		Metrics: metricsserver.Options{BindAddress: "0"},
-		Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
-			&corev1.Pod{}: {Label: labels.SelectorFromSet(labels.Set{"test.opensandbox.io/visible": "true"})},
-		}},
+		Cache:   opts,
 	})
 	require.NoError(t, err)
 	require.NoError(t, fieldindex.RegisterFieldIndexes(mgr.GetCache()))
@@ -474,34 +473,43 @@ func TestRecreatedPoolDoesNotWaitForOldPodCreate(t *testing.T) {
 	t.Cleanup(func() { cancel(); require.NoError(t, <-done) })
 	require.True(t, mgr.GetCache().WaitForCacheSync(ctx))
 
-	r := &PoolReconciler{
+	return &PoolReconciler{
 		Client:    mgr.GetClient(),
 		APIReader: mgr.GetAPIReader(),
 		Scheme:    testscheme,
 		Recorder:  record.NewFakeRecorder(10),
 		Allocator: NewDefaultAllocator(mgr.GetClient(), mgr.GetAPIReader()),
 	}
+}
+
+func createEnvtestPool(t *testing.T, r *PoolReconciler, key client.ObjectKey) *sandboxv1alpha1.Pool {
+	t.Helper()
+	pool := &sandboxv1alpha1.Pool{
+		ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name},
+		Spec: sandboxv1alpha1.PoolSpec{
+			CapacitySpec: sandboxv1alpha1.CapacitySpec{PoolMax: 2, BufferMin: 1, BufferMax: 1},
+			Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "main", Image: "busybox"}},
+			}},
+		},
+	}
+	require.NoError(t, r.Create(t.Context(), pool))
+	require.Eventually(t, func() bool {
+		var cached sandboxv1alpha1.Pool
+		return r.Get(t.Context(), key, &cached) == nil && cached.UID == pool.UID
+	}, 5*time.Second, 20*time.Millisecond)
+	return pool
+}
+
+func TestRecreatedPoolDoesNotWaitForOldPodCreate(t *testing.T) {
+	ctx := t.Context()
+	// Keep created Pods out of the cache to model informer lag without racing the watch.
+	r := newPoolEnvtestReconciler(t, cache.Options{ByObject: map[client.Object]cache.ByObject{
+		&corev1.Pod{}: {Label: labels.SelectorFromSet(labels.Set{"test.opensandbox.io/visible": "true"})},
+	}})
 	key := client.ObjectKey{Namespace: "default", Name: "recreated-pool"}
 	req := ctrl.Request{NamespacedName: key}
 	t.Cleanup(func() { poolScaleExpectations.DeleteExpectations(req.String()) })
-	createPool := func() *sandboxv1alpha1.Pool {
-		t.Helper()
-		pool := &sandboxv1alpha1.Pool{
-			ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name},
-			Spec: sandboxv1alpha1.PoolSpec{
-				CapacitySpec: sandboxv1alpha1.CapacitySpec{PoolMax: 2, BufferMin: 1, BufferMax: 1},
-				Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: "main", Image: "busybox"}},
-				}},
-			},
-		}
-		require.NoError(t, r.Create(ctx, pool))
-		require.Eventually(t, func() bool {
-			var cached sandboxv1alpha1.Pool
-			return r.Get(ctx, key, &cached) == nil && cached.UID == pool.UID
-		}, 5*time.Second, 20*time.Millisecond)
-		return pool
-	}
 	ownedPods := func(pool *sandboxv1alpha1.Pool) []string {
 		t.Helper()
 		var pods corev1.PodList
@@ -515,13 +523,13 @@ func TestRecreatedPoolDoesNotWaitForOldPodCreate(t *testing.T) {
 		return names
 	}
 
-	pool := createPool()
-	_, err = r.Reconcile(ctx, req)
+	pool := createEnvtestPool(t, r, key)
+	_, err := r.Reconcile(ctx, req)
 	require.NoError(t, err)
 	require.Len(t, ownedPods(pool), 1)
 
 	require.NoError(t, r.Delete(ctx, pool))
-	replacement := createPool()
+	replacement := createEnvtestPool(t, r, key)
 	require.NotEqual(t, pool.UID, replacement.UID)
 	_, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
@@ -532,6 +540,65 @@ func TestRecreatedPoolDoesNotWaitForOldPodCreate(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, defaultRetryTime, result.RequeueAfter)
 	require.Equal(t, created, ownedPods(replacement), "the same UID must wait for its own pending create")
+}
+
+func TestPoolScheduleFailureRefreshesReadyBufferInEnvtest(t *testing.T) {
+	ctx := t.Context()
+	r := newPoolEnvtestReconciler(t, cache.Options{})
+	key := client.ObjectKey{Namespace: "default", Name: "schedule-failure"}
+	req := ctrl.Request{NamespacedName: key}
+	t.Cleanup(func() { poolScaleExpectations.DeleteExpectations(req.String()) })
+	pool := createEnvtestPool(t, r, key)
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	var pods corev1.PodList
+	require.NoError(t, r.APIReader.List(ctx, &pods, client.InNamespace(key.Namespace)))
+	require.Len(t, pods.Items, 1)
+	pod := &pods.Items[0]
+	sandbox := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "pending", Namespace: key.Namespace},
+		Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: pool.Name, Replicas: ptr.To(int32(1))},
+	}
+	require.NoError(t, r.Create(ctx, sandbox))
+	pod.Status.Phase = corev1.PodRunning
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	require.NoError(t, r.Status().Update(ctx, pod))
+	require.Eventually(t, func() bool {
+		var cachedPod corev1.Pod
+		var cachedSandbox sandboxv1alpha1.BatchSandbox
+		return r.Get(ctx, key, pool) == nil && pool.Status.Revision != "" &&
+			r.Get(ctx, client.ObjectKeyFromObject(sandbox), &cachedSandbox) == nil &&
+			r.Get(ctx, client.ObjectKeyFromObject(pod), &cachedPod) == nil && cachedPod.ResourceVersion == pod.ResourceVersion
+	}, 5*time.Second, 20*time.Millisecond)
+	require.Zero(t, pool.Status.Available)
+
+	// Corrupting alloc-released would also invalidate the capacity snapshot.
+	allocator := r.Allocator.(*defaultAllocator)
+	syncer := allocator.syncer
+	readErr := errors.New("release read failed")
+	allocator.syncer = failingReleaseSyncer{allocationSyncer: syncer, err: readErr}
+	result, err := r.Reconcile(ctx, req)
+	require.ErrorIs(t, err, readErr)
+	require.Zero(t, result)
+	require.NoError(t, r.APIReader.Get(ctx, key, pool))
+	require.EqualValues(t, 1, pool.Status.Total)
+	require.EqualValues(t, 1, pool.Status.Available)
+	require.Zero(t, pool.Status.Allocated)
+	require.NoError(t, r.APIReader.Get(ctx, client.ObjectKeyFromObject(sandbox), sandbox))
+	require.NotContains(t, sandbox.Annotations, annoAllocStatusKey)
+
+	allocator.syncer = syncer
+	require.Eventually(t, func() bool {
+		var cached sandboxv1alpha1.Pool
+		return r.Get(ctx, key, &cached) == nil && cached.ResourceVersion == pool.ResourceVersion
+	}, 5*time.Second, 20*time.Millisecond)
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, r.APIReader.Get(ctx, client.ObjectKeyFromObject(sandbox), sandbox))
+	allocation, err := parseSandboxAllocation(sandbox)
+	require.NoError(t, err)
+	require.Equal(t, []string{pod.Name}, allocation.Pods)
 }
 
 func TestReconcilePoolUpdatesStatusWhileScaleIsPending(t *testing.T) {
