@@ -65,6 +65,6 @@ try {
 - `resize(maxIdle)` can be called from any node. The call returns after the target is written to Redis, and the current primary applies replenish or shrink work during periodic reconcile. `resize(0)` is the recommended way to drain the distributed idle buffer; wait until `snapshot().idleCount` converges to zero.
 - `releaseAllIdle()` is best-effort in distributed mode. It drains idle IDs visible during the call, but a concurrent primary may put new idle sandboxes unless the shared `maxIdle` target has been reduced first.
 - Primary-lock heartbeat is independent from warmup execution and runs at an internal interval no greater than `primaryLockTtl / 3`. A slow warmup therefore does not block lock renewal. Configure the TTL with enough margin for Redis latency, process pauses, and scheduling jitter.
-- Redis outages are surfaced as `PoolStateStoreUnavailableException`; the pool does not silently bypass shared state.
+- Redis outages are surfaced as `PoolStateStoreUnavailableException` under `FAIL_FAST` and `RETRY_NEXT_IDLE`. `DIRECT_CREATE` and `RETRY_NEXT_IDLE_THEN_CREATE` allow direct-create fallback, including when Redis becomes unavailable during an idle connection attempt. A namespace known to be destroying or destroyed always rejects acquisition.
 
 If production deployments need stronger protection against accidental mixed pool definitions, an optional pool definition version or fingerprint check that fails fast when nodes sharing the same Redis namespace disagree would be a natural extension.

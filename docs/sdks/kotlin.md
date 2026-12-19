@@ -360,6 +360,8 @@ secured.patchEgressRules(List.of(
 
 Use `SandboxPool` with `InMemoryPoolStateStore` or the `com.alibaba.opensandbox:sandbox-pool-redis` Jedis module — see [Client Pool](/guides/client-pool) and [SDK Observability](/sdks/observability).
 
+If the state store becomes unavailable after an idle sandbox fails to connect, `DIRECT_CREATE` and `RETRY_NEXT_IDLE_THEN_CREATE` can fall back to direct creation. `FAIL_FAST` and `RETRY_NEXT_IDLE` surface `PoolStateStoreUnavailableException`, and a namespace known to be destroying or destroyed still rejects acquisition under every policy.
+
 ## Configuration & Retries
 
 ### `ConnectionConfig`
