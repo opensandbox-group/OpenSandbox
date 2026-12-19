@@ -137,8 +137,7 @@ internal class FilesystemWatchStream(
 
     private fun readEvents(response: Response): Sequence<FilesystemEvent> {
         val reader = response.body?.byteStream()?.bufferedReader(Charsets.UTF_8) ?: return emptySequence()
-        return ExecdEventSupport.eventLines(reader)
-            .mapNotNull(ExecdEventSupport::eventPayload)
+        return ExecdEventSupport.eventPayloads(reader)
             .map(::decodeEvent)
             .filter { it.type != "ping" }
     }
