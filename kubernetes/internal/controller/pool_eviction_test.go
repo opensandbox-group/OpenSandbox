@@ -29,6 +29,7 @@ import (
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/algorithm"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/eviction"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
 )
 
 type stubAllocator struct {
@@ -261,7 +262,9 @@ func TestHandleEvictionRecoversAllocationsFirst(t *testing.T) {
 		},
 		Spec: sandboxv1alpha1.BatchSandboxSpec{PoolRef: "test-pool"},
 	}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod.DeepCopy(), sandbox).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
+		WithObjects(pod.DeepCopy(), sandbox).Build()
 	r := &PoolReconciler{
 		Client:    c,
 		Scheme:    scheme,

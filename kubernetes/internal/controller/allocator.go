@@ -32,6 +32,7 @@ import (
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 	algorithm "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/algorithm"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
 )
 
 type allocationStore interface {
@@ -73,8 +74,14 @@ func newInMemoryAllocationStore() allocationStore {
 func (store *inMemoryAllocationStore) RecoverPool(ctx context.Context, c client.Client, ns, poolName string) error {
 	log := logf.FromContext(ctx)
 
+	// Scope the list to the requested namespace/Pool via the manager's poolRef
+	// field index so recovering each Pool does not scan every BatchSandbox in
+	// the cluster while holding the allocator-wide recovery lock.
 	batchSandboxList := &sandboxv1alpha1.BatchSandboxList{}
-	if err := c.List(ctx, batchSandboxList); err != nil {
+	if err := c.List(ctx, batchSandboxList,
+		client.InNamespace(ns),
+		client.MatchingFields{fieldindex.IndexNameForPoolRef: poolName},
+	); err != nil {
 		return fmt.Errorf("failed to list batch sandboxes for recovery: %w", err)
 	}
 

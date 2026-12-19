@@ -26,8 +26,10 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
 )
 
 func newRecoveryTestSandbox(namespace, name, poolName string, annotations map[string]string) *sandboxv1alpha1.BatchSandbox {
@@ -63,7 +65,9 @@ func TestInMemoryAllocationStore_RecoverPoolIsolatesMalformedMetadata(t *testing
 		annoAllocStatusKey: "{",
 	})
 
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(healthy, badReleased, badAllocation).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
+		WithObjects(healthy, badReleased, badAllocation).Build()
 	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
 	ctx := context.Background()
 
@@ -91,6 +95,40 @@ func TestInMemoryAllocationStore_RecoverPoolIsolatesMalformedMetadata(t *testing
 	assert.Equal(t, "bad-released", store.pools["default/pool-b"].data["pod-b"])
 }
 
+func TestInMemoryAllocationStore_RecoverPoolScopesListToNamespaceAndPool(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
+
+	healthy := newRecoveryTestSandbox("default", "healthy", "pool-a", map[string]string{
+		annoAllocStatusKey: recoveryTestAllocationJSON(t, "pod-a"),
+	})
+	malformedOtherPool := newRecoveryTestSandbox("default", "other-pool", "pool-b", map[string]string{
+		annoAllocStatusKey: "{",
+	})
+	malformedOtherNamespace := newRecoveryTestSandbox("other", "other-ns", "pool-a", map[string]string{
+		annoAllocStatusKey: "{",
+	})
+	base := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
+		WithObjects(healthy, malformedOtherPool, malformedOtherNamespace).Build()
+
+	var listOpts client.ListOptions
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			listOpts = client.ListOptions{}
+			for _, opt := range opts {
+				opt.ApplyToList(&listOpts)
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
+	require.NoError(t, store.RecoverPool(context.Background(), c, "default", "pool-a"))
+	assert.Equal(t, "default", listOpts.Namespace)
+	assert.Equal(t, "poolRef=pool-a", listOpts.FieldSelector.String())
+	assert.Equal(t, map[string]string{"pod-a": "healthy"}, store.pools["default/pool-a"].data)
+}
+
 type listErrorClient struct {
 	client.Client
 	err error
@@ -107,7 +145,9 @@ func TestInMemoryAllocationStore_RecoverPoolKeepsSnapshotOnListFailure(t *testin
 	healthy := newRecoveryTestSandbox("default", "healthy", "pool-a", map[string]string{
 		annoAllocStatusKey: recoveryTestAllocationJSON(t, "pod-a"),
 	})
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(healthy).Build()
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
+		WithObjects(healthy).Build()
 	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
 	ctx := context.Background()
 
@@ -130,7 +170,9 @@ func TestDefaultAllocator_PoolRecoveryIsolationAndRetry(t *testing.T) {
 		annoAllocStatusKey:   recoveryTestAllocationJSON(t, "pod-b"),
 		annoAllocReleasedKey: "{",
 	})
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(healthy, broken).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
+		WithObjects(healthy, broken).Build()
 	allocator := NewDefaultAllocator(c, c)
 	ctx := context.Background()
 

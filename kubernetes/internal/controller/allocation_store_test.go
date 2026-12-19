@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
 )
 
 func TestInMemoryAllocationStore_GetAllocation_Empty(t *testing.T) {
@@ -194,6 +195,7 @@ func TestInMemoryAllocationStore_Recover(t *testing.T) {
 
 	client := fake.NewClientBuilder().
 		WithScheme(scheme).
+		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
 		WithObjects(sandbox1, sandbox2, sandbox3).
 		Build()
 
@@ -256,6 +258,7 @@ func TestInMemoryAllocationStore_Recover_ReleaseOnlyOwnPods(t *testing.T) {
 
 	client := fake.NewClientBuilder().
 		WithScheme(scheme).
+		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
 		WithObjects(sandbox2, sandbox1).
 		Build()
 
@@ -321,6 +324,7 @@ func TestInMemoryAllocationStore_Recover_ReleasePodReassignedMultipleTimes(t *te
 
 	client := fake.NewClientBuilder().
 		WithScheme(scheme).
+		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
 		WithObjects(sandbox3, sandbox2, sandbox1).
 		Build()
 
@@ -361,6 +365,7 @@ func TestInMemoryAllocationStore_Recover_ClearsExisting(t *testing.T) {
 
 	client = fake.NewClientBuilder().
 		WithScheme(scheme).
+		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
 		WithObjects(sandbox).
 		Build()
 
