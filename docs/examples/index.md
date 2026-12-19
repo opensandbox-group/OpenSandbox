@@ -41,6 +41,7 @@ Ready-to-run examples demonstrating SDK workflows, coding agents, browser/deskto
 |---------|-------------|
 | [Code Interpreter](/examples/code-interpreter) | Multi-language Jupyter execution via the Code Interpreter SDK (local & K8s Pool) |
 | [Scheduled Client Pool](/examples/client-pool-schedule) | Time-of-day idle capacity scaling with Go `SandboxPool.Resize` |
+| [BatchSandbox Pool Budget Replay](/examples/batchsandbox-pool-budget-replay) | Compare warm-capacity budgets against the same workload offline |
 | [AIO Sandbox](/examples/aio-sandbox) | Run and connect to `agent-infra/sandbox` via custom port resolution |
 | [Agent Sandbox](/examples/agent-sandbox) | Kubernetes `kubernetes-sigs/agent-sandbox` (`v1beta1`) workload provider |
 | [Agentgateway Egress](/examples/agentgateway-egress) | Centralized outbound control with `agentgateway` and Egress Forward Mode |
