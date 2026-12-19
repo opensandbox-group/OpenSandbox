@@ -680,9 +680,16 @@ func (s *Sandbox) waitForRunning(ctx context.Context, timeout time.Duration) err
 		if info.Status.State == StateRunning {
 			return nil
 		}
-		if info.Status.State == StateFailed || info.Status.State == StateTerminated {
-			return fmt.Errorf("opensandbox: sandbox %s entered terminal state: %s (%s)",
-				s.id, info.Status.State, info.Status.Reason)
+		if status := info.Status; status.State == StateFailed || status.State == StateTerminated {
+			detail := string(status.State)
+			message := strings.TrimSpace(status.Message)
+			if status.Reason != "" || message == "" {
+				detail += " (" + status.Reason + ")"
+			}
+			if message != "" {
+				detail += ": " + message
+			}
+			return fmt.Errorf("opensandbox: sandbox %s entered terminal state: %s", s.id, detail)
 		}
 		timer := time.NewTimer(2 * time.Second)
 		select {
