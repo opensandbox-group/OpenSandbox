@@ -548,12 +548,17 @@ func (allocator *defaultAllocator) getSandboxRequest(ctx context.Context, sandbo
 	if !deleting && sandbox.Spec.Replicas != nil {
 		supplement = max(*sandbox.Spec.Replicas-int32(len(allocated)), 0)
 	}
+	var minAvailable int32
+	if sandbox.Spec.AllocationPolicy != nil && sandbox.Spec.AllocationPolicy.MinAvailable != nil {
+		minAvailable = *sandbox.Spec.AllocationPolicy.MinAvailable
+	}
 	return &algorithm.SandboxRequest{
 		SandboxName:   sandbox.Name,
 		CurAllocation: allocated,
 		CurReleased:   released,
 		PodSupplement: supplement,
 		ToRelease:     toRelease,
+		MinAvailable:  minAvailable,
 	}, nil
 }
 

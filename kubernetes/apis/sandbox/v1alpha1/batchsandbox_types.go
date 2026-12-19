@@ -94,6 +94,10 @@ type BatchSandboxSpec struct {
 	// +optional
 	// +kubebuilder:validation:Optional
 	PoolRef string `json:"poolRef,omitempty"`
+	// AllocationPolicy controls how a pooled BatchSandbox acquires its initial allocation.
+	// Only supported when PoolRef is set; ignored for dedicated Template sandboxes.
+	// +optional
+	AllocationPolicy *BatchSandboxAllocationPolicy `json:"allocationPolicy,omitempty"`
 	// PodNamePrefix sets the prefix for dedicated Pod names. The controller appends
 	// a stable suffix derived from the BatchSandbox UID and the replica index.
 	// The kubelet log directory component has a 255-byte limit: reserve 63 for
@@ -157,6 +161,16 @@ const (
 	TaskResourcePolicyRetain  TaskResourcePolicy = "Retain"
 	TaskResourcePolicyRelease TaskResourcePolicy = "Release"
 )
+
+// BatchSandboxAllocationPolicy controls how a pooled BatchSandbox acquires its initial allocation.
+type BatchSandboxAllocationPolicy struct {
+	// MinAvailable is the minimum number of Pods that must be available together before the
+	// sandbox's initial allocation starts. While fewer Pods are available, allocation is deferred
+	// and other sandboxes may use those Pods. Values greater than replicas behave like replicas.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	MinAvailable *int32 `json:"minAvailable,omitempty"`
+}
 
 // BatchSandboxStatus defines the observed state of BatchSandbox.
 type BatchSandboxStatus struct {
