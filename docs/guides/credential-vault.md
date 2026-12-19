@@ -225,6 +225,12 @@ On every matching request, egress calls `POST /resolve` on the resolver with `{s
 | `OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY` | `32` | Process-wide concurrent exchange resolves (`1`–`1024`); Fast Sandbox automatically derives a per-sandbox cap of `max(1, limit/4)` when `limit > 1` (`8` by default). |
 | `OPENSANDBOX_EGRESS_ACTIVE_VAULT_TIMEOUT_MS` | `250` | Integer milliseconds (`50`–`30000`) total wait budget per request for active-vault UDS lookups in classic pull mode (including requests coalesced behind an in-flight lookup); raise under heavy CPU contention to reduce fail-closed `503` spikes. |
 
+### Prepare for scoped-match enforcement
+
+With enforcement off, egress logs one warning when it commits a vault write containing bindings that strict mode would reject. The warning counts bindings with missing or empty `match.methods`, missing or empty `match.paths`, or an explicit `/*` path. A binding can contribute to multiple counts. Fast Sandbox sends a complete replacement on each patch, so an unchanged wildcard can trigger another warning.
+
+Before setting `OPENSANDBOX_EGRESS_CREDENTIAL_VAULT_REQUIRE_SCOPED_MATCH=true`, specify the required methods and limit paths to the intended endpoints, for example `"methods": ["GET"], "paths": ["/v1/models"]`. Check existing Fast Sandbox vaults even if you see no warnings. Reloads are silent, and persisted bindings contain the expanded defaults. An omitted path list becomes `["/*"]`, which strict mode rejects on reload. Update those bindings before restarting with enforcement enabled.
+
 ### Fast Sandbox: Credential-Bound Vault Usage (Experimental)
 
 On Fast Sandbox pools, one shared egress per Fastlet Pod serves all sandboxes on that Pod. By default (`OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE` unset or `"credential-bound"`), TLS/443 connections to **unbound** SNI hosts pass through opaquely without MITM decryption, while **bound** hosts are decrypted (`HTTP/1.1` only — do not bind gRPC/HTTP2-only hosts). See [Fast Sandbox Networking](/architecture/fast-sandbox/networking#interception-mode) for architecture details.

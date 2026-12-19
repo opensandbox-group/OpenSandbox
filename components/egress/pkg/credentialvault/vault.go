@@ -322,6 +322,8 @@ func NewStoreWithRegistry(mitmGate *mitmproxy.HealthGate, requireToken func() bo
 }
 
 func (v *Store) Create(req CreateRequest, pol *policy.NetworkPolicy) (State, error) {
+	var warnings scopeWarnings
+	defer warnings.log()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.exists {
@@ -333,6 +335,7 @@ func (v *Store) Create(req CreateRequest, pol *policy.NetworkPolicy) (State, err
 		return State{}, err
 	}
 	v.publishLocked(true, 1, credentials, bindings)
+	warnings.collect(req.Bindings)
 	return v.sanitizedLocked(), nil
 }
 
@@ -342,6 +345,8 @@ func (v *Store) Create(req CreateRequest, pol *policy.NetworkPolicy) (State, err
 // create-or-replace precondition (ErrRevisionConflict on mismatch, including
 // a missing vault). Returns the sanitized state and whether it created.
 func (v *Store) Replace(req ReplaceRequest, pol *policy.NetworkPolicy) (State, bool, error) {
+	var warnings scopeWarnings
+	defer warnings.log()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	expected, err := req.precondition()
@@ -361,10 +366,13 @@ func (v *Store) Replace(req ReplaceRequest, pol *policy.NetworkPolicy) (State, b
 		return State{}, false, err
 	}
 	v.publishLocked(true, next, credentials, bindings)
+	warnings.collect(req.Bindings)
 	return v.sanitizedLocked(), created, nil
 }
 
 func (v *Store) Patch(req MutationRequest, pol *policy.NetworkPolicy) (State, error) {
+	var warnings scopeWarnings
+	defer warnings.log()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if !v.exists {
@@ -380,6 +388,7 @@ func (v *Store) Patch(req MutationRequest, pol *policy.NetworkPolicy) (State, er
 		return State{}, err
 	}
 	v.publishLocked(true, nextRevision, credentials, bindings)
+	warnings.collectPatch(req.Bindings)
 	return v.sanitizedLocked(), nil
 }
 
@@ -661,6 +670,44 @@ func normalizeBinding(b Binding) (Binding, error) {
 		return Binding{}, fmt.Errorf("binding %q: typeless exchange auth only supports https scheme", b.Name)
 	}
 	return b, nil
+}
+
+// Count only submitted bindings. Normalization fills missing methods and paths,
+// so inspecting the published state would lose the reason for a warning.
+type scopeWarnings struct {
+	implicitMethods int
+	implicitPaths   int
+	hostWidePaths   int
+}
+
+func (w *scopeWarnings) collect(bindings []Binding) {
+	for _, binding := range bindings {
+		if len(binding.Match.Methods) == 0 {
+			w.implicitMethods++
+		}
+		if len(binding.Match.Paths) == 0 {
+			w.implicitPaths++
+		} else if slices.ContainsFunc(binding.Match.Paths, func(path string) bool {
+			return strings.TrimSpace(path) == "/*"
+		}) {
+			w.hostWidePaths++
+		}
+	}
+}
+
+func (w *scopeWarnings) collectPatch(changes *BindingMutationSet) {
+	if changes != nil {
+		w.collect(changes.Add)
+		w.collect(changes.Replace)
+	}
+}
+
+// Deferred before locking so the log sink runs after the store is unlocked.
+func (w *scopeWarnings) log() {
+	if *w != (scopeWarnings{}) {
+		log.Warnf("credential vault: scoped-match enforcement would reject this write (implicit methods=%d, implicit paths=%d, explicit /*=%d). Set match.methods and narrow match.paths before enabling %s",
+			w.implicitMethods, w.implicitPaths, w.hostWidePaths, constants.EnvCredentialVaultRequireScopedMatch)
+	}
 }
 
 func (v *Store) normalizeBinding(b Binding) (Binding, error) {
