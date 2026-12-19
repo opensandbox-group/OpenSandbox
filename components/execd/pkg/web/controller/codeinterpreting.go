@@ -46,6 +46,7 @@ type codeExecutionRunner interface {
 	Execute(request *runtime.ExecuteCodeRequest) error
 	GetContext(session string) (runtime.CodeContext, error)
 	GetCommandStatus(session string) (*runtime.CommandStatus, error)
+	ListRunningCommands(after *runtime.CommandListPosition, limit int) ([]runtime.CommandStatus, bool)
 	ListContext(language string) ([]runtime.CodeContext, error)
 	DeleteLanguageContext(language runtime.Language) error
 	DeleteContext(session string) error

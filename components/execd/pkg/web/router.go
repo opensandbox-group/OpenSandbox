@@ -127,6 +127,7 @@ func registerExecutionRoutes(r *gin.Engine) {
 
 	command := r.Group("/command")
 	{
+		command.GET("", withCode(func(c *controller.CodeInterpretingController) { c.ListCommands() }))
 		command.POST("", withCode(func(c *controller.CodeInterpretingController) { c.RunCommand() }))
 		command.DELETE("", withCode(func(c *controller.CodeInterpretingController) { c.InterruptCommand() }))
 		command.GET("/status/:id", withCode(func(c *controller.CodeInterpretingController) { c.GetCommandStatus() }))
