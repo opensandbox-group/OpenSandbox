@@ -1824,6 +1824,83 @@ class SandboxPoolTest {
     }
 
     @Test
+    fun `serial release finishes the current kill and leaves the next idle ID on interruption`() {
+        val store = InMemoryPoolStateStore()
+        store.putIdle("test-pool", "first")
+        store.putIdle("test-pool", "second")
+        val started = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val killed = AtomicBoolean()
+        val manager = mockk<SandboxManager>(relaxed = true)
+        every { manager.killSandbox("first") } answers {
+            started.countDown()
+            killed.set(finish.await(5, TimeUnit.SECONDS))
+        }
+        val pool = buildDiscardedCleanupPool(store, manager, mockk(), Duration.ofSeconds(2))
+        val count = AtomicInteger()
+        val interrupted = AtomicBoolean()
+        val caller =
+            Thread {
+                count.set(pool.releaseAllIdle())
+                interrupted.set(Thread.currentThread().isInterrupted)
+            }
+
+        caller.start()
+        try {
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            caller.interrupt()
+            caller.join(200)
+            assertTrue(caller.isAlive)
+            verify(exactly = 0) { manager.close() }
+        } finally {
+            finish.countDown()
+            caller.join(5_000)
+        }
+        assertFalse(caller.isAlive)
+        assertTrue(killed.get())
+        assertTrue(interrupted.get())
+        assertEquals(1, count.get())
+        assertEquals("second", store.tryTakeIdle("test-pool"))
+        verify(exactly = 1) { manager.killSandbox("first") }
+        verify(exactly = 0) { manager.killSandbox("second") }
+        verify(exactly = 1) { manager.close() }
+    }
+
+    @Test
+    fun `serial release leaves idle IDs alone if already interrupted`() {
+        val store = InMemoryPoolStateStore()
+        store.putIdle("test-pool", "first")
+        val manager = mockk<SandboxManager>(relaxed = true)
+        val pool = buildDiscardedCleanupPool(store, manager, mockk(), Duration.ofSeconds(2))
+        val count = AtomicInteger(-1)
+        val caller =
+            Thread {
+                Thread.currentThread().interrupt()
+                count.set(pool.releaseAllIdle())
+            }
+        caller.start()
+        caller.join(5_000)
+        assertEquals(0, count.get())
+        assertEquals("first", store.tryTakeIdle("test-pool"))
+        verify(exactly = 0) { manager.killSandbox(any()) }
+    }
+
+    @Test
+    fun `serial release continues after a best-effort kill fails`() {
+        val store = InMemoryPoolStateStore()
+        store.putIdle("test-pool", "first")
+        store.putIdle("test-pool", "second")
+        val manager = mockk<SandboxManager>(relaxed = true)
+        every { manager.killSandbox("first") } throws IllegalStateException("kill failed")
+        val pool = buildDiscardedCleanupPool(store, manager, mockk(), Duration.ofSeconds(2))
+
+        assertEquals(2, pool.releaseAllIdle())
+        verify(exactly = 1) { manager.killSandbox("first") }
+        verify(exactly = 1) { manager.killSandbox("second") }
+        verify(exactly = 1) { manager.close() }
+    }
+
+    @Test
     fun `releaseAllIdle waits for kills before closing manager when caller is interrupted`() {
         val store = InMemoryPoolStateStore()
         store.putIdle("test-pool", "id-1")
