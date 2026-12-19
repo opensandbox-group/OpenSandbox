@@ -111,7 +111,7 @@ func (m *MergedView) resolveRel(path string) (string, error) {
 		}
 		return strings.TrimPrefix(cleaned, m.LowerDir+"/"), nil
 	}
-	if strings.HasPrefix(cleaned, "..") {
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("path traversal denied: %s", path)
 	}
 	return cleaned, nil
