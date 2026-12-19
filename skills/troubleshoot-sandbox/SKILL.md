@@ -40,7 +40,9 @@ opensandbox diagnostics logs <sandbox-id> --scope container -o raw
 
 **HTTP:**
 ```bash
-curl http://<server-domain>/v1/sandboxes/<sandbox-id>/diagnostics/summary
+curl http://<server-domain>/v1/sandboxes/<sandbox-id>/diagnostics/context
+curl "http://<server-domain>/v1/sandboxes/<sandbox-id>/diagnostics/events?scope=runtime"
+curl "http://<server-domain>/v1/sandboxes/<sandbox-id>/diagnostics/logs?scope=container"
 ```
 
 The CLI commands return:
@@ -62,17 +64,9 @@ opensandbox diagnostics events <sandbox-id> --scope all -o raw
 
 **HTTP:**
 ```bash
-# Get more log lines
-curl "http://<server-domain>/v1/sandboxes/<sandbox-id>/diagnostics/logs?tail=500"
-
-# Get logs from recent time window
-curl "http://<server-domain>/v1/sandboxes/<sandbox-id>/diagnostics/logs?since=30m"
-
-# Detailed container/pod inspection
-curl "http://<server-domain>/v1/sandboxes/<sandbox-id>/diagnostics/inspect"
-
-# More events
-curl "http://<server-domain>/v1/sandboxes/<sandbox-id>/diagnostics/events?limit=100"
+# Collect all built-in log and event streams
+curl "http://<server-domain>/v1/sandboxes/<sandbox-id>/diagnostics/logs?scope=all"
+curl "http://<server-domain>/v1/sandboxes/<sandbox-id>/diagnostics/events?scope=all"
 ```
 
 ### Step 4: Diagnose common problems
@@ -102,11 +96,12 @@ Based on the diagnosis, suggest one of:
 
 ## API Reference
 
-All diagnostics endpoints return `text/plain` and are available at:
+Diagnostics endpoints return `application/json`:
+- `context` returns `backendType` and `backendIdentifiers`.
+- `logs` and `events` require `scope` and return a JSON descriptor containing either inline `content` (`text/plain; charset=utf-8`) or a `contentUrl` download link (plus optional `truncated` and `warnings` fields).
 
 | Endpoint | Query Params | Description |
 |----------|-------------|-------------|
-| `GET /v1/sandboxes/{id}/diagnostics/summary` | `tail` (default 50), `event_limit` (default 20) | Combined inspect + events + logs |
-| `GET /v1/sandboxes/{id}/diagnostics/logs` | `tail` (default 100), `since` (e.g. 10m, 1h) | Container/pod logs |
-| `GET /v1/sandboxes/{id}/diagnostics/inspect` | - | Container/pod detailed state |
-| `GET /v1/sandboxes/{id}/diagnostics/events` | `limit` (default 50) | Container/pod events |
+| `GET /v1/sandboxes/{id}/diagnostics/context` | - | Runtime backend type and diagnostic identifiers |
+| `GET /v1/sandboxes/{id}/diagnostics/logs` | `scope` (required, e.g. `container`, `all`) | JSON descriptor for sandbox logs |
+| `GET /v1/sandboxes/{id}/diagnostics/events` | `scope` (required, e.g. `runtime`, `all`) | JSON descriptor for sandbox events |
