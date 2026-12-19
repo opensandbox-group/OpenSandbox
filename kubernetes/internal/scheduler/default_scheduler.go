@@ -246,15 +246,13 @@ func (sch *defaultTaskScheduler) UpdatePods(pods []*corev1.Pod) {
 // Tasks whose names are already tracked are silently skipped, making this
 // safe to call with the full task list during a scale-out reconciliation.
 func (sch *defaultTaskScheduler) AddTasks(tasks []*api.Task) error {
-	newNodes, err := initTaskNodes(tasks)
-	if err != nil {
-		return err
-	}
-	for _, node := range newNodes {
-		if _, exists := sch.taskNodeByNameIndex[node.Name]; !exists {
-			sch.taskNodes = append(sch.taskNodes, node)
-			sch.taskNodeByNameIndex[node.Name] = node
+	for _, task := range tasks {
+		if _, exists := sch.taskNodeByNameIndex[task.Name]; exists {
+			continue
 		}
+		node := newTaskNode(task)
+		sch.taskNodes = append(sch.taskNodes, node)
+		sch.taskNodeByNameIndex[task.Name] = node
 	}
 	return nil
 }
@@ -280,22 +278,23 @@ func (sch *defaultTaskScheduler) StopTask() []Task {
 }
 
 func initTaskNodes(tasks []*api.Task) ([]*taskNode, error) {
-	size := len(tasks)
-	taskNodes := make([]*taskNode, size)
-	for idx := 0; idx < size; idx++ {
-		task := tasks[idx]
-		tNode := &taskNode{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: task.Name,
-			},
-			Spec: taskSpec{
-				Process:         task.Process,
-				PodTemplateSpec: task.PodTemplateSpec,
-			},
-		}
-		taskNodes[idx] = tNode
+	taskNodes := make([]*taskNode, len(tasks))
+	for idx, task := range tasks {
+		taskNodes[idx] = newTaskNode(task)
 	}
 	return taskNodes, nil
+}
+
+func newTaskNode(task *api.Task) *taskNode {
+	return &taskNode{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: task.Name,
+		},
+		Spec: taskSpec{
+			Process:         task.Process,
+			PodTemplateSpec: task.PodTemplateSpec,
+		},
+	}
 }
 
 // collectTaskStatus from Pod via endpoint
