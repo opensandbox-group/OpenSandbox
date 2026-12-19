@@ -107,24 +107,26 @@ class CommandsAdapterTest {
     }
 
     @Test
+    fun `background rejects EOF after init and reports the command ID`() {
+        mockWebServer.enqueue(MockResponse().setBody("""data: {"type":"init","text":"exec-bg","timestamp":1}""" + "\n\n"))
+
+        val error =
+            assertThrows<SandboxException> {
+                commandsAdapter.run(RunCommandRequest.builder().command("sleep 30").background(true).build())
+            }
+
+        assertEquals("COMMAND_STREAM_INCOMPLETE", error.error.code)
+        assertEquals("exec-bg", error.executionId)
+        assertTrue(error.message.orEmpty().contains("exec-bg"))
+    }
+
+    @Test
     fun `foreground rejects EOF without a terminal event`() {
         mockWebServer.enqueue(MockResponse().setBody("""data: {"type":"stdout","text":"partial","timestamp":1}""" + "\n\n"))
 
         val error =
             assertThrows<SandboxException> {
                 commandsAdapter.run(RunCommandRequest.builder().command("echo test").build())
-            }
-
-        assertEquals("COMMAND_STREAM_INCOMPLETE", error.error.code)
-    }
-
-    @Test
-    fun `background rejects EOF without a terminal event`() {
-        mockWebServer.enqueue(MockResponse().setBody("""data: {"type":"init","text":"cmd-1","timestamp":1}""" + "\n\n"))
-
-        val error =
-            assertThrows<SandboxException> {
-                commandsAdapter.run(RunCommandRequest.builder().command("echo test").background(true).build())
             }
 
         assertEquals("COMMAND_STREAM_INCOMPLETE", error.error.code)
@@ -695,6 +697,9 @@ data: {"type":"execution_complete","execution_time":100,"timestamp":167253120100
                 }
 
             assertEquals("COMMAND_STREAM_INCOMPLETE", error.error.code)
+            assertEquals(null, error.executionId)
+            assertTrue(error.message.orEmpty().contains("session_id=sess-matrix"))
+            assertTrue(!error.message.orEmpty().contains("execution_id="))
             assertEquals(expectedStdout, seenStdout)
             assertEquals(index + 1, mockWebServer.requestCount)
         }

@@ -43,11 +43,18 @@ def resolve_run_in_session_timeout(timeout: timedelta | None) -> int | None:
     raise InvalidArgumentException("timeout must be a datetime.timedelta or None")
 
 
-def require_command_terminal(execution: Execution) -> None:
+def require_command_terminal(execution: Execution, *, session_id: str | None = None) -> None:
     if execution.complete is None and execution.error is None:
+        execution_id = execution.id if session_id is None else None
+        message = "Command stream ended without a terminal event"
+        if session_id is not None:
+            message += f" (session_id={session_id})"
+        elif execution_id:
+            message += f" (execution_id={execution_id})"
         raise SandboxInternalException(
-            "Command stream ended without a terminal event",
+            message,
             error=SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
+            execution_id=execution_id,
         )
 
 

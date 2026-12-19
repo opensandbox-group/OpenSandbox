@@ -25,7 +25,7 @@ public static class SandboxErrorCodes
     public const string InternalUnknownError = "INTERNAL_UNKNOWN_ERROR";
 
     /// <summary>
-    /// The foreground command stream ended without a completion or execution error event.
+    /// The command stream ended without a completion or execution error event.
     /// </summary>
     public const string CommandStreamIncomplete = "COMMAND_STREAM_INCOMPLETE";
 
@@ -113,6 +113,11 @@ public class SandboxException : Exception
     /// Gets the request ID from the server response when available.
     /// </summary>
     public string? RequestId { get; }
+
+    /// <summary>
+    /// Gets the command ID received before an incomplete stream ended, or null for bash sessions.
+    /// </summary>
+    public string? ExecutionId { get; internal init; }
 
     /// <summary>
     /// Initializes a new instance of the <see cref="SandboxException"/> class.

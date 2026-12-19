@@ -225,7 +225,8 @@ internal sealed class CommandsAdapter : IExecdCommands
             handlers,
             isBackground: false,
             cancellationToken,
-            requireTerminal: true).ConfigureAwait(false);
+            requireTerminal: true,
+            sessionId: sessionId).ConfigureAwait(false);
     }
 
     public async Task DeleteSessionAsync(string sessionId, CancellationToken cancellationToken = default)
@@ -451,7 +452,8 @@ internal sealed class CommandsAdapter : IExecdCommands
         ExecutionHandlers? handlers,
         bool isBackground,
         CancellationToken cancellationToken,
-        bool requireTerminal = false)
+        bool requireTerminal = false,
+        string? sessionId = null)
     {
         var execution = new Execution();
         var dispatcher = new ExecutionEventDispatcher(execution, handlers);
@@ -466,9 +468,19 @@ internal sealed class CommandsAdapter : IExecdCommands
 
         if (requireTerminal && execution.Complete == null && execution.Error == null)
         {
+            var commandId = sessionId == null ? execution.Id : null;
+            var message = "Command stream ended without a terminal event";
+            if (sessionId != null)
+                message += $" (session_id={sessionId})";
+            else if (commandId != null)
+                message += $" (execution_id={commandId})";
+
             throw new SandboxException(
-                "Command stream ended without a terminal event",
-                error: new SandboxError(SandboxErrorCodes.CommandStreamIncomplete));
+                message,
+                error: new SandboxError(SandboxErrorCodes.CommandStreamIncomplete))
+            {
+                ExecutionId = commandId
+            };
         }
 
         if (!isBackground)

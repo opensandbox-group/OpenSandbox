@@ -398,7 +398,7 @@ class CommandsAdapter(Commands):
             )
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
-        require_command_terminal(execution)
+        require_command_terminal(execution, session_id=session_id)
         return execution
 
     async def delete_session(self, session_id: str) -> None:

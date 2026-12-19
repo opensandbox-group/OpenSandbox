@@ -63,8 +63,9 @@ class Commands(Protocol):
 
         Raises:
             SandboxException: if the operation fails
-            SandboxInternalException: if a foreground stream ends normally without a
-                completion or execution error event. Handlers may have received partial output.
+            SandboxInternalException: if the command stream ends normally without a
+                completion or execution error event. If available, use the exception's
+                ``execution_id`` to check the command status before retrying.
         """
         ...
 

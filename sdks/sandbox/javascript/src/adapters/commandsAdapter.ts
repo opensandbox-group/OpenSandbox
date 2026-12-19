@@ -109,10 +109,16 @@ function assertNonBlank(value: string, field: string): void {
   }
 }
 
-function requireTerminalEvent(execution: CommandExecution): void {
+function requireTerminalEvent(execution: CommandExecution, sessionId?: string): void {
   if (execution.complete == null && execution.error == null) {
+    const executionId = sessionId == null ? execution.id : undefined;
+    let message = "Command stream ended without a terminal event";
+    if (sessionId != null) message += ` (session_id=${sessionId})`;
+    else if (executionId) message += ` (execution_id=${executionId})`;
+
     throw new SandboxException({
-      message: "Command stream ended without a terminal event",
+      message,
+      executionId,
       error: new SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
     });
   }
@@ -417,7 +423,7 @@ export class CommandsAdapter implements ExecdCommands {
       handlers,
       true,
     );
-    requireTerminalEvent(execution);
+    requireTerminalEvent(execution, sessionId);
     return execution;
   }
 

@@ -75,25 +75,39 @@ public class CommandsAdapterTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public async Task Command_RejectsEofWithoutTerminalEvent(bool argv, bool background)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BackgroundCommand_RejectsEofAfterInitAndReportsCommandId(bool argv)
     {
-        var options = new RunCommandOptions { Background = background };
-        var frame = background
-            ? "data: {\"type\":\"init\",\"text\":\"cmd-1\"}\n\n"
-            : "data: {\"type\":\"stdout\",\"text\":\"partial\"}\n\n";
+        using var stream = new CommandEventStream("data: {\"type\":\"init\",\"text\":\"exec-bg\",\"timestamp\":1}\n\n");
+        var adapter = CreateAdapter(new StubHttpMessageHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(stream) })));
+        var options = new RunCommandOptions { Background = true };
+
+        var error = await Assert.ThrowsAsync<SandboxException>(() => argv
+            ? adapter.RunAsync(new[] { "sleep", "30" }, options)
+            : adapter.RunAsync("sleep 30", options));
+
+        error.Error.Code.Should().Be(SandboxErrorCodes.CommandStreamIncomplete);
+        error.ExecutionId.Should().Be("exec-bg");
+        error.Message.Should().Contain("exec-bg");
+        stream.Disposed.Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ForegroundCommand_RejectsEofWithoutTerminalEvent(bool argv)
+    {
         var adapter = CreateAdapter(new StubHttpMessageHandler((_, _) =>
             Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new StringContent(frame, Encoding.UTF8, "text/event-stream")
+                Content = new StringContent("data: {\"type\":\"stdout\",\"text\":\"partial\"}\n\n", Encoding.UTF8, "text/event-stream")
             })));
 
         var error = await Assert.ThrowsAsync<SandboxException>(() => argv
-            ? adapter.RunAsync(new[] { "echo", "test" }, options)
-            : adapter.RunAsync("echo test", options));
+            ? adapter.RunAsync(new[] { "echo", "test" })
+            : adapter.RunAsync("echo test"));
 
         error.Error.Code.Should().Be("COMMAND_STREAM_INCOMPLETE");
     }
@@ -768,6 +782,8 @@ data: {"type":"error","error":{"ename":"CommandExecError","evalue":"7","tracebac
                 adapter.RunInSessionAsync("sess-incomplete", "export X=1", handlers: handlers));
 
             error.Error.Code.Should().Be(SandboxErrorCodes.CommandStreamIncomplete);
+            error.ExecutionId.Should().BeNull();
+            error.Message.Should().Contain("session_id=sess-incomplete").And.NotContain("execution_id=");
             seenStdout.Should().Equal(expectedStdout);
             handler.RequestUris.Should().ContainSingle();
         }

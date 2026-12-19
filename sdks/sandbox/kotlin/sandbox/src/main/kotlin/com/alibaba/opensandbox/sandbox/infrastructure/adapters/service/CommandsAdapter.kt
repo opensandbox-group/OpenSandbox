@@ -140,12 +140,22 @@ internal class CommandsAdapter(
         return execution
     }
 
-    private fun requireTerminalEvent(execution: Execution) {
+    private fun requireTerminalEvent(
+        execution: Execution,
+        sessionId: String? = null,
+    ) {
         if (execution.complete == null && execution.error == null) {
+            val commandId = if (sessionId == null) execution.id else null
+            val context =
+                when {
+                    sessionId != null -> " (session_id=$sessionId)"
+                    commandId != null -> " (execution_id=$commandId)"
+                    else -> ""
+                }
             throw SandboxException(
-                message = "Command stream ended without a terminal event",
+                message = "Command stream ended without a terminal event$context",
                 error = SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
-            )
+            ).apply { executionId = commandId }
         }
     }
 
@@ -273,7 +283,7 @@ internal class CommandsAdapter(
         request: RunInSessionRequest,
     ): Execution {
         val execution = runSessionCommand(sessionId, request)
-        requireTerminalEvent(execution)
+        requireTerminalEvent(execution, sessionId)
         return execution
     }
 
