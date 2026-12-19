@@ -29,6 +29,7 @@ kubectl apply -f k8s/console-ingress.example.yaml
 
 - Replace `YOUR_REGISTRY/...` image tags
 - Set `LIFECYCLE_API_BASE`, `BFF_CORS_ORIGINS`, `BFF_K8S_*_DEPLOYMENT`
+- Set `BFF_CORS_ORIGINS` to the console's public origin; the BFF refuses shell WebSockets and state-changing requests from any origin that is neither listed there nor the `Host` it receives
 - Set Ingress `host`
 - Align [../web/nginx.conf](../web/nginx.conf) BFF upstream with Service DNS
 
