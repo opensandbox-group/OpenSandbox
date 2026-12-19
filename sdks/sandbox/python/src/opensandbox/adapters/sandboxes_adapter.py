@@ -715,10 +715,13 @@ class SandboxesAdapter(Sandboxes):
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     async def renew_sandbox_expiration(
-        self, sandbox_id: str, new_expiration_time: datetime
+        self, sandbox_id: str, new_expiration_time: datetime | None
     ) -> SandboxRenewResponse:
-        """Extend the expiration time of a sandbox."""
-        logger.info(f"Renew sandbox {sandbox_id} expiration to {new_expiration_time}")
+        """Extend or clear the expiration time of a sandbox."""
+        expiration_log = (
+            "manual-cleanup" if new_expiration_time is None else new_expiration_time
+        )
+        logger.info(f"Renew sandbox {sandbox_id} expiration to {expiration_log}")
 
         try:
             from opensandbox.api.lifecycle.api.sandboxes import (

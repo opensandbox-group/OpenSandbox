@@ -184,3 +184,51 @@ def test_renew_expiration_returns_409_for_manual_cleanup_sandbox(
         "code": "DOCKER::INVALID_EXPIRATION",
         "message": "Sandbox sbx-manual does not have automatic expiration enabled.",
     }
+
+
+def test_renew_expiration_accepts_null_and_returns_null_expires_at(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    calls: list[tuple[str, datetime | None]] = []
+
+    class StubService:
+        @staticmethod
+        def renew_expiration(sandbox_id: str, request) -> RenewSandboxExpirationResponse:
+            calls.append((sandbox_id, request.expires_at))
+            return RenewSandboxExpirationResponse(expires_at=None)
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+
+    response = client.post(
+        "/v1/sandboxes/sbx-001/renew-expiration",
+        headers=auth_headers,
+        json={"expiresAt": None},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"expiresAt": None}
+    assert calls == [("sbx-001", None)]
+
+
+def test_renew_expiration_rejects_missing_expires_at_field(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    renew = MagicMock()
+    monkeypatch.setattr(lifecycle.sandbox_service, "renew_expiration", renew)
+
+    response = client.post(
+        "/v1/sandboxes/sbx-001/renew-expiration",
+        headers=auth_headers,
+        json={},
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {
+        "code": "SANDBOX::INVALID_PARAMETER",
+        "message": "body.expiresAt: Field required",
+    }
+    renew.assert_not_called()

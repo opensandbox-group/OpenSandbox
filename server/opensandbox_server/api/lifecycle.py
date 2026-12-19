@@ -344,7 +344,6 @@ def resume_sandbox(
 @router.post(
     "/sandboxes/{sandbox_id}/renew-expiration",
     response_model=RenewSandboxExpirationResponse,
-    response_model_exclude_none=True,
     responses={
         200: {"description": "Sandbox expiration updated successfully"},
         400: {"model": ErrorResponse, "description": "The request was invalid or malformed"},
@@ -361,11 +360,13 @@ def renew_sandbox_expiration(
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
 ) -> RenewSandboxExpirationResponse:
     """
-    Renew sandbox expiration.
+    Renew or clear sandbox expiration.
 
-    Sets the absolute expiration time of a sandbox to the supplied future timestamp.
-    This may shorten, preserve, or extend the current expiration.
-    The creation-time limit server.max_sandbox_timeout_seconds does not apply.
+    Sets the absolute expiration time of a sandbox to the supplied future timestamp,
+    or clears automatic expiration (transitioning to manual cleanup mode) when
+    ``expiresAt`` is ``null``.
+    When non-null, this may shorten, preserve, or extend the current expiration;
+    the creation-time limit server.max_sandbox_timeout_seconds does not apply.
     """
     return sandbox_service.renew_expiration(sandbox_id, request)
 

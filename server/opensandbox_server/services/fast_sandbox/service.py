@@ -937,6 +937,17 @@ class FastSandboxService(SandboxService, ExtensionService):
         """Persist the absolute expiry on the Sandbox CRD."""
         if extend_only:
             raise NotImplementedError("Fast Sandbox does not support renew-on-access")
+        if request.expires_at is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": (
+                        "expiresAt: clearing expiration (expiresAt: null) is not supported on fsb: "
+                        "fast-sandbox has no non-expiring sandboxes."
+                    ),
+                },
+            )
         namespace, prefetched = self._resolve_sandbox_for_lookup(sandbox_id)
         normalized = ensure_future_expiration(request.expires_at)
         # The CRD stores whole seconds; report that value, as create does.

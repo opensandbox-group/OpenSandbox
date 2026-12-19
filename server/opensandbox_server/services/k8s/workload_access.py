@@ -36,6 +36,15 @@ def _workload_labels(workload: Any) -> dict[str, str]:
     return {str(k): str(v) for k, v in labels.items()}
 
 
+def _workload_resource_version(workload: Any) -> str | None:
+    if isinstance(workload, dict):
+        rv = (workload.get("metadata") or {}).get("resourceVersion")
+    else:
+        metadata = getattr(workload, "metadata", None)
+        rv = getattr(metadata, "resource_version", None) if metadata is not None else None
+    return rv if isinstance(rv, str) and rv else None
+
+
 def _enforce_tenant_ownership(workload: Any, sandbox_id: str) -> None:
     """Hide another tenant's sandbox as 404 when API keys share a namespace."""
     tenant = get_current_tenant()
@@ -51,8 +60,12 @@ def _get_owned_workload_or_404(
     workload_provider: Any,
     namespace: str,
     sandbox_id: str,
+    *,
+    use_cache: bool = True,
 ) -> Any:
-    workload = _get_workload_or_404(workload_provider, namespace, sandbox_id)
+    workload = _get_workload_or_404(
+        workload_provider, namespace, sandbox_id, use_cache=use_cache
+    )
     _enforce_tenant_ownership(workload, sandbox_id)
     return workload
 
@@ -61,11 +74,16 @@ def _get_workload_or_404(
     workload_provider: Any,
     namespace: str,
     sandbox_id: str,
+    *,
+    use_cache: bool = True,
 ) -> Any:
-    workload = workload_provider.get_workload(
-        sandbox_id=sandbox_id,
-        namespace=namespace,
-    )
+    kwargs: dict[str, Any] = {
+        "sandbox_id": sandbox_id,
+        "namespace": namespace,
+    }
+    if not use_cache:
+        kwargs["use_cache"] = False
+    workload = workload_provider.get_workload(**kwargs)
     if not workload:
         raise _build_sandbox_not_found_error(sandbox_id)
     return workload

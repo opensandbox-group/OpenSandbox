@@ -1113,8 +1113,9 @@ class SandboxRenewResponse(BaseModel):
     Response returned when renewing a sandbox expiration time.
     """
 
-    expires_at: datetime = Field(
-        description="The new absolute expiration time in UTC (RFC 3339 format).",
+    expires_at: datetime | None = Field(
+        default=None,
+        description="The new absolute expiration time in UTC (RFC 3339 format). Null means manual cleanup mode.",
         alias="expires_at",
     )
 

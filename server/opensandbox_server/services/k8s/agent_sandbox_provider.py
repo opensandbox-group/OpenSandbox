@@ -497,6 +497,7 @@ class AgentSandboxProvider(WorkloadProvider):
         namespace: str,
         *,
         allow_informer_start: bool = True,
+        use_cache: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """Get Sandbox CRD by sandbox ID, trying all candidate resource names."""
         candidates = self._resource_name_candidates(sandbox_id)
@@ -509,6 +510,7 @@ class AgentSandboxProvider(WorkloadProvider):
                 plural=self.plural,
                 name=name,
                 allow_informer_start=allow_informer_start,
+                use_cache=use_cache,
             )
             if workload:
                 return workload

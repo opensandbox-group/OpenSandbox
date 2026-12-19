@@ -236,17 +236,18 @@ class SandboxesSync(Protocol):
         ...
 
     def renew_sandbox_expiration(
-        self, sandbox_id: str, new_expiration_time: datetime
+        self, sandbox_id: str, new_expiration_time: datetime | None
     ) -> SandboxRenewResponse:
         """
-        Renew the expiration time of a sandbox.
+        Renew the expiration time of a sandbox, or clear it for manual cleanup.
 
         Args:
             sandbox_id: Unique identifier of the sandbox.
-            new_expiration_time: New expiration timestamp (timezone-aware recommended).
+            new_expiration_time: New expiration timestamp (timezone-aware recommended),
+                or None to disable automatic expiration.
 
         Returns:
-            Renew response including the new expiration time.
+            Renew response including the new expiration time (or None for manual cleanup).
 
         Raises:
             SandboxException: If the operation fails.

@@ -4300,6 +4300,213 @@ def test_long_expiration_rearms_at_platform_timeout_without_deleting():
         container.remove.assert_not_called()
 
 
+def test_renew_expiration_null_transitions_ttl_sandbox_to_manual_cleanup(tmp_path):
+    service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(root=tmp_path / "metadata")
+    initial_expiration = datetime.now(timezone.utc) + timedelta(hours=1)
+    container = _mock_container(
+        "sandbox-1",
+        extra_labels={SANDBOX_EXPIRES_AT_LABEL: initial_expiration.isoformat()},
+    )
+    timer = MagicMock()
+    service._expiration_timers["sandbox-1"] = timer
+    service._sandbox_expirations["sandbox-1"] = initial_expiration
+
+    with patch.object(service, "_get_container_by_sandbox_id", return_value=container):
+        response = service.renew_expiration(
+            "sandbox-1", RenewSandboxExpirationRequest(expiresAt=None)
+        )
+        # Idempotent null -> null transition
+        repeat = service.renew_expiration(
+            "sandbox-1", RenewSandboxExpirationRequest(expiresAt=None)
+        )
+        # null -> future timestamp remains rejected with 409
+        with pytest.raises(HTTPException) as exc_info:
+            service.renew_expiration(
+                "sandbox-1",
+                RenewSandboxExpirationRequest(
+                    expiresAt=datetime.now(timezone.utc) + timedelta(hours=2)
+                ),
+            )
+
+    labels = container.attrs["Config"]["Labels"]
+    assert response.expires_at is None
+    assert repeat.expires_at is None
+    assert exc_info.value.status_code == status.HTTP_409_CONFLICT
+    assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_EXPIRATION
+    timer.cancel.assert_called_once()
+    assert "sandbox-1" not in service._expiration_timers
+    assert "sandbox-1" not in service._sandbox_expirations
+    assert service._metadata_store.is_manual_cleanup("sandbox-1") is True
+    assert service._metadata_store.get_expiration("sandbox-1") is None
+    assert service._has_manual_cleanup(labels, "sandbox-1") is True
+    assert service._get_tracked_expiration("sandbox-1", labels) is None
+    assert service._container_to_sandbox(container, "sandbox-1").expires_at is None
+
+
+def test_renew_expiration_null_is_idempotent_for_created_manual_cleanup_sandbox(tmp_path):
+    service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(root=tmp_path / "metadata")
+    container = _mock_container(
+        "manual-id",
+        extra_labels={SANDBOX_MANUAL_CLEANUP_LABEL: "true"},
+    )
+
+    with patch.object(service, "_get_container_by_sandbox_id", return_value=container):
+        response = service.renew_expiration(
+            "manual-id", RenewSandboxExpirationRequest(expiresAt=None)
+        )
+
+    assert response.expires_at is None
+
+
+def test_renew_expiration_null_survives_restart_despite_immutable_expires_label(tmp_path):
+    metadata_root = tmp_path / "metadata"
+    past_label_expiration = datetime.now(timezone.utc) - timedelta(hours=1)
+    container = _mock_container(
+        "sandbox-restart",
+        extra_labels={SANDBOX_EXPIRES_AT_LABEL: past_label_expiration.isoformat()},
+    )
+
+    # First server instance transitions sandbox TTL -> null.
+    service1 = DockerSandboxService(config=_app_config())
+    service1._metadata_store = DockerMetadataStore(root=metadata_root)
+    with patch.object(service1, "_get_container_by_sandbox_id", return_value=container):
+        res = service1.renew_expiration(
+            "sandbox-restart", RenewSandboxExpirationRequest(expiresAt=None)
+        )
+    assert res.expires_at is None
+
+    # Simulate server restart: brand-new service instance sharing the metadata store,
+    # while the container still carries the immutable past SANDBOX_EXPIRES_AT_LABEL.
+    # _restore_existing_sandboxes() uses sparse=True listing (top-level "Labels").
+    sparse_container = MagicMock()
+    sparse_container.attrs = {"Labels": dict(container.attrs["Config"]["Labels"])}
+    service2 = DockerSandboxService(config=_app_config())
+    service2._metadata_store = DockerMetadataStore(root=metadata_root)
+    with (
+        patch.object(service2.docker_client.containers, "list", return_value=[sparse_container]),
+        patch.object(service2, "_expire_sandbox") as mock_expire,
+        patch.object(service2, "_schedule_expiration") as mock_schedule,
+    ):
+        service2._restore_existing_sandboxes()
+
+    mock_expire.assert_not_called()
+    mock_schedule.assert_not_called()
+    container.kill.assert_not_called()
+    container.remove.assert_not_called()
+
+    labels = container.attrs["Config"]["Labels"]
+    assert service2._has_manual_cleanup(labels, "sandbox-restart") is True
+    assert service2._get_tracked_expiration("sandbox-restart", labels) is None
+    assert service2._container_to_sandbox(container, "sandbox-restart").expires_at is None
+
+    with patch.object(service2, "_get_container_by_sandbox_id", return_value=container):
+        assert (
+            service2.renew_expiration(
+                "sandbox-restart", RenewSandboxExpirationRequest(expiresAt=None)
+            ).expires_at
+            is None
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            service2.renew_expiration(
+                "sandbox-restart",
+                RenewSandboxExpirationRequest(
+                    expiresAt=datetime.now(timezone.utc) + timedelta(hours=1)
+                ),
+            )
+    assert exc_info.value.status_code == status.HTTP_409_CONFLICT
+    assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_EXPIRATION
+
+
+def test_expire_sandbox_aborts_when_manual_cleanup_persisted(tmp_path):
+    service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(root=tmp_path / "metadata")
+    past_expiration = datetime.now(timezone.utc) - timedelta(minutes=5)
+    container = _mock_container(
+        "sandbox-1",
+        extra_labels={SANDBOX_EXPIRES_AT_LABEL: past_expiration.isoformat()},
+    )
+    service._metadata_store.set_expiration("sandbox-1", None)
+
+    with (
+        patch.object(service, "_get_container_by_sandbox_id", return_value=container),
+        patch.object(service, "_schedule_expiration") as mock_schedule,
+    ):
+        service._expire_sandbox("sandbox-1")
+
+    container.kill.assert_not_called()
+    container.remove.assert_not_called()
+    mock_schedule.assert_not_called()
+
+
+def test_expire_sandbox_skips_retry_on_transient_error_when_manual_cleanup_persisted(tmp_path):
+    service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(root=tmp_path / "metadata")
+    service._metadata_store.set_expiration("sandbox-1", None)
+
+    with (
+        patch.object(
+            service,
+            "_get_container_by_sandbox_id",
+            side_effect=HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="boom"),
+        ),
+        patch.object(service, "_schedule_expiration") as mock_schedule,
+    ):
+        service._expire_sandbox("sandbox-1")
+
+    mock_schedule.assert_not_called()
+
+
+def test_renew_expiration_null_fails_with_500_when_persistence_fails(tmp_path):
+    service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(root=tmp_path / "metadata")
+    initial_expiration = datetime.now(timezone.utc) + timedelta(hours=1)
+    container = _mock_container(
+        "sandbox-1",
+        extra_labels={SANDBOX_EXPIRES_AT_LABEL: initial_expiration.isoformat()},
+    )
+    timer = MagicMock()
+    service._expiration_timers["sandbox-1"] = timer
+    service._sandbox_expirations["sandbox-1"] = initial_expiration
+
+    with (
+        patch.object(service, "_get_container_by_sandbox_id", return_value=container),
+        patch.object(service._metadata_store, "set_expiration", side_effect=OSError("disk full")),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            service.renew_expiration("sandbox-1", RenewSandboxExpirationRequest(expiresAt=None))
+
+    assert exc_info.value.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+    assert exc_info.value.detail["code"] == SandboxErrorCodes.INTERNAL_ERROR
+    timer.cancel.assert_not_called()
+    assert "sandbox-1" in service._sandbox_expirations
+
+
+def test_delete_sandbox_cleans_up_persisted_manual_cleanup_override(tmp_path):
+    service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(root=tmp_path / "metadata")
+    container = _mock_container(
+        "sandbox-del",
+        extra_labels={
+            SANDBOX_EXPIRES_AT_LABEL: (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        },
+    )
+
+    with (
+        patch.object(service, "_get_container_by_sandbox_id", return_value=container),
+        patch.object(service, "_cleanup_egress_sidecar"),
+        patch.object(service, "_cleanup_windows_oem_volume"),
+        patch.object(service, "_cleanup_managed_volumes"),
+    ):
+        service.renew_expiration("sandbox-del", RenewSandboxExpirationRequest(expiresAt=None))
+        assert service._metadata_store.is_manual_cleanup("sandbox-del") is True
+
+        service.delete_sandbox("sandbox-del")
+
+    assert service._metadata_store.is_manual_cleanup("sandbox-del") is False
+
+
 def test_get_tracked_expiration_prefers_persisted_override(tmp_path):
     service = DockerSandboxService(config=_app_config())
     service._metadata_store = DockerMetadataStore(root=tmp_path / "metadata")

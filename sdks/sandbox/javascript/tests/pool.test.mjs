@@ -26,6 +26,7 @@ import {
   PooledSandboxCreateReason,
   Sandbox,
   SandboxPool,
+  SandboxPoolManager,
   SandboxReadyTimeoutException,
 } from "../dist/index.js";
 
@@ -52,7 +53,7 @@ function createPoolFixture({ healthById = {}, renewFailureIds = new Set(), sdkSa
     async renewSandboxExpiration(sandboxId, body) {
       calls.push({ method: "renew", sandboxId, body });
       if (renewFailureIds.has(sandboxId)) throw new Error("renew failed");
-      return { expiresAt: new Date(body.expiresAt) };
+      return { expiresAt: body.expiresAt === null ? null : new Date(body.expiresAt) };
     },
     async deleteSandbox(sandboxId) {
       calls.push({ method: "kill", sandboxId });
@@ -816,4 +817,125 @@ test("pool warmup create uses a metrics-disabled connection config", async (t) =
   assert.equal(captured.find((entry) => entry.reason === PooledSandboxCreateReason.WARMUP).disableMetrics, true);
   assert.equal(captured.find((entry) => entry.reason === PooledSandboxCreateReason.DIRECT_CREATE).disableMetrics, false);
   assert.equal(connectionConfig.disableMetrics, false);
+});
+
+test("SandboxPool.acquire supports sandboxTimeoutSeconds: null on idle hit and direct create while keeping idle TTL", async (t) => {
+  const fixture = createPoolFixture();
+  const store = new InMemoryPoolStateStore();
+  const pool = SandboxPool.create({
+    poolName: "manual-expiry-pool",
+    maxIdle: 1,
+    idleTimeoutSeconds: 600,
+    stateStore: store,
+    connectionConfig: fixture.connectionConfig,
+    creationSpec: { image: "ubuntu", adapterFactory: fixture.adapterFactory },
+    sandboxCreator: fixture.sandboxCreator,
+  });
+  t.after(() => pool.shutdown(false));
+  await pool.start();
+
+  // Warmup keeps the configured positive idle safety TTL.
+  await eventually(async () => (await pool.snapshot()).idleCount === 1);
+  assert.ok(
+    fixture.calls.some(
+      (call) => call.method === "warmup-renew" && call.id === "warm-1" && call.timeoutSeconds === 600,
+    ),
+  );
+
+  // Idle hit with sandboxTimeoutSeconds: null sends expiresAt: null.
+  const idleHit = await pool.acquire({ sandboxTimeoutSeconds: null });
+  assert.equal(idleHit.id, "warm-1");
+  assert.ok(
+    fixture.calls.some(
+      (call) => call.method === "renew" && call.sandboxId === "warm-1" && call.body.expiresAt === null,
+    ),
+  );
+  await idleHit.close();
+
+  // Direct create with sandboxTimeoutSeconds: null calls sandbox.renew(null).
+  const directFixture = createPoolFixture();
+  const directPool = SandboxPool.create({
+    poolName: "manual-expiry-direct-pool",
+    maxIdle: 0,
+    connectionConfig: directFixture.connectionConfig,
+    creationSpec: { image: "ubuntu", adapterFactory: directFixture.adapterFactory },
+    sandboxCreator: directFixture.sandboxCreator,
+  });
+  t.after(() => directPool.shutdown(false));
+  await directPool.start();
+  const direct = await directPool.acquire({
+    policy: AcquirePolicy.DIRECT_CREATE,
+    sandboxTimeoutSeconds: null,
+  });
+  assert.equal(direct.id, "warm-1");
+  assert.ok(
+    directFixture.calls.some(
+      (call) => call.method === "warmup-renew" && call.id === "warm-1" && call.timeoutSeconds === null,
+    ),
+  );
+  await direct.close();
+});
+
+test("SandboxPool.acquire rejects invalid numeric sandboxTimeoutSeconds", async (t) => {
+  const fixture = createPoolFixture();
+  const store = new InMemoryPoolStateStore();
+  const pool = SandboxPool.create({
+    poolName: "invalid-timeout-pool",
+    maxIdle: 0,
+    stateStore: store,
+    connectionConfig: fixture.connectionConfig,
+    creationSpec: { image: "ubuntu", adapterFactory: fixture.adapterFactory },
+    sandboxCreator: fixture.sandboxCreator,
+  });
+  t.after(() => pool.shutdown(false));
+  await pool.start();
+  await store.putIdle("invalid-timeout-pool", "idle-1");
+
+  for (const invalid of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    await assert.rejects(
+      pool.acquire({ sandboxTimeoutSeconds: invalid }),
+      /sandboxTimeoutSeconds must be a positive number/,
+    );
+  }
+  assert.equal((await pool.snapshot()).idleCount, 1);
+  assert.equal(fixture.calls.length, 0);
+});
+
+test("SandboxPool.releaseAllIdle and SandboxPoolManager.destroy explicitly kill idle slots", async (t) => {
+  const releaseFixture = createPoolFixture();
+  const releaseStore = new InMemoryPoolStateStore();
+  const pool = SandboxPool.create({
+    poolName: "explicit-release-pool",
+    maxIdle: 0,
+    stateStore: releaseStore,
+    connectionConfig: releaseFixture.connectionConfig,
+    creationSpec: { image: "ubuntu", adapterFactory: releaseFixture.adapterFactory },
+  });
+  t.after(() => pool.shutdown(false));
+  await pool.start();
+  await releaseStore.putIdle("explicit-release-pool", "idle-a");
+  await releaseStore.putIdle("explicit-release-pool", "idle-b");
+
+  assert.equal(await pool.releaseAllIdle(), 2);
+  assert.deepEqual(
+    releaseFixture.calls.filter((call) => call.method === "kill").map((call) => call.sandboxId).sort(),
+    ["idle-a", "idle-b"],
+  );
+
+  const destroyFixture = createPoolFixture();
+  const destroyStore = new InMemoryPoolStateStore();
+  await destroyStore.setIdleEntryTtl("explicit-destroy-pool", 60);
+  await destroyStore.putIdle("explicit-destroy-pool", "idle-c");
+  await destroyStore.putIdle("explicit-destroy-pool", "idle-d");
+  const poolManager = new SandboxPoolManager({
+    stateStore: destroyStore,
+    connectionConfig: destroyFixture.connectionConfig,
+    adapterFactory: destroyFixture.adapterFactory,
+  });
+  const result = await poolManager.destroy("explicit-destroy-pool");
+  assert.equal(result.killedIdleCount, 2);
+  assert.deepEqual(
+    destroyFixture.calls.filter((call) => call.method === "kill").map((call) => call.sandboxId).sort(),
+    ["idle-c", "idle-d"],
+  );
 });

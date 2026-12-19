@@ -43,7 +43,7 @@ function createSandboxesStub() {
     },
     async renewSandboxExpiration(sandboxId, body) {
       calls.push({ method: "renewSandboxExpiration", args: [sandboxId, body] });
-      return { expiresAt: new Date(body.expiresAt) };
+      return { expiresAt: body.expiresAt === null ? null : new Date(body.expiresAt) };
     },
     async createSnapshot(sandboxId, body) {
       calls.push({ method: "createSnapshot", args: [sandboxId, body] });
@@ -181,4 +181,33 @@ test("SandboxManager.close leaves caller-initialized transports open", async () 
 
   assert.equal(closeCalls, 0);
   await connectionConfig.closeTransport();
+});
+
+test("SandboxManager.renewSandbox supports null and rejects invalid timeoutSeconds", async () => {
+  const { sandboxes, calls } = createSandboxesStub();
+  const manager = SandboxManager.create({
+    adapterFactory: {
+      createLifecycleStack() {
+        return { sandboxes };
+      },
+    },
+  });
+
+  try {
+    const cleared = await manager.renewSandbox("sbx-42", null);
+    assert.equal(cleared.expiresAt, null);
+    assert.deepEqual(calls, [
+      { method: "renewSandboxExpiration", args: ["sbx-42", { expiresAt: null }] },
+    ]);
+
+    for (const invalid of [0, -5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      await assert.rejects(
+        manager.renewSandbox("sbx-42", invalid),
+        /timeoutSeconds must be a positive finite number or null/,
+      );
+    }
+    assert.equal(calls.length, 1);
+  } finally {
+    await manager.close();
+  }
 });

@@ -22,13 +22,15 @@ import httpx
 import pytest
 
 from opensandbox.config import ConnectionConfig
+from opensandbox.exceptions import InvalidArgumentException
 from opensandbox.manager import SandboxManager
 from opensandbox.models.diagnostics import DiagnosticContent
+from opensandbox.models.sandboxes import SandboxRenewResponse
 
 
 class _SandboxServiceStub:
     def __init__(self) -> None:
-        self.renew_calls: list[tuple[object, datetime]] = []
+        self.renew_calls: list[tuple[object, datetime | None]] = []
         self.pause_calls: list[object] = []
         self.snapshot_calls: list[tuple[str, object]] = []
 
@@ -41,8 +43,11 @@ class _SandboxServiceStub:
     async def kill_sandbox(self, _sandbox_id):  # pragma: no cover
         raise RuntimeError("not used")
 
-    async def renew_sandbox_expiration(self, sandbox_id, new_expiration_time: datetime) -> None:
+    async def renew_sandbox_expiration(
+        self, sandbox_id, new_expiration_time: datetime | None
+    ) -> SandboxRenewResponse:
         self.renew_calls.append((sandbox_id, new_expiration_time))
+        return SandboxRenewResponse(expires_at=new_expiration_time)
 
     async def pause_sandbox(self, sandbox_id) -> None:
         self.pause_calls.append(sandbox_id)
@@ -105,7 +110,24 @@ async def test_manager_renew_uses_utc_datetime() -> None:
 
     assert len(svc.renew_calls) == 1
     _, dt = svc.renew_calls[0]
+    assert dt is not None
     assert dt.tzinfo is timezone.utc
+
+
+@pytest.mark.asyncio
+async def test_manager_renew_none_and_invalid_timeout() -> None:
+    svc = _SandboxServiceStub()
+    mgr = SandboxManager(svc, ConnectionConfig())
+
+    sid = str(uuid4())
+    response = await mgr.renew_sandbox(sid, None)
+    assert response.expires_at is None
+    assert svc.renew_calls == [(sid, None)]
+
+    for invalid in (timedelta(0), timedelta(seconds=-5)):
+        with pytest.raises(InvalidArgumentException):
+            await mgr.renew_sandbox(sid, invalid)
+    assert len(svc.renew_calls) == 1
 
 
 @pytest.mark.asyncio
