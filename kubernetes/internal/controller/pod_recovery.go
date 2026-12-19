@@ -16,6 +16,8 @@ package controller
 
 import (
 	"context"
+	stderrors "errors"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -331,7 +333,22 @@ func (r *BatchSandboxReconciler) recoverStuckPods(ctx context.Context, batchSbx 
 		}
 		// Skip graceful termination: on a broken node the kubelet may never
 		// confirm the delete, blocking the same-name recreation.
-		if err := r.Delete(ctx, pod, client.GracePeriodSeconds(0)); err != nil && !errors.IsNotFound(err) {
+		// UID guards against replacement. A Pod can recover with the same UID,
+		// so also check resourceVersion even if benign updates delay recovery.
+		if err := r.Delete(ctx, pod, client.GracePeriodSeconds(0),
+			client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion}); err != nil {
+			if errors.IsNotFound(err) {
+				// The Pod deletion event already triggers reconciliation.
+				continue
+			}
+			// A terminal Pod may emit no further events. Retry transient failures
+			// without polling indefinitely on permission or validation errors.
+			if shouldRetryPodRecoveryDelete(err) {
+				durationStore.Push(key, defaultRetryTime)
+			}
+			if errors.IsConflict(err) {
+				continue
+			}
 			log.Error(err, "Failed to delete stuck pod", "pod", pod.Name, "reason", failure.Reason)
 			r.Recorder.Eventf(batchSbx, corev1.EventTypeWarning, eventReasonFailedDelete,
 				"Failed to delete stuck pod %s: %v", pod.Name, err)
@@ -343,4 +360,16 @@ func (r *BatchSandboxReconciler) recoverStuckPods(ctx context.Context, batchSbx 
 			"Deleted pod %s stuck in %s; it will be recreated to retry on another node",
 			pod.Name, failure.Reason)
 	}
+}
+
+func shouldRetryPodRecoveryDelete(err error) bool {
+	var status errors.APIStatus
+	if !stderrors.As(err, &status) {
+		// Transport failures may have no API status.
+		return true
+	}
+	code := status.Status().Code
+	return errors.IsConflict(err) || errors.IsTooManyRequests(err) ||
+		errors.IsTimeout(err) || errors.IsServerTimeout(err) ||
+		code == http.StatusRequestTimeout || code >= http.StatusInternalServerError
 }
