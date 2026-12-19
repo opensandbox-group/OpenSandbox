@@ -27,6 +27,9 @@ type SandboxRequest struct {
 	CurReleased   []string
 	PodSupplement int32
 	ToRelease     []string
+	// MinAvailable, when positive, defers the initial allocation (while CurAllocation is empty)
+	// until at least this many Pods are available together.
+	MinAvailable int32
 }
 
 // AllocAction represents the result of a scheduling decision.
