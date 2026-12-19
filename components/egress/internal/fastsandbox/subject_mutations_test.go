@@ -946,3 +946,423 @@ func requireSnapshotContent(t *testing.T, want, got *fastSandboxSubjectSnapshot)
 	require.Equal(t, want.vaultRevision, got.vaultRevision)
 	require.Equal(t, want.policyEpoch, got.policyEpoch)
 }
+
+func attachTLSAdmissionFault(
+	t *testing.T,
+	s *fastSandboxPolicyServer,
+	uid, runtimeID, attachmentID, outcome string,
+) (*mitmproxy.SubjectRevisionIPCConfig, *snapshotFault, func()) {
+	t.Helper()
+	o := subjectTestOwner(t)
+	launch, configs := subjectAddonLauncher(t, o)
+	_, err := o.launch(context.Background(), mitmproxy.Config{}, launch)
+	require.NoError(t, err)
+	h := (*configs)[0].SubjectRevisionIPC
+	fault, proxy := startSnapshotFaultForUID(t, h, uid, outcome, "vault-write")
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(fault.retryRelease) }) }
+	t.Cleanup(release)
+	proxy.TLSAdmission = true
+	client, err := revision.NewSubjectLifecycleClient(proxy.SocketPath, proxy.SessionToken, proxy.ControlGeneration)
+	require.NoError(t, err)
+	s.startSubjectDrainWithTLSAdmission(true)
+	t.Cleanup(func() { s.subjectDrain.cancel(); <-s.subjectDrain.done })
+	s.policyCommitMu.Lock()
+	s.recordBindingSnapshot(subject.FromSandboxUID(uid), subject.Fencing{RuntimeInstanceID: runtimeID, AttachmentID: attachmentID})
+	s.policyCommitMu.Unlock()
+	s.publishSubjectClient(client, proxy)
+	return h, fault, release
+}
+
+func publishReplacementTLSFault(
+	t *testing.T,
+	s *fastSandboxPolicyServer,
+	uid, outcome string,
+) (*mitmproxy.SubjectRevisionIPCConfig, *snapshotFault, func()) {
+	t.Helper()
+	o := subjectTestOwner(t)
+	launch, configs := subjectAddonLauncher(t, o)
+	_, err := o.launch(context.Background(), mitmproxy.Config{}, launch)
+	require.NoError(t, err)
+	h := (*configs)[0].SubjectRevisionIPC
+	fault, proxy := startSnapshotFaultForUID(t, h, uid, outcome, "vault-write")
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(fault.retryRelease) }) }
+	t.Cleanup(release)
+	proxy.TLSAdmission = true
+	client, err := revision.NewSubjectLifecycleClient(proxy.SocketPath, proxy.SessionToken, proxy.ControlGeneration)
+	require.NoError(t, err)
+	s.publishSubjectClient(client, proxy)
+	return h, fault, release
+}
+
+func TestFastSandboxCredentialBoundLiveSetBindingACK(t *testing.T) {
+	altPolicy := policyAllowAlt()
+
+	t.Run("active-update-confirmed-and-releases-action-gate", func(t *testing.T) {
+		s, _, _ := fastSandboxTestServer(t)
+		uid, runtimeID, attachmentID := testUID, testFenceR, testFenceA
+		require.Equal(t, 200, doAction(t, s, bindBody(t, uid, testIP, runtimeID, attachmentID, 1, vaultAllowPolicy())).Code)
+		require.Equal(t, 200, doAction(t, s, hookBody(t, uid, runtimeID, attachmentID, constants.HookDataPlaneReady)).Code)
+
+		h, fault, release := attachTLSAdmissionFault(t, s, uid, runtimeID, attachmentID, "")
+		before := checkMutationInstalled(t, s, h, uid, runtimeID, attachmentID)
+
+		result := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			result <- doAction(t, s, bindBody(t, uid, testIP, runtimeID, attachmentID, 2, &altPolicy))
+		}()
+
+		select {
+		case <-fault.retryReached:
+		case <-time.After(5 * time.Second):
+			t.Fatal("receiver did not receive active SET_BINDING snapshot")
+		}
+		select {
+		case rec := <-result:
+			t.Fatalf("active SET_BINDING returned %d before receiver confirmed", rec.Code)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		// Verify actionGate and commit stripe are released while waiting for ACK:
+		// an unrelated subject's initial SET_BINDING must complete immediately.
+		otherDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			otherDone <- doAction(t, s, bindBody(t, "u-other", "10.0.0.99", "rt-other", "att-other", 1, vaultAllowPolicy()))
+		}()
+		select {
+		case rec := <-otherDone:
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		case <-time.After(1 * time.Second):
+			t.Fatal("unrelated SET_BINDING blocked while active SET_BINDING awaited proxy ACK")
+		}
+
+		release()
+		select {
+		case rec := <-result:
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		case <-time.After(5 * time.Second):
+			t.Fatal("active SET_BINDING did not return after receiver confirmed")
+		}
+		s.mu.Lock()
+		ack := s.subjectDrain.acked[subject.FromSandboxUID(uid)]
+		s.mu.Unlock()
+		require.Greater(t, ack.identity.DecisionEpoch, before.DecisionEpoch)
+	})
+
+	t.Run("active-update-rejected", func(t *testing.T) {
+		s, _, _ := fastSandboxTestServer(t)
+		uid, runtimeID, attachmentID := testUID, testFenceR, testFenceA
+		require.Equal(t, 200, doAction(t, s, bindBody(t, uid, testIP, runtimeID, attachmentID, 1, vaultAllowPolicy())).Code)
+		require.Equal(t, 200, doAction(t, s, hookBody(t, uid, runtimeID, attachmentID, constants.HookDataPlaneReady)).Code)
+
+		h, fault, release := attachTLSAdmissionFault(t, s, uid, runtimeID, attachmentID, "revision_rejected")
+		checkMutationInstalled(t, s, h, uid, runtimeID, attachmentID)
+
+		result := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			result <- doAction(t, s, bindBody(t, uid, testIP, runtimeID, attachmentID, 2, &altPolicy))
+		}()
+		select {
+		case <-fault.retryReached:
+		case <-time.After(5 * time.Second):
+			t.Fatal("receiver did not receive active SET_BINDING snapshot")
+		}
+		release()
+		select {
+		case rec := <-result:
+			require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+			require.Equal(t, bindingProxyInstallationNotConfirmed+"\n", rec.Body.String())
+		case <-time.After(5 * time.Second):
+			t.Fatal("rejected active SET_BINDING did not return")
+		}
+	})
+
+	t.Run("active-removal-and-same-fence-retry-require-ack", func(t *testing.T) {
+		s, _, _ := fastSandboxTestServer(t)
+		uid, runtimeID, attachmentID := testUID, testFenceR, testFenceA
+		require.Equal(t, 200, doAction(t, s, bindBody(t, uid, testIP, runtimeID, attachmentID, 1, vaultAllowPolicy())).Code)
+		require.Equal(t, 200, doAction(t, s, hookBody(t, uid, runtimeID, attachmentID, constants.HookDataPlaneReady)).Code)
+
+		// First attempt: receiver rejects the removal snapshot -> 503.
+		h, fault, release := attachTLSAdmissionFault(t, s, uid, runtimeID, attachmentID, "revision_rejected")
+		checkMutationInstalled(t, s, h, uid, runtimeID, attachmentID)
+
+		result := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			result <- doAction(t, s, bindBody(t, uid, testIP, runtimeID, attachmentID, 2, nil))
+		}()
+		select {
+		case <-fault.retryReached:
+		case <-time.After(5 * time.Second):
+			t.Fatal("receiver did not receive active removal snapshot")
+		}
+		release()
+		select {
+		case rec := <-result:
+			require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+			require.Equal(t, bindingProxyInstallationNotConfirmed+"\n", rec.Body.String())
+		case <-time.After(5 * time.Second):
+			t.Fatal("rejected active removal did not return")
+		}
+
+		// Subject is now StateDenying, but removalConfirmPending must prevent
+		// a same-fence retry from bypassing proxy confirmation — even if an
+		// intervening Denying non-removal SET_BINDING lands before the retry.
+		st, ok := s.reg.Get(subject.FromSandboxUID(uid))
+		require.True(t, ok)
+		require.Equal(t, subject.StateDenying, st)
+		require.Equal(t, http.StatusOK, doAction(t, s, bindBody(t, uid, testIP, runtimeID, attachmentID, 2, &altPolicy)).Code)
+
+		// Attach a fresh healthy barrier receiver (new child epoch) and retry same-fence null SET_BINDING.
+		h2, fault2, release2 := publishReplacementTLSFault(t, s, uid, "")
+		checkMutationInstalled(t, s, h2, uid, runtimeID, attachmentID)
+
+		retryResult := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			retryResult <- doAction(t, s, bindBody(t, uid, testIP, runtimeID, attachmentID, 2, nil))
+		}()
+		select {
+		case <-fault2.retryReached:
+		case <-time.After(5 * time.Second):
+			t.Fatal("receiver did not receive retried removal snapshot")
+		}
+		select {
+		case rec := <-retryResult:
+			t.Fatalf("retried removal bypassed ACK with status %d", rec.Code)
+		case <-time.After(50 * time.Millisecond):
+		}
+		release2()
+		select {
+		case rec := <-retryResult:
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		case <-time.After(5 * time.Second):
+			t.Fatal("retried removal did not return after receiver confirmed")
+		}
+		s.mu.Lock()
+		_, stillPending := s.subjectDrain.removalConfirmPending[subject.FromSandboxUID(uid)]
+		s.mu.Unlock()
+		require.False(t, stillPending)
+	})
+
+	t.Run("denying-initial-and-null-set-stay-async", func(t *testing.T) {
+		s, _, _ := fastSandboxTestServer(t)
+		uid, runtimeID, attachmentID := testUID, testFenceR, testFenceA
+		require.Equal(t, 200, doAction(t, s, bindBody(t, uid, testIP, runtimeID, attachmentID, 1, vaultAllowPolicy())).Code)
+
+		// Subject stays Denying (no data-plane-ready). Hold receiver at barrier.
+		h, fault, release := attachTLSAdmissionFault(t, s, uid, runtimeID, attachmentID, "")
+		checkMutationInstalled(t, s, h, uid, runtimeID, attachmentID)
+
+		// Both a Denying policy SET_BINDING and a Denying null SET_BINDING must
+		// return 200 immediately without waiting for retryRelease.
+		require.Equal(t, http.StatusOK, doAction(t, s, bindBody(t, uid, testIP, runtimeID, attachmentID, 2, &altPolicy)).Code)
+		select {
+		case <-fault.retryReached:
+		case <-time.After(5 * time.Second):
+			t.Fatal("receiver did not receive denying SET_BINDING snapshot")
+		}
+		require.Equal(t, http.StatusOK, doAction(t, s, bindBody(t, uid, testIP, runtimeID, attachmentID, 3, nil)).Code)
+		release()
+	})
+}
+
+func TestFastSandboxCredentialBoundLiveImportACK(t *testing.T) {
+	t.Run("policy-import-active-confirmed-and-superseded", func(t *testing.T) {
+		ph := newPolicyPersistHarness(t)
+		uid, runtimeID, attachmentID := policyTestUID, testFenceR, testFenceA
+		ph.readySubject(t, uid, vaultTestIP)
+
+		h, fault, release := attachTLSAdmissionFault(t, ph.srv, uid, runtimeID, attachmentID, "")
+		before := checkMutationInstalled(t, ph.srv, h, uid, runtimeID, attachmentID)
+
+		bundleRev5 := filepath.Join(t.TempDir(), "bundle", uid+"-r5.json")
+		ph.seedPolicyBundle(t, bundleRev5, 5, policyAllowAlt())
+		bundleRev3 := filepath.Join(t.TempDir(), "bundle", uid+"-r3.json")
+		ph.seedPolicyBundle(t, bundleRev3, 3, policyAllow())
+
+		impResult := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			impResult <- doAction(t, ph.srv, policySnapshotBody(t, uid, runtimeID, attachmentID, "POLICY_IMPORT", bundleRev5, nil))
+		}()
+		select {
+		case <-fault.retryReached:
+		case <-time.After(5 * time.Second):
+			t.Fatal("receiver did not receive active POLICY_IMPORT snapshot")
+		}
+		select {
+		case rec := <-impResult:
+			t.Fatalf("active POLICY_IMPORT returned %d before receiver confirmed", rec.Code)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		// Commit stripe must be released while waiting: concurrent GET succeeds.
+		getDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() { getDone <- doPolicy(t, ph.srv, http.MethodGet, uid, "", "") }()
+		select {
+		case rec := <-getDone:
+			doc, _ := decodePolicyRelayDoc(t, rec)
+			require.Equal(t, int64(5), doc.Revision)
+		case <-time.After(1 * time.Second):
+			t.Fatal("concurrent policy GET blocked while POLICY_IMPORT awaited proxy ACK")
+		}
+
+		// Superseded import (rev 3 < local rev 5) must also wait until rev 5 is confirmed.
+		supersededResult := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			supersededResult <- doAction(t, ph.srv, policySnapshotBody(t, uid, runtimeID, attachmentID, "POLICY_IMPORT", bundleRev3, nil))
+		}()
+		select {
+		case rec := <-supersededResult:
+			t.Fatalf("superseded POLICY_IMPORT returned %d before rev 5 was confirmed", rec.Code)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		release()
+		for _, ch := range []chan *httptest.ResponseRecorder{impResult, supersededResult} {
+			select {
+			case rec := <-ch:
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			case <-time.After(5 * time.Second):
+				t.Fatal("POLICY_IMPORT did not complete after receiver confirmed")
+			}
+		}
+		doc, _ := decodePolicyRelayDoc(t, doPolicy(t, ph.srv, http.MethodGet, uid, "", ""))
+		require.Equal(t, int64(5), doc.Revision, "superseded import must not roll back revision 5")
+		ph.srv.mu.Lock()
+		ack := ph.srv.subjectDrain.acked[subject.FromSandboxUID(uid)]
+		ph.srv.mu.Unlock()
+		require.Greater(t, ack.identity.DecisionEpoch, before.DecisionEpoch)
+		require.EqualValues(t, 5, ack.identity.PolicyEpoch)
+	})
+
+	t.Run("policy-import-active-rejected", func(t *testing.T) {
+		ph := newPolicyPersistHarness(t)
+		uid, runtimeID, attachmentID := policyTestUID, testFenceR, testFenceA
+		ph.readySubject(t, uid, vaultTestIP)
+
+		h, fault, release := attachTLSAdmissionFault(t, ph.srv, uid, runtimeID, attachmentID, "revision_rejected")
+		checkMutationInstalled(t, ph.srv, h, uid, runtimeID, attachmentID)
+
+		bundleRev5 := filepath.Join(t.TempDir(), "bundle", uid+"-r5.json")
+		ph.seedPolicyBundle(t, bundleRev5, 5, policyAllowAlt())
+		bundleRev3 := filepath.Join(t.TempDir(), "bundle", uid+"-r3.json")
+		ph.seedPolicyBundle(t, bundleRev3, 3, policyAllow())
+
+		impResult := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			impResult <- doAction(t, ph.srv, policySnapshotBody(t, uid, runtimeID, attachmentID, "POLICY_IMPORT", bundleRev5, nil))
+		}()
+		select {
+		case <-fault.retryReached:
+		case <-time.After(5 * time.Second):
+			t.Fatal("receiver did not receive active POLICY_IMPORT snapshot")
+		}
+		release()
+		select {
+		case rec := <-impResult:
+			require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+			require.Equal(t, policyProxyInstallationNotConfirmed+"\n", rec.Body.String())
+		case <-time.After(5 * time.Second):
+			t.Fatal("rejected POLICY_IMPORT did not return")
+		}
+
+		// After rejection, a superseded import for the same active subject must
+		// still return 503 because rev 5 was never confirmed at the proxy.
+		supRec := doAction(t, ph.srv, policySnapshotBody(t, uid, runtimeID, attachmentID, "POLICY_IMPORT", bundleRev3, nil))
+		require.Equal(t, http.StatusServiceUnavailable, supRec.Code)
+		require.Equal(t, policyProxyInstallationNotConfirmed+"\n", supRec.Body.String())
+	})
+
+	t.Run("vault-import-active-confirmed-superseded-and-rejected", func(t *testing.T) {
+		for _, rejected := range []bool{false, true} {
+			name := "confirmed"
+			if rejected {
+				name = "rejected"
+			}
+			t.Run(name, func(t *testing.T) {
+				vh := newVaultPersistHarness(t)
+				uid, runtimeID, attachmentID := snapshotTestUID, testFenceR, testFenceA
+				require.Equal(t, 200, doAction(t, vh.srv, bindBody(t, uid, snapshotTestIP, runtimeID, attachmentID, 1, vaultAllowPolicy())).Code)
+				require.Equal(t, 200, doAction(t, vh.srv, hookBody(t, uid, runtimeID, attachmentID, constants.HookDataPlaneReady)).Code)
+
+				outcome := ""
+				if rejected {
+					outcome = "revision_rejected"
+				}
+				h, fault, release := attachTLSAdmissionFault(t, vh.srv, uid, runtimeID, attachmentID, outcome)
+				before := checkMutationInstalled(t, vh.srv, h, uid, runtimeID, attachmentID)
+
+				bundleRev3 := filepath.Join(t.TempDir(), "bundle", uid+"-r3.json")
+				vh.seedBundle(t, bundleRev3)
+				bundleRev2 := filepath.Join(t.TempDir(), "bundle", uid+"-r2.json")
+				raw2, err := credentialvault.EncodeVaultFile(runtimeID, attachmentID, 2, bundleVaultBody(t))
+				require.NoError(t, err)
+				require.NoError(t, os.MkdirAll(filepath.Dir(bundleRev2), 0o700))
+				require.NoError(t, os.WriteFile(bundleRev2, raw2, 0o600))
+
+				impResult := make(chan *httptest.ResponseRecorder, 1)
+				go func() {
+					impResult <- doAction(t, vh.srv, snapshotBody(t, uid, runtimeID, attachmentID, "VAULT_IMPORT", bundleRev3))
+				}()
+				select {
+				case <-fault.retryReached:
+				case <-time.After(5 * time.Second):
+					t.Fatal("receiver did not receive active VAULT_IMPORT snapshot")
+				}
+				select {
+				case rec := <-impResult:
+					t.Fatalf("active VAULT_IMPORT returned %d before receiver confirmed", rec.Code)
+				case <-time.After(50 * time.Millisecond):
+				}
+
+				// Both s.mu and commit stripe must be released while waiting:
+				// concurrent Vault GET succeeds without blocking.
+				getDone := make(chan *httptest.ResponseRecorder, 1)
+				go func() { getDone <- doVault(t, vh.srv, http.MethodGet, uid, "", "") }()
+				select {
+				case rec := <-getDone:
+					require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+					require.Contains(t, rec.Body.String(), `"revision":3`)
+				case <-time.After(1 * time.Second):
+					t.Fatal("concurrent vault GET blocked while VAULT_IMPORT awaited proxy ACK")
+				}
+
+				// Superseded import (rev 2 < local rev 3) also waits while rev 3 is unconfirmed.
+				supResult := make(chan *httptest.ResponseRecorder, 1)
+				go func() {
+					supResult <- doAction(t, vh.srv, snapshotBody(t, uid, runtimeID, attachmentID, "VAULT_IMPORT", bundleRev2))
+				}()
+				select {
+				case rec := <-supResult:
+					t.Fatalf("superseded VAULT_IMPORT returned %d before rev 3 was confirmed", rec.Code)
+				case <-time.After(50 * time.Millisecond):
+				}
+
+				release()
+				wantStatus := http.StatusOK
+				if rejected {
+					wantStatus = http.StatusServiceUnavailable
+				}
+				for _, ch := range []chan *httptest.ResponseRecorder{impResult, supResult} {
+					select {
+					case rec := <-ch:
+						require.Equal(t, wantStatus, rec.Code, rec.Body.String())
+						if rejected {
+							require.Equal(t, vaultProxyInstallationNotConfirmed+"\n", rec.Body.String())
+						}
+					case <-time.After(5 * time.Second):
+						t.Fatal("VAULT_IMPORT did not return after receiver answered")
+					}
+				}
+				if !rejected {
+					vh.srv.mu.Lock()
+					ack := vh.srv.subjectDrain.acked[subject.FromSandboxUID(uid)]
+					vh.srv.mu.Unlock()
+					require.Greater(t, ack.identity.DecisionEpoch, before.DecisionEpoch)
+					require.EqualValues(t, 3, ack.identity.VaultRevision)
+				}
+			})
+		}
+	})
+}
