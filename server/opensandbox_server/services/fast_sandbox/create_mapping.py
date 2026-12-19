@@ -183,7 +183,7 @@ def map_create_request(
     # fast-sandbox persists metadata as labels (metadata.sandbox.fast.io/<key>)
     # and validates every entry; reject incompatible keys/values here so users
     # get a clear error instead of a confusing gRPC rejection.
-    _validate_metadata(create.metadata)
+    validate_metadata(create.metadata)
 
     if not request._resolved_rootfs_only and snapshot_limits is not None and pool_is_resource_aware:
         _set_resource_limits(create, snapshot_limits, "snapshotLimits")
@@ -251,7 +251,7 @@ def map_template_create_request(
 
     create.pool_ref = resolve_pool_ref(request, fastpath_resource_pool)
 
-    _validate_metadata(create.metadata)
+    validate_metadata(create.metadata)
 
     if pool_is_resource_aware:
         _set_resource_limits(create, template_machine, "templateMachine")
@@ -344,7 +344,7 @@ _LABEL_VALUE_PATTERN = r"^[A-Za-z0-9]([-_.A-Za-z0-9]*[A-Za-z0-9])?$"
 _MAX_LABEL_LENGTH = 63
 
 
-def _validate_metadata(metadata: dict) -> None:
+def validate_metadata(metadata: dict) -> None:
     """Reject metadata entries fast-sandbox cannot persist as labels."""
     for key, value in metadata.items():
         if len(key) > _MAX_LABEL_LENGTH or not re.fullmatch(_DNS_LABEL_PATTERN, key):

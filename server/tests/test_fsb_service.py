@@ -1039,6 +1039,37 @@ def test_http_read_and_metadata_patch_use_cr_fields(http_fsb):
     assert listed["pagination"]["totalItems"] == 1
 
 
+@pytest.mark.parametrize("key", ["example.com/team", "Team", "team_name"])
+def test_http_metadata_patch_rejects_keys_create_rejects(http_fsb, key):
+    client, fake, _ = http_fsb
+    sandbox_id = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python", "-m", "http.server"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+        },
+    ).json()["id"]
+
+    created = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python", "-m", "http.server"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+            "metadata": {key: "x"},
+        },
+    )
+    patched = client.patch(f"/v1/sandboxes/{sandbox_id}/metadata", json={key: "x"})
+
+    assert created.status_code == 400
+    assert patched.status_code == 400
+    assert patched.json()["detail"]["code"] == SandboxErrorCodes.INVALID_METADATA_LABEL
+    assert fake.last_update is None
+
+
 @pytest.fixture
 def persisted_fsb(http_fsb):
     client, fake, service = http_fsb
