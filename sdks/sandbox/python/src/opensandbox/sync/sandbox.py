@@ -568,8 +568,7 @@ class SandboxSync:
             raise InvalidArgumentException(
                 "Specify exactly one of image or snapshot_id, or use extensions.poolRef for a pool allocation"
             )
-        if not skip_health_check:
-            validate_polling_interval(health_check_polling_interval)
+        validate_polling_interval(health_check_polling_interval)
         if inherit_snapshot_resources and not snapshot_id:
             raise InvalidArgumentException("inherit_snapshot_resources requires a snapshot ID")
 
@@ -671,8 +670,7 @@ class SandboxSync:
         """
         if not template_id or not template_id.strip():
             raise InvalidArgumentException("Template ID must be specified")
-        if not skip_health_check:
-            validate_polling_interval(health_check_polling_interval)
+        validate_polling_interval(health_check_polling_interval)
 
         config = (
             connection_config or ConnectionConfigSync()
