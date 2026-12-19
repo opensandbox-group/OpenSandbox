@@ -89,7 +89,12 @@ class LifecycleMetricsRoute(APIRoute):
             outcome = "success"
             error_code: str | None = None
             try:
-                return await original_route_handler(request)
+                response = await original_route_handler(request)
+                status_code = getattr(response, "status_code", None)
+                if isinstance(status_code, int) and not 200 <= status_code < 300:
+                    outcome = "error"
+                    error_code = f"HTTP_{status_code}"
+                return response
             except Exception as exc:
                 outcome = "error"
                 error_code = _error_code_from_exception(exc)

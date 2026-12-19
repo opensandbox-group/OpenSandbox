@@ -15,7 +15,7 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
-from fastapi import APIRouter, FastAPI, HTTPException
+from fastapi import APIRouter, FastAPI, HTTPException, Response
 from fastapi.testclient import TestClient
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import Histogram, InMemoryMetricReader
@@ -71,6 +71,16 @@ def _metric_app() -> FastAPI:
     @lifecycle_operation("update_metadata")
     def explode() -> None:
         raise RuntimeError("boom")
+
+    @router.post("/returned-error")
+    @lifecycle_operation("renew")
+    def returned_error() -> Response:
+        return Response(status_code=408)
+
+    @router.post("/returned-no-content")
+    @lifecycle_operation("delete")
+    def returned_no_content() -> Response:
+        return Response(status_code=204)
 
     @router.get("/unmarked")
     def unmarked() -> dict[str, bool]:
@@ -142,6 +152,34 @@ def test_lifecycle_route_records_http_error_codes(
     record.assert_called_once()
     assert record.call_args.kwargs["outcome"] == "error"
     assert record.call_args.kwargs["error_code"] == expected_code
+
+
+def test_lifecycle_route_records_returned_error_response() -> None:
+    client = TestClient(_metric_app())
+
+    with patch.object(lifecycle_metrics, "record_sandbox_operation") as record:
+        response = client.post("/returned-error")
+
+    assert response.status_code == 408
+    record.assert_called_once()
+    kwargs = record.call_args.kwargs
+    assert kwargs["operation"] == "renew"
+    assert kwargs["outcome"] == "error"
+    assert kwargs["error_code"] == "HTTP_408"
+
+
+def test_lifecycle_route_records_returned_2xx_response_as_success() -> None:
+    client = TestClient(_metric_app())
+
+    with patch.object(lifecycle_metrics, "record_sandbox_operation") as record:
+        response = client.post("/returned-no-content")
+
+    assert response.status_code == 204
+    record.assert_called_once()
+    kwargs = record.call_args.kwargs
+    assert kwargs["operation"] == "delete"
+    assert kwargs["outcome"] == "success"
+    assert kwargs["error_code"] is None
 
 
 def test_lifecycle_route_records_unexpected_exception() -> None:
