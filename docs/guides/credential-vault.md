@@ -211,7 +211,7 @@ await sandbox.credential_vault.create(
 
 On every matching request, egress calls `POST /resolve` on the resolver with `{subject: sandboxId, credential, binding, destination, request}` and injects the returned `{headers: {...}}`. Any resolver timeout, error, or header collision fails closed (`407` or stream termination) — never forwarding unauthenticated traffic.
 
-- **TCP resolver caller authentication (OSEP-0025)**: For `https://` (or loopback `http://`) resolvers, egress signs an ES512 JWT in `OpenSandbox-Egress-Credential` using its mounted `0400` P-521 key (`OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR`, auto-injected by the server on sidecars or mounted via `kubernetes.egress_signing_key_secrets` on Fast Sandbox pools). Verify incoming requests in your resolver against `GET /v1/credential-vault/jwks/{kid}` using the SDK helper (`opensandbox.resolver_auth.CredentialVaultCallerAuth` in Python, `@alibaba-group/opensandbox/resolver-auth` in TS, `sdks/sandbox/go/resolverauth` in Go, `com.alibaba.opensandbox.sandbox.resolverauth` in Kotlin, or `OpenSandbox.ResolverAuth` in C#). Keep the resolver host out of sandbox egress allowlists.
+- **TCP resolver caller authentication (OSEP-0025)**: For `https://` (or loopback `http://`) resolvers, egress signs an ES512 JWT in `OpenSandbox-Egress-Credential` using its mounted `0400` P-521 key (`OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR`, auto-injected by the server on sidecars or mounted via `kubernetes.egress_signing_key_secrets` on Fast Sandbox pools). Verify incoming requests in your resolver against `GET /v1/credential-vault/jwks/{kid}` using the SDK helper (`opensandbox.resolver_auth.CredentialVaultCallerAuth` in Python — install `opensandbox[resolver-auth]`, `@alibaba-group/opensandbox/resolver-auth` in TS, `sdks/sandbox/go/resolverauth` in Go, `com.alibaba.opensandbox.sandbox.resolverauth` in Kotlin, or `OpenSandbox.ResolverAuth` in C#). Keep the resolver host out of sandbox egress allowlists.
 
 ## Operator Configuration and Experimental Modes
 
@@ -223,6 +223,7 @@ On every matching request, egress calls `POST /resolve` on the resolver with `{s
 | `OPENSANDBOX_EGRESS_CREDENTIAL_VAULT_REQUIRE_SCOPED_MATCH` | `off` | Reject bindings that omit `match.methods` or `match.paths`, or use host-wide `/*`. |
 | `OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT` | `2` | Integer seconds (`1`–`120`) per exchange `POST /resolve` call. |
 | `OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY` | `32` | Process-wide concurrent exchange resolves (`1`–`1024`); Fast Sandbox automatically derives a per-sandbox cap of `max(1, limit/4)` when `limit > 1` (`8` by default). |
+| `OPENSANDBOX_EGRESS_ACTIVE_VAULT_TIMEOUT_MS` | `250` | Integer milliseconds (`50`–`30000`) total wait budget per request for active-vault UDS lookups in classic pull mode (including requests coalesced behind an in-flight lookup); raise under heavy CPU contention to reduce fail-closed `503` spikes. |
 
 ### Fast Sandbox: Credential-Bound Vault Usage (Experimental)
 
@@ -231,7 +232,7 @@ On Fast Sandbox pools, one shared egress per Fastlet Pod serves all sandboxes on
 Key caller behaviors on Fast Sandbox credential-bound pools:
 
 - **Reconnect after first binding**: Connections opened to a host *before* its first binding was added stay opaque; recycle pooled HTTP connections after adding a binding.
-- **Atomic `PATCH` (`412`) and relay confirmation (`503`)**: Re-read and retry with fresh `expectedRevision` on `412`; treat `503` as unconfirmed proxy installation rather than rollback.
+- **Atomic `PATCH` (`412`) and relay confirmation (`503`)**: Re-read and retry with fresh `expectedRevision` on `412`. On both Vault and policy relay writes, `503` means the mutation was committed and persisted locally while proxy installation was not confirmed (not a rollback) — `GET` the current revision before retrying with `expectedRevision`.
 - **Rotation drain**: In-flight requests admitted under an older revision have up to `OPENSANDBOX_EGRESS_REVISION_DRAIN_TIMEOUT_SECONDS` (default `30`, range `1`–`300`) before the transport is force-closed; reconnect long-lived SSE/WebSocket streams across rotations.
 
 #### Enabling and rolling back credential-bound (operators)

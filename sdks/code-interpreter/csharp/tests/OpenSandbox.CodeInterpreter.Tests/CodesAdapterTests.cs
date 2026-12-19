@@ -206,6 +206,52 @@ public class CodesAdapterTests
         Assert.Null(execution.ExitCode);
     }
 
+    [Fact]
+    public async Task RunStreamAsync_RetriesMarkedWake503ButNotBare503()
+    {
+        var attempts = 0;
+        var sseHandler = new StubHttpMessageHandler((_, _) =>
+        {
+            attempts++;
+            if (attempts == 1)
+            {
+                var wake503 = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                wake503.Headers.TryAddWithoutValidation("OpenSandbox-Wake", "expired");
+                wake503.Headers.TryAddWithoutValidation("Retry-After", "0");
+                wake503.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+                return Task.FromResult(wake503);
+            }
+
+            if (attempts == 2)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        "data: {\"type\":\"stdout\",\"text\":\"woke\",\"timestamp\":1}\n\n" +
+                        "data: {\"type\":\"execution_complete\",\"timestamp\":2,\"execution_time\":1}\n\n",
+                        Encoding.UTF8,
+                        "text/event-stream")
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+            {
+                Content = new StringContent("{\"message\":\"bare 503\"}", Encoding.UTF8, "application/json")
+            });
+        });
+
+        var adapter = CreateAdapter(
+            new StubHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK))),
+            sseHandler);
+
+        var execution = await adapter.RunAsync("print('woke')");
+        Assert.Equal(0, execution.ExitCode);
+        Assert.Equal(2, attempts);
+
+        await Assert.ThrowsAsync<SandboxApiException>(() => adapter.RunAsync("print('bare')"));
+        Assert.Equal(3, attempts);
+    }
+
     private static StubHttpMessageHandler CompletingSseHandler()
     {
         return new StubHttpMessageHandler((_, _) =>

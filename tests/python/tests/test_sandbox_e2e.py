@@ -52,6 +52,7 @@ from opensandbox.models.sandboxes import (
     SandboxLifecycle,
     Volume,
 )
+from opensandbox.services import WatchFilesystem
 from pydantic import ValidationError
 
 from tests.base_e2e_test import (
@@ -1700,6 +1701,32 @@ class TestSandboxE2E:
         assert result == "line1\nline2"
 
         await sandbox.files.delete_files([test_path])
+
+    @pytest.mark.timeout(120)
+    @pytest.mark.order(4)
+    async def test_03b_watch_files(self):
+        await self._ensure_sandbox_created()
+        sandbox = TestSandboxE2E.sandbox
+        files = sandbox.files
+        assert isinstance(files, WatchFilesystem)
+
+        directory = "/tmp/watch-e2e"
+        path = f"{directory}/written.txt"
+        await files.create_directories([WriteEntry(path=directory, mode=755)])
+
+        seen = []
+        async with files.watch(directory) as events:
+            async for event in events:
+                seen.append(event)
+                if event.type == "init":
+                    # The watch is live: write the file it should report.
+                    await files.write_files([WriteEntry(path=path, data="watched")])
+                elif event.type == "create" and event.path == path:
+                    break
+
+        assert seen[0].type == "init" and seen[0].path == directory
+        assert seen[-1].is_dir is False
+        await files.delete_directories([directory])
 
     @pytest.mark.timeout(120)
     @pytest.mark.order(5)

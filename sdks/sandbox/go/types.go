@@ -32,6 +32,7 @@ const (
 	StateRunning    SandboxState = "Running"
 	StatePausing    SandboxState = "Pausing"
 	StatePaused     SandboxState = "Paused"
+	StateResuming   SandboxState = "Resuming"
 	StateStopping   SandboxState = "Stopping"
 	StateTerminated SandboxState = "Terminated"
 	StateFailed     SandboxState = "Failed"
@@ -648,11 +649,12 @@ type RenewExpirationResponse struct {
 }
 
 type PolicyStatusResponse struct {
-	Status          string         `json:"status,omitempty"`
-	Mode            string         `json:"mode,omitempty"`
-	EnforcementMode string         `json:"enforcementMode,omitempty"`
-	Reason          string         `json:"reason,omitempty"`
-	Policy          *NetworkPolicy `json:"policy,omitempty"`
+	Status             string         `json:"status,omitempty"`
+	Mode               string         `json:"mode,omitempty"`
+	EnforcementMode    string         `json:"enforcementMode,omitempty"`
+	Reason             string         `json:"reason,omitempty"`
+	Policy             *NetworkPolicy `json:"policy,omitempty"`
+	DroppedEstablished *int           `json:"droppedEstablished,omitempty"`
 }
 
 type CredentialSourceType string

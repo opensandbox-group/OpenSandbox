@@ -131,10 +131,11 @@ class PostgreSQLFastSandboxTemplateRepository:
         offset = (page - 1) * page_size
 
         with self._pool.connection() as conn:
-            total_items = conn.execute(
+            count_row = conn.execute(
                 sql.SQL("SELECT COUNT(*) FROM templates WHERE {}").format(where_clause),
                 params,
-            ).fetchone()["count"]
+            ).fetchone()
+            total_items = count_row["count"] if count_row is not None else 0
             rows = conn.execute(
                 sql.SQL(
                     f"SELECT {_SELECT_COLUMNS} FROM templates"  # noqa: S608 - static column list

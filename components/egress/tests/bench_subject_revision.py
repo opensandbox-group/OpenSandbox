@@ -133,9 +133,9 @@ def sample_operation(owner, name, raw, epoch, count=False):
     calls = [0]
     original = SubjectRegistry.publish_dispatch
 
-    def publish(registry, snapshot):
+    def publish(registry, snapshot, view=None):
         calls[0] += 1
-        return original(registry, snapshot)
+        return original(registry, snapshot, view)
 
     def execute():
         if name == "commit":

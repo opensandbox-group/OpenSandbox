@@ -27,8 +27,13 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlsplit
 
-import jwt
-from cryptography.hazmat.primitives.asymmetric import ec
+try:
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import ec
+except ImportError as exc:  # pragma: no cover
+    raise ImportError(
+        "Install opensandbox[resolver-auth] to use opensandbox.resolver_auth"
+    ) from exc
 
 #: The single header carrying the compact ES512 JWT.
 CREDENTIAL_HEADER = "OpenSandbox-Egress-Credential"

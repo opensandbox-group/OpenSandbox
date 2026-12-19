@@ -2996,17 +2996,18 @@ spec:
         self, mock_k8s_client, disappears_at
     ):
         provider = BatchSandboxProvider(mock_k8s_client)
-        provider.patch_workload = MagicMock(
-            side_effect=[{}, ApiException(status=500, reason="timeout"), None]
+        workload = {"metadata": {"name": "test-id"}, "spec": {"pause": None}}
+        mock_k8s_client.get_custom_object.side_effect = (
+            [workload, workload, None, None] if disappears_at == "readback" else [workload] * 4
         )
-        provider.get_workload = MagicMock(
-            return_value=None if disappears_at == "readback" else {"spec": {"pause": None}}
-        )
+        mock_k8s_client.patch_custom_object.side_effect = [
+            {}, ApiException(status=500, reason="timeout"), ApiException(status=404)
+        ]
 
         with pytest.raises(ValueError, match="Sandbox 'test-id' not found"):
             provider._patch_pause_with_retry_bridge("test-id", "test-ns", False)
 
-        assert provider.patch_workload.call_count == (2 if disappears_at == "readback" else 3)
+        assert mock_k8s_client.patch_custom_object.call_count == (2 if disappears_at == "readback" else 3)
 
     @pytest.mark.parametrize(
         "phase,conditions,expected_match",
