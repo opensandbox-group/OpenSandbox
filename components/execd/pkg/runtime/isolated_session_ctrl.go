@@ -977,7 +977,7 @@ func (r *IsolatedRunner) GetMergedView(id string) (vfs.FS, error) {
 
 	return &isolatedSessionFS{
 		session:  s,
-		delegate: newMergedView(s),
+		delegate: newMergedView(s, r.upperMgr),
 	}, nil
 }
 
@@ -1003,12 +1003,19 @@ func (r *IsolatedRunner) GetMergedViewWithLease(id string) (vfs.FS, func(), erro
 	release := func() {
 		once.Do(s.endOperation)
 	}
-	return newMergedView(s), release, nil
+	return newMergedView(s, r.upperMgr), release, nil
 }
 
 // newMergedView snapshots the immutable filesystem configuration. The caller
-// must hold s.mu for reading while constructing the view.
-func newMergedView(s *isolatedSession) vfs.FS {
+// must hold s.mu for reading while constructing the view. upperQuota bounds
+// mediated overlay writes by upper_max_bytes; it is attached only for
+// overlay-mode views with a real upper directory (rw-workspace writes target
+// the workspace itself, and tmpfs sessions have no upper to account).
+func newMergedView(s *isolatedSession, upperQuota ...*isolation.UpperManager) vfs.FS {
+	var quota *isolation.UpperManager
+	if len(upperQuota) > 0 {
+		quota = upperQuota[0]
+	}
 	// MergedView chowns files on the host side (execd's namespace).
 	// In setpriv mode the requested uid/gid are real host IDs, so use them.
 	// In userns mode the requested uid/gid are in-namespace IDs mapped to
@@ -1033,7 +1040,11 @@ func newMergedView(s *isolatedSession) vfs.FS {
 			// Writes go directly to the workspace.
 			upper = ov.path
 		}
-		return isolation.NewMergedView(ov.path, upper, ov.mode, uid, gid)
+		view := isolation.NewMergedView(ov.path, upper, ov.mode, uid, gid)
+		if quota != nil && ov.mode == isolation.WorkspaceOverlay && upper != "" {
+			view.Quota = quota
+		}
+		return view
 	}
 
 	// bindView serves a bind's namespace dest paths from its host source
