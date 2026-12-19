@@ -229,6 +229,11 @@ async with files.watch("/workspace", recursive=True) as events:
 
 ### Administration & Metrics (`SandboxManager`)
 
+`SandboxFilter`, `SnapshotFilter`, and `TemplateFilter` use 1-based page numbers
+and page sizes from 1 to 200. Omit these fields to use the server defaults. Use
+`page=1` for the first page. Zero page numbers and page sizes outside this range
+fail local validation.
+
 ```python
 from opensandbox.manager import SandboxManager
 from opensandbox.models.sandboxes import SandboxFilter
