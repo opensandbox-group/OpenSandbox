@@ -44,3 +44,4 @@ This is the complete list of OpenSandbox Enhancement Proposals:
 | [OSEP-0036](0036-filesystem-watch-api.md) | Filesystem Watch API | provisional | 2026-12-08 |
 | [OSEP-0037](0037-shared-filesystem-virtio-blk-volumes-for-fast-sandbox.md) | Shared-Filesystem virtio-blk Volumes for Fast Sandbox | draft | 2026-12-17 |
 | [OSEP-0038](0038-openkruise-agents-workload-provider.md) | OpenKruise Agents Workload Provider | draft | 2026-12-10 |
+| [OSEP-0040](0040-workspace-volume-pause.md) | Workspace-only Kubernetes pause with a bucket-backed volume | draft | 2026-11-21 |
