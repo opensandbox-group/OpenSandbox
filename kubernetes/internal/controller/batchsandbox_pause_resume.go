@@ -262,11 +262,8 @@ func (r *BatchSandboxReconciler) dispatchPauseResume(ctx context.Context, bs *sa
 	if bs.Status.Phase == sandboxv1alpha1.BatchSandboxPhaseResuming {
 		log.Info("Dispatch: phase is Resuming, continuing resume")
 		result, err := r.continueResume(ctx, bs)
-		if err != nil {
-			return result, true, err
-		}
-		// Return handled=false to let normal flow update phase from Resuming to Succeed.
-		return result, false, nil
+		// A failed restore must never reach scaling with the original template.
+		return result, err != nil || bs.Status.Phase == sandboxv1alpha1.BatchSandboxPhasePaused, err
 	}
 	if bs.Status.Phase == sandboxv1alpha1.BatchSandboxPhasePausing {
 		log.Info("Dispatch: phase is Pausing, syncing pause state")
@@ -606,6 +603,22 @@ func (r *BatchSandboxReconciler) completePause(ctx context.Context, bs *sandboxv
 	return nil
 }
 
+// rollbackResume publishes the phase and failure together. If the sandbox
+// changed since the restore decision, let the next reconcile reassess it.
+func (r *BatchSandboxReconciler) rollbackResume(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, reason, message string) error {
+	paused := bs.DeepCopy()
+	paused.Status.Phase = sandboxv1alpha1.BatchSandboxPhasePaused
+	paused.Status.PauseObservedGeneration = bs.Generation
+	applyBatchSandboxPhaseConditions(&paused.Status)
+	setConditionInStatus(&paused.Status, sandboxv1alpha1.BatchSandboxConditionResumeFailed, sandboxv1alpha1.ConditionTrue, reason, message)
+	if err := r.Status().Update(ctx, paused); err != nil {
+		return fmt.Errorf("roll back failed resume to Paused: %w", err)
+	}
+	r.StatusRVExpectation.Expect(paused)
+	bs.Status = paused.Status
+	return nil
+}
+
 // continueResume continues the resume flow:
 //  1. Read SandboxSnapshot status for image URIs
 //  2. Replace template container images
@@ -630,9 +643,7 @@ func (r *BatchSandboxReconciler) continueResume(ctx context.Context, bs *sandbox
 				return ctrl.Result{}, nil
 			}
 			log.Info("SandboxSnapshot not found for resume, rolling back to Paused")
-			_ = r.ackPauseWithPhase(ctx, bs, sandboxv1alpha1.BatchSandboxPhasePaused, "")
-			_ = r.setCondition(ctx, bs, sandboxv1alpha1.BatchSandboxConditionResumeFailed, sandboxv1alpha1.ConditionTrue, "SnapshotNotFound", "SandboxSnapshot not found")
-			return ctrl.Result{}, nil
+			return ctrl.Result{}, r.rollbackResume(ctx, bs, "SnapshotNotFound", "SandboxSnapshot not found")
 		}
 		return ctrl.Result{}, err
 	}
@@ -640,9 +651,7 @@ func (r *BatchSandboxReconciler) continueResume(ctx context.Context, bs *sandbox
 	if snapshot.Status.Phase != sandboxv1alpha1.SandboxSnapshotPhaseSucceed {
 		msg := fmt.Sprintf("snapshot not ready: phase=%s", snapshot.Status.Phase)
 		log.Error(nil, msg)
-		_ = r.ackPauseWithPhase(ctx, bs, sandboxv1alpha1.BatchSandboxPhasePaused, "")
-		_ = r.setCondition(ctx, bs, sandboxv1alpha1.BatchSandboxConditionResumeFailed, sandboxv1alpha1.ConditionTrue, "SnapshotNotReady", msg)
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.rollbackResume(ctx, bs, "SnapshotNotReady", msg)
 	}
 
 	imageMap := make(map[string]string)
@@ -656,24 +665,18 @@ func (r *BatchSandboxReconciler) continueResume(ctx context.Context, bs *sandbox
 		immutableImage, err := snapshotcontract.ImmutableImageReference(c.ImageURI, c.ImageDigest)
 		if err != nil {
 			msg := fmt.Sprintf("invalid immutable snapshot image for container %s: %v", c.ContainerName, err)
-			_ = r.ackPauseWithPhase(ctx, bs, sandboxv1alpha1.BatchSandboxPhasePaused, "")
-			_ = r.setCondition(ctx, bs, sandboxv1alpha1.BatchSandboxConditionResumeFailed, sandboxv1alpha1.ConditionTrue, "InvalidSnapshotImage", msg)
-			return ctrl.Result{}, nil
+			return ctrl.Result{}, r.rollbackResume(ctx, bs, "InvalidSnapshotImage", msg)
 		}
 		imageMap[c.ContainerName] = immutableImage
 	}
 	if snapshot.Status.Format == sandboxv1alpha1.SandboxSnapshotFormatQEMUV1 {
 		if bs.Spec.Template == nil {
 			msg := "qemu-v1 restore requires a concrete pod template"
-			_ = r.ackPauseWithPhase(ctx, bs, sandboxv1alpha1.BatchSandboxPhasePaused, "")
-			_ = r.setCondition(ctx, bs, sandboxv1alpha1.BatchSandboxConditionResumeFailed, sandboxv1alpha1.ConditionTrue, "InvalidQEMURestore", msg)
-			return ctrl.Result{}, nil
+			return ctrl.Result{}, r.rollbackResume(ctx, bs, "InvalidQEMURestore", msg)
 		}
 		if err := injectQEMURestore(bs.Spec.Template.DeepCopy(), snapshot); err != nil {
 			msg := fmt.Sprintf("invalid QEMU restore plan: %v", err)
-			_ = r.ackPauseWithPhase(ctx, bs, sandboxv1alpha1.BatchSandboxPhasePaused, "")
-			_ = r.setCondition(ctx, bs, sandboxv1alpha1.BatchSandboxConditionResumeFailed, sandboxv1alpha1.ConditionTrue, "InvalidQEMURestore", msg)
-			return ctrl.Result{}, nil
+			return ctrl.Result{}, r.rollbackResume(ctx, bs, "InvalidQEMURestore", msg)
 		}
 	}
 
