@@ -4480,17 +4480,18 @@ class TestBuildVolumeBinds:
         assert "/data/work:/mnt/work:rw" in binds
         assert "/data/shared:/mnt/data:ro" in binds
 
-    def test_single_pvc_volume_rw(self, mock_docker):
+    @pytest.mark.parametrize("claim_name", ["my-shared-volume", "my.shared-volume"])
+    def test_single_pvc_volume_rw(self, mock_docker, claim_name):
         mock_docker.from_env.return_value = MagicMock()
         service = DockerSandboxService(config=_app_config())
         volume = Volume(
             name="shared-data",
-            pvc=PVC(claim_name="my-shared-volume"),
+            pvc=PVC(claim_name=claim_name),
             mount_path="/mnt/data",
             read_only=False,
         )
         binds = service._build_volume_binds([volume])
-        assert binds == ["my-shared-volume:/mnt/data:rw"]
+        assert binds == [f"{claim_name}:/mnt/data:rw"]
 
     def test_single_pvc_volume_ro(self, mock_docker):
         mock_docker.from_env.return_value = MagicMock()

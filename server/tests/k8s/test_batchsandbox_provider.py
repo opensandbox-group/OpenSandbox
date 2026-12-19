@@ -3427,7 +3427,8 @@ spec:
                 platform=PlatformSpec(os="linux", arch="amd64"),
             )
 
-    def test_create_workload_with_pvc_volume_readonly(self, mock_k8s_client):
+    @pytest.mark.parametrize("claim_name", ["models-pvc", "models.pvc"])
+    def test_create_workload_with_pvc_volume_readonly(self, mock_k8s_client, claim_name):
         from opensandbox_server.api.schema import Volume, PVC
 
         provider = BatchSandboxProvider(mock_k8s_client)
@@ -3438,7 +3439,7 @@ spec:
         volumes = [
             Volume(
                 name="models-volume",
-                pvc=PVC(claim_name="models-pvc"),
+                pvc=PVC(claim_name=claim_name),
                 mount_path="/mnt/models",
                 read_only=True,
             )
@@ -3467,6 +3468,7 @@ spec:
         assert models_mount is not None
         assert models_mount["readOnly"] is True
         assert models_volume is not None
+        assert models_volume["persistentVolumeClaim"]["claimName"] == claim_name
         assert models_volume["persistentVolumeClaim"]["readOnly"] is True
 
     def test_create_workload_with_pvc_volume_subpath(self, mock_k8s_client):
