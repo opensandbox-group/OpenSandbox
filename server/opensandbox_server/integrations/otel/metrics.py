@@ -72,10 +72,22 @@ _HTTP_REQUEST_DURATION_BOUNDARIES = (
     30000.0,
     60000.0,
 )
+_SANDBOX_OPERATION_DURATION_HISTOGRAM_NAME = "opensandbox.sandbox.operation.duration"
+_SANDBOX_OPERATION_DURATION_UNIT = "ms"
+_SANDBOX_OPERATION_DURATION_DESCRIPTION = (
+    "Server-side sandbox lifecycle operation duration by operation and outcome"
+)
+_SANDBOX_OPERATION_DURATION_BOUNDARIES = _CREATE_DURATION_BOUNDARIES
+_SANDBOX_OPERATION_TOTAL_COUNTER_NAME = "opensandbox.sandbox.operation.total"
+_SANDBOX_OPERATION_TOTAL_DESCRIPTION = (
+    "Server-side sandbox lifecycle operation count by operation, outcome, and error code"
+)
 
 _meter_provider: Optional[MeterProvider] = None
 _create_duration_histogram = None
 _http_request_duration_histogram = None
+_sandbox_operation_duration_histogram = None
+_sandbox_operation_total_counter = None
 
 
 def _histogram_from_provider(provider: MeterProvider):
@@ -91,6 +103,22 @@ def _http_request_histogram_from_provider(provider: MeterProvider):
         name=_HTTP_REQUEST_DURATION_HISTOGRAM_NAME,
         unit=_HTTP_REQUEST_DURATION_UNIT,
         description=_HTTP_REQUEST_DURATION_DESCRIPTION,
+    )
+
+
+def _sandbox_operation_duration_histogram_from_provider(provider: MeterProvider):
+    return provider.get_meter("opensandbox.server").create_histogram(
+        name=_SANDBOX_OPERATION_DURATION_HISTOGRAM_NAME,
+        unit=_SANDBOX_OPERATION_DURATION_UNIT,
+        description=_SANDBOX_OPERATION_DURATION_DESCRIPTION,
+    )
+
+
+def _sandbox_operation_total_counter_from_provider(provider: MeterProvider):
+    return provider.get_meter("opensandbox.server").create_counter(
+        name=_SANDBOX_OPERATION_TOTAL_COUNTER_NAME,
+        unit="{operation}",
+        description=_SANDBOX_OPERATION_TOTAL_DESCRIPTION,
     )
 
 
@@ -110,6 +138,7 @@ def _reset_dependent_instruments() -> None:
 def setup_otel_metrics(config: OtelConfig) -> None:
     """Configure OTEL metrics export when enabled; otherwise keep recording as noop."""
     global _meter_provider, _create_duration_histogram, _http_request_duration_histogram
+    global _sandbox_operation_duration_histogram, _sandbox_operation_total_counter
 
     if _meter_provider is not None:
         shutdown_otel_metrics()
@@ -118,6 +147,8 @@ def setup_otel_metrics(config: OtelConfig) -> None:
     if not config.enabled:
         _create_duration_histogram = None
         _http_request_duration_histogram = None
+        _sandbox_operation_duration_histogram = None
+        _sandbox_operation_total_counter = None
         _reset_dependent_instruments()
         logger.info(
             "OpenTelemetry metrics export disabled; Server and SDK metrics are noops"
@@ -157,6 +188,12 @@ def setup_otel_metrics(config: OtelConfig) -> None:
                 boundaries=list(_HTTP_REQUEST_DURATION_BOUNDARIES)
             ),
         ),
+        View(
+            instrument_name=_SANDBOX_OPERATION_DURATION_HISTOGRAM_NAME,
+            aggregation=ExplicitBucketHistogramAggregation(
+                boundaries=list(_SANDBOX_OPERATION_DURATION_BOUNDARIES)
+            ),
+        ),
     ]
     provider = MeterProvider(
         resource=resource,
@@ -178,6 +215,8 @@ def setup_otel_metrics(config: OtelConfig) -> None:
     _meter_provider = provider
     _create_duration_histogram = _histogram_from_provider(provider)
     _http_request_duration_histogram = _http_request_histogram_from_provider(provider)
+    _sandbox_operation_duration_histogram = _sandbox_operation_duration_histogram_from_provider(provider)
+    _sandbox_operation_total_counter = _sandbox_operation_total_counter_from_provider(provider)
     _reset_dependent_instruments()
     logger.info(
         f"OpenTelemetry metrics enabled (service={config.service_name}, "
@@ -188,10 +227,13 @@ def setup_otel_metrics(config: OtelConfig) -> None:
 def shutdown_otel_metrics() -> None:
     """Flush and shut down the configured MeterProvider if any."""
     global _meter_provider, _create_duration_histogram, _http_request_duration_histogram
+    global _sandbox_operation_duration_histogram, _sandbox_operation_total_counter
     provider = _meter_provider
     _meter_provider = None
     _create_duration_histogram = None
     _http_request_duration_histogram = None
+    _sandbox_operation_duration_histogram = None
+    _sandbox_operation_total_counter = None
     _reset_dependent_instruments()
     if provider is None:
         return
@@ -253,3 +295,37 @@ def record_http_request_duration(
         )
     except Exception:
         logger.exception("Failed to record Server HTTP request duration metric")
+
+
+def record_sandbox_operation(
+    *,
+    duration_ms: float,
+    operation: str,
+    outcome: str,
+    error_code: Optional[str] = None,
+) -> None:
+    """Record a server-side sandbox lifecycle operation sample. Never raises."""
+    hist = _sandbox_operation_duration_histogram
+    counter = _sandbox_operation_total_counter
+    if hist is None and counter is None:
+        return
+    normalized_outcome = outcome if outcome in ("success", "error") else "error"
+    try:
+        if hist is not None:
+            hist.record(
+                float(duration_ms),
+                attributes={
+                    "operation": operation,
+                    "outcome": normalized_outcome,
+                },
+            )
+        if counter is not None:
+            attributes = {
+                "operation": operation,
+                "outcome": normalized_outcome,
+            }
+            if normalized_outcome == "error":
+                attributes["error.code"] = error_code or "OTHER"
+            counter.add(1, attributes=attributes)
+    except Exception:
+        logger.exception("Failed to record sandbox lifecycle operation metric")

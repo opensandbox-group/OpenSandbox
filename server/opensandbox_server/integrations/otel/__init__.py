@@ -17,6 +17,7 @@
 from opensandbox_server.integrations.otel.metrics import (
     record_http_request_duration,
     record_sandbox_create_duration,
+    record_sandbox_operation,
     setup_otel_metrics,
     shutdown_otel_metrics,
 )
@@ -36,6 +37,7 @@ __all__ = [
     "is_tracing_enabled",
     "record_http_request_duration",
     "record_sandbox_create_duration",
+    "record_sandbox_operation",
     "setup_otel_metrics",
     "setup_otel_tracing",
     "shutdown_otel_metrics",

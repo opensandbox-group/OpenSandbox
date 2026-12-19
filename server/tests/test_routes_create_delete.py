@@ -805,11 +805,21 @@ def test_create_sandbox_client_disconnect_rolls_back_and_skips_history(
         await asyncio.wait_for(req_task, timeout=5)
         return sent
 
-    sent_events = asyncio.run(run())
+    from unittest.mock import patch
+
+    from opensandbox_server.api import lifecycle_metrics
+
+    with patch.object(lifecycle_metrics, "record_sandbox_operation") as record:
+        sent_events = asyncio.run(run())
     expected = ["cancelled:fsb-orphan"] if mode == "mid_flight" else ["deleted:fsb-late-race"]
     assert rollbacks == expected
     assert history_scheduled == []
     assert sent_events[0] == ("http.response.start", 408)
+    record.assert_called_once()
+    kwargs = record.call_args.kwargs
+    assert kwargs["operation"] == "create"
+    assert kwargs["outcome"] == "error"
+    assert kwargs["error_code"] == "HTTP_408"
 
 
 def test_create_sandbox_preserves_lifecycle_history_shape_across_disconnect_guard(

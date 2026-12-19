@@ -20,6 +20,7 @@ from fastapi.responses import Response
 
 from opensandbox_server.extensions import validate_extensions, validate_renew_policy_conflict
 from opensandbox_server.config import get_config
+from opensandbox_server.api.lifecycle_metrics import LifecycleMetricsRoute, lifecycle_operation
 from opensandbox_server.api.schema import (
     CreateSnapshotRequest,
     CreateSandboxRequest,
@@ -66,7 +67,7 @@ from opensandbox_server.services.validators import (
 )
 
 logger = logging.getLogger(__name__)
-router = APIRouter(tags=["Sandboxes"])
+router = APIRouter(tags=["Sandboxes"], route_class=LifecycleMetricsRoute)
 
 sandbox_service = create_sandbox_service()
 snapshot_service = create_snapshot_service(sandbox_service)
@@ -108,6 +109,7 @@ snapshot_service.start_background_sync()
         503: {"model": ErrorResponse, "description": "Runtime backend or required affinity host is temporarily unavailable"},
     },
 )
+@lifecycle_operation("create")
 async def create_sandbox(
     request: CreateSandboxRequest,
     background_tasks: BackgroundTasks,
@@ -211,6 +213,7 @@ def get_sandbox(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
+@lifecycle_operation("update_metadata")
 def patch_sandbox_metadata(
     sandbox_id: str,
     background_tasks: BackgroundTasks,
@@ -242,6 +245,7 @@ def patch_sandbox_metadata(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
+@lifecycle_operation("delete")
 def delete_sandbox(
     sandbox_id: str,
     background_tasks: BackgroundTasks,
@@ -283,6 +287,7 @@ def delete_sandbox(
         503: {"model": ErrorResponse, "description": "Runtime backend is temporarily unavailable"},
     },
 )
+@lifecycle_operation("pause")
 def pause_sandbox(
     sandbox_id: str,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
@@ -321,6 +326,7 @@ def pause_sandbox(
         503: {"model": ErrorResponse, "description": "Runtime backend or required affinity host is temporarily unavailable"},
     },
 )
+@lifecycle_operation("resume")
 def resume_sandbox(
     sandbox_id: str,
     request: ResumeSandboxRequest | None = Body(None),
@@ -355,6 +361,7 @@ def resume_sandbox(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
+@lifecycle_operation("renew")
 def renew_sandbox_expiration(
     sandbox_id: str,
     request: RenewSandboxExpirationRequest,
@@ -388,6 +395,7 @@ def renew_sandbox_expiration(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
+@lifecycle_operation("create_snapshot")
 def create_snapshot(
     sandbox_id: str,
     response: Response,
@@ -471,6 +479,7 @@ def get_snapshot(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
+@lifecycle_operation("delete_snapshot")
 def delete_snapshot(
     snapshot_id: str,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),

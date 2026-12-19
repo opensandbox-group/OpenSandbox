@@ -379,7 +379,7 @@ Umbrella for lifecycle automation of fast sandboxes (kubernetes runtime only). O
 
 ## `[otel]`
 
-Optional OTLP export for Server HTTP/SDK metrics and distributed traces. Off by default (`enabled = false`); when `[otel].enabled = true`, both metrics and traces export to the same OTLP HTTP collector (`endpoint` + `/v1/metrics` and `/v1/traces`). Standard `OTEL_SDK_DISABLED=true` or `OTEL_TRACES_EXPORTER=none` can still disable traces individually.
+Optional OTLP export for Server HTTP, lifecycle operation, and SDK metrics plus distributed traces. Off by default (`enabled = false`); when `[otel].enabled = true`, both metrics and traces export to the same OTLP HTTP collector (`endpoint` + `/v1/metrics` and `/v1/traces`). Standard `OTEL_SDK_DISABLED=true` or `OTEL_TRACES_EXPORTER=none` can still disable traces individually.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -391,6 +391,8 @@ Optional OTLP export for Server HTTP/SDK metrics and distributed traces. Off by 
 | Metric | Type | Attributes | Description |
 |--------|------|------------|-------------|
 | `server.http.request.duration` | Histogram (`ms`) | `http_method`, `http_route`, `http_status_code` | HTTP latency. Matched route template; unmatched/auth-failed requests use `http_route=unknown`; extension methods use `http_method=OTHER`. Never includes IDs, keys, bodies, or other unbounded data. |
+| `opensandbox.sandbox.operation.duration` | Histogram (`ms`) | `operation`, `outcome` (`success`/`error`) | Server-side latency of mutating lifecycle operations (`create`, `update_metadata`, `delete`, `pause`, `resume`, `renew`, `create_snapshot`, `delete_snapshot`). `create` measures the `POST /sandboxes` request, not asynchronous time-to-ready. |
+| `opensandbox.sandbox.operation.total` | Counter (`{operation}`) | `operation`, `outcome`, `error.code` (failures only) | Server-side lifecycle operation count. `error.code` is the normalized `SandboxErrorCodes` value, falling back to `HTTP_<status>` or `OTHER`. |
 | `opensandbox.sandbox.create.duration` | Histogram (`ms`) | `sdk.language`, `sdk.version`, `success` | SDK-reported create latency until ready/failure. |
 
 Distributed tracing uses **W3C Trace Context** (`traceparent` / `tracestate`) only, with OpenTelemetry's default `ParentBased(AlwaysOn)` sampler:
