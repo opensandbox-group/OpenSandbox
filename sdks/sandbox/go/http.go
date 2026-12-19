@@ -546,6 +546,7 @@ func (c *Client) doStreamRequest(ctx context.Context, method, path string, body 
 }
 
 // handleError returns an *APIError for a failed HTTP response.
+// The caller must close resp.Body even when handleError leaves it unread.
 // It captures the Retry-After header for use by the retry loop and the
 // gateway-owned OSEP-0024 wake marker for the wake retry contract.
 func handleError(resp *http.Response) error {

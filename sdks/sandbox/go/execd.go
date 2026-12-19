@@ -380,7 +380,7 @@ func (e *ExecdClient) UploadFiles(ctx context.Context, entries []UploadFileEntry
 	}
 
 	client := *e.client.transferHTTPClient()
-	checkRedirect := client.CheckRedirect
+	checkRedirect := client.CheckRedirect // NewClient always installs protectedHeaderRedirectPolicy.
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if err := checkRedirect(req, via); err != nil {
 			return err

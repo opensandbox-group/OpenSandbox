@@ -355,7 +355,9 @@ config := opensandbox.ConnectionConfig{
 
 ### Redirects and TLS Hardening
 
-SDK-created HTTP clients enforce NIST 2030 minimum certificate key lengths by default (override via `TransportConfig.AllowWeakServerCertKeyLengths`) and strip OpenSandbox authentication headers automatically on cross-origin redirects (including file transfers and SSE streams).
+SDK-created HTTP clients enforce NIST 2030 minimum certificate key lengths by default (override via `TransportConfig.AllowWeakServerCertKeyLengths`) and strip OpenSandbox authentication headers automatically on cross-origin redirects, including those for file downloads and SSE streams.
+
+`UploadFiles` never follows redirects and returns an error for every 3xx response. A redirect can turn the upload POST into a GET or require replaying a multipart stream that the SDK cannot resend. Following it could report success without writing the file. If your proxy redirects uploads, configure the SDK to use the final endpoint directly.
 
 ### Low-Level Protocol Clients
 
