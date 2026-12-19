@@ -951,6 +951,52 @@ func TestCompletedDropsDoNotMergeAcrossFileNames(t *testing.T) {
 	}
 }
 
+func TestSourceBoundsPendingForContiguousPartialFragments(t *testing.T) {
+	dir := testLogDirectory(t)
+	path := filepath.Join(dir, "0.log")
+	raw := []byte(strings.Repeat("2026-07-23T10:00:00Z stdout P x\n", 4097))
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := state.Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	resource := testResource(api.Resource{SandboxID: "sb", ClusterName: "cluster", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}, dir)
+	view := &fakeView{resources: []streamResource{resource}, changes: make(chan struct{}, 1)}
+	log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+	source := newTestSource(t, sourceConfig{MaxLineBytes: 1 << 20, PartialTimeout: time.Hour}, view, db, log, nil)
+	events := make(chan api.SourceEvent, 1)
+	source.out = events
+	ref := streamRef(resource)
+	runtime, err := source.getOrCreateRuntime(ref, resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.scanFile(context.Background(), ref, runtime, path); err != nil {
+		t.Fatal(err)
+	}
+	delivery := (<-events).Delivery
+	if string(delivery.Record.Body) != strings.Repeat("x", 4097)+"[opensandbox: span-limit]" {
+		t.Fatal("physical fragment limit or assembled payload changed")
+	}
+	if len(runtime.pending) != 1 {
+		t.Fatalf("one logical record retained %d pending spans", len(runtime.pending))
+	}
+	backing := runtime.pending
+	if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: delivery.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, found, err := db.GetFileCheckpoint(ref.ID, path)
+	if err != nil || !found || checkpoint.Offset != int64(len(raw)) {
+		t.Fatalf("checkpoint=%+v found=%v err=%v", checkpoint, found, err)
+	}
+	if len(runtime.pending) != 0 || backing[0] != nil {
+		t.Fatal("committed source spans remain retained")
+	}
+}
+
 func TestSourceCommitsPartialAcrossRotatedFiles(t *testing.T) {
 	dir := testLogDirectory(t)
 	rotated := filepath.Join(dir, "0.log.20260723")
@@ -2370,6 +2416,24 @@ func TestGapIDIncludesPhysicalFileIdentity(t *testing.T) {
 	}
 	if len(stream.Gaps) != 2 || stream.Gaps[0].ID == stream.Gaps[1].ID || !stream.HadSourceGaps {
 		t.Fatalf("gaps=%+v outcome=%+v", stream.Gaps, outcomeFromState(stream))
+	}
+}
+
+func TestReadPhysicalLineRetainsShortLineWithoutFullBuffer(t *testing.T) {
+	line := "2026-12-11T00:00:00Z stdout P x\n"
+	reader := bufio.NewReader(strings.NewReader(line + "next\n"))
+	raw, consumed, complete, err := readPhysicalLine(reader, 1<<20)
+	if err != nil || !complete || consumed != int64(len(line)) || string(raw) != line {
+		t.Fatalf("raw=%q consumed=%d complete=%v err=%v", raw, consumed, complete, err)
+	}
+	if cap(raw) >= reader.Size() {
+		t.Fatalf("short line retains %d bytes, a full %d-byte reader buffer", cap(raw), reader.Size())
+	}
+	if next, _, _, err := readPhysicalLine(reader, 1<<20); err != nil || string(next) != "next\n" {
+		t.Fatalf("next line=%q err=%v", next, err)
+	}
+	if string(raw) != line {
+		t.Fatal("reading the next line changed retained bytes")
 	}
 }
 

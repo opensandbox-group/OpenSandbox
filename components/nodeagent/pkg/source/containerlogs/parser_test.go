@@ -21,7 +21,21 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/alibaba/opensandbox/nodeagent/pkg/api"
+	"github.com/alibaba/opensandbox/nodeagent/pkg/internal/recordcost"
 )
+
+func TestMaxLineBudgetCoversTruncatedBodyCapacity(t *testing.T) {
+	const maxLineBytes = 1 << 20
+	now := time.Now()
+	line := criLine{Timestamp: now, Stream: "stdout", Body: []byte(strings.Repeat("x", maxLineBytes+1))}
+	record := newAssembler(maxLineBytes, time.Second).consume(line, sourceSpan{}, now)
+	cost := recordcost.Delivery(&api.Delivery{Record: api.Record{Body: record.body}})
+	if budget := recordcost.ContainerLogBytes(maxLineBytes); cost > budget {
+		t.Fatalf("body len=%d cap=%d costs %d, maximum-line budget=%d", len(record.body), cap(record.body), cost, budget)
+	}
+}
 
 func TestParseAndAssembleCRI(t *testing.T) {
 	now := time.Now()

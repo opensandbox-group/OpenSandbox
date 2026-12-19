@@ -18,17 +18,21 @@
 package pipeline
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alibaba/opensandbox/internal/logger"
 	"github.com/alibaba/opensandbox/internal/safego"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/api"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/identity"
+	"github.com/alibaba/opensandbox/nodeagent/pkg/internal/recordcost"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/state"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -93,6 +97,7 @@ type Pipeline struct {
 	budgetMu      sync.Mutex
 	globalBytes   int64
 	sandboxBytes  map[string]int64
+	budgetWorkers map[*worker]struct{}
 	budgetChanged chan struct{}
 	limiters      map[string]*rate.Limiter
 	limiterUsers  map[string]int
@@ -109,14 +114,19 @@ type pipelineMetrics struct {
 }
 
 type worker struct {
-	streamRef   api.StreamRef
-	resource    api.Resource
-	metadata    api.StreamMetadata
-	input       chan admittedEvent
-	done        chan struct{}
-	predecessor <-chan struct{}
-	outcomeMu   sync.Mutex
-	dropOutcome api.SourceOutcome
+	streamRef      api.StreamRef
+	resource       api.Resource
+	metadata       api.StreamMetadata
+	input          chan admittedEvent
+	flushSignal    chan struct{}
+	done           chan struct{}
+	predecessor    <-chan struct{}
+	outcomeMu      sync.Mutex
+	dropOutcome    api.SourceOutcome
+	budgetSandbox  string
+	queuedBytes    int64
+	flushingBytes  int64
+	flushRequested atomic.Bool
 }
 
 type admittedEvent struct {
@@ -184,7 +194,7 @@ func New(cfg Config, source api.Source, sink api.Sink, store finalizeStore, targ
 		cancelWorkers()
 		return nil, err
 	}
-	return &Pipeline{cfg: cfg, source: source, sink: sink, state: store, targetID: targetID, log: log.Named("pipeline"), onError: onError, workers: make(map[string]*worker), handoffs: make(map[string]<-chan struct{}), workerCtx: workerCtx, cancelWorkers: cancelWorkers, workerErrors: make(chan error, 1), sandboxBytes: make(map[string]int64), budgetChanged: make(chan struct{}, 1), limiters: make(map[string]*rate.Limiter), limiterUsers: make(map[string]int), metrics: metrics}, nil
+	return &Pipeline{cfg: cfg, source: source, sink: sink, state: store, targetID: targetID, log: log.Named("pipeline"), onError: onError, workers: make(map[string]*worker), handoffs: make(map[string]<-chan struct{}), workerCtx: workerCtx, cancelWorkers: cancelWorkers, workerErrors: make(chan error, 1), sandboxBytes: make(map[string]int64), budgetWorkers: make(map[*worker]struct{}), budgetChanged: make(chan struct{}, 1), limiters: make(map[string]*rate.Limiter), limiterUsers: make(map[string]int), metrics: metrics}, nil
 }
 
 // Run first replays interrupted finalizations from the state DB, then routes
@@ -252,10 +262,10 @@ func (p *Pipeline) sendEvent(ctx context.Context, worker *worker, event api.Sour
 	select {
 	case worker.input <- *admitted:
 	case <-worker.done:
-		p.release(admitted.bytes, admitted.sandboxID)
+		p.releaseQueued(worker, admitted.bytes, admitted.sandboxID)
 		return fmt.Errorf("stream worker %s stopped", worker.streamRef.ID)
 	case <-sendCtx.Done():
-		p.release(admitted.bytes, admitted.sandboxID)
+		p.releaseQueued(worker, admitted.bytes, admitted.sandboxID)
 		return sendCtx.Err()
 	}
 	return nil
@@ -353,7 +363,7 @@ func (p *Pipeline) getWorker(streamRef api.StreamRef, resource api.Resource, met
 	}
 	predecessor := p.handoffs[streamRef.ID]
 	delete(p.handoffs, streamRef.ID)
-	w := &worker{streamRef: streamRef, resource: resource, metadata: metadata.Clone(), input: make(chan admittedEvent, perStreamQueueSize), done: make(chan struct{}), predecessor: predecessor}
+	w := &worker{streamRef: streamRef, resource: resource, metadata: metadata.Clone(), input: make(chan admittedEvent, perStreamQueueSize), flushSignal: make(chan struct{}, 1), done: make(chan struct{}), predecessor: predecessor}
 	p.workers[streamRef.ID] = w
 	p.retainLimiter(resource.SandboxID)
 	p.wg.Add(1)
@@ -376,13 +386,20 @@ func (p *Pipeline) getWorker(streamRef api.StreamRef, resource api.Resource, met
 }
 
 // runWorker consumes one stream's admitted events in order. It flushes on
-// the flush timer, on a full batch, and on channel close; a stream End event
-// flushes the residue and finalizes the revision before the worker exits.
+// the flush timer, on a full batch, when the batch fills the per-sandbox
+// queue budget for another record of the same size, when admission requests an
+// early flush, and on channel close; a stream End event flushes the residue and
+// finalizes the revision before the worker exits.
 func (p *Pipeline) runWorker(ctx context.Context, worker *worker) error {
 	var items []pending
+	var batchBytes int64
 	defer func() {
-		for _, item := range items {
-			p.release(item.bytes, item.sandboxID)
+		for i := range items {
+			bytes, sandboxID := items[i].bytes, items[i].sandboxID
+			items[i].item = api.BatchItem{}
+			items[i].token = api.AckToken{}
+			items[i] = pending{}
+			p.releaseQueued(worker, bytes, sandboxID)
 		}
 		for {
 			select {
@@ -390,7 +407,7 @@ func (p *Pipeline) runWorker(ctx context.Context, worker *worker) error {
 				if !ok {
 					return
 				}
-				p.release(admitted.bytes, admitted.sandboxID)
+				p.releaseQueued(worker, admitted.bytes, admitted.sandboxID)
 			default:
 				return
 			}
@@ -405,18 +422,42 @@ func (p *Pipeline) runWorker(ctx context.Context, worker *worker) error {
 	}
 	timer := time.NewTimer(p.cfg.FlushInterval)
 	defer timer.Stop()
+	resetTimer := func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(p.cfg.FlushInterval)
+	}
 	flush := func() error {
 		if len(items) == 0 {
+			p.clearEmptyFlushRequest(worker)
 			return nil
 		}
-		if err := p.consumeWithRetry(ctx, worker.streamRef, worker.metadata, items); err != nil {
-			return err
+		flushing := batchBytes
+		p.beginFlush(worker, flushing)
+		err := p.consumeWithRetry(ctx, worker.streamRef, worker.metadata, items)
+		for i := range items {
+			items[i].item = api.BatchItem{}
+			items[i].token = api.AckToken{}
 		}
-		for _, item := range items {
-			p.release(item.bytes, item.sandboxID)
-		}
+		p.finishFlush(worker, items, flushing)
+		clear(items)
 		items = items[:0]
-		return nil
+		batchBytes = 0
+		return err
+	}
+	appendDelivery := func(admitted admittedEvent) {
+		event := admitted.event
+		items = append(items, pending{item: api.BatchItem{Record: event.Delivery.Record, RecordID: event.Delivery.RecordID}, token: event.Delivery.AckToken, bytes: admitted.bytes, sandboxID: admitted.sandboxID})
+		batchBytes += admitted.bytes
+	}
+	shouldFlushAfterAppend := func(lastBytes int64) bool {
+		return len(items) >= p.cfg.BatchMaxItems ||
+			batchBytes > p.cfg.PerSandboxQueueBytes-lastBytes ||
+			worker.flushRequested.Load()
 	}
 	for {
 		select {
@@ -427,34 +468,59 @@ func (p *Pipeline) runWorker(ctx context.Context, worker *worker) error {
 				return err
 			}
 			timer.Reset(p.cfg.FlushInterval)
+		case <-worker.flushSignal:
+			if !worker.flushRequested.Load() {
+				continue
+			}
+			inputClosed := false
+			var endEvent *api.StreamEnd
+		drainInput:
+			for len(items) < p.cfg.BatchMaxItems {
+				select {
+				case admitted, ok := <-worker.input:
+					if !ok {
+						inputClosed = true
+						break drainInput
+					}
+					if admitted.event.Delivery != nil {
+						appendDelivery(admitted)
+						continue
+					}
+					endEvent = admitted.event.End
+					break drainInput
+				default:
+					break drainInput
+				}
+			}
+			if err := flush(); err != nil {
+				return err
+			}
+			if inputClosed {
+				return nil
+			}
+			if endEvent != nil {
+				return p.finalize(ctx, worker, endEvent)
+			}
+			resetTimer()
 		case admitted, ok := <-worker.input:
 			if !ok {
 				return flush()
 			}
 			event := admitted.event
 			if event.Delivery != nil {
-				items = append(items, pending{item: api.BatchItem{Record: event.Delivery.Record, RecordID: event.Delivery.RecordID}, token: event.Delivery.AckToken, bytes: admitted.bytes, sandboxID: admitted.sandboxID})
-				if len(items) >= p.cfg.BatchMaxItems {
+				appendDelivery(admitted)
+				if shouldFlushAfterAppend(admitted.bytes) {
 					if err := flush(); err != nil {
 						return err
 					}
-					if !timer.Stop() {
-						select {
-						case <-timer.C:
-						default:
-						}
-					}
-					timer.Reset(p.cfg.FlushInterval)
+					resetTimer()
 				}
 				continue
 			}
 			if err := flush(); err != nil {
 				return err
 			}
-			if err := p.finalize(ctx, worker, event.End); err != nil {
-				return err
-			}
-			return nil
+			return p.finalize(ctx, worker, event.End)
 		}
 	}
 }
@@ -760,7 +826,7 @@ func (p *Pipeline) Close(ctx context.Context) error {
 			close(worker.input)
 			if drainCanceledWorkers {
 				for admitted := range worker.input {
-					p.release(admitted.bytes, admitted.sandboxID)
+					p.releaseQueued(worker, admitted.bytes, admitted.sandboxID)
 				}
 			}
 		}
@@ -822,14 +888,20 @@ func (p *Pipeline) admit(ctx context.Context, worker *worker, event api.SourceEv
 	}
 	for {
 		p.budgetMu.Lock()
-		if p.globalBytes+bytes <= p.cfg.MemoryBudgetBytes && p.sandboxBytes[sandboxID]+bytes <= p.cfg.PerSandboxQueueBytes {
+		sandboxOver := p.sandboxBytes[sandboxID]+bytes > p.cfg.PerSandboxQueueBytes
+		globalOver := p.globalBytes+bytes > p.cfg.MemoryBudgetBytes
+		if !sandboxOver && !globalOver {
 			p.globalBytes += bytes
 			p.sandboxBytes[sandboxID] += bytes
+			if worker != nil {
+				p.recordQueuedWorkerLocked(worker, sandboxID, bytes)
+			}
 			p.budgetMu.Unlock()
 			p.metrics.records.Add(context.Background(), 1)
 			p.metrics.queueBytes.Add(context.Background(), bytes)
 			return &admittedEvent{event: event, bytes: bytes, sandboxID: sandboxID}, nil
 		}
+		p.requestFlushLocked(worker, sandboxID, bytes, sandboxOver, globalOver)
 		p.budgetMu.Unlock()
 		if p.cfg.DropPolicy == "drop" {
 			return nil, p.drop(ctx, worker, delivery, "pipeline-queue-limit")
@@ -890,9 +962,135 @@ func (p *Pipeline) releaseLimiter(sandboxID string) {
 	p.budgetMu.Unlock()
 }
 
-// release returns admitted bytes to the budgets and wakes a blocked
-// admission.
-func (p *Pipeline) release(bytes int64, sandboxID string) {
+func (p *Pipeline) recordQueuedWorkerLocked(w *worker, sandboxID string, bytes int64) {
+	if p.budgetWorkers == nil {
+		p.budgetWorkers = make(map[*worker]struct{})
+	}
+	w.budgetSandbox = sandboxID
+	w.queuedBytes += bytes
+	p.budgetWorkers[w] = struct{}{}
+}
+
+func (p *Pipeline) requestFlushLocked(current *worker, sandboxID string, neededBytes int64, sandboxOver, globalOver bool) {
+	if sandboxOver {
+		p.wakeWorkersForDeficitLocked(current, true, sandboxID, p.sandboxBytes[sandboxID]+neededBytes-p.cfg.PerSandboxQueueBytes)
+	}
+	if globalOver {
+		p.wakeWorkersForDeficitLocked(current, false, "", p.globalBytes+neededBytes-p.cfg.MemoryBudgetBytes)
+	}
+}
+
+func (p *Pipeline) wakeWorkersForDeficitLocked(current *worker, matchSandbox bool, sandboxID string, deficit int64) {
+	if deficit <= 0 {
+		return
+	}
+	var reclaiming int64
+	var candidates []*worker
+	for w := range p.budgetWorkers {
+		if matchSandbox && w.budgetSandbox != sandboxID {
+			continue
+		}
+		if w.flushingBytes > 0 {
+			reclaiming += w.flushingBytes
+			continue
+		}
+		if w.flushRequested.Load() {
+			reclaiming += w.queuedBytes
+			continue
+		}
+		if w.queuedBytes > 0 && w.flushSignal != nil {
+			candidates = append(candidates, w)
+		}
+	}
+	if reclaiming >= deficit || len(candidates) == 0 {
+		return
+	}
+	slices.SortFunc(candidates, func(a, b *worker) int {
+		if c := cmp.Compare(b.queuedBytes, a.queuedBytes); c != 0 {
+			return c
+		}
+		if a == current && b != current {
+			return -1
+		}
+		if b == current && a != current {
+			return 1
+		}
+		return cmp.Compare(a.streamRef.ID, b.streamRef.ID)
+	})
+	for _, w := range candidates {
+		w.flushRequested.Store(true)
+		select {
+		case w.flushSignal <- struct{}{}:
+		default:
+		}
+		reclaiming += w.queuedBytes
+		if reclaiming >= deficit {
+			break
+		}
+	}
+}
+
+func (p *Pipeline) beginFlush(w *worker, bytes int64) {
+	if bytes == 0 {
+		return
+	}
+	p.budgetMu.Lock()
+	if w != nil {
+		w.flushRequested.Store(false)
+		w.queuedBytes -= bytes
+		w.flushingBytes += bytes
+		if w.flushSignal != nil {
+			select {
+			case <-w.flushSignal:
+			default:
+			}
+		}
+	}
+	p.budgetMu.Unlock()
+}
+
+func (p *Pipeline) finishFlush(w *worker, items []pending, totalBytes int64) {
+	if totalBytes == 0 {
+		return
+	}
+	p.budgetMu.Lock()
+	p.globalBytes -= totalBytes
+	for i := range items {
+		if items[i].bytes == 0 {
+			continue
+		}
+		p.sandboxBytes[items[i].sandboxID] -= items[i].bytes
+		if p.sandboxBytes[items[i].sandboxID] == 0 {
+			delete(p.sandboxBytes, items[i].sandboxID)
+		}
+	}
+	if w != nil {
+		w.flushingBytes -= totalBytes
+		if w.queuedBytes == 0 && w.flushingBytes == 0 {
+			delete(p.budgetWorkers, w)
+			w.flushRequested.Store(false)
+		}
+	}
+	p.budgetMu.Unlock()
+	p.metrics.queueBytes.Add(context.Background(), -totalBytes)
+	select {
+	case p.budgetChanged <- struct{}{}:
+	default:
+	}
+}
+
+func (p *Pipeline) clearEmptyFlushRequest(w *worker) {
+	if w == nil {
+		return
+	}
+	p.budgetMu.Lock()
+	if w.queuedBytes == 0 {
+		w.flushRequested.Store(false)
+	}
+	p.budgetMu.Unlock()
+}
+
+func (p *Pipeline) releaseQueued(w *worker, bytes int64, sandboxID string) {
 	if bytes == 0 {
 		return
 	}
@@ -902,12 +1100,25 @@ func (p *Pipeline) release(bytes int64, sandboxID string) {
 	if p.sandboxBytes[sandboxID] == 0 {
 		delete(p.sandboxBytes, sandboxID)
 	}
+	if w != nil {
+		w.queuedBytes -= bytes
+		if w.queuedBytes == 0 && w.flushingBytes == 0 {
+			delete(p.budgetWorkers, w)
+			w.flushRequested.Store(false)
+		}
+	}
 	p.budgetMu.Unlock()
 	p.metrics.queueBytes.Add(context.Background(), -bytes)
 	select {
 	case p.budgetChanged <- struct{}{}:
 	default:
 	}
+}
+
+// release returns admitted bytes to the budgets and wakes a blocked
+// admission.
+func (p *Pipeline) release(bytes int64, sandboxID string) {
+	p.releaseQueued(nil, bytes, sandboxID)
 }
 
 func (w *worker) mergeDropOutcome(outcome api.SourceOutcome) api.SourceOutcome {
@@ -924,14 +1135,7 @@ func (w *worker) mergeDropOutcome(outcome api.SourceOutcome) api.SourceOutcome {
 }
 
 func eventBytes(delivery *api.Delivery) int64 {
-	size := int64(512 + len(delivery.Record.Body) + len(delivery.RecordID) + len(delivery.AckToken.Value))
-	for key, value := range delivery.Record.Attributes {
-		size += int64(len(key) + len(value))
-	}
-	for key, value := range delivery.Metadata {
-		size += int64(len(key) + len(value))
-	}
-	return size
+	return recordcost.Delivery(delivery)
 }
 
 func newPipelineMetrics() (pipelineMetrics, error) {

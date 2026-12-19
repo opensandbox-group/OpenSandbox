@@ -22,4 +22,11 @@ import "github.com/alibaba/opensandbox/nodeagent/pkg/config"
 // reserves: file-descriptor and inotify limits, free disk space for the state
 // and file targets, and the cgroup memory ceiling. It returns all violations
 // joined.
-func Validate(cfg config.Config) error { return validateHost(cfg) }
+func Validate(cfg config.Config) error {
+	_, err := validateHost(cfg)
+	return err
+}
+
+func ValidateWithMemoryLimit(cfg config.Config) (int64, error) {
+	return validateHost(cfg)
+}
