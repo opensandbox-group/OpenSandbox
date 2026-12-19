@@ -16,6 +16,9 @@ package controller
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/alibaba/opensandbox/execd/pkg/util/pathutil"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
@@ -23,6 +26,48 @@ import (
 
 // errDestinationExists marks a move refused because its destination is taken.
 var errDestinationExists = errors.New("destination path already exists")
+
+// errMoveIntoItself marks a move refused because its destination lies below
+// its source, which no rename can do.
+var errMoveIntoItself = errors.New("cannot move a path into itself")
+
+// isBelow reports whether path lies strictly below dir. Both are clean
+// absolute paths, so the check is lexical.
+func isBelow(dir, path string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// movesIntoItself reports whether renaming src (with Lstat info srcInfo) to
+// dst would put a directory inside itself. Only a real directory can contain
+// its destination: a symbolic link is moved itself, so moving it into its
+// target is fine. Both paths are compared after resolving symbolic links, so
+// a destination reached through a link that leaves the source is allowed.
+func movesIntoItself(src, dst string, srcInfo os.FileInfo) bool {
+	if !srcInfo.IsDir() {
+		return false
+	}
+	realSrc, err := filepath.EvalSymlinks(src)
+	if err != nil {
+		return isBelow(src, dst)
+	}
+	return isBelow(realSrc, resolveExisting(dst))
+}
+
+// resolveExisting resolves symbolic links in the longest existing prefix of
+// a clean absolute path and keeps the components that do not exist yet.
+func resolveExisting(path string) string {
+	rest := ""
+	for p := path; ; p = filepath.Dir(p) {
+		if real, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Join(real, rest)
+		}
+		if parent := filepath.Dir(p); parent == p {
+			return path
+		}
+		rest = filepath.Join(filepath.Base(p), rest)
+	}
+}
 
 // errPathIsDirectory marks a file delete refused because the path is a directory.
 var errPathIsDirectory = errors.New("path is a directory")
