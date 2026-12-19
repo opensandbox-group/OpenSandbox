@@ -138,6 +138,7 @@ func classifyIsolatedCreateError(err error) (int, model.ErrorCode) {
 	}
 	if strings.Contains(err.Error(), "not in allowlist") ||
 		strings.Contains(err.Error(), "not allowed") ||
+		strings.Contains(err.Error(), "conflicts with upper-root tmpfs") ||
 		strings.Contains(err.Error(), "unknown isolation profile") ||
 		strings.Contains(err.Error(), "must be an existing path") ||
 		strings.Contains(err.Error(), "must be an absolute path") ||
