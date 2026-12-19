@@ -9,7 +9,7 @@ OpenSandbox components export OpenTelemetry metrics (and distributed traces on s
 
 | Component | Default Service / Scope | Exported Signals |
 |---|---|---|
-| [Lifecycle server](#lifecycle-server) | `opensandbox-server` | HTTP request histograms, SDK create latency, idle-pause counters, W3C traces |
+| [Lifecycle server](#lifecycle-server) | `opensandbox-server` | HTTP request histograms, lifecycle operation metrics, SDK create latency, idle-pause counters, W3C traces |
 | [Kubernetes controller](#kubernetes-controller) | `opensandbox-controller` (`opensandbox/controller`) | Pool allocator and task startup histograms, capacity gauges (+ `controller-runtime` `/metrics`) |
 | [Execd](#execd) | `opensandbox-execd-<version>` (`opensandbox/execd`) | HTTP, command/code execution, CPU/memory/disk/network gauges, OOM kills |
 | [Egress sidecar](#egress-sidecar) | `opensandbox-egress-<version>` (`opensandbox/egress`) | DNS, policy denials, nftables updates, blocked-packet telemetry, quarantine, Fast Sandbox relay traces |
@@ -44,9 +44,13 @@ When enabled, the server also exports W3C distributed traces (attaching `opensan
 | Metric | Type | Unit | Attributes | Description |
 |---|---|---|---|---|
 | `server.http.request.duration` | Histogram | `ms` | `http_method`, `http_route`, `http_status_code` | HTTP request latency by matched route template (`unknown` when unmatched). |
+| `opensandbox.sandbox.operation.duration` | Histogram | `ms` | `operation`, `outcome` (`success`/`error`) | Server-side latency of mutating lifecycle operations (`create`, `update_metadata`, `delete`, `pause`, `resume`, `renew`, `create_snapshot`, `delete_snapshot`). |
+| `opensandbox.sandbox.operation.total` | Counter | `{operation}` | `operation`, `outcome`, `error.code` (failures only) | Server-side lifecycle operation count. `error.code` uses the normalized `SandboxErrorCodes` value, with `HTTP_<status>` or `OTHER` fallbacks. |
 | `opensandbox.sandbox.create.duration` | Histogram | `ms` | `sdk.language`, `sdk.version`, `success` | End-to-end client-reported sandbox creation latency (`POST /v1/metrics/events`). |
 | `opensandbox.server.idlep.pause.requests` | Counter | `{pause}` | `outcome` (`accepted`/`gated`/`failed`) | [Auto-Pause](/guides/auto-pause-wake) sweeper pause attempts. |
 | `opensandbox.server.idlep.probe.outcome` | Counter | `{probe}` | `outcome` (`active`/`not_active`/`error`) | [Auto-Pause](/guides/auto-pause-wake) `activeProbe` outcomes (alert on sustained `error`). |
+
+`create` measures the server-side `POST /sandboxes` request (time until the provisioning response is returned), not asynchronous time-to-ready.
 
 ## Kubernetes controller
 
