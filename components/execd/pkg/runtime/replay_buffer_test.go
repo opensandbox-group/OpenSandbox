@@ -34,6 +34,20 @@ func TestReplayBuffer_BasicWriteRead(t *testing.T) {
 	require.Equal(t, int64(11), rb.Total())
 }
 
+func requireReplayBytes(t *testing.T, want, got []byte) {
+	t.Helper()
+	if bytes.Equal(want, got) {
+		return
+	}
+
+	// Report the first difference without dumping the entire replay window.
+	first := 0
+	for first < min(len(want), len(got)) && want[first] == got[first] {
+		first++
+	}
+	t.Fatalf("replay differs at byte index %d (got %d bytes, want %d)", first, len(got), len(want))
+}
+
 func TestReplayBuffer_GrowsUntilFirstWrap(t *testing.T) {
 	rb := newReplayBuffer()
 	rb.write(nil)
@@ -62,7 +76,7 @@ func TestReplayBuffer_GrowsUntilFirstWrap(t *testing.T) {
 	data, off = rb.ReadFrom(0)
 	oldest := len(output) - replayBufferSize
 	require.Equal(t, int64(oldest), off)
-	require.True(t, bytes.Equal(output[oldest:], data))
+	requireReplayBytes(t, output[oldest:], data)
 }
 
 func TestReplayBuffer_OversizedWriteAfterSmallWrite(t *testing.T) {
@@ -74,7 +88,7 @@ func TestReplayBuffer_OversizedWriteAfterSmallWrite(t *testing.T) {
 	data, off := rb.ReadFrom(0)
 	require.Equal(t, int64(len("prefixskip")), off)
 	require.Equal(t, off+replayBufferSize, rb.Total())
-	require.True(t, bytes.Equal(output[len("skip"):], data))
+	requireReplayBytes(t, output[len("skip"):], data)
 }
 
 func TestReplayBuffer_ReadFromMiddle(t *testing.T) {
