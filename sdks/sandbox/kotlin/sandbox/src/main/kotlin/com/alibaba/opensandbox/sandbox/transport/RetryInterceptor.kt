@@ -54,7 +54,12 @@ class RetryInterceptor
     ) : Interceptor {
         private val logger = LoggerFactory.getLogger(RetryInterceptor::class.java)
 
-        override fun intercept(chain: Interceptor.Chain): Response {
+        override fun intercept(chain: Interceptor.Chain): Response = intercept(chain, System::nanoTime)
+
+        internal fun intercept(
+            chain: Interceptor.Chain,
+            nanoTime: () -> Long,
+        ): Response {
             val request = chain.request()
             val method = request.method.uppercase()
             // OkHttp RequestBody is re-readable by default (isOneShot() ==
@@ -67,10 +72,12 @@ class RetryInterceptor
                 request.body?.isOneShot() != true &&
                     request.body?.contentLength() != -1L
 
-            val start = System.nanoTime()
+            val start = nanoTime()
             var previousSleep: Duration = Duration.ZERO
             var retriesUsed = 0
             var wakeAttemptsUsed = 0
+            var lastWake: RetryEvent? = null
+            val wakeDeadline = policy.wakeOverallDeadline
             // Shared across the generic and wake paths so RetryEvent.attempt
             // stays monotonic when a request sees both (e.g. a bare 503 retried
             // once, then a marked wake 503).
@@ -83,9 +90,9 @@ class RetryInterceptor
                     lastException?.let { throw it }
                     throw IOException("call cancelled")
                 }
-                val elapsedBefore = Duration.ofNanos(System.nanoTime() - start)
-                // Bail out before dispatching if the wall-clock budget is already
-                // gone; surface a timeout mapped to SandboxTimeoutException.
+                val elapsedBefore = Duration.ofNanos(nanoTime() - start)
+                // The caller's overall deadline takes precedence if both budgets
+                // expire during the same wait.
                 policy.overallDeadline?.let { deadline ->
                     val remaining = deadline.minus(elapsedBefore)
                     if (remaining <= Duration.ZERO) {
@@ -94,6 +101,19 @@ class RetryInterceptor
                             lastException,
                         )
                     }
+                }
+
+                // A scheduler can resume late even when the requested wait fit.
+                if (wakeAttemptsUsed > 0 && wakeDeadline != null && elapsedBefore >= wakeDeadline) {
+                    lastWake?.let {
+                        throw SandboxWakeTimeoutException(
+                            message = "sandbox wake timeout during wake backoff",
+                            attempts = wakeAttemptsUsed,
+                            waited = elapsedBefore,
+                            requestId = it.requestId,
+                        )
+                    }
+                    throw lastException ?: RetryDeadlineExceededException("wake deadline exceeded before next attempt")
                 }
 
                 // Clamp per-attempt timeouts: apply perAttemptTimeout and remaining
@@ -135,7 +155,7 @@ class RetryInterceptor
 
                 attemptsMade += 1
 
-                val elapsedAfter = Duration.ofNanos(System.nanoTime() - start)
+                val elapsedAfter = Duration.ofNanos(nanoTime() - start)
                 val cancelled = chain.call().isCanceled()
 
                 // OSEP-0024 wake-timeout branch: a 503 carrying the gateway-owned
@@ -153,7 +173,7 @@ class RetryInterceptor
                 ) {
                     wakeAttemptsUsed += 1
                     val retryAfter = resolveWakeRetryAfter(response.header("Retry-After"))
-                    val elapsedNow = Duration.ofNanos(System.nanoTime() - start)
+                    val elapsedNow = Duration.ofNanos(nanoTime() - start)
                     if (!shouldRetryWake(wakeAttemptsUsed, policy, elapsedNow, retryAfter)) {
                         val requestId = response.header("X-Request-ID")
                         val rawBody =
@@ -174,11 +194,9 @@ class RetryInterceptor
                             responseBody = rawBody,
                         )
                     }
-                    // Clamp the wake sleep to the remaining generic
-                    // overallDeadline exactly like the regular path, so a long
-                    // Retry-After cannot push the request past the caller
-                    // budget and surface as a generic deadline error instead
-                    // of the typed wake exception.
+                    // A marked wake may spend the last of its budget waiting.
+                    // The pre-dispatch check then reports the timeout without
+                    // another request. The caller's deadline also caps this wait.
                     var sleepFor = retryAfter
                     policy.overallDeadline?.let { deadline ->
                         val remaining = deadline.minus(elapsedNow)
@@ -219,6 +237,8 @@ class RetryInterceptor
                         }
                     }
 
+                    lastWake = wakeEvent
+                    lastException = null
                     response.close()
                     sleeper(sleepFor)
                     if (Thread.currentThread().isInterrupted) {
@@ -243,6 +263,7 @@ class RetryInterceptor
                     return response!!
                 }
 
+                lastWake = null
                 lastException = exception
 
                 // Compute backoff: honor Retry-After when present.
@@ -261,6 +282,13 @@ class RetryInterceptor
                     if (sleepFor > remaining) {
                         sleepFor = if (remaining.isNegative) Duration.ZERO else remaining
                     }
+                }
+
+                // An ordinary retry must leave time to dispatch. If the wait
+                // would use it all, preserve the readable response or I/O error.
+                if (wakeAttemptsUsed > 0 && wakeDeadline != null && sleepFor >= wakeDeadline.minus(elapsedAfter)) {
+                    if (exception != null) throw exception
+                    return response!!
                 }
 
                 // Do not sleep when the call has been cancelled: this avoids a

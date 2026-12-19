@@ -312,4 +312,144 @@ class WakeRetryInterceptorTest {
         assertTrue(elapsed < Duration.ofSeconds(5), "elapsed=$elapsed")
         assertTrue(slept != null && slept!! <= Duration.ofMillis(200), "slept=$slept")
     }
+
+    @Test
+    fun `ordinary Retry-After cannot consume the remaining wake budget`() {
+        val events = mutableListOf<RetryEvent>()
+        val policy = RetryPolicy(wakeOverallDeadline = Duration.ofSeconds(5), onRetry = { events.add(it) })
+        server.enqueue(marked())
+        server.enqueue(MockResponse().setResponseCode(502).setHeader("Retry-After", "6").setBody("upstream error"))
+        server.enqueue(MockResponse().setResponseCode(200))
+
+        val request = Request.Builder().url(server.url("/")).build()
+        client(policy).newCall(request).execute().use {
+            assertEquals(502, it.code)
+            assertEquals("upstream error", it.body!!.string())
+        }
+        assertEquals(2, server.requestCount)
+        assertEquals(listOf(RetryCause.WAKE_TIMEOUT), events.map { it.cause })
+    }
+
+    @Test
+    fun `backoff beyond the active wake deadline preserves the transport failure`() {
+        val failure = java.net.ConnectException("upstream unavailable")
+        val policy =
+            RetryPolicy(
+                wakeOverallDeadline = Duration.ofSeconds(5),
+                initialBackoff = Duration.ofSeconds(6),
+                jitter = JitterMode.NONE,
+            )
+        var calls = 0
+        val client =
+            client(policy).newBuilder()
+                .addInterceptor { chain ->
+                    calls++
+                    if (calls == 2) throw failure
+                    chain.proceed(chain.request())
+                }.build()
+        server.enqueue(marked())
+        server.enqueue(MockResponse().setResponseCode(200))
+        val request = Request.Builder().url(server.url("/")).build()
+
+        val thrown = assertThrows(java.net.ConnectException::class.java) { client.newCall(request).execute().close() }
+        assertEquals(failure, thrown)
+        assertEquals(2, calls)
+    }
+
+    @Test
+    fun `without a wake marker the ordinary retry has its own budget`() {
+        server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "6"))
+        server.enqueue(MockResponse().setResponseCode(200))
+        val request = Request.Builder().url(server.url("/")).build()
+        val policy = RetryPolicy(wakeOverallDeadline = Duration.ofSeconds(5))
+
+        client(policy).newCall(request).execute().use { assertEquals(200, it.code) }
+        assertEquals(2, server.requestCount)
+    }
+
+    private fun timedClient(
+        deadline: Duration?,
+        overallDeadline: Duration? = null,
+        advance: (Duration) -> Duration = { it },
+    ): OkHttpClient {
+        var now = 0L
+        val policy = RetryPolicy(wakeOverallDeadline = deadline, overallDeadline = overallDeadline)
+        val retry = RetryInterceptor(policy, sleeper = { now += advance(it).toNanos() })
+        return OkHttpClient.Builder()
+            .retryOnConnectionFailure(false)
+            .addInterceptor { chain -> retry.intercept(chain) { now } }
+            .build()
+    }
+
+    @Test
+    fun `ordinary wait must leave time to dispatch after a wake`() {
+        val request = Request.Builder().url(server.url("/")).build()
+        for (deadline in listOf(Duration.ofSeconds(2), Duration.ofMillis(2001), null)) {
+            server.enqueue(marked())
+            server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "1"))
+            val fits = deadline != Duration.ofSeconds(2)
+            if (fits) server.enqueue(MockResponse().setResponseCode(200))
+            timedClient(deadline).newCall(request).execute().use {
+                assertEquals(if (fits) 200 else 429, it.code)
+            }
+        }
+        assertEquals(8, server.requestCount)
+    }
+
+    @Test
+    fun `late scheduler after ordinary backoff does not dispatch or claim a wake timeout`() {
+        server.enqueue(marked())
+        server.enqueue(MockResponse().setResponseCode(502).setHeader("Retry-After", "2"))
+        server.enqueue(MockResponse().setResponseCode(200))
+        val client = timedClient(Duration.ofSeconds(4)) { if (it.seconds == 2L) it.plusSeconds(2) else it }
+        val request = Request.Builder().url(server.url("/")).build()
+
+        assertThrows(RetryDeadlineExceededException::class.java) { client.newCall(request).execute().close() }
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun `a marked wait can use the last second but cannot dispatch at the wake deadline`() {
+        server.enqueue(marked("X-Request-ID" to "wake-id"))
+        server.enqueue(MockResponse().setResponseCode(200))
+        val deadline = Duration.ofSeconds(1)
+        val client = timedClient(deadline)
+
+        val failure =
+            assertThrows(SandboxWakeTimeoutException::class.java) {
+                post(client, "x".toRequestBody()).close()
+            }
+        assertEquals(deadline, failure.waited)
+        assertEquals("wake-id", failure.requestId)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun `overall deadline takes precedence when both deadlines expire during a wake wait`() {
+        server.enqueue(marked())
+        server.enqueue(MockResponse().setResponseCode(200))
+        val deadline = Duration.ofSeconds(1)
+        val client = timedClient(deadline, overallDeadline = deadline)
+
+        assertThrows(RetryDeadlineExceededException::class.java) {
+            post(client, "x".toRequestBody()).close()
+        }
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun `late scheduler after a marked response retains wake diagnostics`() {
+        server.enqueue(marked("X-Request-ID" to "wake-id"))
+        server.enqueue(MockResponse().setResponseCode(200))
+        val client = timedClient(Duration.ofSeconds(2)) { Duration.ofSeconds(3) }
+
+        val failure =
+            assertThrows(SandboxWakeTimeoutException::class.java) {
+                post(client, "x".toRequestBody()).close()
+            }
+        assertEquals(1, server.requestCount)
+        assertEquals(1, failure.attempts)
+        assertEquals(Duration.ofSeconds(3), failure.waited)
+        assertEquals("wake-id", failure.requestId)
+    }
 }
