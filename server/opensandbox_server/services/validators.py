@@ -574,17 +574,30 @@ def ensure_egress_runtime_compatible(
     effective_runtime_class: Optional[str] = None,
     *,
     egress_required: bool = False,
+    metadata_isolation_required: bool = False,
 ) -> None:
     """
     Reject egress attachment when the secure runtime cannot run the egress sidecar.
     """
-    if not network_policy and not egress_required:
-        return
     runtime_type = None
     if secure_runtime is not None and secure_runtime.type:
         runtime_type = secure_runtime.type
     elif effective_runtime_class:
         runtime_type = effective_runtime_class
+    if metadata_isolation_required and runtime_type in _GVISOR_NAT_INCOMPATIBLE_RUNTIMES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": SandboxErrorCodes.INVALID_PARAMETER,
+                "message": (
+                    "metadata isolation is required, but this OpenSandbox release has no "
+                    "supported metadata isolation path for gVisor. Use a compatible "
+                    "runtime or configure an upstream-supported metadata control."
+                ),
+            },
+        )
+    if not network_policy and not egress_required:
+        return
     if not runtime_type:
         return
     if runtime_type in _GVISOR_NAT_INCOMPATIBLE_RUNTIMES:

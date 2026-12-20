@@ -209,6 +209,9 @@ class BatchSandboxProvider(WorkloadProvider):
         self.metadata_sync_pods = bool(
             app_config and app_config.kubernetes and app_config.kubernetes.metadata_sync_pods
         )
+        self.metadata_isolation_required = bool(
+            app_config and app_config.kubernetes and app_config.kubernetes.metadata_isolation_required
+        )
         self.k8s_client = k8s_client
         self.ingress_config = app_config.ingress if app_config else None
         self.egress_config = app_config.egress if app_config else None
@@ -671,6 +674,7 @@ class BatchSandboxProvider(WorkloadProvider):
             egress_settings.network_policy if egress_settings is not None else None,
             effective_runtime_class=merged_pod_spec.get("runtimeClassName"),
             egress_required=egress_settings is not None,
+            metadata_isolation_required=self.metadata_isolation_required,
         )
         if is_forward:
             if merged_spec.get("poolRef"):

@@ -120,6 +120,9 @@ class AgentSandboxProvider(WorkloadProvider):
         app_config: Optional[AppConfig] = None,
     ):
         self.k8s_client = k8s_client
+        self.metadata_isolation_required = bool(
+            app_config and app_config.kubernetes and app_config.kubernetes.metadata_isolation_required
+        )
 
         self.group = "agents.x-k8s.io"
         self.version = "v1beta1"
@@ -254,6 +257,7 @@ class AgentSandboxProvider(WorkloadProvider):
             egress_settings.network_policy if egress_settings is not None else None,
             effective_runtime_class=merged_pod_spec.get("runtimeClassName"),
             egress_required=egress_settings is not None,
+            metadata_isolation_required=self.metadata_isolation_required,
         )
         if egress_settings is not None and egress_settings.mode == EGRESS_MODE_FORWARD:
             validate_forward_mode_pod_spec(merged_pod_spec)
