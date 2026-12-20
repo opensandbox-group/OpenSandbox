@@ -14,13 +14,17 @@
 
 import shlex
 from pathlib import Path
+from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
+import pytest
 import yaml
 from fastapi.testclient import TestClient
 
 from opensandbox_server.api import diagnostics
-from opensandbox_server.services.diagnostics import DiagnosticContext, DiagnosticResult
+from opensandbox_server.services.diagnostics import DiagnosticContext
+from opensandbox_server.services.docker.docker_diagnostics import DockerDiagnosticsMixin
+from opensandbox_server.services.k8s.k8s_diagnostics import K8sDiagnosticsMixin
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SKILL_PATH = REPO_ROOT / "skills" / "troubleshoot-sandbox" / "SKILL.md"
@@ -42,78 +46,85 @@ def test_troubleshoot_skill_http_examples_match_openapi_spec() -> None:
     spec = yaml.safe_load(SPEC_PATH.read_text(encoding="utf-8"))
     parameters = spec["components"]["parameters"]
     urls = _extract_diagnostics_urls()
-    seen_endpoints: set[str] = set()
+    seen_paths: set[str] = set()
 
     for raw_url in urls:
         parsed = urlsplit(raw_url)
-        endpoint = parsed.path.rsplit("/", 1)[-1]
-        seen_endpoints.add(endpoint)
-
-        route = spec["paths"].get(f"/sandboxes/{{sandboxId}}/diagnostics/{endpoint}")
+        path = parsed.path.removeprefix("/v1").replace("<sandbox-id>", "{sandboxId}")
+        seen_paths.add(path)
+        route = spec["paths"].get(path)
         assert route is not None, f"unknown diagnostics route in SKILL.md: {raw_url}"
 
-        query = parse_qs(parsed.query)
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        allowed: set[str] = set()
         for item in route["get"].get("parameters", []):
-            param = (
-                parameters[item["$ref"].rsplit("/", 1)[-1]]
-                if "$ref" in item
-                else item
-            )
-            if param["in"] == "query" and param.get("required"):
+            param = parameters[item["$ref"].rsplit("/", 1)[-1]] if "$ref" in item else item
+            if param["in"] != "query":
+                continue
+            allowed.add(param["name"])
+            if param.get("required"):
                 assert param["name"] in query, (
                     f"missing required query parameter {param['name']!r} in {raw_url}"
                 )
+        # FastAPI silently ignores unknown parameters such as the old tail and since.
+        assert query.keys() <= allowed, f"unknown query parameters in {raw_url}"
+        if "scope" in query:
+            assert len(query["scope"]) == 1, f"repeated scope in {raw_url}"
 
-    assert seen_endpoints == {"context", "logs", "events"}
+    assert seen_paths == {path for path in spec["paths"] if "/diagnostics/" in path}
+
+    properties = spec["components"]["schemas"]["DiagnosticContentResponse"]["properties"]
+    reference = SKILL_PATH.read_text(encoding="utf-8").partition("## API Reference")[2]
+    for field in ("delivery", "content", "contentUrl", "truncated", "warnings"):
+        assert field in properties
+        assert f"`{field}`" in reference
 
 
+@pytest.mark.parametrize(
+    ("service_type", "backend"),
+    [(DockerDiagnosticsMixin, "docker"), (K8sDiagnosticsMixin, "kubernetes")],
+)
 def test_troubleshoot_skill_http_examples_succeed_against_app(
     client: TestClient,
     auth_headers: dict,
     monkeypatch,
+    service_type: type[DockerDiagnosticsMixin | K8sDiagnosticsMixin],
+    backend: str,
 ) -> None:
-    class StubService:
-        @staticmethod
-        def get_sandbox_diagnostic_context(sandbox_id: str) -> DiagnosticContext:
-            return DiagnosticContext(
-                sandbox_id=sandbox_id,
-                state="Running",
-                backend_type="docker",
-                backend_identifiers={},
-            )
+    # Keep each backend's scope validation and stub only the runtime lookups.
+    service = service_type()
+    context = DiagnosticContext.model_validate(
+        {
+            "sandboxId": "sbx-001",
+            "state": "Running",
+            "backendType": backend,
+            "backendIdentifiers": {},
+        }
+    )
+    monkeypatch.setattr(service, "get_sandbox_diagnostic_context", Mock(return_value=context))
+    monkeypatch.setattr(service, "get_sandbox_logs", Mock(return_value="sample log line"))
+    monkeypatch.setattr(service, "get_sandbox_events", Mock(return_value="sample event line"))
+    monkeypatch.setattr(diagnostics, "sandbox_service", service)
 
-        @staticmethod
-        def get_sandbox_log_diagnostics(
-            sandbox_id: str,
-            scope: str,
-        ) -> DiagnosticResult:
-            return DiagnosticResult(
-                sandbox_id=sandbox_id,
-                kind="logs",
-                scope=scope,
-                content="sample log line",
-            )
-
-        @staticmethod
-        def get_sandbox_event_diagnostics(
-            sandbox_id: str,
-            scope: str,
-        ) -> DiagnosticResult:
-            return DiagnosticResult(
-                sandbox_id=sandbox_id,
-                kind="events",
-                scope=scope,
-                content="sample event line",
-            )
-
-    monkeypatch.setattr(diagnostics, "sandbox_service", StubService())
-
-    urls = _extract_diagnostics_urls()
-    assert urls, "expected diagnostics curl examples in SKILL.md"
-
-    for raw_url in urls:
+    seen_scopes: set[tuple[str, str]] = set()
+    for raw_url in _extract_diagnostics_urls():
         parsed = urlsplit(raw_url.replace("<sandbox-id>", "sbx-001"))
         target = parsed.path if not parsed.query else f"{parsed.path}?{parsed.query}"
         response = client.get(target, headers=auth_headers)
-        assert response.status_code == 200, f"{target} returned {response.status_code}: {response.text}"
+        assert response.status_code == 200, (
+            f"{target} returned {response.status_code}: {response.text}"
+        )
         assert response.headers["content-type"].startswith("application/json")
+        payload = response.json()
+        if "scope" in payload:
+            seen_scopes.add((payload["kind"], payload["scope"]))
+            if payload["scope"] == "all":
+                assert payload["warnings"]
+
+    # Keep both the initial and aggregate examples for each command.
+    assert {
+        ("logs", "container"),
+        ("events", "runtime"),
+        ("logs", "all"),
+        ("events", "all"),
+    } <= seen_scopes

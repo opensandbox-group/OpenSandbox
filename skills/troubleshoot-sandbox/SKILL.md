@@ -40,21 +40,21 @@ opensandbox diagnostics logs <sandbox-id> --scope container -o raw
 
 **HTTP:**
 ```bash
-curl http://<server-domain>/v1/sandboxes/<sandbox-id>/diagnostics/context
+curl "http://<server-domain>/v1/sandboxes/<sandbox-id>/diagnostics/context"
 curl "http://<server-domain>/v1/sandboxes/<sandbox-id>/diagnostics/events?scope=runtime"
 curl "http://<server-domain>/v1/sandboxes/<sandbox-id>/diagnostics/logs?scope=container"
 ```
 
-The CLI commands return:
-- **Context**: backend type, diagnostic identifiers, and current state
-- **Events**: state transitions, OOM kills, errors
+Look for:
+- **Context**: backend type, diagnostic identifiers, and current state (if available)
+- **Events**: available runtime events, such as state transitions, OOM kills, or errors
 - **Logs**: recent container output
 
 Read the output carefully and look for common failure patterns listed below.
 
-### Step 3: Drill down if needed
+### Step 3: Check what the backend can collect
 
-If the scoped output is not enough, use `--scope all` to collect every built-in stream:
+The `all` scope requests a best-effort aggregate. On Docker and Kubernetes it currently uses the same sources as Step 2 (container logs and runtime events) and returns a warning. Check stderr for CLI warnings or inspect `warnings` in the HTTP response.
 
 **CLI:**
 ```bash
@@ -64,7 +64,6 @@ opensandbox diagnostics events <sandbox-id> --scope all -o raw
 
 **HTTP:**
 ```bash
-# Collect all built-in log and event streams
 curl "http://<server-domain>/v1/sandboxes/<sandbox-id>/diagnostics/logs?scope=all"
 curl "http://<server-domain>/v1/sandboxes/<sandbox-id>/diagnostics/events?scope=all"
 ```
@@ -96,9 +95,9 @@ Based on the diagnosis, suggest one of:
 
 ## API Reference
 
-Diagnostics endpoints return `application/json`:
+Successful diagnostics requests return `application/json`:
 - `context` returns `backendType` and `backendIdentifiers`.
-- `logs` and `events` require `scope` and return a JSON descriptor containing either inline `content` (`text/plain; charset=utf-8`) or a `contentUrl` download link (plus optional `truncated` and `warnings` fields).
+- `logs` and `events` require `scope`. The built-in server currently sets `delivery` to `inline` and returns plain text in `content`. If a server sets `delivery` to `url`, download the text from `contentUrl`. Check `truncated` and any `warnings` before relying on the result.
 
 | Endpoint | Query Params | Description |
 |----------|-------------|-------------|
