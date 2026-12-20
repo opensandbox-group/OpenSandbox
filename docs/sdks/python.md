@@ -186,6 +186,8 @@ while True:
     await asyncio.sleep(0.5)
 ```
 
+Pass `RunCommandOpts(cancel_on_disconnect=True)` to cancel a foreground command when the HTTP/SSE client disconnects (background commands stay detached). Only foreground `/command` and `/code` executions honor the flag; `/session/run` and isolated `/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open).
+
 For mount- and user-namespace isolation inside a sandbox, see [Isolation Sessions](/guides/isolation-sessions).
 
 ### File Operations

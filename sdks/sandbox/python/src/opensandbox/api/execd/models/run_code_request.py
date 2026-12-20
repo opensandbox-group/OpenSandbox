@@ -43,7 +43,9 @@ class RunCodeRequest:
         context (CodeContext | Unset): Code execution context with session identifier
         cancel_on_disconnect (bool | Unset): When true, cancel the foreground execution when the HTTP/SSE client
             disconnects. Default false keeps foreground execution decoupled from client disconnects. Ignored for background-
-            command execution. Default: False.
+            command execution. Only foreground `/command` and `/code` executions honor the flag: `/session/{sessionId}/run`
+            and isolated `/v1/isolated/session/{sessionId}/run` ignore it, older execd versions ignore the unknown field,
+            and the disconnect must reach execd (an intermediate proxy may keep the stream open). Default: False.
     """
 
     code: str

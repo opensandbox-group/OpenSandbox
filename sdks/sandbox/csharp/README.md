@@ -194,6 +194,8 @@ var logs = await sandbox.Commands.GetBackgroundCommandLogsAsync(execution.Id!, c
 Console.WriteLine($"running={status.Running}, cursor={logs.Cursor}");
 ```
 
+Set `CancelOnDisconnect = true` on `RunCommandOptions` (or code-interpreter `RunCodeOptions`) to cancel a foreground execution when the HTTP/SSE client disconnects; background commands stay detached. Only foreground `/command` and `/code` executions honor the flag — `/session/run` and isolated `/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open).
+
 ### 4. Comprehensive File Operations
 
 Manage files and directories, including read, write, list/search, delete, and watch.

@@ -17,6 +17,7 @@ package runtime
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -103,6 +104,13 @@ func NewController(baseURL, token string) *Controller {
 		baseURL: baseURL,
 		token:   token,
 	}
+}
+
+// clientDisconnected reports whether an opt-in foreground execution is ending
+// because its request context was canceled, i.e. the HTTP/SSE client went away.
+func clientDisconnected(request *ExecuteCodeRequest) bool {
+	return request.CancelOnDisconnect && request.RequestContext != nil &&
+		errors.Is(request.RequestContext.Err(), context.Canceled)
 }
 
 // Execute dispatches a request to the correct backend.

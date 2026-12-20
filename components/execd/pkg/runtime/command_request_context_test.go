@@ -74,6 +74,7 @@ func TestExecute_ForegroundCommandCancelOnDisconnect(t *testing.T) {
 	defer cancelParent()
 
 	errCh := make(chan *execute.ErrorOutput, 1)
+	var session string
 	req := &ExecuteCodeRequest{
 		Language:           Command,
 		Code:               "sleep 30",
@@ -82,6 +83,7 @@ func TestExecute_ForegroundCommandCancelOnDisconnect(t *testing.T) {
 		CancelOnDisconnect: true,
 		RequestContext:     parent,
 		Hooks: ExecuteResultHook{
+			OnExecuteInit:  func(id string) { session = id },
 			OnExecuteError: func(err *execute.ErrorOutput) { errCh <- err },
 		},
 	}
@@ -98,11 +100,58 @@ func TestExecute_ForegroundCommandCancelOnDisconnect(t *testing.T) {
 	select {
 	case err := <-errCh:
 		require.Equal(t, "CommandExecError", err.EName)
+		require.Equal(t, []string{"client disconnected: signal: killed"}, err.Traceback)
 	case <-time.After(10 * time.Second):
 		require.Fail(t, "foreground command was not cancelled by the request context")
 	}
 	require.Less(t, time.Since(start), 10*time.Second,
 		"command should be killed promptly, not run for its full timeout")
+	status, err := c.GetCommandStatus(session)
+	require.NoError(t, err)
+	require.Equal(t, "client disconnected: signal: killed", status.Error)
+}
+
+// A disconnect-killed command logs the client disconnect so it is not
+// mistaken for a crash while debugging.
+func TestExecute_ForegroundDisconnectLogsClientDisconnect(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("bash not available on windows")
+	}
+	requireBash(t)
+	path, child := captureCommandLog(t, 6)
+	if !child {
+		return
+	}
+
+	c := NewController("", "")
+	parent, cancelParent := context.WithCancel(context.Background())
+	defer cancelParent()
+
+	var session string
+	req := &ExecuteCodeRequest{
+		Language:           Command,
+		Code:               "sleep 30",
+		Cwd:                t.TempDir(),
+		Timeout:            30 * time.Second,
+		CancelOnDisconnect: true,
+		RequestContext:     parent,
+		Hooks: ExecuteResultHook{
+			OnExecuteInit: func(id string) {
+				session = id
+				go func() {
+					time.Sleep(200 * time.Millisecond)
+					cancelParent()
+				}()
+			},
+		},
+	}
+	req.SetDefaultHooks()
+
+	require.NoError(t, c.Execute(req))
+	matches := commandLogEvents(commandLogRecords(t, path), session,
+		"command: run failed: client disconnected: signal: killed")
+	require.Len(t, matches, 1)
+	require.Equal(t, "error", matches[0]["level"])
 }
 
 // Background commands stay detached even when CancelOnDisconnect is set.

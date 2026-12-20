@@ -191,6 +191,36 @@ func TestBuildExecuteCodeRequestForwardsCancelOnDisconnect(t *testing.T) {
 	require.True(t, execReq.CancelOnDisconnect)
 }
 
+func TestRunCodePassesRequestContext(t *testing.T) {
+	previousRunner := codeRunner
+	previousTimeout := flag.ApiGracefulShutdownTimeout
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+	var got context.Context
+	codeRunner = &fakeCodeRunner{
+		execute: func(request *runtime.ExecuteCodeRequest) error {
+			got = request.RequestContext
+			request.Hooks.OnExecuteComplete(time.Millisecond)
+			return nil
+		},
+	}
+	flag.ApiGracefulShutdownTimeout = 0
+	t.Cleanup(func() {
+		codeRunner = previousRunner
+		flag.ApiGracefulShutdownTimeout = previousTimeout
+	})
+
+	body := []byte(`{"code":"print(1)","context":{"id":"ctx-1","language":"python"},"cancel_on_disconnect":true}`)
+	ctx, w := newTestContext(http.MethodPost, "/code/run", body)
+	ctx.Request = ctx.Request.WithContext(reqCtx)
+	NewCodeInterpretingController(ctx).RunCode()
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NotNil(t, got)
+	cancelReq()
+	require.ErrorIs(t, got.Err(), context.Canceled)
+}
+
 func TestGetContext_NotFoundReturns404(t *testing.T) {
 	ctx, w := newTestContext(http.MethodGet, "/code/contexts/missing", nil)
 	ctx.Params = append(ctx.Params, gin.Param{Key: "contextId", Value: "missing"})

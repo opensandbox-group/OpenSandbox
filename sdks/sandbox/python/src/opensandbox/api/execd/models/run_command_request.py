@@ -48,7 +48,9 @@ class RunCommandRequest:
         background (bool | Unset): Whether to run command in detached mode Default: False.
         cancel_on_disconnect (bool | Unset): When true, cancel the foreground command when the HTTP/SSE client
             disconnects. Default false keeps foreground execution decoupled from client disconnects. Ignored when background
-            is true. Default: False.
+            is true. Only foreground `/command` and `/code` executions honor the flag: `/session/{sessionId}/run` and
+            isolated `/v1/isolated/session/{sessionId}/run` ignore it, older execd versions ignore the unknown field, and
+            the disconnect must reach execd (an intermediate proxy may keep the stream open). Default: False.
         timeout (int | Unset): Maximum allowed execution time in milliseconds before the command is forcefully
             terminated by the server. If omitted, the server will not enforce any timeout. Example: 60000.
         uid (int | Unset): Unix user ID used to run the command. If `gid` is provided, `uid` is required.

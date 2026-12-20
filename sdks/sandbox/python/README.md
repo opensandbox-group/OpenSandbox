@@ -366,9 +366,11 @@ await sandbox.commands.run(
 )
 ```
 
-The option is sent as `cancel_on_disconnect` in the execd request and requires
-an execd version that supports it; older servers ignore the field. Default
-behavior is unchanged when the option is omitted.
+The option is sent as `cancel_on_disconnect` in the execd request. Only
+foreground `/command` and `/code` executions honor it: `/session/run` and
+isolated `/run` ignore it, older execd versions ignore the unknown field, and
+the disconnect must reach execd (an intermediate proxy may keep the stream
+open). Default behavior is unchanged when the option is omitted.
 
 ### 4. Comprehensive File Operations
 
