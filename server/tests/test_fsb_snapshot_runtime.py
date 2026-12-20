@@ -102,6 +102,7 @@ class FakeFastPathClient:
         self.sandbox_uid = SANDBOX_UID
         # Per-sandbox limits reported by SandboxInfo.resources.
         self.sandbox_limits: tuple[str, str] | None = None
+        self.sandbox_volumes: list = []
 
     def get_sandbox(self, namespace: str, sandbox_name: str, *, expected_uid: str = ""):
         self.get_sandbox_calls.append((namespace, sandbox_name))
@@ -126,14 +127,15 @@ class FakeFastPathClient:
         class _Info:
             ready = True
 
-            def __init__(self, limits):
+            def __init__(self, limits, volumes):
                 self.resources = _Resources(_Limits(*limits)) if limits else None
+                self.volumes = volumes
 
         class _Response:
             def __init__(self, sandbox):
                 self.sandbox = sandbox
 
-        return _Response(_Info(self.sandbox_limits))
+        return _Response(_Info(self.sandbox_limits, self.sandbox_volumes))
 
     def create_sandbox_snapshot(self, request):
         if self.create_error is not None:
@@ -892,6 +894,25 @@ def test_preflight_accepts_rootfs_only_for_oci_source() -> None:
     k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr("oci://reg.example.com/tpl@sha256:a")
     runtime, _, _ = _runtime(fastpath=fastpath, k8s=k8s)
 
+    runtime.preflight_create_snapshot(SANDBOX_ID, namespace="default", mode="rootfsOnly")
+
+
+def test_preflight_rejects_full_snapshot_for_volume_attached_sandbox() -> None:
+    fastpath = FakeFastPathClient()
+    fastpath.sandbox_volumes = [
+        pb2.SandboxVolume(
+            name="ws",
+            claim_name="ws-claim",
+            size_bytes=64 * 1024 * 1024,
+            mounts=[pb2.SandboxVolumeMount(mount_path="/workspace")],
+        )
+    ]
+    runtime, _, _ = _runtime(fastpath=fastpath)
+
+    with pytest.raises(SnapshotRuntimePreflightError, match="attached volumes"):
+        runtime.preflight_create_snapshot(SANDBOX_ID, namespace="default", mode="full")
+
+    # RootfsOnly remains allowed on volume-attached sandboxes.
     runtime.preflight_create_snapshot(SANDBOX_ID, namespace="default", mode="rootfsOnly")
 
 

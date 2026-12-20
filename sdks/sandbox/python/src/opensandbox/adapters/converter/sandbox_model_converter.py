@@ -386,6 +386,7 @@ class SandboxModelConverter:
         extensions: dict[str, str] | None,
         idle_policy: IdlePolicy | None = None,
         env: dict[str, str] | None = None,
+        volumes: list[Volume] | None = None,
     ) -> CreateSandboxRequest:
         """Convert template-mode parameters; the server validates runtime-init capability."""
         from opensandbox.api.lifecycle.models.create_sandbox_request_env import (
@@ -413,6 +414,12 @@ class SandboxModelConverter:
                 {"idlePolicy": idle_policy.model_dump(by_alias=True, exclude_none=True)}
             )
 
+        api_volumes = UNSET
+        if volumes is not None and len(volumes) > 0:
+            api_volumes = [
+                SandboxModelConverter.to_api_volume(v) for v in volumes
+            ]
+
         request = CreateSandboxRequest(
             template_id=template_id,
             env=CreateSandboxRequestEnv.from_dict(env) if env else UNSET,
@@ -429,6 +436,7 @@ class SandboxModelConverter:
                 if extensions
                 else UNSET
             ),
+            volumes=api_volumes,
             lifecycle=api_lifecycle,
         )
         request.timeout = int(timeout.total_seconds())

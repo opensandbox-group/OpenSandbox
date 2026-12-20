@@ -84,8 +84,11 @@ class CreateSandboxRequest:
                 Mutually exclusive with `image` and `snapshotId`; in template mode
                 the workload shape is fixed by the template's golden image, so
                 `entrypoint`, `resourceLimits`, `resourceRequests`,
-                `volumes`, `platform`, `secureAccess` and
+                `platform`, `secureAccess` and
                 lifecycle hooks are rejected (400), and `timeout` is required.
+                `volumes` is accepted where the target backend supports it
+                (`Volume.pvc` on volume-enabled Firecracker pools; `host` and
+                `ossfs` remain rejected with 400).
                 Every template create requires a `runtime-init` action handler on the
                 selected SandboxPool; otherwise the server returns 400 INVALID_PARAMETER.
                 The handler binds the new sandbox identity and optional env to an

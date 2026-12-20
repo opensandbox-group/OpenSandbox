@@ -253,8 +253,6 @@ def sandbox_create(
                 conflicts.append("--resource")
             if entrypoint:
                 conflicts.append("--entrypoint")
-            if volumes_file:
-                conflicts.append("--volumes-file")
             if credential_proxy:
                 conflicts.append("--credential-proxy")
             if conflicts:
@@ -361,6 +359,8 @@ def sandbox_create(
                     template_kwargs["extensions"] = extensions
                 if network_policy is not None:
                     template_kwargs["network_policy"] = network_policy
+                if volumes is not None:
+                    template_kwargs["volumes"] = volumes
                 if lifecycle is not None and lifecycle.idle_policy is not None:
                     template_kwargs["idle_policy"] = lifecycle.idle_policy
                 sandbox = SandboxSync.create_from_template(
@@ -491,7 +491,6 @@ _TEMPLATE_MODE_FORBIDDEN_FILE_FIELDS = (
     "resourceLimits",
     "resourceRequests",
     "entrypoint",
-    "volumes",
     "platform",
     "credentialProxy",
     "secureAccess",

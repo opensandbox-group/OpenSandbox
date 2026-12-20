@@ -26,11 +26,15 @@ from __future__ import annotations
 
 import decimal
 import json
+import posixpath
 import re
+import uuid
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Iterable, Optional
 
 from opensandbox_server.api.schema import CreateSandboxRequest
+from opensandbox_server.services.constants import SandboxErrorCodes
 from opensandbox_server.services.fast_sandbox.network_policy import normalized_policy
 from opensandbox_server.services.fast_sandbox.generated import (
     fastpath_pb2 as pb2,
@@ -51,6 +55,21 @@ RUNTIME_INIT_RESERVED_ENVS = frozenset({
     "EXECD_ENVS", "JUPYTER_HOST", "JUPYTER_TOKEN",
 })
 
+FSB_VOLUME_UUID_NS = uuid.UUID("6f70656e-7361-6e64-626f-782d66736231")
+FSB_VOLUME_MIB_BYTES = 1024 * 1024
+FSB_VOLUME_MIN_BYTES = 64 * FSB_VOLUME_MIB_BYTES
+FSB_VOLUME_MAX_BYTES = 1024 * 1024 * 1024 * 1024  # 1024Gi (1Ti)
+FSB_MAX_VOLUME_DRIVES = 8
+FSB_RESERVED_MOUNT_PREFIXES = (
+    "/proc",
+    "/sys",
+    "/dev",
+    "/run",
+    "/opt/opensandbox",
+    "/.fast",
+)
+_FSB_ALLOWED_ACCESS_MODES = frozenset({"ReadWriteOnce", "ReadOnlyMany"})
+
 #: FastPath CreateSandboxRequest has no nullable timeout; fsb requires an explicit one.
 ERROR_TIMEOUT_REQUIRED = (
     "timeout is required on fsb: fast-sandbox persists an absolute "
@@ -61,10 +80,19 @@ ERROR_TIMEOUT_REQUIRED = (
 class UnsupportedFieldError(ValueError):
     """A CreateSandboxRequest field cannot be honored by the fsb backend."""
 
-    def __init__(self, field: str, reason: str):
+    def __init__(
+        self,
+        field: str,
+        reason: str,
+        *,
+        code: str = SandboxErrorCodes.INVALID_PARAMETER,
+        status_code: int = 400,
+    ):
         super().__init__(f"{field}: {reason}")
         self.field = field
         self.reason = reason
+        self.code = code
+        self.status_code = status_code
 
 
 def resolve_pool_ref(request: CreateSandboxRequest, fastpath_resource_pool: str) -> str:
@@ -91,6 +119,9 @@ def map_create_request(
     snapshot_limits: Optional[dict] = None,
     pool_is_resource_aware: bool = False,
     execd_access_token_verifier: Optional[str] = None,
+    pool_runtime: str = "",
+    pool_volumes_enabled: bool = False,
+    volume_default_size: str = "1Gi",
 ) -> pb2.CreateSandboxRequest:
     """Map the accepted request subset to a FastPath v2 CreateSandboxRequest.
 
@@ -213,6 +244,18 @@ def map_create_request(
             ),
         )
 
+    if request.volumes:
+        volumes = _map_volumes(
+            request,
+            namespace,
+            pool_runtime=pool_runtime,
+            pool_volumes_enabled=pool_volumes_enabled,
+            volume_default_size=volume_default_size,
+            is_full_snapshot_restore=bool((request.snapshot_id or "").strip())
+            and not request._resolved_rootfs_only,
+        )
+        create.volumes.extend(volumes)
+
     return create
 
 
@@ -229,6 +272,9 @@ def map_template_create_request(
     template_machine: Optional[dict] = None,
     pool_is_resource_aware: bool = False,
     execd_access_token_verifier: Optional[str] = None,
+    pool_runtime: str = "",
+    pool_volumes_enabled: bool = False,
+    volume_default_size: str = "1Gi",
 ) -> pb2.CreateSandboxRequest:
     """Map a template-mode CreateSandboxRequest to FastPath v2.
 
@@ -286,6 +332,17 @@ def map_template_create_request(
         handler="runtime-init",
         input=_runtime_init_input(sandbox_id, request.env or {}, execd_access_token_verifier),
     )
+
+    if request.volumes:
+        volumes = _map_volumes(
+            request,
+            namespace,
+            pool_runtime=pool_runtime,
+            pool_volumes_enabled=pool_volumes_enabled,
+            volume_default_size=volume_default_size,
+            is_full_snapshot_restore=False,
+        )
+        create.volumes.extend(volumes)
 
     return create
 
@@ -459,6 +516,308 @@ def _canonical_quantity(value: str) -> decimal.Decimal:
     return decimal.Decimal(value)
 
 
+def derive_volume_fs_uuid(namespace: str, claim_name: str) -> str:
+    """Derive the deterministic initial RFC 4122 UUIDv5 for a (namespace, claimName)."""
+    return str(uuid.uuid5(FSB_VOLUME_UUID_NS, f"{namespace}/{claim_name}"))
+
+
+def _normalize_abs_posix_path(raw_path: str) -> str:
+    normalized = posixpath.normpath(raw_path)
+    # POSIX preserves two leading slashes ("//foo"), which would bypass root "/"
+    # and reserved-prefix checks on Linux guest mounts.
+    if normalized.startswith("//"):
+        normalized = "/" + normalized.lstrip("/")
+    return normalized
+
+
+def coordinate_entrypoint_policy(
+    base_policy: str,
+    mount_paths: Iterable[str],
+    working_dir: Optional[str],
+) -> str:
+    """Upgrade a prewarmed template's OSEP-0035 entrypointPolicy to 'restart'
+    when any volume mountPath overlaps (equals, is ancestor of, or sits under)
+    the template's workingDir.
+    """
+    if base_policy != "keep":
+        return base_policy
+    raw_wd = (working_dir or "").strip()
+    if not raw_wd or not raw_wd.startswith("/"):
+        return "keep"
+    norm_wd = _normalize_abs_posix_path(raw_wd)
+    for raw_mp in mount_paths:
+        if not raw_mp or not raw_mp.startswith("/"):
+            continue
+        norm_mp = _normalize_abs_posix_path(raw_mp)
+        if (
+            norm_mp == norm_wd
+            or norm_wd.startswith(norm_mp.rstrip("/") + "/")
+            or norm_mp.startswith(norm_wd.rstrip("/") + "/")
+        ):
+            return "restart"
+    return "keep"
+
+
+@dataclass
+class _GroupedVolume:
+    name: str
+    claim_name: str
+    create_if_not_exists: bool
+    delete_on_sandbox_termination: bool
+    cache_mode: int
+    size_bytes: int
+    explicit_size: bool
+    requires_read_only_drive: bool
+    mounts: list[pb2.SandboxVolumeMount] = field(default_factory=list)
+
+
+def _normalize_mount_path(raw_path: str) -> str:
+    if not raw_path or not raw_path.startswith("/"):
+        raise UnsupportedFieldError("volumes", f"mountPath {raw_path!r} must be an absolute path")
+    normalized = _normalize_abs_posix_path(raw_path)
+    if normalized == "/":
+        raise UnsupportedFieldError("volumes", "mountPath '/' is not allowed")
+    for prefix in FSB_RESERVED_MOUNT_PREFIXES:
+        if normalized == prefix or normalized.startswith(f"{prefix}/"):
+            raise UnsupportedFieldError(
+                "volumes",
+                f"mountPath {normalized!r} conflicts with reserved guest prefix {prefix!r}",
+            )
+    return normalized
+
+
+def _normalize_sub_path(raw_sub_path: Optional[str]) -> str:
+    if not raw_sub_path:
+        return ""
+    if raw_sub_path.startswith("/"):
+        raise UnsupportedFieldError(
+            "volumes", f"subPath {raw_sub_path!r} must be relative (no leading '/')"
+        )
+    parts = raw_sub_path.split("/")
+    if any(part == ".." for part in parts):
+        raise UnsupportedFieldError(
+            "volumes", f"subPath {raw_sub_path!r} must not contain '..' traversal"
+        )
+    normalized = posixpath.normpath(raw_sub_path)
+    return "" if normalized == "." else normalized
+
+
+def _parse_volume_size_bytes(raw_size: str) -> int:
+    try:
+        dec_bytes = _canonical_quantity(raw_size)
+    except Exception:
+        raise UnsupportedFieldError(
+            "volumes",
+            f"invalid storage quantity {raw_size!r}",
+            code=SandboxErrorCodes.VOLUME_CAPACITY_MISMATCH,
+        ) from None
+    if dec_bytes != int(dec_bytes):
+        raise UnsupportedFieldError(
+            "volumes",
+            f"storage {raw_size!r} must be a whole number of bytes",
+            code=SandboxErrorCodes.VOLUME_CAPACITY_MISMATCH,
+        )
+    size_bytes = int(dec_bytes)
+    if size_bytes < FSB_VOLUME_MIN_BYTES:
+        raise UnsupportedFieldError(
+            "volumes",
+            f"storage {raw_size!r} must be at least 64Mi",
+            code=SandboxErrorCodes.VOLUME_CAPACITY_MISMATCH,
+        )
+    if size_bytes > FSB_VOLUME_MAX_BYTES:
+        raise UnsupportedFieldError(
+            "volumes",
+            f"storage {raw_size!r} exceeds maximum allowed size of 1024Gi",
+            code=SandboxErrorCodes.VOLUME_CAPACITY_MISMATCH,
+        )
+    if size_bytes % FSB_VOLUME_MIB_BYTES != 0:
+        raise UnsupportedFieldError(
+            "volumes",
+            f"storage {raw_size!r} must be a whole MiB multiple",
+            code=SandboxErrorCodes.VOLUME_CAPACITY_MISMATCH,
+        )
+    return size_bytes
+
+
+def _map_storage_class_cache_mode(storage_class: Optional[str]) -> int:
+    if storage_class in (None, "", "fsb-blk"):
+        return pb2.VOLUME_CACHE_UNSAFE
+    if storage_class == "fsb-blk-sync":
+        return pb2.VOLUME_CACHE_WRITEBACK
+    raise UnsupportedFieldError(
+        "volumes",
+        f"unsupported storageClass {storage_class!r} on fsb (expected 'fsb-blk' or 'fsb-blk-sync')",
+    )
+
+
+def _map_volumes(
+    request: CreateSandboxRequest,
+    namespace: str,
+    *,
+    pool_runtime: str,
+    pool_volumes_enabled: bool,
+    volume_default_size: str,
+    is_full_snapshot_restore: bool,
+) -> list[pb2.SandboxVolume]:
+    if pool_runtime != "firecracker" or not pool_volumes_enabled:
+        raise UnsupportedFieldError(
+            "volumes",
+            "SandboxPool does not support persistent virtio-blk volumes "
+            "(requires runtime=firecracker and FAST_SANDBOX_VOLUME_MOUNT_PATH configured)",
+            code=SandboxErrorCodes.FSB_UNSUPPORTED,
+        )
+    if is_full_snapshot_restore:
+        raise UnsupportedFieldError(
+            "volumes",
+            "volumes are not supported on Full snapshot restores",
+            code=SandboxErrorCodes.FSB_UNSUPPORTED,
+        )
+
+    seen_volume_names: set[str] = set()
+    seen_mount_paths: set[str] = set()
+    grouped: dict[str, _GroupedVolume] = {}
+    default_size_bytes: Optional[int] = None
+
+    for entry in request.volumes or ():
+        if entry.host is not None or entry.ossfs is not None:
+            raise UnsupportedFieldError(
+                "volumes",
+                "only Volume.pvc is supported on fsb; host and ossfs are rejected",
+                code=SandboxErrorCodes.FSB_UNSUPPORTED,
+            )
+        pvc = entry.pvc
+        if pvc is None:
+            raise UnsupportedFieldError("volumes", "Volume.pvc is required on fsb")
+        if len(entry.name) > _MAX_LABEL_LENGTH or not re.fullmatch(_DNS_LABEL_PATTERN, entry.name):
+            raise UnsupportedFieldError(
+                "volumes",
+                f"volume name {entry.name!r} must be a DNS label (max 63 chars)",
+            )
+        if entry.name in seen_volume_names:
+            raise UnsupportedFieldError(
+                "volumes",
+                f"duplicate volume name {entry.name!r}; each volume must have a unique name",
+                code=SandboxErrorCodes.DUPLICATE_VOLUME_NAME,
+            )
+        seen_volume_names.add(entry.name)
+        claim_name = pvc.claim_name
+        if len(claim_name) > _MAX_LABEL_LENGTH or not re.fullmatch(_DNS_LABEL_PATTERN, claim_name):
+            raise UnsupportedFieldError(
+                "volumes",
+                f"pvc.claimName {claim_name!r} must be a DNS label (max 63 chars)",
+            )
+
+        mount_path = _normalize_mount_path(entry.mount_path)
+        if mount_path in seen_mount_paths:
+            raise UnsupportedFieldError(
+                "volumes",
+                f"duplicate mountPath {mount_path!r}",
+            )
+        seen_mount_paths.add(mount_path)
+        sub_path = _normalize_sub_path(entry.sub_path)
+
+        explicit_size = pvc.storage is not None
+        if pvc.storage is not None:
+            size_bytes = _parse_volume_size_bytes(pvc.storage)
+        else:
+            if default_size_bytes is None:
+                default_size_bytes = _parse_volume_size_bytes(volume_default_size)
+            size_bytes = default_size_bytes
+
+        cache_mode = _map_storage_class_cache_mode(pvc.storage_class)
+
+        access_modes = pvc.access_modes or []
+        has_rox = False
+        for mode in access_modes:
+            if mode not in _FSB_ALLOWED_ACCESS_MODES:
+                raise UnsupportedFieldError(
+                    "volumes",
+                    f"unsupported accessMode {mode!r} on fsb (supported: ReadWriteOnce, ReadOnlyMany)",
+                )
+            if mode == "ReadOnlyMany":
+                has_rox = True
+        if has_rox and not entry.read_only:
+            raise UnsupportedFieldError(
+                "volumes",
+                f"pvc {claim_name!r} specifies ReadOnlyMany with readOnly=false",
+            )
+
+        mount = pb2.SandboxVolumeMount(
+            mount_path=mount_path,
+            sub_path=sub_path,
+            read_only=bool(entry.read_only),
+        )
+        existing = grouped.get(claim_name)
+        if existing is None:
+            grouped[claim_name] = _GroupedVolume(
+                name=entry.name,
+                claim_name=claim_name,
+                create_if_not_exists=bool(pvc.create_if_not_exists),
+                delete_on_sandbox_termination=bool(pvc.delete_on_sandbox_termination),
+                cache_mode=cache_mode,
+                size_bytes=size_bytes,
+                explicit_size=explicit_size,
+                requires_read_only_drive=has_rox,
+                mounts=[mount],
+            )
+        else:
+            if existing.create_if_not_exists != bool(pvc.create_if_not_exists):
+                raise UnsupportedFieldError(
+                    "volumes",
+                    f"conflicting createIfNotExists values for claim {claim_name!r}",
+                )
+            if existing.delete_on_sandbox_termination != bool(pvc.delete_on_sandbox_termination):
+                raise UnsupportedFieldError(
+                    "volumes",
+                    f"conflicting deleteOnSandboxTermination values for claim {claim_name!r}",
+                )
+            if existing.cache_mode != cache_mode:
+                raise UnsupportedFieldError(
+                    "volumes",
+                    f"conflicting storageClass values for claim {claim_name!r}",
+                )
+            if explicit_size and existing.explicit_size and size_bytes != existing.size_bytes:
+                raise UnsupportedFieldError(
+                    "volumes",
+                    f"conflicting storage sizes for claim {claim_name!r}",
+                    code=SandboxErrorCodes.VOLUME_CAPACITY_MISMATCH,
+                )
+            if explicit_size and not existing.explicit_size:
+                existing.size_bytes = size_bytes
+                existing.explicit_size = True
+            existing.requires_read_only_drive = existing.requires_read_only_drive or has_rox
+            existing.mounts.append(mount)
+
+    if len(grouped) > FSB_MAX_VOLUME_DRIVES:
+        raise UnsupportedFieldError(
+            "volumes",
+            f"too many unique PVC claims ({len(grouped)}); maximum is {FSB_MAX_VOLUME_DRIVES}",
+        )
+
+    result: list[pb2.SandboxVolume] = []
+    for group in grouped.values():
+        drive_read_only = all(m.read_only for m in group.mounts)
+        if group.requires_read_only_drive and not drive_read_only:
+            raise UnsupportedFieldError(
+                "volumes",
+                f"pvc {group.claim_name!r} mixes ReadOnlyMany with a read-write mount",
+            )
+        result.append(
+            pb2.SandboxVolume(
+                name=group.name,
+                claim_name=group.claim_name,
+                fs_uuid=derive_volume_fs_uuid(namespace, group.claim_name),
+                size_bytes=group.size_bytes,
+                read_only=drive_read_only,
+                create_if_not_exists=group.create_if_not_exists,
+                delete_on_termination=group.delete_on_sandbox_termination,
+                cache_mode=group.cache_mode,
+                mounts=group.mounts,
+            )
+        )
+    return result
+
+
 def _reject_unsupported_fields(request: CreateSandboxRequest) -> None:
     """Reject pod-identity-dependent fields that have no shared-Fastlet meaning."""
     if request.lifecycle is not None:
@@ -488,10 +847,6 @@ def _reject_unsupported_fields(request: CreateSandboxRequest) -> None:
     # credentialProxy is accepted and ignored at create time (OSEP-0022):
     # the vault is not carried at create — it is set after creation through
     # the server vault API over the FastPath handler relay.
-    if request.volumes:
-        raise UnsupportedFieldError(
-            "volumes", "Fastlet child containers cannot receive dynamic mounts"
-        )
     if request.secure_access:
         raise UnsupportedFieldError(
             "secureAccess",

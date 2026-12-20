@@ -1253,8 +1253,10 @@ class CreateSandboxRequest(BaseModel):
             "Fsb template to create the sandbox from. Mutually "
             "exclusive with image and snapshotId; in template mode the workload "
             "shape is fixed by the template's golden image, so entrypoint, "
-            "resourceLimits, resourceRequests, volumes, platform, "
-            "secureAccess and lifecycle hooks are rejected. credentialProxy is "
+            "resourceLimits, resourceRequests, platform, "
+            "secureAccess and lifecycle hooks are rejected. volumes is accepted "
+            "when supported by the target pool (Volume.pvc on volume-enabled "
+            "Firecracker pools; host/ossfs remain rejected). credentialProxy is "
             "accepted and ignored at create time (configured post-create via the "
             "Credential Vault API). lifecycle.idlePolicy is allowed (control-plane "
             "state, not workload shape). timeout is required. Every template create "
@@ -1285,7 +1287,6 @@ class CreateSandboxRequest(BaseModel):
                 "entrypoint": self.entrypoint is not None,
                 "resourceLimits": self.resource_limits is not None,
                 "resourceRequests": self.resource_requests is not None,
-                "volumes": self.volumes is not None,
                 "platform": self.platform is not None,
                 "secureAccess": self.secure_access,
                 "lifecycle": self.lifecycle is not None and self.lifecycle.has_hooks,

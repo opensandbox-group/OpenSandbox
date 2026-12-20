@@ -593,17 +593,12 @@ class TestSandboxCreate:
         ("--image-auth-password", "secret"),
         ("--resource", "cpu=1"),
         ("--entrypoint", "sh"),
-        ("--volumes-file", "[]"),
         ("--credential-proxy", None),
         ("--snapshot-id", "snap-1"),
     ])
     def test_create_from_template_rejects_workload_flags_with_env(
         self, runner: CliRunner, tmp_path: Path, option: str, value: str | None
     ) -> None:
-        if option == "--volumes-file":
-            volumes_path = tmp_path / "volumes.json"
-            volumes_path.write_text(value)
-            value = str(volumes_path)
         flags = [option] if value is None else [option, value]
         with patch("opensandbox.sync.sandbox.SandboxSync.create_from_template") as mock_create:
             result = _invoke(runner, [
@@ -815,7 +810,6 @@ class TestSandboxCreate:
         ("resourceLimits", {"cpu": "1"}),
         ("resourceRequests", {"cpu": "1"}),
         ("entrypoint", ["sh"]),
-        ("volumes", []),
         ("platform", {"os": "linux", "arch": "amd64"}),
         ("credentialProxy", True),
         ("secureAccess", True),
@@ -837,6 +831,60 @@ class TestSandboxCreate:
         assert f"'{field}'" in result.output or (field == "lifecycle" and "'lifecycle.preStart'" in result.output)
         assert "cannot combine 'templateId'" in result.output or "must set only one" in result.output
         mock_create.assert_not_called()
+
+    def test_create_from_template_forwards_volumes_flag_and_file(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        mock_sb = MagicMock()
+        mock_sb.id = "sb-tpl-vol"
+        volumes_payload = [
+            {
+                "name": "ws",
+                "pvc": {"claimName": "ws-claim", "storage": "2Gi"},
+                "mountPath": "/workspace",
+            }
+        ]
+        volumes_path = tmp_path / "volumes.json"
+        volumes_path.write_text(json.dumps(volumes_payload))
+        mock_ctx = _build_mock_client_context(sandbox=mock_sb)
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch("opensandbox.sync.sandbox.SandboxSync.create_from_template", return_value=mock_sb) as mock_create:
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                [
+                    "sandbox", "create", "-o", "json",
+                    "--template", "tpl_abc",
+                    "--timeout", "30m",
+                    "--volumes-file", str(volumes_path),
+                ],
+                catch_exceptions=False,
+            )
+
+        assert result.exit_code == 0
+        mock_create.assert_called_once()
+        assert mock_create.call_args.kwargs["volumes"][0].pvc.claim_name == "ws-claim"
+
+        request_path = tmp_path / "template-volumes-request.json"
+        request_path.write_text(json.dumps({
+            "templateId": "tpl_abc",
+            "timeout": 1800,
+            "volumes": volumes_payload,
+        }))
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch("opensandbox.sync.sandbox.SandboxSync.create_from_template", return_value=mock_sb) as mock_create:
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                ["sandbox", "create", "-o", "json", "-f", str(request_path)],
+                catch_exceptions=False,
+            )
+
+        assert result.exit_code == 0
+        mock_create.assert_called_once()
+        assert mock_create.call_args.kwargs["volumes"][0].name == "ws"
 
     @pytest.mark.parametrize("flags", [["--image", "python:3.11"], ["--env", "K=V"], ["--inherit-snapshot-resources"]])
     def test_create_from_file_rejects_payload_flags(

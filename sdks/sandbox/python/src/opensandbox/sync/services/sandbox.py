@@ -111,6 +111,7 @@ class SandboxesSync(Protocol):
         extensions: dict[str, str] | None = None,
         idle_policy: IdlePolicy | None = None,
         env: dict[str, str] | None = None,
+        volumes: list[Volume] | None = None,
     ) -> SandboxCreateResponse:
         """
         Create a sandbox from a ``Succeeded`` fsb template (blocking).

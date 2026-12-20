@@ -239,6 +239,7 @@ class SandboxesAdapter(Sandboxes):
         extensions: dict[str, str] | None = None,
         idle_policy: IdlePolicy | None = None,
         env: dict[str, str] | None = None,
+        volumes: list[Volume] | None = None,
     ) -> SandboxCreateResponse:
         """Create a sandbox from a Succeeded fsb template."""
         logger.info(f"Creating sandbox from template: {template_id}")
@@ -254,6 +255,7 @@ class SandboxesAdapter(Sandboxes):
                 extensions=extensions,
                 idle_policy=idle_policy,
                 env=env,
+                volumes=volumes,
             )
 
             client = await self._get_client()

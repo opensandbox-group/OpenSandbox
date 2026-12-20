@@ -196,6 +196,57 @@ def test_map_create_request_rejects_unsupported_fields(field_name, payload):
     assert exc_info.value.field == field_name
 
 
+def test_map_create_request_rejects_host_and_ossfs_even_on_volume_enabled_pool():
+    from opensandbox_server.api.schema import OSSFS
+    from opensandbox_server.services.constants import SandboxErrorCodes
+
+    for vol in (
+        _host_volume(),
+        Volume(
+            name="oss-data",
+            ossfs=OSSFS(
+                bucket="my-bucket",
+                endpoint="oss-cn-hangzhou.aliyuncs.com",
+                accessKeyId="ak",
+                accessKeySecret="sk",
+            ),
+            mountPath="/oss",
+        ),
+    ):
+        with pytest.raises(UnsupportedFieldError) as exc_info:
+            map_create_request(
+                _base_request(volumes=[vol]),
+                "sbx-1",
+                "ns-1",
+                now=NOW,
+                pool_runtime="firecracker",
+                pool_volumes_enabled=True,
+            )
+        assert exc_info.value.field == "volumes"
+        assert exc_info.value.code == SandboxErrorCodes.FSB_UNSUPPORTED
+
+
+def test_map_create_request_permits_pvc_on_volume_enabled_firecracker_pool():
+    from opensandbox_server.api.schema import PVC
+
+    vol = Volume(
+        name="workspace",
+        pvc=PVC(claimName="ws-claim", storage="2Gi", storageClass="fsb-blk"),
+        mountPath="/workspace",
+    )
+    create = map_create_request(
+        _base_request(volumes=[vol]),
+        "sbx-1",
+        "ns-1",
+        now=NOW,
+        pool_runtime="firecracker",
+        pool_volumes_enabled=True,
+    )
+    assert len(create.volumes) == 1
+    assert create.volumes[0].claim_name == "ws-claim"
+    assert create.volumes[0].cache_mode == pb2.VOLUME_CACHE_UNSAFE
+
+
 def test_map_create_request_accepts_credential_proxy_ignored():
     """OSEP-0022: credentialProxy no longer rejects the fsb create; the vault
     is not carried at create time and rides the relay after creation."""

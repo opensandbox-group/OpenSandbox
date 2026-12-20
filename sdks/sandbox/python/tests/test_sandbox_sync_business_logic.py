@@ -679,6 +679,7 @@ def test_sync_create_from_template_passes_only_allowed_fields(
             extensions=None,
             idle_policy=None,
             env=None,
+            volumes=None,
         ):
             self.template_calls.append(
                 {
@@ -688,6 +689,8 @@ def test_sync_create_from_template_passes_only_allowed_fields(
                     "network_policy": network_policy,
                     "extensions": extensions,
                     "idle_policy": idle_policy,
+                    "env": env,
+                    "volumes": volumes,
                 }
             )
             return _CreateResponse()
@@ -753,6 +756,7 @@ def test_sync_create_from_template_passes_only_allowed_fields(
     assert call["metadata"] is None
     assert call["network_policy"] is None
     assert call["extensions"] == {"debug": "true"}
+    assert call["volumes"] is None
 
 
 @pytest.mark.parametrize("env", [{"APP_MODE": "测试", "EMPTY": ""}, None, {}])

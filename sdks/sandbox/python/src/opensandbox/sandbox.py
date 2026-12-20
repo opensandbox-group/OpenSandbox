@@ -653,6 +653,7 @@ class Sandbox:
         network_policy: NetworkPolicy | None = None,
         extensions: dict[str, str] | None = None,
         idle_policy: IdlePolicy | None = None,
+        volumes: list[Volume] | None = None,
         connection_config: ConnectionConfig | None = None,
         health_check: Callable[["Sandbox"], Awaitable[bool]] | None = None,
         health_check_polling_interval: timedelta = timedelta(milliseconds=200),
@@ -721,6 +722,7 @@ class Sandbox:
                 extensions=extensions,
                 idle_policy=idle_policy,
                 env=env,
+                volumes=volumes,
             ),
             origin=SandboxOrigin.TEMPLATE,
         )

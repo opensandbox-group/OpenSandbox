@@ -153,14 +153,13 @@ class FastSandboxSnapshotRuntime:
         namespace: str | None = None,
         mode: str | None = None,
     ) -> None:
-        # Mode compatibility (full vs rootfsOnly, native vs OCI artifact
-        # paths) is gated authoritatively by fast-sandbox: FastPath persists
-        # no intent on rejection, and the Fastlet re-checks node capability
-        # fail-closed. Keep only the existence check here.
-        del mode
+        # Mode compatibility (native vs OCI artifact paths) is gated
+        # authoritatively by fast-sandbox; reject Full snapshots on sandboxes
+        # with attached volumes here so callers get an immediate 409.
+        normalized_mode = normalize_snapshot_mode(mode)
         ns = namespace if namespace is not None else self._namespace
         try:
-            self._fastpath.get_sandbox(ns, sandbox_id)
+            resp = self._fastpath.get_sandbox(ns, sandbox_id)
         except FastPathNotFound as exc:
             raise SnapshotRuntimePreflightError(
                 f"Cannot snapshot sandbox {sandbox_id}: the fsb sandbox was not found."
@@ -169,6 +168,13 @@ class FastSandboxSnapshotRuntime:
             raise SnapshotRuntimePreflightError(
                 f"Cannot verify snapshot runtime for sandbox {sandbox_id}."
             ) from exc
+        if normalized_mode != SNAPSHOT_MODE_ROOTFS_ONLY:
+            sandbox = getattr(resp, "sandbox", None)
+            if getattr(sandbox, "volumes", None):
+                raise SnapshotRuntimePreflightError(
+                    f"Cannot create Full snapshot for sandbox {sandbox_id}: "
+                    "sandboxes with attached volumes only support RootfsOnly snapshots."
+                )
 
     def create_snapshot(
         self,
