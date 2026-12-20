@@ -27,6 +27,9 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/alibaba/opensandbox/execd/pkg/log"
 )
@@ -126,6 +129,9 @@ func copyTree(from *os.Root, src string, to *os.Root, dst string) error {
 			return err
 		}
 		copyOwner(info, dst, to.Lchown)
+		if err := setLinkTime(to, dst, info.ModTime()); err != nil {
+			log.Warn("move: preserve modification time of %s: %v", dst, err)
+		}
 		return nil
 	case info.IsDir():
 		if err := to.Mkdir(dst, 0o700); err != nil {
@@ -157,6 +163,21 @@ func copyTree(from *os.Root, src string, to *os.Root, dst string) error {
 	default:
 		return specialFileError(src)
 	}
+}
+
+// setLinkTime sets the modification time of a symbolic link itself. os.Root has
+// no call for this, so it opens the parent directory through root.
+func setLinkTime(root *os.Root, name string, modTime time.Time) error {
+	dir, err := root.Open(filepath.Dir(name))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	ts, err := unix.TimeToTimespec(modTime)
+	if err != nil {
+		return err
+	}
+	return unix.UtimesNanoAt(int(dir.Fd()), filepath.Base(name), []unix.Timespec{ts, ts}, unix.AT_SYMLINK_NOFOLLOW)
 }
 
 func specialFileError(src string) error {

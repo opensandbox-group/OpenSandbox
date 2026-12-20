@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
@@ -61,6 +62,8 @@ func TestRenameFileAcrossFilesystems(t *testing.T) {
 	require.NoError(t, os.Chmod(filepath.Join(src, "sub", "run.sh"), 0o751))
 	require.NoError(t, os.Chtimes(filepath.Join(src, "sub", "run.sh"), modTime, modTime))
 	require.NoError(t, os.Symlink("sub/run.sh", filepath.Join(src, "link")))
+	ts := unix.NsecToTimespec(modTime.UnixNano())
+	require.NoError(t, unix.UtimesNanoAt(unix.AT_FDCWD, filepath.Join(src, "link"), []unix.Timespec{ts, ts}, unix.AT_SYMLINK_NOFOLLOW))
 	require.NoError(t, os.Chmod(filepath.Join(src, "sub"), 0o750))
 	require.NoError(t, os.Chtimes(filepath.Join(src, "sub"), modTime, modTime))
 
@@ -70,6 +73,9 @@ func TestRenameFileAcrossFilesystems(t *testing.T) {
 	target, err := os.Readlink(filepath.Join(dst, "link"))
 	require.NoError(t, err)
 	require.Equal(t, "sub/run.sh", target)
+	link, err := os.Lstat(filepath.Join(dst, "link"))
+	require.NoError(t, err)
+	require.True(t, link.ModTime().Equal(modTime), "link")
 	content, err := os.ReadFile(filepath.Join(dst, "link"))
 	require.NoError(t, err)
 	require.Equal(t, "hi", string(content))
