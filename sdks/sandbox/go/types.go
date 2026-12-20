@@ -1020,10 +1020,13 @@ type ReplaceResponse map[string]ReplaceResult
 
 // FileMetadata is the metadata sent alongside file uploads.
 type FileMetadata struct {
-	Path  string `json:"path"`
-	Owner string `json:"owner,omitempty"`
-	Group string `json:"group,omitempty"`
-	Mode  int    `json:"mode,omitempty"`
+	Path string `json:"path"`
+	// ModifiedAt optionally restores the file's modification time after the
+	// upload. Nil keeps the upload's own write time.
+	ModifiedAt *time.Time `json:"modified_at,omitempty"`
+	Owner      string     `json:"owner,omitempty"`
+	Group      string     `json:"group,omitempty"`
+	Mode       int        `json:"mode,omitempty"`
 }
 
 // Metrics contains system resource usage metrics.

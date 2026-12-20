@@ -869,7 +869,7 @@ paths:
                 metadata:
                   type: string
                   description: JSON-encoded file metadata (FileMetadata object)
-                  example: '{"path":"/workspace/file.txt","owner":"admin","group":"admin","mode":755}'
+                  example: '{"path":"/workspace/file.txt","owner":"admin","group":"admin","mode":755,"modified_at":"2020-09-13T12:26:40.123456789Z"}'
                 file:
                   type: string
                   format: binary
@@ -1572,7 +1572,7 @@ paths:
                 metadata:
                   type: string
                   description: JSON-encoded file metadata (FileMetadata object)
-                  example: '{"path":"/workspace/file.txt","owner":"admin","group":"admin","mode":755}'
+                  example: '{"path":"/workspace/file.txt","owner":"admin","group":"admin","mode":755,"modified_at":"2020-09-13T12:26:40.123456789Z"}'
                 file:
                   type: string
                   format: binary
@@ -3143,6 +3143,15 @@ components:
           type: integer
           description: File permissions in octal
           example: 755
+        modified_at:
+          type: string
+          format: date-time
+          description: >-
+            Optional last modification time to apply after the content, ownership and mode have been written.
+            Use RFC 3339 with an explicit timezone and up to nanosecond precision (for example,
+            2020-09-13T12:26:40.123456789Z). The access time is left unchanged. Omit the field to keep the
+            upload's own write time.
+          example: 2020-09-13T12:26:40.123456789Z
 
     RenameFileItem:
       type: object

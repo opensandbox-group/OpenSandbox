@@ -26,7 +26,8 @@ type FileInfo struct {
 }
 
 type FileMetadata struct {
-	Path       string `json:"path,omitempty"`
+	Path       string     `json:"path,omitempty"`
+	ModifiedAt *time.Time `json:"modified_at,omitempty"`
 	Permission `json:",inline"`
 }
 

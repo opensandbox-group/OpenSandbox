@@ -3228,3 +3228,36 @@ func TestDownloadFileResponse_LineReads(t *testing.T) {
 		})
 	}
 }
+
+func TestUploadFile_SendsModifiedAt(t *testing.T) {
+	tmpFile, err := os.CreateTemp("", "opensandbox-upload-mtime-*")
+	require.NoError(t, err)
+	defer os.Remove(tmpFile.Name())
+	_, err = tmpFile.WriteString("restored content")
+	require.NoError(t, err)
+	require.NoError(t, tmpFile.Close())
+
+	modifiedAt := time.Date(2020, 9, 13, 12, 26, 40, 123456789, time.UTC)
+	var got FileMetadata
+	_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, r.ParseMultipartForm(1<<20))
+		metaFile, _, err := r.FormFile("metadata")
+		require.NoError(t, err)
+		metaBytes, err := io.ReadAll(metaFile)
+		require.NoError(t, err)
+		require.NoError(t, metaFile.Close())
+		require.NoError(t, json.Unmarshal(metaBytes, &got))
+		w.WriteHeader(http.StatusOK)
+	})
+
+	up, err := os.Open(tmpFile.Name())
+	require.NoError(t, err)
+	defer up.Close()
+	require.NoError(t, client.UploadFile(context.Background(), up, UploadFileOptions{
+		FileName: "restored.txt",
+		Metadata: FileMetadata{Path: "/sandbox/restored.txt", ModifiedAt: &modifiedAt},
+	}))
+
+	require.NotNil(t, got.ModifiedAt)
+	require.True(t, modifiedAt.Equal(*got.ModifiedAt))
+}

@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/alibaba/opensandbox/execd/pkg/util/glob"
 	"github.com/alibaba/opensandbox/execd/pkg/vfs"
@@ -151,6 +152,22 @@ func (c *ConfinedView) WriteFileReader(path string, r io.Reader, perm os.FileMod
 		}
 	}
 	return writeReaderConfinedStaged(root, name, r, perm, newFileOwner(c.Uid, c.Gid))
+}
+
+// SetModifiedTime sets mtime through os.Root so a planted symlink cannot
+// redirect the timestamp onto a host path outside the confined session
+// directory. A zero access time tells os.Root.Chtimes to leave atime unchanged.
+func (c *ConfinedView) SetModifiedTime(path string, mtime time.Time) error {
+	name, err := c.rel(path)
+	if err != nil {
+		return err
+	}
+	root, err := c.openRoot()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return root.Chtimes(name, time.Time{}, mtime)
 }
 
 func (c *ConfinedView) Remove(path string) error {

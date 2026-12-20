@@ -27,6 +27,7 @@ import os
 import time
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator
+from datetime import datetime
 from io import BytesIO, IOBase, TextIOBase
 from typing import TypedDict
 
@@ -414,6 +415,9 @@ class FilesystemAdapter(Filesystem):
                 "group": entry.group,
                 "mode": entry.mode,
             }
+            if entry.modified_at is not None:
+                metadata["modified_at"] = entry.modified_at.isoformat()
+
             metadata_json = json.dumps(metadata)
             multipart_parts.append(
                 ("metadata", ("metadata", metadata_json, "application/json"))
@@ -475,6 +479,9 @@ class FilesystemAdapter(Filesystem):
                     "group": entry.group,
                     "mode": entry.mode,
                 }
+                if entry.modified_at is not None:
+                    metadata["modified_at"] = entry.modified_at.isoformat()
+
                 metadata_json = json.dumps(metadata)
 
                 content: bytes | str | IOBase
@@ -549,6 +556,7 @@ class FilesystemAdapter(Filesystem):
         mode: int = 755,
         owner: str | None = None,
         group: str | None = None,
+        modified_at: datetime | None = None,
     ) -> None:
         """Write single file (convenience method)."""
         entry = WriteEntry(
@@ -557,6 +565,7 @@ class FilesystemAdapter(Filesystem):
             mode=mode,
             owner=owner,
             group=group,
+            modified_at=modified_at,
             encoding=encoding,
         )
         await self.write_files([entry])

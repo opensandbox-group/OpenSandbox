@@ -337,6 +337,13 @@ func (c *IsolatedSessionController) UploadFile() {
 			return
 		}
 		file.Close()
+
+		if meta.ModifiedAt != nil {
+			if err := mv.SetModifiedTime(filePath, *meta.ModifiedAt); err != nil {
+				c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
+				return
+			}
+		}
 	}
 
 	c.RespondSuccess(nil)

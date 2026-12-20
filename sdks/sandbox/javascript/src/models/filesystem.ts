@@ -50,6 +50,8 @@ export interface FileMetadata extends Record<string, unknown> {
   mode?: number;
   owner?: string;
   group?: string;
+  /** Optional RFC 3339 modification time restored after the content is written. */
+  modified_at?: string;
 }
 
 export interface RenameFileItem extends Record<string, unknown> {
@@ -110,6 +112,8 @@ export interface WriteEntry {
   mode?: number;
   owner?: string;
   group?: string;
+  /** Optional modification time restored after content, ownership and mode. */
+  modifiedAt?: Date;
 }
 
 export interface SearchEntry {

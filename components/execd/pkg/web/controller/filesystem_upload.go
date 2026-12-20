@@ -33,6 +33,7 @@ import (
 
 	"github.com/alibaba/opensandbox/execd/pkg/isolation"
 	"github.com/alibaba/opensandbox/execd/pkg/log"
+	"github.com/alibaba/opensandbox/execd/pkg/util/filetime"
 	"github.com/alibaba/opensandbox/execd/pkg/util/pathutil"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
@@ -108,7 +109,20 @@ func (c *FilesystemController) processUploadPair(metadataHeader, fileHeader *mul
 		return uerr
 	}
 
-	return applyUploadPermission(resolvedPath, meta.Permission)
+	if uerr := applyUploadPermission(resolvedPath, meta.Permission); uerr != nil {
+		return uerr
+	}
+
+	if meta.ModifiedAt != nil {
+		if err := filetime.SetModifiedTime(resolvedPath, *meta.ModifiedAt); err != nil {
+			return newUploadError(
+				http.StatusInternalServerError,
+				model.ErrorCodeRuntimeError,
+				fmt.Sprintf("error setting modification time for file %s. %v", resolvedPath, err),
+			)
+		}
+	}
+	return nil
 }
 
 func parseUploadMetadata(header *multipart.FileHeader) (*model.FileMetadata, *uploadError) {

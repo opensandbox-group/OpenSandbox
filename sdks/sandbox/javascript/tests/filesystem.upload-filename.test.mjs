@@ -103,3 +103,15 @@ test("streamed and in-memory uploads agree on the file part header", async () =>
 
   assert.equal(fileDisposition(streamed), fileDisposition(buffered));
 });
+
+test("streamed upload forwards an optional modifiedAt", async () => {
+  const capture = {};
+  const adapter = createAdapter(capture);
+  const modifiedAt = new Date("2020-09-13T12:26:40.123456Z");
+
+  await adapter.writeFiles([{ path: "/tmp/restored.txt", data: streamOf("hello"), modifiedAt }]);
+
+  const form = await parseUpload(capture);
+  const metadata = JSON.parse(await form.get("metadata").text());
+  assert.equal(metadata.modified_at, "2020-09-13T12:26:40.123Z");
+});
