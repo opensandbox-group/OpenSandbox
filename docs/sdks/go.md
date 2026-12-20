@@ -142,7 +142,7 @@ res, err := sandbox.RunInSession(ctx, session.ID, opensandbox.RunInSessionReques
     Timeout: 30_000,
 }, nil)
 
-// 4. Start a background command once and save sandbox.ID() and bg.ID.
+// 4. Start a background command once and capture its command ID.
 bg, err := sandbox.RunCommandWithOpts(ctx, opensandbox.RunCommandRequest{
     Command:    "go test ./...",
     Background: true,
@@ -156,7 +156,9 @@ commandID := bg.ID
 
 #### Resume a background command log
 
-Reconnect to the same sandbox with `ConnectSandbox` and reuse the saved command ID. For a direct endpoint with the default routing, create an `ExecdClient` as shown below. Keep the sandbox alive across reconnects.
+Before disconnecting, save both `sandbox.ID()` and `commandID`. Keep the sandbox alive and pass the saved sandbox ID to `ConnectSandbox` when reconnecting. Reuse the saved command ID and supply `logPath`, the path to the same private log file for that sandbox and command.
+
+This example requires an execd server that returns the `EXECD-COMMANDS-TAIL-CURSOR` header. Without it, the Go SDK leaves `page.Cursor` at zero and the cursor check rejects nonempty log pages. For a direct endpoint with the default routing, create an `ExecdClient` as shown below.
 
 ```go
 ep, err := sandbox.GetEndpoint(ctx, opensandbox.DefaultExecdPort)
