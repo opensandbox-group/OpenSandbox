@@ -44,6 +44,7 @@ from opensandbox_cli.utils import (
     handle_errors,
     load_json_file,
     load_json_object,
+    normalize_state_filters,
     output_option,
     parse_nullable_duration,
     prepare_output,
@@ -57,28 +58,6 @@ def sandbox_group(ctx: click.Context) -> None:
     """📦 Manage sandbox lifecycle."""
     if ctx.invoked_subcommand is None:
         click.echo(ctx.get_help())
-
-
-_SANDBOX_STATE_CANONICAL = {
-    state.lower(): state for state in SandboxState.values()
-}
-
-
-def _normalize_sandbox_states(states: tuple[str, ...]) -> list[str] | None:
-    """Normalize case-insensitive CLI state filters to SDK canonical values."""
-    if not states:
-        return None
-
-    normalized: list[str] = []
-    for state in states:
-        canonical = _SANDBOX_STATE_CANONICAL.get(state.strip().lower())
-        if canonical is None:
-            choices = ", ".join(sorted(SandboxState.values()))
-            raise click.ClickException(
-                f"Invalid sandbox state '{state}'. Valid values: {choices}"
-            )
-        normalized.append(canonical)
-    return normalized
 
 
 def _parse_default_timeout(raw: str) -> timedelta | None:
@@ -806,7 +785,7 @@ def sandbox_list(
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
     mgr = obj.get_manager()
     filt = SandboxFilter(
-        states=_normalize_sandbox_states(states),
+        states=normalize_state_filters(states, SandboxState.values(), "sandbox"),
         metadata=dict(metadata_kv) if metadata_kv else None,
         page=page,
         page_size=page_size,

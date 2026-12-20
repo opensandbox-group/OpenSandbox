@@ -1120,6 +1120,37 @@ class TestSnapshotCommands:
         filt = mock_mgr.list_snapshots.call_args.args[0]
         assert filt.sandbox_id == "sb-123"
 
+    def test_list_normalizes_state_filters_case_insensitively(self, runner: CliRunner) -> None:
+        mock_mgr = MagicMock()
+        mock_mgr.list_snapshots.return_value = PagedSnapshotInfos(
+            snapshot_infos=[],
+            pagination=PaginationInfo(
+                page=1, page_size=20, total_items=0, total_pages=0, has_next_page=False
+            ),
+        )
+
+        result = _invoke(
+            runner,
+            ["snapshot", "list", "-o", "json", "--state", "ready", "--state", "FAILED"],
+            manager=mock_mgr,
+        )
+
+        assert result.exit_code == 0
+        filt = mock_mgr.list_snapshots.call_args.args[0]
+        assert filt.states == ["Ready", "Failed"]
+
+    def test_list_rejects_unknown_state_filter(self, runner: CliRunner) -> None:
+        mock_mgr = MagicMock()
+        result = _invoke(
+            runner,
+            ["snapshot", "list", "--state", "redy"],
+            manager=mock_mgr,
+        )
+
+        assert result.exit_code != 0
+        assert "Invalid snapshot state 'redy'" in result.output
+        mock_mgr.list_snapshots.assert_not_called()
+
 
 class TestSandboxKill:
     def test_kill_multiple(self, runner: CliRunner) -> None:
