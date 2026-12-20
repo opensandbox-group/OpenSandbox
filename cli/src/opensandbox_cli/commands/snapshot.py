@@ -29,7 +29,9 @@ from opensandbox_cli.utils import (
     prepare_output,
 )
 
-# Snapshot states from the lifecycle spec's SnapshotState.
+# Snapshot states from the lifecycle spec's SnapshotState. The spec allows new
+# states later; like sandbox states, one must be added here before it can be
+# used as a filter, so that a misspelled state is an error, not an empty list.
 _SNAPSHOT_STATES = ("Creating", "Deleting", "Ready", "Failed")
 
 
@@ -112,7 +114,7 @@ def snapshot_get(obj: ClientContext, snapshot_id: str, output_format: str | None
 @snapshot_group.command("list")
 @click.option("--sandbox-id", "sandbox_id", default=None, help="Filter by source sandbox ID.")
 @click.option("--name", default=None, help="Filter by exact snapshot name.")
-@click.option("--state", "-s", "states", multiple=True, help="Filter by snapshot state. Repeatable.")
+@click.option("--state", "-s", "states", multiple=True, help="Filter by state (Creating, Deleting, Ready, Failed). Repeatable.")
 @click.option("--page", type=click.IntRange(min=1), default=None, help="Page number (1-indexed).")
 @click.option("--page-size", type=click.IntRange(min=1), default=None, help="Items per page.")
 @output_option("table", "json", "yaml")
