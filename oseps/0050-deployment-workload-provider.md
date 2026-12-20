@@ -73,7 +73,7 @@ In those clusters the sandbox lifecycle is still simple: one Pod per sandbox, a 
 | ID | Requirement |
 |---|---|
 | R1 | The provider is selected with `kubernetes.workload_provider = "deployment"` and registered in `_PROVIDER_REGISTRY` alongside `batchsandbox` and `agent-sandbox`. |
-| R2 | The server needs only namespace-scoped permissions for Deployments, Services, Pods, ConfigMaps/Secrets it creates or reconciles, and PersistentVolumeClaims it manages. In gateway mode the ingress gateway needs read-only access to Deployments and Pods in tenant namespaces instead of BatchSandbox/AgentSandbox CRDs. It must not require listing CRDs or watching cluster-scoped resources. |
+| R2 | The server needs only namespace-scoped permissions for Deployments, Services, Pods, ConfigMaps/Secrets it creates or reconciles, PersistentVolumeClaims it manages, and `coordination.k8s.io` Leases used for sweeper leader election. In gateway mode the ingress gateway needs read-only access to Deployments and Pods in tenant namespaces instead of BatchSandbox/AgentSandbox CRDs. It must not require listing CRDs or watching cluster-scoped resources. |
 | R3 | Every sandbox has a unique public sandbox ID. The Deployment, Service, labels, and annotations are keyed by that ID so existing list/get/endpoint code works unchanged. |
 | R4 | Create, get, list, delete, renew, metadata patch, and endpoint resolution preserve the lifecycle API status mapping and error semantics of the existing Kubernetes runtime. |
 | R5 | Execd is injected into the main container, receives a per-sandbox access token, and is reachable through the same endpoint and secure-access paths as other Kubernetes providers. |
@@ -111,7 +111,7 @@ flowchart LR
 - **Sweeper races with renew or manual delete.** Use an expiration annotation plus `resourceVersion` precondition on deletion, and treat `404`/conflict as retryable/idempotent outcomes.
 - **Multiple server replicas sweeping the same namespace.** Each sweep is idempotent; a lease elects one active sweeper per deployment, while every replica can still clean up on explicit delete. Losing the lease only delays expiry, not correctness.
 - **Deployment rollout replaces a Pod unexpectedly.** Use `strategy.type: Recreate` and `minReadySeconds: 0`, and never mutate the Pod template after creation: metadata patches update Deployment metadata and the live Pod labels in place, so they do not create a new ReplicaSet or restart the Pod.
-- **Namespace RBAC is incomplete.** Document the exact Role rules and add a startup self-check that reports missing verbs as a clear configuration error.
+- **Namespace RBAC is incomplete.** Document the exact Role rules (including the `coordination.k8s.io` `leases` verbs needed for the sweeper Lease) and add a startup self-check that reports missing verbs as a clear configuration error.
 - **No CRD defaulting or admission.** The provider validates generated names, labels, and Pod specs before submitting and rolls back on partial create failure.
 
 ## Design Details
@@ -210,7 +210,7 @@ The lifecycle server starts a sweeper when `workload_provider = "deployment"`. E
 
 Tenant namespace discovery uses the configured OSEP-0014 tenant provider. Complete TTL coverage across tenants requires an enumerable provider (`tenants.provider = "file"` or `"configmap"`, `supports_enumeration = true`), whose `list_tenants()` returns the full tenant set at startup and is kept current by reload/watch. With `tenants.provider = "http"` the provider cannot enumerate tenants: `HTTPTenantProvider.supports_enumeration` is false and `list_tenants()` only returns tenants observed through prior API-key lookups on that replica (cleared on restart), so an idle tenant's expired Deployments are not visited until that tenant sends a request. The sweeper therefore logs a startup warning when the tenant provider does not support enumeration and limits the cross-tenant expiry guarantee to namespaces returned by `list_tenants()`; operators that need guaranteed cross-tenant expiry must use `file` or `configmap` tenancy or an external inventory. Single-tenant deployments (no `[tenants]`) always sweep `kubernetes.namespace`.
 
-A Kubernetes `Lease` (namespace-scoped `coordination.k8s.io/leases`) elects the active sweeper when multiple server replicas run; every replica still handles explicit `DELETE /sandboxes/{id}` and cleans up on create rollback. If the Lease API is unavailable, the sweeper may run idempotently on all replicas with jitter, and the docs state the extra API load. The sweep interval and lease name are configurable under `[kubernetes]` with conservative defaults (for example 30 seconds and `opensandbox-deployment-sweeper`).
+A Kubernetes `Lease` (namespace-scoped `coordination.k8s.io/leases`) elects the active sweeper when multiple server replicas run; every replica still handles explicit `DELETE /sandboxes/{id}` and cleans up on create rollback. The server Role must grant `get`, `create`, and `update` on `coordination.k8s.io` `leases` in the namespace (plus `patch` if the election client uses patching); without those verbs the Lease cannot be acquired and the sweeper falls back to idempotent all-replica sweeping. If the Lease API is unavailable, the sweeper may run idempotently on all replicas with jitter, and the docs state the extra API load. The sweep interval and lease name are configurable under `[kubernetes]` with conservative defaults (for example 30 seconds and `opensandbox-deployment-sweeper`).
 
 ### Pause, resume, snapshots, and pools
 
@@ -227,7 +227,7 @@ Expose the provider name in startup logs and existing lifecycle metrics/logs (`w
 3. Add execd injection, egress sidecar, image pull secret, volume, and metadata paths; reject unsupported request fields before create.
 4. Implement expiration annotation updates and the leader-elected namespace-scoped sweeper with idempotent deletion, including the enumerable-tenant-provider check and startup warning for non-enumerable providers.
 5. Add the Deployment-aware ingress gateway provider (`ProviderTypeDeployment`, `--provider-type=deployment`) with namespace/ClusterRole RBAC for Deployments and Pods.
-6. Document configuration, RBAC Role examples for the server and ingress gateway, supported/unsupported features, and migration notes in the Kubernetes deployment guide.
+6. Document configuration, RBAC Role examples for the server (including `coordination.k8s.io` `leases` `get`/`create`/`update` for sweeper leader election) and ingress gateway, supported/unsupported features, and migration notes in the Kubernetes deployment guide.
 7. Add provider and gateway-resolver unit tests and an envtest/integration test that runs without any OpenSandbox CRDs.
 
 ## Test Plan
