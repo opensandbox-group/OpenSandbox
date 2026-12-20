@@ -718,17 +718,29 @@ func applyPodLabelOverrides(batchSandbox *sandboxv1alpha1.BatchSandbox, pod *cor
 
 func (r *BatchSandboxReconciler) scaleBatchSandbox(ctx context.Context, batchSandbox *sandboxv1alpha1.BatchSandbox, podTemplateSpec *corev1.PodTemplateSpec, pods []*corev1.Pod) error {
 	log := logf.FromContext(ctx)
+	controllerKey := controllerutils.GetControllerKey(batchSandbox)
 	indexedPodMap := map[int]*corev1.Pod{}
+	listedPodNames := sets.New[string]()
 	for i := range pods {
 		pod := pods[i]
-		batchSandboxScaleExpectations.ObserveScale(controllerutils.GetControllerKey(batchSandbox), expectations.Create, pod.Name)
+		batchSandboxScaleExpectations.ObserveScale(controllerKey, expectations.Create, pod.Name)
 		idx, err := parseIndex(pod)
 		if err != nil {
 			return fmt.Errorf("failed to parse idx Pod %s, err %w", pod.Name, err)
 		}
 		indexedPodMap[idx] = pod
+		listedPodNames.Insert(pod.Name)
 	}
-	if satisfied, unsatisfiedDuration, dirtyPods := batchSandboxScaleExpectations.SatisfiedExpectations(controllerutils.GetControllerKey(batchSandbox)); !satisfied {
+	// A Pod removed by an earlier scale-down can vanish before any reconcile
+	// lists it again, so satisfy pending Delete expectations for Pods missing
+	// from the list instead of waiting for the timeout (as the Pool controller
+	// observes deleted Pods).
+	for name := range batchSandboxScaleExpectations.GetExpectations(controllerKey)[expectations.Delete] {
+		if !listedPodNames.Has(name) {
+			batchSandboxScaleExpectations.ObserveScale(controllerKey, expectations.Delete, name)
+		}
+	}
+	if satisfied, unsatisfiedDuration, dirtyPods := batchSandboxScaleExpectations.SatisfiedExpectations(controllerKey); !satisfied {
 		// A Pod deleted before any reconcile listed it is never observed, and
 		// the timed requeue below stops once the timeout has passed, so drop
 		// a timed-out expectation instead of blocking every later scale (as
@@ -742,9 +754,48 @@ func (r *BatchSandboxReconciler) scaleBatchSandbox(ctx context.Context, batchSan
 			return nil
 		}
 	}
+	replicas := int(*batchSandbox.Spec.Replicas)
+
+	// Scale down: indexes >= replicas are no longer wanted. Delete their Pods
+	// from the highest index first so callers observe indices disappear in
+	// descending order and every remaining index keeps its Pod. The endpoints
+	// annotation is recomputed from the surviving Pods on the next reconcile.
+	// Tasks bound to removed Pods are released by the scheduler's missing-Pod
+	// handling, the same as any other Pod replacement; re-planning task handoff
+	// for scaled-down indices is a separate lifecycle decision.
+	excessIndexes := make([]int, 0, len(indexedPodMap))
+	for idx := range indexedPodMap {
+		if idx >= replicas {
+			excessIndexes = append(excessIndexes, idx)
+		}
+	}
+	slices.Sort(excessIndexes)
+	if len(excessIndexes) > 0 {
+		log.Info("try to delete Pods for scale down", "count", len(excessIndexes), "indexes", excessIndexes)
+	}
+	for i := len(excessIndexes) - 1; i >= 0; i-- {
+		idx := excessIndexes[i]
+		pod := indexedPodMap[idx]
+		if pod.DeletionTimestamp != nil {
+			// Already terminating on its own; re-issuing the delete would only race it.
+			continue
+		}
+		batchSandboxScaleExpectations.ExpectScale(controllerKey, expectations.Delete, pod.Name)
+		if err := r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID}); err != nil {
+			batchSandboxScaleExpectations.ObserveScale(controllerKey, expectations.Delete, pod.Name)
+			if errors.IsNotFound(err) {
+				continue
+			}
+			r.Recorder.Eventf(batchSandbox, corev1.EventTypeWarning, eventReasonFailedDelete, "failed to delete pod: %v, pod: %v", err, utils.DumpJSON(pod))
+			return err
+		}
+		log.Info("successfully deleted Pod for scale down", "pod", pod.Name, "index", idx)
+		r.Recorder.Eventf(batchSandbox, corev1.EventTypeNormal, eventReasonSuccessfulDelete, "succeed to delete pod %s (scale down)", pod.Name)
+	}
+
 	// TODO consider supply Pods if Pods is deleted unexpectedly
 	var needCreateIndex []int
-	for i := 0; i < int(*batchSandbox.Spec.Replicas); i++ {
+	for i := 0; i < replicas; i++ {
 		_, ok := indexedPodMap[i]
 		if !ok {
 			needCreateIndex = append(needCreateIndex, i)
@@ -783,9 +834,9 @@ func (r *BatchSandboxReconciler) scaleBatchSandbox(ctx context.Context, batchSan
 		pod.Labels[labelBatchSandboxNameKey] = batchSandbox.Name
 		pod.Namespace = batchSandbox.Namespace
 		pod.Name = batchSandboxPodName(batchSandbox, idx)
-		batchSandboxScaleExpectations.ExpectScale(controllerutils.GetControllerKey(batchSandbox), expectations.Create, pod.Name)
+		batchSandboxScaleExpectations.ExpectScale(controllerKey, expectations.Create, pod.Name)
 		if err := r.Create(ctx, pod); err != nil {
-			batchSandboxScaleExpectations.ObserveScale(controllerutils.GetControllerKey(batchSandbox), expectations.Create, pod.Name)
+			batchSandboxScaleExpectations.ObserveScale(controllerKey, expectations.Create, pod.Name)
 			r.Recorder.Eventf(batchSandbox, corev1.EventTypeWarning, eventReasonFailedCreate, "failed to create pod: %v, pod: %v", err, utils.DumpJSON(pod))
 			return err
 		}

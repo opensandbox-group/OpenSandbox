@@ -482,7 +482,14 @@ func buildRuntimeView(batchSbx *sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod
 		newStatus.Replicas++
 		if utils.IsAssigned(pod) {
 			newStatus.Allocated++
-			ipList[i] = pod.Status.PodIP
+			// A terminating Pod (grace period or finalizer) stays listed after
+			// its delete succeeds, but its runtime is going away: keep the slot
+			// reserved yet withdraw the published address so consumers stop
+			// resolving the endpoint as soon as deletion starts, and a Pod held
+			// by a stuck finalizer cannot pin its stale address forever.
+			if pod.DeletionTimestamp == nil {
+				ipList[i] = pod.Status.PodIP
+			}
 		}
 		if pod.DeletionTimestamp == nil && pod.Status.Phase == corev1.PodRunning && utils.IsPodReady(pod) {
 			newStatus.Ready++
