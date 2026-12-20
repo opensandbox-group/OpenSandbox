@@ -974,6 +974,43 @@ var _ = Describe("Manager", Ordered, Label("Core"), func() {
 				g.Expect(len(endpoints)).To(Equal(replicas))
 			}, 30*time.Second).Should(Succeed())
 
+			By("recording the identity and endpoint of the lowest-index pod")
+			firstPod := batchSandboxName + "-0"
+			identity, err := utils.Run(exec.Command("kubectl", "get", "pod", firstPod, "-n", testNamespace,
+				"-o", "jsonpath={.metadata.uid},{.status.podIP}"))
+			Expect(err).NotTo(HaveOccurred())
+			_, firstIP, found := strings.Cut(identity, ",")
+			Expect(found).To(BeTrue())
+			Expect(firstIP).NotTo(BeEmpty())
+
+			for _, desired := range []int{1, 0, replicas} {
+				By(fmt.Sprintf("setting replicas to %d", desired))
+				_, err = utils.Run(exec.Command("kubectl", "patch", "batchsandbox", batchSandboxName, "-n", testNamespace,
+					"--type=merge", "-p", fmt.Sprintf(`{"spec":{"replicas":%d}}`, desired)))
+				Expect(err).NotTo(HaveOccurred())
+				Eventually(func(g Gomega) {
+					names, err := utils.Run(exec.Command("kubectl", "get", "pods", "-n", testNamespace,
+						"-l", "batch-sandbox.sandbox.opensandbox.io/name="+batchSandboxName, "-o", "name"))
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(strings.Fields(names)).To(HaveLen(desired))
+					summary, err := utils.Run(exec.Command("kubectl", "get", "batchsandbox", batchSandboxName, "-n", testNamespace,
+						"-o", `jsonpath={.status.replicas},{.status.allocated},{.status.ready},{.metadata.annotations.sandbox\.opensandbox\.io/endpoints}`))
+					g.Expect(err).NotTo(HaveOccurred())
+					expected := fmt.Sprintf("%d,%d,%d,", desired, desired, desired)
+					g.Expect(summary).To(HavePrefix(expected))
+					var endpoints []string
+					g.Expect(json.Unmarshal([]byte(strings.TrimPrefix(summary, expected)), &endpoints)).To(Succeed())
+					g.Expect(endpoints).To(HaveLen(desired))
+					if desired == 1 {
+						retained, err := utils.Run(exec.Command("kubectl", "get", "pod", firstPod, "-n", testNamespace,
+							"-o", "jsonpath={.metadata.uid},{.status.podIP}"))
+						g.Expect(err).NotTo(HaveOccurred())
+						g.Expect(retained).To(Equal(identity))
+						g.Expect(endpoints).To(Equal([]string{firstIP}))
+					}
+				}, 90*time.Second, time.Second).Should(Succeed())
+			}
+
 			By("cleaning up BatchSandbox")
 			cmd = exec.Command("kubectl", "delete", "batchsandbox", batchSandboxName, "-n", testNamespace)
 			_, err = utils.Run(cmd)

@@ -482,7 +482,11 @@ func buildRuntimeView(batchSbx *sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod
 		newStatus.Replicas++
 		if utils.IsAssigned(pod) {
 			newStatus.Allocated++
-			ipList[i] = pod.Status.PodIP
+			// On rapid scale-out the old pod can still occupy its index.
+			// Leave its endpoint empty until the replacement gets an IP.
+			if pod.DeletionTimestamp == nil || !supportsDedicatedScaleDown(batchSbx) {
+				ipList[i] = pod.Status.PodIP
+			}
 		}
 		if pod.DeletionTimestamp == nil && pod.Status.Phase == corev1.PodRunning && utils.IsPodReady(pod) {
 			newStatus.Ready++

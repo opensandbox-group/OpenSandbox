@@ -214,6 +214,45 @@ var _ = Describe("BatchSandbox Controller", func() {
 				g.Expect(int32(len(pods.Items))).To(Equal(*bs.Spec.Replicas))
 			}, timeout, interval).Should(Succeed())
 		})
+		It("scales down dedicated pods by index and can scale back up from zero", func() {
+			listPods := func(g Gomega, desired int) map[string]types.UID {
+				bs := &sandboxv1alpha1.BatchSandbox{}
+				g.Expect(k8sClient.Get(ctx, typeNamespacedName, bs)).To(Succeed())
+				pods := &corev1.PodList{}
+				g.Expect(k8sClient.List(ctx, pods, client.InNamespace(bs.Namespace),
+					client.MatchingFields{fieldindex.IndexNameForOwnerRefUID: string(bs.UID)})).To(Succeed())
+				g.Expect(pods.Items).To(HaveLen(desired))
+				g.Expect(bs.Status.ObservedGeneration).To(Equal(bs.Generation))
+				g.Expect(bs.Status.Replicas).To(Equal(int32(desired)))
+				ids := make(map[string]types.UID)
+				for _, pod := range pods.Items {
+					ids[pod.Name] = pod.UID
+				}
+				return ids
+			}
+			var original map[string]types.UID
+			Eventually(func(g Gomega) {
+				original = listPods(g, 3)
+			}, timeout, 100*time.Millisecond).Should(Succeed())
+
+			for _, desired := range []int{1, 0, 2} {
+				Expect(retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+					bs := &sandboxv1alpha1.BatchSandbox{}
+					if err := k8sClient.Get(ctx, typeNamespacedName, bs); err != nil {
+						return err
+					}
+					bs.Spec.Replicas = ptr.To(int32(desired))
+					return k8sClient.Update(ctx, bs)
+				})).To(Succeed())
+				Eventually(func(g Gomega) {
+					ids := listPods(g, desired)
+					if desired == 1 {
+						name := typeNamespacedName.Name + "-0"
+						g.Expect(ids).To(HaveKeyWithValue(name, original[name]))
+					}
+				}, timeout, 100*time.Millisecond).Should(Succeed())
+			}
+		})
 		It("should successfully correctly supply Pod when pod is deleted unexpectedly", func() {
 			Eventually(func(g Gomega) {
 				bs := &sandboxv1alpha1.BatchSandbox{}
@@ -822,6 +861,101 @@ func TestFindBatchSandboxesForPooledPod(t *testing.T) {
 	delete(allocated.Annotations, annoAllocReleaseKey)
 	require.NoError(t, fakeClient.Update(ctx, allocated))
 	checkRequests(allocated, other)
+}
+
+func TestDedicatedScaleUsesObservedReplicasWithMissingIndex(t *testing.T) {
+	ctx := context.Background()
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "resize", Namespace: "default", UID: "resize-uid"},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Replicas: ptr.To(int32(2)),
+			Template: &corev1.PodTemplateSpec{Spec: readySandboxPod("template", "").Spec},
+		},
+	}
+	first := readySandboxPod("resize-0", "keep")
+	first.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(bs, sandboxv1alpha1.GroupVersion.WithKind("BatchSandbox"))}
+	excess := readySandboxPod("resize-2", "excess")
+	excess.OwnerReferences = first.OwnerReferences
+	r := newTestReconciler(bs, first, excess)
+	r.APIReader = nil
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(bs)}
+
+	// The count already matches, but index 2 must give way to index 1.
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.True(t, errors.IsNotFound(r.Get(ctx, client.ObjectKeyFromObject(excess), &corev1.Pod{})))
+	retained := &corev1.Pod{}
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(first), retained))
+	require.Equal(t, first.UID, retained.UID)
+	require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: bs.Namespace, Name: "resize-1"}, &corev1.Pod{}))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+}
+
+func TestDedicatedScaleDownRejectsChangedPod(t *testing.T) {
+	ctx := context.Background()
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "changed", Namespace: "default", UID: "changed-uid"},
+		Spec:       sandboxv1alpha1.BatchSandboxSpec{Replicas: ptr.To(int32(0))},
+	}
+	pod := readySandboxPod("changed-0", "pod-uid")
+	pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(bs, sandboxv1alpha1.GroupVersion.WithKind("BatchSandbox"))}
+	pod.ResourceVersion = "2"
+	r := newTestReconciler(bs, pod)
+	stale := pod.DeepCopy()
+	stale.ResourceVersion = "1"
+
+	_, err := r.scaleBatchSandbox(ctx, bs, []*corev1.Pod{stale}, map[string]int{pod.Name: 0})
+	require.Error(t, err)
+	require.True(t, errors.IsConflict(err))
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{}))
+}
+
+func TestDedicatedScaleDownDoesNotRepublishTerminatingEndpoint(t *testing.T) {
+	ctx := context.Background()
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "regrow", Namespace: "default", UID: "regrow-uid"},
+		Spec:       sandboxv1alpha1.BatchSandboxSpec{Replicas: ptr.To(int32(2))},
+	}
+	first := readySandboxPod("regrow-0", "keep")
+	first.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(bs, sandboxv1alpha1.GroupVersion.WithKind("BatchSandbox"))}
+	last := readySandboxPod("regrow-1", "terminating")
+	last.OwnerReferences = first.OwnerReferences
+	last.Status.PodIP = "10.0.0.11"
+	last.DeletionTimestamp = ptr.To(metav1.Now())
+	last.Finalizers = []string{"test.opensandbox.io/hold"}
+	r := newTestReconciler(bs, first, last)
+	key := client.ObjectKeyFromObject(bs)
+
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, key, bs))
+	require.JSONEq(t, `["10.0.0.10",""]`, bs.Annotations[annotationSandboxEndpoints])
+}
+
+func TestDedicatedScaleDownPreservesTaskPods(t *testing.T) {
+	ctx := context.Background()
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "task-sandbox", Namespace: "default", UID: "task-uid",
+			Finalizers: []string{finalizerTaskCleanup},
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Replicas:     ptr.To(int32(0)),
+			TaskTemplate: &sandboxv1alpha1.TaskTemplateSpec{},
+		},
+	}
+	pod := readySandboxPod("task-sandbox-0", "task-pod")
+	pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(bs, sandboxv1alpha1.GroupVersion.WithKind("BatchSandbox"))}
+	r := newTestReconciler(bs, pod)
+	key := client.ObjectKeyFromObject(bs)
+	scheduler := &recordingTaskScheduler{}
+	r.taskSchedulers.Store(key.String(), scheduler)
+
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	require.NoError(t, err)
+	require.Equal(t, 1, scheduler.scheduleCalls)
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{}))
 }
 
 func TestBatchSandboxPodName(t *testing.T) {
