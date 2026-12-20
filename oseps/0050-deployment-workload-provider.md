@@ -56,6 +56,7 @@ In those clusters the sandbox lifecycle is still simple: one Pod per sandbox, a 
 - Preserve the lifecycle API contract for create, get, list, delete, renew, metadata patch, endpoints, logs, and execd access.
 - Support the same container, environment, image pull secret, resource, init container, volume, egress sidecar, and secure-access inputs as the standard single-replica sandbox path where they map to a Pod template.
 - Enforce TTL expiry from the lifecycle server with a design that is safe when several server replicas run concurrently.
+- Support direct endpoint resolution and `ingress.mode = "gateway"` routing through a Deployment-aware ingress gateway resolver.
 - Fail fast for unsupported features instead of silently ignoring request fields.
 
 ### Non-Goals
@@ -72,15 +73,16 @@ In those clusters the sandbox lifecycle is still simple: one Pod per sandbox, a 
 | ID | Requirement |
 |---|---|
 | R1 | The provider is selected with `kubernetes.workload_provider = "deployment"` and registered in `_PROVIDER_REGISTRY` alongside `batchsandbox` and `agent-sandbox`. |
-| R2 | The server needs only namespace-scoped permissions for Deployments, Services, Pods, ConfigMaps/Secrets it creates or reconciles, and PersistentVolumeClaims it manages. It must not require listing CRDs or watching cluster-scoped resources. |
+| R2 | The server needs only namespace-scoped permissions for Deployments, Services, Pods, ConfigMaps/Secrets it creates or reconciles, and PersistentVolumeClaims it manages. In gateway mode the ingress gateway needs read-only access to Deployments and Pods in tenant namespaces instead of BatchSandbox/AgentSandbox CRDs. It must not require listing CRDs or watching cluster-scoped resources. |
 | R3 | Every sandbox has a unique public sandbox ID. The Deployment, Service, labels, and annotations are keyed by that ID so existing list/get/endpoint code works unchanged. |
 | R4 | Create, get, list, delete, renew, metadata patch, and endpoint resolution preserve the lifecycle API status mapping and error semantics of the existing Kubernetes runtime. |
 | R5 | Execd is injected into the main container, receives a per-sandbox access token, and is reachable through the same endpoint and secure-access paths as other Kubernetes providers. |
 | R6 | Request-level `networkPolicy`, `credentialProxy`, image pull secrets, init containers, env, resources, volumes, and annotations that are supported by the BatchSandbox single-replica path either map to the Deployment Pod template or are rejected before creating any resource. |
-| R7 | Expiration is enforced without a controller. A server-side sweeper deletes expired Deployments and reconciles Services and provider-owned side resources idempotently, so a server restart, a crash mid-delete, or multiple replicas do not leave orphaned resources or delete a renewed sandbox. |
+| R7 | Expiration is enforced without a controller. A server-side sweeper deletes expired Deployments and reconciles Services and provider-owned side resources idempotently, so a server restart, a crash mid-delete, or multiple replicas do not leave orphaned resources or delete a renewed sandbox. The sweeper covers the server namespace and every tenant namespace returned by the tenant provider; complete cross-tenant coverage requires an enumerable tenant provider (`file` or `configmap`), while the non-enumerable `http` tenant provider is best-effort over observed tenants. |
 | R8 | Unsupported features (`poolRef`, pause/resume, snapshots, task templates) return deterministic errors and do not partially create resources. |
 | R9 | Deleting a sandbox removes its Deployment, Service, and provider-owned side resources. Deletion is idempotent and succeeds when resources are already gone. |
 | R10 | The provider works with tenant namespaces from OSEP-0014: every read, write, and sweep is scoped to the request namespace or tenant namespace. |
+| R11 | When `ingress.mode = "gateway"`, the ingress gateway resolves Deployment sandboxes through a `deployment` gateway provider, so a sandbox reported `Running` with a gateway address is routable without CRDs. |
 
 ## Proposal
 
@@ -173,7 +175,14 @@ Reuse the existing `create_helpers` execd injection so the main container runs e
 
 ### Endpoint resolution and ingress
 
-`get_endpoint_info` resolves the ready Pod for the Deployment (using the existing Pod listing/label selector) and returns the same `Endpoint` shape as other Kubernetes providers: direct Pod IP plus port, or a Gateway address when ingress is enabled. The Ingress Gateway can route by sandbox ID using the `opensandbox.io/id` label on the Pod; no new CRD is needed. Secure access tokens and signed URLs use the existing shared code path.
+`get_endpoint_info` resolves the ready Pod for the Deployment (using the existing Pod listing/label selector) and returns the same `Endpoint` shape as other Kubernetes providers: direct Pod IP plus port, or a Gateway address when `ingress.mode = "gateway"`.
+
+Gateway mode requires a Deployment-aware gateway resolver. The ingress gateway resolves routes independently of the lifecycle server through its own provider factory (`components/ingress/pkg/sandbox/factory.go`), which today only constructs the `batchsandbox` and `agent-sandbox` providers and reads endpoints from their CRDs. A Deployment sandbox would otherwise be reported `Running` by the server with a gateway address that the gateway cannot resolve. This proposal adds `ProviderTypeDeployment = "deployment"` to the ingress gateway, selected with `--provider-type=deployment` (`gateway.providerType: deployment` in the ingress-gateway chart):
+
+- The provider watches `apps/v1` Deployments and core `v1` Pods across namespaces (or the configured tenant namespaces) like the BatchSandbox provider, and selects the Deployment by `opensandbox.io/id: <id>` with the `opensandbox.io/workload-provider: deployment` marker; duplicate IDs in several namespaces remain an ambiguity error.
+- It returns the ready Pod IP using the same recorded `opensandbox.io/pod-uid` and `restartCount == 0` rule as the server, and copies `opensandbox.io/secure-access-token` from the Deployment annotation so existing secure-access and signed-URL verification works unchanged. The Service is not used for data-plane routing and no new CRD or annotation is needed.
+- Gateway RBAC adds `get`/`list`/`watch` on `apps` `deployments` and core `pods` instead of the BatchSandbox/AgentSandbox CRDs: namespace-scoped Roles per tenant namespace, or a ClusterRole when the gateway watches all namespaces as it does for BatchSandbox.
+- Operators enabling the `deployment` provider with gateway ingress must upgrade the ingress gateway and set its provider type to `deployment`; the deployment guide documents the required gateway version and setting. A gateway that does not support the `deployment` provider fails route resolution with `unsupported provider type: deployment`.
 
 ### Egress policy and credential proxy
 
@@ -199,6 +208,8 @@ The lifecycle server starts a sweeper when `workload_provider = "deployment"`. E
 5. Treats `404` and `409` as benign: `404` means already cleaned, `409` means the object changed and will be reconsidered on the next sweep.
 6. Reapplies `opensandbox.io/metadata-label-overrides` to the current Pod labels (without touching `spec.template`) when a replacement Pod is observed.
 
+Tenant namespace discovery uses the configured OSEP-0014 tenant provider. Complete TTL coverage across tenants requires an enumerable provider (`tenants.provider = "file"` or `"configmap"`, `supports_enumeration = true`), whose `list_tenants()` returns the full tenant set at startup and is kept current by reload/watch. With `tenants.provider = "http"` the provider cannot enumerate tenants: `HTTPTenantProvider.supports_enumeration` is false and `list_tenants()` only returns tenants observed through prior API-key lookups on that replica (cleared on restart), so an idle tenant's expired Deployments are not visited until that tenant sends a request. The sweeper therefore logs a startup warning when the tenant provider does not support enumeration and limits the cross-tenant expiry guarantee to namespaces returned by `list_tenants()`; operators that need guaranteed cross-tenant expiry must use `file` or `configmap` tenancy or an external inventory. Single-tenant deployments (no `[tenants]`) always sweep `kubernetes.namespace`.
+
 A Kubernetes `Lease` (namespace-scoped `coordination.k8s.io/leases`) elects the active sweeper when multiple server replicas run; every replica still handles explicit `DELETE /sandboxes/{id}` and cleans up on create rollback. If the Lease API is unavailable, the sweeper may run idempotently on all replicas with jitter, and the docs state the extra API load. The sweep interval and lease name are configurable under `[kubernetes]` with conservative defaults (for example 30 seconds and `opensandbox-deployment-sweeper`).
 
 ### Pause, resume, snapshots, and pools
@@ -214,9 +225,10 @@ Expose the provider name in startup logs and existing lifecycle metrics/logs (`w
 1. Add `DeploymentProvider` and register it in `provider_factory.py` with unit tests for registration and config selection.
 2. Implement Pod template construction reusing shared helpers, Deployment/Service create with rollback, get/list/delete, status mapping, and endpoint resolution.
 3. Add execd injection, egress sidecar, image pull secret, volume, and metadata paths; reject unsupported request fields before create.
-4. Implement expiration annotation updates and the leader-elected namespace-scoped sweeper with idempotent deletion.
-5. Document configuration, RBAC Role example, supported/unsupported features, and migration notes in the Kubernetes deployment guide.
-6. Add provider unit tests and an envtest/integration test that runs without any OpenSandbox CRDs.
+4. Implement expiration annotation updates and the leader-elected namespace-scoped sweeper with idempotent deletion, including the enumerable-tenant-provider check and startup warning for non-enumerable providers.
+5. Add the Deployment-aware ingress gateway provider (`ProviderTypeDeployment`, `--provider-type=deployment`) with namespace/ClusterRole RBAC for Deployments and Pods.
+6. Document configuration, RBAC Role examples for the server and ingress gateway, supported/unsupported features, and migration notes in the Kubernetes deployment guide.
+7. Add provider and gateway-resolver unit tests and an envtest/integration test that runs without any OpenSandbox CRDs.
 
 ## Test Plan
 
@@ -230,7 +242,9 @@ Expose the provider name in startup logs and existing lifecycle metrics/logs (`w
 - Verify `poolRef`, pause/resume, snapshot, and task-template requests return deterministic errors before creating resources.
 - Verify renew updates the deadline with resource-version conflict handling, and a stale sweeper does not delete a renewed sandbox.
 - Run two server replicas against the same namespace and verify the Lease elects one sweeper and expiry cleanup is idempotent.
+- Verify the sweeper sweeps every tenant namespace with `file`/`configmap` tenant providers, and with `tenants.provider = "http"` sweeps only observed tenants and logs the non-enumerable warning.
 - Verify execd injection and endpoint resolution through direct and Gateway paths, including secure-access tokens.
+- Verify the ingress gateway `deployment` provider resolves a ready Deployment's Pod IP and secure-access token, rejects not-ready or replaced Pods and ambiguous IDs, and routes with only Deployment/Pod read RBAC (no CRDs).
 - Verify egress sidecar creation and post-create network policy updates with an egress token annotation.
 - Verify deleting a sandbox removes Deployment, Service, image pull Secret, egress signing Secret, and provider-owned PVCs, and is idempotent when called twice.
 
@@ -247,7 +261,7 @@ The provider relies on Deployments, which restart containers and do not represen
 
 ## Infrastructure Needed
 
-Only the Kubernetes API server and standard namespace-scoped resources (`apps/v1` Deployments, `v1` Services, Pods, Secrets, PVCs, and `coordination.k8s.io` Leases for sweeper election). No OpenSandbox CRDs, controller, or cluster-admin permissions are required. The sandbox image must include execd or use the existing execd injection path.
+Only the Kubernetes API server and standard namespace-scoped resources (`apps/v1` Deployments, `v1` Services, Pods, Secrets, PVCs, and `coordination.k8s.io` Leases for sweeper election). No OpenSandbox CRDs, controller, or cluster-admin permissions are required. In gateway mode the ingress gateway reads Deployments and Pods instead of BatchSandbox/AgentSandbox CRDs. The sandbox image must include execd or use the existing execd injection path.
 
 ## Upgrade & Migration Strategy
 
