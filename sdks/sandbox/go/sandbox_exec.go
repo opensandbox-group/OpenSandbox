@@ -28,7 +28,7 @@ var ErrIncompleteCommand = errors.New("opensandbox: foreground command stream en
 // completion or execution error event.
 var ErrIncompleteCode = errors.New("opensandbox: code execution stream ended without a terminal event")
 
-func isIncompleteExecutionStream(exec *Execution, err error) bool {
+func isIncompleteCommandStream(exec *Execution, err error) bool {
 	return (err == nil || errors.Is(err, errEmptySSEStream)) && exec.Complete == nil && exec.Error == nil
 }
 
@@ -52,7 +52,7 @@ func (s *Sandbox) RunCommandWithOpts(ctx context.Context, req RunCommandRequest,
 	if req.Background {
 		// Completion acknowledges startup, not the background process exit.
 		exec.ExitCode = nil
-	} else if isIncompleteExecutionStream(exec, err) {
+	} else if isIncompleteCommandStream(exec, err) {
 		err = ErrIncompleteCommand
 	}
 	return exec, err
@@ -78,7 +78,7 @@ func (s *Sandbox) ExecuteCode(ctx context.Context, req RunCodeRequest, handlers 
 	err := s.execd.ExecuteCode(ctx, req, func(event StreamEvent) error {
 		return processStreamEvent(exec, event, handlers)
 	})
-	if isIncompleteExecutionStream(exec, err) {
+	if isIncompleteCommandStream(exec, err) {
 		// EOF can dispatch a pending event whose handler cancels the request.
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return exec, ctxErr
@@ -131,7 +131,7 @@ func (s *Sandbox) RunInSession(ctx context.Context, sessionID string, req RunInS
 	err := s.execd.RunInSession(ctx, sessionID, req, func(event StreamEvent) error {
 		return processStreamEvent(exec, event, handlers)
 	})
-	if isIncompleteExecutionStream(exec, err) {
+	if isIncompleteCommandStream(exec, err) {
 		err = ErrIncompleteCommand
 	}
 	return exec, err
