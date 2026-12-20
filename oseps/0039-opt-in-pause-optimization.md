@@ -3,11 +3,11 @@ title: Opt-In Pause Optimization
 authors:
   - "@Yeaury"
 creation-date: 2026-12-19
-last-updated: 2026-12-19
-status: draft
+last-updated: 2026-12-20
+status: provisional
 ---
 
-# OSEP-0041: Opt-In Pause Optimization
+# OSEP-0039: Opt-In Pause Optimization
 
 <!-- toc -->
 - [Summary](#summary)
