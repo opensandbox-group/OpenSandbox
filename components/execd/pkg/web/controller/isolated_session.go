@@ -441,7 +441,12 @@ func (c *IsolatedSessionController) GetRunLogs() {
 	}
 	output, lastCursor, err := isolatedRunner.SeekIsolatedBackgroundOutput(sessionID, runID, cursor)
 	if err != nil {
-		c.respondRunError(err)
+		if errors.Is(err, runtime.ErrContextNotFound) {
+			c.respondRunError(err)
+			return
+		}
+		// Everything else is a failure to read the log on this side.
+		c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
 		return
 	}
 

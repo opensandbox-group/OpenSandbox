@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -454,6 +455,60 @@ func TestBackgroundRun_Endpoints404(t *testing.T) {
 	if logsRecorder.Code != http.StatusNotFound {
 		t.Errorf("logs unknown run: status = %d, want 404", logsRecorder.Code)
 	}
+}
+
+func TestGetRunLogs_ReadFailureIsServerError(t *testing.T) {
+	previousRunner := isolatedRunner
+	upperRoot := t.TempDir()
+	workspace := filepath.Join(t.TempDir(), "ws")
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{UpperRoot: upperRoot, UpperMaxBytes: 8 << 30},
+	)
+	require.NoError(t, err)
+	isolatedRunner = runner
+	t.Cleanup(func() {
+		runner.StopGC()
+		isolatedRunner = previousRunner
+	})
+
+	sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+		WorkspacePath: workspace,
+		WorkspaceMode: "rw",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+
+	runID, _, err := runner.RunInIsolatedSessionBackground(sessionID, "echo logged", nil)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		snapshot, err := runner.GetIsolatedBackgroundRun(sessionID, runID)
+		return err == nil && !snapshot.Running
+	}, 10*time.Second, 50*time.Millisecond)
+
+	// Turn the log into a directory so reading it fails on the server side.
+	var logPath string
+	for _, root := range []string{upperRoot, workspace} {
+		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() && d.Name() == runID+".log" {
+				logPath = path
+			}
+			return nil
+		})
+	}
+	require.NotEmpty(t, logPath, "background run log not found")
+	require.NoError(t, os.Remove(logPath))
+	require.NoError(t, os.Mkdir(logPath, 0o755))
+
+	ctx, recorder := newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/runs/"+runID+"/logs", nil)
+	ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}, {Key: "runId", Value: runID}}
+	NewIsolatedSessionController(ctx).GetRunLogs()
+
+	require.Equal(t, http.StatusInternalServerError, recorder.Code, recorder.Body.String())
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeRuntimeError, resp.Code)
 }
 
 func TestIsolatedRenameFilesRejectsMissingPaths(t *testing.T) {

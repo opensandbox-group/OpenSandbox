@@ -214,6 +214,22 @@ func TestSeekBackgroundCommandOutput_RejectsForegroundCommand(t *testing.T) {
 	require.ErrorIs(t, err, ErrCommandNotBackground)
 }
 
+func TestSeekBackgroundCommandOutput_ReadFailureIsNotAClientError(t *testing.T) {
+	c := NewController("", "")
+	c.storeCommandKernel("sess-unreadable", &commandKernel{
+		pid:          792,
+		stdoutPath:   t.TempDir(), // a directory cannot be read as a log
+		isBackground: true,
+		startedAt:    time.Now(),
+		running:      true,
+	})
+
+	_, _, err := c.SeekBackgroundCommandOutput("sess-unreadable", 0)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrCommandNotFound)
+	require.NotErrorIs(t, err, ErrCommandNotBackground)
+}
+
 func TestSeekBackgroundCommandOutput_RejectsNegativeCursor(t *testing.T) {
 	c := NewController("", "")
 
