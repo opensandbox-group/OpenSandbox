@@ -99,7 +99,7 @@ sequenceDiagram
     GW->>GW: verify signature, iss, aud, exp, sub, tenant
 ```
 
-The server-hosted resolver is a normal OSEP-0025 `https://` resolver endpoint at the lifecycle server. Operators configure an exchange credential with that endpoint and a binding whose `auth` uses the typeless exchange form or the exchange credential. The response header name and scheme default to `Authorization` / `Bearer` and are configurable under `[identity]` so deployments that need a different header can avoid colliding with an existing upstream `Authorization` header.
+The server-hosted resolver is a normal OSEP-0025 `https://` resolver endpoint at the lifecycle server. Operators configure an exchange credential whose endpoint includes the `/credential-vault` path prefix (for example `https://opensandbox-server:8080/credential-vault`, or `https://opensandbox-server:8080/v1/credential-vault` for the `/v1` alias), because OSEP-0025 appends `/resolve` to the endpoint path prefix, and a binding whose `auth` uses the typeless exchange form or the exchange credential. The response header name and scheme default to `Authorization` / `Bearer` and are configurable under `[identity]` so deployments that need a different header can avoid colliding with an existing upstream `Authorization` header.
 
 ### Notes/Constraints/Caveats
 
@@ -192,14 +192,14 @@ If identity is disabled, the route returns `501` with the existing "not configur
 
 ### Egress delivery and caching
 
-The resolver is used through the existing OSEP-0025 exchange credential (`source.type: "exchange"`, `endpoint: "https://<lifecycle-server>"`) and typeless exchange binding auth. No new vault credential type or sandbox injection is required.
+The resolver is used through the existing OSEP-0025 exchange credential (`source.type: "exchange"`, `endpoint: "https://<lifecycle-server>/credential-vault"`, so egress posts to `/credential-vault/resolve`) and typeless exchange binding auth. No new vault credential type or sandbox injection is required.
 
 Example binding setup (via the existing credential-vault API):
 
 ```json
 {
   "credentials": [
-    { "name": "sandbox-identity", "source": { "type": "exchange", "endpoint": "https://opensandbox-server:8080" } }
+    { "name": "sandbox-identity", "source": { "type": "exchange", "endpoint": "https://opensandbox-server:8080/credential-vault" } }
   ],
   "bindings": [
     {
