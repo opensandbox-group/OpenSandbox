@@ -2,6 +2,7 @@
 title: Shared-Filesystem virtio-blk Volumes for Fast Sandbox
 authors:
   - "@Pangjiping"
+  - "@Yeaury"
 creation-date: 2026-12-12
 last-updated: 2026-12-20
 status: implementing
