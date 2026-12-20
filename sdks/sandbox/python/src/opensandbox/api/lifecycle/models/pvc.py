@@ -39,7 +39,7 @@ class PVC:
         Attributes:
             claim_name (str): Name of the volume on the target platform.
                 In Kubernetes this is the PVC name; in Docker this is the named
-                volume name. Must be a valid DNS label.
+                volume name. Must be a valid DNS subdomain (dots allowed).
             create_if_not_exists (bool | Unset): When true (the default), the volume is automatically created if
                 it does not exist. When false, referencing a non-existent volume
                 fails with an error.

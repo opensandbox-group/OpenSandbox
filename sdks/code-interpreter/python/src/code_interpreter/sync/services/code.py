@@ -107,6 +107,16 @@ class CodesSync(Protocol):
         handlers: ExecutionHandlersSync | None = None,
     ) -> Execution: ...
 
+    @overload
+    def run(
+        self,
+        code: str,
+        *,
+        language: str | None = None,
+        context: CodeContextSync | None = None,
+        handlers: ExecutionHandlersSync | None = None,
+    ) -> Execution: ...
+
     def run(
         self,
         code: str,

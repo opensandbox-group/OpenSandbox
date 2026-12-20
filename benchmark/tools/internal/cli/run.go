@@ -436,6 +436,14 @@ func resolveAutoEgressEchoPort(prof *profile.BenchmarkProfile, suiteNames []stri
 				configured = strings.TrimSpace(prof.Suites.MixedOOMIsolation.EchoServiceHost)
 				listenPort = prof.Suites.MixedOOMIsolation.EchoListenPort
 			}
+		case "rollout-disruption":
+			if prof == nil || prof.Suites.RolloutDisruption == nil || prof.Suites.RolloutDisruption.EgressVerify == nil || *prof.Suites.RolloutDisruption.EgressVerify {
+				usesEcho = true
+				if prof != nil && prof.Suites.RolloutDisruption != nil {
+					configured = strings.TrimSpace(prof.Suites.RolloutDisruption.EchoServiceHost)
+					listenPort = prof.Suites.RolloutDisruption.EchoListenPort
+				}
+			}
 		}
 		if !usesEcho || configured != "" {
 			continue

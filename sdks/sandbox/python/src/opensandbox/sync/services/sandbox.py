@@ -220,12 +220,15 @@ class SandboxesSync(Protocol):
         """
         ...
 
-    def resume_sandbox(self, sandbox_id: str) -> None:
+    def resume_sandbox(
+        self, sandbox_id: str, *, timeout: timedelta | None = None
+    ) -> None:
         """
         Resume a paused sandbox.
 
         Args:
             sandbox_id: Unique identifier of the sandbox.
+            timeout: Optional Fast Sandbox lifetime after resume, in whole seconds.
 
         Raises:
             SandboxException: If the operation fails.

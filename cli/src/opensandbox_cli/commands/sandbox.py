@@ -44,6 +44,7 @@ from opensandbox_cli.utils import (
     handle_errors,
     load_json_file,
     load_json_object,
+    normalize_state_filters,
     output_option,
     parse_nullable_duration,
     prepare_output,
@@ -57,28 +58,6 @@ def sandbox_group(ctx: click.Context) -> None:
     """📦 Manage sandbox lifecycle."""
     if ctx.invoked_subcommand is None:
         click.echo(ctx.get_help())
-
-
-_SANDBOX_STATE_CANONICAL = {
-    state.lower(): state for state in SandboxState.values()
-}
-
-
-def _normalize_sandbox_states(states: tuple[str, ...]) -> list[str] | None:
-    """Normalize case-insensitive CLI state filters to SDK canonical values."""
-    if not states:
-        return None
-
-    normalized: list[str] = []
-    for state in states:
-        canonical = _SANDBOX_STATE_CANONICAL.get(state.strip().lower())
-        if canonical is None:
-            choices = ", ".join(sorted(SandboxState.values()))
-            raise click.ClickException(
-                f"Invalid sandbox state '{state}'. Valid values: {choices}"
-            )
-        normalized.append(canonical)
-    return normalized
 
 
 def _parse_default_timeout(raw: str) -> timedelta | None:
@@ -806,7 +785,7 @@ def sandbox_list(
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
     mgr = obj.get_manager()
     filt = SandboxFilter(
-        states=_normalize_sandbox_states(states),
+        states=normalize_state_filters(states, SandboxState.values(), "sandbox"),
         metadata=dict(metadata_kv) if metadata_kv else None,
         page=page,
         page_size=page_size,
@@ -922,6 +901,7 @@ def sandbox_pause(obj: ClientContext, sandbox_id: str, output_format: str | None
 @sandbox_group.command("resume")
 @click.argument("sandbox_id")
 @click.option("--skip-health-check", is_flag=True, default=False, help="Skip waiting for sandbox readiness after resume.")
+@click.option("--timeout", "-t", type=DURATION, default=None, help="Fast Sandbox lifetime after resume (e.g. 1h).")
 @click.option("--resume-timeout", type=DURATION, default=None, help="Max wait time for sandbox readiness after resume (e.g. 30s).")
 @output_option("table", "json", "yaml")
 @click.pass_obj
@@ -930,6 +910,7 @@ def sandbox_resume(
     obj: ClientContext,
     sandbox_id: str,
     skip_health_check: bool,
+    timeout: timedelta | None,
     resume_timeout: timedelta | None,
     output_format: str | None,
 ) -> None:
@@ -944,6 +925,8 @@ def sandbox_resume(
             "connection_config": obj.connection_config,
             "skip_health_check": skip_health_check,
         }
+        if timeout is not None:
+            kwargs["timeout"] = timeout
         if resume_timeout is not None:
             kwargs["resume_timeout"] = resume_timeout
 
@@ -1054,6 +1037,9 @@ def sandbox_metrics(
             return
 
         m = sandbox.get_metrics()
+        if obj.output.fmt == "raw":
+            _render_stream_metric(obj, m)
+            return
         obj.output.print_dict(m.model_dump(mode="json", exclude_none=True), title="Sandbox Metrics")
     finally:
         sandbox.close()

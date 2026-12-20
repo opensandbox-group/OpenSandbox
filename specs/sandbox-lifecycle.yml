@@ -47,7 +47,7 @@ tags:
   - name: Snapshots
     description: Create, list, and delete persistent sandbox snapshots
   - name: Templates
-    description: Fsb golden-image template management (runtime.type=fsb only)
+    description: Fast-sandbox golden-image template management (Kubernetes runtime with FastPath)
   - name: Metrics
     description: Best-effort SDK telemetry ingestion for server-side aggregation
 paths:
@@ -1469,14 +1469,14 @@ paths:
       summary: Create a fsb template
       description: |
         Declares a golden-image build executed by fast-sandbox.
-        Available on Kubernetes-backed runtimes (`kubernetes` and `fsb`);
+        Available on the Kubernetes runtime (`runtime.type = "kubernetes"` with FastPath configured);
         501 otherwise (e.g. the Docker runtime).
 
         The build is asynchronous: the response carries `status.phase: Pending`;
         poll `GET /templates/{templateId}` until `Succeeded` (or `Failed` with
         `status.message`). Only `Succeeded` templates can back template-based
         sandbox creation. Kernel, execd and guest init are server-side build
-        inputs supplied from the `[fsb]` configuration, not client fields.
+        inputs supplied from the `[kubernetes]` configuration, not client fields.
 
         Templates are tenant-private: every template is scoped to the
         requester's fast-sandbox namespace.
@@ -1558,7 +1558,7 @@ paths:
       - name: templateId
         in: path
         required: true
-        description: Template identifier (`tpl_<uuid>`)
+        description: Template identifier (`tpl-<uuid>`)
         schema:
           type: string
           minLength: 1
@@ -3101,6 +3101,7 @@ components:
         name:
           type: string
           minLength: 1
+          description: Non-blank credential name; must not contain control characters or `/`.
         source:
           $ref: '#/components/schemas/CredentialSource'
       required: [name, source]
@@ -3145,6 +3146,7 @@ components:
         name:
           type: string
           minLength: 1
+          description: Non-blank binding name; must not contain control characters or `/`.
         match:
           $ref: '#/components/schemas/CredentialMatch'
         auth:
@@ -3349,8 +3351,8 @@ components:
           description: |
             Name of the volume on the target platform.
             In Kubernetes this is the PVC name; in Docker this is the named
-            volume name. Must be a valid DNS label.
-          pattern: "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+            volume name. Must be a valid DNS subdomain (dots allowed).
+          pattern: '^(?:[a-z0-9]([-a-z0-9]*[a-z0-9])?\.)*[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
           maxLength: 253
         createIfNotExists:
           type: boolean
@@ -3460,7 +3462,7 @@ components:
         The server persists the build intent, projects it onto a
         SandboxTemplate CRD, and reports the asynchronous build through the
         template status. Kernel, execd and guest init are server-side build
-        inputs supplied from the `[fsb]` configuration, not client fields.
+        inputs supplied from the `[kubernetes]` configuration, not client fields.
       properties:
         image:
           type: string
@@ -3545,7 +3547,7 @@ components:
       properties:
         templateId:
           type: string
-          description: Server-generated template ID (`tpl_<uuid>`).
+          description: Server-generated template ID (`tpl-<uuid>`).
         image:
           type: string
           description: Source OCI image reference.

@@ -125,6 +125,13 @@ func (c *ConnectionConfig) GetProtocol() string {
 	if v := os.Getenv("OPEN_SANDBOX_PROTOCOL"); v != "" {
 		return v
 	}
+	domain := strings.ToLower(strings.TrimSpace(c.GetDomain()))
+	if strings.HasPrefix(domain, "https://") {
+		return "https"
+	}
+	if strings.HasPrefix(domain, "http://") {
+		return "http"
+	}
 	return DefaultProtocol
 }
 
@@ -137,14 +144,16 @@ func (c *ConnectionConfig) GetAPIKey() string {
 
 // GetBaseURL excludes the API version prefix.
 func (c *ConnectionConfig) GetBaseURL() string {
-	domain := c.GetDomain()
+	domain := strings.TrimSpace(c.GetDomain())
 	protocol := c.GetProtocol()
 
-	if strings.HasPrefix(domain, "http://") || strings.HasPrefix(domain, "https://") {
-		return strings.TrimRight(domain, "/")
+	lower := strings.ToLower(domain)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		idx := strings.Index(domain, "://")
+		return strings.ToLower(domain[:idx]) + strings.TrimRight(domain[idx:], "/")
 	}
 
-	return fmt.Sprintf("%s://%s", protocol, domain)
+	return fmt.Sprintf("%s://%s", protocol, strings.TrimRight(domain, "/"))
 }
 
 func (c *ConnectionConfig) GetAuthHeader() string {
@@ -208,6 +217,7 @@ func (c *ConnectionConfig) dataPlaneHeaders(endpointHeaders map[string]string) m
 	}
 	if !c.UseServerProxy {
 		deleteHeaderFold(headers, serverProxyAuthHeader)
+		deleteHeaderFold(headers, c.GetAuthHeader())
 	}
 	return headers
 }
@@ -227,5 +237,8 @@ func (c *ConnectionConfig) execdClient(endpointURL string, endpointHeaders map[s
 
 func (c *ConnectionConfig) egressClient(endpointURL string, endpointHeaders map[string]string) *EgressClient {
 	opts := c.clientOptsWithHeaders(false, c.dataPlaneHeaders(endpointHeaders))
+	if c.AuthHeader != "" {
+		opts = append(opts, withProtectedRedirectHeaders(c.AuthHeader))
+	}
 	return NewEgressClient(endpointURL, "", opts...)
 }

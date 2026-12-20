@@ -19,7 +19,7 @@ Abstract workload provider interface for Kubernetes resources.
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Callable, Dict, List, Any, Optional
+from typing import TYPE_CHECKING, Callable, Dict, List, Any, Mapping, Optional
 
 from fastapi import HTTPException, status
 from kubernetes.client import ApiException
@@ -33,7 +33,7 @@ from opensandbox_server.api.schema import (
     PlatformSpec,
     Volume,
 )
-from opensandbox_server.config import EgressUpstreamProxyConfig
+from opensandbox_server.config import AppConfig, EgressUpstreamProxyConfig
 from opensandbox_server.services.constants import SandboxErrorCodes
 
 if TYPE_CHECKING:
@@ -82,7 +82,15 @@ class WorkloadProvider(ABC):
     version: str
     plural: str
     expiration_field: Optional[str] = None
-    
+
+    def __init__(
+        self,
+        k8s_client: Optional["K8sClient"] = None,
+        app_config: Optional[AppConfig] = None,
+    ) -> None:
+        if k8s_client is not None:
+            self.k8s_client = k8s_client
+
     @abstractmethod
     def create_workload(
         self,
@@ -90,7 +98,7 @@ class WorkloadProvider(ABC):
         namespace: str,
         image_spec: Optional[ImageSpec],
         entrypoint: Optional[List[str]],
-        env: Dict[str, str],
+        env: Mapping[str, Optional[str]],
         resource_limits: Dict[str, str],
         labels: Dict[str, str],
         expires_at: Optional[datetime],

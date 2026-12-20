@@ -43,7 +43,7 @@ class FsbTemplate:
     by fast-sandbox.
 
         Attributes:
-            template_id (str): Server-generated template ID (`tpl_<uuid>`).
+            template_id (str): Server-generated template ID (`tpl-<uuid>`).
             image (str): Source OCI image reference.
             publish (str): S3-compatible or repository-only OCI publish target.
             format_ (FsbTemplateFormat): Snapshot storage encoding.

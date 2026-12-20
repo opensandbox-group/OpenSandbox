@@ -33,7 +33,7 @@ from opensandbox_server.services.snapshot_runtime import (
 
 
 def _container(*, runtime: str | None = None, diff=None, commit=None, diff_error=None):
-    attrs = {"HostConfig": {}}
+    attrs = {"HostConfig": {}, "Config": {"Env": []}}
     if runtime is not None:
         attrs["HostConfig"]["Runtime"] = runtime
 
@@ -99,12 +99,14 @@ def test_create_snapshot_commits_container_and_marks_ready() -> None:
         commits.append((repository, tag))
 
     container = _container(runtime="runc", commit=commit)
+    container.attrs["Config"]["Env"] = ["OPENSANDBOX_LIFECYCLE_OTHER=value"]
     docker_client = _docker_client(
         containers=[container],
         runtimes={"runc": {"path": "runc"}},
     )
 
     runtime = DockerSnapshotRuntime(docker_client)
+    runtime.preflight_create_snapshot("sbx-001")
     status = runtime.create_snapshot("snap-001", "sbx-001")
 
     assert status is not None
@@ -112,6 +114,39 @@ def test_create_snapshot_commits_container_and_marks_ready() -> None:
     assert status.state == SnapshotState.READY
     assert status.image == build_snapshot_image_ref("snap-001")
     assert runtime.get_snapshot_status("snap-001") is None
+
+
+def test_lifecycle_hooks_block_snapshot_preflight_and_commit() -> None:
+    container = _container(commit=MagicMock())
+    container.attrs["Config"]["Env"] = [
+        "USER_ENV=value",
+        'OPENSANDBOX_LIFECYCLE={"preStart":{"command":["true"]}}',
+    ]
+    runtime = DockerSnapshotRuntime(_docker_client(containers=[container]))
+
+    with pytest.raises(SnapshotRuntimeUnsupportedError, match="lifecycle hooks"):
+        runtime.preflight_create_snapshot("sbx-001")
+
+    status = runtime.create_snapshot("snap-001", "sbx-001")
+    assert status is not None
+    assert status.state == SnapshotState.FAILED
+    assert status.reason == "snapshot_runtime_unsupported"
+    assert "lifecycle hooks" in (status.message or "")
+    container.commit.assert_not_called()
+
+
+@pytest.mark.parametrize("config", [None, {}, {"Env": "OPENSANDBOX_LIFECYCLE={}"}])
+def test_snapshot_requires_inspectable_container_environment(config) -> None:
+    container = _container(commit=MagicMock())
+    container.attrs["Config"] = config
+    runtime = DockerSnapshotRuntime(_docker_client(containers=[container]))
+
+    with pytest.raises(SnapshotRuntimePreflightError, match="Cannot verify lifecycle hooks"):
+        runtime.preflight_create_snapshot("sbx-001")
+
+    status = runtime.create_snapshot("snap-001", "sbx-001")
+    assert status is not None and status.state == SnapshotState.FAILED
+    container.commit.assert_not_called()
 
 
 def test_create_snapshot_marks_failed_when_sandbox_container_missing() -> None:
@@ -463,7 +498,7 @@ def test_create_snapshot_aborts_when_diff_api_unavailable() -> None:
 
     # No container.diff and no api.diff → safety check cannot run.
     container = SimpleNamespace(
-        attrs={"HostConfig": {"Runtime": "runc"}},
+        attrs={"HostConfig": {"Runtime": "runc"}, "Config": {"Env": []}},
         commit=commit,
         id="ctr-1",
     )

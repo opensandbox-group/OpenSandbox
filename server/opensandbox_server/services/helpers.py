@@ -45,6 +45,7 @@ from opensandbox_server.api.schema import (
     PaginationRequest,
     Sandbox,
     SandboxFilter,
+    SandboxLifecycle,
 )
 from opensandbox_server.services.constants import (
     ALLOWED_EGRESS_ENV_VARS,
@@ -56,6 +57,7 @@ from opensandbox_server.services.constants import (
     OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_EXTRA_CA,
     OPENSANDBOX_EGRESS_UPSTREAM_PROXY,
     OPENSANDBOX_EGRESS_UPSTREAM_PROXY_AUTH,
+    OPENSANDBOX_LIFECYCLE,
     OPEN_SANDBOX_INGRESS_HEADER,
 )
 from opensandbox_server.config import (
@@ -254,8 +256,16 @@ def build_list_sandboxes_response(
     request: ListSandboxesRequest,
 ) -> ListSandboxesResponse:
     """Filter, sort newest first and paginate sandboxes into a list response."""
+    min_utc = datetime.min.replace(tzinfo=timezone.utc)
     filtered = [sandbox for sandbox in sandboxes if matches_filter(sandbox, request.filter)]
-    filtered.sort(key=lambda s: s.created_at or datetime.min, reverse=True)
+    filtered.sort(
+        key=lambda s: (
+            s.created_at.replace(tzinfo=timezone.utc)
+            if s.created_at is not None and s.created_at.tzinfo is None
+            else (s.created_at or min_utc)
+        ),
+        reverse=True,
+    )
     pagination = request.pagination or PaginationRequest.model_validate({})
     start = (pagination.page - 1) * pagination.page_size
     return ListSandboxesResponse(
@@ -353,6 +363,17 @@ def apply_execd_isolation_config(
         if key.startswith(f"{EXECD_ISOLATION_CONFIG_ENV}="):
             del env[key]
     env[EXECD_ISOLATION_CONFIG_ENV] = config_path
+
+
+def apply_lifecycle_hooks(
+    env: dict[str, Optional[str]], lifecycle: Optional[SandboxLifecycle]
+) -> None:
+    # An empty payload would overwrite hooks persisted in the image or snapshot.
+    if lifecycle is None or not lifecycle.has_hooks:
+        return
+    env[OPENSANDBOX_LIFECYCLE] = lifecycle.model_dump_json(
+        include={"pre_start", "periodic"}, by_alias=True, exclude_none=True
+    )
 
 
 def _is_truthy(value: Optional[str]) -> bool:
@@ -469,26 +490,6 @@ def validate_upstream_proxy_request(
         )
 
 
-__all__ = [
-    "parse_memory_limit",
-    "parse_nano_cpus",
-    "parse_gpu_request",
-    "parse_timestamp",
-    "normalize_external_endpoint_url",
-    "format_ingress_endpoint",
-    "matches_filter",
-    "split_egress_env",
-    "apply_execd_isolation_config",
-    "upstream_proxy_egress_env",
-    "is_egress_forward_mode",
-    "forward_mode_egress_env",
-    "validate_forward_identity_value",
-    "validate_upstream_proxy_request",
-    "await_shielded",
-    "run_create_with_disconnect_rollback",
-]
-
-
 def scan_detection_egress_env(egress_config: Optional[EgressConfig]) -> Dict[str, str]:
     """Trusted settings appended after request env; never extend its allowlist."""
     if egress_config is None or egress_config.scan_detection.mode == "off":
@@ -550,9 +551,9 @@ async def _rollback_undelivered_sandbox(service: Any, sandbox_id: str) -> None:
         await await_shielded(fut)
     except HTTPException as exc:
         if exc.status_code != 404:
-            logger.warning("Failed to roll back unacknowledged sandbox %s: %s", sandbox_id, exc.detail)
+            logger.warning(f"Failed to roll back unacknowledged sandbox {sandbox_id}: {exc.detail}")
     except Exception as exc:
-        logger.warning("Failed to roll back unacknowledged sandbox %s: %s", sandbox_id, exc)
+        logger.warning(f"Failed to roll back unacknowledged sandbox {sandbox_id}: {exc}")
 
 
 async def run_create_with_disconnect_rollback(
@@ -619,3 +620,29 @@ async def run_create_with_disconnect_rollback(
                 await await_shielded(work_task)
             except (asyncio.CancelledError, Exception):
                 pass
+
+
+__all__ = [
+    "EXECD_ISOLATION_CONFIG_ENV",
+    "apply_execd_isolation_config",
+    "apply_lifecycle_hooks",
+    "await_shielded",
+    "build_list_sandboxes_response",
+    "build_pagination_info",
+    "format_ingress_endpoint",
+    "forward_mode_egress_env",
+    "is_egress_forward_mode",
+    "matches_filter",
+    "normalize_external_endpoint_url",
+    "parse_gpu_request",
+    "parse_memory_limit",
+    "parse_nano_cpus",
+    "parse_timestamp",
+    "run_create_with_disconnect_rollback",
+    "scan_detection_egress_env",
+    "split_egress_env",
+    "upstream_proxy_egress_env",
+    "validate_forward_identity_value",
+    "validate_scan_docker_host_config",
+    "validate_upstream_proxy_request",
+]

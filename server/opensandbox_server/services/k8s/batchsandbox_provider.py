@@ -21,7 +21,7 @@ import json
 import shlex
 from copy import deepcopy
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Callable, Dict, List, Any, Optional
+from typing import TYPE_CHECKING, Callable, Dict, List, Any, Mapping, Optional
 
 from fastapi import HTTPException, status
 
@@ -55,6 +55,7 @@ from opensandbox_server.api.schema import (
 from opensandbox_server.services.k8s.image_pull_secret_helper import (
     build_image_pull_secret,
     build_image_pull_secret_name,
+    merge_image_pull_secrets,
 )
 from opensandbox_server.services.k8s.batchsandbox_template import BatchSandboxTemplateManager
 from opensandbox_server.services.k8s.client import (
@@ -157,6 +158,26 @@ _TRANSITION_CONDITIONS_BY_PHASE = {
 }
 
 
+def _template_readiness_probe(container: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Resolve named probe ports before the runtime replaces the template container."""
+    probe = deepcopy(container.get("readinessProbe"))
+    if not isinstance(probe, dict):
+        return None
+
+    for handler in ("httpGet", "tcpSocket"):
+        action = probe.get(handler)
+        if not isinstance(action, dict) or not isinstance(action.get("port"), str):
+            continue
+        for port in container.get("ports") or []:
+            if not isinstance(port, dict) or port.get("name") != action["port"]:
+                continue
+            number = port.get("containerPort")
+            if isinstance(number, int):
+                action["port"] = number
+                return probe
+    return probe
+
+
 def _merge_security_context(
     template_sc: Dict[str, Any], runtime_sc: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -235,7 +256,7 @@ class BatchSandboxProvider(WorkloadProvider):
                 if exc.status != 404:
                     raise
                 # The controller applies the durable overlay when it recreates the Pod.
-                logger.debug("Dedicated Pod %s not present; label override persisted", pod.metadata.name)
+                logger.debug(f"Dedicated Pod {pod.metadata.name} not present; label override persisted")
 
     def _merge_pod_label_overrides(
         self, workload: Dict[str, Any], namespace: str, patch: Dict[str, Optional[str]]
@@ -314,7 +335,7 @@ class BatchSandboxProvider(WorkloadProvider):
                 raise ValueError(f"{POD_NAME_PREFIX_KEY} must be a lowercase DNS subdomain of at most 126 characters")
         if not pool_ref:
             if extensions.get(BOOTSTRAP_EXECD_ISOLATION_KEY) == "enable":
-                _, _, security_context = self._extract_template_pod_extras()
+                _, _, security_context, _ = self._extract_template_pod_extras()
                 self._validate_execd_isolation_template(security_context)
             return None
         if is_egress_forward_mode(self.egress_config) or (self.egress_config is not None and self.egress_config.scan_detection.mode != "off"):
@@ -432,7 +453,7 @@ class BatchSandboxProvider(WorkloadProvider):
         namespace: str,
         image_spec: Optional[ImageSpec],
         entrypoint: Optional[List[str]],
-        env: Dict[str, str],
+        env: Mapping[str, Optional[str]],
         resource_limits: Dict[str, str],
         labels: Dict[str, str],
         expires_at: Optional[datetime],
@@ -487,7 +508,9 @@ class BatchSandboxProvider(WorkloadProvider):
             raise ValueError("image is required when extensions.poolRef is not set.")
         entrypoint = entrypoint or []
 
-        extra_volumes, extra_mounts, extra_security_context = self._extract_template_pod_extras()
+        extra_volumes, extra_mounts, extra_security_context, readiness_probe = (
+            self._extract_template_pod_extras()
+        )
         isolation_enabled = extensions.get(BOOTSTRAP_EXECD_ISOLATION_KEY) == "enable"
         if isolation_enabled:
             self._validate_execd_isolation_template(extra_security_context)
@@ -516,7 +539,7 @@ class BatchSandboxProvider(WorkloadProvider):
             disable_ipv6_for_egress=disable_ipv6_for_egress,
         )
         
-        main_env = dict(env)
+        main_env: Dict[str, Optional[str]] = dict(env)
         main_env["OPENSANDBOX_ID"] = sandbox_id
         if self._execd_token_manager is not None:
             main_env[EXECD_ACCESS_TOKEN_ENV] = self._execd_token_manager.mint_env_value()
@@ -538,6 +561,8 @@ class BatchSandboxProvider(WorkloadProvider):
         )
         
         containers = [_container_to_dict(main_container)]
+        if readiness_probe is not None:
+            containers[0].setdefault("readinessProbe", readiness_probe)
         pod_volumes = [
             {
                 "name": "opensandbox-bin",
@@ -565,12 +590,12 @@ class BatchSandboxProvider(WorkloadProvider):
             apply_windows_profile_overrides(
                 pod_spec=pod_spec,
                 entrypoint=entrypoint,
-                env=env,
+                env=main_env,
                 resource_limits=resource_limits,
                 disable_ipv6_for_egress=disable_ipv6_for_egress,
                 resource_requests=resource_requests or None,
             )
-            template = self.template_manager.get_base_template()
+            template = self.template_manager.peek_base_template()
             template_spec = (
                 template.get("spec", {})
                 .get("template", {})
@@ -587,10 +612,6 @@ class BatchSandboxProvider(WorkloadProvider):
         containers = pod_spec.get("containers", [])
         if self.runtime_class:
             pod_spec["runtimeClassName"] = self.runtime_class
-
-        if image_spec.auth:
-            secret_name = build_image_pull_secret_name(sandbox_id)
-            pod_spec["imagePullSecrets"] = [{"name": secret_name}]
 
         apply_egress_to_spec(
             containers=containers,
@@ -641,6 +662,11 @@ class BatchSandboxProvider(WorkloadProvider):
         )
         merged_spec = batchsandbox.get("spec") or {}
         merged_pod_spec = merged_spec.get("template", {}).get("spec", {})
+        if image_spec.auth:
+            merged_pod_spec["imagePullSecrets"] = merge_image_pull_secrets(
+                merged_pod_spec.get("imagePullSecrets"),
+                build_image_pull_secret_name(sandbox_id),
+            )
         ensure_egress_runtime_compatible(
             egress_settings.network_policy if egress_settings is not None else None,
             effective_runtime_class=merged_pod_spec.get("runtimeClassName"),
@@ -724,6 +750,16 @@ class BatchSandboxProvider(WorkloadProvider):
                     f"Failed to create egress signing Secret for sandbox {sandbox_id}, "
                     "rolling back BatchSandbox"
                 )
+                if image_spec.auth:
+                    try:
+                        self.k8s_client.delete_secret(
+                            namespace=namespace,
+                            name=build_image_pull_secret_name(sandbox_id),
+                        )
+                    except Exception as secret_del_exc:
+                        logger.warning(
+                            f"Failed to cleanup imagePullSecret for sandbox {sandbox_id}: {secret_del_exc}"
+                        )
                 try:
                     self.k8s_client.delete_custom_object(
                         group=self.group,
@@ -753,7 +789,7 @@ class BatchSandboxProvider(WorkloadProvider):
         if platform is None:
             return
 
-        template = self.template_manager.get_base_template()
+        template = self.template_manager.peek_base_template()
         template_spec = (
             template.get("spec", {})
             .get("template", {})
@@ -773,7 +809,7 @@ class BatchSandboxProvider(WorkloadProvider):
         pool_ref: str,
         expires_at: Optional[datetime],
         entrypoint: Optional[List[str]],
-        env: Dict[str, str],
+        env: Mapping[str, Optional[str]],
         annotations: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """Create an interactive BatchSandbox task in an existing on-demand Pool."""
@@ -823,7 +859,7 @@ class BatchSandboxProvider(WorkloadProvider):
         Returned as the runtime value so it survives the runtime-wins deep
         merge; None means the template is silent and the Never default applies.
         """
-        template = self.template_manager.get_base_template()
+        template = self.template_manager.peek_base_template()
         template_spec = template.get("spec", {}).get("template", {}).get("spec", {})
         if not isinstance(template_spec, dict):
             return None
@@ -843,42 +879,46 @@ class BatchSandboxProvider(WorkloadProvider):
         policy = self._template_restart_policy()
         if policy and policy != "Never":
             logger.warning(
-                "BatchSandbox template sets restartPolicy=%s: in-place container "
+                f"BatchSandbox template sets restartPolicy={policy}: in-place container "
                 "restarts will silently reset sandbox state (writable layer, "
-                "in-memory data) while the sandbox keeps reporting healthy.",
-                policy,
+                "in-memory data) while the sandbox keeps reporting healthy."
             )
 
     def _extract_template_pod_extras(
         self,
-    ) -> tuple[list[Dict[str, Any]], list[Dict[str, Any]], Optional[Dict[str, Any]]]:
-        """Extract extra template volumes, mounts, and container securityContext for runtime merge."""
-        template = self.template_manager.get_base_template()
+    ) -> tuple[
+        list[Dict[str, Any]], list[Dict[str, Any]], Optional[Dict[str, Any]], Optional[Dict[str, Any]]
+    ]:
+        """Extract template fields that would otherwise be lost when runtime lists replace them."""
+        template = self.template_manager.peek_base_template()
         spec = template.get("spec", {}) if isinstance(template, dict) else {}
         template_spec = spec.get("template", {}).get("spec", {})
-        extra_volumes = template_spec.get("volumes", []) or []
+        extra_volumes = deepcopy(template_spec.get("volumes", []) or [])
 
         extra_mounts: list[Dict[str, Any]] = []
         extra_security_context: Optional[Dict[str, Any]] = None
+        readiness_probe = None
         containers = template_spec.get("containers", []) or []
         if containers:
             target = None
             for container in containers:
                 if container.get("name") == "sandbox":
                     target = container
+                    # Do not inherit a sidecar's probe through the first-container fallback.
+                    readiness_probe = _template_readiness_probe(container)
                     break
             if target is None:
                 target = containers[0]
-            extra_mounts = target.get("volumeMounts", []) or []
+            extra_mounts = deepcopy(target.get("volumeMounts", []) or [])
             security_context = target.get("securityContext")
             if isinstance(security_context, dict):
-                extra_security_context = security_context
+                extra_security_context = deepcopy(security_context)
 
         if not isinstance(extra_volumes, list):
             extra_volumes = []
         if not isinstance(extra_mounts, list):
             extra_mounts = []
-        return extra_volumes, extra_mounts, extra_security_context
+        return extra_volumes, extra_mounts, extra_security_context, readiness_probe
 
     def _merge_pod_spec_extras(
         self,
@@ -949,7 +989,7 @@ class BatchSandboxProvider(WorkloadProvider):
     def _build_task_template(
         self,
         entrypoint: List[str],
-        env: Dict[str, str],
+        env: Mapping[str, Optional[str]],
         sandbox_id: str,
     ) -> Dict[str, Any]:
         """Build pool taskTemplate with shell-escaped bootstrap command.
@@ -969,13 +1009,13 @@ class BatchSandboxProvider(WorkloadProvider):
 
         wrapped_command = ["/bin/sh", "-c", user_process_cmd]
 
-        merged_env = dict(env) if env else {}
+        merged_env: Dict[str, Optional[str]] = dict(env) if env else {}
         if self.execd_run_as_init:
             merged_env["EXECD_INIT"] = "1"
         merged_env["OPENSANDBOX_ID"] = sandbox_id
         if self._execd_token_manager is not None:
             merged_env[EXECD_ACCESS_TOKEN_ENV] = self._execd_token_manager.mint_env_value()
-        env_list = [{"name": k, "value": v} for k, v in merged_env.items()]
+        env_list = [{"name": k, "value": v} for k, v in merged_env.items() if v is not None]
 
         return {
             "spec": {
@@ -1081,15 +1121,20 @@ class BatchSandboxProvider(WorkloadProvider):
         """Patch BatchSandbox spec (e.g., spec.pause for pause/resume)."""
         batchsandbox = self.get_workload(sandbox_id, namespace)
         if not batchsandbox:
-            return None
-        return self.k8s_client.patch_custom_object(
-            group=self.group,
-            version=self.version,
-            namespace=namespace,
-            plural=self.plural,
-            name=batchsandbox["metadata"]["name"],
-            body=spec_patch,
-        )
+            raise ValueError(f"Sandbox '{sandbox_id}' not found")
+        try:
+            return self.k8s_client.patch_custom_object(
+                group=self.group,
+                version=self.version,
+                namespace=namespace,
+                plural=self.plural,
+                name=batchsandbox["metadata"]["name"],
+                body=spec_patch,
+            )
+        except ApiException as exc:
+            if exc.status == 404:
+                raise ValueError(f"Sandbox '{sandbox_id}' not found") from exc
+            raise
 
     @staticmethod
     def _has_true_condition(conditions: List[Dict[str, Any]], condition_type: str) -> bool:
@@ -1274,6 +1319,8 @@ class BatchSandboxProvider(WorkloadProvider):
         batchsandbox = self.get_workload(sandbox_id, namespace)
         if not batchsandbox:
             raise ValueError(f"Sandbox '{sandbox_id}' not found")
+        if (batchsandbox.get("metadata") or {}).get("deletionTimestamp"):
+            raise ValueError("Cannot resume: sandbox is being deleted")
 
         status = batchsandbox.get("status", {})
         phase = status.get("phase", "")
@@ -1339,24 +1386,34 @@ class BatchSandboxProvider(WorkloadProvider):
                 new_jwk_json=material.jwk_json,
                 new_secret_name=new_secret_name,
             )
+        rotation_patch_committed = False
         try:
             if resume_failed:
                 if rotation_patch is not None:
                     self.patch_workload(sandbox_id, namespace, rotation_patch)
+                    rotation_patch_committed = True
                 self._patch_pause_with_retry_bridge(sandbox_id, namespace, False)
                 logger.info(f"Patched BatchSandbox {sandbox_id} retry bridge spec.pause=nil->false")
             else:
                 patch_body: Dict[str, Any] = rotation_patch if rotation_patch is not None else {"spec": {}}
                 patch_body.setdefault("spec", {})["pause"] = False
                 self.patch_workload(sandbox_id, namespace, patch_body)
+                rotation_patch_committed = rotation_patch is not None
                 logger.info(f"Patched BatchSandbox {sandbox_id} spec.pause=false")
         except Exception as exc:
-            if new_secret_name is not None:
+            if new_secret_name is not None and not rotation_patch_committed:
                 try:
                     self.k8s_client.delete_secret(namespace=namespace, name=new_secret_name)
                 except Exception as del_exc:
                     logger.warning(
                         f"Failed to cleanup unused egress signing Secret {new_secret_name}: {del_exc}"
+                    )
+            elif rotation_patch_committed and old_secret_name and new_secret_name and old_secret_name != new_secret_name:
+                try:
+                    self.k8s_client.delete_secret(namespace=namespace, name=old_secret_name)
+                except Exception as del_exc:
+                    logger.warning(
+                        f"Failed to delete retired egress signing Secret {old_secret_name}: {del_exc}"
                     )
             if isinstance(exc, ApiException) and exc.status == 409:
                 raise ValueError(
