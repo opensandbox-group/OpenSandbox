@@ -15,7 +15,6 @@
 package isolation
 
 import (
-	"strings"
 	"testing"
 )
 
@@ -49,7 +48,7 @@ func TestBindViewAcceptsNamesStartingWithTwoDots(t *testing.T) {
 			t.Errorf("BindView.rawResolve(%q) rejected: %v", name, err)
 			continue
 		}
-		if !strings.HasPrefix(got, "/srv/data/") {
+		if got != name {
 			t.Errorf("BindView.rawResolve(%q) = %q", name, got)
 		}
 	}

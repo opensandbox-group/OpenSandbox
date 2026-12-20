@@ -159,18 +159,44 @@ func (m *MergedView) rejectSymlink(rel string) error {
 	return nil
 }
 
-// createWhiteout creates a whiteout marker in upper to hide a lower entry.
-func (m *MergedView) createWhiteout(rel string) error {
+// openUpperRoot opens UpperDir through the shared openConfinedRoot helper so
+// upper-layer operations resolve and act atomically inside UpperDir.
+func (m *MergedView) openUpperRoot() (*os.Root, error) {
+	return openConfinedRoot(m.UpperDir)
+}
+
+// createWhiteoutInRoot creates a whiteout marker inside root using O_EXCL so
+// a symlink planted at the .wh. path is never followed or truncated. An
+// existing regular marker is reused.
+func (m *MergedView) createWhiteoutInRoot(root *os.Root, rel string) error {
 	whName := filepath.Join(filepath.Dir(rel), ".wh."+filepath.Base(rel))
-	whPath := m.resolveUpper(whName)
-	if err := os.MkdirAll(filepath.Dir(whPath), 0o755); err != nil {
-		return err
+	if dir := filepath.Dir(whName); dir != "." {
+		if err := root.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
 	}
-	f, err := os.Create(whPath)
+	f, err := root.OpenFile(whName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			info, lstatErr := root.Lstat(whName)
+			if lstatErr != nil {
+				return lstatErr
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("%w: %s", ErrSymlinkDenied, whName)
+			}
+			return nil
+		}
 		return err
 	}
 	return f.Close()
+}
+
+// inUpperRoot reports whether root holds an entry at rel other than a kernel
+// whiteout.
+func inUpperRoot(root *os.Root, rel string) bool {
+	info, err := root.Lstat(rel)
+	return err == nil && !isKernelWhiteout(info)
 }
 
 // upperEntryHidesLower reports whether the upper entry at upperPath hides
@@ -209,14 +235,6 @@ func (m *MergedView) lowerHidden(rel string) bool {
 	return false
 }
 
-// inUpper reports whether upper holds an entry at upperPath other than a
-// kernel whiteout. That entry alone answers a read of the path, including
-// with an error.
-func inUpper(upperPath string) bool {
-	info, err := os.Lstat(upperPath)
-	return err == nil && !isKernelWhiteout(info)
-}
-
 // isWhiteoutEntry reports whether e is a kernel overlayfs whiteout.
 func isWhiteoutEntry(e fs.DirEntry) bool {
 	if e.Type()&fs.ModeCharDevice == 0 {
@@ -234,11 +252,15 @@ func (m *MergedView) Stat(path string) (os.FileInfo, error) {
 	}
 
 	if m.UpperDir != "" {
-		upperPath := m.resolveUpper(rel)
 		if err := m.rejectSymlink(rel); err != nil {
 			return nil, err
 		}
-		if info, err := os.Lstat(upperPath); err == nil && !isKernelWhiteout(info) {
+		root, err := m.openUpperRoot()
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
+		if info, err := root.Lstat(rel); err == nil && !isKernelWhiteout(info) {
 			return info, nil
 		}
 		if m.lowerHidden(rel) {
@@ -277,30 +299,9 @@ func (m *MergedView) ReadDir(path string) ([]os.DirEntry, error) {
 	// Upper overlays — takes precedence over lower.
 	var upperErr error
 	if m.UpperDir != "" {
-		var upperEntries []os.DirEntry
-		upperEntries, upperErr = os.ReadDir(m.resolveUpper(rel))
-		// The markers go first: a file written again after its deletion
-		// keeps its marker, and may sort before it.
-		for _, e := range upperEntries {
-			if origName, ok := strings.CutPrefix(e.Name(), ".wh."); ok {
-				delete(entryMap, origName)
-			}
-		}
-		for _, e := range upperEntries {
-			if isStagingName(e.Name()) || strings.HasPrefix(e.Name(), ".wh.") {
-				continue
-			}
-			if isWhiteoutEntry(e) {
-				delete(entryMap, e.Name())
-				continue
-			}
-			entryMap[e.Name()] = e
-		}
-		// With the lower directory hidden, a path upper neither lists nor
-		// holds was deleted: it is a whiteout, or sits under a deleted
-		// directory.
-		if hidden && upperErr != nil && !inUpper(m.resolveUpper(rel)) {
-			return nil, &os.PathError{Op: "readdir", Path: path, Err: os.ErrNotExist}
+		upperErr, err = m.mergeUpperDir(rel, path, hidden, entryMap)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -318,6 +319,50 @@ func (m *MergedView) ReadDir(path string) ([]os.DirEntry, error) {
 	return entries, nil
 }
 
+// mergeUpperDir overlays entries from UpperDir at rel onto entryMap, applying
+// whiteout markers and kernel whiteouts. It returns upperErr (the directory
+// read error, if any) separately from a fatal error that should abort ReadDir.
+func (m *MergedView) mergeUpperDir(rel, path string, hidden bool, entryMap map[string]os.DirEntry) (error, error) {
+	if err := m.rejectSymlink(rel); err != nil {
+		return nil, err
+	}
+	root, err := m.openUpperRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	var upperEntries []os.DirEntry
+	f, upperErr := root.Open(rel)
+	if upperErr == nil {
+		upperEntries, upperErr = f.ReadDir(-1)
+		_ = f.Close()
+	}
+	// The markers go first: a file written again after its deletion keeps its
+	// marker, and may sort before it.
+	for _, e := range upperEntries {
+		if origName, ok := strings.CutPrefix(e.Name(), ".wh."); ok {
+			delete(entryMap, origName)
+		}
+	}
+	for _, e := range upperEntries {
+		if isStagingName(e.Name()) || strings.HasPrefix(e.Name(), ".wh.") {
+			continue
+		}
+		if isWhiteoutEntry(e) {
+			delete(entryMap, e.Name())
+			continue
+		}
+		entryMap[e.Name()] = e
+	}
+	// With the lower directory hidden, a path upper neither lists nor holds
+	// was deleted: it is a whiteout, or sits under a deleted directory.
+	if hidden && upperErr != nil && !inUpperRoot(root, rel) {
+		return upperErr, &os.PathError{Op: "readdir", Path: path, Err: os.ErrNotExist}
+	}
+	return upperErr, nil
+}
+
 // Open opens a file for reading. Checks upper first, then lower.
 func (m *MergedView) Open(path string) (*os.File, error) {
 	rel, err := m.safePath(path)
@@ -326,12 +371,16 @@ func (m *MergedView) Open(path string) (*os.File, error) {
 	}
 
 	if m.UpperDir != "" {
-		upperPath := m.resolveUpper(rel)
 		if err := m.rejectSymlink(rel); err != nil {
 			return nil, err
 		}
-		if inUpper(upperPath) {
-			return openReadOnlyFile(upperPath)
+		root, err := m.openUpperRoot()
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
+		if inUpperRoot(root, rel) {
+			return root.OpenFile(rel, os.O_RDONLY|nonBlockingOpenFlag, 0)
 		}
 		if m.lowerHidden(rel) {
 			return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrNotExist}
@@ -366,17 +415,20 @@ func (m *MergedView) WriteFile(path string, data []byte, perm os.FileMode) error
 		return err
 	}
 
-	upperPath := m.resolveUpper(rel)
 	if err := m.rejectSymlink(rel); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(upperPath), 0o755); err != nil {
+	root, err := m.openUpperRoot()
+	if err != nil {
 		return err
 	}
-	if err := writeFileStaged(upperPath, data, perm, false, newFileOwner(m.Uid, m.Gid)); err != nil {
-		return err
+	defer root.Close()
+	if dir := filepath.Dir(rel); dir != "." {
+		if err := root.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
 	}
-	return nil
+	return writeFileConfinedStaged(root, rel, data, perm, newFileOwner(m.Uid, m.Gid))
 }
 
 // WriteFileReader writes from a reader to upper directory.
@@ -393,15 +445,21 @@ func (m *MergedView) WriteFileReader(path string, r io.Reader, perm os.FileMode)
 		return 0, err
 	}
 
-	upperPath := m.resolveUpper(rel)
 	if err := m.rejectSymlink(rel); err != nil {
 		return 0, err
 	}
-	if err := os.MkdirAll(filepath.Dir(upperPath), 0o755); err != nil {
+	root, err := m.openUpperRoot()
+	if err != nil {
 		return 0, err
 	}
+	defer root.Close()
+	if dir := filepath.Dir(rel); dir != "." {
+		if err := root.MkdirAll(dir, 0o755); err != nil {
+			return 0, err
+		}
+	}
 
-	return writeReaderStaged(upperPath, r, perm, false, newFileOwner(m.Uid, m.Gid))
+	return writeReaderConfinedStaged(root, rel, r, perm, newFileOwner(m.Uid, m.Gid))
 }
 
 // Remove deletes a file. For overlay mode, creates a whiteout to hide
@@ -417,26 +475,36 @@ func (m *MergedView) Remove(path string) error {
 	}
 
 	if m.UpperDir != "" {
-		upperPath := m.resolveUpper(rel)
-		if _, err := os.Stat(upperPath); err == nil {
-			if err := os.Remove(upperPath); err != nil {
+		if err := m.rejectSymlink(rel); err != nil {
+			return err
+		}
+		root, err := m.openUpperRoot()
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		if _, err := root.Lstat(rel); err == nil {
+			if err := root.Remove(rel); err != nil {
 				return err
 			}
 			// If it also exists in lower, create whiteout to hide it.
 			if _, err := os.Stat(m.resolveLower(rel)); err == nil {
-				return m.createWhiteout(rel)
+				return m.createWhiteoutInRoot(root, rel)
 			}
 			return nil
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
 		}
+		// File exists only in lower — create whiteout to mask it.
+		if _, err := os.Stat(m.resolveLower(rel)); err == nil {
+			return m.createWhiteoutInRoot(root, rel)
+		}
+		return fs.ErrNotExist
 	}
 
-	// File exists only in lower — create whiteout to mask it.
-	lowerPath := m.resolveLower(rel)
-	if _, err := os.Stat(lowerPath); err == nil {
-		if m.UpperDir == "" {
-			return fmt.Errorf("remove denied: no upper directory")
-		}
-		return m.createWhiteout(rel)
+	// No upper directory.
+	if _, err := os.Stat(m.resolveLower(rel)); err == nil {
+		return fmt.Errorf("remove denied: no upper directory")
 	}
 
 	return fs.ErrNotExist
@@ -458,13 +526,17 @@ func (m *MergedView) RemoveAll(path string) error {
 		return fmt.Errorf("remove denied: no upper directory")
 	}
 
-	upperPath := m.resolveUpper(rel)
-	if err := os.RemoveAll(upperPath); err != nil {
+	root, err := m.openUpperRoot()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := root.RemoveAll(rel); err != nil {
 		return err
 	}
 
 	if _, err := os.Stat(m.resolveLower(rel)); err == nil {
-		return m.createWhiteout(rel)
+		return m.createWhiteoutInRoot(root, rel)
 	}
 	return nil
 }
@@ -482,11 +554,18 @@ func (m *MergedView) MkdirAll(path string, perm os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	upperPath := m.resolveUpper(rel)
-	if err := os.MkdirAll(upperPath, perm); err != nil {
+	if err := m.rejectSymlink(rel); err != nil {
 		return err
 	}
-	return os.Chown(upperPath, int(m.Uid), int(m.Gid))
+	root, err := m.openUpperRoot()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := root.MkdirAll(rel, perm); err != nil {
+		return err
+	}
+	return root.Chown(rel, int(m.Uid), int(m.Gid))
 }
 
 // Rename moves an entry within upper, copying up first whatever of it the
@@ -509,12 +588,21 @@ func (m *MergedView) Rename(oldPath, newPath string) error {
 		return fmt.Errorf("no upper directory")
 	}
 
-	oldUpper := m.resolveUpper(oldRel)
-	newUpper := m.resolveUpper(newRel)
+	if err := m.rejectSymlink(oldRel); err != nil {
+		return err
+	}
+	if err := m.rejectSymlink(newRel); err != nil {
+		return err
+	}
+	root, err := m.openUpperRoot()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 
 	// A hidden lower entry, at oldRel or above it, shows nothing to copy up.
 	lowerHidden := m.lowerHidden(oldRel)
-	if lowerHidden && !inUpper(oldUpper) {
+	if lowerHidden && !inUpperRoot(root, oldRel) {
 		return &os.PathError{Op: "rename", Path: oldPath, Err: os.ErrNotExist}
 	}
 	// In rw mode upper is lower, so there is nothing to copy.
@@ -524,15 +612,17 @@ func (m *MergedView) Rename(oldPath, newPath string) error {
 		}
 	}
 
-	if err := os.MkdirAll(filepath.Dir(newUpper), 0o755); err != nil {
-		return err
+	if dir := filepath.Dir(newRel); dir != "." {
+		if err := root.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
 	}
-	if err := os.Rename(oldUpper, newUpper); err != nil {
+	if err := root.Rename(oldRel, newRel); err != nil {
 		return err
 	}
 
 	if _, err := os.Lstat(m.resolveLower(oldRel)); err == nil {
-		return m.createWhiteout(oldRel)
+		return m.createWhiteoutInRoot(root, oldRel)
 	}
 	return nil
 }
@@ -682,11 +772,15 @@ func (m *MergedView) Chmod(path string, mode os.FileMode) error {
 	}
 
 	if m.UpperDir != "" {
-		upperPath := m.resolveUpper(rel)
 		if err := m.rejectSymlink(rel); err != nil {
 			return err
 		}
-		if !inUpper(upperPath) {
+		root, err := m.openUpperRoot()
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		if !inUpperRoot(root, rel) {
 			if m.lowerHidden(rel) {
 				return &os.PathError{Op: "chmod", Path: path, Err: os.ErrNotExist}
 			}
@@ -704,7 +798,7 @@ func (m *MergedView) Chmod(path string, mode os.FileMode) error {
 				return err
 			}
 		}
-		return os.Chmod(upperPath, mode)
+		return root.Chmod(rel, mode)
 	}
 
 	if m.Mode == WorkspaceRW {
@@ -730,27 +824,29 @@ func (m *MergedView) Search(root, pattern string) ([]string, error) { //nolint:g
 	hasWhiteoutMarkers := false
 
 	if m.UpperDir != "" {
-		upperRoot := m.resolveUpper(rootRel)
-		_ = filepath.WalkDir(upperRoot, func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return nil //nolint:nilerr // skip unreadable dirs
-			}
-			rel, _ := filepath.Rel(m.UpperDir, p)
-			if origName, ok := strings.CutPrefix(d.Name(), ".wh."); ok {
-				hasWhiteoutMarkers = true
-				hidden[filepath.Join(filepath.Dir(rel), origName)] = true
-			} else if upperEntryHidesLower(p, d.IsDir()) {
-				hidden[rel] = true
-			}
-			// Entries excluded from results can still hide lower entries.
-			if d.IsDir() || strings.HasPrefix(d.Name(), ".wh.") || isWhiteoutEntry(d) || isStagingName(d.Name()) {
+		if upperRoot, err := m.openUpperRoot(); err == nil {
+			defer upperRoot.Close()
+			_ = fs.WalkDir(upperRoot.FS(), rootRel, func(p string, d fs.DirEntry, err error) error {
+				if err != nil {
+					return nil //nolint:nilerr // skip unreadable or escaping entries
+				}
+				rel := filepath.FromSlash(p)
+				if origName, ok := strings.CutPrefix(d.Name(), ".wh."); ok {
+					hasWhiteoutMarkers = true
+					hidden[filepath.Join(filepath.Dir(rel), origName)] = true
+				} else if upperEntryHidesLower(m.resolveUpper(rel), d.IsDir()) {
+					hidden[rel] = true
+				}
+				// Entries excluded from results can still hide lower entries.
+				if d.IsDir() || strings.HasPrefix(d.Name(), ".wh.") || isWhiteoutEntry(d) || isStagingName(d.Name()) {
+					return nil
+				}
+				if matched, _ := glob.PathMatch(pattern, filepath.Base(rel)); matched {
+					results = append(results, rel)
+				}
 				return nil
-			}
-			if matched, _ := glob.PathMatch(pattern, filepath.Base(rel)); matched {
-				results = append(results, rel)
-			}
-			return nil
-		})
+			})
+		}
 	}
 
 	// The lower scan can expose marker-shaped files in a shared RW root.

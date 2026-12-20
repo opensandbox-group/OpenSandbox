@@ -539,3 +539,12 @@ func TestMergedView_WriteFilePreservesSetuid(t *testing.T) {
 	assert.NotZero(t, info.Mode()&os.ModeSetuid, "setuid must survive the session chown")
 	assert.NotZero(t, info.Mode()&os.ModeSetgid, "setgid must survive the session chown")
 }
+
+// writeFileStaged exercises stagedWrite against the host os filesystem.
+func writeFileStaged(target string, data []byte, perm os.FileMode, followLink bool, owner fileOwner) error {
+	_, err := stagedWrite(osStagingFS{}, target, perm, followLink, owner, func(w io.Writer) (int64, error) {
+		n, err := w.Write(data)
+		return int64(n), err
+	})
+	return err
+}
