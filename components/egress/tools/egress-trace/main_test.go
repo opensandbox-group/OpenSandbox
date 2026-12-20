@@ -94,6 +94,8 @@ func TestMatchIPFollowsNftPrecedence(t *testing.T) {
 		{"deny wins over an earlier allow", `{"defaultAction":"deny","egress":[{"action":"allow","target":"10.0.0.0/8"},{"action":"deny","target":"10.1.2.3"}]}`, "10.1.2.3", 0, "deny", "10.1.2.3"},
 		{"port-scoped deny wins over a plain allow", `{"defaultAction":"deny","egress":[{"action":"allow","target":"1.2.3.4"},{"action":"deny","target":"1.2.3.0/24","ports":[443]}]}`, "1.2.3.4", 443, "deny", "1.2.3.0/24 ports [443]"},
 		{"plain deny wins over a port-scoped allow", `{"defaultAction":"deny","egress":[{"action":"allow","target":"1.2.3.4","ports":[443]},{"action":"deny","target":"1.2.3.0/24"}]}`, "1.2.3.4", 443, "deny", "1.2.3.0/24"},
+		{"port-scoped IPv6 deny on its port", `{"defaultAction":"allow","egress":[{"action":"deny","target":"2001:db8::/32","ports":[22]}]}`, "2001:db8::1", 22, "deny", "2001:db8::/32 ports [22]"},
+		{"IPv4-mapped flow matches an IPv4 port-scoped rule", `{"defaultAction":"allow","egress":[{"action":"deny","target":"1.2.3.0/24","ports":[22]}]}`, "::ffff:1.2.3.4", 22, "deny", "1.2.3.0/24 ports [22]"},
 		{"port-only rule covers every destination", `{"defaultAction":"deny","egress":[{"action":"allow","ports":[443]}]}`, "8.8.8.8", 443, "allow", "any ports [443]"},
 		{"no static rule", `{"defaultAction":"deny","egress":[{"action":"allow","target":"pypi.org"}]}`, "1.2.3.4", 443, "", ""},
 	}
