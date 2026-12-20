@@ -22,6 +22,7 @@ from unittest.mock import patch
 import uuid
 
 import grpc
+import grpc.aio
 import pytest
 
 from opensandbox_server.api.schema import (
@@ -262,7 +263,24 @@ def test_invalid_storage_class_and_access_modes_rejected():
         assert exc_info.value.code == SandboxErrorCodes.INVALID_PARAMETER
 
 
-@pytest.mark.parametrize("bad_mount", ["/", "/proc", "/proc/1", "/sys/fs", "/dev/shm", "/run", "/opt/opensandbox/bin", "/.fast/volumes"])
+@pytest.mark.parametrize(
+    "bad_mount",
+    [
+        "/",
+        "//",
+        "///",
+        "/proc",
+        "//proc",
+        "/proc/1",
+        "/sys/fs",
+        "/dev/shm",
+        "/run",
+        "/opt/opensandbox/bin",
+        "//opt/opensandbox/bin",
+        "/.fast/volumes",
+        "//.fast/volumes",
+    ],
+)
 def test_reserved_and_root_mount_paths_rejected(bad_mount):
     req = _req([Volume(name="v1", pvc=PVC(claimName="c1"), mountPath=bad_mount)])
     with pytest.raises(UnsupportedFieldError):
@@ -284,6 +302,10 @@ def test_subpath_traversal_and_duplicate_mount_rejected():
             Volume(name="v1", pvc=PVC(claimName="c1"), mountPath="/data/"),
             Volume(name="v2", pvc=PVC(claimName="c2"), mountPath="/data"),
         ],
+        [
+            Volume(name="v1", pvc=PVC(claimName="c1"), mountPath="/data"),
+            Volume(name="v2", pvc=PVC(claimName="c2"), mountPath="//data"),
+        ],
     ):
         with pytest.raises(UnsupportedFieldError):
             map_create_request(
@@ -294,6 +316,84 @@ def test_subpath_traversal_and_duplicate_mount_rejected():
                 pool_runtime="firecracker",
                 pool_volumes_enabled=True,
             )
+
+
+def test_duplicate_volume_name_across_distinct_claims_rejected():
+    req = _req(
+        [
+            Volume(name="same-name", pvc=PVC(claimName="c1"), mountPath="/mnt/a"),
+            Volume(name="same-name", pvc=PVC(claimName="c2"), mountPath="/mnt/b"),
+        ]
+    )
+    with pytest.raises(UnsupportedFieldError) as exc_info:
+        map_create_request(
+            req,
+            "fsb-1",
+            "ns-1",
+            now=NOW,
+            pool_runtime="firecracker",
+            pool_volumes_enabled=True,
+        )
+    assert exc_info.value.code == SandboxErrorCodes.DUPLICATE_VOLUME_NAME
+
+
+def test_same_claim_size_and_rox_conflicts_and_size_promotion():
+    with pytest.raises(UnsupportedFieldError) as exc_info:
+        map_create_request(
+            _req(
+                [
+                    Volume(name="v1", pvc=PVC(claimName="c1", storage="2Gi"), mountPath="/mnt/a"),
+                    Volume(name="v2", pvc=PVC(claimName="c1", storage="4Gi"), mountPath="/mnt/b"),
+                ]
+            ),
+            "fsb-1",
+            "ns-1",
+            now=NOW,
+            pool_runtime="firecracker",
+            pool_volumes_enabled=True,
+        )
+    assert exc_info.value.code == SandboxErrorCodes.VOLUME_CAPACITY_MISMATCH
+
+    promoted = map_create_request(
+        _req(
+            [
+                Volume(name="v1", pvc=PVC(claimName="c1"), mountPath="/mnt/a"),
+                Volume(name="v2", pvc=PVC(claimName="c1", storage="3Gi"), mountPath="/mnt/b"),
+            ]
+        ),
+        "fsb-1",
+        "ns-1",
+        now=NOW,
+        pool_runtime="firecracker",
+        pool_volumes_enabled=True,
+    )
+    assert promoted.volumes[0].size_bytes == 3 * 1024 * 1024 * 1024
+
+    with pytest.raises(UnsupportedFieldError) as exc_info:
+        map_create_request(
+            _req(
+                [
+                    Volume(
+                        name="v1",
+                        pvc=PVC(claimName="c1", accessModes=["ReadOnlyMany"]),
+                        mountPath="/mnt/a",
+                        readOnly=True,
+                    ),
+                    Volume(
+                        name="v2",
+                        pvc=PVC(claimName="c1"),
+                        mountPath="/mnt/b",
+                        readOnly=False,
+                    ),
+                ]
+            ),
+            "fsb-1",
+            "ns-1",
+            now=NOW,
+            pool_runtime="firecracker",
+            pool_volumes_enabled=True,
+        )
+    assert exc_info.value.code == SandboxErrorCodes.INVALID_PARAMETER
 
 
 def test_eight_drive_cap_enforced():
@@ -384,6 +484,8 @@ def test_pool_capability_gate_rejects_non_firecracker_or_disabled_pool():
     [
         ("restart", ["/data"], "/app", "restart"),
         ("keep", ["/app"], "/app", "restart"),
+        ("keep", ["//app"], "/app", "restart"),
+        ("keep", ["/app"], "//app", "restart"),
         ("keep", ["/app/data"], "/app", "restart"),
         ("keep", ["/"], "/app", "restart"),
         ("keep", ["/app"], "/app/sub", "restart"),
@@ -419,6 +521,54 @@ def test_grpc_error_info_maps_to_volume_http_errors(
 ):
     rpc_exc = _make_error_info_rpc_error(grpc_code, f"detail-{reason}", ERROR_DOMAIN_FASTPATH, reason)
     fp_exc = _to_fastpath_error(rpc_exc)
+    assert fp_exc.error_domain == ERROR_DOMAIN_FASTPATH
+    assert fp_exc.error_reason == reason
+
+    config = AppConfig(
+        runtime=RuntimeConfig(type="kubernetes", execd_image="execd:test"),
+        kubernetes=KubernetesRuntimeConfig(),
+    )
+    svc = FastSandboxService(config)
+    http_exc = svc._fastpath_http_error(fp_exc)
+    assert http_exc.status_code == expected_status
+    assert http_exc.detail["code"] == expected_code
+
+
+@pytest.mark.parametrize(
+    "grpc_code,reason,expected_status,expected_code",
+    [
+        (grpc.StatusCode.ALREADY_EXISTS, REASON_VOLUME_IN_USE, 409, SandboxErrorCodes.VOLUME_IN_USE),
+        (
+            grpc.StatusCode.INVALID_ARGUMENT,
+            REASON_VOLUME_CAPACITY_MISMATCH,
+            400,
+            SandboxErrorCodes.VOLUME_CAPACITY_MISMATCH,
+        ),
+        (
+            grpc.StatusCode.NOT_FOUND,
+            REASON_VOLUME_NOT_FOUND,
+            404,
+            SandboxErrorCodes.PVC_VOLUME_NOT_FOUND,
+        ),
+    ],
+)
+def test_grpc_aio_metadata_error_info_maps_to_volume_http_errors(
+    grpc_code, reason, expected_status, expected_code
+):
+    error_info = _encode_ld_field(1, reason.encode("utf-8")) + _encode_ld_field(
+        2, ERROR_DOMAIN_FASTPATH.encode("utf-8")
+    )
+    any_msg = _encode_ld_field(1, b"type.googleapis.com/google.rpc.ErrorInfo") + _encode_ld_field(
+        2, error_info
+    )
+    status_msg = _encode_ld_field(3, any_msg)
+    aio_exc = grpc.aio.AioRpcError(
+        code=grpc_code,
+        initial_metadata=grpc.aio.Metadata(),
+        trailing_metadata=grpc.aio.Metadata(("grpc-status-details-bin", status_msg)),
+        details=f"detail-{reason}",
+    )
+    fp_exc = _to_fastpath_error(aio_exc)
     assert fp_exc.error_domain == ERROR_DOMAIN_FASTPATH
     assert fp_exc.error_reason == reason
 

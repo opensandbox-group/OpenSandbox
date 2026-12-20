@@ -452,6 +452,15 @@ def derive_volume_fs_uuid(namespace: str, claim_name: str) -> str:
     return str(uuid.uuid5(FSB_VOLUME_UUID_NS, f"{namespace}/{claim_name}"))
 
 
+def _normalize_abs_posix_path(raw_path: str) -> str:
+    normalized = posixpath.normpath(raw_path)
+    # POSIX preserves two leading slashes ("//foo"), which would bypass root "/"
+    # and reserved-prefix checks on Linux guest mounts.
+    if normalized.startswith("//"):
+        normalized = "/" + normalized.lstrip("/")
+    return normalized
+
+
 def coordinate_entrypoint_policy(
     base_policy: str,
     mount_paths: Iterable[str],
@@ -466,11 +475,11 @@ def coordinate_entrypoint_policy(
     raw_wd = (working_dir or "").strip()
     if not raw_wd or not raw_wd.startswith("/"):
         return "keep"
-    norm_wd = posixpath.normpath(raw_wd)
+    norm_wd = _normalize_abs_posix_path(raw_wd)
     for raw_mp in mount_paths:
-        if not raw_mp:
+        if not raw_mp or not raw_mp.startswith("/"):
             continue
-        norm_mp = posixpath.normpath(raw_mp)
+        norm_mp = _normalize_abs_posix_path(raw_mp)
         if (
             norm_mp == norm_wd
             or norm_wd.startswith(norm_mp.rstrip("/") + "/")
@@ -496,7 +505,7 @@ class _GroupedVolume:
 def _normalize_mount_path(raw_path: str) -> str:
     if not raw_path or not raw_path.startswith("/"):
         raise UnsupportedFieldError("volumes", f"mountPath {raw_path!r} must be an absolute path")
-    normalized = posixpath.normpath(raw_path)
+    normalized = _normalize_abs_posix_path(raw_path)
     if normalized == "/":
         raise UnsupportedFieldError("volumes", "mountPath '/' is not allowed")
     for prefix in FSB_RESERVED_MOUNT_PREFIXES:
@@ -595,6 +604,7 @@ def _map_volumes(
             code=SandboxErrorCodes.FSB_UNSUPPORTED,
         )
 
+    seen_volume_names: set[str] = set()
     seen_mount_paths: set[str] = set()
     grouped: dict[str, _GroupedVolume] = {}
     default_size_bytes: Optional[int] = None
@@ -614,6 +624,13 @@ def _map_volumes(
                 "volumes",
                 f"volume name {entry.name!r} must be a DNS label (max 63 chars)",
             )
+        if entry.name in seen_volume_names:
+            raise UnsupportedFieldError(
+                "volumes",
+                f"duplicate volume name {entry.name!r}; each volume must have a unique name",
+                code=SandboxErrorCodes.DUPLICATE_VOLUME_NAME,
+            )
+        seen_volume_names.add(entry.name)
         claim_name = pvc.claim_name
         if len(claim_name) > _MAX_LABEL_LENGTH or not re.fullmatch(_DNS_LABEL_PATTERN, claim_name):
             raise UnsupportedFieldError(

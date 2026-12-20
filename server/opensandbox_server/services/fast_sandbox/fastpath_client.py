@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 import inspect
 from pathlib import Path
@@ -970,12 +971,15 @@ def _extract_error_info(exc: grpc.RpcError) -> tuple[str, str]:
         entries = trailing_metadata()
     except Exception:
         return "", ""
-    if not isinstance(entries, (list, tuple)):
+    if isinstance(entries, (str, bytes, bytearray, dict)) or not isinstance(entries, Iterable):
         return "", ""
-    for key, value in entries:
+    for item in entries:
+        if not isinstance(item, tuple) or len(item) != 2:
+            continue
+        key, value = item
         if str(key).lower() != _GRPC_STATUS_DETAILS_KEY:
             continue
-        if isinstance(value, str):
+        if not isinstance(value, (bytes, bytearray, memoryview)):
             continue
         raw = bytes(value)
         try:
