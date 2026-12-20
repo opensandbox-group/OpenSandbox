@@ -114,7 +114,7 @@ KEY_VALUE = KeyValueType()
 def load_json_file(path: str, kind: str = "request file") -> object:
     """Load JSON from a file, with CLI-friendly errors naming ``kind``."""
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             return json.load(f)
     except json.JSONDecodeError as exc:
         raise click.ClickException(f"Invalid JSON in {kind} '{path}': {exc}") from exc
