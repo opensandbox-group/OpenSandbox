@@ -357,7 +357,7 @@ config := opensandbox.ConnectionConfig{
 
 SDK-created HTTP clients enforce NIST 2030 minimum certificate key lengths by default (override via `TransportConfig.AllowWeakServerCertKeyLengths`) and strip OpenSandbox authentication headers automatically on cross-origin redirects, including those for file downloads and SSE streams.
 
-`UploadFiles` never follows redirects and returns an error for every 3xx response. A redirect can turn the upload POST into a GET or require replaying a multipart stream that the SDK cannot resend. Following it could report success without writing the file. If your proxy redirects uploads, configure the SDK to use the final endpoint directly.
+`UploadFile` and `UploadFiles` reject **301, 302 and 303** because following them can turn the POST into a GET and report success without writing the files. For **307 and 308**, the SDK resends the multipart POST from each file’s original offset only if every reader supports seeking (`io.ReadSeeker`) and the redirect policy allows it. If any file is a one-shot stream, the upload fails without contacting the redirect target. For proxies that redirect uploads, use the final endpoint directly to avoid resending data or failing on non-seekable streams.
 
 ### Low-Level Protocol Clients
 

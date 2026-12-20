@@ -358,12 +358,13 @@ func (e *ExecdClient) UploadFile(ctx context.Context, file io.Reader, opts Uploa
 }
 
 // UploadFiles uploads one or more files to the sandbox in a single multipart request.
+// It can replay a POST on 307/308 only when every file is seekable.
 func (e *ExecdClient) UploadFiles(ctx context.Context, entries []UploadFileEntry) error {
-	req, bodyCloser, err := e.newUploadFilesRequest(ctx, entries)
+	req, err := e.newUploadFilesRequest(ctx, entries)
 	if err != nil {
 		return err
 	}
-	defer bodyCloser.Close()
+	defer req.Body.Close()
 
 	req.Header.Set("User-Agent", "OpenSandbox-Go-SDK/"+Version)
 	for k, v := range e.client.headers {
@@ -382,11 +383,19 @@ func (e *ExecdClient) UploadFiles(ctx context.Context, entries []UploadFileEntry
 	client := *e.client.transferHTTPClient()
 	checkRedirect := client.CheckRedirect // NewClient always installs protectedHeaderRedirectPolicy.
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if err := checkRedirect(req, via); err != nil {
-			return err
+		body := req.Body
+		err := checkRedirect(req, via)
+		// net/http otherwise tries to drain a redirect body that may never end.
+		_ = req.Response.Body.Close()
+		req.Response.Body = http.NoBody
+		if err == nil && (body == nil || req.Method != http.MethodPost || req.Body == nil) {
+			err = http.ErrUseLastResponse
 		}
-		// Redirects can turn the POST into a GET or require replaying the multipart stream.
-		return http.ErrUseLastResponse
+		if err != nil && body != nil {
+			// GetBody starts a new pipe before CheckRedirect runs.
+			_ = body.Close()
+		}
+		return err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -400,24 +409,75 @@ func (e *ExecdClient) UploadFiles(ctx context.Context, entries []UploadFileEntry
 	return nil
 }
 
-func (e *ExecdClient) newUploadFilesRequest(ctx context.Context, entries []UploadFileEntry) (*http.Request, io.Closer, error) {
+func (e *ExecdClient) newUploadFilesRequest(ctx context.Context, entries []UploadFileEntry) (*http.Request, error) {
 	if len(entries) == 0 {
-		return nil, nil, &InvalidArgumentError{Field: "entries", Message: "at least one file entry is required"}
+		return nil, &InvalidArgumentError{Field: "entries", Message: "at least one file entry is required"}
 	}
 	for i, entry := range entries {
 		if entry.File == nil {
-			return nil, nil, &InvalidArgumentError{Field: fmt.Sprintf("entries[%d].file", i), Message: "file reader is required"}
+			return nil, &InvalidArgumentError{Field: fmt.Sprintf("entries[%d].file", i), Message: "file reader is required"}
 		}
 		if entry.Options.Metadata.Path == "" {
-			return nil, nil, &InvalidArgumentError{Field: fmt.Sprintf("entries[%d].metadata.path", i), Message: "path is required"}
+			return nil, &InvalidArgumentError{Field: fmt.Sprintf("entries[%d].metadata.path", i), Message: "path is required"}
 		}
 	}
 
+	offsets := uploadOffsets(entries)
 	pr, pw := io.Pipe()
 	writer := multipart.NewWriter(pw)
-	contentType := writer.FormDataContentType()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.client.baseURL+"/files/upload", pr)
+	if err != nil {
+		return nil, fmt.Errorf("opensandbox: create request: %w", err)
+	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	done := streamUploadFiles(entries, pw, writer)
+	if offsets == nil {
+		return req, nil
+	}
+	req.GetBody = func() (io.ReadCloser, error) {
+		// An early redirect can arrive while the previous writer is still reading.
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		for i, entry := range entries {
+			if _, err := entry.File.(io.Seeker).Seek(offsets[i], io.SeekStart); err != nil {
+				return nil, fmt.Errorf("opensandbox: rewind upload entry %d: %w", i, err)
+			}
+		}
+		pr, pw := io.Pipe()
+		next := multipart.NewWriter(pw)
+		if err := next.SetBoundary(writer.Boundary()); err != nil {
+			return nil, err
+		}
+		done = streamUploadFiles(entries, pw, next)
+		return pr, nil
+	}
+	return req, nil
+}
 
+func uploadOffsets(entries []UploadFileEntry) []int64 {
+	offsets := make([]int64, len(entries))
+	for i, entry := range entries {
+		file, ok := entry.File.(io.Seeker)
+		if !ok {
+			return nil
+		}
+		offset, err := file.Seek(0, io.SeekCurrent)
+		if err != nil {
+			// Pipes can implement io.Seeker without supporting seeks.
+			return nil
+		}
+		offsets[i] = offset
+	}
+	return offsets
+}
+
+func streamUploadFiles(entries []UploadFileEntry, pw *io.PipeWriter, writer *multipart.Writer) <-chan struct{} {
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		for i, entry := range entries {
 			metaJSON, err := json.Marshal(entry.Options.Metadata)
 			if err != nil {
@@ -457,14 +517,7 @@ func (e *ExecdClient) newUploadFilesRequest(ctx context.Context, entries []Uploa
 		}
 		_ = pw.Close()
 	}()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.client.baseURL+"/files/upload", pr)
-	if err != nil {
-		_ = pr.Close()
-		return nil, nil, fmt.Errorf("opensandbox: create request: %w", err)
-	}
-	req.Header.Set("Content-Type", contentType)
-	return req, pr, nil
+	return done
 }
 
 // DownloadFileOptions configures line-based reading for DownloadFile.
