@@ -161,6 +161,7 @@ class Codes(Protocol):
         language: str | None = None,
         context: CodeContext | None = None,
         handlers: ExecutionHandlers | None = None,
+        cancel_on_disconnect: bool = False,
     ) -> Execution: ...
 
     async def run(

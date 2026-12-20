@@ -117,6 +117,7 @@ class CodesSync(Protocol):
         language: str | None = None,
         context: CodeContextSync | None = None,
         handlers: ExecutionHandlersSync | None = None,
+        cancel_on_disconnect: bool = False,
     ) -> Execution: ...
 
     def run(
