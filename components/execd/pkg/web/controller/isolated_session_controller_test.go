@@ -387,15 +387,10 @@ func TestBackgroundRun_HTTPFlow(t *testing.T) {
 	if !strings.Contains(logRecorder.Body.String(), "http-background") {
 		t.Errorf("log body = %q, want to contain http-background", logRecorder.Body.String())
 	}
+	require.Equal(t, "text/plain; charset=utf-8", logRecorder.Header().Get("Content-Type"))
 	cursorRaw := logRecorder.Header().Get("EXECD-ISOLATED-TAIL-CURSOR")
-	if cursorRaw == "" || cursorRaw == "0" {
-		t.Errorf("tail cursor header = %q, want > 0", cursorRaw)
-	}
+	require.Equal(t, strconv.Itoa(logRecorder.Body.Len()), cursorRaw)
 
-	cursor, err := strconv.ParseInt(cursorRaw, 10, 64)
-	if err != nil {
-		t.Fatalf("parse cursor %q: %v", cursorRaw, err)
-	}
 	incCtx, incRecorder := newTestContext(
 		http.MethodGet,
 		"/v1/isolated/session/"+sessionID+"/runs/"+startResp.RunID+"/logs?cursor="+cursorRaw,
@@ -409,7 +404,8 @@ func TestBackgroundRun_HTTPFlow(t *testing.T) {
 	if incRecorder.Code != http.StatusOK || incRecorder.Body.Len() != 0 {
 		t.Errorf("incremental logs = (code %d, body %q), want (200, empty)", incRecorder.Code, incRecorder.Body.String())
 	}
-	_ = cursor
+	require.Equal(t, "text/plain; charset=utf-8", incRecorder.Header().Get("Content-Type"))
+	require.Equal(t, cursorRaw, incRecorder.Header().Get("EXECD-ISOLATED-TAIL-CURSOR"))
 }
 
 func TestBackgroundRun_Endpoints404(t *testing.T) {
