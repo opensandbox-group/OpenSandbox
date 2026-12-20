@@ -1070,6 +1070,29 @@ def test_http_metadata_patch_rejects_keys_create_rejects(http_fsb, key):
     assert fake.last_update is None
 
 
+def test_http_metadata_patch_checks_keys_only(http_fsb):
+    client, fake, _ = http_fsb
+    sandbox_id = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python", "-m", "http.server"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+        },
+    ).json()["id"]
+
+    # An empty value is a valid label value, and a key is removed whatever its form.
+    patched = client.patch(
+        f"/v1/sandboxes/{sandbox_id}/metadata",
+        json={"team": "", "Team": None},
+    )
+
+    assert patched.status_code == 200
+    assert dict(fake.last_update.metadata_upsert) == {"team": ""}
+    assert list(fake.last_update.metadata_delete_keys) == ["Team"]
+
+
 @pytest.fixture
 def persisted_fsb(http_fsb):
     client, fake, service = http_fsb
