@@ -46,6 +46,9 @@ func TestMatchDomainAgreesWithEvaluator(t *testing.T) {
 		{"plain IP literal is still skipped", `{"defaultAction":"deny","egress":[{"action":"allow","target":"1.2.3.4"}]}`, "1.2.3.4.", "deny"},
 		{"numeric non-TLD domain with trailing dot", `{"defaultAction":"deny","egress":[{"action":"allow","target":"1.2.3.example.com."}]}`, "1.2.3.example.com", "allow"},
 		{"unmatched query falls to defaultAction", `{"defaultAction":"deny","egress":[{"action":"allow","target":"pypi.org."}]}`, "example.com", "deny"},
+		{"Unicode target, A-label query", `{"defaultAction":"deny","egress":[{"action":"allow","target":"bücher.example"}]}`, "xn--bcher-kva.example", "allow"},
+		{"A-label target, Unicode query", `{"defaultAction":"deny","egress":[{"action":"allow","target":"xn--bcher-kva.example"}]}`, "BÜCHER.example.", "allow"},
+		{"Unicode wildcard target, A-label query", `{"defaultAction":"allow","egress":[{"action":"deny","target":"*.bücher.example"}]}`, "api.xn--bcher-kva.example", "deny"},
 	}
 
 	for _, malformed := range []string{

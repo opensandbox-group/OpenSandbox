@@ -29,6 +29,7 @@ import (
 	"flag"
 	"fmt"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"net"
 	"net/http"
 	"net/netip"
@@ -202,13 +203,14 @@ func (p *NetworkPolicy) matchIP(ip netip.Addr) (string, string) {
 
 // matchDomain mirrors the sidecar's first-match semantics, falling back to
 // defaultAction. Valid IP and CIDR rules are skipped here (they are enforced
-// by matchIP and the nft sets), while domain patterns are normalized like the
-// evaluator's normalizeDomainPattern (lowercase, drop one trailing root dot).
+// by matchIP and the nft sets), while the query and domain patterns are
+// normalized like the evaluator's (lowercase, drop one trailing root dot,
+// Unicode labels to A-labels).
 func (p *NetworkPolicy) matchDomain(domain string) (string, string) {
 	if p == nil {
 		return "deny", "policy API unavailable"
 	}
-	domain = strings.ToLower(strings.TrimSuffix(domain, "."))
+	domain = policy.NormalizeDomainQuery(domain)
 	for _, r := range p.Egress {
 		target := strings.TrimSpace(r.Target)
 		if target == "" {
@@ -220,7 +222,7 @@ func (p *NetworkPolicy) matchDomain(domain string) (string, string) {
 		if _, err := netip.ParsePrefix(target); err == nil {
 			continue
 		}
-		pattern := strings.TrimSuffix(strings.ToLower(target), ".")
+		pattern := policy.CanonicalTargetKey(target)
 		if pattern == "" {
 			continue
 		}
