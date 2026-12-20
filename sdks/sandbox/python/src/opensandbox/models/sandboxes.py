@@ -57,7 +57,9 @@ class SandboxImageAuth(BaseModel):
     """
 
     username: str = Field(description="Registry username")
-    password: str = Field(description="Registry password or access token")
+    password: str = Field(
+        description="Registry password or access token", repr=False
+    )
 
     @field_validator("username")
     @classmethod
@@ -548,19 +550,24 @@ class CredentialSubstitution(BaseModel):
 class CredentialAuth(BaseModel):
     """Credential Vault auth rule: ``type`` selects one of the five static
     kinds; leaving it unset selects the typeless exchange form (OSEP-0025),
-    which sets only ``credential``."""
+    which sets ``credential`` and can opt into a body digest."""
 
     type: Literal["bearer", "basic", "apiKey", "customHeaders", "passthrough"] | None = (
         None
     )
     credential: str | None = None
+    body_digest: Literal["sha256"] | None = Field(default=None, alias="bodyDigest")
     name: str | None = None
     headers: list[CustomHeaderEntry] | None = None
     substitutions: list[CredentialSubstitution] | None = None
 
+    model_config = ConfigDict(populate_by_name=True)
+
     @model_validator(mode="after")
-    def typeless_form_must_only_carry_credential(self) -> "CredentialAuth":
+    def validate_auth_shape(self) -> "CredentialAuth":
         if self.type is not None:
+            if self.body_digest is not None:
+                raise ValueError("body_digest is only supported for typeless exchange auth")
             return self
         if not (self.credential or "").strip():
             raise ValueError(
@@ -613,11 +620,14 @@ class CredentialMetadata(BaseModel):
 
 class CredentialAuthMetadata(BaseModel):
     """Sanitized auth metadata: static kinds carry ``type`` (``name`` for
-    apiKey); the typeless form carries only ``credential``."""
+    apiKey); the typeless form can carry ``credential`` and ``body_digest``."""
 
     type: str | None = None
     name: str | None = None
     credential: str | None = None
+    body_digest: Literal["sha256"] | None = Field(default=None, alias="bodyDigest")
+
+    model_config = ConfigDict(populate_by_name=True)
 
 
 class CredentialBindingMetadata(BaseModel):
@@ -658,6 +668,18 @@ class CredentialMutationSet(BaseModel):
     replace: list[Credential | dict[str, object]] | None = None
     delete: list[str] | None = None
 
+    @field_validator("add", "replace", mode="after")
+    @classmethod
+    def _coerce_credentials(
+        cls, v: list[Credential | dict[str, object]] | None
+    ) -> list[Credential | dict[str, object]] | None:
+        if v is None:
+            return None
+        return [
+            item if isinstance(item, Credential) else Credential.model_validate(item)
+            for item in v
+        ]
+
 
 class CredentialBindingMutationSet(BaseModel):
     """Atomic binding mutation set for Credential Vault patch."""
@@ -665,6 +687,20 @@ class CredentialBindingMutationSet(BaseModel):
     add: list[CredentialBinding | dict[str, object]] | None = None
     replace: list[CredentialBinding | dict[str, object]] | None = None
     delete: list[str] | None = None
+
+    @field_validator("add", "replace", mode="after")
+    @classmethod
+    def _coerce_bindings(
+        cls, v: list[CredentialBinding | dict[str, object]] | None
+    ) -> list[CredentialBinding | dict[str, object]] | None:
+        if v is None:
+            return None
+        return [
+            item
+            if isinstance(item, CredentialBinding)
+            else CredentialBinding.model_validate(item)
+            for item in v
+        ]
 
 
 class CredentialVaultPatchRequest(BaseModel):
@@ -675,6 +711,24 @@ class CredentialVaultPatchRequest(BaseModel):
     bindings: CredentialBindingMutationSet | dict[str, object] | None = None
 
     model_config = ConfigDict(populate_by_name=True)
+
+    @field_validator("credentials", mode="after")
+    @classmethod
+    def _coerce_credential_mutations(
+        cls, v: CredentialMutationSet | dict[str, object] | None
+    ) -> CredentialMutationSet | None:
+        if v is None or isinstance(v, CredentialMutationSet):
+            return v
+        return CredentialMutationSet.model_validate(v)
+
+    @field_validator("bindings", mode="after")
+    @classmethod
+    def _coerce_binding_mutations(
+        cls, v: CredentialBindingMutationSet | dict[str, object] | None
+    ) -> CredentialBindingMutationSet | None:
+        if v is None or isinstance(v, CredentialBindingMutationSet):
+            return v
+        return CredentialBindingMutationSet.model_validate(v)
 
 
 
@@ -792,6 +846,7 @@ class OSSFS(BaseModel):
         default=None,
         alias="accessKeySecret",
         description="OSS access key secret for inline credentials mode.",
+        repr=False,
     )
     model_config = ConfigDict(populate_by_name=True)
 
@@ -1244,6 +1299,27 @@ class SandboxMetrics(BaseModel):
     )
     timestamp: int = Field(
         description="Timestamp of metric collection (Unix epoch milliseconds)"
+    )
+    cpu_nr_throttled: int | None = Field(
+        default=None, description="Sandbox base throttled periods since the allocation baseline"
+    )
+    cpu_throttled_usec: int | None = Field(
+        default=None, description="Sandbox base throttled time in microseconds since the allocation baseline"
+    )
+    workload_cpu_nr_throttled: int | None = Field(
+        default=None, description="Workload throttled periods since the allocation baseline"
+    )
+    workload_cpu_throttled_usec: int | None = Field(
+        default=None, description="Workload throttled time in microseconds since the allocation baseline"
+    )
+    cpu_some_pressure_avg10: float | None = Field(
+        default=None, description="Sandbox CPU some pressure avg10 percentage"
+    )
+    mem_full_pressure_avg10: float | None = Field(
+        default=None, description="Sandbox memory full pressure avg10 percentage"
+    )
+    io_full_pressure_avg10: float | None = Field(
+        default=None, description="Sandbox I/O full pressure avg10 percentage"
     )
 
     model_config = ConfigDict(populate_by_name=True)

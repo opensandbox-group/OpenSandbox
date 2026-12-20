@@ -150,6 +150,85 @@ func TestPersistRuntimeView_RejectsStaleLifecycleStatus(t *testing.T) {
 	}
 }
 
+func TestPatchBatchSandboxEndpoints(t *testing.T) {
+	testEnvironment := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		ErrorIfCRDPathMissing: true,
+		BinaryAssetsDirectory: getFirstFoundEnvTestBinaryDir(),
+	}
+	config, err := testEnvironment.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, testEnvironment.Stop()) })
+	c, err := client.New(config, client.Options{Scheme: testscheme})
+	require.NoError(t, err)
+	ctx := context.Background()
+	r := &BatchSandboxReconciler{Client: c, StatusRVExpectation: expectations.NewResourceVersionExpectation()}
+
+	t.Run("pending endpoints preserve the allocation status write", func(t *testing.T) {
+		bs := &sandboxv1alpha1.BatchSandbox{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "startup-", Namespace: "default"},
+			Spec:       sandboxv1alpha1.BatchSandboxSpec{Replicas: ptr.To(int32(1))},
+		}
+		require.NoError(t, c.Create(ctx, bs))
+		pod := &corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodPending}}
+		view := buildRuntimeView(bs, []*corev1.Pod{pod})
+		bs.Status = *view.status
+		require.NoError(t, c.Status().Update(ctx, bs))
+		require.Equal(t, sandboxv1alpha1.BatchSandboxPhasePending, bs.Status.Phase)
+		require.Zero(t, bs.Status.Allocated)
+
+		// The next reconcile sees the Pending status event before any endpoint write.
+		pending := bs.DeepCopy()
+		require.NoError(t, r.patchBatchSandboxEndpoints(ctx, bs, view.endpointIPs))
+		pod.Spec.NodeName = "node-1"
+		assigned := buildRuntimeView(pending, []*corev1.Pod{pod})
+		require.NoError(t, r.updateStatus(ctx, pending, assigned.status))
+
+		latest := &sandboxv1alpha1.BatchSandbox{}
+		key := client.ObjectKeyFromObject(bs)
+		require.NoError(t, c.Get(ctx, key, latest))
+		require.Equal(t, int32(1), latest.Status.Allocated)
+		require.NotContains(t, latest.Annotations, annotationSandboxEndpoints)
+
+		pod.Status.PodIP = "10.0.0.1"
+		addressed := buildRuntimeView(latest, []*corev1.Pod{pod})
+		require.NoError(t, r.patchBatchSandboxEndpoints(ctx, latest, addressed.endpointIPs))
+		require.NoError(t, c.Get(ctx, key, latest))
+		assert.Equal(t, `["10.0.0.1"]`, latest.Annotations[annotationSandboxEndpoints])
+	})
+
+	for _, tc := range []struct {
+		name     string
+		previous string
+		ips      []string
+		want     string
+	}{
+		{name: "no pods", ips: []string{}},
+		{name: "pending pod", ips: []string{""}},
+		{name: "all pods pending", ips: []string{"", ""}},
+		{name: "first address preserves indexes", ips: []string{"", "10.0.0.2", ""}, want: `["","10.0.0.2",""]`},
+		{name: "address lost", previous: `["10.0.0.1"]`, ips: []string{""}, want: `[""]`},
+		{name: "pods removed", previous: `["10.0.0.1"]`, ips: []string{}, want: `[]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bs := &sandboxv1alpha1.BatchSandbox{ObjectMeta: metav1.ObjectMeta{GenerateName: "sandbox-", Namespace: "default"}}
+			if tc.previous != "" {
+				bs.Annotations = map[string]string{annotationSandboxEndpoints: tc.previous}
+			}
+			require.NoError(t, c.Create(ctx, bs))
+			require.NoError(t, r.patchBatchSandboxEndpoints(ctx, bs, tc.ips))
+			var latest sandboxv1alpha1.BatchSandbox
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(bs), &latest))
+			if tc.want == "" {
+				assert.NotContains(t, latest.Annotations, annotationSandboxEndpoints)
+				assert.Equal(t, bs.ResourceVersion, latest.ResourceVersion)
+			} else {
+				assert.Equal(t, tc.want, latest.Annotations[annotationSandboxEndpoints])
+			}
+		})
+	}
+}
+
 func TestPersistRuntimeView_DeletingSandbox(t *testing.T) {
 	for _, withPod := range []bool{false, true} {
 		t.Run(map[bool]string{false: "pods-released", true: "pod-terminating"}[withPod], func(t *testing.T) {
@@ -246,6 +325,49 @@ func TestReconcileDeletingTaskSandbox(t *testing.T) {
 	bs.Finalizers = nil
 	require.NoError(t, apiClient.Update(ctx, bs))
 	require.True(t, apierrors.IsNotFound(apiClient.Get(ctx, key, bs)))
+}
+
+func TestRuntimePodFailureDetails(t *testing.T) {
+	for _, tc := range []struct {
+		name, podReason, containerReason, wantReason, wantDetail string
+		disruption                                               corev1.ConditionStatus
+	}{
+		{"node-pressure", "Evicted", "Error", "PodDisrupted", "Pod sandbox-0 container main exited with code 137 (Error); pod reason=Evicted; disruption=TerminationByKubelet", corev1.ConditionTrue},
+		{"node-shutdown", "Terminated", "Error", "PodDisrupted", "Pod sandbox-0 container main exited with code 137 (Error); pod reason=Terminated; disruption=TerminationByKubelet", corev1.ConditionTrue},
+		{"storage-limit", "Evicted", "Error", "ContainerFailed", "Pod sandbox-0 container main exited with code 137 (Error); pod reason=Evicted", ""},
+		{"oom", "", "OOMKilled", "ContainerFailed", "Pod sandbox-0 container main exited with code 137 (OOMKilled)", corev1.ConditionFalse},
+		{"pod-only", "Evicted", "", "PodDisrupted", "Pod sandbox-0 entered Failed phase (Evicted): node pressure; disruption=TerminationByKubelet", corev1.ConditionTrue},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "sandbox-0"},
+				Status:     corev1.PodStatus{Phase: corev1.PodFailed, Reason: tc.podReason},
+			}
+			if tc.containerReason != "" {
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{ExitCode: 137, Reason: tc.containerReason},
+				}}}
+			} else {
+				pod.Status.Message = "node pressure"
+			}
+			if tc.disruption != "" {
+				pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.DisruptionTarget, Status: tc.disruption, Reason: "TerminationByKubelet"}}
+			}
+			bs := &sandboxv1alpha1.BatchSandbox{Status: sandboxv1alpha1.BatchSandboxStatus{Phase: sandboxv1alpha1.BatchSandboxPhaseSucceed}}
+			view := buildRuntimeView(bs, []*corev1.Pod{pod})
+			require.Equal(t, sandboxv1alpha1.BatchSandboxPhaseFailed, view.status.Phase)
+			assert.True(t, hasTerminalPodFailureCondition(view.status.Conditions))
+			for _, condition := range view.status.Conditions {
+				if condition.Type == sandboxv1alpha1.BatchSandboxConditionPodFailed {
+					assert.Equal(t, sandboxv1alpha1.ConditionTrue, condition.Status)
+					assert.Equal(t, tc.wantReason, condition.Reason)
+					assert.Equal(t, "1/1 observed pods failed; primary reason="+tc.wantReason+"; sample pod=sandbox-0; sample detail="+tc.wantDetail, condition.Message)
+					return
+				}
+			}
+			t.Fatal("missing PodFailed condition")
+		})
+	}
 }
 
 func TestDeletingPodFailureAttribution(t *testing.T) {
@@ -382,6 +504,8 @@ func TestReconcileDeletingPod(t *testing.T) {
 			}
 			markFailed := func() {
 				pod.Status.Phase = corev1.PodFailed
+				pod.Status.Reason = "Evicted"
+				pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue, Reason: "TerminationByKubelet"}}
 				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", Image: "snapshot:test", ImageID: "snapshot:test",
 					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137, Reason: "Error"}},
 				}}
@@ -413,6 +537,13 @@ func TestReconcileDeletingPod(t *testing.T) {
 			if failureBeforeDeletion {
 				require.Equal(t, sandboxv1alpha1.BatchSandboxPhaseFailed, bs.Status.Phase)
 				require.True(t, hasTrueBatchSandboxCondition(bs.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionResumeFailed))
+				for _, condition := range bs.Status.Conditions {
+					if condition.Type == sandboxv1alpha1.BatchSandboxConditionPodFailed || condition.Type == sandboxv1alpha1.BatchSandboxConditionResumeFailed {
+						assert.Equal(t, "PodDisrupted", condition.Reason)
+						assert.Contains(t, condition.Message, "container main exited with code 137 (Error); pod reason=Evicted; disruption=TerminationByKubelet")
+					}
+				}
+				require.True(t, hasTrueBatchSandboxCondition(bs.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionPodFailed))
 				return
 			}
 			require.Equal(t, sandboxv1alpha1.BatchSandboxPhaseResuming, bs.Status.Phase)

@@ -233,6 +233,34 @@ data: {""type"":""stdout"",""text"":""line3""}
         events.Should().HaveCount(1);
     }
 
+    [Fact]
+    public async Task ParseJsonEventStreamAsync_WithMultiLineDataFrames_JoinsLinesWithNewline()
+    {
+        var sseContent = "event: stdout\n" +
+                         "data: {\n" +
+                         "data:   \"type\": \"stdout\",\n" +
+                         ": mid-event comment\n" +
+                         "data:   \"text\": \"multi-line\"\n" +
+                         "data: }\n\n" +
+                         "data: {\n" +
+                         "data:   \"type\": \"execution_complete\",\n" +
+                         "data:   \"execution_time\": 42\n" +
+                         "data: }";
+        var response = CreateMockResponse(HttpStatusCode.OK, sseContent);
+
+        var events = new List<ServerStreamEvent>();
+        await foreach (var ev in SseParser.ParseJsonEventStreamAsync<ServerStreamEvent>(response))
+        {
+            events.Add(ev);
+        }
+
+        events.Should().HaveCount(2);
+        events[0].Type.Should().Be("stdout");
+        events[0].Text.Should().Be("multi-line");
+        events[1].Type.Should().Be("execution_complete");
+        events[1].ExecutionTime.Should().Be(42);
+    }
+
     private static HttpResponseMessage CreateMockResponse(HttpStatusCode statusCode, string content)
     {
         return new HttpResponseMessage(statusCode)

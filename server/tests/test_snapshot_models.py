@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from datetime import datetime
 import json
+from datetime import datetime, timezone
 
 import pytest
 
@@ -44,7 +44,7 @@ def test_snapshot_record_defaults_are_runtime_agnostic() -> None:
 
 
 def test_snapshot_record_supports_ready_restore_config() -> None:
-    ready_at = datetime.utcnow()
+    ready_at = datetime.now(timezone.utc)
 
     record = SnapshotRecord(
         id="snap-002",
@@ -105,3 +105,29 @@ def test_snapshot_restore_config_roundtrips_recorded_limits() -> None:
     )
 
     assert SnapshotRestoreConfig.from_dict(config.to_dict()) == config
+
+
+def test_snapshot_restore_config_roundtrips_fsb_artifact_metadata() -> None:
+    config = SnapshotRestoreConfig(
+        image="osb-snap-11111111222243338444555555555555",
+        backend="fsb",
+        limits={"cpu": "500m", "memory": "2Gi"},
+        manifest_ref="s3://snapshots/manifests/snap-001.json",
+        artifact_digest="a" * 64,
+        fsb_snapshot_id="fsb-snap-uuid-001",
+        pool_ref="firecracker-pool",
+    )
+
+    serialized = config.to_dict()
+    assert serialized == {
+        "image": "osb-snap-11111111222243338444555555555555",
+        "backend": "fsb",
+        "limits": {"cpu": "500m", "memory": "2Gi"},
+        "runtime_envs": None,
+        "execd_auth_enabled": False,
+        "manifest_ref": "s3://snapshots/manifests/snap-001.json",
+        "artifact_digest": "a" * 64,
+        "fsb_snapshot_id": "fsb-snap-uuid-001",
+        "pool_ref": "firecracker-pool",
+    }
+    assert SnapshotRestoreConfig.from_dict(serialized) == config

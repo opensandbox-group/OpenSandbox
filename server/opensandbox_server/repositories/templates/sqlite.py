@@ -22,6 +22,8 @@ means re-creating templates, not losing running sandboxes.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,7 +52,7 @@ class SQLiteFastSandboxTemplateRepository:
         return self._db_path
 
     def create(self, record: FastSandboxTemplateRecord) -> FastSandboxTemplateRecord:
-        with self._connect() as conn:
+        with self._connection() as conn:
             conn.execute(
                 """
                 INSERT INTO templates (
@@ -64,7 +66,7 @@ class SQLiteFastSandboxTemplateRepository:
         return record
 
     def get(self, template_id: str, namespace: str) -> FastSandboxTemplateRecord | None:
-        with self._connect() as conn:
+        with self._connection() as conn:
             row = conn.execute(
                 self._select_sql() + " WHERE template_id = ? AND namespace = ?",
                 (template_id, namespace),
@@ -72,7 +74,7 @@ class SQLiteFastSandboxTemplateRepository:
         return self._row_to_record(row) if row is not None else None
 
     def get_by_crd_name(self, namespace: str, crd_name: str) -> FastSandboxTemplateRecord | None:
-        with self._connect() as conn:
+        with self._connection() as conn:
             row = conn.execute(
                 self._select_sql() + " WHERE namespace = ? AND crd_name = ?",
                 (namespace, crd_name),
@@ -83,19 +85,21 @@ class SQLiteFastSandboxTemplateRepository:
         clauses = ["namespace = ?"]
         params: list[object] = [query.namespace]
         if query.metadata:
-            # AND semantics over json_extract; correctness over index speed at
-            # the expected template-catalog scale. Keys are quoted inside the
-            # path so label keys containing dots or slashes (e.g.
-            # app.example.com/team) stay literal instead of nesting.
+            # AND semantics over json_each; correctness over index speed at
+            # the expected template-catalog scale. Keys are compared as plain
+            # values rather than built into a JSON path, so any key, including
+            # app.example.com/team or one with quotes, matches literally.
             for key, value in query.metadata.items():
-                clauses.append("json_extract(metadata_json, ?) = ?")
-                params.extend([f'$."{key}"', value])
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM json_each(metadata_json) WHERE key = ? AND value = ?)"
+                )
+                params.extend([key, value])
         where_clause = f"WHERE {' AND '.join(clauses)}"
         page = max(query.page, 1)
         page_size = max(query.page_size, 1)
         offset = (page - 1) * page_size
 
-        with self._connect() as conn:
+        with self._connection() as conn:
             total_items = conn.execute(
                 f"SELECT COUNT(*) FROM templates {where_clause}",
                 tuple(params),
@@ -112,7 +116,7 @@ class SQLiteFastSandboxTemplateRepository:
 
     def namespaces(self) -> list[str]:
         """Distinct namespaces that own template rows (watch reactor scope)."""
-        with self._connect() as conn:
+        with self._connection() as conn:
             rows = conn.execute(
                 "SELECT DISTINCT namespace FROM templates ORDER BY namespace"
             ).fetchall()
@@ -127,7 +131,7 @@ class SQLiteFastSandboxTemplateRepository:
         manifest_ref: str | None,
         message: str | None,
     ) -> bool:
-        with self._connect() as conn:
+        with self._connection() as conn:
             cursor = conn.execute(
                 """
                 UPDATE templates
@@ -146,7 +150,7 @@ class SQLiteFastSandboxTemplateRepository:
             return cursor.rowcount == 1
 
     def delete(self, template_id: str, namespace: str) -> None:
-        with self._connect() as conn:
+        with self._connection() as conn:
             conn.execute(
                 "DELETE FROM templates WHERE template_id = ? AND namespace = ?",
                 (template_id, namespace),
@@ -156,7 +160,7 @@ class SQLiteFastSandboxTemplateRepository:
         """SQLite connections are scoped to individual operations."""
 
     def _initialize_schema(self) -> None:
-        with self._connect() as conn:
+        with self._connection() as conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS templates (
@@ -193,6 +197,15 @@ class SQLiteFastSandboxTemplateRepository:
         conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
         conn.row_factory = sqlite3.Row
         return conn
+
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     @staticmethod
     def _select_sql() -> str:
@@ -242,15 +255,25 @@ class SQLiteFastSandboxTemplateRepository:
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 def _iso(value: datetime | None) -> str | None:
-    return value.isoformat() if value is not None else None
+    if value is None:
+        return None
+    utc_val = (
+        value.astimezone(timezone.utc)
+        if value.tzinfo is not None
+        else value.replace(tzinfo=timezone.utc)
+    )
+    return utc_val.isoformat(timespec="microseconds")
 
 
 def _parse(value: str | None) -> datetime | None:
-    return datetime.fromisoformat(value) if value is not None else None
+    if value is None:
+        return None
+    parsed = datetime.fromisoformat(value)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
 __all__ = [

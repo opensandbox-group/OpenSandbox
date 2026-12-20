@@ -25,7 +25,7 @@ import (
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
-func serveFilesystemIdentity(c *gin.Context, _, _ uint32) {
+func serveFilesystemIdentity(c *gin.Context, _, _ uint32, _ ...string) {
 	c.JSON(http.StatusNotImplemented, model.ErrorResponse{
 		Code: "FILESYSTEM_IDENTITY_UNAVAILABLE", Message: "filesystem execution identity requires Linux",
 	})

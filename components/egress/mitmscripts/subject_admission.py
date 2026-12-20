@@ -17,6 +17,7 @@ outside this index.
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 from contextlib import suppress
@@ -30,6 +31,7 @@ from tls_registry import (
 
 # Same cadence as the sidecar drain thread; the page size is the registry maximum.
 _DRAIN_INTERVAL_SECONDS = 0.5
+_CONNECTION_SAMPLE_SECONDS = 5
 _DRAIN_PAGE_LIMIT = 128
 # Lifecycle teardown waits at most this long for confirmed disconnects; the
 # Go lifecycle command deadline is 2s and includes the IPC round trip.
@@ -83,13 +85,16 @@ class SubjectRegistry(BoundConnectionRegistry):
         # an equal but distinct tuple must still take the validation path.
         return self._static_config.selectors
 
-    def publish_dispatch(self, snapshot):
+    def publish_dispatch(self, snapshot, view=None):
         revision = None if snapshot is None else snapshot.revision
         with self._lock:
             if self._closed or revision == self._dispatch_revision:
                 return
         # Compilation is on the install writer, before the short registry lock.
-        view = None if snapshot is None else compile_view(snapshot)
+        if view is None and snapshot is not None:
+            view = compile_view(snapshot)
+        elif view is not None and view.revision != revision:
+            raise ValueError("dispatch revision mismatch")
         with self._lock:
             # Compilation ran outside the lock; another writer or shutdown may
             # have published in the meantime. Keep the publication-time check.
@@ -128,11 +133,6 @@ class SubjectRegistry(BoundConnectionRegistry):
         # Never consult receiver installation state or source-IP pull caches.
         return self._dispatch_snapshot
 
-    def budget_observations(self):
-        with self._lock, self._accounting._lock:
-            return (("process", self._accounting.occupied, self._accounting.capacity),
-                    ("subject", len(self._entries), self._capacity))
-
 
 def admit_source(owner, address, sni, *, ech_hidden=False, destination_port=None):
     dispatch = owner.lookup_source(address)
@@ -167,6 +167,8 @@ class SubjectAdmissionRuntime:
         self._connections = {}
         self._tokens = {}
         self._clients = {}
+        self._by_source = {}
+        self._by_target = {}
         self._fenced = {}
         self._fence_all = 0
         self._changed = threading.Condition(self._lock)
@@ -190,9 +192,11 @@ class SubjectAdmissionRuntime:
                 # Lock-free index read under our lock: a lifecycle fence
                 # publishes the revoked index before it takes this lock.
                 dispatch = None if address is None else self.owner.lookup_source(address)
-                self._clients[id(client)] = _Member(
-                    client, address, None if dispatch is None else dispatch.target,
-                    None if dispatch is None else dispatch.registry)
+                member = _Member(client, address, None if dispatch is None else dispatch.target,
+                                 None if dispatch is None else dispatch.registry)
+                self._clients[id(client)] = member
+                self._by_source.setdefault(address, {})[id(client)] = member
+                self._by_target.setdefault(member.target, {})[id(client)] = member
         if rejected:
             # mitmproxy closes a client whose connect hook sets an error.
             client.error = "connection fenced"
@@ -280,6 +284,11 @@ class SubjectAdmissionRuntime:
             member = self._clients.get(id(client))
             if member is not None and member.client is client:
                 del self._clients[id(client)]
+                for index, key in ((self._by_source, member.address), (self._by_target, member.target)):
+                    members = index[key]
+                    del members[id(client)]
+                    if not members:
+                        del index[key]
                 self._changed.notify_all()
             item = self._connections.get(id(client))
             if item is None or item[2] is not client:
@@ -298,8 +307,15 @@ class SubjectAdmissionRuntime:
         Called by the owner under its operation lock after it revoked routing.
         """
         with self._lock:
-            members = tuple(member for member in self._clients.values()
-                            if everything or member.target in targets or member.address in addresses)
+            if everything:
+                members = tuple(self._clients.values())
+            else:
+                selected = {}
+                for target in targets:
+                    selected.update(self._by_target.get(target, ()))
+                for address in addresses:
+                    selected.update(self._by_source.get(address, ()))
+                members = tuple(selected.values())
             for member in members:
                 member.doomed = True
             for address in addresses:
@@ -320,7 +336,7 @@ class SubjectAdmissionRuntime:
     def live_members(self, addresses):
         """Live members on these sources, of any identity or none."""
         with self._lock:
-            return sum(member.address in addresses for member in self._clients.values())
+            return sum(len(self._by_source.get(address, ())) for address in set(addresses))
 
     def teardown(self, ticket, timeout=None):
         """Close exact members on the proxy loop; return (closed, remaining).
@@ -475,15 +491,20 @@ class SubjectAdmissionRuntime:
             thread.join(timeout=2)
 
     def _drain_loop(self):
+        next_sample = 0
         while not self._drain_stop.wait(_DRAIN_INTERVAL_SECONDS):
             try:
-                self.drain_sweep_once()
+                now = time.monotonic()
+                sample = now >= next_sample
+                if sample:
+                    next_sample = now + _CONNECTION_SAMPLE_SECONDS
+                self.drain_sweep_once(sample=sample)
             except Exception:  # noqa: BLE001 - diagnostics must never kill the loop
                 with suppress(Exception):
                     from mitmproxy import ctx
                     ctx.log.warn("credential proxy: subject drain error")
 
-    def drain_sweep_once(self):
+    def drain_sweep_once(self, *, sample=False):
         """Request closure of every held transport whose retirement expired.
 
         Only registries that still hold a runtime membership are inspected,
@@ -496,7 +517,10 @@ class SubjectAdmissionRuntime:
         with self._lock:
             registries = {id(item[0]): item[0] for item in self._connections.values()}
         attempts = 0
+        draining = 0
         for registry in registries.values():
+            if sample:
+                draining += registry.draining_connections()
             cursor = 0
             while True:
                 tokens = registry.expired_connections(after_serial=cursor, limit=_DRAIN_PAGE_LIMIT)
@@ -507,6 +531,12 @@ class SubjectAdmissionRuntime:
                         attempts += 1
                 if len(tokens) < _DRAIN_PAGE_LIMIT:
                     break
+        if sample:
+            # Slots may move between registries during the sweep. Anchor the
+            # approximate split to one authoritative process occupancy reading.
+            occupied = self.owner.occupied_tls_slots()
+            draining = min(draining, occupied)
+            logging.getLogger(__name__).warning("credential proxy: tls-connections-v1 %d %d", occupied - draining, draining)
         return attempts
 
     def _member_client(self, registry, token):

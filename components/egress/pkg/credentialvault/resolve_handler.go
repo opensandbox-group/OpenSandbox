@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,9 +34,10 @@ import (
 
 	slogger "github.com/alibaba/opensandbox/internal/logger"
 
+	"github.com/alibaba/opensandbox/egress/pkg/config"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
-	"github.com/alibaba/opensandbox/egress/pkg/telemetry"
+	"github.com/alibaba/opensandbox/egress/pkg/observability/telemetry"
 )
 
 // Addon → egress resolve RPC (OSEP-0025): the addon owns binding evaluation,
@@ -82,20 +82,99 @@ type ResolveHandler struct {
 	timeout   time.Duration
 	semaphore chan struct{}
 
+	sandboxLimit int
+	sandboxMu    sync.Mutex
+	sandboxSlots map[string]*sandboxResolveSlots
+
 	mu      sync.Mutex
 	clients map[string]ResolverClient
 }
 
+type sandboxResolveSlots struct {
+	semaphore chan struct{}
+	refs      int // both waiters and holders keep this entry alive
+}
+
 // NewResolveHandler builds the resolve endpoint around one access derivation.
 func NewResolveHandler(access ResolveAccessFunc) *ResolveHandler {
-	return &ResolveHandler{
+	return newResolveHandler(access, false)
+}
+
+// NewFastSandboxResolveHandler builds the shared endpoint with a derived per-sandbox limit.
+func NewFastSandboxResolveHandler(access ResolveAccessFunc) *ResolveHandler {
+	return newResolveHandler(access, true)
+}
+
+func newResolveHandler(access ResolveAccessFunc, fastSandbox bool) *ResolveHandler {
+	globalLimit := ResolverMaxConcurrencyFromEnv()
+	h := &ResolveHandler{
 		access:    access,
 		newClient: NewResolverClientFromEnv,
 		audit:     defaultResolveAudit,
 		timeout:   ResolverTimeoutFromEnv(),
-		semaphore: make(chan struct{}, ResolverMaxConcurrencyFromEnv()),
+		semaphore: make(chan struct{}, globalLimit),
 		clients:   make(map[string]ResolverClient),
 	}
+	if fastSandbox && globalLimit > 1 {
+		h.sandboxLimit = max(1, globalLimit/4)
+		h.sandboxSlots = make(map[string]*sandboxResolveSlots)
+	}
+	return h
+}
+
+// acquireResolve returns a release function when admitted, or nil on cancellation.
+func (h *ResolveHandler) acquireResolve(ctx context.Context, sandboxID string) func() {
+	var releaseSandbox func()
+	if h.sandboxLimit > 0 {
+		h.sandboxMu.Lock()
+		slots := h.sandboxSlots[sandboxID]
+		if slots == nil {
+			slots = &sandboxResolveSlots{semaphore: make(chan struct{}, h.sandboxLimit)}
+			h.sandboxSlots[sandboxID] = slots
+		}
+		slots.refs++
+		h.sandboxMu.Unlock()
+
+		unref := func() {
+			h.sandboxMu.Lock()
+			defer h.sandboxMu.Unlock()
+			slots.refs--
+			if slots.refs == 0 {
+				delete(h.sandboxSlots, sandboxID)
+			}
+		}
+		select {
+		case slots.semaphore <- struct{}{}:
+			releaseSandbox = func() {
+				<-slots.semaphore
+				unref()
+			}
+		case <-ctx.Done():
+			unref()
+			return nil
+		}
+	}
+
+	// A send can win the select even when the context is already canceled.
+	if ctx.Err() == nil {
+		select {
+		case h.semaphore <- struct{}{}:
+			if ctx.Err() == nil {
+				return func() {
+					<-h.semaphore
+					if releaseSandbox != nil {
+						releaseSandbox()
+					}
+				}
+			}
+			<-h.semaphore
+		case <-ctx.Done():
+		}
+	}
+	if releaseSandbox != nil {
+		releaseSandbox()
+	}
+	return nil
 }
 
 // ResolveAuditEvent is the R10 audit record: names, decision and target host
@@ -196,23 +275,30 @@ func (h *ResolveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	event.Credential = capture.Credential
+	frame, err = capture.requestFrame(frame)
+	if err != nil {
+		writeResolveError(w, http.StatusBadRequest, "request body digest required")
+		return
+	}
 
-	client, err := h.clientFor(capture.Endpoint)
+	client, cached, err := h.clientFor(capture.Endpoint)
 	if err != nil {
 		log.Warnf("credential resolver client unavailable: %v", err)
 		writeResolveError(w, http.StatusServiceUnavailable, "resolver unavailable")
 		return
 	}
+	if !cached {
+		defer closeIdleResolverClient(client)
+	}
 	resolveCtx, cancelResolve := context.WithTimeout(r.Context(), h.timeout)
 	defer cancelResolve()
-	select {
-	case h.semaphore <- struct{}{}:
-		defer func() { <-h.semaphore }()
-	case <-resolveCtx.Done():
+	release := h.acquireResolve(resolveCtx, access.SandboxID)
+	if release == nil {
 		outcome = telemetry.ResolutionOutcomeTimeout
 		writeResolveError(w, http.StatusGatewayTimeout, "resolver timeout")
 		return
 	}
+	defer release()
 	decision, err := client.Resolve(resolveCtx, ResolveInput{
 		Subject:     access.SandboxID,
 		Credential:  capture.Credential,
@@ -224,10 +310,8 @@ func (h *ResolveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			err = resolverErrorf(ResolverUnavailable, "empty decision")
 		}
-		status, reason, timedOut := resolveFailureResponse(err)
-		if timedOut {
-			outcome = telemetry.ResolutionOutcomeTimeout
-		}
+		status, reason, failOutcome := resolveFailureResponse(err)
+		outcome = failOutcome
 		writeResolveError(w, status, reason)
 		return
 	}
@@ -312,13 +396,28 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 		return
 	}
 	clients := make([]ResolverClient, len(group.Exchanges))
+	frames := make([]ResolveRequestFrame, len(group.Exchanges))
+	var uncachedClients []ResolverClient
+	defer func() {
+		for _, c := range uncachedClients {
+			closeIdleResolverClient(c)
+		}
+	}()
 	for i, capture := range group.Exchanges {
 		events[i].Credential = capture.Credential
-		client, clientErr := h.clientFor(capture.Endpoint)
+		frames[i], err = capture.requestFrame(frame)
+		if err != nil {
+			writeResolveError(w, http.StatusBadRequest, "request body digest required")
+			return
+		}
+		client, cached, clientErr := h.clientFor(capture.Endpoint)
 		if clientErr != nil {
 			log.Warnf("credential resolver client unavailable: %v", clientErr)
 			writeResolveError(w, http.StatusServiceUnavailable, "resolver unavailable")
 			return
+		}
+		if !cached {
+			uncachedClients = append(uncachedClients, client)
 		}
 		clients[i] = client
 	}
@@ -327,11 +426,23 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 		decision *ResolverDecision
 		status   int
 		reason   string
-		timedOut bool
+		outcome  string
 	}
 	results := make([]groupItemResult, len(group.Exchanges))
-	resolveCtx, cancelResolve := context.WithTimeout(r.Context(), h.timeout)
-	defer cancelResolve()
+	deadlineCtx, cancelDeadline := context.WithTimeout(r.Context(), h.timeout)
+	defer cancelDeadline()
+	resolveCtx, cancelGroup := context.WithCancelCause(deadlineCtx)
+	defer cancelGroup(nil)
+	groupFailure := errors.New("credential vault group resolution failed")
+	recordFailure := func(idx int, err error) {
+		if errors.Is(err, context.Canceled) && context.Cause(resolveCtx) == groupFailure {
+			// A sibling failed. Keep this binding's default denied audit and omit its error.
+			return
+		}
+		status, reason, failOutcome := resolveFailureResponse(err)
+		results[idx] = groupItemResult{status: status, reason: reason, outcome: failOutcome}
+		cancelGroup(groupFailure)
+	}
 
 	var wg sync.WaitGroup
 	for i, capture := range group.Exchanges {
@@ -339,37 +450,26 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 		go func(idx int, capItem ResolveCapture, bindingName string, client ResolverClient) {
 			defer wg.Done()
 			itemStart := time.Now()
-			select {
-			case h.semaphore <- struct{}{}:
-				defer func() { <-h.semaphore }()
-			case <-resolveCtx.Done():
+			release := h.acquireResolve(resolveCtx, access.SandboxID)
+			if release == nil {
 				durations[idx] = time.Since(itemStart)
-				results[idx] = groupItemResult{
-					status:   http.StatusGatewayTimeout,
-					reason:   "resolver timeout",
-					timedOut: true,
-				}
+				recordFailure(idx, &ResolverError{Kind: ResolverTimeout, err: resolveCtx.Err()})
 				return
 			}
+			defer release()
 			decision, resolveErr := client.Resolve(resolveCtx, ResolveInput{
 				Subject:     access.SandboxID,
 				Credential:  capItem.Credential,
 				Binding:     bindingName,
 				Destination: destination,
-				Request:     frame,
+				Request:     frames[idx],
 			})
 			durations[idx] = time.Since(itemStart)
 			if resolveErr != nil || decision == nil {
 				if resolveErr == nil {
 					resolveErr = resolverErrorf(ResolverUnavailable, "empty decision")
 				}
-				status, reason, timedOut := resolveFailureResponse(resolveErr)
-				results[idx] = groupItemResult{
-					status:   status,
-					reason:   reason,
-					timedOut: timedOut,
-				}
-				cancelResolve()
+				recordFailure(idx, resolveErr)
 				return
 			}
 			results[idx] = groupItemResult{decision: decision}
@@ -379,9 +479,9 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 
 	firstFailure := -1
 	for i, item := range results {
-		if item.decision == nil {
-			if item.timedOut {
-				events[i].Resolution = telemetry.ResolutionOutcomeTimeout
+		if item.status != 0 {
+			if item.outcome != "" {
+				events[i].Resolution = item.outcome
 			}
 			if firstFailure == -1 {
 				firstFailure = i
@@ -420,44 +520,59 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 }
 
 // maxCachedResolverClients bounds the never-evicted per-endpoint cache; past
-// the cap, clients are rebuilt per request (construction is parse-only). The
-// handler semaphore keeps the process-wide concurrency bound either way.
+// the cap, one-shot clients are built per request and close idle pooled
+// connections on return. The handler semaphore keeps the process-wide
+// concurrency bound either way.
 const maxCachedResolverClients = 64
 
+type idleConnCloser interface {
+	CloseIdleConnections()
+}
+
+func closeIdleResolverClient(client ResolverClient) {
+	if closer, ok := client.(idleConnCloser); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
 // clientFor caches one ResolverClient per endpoint; the env never changes.
-func (h *ResolveHandler) clientFor(endpoint string) (ResolverClient, error) {
+func (h *ResolveHandler) clientFor(endpoint string) (ResolverClient, bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if client, ok := h.clients[endpoint]; ok {
-		return client, nil
+		return client, true, nil
 	}
 	client, err := h.newClient(endpoint)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if len(h.clients) < maxCachedResolverClients {
 		h.clients[endpoint] = client
+		return client, true, nil
 	}
-	return client, nil
+	return client, false, nil
 }
 
-// resolveFailureResponse maps resolver error classes to contract statuses.
-func resolveFailureResponse(err error) (status int, reason string, timedOut bool) {
+// resolveFailureResponse maps resolver error classes to contract statuses and
+// closed-set telemetry outcomes.
+func resolveFailureResponse(err error) (status int, reason string, outcome string) {
 	var resolverErr *ResolverError
 	if !errors.As(err, &resolverErr) {
-		return http.StatusServiceUnavailable, "resolver unavailable", false
+		return http.StatusServiceUnavailable, "resolver unavailable", telemetry.ResolutionOutcomeDenied
 	}
 	switch resolverErr.Kind {
 	case ResolverTimeout:
-		return http.StatusGatewayTimeout, "resolver timeout", true
+		return http.StatusGatewayTimeout, "resolver timeout", telemetry.ResolutionOutcomeTimeout
+	case ResolverCallerAuthRejected:
+		return http.StatusServiceUnavailable, "resolver unavailable", telemetry.ResolutionOutcomeCallerAuthRejected
 	case ResolverDenied:
-		return http.StatusForbidden, "forbidden", false
+		return http.StatusForbidden, "forbidden", telemetry.ResolutionOutcomeDenied
 	case ResolverInvalidResponse:
-		return http.StatusBadRequest, "invalid resolver response", false
+		return http.StatusBadRequest, "invalid resolver response", telemetry.ResolutionOutcomeDenied
 	case ResolverInvalidRequest:
-		return http.StatusBadRequest, "malformed request", false
+		return http.StatusBadRequest, "malformed request", telemetry.ResolutionOutcomeDenied
 	default:
-		return http.StatusServiceUnavailable, "resolver unavailable", false
+		return http.StatusServiceUnavailable, "resolver unavailable", telemetry.ResolutionOutcomeDenied
 	}
 }
 
@@ -482,7 +597,8 @@ type resolveEndpointHTTPRequest struct {
 	Path        string
 	// Headers carries the forwarded request headers, lowercased and
 	// deduplicated at decode; nil (omitted) lands as an empty object.
-	Headers map[string]string
+	Headers    map[string]string
+	BodySHA256 string
 }
 
 // decodeResolveRequest strictly decodes the addon request: exact field sets,
@@ -544,7 +660,7 @@ func decodeResolveRequest(data []byte) (resolveEndpointRequest, error) {
 		return resolveEndpointRequest{}, err
 	}
 	for name := range requestFields {
-		if name != "scheme" && name != "host" && name != "port" && name != "method" && name != "path" && name != "headers" {
+		if name != "scheme" && name != "host" && name != "port" && name != "method" && name != "path" && name != "headers" && name != "bodySha256" {
 			return resolveEndpointRequest{}, errors.New("request carries an unknown field")
 		}
 	}
@@ -578,6 +694,13 @@ func decodeResolveRequest(data []byte) (resolveEndpointRequest, error) {
 		if document.Request.Headers, err = decodeResolveRequestHeaders(headersRaw); err != nil {
 			return resolveEndpointRequest{}, err
 		}
+	}
+	if _, ok := requestFields["bodySha256"]; ok {
+		digest, err := decodeStrictStringField(requestFields, "bodySha256")
+		if err != nil || !validBodySHA256(digest) {
+			return resolveEndpointRequest{}, errors.New("bodySha256 must be a lowercase SHA-256 hex digest")
+		}
+		document.Request.BodySHA256 = digest
 	}
 	return document, nil
 }
@@ -704,11 +827,11 @@ func buildResolveTarget(document resolveEndpointRequest) (ResolveDestination, Re
 	if port < 1 || port > 65535 {
 		return ResolveDestination{}, ResolveRequestFrame{}, badRequest
 	}
-	host, err := normalizeCredentialHost(strings.TrimSpace(document.Request.Host))
+	host, err := normalizeWireCredentialHost(strings.TrimSpace(document.Request.Host))
 	if err != nil {
 		return ResolveDestination{}, ResolveRequestFrame{}, badRequest
 	}
-	sni, err := normalizeCredentialHost(strings.TrimSpace(document.SNI))
+	sni, err := normalizeWireCredentialHost(strings.TrimSpace(document.SNI))
 	if err != nil {
 		return ResolveDestination{}, ResolveRequestFrame{}, badRequest
 	}
@@ -725,16 +848,19 @@ func buildResolveTarget(document resolveEndpointRequest) (ResolveDestination, Re
 	if headers == nil {
 		headers = map[string]string{}
 	}
-	return ResolveDestination{
-			Scheme:    scheme,
-			Authority: host + ":" + strconv.Itoa(port),
-			SNI:       sni,
-		}, ResolveRequestFrame{
-			Method:  method,
-			Host:    host,
-			Path:    path,
-			Headers: headers,
-		}, nil
+	destination := ResolveDestination{
+		Scheme:    scheme,
+		Authority: host + ":" + strconv.Itoa(port),
+		SNI:       sni,
+	}
+	frame := ResolveRequestFrame{
+		Method:     method,
+		Host:       host,
+		Path:       path,
+		Headers:    headers,
+		BodySHA256: document.Request.BodySHA256,
+	}
+	return destination, frame, nil
 }
 
 // resolveRequestError is a fixed-vocabulary request-shape failure.
@@ -835,6 +961,18 @@ type ResolveCapture struct {
 	Endpoint    string
 	Revision    int64
 	Fingerprint [sha256.Size]byte
+	BodyDigest  string
+}
+
+func (capture ResolveCapture) requestFrame(frame ResolveRequestFrame) (ResolveRequestFrame, error) {
+	if capture.BodyDigest == "sha256" {
+		if frame.BodySHA256 == "" {
+			return ResolveRequestFrame{}, errors.New("request body digest required")
+		}
+	} else {
+		frame.BodySHA256 = ""
+	}
+	return frame, nil
 }
 
 // CaptureResolve captures an exchange binding's resolve inputs; static
@@ -862,6 +1000,7 @@ func (v *Store) CaptureResolve(bindingName string) (ResolveCapture, error) {
 		Endpoint:    exchange.endpoint,
 		Revision:    v.revision,
 		Fingerprint: resolveFingerprint(binding, credential.raw),
+		BodyDigest:  binding.Auth.BodyDigest,
 	}, nil
 }
 
@@ -918,6 +1057,7 @@ func (v *Store) CaptureResolveGroup(exchangeBindings, siblingBindings []string) 
 			Endpoint:    exchange.endpoint,
 			Revision:    v.revision,
 			Fingerprint: resolveFingerprint(binding, credential.raw),
+			BodyDigest:  binding.Auth.BodyDigest,
 		})
 	}
 	siblings := make([][sha256.Size]byte, 0, len(siblingBindings))
@@ -998,20 +1138,29 @@ func resolveFingerprint(binding Binding, credentialRaw json.RawMessage) [sha256.
 	return [sha256.Size]byte(h.Sum(nil))
 }
 
-// ResolverConfigFromEnv derives the D13 capability gate from the operator
-// env: a malformed timeout value fails its flag closed, an absent value
-// keeps the default. The returned error is diagnostic only.
+// ResolverConfigFromEnv derives the exchange capability gate from the operator
+// env: timeout applies to all exchange endpoints, while the ES512 signing key
+// gates TCP (https:// and loopback http://) endpoints only.
 func ResolverConfigFromEnv() (ResolverConfig, error) {
-	config := ResolverConfig{TimeoutConfigured: true}
-	var diag error
-	if raw := strings.TrimSpace(os.Getenv(constants.EnvCredentialResolverTimeout)); raw != "" {
+	cfg := ResolverConfig{TimeoutConfigured: true}
+	var diags []string
+	if raw := config.EnvGet(constants.EnvCredentialResolverTimeout); raw != "" {
 		seconds, err := strconv.Atoi(raw)
 		if err != nil || seconds < 1 || seconds > 120 {
-			config.TimeoutConfigured = false
-			diag = fmt.Errorf("%s value is not an integer in [1,120]", constants.EnvCredentialResolverTimeout)
+			cfg.TimeoutConfigured = false
+			diags = append(diags, fmt.Sprintf("%s value is not an integer in [1,120]", constants.EnvCredentialResolverTimeout))
 		}
 	}
-	return config, diag
+	mgr, err := processDefaultCredentialProvider.managerForEnv()
+	if err != nil {
+		diags = append(diags, err.Error())
+	} else if mgr != nil {
+		cfg.SigningKeyReady = true
+	}
+	if len(diags) > 0 {
+		return cfg, errors.New(strings.Join(diags, "; "))
+	}
+	return cfg, nil
 }
 
 // NewSubjectStore creates a per-subject store (fast-sandbox) with the D13

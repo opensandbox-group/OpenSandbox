@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from docker.errors import DockerException
 from fastapi import HTTPException, status
@@ -35,25 +35,30 @@ _STABLE_EVENT_LINE_LIMIT = 50
 
 def _container_lifecycle_state(container: Any) -> tuple[str, str, str]:
     """Classify container inspect data without looking up its image."""
-    state = container.attrs.get("State", {})
-    status_value = (state.get("Status") or container.status or "").lower()
-    if state.get("Running", False) and not state.get("Paused", False):
-        return "Running", "CONTAINER_RUNNING", "Sandbox container is running."
+    state = (getattr(container, "attrs", None) or {}).get("State", {})
+    status_value = (state.get("Status") or getattr(container, "status", None) or "").lower()
     if state.get("Paused", False):
         return "Paused", "CONTAINER_PAUSED", "Sandbox container is paused."
     if state.get("Restarting", False):
         return "Running", "CONTAINER_RESTARTING", "Sandbox container is restarting."
+    if state.get("Running", False):
+        return "Running", "CONTAINER_RUNNING", "Sandbox container is running."
     if status_value in {"created", "starting"}:
         return "Pending", "CONTAINER_STARTING", "Sandbox container is starting."
     if status_value in {"exited", "dead"}:
         exit_code = state.get("ExitCode")
         if exit_code == 0:
             return "Terminated", "CONTAINER_EXITED", "Sandbox container exited successfully."
-        return "Failed", "CONTAINER_EXITED_ERROR", f"Sandbox container exited with code {exit_code}."
+        # Docker sets OOMKilled when any process in the container was killed for memory;
+        # 137 (SIGKILL) says the main process was. Same wording as the Kubernetes controller.
+        oom = " (OOMKilled)" if exit_code == 137 and state.get("OOMKilled") else ""
+        return "Failed", "CONTAINER_EXITED_ERROR", f"Sandbox container exited with code {exit_code}{oom}."
     return "Unknown", "CONTAINER_STATE_UNKNOWN", f"Sandbox container is in state '{status_value or 'unknown'}'."
 
 
 class DockerDiagnosticsMixin:
+    if TYPE_CHECKING:
+        def _get_container_by_sandbox_id(self, sandbox_id: str) -> Any: ...
 
 
     def get_sandbox_diagnostic_context(self, sandbox_id: str) -> DiagnosticContext:

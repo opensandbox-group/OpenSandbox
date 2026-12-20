@@ -73,6 +73,16 @@ var (
 		Version:  "v1alpha1",
 		Resource: "sandboxsnapshots",
 	}
+	SandboxPoolGVRV1Alpha2 = schema.GroupVersionResource{
+		Group:    FastSandboxCRDGroup,
+		Version:  "v1alpha2",
+		Resource: "sandboxpools",
+	}
+	SandboxPoolGVRV1Alpha1 = schema.GroupVersionResource{
+		Group:    FastSandboxCRDGroup,
+		Version:  "v1alpha1",
+		Resource: "sandboxpools",
+	}
 )
 
 // HTTPDoer abstracts http.Client for unit testing Prometheus and HTTP probes.
@@ -108,8 +118,8 @@ func ConfigFromProfile(prof *profile.BenchmarkProfile) Config {
 	if prof.Environment.BenchNamespace != "" {
 		cfg.BenchNamespace = prof.Environment.BenchNamespace
 	}
-	if prof.Stack.FastSandbox.Runtime.OCI.PoolLow > 0 {
-		cfg.PoolLow = prof.Stack.FastSandbox.Runtime.OCI.PoolLow
+	if prof.Stack.FastSandbox.Runtime.OverlayBD.PoolLow > 0 {
+		cfg.PoolLow = prof.Stack.FastSandbox.Runtime.OverlayBD.PoolLow
 	}
 	return cfg
 }

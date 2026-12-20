@@ -22,7 +22,7 @@ from both API schemas and runtime-specific objects.
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, fields
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
@@ -36,6 +36,23 @@ class SnapshotState(str, Enum):
     DELETING = "Deleting"
     READY = "Ready"
     FAILED = "Failed"
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotCreateSource:
+    """Source identity and image captured for replaying a snapshot submission."""
+
+    uid: str
+    image: str
+
+
+_OPTIONAL_RESTORE_CONFIG_FIELDS = (
+    "create_source",
+    "manifest_ref",
+    "artifact_digest",
+    "fsb_snapshot_id",
+    "pool_ref",
+)
 
 
 @dataclass(slots=True)
@@ -56,13 +73,30 @@ class SnapshotRestoreConfig:
     # None denotes legacy/unknown configuration; {} is a captured empty env.
     runtime_envs: dict[str, str] | None = None
     execd_auth_enabled: bool = False
+    # Persisted alongside captured source metadata while a submission can replay.
+    create_source: SnapshotCreateSource | None = None
+    # Published runtime manifest URI (immutable oci://...@sha256:... or native s3://...).
+    manifest_ref: str | None = None
+    # Hex-encoded sha256 digest of the published snapshot manifest document.
+    artifact_digest: str | None = None
+    # Fastlet-assigned snapshot pair ID (prefix of <id>_rootfs / <id>_snapfiles).
+    fsb_snapshot_id: str | None = None
+    # Source SandboxPool name owning the snapshot's registry credential scope.
+    pool_ref: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        values = asdict(self)
+        for key in _OPTIONAL_RESTORE_CONFIG_FIELDS:
+            if values.get(key) is None:
+                del values[key]
+        return values
 
     @classmethod
     def from_dict(cls, values: Mapping[str, Any]) -> "SnapshotRestoreConfig":
-        return cls(**{item.name: values[item.name] for item in fields(cls) if item.name in values})
+        config = {item.name: values[item.name] for item in fields(cls) if item.name in values}
+        if (source := config.get("create_source")) is not None:
+            config["create_source"] = SnapshotCreateSource(uid=source["uid"], image=source["image"])
+        return cls(**config)
 
 
 @dataclass(slots=True)
@@ -96,11 +130,12 @@ class SnapshotRecord:
     status: SnapshotStatusRecord = field(
         default_factory=lambda: SnapshotStatusRecord(state=SnapshotState.CREATING)
     )
-    created_at: datetime = field(default_factory=datetime.utcnow)
-    updated_at: datetime = field(default_factory=datetime.utcnow)
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 __all__ = [
+    "SnapshotCreateSource",
     "SnapshotState",
     "SnapshotRestoreConfig",
     "SnapshotStatusRecord",

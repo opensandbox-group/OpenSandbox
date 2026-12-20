@@ -117,6 +117,7 @@ cleanup() {
   [ -n "${RESOLVER_PID}" ] && kill "${RESOLVER_PID}" 2>/dev/null
   [ -n "${RESOLVER_HTTPS_PID}" ] && kill "${RESOLVER_HTTPS_PID}" 2>/dev/null
   rm -f /tmp/osb-t7-resolver.sock /tmp/osb-t7-resolver.log /tmp/osb-t7-resolver-https.log 2>/dev/null
+  rm -rf /tmp/osb-t7-signing 2>/dev/null
   nft delete table inet opensandbox-fast-sandbox 2>/dev/null
 }
 trap cleanup EXIT
@@ -305,15 +306,20 @@ start_egress() {
   local doh_blocklist="${EGRESS_DOH_BLOCKLIST-203.0.113.1}"
   local mitm="${EGRESS_MITM-}"
   local expect_down="${EXPECT_MITM_DOWN-}"
+  local ssl_insecure="${EGRESS_SSL_INSECURE-true}"
   local mitm_env=()
   if [ "${mitm}" = "1" ]; then
-    # ssl_insecure: the ext upstream serves a self-signed cert (curl -k on
-    # the client side skips its own validation; the trust stack itself is a
-    # fast-sandbox CA delivery, issue #19)
+    # Non-vault intercept-all tests exercise ssl_insecure compatibility, while
+    # Credential Vault tests (Tests 14-15) pass EGRESS_SSL_INSECURE=false and
+    # verify the ext upstream against its fixture CA via UPSTREAM_EXTRA_CA.
     mitm_env=(
       OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=true
-      OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE=true
     )
+    if [ "${ssl_insecure}" = "true" ]; then
+      mitm_env+=(OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE=true)
+    else
+      mitm_env+=(OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_EXTRA_CA="${SSL_DIR}/cert.pem")
+    fi
     if [ -n "${CA_SEED_DIR}" ]; then
       mitm_env+=(OPENSANDBOX_EGRESS_MITM_CA_SEED_DIR="${CA_SEED_DIR}")
     fi
@@ -325,13 +331,14 @@ start_egress() {
   if [ -n "${upstream}" ]; then
     upstream_env=(OPENSANDBOX_EGRESS_UPSTREAM_PROXY="${upstream}")
   fi
-  # Optional resolver CA honored by the Go TLS stack via SSL_CERT_FILE.
-  # CAVEAT: SSL_CERT_FILE replaces the process's whole trust pool — fine in
-  # this harness, NOT production guidance (T8 operator docs). Caller auth
-  # (D5) is deferred: no auth env exists.
+  # Optional resolver CA honored by the Go TLS stack via SSL_CERT_FILE, plus
+  # optional ES512 caller-auth signing key directory (signing.key + kid) for TCP resolvers.
   local resolver_env=()
   if [ -n "${EGRESS_RESOLVER_CA_FILE-}" ]; then
     resolver_env+=(SSL_CERT_FILE="${EGRESS_RESOLVER_CA_FILE}")
+  fi
+  if [ -n "${EGRESS_RESOLVER_SIGNING_KEY_DIR-}" ]; then
+    resolver_env+=(OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR="${EGRESS_RESOLVER_SIGNING_KEY_DIR}")
   fi
   # env(1) is required: words produced by "${mitm_env[@]}" expansion are NOT
   # treated as environment assignments by bash (they'd be executed as commands).
@@ -434,10 +441,13 @@ ip addr add 10.99.0.1/24 dev veth-ext-p
 ip -n osb-ext route add default via 10.99.0.1
 
 info "Starting helper servers"
-# Self-signed cert for the ext HTTPS :443 echo (TLS interception smoke).
+# Self-signed cert for the ext HTTPS :443 echo (TLS interception + upstream CA verification smoke).
 SSL_DIR="$(mktemp -d -t fast-sandbox-ssl.XXXXXX)"
+chmod 0755 "${SSL_DIR}"
 openssl req -x509 -newkey rsa:2048 -nodes -keyout "${SSL_DIR}/key.pem" \
-  -out "${SSL_DIR}/cert.pem" -days 1 -subj "/CN=ext.test" >/dev/null 2>&1
+  -out "${SSL_DIR}/cert.pem" -days 1 -subj "/CN=ext.test" \
+  -addext "subjectAltName=DNS:ext.test,DNS:alt.test,DNS:api.test,IP:10.99.0.2" >/dev/null 2>&1
+chmod 0644 "${SSL_DIR}/cert.pem"
 python3 "${SCRIPT_DIR}/fast_sandbox_upstream.py" dns >/dev/null 2>&1 &
 UPSTREAM_PID=$!
 EXT_SSL_CERT="${SSL_DIR}/cert.pem" EXT_SSL_KEY="${SSL_DIR}/key.pem" \
@@ -1009,7 +1019,7 @@ else
   kill "${EGRESS_PID}" 2>/dev/null
   wait "${EGRESS_PID}" 2>/dev/null || true
   EGRESS_PID=""
-  EGRESS_MITM=1 start_egress
+  EGRESS_SSL_INSECURE=false EGRESS_MITM=1 start_egress
   bind_and_ready a 10.10.0.5 13 runtime-a-2 att-a-2 "${VAULT_POLICY_A}"
   relay_put_policy a "${VAULT_POLICY_A}"
   wait_for 15 "per-subject DNAT (vault preamble)" bash -c "nft list table inet opensandbox_gateway_mitm 2>/dev/null | grep -q '10.10.0.5 :'"
@@ -1116,7 +1126,7 @@ else
   kill "${EGRESS_PID}" 2>/dev/null
   wait "${EGRESS_PID}" 2>/dev/null || true
   EGRESS_PID=""
-  EGRESS_MITM=1 start_egress
+  EGRESS_SSL_INSECURE=false EGRESS_MITM=1 start_egress
   code="$(vault_relay a GET)"
   [ "${code}" = "404" ] || fail "unregistered subject must 404 before the replay, got ${code}"
   bind_and_ready a 10.10.0.5 14 runtime-a-2 att-a-2 "${VAULT_POLICY_A}"
@@ -1167,7 +1177,7 @@ else
   kill "${EGRESS_PID}" 2>/dev/null
   wait "${EGRESS_PID}" 2>/dev/null || true
   EGRESS_PID=""
-  EGRESS_MITM=1 start_egress
+  EGRESS_SSL_INSECURE=false EGRESS_MITM=1 start_egress
   bind_and_ready a 10.10.0.5 15 runtime-a-2 att-a-2 "${VAULT_POLICY_A}"
   wait_for 15 "DNAT rebuilt after purge restart" bash -c "nft list table inet opensandbox_gateway_mitm 2>/dev/null | grep -q '10.10.0.5 :'"
   code="$(vault_relay a GET)"
@@ -1336,8 +1346,17 @@ else
   kill "${EGRESS_PID}" 2>/dev/null
   wait "${EGRESS_PID}" 2>/dev/null || true
   EGRESS_PID=""
+  SIGNING_DIR="/tmp/osb-t7-signing"
+  rm -rf "${SIGNING_DIR}"
+  mkdir -p "${SIGNING_DIR}"
+  chmod 0700 "${SIGNING_DIR}"
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-521 -out "${SIGNING_DIR}/signing.key" >/dev/null 2>&1
+  chmod 0400 "${SIGNING_DIR}/signing.key"
+  printf '%s\n' "pool.smoke.v1" > "${SIGNING_DIR}/kid"
+  chmod 0400 "${SIGNING_DIR}/kid"
   EGRESS_RESOLVER_CA_FILE="${SCRIPT_DIR}/resolver/fixtures/test-localhost-cert.pem" \
-  EGRESS_MITM=1 start_egress
+  EGRESS_RESOLVER_SIGNING_KEY_DIR="${SIGNING_DIR}" \
+  EGRESS_SSL_INSECURE=false EGRESS_MITM=1 start_egress
 
   set_binding_named a "${FSB_NAME}" 10.10.0.5 17 runtime-a-2 att-a "${VAULT_POLICY_A}"
   lifecycle_hook a runtime-a-2 att-a sandbox.runtime-ready

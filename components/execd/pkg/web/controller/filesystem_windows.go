@@ -26,8 +26,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/sys/windows"
 
 	"github.com/alibaba/opensandbox/execd/pkg/util/glob"
 	"github.com/alibaba/opensandbox/execd/pkg/util/pathutil"
@@ -49,6 +51,8 @@ func (c *FilesystemController) handleFileError(err error) {
 			model.ErrorCodeFileNotFound,
 			fmt.Sprintf("file not found. %v", err),
 		)
+	} else if errors.Is(err, errDestinationExists) {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
 	} else {
 		c.RespondError(
 			http.StatusInternalServerError,
@@ -82,6 +86,14 @@ func (c *FilesystemController) RemoveFiles() {
 	paths := c.ctx.QueryArray("path")
 	for _, filePath := range paths {
 		if err := DeleteFile(filePath); err != nil {
+			if errors.Is(err, errPathIsDirectory) {
+				c.RespondError(
+					http.StatusBadRequest,
+					model.ErrorCodeInvalidRequest,
+					fmt.Sprintf("%v; use DELETE /directories to remove a directory", err),
+				)
+				return
+			}
 			c.RespondError(
 				http.StatusInternalServerError,
 				model.ErrorCodeRuntimeError,
@@ -183,6 +195,16 @@ func (c *FilesystemController) RemoveDirs() {
 			c.handleFileError(err)
 			return
 		}
+		// Stat follows a symbolic link, so a link to a directory is still
+		// accepted; RemoveAll then removes only the link.
+		if info, err := os.Stat(resolvedDir); err == nil && !info.IsDir() {
+			c.RespondError(
+				http.StatusBadRequest,
+				model.ErrorCodeInvalidRequest,
+				fmt.Sprintf("path is not a directory: %s; use DELETE /files to remove a file", dir),
+			)
+			return
+		}
 		if err := os.RemoveAll(resolvedDir); err != nil {
 			c.RespondError(
 				http.StatusInternalServerError,
@@ -257,7 +279,7 @@ func (c *FilesystemController) ListDirectory() {
 		return
 	}
 
-	entries, err := listDirectoryEntries(path, depth)
+	entries, err := listDirectoryEntries(path, depth, os.ReadDir)
 	if err != nil {
 		c.RespondError(
 			http.StatusInternalServerError,
@@ -270,7 +292,12 @@ func (c *FilesystemController) ListDirectory() {
 	c.RespondSuccess(entries)
 }
 
-func listDirectoryEntries(root string, maxDepth int) ([]model.FileInfo, error) {
+// listDirectoryEntries lists root and, to maxDepth levels, its subdirectories,
+// reading each directory with readDir. The listing is not a snapshot: an entry
+// removed while it is listed, a subdirectory included, is left out, as search
+// leaves out a matched entry that disappeared, and so is a subdirectory
+// replaced by a file before it is read. Any other error fails it.
+func listDirectoryEntries(root string, maxDepth int, readDir func(string) ([]os.DirEntry, error)) ([]model.FileInfo, error) {
 	entries := make([]model.FileInfo, 0, 16)
 	if maxDepth == 0 {
 		return entries, nil
@@ -278,7 +305,15 @@ func listDirectoryEntries(root string, maxDepth int) ([]model.FileInfo, error) {
 
 	var walk func(string, int) error
 	walk = func(dir string, currentDepth int) error {
-		dirEntries, err := os.ReadDir(dir)
+		dirEntries, err := readDir(dir)
+		// A subdirectory removed, or replaced by a file, since its parent
+		// was read is left out. os.ReadDir reports a file as ENOTDIR;
+		// ERROR_DIRECTORY is Windows' own error for a directory name that
+		// does not name one.
+		if currentDepth > 0 && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) ||
+			errors.Is(err, windows.ERROR_DIRECTORY)) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -289,6 +324,9 @@ func listDirectoryEntries(root string, maxDepth int) ([]model.FileInfo, error) {
 			}
 			entryPath := filepath.Join(dir, entry.Name())
 			info, err := entry.Info()
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
 			if err != nil {
 				return err
 			}
@@ -419,6 +457,11 @@ func (c *FilesystemController) ReplaceContent() {
 		return
 	}
 
+	if err := validateReplaceItems(request); err != nil {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
+		return
+	}
+
 	var results map[string]model.ReplaceFileContentResult
 	if verbose {
 		results = make(map[string]model.ReplaceFileContentResult)
@@ -436,8 +479,14 @@ func (c *FilesystemController) ReplaceContent() {
 			return
 		}
 
-		if _, err = os.Stat(file); err != nil {
+		info, err := os.Stat(file)
+		if err != nil {
 			c.handleFileError(err)
+			return
+		}
+		if !info.Mode().IsRegular() {
+			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
+				fmt.Sprintf("path is not a regular file: %s", file))
 			return
 		}
 
@@ -453,11 +502,6 @@ func (c *FilesystemController) ReplaceContent() {
 			return
 		}
 		mode := fileInfo.Mode()
-
-		if item.Old == "" {
-			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, "old content must not be empty")
-			return
-		}
 
 		contentStr := string(content)
 		newContent := strings.ReplaceAll(contentStr, item.Old, item.New)

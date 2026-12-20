@@ -186,6 +186,8 @@ export interface paths {
          * @description Executes a shell command in an existing bash session and streams the output in real-time via SSE
          *     (Server-Sent Events). The session must have been created by create_session. Supports
          *     optional working directory override and timeout (milliseconds).
+         *     If the session's working directory no longer exists, the run fails without
+         *     running the command; pass `cwd` to continue in another directory.
          *     The run streams a single merged `stdout` event stream (session stderr is merged into it).
          *     Stdout event text preserves the original line endings (`\n`, `\r`, or `\r\n`). Concatenate
          *     text from the stdout events to recover the run's output; blank lines appear as events
@@ -249,6 +251,8 @@ export interface paths {
          * Interrupt command execution
          * @description Interrupts the currently running command execution in the specified context.
          *     This sends a signal to terminate the execution process and releases associated resources.
+         *     For a shell session created with `POST /session`, only the running command is
+         *     stopped; the session stays open. Use `DELETE /session/{sessionId}` to end it.
          */
         delete: operations["interruptCommand"];
         options?: never;
@@ -364,7 +368,7 @@ export interface paths {
          * Change file permissions
          * @description Changes permissions (mode), owner, and group for one or multiple files.
          *     Accepts a map of file paths to permission settings including octal mode,
-         *     owner username, and group name.
+         *     owner and group names, or decimal UID/GID strings on Unix.
          */
         post: operations["chmodFiles"];
         delete?: never;
@@ -515,6 +519,10 @@ export interface paths {
          *     directory. Descendants reported via `depth>1` follow their parent in
          *     the same lexical order, so a depth-2 listing yields stable, predictable
          *     output for file-browser style clients.
+         *
+         *     The listing is not a snapshot: an entry removed while the directory is
+         *     listed, a subdirectory included, is left out instead of failing the
+         *     request.
          */
         get: operations["listDirectory"];
         put?: never;
@@ -545,8 +553,47 @@ export interface paths {
          * Delete directories
          * @description Recursively deletes one or multiple directories and all their contents.
          *     Similar to rm -rf. Use with caution as this operation cannot be undone.
+         *     Only removes directories, not files. Use RemoveFiles for file removal.
          */
         delete: operations["removeDirs"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/files/watch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Watch a directory for changes
+         * @description Streams the changes under a directory as they happen: entries created,
+         *     written, removed, renamed, or having their metadata changed. The path is
+         *     checked as `/directories/list` checks it, so a path that is missing, not
+         *     a directory, or a symbolic link fails with a JSON error before the
+         *     stream starts.
+         *
+         *     The first event is `init`, sent once the watch is live. Change events
+         *     follow, with a `ping` every 3 seconds. `overflow` means events were
+         *     lost; clients rescan what they care about. The stream ends after the
+         *     `remove` or `rename` of the watched directory itself, or with an
+         *     `error` event when the watch cannot go on: the directory became
+         *     unavailable or unreadable, a limit was reached, execd is shutting
+         *     down, or `POST /internal/init` moved the sandbox to another allocation
+         *     or rotated its access token.
+         *
+         *     A `write` can arrive while the writer is still writing, `chmod` covers
+         *     any metadata change, and the same `create` may be reported twice for an
+         *     entry found in a directory that was just created. Clients must ignore
+         *     event types and fields they do not know. Requires Linux.
+         */
+        get: operations["watchFiles"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -623,7 +670,7 @@ export interface paths {
          * Change file permissions
          * @description Changes permissions (mode), owner, and group for one or multiple files.
          *     Accepts a map of file paths to permission settings including octal mode,
-         *     owner username, and group name.
+         *     owner and group names, or decimal UID/GID strings on Unix.
          */
         post: operations["identityChmodFiles"];
         delete?: never;
@@ -775,6 +822,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/filesystem/{uid}/{gid}/files/watch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Linux UID performing the operation, separate from target-file ownership. */
+                uid: components["parameters"]["FilesystemUid"];
+                /** @description Primary Linux GID performing the operation. */
+                gid: components["parameters"]["FilesystemGid"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Watch a directory for changes
+         * @description Streams the changes under a directory as `GET /files/watch` does, with
+         *     the watch running as the selected UID/GID, so a directory that identity
+         *     cannot read cannot be watched. A watched directory whose permissions
+         *     change so that the identity can no longer read it is dropped with an
+         *     `overflow` event, or ends the stream with an `error` event if it is the
+         *     watched directory itself.
+         *
+         *     The stream counts against the same stream limit as `GET /files/watch`.
+         *     For the limit on watched directories across all streams, a recursive
+         *     watch counts as the whole per-stream directory limit and a watch of the
+         *     directory alone as one. The stream ends without an `error` event when
+         *     execd shuts down or `POST /internal/init` moves the sandbox to another
+         *     allocation or rotates its access token.
+         */
+        get: operations["identityWatchFiles"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/filesystem/{uid}/{gid}/directories/list": {
         parameters: {
             query?: never;
@@ -804,6 +888,10 @@ export interface paths {
          *     directory. Descendants reported via `depth>1` follow their parent in
          *     the same lexical order, so a depth-2 listing yields stable, predictable
          *     output for file-browser style clients.
+         *
+         *     The listing is not a snapshot: an entry removed while the directory is
+         *     listed, a subdirectory included, is left out instead of failing the
+         *     request.
          */
         get: operations["identityListDirectory"];
         put?: never;
@@ -855,9 +943,9 @@ export interface paths {
         };
         /**
          * Get system metrics
-         * @description Retrieves current system resource metrics including CPU usage percentage,
-         *     CPU core count, total memory, used memory, and timestamp. Provides a snapshot
-         *     of system resource utilization at the time of request.
+         * @description Returns the latest collected snapshot of system resource metrics, including
+         *     CPU usage percentage, CPU core count, total memory, and used memory. The
+         *     timestamp records when the snapshot was collected.
          */
         get: operations["getMetrics"];
         put?: never;
@@ -1032,40 +1120,6 @@ export interface paths {
         get: operations["getIsolatedRunLogs"];
         put?: never;
         post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/isolated/session/{sessionId}/diff": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Download upper directory diff (stub) */
-        get: operations["isolatedSessionDiff"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/isolated/session/{sessionId}/commit": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Commit upper changes to workspace (stub) */
-        post: operations["isolatedSessionCommit"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1483,6 +1537,48 @@ export interface components {
                 exit_code?: number;
             };
         };
+        /** @description One event of a filesystem watch stream */
+        FilesystemWatchEvent: {
+            /**
+             * @description `rename` with `new_path` is a move within the watched tree; without
+             *     it, a move out of the tree. A move into the tree is a `create`.
+             *     `ping` events have the fields of `ServerStreamEvent`.
+             * @example create
+             * @enum {string}
+             */
+            type: "init" | "create" | "write" | "remove" | "rename" | "chmod" | "overflow" | "error" | "ping";
+            /**
+             * @description Absolute path of the entry, or of the watched directory on `init`
+             * @example /workspace/project/out.txt
+             */
+            path?: string;
+            /**
+             * @description Destination of a `rename` within the watched tree
+             * @example /workspace/project/renamed.txt
+             */
+            new_path?: string;
+            /**
+             * @description Whether the entry is a directory, on change events
+             * @example false
+             */
+            is_dir?: boolean;
+            /**
+             * @description Whether subdirectories are watched, on `init`
+             * @example true
+             */
+            recursive?: boolean;
+            /**
+             * @description Why the stream ended, on `error`
+             * @example watch: watched directory is no longer available
+             */
+            error?: string;
+            /**
+             * Format: int64
+             * @description When execd read the event (Unix milliseconds)
+             * @example 1700000000000
+             */
+            timestamp: number;
+        };
         /** @description File metadata including path and permissions */
         FileInfo: {
             /**
@@ -1515,12 +1611,12 @@ export interface components {
              */
             created_at: string;
             /**
-             * @description File owner username
+             * @description File owner name, or a decimal UID string if unmapped on Unix
              * @example admin
              */
             owner: string;
             /**
-             * @description File group name
+             * @description File group name, or a decimal GID string if unmapped on Unix
              * @example admin
              */
             group: string;
@@ -1533,12 +1629,12 @@ export interface components {
         /** @description File ownership and mode settings */
         Permission: {
             /**
-             * @description Owner username
+             * @description Owner name or decimal UID string on ordinary Unix filesystem routes
              * @example root
              */
             owner?: string;
             /**
-             * @description Group name
+             * @description Group name or decimal GID string on ordinary Unix filesystem routes
              * @example root
              */
             group?: string;
@@ -1557,12 +1653,12 @@ export interface components {
              */
             path?: string;
             /**
-             * @description File owner
+             * @description File owner name or decimal UID string on ordinary Unix filesystem routes
              * @example admin
              */
             owner?: string;
             /**
-             * @description File group
+             * @description File group name or decimal GID string on ordinary Unix filesystem routes
              * @example admin
              */
             group?: string;
@@ -1606,7 +1702,13 @@ export interface components {
              */
             replacedCount: number;
         };
-        /** @description System resource usage metrics */
+        /**
+         * @description System resource usage metrics. Optional CPU throttling counters are relative to
+         *     the first valid reading for the current sandbox allocation. Unavailable counters
+         *     are omitted. Workload counters require a configured and active workload CPU quota.
+         *     Optional pressure values are kernel avg10 percentages from the dedicated sandbox
+         *     base cgroup (Linux cgroup v2 only, before runtime binding).
+         */
         Metrics: {
             /**
              * Format: float
@@ -1620,6 +1722,41 @@ export interface components {
              * @example 45.5
              */
             cpu_used_pct: number;
+            /**
+             * Format: int64
+             * @description Number of periods throttled by the sandbox base CPU quota.
+             */
+            cpu_nr_throttled?: number;
+            /**
+             * Format: int64
+             * @description Time throttled by the sandbox base CPU quota, in microseconds.
+             */
+            cpu_throttled_usec?: number;
+            /**
+             * Format: int64
+             * @description Number of periods throttled by the workload CPU quota (cgroup v2 only).
+             */
+            workload_cpu_nr_throttled?: number;
+            /**
+             * Format: int64
+             * @description Time throttled by the workload CPU quota, in microseconds (cgroup v2 only).
+             */
+            workload_cpu_throttled_usec?: number;
+            /**
+             * Format: double
+             * @description Sandbox CPU some pressure avg10 percentage.
+             */
+            cpu_some_pressure_avg10?: number;
+            /**
+             * Format: double
+             * @description Sandbox memory full pressure avg10 percentage.
+             */
+            mem_full_pressure_avg10?: number;
+            /**
+             * Format: double
+             * @description Sandbox I/O full pressure avg10 percentage.
+             */
+            io_full_pressure_avg10?: number;
             /**
              * Format: float
              * @description Total memory in MiB
@@ -1683,7 +1820,7 @@ export interface components {
             /** @enum {string} */
             mode?: "rw" | "overlay" | "ro";
         };
-        /** @description One overlay mount inside the isolated namespace. `mode=overlay` mounts a copy-on-write view: with `persist=true` (default) writes land in a host upper directory tracked and usage-accounted by execd (the substrate for the diff/commit endpoints); with `persist=false` the upper is an ephemeral tmpfs whose writes are discarded when the session ends. `rw` and `ro` bind the host path directly; `persist` applies to overlay mode only and must be omitted for them (execd rejects the request otherwise). Overlay mode is one-directional for the session files API: while the session runs, files-API writes land in the host upper directory and are not visible to runs inside the namespace (the kernel caches overlayfs directory entries at mount time), while the run-to-files direction works; use `rw` or `binds` for bidirectional file exchange. */
+        /** @description One overlay mount inside the isolated namespace. `mode=overlay` mounts a copy-on-write view: with `persist=true` (default) writes land in a host upper directory tracked and usage-accounted by execd (observable through the session files API and able to host background-run logs); with `persist=false` the upper is an ephemeral tmpfs whose writes are discarded when the session ends. `rw` and `ro` bind the host path directly; `persist` applies to overlay mode only and must be omitted for them (execd rejects the request otherwise). Overlay mode is one-directional for the session files API: while the session runs, files-API writes land in the host upper directory and are not visible to runs inside the namespace (the kernel caches overlayfs directory entries at mount time), while the run-to-files direction works; use `rw` or `binds` for bidirectional file exchange. */
         IsolatedOverlaySpec: {
             /**
              * @description Mount destination inside the namespace (absolute).
@@ -1869,8 +2006,6 @@ export interface components {
             setpriv_net_available?: boolean;
             /** @description Whether sessions using uid_mode userns can also create the private network namespace required by share_net=false. */
             userns_net_available?: boolean;
-            commit_supported?: boolean;
-            diff_supported?: boolean;
             /** @description execd init-mode and workload-hardening state (OSEP-0018): whether execd is the sandbox init and which of its controls are in effect. Not an isolation capability; reported here so operators see enforcement state in one place. */
             hardening?: {
                 /**
@@ -1888,6 +2023,8 @@ export interface components {
                 landlock?: components["schemas"]["HardeningLayerState"];
                 /** @description eBPF exec/connect/privilege observation. */
                 ebpf?: components["schemas"]["HardeningLayerState"];
+                /** @description Cgroup v2 system/workload QoS isolation (OSEP-0031 Phase 2). */
+                cgroup_qos?: components["schemas"]["HardeningLayerState"];
             };
         };
         /** @description Whether one hardening layer is actually enforced. state is "active" | "disabled" (not configured) | "degraded" (configured but a prerequisite is missing) | "unsupported" (kernel/build cannot provide it). message gives the concrete reason whenever state is not active. */
@@ -1954,6 +2091,12 @@ export interface components {
         };
     };
     parameters: {
+        /** @description Return the full file if the supplied validator does not match; applies to byte downloads only. */
+        DownloadIfRange: string;
+        /** @description Return 304 when the file has not changed since this HTTP date; applies to byte downloads only. */
+        DownloadIfModifiedSince: string;
+        /** @description Return 412 when the file changed since this HTTP date; applies to byte downloads only. */
+        DownloadIfUnmodifiedSince: string;
         /** @description Linux UID performing the operation, separate from target-file ownership. */
         FilesystemUid: number;
         /** @description Primary Linux GID performing the operation. */
@@ -2141,6 +2284,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
             500: components["responses"]["InternalServerError"];
         };
     };
@@ -2228,6 +2372,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
             500: components["responses"]["InternalServerError"];
         };
     };
@@ -2261,7 +2406,19 @@ export interface operations {
     runCommand: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /**
+                 * @description Optional end-to-end request id. When present, execd exports it as the
+                 *     `SANDBOX_REQUEST_ID` environment variable for the command and its descendant
+                 *     processes; on POSIX shells (shell-mode commands) it is also included in the
+                 *     launched shell's argv so process-level audit can correlate executions to the
+                 *     calling request, while on Windows it propagates via the environment only.
+                 *     Ids longer than 128 characters or containing characters outside
+                 *     `[A-Za-z0-9._-]` are dropped (no propagation, no error); absent headers leave
+                 *     the command byte-for-byte unchanged.
+                 */
+                "X-Request-Id"?: string;
+            };
             path?: never;
             cookie?: never;
         };
@@ -2437,6 +2594,7 @@ export interface operations {
                 };
                 content?: never;
             };
+            400: components["responses"]["BadRequest"];
             500: components["responses"]["InternalServerError"];
         };
     };
@@ -2663,6 +2821,12 @@ export interface operations {
                  * @example bytes=0-1023
                  */
                 Range?: string;
+                /** @description Return the full file if the supplied validator does not match; applies to byte downloads only. */
+                "If-Range"?: components["parameters"]["DownloadIfRange"];
+                /** @description Return 304 when the file has not changed since this HTTP date; applies to byte downloads only. */
+                "If-Modified-Since"?: components["parameters"]["DownloadIfModifiedSince"];
+                /** @description Return 412 when the file changed since this HTTP date; applies to byte downloads only. */
+                "If-Unmodified-Since"?: components["parameters"]["DownloadIfUnmodifiedSince"];
             };
             path?: never;
             cookie?: never;
@@ -2699,8 +2863,22 @@ export interface operations {
                     "application/octet-stream": string;
                 };
             };
+            /** @description File has not changed since the supplied conditional date. */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             400: components["responses"]["BadRequest"];
             404: components["responses"]["NotFound"];
+            /** @description Download precondition failed. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Requested range not satisfiable */
             416: {
                 headers: {
@@ -2835,7 +3013,73 @@ export interface operations {
                 };
                 content?: never;
             };
+            400: components["responses"]["BadRequest"];
             500: components["responses"]["InternalServerError"];
+        };
+    };
+    watchFiles: {
+        parameters: {
+            query: {
+                /**
+                 * @description Directory to watch
+                 * @example /workspace/project
+                 */
+                path: string;
+                /** @description Also watch the directories below `path`. Symbolic links are not followed. */
+                recursive?: boolean;
+                /**
+                 * @description Comma-separated kinds of change to deliver; all of them by default.
+                 *     `init`, `ping`, `overflow`, `error` and the event that ends the
+                 *     stream are always delivered.
+                 * @example create,write
+                 */
+                events?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Stream of filesystem watch events */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": components["schemas"]["FilesystemWatchEvent"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            /** @description Too many watch streams are open. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            500: components["responses"]["InternalServerError"];
+            /** @description Filesystem watch is disabled or requires Linux. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The limit on watched directories, or the kernel's, was reached. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     identityGetFilesInfo: {
@@ -3250,6 +3494,12 @@ export interface operations {
                  * @example bytes=0-1023
                  */
                 Range?: string;
+                /** @description Return the full file if the supplied validator does not match; applies to byte downloads only. */
+                "If-Range"?: components["parameters"]["DownloadIfRange"];
+                /** @description Return 304 when the file has not changed since this HTTP date; applies to byte downloads only. */
+                "If-Modified-Since"?: components["parameters"]["DownloadIfModifiedSince"];
+                /** @description Return 412 when the file changed since this HTTP date; applies to byte downloads only. */
+                "If-Unmodified-Since"?: components["parameters"]["DownloadIfUnmodifiedSince"];
             };
             path: {
                 /** @description Linux UID performing the operation, separate from target-file ownership. */
@@ -3291,8 +3541,22 @@ export interface operations {
                     "application/octet-stream": string;
                 };
             };
+            /** @description File has not changed since the supplied conditional date. */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             400: components["responses"]["BadRequest"];
             404: components["responses"]["NotFound"];
+            /** @description Download precondition failed. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Requested range not satisfiable */
             416: {
                 headers: {
@@ -3311,6 +3575,72 @@ export interface operations {
                 content?: never;
             };
             /** @description The requested identity could not be established or the worker failed; no fallback to Execd identity occurs. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    identityWatchFiles: {
+        parameters: {
+            query: {
+                /**
+                 * @description Directory to watch
+                 * @example /workspace/project
+                 */
+                path: string;
+                /** @description Also watch the directories below `path`. Symbolic links are not followed. */
+                recursive?: boolean;
+                /**
+                 * @description Comma-separated kinds of change to deliver; all of them by default.
+                 *     `init`, `ping`, `overflow`, `error` and the event that ends the
+                 *     stream are always delivered.
+                 * @example create,write
+                 */
+                events?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Linux UID performing the operation, separate from target-file ownership. */
+                uid: components["parameters"]["FilesystemUid"];
+                /** @description Primary Linux GID performing the operation. */
+                gid: components["parameters"]["FilesystemGid"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Stream of filesystem watch events */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": components["schemas"]["FilesystemWatchEvent"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            /** @description Too many watch streams are open. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            500: components["responses"]["InternalServerError"];
+            /** @description Filesystem watch is disabled, or filesystem execution identity or filesystem watch requires Linux. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The limit on watched directories, or the kernel's, was reached; or the requested identity could not be established or the worker failed, with no fallback to Execd identity. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -3767,34 +4097,6 @@ export interface operations {
             503: components["responses"]["ServiceUnavailable"];
         };
     };
-    isolatedSessionDiff: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                sessionId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            503: components["responses"]["ServiceUnavailable"];
-        };
-    };
-    isolatedSessionCommit: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                sessionId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            503: components["responses"]["ServiceUnavailable"];
-        };
-    };
     isolatedGetFilesInfo: {
         parameters: {
             query: {
@@ -3836,6 +4138,12 @@ export interface operations {
             header?: {
                 /** @description HTTP Range header for partial content requests. Mutually exclusive with offset/limit. */
                 Range?: string;
+                /** @description Return the full file if the supplied validator does not match; applies to byte downloads only. */
+                "If-Range"?: components["parameters"]["DownloadIfRange"];
+                /** @description Return 304 when the file has not changed since this HTTP date; applies to byte downloads only. */
+                "If-Modified-Since"?: components["parameters"]["DownloadIfModifiedSince"];
+                /** @description Return 412 when the file changed since this HTTP date; applies to byte downloads only. */
+                "If-Unmodified-Since"?: components["parameters"]["DownloadIfUnmodifiedSince"];
             };
             path: {
                 sessionId: string;
@@ -3863,7 +4171,30 @@ export interface operations {
                     "application/octet-stream": string;
                 };
             };
+            /** @description File has not changed since the supplied conditional date. */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             404: components["responses"]["NotFound"];
+            /** @description Download precondition failed. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Requested range not satisfiable */
+            416: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             503: components["responses"]["ServiceUnavailable"];
         };
     };
@@ -3897,6 +4228,7 @@ export interface operations {
                 };
                 content?: never;
             };
+            400: components["responses"]["BadRequest"];
             503: components["responses"]["ServiceUnavailable"];
         };
     };
@@ -4007,6 +4339,7 @@ export interface operations {
                     };
                 };
             };
+            400: components["responses"]["BadRequest"];
             503: components["responses"]["ServiceUnavailable"];
         };
     };
@@ -4036,6 +4369,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
             503: components["responses"]["ServiceUnavailable"];
         };
     };

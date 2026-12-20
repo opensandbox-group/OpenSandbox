@@ -47,7 +47,7 @@ tags:
   - name: Snapshots
     description: Create, list, and delete persistent sandbox snapshots
   - name: Templates
-    description: Fsb golden-image template management (runtime.type=fsb only)
+    description: Fast-sandbox golden-image template management (Kubernetes runtime with FastPath)
   - name: Metrics
     description: Best-effort SDK telemetry ingestion for server-side aggregation
 paths:
@@ -149,6 +149,8 @@ paths:
         → relay PUT carrying the read revision) — a concurrent writer wins
         and the stale merge is a 409. Other backends proxy the sandbox-side
         egress service.
+      parameters:
+        - $ref: '#/components/parameters/DropEstablished'
       requestBody:
         required: true
         content:
@@ -179,6 +181,14 @@ paths:
           $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '501':
+          description: |
+            `dropEstablished=true` was requested but the egress sidecar cannot
+            honor it. The policy was not changed.
+          content:
+            text/plain:
+              schema:
+                type: string
         '503':
           description: FastPath or policy state is temporarily unavailable.
           content:
@@ -194,6 +204,8 @@ paths:
         entries. Matching is by exact target string; unknown targets are
         silently ignored (idempotent). The current defaultAction is
         preserved. Other backends proxy the sandbox-side egress service.
+      parameters:
+        - $ref: '#/components/parameters/DropEstablished'
       requestBody:
         required: true
         content:
@@ -224,6 +236,14 @@ paths:
           $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '501':
+          description: |
+            `dropEstablished=true` was requested but the egress sidecar cannot
+            honor it. The policy was not changed.
+          content:
+            text/plain:
+              schema:
+                type: string
         '503':
           description: FastPath or policy state is temporarily unavailable.
           content:
@@ -311,6 +331,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
         '503':
@@ -390,6 +412,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
         '503':
@@ -425,6 +449,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
         '503':
@@ -465,6 +491,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
         '503':
@@ -500,6 +528,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
         '503':
@@ -541,6 +571,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
         '503':
@@ -588,6 +620,59 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/InternalServerError'
+  /credential-vault/jwks/{kid}:
+    get:
+      tags: [ Credential Vault ]
+      security: []
+      operationId: getEgressSigningJwk
+      summary: Publish one credential-vault resolver caller-authentication public key
+      description: |
+        Credential-vault resolver caller authentication (OSEP-0025): TCP
+        credential resolvers verify the `OpenSandbox-Egress-Credential` ES512
+        JWT offline against the EC P-521 public key identified by `kid`.
+
+        The endpoint is public by design — it serves public keys only (RFC 7517
+        `{"keys": [<JWK>]}`) and requires no API key. Request rate limiting is
+        handled by the trusted ingress/API gateway. `kid` follows either the
+        Sidecar format (`sbx.<scope>.<sandboxId>.<incarnation>`) or the Fast
+        Sandbox pool format (`pool.<pool>.<version>`). Off-grammar or traversal
+        paths do not qualify for the unauthenticated exemption (returning 401
+        when API-key auth is enabled, or 404 when auth is disabled); valid
+        unknown kids resolve via O(1) scoped/indexed lookup and answer 404.
+      parameters:
+        - name: kid
+          in: path
+          required: true
+          description: Platform key identifier, e.g. `pool.pool-a.v2` or `sbx.default.550e8400-e29b-41d4-a716-446655440000.a1b2c3d4e5f6`.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: RFC 7517 JWK Set containing the single EC P-521 public key for this kid
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EgressSigningJwks'
+              example:
+                keys:
+                  - kty: EC
+                    crv: P-521
+                    x: AekpBQ8ST8a8VcfVOTNl353vSrDCLLJXmPk06wTjxrrj3DvVNcC4wB1mY0b7gS9q-d-3h5X9-l4W2Z9c8H7k6J5M
+                    y: ADSmRA43Z1DSNx_RvcLI87cdL07l6jQyyBXMoxVg_l2Th-x3S1WDhjDly79ajL4Kkd0AZMaNrhB2-0B8L7M6K5N4
+                    kid: pool.pool-a.v2
+                    alg: ES512
+                    use: sig
+        '401':
+          description: Unauthorized — off-grammar or malformed `kid` path is not exempt from API-key authentication
+        '404':
+          description: Unknown or off-grammar kid
+        '501':
+          description: JWKS publication is not configured on this server (no egress configuration)
+        '503':
+          description: Transient backend failure; retry later
   /sandboxes:
     get:
       tags: [ Sandboxes ]
@@ -610,8 +695,8 @@ paths:
         - name: metadata
           in: query
           description: |
-            Arbitrary metadata key-value pairs for filtering，keys and values must be url encoded
-            Example: To filter by `project=Apollo` and `note=Demo Test`: `?metadata=project%3DApollo%26note%3DDemo%252520Test`
+            Arbitrary metadata key-value pairs for filtering, keys and values must be url encoded
+            Example: To filter by `project=Apollo` and `team=ml`: `?metadata=project%3DApollo%26team%3Dml`
           schema:
             type: string
           style: form
@@ -628,6 +713,7 @@ paths:
           schema:
             type: integer
             minimum: 1
+            maximum: 200
             default: 20
       responses:
         '200':
@@ -837,6 +923,15 @@ paths:
               $ref: '#/components/headers/RetryAfter'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          description: Runtime backend or required affinity host is temporarily unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
   /snapshots:
     get:
       tags: [Snapshots]
@@ -879,6 +974,7 @@ paths:
           schema:
             type: integer
             minimum: 1
+            maximum: 200
             default: 20
       responses:
         '200':
@@ -928,12 +1024,16 @@ paths:
       summary: Delete a snapshot
       description: |
         Delete a persistent sandbox snapshot by id. Snapshots that are still
-        being created cannot be deleted.
+        being created, still publishing remote artifacts in the background, or
+        still referenced by active sandboxes or child snapshots cannot be
+        deleted (`409 Conflict`).
 
-        For Kubernetes-backed snapshots, deletion removes OpenSandbox metadata
-        and Kubernetes coordination resources, but does not guarantee removal
-        of pushed OCI images from the configured registry. Use registry
-        retention or garbage collection policies for image lifecycle cleanup.
+        For Fast Sandbox OCI snapshots, deletion synchronously removes the
+        published OCI manifest pair once no active consumers remain. For
+        pod-based Kubernetes snapshots and native artifact stores, deletion
+        removes OpenSandbox metadata and Kubernetes coordination resources
+        while external registry or object-store retention policies govern
+        underlying layer cleanup.
       responses:
         '204':
           description: Snapshot successfully deleted
@@ -1126,9 +1226,11 @@ paths:
           description: |
             Snapshot creation accepted.
 
-            The returned snapshot includes `status.state: "Creating"`.
-            Poll GET /snapshots/{snapshotId} to track progress until the snapshot
-            transitions to `Ready` or `Failed`.
+            The returned snapshot includes `status.state: "Creating"` while capture
+            is in progress, or `"Ready"` immediately when the backend reaches a
+            consumable point synchronously (for example, local pinning during
+            background remote publication). Poll GET /snapshots/{snapshotId} while
+            `Creating` until it transitions to `Ready` or `Failed`.
           content:
             application/json:
               schema:
@@ -1162,8 +1264,9 @@ paths:
           description: |
             Pause operation accepted.
 
-            Sandbox will transition to Pausing state and eventually Paused.
-            Poll GET /sandboxes/{sandboxId} to track progress.
+            Sandbox transitions through `Pausing` to `Paused`, or may already be
+            `Paused` when the backend completes local checkpoint pinning
+            synchronously. Poll GET /sandboxes/{sandboxId} to confirm `Paused`.
           headers:
             X-Request-ID:
               $ref: '#/components/headers/XRequestId'
@@ -1177,23 +1280,49 @@ paths:
           $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          description: Runtime backend is temporarily unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
   /sandboxes/{sandboxId}/resume:
     post:
       tags: [Sandboxes]
-      summary: Resume a paused sandbox
-      description: Resume execution of a paused sandbox. Poll GET /sandboxes/{sandboxId} to track state transition through Resuming and eventually Running.
+      summary: Resume a sandbox
+      description: |
+        Resume execution of a paused sandbox. An explicit retry is also accepted
+        for a Kubernetes BatchSandbox in Failed when its ResumeFailed condition
+        is True and no terminal Pod failure was recorded. Other Failed sandboxes
+        return 409 Conflict.
+        Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
+        If an explicit timeout is unsupported or outside the runtime's resume limits, return 400 without resuming the sandbox.
       parameters:
         - $ref: '#/components/parameters/SandboxId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResumeSandboxRequest'
+            example:
+              timeout: 3600
       responses:
         '202':
           description: |
             Resume operation accepted.
 
-            Sandbox will transition from Paused → Resuming → Running.
+            A successful resume transitions from Paused through Resuming to Running.
+            An eligible retry starts from Failed and follows the same path through Resuming.
             Poll GET /sandboxes/{sandboxId} to track progress.
           headers:
             X-Request-ID:
               $ref: '#/components/headers/XRequestId'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -1202,8 +1331,28 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
+        '429':
+          description: Required resume capacity is temporarily exhausted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          description: Runtime backend or required affinity host is temporarily unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
   /sandboxes/{sandboxId}/renew-expiration:
     post:
       tags: [Sandboxes]
@@ -1302,7 +1451,7 @@ paths:
           headers:
             X-Request-ID:
               $ref: '#/components/headers/XRequestId'
-            OpenSandboxOrigin:
+            OPEN-SANDBOX-ORIGIN:
               $ref: '#/components/headers/SandboxOrigin'
         '400':
           $ref: '#/components/responses/BadRequest'
@@ -1320,14 +1469,14 @@ paths:
       summary: Create a fsb template
       description: |
         Declares a golden-image build executed by fast-sandbox.
-        Available on Kubernetes-backed runtimes (`kubernetes` and `fsb`);
+        Available on the Kubernetes runtime (`runtime.type = "kubernetes"` with FastPath configured);
         501 otherwise (e.g. the Docker runtime).
 
         The build is asynchronous: the response carries `status.phase: Pending`;
         poll `GET /templates/{templateId}` until `Succeeded` (or `Failed` with
         `status.message`). Only `Succeeded` templates can back template-based
         sandbox creation. Kernel, execd and guest init are server-side build
-        inputs supplied from the `[fsb]` configuration, not client fields.
+        inputs supplied from the `[kubernetes]` configuration, not client fields.
 
         Templates are tenant-private: every template is scoped to the
         requester's fast-sandbox namespace.
@@ -1388,6 +1537,7 @@ paths:
           schema:
             type: integer
             minimum: 1
+            maximum: 200
             default: 20
       responses:
         '200':
@@ -1408,7 +1558,7 @@ paths:
       - name: templateId
         in: path
         required: true
-        description: Template identifier (`tpl_<uuid>`)
+        description: Template identifier (`tpl-<uuid>`)
         schema:
           type: string
           minLength: 1
@@ -1464,6 +1614,22 @@ components:
         1. HTTP Header: OPEN-SANDBOX-API-KEY: your-api-key
         2. Environment variable: OPEN_SANDBOX_API_KEY (for SDK clients)
   parameters:
+    DropEstablished:
+      name: dropEstablished
+      in: query
+      required: false
+      description: |
+        When true, established and related flows to destinations that this
+        change removes from the policy are dropped instead of being allowed to
+        continue. Forwarded unchanged to the egress sidecar `PATCH`/`DELETE
+        /policy` endpoint and supported only by `dns+nft` enforcement; see
+        `egress-api.yaml` for teardown semantics. Configurations that cannot
+        honor it return `501` without changing the policy: `dns`-only
+        enforcement, the experimental revision runtime, and an upstream proxy
+        combined with transparent MITM. Fsb sandboxes do not support it and
+        ignore the parameter. Omitted means `false`.
+      schema:
+        type: boolean
     SandboxId:
       name: sandboxId
       in: path
@@ -1602,6 +1768,45 @@ components:
           type: boolean
           description: Whether create + readiness completed successfully
       required: [eventType, createDurationMs, success]
+    EgressSigningJwks:
+      type: object
+      description: |
+        RFC 7517 JWK Set carrying one egress caller-authentication public key
+        (OSEP-0025).
+      properties:
+        keys:
+          type: array
+          items:
+            $ref: '#/components/schemas/EgressSigningJwk'
+      required: [keys]
+    EgressSigningJwk:
+      type: object
+      description: |
+        One egress caller-authentication EC P-521 public key (OSEP-0025).
+        Public material only — never carries the private coordinate `d`.
+      properties:
+        kty:
+          type: string
+          enum: [EC]
+        crv:
+          type: string
+          enum: [P-521]
+        x:
+          type: string
+          description: 66-byte big-endian P-521 X coordinate, base64url without padding
+        y:
+          type: string
+          description: 66-byte big-endian P-521 Y coordinate, base64url without padding
+        kid:
+          type: string
+          description: Platform key identifier (`sbx.<scope>.<sandboxId>.<incarnation>` or `pool.<pool>.<version>`)
+        alg:
+          type: string
+          enum: [ES512]
+        use:
+          type: string
+          enum: [sig]
+      required: [kty, crv, x, y, kid, alg, use]
     ListSandboxesResponse:
       type: object
       properties:
@@ -1927,6 +2132,7 @@ components:
         - Running → Pausing (when pause is requested)
         - Pausing → Paused (pause operation completes)
         - Paused → Resuming (when resume is requested)
+        - Failed → Resuming (when an explicit resume retry is accepted for a Kubernetes BatchSandbox with ResumeFailed=True and no terminal Pod failure)
         - Resuming → Running (when resume operation completes)
         - Running/Paused → Stopping (when kill is requested or TTL expires)
         - Stopping → Terminated (kill/timeout operation completes)
@@ -1953,6 +2159,14 @@ components:
             the pod and carries the kubelet's pull error. The state stays `Pending` because a
             failed pull can recover, so this is a progress report, not a failure; it clears
             once the image is pulled.
+
+            When a Kubernetes sandbox is `Failed`, `reason` is the controller's active
+            `PodFailed` condition reason, passed through unchanged. Examples include
+            `ContainerFailed`, `InitContainerFailed`, `PodFailed`, and `PodDisrupted`.
+            Kubelet waiting reasons such as `CrashLoopBackOff` can also surface after a
+            sandbox has been running. If no active `PodFailed` condition provides a reason,
+            the API reports `FAILED`. Detect failures with `state == "Failed"` rather than
+            matching a specific reason.
 
         message:
           type: string
@@ -2459,10 +2673,10 @@ components:
             Opts the sandbox into secured access for endpoint access.
             This is currently supported only for Kubernetes sandboxes exposed
             through ingress gateway mode. When enabled, the server provisions
-            access credentials and returns the required request headers with
+            the required request headers and returns them with
             endpoint responses. Clients must include those endpoint headers when
             calling the sandbox. When omitted or false, endpoints remain
-            accessible without the additional access token for backward
+            accessible without the additional header for backward
             compatibility.
 
         volumes:
@@ -2488,6 +2702,7 @@ components:
             - **Pass-through**: SDKs and middleware must treat this object as opaque and pass it through transparently.
 
             **Well-known keys**:
+            - `kubernetes.podNamePrefix`: Optional DNS subdomain of up to 126 characters for dedicated BatchSandbox Pod names. The controller appends a stable suffix and replica index. Incompatible with `poolRef`.
             - `access.renew.extend.seconds` (**deprecated**): Decimal integer
               string from **300** to **86400** (5 minutes to 24 hours
               inclusive). Opts the sandbox into OSEP-0009 renew-on-access and
@@ -2560,6 +2775,22 @@ components:
         cpu: "1"
         memory: "512Mi"
         disk: "2Gi"
+    ResumeSandboxRequest:
+      type: object
+      properties:
+        timeout:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - type: 'null'
+          description: |
+            Sandbox lifetime in seconds, starting when the sandbox resumes.
+            Omit this field or set it to null to use the runtime's default resume behavior.
+            For CreateSandboxRequest.timeout, omission or null instead requests a sandbox without automatic expiration.
+            Resume accepts positive seconds as a signed 64-bit integer. Create's 60-second minimum and
+            server.max_sandbox_timeout_seconds do not automatically apply. A runtime may impose its own resume limits.
+
     RenewSandboxExpirationRequest:
       type: object
       required: [expiresAt]
@@ -2645,6 +2876,13 @@ components:
           description: Optional context returned by the sidecar.
         policy:
           $ref: '#/components/schemas/NetworkPolicy'
+        droppedEstablished:
+          type: integer
+          minimum: 0
+          description: |
+            Present when the request set `dropEstablished=true` on a sidecar
+            backend. Best-effort count of TCP conntrack flows whose original
+            destination the new policy no longer allows.
       additionalProperties: false
     NetworkPolicy:
       type: object
@@ -2864,7 +3102,7 @@ components:
       additionalProperties: false
     CredentialAuthMetadata:
       type: object
-      description: Sanitized auth shape — `type` (plus `name` for `apiKey`) for static kinds; `credential` only for the typeless exchange form.
+      description: Sanitized auth shape — `type` (plus `name` for `apiKey`) for static kinds; `credential` and optional `bodyDigest` for the typeless exchange form.
       properties:
         type:
           type: string
@@ -2872,6 +3110,10 @@ components:
           type: string
         credential:
           type: string
+        bodyDigest:
+          type: string
+          enum: [sha256]
+          description: Configured digest mode for typeless exchange auth.
       additionalProperties: false
     Credential:
       type: object
@@ -2879,6 +3121,7 @@ components:
         name:
           type: string
           minLength: 1
+          description: Non-blank credential name; must not contain control characters or `/`.
         source:
           $ref: '#/components/schemas/CredentialSource'
       required: [name, source]
@@ -2895,8 +3138,9 @@ components:
         - `exchange`: no local material. Egress resolves header sets per
           request from a header-resolver service addressed by `endpoint`.
           Supported endpoint forms are `unix:///absolute/path` (HTTP over a
-          Unix domain socket) and `https://host[:port]` (TLS); anything else
-          is rejected with 400.
+          Unix domain socket), `https://host[:port][/prefix]` (TLS), and
+          loopback-only `http://` (`localhost`, `127.0.0.1`, or `[::1]`);
+          anything else is rejected with 400.
 
         Fields of the other kind must be absent; for example `value` together
         with `type: exchange` is rejected with 400.
@@ -2922,6 +3166,7 @@ components:
         name:
           type: string
           minLength: 1
+          description: Non-blank binding name; must not contain control characters or `/`.
         match:
           $ref: '#/components/schemas/CredentialMatch'
         auth:
@@ -2970,7 +3215,7 @@ components:
         - `apiKey`: `type: apiKey` plus `name` and `credential`.
         - `customHeaders`: `type: customHeaders` plus `headers`.
         - `passthrough`: `type: passthrough`, no credential reference.
-        - typeless exchange: `type` omitted with only `credential` set. The
+        - typeless exchange: `type` omitted with `credential` set. The
           referenced credential must be exchange-sourced; egress resolves the
           header set per request from the credential's endpoint.
 
@@ -3002,6 +3247,10 @@ components:
           items:
             $ref: '#/components/schemas/CustomHeaderEntry'
           description: Static header set. Required for `customHeaders`; must be absent otherwise.
+        bodyDigest:
+          type: string
+          enum: [sha256]
+          description: Optional. Typeless exchange auth only. Resolve after buffering a fixed-length body up to 1 MiB and send the SHA-256 digest of its forwarded bytes.
         substitutions:
           type: array
           items:
@@ -3122,8 +3371,8 @@ components:
           description: |
             Name of the volume on the target platform.
             In Kubernetes this is the PVC name; in Docker this is the named
-            volume name. Must be a valid DNS label.
-          pattern: "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+            volume name. Must be a valid DNS subdomain (dots allowed).
+          pattern: '^(?:[a-z0-9]([-a-z0-9]*[a-z0-9])?\.)*[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
           maxLength: 253
         createIfNotExists:
           type: boolean
@@ -3136,8 +3385,8 @@ components:
           type: boolean
           default: false
           description: |
-            When true, the volume is automatically removed when the sandbox
-            is deleted. Only applies to volumes that were auto-created by the
+            When true, the volume is removed when the sandbox
+            is deleted. Only applies to volumes that were created by the
             server on this request; pre-existing volumes are never removed.
             For Kubernetes, the resulting PVC delete triggers the bound PV's
             StorageClass reclaim policy (`Retain`/`Delete`).
@@ -3233,7 +3482,7 @@ components:
         The server persists the build intent, projects it onto a
         SandboxTemplate CRD, and reports the asynchronous build through the
         template status. Kernel, execd and guest init are server-side build
-        inputs supplied from the `[fsb]` configuration, not client fields.
+        inputs supplied from the `[kubernetes]` configuration, not client fields.
       properties:
         image:
           type: string
@@ -3318,7 +3567,7 @@ components:
       properties:
         templateId:
           type: string
-          description: Server-generated template ID (`tpl_<uuid>`).
+          description: Server-generated template ID (`tpl-<uuid>`).
         image:
           type: string
           description: Source OCI image reference.

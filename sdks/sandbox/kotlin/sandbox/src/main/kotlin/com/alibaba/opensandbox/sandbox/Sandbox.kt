@@ -594,6 +594,7 @@ class Sandbox internal constructor(
             connectionConfig: ConnectionConfig,
             healthCheck: ((Sandbox) -> Boolean)? = null,
             resumeTimeout: Duration,
+            timeout: Duration?,
             healthCheckPollingInterval: Duration,
             skipHealthCheck: Boolean,
         ): Sandbox {
@@ -605,7 +606,11 @@ class Sandbox internal constructor(
                 healthCheckPollingInterval = healthCheckPollingInterval,
                 skipHealthCheck = skipHealthCheck,
             ) { sandboxService ->
-                sandboxService.resumeSandbox(sandboxId)
+                if (timeout == null) {
+                    sandboxService.resumeSandbox(sandboxId)
+                } else {
+                    sandboxService.resumeSandbox(sandboxId, timeout)
+                }
                 InitializationResult.ExistingSandbox(sandboxId)
             }
         }
@@ -911,6 +916,11 @@ class Sandbox internal constructor(
          * See [Sandbox.checkReady] for custom health-check timeout limits.
          */
         fun connectTimeout(timeout: Duration): Connector {
+            if (timeout.isNegative || timeout.isZero) {
+                throw InvalidArgumentException(
+                    message = "Connect timeout must be positive, got: $timeout",
+                )
+            }
             this.connectTimeout = timeout
             return this
         }
@@ -919,6 +929,11 @@ class Sandbox internal constructor(
          * Sets the polling interval used while waiting for readiness after connecting.
          */
         fun healthCheckPollingInterval(pollingInterval: Duration): Connector {
+            if (pollingInterval.isNegative || pollingInterval.isZero) {
+                throw InvalidArgumentException(
+                    message = "Ready polling interval must be positive, got: $pollingInterval",
+                )
+            }
             this.healthCheckPollingInterval = pollingInterval
             return this
         }
@@ -926,6 +941,7 @@ class Sandbox internal constructor(
         /**
          * Skip health checks; required endpoints are still resolved.
          */
+        @JvmOverloads
         fun skipHealthCheck(skip: Boolean = true): Connector {
             this.skipHealthCheck = skip
             return this
@@ -1013,12 +1029,17 @@ class Sandbox internal constructor(
         /**
          * Sandbox entrypoint
          */
-        private var entrypoint: List<String> = listOf("tail", "-f", "/dev/null")
+        private var entrypoint: List<String>? = null
 
         /**
-         * Resource limits config
+         * Resource limits with image/snapshot defaults (`cpu=1`, `memory=2Gi`), evaluated at call time.
          */
         private val resource = mutableMapOf("cpu" to "1", "memory" to "2Gi")
+
+        /**
+         * Explicitly configured resource limits for pool-only allocation, evaluated at call time.
+         */
+        private val poolResource = mutableMapOf<String, String>()
 
         /**
          * Resource requests (guaranteed minimums) for Burstable QoS.
@@ -1123,6 +1144,7 @@ class Sandbox internal constructor(
             return this
         }
 
+        @JvmOverloads
         fun rootfsSnapshot(
             snapshotId: String,
             limits: Map<String, String> = emptyMap(),
@@ -1163,7 +1185,41 @@ class Sandbox internal constructor(
          * @param configure Configuration block for resource limits
          */
         fun resource(configure: MutableMap<String, String>.() -> Unit): Builder {
-            resource.configure()
+            val defaultMap = this.resource
+            val poolMap = this.poolResource
+            val before = defaultMap.toMap()
+            val recorder =
+                object : MutableMap<String, String> by defaultMap {
+                    override fun put(
+                        key: String,
+                        value: String,
+                    ): String? {
+                        poolMap[key] = value
+                        return defaultMap.put(key, value)
+                    }
+
+                    override fun putAll(from: Map<out String, String>) {
+                        poolMap.putAll(from)
+                        defaultMap.putAll(from)
+                    }
+
+                    override fun remove(key: String): String? {
+                        poolMap.remove(key)
+                        return defaultMap.remove(key)
+                    }
+
+                    override fun clear() {
+                        poolMap.clear()
+                        defaultMap.clear()
+                    }
+                }
+            recorder.configure()
+            for ((key, value) in defaultMap) {
+                if (before[key] != value) {
+                    poolMap[key] = value
+                }
+            }
+            poolMap.keys.retainAll(defaultMap.keys)
             return this
         }
 
@@ -1173,8 +1229,11 @@ class Sandbox internal constructor(
          * @param resource Resource limits map
          */
         fun resource(resource: Map<String, String>): Builder {
+            val snapshot = resource.toMap()
             this.resource.clear()
-            this.resource.putAll(resource)
+            this.resource.putAll(snapshot)
+            this.poolResource.clear()
+            this.poolResource.putAll(snapshot)
             return this
         }
 
@@ -1506,6 +1565,7 @@ class Sandbox internal constructor(
         /**
          * Skip readiness/health check during [build]. The returned sandbox may not be ready yet.
          */
+        @JvmOverloads
         fun skipHealthCheck(skip: Boolean = true): Builder {
             this.skipHealthCheck = skip
             return this
@@ -1539,24 +1599,42 @@ class Sandbox internal constructor(
         fun build(): Sandbox {
             val spec =
                 imageSpec
-            if ((spec == null) == (snapshotId == null)) {
-                throw InvalidArgumentException(
-                    message = "Exactly one of sandbox image or snapshotId must be specified",
-                )
-            }
+            val hasPoolRef = !extensions["poolRef"].isNullOrBlank()
+            val effectiveSnapshotId =
+                if (hasPoolRef) {
+                    if (!snapshotId.isNullOrBlank()) {
+                        throw InvalidArgumentException(
+                            message = "snapshotId cannot be used together with extensions.poolRef",
+                        )
+                    }
+                    null
+                } else {
+                    if ((spec == null) == (snapshotId == null)) {
+                        throw InvalidArgumentException(
+                            message = "Specify exactly one of sandbox image or snapshotId, or use extensions.poolRef for a pool allocation",
+                        )
+                    }
+                    snapshotId
+                }
             if (spec != null && spec.image.isBlank()) {
                 throw InvalidArgumentException("Sandbox image cannot be blank")
             }
+            val effectiveResource =
+                if (spec != null || effectiveSnapshotId != null) {
+                    resource.toMap()
+                } else {
+                    poolResource.toMap()
+                }
 
             return create(
                 imageSpec = spec,
-                snapshotId = snapshotId,
-                entrypoint = entrypoint,
+                snapshotId = effectiveSnapshotId,
+                entrypoint = entrypoint ?: spec?.let { listOf("tail", "-f", "/dev/null") },
                 env = env,
                 metadata = metadata,
                 timeout = timeout,
                 readyTimeout = readyTimeout,
-                resource = resource,
+                resource = effectiveResource,
                 platform = platform,
                 networkPolicy = networkPolicy,
                 credentialProxy = credentialProxy,
@@ -1620,6 +1698,7 @@ class Sandbox internal constructor(
          * Max time to wait for the sandbox to become ready after resuming
          */
         private var resumeTimeout: Duration = Duration.ofSeconds(30)
+        private var timeout: Duration? = null
 
         /**
          * Polling interval for readiness/health check while waiting for resume
@@ -1661,11 +1740,22 @@ class Sandbox internal constructor(
             return this
         }
 
+        /** Set the new Fast Sandbox lifetime, separate from [resumeTimeout]. */
+        fun timeout(timeout: Duration): Resumer {
+            this.timeout = timeout
+            return this
+        }
+
         /**
          * Total budget for endpoint publication and health checks after resuming.
          * See [Sandbox.checkReady] for custom health-check timeout limits.
          */
         fun resumeTimeout(timeout: Duration): Resumer {
+            if (timeout.isNegative || timeout.isZero) {
+                throw InvalidArgumentException(
+                    message = "Resume timeout must be positive, got: $timeout",
+                )
+            }
             this.resumeTimeout = timeout
             return this
         }
@@ -1674,6 +1764,11 @@ class Sandbox internal constructor(
          * Sets the polling interval used while waiting for readiness after resuming.
          */
         fun healthCheckPollingInterval(pollingInterval: Duration): Resumer {
+            if (pollingInterval.isNegative || pollingInterval.isZero) {
+                throw InvalidArgumentException(
+                    message = "Ready polling interval must be positive, got: $pollingInterval",
+                )
+            }
             this.healthCheckPollingInterval = pollingInterval
             return this
         }
@@ -1681,6 +1776,7 @@ class Sandbox internal constructor(
         /**
          * Skip health checks; required endpoints are still resolved.
          */
+        @JvmOverloads
         fun skipHealthCheck(skip: Boolean = true): Resumer {
             this.skipHealthCheck = skip
             return this
@@ -1704,6 +1800,7 @@ class Sandbox internal constructor(
                 connectionConfig = connectionConfig ?: ConnectionConfig.builder().build(),
                 healthCheck = healthCheck,
                 resumeTimeout = resumeTimeout,
+                timeout = timeout,
                 healthCheckPollingInterval = healthCheckPollingInterval,
                 skipHealthCheck = skipHealthCheck,
             )
@@ -1988,6 +2085,7 @@ class Sandbox internal constructor(
         /**
          * Skip readiness/health check during [create]. The returned sandbox may not be ready yet.
          */
+        @JvmOverloads
         fun skipHealthCheck(skip: Boolean = true): TemplateLauncher {
             this.skipHealthCheck = skip
             return this

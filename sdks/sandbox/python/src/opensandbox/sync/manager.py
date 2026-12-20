@@ -21,6 +21,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
+from opensandbox._httpx import close_services
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
 from opensandbox.models.sandboxes import (
@@ -115,9 +116,17 @@ class SandboxManagerSync:
             connection_config or ConnectionConfigSync()
         ).with_transport_if_missing()
         factory = AdapterFactorySync(config)
-        sandbox_service = factory.create_sandbox_service()
-        diagnostics_service = factory.create_diagnostics_service()
-        return cls(sandbox_service, config, diagnostics_service)
+        created_services: list[object] = []
+        try:
+            sandbox_service = factory.create_sandbox_service()
+            created_services.append(sandbox_service)
+            diagnostics_service = factory.create_diagnostics_service()
+            created_services.append(diagnostics_service)
+            return cls(sandbox_service, config, diagnostics_service)
+        except BaseException:
+            close_services(created_services, log=logger, context="sandbox manager")
+            config.close_transport_if_owned()
+            raise
 
     def list_sandbox_infos(self, filter: SandboxFilter) -> PagedSandboxInfos:
         """
@@ -243,18 +252,24 @@ class SandboxManagerSync:
         logger.info(f"Pausing sandbox: {sandbox_id}")
         self._sandbox_service.pause_sandbox(sandbox_id)
 
-    def resume_sandbox(self, sandbox_id: str) -> None:
+    def resume_sandbox(
+        self, sandbox_id: str, *, timeout: timedelta | None = None
+    ) -> None:
         """
         Resume a previously paused sandbox.
 
         Args:
             sandbox_id: Sandbox ID to resume
+            timeout: Optional Fast Sandbox lifetime after resume, in whole seconds.
 
         Raises:
             SandboxException: if the operation fails
         """
         logger.info(f"Resuming sandbox: {sandbox_id}")
-        self._sandbox_service.resume_sandbox(sandbox_id)
+        if timeout is None:
+            self._sandbox_service.resume_sandbox(sandbox_id)
+        else:
+            self._sandbox_service.resume_sandbox(sandbox_id, timeout=timeout)
 
     def create_snapshot(
         self,
@@ -309,11 +324,18 @@ class SandboxManagerSync:
         issues in context manager cleanup.
         """
         try:
-            self._connection_config.close_transport_if_owned()
-        except Exception as e:
-            logger.warning(
-                f"Error closing resources for sandbox manager: {e}", exc_info=True
+            close_services(
+                (self._sandbox_service, self._diagnostics_service),
+                log=logger,
+                context="sandbox manager",
             )
+        finally:
+            try:
+                self._connection_config.close_transport_if_owned()
+            except Exception as e:
+                logger.warning(
+                    f"Error closing resources for sandbox manager: {e}", exc_info=True
+                )
 
     def __enter__(self) -> "SandboxManagerSync":
         """Sync context manager entry."""

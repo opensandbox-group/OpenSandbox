@@ -14,9 +14,10 @@
 
 """Bounded subject installation owner with optional dispatch-only TLS registries.
 
-One operation lock owns routing, receiver calls, lifecycle publication and the
-terminal latch. No socket I/O happens under it. InstallationReceiver never
-performs admission; the optional registries consume only the dispatch view.
+The owner lock protects routing, publication and the terminal latch. Each
+registration serializes its own revision calls and lifecycle changes. Never
+wait for a registration lock while holding the owner lock. InstallationReceiver
+performs no admission. The optional registries consume only the dispatch view.
 With an attached admission runtime, lifecycle teardown is two-phase: fence
 under the lock, close and wait outside it, then publish the frozen receipt.
 Without one, an unload receipt proves installation cleanup only.
@@ -30,10 +31,9 @@ import json
 import sys
 import threading
 import time
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
-from types import MappingProxyType
 
 from revision_publication import InstallationReceiver
 from revision_receiver import Revision, RevisionError, Snapshot
@@ -124,6 +124,13 @@ class Target:
 
 
 @dataclass(slots=True, repr=False)
+class _Publication:
+    # Addresses keep this entry-lifetime cell; one assignment switches every
+    # address. The returned dispatch itself is immutable and never reused.
+    dispatch: SubjectDispatch | None = None
+
+
+@dataclass(slots=True, repr=False)
 class _Entry:
     target: Target
     receiver: InstallationReceiver
@@ -132,6 +139,8 @@ class _Entry:
     snapshot: Snapshot | None = None
     prepared: Revision | None = None
     registry: SubjectRegistry | None = None
+    publication: _Publication = field(default_factory=_Publication)
+    operation_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,7 +210,8 @@ class SubjectRevisionOwner:
 
     A receiver exception fences only its entry. An unexpected bookkeeping or
     result-publication exception latches the entire owner terminal before unlock.
-    Different subjects have separate revision state, but validation is serialized.
+    Each registration serializes revision operations with its lifecycle changes.
+    Snapshot validation for independent registrations can proceed concurrently.
     """
 
     def __init__(self, control_generation: str, *, max_subjects: int,
@@ -232,7 +242,7 @@ class SubjectRevisionOwner:
         self._max_subjects = max_subjects
         self._max_snapshot_bytes = max_snapshot_bytes
         self._entries: dict[str, _Entry] = {}
-        self._source_index = MappingProxyType({})
+        self._source_index: dict[str, _Publication] = {}
         self._quarantined: list[InstallationReceiver] = []
         self._last: _Record | None = None
         self._operation_lock = threading.Lock()
@@ -251,6 +261,13 @@ class SubjectRevisionOwner:
     @property
     def control_generation(self) -> str:
         return self._control
+
+    def occupied_tls_slots(self) -> int:
+        accounting = self._accounting
+        if accounting is None:
+            return 0
+        with accounting._lock:
+            return accounting.occupied
 
     def attach_teardown(self, runtime: Any) -> None:
         """Admission-only: wire the transport runtime before IPC is served."""
@@ -305,10 +322,11 @@ class SubjectRevisionOwner:
                     raise
                 except Exception:  # noqa: BLE001 - uncertain owner publication is terminal
                     self._terminal = True
+                    self._revoke_all()
                     for entry in self._entries.values():
                         if entry.registry is not None:
-                            entry.registry.deactivate()
-                    self._source_index = MappingProxyType({})
+                            with suppress(Exception):
+                                entry.registry.deactivate()
                     self._abandon_pending_locked()
                     with suppress(Exception):
                         ticket = self._fence_locked(everything=True)
@@ -352,28 +370,37 @@ class SubjectRevisionOwner:
             raise SubjectError(503, "subject_failed")
         return entry
 
+    def _require_entry(self, entry: _Entry) -> _Entry:
+        current = self._lookup(entry.target)
+        if current is not entry:
+            # An identical target may have been unloaded and registered again.
+            raise SubjectError(409, "subject_generation_mismatch")
+        return entry
+
     def _call(self, entry: _Entry, operation: str, *args: Any) -> Any:
-        rejected = failed = False
         try:
             return getattr(entry.receiver, operation)(*args)
         except RevisionError:
             rejected = True
         except Exception:  # noqa: BLE001 - only a located receiver may fail independently
-            failed = True
+            rejected = False
         if rejected:
             raise SubjectError(409, "revision_rejected")
-        if failed:
+
+        def fence() -> None:
+            self._require_entry(entry)
             entry.failed = True
             entry.snapshot = None
-            self._publish_index()
+            self._publish_entry(entry)
             ticket = self._fence_locked(targets=(entry.target,), addresses=entry.source_addresses)
             if ticket is not None:
                 self._deferred.append(ticket)
-            raise SubjectError(503, "subject_failed")
+        self._run(fence)
+        raise SubjectError(503, "subject_failed")
 
     def _revision_call(self, operation: str, target: Target, revision: Revision,
                        *args: Any) -> Revision:
-        def perform() -> Revision:
+        def pin() -> _Entry:
             if (type(revision) is not Revision
                     or not valid_identity(revision.control_generation, 128)
                     or not valid_identity(revision.subject_generation, 128)
@@ -382,23 +409,31 @@ class SubjectRevisionOwner:
             self._check_control(revision.control_generation)
             if target.subject_generation != revision.subject_generation:
                 raise SubjectError(409, "subject_generation_mismatch")
-            entry = self._lookup(target)
+            return self._lookup(target)
+
+        entry = self._run(pin)
+        with entry.operation_lock:
+            self._run(lambda: self._require_entry(entry))
             result = self._call(entry, operation, revision, *args)
             if operation == "prepare":
-                # An exact active retry is a receiver no-op: it must neither
-                # replace a pending candidate nor restore suspended authority.
-                if self._call(entry, "readback") != revision:
-                    entry.prepared = revision
+                active = self._call(entry, "readback")
             elif operation == "commit" and entry.prepared == revision:
-                entry.snapshot = self._call(entry, "acquire")
-                entry.prepared = None
-                # Synchronous: the registry request fence and retirement
-                # deadlines are published before this commit receipt returns.
-                self._publish_index()
-            elif operation == "abort" and entry.prepared == revision:
-                entry.prepared = None
-            return result
-        return self._run(perform)
+                snapshot = self._call(entry, "acquire")
+
+            def publish() -> Revision:
+                self._require_entry(entry)
+                if operation == "prepare":
+                    # Retrying the active revision cannot restore suspended authority.
+                    if active != revision:
+                        entry.prepared = revision
+                elif operation == "commit" and entry.prepared == revision:
+                    entry.snapshot = snapshot
+                    entry.prepared = None
+                    self._publish_entry(entry)
+                elif operation == "abort" and entry.prepared == revision:
+                    entry.prepared = None
+                return result
+            return self._run(publish)
 
     def prepare(self, target: Target, revision: Revision, payload: bytes) -> Revision:
         return self._revision_call("prepare", target, revision, payload)
@@ -410,7 +445,12 @@ class SubjectRevisionOwner:
         return self._revision_call("abort", target, revision)
 
     def readback(self, target: Target) -> Revision | None:
-        return self._run(lambda: self._call(self._lookup(target), "readback"))
+        entry = self._run(lambda: self._lookup(target))
+        with entry.operation_lock:
+            self._run(lambda: self._require_entry(entry))
+            result = self._call(entry, "readback")
+            self._run(lambda: self._require_entry(entry))
+            return result
 
     def acquire(self, target: Target) -> Snapshot | None:
         """In-process test inspection only; never exposes a registry or admission."""
@@ -426,16 +466,32 @@ class SubjectRevisionOwner:
             address = normalize_source(address)
         except ValueError:
             return None
-        return self._source_index.get(address)
+        publication = self._source_index.get(address)
+        return None if publication is None else publication.dispatch
 
-    def _publish_index(self) -> None:
+    def _publish_entry(self, entry: _Entry) -> None:
+        # An old generation must never republish after its sources are reused.
+        if self._entries.get(entry.target.subject_key) is not entry:
+            return
+        if entry.registry is not None:
+            view = None if entry.snapshot is None else entry.receiver.active_selector_view(entry.snapshot.revision)
+            entry.registry.publish_dispatch(entry.snapshot, view)
+        entry.publication.dispatch = SubjectDispatch(entry.target, entry.snapshot, entry.registry)
+
+    def _revoke_entry(self, entry: _Entry) -> None:
+        # Revoke all addresses together, before deleting individual keys or
+        # closing a receiver. A reader of a not-yet-deleted key sees None.
+        entry.publication.dispatch = None
+        for address in entry.source_addresses:
+            if self._source_index.get(address) is entry.publication:
+                del self._source_index[address]
+
+    def _revoke_all(self) -> None:
+        # Empty every cell too: a reader may have fetched one from the old map
+        # and would otherwise resolve it after this revocation completed.
+        self._source_index = {}
         for entry in self._entries.values():
-            if entry.registry is not None:
-                entry.registry.publish_dispatch(entry.snapshot)
-        self._source_index = MappingProxyType({
-            address: SubjectDispatch(entry.target, entry.snapshot, entry.registry)
-            for entry in self._entries.values() for address in entry.source_addresses
-        })
+            entry.publication.dispatch = None
 
     def _register(self, target: Target, addresses: tuple[str, ...],
                   settled: bool = False) -> _Result | _Pending:
@@ -475,16 +531,21 @@ class SubjectRevisionOwner:
                                             static_passthrough=self._static_passthrough)
         except Exception:  # noqa: BLE001 - no entry has been inserted yet
             return _Result(503, "subject_failed")
-        self._entries[target.subject_key] = _Entry(target, receiver, source_addresses=addresses)
+        entry = _Entry(target, receiver, source_addresses=addresses)
+        self._entries[target.subject_key] = entry
         if self._accounting is not None:
             from subject_admission import SubjectRegistry
 
-            self._entries[target.subject_key].registry = SubjectRegistry(
+            entry.registry = SubjectRegistry(
                 capacity=self._tls_capacity, accounting=self._accounting,
                 static_passthrough=self._static_passthrough,
                 drain_timeout_seconds=self._drain_timeout,
             )
-        self._publish_index()
+        # Newly inserted keys stay deny-first until the registry is published
+        # and every address references this fresh, initially empty cell.
+        for address in addresses:
+            self._source_index[address] = entry.publication
+        self._publish_entry(entry)
         return _Result(200, "registered")
 
     def _unload(self, target: Target) -> _Result | _Pending:
@@ -498,7 +559,7 @@ class SubjectRevisionOwner:
         if entry.registry is not None:
             entry.registry.deactivate()
         del self._entries[target.subject_key]
-        self._publish_index()  # revoke routing before close, including a slow/failed close
+        self._revoke_entry(entry)  # revoke before a slow/failed receiver close
         try:
             entry.receiver.close()
         except Exception:  # noqa: BLE001 - reserve capacity without retaining key/IP
@@ -534,7 +595,7 @@ class SubjectRevisionOwner:
         # transaction/readback, but cannot restore authority. Only a subsequent
         # prepare and successful commit publish a dispatch snapshot again.
         entry.prepared = None
-        self._publish_index()
+        self._publish_entry(entry)
         # The same registry serves later commits; only these members are doomed.
         return self._teardown_plan(_Result(200, "suspended"), targets=(entry.target,),
                                    addresses=entry.source_addresses)
@@ -566,7 +627,18 @@ class SubjectRevisionOwner:
         if type(sequence) is not int or not 1 <= sequence <= MAX_SEQUENCE:
             raise SubjectError(400, "malformed_request")
 
-        def perform() -> dict[str, Any]:
+        try:
+            target = Target.from_wire(value["target"])
+        except ValueError:
+            target = None
+        retry = object()
+
+        def pin() -> _Entry | None:
+            return None if target is None else self._entries.get(target.subject_key)
+
+        def perform() -> Any:
+            if self._pending is not None:
+                return retry
             last = self._last
             last_sequence = 0 if last is None else last.sequence
             if sequence == last_sequence:
@@ -577,10 +649,11 @@ class SubjectRevisionOwner:
                 raise SubjectError(409, "stale_lifecycle_sequence")
             if sequence != last_sequence + 1:
                 raise SubjectError(409, "sequence_gap")
-            try:
-                target = Target.from_wire(value["target"])
-            except ValueError:
+            if target is None:
                 result = _Result(400, "invalid_target")
+            elif self._entries.get(target.subject_key) is not entry:
+                # Membership changed while acquiring the registration lock.
+                return retry
             else:
                 if operation == "register":
                     result = self._register(target, addresses)
@@ -603,7 +676,14 @@ class SubjectRevisionOwner:
             self._last = record
             return receipt
 
-        outcome = self._run(perform, lifecycle=True)
+        while True:
+            # Wait for an earlier lifecycle receipt without blocking revision
+            # operations on the subject of this command.
+            entry = self._run(pin, lifecycle=True)
+            with entry.operation_lock if entry is not None else nullcontext():
+                outcome = self._run(perform)
+            if outcome is not retry:
+                break
         if type(outcome) is not _Pending:
             return outcome
         closed, remaining = self._settle(outcome.ticket)
@@ -638,7 +718,7 @@ class SubjectRevisionOwner:
         ticket = None
         with self._operation_lock:
             self._closed = True
-            self._source_index = MappingProxyType({})
+            self._revoke_all()
             for entry in self._entries.values():
                 if entry.registry is not None:
                     entry.registry.deactivate()

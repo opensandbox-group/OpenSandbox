@@ -21,7 +21,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/alibaba/opensandbox/egress/pkg/hostselector"
+	"github.com/alibaba/opensandbox/egress/pkg/policy/hostselector"
 )
 
 var ErrInvalidDecisionSnapshot = errors.New("invalid credential decision snapshot")
@@ -143,6 +143,9 @@ func validRenderedBinding(binding *ActiveBinding, redactions map[string]struct{}
 		// rendered content is non-canonical and rejected.
 		credential := binding.Exchange.Credential
 		if credential == "" || credential != strings.TrimSpace(credential) {
+			return false
+		}
+		if digest := binding.Exchange.BodyDigest; digest != "" && digest != "sha256" {
 			return false
 		}
 		if len(binding.Headers) != 0 {

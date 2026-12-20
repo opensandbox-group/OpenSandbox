@@ -38,19 +38,20 @@ class DispatchTest(unittest.TestCase):
         self.owner.commit(f.A, item.revision)
         return item
 
-    def test_canonical_addresses_and_immutable_index(self):
+    def test_canonical_addresses_and_immutable_dispatch(self):
         addresses = ["192.0.2.1", "2001:0DB8:0000::1", "::ffff:192.0.2.2"]
         self.assertEqual(self.register(addresses)["outcome"], "registered")
         for address in ["192.0.2.1", "2001:db8::1", "::ffff:c000:202"]:
             view = self.lookup(address)
             self.assertEqual(view.target, f.A)
             self.assertIsNone(view.snapshot)
-        old = self.owner._source_index
-        with self.assertRaises(TypeError):
-            old["192.0.2.9"] = None
+        old = self.lookup()
+        from dataclasses import FrozenInstanceError
+        with self.assertRaises(FrozenInstanceError):
+            old.snapshot = None
         item = self.install()
         self.assertEqual(self.lookup().snapshot, item)
-        self.assertIsNone(old["192.0.2.1"].snapshot)
+        self.assertIsNone(old.snapshot)
         self.assertEqual(self.command("unload")["outcome"], "unloaded")
         self.assertIsNone(self.lookup())
         self.register(["192.0.2.1"], f.B)

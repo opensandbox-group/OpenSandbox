@@ -45,6 +45,8 @@ Real-cluster behavior: run from the repository root (`stack.chartPath` resolves 
 ./benchmark/tools/bin/opensandbox-bench env plan --kubeconfig ~/.kube/config
 ./benchmark/tools/bin/opensandbox-bench env status --kubeconfig ~/.kube/config --json
 ./benchmark/tools/bin/opensandbox-bench env up --kubeconfig ~/.kube/config --only <step> --json
+./benchmark/tools/bin/opensandbox-bench trace probe --kubeconfig ~/.kube/config --output /tmp/probe-traces --json
+./benchmark/tools/bin/opensandbox-bench trace pull --kubeconfig ~/.kube/config --output /tmp/jaeger-traces --limit 20 --json
 ./benchmark/tools/bin/opensandbox-bench run --kubeconfig ~/.kube/config --suite <name> --output <dir> --json
 ./benchmark/tools/bin/opensandbox-bench env down --kubeconfig ~/.kube/config
 ```

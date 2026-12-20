@@ -56,6 +56,8 @@ type statusCapturingResponseWriter struct {
 	outcome     string
 	written     bool
 	requestBody *requestBody
+	// "Connection: close" is HTTP/1.1 keep-alive control; on HTTP/2 net/http turns it into a GOAWAY.
+	http1 bool
 }
 
 func (w *statusCapturingResponseWriter) setOutcome(outcome string) {
@@ -65,7 +67,7 @@ func (w *statusCapturingResponseWriter) setOutcome(outcome string) {
 func (w *statusCapturingResponseWriter) commit(code int) {
 	w.statusCode = code
 	w.written = true
-	if code != http.StatusSwitchingProtocols && w.requestBody != nil && w.requestBody.closesConnection() {
+	if code != http.StatusSwitchingProtocols && w.http1 && w.requestBody != nil && w.requestBody.closesConnection() {
 		w.Header().Set("Connection", "close")
 	}
 }

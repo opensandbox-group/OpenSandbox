@@ -112,7 +112,7 @@ func TestParseHostRoute(t *testing.T) {
 }
 
 func TestGetSandboxHostRejectsZeroPortWithStableError(t *testing.T) {
-	proxy := NewProxy(context.Background(), stubNoSecureProvider{}, ModeHeader, nil, nil, nil)
+	proxy := NewProxy(stubNoSecureProvider{}, ModeHeader, nil, nil, nil)
 	request := httptest.NewRequest(http.MethodGet, "http://myhost-0.example.com/", nil)
 	_, status, err := proxy.getSandboxHostDefinition(request)
 	assert.Equal(t, http.StatusBadRequest, status)
@@ -120,7 +120,7 @@ func TestGetSandboxHostRejectsZeroPortWithStableError(t *testing.T) {
 }
 
 func TestServeHTTPRejectsInvalidHostRoutePort(t *testing.T) {
-	proxy := NewProxy(context.Background(), stubNoSecureProvider{}, ModeHeader, nil, nil, nil)
+	proxy := NewProxy(stubNoSecureProvider{}, ModeHeader, nil, nil, nil)
 	for _, host := range []string{"myhost-70000.example.com", "myhost-08080.example.com", "my-host-08080.example.com"} {
 		rec := httptest.NewRecorder()
 		proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://"+host+"/", nil))
@@ -154,7 +154,7 @@ func TestServeHTTPStreamsResponseWhileRequestBodyIsSent(t *testing.T) {
 		_, _ = fmt.Fprintf(w, "received %s%s\n", received, rest)
 	}))
 	defer upstream.Close()
-	ingress := httptest.NewServer(NewProxy(context.Background(), stubNoSecureProvider{}, ModeHeader, nil, nil, nil))
+	ingress := httptest.NewServer(NewProxy(stubNoSecureProvider{}, ModeHeader, nil, nil, nil))
 	defer ingress.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -191,7 +191,7 @@ func TestServeHTTPStreamsResponseWhileRequestBodyIsSent(t *testing.T) {
 }
 
 func TestServeHTTPAnnouncesCloseWhenRequestBodyIsLeftUnread(t *testing.T) {
-	ingress := httptest.NewServer(NewProxy(context.Background(), stubNoSecureProvider{}, ModeHeader, nil, nil, nil))
+	ingress := httptest.NewServer(NewProxy(stubNoSecureProvider{}, ModeHeader, nil, nil, nil))
 	defer ingress.Close()
 
 	// The requests name no sandbox, so the gateway answers 400 without
@@ -241,6 +241,30 @@ func TestServeHTTPAnnouncesCloseWhenRequestBodyIsLeftUnread(t *testing.T) {
 	}
 }
 
+func TestServeHTTPKeepsHTTP2ConnectionOpenWhenRequestBodyIsLeftUnread(t *testing.T) {
+	// On HTTP/2 net/http turns "Connection: close" into a GOAWAY that tears the
+	// client's connection down, so only HTTP/1.1 responses may announce it.
+	for _, protoMajor := range []int{1, 2} {
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, "http://gateway/", nil)
+		request.ProtoMajor, request.ProtoMinor, request.Proto = protoMajor, 0, "HTTP/1.1"
+		if protoMajor == 2 {
+			request.Proto = "HTTP/2.0"
+		}
+		request.Body = io.NopCloser(strings.NewReader("x"))
+		request.ContentLength = 300 << 10
+
+		NewProxy(stubNoSecureProvider{}, ModeHeader, nil, nil, nil).ServeHTTP(recorder, request)
+
+		require.Equal(t, http.StatusBadRequest, recorder.Code)
+		if protoMajor == 1 {
+			require.Equal(t, "close", recorder.Header().Get("Connection"))
+		} else {
+			require.Empty(t, recorder.Header().Get("Connection"))
+		}
+	}
+}
+
 func TestGetClientIP(t *testing.T) {
 	proxy := &Proxy{}
 
@@ -273,17 +297,6 @@ func TestGetClientIP(t *testing.T) {
 	req.Header.Set(xForwardedFor, ", 198.51.100.2")
 	req.Header.Set(xRealIP, "203.0.113.5")
 	assert.Equal(t, "203.0.113.5", proxy.getClientIP(req))
-}
-
-func findAvailablePort() (int, error) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	defer listener.Close()
-
-	port := listener.Addr().(*net.TCPAddr).Port
-	return port, nil
 }
 
 func TestStatusCapturingResponseWriterRecordsFinalStatusAfterEarlyHints(t *testing.T) {
@@ -348,7 +361,7 @@ func TestServeHTTPBlocksExecdInternalInitOnPort44772(t *testing.T) {
 
 	t.Run("header mode blocks without resolving endpoint", func(t *testing.T) {
 		provider := &countingProvider{}
-		p := NewProxy(context.Background(), provider, ModeHeader, nil, nil, nil)
+		p := NewProxy(provider, ModeHeader, nil, nil, nil)
 
 		for _, rawPath := range blockedPaths {
 			for _, method := range []string{http.MethodPost, http.MethodGet} {
@@ -364,7 +377,7 @@ func TestServeHTTPBlocksExecdInternalInitOnPort44772(t *testing.T) {
 
 	t.Run("uri mode blocks without resolving endpoint", func(t *testing.T) {
 		provider := &countingProvider{}
-		p := NewProxy(context.Background(), provider, ModeURI, nil, nil, nil)
+		p := NewProxy(provider, ModeURI, nil, nil, nil)
 
 		for _, rawPath := range blockedPaths {
 			rec := httptest.NewRecorder()
@@ -377,7 +390,7 @@ func TestServeHTTPBlocksExecdInternalInitOnPort44772(t *testing.T) {
 
 	t.Run("allows /internal/init on non-execd ports and other paths on 44772", func(t *testing.T) {
 		provider := &countingProvider{}
-		pHeader := NewProxy(context.Background(), provider, ModeHeader, nil, nil, nil)
+		pHeader := NewProxy(provider, ModeHeader, nil, nil, nil)
 
 		for _, targetURL := range []string{
 			"http://sandbox-8080.example.com/internal/init",
@@ -393,7 +406,7 @@ func TestServeHTTPBlocksExecdInternalInitOnPort44772(t *testing.T) {
 			require.NotNil(t, host, targetURL)
 		}
 
-		pURI := NewProxy(context.Background(), provider, ModeURI, nil, nil, nil)
+		pURI := NewProxy(provider, ModeURI, nil, nil, nil)
 		req := httptest.NewRequest(http.MethodPost, "http://ingress.local/sandbox/8080/internal/init", nil)
 		host, status, err := pURI.getSandboxHostDefinition(req)
 		require.NoError(t, err)

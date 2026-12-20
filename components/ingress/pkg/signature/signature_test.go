@@ -80,6 +80,10 @@ func TestVerifySignature_OKAnd401(t *testing.T) {
 	v := &Verifier{Keys: map[string][]byte{"z": secret}}
 	assert.NoError(t, v.VerifySignature(sig, sb, port, exp))
 
+	var nilVerifier *Verifier
+	assert.ErrorIs(t, nilVerifier.VerifySignature(sig, sb, port, exp), ErrVerifierNotConfigured)
+	assert.ErrorIs(t, (&Verifier{}).VerifySignature(sig, sb, port, exp), ErrVerifierNotConfigured)
+
 	badSig := "00000000" + "z"
 	err := v.VerifySignature(badSig, sb, port, exp)
 	assert.Error(t, err)
@@ -203,6 +207,22 @@ func TestCheckIngressSecureAccess(t *testing.T) {
 		SandboxID:           sb,
 		Port:                port,
 	}), ErrSignatureRequired)
+}
+
+func TestCheckIngressSecureAccess_EmptyExpectedTokenNeverMatchesEmptyHeader(t *testing.T) {
+	for _, expected := range []string{"", "   "} {
+		for _, requested := range []string{"", "   "} {
+			err := CheckIngressSecureAccess(IngressAccessInput{
+				Secure:                    true,
+				ExpectedAccessToken:       expected,
+				SecureAccessHeaderPresent: true,
+				RequestedAccessToken:      requested,
+				SandboxID:                 "sb",
+				Port:                      8080,
+			})
+			assert.ErrorIs(t, err, ErrSecureHeaderMismatch, "expected=%q requested=%q", expected, requested)
+		}
+	}
 }
 
 func TestParseKeys(t *testing.T) {

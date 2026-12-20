@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://agentgateway.dev/schema/config
 #
-# Standalone agentgateway v1.7.0+ configuration for OpenSandbox Egress Forward Mode.
+# Standalone agentgateway v1.8.0+ configuration for OpenSandbox Egress Forward Mode.
 # Replace the demo Proxy-Authorization token before using outside local testing.
 
 frontendPolicies:

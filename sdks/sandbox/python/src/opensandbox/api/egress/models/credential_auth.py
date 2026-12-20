@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from attrs import define as _attrs_define
 
+from ..models.credential_auth_body_digest import CredentialAuthBodyDigest
 from ..models.credential_auth_type import CredentialAuthType
 from ..types import UNSET, Unset
 
@@ -41,7 +42,7 @@ class CredentialAuth:
     - `apiKey`: `type: apiKey` plus `name` and `credential`.
     - `customHeaders`: `type: customHeaders` plus `headers`.
     - `passthrough`: `type: passthrough`, no credential reference.
-    - typeless exchange: `type` omitted with only `credential` set. The
+    - typeless exchange: `type` omitted with `credential` set. The
       referenced credential must be exchange-sourced; egress resolves the
       header set per request from the credential's endpoint.
 
@@ -56,9 +57,16 @@ class CredentialAuth:
                 `basic` the referenced credential contains pre-encoded
                 base64(username:password). Required for `bearer`, `basic`,
                 `apiKey`, and the typeless exchange form; must be absent otherwise.
-            name (str | Unset): Request header name. Required for `apiKey`; must be absent otherwise.
+            name (str | Unset): Request header name. Required for `apiKey`; must be absent
+                otherwise. Reserved transport, framing, and forwarding headers
+                (`Host`, `Content-Length`, `Content-Type`, `Transfer-Encoding`,
+                `Connection`, `Upgrade`, `TE`, `Trailer`, `Proxy-Authorization`,
+                `Proxy-Authenticate`, `Forwarded`, `X-Forwarded-For`,
+                `X-Forwarded-Host`, `X-Forwarded-Proto`) are rejected with `400`.
             headers (list[CustomHeaderEntry] | Unset): Static header set. Required for `customHeaders`; must be absent
                 otherwise.
+            body_digest (CredentialAuthBodyDigest | Unset): Optional. Typeless exchange auth only. Resolve after buffering a
+                fixed-length body up to 1 MiB and send the SHA-256 digest of its forwarded bytes.
             substitutions (list[CredentialSubstitution] | Unset): Optional placeholder replacement set. Accepted for the
                 five static
                 kinds; must be absent for the typeless exchange form.
@@ -68,6 +76,7 @@ class CredentialAuth:
     credential: str | Unset = UNSET
     name: str | Unset = UNSET
     headers: list[CustomHeaderEntry] | Unset = UNSET
+    body_digest: CredentialAuthBodyDigest | Unset = UNSET
     substitutions: list[CredentialSubstitution] | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
@@ -85,6 +94,10 @@ class CredentialAuth:
             for headers_item_data in self.headers:
                 headers_item = headers_item_data.to_dict()
                 headers.append(headers_item)
+
+        body_digest: str | Unset = UNSET
+        if not isinstance(self.body_digest, Unset):
+            body_digest = self.body_digest.value
 
         substitutions: list[dict[str, Any]] | Unset = UNSET
         if not isinstance(self.substitutions, Unset):
@@ -104,6 +117,8 @@ class CredentialAuth:
             field_dict["name"] = name
         if headers is not UNSET:
             field_dict["headers"] = headers
+        if body_digest is not UNSET:
+            field_dict["bodyDigest"] = body_digest
         if substitutions is not UNSET:
             field_dict["substitutions"] = substitutions
 
@@ -135,6 +150,13 @@ class CredentialAuth:
 
                 headers.append(headers_item)
 
+        _body_digest = d.pop("bodyDigest", UNSET)
+        body_digest: CredentialAuthBodyDigest | Unset
+        if isinstance(_body_digest, Unset):
+            body_digest = UNSET
+        else:
+            body_digest = CredentialAuthBodyDigest(_body_digest)
+
         _substitutions = d.pop("substitutions", UNSET)
         substitutions: list[CredentialSubstitution] | Unset = UNSET
         if _substitutions is not UNSET:
@@ -149,6 +171,7 @@ class CredentialAuth:
             credential=credential,
             name=name,
             headers=headers,
+            body_digest=body_digest,
             substitutions=substitutions,
         )
 

@@ -14,6 +14,9 @@
 
 """Dependency-free constants shared across server layers."""
 
+DNS_LABEL_PATTERN = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
+DNS_SUBDOMAIN_PATTERN = rf"^(?:{DNS_LABEL_PATTERN}\.)*{DNS_LABEL_PATTERN}$"
+
 # Server-injected transport for execd lifecycle hooks; not user-settable.
 OPENSANDBOX_LIFECYCLE = "OPENSANDBOX_LIFECYCLE"
 
@@ -26,6 +29,7 @@ IDLE_TIMEOUT_MAX_SECONDS = 86400
 PROBE_TIMEOUT_MIN_SECONDS = 1
 PROBE_TIMEOUT_MAX_SECONDS = 10
 DEFAULT_PROBE_TIMEOUT_SECONDS = 2
+DEFAULT_SWEEP_CONCURRENCY = 16
 
 # OSEP-0009 renew-on-access bounds, shared by the API schema and the
 # extensions validation (re-exported as ACCESS_RENEW_EXTEND_SECONDS_MIN/MAX).

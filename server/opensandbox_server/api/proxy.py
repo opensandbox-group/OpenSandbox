@@ -33,7 +33,7 @@ import httpx
 import websockets
 from fastapi import APIRouter, Request, WebSocket, status
 from fastapi.exceptions import HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 from starlette.websockets import WebSocketDisconnect
 from websockets.asyncio.client import ClientConnection
@@ -51,7 +51,10 @@ from opensandbox_server.services.constants import (
     OPEN_SANDBOX_SECURE_ACCESS_HEADER,
     SandboxErrorCodes,
 )
+from opensandbox_server.tenants.configmap_provider import ConfigMapTenantProvider
 from opensandbox_server.tenants.context import set_current_tenant
+from opensandbox_server.tenants.file_provider import FileTenantProvider
+from opensandbox_server.tenants.http_provider import HTTPTenantProvider
 from opensandbox_server.tenants.provider import TenantProviderUnavailable
 
 logger = logging.getLogger(__name__)
@@ -187,6 +190,7 @@ def _filter_proxy_headers(
     extra_excluded: Optional[set[str]] = None,
     connection_header: Optional[str] = None,
     internal: bool = False,
+    forward_secure_access: bool = False,
 ) -> dict[str, str]:
     """Drop transport/auth headers while preserving app-level headers.
 
@@ -194,8 +198,12 @@ def _filter_proxy_headers(
     credentials which callers must explicitly provide on server-proxy requests.
 
     When *internal* is True the call originates from a server-managed API route
-    (e.g. ``/networkpolicy``) rather than from the external ``/proxy/{port}``
-    path, so egress-auth credentials resolved from the endpoint are preserved.
+    (e.g. ``/networkpolicy`` or ``/credential-vault``) rather than from the
+    external ``/proxy/{port}`` path, so egress-auth credentials resolved from
+    the endpoint are preserved. When *forward_secure_access* is also True
+    (internal routes traversing the ingress gateway with ``resolve_internal``
+    disabled), the endpoint-resolved secure-access token is forwarded so the
+    gateway can authenticate the hop and strip it before reaching the workload.
     """
     excluded = (
         set(HOP_BY_HOP_HEADERS) | set(SENSITIVE_HEADERS) | set(FORWARDED_HEADERS) | PROXY_CONTROL_HEADERS
@@ -215,9 +223,10 @@ def _filter_proxy_headers(
 
     if endpoint_headers:
         endpoint_header_excluded = {
-            OPEN_SANDBOX_SECURE_ACCESS_HEADER.lower(),
             OPEN_SANDBOX_EXECD_ACCESS_TOKEN_HEADER.lower(),
         } | FORWARDED_HEADERS
+        if not (internal and forward_secure_access):
+            endpoint_header_excluded.add(OPEN_SANDBOX_SECURE_ACCESS_HEADER.lower())
         if not internal:
             endpoint_header_excluded.add(OPEN_SANDBOX_EGRESS_AUTH_HEADER.lower())
         else:
@@ -321,7 +330,13 @@ async def _authenticate_websocket_tenant(websocket: WebSocket) -> bool:
         return False
 
     try:
-        tenant = await asyncio.to_thread(provider.lookup, api_key)
+        if isinstance(provider, (FileTenantProvider, ConfigMapTenantProvider)):
+            tenant = provider.lookup(api_key)
+        elif isinstance(provider, HTTPTenantProvider):
+            hit, cached_tenant = provider.lookup_cached(api_key)
+            tenant = cached_tenant if hit else await asyncio.to_thread(provider.lookup, api_key)
+        else:
+            tenant = await asyncio.to_thread(provider.lookup, api_key)
     except TenantProviderUnavailable:
         await _fail_client_websocket(
             websocket, status.WS_1011_INTERNAL_ERROR, "tenant provider unavailable"
@@ -429,6 +444,39 @@ def _reject_proxy_if_execd_auth_enabled(port: int) -> None:
         )
 
 
+_MAX_INTERNAL_ERROR_BODY_BYTES = 65536
+
+
+def _internal_proxy_error_code(status_code: int) -> str:
+    if status_code == status.HTTP_400_BAD_REQUEST:
+        return SandboxErrorCodes.INVALID_PARAMETER
+    if status_code == status.HTTP_401_UNAUTHORIZED:
+        return "UNAUTHORIZED"
+    if status_code == status.HTTP_403_FORBIDDEN:
+        return "FORBIDDEN"
+    if status_code == status.HTTP_404_NOT_FOUND:
+        return "NOT_FOUND"
+    if status_code == status.HTTP_409_CONFLICT:
+        return "CONFLICT"
+    if status_code == status.HTTP_412_PRECONDITION_FAILED:
+        return "PRECONDITION_FAILED"
+    if status_code >= status.HTTP_500_INTERNAL_SERVER_ERROR:
+        return SandboxErrorCodes.INTERNAL_ERROR
+    return SandboxErrorCodes.UNKNOWN_ERROR
+
+
+async def _read_bounded_error_message(resp: httpx.Response) -> str:
+    chunks: list[bytes] = []
+    remaining = _MAX_INTERNAL_ERROR_BODY_BYTES
+    async for chunk in resp.aiter_bytes():
+        if remaining <= 0:
+            break
+        piece = chunk[:remaining]
+        chunks.append(piece)
+        remaining -= len(piece)
+    return b"".join(chunks).decode("utf-8", errors="replace").strip()
+
+
 async def _proxy_http_request(
     request: Request,
     sandbox_id: str,
@@ -436,7 +484,7 @@ async def _proxy_http_request(
     full_path: str,
     *,
     internal: bool = False,
-) -> StreamingResponse:
+) -> Response:
     resolve_internal = get_config().proxy.resolve_internal
     if not internal:
         _reject_proxy_if_execd_auth_enabled(port)
@@ -452,8 +500,9 @@ async def _proxy_http_request(
         resolve_internal=resolve_internal,
         use_proxy_host=not resolve_internal,
     )
-    _verify_secure_access(endpoint, request.headers)
-    _schedule_proxy_renew(request, sandbox_id)
+    if not internal:
+        _verify_secure_access(endpoint, request.headers)
+        _schedule_proxy_renew(request, sandbox_id)
     query_string = request.scope.get("query_string", b"").decode()
     target_url = _build_proxy_target_url(endpoint, full_path, query_string, websocket=False)
     client: httpx.AsyncClient = request.app.state.http_client
@@ -474,6 +523,7 @@ async def _proxy_http_request(
             endpoint.headers,
             connection_header=request.headers.get("connection"),
             internal=internal,
+            forward_secure_access=internal and not resolve_internal,
         )
         # Forwarded headers are stripped above and rebuilt from the connection
         # observed by this trusted proxy, so clients cannot spoof transport state.
@@ -498,13 +548,45 @@ async def _proxy_http_request(
                     if header.strip()
                 )
             response_header_exclusions = hop_by_hop | SERVER_GENERATED_RESPONSE_HEADERS
+            if (
+                internal
+                and resp.status_code >= 400
+                and resp.status_code != status.HTTP_501_NOT_IMPLEMENTED
+                and "application/json" not in (resp.headers.get("content-type") or "").lower()
+            ):
+                # Control-plane routes (/networkpolicy, /credential-vault) specify
+                # JSON ErrorResponse for non-2xx statuses (except 501 dropEstablished,
+                # which the OpenAPI contract declares as text/plain), while the Go
+                # egress sidecar emits text/plain via http.Error().
+                raw_message = await _read_bounded_error_message(resp)
+                status_code = resp.status_code
+                json_excluded = response_header_exclusions | {
+                    "content-type",
+                    "content-length",
+                    "content-encoding",
+                }
+                forwarded_headers = {
+                    key.decode("latin-1"): value.decode("latin-1")
+                    for key, value in resp.headers.raw
+                    if key.decode("latin-1").lower() not in json_excluded
+                }
+                await _close_backend_response(resp)
+                return JSONResponse(
+                    status_code=status_code,
+                    content={
+                        "code": _internal_proxy_error_code(status_code),
+                        "message": raw_message or f"Sidecar returned HTTP {status_code}.",
+                    },
+                    headers=forwarded_headers,
+                )
+
             response_headers = [
                 (
                     key.lower(),
                     _rewrite_proxy_location(
                         value.decode("latin-1"), request, sandbox_id, port
                     ).encode("latin-1")
-                    if key.lower() == b"location"
+                    if (not internal and key.lower() == b"location")
                     else value,
                 )
                 for key, value in resp.headers.raw
@@ -563,9 +645,22 @@ async def _proxy_http_request(
     except HTTPException:
         raise
     except Exception as e:
+        logger.exception(f"Unexpected proxy error for sandbox={sandbox_id} port={port}: {e}")
         raise HTTPException(
-            status_code=500, detail=f"An internal error occurred in the proxy: {e}"
+            status_code=500,
+            detail={
+                "code": SandboxErrorCodes.INTERNAL_ERROR,
+                "message": "An internal error occurred in the proxy.",
+            },
         ) from e
+
+
+def _truncate_ws_close_reason(reason: str) -> str:
+    """RFC 6455 §5.5 caps close frame payload at 125 bytes (2-byte code + 123 UTF-8 bytes)."""
+    encoded = reason.encode("utf-8")
+    if len(encoded) <= 123:
+        return reason
+    return encoded[:123].decode("utf-8", errors="ignore")
 
 
 async def _fail_client_websocket(websocket: WebSocket, code: int, reason: str = "") -> None:
@@ -580,7 +675,7 @@ async def _fail_client_websocket(websocket: WebSocket, code: int, reason: str = 
     except RuntimeError:
         pass
     try:
-        await websocket.close(code=code, reason=reason[:123])
+        await websocket.close(code=code, reason=_truncate_ws_close_reason(reason))
     except RuntimeError:
         pass
 
@@ -653,10 +748,13 @@ async def _relay_backend_messages(
             else:
                 await websocket.send_text(payload)
     except websockets.ConnectionClosed as exc:
+        rcvd = exc.rcvd
+        close_code = rcvd.code if rcvd is not None else CloseCode.ABNORMAL_CLOSURE
+        close_reason = (rcvd.reason or "") if rcvd is not None else ""
         try:
             await websocket.close(
-                code=_client_websocket_close_code(exc.code),
-                reason=exc.reason or "",
+                code=_client_websocket_close_code(close_code),
+                reason=_truncate_ws_close_reason(close_reason),
             )
         except RuntimeError:
             pass
@@ -690,10 +788,14 @@ async def _proxy_websocket_request(
             f"Rejecting websocket proxy request for sandbox={sandbox_id} "
             f"port={port}: {exc.detail}"
         )
+        if isinstance(exc.detail, dict):
+            reason_msg = str(exc.detail.get("message") or exc.detail.get("code") or "")
+        else:
+            reason_msg = str(exc.detail) if exc.detail else ""
         await _fail_client_websocket(
             websocket,
             status.WS_1011_INTERNAL_ERROR,
-            str(exc.detail) if exc.detail else "",
+            reason_msg,
         )
         return
 
@@ -755,7 +857,7 @@ async def _proxy_websocket_request(
             f"port={port}: {exc}"
         )
         await _fail_client_websocket(websocket, status.WS_1008_POLICY_VIOLATION, "")
-    except OSError as exc:
+    except (OSError, asyncio.TimeoutError) as exc:
         logger.warning(
             f"Could not connect websocket proxy for sandbox={sandbox_id} "
             f"port={port}: {exc}"
@@ -808,8 +910,8 @@ _PROXY_OPENAPI_EXTRA = {
 
 # Keep the multi-method route first for runtime dispatch so 405 responses retain
 # the complete Allow header. The method-specific routes provide unique OpenAPI IDs.
-# Merge response metadata via openapi_extra after FastAPI adds validation errors;
-# responses={"default": ...} would suppress its automatic 422 response.
+# Response metadata is merged via openapi_extra. main.py drops FastAPI's
+# automatic 422 from these operations: "default" already covers server errors.
 router.add_api_route(
     "/sandboxes/{sandbox_id}/proxy/{port}",
     proxy_sandbox_endpoint_root,

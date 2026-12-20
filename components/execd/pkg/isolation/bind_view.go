@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/alibaba/opensandbox/execd/pkg/util/glob"
 	"github.com/alibaba/opensandbox/execd/pkg/vfs"
 )
 
@@ -84,7 +85,7 @@ func (b *BindView) rawResolve(path string) (string, error) {
 	} else if cleaned == b.Source {
 		cleaned = "."
 	}
-	if strings.HasPrefix(cleaned, "..") {
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("path traversal denied: %s", path)
 	}
 	return filepath.Join(b.Source, cleaned), nil
@@ -227,8 +228,8 @@ func (b *BindView) Open(path string) (*os.File, error) {
 // relative to the source root, matching MergedView.Search's convention; the
 // router rebases rewritten-route results onto the namespace mount path.
 func (b *BindView) Search(root, pattern string) ([]string, error) {
-	if _, err := filepath.Match(pattern, ""); err != nil {
-		return nil, err
+	if !glob.ValidPattern(pattern) {
+		return nil, filepath.ErrBadPattern
 	}
 	rootP, err := b.resolve(root)
 	if err != nil {
@@ -250,7 +251,7 @@ func (b *BindView) Search(root, pattern string) ([]string, error) {
 		if relErr != nil {
 			return nil //nolint:nilerr // skip paths outside the source
 		}
-		if matched, _ := filepath.Match(pattern, filepath.Base(rel)); matched {
+		if matched, _ := glob.PathMatch(pattern, filepath.Base(rel)); matched {
 			results = append(results, rel)
 		}
 		return nil

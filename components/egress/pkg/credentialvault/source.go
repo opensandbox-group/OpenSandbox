@@ -75,18 +75,9 @@ func (r *SourceRegistry) Create(raw json.RawMessage) (CredentialSource, error) {
 	return factory(raw)
 }
 
-// SupportedTypes returns all registered source type names.
-func (r *SourceRegistry) SupportedTypes() []string {
-	types := make([]string, 0, len(r.factories))
-	for t := range r.factories {
-		types = append(types, t)
-	}
-	return types
-}
-
 func extractSourceType(raw json.RawMessage) (string, error) {
 	if len(raw) == 0 {
-		return "inline", nil
+		return "", fmt.Errorf("credential source is required")
 	}
 	var envelope struct {
 		Type string `json:"type"`
@@ -95,7 +86,7 @@ func extractSourceType(raw json.RawMessage) (string, error) {
 		return "", fmt.Errorf("parse credential source: %w", err)
 	}
 	if envelope.Type == "" {
-		return "inline", nil
+		return "", fmt.Errorf("credential source type is required")
 	}
 	return envelope.Type, nil
 }

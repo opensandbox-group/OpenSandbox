@@ -68,7 +68,7 @@ export interface Sandboxes {
   deleteSandbox(sandboxId: SandboxId, signal?: AbortSignal): Promise<void>;
 
   pauseSandbox(sandboxId: SandboxId): Promise<void>;
-  resumeSandbox(sandboxId: SandboxId): Promise<void>;
+  resumeSandbox(sandboxId: SandboxId, signal?: AbortSignal, timeoutSeconds?: number): Promise<void>;
 
   renewSandboxExpiration(
     sandboxId: SandboxId,

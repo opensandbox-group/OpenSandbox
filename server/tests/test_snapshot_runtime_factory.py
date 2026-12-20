@@ -29,6 +29,7 @@ from opensandbox_server.config import (
 from opensandbox_server.services.docker.snapshot_runtime import DockerSnapshotRuntime
 from opensandbox_server.services.fast_sandbox.snapshot_runtime import FastSandboxSnapshotRuntime
 from opensandbox_server.services.k8s.snapshot_runtime import KubernetesSnapshotRuntime
+from opensandbox_server.services.snapshot_models import SnapshotCreateSource
 from opensandbox_server.services.snapshot_runtime import SnapshotRuntime
 from opensandbox_server.services.snapshot_runtime_factory import (
     CompositeSnapshotRuntime,
@@ -136,6 +137,7 @@ class _DispatchStubRuntime:
         *,
         namespace: str | None = None,
         mode: str | None = None,
+        create_source: SnapshotCreateSource | None = None,
     ):
         self.created.append((snapshot_id, sandbox_id, namespace))
         return None
@@ -282,3 +284,80 @@ def test_create_snapshot_runtime_passes_workload_provider_to_k8s_runtime() -> No
     assert isinstance(runtime, CompositeSnapshotRuntime)
     assert runtime.default.supports_create_snapshot() is False
     assert runtime.supports_create_snapshot() is True
+
+
+def test_composite_runtime_forwards_restore_config_and_retire_snapshot_cr() -> None:
+    from opensandbox_server.services.snapshot_models import SnapshotRestoreConfig
+
+    class _ModernFsbStub(_DispatchStubRuntime):
+        def __init__(self) -> None:
+            super().__init__("fsb")
+            self.deleted_with_cfg: list[tuple[str, SnapshotRestoreConfig | None]] = []
+            self.retired: list[tuple[str, str | None, str | None]] = []
+
+        def delete_snapshot(
+            self,
+            snapshot_id: str,
+            image=None,
+            *,
+            namespace: str | None = None,
+            source_sandbox_id: str | None = None,
+            restore_config: SnapshotRestoreConfig | None = None,
+        ) -> None:
+            del image, namespace, source_sandbox_id
+            self.deleted_with_cfg.append((snapshot_id, restore_config))
+
+        def retire_snapshot_cr(
+            self,
+            snapshot_id: str,
+            *,
+            namespace: str | None = None,
+            source_sandbox_id: str | None = None,
+            restore_config: SnapshotRestoreConfig | None = None,
+            mode: str | None = None,
+        ) -> None:
+            del source_sandbox_id, restore_config
+            self.retired.append((snapshot_id, namespace, mode))
+
+    default = _DispatchStubRuntime("k8s")
+    fsb = _ModernFsbStub()
+    composite = _composite(default, fsb)
+    cfg = SnapshotRestoreConfig(
+        image="oci://reg/snap@sha256:" + "a" * 64,
+        backend="fsb",
+        pool_ref="pool-a",
+        fsb_snapshot_id="pair-1",
+    )
+
+    composite.delete_snapshot(
+        "snap-fsb",
+        image=cfg.image,
+        namespace="tenant-a",
+        source_sandbox_id="fsb-001",
+        restore_config=cfg,
+    )
+    composite.delete_snapshot(
+        "snap-k8s",
+        image="img",
+        namespace="tenant-a",
+        source_sandbox_id="sbx-001",
+        restore_config=cfg,
+    )
+    composite.retire_snapshot_cr(
+        "snap-fsb",
+        namespace="tenant-a",
+        source_sandbox_id="fsb-001",
+        restore_config=cfg,
+        mode="rootfsOnly",
+    )
+    # Default backend without retire_snapshot_cr is a clean no-op.
+    composite.retire_snapshot_cr(
+        "snap-k8s",
+        namespace="tenant-a",
+        source_sandbox_id="sbx-001",
+        restore_config=cfg,
+    )
+
+    assert fsb.deleted_with_cfg == [("snap-fsb", cfg)]
+    assert default.deleted == [("snap-k8s", "sbx-001")]
+    assert fsb.retired == [("snap-fsb", "tenant-a", "rootfsOnly")]

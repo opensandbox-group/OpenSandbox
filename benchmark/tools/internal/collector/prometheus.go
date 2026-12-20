@@ -525,6 +525,41 @@ func hasContainerMatching(pod *corev1.Pod, keywords ...string) bool {
 }
 
 func resolveContainerMetricsPort(pod *corev1.Pod, containerHints []string, annotPort, fallbackPort int) int {
+	findPort := func(c corev1.Container) int {
+		for _, p := range c.Ports {
+			pn := strings.ToLower(p.Name)
+			if pn == "metrics" || pn == "http-metrics" || strings.Contains(pn, "metric") {
+				return int(p.ContainerPort)
+			}
+		}
+		return 0
+	}
+
+	// Prefer exact container-name matches over substring matches so a container
+	// like "fastlet" without declared ports does not fall through and steal the
+	// metrics port of a sidecar such as "fastlet-proxy" (:9093).
+	if len(containerHints) > 0 {
+		exactMatched := false
+		for _, c := range pod.Spec.Containers {
+			cn := strings.ToLower(c.Name)
+			for _, h := range containerHints {
+				if cn == h {
+					exactMatched = true
+					if port := findPort(c); port > 0 {
+						return port
+					}
+					break
+				}
+			}
+		}
+		if exactMatched {
+			if annotPort > 0 {
+				return annotPort
+			}
+			return fallbackPort
+		}
+	}
+
 	for _, c := range pod.Spec.Containers {
 		cn := strings.ToLower(c.Name)
 		matched := len(containerHints) == 0
@@ -537,11 +572,8 @@ func resolveContainerMetricsPort(pod *corev1.Pod, containerHints []string, annot
 		if !matched {
 			continue
 		}
-		for _, p := range c.Ports {
-			pn := strings.ToLower(p.Name)
-			if pn == "metrics" || pn == "http-metrics" || strings.Contains(pn, "metric") {
-				return int(p.ContainerPort)
-			}
+		if port := findPort(c); port > 0 {
+			return port
 		}
 	}
 	if annotPort > 0 {
@@ -773,6 +805,19 @@ func ComputeDeltas(before, after *PromSnapshot) map[string]float64 {
 	addCounterWithLabelBreakdown(deltas, beforeMS, afterMS, "egress_dns_query_failed_total", "reason")
 	if v := counterDelta(beforeMS.Sum("egress_policy_denied_total", nil), afterMS.Sum("egress_policy_denied_total", nil)); len(afterMS.Samples["egress_policy_denied_total"]) > 0 {
 		deltas["egress_policy_denied_total"] = v
+	}
+
+	// 5. Experimental L1 soft memory reclamation metrics (fast-sandbox#341 / #344 / #458).
+	addCounterWithLabelBreakdown(deltas, beforeMS, afterMS, "fast_sandbox_soft_memory_reclaimed_bytes_total", "method")
+	addCounterWithMultiLabelBreakdown(deltas, beforeMS, afterMS, "fast_sandbox_soft_memory_reclaim_oom_events_total", []string{"scope", "reclaim_state"})
+	addHistogramDeltaByLabel(deltas, beforeMS, afterMS, "fast_sandbox_soft_memory_reclaim_balloon_api_duration_seconds", "operation")
+	if len(afterMS.Samples["fast_sandbox_soft_memory_reclaim_balloon_inflated_mib"]) > 0 {
+		deltas["fast_sandbox_soft_memory_reclaim_balloon_inflated_mib"] = afterMS.Sum("fast_sandbox_soft_memory_reclaim_balloon_inflated_mib", nil)
+	}
+	for state, val := range afterMS.SumByLabel("fast_sandbox_soft_memory_reclaim_sandboxes", "state") {
+		if state != "" {
+			deltas[fmt.Sprintf("fast_sandbox_soft_memory_reclaim_sandboxes{state=%q}", state)] = val
+		}
 	}
 
 	return deltas

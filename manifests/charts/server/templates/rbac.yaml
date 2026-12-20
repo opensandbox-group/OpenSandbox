@@ -12,8 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Operational RBAC for the server: pods/pvcs/secrets management, CR access,
-# and the binding to the server ServiceAccount.
+# Operational RBAC for the server: least-privilege pod/pvc/secret access,
+# workload CR management (BatchSandbox, Pool, SandboxSnapshot, agent-sandbox,
+# fast-sandbox), optional namespace-scoped mode, and self-scoped TokenRequest
+# minting for FastPath caller authentication.
+{{- $rbac := .Values.rbac | default dict }}
+{{- if ne $rbac.create false }}
+{{- $clusterScoped := true }}
+{{- if and (hasKey $rbac "clusterScoped") (ne $rbac.clusterScoped nil) }}
+{{- $clusterScoped = $rbac.clusterScoped }}
+{{- end }}
+{{- if $clusterScoped }}
 ---
 apiVersion: {{ include "opensandbox-server.rbac.apiVersion" . }}
 kind: ClusterRole
@@ -22,48 +31,13 @@ metadata:
   labels:
     {{- include "opensandbox-server.labels" . | nindent 4 }}
 rules:
-  - apiGroups: [""]
-    resources: ["pods", "pods/status", "pods/log", "events", "services", "configmaps"]
-    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+{{ include "opensandbox-server.rbac.workloadRules" . }}
   - apiGroups: [""]
     resources: ["namespaces"]
     verbs: ["get", "list"]
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["create", "delete", "get"]
-  - apiGroups: [""]
-    resources: ["persistentvolumeclaims"]
-    verbs: ["create", "delete", "get", "list", "patch"]
   - apiGroups: ["node.k8s.io"]
     resources: ["runtimeclasses"]
     verbs: ["get", "list"]
-  - apiGroups: ["sandbox.opensandbox.io"]
-    resources: ["batchsandboxes", "batchsandboxes/status", "batchsandboxes/finalizers"]
-    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
-  - apiGroups: ["sandbox.opensandbox.io"]
-    resources: ["pools", "pools/status", "pools/finalizers"]
-    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
-  - apiGroups: ["sandbox.opensandbox.io"]
-    resources: ["sandboxsnapshots", "sandboxsnapshots/status", "sandboxsnapshots/finalizers"]
-    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
-  # Fsb: Sandbox CR reads power Get/List, and patch persists the OSEP-0024
-  # idle-policy annotation at create; SandboxTemplate
-  # CRUD powers the /templates management API; SandboxSnapshot
-  # watches power fsb snapshot status convergence; SandboxPool
-  # reads (informer LIST/WATCH) resolve the pool resource mode, default
-  # resources and action handlers at create.
-  - apiGroups: ["sandbox.fast.io"]
-    resources: ["sandboxes"]
-    verbs: ["get", "list", "watch", "patch"]
-  - apiGroups: ["sandbox.fast.io"]
-    resources: ["sandboxpools"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["sandbox.fast.io"]
-    resources: ["sandboxtemplates"]
-    verbs: ["create", "delete", "get", "list", "watch"]
-  - apiGroups: ["sandbox.fast.io"]
-    resources: ["sandboxsnapshots"]
-    verbs: ["get", "list", "watch"]
 ---
 apiVersion: {{ include "opensandbox-server.rbac.apiVersion" . }}
 kind: ClusterRoleBinding
@@ -79,3 +53,67 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "opensandbox-server.serviceAccountName" . }}
     namespace: {{ include "opensandbox-server.namespace" . }}
+{{- else }}
+{{- $workloadNamespaces := include "opensandbox-server.workloadNamespaces" . | fromJsonArray }}
+{{- range $ns := $workloadNamespaces }}
+---
+apiVersion: {{ include "opensandbox-server.rbac.apiVersion" $ }}
+kind: Role
+metadata:
+  name: {{ include "opensandbox-server.roleName" $ }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "opensandbox-server.labels" $ | nindent 4 }}
+rules:
+{{ include "opensandbox-server.rbac.workloadRules" $ }}
+---
+apiVersion: {{ include "opensandbox-server.rbac.apiVersion" $ }}
+kind: RoleBinding
+metadata:
+  name: {{ include "opensandbox-server.fullname" $ }}-rolebinding
+  namespace: {{ $ns }}
+  labels:
+    {{- include "opensandbox-server.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "opensandbox-server.roleName" $ }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "opensandbox-server.serviceAccountName" $ }}
+    namespace: {{ include "opensandbox-server.namespace" $ }}
+{{- end }}
+{{- end }}
+{{- $tokenMinter := $rbac.tokenMinter | default dict }}
+{{- if ne $tokenMinter.enabled false }}
+---
+apiVersion: {{ include "opensandbox-server.rbac.apiVersion" . }}
+kind: Role
+metadata:
+  name: {{ include "opensandbox-server.fullname" . }}-sa-token-minter
+  namespace: {{ include "opensandbox-server.namespace" . }}
+  labels:
+    {{- include "opensandbox-server.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["serviceaccounts/token"]
+    resourceNames: [{{ include "opensandbox-server.tokenMinterServiceAccountName" . | quote }}]
+    verbs: ["create"]
+---
+apiVersion: {{ include "opensandbox-server.rbac.apiVersion" . }}
+kind: RoleBinding
+metadata:
+  name: {{ include "opensandbox-server.fullname" . }}-sa-token-minter
+  namespace: {{ include "opensandbox-server.namespace" . }}
+  labels:
+    {{- include "opensandbox-server.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "opensandbox-server.fullname" . }}-sa-token-minter
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "opensandbox-server.serviceAccountName" . }}
+    namespace: {{ include "opensandbox-server.namespace" . }}
+{{- end }}
+{{- end }}

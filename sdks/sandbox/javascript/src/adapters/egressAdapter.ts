@@ -15,7 +15,7 @@
 import type { EgressClient } from "../openapi/egressClient.js";
 import { throwOnOpenApiFetchError } from "./openapiError.js";
 import type { paths as EgressPaths } from "../api/egress.js";
-import { SandboxApiException, SandboxError } from "../core/exceptions.js";
+import { SandboxApiException, SandboxError, SandboxException } from "../core/exceptions.js";
 import type {
   CredentialBindingMetadata,
   CredentialBindingListResponse,
@@ -145,11 +145,12 @@ function sanitizeCredentialAuthMetadata(
     }
     return auth;
   }
-  // Typeless exchange form: credential reference only.
   if (raw.credential != null) {
-    return {
+    const auth: NonNullable<CredentialBindingMetadata["auth"]> = {
       credential: expectString(raw.credential, `${context}.credential`),
     };
+    if (raw.bodyDigest === "sha256") auth.bodyDigest = raw.bodyDigest;
+    return auth;
   }
   throw new Error(`${context}: expected "type" or "credential"`);
 }
@@ -295,6 +296,9 @@ export class EgressAdapter implements Egress, CredentialVault {
     try {
       response = await this.rawFetch(this.credentialVaultUrl(path), init);
     } catch (err) {
+      if (err instanceof SandboxException) {
+        throw err;
+      }
       const message = err instanceof Error ? err.message : String(err);
       throw new SandboxApiException({
         message: `${operation} failed: ${message}`,

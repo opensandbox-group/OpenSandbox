@@ -48,6 +48,7 @@ const (
 	StepKernel         = "kernel"
 	StepHelm           = "helm"
 	StepControllerCIDR = "controller-cidr"
+	StepOTelWiring     = "otel-wiring"
 	StepWaitReady      = "wait-ready"
 	StepPullSecrets    = "pull-secrets"
 	StepOverlayBDCreds = "overlaybd-creds"
@@ -96,7 +97,7 @@ var upSteps = []upStepDef{
 		return nil
 	}},
 	{StepRunnerRBAC, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
-		return p.ensureRunnerRBAC(ctx, e.rc.kube, e.benchNS)
+		return p.ensureRunnerRBAC(ctx, e.rc.kube, e.benchNS, e.systemNS)
 	}},
 	{StepLoggingConfig, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
 		return p.ensureFastSandboxLoggingConfig(ctx, e.rc.kube, e.systemNS, e.resourceNS)
@@ -136,6 +137,9 @@ var upSteps = []upStepDef{
 	}},
 	{StepControllerCIDR, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
 		return p.ensureControllerNetworkCIDR(ctx, e.rc, e.prof, e.systemNS)
+	}},
+	{StepOTelWiring, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
+		return p.ensureFastSandboxOTelEnv(ctx, e.rc, e.prof, e.systemNS)
 	}},
 	{StepWaitReady, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
 		return p.waitForStackReady(ctx, e.rc, e.prof, e.systemNS)

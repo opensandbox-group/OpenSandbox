@@ -129,11 +129,17 @@ The following table lists the configurable parameters of the chart and their def
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| configToml | string | `"[server]\nhost = \"0.0.0.0\"\nport = 80\napi_key = \"\"\n\n[log]\nlevel = \"INFO\"\n\n[runtime]\ntype = \"kubernetes\"\nexecd_image = \"sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/execd:release-1.3.0\"\n\n[kubernetes]\nkubeconfig_path = \"\"\nnamespace = \"opensandbox\"\ninformer_resync_seconds = 300\ninformer_watch_timeout_seconds = 60\nworkload_provider = \"batchsandbox\"\nbatchsandbox_template_file = \"/etc/opensandbox/example.batchsandbox-template.yaml\"\n\n[egress]\nimage = \"sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/egress:release-1.3.0\"\nmode = \"dns+nft\"\n"` | Server config (TOML). Mounted at /etc/opensandbox/config.toml. [kubernetes].namespace below is the sandbox workload namespace: the chart does not create it, so create it before submitting workloads (see README). |
+| configToml | string | `"[server]\nhost = \"0.0.0.0\"\nport = 80\napi_key = \"\"\ntimeout_graceful_shutdown = 30\n\n[log]\nlevel = \"INFO\"\n\n[runtime]\ntype = \"kubernetes\"\nexecd_image = \"sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/execd:release-1.3.2-rc.1\"\n\n[kubernetes]\nkubeconfig_path = \"\"\nnamespace = \"opensandbox\"\ninformer_resync_seconds = 300\ninformer_watch_timeout_seconds = 60\nworkload_provider = \"batchsandbox\"\nbatchsandbox_template_file = \"/etc/opensandbox/example.batchsandbox-template.yaml\"\n\n[egress]\nimage = \"sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/egress:release-1.3.2-rc.1\"\nmode = \"dns+nft\"\n"` | Server config (TOML). Mounted at /etc/opensandbox/config.toml. [kubernetes].namespace below is the sandbox workload namespace: the chart does not create it, so create it before submitting workloads (see README). |
+| extraFiles | object | `{}` | Additional non-secret text files mounted read-only at /etc/opensandbox/<name>. Contents are literal strings; config.toml and path names are forbidden. fastpath-ca is reserved when server.fastpath.caConfigMap is set. Changes trigger a server rollout. |
 | fullnameOverride | string | `"opensandbox-server"` | Resource names and app.kubernetes.io/name are fixed to this value, independent of release name |
 | imagePullSecrets | list | `[]` | Image pull secrets for the server deployment. Each entry: {name: <secret-name>}. |
 | nameOverride | string | `""` | Override the name of the chart |
 | namespaceOverride | string | `""` | Override the namespace (default: opensandbox-system) |
+| rbac.clusterScoped | bool | `true` | Create a ClusterRole/ClusterRoleBinding (required for multi-tenant mode, cross-namespace workloads, or RuntimeClass validation). Set false to render namespace-scoped Role/RoleBinding resources instead. |
+| rbac.create | bool | `true` | Specifies whether RBAC resources should be created for the server ServiceAccount. |
+| rbac.tokenMinter.enabled | bool | `true` | Grant the server ServiceAccount permission to mint audience-scoped tokens for itself (serviceaccounts/token, resourceNames-fenced) when FastPath caller authentication is enabled. |
+| rbac.tokenMinter.serviceAccountName | string | `""` | Target ServiceAccount name fenced in resourceNames for FastPath TokenRequest minting. Empty defaults to the server's own ServiceAccount name. |
+| rbac.workloadNamespaces | list | `[]` | Target workload namespaces when rbac.clusterScoped is false. Empty defaults to [kubernetes].namespace in configToml (or "default" when unset, matching server runtime resolution). |
 | server.affinity | object | `{}` | Affinity for the server pod. |
 | server.containerSecurityContext | object | `{}` | Container-level security context for the server container. |
 | server.env | list | `[]` | Additional environment variables for the server container. |
@@ -149,15 +155,18 @@ The following table lists the configurable parameters of the chart and their def
 | server.image.pullPolicy | string | `"IfNotPresent"` | Server image pull policy. |
 | server.image.repository | string | `"sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/server"` | Server image repository. |
 | server.image.tag | string | `""` | Server image tag. Empty uses the release-<appVersion> image tag published for this chart version. |
+| server.lifecycle | object | `{}` | Container lifecycle hooks. Empty (`{}`) uses a default 5s preStop exec sleep so Service endpoints drain before uvicorn receives SIGTERM; supply a custom lifecycle map to override without merging into the default hook, or set to null to omit lifecycle hooks. Hook commands must exist in the server image. |
 | server.nodeSelector | object | `{}` | Node selector for the server pod. |
 | server.podAnnotations | object | `{}` | Extra annotations for the server pod. |
 | server.podLabels | object | `{}` | Extra labels for the server pod. |
 | server.podSecurityContext | object | `{}` | Pod-level security context for the server pod. |
 | server.priorityClassName | string | `""` | Priority class name for the server pod. |
 | server.replicaCount | int | `1` | Number of server replicas. Keep one active server; multi-replica HA is not supported yet. |
-| server.resources | object | `{"limits":{"cpu":"2","memory":"8Gi"},"requests":{"cpu":"1","memory":"4Gi"}}` | Resource requests and limits |
+| server.resources | object | `{"limits":{"cpu":"4","memory":"8Gi"},"requests":{"cpu":"2","memory":"4Gi"}}` | Resource requests and limits (1:2 overcommit ratio). |
 | server.service.nodePort | string | `""` | Node port to bind when type is not ClusterIP. Empty lets Kubernetes allocate one from the cluster node-port range. |
 | server.service.type | string | `"ClusterIP"` | Service type for the server. Set to NodePort or LoadBalancer to reach the server from outside the cluster. |
+| server.strategy | object | `{"type":"Recreate"}` | Deployment update strategy. Recreate keeps one active server; changing this does not enable general multi-replica HA. |
+| server.terminationGracePeriodSeconds | int | `45` | Pod termination grace period in seconds. Covers the 5s preStop endpoint-drain delay plus uvicorn's 30s graceful shutdown window. Null keeps the Kubernetes default; zero is honored. |
 | server.tolerations | list | `[]` | Tolerations for the server pod. |
 | server.topologySpreadConstraints | list | `[]` | Topology spread constraints for the server pod. |
 | server.volumeMounts | list | `[]` | Additional volume mounts for the server container. |

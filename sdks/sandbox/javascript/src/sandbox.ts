@@ -76,8 +76,6 @@ const unavailableIsolation: IsolationService = {
       available: false,
       setpriv_available: false,
       userns_available: false,
-      commit_supported: false,
-      diff_supported: false,
     });
   },
   list(): Promise<IsolatedSessionSummary[]> {
@@ -140,19 +138,20 @@ export interface SandboxCreateOptions {
   adapterFactory?: AdapterFactory;
 
   /**
-   * Container image uri, e.g. `python:3.11`
+   * Container image uri, e.g. `python:3.11`. Optional for snapshot restore or pool-only allocation.
    */
   image?:
     | string
     | { uri: string; auth?: { username: string; password: string } };
   /**
    * Snapshot identifier to restore from.
-   * Mutually exclusive with `image`.
+   * Mutually exclusive with `image` and `extensions.poolRef`.
    */
   snapshotId?: string;
 
   /**
-   * Entrypoint command for the sandbox (defaults to tail -f /dev/null).
+   * Entrypoint command. Image creation defaults to `["tail", "-f", "/dev/null"]`;
+   * omitted for snapshot restore or pool-only allocation so the provider can supply it.
    */
   entrypoint?: string[];
   /**
@@ -198,6 +197,8 @@ export interface SandboxCreateOptions {
 
   /**
    * Resource limits applied to the sandbox container.
+   * Defaults to `{"cpu": "1", "memory": "2Gi"}` for image/snapshot creation;
+   * omitted for pool-only allocation so the provider can supply them.
    *
    * This is forwarded to the Lifecycle API as `resourceLimits`.
    */
@@ -531,11 +532,20 @@ export class Sandbox {
   }
 
   static async create(opts: SandboxCreateOptions): Promise<Sandbox> {
-    if (opts.inheritSnapshotResources && !opts.snapshotId) {
-      throw new Error("inheritSnapshotResources requires a snapshot ID");
+    const hasPoolRef = Boolean(opts.extensions?.poolRef?.trim());
+    const hasSnapshotId = Boolean(opts.snapshotId?.trim());
+    const snapshotId = hasPoolRef ? undefined : opts.snapshotId;
+    if (hasPoolRef) {
+      if (hasSnapshotId) {
+        throw new Error("snapshotId cannot be used together with extensions.poolRef");
+      }
+    } else if ((opts.image == null) === (opts.snapshotId == null)) {
+      throw new Error(
+        "Specify exactly one of image or snapshotId, or use extensions.poolRef for a pool allocation"
+      );
     }
-    if ((opts.image == null) === (opts.snapshotId == null)) {
-      throw new Error("Exactly one of image or snapshotId must be provided");
+    if (opts.inheritSnapshotResources && !snapshotId) {
+      throw new Error("inheritSnapshotResources requires a snapshot ID");
     }
     if (!(opts.skipHealthCheck ?? false) && opts.healthCheckPollingInterval !== undefined) {
       validatePollingInterval(opts.healthCheckPollingInterval);
@@ -603,11 +613,20 @@ export class Sandbox {
       );
     }
 
+    const hasWorkloadSource = opts.image != null || snapshotId != null;
     const req: CreateSandboxRequest = {
-      image: opts.image == null ? undefined : toImageSpec(opts.image),
-      snapshotId: opts.snapshotId,
-      entrypoint: opts.entrypoint ?? DEFAULT_ENTRYPOINT,
-      resourceLimits: opts.resource ?? (opts.inheritSnapshotResources && opts.snapshotId ? undefined : DEFAULT_RESOURCE_LIMITS),
+      ...(opts.image == null ? {} : { image: toImageSpec(opts.image) }),
+      ...(snapshotId == null ? {} : { snapshotId }),
+      ...(opts.entrypoint !== undefined
+        ? { entrypoint: opts.entrypoint }
+        : opts.image != null
+          ? { entrypoint: DEFAULT_ENTRYPOINT }
+          : {}),
+      ...(opts.resource !== undefined
+        ? { resourceLimits: opts.resource }
+        : hasWorkloadSource && !opts.inheritSnapshotResources
+          ? { resourceLimits: DEFAULT_RESOURCE_LIMITS }
+          : {}),
       resourceRequests: opts.resourceRequests,
       secureAccess: opts.secureAccess ?? false,
       env: opts.env ?? {},
@@ -632,17 +651,27 @@ export class Sandbox {
     const startupSource =
       typeof opts.image === "string"
         ? opts.image
-        : opts.image?.uri ?? opts.snapshotId;
+        : opts.image?.uri ?? snapshotId;
     const createStarted = Date.now();
+    const interval = opts.healthCheckPollingInterval ?? DEFAULT_HEALTH_CHECK_POLLING_INTERVAL_MILLIS;
+    const endpointPollingInterval = interval > 0 ? interval : DEFAULT_HEALTH_CHECK_POLLING_INTERVAL_MILLIS;
     try {
       const created = await sandboxes.createSandbox(req, opts.signal);
       sandboxId = created.id as SandboxId;
 
-      const endpoint = await sandboxes.getSandboxEndpoint(
-        sandboxId,
-        DEFAULT_EXECD_PORT,
-        connectionConfig.useServerProxy,
+      const budget = new ReadinessBudget(
+        opts.readyTimeoutSeconds ?? DEFAULT_READY_TIMEOUT_SECONDS,
         opts.signal,
+      );
+      const endpoint = await budget.endpoint(
+        (signal) =>
+          sandboxes.getSandboxEndpoint(
+            sandboxId!,
+            DEFAULT_EXECD_PORT,
+            connectionConfig.useServerProxy,
+            signal,
+          ),
+        endpointPollingInterval,
       );
       const execdBaseUrl = `${connectionConfig.protocol}://${endpoint.endpoint}`;
 
@@ -657,8 +686,8 @@ export class Sandbox {
         lifecycleBaseUrl,
         sandboxId,
         endpoint.origin,
-        undefined,
-        undefined,
+        budget,
+        endpointPollingInterval,
         opts.signal,
       );
 
@@ -691,18 +720,10 @@ export class Sandbox {
       });
 
       if (!(opts.skipHealthCheck ?? false)) {
-        await sbx.waitUntilReady({
-          readyTimeoutSeconds:
-            opts.readyTimeoutSeconds ?? DEFAULT_READY_TIMEOUT_SECONDS,
-          pollingIntervalMillis:
-            opts.healthCheckPollingInterval ??
-            DEFAULT_HEALTH_CHECK_POLLING_INTERVAL_MILLIS,
-          healthCheck: opts.healthCheck,
-          signal: opts.signal,
-        });
+        await sbx.checkReadiness(budget, interval, opts.healthCheck);
       }
 
-      reportSandboxCreateMetric(connectionConfig, {
+      void reportSandboxCreateMetric(connectionConfig, {
         sandboxId,
         image: startupSource,
         createDurationMs: Date.now() - createStarted,
@@ -711,7 +732,7 @@ export class Sandbox {
 
       return sbx;
     } catch (err) {
-      reportSandboxCreateMetric(connectionConfig, {
+      const metricDone = reportSandboxCreateMetric(connectionConfig, {
         sandboxId,
         image: startupSource,
         createDurationMs: Date.now() - createStarted,
@@ -726,6 +747,7 @@ export class Sandbox {
           } catch {
             // Preserve the caller's abort error if sandbox cleanup fails.
           } finally {
+            await metricDone;
             if (connectionConfig !== baseConnectionConfig) {
               await connectionConfig.closeTransport().catch(() => undefined);
             }
@@ -741,7 +763,9 @@ export class Sandbox {
         }
       }
       if (connectionConfig !== baseConnectionConfig) {
-        await connectionConfig.closeTransport();
+        void metricDone.finally(() => {
+          void connectionConfig.closeTransport().catch(() => undefined);
+        });
       }
       throw err;
     }
@@ -824,15 +848,25 @@ export class Sandbox {
     let sandboxId: SandboxId | undefined;
     const startupSource = `template:${opts.templateId}`;
     const createStarted = Date.now();
+    const interval = opts.healthCheckPollingInterval ?? DEFAULT_HEALTH_CHECK_POLLING_INTERVAL_MILLIS;
+    const endpointPollingInterval = interval > 0 ? interval : DEFAULT_HEALTH_CHECK_POLLING_INTERVAL_MILLIS;
     try {
       const created = await sandboxes.createSandboxFromTemplate(req, opts.signal);
       sandboxId = created.id as SandboxId;
 
-      const endpoint = await sandboxes.getSandboxEndpoint(
-        sandboxId,
-        DEFAULT_EXECD_PORT,
-        connectionConfig.useServerProxy,
+      const budget = new ReadinessBudget(
+        opts.readyTimeoutSeconds ?? DEFAULT_READY_TIMEOUT_SECONDS,
         opts.signal,
+      );
+      const endpoint = await budget.endpoint(
+        (signal) =>
+          sandboxes.getSandboxEndpoint(
+            sandboxId!,
+            DEFAULT_EXECD_PORT,
+            connectionConfig.useServerProxy,
+            signal,
+          ),
+        endpointPollingInterval,
       );
       const execdBaseUrl = `${connectionConfig.protocol}://${endpoint.endpoint}`;
 
@@ -845,8 +879,8 @@ export class Sandbox {
         lifecycleBaseUrl,
         sandboxId,
         SandboxOrigin.TEMPLATE,
-        undefined,
-        undefined,
+        budget,
+        endpointPollingInterval,
         opts.signal,
       );
 
@@ -879,18 +913,10 @@ export class Sandbox {
       });
 
       if (!(opts.skipHealthCheck ?? false)) {
-        await sbx.waitUntilReady({
-          readyTimeoutSeconds:
-            opts.readyTimeoutSeconds ?? DEFAULT_READY_TIMEOUT_SECONDS,
-          pollingIntervalMillis:
-            opts.healthCheckPollingInterval ??
-            DEFAULT_HEALTH_CHECK_POLLING_INTERVAL_MILLIS,
-          healthCheck: opts.healthCheck,
-          signal: opts.signal,
-        });
+        await sbx.checkReadiness(budget, interval, opts.healthCheck);
       }
 
-      reportSandboxCreateMetric(connectionConfig, {
+      void reportSandboxCreateMetric(connectionConfig, {
         sandboxId,
         image: startupSource,
         createDurationMs: Date.now() - createStarted,
@@ -899,7 +925,7 @@ export class Sandbox {
 
       return sbx;
     } catch (err) {
-      reportSandboxCreateMetric(connectionConfig, {
+      const metricDone = reportSandboxCreateMetric(connectionConfig, {
         sandboxId,
         image: startupSource,
         createDurationMs: Date.now() - createStarted,
@@ -914,6 +940,7 @@ export class Sandbox {
           } catch {
             // Preserve the caller's abort error if sandbox cleanup fails.
           } finally {
+            await metricDone;
             if (connectionConfig !== baseConnectionConfig) {
               await connectionConfig.closeTransport().catch(() => undefined);
             }
@@ -929,7 +956,9 @@ export class Sandbox {
         }
       }
       if (connectionConfig !== baseConnectionConfig) {
-        await connectionConfig.closeTransport();
+        void metricDone.finally(() => {
+          void connectionConfig.closeTransport().catch(() => undefined);
+        });
       }
       throw err;
     }
@@ -1078,6 +1107,8 @@ export class Sandbox {
    */
   async resume(
     opts: {
+      /** New Fast Sandbox lifetime, independent of the readiness wait. */
+      timeoutSeconds?: number;
       skipHealthCheck?: boolean;
       readyTimeoutSeconds?: number;
       healthCheckPollingInterval?: number;
@@ -1086,7 +1117,12 @@ export class Sandbox {
     if (opts.healthCheckPollingInterval !== undefined) {
       validatePollingInterval(opts.healthCheckPollingInterval);
     }
-    await this.sandboxes.resumeSandbox(this.id);
+    this.sandboxes.invalidateEndpointCache?.(this.id);
+    if (opts.timeoutSeconds === undefined) {
+      await this.sandboxes.resumeSandbox(this.id);
+    } else {
+      await this.sandboxes.resumeSandbox(this.id, undefined, opts.timeoutSeconds);
+    }
     const resumeConfig = this.connectionConfig.withFreshTransport();
     return await Sandbox.connect({
       sandboxId: this.id,
@@ -1104,7 +1140,8 @@ export class Sandbox {
   /**
    * Resume a paused sandbox by id, then connect to its execd endpoint.
    */
-  static async resume(opts: SandboxConnectOptions): Promise<Sandbox> {
+  static async resume(opts: SandboxConnectOptions & { timeoutSeconds?: number }): Promise<Sandbox> {
+    throwIfAborted(opts.signal);
     if (opts.healthCheckPollingInterval !== undefined) {
       validatePollingInterval(opts.healthCheckPollingInterval);
     }
@@ -1112,25 +1149,37 @@ export class Sandbox {
       opts.connectionConfig instanceof ConnectionConfig
         ? opts.connectionConfig
         : new ConnectionConfig(opts.connectionConfig);
+    const connectionConfig = baseConnectionConfig.withTransportIfMissing();
+    const ownsTransport =
+      opts.ownsTransport === true || connectionConfig !== baseConnectionConfig;
     const adapterFactory = opts.adapterFactory ?? createDefaultAdapterFactory();
-    // Resume through a dedicated transport released right after the call.
-    const resumeOnlyConfig = baseConnectionConfig.withFreshTransport();
-    const lifecycleBaseUrl = resumeOnlyConfig.getBaseUrl();
+    const lifecycleBaseUrl = connectionConfig.getBaseUrl();
 
-    let sandboxes: Sandboxes;
     try {
-      sandboxes = adapterFactory.createLifecycleStack({
-        connectionConfig: resumeOnlyConfig,
+      const { sandboxes } = adapterFactory.createLifecycleStack({
+        connectionConfig,
         lifecycleBaseUrl,
-      }).sandboxes;
-      await sandboxes.resumeSandbox(opts.sandboxId);
+      });
+      if (opts.timeoutSeconds !== undefined) {
+        await sandboxes.resumeSandbox(opts.sandboxId, opts.signal, opts.timeoutSeconds);
+      } else if (opts.signal !== undefined) {
+        await sandboxes.resumeSandbox(opts.sandboxId, opts.signal);
+      } else {
+        await sandboxes.resumeSandbox(opts.sandboxId);
+      }
     } catch (err) {
-      await resumeOnlyConfig.closeTransport();
+      if (ownsTransport) {
+        await connectionConfig.closeTransport();
+      }
       throw err;
     }
 
-    await resumeOnlyConfig.closeTransport();
-    return await Sandbox.connect({ ...opts, connectionConfig: baseConnectionConfig, adapterFactory });
+    return await Sandbox.connect({
+      ...opts,
+      connectionConfig,
+      ownsTransport,
+      adapterFactory,
+    });
   }
 
   /**

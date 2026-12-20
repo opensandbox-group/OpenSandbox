@@ -170,8 +170,6 @@ data class IsolatedCapabilities(
     val isolator: String? = null,
     val version: String? = null,
     val message: String? = null,
-    val commitSupported: Boolean = false,
-    val diffSupported: Boolean = false,
     val setprivAvailable: Boolean = false,
     val usernsAvailable: Boolean = false,
     val hardening: HardeningStatus? = null,
@@ -186,6 +184,7 @@ data class HardeningStatus(
     val seccomp: HardeningLayerState? = null,
     val landlock: HardeningLayerState? = null,
     val ebpf: HardeningLayerState? = null,
+    val cgroupQos: HardeningLayerState? = null,
 )
 
 /** Whether one hardening layer is actually enforced. */

@@ -1,203 +1,93 @@
 ---
 title: Docker PVC Volume
-description: Mount Docker named volumes into sandbox containers using the OpenSandbox pvc backend.
+description: Mount Docker named volumes into sandboxes using the runtime-neutral pvc volume backend.
 ---
 
 # Docker PVC (Named Volume) Mount Example
 
-This example demonstrates how to mount Docker named volumes into sandbox containers using the OpenSandbox `pvc` backend. In Docker runtime, `pvc.claimName` maps to a Docker named volume -- providing a more convenient and secure alternative to host-path bind mounts for sharing data across sandboxes.
+OpenSandbox's `pvc` volume backend is runtime-neutral: on Kubernetes it mounts a `PersistentVolumeClaim`, while on the **Docker runtime** `pvc.claimName` mounts a **Docker named volume** — letting sandboxes persist and share files without exposing raw host directory paths or modifying `storage.allowed_host_paths`.
 
-::: info What is `pvc`?
-The `pvc` backend is a runtime-neutral abstraction. In Kubernetes it maps to a PersistentVolumeClaim; in Docker it maps to a named volume. The same API request works on both runtimes.
-:::
+## Host Bind Mounts vs. Named Volumes (`pvc`) on Docker
 
-::: info Docker mount destinations
-For all Docker volume backends (`host`, `pvc`, and `ossfs`), `mountPath` must resolve to a non-root path, must not contain `:`, and must be unique after POSIX path normalization, both within the request and against paths the server mounts itself (`docker.sandbox_binds` destinations, the execd isolation directory when isolation is enabled, and `/oem` for Windows sandboxes). For example, `/mnt/data`, `/mnt/data/`, and `/mnt/./data` identify the same destination. Invalid destinations return HTTP 400 with `VOLUME::INVALID_MOUNT_PATH` before volume provisioning. Nested destinations such as `/mnt/data` and `/mnt/data/cache`, and the same source mounted at distinct destinations, are supported.
-:::
-
-## Why Named Volumes over Host Paths?
-
-| | Host path (`host` backend) | Named volume (`pvc` backend) |
+| Aspect | `host` Backend | `pvc` Backend (Docker Named Volume) |
 |---|---|---|
-| **Security** | Exposes host filesystem paths | Docker manages storage location; no host path exposed |
-| **Setup** | Requires `allowed_host_paths` allowlist | No allowlist needed |
-| **Cross-sandbox sharing** | All containers must agree on a host path | Reference the same volume name |
-| **Portability** | Tied to host directory structure | Works on any Docker host |
-| **Lifecycle** | User manages host directories | `docker volume create/rm` |
+| **Host isolation** | Exposes explicit host filesystem paths | Managed under Docker's volume root; no host paths exposed |
+| **Server allowlist** | Requires `storage.allowed_host_paths` | Works out of the box |
+| **Portability** | Coupled to host directory layout | Same API payload runs on Docker and [Kubernetes PVCs](/examples/kubernetes-pvc-volume-mount) |
 
-## Scenarios
+*(Note: `mountPath` must be a unique, normalized non-root POSIX path without `:` and must not collide with internal runtime mounts.)*
 
-| # | Scenario | Description |
-|---|----------|-------------|
-| 1 | **Read-write mount** | Mount a named volume for bidirectional file I/O |
-| 2 | **Read-only mount** | Mount a named volume that sandboxes cannot modify |
-| 3 | **Cross-sandbox sharing** | Two sandboxes share data through the same named volume |
-| 4 | **SubPath mount** | Mount only a subdirectory of a named volume (consistent with K8s PVC subPath) |
-
-## Prerequisites
-
-### 1. Start OpenSandbox Server
+## Run the Example
 
 ```shell
-uv pip install opensandbox-server
+uv pip install opensandbox-server opensandbox
 opensandbox-server init-config ~/.sandbox.toml --example docker
 opensandbox-server
 ```
 
-### 2. Create a Docker Named Volume
-
-```shell
-# Create the named volume
-docker volume create opensandbox-pvc-demo
-
-# Seed it with a marker file via a temporary container
-docker run --rm -v opensandbox-pvc-demo:/data alpine \
-  sh -c "echo 'hello-from-named-volume' > /data/marker.txt"
-```
-
-### 3. Install Python SDK
-
-```shell
-uv pip install opensandbox
-```
-
-### 4. Pull the Sandbox Image
-
-```shell
-docker pull ubuntu:latest
-```
-
-## Run
+In another terminal (the script automatically creates and seeds `opensandbox-pvc-demo`, then verifies read-write, read-only, cross-sandbox sharing, and `subPath` mounts):
 
 ```shell
 uv run python examples/docker-pvc-volume-mount/main.py
+
+# Clean up the demo named volume afterward:
+docker volume rm opensandbox-pvc-demo
 ```
 
-The script automatically creates the named volume and seeds it with test data. You can also specify a custom volume name or image:
+## SDK Usage
 
-```shell
-SANDBOX_IMAGE=ubuntu SANDBOX_DOMAIN=localhost:8080 uv run python examples/docker-pvc-volume-mount/main.py
-```
+::: code-group
 
-## Expected Output
-
-```text
-OpenSandbox server : localhost:8080
-Sandbox image      : ubuntu
-Docker volume      : opensandbox-pvc-demo
-  Ensuring Docker named volume 'opensandbox-pvc-demo' exists...
-  Created volume 'opensandbox-pvc-demo' with marker.txt
-
-============================================================
-Scenario 1: Read-Write PVC (Named Volume) Mount
-============================================================
-  ...
-
-============================================================
-Scenario 2: Read-Only PVC (Named Volume) Mount
-============================================================
-  ...
-
-============================================================
-Scenario 3: Cross-Sandbox Sharing via PVC (Named Volume)
-============================================================
-  ...
-
-============================================================
-Scenario 4: SubPath PVC (Named Volume) Mount
-============================================================
-  ...
-
-============================================================
-All scenarios completed successfully!
-============================================================
-```
-
-## SDK Usage Quick Reference
-
-### Python (async)
-
-```python
+```python [Python]
 from opensandbox import Sandbox
 from opensandbox.models.sandboxes import PVC, Volume
 
 sandbox = await Sandbox.create(
-    image="ubuntu",
+    "ubuntu:24.04",
     volumes=[
         Volume(
             name="my-data",
             pvc=PVC(claimName="my-named-volume"),
             mountPath="/mnt/data",
-            readOnly=False,       # optional, default is False
-            subPath="datasets/train",  # optional, mount a subdirectory
+            readOnly=False,
+            subPath="datasets/train",  # optional (requires Docker `local` volume driver)
         ),
     ],
 )
 ```
 
-### Python (sync)
-
-```python
-from opensandbox import SandboxSync
-from opensandbox.models.sandboxes import PVC, Volume
-
-sandbox = SandboxSync.create(
-    image="ubuntu",
-    volumes=[
-        Volume(
-            name="my-data",
-            pvc=PVC(claimName="my-named-volume"),
-            mountPath="/mnt/data",
-            subPath="datasets/train",  # optional
-        ),
-    ],
-)
-```
-
-### JavaScript / TypeScript
-
-```typescript
+```ts [JavaScript / TypeScript]
 import { Sandbox } from "@alibaba-group/opensandbox";
 
 const sandbox = await Sandbox.create({
-  image: "ubuntu",
+  image: "ubuntu:24.04",
   volumes: [
     {
       name: "my-data",
       pvc: { claimName: "my-named-volume" },
       mountPath: "/mnt/data",
       readOnly: false,
-      subPath: "datasets/train",  // optional
+      subPath: "datasets/train",
     },
   ],
 });
 ```
 
-### Java / Kotlin
-
-```java
+```java [Kotlin / Java]
 Volume volume = Volume.builder()
     .name("my-data")
     .pvc(PVC.of("my-named-volume"))
     .mountPath("/mnt/data")
     .readOnly(false)
-    .subPath("datasets/train")  // optional
+    .subPath("datasets/train")
     .build();
 
-Sandbox sandbox = Sandbox.builder()
-    .image("ubuntu")
-    .volume(volume)
-    .build();
+Sandbox sandbox = Sandbox.builder().image("ubuntu:24.04").volume(volume).build();
 ```
 
-## Cleanup
-
-```shell
-docker volume rm opensandbox-pvc-demo
-```
+:::
 
 ## References
 
-- [Sandbox Lifecycle API Spec](https://github.com/opensandbox-group/OpenSandbox/blob/main/specs/sandbox-lifecycle.yml) -- OpenAPI schema for volume definitions
-- [Host Volume Mount Example](/examples/host-volume-mount) -- Host path bind mount example (alternative approach)
-- [Source code on GitHub](https://github.com/opensandbox-group/OpenSandbox/tree/main/examples/docker-pvc-volume-mount)
+- [Kubernetes PVC Volume Mount Example](/examples/kubernetes-pvc-volume-mount)
+- [Example Source Code](https://github.com/opensandbox-group/OpenSandbox/tree/main/examples/docker-pvc-volume-mount)

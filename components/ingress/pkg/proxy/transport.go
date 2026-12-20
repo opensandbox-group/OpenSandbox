@@ -19,6 +19,8 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptrace"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -30,13 +32,25 @@ const fastPathDialTimeout = 5 * time.Second
 type fastPathDialConfigKey struct{}
 
 type fastPathDialConfig struct {
-	timeout  time.Duration
-	onError  func(error)
-	notified atomic.Bool
+	timeout       time.Duration
+	onError       func(error)
+	notified      atomic.Bool
+	dialSucceeded atomic.Bool
+	connAcquired  atomic.Bool
+	dialErrMu     sync.Mutex
+	dialErr       error
 }
 
 func withFastPathDialConfig(ctx context.Context, config *fastPathDialConfig) context.Context {
-	return context.WithValue(ctx, fastPathDialConfigKey{}, config)
+	ctx = context.WithValue(ctx, fastPathDialConfigKey{}, config)
+	if config == nil {
+		return ctx
+	}
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) {
+			config.markConnAcquired()
+		},
+	})
 }
 
 func fastPathDialConfigFromContext(ctx context.Context) *fastPathDialConfig {
@@ -57,6 +71,35 @@ func (config *fastPathDialConfig) alreadyNotified() bool {
 	return config != nil && config.notified.Load()
 }
 
+func (config *fastPathDialConfig) markConnAcquired() {
+	if config != nil {
+		config.connAcquired.Store(true)
+	}
+}
+
+func (config *fastPathDialConfig) recordDialError(err error) {
+	if config == nil || err == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	config.dialErrMu.Lock()
+	if config.dialErr == nil {
+		config.dialErr = err
+	}
+	config.dialErrMu.Unlock()
+}
+
+// isPreConnectDialFailure reports whether roundTripErr came from a failed TCP
+// dial without this request ever acquiring a new or pooled upstream connection.
+func (config *fastPathDialConfig) isPreConnectDialFailure(roundTripErr error) bool {
+	if config == nil || roundTripErr == nil || config.dialSucceeded.Load() || config.connAcquired.Load() {
+		return false
+	}
+	config.dialErrMu.Lock()
+	dialErr := config.dialErr
+	config.dialErrMu.Unlock()
+	return dialErr != nil && errors.Is(roundTripErr, dialErr)
+}
+
 func wrapFastPathDialContext(next func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		config := fastPathDialConfigFromContext(ctx)
@@ -66,7 +109,12 @@ func wrapFastPathDialContext(next func(context.Context, string, string) (net.Con
 		dialCtx, cancel := context.WithTimeout(ctx, config.timeout)
 		defer cancel()
 		conn, err := next(dialCtx, network, address)
-		config.notify(err)
+		if err == nil {
+			config.dialSucceeded.Store(true)
+		} else {
+			config.recordDialError(err)
+			config.notify(err)
+		}
 		return conn, err
 	}
 }
@@ -101,6 +149,27 @@ func newHTTPTransport(observer connectivity.Observer, pool *httpConnectionPoolCo
 		return nil
 	}
 	transport := base.Clone()
+	if pool != nil {
+		transport.MaxIdleConns = pool.maxIdleConns
+		transport.MaxIdleConnsPerHost = pool.maxIdleConnsPerHost
+		transport.IdleConnTimeout = pool.idleConnTimeout
+	}
+	observeTransport(transport, observer, "http")
+	return transport
+}
+
+// newGRPCTransport returns the upstream transport for native gRPC requests:
+// HTTP/2 only, as h2c for http:// targets and via ALPN for https:// targets,
+// with the same pool settings and dial observation as the HTTP/1.1 transport.
+func newGRPCTransport(observer connectivity.Observer, pool *httpConnectionPoolConfig) http.RoundTripper {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return nil
+	}
+	transport := base.Clone()
+	transport.Protocols = new(http.Protocols)
+	transport.Protocols.SetHTTP2(true)
+	transport.Protocols.SetUnencryptedHTTP2(true)
 	if pool != nil {
 		transport.MaxIdleConns = pool.maxIdleConns
 		transport.MaxIdleConnsPerHost = pool.maxIdleConnsPerHost

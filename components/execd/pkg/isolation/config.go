@@ -28,7 +28,6 @@ import (
 type Config struct {
 	UpperRoot       string   `toml:"upper_root"`
 	UpperMaxBytes   int64    `toml:"upper_max_bytes"`
-	DiffMaxBytes    int64    `toml:"diff_max_bytes"`
 	AllowedWritable []string `toml:"allowed_writable"`
 
 	// Seccomp overrides the built-in syscall denylist. When nil (i.e. the
@@ -93,11 +92,21 @@ type HardeningConfig struct {
 
 // QoSConfig controls opt-in process priorities independently of hardening; high applies only to the managed ENTRYPOINT.
 type QoSConfig struct {
-	Enabled     bool   `toml:"enabled"`
-	Entrypoint  string `toml:"entrypoint"`
-	Nice        int    `toml:"nice"`
-	Scheduler   string `toml:"scheduler"`
-	OOMScoreAdj int    `toml:"oom_score_adj"`
+	Enabled     bool            `toml:"enabled"`
+	Entrypoint  string          `toml:"entrypoint"`
+	Nice        int             `toml:"nice"`
+	Scheduler   string          `toml:"scheduler"`
+	OOMScoreAdj int             `toml:"oom_score_adj"`
+	Cgroup      CgroupQoSConfig `toml:"cgroup"`
+}
+
+// CgroupQoSConfig controls opt-in cgroup v2 group isolation (OSEP-0031 Phase 2).
+type CgroupQoSConfig struct {
+	Enabled               bool  `toml:"enabled"`
+	AutoMount             bool  `toml:"auto_mount"`
+	WorkloadCPUMaxPercent int   `toml:"workload_cpu_max_percent"`
+	MemoryReserveBytes    int64 `toml:"memory_reserve_bytes"`
+	WorkloadPIDsMax       int64 `toml:"workload_pids_max"`
 }
 
 func (q QoSConfig) Validate() error {
@@ -112,6 +121,22 @@ func (q QoSConfig) Validate() error {
 	}
 	if q.OOMScoreAdj < 0 || q.OOMScoreAdj > 1000 {
 		return fmt.Errorf("qos: oom_score_adj must be in 0..1000, got %d", q.OOMScoreAdj)
+	}
+	if err := q.Cgroup.Validate(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c CgroupQoSConfig) Validate() error {
+	if c.WorkloadCPUMaxPercent < 0 || c.WorkloadCPUMaxPercent > 99 {
+		return fmt.Errorf("qos.cgroup: workload_cpu_max_percent must be in 0..99, got %d", c.WorkloadCPUMaxPercent)
+	}
+	if c.MemoryReserveBytes < 0 {
+		return fmt.Errorf("qos.cgroup: memory_reserve_bytes must be >= 0, got %d", c.MemoryReserveBytes)
+	}
+	if c.WorkloadPIDsMax < 0 {
+		return fmt.Errorf("qos.cgroup: workload_pids_max must be >= 0, got %d", c.WorkloadPIDsMax)
 	}
 	return nil
 }
@@ -149,7 +174,6 @@ func DefaultConfig() Config {
 	return Config{
 		UpperRoot:       "/var/lib/execd/isolation",
 		UpperMaxBytes:   8 * 1024 * 1024 * 1024, // 8 GiB
-		DiffMaxBytes:    4 * 1024 * 1024 * 1024, // 4 GiB
 		AllowedWritable: []string{"/workspace", "/mnt", "/media", "/data"},
 		Seccomp:         nil,
 		Hardening:       nil,
@@ -158,6 +182,9 @@ func DefaultConfig() Config {
 			Nice:        19,
 			Scheduler:   "other",
 			OOMScoreAdj: 500,
+			Cgroup: CgroupQoSConfig{
+				AutoMount: true,
+			},
 		},
 		Landlock: nil,
 		Ebpf:     nil,

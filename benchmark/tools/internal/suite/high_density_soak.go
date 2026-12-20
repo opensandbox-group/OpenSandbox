@@ -386,6 +386,9 @@ func (s *HighDensitySoakSuite) Run(ctx context.Context, rc RunContext) (*report.
 			if recSec > maxRecoverySec {
 				maxRecoverySec = recSec
 			}
+			if hooks.WaitForPoolReplenished != nil {
+				_ = hooks.WaitForPoolReplenished(ctx)
+			}
 		}
 
 		densityFrontier = append(densityFrontier, row)
@@ -735,13 +738,37 @@ func (s *HighDensitySoakSuite) runTierWorkload(
 	}
 }
 
+const (
+	// Bound concurrent teardown DELETEs well below opensandbox-server's default
+	// limit_concurrency (1024) so 1,500-2,000 sandbox drains do not trip HTTP 503
+	// and strand live sandboxes into drain_timeout / Expired CRs.
+	soakDeleteConcurrency = 64
+	soakDeleteMaxAttempts = 5
+)
+
 func (s *HighDensitySoakSuite) deleteAllBestEffort(client *scaleClient, sandboxes []soakActiveSandbox) {
+	sem := make(chan struct{}, soakDeleteConcurrency)
 	var wg sync.WaitGroup
 	for _, sbx := range sandboxes {
+		if sbx.id == "" {
+			continue
+		}
 		wg.Add(1)
+		sem <- struct{}{}
 		go func(id string) {
 			defer wg.Done()
-			client.deleteSandboxBestEffort(id)
+			defer func() { <-sem }()
+			for attempt := 0; attempt < soakDeleteMaxAttempts; attempt++ {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				err := client.lifecycle.DeleteSandbox(ctx, id)
+				cancel()
+				if err == nil || scaleIsHTTPStatus(err, http.StatusNotFound) {
+					return
+				}
+				if attempt+1 < soakDeleteMaxAttempts {
+					time.Sleep(time.Duration(200*(attempt+1)) * time.Millisecond)
+				}
+			}
 		}(sbx.id)
 	}
 	wg.Wait()
@@ -750,7 +777,7 @@ func (s *HighDensitySoakSuite) deleteAllBestEffort(client *scaleClient, sandboxe
 func (s *HighDensitySoakSuite) waitDrainAndRecovery(ctx context.Context, client *scaleClient, sampler SoakLoadSampler) error {
 	drainTimeout := s.drainTimeout
 	if drainTimeout <= 0 {
-		drainTimeout = 60 * time.Second
+		drainTimeout = 240 * time.Second
 	}
 	drainCtx, cancel := context.WithTimeout(ctx, drainTimeout)
 	defer cancel()

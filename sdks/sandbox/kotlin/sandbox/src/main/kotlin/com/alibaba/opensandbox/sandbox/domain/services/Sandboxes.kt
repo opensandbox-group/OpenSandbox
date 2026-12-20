@@ -438,6 +438,14 @@ interface Sandboxes {
      */
     fun resumeSandbox(sandboxId: String)
 
+    /** Resume with an explicit Fast Sandbox lifetime, independent of readiness checks. */
+    fun resumeSandbox(
+        sandboxId: String,
+        timeout: Duration,
+    ) {
+        throw UnsupportedOperationException("This adapter does not support a resume lifetime")
+    }
+
     /**
      * Renew the expiration time of a sandbox.
      *

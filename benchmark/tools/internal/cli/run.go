@@ -28,6 +28,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/collector"
+	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/profile"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/provisioner"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/report"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/runner"
@@ -55,7 +56,7 @@ func (a *App) newRunCmd() *cobra.Command {
 	var workerBinary, moduleDir, serverDomain, apiKey, runID, runnerPod, templateID string
 	var provision, teardown, keepRunner, allowDegradedTelemetry, noLeakAudit, asJSON bool
 	var cycles, warmup int
-	var leakAuditGrace time.Duration
+	var leakAuditGrace, interSuiteCooldown time.Duration
 
 	cmd := &cobra.Command{
 		Use:   "run",
@@ -79,6 +80,9 @@ then the worker result); the worker's exit code is propagated (2 = suite or audi
 		if leakAuditGrace < 0 {
 			return fmt.Errorf("--leak-audit-grace must be >= 0, got %s", leakAuditGrace)
 		}
+		if interSuiteCooldown < 0 {
+			return fmt.Errorf("--inter-suite-cooldown must be >= 0, got %s", interSuiteCooldown)
+		}
 		prof, profileBytes, err := loadProfileWithRaw(profilePath)
 		if err != nil {
 			return err
@@ -90,6 +94,10 @@ then the worker result); the worker's exit code is propagated (2 = suite or audi
 		suiteNames := make([]string, 0, len(selected))
 		for _, s := range selected {
 			suiteNames = append(suiteNames, s.Name())
+		}
+		needAutoEcho, echoPort, err := resolveAutoEgressEchoPort(prof, suiteNames)
+		if err != nil {
+			return err
 		}
 
 		emit := func(event runEvent) {
@@ -251,12 +259,37 @@ then the worker result); the worker's exit code is propagated (2 = suite or audi
 		if effectiveServer == "" {
 			effectiveServer = defaultServerDomain(prof)
 		}
+		var egressEchoHost string
+		if needAutoEcho {
+			if echoCreator, ok := rem.(interface {
+				EnsureEgressEchoService(ctx context.Context, ns, podName string, targetPort int) (string, func(context.Context) error, error)
+			}); ok {
+				host, cleanupEcho, echoErr := echoCreator.EnsureEgressEchoService(ctx, ns, podName, echoPort)
+				if echoErr != nil {
+					a.Logger.Warn("failed to provision egress echo service; dataplane echo verification will be skipped", "error", echoErr)
+				} else {
+					egressEchoHost = host
+					a.Logger.Info("provisioned egress echo service", "host", host, "targetPort", echoPort, "suites", strings.Join(suiteNames, ","))
+					defer func() {
+						delCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+						defer cancel()
+						if delErr := cleanupEcho(delCtx); delErr != nil {
+							a.Logger.Warn("failed to delete egress echo service", "host", host, "error", delErr)
+						}
+					}()
+				}
+			}
+		}
+
 		workerArgs := []string{
 			"worker", "run",
 			"--profile", runner.DefaultRemoteProfilePath,
 			"--suite", strings.Join(suiteNames, ","),
 			"--output", remoteBundleDir,
 			"--server", effectiveServer,
+		}
+		if egressEchoHost != "" {
+			workerArgs = append(workerArgs, "--egress-echo-host", egressEchoHost)
 		}
 		if apiKey != "" {
 			if err := rem.InjectBytes(ctx, ns, podName, []byte(apiKey), runner.DefaultRemoteAPIKeyPath, 0o600); err != nil {
@@ -272,6 +305,9 @@ then the worker result); the worker's exit code is propagated (2 = suite or audi
 		}
 		if cmd.Flags().Changed("leak-audit-grace") {
 			workerArgs = append(workerArgs, "--leak-audit-grace", leakAuditGrace.String())
+		}
+		if cmd.Flags().Changed("inter-suite-cooldown") {
+			workerArgs = append(workerArgs, "--inter-suite-cooldown", interSuiteCooldown.String())
 		}
 		if cmd.Flags().Changed("warmup") {
 			workerArgs = append(workerArgs, "--warmup", strconv.Itoa(warmup))
@@ -343,6 +379,7 @@ then the worker result); the worker's exit code is propagated (2 = suite or audi
 	cmd.Flags().BoolVar(&keepRunner, "keep-runner", false, "Keep the in-cluster Runner Pod after execution for debugging (defaults to true when --runner-pod is set)")
 	cmd.Flags().IntVar(&cycles, "cycles", 1, "Number of consecutive benchmark cycles to run and aggregate")
 	cmd.Flags().DurationVar(&leakAuditGrace, "leak-audit-grace", collector.DefaultLeakAuditGracePeriod, "Grace period to wait for async CR finalizer cleanup during LeakAudit (e.g. 30s, 0s)")
+	cmd.Flags().DurationVar(&interSuiteCooldown, "inter-suite-cooldown", defaultInterSuiteCooldown, "Cooldown duration after pool replenishment between consecutive suites (e.g. 15s, 0s)")
 	cmd.Flags().BoolVar(&allowDegradedTelemetry, "allow-degraded-telemetry", false, "Allow benchmark execution when Telemetry Preflight detects missing RBAC or runtime pods (marks report telemetry_status=degraded)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Print one JSON object per line on stdout (runner, env up/down, worker result)")
 	return cmd
@@ -363,4 +400,69 @@ func uniqueRemoteBundleDir() string {
 		return fmt.Sprintf("%s-%s", runner.DefaultRemoteBundleDir, hex.EncodeToString(b[:]))
 	}
 	return fmt.Sprintf("%s-%d", runner.DefaultRemoteBundleDir, time.Now().UTC().UnixNano())
+}
+
+// resolveAutoEgressEchoPort checks every selected suite that relies on the auto-provisioned
+// in-cluster Runner echo Service (i.e. its own echoServiceHost is empty) and fails fast when
+// combined suites configure conflicting echoListenPort values.
+func resolveAutoEgressEchoPort(prof *profile.BenchmarkProfile, suiteNames []string) (needAuto bool, port int, err error) {
+	const defaultPort = 18088
+	var (
+		firstSuite string
+		firstPort  int
+	)
+	for _, sn := range suiteNames {
+		var (
+			usesEcho   bool
+			configured string
+			listenPort int
+		)
+		switch sn {
+		case "egress-scale":
+			usesEcho = true
+			if prof != nil && prof.Suites.EgressScale != nil {
+				configured = strings.TrimSpace(prof.Suites.EgressScale.EchoServiceHost)
+				listenPort = prof.Suites.EgressScale.EchoListenPort
+			}
+		case "mixed-workload":
+			usesEcho = true
+			if prof != nil && prof.Suites.MixedWorkload != nil {
+				configured = strings.TrimSpace(prof.Suites.MixedWorkload.EchoServiceHost)
+				listenPort = prof.Suites.MixedWorkload.EchoListenPort
+			}
+		case "mixed-oom-isolation":
+			usesEcho = true
+			if prof != nil && prof.Suites.MixedOOMIsolation != nil {
+				configured = strings.TrimSpace(prof.Suites.MixedOOMIsolation.EchoServiceHost)
+				listenPort = prof.Suites.MixedOOMIsolation.EchoListenPort
+			}
+		case "rollout-disruption":
+			if prof == nil || prof.Suites.RolloutDisruption == nil || prof.Suites.RolloutDisruption.EgressVerify == nil || *prof.Suites.RolloutDisruption.EgressVerify {
+				usesEcho = true
+				if prof != nil && prof.Suites.RolloutDisruption != nil {
+					configured = strings.TrimSpace(prof.Suites.RolloutDisruption.EchoServiceHost)
+					listenPort = prof.Suites.RolloutDisruption.EchoListenPort
+				}
+			}
+		}
+		if !usesEcho || configured != "" {
+			continue
+		}
+		if listenPort <= 0 {
+			listenPort = defaultPort
+		}
+		if !needAuto {
+			needAuto = true
+			firstSuite = sn
+			firstPort = listenPort
+			continue
+		}
+		if listenPort != firstPort {
+			return false, 0, fmt.Errorf(
+				"selected suites %q (echoListenPort=%d) and %q (echoListenPort=%d) share the auto-provisioned egress echo Service with mismatched listen ports; align echoListenPort or configure explicit echoServiceHost per suite",
+				firstSuite, firstPort, sn, listenPort,
+			)
+		}
+	}
+	return needAuto, firstPort, nil
 }

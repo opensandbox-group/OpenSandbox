@@ -50,7 +50,18 @@ def _parse_response(
     *, client: AuthenticatedClient | Client, response: httpx.Response
 ) -> CreateSandboxResponse | ErrorResponse | None:
     if response.status_code == 202:
-        response_202 = CreateSandboxResponse.from_dict(response.json())
+        data = response.json()
+        if "entrypoint" not in data:
+            # Older servers omit an inherited entrypoint in a successful pool allocation.
+            from json import loads
+
+            request = loads(response.request.content)
+            if (
+                request.get("extensions", {}).get("poolRef", "").strip()
+                and request.keys().isdisjoint(("image", "snapshotId", "templateId", "entrypoint"))
+            ):
+                data["entrypoint"] = []
+        response_202 = CreateSandboxResponse.from_dict(data)
 
         return response_202
 
@@ -101,6 +112,14 @@ def _parse_response(
             return None
 
         return response_500
+
+    if response.status_code == 503:
+        try:
+            response_503 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
+
+        return response_503
 
     if client.raise_on_unexpected_status:
         raise errors.UnexpectedStatus(response.status_code, response.content)

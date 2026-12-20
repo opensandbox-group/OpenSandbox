@@ -77,8 +77,8 @@ func (a *App) newEnvCmd() *cobra.Command {
 
 ` + "`env up`" + ` runs a fixed pipeline of idempotent steps in this order:
 namespaces, runner-rbac, logging-config, secure-access-secret, prepare-nodes,
-registry, registry-config, redis, otel, kernel, helm, controller-cidr, wait-ready,
-pull-secrets, overlaybd-creds, template, pool. Use --only/--skip to run or skip
+registry, registry-config, redis, otel, kernel, helm, controller-cidr, otel-wiring,
+wait-ready, pull-secrets, overlaybd-creds, template, pool. Use --only/--skip to run or skip
 individual steps; ` + "`env plan`" + ` shows which steps apply to a profile.`,
 	}
 	envCmd.AddCommand(

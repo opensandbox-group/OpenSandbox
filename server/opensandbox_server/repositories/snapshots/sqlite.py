@@ -18,6 +18,9 @@ SQLite-backed snapshot repository.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
@@ -35,6 +38,22 @@ from opensandbox_server.services.snapshot_repository import (
 
 SQLITE_BUSY_TIMEOUT_MS = 5000
 
+_SNAPSHOT_TABLE_COLUMNS = """
+    id TEXT PRIMARY KEY,
+    source_sandbox_id TEXT NOT NULL,
+    namespace TEXT DEFAULT NULL,
+    name TEXT,
+    description TEXT,
+    mode TEXT,
+    restore_config TEXT NOT NULL,
+    state TEXT NOT NULL,
+    reason TEXT,
+    message TEXT,
+    last_transition_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+"""
+
 
 class SQLiteSnapshotRepository:
     """
@@ -51,7 +70,7 @@ class SQLiteSnapshotRepository:
         return self._db_path
 
     def create(self, record: SnapshotRecord) -> SnapshotRecord:
-        with self._connect() as conn:
+        with self._connection() as conn:
             conn.execute(
                 """
                 INSERT INTO snapshots (
@@ -75,7 +94,7 @@ class SQLiteSnapshotRepository:
         return record
 
     def get(self, snapshot_id: str) -> SnapshotRecord | None:
-        with self._connect() as conn:
+        with self._connection() as conn:
             row = conn.execute(
                 """
                 SELECT
@@ -119,6 +138,10 @@ class SQLiteSnapshotRepository:
             clauses.append(f"state IN ({', '.join('?' for _ in query.states)})")
             params.extend(query.states)
 
+        if query.reason is not None:
+            clauses.append("reason = ?")
+            params.append(query.reason)
+
         if query.after_created_at is not None and query.after_id is not None:
             after_created_at = self._datetime_to_str(query.after_created_at)
             clauses.append("(created_at < ? OR (created_at = ? AND id < ?))")
@@ -129,7 +152,7 @@ class SQLiteSnapshotRepository:
         page_size = max(query.page_size, 1)
         offset = (page - 1) * page_size
 
-        with self._connect() as conn:
+        with self._connection() as conn:
             total_items = conn.execute(
                 f"SELECT COUNT(*) FROM snapshots {where_clause}",
                 tuple(params),
@@ -164,7 +187,7 @@ class SQLiteSnapshotRepository:
         )
 
     def update(self, record: SnapshotRecord) -> SnapshotRecord:
-        with self._connect() as conn:
+        with self._connection() as conn:
             conn.execute(
                 """
                 UPDATE snapshots
@@ -191,10 +214,17 @@ class SQLiteSnapshotRepository:
         self,
         record: SnapshotRecord,
         expected_state: SnapshotState,
+        *,
+        expected_reason: str | None = None,
     ) -> bool:
-        with self._connect() as conn:
+        where_clause = "WHERE id = ? AND state = ?"
+        where_params: tuple[object, ...] = (record.id, expected_state.value)
+        if expected_reason is not None:
+            where_clause += " AND reason = ?"
+            where_params += (expected_reason,)
+        with self._connection() as conn:
             cursor = conn.execute(
-                """
+                f"""
                 UPDATE snapshots
                 SET
                     source_sandbox_id = ?,
@@ -209,58 +239,63 @@ class SQLiteSnapshotRepository:
                     last_transition_at = ?,
                     created_at = ?,
                     updated_at = ?
-                WHERE id = ? AND state = ?
+                {where_clause}
                 """,
-                self._to_update_tuple(record) + (record.id, expected_state.value),
+                self._to_update_tuple(record) + where_params,
             )
             return cursor.rowcount == 1
 
     def delete(self, snapshot_id: str) -> None:
-        with self._connect() as conn:
+        with self._connection() as conn:
             conn.execute("DELETE FROM snapshots WHERE id = ?", (snapshot_id,))
 
     def close(self) -> None:
         """SQLite connections are scoped to individual operations."""
 
     def _initialize_schema(self) -> None:
-        with self._connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS snapshots (
-                    id TEXT PRIMARY KEY,
-                    source_sandbox_id TEXT NOT NULL,
-                    namespace TEXT DEFAULT NULL,
-                    name TEXT,
-                    description TEXT,
-                    mode TEXT,
-                    restore_config TEXT NOT NULL,
-                    state TEXT NOT NULL,
-                    reason TEXT,
-                    message TEXT,
-                    last_transition_at TEXT,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_snapshots_source_sandbox_id
-                    ON snapshots(source_sandbox_id);
-
-                CREATE INDEX IF NOT EXISTS idx_snapshots_state
-                    ON snapshots(state);
-
-                CREATE INDEX IF NOT EXISTS idx_snapshots_created_at
-                    ON snapshots(created_at DESC);
-                """
-            )
+        with self._connection() as conn:
+            # Serialize schema inspection and keep table replacement and index creation atomic.
+            conn.execute("BEGIN IMMEDIATE")
+            self._recover_interrupted_rebuild(conn)
+            conn.execute(f"CREATE TABLE IF NOT EXISTS snapshots ({_SNAPSHOT_TABLE_COLUMNS})")
             self._migrate_add_namespace(conn)
-            self._migrate_namespace_nullable(conn)
             self._migrate_add_mode(conn)
+            self._migrate_namespace_nullable(conn)
             conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_snapshots_name_namespace
-                    ON snapshots(name, namespace)
-                """
+                "CREATE INDEX IF NOT EXISTS idx_snapshots_source_sandbox_id "
+                "ON snapshots(source_sandbox_id)"
             )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_snapshots_state ON snapshots(state)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_snapshots_created_at ON snapshots(created_at DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_snapshots_name_namespace ON snapshots(name, namespace)"
+            )
+
+    @staticmethod
+    def _recover_interrupted_rebuild(conn: sqlite3.Connection) -> None:
+        """Recover staging tables left by versions that committed each rebuild step."""
+        tables = {
+            row["name"]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' "
+                "AND name IN ('snapshots', 'snapshots_new')"
+            )
+        }
+        if "snapshots_new" not in tables:
+            return
+        if "snapshots" in tables:
+            if conn.execute("SELECT 1 FROM snapshots_new LIMIT 1").fetchone() is None:
+                conn.execute("DROP TABLE snapshots_new")
+                return
+            if conn.execute("SELECT 1 FROM snapshots LIMIT 1").fetchone() is not None:
+                raise sqlite3.DatabaseError(
+                    "snapshots and snapshots_new both contain rows after an interrupted migration. "
+                    "Back up the database and reconcile the two tables before restarting."
+                )
+            conn.execute("DROP TABLE snapshots")
+        conn.execute("ALTER TABLE snapshots_new RENAME TO snapshots")
 
     @staticmethod
     def _migrate_add_namespace(conn: sqlite3.Connection) -> None:
@@ -282,44 +317,17 @@ class SQLiteSnapshotRepository:
     def _migrate_namespace_nullable(conn: sqlite3.Connection) -> None:
         """Convert namespace from NOT NULL to nullable for non-tenant mode."""
         rows = conn.execute("PRAGMA table_info(snapshots)").fetchall()
-        for row in rows:
-            if row["name"] == "namespace" and row["notnull"]:
-                conn.executescript(
-                    """
-                    CREATE TABLE snapshots_new (
-                        id TEXT PRIMARY KEY,
-                        source_sandbox_id TEXT NOT NULL,
-                        namespace TEXT DEFAULT NULL,
-                        name TEXT,
-                        description TEXT,
-                        restore_config TEXT NOT NULL,
-                        state TEXT NOT NULL,
-                        reason TEXT,
-                        message TEXT,
-                        last_transition_at TEXT,
-                        created_at TEXT NOT NULL,
-                        updated_at TEXT NOT NULL
-                    );
-                    INSERT INTO snapshots_new (
-                        id, source_sandbox_id, namespace, name, description,
-                        restore_config, state, reason, message,
-                        last_transition_at, created_at, updated_at
-                    ) SELECT
-                        id, source_sandbox_id, namespace, name, description,
-                        restore_config, state, reason, message,
-                        last_transition_at, created_at, updated_at
-                    FROM snapshots;
-                    DROP TABLE snapshots;
-                    ALTER TABLE snapshots_new RENAME TO snapshots;
-                    CREATE INDEX IF NOT EXISTS idx_snapshots_source_sandbox_id
-                        ON snapshots(source_sandbox_id);
-                    CREATE INDEX IF NOT EXISTS idx_snapshots_state
-                        ON snapshots(state);
-                    CREATE INDEX IF NOT EXISTS idx_snapshots_created_at
-                        ON snapshots(created_at DESC);
-                    """
-                )
-                break
+        if not any(row["name"] == "namespace" and row["notnull"] for row in rows):
+            return
+
+        conn.execute(f"CREATE TABLE snapshots_new ({_SNAPSHOT_TABLE_COLUMNS})")
+        columns = (
+            "id, source_sandbox_id, namespace, name, description, mode, restore_config, "
+            "state, reason, message, last_transition_at, created_at, updated_at"
+        )
+        conn.execute(f"INSERT INTO snapshots_new ({columns}) SELECT {columns} FROM snapshots")
+        conn.execute("DROP TABLE snapshots")
+        conn.execute("ALTER TABLE snapshots_new RENAME TO snapshots")
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._db_path)
@@ -327,6 +335,15 @@ class SQLiteSnapshotRepository:
         conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
         conn.row_factory = sqlite3.Row
         return conn
+
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _to_db_tuple(self, record: SnapshotRecord) -> tuple[object, ...]:
         return (
@@ -350,12 +367,22 @@ class SQLiteSnapshotRepository:
         return self._to_db_tuple(record)[1:]
 
     @staticmethod
-    def _datetime_to_str(value) -> str | None:
-        return value.isoformat() if value is not None else None
+    def _datetime_to_str(value: datetime | None) -> str | None:
+        if value is None:
+            return None
+        utc_val = (
+            value.astimezone(timezone.utc)
+            if value.tzinfo is not None
+            else value.replace(tzinfo=timezone.utc)
+        )
+        return utc_val.isoformat(timespec="microseconds")
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> SnapshotRecord:
         restore_config = json.loads(row["restore_config"])
+        created_at = SQLiteSnapshotRepository._str_to_datetime(row["created_at"])
+        updated_at = SQLiteSnapshotRepository._str_to_datetime(row["updated_at"])
+        assert created_at is not None and updated_at is not None
         return SnapshotRecord(
             id=row["id"],
             source_sandbox_id=row["source_sandbox_id"],
@@ -372,15 +399,16 @@ class SQLiteSnapshotRepository:
                     row["last_transition_at"]
                 ),
             ),
-            created_at=SQLiteSnapshotRepository._str_to_datetime(row["created_at"]),
-            updated_at=SQLiteSnapshotRepository._str_to_datetime(row["updated_at"]),
+            created_at=created_at,
+            updated_at=updated_at,
         )
 
     @staticmethod
-    def _str_to_datetime(value: str | None):
-        from datetime import datetime
-
-        return datetime.fromisoformat(value) if value is not None else None
+    def _str_to_datetime(value: str | None) -> datetime | None:
+        if value is None:
+            return None
+        parsed = datetime.fromisoformat(value)
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
 __all__ = [

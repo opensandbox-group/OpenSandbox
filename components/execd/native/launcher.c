@@ -321,7 +321,9 @@ static int prepare_qos(const struct policy_header *hdr)
 
     if (setrlimit(RLIMIT_NICE, &limit) != 0)
         log_err("qos: RLIMIT_NICE", errno);
-    if (sched_setscheduler(0, (int)hdr->qos_scheduler, &param) != 0)
+    /* musl's libc wrapper is a stub that always returns ENOSYS, so call the
+     * kernel directly to make the scheduler policy work in static builds. */
+    if (syscall(SYS_sched_setscheduler, 0, (int)hdr->qos_scheduler, &param) != 0)
         log_err("qos: scheduler", errno);
     if (hdr->qos_scheduler == SCHED_OTHER &&
         setpriority(PRIO_PROCESS, 0, (int)hdr->qos_nice) != 0)

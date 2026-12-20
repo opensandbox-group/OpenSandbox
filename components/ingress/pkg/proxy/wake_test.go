@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	fastpathv2 "github.com/alibaba/opensandbox/ingress/pkg/fastpath/v2"
 	"github.com/alibaba/opensandbox/ingress/pkg/routescope"
 	"github.com/alibaba/opensandbox/ingress/pkg/sandbox"
 	"github.com/alibaba/opensandbox/ingress/pkg/wake"
@@ -126,7 +127,6 @@ func newWakeTestProxy(t *testing.T, provider sandbox.Provider, lifecycle wake.Li
 	waker, err := wake.NewWaker(budget, lifecycle, act, wake.AllowAll())
 	require.NoError(t, err)
 	return NewProxy(
-		context.Background(),
 		provider,
 		ModeHeader,
 		nil,
@@ -405,6 +405,17 @@ func TestCaptureBodyForReplayShortCircuitsAndBuffers(t *testing.T) {
 		require.Equal(t, body, string(payload))
 	})
 
+	t.Run("chunked oversized body returning EOF with final byte is not buffered", func(t *testing.T) {
+		body := strings.Repeat("z", wakeReplayBodyMax+1)
+		r := httptest.NewRequest(http.MethodPut, "http://ingress/exec", nil)
+		r.ContentLength = -1
+		r.Body = io.NopCloser(&singleShotEOFReader{data: []byte(body)})
+		require.Nil(t, captureBodyForReplay(r))
+		payload, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		require.Equal(t, body, string(payload))
+	})
+
 	t.Run("chunked small body is buffered and scratch released", func(t *testing.T) {
 		r := newRequest("hello", -1)
 		copied := captureBodyForReplay(r)
@@ -446,6 +457,23 @@ type failingReader struct{}
 
 func (failingReader) Read([]byte) (int, error) { return 0, errors.New("connection reset") }
 
+type singleShotEOFReader struct {
+	data []byte
+	pos  int
+}
+
+func (r *singleShotEOFReader) Read(p []byte) (int, error) {
+	if r.pos >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.pos:])
+	r.pos += n
+	if r.pos >= len(r.data) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
 func TestProxyReplayResolutionFailureCarriesRetryAfter(t *testing.T) {
 	// The replay's fresh resolution can still hit a not-ready route; keep
 	// the Retry-After invitation.
@@ -469,6 +497,100 @@ func TestProxyReplayResolutionFailureCarriesRetryAfter(t *testing.T) {
 
 	require.Equal(t, http.StatusServiceUnavailable, response.Code)
 	require.Equal(t, "1", response.Header().Get("Retry-After"))
+}
+
+func TestProxyUpstreamUnavailablePreservesCacheAndSkipsWake(t *testing.T) {
+	var hits hitCounter
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.add(1)
+		w.Header().Set(sandbox.FastSandboxProxyError, "upstream_unavailable")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("internal fastlet error"))
+	}))
+	defer backend.Close()
+
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		provider := &scriptedWakeProvider{responses: []resolveAttempt{{info: fsbInfo(backend.URL)}}}
+		lifecycle := &fakeLifecycle{probes: []sandbox.SandboxProbe{{Phase: sandbox.SandboxPhaseReady}}}
+		p := newWakeTestProxy(t, provider, lifecycle, &recordingActivity{}, wake.Config{ParkBudget: time.Second, ParkMax: 8, RetryInterval: time.Millisecond})
+
+		before := hits.load()
+		req := httptest.NewRequest(method, "http://ingress/ping", strings.NewReader("body"))
+		req.Header.Set(SandboxIngress, fsbScopeVector)
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		require.Empty(t, rec.Header().Get(sandbox.FastSandboxProxyError))
+		require.Empty(t, rec.Header().Get("OpenSandbox-Wake"))
+		require.Equal(t, 1, hits.load()-before)
+		require.Zero(t, provider.invalids)
+		require.Zero(t, lifecycle.probeCalls)
+	}
+}
+
+func TestProxyTransientResolutionAndConvergingRunningSandbox(t *testing.T) {
+	t.Run("transient resolution skips wake", func(t *testing.T) {
+		provider := &scriptedWakeProvider{responses: []resolveAttempt{
+			{err: fmt.Errorf("%w: FastPath resolution temporarily unavailable", sandbox.ErrResolutionUnavailable)},
+		}}
+		lifecycle := &fakeLifecycle{probes: []sandbox.SandboxProbe{{Phase: sandbox.SandboxPhaseReady}}}
+		p := newWakeTestProxy(t, provider, lifecycle, &recordingActivity{}, wake.Config{ParkBudget: time.Second, ParkMax: 8, RetryInterval: time.Millisecond})
+
+		req := httptest.NewRequest(http.MethodPost, "http://ingress/command", strings.NewReader(`{"command":"true"}`))
+		req.Header.Set(SandboxIngress, fsbScopeVector)
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		require.NotContains(t, rec.Body.String(), "wake sandbox:")
+		require.Zero(t, lifecycle.probeCalls)
+	})
+
+	t.Run("running sandbox converges before forwarding POST", func(t *testing.T) {
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("ok"))
+		}))
+		defer backend.Close()
+
+		provider := &scriptedWakeProvider{responses: []resolveAttempt{
+			{err: fmt.Errorf("%w: sandbox endpoint is not ready", sandbox.ErrSandboxNotReady)},
+			{info: fsbInfo(backend.URL)},
+		}}
+		lifecycle := &fakeLifecycle{probes: []sandbox.SandboxProbe{
+			{Phase: sandbox.SandboxPhaseConverging, RuntimeState: fastpathv2.RuntimeState_RUNTIME_STATE_READY, DataPlaneState: fastpathv2.DataPlaneState_DATA_PLANE_STATE_PUBLISHING},
+			{Phase: sandbox.SandboxPhaseReady, RuntimeState: fastpathv2.RuntimeState_RUNTIME_STATE_READY, DataPlaneState: fastpathv2.DataPlaneState_DATA_PLANE_STATE_READY},
+		}}
+		p := newWakeTestProxy(t, provider, lifecycle, &recordingActivity{}, wake.Config{ParkBudget: time.Second, ParkMax: 8, RetryInterval: 2 * time.Millisecond})
+
+		req := httptest.NewRequest(http.MethodPost, "http://ingress/command", strings.NewReader(`{"command":"true"}`))
+		req.Header.Set(SandboxIngress, fsbScopeVector)
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Zero(t, lifecycle.resumeCount())
+	})
+
+	t.Run("persistent data plane unready reports data plane without wake label", func(t *testing.T) {
+		provider := &scriptedWakeProvider{responses: []resolveAttempt{
+			{err: fmt.Errorf("%w: sandbox endpoint is not ready", sandbox.ErrSandboxNotReady)},
+		}}
+		lifecycle := &fakeLifecycle{probes: []sandbox.SandboxProbe{
+			{Phase: sandbox.SandboxPhaseConverging, RuntimeState: fastpathv2.RuntimeState_RUNTIME_STATE_READY, DataPlaneState: fastpathv2.DataPlaneState_DATA_PLANE_STATE_UNAVAILABLE},
+		}}
+		p := newWakeTestProxy(t, provider, lifecycle, &recordingActivity{}, wake.Config{ParkBudget: 50 * time.Millisecond, ParkMax: 8, RetryInterval: 10 * time.Millisecond})
+
+		req := httptest.NewRequest(http.MethodPost, "http://ingress/command", strings.NewReader(`{"command":"true"}`))
+		req.Header.Set(SandboxIngress, fsbScopeVector)
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		require.Empty(t, rec.Header().Get("OpenSandbox-Wake"))
+		require.NotContains(t, rec.Body.String(), "wake sandbox:")
+		require.Contains(t, rec.Body.String(), "DATA_PLANE_STATE_UNAVAILABLE")
+	})
 }
 
 type hitCounter struct {

@@ -1,8 +1,9 @@
 # Fast Sandbox documentation
 
-The fast-sandbox MITM data plane and the firecracker e2e guides live in the docs site (source of truth):
+The fast-sandbox MITM data plane design lives in the docs site (source of truth); automated verification runs via the fast-sandbox smoke script and KVM workflow:
 
-- [docs/components/egress-fast-sandbox-mitm-data-plane.md](../../../docs/components/egress-fast-sandbox-mitm-data-plane.md)
-- [docs/components/egress-fast-sandbox-firecracker-e2e.md](../../../docs/components/egress-fast-sandbox-firecracker-e2e.md)
+- [docs/architecture/fast-sandbox/networking.md](../../../docs/architecture/fast-sandbox/networking.md)
+- [components/egress/tests/smoke-fast-sandbox.sh](../tests/smoke-fast-sandbox.sh)
+- [.github/workflows/fast-sandbox-e2e.yml](../../../.github/workflows/fast-sandbox-e2e.yml)
 
 This directory keeps component-internal notes only (e.g. the local uncommitted work tracker).

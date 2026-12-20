@@ -163,7 +163,7 @@ public class CreateTemplateRequest
 public class TemplateInfo
 {
     /// <summary>
-    /// Gets or sets the server-generated template ID ("tpl_&lt;uuid&gt;").
+    /// Gets or sets the server-generated template ID ("tpl-&lt;uuid&gt;").
     /// </summary>
     [JsonPropertyName("templateId")]
     public required string TemplateId { get; set; }

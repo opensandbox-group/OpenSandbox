@@ -17,6 +17,8 @@ package opensandbox
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"strings"
 )
 
 // IsolationSession is a handle to a single isolated bash session.
@@ -160,22 +162,11 @@ func (s *Sandbox) IsolationAttach(ctx context.Context, sessionID string) (*Isola
 }
 
 // newIsolationSession wraps an IsolatedSessionInfo into an IsolationSession
-// handle, constructing the session-scoped files ExecdClient from the sandbox's
-// ConnectionConfig plus the parent execd client's endpoint headers.
+// handle, cloning the parent execd client so transport pooling, retry,
+// timeout, and auth settings are shared without allocating a new transport.
 func (s *Sandbox) newIsolationSession(info *IsolatedSessionInfo) *IsolationSession {
-	sessionBaseURL := s.execd.client.baseURL + "/v1/isolated/session/" + info.SessionID
-	var filesClient *ExecdClient
-	if s.config != nil {
-		filesClient = s.config.execdClient(sessionBaseURL, s.execd.client.headers)
-	} else {
-		// Defensive fallback for Sandboxes built without a ConnectionConfig:
-		// keep the previous headers-only construction.
-		var filesOpts []Option
-		if len(s.execd.client.headers) > 0 {
-			filesOpts = append(filesOpts, WithHeaders(s.execd.client.headers))
-		}
-		filesClient = NewExecdClient(sessionBaseURL, s.execd.client.apiKey, filesOpts...)
-	}
+	sessionBaseURL := strings.TrimRight(s.execd.client.baseURL, "/") + "/v1/isolated/session/" + url.PathEscape(info.SessionID)
+	filesClient := &ExecdClient{client: s.execd.client.cloneWithBaseURL(sessionBaseURL)}
 	return &IsolationSession{info: info, sandbox: s, files: filesClient}
 }
 

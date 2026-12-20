@@ -182,6 +182,11 @@ trap '_shutdown_children INT' INT
 
 # Returns 0 if the value looks like a boolean "true" (1, true, yes, on).
 is_truthy() {
+	# The common init and egress flags need no pipeline or external tr.
+	case "${1:-}" in
+	1) return 0 ;;
+	0 | '') return 1 ;;
+	esac
 	case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in
 	1 | true | yes | on) return 0 ;;
 	*) return 1 ;;
@@ -308,8 +313,20 @@ trust_mitm_ca() {
 	return 0
 }
 
-# Chromium/Chrome on Linux do not use only the system trust store: they also honor the per-user
-# NSS database at $HOME/.pki/nssdb. Import the same mitm CA there so the browser trusts it.
+_mitm_ca_nss_directory() {
+	# Chromium 146+ prefers an existing legacy directory. Creating one beside an
+	# existing XDG database would hide that database from the browser. Keep legacy
+	# initialization when neither exists so older Chromium can still load the CA.
+	_legacy_nss="$HOME/.pki/nssdb"
+	_xdg_nss="${XDG_DATA_HOME:-$HOME/.local/share}/pki/nssdb"
+	if [ ! -d "$_legacy_nss" ] && [ -d "$_xdg_nss" ]; then
+		printf '%s\n' "$_xdg_nss"
+	else
+		printf '%s\n' "$_legacy_nss"
+	fi
+}
+
+# Import the same mitm CA into Chromium's per-user NSS database.
 # Requires certutil (e.g. Alpine: nss-tools, Debian/Ubuntu: libnss3-tools).
 trust_mitm_ca_nss() {
 	cert="$1"
@@ -320,7 +337,7 @@ trust_mitm_ca_nss() {
 		return 0
 	fi
 	[ -n "${HOME:-}" ] && [ -d "$HOME" ] || return 0
-	pki="${HOME}/.pki/nssdb"
+	pki="$(_mitm_ca_nss_directory)"
 	if ! mkdir -p "$pki" 2>/dev/null; then
 		_MITM_CA_NSS_FAILED=1
 		return 0
@@ -572,7 +589,8 @@ _mitm_ca_nss_state() {
 		printf 'nohome\n'
 		return 0
 	fi
-	_pki="${HOME}/.pki/nssdb"
+	# Check the same database as the installer before reusing a trust marker.
+	_pki="$(_mitm_ca_nss_directory)"
 	if [ -f "$_pki/cert9.db" ]; then
 		_nssdb="sql:$_pki"
 	elif [ -f "$_pki/cert8.db" ]; then
@@ -863,7 +881,7 @@ EXECD="${EXECD:=/opt/opensandbox/execd}"
 if [ -z "${EXECD_ENVS:-}" ]; then
 	EXECD_ENVS="/opt/opensandbox/.env"
 fi
-if ! mkdir -p "$(dirname "$EXECD_ENVS")" 2>/dev/null; then
+if [ ! -d "${EXECD_ENVS%/*}" ] && ! mkdir -p "$(dirname "$EXECD_ENVS")" 2>/dev/null; then
 	echo "warning: failed to create dir for EXECD_ENVS=$EXECD_ENVS" >&2
 fi
 if ! touch "$EXECD_ENVS" 2>/dev/null; then

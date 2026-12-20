@@ -42,8 +42,10 @@ NFT_TESTS = [
 NFT_IPTABLES_TESTS = [
     "TestGatewayDNSRedirectKernelPrivateNS",
 ]
-NFT_OWNER_TESTS = [
+NFT_SIDECAR_OWNER_TESTS = [
     "TestRevisionNftEffectsRealFileAndKernel",
+]
+NFT_FSB_OWNER_TESTS = [
     "TestTransitionRealNftChangedIPKernelRules",
 ]
 WORKFLOW = (
@@ -107,7 +109,11 @@ def nft_package_tests_in_workflow(workflow, package, heading="      - name: Run 
 
 def nft_owner_tests_in_workflow(workflow):
     """Return nft owner argv only from the privileged nft step's run block."""
-    return nft_package_tests_in_workflow(workflow, ".")
+    sidecar = nft_package_tests_in_workflow(workflow, "./internal/sidecar")
+    fsb = nft_package_tests_in_workflow(workflow, "./internal/fastsandbox")
+    if sidecar is None or fsb is None:
+        return None
+    return sidecar + fsb
 
 
 OWNER_TESTS = [
@@ -247,7 +253,7 @@ class PrivilegedGoTestRunnerTests(unittest.TestCase):
 
     def test_success_for_both_atomic_policy_groups(self):
         binary_paths = []
-        for package, tests in (("./pkg/policy", MOUNT_TESTS), (".", OWNER_TESTS)):
+        for package, tests in (("./pkg/policy", MOUNT_TESTS), ("./internal/sidecar", OWNER_TESTS)):
             with self.subTest(package=package):
                 result, events = self.run_script(package=package, tests=tests)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -318,14 +324,20 @@ class PrivilegedGoTestRunnerTests(unittest.TestCase):
 
 
 class NftGoTestRunnerTests(PrivilegedGoTestRunnerTests):
+    def test_scan_workflow_runs_kernel_and_runtime_gates(self):
+        workflow = WORKFLOW.read_text()
+        self.assertEqual(nft_package_tests_in_workflow(workflow, "./pkg/firewall/containment", "      - name: Run privileged scan containment regressions"), ["TestContainmentKernelPrivateNS", "TestContainmentIPv6KernelPrivateNS"])
+        self.assertEqual(nft_package_tests_in_workflow(workflow, ".", DROP_HEADING), ["TestScanDetectionKernelPrivateNS", "TestScanDetectPolicyKernelPrivateNS", "TestScanForwardMainKernelPrivateNS"])
+
     script = SCRIPT.with_name("ci-nft-go-test.sh")
     kind = "nft"
 
     def test_success_for_nft_and_owner_groups(self):
         groups = (
-            ("./pkg/nftables", NFT_TESTS),
-            ("./pkg/iptables", NFT_IPTABLES_TESTS),
-            (".", NFT_OWNER_TESTS),
+            ("./pkg/firewall/nftables", NFT_TESTS),
+            ("./pkg/firewall/iptables", NFT_IPTABLES_TESTS),
+            ("./internal/sidecar", NFT_SIDECAR_OWNER_TESTS),
+            ("./internal/fastsandbox", NFT_FSB_OWNER_TESTS),
         )
         for package, tests in groups:
             with self.subTest(package=package):
@@ -341,17 +353,17 @@ class NftGoTestRunnerTests(PrivilegedGoTestRunnerTests):
                                ("nflog_wrong_reason", False), ("nflog_missing_pass", False),
                                ("nflog_failure", False), ("skip", False)):
             with self.subTest(mode=mode):
-                result, _ = self.run_script(mode, "./pkg/droptelemetry", DROP_TESTS)
+                result, _ = self.run_script(mode, "./pkg/observability/droptelemetry", DROP_TESTS)
                 self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
-        result, _ = self.run_script("nflog_unavailable", "./pkg/nftables", DROP_TESTS)
+        result, _ = self.run_script("nflog_unavailable", "./pkg/firewall/nftables", DROP_TESTS)
         self.assertNotEqual(result.returncode, 0, result.stdout)
 
     def test_workflow_wires_drop_telemetry_in_its_privileged_step(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
-        package = "./pkg/droptelemetry"
+        package = "./pkg/observability/droptelemetry"
         self.assertEqual(nft_package_tests_in_workflow(workflow, package, DROP_HEADING), DROP_TESTS)
         mutants = [workflow.replace(DROP_HEADING, "      - run: |", 1),
-                   workflow.replace("ci-nft-go-test.sh " + package, "ci-nft-go-test.sh ./pkg/nftables", 1),
+                   workflow.replace("ci-nft-go-test.sh " + package, "ci-nft-go-test.sh ./pkg/firewall/nftables", 1),
                    workflow.replace("            " + DROP_TESTS[-1], "            # " + DROP_TESTS[-1], 1),
                    workflow.replace(DROP_HEADING + "\n        working-directory: components/egress",
                                     DROP_HEADING + "\n        working-directory: wrong", 1)]
@@ -360,16 +372,18 @@ class NftGoTestRunnerTests(PrivilegedGoTestRunnerTests):
 
     def test_workflow_wires_nft_owner_tests_in_privileged_step(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
-        self.assertEqual(nft_owner_tests_in_workflow(workflow), NFT_OWNER_TESTS)
+        expected_owner_tests = NFT_SIDECAR_OWNER_TESTS + NFT_FSB_OWNER_TESTS
+        self.assertEqual(nft_owner_tests_in_workflow(workflow), expected_owner_tests)
 
         slash = chr(92)
         newline = chr(10)
         owner_call = (
-            f"          bash scripts/ci-nft-go-test.sh . {slash}{newline}"
-            f"            TestRevisionNftEffectsRealFileAndKernel {slash}{newline}"
-            "            TestTransitionRealNftChangedIPKernelRules" + newline
+            f"          bash scripts/ci-nft-go-test.sh ./internal/sidecar {slash}{newline}"
+            "            TestRevisionNftEffectsRealFileAndKernel" + newline
+            + f"          bash scripts/ci-nft-go-test.sh ./internal/fastsandbox {slash}{newline}"
+            + "            TestTransitionRealNftChangedIPKernelRules" + newline
         )
-        quarantine_command = f"          bash scripts/ci-nft-go-test.sh ./pkg/quarantine {slash}{newline}"
+        quarantine_command = f"          bash scripts/ci-nft-go-test.sh ./pkg/firewall/quarantine {slash}{newline}"
         quarantine_step = "      - name: Run privileged quarantine packet regressions"
         moved = workflow.replace(owner_call, "", 1).replace(
             quarantine_command,
@@ -387,8 +401,8 @@ class NftGoTestRunnerTests(PrivilegedGoTestRunnerTests):
             1,
         )
         wrong_package = workflow.replace(
-            f"          bash scripts/ci-nft-go-test.sh . {slash}",
-            f"          bash scripts/ci-nft-go-test.sh ./pkg/nftables {slash}",
+            f"          bash scripts/ci-nft-go-test.sh ./internal/sidecar {slash}",
+            f"          bash scripts/ci-nft-go-test.sh ./pkg/firewall/nftables {slash}",
             1,
         )
         correct_step = (
@@ -408,16 +422,16 @@ class NftGoTestRunnerTests(PrivilegedGoTestRunnerTests):
             ("wrong working directory", wrong_working_directory),
         ):
             with self.subTest(name=name):
-                self.assertNotEqual(nft_owner_tests_in_workflow(mutant), NFT_OWNER_TESTS)
+                self.assertNotEqual(nft_owner_tests_in_workflow(mutant), expected_owner_tests)
 
     def test_workflow_wires_gateway_dns_kernel_test_in_privileged_step(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
-        self.assertEqual(nft_package_tests_in_workflow(workflow, "./pkg/iptables"), NFT_IPTABLES_TESTS)
+        self.assertEqual(nft_package_tests_in_workflow(workflow, "./pkg/firewall/iptables"), NFT_IPTABLES_TESTS)
 
         newline = chr(10)
         slash = chr(92)
         call = (
-            f"          bash scripts/ci-nft-go-test.sh ./pkg/iptables {slash}{newline}"
+            f"          bash scripts/ci-nft-go-test.sh ./pkg/firewall/iptables {slash}{newline}"
             "            TestGatewayDNSRedirectKernelPrivateNS" + newline
         )
         quarantine_step = "      - name: Run privileged quarantine packet regressions"
@@ -438,8 +452,8 @@ class NftGoTestRunnerTests(PrivilegedGoTestRunnerTests):
             1,
         )
         wrong_package = workflow.replace(
-            "          bash scripts/ci-nft-go-test.sh ./pkg/iptables " + slash,
-            "          bash scripts/ci-nft-go-test.sh ./pkg/nftables " + slash,
+            "          bash scripts/ci-nft-go-test.sh ./pkg/firewall/iptables " + slash,
+            "          bash scripts/ci-nft-go-test.sh ./pkg/firewall/nftables " + slash,
             1,
         )
         for name, mutant in (
@@ -450,7 +464,7 @@ class NftGoTestRunnerTests(PrivilegedGoTestRunnerTests):
         ):
             with self.subTest(name=name):
                 self.assertNotEqual(
-                    nft_package_tests_in_workflow(mutant, "./pkg/iptables"),
+                    nft_package_tests_in_workflow(mutant, "./pkg/firewall/iptables"),
                     NFT_IPTABLES_TESTS,
                 )
 
