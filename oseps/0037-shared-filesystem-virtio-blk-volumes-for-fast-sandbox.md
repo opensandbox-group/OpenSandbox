@@ -4,7 +4,7 @@ authors:
   - "@Pangjiping"
 creation-date: 2026-12-12
 last-updated: 2026-12-20
-status: draft
+status: implementing
 ---
 
 # OSEP-0037: Shared-Filesystem virtio-blk Volumes for Fast Sandbox
