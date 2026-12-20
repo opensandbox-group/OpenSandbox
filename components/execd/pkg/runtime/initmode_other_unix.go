@@ -75,6 +75,15 @@ func withBeforeReap(fn func()) launchOption {
 	return func(*managedProcess) {}
 }
 
+func withDeferredReap() launchOption {
+	return func(*managedProcess) {}
+}
+
+func (mp *managedProcess) forceReleaseCh() <-chan struct{} {
+	return nil
+}
+
+
 // withoutHardening is a no-op off Linux (the floor never applies there).
 func withoutHardening() launchOption {
 	return func(*managedProcess) {}
