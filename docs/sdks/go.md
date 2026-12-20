@@ -142,32 +142,93 @@ res, err := sandbox.RunInSession(ctx, session.ID, opensandbox.RunInSessionReques
     Timeout: 30_000,
 }, nil)
 
-// 4. Background commands (poll status & paged logs via ExecdClient)
-ep, _ := sandbox.GetEndpoint(ctx, 44772)
-execClient := opensandbox.NewExecdClient(config.Protocol+"://"+ep.Endpoint, "", opensandbox.WithHeaders(ep.Headers))
-
+// 4. Start a background command once and save sandbox.ID() and bg.ID.
 bg, err := sandbox.RunCommandWithOpts(ctx, opensandbox.RunCommandRequest{
     Command:    "go test ./...",
     Background: true,
     Timeout:    300_000,
 }, nil)
-var cursor int64
-for {
-    status, _ := execClient.GetCommandStatus(ctx, bg.ID)
+if err != nil {
+    return err
+}
+commandID := bg.ID
+```
+
+#### Resume a background command log
+
+Reconnect to the same sandbox with `ConnectSandbox` and reuse the saved command ID. For a direct endpoint with the default routing, create an `ExecdClient` as shown below. Keep the sandbox alive across reconnects.
+
+```go
+ep, err := sandbox.GetEndpoint(ctx, opensandbox.DefaultExecdPort)
+if err != nil {
+    return err
+}
+client := opensandbox.NewExecdClient(config.GetProtocol()+"://"+ep.Endpoint, "", opensandbox.WithHeaders(ep.Headers))
+waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+defer cancel()
+status, err := resumeLog(waitCtx, client, commandID, logPath)
+if err != nil {
+    return err
+}
+if status.Error != "" || status.ExitCode == nil {
+    return fmt.Errorf("command %s failed or has no exit code: %s", commandID, status.Error)
+}
+fmt.Println("exit code", *status.ExitCode)
+```
+
+Use a private, append-only file per sandbox and command pair, with one writer. Its length is the next byte cursor. Write the raw bytes unchanged so the local byte offset stays aligned with the remote log. If another consumer processes the log, persist its acknowledged offset separately so it can replay unacknowledged bytes.
+
+```go
+func resumeLog(ctx context.Context, client *opensandbox.ExecdClient, id, path string) (*opensandbox.CommandStatusResponse, error) {
+    f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+    if err != nil {
+        return nil, err
+    }
+    defer f.Close()
+    info, err := f.Stat()
+    if err != nil {
+        return nil, err
+    }
+    cursor := info.Size()
     for {
-        logs, _ := execClient.GetCommandLogs(ctx, bg.ID, &cursor)
-        if logs.Output == "" || logs.Cursor == cursor {
-            break
+        status, err := client.GetCommandStatus(ctx, id)
+        if err != nil {
+            return nil, fmt.Errorf("command %s status unavailable: %w", id, err)
         }
-        fmt.Print(logs.Output)
-        cursor = logs.Cursor
+        for {
+            page, err := client.GetCommandLogs(ctx, id, &cursor)
+            if err != nil {
+                return nil, fmt.Errorf("command %s log unavailable at byte %d: %w", id, cursor, err)
+            }
+            if page.Cursor < cursor || page.Cursor-cursor != int64(len(page.Output)) {
+                return nil, fmt.Errorf("inconsistent log cursor %d at byte %d", page.Cursor, cursor)
+            }
+            if page.Output == "" {
+                break
+            }
+            if _, err := f.WriteString(page.Output); err != nil {
+                return nil, err
+            }
+            if err := f.Sync(); err != nil {
+                return nil, err
+            }
+            cursor = page.Cursor
+        }
+        if !status.Running {
+            return status, nil
+        }
+        select {
+        case <-ctx.Done():
+            return nil, ctx.Err()
+        case <-time.After(500 * time.Millisecond):
+        }
     }
-    if !status.Running {
-        break
-    }
-    time.Sleep(500 * time.Millisecond)
 }
 ```
+
+The loop drains pages until it reads an empty page at the saved cursor after observing a terminal status. This assumes no writer continues after the command exits. A 404 from either request means the command or its history is unavailable. Use `errors.As` with `*opensandbox.APIError` to inspect `StatusCode`. After a storage error, verify the saved prefix before resuming.
+
+A local deadline stops polling. The remote command retains its own timeout. Only call `client.InterruptCommand(ctx, commandID)` to request cancellation explicitly. If its response is lost, query status with a fresh context. The final status alone cannot tell you whether the interrupt took effect.
 
 For mount- and user-namespace isolation inside a sandbox, see [Isolation Sessions](/guides/isolation-sessions).
 
