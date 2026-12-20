@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
@@ -529,6 +530,86 @@ func TestSandboxSnapshotHandleCommitting_CreatesUnpauseJobWhenCommitJobFailed(t 
 	assert.Contains(t, cleanupContainer.Env, corev1.EnvVar{Name: "SOURCE_POD_UID", Value: "source-pod-uid"})
 	assert.Empty(t, cleanupJob.Spec.Template.Spec.ServiceAccountName)
 	assert.Equal(t, "node-a", cleanupJob.Spec.Template.Spec.NodeName)
+}
+
+func TestSnapshotRetriesSourceReadErrors(t *testing.T) {
+	for _, lookup := range []string{"sandbox", "allocated pod", "pod list", "fallback pod"} {
+		t.Run(lookup, func(t *testing.T) {
+			ctx := context.Background()
+			snapshot := &sandboxv1alpha1.SandboxSnapshot{
+				ObjectMeta: metav1.ObjectMeta{Name: "snap", Namespace: "default", Finalizers: []string{sandboxSnapshotFinalizer}},
+				Spec:       sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: "source"},
+				Status:     sandboxv1alpha1.SandboxSnapshotStatus{Phase: sandboxv1alpha1.SandboxSnapshotPhasePending},
+			}
+			bs := &sandboxv1alpha1.BatchSandbox{ObjectMeta: metav1.ObjectMeta{Name: "source", Namespace: "default"}}
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "source-0", Namespace: "default", UID: "pod-uid"},
+				Spec:       corev1.PodSpec{NodeName: "node", Containers: []corev1.Container{{Name: "main", Image: "test"}}},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+			}
+			if lookup == "allocated pod" {
+				pod.Name = "pool-pod"
+				bs.Spec.PoolRef = "pool"
+				setSandboxAllocation(bs, sandboxAllocation{Pods: []string{pod.Name}})
+			}
+			r := newTestSnapshotReconciler(snapshot, bs, pod)
+			r.SnapshotRegistry = "registry.example.com"
+			base := r.Client
+			readErr := apierrors.NewServiceUnavailable("temporary source read failure")
+			r.Client = interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if (lookup == "sandbox" && key.Name == bs.Name) ||
+						((lookup == "allocated pod" || lookup == "fallback pod") && key.Name == pod.Name) {
+						return readErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if lookup == "pod list" {
+						return readErr
+					}
+					return c.List(ctx, list, opts...)
+				},
+			})
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(snapshot)}
+			_, err := r.Reconcile(ctx, req)
+			require.ErrorIs(t, err, readErr)
+			require.NoError(t, base.Get(ctx, req.NamespacedName, snapshot))
+			require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhasePending, snapshot.Status.Phase)
+			jobs := &batchv1.JobList{}
+			require.NoError(t, base.List(ctx, jobs))
+			require.Empty(t, jobs.Items)
+
+			r.Client = base
+			_, err = r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			require.NoError(t, base.Get(ctx, req.NamespacedName, snapshot))
+			require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, snapshot.Status.Phase)
+			require.NoError(t, base.List(ctx, jobs))
+			require.Len(t, jobs.Items, 1)
+		})
+	}
+}
+
+func TestSnapshotMissingSourceIsTerminal(t *testing.T) {
+	for _, reason := range []string{"BatchSandboxLookupFailed", "SourcePodNotFound"} {
+		t.Run(reason, func(t *testing.T) {
+			ctx := context.Background()
+			snapshot := &sandboxv1alpha1.SandboxSnapshot{ObjectMeta: metav1.ObjectMeta{Name: "snap", Namespace: "default"}, Spec: sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: "source"}}
+			r := newTestSnapshotReconciler(snapshot)
+			r.SnapshotRegistry = "registry.example.com"
+			if reason == "SourcePodNotFound" {
+				require.NoError(t, r.Create(ctx, &sandboxv1alpha1.BatchSandbox{ObjectMeta: metav1.ObjectMeta{Name: "source", Namespace: "default"}}))
+			}
+			_, err := r.handlePending(ctx, snapshot)
+			require.NoError(t, err)
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
+			require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, snapshot.Status.Phase)
+			cond := findSnapshotCondition(snapshot.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+			require.NotNil(t, cond)
+			require.Equal(t, reason, cond.Reason)
+		})
+	}
 }
 
 func TestSandboxSnapshotHandlePending_MissingRegistrySetsFailedCondition(t *testing.T) {
