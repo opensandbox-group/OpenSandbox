@@ -64,13 +64,6 @@ jobs:
           OPENSANDBOX_TEST_DEBIAN_CA_UPDATER: /usr/sbin/update-ca-certificates
         run: |
           test -x "$OPENSANDBOX_TEST_DEBIAN_CA_UPDATER"
-          go test ./...
-
-      - name: Run race detector tests
-        working-directory: components/egress
-        env:
-          OPENSANDBOX_TEST_DEBIAN_CA_UPDATER: /usr/sbin/update-ca-certificates
-        run: |
           go test -race ./...
 
       - name: Run fuzz smoke tests
