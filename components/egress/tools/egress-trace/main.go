@@ -37,6 +37,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -115,6 +116,42 @@ func defaultAddr() string {
 type EgressRule struct {
 	Action string `json:"action"`
 	Target string `json:"target"`
+	// Ports limits the rule to these TCP destination ports. With an empty
+	// Target the rule covers every destination.
+	Ports []int `json:"ports,omitempty"`
+}
+
+// matchesIP reports whether the rule's IP or CIDR target covers ip. A rule
+// with ports and no target covers every address.
+func (r EgressRule) matchesIP(ip netip.Addr) bool {
+	target := strings.TrimSpace(r.Target)
+	if target == "" {
+		return len(r.Ports) > 0
+	}
+	unmapped := ip.Unmap()
+	if a, err := netip.ParseAddr(target); err == nil && a.Zone() == "" {
+		return a.Unmap() == unmapped
+	}
+	if pfx, err := netip.ParsePrefix(target); err == nil && pfx.Addr().Zone() == "" {
+		masked := pfx.Masked()
+		if masked.Addr().Is4In6() {
+			masked = netip.PrefixFrom(masked.Addr().Unmap(), masked.Bits()-96)
+		}
+		return masked.Contains(unmapped) || pfx.Contains(ip)
+	}
+	return false
+}
+
+// describe names the rule for output, including its ports.
+func (r EgressRule) describe() string {
+	if len(r.Ports) == 0 {
+		return r.Target
+	}
+	target := r.Target
+	if target == "" {
+		target = "any"
+	}
+	return fmt.Sprintf("%s ports %v", target, r.Ports)
 }
 
 type NetworkPolicy struct {
@@ -174,27 +211,27 @@ func (p *NetworkPolicy) fingerprint() string {
 }
 
 // matchIP returns "" when no static IP/CIDR rule matches (any allow must then
-// be DNS-learned).
-func (p *NetworkPolicy) matchIP(ip netip.Addr) (string, string) {
+// be DNS-learned). It checks rules in the order the nft chain does:
+// port-scoped denies, the deny sets, port-scoped allows, then the allow sets,
+// so a deny wins whatever the rule order. Port 0 stands for a set element,
+// which only plain (portless) rules produce.
+func (p *NetworkPolicy) matchIP(ip netip.Addr, port int) (string, string) {
 	if p == nil || !ip.IsValid() {
 		return "", ""
 	}
-	unmapped := ip.Unmap()
-	for _, r := range p.Egress {
-		target := strings.TrimSpace(r.Target)
-		if a, err := netip.ParseAddr(target); err == nil && a.Zone() == "" {
-			if a.Unmap() == unmapped {
-				return r.Action, r.Target
+	for _, step := range []struct {
+		action     string
+		portScoped bool
+	}{{"deny", true}, {"deny", false}, {"allow", true}, {"allow", false}} {
+		for _, r := range p.Egress {
+			if orDeny(r.Action) != step.action || (len(r.Ports) > 0) != step.portScoped {
+				continue
 			}
-			continue
-		}
-		if pfx, err := netip.ParsePrefix(target); err == nil && pfx.Addr().Zone() == "" {
-			masked := pfx.Masked()
-			if masked.Addr().Is4In6() {
-				masked = netip.PrefixFrom(masked.Addr().Unmap(), masked.Bits()-96)
+			if step.portScoped && !slices.Contains(r.Ports, port) {
+				continue
 			}
-			if masked.Contains(unmapped) || pfx.Contains(ip) {
-				return r.Action, r.Target
+			if r.matchesIP(ip) {
+				return step.action, r.describe()
 			}
 		}
 	}
@@ -242,6 +279,15 @@ func (p *NetworkPolicy) matchDomain(domain string) (string, string) {
 func mustAddr(s string) netip.Addr {
 	a, _ := netip.ParseAddr(s)
 	return a
+}
+
+// flowPort parses a flow's destination port, or returns 0 if it is not one.
+func flowPort(raw string) int {
+	port, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0
+	}
+	return port
 }
 
 func orDeny(a string) string {
@@ -607,7 +653,7 @@ func runTrace(addr, nftBin string, interval time.Duration, proc string) {
 		} else {
 			for _, lc := range added {
 				src, srcColor := "dns-learned", cCyan
-				if action, target := pol.matchIP(mustAddr(lc.IP)); action != "" {
+				if action, target := pol.matchIP(mustAddr(lc.IP), 0); action != "" {
 					src = fmt.Sprintf("static rule %s %s", action, target)
 					if action == "deny" {
 						srcColor = cRed
@@ -651,7 +697,7 @@ func runTrace(addr, nftBin string, interval time.Duration, proc string) {
 				note, noteColor := "", cDim
 				if ok, expires := nftw.hasIP(f.IP); ok {
 					note, noteColor = fmt.Sprintf("admitted via lease (ttl %ds)", int(expires)), cGreen
-				} else if action, target := pol.matchIP(mustAddr(f.IP)); action == "allow" {
+				} else if action, target := pol.matchIP(mustAddr(f.IP), flowPort(f.Port)); action == "allow" {
 					note, noteColor = "static allow "+target, cGreen
 				} else if action == "deny" {
 					note, noteColor = "UNEXPECTED: static deny target connected", cRed+cBold

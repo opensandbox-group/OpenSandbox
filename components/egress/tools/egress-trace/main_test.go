@@ -16,6 +16,7 @@ package main
 
 import (
 	"encoding/json"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -71,6 +72,40 @@ func TestMatchDomainAgreesWithEvaluator(t *testing.T) {
 			action, _ := probe.matchDomain(tc.query)
 			require.Equalf(t, tc.want, orDeny(action),
 				"probe verdict must agree with the evaluator for query=%s", tc.query)
+		})
+	}
+}
+
+// matchIP follows the nft chain: port-scoped denies, then the deny sets, then
+// port-scoped allows, then the allow sets. Port 0 stands for a set element,
+// which only plain (portless) rules produce.
+func TestMatchIPFollowsNftPrecedence(t *testing.T) {
+	cases := []struct {
+		name       string
+		policy     string
+		ip         string
+		port       int
+		wantAction string
+		wantTarget string
+	}{
+		{"port-scoped deny leaves other ports", `{"defaultAction":"allow","egress":[{"action":"deny","target":"1.2.3.4","ports":[22]}]}`, "1.2.3.4", 443, "", ""},
+		{"port-scoped deny on its port", `{"defaultAction":"allow","egress":[{"action":"deny","target":"1.2.3.4","ports":[22]}]}`, "1.2.3.4", 22, "deny", "1.2.3.4 ports [22]"},
+		{"set element skips port-scoped rules", `{"defaultAction":"deny","egress":[{"action":"deny","target":"1.2.3.4","ports":[22]},{"action":"allow","target":"1.2.3.4"}]}`, "1.2.3.4", 0, "allow", "1.2.3.4"},
+		{"deny wins over an earlier allow", `{"defaultAction":"deny","egress":[{"action":"allow","target":"10.0.0.0/8"},{"action":"deny","target":"10.1.2.3"}]}`, "10.1.2.3", 0, "deny", "10.1.2.3"},
+		{"port-scoped deny wins over a plain allow", `{"defaultAction":"deny","egress":[{"action":"allow","target":"1.2.3.4"},{"action":"deny","target":"1.2.3.0/24","ports":[443]}]}`, "1.2.3.4", 443, "deny", "1.2.3.0/24 ports [443]"},
+		{"plain deny wins over a port-scoped allow", `{"defaultAction":"deny","egress":[{"action":"allow","target":"1.2.3.4","ports":[443]},{"action":"deny","target":"1.2.3.0/24"}]}`, "1.2.3.4", 443, "deny", "1.2.3.0/24"},
+		{"port-only rule covers every destination", `{"defaultAction":"deny","egress":[{"action":"allow","ports":[443]}]}`, "8.8.8.8", 443, "allow", "any ports [443]"},
+		{"no static rule", `{"defaultAction":"deny","egress":[{"action":"allow","target":"pypi.org"}]}`, "1.2.3.4", 443, "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := policy.ParsePolicy(tc.policy)
+			require.NoError(t, err, "the case must be a policy the sidecar accepts")
+			var probe NetworkPolicy
+			require.NoError(t, json.Unmarshal([]byte(tc.policy), &probe))
+			action, target := probe.matchIP(netip.MustParseAddr(tc.ip), tc.port)
+			require.Equal(t, tc.wantAction, action)
+			require.Equal(t, tc.wantTarget, target)
 		})
 	}
 }
