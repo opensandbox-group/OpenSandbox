@@ -129,6 +129,6 @@ func (c *Controller) Execute(request *ExecuteCodeRequest) error {
 		return c.runSQL(ctx, request)
 	default:
 		defer cancel()
-		return fmt.Errorf("unknown language: %s", request.Language)
+		return fmt.Errorf("%w: %s", ErrUnsupportedLanguage, request.Language)
 	}
 }

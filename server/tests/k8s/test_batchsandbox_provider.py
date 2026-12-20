@@ -14,6 +14,7 @@
 
 import logging
 import pytest
+import yaml
 from types import SimpleNamespace
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
@@ -878,6 +879,77 @@ spec:
             ("sandbox-config", "/etc/opensandbox/isolation.toml"),
             ("sandbox-config", "/etc/app/app.conf"),
         ]
+
+    @pytest.mark.parametrize(
+        "target, handler, port, expected_port",
+        [
+            ("sandbox", "httpGet", 8080, 8080),
+            ("sandbox", "httpGet", "execd", 44772),
+            ("sandbox", "tcpSocket", "execd", 44772),
+            ("sandbox", "tcpSocket", "metrics", "metrics"),
+            ("sandbox", None, None, None),
+            ("other", "httpGet", "execd", None),
+        ],
+    )
+    def test_template_readiness_probe_only_applies_to_named_sandbox(
+        self, mock_k8s_client, tmp_path, target, handler, port, expected_port
+    ):
+        template_file = tmp_path / "template.yaml"
+        containers = [
+            {
+                "name": "sidecar",
+                "ports": [{"name": "metrics", "containerPort": 9000}],
+                "readinessProbe": {"tcpSocket": {"port": 9000}},
+            },
+            {
+                "name": target,
+                "image": "ignored:test",
+                "ports": [
+                    {"name": "web", "containerPort": 8080},
+                    {"name": "execd", "containerPort": 44772},
+                ],
+            },
+        ]
+        action = {"path": "/ping"} if handler == "httpGet" else {}
+        if handler:
+            containers[1]["readinessProbe"] = {
+                handler: {**action, "port": port},
+                "periodSeconds": 1,
+                "failureThreshold": 5,
+            }
+        template_file.write_text(
+            yaml.safe_dump({"spec": {"template": {"spec": {"containers": containers}}}})
+        )
+        provider = BatchSandboxProvider(
+            mock_k8s_client, _app_config_with_template(str(template_file))
+        )
+        mock_k8s_client.create_custom_object.return_value = {
+            "metadata": {"name": "sandbox-test", "uid": "uid"}
+        }
+
+        provider.create_workload(
+            sandbox_id="test-id",
+            namespace="test-ns",
+            image_spec=ImageSpec(uri="python:3.11", auth=None),
+            entrypoint=["/bin/bash"],
+            env={},
+            resource_limits={},
+            labels={},
+            expires_at=None,
+            execd_image="execd:latest",
+        )
+
+        body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
+        (container,) = body["spec"]["template"]["spec"]["containers"]
+        assert container["image"] == "python:3.11"
+        if expected_port is None:
+            assert "readinessProbe" not in container
+        else:
+            assert container["readinessProbe"] == {
+                handler: {**action, "port": expected_port},
+                "periodSeconds": 1,
+                "failureThreshold": 5,
+            }
 
     def test_create_workload_applies_template_container_security_context(self, mock_k8s_client, tmp_path):
         template_file = tmp_path / "template.yaml"
@@ -3286,8 +3358,28 @@ spec:
         provider = BatchSandboxProvider(mock_k8s_client)
         assert provider.supports_image_auth() is True
 
-    def test_create_workload_with_image_auth_injects_image_pull_secrets(self, mock_k8s_client):
+    @pytest.mark.parametrize(
+        "template_names, expected_names",
+        [
+            ([], [f"{IMAGE_AUTH_SECRET_PREFIX}-test-id"]),
+            (
+                ["execd-regcred", "mirror-regcred"],
+                ["execd-regcred", "mirror-regcred", f"{IMAGE_AUTH_SECRET_PREFIX}-test-id"],
+            ),
+            (
+                [f"{IMAGE_AUTH_SECRET_PREFIX}-test-id", "execd-regcred"],
+                [f"{IMAGE_AUTH_SECRET_PREFIX}-test-id", "execd-regcred"],
+            ),
+        ],
+        ids=["request-only", "preserve-template", "already-referenced"],
+    )
+    def test_create_workload_with_image_auth_injects_image_pull_secrets(
+        self, mock_k8s_client, template_names, expected_names
+    ):
         provider = BatchSandboxProvider(mock_k8s_client)
+        if template_names:
+            template_spec = {"imagePullSecrets": [{"name": name} for name in template_names]}
+            provider.template_manager._template = {"spec": {"template": {"spec": template_spec}}}
         mock_k8s_client.create_custom_object.return_value = {
             "metadata": {"name": "test-id", "uid": "uid-123"}
         }
@@ -3309,7 +3401,7 @@ spec:
 
         body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
         pull_secrets = body["spec"]["template"]["spec"].get("imagePullSecrets")
-        assert pull_secrets == [{"name": f"{IMAGE_AUTH_SECRET_PREFIX}-test-id"}]
+        assert pull_secrets == [{"name": name} for name in expected_names]
 
     def test_create_workload_with_image_auth_creates_secret(self, mock_k8s_client):
         provider = BatchSandboxProvider(mock_k8s_client)
@@ -3427,7 +3519,8 @@ spec:
                 platform=PlatformSpec(os="linux", arch="amd64"),
             )
 
-    def test_create_workload_with_pvc_volume_readonly(self, mock_k8s_client):
+    @pytest.mark.parametrize("claim_name", ["models-pvc", "models.pvc"])
+    def test_create_workload_with_pvc_volume_readonly(self, mock_k8s_client, claim_name):
         from opensandbox_server.api.schema import Volume, PVC
 
         provider = BatchSandboxProvider(mock_k8s_client)
@@ -3438,7 +3531,7 @@ spec:
         volumes = [
             Volume(
                 name="models-volume",
-                pvc=PVC(claim_name="models-pvc"),
+                pvc=PVC(claim_name=claim_name),
                 mount_path="/mnt/models",
                 read_only=True,
             )
@@ -3467,6 +3560,7 @@ spec:
         assert models_mount is not None
         assert models_mount["readOnly"] is True
         assert models_volume is not None
+        assert models_volume["persistentVolumeClaim"]["claimName"] == claim_name
         assert models_volume["persistentVolumeClaim"]["readOnly"] is True
 
     def test_create_workload_with_pvc_volume_subpath(self, mock_k8s_client):
