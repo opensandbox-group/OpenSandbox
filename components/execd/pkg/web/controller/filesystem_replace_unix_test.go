@@ -20,7 +20,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -136,4 +139,50 @@ func newTestIsolatedSession(t *testing.T, workspaceMode string) (sessionID, work
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
 	return sessionID, workspace
+}
+
+// A replacement that fails partway must keep the file it was replacing. The
+// in-place write truncated the destination before writing, so an ENOSPC/EFBIG
+// or an interrupted daemon left the sandbox's only copy empty or half-written.
+func TestReplaceContentFailureKeepsTheReplacedFile(t *testing.T) {
+	const fileSizeLimit = 32
+
+	target := filepath.Join(t.TempDir(), "notes.md")
+	original := strings.Repeat("previous content\n", 8)
+	require.NoError(t, os.WriteFile(target, []byte(original), 0o640))
+
+	payload, err := json.Marshal(map[string]model.ReplaceFileContentItem{
+		target: {Old: "previous", New: "replacement"},
+	})
+	require.NoError(t, err)
+
+	var oldLimit syscall.Rlimit
+	require.NoError(t, syscall.Getrlimit(syscall.RLIMIT_FSIZE, &oldLimit))
+	signal.Ignore(syscall.SIGXFSZ)
+	t.Cleanup(func() {
+		signal.Reset(syscall.SIGXFSZ)
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &oldLimit); err != nil {
+			t.Errorf("restore RLIMIT_FSIZE: %v", err)
+		}
+	})
+
+	limited := oldLimit
+	limited.Cur = fileSizeLimit
+	require.NoError(t, syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limited))
+
+	ctrl, rec := newFilesystemController(t, http.MethodPost, "/files/replace", payload)
+	ctrl.ReplaceContent()
+
+	require.Equal(t, http.StatusInternalServerError, rec.Code)
+	got, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, original, string(got), "a failed replacement must not destroy the original content")
+	require.Equal(t, os.FileMode(0o640), fileMode(t, target))
+}
+
+func fileMode(t *testing.T, path string) os.FileMode {
+	t.Helper()
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	return info.Mode().Perm()
 }
