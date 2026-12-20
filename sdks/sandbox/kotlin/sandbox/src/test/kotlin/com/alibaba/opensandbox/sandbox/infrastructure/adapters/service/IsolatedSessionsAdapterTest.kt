@@ -669,6 +669,7 @@ class IsolatedSessionsAdapterTest {
         val failure = assertThrows(SandboxApiException::class.java) { session.files.write(listOf(entry)) }
 
         assertEquals(302, failure.statusCode)
+        assertEquals(2, mockWebServer.requestCount, "the redirect target must not be contacted")
     }
 
     @Test

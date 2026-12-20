@@ -29,7 +29,6 @@ import okhttp3.Headers
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Response
-import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.logging.HttpLoggingInterceptor
 import org.slf4j.LoggerFactory
 import java.time.Duration
@@ -111,25 +110,20 @@ class HttpClientProvider(
 
     val transferClient: OkHttpClient by transferClientLazy
 
-    // Uploads fail on a redirect that drops the body. OkHttp follows a 301, 302
-    // or 303 on a POST as a GET without the body, so the target's answer would
-    // read as a successful upload; such a redirect is returned instead. 307 and
-    // 308 keep the method and resend a replayable body.
+    // Uploads fail on a redirect that drops the body. OkHttp follows a 300-303
+    // answer to the upload POST as a GET without the body, so the target's
+    // answer would read as a successful upload. Removing Location from such an
+    // answer leaves OkHttp nothing to follow, and the redirect is returned as it
+    // is. 307 and 308 keep the method and resend a replayable body.
     private val uploadClientLazy =
         lazy {
             transferClient.newBuilder()
-                .addInterceptor { chain ->
-                    val method = chain.request().method
+                .addNetworkInterceptor { chain ->
                     val response = chain.proceed(chain.request())
-                    if (response.request.method == method) {
-                        response
+                    if (response.code in 300..303) {
+                        response.newBuilder().removeHeader("Location").build()
                     } else {
-                        response.close()
-                        generateSequence(response.priorResponse) { it.priorResponse }
-                            .first { it.request.method == method }
-                            .newBuilder()
-                            .body(ByteArray(0).toResponseBody())
-                            .build()
+                        response
                     }
                 }
                 .build()

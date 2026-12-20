@@ -146,7 +146,9 @@ class FilesystemAdapterTest {
     @ParameterizedTest
     @ValueSource(ints = [301, 302, 303])
     fun `write fails on a redirect that drops the body`(status: Int) {
-        mockWebServer.enqueue(MockResponse().setResponseCode(status).setHeader("Location", "/elsewhere"))
+        mockWebServer.enqueue(
+            MockResponse().setResponseCode(status).setHeader("Location", "/elsewhere").setBody("moved"),
+        )
         mockWebServer.enqueue(MockResponse().setResponseCode(200))
 
         val failure =
@@ -155,6 +157,8 @@ class FilesystemAdapterTest {
             }
 
         assertEquals(status, failure.statusCode)
+        assertTrue(failure.message!!.contains("moved"), failure.message)
+        assertEquals(1, mockWebServer.requestCount, "the redirect target must not be contacted")
     }
 
     @ParameterizedTest
