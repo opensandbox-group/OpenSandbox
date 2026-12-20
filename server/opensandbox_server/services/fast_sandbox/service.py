@@ -80,6 +80,10 @@ from opensandbox_server.services.fast_sandbox.create_mapping import (
     resolve_pool_ref,
 )
 from opensandbox_server.services.fast_sandbox.fastpath_client import (
+    ERROR_DOMAIN_FASTPATH,
+    REASON_VOLUME_CAPACITY_MISMATCH,
+    REASON_VOLUME_IN_USE,
+    REASON_VOLUME_NOT_FOUND,
     FastPathClient,
     FastPathConflict,
     FastPathError,
@@ -439,6 +443,8 @@ class FastSandboxService(SandboxService, ExtensionService):
                 is_resource_aware=self._pool_is_resource_aware(info),
                 resources=self._pool_resources_from_info(info),
                 action_handlers=(),
+                runtime=str(info.runtime or "").strip(),
+                volumes_enabled=False,
             )
         self._pool_rbac_gap_warned = False
         return pool
@@ -512,9 +518,8 @@ class FastSandboxService(SandboxService, ExtensionService):
                 )
             # OSEP-0026: pool mode is the forwarding gate for the template's
             # recorded machine shape.
-            pool_is_resource_aware = (
-                await self._pool_snapshot_async(namespace, pool_ref)
-            ).is_resource_aware
+            pool = await self._pool_snapshot_async(namespace, pool_ref)
+            pool_is_resource_aware = pool.is_resource_aware
             try:
                 create_request = map_template_create_request(
                     request,
@@ -526,12 +531,15 @@ class FastSandboxService(SandboxService, ExtensionService):
                     fastpath_resource_pool=self._k8s.fastpath_resource_pool,
                     template_machine=template_machine,
                     pool_is_resource_aware=pool_is_resource_aware,
+                    pool_runtime=pool.runtime,
+                    pool_volumes_enabled=pool.volumes_enabled,
+                    volume_default_size=self._app_config.storage.volume_default_size,
                 )
             except UnsupportedFieldError as exc:
                 raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
+                    status_code=exc.status_code,
                     detail={
-                        "code": SandboxErrorCodes.INVALID_PARAMETER,
+                        "code": exc.code,
                         "message": str(exc),
                     },
                 ) from exc
@@ -551,12 +559,15 @@ class FastSandboxService(SandboxService, ExtensionService):
                     pool_resources=pool.resources,
                     snapshot_limits=request.resolved_snapshot_limits,
                     pool_is_resource_aware=pool_is_resource_aware,
+                    pool_runtime=pool.runtime,
+                    pool_volumes_enabled=pool.volumes_enabled,
+                    volume_default_size=self._app_config.storage.volume_default_size,
                 )
             except UnsupportedFieldError as exc:
                 raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
+                    status_code=exc.status_code,
                     detail={
-                        "code": SandboxErrorCodes.INVALID_PARAMETER,
+                        "code": exc.code,
                         "message": str(exc),
                     },
                 ) from exc
@@ -1162,6 +1173,31 @@ class FastSandboxService(SandboxService, ExtensionService):
 
     def _fastpath_http_error(self, exc: FastPathError) -> HTTPException:
         """Map a typed FastPath error to the public HTTP contract."""
+        if exc.error_domain == ERROR_DOMAIN_FASTPATH:
+            if exc.error_reason == REASON_VOLUME_IN_USE:
+                return HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": SandboxErrorCodes.VOLUME_IN_USE,
+                        "message": exc.message or "Volume is currently in use.",
+                    },
+                )
+            if exc.error_reason == REASON_VOLUME_CAPACITY_MISMATCH:
+                return HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": SandboxErrorCodes.VOLUME_CAPACITY_MISMATCH,
+                        "message": exc.message or "Volume capacity mismatch.",
+                    },
+                )
+            if exc.error_reason == REASON_VOLUME_NOT_FOUND:
+                return HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={
+                        "code": SandboxErrorCodes.PVC_VOLUME_NOT_FOUND,
+                        "message": exc.message or "Volume not found.",
+                    },
+                )
         if isinstance(exc, FastPathResourceExhausted):
             # Upstream may classify runtime admission/create failures (e.g.
             # Firecracker snapshot/KVM errors) as RESOURCE_EXHAUSTED; keep the

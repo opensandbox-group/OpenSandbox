@@ -50,14 +50,30 @@ from opensandbox_server.services.fast_sandbox.generated import (
 DEFAULT_FASTPATH_ENDPOINT = "fast-sandbox-fastpath.opensandbox.svc:9090"
 DEFAULT_CHECKPOINT_TIMEOUT_SECONDS = 120.0
 
+ERROR_DOMAIN_FASTPATH = "sandbox.fast.io/fastpath"
+REASON_VOLUME_IN_USE = "REASON_VOLUME_IN_USE"
+REASON_VOLUME_CAPACITY_MISMATCH = "REASON_VOLUME_CAPACITY_MISMATCH"
+REASON_VOLUME_NOT_FOUND = "REASON_VOLUME_NOT_FOUND"
+_GRPC_STATUS_DETAILS_KEY = "grpc-status-details-bin"
+_ERROR_INFO_TYPE_URL_SUFFIX = "/google.rpc.ErrorInfo"
+
 
 class FastPathError(Exception):
     """Base error for fast-sandbox FastPath communication failures."""
 
-    def __init__(self, code: str, message: str):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        error_domain: str = "",
+        error_reason: str = "",
+    ):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.error_domain = error_domain
+        self.error_reason = error_reason
 
     def __str__(self) -> str:  # pragma: no cover - trivial formatting
         return f"FastPathError(code={self.code}, message={self.message})"
@@ -70,8 +86,21 @@ class FastPathNotFound(FastPathError):
 class FastPathUnavailable(FastPathError):
     """FastPath unreachable or timed out; ``expose_message`` is fail-closed."""
 
-    def __init__(self, code: str, message: str, *, expose_message: bool = False):
-        super().__init__(code, message)
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        expose_message: bool = False,
+        error_domain: str = "",
+        error_reason: str = "",
+    ):
+        super().__init__(
+            code,
+            message,
+            error_domain=error_domain,
+            error_reason=error_reason,
+        )
         self.expose_message = expose_message
 
 
@@ -894,25 +923,120 @@ def _is_safe_unavailable_message(details: str) -> bool:
     return not any(token in lowered for token in _TRANSPORT_DIAGNOSTIC_TOKENS)
 
 
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    while True:
+        if pos >= len(buf) or shift > 63:
+            raise ValueError("truncated varint")
+        byte = buf[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return result, pos
+        shift += 7
+
+
+def _iter_length_delimited_fields(buf: bytes):
+    """Yield (field_number, bytes_payload) pairs from a proto3 message."""
+    pos = 0
+    length = len(buf)
+    while pos < length:
+        tag, pos = _read_varint(buf, pos)
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if wire_type == 0:
+            _, pos = _read_varint(buf, pos)
+        elif wire_type == 1:
+            pos += 8
+        elif wire_type == 2:
+            size, pos = _read_varint(buf, pos)
+            if pos + size > length:
+                raise ValueError("truncated length-delimited field")
+            yield field_num, buf[pos : pos + size]
+            pos += size
+        elif wire_type == 5:
+            pos += 4
+        else:
+            raise ValueError(f"unsupported wire type {wire_type}")
+
+
+def _extract_error_info(exc: grpc.RpcError) -> tuple[str, str]:
+    """Extract (domain, reason) for FastPath ErrorInfo from gRPC trailing metadata."""
+    trailing_metadata = getattr(exc, "trailing_metadata", None)
+    if not callable(trailing_metadata):
+        return "", ""
+    try:
+        entries = trailing_metadata()
+    except Exception:
+        return "", ""
+    if not isinstance(entries, (list, tuple)):
+        return "", ""
+    for key, value in entries:
+        if str(key).lower() != _GRPC_STATUS_DETAILS_KEY:
+            continue
+        if isinstance(value, str):
+            continue
+        raw = bytes(value)
+        try:
+            for status_field, status_payload in _iter_length_delimited_fields(raw):
+                if status_field != 3:  # google.rpc.Status.details
+                    continue
+                type_url = ""
+                any_value = b""
+                for any_field, any_payload in _iter_length_delimited_fields(status_payload):
+                    if any_field == 1:
+                        type_url = any_payload.decode("utf-8", errors="replace")
+                    elif any_field == 2:
+                        any_value = any_payload
+                if not type_url.endswith(_ERROR_INFO_TYPE_URL_SUFFIX):
+                    continue
+                reason = ""
+                domain = ""
+                for ei_field, ei_payload in _iter_length_delimited_fields(any_value):
+                    if ei_field == 1:
+                        reason = ei_payload.decode("utf-8", errors="replace")
+                    elif ei_field == 2:
+                        domain = ei_payload.decode("utf-8", errors="replace")
+                if domain == ERROR_DOMAIN_FASTPATH and reason:
+                    return domain, reason
+        except ValueError:
+            return "", ""
+    return "", ""
+
+
 def _to_fastpath_error(exc: grpc.RpcError) -> FastPathError:
     """Normalize a gRPC status to a typed FastPathError, without string matching."""
     code = exc.code()
     details = exc.details() or ""
+    error_domain, error_reason = _extract_error_info(exc)
     if code == grpc.StatusCode.NOT_FOUND:
-        return FastPathNotFound(code.name, details)
+        return FastPathNotFound(
+            code.name, details, error_domain=error_domain, error_reason=error_reason
+        )
     if code == grpc.StatusCode.INVALID_ARGUMENT:
-        return FastPathInvalidArgument(code.name, details)
+        return FastPathInvalidArgument(
+            code.name, details, error_domain=error_domain, error_reason=error_reason
+        )
     if code == grpc.StatusCode.RESOURCE_EXHAUSTED:
-        return FastPathResourceExhausted(code.name, details)
+        return FastPathResourceExhausted(
+            code.name, details, error_domain=error_domain, error_reason=error_reason
+        )
     if code == grpc.StatusCode.FAILED_PRECONDITION:
-        return FastPathFailedPrecondition(code.name, details)
+        return FastPathFailedPrecondition(
+            code.name, details, error_domain=error_domain, error_reason=error_reason
+        )
     if code in (grpc.StatusCode.ALREADY_EXISTS, grpc.StatusCode.ABORTED):
-        return FastPathConflict(code.name, details)
+        return FastPathConflict(
+            code.name, details, error_domain=error_domain, error_reason=error_reason
+        )
     if code == grpc.StatusCode.UNAVAILABLE:
         return FastPathUnavailable(
             code.name,
             details,
             expose_message=_is_safe_unavailable_message(details),
+            error_domain=error_domain,
+            error_reason=error_reason,
         )
     # Authentication/authorization rejections belong to the platform deployment
     # identity (not the end-user API caller) and are surfaced as backend dependency
@@ -923,8 +1047,12 @@ def _to_fastpath_error(exc: grpc.RpcError) -> FastPathError:
         grpc.StatusCode.UNAUTHENTICATED,
         grpc.StatusCode.PERMISSION_DENIED,
     ):
-        return FastPathUnavailable(code.name, details)
-    return FastPathError(code.name, details)
+        return FastPathUnavailable(
+            code.name, details, error_domain=error_domain, error_reason=error_reason
+        )
+    return FastPathError(
+        code.name, details, error_domain=error_domain, error_reason=error_reason
+    )
 
 
 def namespaced_reference(

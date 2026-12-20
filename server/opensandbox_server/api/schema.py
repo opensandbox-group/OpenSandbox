@@ -1272,7 +1272,6 @@ class CreateSandboxRequest(BaseModel):
                 "env": self.env is not None,
                 "resourceLimits": self.resource_limits is not None,
                 "resourceRequests": self.resource_requests is not None,
-                "volumes": self.volumes is not None,
                 "platform": self.platform is not None,
                 "secureAccess": self.secure_access,
                 "lifecycle": self.lifecycle is not None and self.lifecycle.has_hooks,
