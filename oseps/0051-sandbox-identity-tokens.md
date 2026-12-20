@@ -72,10 +72,10 @@ This proposal gives the server a built-in, opt-in issuer and exchange resolver w
 | R1 | The feature is optional and off by default (`[identity] enabled = false`). When disabled, the server-hosted resolver returns `501` and existing API-key clients are unaffected. |
 | R2 | The server signs ES512 (ECDSA P-521 + SHA-512) JWTs with a configured `kid`. Signing keys are read from operator-provided files or Kubernetes Secrets; replicas share the same key material. |
 | R3 | `GET /.well-known/jwks.json` (and `/v1/.well-known/jwks.json`) is public, requires no API key, returns RFC 7517 `{"keys": [...]}` containing all configured verification keys, and never includes private material. |
-| R4 | Token claims are `iss` (configured issuer), `sub` (sandbox ID), `aud` (canonical destination authority), `iat`, `exp`, and `jti`; `opensandbox.io/tenant` is included when the server knows the sandbox tenant. |
-| R5 | Tokens are minted on demand by a server-hosted OSEP-0025 exchange resolver. The resolver requires a valid OSEP-0025 `OpenSandbox-Egress-Credential` caller-authentication JWT bound to the request subject, so a sandbox cannot mint arbitrary identities by calling the resolver directly. |
+| R4 | Token claims are `iss` (configured issuer), `sub` (sandbox ID), `aud` (canonical destination `scheme://host[:port]`), `iat`, `exp`, and `jti`; `opensandbox.io/tenant` is included when the server knows the sandbox tenant. |
+| R5 | Tokens are minted on demand by a server-hosted OSEP-0025 exchange resolver. The resolver requires a valid OSEP-0025 `OpenSandbox-Egress-Credential` caller-authentication JWT bound to the request subject, so a sandbox cannot mint arbitrary identities by calling the resolver directly. `sbx.*` callers may only mint for their own sandbox and `pool.<pool>.*` callers only for sandboxes that belong to `<pool>`. |
 | R6 | Egress receives the token as a resolver response header (default `Authorization: Bearer <jwt>`) and forwards it on the bound request. The sandbox never sees the token. |
-| R7 | The resolver response may advertise `cache_ttl_seconds`; when present, egress caches the resolved headers per `(subject, credential, binding, destination authority)` for at most that TTL and never past token expiry minus 30 seconds. Cache entries are cleared on revision change, binding replacement, and sandbox teardown/resume. |
+| R7 | The resolver response may advertise `cache_ttl_seconds` when caching is enabled (omitted at the default `0`); when present, egress caches the resolved headers per `(subject, credential, binding, destination scheme and authority)` for at most that TTL and never past token expiry minus 30 seconds. Cache entries are cleared on revision change, binding replacement, and sandbox teardown/resume. |
 | R8 | A pause/resume or binding change produces a fresh token on the next resolve; no long-lived token is stored in the sandbox, workload spec, or vault. Old tokens remain valid only until their short `exp`. |
 | R9 | Verification requires `alg=ES512`, a known `kid`, valid ES512 signature, exact `iss`, matching `aud`, and `exp`/`iat` within a ±30 second leeway. Gateways fetch keys only from the configured JWKS URL and cache them by `kid`. |
 | R10 | Missing, malformed, or unreadable signing keys fail closed (`503`); the server never mints unsigned or default-key tokens. Key rotation supports at least two verification keys during the overlap window. |
@@ -92,7 +92,7 @@ sequenceDiagram
     Sandbox->>Egr: outbound HTTPS request to api.example.com
     Egr->>Egr: policy + exchange binding match
     Egr->>Srv: POST /credential-vault/resolve (OpenSandbox-Egress-Credential)
-    Srv->>Srv: verify caller JWT, check subject, sign ES512 token (sub=sandboxId, aud=api.example.com:443)
+    Srv->>Srv: verify caller JWT, check subject/pool scope, sign ES512 token (sub=sandboxId, aud=https://api.example.com)
     Srv-->>Egr: Authorization: Bearer <jwt> (+ cache_ttl_seconds)
     Egr->>GW: request with injected Authorization header
     GW->>Srv: GET /.well-known/jwks.json (cached by kid)
@@ -105,7 +105,8 @@ The server-hosted resolver is a normal OSEP-0025 `https://` resolver endpoint at
 
 - The token is delivered only on requests that match an exchange binding. Static inline vaults are unaffected.
 - Egress must be able to reach the lifecycle server's resolver endpoint and the server must be reachable by gateways at the configured JWKS URL. In Sidecar default-deny mode the resolver host stays outside the sandbox allowlist, matching OSEP-0025 guidance.
-- The token is independent of the request method, path, and body; `aud` binds it to the destination authority. A gateway that needs a per-route audience should use a distinct authority or an external resolver.
+- The token is independent of the request method, path, and body; `aud` binds it to the destination scheme and authority (`scheme://host[:port]`). A gateway that needs a per-route audience should use a distinct authority or an external resolver.
+- `cache_ttl_seconds` is omitted unless `[identity] cache_ttl_seconds > 0`; older egress sidecars strictly reject unknown response fields, so operators upgrade egress before enabling the cache field (see Egress delivery and caching).
 - The tenant claim is attribution only, not an authorization grant. Gateways decide policy from `sub`, `aud`, and `opensandbox.io/tenant`.
 - `sub` is the public sandbox ID. It is stable across pause/resume, while `jti`, `iat`, `exp`, and the signature are fresh for each minted token.
 - The `typ` header is `JWT`; unknown header parameters are not required. `jku`, `x5u`, and `jwk` are not used and should be rejected by strict verifiers.
@@ -113,7 +114,7 @@ The server-hosted resolver is a normal OSEP-0025 `https://` resolver endpoint at
 ### Risks and Mitigations
 
 - **Token replay or theft.** Tokens live only in egress memory and outbound request headers, are audience-bound, and expire within minutes. Gateways can additionally deduplicate `jti` within the TTL window if they need one-time use.
-- **Sandbox mints tokens for another sandbox.** The server-hosted resolver requires a valid OSEP-0025 `OpenSandbox-Egress-Credential` and checks that its `sub` equals the resolver request's `subject` and the `kid` scope. A sandbox without the egress signing key gets `401`.
+- **Sandbox mints tokens for another sandbox.** The server-hosted resolver requires a valid OSEP-0025 `OpenSandbox-Egress-Credential` and checks that its `sub` equals the resolver request's `subject` and the `kid` scope: `sbx.*` is bound to its own sandbox, and `pool.<pool>.<version>` is bound to sandboxes assigned to `<pool>`, so a compromised pool key cannot mint tokens for another pool or tenant. A sandbox without the egress signing key gets `401`.
 - **Signing key compromise.** Rotate `kid`, roll servers to the new active key, and remove the old key after `token_ttl_seconds + 30s`. The private key stays in server-readable files or Secrets, never in sandbox specs, env, or vault responses.
 - **Key rotation breaks verification.** JWKS publishes all configured keys and gateways cache by `kid` with a short max-age; an unknown `kid` triggers a bounded JWKS refresh before rejecting.
 - **Server outage blocks identity-bound traffic.** Exchange resolution already fails closed in OSEP-0025. Deployments that cannot tolerate this can keep non-identity bindings or external resolvers on unaffected hosts.
@@ -131,7 +132,7 @@ enabled = true
 issuer = "https://opensandbox.example.com"
 active_kid = "id.2026-12-20"
 token_ttl_seconds = 300
-cache_ttl_seconds = 60
+# cache_ttl_seconds = 60  # optional; 0/unset omits the response field (default)
 header = "Authorization"
 scheme = "Bearer"
 
@@ -147,7 +148,7 @@ key_file = "/etc/opensandbox/identity/id.2026-11-20.key"
 - `kid` must match `^id\.[a-z0-9][a-z0-9.-]{0,63}$` and contain no `..`, avoiding collisions with OSEP-0025 egress kids (`sbx.*`, `pool.*`).
 - `key_file` points to an EC P-521 private key in PEM (PKCS#8 or SEC1). The server derives the public JWK at startup; invalid or missing keys fail startup when enabled.
 - `issuer` is a non-empty operator-chosen identifier, normally the server's public base URL. It is compared exactly by verifiers.
-- `token_ttl_seconds` defaults to 300 and is bounded (for example 30–900). `cache_ttl_seconds` defaults to 60 and is clamped to `token_ttl_seconds - 30`.
+- `token_ttl_seconds` defaults to 300 and is bounded (for example 30–900). `cache_ttl_seconds` defaults to 0 (disabled) and is clamped to `token_ttl_seconds - 30`; when 0 the resolver omits the field from responses. Because existing egress sidecars strictly reject unknown response fields (`unknown_field`), operators upgrade egress before setting a positive value.
 - On Kubernetes, the Helm chart mounts a Secret (for example `opensandbox-identity-signing`) read-only into the server Deployment; replicas share the same Secret. Key material is never mounted into sandbox Pods or written into workload specs.
 - Reloading keys on `SIGHUP` or a file-watch is optional; rolling the server Deployment after updating the Secret is the documented rotation step.
 
@@ -159,7 +160,7 @@ Tokens are compact JWS with header `{"alg":"ES512","typ":"JWT","kid":"<active_ki
 |---|---|
 | `iss` | Configured `identity.issuer`, exact string. |
 | `sub` | Public sandbox ID (`sandboxId`), stable across pause/resume. |
-| `aud` | Canonical destination authority from the resolver request's `destination.authority`: lowercase DNS name (IDNA A-label) or IP literal, with the port only when non-default for the request scheme (`https` default 443, `http` default 80). No path or query. |
+| `aud` | Canonical destination from the resolver request's `destination.scheme` and `destination.authority`: `<scheme>://<host>[:<port>]`, where `<scheme>` is `http` or `https`, `<host>` is a lowercase DNS name (IDNA A-label) or IP literal, and the port is present only when non-default for the scheme (`https` default 443, `http` default 80). Including the scheme keeps `http://host` and `https://host` distinct. No path or query. |
 | `iat` | Issued-at time in Unix seconds. |
 | `exp` | `iat + token_ttl_seconds` in Unix seconds. |
 | `jti` | 128-bit random base64url identifier, unique per minted token. |
@@ -182,10 +183,10 @@ When `[identity] enabled = true`, the lifecycle server exposes an OSEP-0025-comp
 Resolver rules:
 
 1. Verify the `OpenSandbox-Egress-Credential` ES512 JWT (OSEP-0025 caller authentication) using the server's existing egress JWKS lookup. Reject missing, malformed, expired, or wrong-issuer callers with `401`.
-2. Require `JWT.sub == body.subject` and enforce the `kid` scope rule (`sbx.*` matches its own sandbox; `pool.*` follows existing allowed-pool rules). The request body cannot override the subject.
-3. Require `body.destination.scheme` to be `http` or `https` and derive the canonical `aud` from `body.destination.authority`; reject malformed authorities with `400`.
-4. Look up the sandbox to confirm it exists and, when available, derive the tenant claim from its namespace mapping. A missing sandbox returns `404`. The lookup uses existing cached/informer data where possible and must not trigger a cluster-wide list.
-5. Sign with `active_kid` and `identity.issuer`, set `cache_ttl_seconds` to the configured cache TTL (0 disables caching), and return the configured header/scheme. The response header value is redacted like any other OSEP-0025 header.
+2. Require `JWT.sub == body.subject` and enforce the `kid` scope rule: `sbx.*` matches its own sandbox; `pool.<pool>.<version>` callers may only request sandboxes assigned to `<pool>` (checked against the sandbox lookup in rule 4) and get `403` for a sandbox in another pool. The request body cannot override the subject.
+3. Require `body.destination.scheme` to be `http` or `https` and derive the canonical `aud` as `<scheme>://<canonical-host>[:<non-default-port>]` from `body.destination.scheme` and `body.destination.authority`; reject malformed schemes or authorities with `400`.
+4. Look up the sandbox to confirm it exists, verify its pool matches the caller's `pool.<pool>` scope when applicable (`403` on mismatch), and, when available, derive the tenant claim from its namespace mapping. A missing sandbox returns `404`. The lookup uses existing cached/informer data where possible and must not trigger a cluster-wide list.
+5. Sign with `active_kid` and `identity.issuer`, include `cache_ttl_seconds` only when the configured cache TTL is greater than 0 (0 omits the field), and return the configured header/scheme. The response header value is redacted like any other OSEP-0025 header.
 6. The endpoint is not API-key authenticated for egress callers; it relies on the OSEP-0025 caller JWT. `AuthMiddleware` must allow `POST /credential-vault/resolve` (and `/v1`) to reach the handler with the caller-auth header while keeping the public JWKS endpoint unauthenticated.
 
 If identity is disabled, the route returns `501` with the existing "not configured" style. If signing fails, return `503`; never fall back to an unsigned or alternate-algorithm token.
@@ -211,7 +212,9 @@ Example binding setup (via the existing credential-vault API):
 }
 ```
 
-Additive OSEP-0025 contract extension: when a resolver response includes `cache_ttl_seconds` (non-negative integer), egress may cache the response headers for that binding keyed by `(subject, credential, binding, destination authority)` for `min(cache_ttl_seconds, exp - now - 30s)`. The cache is memory-only, bounded, cleared when the vault revision or binding changes, when the sandbox is torn down, and when a resume/rebind invalidates the subject's cached resolutions. Resolvers that omit `cache_ttl_seconds` keep per-request semantics unchanged. If a cached token is within 30 seconds of expiry, egress resolves again.
+Additive OSEP-0025 contract extension: when a resolver response includes `cache_ttl_seconds` (non-negative integer), egress may cache the response headers for that binding keyed by `(subject, credential, binding, destination scheme and authority)` for `min(cache_ttl_seconds, exp - now - 30s)`. The cache is memory-only, bounded, cleared when the vault revision or binding changes, when the sandbox is torn down, and when a resume/rebind invalidates the subject's cached resolutions. Resolvers that omit `cache_ttl_seconds` keep per-request semantics unchanged. If a cached token is within 30 seconds of expiry, egress resolves again.
+
+Rollout compatibility: existing egress clients strictly reject unknown top-level response fields (`unknown_field`), so the server emits `cache_ttl_seconds` only when `[identity] cache_ttl_seconds > 0`; the default `0` omits it and keeps the frozen two-field (`headers`, `redactions`) response. Upgrade all egress sidecars to a version that accepts the optional field before enabling a positive cache TTL on the server; a server-first rollout with the default `0` is safe for old sidecars.
 
 ### JWKS endpoint and rotation
 
@@ -252,7 +255,7 @@ A verifying gateway performs these checks on every request:
 1. Extract the bearer token from the configured header; reject missing or malformed tokens with `401`.
 2. Decode the protected header and require `alg=ES512`, `typ=JWT` (if present), and a `kid` matching the issuer's key set. Reject `none`, symmetric algorithms, and embedded key URLs.
 3. Fetch or use a cached public key for `kid` from the configured JWKS URL, bounded to that URL; refresh once on an unknown `kid`, then reject.
-4. Verify the ES512 signature, `iss == expected issuer`, `aud` equals one of the gateway's configured canonical authorities, and `iat`/`exp` are within a ±30 second leeway.
+4. Verify the ES512 signature, `iss == expected issuer`, `aud` equals one of the gateway's configured canonical destinations (`scheme://host[:port]`), and `iat`/`exp` are within a ±30 second leeway.
 5. Treat `sub` as the authenticated sandbox ID and `opensandbox.io/tenant` as attribution for authorization, rate limiting, and audit. Reject empty `sub` or missing `aud`.
 
 ### Relationship to prior OSEPs
@@ -267,19 +270,19 @@ A verifying gateway performs these checks on every request:
 
 1. Add `[identity]` configuration parsing, key loading, JWKS derivation, and unit tests for config validation and key rotation.
 2. Add `GET /.well-known/jwks.json` (and `/v1`) with auth exemption, cache headers, and tests.
-3. Add `POST /credential-vault/resolve` with OSEP-0025 caller-JWT verification, subject/sandbox checks, canonical audience formatting, tenant lookup, token signing, and error mapping.
-4. Add the additive `cache_ttl_seconds` field to the resolver response contract and egress handling, including cache invalidation on revision change and resume.
+3. Add `POST /credential-vault/resolve` with OSEP-0025 caller-JWT verification, subject/sandbox and pool-scope checks, canonical `scheme://host[:port]` audience formatting, tenant lookup, token signing, and error mapping.
+4. Add the additive `cache_ttl_seconds` field to the resolver response contract (emitted only when configured > 0) and egress handling, including cache invalidation on revision change and resume.
 5. Update `specs/sandbox-lifecycle.yml` with the JWKS and resolver paths and examples; regenerate SDK clients where the schema is exposed.
 6. Document `[identity]` configuration, key rotation, gateway verification, and a reference verifier snippet or helper.
 
 ## Test Plan
 
 - Config tests: disabled default; missing issuer/key fails startup; duplicate or invalid `kid` rejected; TTL and cache bounds clamped.
-- Token tests: claims for a known sandbox, canonical `aud` formatting for default/non-default ports, IPv6 and IDN hosts, unique `jti`, tenant claim present/omitted, ES512 P1363 signature verified with the published JWK.
-- Resolver tests: valid caller JWT succeeds; missing/expired/wrong-subject/wrong-kid-scope caller returns `401`; unknown sandbox returns `404`; disabled identity returns `501`; signing failure returns `503`; malformed destination returns `400`.
+- Token tests: claims for a known sandbox, canonical `aud` formatting for default/non-default ports and scheme distinction (`http://host` vs `https://host`), IPv6 and IDN hosts, unique `jti`, tenant claim present/omitted, ES512 P1363 signature verified with the published JWK.
+- Resolver tests: valid caller JWT succeeds; missing/expired/wrong-subject/wrong-kid-scope caller returns `401`; a `pool.<pool>.*` caller requesting a sandbox from another pool returns `403`; unknown sandbox returns `404`; disabled identity returns `501`; signing failure returns `503`; malformed destination returns `400`.
 - JWKS tests: public keys only, multiple keys during rotation, no API key required, `/v1` alias, cache headers, disabled/unconfigured behavior, traversal/unknown paths.
 - Rotation tests: old and new `kid` both verify during overlap; removing the old key makes old tokens fail after TTL; gateway unknown-`kid` refresh path.
-- Egress tests: exchange binding injects the header and redacts it; `cache_ttl_seconds` caches within bounds and clears on revision change/resume/teardown; omitted field preserves per-request resolution; resolver failure denies without pass-through.
+- Egress tests: exchange binding injects the header and redacts it; `cache_ttl_seconds` caches within bounds and clears on revision change/resume/teardown; omitted field preserves per-request resolution and the default server response stays compatible with the strict two-field decoder; resolver failure denies without pass-through.
 - Lifecycle tests: pause/resume mints a new token with the same `sub` and fresh `jti`; delete prevents new mints; tenant claim follows namespace mapping.
 - Gateway integration: verify a request from sandbox A is accepted with `sub=A` and `aud` matching the gateway; a token for gateway B is rejected by gateway A; a token from sandbox A cannot be minted by calling the resolver without an egress caller credential.
 
@@ -297,8 +300,8 @@ The server becomes a runtime dependency for identity-bound requests (through the
 
 ## Infrastructure Needed
 
-No new service or dependency. The server uses existing `cryptography` P-521 support and the existing OSEP-0025 JWKS/caller-auth code paths. Egress reuses its exchange resolver client with the additive cache TTL field. Operators provide signing key files or a Kubernetes Secret and expose the server's JWKS endpoint to gateways.
+No new service or dependency. The server uses existing `cryptography` P-521 support and the existing OSEP-0025 JWKS/caller-auth code paths. Egress reuses its exchange resolver client with the optional additive cache TTL field (emitted only when enabled). Operators provide signing key files or a Kubernetes Secret and expose the server's JWKS endpoint to gateways.
 
 ## Upgrade & Migration Strategy
 
-Existing deployments keep `[identity] enabled = false`; no endpoints or behavior change except that the resolver and JWKS routes answer `501` when called. Enabling identity requires configuring an issuer and keys, then rolling the server; gateways are configured with the issuer and JWKS URL. Exchange bindings pointing at the server resolver are additive and can be rolled back by removing the binding or disabling identity. Removing the old key after the overlap window completes rotation without invalidating valid tokens.
+Existing deployments keep `[identity] enabled = false`; no endpoints or behavior change except that the resolver and JWKS routes answer `501` when called. Enabling identity requires configuring an issuer and keys, then rolling the server; gateways are configured with the issuer, JWKS URL, and canonical destination audiences (`scheme://host[:port]`). Upgrade egress sidecars to a version that accepts the optional `cache_ttl_seconds` response field before setting `[identity] cache_ttl_seconds > 0`; with the default `0` the resolver omits the field and older egress sidecars accept the two-field response unchanged. Exchange bindings pointing at the server resolver are additive and can be rolled back by removing the binding or disabling identity. Removing the old key after the overlap window completes rotation without invalidating valid tokens.
