@@ -1,3 +1,8 @@
+---
+title: Kubernetes gVisor network isolation
+description: Validate metadata and egress isolation when running OpenSandbox sandboxes with gVisor on Kubernetes.
+---
+
 # Kubernetes gVisor network isolation
 
 OpenSandbox Kubernetes sandboxes can use a gVisor RuntimeClass. The runtime provides a user-space kernel boundary. Kubernetes NetworkPolicy and the OpenSandbox egress sidecar are separate controls.
@@ -15,6 +20,6 @@ A NetworkPolicy object being present does not prove that a cloud metadata endpoi
 
 ## OpenSandbox 1.3.1 limitation
 
-The Kubernetes BatchSandbox provider creates an egress sidecar when a sandbox request includes a network policy. The server rejects that combination when the configured secure runtime is gVisor because the egress sidecar requires nftables capabilities that gVisor does not provide. A deployment that uses an external NetworkPolicy with networkPolicyManagement: Unmanaged must perform the metadata check above and must not claim complete egress isolation until it passes.
+The Kubernetes BatchSandbox provider creates an egress sidecar when a sandbox request includes a network policy. The server rejects that combination when the configured secure runtime is gVisor because the egress sidecar requires nftables capabilities that gVisor does not provide. A deployment that relies on an externally managed Kubernetes NetworkPolicy must perform the metadata check above and must not claim complete egress isolation until it passes.
 
 Operators should use a supported managed egress configuration, add a runtime-specific metadata control, or reject the deployment when the required boundary cannot be enforced. Do not rely on a proxy-only NetworkPolicy as protection for cloud metadata.
