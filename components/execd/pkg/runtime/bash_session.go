@@ -315,8 +315,10 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stdoutW
 
-	mp, err := launchManaged(cmd)
+	groupTracker := newBashSessionGroupTracker(stdoutR)
+	mp, err := launchManaged(cmd, groupTracker.preReapOption(cmd))
 	if err != nil {
+		groupTracker.close()
 		_ = stdoutR.Close()
 		_ = stdoutW.Close()
 		log.Error("bash session: start %s: %v (command: %q)", shell, err, log.SanitizeCommand(request.Code))
@@ -327,16 +329,24 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	// inherited stdout) exit.
 	_ = stdoutW.Close()
 	defer stdoutR.Close()
+	defer groupTracker.close()
 	runPid := cmd.Process.Pid
 
 	var terminated atomic.Bool
 	terminateRun := func() {
 		terminated.Store(true)
+		signaled := false
 		mp.Cancel(func() {
+			signaled = true
 			if err := syscall.Kill(-runPid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
 				log.Warn("bash session: kill process group %d: %v", runPid, err)
 			}
 		})
+		if !signaled {
+			// The leader was already reaped asynchronously by initReaper, so
+			// the reaper lock can no longer authorize a numeric group kill.
+			groupTracker.killRemaining(runPid)
+		}
 		// A detached descendant in a new session/process group can keep the
 		// write end of stdout open after the shell is killed or already
 		// reaped; expire the read deadline so scanLineFragments cannot block.
@@ -439,6 +449,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	waitErr := mp.Wait()
 	stopGroupKill()
 	s.untrackRun(runID)
+	groupTracker.close()
 
 	interruptedRead := terminated.Load() && errors.Is(scanErr, os.ErrDeadlineExceeded)
 	if scanErr != nil && !interruptedRead {

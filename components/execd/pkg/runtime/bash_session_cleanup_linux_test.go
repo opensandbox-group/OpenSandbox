@@ -18,8 +18,11 @@ package runtime
 
 import (
 	"context"
+	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -168,4 +171,266 @@ setsid sh -c 'echo $$ > "$ESCAPED_PID_FILE"; exec sleep 30' &`,
 	t.Run("interrupt", func(t *testing.T) {
 		runCase(t, 60*time.Second, true)
 	})
+}
+
+func TestBashSessionReaperSameGroupBackgroundChildKilled(t *testing.T) {
+	requireBash(t)
+
+	runCase := func(t *testing.T, timeout time.Duration, trigger string) {
+		startReaperForTest(t)
+
+		childPidFile := filepath.Join(t.TempDir(), "child.pid")
+		shellPidFile := filepath.Join(t.TempDir(), "shell.pid")
+		workDir := t.TempDir()
+		otherDir := t.TempDir()
+		session := newBashSession("", map[string]string{
+			"CHILD_PID_FILE": childPidFile,
+			"SHELL_PID_FILE": shellPidFile,
+		})
+		t.Cleanup(func() { _ = session.close() })
+		t.Cleanup(func() { killPIDFromFile(childPidFile) })
+		require.NoError(t, session.start())
+
+		require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+			Code:    "cd " + shellEscape(workDir) + "\nexport KEEP_ME=kept",
+			Timeout: 5 * time.Second,
+		}))
+
+		runDone := make(chan error, 1)
+		go func() {
+			runDone <- session.run(context.Background(), &ExecuteCodeRequest{
+				Code: `echo $$ > "$SHELL_PID_FILE"
+cd ` + shellEscape(otherDir) + `
+export KEEP_ME=mutated
+(echo "$BASHPID" > "$CHILD_PID_FILE"; exec sleep 30) &`,
+				Timeout: timeout,
+			})
+		}()
+
+		shellPID := waitForPIDFile(t, shellPidFile, 3*time.Second)
+		childPID := waitForPIDFile(t, childPidFile, 3*time.Second)
+		require.NotEqual(t, shellPID, childPID)
+		_, pgrp, _, ok := readProcStatFields(childPID)
+		require.True(t, ok)
+		require.Equal(t, shellPID, pgrp, "background child must stay in the run's process group")
+
+		// The wrapper shell exits after launching the background child and is
+		// reaped asynchronously by the init reaper while the same-group child
+		// keeps stdout open.
+		require.Eventually(t, func() bool {
+			initReaper.mu.Lock()
+			defer initReaper.mu.Unlock()
+			_, owned := initReaper.owned[shellPID]
+			return !owned
+		}, 3*time.Second, 10*time.Millisecond, "shell pid %d was not reaped by the init reaper", shellPID)
+		require.NoError(t, syscall.Kill(childPID, 0), "background child should still be running before cancellation")
+
+		select {
+		case err := <-runDone:
+			require.Failf(t, "run returned before timeout/interrupt/close", "err=%v", err)
+		default:
+		}
+
+		start := time.Now()
+		switch trigger {
+		case "timeout":
+			// Let the run's timeout expire.
+		case "interrupt":
+			session.interrupt()
+		case "close":
+			require.NoError(t, session.close())
+		}
+		select {
+		case err := <-runDone:
+			if trigger == "timeout" {
+				require.ErrorContains(t, err, "timeout after")
+			}
+		case <-time.After(2 * time.Second):
+			require.Failf(t, "run did not return within 2s after trigger", "trigger=%s", trigger)
+		}
+		require.Less(t, time.Since(start), 2*time.Second)
+		requireLinuxProcessReaped(t, shellPID)
+
+		require.Eventually(t, func() bool {
+			return errors.Is(syscall.Kill(childPID, 0), syscall.ESRCH)
+		}, 3*time.Second, 10*time.Millisecond, "same-group background child %d survived %s", childPID, trigger)
+
+		if trigger == "close" {
+			return
+		}
+
+		session.mu.Lock()
+		gotEnv := session.env["KEEP_ME"]
+		gotCwd := session.cwd
+		session.mu.Unlock()
+		require.Equal(t, "kept", gotEnv)
+		require.Equal(t, workDir, gotCwd)
+
+		var stdoutLines []string
+		require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+			Code:    `printf '%s\n' "$KEEP_ME"; pwd`,
+			Timeout: 5 * time.Second,
+			Hooks:   ExecuteResultHook{OnExecuteStdout: func(line string) { stdoutLines = append(stdoutLines, line) }},
+		}))
+		require.Contains(t, stdoutLines, "kept\n")
+		require.Contains(t, stdoutLines, workDir+"\n")
+	}
+
+	t.Run("timeout", func(t *testing.T) {
+		runCase(t, time.Second, "timeout")
+	})
+	t.Run("interrupt", func(t *testing.T) {
+		runCase(t, 60*time.Second, "interrupt")
+	})
+	t.Run("close", func(t *testing.T) {
+		runCase(t, 60*time.Second, "close")
+	})
+}
+
+func TestBashSessionReaperSameGroupGrandchildKilled(t *testing.T) {
+	requireBash(t)
+
+	runCase := func(t *testing.T, timeout time.Duration, interrupt, delayChild bool) {
+		startReaperForTest(t)
+
+		childPidFile := filepath.Join(t.TempDir(), "child.pid")
+		shellPidFile := filepath.Join(t.TempDir(), "shell.pid")
+		workDir := t.TempDir()
+		otherDir := t.TempDir()
+		session := newBashSession("", map[string]string{
+			"CHILD_PID_FILE": childPidFile,
+			"SHELL_PID_FILE": shellPidFile,
+		})
+		t.Cleanup(func() { _ = session.close() })
+		t.Cleanup(func() { killPIDFromFile(childPidFile) })
+		require.NoError(t, session.start())
+
+		require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+			Code:    "cd " + shellEscape(workDir) + "\nexport KEEP_ME=kept",
+			Timeout: 5 * time.Second,
+		}))
+
+		childCode := `(sh -c 'echo $$ > "$CHILD_PID_FILE"; exec sleep 30' &) &`
+		if delayChild {
+			// The leader is already reaped and the only same-group process
+			// alive at pre-reap time (the intermediate subshell and its sleep)
+			// exits before the grandchild appears, so only the stdout-pipe
+			// anchor scan can prove the PGID still belongs to this run.
+			childCode = `(sleep 0.3; sh -c 'echo $$ > "$CHILD_PID_FILE"; exec sleep 30' &) &`
+		}
+
+		runDone := make(chan error, 1)
+		go func() {
+			runDone <- session.run(context.Background(), &ExecuteCodeRequest{
+				Code: `echo $$ > "$SHELL_PID_FILE"
+cd ` + shellEscape(otherDir) + `
+export KEEP_ME=mutated
+` + childCode,
+				Timeout: timeout,
+			})
+		}()
+
+		shellPID := waitForPIDFile(t, shellPidFile, 3*time.Second)
+		childPID := waitForPIDFile(t, childPidFile, 3*time.Second)
+		require.NotEqual(t, shellPID, childPID)
+		_, pgrp, _, ok := readProcStatFields(childPID)
+		require.True(t, ok)
+		require.Equal(t, shellPID, pgrp, "grandchild must stay in the run's process group")
+
+		// The wrapper shell exits and is reaped asynchronously by the init
+		// reaper while the intermediate subshell is gone and the grandchild in
+		// the same process group keeps stdout open.
+		require.Eventually(t, func() bool {
+			initReaper.mu.Lock()
+			defer initReaper.mu.Unlock()
+			_, owned := initReaper.owned[shellPID]
+			return !owned
+		}, 3*time.Second, 10*time.Millisecond, "shell pid %d was not reaped by the init reaper", shellPID)
+		require.Eventually(t, func() bool {
+			pids := pidsInGroup(shellPID, os.Getpid())
+			return len(pids) == 1 && pids[0] == childPID
+		}, 3*time.Second, 10*time.Millisecond, "intermediate subshell in group %d did not exit", shellPID)
+
+		select {
+		case err := <-runDone:
+			require.Failf(t, "run returned before timeout/interrupt", "err=%v", err)
+		default:
+		}
+
+		start := time.Now()
+		if interrupt {
+			session.interrupt()
+		}
+		select {
+		case err := <-runDone:
+			if !interrupt {
+				require.ErrorContains(t, err, "timeout after")
+			}
+		case <-time.After(2 * time.Second):
+			require.Fail(t, "run did not return within 2s after timeout/interrupt")
+		}
+		require.Less(t, time.Since(start), 2*time.Second)
+		requireLinuxProcessReaped(t, shellPID)
+
+		require.Eventually(t, func() bool {
+			return errors.Is(syscall.Kill(childPID, 0), syscall.ESRCH)
+		}, 3*time.Second, 10*time.Millisecond, "same-group grandchild %d survived timeout/interrupt", childPID)
+	}
+
+	t.Run("timeout", func(t *testing.T) {
+		runCase(t, time.Second, false, false)
+	})
+	t.Run("interrupt", func(t *testing.T) {
+		runCase(t, 60*time.Second, true, false)
+	})
+	t.Run("timeout_after_anchor_exit", func(t *testing.T) {
+		runCase(t, time.Second, false, true)
+	})
+	t.Run("interrupt_after_anchor_exit", func(t *testing.T) {
+		runCase(t, 60*time.Second, true, true)
+	})
+}
+
+func TestBashSessionReaperNormalExitKeepsSameGroupBackgroundChild(t *testing.T) {
+	requireBash(t)
+	startReaperForTest(t)
+
+	marker := filepath.Join(t.TempDir(), "marker")
+	session := newBashSession("", map[string]string{"MARKER": marker})
+	t.Cleanup(func() { _ = session.close() })
+	require.NoError(t, session.start())
+
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    `(sleep 0.5; touch "$MARKER") >/dev/null 2>&1 &`,
+		Timeout: 5 * time.Second,
+	}))
+
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(marker)
+		return err == nil
+	}, 5*time.Second, 20*time.Millisecond, "normal exit killed the same-group background child")
+}
+
+// pidsInGroup returns every process still present in /proc for pgid,
+// including zombies, excluding self.
+func pidsInGroup(pgid, selfPID int) []int {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	var pids []int
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 0 || pid == selfPID {
+			continue
+		}
+		_, pgrp, _, ok := readProcStatFields(pid)
+		if ok && pgrp == pgid {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
 }
