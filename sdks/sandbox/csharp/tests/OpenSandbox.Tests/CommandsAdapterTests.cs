@@ -94,6 +94,23 @@ public class CommandsAdapterTests
         stream.Disposed.Should().BeTrue();
     }
 
+    [Fact]
+    public async Task BackgroundCommand_ReturnsStartupError()
+    {
+        const string sse = """data: {"type":"error","error":{"ename":"RuntimeError","evalue":"failed to start"},"timestamp":1}""";
+        var adapter = CreateAdapter(new StubHttpMessageHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(sse + "\n\n", Encoding.UTF8, "text/event-stream")
+            })));
+
+        var execution = await adapter.RunAsync("sleep 30", new RunCommandOptions { Background = true });
+
+        execution.Error!.Name.Should().Be("RuntimeError");
+        execution.Error.Value.Should().Be("failed to start");
+        execution.ExitCode.Should().BeNull();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

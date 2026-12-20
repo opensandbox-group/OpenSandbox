@@ -23,7 +23,7 @@ from datetime import timedelta
 from typing import NoReturn
 
 import click
-from opensandbox.exceptions import SandboxInternalException
+from opensandbox.exceptions import SandboxError, SandboxInternalException
 from opensandbox.models.execd import Execution, OutputMessage, RunCommandOpts
 from opensandbox.models.execd_sync import ExecutionHandlersSync
 from opensandbox.sync.sandbox import SandboxSync
@@ -116,7 +116,7 @@ def _run_command(
             try:
                 execution = sandbox.commands.run(payload, opts=opts)
             except SandboxInternalException as exc:
-                if exc.error.code != "COMMAND_STREAM_INCOMPLETE":
+                if exc.error.code != SandboxError.COMMAND_STREAM_INCOMPLETE:
                     raise
                 _exit_incomplete(obj, background=True, execution_id=exc.execution_id)
             _handle_execution_error(obj, execution, background=True)
@@ -134,7 +134,7 @@ def _run_command(
         try:
             execution = sandbox.commands.run(payload, opts=opts, handlers=handlers)
         except SandboxInternalException as exc:
-            if exc.error.code != "COMMAND_STREAM_INCOMPLETE":
+            if exc.error.code != SandboxError.COMMAND_STREAM_INCOMPLETE:
                 raise
             execution = None
         flush_newline()
@@ -438,7 +438,7 @@ def session_run(
                 handlers=handlers,
             )
         except SandboxInternalException as exc:
-            if exc.error.code != "COMMAND_STREAM_INCOMPLETE":
+            if exc.error.code != SandboxError.COMMAND_STREAM_INCOMPLETE:
                 raise
             execution = None
         flush_newline()

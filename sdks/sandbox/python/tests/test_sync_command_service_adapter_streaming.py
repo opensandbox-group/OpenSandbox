@@ -484,6 +484,19 @@ class _ErrorEventTransport(httpx.BaseTransport):
         )
 
 
+def test_run_background_command_returns_startup_error() -> None:
+    transport = _ErrorEventTransport({"ename": "RuntimeError", "evalue": "failed to start"})
+    cfg = ConnectionConfigSync(protocol="http", transport=transport)
+    adapter = CommandsAdapterSync(cfg, SandboxEndpoint(endpoint="localhost:44772", port=44772))
+
+    execution = adapter.run("sleep 30", opts=RunCommandOpts(background=True))
+
+    assert execution.error is not None
+    assert execution.error.name == "RuntimeError"
+    assert execution.error.value == "failed to start"
+    assert execution.exit_code is None
+
+
 @pytest.mark.parametrize("in_session", [False, True])
 @pytest.mark.parametrize(
     ("error", "expected_error_exit_code", "expected_exit_code"),

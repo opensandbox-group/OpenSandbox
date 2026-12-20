@@ -107,6 +107,18 @@ class CommandsAdapterTest {
     }
 
     @Test
+    fun `background returns the startup error`() {
+        val event = """data: {"type":"error","error":{"ename":"RuntimeError","evalue":"failed to start"},"timestamp":1}"""
+        mockWebServer.enqueue(MockResponse().setBody(event + "\n\n"))
+
+        val execution = commandsAdapter.run(RunCommandRequest.builder().command("sleep 30").background(true).build())
+
+        assertEquals("RuntimeError", execution.error?.name)
+        assertEquals("failed to start", execution.error?.value)
+        assertEquals(null, execution.exitCode)
+    }
+
+    @Test
     fun `background rejects EOF after init and reports the command ID`() {
         mockWebServer.enqueue(MockResponse().setBody("""data: {"type":"init","text":"exec-bg","timestamp":1}""" + "\n\n"))
 

@@ -67,6 +67,18 @@ test("CommandsAdapter.run rejects background EOF after init and reports the comm
   });
 });
 
+test("CommandsAdapter.run returns the background startup error", async () => {
+  const adapter = createAdapter(
+    'data: {"type":"error","error":{"ename":"RuntimeError","evalue":"failed to start"},"timestamp":1}\n\n',
+  );
+
+  const execution = await adapter.run("sleep 30", { background: true });
+
+  assert.equal(execution.error?.name, "RuntimeError");
+  assert.equal(execution.error?.value, "failed to start");
+  assert.equal(execution.exitCode, undefined);
+});
+
 test("CommandsAdapter.run rejects foreground EOF without a terminal event", async () => {
   const adapter = createAdapter('data: {"type":"stdout","text":"partial"}\n\n');
 
