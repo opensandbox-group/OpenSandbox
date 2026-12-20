@@ -213,3 +213,51 @@ func TestExecuteUpdateSQLQuery_Success(t *testing.T) {
 	require.Len(t, qr.Rows[0], 1, "unexpected row entry length")
 	require.Equal(t, float64(3), qr.Rows[0][0])
 }
+
+func TestRunSQLReturnsRowsForEveryRowReturningStatement(t *testing.T) {
+	tests := []struct {
+		code        string
+		wantColumns []string
+	}{
+		{code: "SELECT name FROM users", wantColumns: []string{"name"}},
+		{code: "SHOW TABLES", wantColumns: []string{"name"}},
+		{code: "describe users", wantColumns: []string{"name"}},
+		{code: "DESC users", wantColumns: []string{"name"}},
+		{code: "EXPLAIN SELECT * FROM users", wantColumns: []string{"name"}},
+		{code: "WITH u AS (SELECT name FROM users) SELECT * FROM u", wantColumns: []string{"name"}},
+		{code: "TABLE users", wantColumns: []string{"name"}},
+		{code: "VALUES ROW(1)", wantColumns: []string{"name"}},
+		{code: "UPDATE users SET name = 'bob'", wantColumns: []string{"affected_rows"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.code, func(t *testing.T) {
+			c := NewController("", "")
+			c.db = newStubDB(t, &stubDriver{
+				columns:          []string{"name"},
+				rows:             [][]driver.Value{{"alice"}},
+				execRowsAffected: 1,
+			})
+
+			var gotResult map[string]any
+			req := &ExecuteCodeRequest{
+				Code: tt.code,
+				Hooks: ExecuteResultHook{
+					OnExecuteInit: func(string) {},
+					OnExecuteResult: func(result map[string]any, _ int) {
+						gotResult = result
+					},
+					OnExecuteError: func(err *execute.ErrorOutput) {
+						t.Fatalf("unexpected error: %+v", err)
+					},
+					OnExecuteComplete: func(time.Duration) {},
+				},
+			}
+
+			require.NoError(t, c.runSQL(context.Background(), req))
+
+			var qr QueryResult
+			require.NoError(t, json.Unmarshal([]byte(gotResult["text/plain"].(string)), &qr))
+			require.Equal(t, tt.wantColumns, qr.Columns)
+		})
+	}
+}
