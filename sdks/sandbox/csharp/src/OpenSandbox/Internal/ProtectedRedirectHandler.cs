@@ -95,9 +95,9 @@ internal sealed class ProtectedRedirectHandler : DelegatingHandler
     }
 
     /// <summary>
-    /// Returns a redirect that would resend <paramref name="request"/> as a GET without its body
-    /// to the caller instead of following it. Redirects that keep the method and body are still
-    /// followed.
+    /// Marks <paramref name="request"/> so that a redirect which would resend it as a GET without
+    /// its body is returned to the caller instead of followed. Redirects that keep the method and
+    /// body are still followed.
     /// </summary>
     internal static void RequireBodyOnRedirect(HttpRequestMessage request)
     {
