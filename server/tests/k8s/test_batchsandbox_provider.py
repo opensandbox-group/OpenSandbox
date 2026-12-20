@@ -38,6 +38,7 @@ from opensandbox_server.config import (
     RuntimeConfig,
 )
 from opensandbox_server.services.constants import (
+    BATCHSANDBOX_NAME_LABEL,
     EGRESS_UPSTREAM_EXTRA_CA_PATH,
     EGRESS_UPSTREAM_EXTRA_CA_SECRET_KEY,
     EGRESS_UPSTREAM_EXTRA_CA_VOLUME_NAME,
@@ -2908,10 +2909,15 @@ spec:
     def test_pause_sandbox_running_allows(self, mock_k8s_client):
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.get_custom_object.return_value = {
-            "metadata": {"name": "test-id", "namespace": "test-ns"},
+            "metadata": {"name": "test-id", "namespace": "test-ns", "uid": "uid-current"},
+            "spec": {},
             "status": {"phase": "Succeed", "conditions": []},
         }
-        mock_k8s_client.read_pod.return_value = {"spec": {}, "status": {"phase": "Running"}}
+        mock_k8s_client.read_pod.return_value = {
+            "metadata": {"ownerReferences": [{"controller": True, "uid": "uid-current"}]},
+            "spec": {},
+            "status": {"phase": "Running"},
+        }
         mock_k8s_client.patch_custom_object.return_value = {}
 
         provider.pause_sandbox("test-id", "test-ns")
@@ -2924,7 +2930,8 @@ spec:
         """Pause retry performs an internal nil->true double patch."""
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.get_custom_object.return_value = {
-            "metadata": {"name": "test-id", "namespace": "test-ns"},
+            "metadata": {"name": "test-id", "namespace": "test-ns", "uid": "uid-current"},
+            "spec": {},
             "status": {
                 "phase": "Succeed",
                 "conditions": [
@@ -2932,7 +2939,11 @@ spec:
                 ],
             },
         }
-        mock_k8s_client.read_pod.return_value = {"spec": {}, "status": {"phase": "Running"}}
+        mock_k8s_client.read_pod.return_value = {
+            "metadata": {"ownerReferences": [{"controller": True, "uid": "uid-current"}]},
+            "spec": {},
+            "status": {"phase": "Running"},
+        }
         mock_k8s_client.patch_custom_object.return_value = {}
 
         provider.pause_sandbox("test-id", "test-ns")
@@ -3828,16 +3839,85 @@ spec:
         assert isinstance(provider.create_pool_service("test-ns"), PoolService)
         workload = {
             "metadata": {
+                "name": "sbx-1",
+                "uid": "uid-current",
                 "annotations": {
                     "sandbox.opensandbox.io/alloc-status": '{"pods":["pod-1"],"poolRef":"pool-a"}'
                 },
                 "finalizers": ["pool.sandbox.opensandbox.io/pool-allocation"],
             },
-            "spec": {"poolRef": "pool-a"},
+            "spec": {"poolRef": "pool-a", "template": {"spec": {}}},
             "status": {"allocated": 1},
         }
         assert provider.get_allocation(workload).pool_ref == "pool-a"
         assert provider.get_allocated_pod_names(workload) == ["pod-1"]
+        assert provider.list_workload_pods(workload, "test-ns") == []
+        mock_k8s_client.list_pods.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "metadata",
+        [{}, {"uid": None}, {"uid": ""}, {"uid": "  "}, {"uid": 123}],
+        ids=["missing", "null", "empty", "blank", "non-string"],
+    )
+    def test_list_workload_pods_requires_valid_uid(self, mock_k8s_client, metadata):
+        workload = {"metadata": {"name": "sbx-1", **metadata}, "spec": {"template": {}}}
+        mock_k8s_client.list_pods.return_value = [{"metadata": {"name": "sbx-1-0"}}]
+
+        assert BatchSandboxProvider(mock_k8s_client).list_workload_pods(workload, "test-ns") == []
+        mock_k8s_client.list_pods.assert_not_called()
+
+    @pytest.mark.parametrize("pool_ref", ["", "  "])
+    def test_list_workload_pods_filters_by_controller_uid_and_prefers_active_pod(
+        self, mock_k8s_client, pool_ref
+    ):
+        provider = BatchSandboxProvider(mock_k8s_client)
+        workload = {
+            "metadata": {"name": "sbx-1", "uid": "uid-current"},
+            "spec": {
+                "poolRef": pool_ref,
+                "template": {"spec": {"containers": [{"name": "sandbox"}]}},
+            },
+        }
+        foreign_pod = SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="sbx-1-0-old-owner",
+                deletion_timestamp=None,
+                owner_references=[SimpleNamespace(controller=True, uid="uid-old")],
+            )
+        )
+        non_controller_pod = {
+            "metadata": {
+                "name": "sbx-1-non-controller",
+                "ownerReferences": [{"controller": False, "uid": "uid-current"}],
+            }
+        }
+        terminating_pod = SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="sbx-1-0-terminating",
+                deletion_timestamp="2026-01-01T00:05:00Z",
+                owner_references=[SimpleNamespace(controller=True, uid="uid-current")],
+            )
+        )
+        active_pod = {
+            "metadata": {
+                "name": "sbx-1-0",
+                "ownerReferences": [{"controller": True, "uid": "uid-current"}],
+            }
+        }
+        mock_k8s_client.list_pods.return_value = [
+            foreign_pod,
+            non_controller_pod,
+            terminating_pod,
+            active_pod,
+        ]
+
+        result = provider.list_workload_pods(workload, "test-ns")
+
+        assert result == [active_pod, terminating_pod]
+        mock_k8s_client.list_pods.assert_called_once_with(
+            namespace="test-ns",
+            label_selector=f"{BATCHSANDBOX_NAME_LABEL}=sbx-1",
+        )
 
     def test_validate_create_request_rejects_secure_access_with_pool_ref(
         self, mock_k8s_client

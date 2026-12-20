@@ -917,14 +917,18 @@ def test_pause_resume_uses_persisted_scan_mode(
         containers.append({"name": "egress", "env": [{"name": mode_key, "value": stored_mode}]})
     pausing = operation == "pause"
     mock_k8s_client.get_custom_object.return_value = {
-        "metadata": {"name": "test-id"},
+        "metadata": {"name": "test-id", "uid": "uid-current"},
         "spec": {template_key: {"spec": {"containers": containers}}},
         "status": {
             "phase": "Succeed" if pausing else "Paused",
             "conditions": [{"type": "Ready" if pausing else "Suspended", "status": "True"}],
         },
     }
-    mock_k8s_client.read_pod.return_value = {"spec": {}, "status": {"phase": "Running"}}
+    mock_k8s_client.read_pod.return_value = {
+        "metadata": {"ownerReferences": [{"controller": True, "uid": "uid-current"}]},
+        "spec": {},
+        "status": {"phase": "Running"},
+    }
     invoke = k8s_service.pause_sandbox if pausing else k8s_service.resume_sandbox
     if stored_mode == "quarantine":
         with pytest.raises(HTTPException) as exc:

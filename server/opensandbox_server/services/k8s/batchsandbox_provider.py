@@ -81,6 +81,7 @@ from opensandbox_server.services.k8s.egress_helper import (
     validate_scan_sidecar_spec,
     workload_has_egress_signing,
 )
+from opensandbox_server.services.k8s.workload_access import iter_dedicated_pods
 from opensandbox_server.services.k8s.workload_mapper import (
     allocated_pod_names,
     extract_confirmed_pool_allocation_from_workload,
@@ -421,6 +422,10 @@ class BatchSandboxProvider(WorkloadProvider):
 
     def get_allocated_pod_names(self, workload: Any) -> List[str]:
         return allocated_pod_names(workload)
+
+    def list_workload_pods(self, workload: Any, namespace: str) -> List[Any]:
+        """List dedicated pods owned by a non-pooled BatchSandbox."""
+        return list(iter_dedicated_pods(self.k8s_client, workload, namespace))
 
     def create_pool_service(self, namespace: str) -> Optional["PoolService"]:
         from opensandbox_server.services.k8s.pool_service import PoolService
