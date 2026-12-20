@@ -244,20 +244,26 @@ func (s *bashSession) detachRun(pid int, stdout *os.File) bool {
 		}
 		return false
 	}
-	if s.detached == nil {
-		s.detached = make(map[int]*os.File)
+	// A job can leave the run's process group (`setsid cmd &`) and still hold
+	// the pipe. If the group is already empty, track only the pipe: its pid
+	// could be reused as an unrelated group leader before the job ends, and
+	// close() must not SIGKILL that group.
+	pgid := pid
+	if err := syscall.Kill(-pid, 0); errors.Is(err, syscall.ESRCH) {
+		pgid = 0
 	}
-	s.detached[pid] = stdout
+	if s.detached == nil {
+		s.detached = make(map[*os.File]int)
+	}
+	s.detached[stdout] = pgid
 	return true
 }
 
 // releaseDetachedRun drops a detached run once its pipe is drained to EOF (the
 // jobs are gone) or closed by close().
-func (s *bashSession) releaseDetachedRun(pid int, stdout *os.File) {
+func (s *bashSession) releaseDetachedRun(stdout *os.File) {
 	s.mu.Lock()
-	if s.detached[pid] == stdout {
-		delete(s.detached, pid)
-	}
+	delete(s.detached, stdout)
 	s.mu.Unlock()
 	_ = stdout.Close()
 }
@@ -516,7 +522,7 @@ func (s *bashSession) collectRunOutput(
 				detached = true
 				safego.Go(func() {
 					_, _ = io.Copy(io.Discard, stdoutR)
-					s.releaseDetachedRun(runPid, stdoutR)
+					s.releaseDetachedRun(stdoutR)
 				})
 			}
 		}
@@ -876,9 +882,11 @@ func (s *bashSession) close() error {
 	s.started = false
 	s.env = nil
 	s.cwd = ""
-	for pid, stdout := range detached {
-		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
-			log.Warn("bash session: kill background jobs of group %d: %v (they may have already exited)", pid, err)
+	for stdout, pgid := range detached {
+		if pgid > 0 {
+			if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil {
+				log.Warn("bash session: kill background jobs of group %d: %v (they may have already exited)", pgid, err)
+			}
 		}
 		// Unblocks the drain goroutine even if a job left the group.
 		_ = stdout.Close()

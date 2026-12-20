@@ -114,10 +114,11 @@ type bashSession struct {
 	runPids map[int]struct{}
 
 	// detached holds runs that returned while background jobs still held their
-	// stdout: the run's process group mapped to the pipe drained for those
-	// jobs. The entry goes when the pipe reaches EOF; close() kills the groups
-	// still listed and closes their pipes.
-	detached map[int]*os.File
+	// stdout: the pipe drained for those jobs mapped to the run's process group,
+	// or 0 if the group was already empty (the jobs left it, e.g. via setsid).
+	// The entry goes when the pipe reaches EOF; close() kills the groups still
+	// listed and closes their pipes.
+	detached map[*os.File]int
 
 	// interrupts counts interrupt() calls. A run that sees it change before its
 	// process is tracked was interrupted while starting.

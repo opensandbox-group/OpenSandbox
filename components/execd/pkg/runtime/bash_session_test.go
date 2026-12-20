@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
 	"slices"
@@ -1474,6 +1475,42 @@ func TestBashSession_DetachedRunReleasedWhenJobExits(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return detachedRunCount(session) == 0
 	}, 5*time.Second, 20*time.Millisecond)
+}
+
+func TestBashSession_DetachedRunSkipsEmptyProcessGroup(t *testing.T) {
+	requireBash(t)
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid not available")
+	}
+	session := newBashSession("", nil)
+	t.Cleanup(func() { _ = session.close() })
+	require.NoError(t, session.start())
+
+	pidFile := filepath.Join(t.TempDir(), "bg.pid")
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		// The job moves to its own session but still holds the run's stdout, so
+		// the run's process group is empty once the shell exits.
+		Code:    "setsid sleep 300 &\necho $! > " + shellEscape(pidFile),
+		Timeout: 10 * time.Second,
+	}))
+	raw, err := os.ReadFile(pidFile)
+	require.NoError(t, err)
+	var pid int
+	_, err = fmt.Sscanf(string(raw), "%d", &pid)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+
+	session.mu.Lock()
+	pgids := make([]int, 0, len(session.detached))
+	for _, pgid := range session.detached {
+		pgids = append(pgids, pgid)
+	}
+	session.mu.Unlock()
+	// The empty group's id may be reused, so close() must not signal it.
+	require.Equal(t, []int{0}, pgids, "session should track only the pipe of an empty process group")
+
+	require.NoError(t, session.close())
+	require.Zero(t, detachedRunCount(session))
 }
 
 func detachedRunCount(s *bashSession) int {
