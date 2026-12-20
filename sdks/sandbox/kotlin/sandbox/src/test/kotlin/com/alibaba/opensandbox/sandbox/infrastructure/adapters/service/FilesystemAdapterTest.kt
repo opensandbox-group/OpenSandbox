@@ -144,8 +144,8 @@ class FilesystemAdapterTest {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = [301, 302, 303, 307, 308])
-    fun `write fails on a redirect instead of following it`(status: Int) {
+    @ValueSource(ints = [301, 302, 303])
+    fun `write fails on a redirect that drops the body`(status: Int) {
         mockWebServer.enqueue(MockResponse().setResponseCode(status).setHeader("Location", "/elsewhere"))
         mockWebServer.enqueue(MockResponse().setResponseCode(200))
 
@@ -155,7 +155,21 @@ class FilesystemAdapterTest {
             }
 
         assertEquals(status, failure.statusCode)
-        assertEquals(1, mockWebServer.requestCount)
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = [307, 308])
+    fun `write resends the body on a redirect that keeps it`(status: Int) {
+        mockWebServer.enqueue(MockResponse().setResponseCode(status).setHeader("Location", "/elsewhere"))
+        mockWebServer.enqueue(MockResponse().setResponseCode(200))
+
+        filesystemAdapter.write(listOf(WriteEntry.builder().path("/tmp/a.txt").data("hello").build()))
+
+        val first = mockWebServer.takeRequest().body.readUtf8()
+        val second = mockWebServer.takeRequest()
+        assertEquals("POST", second.method)
+        assertEquals("/elsewhere", second.path)
+        assertEquals(first, second.body.readUtf8())
     }
 
     @Test

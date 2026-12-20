@@ -29,6 +29,7 @@ import okhttp3.Headers
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.logging.HttpLoggingInterceptor
 import org.slf4j.LoggerFactory
 import java.time.Duration
@@ -110,14 +111,27 @@ class HttpClientProvider(
 
     val transferClient: OkHttpClient by transferClientLazy
 
-    // Uploads fail on a redirect instead of following it. OkHttp resends a
-    // redirected POST as a GET without the body, or resends it to another
-    // URL, so the final response would not say whether the files were written.
+    // Uploads fail on a redirect that drops the body. OkHttp follows a 301, 302
+    // or 303 on a POST as a GET without the body, so the target's answer would
+    // read as a successful upload; such a redirect is returned instead. 307 and
+    // 308 keep the method and resend a replayable body.
     private val uploadClientLazy =
         lazy {
             transferClient.newBuilder()
-                .followRedirects(false)
-                .followSslRedirects(false)
+                .addInterceptor { chain ->
+                    val method = chain.request().method
+                    val response = chain.proceed(chain.request())
+                    if (response.request.method == method) {
+                        response
+                    } else {
+                        response.close()
+                        generateSequence(response.priorResponse) { it.priorResponse }
+                            .first { it.request.method == method }
+                            .newBuilder()
+                            .body(ByteArray(0).toResponseBody())
+                            .build()
+                    }
+                }
                 .build()
         }
 
