@@ -46,7 +46,7 @@ type workerTarget struct {
 func addWorkerTargetFlags(cmd *cobra.Command) *workerTarget {
 	var t workerTarget
 	cmd.Flags().StringVar(&t.ProfilePath, "profile", "", defaultProfileUsage)
-	cmd.Flags().StringVar(&t.Server, "server", "", "In-cluster opensandbox-server host:port (defaults to opensandbox-server.<systemNamespace>.svc:80)")
+	cmd.Flags().StringVar(&t.Server, "server", "", "In-cluster opensandbox-server host:port (defaults to opensandbox-server.<systemNamespace>.svc.cluster.local:80)")
 	cmd.Flags().StringVar(&t.APIKey, "api-key", "", "OpenSandbox API key")
 	cmd.Flags().StringVar(&t.APIKeyFile, "api-key-file", "", "Path to file containing OpenSandbox API key (preferred over --api-key)")
 	return &t
@@ -140,7 +140,7 @@ func (a *App) newWorkerRunCmd() *cobra.Command {
 	cmd.Flags().StringVar(&opts.ProfilePath, "profile", "", defaultProfileUsage)
 	cmd.Flags().StringVar(&opts.SuitesFlag, "suite", "all", "Comma-separated suite names or 'all'")
 	cmd.Flags().StringVar(&opts.OutputDir, "output", "/tmp/run-bundle", "Output directory inside Runner Pod")
-	cmd.Flags().StringVar(&opts.ServerDomain, "server", "", "In-cluster opensandbox-server host:port (defaults to opensandbox-server.<systemNamespace>.svc:80)")
+	cmd.Flags().StringVar(&opts.ServerDomain, "server", "", "In-cluster opensandbox-server host:port (defaults to opensandbox-server.<systemNamespace>.svc.cluster.local:80)")
 	cmd.Flags().StringVar(&opts.APIKey, "api-key", "", "OpenSandbox API key")
 	cmd.Flags().StringVar(&opts.APIKeyFile, "api-key-file", "", "Path to file containing OpenSandbox API key (preferred over --api-key)")
 	cmd.Flags().StringVar(&opts.RunID, "run-id", "", "Benchmark run identifier")
