@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -58,6 +59,17 @@ def sandbox_group(ctx: click.Context) -> None:
     """📦 Manage sandbox lifecycle."""
     if ctx.invoked_subcommand is None:
         click.echo(ctx.get_help())
+
+
+def _supports_kwarg(func: Any, name: str) -> bool:
+    """Return True if ``func`` accepts keyword argument ``name``."""
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return True
+    return name in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
 
 
 def _parse_default_timeout(raw: str) -> timedelta | None:
@@ -352,6 +364,12 @@ def sandbox_create(
                 if ready_timeout is not None:
                     template_kwargs["ready_timeout"] = ready_timeout
                 if env is not None:
+                    if not _supports_kwarg(SandboxSync.create_from_template, "env"):
+                        raise click.ClickException(
+                            "The installed 'opensandbox' SDK does not support template 'env'. "
+                            "Upgrade 'opensandbox' to a version that accepts "
+                            "SandboxSync.create_from_template(..., env=...)."
+                        )
                     template_kwargs["env"] = env
                 if metadata is not None:
                     template_kwargs["metadata"] = metadata

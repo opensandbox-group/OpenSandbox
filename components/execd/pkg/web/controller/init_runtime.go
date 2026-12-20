@@ -616,6 +616,9 @@ func validateInitEnvs(envs map[string]string) error {
 		if len(key) > 256 {
 			return fmt.Errorf("env key %q must not exceed 256 characters", key)
 		}
+		if strings.ContainsRune(key, '=') {
+			return fmt.Errorf("env key %q must not contain '='", key)
+		}
 		if _, found := blocked[strings.ToUpper(key)]; found {
 			return fmt.Errorf("env key %q is reserved by execd and must not be set via /internal/init", key)
 		}

@@ -618,10 +618,17 @@ def test_map_template_rejects_reserved_env_case_insensitively(key):
 @pytest.mark.parametrize("env", [
     {"A": None}, {"": "x"}, {"A" * 257: "x"}, {"环" * 86: "x"}, {"\ud800": "x"},
     {"A\x00B": "x"}, {"A": "private\x00value"},
+    {"PROJECT=REGION": "cn"}, {"OPENSANDBOX_ID=spoofed": "1"}, {"EXECD_ACCESS_TOKEN=fake": "1"},
 ])
 def test_map_template_rejects_invalid_init_env(env):
     with pytest.raises(UnsupportedFieldError, match="env"):
         _map_template(_template_request(env=env))
+
+
+def test_map_template_allows_equals_in_env_value():
+    create = _map_template(_template_request(env={"PROJECT": "region=cn"}))
+    payload = json.loads(create.action_bindings[1].input)
+    assert payload["envs"] == {"PROJECT": "region=cn"}
 
 
 @pytest.mark.parametrize("auth_enabled", [False, True])
@@ -910,6 +917,7 @@ def test_map_snapshot_rejects_authentication_downgrade():
     {"APP": None}, {"": "x"}, {"A" * 257: "x"}, {"环" * 86: "x"},
     {"\ud800": "x"}, {"execd_access_token": "forbidden"}, {"EXECD_RUNTIME_INIT": "1"},
     {"A\x00B": "x"}, {"A": "private\x00value"},
+    {"PROJECT=REGION": "cn"}, {"OPENSANDBOX_ID=spoofed": "1"}, {"EXECD_ACCESS_TOKEN=fake": "1"},
 ])
 @pytest.mark.parametrize("inherited", [False, True])
 def test_map_snapshot_validates_merged_runtime_env(env, inherited):

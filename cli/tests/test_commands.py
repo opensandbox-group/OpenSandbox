@@ -832,6 +832,31 @@ class TestSandboxCreate:
         assert "cannot combine 'templateId'" in result.output or "must set only one" in result.output
         mock_create.assert_not_called()
 
+    def test_create_from_template_env_errors_clearly_on_older_sdk(
+        self, runner: CliRunner
+    ) -> None:
+        def _legacy_create_from_template(
+            template_id, *, timeout, connection_config=None, skip_health_check=False
+        ):
+            raise AssertionError("should not be called")
+
+        mock_ctx = _build_mock_client_context()
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch(
+                 "opensandbox.sync.sandbox.SandboxSync.create_from_template",
+                 new=_legacy_create_from_template,
+             ):
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                ["sandbox", "create", "--template", "tpl_abc", "--timeout", "30m", "--env", "K=V"],
+            )
+
+        assert result.exit_code != 0
+        assert "does not support template 'env'" in result.output
+        assert "Upgrade 'opensandbox'" in result.output
+
     def test_create_from_template_forwards_volumes_flag_and_file(
         self, runner: CliRunner, tmp_path: Path
     ) -> None:

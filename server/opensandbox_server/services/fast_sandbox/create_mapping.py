@@ -361,6 +361,8 @@ def _runtime_init_input(
             raise UnsupportedFieldError("env", "environment variable keys must be valid UTF-8") from exc
         if not key_bytes or len(key_bytes) > 256:
             raise UnsupportedFieldError("env", "environment variable keys must contain 1 to 256 UTF-8 bytes")
+        if "=" in key:
+            raise UnsupportedFieldError("env", "environment variable keys must not contain '='")
         if key.upper() in RUNTIME_INIT_RESERVED_ENVS:
             raise UnsupportedFieldError("env", f"environment variable {key!r} is reserved by execd")
         if value is None:
