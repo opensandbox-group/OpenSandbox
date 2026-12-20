@@ -3,7 +3,7 @@ title: Per-sandbox Pod annotations for BatchSandbox
 authors:
   - "@teavamc"
 creation-date: 2026-12-18
-last-updated: 2026-12-18
+last-updated: 2026-12-20
 status: draft
 ---
 
@@ -86,9 +86,11 @@ The guarantee covers what OpenSandbox submits to Kubernetes. Cluster admission m
 
 ### Risks and Mitigations
 
-A network annotation can select a resource owned by another tenant. A list of allowed keys alone would let a caller pick another tenant's value. Require exact key and value matches scoped to the authenticated tenant. Operators should only approve combinations that are safe together. Use cluster admission policy when a combination requires additional checks.
+Each rule is a cluster-level trust decision. The kubelet, admission webhooks and controllers can act on annotations, including keys under third-party domains. Before granting a rule, identify which components read the key and what each permitted value does. Do not grant control over security profiles, sidecar injection, scheduling or eviction unless you intend to delegate that specific capability to the tenant. Reserving Kubernetes domains alone cannot enforce this boundary.
 
-Annotations are visible to readers of the Pod and BatchSandbox template. Do not put secrets in them. Omit values from validation errors and diagnostic logs. Removing a rule blocks new requests but does not revoke settings on existing workloads.
+A network annotation can select a resource owned by another tenant. Require exact key and value matches scoped to the authenticated tenant. Callers can combine entries from multiple rules, so review their combined effects and use admission policy for constraints that depend on other fields.
+
+Annotations are visible to readers of the Pod and BatchSandbox template. Do not put secrets in them. Omit values from validation errors and diagnostic logs.
 
 ## Design Details
 
@@ -108,15 +110,17 @@ key = "your.company.com/required-key"
 values = ["beta-only"]
 ```
 
-An absent or empty list disables the feature. In multi-tenant mode require a tenant on every rule and resolve it from the authenticated request context. Reject requests without a resolved tenant. Never use a tenant name supplied in sandbox metadata. Single-tenant deployments omit the tenant selector. Reject duplicate rules for the same scope and key, empty value lists and wildcard selectors at startup.
+Each server replica loads and validates the rules once at startup. Changes require a restart. An absent or empty list disables the feature. Reject duplicate rules for the same scope and key, empty value lists and wildcard selectors at startup.
+
+In multi-tenant mode require a tenant on every rule and resolve it from the authenticated request context. Reject requests without a resolved tenant. Never use a tenant name supplied in sandbox metadata. Single-tenant deployments omit the tenant selector.
 
 Require a DNS-qualified Kubernetes annotation key. Reserve `opensandbox.io`, `kubernetes.io`, `k8s.io` and their subdomains even if listed by mistake. Validate configured keys at startup and compare incoming keys and values exactly, without normalization or prefix matching.
 
 ### Request handling
 
-1. Validate the map and reject non-string values. Reject unsupported create modes before invoking their runtime. Use HTTP 400 and `SANDBOX::INVALID_PARAMETER` for invalid or unsupported requests, including policy mismatches. The error should identify the field without disclosing allowed values or other tenants.
-2. During [BatchSandbox preflight](../server/opensandbox_server/services/k8s/batchsandbox_provider.py), check both pool sources, shard patches, policy and collisions with operator-defined Pod annotations. Reject the whole map on any conflict, including a duplicate with the same value.
-3. Keep the approved map separate from the shared [workload annotations](../server/opensandbox_server/services/k8s/kubernetes_service.py). Check for collisions with generated annotations and enforce the Kubernetes 256 KiB aggregate annotation limit on the merged UTF-8 key and value bytes before writing resources.
+1. Return HTTP 400 and `SANDBOX::INVALID_PARAMETER` for malformed maps, syntactically invalid keys, non-string values or unsupported create modes. Check both pool sources and shard patches during [BatchSandbox preflight](../server/opensandbox_server/services/k8s/batchsandbox_provider.py).
+2. Return HTTP 403 for a non-empty map if the required tenant context is missing, a key uses a reserved domain or any entry lacks a matching rule. Reject the entire map. Extend the existing `POST /sandboxes` 403 response with `SANDBOX::POD_ANNOTATIONS_FORBIDDEN` so clients can distinguish a policy denial from `KUBERNETES::QUOTA_EXCEEDED`. Return the same message for all denials, identifying only `podAnnotations` without revealing tenants, rules or values.
+3. Keep the approved map separate from the shared [workload annotations](../server/opensandbox_server/services/k8s/kubernetes_service.py). Return HTTP 400 for collisions with template or generated keys, even for identical values. Before writing resources, sum the UTF-8 byte lengths of every key and value in the final Pod template's `metadata.annotations`, including template, generated and caller entries. Return HTTP 400 for totals above 256 KiB (262,144 bytes). Exclude JSON punctuation and escaping from the count.
 4. Build a fresh annotation map for `spec.template.metadata.annotations`. Preserve the existing template and generated entries. Never mutate the shared map or cached template. Continue using the existing extension codec for extension keys.
 
 ### SDKs
@@ -127,7 +131,8 @@ Expose the optional map on image-based create calls in Python (sync and async), 
 
 - Reproduce the request above on the previous server and verify that the key disappears. With the feature enabled, capture the BatchSandbox create body and assert the exact key and value appear only in the Pod template. Repeat with and without an operator template.
 - Send two successive requests with distinct allowed values and an unannotated third request. Check that the first two maps remain independent and the third inherits no caller annotations. Check that the legacy extension mapping and existing template keys survive.
-- Exercise missing rules, missing tenant context, cross-tenant values, invalid keys, reserved domains, non-string values, collisions, a mixed allowed and denied map, and the size boundary including multi-byte values. Assert that rejection causes no PVC, Secret or workload creation.
+- Check HTTP 400 for malformed keys and non-string values. Check the same HTTP 403 code and message for missing rules, missing tenant context in multi-tenant mode, reserved domains, cross-tenant values and a mixed allowed and denied map. Verify that a rule change takes effect only after restart.
+- Reject collisions. Accept a merged map at 262,144 bytes and reject one extra byte in a key or value. Include multibyte values and existing template and generated annotations. Assert that every rejection leaves PVCs, Secrets and workloads untouched.
 - Test both pool sources, shard patches, snapshot restore, Docker, Fast Sandbox and Agent Sandbox. Verify the normal path with an omitted or empty map on each runtime.
 - Capture SDK requests for omitted and populated maps. Verify exact key spelling and string values on the wire.
 - On Kind, inspect the resulting Pod and its owning BatchSandbox. Separately, ask the reporter to verify the intended outbound route in an environment with the relevant SNAT plugin.
@@ -148,4 +153,4 @@ Use existing server configuration, lifecycle client generation and Kubernetes te
 
 ## Upgrade & Migration Strategy
 
-Upgrade every server replica before enabling callers. Older servers can accept the request and silently discard the field. Configure rules, verify the resulting Pod annotation on a test sandbox, then enable the SDK option. Disable callers before rolling back the server. Existing sandboxes require no migration.
+Configure rules and restart all server replicas on the new version before enabling callers. Older servers can accept the request and silently discard the field. Verify the resulting Pod annotation on a test sandbox, then enable the SDK option. When revoking a rule, replicas still running the old configuration can accept new requests until they restart. Existing workloads retain their annotations. Disable callers before rolling back the server.
