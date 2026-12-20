@@ -676,6 +676,7 @@ def test_sync_create_from_template_passes_only_allowed_fields(
             network_policy=None,
             extensions=None,
             idle_policy=None,
+            volumes=None,
         ):
             self.template_calls.append(
                 {
@@ -685,6 +686,7 @@ def test_sync_create_from_template_passes_only_allowed_fields(
                     "network_policy": network_policy,
                     "extensions": extensions,
                     "idle_policy": idle_policy,
+                    "volumes": volumes,
                 }
             )
             return _CreateResponse()
@@ -750,6 +752,7 @@ def test_sync_create_from_template_passes_only_allowed_fields(
     assert call["metadata"] is None
     assert call["network_policy"] is None
     assert call["extensions"] == {"debug": "true"}
+    assert call["volumes"] is None
 
 
 def test_sync_credential_vault_routes_through_egress_service_for_template_sandbox() -> None:
