@@ -99,12 +99,12 @@ sequenceDiagram
     GW->>GW: verify signature, iss, aud, exp, sub, tenant
 ```
 
-The server-hosted resolver is a normal OSEP-0025 `https://` resolver endpoint at the lifecycle server. Operators configure an exchange credential whose endpoint includes the `/credential-vault` path prefix (for example `https://opensandbox-server:8080/credential-vault`, or `https://opensandbox-server:8080/v1/credential-vault` for the `/v1` alias), because OSEP-0025 appends `/resolve` to the endpoint path prefix, and a binding whose `auth` uses the typeless exchange form or the exchange credential. The response header name and scheme default to `Authorization` / `Bearer` and are configurable under `[identity]` so deployments that need a different header can avoid colliding with an existing upstream `Authorization` header.
+The server-hosted resolver is a normal OSEP-0025 `https://` resolver endpoint at the lifecycle server. Operators configure an exchange credential whose endpoint includes the `/credential-vault` path prefix (for example `https://opensandbox.example.com/credential-vault`, or `https://opensandbox.example.com/v1/credential-vault` for the `/v1` alias), because OSEP-0025 appends `/resolve` to the endpoint path prefix, and a binding whose `auth` uses the typeless exchange form or the exchange credential. OSEP-0025 permits TCP resolvers only over `https://` (or loopback `http://`), while the default Helm deployment serves `opensandbox-server` as plain HTTP on Service port 80 and Uvicorn has no TLS listener. The resolver endpoint must therefore be a TLS-terminating address reachable from sandbox Pods — for example an Ingress, service-mesh sidecar, or TLS proxy in front of the server — whose certificate is trusted by the egress sidecar's system roots. The response header name and scheme default to `Authorization` / `Bearer` and are configurable under `[identity]` so deployments that need a different header can avoid colliding with an existing upstream `Authorization` header.
 
 ### Notes/Constraints/Caveats
 
 - The token is delivered only on requests that match an exchange binding. Static inline vaults are unaffected.
-- Egress must be able to reach the lifecycle server's resolver endpoint and the server must be reachable by gateways at the configured JWKS URL. In Sidecar default-deny mode the resolver host stays outside the sandbox allowlist, matching OSEP-0025 guidance.
+- Egress must be able to reach the lifecycle server's resolver endpoint over TLS and the server must be reachable by gateways at the configured JWKS URL. The default Helm Service (`opensandbox-server:80`) is plain HTTP and Uvicorn has no TLS listener, so the resolver endpoint needs a TLS-terminating address in front of the server (see Egress delivery and caching). In Sidecar default-deny mode the resolver host stays outside the sandbox allowlist, matching OSEP-0025 guidance.
 - The token is independent of the request method, path, and body; `aud` binds it to the destination scheme and authority (`scheme://host[:port]`). A gateway that needs a per-route audience should use a distinct authority or an external resolver.
 - `cache_ttl_seconds` is omitted unless `[identity] cache_ttl_seconds > 0`; older egress sidecars strictly reject unknown response fields, so operators upgrade egress before enabling the cache field (see Egress delivery and caching).
 - The tenant claim is attribution only, not an authorization grant. Gateways decide policy from `sub`, `aud`, and `opensandbox.io/tenant`.
@@ -200,7 +200,7 @@ Example binding setup (via the existing credential-vault API):
 ```json
 {
   "credentials": [
-    { "name": "sandbox-identity", "source": { "type": "exchange", "endpoint": "https://opensandbox-server:8080/credential-vault" } }
+    { "name": "sandbox-identity", "source": { "type": "exchange", "endpoint": "https://opensandbox.example.com/credential-vault" } }
   ],
   "bindings": [
     {
@@ -211,6 +211,8 @@ Example binding setup (via the existing credential-vault API):
   ]
 }
 ```
+
+Here `opensandbox.example.com` is a TLS-terminating address in front of the lifecycle server (for example an Ingress or an internal TLS proxy) that resolves from sandbox Pods. The default Helm Service (`opensandbox-server` on port 80 in `opensandbox-system`) is plain HTTP and does not expose port 8080, so `https://opensandbox-server:8080/credential-vault` cannot complete TLS; `kubectl port-forward ... 8080:80` is also plain HTTP on the client machine's loopback, not inside the sandbox Pod.
 
 Additive OSEP-0025 contract extension: when a resolver response includes `cache_ttl_seconds` (non-negative integer), egress may cache the response headers for that binding keyed by `(subject, credential, binding, destination scheme and authority)` for `min(cache_ttl_seconds, exp - now - 30s)`. The cache is memory-only, bounded, cleared when the vault revision or binding changes, when the sandbox is torn down, and when a resume/rebind invalidates the subject's cached resolutions. Resolvers that omit `cache_ttl_seconds` keep per-request semantics unchanged. If a cached token is within 30 seconds of expiry, egress resolves again.
 
@@ -300,8 +302,8 @@ The server becomes a runtime dependency for identity-bound requests (through the
 
 ## Infrastructure Needed
 
-No new service or dependency. The server uses existing `cryptography` P-521 support and the existing OSEP-0025 JWKS/caller-auth code paths. Egress reuses its exchange resolver client with the optional additive cache TTL field (emitted only when enabled). Operators provide signing key files or a Kubernetes Secret and expose the server's JWKS endpoint to gateways.
+No new service or dependency. The server uses existing `cryptography` P-521 support and the existing OSEP-0025 JWKS/caller-auth code paths. Egress reuses its exchange resolver client with the optional additive cache TTL field (emitted only when enabled). Operators provide signing key files or a Kubernetes Secret, expose the server's JWKS endpoint to gateways, and expose the resolver path over TLS at an address reachable from sandbox Pods (the default Helm Service is plain HTTP on port 80).
 
 ## Upgrade & Migration Strategy
 
-Existing deployments keep `[identity] enabled = false`; no endpoints or behavior change except that the resolver and JWKS routes answer `501` when called. Enabling identity requires configuring an issuer and keys, then rolling the server; gateways are configured with the issuer, JWKS URL, and canonical destination audiences (`scheme://host[:port]`). Upgrade egress sidecars to a version that accepts the optional `cache_ttl_seconds` response field before setting `[identity] cache_ttl_seconds > 0`; with the default `0` the resolver omits the field and older egress sidecars accept the two-field response unchanged. Exchange bindings pointing at the server resolver are additive and can be rolled back by removing the binding or disabling identity. Removing the old key after the overlap window completes rotation without invalidating valid tokens.
+Existing deployments keep `[identity] enabled = false`; no endpoints or behavior change except that the resolver and JWKS routes answer `501` when called. Enabling identity requires configuring an issuer and keys, exposing the server's `/credential-vault` path through a TLS-terminating endpoint reachable from sandbox Pods, then rolling the server; gateways are configured with the issuer, JWKS URL, and canonical destination audiences (`scheme://host[:port]`). Upgrade egress sidecars to a version that accepts the optional `cache_ttl_seconds` response field before setting `[identity] cache_ttl_seconds > 0`; with the default `0` the resolver omits the field and older egress sidecars accept the two-field response unchanged. Exchange bindings pointing at the server resolver are additive and can be rolled back by removing the binding or disabling identity. Removing the old key after the overlap window completes rotation without invalidating valid tokens.
