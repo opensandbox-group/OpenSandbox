@@ -110,6 +110,19 @@ class HttpClientProvider(
 
     val transferClient: OkHttpClient by transferClientLazy
 
+    // Uploads fail on a redirect instead of following it. OkHttp resends a
+    // redirected POST as a GET without the body, or resends it to another
+    // URL, so the final response would not say whether the files were written.
+    private val uploadClientLazy =
+        lazy {
+            transferClient.newBuilder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
+        }
+
+    internal val uploadClient: OkHttpClient by uploadClientLazy
+
     // Staged warmup owns health retries through its DelayQueue; disable both HTTP retry layers.
     private val singleAttemptClientLazy =
         lazy {

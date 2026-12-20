@@ -23,6 +23,7 @@ import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxError
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.ByteRange
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.ContentReplaceEntry
+import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.WriteEntry
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
 import com.alibaba.opensandbox.sandbox.domain.services.IdentityFilesystem
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.isFileNotFound
@@ -37,6 +38,8 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 
 class FilesystemAdapterTest {
     private lateinit var mockWebServer: MockWebServer
@@ -138,6 +141,21 @@ class FilesystemAdapterTest {
             assertThrows<IllegalArgumentException> { filesystemAdapter.withIdentity(0, invalid) }
         }
         assertEquals(0, mockWebServer.requestCount)
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = [301, 302, 303, 307, 308])
+    fun `write fails on a redirect instead of following it`(status: Int) {
+        mockWebServer.enqueue(MockResponse().setResponseCode(status).setHeader("Location", "/elsewhere"))
+        mockWebServer.enqueue(MockResponse().setResponseCode(200))
+
+        val failure =
+            assertThrows<SandboxApiException> {
+                filesystemAdapter.write(listOf(WriteEntry.builder().path("/tmp/a.txt").data("hello").build()))
+            }
+
+        assertEquals(status, failure.statusCode)
+        assertEquals(1, mockWebServer.requestCount)
     }
 
     @Test
