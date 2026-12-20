@@ -351,6 +351,22 @@ class CredentialBoundTLSTest(unittest.TestCase):
         self.assertFalse(data.client_conn.closed)
         self.assertIsNotNone(self.runtime.token_for(data.client_conn))
 
+    def test_repeated_handshake_replaces_exact_connection_token(self) -> None:
+        self._install([_binding("api", "api.example.com", "token-v1")], ["token-v1"], 1)
+        data = _ClientHelloData("api.example.com")
+        self.system.tls_clienthello(data)
+        first = self.runtime.token_for(data.client_conn)
+        self.assertIs(self.runtime._connection_for_token(first), data.client_conn)
+        self.assertIsNone(self.runtime._connection_for_token(replace(first)))
+        self.system.tls_clienthello(data)
+        second = self.runtime.token_for(data.client_conn)
+        self.assertIsNot(first, second)
+        self.assertIsNone(self.runtime._connection_for_token(first))
+        self.assertIs(self.runtime._connection_for_token(second), data.client_conn)
+        self.runtime.client_disconnected(data.client_conn)
+        self.assertIsNone(self.runtime._connection_for_token(second))
+        self.assertFalse(self.runtime._token_clients)
+
     def test_unbound_host_passes_through(self) -> None:
         self._install([_binding("api", "api.example.com", "token-v1")], ["token-v1"], 1)
         data = _ClientHelloData("other.example.com")
@@ -1432,6 +1448,61 @@ class CredentialBoundDrainPagingTest(unittest.TestCase):
                     time.monotonic() + offset
                 )
 
+    def test_expired_page_does_not_close_a_replacement_admission(self) -> None:
+        pairs = self._admit(1)
+        old, client = pairs[0]
+        self._expire(pairs)
+        page = self.runtime.registry.expired_connections()
+        self.assertEqual(page, (old,))
+        self.system.tls_clienthello(_ClientHelloData("api.example.com", client))
+        self.assertIsNot(self.runtime.token_for(client), old)
+        self.assertEqual(self.runtime.registry.count, 1)
+        with mock.patch.object(self.runtime.registry, "expired_connections", return_value=page):
+            self.assertEqual(self.runtime.drain_sweep_once(), 0)
+        self.assertFalse(client.closed)
+
+    def test_queued_close_rechecks_admission_on_the_event_loop(self) -> None:
+        pairs = self._admit(1)
+        old, client = pairs[0]
+        self._expire(pairs)
+        handler = mock.Mock()
+        loop = self.runtime._loop = mock.Mock()
+        self.runtime._proxyserver = types.SimpleNamespace(connections={client.id: handler})
+        self.assertEqual(self.runtime.drain_sweep_once(), 1)
+        callback, *args = loop.call_soon_threadsafe.call_args.args
+
+        self.system.tls_clienthello(_ClientHelloData("api.example.com", client))
+        current = self.runtime.token_for(client)
+        self.assertIsNotNone(current)
+        self.assertIsNot(current, old)
+        callback(*args)
+        handler.close_connection.assert_not_called()
+
+        self._expire([(current, client)])
+        self.assertEqual(self.runtime.drain_sweep_once(), 1)
+        callback, *args = loop.call_soon_threadsafe.call_args.args
+        callback(*args)
+        handler.close_connection.assert_called_once_with(client)
+
+    def test_queued_drain_leaves_new_h2_owner_in_charge(self) -> None:
+        pairs = self._admit(1)
+        _, client = pairs[0]
+        self._expire(pairs)
+        handler = mock.Mock()
+        loop = self.runtime._loop = mock.Mock()
+        self.runtime._proxyserver = types.SimpleNamespace(connections={client.id: handler})
+        self.assertEqual(self.runtime.drain_sweep_once(), 1)
+        callback, *args = loop.call_soon_threadsafe.call_args.args
+        self.runtime._h2[id(client)] = (client, object())
+        callback(*args)
+        handler.close_connection.assert_not_called()
+
+        # Explicit protocol failures still close the transport unconditionally.
+        self.runtime._close_established(client)
+        callback, *args = loop.call_soon_threadsafe.call_args.args
+        callback(*args)
+        handler.close_connection.assert_called_once_with(client)
+
     def test_sweep_pages_past_page_limit_without_starvation(self) -> None:
         # 130 expired transports > 2 * _DRAIN_PAGE_LIMIT: one sweep must reach
         # every page, not stop at the first page or a stuck target.
@@ -1453,12 +1524,12 @@ class CredentialBoundDrainPagingTest(unittest.TestCase):
         serials = {id(conn): token.serial for token, conn in pairs}
         failed_once: set = set()
 
-        def flaky(conn):
+        def flaky(conn, *, expected_token):
             serial = serials.get(id(conn))
             if serial in failing and serial not in failed_once:
                 failed_once.add(serial)
                 return False
-            return original(conn)
+            return original(conn, expected_token=expected_token)
 
         self.runtime._close_established = flaky
         first = self.runtime.drain_sweep_once()
@@ -1549,6 +1620,41 @@ class CredentialBoundDrainPagingTest(unittest.TestCase):
         self.assertEqual(4, self.runtime.registry.count)
         self.system.client_disconnected(pairs[0][1])
         self.assertEqual(3, self.runtime.registry.count)
+
+    def test_sidecar_live_connection_gauge_and_budget_events(self) -> None:
+        self.system.ctx.log.messages.clear()
+        pairs = self._admit(2)
+        capacity = self.runtime.registry._capacity
+        self.assertIn(
+            f"credential proxy: tls-budget-v1 process 1 {capacity}",
+            self.system.ctx.log.messages,
+        )
+        self.assertIn(
+            f"credential proxy: tls-budget-v1 process 2 {capacity}",
+            self.system.ctx.log.messages,
+        )
+
+        with self.assertLogs("credential_bound", level="WARNING") as captured:
+            self.runtime.drain_sweep_once(sample=True)
+        self.assertEqual(
+            [rec.getMessage() for rec in captured.records],
+            ["credential proxy: tls-connections-v1 2 0"],
+        )
+
+        self._expire([pairs[0]], offset=60)
+        with self.assertLogs("credential_bound", level="WARNING") as captured:
+            self.runtime.drain_sweep_once(sample=True)
+        self.assertEqual(
+            [rec.getMessage() for rec in captured.records],
+            ["credential proxy: tls-connections-v1 1 1"],
+        )
+
+        self.system.ctx.log.messages.clear()
+        self.system.client_disconnected(pairs[0][1])
+        self.assertIn(
+            f"credential proxy: tls-budget-v1 process 1 {capacity}",
+            self.system.ctx.log.messages,
+        )
 
 
 class CredentialBoundModuleIsolationTest(unittest.TestCase):

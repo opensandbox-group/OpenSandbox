@@ -27,13 +27,13 @@ import (
 	"sync"
 	"time"
 
+	slogger "github.com/alibaba/opensandbox/internal/logger"
 	"google.golang.org/grpc/credentials"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	corev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
-	"k8s.io/klog/v2"
 )
 
 const (
@@ -42,6 +42,8 @@ const (
 	defaultGatewayCallerSA        = "opensandbox-ingress-gateway"
 	inClusterServiceAccountNSPath = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 )
+
+var Logger = slogger.MustNew(slogger.Config{Level: "info"})
 
 type FastPathAuthConfig struct {
 	Disabled       bool
@@ -67,6 +69,16 @@ func resolveFastPathAuthNamespace(configured string) string {
 	return defaultFastPathAuthNamespace
 }
 
+func resolveFastPathAuthServiceAccount(configured string) string {
+	if sa := strings.TrimSpace(configured); sa != "" {
+		return sa
+	}
+	if sa := strings.TrimSpace(os.Getenv("POD_SERVICE_ACCOUNT")); sa != "" {
+		return sa
+	}
+	return defaultGatewayCallerSA
+}
+
 type fastPathTokenSource struct {
 	create                  func(context.Context) (*authenticationv1.TokenRequest, error)
 	mu                      sync.Mutex
@@ -79,10 +91,7 @@ type fastPathTokenSource struct {
 
 func newFastPathTokenSource(config FastPathAuthConfig) (*fastPathTokenSource, error) {
 	namespace := resolveFastPathAuthNamespace(config.Namespace)
-	serviceAccount := strings.TrimSpace(config.ServiceAccount)
-	if serviceAccount == "" {
-		serviceAccount = defaultGatewayCallerSA
-	}
+	serviceAccount := resolveFastPathAuthServiceAccount(config.ServiceAccount)
 	if config.Kubernetes == nil || namespace == "" || serviceAccount == "" {
 		return nil, errors.New("FastPath requires Kubernetes credentials and a caller ServiceAccount namespace/name")
 	}
@@ -148,7 +157,10 @@ func (s *fastPathTokenSource) mint(done chan struct{}) {
 	} else {
 		s.backoff = min(30*time.Second, max(time.Second, s.backoff*2))
 		s.retry = now.Add(s.backoff)
-		klog.Warningf("FastPath TokenRequest refresh failed (reason=%s, backoff=%s)", apierrors.ReasonForError(err), s.backoff)
+		Logger.With(
+			slogger.Field{Key: "reason", Value: string(apierrors.ReasonForError(err))},
+			slogger.Field{Key: "backoff", Value: s.backoff.String()},
+		).Warnf("FastPath TokenRequest refresh failed")
 	}
 	s.flight = nil
 	close(done)

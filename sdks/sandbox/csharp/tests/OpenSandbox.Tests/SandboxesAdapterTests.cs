@@ -28,6 +28,19 @@ namespace OpenSandbox.Tests;
 public class SandboxesAdapterTests
 {
     [Fact]
+    public async Task ResumeSandbox_ShouldSendLifetimeOnlyWhenSpecified()
+    {
+        var handler = new CapturingHandler("{}");
+        using var client = new HttpClient(handler);
+        var adapter = new SandboxesAdapter(new HttpClientWrapper(client, "http://localhost:8080/v1"));
+        await adapter.ResumeSandboxAsync("sbx-1");
+        handler.RequestBody.Should().BeNullOrEmpty();
+        await adapter.ResumeSandboxWithTimeoutAsync("sbx-1", 3600);
+        handler.PathAndQuery.Should().Be("/v1/sandboxes/sbx-1/resume");
+        handler.RequestBody.Should().Be("""{"timeout":3600}""");
+    }
+
+    [Fact]
     public async Task GetSandboxEndpointAsync_ShouldIncludeUseServerProxyQueryParam()
     {
         var handler = new CaptureHandler();
@@ -857,5 +870,38 @@ public class SandboxesAdapterTests
             };
             return response;
         }
+    }
+
+    [Fact]
+    public async Task GetSandboxAsync_ShouldParseOffsetlessIsoTimestampsAsUtcAndLastTransitionAt()
+    {
+        const string payload = """
+        {
+          "id": "sbx-utc",
+          "entrypoint": ["sh"],
+          "status": {
+            "state": "Running",
+            "lastTransitionAt": "2026-03-14T12:30:00"
+          },
+          "createdAt": "2026-03-14T12:00:00"
+        }
+        """;
+        var handler = new CapturingHandler(payload);
+        var adapter = new SandboxesAdapter(new HttpClientWrapper(new HttpClient(handler), "http://localhost:8080/v1"));
+
+        var info = await adapter.GetSandboxAsync("sbx-utc");
+
+        info.CreatedAt.Should().Be(new DateTime(2026, 3, 14, 12, 0, 0, DateTimeKind.Utc));
+        info.Status.LastTransitionAt.Should().Be(new DateTime(2026, 3, 14, 12, 30, 0, DateTimeKind.Utc));
+    }
+
+    [Fact]
+    public async Task GetSandboxAsync_ShouldRejectEmptyIdAndWrapMalformedPayloadInSandboxApiException()
+    {
+        var handler = new CapturingHandler("{}");
+        var adapter = new SandboxesAdapter(new HttpClientWrapper(new HttpClient(handler), "http://localhost:8080/v1"));
+
+        await Assert.ThrowsAsync<InvalidArgumentException>(() => adapter.GetSandboxAsync("   "));
+        await Assert.ThrowsAsync<SandboxApiException>(() => adapter.GetSandboxAsync("sbx-1"));
     }
 }

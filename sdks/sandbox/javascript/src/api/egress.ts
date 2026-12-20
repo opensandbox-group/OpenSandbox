@@ -49,11 +49,90 @@ export interface paths {
                     };
                 };
                 401: components["responses"]["Unauthorized"];
+                409: components["responses"]["Conflict"];
                 500: components["responses"]["InternalServerError"];
             };
         };
-        put?: never;
-        post?: never;
+        /**
+         * Replace egress policy (idempotent alias)
+         * @description Idempotent alias of `POST /policy`. Replaces the currently enforced
+         *     egress policy in full, or resets to default deny-all when the request
+         *     body is empty.
+         */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["NetworkPolicy"];
+                };
+            };
+            responses: {
+                /** @description Policy replaced successfully. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PolicyStatusResponse"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                409: components["responses"]["Conflict"];
+                413: components["responses"]["PayloadTooLarge"];
+                500: components["responses"]["InternalServerError"];
+                503: components["responses"]["ServiceUnavailable"];
+            };
+        };
+        /**
+         * Replace egress policy
+         * @description Replace the currently enforced egress policy in full.
+         *
+         *     - Sending an empty request body resets the policy to default deny-all
+         *       (`defaultAction: deny` with an empty `egress` rule list).
+         *     - Any `dropEstablished` query parameter is ignored by `POST /policy`
+         *       and `PUT /policy`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["NetworkPolicy"];
+                };
+            };
+            responses: {
+                /**
+                 * @description Policy replaced successfully. With the internal experimental revision
+                 *     runtime enabled, success follows optional policy-file persistence,
+                 *     nft application, exact receiver confirmation and local policy
+                 *     publication.
+                 */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PolicyStatusResponse"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                409: components["responses"]["Conflict"];
+                413: components["responses"]["PayloadTooLarge"];
+                500: components["responses"]["InternalServerError"];
+                503: components["responses"]["ServiceUnavailable"];
+            };
+        };
         /**
          * Delete egress rules
          * @description Remove specific egress rules from the currently enforced policy by target.
@@ -116,23 +195,10 @@ export interface paths {
                 };
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
+                409: components["responses"]["Conflict"];
                 500: components["responses"]["InternalServerError"];
                 501: components["responses"]["DropEstablishedNotImplemented"];
-                /**
-                 * @description The internal experimental revision runtime is unavailable, the
-                 *     mutation outcome could not be confirmed, or sticky recovery is
-                 *     required. This response does not prove that external effects were
-                 *     rolled back or that packets are isolated. No policy epoch is
-                 *     exposed by this API.
-                 */
-                503: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "text/plain": string;
-                    };
-                };
+                503: components["responses"]["ServiceUnavailable"];
             };
         };
         options?: never;
@@ -196,23 +262,11 @@ export interface paths {
                 };
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
+                409: components["responses"]["Conflict"];
+                413: components["responses"]["PayloadTooLarge"];
                 500: components["responses"]["InternalServerError"];
                 501: components["responses"]["DropEstablishedNotImplemented"];
-                /**
-                 * @description The internal experimental revision runtime is unavailable, the
-                 *     mutation outcome could not be confirmed, or sticky recovery is
-                 *     required. This response does not prove that external effects were
-                 *     rolled back or that packets are isolated. No policy epoch is
-                 *     exposed by this API.
-                 */
-                503: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "text/plain": string;
-                    };
-                };
+                503: components["responses"]["ServiceUnavailable"];
             };
         };
         trace?: never;
@@ -245,6 +299,7 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
             };
         };
         put?: never;
@@ -282,6 +337,8 @@ export interface paths {
                 401: components["responses"]["Unauthorized"];
                 409: components["responses"]["Conflict"];
                 412: components["responses"]["PreconditionFailed"];
+                426: components["responses"]["UpgradeRequired"];
+                503: components["responses"]["ServiceUnavailable"];
             };
         };
         /** Delete the sandbox-local Credential Vault */
@@ -303,11 +360,21 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
+                412: components["responses"]["PreconditionFailed"];
+                426: components["responses"]["UpgradeRequired"];
+                503: components["responses"]["ServiceUnavailable"];
             };
         };
         options?: never;
         head?: never;
-        /** Atomically mutate sandbox-local credentials and bindings */
+        /**
+         * Atomically mutate sandbox-local credentials and bindings
+         * @description Applies an atomic Credential Vault mutation (`delete`, then `replace`,
+         *     then `add`). When the experimental live revision runtime is enabled,
+         *     `expectedRevision` is required (`400` if omitted); stale revisions fail
+         *     with `409 Conflict` on the sidecar API.
+         */
         patch: {
             parameters: {
                 query?: never;
@@ -335,6 +402,8 @@ export interface paths {
                 404: components["responses"]["NotFound"];
                 409: components["responses"]["Conflict"];
                 412: components["responses"]["PreconditionFailed"];
+                426: components["responses"]["UpgradeRequired"];
+                503: components["responses"]["ServiceUnavailable"];
             };
         };
         trace?: never;
@@ -367,6 +436,7 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
             };
         };
         put?: never;
@@ -407,6 +477,7 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
             };
         };
         put?: never;
@@ -445,6 +516,7 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
             };
         };
         put?: never;
@@ -485,6 +557,7 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
             };
         };
         put?: never;
@@ -528,8 +601,9 @@ export interface components {
         };
         /**
          * @description Egress network policy matching the sidecar `/policy` request body.
-         *     If `defaultAction` is omitted, the sidecar defaults to "deny"; passing an empty
-         *     object or null results in allow-all behavior at startup.
+         *     If `defaultAction` is omitted, or if an empty object, empty body, or
+         *     `null` is supplied, the sidecar defaults to deny-all behavior
+         *     (`defaultAction: "deny"` with no egress rules).
          */
         NetworkPolicy: {
             /**
@@ -578,7 +652,12 @@ export interface components {
             bindings: components["schemas"]["CredentialBinding"][];
         };
         CredentialVaultMutationRequest: {
-            /** @description Optional optimistic concurrency guard. */
+            /**
+             * @description Optimistic concurrency guard against the current Credential Vault
+             *     revision (mismatch fails with `409` on the sidecar API). Optional in
+             *     standard mode; required (`400` if omitted) when the experimental
+             *     live revision runtime is enabled.
+             */
             expectedRevision?: number;
             credentials?: components["schemas"]["CredentialMutationSet"];
             bindings?: components["schemas"]["CredentialBindingMutationSet"];
@@ -619,6 +698,7 @@ export interface components {
             auth?: components["schemas"]["CredentialAuthMetadata"];
         };
         Credential: {
+            /** @description Non-blank credential name; must not contain control characters or `/`. */
             name: string;
             source: components["schemas"]["CredentialSource"];
         };
@@ -631,8 +711,9 @@ export interface components {
          *     - `exchange`: no local material. Egress resolves header sets per
          *       request from a header-resolver service addressed by `endpoint`.
          *       Supported endpoint forms are `unix:///absolute/path` (HTTP over a
-         *       Unix domain socket) and `https://host[:port]` (TLS); anything else
-         *       is rejected with 400.
+         *       Unix domain socket), `https://host[:port][/prefix]` (TLS), and
+         *       loopback-only `http://` (`localhost`, `127.0.0.1`, or `[::1]`);
+         *       anything else is rejected with 400.
          *
          *     Fields of the other kind must be absent; for example `value` together
          *     with `type: exchange` is rejected with 400.
@@ -652,6 +733,7 @@ export interface components {
             endpoint?: string;
         };
         CredentialBinding: {
+            /** @description Non-blank binding name; must not contain control characters or `/`. */
             name: string;
             match: components["schemas"]["CredentialMatch"];
             auth: components["schemas"]["CredentialAuth"];
@@ -716,7 +798,14 @@ export interface components {
              *     `apiKey`, and the typeless exchange form; must be absent otherwise.
              */
             credential?: string;
-            /** @description Request header name. Required for `apiKey`; must be absent otherwise. */
+            /**
+             * @description Request header name. Required for `apiKey`; must be absent
+             *     otherwise. Reserved transport, framing, and forwarding headers
+             *     (`Host`, `Content-Length`, `Content-Type`, `Transfer-Encoding`,
+             *     `Connection`, `Upgrade`, `TE`, `Trailer`, `Proxy-Authorization`,
+             *     `Proxy-Authenticate`, `Forwarded`, `X-Forwarded-For`,
+             *     `X-Forwarded-Host`, `X-Forwarded-Proto`) are rejected with `400`.
+             */
             name?: string;
             /** @description Static header set. Required for `customHeaders`; must be absent otherwise. */
             headers?: components["schemas"]["CustomHeaderEntry"][];
@@ -732,6 +821,10 @@ export interface components {
             substitutions?: components["schemas"]["CredentialSubstitution"][];
         };
         CustomHeaderEntry: {
+            /**
+             * @description Request header name. Reserved transport, framing, and forwarding
+             *     headers (see `CredentialAuth.name`) are rejected with `400`.
+             */
             name: string;
             credential: string;
         };
@@ -784,8 +877,23 @@ export interface components {
                 "text/plain": string;
             };
         };
-        /** @description The request conflicts with the current Credential Vault revision. */
+        /**
+         * @description The request conflicts with the current Credential Vault state or
+         *     revision, or the endpoint is disabled in egress forward mode.
+         */
         Conflict: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "text/plain": string;
+            };
+        };
+        /**
+         * @description The requested egress rule count exceeds the sidecar limit configured via
+         *     `OPENSANDBOX_EGRESS_MAX_RULES`.
+         */
+        PayloadTooLarge: {
             headers: {
                 [name: string]: unknown;
             };
@@ -815,8 +923,34 @@ export interface components {
                 "text/plain": string;
             };
         };
+        /**
+         * @description Credential Vault writes require TLS or non-forwarded loopback transport
+         *     when `OPENSANDBOX_EGRESS_CREDENTIAL_VAULT_REQUIRE_TLS=true`.
+         */
+        UpgradeRequired: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "text/plain": string;
+            };
+        };
         /** @description The sidecar failed to apply or fetch policy state. */
         InternalServerError: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "text/plain": string;
+            };
+        };
+        /**
+         * @description The internal experimental revision runtime is unavailable, the mutation
+         *     outcome could not be confirmed, or sticky recovery is required. This
+         *     response does not prove that external effects were rolled back or that
+         *     packets are isolated. No policy epoch is exposed by this API.
+         */
+        ServiceUnavailable: {
             headers: {
                 [name: string]: unknown;
             };

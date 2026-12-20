@@ -63,8 +63,96 @@ paths:
                           target: pypi.org
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
+    post:
+      tags: [Policy]
+      summary: Replace egress policy
+      description: |
+        Replace the currently enforced egress policy in full.
+
+        - Sending an empty request body resets the policy to default deny-all
+          (`defaultAction: deny` with an empty `egress` rule list).
+        - Any `dropEstablished` query parameter is ignored by `POST /policy`
+          and `PUT /policy`.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NetworkPolicy'
+            examples:
+              deny-with-allowlist:
+                summary: Replace with deny-by-default allowlist
+                value:
+                  defaultAction: deny
+                  egress:
+                    - action: allow
+                      target: pypi.org
+      responses:
+        '200':
+          description: |
+            Policy replaced successfully. With the internal experimental revision
+            runtime enabled, success follows optional policy-file persistence,
+            nft application, exact receiver confirmation and local policy
+            publication.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyStatusResponse'
+              examples:
+                replaced:
+                  summary: Policy replaced
+                  value:
+                    status: ok
+                    mode: deny_all
+                    enforcementMode: dns
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    put:
+      tags: [Policy]
+      summary: Replace egress policy (idempotent alias)
+      description: |
+        Idempotent alias of `POST /policy`. Replaces the currently enforced
+        egress policy in full, or resets to default deny-all when the request
+        body is empty.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NetworkPolicy'
+      responses:
+        '200':
+          description: Policy replaced successfully.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyStatusResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
     patch:
       tags: [Policy]
       summary: Patch egress rules
@@ -139,21 +227,16 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
         '500':
           $ref: '#/components/responses/InternalServerError'
         '501':
           $ref: '#/components/responses/DropEstablishedNotImplemented'
         '503':
-          description: |
-            The internal experimental revision runtime is unavailable, the
-            mutation outcome could not be confirmed, or sticky recovery is
-            required. This response does not prove that external effects were
-            rolled back or that packets are isolated. No policy epoch is
-            exposed by this API.
-          content:
-            text/plain:
-              schema:
-                type: string
+          $ref: '#/components/responses/ServiceUnavailable'
     delete:
       tags: [Policy]
       summary: Delete egress rules
@@ -227,21 +310,14 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
         '501':
           $ref: '#/components/responses/DropEstablishedNotImplemented'
         '503':
-          description: |
-            The internal experimental revision runtime is unavailable, the
-            mutation outcome could not be confirmed, or sticky recovery is
-            required. This response does not prove that external effects were
-            rolled back or that packets are isolated. No policy epoch is
-            exposed by this API.
-          content:
-            text/plain:
-              schema:
-                type: string
+          $ref: '#/components/responses/ServiceUnavailable'
   /credential-vault:
     post:
       tags: [CredentialVault]
@@ -273,6 +349,10 @@ paths:
           $ref: '#/components/responses/Conflict'
         '412':
           $ref: '#/components/responses/PreconditionFailed'
+        '426':
+          $ref: '#/components/responses/UpgradeRequired'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
     get:
       tags: [CredentialVault]
       summary: Get sanitized Credential Vault state
@@ -287,9 +367,16 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
     patch:
       tags: [CredentialVault]
       summary: Atomically mutate sandbox-local credentials and bindings
+      description: |
+        Applies an atomic Credential Vault mutation (`delete`, then `replace`,
+        then `add`). When the experimental live revision runtime is enabled,
+        `expectedRevision` is required (`400` if omitted); stale revisions fail
+        with `409 Conflict` on the sidecar API.
       requestBody:
         required: true
         content:
@@ -313,6 +400,10 @@ paths:
           $ref: '#/components/responses/Conflict'
         '412':
           $ref: '#/components/responses/PreconditionFailed'
+        '426':
+          $ref: '#/components/responses/UpgradeRequired'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
     delete:
       tags: [CredentialVault]
       summary: Delete the sandbox-local Credential Vault
@@ -323,6 +414,14 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '426':
+          $ref: '#/components/responses/UpgradeRequired'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /credential-vault/credentials:
     get:
       tags: [CredentialVault]
@@ -338,6 +437,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
   /credential-vault/credentials/{credential_name}:
     get:
       tags: [CredentialVault]
@@ -359,6 +460,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
   /credential-vault/bindings:
     get:
       tags: [CredentialVault]
@@ -374,6 +477,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
   /credential-vault/bindings/{binding_name}:
     get:
       tags: [CredentialVault]
@@ -395,6 +500,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
 components:
   responses:
     BadRequest:
@@ -416,7 +523,17 @@ components:
           schema:
             type: string
     Conflict:
-      description: The request conflicts with the current Credential Vault revision.
+      description: |
+        The request conflicts with the current Credential Vault state or
+        revision, or the endpoint is disabled in egress forward mode.
+      content:
+        text/plain:
+          schema:
+            type: string
+    PayloadTooLarge:
+      description: |
+        The requested egress rule count exceeds the sidecar limit configured via
+        `OPENSANDBOX_EGRESS_MAX_RULES`.
       content:
         text/plain:
           schema:
@@ -436,8 +553,26 @@ components:
         text/plain:
           schema:
             type: string
+    UpgradeRequired:
+      description: |
+        Credential Vault writes require TLS or non-forwarded loopback transport
+        when `OPENSANDBOX_EGRESS_CREDENTIAL_VAULT_REQUIRE_TLS=true`.
+      content:
+        text/plain:
+          schema:
+            type: string
     InternalServerError:
       description: The sidecar failed to apply or fetch policy state.
+      content:
+        text/plain:
+          schema:
+            type: string
+    ServiceUnavailable:
+      description: |
+        The internal experimental revision runtime is unavailable, the mutation
+        outcome could not be confirmed, or sticky recovery is required. This
+        response does not prove that external effects were rolled back or that
+        packets are isolated. No policy epoch is exposed by this API.
       content:
         text/plain:
           schema:
@@ -476,8 +611,9 @@ components:
       type: object
       description: |
         Egress network policy matching the sidecar `/policy` request body.
-        If `defaultAction` is omitted, the sidecar defaults to "deny"; passing an empty
-        object or null results in allow-all behavior at startup.
+        If `defaultAction` is omitted, or if an empty object, empty body, or
+        `null` is supplied, the sidecar defaults to deny-all behavior
+        (`defaultAction: "deny"` with no egress rules).
       properties:
         defaultAction:
           type: string
@@ -552,7 +688,11 @@ components:
       properties:
         expectedRevision:
           type: integer
-          description: Optional optimistic concurrency guard.
+          description: |
+            Optimistic concurrency guard against the current Credential Vault
+            revision (mismatch fails with `409` on the sidecar API). Optional in
+            standard mode; required (`400` if omitted) when the experimental
+            live revision runtime is enabled.
         credentials:
           $ref: '#/components/schemas/CredentialMutationSet'
         bindings:
@@ -658,6 +798,8 @@ components:
       properties:
         name:
           type: string
+          minLength: 1
+          description: Non-blank credential name; must not contain control characters or `/`.
         source:
           $ref: '#/components/schemas/CredentialSource'
       additionalProperties: false
@@ -673,8 +815,9 @@ components:
         - `exchange`: no local material. Egress resolves header sets per
           request from a header-resolver service addressed by `endpoint`.
           Supported endpoint forms are `unix:///absolute/path` (HTTP over a
-          Unix domain socket) and `https://host[:port]` (TLS); anything else
-          is rejected with 400.
+          Unix domain socket), `https://host[:port][/prefix]` (TLS), and
+          loopback-only `http://` (`localhost`, `127.0.0.1`, or `[::1]`);
+          anything else is rejected with 400.
 
         Fields of the other kind must be absent; for example `value` together
         with `type: exchange` is rejected with 400.
@@ -700,6 +843,8 @@ components:
       properties:
         name:
           type: string
+          minLength: 1
+          description: Non-blank binding name; must not contain control characters or `/`.
         match:
           $ref: '#/components/schemas/CredentialMatch'
         auth:
@@ -769,7 +914,13 @@ components:
         name:
           type: string
           pattern: '^[A-Za-z0-9!#$%&''*+\-.^_`|~]+$'
-          description: Request header name. Required for `apiKey`; must be absent otherwise.
+          description: |
+            Request header name. Required for `apiKey`; must be absent
+            otherwise. Reserved transport, framing, and forwarding headers
+            (`Host`, `Content-Length`, `Content-Type`, `Transfer-Encoding`,
+            `Connection`, `Upgrade`, `TE`, `Trailer`, `Proxy-Authorization`,
+            `Proxy-Authenticate`, `Forwarded`, `X-Forwarded-For`,
+            `X-Forwarded-Host`, `X-Forwarded-Proto`) are rejected with `400`.
         headers:
           type: array
           minItems: 1
@@ -795,6 +946,9 @@ components:
         name:
           type: string
           pattern: '^[A-Za-z0-9!#$%&''*+\-.^_`|~]+$'
+          description: |
+            Request header name. Reserved transport, framing, and forwarding
+            headers (see `CredentialAuth.name`) are rejected with `400`.
         credential:
           type: string
       additionalProperties: false

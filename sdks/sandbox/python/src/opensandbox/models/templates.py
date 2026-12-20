@@ -170,7 +170,7 @@ class TemplateInfo(BaseModel):
     """
 
     template_id: str = Field(
-        description="Server-generated template ID ('tpl_<uuid>').",
+        description="Server-generated template ID ('tpl-<uuid>').",
         alias="templateId",
     )
     image: str = Field(description="Source OCI image reference.")

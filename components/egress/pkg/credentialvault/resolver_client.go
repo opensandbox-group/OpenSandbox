@@ -33,6 +33,7 @@ import (
 
 	"golang.org/x/net/http/httpguts"
 
+	"github.com/alibaba/opensandbox/egress/pkg/config"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 )
 
@@ -48,6 +49,11 @@ const (
 	maxResolverRedactionCount = 64
 	// Caps the HTTP response header block itself, not the JSON body.
 	maxResolverResponseHeaderBytes = 8 << 10
+
+	// TCP/HTTPS connection pool bounds per cached resolver endpoint.
+	maxResolverIdleConns    = 64
+	resolverIdleConnTimeout = 90 * time.Second
+	resolverTCPKeepAlive    = 30 * time.Second
 )
 
 // ResolverErrorKind classifies a failed resolve; all kinds are per-request
@@ -55,12 +61,13 @@ const (
 type ResolverErrorKind string
 
 const (
-	ResolverInvalidRequest  ResolverErrorKind = "invalid_request"
-	ResolverUnavailable     ResolverErrorKind = "unavailable"
-	ResolverTimeout         ResolverErrorKind = "timeout"
-	ResolverRejected        ResolverErrorKind = "rejected"         // non-200
-	ResolverInvalidResponse ResolverErrorKind = "invalid_response" // 200, bad envelope
-	ResolverDenied          ResolverErrorKind = "denied"           // D14/R14
+	ResolverInvalidRequest     ResolverErrorKind = "invalid_request"
+	ResolverUnavailable        ResolverErrorKind = "unavailable"
+	ResolverTimeout            ResolverErrorKind = "timeout"
+	ResolverRejected           ResolverErrorKind = "rejected"             // non-200 (except 401)
+	ResolverCallerAuthRejected ResolverErrorKind = "caller_auth_rejected" // 401 caller auth rejected
+	ResolverInvalidResponse    ResolverErrorKind = "invalid_response"     // 200, bad envelope
+	ResolverDenied             ResolverErrorKind = "denied"               // D14/R14
 )
 
 // ResolverError is the typed failure of one resolve call.
@@ -134,8 +141,8 @@ type ResolverDecision struct {
 
 // ResolverClientOptions constructs one client.
 type ResolverClientOptions struct {
-	// Endpoint is "uds:///absolute/socket/path", "unix://..." (alias), or
-	// "https://host[:port][/prefix]".
+	// Endpoint is "uds:///absolute/socket/path", "unix://..." (alias),
+	// "https://host[:port][/prefix]", or loopback "http://host[:port][/prefix]".
 	Endpoint string
 	// Timeout bounds every resolve call; 0 selects the default.
 	Timeout time.Duration
@@ -144,6 +151,10 @@ type ResolverClientOptions struct {
 	// TLSClientConfig overrides HTTPS TLS (test/deployment seam); nil keeps
 	// system verification.
 	TLSClientConfig *tls.Config
+	// CredentialProvider supplies the ES512 caller credential on TCP dials.
+	// Nil selects the process-wide lazy signer provider at dial time; unused
+	// for unix:// sockets.
+	CredentialProvider CredentialProvider
 }
 
 // NewResolverClient validates the endpoint; no connection is dialed.
@@ -186,46 +197,70 @@ func NewResolverClient(options ResolverClientOptions) (ResolverClient, error) {
 				return dialer.DialContext(ctx, "unix", socketPath)
 			},
 		}
+		client.closeAfterRequest = true
 		client.requestURL = (&url.URL{Scheme: "http", Host: "localhost", Path: parsed.resolvePath}).String()
 	} else {
 		if parsed.authority == "" {
-			return nil, resolverErrorf(ResolverInvalidRequest, "missing_https_origin")
+			return nil, resolverErrorf(ResolverInvalidRequest, "missing_tcp_origin")
 		}
+		audience, audErr := CanonicalResolverAudience(options.Endpoint)
+		if audErr != nil {
+			return nil, resolverErrorf(ResolverInvalidRequest, "invalid_tcp_audience")
+		}
+		maxIdle := min(options.MaxConcurrency, maxResolverIdleConns)
+		dialer := &net.Dialer{KeepAlive: resolverTCPKeepAlive}
 		// Proxy stays nil: resolver dials never traverse an outbound proxy.
 		transport = &http.Transport{
-			DisableKeepAlives:      true,
+			DialContext:            dialer.DialContext,
 			ForceAttemptHTTP2:      false,
+			MaxIdleConns:           maxIdle,
+			MaxIdleConnsPerHost:    maxIdle,
+			IdleConnTimeout:        resolverIdleConnTimeout,
 			MaxResponseHeaderBytes: maxResolverResponseHeaderBytes,
-			TLSClientConfig:        options.TLSClientConfig,
 		}
-		client.requestURL = (&url.URL{Scheme: "https", Host: parsed.authority, Path: parsed.resolvePath}).String()
+		if parsed.scheme == "https" {
+			transport.TLSClientConfig = options.TLSClientConfig
+		}
+		client.requestURL = (&url.URL{Scheme: parsed.scheme, Host: parsed.authority, Path: parsed.resolvePath}).String()
 		client.hostHeader = parsed.authority
+		client.audience = audience
+		if options.CredentialProvider != nil {
+			client.credProvider = options.CredentialProvider
+		} else {
+			client.credProvider = defaultResolverCredentialProvider()
+		}
 	}
 	httpClient.Transport = transport
 	client.http = httpClient
+	client.transport = transport
 	return client, nil
 }
 
 type parsedResolverEndpoint struct {
 	network     string // "unix" or "tcp"
+	scheme      string // "https" or "http" (tcp only)
 	socketPath  string // unix only
-	authority   string // https host[:port] as configured
+	authority   string // tcp host[:port] as configured
 	resolvePath string // request target: prefix + "/resolve"
 }
 
-// parseResolverEndpoint derives the D15 framing: https targets are
+// parseResolverEndpoint derives the D15 framing: tcp targets are
 // prefix + "/resolve"; unix endpoints carry no prefix.
 func parseResolverEndpoint(endpoint string) (*parsedResolverEndpoint, error) {
-	raw, err := url.Parse(strings.TrimSpace(endpoint))
+	trimmed := strings.TrimSpace(endpoint)
+	if strings.ContainsAny(trimmed, "?#") {
+		return nil, resolverErrorf(ResolverInvalidRequest, "endpoint_rejects_query_or_fragment")
+	}
+	raw, err := url.Parse(trimmed)
 	if err != nil {
 		return nil, fmt.Errorf("invalid resolver endpoint %q: %w", endpoint, err)
 	}
 	switch strings.ToLower(raw.Scheme) {
 	case "uds", "unix":
-		if raw.Host != "" {
+		if raw.Host != "" || raw.User != nil || raw.RawQuery != "" || raw.ForceQuery || raw.Fragment != "" {
 			return nil, resolverErrorf(ResolverInvalidRequest, "uds_endpoint_requires_empty_authority")
 		}
-		if !filepath.IsAbs(raw.Path) {
+		if !filepath.IsAbs(raw.Path) || raw.Path == "/" {
 			return nil, resolverErrorf(ResolverInvalidRequest, "uds_endpoint_requires_absolute_path")
 		}
 		return &parsedResolverEndpoint{
@@ -233,12 +268,19 @@ func parseResolverEndpoint(endpoint string) (*parsedResolverEndpoint, error) {
 			socketPath:  filepath.Clean(raw.Path),
 			resolvePath: "/resolve",
 		}, nil
-	case "https":
-		if raw.Host == "" {
+	case "https", "http":
+		scheme := strings.ToLower(raw.Scheme)
+		if raw.Host == "" || raw.Hostname() == "" {
 			return nil, resolverErrorf(ResolverInvalidRequest, "https_endpoint_requires_authority")
 		}
-		if raw.RawQuery != "" || raw.Fragment != "" || raw.User != nil {
+		if scheme == "http" && !isLoopbackHost(raw.Hostname()) {
+			return nil, resolverErrorf(ResolverInvalidRequest, "http_endpoint_requires_loopback")
+		}
+		if raw.RawQuery != "" || raw.ForceQuery || raw.Fragment != "" || raw.User != nil {
 			return nil, resolverErrorf(ResolverInvalidRequest, "https_endpoint_rejects_query_fragment_userinfo")
+		}
+		if strings.Contains(strings.ToLower(raw.EscapedPath()), "%2f") {
+			return nil, resolverErrorf(ResolverInvalidRequest, "https_endpoint_prefix_rejects_encoded_slash")
 		}
 		prefix := raw.Path
 		if prefix == "/" {
@@ -249,6 +291,7 @@ func parseResolverEndpoint(endpoint string) (*parsedResolverEndpoint, error) {
 		}
 		return &parsedResolverEndpoint{
 			network:     "tcp",
+			scheme:      scheme,
 			authority:   raw.Host,
 			resolvePath: prefix + "/resolve",
 		}, nil
@@ -260,7 +303,7 @@ func parseResolverEndpoint(endpoint string) (*parsedResolverEndpoint, error) {
 // ResolverTimeoutFromEnv reads the timeout env (seconds); bad values keep
 // the default.
 func ResolverTimeoutFromEnv() time.Duration {
-	seconds := constants.EnvIntRange(
+	seconds := config.EnvIntRange(
 		constants.EnvCredentialResolverTimeout,
 		constants.DefaultCredentialResolverTimeoutSeconds,
 		1, 120,
@@ -271,7 +314,7 @@ func ResolverTimeoutFromEnv() time.Duration {
 // ResolverMaxConcurrencyFromEnv reads the concurrency env; bad values keep
 // the default.
 func ResolverMaxConcurrencyFromEnv() int {
-	return constants.EnvIntRange(
+	return config.EnvIntRange(
 		constants.EnvCredentialResolverMaxConcurrency,
 		constants.DefaultCredentialResolverMaxConcurrency,
 		1, 1024,
@@ -284,13 +327,23 @@ func NewResolverClientFromEnv(endpoint string) (ResolverClient, error) {
 	return NewResolverClient(ResolverClientOptions{Endpoint: endpoint})
 }
 
-// resolverClient is the UDS/HTTPS transport; construct via NewResolverClient.
+// resolverClient is the UDS/TCP transport; construct via NewResolverClient.
 type resolverClient struct {
-	http        *http.Client
-	requestURL  string
-	hostHeader  string // https: endpoint authority; empty for unix (localhost)
-	timeout     time.Duration
-	concurrency chan struct{}
+	http              *http.Client
+	transport         *http.Transport
+	requestURL        string
+	hostHeader        string // tcp: endpoint authority; empty for unix (localhost)
+	audience          string // tcp: canonical aud claim; empty for unix
+	credProvider      CredentialProvider
+	timeout           time.Duration
+	concurrency       chan struct{}
+	closeAfterRequest bool
+}
+
+func (c *resolverClient) CloseIdleConnections() {
+	if c.transport != nil {
+		c.transport.CloseIdleConnections()
+	}
 }
 
 var _ ResolverClient = (*resolverClient)(nil)
@@ -325,7 +378,16 @@ func (c *resolverClient) Resolve(ctx context.Context, input ResolveInput) (*Reso
 		// D15: Host is the endpoint authority (localhost over unix).
 		request.Host = c.hostHeader
 	}
-	request.Close = true
+	if c.credProvider != nil {
+		token, credErr := c.credProvider.Credential(input.Subject, c.audience)
+		if credErr != nil {
+			return nil, &ResolverError{Kind: ResolverUnavailable, Reason: "caller_credential_unavailable", err: credErr}
+		}
+		request.Header.Set(EgressCredentialHeader, token)
+	}
+	if c.closeAfterRequest {
+		request.Close = true
+	}
 
 	response, err := c.http.Do(request)
 	if err != nil {
@@ -339,9 +401,13 @@ func (c *resolverClient) Resolve(ctx context.Context, input ResolveInput) (*Reso
 	if response.StatusCode != http.StatusOK {
 		// Drain a little so the peer cannot stream unbounded bytes.
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxResolverResponseHeaderBytes))
+		if response.StatusCode == http.StatusUnauthorized {
+			return nil, &ResolverError{Kind: ResolverCallerAuthRejected, Status: response.StatusCode}
+		}
 		return nil, &ResolverError{Kind: ResolverRejected, Status: response.StatusCode}
 	}
 	if mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type")); err != nil || mediaType != "application/json" {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxResolverResponseHeaderBytes))
 		return nil, resolverErrorf(ResolverInvalidResponse, "content_type_not_json")
 	}
 

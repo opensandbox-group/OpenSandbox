@@ -32,6 +32,7 @@ import (
 
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/collector"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/profile"
+	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/runner"
 )
 
 // workerTarget holds the flags that point a worker command at the in-cluster server.
@@ -45,7 +46,7 @@ type workerTarget struct {
 func addWorkerTargetFlags(cmd *cobra.Command) *workerTarget {
 	var t workerTarget
 	cmd.Flags().StringVar(&t.ProfilePath, "profile", "", defaultProfileUsage)
-	cmd.Flags().StringVar(&t.Server, "server", "", "In-cluster opensandbox-server host:port (defaults to opensandbox-server.<systemNamespace>.svc:80)")
+	cmd.Flags().StringVar(&t.Server, "server", "", "In-cluster opensandbox-server host:port (defaults to opensandbox-server.<systemNamespace>.svc.cluster.local:80)")
 	cmd.Flags().StringVar(&t.APIKey, "api-key", "", "OpenSandbox API key")
 	cmd.Flags().StringVar(&t.APIKeyFile, "api-key-file", "", "Path to file containing OpenSandbox API key (preferred over --api-key)")
 	return &t
@@ -107,6 +108,7 @@ JSON on stdout) so callers can sequence them explicitly.`,
 		a.newWorkerTemplateCmd(),
 		a.newWorkerCacheCmd(),
 		a.newWorkerNodeCmd(),
+		a.newWorkerEgressEchoCmd(),
 		a.newWorkerRolloutCmd(),
 		a.newWorkerRegistryGCCmd(),
 		a.newWorkerLeakAuditCmd(),
@@ -138,13 +140,14 @@ func (a *App) newWorkerRunCmd() *cobra.Command {
 	cmd.Flags().StringVar(&opts.ProfilePath, "profile", "", defaultProfileUsage)
 	cmd.Flags().StringVar(&opts.SuitesFlag, "suite", "all", "Comma-separated suite names or 'all'")
 	cmd.Flags().StringVar(&opts.OutputDir, "output", "/tmp/run-bundle", "Output directory inside Runner Pod")
-	cmd.Flags().StringVar(&opts.ServerDomain, "server", "", "In-cluster opensandbox-server host:port (defaults to opensandbox-server.<systemNamespace>.svc:80)")
+	cmd.Flags().StringVar(&opts.ServerDomain, "server", "", "In-cluster opensandbox-server host:port (defaults to opensandbox-server.<systemNamespace>.svc.cluster.local:80)")
 	cmd.Flags().StringVar(&opts.APIKey, "api-key", "", "OpenSandbox API key")
 	cmd.Flags().StringVar(&opts.APIKeyFile, "api-key-file", "", "Path to file containing OpenSandbox API key (preferred over --api-key)")
 	cmd.Flags().StringVar(&opts.RunID, "run-id", "", "Benchmark run identifier")
 	cmd.Flags().IntVar(&opts.Cycles, "cycles", 1, "Number of consecutive benchmark cycles to execute")
 	cmd.Flags().IntVar(&opts.Warmup, "warmup", 2, "Unmeasured warmup sandbox creations per suite (0 disables warmup)")
 	cmd.Flags().StringVar(&opts.TemplateID, "template-id", "", "Use this server-catalog template ID as-is; the worker will not create templates")
+	cmd.Flags().StringVar(&opts.EgressEchoHost, "egress-echo-host", "", "In-cluster Service DNS host (port 80) for egress-scale dataplane verification")
 	cmd.Flags().BoolVar(&opts.NoLeakAudit, "no-leak-audit", false, "Skip the post-run leak audit (run 'worker leak-audit' around several runs instead)")
 	cmd.Flags().DurationVar(&opts.LeakAuditGrace, "leak-audit-grace", collector.DefaultLeakAuditGracePeriod, "Grace period to wait for async CR finalizer cleanup during LeakAudit")
 	cmd.Flags().DurationVar(&opts.InterSuiteCooldown, "inter-suite-cooldown", defaultInterSuiteCooldown, "Cooldown duration after pool replenishment between consecutive suites (0 disables cooldown)")
@@ -408,6 +411,117 @@ func (a *App) newWorkerNodeCmd() *cobra.Command {
 	return cmd
 }
 
+func (a *App) newWorkerEgressEchoCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "egress-echo",
+		Short: "Provision or clean up the ClusterIP echo Service targeting a Runner Pod for egress-scale dataplane checks (JSON)",
+	}
+
+	resolvePod := func(explicit string) (string, error) {
+		p := strings.TrimSpace(explicit)
+		if p == "" {
+			p = strings.TrimSpace(os.Getenv("HOSTNAME"))
+		}
+		if p == "" {
+			return "", fmt.Errorf("--pod is required when HOSTNAME is empty")
+		}
+		return p, nil
+	}
+
+	ensureCmd := &cobra.Command{
+		Use:   "ensure",
+		Short: "Ensure the Runner Pod selector label and ClusterIP echo Service exist and match --port (JSON)",
+	}
+	var ensureProfile, ensurePod string
+	var ensurePort int
+	ensureCmd.Flags().StringVar(&ensureProfile, "profile", "", defaultProfileUsage)
+	ensureCmd.Flags().StringVar(&ensurePod, "pod", "", "Target Runner Pod name in environment.benchNamespace (defaults to $HOSTNAME)")
+	ensureCmd.Flags().IntVar(&ensurePort, "port", 0, "Target echo HTTP port inside the Runner Pod (defaults to suites.egressScale.echoListenPort or 18088)")
+	addJSONOnlyFlag(ensureCmd)
+	ensureCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		if ensurePort < 0 || ensurePort > 65535 {
+			return fmt.Errorf("--port must be in [0, 65535], got %d", ensurePort)
+		}
+		prof, err := profile.Load(ensureProfile)
+		if err != nil {
+			return err
+		}
+		podName, err := resolvePod(ensurePod)
+		if err != nil {
+			return err
+		}
+		effectivePort := ensurePort
+		if effectivePort == 0 && prof.Suites.EgressScale != nil && prof.Suites.EgressScale.EchoListenPort > 0 {
+			effectivePort = prof.Suites.EgressScale.EchoListenPort
+		}
+		if effectivePort == 0 {
+			effectivePort = 18088
+		}
+		clients, cfg, err := a.workerClients(prof)
+		if err != nil {
+			return err
+		}
+		svcName, host, err := runner.EnsureEgressEchoServiceWithClient(cmd.Context(), clients.Clientset, cfg.BenchNamespace, podName, effectivePort, a.Logger)
+		if err != nil {
+			return err
+		}
+		return writeJSON(cmd.OutOrStdout(), struct {
+			Namespace  string `json:"namespace"`
+			Pod        string `json:"pod"`
+			Service    string `json:"service"`
+			Host       string `json:"host"`
+			TargetPort int    `json:"target_port"`
+		}{
+			Namespace:  cfg.BenchNamespace,
+			Pod:        podName,
+			Service:    svcName,
+			Host:       host,
+			TargetPort: effectivePort,
+		})
+	}
+
+	deleteCmd := &cobra.Command{
+		Use:   "delete",
+		Short: "Delete the ClusterIP echo Service for --pod (idempotent on NotFound) (JSON)",
+	}
+	var deleteProfile, deletePod string
+	deleteCmd.Flags().StringVar(&deleteProfile, "profile", "", defaultProfileUsage)
+	deleteCmd.Flags().StringVar(&deletePod, "pod", "", "Target Runner Pod name in environment.benchNamespace (defaults to $HOSTNAME)")
+	addJSONOnlyFlag(deleteCmd)
+	deleteCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		prof, err := profile.Load(deleteProfile)
+		if err != nil {
+			return err
+		}
+		podName, err := resolvePod(deletePod)
+		if err != nil {
+			return err
+		}
+		clients, cfg, err := a.workerClients(prof)
+		if err != nil {
+			return err
+		}
+		svcName, deleted, err := runner.DeleteEgressEchoServiceWithClient(cmd.Context(), clients.Clientset, cfg.BenchNamespace, podName)
+		if err != nil {
+			return err
+		}
+		return writeJSON(cmd.OutOrStdout(), struct {
+			Namespace string `json:"namespace"`
+			Pod       string `json:"pod"`
+			Service   string `json:"service"`
+			Deleted   bool   `json:"deleted"`
+		}{
+			Namespace: cfg.BenchNamespace,
+			Pod:       podName,
+			Service:   svcName,
+			Deleted:   deleted,
+		})
+	}
+
+	cmd.AddCommand(ensureCmd, deleteCmd)
+	return cmd
+}
+
 type workerRolloutResult struct {
 	*collector.RolloutTriggerResult
 	Error string `json:"error,omitempty"`
@@ -426,13 +540,17 @@ Exits 2 when the rollout stalls, times out, or trips the pending-pod storm circu
 	}
 
 	execRollout := func(cmd *cobra.Command, profilePath, scenario string, opts collector.RolloutTriggerOptions) error {
-		if opts.Timeout <= 0 {
+		if scenario == collector.RolloutScenarioPoolBlocked {
+			if opts.BlockedObserve <= 30*time.Second {
+				return fmt.Errorf("--observe must be > 30s (exceeding poolUnschedulableWindow), got %s", opts.BlockedObserve)
+			}
+		} else if opts.Timeout <= 0 {
 			return fmt.Errorf("--timeout must be > 0, got %s", opts.Timeout)
 		}
 		if opts.PollInterval <= 0 {
 			return fmt.Errorf("--poll-interval must be > 0, got %s", opts.PollInterval)
 		}
-		if scenario == collector.RolloutScenarioMultiFastlet && opts.ColocationHold <= 0 {
+		if (scenario == collector.RolloutScenarioMultiFastlet || scenario == collector.RolloutScenarioNodeDrain) && opts.ColocationHold <= 0 {
 			return fmt.Errorf("--hold must be > 0, got %s", opts.ColocationHold)
 		}
 		prof, err := profile.Load(profilePath)
@@ -445,6 +563,9 @@ Exits 2 when the rollout stalls, times out, or trips the pending-pod storm circu
 			}
 			if opts.DaemonSetName == "" {
 				opts.DaemonSetName = prof.Suites.RolloutDisruption.DaemonSetName
+			}
+			if opts.DeploymentName == "" {
+				opts.DeploymentName = prof.Suites.RolloutDisruption.ControllerDeploymentName
 			}
 		}
 		clients, cfg, err := a.workerClients(prof)
@@ -476,20 +597,27 @@ Exits 2 when the rollout stalls, times out, or trips the pending-pod storm circu
 	// pool subcommand
 	poolCmd := &cobra.Command{
 		Use:   "pool",
-		Short: "Trigger a SandboxPool fastletTemplate rollout with surge-pod storm abort and automatic rollback (JSON)",
+		Short: "Trigger a SandboxPool fastletTemplate rollout (in-place by default, or surge with --relax-anti-affinity) (JSON)",
 	}
 	var poolProfile, poolName string
 	var poolTimeout, poolPoll time.Duration
+	var poolRelaxAA bool
 	poolCmd.Flags().StringVar(&poolProfile, "profile", "", defaultProfileUsage)
 	poolCmd.Flags().StringVar(&poolName, "pool", "", "Target SandboxPool name (defaults to profile or first non-temp pool)")
+	poolCmd.Flags().BoolVar(&poolRelaxAA, "relax-anti-affinity", false, "Relax podAntiAffinity during rollout to allow same-node surge pods (false = in-place rollout with podAntiAffinity intact)")
 	poolCmd.Flags().DurationVar(&poolTimeout, "timeout", 3*time.Minute, "Max wait for replacement Fastlet Pods to become Ready")
 	poolCmd.Flags().DurationVar(&poolPoll, "poll-interval", time.Second, "Poll cadence while waiting for rollout completion")
 	addJSONOnlyFlag(poolCmd)
 	poolCmd.RunE = func(cmd *cobra.Command, _ []string) error {
-		return execRollout(cmd, poolProfile, collector.RolloutScenarioPool, collector.RolloutTriggerOptions{
-			PoolName:     poolName,
-			Timeout:      poolTimeout,
-			PollInterval: poolPoll,
+		scenario := collector.RolloutScenarioPoolInPlace
+		if poolRelaxAA {
+			scenario = collector.RolloutScenarioPool
+		}
+		return execRollout(cmd, poolProfile, scenario, collector.RolloutTriggerOptions{
+			PoolName:          poolName,
+			Timeout:           poolTimeout,
+			PollInterval:      poolPoll,
+			RelaxAntiAffinity: poolRelaxAA,
 		})
 	}
 
@@ -537,7 +665,73 @@ Exits 2 when the rollout stalls, times out, or trips the pending-pod storm circu
 		})
 	}
 
-	cmd.AddCommand(poolCmd, dsCmd, colocCmd)
+	// controller subcommand
+	ctrlCmd := &cobra.Command{
+		Use:   "controller",
+		Short: "Roll only the fast-sandbox-controller Deployment (without touching SandboxPool) and verify Fastlet Pods stay unchanged (JSON)",
+	}
+	var ctrlProfile, ctrlDeploy, ctrlPool string
+	var ctrlTimeout, ctrlPoll time.Duration
+	ctrlCmd.Flags().StringVar(&ctrlProfile, "profile", "", defaultProfileUsage)
+	ctrlCmd.Flags().StringVar(&ctrlDeploy, "deployment", "", "Target controller Deployment name (defaults to profile or fast-sandbox-controller)")
+	ctrlCmd.Flags().StringVar(&ctrlPool, "pool", "", "SandboxPool to watch for unexpected Fastlet churn (defaults to profile or first non-temp pool)")
+	ctrlCmd.Flags().DurationVar(&ctrlTimeout, "timeout", 3*time.Minute, "Max wait for controller Deployment rollout completion")
+	ctrlCmd.Flags().DurationVar(&ctrlPoll, "poll-interval", time.Second, "Poll cadence while waiting for controller rollout")
+	addJSONOnlyFlag(ctrlCmd)
+	ctrlCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		return execRollout(cmd, ctrlProfile, collector.RolloutScenarioController, collector.RolloutTriggerOptions{
+			DeploymentName: ctrlDeploy,
+			PoolName:       ctrlPool,
+			Timeout:        ctrlTimeout,
+			PollInterval:   ctrlPoll,
+		})
+	}
+
+	// pool-blocked subcommand
+	blockedCmd := &cobra.Command{
+		Use:   "pool-blocked",
+		Short: "Stamp SandboxPool fastletTemplate with podAntiAffinity intact, observe Blocked/draining state, and roll back cleanly (JSON)",
+	}
+	var blockedProfile, blockedPool string
+	var blockedObserve, blockedPoll time.Duration
+	blockedCmd.Flags().StringVar(&blockedProfile, "profile", "", defaultProfileUsage)
+	blockedCmd.Flags().StringVar(&blockedPool, "pool", "", "Target SandboxPool name (defaults to profile or first non-temp pool)")
+	blockedCmd.Flags().DurationVar(&blockedObserve, "observe", 45*time.Second, "Observation window before rolling back (must exceed 30s poolUnschedulableWindow)")
+	blockedCmd.Flags().DurationVar(&blockedPoll, "poll-interval", time.Second, "Poll cadence while observing upgrade phase")
+	addJSONOnlyFlag(blockedCmd)
+	blockedCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		return execRollout(cmd, blockedProfile, collector.RolloutScenarioPoolBlocked, collector.RolloutTriggerOptions{
+			PoolName:       blockedPool,
+			BlockedObserve: blockedObserve,
+			PollInterval:   blockedPoll,
+		})
+	}
+
+	// node-drain subcommand
+	drainCmd := &cobra.Command{
+		Use:   "node-drain",
+		Short: "Cordon a Firecracker node, gracefully evict its Fastlet Pod (SIGTERM), hold, uncordon, and wait for Fastlet restore (JSON)",
+	}
+	var drainProfile, drainPool, drainNode string
+	var drainHold, drainTimeout, drainPoll time.Duration
+	drainCmd.Flags().StringVar(&drainProfile, "profile", "", defaultProfileUsage)
+	drainCmd.Flags().StringVar(&drainPool, "pool", "", "Target SandboxPool name (defaults to profile or first non-temp pool)")
+	drainCmd.Flags().StringVar(&drainNode, "node", "", "Explicit Firecracker node to cordon/drain (defaults to first Ready Fastlet node)")
+	drainCmd.Flags().DurationVar(&drainHold, "hold", 10*time.Second, "Duration to keep the node cordoned and drained before uncordoning")
+	drainCmd.Flags().DurationVar(&drainTimeout, "timeout", 3*time.Minute, "Max wait for graceful Fastlet eviction and restore")
+	drainCmd.Flags().DurationVar(&drainPoll, "poll-interval", time.Second, "Poll cadence while waiting for eviction and restore")
+	addJSONOnlyFlag(drainCmd)
+	drainCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		return execRollout(cmd, drainProfile, collector.RolloutScenarioNodeDrain, collector.RolloutTriggerOptions{
+			PoolName:       drainPool,
+			NodeName:       drainNode,
+			ColocationHold: drainHold,
+			Timeout:        drainTimeout,
+			PollInterval:   drainPoll,
+		})
+	}
+
+	cmd.AddCommand(ctrlCmd, poolCmd, blockedCmd, dsCmd, colocCmd, drainCmd)
 	return cmd
 }
 

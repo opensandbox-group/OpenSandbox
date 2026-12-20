@@ -13,7 +13,11 @@
 // limitations under the License.
 
 import type { ExecdClient, ExecdPaths } from "@alibaba-group/opensandbox/internal";
-import { inferExecutionExitCode } from "@alibaba-group/opensandbox/internal";
+import {
+  inferExecutionExitCode,
+  parseJsonEventStream,
+  throwOnOpenApiFetchError,
+} from "@alibaba-group/opensandbox/internal";
 import type { ServerStreamEvent } from "@alibaba-group/opensandbox";
 import type { Execution, ExecutionHandlers } from "@alibaba-group/opensandbox";
 import {
@@ -23,8 +27,6 @@ import {
 
 import type { Codes } from "../services/codes.js";
 import type { CodeContext, SupportedLanguage } from "../models.js";
-import { throwOnOpenApiFetchError } from "./openapiError.js";
-import { parseJsonEventStream } from "./sse.js";
 
 type ApiCreateContextRequest =
   ExecdPaths["/code/context"]["post"]["requestBody"]["content"]["application/json"];
@@ -149,13 +151,12 @@ export class CodesAdapter implements Codes {
   async *runStream(req: ApiRunCodeRequest, signal?: AbortSignal): AsyncIterable<ServerStreamEvent> {
     const url = joinUrl(this.opts.baseUrl, "/code");
     const body = JSON.stringify(req);
+    const headers = new Headers(this.opts.headers);
+    headers.set("accept", "text/event-stream");
+    headers.set("content-type", "application/json");
     const res = await this.fetch(url, {
       method: "POST",
-      headers: {
-        "accept": "text/event-stream",
-        "content-type": "application/json",
-        ...(this.opts.headers ?? {}),
-      },
+      headers,
       body,
       signal,
     });

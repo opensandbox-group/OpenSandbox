@@ -21,10 +21,19 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 const LICENSE_OWNER = "The OpenSandbox Authors";
-const LICENSE_MARKER_REGEX = new RegExp(`Copyright [0-9]{4} ${LICENSE_OWNER}`);
+const DEFAULT_LICENSE_YEAR = "2026";
+const LICENSE_MARKER_REGEX = new RegExp(`Copyright ([0-9]{4}) ${LICENSE_OWNER}`);
 
-function buildLicenseText() {
-  const year = new Date().getFullYear();
+function readExistingLicenseYear(filePath) {
+  if (!existsSync(filePath)) {
+    return DEFAULT_LICENSE_YEAR;
+  }
+  const head = readFileSync(filePath, "utf8").split("\n").slice(0, 40).join("\n");
+  const match = head.match(LICENSE_MARKER_REGEX);
+  return match?.[1] ?? DEFAULT_LICENSE_YEAR;
+}
+
+function buildLicenseText(year = DEFAULT_LICENSE_YEAR) {
   return `Copyright ${year} ${LICENSE_OWNER}
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -47,13 +56,13 @@ function asLineCommentHeader(text) {
     .join("\n");
 }
 
-function ensureLicenseHeader(filePath) {
+function ensureLicenseHeader(filePath, year = DEFAULT_LICENSE_YEAR) {
   const body = readFileSync(filePath, "utf8");
   const head = body.split("\n").slice(0, 40).join("\n");
   if (LICENSE_MARKER_REGEX.test(head)) {
     return;
   }
-  const header = asLineCommentHeader(buildLicenseText());
+  const header = asLineCommentHeader(buildLicenseText(year));
   writeFileSync(filePath, `${header}\n\n${body}`, "utf8");
 }
 
@@ -106,9 +115,16 @@ console.log("🚀 OpenSandbox TypeScript SDK API Generator");
 console.log(`- repoRoot: ${repoRoot}`);
 console.log(`- outDir:   ${outDir}`);
 
+const existingYears = {
+  diagnostic: readExistingLicenseYear(outFiles.diagnostic),
+  execd: readExistingLicenseYear(outFiles.execd),
+  egress: readExistingLicenseYear(outFiles.egress),
+  lifecycle: readExistingLicenseYear(outFiles.lifecycle),
+};
+
 // Use pnpm as requested by the project rules.
 run("pnpm", ["exec", "openapi-typescript", specs.diagnostic, "-o", outFiles.diagnostic], packageRoot);
-ensureLicenseHeader(outFiles.diagnostic);
+ensureLicenseHeader(outFiles.diagnostic, existingYears.diagnostic);
 run("pnpm", ["exec", "openapi-typescript", specs.execd, "-o", outFiles.execd], packageRoot);
 run("pnpm", ["exec", "openapi-typescript", specs.egress, "-o", outFiles.egress], packageRoot);
 run(
@@ -118,9 +134,9 @@ run(
 );
 
 // The generator may overwrite outputs; re-apply unified license headers after generation.
-ensureLicenseHeader(outFiles.execd);
-ensureLicenseHeader(outFiles.egress);
-ensureLicenseHeader(outFiles.lifecycle);
+ensureLicenseHeader(outFiles.execd, existingYears.execd);
+ensureLicenseHeader(outFiles.egress, existingYears.egress);
+ensureLicenseHeader(outFiles.lifecycle, existingYears.lifecycle);
 
 // Clarify that the generated session API in execd.ts is not the recommended entry point.
 const EXECD_SESSION_NOTE = `/**
@@ -155,9 +171,9 @@ function relaxDefaultedProperties(filePath) {
   const body = readFileSync(filePath, "utf8");
   const replacements = [
     // IdlePolicy.wakeOnAccess (spec: optional, default true).
-    [/^(\s*)wakeOnAccess: boolean;$/m, "$1wakeOnAccess?: boolean;"],
+    [/(IdlePolicy:\s*\{[\s\S]*?\n)(\s*)wakeOnAccess: boolean;(\n[\s\S]*?\n\s*\};)/m, "$1$2wakeOnAccess?: boolean;$3"],
     // ActivityProbe.timeoutSeconds (spec: optional, default 2).
-    [/^(\s*)timeoutSeconds: number;$/m, "$1timeoutSeconds?: number;"],
+    [/(ActivityProbe:\s*\{[\s\S]*?\n)(\s*)timeoutSeconds: number;(\n[\s\S]*?\n\s*\};)/m, "$1$2timeoutSeconds?: number;$3"],
   ];
   let updated = body;
   for (const [pattern, replacement] of replacements) {

@@ -14,6 +14,7 @@
 
 import inspect
 import logging
+from typing import Optional
 
 from fastapi import HTTPException
 
@@ -55,6 +56,14 @@ class CompositeSandboxService(SandboxService, ExtensionService):
     def set_tenant_provider(self, provider: object) -> None:
         self._kubernetes.set_tenant_provider(provider)
         self._fsb.set_tenant_provider(provider)
+
+    def set_jwks_invalidator(self, invalidator: Optional[object]) -> None:
+        self._kubernetes.set_jwks_invalidator(invalidator)
+
+    def get_egress_signing_jwk(
+        self, scope: str, sandbox_id: str, kid: str
+    ) -> Optional[dict]:
+        return self._kubernetes.get_egress_signing_jwk(scope, sandbox_id, kid)
 
     def close(self) -> None:
         self._fsb.close()
@@ -117,10 +126,15 @@ class CompositeSandboxService(SandboxService, ExtensionService):
     def resume_sandbox(self, sandbox_id: str) -> None:
         self._backend(sandbox_id).resume_sandbox(sandbox_id)
 
+    def resume_sandbox_with_timeout(self, sandbox_id: str, timeout: int) -> None:
+        self._backend(sandbox_id).resume_sandbox_with_timeout(sandbox_id, timeout)
+
     def renew_expiration(
-        self, sandbox_id: str, request: RenewSandboxExpirationRequest
+        self, sandbox_id: str, request: RenewSandboxExpirationRequest, *, extend_only: bool = False
     ) -> RenewSandboxExpirationResponse:
-        return self._backend(sandbox_id).renew_expiration(sandbox_id, request)
+        return self._backend(sandbox_id).renew_expiration(
+            sandbox_id, request, extend_only=extend_only
+        )
 
     def get_endpoint(
         self,

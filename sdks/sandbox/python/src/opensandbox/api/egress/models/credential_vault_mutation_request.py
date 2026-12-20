@@ -35,7 +35,10 @@ T = TypeVar("T", bound="CredentialVaultMutationRequest")
 class CredentialVaultMutationRequest:
     """
     Attributes:
-        expected_revision (int | Unset): Optional optimistic concurrency guard.
+        expected_revision (int | Unset): Optimistic concurrency guard against the current Credential Vault
+            revision (mismatch fails with `409` on the sidecar API). Optional in
+            standard mode; required (`400` if omitted) when the experimental
+            live revision runtime is enabled.
         credentials (CredentialMutationSet | Unset):
         bindings (CredentialBindingMutationSet | Unset):
     """

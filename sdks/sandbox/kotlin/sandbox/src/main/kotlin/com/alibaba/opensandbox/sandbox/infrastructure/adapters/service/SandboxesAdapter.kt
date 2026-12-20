@@ -31,6 +31,7 @@ import com.alibaba.opensandbox.sandbox.api.infrastructure.Success
 import com.alibaba.opensandbox.sandbox.api.models.CreateSandboxRequest
 import com.alibaba.opensandbox.sandbox.api.models.CreateSandboxResponse
 import com.alibaba.opensandbox.sandbox.api.models.Endpoint
+import com.alibaba.opensandbox.sandbox.api.models.ResumeSandboxRequest
 import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CreateTemplateRequest
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialProxyConfig
@@ -219,7 +220,7 @@ internal class SandboxesAdapter(
                 )
             val isPoolOnly = spec == null && snapshotId.isNullOrBlank() && !extensions["poolRef"].isNullOrBlank()
             val apiResponse =
-                if (isPoolOnly || (snapshotId != null && entrypoint == null)) {
+                if (isPoolOnly || (snapshotId != null && (entrypoint == null || createRequest.resourceLimits == null))) {
                     postCreateSandbox(
                         createRequest = createRequest,
                         omitNullWorkloadFields = isPoolOnly,
@@ -248,6 +249,9 @@ internal class SandboxesAdapter(
         val encoded = json.encodeToJsonElement(CreateSandboxRequest.serializer(), createRequest).jsonObject.toMutableMap()
         if (createRequest.entrypoint == null) {
             encoded.remove("entrypoint")
+        }
+        if (createRequest.resourceLimits == null) {
+            encoded.remove("resourceLimits")
         }
         if (omitNullWorkloadFields) {
             for (key in listOf("image", "snapshotId", "templateId", "resourceLimits")) {
@@ -537,7 +541,8 @@ internal class SandboxesAdapter(
         logger.debug("Retrieving sandbox endpoint: {}, port {}", sandboxId, port)
         return try {
             RequestDeadline.execute(provider.authenticatedClient) { client ->
-                SandboxesApi(provider.config.getBaseUrl(), client)
+                val effectiveApi = if (client === provider.authenticatedClient) api else SandboxesApi(provider.config.getBaseUrl(), client)
+                effectiveApi
                     .sandboxesSandboxIdEndpointsPortGetWithHttpInfo(sandboxId, port, useServerProxy, null)
                     .toSandboxEndpointWithOrigin()
             }
@@ -582,11 +587,26 @@ internal class SandboxesAdapter(
         }
     }
 
-    override fun resumeSandbox(sandboxId: String) {
+    override fun resumeSandbox(sandboxId: String) = sendResume(sandboxId, null)
+
+    override fun resumeSandbox(
+        sandboxId: String,
+        timeout: Duration,
+    ) {
+        if (timeout.seconds <= 0 || timeout.nano != 0) {
+            throw InvalidArgumentException(message = "Resume lifetime must be a positive whole number of seconds")
+        }
+        sendResume(sandboxId, ResumeSandboxRequest(timeout = timeout.seconds))
+    }
+
+    private fun sendResume(
+        sandboxId: String,
+        request: ResumeSandboxRequest?,
+    ) {
         logger.info("Resuming sandbox: {}", sandboxId)
 
         try {
-            api.sandboxesSandboxIdResumePost(sandboxId)
+            api.sandboxesSandboxIdResumePost(sandboxId, request)
             logger.info("Initiated resume for sandbox: {}", sandboxId)
         } catch (e: Exception) {
             logger.error("Failed initiate resume sandbox: {}", sandboxId, e)

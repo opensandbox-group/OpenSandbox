@@ -1125,6 +1125,18 @@ spec:
 
         mock_k8s_client.patch_custom_object.assert_not_called()
 
+    def test_pause_sandbox_rejects_sandbox_being_deleted(self, mock_k8s_client):
+        """A Sandbox being deleted keeps its Ready condition until it is gone."""
+        provider = AgentSandboxProvider(mock_k8s_client)
+        sandbox = self._running_sandbox()
+        sandbox["metadata"]["deletionTimestamp"] = "2026-12-10T10:33:47Z"
+        mock_k8s_client.get_custom_object.return_value = sandbox
+
+        with pytest.raises(ValueError, match="being deleted"):
+            provider.pause_sandbox("test-id", "test-ns")
+
+        mock_k8s_client.patch_custom_object.assert_not_called()
+
     def test_pause_sandbox_terminated_rejects(self, mock_k8s_client):
         """Pause rejected with the public state name when Terminated."""
         provider = AgentSandboxProvider(mock_k8s_client)

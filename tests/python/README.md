@@ -125,7 +125,7 @@ make fmt
 
 ### Kubernetes resume benchmark
 
-For the opt-in standalone rootfs resume runner, setup, measurement boundaries, cache preparation, and result interpretation, see the [Kubernetes Resume Benchmark guide](../../docs/guides/kubernetes-resume-benchmark.md). The offline runner tests need no Kubernetes cluster:
+For the opt-in standalone rootfs resume runner (`benchmarks/kubernetes_resume.py`), pass `--help` for setup and scenario options. The offline runner tests need no Kubernetes cluster:
 
 ```bash
 uv run pytest tests/test_kubernetes_resume_benchmark.py

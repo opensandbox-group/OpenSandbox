@@ -68,7 +68,8 @@ public class DefaultCodeInterpreterAdapterFactory : ICodeInterpreterAdapterFacto
             options.HttpClientProvider.HttpClient,
             options.ExecdBaseUrl,
             options.ExecdHeaders,
-            options.LoggerFactory.CreateLogger("OpenSandbox.HttpClientWrapper"));
+            options.LoggerFactory.CreateLogger("OpenSandbox.HttpClientWrapper"),
+            wakeRetry: options.ConnectionConfig.WakeRetry);
 
         return new CodesAdapter(
             client,

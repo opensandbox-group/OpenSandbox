@@ -13,6 +13,8 @@
 
 It uses the OpenSandbox Python SDK under the hood and is intended to be the shortest path from a terminal to a working sandbox workflow.
 
+For Fast Sandbox, `osb sandbox resume <sandbox-id> --timeout 1h` sets a new lifetime. Use `--resume-timeout` separately to limit the readiness wait.
+
 ## Install
 
 Choose one:
@@ -84,6 +86,8 @@ osb sandbox create -o json
 osb sandbox get <sandbox-id> -o json
 osb sandbox health <sandbox-id> -o json
 ```
+
+The health command exits with status 0 when the sandbox is healthy and status 1 when it is unhealthy. JSON and YAML output include the `healthy` boolean, so scripts can inspect the result while also relying on the process status.
 
 ### 4. Run a command inside the sandbox
 
@@ -199,9 +203,9 @@ osb sandbox create -f sandbox-request.json -o json
 }
 ```
 
-- Exactly one of `image` (string or `{ "uri": ..., "auth": { "username": ..., "password": ... } }`), `templateId`, or `snapshotId` is required; `timeout` is integer seconds, or `null` for manual cleanup.
+- Exactly one of `image` (string or `{ "uri": ..., "auth": { "username": ..., "password": ... } }`), `templateId`, or `snapshotId` is required (unless `extensions.poolRef` selects a pool); `timeout` is integer seconds, or `null` for manual cleanup.
 - Supported fields: `image`, `templateId`, `snapshotId`, `platform`, `timeout`, `resourceLimits`, `resourceRequests`, `env`, `metadata`, `extensions`, `entrypoint`, `networkPolicy`, `credentialProxy`, `secureAccess`, `volumes`, `lifecycle`.
-- `-f` cannot be combined with request-building flags; `--skip-health-check`, `--ready-timeout`, and `-o` still apply. In template mode the file may only set `timeout`, `metadata`, `extensions`, and `networkPolicy` alongside `templateId` (a finite `timeout` is required).
+- `-f` cannot be combined with request-building flags; `--skip-health-check`, `--ready-timeout`, and `-o` still apply. In template mode the file may only set `timeout`, `metadata`, `extensions`, `networkPolicy`, and `lifecycle.idlePolicy` alongside `templateId` (a finite `timeout` is required).
 
 ### Manage templates
 
@@ -235,10 +239,11 @@ OCI targets must name a repository without a tag or digest. Use `overlaybd` (the
 
 ### Manage snapshots
 
-Snapshots capture a sandbox's state and can back new sandboxes.
+Snapshots capture a sandbox's state and can back new sandboxes. `--mode` defaults to `full`; `--mode rootfsOnly` keeps only the writable filesystem (fast-sandbox only), so restoring it cold-boots and re-runs the entrypoint.
 
 ```bash
 osb snapshot create <sandbox-id> --name golden -o json
+osb snapshot create <sandbox-id> --mode rootfsOnly -o json
 osb snapshot get <snapshot-id> -o json
 osb snapshot list --sandbox-id <sandbox-id> -o json
 osb snapshot delete <snapshot-id> -o json
@@ -252,8 +257,11 @@ osb sandbox list -o json
 osb sandbox list --state running --state paused
 osb sandbox get <sandbox-id> -o json
 osb sandbox metrics <sandbox-id>
+osb sandbox metrics <sandbox-id> -o raw
 osb sandbox metrics <sandbox-id> --watch -o raw
 ```
+
+With `-o raw`, a snapshot and each `--watch` sample print the same one-line CPU/memory summary. Use `-o json` for every metrics field.
 
 ### Pause a sandbox
 
@@ -326,7 +334,7 @@ osb file replace <sandbox-id> /workspace/app.py --old old --new new -o json
 osb file chmod <sandbox-id> /workspace/script.sh --mode 755 -o json
 ```
 
-Downloads replace regular files only on success; a failed or interrupted download preserves any existing regular file. Existing devices and named pipes receive data directly. Stdout aliases (such as `/dev/stdout`) stream only the file bytes, without a success message. See the [CLI guide](../docs/cli/index.md#work-with-files).
+Downloads replace regular files only on success; a failed or interrupted download preserves any existing regular file. Existing devices and named pipes receive data directly. Stdout aliases (such as `/dev/stdout`) stream only the file bytes, without a success message. See the [CLI guide](../docs/cli/index.md#files).
 
 ### Manage runtime egress policy
 
@@ -341,6 +349,8 @@ Patch specific rules:
 ```bash
 osb egress patch <sandbox-id> --rule allow=pypi.org --rule deny=internal.example.com -o json
 ```
+
+Use `--rules-file rules.json` instead of `--rule` for IP/CIDR port scopes or port-only rules. See the [CLI guide](../docs/cli/index.md) for the JSON format.
 
 If you are debugging connectivity, verify behavior with an actual command:
 
@@ -421,6 +431,7 @@ The main command groups are:
 - `osb terminal`: interactive PTY terminal into a sandbox
 - `osb file`: file and directory operations
 - `osb egress`: runtime egress policy
+- `osb credential-vault`: sandbox-local Credential Vault
 - `osb diagnostics`: stable diagnostics logs and events
 - `osb config`: local CLI configuration
 - `osb skills`: bundled skills for AI tools
@@ -433,6 +444,7 @@ osb template --help
 osb snapshot --help
 osb command --help
 osb file --help
+osb credential-vault --help
 osb skills --help
 ```
 
@@ -482,6 +494,7 @@ Bundled skills:
 - `command-execution`
 - `file-operations`
 - `network-egress`
+- `credential-vault`
 - `sandbox-troubleshooting`
 
 Supported targets:
@@ -489,7 +502,7 @@ Supported targets:
 | Target | Install location |
 | --- | --- |
 | `claude` | `./.claude/skills/<name>/SKILL.md` or `~/.claude/skills/<name>/SKILL.md` |
-| `cursor` | `./.cursor/rules/` or `~/.cursor/rules/` |
+| `cursor` | `./.cursor/rules/<name>.mdc` or `~/.cursor/rules/<name>.mdc` |
 | `codex` | `./.codex/skills/<name>/SKILL.md` or `~/.codex/skills/<name>/SKILL.md` |
 | `copilot` | `./.github/copilot-instructions.md` or `~/.copilot/copilot-instructions.md` |
 | `windsurf` | `./.windsurfrules` or `~/.windsurfrules` |
@@ -504,6 +517,7 @@ osb skills show sandbox-lifecycle
 osb skills install sandbox-lifecycle --target codex --scope project
 osb skills install --all-builtins --target codex --scope global
 osb skills uninstall sandbox-troubleshooting --target claude --scope global
+osb skills uninstall --all-builtins --target codex --scope global
 ```
 
 For scripts or agents, use structured output:

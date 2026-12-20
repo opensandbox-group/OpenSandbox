@@ -51,6 +51,13 @@ type CPUThrottling struct {
 	WorkloadCPUThrottledUsec *int64
 }
 
+// Pressure holds kernel avg10 stall percentages. Nil denotes an unavailable reading.
+type Pressure struct {
+	CPUSomeAvg10 *float64
+	MemFullAvg10 *float64
+	IOFullAvg10  *float64
+}
+
 type cpuStatThrottling struct {
 	nrThrottled   *uint64
 	throttledTime *uint64
@@ -69,11 +76,14 @@ type backend interface {
 	sampleCPU(ctx context.Context, interval time.Duration) (float64, cpuThrottlingReadings, error)
 	cpuCount() float64
 	memoryStats() (MemoryUsage, error)
+	pressure() Pressure
 }
 
 // hostBackend reads /proc through gopsutil. In a microVM guest /proc already
 // describes the whole machine, which is exactly the sandbox scope.
 type hostBackend struct{}
+
+func (hostBackend) pressure() Pressure { return Pressure{} }
 
 func (b hostBackend) sampleCPU(ctx context.Context, interval time.Duration) (float64, cpuThrottlingReadings, error) {
 	percent, err := b.cpuPercent(ctx, interval)

@@ -18,10 +18,11 @@ Abstract workload provider interface for Kubernetes resources.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from datetime import datetime
-from typing import TYPE_CHECKING, Callable, Dict, List, Any, Optional
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Callable, Dict, List, Any, Mapping, Optional
 
 from fastapi import HTTPException, status
+from kubernetes.client import ApiException
 
 from opensandbox_server.api.schema import (
     AllocationSummary,
@@ -32,10 +33,11 @@ from opensandbox_server.api.schema import (
     PlatformSpec,
     Volume,
 )
-from opensandbox_server.config import EgressUpstreamProxyConfig
+from opensandbox_server.config import AppConfig, EgressUpstreamProxyConfig
 from opensandbox_server.services.constants import SandboxErrorCodes
 
 if TYPE_CHECKING:
+    from opensandbox_server.services.k8s.client import K8sClient
     from opensandbox_server.services.k8s.pool_service import PoolService
 
 
@@ -58,6 +60,9 @@ class EgressWorkloadSettings:
     sandbox_namespace: Optional[str] = None
     tenant_name: Optional[str] = None
     scan_env: Optional[Dict[str, str]] = None
+    # OSEP-0025 ES512 caller auth: Secret name and public kid only (never private PEM).
+    signing_key_secret_name: Optional[str] = None
+    signing_kid: Optional[str] = None
 
     @property
     def scan_quarantine(self) -> bool:
@@ -71,7 +76,21 @@ class WorkloadProvider(ABC):
     This abstraction allows supporting different workload CRDs
     (BatchSandbox, agent-sandbox Sandbox, etc.) with a unified interface.
     """
-    
+
+    k8s_client: "K8sClient"
+    group: str
+    version: str
+    plural: str
+    expiration_field: Optional[str] = None
+
+    def __init__(
+        self,
+        k8s_client: Optional["K8sClient"] = None,
+        app_config: Optional[AppConfig] = None,
+    ) -> None:
+        if k8s_client is not None:
+            self.k8s_client = k8s_client
+
     @abstractmethod
     def create_workload(
         self,
@@ -79,7 +98,7 @@ class WorkloadProvider(ABC):
         namespace: str,
         image_spec: Optional[ImageSpec],
         entrypoint: Optional[List[str]],
-        env: Dict[str, str],
+        env: Mapping[str, Optional[str]],
         resource_limits: Dict[str, str],
         labels: Dict[str, str],
         expires_at: Optional[datetime],
@@ -90,6 +109,7 @@ class WorkloadProvider(ABC):
         platform: Optional[PlatformSpec] = None,
         annotations: Optional[Dict[str, str]] = None,
         resource_requests: Optional[Dict[str, str]] = None,
+        egress_signing_private_pem: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Create a new workload resource, raising ApiException on failure.
@@ -109,7 +129,13 @@ class WorkloadProvider(ABC):
         return None
 
     @abstractmethod
-    def get_workload(self, sandbox_id: str, namespace: str) -> Optional[Any]:
+    def get_workload(
+        self,
+        sandbox_id: str,
+        namespace: str,
+        *,
+        allow_informer_start: bool = True,
+    ) -> Optional[Any]:
         """Get workload by sandbox ID; returns None when not found."""
         pass
     
@@ -143,10 +169,86 @@ class WorkloadProvider(ABC):
         """
         return []
     
-    @abstractmethod
     def update_expiration(self, sandbox_id: str, namespace: str, expires_at: datetime) -> None:
-        """Update workload expiration time, raising if the update fails."""
-        pass
+        """Set the absolute deadline requested by a manual renewal."""
+        workload = self.get_workload(sandbox_id, namespace)
+        if not workload:
+            raise ApiException(status=404, reason=f"Sandbox {sandbox_id} not found")
+        self._patch_expiration(workload["metadata"]["name"], namespace, expires_at)
+
+    def extend_expiration(
+        self, sandbox_id: str, namespace: str, workload: Any, expires_at: datetime
+    ) -> datetime:
+        """Preserve later deadlines and guard CRD writes with the observed resource version."""
+        if self.expiration_field is None:
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail={
+                    "code": SandboxErrorCodes.API_NOT_SUPPORTED,
+                    "message": (
+                        f"Renew-on-access requires {type(self).__name__} to set "
+                        "expiration_field or implement extend_expiration atomically."
+                    ),
+                },
+            )
+
+        retries = 2
+        fresh = False
+        while True:
+            current = self.get_expiration(workload)
+            if current is None:
+                raise ApiException(status=409, reason=f"Sandbox {sandbox_id} has no expiration")
+            if current.tzinfo is None:
+                current = current.replace(tzinfo=timezone.utc)
+
+            metadata = workload["metadata"]
+            name = metadata["name"]
+            if current >= expires_at:
+                # A cached deadline can predate a manual shortening. No PATCH means no 409.
+                if fresh:
+                    return current
+            else:
+                try:
+                    self._patch_expiration(name, namespace, expires_at, metadata["resourceVersion"])
+                    return expires_at
+                except ApiException as exc:
+                    if exc.status != 409 or not retries:
+                        raise
+                    retries -= 1
+
+            latest = self.k8s_client.get_custom_object(
+                group=self.group,
+                version=self.version,
+                namespace=namespace,
+                plural=self.plural,
+                name=name,
+                use_cache=False,
+            )
+            if latest is None or latest["metadata"].get("uid") != metadata.get("uid"):
+                raise ApiException(status=404, reason=f"Sandbox {name} not found")
+            workload = latest
+            fresh = True
+
+    def _patch_expiration(
+        self,
+        name: str,
+        namespace: str,
+        expires_at: datetime,
+        resource_version: Optional[str] = None,
+    ) -> None:
+        if self.expiration_field is None:
+            raise NotImplementedError("Implement update_expiration or set expiration_field")
+        body = {"spec": {self.expiration_field: expires_at.isoformat()}}
+        if resource_version is not None:
+            body["metadata"] = {"resourceVersion": resource_version}
+        self.k8s_client.patch_custom_object(
+            group=self.group,
+            version=self.version,
+            namespace=namespace,
+            plural=self.plural,
+            name=name,
+            body=body,
+        )
     
     @abstractmethod
     def get_expiration(self, workload: Any) -> Optional[datetime]:
@@ -181,7 +283,7 @@ class WorkloadProvider(ABC):
 
     def validate_create_request(
         self, request: CreateSandboxRequest, namespace: str
-    ) -> None:
+    ) -> dict[str, Any] | None:
         """Validate provider-specific create constraints before cluster side effects.
 
         Providers that support ``extensions.poolRef`` should override this
@@ -200,6 +302,7 @@ class WorkloadProvider(ABC):
                     ),
                 },
             )
+        return None
 
     def get_allocation(self, workload: Any) -> Optional[AllocationSummary]:
         """Return confirmed pool allocation metadata for ``workload``, if any."""

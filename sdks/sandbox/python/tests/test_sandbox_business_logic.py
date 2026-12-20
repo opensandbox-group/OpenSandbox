@@ -996,6 +996,7 @@ async def test_create_from_template_passes_only_allowed_fields(
             network_policy=None,
             extensions=None,
             idle_policy=None,
+            volumes=None,
         ):
             self.template_calls.append(
                 {
@@ -1005,6 +1006,7 @@ async def test_create_from_template_passes_only_allowed_fields(
                     "network_policy": network_policy,
                     "extensions": extensions,
                     "idle_policy": idle_policy,
+                    "volumes": volumes,
                 }
             )
             return _CreateResponse()
@@ -1071,6 +1073,7 @@ async def test_create_from_template_passes_only_allowed_fields(
     assert call["network_policy"] is None
     assert call["extensions"] is None
     assert call["idle_policy"] is None
+    assert call["volumes"] is None
 
 
 @pytest.mark.asyncio
@@ -1187,6 +1190,10 @@ async def test_create_snapshot_restore_reports_template_origin_via_server_header
         async def get_sandbox_endpoint(
             self, _sandbox_id, port: int, _use_server_proxy: bool = False
         ):
+            if port == DEFAULT_EGRESS_PORT:
+                raise AssertionError(
+                    "port 18080 sidecar endpoint must not be queried for template-backed snapshot restore"
+                )
             return SandboxEndpoint(
                 endpoint=f"sbx.internal:{port}", origin=SandboxOrigin.TEMPLATE
             )

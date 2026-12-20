@@ -1,128 +1,109 @@
 ---
 title: Configuration
-description: Server configuration reference for OpenSandbox, covering TOML config, runtimes, networking, and authentication.
+description: Configure the OpenSandbox server using TOML and environment variables for Docker and Kubernetes runtimes.
 ---
 
 # Configuration
 
-The OpenSandbox server reads a **TOML** configuration file. Default path: `~/.sandbox.toml`. Override with the `SANDBOX_CONFIG_PATH` environment variable or the `--config` flag.
+The OpenSandbox server reads a **TOML** configuration file from `~/.sandbox.toml` by default. Override the path with `--config /path/to/sandbox.toml` or the `SANDBOX_CONFIG_PATH` environment variable.
 
-## Generate a Config File
+## Generate and Run
 
 ```bash
-# Docker runtime (default)
+# Generate a starter configuration for Docker or Kubernetes
 opensandbox-server init-config ~/.sandbox.toml --example docker
-
-# Kubernetes runtime
 opensandbox-server init-config ~/.sandbox.toml --example k8s
 
-# Schema-only skeleton (no defaults)
-opensandbox-server init-config ~/.sandbox.toml
-
-# Overwrite existing config
+# Overwrite an existing file
 opensandbox-server init-config ~/.sandbox.toml --example docker --force
+
+# Start the server
+opensandbox-server --config ~/.sandbox.toml
 ```
 
-## Run the Server
-
-```bash
-opensandbox-server
-# or specify a config path
-opensandbox-server --config /path/to/sandbox.toml
-```
-
-The server listens on the `server.host` / `server.port` values from your TOML config.
+Once running, interactive OpenAPI documentation is served at `http://<host>:<port>/docs` (Swagger UI) and `/redoc`.
 
 ## Authentication
 
-Authentication is enforced when `server.api_key` is set. All API endpoints (except `/health`, `/version`, `/docs`, `/redoc`, and `/openapi.json`) require the `OPEN-SANDBOX-API-KEY` header:
+When `server.api_key` (or `OPENSANDBOX_SERVER_API_KEY`) is set, every API request except `/health`, `/version`, `/docs`, `/redoc`, and `/openapi.json` must send the `OPEN-SANDBOX-API-KEY` header. SDKs and `osb` send this header automatically when configured with an API key or `OPEN_SANDBOX_API_KEY`.
 
-```bash
-curl -H "OPEN-SANDBOX-API-KEY: your-secret-api-key" http://localhost:8080/v1/sandboxes
-```
-
-::: warning
-If `server.api_key` is empty, the server runs without authentication. In non-interactive environments (Docker/Kubernetes/CI), set `OPENSANDBOX_INSECURE_SERVER=YES` to acknowledge the risk. **Always set an API key in production.**
+::: warning Production Security
+If `server.api_key` is unset, authentication is disabled. In non-interactive environments (containers or CI), the server refuses to start without an API key unless `OPENSANDBOX_INSECURE_SERVER=YES` is explicitly set. **Always configure an API key in shared or production environments.**
 :::
 
 ## Key Configuration Areas
 
-| Section | Description |
-|---------|-------------|
-| `[server]` | Host, port, API key, and general server settings |
-| `[runtime]` | Runtime selection and execd image configuration |
-| `[otel]` | OpenTelemetry export for SDK create-latency metrics |
-| `[proxy]` | Server-side sandbox proxy target selection; use host mappings when the server cannot route to sandbox IPs |
-| `[docker]` | Docker runtime networking, host address, and image-pull settings |
-| `[kubernetes]` | Kubernetes runtime: `workload_provider`, `batchsandbox_template_file` |
-| `[egress]` | Egress sidecar for `networkPolicy` enforcement |
-| `[ingress]` | Ingress gateway configuration |
-| `[secure_runtime]` | Secure container runtime (gVisor, Kata, Firecracker) |
-| `[store]` | Persistence backend (default: SQLite at `~/.opensandbox/opensandbox.db`) |
-| `[renew_intent]` | Auto-renew on access (experimental) |
-| `[agent_sandbox]` | Agent sandbox settings for Kubernetes |
+| Section | Purpose |
+|---------|---------|
+| `[server]` | Bind host/port, API key, creation timeout cap (`max_sandbox_timeout_seconds`), and concurrency limits |
+| `[runtime]` | **Required.** Runtime type (`docker` or `kubernetes`), `execd_image`, init mode, and isolation config path |
+| `[docker]` | Docker network mode (`host`, `bridge`, etc.), port allocation range, capabilities, and default binds/env |
+| `[kubernetes]` | Workload provider (`batchsandbox` or `agent-sandbox`), namespace, templates, creation timeouts, and Fast Sandbox (`fastpath_*`) settings |
+| `[agent_sandbox]` | Template and shutdown policy when `kubernetes.workload_provider = "agent-sandbox"` |
+| `[ingress]` | Endpoint exposure (`direct` for Docker; `gateway` with `wildcard`, `uri`, or `header` routing and `[ingress.secure_access]` on Kubernetes) |
+| `[egress]` | Egress sidecar image, mode (`dns`, `dns+nft`, or `forward`), upstream proxy chaining, and scan detection |
+| `[storage]` | Host bind-mount allowlist (`allowed_host_paths`), OSSFS mount root, and default PVC size |
+| `[store]` | Metadata persistence backend (`sqlite` by default, or `postgresql` for cluster deployments) |
+| `[secure_runtime]` | Strong isolation profile (`gvisor`, `kata`, or Kubernetes `firecracker`) |
+| `[execd]` | Kubernetes HMAC key ring (`auth_signing_key_file`) for derived `execd` access tokens |
+| `[renew_intent]` | Automatic TTL extension on observed traffic ([Renew-on-Access](/guides/renew-on-access)) |
+| `[automation]` | Fast Sandbox lifecycle automation, including `[automation.idle_pause]` ([Auto-Pause & Wake-on-Access](/guides/auto-pause-wake)) |
+| `[otel]` | OTLP HTTP export for server latency metrics, SDK create metrics, and W3C distributed traces ([Telemetry](/guides/telemetry)) |
+| `[log]` | Log level and optional rotating file output |
 
-For the full configuration reference with all keys and defaults, see the [server configuration.md](https://github.com/opensandbox-group/OpenSandbox/blob/main/server/configuration.md).
+For every key, type, default, and validation rule, see the complete [server configuration reference](https://github.com/opensandbox-group/OpenSandbox/blob/main/server/configuration.md).
 
 ## Host Bind Mounts
 
-`storage.allowed_host_paths` entries allow a host path and its descendants, with directory boundaries preserved. An explicit POSIX root entry (`/`) allows all POSIX host paths, while a Windows drive root such as `D:/` allows paths on that drive only. Prefer narrower directory prefixes for shared environments; an empty list rejects all host bind mounts.
+`storage.allowed_host_paths` defaults to `[]`, rejecting all host bind mounts by default. Each configured prefix allows that directory and its descendants (preserving directory boundaries). Prefer narrow directory prefixes over broad roots (`/` or `D:/`) in shared environments.
 
 ## Sandbox Expiration
 
-`server.max_sandbox_timeout_seconds` limits the `timeout` supplied when creating a sandbox. If configured, it must be at least `60` seconds; omit it to disable the creation-time upper bound. It does not limit renewal requests or the total lifetime of a sandbox.
-
-`POST /v1/sandboxes/{sandboxId}/renew-expiration` sets an absolute `expiresAt`. Despite the endpoint name, it can shorten, preserve, or extend the current expiration, provided the requested timestamp is still in the future. A timestamp beyond `now + max_sandbox_timeout_seconds` is also accepted.
-
-Duration-based SDK `renew()` methods calculate the target as `now + duration`, not `current expiresAt + duration`. For example, renewing for five minutes when thirty minutes remain moves expiration earlier. Callers that require extension only must account for the current expiration before choosing a target.
+- **Creation cap**: `server.max_sandbox_timeout_seconds` (minimum `60` when set) caps the `timeout` accepted on sandbox creation. Omit it to allow unbounded initial timeouts. It does not cap subsequent renewals or total lifetime.
+- **Absolute renewal**: `POST /v1/sandboxes/{sandboxId}/renew-expiration` sets an absolute future `expiresAt` timestamp (which may extend or shorten the current expiration, and is not bounded by `max_sandbox_timeout_seconds`).
+- **SDK `renew(duration)` semantics**: Duration-based SDK helpers compute `now + duration` rather than `current_expires_at + duration`. Calling `renew(5m)` when 30 minutes remain shortens the remaining lifetime to 5 minutes.
 
 ## Kubernetes Creation Wait
 
-For the BatchSandbox and agent-sandbox providers, the server waits for the workload status to become `Running` or `Allocated` before returning a successful create response. This does not check whether your application inside the sandbox is ready.
+For `batchsandbox` and `agent-sandbox` workloads, `Sandbox.create()` waits until the Kubernetes workload reaches `Running` or `Allocated` (container scheduling readiness, not application-port readiness inside the sandbox). Watch events wake pending creates immediately, with periodic fallback reads when watches are unavailable:
 
-Creation requests share the existing resource watches. A workload change wakes its waiting request immediately, which evaluates the object carried by the event without another API read. The initial check and periodic fallback still use normal cache/API reads. Events overlapping a read or describing deletion trigger a fresh check. Providers without subscription support continue polling.
-
-| `[kubernetes]` setting | Default | Meaning |
-|------------------------|---------|---------|
-| `sandbox_create_timeout_seconds` | `60` | Overall creation wait limit |
-| `pool_acquisition_timeout_seconds` | `30` | Cumulative wait limit while Pool capacity is exhausted |
-| `sandbox_create_poll_interval_seconds` | `1.0` | Fallback status-check interval when no notification arrives |
-
-The default fallback interval remains unchanged. Increasing it (for example to `5.0`) reduces repeated checks while nothing changes, but can delay detection when watch notifications are unavailable. Overall and Pool capacity deadlines still apply independently of this interval. Unavailable cache reads continue to fall back to the Kubernetes API.
+| `[kubernetes]` Key | Default | Description |
+|--------------------|---------|-------------|
+| `sandbox_create_timeout_seconds` | `60` | Maximum total time to wait for a new sandbox to become ready |
+| `pool_acquisition_timeout_seconds` | `30` | Maximum wait while blocked on exhausted `Pool` capacity (bounded by the overall create timeout) |
+| `sandbox_create_poll_interval_seconds` | `1.0` | Fallback poll interval (seconds) when watch notifications do not arrive |
 
 ## Updating Kubernetes Pod labels from metadata
 
-By default, a metadata PATCH updates only workload labels. To let cluster network policies select a running sandbox by its current metadata, opt in to synchronizing all accepted metadata labels:
+By default, `PATCH /v1/sandboxes/{sandboxId}/metadata` updates labels on the Kubernetes workload CR only. To propagate metadata changes onto dedicated `BatchSandbox` Pods (for example, so Kubernetes `NetworkPolicy` selectors match updated labels on running Pods), enable:
 
 ```toml
 [kubernetes]
 metadata_sync_pods = true
 ```
 
-The default is `false`, preserving existing PATCH behavior. When enabled, every accepted metadata key, including a `null` deletion, is synchronized to the dedicated BatchSandbox Pod. The system-managed prefixes `opensandbox.io/` and `batch-sandbox.sandbox.opensandbox.io/` are reserved and cannot be set or deleted through metadata. Pooled Pods, agent-sandbox and fast-sandbox workloads, and Docker keep their existing behavior. Deploy the corresponding OpenSandbox Kubernetes controller update before enabling this setting, so replacement Pods inherit label changes. Treat metadata permissions as network-policy permissions: users who can change these labels may affect operator-managed network policies.
+Key behaviors and constraints:
 
-After the workload metadata write, the server stores label overrides in the BatchSandbox metadata annotation `sandbox.opensandbox.io/pod-label-overrides` and patches the dedicated Pod's labels in one merge request. Values set labels, `null` deletes them, and omitted keys remain untouched. When the controller recreates a Pod, it applies these overrides to the original Pod template. Unlike changing `spec.template`, annotation updates do not advance the BatchSandbox generation or re-trigger a previously failed pause request. An empty PATCH performs no additional API calls.
-
-These writes are not atomic across resources. A missing Pod is tolerated because the persisted annotation is applied on creation or recreation. Other annotation or Pod write failures return an error even though workload metadata may already have changed; retry the same PATCH to finish synchronization. Concurrent metadata PATCHes can race when merging the annotation, so serialize updates for the same sandbox if exact recreation consistency is required. A successful response means the live Pod write completed or no Pod currently exists, but CNI policy enforcement may converge asynchronously. OpenSandbox does not create or update NetworkPolicy objects.
-
-## API Documentation
-
-Once the server is running, interactive API docs are available at:
-
-- **Swagger UI**: `http://localhost:8080/docs`
-- **ReDoc**: `http://localhost:8080/redoc`
+- Applies only to **dedicated (non-pooled) `BatchSandbox` Pods**. Pooled Pods, `agent-sandbox`, Fast Sandbox, and Docker keep their standard behavior.
+- Synchronizes all accepted metadata updates (including `null` label deletions) to the live Pod and persists overrides in `sandbox.opensandbox.io/pod-label-overrides` so replacement Pods inherit them without incrementing CR generation.
+- System prefixes (`opensandbox.io/` and `batch-sandbox.sandbox.opensandbox.io/`) are reserved and cannot be modified.
+- Writes span the CR and Pod non-atomically: if a transient API error occurs partway through, retry the same `PATCH` request. Treat metadata write access as equivalent to `NetworkPolicy` label control.
 
 ## Environment Variables
 
 | Variable | Description |
 |----------|-------------|
-| `SANDBOX_CONFIG_PATH` | Override the config file path |
-| `DOCKER_HOST` | Custom Docker daemon address |
-| `OPENSANDBOX_INSECURE_SERVER` | Set to `YES` to run without API key in non-interactive mode |
+| `SANDBOX_CONFIG_PATH` | Path to the server TOML file (overrides `~/.sandbox.toml`) |
+| `OPENSANDBOX_SERVER_API_KEY` | Overrides `server.api_key` |
+| `OPENSANDBOX_INSECURE_SERVER` | Set to `YES` to allow running without an API key in non-interactive environments |
+| `OPENSANDBOX_STORE_POSTGRESQL_DSN` | Overrides `store.postgresql.dsn` when `[store].type = "postgresql"` |
+| `OPENSANDBOX_SECURE_ACCESS_KEYS` / `OPENSANDBOX_SECURE_ACCESS_ACTIVE_KEY` | Injects `[ingress.secure_access]` signing keys from Secrets |
+| `DOCKER_HOST` | Custom Docker daemon socket or TCP address |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Default OTLP collector URL when `[otel].enabled = true` and `[otel].endpoint` is unset |
 
 ## Related
 
-- [Secure Container Runtime](/guides/secure-container) — gVisor, Kata, and Firecracker configuration
-- [Credential Vault](/guides/credential-vault) — Secure credential injection
-- [Sandbox Network Security](/guides/network-security) — Cluster-wide egress isolation baseline (CIDRs, domains, ports)
-- [Kubernetes Deployment](/deployment/) — Kubernetes-specific setup
+- [Kubernetes Deployment](/deployment/) — Helm charts, Secrets, PostgreSQL persistence, and Ingress setup
+- [Secure Container](/guides/secure-container) — Configure gVisor, Kata, or Firecracker isolation
+- [Sandbox Network Security](/guides/network-security) — Outbound CIDR, domain, and port policies
+- [Telemetry](/guides/telemetry) — Server, controller, ingress, and egress metrics and tracing

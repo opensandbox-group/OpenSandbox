@@ -515,7 +515,7 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
     def assert_released(self, f):
         self.assertIsNone(f.process.token_for(f.ctx.client))
         self.assertIsNone(f.process.h2_for(f.ctx.client))
-        self.assertIsNone(f.process._connection_for_serial(f.item.token.serial))
+        self.assertIsNone(f.process._connection_for_token(f.item.token))
         self.assertEqual(f.process.registry.count, 0)
         self.assertEqual(f.process.registry.request_count, 0)
         self.assertNotIn(f.item.task, f.process._h2_transports)
@@ -962,7 +962,7 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
             ) as close,
         ):
             self.assertEqual(f.process.drain_sweep_once(), 1)
-        close.assert_called_once_with(other)
+        close.assert_called_once_with(other, expected_token=other_token)
         f.process.client_disconnected(other)
 
     def test_client_tls_normal_close_route(self):
@@ -1226,23 +1226,19 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
         handle = admitted_handles[0]
         self.assertEqual(handle.client_stream_id, 1)
         self.assertEqual(flow.request.headers["Authorization"], "synthetic-test-value")
-        self.assertEqual(
-            runtime.registry.drain_state(admission.token).max_admitted_stream_id, 1
-        )
         if connect_error is not None:
+            # Dial/connect-hook failure poisons HttpLayer.get_connection() for
+            # this client tunnel; once the failed attempt is proven terminal and
+            # the 502 response is drained, BoundH2Server retires the client
+            # tunnel cleanly with NO_ERROR GOAWAY and releases all handles.
             self.assertEqual(exits, [])
-            self.assertFalse(lifecycle.done())
-            self.assertIs(runtime.token_for(context.client), admission.token)
-            # Deliver the adapter's registered timer through the real dispatcher.
-            if adapter._wakeup is not None:
+            if not lifecycle.done() and adapter._wakeup is not None:
                 scheduler.now(handler.server_event(events.Wakeup(adapter._wakeup)))
                 scheduler.ready()
+            self.assertEqual(adapter._upstream_retirement_bound, 1)
+            self.assertTrue(adapter.goaway_sent)
             self.assertEqual(runtime.registry.request_count, 0)
             self.assertFalse(runtime._h2_transports)
-            self.assertEqual(runtime.registry.count, 1)
-            self.assertIs(runtime.h2_for(context.client), adapter)
-            reader.feed_eof()
-            scheduler.ready()
             self.assertTrue(lifecycle.done())
             self.assertTrue(deregistered)
             self.assertIsNone(runtime.token_for(context.client))
@@ -1250,6 +1246,9 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
             self.assertEqual(runtime.registry.count, 0)
             self.assertEqual(exits, [])
             return
+        self.assertEqual(
+            runtime.registry.drain_state(admission.token).max_admitted_stream_id, 1
+        )
         self.assertEqual(runtime.registry.request_count, 1)
         self.assertEqual(len(runtime._h2_transports), 1)
         observation = next(iter(runtime._h2_transports.values()))
@@ -1288,6 +1287,10 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
                 scheduler.ready()
             self.assertEqual(runtime.registry.request_count, 1)
             self.assertFalse(observation.terminal)
+            self.assertTrue(adapter.retirement_notice_sent)
+            self.assertFalse(adapter.goaway_sent)
+            self.assertFalse(lifecycle.done())
+            self.assertIs(runtime.token_for(context.client), admission.token)
             self.assertEqual(exits, [])
             handler.disconnected_gate.set_result(None)
             scheduler.ready()
@@ -1297,9 +1300,7 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
                 scheduler.ready()
             self.assertEqual(runtime.registry.request_count, 0)
             self.assertFalse(runtime._h2_transports)
-            self.assertIs(runtime.token_for(context.client), admission.token)
-            reader.feed_eof()
-            scheduler.ready()
+            self.assertTrue(adapter.goaway_sent)
             self.assertTrue(lifecycle.done())
             self.assertTrue(deregistered)
             self.assertIsNone(runtime.token_for(context.client))

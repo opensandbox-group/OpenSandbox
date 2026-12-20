@@ -181,7 +181,11 @@ func renderLeakAuditSummary(w io.Writer, audit *report.LeakAudit) {
 		status = "FAILED"
 	}
 	fmt.Fprintf(w, "Leak audit: %s\n", status)
-	fmt.Fprintf(w, "  Host OOM kills: %d | Pod cgroup OOM kills: %d\n", audit.HostOOMKills, audit.PodCgroupOOMKills)
+	if audit.ExpectedSandboxOOMKills > 0 {
+		fmt.Fprintf(w, "  Host OOM kills: %d (expected isolated sandbox OOMs: %d) | Pod cgroup OOM kills: %d\n", audit.HostOOMKills, audit.ExpectedSandboxOOMKills, audit.PodCgroupOOMKills)
+	} else {
+		fmt.Fprintf(w, "  Host OOM kills: %d | Pod cgroup OOM kills: %d\n", audit.HostOOMKills, audit.PodCgroupOOMKills)
+	}
 	fmt.Fprintf(w, "  Residual CRs (Sandbox / Snapshot): %d / %d\n", audit.ResidualSandboxCRs, audit.ResidualSnapshotCRs)
 	if audit.CRConvergenceSeconds > 0 {
 		fmt.Fprintf(w, "  CR cleanup convergence: %.2fs\n", audit.CRConvergenceSeconds)
