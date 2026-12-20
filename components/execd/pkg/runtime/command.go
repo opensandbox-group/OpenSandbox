@@ -293,6 +293,7 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 	}
 	c.storeCommandKernel(session, kernel)
 
+	pid := cmd.Process.Pid
 	var timedOut bool
 	watcherDone := make(chan struct{})
 	safego.Go(func() {
@@ -323,7 +324,7 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 				// Interrupt). Kill the whole process group so children
 				// don't outlive the cancelled context.
 				deadline := errors.Is(ctx.Err(), context.DeadlineExceeded)
-				killErr := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				killErr := syscall.Kill(-pid, syscall.SIGKILL)
 				// Record delivered cancellation, not a deadline observed after Wait.
 				// An independent exit can still coincide with a successful signal.
 				timedOut = deadline && killErr == nil
@@ -334,7 +335,7 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 				}
 				// DO NOT forward syscall.SIGURG to children processes.
 				if sig != syscall.SIGCHLD && sig != syscall.SIGURG {
-					_ = syscall.Kill(-cmd.Process.Pid, sig.(syscall.Signal))
+					_ = syscall.Kill(-pid, sig.(syscall.Signal))
 				}
 			}
 		}
@@ -469,7 +470,8 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 	// can find the session immediately after Execute returns. Previously
 	// this happened inside the goroutine, creating a race where the HTTP
 	// handler could return before the kernel was stored.
-	kernel.pid = cmd.Process.Pid
+	pid := cmd.Process.Pid
+	kernel.pid = pid
 	c.storeCommandKernel(session, kernel)
 
 	done := make(chan struct{})
@@ -519,7 +521,7 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 			}
 			if cmd.Process != nil {
 				deadline := errors.Is(ctx.Err(), context.DeadlineExceeded)
-				killErr := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // best-effort
+				killErr := syscall.Kill(-pid, syscall.SIGKILL) // best-effort
 				timedOut = deadline && killErr == nil
 			}
 		}
