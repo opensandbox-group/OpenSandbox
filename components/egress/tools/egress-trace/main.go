@@ -216,26 +216,51 @@ func (p *NetworkPolicy) fingerprint() string {
 // so a deny wins whatever the rule order. Port 0 stands for a set element,
 // which only plain (portless) rules produce.
 func (p *NetworkPolicy) matchIP(ip netip.Addr, port int) (string, string) {
-	if p == nil || !ip.IsValid() {
-		return "", ""
-	}
 	for _, step := range []struct {
 		action     string
 		portScoped bool
 	}{{"deny", true}, {"deny", false}, {"allow", true}, {"allow", false}} {
-		for _, r := range p.Egress {
-			if orDeny(r.Action) != step.action || (len(r.Ports) > 0) != step.portScoped {
-				continue
-			}
-			if step.portScoped && !slices.Contains(r.Ports, port) {
-				continue
-			}
-			if r.matchesIP(ip) {
-				return step.action, r.describe()
-			}
+		if target := p.matchRule(ip, port, step.action, step.portScoped); target != "" {
+			return step.action, target
 		}
 	}
 	return "", ""
+}
+
+// matchSetElement names the static rule behind an nft set element. Elements
+// of the static allow and deny sets come from plain rules of that action. Any
+// other element, such as a DNS-learned dyn_allow lease, is matched like a new
+// connection, so a static deny that shadows it is reported.
+func (p *NetworkPolicy) matchSetElement(set string, ip netip.Addr) (string, string) {
+	for _, action := range []string{"allow", "deny"} {
+		if strings.HasPrefix(set, action+"_") {
+			if target := p.matchRule(ip, 0, action, false); target != "" {
+				return action, target
+			}
+			return "", ""
+		}
+	}
+	return p.matchIP(ip, 0)
+}
+
+// matchRule describes the first rule with the given action and port scoping
+// that covers ip and port, or returns "".
+func (p *NetworkPolicy) matchRule(ip netip.Addr, port int, action string, portScoped bool) string {
+	if p == nil || !ip.IsValid() {
+		return ""
+	}
+	for _, r := range p.Egress {
+		if orDeny(r.Action) != action || (len(r.Ports) > 0) != portScoped {
+			continue
+		}
+		if portScoped && !slices.Contains(r.Ports, port) {
+			continue
+		}
+		if r.matchesIP(ip) {
+			return r.describe()
+		}
+	}
+	return ""
 }
 
 // matchDomain mirrors the sidecar's first-match semantics, falling back to
@@ -653,7 +678,7 @@ func runTrace(addr, nftBin string, interval time.Duration, proc string) {
 		} else {
 			for _, lc := range added {
 				src, srcColor := "dns-learned", cCyan
-				if action, target := pol.matchIP(mustAddr(lc.IP), 0); action != "" {
+				if action, target := pol.matchSetElement(lc.Set, mustAddr(lc.IP)); action != "" {
 					src = fmt.Sprintf("static rule %s %s", action, target)
 					if action == "deny" {
 						srcColor = cRed

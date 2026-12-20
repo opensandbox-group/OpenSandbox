@@ -112,6 +112,34 @@ func TestMatchIPFollowsNftPrecedence(t *testing.T) {
 	}
 }
 
+func TestMatchSetElementNamesTheRuleBehindTheSet(t *testing.T) {
+	cases := []struct {
+		name       string
+		policy     string
+		set        string
+		ip         string
+		wantAction string
+		wantTarget string
+	}{
+		{"allow element under a broader deny", `{"defaultAction":"deny","egress":[{"action":"allow","target":"10.1.2.3"},{"action":"deny","target":"10.0.0.0/8"}]}`, "allow_v4", "10.1.2.3", "allow", "10.1.2.3"},
+		{"deny element under a broader allow", `{"defaultAction":"deny","egress":[{"action":"allow","target":"10.0.0.0/8"},{"action":"deny","target":"10.1.2.3"}]}`, "deny_v6", "::ffff:10.1.2.3", "deny", "10.1.2.3"},
+		{"allow element the policy no longer explains", `{"defaultAction":"deny","egress":[{"action":"deny","target":"10.0.0.0/8"}]}`, "allow_v4", "10.1.2.3", "", ""},
+		{"DNS-learned lease shadowed by a static deny", `{"defaultAction":"deny","egress":[{"action":"allow","target":"pypi.org"},{"action":"deny","target":"10.0.0.0/8"}]}`, "dyn_allow_v4", "10.1.2.3", "deny", "10.0.0.0/8"},
+		{"DNS-learned lease without a static rule", `{"defaultAction":"deny","egress":[{"action":"allow","target":"pypi.org"}]}`, "dyn_allow_v4", "10.1.2.3", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := policy.ParsePolicy(tc.policy)
+			require.NoError(t, err, "the case must be a policy the sidecar accepts")
+			var probe NetworkPolicy
+			require.NoError(t, json.Unmarshal([]byte(tc.policy), &probe))
+			action, target := probe.matchSetElement(tc.set, netip.MustParseAddr(tc.ip))
+			require.Equal(t, tc.wantAction, action)
+			require.Equal(t, tc.wantTarget, target)
+		})
+	}
+}
+
 func TestMatchDomainReportsNormalizedTarget(t *testing.T) {
 	var probe NetworkPolicy
 	require.NoError(t, json.Unmarshal([]byte(`{"defaultAction":"deny","egress":[{"action":"allow","target":"pypi.org."}]}`), &probe))
