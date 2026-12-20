@@ -211,6 +211,8 @@ gateway:
 
 When clients create sandboxes with `networkPolicy`, the server injects an egress sidecar container into non-pooled Pods. Set explicit `[egress]` requests and limits in `configToml` so namespace `LimitRange` defaults do not over-allocate capacity:
 
+For Kubernetes sandboxes using gVisor, read [Kubernetes gVisor network isolation](../security/kubernetes-gvisor-network-policy.md) before treating a NetworkPolicy as a complete egress boundary. In particular, verify that cloud metadata endpoints are unreachable from a newly created sandbox.
+
 ```toml
 [egress]
 image = "opensandbox/egress:release-1.3.0"
