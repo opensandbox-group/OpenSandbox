@@ -343,6 +343,10 @@ paths:
         containing only the line ending, and the final event may be an unterminated fragment.
         A line longer than 16 MiB is split across several events, and only the last of them
         ends with the line ending.
+        The run completes when the command returns, even if it started background jobs
+        (`cmd &`) that still hold its output. Output those jobs write is only delivered for a
+        short window after the command returns (until 100 ms pass without output, at most
+        2 s); later output is discarded. Redirect a background job's output to a file to keep it.
       operationId: runInSession
       tags:
         - Command
