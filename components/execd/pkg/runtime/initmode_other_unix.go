@@ -20,10 +20,15 @@
 
 package runtime
 
-import "os/exec"
+import (
+	"os/exec"
+	"sync"
+)
 
 type managedProcess struct {
-	cmd *exec.Cmd
+	cmd     *exec.Cmd
+	stateMu sync.Mutex
+	exited  bool
 }
 
 func newManagedProcess(cmd *exec.Cmd) *managedProcess {
@@ -31,10 +36,25 @@ func newManagedProcess(cmd *exec.Cmd) *managedProcess {
 }
 
 func (mp *managedProcess) Wait() error {
-	return mp.cmd.Wait()
+	err := mp.cmd.Wait()
+	mp.stateMu.Lock()
+	mp.exited = true
+	mp.stateMu.Unlock()
+	return err
+}
+
+func (mp *managedProcess) Cancel(cancel func()) {
+	mp.stateMu.Lock()
+	defer mp.stateMu.Unlock()
+	if !mp.exited {
+		cancel()
+	}
 }
 
 func (mp *managedProcess) ExitCode() int {
+	if mp.cmd.ProcessState == nil {
+		return -1
+	}
 	return mp.cmd.ProcessState.ExitCode()
 }
 
