@@ -636,12 +636,16 @@ async def server_connect(data: Any) -> None:
     live = _live_runtime
     if live is None:
         return
-    if sys.version_info[:2] == (3, 12):
-        client, server = data.client, data.server
-        adapter = live.h2_for(client)
-        if adapter is not None:
-            # Eager open_connection enters this hook before mitmproxy records
-            # its task in transports. Resume in that same task after registration.
+    client = data.client
+    adapter = live.h2_for(client)
+    if adapter is not None:
+        from credential_bound_h2 import USES_EAGER_TASKS
+
+        if USES_EAGER_TASKS:
+            # mitmproxy 12.3.2 server_event creates the eager task and records
+            # it in transports without an intervening await. One yield lets
+            # registration finish while preserving the task's identity.
+            server = data.server
             token = adapter.token
             await asyncio.sleep(0)
             if (

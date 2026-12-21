@@ -2,8 +2,9 @@
 #
 # These pins are intentionally held at mitmproxy 11.0.2 / h2 4.1.0 despite open
 # Dependabot advisories (GHSA-wg33-5h85-7q5p mitmproxy < 11.1.2 high,
-# GHSA-847f-9342-265h / GHSA-6hr6-w5qg-qmwg h2, GHSA-63cx-g855-hvv4 /
-# GHSA-527g-3w9m-29hv mitmproxy <= 12.x). The default image uses Python 3.11.
+# GHSA-847f-9342-265h / GHSA-6hr6-w5qg-qmwg h2, GHSA-63cx-g855-hvv4
+# mitmproxy binaries <= 12.1.1, GHSA-527g-3w9m-29hv mitmproxy <= 12.2.1).
+# The default image uses Python 3.11.
 # mitmproxy >= 11.1.2 requires Python >= 3.12. Exercise that upgrade separately
 # with requirements-mitmproxy-py312.txt before switching the image runtime.
 # The sidecar runs headless mitmdump (no Mitmweb API for GHSA-wg33-5h85-7q5p)

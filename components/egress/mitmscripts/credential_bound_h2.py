@@ -24,7 +24,7 @@ import h2.events
 import h2.exceptions
 import h2.stream
 from hyperframe.frame import GoAwayFrame
-from mitmproxy import http
+from mitmproxy import http, version
 from mitmproxy.connection import ConnectionState
 from mitmproxy.net.http import status_codes
 from mitmproxy.proxy import commands, events
@@ -38,14 +38,14 @@ from mitmproxy.proxy.layers.tls import ServerTLSLayer
 PINS = {"mitmproxy": "11.0.2", "h2": "4.1.0", "hyperframe": "6.0.1"}
 PY312_PINS = {"mitmproxy": "12.3.2", "h2": "4.4.1", "hyperframe": "6.1.0"}
 _PINS_BY_PYTHON = {(3, 10): PINS, (3, 11): PINS, (3, 12): PY312_PINS}
+USES_EAGER_TASKS = _PINS_BY_PYTHON.get(sys.version_info[:2]) is PY312_PINS
 _POLL_SECONDS = 0.1
-_KILL_CODE = (
-    layers.ErrorCode.KILL if hasattr(layers, "ErrorCode") else status_codes.NO_RESPONSE
-)
+_USES_ERROR_CODE = int(version.VERSION.partition(".")[0]) >= 12
+_KILL_CODE = layers.ErrorCode.KILL if _USES_ERROR_CODE else status_codes.NO_RESPONSE
 
 
 def _is_bad_gateway(code: object) -> bool:
-    if hasattr(layers, "ErrorCode") and isinstance(code, layers.ErrorCode):
+    if _USES_ERROR_CODE and isinstance(code, layers.ErrorCode):
         return code.http_status_code() == status_codes.BAD_GATEWAY
     return code == status_codes.BAD_GATEWAY
 
@@ -59,6 +59,8 @@ class H2OwnershipError(ValueError):
 
 
 def dependency_versions_supported() -> bool:
+    # The adapter relies on internal APIs in these three packages. CI checks
+    # the complete requirements file, including the candidate's extra pins.
     pins = _PINS_BY_PYTHON.get(sys.version_info[:2])
     if sys.implementation.name != "cpython" or pins is None:
         return False

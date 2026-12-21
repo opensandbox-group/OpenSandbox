@@ -251,7 +251,24 @@ jobs:
         working-directory: components/egress/mitmscripts
         run: |
           test "$(command -v mitmdump)" = "$RUNNER_TEMP/h2-runtime-venv/bin/mitmdump"
-          python -c 'from credential_bound_h2 import dependency_versions_supported as supported; assert supported()'
+          python - "../${{ matrix.requirements }}" <<'PY'
+          import sys
+          from importlib.metadata import version
+          from pathlib import Path
+
+          from credential_bound_h2 import dependency_versions_supported
+
+          for line in Path(sys.argv[1]).read_text().splitlines():
+              pin = line.partition("#")[0].strip()
+              if not pin:
+                  continue
+              name, expected = pin.split("==")
+              actual = version(name)
+              if actual != expected:
+                  raise SystemExit(f"Expected {pin}, found {name}=={actual}")
+          if not dependency_versions_supported():
+              raise SystemExit("Unsupported H2 runtime")
+          PY
 
       - name: Run full mitmscripts unit and runtime suite
         run: |

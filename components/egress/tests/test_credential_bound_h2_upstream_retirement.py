@@ -25,7 +25,7 @@ try:
     import h2.errors
     import h2.events
     from hyperframe.frame import DataFrame, Frame, GoAwayFrame, RstStreamFrame, WindowUpdateFrame
-    from mitmproxy import connection, http
+    from mitmproxy import connection, http, version
     from mitmproxy.proxy import commands, events
     from mitmproxy.proxy.context import Context
     from mitmproxy.proxy.layers import http as layers
@@ -166,7 +166,7 @@ class H2UpstreamRetirementHarnessTests(unittest.TestCase):
                         h.tick()
                         self.assertEqual(len(h.runtime.finished), 3)
                         self.assertFalse(h.adapter.failed)
-                    if hasattr(layers, "ErrorCode") and err_code == h2.errors.ErrorCodes.CANCEL:
+                    if version.VERSION.startswith("12.") and err_code == h2.errors.ErrorCodes.CANCEL:
                         # mitmproxy 12 propagates CANCEL as a reset instead of a synthetic 499.
                         resets = [f.error_code for f in h.client_frames()
                                   if isinstance(f, RstStreamFrame) and f.stream_id == 1]
