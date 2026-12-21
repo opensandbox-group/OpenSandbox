@@ -47,7 +47,7 @@ tags:
   - name: Snapshots
     description: Create, list, and delete persistent sandbox snapshots
   - name: Templates
-    description: Fsb golden-image template management (runtime.type=fsb only)
+    description: Fast-sandbox golden-image template management (Kubernetes runtime with FastPath)
   - name: Metrics
     description: Best-effort SDK telemetry ingestion for server-side aggregation
 paths:
@@ -85,52 +85,6 @@ paths:
           $ref: '#/components/responses/InternalServerError'
         '503':
           description: Policy state is temporarily unavailable.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-    put:
-      tags: [Sandboxes]
-      operationId: replaceSandboxNetworkPolicy
-      summary: Replace the complete sandbox network policy
-      description: |
-        Replaces defaultAction and all rules, rather than merging them. Fsb
-        relays the replacement to the egress-held policy record through the
-        FastPath handler relay — the ack means the egress applied it (and, with
-        policy persistence, that it is durable). The create-time binding input
-        is the bootstrap only; runtime changes never rewrite it, and a paused
-        (sealed) sandbox rejects mutations until resume. Other backends proxy
-        the sandbox-side egress service.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/NetworkPolicy'
-      responses:
-        '200':
-          description: Committed policy intent; Fsb omits enforcementMode.
-          headers:
-            X-Request-ID:
-              $ref: '#/components/headers/XRequestId'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/PolicyStatusResponse'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/NotFound'
-        '409':
-          $ref: '#/components/responses/Conflict'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-        '503':
-          description: FastPath or policy state is temporarily unavailable.
           content:
             application/json:
               schema:
@@ -1024,12 +978,16 @@ paths:
       summary: Delete a snapshot
       description: |
         Delete a persistent sandbox snapshot by id. Snapshots that are still
-        being created cannot be deleted.
+        being created, still publishing remote artifacts in the background, or
+        still referenced by active sandboxes or child snapshots cannot be
+        deleted (`409 Conflict`).
 
-        For Kubernetes-backed snapshots, deletion removes OpenSandbox metadata
-        and Kubernetes coordination resources, but does not guarantee removal
-        of pushed OCI images from the configured registry. Use registry
-        retention or garbage collection policies for image lifecycle cleanup.
+        For Fast Sandbox OCI snapshots, deletion synchronously removes the
+        published OCI manifest pair once no active consumers remain. For
+        pod-based Kubernetes snapshots and native artifact stores, deletion
+        removes OpenSandbox metadata and Kubernetes coordination resources
+        while external registry or object-store retention policies govern
+        underlying layer cleanup.
       responses:
         '204':
           description: Snapshot successfully deleted
@@ -1295,8 +1253,17 @@ paths:
         is True and no terminal Pod failure was recorded. Other Failed sandboxes
         return 409 Conflict.
         Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
+        If an explicit timeout is unsupported or outside the runtime's resume limits, return 400 without resuming the sandbox.
       parameters:
         - $ref: '#/components/parameters/SandboxId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResumeSandboxRequest'
+            example:
+              timeout: 3600
       responses:
         '202':
           description: |
@@ -1308,6 +1275,8 @@ paths:
           headers:
             X-Request-ID:
               $ref: '#/components/headers/XRequestId'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -1454,14 +1423,14 @@ paths:
       summary: Create a fsb template
       description: |
         Declares a golden-image build executed by fast-sandbox.
-        Available on Kubernetes-backed runtimes (`kubernetes` and `fsb`);
+        Available on the Kubernetes runtime (`runtime.type = "kubernetes"` with FastPath configured);
         501 otherwise (e.g. the Docker runtime).
 
         The build is asynchronous: the response carries `status.phase: Pending`;
         poll `GET /templates/{templateId}` until `Succeeded` (or `Failed` with
         `status.message`). Only `Succeeded` templates can back template-based
         sandbox creation. Kernel, execd and guest init are server-side build
-        inputs supplied from the `[fsb]` configuration, not client fields.
+        inputs supplied from the `[kubernetes]` configuration, not client fields.
 
         Templates are tenant-private: every template is scoped to the
         requester's fast-sandbox namespace.
@@ -1543,7 +1512,7 @@ paths:
       - name: templateId
         in: path
         required: true
-        description: Template identifier (`tpl_<uuid>`)
+        description: Template identifier (`tpl-<uuid>`)
         schema:
           type: string
           minLength: 1
@@ -2469,18 +2438,48 @@ components:
           description: |
             Snapshot identifier to restore from.
             Mutually exclusive with `image`.
+            For fast-sandbox snapshots, near-end `runtime-init` is opt-in via
+            `extensions["bootstrap.execd.runtime-init"] = "enable"` (omit to disable).
+            When enabled, both Full and RootfsOnly creates require a
+            `runtime-init` handler on the default SandboxPool and an execd
+            supporting `/internal/init`. The handler binds a new sandbox identity
+            with `entrypointPolicy=keep` and `preserveRuntimeState=true`; existing
+            processes and restored sessions retain their environment, while new
+            standard `/command` and bash/PTY `/session` invocations receive the new
+            `OPENSANDBOX_ID` and captured env with request overrides.
+            Passing `env` or restoring an authenticated snapshot without
+            `extensions["bootstrap.execd.runtime-init"] = "enable"` returns 400. Missing pool
+            capability or captured runtime env metadata when enabled returns 400;
+            legacy snapshots must be captured again before opting in.
 
         templateId:
           type: string
           minLength: 1
           description: |
-            Fsb (fast-sandbox microVM) template to create the sandbox from; on the
-            `kubernetes` runtime this routes the create to the fsb catalog.
+            fast-sandbox microVM template to create the sandbox from; on the
+            `kubernetes` runtime this routes the create to the fast-sandbox catalog.
             Mutually exclusive with `image` and `snapshotId`; in template mode
             the workload shape is fixed by the template's golden image, so
-            `entrypoint`, `env`, `resourceLimits`, `resourceRequests`,
-            `volumes`, `platform`, `secureAccess` and
+            `entrypoint`, `resourceLimits`, `resourceRequests`,
+            `platform`, `secureAccess` and
             lifecycle hooks are rejected (400), and `timeout` is required.
+            `volumes` is accepted where the target backend supports it
+            (`Volume.pvc` on volume-enabled Firecracker pools; `host` and
+            `ossfs` remain rejected with 400).
+            Near-end `runtime-init` is opt-in via
+            `extensions["bootstrap.execd.runtime-init"] = "enable"` (omit to disable; required
+            when `env` is provided). When enabled, the create requires a
+            `runtime-init` action handler on the selected SandboxPool; otherwise
+            the server returns 400 INVALID_PARAMETER. The handler binds the new
+            sandbox identity and optional env to an `/internal/init`-capable execd
+            with `entrypointPolicy=keep`: new standard `/command` and bash/PTY
+            `/session` invocations receive the new `OPENSANDBOX_ID` and env, but
+            the running entrypoint is not restarted and keeps its existing env.
+            When server signing is configured and `bootstrap.execd.runtime-init` is enabled, it
+            also binds a new execd token. Initialization authentication must remain
+            disabled for this handler. Null values, `=` in keys, reserved execd env
+            names, invalid keys, and runtime-init binding payloads exceeding
+            64 KiB are rejected with 400.
             `credentialProxy` is accepted and ignored: the vault is not
             carried at create time — it is configured after creation through
             the server-routed Credential Vault API
@@ -2667,6 +2666,7 @@ components:
             - **Pass-through**: SDKs and middleware must treat this object as opaque and pass it through transparently.
 
             **Well-known keys**:
+            - `bootstrap.execd.runtime-init`: Set to `"enable"` to opt into Fast Sandbox near-end `runtime-init` on `templateId` and `snapshotId` creates (omit to disable). Required when passing `env` to a template/snapshot create or restoring an authenticated fast-sandbox snapshot. Rejected on ordinary `image` creates and for any other value (HTTP 400).
             - `kubernetes.podNamePrefix`: Optional DNS subdomain of up to 126 characters for dedicated BatchSandbox Pod names. The controller appends a stable suffix and replica index. Incompatible with `poolRef`.
             - `access.renew.extend.seconds` (**deprecated**): Decimal integer
               string from **300** to **86400** (5 minutes to 24 hours
@@ -2740,6 +2740,22 @@ components:
         cpu: "1"
         memory: "512Mi"
         disk: "2Gi"
+    ResumeSandboxRequest:
+      type: object
+      properties:
+        timeout:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - type: 'null'
+          description: |
+            Sandbox lifetime in seconds, starting when the sandbox resumes.
+            Omit this field or set it to null to use the runtime's default resume behavior.
+            For CreateSandboxRequest.timeout, omission or null instead requests a sandbox without automatic expiration.
+            Resume accepts positive seconds as a signed 64-bit integer. Create's 60-second minimum and
+            server.max_sandbox_timeout_seconds do not automatically apply. A runtime may impose its own resume limits.
+
     RenewSandboxExpirationRequest:
       type: object
       required: [expiresAt]
@@ -3070,6 +3086,7 @@ components:
         name:
           type: string
           minLength: 1
+          description: Non-blank credential name; must not contain control characters or `/`.
         source:
           $ref: '#/components/schemas/CredentialSource'
       required: [name, source]
@@ -3114,6 +3131,7 @@ components:
         name:
           type: string
           minLength: 1
+          description: Non-blank binding name; must not contain control characters or `/`.
         match:
           $ref: '#/components/schemas/CredentialMatch'
         auth:
@@ -3318,8 +3336,8 @@ components:
           description: |
             Name of the volume on the target platform.
             In Kubernetes this is the PVC name; in Docker this is the named
-            volume name. Must be a valid DNS label.
-          pattern: "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+            volume name. Must be a valid DNS subdomain (dots allowed).
+          pattern: '^(?:[a-z0-9]([-a-z0-9]*[a-z0-9])?\.)*[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
           maxLength: 253
         createIfNotExists:
           type: boolean
@@ -3429,7 +3447,7 @@ components:
         The server persists the build intent, projects it onto a
         SandboxTemplate CRD, and reports the asynchronous build through the
         template status. Kernel, execd and guest init are server-side build
-        inputs supplied from the `[fsb]` configuration, not client fields.
+        inputs supplied from the `[kubernetes]` configuration, not client fields.
       properties:
         image:
           type: string
@@ -3514,7 +3532,7 @@ components:
       properties:
         templateId:
           type: string
-          description: Server-generated template ID (`tpl_<uuid>`).
+          description: Server-generated template ID (`tpl-<uuid>`).
         image:
           type: string
           description: Source OCI image reference.

@@ -84,6 +84,7 @@ from opensandbox_server.integrations.idle_pause.probe import (
 from opensandbox_server.integrations.idle_pause.redis_client import (
     close_idle_pause_redis_client,
     connect_idle_pause_redis_from_config,
+    sanitize_dsn,
 )
 from opensandbox_server.services.fast_sandbox.endpoint import build_endpoint
 
@@ -177,6 +178,7 @@ class IdlePauseSweeper:
         prober: Optional[ActivityProber] = None,
         owned_prober: bool = False,
         max_concurrency: int = DEFAULT_SWEEP_CONCURRENCY,
+        on_stop: Optional[Callable[[], None]] = None,
     ) -> None:
         if (
             isinstance(max_concurrency, bool)
@@ -203,6 +205,7 @@ class IdlePauseSweeper:
         # Set only when this sweeper created the client; caller-supplied
         # clients stay the caller's to close.
         self._owned_redis = owned_redis
+        self._on_stop = on_stop
         self._task: Optional[asyncio.Task[None]] = None
         self._stopping = asyncio.Event()
 
@@ -248,6 +251,12 @@ class IdlePauseSweeper:
                 self._task = None
         finally:
             self._shutdown_pause_pool()
+        if self._on_stop is not None:
+            cb, self._on_stop = self._on_stop, None
+            try:
+                cb()
+            except Exception as exc:  # noqa: BLE001 - shutdown must proceed
+                logger.debug(f"idle_pause stop callback deferred error={exc!s}")
         if self._prober is not None and self._owned_prober:
             try:
                 await self._prober.aclose()
@@ -293,7 +302,7 @@ class IdlePauseSweeper:
             logger.warning(f"idle_pause {line} error={exc!s}", extra=ex)
             return stats
 
-        namespaces = list(dict.fromkeys(self._namespace_resolver()))
+        namespaces = list(dict.fromkeys(await asyncio.to_thread(self._namespace_resolver)))
         by_namespace: list[tuple[str, deque[_PreparedCandidate]]] = []
         for namespace in namespaces:
             candidates = await asyncio.to_thread(self._inventory.snapshot, namespace)
@@ -635,6 +644,11 @@ class IdlePauseSweeper:
         if outcome == PauseOutcome.ACCEPTED:
             record_pause_request(outcome="accepted")
             stats.paused += 1
+            if last_active_ms is None:
+                try:
+                    await self._activity.clear_tombstone(candidate.sandbox_id)
+                except (RedisError, OSError):
+                    pass
             observation_age = (
                 "unknown"
                 if last_active_ms is None
@@ -698,7 +712,11 @@ async def start_idle_pause_sweeper(
         try:
             redis_client = await connect_idle_pause_redis_from_config(app_config)
         except (RedisError, OSError, ValueError) as exc:
-            logger.warning(f"idle_pause redis connect failed error={exc!s}; sweeper not started")
+            safe_dsn = sanitize_dsn(str(app_config.automation.idle_pause.redis.dsn or ""))
+            logger.warning(
+                f"idle_pause redis connect failed dsn={safe_dsn} "
+                f"error_type={type(exc).__name__}; sweeper not started"
+            )
             return None
         owned_redis = redis_client is not None
         if redis_client is None:
@@ -727,6 +745,7 @@ async def start_idle_pause_sweeper(
         prober=prober,
         owned_prober=prober is not None,
         max_concurrency=ip.sweep_concurrency,
+        on_stop=lambda: fsb.set_activity_recorder(None),
     )
     sweeper.start()
     logger.info(

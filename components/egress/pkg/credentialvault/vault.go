@@ -15,6 +15,7 @@
 package credentialvault
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -34,17 +35,20 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/alibaba/opensandbox/egress/pkg/config"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
-	"github.com/alibaba/opensandbox/egress/pkg/hostselector"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
-	"github.com/alibaba/opensandbox/egress/pkg/mitmpassthrough"
-	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
+	"github.com/alibaba/opensandbox/egress/pkg/mitm/mitmproxy"
+	"github.com/alibaba/opensandbox/egress/pkg/mitm/passthrough"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
+	"github.com/alibaba/opensandbox/egress/pkg/policy/hostselector"
+	"golang.org/x/net/http/httpguts"
+	"golang.org/x/net/idna"
 )
 
 const (
 	maxCredentialVaultBodyBytes = 1 << 20
-	mitmproxyConfigPath         = "/var/lib/mitmproxy/.mitmproxy/config.yaml"
+	mitmproxyConfigPath         = constants.MitmproxyConfigPath
 )
 
 var (
@@ -88,7 +92,7 @@ type Store struct {
 	sources           *SourceRegistry
 	strictMatch       bool
 	liveAdmission     bool
-	staticPassthrough mitmpassthrough.Config
+	staticPassthrough passthrough.Config
 	resolverConfig    ResolverConfig
 }
 
@@ -265,7 +269,7 @@ type InjectionSubstitution struct {
 }
 
 // NewLiveStore freezes the live runtime's static passthrough policy.
-func NewLiveStore(gate *mitmproxy.HealthGate, requireToken func() bool, config mitmpassthrough.Config) *Store {
+func NewLiveStore(gate *mitmproxy.HealthGate, requireToken func() bool, config passthrough.Config) *Store {
 	store := NewStore(gate, requireToken)
 	store.liveAdmission = true
 	store.staticPassthrough = config
@@ -313,7 +317,7 @@ func NewStoreWithRegistry(mitmGate *mitmproxy.HealthGate, requireToken func() bo
 		mitmGate:     mitmGate,
 		requireToken: requireToken,
 		sources:      registry,
-		strictMatch:  constants.IsTruthy(os.Getenv(constants.EnvCredentialVaultRequireScopedMatch)),
+		strictMatch:  config.EnvBool(constants.EnvCredentialVaultRequireScopedMatch),
 	}
 }
 
@@ -510,13 +514,13 @@ func (v *Store) Ready(ctx context.Context) error {
 	if v.requireToken != nil && !v.requireToken() {
 		return fmt.Errorf("credential vault requires egress API auth token")
 	}
-	if !constants.IsTruthy(os.Getenv(constants.EnvMitmproxyTransparent)) {
+	if !config.EnvBool(constants.EnvMitmproxyTransparent) {
 		return fmt.Errorf("credential vault requires transparent mitmproxy")
 	}
-	if constants.IsTruthy(os.Getenv(constants.EnvMitmproxySslInsecure)) {
+	if config.EnvBool(constants.EnvMitmproxySslInsecure) {
 		return fmt.Errorf("credential vault rejects insecure upstream TLS mode")
 	}
-	if !constants.ModeUsesNft(os.Getenv(constants.EnvEgressMode)) {
+	if !config.ModeUsesNft(config.EnvRaw(constants.EnvEgressMode)) {
 		return fmt.Errorf("credential vault requires dns+nft egress enforcement")
 	}
 	if v.mitmGate != nil && !v.mitmGate.WaitReady(ctx) {
@@ -624,6 +628,9 @@ func (v *Store) normalizeCredential(c Credential, revision int64) (record, error
 	if hasControlChar(name) {
 		return record{}, fmt.Errorf("credential name cannot contain control characters")
 	}
+	if strings.ContainsRune(name, '/') {
+		return record{}, fmt.Errorf("credential name cannot contain '/'")
+	}
 	raw := append(json.RawMessage(nil), c.Source...)
 	source, err := v.sources.Create(raw)
 	if err != nil {
@@ -641,11 +648,17 @@ func normalizeBinding(b Binding) (Binding, error) {
 	if hasControlChar(b.Name) {
 		return Binding{}, fmt.Errorf("binding name cannot contain control characters")
 	}
+	if strings.ContainsRune(b.Name, '/') {
+		return Binding{}, fmt.Errorf("binding name cannot contain '/'")
+	}
 	if err := normalizeMatch(&b.Match); err != nil {
 		return Binding{}, fmt.Errorf("binding %q: %w", b.Name, err)
 	}
 	if err := normalizeAuth(&b.Auth); err != nil {
 		return Binding{}, fmt.Errorf("binding %q: %w", b.Name, err)
+	}
+	if b.Auth.Type == "" && slices.Contains(b.Match.Schemes, "http") {
+		return Binding{}, fmt.Errorf("binding %q: typeless exchange auth only supports https scheme", b.Name)
 	}
 	return b, nil
 }
@@ -747,6 +760,12 @@ func normalizeAuth(a *Auth) error {
 		if a.Credential == "" {
 			return fmt.Errorf("%s auth requires credential", a.Type)
 		}
+		if strings.TrimSpace(a.Name) != "" {
+			return fmt.Errorf("%s auth does not accept name", a.Type)
+		}
+		if len(a.Headers) != 0 {
+			return fmt.Errorf("%s auth does not accept headers", a.Type)
+		}
 	case "apiKey":
 		a.Name = canonicalHeaderName(strings.TrimSpace(a.Name))
 		if err := validateCredentialHeaderName(a.Name); err != nil {
@@ -756,7 +775,16 @@ func normalizeAuth(a *Auth) error {
 		if a.Credential == "" {
 			return fmt.Errorf("%s auth requires credential", a.Type)
 		}
+		if len(a.Headers) != 0 {
+			return fmt.Errorf("apiKey auth does not accept headers")
+		}
 	case "customHeaders":
+		if strings.TrimSpace(a.Credential) != "" {
+			return fmt.Errorf("customHeaders auth does not accept credential")
+		}
+		if strings.TrimSpace(a.Name) != "" {
+			return fmt.Errorf("customHeaders auth does not accept name")
+		}
 		if len(a.Headers) == 0 {
 			return fmt.Errorf("customHeaders auth requires headers")
 		}
@@ -909,31 +937,45 @@ func renderInjectionHeaders(ctx context.Context, auth Auth, credentials map[stri
 			return nil, nil, err
 		}
 		rendered := "Bearer " + value
+		if !httpguts.ValidHeaderFieldValue(rendered) {
+			return nil, nil, fmt.Errorf("bearer credential contains invalid HTTP header characters")
+		}
 		headers = append(headers, InjectionHeader{Name: "Authorization", Value: rendered})
-		redactions = append(redactions, value, rendered)
+		redactions = append(redactions, substitutionRedactionVariants(value)...)
+		redactions = append(redactions, substitutionRedactionVariants(rendered)...)
 	case "basic":
 		value, err := resolveCredentialValue(ctx, auth.Credential, credentials)
 		if err != nil {
 			return nil, nil, err
 		}
 		rendered := "Basic " + value
+		if !httpguts.ValidHeaderFieldValue(rendered) {
+			return nil, nil, fmt.Errorf("basic credential contains invalid HTTP header characters")
+		}
 		headers = append(headers, InjectionHeader{Name: "Authorization", Value: rendered})
-		redactions = append(redactions, value, rendered)
+		redactions = append(redactions, substitutionRedactionVariants(value)...)
+		redactions = append(redactions, substitutionRedactionVariants(rendered)...)
 	case "apiKey":
 		value, err := resolveCredentialValue(ctx, auth.Credential, credentials)
 		if err != nil {
 			return nil, nil, err
 		}
+		if !httpguts.ValidHeaderFieldValue(value) {
+			return nil, nil, fmt.Errorf("apiKey credential contains invalid HTTP header characters")
+		}
 		headers = append(headers, InjectionHeader{Name: auth.Name, Value: value})
-		redactions = append(redactions, value)
+		redactions = append(redactions, substitutionRedactionVariants(value)...)
 	case "customHeaders":
 		for _, h := range auth.Headers {
 			value, err := resolveCredentialValue(ctx, h.Credential, credentials)
 			if err != nil {
 				return nil, nil, err
 			}
+			if !httpguts.ValidHeaderFieldValue(value) {
+				return nil, nil, fmt.Errorf("custom header %q credential contains invalid HTTP header characters", h.Name)
+			}
 			headers = append(headers, InjectionHeader{Name: h.Name, Value: value})
-			redactions = append(redactions, value)
+			redactions = append(redactions, substitutionRedactionVariants(value)...)
 		}
 	case "passthrough":
 	case "":
@@ -1230,13 +1272,55 @@ func cloneCredentialBindings(in map[string]Binding) map[string]Binding {
 	return out
 }
 
-func normalizeCredentialHost(host string) (string, error) {
-	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+var credentialHostIDNALookup = idna.New(idna.MapForLookup(), idna.Transitional(false), idna.BidiRule())
+
+func containsASCIIFold(s, needleLower string) bool {
+	if len(s) < len(needleLower) {
+		return false
+	}
+	for i := 0; i <= len(s)-len(needleLower); i++ {
+		matched := true
+		for j := 0; j < len(needleLower); j++ {
+			ch := s[i+j]
+			if ch >= 'A' && ch <= 'Z' {
+				ch += 'a' - 'A'
+			}
+			if ch != needleLower[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeCredentialHost(rawHost string) (string, error) {
+	host := strings.TrimSpace(rawHost)
 	if host == "" {
 		return "", fmt.Errorf("host cannot be blank")
 	}
 	if strings.Contains(host, "://") || strings.Contains(host, "/") {
 		return "", fmt.Errorf("host %q must not include scheme or path", host)
+	}
+	hasUnicode := false
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			hasUnicode = true
+			break
+		}
+	}
+	if hasUnicode {
+		host = strings.NewReplacer("\u3002", ".", "\uff0e", ".", "\uff61", ".").Replace(host)
+	}
+	// Preserve UTF-8 case until UTS #46 ToASCII runs so characters whose UTS #46
+	// mapping differs from Go's strings.ToLower (e.g. U+0130 'İ', U+1E9E 'ẞ')
+	// canonicalize identically to pkg/policy.
+	host = strings.TrimSuffix(host, ".")
+	if host == "" || strings.HasSuffix(host, ".") {
+		return "", fmt.Errorf("credential binding host %q must be an FQDN", rawHost)
 	}
 	if strings.HasPrefix(host, "*.") {
 		suffix := strings.TrimPrefix(host, "*.")
@@ -1246,8 +1330,17 @@ func normalizeCredentialHost(host string) (string, error) {
 		if _, err := netip.ParseAddr(suffix); err == nil {
 			return "", fmt.Errorf("wildcard host %q cannot target an IP address", host)
 		}
+		if hasUnicode || containsASCIIFold(suffix, "xn--") {
+			ascii, err := credentialHostIDNALookup.ToASCII(suffix)
+			if err != nil {
+				return "", fmt.Errorf("invalid wildcard host %q", rawHost)
+			}
+			suffix = strings.ToLower(strings.TrimSuffix(ascii, "."))
+		} else {
+			suffix = strings.ToLower(suffix)
+		}
 		if !isValidCredentialFQDN(suffix) {
-			return "", fmt.Errorf("invalid wildcard host %q", host)
+			return "", fmt.Errorf("invalid wildcard host %q", rawHost)
 		}
 		return "*." + suffix, nil
 	}
@@ -1257,10 +1350,28 @@ func normalizeCredentialHost(host string) (string, error) {
 	if _, err := netip.ParseAddr(host); err == nil {
 		return "", fmt.Errorf("credential binding host %q must be an FQDN, not an IP address", host)
 	}
+	if hasUnicode || containsASCIIFold(host, "xn--") {
+		ascii, err := credentialHostIDNALookup.ToASCII(host)
+		if err != nil {
+			return "", fmt.Errorf("credential binding host %q must be an FQDN", rawHost)
+		}
+		host = strings.ToLower(strings.TrimSuffix(ascii, "."))
+	} else {
+		host = strings.ToLower(host)
+	}
 	if !isValidCredentialFQDN(host) {
-		return "", fmt.Errorf("credential binding host %q must be an FQDN", host)
+		return "", fmt.Errorf("credential binding host %q must be an FQDN", rawHost)
 	}
 	return host, nil
+}
+
+func normalizeWireCredentialHost(rawHost string) (string, error) {
+	for i := 0; i < len(rawHost); i++ {
+		if rawHost[i] >= 0x80 {
+			return "", fmt.Errorf("wire host %q must be ASCII", rawHost)
+		}
+	}
+	return normalizeCredentialHost(rawHost)
 }
 
 func isValidCredentialFQDN(host string) bool {
@@ -1289,24 +1400,52 @@ func explicitAllowCoversHost(pol *policy.NetworkPolicy, host string) bool {
 	return pol.Evaluate(host) == policy.ActionAllow
 }
 
+type cachedIgnoreHosts struct {
+	mu       sync.Mutex
+	path     string
+	info     os.FileInfo
+	compiled []*regexp.Regexp
+}
+
+var ignoreHostsCache cachedIgnoreHosts
+
+func compiledIgnoreHosts(path string) []*regexp.Regexp {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil
+	}
+	ignoreHostsCache.mu.Lock()
+	defer ignoreHostsCache.mu.Unlock()
+	if ignoreHostsCache.path == path && sameFileSnapshot(ignoreHostsCache.info, info) {
+		return ignoreHostsCache.compiled
+	}
+	patterns := parseMitmproxyIgnoreHosts(readMitmproxyConfig(path))
+	compiled := make([]*regexp.Regexp, 0, len(patterns))
+	for _, part := range patterns {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if re, err := regexp.Compile(part); err == nil {
+			compiled = append(compiled, re)
+		}
+	}
+	ignoreHostsCache.path = path
+	ignoreHostsCache.info = info
+	ignoreHostsCache.compiled = compiled
+	return compiled
+}
+
 func bindingHostMatchesIgnoreHosts(host string) bool {
-	patterns := parseMitmproxyIgnoreHosts(readMitmproxyConfig(mitmproxyConfigPath))
-	if len(patterns) == 0 {
+	compiled := compiledIgnoreHosts(mitmproxyConfigPath)
+	if len(compiled) == 0 {
 		return false
 	}
 	candidates := []string{host}
 	if strings.HasPrefix(host, "*.") {
 		candidates = append(candidates, "probe."+strings.TrimPrefix(host, "*."))
 	}
-	for _, part := range patterns {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		re, err := regexp.Compile(part)
-		if err != nil {
-			continue
-		}
+	for _, re := range compiled {
 		for _, candidate := range candidates {
 			if re.MatchString(candidate) {
 				return true
@@ -1432,6 +1571,12 @@ func bindingPairConflict(a, b Binding) error {
 
 	aSurfaces := bindingSubstitutionSurfaces(a.Auth)
 	bSurfaces := bindingSubstitutionSurfaces(b.Auth)
+	if _, bHasBodySub := bSurfaces["body"]; a.Auth.Type == "" && a.Auth.BodyDigest == "sha256" && bHasBodySub {
+		return fmt.Errorf("bindings %q and %q can match the same request and combine bodyDigest exchange auth with body substitution", a.Name, b.Name)
+	}
+	if _, aHasBodySub := aSurfaces["body"]; b.Auth.Type == "" && b.Auth.BodyDigest == "sha256" && aHasBodySub {
+		return fmt.Errorf("bindings %q and %q can match the same request and combine bodyDigest exchange auth with body substitution", a.Name, b.Name)
+	}
 	surfaceKeys := make([]string, 0, len(aSurfaces))
 	for surface := range aSurfaces {
 		surfaceKeys = append(surfaceKeys, surface)
@@ -1540,11 +1685,6 @@ func pathPatternOverlaps(a, b string) bool {
 			return true
 		}
 	}
-	if strings.HasSuffix(a, "*") && strings.HasSuffix(b, "*") {
-		pa := strings.TrimSuffix(a, "*")
-		pb := strings.TrimSuffix(b, "*")
-		return strings.HasPrefix(pa, pb) || strings.HasPrefix(pb, pa)
-	}
 	return false
 }
 
@@ -1580,10 +1720,20 @@ func dedupeStringsInPlace(values *[]string) {
 
 func ReadJSON(r *http.Request, dst any) error {
 	defer r.Body.Close()
-	dec := json.NewDecoder(io.LimitReader(r.Body, maxCredentialVaultBodyBytes))
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxCredentialVaultBodyBytes+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) > maxCredentialVaultBodyBytes {
+		return fmt.Errorf("request body exceeds %d bytes", maxCredentialVaultBodyBytes)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return fmt.Errorf("unexpected trailing JSON data")
 	}
 	return nil
 }

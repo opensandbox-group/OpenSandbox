@@ -27,8 +27,10 @@ import logging
 import os
 import re
 import string
+import typing
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, ClassVar, Dict, Literal, Optional
+from typing import Any, ClassVar, Dict, Final, Literal, Optional
 from urllib.parse import urlparse, urlsplit
 
 from kubernetes.utils.quantity import parse_quantity
@@ -80,15 +82,15 @@ _KUBERNETES_QUALIFIED_NAME_RE = re.compile(
     r"^[A-Za-z0-9](?:[-A-Za-z0-9_.]*[A-Za-z0-9])?$"
 )
 
-INGRESS_MODE_DIRECT = "direct"
-INGRESS_MODE_GATEWAY = "gateway"
-GATEWAY_ROUTE_MODE_WILDCARD = "wildcard"
-GATEWAY_ROUTE_MODE_HEADER = "header"
-GATEWAY_ROUTE_MODE_URI = "uri"
+INGRESS_MODE_DIRECT: Final = "direct"
+INGRESS_MODE_GATEWAY: Final = "gateway"
+GATEWAY_ROUTE_MODE_WILDCARD: Final = "wildcard"
+GATEWAY_ROUTE_MODE_HEADER: Final = "header"
+GATEWAY_ROUTE_MODE_URI: Final = "uri"
 
-EGRESS_MODE_DNS = "dns"
-EGRESS_MODE_DNS_NFT = "dns+nft"
-EGRESS_MODE_FORWARD = "forward"
+EGRESS_MODE_DNS: Final = "dns"
+EGRESS_MODE_DNS_NFT: Final = "dns+nft"
+EGRESS_MODE_FORWARD: Final = "forward"
 
 # ASCII characters Go's net/url leaves unescaped in the host slot
 # (shouldEscape(c, encodeHost)); the egress component parses
@@ -189,6 +191,7 @@ class RenewIntentRedisConfig(BaseModel):
     )
     dsn: Optional[str] = Field(
         default=None,
+        repr=False,
         description=(
             'Redis DSN (e.g. "redis://127.0.0.1:6379/0"). '
             "Required when redis.enabled is true."
@@ -277,6 +280,7 @@ class IdlePauseRedisConfig(BaseModel):
 
     dsn: Optional[str] = Field(
         default=None,
+        repr=False,
         description=(
             'Redis DSN (e.g. "redis://127.0.0.1:6379/0"). '
             "Required when idle_pause.enabled is true."
@@ -397,6 +401,7 @@ class SecureAccessKey(BaseModel):
     key: str = Field(
         ...,
         min_length=1,
+        repr=False,
         description="Base64-encoded signing key secret bytes.",
     )
 
@@ -479,11 +484,7 @@ class SecureAccessConfig(BaseModel):
 
 
 class GatewayRouteModeConfig(BaseModel):
-    mode: Literal[
-        GATEWAY_ROUTE_MODE_WILDCARD,
-        GATEWAY_ROUTE_MODE_HEADER,
-        GATEWAY_ROUTE_MODE_URI,
-    ] = Field(
+    mode: Literal["wildcard", "header", "uri"] = Field(
         ...,
         description="Routing mode used by the gateway (wildcard, header, uri).",
     )
@@ -506,7 +507,7 @@ class GatewayConfig(BaseModel):
 
 
 class IngressConfig(BaseModel):
-    mode: Literal[INGRESS_MODE_DIRECT, INGRESS_MODE_GATEWAY] = Field(
+    mode: Literal["direct", "gateway"] = Field(
         default=INGRESS_MODE_DIRECT,
         description="Ingress exposure mode (direct or gateway).",
     )
@@ -570,6 +571,11 @@ class IngressConfig(BaseModel):
         return self
 
 
+_VALID_LOG_LEVELS: Final = frozenset(
+    {"CRITICAL", "FATAL", "ERROR", "WARN", "WARNING", "INFO", "DEBUG", "NOTSET"}
+)
+
+
 class LogConfig(BaseModel):
     level: str = Field(
         default="INFO",
@@ -580,7 +586,7 @@ class LogConfig(BaseModel):
         default=False,
         description=(
             "When true, logs are written to rotating files instead of stdout. "
-            "Uses default paths (/var/log/opensandbox/) unless file_path/access_file_path are set."
+            "Uses default paths (~/logs/opensandbox/) unless file_path/access_file_path are set."
         ),
     )
     file_path: Optional[str] = Field(
@@ -614,17 +620,26 @@ class LogConfig(BaseModel):
     DEFAULT_FILE_PATH: ClassVar[str] = str(Path.home() / "logs" / "opensandbox" / "server.log")
     DEFAULT_ACCESS_FILE_PATH: ClassVar[str] = str(Path.home() / "logs" / "opensandbox" / "access.log")
 
+    @field_validator("level")
+    @classmethod
+    def validate_log_level(cls, value: str) -> str:
+        normalized = value.strip().upper()
+        if normalized not in _VALID_LOG_LEVELS:
+            supported = ", ".join(sorted(_VALID_LOG_LEVELS))
+            raise ValueError(f"Unsupported log.level {value!r}; expected one of: {supported}.")
+        return normalized
+
     def resolved_file_path(self) -> Optional[str]:
         """Return the effective file path, using default if file_enabled and not overridden."""
         if not self.file_enabled:
             return None
-        return self.file_path or self.DEFAULT_FILE_PATH
+        return os.path.expanduser(self.file_path or self.DEFAULT_FILE_PATH)
 
     def resolved_access_file_path(self) -> Optional[str]:
         """Return the effective access file path (defaults to separate file when file_enabled)."""
         if not self.file_enabled:
             return None
-        return self.access_file_path or self.DEFAULT_ACCESS_FILE_PATH
+        return os.path.expanduser(self.access_file_path or self.DEFAULT_ACCESS_FILE_PATH)
 
 
 class ServerConfig(BaseModel):
@@ -705,7 +720,19 @@ class ServerConfig(BaseModel):
     )
     api_key: Optional[str] = Field(
         default=None,
+        repr=False,
         description="Global API key for authenticating incoming lifecycle API calls.",
+    )
+    cors_allow_origins: list[str] = Field(
+        default_factory=lambda: ["*"],
+        description="Allowed CORS origins for browser requests.",
+    )
+    cors_allow_credentials: bool = Field(
+        default=False,
+        description=(
+            "Whether CORS responses include Access-Control-Allow-Credentials. "
+            "Must be false when cors_allow_origins contains '*'."
+        ),
     )
     eip: Optional[str] = Field(
         default=None,
@@ -720,6 +747,15 @@ class ServerConfig(BaseModel):
             "Omit from config to disable the server-side upper bound."
         ),
     )
+
+    @model_validator(mode="after")
+    def validate_cors_settings(self) -> "ServerConfig":
+        if self.cors_allow_credentials and "*" in self.cors_allow_origins:
+            raise ValueError(
+                "server.cors_allow_credentials = true cannot be used when "
+                "server.cors_allow_origins contains '*'; configure explicit origins instead."
+            )
+        return self
 
 
 class ProxyConfig(BaseModel):
@@ -853,6 +889,14 @@ class KubernetesRuntimeConfig(BaseModel):
         default="default-pool",
         description="Default fast-sandbox SandboxPool when extensions.poolRef is unset.",
     )
+    fastpath_caller_service_account: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "ServiceAccount name requested via Kubernetes TokenRequest for FastPath "
+            "caller authentication. Defaults to OPENSANDBOX_FASTPATH_CALLER_SA or 'opensandbox-server'."
+        ),
+    )
     template_s3_publish_secret: str = Field(
         default="sandbox-oss-credentials",
         min_length=1,
@@ -888,6 +932,15 @@ class KubernetesRuntimeConfig(BaseModel):
         description=(
             "Secret entry holding the CA certificate when "
             "kubernetes.template_mitm_ca_secret is set."
+        ),
+    )
+    template_pci_enabled: bool = Field(
+        default=False,
+        description=(
+            "When true, stamp metadata.annotations['sandbox.fast.io/pci-enabled'] = 'true' "
+            "on server-created SandboxTemplate CRs (OverlayBD/OCI and Native) to opt into "
+            "VirtIO-PCI builds for OSEP-0037 volumes. Default false preserves existing "
+            "MMIO behavior."
         ),
     )
     egress_signing_key_secrets: list[str] = Field(
@@ -1210,19 +1263,68 @@ class EgressUpstreamProxyConfig(BaseModel):
         return name
 
 
+_DEPRECATED_SCAN_DETECTION_FIELDS = frozenset(
+    {
+        "sample_rate",
+        "canary_cidr_hits",
+        "canary_port_hosts",
+        "port_fanout",
+        "ip_fanout",
+    }
+)
+_SCAN_THRESHOLD_DEPRECATION_MSG = (
+    "Deprecated in 1.3.2 and scheduled for removal in 1.4.0; omit to use built-in defaults."
+)
+
+
 class EgressScanConfig(BaseModel):
     """Administrator-owned scan detection and containment configuration."""
 
     mode: Literal["off", "detect", "quarantine"] = "off"
-    sample_rate: int = Field(default=20, ge=1, le=1000)
+    sample_rate: int = Field(
+        default=20,
+        ge=1,
+        le=1000,
+        description=_SCAN_THRESHOLD_DEPRECATION_MSG,
+        json_schema_extra={"deprecated": True},
+    )
     canary_cidrs: list[str] = Field(default_factory=lambda: ["169.254.169.254/32", "fd00:ec2::254/128"], max_length=64)
     canary_ports: list[int] = Field(default_factory=lambda: [22, 2375, 2376, 2379, 6443, 10250], max_length=256)
-    canary_cidr_hits: int = Field(default=5, ge=1, le=4096)
-    canary_port_hosts: int = Field(default=3, ge=1, le=4096)
-    port_fanout: int = Field(default=16, ge=1, le=4096)
-    ip_fanout: int = Field(default=32, ge=1, le=4096)
+    canary_cidr_hits: int = Field(
+        default=5,
+        ge=1,
+        le=4096,
+        description=_SCAN_THRESHOLD_DEPRECATION_MSG,
+        json_schema_extra={"deprecated": True},
+    )
+    canary_port_hosts: int = Field(
+        default=3,
+        ge=1,
+        le=4096,
+        description=_SCAN_THRESHOLD_DEPRECATION_MSG,
+        json_schema_extra={"deprecated": True},
+    )
+    port_fanout: int = Field(
+        default=16,
+        ge=1,
+        le=4096,
+        description=_SCAN_THRESHOLD_DEPRECATION_MSG,
+        json_schema_extra={"deprecated": True},
+    )
+    ip_fanout: int = Field(
+        default=32,
+        ge=1,
+        le=4096,
+        description=_SCAN_THRESHOLD_DEPRECATION_MSG,
+        json_schema_extra={"deprecated": True},
+    )
     allow_ingress_ports: list[int] = Field(default_factory=list, max_length=63)
     webhook: Optional[str] = None
+
+    def deprecated_fields_used(self) -> list[str]:
+        # Check model_fields_set rather than comparing values so explicit
+        # config.toml entries matching defaults still emit a migration warning.
+        return sorted(_DEPRECATED_SCAN_DETECTION_FIELDS & self.model_fields_set)
 
     @field_validator("canary_cidrs")
     @classmethod
@@ -1270,11 +1372,7 @@ class EgressConfig(BaseModel):
         description="Container image for the egress sidecar (used when network policy is requested).",
         min_length=1,
     )
-    mode: Literal[
-        EGRESS_MODE_DNS,
-        EGRESS_MODE_DNS_NFT,
-        EGRESS_MODE_FORWARD,
-    ] = Field(
+    mode: Literal["dns", "dns+nft", "forward"] = Field(
         default=EGRESS_MODE_DNS,
         description=(
             "Egress enforcement passed to the sidecar as OPENSANDBOX_EGRESS_MODE (dns, dns+nft or forward). "
@@ -1742,6 +1840,16 @@ class PostgreSQLStoreConfig(BaseModel):
         return self
 
 
+class LifecycleHistoryConfig(BaseModel):
+    enabled: bool = Field(
+        default=False,
+        description=(
+            "When true with store.type=postgresql, persist sandbox create/delete to "
+            "sandbox_lifecycle_history for Console history (async, best-effort)."
+        ),
+    )
+
+
 class StoreConfig(BaseModel):
     type: Literal["sqlite", "postgresql"] = Field(
         default="sqlite",
@@ -1759,6 +1867,10 @@ class StoreConfig(BaseModel):
         default_factory=PostgreSQLStoreConfig,
         description="PostgreSQL settings used when store.type is 'postgresql'.",
     )
+    lifecycle_history: LifecycleHistoryConfig = Field(
+        default_factory=LifecycleHistoryConfig,
+        description="Optional sandbox lifecycle history rows (PostgreSQL only).",
+    )
 
     @model_validator(mode="after")
     def require_postgresql_dsn(self) -> "StoreConfig":
@@ -1769,6 +1881,14 @@ class StoreConfig(BaseModel):
             raise ValueError(
                 "store.postgresql.dsn or "
                 f"{POSTGRESQL_DSN_ENV_VAR} must be set when store.type is 'postgresql'."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def require_postgresql_for_lifecycle_history(self) -> "StoreConfig":
+        if self.lifecycle_history.enabled and self.type != "postgresql":
+            raise ValueError(
+                "store.lifecycle_history.enabled requires store.type = 'postgresql'"
             )
         return self
 
@@ -1804,13 +1924,30 @@ class TenantsConfig(BaseModel):
     )
     auth_token: Optional[str] = Field(
         default=None,
+        repr=False,
         description="Optional token value for provider-level authentication to HTTP endpoint.",
     )
 
     @model_validator(mode="after")
     def require_endpoint_for_http(self) -> "TenantsConfig":
-        if self.provider == "http" and not self.endpoint:
-            raise ValueError("[tenants] endpoint must be set when provider='http'.")
+        if self.provider == "http":
+            raw_endpoint = (self.endpoint or "").strip()
+            if not raw_endpoint:
+                raise ValueError("[tenants] endpoint must be set when provider='http'.")
+            parsed = urlsplit(raw_endpoint)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise ValueError(
+                    "[tenants] endpoint must be a valid http:// or https:// URL when provider='http'."
+                )
+            self.endpoint = raw_endpoint
+        has_header = bool(self.auth_header and self.auth_header.strip())
+        has_token = bool(self.auth_token and self.auth_token.strip())
+        if (self.auth_header is not None or self.auth_token is not None) and (has_header != has_token):
+            raise ValueError(
+                "[tenants] auth_header and auth_token must both be non-empty when either is set."
+            )
+        if has_header and self.auth_header is not None:
+            self.auth_header = self.auth_header.strip()
         return self
 
     @model_validator(mode="after")
@@ -1954,6 +2091,8 @@ class AppConfig(BaseModel):
 
 _config: AppConfig | None = None
 _config_path: Path | None = None
+_last_warned_scan_deprecations: tuple[Path, tuple[str, ...]] | None = None
+_last_warned_unknown_keys: tuple[Path, tuple[str, ...]] | None = None
 
 
 def _resolve_config_path(path: str | Path | None = None) -> Path:
@@ -2043,9 +2182,113 @@ def _apply_secure_access_env_overrides(config: AppConfig) -> None:
     )
 
 
+def _warn_deprecated_scan_detection_fields(resolved_path: Path, config: AppConfig) -> None:
+    global _last_warned_scan_deprecations
+    deprecated_used = (
+        tuple(config.egress.scan_detection.deprecated_fields_used())
+        if config.egress is not None
+        else ()
+    )
+    if not deprecated_used:
+        _last_warned_scan_deprecations = None
+        return
+    # CLI startup calls load_config() before uvicorn imports main.py, which calls
+    # load_config() again in the same process; suppress duplicate warnings for the
+    # same config file and deprecated key set.
+    key = (resolved_path, deprecated_used)
+    if key == _last_warned_scan_deprecations:
+        return
+    _last_warned_scan_deprecations = key
+    joined = ", ".join(deprecated_used)
+    logger.warning(
+        f"[egress.scan_detection] field(s) {joined} are deprecated in 1.3.2 and will be "
+        "removed in 1.4.0; omit them to use built-in defaults."
+    )
+
+
+def _extract_model_types(annotation: Any) -> tuple[Optional[type[BaseModel]], Optional[type[BaseModel]]]:
+    """Return (direct BaseModel subclass, list-element BaseModel subclass) from a type annotation."""
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return annotation, None
+    origin = typing.get_origin(annotation)
+    if origin in (list, tuple, set, frozenset):
+        args = typing.get_args(annotation)
+        if args:
+            elem_model, _ = _extract_model_types(args[0])
+            return None, elem_model
+        return None, None
+    if origin is not None and origin not in (dict, Mapping):
+        for arg in typing.get_args(annotation):
+            if arg is type(None):
+                continue
+            direct_model, list_elem_model = _extract_model_types(arg)
+            if direct_model is not None or list_elem_model is not None:
+                return direct_model, list_elem_model
+    return None, None
+
+
+def _collect_unknown_toml_keys(
+    raw_data: Mapping[str, Any],
+    model_cls: type[BaseModel],
+    prefix: str = "",
+) -> list[str]:
+    """Collect unrecognized TOML key paths while preserving backward-compatible load."""
+    try:
+        resolved_hints = typing.get_type_hints(model_cls)
+    except Exception:
+        resolved_hints = {}
+
+    known_fields: dict[str, Any] = {}
+    for field_name, field_info in model_cls.model_fields.items():
+        annotation = resolved_hints.get(field_name, field_info.annotation)
+        known_fields[field_name] = annotation
+        if field_info.alias:
+            known_fields[field_info.alias] = annotation
+
+    unknown: list[str] = []
+    for key, value in raw_data.items():
+        key_path = f"{prefix}.{key}" if prefix else str(key)
+        if key not in known_fields:
+            unknown.append(key_path)
+            continue
+        direct_model, list_elem_model = _extract_model_types(known_fields[key])
+        if direct_model is not None and isinstance(value, Mapping):
+            unknown.extend(_collect_unknown_toml_keys(value, direct_model, key_path))
+        elif list_elem_model is not None and isinstance(value, list):
+            for idx, item in enumerate(value):
+                if isinstance(item, Mapping):
+                    unknown.extend(
+                        _collect_unknown_toml_keys(item, list_elem_model, f"{key_path}[{idx}]")
+                    )
+    return unknown
+
+
+def _warn_unknown_toml_keys(resolved_path: Path, raw_data: Mapping[str, Any]) -> None:
+    global _last_warned_unknown_keys
+    if not raw_data:
+        _last_warned_unknown_keys = None
+        return
+    unknown_keys = tuple(sorted(set(_collect_unknown_toml_keys(raw_data, AppConfig))))
+    if not unknown_keys:
+        _last_warned_unknown_keys = None
+        return
+    key = (resolved_path, unknown_keys)
+    if key == _last_warned_unknown_keys:
+        return
+    _last_warned_unknown_keys = key
+    joined = ", ".join(unknown_keys)
+    logger.warning(
+        f"Ignoring unknown configuration key(s) in {resolved_path}: {joined}"
+    )
+
+
 def load_config(path: str | Path | None = None) -> AppConfig:
     """Load configuration from TOML file and store it globally."""
-    global _config, _config_path
+    global _config, _config_path, _last_warned_scan_deprecations, _last_warned_unknown_keys
+
+    if _config is None:
+        _last_warned_scan_deprecations = None
+        _last_warned_unknown_keys = None
 
     resolved_path = _resolve_config_path(path)
     raw_data = _load_toml_data(resolved_path)
@@ -2059,6 +2302,8 @@ def load_config(path: str | Path | None = None) -> AppConfig:
 
     _apply_env_overrides(_config)
     _config_path = resolved_path
+    _warn_unknown_toml_keys(resolved_path, raw_data)
+    _warn_deprecated_scan_detection_fields(resolved_path, _config)
     return _config
 
 
@@ -2070,45 +2315,51 @@ def get_config() -> AppConfig:
     return _config
 
 
-def get_config_path() -> Path:
-    global _config_path
-    if _config_path is None:
-        _config_path = _resolve_config_path()
-    return _config_path
-
-
 __all__ = [
+    "API_KEY_ENV_VAR",
+    "AgentSandboxRuntimeConfig",
     "AppConfig",
-    "RenewIntentConfig",
-    "RenewIntentRedisConfig",
     "AutomationConfig",
-    "IdlePauseConfig",
-    "IdlePauseRedisConfig",
-    "ServerConfig",
-    "LogConfig",
-    "RuntimeConfig",
-    "IngressConfig",
-    "GatewayConfig",
-    "GatewayRouteModeConfig",
-    "SecureAccessConfig",
-    "SecureAccessKey",
-    "INGRESS_MODE_DIRECT",
-    "INGRESS_MODE_GATEWAY",
+    "CONFIG_ENV_VAR",
+    "DEFAULT_CONFIG_PATH",
     "DockerConfig",
-    "StorageConfig",
-    "StoreConfig",
-    "PostgreSQLStoreConfig",
-    "KubernetesRuntimeConfig",
-    "EgressConfig",
-    "EgressUpstreamProxyConfig",
     "EGRESS_MODE_DNS",
     "EGRESS_MODE_DNS_NFT",
     "EGRESS_MODE_FORWARD",
-    "SecureRuntimeConfig",
-    "DEFAULT_CONFIG_PATH",
-    "CONFIG_ENV_VAR",
+    "EgressConfig",
+    "EgressScanConfig",
+    "EgressUpstreamProxyConfig",
+    "ExecdConfig",
+    "ExecdInitResources",
+    "GATEWAY_ROUTE_MODE_HEADER",
+    "GATEWAY_ROUTE_MODE_URI",
+    "GATEWAY_ROUTE_MODE_WILDCARD",
+    "GatewayConfig",
+    "GatewayRouteModeConfig",
+    "INGRESS_MODE_DIRECT",
+    "INGRESS_MODE_GATEWAY",
+    "IdlePauseConfig",
+    "IdlePauseRedisConfig",
+    "IngressConfig",
+    "KubernetesRuntimeConfig",
+    "LifecycleHistoryConfig",
+    "LogConfig",
+    "OtelConfig",
     "POSTGRESQL_DSN_ENV_VAR",
+    "PostgreSQLStoreConfig",
+    "ProxyConfig",
+    "RenewIntentConfig",
+    "RenewIntentRedisConfig",
+    "RuntimeConfig",
+    "SECURE_ACCESS_ACTIVE_KEY_ENV_VAR",
+    "SECURE_ACCESS_KEYS_ENV_VAR",
+    "SecureAccessConfig",
+    "SecureAccessKey",
+    "SecureRuntimeConfig",
+    "ServerConfig",
+    "StorageConfig",
+    "StoreConfig",
+    "TenantsConfig",
     "get_config",
-    "get_config_path",
     "load_config",
 ]

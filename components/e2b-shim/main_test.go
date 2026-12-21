@@ -207,13 +207,23 @@ func TestRunServeStartsStopsAndServesHealthz(t *testing.T) {
 			}
 			resp.Body.Close()
 
-			notFound, err := client.Get("http://" + addr + "/v2/sandboxes")
-			if err != nil {
-				t.Fatalf("GET /v2/sandboxes: %v", err)
-			}
-			notFound.Body.Close()
-			if notFound.StatusCode != http.StatusNotFound {
-				t.Errorf("GET /v2/sandboxes: status = %d, want 404", notFound.StatusCode)
+			for _, route := range []struct{ method, path string }{
+				{http.MethodGet, "/v2/sandboxes"},
+				{http.MethodPost, "/compat/e2b/v2/sandboxes"},
+				{http.MethodDelete, "/compat/e2b/sandboxes/sbx-1"},
+			} {
+				req, err := http.NewRequestWithContext(ctx, route.method, "http://"+addr+route.path, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				notFound, err := client.Do(req)
+				if err != nil {
+					t.Fatalf("%s %s: %v", route.method, route.path, err)
+				}
+				notFound.Body.Close()
+				if notFound.StatusCode != http.StatusNotFound {
+					t.Errorf("%s %s: status = %d, want 404", route.method, route.path, notFound.StatusCode)
+				}
 			}
 
 			cancel()

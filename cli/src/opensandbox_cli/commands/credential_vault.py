@@ -21,21 +21,40 @@ from typing import Any
 
 import click
 import yaml
+from opensandbox.models.sandboxes import (
+    Credential,
+    CredentialBinding,
+    CredentialBindingMutationSet,
+    CredentialMutationSet,
+)
+from pydantic import BaseModel, ValidationError
 
 from opensandbox_cli.client import ClientContext
-from opensandbox_cli.utils import handle_errors, output_option, prepare_output
+from opensandbox_cli.utils import (
+    handle_errors,
+    output_option,
+    prepare_output,
+    validation_message,
+)
 
 
 def _read_payload(payload_file: str) -> dict[str, Any]:
-    """Read a JSON/YAML object from a file path or stdin."""
+    """Read a JSON/YAML object from a file path, FIFO, or stdin."""
     try:
         if payload_file == "-":
             raw = click.get_text_stream("stdin").read()
         else:
             path = Path(payload_file)
-            if not path.is_file():
-                raise click.ClickException(f"Payload file not found: {payload_file}")
-            raw = path.read_text(encoding="utf-8")
+            if path.is_dir():
+                raise click.ClickException(
+                    f"Payload path is a directory: {payload_file}"
+                )
+            try:
+                raw = path.read_text(encoding="utf-8")
+            except FileNotFoundError as exc:
+                raise click.ClickException(
+                    f"Payload file not found: {payload_file}"
+                ) from exc
         payload = yaml.safe_load(raw)
     except click.ClickException:
         raise
@@ -49,6 +68,62 @@ def _read_payload(payload_file: str) -> dict[str, Any]:
     return payload
 
 
+def _reject_unknown_keys(
+    mapping: dict[str, Any], allowed: set[str], *, context: str
+) -> None:
+    unknown = sorted(set(mapping) - allowed)
+    if unknown:
+        raise click.ClickException(
+            f"{context} has unsupported fields: {', '.join(unknown)}."
+        )
+
+
+def _validate_items(
+    items: list[Any], model_type: type[BaseModel], *, label: str
+) -> None:
+    """Validate items locally without echoing secret input_value on errors."""
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise click.ClickException(
+                f"Credential vault {label} at index {index} must be an object."
+            )
+        try:
+            model_type.model_validate(item)
+        except ValidationError as exc:
+            raise click.ClickException(
+                f"Invalid credential vault {label} at index {index}: "
+                f"{validation_message(exc)}"
+            ) from exc
+
+
+def _validate_mutation_set(
+    mutations: dict[str, Any] | None,
+    set_type: type[BaseModel],
+    item_type: type[BaseModel],
+    *,
+    field_name: str,
+    item_label: str,
+) -> None:
+    if mutations is None:
+        return
+    _reject_unknown_keys(
+        mutations,
+        {"add", "replace", "delete"},
+        context=f"Credential vault patch field '{field_name}'",
+    )
+    try:
+        set_type.model_validate(mutations)
+    except ValidationError as exc:
+        raise click.ClickException(
+            f"Invalid credential vault patch '{field_name}': "
+            f"{validation_message(exc)}"
+        ) from exc
+    for action in ("add", "replace"):
+        entries = mutations.get(action)
+        if entries is not None:
+            _validate_items(entries, item_type, label=f"{field_name}.{action} {item_label}")
+
+
 def _require_list(payload: dict[str, Any], key: str) -> list[Any]:
     value = payload.get(key)
     if not isinstance(value, list):
@@ -57,7 +132,15 @@ def _require_list(payload: dict[str, Any], key: str) -> list[Any]:
 
 
 def _get_expected_revision(payload: dict[str, Any]) -> int | None:
-    raw = payload.get("expectedRevision", payload.get("expected_revision"))
+    if "expectedRevision" in payload and "expected_revision" in payload:
+        raise click.ClickException(
+            "Credential vault patch payload cannot set both 'expectedRevision' and 'expected_revision'."
+        )
+    raw = (
+        payload["expectedRevision"]
+        if "expectedRevision" in payload
+        else payload.get("expected_revision")
+    )
     if raw is None:
         return None
     if type(raw) is not int:
@@ -102,8 +185,13 @@ def credential_vault_create(
     """Create the initial Credential Vault state."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
     payload = _read_payload(payload_file)
+    _reject_unknown_keys(
+        payload, {"credentials", "bindings"}, context="Credential vault payload"
+    )
     credentials = _require_list(payload, "credentials")
     bindings = _require_list(payload, "bindings")
+    _validate_items(credentials, Credential, label="credential")
+    _validate_items(bindings, CredentialBinding, label="binding")
 
     sandbox = obj.connect_sandbox(sandbox_id)
     try:
@@ -156,17 +244,37 @@ def credential_vault_patch(
     """Atomically mutate credentials and bindings."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
     payload = _read_payload(payload_file)
+    _reject_unknown_keys(
+        payload,
+        {"expectedRevision", "expected_revision", "credentials", "bindings"},
+        context="Credential vault patch payload",
+    )
+    expected_revision = _get_expected_revision(payload)
     credentials = _optional_object(payload, "credentials")
     bindings = _optional_object(payload, "bindings")
     if credentials is None and bindings is None:
         raise click.ClickException(
             "Credential vault patch payload must include credentials or bindings."
         )
+    _validate_mutation_set(
+        credentials,
+        CredentialMutationSet,
+        Credential,
+        field_name="credentials",
+        item_label="credential",
+    )
+    _validate_mutation_set(
+        bindings,
+        CredentialBindingMutationSet,
+        CredentialBinding,
+        field_name="bindings",
+        item_label="binding",
+    )
 
     sandbox = obj.connect_sandbox(sandbox_id)
     try:
         state = sandbox.credential_vault.patch(
-            expected_revision=_get_expected_revision(payload),
+            expected_revision=expected_revision,
             credentials=credentials,
             bindings=bindings,
         )

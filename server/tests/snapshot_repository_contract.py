@@ -90,6 +90,27 @@ class SnapshotRepositoryContract:
         assert loaded.updated_at == record.updated_at
         assert repository.get("missing") is None
 
+    @pytest.mark.parametrize("envs", [None, {}, {"UNICODE": "你好 café", "EMPTY": ""}])
+    @pytest.mark.parametrize("auth_enabled", [False, True])
+    def test_runtime_config_roundtrip(
+        self, repository: SnapshotRepository, envs, auth_enabled
+    ) -> None:
+        record = snapshot_record("snap-runtime-config", "fsb-source", datetime.now(timezone.utc))
+        record.restore_config = SnapshotRestoreConfig(
+            backend="fsb", runtime_envs=envs, execd_auth_enabled=auth_enabled
+        )
+        repository.create(record)
+        assert repository.get(record.id).restore_config == record.restore_config
+        assert repository.list(SnapshotListQuery(page=1, page_size=10)).items[0].restore_config == record.restore_config
+
+        record.status.state = SnapshotState.READY
+        record.restore_config.image = "snapshot-template"
+        assert repository.update_if_state(record, SnapshotState.CREATING)
+        assert repository.get(record.id).restore_config == record.restore_config
+        record.name = "updated"
+        repository.update(record)
+        assert repository.get(record.id).restore_config == record.restore_config
+
     def test_lists_and_updates_records(self, repository: SnapshotRepository) -> None:
         now = datetime.now(timezone.utc)
         first = snapshot_record("snap-001", "sbx-001", now, namespace="tenant-a")
@@ -258,3 +279,50 @@ class SnapshotRepositoryContract:
         repository.delete(original.id)
         repository.delete(original.id)
         assert repository.get(original.id) is None
+
+    def test_persists_and_updates_fsb_artifact_metadata(
+        self, repository: SnapshotRepository
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        creating = snapshot_record(
+            "snap-fsb-001",
+            "fsb-sbx-001",
+            now,
+            namespace="tenant-a",
+            mode="rootfsOnly",
+        )
+        creating.restore_config = SnapshotRestoreConfig(
+            image=None,
+            backend="fsb",
+            limits={"cpu": "1", "memory": "2Gi"},
+            pool_ref="pool-fc",
+        )
+        repository.create(creating)
+
+        loaded_creating = repository.get(creating.id)
+        assert loaded_creating is not None
+        assert loaded_creating.restore_config.pool_ref == "pool-fc"
+        assert loaded_creating.restore_config.manifest_ref is None
+
+        ready = snapshot_record(
+            creating.id,
+            creating.source_sandbox_id,
+            creating.created_at,
+            SnapshotState.READY,
+            namespace="tenant-a",
+            mode="rootfsOnly",
+        )
+        ready.restore_config = SnapshotRestoreConfig(
+            image="oci://registry.example.com/snapshots/demo@sha256:" + "b" * 64,
+            backend="fsb",
+            limits={"cpu": "1", "memory": "2Gi"},
+            manifest_ref="oci://registry.example.com/snapshots/demo@sha256:" + "b" * 64,
+            artifact_digest="b" * 64,
+            fsb_snapshot_id="fsb-snap-pair-123",
+            pool_ref="pool-fc",
+        )
+        assert repository.update_if_state(ready, SnapshotState.CREATING) is True
+
+        loaded_ready = repository.get(creating.id)
+        assert loaded_ready is not None
+        assert loaded_ready.restore_config == ready.restore_config

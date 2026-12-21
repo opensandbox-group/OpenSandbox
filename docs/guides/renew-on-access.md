@@ -17,6 +17,8 @@ Sandboxes that omit `lifecycle.renewalPolicy` never auto-renew, even when cluste
 | **Kubernetes (`BatchSandbox` / Pod)** | Yes | Works with both standalone Pods and `extensions.poolRef` pooled allocations (via Ingress Gateway + Redis, or Server reverse proxy). |
 | **Fast Sandbox (`fsb-`)** | No (`400 Bad Request`) | Not supported on Fast Sandbox; use [Auto-Pause & Wake-on-Access](/guides/auto-pause-wake) to reclaim idle compute and pass a longer `timeout` or call `renew` explicitly. |
 
+Custom Kubernetes providers must set `expiration_field` for a versioned CRD update or implement `extend_expiration` atomically. Otherwise, the server rejects automatic renewals and leaves manual renewals available.
+
 ## Opt In a Sandbox (`renewalPolicy`)
 
 Set `lifecycle.renewalPolicy.extendSeconds` (`300`–`86400` seconds, i.e., 5 minutes to 24 hours) when creating the sandbox:

@@ -51,6 +51,7 @@ from opensandbox_server.services.constants import (
     EXECD_ACCESS_TOKEN_ENV,
     EXECD_INIT_AUTH_ENV,
     SANDBOX_ID_LABEL,
+    SANDBOX_MANAGED_PVCS_ANNOTATION,
     SANDBOX_MANAGED_VOLUMES_LABEL,
     SANDBOX_TENANT_LABEL,
     SandboxErrorCodes,
@@ -69,6 +70,7 @@ from opensandbox_server.services.k8s.create_helpers import _build_create_workloa
 from opensandbox_server.services.k8s.error_helpers import (
     _build_k8s_api_error,
     _build_quota_exceeded_error,
+    _build_sandbox_not_found_error,
     _is_not_found_error,
     _quota_rejection_message,
 )
@@ -82,6 +84,11 @@ from opensandbox_server.services.k8s.endpoint_resolver import (
     _attach_secure_access_headers,
 )
 from opensandbox_server.services.k8s.list_helpers import build_sandbox_label_selector
+from opensandbox_server.services.k8s.pvc_inventory import (
+    ManagedPvc,
+    encode_managed_pvcs,
+    managed_pvcs_from_workload,
+)
 from opensandbox_server.services.k8s.status_helpers import (
     _is_pool_capacity_exhausted_status,
     _is_quota_exhausted_status,
@@ -153,6 +160,11 @@ def _is_namespace_not_found(exc: Exception) -> bool:
         return False
 
 
+def _pvc_uid(pvc: Any) -> Optional[str]:
+    uid = getattr(getattr(pvc, "metadata", None), "uid", None)
+    return uid if isinstance(uid, str) and uid else None
+
+
 def _deleted_before_ready_error(sandbox_id: str, detail: Optional[str] = None) -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_409_CONFLICT,
@@ -213,15 +225,14 @@ class KubernetesSandboxService(
 
         self.ingress_config = self.app_config.ingress
 
-        self.namespace = self.app_config.kubernetes.namespace
+        self.namespace = self.app_config.kubernetes.namespace or "default"
         self.execd_image = runtime_config.execd_image
         self._execd_token_manager: Optional[ExecdTokenManager] = None
         execd_cfg = self.app_config.execd
         if execd_cfg and execd_cfg.auth_signing_key_file:
             self._execd_token_manager = ExecdTokenManager(execd_cfg)
             logger.info(
-                "Initialized execd HMAC token manager from %s",
-                execd_cfg.auth_signing_key_file,
+                f"Initialized execd HMAC token manager from {execd_cfg.auth_signing_key_file}"
             )
         self._tenant_provider: Optional[TenantProvider] = None
         self._jwks_invalidator: Optional[Any] = None
@@ -272,8 +283,47 @@ class KubernetesSandboxService(
     def set_tenant_provider(self, provider: object) -> None:
         self._tenant_provider = provider  # type: ignore[assignment]
 
+    def close(self) -> None:
+        self.k8s_client.stop_informers()
+
     def _ensure_execd_auth_env_allowed(self, request: CreateSandboxRequest) -> None:
-        if request.env and any(k.upper() == EXECD_INIT_AUTH_ENV for k in request.env):
+        if request.env:
+            app_cfg = getattr(self, "app_config", None)
+            has_operator_isolation_cfg = (
+                app_cfg is not None
+                and app_cfg.runtime.execd_isolation_config is not None
+            )
+            for key, value in request.env.items():
+                if (
+                    has_operator_isolation_cfg
+                    and isinstance(key, str)
+                    and key.startswith("EXECD_ISOLATION_CONFIG=")
+                    and "\x00" not in key
+                ):
+                    continue
+                if not isinstance(key, str) or not key or "=" in key or "\x00" in key:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail={
+                            "code": SandboxErrorCodes.INVALID_PARAMETER,
+                            "message": (
+                                f"Invalid environment variable name {key!r}: "
+                                "must be a non-empty string without '=' or NUL characters."
+                            ),
+                        },
+                    )
+                if isinstance(value, str) and "\x00" in value:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail={
+                            "code": SandboxErrorCodes.INVALID_PARAMETER,
+                            "message": (
+                                f"Invalid environment variable '{key}': "
+                                "value must not contain NUL characters."
+                            ),
+                        },
+                    )
+        if request.env and any(k.strip().upper() == EXECD_INIT_AUTH_ENV for k in request.env):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
@@ -286,7 +336,7 @@ class KubernetesSandboxService(
             )
         if self._execd_token_manager is None:
             return
-        if request.env and EXECD_ACCESS_TOKEN_ENV in request.env:
+        if request.env and any(k.strip() == EXECD_ACCESS_TOKEN_ENV for k in request.env):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
@@ -368,21 +418,20 @@ class KubernetesSandboxService(
             selector = f"{SANDBOX_ID_LABEL}={sandbox_id}"
             workloads = self.workload_provider.list_workloads_all_namespaces(selector)
             namespaces = {
-                (workload.get("metadata") or {}).get("namespace")
+                ns
                 for workload in workloads
+                if isinstance((ns := (workload.get("metadata") or {}).get("namespace")), str) and ns
             }
-            namespaces.discard(None)
             if len(namespaces) == 1:
                 return namespaces.pop()
             if namespaces:
                 # Duplicate sandbox-id labels across namespaces: resolving by
                 # picking one arbitrarily could act on the wrong sandbox.
+                joined_namespaces = ", ".join(sorted(namespaces))
                 logger.warning(
-                    "cluster-wide lookup for sandbox %s matched %d namespaces "
-                    "(%s); treating as unresolved (duplicate sandbox labels?)",
-                    sandbox_id,
-                    len(namespaces),
-                    ", ".join(sorted(namespaces)),
+                    f"cluster-wide lookup for sandbox {sandbox_id} matched {len(namespaces)} "
+                    f"namespaces ({joined_namespaces}); treating as unresolved "
+                    "(duplicate sandbox labels?)"
                 )
         except ApiException as exc:
             if exc.status == 403:
@@ -391,23 +440,20 @@ class KubernetesSandboxService(
                 self._cluster_lookup_forbidden_monotonic = time.monotonic()
                 logger.warning(
                     "cluster-wide sandbox lookup denied (missing RBAC list "
-                    "permission for the service account?); backing off %.0fs; "
-                    "renew intents for sandboxes outside namespace %s will be "
-                    "skipped until access is granted",
-                    _CLUSTER_LOOKUP_FORBIDDEN_BACKOFF_SECONDS,
-                    self.namespace,
+                    "permission for the service account?); backing off "
+                    f"{_CLUSTER_LOOKUP_FORBIDDEN_BACKOFF_SECONDS:.0f}s; "
+                    f"renew intents for sandboxes outside namespace {self.namespace} "
+                    "will be skipped until access is granted"
                 )
             else:
                 logger.debug(
-                    "cluster-wide sandbox lookup failed for %s",
-                    sandbox_id,
+                    f"cluster-wide sandbox lookup failed for {sandbox_id}",
                     exc_info=True,
                 )
             return None
         except Exception:
             logger.debug(
-                "cluster-wide sandbox lookup failed for %s",
-                sandbox_id,
+                f"cluster-wide sandbox lookup failed for {sandbox_id}",
                 exc_info=True,
             )
             return None
@@ -801,7 +847,11 @@ class KubernetesSandboxService(
         """Validate that secure access can be enforced for the configured exposure mode."""
         if not request.secure_access:
             return
-        if self.ingress_config and self.ingress_config.mode == INGRESS_MODE_GATEWAY:
+        if (
+            self.ingress_config
+            and self.ingress_config.mode == INGRESS_MODE_GATEWAY
+            and getattr(self.workload_provider, "ingress_enabled", True)
+        ):
             return
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -809,7 +859,9 @@ class KubernetesSandboxService(
                 "code": SandboxErrorCodes.INVALID_PARAMETER,
                 "message": (
                     "secureAccess is currently supported only for Kubernetes sandboxes exposed "
-                    "through ingress.mode='gateway'. Configure ingress gateway mode or disable secureAccess."
+                    "through ingress.mode='gateway' with workload ingress routing enabled. "
+                    "Configure ingress gateway mode (and agent_sandbox.ingress_enabled=true when using "
+                    "agent-sandbox) or disable secureAccess."
                 ),
             },
         )
@@ -828,7 +880,25 @@ class KubernetesSandboxService(
                 },
             )
 
-    def _ensure_pvc_volumes(self, volumes: list, sandbox_id: str) -> list[str]:
+    def _publish_pool_history_shape(self, pool_manifest: dict[str, Any] | None) -> None:
+        """Audit the Pool template. BatchSandbox ignores request image and limits."""
+        if not pool_manifest:
+            return
+        from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
+        from opensandbox_server.services.lifecycle_history import (
+            publish_lifecycle_history_shape,
+            shape_from_pool_manifest,
+        )
+
+        if not isinstance(self.workload_provider, BatchSandboxProvider):
+            return
+        shape = shape_from_pool_manifest(pool_manifest)
+        publish_lifecycle_history_shape(
+            image_uri=shape.image_uri,
+            resource_limits=shape.resource_limits,
+        )
+
+    def _ensure_pvc_volumes(self, volumes: list, sandbox_id: str) -> list[ManagedPvc]:
         """
         Ensure that PVC volumes exist before creating the workload.
 
@@ -841,12 +911,13 @@ class KubernetesSandboxService(
         deletion in ``_cleanup_managed_pvcs``. Pre-existing PVCs and PVCs auto-
         created without the opt-in are never deleted by the server.
 
-        Returns the list of claim names that were freshly created with the
-        managed-by labels in this call. The caller uses this list to attach
-        ``ownerReferences`` to the workload CR once it is created, so
-        controller-driven CR deletion (TTL expiry, cascade delete) also
-        garbage-collects the PVC. PVCs that were already present, opt-out
-        PVCs, and PVCs we failed to create are excluded from the list.
+        Returns the claims, with their UIDs, that were freshly created with the
+        managed-by labels in this call. The caller records this inventory on
+        the workload CR so ``delete_sandbox`` can skip label discovery, and
+        attaches ``ownerReferences`` so controller-driven CR deletion (TTL
+        expiry, cascade delete) also garbage-collects the PVC. PVCs that were
+        already present, opt-out PVCs, and PVCs we failed to create are
+        excluded from the list.
 
         Fails closed when the service account cannot read PVCs (403 on
         ``get``): the ownership pre-pass cannot run, and silently mounting a
@@ -927,7 +998,7 @@ class KubernetesSandboxService(
             if existing is not None:
                 self._reject_pvc_owned_by_other_sandbox(existing, claim_name, sandbox_id)
 
-        managed_pvcs: list[str] = []
+        managed_pvcs: list[ManagedPvc] = []
         seen_claims: set[str] = set()
         for vol in volumes:
             if vol.pvc is None or not vol.pvc.create_if_not_exists:
@@ -953,28 +1024,29 @@ class KubernetesSandboxService(
                 pvc_labels[SANDBOX_MANAGED_VOLUMES_LABEL] = "server"
                 pvc_labels[SANDBOX_ID_LABEL] = sandbox_id
 
+            pvc_spec: Dict[str, Any] = {
+                "accessModes": access_modes,
+                "resources": {"requests": {"storage": storage}},
+            }
+            if storage_class is not None:
+                pvc_spec["storageClassName"] = storage_class
             pvc_body = V1PersistentVolumeClaim(
                 metadata=V1ObjectMeta(
                     name=claim_name,
                     namespace=self._resolve_namespace(),
                     labels=pvc_labels or None,
                 ),
-                spec={
-                    "accessModes": access_modes,
-                    "resources": {"requests": {"storage": storage}},
-                },
+                spec=pvc_spec,
             )
-            if storage_class is not None:
-                pvc_body.spec["storageClassName"] = storage_class
 
             try:
-                self.k8s_client.create_pvc(self._resolve_namespace(), pvc_body)
+                created = self.k8s_client.create_pvc(self._resolve_namespace(), pvc_body)
                 logger.info(
                     f"Auto-created PVC '{claim_name}' (size={storage}, class={storage_class or '<default>'}) "
                     f"in namespace '{self._resolve_namespace()}'"
                 )
                 if is_managed:
-                    managed_pvcs.append(claim_name)
+                    managed_pvcs.append(ManagedPvc(name=claim_name, uid=_pvc_uid(created)))
             except ApiException as e:
                 if e.status == 409:
                     # Race: another request created the PVC between our
@@ -1023,6 +1095,9 @@ class KubernetesSandboxService(
                         )
                     self._reject_pvc_owned_by_other_sandbox(racer, claim_name, sandbox_id)
                     # Don't add to managed_pvcs — whoever created it owns it.
+                    # Sandbox ids are generated per request, so the racer is
+                    # either unlabeled or labeled for another sandbox (rejected
+                    # above); a same-id racer is not reachable.
                     logger.info(f"PVC '{claim_name}' was created concurrently, proceeding")
                 elif e.status == 403:
                     logger.warning(
@@ -1062,8 +1137,9 @@ class KubernetesSandboxService(
         Letting a new sandbox mount a PVC owned by another would expose the
         new sandbox to the owner's cleanup (label sweep on delete, or
         ownerReference GC on TTL/cascade) yanking the storage out mid-run.
-        Same-sandbox retries (matching id) and unlabeled user-managed PVCs
-        are intentionally allowed.
+        Unlabeled user-managed PVCs are allowed. A matching id is also
+        allowed, but ids are generated per request, so that branch is
+        defensive rather than reachable.
         """
         meta = getattr(pvc, "metadata", None)
         existing_labels = getattr(meta, "labels", None) or {}
@@ -1085,7 +1161,7 @@ class KubernetesSandboxService(
 
     def _attach_pvc_owner_references(
         self,
-        claim_names: list[str],
+        claims: list[ManagedPvc],
         workload_info: dict,
     ) -> None:
         """
@@ -1098,7 +1174,7 @@ class KubernetesSandboxService(
         ``_cleanup_managed_pvcs`` path remains as a fallback for the
         ``delete_sandbox`` API.
         """
-        if not claim_names:
+        if not claims:
             return
         owner_uid = workload_info.get("uid")
         owner_name = workload_info.get("name")
@@ -1123,11 +1199,15 @@ class KubernetesSandboxService(
             # controller=False — we don't claim ownership semantics beyond GC.
             "controller": False,
         }
-        patch_body = {"metadata": {"ownerReferences": [owner_ref]}}
-
-        for name in claim_names:
+        for claim in claims:
+            name = claim.name
+            patch_metadata: dict[str, Any] = {"ownerReferences": [owner_ref]}
+            if claim.uid:
+                # uid is immutable, so a claim replaced since creation rejects
+                # the patch instead of inheriting this sandbox's GC owner.
+                patch_metadata["uid"] = claim.uid
             try:
-                self.k8s_client.patch_pvc(self._resolve_namespace(), name, patch_body)
+                self.k8s_client.patch_pvc(self._resolve_namespace(), name, {"metadata": patch_metadata})
                 logger.debug(
                     f"sandbox={owner_name} | attached ownerReference {owner_kind}/{owner_name} to PVC '{name}'"
                 )
@@ -1180,18 +1260,27 @@ class KubernetesSandboxService(
         # Accepted deletion allows cleanup; PVC protection retains in-use claims
         # until pod teardown.
         workload_left_alive = False
-        created_managed_pvcs: list[str] = []
-        provisioning_workload = False
+        rollback_attempted = False
+        created_managed_pvcs: list[ManagedPvc] = []
+        # None until provisioning returns: a partial failure leaves the inventory unknown.
+        known_managed_pvcs: Optional[list[ManagedPvc]] = None
 
         def rollback_workload() -> None:
-            nonlocal workload_left_alive
+            nonlocal workload_left_alive, rollback_attempted
+            if rollback_attempted:
+                return
+            rollback_attempted = True
             try:
                 self.workload_provider.delete_workload(sandbox_id, self._resolve_namespace())
             except Exception as exc:
-                workload_absent = exc.status == 404 if isinstance(exc, ApiException) else _is_not_found_error(exc)
+                workload_absent = _is_not_found_error(exc)
                 if not workload_absent:
-                    logger.error("Failed to roll back sandbox %s", sandbox_id, exc_info=exc)
+                    logger.error(f"Failed to roll back sandbox {sandbox_id}", exc_info=exc)
                     return
+                logger.info(
+                    f"Cleanup found no workload for sandbox {sandbox_id} "
+                    "(already gone); treating as deleted"
+                )
             workload_left_alive = False
 
         try:
@@ -1201,22 +1290,25 @@ class KubernetesSandboxService(
             )
             # Delegate provider/pool preflight checks (e.g. poolRef existence and
             # pool-mode field compatibility) before any PVC or CR side effects.
-            await asyncio.to_thread(
+            validated_pool = await asyncio.to_thread(
                 self.workload_provider.validate_create_request,
                 request,
                 self._resolve_namespace(),
             )
+            pool_manifest = validated_pool if isinstance(validated_pool, dict) else None
             self._ensure_network_policy_support(request)
 
             tenant = get_current_tenant()
-            context = _build_create_workload_context(
+            resolved_ns = self._resolve_namespace()
+            context = await asyncio.to_thread(
+                _build_create_workload_context,
                 app_config=self.app_config,
                 request=request,
                 sandbox_id=sandbox_id,
                 created_at=created_at,
                 egress_token_factory=generate_egress_token,
                 secure_access_token_factory=generate_secure_access_token,
-                sandbox_namespace=self._resolve_namespace(),
+                sandbox_namespace=resolved_ns,
                 tenant_name=tenant.name if tenant is not None else None,
             )
             if tenant is not None:
@@ -1231,9 +1323,12 @@ class KubernetesSandboxService(
                 created_managed_pvcs = await _finish_kubernetes_write(
                     self._ensure_pvc_volumes, request.volumes, sandbox_id
                 )
+            encoded_pvcs = encode_managed_pvcs(created_managed_pvcs)
+            if encoded_pvcs is not None:
+                context.annotations[SANDBOX_MANAGED_PVCS_ANNOTATION] = encoded_pvcs
+                known_managed_pvcs = created_managed_pvcs
 
             # ValueError means preflight rejected without creating a CR; other failures need rollback before PVC cleanup.
-            provisioning_workload = True
             workload_left_alive = True
             try:
                 workload_info = await _finish_kubernetes_write(
@@ -1267,22 +1362,21 @@ class KubernetesSandboxService(
                     raise _build_quota_exceeded_error(quota_error_message)
                 raise
 
-            provisioning_workload = False
             logger.info(
                 f"Created sandbox: id={sandbox_id}, workload={workload_info.get('name')}"
             )
 
-            # Attach ownerReferences so K8s GC removes PVCs whenever the CR is
-            # deleted — including TTL expiry handled by the controller, which
-            # never invokes our delete_sandbox API and so bypasses
-            # _cleanup_managed_pvcs.
-            await asyncio.to_thread(
-                self._attach_pvc_owner_references,
-                created_managed_pvcs,
-                workload_info,
-            )
-
             try:
+                # Attach ownerReferences so K8s GC removes PVCs whenever the CR is
+                # deleted — including TTL expiry handled by the controller, which
+                # never invokes our delete_sandbox API and so bypasses
+                # _cleanup_managed_pvcs.
+                await _finish_kubernetes_write(
+                    self._attach_pvc_owner_references,
+                    created_managed_pvcs,
+                    workload_info,
+                )
+
                 kubernetes_config = self.app_config.kubernetes
                 assert kubernetes_config is not None
                 workload = await self._wait_for_sandbox_ready(
@@ -1292,10 +1386,11 @@ class KubernetesSandboxService(
                     pool_acquisition_timeout_seconds=kubernetes_config.pool_acquisition_timeout_seconds,
                     workload_created=True,
                 )
-                
-                status_info = _normalize_create_status(
-                    self.workload_provider.get_status(workload)
+
+                raw_status = await asyncio.to_thread(
+                    self.workload_provider.get_status, workload
                 )
+                status_info = _normalize_create_status(raw_status)
                 effective_platform = _extract_platform_from_workload(workload)
                 if isinstance(workload, dict):
                     annotations = workload.get("metadata", {}).get("annotations") or {}
@@ -1324,34 +1419,22 @@ class KubernetesSandboxService(
                 # the eventual cleanup.
                 managed_pvcs_may_exist = False
                 workload_left_alive = False
+                from opensandbox_server.services.lifecycle_history import (
+                    lifecycle_history_enabled,
+                )
+
+                if lifecycle_history_enabled():
+                    self._publish_pool_history_shape(pool_manifest)
                 return response
 
-            except HTTPException as e:
-                try:
+            except BaseException as e:
+                if workload_left_alive:
                     logger.error(f"Creation failed, cleaning up sandbox {sandbox_id}: {e}")
-                    await asyncio.to_thread(
-                        self.workload_provider.delete_workload,
-                        sandbox_id,
-                        self._resolve_namespace(),
-                    )
-                    workload_left_alive = False
-                except Exception as cleanup_ex:
-                    # 404 means the CR is already gone (e.g. controller deleted
-                    # it on TTL expiry while we were waiting) — that's the same
-                    # safe state as a successful rollback, so allow the PVC
-                    # sweep to proceed.
-                    if _is_not_found_error(cleanup_ex):
-                        workload_left_alive = False
-                        logger.info(
-                            f"Cleanup found no workload for sandbox {sandbox_id} "
-                            f"(already gone); treating as deleted"
-                        )
-                    else:
-                        logger.error(f"Failed to cleanup sandbox {sandbox_id}", exc_info=cleanup_ex)
+                    await _finish_kubernetes_write(rollback_workload)
                 raise
 
         except asyncio.CancelledError:
-            if provisioning_workload and workload_left_alive:
+            if workload_left_alive:
                 await _finish_kubernetes_write(rollback_workload)
             raise
         except HTTPException:
@@ -1405,7 +1488,9 @@ class KubernetesSandboxService(
                     # anything else. Offload — the sync list+delete loop would
                     # otherwise stall the event loop when the API server is
                     # slow or several PVCs need sweeping.
-                    await _finish_kubernetes_write(self._cleanup_managed_pvcs, sandbox_id)
+                    await _finish_kubernetes_write(
+                        self._cleanup_managed_pvcs, sandbox_id, known_managed_pvcs
+                    )
 
     def get_sandbox(self, sandbox_id: str) -> Sandbox:
         try:
@@ -1469,7 +1554,7 @@ class KubernetesSandboxService(
             # 404 as "workload gone" and sweeps still-live managed PVCs.
             _get_owned_workload_or_404(self.workload_provider, ns, sandbox_id)
         try:
-            _delete_workload_or_404(
+            workload = _delete_workload_or_404(
                 self.workload_provider,
                 ns,
                 sandbox_id,
@@ -1478,7 +1563,8 @@ class KubernetesSandboxService(
         except HTTPException as e:
             # Workload not found (404) still triggers managed-PVC cleanup so a
             # retry can sweep orphans; other errors leave the workload in place,
-            # so we must not delete its PVCs.
+            # so we must not delete its PVCs. The inventory annotation went
+            # away with the workload, so fall back to label discovery.
             if e.status_code == status.HTTP_404_NOT_FOUND:
                 if self._jwks_invalidator is not None:
                     self._jwks_invalidator(sandbox_id)
@@ -1490,9 +1576,13 @@ class KubernetesSandboxService(
 
         if self._jwks_invalidator is not None:
             self._jwks_invalidator(sandbox_id)
-        self._cleanup_managed_pvcs(sandbox_id)
+        self._cleanup_managed_pvcs(sandbox_id, managed_pvcs_from_workload(workload))
 
-    def _cleanup_managed_pvcs(self, sandbox_id: str) -> None:
+    def _cleanup_managed_pvcs(
+        self,
+        sandbox_id: str,
+        known_pvcs: Optional[list[ManagedPvc]] = None,
+    ) -> None:
         """
         Delete PVCs that were auto-created for this sandbox.
 
@@ -1501,10 +1591,19 @@ class KubernetesSandboxService(
         never touched. Errors are logged but never propagate — workload
         deletion has already succeeded and PVC cleanup is best-effort.
 
+        ``known_pvcs`` is the inventory recorded at creation. When it is set,
+        only those claims are read by name, and an empty inventory sends no
+        PVC requests. When it is None (legacy workload, workload already
+        gone, or partial provisioning), PVCs are discovered by label.
+
         Runs after workload deletion is accepted. Kubernetes keeps in-use
         claims in ``Terminating`` through the ``kubernetes.io/pvc-protection``
         finalizer until pod teardown completes.
         """
+        if known_pvcs is not None:
+            self._delete_known_managed_pvcs(sandbox_id, known_pvcs)
+            return
+
         selector = (
             f"{SANDBOX_MANAGED_VOLUMES_LABEL}=server,"
             f"{SANDBOX_ID_LABEL}={sandbox_id}"
@@ -1532,24 +1631,77 @@ class KubernetesSandboxService(
             name = getattr(metadata, "name", None) if metadata is not None else None
             if not name:
                 continue
+            if not self._delete_managed_pvc(sandbox_id, name, _pvc_uid(pvc)):
+                return
+
+    def _delete_known_managed_pvcs(self, sandbox_id: str, known_pvcs: list[ManagedPvc]) -> None:
+        """Delete recorded claims by name after an identity check, without a LIST."""
+        namespace = self._resolve_namespace()
+        for known in known_pvcs:
             try:
-                self.k8s_client.delete_pvc(self._resolve_namespace(), name)
-                logger.info(
-                    f"sandbox={sandbox_id} | deleted managed PVC '{name}' in namespace '{self._resolve_namespace()}'"
-                )
+                pvc = self.k8s_client.get_pvc(namespace, known.name)
             except ApiException as e:
                 if e.status == 403:
                     logger.warning(
-                        f"sandbox={sandbox_id} | no RBAC permission to delete PVC '{name}', skipping"
+                        f"sandbox={sandbox_id} | no RBAC permission to read PVC '{known.name}', "
+                        f"skipping managed-PVC cleanup"
                     )
-                    return  # Same SA — no point trying the rest
-                logger.warning(
-                    f"sandbox={sandbox_id} | failed to delete managed PVC '{name}': {e}"
-                )
+                    return
+                logger.warning(f"sandbox={sandbox_id} | failed to read managed PVC '{known.name}': {e}")
+                continue
             except Exception as e:
-                logger.warning(
-                    f"sandbox={sandbox_id} | failed to delete managed PVC '{name}': {e}"
+                logger.warning(f"sandbox={sandbox_id} | failed to read managed PVC '{known.name}': {e}")
+                continue
+            if pvc is None:
+                continue
+            metadata = getattr(pvc, "metadata", None)
+            labels = getattr(metadata, "labels", None) or {}
+            # A claim with another UID or without our labels is not the one we
+            # created; deleting it could remove user data.
+            if (
+                _pvc_uid(pvc) != known.uid
+                or labels.get(SANDBOX_MANAGED_VOLUMES_LABEL) != "server"
+                or labels.get(SANDBOX_ID_LABEL) != sandbox_id
+            ):
+                logger.info(
+                    f"sandbox={sandbox_id} | PVC '{known.name}' no longer matches the recorded "
+                    f"managed claim, skipping"
                 )
+                continue
+            if getattr(metadata, "deletion_timestamp", None):
+                continue
+            if not self._delete_managed_pvc(sandbox_id, known.name, known.uid):
+                return
+
+    def _delete_managed_pvc(self, sandbox_id: str, name: str, uid: Optional[str]) -> bool:
+        """Delete one managed claim. Return False when the remaining claims must be skipped."""
+        namespace = self._resolve_namespace()
+        try:
+            if self.k8s_client.delete_pvc(namespace, name, uid=uid):
+                logger.info(
+                    f"sandbox={sandbox_id} | deleted managed PVC '{name}' in namespace '{namespace}'"
+                )
+            else:
+                logger.info(f"sandbox={sandbox_id} | managed PVC '{name}' already gone")
+        except ApiException as e:
+            if e.status == 403:
+                logger.warning(
+                    f"sandbox={sandbox_id} | no RBAC permission to delete PVC '{name}', skipping"
+                )
+                return False  # Same SA — no point trying the rest
+            if e.status == 409:
+                logger.info(
+                    f"sandbox={sandbox_id} | PVC '{name}' was replaced after it was read, skipping"
+                )
+                return True
+            logger.warning(
+                f"sandbox={sandbox_id} | failed to delete managed PVC '{name}': {e}"
+            )
+        except Exception as e:
+            logger.warning(
+                f"sandbox={sandbox_id} | failed to delete managed PVC '{name}': {e}"
+            )
+        return True
     
     def pause_sandbox(self, sandbox_id: str) -> None:
         try:
@@ -1728,6 +1880,8 @@ class KubernetesSandboxService(
         self,
         sandbox_id: str,
         request: RenewSandboxExpirationRequest,
+        *,
+        extend_only: bool = False,
     ) -> RenewSandboxExpirationResponse:
         """
         Renew sandbox expiration time.
@@ -1765,11 +1919,16 @@ class KubernetesSandboxService(
                     },
                 )
 
-            self.workload_provider.update_expiration(
-                sandbox_id=sandbox_id,
-                namespace=ns,
-                expires_at=new_expiration,
-            )
+            if extend_only:
+                new_expiration = self.workload_provider.extend_expiration(
+                    sandbox_id, ns, workload, new_expiration
+                )
+            else:
+                self.workload_provider.update_expiration(
+                    sandbox_id=sandbox_id,
+                    namespace=ns,
+                    expires_at=new_expiration,
+                )
             
             logger.info(
                 f"Renewed sandbox {sandbox_id} expiration to {new_expiration}"
@@ -1782,6 +1941,16 @@ class KubernetesSandboxService(
         except HTTPException:
             raise
         except Exception as e:
+            if _is_not_found_error(e):
+                raise _build_sandbox_not_found_error(sandbox_id) from e
+            if isinstance(e, ApiException) and e.status == 409:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": SandboxErrorCodes.INVALID_STATE,
+                        "message": f"Concurrent update conflict renewing sandbox '{sandbox_id}'; retry.",
+                    },
+                ) from e
             logger.error(f"Error renewing expiration for {sandbox_id}: {e}")
             raise _build_k8s_api_error("renew expiration", e) from e
 
@@ -1817,6 +1986,21 @@ class KubernetesSandboxService(
                 namespace=self._resolve_namespace(),
                 labels=label_patch,
             )
+        except Exception as e:
+            if _is_not_found_error(e):
+                raise _build_sandbox_not_found_error(sandbox_id) from e
+            if isinstance(e, ApiException) and e.status == 409:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": SandboxErrorCodes.INVALID_STATE,
+                        "message": f"Concurrent update conflict patching sandbox '{sandbox_id}'; retry.",
+                    },
+                ) from e
+            logger.error(f"Error patching labels for sandbox {sandbox_id}: {e}")
+            raise _build_k8s_api_error("patch sandbox labels", e) from e
+
+        try:
             self.workload_provider.sync_pod_metadata_labels(
                 updated, self._resolve_namespace(), patch,
             )
@@ -1943,14 +2127,18 @@ class KubernetesSandboxService(
 
     def _get_secure_access_config(self) -> SecureAccessConfig:
         """Return the secure_access config or raise 400 if not configured."""
-        if not self.ingress_config or self.ingress_config.mode != INGRESS_MODE_GATEWAY:
+        if (
+            not self.ingress_config
+            or self.ingress_config.mode != INGRESS_MODE_GATEWAY
+            or not getattr(self.workload_provider, "ingress_enabled", True)
+        ):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
                     "code": SandboxErrorCodes.INVALID_PARAMETER,
                     "message": (
-                        "Signed routes require ingress.mode = 'gateway'. "
-                        "Configure ingress gateway or omit the expires parameter."
+                        "Signed routes require ingress.mode = 'gateway' with workload ingress routing "
+                        "enabled. Configure ingress gateway or omit the expires parameter."
                     ),
                 },
             )

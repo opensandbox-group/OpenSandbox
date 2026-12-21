@@ -20,6 +20,7 @@ import functools
 import json
 import re
 import sys
+from collections.abc import Iterable
 from datetime import timedelta
 
 import click
@@ -99,6 +100,12 @@ class KeyValueType(click.ParamType):
         if "=" not in value:
             self.fail(f"Expected KEY=VALUE format, got '{value}'", param, ctx)
         key, _, val = value.partition("=")
+        if not key:
+            self.fail(
+                f"Expected non-empty KEY in KEY=VALUE format, got '{value}'",
+                param,
+                ctx,
+            )
         return (key, val)
 
 
@@ -108,7 +115,7 @@ KEY_VALUE = KeyValueType()
 def load_json_file(path: str, kind: str = "request file") -> object:
     """Load JSON from a file, with CLI-friendly errors naming ``kind``."""
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             return json.load(f)
     except json.JSONDecodeError as exc:
         raise click.ClickException(f"Invalid JSON in {kind} '{path}': {exc}") from exc
@@ -124,6 +131,26 @@ def load_json_object(path: str, kind: str = "request file") -> dict:
             f"{kind[:1].upper()}{kind[1:]} '{path}' must contain a JSON object."
         )
     return data
+
+
+def normalize_state_filters(
+    states: tuple[str, ...], valid: Iterable[str], kind: str
+) -> list[str] | None:
+    """Map case-insensitive ``--state`` values to their canonical spelling."""
+    if not states:
+        return None
+
+    canonical = {state.lower(): state for state in valid}
+    normalized: list[str] = []
+    for state in states:
+        match = canonical.get(state.strip().lower())
+        if match is None:
+            choices = ", ".join(sorted(canonical.values()))
+            raise click.ClickException(
+                f"Invalid {kind} state '{state}'. Valid values: {choices}"
+            )
+        normalized.append(match)
+    return normalized
 
 
 def validation_message(exc: ValidationError) -> str:

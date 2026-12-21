@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -386,15 +387,10 @@ func TestBackgroundRun_HTTPFlow(t *testing.T) {
 	if !strings.Contains(logRecorder.Body.String(), "http-background") {
 		t.Errorf("log body = %q, want to contain http-background", logRecorder.Body.String())
 	}
+	require.Equal(t, "text/plain; charset=utf-8", logRecorder.Header().Get("Content-Type"))
 	cursorRaw := logRecorder.Header().Get("EXECD-ISOLATED-TAIL-CURSOR")
-	if cursorRaw == "" || cursorRaw == "0" {
-		t.Errorf("tail cursor header = %q, want > 0", cursorRaw)
-	}
+	require.Equal(t, strconv.Itoa(logRecorder.Body.Len()), cursorRaw)
 
-	cursor, err := strconv.ParseInt(cursorRaw, 10, 64)
-	if err != nil {
-		t.Fatalf("parse cursor %q: %v", cursorRaw, err)
-	}
 	incCtx, incRecorder := newTestContext(
 		http.MethodGet,
 		"/v1/isolated/session/"+sessionID+"/runs/"+startResp.RunID+"/logs?cursor="+cursorRaw,
@@ -408,7 +404,8 @@ func TestBackgroundRun_HTTPFlow(t *testing.T) {
 	if incRecorder.Code != http.StatusOK || incRecorder.Body.Len() != 0 {
 		t.Errorf("incremental logs = (code %d, body %q), want (200, empty)", incRecorder.Code, incRecorder.Body.String())
 	}
-	_ = cursor
+	require.Equal(t, "text/plain; charset=utf-8", incRecorder.Header().Get("Content-Type"))
+	require.Equal(t, cursorRaw, incRecorder.Header().Get("EXECD-ISOLATED-TAIL-CURSOR"))
 }
 
 func TestBackgroundRun_Endpoints404(t *testing.T) {
@@ -581,6 +578,34 @@ func TestIsolatedDownloadFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+
+	t.Run("conditional range", func(t *testing.T) {
+		info, err := os.Stat(filepath.Join(workspace, "data.bin"))
+		require.NoError(t, err)
+		for _, tc := range []struct {
+			name, header, value string
+			status              int
+			body                string
+		}{
+			{"stale", "If-Range", `"old"`, http.StatusOK, "0123456789"},
+			{"not modified", "If-Modified-Since", info.ModTime().Add(time.Hour).UTC().Format(http.TimeFormat), http.StatusNotModified, ""},
+			{"precondition failed", "If-Unmodified-Since", info.ModTime().Add(-time.Hour).UTC().Format(http.TimeFormat), http.StatusPreconditionFailed, ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, rec := newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/files/download?path=data.bin", nil)
+				ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+				ctx.Request.Header.Set("Range", "bytes=2-5")
+				ctx.Request.Header.Set(tc.header, tc.value)
+				NewIsolatedSessionController(ctx).DownloadFile()
+				ctx.Writer.WriteHeaderNow()
+				require.Equal(t, tc.status, rec.Code)
+				require.Equal(t, tc.body, rec.Body.String())
+				if tc.status == http.StatusPreconditionFailed {
+					require.NotEqual(t, "10", rec.Header().Get("Content-Length"))
+				}
+			})
+		}
+	})
 
 	tests := []struct {
 		name              string
@@ -1071,4 +1096,193 @@ func TestIsolatedUploadFileReturnsBadRequestForDirectory(t *testing.T) {
 	info, err := os.Stat(target)
 	require.NoError(t, err)
 	require.True(t, info.IsDir(), "directory replaced")
+}
+
+// The path to list must be a directory, as on GET /directories/list: a file
+// or a symlink is refused instead of being listed, and a path below a file
+// does not exist.
+func TestIsolatedListDirectoryChecksPath(t *testing.T) {
+	cases := []struct {
+		name    string
+		path    func(workspace string) string
+		code    int
+		message string
+	}{
+		{"file", func(ws string) string { return filepath.Join(ws, "file.txt") },
+			http.StatusBadRequest, "path is not a directory"},
+		{"symlink to directory", func(ws string) string { return filepath.Join(ws, "link") },
+			http.StatusBadRequest, "path is a symbolic link, refusing to traverse"},
+		{"below a file", func(ws string) string { return filepath.Join(ws, "file.txt", "child") },
+			http.StatusNotFound, ""},
+	}
+	for _, mode := range []string{"rw", "overlay"} {
+		for _, tc := range cases {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				workspace := t.TempDir()
+				require.NoError(t, os.WriteFile(filepath.Join(workspace, "file.txt"), []byte("x"), 0o644))
+				require.NoError(t, os.Mkdir(filepath.Join(workspace, "dir"), 0o755))
+				require.NoError(t, os.Symlink(filepath.Join(workspace, "dir"), filepath.Join(workspace, "link")))
+				sessionID := newListDirectoryTestSession(t, workspace, mode)
+
+				rec := listIsolatedDirectory(sessionID, tc.path(workspace))
+
+				require.Equal(t, tc.code, rec.Code, rec.Body.String())
+				var resp model.ErrorResponse
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+				if tc.code == http.StatusNotFound {
+					require.Equal(t, model.ErrorCodeFileNotFound, resp.Code)
+				} else {
+					require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+					require.Contains(t, resp.Message, tc.message)
+				}
+			})
+		}
+	}
+}
+
+// A symlink above the workspace is not the session's doing, so listing the
+// workspace still works.
+func TestIsolatedListDirectoryUnderSymlinkedAncestor(t *testing.T) {
+	for _, mode := range []string{"rw", "overlay"} {
+		t.Run(mode, func(t *testing.T) {
+			target, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			require.NoError(t, os.Mkdir(filepath.Join(target, "workspace"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(target, "workspace", "file.txt"), []byte("x"), 0o644))
+			link := filepath.Join(t.TempDir(), "link")
+			require.NoError(t, os.Symlink(target, link))
+			workspace := filepath.Join(link, "workspace")
+			sessionID := newListDirectoryTestSession(t, workspace, mode)
+
+			rec := listIsolatedDirectory(sessionID, workspace)
+
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var entries []model.FileInfo
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &entries))
+			require.Len(t, entries, 1)
+			require.Equal(t, filepath.Join(workspace, "file.txt"), entries[0].Path)
+		})
+	}
+}
+
+func newListDirectoryTestSession(t *testing.T, workspace, mode string) string {
+	t.Helper()
+	previousRunner := isolatedRunner
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:     t.TempDir(),
+			UpperMaxBytes: 8 << 30,
+		},
+	)
+	require.NoError(t, err)
+	isolatedRunner = runner
+	t.Cleanup(func() {
+		runner.StopGC()
+		isolatedRunner = previousRunner
+	})
+
+	sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+		WorkspacePath: workspace,
+		WorkspaceMode: mode,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+	return sessionID
+}
+
+func listIsolatedDirectory(sessionID, path string) *httptest.ResponseRecorder {
+	query := url.Values{"path": {path}}
+	ctx, rec := newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/directories/list?"+query.Encode(), nil)
+	ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+	NewIsolatedSessionController(ctx).ListDirectory()
+	return rec
+}
+
+// Options the caller got wrong are a bad request, not a server fault, even
+// when their message matches none of the strings classifyIsolatedCreateError
+// knows.
+func TestCreateIsolatedSession_InvalidOptionsAreBadRequest(t *testing.T) {
+	allowed, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	srcA := filepath.Join(allowed, "a")
+	srcB := filepath.Join(allowed, "b")
+	require.NoError(t, os.Mkdir(srcA, 0o755))
+	require.NoError(t, os.Mkdir(srcB, 0o755))
+	file := filepath.Join(allowed, "file")
+	require.NoError(t, os.WriteFile(file, []byte("x"), 0o644))
+
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:       t.TempDir(),
+			UpperMaxBytes:   8 << 30,
+			AllowedWritable: []string{allowed},
+		},
+	)
+	require.NoError(t, err)
+	t.Cleanup(runner.StopGC)
+
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	tests := []struct {
+		name string
+		opts runtime.IsolatedSessionOptions
+	}{
+		{
+			name: "duplicate_bind_destination",
+			opts: runtime.IsolatedSessionOptions{
+				Overlays: []runtime.IsolatedOverlayOptions{{Path: workspace, Mode: "rw"}},
+				Binds: []isolation.BindMount{
+					{Source: srcA, Dest: "/mnt/x"},
+					{Source: srcB, Dest: "/mnt/x"},
+				},
+			},
+		},
+		{
+			name: "workspace_is_a_file",
+			opts: runtime.IsolatedSessionOptions{
+				Overlays: []runtime.IsolatedOverlayOptions{{Path: filepath.Join(file, "ws"), Mode: "rw"}},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := tt.opts
+			_, err := runner.CreateIsolatedSession(&opts)
+			require.Error(t, err)
+			status, _ := classifyIsolatedCreateError(err)
+			require.Equal(t, http.StatusBadRequest, status, err.Error())
+		})
+	}
+}
+
+// A workspace the server fails to create for its own reasons (here a parent it
+// may not write; a full disk or EIO goes the same way) stays a server error,
+// since the same request can succeed once the filesystem recovers.
+func TestCreateIsolatedSession_WorkspaceCreateFailureIsServerError(t *testing.T) {
+	if os.Geteuid() <= 0 { // root ignores the mode; Windows reports -1
+		t.Skip("needs a non-root Unix user for the permission failure")
+	}
+	parent := t.TempDir()
+	require.NoError(t, os.Chmod(parent, 0o555))
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
+
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{UpperRoot: t.TempDir(), UpperMaxBytes: 8 << 30},
+	)
+	require.NoError(t, err)
+	t.Cleanup(runner.StopGC)
+
+	_, err = runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+		Overlays: []runtime.IsolatedOverlayOptions{{Path: filepath.Join(parent, "ws"), Mode: "rw"}},
+	})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, runtime.ErrInvalidIsolatedSessionOptions)
+	status, _ := classifyIsolatedCreateError(err)
+	require.Equal(t, http.StatusInternalServerError, status, err.Error())
 }

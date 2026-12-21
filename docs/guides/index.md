@@ -19,12 +19,14 @@ Manage sandbox startup, expiration, snapshots, and client-side warm pools:
 - [OCI Templates](/guides/oci-templates) — Build and publish Golden Image templates to an OCI registry with `osb template create`.
 - [Lifecycle Hooks](/guides/lifecycle-hooks) — Run declarative `preStart` setup commands and `periodic` background jobs.
 - [Client Pool](/guides/client-pool) — Maintain a client-side buffer of pre-created sandboxes for low-latency acquisition.
+- [Sandbox Extensions](/guides/sandbox-extensions) — Pass provider-specific, experimental, and pool-selection parameters via `CreateSandboxRequest.extensions`.
 
 ## Workload Isolation & Runtimes
 
 Control how processes and guest environments run inside sandboxes:
 
 - [Isolation Sessions](/guides/isolation-sessions) — Run sub-millisecond `bubblewrap`-isolated bash sessions inside a single sandbox.
+- [Filesystem Watch](/guides/filesystem-watch) — Stream the changes under a sandbox directory as they happen.
 - [In-Sandbox Privilege Reduction](/guides/privilege-reduction) — Enforce capability, seccomp, and Landlock baselines inside the sandbox image.
 - [Secure Container](/guides/secure-container) — Isolate untrusted workloads with gVisor, Kata Containers, or Firecracker microVMs.
 - [Windows Sandbox](/guides/windows-sandbox) — Run KVM/QEMU-backed Windows guests through the standard sandbox lifecycle API.
@@ -48,6 +50,7 @@ Configure multi-tenancy, cluster network guardrails, scheduling, and failure rec
 - [Chained Upstream Proxy](/guides/egress-upstream-proxy) — Route sandbox outbound traffic through a mandatory corporate forward proxy.
 - [Scan Detection and Quarantine](/guides/scan-detection) — Detect blocked network scans and automatically quarantine offending sidecars.
 - [Resource-Aware Scheduling](/guides/resource-aware-scheduling) — Configure `LegacySlot` or `ResourceAware` overcommit scheduling for Fast Sandbox pools.
+- [Soft Memory Reclamation](/guides/soft-memory-reclamation) — Opt-in watermark-driven L1 soft memory reclamation for short-idle Firecracker sandboxes on `ResourceAware` pools.
 - [Pod Provision Failure Recovery](/guides/pod-recovery) — Automatically replace BatchSandbox pods stuck in startup provisioning failures.
 - [Ingress HTTP Connection Pool](/guides/ingress-connection-pool) — Tune upstream idle connection pools for high-concurrency short-request workloads.
 
