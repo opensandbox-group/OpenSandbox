@@ -89,6 +89,35 @@ class EndpointReadinessTest {
     ) = SandboxApiException("starting", statusCode = status, error = SandboxError(code))
 
     @Test
+    fun `create waits for endpoint publication even when skipping health checks`() {
+        MockWebServer().use { server ->
+            server.start()
+            server.enqueue(
+                MockResponse().setResponseCode(202)
+                    .setBody("""{"id":"sb","status":{"state":"Running"},"createdAt":"2026-01-01T00:00:00Z"}"""),
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(404).setBody("""{"code":"KUBERNETES::POD_IP_NOT_AVAILABLE","message":"starting"}"""),
+            )
+            repeat(2) { server.enqueue(MockResponse().setBody("""{"endpoint":"localhost:44772","headers":{}}""")) }
+
+            val config = ConnectionConfig.builder().domain(server.url("/").toString()).disableMetrics().build()
+            val sandbox =
+                Sandbox.builder()
+                    .extension("poolRef", "python-pool")
+                    .connectionConfig(config)
+                    .skipHealthCheck()
+                    .healthCheckPollingInterval(Duration.ofMillis(1))
+                    .build()
+            sandbox.close()
+            assertEquals(4, server.requestCount)
+            assertEquals("POST", server.takeRequest().method)
+            repeat(2) { assertEquals("/v1/sandboxes/sb/endpoints/44772", server.takeRequest().requestUrl!!.encodedPath) }
+            assertEquals("/v1/sandboxes/sb/endpoints/18080", server.takeRequest().requestUrl!!.encodedPath)
+        }
+    }
+
+    @Test
     fun `connect and resume wait for egress without refetching execd`() {
         for (resume in listOf(false, true)) {
             MockWebServer().use { server ->
