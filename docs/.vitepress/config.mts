@@ -237,6 +237,7 @@ export default withMermaid(defineConfig({
           collapsed: false,
           items: [
             { text: "Isolation Sessions", link: "/guides/isolation-sessions" },
+            { text: "Filesystem Watch", link: "/guides/filesystem-watch" },
             {
               text: "In-Sandbox Privilege Reduction",
               link: "/guides/privilege-reduction",

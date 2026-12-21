@@ -90,6 +90,17 @@ def test_iter_sse_events_does_not_decode_compressed_content_twice() -> None:
 
 
 @pytest.mark.asyncio
+async def test_aiter_sse_events_decodes_compressed_legacy_frames_once() -> None:
+    frames = ['{"type":"stdout","text":"hello"}', '{"type":"execution_complete"}']
+    compressed = gzip.compress(("\n\n".join(frames) + "\n\n").encode())
+    response = _response(_AsyncOneByteStream(compressed))
+    response.headers["Content-Encoding"] = "gzip"
+    response.headers["Content-Length"] = str(len(compressed))
+
+    assert [event.data async for event in aiter_sse_events(response)] == frames
+
+
+@pytest.mark.asyncio
 async def test_aiter_sse_events_accepts_legacy_bare_json() -> None:
     content = (
         f'{{"type":"stdout","text":"{_UNICODE_SEPARATORS}"}}\n\n'

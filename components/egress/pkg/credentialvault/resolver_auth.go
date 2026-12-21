@@ -19,7 +19,6 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/url"
@@ -28,7 +27,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-jose/go-jose/v4"
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -37,7 +36,7 @@ import (
 
 const (
 	// EgressCredentialHeader is the single header carrying the compact JWT.
-	EgressCredentialHeader = "OpenSandbox-Egress-Credential"
+	EgressCredentialHeader = constants.EgressCredentialHeader
 	// CredentialIssuer is the platform identifier matched by the resolver SDK.
 	CredentialIssuer = "opensandbox"
 	// CredentialAlgES512 is the pinned JOSE algorithm identifier.
@@ -152,7 +151,11 @@ func IsTCPResolverEndpoint(endpoint string) bool {
 // Default ports (:443 for https, :80 for http), bare "/", and trailing slashes
 // are omitted.
 func CanonicalResolverAudience(endpoint string) (string, error) {
-	raw, err := url.Parse(strings.TrimSpace(endpoint))
+	trimmed := strings.TrimSpace(endpoint)
+	if strings.ContainsAny(trimmed, "?#") {
+		return "", fmt.Errorf("canonical audience: endpoint %q must not carry query or fragment", endpoint)
+	}
+	raw, err := url.Parse(trimmed)
 	if err != nil {
 		return "", fmt.Errorf("canonical audience: parse %q: %w", endpoint, err)
 	}
@@ -193,7 +196,11 @@ func CanonicalResolverAudience(endpoint string) (string, error) {
 	} else {
 		authority = host
 	}
-	pathPrefix := strings.TrimRight(raw.EscapedPath(), "/")
+	escapedPath := raw.EscapedPath()
+	if strings.Contains(strings.ToLower(escapedPath), "%2f") {
+		return "", fmt.Errorf("canonical audience: endpoint %q path prefix must not contain encoded slashes", endpoint)
+	}
+	pathPrefix := strings.TrimRight(escapedPath, "/")
 	return "credential-resolver@" + scheme + "://" + authority + pathPrefix, nil
 }
 
@@ -258,31 +265,6 @@ func mintResolverCredential(key *ecdsa.PrivateKey, kid, subject, audience string
 		return "", fmt.Errorf("resolver credential: ES512 sign: %w", err)
 	}
 	return signed, nil
-}
-
-// ECPublicKeyToJWK encodes a P-521 public key as an RFC 7517 public JWK via go-jose/v4.
-func ECPublicKeyToJWK(pub *ecdsa.PublicKey, kid string) (map[string]string, error) {
-	if pub == nil || pub.Curve != elliptic.P521() {
-		return nil, fmt.Errorf("resolver credential: public key must be ECDSA P-521")
-	}
-	if !ValidCredentialKid(kid) {
-		return nil, fmt.Errorf("resolver credential: kid %q does not match grammar", kid)
-	}
-	jwk := jose.JSONWebKey{
-		Key:       pub,
-		KeyID:     kid,
-		Algorithm: string(jose.ES512),
-		Use:       "sig",
-	}
-	raw, err := jwk.Public().MarshalJSON()
-	if err != nil {
-		return nil, fmt.Errorf("resolver credential: marshal JWK: %w", err)
-	}
-	var out map[string]string
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 func newCredentialJTI() (string, error) {

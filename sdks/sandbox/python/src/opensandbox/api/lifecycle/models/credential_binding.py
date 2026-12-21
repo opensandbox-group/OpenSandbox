@@ -33,7 +33,7 @@ T = TypeVar("T", bound="CredentialBinding")
 class CredentialBinding:
     """
     Attributes:
-        name (str):
+        name (str): Non-blank binding name; must not contain control characters or `/`.
         match (CredentialMatch):
         auth (CredentialAuth): How a binding injects credential material. Exactly one auth kind:
 

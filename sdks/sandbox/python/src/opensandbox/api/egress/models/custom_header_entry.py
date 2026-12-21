@@ -28,7 +28,8 @@ T = TypeVar("T", bound="CustomHeaderEntry")
 class CustomHeaderEntry:
     """
     Attributes:
-        name (str):
+        name (str): Request header name. Reserved transport, framing, and forwarding
+            headers (see `CredentialAuth.name`) are rejected with `400`.
         credential (str):
     """
 

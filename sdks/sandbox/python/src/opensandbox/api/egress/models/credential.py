@@ -32,7 +32,7 @@ T = TypeVar("T", bound="Credential")
 class Credential:
     """
     Attributes:
-        name (str):
+        name (str): Non-blank credential name; must not contain control characters or `/`.
         source (CredentialSource): Where the credential material comes from. Exactly one kind, selected
             by `type`:
 

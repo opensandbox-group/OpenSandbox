@@ -648,6 +648,8 @@ class FastSandboxTemplateService:
             readiness_spec["warmupSeconds"] = readiness["warmupSeconds"]
         spec["readiness"] = readiness_spec
         metadata: dict = {"name": record.crd_name, "namespace": record.namespace}
+        if self._k8s_config.template_pci_enabled:
+            metadata["annotations"] = {"sandbox.fast.io/pci-enabled": "true"}
         if record.metadata:
             # fast-sandbox persists metadata as labels; values were validated
             # as Kubernetes label values at POST.

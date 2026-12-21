@@ -143,7 +143,7 @@ Missing table → defaults from `KubernetesRuntimeConfig`.
 | `namespace` | string \| omitted | `null` | Namespace for sandbox workloads. |
 | `workload_provider` | string \| omitted | `null` | **`batchsandbox`** (default) or **`agent-sandbox`**. |
 | `metadata_sync_pods` | boolean | `false` | When enabled, synchronize all accepted metadata label changes to dedicated BatchSandbox Pods and persist recreation overrides. Pooled Pods and other providers are excluded. See [Pod label updates](../docs/getting-started/configuration.md#updating-kubernetes-pod-labels-from-metadata). |
-| `batchsandbox_template_file` | string \| omitted | `null` | BatchSandbox CR YAML template path (batchsandbox only). |
+| `batchsandbox_template_file` | string \| omitted | `null` | BatchSandbox CR YAML template path (batchsandbox only). For dedicated Pods, the server preserves an explicit `readinessProbe` on the container named `sandbox`. No probe is added by default. The probe controls Kubernetes Pod readiness. Clients should still check execd health before use. |
 | `image_pull_policy` | string \| omitted | `"IfNotPresent"` | Main sandbox container pull policy for BatchSandbox and agent-sandbox (`Always`/`IfNotPresent`/`Never`). |
 | `sandbox_create_timeout_seconds` | integer | `60` | Max wait for a new sandbox to become ready. |
 | `pool_acquisition_timeout_seconds` | integer | `30` | Max wait blocked by Pool capacity (does not extend create timeout). |
@@ -186,6 +186,7 @@ The kubernetes runtime also serves fsb (`fsb-`) sandboxes side by side; these fi
 | `template_oci_publish_secret` | string \| omitted | `null` | Name of a `kubernetes.io/dockerconfigjson` Secret in each template's namespace, used as `output.publishSecretRef` for `format: overlaybd` SandboxTemplate builds (fast-sandbox OCI publication). Required when creating overlaybd templates; native templates keep using `template_s3_publish_secret`. See [OCI templates](../docs/guides/oci-templates.md) for setup. |
 | `template_mitm_ca_secret` | string \| omitted | `null` | Secret holding the pinned cluster MITM CA certificate (OSEP-0022). When set, server-created SandboxTemplates bake `spec.egressMitmCertificate` from it (certificate entry only, never the private key); unset keeps templates CA-free. The Secret must exist in each template's namespace (ops-runbook distribution); a missed copy fails the build observably. |
 | `template_mitm_ca_secret_key` | string | `"ca.crt"` | Secret entry holding the CA certificate when `template_mitm_ca_secret` is set. |
+| `template_pci_enabled` | boolean | `false` | When `true`, stamp `metadata.annotations["sandbox.fast.io/pci-enabled"] = "true"` on server-created `SandboxTemplate` CRs (OverlayBD/OCI and Native) to opt into VirtIO-PCI builds for OSEP-0037 volumes. Default `false` preserves existing MMIO behavior. |
 | `egress_signing_key_secrets` | list of string | `[]` | Names of dedicated public-only Kubernetes Secrets in the server namespace holding Fast Sandbox pool ES512 public keys (`signing.pub` and `kid` entries only — keep private `signing.key` in a separate pool-mounted Secret, current version first) published at `GET /credential-vault/jwks/{kid}` (OSEP-0025). Entries must be non-empty, unique, and disjoint from `template_mitm_ca_secret`. Sidecar per-sandbox ES512 keys are provisioned automatically without listing them here. |
 
 ---

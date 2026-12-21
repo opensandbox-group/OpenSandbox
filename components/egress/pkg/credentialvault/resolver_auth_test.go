@@ -16,6 +16,7 @@ package credentialvault
 
 import (
 	"context"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -24,6 +25,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -33,12 +35,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-jose/go-jose/v4"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/require"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
-	"github.com/alibaba/opensandbox/egress/pkg/telemetry"
+	"github.com/alibaba/opensandbox/egress/pkg/observability/telemetry"
 )
 
 func testP521Key(t *testing.T) *ecdsa.PrivateKey {
@@ -212,21 +213,6 @@ func TestES512MintAndVerifySignatureFormat(t *testing.T) {
 	}, jwt.WithValidMethods([]string{CredentialAlgES512}), jwt.WithTimeFunc(func() time.Time { return time.Unix(1790000060, 0) }))
 	require.NoError(t, err)
 	require.True(t, parsedTok.Valid)
-
-	jwk, err := ECPublicKeyToJWK(&key.PublicKey, kid)
-	require.NoError(t, err)
-	require.Equal(t, "EC", jwk["kty"])
-	require.Equal(t, "P-521", jwk["crv"])
-	require.Equal(t, "ES512", jwk["alg"])
-	require.Equal(t, "sig", jwk["use"])
-	require.Equal(t, kid, jwk["kid"])
-	xRaw, err := base64.RawURLEncoding.DecodeString(jwk["x"])
-	require.NoError(t, err)
-	yRaw, err := base64.RawURLEncoding.DecodeString(jwk["y"])
-	require.NoError(t, err)
-	require.Len(t, xRaw, 66)
-	require.Len(t, yRaw, 66)
-	require.NotContains(t, jwk, "d")
 
 	// Reject TTL > 900s (15m).
 	_, err = mintResolverCredential(key, kid, sub, aud, 1790000000, 1790000901, "jti")
@@ -495,11 +481,9 @@ func TestResolverAuthVectorsContract(t *testing.T) {
 		require.True(t, ValidCredentialKid(pv.Kid), pv.Name)
 		jwkRaw, ok := vf.Keys[pv.Kid]
 		require.True(t, ok, pv.Name)
-		var jwk jose.JSONWebKey
-		require.NoError(t, json.Unmarshal(jwkRaw, &jwk), pv.Name)
-		require.True(t, jwk.IsPublic(), pv.Name)
+		pubKey := parseTestP521PublicJWK(t, jwkRaw, pv.Name)
 		parsed, err := jwt.Parse(pv.Credential, func(*jwt.Token) (any, error) {
-			return jwk.Key, nil
+			return pubKey, nil
 		},
 			jwt.WithValidMethods([]string{CredentialAlgES512}),
 			jwt.WithoutClaimsValidation(),
@@ -522,6 +506,34 @@ func TestResolverAuthVectorsContract(t *testing.T) {
 	} {
 		_, err := CanonicalResolverAudience(bad)
 		require.Error(t, err, bad)
+	}
+}
+
+func parseTestP521PublicJWK(t *testing.T, raw []byte, label string) *ecdsa.PublicKey {
+	t.Helper()
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(raw, &doc), label)
+	require.NotContains(t, doc, "d", label)
+	require.Equal(t, "EC", doc["kty"], label)
+	require.Equal(t, "P-521", doc["crv"], label)
+	xStr, _ := doc["x"].(string)
+	yStr, _ := doc["y"].(string)
+	xBytes, err := base64.RawURLEncoding.DecodeString(xStr)
+	require.NoError(t, err, label)
+	yBytes, err := base64.RawURLEncoding.DecodeString(yStr)
+	require.NoError(t, err, label)
+	require.Len(t, xBytes, es512CoordBytes, label)
+	require.Len(t, yBytes, es512CoordBytes, label)
+	uncompressed := make([]byte, 1+2*es512CoordBytes)
+	uncompressed[0] = 0x04
+	copy(uncompressed[1:1+es512CoordBytes], xBytes)
+	copy(uncompressed[1+es512CoordBytes:], yBytes)
+	_, err = ecdh.P521().NewPublicKey(uncompressed)
+	require.NoError(t, err, label)
+	return &ecdsa.PublicKey{
+		Curve: elliptic.P521(),
+		X:     new(big.Int).SetBytes(xBytes),
+		Y:     new(big.Int).SetBytes(yBytes),
 	}
 }
 

@@ -16,11 +16,10 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from typing import Literal
 
-from decision_snapshot import validate
+from decision_snapshot import validate, validate_and_extract_tls_selectors
 from host_selectors import Selector, parse_canonical
 from revision_receiver import Revision, Snapshot
 from static_passthrough import StaticPassthrough, validate_selectors
@@ -64,21 +63,17 @@ class TLSDecision:
 
 def compile_view(snapshot: Snapshot) -> TLSSelectorView:
     """Strictly validate a real snapshot, then discard all payload data."""
-    valid = True
+    selectors: tuple[str, ...] | None = None
     try:
-        validate(snapshot)
+        selectors = validate_and_extract_tls_selectors(snapshot)
     except Exception:  # noqa: BLE001 - snapshot contents may contain credentials
-        valid = False
-    if not valid:
+        selectors = None
+    if selectors is None:
         raise TLSDecisionError("invalid TLS decision snapshot")
 
-    value = json.loads(snapshot.payload)
-    revision = snapshot.revision
     return TLSSelectorView(
-        revision=revision,
-        selectors=tuple(
-            parse_canonical(text) for text in value["tlsBindingHostSelectors"]
-        ),
+        revision=snapshot.revision,
+        selectors=tuple(parse_canonical(text) for text in selectors),
     )
 
 
