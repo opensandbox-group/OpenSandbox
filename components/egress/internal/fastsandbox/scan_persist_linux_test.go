@@ -17,6 +17,7 @@
 package fastsandbox
 
 import (
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -58,8 +59,7 @@ func TestSubjectScanDetachedMarkerRestart(t *testing.T) {
 	dir := t.TempDir()
 	store, _, err := newSubjectQuarantineStore(dir)
 	require.NoError(t, err)
-	old := netip.MustParseAddr(testIP)
-	require.NoError(t, store.save("s-a", old))
+	require.NoError(t, store.save("s-a", netip.MustParseAddr(testIP)))
 	restored, err := store.load()
 	require.NoError(t, err)
 	s.scan = newSubjectScan(q.cfg, store, restored)
@@ -68,6 +68,10 @@ func TestSubjectScanDetachedMarkerRestart(t *testing.T) {
 	require.False(t, s.scan.isIsolated("s-b"))
 
 	// Restart again after the successor claims the slot, before A replays.
+	for i := 1; i < fastSandboxRevisionMaxSubjects; i++ {
+		path := filepath.Join(dir, fmt.Sprintf("detached-%d.quarantine", i))
+		require.NoError(t, os.WriteFile(path, []byte(`{"version":2,"detached":true}`), 0600))
+	}
 	store, restored, err = newSubjectQuarantineStore(dir)
 	require.NoError(t, err)
 	require.Contains(t, restored, subject.Subject("s-a"))
@@ -76,7 +80,9 @@ func TestSubjectScanDetachedMarkerRestart(t *testing.T) {
 	next.scan = newSubjectScan(q.cfg, store, restored)
 	require.Empty(t, next.scan.restoredSlots())
 	scanBind(t, next, "b", testIP, testFenceR)
+	require.Nil(t, next.scan.bindings["s-b"], "detached markers must reserve scan capacity")
 	scanBind(t, next, "a", "10.0.0.9", "runtime-2")
+	require.NotNil(t, next.scan.bindings["s-a"])
 	require.True(t, next.scan.isIsolated("s-a"))
 	require.False(t, next.scan.isIsolated("s-b"))
 	restored, err = store.load()
@@ -85,7 +91,10 @@ func TestSubjectScanDetachedMarkerRestart(t *testing.T) {
 	require.Equal(t, 200, doAction(t, next, removeBody(t, "a", "runtime-2", testFenceA)).Code)
 	restored, err = store.load()
 	require.NoError(t, err)
-	require.Empty(t, restored)
+	require.Len(t, restored, fastSandboxRevisionMaxSubjects-1)
+	require.NotContains(t, restored, subject.Subject("s-a"))
+	scanBind(t, next, "b", testIP, testFenceR)
+	require.NotNil(t, next.scan.bindings["s-b"])
 }
 
 func TestSubjectScanPersistenceRejectsAmbiguityAndSymlinks(t *testing.T) {

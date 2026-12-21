@@ -75,6 +75,7 @@ func newSubjectScan(c scan.Config, store *subjectQuarantineStore, restored map[s
 	q := &subjectScanRuntime{cfg: c, store: store, isolated: make(map[subject.Subject]netip.Addr), bindings: make(map[subject.Subject]*subjectScanBinding), wake: make(chan struct{}, 1), notices: make(chan events.ScanEvent, 64)}
 	for s, ip := range restored {
 		q.isolated[s] = ip
+		q.bindings[s] = nil // Reserve capacity for this marker until replay or retirement.
 	}
 	telemetry.SetSubjectQuarantineActive(int64(len(restored)))
 	return q
@@ -109,28 +110,23 @@ func (q *subjectScanRuntime) isIsolated(s subject.Subject) bool {
 	return ok
 }
 func (q *subjectScanRuntime) persisted(s subject.Subject) (bool, error) { return q.isIsolated(s), nil }
-func (q *subjectScanRuntime) registered(s subject.Subject, fence subject.Fencing, ip netip.Addr, gateways ...netip.Addr) {
+func (q *subjectScanRuntime) registered(s subject.Subject, fence subject.Fencing, ip, gateway netip.Addr) {
 	if q == nil {
 		return
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if old := q.bindings[s]; old != nil && old.fence == fence && old.ip == ip {
+	previous, tracked := q.bindings[s]
+	if previous != nil && previous.fence == fence && previous.ip == ip {
 		return
 	}
-	previous := q.bindings[s]
-	delete(q.bindings, s)
-	if len(q.bindings) >= fastSandboxRevisionMaxSubjects {
+	if !tracked && len(q.bindings) >= fastSandboxRevisionMaxSubjects {
 		log.Warnf("subject scan detector capacity exhausted")
 		return
 	}
-	next := &subjectScanBinding{fence: fence, ip: ip}
-	if len(gateways) > 0 {
-		next.gateway = gateways[0].Unmap()
-	}
+	next := &subjectScanBinding{fence: fence, ip: ip, gateway: gateway.Unmap()}
 	if previous != nil {
-		next.pending = previous.pending
-		next.notified = previous.notified
+		next.pending, next.notified = previous.pending, previous.notified
 	}
 	q.bindings[s] = next
 	q.signal()
@@ -223,7 +219,7 @@ func (q *subjectScanRuntime) run(ctx context.Context, srv *fastSandboxPolicyServ
 		q.mu.Lock()
 		pending := make(map[subject.Subject]*subjectScanBinding)
 		for s, b := range q.bindings {
-			if b.pending != nil && !b.notified {
+			if b != nil && b.pending != nil && !b.notified {
 				pending[s] = b
 			}
 		}
@@ -244,21 +240,17 @@ func (q *subjectScanRuntime) run(ctx context.Context, srv *fastSandboxPolicyServ
 func (q *subjectScanRuntime) enforce(ctx context.Context, srv *fastSandboxPolicyServer, s subject.Subject, b *subjectScanBinding) error {
 	fence, ok := srv.reg.Fence(s)
 	q.mu.Lock()
-	if !ok || fence != b.fence || q.bindings[s] != b {
-		q.mu.Unlock()
-		return nil
-	}
-	if b.pending == nil || b.notified {
+	if !ok || b == nil || fence != b.fence || q.bindings[s] != b || b.pending == nil || b.notified {
 		q.mu.Unlock()
 		return nil
 	}
 	ev := *b.pending
+	apply := q.cfg.Mode == "quarantine" && !b.kernel
+	if apply {
+		q.isolated[s] = b.ip // Refuse locally even when persistence or nft needs retry.
+	}
 	q.mu.Unlock()
-	if q.cfg.Mode == "quarantine" {
-		// Retain the local refusal immediately, even when persistence/nft needs retry.
-		q.mu.Lock()
-		q.isolated[s] = b.ip
-		q.mu.Unlock()
+	if apply {
 		if err := q.store.save(s, b.ip); err != nil {
 			return err
 		}
@@ -277,11 +269,15 @@ func (q *subjectScanRuntime) enforce(ctx context.Context, srv *fastSandboxPolicy
 		q.mu.Lock()
 		b.kernel = true
 		q.mu.Unlock()
+	}
+	event := "egress.scan_detected"
+	if q.cfg.Mode == "quarantine" {
 		if !srv.subjectScanSuspendConfirmed(s, b.fence) {
 			return fmt.Errorf("subject transport suspension unconfirmed")
 		}
 		telemetry.SetSubjectQuarantineActive(q.count())
 		telemetry.RecordSubjectQuarantine(string(ev.Trigger))
+		event = "egress.quarantined"
 	}
 	q.mu.Lock()
 	b.notified = true
@@ -290,10 +286,6 @@ func (q *subjectScanRuntime) enforce(ctx context.Context, srv *fastSandboxPolicy
 	evidence := make([]string, 0, len(ev.Evidence))
 	for _, ep := range ev.Evidence {
 		evidence = append(evidence, ep.String())
-	}
-	event := "egress.scan_detected"
-	if q.cfg.Mode == "quarantine" {
-		event = "egress.quarantined"
 	}
 	srv.mu.RLock()
 	id := srv.subjSandbox[s]

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -160,7 +161,7 @@ func TestSubjectScanEnforceRetryRebindAndTakeover(t *testing.T) {
 	b := q.bindings[sub]
 	require.NotNil(t, b.pending)
 	path, _ := q.store.path(sub)
-	file, _ := q.store.file(path)
+	files[path] = newFakeVaultFile(path)
 	files[path].saveErr = errors.New("disk")
 	require.Error(t, q.enforce(context.Background(), s, sub, b))
 	require.True(t, q.isIsolated(sub))
@@ -172,12 +173,11 @@ func TestSubjectScanEnforceRetryRebindAndTakeover(t *testing.T) {
 	require.False(t, b.notified)
 	n.quarantineErr = nil
 	require.NoError(t, q.enforce(context.Background(), s, sub, b))
+	require.Equal(t, 2, n.calls)
 	require.True(t, b.notified)
-	snap, err := file.Snapshot()
-	require.NoError(t, err)
-	require.True(t, snap.Exists())
+	require.True(t, files[path].exists)
 	var record subjectQuarantineRecord
-	require.NoError(t, json.Unmarshal(snap.Data(), &record))
+	require.NoError(t, json.Unmarshal(files[path].data, &record))
 	require.Equal(t, b.ip, record.Address)
 	ev := <-q.notices
 	require.Equal(t, "s-a", ev.SubjectID)
@@ -187,8 +187,7 @@ func TestSubjectScanEnforceRetryRebindAndTakeover(t *testing.T) {
 	require.Contains(t, string(raw), `"subjectId":"s-a"`)
 	require.Contains(t, string(raw), `"sandboxId":"sb"`)
 	// Rebinding does not unquarantine the same sandbox identity.
-	input := `{"defaultAction":"allow"}`
-	rec := doAction(t, s, bindBody(t, "a", "10.0.0.9", "runtime-2", testFenceA, 2, &input))
+	rec := doAction(t, s, bindBody(t, "a", "10.0.0.9", "runtime-2", testFenceA, 2, strPtr(`{"defaultAction":"allow"}`)))
 	require.Equal(t, 200, rec.Code, rec.Body.String())
 	require.True(t, q.isIsolated(sub))
 	require.Nil(t, q.bindings[sub].detector)
@@ -300,8 +299,8 @@ func TestSubjectScanCapacityAndSingleHostRetries(t *testing.T) {
 		q.observe(s, p)
 	}
 	require.Nil(t, q.bindings["s-a"].pending)
-	for i := 0; i < fastSandboxRevisionMaxSubjects; i++ {
-		q.registered(subject.Subject("s-"+strings.Repeat("a", 1)+time.Unix(int64(i), 0).String()), subject.Fencing{}, netip.Addr{})
+	for i := range fastSandboxRevisionMaxSubjects {
+		q.registered(subject.FromSandboxUID(strconv.Itoa(i)), subject.Fencing{}, netip.Addr{}, netip.Addr{})
 	}
 	require.Len(t, q.bindings, fastSandboxRevisionMaxSubjects)
 }
@@ -339,7 +338,7 @@ func TestSubjectScanSuspendReceiptReplayAndRebind(t *testing.T) {
 	require.NoError(t, q.enforce(ctx, s, "s-a", b))
 	require.True(t, b.notified)
 	waitSubjectKnown(t, first, target, true)
-	require.Greater(t, n.calls, 0)
+	require.Equal(t, 1, n.calls)
 	require.True(t, q.isIsolated("s-a"))
 	require.False(t, q.isIsolated("s-b"))
 	s.mu.Lock()
@@ -380,7 +379,7 @@ func TestSubjectScanReplayMarksRegisterAndSuspend(t *testing.T) {
 func TestSubjectScanSuspendReceiptRecovery(t *testing.T) {
 	for _, outcome := range []string{"subject_unknown", "subject_generation_mismatch"} {
 		t.Run(outcome, func(t *testing.T) {
-			s, q, _, _ := subjectScanHarness(t, "quarantine")
+			s, q, nft, files := subjectScanHarness(t, "quarantine")
 			scanBind(t, s, "a", testIP, testFenceR)
 			sub := subject.FromSandboxUID("a")
 			b := q.bindings[sub]
@@ -405,6 +404,9 @@ func TestSubjectScanSuspendReceiptRecovery(t *testing.T) {
 			rejected := revision.LifecycleReceipt{LifecycleSequence: 2, Result: revision.LifecycleResult{Outcome: outcome}}
 			d.recordResultLocked(ctx, s, epoch, suspend, rejected, revision.ErrTransportRejected)
 			require.Error(t, q.enforce(ctx, s, sub, b))
+			path, _ := q.store.path(sub)
+			require.Equal(t, 1, files[path].saveCalls)
+			require.Equal(t, 1, nft.calls)
 			require.True(t, q.isIsolated(sub))
 			require.Empty(t, q.notices)
 
@@ -435,6 +437,8 @@ func TestSubjectScanSuspendReceiptRecovery(t *testing.T) {
 			d.recordResultLocked(ctx, s, epoch, retry, confirmed, nil)
 			require.NoError(t, q.enforce(ctx, s, sub, b))
 			require.NoError(t, q.enforce(ctx, s, sub, b))
+			require.Equal(t, 1, files[path].saveCalls)
+			require.Equal(t, 1, nft.calls)
 			require.Len(t, q.notices, 1)
 			require.Equal(t, "egress.quarantined", (<-q.notices).Event)
 		})
@@ -477,6 +481,7 @@ func TestSubjectScanDirectGatewayInputIdentity(t *testing.T) {
 
 func TestSubjectScanSlowNotificationDoesNotBlockNeighborEnforcement(t *testing.T) {
 	s, q, _, _ := subjectScanHarness(t, "quarantine")
+	q.bindings["s-unreplayed"] = nil
 	scanBind(t, s, "a", testIP, testFenceR)
 	scanBind(t, s, "b", "10.0.0.6", testFenceR)
 	ctx, cancel := context.WithCancel(context.Background())

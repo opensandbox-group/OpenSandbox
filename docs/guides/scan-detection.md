@@ -77,7 +77,7 @@ With transparent MITM enabled, `OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE=all` su
 
 ### Sampling coverage
 
-Each egress process tracks up to 4096 bindings and allocates a detector on the first eligible sample. Additional bindings retain their ordinary network policy and produce a capacity warning. Frequent control-plane actions can reduce coverage because the sampler skips detection while an action holds the registry update gate.
+Each egress process tracks up to 4096 distinct Subjects and allocates a detector on the first eligible sample. Restored quarantine markers reserve capacity even before binding replay, including markers without an address. Rebinding the same Subject reuses its slot. At capacity, new Subjects retain their ordinary network policy without scan detection and egress logs a warning. Frequent control-plane actions can reduce coverage because the sampler skips detection while an action holds the registry update gate.
 
 | Blocked sample | Treatment |
 |---|---|
