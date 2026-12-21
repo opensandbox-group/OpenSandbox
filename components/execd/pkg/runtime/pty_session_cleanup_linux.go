@@ -53,12 +53,23 @@ func waitPTYProcessExitBarrier(
 	}
 
 	if mp.reaper != nil {
-		if !mp.deferReap {
+		if !mp.deferReap.Load() {
 			_ = mp.Wait()
 			_ = onExit(mp.ExitCode(), false, false)
 			return
 		}
-		<-mp.observed
+		select {
+		case <-mp.observed:
+			if !mp.observedHeld {
+				_ = mp.Wait()
+				_ = onExit(mp.ExitCode(), false, false)
+				return
+			}
+		case <-mp.done:
+			_ = mp.Wait()
+			_ = onExit(mp.ExitCode(), false, false)
+			return
+		}
 		pid := mp.pid()
 		if mp.isForceReleased() {
 			killResidualPTYJobs(pid, isPTY)
@@ -72,6 +83,7 @@ func waitPTYProcessExitBarrier(
 			waitForReap()
 		}
 		mp.reaper.reapHeld(mp)
+		_ = mp.Wait()
 		return
 	}
 

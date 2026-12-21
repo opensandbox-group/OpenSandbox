@@ -18,8 +18,10 @@ package runtime
 
 import (
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -45,6 +47,20 @@ func reaperCounts(r *reaper) (owned, held int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.owned), len(r.held)
+}
+
+func waitUntilZombie(t *testing.T, pid int) syscall.WaitStatus {
+	t.Helper()
+	var ws syscall.WaitStatus
+	require.Eventually(t, func() bool {
+		var info siginfoWait
+		if err := waitidObservePid(pid, &info); err != nil || info.pid == 0 {
+			return false
+		}
+		ws = info.waitStatus()
+		return true
+	}, 3*time.Second, 10*time.Millisecond, "child pid %d did not enter zombie state", pid)
+	return ws
 }
 
 func TestPTYSession_InitMode_CloseAfterShellExitStopsBackgroundJobs(t *testing.T) {
@@ -630,4 +646,203 @@ func TestReaperCancelDeferredReap(t *testing.T) {
 		assert.Zero(t, owned)
 		assert.Zero(t, held)
 	})
+}
+
+func TestReaperDrainOwnedWithHeldECHILD(t *testing.T) {
+	startHeldChild := func(t *testing.T, r *reaper) *managedProcess {
+		t.Helper()
+		cmd := exec.Command("sh", "-c", "exit 0")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		require.NoError(t, cmd.Start())
+		pid := cmd.Process.Pid
+		ws := waitUntilZombie(t, pid)
+		mp := newManagedProcess(cmd)
+		withDeferredReap()(mp)
+		mp.reaper = r
+		r.mu.Lock()
+		r.owned[pid] = mp
+		r.holdLocked(pid, mp, ws)
+		r.mu.Unlock()
+		t.Cleanup(func() {
+			r.reapHeld(mp)
+			_, _, _ = waitidConsumeRetry(pid)
+		})
+		return mp
+	}
+
+	t.Run("non_deferred_child", func(t *testing.T) {
+		r := newReaper()
+		heldMp := startHeldChild(t, r)
+
+		lostCmd := exec.Command("sh", "-c", "exit 17")
+		lostCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		require.NoError(t, lostCmd.Start())
+		lostPid := lostCmd.Process.Pid
+
+		var preReapCalls atomic.Int32
+		lostMp := newManagedProcess(lostCmd)
+		withPreReap(func() { preReapCalls.Add(1) })(lostMp)
+		lostMp.reaper = r
+		r.mu.Lock()
+		r.owned[lostPid] = lostMp
+		r.mu.Unlock()
+
+		// Simulate another waiter reaping the child before drainOwnedWithHeldLocked observes it.
+		require.Error(t, lostCmd.Wait())
+
+		r.drain(false)
+
+		assert.Equal(t, int32(1), preReapCalls.Load(), "preReap should run once on ECHILD cleanup")
+		select {
+		case <-lostMp.done:
+		default:
+			t.Fatal("lost child done channel was not closed on ECHILD")
+		}
+		owned, held := reaperCounts(r)
+		assert.Equal(t, 1, owned, "stale ECHILD entry must be removed from r.owned")
+		assert.Equal(t, 1, held)
+
+		r.reapHeld(heldMp)
+		owned, held = reaperCounts(r)
+		assert.Zero(t, owned)
+		assert.Zero(t, held)
+	})
+
+	t.Run("deferred_child", func(t *testing.T) {
+		r := newReaper()
+		heldMp := startHeldChild(t, r)
+
+		lostCmd := exec.Command("sh", "-c", "exit 17")
+		lostCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		require.NoError(t, lostCmd.Start())
+		lostPid := lostCmd.Process.Pid
+
+		lostMp := newManagedProcess(lostCmd)
+		withDeferredReap()(lostMp)
+		lostMp.reaper = r
+		r.mu.Lock()
+		r.owned[lostPid] = lostMp
+		r.mu.Unlock()
+
+		require.Error(t, lostCmd.Wait())
+
+		r.drain(false)
+
+		select {
+		case <-lostMp.observed:
+		default:
+			t.Fatal("lost deferred child observed channel was not closed on ECHILD")
+		}
+		assert.False(t, lostMp.observedHeld, "ECHILD child must not be marked as held")
+		select {
+		case <-lostMp.done:
+		default:
+			t.Fatal("lost deferred child done channel was not closed on ECHILD")
+		}
+		owned, held := reaperCounts(r)
+		assert.Equal(t, 1, owned)
+		assert.Equal(t, 1, held)
+
+		var gotCanHold, gotHasResidual, waitForReapCalled bool
+		waitPTYProcessExitBarrier(lostMp, true, func(_ int, canHoldReap, hasResidual bool) bool {
+			gotCanHold = canHoldReap
+			gotHasResidual = hasResidual
+			return true
+		}, func() {
+			waitForReapCalled = true
+		})
+		assert.False(t, gotCanHold)
+		assert.False(t, gotHasResidual)
+		assert.False(t, waitForReapCalled)
+
+		r.reapHeld(heldMp)
+		owned, held = reaperCounts(r)
+		assert.Zero(t, owned)
+		assert.Zero(t, held)
+	})
+}
+
+func TestReaperConsumeHeldNotConsumedRetries(t *testing.T) {
+	startReaperForTest(t)
+
+	gate := filepath.Join(t.TempDir(), "exit.gate")
+	cmd := exec.Command("sh", "-c", "while [ ! -f \"$1\" ]; do sleep 0.01; done; exit 31", "sh", gate)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	var preReapCalls atomic.Int32
+	mp, err := launchManaged(cmd, withDeferredReap(), withPreReap(func() { preReapCalls.Add(1) }))
+	require.NoError(t, err)
+	pid := mp.pid()
+	t.Cleanup(func() {
+		_ = os.WriteFile(gate, nil, 0o600)
+		mp.Cancel(func() { _ = killGroup(pid, syscall.SIGKILL) })
+	})
+
+	// Place the still-running child into r.held so waitidConsumeRetry returns (0, false, nil).
+	initReaper.mu.Lock()
+	initReaper.held[pid] = mp
+	initReaper.mu.Unlock()
+
+	initReaper.reapHeld(mp)
+
+	owned, held := reaperCounts(initReaper)
+	assert.Equal(t, 1, owned, "child must remain in r.owned when consume returns !consumed")
+	assert.Equal(t, 0, held, "hold must be dropped so normal drain passes can retry reaping")
+	assert.False(t, mp.deferReap.Load(), "deferReap must be cleared when releasing hold for retry")
+	select {
+	case <-mp.done:
+		t.Fatal("consumeHeldLocked must not deliver fabricated exit status 0 on !consumed")
+	default:
+	}
+
+	require.NoError(t, os.WriteFile(gate, nil, 0o600))
+	require.Error(t, mp.Wait())
+	assert.Equal(t, 31, mp.ExitCode())
+	assert.Equal(t, int32(1), preReapCalls.Load(), "preReap must run at most once across retry")
+	assert.Eventually(t, func() bool { return processReaped(pid) }, 3*time.Second, 10*time.Millisecond)
+	assert.Eventually(t, func() bool {
+		o, h := reaperCounts(initReaper)
+		return o == 0 && h == 0
+	}, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestReaperOrphanSweepThrottledWhileHeld(t *testing.T) {
+	r := newReaper()
+
+	heldCmd := exec.Command("sh", "-c", "exit 0")
+	heldCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	require.NoError(t, heldCmd.Start())
+	heldPid := heldCmd.Process.Pid
+	heldWS := waitUntilZombie(t, heldPid)
+	heldMp := newManagedProcess(heldCmd)
+	withDeferredReap()(heldMp)
+	heldMp.reaper = r
+	r.mu.Lock()
+	r.owned[heldPid] = heldMp
+	r.holdLocked(heldPid, heldMp, heldWS)
+	r.mu.Unlock()
+	t.Cleanup(func() {
+		r.reapHeld(heldMp)
+		_, _, _ = waitidConsumeRetry(heldPid)
+	})
+
+	orphanCmd := exec.Command("sh", "-c", "exit 5")
+	orphanCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	require.NoError(t, orphanCmd.Start())
+	orphanPid := orphanCmd.Process.Pid
+	t.Cleanup(func() {
+		_, _, _ = waitidConsumeRetry(orphanPid)
+	})
+	waitUntilZombie(t, orphanPid)
+
+	// SIGCHLD/wake drains skip the /proc orphan scan while a child is held.
+	r.drain(false)
+	assert.False(t, processReaped(orphanPid), "drain(false) should skip /proc orphan sweep while held")
+
+	// Periodic sweep drains scan /proc outside r.mu and reap zombie orphans.
+	r.drain(true)
+	assert.True(t, processReaped(orphanPid), "drain(true) should reap zombie orphan while held")
+
+	r.reapHeld(heldMp)
+	assert.True(t, processReaped(heldPid))
 }

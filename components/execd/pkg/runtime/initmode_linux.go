@@ -36,6 +36,7 @@ import (
 	"os/signal"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -263,26 +264,36 @@ func (r *reaper) run() {
 		case <-r.quit:
 			return
 		case <-r.sigchld:
-			r.drain()
+			r.drain(false)
 		case <-r.wake:
-			r.drain()
+			r.drain(false)
 		case <-sweep.C:
-			r.drain()
+			r.drain(true)
 		}
 	}
 }
 
 func (r *reaper) holdLocked(pid int, mp *managedProcess, ws syscall.WaitStatus) {
 	r.held[pid] = mp
-	mp.markObserved(ws)
+	mp.markObserved(ws, true)
 }
 
 func (r *reaper) consumeHeldLocked(pid int, mp *managedProcess) {
 	mp.runPreReapHooks()
-	ws, _, err := waitidConsumeRetry(pid)
+	ws, consumed, err := waitidConsumeRetry(pid)
 	if err != nil {
 		log.Error("init: reaper consume held pid %d: %v", pid, err)
 		ws = mp.observedWS
+	} else if !consumed {
+		// holdLocked only runs after waitid(WEXITED|WNOWAIT) already observed
+		// pid as exited, so a non-consuming WNOHANG result should not happen.
+		// Drop the hold without deleting r.owned or fabricating exit status 0
+		// so normal drain passes can reap the child and deliver its real status.
+		log.Error("init: reaper consume held pid %d: not consumed; releasing hold for retry", pid)
+		mp.deferReap.Store(false)
+		delete(r.held, pid)
+		r.notifyWake()
+		return
 	}
 	delete(r.held, pid)
 	delete(r.owned, pid)
@@ -305,14 +316,21 @@ func (r *reaper) reapHeld(mp *managedProcess) {
 func (r *reaper) cancelDeferredReap(mp *managedProcess) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	mp.deferReap = false
+	mp.deferReap.Store(false)
 	pid := mp.pid()
 	if r.held[pid] == mp {
 		r.consumeHeldLocked(pid, mp)
 	}
 }
 
-func (r *reaper) drain() {
+func (r *reaper) drain(sweepOrphans bool) {
+	hasHeld := r.drainOwned()
+	if hasHeld && sweepOrphans {
+		r.drainOrphansFromProc()
+	}
+}
+
+func (r *reaper) drainOwned() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for len(r.held) == 0 {
@@ -324,18 +342,18 @@ func (r *reaper) drain() {
 			if !errors.Is(err, unix.ECHILD) {
 				log.Warn("init: reaper observe: %v", err)
 			}
-			return
+			return false
 		}
 		if info.pid == 0 {
-			return
+			return false
 		}
 		pid := int(info.pid)
 		if mp := r.owned[pid]; mp != nil {
-			if mp.deferReap {
+			if mp.deferReap.Load() {
 				r.holdLocked(pid, mp, info.waitStatus())
-				// Switch to targeted draining so other exited children and
-				// orphans are still reaped in this pass without looping on
-				// the held zombie in P_ALL.
+				// Switch to targeted draining so other exited children are
+				// still reaped in this pass without looping on the held
+				// zombie in P_ALL.
 				break
 			}
 			// The pre-reap barrier runs between the WNOWAIT observe and the
@@ -346,7 +364,13 @@ func (r *reaper) drain() {
 			ws, consumed, err := waitidConsumeRetry(pid)
 			if err != nil {
 				log.Error("init: reaper consume pid %d: %v", pid, err)
-				return
+				if errors.Is(err, unix.ECHILD) {
+					delete(r.owned, pid)
+					mp.markObserved(info.waitStatus(), false)
+					mp.deliver(info.waitStatus())
+					continue
+				}
+				return false
 			}
 			if !consumed {
 				continue
@@ -363,50 +387,61 @@ func (r *reaper) drain() {
 		ws, consumed, err := waitidConsumeRetry(pid)
 		if err != nil {
 			log.Error("init: reaper consume orphan pid %d: %v", pid, err)
-			return
+			return false
 		}
 		if consumed {
 			log.Info("init: reaped orphan pid=%d status=%s", pid, ws)
 		}
 	}
 	if len(r.held) > 0 {
-		r.drainWithHeldLocked()
+		r.drainOwnedWithHeldLocked()
+		return true
 	}
+	return false
 }
 
-// drainWithHeldLocked reaps non-held owned children and reparented zombie
-// orphans while at least one child is intentionally kept unreaped via WNOWAIT.
-// waitid(P_ALL, WNOWAIT) cannot be used here because Linux keeps returning the
-// same held zombie on every call.
-func (r *reaper) drainWithHeldLocked() {
-	r.drainOwnedWithHeldLocked()
-	r.drainOrphansFromProcLocked()
-}
-
+// drainOwnedWithHeldLocked reaps non-held owned children while at least one
+// child is intentionally kept unreaped via WNOWAIT. waitid(P_ALL, WNOWAIT)
+// cannot be used here because Linux keeps returning the same held zombie on
+// every call.
 func (r *reaper) drainOwnedWithHeldLocked() {
 	for pid, mp := range r.owned {
 		if r.held[pid] != nil {
 			continue
 		}
-		var info siginfoWait
+		var (
+			info       siginfoWait
+			observeErr error
+		)
 		for {
 			info = siginfoWait{}
 			err := waitidObservePid(pid, &info)
 			if errors.Is(err, unix.EINTR) {
 				continue
 			}
-			if err != nil {
-				if !errors.Is(err, unix.ECHILD) {
-					log.Warn("init: reaper observe pid %d: %v", pid, err)
-				}
-				info.pid = 0
-			}
+			observeErr = err
 			break
+		}
+		if observeErr != nil {
+			if errors.Is(observeErr, unix.ECHILD) {
+				// Another waiter already reaped this child, so its real status
+				// is unobtainable. Drop the stale entry and unblock waiters
+				// rather than leaking r.owned[pid] or signalling a recycled PGID.
+				log.Error("init: reaper observe pid %d: %v", pid, observeErr)
+				mp.runPreReapHooks()
+				delete(r.owned, pid)
+				ws := mp.observedWS
+				mp.markObserved(ws, false)
+				mp.deliver(ws)
+				continue
+			}
+			log.Warn("init: reaper observe pid %d: %v", pid, observeErr)
+			continue
 		}
 		if info.pid == 0 {
 			continue
 		}
-		if mp.deferReap {
+		if mp.deferReap.Load() {
 			r.holdLocked(pid, mp, info.waitStatus())
 			continue
 		}
@@ -414,6 +449,11 @@ func (r *reaper) drainOwnedWithHeldLocked() {
 		ws, consumed, err := waitidConsumeRetry(pid)
 		if err != nil {
 			log.Error("init: reaper consume pid %d: %v", pid, err)
+			if errors.Is(err, unix.ECHILD) {
+				delete(r.owned, pid)
+				mp.markObserved(info.waitStatus(), false)
+				mp.deliver(info.waitStatus())
+			}
 			continue
 		}
 		if !consumed {
@@ -424,23 +464,20 @@ func (r *reaper) drainOwnedWithHeldLocked() {
 	}
 }
 
-func (r *reaper) drainOrphansFromProcLocked() {
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		log.Warn("init: reaper read /proc: %v", err)
+// drainOrphansFromProc sweeps reparented zombie orphans while held children
+// prevent waitid(P_ALL, WNOWAIT). The /proc walk runs without holding r.mu so
+// child launches, cancellations, and reap releases are not serialized behind
+// an O(#procs) scan; r.mu is re-acquired only to verify ownership before
+// consuming candidate zombie PIDs.
+func (r *reaper) drainOrphansFromProc() {
+	candidates := findZombieChildrenFromProc(os.Getpid())
+	if len(candidates) == 0 {
 		return
 	}
-	selfPID := os.Getpid()
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		pid, err := strconv.Atoi(entry.Name())
-		if err != nil || pid <= 0 || pid == selfPID || r.owned[pid] != nil {
-			continue
-		}
-		state, ppid, _, _, ok := readProcStat(pid)
-		if !ok || ppid != selfPID || state != 'Z' {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, pid := range candidates {
+		if r.owned[pid] != nil {
 			continue
 		}
 		ws, consumed, err := waitidConsumeRetry(pid)
@@ -456,6 +493,29 @@ func (r *reaper) drainOrphansFromProcLocked() {
 	}
 }
 
+func findZombieChildrenFromProc(selfPID int) []int {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		log.Warn("init: reaper read /proc: %v", err)
+		return nil
+	}
+	var candidates []int
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 0 || pid == selfPID {
+			continue
+		}
+		state, ppid, _, _, ok := readProcStat(pid)
+		if ok && ppid == selfPID && state == 'Z' {
+			candidates = append(candidates, pid)
+		}
+	}
+	return candidates
+}
+
 // managedProcess wraps an exec.Cmd whose status is delivered by the reaper.
 // In non-init mode it falls back to plain Cmd.Start/Cmd.Wait, so callers
 // share one launch path regardless of mode.
@@ -466,10 +526,11 @@ type managedProcess struct {
 	exited       bool
 	preReap      func()
 	beforeReap   func()
-	deferReap    bool
+	deferReap    atomic.Bool
 	observed     chan struct{}
 	observedOnce sync.Once
 	observedWS   syscall.WaitStatus
+	observedHeld bool
 	forceRelease chan struct{}
 	forceOnce    sync.Once
 	noHardening  bool
@@ -504,9 +565,10 @@ func (mp *managedProcess) runPreReapHooks() {
 	}
 }
 
-func (mp *managedProcess) markObserved(ws syscall.WaitStatus) {
+func (mp *managedProcess) markObserved(ws syscall.WaitStatus, held bool) {
 	mp.observedOnce.Do(func() {
 		mp.observedWS = ws
+		mp.observedHeld = held
 		if mp.observed != nil {
 			close(mp.observed)
 		}
@@ -632,7 +694,7 @@ func withBeforeReap(fn func()) launchOption {
 // until the caller finishes post-exit cleanup and calls reaper.reapHeld.
 func withDeferredReap() launchOption {
 	return func(mp *managedProcess) {
-		mp.deferReap = true
+		mp.deferReap.Store(true)
 		mp.observed = make(chan struct{})
 		mp.forceRelease = make(chan struct{})
 	}
@@ -755,7 +817,7 @@ func awaitExecErrorPipe(mp *managedProcess, cmd *exec.Cmd, originalPath string, 
 		readErr = syscall.Errno(binary.NativeEndian.Uint32(value[:]))
 	}
 	// The registered child must be reaped before reporting a synchronous start failure.
-	if mp.reaper != nil && mp.deferReap {
+	if mp.reaper != nil && mp.deferReap.Load() {
 		mp.reaper.cancelDeferredReap(mp)
 	}
 	_ = mp.Wait()
@@ -1149,7 +1211,7 @@ func (r *reaper) signalOthers(keep *managedProcess, sig syscall.Signal) []*manag
 		if mp == keep {
 			continue
 		}
-		if mp.deferReap {
+		if mp.deferReap.Load() {
 			mp.triggerForceRelease()
 		}
 		others = append(others, mp)
