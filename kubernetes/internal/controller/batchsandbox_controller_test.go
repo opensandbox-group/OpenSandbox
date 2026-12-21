@@ -892,6 +892,70 @@ func TestDedicatedScaleUsesObservedReplicasWithMissingIndex(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestDedicatedScaleDownRetiresOnlyRemovedFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		desired      int32
+		failed       []string
+		resumeFailed bool
+		wantPhase    sandboxv1alpha1.BatchSandboxPhase
+		wantUIDs     []string
+	}{
+		{"only failed pod removed", 1, []string{"removed"}, false, sandboxv1alpha1.BatchSandboxPhaseSucceed, nil},
+		{"scale to zero", 0, []string{"removed"}, false, sandboxv1alpha1.BatchSandboxPhasePending, nil},
+		{"retained pod replaced", 1, []string{"original", "removed"}, false, sandboxv1alpha1.BatchSandboxPhaseFailed, []string{"original"}},
+		{"resume failure", 1, []string{"removed"}, true, sandboxv1alpha1.BatchSandboxPhaseFailed, []string{"removed"}},
+		{"legacy failure", 1, nil, false, sandboxv1alpha1.BatchSandboxPhaseFailed, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			bs := &sandboxv1alpha1.BatchSandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: "shrink", Namespace: "default", UID: "shrink-uid"},
+				Spec:       sandboxv1alpha1.BatchSandboxSpec{Replicas: &tc.desired},
+				Status:     sandboxv1alpha1.BatchSandboxStatus{Phase: sandboxv1alpha1.BatchSandboxPhaseFailed, FailedPodUIDs: tc.failed},
+			}
+			setConditionInStatus(&bs.Status, sandboxv1alpha1.BatchSandboxConditionPodFailed, sandboxv1alpha1.ConditionTrue, "CrashLoopBackOff", "")
+			if tc.resumeFailed {
+				setConditionInStatus(&bs.Status, sandboxv1alpha1.BatchSandboxConditionResumeFailed, sandboxv1alpha1.ConditionTrue, "ResumeFailed", "")
+			}
+			first := readySandboxPod("shrink-0", "current")
+			last := crashLoopPod("shrink-1", "removed")
+			first.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(bs, sandboxv1alpha1.GroupVersion.WithKind("BatchSandbox"))}
+			last.OwnerReferences = first.OwnerReferences
+			r := newTestReconciler(bs, first, last)
+			key := client.ObjectKeyFromObject(bs)
+			for range 2 {
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				require.NoError(t, err)
+				got := &sandboxv1alpha1.BatchSandbox{}
+				require.NoError(t, r.Get(ctx, key, got))
+				require.Equal(t, tc.wantPhase, got.Status.Phase)
+				require.Equal(t, tc.wantUIDs, got.Status.FailedPodUIDs)
+				require.Equal(t, tc.wantPhase == sandboxv1alpha1.BatchSandboxPhaseFailed,
+					hasTrueBatchSandboxCondition(got.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionPodFailed))
+			}
+		})
+	}
+}
+
+func TestDedicatedScaleDownPreservesFailedPodOnStatusConflict(t *testing.T) {
+	ctx := context.Background()
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "retry", Namespace: "default", UID: "retry-uid", ResourceVersion: "2"},
+		Spec:       sandboxv1alpha1.BatchSandboxSpec{Replicas: ptr.To(int32(0))},
+		Status:     sandboxv1alpha1.BatchSandboxStatus{Phase: sandboxv1alpha1.BatchSandboxPhaseFailed, FailedPodUIDs: []string{"failed"}},
+	}
+	pod := crashLoopPod("retry-0", "failed")
+	pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(bs, sandboxv1alpha1.GroupVersion.WithKind("BatchSandbox"))}
+	r := newTestReconciler(bs, pod)
+	stale := bs.DeepCopy()
+	stale.ResourceVersion = "1"
+
+	_, err := r.scaleBatchSandbox(ctx, stale, []*corev1.Pod{pod}, map[string]int{pod.Name: 0})
+	require.True(t, errors.IsConflict(err), "expected a status conflict, got %v", err)
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{}))
+}
+
 func TestDedicatedScaleDownRejectsChangedPod(t *testing.T) {
 	ctx := context.Background()
 	bs := &sandboxv1alpha1.BatchSandbox{

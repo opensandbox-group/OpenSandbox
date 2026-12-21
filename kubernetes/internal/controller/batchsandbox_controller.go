@@ -753,6 +753,9 @@ func (r *BatchSandboxReconciler) scaleBatchSandbox(ctx context.Context, batchSan
 			return pods, nil
 		}
 	}
+	if err := r.retireScaledDownFailures(ctx, batchSandbox, pods[:keep], pods[keep:]); err != nil {
+		return nil, err
+	}
 	for _, pod := range slices.Backward(pods[keep:]) {
 		if pod.DeletionTimestamp != nil {
 			continue

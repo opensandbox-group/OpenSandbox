@@ -623,6 +623,41 @@ func applySteadyRuntimePhase(batchSbx *sandboxv1alpha1.BatchSandbox, status *san
 	status.Phase = sandboxv1alpha1.BatchSandboxPhasePending
 }
 
+// Persist the UID change before deleting any Pods. After a conflict or restart,
+// a missing Pod no longer tells us whether its index was deliberately removed.
+func (r *BatchSandboxReconciler) retireScaledDownFailures(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, retained, excess []*corev1.Pod) error {
+	if len(excess) == 0 || bs.Status.Phase != sandboxv1alpha1.BatchSandboxPhaseFailed || len(bs.Status.FailedPodUIDs) == 0 ||
+		isResumeInFlight(bs) || hasTrueBatchSandboxCondition(bs.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionResumeFailed) {
+		return nil
+	}
+
+	removed := sets.New[string]()
+	for _, pod := range excess {
+		if pod.UID != "" && metav1.IsControlledBy(pod, bs) {
+			removed.Insert(string(pod.UID))
+		}
+	}
+	before := bs.DeepCopy()
+	bs.Status.FailedPodUIDs = slices.DeleteFunc(bs.Status.FailedPodUIDs, removed.Has)
+	if len(bs.Status.FailedPodUIDs) == len(before.Status.FailedPodUIDs) {
+		return nil
+	}
+
+	// Failed without recorded UIDs is terminal. Preserve any newly observed
+	// failures on retained Pods, otherwise let the normal readiness check run.
+	if len(bs.Status.FailedPodUIDs) == 0 {
+		if summary, failed := summarizePodFailures(retained); failed {
+			bs.Status.FailedPodUIDs = summary.failedPodUIDs
+			setConditionInStatus(&bs.Status, sandboxv1alpha1.BatchSandboxConditionPodFailed, sandboxv1alpha1.ConditionTrue, summary.primaryReason, summary.message(false))
+		} else {
+			bs.Status.Phase = sandboxv1alpha1.BatchSandboxPhasePending
+			setConditionInStatus(&bs.Status, sandboxv1alpha1.BatchSandboxConditionPodFailed, sandboxv1alpha1.ConditionFalse, "", "")
+			applyBatchSandboxPhaseConditions(&bs.Status)
+		}
+	}
+	return r.Status().Patch(ctx, bs, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+}
+
 func mergeFailedPodUIDs(existing []string, summary podFailureSummary) []string {
 	if summary.hasUnidentifiedFailure {
 		return nil
