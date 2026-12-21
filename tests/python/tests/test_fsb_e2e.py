@@ -367,7 +367,7 @@ class TestFsbE2E:
                     env=env,
                     extensions={
                         "poolRef": FSB_RUNTIME_INIT_POOL,
-                        "fsb.runtimeInit": "true",
+                        "bootstrap.execd.runtime-init": "enable",
                     },
                     connection_config=connection_config,
                 )

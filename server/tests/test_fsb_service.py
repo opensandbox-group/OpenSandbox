@@ -2147,7 +2147,7 @@ def template_artifact(http_fsb):
     return {
         "templateId": "tpl-test",
         "timeout": 3600,
-        "extensions": {"fsb.runtimeInit": "true"},
+        "extensions": {"bootstrap.execd.runtime-init": "enable"},
     }
 
 
@@ -2588,7 +2588,7 @@ def fsb_restore(http_fsb, monkeypatch, tmp_path):
             "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
         }
         if runtime_init:
-            body["extensions"] = {"fsb.runtimeInit": "true"}
+            body["extensions"] = {"bootstrap.execd.runtime-init": "enable"}
         return body
 
     try:

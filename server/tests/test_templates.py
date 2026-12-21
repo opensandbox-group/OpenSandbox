@@ -1316,7 +1316,7 @@ def test_template_create_requires_selected_pool_runtime_init(
         "templateId": record.template_id,
         "timeout": 3600,
         "env": env,
-        "extensions": {"fsb.runtimeInit": "true"},
+        "extensions": {"bootstrap.execd.runtime-init": "enable"},
     }
     if pool_ref != "default-pool":
         payload["extensions"]["poolRef"] = pool_ref
@@ -1437,7 +1437,7 @@ def test_template_env_create_completion_and_failure(
             "templateId": record.template_id,
             "timeout": 3600,
             "env": env,
-            "extensions": {"fsb.runtimeInit": "true"},
+            "extensions": {"bootstrap.execd.runtime-init": "enable"},
         }
     )
     try:

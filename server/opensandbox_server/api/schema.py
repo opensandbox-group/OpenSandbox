@@ -1150,7 +1150,7 @@ class CreateSandboxRequest(BaseModel):
         default=None,
         description=(
             "Snapshot identifier to restore from. For FSB Full and RootfsOnly creates, "
-            "set extensions['fsb.runtimeInit']='true' to opt into near-end runtime-init "
+            "set extensions['bootstrap.execd.runtime-init']='enable' to opt into near-end runtime-init "
             "(requires a runtime-init-capable default pool, an /internal/init-capable "
             "guest, and captured runtime env metadata). Authenticated snapshots require "
             "this opt-in and server signing configuration. The new identity and merged "
@@ -1261,7 +1261,7 @@ class CreateSandboxRequest(BaseModel):
             "accepted and ignored at create time (configured post-create via the "
             "Credential Vault API). lifecycle.idlePolicy is allowed (control-plane "
             "state, not workload shape). timeout is required. Set "
-            "extensions['fsb.runtimeInit']='true' to opt into near-end runtime-init "
+            "extensions['bootstrap.execd.runtime-init']='enable' to opt into near-end runtime-init "
             "(required when passing env): this requires a runtime-init action handler "
             "on the selected SandboxPool and an execd supporting /internal/init. The "
             "new sandbox identity and optional env are bound with entrypointPolicy=keep "

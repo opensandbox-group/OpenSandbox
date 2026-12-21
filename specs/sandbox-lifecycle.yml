@@ -2485,7 +2485,7 @@ components:
             Snapshot identifier to restore from.
             Mutually exclusive with `image`.
             For FSB snapshots, near-end `runtime-init` is opt-in via
-            `extensions["fsb.runtimeInit"] = "true"` (default `"false"`).
+            `extensions["bootstrap.execd.runtime-init"] = "enable"` (omit to disable).
             When enabled, both Full and RootfsOnly creates require a
             `runtime-init` handler on the default SandboxPool and an execd
             supporting `/internal/init`. The handler binds a new sandbox identity
@@ -2494,7 +2494,7 @@ components:
             standard `/command` and bash/PTY `/session` invocations receive the new
             `OPENSANDBOX_ID` and captured env with request overrides.
             Passing `env` or restoring an authenticated snapshot without
-            `extensions["fsb.runtimeInit"] = "true"` returns 400. Missing pool
+            `extensions["bootstrap.execd.runtime-init"] = "enable"` returns 400. Missing pool
             capability or captured runtime env metadata when enabled returns 400;
             legacy snapshots must be captured again before opting in.
 
@@ -2513,7 +2513,7 @@ components:
             (`Volume.pvc` on volume-enabled Firecracker pools; `host` and
             `ossfs` remain rejected with 400).
             Near-end `runtime-init` is opt-in via
-            `extensions["fsb.runtimeInit"] = "true"` (default `"false"`; required
+            `extensions["bootstrap.execd.runtime-init"] = "enable"` (omit to disable; required
             when `env` is provided). When enabled, the create requires a
             `runtime-init` action handler on the selected SandboxPool; otherwise
             the server returns 400 INVALID_PARAMETER. The handler binds the new
@@ -2521,7 +2521,7 @@ components:
             with `entrypointPolicy=keep`: new standard `/command` and bash/PTY
             `/session` invocations receive the new `OPENSANDBOX_ID` and env, but
             the running entrypoint is not restarted and keeps its existing env.
-            When server signing is configured and `fsb.runtimeInit` is enabled, it
+            When server signing is configured and `bootstrap.execd.runtime-init` is enabled, it
             also binds a new execd token. Initialization authentication must remain
             disabled for this handler. Null values, `=` in keys, reserved execd env
             names, invalid keys, and runtime-init binding payloads exceeding
@@ -2712,7 +2712,7 @@ components:
             - **Pass-through**: SDKs and middleware must treat this object as opaque and pass it through transparently.
 
             **Well-known keys**:
-            - `fsb.runtimeInit`: Opt-in switch for Fast Sandbox near-end `runtime-init` on `templateId` and `snapshotId` creates (accepted values: `"true"` or `"false"`; default `"false"`). Required when passing `env` to a template/snapshot create or restoring an authenticated FSB snapshot. Rejected on ordinary `image` creates and for any other value (HTTP 400).
+            - `bootstrap.execd.runtime-init`: Set to `"enable"` to opt into Fast Sandbox near-end `runtime-init` on `templateId` and `snapshotId` creates (omit to disable). Required when passing `env` to a template/snapshot create or restoring an authenticated FSB snapshot. Rejected on ordinary `image` creates and for any other value (HTTP 400).
             - `kubernetes.podNamePrefix`: Optional DNS subdomain of up to 126 characters for dedicated BatchSandbox Pod names. The controller appends a stable suffix and replica index. Incompatible with `poolRef`.
             - `access.renew.extend.seconds` (**deprecated**): Decimal integer
               string from **300** to **86400** (5 minutes to 24 hours

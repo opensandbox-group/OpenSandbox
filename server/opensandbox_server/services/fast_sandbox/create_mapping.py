@@ -34,7 +34,7 @@ from datetime import datetime, timezone
 from typing import Iterable, Optional
 
 from opensandbox_server.api.schema import CreateSandboxRequest
-from opensandbox_server.extensions.keys import FSB_RUNTIME_INIT_EXTENSION_KEY
+from opensandbox_server.extensions.keys import BOOTSTRAP_EXECD_RUNTIME_INIT_KEY
 from opensandbox_server.services.constants import SandboxErrorCodes
 from opensandbox_server.services.fast_sandbox.network_policy import normalized_policy
 from opensandbox_server.services.fast_sandbox.generated import (
@@ -46,7 +46,7 @@ from opensandbox_server.services.fast_sandbox.generated import (
 # sandbox) — the binding's point is subject registration, not enforcement.
 DEFAULT_ALLOW_POLICY = {"defaultAction": "allow", "egress": []}
 
-SUPPORTED_EXTENSION_KEYS = frozenset({"poolRef", FSB_RUNTIME_INIT_EXTENSION_KEY})
+SUPPORTED_EXTENSION_KEYS = frozenset({"poolRef", BOOTSTRAP_EXECD_RUNTIME_INIT_KEY})
 
 MAX_RUNTIME_INIT_INPUT_BYTES = 64 * 1024
 # Keep aligned with execd's ExecdConfigEnvBlacklist and template init flags.
@@ -97,17 +97,15 @@ class UnsupportedFieldError(ValueError):
 
 
 def resolve_runtime_init_enabled(request: CreateSandboxRequest) -> bool:
-    """Return whether ``extensions["fsb.runtimeInit"]`` opts into runtime-init."""
-    raw = (request.extensions or {}).get(FSB_RUNTIME_INIT_EXTENSION_KEY)
+    """Return whether ``extensions["bootstrap.execd.runtime-init"]`` opts into runtime-init."""
+    raw = (request.extensions or {}).get(BOOTSTRAP_EXECD_RUNTIME_INIT_KEY)
     if raw is None:
         return False
-    if raw == "true":
+    if raw == "enable":
         return True
-    if raw == "false":
-        return False
     raise UnsupportedFieldError(
-        f"extensions[{FSB_RUNTIME_INIT_EXTENSION_KEY!r}]",
-        "must be 'true' or 'false'",
+        f"extensions[{BOOTSTRAP_EXECD_RUNTIME_INIT_KEY!r}]",
+        "must be 'enable'",
     )
 
 
@@ -163,7 +161,7 @@ def map_create_request(
     runtime_init_enabled = resolve_runtime_init_enabled(request)
     if runtime_init_enabled and not request.snapshot_id:
         raise UnsupportedFieldError(
-            f"extensions[{FSB_RUNTIME_INIT_EXTENSION_KEY!r}]",
+            f"extensions[{BOOTSTRAP_EXECD_RUNTIME_INIT_KEY!r}]",
             "is only supported for templateId and snapshotId creates",
         )
 
@@ -270,13 +268,13 @@ def map_create_request(
             if request._resolved_snapshot_execd_auth_enabled:
                 raise UnsupportedFieldError(
                     "snapshotId",
-                    f"authenticated snapshot requires extensions[{FSB_RUNTIME_INIT_EXTENSION_KEY!r}] = 'true' "
+                    f"authenticated snapshot requires extensions[{BOOTSTRAP_EXECD_RUNTIME_INIT_KEY!r}] = 'enable' "
                     "to rebind execd credentials",
                 )
             if request.env is not None:
                 raise UnsupportedFieldError(
                     "env",
-                    f"snapshot env requires extensions[{FSB_RUNTIME_INIT_EXTENSION_KEY!r}] = 'true'",
+                    f"snapshot env requires extensions[{BOOTSTRAP_EXECD_RUNTIME_INIT_KEY!r}] = 'enable'",
                 )
 
     if request.volumes:
@@ -372,7 +370,7 @@ def map_template_create_request(
     elif request.env is not None:
         raise UnsupportedFieldError(
             "env",
-            f"template env requires extensions[{FSB_RUNTIME_INIT_EXTENSION_KEY!r}] = 'true'",
+            f"template env requires extensions[{BOOTSTRAP_EXECD_RUNTIME_INIT_KEY!r}] = 'enable'",
         )
 
     if request.volumes:

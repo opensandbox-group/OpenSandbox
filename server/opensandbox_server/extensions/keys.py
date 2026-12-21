@@ -36,6 +36,6 @@ ANNOTATION_METADATA_PREFIX = "opensandbox.io/extensions."
 # same key on the ingress wake gate. Reserved prefix: user patches cannot set it.
 IDLE_POLICY_ANNOTATION_KEY = "sandbox.opensandbox.io/idle-policy"
 
-# OSEP-0035 near-end runtime-init opt-in for Fast Sandbox template and snapshot
-# creates. Accepted values: "true" (enable) or "false" (disable, default).
-FSB_RUNTIME_INIT_EXTENSION_KEY = "fsb.runtimeInit"
+# When set to "enable", Fast Sandbox template and snapshot creates opt into
+# near-end runtime-init (OSEP-0035). Omit to disable.
+BOOTSTRAP_EXECD_RUNTIME_INIT_KEY = "bootstrap.execd.runtime-init"

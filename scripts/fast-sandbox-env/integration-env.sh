@@ -4518,7 +4518,7 @@ snapshot_verify() {
 	log "verify (snapshot): creating the source sandbox with runtime env (templateId=$template_id)"
 	# The released CLI still rejects --template combined with --env.
 	created="$(server_api POST /sandboxes "$(jq -nc --arg template "$template_id" \
-		'{templateId:$template,timeout:3600,metadata:{origin:"fast-sandbox-env-snapshot"},extensions:{"fsb.runtimeInit":"true"},env:{FSB_RUNTIME_KEEP:"inherited",FSB_RUNTIME_CHANGE:"source"}}')")" \
+		'{templateId:$template,timeout:3600,metadata:{origin:"fast-sandbox-env-snapshot"},extensions:{"bootstrap.execd.runtime-init":"enable"},env:{FSB_RUNTIME_KEEP:"inherited",FSB_RUNTIME_CHANGE:"source"}}')")" \
 		|| fail "snapshot source create failed against $SERVER_URL"
 	source_id="$(printf '%s' "$created" | jq -r '.id')"
 	[[ -n "$source_id" && "$source_id" != "null" ]] || fail "create response carried no id"
@@ -4630,7 +4630,7 @@ snapshot_verify() {
 	log "verify (snapshot): osb sandbox create --snapshot-id $SNAPSHOT_ID (pool profile restated)"
 	t3="$(now_ms)"
 	restored="$(osb_api sandbox create --snapshot-id "$SNAPSHOT_ID" --timeout 1h \
-		--extension fsb.runtimeInit=true \
+		--extension bootstrap.execd.runtime-init=enable \
 		--env FSB_RUNTIME_CHANGE=restored --env FSB_RUNTIME_ADD=added \
 		--resource cpu=1 --resource memory=512Mi --resource pids=128 \
 		--skip-health-check -o json 2>/dev/null)" \
@@ -4757,7 +4757,7 @@ rootfs_only_verify() {
 	local source_token restore_token restore_session
 	log "verify (rootfs-only): creating the source sandbox with runtime env (templateId=$template_id)"
 	created="$(server_api POST /sandboxes "$(jq -nc --arg template "$template_id" \
-		'{templateId:$template,timeout:3600,metadata:{origin:"fast-sandbox-env-rootfs-only"},extensions:{"fsb.runtimeInit":"true"},env:{FSB_RUNTIME_KEEP:"inherited",FSB_RUNTIME_CHANGE:"source"}}')")" \
+		'{templateId:$template,timeout:3600,metadata:{origin:"fast-sandbox-env-rootfs-only"},extensions:{"bootstrap.execd.runtime-init":"enable"},env:{FSB_RUNTIME_KEEP:"inherited",FSB_RUNTIME_CHANGE:"source"}}')")" \
 		|| fail "rootfs-only source create failed against $SERVER_URL"
 	source_id="$(printf '%s' "$created" | jq -r '.id')"
 	[[ -n "$source_id" && "$source_id" != "null" ]] || fail "create response carried no id"
@@ -4826,11 +4826,11 @@ rootfs_only_verify() {
 	local restored
 	if [[ "$restore_profile" == memory-only ]]; then
 		local body
-		body="$(jq -nc --arg snapshot "$snapshot_id" '{snapshotId:$snapshot,timeout:3600,resourceLimits:{memory:"768Mi"},extensions:{"fsb.runtimeInit":"true"},env:{FSB_RUNTIME_CHANGE:"restored",FSB_RUNTIME_ADD:"added"}}')"
+		body="$(jq -nc --arg snapshot "$snapshot_id" '{snapshotId:$snapshot,timeout:3600,resourceLimits:{memory:"768Mi"},extensions:{"bootstrap.execd.runtime-init":"enable"},env:{FSB_RUNTIME_CHANGE:"restored",FSB_RUNTIME_ADD:"added"}}')"
 		restored="$(server_api POST /sandboxes "$body")" || fail "memory-only restore of $snapshot_id failed"
 	else
 		restored="$(osb_api sandbox create --snapshot-id "$snapshot_id" --timeout 1h \
-			--extension fsb.runtimeInit=true \
+			--extension bootstrap.execd.runtime-init=enable \
 			--env FSB_RUNTIME_CHANGE=restored --env FSB_RUNTIME_ADD=added \
 			--inherit-snapshot-resources \
 			--skip-health-check -o json 2>/dev/null)" \
