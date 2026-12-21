@@ -364,6 +364,49 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	stopGroupKill := killProcessGroupOnDone(ctx, terminateRun)
 	defer stopGroupKill()
 
+	envLines, pwdLine, exitCode, scanErr := scanBashSessionOutput(stdoutR, request.Hooks.OnExecuteStdout)
+
+	waitErr := mp.Wait()
+	stopGroupKill()
+	s.untrackRun(runID)
+	groupTracker.close()
+
+	interruptedRead := terminated.Load() && errors.Is(scanErr, os.ErrDeadlineExceeded)
+	if scanErr != nil && !interruptedRead {
+		log.Error("bash session: read stdout: %v (command: %q)", scanErr, log.SanitizeCommand(request.Code))
+		return fmt.Errorf("read stdout: %w", scanErr)
+	}
+
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		log.Error("bash session: timeout after %s (command: %q)", wait, log.SanitizeCommand(request.Code))
+		return fmt.Errorf("timeout after %s", wait)
+	}
+
+	if exitCode == nil && mp.ExitCode() >= 0 {
+		code := mp.ExitCode()
+		exitCode = &code
+	}
+
+	if !terminated.Load() {
+		updatedEnv := parseExportDump(envLines)
+		s.mu.Lock()
+		if s.started {
+			if len(updatedEnv) > 0 {
+				s.env = updatedEnv
+			}
+			if pwdLine != "" {
+				s.cwd = pwdLine
+			}
+		}
+		s.mu.Unlock()
+	}
+
+	return reportRunResult(request, waitErr, exitCode, startAt)
+}
+
+// scanBashSessionOutput streams user stdout fragments to onStdout while
+// extracting the wrapper script's env dump, working directory, and exit code.
+func scanBashSessionOutput(r io.Reader, onStdout func(string)) ([]string, string, *int, error) {
 	var (
 		envLines []string
 		pwdLine  string
@@ -384,8 +427,8 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	}
 
 	emit := func(fragment string) {
-		if request.Hooks.OnExecuteStdout != nil {
-			request.Hooks.OnExecuteStdout(fragment)
+		if onStdout != nil {
+			onStdout(fragment)
 		}
 	}
 
@@ -432,7 +475,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	// line, so it can be split across two pieces. The scanner always passes
 	// another fragment after an unfinished piece, so carry is never left over.
 	var carry string
-	scanErr := scanLineFragments(stdoutR, func(fragment string, complete bool) {
+	scanErr := scanLineFragments(r, func(fragment string, complete bool) {
 		fragment = carry + fragment
 		carry = ""
 		if !complete {
@@ -446,42 +489,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		envLines = nil
 	}
 
-	waitErr := mp.Wait()
-	stopGroupKill()
-	s.untrackRun(runID)
-	groupTracker.close()
-
-	interruptedRead := terminated.Load() && errors.Is(scanErr, os.ErrDeadlineExceeded)
-	if scanErr != nil && !interruptedRead {
-		log.Error("bash session: read stdout: %v (command: %q)", scanErr, log.SanitizeCommand(request.Code))
-		return fmt.Errorf("read stdout: %w", scanErr)
-	}
-
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		log.Error("bash session: timeout after %s (command: %q)", wait, log.SanitizeCommand(request.Code))
-		return fmt.Errorf("timeout after %s", wait)
-	}
-
-	if exitCode == nil && mp.ExitCode() >= 0 {
-		code := mp.ExitCode()
-		exitCode = &code
-	}
-
-	if !terminated.Load() {
-		updatedEnv := parseExportDump(envLines)
-		s.mu.Lock()
-		if s.started {
-			if len(updatedEnv) > 0 {
-				s.env = updatedEnv
-			}
-			if pwdLine != "" {
-				s.cwd = pwdLine
-			}
-		}
-		s.mu.Unlock()
-	}
-
-	return reportRunResult(request, waitErr, exitCode, startAt)
+	return envLines, pwdLine, exitCode, scanErr
 }
 
 // scanLineFragments reads r and calls onFragment for each fragment terminated
