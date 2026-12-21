@@ -38,6 +38,9 @@ SANDBOX_EMBEDDING_PROXY_PORT_LABEL = (
 SANDBOX_HTTP_PORT_LABEL = "opensandbox.io/http-port"  # maps container 8080 -> host port
 SANDBOX_OSSFS_MOUNTS_LABEL = "opensandbox.io/ossfs-mounts"
 SANDBOX_MANAGED_VOLUMES_LABEL = "opensandbox.io/volume-managed-by"
+# Workload annotation: JSON list of server-managed PVC names and UIDs.
+# An absent annotation means the inventory is unknown, not empty.
+SANDBOX_MANAGED_PVCS_ANNOTATION = "opensandbox.io/managed-pvcs"
 OPEN_SANDBOX_INGRESS_HEADER = "OpenSandbox-Ingress-To"
 OPEN_SANDBOX_EGRESS_AUTH_HEADER = "OPENSANDBOX-EGRESS-AUTH"
 # Response header published by the lifecycle server on endpoint lookups:
@@ -227,6 +230,8 @@ class SandboxErrorCodes:
     PVC_VOLUME_NOT_FOUND = "VOLUME::PVC_NOT_FOUND"
     PVC_VOLUME_INSPECT_FAILED = "VOLUME::PVC_INSPECT_FAILED"
     PVC_SUBPATH_UNSUPPORTED_DRIVER = "VOLUME::PVC_SUBPATH_UNSUPPORTED_DRIVER"
+    VOLUME_IN_USE = "VOLUME::IN_USE"
+    VOLUME_CAPACITY_MISMATCH = "VOLUME::CAPACITY_MISMATCH"
     INVALID_OSSFS_VERSION = "VOLUME::INVALID_OSSFS_VERSION"
     INVALID_OSSFS_ENDPOINT = "VOLUME::INVALID_OSSFS_ENDPOINT"
     INVALID_OSSFS_BUCKET = "VOLUME::INVALID_OSSFS_BUCKET"

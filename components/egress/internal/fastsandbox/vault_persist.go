@@ -1,0 +1,433 @@
+// Copyright 2026 The OpenSandbox Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Egress-held vault persistence (OSEP-0022 stage 2): one file per subject
+// under <egress-volume>/vault/, so an egress restart recovers locally — no
+// server re-push exists or is needed.
+//
+// TODO(encryption-at-rest): template-borne vault blobs are stored as-is.
+// When encryption lands it protects the store-side reader only — CLONE
+// ISOLATION is determined by KEY SCOPING (per-tenant/pool keys), so design
+// the key hierarchy with the template-distribution flow in mind. Ordering is persist → apply → ack
+// (acked ⇒ durable and applied), reusing the policy-persistence machinery's
+// three-state classification, snapshot restore, and recovery latch.
+package fastsandbox
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"sort"
+
+	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
+	"github.com/alibaba/opensandbox/egress/pkg/fastsandbox/subject"
+	"github.com/alibaba/opensandbox/egress/pkg/log"
+	"github.com/alibaba/opensandbox/egress/pkg/policy"
+)
+
+// vaultRecoveryState is the recovery latch payload.
+type vaultRecoveryState struct {
+	reason string
+}
+
+// vaultPersistence owns the per-subject vault files: <dir>/<sandboxUid>.json.
+type vaultPersistence struct {
+	subjectStateDir
+}
+
+// newVaultPersistence prepares the vault directory (0700) and sweeps staged leftovers.
+func newVaultPersistence(dir string) (*vaultPersistence, error) {
+	p := &vaultPersistence{}
+	if err := p.init(dir, "vault"); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// purge removes the subject's file without a directory-fsync barrier and evicts
+// the cached store.
+func (p *vaultPersistence) purge(subj subject.Subject) error {
+	return p.purgeWithMode(subj, false)
+}
+
+type lazyVaultDiskProbe struct {
+	checked           bool
+	sealed            bool
+	degraded          string
+	vaultStateUnknown bool
+}
+
+func probeLazyVaultDiskState(vp *vaultPersistence, subj subject.Subject) lazyVaultDiskProbe {
+	if vp == nil {
+		return lazyVaultDiskProbe{}
+	}
+	out := lazyVaultDiskProbe{
+		checked: true,
+		sealed:  vp.isSealed(subj),
+	}
+	fileStore, err := vp.storeFor(subj)
+	if err != nil {
+		out.degraded = fmt.Sprintf("vault file store unavailable: %v", err)
+		out.vaultStateUnknown = true
+		return out
+	}
+	snapshot, err := fileStore.Snapshot()
+	if err != nil {
+		out.degraded = fmt.Sprintf("vault file unreadable: %v", err)
+		out.vaultStateUnknown = true
+		return out
+	}
+	if !snapshot.Exists() {
+		return out
+	}
+	vf, _, decodeErr := credentialvault.DecodeVaultFile(snapshot.Data())
+	if decodeErr == nil && vf.Version == credentialvault.VaultFileVersion {
+		return out
+	}
+	out.vaultStateUnknown = true
+	out.degraded = "unreadable or unsupported vault file schema"
+	return out
+}
+
+func applyLazyVaultDiskProbe(entry *vaultEntry, probe lazyVaultDiskProbe) {
+	if !probe.checked {
+		return
+	}
+	if probe.sealed {
+		entry.sealed = true
+	}
+	entry.degraded = probe.degraded
+	entry.vaultStateUnknown = probe.vaultStateUnknown
+}
+
+// inspectLazyVaultStateLocked discovers only whether a lazy vault must stay
+// unavailable to the v1 relay path. Removal bindings have no policy against
+// which to reload legacy contents, so this deliberately does not import or
+// quarantine v1 files. Callers hold s.mu.
+func (s *fastSandboxPolicyServer) inspectLazyVaultStateLocked(subj subject.Subject, entry *vaultEntry) {
+	if s.vaultFiles == nil {
+		return
+	}
+	probe := probeLazyVaultDiskState(s.vaultFiles, subj)
+	probe.sealed = entry.sealed
+	applyLazyVaultDiskProbe(entry, probe)
+}
+
+// SetVaultFiles wires persistence under the relay handlers; nil (the default)
+// keeps the vault memory-only.
+func (s *fastSandboxPolicyServer) SetVaultFiles(vp *vaultPersistence) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.vaultFiles = vp
+}
+
+// purgeVaultFile removes the subject's persisted slice (rebind or terminal
+// cleanup). Best effort: a failed purge leaves a file that its recorded fence
+// keeps out of every later registration.
+func (s *fastSandboxPolicyServer) purgeVaultFile(subj subject.Subject) error {
+	s.mu.RLock()
+	vp := s.vaultFiles
+	s.mu.RUnlock()
+	if vp == nil {
+		return nil
+	}
+	err := vp.purge(subj)
+	if err != nil {
+		log.Errorf("subject %s: vault file purge failed (leftover stays fenced out): %v", subj, err)
+	}
+	return err
+}
+
+// vaultPurgeMemoryStatusLocked checks in-memory vault entry protection under s.mu.
+func (s *fastSandboxPolicyServer) vaultPurgeMemoryStatusLocked(subj subject.Subject) (int, error) {
+	if entry, ok := s.vaults[subj]; ok && entry.vaultStateUnknown {
+		return http.StatusServiceUnavailable, errors.New("vault state is unknown; refusing lifecycle purge")
+	}
+	return 0, nil
+}
+
+// vaultPurgeStatus checks whether lifecycle cleanup may unlink the subject's
+// vault file, running disk inspection outside s.mu. Callers serialize lifecycle
+// and commit operations on the subject before invoking it.
+func (s *fastSandboxPolicyServer) vaultPurgeStatus(subj subject.Subject) (int, error) {
+	s.mu.RLock()
+	status, err := s.vaultPurgeMemoryStatusLocked(subj)
+	vp := s.vaultFiles
+	s.mu.RUnlock()
+	if err != nil || vp == nil {
+		return status, err
+	}
+	fileStore, err := vp.storeFor(subj)
+	if err != nil {
+		return http.StatusServiceUnavailable, fmt.Errorf("vault purge state unavailable: %w", err)
+	}
+	snapshot, err := fileStore.Snapshot()
+	if err != nil {
+		return http.StatusServiceUnavailable, fmt.Errorf("vault purge snapshot unavailable: %w", err)
+	}
+	if !snapshot.Exists() {
+		return 0, nil
+	}
+	_, _, decodeErr := credentialvault.DecodeVaultFile(snapshot.Data())
+	if errors.Is(decodeErr, credentialvault.ErrUnsupportedFileVersion) {
+		return http.StatusServiceUnavailable, errors.New("vault file schema is unknown; refusing lifecycle purge")
+	}
+	// Corrupt v1 files retain the pre-existing terminal cleanup behavior.
+	// Unknown/higher schema versions (including reserved v2) are preserved.
+	return 0, nil
+}
+
+func normalizePurgeFailureStatus(status int) int {
+	if status < 100 || status > 599 {
+		return http.StatusInternalServerError
+	}
+	return status
+}
+
+// persistVaultCandidate runs the durable persist → apply → rollback protocol
+// without requiring s.mu; callers hold the subject commit lock and acquire
+// s.mu inside apply for in-memory state publication.
+func (s *fastSandboxPolicyServer) persistVaultCandidate(
+	vf *vaultPersistence,
+	subj subject.Subject,
+	persist func(vaultFileStore) (policy.FileMutationState, error),
+	apply func() error,
+) error {
+	fs, err := vf.storeFor(subj)
+	if err != nil {
+		return fmt.Errorf("vault file store unavailable: %w", err)
+	}
+	before, err := fs.Snapshot()
+	if err != nil {
+		return fmt.Errorf("vault file snapshot: %w", err)
+	}
+	state, err := persist(wrapSnapshotReuse(fs, before))
+	switch {
+	case err == nil && state == policy.FileCommitted:
+		// Rename + parent-dir fsync done.
+	case err == nil && state == policy.FileUnchanged:
+		// Delete of an already-absent file (SaveRaw never returns this pair).
+	case err == nil:
+		// A success that did not confirm an effect is uncertain.
+		state = policy.FileUnknown
+		err = errors.New("vault file persist did not confirm durable completion")
+	}
+	if err != nil && state == policy.FileUnchanged {
+		// Pre-rename failure: last-good intact — NACK without restore or latch.
+		return err
+	}
+	if err != nil {
+		// Publication attempted, durability unconfirmed: latch first (only a
+		// restart reconciles), then restore so disk agrees with the untouched
+		// live state.
+		s.requireVaultRecoveryLocked("vault file persist outcome uncertain")
+		if restoreErr := restoreVaultFile(fs, before); restoreErr != nil {
+			log.Errorf("subject %s: vault file restore after uncertain persist: %v", subj, restoreErr)
+			return fmt.Errorf("%w (restore also failed: %v)", err, restoreErr)
+		}
+		return err
+	}
+	// Durable. A failed apply rolls the file back — no latch while the
+	// restore is confirmed.
+	if applyErr := apply(); applyErr != nil {
+		if restoreErr := restoreVaultFile(fs, before); restoreErr != nil {
+			s.requireVaultRecoveryLocked("vault file restore after failed apply was inconclusive")
+			log.Errorf("subject %s: vault file restore after failed apply: %v", subj, restoreErr)
+			return fmt.Errorf("vault apply failed (%v) and restore failed (%v)", applyErr, restoreErr)
+		}
+		return fmt.Errorf("vault apply: %w", applyErr)
+	}
+	return nil
+}
+
+// restoreVaultFile reinstates the previous image and requires the machinery
+// to confirm durable completion.
+func restoreVaultFile(fs vaultFileStore, before *policy.PolicyFileSnapshot) error {
+	state, err := fs.Restore(before)
+	if err == nil && state != policy.FileCommitted {
+		err = errors.New("vault file restore did not confirm durable completion")
+	}
+	return err
+}
+
+// requireVaultRecoveryLocked latches recovery (first reason wins): vault
+// writes freeze until the process restarts and reconciles from the committed
+// files. The latch is an atomic so the healthz probe reads it lock-free.
+func (s *fastSandboxPolicyServer) requireVaultRecoveryLocked(reason string) {
+	if s.vaultRecovery.Load() == nil {
+		s.vaultRecovery.CompareAndSwap(nil, &vaultRecoveryState{reason: reason})
+		log.Errorf("vault persistence recovery latched (writes frozen until restart): %s", reason)
+	}
+}
+
+// vaultRecoveryActive reports whether the recovery latch freezes writes.
+func (s *fastSandboxPolicyServer) vaultRecoveryActive() bool {
+	return s.vaultRecovery.Load() != nil
+}
+
+// clearVaultDegradedLocked clears the subject's degraded mark after a
+// successful relay write — a corrupt-file subject recovers without recreation.
+func (s *fastSandboxPolicyServer) clearVaultDegradedLocked(subj subject.Subject) {
+	if e, ok := s.vaults[subj]; ok {
+		e.degraded = ""
+		s.setSubjectVaultEntryLocked(subj, e)
+	}
+}
+
+// degradedVaultUIDs lists the subjects with a degraded vault, as raw sandbox
+// UIDs, sorted for stable surfacing.
+func (s *fastSandboxPolicyServer) degradedVaultUIDs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.degradedVaultUIDsLocked()
+}
+
+// vaultHealthIssue is non-empty only for the process-level failure — the
+// recovery latch. A per-subject degraded vault surfaces via the status
+// payload's degradedVaults instead (see rehydrateVaultReload).
+func (s *fastSandboxPolicyServer) vaultHealthIssue() string {
+	if state := s.vaultRecovery.Load(); state != nil {
+		return "vault persistence recovery required: " + state.reason
+	}
+	return ""
+}
+
+// degradedVaultUIDsLocked implements degradedVaultUIDs; callers hold s.mu.
+func (s *fastSandboxPolicyServer) degradedVaultUIDsLocked() []string {
+	var out []string
+	for subj, e := range s.vaults {
+		if e.degraded != "" {
+			out = append(out, vaultFileUID(subj))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// rehydrateVaultReload is the egress-restart recovery path: at (re)registration
+// of a subject with no live vault slice, load its committed file, fenced by
+// the full runtime identity:
+//
+//   - fence match → reload at the exact file revision
+//   - mismatch → stale, purged (a reset — or an attachment-only rebind whose
+//     purge outcome was uncertain — never inherits the predecessor's vault)
+//   - corrupt/unreadable, or content the binding policy rejects → the
+//     subject's vault is degraded (interception fails closed, policy
+//     unaffected) and the file is quarantined so a restart cannot re-degrade
+//     on it — except an unknown version, preserved for the newer writer. A
+//     successful relay write clears the mark
+//
+// Removal SET_BINDINGS skip the reload: with no policy to revalidate against,
+// the file stays fenced on disk until the next registration or terminal purge.
+// An existing slice for this exact fence wins (duplicate SET_BINDING); one
+// left under a different fence goes through the same file rules as a fresh
+// registration.
+// policyDegraded reports that the recorded policy itself degraded at this
+// restart: the vault then degrades WITHOUT validation and WITHOUT
+// quarantine (a deny-seeded validation would quarantine a HEALTHY vault
+// whose binding hosts the tightened/unknown policy no longer covers —
+// silently destroying persisted credentials on every restart until a
+// policy/vault relay write heals it).
+func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fence subject.Fencing, pol *policy.NetworkPolicy, policyDegraded bool) {
+	s.mu.RLock()
+	vp := s.vaultFiles
+	if e, live := s.vaults[subj]; live && e.fence == fence && !e.vaultStateUnknown {
+		s.mu.RUnlock()
+		return
+	}
+	s.mu.RUnlock()
+	if vp == nil {
+		return
+	}
+
+	entry := vaultEntry{store: credentialvault.NewSubjectStore(), fence: fence}
+	fs, err := vp.storeFor(subj)
+	if err != nil {
+		entry.degraded = fmt.Sprintf("vault file store unavailable: %v", err)
+		entry.vaultStateUnknown = true
+		log.Warnf("subject %s: %s", subj, entry.degraded)
+		s.mu.Lock()
+		if cur, live := s.vaults[subj]; !live || cur.fence != fence || cur.vaultStateUnknown {
+			s.setSubjectVaultEntryLocked(subj, entry)
+		}
+		s.mu.Unlock()
+		return
+	}
+	snap, err := fs.Snapshot()
+	switch {
+	case err != nil:
+		entry.degraded = fmt.Sprintf("vault file unreadable: %v", err)
+		entry.vaultStateUnknown = true
+		log.Warnf("subject %s: %s", subj, entry.degraded)
+	case !snap.Exists():
+		// Fresh subject has nothing persisted to recover.
+	default:
+		vf, body, decErr := credentialvault.DecodeVaultFile(snap.Data())
+		switch {
+		case decErr != nil && errors.Is(decErr, credentialvault.ErrUnsupportedFileVersion):
+			// A newer/unsupported schema (including reserved version 2) must
+			// remain preserved on disk; never quarantine or expose it as absent.
+			entry.degraded = fmt.Sprintf("vault file version not readable by this egress: %v", decErr)
+			entry.vaultStateUnknown = true
+			log.Warnf("subject %s: %s (file preserved)", subj, entry.degraded)
+		case decErr != nil:
+			// Structurally corrupt: quarantine so the degradation cannot
+			// outlive this process via the file.
+			entry.degraded = fmt.Sprintf("corrupt vault file: %v", decErr)
+			s.quarantineVaultFile(subj, fs)
+			log.Warnf("subject %s: %s", subj, entry.degraded)
+		case policyDegraded:
+			// The recorded policy degraded at this restart: hold the vault
+			// degraded WITHOUT validating it against the deny fallback (a
+			// deny-seeded validation would quarantine a HEALTHY vault) and
+			// WITHOUT quarantining the file — a policy/vault relay write
+			// heals the slice.
+			entry.degraded = "held degraded: the recorded policy is degraded at this restart"
+			log.Warnf("subject %s: %s (file kept)", subj, entry.degraded)
+		case (subject.Fencing{RuntimeInstanceID: vf.Incarnation, AttachmentID: vf.AttachmentID}).Matches(fence):
+			if err := entry.store.Reload(vf.Revision, credentialvault.CreateRequest(body), pol); err != nil {
+				entry.degraded = fmt.Sprintf("vault file reload rejected: %v", err)
+				log.Warnf("subject %s: %s (file kept; a policy/vault relay write heals the slice)", subj, entry.degraded)
+			} else {
+				log.Infof("subject %s: vault reloaded from file (version %d, revision %d, incarnation %s)", subj, vf.Version, vf.Revision, vf.Incarnation)
+			}
+		default:
+			if _, delErr := fs.Delete(); delErr != nil {
+				log.Warnf("subject %s: stale vault file purge failed (stays fenced out): %v", subj, delErr)
+			} else {
+				log.Infof("subject %s: stale vault file discarded (fence %s/%s ≠ %s/%s)", subj, vf.Incarnation, vf.AttachmentID, fence.RuntimeInstanceID, fence.AttachmentID)
+			}
+		}
+	}
+	// A durable seal marker (export acked, teardown not yet delivered)
+	// restores the sealed entry across a restart: vault ops stay 409 until
+	// REMOVE_BINDING purges or an import unseals.
+	if vp.isSealed(subj) {
+		entry.sealed = true
+		log.Infof("subject %s: seal restored from marker (exported bundle pending)", subj)
+	}
+	s.mu.Lock()
+	if cur, live := s.vaults[subj]; !live || cur.fence != fence || cur.vaultStateUnknown {
+		s.setSubjectVaultEntryLocked(subj, entry)
+	}
+	s.mu.Unlock()
+}
+
+// quarantineVaultFile unlinks a file that can never load again. Best effort:
+// on failure the file stays and the subject remains degraded.
+func (s *fastSandboxPolicyServer) quarantineVaultFile(subj subject.Subject, fs vaultFileStore) {
+	if _, err := fs.Delete(); err != nil {
+		log.Errorf("subject %s: vault file quarantine failed (file left in place): %v", subj, err)
+	}
+}

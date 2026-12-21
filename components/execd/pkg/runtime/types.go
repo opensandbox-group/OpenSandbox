@@ -107,10 +107,12 @@ type bashSession struct {
 	env     map[string]string
 	cwd     string
 
-	// runPids holds the process group leader (bash) of each active run. Runs may
-	// overlap, so each run adds its pid after cmd.Start() and removes it when
-	// run() returns. interrupt() and close() kill every group still listed.
-	runPids map[int]struct{}
+	// activeRuns holds a termination callback for each active run. Runs may
+	// overlap, so each run adds its callback after cmd.Start() and removes it
+	// once the process is reaped. interrupt() and close() snapshot and invoke
+	// the callbacks after releasing mu.
+	activeRuns map[uint64]func()
+	nextRunID  uint64
 	// interrupts counts interrupt() calls. A run that sees it change before its
 	// process is tracked was interrupted while starting.
 	interrupts uint64

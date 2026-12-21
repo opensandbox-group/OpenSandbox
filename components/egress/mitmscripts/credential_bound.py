@@ -38,8 +38,10 @@ Security invariants (OSEP-0023 phase 3, sidecar experiment):
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import threading
+import time
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
@@ -57,6 +59,7 @@ from tls_registry import (
 
 # Fixed-vocabulary diagnostics; never a host, revision, subject or secret.
 _DRAIN_INTERVAL_SECONDS = 0.5
+_CONNECTION_SAMPLE_SECONDS = 5
 _DRAIN_PAGE_LIMIT = 64
 _LIVE_RUNTIME_ERROR = "credential proxy: invalid revision runtime configuration"
 _H2_PROCESS_EXIT_CODE = 86
@@ -218,13 +221,25 @@ class LiveRuntime:
         set, and injection still requires the full request binding match
         plus SNI/authority agreement.
         """
-        return self.registry.admit(
+        result = self.registry.admit(
             identity=self.identity,
             sni=sni,
             ech_hidden=ech_hidden,
             static_passthrough=self.static_passthrough,
             destination_port=destination_port,
         )
+        if result.action == "decrypt":
+            self._observe_budget()
+        return result
+
+    def _observe_budget(self) -> None:
+        with suppress(Exception):
+            for scope, occupied, capacity in self.registry.budget_observations():
+                ctx.log.warn(f"credential proxy: tls-budget-v1 {scope} {occupied} {capacity}")
+
+    def release_untracked(self, token: AdmissionToken | None) -> None:
+        if self.registry.release(token):
+            self._observe_budget()
 
     def track(self, token: AdmissionToken | None, client_conn: Any) -> bool:
         """Bind one admitted decrypt decision to its client connection."""
@@ -242,7 +257,8 @@ class LiveRuntime:
             self._token_clients[id(token)] = client_conn
         if previous is not None and previous[0] is not token:
             # A repeated handshake on one transport replaces its admission.
-            self.registry.release(previous[0])
+            if self.registry.release(previous[0]):
+                self._observe_budget()
         return True
 
     def token_for(self, client_conn: Any) -> AdmissionToken | None:
@@ -430,7 +446,8 @@ class LiveRuntime:
             if entry is not None:
                 self._token_clients.pop(id(entry[0]), None)
         if entry is not None:
-            self.registry.release(entry[0])
+            if self.registry.release(entry[0]):
+                self._observe_budget()
 
     def _on_h2_loop(self) -> bool:
         try:
@@ -740,14 +757,19 @@ class LiveRuntime:
     # -- Drain -------------------------------------------------------------
 
     def _drain_loop(self) -> None:
+        next_sample = 0.0
         while not self._drain_stop.wait(_DRAIN_INTERVAL_SECONDS):
             try:
-                self.drain_sweep_once()
+                now = time.monotonic()
+                sample = now >= next_sample
+                if sample:
+                    next_sample = now + _CONNECTION_SAMPLE_SECONDS
+                self.drain_sweep_once(sample=sample)
             except Exception:  # noqa: BLE001 - diagnostics must never kill the thread
                 with suppress(Exception):
                     ctx.log.warn("credential proxy: credential-bound drain error")
 
-    def drain_sweep_once(self) -> int:
+    def drain_sweep_once(self, *, sample: bool = False) -> int:
         """Close live transports whose retirement deadline expired.
 
         Each sweep restarts at serial zero (lower serials can expire later)
@@ -765,7 +787,7 @@ class LiveRuntime:
                 after_serial=cursor, limit=_DRAIN_PAGE_LIMIT
             )
             if not tokens:
-                return attempts
+                break
             for token in tokens:
                 cursor = token.serial
                 client_conn = self._connection_for_token(token)
@@ -777,7 +799,13 @@ class LiveRuntime:
                 if self._close_established(client_conn, expected_token=token):
                     attempts += 1
             if len(tokens) < _DRAIN_PAGE_LIMIT:
-                return attempts
+                break
+        if sample:
+            active, draining = self.registry.connection_counts()
+            logging.getLogger(__name__).warning(
+                "credential proxy: tls-connections-v1 %d %d", active, draining
+            )
+        return attempts
 
     def _close_established(
         self, client_conn: Any, *, expected_token: AdmissionToken | None = None
@@ -905,9 +933,14 @@ def validate_live_options(options: Any | None = None) -> None:
     """Native pre-TLS selectors must never bypass live admission."""
     if options is None:
         options = ctx.options
-    if any(getattr(options, name, ()) for name in ("ignore_hosts", "allow_hosts")):
+    if any(
+        getattr(options, name, ())
+        for name in ("ignore_hosts", "allow_hosts", "tcp_hosts", "udp_hosts")
+    ):
         raise SystemExit(NATIVE_OPTIONS_ERROR) from None
     if getattr(options, "ssl_insecure", False):
+        _fatal()
+    if getattr(options, "connection_strategy", "lazy") != "lazy":
         _fatal()
 
 

@@ -1,0 +1,101 @@
+# Umbrella release BOM, rc channel — rendered by create-umbrella-release.sh
+# from this template. The BOM is authoritative for image digests. Entries
+# marked PENDING are pinned by the release-umbrella workflow during the
+# build-publish fan-out.
+# server/cli/sdks are omitted: rc builds do not publish packages; they
+# publish and appear in the BOM at the stable release
+# (umbrella-release.yaml.tmpl).
+# Placeholders (written as ${NAME}): VERSION LINE CHANNEL RELEASE_DATE
+#   GIT_COMMIT SPEC_SANDBOX_LIFECYCLE_SHA256 SPEC_EXECD_API_SHA256
+#   SPEC_EGRESS_API_SHA256 SPEC_DIAGNOSTIC_API_SHA256
+apiVersion: opensandbox.io/v1
+kind: UmbrellaRelease
+metadata:
+  version: 1.3.2-rc.1
+  line: "1.3"
+  channel: rc
+  releaseDate: "2026-12-20"
+  gitCommit: f49958ebccb483e6181bee80d989e39f3caaef3b
+
+compatibility:
+  kubernetes:
+    minVersion: v1.22
+    maxVersion: v1.34
+  crd:
+    - group: sandbox.opensandbox.io
+      versions: [v1alpha1]
+
+images:
+  server:
+    image: docker.io/opensandbox/server
+    tag: release-1.3.2-rc.1
+    digest: sha256:2f244f74683707d6690e682923ee3476001eed9b1126d96c30e80495948225a7
+  execd:
+    image: docker.io/opensandbox/execd
+    tag: release-1.3.2-rc.1
+    digest: sha256:7af3474639667a70576f3e9d05c9270bf7e98490356ead5d22c13e23a4d7184f
+  ingress:
+    image: docker.io/opensandbox/ingress
+    tag: release-1.3.2-rc.1
+    digest: sha256:1c7eb24c418435cd0b6f0ce61de7bea0babb71b2f1b8e958e845443cd556e4b2
+  egress:
+    image: docker.io/opensandbox/egress
+    tag: release-1.3.2-rc.1
+    digest: sha256:59d407797086a6a6a82b421b95e6f1e6b533953242300bb98b3435b4e4415e72
+  imageCommitter:
+    image: docker.io/opensandbox/image-committer
+    tag: release-1.3.2-rc.1
+    digest: sha256:dc86b7bbf88c0dfdf306de9d64e4e63a029a8a671b80f6ab6543385409f816ef
+  controller:
+    image: docker.io/opensandbox/controller
+    tag: release-1.3.2-rc.1
+    digest: sha256:30b31db7b21908bf762d1edd3484b426f59a0250531d253bf6733604b44491e2
+  taskExecutor:
+    image: docker.io/opensandbox/task-executor
+    tag: release-1.3.2-rc.1
+    digest: sha256:0df73b2910335a1acb951229f8c7ea24697d582e9ba53cd4a626417fbfef02f6
+  nodeAgent:
+    image: docker.io/opensandbox/nodeagent
+    tag: release-1.3.2-rc.1
+    digest: sha256:19b4d1fe90d5cd8e4c79ef073ce0a2aeae6439548d19607aa6c8ba987b464af2
+  # fast-sandbox runtime family (fsb- prefix, linux/amd64; same mirror set)
+  fsbController:
+    image: docker.io/opensandbox/fsb-controller
+    tag: release-1.3.2-rc.1
+    digest: sha256:a4c88b2d7bb8948bb1dcff65015cd5180e72c573b1fbc2a9de551ae727065a43
+  fsbFastlet:
+    image: docker.io/opensandbox/fsb-fastlet
+    tag: release-1.3.2-rc.1
+    digest: sha256:c662c78114d0512bce918456842523612f71e437fe64b90e608b1752e91a61b4
+  fsbFastletProxy:
+    image: docker.io/opensandbox/fsb-fastlet-proxy
+    tag: release-1.3.2-rc.1
+    digest: sha256:19773cba3e7aeb9e41193644363dd9ae9ebe25101b86976a3544e83848420497
+  fsbJanitor:
+    image: docker.io/opensandbox/fsb-janitor
+    tag: release-1.3.2-rc.1
+    digest: sha256:9c57025cfcd7390559c5fd067c0e516d7aada00f4ab481abece9b445e4bae816
+  fsbFirecrackerRuntime:
+    image: docker.io/opensandbox/fsb-firecracker-runtime
+    tag: release-1.3.2-rc.1
+    digest: sha256:910c1c24abbea5a1c915beab700019b213795344b33537f18a81972e83954fa5
+  fsbSandboxtemplateBuilder:
+    image: docker.io/opensandbox/fsb-sandboxtemplate-builder
+    tag: release-1.3.2-rc.1
+    digest: sha256:6f081381edaf98208f96fa817e06b3ea8b055c66a2837de01f868dda9c5ad02a
+
+# Charts ship in-repo at the release tag; not published to a chart repo.
+helm:
+  chart: opensandbox
+  version: "1.3.2-rc.1"
+  appVersion: "1.3.2-rc.1"
+
+specs:
+  - path: specs/sandbox-lifecycle.yml
+    sha256: 689e5b8a5092ddc483c7e0f80a4e13cd9b75be2ad4e66779bc5c8f97089ca56f
+  - path: specs/execd-api.yaml
+    sha256: d2fe3e3598fcd74cc86fd4680ff076e6d5aa3eab9301c2ad056561bc41c6ad8a
+  - path: specs/egress-api.yaml
+    sha256: e9112f13a39e3e08c9cde42155d5289d0769237e5122cc873adb37c360dc1936
+  - path: specs/diagnostic-api.yml
+    sha256: 42c79e54ba6d22939f09d1e8d31e50a09cb53d5f3f7dc402932c3678f3134624

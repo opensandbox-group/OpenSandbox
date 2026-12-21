@@ -17,10 +17,13 @@ package oss
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/crc64"
 	"io"
 	"net/http"
 	"path"
@@ -50,6 +53,8 @@ const (
 	ossSealedTimeHeader  = "X-Oss-Sealed-Time"
 	appendableObjectType = "Appendable"
 )
+
+var ecmaTable = crc64.MakeTable(crc64.ECMA)
 
 var errObjectNotFound = errors.New("OSS object not found")
 
@@ -109,7 +114,7 @@ type objectMetadata struct {
 
 type backend interface {
 	Preflight(context.Context, string) error
-	Append(context.Context, string, []byte, int64, string, map[string]string) (int64, error)
+	Append(context.Context, string, []byte, int64, string, map[string]string, uint64) (int64, string, error)
 	Head(context.Context, string) (objectMetadata, error)
 	PutMarker(context.Context, string, []byte) error
 	Get(context.Context, string) ([]byte, error)
@@ -193,12 +198,25 @@ func (b *realBackend) Preflight(ctx context.Context, managed string) error {
 	return nil
 }
 
-func (b *realBackend) Append(ctx context.Context, key string, data []byte, position int64, contentType string, metadata map[string]string) (int64, error) {
-	options := []aliyunoss.Option{aliyunoss.ContentType(contentType), aliyunoss.WithContext(ctx)}
-	for key, value := range metadata {
-		options = append(options, aliyunoss.Meta(key, value))
+func contentMD5(data []byte) string {
+	sum := md5.Sum(data)
+	return base64.StdEncoding.EncodeToString(sum[:])
+}
+
+func (b *realBackend) Append(ctx context.Context, key string, data []byte, position int64, contentType string, metadata map[string]string, initCRC uint64) (int64, string, error) {
+	var respHeader http.Header
+	options := []aliyunoss.Option{
+		aliyunoss.ContentType(contentType),
+		aliyunoss.ContentMD5(contentMD5(data)),
+		aliyunoss.InitCRC(initCRC),
+		aliyunoss.GetResponseHeader(&respHeader),
+		aliyunoss.WithContext(ctx),
 	}
-	return b.bucket.AppendObject(key, bytes.NewReader(data), position, options...)
+	for metaKey, value := range metadata {
+		options = append(options, aliyunoss.Meta(metaKey, value))
+	}
+	next, err := b.bucket.AppendObject(key, bytes.NewReader(data), position, options...)
+	return next, respHeader.Get(aliyunoss.HTTPHeaderOssCRC64), err
 }
 
 func (b *realBackend) Head(ctx context.Context, key string) (objectMetadata, error) {
@@ -241,7 +259,18 @@ func parseObjectMetadata(header http.Header) (objectMetadata, error) {
 }
 
 func (b *realBackend) PutMarker(ctx context.Context, key string, data []byte) error {
-	return b.bucket.PutObject(key, bytes.NewReader(data), aliyunoss.ContentType("application/json"), aliyunoss.ForbidOverWrite(true), aliyunoss.WithContext(ctx))
+	var header http.Header
+	err := b.bucket.PutObject(key, bytes.NewReader(data),
+		aliyunoss.ContentType("application/json"), aliyunoss.ContentMD5(contentMD5(data)),
+		aliyunoss.ForbidOverWrite(true), aliyunoss.GetResponseHeader(&header), aliyunoss.WithContext(ctx))
+	if err != nil {
+		return err
+	}
+	expected := strconv.FormatUint(crc64.Checksum(data, ecmaTable), 10)
+	if got := header.Get(aliyunoss.HTTPHeaderOssCRC64); got != expected {
+		return fmt.Errorf("OSS marker CRC64 %q does not match expected %s", got, expected)
+	}
+	return nil
 }
 
 func (b *realBackend) Get(ctx context.Context, key string) ([]byte, error) {
@@ -274,6 +303,21 @@ func (s *ossSink) Consume(ctx context.Context, batch api.Batch) error {
 	if err != nil {
 		return err
 	}
+	digest := sha256.Sum256(data)
+	intent := state.AppendIntent{Position: stream.Position, Length: int64(len(data)), SHA256: hex.EncodeToString(digest[:])}
+	if stream.AppendIntent != nil && *stream.AppendIntent != intent {
+		return api.Permanent(errors.New("OSS append retry does not match persisted intent"))
+	}
+	// A cached intent is a live retry of this batch. After a restart getStream
+	// reconciles the persisted intent first and the source may replay its batch.
+	if stream.AppendIntent != nil {
+		if err := s.reconcileObject(ctx, &stream, batch.StreamRef, resource, batch.Metadata, format); err != nil {
+			return err
+		}
+		if stream.Position != intent.Position {
+			return s.commitStream(stream, batch.StreamRef, resource, batch.Metadata)
+		}
+	}
 	if stream.CurrentClosed {
 		if err := s.advanceGeneration(format, &stream, batch.StreamRef, resource, batch.Metadata); err != nil {
 			return err
@@ -287,16 +331,7 @@ func (s *ossSink) Consume(ctx context.Context, batch api.Batch) error {
 			return err
 		}
 	}
-	digest := sha256.Sum256(data)
-	intent := state.AppendIntent{Position: stream.Position, Length: int64(len(data)), SHA256: hex.EncodeToString(digest[:])}
-	if stream.AppendIntent != nil && *stream.AppendIntent != intent {
-		return api.Permanent(errors.New("OSS append retry does not match persisted intent"))
-	}
-	stream.AppendIntent = &intent
-	if err := s.state.PutSinkStream(name, stream); err != nil {
-		return err
-	}
-	s.storeCachedStream(batch.StreamRef, stream, resource, batch.Metadata)
+	intent.Position = stream.Position
 	metadata := map[string]string(nil)
 	if stream.Position == 0 {
 		metadata, err = s.objectIdentityMetadata(batch.StreamRef, resource, batch.Metadata, format, stream.Generation)
@@ -307,63 +342,54 @@ func (s *ossSink) Consume(ctx context.Context, batch api.Batch) error {
 			return api.Permanent(errors.New("OSS object metadata exceeds 8 KiB"))
 		}
 	}
-	next, appendErr := s.backend.Append(ctx, stream.ObjectKey, data, stream.Position, format.ContentType(), metadata)
-	appendErr = classifyOSSError(appendErr)
-	expected := stream.Position + int64(len(data))
-	if appendErr != nil || next != expected {
-		next, err = s.recoverAppendResult(ctx, batch.StreamRef, resource, batch.Metadata, format, stream, next, expected, appendErr)
-		if err != nil {
-			return err
+	var previous uint64
+	if stream.Position > 0 {
+		if stream.OSSChecksum == nil {
+			return api.Permanent(fmt.Errorf("OSS checkpoint is missing CRC64 at position %d", stream.Position))
+		}
+		previous = stream.OSSChecksum.CRC64
+	}
+	expectedCRC := crc64.Update(previous, ecmaTable, data)
+	stream.AppendIntent = &intent
+	stream.OSSChecksum = &state.OSSChecksumState{
+		Generation: stream.Generation, Position: stream.Position, CRC64: previous, ExpectedCRC64: &expectedCRC,
+	}
+	if err := s.commitStream(stream, batch.StreamRef, resource, batch.Metadata); err != nil {
+		return err
+	}
+	next, checksum, appendErr := s.backend.Append(ctx, stream.ObjectKey, data, stream.Position, format.ContentType(), metadata, previous)
+	expected := stream.Position + intent.Length
+	if appendErr == nil && next == expected && checksum == strconv.FormatUint(expectedCRC, 10) {
+		stream.Position = expected
+		stream.OSSChecksum = &state.OSSChecksumState{Generation: stream.Generation, Position: expected, CRC64: expectedCRC}
+		stream.AppendIntent = nil
+	} else {
+		appendErr = classifyOSSError(appendErr)
+		if err := s.reconcileObject(ctx, &stream, batch.StreamRef, resource, batch.Metadata, format); err != nil {
+			// A transient HEAD failure must not turn a live retry into a restart replay.
+			if !api.IsRetryableError(err) {
+				s.deleteCachedStream(batch.StreamRef.ID)
+			}
+			return errors.Join(appendErr, err)
+		}
+		if stream.Position == intent.Position {
+			if appendErr != nil {
+				// A timed-out append can still land after this HEAD.
+				return fmt.Errorf("OSS append result unknown at position %d: %w", stream.Position, appendErr)
+			}
+			s.deleteCachedStream(batch.StreamRef.ID)
+			return fmt.Errorf("OSS append returned position %d and CRC64 %q but the object remained at %d", next, checksum, stream.Position)
 		}
 	}
-	stream.Position = next
-	stream.AppendIntent = nil
+	return s.commitStream(stream, batch.StreamRef, resource, batch.Metadata)
+}
+
+func (s *ossSink) commitStream(stream state.SinkStream, ref api.StreamRef, resource api.Resource, metadata api.StreamMetadata) error {
 	if err := s.state.PutSinkStream(name, stream); err != nil {
 		return err
 	}
-	s.storeCachedStream(batch.StreamRef, stream, resource, batch.Metadata)
+	s.storeCachedStream(ref, stream, resource, metadata)
 	return nil
-}
-
-func (s *ossSink) recoverAppendResult(ctx context.Context, streamRef api.StreamRef, resource api.Resource, streamMetadata api.StreamMetadata, format streamformat.Format, stream state.SinkStream, next, expected int64, appendErr error) (int64, error) {
-	metadata, headErr := s.backend.Head(ctx, stream.ObjectKey)
-	headErr = classifyOSSError(headErr)
-	if headErr == nil {
-		if err := s.validateObjectIdentity(metadata, stream, streamRef, resource, streamMetadata, format); err != nil {
-			s.deleteCachedStream(streamRef.ID)
-			return 0, err
-		}
-		switch metadata.Size {
-		case expected:
-			return expected, nil
-		case stream.Position:
-			s.deleteCachedStream(streamRef.ID)
-			if appendErr != nil {
-				return 0, fmt.Errorf("OSS append result unknown at position %d: %w", stream.Position, appendErr)
-			}
-			return 0, fmt.Errorf("OSS append returned next position %d while the object remained at %d", next, stream.Position)
-		default:
-			s.deleteCachedStream(streamRef.ID)
-			return 0, api.Permanent(fmt.Errorf("OSS append position conflict: remote position %d, committed position %d, expected position %d", metadata.Size, stream.Position, expected))
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	s.deleteCachedStream(streamRef.ID)
-	if isNotFound(headErr) && stream.Position == 0 {
-		if appendErr != nil {
-			return 0, fmt.Errorf("OSS append result unknown at position 0: %w", appendErr)
-		}
-		return 0, fmt.Errorf("OSS append returned next position %d but the object was not created", next)
-	}
-	if appendErr != nil {
-		return 0, errors.Join(
-			fmt.Errorf("OSS append result unknown at position %d: %w", stream.Position, appendErr),
-			fmt.Errorf("OSS HeadObject after append failed: %w", headErr),
-		)
-	}
-	return 0, fmt.Errorf("OSS append returned next position %d; HeadObject failed: %w", next, headErr)
 }
 
 func (s *ossSink) Finalize(ctx context.Context, request api.FinalizeRequest) error {
@@ -390,6 +416,11 @@ func (s *ossSink) Finalize(ctx context.Context, request api.FinalizeRequest) err
 	stream, err := s.getStream(ctx, request.StreamRef, request.Resource, request.Metadata, format)
 	if err != nil {
 		return err
+	}
+	if stream.AppendIntent != nil {
+		if err := s.reconcileObject(ctx, &stream, request.StreamRef, request.Resource, request.Metadata, format); err != nil {
+			return err
+		}
 	}
 	if stream.Position > 0 {
 		if err := s.closeGeneration(ctx, request.StreamRef, request.Resource, request.Metadata, format, &stream); err != nil {
@@ -468,92 +499,82 @@ func (s *ossSink) getStream(ctx context.Context, streamRef api.StreamRef, resour
 				return state.SinkStream{}, err
 			}
 		}
-		if stream.AppendIntent != nil {
-			size, err := s.objectSize(ctx, stream.ObjectKey)
-			if err != nil && isNotFound(err) && stream.AppendIntent.Position == 0 {
-				size = 0
-			} else if err != nil {
-				if isNotFound(err) {
-					return state.SinkStream{}, api.Permanent(fmt.Errorf("OSS append target %q is missing for persisted position %d: %w", stream.ObjectKey, stream.AppendIntent.Position, err))
-				}
-				return state.SinkStream{}, err
-			}
-			intent := stream.AppendIntent
-			switch size {
-			case intent.Position:
-				stream.AppendIntent = nil
-			case intent.Position + intent.Length:
-				// The append landed but the checkpoint clearing the intent was
-				// not committed; adopt the completed length so a retried append
-				// starts after the recovered bytes.
-				stream.Position = size
-				stream.AppendIntent = nil
-			default:
-				return state.SinkStream{}, api.Permanent(fmt.Errorf("OSS append intent position conflict: %d", size))
-			}
-		}
-		if err := s.verifyMetadata(ctx, stream, streamRef, resource, streamMetadata, format); err != nil {
+		if err := s.reconcileObject(ctx, &stream, streamRef, resource, streamMetadata, format); err != nil {
 			return state.SinkStream{}, err
 		}
 	}
-	if err := s.state.PutSinkStream(name, stream); err != nil {
+	if err := s.commitStream(stream, streamRef, resource, streamMetadata); err != nil {
 		return state.SinkStream{}, err
 	}
-	s.storeCachedStream(streamRef, stream, resource, streamMetadata)
 	return stream, nil
 }
 
 func (s *ossSink) closeGeneration(ctx context.Context, streamRef api.StreamRef, resource api.Resource, streamMetadata api.StreamMetadata, format streamformat.Format, stream *state.SinkStream) error {
-	metadata, err := s.backend.Head(ctx, stream.ObjectKey)
-	if err != nil {
-		return existingObjectError("close generation", stream.ObjectKey, err)
-	}
-	if err := s.validateObjectIdentity(metadata, *stream, streamRef, resource, streamMetadata, format); err != nil {
+	if err := s.reconcileObject(ctx, stream, streamRef, resource, streamMetadata, format); err != nil {
 		return err
 	}
-	size := metadata.Size
-	if size != stream.Position {
-		return api.Permanent(fmt.Errorf("OSS object size %d does not match position %d", size, stream.Position))
+	if stream.OSSChecksum == nil {
+		return api.Permanent(fmt.Errorf("cannot close OSS generation %d without CRC64", stream.Generation))
 	}
-	crc := metadata.CRC64
-	if crc == "" {
-		return api.Permanent(errors.New("OSS object CRC64 header missing"))
-	}
-	object := state.ClosedObject{Key: stream.ObjectKey, Generation: stream.Generation, Size: size, CRC64: crc}
+	object := state.ClosedObject{Key: stream.ObjectKey, Generation: stream.Generation, Size: stream.Position, CRC64: strconv.FormatUint(stream.OSSChecksum.CRC64, 10)}
 	if len(stream.ClosedObjects) == 0 || stream.ClosedObjects[len(stream.ClosedObjects)-1].Generation != object.Generation {
 		stream.ClosedObjects = append(stream.ClosedObjects, object)
 	}
 	stream.CurrentClosed = true
-	if err := s.state.PutSinkStream(name, *stream); err != nil {
-		return err
-	}
-	s.storeCachedStream(streamRef, *stream, resource, streamMetadata)
-	return nil
+	return s.commitStream(*stream, streamRef, resource, streamMetadata)
 }
 
-func (s *ossSink) verifyMetadata(ctx context.Context, stream state.SinkStream, streamRef api.StreamRef, resource api.Resource, streamMetadata api.StreamMetadata, format streamformat.Format) error {
+// reconcileObject accepts only the committed position or the end of a pending
+// append. Older agents can drop the checksum or advance beyond its position.
+// In that case the verified object's HEAD supplies a new baseline.
+func (s *ossSink) reconcileObject(ctx context.Context, stream *state.SinkStream, streamRef api.StreamRef, resource api.Resource, streamMetadata api.StreamMetadata, format streamformat.Format) error {
 	metadata, err := s.backend.Head(ctx, stream.ObjectKey)
 	if err != nil {
 		if isNotFound(err) && stream.Position == 0 {
+			stream.AppendIntent = nil
+			stream.OSSChecksum = nil
 			return nil
 		}
 		return existingObjectError("verify checkpoint", stream.ObjectKey, err)
 	}
-	if err := s.validateObjectIdentity(metadata, stream, streamRef, resource, streamMetadata, format); err != nil {
+	if err := s.validateObjectIdentity(metadata, *stream, streamRef, resource, streamMetadata, format); err != nil {
 		return err
 	}
-	if metadata.Size != stream.Position {
-		return api.Permanent(errors.New("OSS object position does not match local state"))
+	landed := metadata.Size != stream.Position
+	if landed && (stream.AppendIntent == nil || metadata.Size != stream.Position+stream.AppendIntent.Length) {
+		return api.Permanent(fmt.Errorf("OSS append position conflict: remote position %d, committed position %d", metadata.Size, stream.Position))
 	}
+	if metadata.Size == 0 {
+		if metadata.CRC64 != "" && metadata.CRC64 != "0" {
+			return api.Permanent(fmt.Errorf("OSS zero-length object has invalid CRC64 %q", metadata.CRC64))
+		}
+		stream.AppendIntent = nil
+		stream.OSSChecksum = nil
+		return nil
+	}
+	remote, err := strconv.ParseUint(metadata.CRC64, 10, 64)
+	if err != nil || metadata.CRC64 != strconv.FormatUint(remote, 10) {
+		return api.Permanent(fmt.Errorf("OSS object CRC64 header %q is missing or invalid", metadata.CRC64))
+	}
+	if checksum := stream.OSSChecksum; checksum != nil && checksum.Generation == stream.Generation && checksum.Position == stream.Position {
+		expected := checksum.CRC64
+		if landed {
+			if checksum.ExpectedCRC64 == nil {
+				return api.Permanent(errors.New("OSS append intent is missing expected CRC64"))
+			}
+			expected = *checksum.ExpectedCRC64
+		}
+		if remote != expected {
+			return api.Permanent(fmt.Errorf("OSS object CRC64 mismatch: remote %d, expected %d", remote, expected))
+		}
+	}
+	if stream.CurrentClosed && stream.ClosedObjects[len(stream.ClosedObjects)-1].CRC64 != metadata.CRC64 {
+		return api.Permanent(errors.New("OSS closed object CRC64 does not match checkpoint"))
+	}
+	stream.Position = metadata.Size
+	stream.OSSChecksum = &state.OSSChecksumState{Generation: stream.Generation, Position: stream.Position, CRC64: remote}
+	stream.AppendIntent = nil
 	return nil
-}
-
-func (s *ossSink) objectSize(ctx context.Context, key string) (int64, error) {
-	metadata, err := s.backend.Head(ctx, key)
-	if err != nil {
-		return 0, classifyOSSError(err)
-	}
-	return metadata.Size, nil
 }
 
 func (s *ossSink) verifyClosedObjects(ctx context.Context, streamRef api.StreamRef, resource api.Resource, streamMetadata api.StreamMetadata, format streamformat.Format, objects []state.ClosedObject) error {
@@ -600,6 +621,7 @@ func appendExceedsObjectLimit(position, appendBytes, limit int64) bool {
 func (s *ossSink) advanceGeneration(format streamformat.Format, stream *state.SinkStream, streamRef api.StreamRef, resource api.Resource, metadata api.StreamMetadata) error {
 	stream.Generation++
 	stream.Position = 0
+	stream.OSSChecksum = nil
 	stream.CurrentClosed = false
 	key, err := dataKey(format, s.cfg.Prefix, streamRef, resource, metadata, stream.Generation)
 	if err != nil {
@@ -755,6 +777,16 @@ func (s *ossSink) validateStreamLayout(stream state.SinkStream, streamRef api.St
 	}
 	if stream.Device != 0 || stream.Inode != 0 || len(stream.CRC64State) != 0 || stream.GenerationTransition != nil || stream.MarkerIntent != nil || stream.CleanupPhase != "" || stream.CleanupPath != "" {
 		return api.Permanent(errors.New("OSS checkpoint contains file-sink-only state"))
+	}
+	if checksum := stream.OSSChecksum; checksum != nil {
+		if checksum.Position < 0 || checksum.Generation > stream.Generation || (checksum.Generation == stream.Generation && checksum.Position > stream.Position) {
+			return api.Permanent(errors.New("OSS checkpoint has an invalid CRC64 position"))
+		}
+		if checksum.Generation == stream.Generation && checksum.Position == stream.Position {
+			if (checksum.ExpectedCRC64 != nil) != (stream.AppendIntent != nil) || (stream.Position == 0 && checksum.CRC64 != 0) {
+				return api.Permanent(errors.New("OSS checkpoint has inconsistent CRC64 state"))
+			}
+		}
 	}
 	if stream.AppendIntent != nil {
 		intent := stream.AppendIntent
