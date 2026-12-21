@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 EXEMPT_PATHS: frozenset[str] = frozenset({"/health", "/version"})
 CONCURRENCY_LIMIT_ERROR_CODE = "SERVER::CONCURRENCY_LIMIT_EXCEEDED"
 CONCURRENCY_LIMIT_ERROR_MESSAGE = "Server concurrency limit exceeded; retry later."
+CONCURRENCY_LIMIT_RETRY_AFTER_SECONDS = 1
 
 
 class ConcurrencyLimitMiddleware:
@@ -70,6 +71,7 @@ class ConcurrencyLimitMiddleware:
             )
             response = JSONResponse(
                 status_code=503,
+                headers={"Retry-After": str(CONCURRENCY_LIMIT_RETRY_AFTER_SECONDS)},
                 content={
                     "code": CONCURRENCY_LIMIT_ERROR_CODE,
                     "message": CONCURRENCY_LIMIT_ERROR_MESSAGE,

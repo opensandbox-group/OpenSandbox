@@ -109,6 +109,7 @@ class Sandboxes(Protocol):
         network_policy: NetworkPolicy | None = None,
         extensions: dict[str, str] | None = None,
         idle_policy: IdlePolicy | None = None,
+        volumes: list[Volume] | None = None,
     ) -> SandboxCreateResponse:
         """
         Create a sandbox from a ``Succeeded`` fsb template.
@@ -233,12 +234,15 @@ class Sandboxes(Protocol):
         """
         ...
 
-    async def resume_sandbox(self, sandbox_id: str) -> None:
+    async def resume_sandbox(
+        self, sandbox_id: str, *, timeout: timedelta | None = None
+    ) -> None:
         """
         Resume a paused sandbox.
 
         Args:
             sandbox_id: Unique identifier of the sandbox
+            timeout: Optional Fast Sandbox lifetime after resume, in whole seconds.
 
         Raises:
             SandboxException: if the operation fails

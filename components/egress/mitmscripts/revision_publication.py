@@ -218,6 +218,15 @@ class InstallationReceiver:
     def acquire(self) -> Snapshot | None:
         return self._publisher.acquire()
 
+    def active_selector_view(self, revision: Revision) -> TLSSelectorView:
+        """Reuse the compiled immutable view for publication into the live registry."""
+        registry = self._publisher.registry
+        with registry._lock:
+            view = registry._view
+            if view is None or view.revision != revision:
+                raise RevisionError("active selector revision mismatch")
+            return view
+
     def close(self) -> None:
         self._publisher.close()
 

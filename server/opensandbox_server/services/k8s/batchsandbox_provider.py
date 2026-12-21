@@ -38,6 +38,7 @@ from opensandbox_server.services.constants import (
     BATCHSANDBOX_NAME_LABEL,
     EXECD_ACCESS_TOKEN_ENV,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
+    SANDBOX_MANAGED_PVCS_ANNOTATION,
     SandboxErrorCodes,
 )
 from opensandbox_server.services.helpers import (
@@ -158,6 +159,26 @@ _TRANSITION_CONDITIONS_BY_PHASE = {
     "Resuming": ["Progressing"],
     "Failed": ["PodFailed", "ResumeFailed", "PauseFailed"],
 }
+
+
+def _template_readiness_probe(container: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Resolve named probe ports before the runtime replaces the template container."""
+    probe = deepcopy(container.get("readinessProbe"))
+    if not isinstance(probe, dict):
+        return None
+
+    for handler in ("httpGet", "tcpSocket"):
+        action = probe.get(handler)
+        if not isinstance(action, dict) or not isinstance(action.get("port"), str):
+            continue
+        for port in container.get("ports") or []:
+            if not isinstance(port, dict) or port.get("name") != action["port"]:
+                continue
+            number = port.get("containerPort")
+            if isinstance(number, int):
+                action["port"] = number
+                return probe
+    return probe
 
 
 def _merge_security_context(
@@ -317,7 +338,7 @@ class BatchSandboxProvider(WorkloadProvider):
                 raise ValueError(f"{POD_NAME_PREFIX_KEY} must be a lowercase DNS subdomain of at most 126 characters")
         if not pool_ref:
             if extensions.get(BOOTSTRAP_EXECD_ISOLATION_KEY) == "enable":
-                _, _, security_context = self._extract_template_pod_extras()
+                _, _, security_context, _ = self._extract_template_pod_extras()
                 self._validate_execd_isolation_template(security_context)
             return None
         if is_egress_forward_mode(self.egress_config) or (self.egress_config is not None and self.egress_config.scan_detection.mode != "off"):
@@ -490,7 +511,9 @@ class BatchSandboxProvider(WorkloadProvider):
             raise ValueError("image is required when extensions.poolRef is not set.")
         entrypoint = entrypoint or []
 
-        extra_volumes, extra_mounts, extra_security_context = self._extract_template_pod_extras()
+        extra_volumes, extra_mounts, extra_security_context, readiness_probe = (
+            self._extract_template_pod_extras()
+        )
         isolation_enabled = extensions.get(BOOTSTRAP_EXECD_ISOLATION_KEY) == "enable"
         if isolation_enabled:
             self._validate_execd_isolation_template(extra_security_context)
@@ -541,6 +564,8 @@ class BatchSandboxProvider(WorkloadProvider):
         )
         
         containers = [_container_to_dict(main_container)]
+        if readiness_probe is not None:
+            containers[0].setdefault("readinessProbe", readiness_probe)
         pod_volumes = [
             {
                 "name": "opensandbox-bin",
@@ -607,7 +632,11 @@ class BatchSandboxProvider(WorkloadProvider):
             "template": {
                 "metadata": {
                     "labels": labels,
-                    "annotations": annotations or {},
+                    "annotations": {
+                        k: v
+                        for k, v in (annotations or {}).items()
+                        if k != SANDBOX_MANAGED_PVCS_ANNOTATION
+                    },
                 },
                 "spec": pod_spec,
             },
@@ -866,8 +895,10 @@ class BatchSandboxProvider(WorkloadProvider):
 
     def _extract_template_pod_extras(
         self,
-    ) -> tuple[list[Dict[str, Any]], list[Dict[str, Any]], Optional[Dict[str, Any]]]:
-        """Extract extra template volumes, mounts, and container securityContext for runtime merge."""
+    ) -> tuple[
+        list[Dict[str, Any]], list[Dict[str, Any]], Optional[Dict[str, Any]], Optional[Dict[str, Any]]
+    ]:
+        """Extract template fields that would otherwise be lost when runtime lists replace them."""
         template = self.template_manager.peek_base_template()
         spec = template.get("spec", {}) if isinstance(template, dict) else {}
         template_spec = spec.get("template", {}).get("spec", {})
@@ -875,12 +906,15 @@ class BatchSandboxProvider(WorkloadProvider):
 
         extra_mounts: list[Dict[str, Any]] = []
         extra_security_context: Optional[Dict[str, Any]] = None
+        readiness_probe = None
         containers = template_spec.get("containers", []) or []
         if containers:
             target = None
             for container in containers:
                 if container.get("name") == "sandbox":
                     target = container
+                    # Do not inherit a sidecar's probe through the first-container fallback.
+                    readiness_probe = _template_readiness_probe(container)
                     break
             if target is None:
                 target = containers[0]
@@ -893,7 +927,7 @@ class BatchSandboxProvider(WorkloadProvider):
             extra_volumes = []
         if not isinstance(extra_mounts, list):
             extra_mounts = []
-        return extra_volumes, extra_mounts, extra_security_context
+        return extra_volumes, extra_mounts, extra_security_context, readiness_probe
 
     def _merge_pod_spec_extras(
         self,
@@ -1051,7 +1085,7 @@ class BatchSandboxProvider(WorkloadProvider):
         # stops tasks and hooks, then deletes owned pods and waits for their removal.
         return "Background" if batchsandbox.get("spec", {}).get("taskTemplate") is not None else "Foreground"
 
-    def delete_workload(self, sandbox_id: str, namespace: str) -> None:
+    def delete_workload(self, sandbox_id: str, namespace: str) -> Optional[Dict[str, Any]]:
         """Submit deletion of the BatchSandbox custom object and return.
 
         The Kubernetes delete request is accepted asynchronously: the
@@ -1073,6 +1107,7 @@ class BatchSandboxProvider(WorkloadProvider):
             grace_period_seconds=0,
             propagation_policy=self._deletion_propagation_policy(batchsandbox),
         )
+        return batchsandbox
 
     def list_workloads(self, namespace: str, label_selector: str) -> List[Dict[str, Any]]:
         return self.k8s_client.list_custom_objects(
@@ -1173,11 +1208,15 @@ class BatchSandboxProvider(WorkloadProvider):
         self.patch_workload(sandbox_id, namespace, {"spec": {"pause": None}})
         try:
             self.patch_workload(sandbox_id, namespace, {"spec": {"pause": target}})
-            return
+        except ValueError:
+            # patch_workload already translated a missing sandbox into a definitive failure.
+            raise
         except Exception as exc:
             current = self.get_workload(sandbox_id, namespace)
-            current_pause = None if not current else current.get("spec", {}).get("pause")
-            if current is not None and current_pause == target:
+            if current is None:
+                raise ValueError(f"Sandbox '{sandbox_id}' not found") from exc
+            current_pause = current.get("spec", {}).get("pause")
+            if current_pause == target:
                 logger.warning(
                     f"BatchSandbox {sandbox_id} retry bridge target patch raised "
                     f"{type(exc).__name__} but read-back confirmed spec.pause={target}"
@@ -1189,9 +1228,7 @@ class BatchSandboxProvider(WorkloadProvider):
                 f"{type(exc).__name__} and current spec.pause={current_pause}; "
                 "retrying target patch once"
             )
-            retried = self.patch_workload(sandbox_id, namespace, {"spec": {"pause": target}})
-            if retried is None:
-                raise exc
+            self.patch_workload(sandbox_id, namespace, {"spec": {"pause": target}})
 
     def pause_sandbox(self, sandbox_id: str, namespace: str) -> None:
         """Pause a BatchSandbox by patching spec.pause=true.

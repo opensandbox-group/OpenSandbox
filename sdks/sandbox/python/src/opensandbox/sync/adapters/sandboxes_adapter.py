@@ -196,6 +196,7 @@ class SandboxesAdapterSync(SandboxesSync):
         network_policy: NetworkPolicy | None = None,
         extensions: dict[str, str] | None = None,
         idle_policy: IdlePolicy | None = None,
+        volumes: list[Volume] | None = None,
     ) -> SandboxCreateResponse:
         try:
             from opensandbox.api.lifecycle.api.sandboxes import post_sandboxes
@@ -210,6 +211,7 @@ class SandboxesAdapterSync(SandboxesSync):
                 network_policy=network_policy,
                 extensions=extensions,
                 idle_policy=idle_policy,
+                volumes=volumes,
             )
             response_obj = post_sandboxes.sync_detailed(
                 client=self._get_client(), body=create_request
@@ -404,14 +406,17 @@ class SandboxesAdapterSync(SandboxesSync):
             logger.warning(f"Failed to pause sandbox {sandbox_id}: {e}")
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
-    def resume_sandbox(self, sandbox_id: str) -> None:
+    def resume_sandbox(
+        self, sandbox_id: str, *, timeout: timedelta | None = None
+    ) -> None:
         try:
             from opensandbox.api.lifecycle.api.sandboxes import (
                 post_sandboxes_sandbox_id_resume,
             )
 
             response_obj = post_sandboxes_sandbox_id_resume.sync_detailed(
-                client=self._get_client(), sandbox_id=sandbox_id
+                client=self._get_client(), sandbox_id=sandbox_id,
+                body=SandboxModelConverter.to_api_resume_request(timeout),
             )
             handle_api_error(response_obj, f"Resume sandbox {sandbox_id}")
         except Exception as e:

@@ -652,6 +652,7 @@ class Sandbox:
         network_policy: NetworkPolicy | None = None,
         extensions: dict[str, str] | None = None,
         idle_policy: IdlePolicy | None = None,
+        volumes: list[Volume] | None = None,
         connection_config: ConnectionConfig | None = None,
         health_check: Callable[["Sandbox"], Awaitable[bool]] | None = None,
         health_check_polling_interval: timedelta = timedelta(milliseconds=200),
@@ -715,6 +716,7 @@ class Sandbox:
                 network_policy=network_policy,
                 extensions=extensions,
                 idle_policy=idle_policy,
+                volumes=volumes,
             ),
             origin=SandboxOrigin.TEMPLATE,
         )
@@ -1028,6 +1030,8 @@ class Sandbox:
         resume_timeout: timedelta = timedelta(seconds=30),
         health_check_polling_interval: timedelta = timedelta(milliseconds=200),
         skip_health_check: bool = False,
+        *,
+        timeout: timedelta | None = None,
     ) -> "Sandbox":
         """
         Resume a paused sandbox by ID and return a new, usable Sandbox instance.
@@ -1040,6 +1044,7 @@ class Sandbox:
             sandbox_id: ID of the paused sandbox to resume.
             connection_config: Connection configuration (shared transport, headers, timeouts).
             health_check: Optional custom async health check function (falls back to ping).
+            timeout: Optional Fast Sandbox lifetime after resume, in whole seconds.
             resume_timeout: Total budget for endpoint publication and health checks after resuming.
             health_check_polling_interval: Polling interval used while waiting for readiness/health.
             skip_health_check: Skip health checks; endpoint publication is still awaited.
@@ -1059,7 +1064,10 @@ class Sandbox:
         try:
             sandbox_service = factory.create_sandbox_service()
             created_services.append(sandbox_service)
-            await sandbox_service.resume_sandbox(sandbox_id)
+            if timeout is None:
+                await sandbox_service.resume_sandbox(sandbox_id)
+            else:
+                await sandbox_service.resume_sandbox(sandbox_id, timeout=timeout)
 
             budget = ReadinessBudget(resume_timeout, health_check_polling_interval)
             execd_endpoint = await budget.endpoint(lambda: sandbox_service.get_sandbox_endpoint(
