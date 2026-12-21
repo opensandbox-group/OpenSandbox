@@ -27,6 +27,7 @@ from opensandbox_server.api.schema import (
 )
 from opensandbox_server.extensions import extract_extensions_from_mapping
 from opensandbox_server.services.constants import SANDBOX_ID_LABEL, SANDBOX_SNAPSHOT_ID_LABEL
+from opensandbox_server.services.k8s.provider_common import EXECD_BOOTSTRAP_PATH
 
 
 def _is_opensandbox_label(label_key: str) -> bool:
@@ -66,6 +67,8 @@ def _build_sandbox_from_workload(workload: Any, workload_provider: Any) -> Sandb
             container = containers[0]
             image_uri = container.get("image", "")
             entrypoint = container.get("command", [])
+            if entrypoint == [EXECD_BOOTSTRAP_PATH] and container.get("args"):
+                entrypoint = container["args"]
     elif hasattr(spec, "containers") and spec.containers:
         container = spec.containers[0]
         image_uri = container.image or ""

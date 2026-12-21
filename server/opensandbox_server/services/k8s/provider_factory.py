@@ -23,16 +23,19 @@ from opensandbox_server.config import AppConfig
 from opensandbox_server.services.k8s.workload_provider import WorkloadProvider
 from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
 from opensandbox_server.services.k8s.agent_sandbox_provider import AgentSandboxProvider
+from opensandbox_server.services.k8s.openkruise_agents_provider import OpenKruiseAgentsProvider
 from opensandbox_server.services.k8s.client import K8sClient
 
 logger = logging.getLogger(__name__)
 
 PROVIDER_TYPE_BATCHSANDBOX = "batchsandbox"
 PROVIDER_TYPE_AGENT_SANDBOX = "agent-sandbox"
+PROVIDER_TYPE_OPENKRUISE_AGENTS = "openkruise-agents"
 
 _PROVIDER_REGISTRY: Dict[str, Type[WorkloadProvider]] = {
     PROVIDER_TYPE_BATCHSANDBOX: BatchSandboxProvider,
     PROVIDER_TYPE_AGENT_SANDBOX: AgentSandboxProvider,
+    PROVIDER_TYPE_OPENKRUISE_AGENTS: OpenKruiseAgentsProvider,
 }
 
 
@@ -73,7 +76,11 @@ def create_workload_provider(
     resolved_type, provider_class = _resolve_workload_provider(provider_type)
     logger.info(f"Creating workload provider: {provider_class.__name__}")
 
-    if resolved_type in (PROVIDER_TYPE_BATCHSANDBOX, PROVIDER_TYPE_AGENT_SANDBOX):
+    if resolved_type in (
+        PROVIDER_TYPE_BATCHSANDBOX,
+        PROVIDER_TYPE_AGENT_SANDBOX,
+        PROVIDER_TYPE_OPENKRUISE_AGENTS,
+    ):
         return provider_class(k8s_client, app_config=app_config)
 
     return provider_class(k8s_client)

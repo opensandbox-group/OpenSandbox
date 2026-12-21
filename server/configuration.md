@@ -147,7 +147,7 @@ Missing table → defaults from `KubernetesRuntimeConfig`.
 | `kubeconfig_path` | string \| omitted | `null` | Kubeconfig path; often unset in-cluster. |
 | `insecure_skip_tls_verify` | boolean | `false` | Skip apiserver TLS verification (temporary workaround only). |
 | `namespace` | string \| omitted | `null` | Namespace for sandbox workloads. |
-| `workload_provider` | string \| omitted | `null` | **`batchsandbox`** (default) or **`agent-sandbox`**. |
+| `workload_provider` | string \| omitted | `null` | **`batchsandbox`** (default), **`agent-sandbox`**, or **`openkruise-agents`**. |
 | `metadata_sync_pods` | boolean | `false` | When enabled, synchronize all accepted metadata label changes to dedicated BatchSandbox Pods and persist recreation overrides. Pooled Pods and other providers are excluded. See [Pod label updates](../docs/getting-started/configuration.md#updating-kubernetes-pod-labels-from-metadata). |
 | `batchsandbox_template_file` | string \| omitted | `null` | BatchSandbox CR YAML template path (batchsandbox only). For dedicated Pods, the server preserves an explicit `readinessProbe` on the container named `sandbox`. No probe is added by default. The probe controls Kubernetes Pod readiness. Clients should still check execd health before use. |
 | `image_pull_policy` | string \| omitted | `"IfNotPresent"` | Main sandbox container pull policy for BatchSandbox and agent-sandbox (`Always`/`IfNotPresent`/`Never`). |
@@ -172,6 +172,20 @@ Workloads are created by a **workload provider**; there is no `[batchsandbox]` t
 | Extra TOML table | None | `[agent_sandbox]` required |
 
 All other `[kubernetes]` keys apply to both providers.
+
+### OpenKruise Agents
+
+Install the OpenKruise Agents controller and Sandbox CRD, then set
+`kubernetes.workload_provider = "openkruise-agents"`. For Helm installations,
+enable `server.openKruiseAgentsRBAC` on the Server chart. The provider creates
+one Linux Sandbox per image request. Kruise injects `agent-runtime`, and
+OpenSandbox installs `execd` alongside the application. The default Kruise
+`agent-runtime` postStart hook requires Bash in the application image. Use
+an `execd` image that serves `GET /ready` on port 44772.
+
+Use direct access or set `gateway.providerType=openkruise-agents` on the
+Ingress Gateway chart and configure [gateway access](#ingress) on the Server.
+Requests with `secureAccess` require the gateway.
 
 ### fsb (fast-sandbox) settings under `[kubernetes]`
 

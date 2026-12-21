@@ -1124,7 +1124,8 @@ async def test_helm_pods_patch_rbac_socks_env_isolation_secret_repr_and_caller_s
         / "_helpers.tpl"
     ).read_text(encoding="utf-8")
     _, after_def = helpers_tpl.split('{{- define "opensandbox-server.rbac.workloadRules" }}\n', 1)
-    rules_yaml, _ = after_def.split("\n{{- end }}", 1)
+    # The pods rule must be unconditional, before any optional provider rules.
+    rules_yaml, _ = after_def.split("\n{{-", 1)
     parsed_rules = yaml.safe_load(rules_yaml)
     pods_rule = next(
         rule for rule in parsed_rules if rule.get("apiGroups") == [""] and rule.get("resources") == ["pods"]
