@@ -409,6 +409,17 @@ func runRecoverQEMU(args []string) {
 		}
 		containerIDs[containerName] = containerID
 		if err := resumeContainer(containerID); err != nil {
+			paused, inspectErr := isContainerPaused(containerID)
+			if inspectErr != nil {
+				fmt.Fprintf(os.Stderr, "ERROR: container %q remains in an unknown state after failed unpause: %v (unpause error: %v)\n", containerName, inspectErr, err)
+				errorsSeen++
+				continue
+			}
+			if paused {
+				fmt.Fprintf(os.Stderr, "ERROR: container %q remains paused after failed unpause: %v\n", containerName, err)
+				errorsSeen++
+				continue
+			}
 			// A worker may have recovered the container before this best-effort Job.
 			fmt.Fprintf(os.Stderr, "WARNING: container %q was not unpaused: %v\n", containerName, err)
 		}
@@ -424,6 +435,32 @@ func runRecoverQEMU(args []string) {
 	if errorsSeen > 0 {
 		os.Exit(1)
 	}
+}
+
+type nerdctlContainerInspect struct {
+	State struct {
+		Paused bool `json:"Paused"`
+	} `json:"State"`
+}
+
+func isContainerPaused(containerID string) (bool, error) {
+	args := append(nerdctlBaseArgs(), "inspect", "--type=container", containerID)
+	output, err := commandCombinedOutput("nerdctl", args...)
+	if err != nil {
+		return false, fmt.Errorf("nerdctl inspect container %s: %w, output: %s", containerID, err, strings.TrimSpace(string(output)))
+	}
+	jsonStart := bytes.IndexByte(output, '[')
+	if jsonStart < 0 {
+		return false, fmt.Errorf("nerdctl inspect returned no JSON array for container %s: %s", containerID, strings.TrimSpace(string(output)))
+	}
+	var inspected []nerdctlContainerInspect
+	if err := json.NewDecoder(bytes.NewReader(output[jsonStart:])).Decode(&inspected); err != nil {
+		return false, fmt.Errorf("decode nerdctl inspect output for container %s: %w", containerID, err)
+	}
+	if len(inspected) != 1 {
+		return false, fmt.Errorf("nerdctl inspect returned %d containers for %s", len(inspected), containerID)
+	}
+	return inspected[0].State.Paused, nil
 }
 
 func copyIntoContainer(containerID, sourcePath, targetPath string) error {
