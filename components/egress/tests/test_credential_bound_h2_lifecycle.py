@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -1038,7 +1039,7 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
         from credential_bound_h2 import BoundH2Server, dependency_versions_supported
 
         if not unsupported and not dependency_versions_supported():
-            self.skipTest("supported CPython 3.10/3.11 pinned runtime assembly only")
+            self.skipTest("supported pinned CPython runtime assembly only")
         spec = importlib.util.spec_from_file_location(
             "h2_lifecycle_system", MITMSCRIPTS / "system.py"
         )
@@ -1048,6 +1049,13 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
             FailingConnectLoop if connect_error == "dial" else MemoryConnectLoop
         )
         self.addCleanup(scheduler.close)
+        if sys.version_info[:2] == (3, 12):
+            # ReadyScheduler drives callbacks directly without run_forever().
+            # Eager tasks require both a running loop and the task factory.
+            running = mock.patch.object(scheduler.loop, "is_running", return_value=True)
+            running.start()
+            self.addCleanup(running.stop)
+            scheduler.loop.set_task_factory(asyncio.eager_task_factory)
         proxyserver = Proxyserver()
         runtime = make_runtime(proxyserver, scheduler.loop)
         opts = options()
@@ -1091,7 +1099,7 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
                 if isinstance(hook, layer.NextLayerHook):
                     system.next_layer(hook.data)
                 elif isinstance(hook, server_hooks.ServerConnectHook):
-                    system.server_connect(hook.data)
+                    await system.server_connect(hook.data)
                     if connect_error == "hook":
                         hook.data.server.error = "synthetic addon connection refusal"
                     elif not connected and connect_error is None:
@@ -1183,7 +1191,8 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
             deregistered.append(True)
 
         if unsupported:
-            version_patch = mock.patch("credential_bound_h2.sys.version_info", (3, 12, 0))
+            version = (3, 12, 0) if importlib.metadata.version("mitmproxy") == "11.0.2" else (3, 13, 0)
+            version_patch = mock.patch("credential_bound_h2.sys.version_info", version)
             version_patch.start()
             self.addCleanup(version_patch.stop)
         lifecycle = scheduler.loop.create_task(registered_client())

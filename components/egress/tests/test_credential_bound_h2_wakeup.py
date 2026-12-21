@@ -22,7 +22,7 @@ import h2.config
 import h2.connection
 
 
-@unittest.skipUnless(dependency_versions_supported(), "supported CPython 3.10/3.11 pinned runtime only")
+@unittest.skipUnless(dependency_versions_supported(), "supported pinned H2 runtime only")
 class WakeupTests(unittest.TestCase):
     def setUp(self):
         self.now = 1000.0

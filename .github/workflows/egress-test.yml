@@ -167,8 +167,49 @@ jobs:
         run: |
           python -m unittest discover -v -s tests -p "test_*.py"
 
+      - name: Set up Python 3.12 for legacy dependency rejection
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: components/egress/requirements-mitmproxy.txt
+
+      - name: Install legacy dependencies on Python 3.12
+        run: |
+          python -m venv "$RUNNER_TEMP/h2-unsupported-venv"
+          "$RUNNER_TEMP/h2-unsupported-venv/bin/python" -m pip install \
+            -r components/egress/requirements-mitmproxy.txt
+
+      - name: Verify legacy dependency rejection and admission cleanup
+        # Negative compatibility checks only, not positive H2 runtime coverage.
+        working-directory: components/egress/tests
+        run: |
+          "$RUNNER_TEMP/h2-unsupported-venv/bin/python" -m unittest -v \
+            test_credential_bound_h2_compatibility \
+            test_system_h2.SystemH2Hooks.test_unsupported_interpreter_denies_before_adapter_or_request_admission \
+            test_credential_bound_h2_lifecycle.H2RuntimeLifecycleTest.test_actual_system_rejects_unsupported_interpreter_without_retaining_tls
+
+  h2-runtime:
+    needs: changes
+    if: needs.changes.outputs.relevant == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: '3.11'
+            requirements: requirements-mitmproxy.txt
+          - python: '3.12'
+            requirements: requirements-mitmproxy-py312.txt
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Install network namespace tools
+        run: sudo apt-get update && sudo apt-get install -y iproute2 util-linux
+
       - name: Set up exact Go for held-old HTTP/2 fixture
-        # Keep the repository's Go 1.26.11 tests above on their pinned toolchain.
         uses: actions/setup-go@v6
         with:
           go-version: '1.27.2'
@@ -192,22 +233,27 @@ jobs:
             components/egress/tests/fixtures/h2_retry_client.go
 
       - name: Set up Python for H2 runtime coverage
-        # Unit discovery above covers 3.10; exercise real runtime on 3.11 too.
         uses: actions/setup-python@v6
         with:
-          python-version: '3.11'
+          python-version: '${{ matrix.python }}'
           cache: pip
-          cache-dependency-path: components/egress/requirements-mitmproxy.txt
+          cache-dependency-path: components/egress/${{ matrix.requirements }}
 
       - name: Prepare pinned H2 runtime environment
         run: |
           python -m venv "$RUNNER_TEMP/h2-runtime-venv"
           "$RUNNER_TEMP/h2-runtime-venv/bin/python" -m pip install \
-            -r components/egress/requirements-mitmproxy.txt
+            -r "components/egress/${{ matrix.requirements }}"
+          "$RUNNER_TEMP/h2-runtime-venv/bin/python" -m pip check
+          echo "$RUNNER_TEMP/h2-runtime-venv/bin" >> "$GITHUB_PATH"
 
-      - name: Run full mitmscripts unit and runtime suite on Python 3.11
-        # Mirrors the Debian Bookworm egress image runtime (Python 3.11) rather
-        # than only running the H2 subset above 3.10.
+      - name: Check the installed H2 runtime before discovery
+        working-directory: components/egress/mitmscripts
+        run: |
+          test "$(command -v mitmdump)" = "$RUNNER_TEMP/h2-runtime-venv/bin/mitmdump"
+          python -c 'from credential_bound_h2 import dependency_versions_supported as supported; assert supported()'
+
+      - name: Run full mitmscripts unit and runtime suite
         run: |
           "$RUNNER_TEMP/h2-runtime-venv/bin/python" -m unittest discover -v \
             -s components/egress/tests -p "test_*.py"
@@ -294,32 +340,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: h2-runtime-evidence
+          name: h2-runtime-evidence-${{ matrix.python }}
           path: ${{ runner.temp }}/h2-runtime-evidence
           if-no-files-found: warn
           retention-days: 5
-
-      - name: Set up unsupported Python for fail-closed checks
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-          cache: pip
-          cache-dependency-path: components/egress/requirements-mitmproxy.txt
-
-      - name: Prepare unsupported-interpreter test environment
-        run: |
-          python -m venv "$RUNNER_TEMP/h2-unsupported-venv"
-          "$RUNNER_TEMP/h2-unsupported-venv/bin/python" -m pip install \
-            -r components/egress/requirements-mitmproxy.txt
-
-      - name: Verify Python 3.12 rejection and admission cleanup
-        # Negative compatibility checks only, not positive H2 runtime coverage.
-        working-directory: components/egress/tests
-        run: |
-          "$RUNNER_TEMP/h2-unsupported-venv/bin/python" -m unittest -v \
-            test_credential_bound_h2_compatibility \
-            test_system_h2.SystemH2Hooks.test_unsupported_interpreter_denies_before_adapter_or_request_admission \
-            test_credential_bound_h2_lifecycle.H2RuntimeLifecycleTest.test_actual_system_rejects_unsupported_interpreter_without_retaining_tls
 
   image-test:
     needs: changes
@@ -530,7 +554,7 @@ jobs:
   required:
     name: Egress CI
     if: always()
-    needs: [changes, test, image-test, smoke, fast-sandbox-smoke]
+    needs: [changes, test, h2-runtime, image-test, smoke, fast-sandbox-smoke]
     runs-on: ubuntu-latest
     steps:
       - name: Verify required jobs
@@ -538,6 +562,7 @@ jobs:
           RELEVANT: ${{ needs.changes.outputs.relevant }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           TEST_RESULT: ${{ needs.test.result }}
+          H2_RESULT: ${{ needs.h2-runtime.result }}
           IMAGE_TEST_RESULT: ${{ needs.image-test.result }}
           SMOKE_RESULT: ${{ needs.smoke.result }}
           FAST_SANDBOX_SMOKE_RESULT: ${{ needs.fast-sandbox-smoke.result }}
@@ -547,7 +572,7 @@ jobs:
             exit 1
           fi
           if [[ "$RELEVANT" == "true" ]]; then
-            [[ "$TEST_RESULT" == "success" && "$IMAGE_TEST_RESULT" == "success" && "$SMOKE_RESULT" == "success" && "$FAST_SANDBOX_SMOKE_RESULT" == "success" ]]
+            [[ "$TEST_RESULT" == "success" && "$H2_RESULT" == "success" && "$IMAGE_TEST_RESULT" == "success" && "$SMOKE_RESULT" == "success" && "$FAST_SANDBOX_SMOKE_RESULT" == "success" ]]
           else
-            [[ "$RELEVANT" == "false" && "$TEST_RESULT" == "skipped" && "$IMAGE_TEST_RESULT" == "skipped" && "$SMOKE_RESULT" == "skipped" && "$FAST_SANDBOX_SMOKE_RESULT" == "skipped" ]]
+            [[ "$RELEVANT" == "false" && "$TEST_RESULT" == "skipped" && "$H2_RESULT" == "skipped" && "$IMAGE_TEST_RESULT" == "skipped" && "$SMOKE_RESULT" == "skipped" && "$FAST_SANDBOX_SMOKE_RESULT" == "skipped" ]]
           fi

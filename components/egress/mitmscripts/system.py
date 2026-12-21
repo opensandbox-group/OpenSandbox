@@ -632,10 +632,31 @@ def next_layer(data: Any) -> None:
         ctx.log.warn("credential proxy: H2 adapter unavailable; connection denied")
 
 
-def server_connect(data: Any) -> None:
+async def server_connect(data: Any) -> None:
     live = _live_runtime
-    if live is not None:
-        live.server_connect(data)
+    if live is None:
+        return
+    if sys.version_info[:2] == (3, 12):
+        client, server = data.client, data.server
+        adapter = live.h2_for(client)
+        if adapter is not None:
+            # Eager open_connection enters this hook before mitmproxy records
+            # its task in transports. Resume in that same task after registration.
+            token = adapter.token
+            await asyncio.sleep(0)
+            if (
+                _live_runtime is not live
+                or data.client is not client
+                or data.server is not server
+                or live.h2_for(client) is not adapter
+                or token is None
+                or adapter.token is not token
+                or live.token_for(client) is not token
+            ):
+                server.error = "H2 connection ownership changed"
+                live._block_h2_cleanup(adapter)
+                return
+    live.server_connect(data)
 
 
 def server_connect_error(data: Any) -> None:

@@ -1,0 +1,7 @@
+# Isolated CPython 3.12 compatibility candidate.
+mitmproxy==12.3.2
+h2==4.4.1
+hyperframe==6.1.0
+h11==0.16.0
+tornado==6.6.1
+cryptography==50.0.2

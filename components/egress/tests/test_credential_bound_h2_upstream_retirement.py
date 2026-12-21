@@ -94,7 +94,7 @@ def _open_two_h1_streams(mode: str):
     return h, conn1, conn3
 
 
-@unittest.skipUnless(dependency_versions_supported(), "requires mitmproxy 11.0.2 / h2 4.1.0 / hyperframe 6.0.1")
+@unittest.skipUnless(dependency_versions_supported(), "requires a supported pinned H2 runtime")
 class H2UpstreamRetirementHarnessTests(unittest.TestCase):
     def test_established_upstream_disconnect_retires_with_502_and_goaway(self):
         for mode in ("bound", "stock"):
@@ -166,7 +166,15 @@ class H2UpstreamRetirementHarnessTests(unittest.TestCase):
                         h.tick()
                         self.assertEqual(len(h.runtime.finished), 3)
                         self.assertFalse(h.adapter.failed)
-                    self.assertEqual((_statuses(h, 1), _statuses(h, 3), _statuses(h, 5)), ([expected], [b"200"], [b"200"]))
+                    if hasattr(layers, "ErrorCode") and err_code == h2.errors.ErrorCodes.CANCEL:
+                        # mitmproxy 12 propagates CANCEL as a reset instead of a synthetic 499.
+                        resets = [f.error_code for f in h.client_frames()
+                                  if isinstance(f, RstStreamFrame) and f.stream_id == 1]
+                        self.assertEqual(resets, [h2.errors.ErrorCodes.CANCEL])
+                        self.assertEqual(_statuses(h, 1), [])
+                    else:
+                        self.assertEqual(_statuses(h, 1), [expected])
+                    self.assertEqual((_statuses(h, 3), _statuses(h, 5)), ([b"200"], [b"200"]))
                     self.assertEqual((_goaways(h), _client_closes(h)), ([], []))
 
     def test_response_body_size_limit_502_does_not_retire_healthy_h2_upstream(self):
@@ -294,7 +302,7 @@ class StockNextLayerTests(unittest.TestCase):
         client.alpn, client.tls = alpn, True
         opts = SimpleNamespace(
             proxy_debug=False, validate_inbound_headers=True, keep_host_header=False,
-            body_size_limit=None, stream_large_bodies=None, normalize_outbound_headers=True,
+            body_size_limit=None, stream_large_bodies=None, store_streamed_bodies=False, normalize_outbound_headers=True,
             connection_strategy=strategy, http2=True, http3=False, rawtcp=False, websocket=False, http2_ping_keepalive=0,
         )
         ctx_obj = Context(client, opts)
@@ -368,6 +376,9 @@ class _TinyServer:
         self._thread.join(timeout=2)
 
 
+_RENEW_BODY = b'{"action":"renew"}'
+
+
 def _h2_request(proxy_port: int, target_port: int, *, method="GET", path="/probe", body=b"", extra=(), wait_eof=False):
     raw = socket.create_connection(("127.0.0.1", proxy_port), timeout=10)
     tls_sock = None
@@ -387,6 +398,10 @@ def _h2_request(proxy_port: int, target_port: int, *, method="GET", path="/probe
         conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=True))
         conn.initiate_connection()
         hdrs = [(":method", method), (":scheme", "https"), (":authority", f"127.0.0.1:{target_port}"), (":path", path), *extra]
+        if body:
+            # The HTTP/1 fixture uses Content-Length to consume the full POST
+            # before closing its TLS socket, including a deliberately dropped POST.
+            hdrs.append(("content-length", str(len(body))))
         conn.send_headers(1, hdrs, end_stream=not body)
         if body:
             conn.send_data(1, body, end_stream=True)
@@ -444,9 +459,9 @@ def _h2_request(proxy_port: int, target_port: int, *, method="GET", path="/probe
                     pass
 
 
-@unittest.skipUnless(MITMDUMP, "mitmdump is not installed (pip install mitmproxy==11.0.2)")
+@unittest.skipUnless(MITMDUMP, "mitmdump is not installed")
 class RealMitmdumpH2UpstreamRetirementTests(unittest.TestCase):
-    """End-to-end regressions against real mitmdump 11.0.2 + mitmscripts/system.py."""
+    """End-to-end regressions against real mitmdump + mitmscripts/system.py."""
 
     @classmethod
     def setUpClass(cls):
@@ -529,6 +544,8 @@ class RealMitmdumpH2UpstreamRetirementTests(unittest.TestCase):
                     if not chunk:
                         break
                     body += chunk
+                if method == "POST" and (len(body) != clen or body != _RENEW_BODY):
+                    return
                 should_drop = False
                 with lock:
                     key = hdrs.get("idempotency-key", "")
@@ -573,7 +590,7 @@ class RealMitmdumpH2UpstreamRetirementTests(unittest.TestCase):
 
         status, body, frames, saw_eof = _h2_request(
             self._proxy_port, target, method="POST", path="/submit",
-            body=b'{"action":"renew"}', extra=[("idempotency-key", "first-post-key")], wait_eof=True,
+            body=_RENEW_BODY, extra=[("idempotency-key", "first-post-key")], wait_eof=True,
         )
         goaways = [f for f in frames if isinstance(f, GoAwayFrame)]
         self.assertEqual(status, 502)
@@ -583,7 +600,7 @@ class RealMitmdumpH2UpstreamRetirementTests(unittest.TestCase):
 
         status2, body2, _, _ = _h2_request(
             self._proxy_port, target, method="POST", path="/submit",
-            body=b'{"action":"renew"}', extra=[("idempotency-key", "second-post-key")],
+            body=_RENEW_BODY, extra=[("idempotency-key", "second-post-key")],
         )
         self.assertEqual((status2, body2), (200, b"upstream-ok"))
         self.assertEqual((receipts.get("first-post-key"), receipts.get("second-post-key")), (1, 1))

@@ -1,7 +1,7 @@
 # Copyright 2026 The OpenSandbox Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Fixed mitmproxy 11.0.2 instance adapter for live H2 admission.
+"""Pinned mitmproxy instance adapter for live H2 admission.
 
 Only requestheaders acquires a registry handle. This layer observes the raw
 client identity and retains admitted handles until local protocol obligations
@@ -36,7 +36,18 @@ from mitmproxy.proxy.layers.http._http2 import Http2Client, Http2Server
 from mitmproxy.proxy.layers.tls import ServerTLSLayer
 
 PINS = {"mitmproxy": "11.0.2", "h2": "4.1.0", "hyperframe": "6.0.1"}
+PY312_PINS = {"mitmproxy": "12.3.2", "h2": "4.4.1", "hyperframe": "6.1.0"}
+_PINS_BY_PYTHON = {(3, 10): PINS, (3, 11): PINS, (3, 12): PY312_PINS}
 _POLL_SECONDS = 0.1
+_KILL_CODE = (
+    layers.ErrorCode.KILL if hasattr(layers, "ErrorCode") else status_codes.NO_RESPONSE
+)
+
+
+def _is_bad_gateway(code: object) -> bool:
+    if hasattr(layers, "ErrorCode") and isinstance(code, layers.ErrorCode):
+        return code.http_status_code() == status_codes.BAD_GATEWAY
+    return code == status_codes.BAD_GATEWAY
 
 
 class H2IdentityError(ValueError):
@@ -48,14 +59,12 @@ class H2OwnershipError(ValueError):
 
 
 def dependency_versions_supported() -> bool:
-    # mitmproxy enables eager tasks on Python >= 3.12. Its ServerConnect hook
-    # then runs before transports[connection] is registered, outside this
-    # adapter's proven ownership ordering. Reject before installing the layer.
-    if sys.implementation.name != "cpython" or sys.version_info[:2] not in ((3, 10), (3, 11)):
+    pins = _PINS_BY_PYTHON.get(sys.version_info[:2])
+    if sys.implementation.name != "cpython" or pins is None:
         return False
     try:
         return all(
-            importlib.metadata.version(name) == pin for name, pin in PINS.items()
+            importlib.metadata.version(name) == pin for name, pin in pins.items()
         )
     except importlib.metadata.PackageNotFoundError:
         return False
@@ -464,7 +473,7 @@ class BoundH2Server(_UpstreamRetirementH2Server):
         if isinstance(event, HttpEvent) and event.stream_id in self._refused:
             if (
                 not isinstance(event, layers.ResponseProtocolError)
-                or event.code != status_codes.NO_RESPONSE
+                or event.code != _KILL_CODE
                 or event.stream_id in self.h2_conn.stream_trailers
             ):
                 # check_invalid/check_body_size may produce 400/413 after the
@@ -484,7 +493,7 @@ class BoundH2Server(_UpstreamRetirementH2Server):
             return
         upstream_failed = (
             isinstance(event, layers.ResponseProtocolError)
-            and event.code == status_codes.BAD_GATEWAY
+            and _is_bad_gateway(event.code)
             and self._upstream_connection_failed(event.stream_id)
         )
         yield from super()._handle_event(event)
@@ -936,7 +945,7 @@ class UpstreamFailureH2Server(_UpstreamRetirementH2Server):
             return
         upstream_failed = (
             isinstance(event, layers.ResponseProtocolError)
-            and event.code == status_codes.BAD_GATEWAY
+            and _is_bad_gateway(event.code)
             and self._upstream_connection_failed(event.stream_id)
         )
         yield from super()._handle_event(event)
