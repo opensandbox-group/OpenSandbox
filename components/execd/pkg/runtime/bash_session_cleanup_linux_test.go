@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func TestManagedProcessCancelBlocksWhileReaperReaps(t *testing.T) {
@@ -409,6 +410,90 @@ func TestBashSessionReaperNormalExitKeepsSameGroupBackgroundChild(t *testing.T) 
 		_, err := os.Stat(marker)
 		return err == nil
 	}, 5*time.Second, 20*time.Millisecond, "normal exit killed the same-group background child")
+}
+
+func TestBashSessionGroupTrackerFallbackAnchorAndUnlockedScan(t *testing.T) {
+	requireBash(t)
+	startReaperForTest(t)
+
+	dir := t.TempDir()
+	a1File := filepath.Join(dir, "a1.pid")
+	a2File := filepath.Join(dir, "a2.pid")
+	targetFile := filepath.Join(dir, "target.pid")
+	t.Cleanup(func() { killPIDFromFile(a1File) })
+	t.Cleanup(func() { killPIDFromFile(a2File) })
+	t.Cleanup(func() { killPIDFromFile(targetFile) })
+
+	cmd := exec.Command("bash", "-c", `
+(echo "$BASHPID" > "$A1_PID"; exec sleep 30) &
+(echo "$BASHPID" > "$A2_PID"; exec sleep 30) &
+(echo "$BASHPID" > "$TARGET_PID"; exec sleep 30) &
+`)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = append(os.Environ(),
+		"A1_PID="+a1File,
+		"A2_PID="+a2File,
+		"TARGET_PID="+targetFile,
+	)
+
+	mp, err := launchManaged(cmd)
+	require.NoError(t, err)
+	pgid := cmd.Process.Pid
+
+	a1PID := waitForPIDFile(t, a1File, 3*time.Second)
+	a2PID := waitForPIDFile(t, a2File, 3*time.Second)
+	targetPID := waitForPIDFile(t, targetFile, 3*time.Second)
+	require.NoError(t, mp.Wait())
+
+	for _, pid := range []int{a1PID, a2PID, targetPID} {
+		_, pgrp, _, ok := readProcStatFields(pid)
+		require.True(t, ok)
+		require.Equal(t, pgid, pgrp)
+	}
+
+	a1FD, err := unix.PidfdOpen(a1PID, 0)
+	require.NoError(t, err)
+	a2FD, err := unix.PidfdOpen(a2PID, 0)
+	require.NoError(t, err)
+
+	// Leave stdoutIno zero so cleanup cannot rely on the stdout-pipe fallback.
+	tracker := &bashSessionGroupTracker{
+		anchors: []groupAnchor{
+			{pid: a1PID, fd: a1FD},
+			{pid: a2PID, fd: a2FD},
+		},
+	}
+	t.Cleanup(tracker.close)
+
+	origOpenGroupTargets := openGroupTargetsFn
+	t.Cleanup(func() { openGroupTargetsFn = origOpenGroupTargets })
+	var scanHookRan atomic.Bool
+	openGroupTargetsFn = func(scanPGID, anchorPID int) []groupAnchor {
+		scanHookRan.Store(true)
+		require.True(t, tracker.mu.TryLock(), "killRemaining must not hold g.mu while scanning /proc")
+		tracker.mu.Unlock()
+
+		targets := origOpenGroupTargets(scanPGID, anchorPID)
+
+		// Kill the first anchor mid-scan so post-scan re-verification must
+		// recover using the remaining anchor (A2).
+		require.NoError(t, syscall.Kill(a1PID, syscall.SIGKILL))
+		require.Eventually(t, func() bool {
+			return !isAnchorInGroup(a1PID, a1FD, pgid)
+		}, 3*time.Second, 10*time.Millisecond, "first anchor %d did not exit mid-scan", a1PID)
+
+		return targets
+	}
+
+	tracker.killRemaining(pgid)
+	require.True(t, scanHookRan.Load())
+
+	require.Eventually(t, func() bool {
+		return errors.Is(syscall.Kill(a2PID, 0), syscall.ESRCH)
+	}, 3*time.Second, 10*time.Millisecond, "remaining anchor %d survived killRemaining", a2PID)
+	require.Eventually(t, func() bool {
+		return errors.Is(syscall.Kill(targetPID, 0), syscall.ESRCH)
+	}, 3*time.Second, 10*time.Millisecond, "same-group target %d survived killRemaining after first anchor exited mid-scan", targetPID)
 }
 
 // pidsInGroup returns every process still present in /proc for pgid,

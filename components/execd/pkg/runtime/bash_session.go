@@ -581,8 +581,10 @@ func reportRunResult(request *ExecuteCodeRequest, waitErr error, exitCode *int, 
 }
 
 // killProcessGroupOnDone invokes cancel if ctx is done before stop is called.
-// The watcher runs to completion before stop returns, so a callback in flight
-// cannot outlive the run that owns the process group.
+// stop blocks until both the watcher goroutine and any in-flight cancel
+// callback (including mp.Cancel and any post-reap killRemaining scan) finish,
+// so cleanup work cannot outlive the run that owns the process group even when
+// context cancellation races normal command exit.
 func killProcessGroupOnDone(ctx context.Context, cancel func()) (stop func()) {
 	done := make(chan struct{})
 	watcherDone := make(chan struct{})

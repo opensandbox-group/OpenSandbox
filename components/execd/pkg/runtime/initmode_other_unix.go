@@ -15,8 +15,13 @@
 // limitations under the License.
 
 // managedProcess fallback for non-Linux Unix platforms: degrades to plain
-// Cmd.Start/Cmd.Wait so the shared launch paths keep compiling. Windows does
-// not compile these — nothing there uses the managed-process launch paths.
+// Cmd.Start/Cmd.Wait so the shared launch paths keep compiling. Unlike Linux's
+// waitid(WNOWAIT) barrier (command_wait_linux.go), this fallback marks exited
+// only after Cmd.Wait returns and therefore still leaves the reaped-but-not-marked
+// PGID reuse window open. It is compile/test compatibility support rather than a
+// production fix (sandbox containers and isolated sessions run on Linux).
+// Windows does not compile these — nothing there uses the managed-process
+// launch paths.
 
 package runtime
 
@@ -35,6 +40,8 @@ func newManagedProcess(cmd *exec.Cmd) *managedProcess {
 	return &managedProcess{cmd: cmd}
 }
 
+// Wait reaps cmd and then marks exited. This non-Linux compatibility fallback
+// intentionally omits Linux's pre-reap WNOWAIT barrier (see file comment).
 func (mp *managedProcess) Wait() error {
 	err := mp.cmd.Wait()
 	mp.stateMu.Lock()

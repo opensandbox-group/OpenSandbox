@@ -128,77 +128,144 @@ func isAnchorInGroup(pid, fd, pgid int) bool {
 	return unix.PidfdSendSignal(fd, 0, nil, 0) == nil
 }
 
+var openGroupTargetsFn = openGroupTargets
+
+func hasLiveAnchorInGroup(anchors []groupAnchor, pgid int) bool {
+	for _, a := range anchors {
+		if isAnchorInGroup(a.pid, a.fd, pgid) {
+			return true
+		}
+	}
+	return false
+}
+
 // killRemaining SIGKILLs surviving members of pgid using only pidfd-verified
 // targets. It never signals a numeric PGID: without a live anchor proving the
-// group still belongs to this run, it returns without signaling anything.
+// group still belongs to this run across target collection, it returns without
+// signaling anything.
+//
+// All /proc directory scans run outside g.mu so a large process table cannot
+// stall initReaper (which acquires g.mu in preReap while holding r.mu) or
+// close().
 func (g *bashSessionGroupTracker) killRemaining(pgid int) {
 	if pgid <= 0 || initReaper == nil {
 		return
 	}
 
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if g.closed {
+		g.mu.Unlock()
 		return
 	}
+	hasPreReapAnchor := hasLiveAnchorInGroup(g.anchors, pgid)
+	stdoutIno := g.stdoutIno
+	g.mu.Unlock()
 
-	anchorPID, anchorFD := 0, -1
+	if hasPreReapAnchor {
+		if g.killWithPreReapAnchors(pgid) {
+			return
+		}
+		// Every pre-reap anchor exited while scanning /proc; fall through to
+		// the stdout-pipe anchor fallback in case a surviving same-group
+		// descendant still holds stdout open.
+	}
+
+	if stdoutIno == 0 {
+		return
+	}
+	g.killWithStdoutPipeAnchor(pgid, stdoutIno)
+}
+
+// killWithPreReapAnchors collects live members of pgid outside g.mu, then
+// re-checks every pre-reap anchor under g.mu before signaling. Trying all
+// remaining anchors recovers cleanup when the anchor that satisfied the initial
+// check exits mid-scan while another pre-reap anchor still pins pgid.
+func (g *bashSessionGroupTracker) killWithPreReapAnchors(pgid int) bool {
+	targets := openGroupTargetsFn(pgid, 0)
+	defer closeGroupAnchors(targets)
+
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return true
+	}
+	anchored := false
 	for _, a := range g.anchors {
 		if isAnchorInGroup(a.pid, a.fd, pgid) {
-			anchorPID, anchorFD = a.pid, a.fd
-			break
+			anchored = true
+			_ = unix.PidfdSendSignal(a.fd, syscall.SIGKILL, nil, 0)
 		}
 	}
-	freshAnchor := false
-	if anchorPID <= 0 && g.stdoutIno != 0 {
-		anchorPID, anchorFD = g.findStdoutPipeAnchor(pgid)
-		freshAnchor = anchorPID > 0
+	g.mu.Unlock()
+	if !anchored {
+		return false
 	}
+
+	for _, t := range targets {
+		_ = unix.PidfdSendSignal(t.fd, syscall.SIGKILL, nil, 0)
+	}
+	return true
+}
+
+func (g *bashSessionGroupTracker) killWithStdoutPipeAnchor(pgid int, stdoutIno uint64) {
+	anchorPID, anchorFD := findStdoutPipeAnchor(pgid, stdoutIno)
 	if anchorPID <= 0 {
 		return
 	}
-	if freshAnchor {
-		defer func() { _ = unix.Close(anchorFD) }()
-	}
+	defer func() { _ = unix.Close(anchorFD) }()
 
-	targets := openGroupTargets(pgid, anchorPID)
-	defer func() {
-		for _, t := range targets {
-			_ = unix.Close(t.fd)
-		}
-	}()
+	targets := openGroupTargetsFn(pgid, anchorPID)
+	defer closeGroupAnchors(targets)
 
 	// Re-verify the anchor after opening every target: the anchor pinned the
 	// numeric PGID across the scan, so each target pidfd belongs to the
 	// original process group and never to a recycled PGID.
-	if !isAnchorInGroup(anchorPID, anchorFD, pgid) {
+	anchorAlive := isAnchorInGroup(anchorPID, anchorFD, pgid)
+
+	// Confirm the tracker has not been closed yet (which precedes closing
+	// stdoutR, proving stdoutIno could not have been recycled during the scan),
+	// and also signal any pre-reap anchors that remain alive in pgid.
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return
+	}
+	preReapAlive := false
+	for _, a := range g.anchors {
+		if isAnchorInGroup(a.pid, a.fd, pgid) {
+			preReapAlive = true
+			_ = unix.PidfdSendSignal(a.fd, syscall.SIGKILL, nil, 0)
+		}
+	}
+	g.mu.Unlock()
+
+	if !anchorAlive && !preReapAlive {
 		return
 	}
 
-	_ = unix.PidfdSendSignal(anchorFD, syscall.SIGKILL, nil, 0)
+	if anchorAlive {
+		_ = unix.PidfdSendSignal(anchorFD, syscall.SIGKILL, nil, 0)
+	}
 	for _, t := range targets {
 		_ = unix.PidfdSendSignal(t.fd, syscall.SIGKILL, nil, 0)
-	}
-	for _, a := range g.anchors {
-		if a.pid == anchorPID && a.fd == anchorFD {
-			continue
-		}
-		if isAnchorInGroup(a.pid, a.fd, pgid) {
-			_ = unix.PidfdSendSignal(a.fd, syscall.SIGKILL, nil, 0)
-		}
 	}
 }
 
 // findStdoutPipeAnchor finds a live process in pgid that still holds the run's
 // stdout pipe write end. Such a member keeps the numeric PGID reserved even
 // after every process observed at pre-reap time has exited.
-func (g *bashSessionGroupTracker) findStdoutPipeAnchor(pgid int) (int, int) {
+//
+// This fallback covers surviving same-group descendants that keep stdout open;
+// a member that both calls setsid (leaving pgid) and redirects stdout is
+// intentionally left alive because it is outside the group and can no longer
+// block the read, rather than expecting numeric-group-kill coverage.
+func findStdoutPipeAnchor(pgid int, stdoutIno uint64) (int, int) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return 0, -1
 	}
 	selfPID := os.Getpid()
-	want := fmt.Sprintf("pipe:[%d]", g.stdoutIno)
+	want := fmt.Sprintf("pipe:[%d]", stdoutIno)
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
