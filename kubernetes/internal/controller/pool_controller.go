@@ -643,6 +643,18 @@ func shouldReconcilePoolUpdate(e event.UpdateEvent) bool {
 		e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration()
 }
 
+// A repair should wake a Pool in retry backoff without requeuing on the
+// allocator's own writes. Match the allocator's typed decoding and empty values.
+func allocationAnnotationRepaired[T any](before, after string) bool {
+	if before == "" || before == after {
+		return false
+	}
+	if stdjson.Unmarshal([]byte(before), new(T)) == nil {
+		return false
+	}
+	return after == "" || stdjson.Unmarshal([]byte(after), new(T)) == nil
+}
+
 // shouldReconcilePoolForBatchSandboxUpdate filters updates that affect pool allocation.
 func shouldReconcilePoolForBatchSandboxUpdate(e event.UpdateEvent) bool {
 	oldObj, okOld := e.ObjectOld.(*sandboxv1alpha1.BatchSandbox)
@@ -653,9 +665,10 @@ func shouldReconcilePoolForBatchSandboxUpdate(e event.UpdateEvent) bool {
 	if newObj.Spec.PoolRef == "" {
 		return false
 	}
-	oldVal := oldObj.Annotations[annoAllocReleaseKey]
-	newVal := newObj.Annotations[annoAllocReleaseKey]
-	if oldVal != newVal {
+	before, after := oldObj.Annotations, newObj.Annotations
+	if before[annoAllocReleaseKey] != after[annoAllocReleaseKey] ||
+		allocationAnnotationRepaired[sandboxAllocation](before[annoAllocStatusKey], after[annoAllocStatusKey]) ||
+		allocationAnnotationRepaired[allocationReleased](before[annoAllocReleasedKey], after[annoAllocReleasedKey]) {
 		return true
 	}
 	// Trigger reconcile when PoolRef changes, e.g. auto-assign resolves "*" to a concrete Pool.
