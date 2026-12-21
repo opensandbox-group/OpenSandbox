@@ -2166,7 +2166,10 @@ components:
 
             The `agent-sandbox` provider reports `Failed` with reason `InvalidConfiguration`
             when Kubernetes rejects a child resource for the current generation.
-            This can happen before a Pod exists.
+            This can happen before a Pod exists. If the controller omits
+            `observedGeneration` from the Ready condition, the provider cannot confirm
+            that the rejection applies to the current configuration and keeps the
+            sandbox `Pending` for this condition.
 
             When a BatchSandbox is `Failed`, `reason` is the controller's active
             `PodFailed` condition reason, passed through unchanged. Examples include

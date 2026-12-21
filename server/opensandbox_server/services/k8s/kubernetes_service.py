@@ -608,6 +608,8 @@ class KubernetesSandboxService(
                     if isinstance(self.workload_provider, AgentSandboxProvider) and last_workload:
                         # A delayed LIST can follow a newer direct GET. The older
                         # object's Ready condition may match its own generation.
+                        # LIST preserves the UID. A name can be reused, so only
+                        # compare generations when both UIDs identify the same object.
                         previous = last_workload.get("metadata") or {}
                         current = workload.get("metadata") or {}
                         previous_generation = previous.get("generation")

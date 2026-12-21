@@ -107,8 +107,9 @@ snapshot_service.start_background_sync()
         500: {
             "model": ErrorResponse,
             "description": (
-                "Server error. With the agent-sandbox provider, KUBERNETES::INVALID_CONFIGURATION "
-                "means the sandbox configuration must be corrected before retrying."
+                "Server error. With the `agent-sandbox` provider, `KUBERNETES::INVALID_CONFIGURATION` "
+                "means Kubernetes rejected a child resource for the current sandbox configuration. "
+                "Correct the resource settings or workload template before retrying."
             ),
         },
         503: {"model": ErrorResponse, "description": "Runtime backend or required affinity host is temporarily unavailable"},

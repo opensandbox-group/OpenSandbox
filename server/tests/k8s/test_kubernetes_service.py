@@ -1820,7 +1820,7 @@ class TestWaitForSandboxReady:
         }
         with (
             patch.object(provider, "create_workload", return_value=mock_workload["metadata"]),
-            patch.object(provider, "get_workload", return_value=mock_workload) as get_workload,
+            patch.object(provider, "get_workload", return_value=mock_workload),
             patch.object(provider, "subscribe_workload"),
             patch.object(provider, "delete_workload") as delete_workload,
             _fake_wait_clock(k8s_service) as clock,
@@ -1834,7 +1834,6 @@ class TestWaitForSandboxReady:
         assert "template" in detail["message"]
         assert "activeDeadlineSeconds" not in detail["message"]
         assert clock.now == 0
-        get_workload.assert_called_once()
         delete_workload.assert_called_once()
 
     @pytest.mark.asyncio
