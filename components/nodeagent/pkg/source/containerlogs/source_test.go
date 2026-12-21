@@ -2934,7 +2934,7 @@ func TestUnobservedCreateDeleteEventPersistsCoverageGap(t *testing.T) {
 	}
 }
 
-func TestCoveredCompressedWatchRemovalUsesUncompressedCheckpoint(t *testing.T) {
+func TestCoveredCompressionWatchEventsDoNotCreateGaps(t *testing.T) {
 	db, err := state.Open(t.TempDir(), "target", 1<<20)
 	if err != nil {
 		t.Fatal(err)
@@ -2956,9 +2956,14 @@ func TestCoveredCompressedWatchRemovalUsesUncompressedCheckpoint(t *testing.T) {
 	log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
 	source := newTestSource(t, sourceConfig{ReconcileInterval: time.Hour}, &fakeView{changes: make(chan struct{}, 1)}, db, log, nil)
 	source.streams[ref] = runtimeFromState(source.cfg, resource, persisted)
-	compressed := uncompressed + ".gz"
-	for _, op := range []fsnotify.Op{fsnotify.Remove, fsnotify.Rename} {
-		if err := source.recordUnobservedWatchEvent(fsnotify.Event{Name: compressed, Op: op}); err != nil {
+	// Kubelet renames the temporary file on success and removes it on failure.
+	for _, event := range []fsnotify.Event{
+		{Name: uncompressed + ".tmp", Op: fsnotify.Rename},
+		{Name: uncompressed + ".tmp", Op: fsnotify.Remove},
+		{Name: uncompressed + ".gz", Op: fsnotify.Remove},
+		{Name: uncompressed + ".gz", Op: fsnotify.Rename},
+	} {
+		if err := source.recordUnobservedWatchEvent(event); err != nil {
 			t.Fatal(err)
 		}
 	}
