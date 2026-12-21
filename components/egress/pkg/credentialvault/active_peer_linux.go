@@ -22,23 +22,35 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func activeSocketPID(conn net.Conn) int {
+type activeSocketPeer struct {
+	pid   int
+	uid   uint32
+	gid   uint32
+	known bool
+}
+
+func readActiveSocketPeer(conn net.Conn) activeSocketPeer {
 	socket, ok := conn.(*net.UnixConn)
 	if !ok {
-		return 0
+		return activeSocketPeer{}
 	}
 	raw, err := socket.SyscallConn()
 	if err != nil {
-		return 0
+		return activeSocketPeer{}
 	}
-	pid := 0
+	var peer activeSocketPeer
 	if err := raw.Control(func(fd uintptr) {
 		creds, err := unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
 		if err == nil {
-			pid = int(creds.Pid)
+			peer = activeSocketPeer{
+				pid:   int(creds.Pid),
+				uid:   creds.Uid,
+				gid:   creds.Gid,
+				known: true,
+			}
 		}
 	}); err != nil {
-		return 0
+		return activeSocketPeer{}
 	}
-	return pid
+	return peer
 }

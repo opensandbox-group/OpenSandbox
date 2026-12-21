@@ -27,9 +27,10 @@ import (
 )
 
 type httpProxy struct {
-	responseObservers []func(*http.Response)
-	errorObserver     func(error)
-	transport         http.RoundTripper
+	responseObservers  []func(*http.Response)
+	errorObserver      func(error)
+	transport          http.RoundTripper
+	interceptDialRetry func(*http.Request, error) bool
 }
 
 func (hp *httpProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -66,6 +67,9 @@ func (hp *httpProxy) newReverseProxy(targetURL *url.URL) *httputil.ReverseProxy 
 	}
 	// Avoid writing an error body into an already-streaming response.
 	proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, err error) {
+		if req.Context().Err() == nil && hp.interceptDialRetry != nil && hp.interceptDialRetry(req, err) {
+			return
+		}
 		Logger.With(
 			slogger.Field{Key: "error", Value: fmt.Sprintf("%v", err)},
 			slogger.Field{Key: "uri", Value: req.RequestURI},

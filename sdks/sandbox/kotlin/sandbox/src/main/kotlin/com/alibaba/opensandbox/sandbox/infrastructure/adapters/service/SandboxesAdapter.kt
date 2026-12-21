@@ -31,6 +31,7 @@ import com.alibaba.opensandbox.sandbox.api.infrastructure.Success
 import com.alibaba.opensandbox.sandbox.api.models.CreateSandboxRequest
 import com.alibaba.opensandbox.sandbox.api.models.CreateSandboxResponse
 import com.alibaba.opensandbox.sandbox.api.models.Endpoint
+import com.alibaba.opensandbox.sandbox.api.models.ResumeSandboxRequest
 import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CreateTemplateRequest
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialProxyConfig
@@ -586,11 +587,26 @@ internal class SandboxesAdapter(
         }
     }
 
-    override fun resumeSandbox(sandboxId: String) {
+    override fun resumeSandbox(sandboxId: String) = sendResume(sandboxId, null)
+
+    override fun resumeSandbox(
+        sandboxId: String,
+        timeout: Duration,
+    ) {
+        if (timeout.seconds <= 0 || timeout.nano != 0) {
+            throw InvalidArgumentException(message = "Resume lifetime must be a positive whole number of seconds")
+        }
+        sendResume(sandboxId, ResumeSandboxRequest(timeout = timeout.seconds))
+    }
+
+    private fun sendResume(
+        sandboxId: String,
+        request: ResumeSandboxRequest?,
+    ) {
         logger.info("Resuming sandbox: {}", sandboxId)
 
         try {
-            api.sandboxesSandboxIdResumePost(sandboxId)
+            api.sandboxesSandboxIdResumePost(sandboxId, request)
             logger.info("Initiated resume for sandbox: {}", sandboxId)
         } catch (e: Exception) {
             logger.error("Failed initiate resume sandbox: {}", sandboxId, e)

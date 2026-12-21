@@ -13,6 +13,8 @@
 
 It uses the OpenSandbox Python SDK under the hood and is intended to be the shortest path from a terminal to a working sandbox workflow.
 
+For Fast Sandbox, `osb sandbox resume <sandbox-id> --timeout 1h` sets a new lifetime. Use `--resume-timeout` separately to limit the readiness wait.
+
 ## Install
 
 Choose one:
@@ -255,8 +257,11 @@ osb sandbox list -o json
 osb sandbox list --state running --state paused
 osb sandbox get <sandbox-id> -o json
 osb sandbox metrics <sandbox-id>
+osb sandbox metrics <sandbox-id> -o raw
 osb sandbox metrics <sandbox-id> --watch -o raw
 ```
+
+With `-o raw`, a snapshot and each `--watch` sample print the same one-line CPU/memory summary. Use `-o json` for every metrics field.
 
 ### Pause a sandbox
 

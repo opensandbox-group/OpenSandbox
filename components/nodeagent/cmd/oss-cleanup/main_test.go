@@ -150,6 +150,40 @@ func TestValidateMarkerIdentityMatchesObjectFamily(t *testing.T) {
 	}
 }
 
+func TestValidateVMConsoleMarkerIdentity(t *testing.T) {
+	vmFamily := "logs/prod/_streams/vm-console/ns/sb/vm-uid-1"
+	vmStreamRef := api.SourceNameVMConsole + "/vm-uid-1"
+	vmResource := api.Resource{SandboxID: "sb", ClusterName: "prod", Namespace: "ns", NodeName: "node"}
+	vmReq := api.FinalizeRequest{
+		FinalizeID:        identity.FinalizeID(vmStreamRef, 1, "target"),
+		TargetID:          "target",
+		StreamRef:         api.StreamRef{ID: vmStreamRef, Kind: api.RecordKindVMConsole},
+		Revision:          1,
+		CoverageStartedAt: time.Date(2026, 7, 23, 9, 58, 0, 0, time.UTC),
+		Resource:          vmResource,
+		FinalizedAt:       time.Date(2026, 7, 23, 10, 0, 0, 0, time.UTC),
+	}
+	vmMarker := marker.New(vmReq, nil)
+	vmKey := objectlayout.MarkerKey(vmFamily, "console", 1)
+	if err := validateMarkerIdentity(vmMarker, vmKey, "target", vmFamily, "console", 1); err != nil {
+		t.Fatalf("valid VM console marker rejected: %v", err)
+	}
+	if err := validateMarkerIdentity(vmMarker, objectlayout.MarkerKey(vmFamily, "other", 1), "target", vmFamily, "other", 1); err == nil {
+		t.Fatal("VM console marker with non-console stem unexpectedly matched")
+	}
+	for _, family := range []string{
+		"prod/ns/sb/vm-uid-1",
+		"prod/_streams/syscalls/ns/sb/vm-uid-1",
+		"prod/_streams/vm-console/ns/sb/other",
+		"other/_streams/vm-console/ns/sb/vm-uid-1",
+	} {
+		key := objectlayout.MarkerKey(family, "console", 1)
+		if err := validateMarkerIdentity(vmMarker, key, "target", family, "console", 1); err == nil {
+			t.Fatalf("VM console marker unexpectedly matched %q", family)
+		}
+	}
+}
+
 func TestValidateCumulativeMarkers(t *testing.T) {
 	resource := api.Resource{SandboxID: "sb", ClusterName: "prod", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}
 	request := api.FinalizeRequest{FinalizeID: "f1", TargetID: "target", StreamRef: api.StreamRef{ID: "stream"}, Revision: 1, CoverageStartedAt: time.Date(2026, 7, 23, 9, 58, 0, 0, time.UTC), Resource: resource, FinalizedAt: time.Date(2026, 7, 23, 10, 0, 0, 0, time.UTC)}

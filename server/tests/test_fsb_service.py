@@ -1168,9 +1168,9 @@ def test_upstream_proxy_config_rejects_network_policy_mutation(persisted_fsb):
         upstream_proxy=EgressUpstreamProxyConfig(url="http://proxy.local:3128"),
     )
 
-    response = client.put(
+    response = client.patch(
         f"/v1/sandboxes/{sandbox_id}/networkpolicy",
-        json={"defaultAction": "deny", "egress": []},
+        json=[{"action": "deny", "target": "a.com"}],
     )
 
     assert response.status_code == 400
@@ -1211,7 +1211,7 @@ def test_create_without_network_policy_still_registers_egress_binding(persisted_
     assert json.loads(bindings[0]["input"]) == {"defaultAction": "allow", "egress": []}
 
     policy = {"defaultAction": "allow", "egress": [{"action": "allow", "target": "a.com"}]}
-    response = client.put(url, json=policy)
+    response = client.patch(url, json=[{"action": "allow", "target": "a.com"}])
     assert response.status_code == 200
     assert response.json()["policy"] == policy
     assert client.get(url).json()["policy"] == policy
@@ -1244,11 +1244,13 @@ def test_upstream_proxy_config_allows_create_without_network_policy(http_fsb):
     assert fake.last_create is not None
 
 
-def test_http_policy_replace_relays_and_leaves_bindings_untouched(persisted_fsb):
+def test_http_policy_patch_relays_and_leaves_bindings_untouched(persisted_fsb):
     """Runtime policy changes ride the handler relay: the CRD binding input is
-    the create-time bootstrap only, and a relay PUT never rewrites it."""
+    the create-time bootstrap only, and a relay PATCH never rewrites it. Full
+    policy replacement via PUT is not exposed."""
     client, fake, _, sandbox_id = persisted_fsb
     url = f"/v1/sandboxes/{sandbox_id}/networkpolicy"
+    assert client.put(url, json={"defaultAction": "allow", "egress": []}).status_code == 405
     # The create-time egress binding seeds the record (a no-op
     # default-allow for a create without networkPolicy).
     assert client.get(url).json()["policy"] == {"defaultAction": "allow", "egress": []}
@@ -1259,8 +1261,8 @@ def test_http_policy_replace_relays_and_leaves_bindings_untouched(persisted_fsb)
     cr = fake.crs[("ns-1", sandbox_id)]
     cr["spec"]["actionBindings"] = bindings_before
 
-    policy = {"defaultAction": "allow", "egress": []}
-    response = client.put(url, json=policy)
+    policy = {"defaultAction": "allow", "egress": [{"action": "allow", "target": "a.com"}]}
+    response = client.patch(url, json=[{"action": "allow", "target": "a.com"}])
     assert response.status_code == 200
     assert response.json()["policy"] == policy
     assert client.get(url).json()["policy"] == policy
@@ -1278,13 +1280,10 @@ def test_http_policy_replace_relays_and_leaves_bindings_untouched(persisted_fsb)
 def test_http_policy_patch_and_delete_match_sidecar_semantics(persisted_fsb):
     client, fake, _, sandbox_id = persisted_fsb
     url = f"/v1/sandboxes/{sandbox_id}/networkpolicy"
-    client.put(url, json={
-        "defaultAction": "allow",
-        "egress": [
-            {"action": "deny", "target": "a.com"},
-            {"action": "allow", "target": "b.com"},
-        ],
-    })
+    client.patch(url, json=[
+        {"action": "deny", "target": "a.com"},
+        {"action": "allow", "target": "b.com"},
+    ])
 
     # PATCH: single-hop fast path replaces same-target in place, first-wins,
     # others kept, defaultAction preserved (no prior GET round-trip).
@@ -1366,16 +1365,17 @@ def test_http_policy_patch_and_delete_match_sidecar_semantics(persisted_fsb):
 def test_policy_rejects_invalid_input_and_other_tenant(persisted_fsb):
     client, fake, _, sandbox_id = persisted_fsb
     url = f"/v1/sandboxes/{sandbox_id}/networkpolicy"
-    # defaultAction is validated by the fsb service (400); a blank target is
-    # now rejected earlier by the NetworkRule schema (422).
-    assert client.put(url, json={"defaultAction": "invalid"}).status_code == 400
-    assert client.put(url, json={"egress": [{"action": "allow", "target": " "}]}).status_code == 422
+    assert client.put(url, json={"defaultAction": "allow"}).status_code == 405
+    # rule action is validated by the fsb service (400); a blank target is
+    # rejected earlier by the NetworkRule schema (422).
+    assert client.patch(url, json=[{"action": "invalid", "target": "a.com"}]).status_code == 400
+    assert client.patch(url, json=[{"action": "allow", "target": " "}]).status_code == 422
     assert fake.last_update is None
     previous = get_current_tenant()
     try:
         set_current_tenant(TenantEntry(name="empty", namespace="empty"))
         assert client.get(url).status_code == 404
-        assert client.put(url, json={"defaultAction": "allow"}).status_code == 404
+        assert client.patch(url, json=[{"action": "deny", "target": "a.com"}]).status_code == 404
         assert fake.last_update is None
     finally:
         set_current_tenant(previous)
@@ -1416,10 +1416,8 @@ def test_http_create_port_scopes_roundtrip_through_egress_binding(http_fsb):
 
 
 @pytest.mark.parametrize("default_action", ["allow", "deny"])
-def test_policy_supports_port_scoped_rules(persisted_fsb, default_action):
-    client, fake, _, sandbox_id = persisted_fsb
-    url = f"/v1/sandboxes/{sandbox_id}/networkpolicy"
-    bindings_before = deepcopy(fake.crs[("ns-1", sandbox_id)]["spec"]["actionBindings"])
+def test_policy_supports_port_scoped_rules(http_fsb, default_action):
+    client, fake, _ = http_fsb
     policy = {
         "defaultAction": default_action,
         "egress": [
@@ -1433,13 +1431,23 @@ def test_policy_supports_port_scoped_rules(persisted_fsb, default_action):
             {"action": "deny", "target": "Example.COM"},
         ],
     }
+    created = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+            "networkPolicy": policy,
+        },
+    )
+    assert created.status_code == 202
+    sandbox_id = created.json()["id"]
+    url = f"/v1/sandboxes/{sandbox_id}/networkpolicy"
+    bindings_before = deepcopy(fake.crs[("ns-1", sandbox_id)]["spec"]["actionBindings"])
     expected = deepcopy(policy)
     expected["egress"][0]["target"] = ""
-    replaced = client.put(url, json=policy)
-    assert replaced.status_code == 200
-    assert replaced.json()["policy"] == expected
-    assert json.loads(fake.last_relay.payload) == {"policy": expected}
-    assert client.get(url).json() == replaced.json()
+    assert client.get(url).json()["policy"] == expected
 
     # Same sorted ports replace one scope; neither portless nor other port
     # sets are evicted. The first incoming rule wins, retaining its port order.
@@ -1459,7 +1467,7 @@ def test_policy_supports_port_scoped_rules(persisted_fsb, default_action):
     assert patched.status_code == 200
     assert patched.json()["policy"] == expected
     assert fake.last_relay.method == "PATCH"
-    assert fake.policy_records[sandbox_id] == {"revision": 3, "policy": expected}
+    assert fake.policy_records[sandbox_id] == {"revision": 2, "policy": expected}
     assert client.get(url).json() == patched.json()
 
     # A missing target does not implicitly remove port-only rules.
@@ -1481,7 +1489,7 @@ def test_policy_supports_port_scoped_rules(persisted_fsb, default_action):
     assert fake.crs[("ns-1", sandbox_id)]["spec"]["actionBindings"] == bindings_before
 
 
-@pytest.mark.parametrize("method", ["CREATE", "PUT", "PATCH"])
+@pytest.mark.parametrize("method", ["CREATE", "PATCH"])
 @pytest.mark.parametrize(
     "rule",
     [
@@ -1512,7 +1520,7 @@ def test_policy_invalid_ports_rejected_before_write(persisted_fsb, method, rule)
             },
         )
     else:
-        response = client.request(method, url, json=[rule] if method == "PATCH" else {"egress": [rule]})
+        response = client.patch(url, json=[rule])
 
     assert response.status_code == 422
     assert fake.last_create is create_before
@@ -1533,8 +1541,8 @@ def test_legacy_policy_route_preserves_body_for_existing_proxy(http_fsb, monkeyp
 
     monkeypatch.setattr(network_policy, "_proxy_http_request", proxy)
     assert client.get("/v1/sandboxes/legacy-id/networkpolicy").json() == {"status": "ok"}
-    policy = {"defaultAction": "allow", "egress": []}
-    assert client.put("/v1/sandboxes/legacy-id/networkpolicy", json=policy).json() == policy
+    rules = [{"action": "allow", "target": "example.com"}]
+    assert client.patch("/v1/sandboxes/legacy-id/networkpolicy", json=rules).json() == rules
 
 
 @pytest.mark.parametrize(
@@ -1770,6 +1778,36 @@ def test_http_pause_and_resume_use_uid_fences_and_return_accepted(http_fsb):
     assert fake.pause_requests[0].sandbox.namespaced_name.name == sandbox_id
     assert fake.pause_requests[0].request_id != ""
     assert fake.resume_requests[0].sandbox.expected_uid == f"uid-{sandbox_id}"
+    assert not fake.resume_requests[0].HasField("expires_at_unix_seconds")
+
+
+def test_http_resume_null_timeout_preserves_fastpath_default(http_fsb):
+    client, fake, _ = http_fsb
+    sandbox_id = _create_fsb_sandbox(client)
+    assert client.post(f"/v1/sandboxes/{sandbox_id}/pause").status_code == 202
+    assert client.post(f"/v1/sandboxes/{sandbox_id}/resume", json={"timeout": None}).status_code == 202
+    assert not fake.resume_requests[0].HasField("expires_at_unix_seconds")
+
+
+@pytest.mark.parametrize("timeout", [1, 3600, 86400])
+def test_http_resume_sets_fastpath_deadline(http_fsb, timeout):
+    client, fake, _ = http_fsb
+    sandbox_id = _create_fsb_sandbox(client)
+    assert client.post(f"/v1/sandboxes/{sandbox_id}/pause").status_code == 202
+    before = datetime.now(timezone.utc).timestamp()
+    response = client.post(f"/v1/sandboxes/{sandbox_id}/resume", json={"timeout": timeout})
+    after = datetime.now(timezone.utc).timestamp()
+    assert response.status_code == 202
+    assert len(fake.resume_requests) == 1
+    assert before + timeout <= fake.resume_requests[0].expires_at_unix_seconds <= after + timeout + 1
+
+
+def test_http_resume_rejects_unrepresentable_deadline_before_rpc(http_fsb):
+    client, fake, _ = http_fsb
+    sandbox_id = _create_fsb_sandbox(client)
+    response = client.post(f"/v1/sandboxes/{sandbox_id}/resume", json={"timeout": 2**63 - 1})
+    assert response.status_code == 400
+    assert not fake.resume_requests
 
 
 def test_http_pause_maps_precondition_to_conflict_and_missing_to_not_found(http_fsb):
@@ -2279,6 +2317,10 @@ def test_composite_routes_only_fsb_prefix(sandbox_id, is_fsb):
     assert service.get_sandbox(sandbox_id) is expected.get_sandbox.return_value
     expected.get_sandbox.assert_called_once_with(sandbox_id)
     other.get_sandbox.assert_not_called()
+
+    service.resume_sandbox_with_timeout(sandbox_id, 120)
+    expected.resume_sandbox_with_timeout.assert_called_once_with(sandbox_id, 120)
+    other.resume_sandbox_with_timeout.assert_not_called()
 
 
 def test_fsb_list_excludes_old_prefix(persisted_fsb):

@@ -45,6 +45,7 @@ from opensandbox_server.api.schema import (
     PaginationRequest,
     Sandbox,
     SandboxFilter,
+    SandboxLifecycle,
 )
 from opensandbox_server.services.constants import (
     ALLOWED_EGRESS_ENV_VARS,
@@ -56,6 +57,7 @@ from opensandbox_server.services.constants import (
     OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_EXTRA_CA,
     OPENSANDBOX_EGRESS_UPSTREAM_PROXY,
     OPENSANDBOX_EGRESS_UPSTREAM_PROXY_AUTH,
+    OPENSANDBOX_LIFECYCLE,
     OPEN_SANDBOX_INGRESS_HEADER,
 )
 from opensandbox_server.config import (
@@ -363,6 +365,17 @@ def apply_execd_isolation_config(
     env[EXECD_ISOLATION_CONFIG_ENV] = config_path
 
 
+def apply_lifecycle_hooks(
+    env: dict[str, Optional[str]], lifecycle: Optional[SandboxLifecycle]
+) -> None:
+    # An empty payload would overwrite hooks persisted in the image or snapshot.
+    if lifecycle is None or not lifecycle.has_hooks:
+        return
+    env[OPENSANDBOX_LIFECYCLE] = lifecycle.model_dump_json(
+        include={"pre_start", "periodic"}, by_alias=True, exclude_none=True
+    )
+
+
 def _is_truthy(value: Optional[str]) -> bool:
     """Mirror the egress component's constants.IsTruthy."""
     return bool(value) and value.strip().lower() in {"1", "true", "yes", "y", "on"}
@@ -612,6 +625,7 @@ async def run_create_with_disconnect_rollback(
 __all__ = [
     "EXECD_ISOLATION_CONFIG_ENV",
     "apply_execd_isolation_config",
+    "apply_lifecycle_hooks",
     "await_shielded",
     "build_list_sandboxes_response",
     "build_pagination_info",

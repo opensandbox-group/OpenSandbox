@@ -18,7 +18,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/alibaba/opensandbox/egress/pkg/hostselector"
+	"github.com/alibaba/opensandbox/egress/pkg/policy/hostselector"
 	"github.com/stretchr/testify/require"
 )
 

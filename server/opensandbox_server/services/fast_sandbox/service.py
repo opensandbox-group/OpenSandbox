@@ -30,6 +30,7 @@ from functools import partial
 import inspect
 import json
 import logging
+import math
 from threading import Lock
 import time
 from typing import Any, Optional
@@ -44,7 +45,6 @@ from opensandbox_server.api.schema import (
     Endpoint,
     ListSandboxesRequest,
     ListSandboxesResponse,
-    NetworkPolicy,
     NetworkRule,
     PatchSandboxMetadataRequest,
     RenewSandboxExpirationRequest,
@@ -79,6 +79,10 @@ from opensandbox_server.services.fast_sandbox.create_mapping import (
     resolve_pool_ref,
 )
 from opensandbox_server.services.fast_sandbox.fastpath_client import (
+    ERROR_DOMAIN_FASTPATH,
+    REASON_VOLUME_CAPACITY_MISMATCH,
+    REASON_VOLUME_IN_USE,
+    REASON_VOLUME_NOT_FOUND,
     FastPathClient,
     FastPathConflict,
     FastPathError,
@@ -99,9 +103,6 @@ from opensandbox_server.services.fast_sandbox.cr_reader import (
     pool_not_found,
 )
 from opensandbox_server.services.fast_sandbox.cr_mapping import sandbox_from_cr
-from opensandbox_server.services.fast_sandbox.network_policy import (
-    normalized_policy,
-)
 from opensandbox_server.services.fast_sandbox import policy_relay
 from opensandbox_server.services.fast_sandbox import vault as vault_relay
 from opensandbox_server.services.templates.template_service import FastSandboxTemplateService
@@ -438,6 +439,8 @@ class FastSandboxService(SandboxService, ExtensionService):
                 is_resource_aware=self._pool_is_resource_aware(info),
                 resources=self._pool_resources_from_info(info),
                 action_handlers=(),
+                runtime=str(info.runtime or "").strip(),
+                volumes_enabled=False,
             )
         self._pool_rbac_gap_warned = False
         return pool
@@ -511,9 +514,8 @@ class FastSandboxService(SandboxService, ExtensionService):
                 )
             # OSEP-0026: pool mode is the forwarding gate for the template's
             # recorded machine shape.
-            pool_is_resource_aware = (
-                await self._pool_snapshot_async(namespace, pool_ref)
-            ).is_resource_aware
+            pool = await self._pool_snapshot_async(namespace, pool_ref)
+            pool_is_resource_aware = pool.is_resource_aware
             try:
                 create_request = map_template_create_request(
                     request,
@@ -525,12 +527,15 @@ class FastSandboxService(SandboxService, ExtensionService):
                     fastpath_resource_pool=self._k8s.fastpath_resource_pool,
                     template_machine=template_machine,
                     pool_is_resource_aware=pool_is_resource_aware,
+                    pool_runtime=pool.runtime,
+                    pool_volumes_enabled=pool.volumes_enabled,
+                    volume_default_size=self._app_config.storage.volume_default_size,
                 )
             except UnsupportedFieldError as exc:
                 raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
+                    status_code=exc.status_code,
                     detail={
-                        "code": SandboxErrorCodes.INVALID_PARAMETER,
+                        "code": exc.code,
                         "message": str(exc),
                     },
                 ) from exc
@@ -550,12 +555,15 @@ class FastSandboxService(SandboxService, ExtensionService):
                     pool_resources=pool.resources,
                     snapshot_limits=request.resolved_snapshot_limits,
                     pool_is_resource_aware=pool_is_resource_aware,
+                    pool_runtime=pool.runtime,
+                    pool_volumes_enabled=pool.volumes_enabled,
+                    volume_default_size=self._app_config.storage.volume_default_size,
                 )
             except UnsupportedFieldError as exc:
                 raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
+                    status_code=exc.status_code,
                     detail={
-                        "code": SandboxErrorCodes.INVALID_PARAMETER,
+                        "code": exc.code,
                         "message": str(exc),
                     },
                 ) from exc
@@ -890,14 +898,30 @@ class FastSandboxService(SandboxService, ExtensionService):
             self._cr_reader.invalidate(namespace)
 
     def resume_sandbox(self, sandbox_id: str) -> None:
+        self._resume_sandbox(sandbox_id, None)
+
+    def resume_sandbox_with_timeout(self, sandbox_id: str, timeout: int) -> None:
+        self._resume_sandbox(sandbox_id, timeout)
+
+    def _resume_sandbox(self, sandbox_id: str, timeout: int | None) -> None:
         """Persist the resume intent; fast-sandbox restores the checkpoint
         (possibly on another Fastlet) and routes must be re-resolved."""
         metadata = self._get_cr(sandbox_id)["metadata"]
         namespace = metadata["namespace"]
+        deadline = None
+        if timeout is not None:
+            # Round up to whole seconds so a one-second lifetime stays in the future.
+            deadline = math.ceil(time.time()) + timeout
+            if deadline > 253_402_300_799:  # Last representable RFC 3339 second.
+                raise HTTPException(
+                    status_code=400,
+                    detail={"code": SandboxErrorCodes.INVALID_PARAMETER, "message": "Resume timeout is too large."},
+                )
         try:
             self._fastpath.resume_sandbox(
                 namespace,
                 sandbox_id,
+                expires_at_unix_seconds=deadline,
                 expected_uid=metadata["uid"],
                 request_id=get_request_id() or "",
             )
@@ -1080,10 +1104,6 @@ class FastSandboxService(SandboxService, ExtensionService):
         """Read recorded user policy; egress applies operator overlays separately."""
         return policy_relay.relay_get(self, sandbox_id)
 
-    def replace_network_policy(self, sandbox_id: str, policy: NetworkPolicy) -> dict:
-        self._reject_network_policy_with_upstream_proxy()
-        return policy_relay.relay_put(self, sandbox_id, normalized_policy(policy))
-
     def patch_network_policy(self, sandbox_id: str, rules: list[NetworkRule]) -> dict:
         """Merge rules into the recorded policy (sidecar PATCH semantics)."""
         self._reject_network_policy_with_upstream_proxy()
@@ -1114,7 +1134,7 @@ class FastSandboxService(SandboxService, ExtensionService):
 
     def _reject_network_policy_with_upstream_proxy(self) -> None:
         """The shared-Fastlet egress cannot chain through an upstream proxy, so
-        networkPolicy create/replace/patch is refused while it is configured.
+        networkPolicy create/patch is refused while it is configured.
         Deleting rules stays available so operators can still tear down a
         policy on existing sandboxes."""
         egress = self._app_config.egress
@@ -1145,6 +1165,31 @@ class FastSandboxService(SandboxService, ExtensionService):
 
     def _fastpath_http_error(self, exc: FastPathError) -> HTTPException:
         """Map a typed FastPath error to the public HTTP contract."""
+        if exc.error_domain == ERROR_DOMAIN_FASTPATH:
+            if exc.error_reason == REASON_VOLUME_IN_USE:
+                return HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": SandboxErrorCodes.VOLUME_IN_USE,
+                        "message": exc.message or "Volume is currently in use.",
+                    },
+                )
+            if exc.error_reason == REASON_VOLUME_CAPACITY_MISMATCH:
+                return HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": SandboxErrorCodes.VOLUME_CAPACITY_MISMATCH,
+                        "message": exc.message or "Volume capacity mismatch.",
+                    },
+                )
+            if exc.error_reason == REASON_VOLUME_NOT_FOUND:
+                return HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={
+                        "code": SandboxErrorCodes.PVC_VOLUME_NOT_FOUND,
+                        "message": exc.message or "Volume not found.",
+                    },
+                )
         if isinstance(exc, FastPathResourceExhausted):
             # Upstream may classify runtime admission/create failures (e.g.
             # Firecracker snapshot/KVM errors) as RESOURCE_EXHAUSTED; keep the

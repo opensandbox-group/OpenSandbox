@@ -271,3 +271,84 @@ def test_reader_leaves_a_stale_cache_for_the_live_api(pool_api, monkeypatch):
 
     assert reader.get(NAMESPACE, "default-pool").is_resource_aware is True
     assert _reads(pool_api) == 2
+
+
+def test_snapshot_projects_runtime_and_volumes_enabled():
+    pool = _pool_cr()
+    pool["spec"]["runtime"] = "firecracker"
+    pool["spec"]["fastletTemplate"] = {
+        "spec": {
+            "containers": [
+                {
+                    "name": "fastlet",
+                    "env": [
+                        {
+                            "name": "FAST_SANDBOX_VOLUME_MOUNT_PATH",
+                            "value": "/var/lib/fast-sandbox/volumes",
+                        }
+                    ],
+                }
+            ]
+        }
+    }
+    snapshot = PoolSnapshot.from_cr(pool)
+    assert snapshot.runtime == "firecracker"
+    assert snapshot.volumes_enabled is True
+
+
+@pytest.mark.parametrize(
+    "spec_extra,expected_runtime,expected_volumes",
+    [
+        ({"runtime": "container"}, "container", False),
+        (
+            {
+                "runtime": "firecracker",
+                "fastletTemplate": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "sidecar",
+                                "env": [
+                                    {
+                                        "name": "FAST_SANDBOX_VOLUME_MOUNT_PATH",
+                                        "value": "/var/lib/fast-sandbox/volumes",
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                },
+            },
+            "firecracker",
+            False,
+        ),
+        (
+            {
+                "runtime": "firecracker",
+                "fastletTemplate": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "fastlet",
+                                "env": [
+                                    {
+                                        "name": "FAST_SANDBOX_VOLUME_MOUNT_PATH",
+                                        "value": "   ",
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                },
+            },
+            "firecracker",
+            False,
+        ),
+    ],
+)
+def test_snapshot_volumes_capability_fails_closed(spec_extra, expected_runtime, expected_volumes):
+    pool = _pool_cr()
+    pool["spec"].update(spec_extra)
+    snapshot = PoolSnapshot.from_cr(pool)
+    assert snapshot.runtime == expected_runtime
+    assert snapshot.volumes_enabled is expected_volumes

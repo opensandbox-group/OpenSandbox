@@ -32,7 +32,7 @@
 #   1. Bootstrap: create WITHOUT a network policy; the sandbox registers
 #      default-allow (GET /networkpolicy reports mode=allow_all) and the
 #      guest reaches an allowed target.
-#   2. Deny rule #1 (PUT {defaultAction: allow, deny pypi.org}): the policy
+#   2. Deny rule #1 (PATCH [deny pypi.org] over default-allow): the policy
 #      converges to enforcing with the deny rule; in-guest traffic —
 #      pypi.org BLOCKED, example.com still reachable (default-allow intact).
 #   3. Snapshot: `osb snapshot create` returns Creating; a re-entry snapshot
@@ -52,7 +52,7 @@
 #      rule never entered the artifact set), example.com reachable.
 #   7. Deny rule #3 on the restored sandbox (PATCH deny github.com):
 #      enforced and traffic-blocked. The restored sandbox is deleted.
-#   8. Negative: PUT /networkpolicy on the DELETED sandbox id must be
+#   8. Negative: PATCH /networkpolicy on the DELETED sandbox id must be
 #      rejected with 404.
 #   9. Cleanup: every snapshot row is deleted (the server forwards per-row
 #      artifact deletion).
@@ -203,12 +203,12 @@ snapshot_verify() {
 		snapshot_traffic_reachable example.com
 	pass "policy-less source: default-allow bootstrap live (mode=allow_all, example.com reachable)"
 
-	# Deny rule #1 via full replace: default-allow + a single deny target —
+	# Deny rule #1 via PATCH over the default-allow bootstrap —
 	# a deny rule is only meaningful when the default is allow.
-	local put_body
-	put_body="$(jq -n '{defaultAction: "allow", egress: [{action: "deny", target: "pypi.org"}]}')"
-	server_api PUT "/sandboxes/$VERIFY_ID/networkpolicy" "$put_body" >/dev/null \
-		|| fail "PUT networkpolicy (deny pypi.org) failed for $VERIFY_ID"
+	local first_patch_body
+	first_patch_body='[{"action": "deny", "target": "pypi.org"}]'
+	server_api PATCH "/sandboxes/$VERIFY_ID/networkpolicy" "$first_patch_body" >/dev/null \
+		|| fail "PATCH networkpolicy (deny pypi.org) failed for $VERIFY_ID"
 	wait_for "deny pypi.org recorded and enforcing" 120 snapshot_policy_rule_is pypi.org deny
 	wait_for "guest blocked from pypi.org" 180 snapshot_traffic_blocked pypi.org
 	wait_for "guest still reaches example.com (default-allow intact)" 120 \
@@ -321,8 +321,8 @@ wait_for "snapshot artifact policy == dump-time rules (deny pypi.org only)" 60 \
 		|| log "verify cleanup: kill $restore_id failed"
 	wait_for "restored sandbox deleted" 120 verify_sandbox_gone
 	local neg_body neg_code
-	neg_body="$(jq -n '{defaultAction: "allow", egress: [{action: "deny", target: "example.com"}]}')"
-	neg_code="$(snapshot_api_status PUT "/sandboxes/$restore_id/networkpolicy" "$neg_body")"
+	neg_body='[{"action": "deny", "target": "example.com"}]'
+	neg_code="$(snapshot_api_status PATCH "/sandboxes/$restore_id/networkpolicy" "$neg_body")"
 	[[ "$neg_code" == "404" ]] \
 		|| fail "networkpolicy update on the deleted sandbox returned $neg_code, expected 404"
 	pass "policy update on the deleted sandbox rejected (404)"

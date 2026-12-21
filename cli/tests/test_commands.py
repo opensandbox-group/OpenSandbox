@@ -770,6 +770,60 @@ class TestSandboxCreate:
         assert kwargs["extensions"] == {"storage.id": "abc123"}
         assert kwargs["network_policy"].egress[0].target == "api.example.com"
 
+    def test_create_from_template_forwards_volumes_flag_and_file(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        mock_sb = MagicMock()
+        mock_sb.id = "sb-tpl-vol"
+        volumes_payload = [
+            {
+                "name": "ws",
+                "pvc": {"claimName": "ws-claim", "storage": "2Gi"},
+                "mountPath": "/workspace",
+            }
+        ]
+        volumes_path = tmp_path / "volumes.json"
+        volumes_path.write_text(json.dumps(volumes_payload))
+        mock_ctx = _build_mock_client_context(sandbox=mock_sb)
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch("opensandbox.sync.sandbox.SandboxSync.create_from_template", return_value=mock_sb) as mock_create:
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                [
+                    "sandbox", "create", "-o", "json",
+                    "--template", "tpl_abc",
+                    "--timeout", "30m",
+                    "--volumes-file", str(volumes_path),
+                ],
+                catch_exceptions=False,
+            )
+
+        assert result.exit_code == 0
+        mock_create.assert_called_once()
+        assert mock_create.call_args.kwargs["volumes"][0].pvc.claim_name == "ws-claim"
+
+        request_path = tmp_path / "template-volumes-request.json"
+        request_path.write_text(json.dumps({
+            "templateId": "tpl_abc",
+            "timeout": 1800,
+            "volumes": volumes_payload,
+        }))
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch("opensandbox.sync.sandbox.SandboxSync.create_from_template", return_value=mock_sb) as mock_create:
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                ["sandbox", "create", "-o", "json", "-f", str(request_path)],
+                catch_exceptions=False,
+            )
+
+        assert result.exit_code == 0
+        mock_create.assert_called_once()
+        assert mock_create.call_args.kwargs["volumes"][0].name == "ws"
+
     @pytest.mark.parametrize("flags", [["--image", "python:3.11"], ["--inherit-snapshot-resources"]])
     def test_create_from_file_rejects_payload_flags(
         self, runner: CliRunner, tmp_path: Path, flags: list[str]
@@ -1120,6 +1174,37 @@ class TestSnapshotCommands:
         filt = mock_mgr.list_snapshots.call_args.args[0]
         assert filt.sandbox_id == "sb-123"
 
+    def test_list_normalizes_state_filters_case_insensitively(self, runner: CliRunner) -> None:
+        mock_mgr = MagicMock()
+        mock_mgr.list_snapshots.return_value = PagedSnapshotInfos(
+            snapshot_infos=[],
+            pagination=PaginationInfo(
+                page=1, page_size=20, total_items=0, total_pages=0, has_next_page=False
+            ),
+        )
+
+        result = _invoke(
+            runner,
+            ["snapshot", "list", "-o", "json", "--state", "ready", "--state", "FAILED"],
+            manager=mock_mgr,
+        )
+
+        assert result.exit_code == 0
+        filt = mock_mgr.list_snapshots.call_args.args[0]
+        assert filt.states == ["Ready", "Failed"]
+
+    def test_list_rejects_unknown_state_filter(self, runner: CliRunner) -> None:
+        mock_mgr = MagicMock()
+        result = _invoke(
+            runner,
+            ["snapshot", "list", "--state", "redy"],
+            manager=mock_mgr,
+        )
+
+        assert result.exit_code != 0
+        assert "Invalid snapshot state 'redy'" in result.output
+        mock_mgr.list_snapshots.assert_not_called()
+
 
 class TestSandboxKill:
     def test_kill_multiple(self, runner: CliRunner) -> None:
@@ -1175,7 +1260,7 @@ class TestSandboxResume:
             mock_resolve.return_value = mock_ctx.resolved_config
             result = runner.invoke(
                 cli,
-                ["sandbox", "resume", "sb-123", "--skip-health-check", "--resume-timeout", "45s"],
+                ["sandbox", "resume", "sb-123", "--skip-health-check", "--resume-timeout", "45s", "--timeout", "1h"],
                 catch_exceptions=False,
             )
 
@@ -1185,6 +1270,7 @@ class TestSandboxResume:
             connection_config=mock_ctx.connection_config,
             skip_health_check=True,
             resume_timeout=timedelta(seconds=45),
+            timeout=timedelta(hours=1),
         )
         mock_sb.close.assert_called_once()
 
@@ -1217,6 +1303,29 @@ class TestSandboxMetrics:
         assert data["cpu_some_pressure_avg10"] == 0
         assert "mem_full_pressure_avg10" not in data
         assert data["io_full_pressure_avg10"] == 7.25
+
+    @pytest.mark.parametrize("fmt", ["raw", "table", None])
+    def test_metrics_snapshot_display(self, runner: CliRunner, fmt: str | None) -> None:
+        mock_sb = MagicMock()
+        mock_sb.get_metrics.return_value = SandboxMetrics(
+            cpu_count=2, cpu_used_percentage=12.5, memory_total_in_mib=1024,
+            memory_used_in_mib=256, timestamp=1710000000000,
+            cpu_nr_throttled=5, io_full_pressure_avg10=7.25,
+        )
+        args = ["sandbox", "metrics", "sb-1"]
+        if fmt:
+            args.extend(["-o", fmt])
+        result = _invoke(runner, args, sandbox=mock_sb)
+
+        assert result.exit_code == 0
+        assert result.stderr == ""
+        mock_sb.get_metrics.assert_called_once_with()
+        mock_sb.close.assert_called_once_with()
+        if fmt == "raw":
+            assert result.stdout == "[2024-03-09T16:00:00+00:00] cpu=12.50% cores=2 mem=256.00/1024.00MiB\n"
+        else:
+            assert "Sandbox Metrics" in result.stdout
+            assert "cpu_nr_throttled" in result.stdout
 
     @pytest.mark.parametrize("fmt", ["json", "yaml", "raw", "table"])
     def test_metrics_watch_streams_samples(self, runner: CliRunner, fmt: str) -> None:

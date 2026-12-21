@@ -28,7 +28,6 @@ from opensandbox_server.services.constants import (
     OPENSANDBOX_EGRESS_SANDBOX_ID,
     OPENSANDBOX_EGRESS_SANDBOX_NAMESPACE,
     OPENSANDBOX_EGRESS_TENANT_NAME,
-    OPENSANDBOX_LIFECYCLE,
     SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY,
     SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY,
     SANDBOX_ID_LABEL,
@@ -42,6 +41,7 @@ from opensandbox_server.services.egress_signing import (
 from opensandbox_server.services.helpers import (
     _is_truthy,
     apply_execd_isolation_config,
+    apply_lifecycle_hooks,
     is_egress_forward_mode,
     split_egress_env,
     scan_detection_egress_env,
@@ -125,15 +125,7 @@ def _build_create_workload_context(
         # sandbox. Routed access keeps working: the same value is published as
         # the X-EXECD-ACCESS-TOKEN endpoint header and forwarded by the proxy.
         sandbox_env[EXECD_ACCESS_TOKEN_ENV] = secure_access_token
-    if request.lifecycle is not None and request.lifecycle.has_hooks:
-        # Transport hooks only. idlePolicy/renewalPolicy are control-plane
-        # state; an empty payload would still overwrite hooks persisted in
-        # the image/snapshot, so policy-only lifecycles inject nothing.
-        sandbox_env[OPENSANDBOX_LIFECYCLE] = request.lifecycle.model_dump_json(
-            by_alias=True,
-            exclude_none=True,
-            exclude={"idle_policy", "renewal_policy"},
-        )
+    apply_lifecycle_hooks(sandbox_env, request.lifecycle)
 
     if credential_proxy_enabled and _is_truthy(
         egress_env.get(OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE)
