@@ -106,11 +106,7 @@ func (p *openKruiseAgentsProvider) ResolveEndpoint(_ context.Context, target End
 			return nil, ErrSandboxNotReady
 		}
 	}
-	podName, _, _ := unstructured.NestedString(sandbox.Object, "status", "podInfo", "name")
-	if podName == "" {
-		podName = sandbox.GetName()
-	}
-	item, exists, err := p.pods.GetStore().GetByKey(sandbox.GetNamespace() + "/" + podName)
+	item, exists, err := p.pods.GetStore().GetByKey(sandbox.GetNamespace() + "/" + sandbox.GetName())
 	if err != nil {
 		return nil, err
 	}

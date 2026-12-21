@@ -117,7 +117,6 @@ from opensandbox_server.services.validators import (
     ensure_volumes_valid,
 )
 from opensandbox_server.services.k8s.client import K8sClient
-from opensandbox_server.services.k8s.openkruise_agents_provider import OpenKruiseAgentsProvider
 from opensandbox_server.services.k8s.provider_factory import create_workload_provider
 from opensandbox_server.services.snapshot_restore import resolve_sandbox_image_from_request
 from opensandbox_server.tenants.context import (
@@ -1875,8 +1874,6 @@ class KubernetesSandboxService(
             labels = dict(getattr(workload.metadata, "labels", None) or {})
             name = workload.metadata.name
 
-        if isinstance(self.workload_provider, OpenKruiseAgentsProvider):
-            self.workload_provider.validate_metadata(patch)
         new_labels = self._apply_metadata_patch(labels, patch)
 
         # JSON merge patch (RFC 7396) on metadata.labels treats keys absent
@@ -1894,6 +1891,8 @@ class KubernetesSandboxService(
                 namespace=self._resolve_namespace(),
                 labels=label_patch,
             )
+        except HTTPException:
+            raise
         except Exception as e:
             if _is_not_found_error(e):
                 raise _build_sandbox_not_found_error(sandbox_id) from e

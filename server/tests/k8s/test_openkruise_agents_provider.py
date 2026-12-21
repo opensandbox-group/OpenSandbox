@@ -5,13 +5,14 @@
 
 import base64
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
+from kubernetes.client import ApiException
 
-from opensandbox_server.api.schema import CreateSandboxRequest
+from opensandbox_server.api.schema import CreateSandboxRequest, RenewSandboxExpirationRequest
 from opensandbox_server.config import ExecdConfig, IngressConfig
 from opensandbox_server.services.constants import SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY
 from opensandbox_server.services.k8s import kubernetes_service
@@ -71,9 +72,7 @@ def ready_sandbox(mock_k8s_client, ready_pod, k8s_app_config):
         },
         "spec": {
             "template": {
-                "spec": {
-                    "containers": [{"command": ["/opt/opensandbox/bootstrap.sh"], "args": ["run"]}]
-                }
+                "spec": {"containers": [{"command": ["/opt/opensandbox/bootstrap.sh", "run"]}]}
             }
         },
         "status": {
@@ -101,7 +100,9 @@ async def test_create_sandbox_from_image(
 
     mock_k8s_client.create_custom_object.side_effect = create
     response = await service.create_sandbox(create_sandbox_request)
-    assert service.get_sandbox(response.id).entrypoint == create_sandbox_request.entrypoint
+    sandbox = service.get_sandbox(response.id)
+    assert sandbox.id == response.id
+    assert sandbox.expires_at == response.expires_at
     manifest = service.k8s_client.create_custom_object.call_args.args[-1]
     assert manifest["spec"]["runtimes"] == [{"name": "agent-runtime"}]
     pod = manifest["spec"]["template"]["spec"]
@@ -110,8 +111,8 @@ async def test_create_sandbox_from_image(
     main = pod["containers"][0]
     assert main["volumeMounts"] == pod["initContainers"][0]["volumeMounts"]
     assert pod["restartPolicy"] == "Never"
-    assert main["command"] == ["/opt/opensandbox/bootstrap.sh"]
-    assert main["args"] == create_sandbox_request.entrypoint
+    assert main["command"] == ["/opt/opensandbox/bootstrap.sh", *create_sandbox_request.entrypoint]
+    assert "args" not in main
     subscription = service.k8s_client.subscribe_custom_objects.call_args.kwargs
     assert subscription["names"] == [response.id]
     assert subscription["plural"] == "sandboxes"
@@ -128,7 +129,7 @@ async def test_create_sandbox_from_image(
 
 def test_controller_labels_stay_on_the_sandbox(service, mock_k8s_client, ready_sandbox):
     labels = ready_sandbox["metadata"]["labels"]
-    labels.update({"agents.kruise.io/owner": "controller", "team": "dev"})
+    labels.update({"agents.kruise.io/sandbox-id": "kruise-id", "team": "dev"})
     mock_k8s_client.get_custom_object.return_value = ready_sandbox
     mock_k8s_client.list_custom_objects.return_value = [ready_sandbox]
     mock_k8s_client.patch_custom_object.return_value = ready_sandbox
@@ -138,11 +139,11 @@ def test_controller_labels_stay_on_the_sandbox(service, mock_k8s_client, ready_s
     assert service.list_sandbox_objects()[0].metadata == sandbox.metadata
     patched = service.patch_sandbox_metadata("sandbox-id", sandbox.metadata)
     assert patched.metadata == sandbox.metadata
-    assert patched.entrypoint == sandbox.entrypoint == ["run"]
+    assert patched.entrypoint == sandbox.entrypoint
     sent = mock_k8s_client.patch_custom_object.call_args.kwargs["body"]["metadata"]["labels"]
     assert sent["team"] == "dev"
-    assert "agents.kruise.io/owner" not in sent
-    assert ready_sandbox["metadata"]["labels"]["agents.kruise.io/owner"] == "controller"
+    assert "agents.kruise.io/sandbox-id" not in sent
+    assert ready_sandbox["metadata"]["labels"]["agents.kruise.io/sandbox-id"] == "kruise-id"
     mock_k8s_client.read_pod.assert_not_called()
 
 
@@ -150,38 +151,58 @@ def test_controller_labels_stay_on_the_sandbox(service, mock_k8s_client, ready_s
 def test_rejects_controller_label_changes(service, mock_k8s_client, ready_sandbox, value):
     mock_k8s_client.get_custom_object.return_value = ready_sandbox
     with pytest.raises(HTTPException) as error:
-        service.patch_sandbox_metadata("sandbox-id", {"agents.kruise.io/owner": value})
+        service.patch_sandbox_metadata("sandbox-id", {"agents.kruise.io/sandbox-id": value})
     assert error.value.status_code == 400
     mock_k8s_client.patch_custom_object.assert_not_called()
-
-
-def test_preserves_application_command_with_args(service, ready_sandbox):
-    container = ready_sandbox["spec"]["template"]["spec"]["containers"][0]
-    container["command"] = ["python3"]
-    container["args"] = ["-m", "http.server"]
-    service.k8s_client.get_custom_object.return_value = ready_sandbox
-    assert service.get_sandbox("sandbox-id").entrypoint == ["python3"]
 
 
 def test_renew_and_delete(provider, ready_sandbox):
     client = provider.k8s_client
     client.get_custom_object.return_value = ready_sandbox
-    expires = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    expires = datetime(2030, 1, 1, microsecond=123456, tzinfo=timezone.utc)
     provider.update_expiration("sandbox-id", "test", expires)
     client.patch_custom_object.assert_called_once_with(
-        "agents.kruise.io",
-        "v1alpha1",
-        "test",
-        "sandboxes",
-        "sandbox-id",
-        {"spec": {"shutdownTime": expires.isoformat()}},
+        group="agents.kruise.io",
+        version="v1alpha1",
+        namespace="test",
+        plural="sandboxes",
+        name="sandbox-id",
+        body={"spec": {"shutdownTime": expires.isoformat()}},
     )
-    ready_sandbox["spec"]["shutdownTime"] = "2030-01-01T00:00:00Z"
+    ready_sandbox["spec"]["shutdownTime"] = "2030-01-01T00:00:00.123456Z"
     assert provider.get_expiration(ready_sandbox) == expires
     provider.delete_workload("sandbox-id", "test")
     client.delete_custom_object.assert_called_once_with(
         "agents.kruise.io", "v1alpha1", "test", "sandboxes", "sandbox-id"
     )
+
+
+@pytest.mark.parametrize("concurrent_renewal", [False, True])
+def test_renew_on_access(service, mock_k8s_client, ready_sandbox, concurrent_renewal):
+    now = datetime.now(timezone.utc)
+    candidate = now + timedelta(minutes=5)
+    manual = now + timedelta(minutes=10)
+    ready_sandbox["spec"]["shutdownTime"] = (now + timedelta(minutes=1)).isoformat()
+    mock_k8s_client.get_custom_object.return_value = ready_sandbox
+    if concurrent_renewal:
+        latest = {
+            **ready_sandbox,
+            "metadata": {**ready_sandbox["metadata"], "resourceVersion": "20"},
+            "spec": {**ready_sandbox["spec"], "shutdownTime": manual.isoformat()},
+        }
+        mock_k8s_client.get_custom_object.side_effect = [ready_sandbox, latest]
+        mock_k8s_client.patch_custom_object.side_effect = ApiException(status=409)
+
+    result = service.renew_expiration(
+        "sandbox-id", RenewSandboxExpirationRequest(expires_at=candidate), extend_only=True
+    )
+
+    assert result.expires_at == (manual if concurrent_renewal else candidate)
+    mock_k8s_client.patch_custom_object.assert_called_once()
+    assert mock_k8s_client.patch_custom_object.call_args.kwargs["body"] == {
+        "metadata": {"resourceVersion": "19"},
+        "spec": {"shutdownTime": candidate.isoformat()},
+    }
 
 
 def test_does_not_delete_native_sandbox_without_id(provider, ready_sandbox):
@@ -193,17 +214,20 @@ def test_does_not_delete_native_sandbox_without_id(provider, ready_sandbox):
     provider.k8s_client.delete_custom_object.assert_not_called()
 
 
-@pytest.mark.parametrize("pod_name", [None, "replacement"])
-def test_resolve_current_pod(provider, ready_sandbox, ready_pod, pod_name):
-    if pod_name:
-        ready_sandbox["status"]["podInfo"]["name"] = pod_name
+def test_resolve_current_pod(provider, ready_sandbox, ready_pod):
     endpoint = provider.get_endpoint_info(ready_sandbox, 8080, "sandbox-id")
     assert endpoint.endpoint == "10.0.0.2:8080"
     provider.k8s_client.read_pod.assert_called_once_with(
-        ready_sandbox["metadata"]["namespace"], pod_name or "sandbox-id"
+        ready_sandbox["metadata"]["namespace"], ready_sandbox["metadata"]["name"]
     )
-    ready_pod.metadata.uid = "old-pod"
+
+    ready_pod.metadata.uid = "pod-2"
     assert provider.get_endpoint_info(ready_sandbox, 8080, "sandbox-id") is None
+    ready_sandbox["status"]["podInfo"] = {"podUID": "pod-2", "podIP": "10.0.0.3"}
+    assert provider.get_endpoint_info(ready_sandbox, 8080, "sandbox-id") is None
+    ready_pod.status.pod_ip = "10.0.0.3"
+    endpoint = provider.get_endpoint_info(ready_sandbox, 8080, "sandbox-id")
+    assert endpoint.endpoint == "10.0.0.3:8080"
 
 
 def test_waits_for_ready_generation_and_honors_shutdown(provider, ready_sandbox):

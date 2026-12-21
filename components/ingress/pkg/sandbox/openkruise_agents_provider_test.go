@@ -87,7 +87,7 @@ func TestKruiseResolvesCurrentPod(t *testing.T) {
 		t.Fatalf("cross-namespace lookup: %v", err)
 	}
 	sbx = sbx.DeepCopy()
-	info := map[string]any{"name": "replacement", "podUID": "replacement-uid", "podIP": "10.0.0.3"}
+	info := map[string]any{"podUID": "replacement-uid", "podIP": "10.0.0.3"}
 	if err := unstructured.SetNestedMap(sbx.Object, info, "status", "podInfo"); err != nil {
 		t.Fatal(err)
 	}
@@ -98,10 +98,9 @@ func TestKruiseResolvesCurrentPod(t *testing.T) {
 		t.Fatalf("resolved old Pod while replacing: %v", err)
 	}
 	replacement := pod.DeepCopy()
-	replacement.SetName("replacement")
 	replacement.SetUID("replacement-uid")
 	replacement.Object["status"] = map[string]any{"conditions": ready, "podIP": "10.0.0.3"}
-	if err := provider.pods.GetStore().Add(replacement); err != nil {
+	if err := provider.pods.GetStore().Update(replacement); err != nil {
 		t.Fatal(err)
 	}
 	endpoint, err = provider.ResolveEndpoint(ctx, target)

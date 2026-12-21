@@ -61,6 +61,7 @@ class OpenKruiseAgentsProvider(WorkloadProvider):
     controller_label_prefix = f"{group}/"
     version = "v1alpha1"
     plural = "sandboxes"
+    expiration_field = "shutdownTime"
 
     def __init__(self, k8s_client: K8sClient, app_config: AppConfig):
         self.k8s_client = k8s_client
@@ -136,13 +137,12 @@ class OpenKruiseAgentsProvider(WorkloadProvider):
         main = _container_to_dict(
             _build_main_container(
                 image_spec=image_spec,
-                entrypoint=[],
+                entrypoint=entrypoint,
                 env=main_env,
                 resource_limits=resource_limits,
                 resource_requests=resource_requests,
             )
         )
-        main["args"] = entrypoint
         # execd listens before lifecycle.preStart completes.
         main["readinessProbe"] = {
             "httpGet": {"path": "/ready", "port": DEFAULT_EXECD_PORT},
@@ -168,7 +168,7 @@ class OpenKruiseAgentsProvider(WorkloadProvider):
             "template": {"metadata": {"labels": labels}, "spec": pod_spec},
         }
         if expires_at:
-            spec["shutdownTime"] = expires_at.isoformat(timespec="seconds")
+            spec[self.expiration_field] = expires_at.isoformat()
         api_version = f"{self.group}/{self.version}"
         manifest = {
             "apiVersion": api_version,
@@ -255,21 +255,12 @@ class OpenKruiseAgentsProvider(WorkloadProvider):
         return [self._without_controller_labels(sandbox) for sandbox in sandboxes]
 
     def patch_labels(self, name: str, namespace: str, labels: dict[str, Optional[str]]) -> dict:
+        self.validate_metadata(labels)
         updated = super().patch_labels(name, namespace, labels)
         return self._without_controller_labels(updated)
 
-    def update_expiration(self, sandbox_id: str, namespace: str, expires_at: datetime) -> None:
-        self.k8s_client.patch_custom_object(
-            self.group,
-            self.version,
-            namespace,
-            self.plural,
-            sandbox_id,
-            {"spec": {"shutdownTime": expires_at.isoformat(timespec="seconds")}},
-        )
-
     def get_expiration(self, workload: dict) -> Optional[datetime]:
-        value = workload["spec"].get("shutdownTime")
+        value = workload["spec"].get(self.expiration_field)
         return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
 
     def get_status(self, workload: dict) -> dict:
@@ -324,7 +315,7 @@ class OpenKruiseAgentsProvider(WorkloadProvider):
             return None
         info = workload["status"]["podInfo"]
         metadata = workload["metadata"]
-        pod = self.k8s_client.read_pod(metadata["namespace"], info.get("name") or metadata["name"])
+        pod = self.k8s_client.read_pod(metadata["namespace"], metadata["name"])
         if not pod or pod.metadata.deletion_timestamp or pod.metadata.uid != info["podUID"]:
             return None
         if not any(
