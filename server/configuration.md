@@ -70,11 +70,17 @@ Example files: [`example.config.toml`](opensandbox_server/examples/example.confi
 | `max_sandbox_timeout_seconds` | integer \| omitted | `null` | Cap on the `timeout` field of **create** requests (≥ 60). Does not apply to renew-expiration or total lifetime. Omit to disable. |
 | `timeout_keep_alive` | integer | `30` | Idle keep-alive timeout (s) passed to uvicorn. |
 | `timeout_graceful_shutdown` | integer | `5` | Seconds uvicorn waits for in-flight requests before forcing shutdown. |
-| `limit_concurrency` | integer | `1024` | Max concurrent in-flight HTTP requests before 503 backpressure (`/health` and `/version` are exempt). `0` disables. |
+| `limit_concurrency` | integer | `1024` | Max concurrent in-flight HTTP requests. At capacity, the server returns HTTP 503 with `SERVER::CONCURRENCY_LIMIT_EXCEEDED` and `Retry-After: 1` before dispatch. `/health` and `/version` are exempt. `0` disables the cap. |
 | `backlog` | integer | `2048` | Socket listen backlog passed to uvicorn. |
 | `thread_pool_size` | integer | `200` | Anyio threadpool size for sync route handlers. |
 | `loop` | `"auto"` \| `"uvloop"` \| `"asyncio"` | `"auto"` | Event loop; `auto` prefers uvloop. |
 | `http` | `"auto"` \| `"httptools"` \| `"h11"` | `"auto"` | HTTP parser; `auto` prefers httptools. |
+
+For fleet updates, bound the total number of outstanding requests across both policy and vault operations. For example, updating both for 984 sandboxes can produce 1,968 requests. With the default cap, a shared client limit of 512 leaves room for other traffic.
+
+An HTTP 503 with `SERVER::CONCURRENCY_LIMIT_EXCEEDED` means the middleware rejected the request before the handler ran. You can safely retry that rejected request even for a non-idempotent write. A generic 503 leaves the outcome of a write unknown.
+
+The server sends the same `Retry-After` delay to every client it rejects. To avoid retrying in lockstep, clients must wait at least the advertised delay and add random jitter. Retry only the rejected items within a fixed deadline.
 
 ---
 
