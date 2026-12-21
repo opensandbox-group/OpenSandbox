@@ -394,6 +394,13 @@ func runRecoverQEMU(args []string) {
 		fmt.Fprintln(os.Stderr, "Usage: image-committer recover-qemu <pod_name> <namespace> <qemu_container> <qmp_socket> <container_name> [container_name...]")
 		os.Exit(2)
 	}
+	if err := recoverQEMU(args); err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func recoverQEMU(args []string) error {
 	podName, namespace := args[0], args[1]
 	podUID := strings.TrimSpace(os.Getenv("SOURCE_POD_UID"))
 	qemuContainerName, qmpSocket := args[2], args[3]
@@ -409,8 +416,20 @@ func runRecoverQEMU(args []string) {
 		}
 		containerIDs[containerName] = containerID
 		if err := resumeContainer(containerID); err != nil {
-			// A worker may have recovered the container before this best-effort Job.
-			fmt.Fprintf(os.Stderr, "WARNING: container %q was not unpaused: %v\n", containerName, err)
+			state, inspectErr := getContainerState(containerID)
+			if inspectErr != nil {
+				fmt.Fprintf(os.Stderr, "ERROR: container %q was not unpaused (%v) and its state could not be inspected: %v\n", containerName, err, inspectErr)
+				errorsSeen++
+				continue
+			}
+			if state.Status != "running" || state.Paused {
+				fmt.Fprintf(os.Stderr, "ERROR: container %q was not unpaused and is not running (status=%q, paused=%t): %v\n", containerName, state.Status, state.Paused, err)
+				errorsSeen++
+				continue
+			}
+			// A worker may have recovered the container before this best-effort
+			// Job, or the QEMU container may intentionally remain unpaused.
+			fmt.Fprintf(os.Stderr, "WARNING: container %q was already running: %v\n", containerName, err)
 		}
 	}
 	qemuContainerID, ok := containerIDs[qemuContainerName]
@@ -422,8 +441,36 @@ func runRecoverQEMU(args []string) {
 		errorsSeen++
 	}
 	if errorsSeen > 0 {
-		os.Exit(1)
+		return fmt.Errorf("recover-qemu failed with %d error(s)", errorsSeen)
 	}
+	return nil
+}
+
+type nerdctlContainerState struct {
+	Status string `json:"Status"`
+	Paused bool   `json:"Paused"`
+}
+
+func getContainerState(containerID string) (nerdctlContainerState, error) {
+	args := append(nerdctlBaseArgs(), "inspect", containerID)
+	output, err := commandCombinedOutput("nerdctl", args...)
+	if err != nil {
+		return nerdctlContainerState{}, fmt.Errorf("nerdctl inspect failed for container %s: %w, output: %s", containerID, err, strings.TrimSpace(string(output)))
+	}
+	jsonStart := bytes.IndexByte(output, '[')
+	if jsonStart < 0 {
+		return nerdctlContainerState{}, fmt.Errorf("nerdctl inspect returned no JSON array for container %s: %s", containerID, strings.TrimSpace(string(output)))
+	}
+	var inspected []struct {
+		State nerdctlContainerState `json:"State"`
+	}
+	if err := json.Unmarshal(output[jsonStart:], &inspected); err != nil {
+		return nerdctlContainerState{}, fmt.Errorf("decode nerdctl inspect for container %s: %w", containerID, err)
+	}
+	if len(inspected) == 0 {
+		return nerdctlContainerState{}, fmt.Errorf("nerdctl inspect returned no containers for %s", containerID)
+	}
+	return inspected[0].State, nil
 }
 
 func copyIntoContainer(containerID, sourcePath, targetPath string) error {
