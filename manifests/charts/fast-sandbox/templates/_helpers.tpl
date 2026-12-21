@@ -82,3 +82,70 @@ resources instead of failing on a nil lookup.
 {{- $p2p := dig "p2p" (dict) (.Values.runtime | default dict) -}}
 {{- if hasKey $p2p "enabled" -}}{{ $p2p.enabled }}{{- else -}}true{{- end -}}
 {{- end -}}
+
+{{/*
+Whether opt-in shared-filesystem volumeStore is enabled. Safely defaults to
+false when the volumeStore map is absent or null (for example during
+`helm upgrade --reuse-values` from a pre-volumeStore release).
+*/}}
+{{- define "fast-sandbox.volumeStoreEnabled" -}}
+{{- $runtime := .Values.runtime | default dict -}}
+{{- $vs := index $runtime "volumeStore" -}}
+{{- if and (kindIs "map" $vs) $vs.enabled -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{/*
+Effective volumeStore delivery mode: "csi-pvc" when existingClaim is non-empty,
+otherwise "hostpath".
+*/}}
+{{- define "fast-sandbox.volumeStoreDeliveryMode" -}}
+{{- $runtime := .Values.runtime | default dict -}}
+{{- $vs := index $runtime "volumeStore" -}}
+{{- $existingClaim := "" -}}
+{{- if and (kindIs "map" $vs) (hasKey $vs "existingClaim") -}}
+{{-   $existingClaim = trim (toString (default "" $vs.existingClaim)) -}}
+{{- end -}}
+{{- if ne $existingClaim "" -}}csi-pvc{{- else -}}hostpath{{- end -}}
+{{- end -}}
+
+{{/*
+Validate runtime.volumeStore configuration when enabled. Fails template
+rendering cleanly on invalid mountPath, unknown driver, disallowed
+allowRootDevice combinations, or FUSE driver paired with existingClaim.
+*/}}
+{{- define "fast-sandbox.validateVolumeStore" -}}
+{{- if eq (include "fast-sandbox.volumeStoreEnabled" .) "true" -}}
+{{-   $vs := index (.Values.runtime | default dict) "volumeStore" -}}
+{{-   $mountPath := "" -}}
+{{-   if hasKey $vs "mountPath" -}}
+{{-     $mountPath = trim (toString (default "" $vs.mountPath)) -}}
+{{-   end -}}
+{{-   if or (eq $mountPath "") (not (hasPrefix "/" $mountPath)) (eq $mountPath "/") -}}
+{{-     fail (printf "runtime.volumeStore.mountPath must be a non-empty absolute path (got %q)" $mountPath) -}}
+{{-   end -}}
+{{-   $driver := "auto" -}}
+{{-   if hasKey $vs "driver" -}}
+{{-     $driver = trim (toString (default "" $vs.driver)) -}}
+{{-   end -}}
+{{-   if not (has $driver (list "auto" "nfs4" "juicefs" "cephfs" "posix")) -}}
+{{-     fail (printf "runtime.volumeStore.driver must be one of auto, nfs4, juicefs, cephfs, posix (got %q)" $driver) -}}
+{{-   end -}}
+{{-   $existingClaim := "" -}}
+{{-   if hasKey $vs "existingClaim" -}}
+{{-     $existingClaim = trim (toString (default "" $vs.existingClaim)) -}}
+{{-   end -}}
+{{-   if and (ne $existingClaim "") (eq $driver "juicefs") -}}
+{{-     fail "runtime.volumeStore.existingClaim cannot be used with runtime.volumeStore.driver=juicefs (FUSE backends require host systemd mount with hostPath)" -}}
+{{-   end -}}
+{{-   $allowRootDevice := false -}}
+{{-   if hasKey $vs "allowRootDevice" -}}
+{{-     $allowRootDevice = eq (toString (default false $vs.allowRootDevice)) "true" -}}
+{{-   end -}}
+{{-   if and $allowRootDevice (not (has $driver (list "posix" "auto"))) -}}
+{{-     fail (printf "runtime.volumeStore.allowRootDevice=true is only allowed when runtime.volumeStore.driver is posix or auto (got %q)" $driver) -}}
+{{-   end -}}
+{{-   if and $allowRootDevice (ne $existingClaim "") -}}
+{{-     fail "runtime.volumeStore.allowRootDevice=true cannot be used with runtime.volumeStore.existingClaim" -}}
+{{-   end -}}
+{{- end -}}
+{{- end -}}
