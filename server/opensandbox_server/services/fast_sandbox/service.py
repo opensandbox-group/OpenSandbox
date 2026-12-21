@@ -45,7 +45,6 @@ from opensandbox_server.api.schema import (
     Endpoint,
     ListSandboxesRequest,
     ListSandboxesResponse,
-    NetworkPolicy,
     NetworkRule,
     PatchSandboxMetadataRequest,
     RenewSandboxExpirationRequest,
@@ -104,9 +103,6 @@ from opensandbox_server.services.fast_sandbox.cr_reader import (
     pool_not_found,
 )
 from opensandbox_server.services.fast_sandbox.cr_mapping import sandbox_from_cr
-from opensandbox_server.services.fast_sandbox.network_policy import (
-    normalized_policy,
-)
 from opensandbox_server.services.fast_sandbox import policy_relay
 from opensandbox_server.services.fast_sandbox import vault as vault_relay
 from opensandbox_server.services.templates.template_service import FastSandboxTemplateService
@@ -1108,10 +1104,6 @@ class FastSandboxService(SandboxService, ExtensionService):
         """Read recorded user policy; egress applies operator overlays separately."""
         return policy_relay.relay_get(self, sandbox_id)
 
-    def replace_network_policy(self, sandbox_id: str, policy: NetworkPolicy) -> dict:
-        self._reject_network_policy_with_upstream_proxy()
-        return policy_relay.relay_put(self, sandbox_id, normalized_policy(policy))
-
     def patch_network_policy(self, sandbox_id: str, rules: list[NetworkRule]) -> dict:
         """Merge rules into the recorded policy (sidecar PATCH semantics)."""
         self._reject_network_policy_with_upstream_proxy()
@@ -1142,7 +1134,7 @@ class FastSandboxService(SandboxService, ExtensionService):
 
     def _reject_network_policy_with_upstream_proxy(self) -> None:
         """The shared-Fastlet egress cannot chain through an upstream proxy, so
-        networkPolicy create/replace/patch is refused while it is configured.
+        networkPolicy create/patch is refused while it is configured.
         Deleting rules stays available so operators can still tear down a
         policy on existing sandboxes."""
         egress = self._app_config.egress
