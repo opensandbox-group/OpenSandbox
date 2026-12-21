@@ -139,17 +139,20 @@ func TestMergedView_RemoveRejectsWorkspaceRoot(t *testing.T) {
 		"Remove":    (*MergedView).Remove,
 		"RemoveAll": (*MergedView).RemoveAll,
 	}
+	roots := map[string]func(*MergedView) string{
+		"empty":    func(*MergedView) string { return "" },
+		"dot":      func(*MergedView) string { return "." },
+		"absolute": func(mv *MergedView) string { return mv.LowerDir },
+	}
 	for _, mode := range []WorkspaceMode{WorkspaceRW, WorkspaceOverlay} {
-		for name, remove := range removers {
-			for _, root := range []string{"", ".", "lower"} {
-				t.Run(fmt.Sprintf("%s/%s/%q", mode, name, root), func(t *testing.T) {
+		for removerName, remove := range removers {
+			for rootName, root := range roots {
+				t.Run(fmt.Sprintf("%s/%s/%s", mode, removerName, rootName), func(t *testing.T) {
 					mv := newTestMergedView(t, mode)
 					require.NoError(t, os.WriteFile(filepath.Join(mv.LowerDir, "kept.txt"), []byte("x"), 0o644))
-					if root == "lower" {
-						root = mv.LowerDir
-					}
+					path := root(mv)
 
-					require.ErrorContains(t, remove(mv, root), "cannot remove workspace root")
+					require.EqualError(t, remove(mv, path), fmt.Sprintf("cannot remove workspace root %q", path))
 					entries, err := os.ReadDir(mv.UpperDir)
 					require.NoError(t, err)
 					assert.Empty(t, entries)

@@ -157,6 +157,22 @@ func TestMultiMergedView_LongestPrefixRouting(t *testing.T) {
 	})
 }
 
+// The handlers pass the namespace path through the router, so the root of
+// each workspace route must be refused there too, nested ones included.
+func TestMultiMergedView_RemoveRejectsWorkspaceRoot(t *testing.T) {
+	router, base := newRouterFixture(t)
+	for _, root := range []string{filepath.Join(base, "ws"), filepath.Join(base, "ws", "sub")} {
+		require.ErrorContains(t, router.Remove(root), "cannot remove workspace root")
+		require.ErrorContains(t, router.RemoveAll(root), "cannot remove workspace root")
+		assert.DirExists(t, root)
+	}
+	for _, upper := range []string{"upper-ws", "upper-sub"} {
+		entries, err := os.ReadDir(filepath.Join(base, upper))
+		require.NoError(t, err)
+		assert.Empty(t, entries, upper)
+	}
+}
+
 func TestMultiMergedView_ModeSemanticsPreserved(t *testing.T) {
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
