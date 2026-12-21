@@ -113,6 +113,7 @@ class AgentSandboxProvider(WorkloadProvider):
     """Workload provider for agent-sandbox Sandbox CRDs."""
 
     expiration_field = "shutdownTime"
+    INVALID_CONFIGURATION_REASON = "InvalidConfiguration"
 
     def __init__(
         self,
@@ -703,7 +704,8 @@ class AgentSandboxProvider(WorkloadProvider):
 
     def get_status(self, workload: Dict[str, Any]) -> Dict[str, Any]:
         """Derive sandbox state from the Sandbox CRD status conditions."""
-        deletion_timestamp = (workload.get("metadata") or {}).get("deletionTimestamp")
+        metadata = workload.get("metadata") or {}
+        deletion_timestamp = metadata.get("deletionTimestamp")
         if deletion_timestamp:
             return {
                 "state": "Stopping",
@@ -717,7 +719,7 @@ class AgentSandboxProvider(WorkloadProvider):
         suspended_condition = _find_condition(conditions, "Suspended")
         ready_condition = _find_condition(conditions, "Ready")
 
-        creation_timestamp = workload.get("metadata", {}).get("creationTimestamp")
+        creation_timestamp = metadata.get("creationTimestamp")
 
         # Expiry outranks suspension: with shutdownPolicy=Retain the controller
         # keeps the expired CR with Suspended=True still set and ignores
@@ -794,6 +796,19 @@ class AgentSandboxProvider(WorkloadProvider):
         elif reason == "PodFailed":
             state = "Failed"
             message = message or "Sandbox pod failed."
+        elif (
+            cond_status == "False"
+            and reason == self.INVALID_CONFIGURATION_REASON
+            and metadata.get("generation") is not None
+            and ready_condition.get("observedGeneration") == metadata["generation"]
+        ):
+            # The controller won't retry an invalid child resource. A previous
+            # generation's rejection must not abort a corrected configuration.
+            state = "Failed"
+            message = (
+                "Kubernetes rejected the sandbox configuration. Check resource requests "
+                "and limits or ask the operator to check the workload template before retrying."
+            )
         elif cond_status == "False" and self.is_platform_unschedulable(
             reason,
             message,

@@ -104,7 +104,13 @@ snapshot_service.start_background_sync()
                 }
             },
         },
-        500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
+        500: {
+            "model": ErrorResponse,
+            "description": (
+                "Server error. With the agent-sandbox provider, KUBERNETES::INVALID_CONFIGURATION "
+                "means the sandbox configuration must be corrected before retrying."
+            ),
+        },
         503: {"model": ErrorResponse, "description": "Runtime backend or required affinity host is temporarily unavailable"},
     },
 )

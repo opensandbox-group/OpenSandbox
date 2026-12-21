@@ -438,6 +438,11 @@ export interface paths {
                         "application/json": components["schemas"]["ErrorResponse"];
                     };
                 };
+                /**
+                 * @description Server error. With the `agent-sandbox` provider, `KUBERNETES::INVALID_CONFIGURATION`
+                 *     means Kubernetes rejected a child resource for the current sandbox configuration.
+                 *     Correct the resource settings or workload template before retrying.
+                 */
                 500: components["responses"]["InternalServerError"];
                 /** @description Runtime backend or required affinity host is temporarily unavailable */
                 503: {
@@ -1501,7 +1506,11 @@ export interface components {
              *     failed pull can recover, so this is a progress report, not a failure; it clears
              *     once the image is pulled.
              *
-             *     When a Kubernetes sandbox is `Failed`, `reason` is the controller's active
+             *     The `agent-sandbox` provider reports `Failed` with reason `InvalidConfiguration`
+             *     when Kubernetes rejects a child resource for the current generation.
+             *     This can happen before a Pod exists.
+             *
+             *     When a BatchSandbox is `Failed`, `reason` is the controller's active
              *     `PodFailed` condition reason, passed through unchanged. Examples include
              *     `ContainerFailed`, `InitContainerFailed`, `PodFailed`, and `PodDisrupted`.
              *     Kubelet waiting reasons such as `CrashLoopBackOff` can also surface after a
