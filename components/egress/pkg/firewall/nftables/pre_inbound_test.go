@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/observability/droptelemetry"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
@@ -16,7 +17,7 @@ import (
 )
 
 func TestBuildRulesetWithPreInboundEmpty(t *testing.T) {
-	script, err := buildRulesetWithPreInbound(policy.DefaultDenyPolicy(), Options{BlockDoT: true}, EstablishedDrops{}, nil)
+	script, err := buildRulesetWithPreInbound(policy.DefaultDenyPolicy(), Options{BlockDoT: true}, EstablishedDrops{}, nil, 0)
 	require.NoError(t, err)
 	require.NotContains(t, script, preInboundV4Set)
 	require.NotContains(t, script, preInboundV6Set)
@@ -37,7 +38,7 @@ func TestBuildRulesetWithPreInboundOrderingAndFamilies(t *testing.T) {
 		{remote: netip.MustParseAddr("2001:db8::1"), localPort: 44772, remotePort: 54323},
 	}
 
-	script, err := buildRulesetWithPreInbound(pol, Options{BlockDoT: true}, EstablishedDrops{}, tuples)
+	script, err := buildRulesetWithPreInbound(pol, Options{BlockDoT: true}, EstablishedDrops{}, tuples, preInboundTimeoutS)
 	require.NoError(t, err)
 
 	require.Contains(t, script, "add set inet opensandbox pre_inbound_v4 { type ipv4_addr . inet_service . inet_service; timeout 60s; }")
@@ -77,11 +78,13 @@ func TestManagerPreInboundOneShotAndMissingTableRetry(t *testing.T) {
 		return nil, nil
 	}
 
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	listCalls := 0
 	m := NewManagerWithRunnerAndOptions(r, Options{
 		BlockDoT:                       true,
 		SnapshotPreInboundOnFirstApply: true,
 	})
+	m.tracker.now = func() time.Time { return now }
 	m.listPreInbound = func(context.Context) ([]preInboundTuple, error) {
 		listCalls++
 		return []preInboundTuple{{remote: netip.MustParseAddr("10.0.0.1"), localPort: 44772, remotePort: 54321}}, nil
@@ -92,15 +95,26 @@ func TestManagerPreInboundOneShotAndMissingTableRetry(t *testing.T) {
 	require.Len(t, scripts, 2)
 	require.Contains(t, scripts[0], "@pre_inbound_v4")
 	require.Contains(t, scripts[1], "@pre_inbound_v4", "missing-table retry must retain the pre-inbound snapshot")
+	require.Contains(t, scripts[1], "timeout 60s;")
 	require.NotContains(t, scripts[1], "delete table inet opensandbox")
 
+	// A rebuild before expiry carries the tuples with remaining TTL without re-scanning /proc.
+	now = now.Add(20 * time.Second)
 	require.NoError(t, m.ApplyStatic(context.Background(), policy.DefaultDenyPolicy()))
 	require.Equal(t, 1, listCalls, "subsequent ApplyStatic calls must not re-scan /proc")
 	require.Len(t, scripts, 3)
-	require.NotContains(t, scripts[2], "pre_inbound_v4")
+	require.Contains(t, scripts[2], "timeout 40s;")
+	require.Contains(t, scripts[2], "@pre_inbound_v4")
+
+	// Once expired, subsequent rebuilds omit the temporary set and rules entirely.
+	now = now.Add(40 * time.Second)
+	require.NoError(t, m.ApplyStatic(context.Background(), policy.DefaultDenyPolicy()))
+	require.Equal(t, 1, listCalls)
+	require.Len(t, scripts, 4)
+	require.NotContains(t, scripts[3], "pre_inbound_v4")
 }
 
-func TestManagerPreInboundDisabledByDefaultAndErrorBestEffort(t *testing.T) {
+func TestManagerPreInboundDisabledByDefaultAndRetriesOnSnapshotError(t *testing.T) {
 	listCalls := 0
 	var scripts []string
 	r := func(_ context.Context, script string) ([]byte, error) {
@@ -116,16 +130,27 @@ func TestManagerPreInboundDisabledByDefaultAndErrorBestEffort(t *testing.T) {
 	require.NoError(t, disabled.ApplyStatic(context.Background(), policy.DefaultDenyPolicy()))
 	require.Zero(t, listCalls)
 
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	enabled := NewManagerWithRunnerAndOptions(r, Options{SnapshotPreInboundOnFirstApply: true})
+	enabled.tracker.now = func() time.Time { return now }
 	enabled.listPreInbound = func(context.Context) ([]preInboundTuple, error) {
 		listCalls++
-		return nil, errors.New("proc unavailable")
+		if listCalls == 1 {
+			return nil, errors.New("proc unavailable")
+		}
+		return []preInboundTuple{{remote: netip.MustParseAddr("10.0.0.1"), localPort: 44772, remotePort: 54321}}, nil
 	}
 	require.NoError(t, enabled.ApplyStatic(context.Background(), policy.DefaultDenyPolicy()))
 	require.Equal(t, 1, listCalls)
 	require.NotContains(t, scripts[len(scripts)-1], "pre_inbound_")
 
-	// Error on first apply still consumes the one-shot flag after success.
+	// Transient snapshot failure must not permanently disable the mechanism.
 	require.NoError(t, enabled.ApplyStatic(context.Background(), policy.DefaultDenyPolicy()))
-	require.Equal(t, 1, listCalls)
+	require.Equal(t, 2, listCalls)
+	require.Contains(t, scripts[len(scripts)-1], "@pre_inbound_v4")
+	require.Contains(t, scripts[len(scripts)-1], "timeout 60s;")
+
+	// Once a snapshot succeeds, subsequent applies do not re-scan /proc.
+	require.NoError(t, enabled.ApplyStatic(context.Background(), policy.DefaultDenyPolicy()))
+	require.Equal(t, 2, listCalls)
 }

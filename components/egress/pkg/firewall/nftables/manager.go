@@ -116,10 +116,12 @@ type Manager struct {
 	// applied. Carries keep the original timestamp and stop once the conntrack
 	// established timeout has passed, so a sandbox that tightens once does not
 	// hold (and re-emit) its teardown set forever.
-	lastDropsAt    time.Time
-	now            func() time.Time
-	preInboundDone bool
-	listPreInbound func(context.Context) ([]preInboundTuple, error)
+	lastDropsAt      time.Time
+	now              func() time.Time
+	preInboundDone   bool
+	preInbound       []preInboundTuple
+	preInboundExpiry time.Time
+	listPreInbound   func(context.Context) ([]preInboundTuple, error)
 }
 
 func NewManagerWithRunner(r runner) *Manager {
@@ -244,21 +246,34 @@ func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *polic
 		p = policy.DefaultDenyPolicy()
 	}
 	var preInbound []preInboundTuple
-	if m.opts.SnapshotPreInboundOnFirstApply && !m.preInboundDone && m.listPreInbound != nil {
-		snapshot, snapErr := m.listPreInbound(ctx)
-		if snapErr != nil {
-			log.Warnf("nftables: pre-inbound TCP snapshot failed (continuing without it): %v", snapErr)
-		} else {
-			preInbound = snapshot
+	var preInboundExpiry time.Time
+	preInboundScanned := false
+	if m.opts.SnapshotPreInboundOnFirstApply {
+		if !m.preInboundDone && m.listPreInbound != nil {
+			snapshot, snapErr := m.listPreInbound(ctx)
+			if snapErr != nil {
+				log.Warnf("nftables: pre-inbound TCP snapshot failed (will retry on next apply): %v", snapErr)
+			} else {
+				preInboundScanned = true
+				if len(snapshot) > 0 {
+					preInbound = snapshot
+					preInboundExpiry = m.tracker.now().Add(preInboundTimeoutS * time.Second)
+				}
+			}
+		} else if len(m.preInbound) > 0 && m.tracker.now().Before(m.preInboundExpiry) {
+			// Carry unexpired pre-inbound exemptions across table rebuilds so
+			// replies remain accepted until conntrack observes the peer ACK.
+			preInbound = m.preInbound
+			preInboundExpiry = m.preInboundExpiry
 		}
 	}
 	ctx, finish := m.opts.DropTelemetry.BeginReplacement(ctx)
 	defer finish()
-	plan, err := m.runStaticApplyLocked(ctx, p, buildDrops, preInbound, true, classify)
+	plan, err := m.runStaticApplyLocked(ctx, p, buildDrops, preInbound, preInboundExpiry, true, classify)
 	if IsMissingTableError(err, tableName) {
 		// The first batch may have spent part or all of a lease. Re-plan before
 		// retrying instead of reusing relative timeouts or stale keeps.
-		fallback, retryErr := m.runStaticApplyLocked(ctx, p, buildDrops, preInbound, false, classify)
+		fallback, retryErr := m.runStaticApplyLocked(ctx, p, buildDrops, preInbound, preInboundExpiry, false, classify)
 		if retryErr == nil {
 			plan, err = fallback, nil
 		} else {
@@ -295,8 +310,15 @@ func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *polic
 	m.domainPolicy = p
 	m.domains = plan.domains
 	m.staticStateUncertain = false
-	if m.opts.SnapshotPreInboundOnFirstApply {
+	if preInboundScanned {
 		m.preInboundDone = true
+	}
+	if len(preInbound) > 0 && m.tracker.now().Before(preInboundExpiry) {
+		m.preInbound = preInbound
+		m.preInboundExpiry = preInboundExpiry
+	} else {
+		m.preInbound = nil
+		m.preInboundExpiry = time.Time{}
 	}
 	m.setLastDropsLocked(plan.drops, committedAt)
 	telemetry.SetNftablesRuleCount(telemetry.NftRuleCountFromPolicy(p))
@@ -306,7 +328,7 @@ func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *polic
 	return matched, nil
 }
 
-func (m *Manager) runStaticApplyLocked(ctx context.Context, p *policy.NetworkPolicy, buildDrops staticDropBuilder, preInbound []preInboundTuple, replace bool, classify func(string) droptelemetry.Reason) (staticApplyPlan, error) {
+func (m *Manager) runStaticApplyLocked(ctx context.Context, p *policy.NetworkPolicy, buildDrops staticDropBuilder, preInbound []preInboundTuple, preInboundExpiry time.Time, replace bool, classify func(string) droptelemetry.Reason) (staticApplyPlan, error) {
 	// Reserve space for timeouts so address formatting and telemetry
 	// instrumentation both finish before the final expiry check.
 	const timeoutSlot = "          " // Enough digits for a time.Duration in seconds.
@@ -336,7 +358,21 @@ func (m *Manager) runStaticApplyLocked(ctx context.Context, p *policy.NetworkPol
 				}
 			}
 		}
-		script, err := buildRulesetWithPreInbound(p, m.opts, plan.drops, preInbound)
+		var activePreInbound []preInboundTuple
+		preInboundTTL := 0
+		if len(preInbound) > 0 && preInboundExpiry.After(at) {
+			remaining := preInboundExpiry.Sub(at)
+			seconds := remaining / time.Second
+			if remaining%time.Second != 0 {
+				seconds++
+			}
+			activePreInbound = preInbound
+			preInboundTTL = int(seconds)
+			if plan.nextExpiry.IsZero() || preInboundExpiry.Before(plan.nextExpiry) {
+				plan.nextExpiry = preInboundExpiry
+			}
+		}
+		script, err := buildRulesetWithPreInbound(p, m.opts, plan.drops, activePreInbound, preInboundTTL)
 		if err != nil {
 			return staticApplyPlan{}, &ApplyError{Effect: ApplyUnchanged, Err: err}
 		}
@@ -564,15 +600,17 @@ func (m *Manager) RemoveEnforcement(ctx context.Context) error {
 	m.tracker.clear()
 	m.domainPolicy = nil
 	m.domains = make(map[string]*resolvedDomain)
+	m.preInbound = nil
+	m.preInboundExpiry = time.Time{}
 	m.setLastDropsLocked(EstablishedDrops{}, time.Time{})
 	return nil
 }
 
 func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops) (string, error) {
-	return buildRulesetWithPreInbound(p, opts, drops, nil)
+	return buildRulesetWithPreInbound(p, opts, drops, nil, 0)
 }
 
-func buildRulesetWithPreInbound(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops, preInbound []preInboundTuple) (string, error) {
+func buildRulesetWithPreInbound(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops, preInbound []preInboundTuple, preInboundTTLS int) (string, error) {
 	allowV4, allowV6, denyV4, denyV6 := p.StaticIPSets()
 	var err error
 	if allowV4, err = normalizeNFTIntervalSet(allowV4); err != nil {
@@ -628,11 +666,14 @@ func buildRulesetWithPreInbound(p *policy.NetworkPolicy, opts Options, drops Est
 	if len(dohBlockV6) > 0 {
 		fmt.Fprintf(&b, "add set inet %s %s { type ipv6_addr; flags interval; }\n", tableName, dohBlockV6Set)
 	}
+	if preInboundTTLS <= 0 {
+		preInboundTTLS = preInboundTimeoutS
+	}
 	if len(preV4) > 0 {
-		fmt.Fprintf(&b, "add set inet %s %s { type ipv4_addr . inet_service . inet_service; timeout %ds; }\n", tableName, preInboundV4Set, preInboundTimeoutS)
+		fmt.Fprintf(&b, "add set inet %s %s { type ipv4_addr . inet_service . inet_service; timeout %ds; }\n", tableName, preInboundV4Set, preInboundTTLS)
 	}
 	if len(preV6) > 0 {
-		fmt.Fprintf(&b, "add set inet %s %s { type ipv6_addr . inet_service . inet_service; timeout %ds; }\n", tableName, preInboundV6Set, preInboundTimeoutS)
+		fmt.Fprintf(&b, "add set inet %s %s { type ipv6_addr . inet_service . inet_service; timeout %ds; }\n", tableName, preInboundV6Set, preInboundTTLS)
 	}
 
 	writeElements(&b, allowV4Set, allowV4)
@@ -719,6 +760,10 @@ func buildRulesetWithPreInbound(p *policy.NetworkPolicy, opts Options, drops Est
 	} else {
 		fmt.Fprintf(&b, "add rule inet %s %s ct state established,related accept\n", tableName, chainName)
 	}
+	// Intentionally placed after established accepts and before fresh denies so
+	// replies for pre-conntrack inbound sockets pass until conntrack confirms
+	// them (60s covers ~2x default 30s TCP KeepAlive). SetupRedirect registers
+	// conntrack hooks before the first sidecar apply, so later accepts are tracked.
 	if len(preV4) > 0 {
 		fmt.Fprintf(&b, "add rule inet %s %s ip daddr . tcp sport . tcp dport @%s ct state new,invalid tcp flags & ack == ack accept\n", tableName, chainName, preInboundV4Set)
 	}
