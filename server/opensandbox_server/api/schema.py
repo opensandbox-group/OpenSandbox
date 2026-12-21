@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, RootModel, field
 from pydantic.alias_generators import to_camel
 
 from opensandbox_server.constants import (
+    DNS_SUBDOMAIN_PATTERN,
     IDLE_TIMEOUT_MAX_SECONDS,
     IDLE_TIMEOUT_MIN_SECONDS,
     PROBE_TIMEOUT_MAX_SECONDS,
@@ -919,9 +920,10 @@ class PVC(BaseModel):
         ...,
         description=(
             "Name of the volume on the target platform. "
-            "In Kubernetes this is the PVC name; in Docker this is the named volume name."
+            "In Kubernetes this is the PVC name; in Docker this is the named volume name. "
+            "Must be a valid DNS subdomain (dots allowed)."
         ),
-        pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+        pattern=DNS_SUBDOMAIN_PATTERN,
         max_length=253,
     )
 
@@ -1242,8 +1244,10 @@ class CreateSandboxRequest(BaseModel):
             "Fsb template to create the sandbox from. Mutually "
             "exclusive with image and snapshotId; in template mode the workload "
             "shape is fixed by the template's golden image, so entrypoint, env, "
-            "resourceLimits, resourceRequests, volumes, platform, "
-            "secureAccess and lifecycle hooks are rejected. credentialProxy is "
+            "resourceLimits, resourceRequests, platform, "
+            "secureAccess and lifecycle hooks are rejected. volumes is accepted "
+            "when supported by the target pool (Volume.pvc on volume-enabled "
+            "Firecracker pools; host/ossfs remain rejected). credentialProxy is "
             "accepted and ignored at create time (configured post-create via the "
             "Credential Vault API). lifecycle.idlePolicy is allowed (control-plane "
             "state, not workload shape). timeout is required."
@@ -1270,7 +1274,6 @@ class CreateSandboxRequest(BaseModel):
                 "env": self.env is not None,
                 "resourceLimits": self.resource_limits is not None,
                 "resourceRequests": self.resource_requests is not None,
-                "volumes": self.volumes is not None,
                 "platform": self.platform is not None,
                 "secureAccess": self.secure_access,
                 "lifecycle": self.lifecycle is not None and self.lifecycle.has_hooks,

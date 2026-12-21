@@ -1775,8 +1775,11 @@ export interface components {
              *     Mutually exclusive with `image` and `snapshotId`; in template mode
              *     the workload shape is fixed by the template's golden image, so
              *     `entrypoint`, `env`, `resourceLimits`, `resourceRequests`,
-             *     `volumes`, `platform`, `secureAccess` and
+             *     `platform`, `secureAccess` and
              *     lifecycle hooks are rejected (400), and `timeout` is required.
+             *     `volumes` is accepted where the target backend supports it
+             *     (`Volume.pvc` on volume-enabled Firecracker pools; `host` and
+             *     `ossfs` remain rejected with 400).
              *     `credentialProxy` is accepted and ignored: the vault is not
              *     carried at create time — it is configured after creation through
              *     the server-routed Credential Vault API
@@ -2437,7 +2440,7 @@ export interface components {
             /**
              * @description Name of the volume on the target platform.
              *     In Kubernetes this is the PVC name; in Docker this is the named
-             *     volume name. Must be a valid DNS label.
+             *     volume name. Must be a valid DNS subdomain (dots allowed).
              */
             claimName: string;
             /**
