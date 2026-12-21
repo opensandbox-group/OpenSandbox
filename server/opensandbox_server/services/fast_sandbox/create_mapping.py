@@ -17,7 +17,7 @@
 
 """Map OpenSandbox CreateSandboxRequest into FastPath v2 CreateSandboxRequest.
 
-The fsb backend accepts a strict subset of the public create contract.
+The fast-sandbox backend accepts a strict subset of the public create contract.
 Unsupported fields are rejected with a clear error instead of being silently
 ignored.
 """
@@ -71,7 +71,7 @@ FSB_RESERVED_MOUNT_PREFIXES = (
 )
 _FSB_ALLOWED_ACCESS_MODES = frozenset({"ReadWriteOnce", "ReadOnlyMany"})
 
-#: FastPath CreateSandboxRequest has no nullable timeout; fsb requires an explicit one.
+#: FastPath CreateSandboxRequest has no nullable timeout; fast-sandbox requires an explicit one.
 ERROR_TIMEOUT_REQUIRED = (
     "timeout is required on fsb: fast-sandbox persists an absolute "
     "expires_at in the first Create write and has no non-expiring sandboxes."
@@ -79,7 +79,7 @@ ERROR_TIMEOUT_REQUIRED = (
 
 
 class UnsupportedFieldError(ValueError):
-    """A CreateSandboxRequest field cannot be honored by the fsb backend."""
+    """A CreateSandboxRequest field cannot be honored by the fast-sandbox backend."""
 
     def __init__(
         self,
@@ -178,7 +178,7 @@ def map_create_request(
     image = request.image
     if image is None or not image.uri.strip():
         # A fast-sandbox SandboxPool defines Infra Components and resources,
-        # not the workload image, so fsb rejects image-less requests even
+        # not the workload image, so fast-sandbox rejects image-less requests even
         # when extensions.poolRef is set.
         raise UnsupportedFieldError("image", "a non-empty image.uri is required on fsb")
 
@@ -221,7 +221,7 @@ def map_create_request(
     if request.metadata:
         create.metadata.update(request.metadata)
 
-    # Every fsb sandbox registers an egress subject at create: the binding
+    # Every fast-sandbox sandbox registers an egress subject at create: the binding
     # is what makes the Fastlet run SET_BINDING (deny-first install, network
     # attachment) — the handler-relay surfaces (/policy/{uid},
     # /vault/{uid}) and the pause/resume state transfer attach to it. A
@@ -343,7 +343,7 @@ def map_template_create_request(
     if request.metadata:
         create.metadata.update(request.metadata)
 
-    # Same registration rule as map_create_request: every fsb sandbox gets
+    # Same registration rule as map_create_request: every fast-sandbox sandbox gets
     # an egress subject at create.
     if request.network_policy is not None:
         create.action_bindings.add(
@@ -878,7 +878,7 @@ def _reject_unsupported_fields(request: CreateSandboxRequest) -> None:
             )
         # idlePolicy is validated and persisted as a CR annotation by the service.
     # snapshotId is allowed: restore resolution replaced it with the snapshot
-    # artifact reference (restore_config.image) before routing reached fsb.
+    # artifact reference (restore_config.image) before routing reached fast-sandbox.
     if request.platform is not None:
         raise UnsupportedFieldError("platform", "scheduling is per Fastlet pool, not per sandbox")
     if request.resource_requests is not None:

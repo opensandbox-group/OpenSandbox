@@ -2484,7 +2484,7 @@ components:
           description: |
             Snapshot identifier to restore from.
             Mutually exclusive with `image`.
-            For FSB snapshots, near-end `runtime-init` is opt-in via
+            For fast-sandbox snapshots, near-end `runtime-init` is opt-in via
             `extensions["bootstrap.execd.runtime-init"] = "enable"` (omit to disable).
             When enabled, both Full and RootfsOnly creates require a
             `runtime-init` handler on the default SandboxPool and an execd
@@ -2502,8 +2502,8 @@ components:
           type: string
           minLength: 1
           description: |
-            Fsb (fast-sandbox microVM) template to create the sandbox from; on the
-            `kubernetes` runtime this routes the create to the fsb catalog.
+            fast-sandbox microVM template to create the sandbox from; on the
+            `kubernetes` runtime this routes the create to the fast-sandbox catalog.
             Mutually exclusive with `image` and `snapshotId`; in template mode
             the workload shape is fixed by the template's golden image, so
             `entrypoint`, `resourceLimits`, `resourceRequests`,
@@ -2712,7 +2712,7 @@ components:
             - **Pass-through**: SDKs and middleware must treat this object as opaque and pass it through transparently.
 
             **Well-known keys**:
-            - `bootstrap.execd.runtime-init`: Set to `"enable"` to opt into Fast Sandbox near-end `runtime-init` on `templateId` and `snapshotId` creates (omit to disable). Required when passing `env` to a template/snapshot create or restoring an authenticated FSB snapshot. Rejected on ordinary `image` creates and for any other value (HTTP 400).
+            - `bootstrap.execd.runtime-init`: Set to `"enable"` to opt into Fast Sandbox near-end `runtime-init` on `templateId` and `snapshotId` creates (omit to disable). Required when passing `env` to a template/snapshot create or restoring an authenticated fast-sandbox snapshot. Rejected on ordinary `image` creates and for any other value (HTTP 400).
             - `kubernetes.podNamePrefix`: Optional DNS subdomain of up to 126 characters for dedicated BatchSandbox Pod names. The controller appends a stable suffix and replica index. Incompatible with `poolRef`.
             - `access.renew.extend.seconds` (**deprecated**): Decimal integer
               string from **300** to **86400** (5 minutes to 24 hours

@@ -15,7 +15,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""FastSandboxService: fast-sandbox (fsb) runtime backend.
+"""FastSandboxService: fast-sandbox runtime backend.
 
 FastPath owns mutations and live runtime operations. Kubernetes LIST/WATCH
 provides the persisted Sandbox fields and eventually convergent observations.
@@ -138,7 +138,7 @@ logger = logging.getLogger(__name__)
 
 
 class FastSandboxService(SandboxService, ExtensionService):
-    """sandbox fsb runtime backed by the fast-sandbox FastPath v2 API."""
+    """fast-sandbox runtime backed by the fast-sandbox FastPath v2 API."""
 
     def __init__(
         self,
@@ -153,7 +153,7 @@ class FastSandboxService(SandboxService, ExtensionService):
             if config.execd and config.execd.auth_signing_key_file
             else None
         )
-        # The fsb backend shares the [kubernetes] block: CR reads and the
+        # The fast-sandbox backend shares the [kubernetes] block: CR reads and the
         # fast-sandbox (FastPath) settings live side by side there.
         self._k8s = config.kubernetes or KubernetesRuntimeConfig()
         from opensandbox_server.services.fast_sandbox.auth import TokenSource
@@ -191,7 +191,7 @@ class FastSandboxService(SandboxService, ExtensionService):
         self._activity_recorder: Optional[ActivityRecorder] = None
         # Fixed-size shard locks serialize the server-side vault PATCH
         # (relay GET -> merge -> relay PUT) within this process. A fixed map
-        # keeps memory bounded: fsb sandboxes mostly expire through FastPath
+        # keeps memory bounded: fast-sandbox sandboxes mostly expire through FastPath
         # instead of going through delete_sandbox, so per-sandbox entries
         # would leak for the process lifetime. Shard collisions only widen
         # the serialization scope; the revision precondition inside the

@@ -1149,7 +1149,7 @@ class CreateSandboxRequest(BaseModel):
     snapshot_id: Optional[str] = Field(
         default=None,
         description=(
-            "Snapshot identifier to restore from. For FSB Full and RootfsOnly creates, "
+            "Snapshot identifier to restore from. For fast-sandbox Full and RootfsOnly creates, "
             "set extensions['bootstrap.execd.runtime-init']='enable' to opt into near-end runtime-init "
             "(requires a runtime-init-capable default pool, an /internal/init-capable "
             "guest, and captured runtime env metadata). Authenticated snapshots require "
@@ -1251,7 +1251,7 @@ class CreateSandboxRequest(BaseModel):
         default=None,
         min_length=1,
         description=(
-            "Fsb template to create the sandbox from. Mutually "
+            "fast-sandbox template to create the sandbox from. Mutually "
             "exclusive with image and snapshotId; in template mode the workload "
             "shape is fixed by the template's golden image, so entrypoint, "
             "resourceLimits, resourceRequests, platform, "
@@ -1278,7 +1278,7 @@ class CreateSandboxRequest(BaseModel):
                 "Use the lifecycle request field instead."
             )
 
-        # Template mode (fsb): workload-shaping fields are rejected, not
+        # Template mode (fast-sandbox): workload-shaping fields are rejected, not
         # ignored; idlePolicy is control-plane state, so a hooks-free
         # lifecycle may carry it. credentialProxy is accepted and ignored at
         # create time per OSEP-0022.
