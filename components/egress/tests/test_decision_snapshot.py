@@ -166,6 +166,45 @@ class DecisionSnapshotTest(unittest.TestCase):
             mutate(candidate)
             self.assert_rejected(candidate)
 
+    def test_accepts_request_header_selectors(self) -> None:
+        candidate = copy.deepcopy(self.active())
+        candidate["fullRenderedBindings"][0]["match"]["requestHeaders"] = [
+            {"name": "X-Tenant", "value": "Alpha"},
+            {"name": "Authorization", "value": "Bearer Alpha"},
+            {"name": "Content-Type", "value": "application/json"},
+        ]
+        self.assertIsNone(decision.validate(self.snapshot(candidate)))
+
+    def test_rejects_invalid_request_header_selectors(self) -> None:
+        cases = (
+            [],
+            [{"name": "X-Tenant"}],
+            [{"name": "X-Tenant", "value": ""}],
+            [{"name": "X-Tenant", "value": " Alpha"}],
+            [{"name": "X-Tenant", "value": "Alpha\nBeta"}],
+            [{"name": "X-Tenant", "value": "Alpha\u2028Beta"}],
+            [{"name": "Bad Name", "value": "Alpha"}],
+            [{"name": "Host", "value": "Alpha"}],
+            [{"name": "Cookie", "value": "Alpha"}],
+            [
+                {"name": "X-Tenant", "value": "Alpha"},
+                {"name": "x-tenant", "value": "Beta"},
+            ],
+            [
+                {"name": "A", "value": "v"},
+                {"name": "B", "value": "v"},
+                {"name": "C", "value": "v"},
+                {"name": "D", "value": "v"},
+                {"name": "E", "value": "v"},
+            ],
+            [{"name": "X-Tenant", "value": "Alpha", "extra": 1}],
+        )
+        for selectors in cases:
+            with self.subTest(selectors=selectors):
+                candidate = copy.deepcopy(self.active())
+                candidate["fullRenderedBindings"][0]["match"]["requestHeaders"] = selectors
+                self.assert_rejected(candidate)
+
     def test_rejects_exchange_marker_with_rendered_content(self):
         """Markers and rendered credential content must never coexist."""
         candidate = self.active()
