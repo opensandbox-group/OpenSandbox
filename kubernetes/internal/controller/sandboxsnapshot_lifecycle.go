@@ -60,8 +60,7 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 	if r.SnapshotRegistry == "" {
 		msg := "snapshot-registry not configured in controller manager"
 		log.Error(nil, msg)
-		_ = r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "RegistryNotConfigured", msg)
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "RegistryNotConfigured", msg)
 	}
 
 	bs := &sandboxv1alpha1.BatchSandbox{}
@@ -87,8 +86,7 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 	workloadContract, err := snapshotcontract.ContractFromPod(pod)
 	if err != nil {
 		msg := fmt.Sprintf("invalid checkpoint contract: %v", err)
-		_ = r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "InvalidCheckpointContract", msg)
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "InvalidCheckpointContract", msg)
 	}
 	snapshotFormat := sandboxv1alpha1.SandboxSnapshotFormatRootfsV1
 	if workloadContract.Provider == snapshotcontract.ProviderQEMU {
@@ -105,8 +103,7 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 
 	if len(sourceContainers) == 0 {
 		msg := fmt.Sprintf("no containers found in BatchSandbox %s template", bs.Name)
-		_ = r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "NoContainers", msg)
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "NoContainers", msg)
 	}
 	containers, vmStateImageURI, err := r.resolveSnapshotImages(snapshot, bs, sourceContainers, workloadContract.Provider == snapshotcontract.ProviderQEMU)
 	if err != nil {
@@ -127,8 +124,7 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 	job, err := r.buildCommitJob(snapshot, string(pod.UID), vmStateImageURI, workloadContract)
 	if err != nil {
 		msg := fmt.Sprintf("failed to build commit job: %v", err)
-		_ = r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "BuildCommitJobFailed", msg)
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "BuildCommitJobFailed", msg)
 	}
 
 	if err := r.Create(ctx, job); err != nil {
