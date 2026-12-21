@@ -3063,6 +3063,24 @@ spec:
         assert third_call == ("test-id", "test-ns", {"spec": {"pause": True}})
         provider.get_workload.assert_called_once_with("test-id", "test-ns")
 
+    @pytest.mark.parametrize("disappears_at", ["readback", "retry"])
+    def test_patch_pause_with_retry_bridge_reports_disappearance_after_timeout(
+        self, mock_k8s_client, disappears_at
+    ):
+        provider = BatchSandboxProvider(mock_k8s_client)
+        workload = {"metadata": {"name": "test-id"}, "spec": {"pause": None}}
+        mock_k8s_client.get_custom_object.side_effect = (
+            [workload, workload, None, None] if disappears_at == "readback" else [workload] * 4
+        )
+        mock_k8s_client.patch_custom_object.side_effect = [
+            {}, ApiException(status=500, reason="timeout"), ApiException(status=404)
+        ]
+
+        with pytest.raises(ValueError, match="Sandbox 'test-id' not found"):
+            provider._patch_pause_with_retry_bridge("test-id", "test-ns", False)
+
+        assert mock_k8s_client.patch_custom_object.call_count == (2 if disappears_at == "readback" else 3)
+
     @pytest.mark.parametrize(
         "phase,conditions,expected_match",
         [
@@ -3122,6 +3140,48 @@ spec:
         mock_k8s_client.patch_custom_object.assert_called_once()
         call_kwargs = mock_k8s_client.patch_custom_object.call_args.kwargs
         assert call_kwargs["body"] == {"spec": {"pause": False}}
+
+    @pytest.mark.parametrize(
+        "retry, missing_read, failed_patch, expected_patches",
+        [
+            (False, 2, None, 0),
+            (True, 2, None, 0),
+            (True, 3, None, 1),
+            (False, None, 1, 1),
+            (True, None, 1, 1),
+            (True, None, 2, 2),
+        ],
+        ids=[
+            "second-read", "retry-reset-read", "retry-target-read",
+            "patch-404", "retry-reset-404", "retry-target-404",
+        ],
+    )
+    def test_resume_sandbox_reports_disappeared_workload(
+        self, mock_k8s_client, retry, missing_read, failed_patch, expected_patches
+    ):
+        provider = BatchSandboxProvider(mock_k8s_client)
+        workload = {
+            "metadata": {"name": "test-id", "namespace": "test-ns"},
+            "status": {
+                "phase": "Paused",
+                "conditions": [{"type": "ResumeFailed", "status": "True"}] if retry else [],
+            },
+        }
+        mock_k8s_client.get_custom_object.return_value = workload
+        if missing_read is not None:
+            mock_k8s_client.get_custom_object.side_effect = (
+                [workload] * (missing_read - 1) + [None] * 4
+            )
+        mock_k8s_client.patch_custom_object.return_value = {}
+        if failed_patch is not None:
+            mock_k8s_client.patch_custom_object.side_effect = (
+                [{}] * (failed_patch - 1) + [ApiException(status=404)]
+            )
+
+        with pytest.raises(ValueError, match="Sandbox 'test-id' not found"):
+            provider.resume_sandbox("test-id", "test-ns")
+
+        assert mock_k8s_client.patch_custom_object.call_count == expected_patches
 
     @pytest.mark.parametrize(
         "phase,reason,pod_failed",
