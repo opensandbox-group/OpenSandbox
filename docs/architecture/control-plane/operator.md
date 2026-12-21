@@ -37,7 +37,8 @@ Creating a Pod from scratch incurs Kubernetes scheduling, kubelet admission, and
 ![Pool capacity model](../../public/images/operator-pool-capacity.svg)
 
 - **Ready buffer (`bufferMin` .. `bufferMax`)**: Unallocated Pods that are already `Running` and `Ready`. Claiming a sandbox assigns a buffer Pod immediately and triggers background replenishment.
-- **Total capacity (`poolMin` .. `poolMax`)**: Bounds all active, starting, and allocated Pods owned by the pool. Scaling and rolling template updates are paced by `maxUnavailable` caps to prevent cluster thundering herds.
+- **Total capacity (`poolMin` .. `poolMax`)**: Bounds all active, starting, and allocated Pods owned by the pool. The scale-up limit counts unready Pods, including allocated ones.
+- **Template updates**: Only idle (unallocated) Pods are replaced. With 16 allocated and 4 idle Pods, the default `updateStrategy.maxUnavailable` of 25% allows one idle Pod to be unavailable at a time. A ready idle Pod waits for replacement capacity under `scaleStrategy.maxUnavailable` before it is removed.
 - **Recycle strategies**: When a sandbox releases a pooled Pod, `recycleStrategy` determines whether the Pod is replaced (`Delete`, default clean state), restarted in place (`Restart`), or reused directly (`Noop`).
 
 ::: info Pool Trade-Offs
