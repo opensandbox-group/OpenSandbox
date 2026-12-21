@@ -112,6 +112,7 @@ from opensandbox_server.services.k8s.windows_profile import (
 )
 from opensandbox_server.services.k8s.volume_helper import apply_volumes_to_pod_spec
 from opensandbox_server.services.k8s.workload_provider import (
+    CRDWorkloadProvider,
     EgressWorkloadSettings,
     WorkloadProvider,
 )
@@ -198,7 +199,7 @@ def _merge_security_context(
     return merged
 
 
-class BatchSandboxProvider(WorkloadProvider):
+class BatchSandboxProvider(CRDWorkloadProvider):
     expiration_field = "expireTime"
 
     def __init__(
@@ -1039,37 +1040,6 @@ class BatchSandboxProvider(WorkloadProvider):
             callback=callback,
         )
 
-    def get_workload(
-        self,
-        sandbox_id: str,
-        namespace: str,
-        *,
-        allow_informer_start: bool = True,
-    ) -> Optional[Dict[str, Any]]:
-        workload = self.k8s_client.get_custom_object(
-            group=self.group,
-            version=self.version,
-            namespace=namespace,
-            plural=self.plural,
-            name=sandbox_id,
-            allow_informer_start=allow_informer_start,
-        )
-        if workload:
-            return workload
-
-        legacy_name = self.legacy_resource_name(sandbox_id)
-        if legacy_name != sandbox_id:
-            return self.k8s_client.get_custom_object(
-                group=self.group,
-                version=self.version,
-                namespace=namespace,
-                plural=self.plural,
-                name=legacy_name,
-                allow_informer_start=allow_informer_start,
-            )
-
-        return None
-    
     @staticmethod
     def _deletion_propagation_policy(batchsandbox: Dict[str, Any]) -> str:
         # Keep executor and main containers alive until the task cleanup finalizer

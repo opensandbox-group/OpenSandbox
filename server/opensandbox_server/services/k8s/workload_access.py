@@ -52,22 +52,33 @@ def _get_owned_workload_or_404(
     namespace: str,
     sandbox_id: str,
 ) -> Any:
-    workload = _get_workload_or_404(workload_provider, namespace, sandbox_id)
-    _enforce_tenant_ownership(workload, sandbox_id)
-    return workload
+    workload = workload_provider.get_workload(sandbox_id=sandbox_id, namespace=namespace)
+    return _require_owned_workload(workload, sandbox_id)
 
 
-def _get_workload_or_404(
-    workload_provider: Any,
-    namespace: str,
-    sandbox_id: str,
-) -> Any:
-    workload = workload_provider.get_workload(
-        sandbox_id=sandbox_id,
-        namespace=namespace,
-    )
+def _get_owned_workload_with_source(
+    workload_provider: Any, namespace: str, sandbox_id: str
+) -> tuple[Any, bool]:
+    workload, from_cache = workload_provider.get_workload_with_source(sandbox_id, namespace)
+    return _require_owned_workload(workload, sandbox_id), from_cache
+
+
+def _refresh_owned_workload(
+    provider: Any, namespace: str, sandbox_id: str, previous: dict[str, Any]
+) -> dict[str, Any]:
+    """Confirm the exact cached resource, not another candidate for the same public ID."""
+    metadata = previous["metadata"]
+    workload = provider.get_live_workload_by_name(metadata["name"], namespace)
+    current = _require_owned_workload(workload, sandbox_id)
+    if current["metadata"].get("uid") != metadata.get("uid"):
+        raise _build_sandbox_not_found_error(sandbox_id)
+    return current
+
+
+def _require_owned_workload(workload: Any, sandbox_id: str) -> Any:
     if not workload:
         raise _build_sandbox_not_found_error(sandbox_id)
+    _enforce_tenant_ownership(workload, sandbox_id)
     return workload
 
 

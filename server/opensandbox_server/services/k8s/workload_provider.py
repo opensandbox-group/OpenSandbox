@@ -19,7 +19,7 @@ Abstract workload provider interface for Kubernetes resources.
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Callable, Dict, List, Any, Mapping, Optional
+from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Any, Mapping, Optional
 
 from fastapi import HTTPException, status
 from kubernetes.client import ApiException
@@ -138,7 +138,23 @@ class WorkloadProvider(ABC):
     ) -> Optional[Any]:
         """Get workload by sandbox ID; returns None when not found."""
         pass
-    
+
+    def get_workload_with_source(
+        self, sandbox_id: str, namespace: str, *, allow_informer_start: bool = True
+    ) -> tuple[Any, bool]:
+        """Return the workload and whether it came from the informer.
+
+        Only report a cache hit for a CRD that can be refreshed by
+        ``CRDWorkloadProvider.get_live_workload_by_name``. Custom reads are
+        authoritative by default.
+        """
+        # Older providers only accept sandbox_id and namespace.
+        if allow_informer_start:
+            return self.get_workload(sandbox_id=sandbox_id, namespace=namespace), False
+        return self.get_workload(
+            sandbox_id=sandbox_id, namespace=namespace, allow_informer_start=False
+        ), False
+
     @abstractmethod
     def delete_workload(self, sandbox_id: str, namespace: str) -> None:
         """Delete a workload resource, raising ApiException on failure."""
@@ -276,6 +292,12 @@ class WorkloadProvider(ABC):
     def get_endpoint_info(self, workload: Any, port: int, sandbox_id: str) -> Optional[Endpoint]:
         """Return the sandbox endpoint, or None when not available."""
         pass
+
+    def get_endpoint_info_after_refresh(
+        self, previous: Any, workload: Any, port: int, sandbox_id: str
+    ) -> Optional[Endpoint]:
+        """Reuse provider-specific lookups when the initial endpoint was missing."""
+        return self.get_endpoint_info(workload, port, sandbox_id)
 
     def validate_create_request(
         self, request: CreateSandboxRequest, namespace: str
@@ -575,3 +597,56 @@ class WorkloadProvider(ABC):
             "did not match pod's node selector",
         )
         return any(pattern in normalized for pattern in standard_patterns)
+
+
+class CRDWorkloadProvider(WorkloadProvider):
+    """Shared lookup for providers that read Kubernetes custom resources by name."""
+
+    def _resource_name_candidates(self, sandbox_id: str) -> Iterable[str]:
+        yield sandbox_id
+        legacy = self.legacy_resource_name(sandbox_id)
+        if legacy != sandbox_id:
+            yield legacy
+
+    def _read_crd(
+        self, sandbox_id: str, namespace: str, *, allow_informer_start: bool
+    ) -> tuple[Optional[Dict[str, Any]], bool]:
+        for name in self._resource_name_candidates(sandbox_id):
+            workload, cached = self.k8s_client.get_custom_object_with_source(
+                group=self.group,
+                version=self.version,
+                namespace=namespace,
+                plural=self.plural,
+                name=name,
+                allow_informer_start=allow_informer_start,
+            )
+            if workload:
+                return workload, cached
+        return None, False
+
+    def get_workload(
+        self, sandbox_id: str, namespace: str, *, allow_informer_start: bool = True
+    ) -> Optional[Dict[str, Any]]:
+        workload, _ = self._read_crd(
+            sandbox_id, namespace, allow_informer_start=allow_informer_start
+        )
+        return workload
+
+    def get_workload_with_source(
+        self, sandbox_id: str, namespace: str, *, allow_informer_start: bool = True
+    ) -> tuple[Any, bool]:
+        # A provider may install a filter or a name mapping on the instance or class.
+        if (
+            "get_workload" in vars(self)
+            or type(self).get_workload is not CRDWorkloadProvider.get_workload
+        ):
+            return super().get_workload_with_source(
+                sandbox_id, namespace, allow_informer_start=allow_informer_start
+            )
+        return self._read_crd(sandbox_id, namespace, allow_informer_start=allow_informer_start)
+
+    def get_live_workload_by_name(self, name: str, namespace: str) -> Optional[Dict[str, Any]]:
+        """Read the exact matched CRD without consulting the informer or trying aliases."""
+        return self.k8s_client.get_custom_object(
+            self.group, self.version, namespace, self.plural, name, use_cache=False
+        )
