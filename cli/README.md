@@ -205,7 +205,7 @@ osb sandbox create -f sandbox-request.json -o json
 
 - Exactly one of `image` (string or `{ "uri": ..., "auth": { "username": ..., "password": ... } }`), `templateId`, or `snapshotId` is required (unless `extensions.poolRef` selects a pool); `timeout` is integer seconds, or `null` for manual cleanup.
 - Supported fields: `image`, `templateId`, `snapshotId`, `platform`, `timeout`, `resourceLimits`, `resourceRequests`, `env`, `metadata`, `extensions`, `entrypoint`, `networkPolicy`, `credentialProxy`, `secureAccess`, `volumes`, `lifecycle`.
-- `-f` cannot be combined with request-building flags; `--skip-health-check`, `--ready-timeout`, and `-o` still apply. In template mode the file may only set `timeout`, `env`, `metadata`, `extensions`, `networkPolicy`, and `lifecycle.idlePolicy` alongside `templateId` (a finite `timeout` is required). `env` has the same runtime override semantics as `--env`; an empty object is accepted.
+- `-f` cannot be combined with request-building flags; `--skip-health-check`, `--ready-timeout`, and `-o` still apply. In template mode the file may only set `timeout`, `env`, `metadata`, `extensions`, `networkPolicy`, and `lifecycle.idlePolicy` alongside `templateId` (a finite `timeout` is required). Non-empty `env` requires `extensions["bootstrap.execd.runtime-init"] = "enable"` and has the same runtime override semantics as `--env`; an empty object is accepted without the extension.
 
 ### Manage templates
 

@@ -664,10 +664,15 @@ def test_map_template_without_runtime_init_extension_uses_legacy_binding():
     assert not create.envs
 
 
-@pytest.mark.parametrize("env", [{}, {"APP_ENV": "production"}])
-def test_map_template_env_requires_runtime_init_extension(env):
+def test_map_template_empty_env_without_runtime_init_uses_legacy_binding():
+    create = _map_template(_template_request(runtime_init=False, env={}))
+    assert [binding.handler for binding in create.action_bindings] == ["egress"]
+    assert not create.envs
+
+
+def test_map_template_env_requires_runtime_init_extension():
     with pytest.raises(UnsupportedFieldError, match="bootstrap.execd.runtime-init"):
-        _map_template(_template_request(runtime_init=False, env=env))
+        _map_template(_template_request(runtime_init=False, env={"APP_ENV": "production"}))
 
 
 @pytest.mark.parametrize("value", ["", "1", "true", "false", "ENABLE"])
@@ -956,6 +961,16 @@ def test_map_snapshot_legacy_without_runtime_init_skips_binding_and_env_check():
     request = _snapshot_restore_request({"cpu": "2", "memory": "1Gi"})
     request.snapshot_id = "snap-1"
     request._resolved_snapshot_runtime_envs = None
+    create = map_create_request(request, "clone-1", "ns-1", now=NOW)
+    assert [binding.handler for binding in create.action_bindings] == ["egress"]
+    assert not create.envs
+
+
+def test_map_snapshot_empty_env_without_runtime_init_uses_legacy_binding():
+    request = _snapshot_restore_request({"cpu": "2", "memory": "1Gi"})
+    request.snapshot_id = "snap-1"
+    request._resolved_snapshot_runtime_envs = None
+    request.env = {}
     create = map_create_request(request, "clone-1", "ns-1", now=NOW)
     assert [binding.handler for binding in create.action_bindings] == ["egress"]
     assert not create.envs

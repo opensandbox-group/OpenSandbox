@@ -647,17 +647,19 @@ class SandboxSync:
         from the template's golden image and cannot be overridden here. Only
         env, metadata, network policy, extensions and the control-plane
         ``idle_policy`` (OSEP-0024 ``lifecycle.idlePolicy``) may accompany the
-        template id, and the timeout is required. Every create requires a
-        runtime-init-capable pool to bind the new sandbox ID, even without env
-        or authentication.
+        template id, and the timeout is required. Without ``env`` or
+        ``extensions["bootstrap.execd.runtime-init"] = "enable"``, template
+        creates remain compatible with legacy pools. Passing ``env`` requires
+        that opt-in extension on a runtime-init-capable pool.
 
         Args:
             template_id: ID of a ``Succeeded`` fsb template (see
                 ``SandboxManagerSync.create_template``)
             timeout: Maximum sandbox lifetime (required in template mode)
             ready_timeout: Total budget for endpoint publication and health checks.
-            env: Runtime environment overrides for new commands/sessions; does not
-                restart the entrypoint.
+            env: Runtime environment overrides for new standard commands and
+                bash/PTY sessions (requires ``extensions={"bootstrap.execd.runtime-init": "enable"}``);
+                does not restart the entrypoint.
             metadata: Custom metadata for the sandbox
             network_policy: Optional outbound network policy (egress).
             extensions: Opaque extension parameters passed through to the server as-is.

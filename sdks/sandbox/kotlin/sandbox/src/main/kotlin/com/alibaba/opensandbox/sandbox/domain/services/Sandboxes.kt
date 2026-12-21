@@ -174,9 +174,11 @@ interface Sandboxes {
      * Creates a sandbox from a fsb golden-image template.
      *
      * Template mode fixes the workload shape on the server, and [timeout] is required.
-     * Every create requires a runtime-init-capable pool to bind the new sandbox ID,
-     * even without env or authentication. Use the env overload for overrides that
-     * affect only new commands and sessions without restarting the entrypoint.
+     * Without env or `extensions["bootstrap.execd.runtime-init"] = "enable"`, template
+     * creates remain compatible with legacy pools. Passing env requires that opt-in
+     * extension on a runtime-init-capable pool; use the env overload for overrides
+     * that affect only new standard commands and bash/PTY sessions without restarting
+     * the entrypoint.
      *
      * @param templateId Unique identifier of a `Succeeded` template owned by the requester
      * @param timeout Sandbox lifetime. Required in template mode.
@@ -208,9 +210,11 @@ interface Sandboxes {
      *
      * Template mode fixes the workload shape on the server, and [timeout] is required.
      * The idle policy is control-plane state (OSEP-0024), not workload shape.
-     * Every create requires a runtime-init-capable pool to bind the new sandbox ID,
-     * even without env or authentication. Use the env overload for overrides that
-     * affect only new commands and sessions without restarting the entrypoint.
+     * Without env or `extensions["bootstrap.execd.runtime-init"] = "enable"`, template
+     * creates remain compatible with legacy pools. Passing env requires that opt-in
+     * extension on a runtime-init-capable pool; use the env overload for overrides
+     * that affect only new standard commands and bash/PTY sessions without restarting
+     * the entrypoint.
      *
      * @param templateId Unique identifier of a `Succeeded` template owned by the requester
      * @param timeout Sandbox lifetime. Required in template mode.

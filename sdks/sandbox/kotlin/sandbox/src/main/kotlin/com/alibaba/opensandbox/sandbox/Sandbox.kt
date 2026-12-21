@@ -1811,10 +1811,11 @@ class Sandbox internal constructor(
      * Fluent launcher for creating sandbox instances from fsb golden-image templates.
      *
      * Template mode fixes the workload shape on the server. Metadata, network policy,
-     * extensions, idle policy and env may accompany the template id. Every create
-     * requires a runtime-init-capable pool to bind the new sandbox ID, even without
-     * env or authentication. Env applies only to new commands and sessions;
-     * it does not restart the entrypoint or change running processes.
+     * extensions, idle policy and env may accompany the template id. Without env or
+     * `extensions["bootstrap.execd.runtime-init"] = "enable"`, template creates remain
+     * compatible with legacy pools. Passing env requires that opt-in extension on a
+     * runtime-init-capable pool. Env applies only to new standard commands and bash/PTY
+     * sessions; it does not restart the entrypoint or change running processes.
      * Workload-shaping options (image, entrypoint, resources, volumes, platform,
      * lifecycle hooks, credential proxy) are not available, and [timeout] is required.
      *

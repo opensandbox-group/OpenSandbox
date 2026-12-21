@@ -250,13 +250,15 @@ func CreateSandbox(ctx context.Context, config ConnectionConfig, opts SandboxCre
 }
 
 // SandboxFromTemplateOptions configures template-based sandbox creation.
-// Every create requires a runtime-init-capable pool to bind the new sandbox ID, even without env or authentication.
+// Without env or Extensions["bootstrap.execd.runtime-init"] = "enable", template
+// creates remain compatible with legacy pools. Passing env requires that opt-in
+// extension on a runtime-init-capable pool.
 type SandboxFromTemplateOptions struct {
 	// TimeoutSeconds is the sandbox TTL. Required: the server rejects
 	// template-based creation without a timeout.
 	TimeoutSeconds int
 
-	// Env applies only to new commands and sessions without restarting the entrypoint.
+	// Env applies only to new standard commands and bash/PTY sessions without restarting the entrypoint.
 	Env map[string]string
 
 	// Metadata for filtering and tagging.
@@ -289,8 +291,10 @@ type SandboxFromTemplateOptions struct {
 // CreateSandboxFromTemplate creates a new sandbox from a Succeeded fsb
 // template and waits for it to be ready.
 //
-// Every create requires a runtime-init-capable pool to bind the new sandbox ID, even without env or authentication.
-// Env applies only to new commands/sessions without restarting the prewarmed entrypoint.
+// Without env or Extensions["bootstrap.execd.runtime-init"] = "enable", template
+// creates remain compatible with legacy pools. Passing env requires that opt-in
+// extension on a runtime-init-capable pool.
+// Env applies only to new standard commands and bash/PTY sessions without restarting the prewarmed entrypoint.
 func CreateSandboxFromTemplate(ctx context.Context, config ConnectionConfig, templateID string, opts SandboxFromTemplateOptions) (*Sandbox, error) {
 	if templateID == "" {
 		return nil, &InvalidArgumentError{Field: "templateID", Message: "template ID is required"}

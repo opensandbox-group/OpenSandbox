@@ -271,7 +271,7 @@ def map_create_request(
                     f"authenticated snapshot requires extensions[{BOOTSTRAP_EXECD_RUNTIME_INIT_KEY!r}] = 'enable' "
                     "to rebind execd credentials",
                 )
-            if request.env is not None:
+            if request.env:
                 raise UnsupportedFieldError(
                     "env",
                     f"snapshot env requires extensions[{BOOTSTRAP_EXECD_RUNTIME_INIT_KEY!r}] = 'enable'",
@@ -367,7 +367,7 @@ def map_template_create_request(
             handler="runtime-init",
             input=_runtime_init_input(sandbox_id, request.env or {}, execd_access_token_verifier),
         )
-    elif request.env is not None:
+    elif request.env:
         raise UnsupportedFieldError(
             "env",
             f"template env requires extensions[{BOOTSTRAP_EXECD_RUNTIME_INIT_KEY!r}] = 'enable'",

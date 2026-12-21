@@ -61,8 +61,8 @@ class TestSandboxHelp:
         assert result.exit_code == 0
         help_text = " ".join(result.output.split())
         assert "--env" in help_text
-        assert "With --template, overrides env for new commands/sessions" in help_text
-        assert "does not restart the entrypoint" in help_text
+        assert "With --template, requires --extension bootstrap.execd.runtime-init=enable" in help_text
+        assert "without restarting the entrypoint" in help_text
 
     def test_create_help_lists_snapshot_resource_option(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["sandbox", "create", "--help"])

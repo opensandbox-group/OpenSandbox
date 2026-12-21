@@ -647,9 +647,10 @@ export interface CreateSandboxFromTemplateRequest extends Record<string, unknown
    *
    * Template mode fixes the workload shape on the server: env overrides,
    * metadata, network policy, extensions and the idle policy may accompany
-   * the template id, and the timeout is required. Every create requires a
-   * runtime-init-capable pool to bind the new sandbox ID, even without env or
-   * authentication.
+   * the template id, and the timeout is required. Without `env` or
+   * `extensions["bootstrap.execd.runtime-init"] = "enable"`, template creates
+   * remain compatible with legacy pools. Passing `env` requires that opt-in
+   * extension on a runtime-init-capable pool.
    */
   templateId: string;
   /**

@@ -776,10 +776,12 @@ export class Sandbox {
    *
    * Template mode fixes the workload shape on the server: the entrypoint,
    * resources, volumes, platform and lifecycle hooks of the sandbox come from
-   * the template's golden image and cannot be overridden here. Every create
-   * requires a runtime-init-capable pool to bind the new sandbox ID, even
-   * without env or authentication. Env overrides apply only to new
-   * commands/sessions; they do not restart the restored entrypoint.
+   * the template's golden image and cannot be overridden here. Without `env` or
+   * `extensions["bootstrap.execd.runtime-init"] = "enable"`, template creates
+   * remain compatible with legacy pools. Passing `env` requires that opt-in
+   * extension on a runtime-init-capable pool. Env overrides apply only to new
+   * standard commands and bash/PTY sessions; they do not restart the restored
+   * entrypoint.
    * Metadata, network policy, extensions and the OSEP-0024 idle policy
    * (control-plane state, not workload shape) may also accompany the template
    * id, and the timeout is required.

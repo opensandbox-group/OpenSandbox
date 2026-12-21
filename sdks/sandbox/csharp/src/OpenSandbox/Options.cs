@@ -160,9 +160,11 @@ public class SandboxCreateOptions
 /// resources, volumes, platform and lifecycle hooks come from the template's
 /// golden image and cannot be overridden here. Metadata, network policy,
 /// extensions, idle policy and env may accompany the template id, and the
-/// timeout is required. Every create requires a runtime-init-capable pool to bind
-/// the new sandbox ID, even without env or authentication. Env applies only to
-/// new commands and sessions; it does not restart the entrypoint.
+/// timeout is required. Without env or <c>extensions["bootstrap.execd.runtime-init"] = "enable"</c>,
+/// template creates remain compatible with legacy pools. Passing env requires
+/// <c>extensions["bootstrap.execd.runtime-init"] = "enable"</c> on a runtime-init-capable
+/// pool; env applies only to new standard commands and bash/PTY sessions and does not
+/// restart the entrypoint.
 /// </remarks>
 public class SandboxCreateFromTemplateOptions
 {
