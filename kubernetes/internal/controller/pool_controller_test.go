@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/rand"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -2034,7 +2035,7 @@ var _ = Describe("Pool name boundaries", func() {
 			Expect(k8sClient.Create(ctx, pool)).To(Succeed())
 			DeferCleanup(func() { Expect(kclient.IgnoreNotFound(k8sClient.Delete(ctx, pool))).To(Succeed()) })
 			labelValue := pool.Name
-			if len(pool.Name) > 63 {
+			if len(pool.Name) > validation.LabelValueMaxLength {
 				labelValue = "uid_" + string(pool.UID)
 			}
 			Eventually(func(g Gomega) {
