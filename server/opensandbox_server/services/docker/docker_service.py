@@ -864,6 +864,11 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         sandbox_env: Optional[Dict[str, Optional[str]]] = None,
         egress_env: Optional[Dict[str, Optional[str]]] = None,
     ) -> CreateSandboxResponse:
+        """Provision a sandbox container, runtime, and initial expiration timer.
+
+        Precondition: the caller must hold ``self._sandbox_lifecycle_lock(sandbox_id)``.
+        The lock is non-reentrant, so this method and its helpers must not acquire it again.
+        """
         if sandbox_env is None and egress_env is None:
             sandbox_env, egress_env = split_egress_env(request.env)
         patched_request = request.model_copy(update={"env": sandbox_env or None})

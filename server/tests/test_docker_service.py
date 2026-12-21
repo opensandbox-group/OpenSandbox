@@ -289,6 +289,110 @@ async def test_create_sandbox_orders_lifecycle_calls_sent_while_provisioning(moc
 
 @pytest.mark.asyncio
 @patch("opensandbox_server.services.docker.docker_service.docker")
+async def test_create_sandbox_orders_delete_sent_while_provisioning(mock_docker, tmp_path):
+    """A delete sent while create is still provisioning must wait until create finishes.
+
+    Without holding the lifecycle lock across provisioning, delete removed the
+    container before create started it, causing create to fail with 500
+    (DockerNotFound). With the lock held, create completes normally and delete
+    then removes the container, expiration tracking, and persisted metadata.
+    """
+    container = MagicMock()
+    container_removed = threading.Event()
+
+    def remove_container(*args, **kwargs):
+        container_removed.set()
+
+    def start_container():
+        if container_removed.is_set():
+            raise DockerNotFound("No such container")
+
+    container.remove.side_effect = remove_container
+    container.start.side_effect = start_container
+
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    mock_client.api.create_host_config.return_value = {}
+    mock_client.api.create_container.return_value = {"Id": "cid"}
+    mock_client.containers.get.return_value = container
+    mock_docker.from_env.return_value = mock_client
+
+    metadata_root = tmp_path / "metadata"
+    service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(root=metadata_root)
+    request = CreateSandboxRequest(
+        image=ImageSpec(uri="python:3.11"),
+        timeout=120,
+        resourceLimits=ResourceLimits(root={}),
+        env={},
+        metadata={},
+        entrypoint=["python"],
+    )
+    delete_started = threading.Event()
+    delete_done = threading.Event()
+    delete_finished_during_provision = False
+    delete_errors: list[BaseException] = []
+    delete_threads: list[threading.Thread] = []
+
+    def provision_step(created_container, sandbox_id, *args, **kwargs):
+        nonlocal delete_finished_during_provision
+        created_container.attrs = {
+            "Config": {
+                "Labels": {
+                    SANDBOX_ID_LABEL: sandbox_id,
+                }
+            }
+        }
+        service._metadata_store.set_transition(sandbox_id, "Running", datetime.now(timezone.utc))
+
+        def delete():
+            delete_started.set()
+            try:
+                with patch.object(
+                    service, "_get_container_by_sandbox_id", return_value=created_container
+                ):
+                    service.delete_sandbox(sandbox_id)
+            except BaseException as exc:  # noqa: BLE001
+                delete_errors.append(exc)
+            finally:
+                delete_done.set()
+
+        t = threading.Thread(target=delete)
+        delete_threads.append(t)
+        t.start()
+        delete_started.wait(5)
+        # delete_sandbox must stay blocked until _provision_sandbox releases the lock.
+        delete_finished_during_provision = delete_done.wait(0.2)
+
+    with (
+        patch.object(service, "_ensure_image_available"),
+        patch.object(service, "_prepare_sandbox_runtime", side_effect=provision_step),
+        patch(
+            "opensandbox_server.services.docker.docker_service.allocate_port_bindings",
+            return_value={
+                "44772": ("0.0.0.0", 40001),
+                "8080": ("0.0.0.0", 40002),
+            },
+        ),
+    ):
+        response = await service.create_sandbox(request)
+
+    delete_threads[0].join(5)
+    assert delete_started.is_set()
+    assert not delete_finished_during_provision
+    assert delete_done.is_set()
+    assert not delete_errors
+    container.start.assert_called_once()
+    container.kill.assert_called_once()
+    container.remove.assert_called_once_with(force=True)
+    assert response.id not in service._sandbox_expirations
+    assert response.id not in service._expiration_timers
+    assert service._metadata_store.get_transition_time(response.id, "Running") is None
+    assert [p for p in metadata_root.rglob("*") if p.is_file()] == []
+
+
+@pytest.mark.asyncio
+@patch("opensandbox_server.services.docker.docker_service.docker")
 async def test_create_sandbox_unconfines_system_paths_for_bwrap_isolation(mock_docker):
     mock_client = MagicMock()
     mock_client.containers.list.return_value = []
