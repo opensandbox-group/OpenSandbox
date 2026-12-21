@@ -419,6 +419,12 @@ func (p *Pipeline) runWorker(ctx context.Context, worker *worker) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+		// Notify any admission that skipped this worker while its predecessor
+		// was still finalizing so it can request an immediate flush now.
+		select {
+		case p.budgetChanged <- struct{}{}:
+		default:
+		}
 	}
 	timer := time.NewTimer(p.cfg.FlushInterval)
 	defer timer.Stop()
@@ -980,6 +986,18 @@ func (p *Pipeline) requestFlushLocked(current *worker, sandboxID string, neededB
 	}
 }
 
+func (w *worker) waitingOnPredecessor() bool {
+	if w.predecessor == nil {
+		return false
+	}
+	select {
+	case <-w.predecessor:
+		return false
+	default:
+		return true
+	}
+}
+
 func (p *Pipeline) wakeWorkersForDeficitLocked(current *worker, matchSandbox bool, sandboxID string, deficit int64) {
 	if deficit <= 0 {
 		return
@@ -988,6 +1006,9 @@ func (p *Pipeline) wakeWorkersForDeficitLocked(current *worker, matchSandbox boo
 	var candidates []*worker
 	for w := range p.budgetWorkers {
 		if matchSandbox && w.budgetSandbox != sandboxID {
+			continue
+		}
+		if w.waitingOnPredecessor() {
 			continue
 		}
 		if w.flushingBytes > 0 {
