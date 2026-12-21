@@ -54,7 +54,7 @@
 # the kind cluster config and the SandboxPool. The verify stages drive the
 # server through the published opensandbox CLI ("osb", built from the
 # checkout by default; OSB_BIN overrides); raw curl remains only for the calls the CLI
-# cannot express (networkpolicy replace PUT, metadata merge-patch, snapshot
+# cannot express (networkpolicy PATCH/DELETE, metadata merge-patch, snapshot
 # re-entry fence, rootfs-only snapshot mode) plus the gateway /ping probes.
 #
 # Usage:
@@ -3146,7 +3146,7 @@ node_agent_up() {
 }
 
 # Raw curl, kept for the calls the CLI cannot express (networkpolicy
-# replace PUT, metadata merge-patch, snapshot re-entry fence).
+# PATCH/DELETE, metadata merge-patch, snapshot re-entry fence).
 server_api() { # method path [json-body]
 	local method="$1" path="$2" body="${3:-}"
 	if [[ -n "$body" ]]; then
@@ -3283,12 +3283,15 @@ verify_one_sandbox() { # <label> <ping-budget-ms> [template-id]
 	log "verify ($label): CR at ping: server=$state raw=${raw:-unreachable}"
 	pass "execd /ping 200 through the signed gateway route (44772)"
 	wait_for "egress policy enforcing (networkPolicy -> egress action binding -> nft)" 120 verify_policy_enforced
-	# Policy UPDATE path (raw PUT: the CLI only has merge-style patches).
-	local put_body
-	put_body="$(jq -n '{defaultAction: "deny", egress: [{action: "allow", target: "github.com"}]}')"
-	server_api PUT "/sandboxes/$VERIFY_ID/networkpolicy" "$put_body" >/dev/null \
-		|| fail "PUT networkpolicy failed for $VERIFY_ID: $(printf '%s' "$put_body" | head -c 200)"
-	wait_for "policy update converged (PUT -> ReplaceActionBindings -> egress)" 120 verify_policy_updated
+	# Policy UPDATE path: merge github.com via PATCH and drop bootstrap targets via DELETE.
+	local patch_body delete_body
+	patch_body='[{"action":"allow","target":"github.com"}]'
+	delete_body='["example.com","*.opensandbox.ai"]'
+	server_api PATCH "/sandboxes/$VERIFY_ID/networkpolicy" "$patch_body" >/dev/null \
+		|| fail "PATCH networkpolicy failed for $VERIFY_ID"
+	server_api DELETE "/sandboxes/$VERIFY_ID/networkpolicy" "$delete_body" >/dev/null \
+		|| fail "DELETE networkpolicy failed for $VERIFY_ID"
+	wait_for "policy update converged (PATCH/DELETE -> egress)" 120 verify_policy_updated
 	# Re-sample the CR state: an early Failed observation may converge late.
 	local state_final
 	state_final="$(osb_api sandbox get "$VERIFY_ID" -o json 2>/dev/null | jq -r '.status.state // empty')"

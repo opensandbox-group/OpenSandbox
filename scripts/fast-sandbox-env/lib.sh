@@ -480,7 +480,7 @@ ensure_image() { # image -> pull only when missing locally
 	docker pull -q "$1" >/dev/null || die "image $1 is not available locally and the pull failed (pre-load it with docker load, or override the *_IMAGE variable)"
 }
 # Raw curl, kept for the calls the CLI cannot express (networkpolicy
-# replace PUT, metadata merge-patch, snapshot re-entry fence).
+# PATCH/DELETE, metadata merge-patch, snapshot re-entry fence).
 server_api() { # method path [json-body]
 	local method="$1" path="$2" body="${3:-}"
 	if [[ -n "$body" ]]; then

@@ -89,52 +89,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-    put:
-      tags: [Sandboxes]
-      operationId: replaceSandboxNetworkPolicy
-      summary: Replace the complete sandbox network policy
-      description: |
-        Replaces defaultAction and all rules, rather than merging them. Fsb
-        relays the replacement to the egress-held policy record through the
-        FastPath handler relay — the ack means the egress applied it (and, with
-        policy persistence, that it is durable). The create-time binding input
-        is the bootstrap only; runtime changes never rewrite it, and a paused
-        (sealed) sandbox rejects mutations until resume. Other backends proxy
-        the sandbox-side egress service.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/NetworkPolicy'
-      responses:
-        '200':
-          description: Committed policy intent; Fsb omits enforcementMode.
-          headers:
-            X-Request-ID:
-              $ref: '#/components/headers/XRequestId'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/PolicyStatusResponse'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/NotFound'
-        '409':
-          $ref: '#/components/responses/Conflict'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-        '503':
-          description: FastPath or policy state is temporarily unavailable.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
     patch:
       tags: [Sandboxes]
       operationId: patchSandboxNetworkPolicy

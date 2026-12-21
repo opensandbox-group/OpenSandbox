@@ -36,17 +36,7 @@ export interface paths {
          *     lifecycle API authentication.
          */
         get: operations["getSandboxNetworkPolicy"];
-        /**
-         * Replace the complete sandbox network policy
-         * @description Replaces defaultAction and all rules, rather than merging them. Fsb
-         *     relays the replacement to the egress-held policy record through the
-         *     FastPath handler relay — the ack means the egress applied it (and, with
-         *     policy persistence, that it is durable). The create-time binding input
-         *     is the bootstrap only; runtime changes never rewrite it, and a paused
-         *     (sealed) sandbox rejects mutations until resume. Other backends proxy
-         *     the sandbox-side egress service.
-         */
-        put: operations["replaceSandboxNetworkPolicy"];
+        put?: never;
         post?: never;
         /**
          * Delete sandbox network policy rules by target
@@ -2784,49 +2774,6 @@ export interface operations {
             409: components["responses"]["Conflict"];
             500: components["responses"]["InternalServerError"];
             /** @description Policy state is temporarily unavailable. */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    replaceSandboxNetworkPolicy: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Unique sandbox identifier */
-                sandboxId: components["parameters"]["SandboxId"];
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["NetworkPolicy"];
-            };
-        };
-        responses: {
-            /** @description Committed policy intent; Fsb omits enforcementMode. */
-            200: {
-                headers: {
-                    "X-Request-ID": components["headers"]["XRequestId"];
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PolicyStatusResponse"];
-                };
-            };
-            400: components["responses"]["BadRequest"];
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
-            404: components["responses"]["NotFound"];
-            409: components["responses"]["Conflict"];
-            500: components["responses"]["InternalServerError"];
-            /** @description FastPath or policy state is temporarily unavailable. */
             503: {
                 headers: {
                     [name: string]: unknown;
