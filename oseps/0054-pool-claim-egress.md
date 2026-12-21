@@ -81,7 +81,7 @@ The result is that pooled sandboxes cannot isolate egress policy or control-plan
 | R5 | The sidecar rejects protected policy and vault API calls with the bootstrap token after a successful claim, accepts the per-claim token, and treats idempotent retries for the same claim as success while rejecting a different claim with `409`. |
 | R6 | If the claim call fails or times out, the controller retries with backoff and does not mark the BatchSandbox `Running`; after the retry budget the claim fails, the allocated Pod is released, and the failure is surfaced on the BatchSandbox and to the server caller. |
 | R7 | Claim policy replaces the template policy for that claim (PUT semantics), not merges with it. When the request omits `networkPolicy`, the sidecar keeps its template policy and only rotates to the per-claim token. |
-| R8 | In v1, opted-in Pools require `recycleStrategy.type: Delete` and `restartPolicy: Never` in the Pool template. Released Pods are deleted and replaced with fresh Pods that start from the bootstrap credential and template policy. |
+| R8 | In v1, opted-in Pools require `recycleStrategy.type: Delete`, `restartPolicy: Never`, `shareProcessNamespace: false`, and `hostPID: false` in the Pool template. Released Pods are deleted and replaced with fresh Pods that start from the bootstrap credential and template policy. |
 | R9 | The controller reads the bootstrap token from the referenced Secret using the uncached API reader and namespace-scoped RBAC limited to `get` on that Secret; it does not gain cluster-wide Secret permissions. |
 | R10 | Existing `GET/PUT/PATCH/DELETE /sandboxes/{id}/networkpolicy` and `/sandboxes/{id}/credential-vault` routes work for claimed Pool sandboxes using the per-claim token annotation. |
 | R11 | The claim call bypasses environment HTTP proxies and does not follow redirects. It has a bounded timeout and never logs tokens. |
@@ -124,7 +124,8 @@ controller marks BatchSandbox Running; server/caller can use the sandbox
 - **One claim per Pod lifecycle.** The per-claim state lives in the sidecar process. `Delete` recycling replaces the Pod, so there is no stale state to reset. `Restart` and `Noop` recycling would restart or reuse the same sidecar process and are therefore out of scope for v1; an opted-in Pool with another recycle strategy is rejected or reported as not ready.
 - **Policy before traffic.** The controller applies the claim binding before marking the BatchSandbox `Running`; the server's create wait returns only after `Running`, so callers do not observe a sandbox whose policy is still the template policy.
 - **No CRD schema changes.** Opt-in and bootstrap Secret references use Pool metadata annotations; claim data uses BatchSandbox annotations. The existing `PoolSpec.Template` and `BatchSandboxSpec` stay unchanged.
-- **Bootstrap credential trust.** The bootstrap token is a pool-wide credential delivered to the sidecar through the Pod template. It only authorizes `/claim` and pre-claim protected calls; after claim it is rejected on protected APIs. Anyone who can call a pre-claim Pod IP:18080 with the bootstrap token could claim it, so the Pod network and the bootstrap Secret must be scoped to the tenant.
+- **Bootstrap credential trust.** The bootstrap token is a pool-wide credential delivered to the sidecar through the Pod template. It only authorizes `/claim` and pre-claim protected calls; after claim it is rejected on protected APIs. Anyone who can call a pre-claim Pod IP:18080 with the bootstrap token could claim it, so the Pod network and the bootstrap Secret must be scoped to the tenant. Claim-mode Pods also require PID namespace isolation (`shareProcessNamespace: false`, `hostPID: false`) so the workload cannot read the sidecar's environment through `/proc`; a shared PID namespace would expose the bootstrap token and allow a peer workload to pre-claim another Pool Pod with an attacker-chosen token and policy.
+- **Auto-assigned claims.** `extensions.poolRef: "*"` selects the concrete Pool in the controller after the server creates the BatchSandbox, so the server cannot know whether the chosen Pool is opted in. With `networkPolicy`, `"*"` is rejected in v1. Without `networkPolicy`, the controller creates the per-claim token and claim identity after selecting an opted-in Pool (see [Controller claim ordering](#controller-claim-ordering)); if the selected Pool is not opted in, existing behavior applies.
 - **Internal hop is HTTP on the Pod network in v1.** The controller-to-sidecar `/claim` call uses the Pod IP and the existing egress HTTP port. TLS on that hop can be layered later without changing the claim payload.
 - **No policy annotation when omitted.** If a caller claims an opted-in Pool without `networkPolicy`, the sidecar keeps the Pool template's baked policy and rotates only the token. This preserves template-only egress controls while still giving each claim a distinct token.
 - **Credential Vault.** The per-claim token also authenticates `/credential-vault` calls through the existing server proxy; per-claim `credentialProxy.enabled` toggling remains unsupported in v1.
@@ -155,6 +156,7 @@ Pool template requirements for an opted-in Pool:
 - The template includes the egress sidecar container with `OPENSANDBOX_EGRESS_POOL_CLAIM=true`.
 - The sidecar's `OPENSANDBOX_EGRESS_TOKEN` comes from the bootstrap Secret (`valueFrom.secretKeyRef` on the named Secret and key `token`), not a literal shared value.
 - `spec.template.spec.restartPolicy` is `Never`, and `spec.recycleStrategy.type` is `Delete` (the default).
+- `spec.template.spec.shareProcessNamespace` is `false` (or unset) and `spec.template.spec.hostPID` is `false` (or unset), so the workload container cannot read the sidecar's `/proc/<pid>/environ` and recover the pool bootstrap token. A template that needs a shared PID namespace must wait for a per-Pod bootstrap credential or a different claim boundary.
 - The sidecar image supports the `/claim` endpoint (version check is documented in upgrade notes).
 
 The server validates these requirements when a request uses the opted-in Pool with `networkPolicy` (and on any `poolRef` claim to an opted-in Pool when minting a token). The Pool controller may also emit a warning Event for a misconfigured opted-in Pool so operators see the problem before creating sandboxes. Missing or malformed opt-in configuration returns `400 INVALID_PARAMETER` with an actionable message; a non-opted-in Pool keeps the existing `400` that `networkPolicy cannot be used together with extensions.poolRef`.
@@ -163,7 +165,7 @@ The server validates these requirements when a request uses the opted-in Pool wi
 
 In `batchsandbox_provider.py`:
 
-- `validate_create_request` reads the referenced Pool when `extensions.poolRef` is set (the existing `_ensure_pool_ref_exists` path already fetches it). If `networkPolicy` is present and the Pool is opted in, accept it; if the Pool is not opted in, keep the existing `400`. Auto-assigned pools (`extensions.poolRef: "*"`) choose the Pool in the controller after create, so `networkPolicy` with `"*"` is rejected with an actionable `400` in v1; callers name the opted-in Pool explicitly.
+- `validate_create_request` reads the referenced Pool when `extensions.poolRef` is set (the existing `_ensure_pool_ref_exists` path already fetches it). If `networkPolicy` is present and the Pool is opted in, accept it; if the Pool is not opted in, keep the existing `400`. Auto-assigned pools (`extensions.poolRef: "*"`) choose the Pool in the controller after create, so `networkPolicy` with `"*"` is rejected with an actionable `400` in v1; callers name the opted-in Pool explicitly. Without `networkPolicy`, `"*"` remains allowed and the controller creates the claim binding if the selected Pool is opted in.
 - `credentialProxy.enabled` with `poolRef` remains rejected in v1.
 - When creating an opted-in Pool claim, `create_helpers.py` mints `egress_auth_token = egress_token_factory()` and writes:
   - `opensandbox.io/egress-auth-token`: the per-claim token (existing key, consumed by `endpoint_resolver.py` and the server proxy).
@@ -176,12 +178,13 @@ In `batchsandbox_provider.py`:
 
 In the BatchSandbox controller's pool allocation path:
 
-1. Allocate Pod(s) through the existing `allocator` and persist `sandbox.opensandbox.io/alloc-status` as today.
-2. If the BatchSandbox has `claim-egress-id` (or the referenced Pool is opted in), resolve the bootstrap token from the Pool's `egress-bootstrap-secret` Secret using the uncached `APIReader`.
-3. For each allocated Pod, call `PUT http://<podIP>:18080/claim` with `Authorization: Bearer <bootstrap token>` (or the per-claim token on retries after a partial success) and the JSON body described below. The request uses a dedicated HTTP client with proxy bypass, no redirect following, and a bounded timeout (for example 5 seconds).
-4. Only after every allocated Pod returns 200, update the BatchSandbox status as today so it becomes `Running`.
-5. On failure, record an event/condition (`ClaimEgressFailed`) and retry with backoff while the BatchSandbox is still Pending. After the retry budget, mark the claim failed, release the allocated Pod(s) through the existing release path so they are recycled/deleted, and let the server report the failure to the caller.
-6. If the controller restarts mid-claim, it repeats step 2–4 idempotently using the annotations on the BatchSandbox; a sidecar that already applied the claim accepts a retry authenticated with the claim token, and the controller uses the per-claim token when present.
+1. Allocate Pod(s) through the existing `allocator` and persist `sandbox.opensandbox.io/alloc-status` as today. For an auto-assigned BatchSandbox (`poolRef: "*"` before assignment), the concrete Pool is known after `assignPool`.
+2. If the selected Pool is opted in and the BatchSandbox has no `claim-egress-id` (the auto-assigned, no-`networkPolicy` path), generate a fresh per-claim token and claim identity and patch the `opensandbox.io/egress-auth-token`, `opensandbox.io/claim-egress-id`, and (if present) `opensandbox.io/claim-egress-policy` annotations before calling `/claim`.
+3. If the BatchSandbox has `claim-egress-id`, resolve the bootstrap token from the Pool's `egress-bootstrap-secret` Secret using the uncached `APIReader`.
+4. For each allocated Pod, call `PUT http://<podIP>:18080/claim` with `Authorization: Bearer <bootstrap token>` (or the per-claim token on retries after a partial success) and the JSON body described below. The request uses a dedicated HTTP client with proxy bypass, no redirect following, and a bounded timeout (for example 5 seconds).
+5. Only after every allocated Pod returns 200, update the BatchSandbox status as today so it becomes `Running`.
+6. On failure, record an event/condition (`ClaimEgressFailed`) and retry with backoff while the BatchSandbox is still Pending. After the retry budget, mark the claim failed, release the allocated Pod(s) through the existing release path so they are recycled/deleted, and let the server report the failure to the caller.
+7. If the controller restarts mid-claim, it repeats steps 2–5 idempotently using the annotations on the BatchSandbox; a sidecar that already applied the claim accepts a retry authenticated with the claim token, and the controller uses the per-claim token when present.
 
 The controller must not mutate the Pod template (pre-created Pods cannot receive new env vars). The claim identity and policy travel only in the `/claim` request body.
 
@@ -245,9 +248,9 @@ Sidecar behavior:
 ### Compatibility and unsupported combinations
 
 - Non-opted-in Pools keep the current behavior: `networkPolicy` with `poolRef` returns `400`, and the template token/policy apply.
-- Opted-in Pools with `networkPolicy` are accepted when the request names the Pool; `extensions.poolRef: "*"` (auto-assign) with `networkPolicy` returns `400` in v1. `credentialProxy.enabled` with `poolRef` remains `400` in v1.
+- Opted-in Pools with `networkPolicy` are accepted when the request names the Pool; `extensions.poolRef: "*"` (auto-assign) with `networkPolicy` returns `400` in v1. `"*"` without `networkPolicy` is supported: the controller mints the claim binding if the selected Pool is opted in. `credentialProxy.enabled` with `poolRef` remains `400` in v1.
 - Forward-mode and scan-detection egress configurations are out of scope for pooled claim mode (the Pool is validated to use the standard sidecar policy server).
-- `restartPolicy: Never` and `recycleStrategy.type: Delete` are required for opted-in Pools; other configurations return a clear validation error.
+- `restartPolicy: Never`, `recycleStrategy.type: Delete`, `shareProcessNamespace: false`, and `hostPID: false` are required for opted-in Pools; other configurations return a clear validation error.
 - No Pool or BatchSandbox CRD schema changes; annotations are additive and ignored by older controllers (an older controller would not apply the claim, so the server/controller versions should be rolled out together for opted-in Pools).
 
 ### Observability
@@ -272,7 +275,7 @@ Sidecar behavior:
   - Create writes `opensandbox.io/egress-auth-token` (fresh random value per create), `opensandbox.io/claim-egress-policy` (canonical JSON, only when requested), and `opensandbox.io/claim-egress-id`.
   - Two creates get different tokens; the token differs from the bootstrap Secret value.
   - Opted-in Pool without `networkPolicy` still gets a per-claim token and no policy annotation.
-  - Missing annotations, wrong recycle/restart settings, missing sidecar claim mode env, or missing bootstrap Secret produce `400 INVALID_PARAMETER`.
+  - Missing annotations, wrong recycle/restart settings, `shareProcessNamespace: true` or `hostPID: true`, missing sidecar claim mode env, or missing bootstrap Secret produce `400 INVALID_PARAMETER`.
   - `credentialProxy.enabled` with `poolRef` remains `400`.
   - `GET /sandboxes/{id}/networkpolicy` and `/credential-vault` proxies attach the per-claim token from the annotation.
 - **Controller envtest**:
@@ -280,6 +283,7 @@ Sidecar behavior:
   - Sidecar failure (500/timeout) keeps the BatchSandbox Pending, retries with backoff, and after the retry budget releases the Pod and reports `ClaimEgressFailed`.
   - Controller restart mid-claim retries idempotently using the per-claim token and completes without reapplying.
   - `Delete` recycle produces a fresh Pod with bootstrap state; `Restart`/`Noop` opted-in Pools are rejected.
+  - Auto-assigned `poolRef: "*"` without `networkPolicy`: when the controller selects an opted-in Pool, it mints and patches the per-claim token/claim-id annotations before `/claim`; when it selects a non-opted-in Pool, no claim binding is created.
   - RBAC test asserts the controller Role has only `get` on the named bootstrap Secret.
 - **Sidecar unit tests**:
   - Pre-claim `/policy` requires the bootstrap token; `/healthz` is open.
@@ -318,7 +322,7 @@ Sidecar behavior:
 ## Upgrade & Migration Strategy
 
 - Deploy the updated egress sidecar image (with `/claim`), controller, and server. Existing Pools and template-mode sandboxes keep working unchanged.
-- Opt a Pool in by adding the two annotations, setting `OPENSANDBOX_EGRESS_POOL_CLAIM=true`, sourcing `OPENSANDBOX_EGRESS_TOKEN` from the bootstrap Secret, and setting `recycleStrategy.type: Delete` and `restartPolicy: Never`. Create the bootstrap Secret and controller Role/RoleBinding.
+- Opt a Pool in by adding the two annotations, setting `OPENSANDBOX_EGRESS_POOL_CLAIM=true`, sourcing `OPENSANDBOX_EGRESS_TOKEN` from the bootstrap Secret, and setting `recycleStrategy.type: Delete`, `restartPolicy: Never`, `shareProcessNamespace: false`, and `hostPID: false`. Create the bootstrap Secret and controller Role/RoleBinding.
 - Existing non-opted-in Pools keep rejecting `networkPolicy` with `poolRef`; no migration is required until a Pool opts in.
 - Rolling back the server/controller while a Pool remains opted in leaves claim annotations ignored by the older controller, so the sidecar would keep the template policy/token; remove the opt-in annotations or roll back the Pool template before downgrading.
 - No CRD schema change and no persisted data migration.
