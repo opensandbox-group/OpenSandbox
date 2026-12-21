@@ -207,6 +207,8 @@ Available template fields: `.Registry`, `.Namespace`, `.SandboxName`, `.Snapshot
 
 ## Troubleshooting (Kubernetes)
 
+If a Kubernetes snapshot commit fails, the snapshot stays in `Committing` while the `<snapshot-name>-unpause` Job tries to recover the source. If recovery also fails, the snapshot's failure message includes that outcome.
+
 Inspect internal snapshot progress and commit Job logs in the sandbox namespace:
 
 ```bash
