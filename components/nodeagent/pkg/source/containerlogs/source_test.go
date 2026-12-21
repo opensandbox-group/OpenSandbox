@@ -31,6 +31,8 @@ import (
 	"github.com/alibaba/opensandbox/internal/logger"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/api"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/config"
+	"github.com/alibaba/opensandbox/nodeagent/pkg/internal/recordcost"
+	"github.com/alibaba/opensandbox/nodeagent/pkg/pipeline"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/state"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/store"
 	"github.com/fsnotify/fsnotify"
@@ -672,7 +674,7 @@ func TestShortRepairCandidateDoesNotCreateSecondGap(t *testing.T) {
 	runtime := &streamRuntime{
 		resource:  testResource(api.Resource{SandboxID: "sb", Container: "sandbox"}),
 		files:     make(map[string]*fileRuntime),
-		assembler: newAssembler(1024, time.Second),
+		assembler: newAssembler(1024, time.Second, nil),
 		revision:  1,
 		outcome:   outcomeFromState(persisted),
 		persisted: persisted,
@@ -3177,5 +3179,444 @@ func TestSourceReadsCRIAndCommitsAck(t *testing.T) {
 	defer stopCancel()
 	if err := source.Stop(stopCtx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type noopSink struct{}
+
+func (noopSink) Capabilities() api.Capabilities {
+	return api.Capabilities{RecordKinds: []api.RecordKind{api.RecordKindContainerLog}}
+}
+
+func (noopSink) Guarantee() api.DeliveryGuarantee { return api.GuaranteeDurable }
+
+func (noopSink) Consume(context.Context, api.Batch) error { return nil }
+
+func (noopSink) Finalize(context.Context, api.FinalizeRequest) error { return nil }
+
+func (noopSink) Close(context.Context) error { return nil }
+
+func startTestPipeline(t *testing.T, timeout time.Duration, pipe *pipeline.Pipeline, events chan api.SourceEvent) (context.Context, func()) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	done := make(chan error, 1)
+	go func() {
+		err := pipe.Run(ctx, events)
+		done <- err
+		if err != nil && !errors.Is(err, context.Canceled) {
+			cancel()
+		}
+	}()
+	var closed bool
+	shutdown := func() {
+		if closed {
+			return
+		}
+		closed = true
+		cancel()
+		close(events)
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("pipeline failed: %v", err)
+		}
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		if err := pipe.Close(closeCtx); err != nil {
+			t.Errorf("pipeline close failed: %v", err)
+		}
+	}
+	t.Cleanup(shutdown)
+	return ctx, shutdown
+}
+
+func waitForCheckpointOffset(t *testing.T, ctx context.Context, db *state.DB, streamID, path string, want int64) {
+	t.Helper()
+	for {
+		cp, found, err := db.GetFileCheckpoint(streamID, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if found && cp.Offset == want {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for checkpoint offset=%d (got %+v found=%v): %v", want, cp, found, ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func newTestPipeline(t *testing.T, source api.Source, db *state.DB, log logger.Logger, memoryBudget, perSandbox int64, batchMax int) *pipeline.Pipeline {
+	t.Helper()
+	pipe, err := pipeline.New(pipeline.Config{
+		BatchMaxItems:        batchMax,
+		FlushInterval:        20 * time.Millisecond,
+		SinkTimeout:          5 * time.Second,
+		RetryMaxInterval:     50 * time.Millisecond,
+		MemoryBudgetBytes:    memoryBudget,
+		PerSandboxQueueBytes: perSandbox,
+		DropPolicy:           "block",
+	}, source, noopSink{}, db, "target", log, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pipe
+}
+
+func TestInterleavedPartialsStayWithinDefaultAndTightBudgetsUnderBlockPolicy(t *testing.T) {
+	t.Run("default-16MiB-4097-interleaved", func(t *testing.T) {
+		root := t.TempDir()
+		podDir := filepath.Join(root, "ns_pod_uid", "sandbox")
+		if err := os.MkdirAll(podDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(podDir, "0.log")
+		var buf strings.Builder
+		chunk := strings.Repeat("a", 257)
+		for i := 0; i < 4097; i++ {
+			fmt.Fprintf(&buf, "2026-07-23T10:00:00Z stdout P %s\n", chunk)
+			buf.WriteString("2026-07-23T10:00:00Z stderr F err\n")
+		}
+		buf.WriteString("2026-07-23T10:00:00Z stdout F done\n")
+		raw := []byte(buf.String())
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stateDir := t.TempDir()
+		db, err := state.Open(stateDir, "target", 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resource := testResource(api.Resource{SandboxID: "sb", ClusterName: "cluster", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}, podDir)
+		view := &fakeView{resources: []streamResource{resource}, changes: make(chan struct{}, 1)}
+		log, err := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		const maxLine = 1 << 20
+		const perSandbox = 16 << 20
+		srcCfg := sourceConfig{LogRoot: root, ReconcileInterval: time.Hour, MaxLineBytes: maxLine, PartialTimeout: time.Hour, PerSandboxQueueBytes: perSandbox}
+		source := newTestSource(t, srcCfg, view, db, log, nil)
+		pipe := newTestPipeline(t, source, db, log, 256<<20, perSandbox, 256)
+		events := make(chan api.SourceEvent, 64)
+		ctx, shutdown := startTestPipeline(t, 30*time.Second, pipe, events)
+		source.out = events
+		ref := streamRef(resource)
+		runtime, err := source.getOrCreateRuntime(ref, resource)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := source.scanFile(ctx, ref, runtime, path); err != nil {
+			t.Fatalf("scanFile failed: %v", err)
+		}
+		waitForCheckpointOffset(t, ctx, db, ref.ID, path, int64(len(raw)))
+		persisted, found, err := db.GetSourceStream(ref.ID)
+		if err != nil || !found {
+			t.Fatalf("GetSourceStream found=%v err=%v", found, err)
+		}
+		if persisted.HadDrops || len(persisted.Drops) != 0 || len(persisted.LossReasons) != 0 {
+			t.Fatalf("untruncated split recorded drops: hadDrops=%v drops=%d reasons=%v", persisted.HadDrops, len(persisted.Drops), persisted.LossReasons)
+		}
+		shutdown()
+		_ = db.Close()
+
+		reopened, err := state.Open(stateDir, "target", 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+		source2 := newTestSource(t, srcCfg, view, reopened, log, nil)
+		events2 := make(chan api.SourceEvent, 1)
+		source2.out = events2
+		runtime2, err := source2.getOrCreateRuntime(ref, resource)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rescanCtx, rescanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer rescanCancel()
+		if _, err := source2.scanFile(rescanCtx, ref, runtime2, path); err != nil {
+			t.Fatalf("rescan after reopen failed: %v", err)
+		}
+		if len(events2) != 0 {
+			t.Fatalf("rescan emitted %d duplicate events", len(events2))
+		}
+	})
+
+	t.Run("tight-minimum-budget-interleaved", func(t *testing.T) {
+		root := t.TempDir()
+		podDir := filepath.Join(root, "ns_pod_uid", "sandbox")
+		if err := os.MkdirAll(podDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(podDir, "0.log")
+		var buf strings.Builder
+		for i := 0; i < 20; i++ {
+			fmt.Fprintf(&buf, "2026-07-23T10:00:00Z stdout P %s\n", strings.Repeat("x", 64))
+			buf.WriteString("2026-07-23T10:00:00Z stderr F err\n")
+		}
+		buf.WriteString("2026-07-23T10:00:00Z stdout F end\n")
+		raw := []byte(buf.String())
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		db, err := state.Open(t.TempDir(), "target", 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		const maxLine = 1024
+		const node = "node-1"
+		const cluster = "prod-a"
+		minBudget := recordcost.ContainerLogBytes(maxLine, root, node, cluster)
+		resource := testResource(api.Resource{SandboxID: "sb", ClusterName: cluster, Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: node, Container: "sandbox"}, podDir)
+		view := &fakeView{resources: []streamResource{resource}, changes: make(chan struct{}, 1)}
+		log, err := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		source := newTestSource(t, sourceConfig{LogRoot: root, ReconcileInterval: time.Hour, MaxLineBytes: maxLine, PartialTimeout: time.Hour, PerSandboxQueueBytes: minBudget}, view, db, log, nil)
+		pipe := newTestPipeline(t, source, db, log, minBudget*4, minBudget, 16)
+		events := make(chan api.SourceEvent, 16)
+		ctx, shutdown := startTestPipeline(t, 10*time.Second, pipe, events)
+		source.out = events
+		ref := streamRef(resource)
+		runtime, err := source.getOrCreateRuntime(ref, resource)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := source.scanFile(ctx, ref, runtime, path); err != nil {
+			t.Fatalf("scanFile failed: %v", err)
+		}
+		waitForCheckpointOffset(t, ctx, db, ref.ID, path, int64(len(raw)))
+		persisted, found, err := db.GetSourceStream(ref.ID)
+		if err != nil || !found {
+			t.Fatalf("GetSourceStream found=%v err=%v", found, err)
+		}
+		if persisted.HadDrops || len(persisted.Drops) != 0 {
+			t.Fatalf("tight-budget untruncated split recorded drops: hadDrops=%v drops=%d", persisted.HadDrops, len(persisted.Drops))
+		}
+		shutdown()
+	})
+}
+
+func TestStartupValidatedMinimumBudgetAdmitsWorstCaseSingleSpanRecord(t *testing.T) {
+	const (
+		maxLine = 1024
+		node    = "node-with-a-fairly-long-name"
+		cluster = "prod-cluster-a"
+	)
+	root := t.TempDir()
+	// Keep pod dir component <= 255 bytes (Linux NAME_MAX) while maximizing identity length.
+	ns := strings.Repeat("n", 63)
+	uid := strings.Repeat("u", 36)
+	pod := strings.Repeat("p", 255-len(ns)-len(uid)-2)
+	container := strings.Repeat("c", 63)
+	sandboxID := strings.Repeat("s", 253)
+	podDir := filepath.Join(root, ns+"_"+pod+"_"+uid, container)
+	if err := os.MkdirAll(podDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(podDir, "0.log")
+	raw := []byte("2026-07-23T10:00:00Z stdout F " + strings.Repeat("x", maxLine+128) + "\n")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	minBudget := recordcost.ContainerLogBytes(maxLine, root, node, cluster)
+	db, err := state.Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	resource := testResource(api.Resource{SandboxID: sandboxID, ClusterName: cluster, Namespace: ns, PodName: pod, PodUID: uid, NodeName: node, Container: container}, podDir)
+	view := &fakeView{resources: []streamResource{resource}, changes: make(chan struct{}, 1)}
+	log, err := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := newTestSource(t, sourceConfig{LogRoot: root, ReconcileInterval: time.Hour, MaxLineBytes: maxLine, PartialTimeout: time.Hour, PerSandboxQueueBytes: minBudget}, view, db, log, nil)
+	events := make(chan api.SourceEvent, 1)
+	source.out = events
+	ref := streamRef(resource)
+	runtime, err := source.getOrCreateRuntime(ref, resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.scanFile(context.Background(), ref, runtime, path); err != nil {
+		t.Fatal(err)
+	}
+	delivery := (<-events).Delivery
+	if got := recordcost.Delivery(delivery); got > minBudget {
+		t.Fatalf("worst-case single-span record costs %d > ContainerLogBytes %d", got, minBudget)
+	}
+	pipe := newTestPipeline(t, source, db, log, minBudget, minBudget, 1)
+	pipeEvents := make(chan api.SourceEvent, 1)
+	ctx, shutdown := startTestPipeline(t, 10*time.Second, pipe, pipeEvents)
+	pipeEvents <- api.SourceEvent{Delivery: delivery}
+	waitForCheckpointOffset(t, ctx, db, ref.ID, path, int64(len(raw)))
+	shutdown()
+}
+
+func TestStartupValidatedMinimumBudgetAdmitsJSONEscapedLogRoot(t *testing.T) {
+	const (
+		maxLine = 1024
+		node    = "node-1"
+		cluster = "prod-a"
+	)
+	root := filepath.Join(t.TempDir(), strings.Repeat("&", 120), strings.Repeat("&", 120))
+	podDir := filepath.Join(root, "ns_pod_uid", "sandbox")
+	if err := os.MkdirAll(podDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(podDir, "0.log")
+	raw := []byte("2026-07-23T10:00:00Z stdout F " + strings.Repeat("x", maxLine+128) + "\n")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	minBudget := recordcost.ContainerLogBytes(maxLine, root, node, cluster)
+	db, err := state.Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	resource := testResource(api.Resource{SandboxID: "sb", ClusterName: cluster, Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: node, Container: "sandbox"}, podDir)
+	view := &fakeView{resources: []streamResource{resource}, changes: make(chan struct{}, 1)}
+	log, err := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := newTestSource(t, sourceConfig{LogRoot: root, ReconcileInterval: time.Hour, MaxLineBytes: maxLine, PartialTimeout: time.Hour, PerSandboxQueueBytes: minBudget}, view, db, log, nil)
+	events := make(chan api.SourceEvent, 1)
+	source.out = events
+	ref := streamRef(resource)
+	runtime, err := source.getOrCreateRuntime(ref, resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.scanFile(context.Background(), ref, runtime, path); err != nil {
+		t.Fatal(err)
+	}
+	delivery := (<-events).Delivery
+	if got := recordcost.Delivery(delivery); got > minBudget {
+		t.Fatalf("JSON-escaped single-span record costs %d > ContainerLogBytes %d", got, minBudget)
+	}
+	pipe := newTestPipeline(t, source, db, log, minBudget, minBudget, 1)
+	pipeEvents := make(chan api.SourceEvent, 1)
+	ctx, shutdown := startTestPipeline(t, 10*time.Second, pipe, pipeEvents)
+	pipeEvents <- api.SourceEvent{Delivery: delivery}
+	waitForCheckpointOffset(t, ctx, db, ref.ID, path, int64(len(raw)))
+	shutdown()
+}
+
+func TestStartupValidatedMinimumBudgetAdmitsJSONEscapedRotatedFilename(t *testing.T) {
+	const (
+		maxLine = 1024
+		node    = "node-1"
+		cluster = "prod-a"
+	)
+	root := t.TempDir()
+	podDir := filepath.Join(root, "ns_pod_uid", "sandbox")
+	if err := os.MkdirAll(podDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(podDir, "0.log."+strings.Repeat("&", 240))
+	raw := []byte("2026-07-23T10:00:00Z stdout F " + strings.Repeat("x", maxLine+128) + "\n")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	minBudget := recordcost.ContainerLogBytes(maxLine, root, node, cluster)
+	db, err := state.Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	resource := testResource(api.Resource{SandboxID: "sb", ClusterName: cluster, Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: node, Container: "sandbox"}, podDir)
+	view := &fakeView{resources: []streamResource{resource}, changes: make(chan struct{}, 1)}
+	log, err := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := newTestSource(t, sourceConfig{LogRoot: root, ReconcileInterval: time.Hour, MaxLineBytes: maxLine, PartialTimeout: time.Hour, PerSandboxQueueBytes: minBudget}, view, db, log, nil)
+	events := make(chan api.SourceEvent, 1)
+	source.out = events
+	ref := streamRef(resource)
+	runtime, err := source.getOrCreateRuntime(ref, resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.scanFile(context.Background(), ref, runtime, path); err != nil {
+		t.Fatal(err)
+	}
+	delivery := (<-events).Delivery
+	if got := recordcost.Delivery(delivery); got > minBudget {
+		t.Fatalf("JSON-escaped rotated filename record costs %d > ContainerLogBytes %d", got, minBudget)
+	}
+	pipe := newTestPipeline(t, source, db, log, minBudget, minBudget, 1)
+	pipeEvents := make(chan api.SourceEvent, 1)
+	ctx, shutdown := startTestPipeline(t, 10*time.Second, pipe, pipeEvents)
+	pipeEvents <- api.SourceEvent{Delivery: delivery}
+	waitForCheckpointOffset(t, ctx, db, ref.ID, path, int64(len(raw)))
+	shutdown()
+}
+
+func TestDeliveryFitsBudgetZeroAllocs(t *testing.T) {
+	resource := testResource(api.Resource{SandboxID: "sb", ClusterName: "cluster", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}, "/var/log/pods/ns_pod_uid/sandbox")
+	fixedCost := fixedDeliveryCost(resource, streamRef(resource).ID)
+	path := "/var/log/pods/ns_pod_uid/sandbox/0.log"
+	if allocs := testing.AllocsPerRun(1000, func() {
+		_ = deliveryFitsBudget(16<<20, fixedCost, 1024, path, 1024, "stdout")
+	}); allocs != 0 {
+		t.Fatalf("deliveryFitsBudget allocates %g allocs/op, want 0", allocs)
+	}
+}
+
+func BenchmarkScanInterleavedPartials(b *testing.B) {
+	root := b.TempDir()
+	podDir := filepath.Join(root, "ns_pod_uid", "sandbox")
+	if err := os.MkdirAll(podDir, 0o700); err != nil {
+		b.Fatal(err)
+	}
+	path := filepath.Join(podDir, "0.log")
+	var buf strings.Builder
+	chunk := strings.Repeat("a", 257)
+	for i := 0; i < 4097; i++ {
+		fmt.Fprintf(&buf, "2026-07-23T10:00:00Z stdout P %s\n", chunk)
+		buf.WriteString("2026-07-23T10:00:00Z stderr F err\n")
+	}
+	buf.WriteString("2026-07-23T10:00:00Z stdout F done\n")
+	if err := os.WriteFile(path, []byte(buf.String()), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	log, err := logger.New(logger.Config{OutputPaths: []string{"/dev/null"}})
+	if err != nil {
+		b.Fatal(err)
+	}
+	resource := testResource(api.Resource{SandboxID: "sb", ClusterName: "cluster", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}, podDir)
+	view := &fakeView{resources: []streamResource{resource}, changes: make(chan struct{}, 1)}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		db, err := state.Open(b.TempDir(), "target", 4<<20)
+		if err != nil {
+			b.Fatal(err)
+		}
+		source := &containerLogSource{
+			cfg:     sourceConfig{LogRoot: root, ReconcileInterval: time.Hour, MaxLineBytes: 1 << 20, PartialTimeout: time.Hour, PerSandboxQueueBytes: 16 << 20},
+			store:   view,
+			state:   newTestCheckpointStore(b, db),
+			log:     log,
+			streams: make(map[string]*streamRuntime),
+			out:     make(chan api.SourceEvent, 10000),
+		}
+		ref := streamRef(resource)
+		runtime, err := source.getOrCreateRuntime(ref, resource)
+		if err != nil {
+			_ = db.Close()
+			b.Fatal(err)
+		}
+		if _, err := source.scanFile(context.Background(), ref, runtime, path); err != nil {
+			_ = db.Close()
+			b.Fatal(err)
+		}
+		_ = db.Close()
 	}
 }

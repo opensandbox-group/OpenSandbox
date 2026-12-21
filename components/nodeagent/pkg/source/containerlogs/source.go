@@ -35,6 +35,7 @@ import (
 	"github.com/alibaba/opensandbox/internal/logger"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/api"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/config"
+	"github.com/alibaba/opensandbox/nodeagent/pkg/internal/recordcost"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/registry"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/state"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/store"
@@ -48,6 +49,7 @@ const (
 	watchBatchSize = 4096
 	// This must not exceed the state package's on-disk checkpoint limit.
 	maxFingerprintHashBytes = 4096
+	placeholderRecordID     = "0000000000000000000000000000000000000000000000000000000000000000"
 )
 
 var logNamePattern = regexp.MustCompile(`^(\d+)\.log(?:\.(.+))?$`)
@@ -73,7 +75,7 @@ func init() {
 			return nil, err
 		}
 		cfg := dependencies.Config
-		source := newSource(sourceConfig{LogRoot: cfg.LogRoot, MaxLineBytes: cfg.MaxLineBytes, PartialTimeout: cfg.PartialTimeout, ReconcileInterval: config.InternalReconcileInterval, EndedStateRetention: cfg.EndedStateRetention, PruneEndedState: pruneEndedState(cfg)}, dependencies.Store, checkpoints, dependencies.Logger, dependencies.OnError)
+		source := newSource(sourceConfig{LogRoot: cfg.LogRoot, MaxLineBytes: cfg.MaxLineBytes, PartialTimeout: cfg.PartialTimeout, ReconcileInterval: config.InternalReconcileInterval, EndedStateRetention: cfg.EndedStateRetention, PruneEndedState: pruneEndedState(cfg), PerSandboxQueueBytes: cfg.PerSandboxQueueBytes}, dependencies.Store, checkpoints, dependencies.Logger, dependencies.OnError)
 		source.onWatchOverflow = dependencies.OnWatchOverflow
 		return source, nil
 	})
@@ -96,12 +98,13 @@ type checkpointStore interface {
 var _ checkpointStore = state.LegacyContainerLogCheckpoint(nil)
 
 type sourceConfig struct {
-	LogRoot             string
-	MaxLineBytes        int
-	PartialTimeout      time.Duration
-	ReconcileInterval   time.Duration
-	EndedStateRetention time.Duration
-	PruneEndedState     bool
+	LogRoot              string
+	MaxLineBytes         int
+	PartialTimeout       time.Duration
+	ReconcileInterval    time.Duration
+	EndedStateRetention  time.Duration
+	PruneEndedState      bool
+	PerSandboxQueueBytes int64
 }
 
 type containerLogSource struct {
@@ -1570,13 +1573,13 @@ func (s *containerLogSource) scanFile(ctx context.Context, streamRef api.StreamR
 			malformedLines = 0
 		}
 		appendPendingSpan(runtime, fileState, line, span)
-		record := runtime.assembler.consume(line, span, time.Now())
+		records := runtime.assembler.consume(line, span, time.Now())
 		runtime.mu.Unlock()
 		if flushedMalformedLines > 0 {
 			s.log.Warnf("dropping malformed CRI bytes path=%s start=%d end=%d lines=%d", path, malformedStart, malformedEnd, flushedMalformedLines)
 		}
-		if record != nil {
-			if err := s.emit(ctx, streamRef, runtime, *record); err != nil {
+		for _, record := range records {
+			if err := s.emit(ctx, streamRef, runtime, record); err != nil {
 				return false, err
 			}
 		}
@@ -1987,11 +1990,27 @@ func (s *containerLogSource) hydrateFiles(runtime *streamRuntime) error {
 	return nil
 }
 
+func fixedDeliveryCost(resource streamResource, streamRefID string) int64 {
+	r := resource.Resource
+	size := int64(len(placeholderRecordID) + len(placeholderRecordID) + len(sourceName) + len(streamRefID) + len(api.RecordKindContainerLog))
+	size += int64(len(r.SandboxID) + len(r.ClusterName) + len(r.Namespace) + len(r.PodName) + len(r.PodUID) + len(r.NodeName) + len(r.Container))
+	size += int64(3*64 + len("source") + len("container.") + len("stream") + len("log.file.path"))
+	size += int64(64 + len(streamformat.ContainerLogDirectoryMetadata) + len(resource.LogDirectory))
+	return size
+}
+
+func deliveryFitsBudget(perSandboxQueueBytes, fixedCost, tokenJSONLen int64, lastPath string, bodyLen int, stream string) bool {
+	if perSandboxQueueBytes <= 0 {
+		return true
+	}
+	size := recordcost.BodyBytes(int64(bodyLen)) + recordcost.TokenBytes(tokenJSONLen) + fixedCost + int64(2*len(stream)+len(lastPath))
+	return size <= perSandboxQueueBytes
+}
+
 func runtimeFromState(cfg sourceConfig, resource streamResource, persisted state.SourceStream) *streamRuntime {
-	return &streamRuntime{
+	runtime := &streamRuntime{
 		resource:    resource,
 		files:       make(map[string]*fileRuntime),
-		assembler:   newAssembler(cfg.MaxLineBytes, cfg.PartialTimeout),
 		revision:    persisted.Revision,
 		ended:       persisted.Ended && persisted.AcknowledgedRevision >= persisted.Revision,
 		endAcked:    persisted.AcknowledgedRevision >= persisted.Revision,
@@ -1999,6 +2018,16 @@ func runtimeFromState(cfg sourceConfig, resource streamResource, persisted state
 		outcome:     outcomeFromState(persisted),
 		persisted:   persisted,
 	}
+	var fits spanBudgetFunc
+	if cfg.PerSandboxQueueBytes > 0 {
+		budget := cfg.PerSandboxQueueBytes
+		fixedCost := fixedDeliveryCost(resource, streamRef(resource).ID)
+		fits = func(tokenJSONLen int64, lastPath string, bodyLen int, stream string) bool {
+			return deliveryFitsBudget(budget, fixedCost, tokenJSONLen, lastPath, bodyLen, stream)
+		}
+	}
+	runtime.assembler = newAssembler(cfg.MaxLineBytes, cfg.PartialTimeout, fits)
+	return runtime
 }
 
 func freezeResource(resource streamResource) state.FrozenResource {

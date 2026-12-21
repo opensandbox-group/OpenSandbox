@@ -220,7 +220,7 @@ func (c Config) validate() []error {
 	if containerLogsEnabled {
 		if c.MaxLineBytes > 1<<30 {
 			errs = append(errs, errors.New("NODEAGENT_MAX_LINE_BYTES must not exceed 1 GiB"))
-		} else if recordcost.ContainerLogBytes(int64(c.MaxLineBytes)) > c.PerSandboxQueueBytes {
+		} else if recordcost.ContainerLogBytes(int64(c.MaxLineBytes), c.LogRoot, c.NodeName, c.ClusterID) > c.PerSandboxQueueBytes {
 			errs = append(errs, errors.New("NODEAGENT_MAX_LINE_BYTES plus record overhead must fit the per-sandbox queue budget"))
 		}
 	}

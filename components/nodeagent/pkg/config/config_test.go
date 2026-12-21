@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/alibaba/opensandbox/nodeagent/pkg/api"
+	"github.com/alibaba/opensandbox/nodeagent/pkg/internal/recordcost"
 )
 
 func TestLoadFileConfig(t *testing.T) {
@@ -159,6 +160,54 @@ func TestValidateReservesEncodingWorkspaceForMaxLine(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsContainerLogBudgetMissingTokenAndMetadataOverhead(t *testing.T) {
+	t.Setenv("NODE_NAME", "node-1")
+	t.Setenv("NODEAGENT_CLUSTER_ID", "prod-a")
+	t.Setenv("NODEAGENT_LOG_ROOT", t.TempDir())
+	t.Setenv("NODEAGENT_STATE_DIR", t.TempDir())
+	t.Setenv("NODEAGENT_MAX_LINE_BYTES", "1024")
+	t.Setenv("NODEAGENT_PER_SANDBOX_QUEUE_BYTES", "12288")
+	t.Setenv("NODEAGENT_MEMORY_BUDGET_BYTES", "12288")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "plus record overhead") {
+		t.Fatalf("Load() error = %v, want plus record overhead error", err)
+	}
+}
+
+func TestValidateScalesContainerLogBudgetWithLongLogRoot(t *testing.T) {
+	cfg := validConfig()
+	cfg.MaxLineBytes = 1024
+	if errs := cfg.validate(); len(errs) != 0 {
+		t.Fatalf("baseline validConfig failed: %v", errs)
+	}
+	baseBudget := recordcost.ContainerLogBytes(int64(cfg.MaxLineBytes), cfg.LogRoot, cfg.NodeName, cfg.ClusterID)
+	cfg.MemoryBudgetBytes = baseBudget
+	cfg.PerSandboxQueueBytes = baseBudget
+	if errs := cfg.validate(); len(errs) != 0 {
+		t.Fatalf("validate() rejected baseline budget %d: %v", baseBudget, errs)
+	}
+	cfg.LogRoot = "/var/log/pods/" + strings.Repeat("a", 400)
+	if err := errorsContaining(cfg.validate(), "plus record overhead"); err == "" {
+		t.Fatalf("validate() accepted budget %d with long logRoot len=%d", baseBudget, len(cfg.LogRoot))
+	}
+}
+
+func TestValidateAccountsForJSONEscapedLogRoot(t *testing.T) {
+	cfg := validConfig()
+	cfg.MaxLineBytes = 1024
+	plainRoot := "/tmp/" + strings.Repeat("a", 240) + "/" + strings.Repeat("a", 240)
+	budget := recordcost.ContainerLogBytes(int64(cfg.MaxLineBytes), plainRoot, cfg.NodeName, cfg.ClusterID)
+	cfg.MemoryBudgetBytes = budget
+	cfg.PerSandboxQueueBytes = budget
+	cfg.LogRoot = plainRoot
+	if errs := cfg.validate(); len(errs) != 0 {
+		t.Fatalf("validate() rejected plain LogRoot at budget %d: %v", budget, errs)
+	}
+	cfg.LogRoot = "/tmp/" + strings.Repeat("&", 240) + "/" + strings.Repeat("&", 240)
+	if err := errorsContaining(cfg.validate(), "plus record overhead"); err == "" {
+		t.Fatalf("validate() accepted JSON-escaped LogRoot at budget %d", budget)
+	}
+}
+
 func TestValidateRejectsVMConsoleBudgetBelowRecordOverhead(t *testing.T) {
 	cfg := validConfig()
 	cfg.Sources = []string{"vm-console"}
@@ -255,8 +304,8 @@ func validConfig() Config {
 		Sink:                 SinkFile,
 		LogRoot:              "/var/log/pods",
 		StateDir:             "/var/lib/opensandbox/nodeagent",
-		MemoryBudgetBytes:    8192,
-		PerSandboxQueueBytes: 8192,
+		MemoryBudgetBytes:    64 << 10,
+		PerSandboxQueueBytes: 64 << 10,
 		MaxLineBytes:         1,
 		DropPolicy:           "block",
 		FileMaxFiles:         1,
