@@ -55,7 +55,7 @@ Today `sandbox_get_endpoint` / `getEndpoint` only exposes services running **ins
 ### Goals
 
 - Let a client map one or more sandbox loopback TCP ports to client-local TCP destinations for the lifetime of a client-initiated stream.
-- Keep the sandbox side bound to `127.0.0.1` by default, and let the client explicitly choose every destination it is willing to dial.
+- Keep the sandbox side bound to `127.0.0.1` in the sandbox network namespace by default, and let the client explicitly choose every destination it is willing to dial.
 - Work behind NAT with no inbound listener on the client host.
 - Release every sandbox-side listener and active connection when the stream closes, `execd` shuts down, or the sandbox stops; leave no leaked goroutines, sockets, or ports.
 - Bound forwards, concurrent connections, and buffers per sandbox and expose per-connection audit records.
@@ -76,7 +76,7 @@ Today `sandbox_get_endpoint` / `getEndpoint` only exposes services running **ins
 | ID | Requirement |
 |---|---|
 | R1 | Reverse forwarding is opt-in per stream: nothing is bound or relayed until a client opens a session on `execd`. No lifecycle API or `CreateSandboxRequest` change is required. |
-| R2 | Each forward maps one sandbox TCP port (`1-65535`) on `127.0.0.1` to one client-chosen destination (`host:port`). The sandbox port must be free when registered and must not collide with another forward in the same session. |
+| R2 | Each forward maps one sandbox TCP port (`1-65535`) on `127.0.0.1` inside the sandbox network namespace to one client-chosen destination (`host:port`). The sandbox port must be free when registered and must not collide with another forward in the same session. |
 | R3 | The client declares every forward at registration. Sandbox code cannot request arbitrary client destinations; it can only connect to a port the client already registered. |
 | R4 | The WebSocket endpoint uses the existing `execd` access-token middleware, including runtime-init gating and the `X-EXECD-ACCESS-TOKEN` header or PTY-style browser subprotocol credential. |
 | R5 | A sandbox port has at most one active owner. Registering a port already owned by another session returns a conflict error; an address already in use inside the sandbox fails registration. |
@@ -86,6 +86,7 @@ Today `sandbox_get_endpoint` / `getEndpoint` only exposes services running **ins
 | R9 | Works through a direct `execd` endpoint, the deprecated server proxy WebSocket route, and the ingress gateway over RFC 6455 HTTP/1.1. Works on Docker, Kubernetes, and Fast Sandbox backends. |
 | R10 | Python, JavaScript/TypeScript, Go, Kotlin, and C# SDKs expose an open/close handle. MCP exposes open/close tools that select only destinations from a pre-approved map. |
 | R11 | The feature is additive: existing `execd` routes, PTY WebSocket behavior, and response schemas are unchanged. |
+| R12 | Reverse forwarding requires a per-sandbox network namespace. Docker `docker.network_mode = "host"` shares the Docker host namespace, so listeners are host-visible and port ownership is host-wide; supported Docker topologies are `bridge`, `pasta`, `slirp4netns`, or a custom network, and the SDK/MCP helper rejects host mode when the sandbox network mode is known. |
 
 ## Proposal
 
@@ -111,6 +112,7 @@ The registration is immutable for the lifetime of the session. Closing the WebSo
 ### Notes/Constraints/Caveats
 
 - The stream is a **client-initiated** connection: the sandbox never connects to the client host directly. This is what makes the feature work behind NAT and keeps the client service bound to loopback.
+- **Docker host-network mode is host-scoped.** `docker.network_mode` defaults to `"host"` (`server/configuration.md`), which puts every sandbox container in the Docker host's network namespace. There, `127.0.0.1:<sandboxPort>` is a host listener: two host-mode sandboxes registering the same port collide, and any host or peer-sandbox process can connect to it and trigger the client to dial the registered destination. Use `bridge`, `pasta`, `slirp4netns`, or a custom Docker network for per-sandbox listeners; the SDK/MCP helper fails fast with an actionable error when it knows the sandbox uses host networking, and `registered` reports the listener scope.
 - Listener lifetime is tied to the stream and the `execd` process. A sandbox pause freezes the guest and may break the underlying TCP stream; a resumed sandbox sees the handle closed and the client reopens a session. Listeners do not survive `execd` restarts.
 - An in-flight request or response that was already buffered inside the client-local service can still complete after the sandbox connection closes; the tunnel does not provide transactional delivery.
 - The client must stay online for the tunnel to work. There is no server-side buffering or store-and-forward.
@@ -125,6 +127,7 @@ The registration is immutable for the lifetime of the session. Closing the WebSo
 - **Unbounded resource use.** Per-sandbox forward count, connection count, buffer size, and handshake size are capped by configuration. Excess registrations return `409`/`429`-style protocol errors; excess connections are rejected and counted.
 - **Authentication bypass.** The WebSocket route sits behind the existing `execd` access-token middleware and runtime-init gate. Browser-style credentials use the same subprotocol mechanism as the PTY WebSocket.
 - **Sandbox code snooping on relayed bytes.** Sandbox code controls the sandbox network namespace and can already read loopback traffic inside the sandbox. The tunnel protects the client host boundary, not the sandbox boundary; callers should not send secrets the sandbox must not see.
+- **Docker host-network listeners escape the sandbox.** In `docker.network_mode = "host"` the listener lives in the Docker host namespace, so unrelated host processes can connect and ports collide across sandboxes. The helper rejects host mode when known; operators that need sandbox-local ownership configure a per-sandbox network mode.
 
 ## Design Details
 
@@ -153,7 +156,7 @@ Control messages are WebSocket **text** frames containing JSON objects with a `t
 | Type | Direction | Fields | Meaning |
 |---|---|---|---|
 | `register` | client → execd | `forwards: [{sandboxPort, destination}]` | First message; declares the session. |
-| `registered` | execd → client | `forwards: [{sandboxPort, destination}]` | Listeners are bound and ready. |
+| `registered` | execd → client | `forwards: [{sandboxPort, destination}]`, `scope: "sandbox" \| "host"` | Listeners are bound and ready; `scope` reports whether they live in a per-sandbox or shared host namespace. |
 | `open` | execd → client | `id`, `sandboxPort` | A sandbox connection was accepted; client must dial the registered destination. |
 | `opened` | client → execd | `id` | Client connected to the destination; data frames may flow. |
 | `open_failed` | client → execd | `id`, `code`, `message` | Client could not dial; `execd` closes the sandbox connection. |
@@ -179,7 +182,8 @@ A new `pkg/reverseforward` package in `components/execd` owns the session manage
 - Each forward binds `tcp` on `127.0.0.1:<sandboxPort>` with a `net.ListenConfig` bound to the session context. Bind failures (address already in use, invalid port, privileged port error) fail the whole registration atomically: any listeners already opened for the request are closed before `error` is sent.
 - The accept loop runs one goroutine per listener. On accept it registers the connection against the per-sandbox connection limit, allocates a stream ID, and sends `open`. It does not read from the accepted socket until `opened` arrives, so the sandbox sees normal TCP accept semantics while the client dials.
 - On session end (WebSocket read/write error, `close`, `execd` shutdown), the session context is cancelled, all listeners are closed, all active connections are closed, and the registry entries are removed. `Serve` waits for all goroutines to exit before returning.
-- The listener binds only IPv4 loopback `127.0.0.1`. A future option may add `::1` or non-loopback binds; v1 keeps the sandbox exposure minimal.
+- The listener binds only IPv4 loopback `127.0.0.1` in the sandbox network namespace. A future option may add `::1` or non-loopback binds; v1 keeps the sandbox exposure minimal.
+- **Network namespace scope.** On Kubernetes and Fast Sandbox each sandbox has its own network namespace, so `127.0.0.1` is sandbox-local. On Docker, `bridge`, `pasta`, `slirp4netns`, and custom networks provide a per-sandbox namespace; `docker.network_mode = "host"` does not, so the listener is host-scoped. The `registered` reply includes `scope: "sandbox"` or `"host"` so callers can detect the topology, and the SDK/MCP helper checks the sandbox network mode before registering when it is available and returns an unsupported-topology error for host mode.
 
 ### Relay, flow control, and close semantics
 
@@ -275,7 +279,7 @@ Payload bytes are never logged. Destination addresses are host-local addresses c
 - **Routing tests**: WebSocket upgrade through the server proxy and through the ingress gateway (existing proxy/ingress WebSocket tests extended to the new path).
 - **SDK tests**: one per language using a local WebSocket test server and local TCP echo server; handle close, remote close, dial failure, and concurrent streams. Run lint, typecheck, and the existing SDK test suites.
 - **MCP tests**: allowlist enforcement (unknown name and raw address rejected), open/close handle lifecycle, and cleanup on server exit.
-- **End-to-end**: on Docker and Kubernetes, start a mock HTTP server on the test host loopback, open a reverse forward through the SDK, and run `curl`/Python inside the sandbox against `127.0.0.1:<sandboxPort>`; verify the mock server receives the request and the sandbox listener disappears after `close()`.
+- **End-to-end**: on Docker (bridge network) and Kubernetes, start a mock HTTP server on the test host loopback, open a reverse forward through the SDK, and run `curl`/Python inside the sandbox against `127.0.0.1:<sandboxPort>`; verify the mock server receives the request and the sandbox listener disappears after `close()`. Add a Docker host-network case asserting the SDK/helper reports or rejects the host-scoped topology as specified.
 
 ## Drawbacks
 
