@@ -96,6 +96,10 @@ type commandKernel struct {
 	// process is the started command. Only Windows sets it, so that killPid
 	// can use the original handle instead of looking up the PID again.
 	process *os.Process
+	// managed and waitDone coordinate Unix process-group signaling with reap so
+	// Interrupt never targets a recycled PID/PGID. Nil on Windows.
+	managed  managedCommand
+	waitDone <-chan struct{}
 }
 
 func NewController(baseURL, token string) *Controller {

@@ -160,4 +160,6 @@ func (c *Controller) markCommandFinished(session string, exitCode int, errMsg st
 	// stale-PID hit to every process in the unrelated process group.
 	kernel.pid = 0
 	kernel.process = nil
+	kernel.managed = nil
+	kernel.waitDone = nil
 }

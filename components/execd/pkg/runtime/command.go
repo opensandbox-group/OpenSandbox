@@ -290,6 +290,8 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 		running:      true,
 		content:      request.commandContent(),
 		isBackground: false,
+		managed:      mp,
+		waitDone:     done,
 	}
 	c.storeCommandKernel(session, kernel)
 
@@ -469,10 +471,12 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 	// can find the session immediately after Execute returns. Previously
 	// this happened inside the goroutine, creating a race where the HTTP
 	// handler could return before the kernel was stored.
+	done := make(chan struct{})
 	kernel.pid = cmd.Process.Pid
+	kernel.managed = mp
+	kernel.waitDone = done
 	c.storeCommandKernel(session, kernel)
 
-	done := make(chan struct{})
 	watcherDone := make(chan struct{})
 	var timedOut bool
 	safego.Go(func() {
