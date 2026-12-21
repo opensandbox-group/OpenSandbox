@@ -90,6 +90,21 @@ func (m *MergedView) safePath(path string) (string, error) {
 	return rel, nil
 }
 
+// removablePath is safePath for Remove and RemoveAll. The workspace root is
+// the overlay upper dir or the bind source of a live mount: removing it would
+// leave the session's mount on a deleted directory while the files API
+// recreates a new one, so the two would no longer see the same files.
+func (m *MergedView) removablePath(path string) (string, error) {
+	rel, err := m.safePath(path)
+	if err != nil {
+		return "", err
+	}
+	if rel == "." {
+		return "", fmt.Errorf("cannot remove workspace root %q", path)
+	}
+	return rel, nil
+}
+
 // resolveRel validates path and returns it relative to the workspace without
 // the staging-name check. safePath layers that check on top for every public
 // operation; staged writes create their own temp name only after safePath has
@@ -423,7 +438,7 @@ func (m *MergedView) Remove(path string) error {
 		return fmt.Errorf("remove denied: workspace is read-only")
 	}
 
-	rel, err := m.safePath(path)
+	rel, err := m.removablePath(path)
 	if err != nil {
 		return err
 	}
@@ -461,7 +476,7 @@ func (m *MergedView) RemoveAll(path string) error {
 		return fmt.Errorf("remove denied: workspace is read-only")
 	}
 
-	rel, err := m.safePath(path)
+	rel, err := m.removablePath(path)
 	if err != nil {
 		return err
 	}
