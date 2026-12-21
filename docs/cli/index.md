@@ -104,7 +104,19 @@ osb sandbox resume <sandbox-id> --timeout 1h -o json
 osb sandbox renew <sandbox-id> --timeout 30m -o json
 ```
 
+Template mode fixes the workload shape on the server: `--image`, `--resource`, `--entrypoint`, `--volumes-file`, and `--credential-proxy` cannot be combined with `--template`. Only `--timeout` (required), `--env`, `--metadata`, `--extension`, and `--network-policy-file` may accompany it. `--env KEY=VALUE` sets runtime environment overrides for new commands and sessions; it does not restart the template entrypoint. Only templates in the `Succeeded` phase can be used. See [Manage templates](#manage-templates).
+
+Create from a snapshot:
+
+```bash
+osb sandbox create --snapshot-id <snapshot-id> --timeout 30m -o json
+```
+
+`--image`, `--template`, and `--snapshot-id` are mutually exclusive.
+
 ### Manage templates & snapshots {#manage-templates}
+
+Templates are golden-image builds; the build runs asynchronously, so poll `template get` until the status phase is `Succeeded`. Template management requires a Kubernetes-backed runtime.
 
 ```bash
 # Build Fast Sandbox templates (S3 native or OCI OverlayBD repository)

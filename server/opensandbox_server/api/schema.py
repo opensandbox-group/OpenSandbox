@@ -1137,6 +1137,8 @@ class CreateSandboxRequest(BaseModel):
     _resolved_rootfs_only: bool = PrivateAttr(default=False)
     # The snapshot's recorded source limits, set by restore resolution.
     _resolved_snapshot_limits: Optional[dict] = PrivateAttr(default=None)
+    _resolved_snapshot_runtime_envs: Optional[dict[str, str]] = PrivateAttr(default=None)
+    _resolved_snapshot_execd_auth_enabled: bool = PrivateAttr(default=False)
     _resolved_snapshot_manifest_ref: Optional[str] = PrivateAttr(default=None)
     _resolved_snapshot_artifact_digest: Optional[str] = PrivateAttr(default=None)
 
@@ -1146,7 +1148,15 @@ class CreateSandboxRequest(BaseModel):
     )
     snapshot_id: Optional[str] = Field(
         default=None,
-        description="Snapshot identifier to restore from",
+        description=(
+            "Snapshot identifier to restore from. For fast-sandbox Full and RootfsOnly creates, "
+            "set extensions['bootstrap.execd.runtime-init']='enable' to opt into near-end runtime-init "
+            "(requires a runtime-init-capable default pool, an /internal/init-capable "
+            "guest, and captured runtime env metadata). Authenticated snapshots require "
+            "this opt-in and server signing configuration. The new identity and merged "
+            "runtime env apply to new standard commands and bash/PTY sessions; existing "
+            "processes and restored sessions are preserved."
+        ),
     )
     platform: Optional[PlatformSpec] = Field(
         default=None,
@@ -1241,16 +1251,22 @@ class CreateSandboxRequest(BaseModel):
         default=None,
         min_length=1,
         description=(
-            "Fsb template to create the sandbox from. Mutually "
+            "fast-sandbox template to create the sandbox from. Mutually "
             "exclusive with image and snapshotId; in template mode the workload "
-            "shape is fixed by the template's golden image, so entrypoint, env, "
+            "shape is fixed by the template's golden image, so entrypoint, "
             "resourceLimits, resourceRequests, platform, "
             "secureAccess and lifecycle hooks are rejected. volumes is accepted "
             "when supported by the target pool (Volume.pvc on volume-enabled "
             "Firecracker pools; host/ossfs remain rejected). credentialProxy is "
             "accepted and ignored at create time (configured post-create via the "
             "Credential Vault API). lifecycle.idlePolicy is allowed (control-plane "
-            "state, not workload shape). timeout is required."
+            "state, not workload shape). timeout is required. Set "
+            "extensions['bootstrap.execd.runtime-init']='enable' to opt into near-end runtime-init "
+            "(required when passing env): this requires a runtime-init action handler "
+            "on the selected SandboxPool and an execd supporting /internal/init. The "
+            "new sandbox identity and optional env are bound with entrypointPolicy=keep "
+            "for new standard commands and bash/PTY sessions; running processes keep "
+            "their existing environment."
         ),
     )
 
@@ -1262,7 +1278,7 @@ class CreateSandboxRequest(BaseModel):
                 "Use the lifecycle request field instead."
             )
 
-        # Template mode (fsb): workload-shaping fields are rejected, not
+        # Template mode (fast-sandbox): workload-shaping fields are rejected, not
         # ignored; idlePolicy is control-plane state, so a hooks-free
         # lifecycle may carry it. credentialProxy is accepted and ignored at
         # create time per OSEP-0022.
@@ -1271,7 +1287,6 @@ class CreateSandboxRequest(BaseModel):
                 "image": self.image is not None,
                 "snapshotId": bool((self.snapshot_id or "").strip()),
                 "entrypoint": self.entrypoint is not None,
-                "env": self.env is not None,
                 "resourceLimits": self.resource_limits is not None,
                 "resourceRequests": self.resource_requests is not None,
                 "platform": self.platform is not None,

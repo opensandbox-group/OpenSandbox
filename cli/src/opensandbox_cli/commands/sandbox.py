@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -58,6 +59,17 @@ def sandbox_group(ctx: click.Context) -> None:
     """📦 Manage sandbox lifecycle."""
     if ctx.invoked_subcommand is None:
         click.echo(ctx.get_help())
+
+
+def _supports_kwarg(func: Any, name: str) -> bool:
+    """Return True if ``func`` accepts keyword argument ``name``."""
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return True
+    return name in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
 
 
 def _parse_default_timeout(raw: str) -> timedelta | None:
@@ -106,7 +118,7 @@ def _parse_default_timeout(raw: str) -> timedelta | None:
     help=(
         "JSON request file in the public CreateSandboxRequest wire format "
         "(camelCase keys: image/templateId/snapshotId, timeout in seconds, resourceLimits, "
-        "networkPolicy, volumes, ...). Mutually exclusive with request-building flags; "
+        "env, networkPolicy, volumes, ...). Mutually exclusive with request-building flags; "
         "--skip-health-check, --ready-timeout and -o still apply."
     ),
 )
@@ -117,7 +129,7 @@ def _parse_default_timeout(raw: str) -> timedelta | None:
     default=None,
     help="Sandbox lifetime (e.g. 10m, 1h), 'none' for manual cleanup, or omit to use defaults.timeout / SDK default TTL.",
 )
-@click.option("--env", "-e", "envs", multiple=True, type=KEY_VALUE, help="Environment variable (KEY=VALUE). Repeatable.")
+@click.option("--env", "-e", "envs", multiple=True, type=KEY_VALUE, help="Environment variable (KEY=VALUE). Repeatable. With --template, requires --extension bootstrap.execd.runtime-init=enable and overrides env for new standard commands/sessions without restarting the entrypoint.")
 @click.option("--metadata", "-m", "metadata_kv", multiple=True, type=KEY_VALUE, help="Metadata (KEY=VALUE). Repeatable.")
 @click.option("--extension", "extensions_kv", multiple=True, type=KEY_VALUE, help="Extension parameter (KEY=VALUE). Repeatable.")
 @click.option("--resource", "resources_kv", multiple=True, type=KEY_VALUE, help="Resource limit (e.g. cpu=1 memory=2Gi). Repeatable.")
@@ -249,8 +261,6 @@ def sandbox_create(
                 conflicts.append("--image")
             if image_auth_username or image_auth_password:
                 conflicts.append("--image-auth-username/--image-auth-password")
-            if envs:
-                conflicts.append("--env")
             if resources_kv:
                 conflicts.append("--resource")
             if entrypoint:
@@ -353,6 +363,14 @@ def sandbox_create(
                 template_kwargs: dict = {}
                 if ready_timeout is not None:
                     template_kwargs["ready_timeout"] = ready_timeout
+                if env is not None:
+                    if not _supports_kwarg(SandboxSync.create_from_template, "env"):
+                        raise click.ClickException(
+                            "The installed 'opensandbox' SDK does not support template 'env'. "
+                            "Upgrade 'opensandbox' to a version that accepts "
+                            "SandboxSync.create_from_template(..., env=...)."
+                        )
+                    template_kwargs["env"] = env
                 if metadata is not None:
                     template_kwargs["metadata"] = metadata
                 if extensions is not None:
@@ -485,12 +503,11 @@ _SANDBOX_REQUEST_FILE_FIELDS = (
 )
 
 # Rejected alongside templateId: template mode fixes the workload shape on
-# the server (metadata, extensions, networkPolicy, lifecycle.idlePolicy and
+# the server (env, metadata, extensions, networkPolicy, lifecycle.idlePolicy and
 # timeout stay allowed).
 _TEMPLATE_MODE_FORBIDDEN_FILE_FIELDS = (
     "resourceLimits",
     "resourceRequests",
-    "env",
     "entrypoint",
     "platform",
     "credentialProxy",

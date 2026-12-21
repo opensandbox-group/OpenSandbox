@@ -532,8 +532,9 @@ class TestSandboxCreate:
         assert mock_create.call_args.kwargs["network_policy"].egress[0].target == "api.example.com"
         assert mock_create.call_args.kwargs["credential_proxy"].enabled is True
 
+    @pytest.mark.parametrize("env", [None, {"K": "V"}, {"K": ""}, {"K": "a=b", "OTHER": " spaced "}])
     def test_create_from_template_calls_sdk(
-        self, runner: CliRunner, tmp_path: Path
+        self, runner: CliRunner, tmp_path: Path, env: dict[str, str] | None
     ) -> None:
         mock_sb = MagicMock()
         mock_sb.id = "sb-tpl"
@@ -559,6 +560,7 @@ class TestSandboxCreate:
                     "tpl_abc",
                     "--timeout",
                     "30m",
+                    *[arg for key, value in (env or {}).items() for arg in ("--env", f"{key}={value}")],
                     "--metadata",
                     "team=infra",
                     "--extension",
@@ -578,8 +580,36 @@ class TestSandboxCreate:
         assert kwargs["metadata"] == {"team": "infra"}
         assert kwargs["extensions"] == {"storage.id": "abc123"}
         assert kwargs["network_policy"].egress[0].target == "api.example.com"
+        if env is None:
+            assert "env" not in kwargs
+        else:
+            assert kwargs["env"] == env
         data = json.loads(result.output)
         assert data["template"] == "tpl_abc"
+
+    @pytest.mark.parametrize("option,value", [
+        ("--image", "python:3.12"),
+        ("--image-auth-username", "alice"),
+        ("--image-auth-password", "secret"),
+        ("--resource", "cpu=1"),
+        ("--entrypoint", "sh"),
+        ("--credential-proxy", None),
+        ("--snapshot-id", "snap-1"),
+    ])
+    def test_create_from_template_rejects_workload_flags_with_env(
+        self, runner: CliRunner, tmp_path: Path, option: str, value: str | None
+    ) -> None:
+        flags = [option] if value is None else [option, value]
+        with patch("opensandbox.sync.sandbox.SandboxSync.create_from_template") as mock_create:
+            result = _invoke(runner, [
+                "sandbox", "create", "--template", "tpl_abc", "--timeout", "30m",
+                "--env", "K=V", *flags,
+            ])
+
+        assert result.exit_code != 0
+        assert option in result.output
+        assert "cannot be combined with --template" in result.output or "mutually exclusive" in result.output
+        mock_create.assert_not_called()
 
     def test_create_from_template_requires_timeout(self, runner: CliRunner) -> None:
         result = _invoke(runner, ["sandbox", "create", "--template", "tpl_abc"])
@@ -733,8 +763,9 @@ class TestSandboxCreate:
         data = json.loads(result.output)
         assert data["timeout"] == "manual-cleanup"
 
+    @pytest.mark.parametrize("env", [None, {}, {"K": "V"}, {"K": "", "OTHER": "a=b"}])
     def test_create_from_file_with_template_calls_sdk(
-        self, runner: CliRunner, tmp_path: Path
+        self, runner: CliRunner, tmp_path: Path, env: dict[str, str] | None
     ) -> None:
         mock_sb = MagicMock()
         mock_sb.id = "sb-tpl"
@@ -742,6 +773,7 @@ class TestSandboxCreate:
         request_path.write_text(json.dumps({
             "templateId": "tpl_abc",
             "timeout": 1800,
+            "env": env,
             "metadata": {"team": "infra"},
             "extensions": {"storage.id": "abc123"},
             "networkPolicy": {
@@ -769,6 +801,61 @@ class TestSandboxCreate:
         assert kwargs["metadata"] == {"team": "infra"}
         assert kwargs["extensions"] == {"storage.id": "abc123"}
         assert kwargs["network_policy"].egress[0].target == "api.example.com"
+        if env is None:
+            assert "env" not in kwargs
+        else:
+            assert kwargs["env"] == env
+
+    @pytest.mark.parametrize("field,value", [
+        ("resourceLimits", {"cpu": "1"}),
+        ("resourceRequests", {"cpu": "1"}),
+        ("entrypoint", ["sh"]),
+        ("platform", {"os": "linux", "arch": "amd64"}),
+        ("credentialProxy", True),
+        ("secureAccess", True),
+        ("lifecycle", {"preStart": {"command": ["echo", "hi"]}}),
+        ("image", "python:3.12"),
+        ("snapshotId", "snap-1"),
+    ])
+    def test_create_from_template_file_rejects_workload_fields_with_env(
+        self, runner: CliRunner, tmp_path: Path, field: str, value: object
+    ) -> None:
+        request_path = tmp_path / "sandbox-request.json"
+        request_path.write_text(json.dumps({
+            "templateId": "tpl_abc", "timeout": 1800, "env": {"K": "V"}, field: value,
+        }))
+        with patch("opensandbox.sync.sandbox.SandboxSync.create_from_template") as mock_create:
+            result = _invoke(runner, ["sandbox", "create", "-f", str(request_path)])
+
+        assert result.exit_code != 0
+        assert f"'{field}'" in result.output or (field == "lifecycle" and "'lifecycle.preStart'" in result.output)
+        assert "cannot combine 'templateId'" in result.output or "must set only one" in result.output
+        mock_create.assert_not_called()
+
+    def test_create_from_template_env_errors_clearly_on_older_sdk(
+        self, runner: CliRunner
+    ) -> None:
+        def _legacy_create_from_template(
+            template_id, *, timeout, connection_config=None, skip_health_check=False
+        ):
+            raise AssertionError("should not be called")
+
+        mock_ctx = _build_mock_client_context()
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch(
+                 "opensandbox.sync.sandbox.SandboxSync.create_from_template",
+                 new=_legacy_create_from_template,
+             ):
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                ["sandbox", "create", "--template", "tpl_abc", "--timeout", "30m", "--env", "K=V"],
+            )
+
+        assert result.exit_code != 0
+        assert "does not support template 'env'" in result.output
+        assert "Upgrade 'opensandbox'" in result.output
 
     def test_create_from_template_forwards_volumes_flag_and_file(
         self, runner: CliRunner, tmp_path: Path
@@ -824,7 +911,7 @@ class TestSandboxCreate:
         mock_create.assert_called_once()
         assert mock_create.call_args.kwargs["volumes"][0].name == "ws"
 
-    @pytest.mark.parametrize("flags", [["--image", "python:3.11"], ["--inherit-snapshot-resources"]])
+    @pytest.mark.parametrize("flags", [["--image", "python:3.11"], ["--env", "K=V"], ["--inherit-snapshot-resources"]])
     def test_create_from_file_rejects_payload_flags(
         self, runner: CliRunner, tmp_path: Path, flags: list[str]
     ) -> None:
