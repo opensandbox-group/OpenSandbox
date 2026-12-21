@@ -164,6 +164,7 @@ hardening_floor_verify() { # [template-id]
 	log "verify (hardening): creating a sandbox via the opensandbox CLI (templateId=$template_id)"
 	local created
 	created="$(osb_api sandbox create --template "$template_id" --timeout 1h \
+		--extension bootstrap.execd.runtime-init=enable \
 		--metadata origin=fast-sandbox-env-hardening -o json 2>/dev/null)" \
 		|| fail "osb sandbox create failed against $SERVER_URL"
 	VERIFY_ID="$(printf '%s' "$created" | jq -r '.id')"

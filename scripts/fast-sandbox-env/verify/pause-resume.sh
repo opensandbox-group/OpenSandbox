@@ -128,6 +128,7 @@ pause_resume_verify() {
 	log "verify (pause): creating a sandbox via the opensandbox CLI (templateId=$TEMPLATE_ID, with an egress policy)"
 	t0="$(now_ms)"
 	created="$(osb_api sandbox create --template "$TEMPLATE_ID" --timeout 1h \
+		--extension bootstrap.execd.runtime-init=enable \
 		--metadata origin=fast-sandbox-env-pause \
 		--network-policy-file "$policy_file" \
 		--skip-health-check -o json 2>/dev/null)" \
