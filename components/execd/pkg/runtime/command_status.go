@@ -162,4 +162,5 @@ func (c *Controller) markCommandFinished(session string, exitCode int, errMsg st
 	kernel.process = nil
 	kernel.managed = nil
 	kernel.waitDone = nil
+	kernel.groupTracker = nil
 }

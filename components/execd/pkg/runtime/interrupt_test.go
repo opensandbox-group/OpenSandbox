@@ -168,6 +168,7 @@ func TestInterrupt_AfterReapBeforeMarkFinished_SkipsSignaling(t *testing.T) {
 		require.Equal(t, 0, finished.pid)
 		require.Nil(t, finished.managed)
 		require.Nil(t, finished.waitDone)
+		require.Nil(t, finished.groupTracker)
 	})
 
 	t.Run("blocked_in_slow_OnExecuteStdout", func(t *testing.T) {
@@ -527,6 +528,7 @@ func TestInterrupt_IgnoresSIGTERM_EscalatesToSIGKILLAndKillsChildren(t *testing.
 		require.NotNil(t, finished)
 		require.Nil(t, finished.managed)
 		require.Nil(t, finished.waitDone)
+		require.Nil(t, finished.groupTracker)
 	})
 }
 
