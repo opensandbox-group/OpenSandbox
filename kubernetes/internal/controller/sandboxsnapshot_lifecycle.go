@@ -203,7 +203,13 @@ func (r *SandboxSnapshotReconciler) reconcileSourceRecovery(ctx context.Context,
 		sourcePodUID = snapshot.Status.SourceRecoveryPodUID
 	}
 	job, err := r.ensureUnpauseJob(ctx, snapshot, sourcePodUID, recovery.Reason == sourceRecoverySubmitted)
+	var failed *batchv1.JobCondition
 	if err == nil && job != nil {
+		failed = findJobCondition(job.Status.Conditions, batchv1.JobFailed)
+		if failed == nil {
+			// FailureTarget can precede Failed while Kubernetes waits for Pods to terminate.
+			failed = findJobCondition(job.Status.Conditions, batchv1.JobFailureTarget)
+		}
 		if recovery.Reason == sourceRecoveryPending {
 			snapshot = snapshot.DeepCopy()
 			findSnapshotRecovery(snapshot).Reason = sourceRecoverySubmitted
@@ -231,8 +237,7 @@ func (r *SandboxSnapshotReconciler) reconcileSourceRecovery(ctx context.Context,
 		message += "; source unpause recovery failed: " + err.Error()
 	case job == nil:
 		// There was no source to recover, or it has already expired.
-	case findJobCondition(job.Status.Conditions, batchv1.JobFailed) != nil:
-		failed := findJobCondition(job.Status.Conditions, batchv1.JobFailed)
+	case failed != nil:
 		message += "; source recovery failed"
 		if failed.Message != "" {
 			message += ": " + failed.Message
