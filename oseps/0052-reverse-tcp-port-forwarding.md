@@ -81,9 +81,9 @@ Today `sandbox_get_endpoint` / `getEndpoint` only exposes services running **ins
 | R4 | The WebSocket endpoint uses the existing `execd` access-token middleware, including runtime-init gating and the `X-EXECD-ACCESS-TOKEN` header or PTY-style browser subprotocol credential. |
 | R5 | A sandbox port has at most one active owner. Registering a port already owned by another session returns a conflict error; an address already in use inside the sandbox fails registration. |
 | R6 | Closing the WebSocket, `execd` shutdown, or sandbox stop closes every listener owned by the session and every active relayed connection promptly. |
-| R7 | Forwards, concurrent connections, per-connection buffered bytes, and handshake size are bounded per sandbox. Limits are configurable and exceed behavior is deterministic. |
+| R7 | Active and pending sessions, forwards, concurrent connections, per-connection buffered bytes, and handshake size are bounded per sandbox. Limits are configurable and exceed behavior is deterministic. |
 | R8 | Each accepted connection produces an audit record with sandbox ID, sandbox port, destination, bytes in each direction, duration, and outcome. Payload bytes are never logged. |
-| R9 | Works through a direct `execd` endpoint and the ingress gateway over RFC 6455 HTTP/1.1 on Docker, Kubernetes, and Fast Sandbox. The deprecated server proxy WebSocket route also works when external proxy access to `execd` port `44772` is available (it returns `400` when `[execd].auth_signing_key_file` is enabled, independent of this feature). |
+| R9 | Works through a direct `execd` endpoint on Docker, Kubernetes, and Fast Sandbox, and through the ingress gateway over RFC 6455 HTTP/1.1 on Kubernetes and Fast Sandbox (Docker runtime supports only `ingress.mode = "direct"`). The deprecated server proxy WebSocket route also works when external proxy access to `execd` port `44772` is available (it returns `400` when `[execd].auth_signing_key_file` is enabled, independent of this feature). |
 | R10 | Python, JavaScript/TypeScript (Node.js), Go, Kotlin, and C# SDKs expose an open/close handle. MCP exposes open/close tools that select only destinations from a pre-approved map. |
 | R11 | The feature is additive: existing `execd` routes, PTY WebSocket behavior, and response schemas are unchanged. |
 | R12 | Reverse forwarding requires a per-sandbox network namespace. Docker `docker.network_mode = "host"` and Kubernetes templates with `hostNetwork: true` share the host/node namespace, so listeners are host-visible and port ownership is host-wide. The server marks those sandboxes host-scoped, `execd` reports the scope before registration, and the SDK/MCP helper rejects host mode before binding unless the caller explicitly accepts it. |
@@ -124,7 +124,7 @@ The registration is immutable for the lifetime of the session. Closing the WebSo
 - **Sandbox reaches unintended client services.** The client explicitly registers each destination, and MCP only accepts names from a pre-approved operator map. The sandbox can only connect to the registered sandbox port; it cannot name a destination. Loopback destinations remain the default recommendation.
 - **Port or resource leaks.** Listeners and connection goroutines are owned by the WebSocket handler and closed with `defer` plus a session context; a reaper closes connections that do not complete `open` within the open timeout. Tests assert zero active forwards and connections after close.
 - **Slow or stalled peers.** Each connection has a bounded outbound queue; when it is full the relay stops reading from the source socket, applying TCP backpressure instead of dropping bytes. A stalled control stream closes the session after the write deadline.
-- **Unbounded resource use.** Per-sandbox forward count, connection count, buffer size, and handshake size are capped by configuration. Excess registrations return `409`/`429`-style protocol errors; excess connections are rejected and counted.
+- **Unbounded resource use.** Per-sandbox active and pending session count, forward count, connection count, buffer size, and handshake size are capped by configuration. Pending WebSocket upgrades count against the session cap from accept until close, so a valid token cannot hold unlimited unregistered sockets. Excess upgrades are rejected with HTTP `429`/`session_limit`; excess registrations and connections get deterministic errors and metrics.
 - **Authentication bypass.** The WebSocket route sits behind the existing `execd` access-token middleware and runtime-init gate. Browser-style credentials use the same subprotocol mechanism as the PTY WebSocket.
 - **Sandbox code snooping on relayed bytes.** Sandbox code controls the sandbox network namespace and can already read loopback traffic inside the sandbox. The tunnel protects the client host boundary, not the sandbox boundary; callers should not send secrets the sandbox must not see.
 - **Host-network listeners escape the sandbox.** In Docker `network_mode = "host"` or a Kubernetes `hostNetwork: true` Pod the listener lives in the host/node namespace, so unrelated processes can connect and ports collide across sandboxes. The server marks the scope and the helper rejects host mode before binding unless the caller opts in; operators that need sandbox-local ownership configure a per-sandbox network mode.
@@ -204,6 +204,7 @@ A new `pkg/reverseforward` package in `components/execd` owns the session manage
 
 | Flag | Environment | Default | Description |
 |---|---|---|---|
+| `--reverse-forward-max-sessions` | `EXECD_REVERSE_FORWARD_MAX_SESSIONS` | `16` | Maximum active and pending WebSocket sessions per sandbox. A session counts from upgrade accept (including handshake) until closed. |
 | `--reverse-forward-max-forwards` | `EXECD_REVERSE_FORWARD_MAX_FORWARDS` | `16` | Maximum forwards registered per sandbox across all sessions. |
 | `--reverse-forward-max-connections` | `EXECD_REVERSE_FORWARD_MAX_CONNECTIONS` | `64` | Maximum concurrent relayed connections per sandbox. |
 | `--reverse-forward-buffer-bytes` | `EXECD_REVERSE_FORWARD_BUFFER_BYTES` | `65536` | Per-direction buffered bytes per connection. |
@@ -211,7 +212,7 @@ A new `pkg/reverseforward` package in `components/execd` owns the session manage
 | `--reverse-forward-handshake-timeout` | `EXECD_REVERSE_FORWARD_HANDSHAKE_TIMEOUT` | `10s` | Time allowed for the first `register` frame. |
 | `--reverse-forward-max-handshake-bytes` | `EXECD_REVERSE_FORWARD_MAX_HANDSHAKE_BYTES` | `65536` | Maximum size of the `register` frame. |
 
-Setting `--reverse-forward-max-forwards=0` disables the endpoint (the upgrade returns a clear error). A connection accepted beyond the connection limit is accepted and immediately closed with a reset, and the `reverse_forward_connection_total{outcome="limit"}` metric is incremented.
+Setting `--reverse-forward-max-forwards=0` disables the endpoint (the upgrade returns a clear error). A session that would exceed `--reverse-forward-max-sessions` is rejected before upgrade with HTTP `429` and `error=session_limit` (the pending-handshake slot is acquired at upgrade time and released on session close), and the `reverse_forward_sessions_total{outcome="limit"}` metric is incremented. A connection accepted beyond the connection limit is accepted and immediately closed with a reset, and the `reverse_forward_connection_total{outcome="limit"}` metric is incremented.
 
 ### SDK surface
 
@@ -257,7 +258,7 @@ The sandbox MCP server keeps the destination authorization on the operator side:
 
 ### Proxy and ingress routing
 
-No lifecycle server route is required. The endpoint returned by `GetEndpoint(44772)` already points at `execd` directly or through the ingress gateway, and `server/opensandbox_server/api/proxy.py` already proxies WebSocket upgrades under `/sandboxes/{sandbox_id}/proxy/{port}`. The ingress gateway forwards RFC 6455 upgrades over HTTP/1.1; the same TLS-termination constraint documented for WebSocket applies. The deprecated server proxy path works because it tunnels the upgrade bytes unchanged, except that external proxy access to port `44772` is rejected with `400` when `[execd].auth_signing_key_file` is configured (the existing `_reject_proxy_if_execd_auth_enabled(44772)` rule); direct endpoint and ingress gateway paths remain available in that configuration.
+No lifecycle server route is required. The endpoint returned by `GetEndpoint(44772)` already points at `execd` directly or through the ingress gateway, and `server/opensandbox_server/api/proxy.py` already proxies WebSocket upgrades under `/sandboxes/{sandbox_id}/proxy/{port}`. The ingress gateway forwards RFC 6455 upgrades over HTTP/1.1 on Kubernetes and Fast Sandbox; the Docker runtime supports only `ingress.mode = "direct"`, so Docker uses the direct endpoint. The same TLS-termination constraint documented for WebSocket applies. The deprecated server proxy path works because it tunnels the upgrade bytes unchanged, except that external proxy access to port `44772` is rejected with `400` when `[execd].auth_signing_key_file` is configured (the existing `_reject_proxy_if_execd_auth_enabled(44772)` rule); direct endpoint and ingress gateway paths remain available in that configuration.
 
 ### Observability
 
@@ -265,7 +266,7 @@ No lifecycle server route is required. The endpoint returned by `GetEndpoint(447
 
 - `reverse_forward.session_opened` with `sandbox_id`, forward count, and ports.
 - `reverse_forward.connection_closed` with `sandbox_port`, `destination`, `bytes_from_sandbox`, `bytes_to_sandbox`, `duration_ms`, and `outcome` (`closed`, `open_failed`, `open_timeout`, `reset`, `limit`).
-- Metrics: `execd_reverse_forward_active_forwards`, `execd_reverse_forward_active_connections`, `execd_reverse_forward_connections_total{outcome}`, and `execd_reverse_forward_bytes_total{direction}`.
+- Metrics: `execd_reverse_forward_active_sessions`, `execd_reverse_forward_sessions_total{outcome}`, `execd_reverse_forward_active_forwards`, `execd_reverse_forward_active_connections`, `execd_reverse_forward_connections_total{outcome}`, and `execd_reverse_forward_bytes_total{direction}`.
 
 Payload bytes are never logged. Destination addresses are host-local addresses chosen by the client; if an operator considers them sensitive, the log field can be reduced to the sandbox port while keeping the audit record in the client-side handle.
 
@@ -278,9 +279,9 @@ Payload bytes are never logged. Destination addresses are host-local addresses c
 
 ## Test Plan
 
-- **execd unit tests**: framing encode/decode and malformed frames; registration validation (duplicate port, invalid port, handshake size, timeout); atomic listener rollback on bind failure; port registry conflict across sessions; connection limit and buffer backpressure; half-close and reset handling; open timeout and `open_failed`; session close releases listeners and goroutines (`goleak` or explicit counters); `go test -race ./...` for the new package and web router.
+- **execd unit tests**: framing encode/decode and malformed frames; registration validation (duplicate port, invalid port, handshake size, timeout); atomic listener rollback on bind failure; port registry conflict across sessions; session limit including pending handshakes (upgrade `429` when full, slot released on close); connection limit and buffer backpressure; half-close and reset handling; open timeout and `open_failed`; session close releases listeners and goroutines (`goleak` or explicit counters); `go test -race ./...` for the new package and web router.
 - **execd integration tests**: `httptest` WebSocket server plus real TCP listeners; a test client dials a local echo server and verifies byte-for-byte transfer, concurrent streams, large payloads split across frames, and slow-reader backpressure. Auth tests cover missing/invalid token (`401`), runtime-init gate (`503`), and browser subprotocol credentials.
-- **Routing tests**: WebSocket upgrade through the server proxy and through the ingress gateway (existing proxy/ingress WebSocket tests extended to the new path).
+- **Routing tests**: WebSocket upgrade through the server proxy and through the ingress gateway on Kubernetes/Fast Sandbox (existing proxy/ingress WebSocket tests extended to the new path); Docker direct-endpoint path is covered by the end-to-end test.
 - **SDK tests**: one per language using a local WebSocket test server and local TCP echo server; handle close, remote close, dial failure, and concurrent streams; JS tests cover Node.js success and browser/unsupported-runtime rejection. Run lint, typecheck, and the existing SDK test suites.
 - **Topology and proxy tests**: `hello` reports `host` for Docker host-network sandboxes and Kubernetes `hostNetwork: true` Pods and the helper rejects before binding (no listener created); `EXECD_NETWORK_SCOPE` injection is covered in server tests; server proxy path returns the existing `400` when `auth_signing_key_file` is configured.
 - **MCP tests**: allowlist enforcement (unknown name and raw address rejected), open/close handle lifecycle, and cleanup on server exit.
