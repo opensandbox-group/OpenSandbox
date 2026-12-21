@@ -908,6 +908,7 @@ class TestFsbE2E:
             ready_timeout=COLD_READY_TIMEOUT,
             connection_config=connection_config,
             metadata={"origin": "fast-sandbox-env-snapshot"},
+            extensions={"bootstrap.execd.runtime-init": "enable"},
         )
         snapshot_ids: list[str] = []
         try:
@@ -947,6 +948,7 @@ class TestFsbE2E:
                 snapshot_id=snapshot.id,
                 timeout=timedelta(hours=1),
                 resource={"cpu": "1", "memory": "512Mi", "pids": "128"},
+                extensions={"bootstrap.execd.runtime-init": "enable"},
                 connection_config=connection_config,
                 ready_timeout=timedelta(minutes=10),
             )
