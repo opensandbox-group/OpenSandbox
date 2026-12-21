@@ -1149,12 +1149,13 @@ class CreateSandboxRequest(BaseModel):
     snapshot_id: Optional[str] = Field(
         default=None,
         description=(
-            "Snapshot identifier to restore from. FSB Full and RootfsOnly creates "
-            "always require a runtime-init-capable default pool and guest, even "
-            "without env or authentication. The new identity and merged runtime env "
-            "apply to new commands and sessions; existing processes and restored "
-            "sessions are preserved. Snapshots without captured runtime env must "
-            "be captured again before use."
+            "Snapshot identifier to restore from. For FSB Full and RootfsOnly creates, "
+            "set extensions['fsb.runtimeInit']='true' to opt into near-end runtime-init "
+            "(requires a runtime-init-capable default pool, an /internal/init-capable "
+            "guest, and captured runtime env metadata). Authenticated snapshots require "
+            "this opt-in and server signing configuration. The new identity and merged "
+            "runtime env apply to new standard commands and bash/PTY sessions; existing "
+            "processes and restored sessions are preserved."
         ),
     )
     platform: Optional[PlatformSpec] = Field(
@@ -1259,12 +1260,13 @@ class CreateSandboxRequest(BaseModel):
             "Firecracker pools; host/ossfs remain rejected). credentialProxy is "
             "accepted and ignored at create time (configured post-create via the "
             "Credential Vault API). lifecycle.idlePolicy is allowed (control-plane "
-            "state, not workload shape). timeout is required. Every template create "
-            "requires a runtime-init action handler on the selected SandboxPool and "
-            "an execd supporting /internal/init, even without env or execd "
-            "authentication. The new sandbox identity and optional env are bound "
-            "with entrypointPolicy=keep for new commands and sessions; running "
-            "processes keep their existing environment."
+            "state, not workload shape). timeout is required. Set "
+            "extensions['fsb.runtimeInit']='true' to opt into near-end runtime-init "
+            "(required when passing env): this requires a runtime-init action handler "
+            "on the selected SandboxPool and an execd supporting /internal/init. The "
+            "new sandbox identity and optional env are bound with entrypointPolicy=keep "
+            "for new standard commands and bash/PTY sessions; running processes keep "
+            "their existing environment."
         ),
     )
 

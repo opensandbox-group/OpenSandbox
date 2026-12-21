@@ -182,7 +182,7 @@ snapshot_verify() {
 	log "verify (snapshot): creating a sandbox WITHOUT a network policy, with runtime env (templateId=$TEMPLATE_ID)"
 	# The released CLI still rejects --template combined with --env.
 	created="$(server_api POST /sandboxes "$(jq -nc --arg template "$TEMPLATE_ID" \
-		'{templateId:$template,timeout:3600,metadata:{origin:"fast-sandbox-env-snapshot"},env:{FSB_RUNTIME_KEEP:"inherited",FSB_RUNTIME_CHANGE:"source"}}')")" \
+		'{templateId:$template,timeout:3600,metadata:{origin:"fast-sandbox-env-snapshot"},extensions:{"fsb.runtimeInit":"true"},env:{FSB_RUNTIME_KEEP:"inherited",FSB_RUNTIME_CHANGE:"source"}}')")" \
 		|| fail "snapshot source create failed against $SERVER_URL"
 	source_id="$(printf '%s' "$created" | jq -r '.id')"
 	[[ -n "$source_id" && "$source_id" != "null" ]] || fail "create response carried no id"
@@ -292,6 +292,7 @@ wait_for "snapshot artifact policy == dump-time rules (deny pypi.org only)" 60 \
 	local restored
 	log "verify (snapshot): osb sandbox create --snapshot-id $SNAPSHOT_ID (pool profile restated)"
 	restored="$(osb_api sandbox create --snapshot-id "$SNAPSHOT_ID" --timeout 1h \
+		--extension fsb.runtimeInit=true \
 		--env FSB_RUNTIME_CHANGE=restored --env FSB_RUNTIME_ADD=added \
 		--resource cpu=1 --resource memory=512Mi --resource pids=128 \
 		--skip-health-check -o json 2>/dev/null)" \

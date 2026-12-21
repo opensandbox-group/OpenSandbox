@@ -226,10 +226,10 @@ osb_api() {
 server_api() {
     [[ "$1 $2" == "POST /sandboxes" ]] || return 1
     if jq -e 'has("templateId")' <<<"$3" >/dev/null; then
-        jq -e '.env == {FSB_RUNTIME_KEEP:"inherited",FSB_RUNTIME_CHANGE:"source"}' <<<"$3" >/dev/null || return 1
+        jq -e '.extensions["fsb.runtimeInit"] == "true" and .env == {FSB_RUNTIME_KEEP:"inherited",FSB_RUNTIME_CHANGE:"source"}' <<<"$3" >/dev/null || return 1
         printf '{"id":"source"}'
     else
-        jq -e '.snapshotId == "snapshot" and .resourceLimits == {"memory":"768Mi"} and .env == {FSB_RUNTIME_CHANGE:"restored",FSB_RUNTIME_ADD:"added"}' <<<"$3" >/dev/null || return 1
+        jq -e '.snapshotId == "snapshot" and .resourceLimits == {"memory":"768Mi"} and .extensions["fsb.runtimeInit"] == "true" and .env == {FSB_RUNTIME_CHANGE:"restored",FSB_RUNTIME_ADD:"added"}' <<<"$3" >/dev/null || return 1
         printf '%s\n' "memory-only restore" >> "$CALLS"
         printf '{"id":"restored"}'
     fi
@@ -295,6 +295,7 @@ trap 'on_error test' ERR
                     else:
                         self.assertIn(
                             "sandbox create --snapshot-id snapshot --timeout 1h "
+                            "--extension fsb.runtimeInit=true "
                             "--env FSB_RUNTIME_CHANGE=restored --env FSB_RUNTIME_ADD=added "
                             "--inherit-snapshot-resources",
                             calls,

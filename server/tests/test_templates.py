@@ -1312,9 +1312,14 @@ def test_template_create_requires_selected_pool_runtime_init(
         monkeypatch.setattr(
             sandbox_service._pool_reader, "get", Mock(side_effect=ApiException(status=403))
         )
-    payload = {"templateId": record.template_id, "timeout": 3600, "env": env}
+    payload = {
+        "templateId": record.template_id,
+        "timeout": 3600,
+        "env": env,
+        "extensions": {"fsb.runtimeInit": "true"},
+    }
     if pool_ref != "default-pool":
-        payload["extensions"] = {"poolRef": pool_ref}
+        payload["extensions"]["poolRef"] = pool_ref
     request = CreateSandboxRequest.model_validate(payload)
     try:
         manager = sandbox_service._execd_token_manager
@@ -1428,7 +1433,12 @@ def test_template_env_create_completion_and_failure(
         config, fastpath_client=stub, k8s_client=k8s, template_service=service
     )
     request = CreateSandboxRequest.model_validate(
-        {"templateId": record.template_id, "timeout": 3600, "env": env}
+        {
+            "templateId": record.template_id,
+            "timeout": 3600,
+            "env": env,
+            "extensions": {"fsb.runtimeInit": "true"},
+        }
     )
     try:
         if auth_enabled:

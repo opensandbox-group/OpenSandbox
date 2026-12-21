@@ -256,7 +256,7 @@ async with await SandboxManager.create(connection_config=config) as manager:
 | Create from `Succeeded` template | `Sandbox.create_from_template(template_id, timeout=..., connection_config=config)` | — |
 | Update or delete metadata (`None` deletes) | `sandbox.patch_metadata({"team": "ai", "old": None})` | [Configuration](/getting-started/configuration#updating-kubernetes-pod-labels-from-metadata) |
 
-Optional `env` on `create_from_template` applies to new commands and sessions without restarting the prewarmed entrypoint; every template create requires a pool with `runtime-init` support. See [per-create environment variables](/guides/oci-templates#per-create-environment-variables) for prerequisites.
+Optional `env` on `create_from_template` requires `extensions={"fsb.runtimeInit": "true"}` and applies to new standard commands and bash/PTY sessions without restarting the prewarmed entrypoint; enabling `fsb.runtimeInit` requires a pool with `runtime-init` support. See [per-create environment variables](/guides/oci-templates#per-create-environment-variables) for prerequisites.
 
 ```python
 import asyncio

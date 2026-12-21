@@ -35,3 +35,7 @@ ANNOTATION_METADATA_PREFIX = "opensandbox.io/extensions."
 # OSEP-0024 idle policy: reserved Sandbox CR annotation (JSON), parsed by the
 # same key on the ingress wake gate. Reserved prefix: user patches cannot set it.
 IDLE_POLICY_ANNOTATION_KEY = "sandbox.opensandbox.io/idle-policy"
+
+# OSEP-0035 near-end runtime-init opt-in for Fast Sandbox template and snapshot
+# creates. Accepted values: "true" (enable) or "false" (disable, default).
+FSB_RUNTIME_INIT_EXTENSION_KEY = "fsb.runtimeInit"

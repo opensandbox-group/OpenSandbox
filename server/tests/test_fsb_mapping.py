@@ -513,10 +513,12 @@ def test_map_reason(runtime, data_plane, ready, expected):
     )
 
 
-def _template_request(**overrides):
+def _template_request(*, runtime_init: bool = True, **overrides):
     from opensandbox_server.api.schema import CreateSandboxRequest
 
-    payload = {"template_id": "tpl-1", "timeout": 3600}
+    payload: dict = {"template_id": "tpl-1", "timeout": 3600}
+    if runtime_init:
+        payload["extensions"] = {"fsb.runtimeInit": "true"}
     payload.update(overrides)
     return CreateSandboxRequest(**payload)
 
@@ -654,6 +656,31 @@ def test_map_template_omits_resources_by_default():
     """Non-ResourceAware pool → field unset, identical to today."""
     create = _map_template(_template_request())
     assert not create.HasField("resources")
+
+
+@pytest.mark.parametrize("extensions", [None, {"fsb.runtimeInit": "false"}])
+def test_map_template_without_runtime_init_extension_uses_legacy_binding(extensions):
+    create = _map_template(_template_request(runtime_init=False, extensions=extensions))
+    assert [binding.handler for binding in create.action_bindings] == ["egress"]
+    assert not create.envs
+
+
+@pytest.mark.parametrize("env", [{}, {"APP_ENV": "production"}])
+def test_map_template_env_requires_runtime_init_extension(env):
+    with pytest.raises(UnsupportedFieldError, match="fsb.runtimeInit"):
+        _map_template(_template_request(runtime_init=False, env=env))
+
+
+@pytest.mark.parametrize("value", ["", "1", "yes", "TRUE"])
+def test_map_template_rejects_invalid_runtime_init_extension(value):
+    with pytest.raises(UnsupportedFieldError, match="fsb.runtimeInit"):
+        _map_template(_template_request(extensions={"fsb.runtimeInit": value}))
+
+
+def test_map_plain_image_rejects_runtime_init_extension():
+    request = _base_request(extensions={"fsb.runtimeInit": "true"})
+    with pytest.raises(UnsupportedFieldError, match="only supported"):
+        map_create_request(request, "sbx-1", "ns-1", now=NOW)
 
 
 def test_map_template_omits_resources_on_legacy_pool():
@@ -834,6 +861,7 @@ def test_map_snapshot_rebinds_token_and_inherits_env(execd_token_manager, rootfs
     captured = {"APP": "original", "INHERITED": "source"}
     request._resolved_snapshot_runtime_envs = captured
     request._resolved_snapshot_execd_auth_enabled = True
+    request.extensions = {"fsb.runtimeInit": "true"}
     request.env = env
     verifier = execd_token_manager.mint_env_value()
     raw_token = execd_token_manager.resolve_raw_token(verifier)
@@ -876,6 +904,7 @@ def test_map_snapshot_without_env_or_token_initializes_identity(rootfs_only, env
     request.snapshot_id = "snap-1"
     request._resolved_rootfs_only = rootfs_only
     request._resolved_snapshot_runtime_envs = {}
+    request.extensions = {"fsb.runtimeInit": "true"}
     request.env = env
     create = map_create_request(request, "clone-1", "ns-1", now=NOW)
     assert [binding.handler for binding in create.action_bindings] == ["egress", "runtime-init"]
@@ -896,6 +925,7 @@ def test_map_snapshot_rejects_unknown_runtime_env(execd_token_manager, with_toke
     request = _snapshot_restore_request({"cpu": "2", "memory": "1Gi"})
     request.snapshot_id = "snap-1"
     request._resolved_rootfs_only = rootfs_only
+    request.extensions = {"fsb.runtimeInit": "true"}
     request.env = env
     with pytest.raises(UnsupportedFieldError, match="capture a new snapshot"):
         map_create_request(
@@ -909,7 +939,35 @@ def test_map_snapshot_rejects_authentication_downgrade():
     request.snapshot_id = "snap-1"
     request._resolved_snapshot_runtime_envs = {}
     request._resolved_snapshot_execd_auth_enabled = True
+    request.extensions = {"fsb.runtimeInit": "true"}
     with pytest.raises(UnsupportedFieldError, match="requires a new execd token"):
+        map_create_request(request, "clone-1", "ns-1", now=NOW)
+
+
+def test_map_snapshot_authenticated_rejects_missing_runtime_init_extension():
+    request = _snapshot_restore_request({"cpu": "2", "memory": "1Gi"})
+    request.snapshot_id = "snap-1"
+    request._resolved_snapshot_runtime_envs = {}
+    request._resolved_snapshot_execd_auth_enabled = True
+    with pytest.raises(UnsupportedFieldError, match="fsb.runtimeInit"):
+        map_create_request(request, "clone-1", "ns-1", now=NOW)
+
+
+def test_map_snapshot_legacy_without_runtime_init_skips_binding_and_env_check():
+    request = _snapshot_restore_request({"cpu": "2", "memory": "1Gi"})
+    request.snapshot_id = "snap-1"
+    request._resolved_snapshot_runtime_envs = None
+    create = map_create_request(request, "clone-1", "ns-1", now=NOW)
+    assert [binding.handler for binding in create.action_bindings] == ["egress"]
+    assert not create.envs
+
+
+def test_map_snapshot_env_requires_runtime_init_extension():
+    request = _snapshot_restore_request({"cpu": "2", "memory": "1Gi"})
+    request.snapshot_id = "snap-1"
+    request._resolved_snapshot_runtime_envs = {}
+    request.env = {"APP": "override"}
+    with pytest.raises(UnsupportedFieldError, match="fsb.runtimeInit"):
         map_create_request(request, "clone-1", "ns-1", now=NOW)
 
 
@@ -924,6 +982,7 @@ def test_map_snapshot_validates_merged_runtime_env(env, inherited):
     request = _snapshot_restore_request({"cpu": "2", "memory": "1Gi"})
     request.snapshot_id = "snap-1"
     request._resolved_snapshot_runtime_envs = env if inherited else {}
+    request.extensions = {"fsb.runtimeInit": "true"}
     request.env = {} if inherited else env
     with pytest.raises(UnsupportedFieldError, match="env"):
         map_create_request(request, "clone-1", "ns-1", now=NOW)
@@ -934,6 +993,7 @@ def test_map_snapshot_limits_combined_runtime_env_payload(execd_token_manager, w
     request = _snapshot_restore_request({"cpu": "2", "memory": "1Gi"})
     request.snapshot_id = "snap-1"
     request._resolved_snapshot_runtime_envs = {"INHERITED": "x" * 1024}
+    request.extensions = {"fsb.runtimeInit": "true"}
     request.env = {"OVERRIDE": ""}
     verifier = execd_token_manager.mint_env_value() if with_token else None
     baseline = map_create_request(
@@ -956,6 +1016,7 @@ def test_map_snapshot_without_token_replays_inherited_runtime_env():
     request = _snapshot_restore_request({"cpu": "2", "memory": "1Gi"})
     request.snapshot_id = "snap-1"
     request._resolved_snapshot_runtime_envs = {"APP": "captured"}
+    request.extensions = {"fsb.runtimeInit": "true"}
     create = map_create_request(request, "clone-1", "ns-1", now=NOW)
     payload = json.loads(create.action_bindings[1].input)
     assert payload["envs"] == {"APP": "captured"}

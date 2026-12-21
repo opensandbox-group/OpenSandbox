@@ -365,7 +365,10 @@ class TestFsbE2E:
                     timeout=timedelta(hours=1),
                     ready_timeout=COLD_READY_TIMEOUT,
                     env=env,
-                    extensions={"poolRef": FSB_RUNTIME_INIT_POOL},
+                    extensions={
+                        "poolRef": FSB_RUNTIME_INIT_POOL,
+                        "fsb.runtimeInit": "true",
+                    },
                     connection_config=connection_config,
                 )
                 try:

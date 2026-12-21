@@ -2144,7 +2144,11 @@ def template_artifact(http_fsb):
     service._template_service.resolve_template_artifact.return_value = (
         "tpl-test", ["sleep", "86400"], {"cpu": "1", "memory": "512Mi"},
     )
-    return {"templateId": "tpl-test", "timeout": 3600}
+    return {
+        "templateId": "tpl-test",
+        "timeout": 3600,
+        "extensions": {"fsb.runtimeInit": "true"},
+    }
 
 
 @pytest.mark.parametrize("env", [None, {}], ids=["omitted-env", "empty-env"])
@@ -2562,7 +2566,10 @@ def fsb_restore(http_fsb, monkeypatch, tmp_path):
     snapshots = PersistedSnapshotService(repo, service, recover_unfinished_snapshots=False)
     monkeypatch.setattr(lifecycle, "snapshot_service", snapshots)
 
-    def publish(*, mode="full", image="native-source", runtime_envs=None, auth=False, namespace="ns-1"):
+    def publish(
+        *, mode="full", image="native-source", runtime_envs=None, auth=False,
+        namespace="ns-1", runtime_init=True,
+    ):
         record = SnapshotRecord(
             id="snap-runtime-init",
             source_sandbox_id="deleted-source",
@@ -2576,10 +2583,13 @@ def fsb_restore(http_fsb, monkeypatch, tmp_path):
             status=SnapshotStatusRecord(state=SnapshotState.READY),
         )
         repo.create(record)
-        return {
+        body = {
             "snapshotId": record.id, "timeout": 600,
             "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
         }
+        if runtime_init:
+            body["extensions"] = {"fsb.runtimeInit": "true"}
+        return body
 
     try:
         yield publish
@@ -2912,6 +2922,22 @@ def test_plain_image_create_does_not_mint_snapshot_token(http_fsb, snapshot_toke
     assert response.status_code == 202, response.text
     assert dict(fake.last_create.envs) == {"PLAIN": "value"}
     assert [b.handler for b in fake.last_create.action_bindings] == ["egress"]
+
+
+def test_template_and_legacy_snapshot_without_extension_skip_runtime_init(
+    http_fsb, template_artifact, fsb_restore, snapshot_token_manager,
+):
+    client, fake, _ = http_fsb
+    fake.pools[_DEFAULT_POOL] = _pool_cr(handlers=("egress",))
+    with patch.object(snapshot_token_manager, "mint_env_value", side_effect=AssertionError("must not mint")):
+        tpl_resp = client.post("/v1/sandboxes", json={"templateId": template_artifact["templateId"], "timeout": 3600})
+        assert tpl_resp.status_code == 202, tpl_resp.text
+        assert [b.handler for b in fake.last_create.action_bindings] == ["egress"]
+
+        snap_body = fsb_restore(runtime_envs=None, auth=False, runtime_init=False)
+        snap_resp = client.post("/v1/sandboxes", json=snap_body)
+        assert snap_resp.status_code == 202, snap_resp.text
+        assert [b.handler for b in fake.last_create.action_bindings] == ["egress"]
 
 
 def test_rootfs_http_forwards_partial_limits_to_distinct_rpc(http_fsb, monkeypatch):

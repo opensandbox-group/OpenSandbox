@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from typing import Iterable, Optional
 
 from opensandbox_server.api.schema import CreateSandboxRequest
+from opensandbox_server.extensions.keys import FSB_RUNTIME_INIT_EXTENSION_KEY
 from opensandbox_server.services.constants import SandboxErrorCodes
 from opensandbox_server.services.fast_sandbox.network_policy import normalized_policy
 from opensandbox_server.services.fast_sandbox.generated import (
@@ -45,7 +46,7 @@ from opensandbox_server.services.fast_sandbox.generated import (
 # sandbox) — the binding's point is subject registration, not enforcement.
 DEFAULT_ALLOW_POLICY = {"defaultAction": "allow", "egress": []}
 
-SUPPORTED_EXTENSION_KEYS = frozenset({"poolRef"})
+SUPPORTED_EXTENSION_KEYS = frozenset({"poolRef", FSB_RUNTIME_INIT_EXTENSION_KEY})
 
 MAX_RUNTIME_INIT_INPUT_BYTES = 64 * 1024
 # Keep aligned with execd's ExecdConfigEnvBlacklist and template init flags.
@@ -93,6 +94,21 @@ class UnsupportedFieldError(ValueError):
         self.reason = reason
         self.code = code
         self.status_code = status_code
+
+
+def resolve_runtime_init_enabled(request: CreateSandboxRequest) -> bool:
+    """Return whether ``extensions["fsb.runtimeInit"]`` opts into runtime-init."""
+    raw = (request.extensions or {}).get(FSB_RUNTIME_INIT_EXTENSION_KEY)
+    if raw is None:
+        return False
+    if raw == "true":
+        return True
+    if raw == "false":
+        return False
+    raise UnsupportedFieldError(
+        f"extensions[{FSB_RUNTIME_INIT_EXTENSION_KEY!r}]",
+        "must be 'true' or 'false'",
+    )
 
 
 def resolve_pool_ref(request: CreateSandboxRequest, fastpath_resource_pool: str) -> str:
@@ -144,6 +160,12 @@ def map_create_request(
     ResourceAware pool replays them as per-sandbox ``resources.limits``.
     """
     _reject_unsupported_fields(request)
+    runtime_init_enabled = resolve_runtime_init_enabled(request)
+    if runtime_init_enabled and not request.snapshot_id:
+        raise UnsupportedFieldError(
+            f"extensions[{FSB_RUNTIME_INIT_EXTENSION_KEY!r}]",
+            "is only supported for templateId and snapshotId creates",
+        )
 
     if request._resolved_rootfs_only and pool_is_resource_aware:
         if pool_resources is not None and request.resource_limits is not None and "pids" in request.resource_limits.root:
@@ -229,20 +251,33 @@ def map_create_request(
         _set_resource_limits(create, snapshot_limits, "snapshotLimits")
 
     if request.snapshot_id:
-        if request._resolved_snapshot_runtime_envs is None:
-            raise UnsupportedFieldError(
-                "snapshotId",
-                "snapshot lacks captured runtime env; capture a new snapshot before using runtime initialization",
+        if runtime_init_enabled:
+            if request._resolved_snapshot_runtime_envs is None:
+                raise UnsupportedFieldError(
+                    "snapshotId",
+                    "snapshot lacks captured runtime env; capture a new snapshot before using runtime initialization",
+                )
+            if request._resolved_snapshot_execd_auth_enabled and not execd_access_token_verifier:
+                raise UnsupportedFieldError("snapshotId", "authenticated snapshot requires a new execd token")
+            envs = {**request._resolved_snapshot_runtime_envs, **(request.env or {})}
+            create.action_bindings.add(
+                handler="runtime-init",
+                input=_runtime_init_input(
+                    sandbox_id, envs, execd_access_token_verifier, preserve_runtime_state=True,
+                ),
             )
-        if request._resolved_snapshot_execd_auth_enabled and not execd_access_token_verifier:
-            raise UnsupportedFieldError("snapshotId", "authenticated snapshot requires a new execd token")
-        envs = {**request._resolved_snapshot_runtime_envs, **(request.env or {})}
-        create.action_bindings.add(
-            handler="runtime-init",
-            input=_runtime_init_input(
-                sandbox_id, envs, execd_access_token_verifier, preserve_runtime_state=True,
-            ),
-        )
+        else:
+            if request._resolved_snapshot_execd_auth_enabled:
+                raise UnsupportedFieldError(
+                    "snapshotId",
+                    f"authenticated snapshot requires extensions[{FSB_RUNTIME_INIT_EXTENSION_KEY!r}] = 'true' "
+                    "to rebind execd credentials",
+                )
+            if request.env is not None:
+                raise UnsupportedFieldError(
+                    "env",
+                    f"snapshot env requires extensions[{FSB_RUNTIME_INIT_EXTENSION_KEY!r}] = 'true'",
+                )
 
     if request.volumes:
         volumes = _map_volumes(
@@ -328,10 +363,17 @@ def map_template_create_request(
     if pool_is_resource_aware:
         _set_resource_limits(create, template_machine, "templateMachine")
 
-    create.action_bindings.add(
-        handler="runtime-init",
-        input=_runtime_init_input(sandbox_id, request.env or {}, execd_access_token_verifier),
-    )
+    runtime_init_enabled = resolve_runtime_init_enabled(request)
+    if runtime_init_enabled:
+        create.action_bindings.add(
+            handler="runtime-init",
+            input=_runtime_init_input(sandbox_id, request.env or {}, execd_access_token_verifier),
+        )
+    elif request.env is not None:
+        raise UnsupportedFieldError(
+            "env",
+            f"template env requires extensions[{FSB_RUNTIME_INIT_EXTENSION_KEY!r}] = 'true'",
+        )
 
     if request.volumes:
         volumes = _map_volumes(
