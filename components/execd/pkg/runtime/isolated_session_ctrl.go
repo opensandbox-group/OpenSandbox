@@ -697,6 +697,13 @@ func (r *IsolatedRunner) RunInIsolatedSession(ctx context.Context, id string, co
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
 
+	// A run whose context ended while it waited for an earlier run must not
+	// start: its code would run after the caller saw it fail, and the
+	// cancellation SIGINT could reach the shell before the INT trap is set.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	if s.dead() {
 		return fmt.Errorf("%w: session process has exited", ErrSessionNotActive)
 	}
