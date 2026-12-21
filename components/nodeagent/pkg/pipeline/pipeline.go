@@ -465,6 +465,39 @@ func (p *Pipeline) runWorker(ctx context.Context, worker *worker) error {
 			batchBytes > p.cfg.PerSandboxQueueBytes-lastBytes ||
 			worker.flushRequested.Load()
 	}
+	drainAndFlush := func() (bool, error) {
+		inputClosed := false
+		var endEvent *api.StreamEnd
+	drainInput:
+		for len(items) < p.cfg.BatchMaxItems {
+			select {
+			case admitted, ok := <-worker.input:
+				if !ok {
+					inputClosed = true
+					break drainInput
+				}
+				if admitted.event.Delivery != nil {
+					appendDelivery(admitted)
+					continue
+				}
+				endEvent = admitted.event.End
+				break drainInput
+			default:
+				break drainInput
+			}
+		}
+		if err := flush(); err != nil {
+			return true, err
+		}
+		if inputClosed {
+			return true, nil
+		}
+		if endEvent != nil {
+			return true, p.finalize(ctx, worker, endEvent)
+		}
+		resetTimer()
+		return false, nil
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -478,36 +511,9 @@ func (p *Pipeline) runWorker(ctx context.Context, worker *worker) error {
 			if !worker.flushRequested.Load() {
 				continue
 			}
-			inputClosed := false
-			var endEvent *api.StreamEnd
-		drainInput:
-			for len(items) < p.cfg.BatchMaxItems {
-				select {
-				case admitted, ok := <-worker.input:
-					if !ok {
-						inputClosed = true
-						break drainInput
-					}
-					if admitted.event.Delivery != nil {
-						appendDelivery(admitted)
-						continue
-					}
-					endEvent = admitted.event.End
-					break drainInput
-				default:
-					break drainInput
-				}
-			}
-			if err := flush(); err != nil {
+			if done, err := drainAndFlush(); done {
 				return err
 			}
-			if inputClosed {
-				return nil
-			}
-			if endEvent != nil {
-				return p.finalize(ctx, worker, endEvent)
-			}
-			resetTimer()
 		case admitted, ok := <-worker.input:
 			if !ok {
 				return flush()
@@ -516,10 +522,9 @@ func (p *Pipeline) runWorker(ctx context.Context, worker *worker) error {
 			if event.Delivery != nil {
 				appendDelivery(admitted)
 				if shouldFlushAfterAppend(admitted.bytes) {
-					if err := flush(); err != nil {
+					if done, err := drainAndFlush(); done {
 						return err
 					}
-					resetTimer()
 				}
 				continue
 			}

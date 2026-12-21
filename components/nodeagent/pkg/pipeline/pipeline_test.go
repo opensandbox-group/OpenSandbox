@@ -2777,3 +2777,74 @@ func TestPipelineDeficitWakeupSkipsPredecessorBlockedWorker(t *testing.T) {
 		}
 	})
 }
+
+func TestPipelineInputFlushRequestDrainsBufferedInput(t *testing.T) {
+	db, err := state.Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	cost := eventBytes(makeSizedTestDelivery("stream", "sb", "r0", 64<<10))
+	source := &fakeSource{acked: make(chan []api.AckResult, 8), ended: make(chan api.EndToken, 1)}
+	sink := &fakeSink{}
+	log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+	cfg := testConfig()
+	cfg.BatchMaxItems = 256
+	cfg.FlushInterval = 10 * time.Second
+	cfg.PerSandboxQueueBytes = 2*cost + cost/2
+	cfg.MemoryBudgetBytes = 4 * cfg.PerSandboxQueueBytes
+
+	p, err := New(cfg, source, sink, db, "target", log, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := p.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	ref := api.StreamRef{ID: "stream", Kind: api.RecordKindContainerLog}
+	w := &worker{streamRef: ref, input: make(chan admittedEvent, 2), flushSignal: make(chan struct{}, 1), done: make(chan struct{})}
+	for _, id := range []string{"r0", "r1"} {
+		admitted, err := p.admit(context.Background(), w, api.SourceEvent{Delivery: makeSizedTestDelivery("stream", "sb", id, 64<<10)})
+		if err != nil || admitted == nil {
+			t.Fatalf("admit(%q) = %v, %v", id, admitted, err)
+		}
+		w.input <- *admitted
+	}
+	// Simulate admit setting flushRequested without waking flushSignal while r1
+	// is already buffered behind r0.
+	w.flushRequested.Store(true)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	workerDone := make(chan error, 1)
+	go func() { workerDone <- p.runWorker(ctx, w) }()
+
+	select {
+	case results := <-source.acked:
+		if len(results) != 2 || results[0].Token.ID != "r0" || results[1].Token.ID != "r1" {
+			t.Fatalf("first ack batch = %+v, want [r0 r1]", results)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for drained flush batch")
+	}
+
+	sink.mu.Lock()
+	if len(sink.batches) != 1 || len(sink.batches[0].Items) != 2 {
+		sink.mu.Unlock()
+		t.Fatalf("got %d batches, want 1 batch of 2 items", len(sink.batches))
+	}
+	sink.mu.Unlock()
+
+	cancel()
+	if err := <-workerDone; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	p.budgetMu.Lock()
+	defer p.budgetMu.Unlock()
+	if p.globalBytes != 0 || len(p.sandboxBytes) != 0 {
+		t.Fatalf("budget leaked: global=%d sandboxes=%v", p.globalBytes, p.sandboxBytes)
+	}
+}
