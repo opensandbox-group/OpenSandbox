@@ -23,7 +23,7 @@ All latencies are in `ms` (`P50 / P99`); `Δ` is computed against the matched `O
 | Snapshot RootfsOnly (env=2) | 5 | 78.3 / 159.3 | 997.7 / 1,026.6 | **+919.5** (+1,175%) | 931.8 / 1,096.4 | 1,006.6 / 1,035.0 | **+74.8** (+8.0%) | 1,007.1 / 1,280.3 |
 
 - **Low sensitivity to env payload size:** Scaling from an empty payload to `64 env (~33 KiB)` adds only `+2.7 ms` to `API ACK` P50 and `+3.3 ms` to `First Ping` P50.
-- **Minimal token-signing overhead:** Enabling `[execd].auth_signing_key_file` (all samples received and authenticated with `X-EXECD-ACCESS-TOKEN`) differs from the unsigned `ON` variant by `±1–3 ms` across `Serial`, `Churn`, and `Snapshot`. `GetEndpoint(44772)` P50 measured `7.4 ms` (OFF), `5.9 ms` (ON), and `5.7 ms` (ON + Token).
+- **Minimal token-signing overhead:** Enabling `[execd].auth_signing_key_file` (all samples received and authenticated with `X-EXECD-ACCESS-TOKEN`) differs from the unsigned `ON` variant by `-1.8` to `+1.6 ms` at P50 across `Serial`, `Churn`, and `Snapshot RootfsOnly`; `Snapshot Full` (`N=5`) measured `+5.0 ms` (`API ACK`), `+6.7 ms` (`First Ping`), and `+5.7 ms` (`First Command`) higher at P50. `GetEndpoint(44772)` P50 measured `7.4 ms` (OFF), `5.9 ms` (ON), and `5.7 ms` (ON + Token).
 - **Consistent First Command delta:** `First Command` P50 deltas track `First Ping` (`Serial +29.2~33.4 ms`, `Churn +25.9~27.2 ms`, `Snapshot Full +25.9~31.6 ms`, `Snapshot RootfsOnly +74.2~75.8 ms`), with single-command execution steady at `205–211 ms`.
 - **Zero Pause/Resume overhead:** Across `N=10`, `pause_total` P50 / P99 measured `117.0 / 121.4 ms` (OFF), `116.8 / 123.7 ms` (ON), and `117.5 / 136.5 ms` (ON + Token); `resume_ping` P50 / P99 measured `575.6 / 591.3 ms`, `580.8 / 597.5 ms`, and `581.7 / 605.7 ms`.
 
