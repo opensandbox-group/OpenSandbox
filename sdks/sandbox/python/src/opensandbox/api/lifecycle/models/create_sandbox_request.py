@@ -80,9 +80,9 @@ class CreateSandboxRequest:
                 standard `/command` and bash/PTY `/session` invocations receive the new
                 `OPENSANDBOX_ID` and captured env with request overrides.
                 Passing `env` or restoring an authenticated snapshot without
-                `extensions["bootstrap.execd.runtime-init"] = "enable"` returns 400.
-                Missing pool capability or captured runtime env metadata when enabled
-                returns 400; legacy snapshots must be captured again before opting in.
+                `extensions["bootstrap.execd.runtime-init"] = "enable"` returns 400. Missing pool
+                capability or captured runtime env metadata when enabled returns 400;
+                legacy snapshots must be captured again before opting in.
             template_id (str | Unset): fast-sandbox microVM template to create the sandbox from; on the
                 `kubernetes` runtime this routes the create to the fast-sandbox catalog.
                 Mutually exclusive with `image` and `snapshotId`; in template mode
@@ -230,6 +230,10 @@ class CreateSandboxRequest:
                 - **Pass-through**: SDKs and middleware must treat this object as opaque and pass it through transparently.
 
                 **Well-known keys**:
+                - `bootstrap.execd.runtime-init`: Set to `"enable"` to opt into Fast Sandbox near-end `runtime-init` on
+                `templateId` and `snapshotId` creates (omit to disable). Required when passing `env` to a template/snapshot
+                create or restoring an authenticated fast-sandbox snapshot. Rejected on ordinary `image` creates and for any
+                other value (HTTP 400).
                 - `kubernetes.podNamePrefix`: Optional DNS subdomain of up to 126 characters for dedicated BatchSandbox Pod
                 names. The controller appends a stable suffix and replica index. Incompatible with `poolRef`.
                 - `access.renew.extend.seconds` (**deprecated**): Decimal integer

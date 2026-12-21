@@ -358,6 +358,44 @@ class TestFsbE2E:
                 "FSB_E2E_MARKER": "env-runtime-ok",
                 "FSB_E2E_RUNTIME_ONLY": 'runtime "$value" 中文',
             }
+            # Without the opt-in extension, passing per-create env must fail fast (400).
+            with pytest.raises(SandboxApiException) as rejected:
+                await Sandbox.create_from_template(
+                    created.template_id,
+                    timeout=timedelta(hours=1),
+                    ready_timeout=COLD_READY_TIMEOUT,
+                    env=runtime_env,
+                    extensions={"poolRef": FSB_RUNTIME_INIT_POOL},
+                    connection_config=connection_config,
+                )
+            assert rejected.value.status_code == 400
+            assert "bootstrap.execd.runtime-init" in str(rejected.value)
+
+            # Without the opt-in extension and without env, legacy template create
+            # still works and exposes only the baked template env.
+            legacy_sandbox = await Sandbox.create_from_template(
+                created.template_id,
+                timeout=timedelta(hours=1),
+                ready_timeout=COLD_READY_TIMEOUT,
+                extensions={"poolRef": FSB_RUNTIME_INIT_POOL},
+                connection_config=connection_config,
+            )
+            try:
+                assert legacy_sandbox.origin == SandboxOrigin.TEMPLATE
+                legacy_result = await legacy_sandbox.commands.run(
+                    "printf '%s\\n' \"$FSB_E2E_MARKER\" \"$FSB_E2E_RUNTIME_ONLY\""
+                )
+                assert legacy_result.error is None, legacy_result.error
+                assert "".join(item.text for item in legacy_result.logs.stdout).splitlines() == [
+                    FSB_TEMPLATE_ENV["FSB_E2E_MARKER"],
+                    "",
+                ]
+            finally:
+                try:
+                    await _kill_and_wait_gone(manager, legacy_sandbox.id)
+                finally:
+                    await legacy_sandbox.close()
+
             sandbox_ids: set[str] = set()
             for env in (None, {}, runtime_env):
                 sandbox = await Sandbox.create_from_template(
