@@ -88,6 +88,9 @@ osb sandbox create --image python:3.12 --timeout none \
   --volumes-file volumes.json \
   --credential-proxy
 
+# Enable secured endpoint access (on-demand Kubernetes gateway mode only; unsupported on Fast Sandbox, Docker, or poolRef)
+osb sandbox create --image python:3.12 --secure-access -o json
+
 # From a published Fast Sandbox template (--timeout is required) or snapshot
 osb sandbox create --template <template-id> --timeout 30m -o json
 osb sandbox create --snapshot-id <snapshot-id> --inherit-snapshot-resources -o json

@@ -146,6 +146,15 @@ def _parse_default_timeout(raw: str) -> timedelta | None:
     default=False,
     help="Enable Credential Vault transparent proxy support. Requires --network-policy-file.",
 )
+@click.option(
+    "--secure-access",
+    is_flag=True,
+    default=False,
+    help=(
+        "Enable secured access for sandbox endpoints (on-demand Kubernetes "
+        "gateway mode only; not supported for Fast Sandbox, Docker, or poolRef)."
+    ),
+)
 @click.option("--volumes-file", type=click.Path(exists=True, dir_okay=False), default=None, help="Volumes JSON file (list of volume objects).")
 @click.option("--skip-health-check", is_flag=True, default=False, help="Skip waiting for sandbox readiness.")
 @click.option("--ready-timeout", type=DURATION, default=None, help="Max wait time for sandbox readiness (e.g. 30s).")
@@ -169,6 +178,7 @@ def sandbox_create(
     entrypoint: tuple[str, ...],
     network_policy_file: str | None,
     credential_proxy: bool,
+    secure_access: bool,
     volumes_file: str | None,
     skip_health_check: bool,
     ready_timeout: timedelta | None,
@@ -207,6 +217,8 @@ def sandbox_create(
             file_conflicts.append("--network-policy-file")
         if credential_proxy:
             file_conflicts.append("--credential-proxy")
+        if secure_access:
+            file_conflicts.append("--secure-access")
         if volumes_file:
             file_conflicts.append("--volumes-file")
         if file_conflicts:
@@ -267,6 +279,8 @@ def sandbox_create(
                 conflicts.append("--entrypoint")
             if credential_proxy:
                 conflicts.append("--credential-proxy")
+            if secure_access:
+                conflicts.append("--secure-access")
             if conflicts:
                 raise click.ClickException(
                     "Template mode fixes the workload shape on the server; "
@@ -335,7 +349,6 @@ def sandbox_create(
             CredentialProxyConfig(enabled=True) if credential_proxy else None
         )
         volumes = _load_volumes(volumes_file) if volumes_file else None
-        secure_access = False
         lifecycle = None
 
     if template and not timeout_is_set:
