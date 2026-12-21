@@ -1466,39 +1466,66 @@ func TestBashSession_MarkerLikeOutputIsForwarded(t *testing.T) {
 	})
 }
 
-// A working directory whose name holds a newline or CR is printed over
-// several lines; the next run must still start in it.
+// A working directory whose name holds a newline (including trailing newlines)
+// or CR is printed over several lines; the next run must still start in it
+// byte-exact, even if the user unsets or overwrites PWD.
 func TestBashSession_CwdWithNewlinePersists(t *testing.T) {
+	tests := []struct {
+		name      string
+		dirName   string
+		extraCode string
+	}{
+		{name: "middle newline and CR", dirName: "a\nb\rc"},
+		{name: "trailing newline", dirName: "work\n"},
+		{name: "multiple trailing newlines", dirName: "work\n\n"},
+		{name: "trailing newline with unset PWD", dirName: "work\n", extraCode: "\nunset PWD"},
+		{name: "trailing newline with overwritten PWD", dirName: "work\n", extraCode: "\nPWD=/nonexistent"},
+	}
+
 	forEachSessionShell(t, func(t *testing.T) {
-		dir := filepath.Join(t.TempDir(), "a\nb\rc")
-		require.NoError(t, os.Mkdir(dir, 0o755))
-		session := newBashSession("", nil)
-		t.Cleanup(func() { _ = session.close() })
-		require.NoError(t, session.start())
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				dir := filepath.Join(t.TempDir(), tt.dirName)
+				require.NoError(t, os.Mkdir(dir, 0o755))
+				session := newBashSession("", nil)
+				t.Cleanup(func() { _ = session.close() })
+				require.NoError(t, session.start())
 
-		var stdout strings.Builder
-		require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
-			Code:    "cd " + shellEscape(dir),
-			Timeout: 5 * time.Second,
-			Hooks: ExecuteResultHook{
-				OnExecuteStdout: func(fragment string) { stdout.WriteString(fragment) },
-			},
-		}))
-		require.Empty(t, stdout.String())
+				var stdout strings.Builder
+				require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+					Code:    "cd " + shellEscape(dir) + tt.extraCode,
+					Timeout: 5 * time.Second,
+					Hooks: ExecuteResultHook{
+						OnExecuteStdout: func(fragment string) { stdout.WriteString(fragment) },
+						OnExecuteError:  func(err *execute.ErrorOutput) { t.Errorf("unexpected error in first run: %+v", err) },
+					},
+				}))
+				require.Empty(t, stdout.String())
 
-		var got strings.Builder
-		require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
-			Code:    `printf '%s' "$(pwd)"`,
-			Timeout: 5 * time.Second,
-			Hooks: ExecuteResultHook{
-				OnExecuteStdout: func(fragment string) { got.WriteString(fragment) },
-			},
-		}))
-		want, err := filepath.EvalSymlinks(dir)
-		require.NoError(t, err)
-		gotDir, err := filepath.EvalSymlinks(got.String())
-		require.NoError(t, err, "pwd %q", got.String())
-		require.Equal(t, want, gotDir)
+				var got strings.Builder
+				require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+					Code:    `pwd`,
+					Timeout: 5 * time.Second,
+					Hooks: ExecuteResultHook{
+						OnExecuteStdout: func(fragment string) { got.WriteString(fragment) },
+						OnExecuteError:  func(err *execute.ErrorOutput) { t.Errorf("unexpected error in second run: %+v", err) },
+					},
+				}))
+				want, err := filepath.EvalSymlinks(dir)
+				require.NoError(t, err)
+				rawGot := strings.TrimSuffix(got.String(), "\n")
+				gotDir, err := filepath.EvalSymlinks(rawGot)
+				require.NoError(t, err, "pwd %q", rawGot)
+				require.Equal(t, want, gotDir)
+
+				session.mu.Lock()
+				savedCwd := session.cwd
+				session.mu.Unlock()
+				savedResolved, err := filepath.EvalSymlinks(savedCwd)
+				require.NoError(t, err, "saved cwd %q", savedCwd)
+				require.Equal(t, want, savedResolved)
+			})
+		}
 	})
 }
 
@@ -1643,6 +1670,7 @@ func TestRunOutput_SplitsProtocolFromOutput(t *testing.T) {
 		{name: "line before the pwd", stream: start + dump + end + "bg\n" + trailer("/w", "3"), wantOut: "bg\n", wantPwd: "/w"},
 		{name: "partial line before the pwd", stream: start + dump + end + "." + trailer("/w", "3"), wantOut: ".", wantPwd: "/w"},
 		{name: "pwd with newline and CR", stream: start + dump + end + trailer("/a\nb\rc", "3"), wantPwd: "/a\nb\rc"},
+		{name: "pwd with trailing newlines", stream: start + dump + end + trailer("/work\n\n", "3"), wantPwd: "/work\n\n"},
 		{name: "output after the exit code", stream: start + dump + end + trailer("/w", "3") + "late\n", wantOut: "late\n", wantPwd: "/w"},
 	}
 	for _, tt := range tests {

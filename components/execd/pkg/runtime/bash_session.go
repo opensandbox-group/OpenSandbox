@@ -634,10 +634,17 @@ func buildWrappedScript(command string, env map[string]string, cwd string, marke
 	b.WriteString("printf \"%s\\n\" \"" + markers.envStart + "\"\n")
 	b.WriteString("export -p\n")
 	b.WriteString("printf \"%s\\n\" \"" + markers.envEnd + "\"\n")
+	// Command substitution strips trailing newlines from `pwd`, so append a
+	// sentinel inside it and remove only the sentinel and pwd's own trailing
+	// newline. Keeping `pwd` instead of reading `$PWD` preserves the real
+	// working directory even if the user unsets or overwrites PWD.
+	b.WriteString("__SESSION_PWD__=$(pwd; printf x)\n")
+	b.WriteString("__SESSION_PWD__=${__SESSION_PWD__%x}\n")
+	b.WriteString("__SESSION_PWD__=${__SESSION_PWD__%\n}\n")
 	// The pwd and the exit code share one line, so unless the pwd holds a
 	// newline they are written at once and a background job's output cannot
 	// fall between them.
-	b.WriteString("printf \"" + markers.pwd + "%s" + markers.exitCode + "%s\\n\" \"$(pwd)\" \"$__USER_EXIT_CODE__\"\n")
+	b.WriteString("printf \"" + markers.pwd + "%s" + markers.exitCode + "%s\\n\" \"$__SESSION_PWD__\" \"$__USER_EXIT_CODE__\"\n")
 	b.WriteString("exit \"$__USER_EXIT_CODE__\"\n")
 
 	return b.String()
