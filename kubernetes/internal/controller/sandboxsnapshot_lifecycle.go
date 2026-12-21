@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -253,7 +254,8 @@ func isRetryableUnpauseJobError(err error) bool {
 	var netErr net.Error
 	return errors.IsTimeout(err) || errors.IsServerTimeout(err) || errors.IsServiceUnavailable(err) ||
 		errors.IsInternalError(err) || errors.IsTooManyRequests(err) || stderrors.Is(err, io.EOF) ||
-		stderrors.Is(err, io.ErrUnexpectedEOF) || (stderrors.As(err, &netErr) && netErr.Timeout())
+		stderrors.Is(err, io.ErrUnexpectedEOF) || utilnet.IsConnectionReset(err) ||
+		(stderrors.As(err, &netErr) && netErr.Timeout())
 }
 
 func findJobCondition(conditions []batchv1.JobCondition, conditionType batchv1.JobConditionType) *batchv1.JobCondition {
