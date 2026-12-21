@@ -19,15 +19,18 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import httpx
+import pytest
 
 from opensandbox.config.connection_sync import ConnectionConfigSync
+from opensandbox.exceptions import InvalidArgumentException
 from opensandbox.models.diagnostics import DiagnosticContent
+from opensandbox.models.sandboxes import SandboxRenewResponse
 from opensandbox.sync.manager import SandboxManagerSync
 
 
 class _SandboxServiceStub:
     def __init__(self) -> None:
-        self.renew_calls: list[tuple[object, datetime]] = []
+        self.renew_calls: list[tuple[object, datetime | None]] = []
         self.snapshot_calls: list[tuple[str, object]] = []
 
     def list_sandboxes(self, _filter):  # pragma: no cover
@@ -39,8 +42,11 @@ class _SandboxServiceStub:
     def kill_sandbox(self, _sandbox_id):  # pragma: no cover
         raise RuntimeError("not used")
 
-    def renew_sandbox_expiration(self, sandbox_id, new_expiration_time: datetime) -> None:
+    def renew_sandbox_expiration(
+        self, sandbox_id, new_expiration_time: datetime | None
+    ) -> SandboxRenewResponse:
         self.renew_calls.append((sandbox_id, new_expiration_time))
+        return SandboxRenewResponse(expires_at=new_expiration_time)
 
     def pause_sandbox(self, _sandbox_id) -> None:  # pragma: no cover
         raise RuntimeError("not used")
@@ -102,7 +108,23 @@ def test_sync_manager_renew_uses_utc_datetime() -> None:
 
     assert len(svc.renew_calls) == 1
     _, dt = svc.renew_calls[0]
+    assert dt is not None
     assert dt.tzinfo is timezone.utc
+
+
+def test_sync_manager_renew_none_and_invalid_timeout() -> None:
+    svc = _SandboxServiceStub()
+    mgr = SandboxManagerSync(svc, ConnectionConfigSync())
+
+    sid = str(uuid4())
+    response = mgr.renew_sandbox(sid, None)
+    assert response.expires_at is None
+    assert svc.renew_calls == [(sid, None)]
+
+    for invalid in (timedelta(0), timedelta(seconds=-5)):
+        with pytest.raises(InvalidArgumentException):
+            mgr.renew_sandbox(sid, invalid)
+    assert len(svc.renew_calls) == 1
 
 
 def test_sync_manager_close_does_not_close_user_transport() -> None:

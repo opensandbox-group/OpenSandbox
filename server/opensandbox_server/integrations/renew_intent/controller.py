@@ -146,7 +146,9 @@ class AccessRenewController:
                 span.set_status(Status(StatusCode.ERROR, str(exc)))
                 return False
 
-            new_expires_iso = result.expires_at.isoformat()
+            new_expires_iso = (
+                result.expires_at.isoformat() if result.expires_at is not None else None
+            )
             line, ex = renew_bundle(
                 event=RENEW_EVENT_SUCCEEDED,
                 source=source,

@@ -15,6 +15,9 @@
 #
 from __future__ import annotations
 
+import json
+
+import httpx
 import pytest
 
 from opensandbox.config.connection_sync import ConnectionConfigSync
@@ -83,3 +86,26 @@ def test_sync_resume_sandbox_logs_warning_and_not_error_on_failure(
         for msg in debug_messages
     )
     assert all(r.exc_info is None for r in caplog.records if r.levelname == "WARNING")
+
+
+def test_sync_renew_sandbox_expiration_none_serializes_null_and_parses_null() -> None:
+    seen_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.path.endswith("/sandboxes/sbx-manual/renew-expiration")
+        seen_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"expiresAt": None}, request=request)
+
+    config = ConnectionConfigSync(
+        domain="http://127.0.0.1:8080",
+        transport=httpx.MockTransport(handler),
+    )
+    adapter = SandboxesAdapterSync(config)
+    try:
+        response = adapter.renew_sandbox_expiration("sbx-manual", None)
+    finally:
+        adapter.close()
+
+    assert seen_bodies == [{"expiresAt": None}]
+    assert response.expires_at is None

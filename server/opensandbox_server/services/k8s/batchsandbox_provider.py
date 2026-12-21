@@ -1045,6 +1045,7 @@ class BatchSandboxProvider(WorkloadProvider):
         namespace: str,
         *,
         allow_informer_start: bool = True,
+        use_cache: bool = True,
     ) -> Optional[Dict[str, Any]]:
         workload = self.k8s_client.get_custom_object(
             group=self.group,
@@ -1053,6 +1054,7 @@ class BatchSandboxProvider(WorkloadProvider):
             plural=self.plural,
             name=sandbox_id,
             allow_informer_start=allow_informer_start,
+            use_cache=use_cache,
         )
         if workload:
             return workload
@@ -1066,6 +1068,7 @@ class BatchSandboxProvider(WorkloadProvider):
                 plural=self.plural,
                 name=legacy_name,
                 allow_informer_start=allow_informer_start,
+                use_cache=use_cache,
             )
 
         return None

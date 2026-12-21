@@ -36,17 +36,21 @@ from opensandbox.models.sandboxes import (
     SandboxEndpoint,
     SandboxLifecycle,
     SandboxOrigin,
+    SandboxRenewResponse,
 )
 from opensandbox.sandbox import Sandbox
 
 
 class _SandboxServiceStub:
     def __init__(self) -> None:
-        self.renew_calls: list[tuple[object, datetime]] = []
+        self.renew_calls: list[tuple[object, datetime | None]] = []
         self.endpoint_calls: list[tuple[object, int, bool]] = []
 
-    async def renew_sandbox_expiration(self, sandbox_id, expires_at: datetime) -> None:
+    async def renew_sandbox_expiration(
+        self, sandbox_id, expires_at: datetime | None
+    ) -> SandboxRenewResponse:
         self.renew_calls.append((sandbox_id, expires_at))
+        return SandboxRenewResponse(expires_at=expires_at)
 
     async def get_sandbox_endpoint(self, sandbox_id, port: int, use_server_proxy: bool = False) -> SandboxEndpoint:
         self.endpoint_calls.append((sandbox_id, port, use_server_proxy))
@@ -253,8 +257,27 @@ async def test_renew_passes_timezone_aware_utc_datetime() -> None:
 
     assert len(svc.renew_calls) == 1
     _, expires_at = svc.renew_calls[0]
+    assert expires_at is not None
     assert expires_at.tzinfo is timezone.utc
     assert before <= expires_at <= after + timedelta(seconds=12)
+
+
+@pytest.mark.asyncio
+async def test_renew_none_clears_expiration_and_non_positive_raises() -> None:
+    svc = _SandboxServiceStub()
+    sbx = _make_sandbox(
+        health_service=_HealthServiceStub(),
+        sandbox_service=svc,
+    )
+
+    response = await sbx.renew(None)
+    assert response.expires_at is None
+    assert svc.renew_calls == [(sbx.id, None)]
+
+    for invalid in (timedelta(0), timedelta(seconds=-5)):
+        with pytest.raises(InvalidArgumentException):
+            await sbx.renew(invalid)
+    assert len(svc.renew_calls) == 1
 
 
 @pytest.mark.asyncio

@@ -1200,11 +1200,20 @@ export class Sandbox {
   }
 
   /**
-   * Renew expiration by setting expiresAt to now + timeoutSeconds.
-   * This may shorten or extend the remaining lifetime. The creation-time
-   * server timeout limit does not apply.
+   * Renew expiration by setting expiresAt to now + timeoutSeconds, or pass
+   * `null` to clear automatic expiration and switch to manual cleanup mode.
+   * When a positive finite number is provided, this may shorten or extend the
+   * remaining lifetime; the creation-time server timeout limit does not apply.
    */
-  async renew(timeoutSeconds: number): Promise<RenewSandboxExpirationResponse> {
+  async renew(timeoutSeconds: number | null): Promise<RenewSandboxExpirationResponse> {
+    if (timeoutSeconds === null) {
+      return await this.sandboxes.renewSandboxExpiration(this.id, { expiresAt: null });
+    }
+    if (typeof timeoutSeconds !== "number" || !Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
+      throw new Error(
+        `timeoutSeconds must be a positive finite number or null, got ${timeoutSeconds}`
+      );
+    }
     const expiresAt = new Date(
       Date.now() + timeoutSeconds * 1000
     ).toISOString();

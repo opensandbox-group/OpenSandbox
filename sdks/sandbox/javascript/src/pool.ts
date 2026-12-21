@@ -419,7 +419,7 @@ export class SandboxPool {
     const maxAttempts = policyRetries(policy) ? this.options.maxAcquireRetries : 1;
     const minTtl = options.minRemainingTtlSeconds ?? this.options.acquireMinRemainingTtlSeconds;
     requireNonNegative(minTtl, "minRemainingTtlSeconds");
-    if (options.sandboxTimeoutSeconds !== undefined) {
+    if (options.sandboxTimeoutSeconds !== undefined && options.sandboxTimeoutSeconds !== null) {
       requirePositive(options.sandboxTimeoutSeconds, "sandboxTimeoutSeconds");
     }
 
@@ -1004,7 +1004,7 @@ export class SandboxPool {
     }
   }
 
-  private async renewAcquired(sandbox: Sandbox, timeoutSeconds?: number): Promise<void> {
+  private async renewAcquired(sandbox: Sandbox, timeoutSeconds?: number | null): Promise<void> {
     if (timeoutSeconds === undefined) return;
     await sandbox.renew(timeoutSeconds);
   }

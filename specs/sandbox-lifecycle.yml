@@ -1358,10 +1358,17 @@ paths:
       tags: [Sandboxes]
       summary: Renew sandbox expiration
       description: |
-        Set the absolute expiration time of a sandbox to the supplied future timestamp.
-        This may shorten, preserve, or extend the current expiration.
-        The server configuration `server.max_sandbox_timeout_seconds` applies only
-        to `timeout` on creation and does not limit this operation.
+        Set the absolute expiration time of a sandbox to the supplied future timestamp,
+        or pass `null` to clear automatic expiration and transition the sandbox to manual
+        cleanup mode (aligned with `timeout: null` at creation).
+        When a future timestamp is supplied, this may shorten, preserve, or extend the
+        current expiration; the server configuration `server.max_sandbox_timeout_seconds`
+        applies only to `timeout` on creation and does not limit this operation.
+        Clearing expiration on a sandbox that already uses manual cleanup is idempotent
+        and returns `200` with `{"expiresAt": null}`. Setting a future timestamp on a
+        manual-cleanup sandbox is rejected with `409 Conflict`.
+        Note: manual cleanup support is runtime-dependent; backends that do not support
+        non-expiring sandboxes reject `expiresAt: null`.
       parameters:
         - $ref: '#/components/parameters/SandboxId'
       requestBody:
@@ -2781,10 +2788,14 @@ components:
         expiresAt:
           type: string
           format: date-time
+          nullable: true
           description: |
-            New absolute expiration time in UTC (RFC 3339 format).
-            Must be in the future. May be earlier than, equal to, or later than the current expiresAt.
-            The creation-time limit `server.max_sandbox_timeout_seconds` does not apply.
+            New absolute expiration time in UTC (RFC 3339 format), or `null` to
+            clear automatic expiration and transition the sandbox to manual cleanup
+            mode (aligned with `timeout: null` at creation).
+            When non-null, must be in the future; may be earlier than, equal to, or
+            later than the current expiresAt, and the creation-time limit
+            `server.max_sandbox_timeout_seconds` does not apply.
 
             Example: "2025-11-16T14:30:45Z"
       additionalProperties: false
@@ -2795,8 +2806,10 @@ components:
         expiresAt:
           type: string
           format: date-time
+          nullable: true
           description: |
-            The new absolute expiration time in UTC (RFC 3339 format).
+            The new absolute expiration time in UTC (RFC 3339 format), or `null`
+            when automatic expiration has been cleared (manual cleanup mode).
 
             Example: "2025-11-16T14:30:45Z"
       additionalProperties: false

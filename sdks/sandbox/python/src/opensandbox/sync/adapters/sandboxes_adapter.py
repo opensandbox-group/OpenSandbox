@@ -424,7 +424,7 @@ class SandboxesAdapterSync(SandboxesSync):
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def renew_sandbox_expiration(
-        self, sandbox_id: str, new_expiration_time: datetime
+        self, sandbox_id: str, new_expiration_time: datetime | None
     ) -> SandboxRenewResponse:
         try:
             from opensandbox.api.lifecycle.api.sandboxes import (

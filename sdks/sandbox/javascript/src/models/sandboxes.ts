@@ -747,14 +747,18 @@ export interface ListSandboxesResponse extends Record<string, unknown> {
 export type SandboxMetadataPatch = Record<string, string | null>;
 
 export interface RenewSandboxExpirationRequest {
-  expiresAt: string;
+  /**
+   * New absolute expiration time in UTC (RFC 3339 format), or `null` to
+   * clear automatic expiration (manual cleanup mode).
+   */
+  expiresAt: string | null;
 }
 
 export interface RenewSandboxExpirationResponse extends Record<string, unknown> {
   /**
-   * Updated expiration time (if the server returns it).
+   * Updated expiration time, or `null` when manual cleanup mode is enabled.
    */
-  expiresAt?: Date;
+  expiresAt?: Date | null;
 }
 
 export interface Endpoint extends Record<string, unknown> {

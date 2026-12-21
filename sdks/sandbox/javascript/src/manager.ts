@@ -168,12 +168,21 @@ export class SandboxManager {
   }
 
   /**
-   * Renew expiration by setting expiresAt to now + timeoutSeconds.
+   * Renew expiration by setting expiresAt to now + timeoutSeconds, or pass
+   * `null` to clear automatic expiration and switch to manual cleanup mode.
    */
   async renewSandbox(
     sandboxId: SandboxId,
-    timeoutSeconds: number,
+    timeoutSeconds: number | null,
   ): Promise<RenewSandboxExpirationResponse> {
+    if (timeoutSeconds === null) {
+      return await this.sandboxes.renewSandboxExpiration(sandboxId, { expiresAt: null });
+    }
+    if (typeof timeoutSeconds !== "number" || !Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
+      throw new Error(
+        `timeoutSeconds must be a positive finite number or null, got ${timeoutSeconds}`,
+      );
+    }
     const expiresAt = new Date(Date.now() + timeoutSeconds * 1000).toISOString();
     return await this.sandboxes.renewSandboxExpiration(sandboxId, { expiresAt });
   }

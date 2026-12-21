@@ -1694,14 +1694,16 @@ class ResumeSandboxRequest(BaseModel):
 
 class RenewSandboxExpirationRequest(BaseModel):
     """
-    Request to renew sandbox expiration time.
+    Request to renew or clear sandbox expiration time.
     """
-    expires_at: datetime = Field(
+    expires_at: Optional[datetime] = Field(
         ...,
         description=(
-            "New absolute expiration time in UTC (RFC 3339 format). Must be in the future. "
-            "May be earlier than, equal to, or later than the current expiresAt. "
-            "The creation-time limit server.max_sandbox_timeout_seconds does not apply."
+            "New absolute expiration time in UTC (RFC 3339 format), or null to clear "
+            "automatic expiration and transition the sandbox to manual cleanup mode. "
+            "When non-null, must be in the future; may be earlier than, equal to, or "
+            "later than the current expiresAt, and the creation-time limit "
+            "server.max_sandbox_timeout_seconds does not apply."
         ),
     )
 
@@ -1714,11 +1716,14 @@ class RenewSandboxExpirationRequest(BaseModel):
 
 class RenewSandboxExpirationResponse(BaseModel):
     """
-    Response for renewing sandbox expiration.
+    Response for renewing or clearing sandbox expiration.
     """
-    expires_at: datetime = Field(
+    expires_at: Optional[datetime] = Field(
         ...,
-        description="The new absolute expiration time in UTC (RFC 3339 format)",
+        description=(
+            "The new absolute expiration time in UTC (RFC 3339 format), or null "
+            "when automatic expiration has been cleared (manual cleanup mode)."
+        ),
     )
 
     model_config = ConfigDict(

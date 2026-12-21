@@ -2260,6 +2260,24 @@ def test_background_lookup_does_not_treat_fastpath_failure_as_namespace_miss(htt
     assert exc_info.value.status_code == 503
 
 
+def test_fsb_renew_expiration_rejects_null_expires_at(http_fsb):
+    _, fake, service = http_fsb
+    fake.last_get = None
+    fake.last_update = None
+
+    with pytest.raises(HTTPException) as exc_info:
+        service.renew_expiration(
+            "fsb-1",
+            request=RenewSandboxExpirationRequest(expiresAt=None),
+        )
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
+    assert "not supported on fsb" in exc_info.value.detail["message"]
+    assert fake.last_get is None
+    assert fake.last_update is None
+
+
 def test_http_create_returns_503_when_fastpath_is_unavailable(monkeypatch):
     config = AppConfig(
         server=ServerConfig(host="0.0.0.0", port=8080, api_key="x"),

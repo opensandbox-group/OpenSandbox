@@ -182,7 +182,13 @@ export interface SandboxPoolOptions {
 }
 
 export interface SandboxAcquireOptions {
-  sandboxTimeoutSeconds?: number;
+  /**
+   * Target lifetime in seconds for the acquired sandbox.
+   * - `undefined`: keep the sandbox's existing idle TTL without renewing.
+   * - positive number: renew expiration to `now + sandboxTimeoutSeconds`.
+   * - `null`: clear automatic expiration via `sandbox.renew(null)` (manual cleanup mode).
+   */
+  sandboxTimeoutSeconds?: number | null;
   policy?: AcquirePolicy;
   minRemainingTtlSeconds?: number;
   skipHealthCheck?: boolean;

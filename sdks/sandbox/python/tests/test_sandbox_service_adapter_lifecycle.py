@@ -15,9 +15,11 @@
 #
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from opensandbox.adapters.sandboxes_adapter import SandboxesAdapter
@@ -474,6 +476,30 @@ async def test_renew_sandbox_expiration_sends_timezone_aware(
     await adapter.renew_sandbox_expiration(str(uuid4()), datetime(2025, 1, 1))  # naive
 
     assert captured["expires_at"].tzinfo is timezone.utc
+
+
+@pytest.mark.asyncio
+async def test_renew_sandbox_expiration_none_serializes_null_and_parses_null() -> None:
+    seen_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.path.endswith("/sandboxes/sbx-manual/renew-expiration")
+        seen_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"expiresAt": None}, request=request)
+
+    config = ConnectionConfig(
+        domain="http://127.0.0.1:8080",
+        transport=httpx.MockTransport(handler),
+    )
+    adapter = SandboxesAdapter(config)
+    try:
+        response = await adapter.renew_sandbox_expiration("sbx-manual", None)
+    finally:
+        await adapter.aclose()
+
+    assert seen_bodies == [{"expiresAt": None}]
+    assert response.expires_at is None
 
 
 @pytest.mark.asyncio

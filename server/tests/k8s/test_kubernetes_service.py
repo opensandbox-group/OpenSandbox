@@ -2136,6 +2136,134 @@ class TestKubernetesSandboxServiceRenew:
             == "Sandbox test-sandbox-id does not have automatic expiration enabled."
         )
 
+    def test_renew_expiration_null_clears_ttl_expiration(self, k8s_service):
+        from opensandbox_server.api.schema import RenewSandboxExpirationRequest
+
+        k8s_service.workload_provider.get_workload.return_value = MagicMock()
+        k8s_service.workload_provider.get_expiration.return_value = (
+            datetime.now(timezone.utc) + timedelta(hours=1)
+        )
+
+        response = k8s_service.renew_expiration(
+            "test-sandbox-id",
+            RenewSandboxExpirationRequest(expiresAt=None),
+        )
+
+        assert response.expires_at is None
+        k8s_service.workload_provider.update_expiration.assert_called_once_with(
+            sandbox_id="test-sandbox-id",
+            namespace=k8s_service.namespace,
+            expires_at=None,
+        )
+
+    def test_renew_expiration_null_is_idempotent_for_manual_cleanup_sandbox(self, k8s_service):
+        from opensandbox_server.api.schema import RenewSandboxExpirationRequest
+
+        k8s_service.workload_provider.get_workload.return_value = MagicMock()
+        k8s_service.workload_provider.get_expiration.return_value = None
+
+        response = k8s_service.renew_expiration(
+            "test-sandbox-id",
+            RenewSandboxExpirationRequest(expiresAt=None),
+        )
+
+        assert response.expires_at is None
+        k8s_service.workload_provider.update_expiration.assert_not_called()
+
+    def test_renew_expiration_positive_conflicts_and_rejects_after_concurrent_clear(
+        self, k8s_service
+    ):
+        from opensandbox_server.api.schema import RenewSandboxExpirationRequest
+
+        stale_cached = {
+            "metadata": {"name": "test-sandbox-id", "resourceVersion": "10"},
+            "spec": {"expireTime": (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()},
+        }
+        live_cleared = {
+            "metadata": {"name": "test-sandbox-id", "resourceVersion": "11"},
+            "spec": {},
+        }
+
+        def _get_custom_object(*, use_cache=True, **_kwargs):
+            return stale_cached if use_cache else live_cleared
+
+        def _patch_custom_object(*, body, **_kwargs):
+            rv = (body.get("metadata") or {}).get("resourceVersion")
+            if rv is not None and rv != live_cleared["metadata"]["resourceVersion"]:
+                raise ApiException(status=409, reason="Conflict")
+            # Unconditional patch (missing resourceVersion) would resurrect expireTime.
+            live_cleared["spec"]["expireTime"] = body["spec"]["expireTime"]
+            return live_cleared
+
+        k8s_service.workload_provider = BatchSandboxProvider(k8s_service.k8s_client)
+        k8s_service.k8s_client.get_custom_object.side_effect = _get_custom_object
+        k8s_service.k8s_client.patch_custom_object.side_effect = _patch_custom_object
+
+        with pytest.raises(HTTPException) as exc_info:
+            k8s_service.renew_expiration(
+                "test-sandbox-id",
+                RenewSandboxExpirationRequest(
+                    expiresAt=datetime.now(timezone.utc) + timedelta(hours=2)
+                ),
+            )
+
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_EXPIRATION
+        assert "expireTime" not in live_cleared["spec"]
+        k8s_service.k8s_client.patch_custom_object.assert_called_once()
+        assert k8s_service.k8s_client.patch_custom_object.call_args.kwargs["body"]["metadata"] == {
+            "resourceVersion": "10"
+        }
+        assert any(
+            call.kwargs.get("use_cache") is False
+            for call in k8s_service.k8s_client.get_custom_object.call_args_list
+        )
+
+    @pytest.mark.parametrize("refreshed_has_ttl", [True, False], ids=["still-ttl", "already-cleared"])
+    def test_renew_expiration_null_retries_on_409_with_fresh_workload(
+        self, k8s_service, refreshed_has_ttl
+    ):
+        from opensandbox_server.api.schema import RenewSandboxExpirationRequest
+
+        stale = {"metadata": {"name": "test-sandbox-id", "resourceVersion": "10"}}
+        fresh = {"metadata": {"name": "test-sandbox-id", "resourceVersion": "11"}}
+        ttl = datetime.now(timezone.utc) + timedelta(hours=1)
+        k8s_service.workload_provider.get_workload.side_effect = [stale, fresh]
+        k8s_service.workload_provider.get_expiration.side_effect = [
+            ttl,
+            ttl if refreshed_has_ttl else None,
+        ]
+        k8s_service.workload_provider.update_expiration.side_effect = [
+            ApiException(status=409, reason="Conflict"),
+            None,
+        ]
+
+        response = k8s_service.renew_expiration(
+            "test-sandbox-id",
+            RenewSandboxExpirationRequest(expiresAt=None),
+        )
+
+        assert response.expires_at is None
+        assert k8s_service.workload_provider.get_workload.call_args_list[1].kwargs["use_cache"] is False
+        if refreshed_has_ttl:
+            assert k8s_service.workload_provider.update_expiration.call_count == 2
+            assert (
+                k8s_service.workload_provider.update_expiration.call_args_list[1].kwargs
+                == {
+                    "sandbox_id": "test-sandbox-id",
+                    "namespace": k8s_service.namespace,
+                    "expires_at": None,
+                    "resource_version": "11",
+                }
+            )
+        else:
+            k8s_service.workload_provider.update_expiration.assert_called_once_with(
+                sandbox_id="test-sandbox-id",
+                namespace=k8s_service.namespace,
+                expires_at=None,
+                resource_version="10",
+            )
+
 class TestGetSandbox:
 
     @pytest.mark.parametrize(

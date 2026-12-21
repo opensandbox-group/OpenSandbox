@@ -465,12 +465,15 @@ class SandboxModelConverter:
 
     @staticmethod
     def to_api_renew_request(
-        new_expiration_time: datetime,
+        new_expiration_time: datetime | None,
     ) -> RenewSandboxExpirationRequest:
-        """Convert datetime to API renew request."""
+        """Convert datetime (or None for manual cleanup) to API renew request."""
         from opensandbox.api.lifecycle.models.renew_sandbox_expiration_request import (
             RenewSandboxExpirationRequest,
         )
+
+        if new_expiration_time is None:
+            return RenewSandboxExpirationRequest(expires_at=None)
 
         # Ensure timezone-aware datetime for unambiguous serialization.
         # If a naive datetime is provided, treat it as UTC.

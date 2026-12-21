@@ -35,6 +35,8 @@ from opensandbox_server.api.schema import (
     PlatformSpec,
     PVC,
     RenewalPolicy,
+    RenewSandboxExpirationRequest,
+    RenewSandboxExpirationResponse,
     ResourceLimits,
     SandboxLifecycle,
     Snapshot,
@@ -1155,3 +1157,27 @@ class TestCredentialVaultNameValidation:
         )
         assert cred.name == "gh-token"
         assert binding.name == "gh-api"
+
+
+class TestRenewSandboxExpirationSchemas:
+
+    def test_request_rejects_missing_expires_at(self):
+        with pytest.raises(ValidationError) as exc_info:
+            RenewSandboxExpirationRequest.model_validate({})
+        errors = exc_info.value.errors()
+        assert any(e["loc"] == ("expiresAt",) and e["type"] == "missing" for e in errors)
+
+    def test_request_accepts_null_expires_at(self):
+        request = RenewSandboxExpirationRequest.model_validate({"expiresAt": None})
+        assert request.expires_at is None
+
+    def test_request_accepts_future_timestamp(self):
+        request = RenewSandboxExpirationRequest.model_validate(
+            {"expiresAt": "2030-01-01T00:00:00Z"}
+        )
+        assert request.expires_at is not None
+        assert request.expires_at.year == 2030
+
+    def test_response_serializes_null_expires_at(self):
+        response = RenewSandboxExpirationResponse(expires_at=None)
+        assert response.model_dump(by_alias=True) == {"expiresAt": None}
