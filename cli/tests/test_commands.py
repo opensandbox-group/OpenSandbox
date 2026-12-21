@@ -532,6 +532,34 @@ class TestSandboxCreate:
         assert mock_create.call_args.kwargs["network_policy"].egress[0].target == "api.example.com"
         assert mock_create.call_args.kwargs["credential_proxy"].enabled is True
 
+    def test_create_passes_secure_access_to_sdk(self, runner: CliRunner) -> None:
+        mock_sb = MagicMock()
+        mock_sb.id = "sb-secure"
+
+        mock_ctx = _build_mock_client_context(sandbox=mock_sb)
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch("opensandbox.sync.sandbox.SandboxSync.create", return_value=mock_sb) as mock_create:
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                [
+                    "sandbox",
+                    "create",
+                    "-o",
+                    "json",
+                    "--image",
+                    "python:3.12",
+                    "--secure-access",
+                ],
+                catch_exceptions=False,
+            )
+
+        assert result.exit_code == 0
+        mock_create.assert_called_once()
+        mock_sb.close.assert_called_once()
+        assert mock_create.call_args.kwargs["secure_access"] is True
+
     @pytest.mark.parametrize("env", [None, {"K": "V"}, {"K": ""}, {"K": "a=b", "OTHER": " spaced "}])
     def test_create_from_template_calls_sdk(
         self, runner: CliRunner, tmp_path: Path, env: dict[str, str] | None
@@ -594,6 +622,7 @@ class TestSandboxCreate:
         ("--resource", "cpu=1"),
         ("--entrypoint", "sh"),
         ("--credential-proxy", None),
+        ("--secure-access", None),
         ("--snapshot-id", "snap-1"),
     ])
     def test_create_from_template_rejects_workload_flags_with_env(
@@ -615,6 +644,14 @@ class TestSandboxCreate:
         result = _invoke(runner, ["sandbox", "create", "--template", "tpl_abc"])
         assert result.exit_code != 0
         assert "--timeout is required" in result.output
+
+    def test_create_from_template_rejects_secure_access(self, runner: CliRunner) -> None:
+        result = _invoke(
+            runner,
+            ["sandbox", "create", "--template", "tpl_abc", "--timeout", "30m", "--secure-access"],
+        )
+        assert result.exit_code != 0
+        assert "--secure-access cannot be combined with --template" in result.output
 
     @pytest.mark.parametrize(
         ("flags", "expected_resource_kwargs"),
@@ -911,7 +948,10 @@ class TestSandboxCreate:
         mock_create.assert_called_once()
         assert mock_create.call_args.kwargs["volumes"][0].name == "ws"
 
-    @pytest.mark.parametrize("flags", [["--image", "python:3.11"], ["--env", "K=V"], ["--inherit-snapshot-resources"]])
+    @pytest.mark.parametrize(
+        "flags",
+        [["--image", "python:3.11"], ["--env", "K=V"], ["--inherit-snapshot-resources"], ["--secure-access"]],
+    )
     def test_create_from_file_rejects_payload_flags(
         self, runner: CliRunner, tmp_path: Path, flags: list[str]
     ) -> None:
