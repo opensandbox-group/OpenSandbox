@@ -73,8 +73,8 @@ That workaround is not equivalent for every caller. The sidecar's `PUT /policy` 
 |---|---|
 | R1 | Before stopping the workload container in Docker DELETE and TTL expiration, the server asks the sandbox's egress sidecar to tear down when the sandbox has one. |
 | R2 | The sidecar teardown operation sets a permanent one-way latch under its existing policy/vault mutation lock, so subsequent policy or vault writes return `409 Conflict` while reads remain available. |
-| R3 | Under the same latch, the sidecar revokes the Credential Vault and applies a default-deny policy with established-flow teardown when the enforcement mode supports it. |
-| R4 | The sidecar reads back each step and returns explicit step outcomes: vault state, policy mode/deny confirmation, whether `dropEstablished` was requested, and the dropped-flow count when available. |
+| R3 | Under the same latch, the sidecar revokes the Credential Vault and applies a default-deny policy with established-flow teardown when the enforcement mode supports it. In DNS-only mode deny-all covers DNS/proxy decisions only; it does not install packet-level filtering. |
+| R4 | The sidecar reads back each step and returns explicit step outcomes: vault state, policy mode/deny confirmation, active enforcement mode, whether packet-level deny was confirmed, whether `dropEstablished` was requested, and the dropped-flow count when available. |
 | R5 | A failed, timed-out, or unsupported teardown step is recorded and does not block container kill/removal, sidecar removal, volume cleanup, or metadata cleanup. |
 | R6 | Sandboxes without an egress sidecar skip the pre-stop step without error. Sandboxes created by an older server/sidecar combination fall back to the existing cleanup order. |
 | R7 | Only the lifecycle server can trigger teardown; the ordinary public egress token is not sufficient to latch a sandbox. The teardown credential is never exposed through endpoint lookup or logs. |
@@ -111,13 +111,13 @@ The server records the outcomes as one structured event and metrics, then procee
 
 ### Notes/Constraints/Caveats
 
-- **Forward-only revocation.** Requests that already passed credential injection or already started an upstream response may complete. The teardown guarantees that after the vault step no new request can obtain an injected credential, and after the policy step no new flow is admitted.
+- **Forward-only revocation.** Requests that already passed credential injection or already started an upstream response may complete. The teardown guarantees that after the vault step no new request can obtain an injected credential, and after the policy step no new flow is admitted by the enforced policy: with nft enforcement that means new connections are dropped; in DNS-only mode it means new DNS/proxy decisions are denied, while direct-IP or DoH flows can still pass until the sidecar stops.
 - **No-sidecar sandboxes.** A Docker sandbox created without `networkPolicy` has no egress sidecar and no vault or egress policy to revoke. The pre-stop step is skipped.
 - **`dropEstablished` is best effort.** It requires the `dns+nft` enforcement path and is not supported by the experimental revision runtime or the chained-upstream-proxy MITM combination. When unsupported, teardown still applies deny-all and reports `dropEstablished=false`; established TCP flows may finish until the sidecar stops.
 - **Forward mode.** Forward-mode sidecars serve traffic through a different process topology and do not expose the same local policy endpoint; the server treats them as best effort and records an unavailable pre-stop step.
 - **Latch lifetime.** The latch is process-local and one-way. Removing the sidecar ends its lifetime; a recreated sidecar starts unlatched. A sandbox that is paused and resumed before deletion keeps the same sidecar process unless it is recreated.
 - **Teardown is an internal step, not a new public contract.** The existing DELETE response stays `204`; clients that need stronger confirmation can continue to use their own polling or the workaround sequence.
-- **DNS-only mode.** Without nftables, deny-all stops new proxy/DNS decisions but cannot remove established kernel state; the readback reports what was confirmed.
+- **DNS-only mode.** Without nftables there is no packet-level filtering: deny-all stops new proxy/DNS decisions, but new direct-IP or DoH flows and existing kernel state are not blocked by the policy step (see [OSEP-0001](0001-fqdn-based-egress-control.md)). The teardown response reports `enforcementMode: "dns-only"` and `packetDenyConfirmed: false` so the outcome does not claim packet-level deny; the sidecar stop remains the final cutoff.
 
 ### Risks and Mitigations
 
@@ -165,9 +165,11 @@ Response body:
 ```json
 {
   "status": "confirmed",
+  "enforcementMode": "dns+nft",
   "vaultRevoked": true,
   "vaultEmpty": true,
   "policyDenied": true,
+  "packetDenyConfirmed": true,
   "dropEstablishedRequested": true,
   "dropEstablished": true,
   "droppedEstablished": 3,
@@ -182,14 +184,14 @@ Response body:
 }
 ```
 
-`status` is `confirmed` when every required step is ok, `degraded` when deny-all was applied but a readback or drop step was not confirmed, and `unavailable` when the sidecar has no teardown support. If policy application fails after the vault was revoked, the handler returns HTTP 500 with the same JSON body and `vaultRevoked=true`, `policyDenied=false` so the server can record the partial outcome.
+`status` is `confirmed` when every step required by the active enforcement mode is ok, `degraded` when deny-all was applied but a required readback or policy step was not confirmed, and `unavailable` when the sidecar has no teardown support. `packetDenyConfirmed` is `true` only when nftables readback confirms the default-deny chain and empty destination allow sets; in DNS-only mode it is `false` and `enforcementMode` is `"dns-only"`, so a confirmed DNS-mode teardown does not claim packet-level deny. If policy application fails after the vault was revoked, the handler returns HTTP 500 with the same JSON body and `vaultRevoked=true`, `policyDenied=false` so the server can record the partial outcome.
 
 ### Readback and step outcomes
 
 The sidecar confirms each step before reporting it:
 
 - **Vault revocation:** after `DELETE /credential-vault` (or the internal revoke call), read the sanitized vault state and confirm zero credentials and zero bindings; the next credentialed request must be unauthenticated.
-- **Policy deny:** read back the effective policy and confirm `defaultAction == "deny"` with no allow rules that admit traffic; read back the nftables base chain default and confirm destination allow sets are empty when nft enforcement is active.
+- **Policy deny:** read back the effective policy and confirm `defaultAction == "deny"` with no allow rules that admit traffic; when nft enforcement is active, read back the nftables base chain default and confirm destination allow sets are empty and set `packetDenyConfirmed=true`. In DNS-only mode, confirm the policy state only and set `packetDenyConfirmed=false`.
 - **Established-flow drop:** report whether `dropEstablished` was requested and supported and the dropped-flow count returned by the policy commit. A count of zero is valid (no established flows); an unsupported mode is reported separately, not as a failure of deny-all.
 
 The readback runs inside the sidecar, which owns the policy, nftables, and vault state. The server records the returned booleans and counts; it does not inspect kernel state itself.
@@ -198,7 +200,7 @@ The readback runs inside the sidecar, which owns the policy, nftables, and vault
 
 The lifecycle server emits one structured log event and one metric increment per teardown attempt:
 
-- Event `sandbox.teardown`: `sandbox_id`, `trigger` (`delete` or `expire`), `status` (`confirmed`, `degraded`, `skipped`, `unavailable`), `vault_revoked`, `policy_denied`, `drop_established`, `dropped_established`, `degraded_reason`, and duration.
+- Event `sandbox.teardown`: `sandbox_id`, `trigger` (`delete` or `expire`), `status` (`confirmed`, `degraded`, `skipped`, `unavailable`), `enforcement_mode`, `vault_revoked`, `policy_denied`, `packet_deny_confirmed`, `drop_established`, `dropped_established`, `degraded_reason`, and duration.
 - Metric `opensandbox.sandbox.teardown.total{trigger,status}` and, when a step is not confirmed, `opensandbox.sandbox.teardown.degraded_steps{step}`. Existing server logging conventions and OTel metric setup apply.
 
 No credentials, tokens, or request payloads appear in the event or metric labels. The event is emitted before the sidecar is removed so it is not lost with the sidecar's own logs.
@@ -221,7 +223,7 @@ A server crash between the sidecar teardown and container removal leaves the sid
 ### Enforcement modes and experimental revision runtime
 
 - **Default `dns+nft` mode:** full support, including `dropEstablished` and kernel readback.
-- **DNS-only or non-nft enforcement:** deny-all is applied through the available enforcement layer; established-flow teardown is reported unsupported.
+- **DNS-only or non-nft enforcement:** deny-all is applied through the available enforcement layer and `policyDenied` confirms the policy state, but there is no packet-level filtering (`packetDenyConfirmed=false`, `enforcementMode="dns-only"`): new direct-IP/DoH flows are not blocked by the policy step, and established-flow teardown is reported unsupported. The sidecar stop is the final cutoff.
 - **Experimental revision runtime (`OPENSANDBOX_EGRESS_EXPERIMENTAL_REVISION_RUNTIME=true`):** teardown first stops the revision/MITM child and blocks restart, then revokes the vault and applies deny-all. `dropEstablished` remains unsupported and is reported as such.
 - **Forward mode and scan-detection topologies:** the server records `unavailable` when no local teardown endpoint is exposed and falls back to the existing cleanup order.
 - **Chained upstream proxy with transparent MITM:** `dropEstablished` is unsupported; deny-all still applies.
@@ -246,7 +248,7 @@ A server crash between the sidecar teardown and container removal leaves the sid
   - Missing/wrong teardown token returns `401`; the public egress token is rejected for teardown.
   - Teardown sets the latch under the mutex; subsequent policy and vault writes return `409`; reads still succeed.
   - Second `POST /teardown` is idempotent and reports the same outcomes.
-  - Vault revoke is read back empty; deny-all policy and nft readback confirm; `dropEstablished` unsupported mode reports `dropEstablished=false` with `policyDenied=true`.
+  - Vault revoke is read back empty; deny-all policy and nft readback confirm with `packetDenyConfirmed=true`; DNS-only mode reports `policyDenied=true`, `packetDenyConfirmed=false`, `enforcementMode="dns-only"`; `dropEstablished` unsupported mode reports `dropEstablished=false` with `policyDenied=true`.
   - Revision runtime stops the child before vault revocation and cannot restart it.
   - Background always-rule reload cannot re-enable allow rules after the latch.
 - **Integration and image tests**:
