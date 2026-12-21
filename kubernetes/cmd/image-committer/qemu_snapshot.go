@@ -452,7 +452,7 @@ type nerdctlContainerState struct {
 }
 
 func getContainerState(containerID string) (nerdctlContainerState, error) {
-	args := append(nerdctlBaseArgs(), "inspect", containerID)
+	args := append(nerdctlBaseArgs(), "inspect", "--type=container", containerID)
 	output, err := commandCombinedOutput("nerdctl", args...)
 	if err != nil {
 		return nerdctlContainerState{}, fmt.Errorf("nerdctl inspect failed for container %s: %w, output: %s", containerID, err, strings.TrimSpace(string(output)))
@@ -464,11 +464,11 @@ func getContainerState(containerID string) (nerdctlContainerState, error) {
 	var inspected []struct {
 		State nerdctlContainerState `json:"State"`
 	}
-	if err := json.Unmarshal(output[jsonStart:], &inspected); err != nil {
+	if err := json.NewDecoder(bytes.NewReader(output[jsonStart:])).Decode(&inspected); err != nil {
 		return nerdctlContainerState{}, fmt.Errorf("decode nerdctl inspect for container %s: %w", containerID, err)
 	}
-	if len(inspected) == 0 {
-		return nerdctlContainerState{}, fmt.Errorf("nerdctl inspect returned no containers for %s", containerID)
+	if len(inspected) != 1 {
+		return nerdctlContainerState{}, fmt.Errorf("nerdctl inspect returned %d containers for %s, expected 1", len(inspected), containerID)
 	}
 	return inspected[0].State, nil
 }
