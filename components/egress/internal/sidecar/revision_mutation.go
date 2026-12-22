@@ -117,11 +117,12 @@ func (s *policyServer) mutateRevisionVault(
 	if err := ctx.Err(); err != nil {
 		return empty, err
 	}
-	if err := updateRevisionSnapshotLocked(ctx, session, config, snapshot, base.epoch, hex.EncodeToString(digest[:])); err != nil {
+	if err := updateRevisionSnapshotLocked(ctx, session, config, snapshot, base.epoch, hex.EncodeToString(digest[:]), s.clearResolveAdmission); err != nil {
 		if !errors.Is(err, revision.ErrPrepareRejected) {
 			s.detachRevisionMutationLocked(m)
 			return empty, revision.ErrTransportUnavailable
 		}
+		s.publishResolveAdmissionLocked(m)
 		return empty, err
 	}
 	s.clearResolveAdmission()
@@ -145,7 +146,7 @@ func validRevisionMutationConfig(config *mitmproxy.RevisionIPCConfig) bool {
 // and publishes local state only after nil. A confirmed ACK wins over a later
 // context cancellation. No Store/base or lifecycle state is changed here.
 func updateRevisionSnapshotLocked(ctx context.Context, session revisionProcessSession, config *mitmproxy.RevisionIPCConfig,
-	snapshot credentialvault.ActiveSnapshot, epoch int64, digest string,
+	snapshot credentialvault.ActiveSnapshot, epoch int64, digest string, onIndeterminate func(),
 ) error {
 	matches := func(id revision.Identity) bool {
 		return id.ControlGeneration == config.ControlGeneration && id.SubjectGeneration == config.SubjectGeneration &&
@@ -160,6 +161,9 @@ func updateRevisionSnapshotLocked(ctx context.Context, session revisionProcessSe
 	}
 	if !matches(attempt) {
 		return revision.ErrTransportUnavailable
+	}
+	if err != nil && onIndeterminate != nil {
+		onIndeterminate()
 	}
 	for err != nil {
 		if ctx.Err() != nil {

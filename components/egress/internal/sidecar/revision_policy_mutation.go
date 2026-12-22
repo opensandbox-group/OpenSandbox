@@ -167,11 +167,12 @@ func (s *policyServer) applyRevisionPolicyLocked(ctx context.Context, m *mitmTra
 		}
 		return nil, err
 	}
-	if err := updateRevisionSnapshotLocked(ctx, session, config, snapshot, candidate.PolicyEpoch(), candidate.Digest()); err != nil {
+	if err := updateRevisionSnapshotLocked(ctx, session, config, snapshot, candidate.PolicyEpoch(), candidate.Digest(), s.clearResolveAdmission); err != nil {
 		// Rejection cannot undo committed nft rules, dynamic sets, conntrack or sent
 		// requests. Never replay old nft as a healthy rollback.
 		if !nftCommitted && errors.Is(err, revision.ErrPrepareRejected) {
 			if restoreErr := restore(); restoreErr == nil {
+				s.publishResolveAdmissionLocked(m)
 				return nil, err
 			}
 		}

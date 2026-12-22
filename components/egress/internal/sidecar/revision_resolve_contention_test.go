@@ -17,6 +17,7 @@ package sidecar
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -34,12 +35,15 @@ import (
 )
 
 type barrierRevisionTransport struct {
-	mu             sync.Mutex
-	active         *revision.Identity
-	prepareEnter   chan struct{}
-	prepareRelease chan struct{}
-	commitEnter    chan struct{}
-	commitRelease  chan struct{}
+	mu              sync.Mutex
+	active          *revision.Identity
+	prepareEnter    chan struct{}
+	prepareRelease  chan struct{}
+	commitEnter     chan struct{}
+	commitRelease   chan struct{}
+	commitErr       error
+	readbackEnter   chan struct{}
+	readbackRelease chan struct{}
 }
 
 func (t *barrierRevisionTransport) Prepare(ctx context.Context, id revision.Identity, _ []byte) (revision.Identity, error) {
@@ -66,8 +70,10 @@ func (t *barrierRevisionTransport) Commit(ctx context.Context, id revision.Ident
 	t.mu.Lock()
 	enter := t.commitEnter
 	release := t.commitRelease
+	commitErr := t.commitErr
 	t.commitEnter = nil
 	t.commitRelease = nil
+	t.commitErr = nil
 	t.mu.Unlock()
 	if enter != nil {
 		close(enter)
@@ -83,6 +89,9 @@ func (t *barrierRevisionTransport) Commit(ctx context.Context, id revision.Ident
 	cp := id
 	t.active = &cp
 	t.mu.Unlock()
+	if commitErr != nil {
+		return revision.Identity{}, commitErr
+	}
 	return id, nil
 }
 
@@ -90,7 +99,23 @@ func (t *barrierRevisionTransport) Abort(_ context.Context, id revision.Identity
 	return id, nil
 }
 
-func (t *barrierRevisionTransport) Readback(_ context.Context) (*revision.Identity, error) {
+func (t *barrierRevisionTransport) Readback(ctx context.Context) (*revision.Identity, error) {
+	t.mu.Lock()
+	enter := t.readbackEnter
+	release := t.readbackRelease
+	t.readbackEnter = nil
+	t.readbackRelease = nil
+	t.mu.Unlock()
+	if enter != nil {
+		close(enter)
+	}
+	if release != nil {
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.active == nil {
@@ -484,4 +509,49 @@ func TestResolveVaultAccessContentionDuringPolicyUpdate(t *testing.T) {
 	require.Equal(t, int64(1), v2.PolicyEpoch)
 	_, okErr := s.resolveVaultAccess(admissionRequest(t, *v2))
 	require.Nil(t, okErr)
+}
+
+func TestResolveVaultAccessFencedDuringIndeterminateCommitReconcile(t *testing.T) {
+	s, m, transport, coord, _ := contentionTestFixture(t, 0)
+	v1, err := coord.Confirmed()
+	require.NoError(t, err)
+	require.NotNil(t, v1)
+
+	readbackEntered := make(chan struct{})
+	readbackRelease := make(chan struct{})
+	transport.mu.Lock()
+	transport.commitErr = errors.New("lost commit ack")
+	transport.readbackEnter = readbackEntered
+	transport.readbackRelease = readbackRelease
+	transport.mu.Unlock()
+
+	mutDone := make(chan error, 1)
+	go func() {
+		_, mErr := s.mutateRevisionVault(mutationContext(t), m, func(store *credentialvault.Store, pol *policy.NetworkPolicy) (*credentialvault.MutationCandidate, error) {
+			return store.PrepareDelete()
+		})
+		mutDone <- mErr
+	}()
+
+	<-readbackEntered
+
+	// While commit outcome is indeterminate and reconciling, stale V1 must be fenced (409) immediately.
+	reqV1 := admissionRequest(t, *v1)
+	start := time.Now()
+	_, fencedErr := s.resolveVaultAccess(reqV1)
+	elapsed := time.Since(start)
+	t.Logf("[indeterminate_reconcile] resolveVaultAccess elapsed=%s err=%v", elapsed, fencedErr)
+	require.Less(t, elapsed, 50*time.Millisecond)
+	require.NotNil(t, fencedErr)
+	require.Equal(t, http.StatusConflict, fencedErr.Status)
+
+	close(readbackRelease)
+	require.NoError(t, <-mutDone)
+
+	v2, err := coord.Confirmed()
+	require.NoError(t, err)
+	require.NotNil(t, v2)
+	_, staleErr := s.resolveVaultAccess(reqV1)
+	require.NotNil(t, staleErr)
+	require.Equal(t, http.StatusConflict, staleErr.Status)
 }
