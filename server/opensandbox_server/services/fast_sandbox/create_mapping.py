@@ -31,7 +31,7 @@ import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Iterable, Optional
+from typing import Optional
 
 from opensandbox_server.api.schema import CreateSandboxRequest
 from opensandbox_server.extensions.keys import BOOTSTRAP_EXECD_RUNTIME_INIT_KEY
@@ -570,34 +570,6 @@ def _normalize_abs_posix_path(raw_path: str) -> str:
     if normalized.startswith("//"):
         normalized = "/" + normalized.lstrip("/")
     return normalized
-
-
-def coordinate_entrypoint_policy(
-    base_policy: str,
-    mount_paths: Iterable[str],
-    working_dir: Optional[str],
-) -> str:
-    """Upgrade a prewarmed template's OSEP-0035 entrypointPolicy to 'restart'
-    when any volume mountPath overlaps (equals, is ancestor of, or sits under)
-    the template's workingDir.
-    """
-    if base_policy != "keep":
-        return base_policy
-    raw_wd = (working_dir or "").strip()
-    if not raw_wd or not raw_wd.startswith("/"):
-        return "keep"
-    norm_wd = _normalize_abs_posix_path(raw_wd)
-    for raw_mp in mount_paths:
-        if not raw_mp or not raw_mp.startswith("/"):
-            continue
-        norm_mp = _normalize_abs_posix_path(raw_mp)
-        if (
-            norm_mp == norm_wd
-            or norm_wd.startswith(norm_mp.rstrip("/") + "/")
-            or norm_mp.startswith(norm_wd.rstrip("/") + "/")
-        ):
-            return "restart"
-    return "keep"
 
 
 @dataclass
