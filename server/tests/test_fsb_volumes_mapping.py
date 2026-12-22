@@ -17,15 +17,19 @@
 
 """Focused unit tests for OSEP-0037 Volume.pvc mapping, error mapping, and PCI stamping."""
 
+import asyncio
 from datetime import datetime, timezone
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
+from fastapi import HTTPException
 import grpc
 import grpc.aio
 import pytest
 
 from opensandbox_server.api.schema import (
+    CreateFsbTemplateRequest,
     CreateSandboxRequest,
     ImageSpec,
     PVC,
@@ -33,17 +37,20 @@ from opensandbox_server.api.schema import (
     Volume,
 )
 from opensandbox_server.config import AppConfig, KubernetesRuntimeConfig, RuntimeConfig
+from opensandbox_server.repositories.templates.sqlite import SQLiteFastSandboxTemplateRepository
 from opensandbox_server.services.constants import SandboxErrorCodes
+from opensandbox_server.services.fast_sandbox.cr_reader import PoolSnapshot
 from opensandbox_server.services.fast_sandbox.create_mapping import (
     FSB_VOLUME_UUID_NS,
     UnsupportedFieldError,
-    coordinate_entrypoint_policy,
     derive_volume_fs_uuid,
     map_create_request,
     map_template_create_request,
 )
 from opensandbox_server.services.fast_sandbox.fastpath_client import (
     ERROR_DOMAIN_FASTPATH,
+    FastPathFailedPrecondition,
+    FastPathResourceExhausted,
     REASON_VOLUME_CAPACITY_MISMATCH,
     REASON_VOLUME_IN_USE,
     REASON_VOLUME_NOT_FOUND,
@@ -57,7 +64,11 @@ from opensandbox_server.services.templates.template_models import (
     FastSandboxTemplatePhase,
     FastSandboxTemplateRecord,
 )
-from opensandbox_server.services.templates.template_service import FastSandboxTemplateService
+from opensandbox_server.services.templates.template_service import (
+    FastSandboxTemplateService,
+    ResolvedTemplateForCreate,
+    template_to_response,
+)
 
 NOW = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -452,6 +463,7 @@ def test_full_snapshot_restore_rejects_volumes():
         volumes=[Volume(name="v1", pvc=PVC(claimName="c1"), mountPath="/data")],
     )
     req.image = ImageSpec(uri="python:3.11")
+    req._resolved_snapshot_runtime_envs = {}
     with pytest.raises(UnsupportedFieldError) as exc_info:
         map_create_request(
             req,
@@ -477,25 +489,6 @@ def test_pool_capability_gate_rejects_non_firecracker_or_disabled_pool():
                 pool_volumes_enabled=enabled,
             )
         assert exc_info.value.code == SandboxErrorCodes.FSB_UNSUPPORTED
-
-
-@pytest.mark.parametrize(
-    "base_policy,mount_paths,working_dir,expected",
-    [
-        ("restart", ["/data"], "/app", "restart"),
-        ("keep", ["/app"], "/app", "restart"),
-        ("keep", ["//app"], "/app", "restart"),
-        ("keep", ["/app"], "//app", "restart"),
-        ("keep", ["/app/data"], "/app", "restart"),
-        ("keep", ["/"], "/app", "restart"),
-        ("keep", ["/app"], "/app/sub", "restart"),
-        ("keep", ["/data"], "/app", "keep"),
-        ("keep", ["/application"], "/app", "keep"),
-        ("keep", ["/data"], None, "keep"),
-    ],
-)
-def test_entrypoint_policy_coordination(base_policy, mount_paths, working_dir, expected):
-    assert coordinate_entrypoint_policy(base_policy, mount_paths, working_dir) == expected
 
 
 @pytest.mark.parametrize(
@@ -617,3 +610,202 @@ def test_template_service_stamps_pci_annotation(monkeypatch, fmt, pci_enabled):
         assert annotations.get("sandbox.fast.io/pci-enabled") == "true"
     else:
         assert "sandbox.fast.io/pci-enabled" not in annotations
+
+
+@pytest.mark.parametrize("pci_enabled", [False, True])
+def test_template_create_persists_pci_flag_and_resolves_for_create(tmp_path, pci_enabled):
+    repo = SQLiteFastSandboxTemplateRepository(tmp_path / "templates.db")
+    k8s = Mock()
+    k8s.watch_custom_objects.return_value = Mock()
+    config = AppConfig(
+        runtime=RuntimeConfig(type="kubernetes", execd_image="execd:test"),
+        kubernetes=KubernetesRuntimeConfig(
+            namespace="ns-1",
+            template_s3_publish_secret="s3-secret",
+            template_pci_enabled=pci_enabled,
+        ),
+    )
+    svc = FastSandboxTemplateService(config, repository=repo, k8s_client=k8s)
+    record = svc.create_template(
+        CreateFsbTemplateRequest(
+            image="python:3.11",
+            publish="s3://bucket/tpl",
+            format="native",
+        )
+    )
+    assert record.spec["pciEnabled"] is pci_enabled
+    created_crd = k8s.create_custom_object.call_args.args[4]
+    annotations = created_crd["metadata"].get("annotations") or {}
+    if pci_enabled:
+        assert annotations.get("sandbox.fast.io/pci-enabled") == "true"
+    else:
+        assert "sandbox.fast.io/pci-enabled" not in annotations
+    # Public template response must not expose internal pciEnabled flag.
+    assert not hasattr(template_to_response(record), "pci_enabled")
+
+    repo.update_status(
+        record.template_id,
+        "ns-1",
+        phase=FastSandboxTemplatePhase.SUCCEEDED,
+        manifest_ref=None,
+        message=None,
+    )
+    resolved = svc.resolve_template_for_create(record.template_id)
+    assert resolved.pci_enabled is pci_enabled
+
+    # Pre-existing catalog rows without pciEnabled resolve as None (unknown) so
+    # pre-upgrade PCI templates are not falsely rejected at preflight.
+    legacy_row = FastSandboxTemplateRecord(
+        template_id="tpl-pre-field",
+        crd_name="tpl-pre-field",
+        namespace="ns-1",
+        spec={"image": "python:3.11", "publish": "s3://bucket/legacy", "format": "native"},
+        phase=FastSandboxTemplatePhase.SUCCEEDED,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    repo.create(legacy_row)
+    assert svc.resolve_template_for_create("tpl-pre-field").pci_enabled is None
+    repo.close()
+
+
+def test_map_template_create_rejects_legacy_mmio_template_with_volumes():
+    req = CreateSandboxRequest(
+        template_id="tpl-mmio",
+        timeout=3600,
+        volumes=[Volume(name="work", pvc=PVC(claim_name="data-a"), mount_path="/workspace")],
+    )
+    with pytest.raises(UnsupportedFieldError) as exc_info:
+        map_template_create_request(
+            req,
+            sandbox_id="sbx-mmio",
+            namespace="ns-1",
+            image_ref="tpl-mmio",
+            entrypoint=["sleep", "infinity"],
+            now=NOW,
+            pool_runtime="firecracker",
+            pool_volumes_enabled=True,
+            template_pci_enabled=False,
+        )
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.code == SandboxErrorCodes.FSB_UNSUPPORTED
+    assert "VirtIO-PCI" in str(exc_info.value)
+
+    # Legacy MMIO template without volumes still succeeds.
+    volumeless = CreateSandboxRequest(template_id="tpl-mmio", timeout=3600)
+    mapped_volumeless = map_template_create_request(
+        volumeless,
+        sandbox_id="sbx-mmio-ok",
+        namespace="ns-1",
+        image_ref="tpl-mmio",
+        entrypoint=["sleep", "infinity"],
+        now=NOW,
+        pool_runtime="firecracker",
+        pool_volumes_enabled=True,
+        template_pci_enabled=False,
+    )
+    assert len(mapped_volumeless.volumes) == 0
+
+    # PCI-enabled template and unknown (pre-field) template with volumes pass preflight.
+    for pci_state in (True, None):
+        mapped = map_template_create_request(
+            req,
+            sandbox_id=f"sbx-pci-{pci_state}",
+            namespace="ns-1",
+            image_ref="tpl-pci",
+            entrypoint=["sleep", "infinity"],
+            now=NOW,
+            pool_runtime="firecracker",
+            pool_volumes_enabled=True,
+            template_pci_enabled=pci_state,
+        )
+        assert len(mapped.volumes) == 1
+
+
+def test_fsb_service_create_sandbox_rejects_legacy_mmio_template_before_fastpath():
+    config = AppConfig(
+        runtime=RuntimeConfig(type="kubernetes", execd_image="execd:test"),
+        kubernetes=KubernetesRuntimeConfig(namespace="ns-1", fastpath_resource_pool="pool-a"),
+    )
+    svc = FastSandboxService(config)
+    pool_snap = PoolSnapshot(
+        name="pool-a",
+        namespace="ns-1",
+        resources={"cpu": "1", "memory": "512Mi"},
+        is_resource_aware=False,
+        action_handlers=("egress",),
+        runtime="firecracker",
+        volumes_enabled=True,
+    )
+    svc._pool_reader = SimpleNamespace(
+        get_cached=lambda ns, name: pool_snap,
+        get=lambda ns, name: pool_snap,
+    )  # type: ignore[assignment]
+    fastpath_mock = AsyncMock()
+    svc._fastpath_client = fastpath_mock  # type: ignore[assignment]
+    tpl_svc = Mock()
+    tpl_svc.resolve_template_for_create.return_value = ResolvedTemplateForCreate(
+        image_ref="tpl-mmio",
+        entrypoint=["sleep", "infinity"],
+        machine={"cpu": "1", "memory": "512Mi"},
+        source_image="python:3.11",
+        resource_limits=None,
+        pci_enabled=False,
+    )
+    svc._template_service = tpl_svc
+
+    req = CreateSandboxRequest(
+        template_id="tpl-mmio",
+        timeout=3600,
+        volumes=[Volume(name="work", pvc=PVC(claim_name="data-a"), mount_path="/workspace")],
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(svc.create_sandbox(req))
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["code"] == SandboxErrorCodes.FSB_UNSUPPORTED
+    fastpath_mock.create_sandbox_async.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "fp_exc",
+    [
+        FastPathResourceExhausted(
+            "RESOURCE_EXHAUSTED",
+            "all Fastlet candidates rejected admission: PROFILE_MISMATCH: "
+            "incompatible artifact: volume attachments require a VirtIO-PCI enabled template",
+        ),
+        FastPathFailedPrecondition(
+            "FAILED_PRECONDITION",
+            "required affinity Fastlet incompatible: PROFILE_MISMATCH: "
+            "volume attachments require a VirtIO-PCI enabled template",
+        ),
+        FastPathResourceExhausted(
+            "RESOURCE_EXHAUSTED",
+            "all Fastlet candidates rejected admission: "
+            "volume attachments are not supported on Full snapshot restore",
+        ),
+    ],
+)
+def test_fastpath_volume_boot_incompatible_error_maps_to_400_fsb_unsupported(fp_exc):
+    config = AppConfig(
+        runtime=RuntimeConfig(type="kubernetes", execd_image="execd:test"),
+        kubernetes=KubernetesRuntimeConfig(),
+    )
+    svc = FastSandboxService(config)
+    http_exc = svc._fastpath_http_error(fp_exc)
+    assert http_exc.status_code == 400
+    assert http_exc.detail["code"] == SandboxErrorCodes.FSB_UNSUPPORTED
+
+
+def test_fastpath_ordinary_resource_exhausted_still_maps_to_429():
+    config = AppConfig(
+        runtime=RuntimeConfig(type="kubernetes", execd_image="execd:test"),
+        kubernetes=KubernetesRuntimeConfig(),
+    )
+    svc = FastSandboxService(config)
+    http_exc = svc._fastpath_http_error(
+        FastPathResourceExhausted("RESOURCE_EXHAUSTED", "no fastlet candidates available")
+    )
+    assert http_exc.status_code == 429
+    assert http_exc.detail["code"] == SandboxErrorCodes.FSB_API_ERROR
