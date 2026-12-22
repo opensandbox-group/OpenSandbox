@@ -36,7 +36,6 @@ import (
 // runCommand executes shell commands and streams their output on Windows.
 func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest) error {
 	session := c.newCommandID(request)
-	request.Hooks.OnExecuteInit(session)
 
 	stdout, stderr, err := c.stdLogDescriptor(session)
 	if err != nil {
@@ -86,6 +85,7 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 	if err != nil {
 		close(done)
 		wg.Wait()
+		request.Hooks.OnExecuteInit(session)
 		request.Hooks.OnExecuteError(&execute.ErrorOutput{EName: "CommandExecError", EValue: err.Error()})
 		log.ErrorWithCommandID(session, "command: start failed: %v", err)
 		return nil
@@ -102,6 +102,7 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 		isBackground: false,
 	}
 	c.storeCommandKernel(session, kernel)
+	request.Hooks.OnExecuteInit(session)
 
 	err = cmd.Wait()
 	close(done)
@@ -148,7 +149,6 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 // runBackgroundCommand executes shell commands in detached mode on Windows.
 func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.CancelFunc, request *ExecuteCodeRequest) error {
 	session := c.newCommandID(request)
-	request.Hooks.OnExecuteInit(session)
 
 	pipe, err := c.combinedOutputDescriptor(session)
 	if err != nil {
@@ -176,8 +176,7 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 	}
 
 	// Start the process synchronously so that the command kernel can be
-	// registered before Execute returns. This lets GetCommandStatus
-	// callers find the session immediately.
+	// registered before the init event reports the session.
 	err = cmd.Start()
 	if err != nil {
 		log.ErrorWithCommandID(session, "command: start failed: %v", err)
@@ -217,6 +216,7 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 		c.markCommandFinished(session, 0, "")
 	})
 
+	request.Hooks.OnExecuteInit(session)
 	request.Hooks.OnExecuteComplete(time.Since(startAt))
 	return nil
 }

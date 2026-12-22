@@ -72,13 +72,17 @@ func TestRunCommand_WindowsBackgroundPassesQuotesToCmdUnchanged(t *testing.T) {
 	c := NewController("", "")
 
 	var session string
+	var initErr error
 	req := &ExecuteCodeRequest{
 		Language: BackgroundCommand,
 		Code:     `echo "hi"`,
 		Cwd:      t.TempDir(),
 		Timeout:  10 * time.Second,
 		Hooks: ExecuteResultHook{
-			OnExecuteInit:     func(s string) { session = s },
+			OnExecuteInit: func(s string) {
+				session = s
+				_, initErr = c.GetCommandStatus(s)
+			},
 			OnExecuteStdout:   func(string) {},
 			OnExecuteStderr:   func(string) {},
 			OnExecuteError:    func(*execute.ErrorOutput) {},
@@ -87,6 +91,7 @@ func TestRunCommand_WindowsBackgroundPassesQuotesToCmdUnchanged(t *testing.T) {
 	}
 	require.NoError(t, c.Execute(req))
 	require.NotEmpty(t, session)
+	require.NoError(t, initErr, "the init event must report a registered command")
 
 	require.Eventually(t, func() bool {
 		status, err := c.GetCommandStatus(session)
