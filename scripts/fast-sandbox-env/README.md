@@ -4,7 +4,7 @@ One-command OpenSandbox ecosystem integration environment driven from the OpenSa
 
 All Kubernetes resources ship from the OpenSandbox Helm charts (`manifests/charts`): `base` (CRDs + RBAC), `fast-sandbox` (control plane, janitor, node installer, runtime-agent + DART), `server` and `ingress-gateway`. The only env-owned manifests left are the kind cluster config and the SandboxPool resource.
 
-The `verify-native` / `verify-overlaybd` actions drive the server through the opensandbox CLI (`osb`, installed from the current checkout into the workspace by `up` unless `OSB_PACKAGE` or `OSB_BIN` is set): create a sandbox from the golden-image template, reach the in-sandbox execd `/ping` through the signed gateway route, and delete it again. Raw HTTP calls remain only where the CLI has no equivalent (networkpolicy replace, metadata merge-patch, snapshot re-entry fence). The environment is all-or-nothing: running fast-sandbox without the OpenSandbox layers is not a supported shape of this script.
+The `verify-native` / `verify-overlaybd` actions drive the server through the opensandbox CLI (`osb`, installed from the current checkout into the workspace by `up` unless `OSB_PACKAGE` or `OSB_BIN` is set): create a sandbox from the golden-image template, reach the in-sandbox execd `/ping` through the signed gateway route, and delete it again. Raw HTTP calls remain only where the CLI has no equivalent (networkpolicy rule updates, metadata merge-patch, snapshot re-entry fence). The environment is all-or-nothing: running fast-sandbox without the OpenSandbox layers is not a supported shape of this script.
 
 ### MITM CA chain (OSEP-0022, always on)
 
@@ -64,6 +64,8 @@ The `verify-native` / `verify-overlaybd` stages are also available as Python SDK
 ```
 
 or, manually: `cd tests/python && OPENSANDBOX_TEST_FSB_TEMPLATE_ID="$(cat "$WORK/overlaybd-template-id")" make test-fsb` (requires `OPENSANDBOX_TEST_FSB_TEMPLATE_ID`; `sdk-e2e` and `idle-e2e` run against the overlaybd template stored in `$WORK/overlaybd-template-id` when `OCI_STACK=1`, falling back to the native template in `$WORK/template-id` under `OCI_STACK=0`).
+
+`sdk-e2e` enables the runtime-env and prewarmed-entrypoint continuity test on `POOL_NAME` by default; `OPENSANDBOX_TEST_FSB_RUNTIME_INIT_POOL` can select another prepared pool. Both integration pool fixtures declare a stdin-based `runtime-init` handler after egress on `sandbox.data-plane-ready`, using the handler support in the pinned fast-sandbox source. The template guest must support `/internal/init` with `EXECD_INIT_AUTH=false`; `EXECD` still selects the published guest runtime image. The server enables execd token signing with a separate per-workdir key. The existing Full/RootfsOnly snapshot verifies check inherited and overridden env, fresh identity/token, rejection of the source token, and disk/memory state according to the snapshot mode; pause/resume checks that the token and runtime state stay unchanged. See [runtime-env test coverage](../../tests/python/README.md#runtime-env-and-prewarmed-entrypoint-continuity).
 
 ## Wiring
 

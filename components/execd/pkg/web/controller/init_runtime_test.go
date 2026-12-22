@@ -285,6 +285,16 @@ func TestApplyValidationFailures(t *testing.T) {
 			Generation: 1,
 			Envs:       map[string]string{"EXECD_ACCESS_TOKEN": "smuggled"},
 		}},
+		{"env key with equals", &model.RuntimeInitRequest{
+			SandboxID:  "s",
+			Generation: 1,
+			Envs:       map[string]string{"PROJECT=REGION": "cn"},
+		}},
+		{"spoofed opensandbox id env key", &model.RuntimeInitRequest{
+			SandboxID:  "s",
+			Generation: 1,
+			Envs:       map[string]string{"OPENSANDBOX_ID=spoofed": "1"},
+		}},
 		{"bad token hash", &model.RuntimeInitRequest{
 			SandboxID:       "s",
 			Generation:      1,

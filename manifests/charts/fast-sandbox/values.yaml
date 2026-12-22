@@ -128,7 +128,7 @@ controller:
   # fastlet Pods. Defaults to the released companion image published by the
   # umbrella release (build-fast-sandbox.sh); override for clusters that
   # cannot pull from docker.io.
-  fastletProxyImage: opensandbox/fsb-fastlet-proxy:release-1.3.1
+  fastletProxyImage: opensandbox/fsb-fastlet-proxy:release-1.3.2-rc.1
   fastletProxy:
     # -- Resource requests and limits for the platform-owned Fastlet Proxy
     # sidecar injected into every fastlet Pod (1:2 overcommit ratio).
@@ -367,3 +367,29 @@ runtime:
     # UBLK_F_USER_RECOVERY_REISSUE (fails fast on unsupported kernels; set "off"
     # on pre-6.6 nodes). Allowed values: "off", "auto".
     recoveryMode: "auto"
+  # -- Opt-in shared-filesystem volumeStore backing Firecracker virtio-blk
+  # persistent volumes (OSEP-0037). Disabled by default so non-volume clusters
+  # render identically. Supports hostPath (HostToContainer, mandatory for host
+  # systemd FUSE backends such as JuiceFS) and pre-created Kernel-CSI RWX PVCs
+  # via existingClaim (Cloud NAS NFSv4.0+ CSI, kernel CephFS CSI). Volume-enabled
+  # SandboxPools configure matching fastlet mounts, nodeSelector, and env vars
+  # separately (pools are not managed by this chart).
+  volumeStore:
+    # -- Whether the node volumeStore mount, firecracker-agent admission
+    # (CheckVolumeStoreMount), and janitor VolumeOrphanReconciler are enabled.
+    enabled: false
+    # -- Shared filesystem mount path (used as hostPath when existingClaim is
+    # empty, or container mountPath when existingClaim is set).
+    mountPath: /var/lib/fast-sandbox/volumes
+    # -- Optional pre-created RWX PVC for KERNEL-CLIENT CSI drivers only
+    # (e.g. Cloud NAS NFSv4.0+ CSI, kernel CephFS CSI). Must remain empty for
+    # FUSE backends (JuiceFS requires host systemd + hostPath; FUSE +
+    # existingClaim is rejected fail-closed).
+    existingClaim: ""
+    # -- VolumeDriver profile: "auto", "nfs4", "juicefs", "cephfs", or "posix".
+    driver: auto
+    # -- Pre-formatted sparse ext4 seed sizes initialized by firecracker-agent.
+    seedSizes: ["1Gi", "10Gi", "20Gi", "50Gi"]
+    # -- Allow local posix volumeStore sharing host root st_dev (dev/CI only).
+    # Allowed only with driver "posix" or "auto" and hostPath delivery.
+    allowRootDevice: false

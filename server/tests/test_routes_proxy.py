@@ -1937,12 +1937,6 @@ def test_credential_vault_route_forwards_egress_auth_header(
     [
         ("GET", "/v1/sandboxes/sbx-123/networkpolicy", None, "/policy"),
         (
-            "PUT",
-            "/v1/sandboxes/sbx-123/networkpolicy",
-            {"defaultAction": "deny", "egress": [{"action": "allow", "target": "example.com"}]},
-            "/policy",
-        ),
-        (
             "PATCH",
             "/v1/sandboxes/sbx-123/networkpolicy",
             [{"action": "deny", "target": "example.com"}],

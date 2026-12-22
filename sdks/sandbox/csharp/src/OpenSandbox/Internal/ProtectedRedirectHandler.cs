@@ -23,6 +23,11 @@ namespace OpenSandbox.Internal;
 internal sealed class ProtectedRedirectHandler : DelegatingHandler
 {
     private const int MaxRedirects = 50; // HttpClientHandler's default.
+    private const string BodyRequiredKey = "OpenSandbox.BodyRequiredOnRedirect";
+
+#if NET5_0_OR_GREATER
+    private static readonly HttpRequestOptionsKey<bool> BodyRequiredOption = new(BodyRequiredKey);
+#endif
 
     internal ProtectedRedirectHandler(HttpMessageHandler innerHandler) : base(innerHandler)
     {
@@ -49,6 +54,13 @@ internal sealed class ProtectedRedirectHandler : DelegatingHandler
             }
 
             var status = (int)response.StatusCode;
+            var dropsBody = (status is 300 or 301 or 302 && request.Method == HttpMethod.Post) ||
+                (status == 303 && request.Method != HttpMethod.Get && request.Method != HttpMethod.Head);
+            if (dropsBody && BodyRequired(request))
+            {
+                return response;
+            }
+
             response.Dispose();
 
             if (!SameOrigin(request.RequestUri!, location))
@@ -65,8 +77,7 @@ internal sealed class ProtectedRedirectHandler : DelegatingHandler
             // their existing .NET behavior.
             request.Headers.Authorization = null;
             request.RequestUri = location;
-            if ((status is 300 or 301 or 302 && request.Method == HttpMethod.Post) ||
-                (status == 303 && request.Method != HttpMethod.Get && request.Method != HttpMethod.Head))
+            if (dropsBody)
             {
                 request.Method = HttpMethod.Get;
                 var oldContent = request.Content;
@@ -81,6 +92,29 @@ internal sealed class ProtectedRedirectHandler : DelegatingHandler
         }
 
         return response;
+    }
+
+    /// <summary>
+    /// Marks <paramref name="request"/> so that a redirect which would resend it as a GET without
+    /// its body is returned to the caller instead of followed. Redirects that keep the method and
+    /// body are still followed.
+    /// </summary>
+    internal static void RequireBodyOnRedirect(HttpRequestMessage request)
+    {
+#if NET5_0_OR_GREATER
+        request.Options.Set(BodyRequiredOption, true);
+#else
+        request.Properties[BodyRequiredKey] = true;
+#endif
+    }
+
+    private static bool BodyRequired(HttpRequestMessage request)
+    {
+#if NET5_0_OR_GREATER
+        return request.Options.TryGetValue(BodyRequiredOption, out var required) && required;
+#else
+        return request.Properties.TryGetValue(BodyRequiredKey, out var required) && required is true;
+#endif
     }
 
     private Task<HttpResponseMessage> SendNextAsync(HttpRequestMessage request, bool useAsync, CancellationToken cancellationToken)

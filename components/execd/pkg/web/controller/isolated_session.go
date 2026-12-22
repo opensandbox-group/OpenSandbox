@@ -451,8 +451,7 @@ func (c *IsolatedSessionController) GetRunLogs() {
 	}
 
 	c.ctx.Header("EXECD-ISOLATED-TAIL-CURSOR", strconv.FormatInt(lastCursor, 10))
-	c.ctx.Header("Content-Type", "text/plain; charset=utf-8")
-	c.ctx.String(http.StatusOK, "%s", output)
+	c.ctx.Data(http.StatusOK, "text/plain; charset=utf-8", output)
 }
 
 func (c *IsolatedSessionController) Delete() {
