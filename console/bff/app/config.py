@@ -64,6 +64,8 @@ class Settings(BaseSettings):
     bff_history_reconcile_interval_seconds: int = 600
     # Repository without a tag. Snapshot images are recorded as <registry>:<namespace>-<sandbox id>.
     bff_snapshot_image_registry: str = ""
+    # When false, persisted prometheusUrl must resolve to non-RFC1918 targets (BFF_PROMETHEUS_ALLOW_INTERNAL).
+    bff_prometheus_allow_internal: bool = True
     # Optional JSON file when history DB is disabled (Admin PATCH persistence)
     bff_platform_settings_path: str = ""
 

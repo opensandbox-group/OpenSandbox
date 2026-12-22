@@ -57,6 +57,21 @@ def _private_resolution_allowed(host: str, *, allow_internal: bool) -> bool:
     return _kubernetes_internal_hostname(host)
 
 
+def validate_http_https_base_url(raw: str, *, field_name: str = "URL") -> str:
+    """Normalize an http(s) service base URL (Grafana, etc.)."""
+    url = raw.strip().rstrip("/")
+    if not url:
+        raise ValueError(f"{field_name} must be non-empty when set")
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"{field_name} must use http or https")
+    if parsed.username or parsed.password:
+        raise ValueError(f"{field_name} must not embed credentials")
+    if not parsed.hostname:
+        raise ValueError(f"{field_name} must include a hostname")
+    return url
+
+
 def validate_prometheus_base_url(raw: str, *, allow_internal: bool = True) -> str:
     """Return normalized base URL or raise ValueError.
 
@@ -95,8 +110,8 @@ def validate_prometheus_base_url(raw: str, *, allow_internal: bool = True) -> st
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        return url
+    except socket.gaierror as exc:
+        raise ValueError(f"prometheusUrl hostname could not be resolved: {host}") from exc
 
     for info in infos:
         sockaddr = info[4]
