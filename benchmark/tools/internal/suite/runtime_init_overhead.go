@@ -74,10 +74,10 @@ type riSuiteComparison struct {
 }
 
 type riLatencyDeltaP50 struct {
-	OffMs    float64 `json:"off_ms"`
-	OnMs     float64 `json:"on_ms"`
-	DeltaMs  float64 `json:"delta_ms"`
-	DeltaPct float64 `json:"delta_pct,omitempty"`
+	OffMs    float64  `json:"off_ms"`
+	OnMs     float64  `json:"on_ms"`
+	DeltaMs  float64  `json:"delta_ms"`
+	DeltaPct *float64 `json:"delta_pct,omitempty"`
 }
 
 type riResolvedConfig struct {
@@ -113,7 +113,7 @@ func (s *RuntimeInitOverheadSuite) Run(ctx context.Context, rc RunContext) (*rep
 
 	resolvedCfg := resolveRuntimeInitReportConfig(s.Name(), rc, childNames, cooldown)
 	if resolvedCfg.EnvCount > 0 {
-		onHooks.DefaultCreateEnv = buildRIEnvs(resolvedCfg.EnvCount, resolvedCfg.EnvValBytes)
+		onHooks.DefaultCreateEnv = profile.BuildRuntimeInitEnvs(resolvedCfg.EnvCount, resolvedCfg.EnvValBytes)
 	}
 
 	client := NewBenchClient(rc.SDKConfig, WithClientHooks(baseHooks), WithClientLogger(log))
@@ -124,8 +124,11 @@ func (s *RuntimeInitOverheadSuite) Run(ctx context.Context, rc RunContext) (*rep
 	if templateID == "" {
 		return nil, nil, fmt.Errorf("runtime-init-overhead: resolved empty template ID")
 	}
+	// Pin all child cohorts to the same resolved template even outside worker.go.
+	baseHooks.TemplateID = templateID
+	onHooks.TemplateID = templateID
 
-	// Fail fast if the target SandboxPool does not declare a runtime-init action handler.
+	// Verify both that the SandboxPool declares runtime-init and that /internal/init actually bound env.
 	probeRes, probeErr := client.CreateSandbox(ctx, CreateOptions{
 		TemplateID:     templateID,
 		TimeoutSeconds: 120,
@@ -133,11 +136,16 @@ func (s *RuntimeInitOverheadSuite) Run(ctx context.Context, rc RunContext) (*rep
 		Env:            onHooks.DefaultCreateEnv,
 		SkipFirstExec:  true,
 	})
+	probeSandboxID := ""
 	if probeRes != nil && probeRes.SandboxID != "" {
-		client.BestEffortDelete(probeRes.SandboxID)
-		if err := waitForRIPoolDrain(ctx, log, baseHooks, "post-probe"); err != nil {
-			return nil, nil, err
-		}
+		probeSandboxID = probeRes.SandboxID
+		defer func() {
+			if probeSandboxID == "" {
+				return
+			}
+			client.BestEffortDelete(probeSandboxID)
+			_ = waitForRIPoolDrain(ctx, log, baseHooks, "post-probe")
+		}()
 	}
 	if probeErr != nil {
 		if strings.Contains(strings.ToLower(probeErr.Error()), "action handler") {
@@ -145,6 +153,41 @@ func (s *RuntimeInitOverheadSuite) Run(ctx context.Context, rc RunContext) (*rep
 		}
 		return nil, nil, fmt.Errorf("runtime-init-overhead capability probe failed: %w", probeErr)
 	}
+	if probeRes == nil || probeRes.SandboxID == "" {
+		return nil, nil, fmt.Errorf("runtime-init-overhead capability probe returned empty sandbox ID")
+	}
+	if probeRes.Execd == nil {
+		return nil, nil, fmt.Errorf("runtime-init-overhead capability probe failed: execd client unavailable for sandbox %s", probeRes.SandboxID)
+	}
+	probeExec, err := client.ExecCommandWithRetry(ctx, probeRes.Execd, `printf '%s\n%s\n' "${OPENSANDBOX_ID-}" "${RI_CHECK-}"`, 3, 250*time.Millisecond)
+	if err != nil {
+		return nil, nil, fmt.Errorf("runtime-init-overhead capability probe exec failed: %w", err)
+	}
+	if probeExec.ExitCode != 0 {
+		return nil, nil, fmt.Errorf("runtime-init-overhead capability probe exec exited %d: %s", probeExec.ExitCode, strings.TrimSpace(probeExec.Stderr))
+	}
+	probeLines := strings.Split(strings.ReplaceAll(probeExec.Stdout, "\r\n", "\n"), "\n")
+	gotID := strings.TrimSpace(probeLines[0])
+	if gotID != probeRes.SandboxID {
+		return nil, nil, fmt.Errorf("runtime-init-overhead capability probe failed: OPENSANDBOX_ID=%q != sandbox ID %q (server may ignore bootstrap.execd.runtime-init or pool handler may be neutralized)", gotID, probeRes.SandboxID)
+	}
+	if resolvedCfg.EnvCount > 0 {
+		gotCheck := ""
+		if len(probeLines) > 1 {
+			gotCheck = probeLines[1]
+		}
+		wantCheck := onHooks.DefaultCreateEnv["RI_CHECK"]
+		if gotCheck != wantCheck {
+			return nil, nil, fmt.Errorf("runtime-init-overhead capability probe failed: RI_CHECK length=%d != expected length=%d", len(gotCheck), len(wantCheck))
+		}
+	}
+	// Release the probe sandbox now and wait for its slot before starting the first OFF cohort.
+	client.BestEffortDelete(probeSandboxID)
+	if err := waitForRIPoolDrain(ctx, log, baseHooks, "post-probe"); err != nil {
+		probeSandboxID = ""
+		return nil, nil, err
+	}
+	probeSandboxID = ""
 
 	startedAt := time.Now().UTC()
 	var (
@@ -159,13 +202,42 @@ func (s *RuntimeInitOverheadSuite) Run(ctx context.Context, rc RunContext) (*rep
 		firstErr     error
 	)
 
+	buildResult := func(status string) *report.SuiteResult {
+		errsCopy := allErrors
+		if len(errsCopy) == 0 {
+			errsCopy = nil
+		}
+		return &report.SuiteResult{
+			Name:            s.Name(),
+			Status:          status,
+			StartedAt:       startedAt,
+			DurationSeconds: time.Since(startedAt).Seconds(),
+			TotalOps:        totalOps,
+			SucceededOps:    okOps,
+			FailedOps:       failedOps,
+			Errors:          errsCopy,
+			Extra: map[string]any{
+				"template_id": templateID,
+				"suites":      childNames,
+				"config":      resolvedCfg,
+				"comparisons": comparisons,
+				"cohorts":     cohorts,
+			},
+		}
+	}
+
 	for i, name := range childNames {
 		child := childSuites[i]
 
 		log.Info("runtime-init-overhead running OFF cohort", "suite", name)
 		offRes, offOps, offErr := child.Run(WithBenchHooks(ctx, baseHooks), rc)
 		if offErr != nil && offRes == nil {
-			return nil, allSamples, fmt.Errorf("runtime-init-overhead: %s (OFF): %w", name, offErr)
+			cohortFailed = true
+			allErrors["cohort:"+name+":off"]++
+			if firstErr == nil {
+				firstErr = fmt.Errorf("runtime-init-overhead: %s (OFF): %w", name, offErr)
+			}
+			return buildResult("failed"), allSamples, firstErr
 		}
 		if offErr != nil {
 			cohortFailed = true
@@ -182,16 +254,21 @@ func (s *RuntimeInitOverheadSuite) Run(ctx context.Context, rc RunContext) (*rep
 		totalOps, okOps, failedOps = accumulateRICounts(offRes, totalOps, okOps, failedOps, allErrors)
 
 		if err := waitForRIPoolDrain(ctx, log, baseHooks, name+":post-off"); err != nil {
-			return nil, allSamples, err
+			return buildResult("failed"), allSamples, err
 		}
 		if err := sleepWithContext(ctx, cooldown); err != nil {
-			return nil, allSamples, err
+			return buildResult("failed"), allSamples, err
 		}
 
 		log.Info("runtime-init-overhead running ON cohort", "suite", name)
 		onRes, onOps, onErr := child.Run(WithBenchHooks(ctx, onHooks), rc)
 		if onErr != nil && onRes == nil {
-			return nil, allSamples, fmt.Errorf("runtime-init-overhead: %s (ON): %w", name, onErr)
+			cohortFailed = true
+			allErrors["cohort:"+name+":on"]++
+			if firstErr == nil {
+				firstErr = fmt.Errorf("runtime-init-overhead: %s (ON): %w", name, onErr)
+			}
+			return buildResult("failed"), allSamples, firstErr
 		}
 		if onErr != nil {
 			cohortFailed = true
@@ -211,10 +288,10 @@ func (s *RuntimeInitOverheadSuite) Run(ctx context.Context, rc RunContext) (*rep
 
 		if i < len(childNames)-1 {
 			if err := waitForRIPoolDrain(ctx, log, baseHooks, name+":post-on"); err != nil {
-				return nil, allSamples, err
+				return buildResult("failed"), allSamples, err
 			}
 			if err := sleepWithContext(ctx, cooldown); err != nil {
-				return nil, allSamples, err
+				return buildResult("failed"), allSamples, err
 			}
 		}
 	}
@@ -223,27 +300,7 @@ func (s *RuntimeInitOverheadSuite) Run(ctx context.Context, rc RunContext) (*rep
 	if failedOps > 0 || totalOps == 0 || cohortFailed {
 		status = "failed"
 	}
-	if len(allErrors) == 0 {
-		allErrors = nil
-	}
-
-	return &report.SuiteResult{
-		Name:            s.Name(),
-		Status:          status,
-		StartedAt:       startedAt,
-		DurationSeconds: time.Since(startedAt).Seconds(),
-		TotalOps:        totalOps,
-		SucceededOps:    okOps,
-		FailedOps:       failedOps,
-		Errors:          allErrors,
-		Extra: map[string]any{
-			"template_id": templateID,
-			"suites":      childNames,
-			"config":      resolvedCfg,
-			"comparisons": comparisons,
-			"cohorts":     cohorts,
-		},
-	}, allSamples, firstErr
+	return buildResult(status), allSamples, firstErr
 }
 
 func resolveRuntimeInitSuiteConfig(prof *profile.BenchmarkProfile) ([]string, time.Duration) {
@@ -347,19 +404,6 @@ func waitForRIPoolDrain(ctx context.Context, log interface{ Warn(string, ...any)
 	return nil
 }
 
-func buildRIEnvs(count, valBytes int) map[string]string {
-	envs := make(map[string]string, count)
-	val := strings.Repeat("x", max(valBytes, 1))
-	for i := range count {
-		if i == 0 {
-			envs["RI_CHECK"] = val
-		} else {
-			envs[fmt.Sprintf("RI_ENV_%03d", i)] = val
-		}
-	}
-	return envs
-}
-
 func tagRISamples(ops []OperationSample, prefix string) []OperationSample {
 	out := make([]OperationSample, len(ops))
 	for i, op := range ops {
@@ -409,7 +453,8 @@ func compareRISuiteResults(name string, off, on *report.SuiteResult) riSuiteComp
 				DeltaMs: math.Round((onDist.P50Ms-offDist.P50Ms)*1000) / 1000,
 			}
 			if offDist.P50Ms > 0 {
-				d.DeltaPct = math.Round(((onDist.P50Ms-offDist.P50Ms)/offDist.P50Ms)*10000) / 100
+				v := math.Round(((onDist.P50Ms-offDist.P50Ms)/offDist.P50Ms)*10000) / 100
+				d.DeltaPct = &v
 			}
 			deltas[k] = d
 		}

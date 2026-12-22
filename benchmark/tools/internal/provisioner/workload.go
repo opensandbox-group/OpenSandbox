@@ -545,7 +545,12 @@ func (p *OverlayBDProvisioner) ensureResourceAwarePool(ctx context.Context, rc *
 		return fmt.Errorf("apply SandboxPool %s/%s: %w", resourceNS, defaultPoolName, err)
 	}
 
-	return p.waitForSandboxPoolReady(ctx, rc, resourceNS, prof.Stack.FastSandbox.Pool.MinFastlets, prof.Stack.FastSandbox.Pool.EgressEnabled)
+	var desiredGen int64
+	if appliedPool, err := res.Get(ctx, defaultPoolName, metav1.GetOptions{}); err == nil && appliedPool != nil {
+		desiredGen = appliedPool.GetGeneration()
+	}
+
+	return p.waitForSandboxPoolReady(ctx, rc, resourceNS, prof.Stack.FastSandbox.Pool.MinFastlets, prof.Stack.FastSandbox.Pool.EgressEnabled, desiredGen)
 }
 
 func (p *OverlayBDProvisioner) waitForSandboxPoolReady(
@@ -554,8 +559,39 @@ func (p *OverlayBDProvisioner) waitForSandboxPoolReady(
 	resourceNS string,
 	minFastlets int,
 	egressEnabled bool,
+	desiredGen int64,
 ) error {
-	return p.pollUntil(ctx, rc, p.readyTimeout(), fmt.Sprintf("%d Ready fastlet pods (egress=%v) in %q", minFastlets, egressEnabled, resourceNS), func(ctx context.Context) (bool, error) {
+	return p.pollUntil(ctx, rc, p.readyTimeout(), fmt.Sprintf("%d Ready fastlet pods (egress=%v, gen=%d) in %q", minFastlets, egressEnabled, desiredGen, resourceNS), func(ctx context.Context) (bool, error) {
+		curPool, err := rc.dyn.Resource(sandboxPoolGVR).Namespace(resourceNS).Get(ctx, defaultPoolName, metav1.GetOptions{})
+		if err != nil {
+			return false, fmt.Errorf("get SandboxPool %s/%s: %w", resourceNS, defaultPoolName, err)
+		}
+		if desiredGen > 0 {
+			if curPool.GetGeneration() < desiredGen {
+				return false, nil
+			}
+			if obsGen, ok, _ := unstructured.NestedInt64(curPool.Object, "status", "observedGeneration"); ok && obsGen < desiredGen {
+				return false, nil
+			}
+			if conds, ok, _ := unstructured.NestedSlice(curPool.Object, "status", "conditions"); ok {
+				for _, raw := range conds {
+					c, ok := raw.(map[string]any)
+					if !ok || c["type"] != "RuntimeReady" {
+						continue
+					}
+					if cGen, ok, _ := unstructured.NestedInt64(c, "observedGeneration"); ok && cGen < desiredGen {
+						return false, nil
+					}
+					if status, _ := c["status"].(string); !strings.EqualFold(status, "True") {
+						return false, nil
+					}
+				}
+			}
+		}
+		if phase, ok, _ := unstructured.NestedString(curPool.Object, "status", "upgrade", "phase"); ok && phase != "" && !strings.EqualFold(phase, "Completed") {
+			return false, nil
+		}
+
 		pods, err := rc.kube.CoreV1().Pods(resourceNS).List(ctx, metav1.ListOptions{
 			LabelSelector: fastletPodSelector,
 		})
@@ -564,12 +600,12 @@ func (p *OverlayBDProvisioner) waitForSandboxPoolReady(
 		}
 		readyFastlets := 0
 		for i := range pods.Items {
-			if isFastletReady(&pods.Items[i], egressEnabled) {
+			if pods.Items[i].DeletionTimestamp == nil && isFastletReady(&pods.Items[i], egressEnabled) {
 				readyFastlets++
 			}
 		}
 		if readyFastlets >= minFastlets {
-			rc.logger.Info("ResourceAware SandboxPool ready", "pool", defaultPoolName, "readyFastlets", readyFastlets, "egressEnabled", egressEnabled)
+			rc.logger.Info("ResourceAware SandboxPool ready", "pool", defaultPoolName, "readyFastlets", readyFastlets, "egressEnabled", egressEnabled, "generation", curPool.GetGeneration())
 			return true, nil
 		}
 		return false, nil

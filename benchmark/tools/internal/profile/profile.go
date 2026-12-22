@@ -16,6 +16,7 @@ package profile
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -206,6 +207,20 @@ var AllowedRuntimeInitChildSuites = []string{
 }
 
 const maxRuntimeInitEnvPayloadBytes = 64 * 1024
+
+// BuildRuntimeInitEnvs constructs deterministic synthetic environment variables for runtime-init benchmarking.
+func BuildRuntimeInitEnvs(count, valBytes int) map[string]string {
+	envs := make(map[string]string, count)
+	val := strings.Repeat("x", max(valBytes, 1))
+	for i := range count {
+		if i == 0 {
+			envs["RI_CHECK"] = val
+		} else {
+			envs[fmt.Sprintf("RI_ENV_%03d", i)] = val
+		}
+	}
+	return envs
+}
 
 // RuntimeInitOverheadSuiteSpec configures the opt-in runtime-init-overhead A/B suite.
 // It reuses existing suites (configured via their own profile sections), running each
@@ -1231,13 +1246,38 @@ func (p *BenchmarkProfile) Validate() error {
 		if ri.CooldownSeconds < 0 {
 			errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead.cooldownSeconds must be >= 0, got %d", ri.CooldownSeconds))
 		}
-		if ri.EnvCount > 0 && int64(ri.EnvCount)*int64(max(ri.EnvValBytes, 1)) > maxRuntimeInitEnvPayloadBytes {
-			errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead env payload (%d * %d bytes) exceeds %d byte cap", ri.EnvCount, max(ri.EnvValBytes, 1), maxRuntimeInitEnvPayloadBytes))
+		if ri.EnvCount > 0 {
+			valBytes := max(ri.EnvValBytes, 1)
+			// Short-circuit before allocating large maps when raw values already exceed the cap.
+			if int64(ri.EnvCount)*int64(valBytes) > maxRuntimeInitEnvPayloadBytes {
+				errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead env payload (%d * %d bytes) exceeds %d byte cap", ri.EnvCount, valBytes, maxRuntimeInitEnvPayloadBytes))
+			} else if encoded, err := json.Marshal(map[string]any{
+				"sandboxId":            "fsb-00000000-0000-0000-0000-000000000000",
+				"generation":           1,
+				"entrypointPolicy":     "keep",
+				"preserveRuntimeState": false,
+				"envs":                 BuildRuntimeInitEnvs(ri.EnvCount, ri.EnvValBytes),
+			}); err != nil {
+				errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead failed to serialize env payload: %w", err))
+			} else {
+				// Account for Python json.dumps default ", " / ": " spacing (server create_mapping.py).
+				estimated := len(encoded) + 8 + 2*ri.EnvCount
+				if estimated > maxRuntimeInitEnvPayloadBytes {
+					errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead serialized init input (~%d bytes) exceeds %d byte cap", estimated, maxRuntimeInitEnvPayloadBytes))
+				}
+			}
 		}
+		seenSuites := make(map[string]struct{}, len(ri.Suites))
 		for i, name := range ri.Suites {
 			if !slices.Contains(AllowedRuntimeInitChildSuites, name) {
 				errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead.suites[%d] %q is unsupported (allowed: %s)", i, name, strings.Join(AllowedRuntimeInitChildSuites, ", ")))
+				continue
 			}
+			if _, dup := seenSuites[name]; dup {
+				errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead.suites[%d] %q is duplicated", i, name))
+				continue
+			}
+			seenSuites[name] = struct{}{}
 		}
 	}
 
