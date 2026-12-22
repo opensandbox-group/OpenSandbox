@@ -19,6 +19,7 @@ import {
   PROTECTED_HEADER_NAMES,
   PROTECTED_HEADER_PREFIXES,
 } from "./redirectFetch.js";
+import {createRetryFetch, RetryPolicy, sdkTimeoutError} from "./retryPolicy.js";
 import {createWakeRetryFetch, type WakeRetryOptions} from "./wakeRetry.js";
 
 export type ConnectionProtocol = "http" | "https";
@@ -119,6 +120,13 @@ export interface ConnectionConfigOptions {
    * time bound (the attempt count still applies). Default: 60.
    */
   wakeOverallDeadlineSeconds?: number | null;
+  /**
+   * General request retry (OSEP-0017). Idempotent requests retry on
+   * transport failures and on 429/502/503; `POST`/`PATCH` retry only when
+   * the request provably never left this process. SSE streams and uploads
+   * are never retried. Pass `RetryPolicy.disabled()` to fail fast.
+   */
+  retryPolicy?: RetryPolicy;
 }
 
 function isNodeRuntime(): boolean {
@@ -323,7 +331,7 @@ function createTimedFetch(opts: {
         ? setTimeout(
             () =>
               ac.abort(
-                new Error(
+                sdkTimeoutError(
                   `[${label}] Request timed out (timeoutSeconds=${timeoutSeconds})`
                 )
               ),
@@ -412,6 +420,7 @@ export class ConnectionConfig {
   readonly disableMetrics: boolean;
   readonly enableTracing: boolean;
   readonly wakeRetry: WakeRetryOptions;
+  readonly retryPolicy: RetryPolicy;
   private _closeTransport: () => Promise<void>;
   private _closePromise: Promise<void> | null = null;
   private _transportInitialized = false;
@@ -467,6 +476,7 @@ export class ConnectionConfig {
         `wakeOverallDeadlineSeconds must be a positive number or null, got ${String(opts.wakeOverallDeadlineSeconds)}`
       );
     }
+    this.retryPolicy = opts.retryPolicy ?? new RetryPolicy();
     this.wakeRetry = {
       enabled: wakeEnabled,
       maxAttempts: wakeMaxAttempts,
@@ -553,7 +563,13 @@ export class ConnectionConfig {
     // Upload streams are not replayable and remain unwrapped.
     const wrapWake = (f: typeof fetch): typeof fetch =>
       this.wakeRetry.enabled ? createWakeRetryFetch({ baseFetch: f, wakeRetry: this.wakeRetry }) : f;
-    this._fetch = wrapWake(timedFetch);
+    // General retry sits outside the wake retry, so a marked wake 503 is
+    // handled by the wake layer and never counted against maxRetries.
+    this._fetch = createRetryFetch({
+      baseFetch: wrapWake(timedFetch),
+      policy: this.retryPolicy,
+      debug: this.debug,
+    });
     this._sseFetch = wrapWake(timedSseFetch);
     this._uploadFetch = createTimedFetch({
       baseFetch: baseUploadFetch,
@@ -650,6 +666,7 @@ export function cloneConnectionConfig(
     wakeRetryEnabled: config.wakeRetry.enabled,
     wakeMaxAttempts: config.wakeRetry.maxAttempts,
     wakeOverallDeadlineSeconds: config.wakeRetry.overallDeadlineSeconds,
+    retryPolicy: config.retryPolicy,
     ...overrides,
   });
 }

@@ -131,7 +131,7 @@ type ReplayableBody = Exclude<NonNullable<RequestInit["body"]>, ReadableStream>;
  *   marked 503 actually arrives, so no bytes are read for the common
    * first-attempt path.
  */
-type Replay =
+export type Replay =
   | { kind: "init"; body?: ReplayableBody }
   | {
       kind: "request";
@@ -148,7 +148,7 @@ type Replay =
  * Capture the replay plan for a request. Returns `null` when the request
  * cannot be replayed (streaming bodies, FormData).
  */
-async function captureReplay(
+export async function captureReplay(
   input: RequestInfo | URL,
   init?: RequestInit,
 ): Promise<Replay | null> {
@@ -189,7 +189,7 @@ function collectHeaders(headers: Headers): [string, string][] {
   return entries;
 }
 
-function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+export function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(signal.reason ?? new Error("Aborted"));
@@ -215,6 +215,49 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
  * and reset a fresh attempt budget on each wake retry without replaying earlier
  * redirect hops.
  */
+/** Re-send a request captured by {@link captureReplay}. */
+export async function dispatchReplay(
+  baseFetch: typeof fetch,
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+  replay: Replay,
+  signal: AbortSignal | undefined,
+): Promise<Response> {
+  if (replay.kind === "request") {
+    replay.bufferedBody ??= await replay.clone.arrayBuffer();
+    const retryInit: RequestInit = {
+      method: replay.requestInit.method,
+      headers: replay.requestInit.headers,
+      body: replay.bufferedBody,
+      signal,
+    };
+    // Preserve the Request-level options the caller set on the original
+    // input (the rebuilt Request would otherwise default them).
+    if (typeof Request !== "undefined" && input instanceof Request) {
+      retryInit.credentials = input.credentials;
+      retryInit.mode = input.mode;
+      retryInit.redirect = input.redirect;
+      retryInit.referrer = input.referrer;
+      retryInit.referrerPolicy = input.referrerPolicy;
+      retryInit.integrity = input.integrity;
+      retryInit.cache = input.cache;
+      retryInit.keepalive = input.keepalive;
+    }
+    const retryRequest = new Request(replay.requestInit.url, retryInit);
+    const outerInit: RequestInit = { ...init, signal };
+    delete outerInit.body;
+    return baseFetch(retryRequest, outerInit);
+  }
+  return baseFetch(input, { ...init, signal, body: replay.body });
+}
+
+/** Free a request clone that was never needed. */
+export function releaseReplay(replay: Replay): void {
+  if (replay.kind === "request" && replay.bufferedBody === undefined && !replay.clone.bodyUsed) {
+    void replay.clone.body?.cancel().catch(() => undefined);
+  }
+}
+
 export interface WakeRetryBudgetHooks {
   pause(): void;
   resume(): void;
@@ -273,51 +316,14 @@ export function createWakeRetryFetch(opts: {
     let wakeAttemptsUsed = 0;
     let firstAttempt = true;
 
-    const materializeBody = async (r: Extract<Replay, { kind: "request" }>): Promise<ArrayBuffer> => {
-      r.bufferedBody ??= await r.clone.arrayBuffer();
-      return r.bufferedBody;
-    };
-
-    const dispatchRetry = async (): Promise<Response> => {
-      if (replay.kind === "request") {
-        const retryInit: RequestInit = {
-          method: replay.requestInit.method,
-          headers: replay.requestInit.headers,
-          body: await materializeBody(replay),
-          signal,
-        };
-        // Preserve the Request-level options the caller set on the original
-        // input (the rebuilt Request would otherwise default them).
-        if (typeof Request !== "undefined" && input instanceof Request) {
-          retryInit.credentials = input.credentials;
-          retryInit.mode = input.mode;
-          retryInit.redirect = input.redirect;
-          retryInit.referrer = input.referrer;
-          retryInit.referrerPolicy = input.referrerPolicy;
-          retryInit.integrity = input.integrity;
-          retryInit.cache = input.cache;
-          retryInit.keepalive = input.keepalive;
-        }
-        const retryRequest = new Request(replay.requestInit.url, retryInit);
-        const outerInit: RequestInit = { ...init, signal };
-        delete outerInit.body;
-        return baseFetch(retryRequest, outerInit);
-      }
-      return baseFetch(input, { ...init, signal, body: replay.body });
-    };
-
-    const releaseUnusedClone = (): void => {
-      if (replay.kind === "request" && replay.bufferedBody === undefined && !replay.clone.bodyUsed) {
-        void replay.clone.body?.cancel().catch(() => undefined);
-      }
-    };
-
     try {
       while (true) {
-        const res = firstAttempt ? await baseFetch(input, init) : await dispatchRetry();
+        const res = firstAttempt
+          ? await baseFetch(input, init)
+          : await dispatchReplay(baseFetch, input, init, replay, signal);
         firstAttempt = false;
         if (!isWakeTimeoutResponse(res)) {
-          releaseUnusedClone();
+          releaseReplay(replay);
           return res;
         }
 
@@ -351,7 +357,7 @@ export function createWakeRetryFetch(opts: {
         budgetHooks?.resume();
       }
     } finally {
-      releaseUnusedClone();
+      releaseReplay(replay);
     }
   };
 }
