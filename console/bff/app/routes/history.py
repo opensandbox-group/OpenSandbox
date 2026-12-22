@@ -24,6 +24,7 @@ from app.config import get_settings
 from app.deps import get_session_payload, require_admin_session, require_tenant_session
 from app.history import reconcile, store
 from app.history.recommendation_jobs import execute_recommendation_run
+from app.query_params import parse_query_int
 from app.resource_recommendation import RecommendationError, compute_resource_recommendations, window_to_period
 
 router = APIRouter(prefix="/history", tags=["history"])
@@ -46,8 +47,9 @@ async def list_sandbox_history(
     payload: dict = Depends(get_session_payload),
 ) -> dict[str, Any]:
     _history_disabled()
-    page = max(1, int(request.query_params.get("page", 1) or 1))
-    page_size = min(200, max(1, int(request.query_params.get("pageSize", 20) or 20)))
+    page = parse_query_int(request.query_params.get("page"), field="page", default=1, minimum=1, maximum=10_000)
+    raw_page_size = request.query_params.get("pageSize") or request.query_params.get("page_size")
+    page_size = parse_query_int(raw_page_size, field="pageSize", default=20, minimum=1, maximum=200)
     include_active = request.query_params.get("includeActive", "true").lower() != "false"
     settings = get_settings()
 
@@ -521,8 +523,9 @@ async def list_resource_recommendation_runs(
     _history_disabled()
     settings = get_settings()
     tenant_filter = _recommendation_tenant_scope(request, payload)
-    page = max(1, int(request.query_params.get("page", 1) or 1))
-    page_size = min(100, max(1, int(request.query_params.get("pageSize", 20) or 20)))
+    page = parse_query_int(request.query_params.get("page"), field="page", default=1, minimum=1, maximum=10_000)
+    raw_page_size = request.query_params.get("pageSize") or request.query_params.get("page_size")
+    page_size = parse_query_int(raw_page_size, field="pageSize", default=20, minimum=1, maximum=100)
     return await asyncio.to_thread(
         store.list_recommendation_runs,
         settings,

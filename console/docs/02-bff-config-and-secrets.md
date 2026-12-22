@@ -10,7 +10,6 @@
 | `BFF_ADMIN_TOKEN` | yes | Admin login password; **never** in frontend build |
 | `BFF_COOKIE_SECURE` | no | Set `true` behind HTTPS |
 | `BFF_CORS_ORIGINS` | no | Comma-separated SPA origins; `*` dev only |
-| `BFF_AGGREGATE_CACHE_SECONDS` | no | Admin list cache; default `0` |
 | `BFF_HTTP_TIMEOUT_SECONDS` | no | Upstream timeout; default `30` |
 | `BFF_EXECD_PROTOCOL` | no | Scheme for execd endpoints that omit one. Empty follows `LIFECYCLE_API_BASE` (`http` or `https`) |
 | `BFF_SHELL_ENDPOINT_MODE` | no | `server` (default) dials `{LIFECYCLE_API_BASE}/sandboxes/{id}/proxy/44772`. `gateway` dials the public ingress endpoint from `GET /endpoints/44772` |
@@ -43,6 +42,7 @@ In-cluster BFF needs [console-bff-rbac.example.yaml](../k8s/console-bff-rbac.exa
 | `BFF_HISTORY_RECONCILE_ON_READ` | `false` | When `true`, history API reads scan Lifecycle before responding. Leave `false`; the poller does the scan |
 | `BFF_HISTORY_RECONCILE_INTERVAL_SECONDS` | `600` | How often the BFF reconciles every tenant. `0` disables the poller. A past `expires_at` is the close time |
 | `BFF_SNAPSHOT_IMAGE_REGISTRY` | empty | Snapshot repository without a tag. The console records `<registry>:<namespace>-<sandbox id>` in `console_sandbox_snapshots` |
+| `BFF_PROMETHEUS_ALLOW_INTERNAL` | `true` | When `false`, persisted `prometheusUrl` must not target RFC1918 addresses (in-cluster Prometheus needs `true`) |
 
 ### Optional: sandbox image build context (PostgreSQL + OSS)
 

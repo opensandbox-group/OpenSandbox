@@ -19,7 +19,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 
 from app.config import get_settings
-from app.deps import get_session_payload
+from app.deps import get_session_payload, require_admin_session
 from app.image_catalog import ImageCatalogError, actor_label, create_image, delete_image, list_images, update_image
 from app.image_preheat import ImagePreheatError, ImagePreheatService
 
@@ -54,6 +54,7 @@ async def get_catalog(payload: dict = Depends(get_session_payload)) -> dict[str,
 
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def post_catalog(body: dict[str, Any], payload: dict = Depends(get_session_payload)) -> dict[str, Any]:
+    require_admin_session(payload)
     try:
         return create_image(body, actor_label(payload))
     except ImageCatalogError as exc:
@@ -66,6 +67,7 @@ async def patch_catalog(
     body: dict[str, Any],
     payload: dict = Depends(get_session_payload),
 ) -> dict[str, Any]:
+    require_admin_session(payload)
     try:
         return update_image(image_id, body, actor_label(payload))
     except ImageCatalogError as exc:
@@ -74,7 +76,7 @@ async def patch_catalog(
 
 @router.delete("/{image_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_catalog(image_id: str, payload: dict = Depends(get_session_payload)) -> Response:
-    del payload
+    require_admin_session(payload)
     try:
         delete_image(image_id)
     except ImageCatalogError as exc:
