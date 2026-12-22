@@ -479,7 +479,7 @@ func TestAddResolvedDomain_BoundsTrackingAndRequiresSuccessfulWrite(t *testing.T
 	require.NoError(t, manager.AddResolvedDomain(ctx, "new.example.com", ips))
 	require.Len(t, manager.domains, maxResolvedDomains)
 	for index := 0; index < maxDomainAddresses+1; index++ {
-		ips = append(ips, ResolvedIP{Addr: netip.AddrFrom4([4]byte{198, 51, 100, byte(index)}), TTL: time.Minute})
+		ips = append(ips, ResolvedIP{Addr: netip.AddrFrom4([4]byte{198, 51, byte(index >> 8), byte(index)}), TTL: time.Minute})
 	}
 	before = writes
 	require.Error(t, manager.AddResolvedDomain(ctx, "new.example.com", ips))
@@ -513,7 +513,7 @@ func TestAddResolvedDomain_RejectsOverflowAcrossAnswersBeforeWrite(t *testing.T)
 	manager.tracker.now = func() time.Time { return now }
 	previous := make([]ResolvedIP, maxDomainAddresses)
 	for i := range previous {
-		previous[i] = ResolvedIP{Addr: netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)}), TTL: time.Minute}
+		previous[i] = ResolvedIP{Addr: netip.AddrFrom4([4]byte{192, 0, byte((i + 1) >> 8), byte(i + 1)}), TTL: time.Minute}
 	}
 	require.NoError(t, manager.AddResolvedDomain(ctx, "example.com", previous))
 	written := writes
@@ -615,7 +615,9 @@ func TestDomainRefresh_SkipsFreshLeasesAndBacksOffFailures(t *testing.T) {
 
 	// Little lease left: the retry delay must be clamped so one retry stays
 	// possible before the earliest lease expires (less one lookup timeout).
+	// Keep the domain recently queried so idle-expiry does not skip it here.
 	now = now.Add(ClampTTL(ips[0].TTL) - 30*time.Second)
+	manager.domains["example.com"].lastQueried = now
 	manager.refreshDomains(ctx, func(context.Context, string) ([]ResolvedIP, error) {
 		lookups++
 		return nil, fmt.Errorf("upstream unavailable")
@@ -624,6 +626,95 @@ func TestDomainRefresh_SkipsFreshLeasesAndBacksOffFailures(t *testing.T) {
 	entry = manager.domains["example.com"]
 	require.Equal(t, 1, entry.failures)
 	require.Equal(t, now.Add(25*time.Second), entry.retryAt, "retry must stay possible before the lease lapses")
+}
+
+func TestDomainRefresh_StopsRefreshingIdleDomainsAndPrunesAfterExpiry(t *testing.T) {
+	manager := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, nil })
+	allowed, err := policy.ParsePolicy(`{"egress":[{"action":"allow","target":"*.example.com"}]}`)
+	require.NoError(t, err)
+	ctx := context.Background()
+	require.NoError(t, manager.ApplyStatic(ctx, allowed))
+	now := time.Unix(1_000, 0)
+	manager.tracker.now = func() time.Time { return now }
+
+	ips := []ResolvedIP{{Addr: netip.MustParseAddr("192.0.2.1"), TTL: 5 * time.Minute}}
+	require.NoError(t, manager.AddResolvedDomain(ctx, "idle.example.com", ips))
+
+	// Past idle window, lease still live: stop refreshing, keep live grant tracked.
+	now = now.Add(domainIdleRefreshTTL + time.Second)
+	lookups := 0
+	manager.domains["idle.example.com"].addresses[ips[0].Addr] = domainLease{
+		dnsUntil:  now.Add(10 * time.Second),
+		renewable: true,
+	}
+	manager.refreshDomains(ctx, func(context.Context, string) ([]ResolvedIP, error) {
+		lookups++
+		return ips, nil
+	})
+	require.Zero(t, lookups, "idle domain must not be revalidated in background")
+	require.Contains(t, manager.domains, "idle.example.com", "live lease must remain tracked until expiry")
+
+	// Once remaining lease expires, idle domain is pruned immediately.
+	now = now.Add(11 * time.Second)
+	manager.refreshDomains(ctx, func(context.Context, string) ([]ResolvedIP, error) {
+		lookups++
+		return ips, nil
+	})
+	require.Zero(t, lookups)
+	require.NotContains(t, manager.domains, "idle.example.com", "expired idle domain must be pruned")
+}
+
+func TestDomainRefresh_KeepsActiveTCPAndQueriedDomainsPastIdleWindow(t *testing.T) {
+	manager := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, nil })
+	allowed, err := policy.ParsePolicy(`{"egress":[{"action":"allow","target":"*.example.com"}]}`)
+	require.NoError(t, err)
+	ctx := context.Background()
+	require.NoError(t, manager.ApplyStatic(ctx, allowed))
+	now := time.Unix(1_000, 0)
+	manager.tracker.now = func() time.Time { return now }
+
+	tcpAddr := netip.MustParseAddr("192.0.2.10")
+	queriedAddr := netip.MustParseAddr("192.0.2.11")
+	require.NoError(t, manager.AddResolvedDomain(ctx, "tcp.example.com", []ResolvedIP{{Addr: tcpAddr, TTL: time.Minute}}))
+	require.NoError(t, manager.AddResolvedDomain(ctx, "queried.example.com", []ResolvedIP{{Addr: queriedAddr, TTL: time.Minute}}))
+
+	now = now.Add(domainIdleRefreshTTL + time.Second)
+	// A foreground query keeps queried.example.com refreshing once near expiry.
+	require.NoError(t, manager.AddResolvedDomain(ctx, "queried.example.com", []ResolvedIP{{Addr: queriedAddr, TTL: time.Minute}}))
+	now = now.Add(domainRefreshLead)
+	// Active TCP lease keeps tcp.example.com refreshing even without a recent query.
+	tcpEntry := manager.domains["tcp.example.com"]
+	tcpEntry.addresses[tcpAddr] = domainLease{
+		dnsUntil:  now.Add(10 * time.Second),
+		tcpUntil:  now.Add(10 * time.Second),
+		renewable: true,
+	}
+
+	var refreshed []string
+	var mu sync.Mutex
+	manager.refreshDomains(ctx, func(_ context.Context, domain string) ([]ResolvedIP, error) {
+		mu.Lock()
+		refreshed = append(refreshed, domain)
+		mu.Unlock()
+		return nil, nil
+	})
+	require.ElementsMatch(t, []string{"tcp.example.com", "queried.example.com"}, refreshed)
+}
+
+func TestAddResolvedDomain_AllowsRotatingCDNAddressesPastOldLimit(t *testing.T) {
+	manager := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, nil })
+	allowed, err := policy.ParsePolicy(`{"egress":[{"action":"allow","target":"cdn.example.com"}]}`)
+	require.NoError(t, err)
+	ctx := context.Background()
+	require.NoError(t, manager.ApplyStatic(ctx, allowed))
+	now := time.Unix(1_000, 0)
+	manager.tracker.now = func() time.Time { return now }
+
+	for i := range 128 {
+		addr := netip.AddrFrom4([4]byte{198, 51, 100, byte(i + 1)})
+		require.NoError(t, manager.AddResolvedDomain(ctx, "cdn.example.com", []ResolvedIP{{Addr: addr, TTL: time.Minute}}))
+	}
+	require.Len(t, manager.domains["cdn.example.com"].addresses, 128)
 }
 
 func TestApplyStatic_NormalizesOverlappingAllow(t *testing.T) {

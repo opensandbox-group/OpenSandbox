@@ -30,8 +30,8 @@ import (
 )
 
 const (
-	maxResolvedDomains    = 128
-	maxDomainAddresses    = 64
+	maxResolvedDomains    = 1024
+	maxDomainAddresses    = 256
 	domainRefreshWorkers  = 4
 	domainRefreshInterval = 30 * time.Second
 	domainLookupTimeout   = 5 * time.Second
@@ -44,6 +44,11 @@ const (
 	// number of leases about to expire instead of the number of tracked
 	// domains (issue #1805).
 	domainRefreshLead = 2 * domainRefreshInterval
+	// domainIdleRefreshTTL stops background DNS revalidation for domains that
+	// have had neither a foreground query nor active/grace TCP traffic within
+	// this window, allowing their kernel leases to expire and free slots
+	// without evicting live grants (issue #4062).
+	domainIdleRefreshTTL = 10 * time.Minute
 	// domainBackoffMax caps the exponential retry delay for a domain whose
 	// revalidation keeps failing; domainBackoffMaxStep bounds the shift so
 	// the delay calculation cannot overflow.
@@ -53,6 +58,7 @@ const (
 
 type resolvedDomain struct {
 	addresses   map[netip.Addr]domainLease
+	lastQueried time.Time
 	lastAttempt time.Time
 	failures    int
 	retryAt     time.Time
@@ -113,7 +119,10 @@ func (m *Manager) AddResolvedDomain(ctx context.Context, domain string, ips []Re
 	if len(deadlines) > maxDomainAddresses {
 		return fmt.Errorf("too many DNS addresses to track for %q (limit %d)", domain, maxDomainAddresses)
 	}
-	entry := &resolvedDomain{addresses: make(map[netip.Addr]domainLease, len(deadlines))}
+	entry := &resolvedDomain{
+		addresses:   make(map[netip.Addr]domainLease, len(deadlines)),
+		lastQueried: now,
+	}
 	for addr, expiry := range deadlines {
 		entry.addresses[addr] = domainLease{dnsUntil: expiry, renewable: true}
 	}
@@ -146,14 +155,7 @@ func (m *Manager) AddResolvedDomain(ctx context.Context, domain string, ips []Re
 		}
 	} else if len(m.domains) >= maxResolvedDomains {
 		for candidate, tracked := range m.domains {
-			live := false
-			for address, lease := range tracked.addresses {
-				if m.holdsDomainCapacity(address, lease, now) {
-					live = true
-					break
-				}
-			}
-			if !live {
+			if !m.domainHoldsCapacity(tracked, now) {
 				victim = candidate
 				break
 			}
@@ -177,6 +179,28 @@ func (m *Manager) AddResolvedDomain(ctx context.Context, domain string, ips []Re
 // poll, but cannot revive an unrelated expired owner of the shared IP.
 func (m *Manager) holdsDomainCapacity(addr netip.Addr, lease domainLease, now time.Time) bool {
 	return lease.deadline().After(now) || m.tracker.previouslyCredited(addr, lease.tcpUntil)
+}
+
+func (m *Manager) domainHoldsCapacity(entry *resolvedDomain, now time.Time) bool {
+	for address, lease := range entry.addresses {
+		if m.holdsDomainCapacity(address, lease, now) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) domainHasActiveTCP(entry *resolvedDomain, now time.Time) bool {
+	for address, lease := range entry.addresses {
+		if lease.tcpUntil.After(now) || m.tracker.previouslyCredited(address, lease.tcpUntil) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) isDomainIdle(entry *resolvedDomain, now time.Time) bool {
+	return now.Sub(entry.lastQueried) > domainIdleRefreshTTL && !m.domainHasActiveTCP(entry, now)
 }
 
 func (m *Manager) StartDomainRefresh(ctx context.Context, lookup func(context.Context, string) ([]ResolvedIP, error)) {
@@ -227,6 +251,12 @@ func (m *Manager) refreshDomains(ctx context.Context, lookup func(context.Contex
 	due := now.Add(domainRefreshLead)
 	candidates := make([]candidate, 0, len(m.domains))
 	for domain, entry := range m.domains {
+		if m.isDomainIdle(entry, now) {
+			if !m.domainHoldsCapacity(entry, now) {
+				delete(m.domains, domain)
+			}
+			continue
+		}
 		// Only query domains whose earliest observed-address lease expires
 		// within the lead window (or has already lapsed), unless a previous
 		// failure put the domain on backoff.
