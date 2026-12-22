@@ -58,7 +58,7 @@ from opensandbox_server.services.lifecycle_history import (
     schedule_lifecycle_history_create,
     schedule_lifecycle_history_delete,
     schedule_lifecycle_history_metadata,
-    schedule_lifecycle_history_renew,
+    record_lifecycle_history_renew,
 )
 from opensandbox_server.services.snapshot_restore import (
     resolve_sandbox_image_from_request,
@@ -368,7 +368,6 @@ def resume_sandbox(
 def renew_sandbox_expiration(
     sandbox_id: str,
     request: RenewSandboxExpirationRequest,
-    background_tasks: BackgroundTasks,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
 ) -> RenewSandboxExpirationResponse:
     """
@@ -379,7 +378,9 @@ def renew_sandbox_expiration(
     The creation-time limit server.max_sandbox_timeout_seconds does not apply.
     """
     result = sandbox_service.renew_expiration(sandbox_id, request)
-    schedule_lifecycle_history_renew(background_tasks, sandbox_id, result.expires_at)
+    # Written before responding, so renewals a client makes one after another
+    # are recorded in that order.
+    record_lifecycle_history_renew(sandbox_id, result.expires_at)
     return result
 
 

@@ -217,3 +217,33 @@ def test_renew_expiration_records_new_deadline_in_lifecycle_history(
 
     assert response.status_code == 200
     assert written == [("sbx-001", target)]
+
+
+def test_renew_expiration_writes_history_before_responding(monkeypatch) -> None:
+    """Renewals a client makes one after another must be recorded in that order."""
+    from opensandbox_server.api.schema import RenewSandboxExpirationRequest
+    from opensandbox_server.services import lifecycle_history as history_module
+
+    target = datetime.now(timezone.utc) + timedelta(hours=3)
+    written: list[tuple[str, datetime]] = []
+
+    class StubService:
+        @staticmethod
+        def renew_expiration(sandbox_id: str, request) -> RenewSandboxExpirationResponse:
+            return RenewSandboxExpirationResponse(expiresAt=target)
+
+    class Repo:
+        def update_expiration(self, sandbox_id: str, expires_at: datetime) -> None:
+            written.append((sandbox_id, expires_at))
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(history_module, "lifecycle_history_enabled", lambda: True)
+    monkeypatch.setattr(history_module, "get_lifecycle_history_repository", lambda: Repo())
+
+    lifecycle.renew_sandbox_expiration(
+        "sbx-001",
+        RenewSandboxExpirationRequest(expiresAt=target),
+        x_request_id=None,
+    )
+
+    assert written == [("sbx-001", target)]

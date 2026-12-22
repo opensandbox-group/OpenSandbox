@@ -318,6 +318,22 @@ def test_update_expiration_before_create_lands_is_kept(postgresql_dsn: str) -> N
         row = _fetch_row(postgresql_dsn, "sbx-early")
         assert row["expires_at"] == renewed
         assert row["ended_at"] is None
+
+        # The create write lands afterwards with the create-time deadline.
+        created = datetime(2026, 4, 1, 10, 0, 0, tzinfo=timezone.utc)
+        repo.upsert_created(
+            sandbox_id="sbx-early",
+            tenant_name="t1",
+            namespace="ns1",
+            state="Running",
+            image_uri="img:1",
+            lifecycle_created_at=created,
+            expires_at=datetime(2026, 4, 1, 11, 0, 0, tzinfo=timezone.utc),
+        )
+        row = _fetch_row(postgresql_dsn, "sbx-early")
+        assert row["expires_at"] == renewed
+        assert row["lifecycle_created_at"] == created
+        assert row["image_uri"] == "img:1"
     finally:
         repo.close()
 

@@ -369,23 +369,8 @@ def schedule_lifecycle_history_delete(
         )
 
 
-def schedule_lifecycle_history_renew(
-    background_tasks: BackgroundTasks,
-    sandbox_id: str,
-    expires_at: datetime,
-) -> None:
-    """After a renew through the lifecycle route (OSEP-0029 R10)."""
-    if not lifecycle_history_enabled():
-        return
-    background_tasks.add_task(
-        _record_expiration,
-        sandbox_id=sandbox_id,
-        expires_at=_ensure_utc(expires_at),
-    )
-
-
 def record_lifecycle_history_renew(sandbox_id: str, expires_at: datetime) -> None:
-    """Renewals that bypass the lifecycle route, such as renew-intent (OSEP-0029 R10)."""
+    """Record a renewed deadline (OSEP-0029 R10), synchronously so renewals stay in order."""
     if not lifecycle_history_enabled():
         return
     _record_expiration(sandbox_id=sandbox_id, expires_at=_ensure_utc(expires_at))
