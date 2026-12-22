@@ -9,3 +9,4 @@ kubernetes>=31.0.0
 oss2>=2.18.0
 psycopg[binary]>=3.2.0
 psycopg-pool>=3.2.0
+pytest-asyncio>=0.24.0
