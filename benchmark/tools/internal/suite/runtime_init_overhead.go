@@ -86,6 +86,17 @@ type riLatencyDeltaP50 struct {
 	DeltaPct float64 `json:"delta_pct,omitempty"`
 }
 
+type riResolvedConfig struct {
+	ExtensionKey    string         `json:"extension_key"`
+	ExtensionValue  string         `json:"extension_value"`
+	EnvCount        int            `json:"env_count"`
+	EnvValBytes     int            `json:"env_val_bytes"`
+	CooldownSeconds int            `json:"cooldown_seconds"`
+	WarmupRuns      int            `json:"warmup_runs"`
+	TraceSamplerArg *float64       `json:"trace_sampler_arg,omitempty"`
+	ChildSpecs      map[string]any `json:"child_specs,omitempty"`
+}
+
 func (s *RuntimeInitOverheadSuite) Run(ctx context.Context, rc RunContext) (*report.SuiteResult, []OperationSample, error) {
 	log := loggerFromRunContext(rc)
 	baseHooks := resolveHooks(ctx, s.cfg)
@@ -95,14 +106,12 @@ func (s *RuntimeInitOverheadSuite) Run(ctx context.Context, rc RunContext) (*rep
 
 	onHooks := baseHooks
 	onHooks.DefaultCreateExtensions = map[string]string{runtimeInitExtensionKey: runtimeInitExtensionVal}
-	if rc.Profile != nil && rc.Profile.Suites.RuntimeInitOverhead != nil {
-		spec := rc.Profile.Suites.RuntimeInitOverhead
-		if spec.EnvCount > 0 {
-			onHooks.DefaultCreateEnv = buildRIEnvs(spec.EnvCount, spec.EnvValBytes)
-		}
+	childNames, cooldown := resolveRuntimeInitSuiteConfig(rc.Profile)
+	resolvedCfg := resolveRuntimeInitReportConfig(s.Name(), rc, childNames, cooldown)
+	if resolvedCfg.EnvCount > 0 {
+		onHooks.DefaultCreateEnv = buildRIEnvs(resolvedCfg.EnvCount, resolvedCfg.EnvValBytes)
 	}
 
-	childNames, cooldown := resolveRuntimeInitSuiteConfig(rc.Profile)
 	client := NewBenchClient(rc.SDKConfig, WithClientHooks(baseHooks), WithClientLogger(log))
 	templateID, err := client.ResolveTemplateID(ctx, rc.Profile)
 	if err != nil {
@@ -193,6 +202,7 @@ func (s *RuntimeInitOverheadSuite) Run(ctx context.Context, rc RunContext) (*rep
 		Extra: map[string]any{
 			"template_id": templateID,
 			"suites":      childNames,
+			"config":      resolvedCfg,
 			"comparisons": comparisons,
 			"cohorts":     cohorts,
 		},
@@ -212,6 +222,53 @@ func resolveRuntimeInitSuiteConfig(prof *profile.BenchmarkProfile) ([]string, ti
 		}
 	}
 	return suites, cooldown
+}
+
+func resolveRuntimeInitReportConfig(suiteName string, rc RunContext, childNames []string, cooldown time.Duration) riResolvedConfig {
+	cfg := riResolvedConfig{
+		ExtensionKey:    runtimeInitExtensionKey,
+		ExtensionValue:  runtimeInitExtensionVal,
+		CooldownSeconds: int(cooldown / time.Second),
+		WarmupRuns:      rc.WarmupRuns,
+	}
+	if rc.Profile == nil {
+		return cfg
+	}
+	sampler := rc.Profile.EffectiveSamplerArg(suiteName)
+	cfg.TraceSamplerArg = &sampler
+	if spec := rc.Profile.Suites.RuntimeInitOverhead; spec != nil && spec.EnvCount > 0 {
+		cfg.EnvCount = spec.EnvCount
+		cfg.EnvValBytes = max(spec.EnvValBytes, 1)
+	}
+	childSpecs := make(map[string]any, len(childNames))
+	for _, name := range childNames {
+		switch name {
+		case "schedule-burst":
+			if rc.Profile.Suites.ScheduleBurst != nil {
+				childSpecs[name] = rc.Profile.Suites.ScheduleBurst
+			}
+		case "steady-churn":
+			if rc.Profile.Suites.SteadyChurn != nil {
+				childSpecs[name] = rc.Profile.Suites.SteadyChurn
+			}
+		case "pause-resume":
+			if rc.Profile.Suites.PauseResume != nil {
+				childSpecs[name] = rc.Profile.Suites.PauseResume
+			}
+		case "full-snapshot":
+			if rc.Profile.Suites.FullSnapshot != nil {
+				childSpecs[name] = rc.Profile.Suites.FullSnapshot
+			}
+		case "rootfs-only-restore":
+			if rc.Profile.Suites.RootfsOnlyRestore != nil {
+				childSpecs[name] = rc.Profile.Suites.RootfsOnlyRestore
+			}
+		}
+	}
+	if len(childSpecs) > 0 {
+		cfg.ChildSpecs = childSpecs
+	}
+	return cfg
 }
 
 func buildRuntimeInitChildSuite(name string, hooks BenchHooks) (Suite, error) {
