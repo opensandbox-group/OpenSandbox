@@ -2432,6 +2432,21 @@ class TestDeleteSandbox:
             uid=None,
         )
 
+    def test_delete_sandbox_retries_transient_pvc_list_error(self, k8s_service, monkeypatch):
+        monkeypatch.setattr(kubernetes_service_module, "_PVC_CLEANUP_RETRY_DELAYS_SECONDS", (0, 0))
+        k8s_service.workload_provider.delete_workload.side_effect = Exception("Sandbox not found")
+        k8s_service.k8s_client.list_pvcs.side_effect = [
+            ApiException(status=503),
+            [_managed_pvc("orphan-pvc", "uid-orphan")],
+        ]
+
+        with pytest.raises(HTTPException):
+            k8s_service.delete_sandbox("ghost-id")
+
+        k8s_service.k8s_client.delete_pvc.assert_called_once_with(
+            k8s_service.namespace, "orphan-pvc", uid="uid-orphan"
+        )
+
     def test_delete_sandbox_pvc_cleanup_is_best_effort(self, k8s_service, mock_workload):
         # list_pvcs failure (e.g. 403) must not break sandbox deletion.
         k8s_service.workload_provider.get_workload.return_value = mock_workload
@@ -2531,6 +2546,15 @@ class TestDeleteSandboxPvcInventory:
         self._delete(k8s_service, '[{"name":"a","uid":"uid-a"},{"name":"b","uid":"uid-b"}]')
 
         assert k8s_service.k8s_client.delete_pvc.call_count == 2
+
+    def test_persistent_read_errors_stop_after_bounded_retries(self, k8s_service, monkeypatch):
+        monkeypatch.setattr(kubernetes_service_module, "_PVC_CLEANUP_RETRY_DELAYS_SECONDS", (0, 0))
+        k8s_service.k8s_client.get_pvc.side_effect = ApiException(status=503)
+
+        self._delete(k8s_service, '[{"name":"a","uid":"uid-a"}]')
+
+        assert k8s_service.k8s_client.get_pvc.call_count == 3
+        k8s_service.k8s_client.delete_pvc.assert_not_called()
 
     def test_read_forbidden_stops_cleanup_without_list(self, k8s_service):
         k8s_service.k8s_client.get_pvc.side_effect = ApiException(status=403)
@@ -3430,6 +3454,37 @@ class TestCreateSandboxPvcInventory:
                 await k8s_service.create_sandbox(TestCreateSandboxPvcFailureCleanup()._request_with_pvc())
 
         assert mock_cleanup.call_args.args[1] == [ManagedPvc("auto-data", "uid-auto")]
+
+    @pytest.mark.asyncio
+    async def test_rollback_retries_transient_pvc_errors(self, k8s_service, monkeypatch):
+        monkeypatch.setattr(kubernetes_service_module, "_PVC_CLEANUP_RETRY_DELAYS_SECONDS", (0, 0))
+        client = k8s_service.k8s_client
+        created = {}
+
+        def create_pvc(_namespace, body):
+            created["pvc"] = _managed_pvc(
+                "auto-data", "uid-auto", body.metadata.labels[SANDBOX_ID_LABEL]
+            )
+            return created["pvc"]
+
+        reads = iter([None, ApiException(status=503), ApiException(status=429)])
+
+        def get_pvc(_namespace, _name):
+            result = next(reads, created.get("pvc"))
+            if isinstance(result, ApiException):
+                raise result
+            return result
+
+        client.create_pvc.side_effect = create_pvc
+        client.get_pvc.side_effect = get_pvc
+        client.delete_pvc.side_effect = [ApiException(status=503), True]
+        k8s_service.workload_provider.create_workload.side_effect = ValueError("preflight")
+
+        with pytest.raises(HTTPException):
+            await k8s_service.create_sandbox(TestCreateSandboxPvcFailureCleanup()._request_with_pvc())
+
+        assert client.delete_pvc.call_count == 2
+        client.delete_pvc.assert_called_with(k8s_service.namespace, "auto-data", uid="uid-auto")
 
     @pytest.mark.asyncio
     async def test_partial_provisioning_failure_uses_label_discovery(self, k8s_service):

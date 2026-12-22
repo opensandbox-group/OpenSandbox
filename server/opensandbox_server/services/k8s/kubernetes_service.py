@@ -72,6 +72,7 @@ from opensandbox_server.services.k8s.error_helpers import (
     _build_quota_exceeded_error,
     _build_sandbox_not_found_error,
     _is_not_found_error,
+    _is_retryable_api_error,
     _quota_rejection_message,
 )
 from opensandbox_server.services.k8s.k8s_diagnostics import (
@@ -149,6 +150,9 @@ _UNSCHEDULABLE_PROBE_INTERVAL_SECONDS = 5.0
 #: Upper bound on the extra time a create timeout spends reading Pod details.
 _STARTUP_DETAILS_TIMEOUT_SECONDS = 5.0
 
+# Waits between attempts of one API call during managed-PVC cleanup.
+_PVC_CLEANUP_RETRY_DELAYS_SECONDS = (0.5, 1.0)
+
 
 def _is_namespace_not_found(exc: Exception) -> bool:
     """True when a K8s ApiException indicates the target namespace does not exist."""
@@ -158,6 +162,25 @@ def _is_namespace_not_found(exc: Exception) -> bool:
         return exc.status == 404 and "namespace" in str(exc).lower()
     except Exception:
         return False
+
+
+_PvcResult = TypeVar("_PvcResult")
+
+
+def _call_pvc_cleanup_api(call: Callable[..., _PvcResult], *args: Any, **kwargs: Any) -> _PvcResult:
+    """Call the Kubernetes API, retrying transient errors.
+
+    After a failed create the caller has no sandbox ID to repeat the cleanup
+    with, so one failed request would leave the claim behind.
+    """
+    for delay in _PVC_CLEANUP_RETRY_DELAYS_SECONDS:
+        try:
+            return call(*args, **kwargs)
+        except ApiException as exc:
+            if not _is_retryable_api_error(exc):
+                raise
+        time.sleep(delay)
+    return call(*args, **kwargs)
 
 
 def _pvc_uid(pvc: Any) -> Optional[str]:
@@ -1609,7 +1632,9 @@ class KubernetesSandboxService(
             f"{SANDBOX_ID_LABEL}={sandbox_id}"
         )
         try:
-            pvcs = self.k8s_client.list_pvcs(self._resolve_namespace(), label_selector=selector)
+            pvcs = _call_pvc_cleanup_api(
+                self.k8s_client.list_pvcs, self._resolve_namespace(), label_selector=selector
+            )
         except ApiException as e:
             if e.status == 403:
                 logger.debug(
@@ -1639,7 +1664,7 @@ class KubernetesSandboxService(
         namespace = self._resolve_namespace()
         for known in known_pvcs:
             try:
-                pvc = self.k8s_client.get_pvc(namespace, known.name)
+                pvc = _call_pvc_cleanup_api(self.k8s_client.get_pvc, namespace, known.name)
             except ApiException as e:
                 if e.status == 403:
                     logger.warning(
@@ -1677,7 +1702,7 @@ class KubernetesSandboxService(
         """Delete one managed claim. Return False when the remaining claims must be skipped."""
         namespace = self._resolve_namespace()
         try:
-            if self.k8s_client.delete_pvc(namespace, name, uid=uid):
+            if _call_pvc_cleanup_api(self.k8s_client.delete_pvc, namespace, name, uid=uid):
                 logger.info(
                     f"sandbox={sandbox_id} | deleted managed PVC '{name}' in namespace '{namespace}'"
                 )
