@@ -44,6 +44,8 @@ from opensandbox_server.services.k8s.provider_common import (
     _build_execd_init_container,
     _build_main_container,
     _container_to_dict,
+    _extract_platform_unschedulable_message_from_pod,
+    _workload_platform_constraint_scope,
 )
 from opensandbox_server.services.k8s.volume_helper import apply_volumes_to_pod_spec
 from opensandbox_server.services.k8s.workload_access import _get_workload_or_404
@@ -67,6 +69,7 @@ class OpenKruiseAgentsProvider(WorkloadProvider):
         self.k8s_client = k8s_client
         assert app_config.kubernetes is not None
         self.execd_init_resources = app_config.kubernetes.execd_init_resources
+        self.image_pull_policy = app_config.kubernetes.image_pull_policy
         self.execd_run_as_init = app_config.runtime.execd_run_as_init
         self.runtime_class = SecureRuntimeResolver(app_config).get_k8s_runtime_class()
         self.ingress_config = app_config.ingress
@@ -137,6 +140,7 @@ class OpenKruiseAgentsProvider(WorkloadProvider):
         main = _container_to_dict(
             _build_main_container(
                 image_spec=image_spec,
+                image_pull_policy=self.image_pull_policy,
                 entrypoint=entrypoint,
                 env=main_env,
                 resource_limits=resource_limits,
@@ -263,33 +267,78 @@ class OpenKruiseAgentsProvider(WorkloadProvider):
         value = workload["spec"].get(self.expiration_field)
         return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
 
+    def get_unschedulable_status(self, workload: dict) -> Optional[dict]:
+        # The scheduler can reject the Pod before Kruise publishes a Ready condition.
+        if any(c["type"] == "Ready" for c in workload.get("status", {}).get("conditions", [])):
+            return None
+        has_platform, has_other = _workload_platform_constraint_scope(
+            workload, "template", self.analyze_platform_constraints_in_pod_spec
+        )
+        if not has_platform:
+            return None
+        metadata = workload["metadata"]
+        pod = self.k8s_client.read_pod(metadata["namespace"], metadata["name"])
+        message = _extract_platform_unschedulable_message_from_pod(
+            pod, has_platform, has_other, self.is_platform_unschedulable
+        )
+        if not message:
+            return None
+        return {
+            "state": "Failed",
+            "reason": "POD_PLATFORM_UNSCHEDULABLE",
+            "message": message,
+            "last_transition_at": None,
+        }
+
     def get_status(self, workload: dict) -> dict:
         metadata = workload["metadata"]
+        if metadata.get("deletionTimestamp"):
+            return {
+                "state": "Stopping",
+                "reason": "DELETING",
+                "message": "Sandbox is being deleted",
+                "last_transition_at": metadata["deletionTimestamp"],
+            }
+
         status = workload.get("status", {})
         phase = status.get("phase")
+        if phase in ("Failed", "Succeeded"):
+            # Kruise updates the phase on Pod exit without updating the Ready condition.
+            return {
+                "state": "Failed" if phase == "Failed" else "Terminated",
+                "reason": phase,
+                "message": status.get("message") or "",
+                "last_transition_at": None,
+            }
+
+        expires_at = self.get_expiration(workload)
+        if expires_at and expires_at <= datetime.now(timezone.utc):
+            return {
+                "state": "Terminated",
+                "reason": "SANDBOX_EXPIRED",
+                "message": "Sandbox expired",
+                "last_transition_at": workload["spec"][self.expiration_field],
+            }
+
         ready = next((c for c in status.get("conditions", []) if c["type"] == "Ready"), {})
         info = status.get("podInfo", {})
-        expires_at = self.get_expiration(workload)
-        state = "Pending"
-        reason = "Pending"
+        state = reason = "Pending"
         message = status.get("message") or ""
-        if metadata.get("deletionTimestamp") or (
-            expires_at and expires_at <= datetime.now(timezone.utc)
-        ):
-            state = reason = "Terminated"
-        elif phase in ("Failed", "Succeeded"):
-            state = "Failed" if phase == "Failed" else "Terminated"
-            reason = phase
-        elif ready.get("status") == "False":
+        if ready.get("status") == "False":
             reason = ready.get("reason") or state
             message = ready.get("message") or message
+            constraints = _workload_platform_constraint_scope(
+                workload, "template", self.analyze_platform_constraints_in_pod_spec
+            )
             if reason == "StartContainerFailed":
                 state = "Failed"
+            elif self.is_platform_unschedulable(reason, message, *constraints):
+                state = "Failed"
+                reason = "POD_PLATFORM_UNSCHEDULABLE"
         elif (
             phase == "Running"
             and ready.get("status") == "True"
             and not workload["spec"].get("paused")
-            and status.get("observedGeneration", 0) >= metadata.get("generation", 0)
             and info.get("podUID")
             and info.get("podIP")
         ):

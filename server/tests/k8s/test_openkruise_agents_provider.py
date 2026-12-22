@@ -22,6 +22,7 @@ from opensandbox_server.services.k8s import kubernetes_service
 def service(monkeypatch, mock_k8s_client, k8s_app_config):
     monkeypatch.setattr(kubernetes_service, "K8sClient", lambda config: mock_k8s_client)
     k8s_app_config.kubernetes.workload_provider = "openkruise-agents"
+    k8s_app_config.kubernetes.image_pull_policy = "Always"
     k8s_app_config.kubernetes.sandbox_create_timeout_seconds = 2
     return kubernetes_service.KubernetesSandboxService(k8s_app_config)
 
@@ -109,6 +110,7 @@ async def test_create_sandbox_from_image(
     assert [c["image"] for c in pod["initContainers"]] == [service.execd_image]
     assert pod["volumes"] == [{"name": "opensandbox-bin", "emptyDir": {}}]
     main = pod["containers"][0]
+    assert main["imagePullPolicy"] == "Always"
     assert main["volumeMounts"] == pod["initContainers"][0]["volumeMounts"]
     assert pod["restartPolicy"] == "Never"
     assert main["command"] == ["/opt/opensandbox/bootstrap.sh", *create_sandbox_request.entrypoint]
@@ -230,13 +232,32 @@ def test_resolve_current_pod(provider, ready_sandbox, ready_pod):
     assert endpoint.endpoint == "10.0.0.3:8080"
 
 
-def test_waits_for_ready_generation_and_honors_shutdown(provider, ready_sandbox):
+def test_renewal_keeps_ready_pod_routable(provider, ready_sandbox):
+    deadline = datetime.now(timezone.utc) + timedelta(minutes=5)
+    ready_sandbox["spec"]["shutdownTime"] = deadline.isoformat()
     ready_sandbox["metadata"]["generation"] = 2
-    assert provider.get_status(ready_sandbox)["state"] == "Pending"
-    ready_sandbox["status"]["observedGeneration"] = 2
     assert provider.get_status(ready_sandbox)["state"] == "Running"
-    ready_sandbox["spec"]["shutdownTime"] = "2020-01-01T00:00:00Z"
-    assert provider.get_status(ready_sandbox)["state"] == "Terminated"
+    endpoint = provider.get_internal_endpoint(ready_sandbox, 8080, "sandbox-id")
+    assert endpoint.endpoint == "10.0.0.2:8080"
+
+
+@pytest.mark.parametrize(
+    "deleting, state, reason",
+    [
+        (False, "Terminated", "SANDBOX_EXPIRED"),
+        (True, "Stopping", "DELETING"),
+    ],
+)
+def test_shutdown_status_uses_transition_time(provider, ready_sandbox, deleting, state, reason):
+    expired_at = "2026-01-01T01:00:00Z"
+    deleted_at = "2026-01-01T01:00:01Z"
+    ready_sandbox["spec"]["shutdownTime"] = expired_at
+    if deleting:
+        ready_sandbox["metadata"]["deletionTimestamp"] = deleted_at
+    status = provider.get_status(ready_sandbox)
+    assert status["state"] == state
+    assert status["reason"] == reason
+    assert status["last_transition_at"] == (deleted_at if deleting else expired_at)
     assert provider.get_endpoint_info(ready_sandbox, 8080, "sandbox-id") is None
 
 
@@ -273,6 +294,7 @@ def test_pool_ref_is_rejected_by_default(provider):
     ],
 )
 def test_reports_ready_condition(provider, ready_sandbox, reason, message, expected):
+    ready_sandbox["spec"]["template"]["spec"]["nodeSelector"] = {"kubernetes.io/arch": "arm64"}
     transition = "2026-01-01T00:00:01Z"
     ready_sandbox["status"]["conditions"] = [
         {
@@ -289,6 +311,29 @@ def test_reports_ready_condition(provider, ready_sandbox, reason, message, expec
         "message": message,
         "last_transition_at": transition,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reported_by", ["sandbox", "pod"])
+async def test_platform_mismatch_fails_fast(
+    service, ready_sandbox, ready_pod, reported_by, monkeypatch
+):
+    monkeypatch.setattr(kubernetes_service, "_UNSCHEDULABLE_PROBE_INTERVAL_SECONDS", 0)
+    ready_sandbox["spec"]["template"]["spec"]["nodeSelector"] = {"kubernetes.io/arch": "arm64"}
+    message = "0/3 nodes are available: 3 node(s) didn't match Pod's node affinity/selector."
+    condition = {"status": "False", "reason": "Unschedulable", "message": message}
+    ready_sandbox["status"] = {"phase": "Pending"}
+    if reported_by == "sandbox":
+        ready_sandbox["status"]["conditions"] = [{"type": "Ready", **condition}]
+    else:
+        ready_pod.status.conditions = [SimpleNamespace(type="PodScheduled", **condition)]
+    service.k8s_client.get_custom_object.return_value = ready_sandbox
+    with pytest.raises(HTTPException) as error:
+        await service._wait_for_sandbox_ready("sandbox-id", timeout_seconds=1)
+    assert error.value.status_code == 400
+    assert message in error.value.detail["message"]
+    if reported_by == "sandbox":
+        service.k8s_client.read_pod.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -315,5 +360,8 @@ async def test_quota_rejection_does_not_wait_for_timeout(service, ready_sandbox)
 @pytest.mark.parametrize("phase, expected", [("Succeeded", "Terminated"), ("Failed", "Failed")])
 def test_process_exit_takes_precedence_over_readiness(provider, ready_sandbox, phase, expected):
     ready_sandbox["status"]["phase"] = phase
-    assert provider.get_status(ready_sandbox)["state"] == expected
+    ready_sandbox["status"]["conditions"][0]["lastTransitionTime"] = "2026-01-01T00:00:05Z"
+    status = provider.get_status(ready_sandbox)
+    assert status["state"] == expected
+    assert status["last_transition_at"] is None
     assert provider.get_endpoint_info(ready_sandbox, 8080, "sandbox-id") is None

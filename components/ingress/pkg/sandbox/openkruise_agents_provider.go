@@ -94,10 +94,8 @@ func (p *openKruiseAgentsProvider) ResolveEndpoint(_ context.Context, target End
 	annotations := sandbox.GetAnnotations()
 	phase, _, _ := unstructured.NestedString(sandbox.Object, "status", "phase")
 	paused, _, _ := unstructured.NestedBool(sandbox.Object, "spec", "paused")
-	generation, _, _ := unstructured.NestedInt64(sandbox.Object, "status", "observedGeneration")
 	shutdown, _, _ := unstructured.NestedString(sandbox.Object, "spec", "shutdownTime")
-	if phase != "Running" || paused ||
-		sandbox.GetDeletionTimestamp() != nil || generation < sandbox.GetGeneration() || !kruiseReady(sandbox) {
+	if phase != "Running" || paused || sandbox.GetDeletionTimestamp() != nil || !kruiseReady(sandbox) {
 		return nil, ErrSandboxNotReady
 	}
 	if shutdown != "" {

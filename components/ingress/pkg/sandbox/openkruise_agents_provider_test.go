@@ -29,10 +29,16 @@ import (
 func TestKruiseResolvesCurrentPod(t *testing.T) {
 	ready := []any{map[string]any{"type": "Ready", "status": "True"}}
 	sbx := &unstructured.Unstructured{Object: map[string]any{
-		"metadata": map[string]any{"name": "public-id", "namespace": "sandbox", "uid": "sandbox-uid"},
+		// A renewal updates shutdownTime before the controller observes the new generation.
+		"metadata": map[string]any{
+			"name": "public-id", "namespace": "sandbox", "uid": "sandbox-uid", "generation": int64(2),
+		},
+		"spec": map[string]any{"shutdownTime": time.Now().Add(time.Hour).Format(time.RFC3339Nano)},
 		"status": map[string]any{
-			"phase": "Running", "conditions": ready,
-			"podInfo": map[string]any{"podUID": "pod-uid", "podIP": "10.0.0.2"},
+			"observedGeneration": int64(1),
+			"phase":              "Running",
+			"conditions":         ready,
+			"podInfo":            map[string]any{"podUID": "pod-uid", "podIP": "10.0.0.2"},
 		},
 	}}
 	sbx.SetLabels(map[string]string{kruiseSandboxID: "public-id"})
