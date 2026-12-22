@@ -81,6 +81,11 @@ _DROPPED_RESPONSE_HEADERS = frozenset(
 )
 
 
+_TENANT_DENIED_PREFIXES = (
+    "api/datasources",
+)
+
+
 def grafana_proxy_allowed(path: str, method: str) -> bool:
     """Return whether this upstream path may be proxied for an embedded dashboard."""
     verb = method.upper()
@@ -95,6 +100,28 @@ def grafana_proxy_allowed(path: str, method: str) -> bool:
     if verb == "POST":
         return _matches(normalized, _POST_PREFIXES)
     return normalized in _GET_EXACT or _matches(normalized, _GET_PREFIXES)
+
+
+def grafana_proxy_allowed_for_role(path: str, method: str, role: str) -> bool:
+    """Tighten proxy paths for tenant sessions (no datasource enumeration; narrow POST)."""
+    if not grafana_proxy_allowed(path, method):
+        return False
+    if role == "admin":
+        return True
+    normalized = path.strip("/")
+    verb = method.upper()
+    for prefix in _TENANT_DENIED_PREFIXES:
+        if normalized == prefix or normalized.startswith(f"{prefix}/"):
+            return False
+    if verb == "POST":
+        return (
+            normalized == "api/ds/query"
+            or normalized.startswith("api/ds/query/")
+            or normalized == "api/frontend-metrics"
+            or normalized.startswith("api/frontend-metrics/")
+            or normalized.startswith("apis/features.grafana.app/")
+        )
+    return True
 
 
 def grafana_app_url(headers: dict[str, str]) -> str:
