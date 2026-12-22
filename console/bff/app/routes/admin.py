@@ -32,7 +32,6 @@ from app.history import tasks as history_tasks
 from app.routes.proxy_utils import passthrough_json
 from app.routes.admin_proxy import admin_get_sandbox, admin_lifecycle_request
 from app.routes.session_keys import api_key_for_tenant_name, tenant_namespace_for_name
-from app.monitor_context import sandbox_monitor_response
 from app.runtime import aggregate_runtime_stats, attach_runtime_summary
 from app.snapshot_records import (
     SnapshotRecordError,
@@ -336,22 +335,6 @@ async def admin_create_snapshot(
             description=description,
         )
     return result
-
-
-@router.get("/sandboxes/{sandbox_id}/monitor")
-async def admin_sandbox_monitor(
-    sandbox_id: str,
-    request: Request,
-    payload: dict = Depends(get_session_payload),
-) -> dict[str, Any]:
-    require_admin_session(payload)
-    tenant = _require_tenant_query(request)
-    return await sandbox_monitor_response(
-        get_settings(),
-        sandbox_id=sandbox_id,
-        tenant_name=tenant,
-    )
-
 
 @router.get("/snapshots")
 async def admin_list_snapshots(
