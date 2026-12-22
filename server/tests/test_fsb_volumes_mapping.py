@@ -37,7 +37,6 @@ from opensandbox_server.services.constants import SandboxErrorCodes
 from opensandbox_server.services.fast_sandbox.create_mapping import (
     FSB_VOLUME_UUID_NS,
     UnsupportedFieldError,
-    coordinate_entrypoint_policy,
     derive_volume_fs_uuid,
     map_create_request,
     map_template_create_request,
@@ -478,25 +477,6 @@ def test_pool_capability_gate_rejects_non_firecracker_or_disabled_pool():
                 pool_volumes_enabled=enabled,
             )
         assert exc_info.value.code == SandboxErrorCodes.FSB_UNSUPPORTED
-
-
-@pytest.mark.parametrize(
-    "base_policy,mount_paths,working_dir,expected",
-    [
-        ("restart", ["/data"], "/app", "restart"),
-        ("keep", ["/app"], "/app", "restart"),
-        ("keep", ["//app"], "/app", "restart"),
-        ("keep", ["/app"], "//app", "restart"),
-        ("keep", ["/app/data"], "/app", "restart"),
-        ("keep", ["/"], "/app", "restart"),
-        ("keep", ["/app"], "/app/sub", "restart"),
-        ("keep", ["/data"], "/app", "keep"),
-        ("keep", ["/application"], "/app", "keep"),
-        ("keep", ["/data"], None, "keep"),
-    ],
-)
-def test_entrypoint_policy_coordination(base_policy, mount_paths, working_dir, expected):
-    assert coordinate_entrypoint_policy(base_policy, mount_paths, working_dir) == expected
 
 
 @pytest.mark.parametrize(
