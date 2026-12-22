@@ -5850,7 +5850,20 @@ verify_volume_store_nfs4_negative_admission() {
 	volume_store_nfs4_pool_teardown_for_remount
 	volume_store_nfs4_negative_case "$target_role" "$target_node" "vers=3" "3" "" "NFSVersionUnsupported"
 	volume_store_nfs4_negative_case "$target_role" "$target_node" "nocto" "4.0" "nocto" "NFSNoctoRejected"
-	volume_store_nfs4_negative_case "$target_role" "$target_node" "local_lock=all" "4.0" "local_lock=all" "NFSLocalLockRejected"
+
+	# Linux NFSv4 kernels (including 6.6+) may coerce local_lock=all to
+	# local_lock=none at mount time because NFSv4 enforces native protocol locks.
+	# Probe the actual mountinfo options: verify NFSLocalLockRejected when the
+	# kernel honors local_lock=all, or record kernel-enforced local_lock=none.
+	local probe_mp probe_opts
+	probe_mp="$(volume_store_nfs4_node_mountpoint "$target_role")"
+	volume_store_nfs4_mount_node "$target_role" "4.0" "local_lock=all"
+	probe_opts="$(findmnt -no OPTIONS --mountpoint "$probe_mp" 2>/dev/null | tail -n 1 || true)"
+	if [[ ",$probe_opts," == *",local_lock=none,"* ]]; then
+		log "nfs4 negative admission (local_lock=all): host kernel coerced local_lock=all to local_lock=none on nfs4 (remote locking enforced by kernel); skipping runtime NFSLocalLockRejected check"
+	else
+		volume_store_nfs4_negative_case "$target_role" "$target_node" "local_lock=all" "4.0" "local_lock=all" "NFSLocalLockRejected"
+	fi
 
 	# Restore healthy NFSv4 mount + pool so downstream workflow steps see a healthy stack.
 	log "nfs4 negative admission: restoring valid vers=$VOLUME_STORE_NFS_VERS mount on $target_node"
