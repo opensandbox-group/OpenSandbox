@@ -79,8 +79,9 @@ type RuntimeInitConfig struct {
 	// the guest trust store. When nil, DefaultConfig() is used on demand.
 	CABundleManager *cabundle.Manager
 
-	// WaitForResourceSnapshot allows startup to prime the shared metrics cache.
-	WaitForResourceSnapshot func()
+	// TriggerResourceSnapshot wakes the shared resource sampler for the new
+	// allocation without blocking readiness publication.
+	TriggerResourceSnapshot func()
 
 	// InitialSandboxID is the template/container OPENSANDBOX_ID captured at
 	// startup so a failed first /internal/init can restore eBPF attribution.
@@ -156,8 +157,8 @@ func (m *RuntimeInitManager) MarkReady() {
 }
 
 func (m *RuntimeInitManager) markBindingReady() {
-	if m.cfg.WaitForResourceSnapshot != nil {
-		m.cfg.WaitForResourceSnapshot()
+	if m.cfg.TriggerResourceSnapshot != nil {
+		m.cfg.TriggerResourceSnapshot()
 	}
 	m.MarkReady()
 }

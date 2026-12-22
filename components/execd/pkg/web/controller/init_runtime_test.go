@@ -821,6 +821,49 @@ func TestApplyLegacyUnauthenticatedInitRemainsOpen(t *testing.T) {
 	require.True(t, binding.Current().VerifyAccessToken("late-token"))
 }
 
+func TestApplyTriggersResourceSnapshotWithoutWaiting(t *testing.T) {
+	clearInitManager(t)
+	prev := binding.Apply(nil)
+	t.Cleanup(func() { binding.Apply(prev) })
+
+	var calls atomic.Int32
+	var observedIDs []string
+	manager := newTestInitManager(t, RuntimeInitConfig{
+		TriggerResourceSnapshot: func() {
+			calls.Add(1)
+			if b := binding.Current(); b != nil {
+				observedIDs = append(observedIDs, b.SandboxID)
+			}
+		},
+	})
+
+	// Invalid request must not trigger sampling.
+	_, _, status, err := manager.Apply(&model.RuntimeInitRequest{Generation: 1})
+	require.Error(t, err)
+	require.Equal(t, http.StatusBadRequest, status)
+	require.Zero(t, calls.Load())
+
+	// Full apply triggers after applying the binding and marks ready immediately.
+	_, _, status, err = manager.Apply(validInitRequest())
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.True(t, manager.Ready())
+	require.Equal(t, int32(1), calls.Load())
+
+	// Preserving rebind triggers for the new binding and marks ready immediately.
+	rebind := &model.RuntimeInitRequest{
+		SandboxID:            "sandbox-restored",
+		Generation:           8,
+		PreserveRuntimeState: true,
+	}
+	_, _, status, err = manager.Apply(rebind)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.True(t, manager.Ready())
+	require.Equal(t, int32(2), calls.Load())
+	require.Equal(t, []string{"sandbox-123", "sandbox-restored"}, observedIDs)
+}
+
 func TestApplyWithFenceRejectsConcurrentRotation(t *testing.T) {
 	clearInitManager(t)
 	prev := binding.Apply(nil)
