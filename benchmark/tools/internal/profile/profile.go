@@ -197,20 +197,14 @@ type SuitesSpec struct {
 }
 
 // RuntimeInitOverheadSuiteSpec configures the opt-in runtime-init-overhead A/B suite.
+// It reuses existing suites (configured via their own profile sections), running each
+// once without and once with extensions["bootstrap.execd.runtime-init"]="enable".
 type RuntimeInitOverheadSuiteSpec struct {
-	SerialCount          int      `yaml:"serialCount,omitempty" json:"serialCount,omitempty"`
-	EnvCount             int      `yaml:"envCount,omitempty" json:"envCount,omitempty"`
-	EnvValBytes          int      `yaml:"envValBytes,omitempty" json:"envValBytes,omitempty"`
-	LargeEnvCount        int      `yaml:"largeEnvCount,omitempty" json:"largeEnvCount,omitempty"`
-	LargeEnvValBytes     int      `yaml:"largeEnvValBytes,omitempty" json:"largeEnvValBytes,omitempty"`
-	BurstConcurrencies   []int    `yaml:"burstConcurrencies,omitempty" json:"burstConcurrencies,omitempty"`
-	ChurnRPS             float64  `yaml:"churnRps,omitempty" json:"churnRps,omitempty"`
-	ChurnDurationSeconds int      `yaml:"churnDurationSeconds,omitempty" json:"churnDurationSeconds,omitempty"`
-	PauseResumeCount     int      `yaml:"pauseResumeCount,omitempty" json:"pauseResumeCount,omitempty"`
-	SnapshotCount        int      `yaml:"snapshotCount,omitempty" json:"snapshotCount,omitempty"`
-	ReadinessPollMs      int      `yaml:"readinessPollMs,omitempty" json:"readinessPollMs,omitempty"`
-	CooldownSeconds      int      `yaml:"cooldownSeconds,omitempty" json:"cooldownSeconds,omitempty"`
-	TraceSamplerArg      *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
+	Suites          []string `yaml:"suites,omitempty" json:"suites,omitempty"`
+	EnvCount        int      `yaml:"envCount,omitempty" json:"envCount,omitempty"`
+	EnvValBytes     int      `yaml:"envValBytes,omitempty" json:"envValBytes,omitempty"`
+	CooldownSeconds int      `yaml:"cooldownSeconds,omitempty" json:"cooldownSeconds,omitempty"`
+	TraceSamplerArg *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
 }
 
 type ScheduleBurstSuiteSpec struct {

@@ -475,6 +475,8 @@ type BenchHooks struct {
 	WaitForPoolReplenished  func(ctx context.Context) error
 	TemplateID              string
 	EgressEchoHost          string
+	DefaultCreateExtensions map[string]string
+	DefaultCreateEnv        map[string]string
 }
 
 type benchHooksContextKey struct{}
@@ -562,6 +564,12 @@ func resolveHooks(ctx context.Context, cfg suiteConfig) BenchHooks {
 	}
 	if cfg.hooks.TemplateID != "" {
 		merged.TemplateID = cfg.hooks.TemplateID
+	}
+	if len(cfg.hooks.DefaultCreateExtensions) > 0 {
+		merged.DefaultCreateExtensions = mergeStringMap(merged.DefaultCreateExtensions, cfg.hooks.DefaultCreateExtensions)
+	}
+	if len(cfg.hooks.DefaultCreateEnv) > 0 {
+		merged.DefaultCreateEnv = mergeStringMap(merged.DefaultCreateEnv, cfg.hooks.DefaultCreateEnv)
 	}
 	if cfg.hooks.EgressEchoHost != "" {
 		merged.EgressEchoHost = cfg.hooks.EgressEchoHost
@@ -852,8 +860,10 @@ func (c *BenchClient) CreateSandbox(ctx context.Context, opts CreateOptions) (*C
 		if len(opts.ResourceLimits) > 0 {
 			req.ResourceLimits = opts.ResourceLimits
 		}
+		applyDefaultCreateHooks(&req, c.hooks)
 	} else if opts.TemplateID != "" {
 		req.TemplateID = opts.TemplateID
+		applyDefaultCreateHooks(&req, c.hooks)
 	} else {
 		image := opts.Image
 		if image == "" {
@@ -1445,6 +1455,32 @@ func mergeDataPlaneHeaders(cfg opensandbox.ConnectionConfig, endpointHeaders map
 		}
 	}
 	return headers
+}
+
+func mergeStringMap(base, override map[string]string) map[string]string {
+	if len(base) == 0 && len(override) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(base)+len(override))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range override {
+		out[k] = v
+	}
+	return out
+}
+
+func applyDefaultCreateHooks(req *opensandbox.CreateSandboxRequest, hooks BenchHooks) {
+	if req == nil || (req.TemplateID == "" && req.SnapshotID == "") {
+		return
+	}
+	if len(hooks.DefaultCreateExtensions) > 0 {
+		req.Extensions = mergeStringMap(hooks.DefaultCreateExtensions, req.Extensions)
+	}
+	if len(hooks.DefaultCreateEnv) > 0 {
+		req.Env = mergeStringMap(hooks.DefaultCreateEnv, req.Env)
+	}
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {
