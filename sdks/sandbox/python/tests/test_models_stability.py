@@ -652,6 +652,19 @@ def test_isolated_capabilities_parse_mode_availability() -> None:
     assert not hasattr(capabilities, "diff_supported")
 
 
+def test_isolated_capabilities_matches_generated_model_fields() -> None:
+    import attrs
+
+    from opensandbox.api.execd.models.capabilities_response import CapabilitiesResponse
+    from opensandbox.models import IsolatedCapabilities
+
+    generated = {
+        field.name for field in attrs.fields(CapabilitiesResponse)
+    } - {"additional_properties"}
+
+    assert set(IsolatedCapabilities.model_fields) == generated
+
+
 def test_secret_fields_and_vault_mutation_dicts_redact_repr() -> None:
     from opensandbox.config import ConnectionConfig
     from opensandbox.models import CredentialVaultPatchRequest
