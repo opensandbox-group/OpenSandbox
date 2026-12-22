@@ -1482,17 +1482,24 @@ volume_store_nfs4_ensure_rshared_root() { # <role>
 	if ! findmnt --mountpoint "$host_root" >/dev/null 2>&1; then
 		sudo_ mount --bind "$host_root" "$host_root" \
 			|| die "self-bind mount failed on $host_root"
+		# Detach from the parent mount's shared peer group before creating a
+		# fresh rshared peer group; otherwise a mount under $host_root reflects
+		# back onto the parent mount and creates duplicate stacked mounts.
+		# Only run on initial creation so Kind's existing rslave link stays intact.
+		sudo_ mount --make-private "$host_root" \
+			|| die "mount --make-private failed on $host_root"
+		sudo_ mount --make-rshared "$host_root" \
+			|| die "mount --make-rshared failed on $host_root"
 	fi
-	sudo_ mount --make-rshared "$host_root" \
-		|| die "mount --make-rshared failed on $host_root"
 }
 
 volume_store_nfs4_unmount_node() { # <role>
-	local mp
+	local mp attempt=0
 	mp="$(volume_store_nfs4_node_mountpoint "$1")"
-	if findmnt --mountpoint "$mp" >/dev/null 2>&1; then
-		sudo_ umount "$mp" 2>/dev/null || sudo_ umount -l "$mp" 2>/dev/null || true
-	fi
+	while findmnt --mountpoint "$mp" >/dev/null 2>&1 && (( attempt < 5 )); do
+		sudo_ umount "$mp" 2>/dev/null || sudo_ umount -l "$mp" 2>/dev/null || break
+		attempt=$((attempt + 1))
+	done
 }
 
 volume_store_nfs4_mount_node() { # <role> <vers> [extra_opts]
@@ -1507,8 +1514,8 @@ volume_store_nfs4_mount_node() { # <role> <vers> [extra_opts]
 	sudo_ mount -t "$fstype" -o "$opts" "127.0.0.1:${VOLUME_STORE_NFS_EXPORT_PATH}" "$mp" \
 		|| die "mount -t $fstype -o $opts 127.0.0.1:${VOLUME_STORE_NFS_EXPORT_PATH} $mp failed"
 	local got_fs got_opts
-	got_fs="$(findmnt -no FSTYPE --mountpoint "$mp" 2>/dev/null || true)"
-	got_opts="$(findmnt -no OPTIONS --mountpoint "$mp" 2>/dev/null || true)"
+	got_fs="$(findmnt -no FSTYPE --mountpoint "$mp" 2>/dev/null | tail -n 1 || true)"
+	got_opts="$(findmnt -no OPTIONS --mountpoint "$mp" 2>/dev/null | tail -n 1 || true)"
 	log "nfs4 mount ($role): $mp fstype=$got_fs opts=$got_opts"
 	if [[ "$vers" != "3" ]]; then
 		[[ "$got_fs" == "nfs4" ]] || die "expected fstype=nfs4 at $mp, got '$got_fs'"
@@ -5866,7 +5873,7 @@ run_volumes_e2e_nfs4_matrix() { # <native_tpl> <oci_tpl> <multinode>
 	log "nfs4 E2E version matrix: ${versions[*]} (native=$native_template_id overlaybd=${oci_template_id:-disabled} legacy=$LEGACY_MMIO_TEMPLATE_ID multinode=$multinode)"
 
 	for v in "${versions[@]}"; do
-		current_opts="$(findmnt -no OPTIONS --mountpoint "$(volume_store_nfs4_node_mountpoint control-plane)" 2>/dev/null || true)"
+		current_opts="$(findmnt -no OPTIONS --mountpoint "$(volume_store_nfs4_node_mountpoint control-plane)" 2>/dev/null | tail -n 1 || true)"
 		if [[ ",$current_opts," != *",vers=${v},"* ]]; then
 			volume_store_nfs4_switch_version "$v"
 		fi
