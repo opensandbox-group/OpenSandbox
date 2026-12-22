@@ -61,6 +61,8 @@ Options:
   --skip-consistency        Skip the version-consistency scan. Only allowed with --dry-run.
   --scan-only               Run the version-consistency scan and exit (CI job).
   --no-tags                 Do not mint/push tags; only the BOM commit lands (CI pins tags after publish gates).
+  --build-commit <sha>      Commit the images were built from. The BOM records it, and the
+                            checkout may differ from it only by this version's BOM file.
   --digests-manifest <f>    JSON object {component: "sha256:..."} replacing PENDING digests in the BOM (requires jq).
   --allow-pending           Leave unresolved digests as sha256:PENDING instead of failing.
   --push                    Push the release branch and all three tags to origin.
@@ -149,6 +151,7 @@ BUMP_ONLY=false
 NO_TAGS=false
 ALLOW_PENDING=false
 DIGESTS_MANIFEST=""
+BUILD_COMMIT=""
 PUSH=false
 CREATE_RELEASE=false
 DRY_RUN=false
@@ -163,6 +166,7 @@ while [[ $# -gt 0 ]]; do
     --skip-consistency) SKIP_CONSISTENCY=true; shift ;;
     --scan-only) SCAN_ONLY=true; shift ;;
     --no-tags) NO_TAGS=true; shift ;;
+    --build-commit) [[ $# -ge 2 ]] || die "--build-commit requires a value"; BUILD_COMMIT="$2"; shift 2 ;;
     --digests-manifest) [[ $# -ge 2 ]] || die "--digests-manifest requires a value"; DIGESTS_MANIFEST="$2"; shift 2 ;;
     --allow-pending) ALLOW_PENDING=true; shift ;;
     --push) PUSH=true; shift ;;
@@ -227,6 +231,19 @@ if [[ "$BUMP_ONLY" == true ]]; then
 fi
 
 C_BUILD="$(git rev-parse HEAD)"
+if [[ -n "$BUILD_COMMIT" ]]; then
+  # Images are built at dispatch time; the branch may have moved since. Pair
+  # the digests with their own commit, and only when the files the BOM
+  # describes are still those of that commit (#3429).
+  C_BUILD="$(git rev-parse --verify -q "${BUILD_COMMIT}^{commit}")" \
+    || die "Build commit '${BUILD_COMMIT}' is not in this checkout."
+  git merge-base --is-ancestor "$C_BUILD" HEAD \
+    || die "Build commit ${C_BUILD:0:12} is not an ancestor of ${RELEASE_BRANCH} HEAD."
+  drift="$(git diff --name-only "$C_BUILD" HEAD -- . ":(exclude)docs/releases/${VERSION}.yaml")"
+  [[ -z "$drift" ]] || die "${RELEASE_BRANCH} HEAD differs from build commit ${C_BUILD:0:12} in:
+${drift}
+Its images were built from ${C_BUILD:0:12}; re-dispatch the release from the current branch head."
+fi
 BUILD_DATE="$(date +%F)"
 
 NOTES_FILE="docs/releases/${VERSION}.md"

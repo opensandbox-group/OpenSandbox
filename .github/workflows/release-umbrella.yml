@@ -388,6 +388,8 @@ jobs:
     name: Assemble and commit BOM
     needs: [resolve, build-images, build-fast-sandbox]
     runs-on: ubuntu-latest
+    outputs:
+      release_commit: ${{ steps.pin.outputs.release_commit }}
     permissions:
       contents: write
       pull-requests: write
@@ -424,6 +426,7 @@ jobs:
             --channel "$CHANNEL" \
             --release-branch "$RELEASE_BRANCH" \
             --digests-manifest /tmp/digests.json \
+            --build-commit "$GITHUB_SHA" \
             --no-tags \
             --skip-remote-check
           if [[ "$(git rev-parse HEAD)" == "$base_head" ]]; then
@@ -488,6 +491,31 @@ jobs:
             sleep 30
           done
 
+      # Tag exactly the commit whose tree was checked against the build
+      # commit; the release branch may move again before the release job.
+      - name: Pin the release commit
+        id: pin
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          CHANGED: ${{ steps.bom.outputs.changed }}
+          HEAD_BRANCH: release/${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$CHANGED" == "true" ]]; then
+            commit="$(gh pr view "$HEAD_BRANCH" --json mergeCommit --jq '.mergeCommit.oid')"
+            git fetch --no-tags origin "$commit"
+          else
+            commit="$(git rev-parse HEAD)"
+          fi
+          drift="$(git diff --name-only "$GITHUB_SHA" "$commit" -- . ":(exclude)docs/releases/${VERSION}.yaml")"
+          if [[ -n "$drift" ]]; then
+            echo "::error::Release commit ${commit} differs from build commit ${GITHUB_SHA} beyond the BOM: ${drift//$'\n'/, }"
+            exit 1
+          fi
+          echo "release_commit=${commit}" >> "$GITHUB_OUTPUT"
+          echo "Release commit ${commit}: build commit ${GITHUB_SHA} plus the ${VERSION} BOM."
+
   release:
     name: Mint tags and publish GitHub Release
     needs: [resolve, bom, packages]
@@ -499,7 +527,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
         with:
-          ref: ${{ needs.resolve.outputs.release_branch }}
+          ref: ${{ needs.bom.outputs.release_commit }}
           fetch-depth: 0
 
       - name: Mint umbrella and Go companion tags
