@@ -699,6 +699,50 @@ func TestDomainRefresh_RetainsRevocationHistoryAfterIdlePrune(t *testing.T) {
 	require.Zero(t, manager.retiredAddrCount)
 }
 
+func TestApplyStaticComputingEstablishedDrops_RetiredHistoryOverflowFailsClosed(t *testing.T) {
+	manager := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, nil })
+	wide, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
+	require.NoError(t, err)
+	expanded, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"},{"action":"allow","target":"*.other.example"}]}`)
+	require.NoError(t, err)
+	tight, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"keep.example.com"}]}`)
+	require.NoError(t, err)
+	ctx := context.Background()
+	now := time.Unix(1_000, 0)
+	manager.now = func() time.Time { return now }
+	manager.tracker.now = func() time.Time { return now }
+
+	require.NoError(t, manager.ApplyStatic(ctx, wide))
+	// Saturate retired history budget, then prune an idle domain so it overflows.
+	manager.retiredAddrCount = maxRetiredDomainAddrs
+	overflowAddr := netip.MustParseAddr("192.0.2.77")
+	require.NoError(t, manager.AddResolvedDomain(ctx, "overflow.example.com", []ResolvedIP{{Addr: overflowAddr, TTL: time.Minute}}))
+	now = now.Add(domainIdleRefreshTTL + ClampTTL(time.Minute) + time.Second)
+	manager.refreshDomains(ctx, func(context.Context, string) ([]ResolvedIP, error) { return nil, nil })
+	require.True(t, manager.retiredOverflowed)
+	require.NotContains(t, manager.retiredDomains, "overflow.example.com")
+
+	// Still-live surviving domain stays protected by KeepAddrs even on CatchAll.
+	keepAddr := netip.MustParseAddr("192.0.2.88")
+	require.NoError(t, manager.AddResolvedDomain(ctx, "keep.example.com", []ResolvedIP{{Addr: keepAddr, TTL: time.Minute}}))
+
+	// Appending a new domain allow rule cannot revoke any domain: no CatchAll,
+	// and retiredOverflowed remains set for a future narrowing change.
+	_, err = manager.ApplyStaticComputingEstablishedDrops(ctx, wide, expanded)
+	require.NoError(t, err)
+	require.False(t, manager.lastDrops.CatchAll)
+	require.True(t, manager.retiredOverflowed)
+
+	// Narrowing domain rules with dropEstablished=true fails closed via CatchAll
+	// so unrecorded retired non-TCP flows are torn down while surviving grants stay kept.
+	_, err = manager.ApplyStaticComputingEstablishedDrops(ctx, expanded, tight)
+	require.NoError(t, err)
+	require.True(t, manager.lastDrops.CatchAll)
+	require.True(t, manager.lastDrops.Matches(overflowAddr))
+	require.False(t, manager.lastDrops.Matches(keepAddr))
+	require.False(t, manager.retiredOverflowed, "CatchAll teardown clears overflow flag after commit")
+}
+
 func TestDomainRefresh_PreservesPostTeardownUDPGrantPastIdleWindow(t *testing.T) {
 	manager := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, nil })
 	initial, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"192.0.2.0/24"},{"action":"allow","target":"*.example.com"}]}`)

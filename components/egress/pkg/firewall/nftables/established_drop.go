@@ -21,6 +21,7 @@ import (
 	"net/netip"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
@@ -387,6 +388,48 @@ func computeEstablishedDrops(oldPol, newPol *policy.NetworkPolicy, priorDomains,
 	out.KeepAddrs = keepAddrs.sorted()
 	out.KeepPrefixes = keepPrefixes.sorted()
 	return out
+}
+
+// domainRulesPreserveAllAllows conservatively reports whether every domain
+// allowed by oldPol is guaranteed to remain allowed by newPol. Used to decide
+// whether an overflowed retiredDomains table must fail closed with CatchAll on
+// dropEstablished=true (issue #4062).
+func domainRulesPreserveAllAllows(oldPol, newPol *policy.NetworkPolicy) bool {
+	if oldPol == nil || newPol == nil || oldPol.DefaultAction != newPol.DefaultAction {
+		return false
+	}
+	oldDomain := domainOnlyRules(oldPol.Egress)
+	newDomain := domainOnlyRules(newPol.Egress)
+	if len(newDomain) < len(oldDomain) {
+		return false
+	}
+	for i, r := range oldDomain {
+		nr := newDomain[i]
+		if r.Action != nr.Action || normalizeRuleDomain(r.Target) != normalizeRuleDomain(nr.Target) {
+			return false
+		}
+	}
+	for _, nr := range newDomain[len(oldDomain):] {
+		if nr.Action != policy.ActionAllow {
+			return false
+		}
+	}
+	return true
+}
+
+func domainOnlyRules(rules []policy.EgressRule) []policy.EgressRule {
+	var out []policy.EgressRule
+	for _, r := range rules {
+		if strings.TrimSpace(r.Target) == "" || looksLikeIP(r) || looksLikeCIDR(r) {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func normalizeRuleDomain(target string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(target), "."))
 }
 
 // stillRelevant returns the part of a previously applied teardown set that

@@ -226,6 +226,7 @@ func (m *Manager) recordRetiredAddrLocked(domain string, addr netip.Addr) {
 		return
 	}
 	if m.retiredAddrCount >= maxRetiredDomainAddrs {
+		m.retiredOverflowed = true
 		return
 	}
 	if addrs == nil {
