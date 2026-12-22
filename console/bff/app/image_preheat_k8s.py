@@ -78,18 +78,16 @@ def _node_view(node: Any) -> dict[str, Any]:
     }
 
 
-def _pod_view(pod: Any) -> dict[str, Any]:
-    statuses = pod.status.container_statuses if pod.status else None
-    first = statuses[0] if statuses else None
+def _status_dict(status: Any) -> dict[str, Any]:
     image_id = ""
     waiting_reason = ""
     waiting_message = ""
     terminated_reason = ""
     terminated_message = ""
     exit_code = None
-    if first is not None:
-        image_id = first.image_id or ""
-        state = first.state
+    if status is not None:
+        image_id = status.image_id or ""
+        state = status.state
         waiting = state.waiting if state else None
         terminated = state.terminated if state else None
         if waiting is not None:
@@ -100,14 +98,29 @@ def _pod_view(pod: Any) -> dict[str, Any]:
             terminated_message = terminated.message or ""
             exit_code = terminated.exit_code
     return {
-        "name": pod.metadata.name,
-        "nodeName": pod.spec.node_name if pod.spec else "",
         "imageId": image_id,
         "waitingReason": waiting_reason,
         "waitingMessage": waiting_message,
         "terminatedReason": terminated_reason,
         "terminatedMessage": terminated_message,
         "exitCode": exit_code,
+    }
+
+
+def _pod_view(pod: Any) -> dict[str, Any]:
+    init_statuses = getattr(pod.status, "init_container_statuses", None) if pod.status else None
+    init_view: list[dict[str, Any]] = []
+    if init_statuses:
+        for item in init_statuses:
+            init_view.append(_status_dict(item))
+    statuses = pod.status.container_statuses if pod.status else None
+    first = statuses[0] if statuses else None
+    primary = _status_dict(first)
+    return {
+        "name": pod.metadata.name,
+        "nodeName": pod.spec.node_name if pod.spec else "",
+        "initContainerStatuses": init_view,
+        **primary,
         "podReason": (pod.status.reason or "") if pod.status else "",
         "phase": pod.status.phase if pod.status else "",
     }

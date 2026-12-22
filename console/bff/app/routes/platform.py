@@ -25,7 +25,10 @@ from app.grafana_proxy import (
     grafana_proxy_allowed_for_role,
     grafana_response_headers,
     rewrite_grafana_payload,
+    strip_incoming_auth_proxy_headers,
+    tenant_grafana_ds_query_allowed,
 )
+from app.routes.session_keys import tenant_namespace_for_name
 from app.monitor_context import sandbox_monitor_response
 from app.platform_settings import get_platform_settings, save_platform_settings
 
@@ -100,7 +103,13 @@ def _auth_proxy_headers(settings: Settings, payload: dict) -> dict[str, str]:
     return {header: user}
 
 
-async def _proxy_grafana(request: Request, path: str, payload: dict) -> Response:
+async def _proxy_grafana(
+    request: Request,
+    path: str,
+    payload: dict,
+    *,
+    body: bytes,
+) -> Response:
     settings = get_settings()
     cfg = get_platform_settings(settings)
     if cfg.get("embedMode") != "proxy":
@@ -116,6 +125,9 @@ async def _proxy_grafana(request: Request, path: str, payload: dict) -> Response
 
     dropped_request_headers = {"host", "cookie", "content-length", "authorization"}
     headers = {k: v for k, v in request.headers.items() if k.lower() not in dropped_request_headers}
+    if cfg.get("authProxyEnabled"):
+        proxy_header = str(cfg.get("authProxyUserHeader") or "X-WEBAUTH-USER")
+        headers = strip_incoming_auth_proxy_headers(headers, proxy_header)
     headers.update(_auth_proxy_headers(settings, payload))
 
     async with httpx.AsyncClient(follow_redirects=False, timeout=120.0) as client:
@@ -123,7 +135,7 @@ async def _proxy_grafana(request: Request, path: str, payload: dict) -> Response
             request.method,
             target,
             headers=headers,
-            content=await request.body(),
+            content=body,
         )
 
     content_type = upstream_resp.headers.get("content-type")
@@ -159,4 +171,19 @@ async def grafana_proxy(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"code": "FORBIDDEN", "message": "Grafana path is not allowed"},
         )
-    return await _proxy_grafana(request, path, payload)
+    body = await request.body()
+    normalized = path.strip("/")
+    if role_str == "tenant" and request.method.upper() == "POST" and (
+        normalized == "api/ds/query" or normalized.startswith("api/ds/query/")
+    ):
+        tenant_name = str(payload.get("tenant") or "")
+        namespace = tenant_namespace_for_name(tenant_name)
+        if not tenant_grafana_ds_query_allowed(body, namespace):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "FORBIDDEN",
+                    "message": "Grafana queries must stay within the tenant namespace",
+                },
+            )
+    return await _proxy_grafana(request, path, payload, body=body)

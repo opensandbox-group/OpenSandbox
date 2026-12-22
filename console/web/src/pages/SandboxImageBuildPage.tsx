@@ -180,6 +180,16 @@ export function SandboxImageBuildPage() {
   filesRef.current = files;
   const draftIdRef = useRef(draftId);
   draftIdRef.current = draftId;
+  const draftCreatePromise = useRef<Promise<string | null> | null>(null);
+  const tenantScopeRef = useRef<string | undefined>(undefined);
+
+  const clearPendingCloudSync = useCallback(() => {
+    for (const timer of debounceTimers.current.values()) {
+      clearTimeout(timer);
+    }
+    debounceTimers.current.clear();
+    draftCreatePromise.current = null;
+  }, []);
 
   const listTenant = isAdmin ? tenantFilterToQuery(tenantFilter) : undefined;
   const scopedTenant = isAdmin ? tenantFilterToQuery(tenantFilter) : user?.tenant;
@@ -187,6 +197,7 @@ export function SandboxImageBuildPage() {
   const viewingAllTenants = isAdmin && !scopedTenant;
   const tenantScope = editorTenant;
   const cloudActive = cloudPersisted && Boolean(editorTenant);
+  tenantScopeRef.current = tenantScope;
 
   const pathList = useMemo(() => files.map((file) => file.relativePath), [files]);
   const moveDirectoryOptions = useMemo(() => listBuildContextDirectories(pathList), [pathList]);
@@ -278,12 +289,24 @@ export function SandboxImageBuildPage() {
     if (draftIdRef.current) {
       return draftIdRef.current;
     }
-    const name = displayName.trim() || `草稿 ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`;
-    const created = await buildContextApi.create({ displayName: name, dockerfilePath }, tenantScope);
-    setDraftId(created.id);
-    setDisplayName(created.displayName);
-    draftIdRef.current = created.id;
-    return created.id;
+    if (draftCreatePromise.current) {
+      return draftCreatePromise.current;
+    }
+    const tenantAtCreate = tenantScope;
+    draftCreatePromise.current = (async () => {
+      const name = displayName.trim() || `草稿 ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`;
+      const created = await buildContextApi.create({ displayName: name, dockerfilePath }, tenantAtCreate);
+      if (tenantAtCreate !== tenantScopeRef.current) {
+        return null;
+      }
+      setDraftId(created.id);
+      setDisplayName(created.displayName);
+      draftIdRef.current = created.id;
+      return created.id;
+    })().finally(() => {
+      draftCreatePromise.current = null;
+    });
+    return draftCreatePromise.current;
   }, [cloudActive, displayName, dockerfilePath, tenantScope]);
 
   const uploadFileToOss = useCallback(
@@ -359,10 +382,19 @@ export function SandboxImageBuildPage() {
         key,
         setTimeout(() => {
           void (async () => {
+            const scheduledContextId = draftIdRef.current;
+            const scheduledTenant = tenantScopeRef.current;
             try {
               setCloudSyncing(true);
-              const contextId = await ensureDraftContext();
+              let contextId = scheduledContextId;
               if (!contextId) {
+                contextId = await ensureDraftContext();
+              }
+              if (
+                !contextId ||
+                contextId !== draftIdRef.current ||
+                scheduledTenant !== tenantScopeRef.current
+              ) {
                 return;
               }
               await uploadFileToOss(file, contextId);
@@ -587,6 +619,7 @@ export function SandboxImageBuildPage() {
   );
 
   const handleLoadDraft = async (contextId: string, tenant?: string) => {
+    clearPendingCloudSync();
     if (!cloudPersisted) {
       return;
     }
@@ -874,7 +907,9 @@ export function SandboxImageBuildPage() {
       message.info('请先选择具体租户，再新建 Dockerfile');
       return;
     }
+    clearPendingCloudSync();
     setDraftId(null);
+    draftIdRef.current = null;
     setDraftNameConfirmed(false);
     setDisplayName(DEFAULT_DRAFT_DISPLAY_NAME);
     setDraftVersion('1.0.0');
