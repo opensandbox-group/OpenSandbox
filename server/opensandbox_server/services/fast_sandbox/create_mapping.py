@@ -308,6 +308,7 @@ def map_template_create_request(
     pool_runtime: str = "",
     pool_volumes_enabled: bool = False,
     volume_default_size: str = "1Gi",
+    template_pci_enabled: Optional[bool] = None,
 ) -> pb2.CreateSandboxRequest:
     """Map a template-mode CreateSandboxRequest to FastPath v2.
 
@@ -381,6 +382,7 @@ def map_template_create_request(
             pool_volumes_enabled=pool_volumes_enabled,
             volume_default_size=volume_default_size,
             is_full_snapshot_restore=False,
+            template_pci_enabled=template_pci_enabled,
         )
         create.volumes.extend(volumes)
 
@@ -672,6 +674,7 @@ def _map_volumes(
     pool_volumes_enabled: bool,
     volume_default_size: str,
     is_full_snapshot_restore: bool,
+    template_pci_enabled: Optional[bool] = None,
 ) -> list[pb2.SandboxVolume]:
     if pool_runtime != "firecracker" or not pool_volumes_enabled:
         raise UnsupportedFieldError(
@@ -684,6 +687,14 @@ def _map_volumes(
         raise UnsupportedFieldError(
             "volumes",
             "volumes are not supported on Full snapshot restores",
+            code=SandboxErrorCodes.FSB_UNSUPPORTED,
+        )
+    if template_pci_enabled is False:
+        raise UnsupportedFieldError(
+            "volumes",
+            "Template was built without VirtIO-PCI support "
+            "(sandbox.fast.io/pci-enabled=true); rebuild the template with "
+            "kubernetes.template_pci_enabled=true to attach persistent volumes.",
             code=SandboxErrorCodes.FSB_UNSUPPORTED,
         )
 

@@ -11,6 +11,11 @@ on:
         description: Test native-template PCI disk hotplug and exec session continuity (requires a PCI-capable fast-sandbox commit)
         type: boolean
         default: false
+      verify_volumes:
+        description: Enable OSEP-0037 volumeStore (posix) and run test_fsb_volumes_e2e.py
+        required: false
+        type: boolean
+        default: true
       pool_mode:
         description: SandboxPool profile (resource-aware | legacy)
         required: false
@@ -150,6 +155,7 @@ jobs:
       run_all_delta: ${{ needs.egress-modes.outputs.run_all_delta == 'true' }}
       fsb_commit_override: ${{ inputs.fsb_commit || github.event.client_payload.fsb_commit || '' }}
       verify_disk_hotplug: ${{ (github.event_name == 'workflow_dispatch' && inputs.verify_disk_hotplug) || (github.event_name == 'pull_request' && matrix.egress_interception_mode == '' && contains(github.event.pull_request.labels.*.name, 'test-disk-hotplug')) }}
+      verify_volumes: ${{ (github.event_name == 'workflow_dispatch' && inputs.verify_volumes) || (github.event_name != 'workflow_dispatch' && matrix.egress_interception_mode == '') }}
       bench: ${{ (github.event_name == 'workflow_dispatch' && inputs.bench) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'fast-sandbox-bench')) }}
       idle_pause_rounds: "1"
       artifact_prefix: fast-sandbox-diagnostics-${{ matrix.egress_interception_mode || 'default' }}

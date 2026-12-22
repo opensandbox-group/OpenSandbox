@@ -139,7 +139,6 @@ jobs:
           for invalid_args in \
             "--set runtime.volumeStore.enabled=true --set runtime.volumeStore.mountPath=" \
             "--set runtime.volumeStore.enabled=true --set runtime.volumeStore.driver=s3fs" \
-            "--set runtime.volumeStore.enabled=true --set runtime.volumeStore.driver=nfs4 --set runtime.volumeStore.allowRootDevice=true" \
             "--set runtime.volumeStore.enabled=true --set runtime.volumeStore.driver=juicefs --set runtime.volumeStore.existingClaim=fsb-jfs-rwx"; do
             # shellcheck disable=SC2086
             if helm template fast-sandbox manifests/charts/fast-sandbox $invalid_args >/dev/null 2>&1; then

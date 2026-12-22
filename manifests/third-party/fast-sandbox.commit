@@ -11,4 +11,4 @@
 # Bump by updating `commit` to a full 40-character SHA, then run:
 #   manifests/release/build-fast-sandbox.sh --sync-crds
 repo: https://github.com/opensandbox-group/fast-sandbox.git
-commit: 42ba9b770a4fdc8f60709f7f6b75e9c4a3543fb2
+commit: ab67d1888a4b9d6f1d737cc1b734b10c2762bf0e

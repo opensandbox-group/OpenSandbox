@@ -497,7 +497,9 @@ class FastSandboxService(SandboxService, ExtensionService):
         )
 
         if template_id:
-            if lifecycle_history_enabled():
+            template_pci_enabled: Optional[bool] = None
+            history_enabled = lifecycle_history_enabled()
+            if history_enabled or request.volumes:
                 resolved = await asyncio.to_thread(
                     lambda: self.resolve_template_service().resolve_template_for_create(
                         template_id
@@ -506,14 +508,16 @@ class FastSandboxService(SandboxService, ExtensionService):
                 image_ref = resolved.image_ref
                 template_entrypoint = resolved.entrypoint
                 template_machine = resolved.machine
-                audit_shape = shape_from_template_spec(
-                    resolved.source_image,
-                    resolved.machine,
-                    artifact_refs={
-                        "resolved_image": image_ref,
-                        "template_id": template_id,
-                    },
-                )
+                template_pci_enabled = resolved.pci_enabled
+                if history_enabled:
+                    audit_shape = shape_from_template_spec(
+                        resolved.source_image,
+                        resolved.machine,
+                        artifact_refs={
+                            "resolved_image": image_ref,
+                            "template_id": template_id,
+                        },
+                    )
             else:
                 image_ref, template_entrypoint, template_machine = await asyncio.to_thread(
                     lambda: self.resolve_template_service().resolve_template_artifact(
@@ -550,6 +554,7 @@ class FastSandboxService(SandboxService, ExtensionService):
                     pool_runtime=pool.runtime,
                     pool_volumes_enabled=pool.volumes_enabled,
                     volume_default_size=self._app_config.storage.volume_default_size,
+                    template_pci_enabled=template_pci_enabled,
                 )
             except UnsupportedFieldError as exc:
                 raise HTTPException(
@@ -1275,6 +1280,28 @@ class FastSandboxService(SandboxService, ExtensionService):
                         "message": exc.message or "Volume not found.",
                     },
                 )
+        if isinstance(
+            exc,
+            (
+                FastPathResourceExhausted,
+                FastPathFailedPrecondition,
+                FastPathInvalidArgument,
+            ),
+        ) and _is_volume_boot_incompatible_error(exc.message):
+            message = (
+                "Template was built without VirtIO-PCI support "
+                "(sandbox.fast.io/pci-enabled=true); rebuild the template with "
+                "kubernetes.template_pci_enabled=true to attach persistent volumes."
+                if "virtio-pci" in exc.message.lower()
+                else exc.message
+            )
+            return HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.FSB_UNSUPPORTED,
+                    "message": message,
+                },
+            )
         if isinstance(exc, FastPathResourceExhausted):
             # Upstream may classify runtime admission/create failures (e.g.
             # Firecracker snapshot/KVM errors) as RESOURCE_EXHAUSTED; keep the
@@ -1346,6 +1373,18 @@ class FastSandboxService(SandboxService, ExtensionService):
                 "message": exc.message,
             },
         )
+
+
+_VOLUME_BOOT_INCOMPATIBLE_MARKERS = (
+    "volume attachments require a virtio-pci enabled template",
+    "volume attachments are not supported on full snapshot restore",
+)
+
+
+def _is_volume_boot_incompatible_error(message: str) -> bool:
+    """Detect Fastlet ValidateVolumeBoot ErrIncompatibleArtifact rejections."""
+    lowered = (message or "").lower()
+    return any(marker in lowered for marker in _VOLUME_BOOT_INCOMPATIBLE_MARKERS)
 
 
 def _enum_name(enum_type, value: int) -> str:
