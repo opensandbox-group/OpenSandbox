@@ -97,13 +97,15 @@ var errStaticStateUncertain = errors.New("nftables policy state is uncertain; a 
 var errStaticPlanExpired = errors.New("nftables replacement expired before submission")
 
 type Manager struct {
-	run          runner // Raw nft runner; full table writes add telemetry at submission.
-	opts         Options
-	mu           sync.Mutex
-	quiesced     atomic.Bool
-	tracker      *connectionTracker
-	domainPolicy *policy.NetworkPolicy
-	domains      map[string]*resolvedDomain
+	run              runner // Raw nft runner; full table writes add telemetry at submission.
+	opts             Options
+	mu               sync.Mutex
+	quiesced         atomic.Bool
+	tracker          *connectionTracker
+	domainPolicy     *policy.NetworkPolicy
+	domains          map[string]*resolvedDomain
+	retiredDomains   map[string]map[netip.Addr]struct{}
+	retiredAddrCount int
 
 	staticStateUncertain bool // Protected by mu; cleared only by a successful apply.
 
@@ -309,6 +311,17 @@ func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *polic
 	}
 	m.domainPolicy = p
 	m.domains = plan.domains
+	if p.DefaultAction == policy.ActionAllow {
+		m.retiredDomains = nil
+		m.retiredAddrCount = 0
+	} else {
+		for name, addrs := range m.retiredDomains {
+			if p.Evaluate(name) != policy.ActionAllow {
+				m.retiredAddrCount -= len(addrs)
+				delete(m.retiredDomains, name)
+			}
+		}
+	}
 	m.staticStateUncertain = false
 	if preInboundScanned {
 		m.preInboundDone = true
@@ -600,6 +613,8 @@ func (m *Manager) RemoveEnforcement(ctx context.Context) error {
 	m.tracker.clear()
 	m.domainPolicy = nil
 	m.domains = make(map[string]*resolvedDomain)
+	m.retiredDomains = nil
+	m.retiredAddrCount = 0
 	m.preInbound = nil
 	m.preInboundExpiry = time.Time{}
 	m.setLastDropsLocked(EstablishedDrops{}, time.Time{})

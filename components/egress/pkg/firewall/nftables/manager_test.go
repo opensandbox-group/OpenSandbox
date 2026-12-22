@@ -662,6 +662,41 @@ func TestDomainRefresh_StopsRefreshingIdleDomainsAndPrunesAfterExpiry(t *testing
 	})
 	require.Zero(t, lookups)
 	require.NotContains(t, manager.domains, "idle.example.com", "expired idle domain must be pruned")
+	require.Contains(t, manager.retiredDomains, "idle.example.com", "expired idle mapping must stay in revocation history")
+}
+
+func TestDomainRefresh_RetainsRevocationHistoryAfterIdlePrune(t *testing.T) {
+	manager := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, nil })
+	wide, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
+	require.NoError(t, err)
+	tight, err := policy.ParsePolicy(`{"defaultAction":"deny"}`)
+	require.NoError(t, err)
+	ctx := context.Background()
+	require.NoError(t, manager.ApplyStatic(ctx, wide))
+	now := time.Unix(1_000, 0)
+	manager.tracker.now = func() time.Time { return now }
+
+	addr := netip.MustParseAddr("192.0.2.55")
+	require.NoError(t, manager.AddResolvedDomain(ctx, "udp.example.com", []ResolvedIP{{Addr: addr, TTL: time.Minute}}))
+
+	// Idle past both domainIdleRefreshTTL and the DNS lease: pruned from active slots.
+	now = now.Add(domainIdleRefreshTTL + ClampTTL(time.Minute) + time.Second)
+	manager.refreshDomains(ctx, func(context.Context, string) ([]ResolvedIP, error) {
+		t.Fatal("expired idle domain must not be refreshed")
+		return nil, nil
+	})
+	require.NotContains(t, manager.domains, "udp.example.com")
+
+	// Renewal view ignores retired domains.
+	renewable, _ := manager.snapshotResolvedDomainsLocked(time.Time{})
+	require.NotContains(t, renewable, "udp.example.com")
+
+	// Teardown view includes retired mappings so dropEstablished tears down non-TCP flows.
+	_, err = manager.ApplyStaticComputingEstablishedDrops(ctx, wide, tight)
+	require.NoError(t, err)
+	require.Contains(t, manager.lastDrops.Addrs, addr)
+	require.Empty(t, manager.retiredDomains, "revoked domain history is cleared after commit")
+	require.Zero(t, manager.retiredAddrCount)
 }
 
 func TestDomainRefresh_KeepsActiveTCPAndQueriedDomainsPastIdleWindow(t *testing.T) {

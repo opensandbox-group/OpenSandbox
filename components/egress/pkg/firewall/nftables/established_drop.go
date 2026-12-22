@@ -169,8 +169,12 @@ func (m *Manager) SnapshotResolvedDomains() map[string][]netip.Addr {
 // but only live leases can keep a connection. A zero liveAt returns only
 // the renewal view.
 func (m *Manager) snapshotResolvedDomainsLocked(liveAt time.Time) (history, live map[string][]netip.Addr) {
-	history = make(map[string][]netip.Addr, len(m.domains))
 	teardown := !liveAt.IsZero()
+	capacity := len(m.domains)
+	if teardown {
+		capacity += len(m.retiredDomains)
+	}
+	history = make(map[string][]netip.Addr, capacity)
 	if teardown {
 		live = make(map[string][]netip.Addr, len(m.domains))
 	}
@@ -194,6 +198,29 @@ func (m *Manager) snapshotResolvedDomainsLocked(liveAt time.Time) (history, live
 			sort.Slice(addrs, func(i, j int) bool { return addrs[i].Compare(addrs[j]) < 0 })
 		}
 		history[domain] = addrs
+	}
+	if teardown {
+		for domain, retired := range m.retiredDomains {
+			if len(retired) == 0 {
+				continue
+			}
+			addrs := history[domain]
+			var seen map[netip.Addr]struct{}
+			if len(addrs) > 0 {
+				seen = make(map[netip.Addr]struct{}, len(addrs))
+				for _, addr := range addrs {
+					seen[addr] = struct{}{}
+				}
+			}
+			for addr := range retired {
+				if _, dup := seen[addr]; !dup {
+					addrs = append(addrs, addr)
+				}
+			}
+			if len(addrs) > 0 {
+				history[domain] = addrs
+			}
+		}
 	}
 	return history, live
 }

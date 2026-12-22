@@ -168,6 +168,7 @@ func (m *Manager) AddResolvedDomain(ctx context.Context, domain string, ips []Re
 		return err
 	}
 	if victim != "" {
+		m.recordRetiredDomainLocked(victim, m.domains[victim])
 		delete(m.domains, victim)
 	}
 	m.domains[domain] = entry
@@ -197,6 +198,42 @@ func (m *Manager) domainHasActiveTCP(entry *resolvedDomain, now time.Time) bool 
 		}
 	}
 	return false
+}
+
+// maxRetiredDomainAddrs bounds the revocation history retained for expired
+// domain mappings so dropEstablished can still tear down long-lived non-TCP
+// flows (e.g., UDP/QUIC) without consuming active domain slots (issue #4062).
+const maxRetiredDomainAddrs = 16_384
+
+func (m *Manager) recordRetiredDomainLocked(domain string, entry *resolvedDomain) {
+	if entry == nil || len(entry.addresses) == 0 {
+		return
+	}
+	for addr := range entry.addresses {
+		m.recordRetiredAddrLocked(domain, addr)
+	}
+}
+
+func (m *Manager) recordRetiredAddrLocked(domain string, addr netip.Addr) {
+	if domain == "" || !addr.IsValid() || m.domainPolicy == nil || m.domainPolicy.DefaultAction != policy.ActionDeny {
+		return
+	}
+	if m.retiredDomains == nil {
+		m.retiredDomains = make(map[string]map[netip.Addr]struct{})
+	}
+	addrs := m.retiredDomains[domain]
+	if _, exists := addrs[addr]; exists {
+		return
+	}
+	if m.retiredAddrCount >= maxRetiredDomainAddrs {
+		return
+	}
+	if addrs == nil {
+		addrs = make(map[netip.Addr]struct{}, 1)
+		m.retiredDomains[domain] = addrs
+	}
+	addrs[addr] = struct{}{}
+	m.retiredAddrCount++
 }
 
 func (m *Manager) isDomainIdle(entry *resolvedDomain, now time.Time) bool {
@@ -253,6 +290,7 @@ func (m *Manager) refreshDomains(ctx context.Context, lookup func(context.Contex
 	for domain, entry := range m.domains {
 		if m.isDomainIdle(entry, now) {
 			if !m.domainHoldsCapacity(entry, now) {
+				m.recordRetiredDomainLocked(domain, entry)
 				delete(m.domains, domain)
 			}
 			continue
@@ -392,6 +430,7 @@ func (m *Manager) applyDomainRefresh(ctx context.Context, domain string, entry *
 			}
 		} else {
 			if !m.holdsDomainCapacity(addr, lease, now) {
+				m.recordRetiredAddrLocked(domain, addr)
 				delete(entry.addresses, addr)
 				continue
 			}
@@ -415,7 +454,12 @@ const (
 	// slightly outlive the resolver cache and reduce races with short TTLs.
 	nftTTLSlackSec = 60
 	minTTLSec      = 60
-	maxTTLSec      = 360 // max DNS TTL (300) + nftTTLSlackSec
+	// MaxClientDNSTTLSec caps both the DNS TTL used for dynamic leases and the
+	// client-visible A/AAAA/CNAME TTL returned under default-deny dns+nft so
+	// workloads re-query before idle domains stop background revalidation
+	// (issue #4062).
+	MaxClientDNSTTLSec = 300
+	maxTTLSec          = MaxClientDNSTTLSec + nftTTLSlackSec
 )
 
 // ResolvedIP is a single IP learned from DNS with TTL for dynamic nft set.
