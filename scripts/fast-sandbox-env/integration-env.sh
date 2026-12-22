@@ -335,6 +335,20 @@ VOLUME_STORE_NFS_TRY_42="${VOLUME_STORE_NFS_TRY_42:-1}"
 VOLUME_STORE_NFS_EXPORTS_FILE="${VOLUME_STORE_NFS_EXPORTS_FILE:-/etc/exports.d/fast-sandbox-env.exports}"
 VOLUME_STORE_NFS_FSID="${VOLUME_STORE_NFS_FSID:-3701}"
 VOLUME_STORE_NFS_STATE_FILE="$WORK/nfs4-state"
+# Self-hosted Tier 3 JuiceFS CE profile (ephemeral Redis + existing RustFS S3
+# bucket, two independent host FUSE mount processes with distinct --cache-dir
+# directories propagated into Kind nodes via HostToContainer).
+VOLUME_STORE_JFS_VERSION="${VOLUME_STORE_JFS_VERSION:-1.3.0}"
+VOLUME_STORE_JFS_BIN="${VOLUME_STORE_JFS_BIN:-}"
+VOLUME_STORE_JFS_REDIS_PORT="${VOLUME_STORE_JFS_REDIS_PORT:-16379}"
+VOLUME_STORE_JFS_REDIS_CONTAINER="${VOLUME_STORE_JFS_REDIS_CONTAINER:-fast-sandbox-jfs-redis}"
+VOLUME_STORE_JFS_BUCKET="${VOLUME_STORE_JFS_BUCKET:-opensandbox-jfs-volumes}"
+VOLUME_STORE_JFS_VOL_NAME="${VOLUME_STORE_JFS_VOL_NAME:-fsb-volumes}"
+VOLUME_STORE_JFS_BLOCK_SIZE_KIB="${VOLUME_STORE_JFS_BLOCK_SIZE_KIB:-4096}"
+VOLUME_STORE_JFS_BUFFER_SIZE_MIB="${VOLUME_STORE_JFS_BUFFER_SIZE_MIB:-512}"
+VOLUME_STORE_JFS_CACHE_SIZE_MIB="${VOLUME_STORE_JFS_CACHE_SIZE_MIB:-4096}"
+VOLUME_STORE_JFS_CACHE_ROOT="${VOLUME_STORE_JFS_CACHE_ROOT:-$WORK/juicefs-cache}"
+VOLUME_STORE_JFS_META_URL="redis://127.0.0.1:${VOLUME_STORE_JFS_REDIS_PORT}/1"
 # Server-side [kubernetes].template_pci_enabled toggle (defaults to true when
 # VOLUME_STORE=1, false otherwise).
 TEMPLATE_PCI_ENABLED="${TEMPLATE_PCI_ENABLED:-}"
@@ -384,15 +398,30 @@ volume_store_nfs4_is_self_hosted() {
 	! volume_store_has_external_nfs4_mount
 }
 
+volume_store_has_external_juicefs_mount() {
+	command -v findmnt >/dev/null 2>&1 || return 1
+	local fstype
+	fstype="$(findmnt -no FSTYPE --mountpoint "$VOLUME_STORE_HOST_PATH" 2>/dev/null | tail -n 1 || true)"
+	[[ "$fstype" == fuse.juicefs* ]]
+}
+
+volume_store_juicefs_is_self_hosted() {
+	[[ "$VOLUME_STORE" == "1" ]] || return 1
+	[[ "$VOLUME_STORE_DRIVER" == "juicefs" ]] || return 1
+	[[ -z "$VOLUME_STORE_EXISTING_CLAIM" ]] || return 1
+	! volume_store_has_external_juicefs_mount
+}
+
 # Per-node host mounts bind $VOLUME_STORE_HOST_PATH/<role> -> parent containerPath
 # with Kind propagation=HostToContainer so each Kind node sees an independent
-# mount (e.g. NFSv4 -o nosharecache) and host-side remounts propagate live.
+# mount (e.g. NFSv4 -o nosharecache or dual independent JuiceFS FUSE clients)
+# and host-side remounts propagate live.
 volume_store_uses_per_node_mounts() {
 	[[ "$VOLUME_STORE" == "1" && -z "$VOLUME_STORE_EXISTING_CLAIM" ]] || return 1
 	case "$VOLUME_STORE_PER_NODE_MOUNT" in
 		1) return 0 ;;
 		0) return 1 ;;
-		auto) volume_store_nfs4_is_self_hosted ;;
+		auto) volume_store_nfs4_is_self_hosted || volume_store_juicefs_is_self_hosted ;;
 	esac
 }
 
@@ -423,6 +452,29 @@ effective_volume_store_mount_leaf() {
 volume_store_nfs4_exports_line() {
 	printf '%s 127.0.0.1(rw,sync,no_root_squash,no_subtree_check,fsid=%s)\n' \
 		"$VOLUME_STORE_NFS_EXPORT_PATH" "$VOLUME_STORE_NFS_FSID"
+}
+
+volume_store_juicefs_mount_args() { # <cache_dir> [open_cache=0] [writeback=0]
+	local cache_dir="$1" open_cache="${2:-0}" writeback="${3:-0}" log_file="${4:-}"
+	printf '%s\n' \
+		"--cache-dir=${cache_dir}" \
+		"--cache-size=${VOLUME_STORE_JFS_CACHE_SIZE_MIB}" \
+		"--free-space-ratio=0.15" \
+		"--buffer-size=${VOLUME_STORE_JFS_BUFFER_SIZE_MIB}" \
+		"--max-uploads=32" \
+		"--prefetch=1" \
+		"--open-cache=${open_cache}" \
+		"--attr-cache=1" \
+		"--entry-cache=1" \
+		"--heartbeat=12" \
+		"--no-usage-report"
+	if [[ "$writeback" == "1" ]]; then
+		printf '%s\n' "--writeback"
+	fi
+	if [[ -n "$log_file" ]]; then
+		printf '%s\n' "--log=${log_file}"
+	fi
+	printf '%s\n' "-o" "allow_other"
 }
 
 volume_store_nfs4_mount_opts() { # <vers> <is_secondary:0|1> [extra_opts]
@@ -1632,16 +1684,207 @@ volume_store_nfs4_down() {
 	rm -f "$VOLUME_STORE_LOOP_FILE"
 }
 
+volume_store_juicefs_ensure_bin() {
+	if [[ -n "$VOLUME_STORE_JFS_BIN" ]]; then
+		[[ -x "$VOLUME_STORE_JFS_BIN" ]] || die "VOLUME_STORE_JFS_BIN=$VOLUME_STORE_JFS_BIN is not executable"
+		return 0
+	fi
+	if command -v juicefs >/dev/null 2>&1; then
+		VOLUME_STORE_JFS_BIN="$(command -v juicefs)"
+		return 0
+	fi
+	local cached="$WORK/tools/bin/juicefs"
+	if [[ -x "$cached" ]]; then
+		VOLUME_STORE_JFS_BIN="$cached"
+		return 0
+	fi
+	[[ "$SKIP_TOOL_INSTALL" != "1" ]] \
+		|| die "juicefs binary missing and SKIP_TOOL_INSTALL=1; install juicefs or set VOLUME_STORE_JFS_BIN"
+	local arch tmp_dir url
+	case "$(uname -m)" in
+		x86_64|amd64) arch="amd64" ;;
+		aarch64|arm64) arch="arm64" ;;
+		*) die "unsupported host architecture $(uname -m) for automatic JuiceFS CE download" ;;
+	esac
+	url="https://github.com/juicedata/juicefs/releases/download/v${VOLUME_STORE_JFS_VERSION}/juicefs-${VOLUME_STORE_JFS_VERSION}-linux-${arch}.tar.gz"
+	log "downloading JuiceFS CE v${VOLUME_STORE_JFS_VERSION} (${arch}) -> $cached"
+	mkdir -p "$WORK/tools/bin"
+	tmp_dir="$(mktemp -d)"
+	curl -fL --retry 3 -o "$tmp_dir/jfs.tgz" "$url" \
+		|| { rm -rf "$tmp_dir"; die "failed to download JuiceFS CE from $url (pre-install juicefs or set VOLUME_STORE_JFS_BIN)"; }
+	tar -xzf "$tmp_dir/jfs.tgz" -C "$tmp_dir" juicefs \
+		|| { rm -rf "$tmp_dir"; die "failed to extract juicefs from $url"; }
+	install -m 0755 "$tmp_dir/juicefs" "$cached"
+	rm -rf "$tmp_dir"
+	VOLUME_STORE_JFS_BIN="$cached"
+	log "juicefs ready: $("$VOLUME_STORE_JFS_BIN" --version 2>&1 | head -n1)"
+}
+
+volume_store_juicefs_ensure_fuse() {
+	sudo_ modprobe fuse 2>/dev/null || true
+	[[ -c /dev/fuse ]] || die "/dev/fuse is unavailable on the host (required for JuiceFS FUSE)"
+	if command -v fusermount >/dev/null 2>&1 || command -v fusermount3 >/dev/null 2>&1; then
+		return 0
+	fi
+	if [[ "$SKIP_TOOL_INSTALL" == "1" ]]; then
+		return 0
+	fi
+	log "installing FUSE userspace utilities for self-hosted Tier 3 JuiceFS"
+	if command -v apt-get >/dev/null 2>&1; then
+		sudo_ apt-get update -qq >/dev/null 2>&1 || true
+		sudo_ env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fuse3 >/dev/null 2>&1 \
+			|| sudo_ env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fuse >/dev/null 2>&1 || true
+	elif command -v dnf >/dev/null 2>&1; then
+		sudo_ dnf install -y -q fuse3 >/dev/null 2>&1 || sudo_ dnf install -y -q fuse >/dev/null 2>&1 || true
+	elif command -v yum >/dev/null 2>&1; then
+		sudo_ yum install -y -q fuse >/dev/null 2>&1 || true
+	fi
+}
+
+volume_store_juicefs_prepare_roots() {
+	[[ "$VOLUME_STORE" == "1" && -z "$VOLUME_STORE_EXISTING_CLAIM" ]] || return 0
+	if volume_store_has_external_juicefs_mount; then
+		log "volumeStore external juicefs mount already active at $VOLUME_STORE_HOST_PATH"
+		return 0
+	fi
+	volume_store_juicefs_ensure_bin
+	volume_store_juicefs_ensure_fuse
+	local role mp
+	while IFS= read -r role; do
+		volume_store_nfs4_ensure_rshared_root "$role"
+		mp="$(volume_store_nfs4_node_mountpoint "$role")"
+		sudo_ mkdir -p "$mp"
+	done < <(volume_store_nfs4_roles)
+	log "volumeStore per-node rshared roots prepared for self-hosted JuiceFS (will mount after RustFS)"
+}
+
+volume_store_juicefs_unmount_node() { # <role>
+	local role="$1" mp attempt=0
+	mp="$(volume_store_nfs4_node_mountpoint "$role")"
+	if findmnt --mountpoint "$mp" >/dev/null 2>&1; then
+		while findmnt --mountpoint "$mp" >/dev/null 2>&1 && (( attempt < 5 )); do
+			sudo_ umount "$mp" 2>/dev/null || sudo_ umount -l "$mp" 2>/dev/null || true
+			sleep 0.2
+			attempt=$((attempt + 1))
+		done
+	fi
+	sudo_ pkill -f "juicefs mount.*${mp}" 2>/dev/null || true
+}
+
+volume_store_juicefs_mount_node() { # <role> [open_cache=0] [writeback=0]
+	local role="$1" open_cache="${2:-0}" writeback="${3:-0}" mp cache_dir log_file
+	local -a args=()
+	volume_store_juicefs_ensure_bin
+	volume_store_nfs4_ensure_rshared_root "$role"
+	volume_store_juicefs_unmount_node "$role"
+	mp="$(volume_store_nfs4_node_mountpoint "$role")"
+	cache_dir="${VOLUME_STORE_JFS_CACHE_ROOT%/}/${role}"
+	log_file="$LOGS_DIR/juicefs-${role}.log"
+	mkdir -p "$LOGS_DIR" "$cache_dir"
+	sudo_ mkdir -p "$mp"
+	mapfile -t args < <(volume_store_juicefs_mount_args "$cache_dir" "$open_cache" "$writeback" "$log_file")
+	sudo_ env HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= http_proxy= https_proxy= all_proxy= \
+		"$VOLUME_STORE_JFS_BIN" mount -d "${args[@]}" "$VOLUME_STORE_JFS_META_URL" "$mp" \
+		|| die "juicefs mount ($role, open_cache=$open_cache, writeback=$writeback) failed at $mp (see $log_file)"
+	local attempt got_fs=""
+	for attempt in $(seq 1 30); do
+		got_fs="$(findmnt -no FSTYPE --mountpoint "$mp" 2>/dev/null | tail -n 1 || true)"
+		if [[ "$got_fs" == fuse.juicefs* && -r "$mp/.config" ]]; then
+			break
+		fi
+		sleep 0.2
+	done
+	[[ "$got_fs" == fuse.juicefs* && -r "$mp/.config" ]] \
+		|| die "juicefs mount ($role) at $mp did not become ready (fstype='$got_fs', see $log_file)"
+	log "juicefs mount ($role): $mp fstype=$got_fs cache=$cache_dir open_cache=$open_cache writeback=$writeback"
+}
+
+volume_store_juicefs_up() {
+	volume_store_juicefs_is_self_hosted || return 0
+	volume_store_juicefs_ensure_bin
+	volume_store_juicefs_ensure_fuse
+
+	ensure_image "$REDIS_IMAGE"
+	docker rm -f "$VOLUME_STORE_JFS_REDIS_CONTAINER" >/dev/null 2>&1 || true
+	docker run -d --name "$VOLUME_STORE_JFS_REDIS_CONTAINER" \
+		-p "127.0.0.1:${VOLUME_STORE_JFS_REDIS_PORT}:6379" \
+		"$REDIS_IMAGE" redis-server --appendonly yes --save "" >/dev/null \
+		|| die "failed to start JuiceFS Redis on 127.0.0.1:${VOLUME_STORE_JFS_REDIS_PORT}"
+	local attempt
+	for attempt in $(seq 1 30); do
+		if docker exec "$VOLUME_STORE_JFS_REDIS_CONTAINER" redis-cli ping 2>/dev/null | grep -qx PONG; then
+			break
+		fi
+		sleep 0.2
+	done
+	docker exec "$VOLUME_STORE_JFS_REDIS_CONTAINER" redis-cli ping 2>/dev/null | grep -qx PONG \
+		|| die "JuiceFS Redis did not become ready"
+
+	rc mb --ignore-existing "chain/$VOLUME_STORE_JFS_BUCKET" >/dev/null \
+		|| rc mb "chain/$VOLUME_STORE_JFS_BUCKET" >/dev/null \
+		|| die "failed to create RustFS bucket $VOLUME_STORE_JFS_BUCKET for JuiceFS"
+
+	local s3_bucket="http://127.0.0.1:${RUSTFS_PORT}/${VOLUME_STORE_JFS_BUCKET}"
+	env HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= http_proxy= https_proxy= all_proxy= \
+		ACCESS_KEY="$RUSTFS_AK" SECRET_KEY="$RUSTFS_SK" \
+		"$VOLUME_STORE_JFS_BIN" format \
+		--storage minio \
+		--bucket "$s3_bucket" \
+		--access-key "$RUSTFS_AK" \
+		--secret-key "$RUSTFS_SK" \
+		--block-size "$VOLUME_STORE_JFS_BLOCK_SIZE_KIB" \
+		--compress lz4 \
+		"$VOLUME_STORE_JFS_META_URL" "$VOLUME_STORE_JFS_VOL_NAME" >/dev/null 2>&1 \
+		|| die "juicefs format failed against $VOLUME_STORE_JFS_META_URL and $s3_bucket"
+	log "formatted JuiceFS CE ($VOLUME_STORE_JFS_VOL_NAME, block-size=${VOLUME_STORE_JFS_BLOCK_SIZE_KIB}KiB, meta=$VOLUME_STORE_JFS_META_URL, s3=$s3_bucket)"
+
+	sudo_ rm -rf "$VOLUME_STORE_JFS_CACHE_ROOT"
+	local role
+	while IFS= read -r role; do
+		volume_store_juicefs_mount_node "$role" "0" "0"
+	done < <(volume_store_nfs4_roles)
+
+	if [[ "$KIND_SINGLE" != "1" ]]; then
+		local cp_dev worker_dev
+		cp_dev="$(stat -c %d "$(volume_store_nfs4_node_mountpoint control-plane)")"
+		worker_dev="$(stat -c %d "$(volume_store_nfs4_node_mountpoint worker)")"
+		[[ "$cp_dev" != "$worker_dev" ]] \
+			|| die "expected distinct st_dev across control-plane ($cp_dev) and worker ($worker_dev) JuiceFS mounts"
+		log "juicefs dual-instance isolation verified: control-plane st_dev=$cp_dev != worker st_dev=$worker_dev"
+	fi
+	pass "volumeStore self-hosted dual-instance JuiceFS CE ready (writeback=false, open-cache=0)"
+}
+
+volume_store_juicefs_down() {
+	local role host_root
+	for role in control-plane worker; do
+		volume_store_juicefs_unmount_node "$role"
+		host_root="$(volume_store_nfs4_node_host_root "$role")"
+		if findmnt --mountpoint "$host_root" >/dev/null 2>&1; then
+			log "unmounting volumeStore per-node root $host_root"
+			sudo_ umount "$host_root" 2>/dev/null || sudo_ umount -l "$host_root" 2>/dev/null || true
+		fi
+	done
+	if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -Fxq "$VOLUME_STORE_JFS_REDIS_CONTAINER"; then
+		log "removing self-hosted JuiceFS Redis container $VOLUME_STORE_JFS_REDIS_CONTAINER"
+		docker rm -f "$VOLUME_STORE_JFS_REDIS_CONTAINER" >/dev/null 2>&1 || true
+	fi
+	sudo_ rm -rf "$VOLUME_STORE_JFS_CACHE_ROOT"
+}
+
 volume_store_up() {
 	[[ "$VOLUME_STORE" == "1" && -z "$VOLUME_STORE_EXISTING_CLAIM" ]] || return 0
 	if volume_store_nfs4_is_self_hosted; then
 		volume_store_nfs4_up
+	elif volume_store_juicefs_is_self_hosted; then
+		volume_store_juicefs_prepare_roots
 	else
 		volume_store_posix_up
 	fi
 }
 
 volume_store_down() {
+	volume_store_juicefs_down
 	volume_store_nfs4_down
 	volume_store_posix_down
 }
@@ -2413,14 +2656,15 @@ runtime_up() {
 		fi
 	done
 	if [[ "$VOLUME_STORE" == "1" ]]; then
-		local vs_mount_path vs_per_node="0" vs_self_hosted_nfs4="0"
+		local vs_mount_path vs_per_node="0" vs_self_hosted_nfs4="0" vs_self_hosted_juicefs="0"
 		vs_mount_path="$(effective_volume_store_mount_path)"
 		volume_store_uses_per_node_mounts && vs_per_node="1"
 		volume_store_nfs4_is_self_hosted && vs_self_hosted_nfs4="1"
-		printf 'driver=%s\ndelivery=%s\nmountPath=%s\nhostPath=%s\nexistingClaim=%s\nperNode=%s\nselfHostedNfs4=%s\n' \
+		volume_store_juicefs_is_self_hosted && vs_self_hosted_juicefs="1"
+		printf 'driver=%s\ndelivery=%s\nmountPath=%s\nhostPath=%s\nexistingClaim=%s\nperNode=%s\nselfHostedNfs4=%s\nselfHostedJuicefs=%s\n' \
 			"$VOLUME_STORE_DRIVER" "$(effective_volume_store_delivery_mode)" \
 			"$vs_mount_path" "$VOLUME_STORE_HOST_PATH" \
-			"$VOLUME_STORE_EXISTING_CLAIM" "$vs_per_node" "$vs_self_hosted_nfs4" > "$WORK/volume-store"
+			"$VOLUME_STORE_EXISTING_CLAIM" "$vs_per_node" "$vs_self_hosted_nfs4" "$vs_self_hosted_juicefs" > "$WORK/volume-store"
 	else
 		rm -f "$WORK/volume-store"
 	fi
@@ -5683,11 +5927,12 @@ volumes_e2e() {
 
 	# Restore persisted volume-store metadata from `up` when env vars were not re-exported.
 	local vs_driver="$VOLUME_STORE_DRIVER" vs_delivery vs_host_path="$VOLUME_STORE_HOST_PATH"
-	local vs_mount_path vs_per_node="0" vs_self_hosted_nfs4="0"
+	local vs_mount_path vs_per_node="0" vs_self_hosted_nfs4="0" vs_self_hosted_juicefs="0"
 	vs_delivery="$(effective_volume_store_delivery_mode)"
 	vs_mount_path="$(effective_volume_store_mount_path)"
 	volume_store_uses_per_node_mounts && vs_per_node="1"
 	volume_store_nfs4_is_self_hosted && vs_self_hosted_nfs4="1"
+	volume_store_juicefs_is_self_hosted && vs_self_hosted_juicefs="1"
 	if [[ -f "$WORK/volume-store" ]]; then
 		vs_driver="$(sed -n 's/^driver=//p' "$WORK/volume-store")"
 		vs_delivery="$(sed -n 's/^delivery=//p' "$WORK/volume-store")"
@@ -5695,6 +5940,7 @@ volumes_e2e() {
 		vs_mount_path="$(sed -n 's/^mountPath=//p' "$WORK/volume-store")"
 		vs_per_node="$(sed -n 's/^perNode=//p' "$WORK/volume-store")"
 		vs_self_hosted_nfs4="$(sed -n 's/^selfHostedNfs4=//p' "$WORK/volume-store")"
+		vs_self_hosted_juicefs="$(sed -n 's/^selfHostedJuicefs=//p' "$WORK/volume-store")"
 	fi
 	VOLUME_STORE_DRIVER="$vs_driver"
 	VOLUME_STORE_HOST_PATH="$vs_host_path"
@@ -5763,6 +6009,10 @@ volumes_e2e() {
 
 	if [[ "$vs_self_hosted_nfs4" == "1" ]]; then
 		run_volumes_e2e_nfs4_matrix "$native_template_id" "$oci_template_id" "$multinode"
+		return 0
+	fi
+	if [[ "$vs_self_hosted_juicefs" == "1" ]]; then
+		run_volumes_e2e_juicefs "$native_template_id" "$oci_template_id" "$multinode"
 		return 0
 	fi
 
@@ -5906,6 +6156,78 @@ run_volumes_e2e_nfs4_matrix() { # <native_tpl> <oci_tpl> <multinode>
 	done
 
 	verify_volume_store_nfs4_negative_admission
+}
+
+volume_store_juicefs_negative_mount_case() { # <role> <node> <label> <open_cache> <writeback> <expected_reason>
+	local role="$1" node="$2" label="$3" open_cache="$4" writeback="$5" expected_reason="$6"
+	log "juicefs negative admission check ($label): mounting on $role ($node) expecting $expected_reason"
+	volume_store_juicefs_mount_node "$role" "$open_cache" "$writeback"
+	volume_store_nfs4_restart_runtime_node "$node"
+	local pod logs
+	pod="$(kubectl -n "$NS" get pods -l component=firecracker-runtime \
+		--field-selector "spec.nodeName=$node" -o jsonpath='{.items[0].metadata.name}')"
+	wait_for "firecracker-agent degraded log ($expected_reason) on $node" 90 bash -c \
+		"kubectl -n '$NS' exec '$pod' -c firecracker-agent -- sh -c 'cat /var/log/fast-sandbox/* 2>/dev/null' | grep -Fq 'reason=$expected_reason'"
+	logs="$(kubectl -n "$NS" exec "$pod" -c firecracker-agent -- sh -c 'cat /var/log/fast-sandbox/* 2>/dev/null' | grep -F 'volume store readiness check degraded' | tail -n 3 || true)"
+	log "juicefs negative admission ($label) agent log: $logs"
+	wait_for "node $node withdraws $VOLUME_STORE_READY_LABEL" 30 bash -c \
+		"! kubectl get node '$node' -o json 2>/dev/null | jq -e --arg vs '$VOLUME_STORE_READY_LABEL' '(.metadata.labels[\$vs] == \"true\")' >/dev/null"
+	pass "juicefs negative admission ($label): rejected fail-closed ($expected_reason) and $VOLUME_STORE_READY_LABEL not published"
+}
+
+verify_volume_store_juicefs_negative_admission() {
+	local target_role="worker" target_node=""
+	if [[ "$KIND_SINGLE" == "1" ]]; then
+		target_role="control-plane"
+		target_node="${KIND_CLUSTER}-control-plane"
+	else
+		target_node="${KIND_CLUSTER}-worker"
+	fi
+	log "juicefs negative admission suite on $target_node (role=$target_role)"
+	volume_store_nfs4_pool_teardown_for_remount
+
+	volume_store_juicefs_negative_mount_case "$target_role" "$target_node" "writeback=true" "0" "1" "JuiceFSWritebackEnabled"
+	volume_store_juicefs_negative_mount_case "$target_role" "$target_node" "open-cache=5" "5" "0" "JuiceFSOpenCacheEnabled"
+
+	# Restore valid JuiceFS mount before testing deliveryMode=csi-pvc on FUSE_SUPER_MAGIC.
+	log "juicefs negative admission (csi-pvc): restoring valid mount on $target_role and setting FAST_SANDBOX_VOLUME_DELIVERY_MODE=csi-pvc"
+	volume_store_juicefs_mount_node "$target_role" "0" "0"
+	kubectl -n "$NS" set env daemonset/firecracker-runtime -c firecracker-agent \
+		FAST_SANDBOX_VOLUME_DELIVERY_MODE=csi-pvc >/dev/null
+	wait_for "firecracker-runtime DaemonSet rolled out with csi-pvc" 180 \
+		kubectl -n "$NS" rollout status daemonset/firecracker-runtime --timeout=15s
+	local pod logs
+	pod="$(kubectl -n "$NS" get pods -l component=firecracker-runtime \
+		--field-selector "spec.nodeName=$target_node" -o jsonpath='{.items[0].metadata.name}')"
+	wait_for "firecracker-agent degraded log (FUSEOverCSIPVCRejected) on $target_node" 90 bash -c \
+		"kubectl -n '$NS' exec '$pod' -c firecracker-agent -- sh -c 'cat /var/log/fast-sandbox/* 2>/dev/null' | grep -Fq 'reason=FUSEOverCSIPVCRejected'"
+	logs="$(kubectl -n "$NS" exec "$pod" -c firecracker-agent -- sh -c 'cat /var/log/fast-sandbox/* 2>/dev/null' | grep -F 'volume store readiness check degraded' | tail -n 3 || true)"
+	log "juicefs negative admission (csi-pvc) agent log: $logs"
+	wait_for "node $target_node withdraws $VOLUME_STORE_READY_LABEL" 30 bash -c \
+		"! kubectl get node '$target_node' -o json 2>/dev/null | jq -e --arg vs '$VOLUME_STORE_READY_LABEL' '(.metadata.labels[\$vs] == \"true\")' >/dev/null"
+	pass "juicefs negative admission (csi-pvc): rejected fail-closed (FUSEOverCSIPVCRejected) and $VOLUME_STORE_READY_LABEL not published"
+
+	# Restore deliveryMode=hostpath + pool so downstream workflow steps see a healthy stack.
+	log "juicefs negative admission: restoring FAST_SANDBOX_VOLUME_DELIVERY_MODE=hostpath on firecracker-runtime"
+	kubectl -n "$NS" set env daemonset/firecracker-runtime -c firecracker-agent \
+		FAST_SANDBOX_VOLUME_DELIVERY_MODE=hostpath >/dev/null
+	wait_for "firecracker-runtime DaemonSet restored to hostpath" 180 \
+		kubectl -n "$NS" rollout status daemonset/firecracker-runtime --timeout=15s
+	runtime_up
+	pool_up
+	pass "juicefs negative admission suite passed (writeback, open-cache>0, csi-pvc) and cluster restored"
+}
+
+run_volumes_e2e_juicefs() { # <native_tpl> <oci_tpl> <multinode>
+	local native_template_id="$1" oci_template_id="$2" multinode="$3"
+	log "sdk e2e (volumes, juicefs dual-instance): native=$native_template_id overlaybd=${oci_template_id:-disabled} legacy=$LEGACY_MMIO_TEMPLATE_ID multinode=$multinode -> tests/python/tests/test_fsb_volumes_e2e.py"
+	(
+		cd "$OSB_ROOT/tests/python" || die "tests/python not found under $OSB_ROOT"
+		uv run pytest tests/test_fsb_volumes_e2e.py
+	)
+	pass "juicefs dual-instance full volumes E2E passed"
+
+	verify_volume_store_juicefs_negative_admission
 }
 
 # --- verify actions (native / overlaybd) --------------------------------------
@@ -6574,6 +6896,10 @@ down() {
 	fi
 	[[ -z "$(kind get clusters 2>/dev/null | grep -x "$KIND_CLUSTER" || true)" ]] \
 		|| fail "kind cluster $KIND_CLUSTER still exists after delete"
+	# Unmount host volumeStore mounts (especially JuiceFS FUSE) before stopping
+	# RustFS so FUSE daemons flush and exit cleanly without retrying against a
+	# dead S3 backend.
+	volume_store_down
 	docker rm -f "$RUSTFS_CONTAINER" >/dev/null 2>&1 || true
 	[[ -z "$(docker ps -a --filter "name=$RUSTFS_CONTAINER" --format '{{.Names}}' || true)" ]] \
 		|| fail "RustFS container still present"
@@ -6606,7 +6932,6 @@ down() {
 	sudo_ rm -rf "$RUSTFS_DATA"
 	sudo_ rm -rf "$RC_CONFIG_DIR"
 	sysctl_restore
-	volume_store_down
 	stateroot_xfs_down
 	# A committed DART cache is FINAL (never refreshed): purge it, or a
 	# rebuilt SandboxTemplate stays ignored when the StateRoot survives.
@@ -6776,6 +7101,9 @@ case "$ACTION" in
 		run_stage "render kind config" render_kind_config
 		run_stage "kind cluster (KVM passthrough + labels)" kind_up
 		run_stage "RustFS + bucket" rustfs_up
+		if volume_store_juicefs_is_self_hosted; then
+			run_stage "volumeStore JuiceFS CE dual-instance (OSEP-0037)" volume_store_juicefs_up
+		fi
 		run_stage "RustFS endpoint (kind network)" resolve_rustfs_endpoint
 		run_stage "OCI registry (in-cluster, TLS)" registry_up
 		run_stage "CRDs + control plane" control_plane_up
