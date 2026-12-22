@@ -29,15 +29,10 @@ on:
         type: boolean
         default: false
       verify_volumes:
-        description: Enable OSEP-0037 volumeStore and run test_fsb_volumes_e2e.py (default all = posix -> nfs4 -> juicefs in-place)
+        description: Run OSEP-0037 volumes E2E (posix, nfs4, juicefs)
         required: false
         type: boolean
         default: false
-      volume_store_driver:
-        description: OSEP-0037 volumeStore driver profile when verify_volumes is true (all | posix | nfs4 | juicefs)
-        required: false
-        type: string
-        default: all
       bench:
         description: Run OSEP-0023 cost measurements (M1-M4)
         required: false
@@ -71,7 +66,7 @@ jobs:
       IDLE_PAUSE: "1"
       IDLE_PAUSE_ROUNDS: ${{ inputs.idle_pause_rounds }}
       VOLUME_STORE: ${{ inputs.verify_volumes && '1' || '0' }}
-      VOLUME_STORE_DRIVER: ${{ inputs.volume_store_driver }}
+      VOLUME_STORE_DRIVER: all
       POOL_MODE: ${{ inputs.pool_mode }}
       FSB_COMMIT_OVERRIDE: ${{ inputs.fsb_commit_override }}
       EGRESS_INTERCEPTION_MODE: ${{ inputs.egress_interception_mode }}
