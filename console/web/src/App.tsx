@@ -36,6 +36,7 @@ import { TenantUsagePage } from './pages/TenantUsagePage';
 import { ComponentHealthPage } from './pages/platform/ComponentHealthPage';
 import { K8sEventsPage } from './pages/platform/K8sEventsPage';
 import { K8sWorkloadsPage } from './pages/platform/K8sWorkloadsPage';
+import { SystemSettingsPage } from './pages/platform/SystemSettingsPage';
 import { VersionPage } from './pages/platform/VersionPage';
 
 const consoleTheme = {
@@ -111,6 +112,14 @@ function ConsoleApp() {
                 }
               />
               <Route path="diagnostics" element={<DiagnosticsPage />} />
+              <Route
+                path="platform/settings"
+                element={
+                  <RequireAdmin>
+                    <SystemSettingsPage />
+                  </RequireAdmin>
+                }
+              />
               <Route path="platform/health" element={<ComponentHealthPage />} />
               <Route path="platform/version" element={<VersionPage />} />
               <Route

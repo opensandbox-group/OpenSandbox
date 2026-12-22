@@ -115,6 +115,7 @@ export function AppLayout() {
         icon: <SettingOutlined />,
         label: t('nav.platform'),
         children: [
+          ...(isAdmin ? [{ key: '/platform/settings', label: t('nav.systemSettings') }] : []),
           { key: '/platform/health', label: t('nav.componentHealth') },
           { key: '/platform/version', label: t('nav.version') },
           { key: '/platform/k8s/workloads', label: t('nav.k8sWorkloads') },
