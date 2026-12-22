@@ -320,7 +320,9 @@ VOLUME_STORE_PER_NODE_CONTAINER_ROOT="${VOLUME_STORE_PER_NODE_CONTAINER_ROOT:-/v
 VOLUME_STORE_EXISTING_CLAIM="${VOLUME_STORE_EXISTING_CLAIM:-}"
 VOLUME_STORE_SEED_SIZES="${VOLUME_STORE_SEED_SIZES:-1Gi,10Gi}"
 VOLUME_STORE_LOOP_FILE="${VOLUME_STORE_LOOP_FILE:-$WORK/volume-store.img}"
-VOLUME_STORE_LOOP_SIZE="${VOLUME_STORE_LOOP_SIZE:-16G}"
+# Sparse loopback backing image (48G gives enough headroom for full-suite
+# physical clones on NFSv4.0/4.1, which lack wire SEEK_DATA).
+VOLUME_STORE_LOOP_SIZE="${VOLUME_STORE_LOOP_SIZE:-48G}"
 # Self-hosted Tier 2 NFSv4 profile (nfs-kernel-server / nfs-utils on loopback).
 # Note: single-host loopback NFSv4 validates mount admission, SEEK_DATA sparse
 # seed cloning, F_OFD_SETLK fencing, COMMIT durability, and -o nosharecache
@@ -5796,6 +5798,11 @@ volume_store_nfs4_switch_version() { # <vers>
 	local vers="$1" role node
 	log "nfs4: switching self-hosted mounts to vers=$vers across all nodes"
 	volume_store_nfs4_pool_teardown_for_remount
+	if [[ -d "$VOLUME_STORE_NFS_EXPORT_PATH/claims" ]]; then
+		log "nfs4: clearing previous version claims under $VOLUME_STORE_NFS_EXPORT_PATH/claims"
+		sudo_ find "$VOLUME_STORE_NFS_EXPORT_PATH/claims" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+		sudo_ fstrim "$VOLUME_STORE_NFS_EXPORT_PATH" 2>/dev/null || true
+	fi
 	while IFS= read -r role; do
 		volume_store_nfs4_mount_node "$role" "$vers"
 	done < <(volume_store_nfs4_roles)
