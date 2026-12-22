@@ -57,7 +57,7 @@ export interface RetryEvent {
   url: string;
   cause: RetryCause;
   statusCode: number | null;
-  backoffMs: number;
+  backoffSeconds: number;
   /** `X-Request-ID` of the last response, if any. */
   requestId: string | null;
   error: unknown;
@@ -66,10 +66,10 @@ export interface RetryEvent {
 export interface RetryPolicyOptions {
   /** Retries after the first attempt. `0` turns general retry off. Default 3. */
   maxRetries?: number;
-  /** Default 500. */
-  initialBackoffMs?: number;
-  /** Default 30 000. */
-  maxBackoffMs?: number;
+  /** Default 0.5. */
+  initialBackoffSeconds?: number;
+  /** Default 30. */
+  maxBackoffSeconds?: number;
   /** Default 2. */
   backoffMultiplier?: number;
   /** Default `"decorrelated"`. */
@@ -79,9 +79,9 @@ export interface RetryPolicyOptions {
   /** Statuses that retry `POST/PATCH`. Empty by default: opt in only when duplicates are acceptable. */
   retryableStatusCodesNonIdempotent?: Iterable<number>;
   /** Timeout for each attempt. `null` keeps only the connection's request timeout. */
-  perAttemptTimeoutMs?: number | null;
+  perAttemptTimeoutSeconds?: number | null;
   /** Wall-clock cap across all attempts of one request. `null` means no cap. */
-  overallDeadlineMs?: number | null;
+  overallDeadlineSeconds?: number | null;
   /** Non-blocking hook fired before each backoff sleep. Errors it throws are ignored. */
   onRetry?: ((event: RetryEvent) => void) | null;
 }
@@ -111,14 +111,14 @@ function positiveOrNull(name: string, value: number | null | undefined): number 
 
 export class RetryPolicy {
   readonly maxRetries: number;
-  readonly initialBackoffMs: number;
-  readonly maxBackoffMs: number;
+  readonly initialBackoffSeconds: number;
+  readonly maxBackoffSeconds: number;
   readonly backoffMultiplier: number;
   readonly jitter: JitterMode;
   readonly retryableStatusCodesIdempotent: ReadonlySet<number>;
   readonly retryableStatusCodesNonIdempotent: ReadonlySet<number>;
-  readonly perAttemptTimeoutMs: number | null;
-  readonly overallDeadlineMs: number | null;
+  readonly perAttemptTimeoutSeconds: number | null;
+  readonly overallDeadlineSeconds: number | null;
   readonly onRetry: ((event: RetryEvent) => void) | null;
 
   constructor(opts: RetryPolicyOptions = {}) {
@@ -127,8 +127,8 @@ export class RetryPolicy {
       throw new Error(`maxRetries must be an integer >= 0, got ${String(opts.maxRetries)}`);
     }
     this.maxRetries = maxRetries;
-    this.initialBackoffMs = nonNegative("initialBackoffMs", opts.initialBackoffMs ?? 500);
-    this.maxBackoffMs = nonNegative("maxBackoffMs", opts.maxBackoffMs ?? 30_000);
+    this.initialBackoffSeconds = nonNegative("initialBackoffSeconds", opts.initialBackoffSeconds ?? 0.5);
+    this.maxBackoffSeconds = nonNegative("maxBackoffSeconds", opts.maxBackoffSeconds ?? 30);
     const multiplier = opts.backoffMultiplier ?? 2;
     if (!Number.isFinite(multiplier) || multiplier < 1) {
       throw new Error(`backoffMultiplier must be finite and >= 1, got ${String(multiplier)}`);
@@ -143,8 +143,8 @@ export class RetryPolicy {
       opts.retryableStatusCodesIdempotent ?? DEFAULT_RETRYABLE_STATUS_CODES_IDEMPOTENT,
     );
     this.retryableStatusCodesNonIdempotent = new Set(opts.retryableStatusCodesNonIdempotent ?? []);
-    this.perAttemptTimeoutMs = positiveOrNull("perAttemptTimeoutMs", opts.perAttemptTimeoutMs);
-    this.overallDeadlineMs = positiveOrNull("overallDeadlineMs", opts.overallDeadlineMs);
+    this.perAttemptTimeoutSeconds = positiveOrNull("perAttemptTimeoutSeconds", opts.perAttemptTimeoutSeconds);
+    this.overallDeadlineSeconds = positiveOrNull("overallDeadlineSeconds", opts.overallDeadlineSeconds);
     this.onRetry = opts.onRetry ?? null;
   }
 
@@ -166,8 +166,8 @@ export class RetryPolicy {
   wrapsTransport(): boolean {
     return (
       this.maxRetries > 0 ||
-      this.perAttemptTimeoutMs != null ||
-      this.overallDeadlineMs != null
+      this.perAttemptTimeoutSeconds != null ||
+      this.overallDeadlineSeconds != null
     );
   }
 }
@@ -201,7 +201,9 @@ export function sdkTimeoutError(message: string): Error {
   return Object.assign(new Error(message), { [SDK_TIMEOUT]: true });
 }
 
-// undici surfaces the socket error as `err.cause.code`.
+// undici surfaces the socket error as `err.cause.code`. TLS handshake and
+// certificate failures also happen before any HTTP byte is sent; httpx
+// reports them as ConnectError, so they are pre-send here too.
 const PRE_SEND_CODES = new Set([
   "ECONNREFUSED",
   "ENOTFOUND",
@@ -209,7 +211,14 @@ const PRE_SEND_CODES = new Set([
   "EHOSTUNREACH",
   "ENETUNREACH",
   "UND_ERR_CONNECT_TIMEOUT",
+  "CERT_HAS_EXPIRED",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
 ]);
+const isPreSendCode = (code: string): boolean =>
+  PRE_SEND_CODES.has(code) || code.startsWith("ERR_SSL_") || code.startsWith("ERR_TLS_");
 const EOF_CODES = new Set(["ECONNRESET", "EPIPE", "UND_ERR_SOCKET", "UND_ERR_CLOSED"]);
 const READ_TIMEOUT_CODES = new Set(["UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "ETIMEDOUT"]);
 
@@ -229,7 +238,7 @@ export function classifyFetchError(err: unknown): RetryOutcome | null {
     return { transportError: true, preSend: false, statusCode: null, cause: "read_timeout" };
   }
   const code = errorCode(err);
-  if (code && PRE_SEND_CODES.has(code)) {
+  if (code && isPreSendCode(code)) {
     return { transportError: true, preSend: true, statusCode: null, cause: "pre_send" };
   }
   if (code && EOF_CODES.has(code)) {
@@ -257,7 +266,7 @@ export function shouldRetry(args: {
   const { method, outcome, retriesUsed, policy, elapsedMs } = args;
   const bodyReplayable = args.bodyReplayable ?? true;
   if (retriesUsed >= policy.maxRetries) return false;
-  if (policy.overallDeadlineMs != null && elapsedMs >= policy.overallDeadlineMs) return false;
+  if (policy.overallDeadlineSeconds != null && elapsedMs >= policy.overallDeadlineSeconds * 1000) return false;
   if (args.cancelled) return false;
 
   if (outcome.transportError) {
@@ -278,8 +287,8 @@ export function computeBackoffMs(
   previousMs: number,
   random: () => number = Math.random,
 ): number {
-  const max = policy.maxBackoffMs;
-  const base = policy.initialBackoffMs;
+  const max = policy.maxBackoffSeconds * 1000;
+  const base = policy.initialBackoffSeconds * 1000;
   const m = policy.backoffMultiplier;
   const exp = base > 0 ? Math.min(max, base * m ** retryIndex) : 0;
   let sleep: number;
@@ -326,19 +335,22 @@ export function createRetryFetch(opts: {
       init?.signal ??
       (typeof Request !== "undefined" && input instanceof Request ? input.signal : undefined) ??
       undefined;
+    const deadlineMs = policy.overallDeadlineSeconds == null ? null : policy.overallDeadlineSeconds * 1000;
+    const attemptTimeoutMs =
+      policy.perAttemptTimeoutSeconds == null ? null : policy.perAttemptTimeoutSeconds * 1000;
     const replay = await captureReplay(input, init);
     const bodyReplayable = replay != null;
     const startedAt = performance.now();
 
     const deadline = new AbortController();
     const deadlineTimer =
-      policy.overallDeadlineMs != null
+      deadlineMs != null
         ? setTimeout(
             () =>
               deadline.abort(
-                sdkTimeoutError(`Request exceeded the retry overall deadline (${policy.overallDeadlineMs}ms)`),
+                sdkTimeoutError(`Request exceeded the retry overall deadline (${policy.overallDeadlineSeconds}s)`),
               ),
-            policy.overallDeadlineMs,
+            deadlineMs,
           )
         : undefined;
     const waitSignal = callerSignal ? AbortSignal.any([callerSignal, deadline.signal]) : deadline.signal;
@@ -349,11 +361,11 @@ export function createRetryFetch(opts: {
       while (true) {
         const attempt = new AbortController();
         const attemptTimer =
-          policy.perAttemptTimeoutMs != null
+          attemptTimeoutMs != null
             ? setTimeout(
                 () =>
-                  attempt.abort(sdkTimeoutError(`Request attempt timed out (${policy.perAttemptTimeoutMs}ms)`)),
-                policy.perAttemptTimeoutMs,
+                  attempt.abort(sdkTimeoutError(`Request attempt timed out (${policy.perAttemptTimeoutSeconds}s)`)),
+                attemptTimeoutMs,
               )
             : undefined;
         const signal = AbortSignal.any([waitSignal, attempt.signal]);
@@ -404,7 +416,7 @@ export function createRetryFetch(opts: {
             ? Math.min(retryAfterMs, RETRY_AFTER_CAP_MS)
             : computeBackoffMs(retriesUsed, policy, previousBackoffMs, random);
         previousBackoffMs = backoffMs;
-        if (policy.overallDeadlineMs != null && elapsedMs + backoffMs >= policy.overallDeadlineMs) {
+        if (deadlineMs != null && elapsedMs + backoffMs >= deadlineMs) {
           if (response) return response;
           throw error;
         }
@@ -419,7 +431,7 @@ export function createRetryFetch(opts: {
           url,
           cause: outcome.cause,
           statusCode: outcome.statusCode,
-          backoffMs,
+          backoffSeconds: backoffMs / 1000,
           requestId,
           error: response ? null : error,
         };

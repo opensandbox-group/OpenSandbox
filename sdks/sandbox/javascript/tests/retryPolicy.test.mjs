@@ -15,6 +15,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { createServer as createTcpServer } from "node:net";
 import test from "node:test";
 
 import { ConnectionConfig, RetryPolicy, SandboxWakeTimeoutException } from "../dist/index.js";
@@ -27,7 +28,7 @@ import {
 } from "../dist/internal.js";
 
 // No sleeping between attempts unless a test asks for it.
-const FAST = { initialBackoffMs: 0, maxBackoffMs: 0, jitter: "none" };
+const FAST = { initialBackoffSeconds: 0, maxBackoffSeconds: 0, jitter: "none" };
 
 function socketError(code) {
   return new TypeError("fetch failed", { cause: Object.assign(new Error(code), { code }) });
@@ -163,7 +164,7 @@ test("Retry-After sets the wait and onRetry reports the attempt", async () => {
     { status: 429, headers: { "Retry-After": "0", "x-request-id": "req-1" } },
     { status: 200 },
   ]);
-  const policy = new RetryPolicy({ initialBackoffMs: 5000, onRetry: (e) => events.push(e) });
+  const policy = new RetryPolicy({ initialBackoffSeconds: 5, onRetry: (e) => events.push(e) });
   const res = await createRetryFetch({ baseFetch: s.fetch, policy })("http://x/a");
   assert.equal(res.status, 200);
   assert.equal(events.length, 1);
@@ -171,7 +172,7 @@ test("Retry-After sets the wait and onRetry reports the attempt", async () => {
   assert.equal(events[0].retriesUsed, 1);
   assert.equal(events[0].cause, "status_429");
   assert.equal(events[0].statusCode, 429);
-  assert.equal(events[0].backoffMs, 0);
+  assert.equal(events[0].backoffSeconds, 0);
   assert.equal(events[0].requestId, "req-1");
 });
 
@@ -217,7 +218,7 @@ test("a per-attempt timeout ends a hung attempt and the GET is retried", async (
   const s = scripted([hang, { status: 200 }]);
   const res = await createRetryFetch({
     baseFetch: s.fetch,
-    policy: new RetryPolicy({ ...FAST, perAttemptTimeoutMs: 50 }),
+    policy: new RetryPolicy({ ...FAST, perAttemptTimeoutSeconds: 0.05 }),
   })("http://x/a");
   assert.equal(res.status, 200);
   assert.equal(s.calls.length, 2);
@@ -228,7 +229,7 @@ test("the overall deadline stops further retries", async () => {
   const started = Date.now();
   const res = await createRetryFetch({
     baseFetch: s.fetch,
-    policy: new RetryPolicy({ maxRetries: 10, initialBackoffMs: 40, maxBackoffMs: 40, jitter: "none", overallDeadlineMs: 100 }),
+    policy: new RetryPolicy({ maxRetries: 10, initialBackoffSeconds: 0.04, maxBackoffSeconds: 0.04, jitter: "none", overallDeadlineSeconds: 0.1 }),
   })("http://x/a");
   assert.equal(res.status, 503);
   assert.ok(s.calls.length >= 2 && s.calls.length <= 3, `attempts: ${s.calls.length}`);
@@ -238,6 +239,8 @@ test("the overall deadline stops further retries", async () => {
 test("classification follows the OSEP-0017 table", () => {
   assert.equal(classifyFetchError(socketError("ENOTFOUND")).cause, "pre_send");
   assert.equal(classifyFetchError(socketError("UND_ERR_CONNECT_TIMEOUT")).preSend, true);
+  assert.equal(classifyFetchError(socketError("ERR_TLS_CERT_ALTNAME_INVALID")).cause, "pre_send");
+  assert.equal(classifyFetchError(socketError("CERT_HAS_EXPIRED")).cause, "pre_send");
   assert.equal(classifyFetchError(socketError("UND_ERR_SOCKET")).cause, "unexpected_eof");
   assert.equal(classifyFetchError(socketError("UND_ERR_HEADERS_TIMEOUT")).cause, "read_timeout");
   assert.equal(classifyFetchError(sdkTimeoutError("t")).cause, "read_timeout");
@@ -254,16 +257,16 @@ test("classification follows the OSEP-0017 table", () => {
 });
 
 test("backoff: exponential without jitter, decorrelated within bounds", () => {
-  const none = new RetryPolicy({ jitter: "none", initialBackoffMs: 100, maxBackoffMs: 1000 });
+  const none = new RetryPolicy({ jitter: "none", initialBackoffSeconds: 0.1, maxBackoffSeconds: 1 });
   assert.deepEqual([0, 1, 2, 3, 4].map((n) => computeBackoffMs(n, none, 0)), [100, 200, 400, 800, 1000]);
 
-  const dec = new RetryPolicy({ initialBackoffMs: 100, maxBackoffMs: 1000 });
+  const dec = new RetryPolicy({ initialBackoffSeconds: 0.1, maxBackoffSeconds: 1 });
   assert.equal(computeBackoffMs(0, dec, 0), 100);
   assert.equal(computeBackoffMs(1, dec, 100, () => 0), 100);
   assert.equal(computeBackoffMs(1, dec, 100, () => 0.999999), 100 + 0.999999 * 100);
   assert.equal(computeBackoffMs(5, dec, 900, () => 1), 1000);
 
-  const full = new RetryPolicy({ jitter: "full", initialBackoffMs: 100 });
+  const full = new RetryPolicy({ jitter: "full", initialBackoffSeconds: 0.1 });
   assert.equal(computeBackoffMs(2, full, 0, () => 0.5), 200);
 });
 
@@ -271,7 +274,7 @@ test("invalid policies are rejected", () => {
   assert.throws(() => new RetryPolicy({ maxRetries: -1 }));
   assert.throws(() => new RetryPolicy({ maxRetries: 1.5 }));
   assert.throws(() => new RetryPolicy({ backoffMultiplier: 0.5 }));
-  assert.throws(() => new RetryPolicy({ perAttemptTimeoutMs: 0 }));
+  assert.throws(() => new RetryPolicy({ perAttemptTimeoutSeconds: 0 }));
   assert.throws(() => new RetryPolicy({ jitter: "sometimes" }));
 });
 
@@ -292,7 +295,7 @@ test("ConnectionConfig retries plain requests over the network but never SSE", a
 
   const config = new ConnectionConfig({
     domain: base,
-    retryPolicy: new RetryPolicy({ initialBackoffMs: 1, maxBackoffMs: 5 }),
+    retryPolicy: new RetryPolicy({ initialBackoffSeconds: 0.001, maxBackoffSeconds: 0.005 }),
   }).withTransportIfMissing();
   t.after(() => config.closeTransport());
 
@@ -320,4 +323,24 @@ test("a cloned ConnectionConfig keeps its retry policy", () => {
   const clone = new ConnectionConfig({ retryPolicy: policy }).withTransportIfMissing();
   assert.equal(clone.retryPolicy, policy);
   return clone.closeTransport();
+});
+
+test("a POST whose TLS handshake fails is retried as pre-send", async (t) => {
+  // A plain TCP server answering an HTTPS client fails the handshake before
+  // any HTTP byte is sent (ERR_SSL_WRONG_VERSION_NUMBER in Node).
+  let connections = 0;
+  const server = createTcpServer((socket) => {
+    connections += 1;
+    socket.end("HTTP/1.1 400 not tls\r\n\r\n");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+
+  const f = createRetryFetch({ baseFetch: fetch, policy: new RetryPolicy({ ...FAST, maxRetries: 2 }) });
+  await assert.rejects(
+    f(`https://127.0.0.1:${server.address().port}/v1/sandboxes`, { method: "POST", body: "{}" }),
+    (err) => err.cause?.code?.startsWith("ERR_SSL_"),
+  );
+  assert.equal(connections, 3);
 });
