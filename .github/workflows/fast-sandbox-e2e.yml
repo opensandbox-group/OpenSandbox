@@ -29,15 +29,15 @@ on:
         type: boolean
         default: false
       verify_volumes:
-        description: Enable OSEP-0037 volumeStore and run test_fsb_volumes_e2e.py (Tier 1 posix or opt-in Tier 2 nfs4 / Tier 3 juicefs)
+        description: Enable OSEP-0037 volumeStore and run test_fsb_volumes_e2e.py (default all = posix -> nfs4 -> juicefs in-place)
         required: false
         type: boolean
         default: false
       volume_store_driver:
-        description: OSEP-0037 volumeStore driver profile when verify_volumes is true (posix | nfs4 | juicefs)
+        description: OSEP-0037 volumeStore driver profile when verify_volumes is true (all | posix | nfs4 | juicefs)
         required: false
         type: string
-        default: posix
+        default: all
       bench:
         description: Run OSEP-0023 cost measurements (M1-M4)
         required: false

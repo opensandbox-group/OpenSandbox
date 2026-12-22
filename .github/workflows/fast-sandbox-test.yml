@@ -17,11 +17,12 @@ on:
         type: boolean
         default: true
       volume_store_driver:
-        description: OSEP-0037 volumeStore driver when verify_volumes is true (posix | nfs4 | juicefs)
+        description: OSEP-0037 volumeStore driver when verify_volumes is true (all | posix | nfs4 | juicefs)
         required: false
         type: choice
-        default: posix
+        default: all
         options:
+          - all
           - posix
           - nfs4
           - juicefs
@@ -167,7 +168,7 @@ jobs:
       fsb_commit_override: ${{ inputs.fsb_commit || github.event.client_payload.fsb_commit || '' }}
       verify_disk_hotplug: ${{ (github.event_name == 'workflow_dispatch' && inputs.verify_disk_hotplug) || (github.event_name == 'pull_request' && matrix.egress_interception_mode == '' && contains(github.event.pull_request.labels.*.name, 'test-disk-hotplug')) }}
       verify_volumes: ${{ (github.event_name == 'workflow_dispatch' && inputs.verify_volumes) || (github.event_name != 'workflow_dispatch' && matrix.egress_interception_mode == '') }}
-      volume_store_driver: ${{ (github.event_name == 'workflow_dispatch' && inputs.volume_store_driver) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'test-volumes-juicefs') && 'juicefs') || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'test-volumes-nfs4') && 'nfs4') || 'posix' }}
+      volume_store_driver: ${{ (github.event_name == 'workflow_dispatch' && inputs.volume_store_driver) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'test-volumes-juicefs') && 'juicefs') || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'test-volumes-nfs4') && 'nfs4') || 'all' }}
       bench: ${{ (github.event_name == 'workflow_dispatch' && inputs.bench) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'fast-sandbox-bench')) }}
       idle_pause_rounds: "1"
       artifact_prefix: fast-sandbox-diagnostics-${{ matrix.egress_interception_mode || 'default' }}
