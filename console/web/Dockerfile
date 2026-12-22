@@ -16,7 +16,7 @@
 # npm 官方源超时时可改回：--build-arg NPM_REGISTRY=https://registry.npmjs.org
 # 平台由 buildx --platform linux/amd64 指定
 ARG NODE_IMAGE=node:22-alpine
-ARG NGINX_IMAGE=nginx:1.27-alpine
+ARG NGINX_IMAGE=nginxinc/nginx-unprivileged:1.27-alpine
 
 FROM ${NODE_IMAGE} AS build
 ARG NPM_REGISTRY=https://registry.npmmirror.com

@@ -41,7 +41,7 @@ def test_build_grafana_dashboard_path_with_pod():
         time_from=t0,
         time_to=t1,
     )
-    assert path.startswith("/d/opensandbox-pod-node/711161a?")
+    assert path.startswith("/d/711161a/opensandbox-pod-node?")
     assert "var-namespace=cidas" in path
     assert "var-pod=sandbox-pod-abc" in path
     # Grafana parses from/to as epoch ms; ISO strings (especially with sub-ms) are often ignored.
@@ -98,9 +98,9 @@ def test_proxy_iframe_is_same_origin_path():
         "baseUrl": "http://grafana.grafana:3000",
         "embedMode": "proxy",
     }
-    iframe, external = build_embed_urls(cfg, "/d/opensandbox-pod-node/711161a?kiosk=1")
-    assert iframe == "/api/grafana/d/opensandbox-pod-node/711161a?kiosk=1"
-    assert external == "http://grafana.grafana:3000/d/opensandbox-pod-node/711161a?kiosk=1"
+    iframe, external = build_embed_urls(cfg, "/d/711161a/opensandbox-pod-node?kiosk=1")
+    assert iframe == "/api/grafana/d/711161a/opensandbox-pod-node?kiosk=1"
+    assert external == "http://grafana.grafana:3000/d/711161a/opensandbox-pod-node?kiosk=1"
 
 
 def test_direct_iframe_uses_grafana_base_url():
@@ -108,8 +108,8 @@ def test_direct_iframe_uses_grafana_base_url():
         "baseUrl": "https://grafana.example.com",
         "embedMode": "direct",
     }
-    iframe, external = build_embed_urls(cfg, "/d/opensandbox-pod-node/711161a")
-    assert iframe == external == "https://grafana.example.com/d/opensandbox-pod-node/711161a"
+    iframe, external = build_embed_urls(cfg, "/d/711161a/opensandbox-pod-node")
+    assert iframe == external == "https://grafana.example.com/d/711161a/opensandbox-pod-node"
 
 
 def test_primary_pod_name_for_sandbox():

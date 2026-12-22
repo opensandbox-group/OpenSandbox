@@ -141,7 +141,7 @@ def build_grafana_dashboard_path(
     )
     if cfg.get("embedExpandRows", True):
         params.append(("expandRows", "true"))
-    return f"/d/{slug}/{uid}?{urlencode(params)}"
+    return f"/d/{uid}/{slug}?{urlencode(params)}"
 
 
 def build_embed_urls(
