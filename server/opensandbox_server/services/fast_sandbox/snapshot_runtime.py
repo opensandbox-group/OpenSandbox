@@ -25,6 +25,7 @@ from __future__ import annotations
 # pyright: reportAttributeAccessIssue=false
 # protobuf-generated modules expose dynamic attributes.
 
+import json
 import logging
 from dataclasses import replace
 from threading import Lock
@@ -191,6 +192,8 @@ class FastSandboxSnapshotRuntime:
         mode = normalize_snapshot_mode(mode)
         resource_limits = None
         pool_ref = None
+        runtime_envs: dict[str, str] | None = None
+        execd_auth_enabled = False
         if create_source is None:
             source_cr = self._source_sandbox_cr(ns, sandbox_id)
             source_spec = source_cr.get("spec")
@@ -205,8 +208,8 @@ class FastSandboxSnapshotRuntime:
                     reason="snapshot_runtime_create_failed",
                     message=(
                         f"Cannot snapshot sandbox {sandbox_id}: its Sandbox CR "
-                        "image could not be read to determine the artifact "
-                        "encoding (native vs OCI)."
+                        "image or runtime-init configuration could not be read "
+                        "to determine the artifact encoding (native vs OCI)."
                     ),
                 )
             metadata = source_cr.get("metadata")
@@ -240,6 +243,17 @@ class FastSandboxSnapshotRuntime:
                     )
                 if mode is None or (cpu and memory):
                     resource_limits = {"cpu": str(cpu), "memory": str(memory)}
+            runtime_config = self._parse_source_runtime_init(source_spec)
+            if runtime_config is None:
+                return SnapshotRuntimeStatus(
+                    state=SnapshotState.FAILED,
+                    reason="snapshot_runtime_create_failed",
+                    message=(
+                        f"Cannot snapshot sandbox {sandbox_id}: its Sandbox CR "
+                        "runtime-init configuration could not be read or is invalid."
+                    ),
+                )
+            runtime_envs, execd_auth_enabled = runtime_config
         else:
             # Replay the same request even if the source CR has disappeared or changed.
             source_image = create_source.image
@@ -324,6 +338,8 @@ class FastSandboxSnapshotRuntime:
                         resource_limits=limits,
                         create_source=create_source,
                         pool_ref=pool_ref,
+                        runtime_envs=runtime_envs,
+                        execd_auth_enabled=execd_auth_enabled,
                     )
             if observed.state == SnapshotState.FAILED:
                 try:
@@ -352,6 +368,8 @@ class FastSandboxSnapshotRuntime:
             mode=mode,
             create_source=create_source,
             pool_ref=pool_ref,
+            runtime_envs=runtime_envs,
+            execd_auth_enabled=execd_auth_enabled,
         )
 
     def _try_source_sandbox_limits(
@@ -397,13 +415,49 @@ class FastSandboxSnapshotRuntime:
                 plural=SANDBOX_PLURAL,
                 name=sandbox_id,
             )
-        except Exception as exc:  # noqa: BLE001 - unreadable means unclassifiable
+        except Exception:  # noqa: BLE001 - never log source payloads from API errors
             logger.warning(
-                f"Failed to read Sandbox CR {namespace}/{sandbox_id} before "
-                f"snapshot: {exc}"
+                f"Failed to read Sandbox CR {namespace}/{sandbox_id} before snapshot"
             )
             return {}
         return cr if isinstance(cr, dict) else {}
+
+    @staticmethod
+    def _parse_source_runtime_init(spec: dict) -> tuple[dict[str, str], bool] | None:
+        """Capture immutable runtime-init configuration from a source Sandbox CR spec."""
+        bindings = spec.get("actionBindings", [])
+        if not isinstance(bindings, list):
+            return None
+        runtime_envs: dict[str, str] = {}
+        execd_auth_enabled = False
+        found_runtime_init = False
+        for binding in bindings:
+            if not isinstance(binding, dict) or not isinstance(binding.get("handler"), str):
+                return None
+            if binding["handler"] != "runtime-init":
+                continue
+            if found_runtime_init:
+                return None
+            found_runtime_init = True
+            raw_input = binding.get("input")
+            if not isinstance(raw_input, str):
+                return None
+            try:
+                payload = json.loads(raw_input)
+            except ValueError:
+                return None
+            if not isinstance(payload, dict):
+                return None
+            envs = payload.get("envs", {})
+            if not isinstance(envs, dict) or any(
+                not isinstance(key, str) or not isinstance(value, str)
+                for key, value in envs.items()
+            ):
+                return None
+            runtime_envs = dict(envs)
+            # Presence is authoritative even without local signing-key configuration.
+            execd_auth_enabled = "accessTokenHash" in payload or "accessTokenVerifier" in payload
+        return runtime_envs, execd_auth_enabled
 
     def get_snapshot_status(self, snapshot_id: str) -> SnapshotRuntimeStatus:
         return self.inspect_snapshot(snapshot_id)

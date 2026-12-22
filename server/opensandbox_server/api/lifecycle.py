@@ -18,7 +18,11 @@ from typing import List, Optional
 from fastapi import APIRouter, BackgroundTasks, Body, Header, HTTPException, Query, Request, status
 from fastapi.responses import Response
 
-from opensandbox_server.extensions import validate_extensions, validate_renew_policy_conflict
+from opensandbox_server.extensions import (
+    validate_extensions,
+    validate_renew_policy_conflict,
+    validate_runtime_init_extension,
+)
 from opensandbox_server.config import get_config
 from opensandbox_server.api.schema import (
     CreateSnapshotRequest,
@@ -117,6 +121,11 @@ async def create_sandbox(
 ) -> CreateSandboxResponse | Response:
     """Create a sandbox from an image, snapshot, template, or configured pool."""
     validate_extensions(request.extensions)
+    validate_runtime_init_extension(
+        request.extensions,
+        template_id=request.template_id,
+        snapshot_id=request.snapshot_id,
+    )
     validate_renew_policy_conflict(request.lifecycle, request.extensions)
     normalize_network_policy_actions(request.network_policy)
 

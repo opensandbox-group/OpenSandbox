@@ -17,7 +17,7 @@
 
 """Map OpenSandbox CreateSandboxRequest into FastPath v2 CreateSandboxRequest.
 
-The fsb backend accepts a strict subset of the public create contract.
+The fast-sandbox backend accepts a strict subset of the public create contract.
 Unsupported fields are rejected with a clear error instead of being silently
 ignored.
 """
@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from typing import Iterable, Optional
 
 from opensandbox_server.api.schema import CreateSandboxRequest
+from opensandbox_server.extensions.keys import BOOTSTRAP_EXECD_RUNTIME_INIT_KEY
 from opensandbox_server.services.constants import SandboxErrorCodes
 from opensandbox_server.services.fast_sandbox.network_policy import normalized_policy
 from opensandbox_server.services.fast_sandbox.generated import (
@@ -45,7 +46,15 @@ from opensandbox_server.services.fast_sandbox.generated import (
 # sandbox) — the binding's point is subject registration, not enforcement.
 DEFAULT_ALLOW_POLICY = {"defaultAction": "allow", "egress": []}
 
-SUPPORTED_EXTENSION_KEYS = frozenset({"poolRef"})
+SUPPORTED_EXTENSION_KEYS = frozenset({"poolRef", BOOTSTRAP_EXECD_RUNTIME_INIT_KEY})
+
+MAX_RUNTIME_INIT_INPUT_BYTES = 64 * 1024
+# Keep aligned with execd's ExecdConfigEnvBlacklist and template init flags.
+RUNTIME_INIT_RESERVED_ENVS = frozenset({
+    "EXECD_ACCESS_TOKEN", "EXECD_INIT", "EXECD_RUNTIME_INIT", "EXECD_INIT_AUTH",
+    "EXECD_ISOLATION_CONFIG", "EXECD_LIFECYCLE_CONFIG", "OPENSANDBOX_LIFECYCLE",
+    "EXECD_ENVS", "JUPYTER_HOST", "JUPYTER_TOKEN",
+})
 
 FSB_VOLUME_UUID_NS = uuid.UUID("6f70656e-7361-6e64-626f-782d66736231")
 FSB_VOLUME_MIB_BYTES = 1024 * 1024
@@ -62,7 +71,7 @@ FSB_RESERVED_MOUNT_PREFIXES = (
 )
 _FSB_ALLOWED_ACCESS_MODES = frozenset({"ReadWriteOnce", "ReadOnlyMany"})
 
-#: FastPath CreateSandboxRequest has no nullable timeout; fsb requires an explicit one.
+#: FastPath CreateSandboxRequest has no nullable timeout; fast-sandbox requires an explicit one.
 ERROR_TIMEOUT_REQUIRED = (
     "timeout is required on fsb: fast-sandbox persists an absolute "
     "expires_at in the first Create write and has no non-expiring sandboxes."
@@ -70,7 +79,7 @@ ERROR_TIMEOUT_REQUIRED = (
 
 
 class UnsupportedFieldError(ValueError):
-    """A CreateSandboxRequest field cannot be honored by the fsb backend."""
+    """A CreateSandboxRequest field cannot be honored by the fast-sandbox backend."""
 
     def __init__(
         self,
@@ -85,6 +94,19 @@ class UnsupportedFieldError(ValueError):
         self.reason = reason
         self.code = code
         self.status_code = status_code
+
+
+def resolve_runtime_init_enabled(request: CreateSandboxRequest) -> bool:
+    """Return whether ``extensions["bootstrap.execd.runtime-init"]`` opts into runtime-init."""
+    raw = (request.extensions or {}).get(BOOTSTRAP_EXECD_RUNTIME_INIT_KEY)
+    if raw is None:
+        return False
+    if raw == "enable":
+        return True
+    raise UnsupportedFieldError(
+        f"extensions[{BOOTSTRAP_EXECD_RUNTIME_INIT_KEY!r}]",
+        "must be 'enable'",
+    )
 
 
 def resolve_pool_ref(request: CreateSandboxRequest, fastpath_resource_pool: str) -> str:
@@ -110,6 +132,7 @@ def map_create_request(
     pool_resources: Optional[dict] = None,
     snapshot_limits: Optional[dict] = None,
     pool_is_resource_aware: bool = False,
+    execd_access_token_verifier: Optional[str] = None,
     pool_runtime: str = "",
     pool_volumes_enabled: bool = False,
     volume_default_size: str = "1Gi",
@@ -135,6 +158,12 @@ def map_create_request(
     ResourceAware pool replays them as per-sandbox ``resources.limits``.
     """
     _reject_unsupported_fields(request)
+    runtime_init_enabled = resolve_runtime_init_enabled(request)
+    if runtime_init_enabled and not request.snapshot_id:
+        raise UnsupportedFieldError(
+            f"extensions[{BOOTSTRAP_EXECD_RUNTIME_INIT_KEY!r}]",
+            "is only supported for templateId and snapshotId creates",
+        )
 
     if request._resolved_rootfs_only and pool_is_resource_aware:
         if pool_resources is not None and request.resource_limits is not None and "pids" in request.resource_limits.root:
@@ -149,7 +178,7 @@ def map_create_request(
     image = request.image
     if image is None or not image.uri.strip():
         # A fast-sandbox SandboxPool defines Infra Components and resources,
-        # not the workload image, so fsb rejects image-less requests even
+        # not the workload image, so fast-sandbox rejects image-less requests even
         # when extensions.poolRef is set.
         raise UnsupportedFieldError("image", "a non-empty image.uri is required on fsb")
 
@@ -179,7 +208,7 @@ def map_create_request(
         completion=pb2.CREATE_COMPLETION_READY,
     )
 
-    if request.env:
+    if request.env and not request.snapshot_id:
         for key, value in request.env.items():
             if value is None:
                 raise UnsupportedFieldError(
@@ -192,7 +221,7 @@ def map_create_request(
     if request.metadata:
         create.metadata.update(request.metadata)
 
-    # Every fsb sandbox registers an egress subject at create: the binding
+    # Every fast-sandbox sandbox registers an egress subject at create: the binding
     # is what makes the Fastlet run SET_BINDING (deny-first install, network
     # attachment) — the handler-relay surfaces (/policy/{uid},
     # /vault/{uid}) and the pause/resume state transfer attach to it. A
@@ -218,6 +247,35 @@ def map_create_request(
 
     if not request._resolved_rootfs_only and snapshot_limits is not None and pool_is_resource_aware:
         _set_resource_limits(create, snapshot_limits, "snapshotLimits")
+
+    if request.snapshot_id:
+        if runtime_init_enabled:
+            if request._resolved_snapshot_runtime_envs is None:
+                raise UnsupportedFieldError(
+                    "snapshotId",
+                    "snapshot lacks captured runtime env; capture a new snapshot before using runtime initialization",
+                )
+            if request._resolved_snapshot_execd_auth_enabled and not execd_access_token_verifier:
+                raise UnsupportedFieldError("snapshotId", "authenticated snapshot requires a new execd token")
+            envs = {**request._resolved_snapshot_runtime_envs, **(request.env or {})}
+            create.action_bindings.add(
+                handler="runtime-init",
+                input=_runtime_init_input(
+                    sandbox_id, envs, execd_access_token_verifier, preserve_runtime_state=True,
+                ),
+            )
+        else:
+            if request._resolved_snapshot_execd_auth_enabled:
+                raise UnsupportedFieldError(
+                    "snapshotId",
+                    f"authenticated snapshot requires extensions[{BOOTSTRAP_EXECD_RUNTIME_INIT_KEY!r}] = 'enable' "
+                    "to rebind execd credentials",
+                )
+            if request.env:
+                raise UnsupportedFieldError(
+                    "env",
+                    f"snapshot env requires extensions[{BOOTSTRAP_EXECD_RUNTIME_INIT_KEY!r}] = 'enable'",
+                )
 
     if request.volumes:
         volumes = _map_volumes(
@@ -246,6 +304,7 @@ def map_template_create_request(
     expires_at_unix_seconds: Optional[int] = None,
     template_machine: Optional[dict] = None,
     pool_is_resource_aware: bool = False,
+    execd_access_token_verifier: Optional[str] = None,
     pool_runtime: str = "",
     pool_volumes_enabled: bool = False,
     volume_default_size: str = "1Gi",
@@ -284,7 +343,7 @@ def map_template_create_request(
     if request.metadata:
         create.metadata.update(request.metadata)
 
-    # Same registration rule as map_create_request: every fsb sandbox gets
+    # Same registration rule as map_create_request: every fast-sandbox sandbox gets
     # an egress subject at create.
     if request.network_policy is not None:
         create.action_bindings.add(
@@ -302,6 +361,18 @@ def map_template_create_request(
     if pool_is_resource_aware:
         _set_resource_limits(create, template_machine, "templateMachine")
 
+    runtime_init_enabled = resolve_runtime_init_enabled(request)
+    if runtime_init_enabled:
+        create.action_bindings.add(
+            handler="runtime-init",
+            input=_runtime_init_input(sandbox_id, request.env or {}, execd_access_token_verifier),
+        )
+    elif request.env:
+        raise UnsupportedFieldError(
+            "env",
+            f"template env requires extensions[{BOOTSTRAP_EXECD_RUNTIME_INIT_KEY!r}] = 'enable'",
+        )
+
     if request.volumes:
         volumes = _map_volumes(
             request,
@@ -314,6 +385,46 @@ def map_template_create_request(
         create.volumes.extend(volumes)
 
     return create
+
+
+def _runtime_init_input(
+    sandbox_id: str,
+    env: dict[str, Optional[str]],
+    execd_access_token_verifier: Optional[str] = None,
+    *,
+    preserve_runtime_state: bool = False,
+) -> str:
+    for key, value in env.items():
+        try:
+            key_bytes = key.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise UnsupportedFieldError("env", "environment variable keys must be valid UTF-8") from exc
+        if not key_bytes or len(key_bytes) > 256:
+            raise UnsupportedFieldError("env", "environment variable keys must contain 1 to 256 UTF-8 bytes")
+        if "=" in key:
+            raise UnsupportedFieldError("env", "environment variable keys must not contain '='")
+        if key.upper() in RUNTIME_INIT_RESERVED_ENVS:
+            raise UnsupportedFieldError("env", f"environment variable {key!r} is reserved by execd")
+        if value is None:
+            raise UnsupportedFieldError("env", f"null value for environment variable {key!r} is not supported")
+        if "\x00" in key or "\x00" in value:
+            raise UnsupportedFieldError("env", "environment variable keys and values must not contain NUL")
+
+    # A new sandbox identity starts at generation 1; retries reuse the same input.
+    init_input = {
+        "sandboxId": sandbox_id,
+        "generation": 1,
+        "entrypointPolicy": "keep",
+        "preserveRuntimeState": preserve_runtime_state,
+        "envs": env,
+    }
+    if execd_access_token_verifier:
+        init_input["accessTokenHash"] = "sha256:" + execd_access_token_verifier.rsplit(":", 1)[-1]
+        init_input["accessTokenVerifier"] = execd_access_token_verifier
+    payload = json.dumps(init_input)
+    if len(payload.encode("utf-8")) > MAX_RUNTIME_INIT_INPUT_BYTES:
+        raise UnsupportedFieldError("env", "runtime-init binding input must not exceed 64 KiB")
+    return payload
 
 
 def _set_resource_limits(
@@ -767,7 +878,7 @@ def _reject_unsupported_fields(request: CreateSandboxRequest) -> None:
             )
         # idlePolicy is validated and persisted as a CR annotation by the service.
     # snapshotId is allowed: restore resolution replaced it with the snapshot
-    # artifact reference (restore_config.image) before routing reached fsb.
+    # artifact reference (restore_config.image) before routing reached fast-sandbox.
     if request.platform is not None:
         raise UnsupportedFieldError("platform", "scheduling is per Fastlet pool, not per sandbox")
     if request.resource_requests is not None:

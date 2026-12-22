@@ -452,6 +452,7 @@ def test_full_snapshot_restore_rejects_volumes():
         volumes=[Volume(name="v1", pvc=PVC(claimName="c1"), mountPath="/data")],
     )
     req.image = ImageSpec(uri="python:3.11")
+    req._resolved_snapshot_runtime_envs = {}
     with pytest.raises(UnsupportedFieldError) as exc_info:
         map_create_request(
             req,

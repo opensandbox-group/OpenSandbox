@@ -73,17 +73,20 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 		Name:      snapshot.Spec.SandboxName,
 		Namespace: snapshot.Namespace,
 	}, bs); err != nil {
+		if !errors.IsNotFound(err) {
+			return ctrl.Result{}, fmt.Errorf("get source BatchSandbox %s: %w", snapshot.Spec.SandboxName, err)
+		}
 		msg := fmt.Sprintf("failed to get BatchSandbox %s: %v", snapshot.Spec.SandboxName, err)
-		_ = r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "BatchSandboxLookupFailed", msg)
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "BatchSandboxLookupFailed", msg)
 	}
 
 	pod, err := r.findPodForSandbox(ctx, bs, snapshot.Namespace)
 	if err != nil {
-		msg := fmt.Sprintf("source pod not found: %v", err)
-		log.Error(err, msg)
-		_ = r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "SourcePodNotFound", msg)
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, fmt.Errorf("find source Pod for BatchSandbox %s: %w", bs.Name, err)
+	}
+	if pod == nil {
+		msg := fmt.Sprintf("source pod not found: no running pod found for BatchSandbox %s", bs.Name)
+		return ctrl.Result{}, r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "SourcePodNotFound", msg)
 	}
 	workloadContract, err := snapshotcontract.ContractFromPod(pod)
 	if err != nil {
@@ -297,16 +300,24 @@ func (r *SandboxSnapshotReconciler) handleDeletion(ctx context.Context, snapshot
 	return ctrl.Result{}, nil
 }
 
-// findPodForSandbox finds the running pod belonging to a BatchSandbox.
+// findPodForSandbox returns (nil, nil) only when the lookups found no running Pod.
+// Read errors must reach the reconciler so a temporary failure cannot fail the snapshot.
 func (r *SandboxSnapshotReconciler) findPodForSandbox(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, namespace string) (*corev1.Pod, error) {
-	alloc, err := parseSandboxAllocation(bs)
-	if err == nil && len(alloc.Pods) > 0 {
-		for _, podName := range alloc.Pods {
-			pod := &corev1.Pod{}
-			if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: podName}, pod); err == nil {
-				if pod.Status.Phase == corev1.PodRunning {
-					return pod, nil
-				}
+	getRunningPod := func(name string) (*corev1.Pod, error) {
+		pod := &corev1.Pod{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, pod); err != nil {
+			return nil, client.IgnoreNotFound(err)
+		}
+		if pod.Status.Phase != corev1.PodRunning {
+			return nil, nil
+		}
+		return pod, nil
+	}
+
+	if alloc, err := parseSandboxAllocation(bs); err == nil {
+		for _, name := range alloc.Pods {
+			if pod, err := getRunningPod(name); err != nil || pod != nil {
+				return pod, err
 			}
 		}
 	}
@@ -324,15 +335,7 @@ func (r *SandboxSnapshotReconciler) findPodForSandbox(ctx context.Context, bs *s
 		}
 	}
 
-	podName := batchSandboxPodName(bs, batchSandboxFirstPodIndex)
-	pod := &corev1.Pod{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: podName}, pod); err == nil {
-		if pod.Status.Phase == corev1.PodRunning {
-			return pod, nil
-		}
-	}
-
-	return nil, fmt.Errorf("no running pod found for BatchSandbox %s", bs.Name)
+	return getRunningPod(batchSandboxPodName(bs, batchSandboxFirstPodIndex))
 }
 
 func snapshotImageTag(snapshot *sandboxv1alpha1.SandboxSnapshot, bs *sandboxv1alpha1.BatchSandbox) string {

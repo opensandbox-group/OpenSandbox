@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -39,6 +41,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 	snapshotcontract "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/snapshot"
@@ -551,6 +555,135 @@ func TestSandboxSnapshotHandleCommitting_CreatesUnpauseJobWhenCommitJobFailed(t 
 	assert.Contains(t, cleanupContainer.Env, corev1.EnvVar{Name: "SOURCE_POD_UID", Value: "source-pod-uid"})
 	assert.Empty(t, cleanupJob.Spec.Template.Spec.ServiceAccountName)
 	assert.Equal(t, "node-a", cleanupJob.Spec.Template.Spec.NodeName)
+}
+
+// Exercise the controller's work queue with real status writes and a one-shot
+// failure at each source lookup. No test code requeues the snapshots.
+func TestSnapshotSourceLookup(t *testing.T) {
+	env := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		ErrorIfCRDPathMissing: true,
+		BinaryAssetsDirectory: getFirstFoundEnvTestBinaryDir(),
+	}
+	cfg, err := env.Start()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, env.Stop()) }()
+	scheme := k8sruntime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, batchv1.AddToScheme(scheme))
+	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
+	live, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
+	require.NoError(t, err)
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{Scheme: scheme, Metrics: metricsserver.Options{BindAddress: "0"}})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cases := []struct{ name, failReason string }{
+		{"sandbox", ""}, {"allocated", ""}, {"list", ""}, {"fallback", ""},
+		{"missing-sandbox", "BatchSandboxLookupFailed"}, {"missing-pod", "SourcePodNotFound"},
+	}
+	// Seed acknowledged Pending snapshots before starting the manager. This
+	// keeps finalizer and generation updates from masking a missing retry.
+	for _, tc := range cases {
+		bs := &sandboxv1alpha1.BatchSandbox{ObjectMeta: metav1.ObjectMeta{Name: tc.name, Namespace: "default"}}
+		podName := tc.name + "-0"
+		if tc.name == "allocated" {
+			bs.Spec.PoolRef = "pool"
+			podName = "pool-pod"
+			setSandboxAllocation(bs, sandboxAllocation{Pods: []string{podName}})
+		}
+		if tc.name != "missing-sandbox" {
+			require.NoError(t, live.Create(ctx, bs))
+		}
+		if tc.failReason == "" {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: bs.Namespace},
+				Spec:       corev1.PodSpec{NodeName: "node", Containers: []corev1.Container{{Name: "main", Image: "test"}}},
+			}
+			require.NoError(t, live.Create(ctx, pod))
+			pod.Status.Phase = corev1.PodRunning
+			require.NoError(t, live.Status().Update(ctx, pod))
+		}
+		snap := &sandboxv1alpha1.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: tc.name, Namespace: bs.Namespace, Finalizers: []string{sandboxSnapshotFinalizer}},
+			Spec:       sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: bs.Name},
+		}
+		require.NoError(t, live.Create(ctx, snap))
+		snap.Status.Phase = sandboxv1alpha1.SandboxSnapshotPhasePending
+		snap.Status.ObservedGeneration = snap.Generation
+		require.NoError(t, live.Status().Update(ctx, snap))
+	}
+
+	var sandboxReads, allocatedReads, listReads, fallbackReads atomic.Int32
+	readErr := apierrors.NewServiceUnavailable("temporary source read failure")
+	faults := interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			switch obj.(type) {
+			case *sandboxv1alpha1.BatchSandbox:
+				if key.Name == "sandbox" && sandboxReads.Add(1) == 1 {
+					return readErr
+				}
+			case *corev1.Pod:
+				if key.Name == "pool-pod" && allocatedReads.Add(1) == 1 {
+					return readErr
+				}
+				if key.Name == "fallback-0" && fallbackReads.Add(1) == 1 {
+					return readErr
+				}
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*corev1.PodList); ok {
+				selector := (&client.ListOptions{}).ApplyOptions(opts).LabelSelector
+				if selector != nil && selector.Matches(labels.Set{labelBatchSandboxNameKey: "list"}) && listReads.Add(1) == 1 {
+					return readErr
+				}
+			}
+			return c.List(ctx, list, opts...)
+		},
+	}
+	r := &SandboxSnapshotReconciler{
+		Client:           interceptor.NewClient(live, faults),
+		Scheme:           scheme,
+		Recorder:         mgr.GetEventRecorderFor("snapshot-test"),
+		SnapshotRegistry: "registry.example.com",
+	}
+	require.NoError(t, r.SetupWithManager(mgr))
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	defer func() {
+		cancel()
+		require.NoError(t, <-done)
+	}()
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := &sandboxv1alpha1.SandboxSnapshot{}
+			require.EventuallyWithT(t, func(check *assert.CollectT) {
+				require.NoError(check, live.Get(ctx, client.ObjectKey{Namespace: "default", Name: tc.name}, snap))
+				if tc.failReason != "" {
+					require.Equal(check, sandboxv1alpha1.SandboxSnapshotPhaseFailed, snap.Status.Phase)
+					cond := findSnapshotCondition(snap.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+					require.NotNil(check, cond)
+					require.Equal(check, tc.failReason, cond.Reason)
+					return
+				}
+				require.Equal(check, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, snap.Status.Phase)
+			}, 15*time.Second, 100*time.Millisecond)
+		})
+	}
+	for _, reads := range []*atomic.Int32{&sandboxReads, &allocatedReads, &listReads, &fallbackReads} {
+		require.GreaterOrEqual(t, reads.Load(), int32(2), "expected the injected failure and a subsequent read")
+	}
+	var jobs batchv1.JobList
+	require.NoError(t, live.List(ctx, &jobs))
+	var names []string
+	for _, job := range jobs.Items {
+		names = append(names, job.Name)
+	}
+	require.ElementsMatch(t, []string{"sandbox-commit", "allocated-commit", "list-commit", "fallback-commit"}, names)
 }
 
 func TestSandboxSnapshotHandleCommitting_ReportsUnpauseOutcome(t *testing.T) {
