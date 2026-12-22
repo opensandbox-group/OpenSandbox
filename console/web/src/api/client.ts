@@ -296,9 +296,12 @@ export const adminApi = {
       { method: 'POST', body: JSON.stringify(body ?? {}) },
     );
   },
-  listSnapshots: (tenant?: string) => {
+  listSnapshots: (tenant?: string, query?: Record<string, string | number | undefined>) => {
     const params = new URLSearchParams();
     if (tenant) params.set('tenant', tenant);
+    Object.entries(query ?? {}).forEach(([key, value]) => {
+      if (value !== undefined && value !== '') params.set(key, String(value));
+    });
     const qs = params.toString();
     return apiRequest<SnapshotListResponse>(`/api/admin/snapshots${qs ? `?${qs}` : ''}`);
   },

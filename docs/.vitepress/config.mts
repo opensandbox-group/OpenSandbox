@@ -57,7 +57,7 @@ export default withMermaid(defineConfig({
   ignoreDeadLinks: [/^https?:\/\/localhost/, /^\/benchmarks\/release-/],
   // Release notes (docs/releases/*) are GitHub Release bodies referenced
   // verbatim by the umbrella release workflow — not docs-site pages.
-  srcExclude: ["README.md", "releases/**"],
+  srcExclude: ["README.md", "releases/**", "superpowers/**"],
 
   head: [
     ["link", { rel: "icon", type: "image/svg+xml", href: "/favicon.svg" }],
