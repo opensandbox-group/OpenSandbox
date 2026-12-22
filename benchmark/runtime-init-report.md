@@ -5,46 +5,48 @@ description: Controlled A/B latency and throughput measurements for opt-in execd
 
 # `bootstrap.execd.runtime-init` Overhead Benchmark
 
-**Enabling `extensions["bootstrap.execd.runtime-init"] = "enable"` adds `6.6–8.7 ms` at `First Ping` P50 (`8.0–13.4 ms` at `API ACK` P50) for empty or small-env unsaturated creates and warm restores. Burst throughput at `c=128` and `c=256` matches or exceeds the baseline (`+1.3%` and `+3.1%`), Pause/Resume adds zero overhead (`skipped_restore`), and RootfsOnly snapshot restores show the largest delta (`API ACK +897.6 ms`, `First Ping +58.1 ms`).**
+**Measured by end-to-end `First Ping` P50, enabling `extensions["bootstrap.execd.runtime-init"] = "enable"` adds `6.6–8.7 ms` (`+7.8%` to `+12.4%`) for empty or small-env unsaturated creates and warm restores, `+12.1 ms` (`+17.0%`) at `64 env (~33 KiB)`, and `+58.1 ms` (`+6.2%`) for `RootfsOnly` snapshot restores. Enabling `runtime-init` shifts readiness waiting from `ACK→Ping` into `API ACK`, keeping post-ACK `ACK→Ping` at `7.1–9.7 ms`. Pause/Resume adds zero overhead (`skipped_restore`), and burst throughput at `c=128` and `c=256` matches or exceeds the baseline (`+1.3%` and `+3.1%`).**
 
 All variants ran on the same ACK bare-metal cluster, image build, and `SandboxPool` with the `runtime-init` action handler enabled, differing only by whether requests set `bootstrap.execd.runtime-init=enable`.
 
 ## Steady-State and Lifecycle Scenarios
 
-All latencies are in `ms` (`P50 / P99`); `Δ` is computed against the matched `OFF` baseline.
+All latencies are P50 values in `ms`; `ACK→Ping` is `First Ping − API ACK`, showing how readiness waiting shifts from post-ACK polling (`OFF`) into the synchronous create response (`ON`).
 
-| Scenario | Samples | OFF API ACK | ON API ACK | Δ API P50 | OFF First Ping | ON First Ping | Δ Ping P50 | Δ Cmd P50 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Serial (empty) | 20 | 58.0 / 69.5 | 70.0 / 82.8 | **+12.0** (+20.7%) | 71.4 / 81.9 | 79.7 / 91.5 | **+8.3** (+11.6%) | +5.1 |
-| Serial (16 env, ~1.3 KiB) | 20 | 58.0 / 69.5 | 71.4 / 88.0 | **+13.4** (+23.1%) | 71.4 / 81.9 | 79.6 / 95.8 | **+8.2** (+11.5%) | +6.1 |
-| Serial (64 env, ~33 KiB) | 20 | 58.0 / 69.5 | 75.7 / 93.7 | **+17.7** (+30.6%) | 71.4 / 81.9 | 83.5 / 101.4 | **+12.1** (+17.0%) | +9.8 |
-| Churn 10 RPS × 30 s | 300 | 58.6 / 91.1 | 71.0 / 105.1 | **+12.4** (+21.1%) | 70.2 / 108.3 | 78.9 / 113.7 | **+8.7** (+12.4%) | +6.9 |
-| Snapshot Full (env=2) | 5 | 75.6 / 154.2 | 83.6 / 179.0 | **+8.0** (+10.6%) | 84.7 / 187.9 | 91.3 / 187.3 | **+6.6** (+7.8%) | +5.3 |
-| Snapshot RootfsOnly (env=2) | 5 | 85.3 / 164.3 | 982.9 / 1,009.1 | **+897.6** (+1,052%) | 931.9 / 1,062.5 | 990.0 / 1,018.2 | **+58.1** (+6.2%) | +57.8 |
+| Scenario | Samples | OFF ACK | OFF `ACK→Ping` | OFF `First Ping` | ON ACK | ON `ACK→Ping` | ON `First Ping` | `Δ First Ping` | `Δ First Cmd` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Serial (empty) | 20 | 58.0 | 13.4 | 71.4 | 70.0 | **9.7** | 79.7 | **+8.3 (+11.6%)** | +5.1 (+1.8%) |
+| Serial (16 env, ~1.3 KiB) | 20 | 58.0 | 13.4 | 71.4 | 71.4 | **8.2** | 79.6 | **+8.2 (+11.5%)** | +6.1 (+2.2%) |
+| Serial (64 env, ~33 KiB) | 20 | 58.0 | 13.4 | 71.4 | 75.7 | **7.8** | 83.5 | **+12.1 (+17.0%)** | +9.8 (+3.4%) |
+| Churn 10 RPS × 30 s | 300 | 58.6 | 11.6 | 70.2 | 71.0 | **7.9** | 78.9 | **+8.7 (+12.4%)** | +6.9 (+2.4%) |
+| Snapshot Full (env=2) | 5 | 75.6 | 9.1 | 84.7 | 83.6 | **7.7** | 91.3 | **+6.6 (+7.8%)** | +5.3 (+1.8%) |
+| Snapshot RootfsOnly (env=2) | 5 | 85.3 | **846.6** | 931.9 | 982.9 | **7.1** | 990.0 | **+58.1 (+6.2%)** | +57.8 (+5.1%) |
 
-- **Moderate env payload scaling:** Growing from an empty payload to `64 env (~33 KiB)` adds `+5.7 ms` to `API ACK` P50 and `+3.8 ms` to `First Ping` P50.
+- **Ready at ACK:** With `runtime-init` enabled, `ACK→Ping` drops to `7.1–9.7 ms` across all unsaturated scenarios — most visibly on `RootfsOnly`, where `846.6 ms` of post-ACK polling shifts into `API ACK` (`85.3 → 982.9 ms`) while total `First Ping` rises by `+58.1 ms` (`+6.2%`).
+- **Low tail overhead:** `First Ping` P99 measured `81.9 → 91.5 ms` (`Serial empty`), `81.9 → 95.8 ms` (`16 env`), `81.9 → 101.4 ms` (`64 env`), `108.3 → 113.7 ms` (`Churn`), `187.9 → 187.3 ms` (`Snapshot Full`), and `1,062.5 → 1,018.2 ms` (`Snapshot RootfsOnly`).
+- **Moderate env payload scaling:** Growing from an empty payload to `64 env (~33 KiB)` adds `+3.8 ms` to `First Ping` P50 (`+5.7 ms` to `API ACK` P50).
 - **Endpoint lookup:** `GetEndpoint(44772)` P50 measured `6.8 ms` (OFF), `7.0 ms` (ON empty), `6.2 ms` (ON 16 env), and `6.0 ms` (ON 64 env).
 - **Pause / Resume (`N=10`):** `pause_total` P50 / P99 measured `134.4 / 146.3 ms` (OFF) and `131.5 / 136.9 ms` (ON); `resume_ping` P50 / P99 measured `554.9 / 589.6 ms` (OFF) and `567.2 / 585.5 ms` (ON); `resume_cmd` P50 / P99 measured `780.9 / 815.0 ms` (OFF) and `795.0 / 818.5 ms` (ON).
 - **Immediate `GET /metrics` check:** 5 consecutive `GET /metrics` calls issued immediately after `POST /v1/sandboxes` (with `runtime-init=enable`) all returned `HTTP/1.1 200 OK` with valid CPU and memory readings.
 
 ![Steady-State and Lifecycle Latency](../docs/public/images/runtime-init-20261221-latency.png)
 
-**Metric basis:** `API ACK` measures `POST /v1/sandboxes` round-trip latency; `First Ping` measures elapsed time from create start to the first `200 OK` from `GET /ping` through `ingress-gateway`. Warmups were 3 (`Serial`), 1 (`Snapshot`), and 1 (`Pause/Resume`); `Churn` ran at an unsaturated steady 10 RPS.
+**Metric basis:** `First Ping` measures elapsed time from create start to the first `200 OK` from `GET /ping` through `ingress-gateway`; `API ACK` measures `POST /v1/sandboxes` round-trip latency. Warmups were 3 (`Serial`), 1 (`Snapshot`), and 1 (`Pause/Resume`); `Churn` ran at an unsaturated steady 10 RPS.
 
 ## Burst Create Concurrency
 
 Each concurrency level ran `N = c` requests with full drain and cooldown between runs; every tier achieved a **100%** success rate.
 
-| Concurrency | Variant | Success | Throughput (RPS) | Δ vs OFF | API ACK P50 / P99 | First Ping P50 / P99 | First Cmd P50 / P99 |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `c=32` | OFF | 32/32 | 62.75 | — | 230.4 / 267.2 | 258.1 / 298.6 | 470.0 / 509.4 |
-| `c=32` | ON (empty) | 32/32 | 69.87 | +11.3% | 168.8 / 235.5 | 180.8 / 249.1 | 391.9 / 457.7 |
-| `c=64` | OFF | 64/64 | 103.90 | — | 252.3 / 388.6 | 263.5 / 404.6 | 474.7 / 615.8 |
-| `c=64` | ON (empty) | 64/64 | 92.09 | -11.4%* | 270.1 / 475.3 | 283.7 / 485.3 | 491.2 / 694.6 |
-| `c=128` | OFF | 128/128 | 145.79 | — | 407.1 / 651.5 | 512.8 / 663.0 | 727.4 / 874.2 |
-| `c=128` | ON (empty) | 128/128 | 147.64 | +1.3% | 432.3 / 648.0 | 476.2 / 657.3 | 684.2 / 865.9 |
-| `c=256` | OFF | 256/256 | 153.48 | — | 709.6 / 1,426.1 | 816.7 / 1,437.2 | 1,027.9 / 1,647.4 |
-| `c=256` | ON (empty) | 256/256 | 158.22 | +3.1% | 715.1 / 1,397.3 | 840.5 / 1,406.0 | 1,049.7 / 1,614.3 |
+| Concurrency | Variant | Success | Throughput (RPS) | Δ Throughput | ACK / `ACK→Ping` P50 | `First Ping` P50 / P99 | `Δ First Ping` P50 | `First Cmd` P50 / P99 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `c=32` | OFF | 32/32 | 62.75 | — | 230.4 / 27.7 | 258.1 / 298.6 | — | 470.0 / 509.4 |
+| `c=32` | ON (empty) | 32/32 | 69.87 | +11.3% | 168.8 / 12.1 | 180.8 / 249.1 | -77.3 (-29.9%)* | 391.9 / 457.7 |
+| `c=64` | OFF | 64/64 | 103.90 | — | 252.3 / 11.2 | 263.5 / 404.6 | — | 474.7 / 615.8 |
+| `c=64` | ON (empty) | 64/64 | 92.09 | -11.4%* | 270.1 / 13.6 | 283.7 / 485.3 | +20.2 (+7.7%) | 491.2 / 694.6 |
+| `c=128` | OFF | 128/128 | 145.79 | — | 407.1 / 105.7 | 512.8 / 663.0 | — | 727.4 / 874.2 |
+| `c=128` | ON (empty) | 128/128 | 147.64 | +1.3% | 432.3 / 43.9 | 476.2 / 657.3 | -36.7 (-7.1%) | 684.2 / 865.9 |
+| `c=256` | OFF | 256/256 | 153.48 | — | 709.6 / 107.1 | 816.7 / 1,437.2 | — | 1,027.9 / 1,647.4 |
+| `c=256` | ON (empty) | 256/256 | 158.22 | +3.1% | 715.1 / 125.4 | 840.5 / 1,406.0 | +23.8 (+2.9%) | 1,049.7 / 1,614.3 |
 
 *\*`c=32` and `c=64` rows reflect single runs and exhibit run-to-run jitter.*
 
@@ -89,4 +91,4 @@ The table below combines `fastlet` `handler="runtime-init"` execution logs (`pre
 
 ## Operating Envelope
 
-**`bootstrap.execd.runtime-init` adds `6.6–8.7 ms` at `First Ping` P50 for warm creates and Full snapshot restores, `0 ms` for Pause/Resume, and negligible throughput impact at `c=128` and `c=256`.** Callers relying on `RootfsOnly` snapshot restores should budget for `~1 s` synchronous `API ACK` latency (`982.9 ms` P50).
+**Measured by end-to-end `First Ping`, `bootstrap.execd.runtime-init` adds `+6.6–8.7 ms` (`+7.8%` to `+12.4%`) for warm creates and Full snapshot restores, `+58.1 ms` (`+6.2%`) for `RootfsOnly` snapshot restores, `+2.9%` at `c=256`, and `0 ms` for Pause/Resume.** Because `runtime-init` moves readiness waiting into `API ACK`, callers with strict HTTP create timeouts on `RootfsOnly` restores should account for `~1 s` synchronous `API ACK` latency (`982.9 ms` P50).
