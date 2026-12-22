@@ -85,6 +85,14 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 	if err != nil {
 		close(done)
 		wg.Wait()
+		// Recorded as finished, so the id the init event reports has a status.
+		c.storeCommandKernel(session, &commandKernel{
+			stdoutPath: stdoutPath,
+			stderrPath: stderrPath,
+			startedAt:  startAt,
+			content:    request.commandContent(),
+		})
+		c.markCommandFinished(session, 255, err.Error())
 		request.Hooks.OnExecuteInit(session)
 		request.Hooks.OnExecuteError(&execute.ErrorOutput{EName: "CommandExecError", EValue: err.Error()})
 		log.ErrorWithCommandID(session, "command: start failed: %v", err)
@@ -102,10 +110,16 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 		isBackground: false,
 	}
 	c.storeCommandKernel(session, kernel)
-	request.Hooks.OnExecuteInit(session)
 
-	err = cmd.Wait()
-	close(done)
+	err = errors.New("command wait did not complete")
+	safego.Go(func() {
+		defer close(done)
+		// Observe exit independently of blocked init or output callbacks.
+		err = cmd.Wait()
+	})
+
+	request.Hooks.OnExecuteInit(session)
+	<-done
 	wg.Wait()
 	if err == nil {
 		c.markCommandFinished(session, 0, "")
@@ -182,6 +196,15 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 		log.ErrorWithCommandID(session, "command: start failed: %v", err)
 		pipe.Close() // best-effort
 		cancel()
+		c.storeCommandKernel(session, &commandKernel{
+			stdoutPath:   stdoutPath,
+			stderrPath:   stderrPath,
+			startedAt:    startAt,
+			content:      request.commandContent(),
+			isBackground: true,
+		})
+		c.markCommandFinished(session, 255, err.Error())
+		request.Hooks.OnExecuteInit(session)
 		return fmt.Errorf("failed to start commands: %w", err)
 	}
 

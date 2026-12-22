@@ -108,6 +108,53 @@ func TestRunCommand_WindowsBackgroundPassesQuotesToCmdUnchanged(t *testing.T) {
 	require.Equal(t, "\"hi\"\r\n", string(output))
 }
 
+func TestRunCommand_WindowsStartFailureHasStatus(t *testing.T) {
+	for _, language := range []Language{Command, BackgroundCommand} {
+		t.Run(string(language), func(t *testing.T) {
+			c := NewController("", "")
+			var status *CommandStatus
+			var statusErr error
+			req := &ExecuteCodeRequest{
+				Language: language,
+				Argv:     []string{filepath.Join(t.TempDir(), "missing.exe")},
+				Cwd:      t.TempDir(),
+			}
+			req.Hooks.OnExecuteInit = func(id string) { status, statusErr = c.GetCommandStatus(id) }
+			req.SetDefaultHooks()
+
+			err := c.Execute(req)
+
+			require.Equal(t, language == BackgroundCommand, err != nil)
+			require.NoError(t, statusErr)
+			require.NotNil(t, status, "the init event must be sent")
+			require.False(t, status.Running)
+			require.NotNil(t, status.ExitCode)
+			require.Equal(t, 255, *status.ExitCode)
+			require.NotEmpty(t, status.Error)
+		})
+	}
+}
+
+// A client that is slow to read the init event must not turn a command that
+// already exited into a timeout.
+func TestRunCommand_WindowsDelayedInitKeepsExitResult(t *testing.T) {
+	c := NewController("", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	var gotErr *execute.ErrorOutput
+	completed := false
+	req := &ExecuteCodeRequest{Code: "exit 0", Cwd: t.TempDir()}
+	req.SetDefaultHooks()
+	req.Hooks.OnExecuteInit = func(string) { <-ctx.Done() }
+	req.Hooks.OnExecuteError = func(err *execute.ErrorOutput) { gotErr = err }
+	req.Hooks.OnExecuteComplete = func(time.Duration) { completed = true }
+
+	require.NoError(t, c.runCommand(ctx, req))
+	require.Nil(t, gotErr)
+	require.True(t, completed)
+}
+
 func TestRunCommand_WindowsRunsQuotedExecutablePath(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "dir with space")
 	require.NoError(t, os.Mkdir(dir, 0o755))
