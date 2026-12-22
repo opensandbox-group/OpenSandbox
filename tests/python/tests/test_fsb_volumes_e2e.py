@@ -940,7 +940,7 @@ for pid in os.listdir("/proc"):
     if not pid.isdigit():
         continue
     try:
-        cmdline = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+        cmdline = open(f"/proc/{pid}/cmdline", "rb").read().split(bytes([0]))
         cwd_link = os.readlink(f"/proc/{pid}/cwd")
         cwd_dev = os.stat(f"/proc/{pid}/cwd").st_dev
     except OSError:
