@@ -213,11 +213,106 @@ class VolumeStoreRenderTest(unittest.TestCase):
         bad_cases = [
             {"VOLUME_STORE_DRIVER": "bogus"},
             {"VOLUME_STORE_DRIVER": "juicefs", "VOLUME_STORE_EXISTING_CLAIM": "pvc-1"},
+            {"VOLUME_STORE_PER_NODE_MOUNT": "maybe"},
+            {"VOLUME_STORE_NFS_VERS": "3.0"},
         ]
         for env_vars in bad_cases:
             with self.subTest(env_vars=env_vars):
                 proc = self._run_sourced("true", check=False, **env_vars)
                 self.assertNotEqual(proc.returncode, 0)
+
+    def test_self_hosted_nfs4_renders_per_node_host_to_container_kind_and_pool(self):
+        kind_rendered = self._run_sourced(
+            'render_kind_config; cat "$GEN_DIR/kind-cluster.yaml"',
+            VOLUME_STORE="1",
+            VOLUME_STORE_DRIVER="nfs4",
+            VOLUME_STORE_HOST_PATH="/var/lib/fast-sandbox-volumes",
+        ).stdout
+        kind_doc = yaml.safe_load(kind_rendered)
+        nodes_by_role = {n["role"]: n for n in kind_doc["nodes"]}
+        self.assertEqual(set(nodes_by_role.keys()), {"control-plane", "worker"})
+        for role in ("control-plane", "worker"):
+            vol_mounts = [
+                m
+                for m in nodes_by_role[role]["extraMounts"]
+                if m["containerPath"] == "/var/lib/fast-sandbox-volumes"
+            ]
+            self.assertEqual(len(vol_mounts), 1)
+            self.assertEqual(vol_mounts[0]["hostPath"], f"/var/lib/fast-sandbox-volumes/{role}")
+            self.assertEqual(vol_mounts[0]["propagation"], "HostToContainer")
+
+        for profile in PROFILES:
+            pool_rendered = self._run_sourced(
+                'TEMPLATE_ID=tpl-1; render_pool; cat "$GEN_DIR/$POOL_PROFILE.yaml"',
+                POOL_MODE=_pool_mode(profile),
+                VOLUME_STORE="1",
+                VOLUME_STORE_DRIVER="nfs4",
+            ).stdout
+            doc = yaml.safe_load(pool_rendered)
+            pod_spec = doc["spec"]["fastletTemplate"]["spec"]
+            containers = {c["name"]: c for c in pod_spec["containers"]}
+            fastlet_env = {e["name"]: e["value"] for e in containers["fastlet"]["env"]}
+            self.assertEqual(
+                fastlet_env["FAST_SANDBOX_VOLUME_MOUNT_PATH"], "/var/lib/fast-sandbox-volumes/store"
+            )
+            self.assertEqual(fastlet_env["FAST_SANDBOX_VOLUME_DRIVER"], "nfs4")
+            self.assertEqual(fastlet_env["FAST_SANDBOX_VOLUME_DELIVERY_MODE"], "hostpath")
+            mounts = {m["name"]: m for m in containers["fastlet"]["volumeMounts"]}
+            self.assertEqual(
+                mounts["volume-store"]["mountPath"], "/var/lib/fast-sandbox-volumes/store"
+            )
+            self.assertEqual(mounts["volume-store"]["mountPropagation"], "HostToContainer")
+            volumes = {v["name"]: v for v in pod_spec["volumes"]}
+            self.assertEqual(
+                volumes["volume-store"]["hostPath"]["path"], "/var/lib/fast-sandbox-volumes/store"
+            )
+
+    def test_nfs4_mount_options_and_exports_generation(self):
+        cases = [
+            ("4.0", "0", "", "vers=4.0,hard,timeo=600,retrans=2"),
+            ("4.0", "1", "", "vers=4.0,nosharecache,hard,timeo=600,retrans=2"),
+            ("4.1", "1", "", "vers=4.1,nosharecache,hard,timeo=600,retrans=2"),
+            ("4.2", "1", "", "vers=4.2,nosharecache,hard,timeo=600,retrans=2"),
+            ("3", "1", "", "vers=3,nolock,nosharecache,hard,timeo=600,retrans=2"),
+            ("4.0", "1", "nocto", "vers=4.0,nosharecache,hard,timeo=600,retrans=2,nocto"),
+            (
+                "4.0",
+                "1",
+                "local_lock=all",
+                "vers=4.0,nosharecache,hard,timeo=600,retrans=2,local_lock=all",
+            ),
+        ]
+        for vers, secondary, extra, expected in cases:
+            with self.subTest(vers=vers, secondary=secondary, extra=extra):
+                out = self._run_sourced(
+                    f'volume_store_nfs4_mount_opts "{vers}" "{secondary}" "{extra}"',
+                    VOLUME_STORE="1",
+                    VOLUME_STORE_DRIVER="nfs4",
+                ).stdout
+                self.assertEqual(out, expected)
+
+        exports = self._run_sourced(
+            "volume_store_nfs4_exports_line",
+            VOLUME_STORE="1",
+            VOLUME_STORE_DRIVER="nfs4",
+            VOLUME_STORE_NFS_EXPORT_PATH="/var/lib/fast-sandbox-nfs-export",
+            VOLUME_STORE_NFS_FSID="3701",
+        ).stdout.strip()
+        self.assertEqual(
+            exports,
+            "/var/lib/fast-sandbox-nfs-export 127.0.0.1(rw,sync,no_root_squash,no_subtree_check,fsid=3701)",
+        )
+
+    def test_per_node_mount_path_colliding_with_stateroot_is_rejected(self):
+        proc = self._run_sourced(
+            "render_kind_config",
+            check=False,
+            VOLUME_STORE="1",
+            VOLUME_STORE_DRIVER="nfs4",
+            VOLUME_STORE_MOUNT_PATH="/var/lib/fast-sandbox/volumes",
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("collides with root or StateRoot", proc.stderr + proc.stdout)
 
 
 if __name__ == "__main__":

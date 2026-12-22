@@ -705,7 +705,7 @@ PY""",
             ],
             metadata={"origin": "fsb-volumes-e2e-pause-resume"},
         )
-        cordoned_node = ""
+        drained_fastlet = ""
         try:
             # Write baseline payload + start a background process holding an open FD on the volume.
             pre_digest = (
@@ -746,8 +746,9 @@ PY""",
                 (await _run_ok(sbx, "cut -d' ' -f1 /proc/uptime")).strip()
             )
             source_node = ""
+            source_fastlet = ""
             if VOLUME_MULTINODE and _kubectl_available():
-                source_node, _ = _sandbox_node_and_fastlet(sbx.id)
+                source_node, source_fastlet = _sandbox_node_and_fastlet(sbx.id)
 
             await sbx.pause()
             await _wait_until(
@@ -756,12 +757,33 @@ PY""",
                 "sandbox Paused",
             )
 
-            # Force cross-node cold-cache Resume when running on a multi-node cluster.
-            if VOLUME_MULTINODE and source_node and _kubectl_available():
-                cordon = _kubectl("cordon", source_node, check=False)
-                if cordon.returncode == 0:
-                    cordoned_node = source_node
-                    logger.info("cordoned source node %s to force cross-node resume", source_node)
+            # Force cross-node cold-cache Resume when running on a multi-node cluster:
+            # wait for checkpoint publication (soft Preferred affinity) and mark the
+            # source Fastlet Pod draining so FastPath places Resume on another node.
+            if VOLUME_MULTINODE and source_node and source_fastlet and _kubectl_available():
+                await _wait_until(
+                    lambda: _checkpoint_published(sbx.id),
+                    timedelta(minutes=4),
+                    "checkpoint Published before cross-node resume",
+                )
+                ann = _kubectl(
+                    "-n",
+                    VOLUME_KUBE_NS,
+                    "annotate",
+                    "pod",
+                    source_fastlet,
+                    "fast-sandbox.io/draining=true",
+                    "--overwrite",
+                    check=False,
+                )
+                if ann.returncode == 0:
+                    drained_fastlet = source_fastlet
+                    logger.info(
+                        "marked source fastlet %s on %s draining to force cross-node resume",
+                        source_fastlet,
+                        source_node,
+                    )
+                    await asyncio.sleep(2.0)
 
             resumed = await Sandbox.resume(
                 sbx.id,
@@ -770,13 +792,18 @@ PY""",
             )
             assert await resumed.is_healthy()
 
-            if cordoned_node:
-                target_node, _ = _sandbox_node_and_fastlet(resumed.id)
-                logger.info("pause/resume placement: %s -> %s", source_node, target_node)
-                if target_node:
-                    assert target_node != source_node, (
-                        f"expected cross-node resume off {source_node}, landed on {target_node}"
-                    )
+            if drained_fastlet:
+                target_node, target_fastlet = _sandbox_node_and_fastlet(resumed.id)
+                logger.info(
+                    "pause/resume placement: %s (%s) -> %s (%s)",
+                    source_node,
+                    source_fastlet,
+                    target_node,
+                    target_fastlet,
+                )
+                assert target_node and target_node != source_node, (
+                    f"expected cross-node resume off {source_node}, landed on {target_node} ({target_fastlet})"
+                )
 
             uptime_after = float(
                 (await _run_ok(resumed, "cut -d' ' -f1 /proc/uptime")).strip()
@@ -797,8 +824,16 @@ PY""",
             ).strip().splitlines()[-1]
             assert post_digest == pre_digest
         finally:
-            if cordoned_node:
-                _kubectl("uncordon", cordoned_node, check=False)
+            if drained_fastlet:
+                _kubectl(
+                    "-n",
+                    VOLUME_KUBE_NS,
+                    "annotate",
+                    "pod",
+                    drained_fastlet,
+                    "fast-sandbox.io/draining-",
+                    check=False,
+                )
             await _kill_and_wait_gone(manager, sbx.id)
 
         _maybe_e2fsck_claim(claim)
@@ -1595,6 +1630,29 @@ async def _sandbox_absent(manager: SandboxManager, sandbox_id: str) -> bool:
         return False
     except SandboxApiException as exc:
         return exc.status_code == 404
+
+
+def _checkpoint_published(sandbox_id: str) -> bool:
+    """Return True when the Sandbox CR checkpoint is remote-durable (Published)."""
+    proc = _kubectl(
+        "-n",
+        VOLUME_KUBE_NS,
+        "get",
+        "sandbox",
+        sandbox_id,
+        "-o",
+        "json",
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return False
+    doc = json.loads(proc.stdout)
+    runtime = (doc.get("status") or {}).get("runtime") or {}
+    ckpt = runtime.get("checkpoint") or {}
+    if not ckpt.get("manifestRef"):
+        return False
+    pub_state = ckpt.get("publishState") or ""
+    return pub_state in ("", "Published")
 
 
 def _pool_has_ready_fastlet(pool_name: str, *, exclude_pod: str = "") -> bool:

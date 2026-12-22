@@ -29,12 +29,12 @@ on:
         type: boolean
         default: false
       verify_volumes:
-        description: Enable OSEP-0037 volumeStore and run test_fsb_volumes_e2e.py (Tier 1 posix CI)
+        description: Enable OSEP-0037 volumeStore and run test_fsb_volumes_e2e.py (Tier 1 posix or opt-in Tier 2 nfs4)
         required: false
         type: boolean
         default: false
       volume_store_driver:
-        description: OSEP-0037 volumeStore driver profile when verify_volumes is true
+        description: OSEP-0037 volumeStore driver profile when verify_volumes is true (posix | nfs4)
         required: false
         type: string
         default: posix
