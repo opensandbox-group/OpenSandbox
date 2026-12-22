@@ -96,6 +96,11 @@ class TestYamlOutput:
 
 
 class TestTableOutput:
+    def test_print_dict_literal_key(self, capsys: pytest.CaptureFixture[str]) -> None:
+        fmt = OutputFormatter("table", color=False)
+        fmt.print_dict({"items[draft]": "value"})
+        assert "items[draft]" in capsys.readouterr().out
+
     def test_print_dict_contains_values(self, capsys: pytest.CaptureFixture[str]) -> None:
         fmt = OutputFormatter("table", color=False)
         fmt.print_dict({"host": "example.com", "port": 8080}, title="Config")

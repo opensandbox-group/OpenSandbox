@@ -1,0 +1,85 @@
+# Example: a volume-enabled fast-sandbox SandboxPool (sandbox.fast.io/v1alpha2).
+#
+# Extends manifests/examples/sandboxpool-fast-sandbox.yaml for OSEP-0037
+# persistent virtio-blk volumes. Requires the fast-sandbox chart installed with
+# `runtime.volumeStore.enabled=true` so firecracker-agent probes the shared
+# volumeStore and labels ready nodes with `fast-sandbox.io/volume-store-ready=true`.
+#
+# opensandbox-server's PoolCRReader checks `FAST_SANDBOX_VOLUME_MOUNT_PATH` on
+# the `fastlet` container to advertise `volumes_enabled` for this pool. Keep
+# the mountPath, driver, and delivery mode aligned with `runtime.volumeStore.*`
+# in manifests/charts/fast-sandbox/values.yaml.
+apiVersion: sandbox.fast.io/v1alpha2
+kind: SandboxPool
+metadata:
+  name: shared-volumes-pool
+  namespace: opensandbox-dataplane
+spec:
+  runtime: firecracker
+  sandboxResources:
+    cpu: "1"
+    memory: 2Gi
+    pids: 256
+  capacity:
+    poolMin: 5
+    poolMax: 10
+    bufferMin: 0
+    bufferMax: 2
+  maxSandboxesPerPod: 4
+  fastletTemplate:
+    spec:
+      containers:
+      - name: fastlet
+        image: opensandbox/fsb-fastlet:release-1.3.2-rc.1
+        imagePullPolicy: IfNotPresent
+        env:
+        - name: FAST_SANDBOX_RUNTIME_AGENT_SOCKET
+          value: /run/fast-sandbox/firecracker/runtime.sock
+        # Required by opensandbox-server PoolCRReader (volumes_enabled) and
+        # fastlet VolumeDriver assembly.
+        - name: FAST_SANDBOX_VOLUME_MOUNT_PATH
+          value: /var/lib/fast-sandbox/volumes
+        # Match runtime.volumeStore.driver: "auto" | "nfs4" | "juicefs" | "cephfs" | "posix".
+        - name: FAST_SANDBOX_VOLUME_DRIVER
+          value: auto
+        # Match runtime.volumeStore delivery mode: "hostpath" (existingClaim="")
+        # or "csi-pvc" (Kernel-CSI RWX existingClaim).
+        - name: FAST_SANDBOX_VOLUME_DELIVERY_MODE
+          value: hostpath
+        volumeMounts:
+        - name: agent-socket
+          mountPath: /run/fast-sandbox/firecracker
+        # hostPath mode (mandatory for host systemd JuiceFS; also works with
+        # /etc/fstab NFSv4.0+, CephFS, or local posix). For Kernel-CSI RWX PVC
+        # mode (FAST_SANDBOX_VOLUME_DELIVERY_MODE=csi-pvc), remove
+        # mountPropagation and switch the volume below to persistentVolumeClaim.
+        - name: volume-store
+          mountPath: /var/lib/fast-sandbox/volumes
+          mountPropagation: HostToContainer
+      volumes:
+      - name: agent-socket
+        hostPath:
+          path: /run/fast-sandbox/firecracker
+          type: DirectoryOrCreate
+      - name: volume-store
+        hostPath:
+          path: /var/lib/fast-sandbox/volumes
+          type: DirectoryOrCreate
+        # Kernel-CSI RWX PVC alternative (bind a static PV/PVC with the same
+        # claimName in both systemNamespace and resourceNamespace pointing to
+        # the identical export root; unsupported for FUSE/JuiceFS):
+        # persistentVolumeClaim:
+        #   claimName: fsb-nas-rwx
+      nodeSelector:
+        fast-sandbox.io/firecracker-node: "true"
+        fast-sandbox.io/volume-store-ready: "true"
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchLabels:
+                  app: sandbox-fastlet
+              topologyKey: kubernetes.io/hostname
+  warmImages: []

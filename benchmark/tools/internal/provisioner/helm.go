@@ -323,6 +323,10 @@ func buildServerConfigToml(resourceNS, fastpathEndpoint, poolName, execdImage, e
 host = "0.0.0.0"
 port = 80
 api_key = ""
+# Disable server backpressure cap so high-concurrency suites (e.g. egress-scale
+# combined-2N at N=999 with 1,960+ simultaneous PATCHes) measure data-plane
+# limits rather than the single-replica 1024 default.
+limit_concurrency = 0
 
 [log]
 level = "INFO"

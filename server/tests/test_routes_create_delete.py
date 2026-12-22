@@ -171,6 +171,24 @@ def test_create_sandbox_rejects_invalid_request(
     }
 
 
+@pytest.mark.parametrize("value", ["enable", "true", "false", ""])
+def test_create_sandbox_rejects_runtime_init_extension_on_image_request(
+    client: TestClient,
+    auth_headers: dict,
+    sample_sandbox_request: dict,
+    value: str,
+) -> None:
+    payload = {
+        **sample_sandbox_request,
+        "extensions": {"bootstrap.execd.runtime-init": value},
+    }
+    response = client.post("/v1/sandboxes", headers=auth_headers, json=payload)
+
+    assert response.status_code == 400
+    assert response.json()["code"] == "SANDBOX::INVALID_PARAMETER"
+    assert "bootstrap.execd.runtime-init" in response.json()["message"]
+
+
 @pytest.mark.parametrize(
     ("network_policy", "location", "error_type"),
     [

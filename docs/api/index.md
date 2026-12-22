@@ -41,7 +41,7 @@ Manages sandboxes, snapshots, Fast Sandbox golden-image templates, port endpoint
 
 | Method & Route | Description |
 | --- | --- |
-| `GET / PUT / PATCH / DELETE /sandboxes/{sandboxId}/networkpolicy` | Inspect, replace, merge, or remove outbound egress rules (persists CR intent on Fast Sandbox; proxies sidecar `/policy` on container backends, supporting `?dropEstablished=true`) |
+| `GET / PATCH / DELETE /sandboxes/{sandboxId}/networkpolicy` | Inspect, merge, or remove outbound egress rules (persists CR intent on Fast Sandbox; proxies sidecar `/policy` on container backends, supporting `?dropEstablished=true`) |
 | `POST / GET / PATCH / DELETE /sandboxes/{sandboxId}/credential-vault` | Manage sandbox [Credential Vault](/guides/credential-vault) state (plus sanitized `/credentials` and `/bindings` reads; secret values are write-only and never returned) |
 
 ### Snapshots & Fast Sandbox Templates
