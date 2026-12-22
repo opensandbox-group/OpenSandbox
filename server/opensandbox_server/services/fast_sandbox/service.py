@@ -1096,7 +1096,10 @@ class FastSandboxService(SandboxService, ExtensionService):
             raise self._fastpath_http_error(exc) from exc
         finally:
             self._cr_reader.track_external_write(
-                namespace, sandbox_id, confirm=_confirm_cr_delete(uid)
+                namespace,
+                sandbox_id,
+                confirm=_confirm_cr_delete(uid),
+                pre_delete_resource_version=metadata.get("resourceVersion"),
             )
 
     def pause_sandbox(self, sandbox_id: str) -> None:

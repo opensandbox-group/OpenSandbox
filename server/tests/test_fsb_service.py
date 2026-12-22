@@ -1307,6 +1307,31 @@ def test_rejected_create_does_not_leave_orphaned_pending_write(persisted_fsb, mo
     assert informer.list_if_synced() is not None
 
 
+def test_delete_watch_before_rpc_return_keeps_lists_cached(persisted_fsb, monkeypatch):
+    client, fake, service, sandbox_id = persisted_fsb
+    k8s = service._cr_reader._client
+    api = k8s._custom_objects_api
+    url = f"/v1/sandboxes/{sandbox_id}"
+    assert client.get(url).status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync()
+    delete = service._fastpath.delete_sandbox
+
+    def delete_with_early_watch(namespace, name, *, expected_uid):
+        deleted = deepcopy(fake.crs[(namespace, name)])
+        delete(namespace, name, expected_uid=expected_uid)
+        deleted["metadata"]["resourceVersion"] = "deleted"
+        informer._handle_event({"type": "DELETED", "object": deleted})
+
+    monkeypatch.setattr(service._fastpath, "delete_sandbox", delete_with_early_watch)
+    assert client.delete(url).status_code == 204
+    lists_before = api.list_namespaced_custom_object.call_count
+    assert client.get("/v1/sandboxes").json()["items"] == []
+    assert FastSandboxInventory(service.cr_reader).snapshot("ns-1") == []
+    assert api.list_namespaced_custom_object.call_count == lists_before
+    assert sandbox_id not in informer._pending_writes
+
+
 def test_delete_with_finalizer_keeps_lists_cached_after_deletion_timestamp(persisted_fsb):
     client, fake, service, sandbox_id = persisted_fsb
     k8s = service._cr_reader._client

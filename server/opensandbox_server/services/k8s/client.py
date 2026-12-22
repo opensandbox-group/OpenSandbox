@@ -376,11 +376,14 @@ class K8sClient:
         name: str,
         *,
         confirm: Optional[Callable[[Dict[str, Any]], bool]] = None,
+        pre_delete_resource_version: Optional[str] = None,
     ) -> None:
         """Track an external control-plane write to one object without invalidating other objects."""
         informer = self._lookup_informer(group, version, plural, namespace)
         if informer:
-            informer.track_external_write(name, confirm=confirm)
+            informer.track_external_write(
+                name, confirm=confirm, pre_delete_resource_version=pre_delete_resource_version
+            )
 
     def stop_informers(self) -> None:
         with self._informers_lock:

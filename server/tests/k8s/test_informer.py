@@ -401,6 +401,30 @@ class TestWorkloadInformerPendingWrites:
         assert informer.list_if_synced() == [cached]
         assert informer._pending_writes == {}
 
+    def test_early_external_delete_does_not_mask_a_pending_recreate(self):
+        informer = self._synced_informer(_obj("foo", "old"))
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "gone")})
+        informer.track_external_write("foo", confirm=lambda cr: cr["metadata"]["uid"] == "new")
+        informer.track_external_write("foo", pre_delete_resource_version="old")
+
+        assert informer.list_if_synced() is None
+        recreated = _obj("foo", "recreated")
+        recreated["metadata"]["uid"] = "new"
+        informer._handle_event({"type": "ADDED", "object": recreated})
+        assert informer.list_if_synced() == [recreated]
+
+    def test_absence_cannot_confirm_external_delete_of_unseen_version(self):
+        informer = self._synced_informer(_obj("foo", "old"))
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "gone")})
+        # A live GET found a new object before its ADDED event reached the cache.
+        informer.track_external_write("foo", pre_delete_resource_version="new")
+
+        assert informer.list_if_synced() is None
+        informer._handle_event({"type": "ADDED", "object": _obj("foo", "new")})
+        assert informer.get_if_synced("foo") is None
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "deleted")})
+        assert informer.list_if_synced() == []
+
     def test_external_write_failing_confirm_predicate_stays_pending(self):
         informer = self._synced_informer(_obj("foo", "1"), _obj("other", "1"))
 

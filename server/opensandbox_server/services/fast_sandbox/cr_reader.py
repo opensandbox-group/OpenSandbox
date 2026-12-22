@@ -280,11 +280,18 @@ class SandboxCRReader:
         sandbox_id: str,
         *,
         confirm: Optional[Callable[[dict], bool]] = None,
+        pre_delete_resource_version: Optional[str] = None,
     ) -> None:
         with self._lock:
             if self._client is not None:
                 self._client.track_custom_object_external_write(
-                    GROUP, VERSION, PLURAL, namespace, sandbox_id, confirm=confirm
+                    GROUP,
+                    VERSION,
+                    PLURAL,
+                    namespace,
+                    sandbox_id,
+                    confirm=confirm,
+                    pre_delete_resource_version=pre_delete_resource_version,
                 )
 
     def close(self) -> None:

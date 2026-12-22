@@ -262,6 +262,7 @@ class WorkloadInformer:
         name: str,
         *,
         confirm: Optional[Callable[[Dict[str, Any]], bool]] = None,
+        pre_delete_resource_version: Optional[str] = None,
     ) -> None:
         """Bypass the cache for one object after an external write lacking resourceVersion.
 
@@ -271,13 +272,25 @@ class WorkloadInformer:
         otherwise a subsequent linearizable live GET/LIST promotes it to the
         observed ``resourceVersion`` (or ``_DELETED``), and any LIST started
         after the write clears it unconditionally.
+
+        For a delete, pass the target's pre-delete resourceVersion so a
+        DELETED event received before the RPC returned can confirm it.
         """
         if not name:
             self.invalidate()
             return
-        token = _PendingExternalWrite(confirm=confirm)
         with self._lock:
             self._write_sequence += 1
+            # A LIST resets the version history. If we saw the exact pre-delete
+            # version since then and the object is gone, WATCH already removed it.
+            # Absence alone could just mean WATCH hasn't delivered ADDED yet.
+            if (
+                pre_delete_resource_version
+                and name not in self._cache
+                and pre_delete_resource_version in self._observed_resource_versions.get(name, ())
+            ):
+                return
+            token = _PendingExternalWrite(confirm=confirm)
             if _is_confirmed_external_write(token, self._cache.get(name)):
                 return
             self._pending_writes.setdefault(name, {})[token] = self._write_sequence
