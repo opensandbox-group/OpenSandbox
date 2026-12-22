@@ -47,6 +47,9 @@ type fastSandboxNftApplier interface {
 	ApplyPolicy(ctx context.Context, s subject.Subject, pol *policy.NetworkPolicy) error
 	ApplyAlwaysRulesReload(ctx context.Context, portFloor []policy.PortRange, pols map[subject.Subject]*policy.NetworkPolicy) error
 	Remove(ctx context.Context, s subject.Subject) error
+	Quarantine(ctx context.Context, s subject.Subject) error
+	RemoveKeepingQuarantine(ctx context.Context, s subject.Subject) error
+	ClearQuarantine(ctx context.Context, s subject.Subject) error
 }
 
 // fastSandboxNftBatchApplier is an optional extension implemented by
@@ -70,10 +73,9 @@ type alwaysRuleReloadLoader interface {
 // installs deny-first enforcement (nft + gateway DNS redirect + MITM
 // interception) under the registry lock.
 type fastSandboxPolicyServer struct {
-	ctx  context.Context
-	reg  *subject.MemoryRegistry
-	nft  fastSandboxNftApplier
-	scan *subjectScanRuntime
+	ctx context.Context
+	reg *subject.MemoryRegistry
+	nft fastSandboxNftApplier
 
 	// actionGate serializes registry writers without making cancellation wait
 	// for a mutex holder. Vault transactions use mu, never this gate.
@@ -149,6 +151,8 @@ type fastSandboxPolicyServer struct {
 	// alwaysLoader polls the operator always-rule files; nil disables the
 	// reload job. Wired by SetAlwaysRuleLoader at profile assembly.
 	alwaysLoader alwaysRuleReloadLoader
+
+	scan *subjectScanRuntime
 
 	maxEgressRules int // 0 = unlimited; cap len(Egress) for relay PUT/PATCH
 

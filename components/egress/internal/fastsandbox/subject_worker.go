@@ -46,12 +46,11 @@ const subjectReadyACKWait = 50 * time.Millisecond
 // Only run uses client methods, including Pending: handlers never wait on its
 // mutex. Neither registry callbacks nor the worker acquire an action gate.
 type fastSandboxSubjectDrain struct {
-	wake            chan struct{}
-	done            chan struct{}
-	cancel          context.CancelFunc
-	current         *fastSandboxSubjectEpoch
-	scanSuspensions map[subject.Subject]subjectScanSuspension
-	tlsAdmission    bool // configured credential-bound mode; immutable once enabled
+	wake         chan struct{}
+	done         chan struct{}
+	cancel       context.CancelFunc
+	current      *fastSandboxSubjectEpoch
+	tlsAdmission bool // configured credential-bound mode; immutable once enabled
 	// Unbounded: action intents are recorded only inside the serial actionGate,
 	// so growth is limited by action rate; stale intents are dropped before send.
 	// Child publication replaces the queue with the current replay set.
@@ -63,6 +62,7 @@ type fastSandboxSubjectDrain struct {
 	snapshots            map[subject.Subject]*fastSandboxSubjectSnapshot // immutable latest committed inputs, retained across child restart
 	fences               map[subject.Subject]subject.Fencing             // successful registrations minus actual retirements; observation only
 	acked                map[subject.Subject]fastSandboxSubjectACK       // confirmed intent, never the mirror at confirmation time
+	scanSuspensions      map[subject.Subject]subjectScanSuspension       // valid only for the current process epoch and registration
 	registrations        map[subject.Subject]uint64                      // current registration instance, even when the fence is reused
 	authorityGenerations map[subject.Subject]uint64                      // suspend fence within each registration, guarded by s.mu
 	installFailed        map[subject.Subject]bool                        // current registration cannot install in the active child
@@ -644,21 +644,7 @@ func (d *fastSandboxSubjectDrain) recordResultLocked(ctx context.Context, s *fas
 		delete(d.degraded, "subject_ipc_unavailable")
 	}
 	if intent.scanSuspend && receipt.LifecycleSequence != 0 && s.subjectIntentCurrentLocked(intent) {
-		if current, ok := d.scanSuspensions[intent.subj]; ok && current.epoch == epoch && current.registration == intent.registration {
-			switch receipt.Result.Outcome {
-			case "suspended":
-				current.confirmed = err == nil
-				d.scanSuspensions[intent.subj] = current
-			case "subject_unknown":
-				current.registerBeforeRetry = true
-				d.scanSuspensions[intent.subj] = current
-			case "subject_generation_mismatch":
-				// Rebind or child replacement will install a fresh registration.
-				d.degradeLocked("subject_generation_mismatch")
-			default:
-				delete(d.scanSuspensions, intent.subj)
-			}
-		}
+		d.recordScanSuspendLocked(intent, receipt.Result.Outcome, err)
 	}
 	if err == nil {
 		return

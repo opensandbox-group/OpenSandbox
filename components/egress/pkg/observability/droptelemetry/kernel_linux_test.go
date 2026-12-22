@@ -167,12 +167,11 @@ collect:
 			seen[string(p.Reason)+":"+p.Proto]++
 			require.True(t, p.SrcIP.IsLoopback())
 			require.True(t, p.HookKnown)
-			const nfInetLocalIn, nfInetLocalOut = 1, 3
 			if p.Reason == droptelemetry.SubjectInputDeny {
-				require.EqualValues(t, nfInetLocalIn, p.Hook)
+				require.EqualValues(t, droptelemetry.HookInput, p.Hook)
 				require.False(t, p.SampledAt.IsZero(), "INPUT samples carry the kernel observation time")
 			} else {
-				require.EqualValues(t, nfInetLocalOut, p.Hook)
+				require.EqualValues(t, droptelemetry.HookOutput, p.Hook)
 			}
 			if p.SampledAt.IsZero() {
 				t.Log("OUTPUT sample had no kernel timestamp")

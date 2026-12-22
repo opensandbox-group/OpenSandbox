@@ -17,7 +17,6 @@ package fastsandbox
 import (
 	"context"
 	"fmt"
-	"net"
 	"net/netip"
 	"sync"
 	"time"
@@ -33,15 +32,6 @@ import (
 	slogger "github.com/alibaba/opensandbox/internal/logger"
 	"github.com/alibaba/opensandbox/internal/safego"
 )
-
-// All-mode interception has no Subject lifecycle receiver to confirm transport
-// revocation. Disabled MITM needs no receiver; retain its existing validation.
-func ValidateSubjectScanInterception(profile string, c scan.Config, mode InterceptionMode, transparent bool) error {
-	if profile == constants.ProfileFastSandbox && c.Mode == "quarantine" && transparent && !mode.installReceiver {
-		return fmt.Errorf("Fast Sandbox quarantine with transparent MITM requires credential-bound interception; use detect with all interception")
-	}
-	return nil
-}
 
 type subjectScanBinding struct {
 	fence    subject.Fencing
@@ -72,7 +62,12 @@ func newSubjectScan(c scan.Config, store *subjectQuarantineStore, restored map[s
 	if c.Mode == "off" {
 		return nil
 	}
-	q := &subjectScanRuntime{cfg: c, store: store, isolated: make(map[subject.Subject]netip.Addr), bindings: make(map[subject.Subject]*subjectScanBinding), wake: make(chan struct{}, 1), notices: make(chan events.ScanEvent, 64)}
+	q := &subjectScanRuntime{
+		cfg: c, store: store,
+		isolated: make(map[subject.Subject]netip.Addr),
+		bindings: make(map[subject.Subject]*subjectScanBinding),
+		wake:     make(chan struct{}, 1), notices: make(chan events.ScanEvent, 64),
+	}
 	for s, ip := range restored {
 		q.isolated[s] = ip
 		q.bindings[s] = nil // Reserve capacity for this marker until replay or retirement.
@@ -100,6 +95,7 @@ func (q *subjectScanRuntime) signal() {
 	default:
 	}
 }
+
 func (q *subjectScanRuntime) isIsolated(s subject.Subject) bool {
 	if q == nil {
 		return false
@@ -109,7 +105,9 @@ func (q *subjectScanRuntime) isIsolated(s subject.Subject) bool {
 	_, ok := q.isolated[s]
 	return ok
 }
+
 func (q *subjectScanRuntime) persisted(s subject.Subject) (bool, error) { return q.isIsolated(s), nil }
+
 func (q *subjectScanRuntime) registered(s subject.Subject, fence subject.Fencing, ip, gateway netip.Addr) {
 	if q == nil {
 		return
@@ -131,6 +129,7 @@ func (q *subjectScanRuntime) registered(s subject.Subject, fence subject.Fencing
 	q.bindings[s] = next
 	q.signal()
 }
+
 func (q *subjectScanRuntime) setActive(s subject.Subject, active bool) {
 	if q == nil {
 		return
@@ -145,14 +144,18 @@ func (q *subjectScanRuntime) setActive(s subject.Subject, active bool) {
 		}
 	}
 }
+
 func (q *subjectScanRuntime) observe(srv *fastSandboxPolicyServer, p droptelemetry.Packet) {
-	if q == nil || !p.HookKnown || (p.Hook != 2 && p.Hook != 1) || p.SampledAt.IsZero() || p.SampledAt.After(time.Now()) || !p.SrcIP.IsValid() || p.SrcIP.Zone() != "" || !droptelemetry.ValidReason(p.Reason) {
+	if q == nil || !p.HookKnown || p.SampledAt.IsZero() || p.SampledAt.After(time.Now()) ||
+		!p.SrcIP.IsValid() || p.SrcIP.Zone() != "" || !droptelemetry.ValidReason(p.Reason) {
 		return
 	}
 	// SubjectInputDeny and shared INPUT drops do not carry a trustworthy
 	// pre-DNAT tuple. GatewayMITMDirect identifies the separate direct-access
 	// drop after the terminal per-subject DNAT verdict; validate its endpoint.
-	if p.Reason == droptelemetry.SubjectInputDeny || (p.Hook == 1 && p.Reason != droptelemetry.GatewayMITMDirect) || (p.Hook == 2 && p.Reason == droptelemetry.GatewayMITMDirect) {
+	direct := p.Hook == droptelemetry.HookInput && p.Reason == droptelemetry.GatewayMITMDirect
+	forward := p.Hook == droptelemetry.HookForward && p.Reason != droptelemetry.SubjectInputDeny && p.Reason != droptelemetry.GatewayMITMDirect
+	if !direct && !forward {
 		return
 	}
 	select {
@@ -182,7 +185,7 @@ func (q *subjectScanRuntime) observe(srv *fastSandboxPolicyServer, p droptelemet
 	if b == nil || b.fence != fence || b.ip != p.SrcIP.Unmap() || b.since.IsZero() || !p.SampledAt.After(b.since) || b.pending != nil || b.notified {
 		return
 	}
-	if p.Hook == 1 && (p.Proto != "tcp" || q.inputPort == 0 || p.DstPort != q.inputPort || !b.gateway.IsValid() || p.DstIP.Unmap() != b.gateway) {
+	if direct && (p.Proto != "tcp" || q.inputPort == 0 || p.DstPort != q.inputPort || !b.gateway.IsValid() || p.DstIP.Unmap() != b.gateway) {
 		return
 	}
 	if b.detector == nil {
@@ -193,6 +196,7 @@ func (q *subjectScanRuntime) observe(srv *fastSandboxPolicyServer, p droptelemet
 		q.signal()
 	}
 }
+
 func (q *subjectScanRuntime) run(ctx context.Context, srv *fastSandboxPolicyServer) {
 	safego.Go(func() {
 		for {
@@ -237,6 +241,7 @@ func (q *subjectScanRuntime) run(ctx context.Context, srv *fastSandboxPolicyServ
 		}
 	}
 }
+
 func (q *subjectScanRuntime) enforce(ctx context.Context, srv *fastSandboxPolicyServer, s subject.Subject, b *subjectScanBinding) error {
 	fence, ok := srv.reg.Fence(s)
 	q.mu.Lock()
@@ -254,14 +259,8 @@ func (q *subjectScanRuntime) enforce(ctx context.Context, srv *fastSandboxPolicy
 		if err := q.store.save(s, b.ip); err != nil {
 			return err
 		}
-		applier, ok := srv.nft.(interface {
-			Quarantine(context.Context, subject.Subject) error
-		})
-		if !ok {
-			return fmt.Errorf("subject containment unavailable")
-		}
 		applyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := applier.Quarantine(applyCtx, s)
+		err := srv.nft.Quarantine(applyCtx, s)
 		cancel()
 		if err != nil {
 			return err
@@ -270,34 +269,30 @@ func (q *subjectScanRuntime) enforce(ctx context.Context, srv *fastSandboxPolicy
 		b.kernel = true
 		q.mu.Unlock()
 	}
-	event := "egress.scan_detected"
 	if q.cfg.Mode == "quarantine" {
 		if !srv.subjectScanSuspendConfirmed(s, b.fence) {
 			return fmt.Errorf("subject transport suspension unconfirmed")
 		}
 		telemetry.SetSubjectQuarantineActive(q.count())
 		telemetry.RecordSubjectQuarantine(string(ev.Trigger))
-		event = "egress.quarantined"
 	}
 	q.mu.Lock()
 	b.notified = true
 	b.pending = nil
 	q.mu.Unlock()
-	evidence := make([]string, 0, len(ev.Evidence))
-	for _, ep := range ev.Evidence {
-		evidence = append(evidence, ep.String())
-	}
 	srv.mu.RLock()
 	id := srv.subjSandbox[s]
 	srv.mu.RUnlock()
-	log.Logger.With(slogger.Field{Key: "opensandbox.event", Value: event}, slogger.Field{Key: "sandbox_id", Value: id}, slogger.Field{Key: "subject_id", Value: string(s)}, slogger.Field{Key: "profile", Value: "fast-sandbox"}, slogger.Field{Key: "trigger", Value: string(ev.Trigger)}, slogger.Field{Key: "evidence", Value: evidence}).Warnf("subject scan detection")
+	notice := q.cfg.Event(ev, constants.ProfileFastSandbox, id, string(s))
+	log.Logger.With(slogger.Field{Key: "opensandbox.event", Value: notice.Event}, slogger.Field{Key: "sandbox_id", Value: id}, slogger.Field{Key: "subject_id", Value: notice.SubjectID}, slogger.Field{Key: "profile", Value: notice.Profile}, slogger.Field{Key: "trigger", Value: notice.Trigger}, slogger.Field{Key: "evidence", Value: notice.Evidence}).Warnf("subject scan detection")
 	select {
-	case q.notices <- events.ScanEvent{Event: event, SandboxID: id, SubjectID: string(s), Profile: "fast-sandbox", Trigger: string(ev.Trigger), Evidence: evidence, Timestamp: ev.Timestamp}:
+	case q.notices <- notice:
 	default:
 		log.Warnf("subject scan notification queue full")
 	}
 	return nil
 }
+
 func (q *subjectScanRuntime) count() int64 {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -311,141 +306,8 @@ func (q *subjectScanRuntime) count() int64 {
 	return count
 }
 
-// Terminal removal/takeover must confirm marker deletion before acknowledging
-// retirement; otherwise a restart could isolate an unrelated slot successor.
-func (q *subjectScanRuntime) forget(s subject.Subject) {
-	if q == nil {
-		return
-	}
-	q.mu.Lock()
-	delete(q.isolated, s)
-	delete(q.bindings, s)
-	q.mu.Unlock()
-	telemetry.SetSubjectQuarantineActive(q.count())
-}
-
-// Called under the action gate, before registration. Covers persisted owners
-// not yet replayed into the registry after egress restarted.
-func (s *fastSandboxPolicyServer) prepareSubjectScanBinding(subj subject.Subject, ip netip.Addr) error {
-	q := s.scan
-	if q == nil {
-		return nil
-	}
-	q.mu.Lock()
-	var stale []subject.Subject
-	for owner, held := range q.isolated {
-		if owner != subj && held.IsValid() && held == ip.Unmap() {
-			stale = append(stale, owner)
-		}
-	}
-	q.mu.Unlock()
-	for _, owner := range stale {
-		// Registered owners retire inside RegisterAndEnforce's takeover callback.
-		if _, registered := s.reg.Fence(owner); registered {
-			continue
-		}
-		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
-		err := s.removeSubjectRules(ctx, owner)
-		cancel()
-		if err != nil {
-			return err
-		}
-		// Slot reuse before replay proves nothing about the old Subject's
-		// lifetime. Persist its decision before releasing the address, and
-		// keep the in-memory owner for retry if the kernel update fails.
-		if err := q.store.detach(owner); err != nil {
-			return err
-		}
-		if err := s.clearSubjectScanAddress(owner); err != nil {
-			return err
-		}
-		q.mu.Lock()
-		q.isolated[owner] = netip.Addr{}
-		q.mu.Unlock()
-	}
-	return nil
-}
-func (q *subjectScanRuntime) configureDNS() error {
-	if q == nil || q.cfg.Webhook == "" {
-		return nil
-	}
-	// Pod-originated control traffic never matches a quarantined slot address.
-	var dial func(context.Context, string, string) (net.Conn, error)
-	var err error
-	dial, err = scan.ControlDNS(q.cfg.Webhook, "/etc/hosts", "/etc/resolv.conf", nil)
-	if err != nil {
-		return err
-	}
-	q.send, err = events.NewScanWebhook(q.cfg.Webhook, dial)
-	return err
-}
-
-type subjectScanSuspension struct {
-	epoch               *fastSandboxSubjectEpoch
-	registration        uint64
-	confirmed           bool
-	registerBeforeRetry bool
-}
-
-// All lifecycle IPC stays on the existing serial worker, outside business locks.
-func (s *fastSandboxPolicyServer) queueSubjectScanSuspendLocked(subj subject.Subject) {
-	d := s.subjectDrain
-	if d == nil || d.current == nil || !s.scan.isIsolated(subj) {
-		return
-	}
-	fence, ok := d.fences[subj]
-	if !ok {
-		return
-	}
-	target := mustSubjectTarget(subj, fence)
-	if old, exists := d.scanSuspensions[subj]; exists && old.epoch == d.current && old.registration == d.registrations[subj] {
-		if !old.registerBeforeRetry {
-			return
-		}
-		// An absent receiver has not drained the slot. Register fences its
-		// source address before the subsequent Suspend can confirm closure.
-		ip := s.subjAtt[subj].IP
-		if !ip.IsValid() {
-			return
-		}
-		d.queue.push(fastSandboxSubjectIntent{subj: subj, fence: fence, target: target, epoch: d.current, registration: old.registration, sourceAddresses: []netip.Addr{ip}})
-	}
-	if d.scanSuspensions == nil {
-		d.scanSuspensions = make(map[subject.Subject]subjectScanSuspension)
-	}
-	d.scanSuspensions[subj] = subjectScanSuspension{epoch: d.current, registration: d.registrations[subj]}
-	d.dropInstallsLocked(target)
-	d.authorityGenerations[subj]++
-	delete(d.acked, subj)
-	d.wakeACKWaitersLocked(subj)
-	d.queue.push(fastSandboxSubjectIntent{subj: subj, fence: fence, target: target, suspend: true, scanSuspend: true, epoch: d.current, registration: d.registrations[subj]})
-	d.signal()
-}
-func (s *fastSandboxPolicyServer) subjectScanSuspendConfirmed(subj subject.Subject, fence subject.Fencing) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	d := s.subjectDrain
-	if d == nil {
-		return true
-	} // MITM disabled; all-mode quarantine is validated at startup.
-	if !s.fenceMatchesLocked(subj, fence) || d.current == nil {
-		return false
-	}
-	s.queueSubjectScanSuspendLocked(subj)
-	state := d.scanSuspensions[subj]
-	return state.epoch == d.current && state.registration == d.registrations[subj] && state.confirmed
-}
-func (s *fastSandboxPolicyServer) retrySubjectScanSuspensions() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if d := s.subjectDrain; d != nil {
-		for subj := range d.fences {
-			s.queueSubjectScanSuspendLocked(subj)
-		}
-	}
-}
 func (q *subjectScanRuntime) updateAddress(subj subject.Subject, ip netip.Addr) error {
-	if q == nil || !q.isIsolated(subj) {
+	if !q.isIsolated(subj) {
 		return nil
 	}
 	if err := q.store.save(subj, ip); err != nil {
@@ -457,41 +319,15 @@ func (q *subjectScanRuntime) updateAddress(subj subject.Subject, ip netip.Addr) 
 	return nil
 }
 
-func (s *fastSandboxPolicyServer) clearSubjectScan(subj subject.Subject) error {
-	q := s.scan
-	if q == nil {
+func (q *subjectScanRuntime) configureDNS() error {
+	if q == nil || q.cfg.Webhook == "" {
 		return nil
 	}
-	if q.store != nil {
-		if err := q.store.remove(subj); err != nil {
-			return err
-		}
-	}
-	if err := s.clearSubjectScanAddress(subj); err != nil {
+	// Pod-originated control traffic never matches a quarantined slot address.
+	dial, err := scan.ControlDNS(q.cfg.Webhook, constants.SystemHostsPath, constants.SystemResolvPath, nil)
+	if err != nil {
 		return err
 	}
-	q.forget(subj)
-	return nil
-}
-
-func (s *fastSandboxPolicyServer) clearSubjectScanAddress(subj subject.Subject) error {
-	if nft, ok := s.nft.(interface {
-		ClearQuarantine(context.Context, subject.Subject) error
-	}); ok {
-		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
-		defer cancel()
-		return nft.ClearQuarantine(ctx, subj)
-	}
-	return nil
-}
-
-func (s *fastSandboxPolicyServer) removeSubjectRules(ctx context.Context, subj subject.Subject) error {
-	if s.scan.isIsolated(subj) {
-		if nft, ok := s.nft.(interface {
-			RemoveKeepingQuarantine(context.Context, subject.Subject) error
-		}); ok {
-			return nft.RemoveKeepingQuarantine(ctx, subj)
-		}
-	}
-	return s.nft.Remove(ctx, subj)
+	q.send, err = events.NewScanWebhook(q.cfg.Webhook, dial)
+	return err
 }

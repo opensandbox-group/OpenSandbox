@@ -146,19 +146,13 @@ func Run(ctx context.Context, cfg config.Config, upstreamSpec *mitmproxy.Upstrea
 	// so configmap-mounted rule changes need no restart.
 	fastSandboxSrv.SetAlwaysRuleLoader(loader)
 
-	// Register the configured state-directory basenames BEFORE either
-	// constructor runs: the volume-root restriction must recognize the
-	// configured sibling as ours even on custom-named deployments.
 	vaultDir := cfg.FastSandbox.VaultDir
 	policyDir := cfg.FastSandbox.PolicyDir
 	if policyDir == "" {
 		log.Fatalf("fast-sandbox policy persistence: OPENSANDBOX_EGRESS_POLICY_DIR is required (the recorded policy is egress-held state)")
 	}
-	registerStateDirName(vaultDir)
-	registerStateDirName(policyDir)
-	// Both persisters use <uid>.json and seal markers; aliased directories would corrupt each other's state.
-	if vaultDir != "" && policyDir != "" && sameStateDir(vaultDir, policyDir) {
-		log.Fatalf("fast-sandbox policy persistence: OPENSANDBOX_EGRESS_POLICY_DIR must differ from OPENSANDBOX_EGRESS_VAULT_DIR (both resolve to %s)", policyDir)
+	if err := registerStateDirs(policyDir, vaultDir); err != nil {
+		log.Fatalf("fast-sandbox policy persistence: %v", err)
 	}
 
 	// A configured but unusable vault directory must fail startup rather than silently break acknowledged durability.
@@ -300,8 +294,8 @@ func Run(ctx context.Context, cfg config.Config, upstreamSpec *mitmproxy.Upstrea
 		proxy,
 		constants.LogSkipFilePath,
 		cfg.Observability.BlockedWebhook,
-		"/etc/hosts",
-		"/etc/resolv.conf",
+		constants.SystemHostsPath,
+		constants.SystemResolvPath,
 	)
 	if err != nil {
 		log.Fatalf("%v", err)

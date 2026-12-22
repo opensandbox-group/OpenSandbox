@@ -39,28 +39,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type subjectScanNft struct {
-	*fakeNft
-	quarantineErr error
-	calls         int
-}
-
-func (f *subjectScanNft) Quarantine(context.Context, subject.Subject) error {
-	f.calls++
-	return f.quarantineErr
-}
-func subjectScanHarness(t *testing.T, mode string) (*fastSandboxPolicyServer, *subjectScanRuntime, *subjectScanNft, map[string]*fakeVaultFile) {
+func subjectScanHarness(t *testing.T, mode string) (*fastSandboxPolicyServer, *subjectScanRuntime, *fakeNft, map[string]*fakeVaultFile) {
 	t.Helper()
-	s, _, n := fastSandboxTestServer(t)
-	nft := &subjectScanNft{fakeNft: n}
-	s.nft = nft
+	s, _, nft := fastSandboxTestServer(t)
 	files := map[string]*fakeVaultFile{}
-	store := &subjectQuarantineStore{dir: t.TempDir(), file: func(path string) (vaultFileStore, error) {
+	store := &subjectQuarantineStore{}
+	store.state.dir = t.TempDir()
+	store.state.newFile = func(path string) (vaultFileStore, error) {
 		if files[path] == nil {
 			files[path] = newFakeVaultFile(path)
 		}
 		return files[path], nil
-	}}
+	}
 	q := newSubjectScan(scan.Config{Mode: mode, Detector: scandetection.DefaultConfig()}, store, nil)
 	s.scan = q
 	return s, q, nft, files
@@ -78,7 +68,7 @@ func scanBind(t *testing.T, s *fastSandboxPolicyServer, uid, ip, runtime string)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 }
 func scanPacket(ip string) droptelemetry.Packet {
-	return droptelemetry.Packet{SampledAt: time.Now(), Hook: 2, HookKnown: true, SrcIP: netip.MustParseAddr(ip), DstIP: netip.MustParseAddr("169.254.169.254"), DstPort: 443, Proto: "tcp", Reason: droptelemetry.DenySet}
+	return droptelemetry.Packet{SampledAt: time.Now(), Hook: droptelemetry.HookForward, HookKnown: true, SrcIP: netip.MustParseAddr(ip), DstIP: netip.MustParseAddr("169.254.169.254"), DstPort: 443, Proto: "tcp", Reason: droptelemetry.DenySet}
 }
 func feedScan(q *subjectScanRuntime, s *fastSandboxPolicyServer, ip string) {
 	for i := 0; i < 5; i++ {
@@ -100,7 +90,8 @@ func TestSubjectScanEligibilityAndIdentity(t *testing.T) {
 		func(p *droptelemetry.Packet) { p.Reason = droptelemetry.GatewayMITMDirect },
 		func(p *droptelemetry.Packet) { p.Reason = "unknown" },
 		func(p *droptelemetry.Packet) { p.HookKnown = false },
-		func(p *droptelemetry.Packet) { p.Hook = 1; p.Reason = droptelemetry.PortDeny },
+		func(p *droptelemetry.Packet) { p.Hook = droptelemetry.HookOutput },
+		func(p *droptelemetry.Packet) { p.Hook = droptelemetry.HookInput; p.Reason = droptelemetry.PortDeny },
 	} {
 		for i := 0; i < 8; i++ {
 			p := scanPacket(testIP)
@@ -166,14 +157,14 @@ func TestSubjectScanEnforceRetryRebindAndTakeover(t *testing.T) {
 	require.Error(t, q.enforce(context.Background(), s, sub, b))
 	require.True(t, q.isIsolated(sub))
 	require.False(t, q.isIsolated("s-b"))
-	require.Zero(t, n.calls)
+	require.Zero(t, n.quarantineCalls)
 	files[path].saveErr = nil
 	n.quarantineErr = errors.New("nft")
 	require.Error(t, q.enforce(context.Background(), s, sub, b))
 	require.False(t, b.notified)
 	n.quarantineErr = nil
 	require.NoError(t, q.enforce(context.Background(), s, sub, b))
-	require.Equal(t, 2, n.calls)
+	require.Equal(t, 2, n.quarantineCalls)
 	require.True(t, b.notified)
 	require.True(t, files[path].exists)
 	var record subjectQuarantineRecord
@@ -194,9 +185,9 @@ func TestSubjectScanEnforceRetryRebindAndTakeover(t *testing.T) {
 	q.observe(s, scanPacket("10.0.0.9"))
 	require.Nil(t, q.bindings[sub].detector)
 	// A delayed result from the prior binding cannot run against its successor.
-	before := n.calls
+	before := n.quarantineCalls
 	require.NoError(t, q.enforce(context.Background(), s, sub, b))
-	require.Equal(t, before, n.calls)
+	require.Equal(t, before, n.quarantineCalls)
 	files[path].deleteErr = errors.New("unlink")
 	rec = doAction(t, s, removeBody(t, "a", "runtime-2", testFenceA))
 	require.Equal(t, 500, rec.Code)
@@ -214,14 +205,15 @@ func TestSubjectScanDetectDoesNotPersistOrEnforce(t *testing.T) {
 	bindNamedAndReady(t, s, "a", "public-name", testIP, testFenceR, testFenceA, 1)
 	feedScan(q, s, testIP)
 	require.NoError(t, q.enforce(context.Background(), s, "s-a", q.bindings["s-a"]))
-	require.Zero(t, n.calls)
+	require.Zero(t, n.quarantineCalls)
 	require.Empty(t, files)
 	require.False(t, q.isIsolated("s-a"))
 	ev := <-q.notices
 	require.Equal(t, "egress.scan_detected", ev.Event)
 	require.Equal(t, "public-name", ev.SandboxID)
 	require.Equal(t, "s-a", ev.SubjectID)
-	raw, _ := json.Marshal(events.ScanEvent{Event: "sidecar"})
+	require.Equal(t, constants.ProfileFastSandbox, ev.Profile)
+	raw, _ := json.Marshal(q.cfg.Event(scandetection.Detection{}, constants.ProfileSidecar, "a", ""))
 	require.NotContains(t, string(raw), "subjectId")
 }
 func TestSubjectScanRegisteredTakeover(t *testing.T) {
@@ -338,7 +330,7 @@ func TestSubjectScanSuspendReceiptReplayAndRebind(t *testing.T) {
 	require.NoError(t, q.enforce(ctx, s, "s-a", b))
 	require.True(t, b.notified)
 	waitSubjectKnown(t, first, target, true)
-	require.Equal(t, 1, n.calls)
+	require.Equal(t, 1, n.quarantineCalls)
 	require.True(t, q.isIsolated("s-a"))
 	require.False(t, q.isIsolated("s-b"))
 	s.mu.Lock()
@@ -406,7 +398,7 @@ func TestSubjectScanSuspendReceiptRecovery(t *testing.T) {
 			require.Error(t, q.enforce(ctx, s, sub, b))
 			path, _ := q.store.path(sub)
 			require.Equal(t, 1, files[path].saveCalls)
-			require.Equal(t, 1, nft.calls)
+			require.Equal(t, 1, nft.quarantineCalls)
 			require.True(t, q.isIsolated(sub))
 			require.Empty(t, q.notices)
 
@@ -438,7 +430,7 @@ func TestSubjectScanSuspendReceiptRecovery(t *testing.T) {
 			require.NoError(t, q.enforce(ctx, s, sub, b))
 			require.NoError(t, q.enforce(ctx, s, sub, b))
 			require.Equal(t, 1, files[path].saveCalls)
-			require.Equal(t, 1, nft.calls)
+			require.Equal(t, 1, nft.quarantineCalls)
 			require.Len(t, q.notices, 1)
 			require.Equal(t, "egress.quarantined", (<-q.notices).Event)
 		})
@@ -460,7 +452,7 @@ func TestSubjectScanDirectGatewayInputIdentity(t *testing.T) {
 			func(p *droptelemetry.Packet) { p.HookKnown = false },
 		} {
 			p := scanPacket(ip)
-			p.Hook = 1
+			p.Hook = droptelemetry.HookInput
 			p.Reason = droptelemetry.GatewayMITMDirect
 			p.DstIP = q.bindings["s-a"].gateway
 			p.DstPort = 18000
@@ -469,7 +461,7 @@ func TestSubjectScanDirectGatewayInputIdentity(t *testing.T) {
 		}
 		require.Nil(t, q.bindings["s-a"].detector)
 		p := scanPacket(ip)
-		p.Hook = 1
+		p.Hook = droptelemetry.HookInput
 		p.Reason = droptelemetry.GatewayMITMDirect
 		p.DstIP = q.bindings["s-a"].gateway
 		p.DstPort = 18000
@@ -542,11 +534,7 @@ func TestSubjectScanInterceptionCompatibility(t *testing.T) {
 				for _, transparent := range []bool{false, true} {
 					err := ValidateSubjectScanInterception(profile, scan.Config{Mode: scanMode}, InterceptionMode{installReceiver: receiver, credentialBound: receiver}, transparent)
 					wantError := profile == constants.ProfileFastSandbox && scanMode == "quarantine" && !receiver && transparent
-					if wantError {
-						require.Error(t, err)
-					} else {
-						require.NoError(t, err)
-					}
+					require.Equal(t, wantError, err != nil, "profile=%q scan=%q receiver=%t transparent=%t", profile, scanMode, receiver, transparent)
 				}
 			}
 		}

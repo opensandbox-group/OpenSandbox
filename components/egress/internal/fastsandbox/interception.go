@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/alibaba/opensandbox/egress/internal/scan"
 	"github.com/alibaba/opensandbox/egress/pkg/config"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/mitm/mitmproxy"
@@ -51,6 +52,15 @@ func ResolveInterceptionMode(profile string) (InterceptionMode, error) {
 
 func ValidateInterception(mode InterceptionMode) error {
 	return validateFastSandboxInterception(mode)
+}
+
+// All-mode interception has no Subject lifecycle receiver to confirm transport
+// revocation. Disabled MITM needs no receiver; retain its existing validation.
+func ValidateSubjectScanInterception(profile string, c scan.Config, mode InterceptionMode, transparent bool) error {
+	if profile == constants.ProfileFastSandbox && c.Mode == "quarantine" && transparent && !mode.installReceiver {
+		return fmt.Errorf("Fast Sandbox quarantine with transparent MITM requires credential-bound interception; use detect with all interception")
+	}
+	return nil
 }
 
 // ValidateRevisionRuntimeStartup runs startup validation before profile

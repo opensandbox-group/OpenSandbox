@@ -51,6 +51,8 @@ type Config struct {
 	Detector scandetection.Config
 	Ingress  []uint16
 	Webhook  string
+
+	perSubject bool // Fast Sandbox shares one network namespace across bindings.
 }
 
 type scanConfigPayload struct {
@@ -125,7 +127,8 @@ func ConfigFromEnv(profile, mode string, lookup func(string) (string, bool)) (Co
 	if c.Mode != "detect" && c.Mode != "quarantine" {
 		return c, fmt.Errorf("invalid scan mode")
 	}
-	if profile != constants.ProfileFastSandbox && !config.ModeUsesNft(mode) && mode != constants.PolicyForward {
+	c.perSubject = profile == constants.ProfileFastSandbox
+	if !c.perSubject && !config.ModeUsesNft(mode) && mode != constants.PolicyForward {
 		return c, fmt.Errorf("scan detection requires an nft-enabled profile")
 	}
 	drop, err := droptelemetry.Parse(get)
@@ -226,27 +229,31 @@ func ConfigFromEnv(profile, mode string, lookup func(string) (string, bool)) (Co
 	if _, err := scandetection.New(c.Detector); err != nil {
 		return c, err
 	}
-	if profile == constants.ProfileFastSandbox {
+	if c.perSubject {
 		if c.Mode == "quarantine" && get(constants.EnvEgressPolicyDir) == "" {
 			return c, fmt.Errorf("subject quarantine requires POLICY_DIR")
 		}
 		if len(c.Ingress) != 0 {
 			return c, fmt.Errorf("subject quarantine has no ingress exceptions")
 		}
-	} else {
-		_, port, err := net.SplitHostPort(envValue(get, constants.EnvEgressHTTPAddr, constants.DefaultEgressServerAddr))
-		if err != nil {
-			return c, err
-		}
-		ports, err := parsePorts(port)
-		if err != nil || len(ports) != 1 {
-			return c, fmt.Errorf("invalid egress API port")
-		}
-		c.Ingress = append(c.Ingress, ports[0])
-		if _, err := containment.New(c.Ingress, nil); err != nil {
-			return c, err
-		}
+		return c.validateWebhook()
 	}
+	_, port, err := net.SplitHostPort(envValue(get, constants.EnvEgressHTTPAddr, constants.DefaultEgressServerAddr))
+	if err != nil {
+		return c, err
+	}
+	ports, err := parsePorts(port)
+	if err != nil || len(ports) != 1 {
+		return c, fmt.Errorf("invalid egress API port")
+	}
+	c.Ingress = append(c.Ingress, ports[0])
+	if _, err := containment.New(c.Ingress, nil); err != nil {
+		return c, err
+	}
+	return c.validateWebhook()
+}
+
+func (c Config) validateWebhook() (Config, error) {
 	if c.Webhook != "" {
 		if _, err := events.NewScanWebhook(c.Webhook, nil); err != nil {
 			return c, err
@@ -254,6 +261,7 @@ func ConfigFromEnv(profile, mode string, lookup func(string) (string, bool)) (Co
 	}
 	return c, nil
 }
+
 func envValue(get func(string) string, key, fallback string) string {
 	if v := get(key); v != "" {
 		return v
@@ -283,7 +291,7 @@ type Runtime struct {
 }
 
 func NewRuntime(ctx context.Context, c Config, f Fence) (*Runtime, error) {
-	if c.Mode == "off" {
+	if c.Mode == "off" || c.perSubject {
 		return nil, nil
 	}
 	var err error
@@ -391,17 +399,22 @@ func (s *Runtime) Start(ctx context.Context, dns QuarantineDNS) {
 	})
 }
 
-func (s *Runtime) publish(ctx context.Context, ev scandetection.Detection) {
+// Event uses the same evidence and event names for sidecar and per-Subject scans.
+func (c Config) Event(ev scandetection.Detection, profile, sandboxID, subjectID string) events.ScanEvent {
 	event := "egress.scan_detected"
-	if s.cfg.Mode == "quarantine" {
+	if c.Mode == "quarantine" {
 		event = "egress.quarantined"
 	}
 	evidence := make([]string, 0, len(ev.Evidence))
 	for _, ep := range ev.Evidence {
 		evidence = append(evidence, ep.String())
 	}
-	id := config.EnvRaw(constants.EnvSandboxID)
-	log.Logger.With(slogger.Field{Key: "opensandbox.event", Value: event}, slogger.Field{Key: "sandbox_id", Value: id}, slogger.Field{Key: "profile", Value: "sidecar"}, slogger.Field{Key: "trigger", Value: string(ev.Trigger)}, slogger.Field{Key: "evidence", Value: evidence}, slogger.Field{Key: "quarantine_active", Value: s.active.Load()}).Warnf("sidecar scan detection")
+	return events.ScanEvent{Event: event, SandboxID: sandboxID, SubjectID: subjectID, Profile: profile, Trigger: string(ev.Trigger), Evidence: evidence, Timestamp: ev.Timestamp}
+}
+
+func (s *Runtime) publish(ctx context.Context, ev scandetection.Detection) {
+	notice := s.cfg.Event(ev, constants.ProfileSidecar, config.EnvRaw(constants.EnvSandboxID), "")
+	log.Logger.With(slogger.Field{Key: "opensandbox.event", Value: notice.Event}, slogger.Field{Key: "sandbox_id", Value: notice.SandboxID}, slogger.Field{Key: "profile", Value: notice.Profile}, slogger.Field{Key: "trigger", Value: notice.Trigger}, slogger.Field{Key: "evidence", Value: notice.Evidence}, slogger.Field{Key: "quarantine_active", Value: s.active.Load()}).Warnf("sidecar scan detection")
 	if s.cfg.Webhook != "" {
 		if s.webhookDial == nil {
 			log.Errorf("scan notification dialer is not initialized")
@@ -412,7 +425,7 @@ func (s *Runtime) publish(ctx context.Context, ev scandetection.Detection) {
 			log.Errorf("scan notification configuration: %v", err)
 			return
 		}
-		send(ctx, events.ScanEvent{Event: event, SandboxID: id, Profile: "sidecar", Trigger: string(ev.Trigger), Evidence: evidence, Timestamp: ev.Timestamp})
+		send(ctx, notice)
 	}
 }
 
@@ -521,8 +534,8 @@ func (s *Runtime) ConfigureDNS() error {
 	if s == nil {
 		return nil
 	}
-	hosts := shared.PreferSnapshotFile(constants.ForwardSnapshotHostsPath, "/etc/hosts")
-	resolv := shared.PreferSnapshotFile(constants.ForwardSnapshotResolvPath, "/etc/resolv.conf")
+	hosts := shared.PreferSnapshotFile(constants.ForwardSnapshotHostsPath, constants.SystemHostsPath)
+	resolv := shared.PreferSnapshotFile(constants.ForwardSnapshotResolvPath, constants.SystemResolvPath)
 	var webhookControl, telemetryControl func(string, string, syscall.RawConn) error
 	if len(config.ScanControlMarksFromEnv()) > 0 {
 		webhookControl = forwarder.MarkControl(containment.Mark)

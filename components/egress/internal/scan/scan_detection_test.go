@@ -439,48 +439,40 @@ func TestSubjectScanConfiguration(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, mode, c.Mode)
 		require.Empty(t, c.Ingress)
+		rt, err := NewRuntime(t.Context(), c, &fakeScanFence{err: errors.New("must not probe a pod-wide fence")})
+		require.NoError(t, err)
+		require.Nil(t, rt)
 	}
-	_, err := ConfigForStartup(constants.ProfileFastSandbox, "", scanLookup(map[string]string{constants.EnvScanDetection: "quarantine", droptelemetry.EnvMode: "sample"}))
-	require.Error(t, err)
-	_, err = ConfigForStartup(constants.ProfileFastSandbox, "", scanLookup(map[string]string{constants.EnvScanDetection: "detect"}))
-	require.Error(t, err)
 }
 
 func TestSubjectScanConfigurationJSON(t *testing.T) {
 	env := map[string]string{
-		constants.EnvScanConfig:                             `{"mode":"quarantine","webhook":"https://alerts.example/hook","canary_ports":[1234]}`,
-		constants.EnvEgressPolicyDir:                        "/policy",
-		droptelemetry.EnvMode:                               "sample",
-		constants.EnvScanDetection:                          "off",
-		"OPENSANDBOX_EGRESS_QUARANTINE_ALLOW_INGRESS_PORTS": "9090",
-		"OPENSANDBOX_EGRESS_QUARANTINE_WEBHOOK":             "file:///bad",
+		constants.EnvScanConfig:                  `{"mode":"quarantine","webhook":"https://alerts.example/hook","canary_ports":[1234]}`,
+		constants.EnvEgressPolicyDir:             "/policy",
+		droptelemetry.EnvMode:                    "sample",
+		constants.EnvScanDetection:               "off",
+		constants.EnvQuarantineAllowIngressPorts: "9090",
+		constants.EnvQuarantineWebhook:           "file:///bad",
 	}
-	load := func() (Config, error) {
-		return ConfigForStartup(constants.ProfileFastSandbox, "", scanLookup(env))
-	}
-	c, err := load()
+	c, err := ConfigForStartup(constants.ProfileFastSandbox, "", scanLookup(env))
 	require.NoError(t, err)
 	require.Equal(t, "quarantine", c.Mode)
 	require.Equal(t, "https://alerts.example/hook", c.Webhook)
 	require.Equal(t, []uint16{1234}, c.Detector.CanaryPorts)
 	require.Empty(t, c.Ingress)
 
-	delete(env, "OPENSANDBOX_EGRESS_QUARANTINE_ALLOW_INGRESS_PORTS")
-	delete(env, "OPENSANDBOX_EGRESS_QUARANTINE_WEBHOOK")
-	env[constants.EnvScanConfig] = `{"mode":"quarantine","allow_ingress_ports":[9090]}`
-	_, err = load()
-	require.ErrorContains(t, err, "no ingress exceptions")
-	env[constants.EnvScanConfig] = `{"mode":"detect","webhook":"file:///bad"}`
-	_, err = load()
-	require.Error(t, err)
-	delete(env, constants.EnvEgressPolicyDir)
-	env[constants.EnvScanConfig] = `{"mode":"quarantine"}`
-	_, err = load()
-	require.ErrorContains(t, err, "POLICY_DIR")
-	delete(env, droptelemetry.EnvMode)
-	env[constants.EnvScanDetection] = "quarantine"
-	env[constants.EnvScanConfig] = `{"mode":"off"}`
-	c, err = load()
+	for _, tc := range []struct{ legacy, payload, sample, dir, want string }{
+		{"quarantine", "", "sample", "", "POLICY_DIR"},
+		{"detect", "", "", "", "sample"},
+		{"", `{"mode":"quarantine","allow_ingress_ports":[9090]}`, "sample", "/policy", "no ingress exceptions"},
+		{"", `{"mode":"detect","webhook":"file:///bad"}`, "sample", "", "webhook"},
+		{"", `{"mode":"quarantine"}`, "sample", "", "POLICY_DIR"},
+	} {
+		env := map[string]string{constants.EnvScanDetection: tc.legacy, constants.EnvScanConfig: tc.payload, droptelemetry.EnvMode: tc.sample, constants.EnvEgressPolicyDir: tc.dir}
+		_, err := ConfigForStartup(constants.ProfileFastSandbox, "", scanLookup(env))
+		require.ErrorContains(t, err, tc.want)
+	}
+	c, err = ConfigForStartup(constants.ProfileFastSandbox, "", scanLookup(map[string]string{constants.EnvScanConfig: `{"mode":"off"}`, constants.EnvScanDetection: "quarantine"}))
 	require.NoError(t, err)
 	require.Equal(t, "off", c.Mode)
 }

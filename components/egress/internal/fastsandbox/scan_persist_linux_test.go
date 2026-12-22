@@ -29,7 +29,7 @@ import (
 
 func TestSubjectScanPersistenceRestart(t *testing.T) {
 	dir := t.TempDir()
-	q, records, err := newSubjectQuarantineStore(dir)
+	q, records, err := newSubjectQuarantineStore(dir, "")
 	require.NoError(t, err)
 	require.Empty(t, records)
 	for _, entry := range []struct {
@@ -38,26 +38,26 @@ func TestSubjectScanPersistenceRestart(t *testing.T) {
 	}{{"s-one", "198.18.1.2"}, {"s-six", "fd33:1::2"}} {
 		require.NoError(t, q.save(entry.s, netip.MustParseAddr(entry.ip)))
 	}
-	_, records, err = newSubjectQuarantineStore(dir)
+	_, records, err = newSubjectQuarantineStore(dir, "")
 	require.NoError(t, err)
 	require.Len(t, records, 2)
 	require.Equal(t, netip.MustParseAddr("fd33:1::2"), records["s-six"])
 	require.NoError(t, q.save("s-one", netip.MustParseAddr("198.18.2.2")))
 	require.NoError(t, q.remove("s-six"))
 	require.NoError(t, q.remove("s-six"))
-	_, records, err = newSubjectQuarantineStore(dir)
+	_, records, err = newSubjectQuarantineStore(dir, "")
 	require.NoError(t, err)
 	require.Len(t, records, 1)
 	require.Equal(t, netip.MustParseAddr("198.18.2.2"), records["s-one"])
 	require.Error(t, q.save("s-../escape", netip.MustParseAddr("198.18.1.2")))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "broken.quarantine"), []byte("partial"), 0600))
-	_, _, err = newSubjectQuarantineStore(dir)
+	_, _, err = newSubjectQuarantineStore(dir, "")
 	require.Error(t, err)
 }
 func TestSubjectScanDetachedMarkerRestart(t *testing.T) {
 	s, q, _, _ := subjectScanHarness(t, "quarantine")
 	dir := t.TempDir()
-	store, _, err := newSubjectQuarantineStore(dir)
+	store, _, err := newSubjectQuarantineStore(dir, "")
 	require.NoError(t, err)
 	require.NoError(t, store.save("s-a", netip.MustParseAddr(testIP)))
 	restored, err := store.load()
@@ -72,7 +72,7 @@ func TestSubjectScanDetachedMarkerRestart(t *testing.T) {
 		path := filepath.Join(dir, fmt.Sprintf("detached-%d.quarantine", i))
 		require.NoError(t, os.WriteFile(path, []byte(`{"version":2,"detached":true}`), 0600))
 	}
-	store, restored, err = newSubjectQuarantineStore(dir)
+	store, restored, err = newSubjectQuarantineStore(dir, "")
 	require.NoError(t, err)
 	require.Contains(t, restored, subject.Subject("s-a"))
 	require.False(t, restored["s-a"].IsValid())
@@ -101,7 +101,7 @@ func TestSubjectScanPersistenceRejectsAmbiguityAndSymlinks(t *testing.T) {
 	for _, kind := range []string{"symlink", "duplicate", "huge", "loopback", "missing-address", "missing-detached", "mixed"} {
 		t.Run(kind, func(t *testing.T) {
 			dir := t.TempDir()
-			q, _, err := newSubjectQuarantineStore(dir)
+			q, _, err := newSubjectQuarantineStore(dir, "")
 			require.NoError(t, err)
 			require.NoError(t, q.save("s-one", netip.MustParseAddr("198.18.1.2")))
 			switch kind {
@@ -120,7 +120,7 @@ func TestSubjectScanPersistenceRejectsAmbiguityAndSymlinks(t *testing.T) {
 			case "mixed":
 				require.NoError(t, q.write("s-two", subjectQuarantineRecord{Version: 2, Detached: true, Address: netip.MustParseAddr("198.18.1.3")}))
 			}
-			_, _, err = newSubjectQuarantineStore(dir)
+			_, _, err = newSubjectQuarantineStore(dir, "")
 			require.Error(t, err)
 		})
 	}

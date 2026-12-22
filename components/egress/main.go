@@ -62,16 +62,13 @@ func main() {
 	if scanErr != nil {
 		log.Fatalf("scan configuration: %v", scanErr)
 	}
-	var scanRt *scan.Runtime
-	if profile != constants.ProfileFastSandbox {
-		scanRt, scanErr = scan.NewRuntime(ctx, scanCfg, nil)
-		if scanErr != nil {
-			log.Fatalf("scan recovery: %v", scanErr)
-		}
-		defer scanRt.Close()
-		if err := scanRt.ConfigureDNS(); err != nil {
-			log.Fatalf("scan control DNS: %v", err)
-		}
+	scanRt, scanErr := scan.NewRuntime(ctx, scanCfg, nil)
+	if scanErr != nil {
+		log.Fatalf("scan recovery: %v", scanErr)
+	}
+	defer scanRt.Close()
+	if err := scanRt.ConfigureDNS(); err != nil {
+		log.Fatalf("scan control DNS: %v", err)
 	}
 
 	if config.IsForwardMode(cfg.RawMode) {

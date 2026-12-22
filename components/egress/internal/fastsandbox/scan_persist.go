@@ -30,10 +30,9 @@ import (
 
 // The policy volume is administrator-owned. Markers are independent of policy
 // fencing: a new attachment must never clear a sandbox's isolation decision.
-type subjectQuarantineStore struct {
-	dir  string
-	file func(string) (vaultFileStore, error)
-}
+// Only use the file factory. The UID cache in storeFor belongs to *.json.
+type subjectQuarantineStore struct{ state subjectStateDir }
+
 type subjectQuarantineRecord struct {
 	Version  int        `json:"version"`
 	Address  netip.Addr `json:"address,omitzero"`
@@ -41,25 +40,32 @@ type subjectQuarantineRecord struct {
 }
 
 func (q *subjectQuarantineStore) path(s subject.Subject) (string, error) {
-	uid := strings.TrimPrefix(string(s), "s-")
+	uid := vaultFileUID(s)
 	if !strings.HasPrefix(string(s), "s-") || !validVaultSubjectID(uid) {
 		return "", fmt.Errorf("invalid quarantine subject")
 	}
-	return filepath.Join(q.dir, uid+".quarantine"), nil
+	return filepath.Join(q.state.dir, uid+".quarantine"), nil
 }
+
+func (q *subjectQuarantineStore) open(s subject.Subject) (vaultFileStore, error) {
+	path, err := q.path(s)
+	if err != nil {
+		return nil, err
+	}
+	return q.state.newFile(path)
+}
+
 func (q *subjectQuarantineStore) save(s subject.Subject, ip netip.Addr) error {
 	return q.write(s, subjectQuarantineRecord{Version: 1, Address: ip.Unmap()})
 }
+
 func (q *subjectQuarantineStore) detach(s subject.Subject) error {
 	// Older readers must reject an addressless decision rather than ignore it.
 	return q.write(s, subjectQuarantineRecord{Version: 2, Detached: true})
 }
+
 func (q *subjectQuarantineStore) write(s subject.Subject, record subjectQuarantineRecord) error {
-	path, err := q.path(s)
-	if err != nil {
-		return err
-	}
-	fs, err := q.file(path)
+	fs, err := q.open(s)
 	if err != nil {
 		return err
 	}
@@ -68,53 +74,38 @@ func (q *subjectQuarantineStore) write(s subject.Subject, record subjectQuaranti
 		return err
 	}
 	state, err := fs.SaveRaw(raw)
-	if err != nil {
-		return err
-	}
-	if state != policy.FileCommitted {
+	if err == nil && state != policy.FileCommitted {
 		return fmt.Errorf("quarantine publication unconfirmed")
 	}
-	return nil
+	return err
 }
+
 func (q *subjectQuarantineStore) remove(s subject.Subject) error {
-	path, err := q.path(s)
-	if err != nil {
-		return err
-	}
-	fs, err := q.file(path)
+	fs, err := q.open(s)
 	if err != nil {
 		return err
 	}
 	state, err := fs.Delete()
-	if err != nil {
-		return err
-	}
-	if state == policy.FileUnknown {
+	if err == nil && state == policy.FileUnknown {
 		return fmt.Errorf("quarantine deletion unconfirmed")
 	}
-	return nil
+	return err
 }
-func newSubjectQuarantineStore(dir string, siblingDirs ...string) (*subjectQuarantineStore, map[subject.Subject]netip.Addr, error) {
-	for _, sibling := range siblingDirs {
-		if strings.TrimSpace(sibling) != "" && sameStateDir(dir, sibling) {
-			return nil, nil, fmt.Errorf("quarantine policy directory must differ from vault directory")
-		}
-	}
-	registerStateDirName(dir)
-	for _, sibling := range siblingDirs {
-		if strings.TrimSpace(sibling) != "" {
-			registerStateDirName(sibling)
-		}
-	}
-	if err := prepareStateDir(dir, "quarantine"); err != nil {
+
+func newSubjectQuarantineStore(dir, vaultDir string) (*subjectQuarantineStore, map[subject.Subject]netip.Addr, error) {
+	if err := registerStateDirs(dir, vaultDir); err != nil {
 		return nil, nil, err
 	}
-	q := &subjectQuarantineStore{dir: dir, file: func(path string) (vaultFileStore, error) { return policy.NewAtomicPolicyFile(path) }}
+	q := &subjectQuarantineStore{}
+	if err := q.state.init(dir, "quarantine"); err != nil {
+		return nil, nil, err
+	}
 	records, err := q.load()
 	return q, records, err
 }
+
 func (q *subjectQuarantineStore) load() (map[subject.Subject]netip.Addr, error) {
-	dir, err := os.Open(q.dir)
+	dir, err := os.Open(q.state.dir)
 	if err != nil {
 		return nil, err
 	}
@@ -127,25 +118,22 @@ func (q *subjectQuarantineStore) load() (map[subject.Subject]netip.Addr, error) 
 			return nil, err
 		}
 		for _, e := range entries {
-			if !strings.HasSuffix(e.Name(), ".quarantine") {
+			uid, marker := strings.CutSuffix(e.Name(), ".quarantine")
+			if !marker {
 				continue
 			}
 			if len(records) >= fastSandboxRevisionMaxSubjects {
 				return nil, fmt.Errorf("quarantine state capacity exceeded")
 			}
-			s := subject.FromSandboxUID(strings.TrimSuffix(e.Name(), ".quarantine"))
-			path, err := q.path(s)
-			if err != nil {
-				return nil, err
-			}
-			info, err := os.Lstat(path)
+			info, err := e.Info()
 			if err != nil {
 				return nil, err
 			}
 			if !info.Mode().IsRegular() || info.Size() > 512 {
 				return nil, fmt.Errorf("invalid quarantine marker")
 			}
-			fs, err := q.file(path)
+			s := subject.FromSandboxUID(uid)
+			fs, err := q.open(s)
 			if err != nil {
 				return nil, err
 			}

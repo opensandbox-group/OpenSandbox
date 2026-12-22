@@ -26,6 +26,11 @@ import (
 
 func TestQuarantineMetricStateAndTrigger(t *testing.T) {
 	t.Setenv(constants.EnvEgressProfile, "")
+	checkQuarantineMetrics(t, constants.ProfileSidecar, "canary_cidr", 1, true)
+}
+
+func checkQuarantineMetrics(t *testing.T, profile, trigger string, count int64, enabled bool) {
+	t.Helper()
 	old := otel.GetMeterProvider()
 	defer otel.SetMeterProvider(old)
 	reader := sdkmetric.NewManualReader()
@@ -33,9 +38,15 @@ func TestQuarantineMetricStateAndTrigger(t *testing.T) {
 	defer provider.Shutdown(context.Background())
 	otel.SetMeterProvider(provider)
 	require.NoError(t, registerQuarantineMetrics())
-	SetQuarantineActive(true)
-	defer SetQuarantineActive(false)
-	RecordQuarantine("canary_cidr")
+	if profile == constants.ProfileFastSandbox {
+		SetSubjectQuarantineActive(count)
+		defer SetSubjectQuarantineActive(0)
+		RecordSubjectQuarantine(trigger)
+	} else {
+		SetQuarantineActive(true)
+		defer SetQuarantineActive(false)
+		RecordQuarantine(trigger)
+	}
 	var data metricdata.ResourceMetrics
 	require.NoError(t, reader.Collect(context.Background(), &data))
 	var active, total bool
@@ -43,7 +54,10 @@ func TestQuarantineMetricStateAndTrigger(t *testing.T) {
 		for _, m := range scope.Metrics {
 			if m.Name == "egress.quarantine.active" {
 				active = true
-				require.EqualValues(t, 1, m.Data.(metricdata.Gauge[int64]).DataPoints[0].Value)
+				p := m.Data.(metricdata.Gauge[int64]).DataPoints[0]
+				require.Equal(t, count, p.Value)
+				v, _ := p.Attributes.Value("profile")
+				require.Equal(t, profile, v.AsString())
 			}
 			if m.Name == "egress.quarantine.total" {
 				total = true
@@ -51,12 +65,16 @@ func TestQuarantineMetricStateAndTrigger(t *testing.T) {
 				require.EqualValues(t, 1, p.Value)
 				v, ok := p.Attributes.Value("trigger")
 				require.True(t, ok)
-				require.Equal(t, "canary_cidr", v.AsString())
+				require.Equal(t, trigger, v.AsString())
+				v, _ = p.Attributes.Value("profile")
+				require.Equal(t, profile, v.AsString())
+				_, hasSubject := p.Attributes.Value("subject_id")
+				require.False(t, hasSubject)
 			}
 		}
 	}
-	require.True(t, active)
-	require.True(t, total)
+	require.Equal(t, enabled, active, "egress.quarantine.active")
+	require.Equal(t, enabled, total, "egress.quarantine.total")
 }
 
 func TestFastSandboxDoesNotExportSidecarQuarantine(t *testing.T) {
@@ -98,48 +116,7 @@ func TestSubjectQuarantineMetricsAreProfileScoped(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(constants.EnvScanConfig, tc.config)
 			t.Setenv(constants.EnvScanDetection, tc.legacy)
-			checkSubjectQuarantineMetrics(t, tc.enabled)
+			checkQuarantineMetrics(t, constants.ProfileFastSandbox, "ip_fanout", 3, tc.enabled)
 		})
 	}
-}
-
-func checkSubjectQuarantineMetrics(t *testing.T, enabled bool) {
-	t.Helper()
-	old := otel.GetMeterProvider()
-	defer otel.SetMeterProvider(old)
-	reader := sdkmetric.NewManualReader()
-	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	defer provider.Shutdown(context.Background())
-	otel.SetMeterProvider(provider)
-	require.NoError(t, registerQuarantineMetrics())
-	SetSubjectQuarantineActive(3)
-	defer SetSubjectQuarantineActive(0)
-	RecordSubjectQuarantine("ip_fanout")
-	var data metricdata.ResourceMetrics
-	require.NoError(t, reader.Collect(context.Background(), &data))
-	var active, total bool
-	for _, scope := range data.ScopeMetrics {
-		for _, m := range scope.Metrics {
-			if m.Name == "egress.quarantine.active" {
-				p := m.Data.(metricdata.Gauge[int64]).DataPoints[0]
-				require.EqualValues(t, 3, p.Value)
-				v, _ := p.Attributes.Value("profile")
-				require.Equal(t, "fast-sandbox", v.AsString())
-				active = true
-			}
-			if m.Name == "egress.quarantine.total" {
-				p := m.Data.(metricdata.Sum[int64]).DataPoints[0]
-				require.EqualValues(t, 1, p.Value)
-				v, _ := p.Attributes.Value("profile")
-				require.Equal(t, "fast-sandbox", v.AsString())
-				trigger, _ := p.Attributes.Value("trigger")
-				require.Equal(t, "ip_fanout", trigger.AsString())
-				_, hasSubject := p.Attributes.Value("subject_id")
-				require.False(t, hasSubject)
-				total = true
-			}
-		}
-	}
-	require.Equal(t, enabled, active, "egress.quarantine.active")
-	require.Equal(t, enabled, total, "egress.quarantine.total")
 }

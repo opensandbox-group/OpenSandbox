@@ -26,6 +26,7 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/fastsandbox/subject"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
@@ -313,6 +314,17 @@ func sweepStateTempFiles(dir, noun string) error {
 var stateDirNames = map[string]bool{
 	"vault":  true,
 	"policy": true,
+}
+
+// Register both siblings before preparing either directory, including during
+// early quarantine recovery. Policy and vault files share the same UID names.
+func registerStateDirs(policyDir, vaultDir string) error {
+	if vaultDir != "" && sameStateDir(policyDir, vaultDir) {
+		return fmt.Errorf("%s must differ from %s (both resolve to %s)", constants.EnvEgressPolicyDir, constants.EnvEgressVaultDir, policyDir)
+	}
+	registerStateDirName(policyDir)
+	registerStateDirName(vaultDir)
+	return nil
 }
 
 func registerStateDirName(dir string) {
