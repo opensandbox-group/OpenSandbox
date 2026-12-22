@@ -283,6 +283,8 @@ func TestPooledPause_EvictsDetachedPodAcrossRestartAndNoopPool(t *testing.T) {
 	}
 
 	t.Run("controller restart after completePause does not reallocate dirty pod to new sandbox", func(t *testing.T) {
+		poolScaleExpectations.DeleteExpectations("default/test-pool")
+		t.Cleanup(func() { poolScaleExpectations.DeleteExpectations("default/test-pool") })
 		pool, pod, bs1 := newPoolAndPod()
 		bs2 := &sandboxv1alpha1.BatchSandbox{
 			ObjectMeta: metav1.ObjectMeta{Name: "sbx-2", Namespace: "default", UID: "sbx-2-uid"},
@@ -330,6 +332,8 @@ func TestPooledPause_EvictsDetachedPodAcrossRestartAndNoopPool(t *testing.T) {
 	})
 
 	t.Run("controller restart after detached sandbox deleted still evicts dirty pod", func(t *testing.T) {
+		poolScaleExpectations.DeleteExpectations("default/test-pool")
+		t.Cleanup(func() { poolScaleExpectations.DeleteExpectations("default/test-pool") })
 		pool, pod, bs1 := newPoolAndPod()
 		bs2 := &sandboxv1alpha1.BatchSandbox{
 			ObjectMeta: metav1.ObjectMeta{Name: "sbx-2", Namespace: "default", UID: "sbx-2-uid"},
@@ -360,11 +364,14 @@ func TestPooledPause_EvictsDetachedPodAcrossRestartAndNoopPool(t *testing.T) {
 	})
 
 	t.Run("noop pool without restart requeues and evicts newly detached pod", func(t *testing.T) {
+		poolScaleExpectations.DeleteExpectations("default/test-pool")
+		t.Cleanup(func() { poolScaleExpectations.DeleteExpectations("default/test-pool") })
 		pool, pod, bs1 := newPoolAndPod()
 		c := buildPoolClient(pool, pod, bs1)
 		alloc := NewDefaultAllocator(c, c)
-		// Seed in-memory store as if pod-1 was allocated before pause.
-		alloc.(*defaultAllocator).store.UpdateAllocation(context.Background(), "default", "test-pool", "sbx-1", []string{"pool-pod-1"})
+		// Trigger checkRecovery via GetPoolAllocation before pause so the reconciler runs in steady state (no restart).
+		_, err := alloc.GetPoolAllocation(context.Background(), pool)
+		require.NoError(t, err)
 
 		bsReconciler := &BatchSandboxReconciler{
 			Client:              c,
@@ -519,4 +526,295 @@ func TestFindPodForSandbox_NonPooledSkipsTerminatingAndPooledFailsClosedOnBadRel
 		require.NoError(t, err)
 		assert.Nil(t, pod)
 	})
+}
+
+func TestCompletePause_ExcludesCompletedReleasesFromEvictionAndTemplate(t *testing.T) {
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "test-bs-overlap",
+			Namespace:  "default",
+			Generation: 2,
+			UID:        "test-bs-overlap-uid",
+			Finalizers: []string{finalizerPoolAllocation},
+			Annotations: map[string]string{
+				annoAllocStatusKey:   `{"pods":["old-pod-0","pool-pod-1"],"poolRef":"test-pool","generation":2}`,
+				annoAllocReleasedKey: `{"pods":["old-pod-0"]}`,
+			},
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Pause:    ptr.To(true),
+			PoolRef:  "test-pool",
+			Replicas: ptr.To(int32(1)),
+		},
+		Status: sandboxv1alpha1.BatchSandboxStatus{
+			PauseObservedGeneration: 2,
+			Phase:                   sandboxv1alpha1.BatchSandboxPhasePausing,
+		},
+	}
+
+	returnedHealthyPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "old-pod-0",
+			Namespace: "default",
+			Labels: map[string]string{
+				labelPoolName:     "test-pool",
+				labelPoolRevision: "rev-1",
+				"role":            "returned",
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "main", Image: "old-image:v1"}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	activePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pool-pod-1",
+			Namespace: "default",
+			Labels: map[string]string{
+				labelPoolName:     "test-pool",
+				labelPoolRevision: "rev-1",
+				"role":            "active",
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "main", Image: "active-image:v2"}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	r := newTestReconciler(bs, returnedHealthyPod, activePod)
+	require.NoError(t, r.completePause(context.Background(), bs))
+
+	updatedOldPod := &corev1.Pod{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "old-pod-0"}, updatedOldPod))
+	assert.NotContains(t, updatedOldPod.Labels, eviction.LabelEvict, "already-released pool pod must not be labeled for eviction")
+
+	updatedActivePod := &corev1.Pod{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-pod-1"}, updatedActivePod))
+	assert.Equal(t, "true", updatedActivePod.Labels[eviction.LabelEvict])
+
+	updatedBS := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "test-bs-overlap"}, updatedBS))
+	require.NotNil(t, updatedBS.Spec.Template)
+	require.Len(t, updatedBS.Spec.Template.Spec.Containers, 1)
+	assert.Equal(t, "active-image:v2", updatedBS.Spec.Template.Spec.Containers[0].Image)
+	assert.Equal(t, "active", updatedBS.Spec.Template.Labels["role"])
+}
+
+func TestCompletePause_FailsClosedOnReleasedAndPoolRefEdgeCases(t *testing.T) {
+	t.Run("all allocated pods already released", func(t *testing.T) {
+		bs := &sandboxv1alpha1.BatchSandbox{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "bs-all-released",
+				Namespace:  "default",
+				Finalizers: []string{finalizerPoolAllocation},
+				Annotations: map[string]string{
+					annoAllocStatusKey:   `{"pods":["old-pod-0"],"poolRef":"test-pool"}`,
+					annoAllocReleasedKey: `{"pods":["old-pod-0"]}`,
+				},
+			},
+			Spec: sandboxv1alpha1.BatchSandboxSpec{
+				Pause:    ptr.To(true),
+				PoolRef:  "test-pool",
+				Replicas: ptr.To(int32(1)),
+			},
+		}
+		oldPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "old-pod-0", Namespace: "default"},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "old-image:v1"}}},
+		}
+		r := newTestReconciler(bs, oldPod)
+		err := r.completePause(context.Background(), bs)
+		require.Error(t, err)
+
+		gotPod := &corev1.Pod{}
+		require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "old-pod-0"}, gotPod))
+		assert.NotContains(t, gotPod.Labels, eviction.LabelEvict)
+
+		gotBS := &sandboxv1alpha1.BatchSandbox{}
+		require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "bs-all-released"}, gotBS))
+		assert.Equal(t, "test-pool", gotBS.Spec.PoolRef)
+	})
+
+	t.Run("malformed alloc-released JSON", func(t *testing.T) {
+		bs := &sandboxv1alpha1.BatchSandbox{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "bs-bad-released",
+				Namespace:  "default",
+				Finalizers: []string{finalizerPoolAllocation},
+				Annotations: map[string]string{
+					annoAllocStatusKey:   `{"pods":["pool-pod-1"],"poolRef":"test-pool"}`,
+					annoAllocReleasedKey: `{`,
+				},
+			},
+			Spec: sandboxv1alpha1.BatchSandboxSpec{
+				Pause:    ptr.To(true),
+				PoolRef:  "test-pool",
+				Replicas: ptr.To(int32(1)),
+			},
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "pool-pod-1", Namespace: "default"},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "active-image:v2"}}},
+		}
+		r := newTestReconciler(bs, pod)
+		err := r.completePause(context.Background(), bs)
+		require.Error(t, err)
+
+		gotPod := &corev1.Pod{}
+		require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-pod-1"}, gotPod))
+		assert.NotContains(t, gotPod.Labels, eviction.LabelEvict)
+
+		gotBS := &sandboxv1alpha1.BatchSandbox{}
+		require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "bs-bad-released"}, gotBS))
+		assert.Equal(t, "test-pool", gotBS.Spec.PoolRef)
+	})
+
+	t.Run("mismatched alloc poolRef", func(t *testing.T) {
+		bs := &sandboxv1alpha1.BatchSandbox{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "bs-poolref-mismatch",
+				Namespace:  "default",
+				Finalizers: []string{finalizerPoolAllocation},
+				Annotations: map[string]string{
+					annoAllocStatusKey: `{"pods":["pool-pod-1"],"poolRef":"other-pool"}`,
+				},
+			},
+			Spec: sandboxv1alpha1.BatchSandboxSpec{
+				Pause:    ptr.To(true),
+				PoolRef:  "test-pool",
+				Replicas: ptr.To(int32(1)),
+			},
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "pool-pod-1", Namespace: "default"},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "active-image:v2"}}},
+		}
+		r := newTestReconciler(bs, pod)
+		err := r.completePause(context.Background(), bs)
+		require.Error(t, err)
+
+		gotPod := &corev1.Pod{}
+		require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-pod-1"}, gotPod))
+		assert.NotContains(t, gotPod.Labels, eviction.LabelEvict)
+
+		gotBS := &sandboxv1alpha1.BatchSandbox{}
+		require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "bs-poolref-mismatch"}, gotBS))
+		assert.Equal(t, "test-pool", gotBS.Spec.PoolRef)
+	})
+}
+
+func TestPooledPause_CrashBetweenEvictLabelAndDetachRecovery(t *testing.T) {
+	t.Cleanup(func() { poolScaleExpectations.DeleteExpectations("default/test-pool-crash-recovery") })
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
+
+	pool := &sandboxv1alpha1.Pool{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-pool-crash-recovery", Namespace: "default", UID: "pool-uid-1", Generation: 1},
+		Spec: sandboxv1alpha1.PoolSpec{
+			Template: &corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "pool-image:latest"}}},
+			},
+			CapacitySpec: sandboxv1alpha1.CapacitySpec{BufferMin: 1, BufferMax: 2, PoolMin: 1, PoolMax: 4},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pool-pod-1",
+			Namespace: "default",
+			Labels: map[string]string{
+				labelPoolName:       "test-pool-crash-recovery",
+				labelPoolRevision:   "rev-1",
+				eviction.LabelEvict: "true",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: sandboxv1alpha1.SchemeBuilder.GroupVersion.String(),
+				Kind:       "Pool",
+				Name:       "test-pool-crash-recovery",
+				UID:        "pool-uid-1",
+				Controller: ptr.To(true),
+			}},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "pool-image:latest"}}},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "sbx-1",
+			Namespace:  "default",
+			Generation: 2,
+			UID:        "sbx-1-uid",
+			Finalizers: []string{finalizerPoolAllocation},
+			Annotations: map[string]string{
+				annoAllocStatusKey: `{"pods":["pool-pod-1"],"poolRef":"test-pool-crash-recovery","generation":2}`,
+			},
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{Pause: ptr.To(true), PoolRef: "test-pool-crash-recovery", Replicas: ptr.To(int32(1))},
+		Status: sandboxv1alpha1.BatchSandboxStatus{
+			PauseObservedGeneration: 2,
+			Phase:                   sandboxv1alpha1.BatchSandboxPhasePausing,
+		},
+	}
+
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&sandboxv1alpha1.Pool{}, &sandboxv1alpha1.BatchSandbox{}).
+		WithIndex(&corev1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(obj client.Object) []string {
+			var uids []string
+			for _, ref := range obj.GetOwnerReferences() {
+				uids = append(uids, string(ref.UID))
+			}
+			return uids
+		}).
+		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, func(obj client.Object) []string {
+			bsObj, ok := obj.(*sandboxv1alpha1.BatchSandbox)
+			if !ok || bsObj.Spec.PoolRef == "" {
+				return nil
+			}
+			return []string{bsObj.Spec.PoolRef}
+		}).
+		WithObjects(pool, pod, bs).
+		Build()
+
+	// Step 1: Controller restarts before completePause detaches bs; PoolReconciler must NOT delete allocated pod.
+	poolReconciler := &PoolReconciler{
+		Client:    c,
+		APIReader: c,
+		Scheme:    scheme,
+		Recorder:  record.NewFakeRecorder(10),
+		Allocator: NewDefaultAllocator(c, c),
+	}
+	_, err := poolReconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "test-pool-crash-recovery"}})
+	require.NoError(t, err)
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-pod-1"}, &corev1.Pod{}))
+
+	// Step 2: BatchSandboxReconciler retries completePause; template must strip LabelEvict and detach bs.
+	bsReconciler := &BatchSandboxReconciler{
+		Client:              c,
+		Scheme:              scheme,
+		Recorder:            record.NewFakeRecorder(10),
+		StatusRVExpectation: expectations.NewResourceVersionExpectation(),
+	}
+	require.NoError(t, bsReconciler.completePause(context.Background(), bs))
+	updatedBS := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sbx-1"}, updatedBS))
+	assert.Empty(t, updatedBS.Spec.PoolRef)
+	require.NotNil(t, updatedBS.Spec.Template)
+	assert.NotContains(t, updatedBS.Spec.Template.Labels, eviction.LabelEvict)
+
+	// Step 3: PoolReconciler reconciles again, requeues on newly idle evict-labeled pod, and evicts it.
+	res, err := poolReconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "test-pool-crash-recovery"}})
+	require.NoError(t, err)
+	assert.Greater(t, res.RequeueAfter, time.Duration(0))
+
+	_, err = poolReconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "test-pool-crash-recovery"}})
+	require.NoError(t, err)
+	err = c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-pod-1"}, &corev1.Pod{})
+	assert.True(t, apierrors.IsNotFound(err), "expected detached pool-pod-1 to be evicted, got err=%v", err)
 }

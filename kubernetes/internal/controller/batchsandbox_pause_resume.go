@@ -548,6 +548,10 @@ func (r *BatchSandboxReconciler) completePause(ctx context.Context, bs *sandboxv
 
 	var pooledTemplate *corev1.PodTemplateSpec
 	if wasPooled {
+		pods, err = filterActivePoolPodsForPause(bs, pods)
+		if err != nil {
+			return err
+		}
 		if len(pods) == 0 {
 			return fmt.Errorf("no allocated pods found for pooled BatchSandbox %s/%s", bs.Namespace, bs.Name)
 		}
@@ -941,6 +945,41 @@ func (r *BatchSandboxReconciler) findPodForSandbox(ctx context.Context, bs *sand
 		return nil, fmt.Errorf("no pods found for BatchSandbox %s/%s", bs.Namespace, bs.Name)
 	}
 	return pods[0], nil
+}
+
+// filterActivePoolPodsForPause excludes Pods whose release back to the pool has
+// already completed (annoAllocReleasedKey) and verifies allocation poolRef
+// ownership before extracting templates or labeling Pods for eviction.
+func filterActivePoolPodsForPause(bs *sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod) ([]*corev1.Pod, error) {
+	alloc, err := parseSandboxAllocation(bs)
+	if err != nil {
+		return nil, err
+	}
+	if alloc.PoolRef != "" && alloc.PoolRef != bs.Spec.PoolRef {
+		return nil, fmt.Errorf("allocation poolRef %q does not match BatchSandbox %s/%s poolRef %q", alloc.PoolRef, bs.Namespace, bs.Name, bs.Spec.PoolRef)
+	}
+	released, err := parseSandboxAllocationReleased(bs)
+	if err != nil {
+		return nil, err
+	}
+	if len(released.Pods) == 0 {
+		return pods, nil
+	}
+	releasedSet := make(map[string]struct{}, len(released.Pods))
+	for _, name := range released.Pods {
+		releasedSet[name] = struct{}{}
+	}
+	active := make([]*corev1.Pod, 0, len(pods))
+	for _, pod := range pods {
+		if pod == nil {
+			continue
+		}
+		if _, done := releasedSet[pod.Name]; done {
+			continue
+		}
+		active = append(active, pod)
+	}
+	return active, nil
 }
 
 // markPoolPodsForEviction labels detached pool Pods for eviction before clearing
