@@ -258,6 +258,35 @@ class SandboxCRReader:
             if self._client is not None:
                 self._client.invalidate_custom_objects(GROUP, VERSION, PLURAL, namespace)
 
+    def track_write(self, namespace: str, response: object) -> None:
+        with self._lock:
+            if self._client is not None:
+                self._client.track_custom_object_write(
+                    GROUP, VERSION, PLURAL, namespace, response
+                )
+
+    def track_delete(
+        self, namespace: str, sandbox_id: str, response: object = None
+    ) -> None:
+        with self._lock:
+            if self._client is not None:
+                self._client.track_custom_object_delete(
+                    GROUP, VERSION, PLURAL, namespace, sandbox_id, response
+                )
+
+    def track_external_write(
+        self,
+        namespace: str,
+        sandbox_id: str,
+        *,
+        confirm: Optional[Callable[[dict], bool]] = None,
+    ) -> None:
+        with self._lock:
+            if self._client is not None:
+                self._client.track_custom_object_external_write(
+                    GROUP, VERSION, PLURAL, namespace, sandbox_id, confirm=confirm
+                )
+
     def close(self) -> None:
         with self._lock:
             if self._client is not None:

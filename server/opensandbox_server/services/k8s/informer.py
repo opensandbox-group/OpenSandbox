@@ -39,6 +39,24 @@ _OBSERVED_RESOURCE_VERSIONS_PER_OBJECT = 16
 _DELETED = object()
 
 
+class _PendingExternalWrite:
+    """Pending-write token for an external mutation without a resourceVersion."""
+
+    __slots__ = ("confirm",)
+
+    def __init__(self, confirm: Optional[Callable[[Dict[str, Any]], bool]] = None) -> None:
+        self.confirm = confirm
+
+
+def _is_confirmed_external_write(token: Any, obj: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(token, _PendingExternalWrite) or token.confirm is None or obj is None:
+        return False
+    try:
+        return bool(token.confirm(obj))
+    except Exception:
+        return False
+
+
 class WorkloadInformer:
     """Maintain a LIST/WATCH-owned cache of a namespaced custom resource."""
 
@@ -84,7 +102,7 @@ class WorkloadInformer:
         self._has_synced = False
         self._last_contact_at: Optional[float] = None
         self._invalidation_generation = 0
-        # name -> {resourceVersion or _DELETED: write sequence number}
+        # name -> {resourceVersion, _DELETED, or _PendingExternalWrite: write sequence number}
         self._pending_writes: Dict[str, Dict[Any, int]] = {}
         self._observed_resource_versions: Dict[str, Deque[str]] = {}
         self._write_sequence = 0
@@ -201,6 +219,12 @@ class WorkloadInformer:
             self._invalidation_generation += 1
             self._has_synced = False
 
+    @property
+    def write_sequence(self) -> int:
+        """Monotonic write sequence used to order live reads against tracked writes."""
+        with self._lock:
+            return self._write_sequence
+
     def track_write(self, response: Any) -> None:
         """Bypass the cache for one object until WATCH or LIST reflects a write.
 
@@ -233,6 +257,122 @@ class WorkloadInformer:
         else:
             self._add_pending_write(name, _DELETED)
 
+    def track_external_write(
+        self,
+        name: str,
+        *,
+        confirm: Optional[Callable[[Dict[str, Any]], bool]] = None,
+    ) -> None:
+        """Bypass the cache for one object after an external write lacking resourceVersion.
+
+        Other objects stay cached and in-flight LIST resyncs are not aborted.
+        When ``confirm`` is provided, a cached or incoming WATCH/LIST object
+        satisfying ``confirm(obj)`` clears the pending write immediately;
+        otherwise a subsequent linearizable live GET/LIST promotes it to the
+        observed ``resourceVersion`` (or ``_DELETED``), and any LIST started
+        after the write clears it unconditionally.
+        """
+        if not name:
+            self.invalidate()
+            return
+        token = _PendingExternalWrite(confirm=confirm)
+        with self._lock:
+            self._write_sequence += 1
+            if _is_confirmed_external_write(token, self._cache.get(name)):
+                return
+            self._pending_writes.setdefault(name, {})[token] = self._write_sequence
+
+    def observe_live_get(
+        self,
+        name: str,
+        obj: Optional[Dict[str, Any]],
+        read_write_sequence: int,
+    ) -> None:
+        """Refine pending external writes for ``name`` using a live API GET result.
+
+        Never writes ``obj`` into ``_cache`` or advances ``_resource_version``.
+        Only external writes recorded at or before ``read_write_sequence`` are
+        promoted to the returned ``resourceVersion`` (or ``_DELETED`` on 404).
+        """
+        with self._lock:
+            self._promote_external_writes_locked(name, obj, read_write_sequence)
+
+    def observe_live_list(
+        self,
+        items: List[Dict[str, Any]],
+        read_write_sequence: int,
+        *,
+        complete: bool = False,
+    ) -> None:
+        """Refine pending external writes using a live API LIST result.
+
+        When ``complete`` is True (no label selector), pending external writes
+        for names absent from ``items`` are promoted to ``_DELETED``.
+        """
+        with self._lock:
+            external_names = [
+                name
+                for name, tokens in self._pending_writes.items()
+                if any(
+                    isinstance(token, _PendingExternalWrite) and seq <= read_write_sequence
+                    for token, seq in tokens.items()
+                )
+            ]
+            if not external_names:
+                return
+            needed = set(external_names)
+            items_by_name: Dict[str, Dict[str, Any]] = {}
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                item_name = (item.get("metadata") or {}).get("name")
+                if item_name in needed:
+                    items_by_name[item_name] = item
+            for name in external_names:
+                if name in items_by_name:
+                    self._promote_external_writes_locked(
+                        name, items_by_name[name], read_write_sequence
+                    )
+                elif complete:
+                    self._promote_external_writes_locked(name, None, read_write_sequence)
+
+    def _promote_external_writes_locked(
+        self,
+        name: str,
+        obj: Optional[Dict[str, Any]],
+        read_write_sequence: int,
+    ) -> None:
+        """Promote satisfied external writes to a concrete token. Caller must hold ``_lock``."""
+        tokens = self._pending_writes.get(name)
+        if not tokens:
+            return
+        satisfied = [
+            (token, seq)
+            for token, seq in tokens.items()
+            if isinstance(token, _PendingExternalWrite) and seq <= read_write_sequence
+        ]
+        if not satisfied:
+            return
+        if obj is None:
+            replacement: Any = _DELETED
+        else:
+            metadata = obj.get("metadata") if isinstance(obj, dict) else None
+            resource_version = (
+                metadata.get("resourceVersion") if isinstance(metadata, dict) else None
+            )
+            if not resource_version:
+                return
+            replacement = resource_version
+        max_seq = max(seq for _, seq in satisfied)
+        for token, _ in satisfied:
+            tokens.pop(token, None)
+        if replacement is _DELETED or replacement not in self._observed_resource_versions.get(
+            name, ()
+        ):
+            tokens[replacement] = max(tokens.get(replacement, 0), max_seq)
+        if not tokens:
+            del self._pending_writes[name]
+
     def _add_pending_write(self, name: str, token: Any) -> None:
         with self._lock:
             self._write_sequence += 1
@@ -242,7 +382,13 @@ class WorkloadInformer:
                 return
             self._pending_writes.setdefault(name, {})[token] = self._write_sequence
 
-    def _confirm_pending_write(self, name: str, resource_version: Optional[str], deleted: bool) -> None:
+    def _confirm_pending_write(
+        self,
+        name: str,
+        resource_version: Optional[str],
+        deleted: bool,
+        obj: Optional[Dict[str, Any]] = None,
+    ) -> None:
         """Drop pending writes that a WATCH event reflects. Caller must hold ``_lock``."""
         if resource_version:
             observed = self._observed_resource_versions.get(name)
@@ -258,6 +404,12 @@ class WorkloadInformer:
             return
         if resource_version:
             tokens.pop(resource_version, None)
+        if obj is not None:
+            confirmed_external = [
+                token for token in tokens if _is_confirmed_external_write(token, obj)
+            ]
+            for token in confirmed_external:
+                tokens.pop(token, None)
         if not tokens:
             del self._pending_writes[name]
 
@@ -387,10 +539,13 @@ class WorkloadInformer:
             pending_writes: Dict[str, Dict[Any, int]] = {}
             for name, tokens in self._pending_writes.items():
                 observed_tokens = self._observed_resource_versions.get(name, ())
+                item = new_cache.get(name)
                 remaining = {
                     token: sequence
                     for token, sequence in tokens.items()
-                    if sequence > start_write_sequence and token not in observed_tokens
+                    if sequence > start_write_sequence
+                    and token not in observed_tokens
+                    and not _is_confirmed_external_write(token, item)
                 }
                 if remaining:
                     pending_writes[name] = remaining
@@ -463,7 +618,9 @@ class WorkloadInformer:
             else:
                 self._cache[name] = obj
             resource_version = metadata.get("resourceVersion")
-            self._confirm_pending_write(name, resource_version, deleted=event_type == "DELETED")
+            self._confirm_pending_write(
+                name, resource_version, deleted=event_type == "DELETED", obj=obj
+            )
             if resource_version:
                 # resourceVersion is opaque. Watch stream order, not numeric
                 # comparison, determines the last consumed cursor.

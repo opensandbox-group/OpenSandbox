@@ -404,6 +404,58 @@ class TestK8sClient:
         assert informer.list_if_synced() == []
         assert informer._invalidation_generation == 0
 
+    def test_external_write_bypasses_only_target_and_live_get_promotes_to_watch_rv(
+        self, k8s_runtime_config
+    ):
+        c = self._make_client(k8s_runtime_config)
+        old = {"metadata": {"name": "foo", "resourceVersion": "rv:1"}}
+        other = {"metadata": {"name": "other", "resourceVersion": "rv:other"}}
+        informer = self._attach_real_informer(c, [old, other])
+        live = {"metadata": {"name": "foo", "resourceVersion": "rv:2"}}
+        c._custom_objects_api.get_namespaced_custom_object.return_value = live
+
+        c.track_custom_object_external_write("g", "v1", "foos", "ns", "foo")
+
+        # Other objects remain cached; foo goes live and promotes the external write to rv:2.
+        assert c.get_custom_object("g", "v1", "ns", "foos", "other") is other
+        c._custom_objects_api.get_namespaced_custom_object.assert_not_called()
+        assert c.get_custom_object("g", "v1", "ns", "foos", "foo") is live
+        c._custom_objects_api.get_namespaced_custom_object.assert_called_once()
+        assert informer._cache["foo"] is old
+        assert informer._invalidation_generation == 0
+
+        # Once WATCH delivers rv:2, foo returns to cache hits.
+        watched = {"metadata": {"name": "foo", "resourceVersion": "rv:2"}}
+        informer._handle_event({"type": "MODIFIED", "object": watched})
+        assert c.get_custom_object("g", "v1", "ns", "foos", "foo") is watched
+        c._custom_objects_api.get_namespaced_custom_object.assert_called_once()
+
+    def test_live_list_promotes_pending_external_writes(self, k8s_runtime_config):
+        c = self._make_client(k8s_runtime_config)
+        other = {"metadata": {"name": "other", "resourceVersion": "rv:other"}}
+        informer = self._attach_real_informer(c, [other])
+        added = {"metadata": {"name": "foo", "resourceVersion": "rv:2"}}
+        informer._handle_event({"type": "ADDED", "object": added})
+
+        c.track_custom_object_external_write("g", "v1", "foos", "ns", "foo")
+        c._custom_objects_api.list_namespaced_custom_object.return_value = {
+            "items": [added, other]
+        }
+
+        assert c.list_custom_objects("g", "v1", "ns", "foos") == [added, other]
+        c._custom_objects_api.list_namespaced_custom_object.assert_called_once()
+        # rv:2 was already observed by WATCH, so subsequent reads/lists hit cache.
+        assert c.get_custom_object("g", "v1", "ns", "foos", "foo") is added
+        assert len(c.list_custom_objects("g", "v1", "ns", "foos")) == 2
+        c._custom_objects_api.list_namespaced_custom_object.assert_called_once()
+
+    def test_track_custom_object_helpers_skip_when_no_informer(self, k8s_runtime_config):
+        c = self._make_client(k8s_runtime_config)
+        c.track_custom_object_write("g", "v1", "foos", "ns", {"metadata": {"name": "x", "resourceVersion": "1"}})
+        c.track_custom_object_delete("g", "v1", "foos", "ns", "x")
+        c.track_custom_object_external_write("g", "v1", "foos", "ns", "x")
+        assert c._informers == {}
+
     def test_stopped_informer_is_not_restarted_for_read(self, k8s_runtime_config):
         c = self._make_client(k8s_runtime_config)
         informer = WorkloadInformer(list_fn=MagicMock(), enable_watch=False)

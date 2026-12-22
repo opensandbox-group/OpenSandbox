@@ -253,17 +253,17 @@ class K8sClient:
         JWKS lookups) never lazily spawn background informer threads/watches.
         Returns None on 404.
         """
-        if use_cache:
-            informer = (
-                self._get_informer(group, version, plural, namespace)
-                if allow_informer_start
-                else self._lookup_informer(group, version, plural, namespace)
-            )
-            if informer:
-                cached = informer.get_if_synced(name)
-                if cached is not None:
-                    return cached
+        informer = (
+            self._get_informer(group, version, plural, namespace)
+            if use_cache and allow_informer_start
+            else self._lookup_informer(group, version, plural, namespace)
+        )
+        if use_cache and informer:
+            cached = informer.get_if_synced(name)
+            if cached is not None:
+                return cached
 
+        read_write_sequence = informer.write_sequence if informer else 0
         if self._read_limiter:
             self._read_limiter.acquire()
         try:
@@ -276,9 +276,13 @@ class K8sClient:
             )
             if not isinstance(obj, dict):
                 raise TypeError("Custom object GET returned a non-dict response")
+            if informer:
+                informer.observe_live_get(name, obj, read_write_sequence)
             return obj
         except ApiException as e:
             if e.status == 404:
+                if informer:
+                    informer.observe_live_get(name, None, read_write_sequence)
                 return None
             raise
 
@@ -311,6 +315,7 @@ class K8sClient:
                         if matches(obj.get("metadata", {}).get("labels") or {}, terms)
                     ]
 
+        read_write_sequence = informer.write_sequence if informer else 0
         if self._read_limiter:
             self._read_limiter.acquire()
         try:
@@ -321,7 +326,12 @@ class K8sClient:
                 plural=plural,
                 label_selector=label_selector,
             )
-            return resp.get("items", [])
+            items = resp.get("items", [])
+            if informer:
+                informer.observe_live_list(
+                    items, read_write_sequence, complete=(not label_selector)
+                )
+            return items
         except ApiException as e:
             if e.status == 404 and ignore_not_found:
                 return []
@@ -334,6 +344,43 @@ class K8sClient:
         informer = self._lookup_informer(group, version, plural, namespace)
         if informer:
             informer.invalidate()
+
+    def track_custom_object_write(
+        self, group: str, version: str, plural: str, namespace: str, response: Any
+    ) -> None:
+        """Track a direct K8s write response on an existing informer without invalidating other objects."""
+        informer = self._lookup_informer(group, version, plural, namespace)
+        if informer:
+            informer.track_write(response)
+
+    def track_custom_object_delete(
+        self,
+        group: str,
+        version: str,
+        plural: str,
+        namespace: str,
+        name: str,
+        response: Any = None,
+    ) -> None:
+        """Track deletion of one object on an existing informer without invalidating other objects."""
+        informer = self._lookup_informer(group, version, plural, namespace)
+        if informer:
+            informer.track_delete(name, response)
+
+    def track_custom_object_external_write(
+        self,
+        group: str,
+        version: str,
+        plural: str,
+        namespace: str,
+        name: str,
+        *,
+        confirm: Optional[Callable[[Dict[str, Any]], bool]] = None,
+    ) -> None:
+        """Track an external control-plane write to one object without invalidating other objects."""
+        informer = self._lookup_informer(group, version, plural, namespace)
+        if informer:
+            informer.track_external_write(name, confirm=confirm)
 
     def stop_informers(self) -> None:
         with self._informers_lock:

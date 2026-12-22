@@ -33,7 +33,7 @@ import logging
 import math
 from threading import Lock
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from fastapi import HTTPException
 from kubernetes.client import ApiException
@@ -131,6 +131,109 @@ _VAULT_LOCK_SHARDS = 64
 _POLICY_LOCK_SHARDS = 64
 
 logger = logging.getLogger(__name__)
+
+_POST_READY_RUNTIME_STATES = frozenset(
+    ("Paused", "Publishing", "Pausing", "Resuming", "Stopping", "Stopped", "Failed", "Unavailable")
+)
+_POST_PAUSE_RUNTIME_STATES = frozenset(
+    ("Paused", "Publishing", "Resuming", "Stopping", "Stopped", "Failed")
+)
+
+
+def _positive_int(value: Any) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return 0
+
+
+def _confirm_cr_generation(
+    uid: Any, min_generation: Any
+) -> Optional[Callable[[dict], bool]]:
+    target_gen = _positive_int(min_generation)
+    if not isinstance(uid, str) or not uid or target_gen <= 0:
+        return None
+
+    def _matches(cr: dict) -> bool:
+        metadata = cr.get("metadata")
+        if not isinstance(metadata, dict) or metadata.get("uid") != uid:
+            return False
+        generation = _positive_int(metadata.get("generation"))
+        return generation >= target_gen
+
+    return _matches
+
+
+def _confirm_cr_create(
+    info: Any, min_generation: Any
+) -> Optional[Callable[[dict], bool]]:
+    identity = getattr(info, "identity", None)
+    uid = getattr(identity, "uid", "")
+    target_gen = _positive_int(min_generation)
+    if not isinstance(uid, str) or not uid or target_gen <= 0:
+        return None
+    require_observed = bool(getattr(info, "ready", False))
+
+    def _matches(cr: dict) -> bool:
+        metadata = cr.get("metadata")
+        if not isinstance(metadata, dict) or metadata.get("uid") != uid:
+            return False
+        generation = _positive_int(metadata.get("generation"))
+        if generation < target_gen:
+            return False
+        if not require_observed or generation > target_gen:
+            return True
+        status_obj = cr.get("status")
+        if not isinstance(status_obj, dict):
+            return False
+        if _positive_int(status_obj.get("observedGeneration")) < target_gen:
+            return False
+        runtime_state = ((status_obj.get("runtime") or {}).get("state") or "")
+        if runtime_state in _POST_READY_RUNTIME_STATES:
+            return True
+        data_plane_state = ((status_obj.get("dataPlane") or {}).get("state") or "")
+        if runtime_state == "Ready" and data_plane_state == "Ready":
+            conditions = status_obj.get("conditions") or []
+            return any(
+                isinstance(c, dict)
+                and c.get("type") == "Ready"
+                and c.get("status") == "True"
+                and _positive_int(c.get("observedGeneration")) >= target_gen
+                for c in conditions
+            )
+        return False
+
+    return _matches
+
+
+def _confirm_cr_pause(response: Any) -> Optional[Callable[[dict], bool]]:
+    sandbox = getattr(response, "sandbox", None)
+    identity = getattr(sandbox, "identity", None)
+    uid = getattr(identity, "uid", "")
+    target_gen = _positive_int(getattr(response, "generation", 0))
+    if not isinstance(uid, str) or not uid or target_gen <= 0:
+        return None
+    runtime = getattr(sandbox, "runtime", None)
+    require_paused = getattr(runtime, "state", 0) in (
+        pb2.RUNTIME_STATE_PAUSED,
+        pb2.RUNTIME_STATE_PUBLISHING,
+    )
+
+    def _matches(cr: dict) -> bool:
+        metadata = cr.get("metadata")
+        if not isinstance(metadata, dict) or metadata.get("uid") != uid:
+            return False
+        generation = _positive_int(metadata.get("generation"))
+        if generation < target_gen:
+            return False
+        if not require_paused or generation > target_gen:
+            return True
+        status_obj = cr.get("status")
+        if not isinstance(status_obj, dict):
+            return False
+        runtime_state = ((status_obj.get("runtime") or {}).get("state") or "")
+        return runtime_state in _POST_PAUSE_RUNTIME_STATES
+
+    return _matches
 
 
 class FastSandboxService(SandboxService, ExtensionService):
@@ -270,7 +373,7 @@ class FastSandboxService(SandboxService, ExtensionService):
         unpolicied (never auto-paused or auto-woken), so the create itself
         must not fail after its side effects exist."""
         try:
-            self._kubernetes_client().patch_custom_object(
+            patched = self._kubernetes_client().patch_custom_object(
                 GROUP,
                 VERSION,
                 namespace,
@@ -289,7 +392,15 @@ class FastSandboxService(SandboxService, ExtensionService):
                 f"namespace={namespace} error={exc}; sandbox stays unpolicied"
             )
         else:
-            self._cr_reader.invalidate(namespace)
+            metadata = patched.get("metadata") if isinstance(patched, dict) else None
+            if (
+                isinstance(metadata, dict)
+                and metadata.get("name")
+                and metadata.get("resourceVersion")
+            ):
+                self._cr_reader.track_write(namespace, patched)
+            else:
+                self._cr_reader.track_external_write(namespace, sandbox_id)
 
     def _kubernetes_client(self) -> K8sClient:
         # create_sandbox runs in worker threads; lazy init must not race
@@ -692,6 +803,8 @@ class FastSandboxService(SandboxService, ExtensionService):
         sandbox_id = create_request.request_id
         sync_started = time.perf_counter()
         rpc_ms = -1
+        should_track_write = False
+        create_confirm: Optional[Callable[[dict], bool]] = None
 
         from opensandbox_server.services.snapshot_restore import (
             snapshot_restore_inflight,
@@ -783,16 +896,26 @@ class FastSandboxService(SandboxService, ExtensionService):
             except asyncio.CancelledError:
                 await self._rollback_create_intent(namespace, sandbox_id)
                 raise
+            except FastPathNotFound:
+                raise self._fastpath_http_error(exc) from exc
             except FastPathError:
+                should_track_write = True
                 raise self._fastpath_http_error(exc) from exc
             info = existing.sandbox
+            should_track_write = True
+            create_confirm = _confirm_cr_create(info, getattr(existing, "generation", 0))
         except asyncio.CancelledError:
             await self._rollback_create_intent(namespace, sandbox_id)
             raise
         else:
             info = response.sandbox
+            should_track_write = True
+            create_confirm = _confirm_cr_create(info, getattr(response, "generation", 0))
         finally:
-            self._cr_reader.invalidate(namespace)
+            if should_track_write:
+                self._cr_reader.track_external_write(
+                    namespace, sandbox_id, confirm=create_confirm
+                )
             total_ms = int((time.perf_counter() - sync_started) * 1000)
             logger.info(
                 f"fsb create served: sandbox={sandbox_id} total={total_ms}ms fastpath_rpc={rpc_ms}ms"
@@ -916,7 +1039,7 @@ class FastSandboxService(SandboxService, ExtensionService):
                 f"fsb create rollback failed: namespace={namespace} sandbox={sandbox_id} error={exc}"
             )
         finally:
-            self._cr_reader.invalidate(namespace)
+            self._cr_reader.track_delete(namespace, sandbox_id)
 
     def delete_sandbox(self, sandbox_id: str) -> None:
         # Runtime observations can disappear before the CR during finalization.
@@ -932,23 +1055,25 @@ class FastSandboxService(SandboxService, ExtensionService):
         except FastPathError as exc:
             raise self._fastpath_http_error(exc) from exc
         finally:
-            self._cr_reader.invalidate(namespace)
+            self._cr_reader.track_delete(namespace, sandbox_id)
 
     def pause_sandbox(self, sandbox_id: str) -> None:
         """Persist the pause intent; PAUSING -> PAUSED completes asynchronously."""
         metadata = self._get_cr(sandbox_id)["metadata"]
         namespace = metadata["namespace"]
+        confirm: Optional[Callable[[dict], bool]] = None
         try:
-            self._fastpath.pause_sandbox(
+            response = self._fastpath.pause_sandbox(
                 namespace,
                 sandbox_id,
                 expected_uid=metadata["uid"],
                 request_id=get_request_id() or "",
             )
+            confirm = _confirm_cr_pause(response)
         except FastPathError as exc:
             raise self._fastpath_http_error(exc) from exc
         finally:
-            self._cr_reader.invalidate(namespace)
+            self._cr_reader.track_external_write(namespace, sandbox_id, confirm=confirm)
 
     def resume_sandbox(self, sandbox_id: str) -> None:
         self._resume_sandbox(sandbox_id, None)
@@ -970,13 +1095,17 @@ class FastSandboxService(SandboxService, ExtensionService):
                     status_code=400,
                     detail={"code": SandboxErrorCodes.INVALID_PARAMETER, "message": "Resume timeout is too large."},
                 )
+        confirm: Optional[Callable[[dict], bool]] = None
         try:
-            self._fastpath.resume_sandbox(
+            response = self._fastpath.resume_sandbox(
                 namespace,
                 sandbox_id,
                 expires_at_unix_seconds=deadline,
                 expected_uid=metadata["uid"],
                 request_id=get_request_id() or "",
+            )
+            confirm = _confirm_cr_generation(
+                metadata["uid"], getattr(response, "generation", 0)
             )
         except FastPathError as exc:
             raise self._fastpath_http_error(exc) from exc
@@ -985,7 +1114,7 @@ class FastSandboxService(SandboxService, ExtensionService):
             # a stale key or aged tombstone must not cause an immediate pause.
             self._record_activity(sandbox_id)
         finally:
-            self._cr_reader.invalidate(namespace)
+            self._cr_reader.track_external_write(namespace, sandbox_id, confirm=confirm)
 
     def renew_expiration(
         self,
@@ -1001,23 +1130,28 @@ class FastSandboxService(SandboxService, ExtensionService):
         normalized = ensure_future_expiration(request.expires_at)
         # The CRD stores whole seconds; report that value, as create does.
         expires_at_unix_seconds = int(normalized.timestamp())
+        confirm: Optional[Callable[[dict], bool]] = None
         try:
             current = (
                 prefetched
                 if prefetched is not None
                 else self._fastpath.get_sandbox(namespace, sandbox_id)
             )
-            self._fastpath.update_expiration(
+            response = self._fastpath.update_expiration(
                 namespace,
                 sandbox_id,
                 expires_at_unix_seconds,
                 expected_uid=current.sandbox.identity.uid,
                 expected_generation=current.generation,
             )
+            confirm = _confirm_cr_generation(
+                current.sandbox.identity.uid,
+                getattr(response, "committed_generation", 0),
+            )
         except FastPathError as exc:
             raise self._fastpath_http_error(exc) from exc
         finally:
-            self._cr_reader.invalidate(namespace)
+            self._cr_reader.track_external_write(namespace, sandbox_id, confirm=confirm)
         return RenewSandboxExpirationResponse(
             expires_at=datetime.fromtimestamp(expires_at_unix_seconds, tz=timezone.utc)
         )
@@ -1045,7 +1179,7 @@ class FastSandboxService(SandboxService, ExtensionService):
         except FastPathError as exc:
             raise self._fastpath_http_error(exc) from exc
         finally:
-            self._cr_reader.invalidate(namespace)
+            self._cr_reader.track_external_write(namespace, sandbox_id)
         return sandbox_from_cr(self._cr_reader.get(namespace, sandbox_id))
 
     # -- diagnostics -------------------------------------------------------

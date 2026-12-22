@@ -359,6 +359,248 @@ class TestWorkloadInformerPendingWrites:
         assert streams == ["42", "w1", "w2", "w3", "w4"]
         assert all(published)
 
+    def test_external_write_hides_only_target_object_until_confirm_matches(self):
+        other = _obj("other", "1")
+        initial = {"metadata": {"name": "foo", "resourceVersion": "1", "uid": "u1", "generation": 1}}
+        informer = self._synced_informer(initial, other)
+
+        informer.track_external_write(
+            "foo",
+            confirm=lambda cr: cr["metadata"].get("uid") == "u1"
+            and cr["metadata"].get("generation", 0) >= 2,
+        )
+
+        assert informer.get_if_synced("foo") is None
+        assert informer.get_if_synced("other") is other
+        assert informer.list_if_synced() is None
+        assert informer._has_synced is True
+        assert informer._invalidation_generation == 0
+
+        # A watch event that does not yet satisfy confirm keeps foo pending.
+        stale_gen = {"metadata": {"name": "foo", "resourceVersion": "2", "uid": "u1", "generation": 1}}
+        informer._handle_event({"type": "MODIFIED", "object": stale_gen})
+        assert informer.get_if_synced("foo") is None
+        assert informer.get_if_synced("other") is other
+
+        confirmed = {"metadata": {"name": "foo", "resourceVersion": "3", "uid": "u1", "generation": 2}}
+        informer._handle_event({"type": "MODIFIED", "object": confirmed})
+        assert informer.get_if_synced("foo") is confirmed
+        assert informer.list_if_synced() is not None
+
+    def test_external_write_already_confirmed_in_cache_does_not_block(self):
+        cached = {"metadata": {"name": "foo", "resourceVersion": "3", "uid": "u1", "generation": 2}}
+        informer = self._synced_informer(cached)
+
+        informer.track_external_write(
+            "foo",
+            confirm=lambda cr: cr["metadata"].get("uid") == "u1"
+            and cr["metadata"].get("generation", 0) >= 2,
+        )
+
+        assert informer.get_if_synced("foo") is cached
+        assert informer.list_if_synced() == [cached]
+        assert informer._pending_writes == {}
+
+    def test_external_write_failing_confirm_predicate_stays_pending(self):
+        informer = self._synced_informer(_obj("foo", "1"), _obj("other", "1"))
+
+        def broken(_cr):
+            raise RuntimeError("malformed")
+
+        informer.track_external_write("foo", confirm=broken)
+        informer._handle_event({"type": "MODIFIED", "object": _obj("foo", "2")})
+
+        assert informer.get_if_synced("foo") is None
+        assert informer.get_if_synced("other") == _obj("other", "1")
+        assert informer._has_synced is True
+
+    def test_external_write_empty_name_falls_back_to_invalidate(self):
+        informer = self._synced_informer(_obj("foo", "1"))
+
+        informer.track_external_write("")
+
+        assert informer.list_if_synced() is None
+        assert informer._has_synced is False
+        assert informer._invalidation_generation == 1
+
+    def test_observe_live_get_promotes_external_write_without_mutating_cache(self):
+        old = _obj("foo", "1")
+        other = _obj("other", "1")
+        informer = self._synced_informer(old, other)
+
+        informer.track_external_write("foo")
+        read_seq = informer.write_sequence
+        live = _obj("foo", "2")
+
+        informer.observe_live_get("foo", live, read_seq)
+        # Cache stays LIST/WATCH-owned; foo stays bypassed until WATCH delivers rv "2".
+        assert informer._cache["foo"] is old
+        assert informer._resource_version == "42"
+        assert informer.get_if_synced("foo") is None
+        assert informer.get_if_synced("other") is other
+
+        informer._handle_event({"type": "MODIFIED", "object": live})
+        assert informer.get_if_synced("foo") is live
+        assert informer.list_if_synced() is not None
+
+    def test_observe_live_get_clears_immediately_when_watch_already_observed_rv(self):
+        informer = self._synced_informer(_obj("foo", "1"))
+        watched = _obj("foo", "2")
+        informer._handle_event({"type": "MODIFIED", "object": watched})
+
+        informer.track_external_write("foo")
+        read_seq = informer.write_sequence
+        informer.observe_live_get("foo", _obj("foo", "2"), read_seq)
+
+        assert informer.get_if_synced("foo") is watched
+        assert informer.list_if_synced() == [watched]
+
+    def test_observe_live_get_preserves_newer_concurrent_write(self):
+        informer = self._synced_informer(_obj("foo", "1"))
+        informer.track_external_write("foo")
+        read_seq = informer.write_sequence
+        # A second write lands after the live GET started.
+        informer.track_external_write("foo")
+
+        informer.observe_live_get("foo", _obj("foo", "2"), read_seq)
+        informer._handle_event({"type": "MODIFIED", "object": _obj("foo", "2")})
+
+        # Second write is still pending.
+        assert informer.get_if_synced("foo") is None
+
+    def test_observe_live_get_404_promotes_absent_external_write_to_deleted(self):
+        other = _obj("other", "1")
+        informer = self._synced_informer(other)
+        informer.track_external_write("gone")
+        assert informer.list_if_synced() is None
+
+        informer.observe_live_get("gone", None, informer.write_sequence)
+
+        assert informer.get_if_synced("gone") is None
+        assert informer.list_if_synced() == [other]
+
+    def test_observe_live_list_complete_vs_filtered_promotes_external_writes(self):
+        other = _obj("other", "1")
+        informer = self._synced_informer(_obj("foo", "1"), other)
+        informer._handle_event({"type": "MODIFIED", "object": _obj("foo", "2")})
+
+        informer.track_external_write("foo")
+        informer.track_external_write("absent")
+        read_seq = informer.write_sequence
+
+        # Filtered list promotes present items but does not assume absent items are deleted.
+        informer.observe_live_list([_obj("foo", "2")], read_seq, complete=False)
+        assert informer.get_if_synced("foo") == _obj("foo", "2")
+        assert informer.list_if_synced() is None
+
+        # Complete list promotes absent items to _DELETED, unblocking list_if_synced().
+        informer.observe_live_list([_obj("foo", "2"), other], read_seq, complete=True)
+        assert informer.list_if_synced() is not None
+
+    def test_external_write_during_list_does_not_abort_resync(self):
+        list_started = threading.Event()
+        release_list = threading.Event()
+        snapshot = {
+            "metadata": {"resourceVersion": "50"},
+            "items": [
+                {"metadata": {"name": "foo", "resourceVersion": "2", "uid": "u1", "generation": 2}},
+                {"metadata": {"name": "bar", "resourceVersion": "1", "uid": "u2", "generation": 1}},
+            ],
+        }
+
+        def list_fn():
+            list_started.set()
+            assert release_list.wait(timeout=2)
+            return snapshot
+
+        informer = _make_informer(list_fn=list_fn)
+        result = []
+        thread = threading.Thread(target=lambda: result.append(informer._full_resync()))
+
+        thread.start()
+        assert list_started.wait(timeout=2)
+        informer.track_external_write(
+            "foo",
+            confirm=lambda cr: cr["metadata"].get("generation", 0) >= 2,
+        )
+        informer.track_external_write(
+            "bar",
+            confirm=lambda cr: cr["metadata"].get("generation", 0) >= 2,
+        )
+        release_list.set()
+        thread.join(timeout=2)
+
+        assert result == [True]
+        assert informer._invalidation_generation == 0
+        assert informer._has_synced is True
+        assert informer.get_if_synced("foo") == snapshot["items"][0]
+        assert informer.get_if_synced("bar") is None
+
+    def test_steady_external_writes_and_deletes_do_not_trigger_relist(self):
+        list_fn = MagicMock(return_value=_list_response("other"))
+        informer = WorkloadInformer(
+            list_fn=list_fn,
+            enable_watch=True,
+            resync_period_seconds=300,
+            watch_timeout_seconds=1,
+        )
+        streams = []
+        other_hits = []
+        fake_watch = MagicMock()
+
+        def stream(*args, **kwargs):
+            streams.append(kwargs["resource_version"])
+            step = len(streams)
+            name = f"fsb-{step}"
+            try:
+                informer.track_external_write(
+                    name,
+                    confirm=lambda cr, s=step: cr["metadata"].get("generation", 0) >= 1
+                    and cr["metadata"].get("uid") == f"uid-{s}",
+                )
+                other_hits.append(informer.get_if_synced("other") is not None)
+                yield {
+                    "type": "ADDED",
+                    "object": {
+                        "metadata": {
+                            "name": name,
+                            "resourceVersion": f"add-{step}",
+                            "uid": f"uid-{step}",
+                            "generation": 1,
+                        }
+                    },
+                }
+                informer.track_delete(name, None)
+                other_hits.append(informer.get_if_synced("other") is not None)
+                yield {
+                    "type": "DELETED",
+                    "object": {
+                        "metadata": {
+                            "name": name,
+                            "resourceVersion": f"del-{step}",
+                            "uid": f"uid-{step}",
+                            "generation": 1,
+                        }
+                    },
+                }
+            except Exception:
+                informer.stop()
+                raise
+            if step == 4:
+                informer.stop()
+
+        fake_watch.stream.side_effect = stream
+
+        with patch(
+            "opensandbox_server.services.k8s.informer.watch.Watch",
+            return_value=fake_watch,
+        ):
+            informer._run()
+
+        assert list_fn.call_count == 1
+        assert informer._invalidation_generation == 0
+        assert all(other_hits)
+
 
 class TestWorkloadInformerHandleEvent:
     def test_handle_added_event_inserts_object(self):

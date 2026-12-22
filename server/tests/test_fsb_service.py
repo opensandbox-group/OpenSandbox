@@ -1135,6 +1135,165 @@ def test_cr_watch_and_fastpath_mutations_refresh_http_reads(persisted_fsb, monke
     assert client.get("/v1/sandboxes").json()["items"] == []
 
 
+def test_fastpath_mutations_preserve_other_cached_sandboxes_without_resync_invalidation(
+    persisted_fsb, monkeypatch
+):
+    """Per-object tracking keeps untouched sandboxes cached across every fsb mutation."""
+    client, fake, service, sbx_a = persisted_fsb
+    k8s = service._cr_reader._client
+    api = k8s._custom_objects_api
+    monkeypatch.setattr(WorkloadInformer, "start", lambda self: None)
+
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync() is True
+
+    def sandbox_gets() -> int:
+        return sum(
+            1
+            for call in api.get_namespaced_custom_object.call_args_list
+            if call.kwargs.get("plural") == "sandboxes"
+        )
+
+    gets_before = sandbox_gets()
+
+    # Create a second sandbox: sbx_a must stay a cache hit, and informer stays synced.
+    sbx_b = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+            "metadata": {"team": "agents"},
+        },
+    ).json()["id"]
+    assert informer._has_synced is True
+    assert informer._invalidation_generation == 0
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    assert sandbox_gets() == gets_before
+
+    # WATCH delivers Ready for sbx_b -> sbx_b itself is immediately confirmed in cache.
+    informer._handle_event({"type": "ADDED", "object": deepcopy(fake.crs[("ns-1", sbx_b)])})
+    assert client.get(f"/v1/sandboxes/{sbx_b}").json()["status"]["state"] == "Running"
+    assert sandbox_gets() == gets_before
+
+    # Metadata patch: live-reads sbx_b once (promoting to exact rv), keeps sbx_a cached.
+    patched = client.patch(f"/v1/sandboxes/{sbx_b}/metadata", json={"team": "platform"})
+    assert patched.status_code == 200
+    assert patched.json()["metadata"] == {"team": "platform"}
+    gets_after_patch = sandbox_gets()
+    assert gets_after_patch == gets_before + 1
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    assert sandbox_gets() == gets_after_patch
+    informer._handle_event({"type": "MODIFIED", "object": deepcopy(fake.crs[("ns-1", sbx_b)])})
+    assert client.get(f"/v1/sandboxes/{sbx_b}").json()["metadata"] == {"team": "platform"}
+    assert sandbox_gets() == gets_after_patch
+
+    # Renew expiration: sbx_a stays cached; WATCH confirms sbx_b via committed_generation.
+    expires = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(microsecond=0)
+    assert (
+        client.post(
+            f"/v1/sandboxes/{sbx_b}/renew-expiration",
+            json={"expiresAt": expires.isoformat()},
+        ).status_code
+        == 200
+    )
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    assert sandbox_gets() == gets_after_patch
+    informer._handle_event({"type": "MODIFIED", "object": deepcopy(fake.crs[("ns-1", sbx_b)])})
+    assert (
+        datetime.fromisoformat(
+            client.get(f"/v1/sandboxes/{sbx_b}").json()["expiresAt"].replace("Z", "+00:00")
+        )
+        == expires
+    )
+    assert sandbox_gets() == gets_after_patch
+
+    # Pause + resume: sbx_a stays cached throughout, no full-resync invalidation.
+    assert client.post(f"/v1/sandboxes/{sbx_b}/pause").status_code == 202
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    assert sandbox_gets() == gets_after_patch
+    informer._handle_event({"type": "MODIFIED", "object": deepcopy(fake.crs[("ns-1", sbx_b)])})
+    assert client.post(f"/v1/sandboxes/{sbx_b}/resume").status_code == 202
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    assert sandbox_gets() == gets_after_patch
+    informer._handle_event({"type": "MODIFIED", "object": deepcopy(fake.crs[("ns-1", sbx_b)])})
+
+    # Delete sbx_b: uses cached CR for sbx_b, tracks per-object delete, keeps sbx_a cached.
+    deleted_cr = deepcopy(fake.crs[("ns-1", sbx_b)])
+    assert client.delete(f"/v1/sandboxes/{sbx_b}").status_code == 204
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    assert sandbox_gets() == gets_after_patch
+    assert informer._has_synced is True
+    assert informer._invalidation_generation == 0
+    informer._handle_event({"type": "DELETED", "object": deleted_cr})
+    assert informer._pending_writes == {}
+
+
+def test_create_confirm_waits_for_ready_status_before_serving_from_cache(
+    persisted_fsb, monkeypatch
+):
+    """When CreateSandbox returns Running, an earlier Pending ADDED event cannot confirm it."""
+    client, fake, service, sbx_a = persisted_fsb
+    k8s = service._cr_reader._client
+    monkeypatch.setattr(WorkloadInformer, "start", lambda self: None)
+
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync() is True
+
+    sbx_b = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+        },
+    ).json()["id"]
+
+    # Simulate an early ADDED event before Ready status landed.
+    pending_cr = deepcopy(fake.crs[("ns-1", sbx_b)])
+    pending_cr["metadata"]["resourceVersion"] = "1-pending"
+    pending_cr["status"] = {"observedGeneration": 1, "runtime": {"state": "Starting"}}
+    informer._handle_event({"type": "ADDED", "object": pending_cr})
+
+    assert informer.get_if_synced(sbx_b) is None
+    assert informer.get_if_synced(sbx_a) is not None
+
+    # Ready MODIFIED confirms sbx_b.
+    ready_cr = deepcopy(fake.crs[("ns-1", sbx_b)])
+    ready_cr["metadata"]["resourceVersion"] = "2-ready"
+    informer._handle_event({"type": "MODIFIED", "object": ready_cr})
+    assert informer.get_if_synced(sbx_b) == ready_cr
+
+
+def test_rejected_create_does_not_leave_orphaned_pending_write(persisted_fsb, monkeypatch):
+    """Pre-persistence create rejections must not block subsequent list_if_synced()."""
+    client, fake, service, sbx_a = persisted_fsb
+    k8s = service._cr_reader._client
+    monkeypatch.setattr(WorkloadInformer, "start", lambda self: None)
+
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync() is True
+
+    fake.reject_create_with = grpc.StatusCode.INVALID_ARGUMENT
+    resp = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+        },
+    )
+    assert resp.status_code == 400
+    assert informer._pending_writes == {}
+    assert informer.list_if_synced() is not None
+
+
 def test_stale_ready_generation_is_not_running(persisted_fsb):
     client, fake, _, sandbox_id = persisted_fsb
     cr = fake.crs[("ns-1", sandbox_id)]
