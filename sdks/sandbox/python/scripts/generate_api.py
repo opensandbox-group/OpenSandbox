@@ -334,6 +334,24 @@ def tolerate_unparsable_error_bodies(root: Path) -> None:
             path.write_text(updated, encoding="utf-8")
 
 
+def keep_status_codes_as_integers(root: Path) -> None:
+    """Pass response status codes through as plain integers.
+
+    ``HTTPStatus`` rejects codes it does not define, such as the 52x codes a CDN
+    answers with, and the SDK would report that as an invalid argument without
+    the status code or the body.
+    """
+    for path in root.rglob("*.py"):
+        content = path.read_text(encoding="utf-8")
+        updated = (
+            content.replace("from http import HTTPStatus\n", "")
+            .replace("HTTPStatus(response.status_code)", "response.status_code")
+            .replace("status_code: HTTPStatus", "status_code: int")
+        )
+        if updated != content:
+            path.write_text(updated, encoding="utf-8")
+
+
 def tolerate_legacy_pool_create_response(root: Path) -> None:
     """Keep the ID from a successful pool allocation on older lifecycle servers."""
     operation = root / "api/sandboxes/post_sandboxes.py"
@@ -402,6 +420,7 @@ def post_process_generated_code() -> None:
     tolerate_legacy_pool_create_response(Path("src/opensandbox/api/lifecycle"))
     redact_credential_reprs()
     tolerate_unparsable_error_bodies(Path("src/opensandbox/api"))
+    keep_status_codes_as_integers(Path("src/opensandbox/api"))
 
     # Ensure API directory has __init__.py
     api_dir = Path("src/opensandbox/api")

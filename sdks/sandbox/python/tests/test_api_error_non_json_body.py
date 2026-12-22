@@ -13,10 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""Error responses whose body is not an ErrorResponse keep their status code.
+"""Error responses from a gateway or proxy keep their status code.
 
-Gateways and proxies in front of the server or execd can answer with an HTML,
-plain-text or empty body.
+They can carry an HTML, plain-text or empty body, or a status code that
+``http.HTTPStatus`` does not define.
 """
 
 import runpy
@@ -82,6 +82,35 @@ def test_sync_lifecycle_error_keeps_status(body: bytes) -> None:
 
 
 @pytest.mark.asyncio
+async def test_async_nonstandard_status_is_an_api_error() -> None:
+    config = ConnectionConfig(transport=_transport(524, b"origin timed out"))
+    commands = CommandsAdapter(config, SandboxEndpoint(endpoint="localhost:44772"))
+    sandboxes = SandboxesAdapter(config)
+    for call in (
+        commands.get_command_status("cmd-1"),
+        sandboxes.get_sandbox_info("sbx-1"),
+    ):
+        with pytest.raises(SandboxApiException) as exc_info:
+            await call
+        assert exc_info.value.status_code == 524
+        assert "origin timed out" in str(exc_info.value)
+
+
+def test_sync_nonstandard_status_is_an_api_error() -> None:
+    config = ConnectionConfigSync(transport=_transport(524, b"origin timed out"))
+    commands = CommandsAdapterSync(config, SandboxEndpoint(endpoint="localhost:44772"))
+    sandboxes = SandboxesAdapterSync(config)
+    for call in (
+        lambda: commands.get_command_status("cmd-1"),
+        lambda: sandboxes.get_sandbox_info("sbx-1"),
+    ):
+        with pytest.raises(SandboxApiException) as exc_info:
+            call()
+        assert exc_info.value.status_code == 524
+        assert "origin timed out" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
 async def test_async_error_response_body_is_still_parsed() -> None:
     body = b'{"code": "SANDBOX_NOT_FOUND", "message": "sandbox sbx-1 not found"}'
     adapter = SandboxesAdapter(ConnectionConfig(transport=_transport(404, body)))
@@ -122,3 +151,41 @@ def test_generation_leaves_unparsable_error_bodies_unparsed(tmp_path: Path) -> N
 
     post_process(tmp_path)
     assert operation.read_text(encoding="utf-8") == first_pass
+
+
+def test_generation_keeps_status_codes_as_integers(tmp_path: Path) -> None:
+    script = Path(__file__).resolve().parents[1] / "scripts/generate_api.py"
+    post_process = runpy.run_path(str(script))["keep_status_codes_as_integers"]
+    operation = tmp_path / "get_sandbox.py"
+    operation.write_text(
+        "from http import HTTPStatus\n"
+        "from typing import Any\n"
+        "\n"
+        "def _build_response(*, client, response):\n"
+        "    return Response(\n"
+        "        status_code=HTTPStatus(response.status_code),\n"
+        "    )\n",
+        encoding="utf-8",
+    )
+    types = tmp_path / "types.py"
+    types.write_text(
+        "from http import HTTPStatus\n"
+        "\n"
+        "class Response:\n"
+        "    status_code: HTTPStatus\n",
+        encoding="utf-8",
+    )
+
+    post_process(tmp_path)
+
+    assert operation.read_text(encoding="utf-8") == (
+        "from typing import Any\n"
+        "\n"
+        "def _build_response(*, client, response):\n"
+        "    return Response(\n"
+        "        status_code=response.status_code,\n"
+        "    )\n"
+    )
+    assert types.read_text(encoding="utf-8") == (
+        "\nclass Response:\n    status_code: int\n"
+    )
