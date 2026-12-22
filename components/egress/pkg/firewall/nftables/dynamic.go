@@ -236,8 +236,31 @@ func (m *Manager) recordRetiredAddrLocked(domain string, addr netip.Addr) {
 	m.retiredAddrCount++
 }
 
+// domainNeedsCarryProtection reports whether any renewable address in entry
+// currently relies on dyn_allow_v4/v6 to bypass a carried non-deny teardown
+// drop in m.lastDrops (e.g., an established UDP/QUIC flow admitted after a
+// previous dropEstablished removed an overlapping IP/CIDR allow or installed a
+// catch-all drop). Letting such a lease expire would cut off the still-allowed
+// flow without a policy change (issue #4062).
+func (m *Manager) domainNeedsCarryProtection(entry *resolvedDomain) bool {
+	if m.lastDrops.Empty() {
+		return false
+	}
+	for addr, lease := range entry.addresses {
+		if !lease.renewable {
+			continue
+		}
+		if !targetsMatch(m.lastDrops.DenyAddrs, m.lastDrops.DenyPrefixes, nil, addr, 0) && m.lastDrops.Matches(addr) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) isDomainIdle(entry *resolvedDomain, now time.Time) bool {
-	return now.Sub(entry.lastQueried) > domainIdleRefreshTTL && !m.domainHasActiveTCP(entry, now)
+	return now.Sub(entry.lastQueried) > domainIdleRefreshTTL &&
+		!m.domainHasActiveTCP(entry, now) &&
+		!m.domainNeedsCarryProtection(entry)
 }
 
 func (m *Manager) StartDomainRefresh(ctx context.Context, lookup func(context.Context, string) ([]ResolvedIP, error)) {

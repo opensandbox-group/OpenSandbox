@@ -699,6 +699,64 @@ func TestDomainRefresh_RetainsRevocationHistoryAfterIdlePrune(t *testing.T) {
 	require.Zero(t, manager.retiredAddrCount)
 }
 
+func TestDomainRefresh_PreservesPostTeardownUDPGrantPastIdleWindow(t *testing.T) {
+	manager := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, nil })
+	initial, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"192.0.2.0/24"},{"action":"allow","target":"*.example.com"}]}`)
+	require.NoError(t, err)
+	afterTeardown, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
+	require.NoError(t, err)
+	ctx := context.Background()
+	now := time.Unix(1_000, 0)
+	manager.now = func() time.Time { return now }
+	manager.tracker.now = func() time.Time { return now }
+
+	require.NoError(t, manager.ApplyStatic(ctx, initial))
+	_, err = manager.ApplyStaticComputingEstablishedDrops(ctx, initial, afterTeardown)
+	require.NoError(t, err)
+	require.NotEmpty(t, manager.lastDrops.Prefixes)
+
+	// Admit a domain resolving inside the removed CIDR (e.g. long-lived UDP/QUIC)
+	// and another outside it.
+	inCIDR := netip.MustParseAddr("192.0.2.55")
+	outsideCIDR := netip.MustParseAddr("198.51.100.10")
+	require.NoError(t, manager.AddResolvedDomain(ctx, "udp.example.com", []ResolvedIP{{Addr: inCIDR, TTL: time.Minute}}))
+	require.NoError(t, manager.AddResolvedDomain(ctx, "other.example.com", []ResolvedIP{{Addr: outsideCIDR, TTL: time.Minute}}))
+
+	// Past idle window with both leases near expiry and no TCP credit:
+	// udp.example.com must keep refreshing because dyn_allow bypasses the
+	// carried CIDR drop; other.example.com is idle and must be skipped.
+	now = now.Add(domainIdleRefreshTTL + time.Second)
+	manager.domains["udp.example.com"].addresses[inCIDR] = domainLease{dnsUntil: now.Add(10 * time.Second), renewable: true}
+	manager.domains["other.example.com"].addresses[outsideCIDR] = domainLease{dnsUntil: now.Add(10 * time.Second), renewable: true}
+
+	var refreshed []string
+	var mu sync.Mutex
+	manager.refreshDomains(ctx, func(_ context.Context, domain string) ([]ResolvedIP, error) {
+		mu.Lock()
+		refreshed = append(refreshed, domain)
+		mu.Unlock()
+		if domain == "udp.example.com" {
+			return []ResolvedIP{{Addr: inCIDR, TTL: time.Minute}}, nil
+		}
+		return nil, nil
+	})
+	require.Equal(t, []string{"udp.example.com"}, refreshed)
+
+	// Once an ordinary ApplyStatic captures udp.example.com into wholeDNSKeeps,
+	// established non-TCP traffic is preserved independently of dyn_allow, so
+	// idle expiry resumes.
+	require.NoError(t, manager.ApplyStatic(ctx, afterTeardown))
+	require.False(t, manager.lastDrops.Matches(inCIDR))
+	now = now.Add(ClampTTL(time.Minute) + time.Second)
+	lookups := 0
+	manager.refreshDomains(ctx, func(context.Context, string) ([]ResolvedIP, error) {
+		lookups++
+		return nil, nil
+	})
+	require.Zero(t, lookups)
+	require.NotContains(t, manager.domains, "udp.example.com")
+}
+
 func TestDomainRefresh_KeepsActiveTCPAndQueriedDomainsPastIdleWindow(t *testing.T) {
 	manager := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, nil })
 	allowed, err := policy.ParsePolicy(`{"egress":[{"action":"allow","target":"*.example.com"}]}`)
