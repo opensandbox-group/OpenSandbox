@@ -484,14 +484,12 @@ volume_store_nfs4_service_up() {
 	local attempt
 	for attempt in $(seq 1 30); do
 		if (exec 3<>/dev/tcp/127.0.0.1/2049) 2>/dev/null; then
-			exec 3>&- 3<&- 2>/dev/null || true
 			break
 		fi
 		sleep 0.5
 	done
 	(exec 3<>/dev/tcp/127.0.0.1/2049) 2>/dev/null \
 		|| die "self-hosted NFS server did not open 127.0.0.1:2049"
-	exec 3>&- 3<&- 2>/dev/null || true
 	sudo_ exportfs -v | grep -Fq "$VOLUME_STORE_NFS_EXPORT_PATH" \
 		|| die "exportfs did not expose $VOLUME_STORE_NFS_EXPORT_PATH"
 	if [[ -r /proc/fs/nfsd/versions ]]; then
