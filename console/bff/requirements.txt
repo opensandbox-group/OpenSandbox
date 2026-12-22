@@ -7,3 +7,4 @@ itsdangerous>=2.2.0
 tomli>=2.0.0; python_version < '3.11'
 kubernetes>=31.0.0
 oss2>=2.18.0
+psycopg[binary,pool]>=3.2.0

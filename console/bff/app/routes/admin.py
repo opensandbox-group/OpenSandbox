@@ -23,110 +23,40 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from app.config import get_settings
 from app.deps import get_session_payload, require_admin_session
 from app.lifecycle import LifecycleClient
+from app.routes.proxy_utils import passthrough_json
 from app.k8s_platform import probe_platform_deployment
 from app.k8s_probe import probe_node_agent
 from app.k8s_resources import list_events, list_workloads
-from app.nodeagent_archive import fetch_archive_logs
-from app.query_params import forwarded_query_params, parse_archive_max_bytes, parse_query_int
-from app.routes.proxy_utils import passthrough_json
+from app.nodeagent_archive import fetch_archive_logs, fetch_archive_logs_download
+from app.monitor_context import sandbox_monitor_response
 from app.routes.admin_proxy import admin_get_sandbox, admin_lifecycle_request
 from app.routes.session_keys import api_key_for_tenant_name, tenant_namespace_for_name
 from app.runtime import aggregate_runtime_stats, attach_runtime_summary
+from app.history import tasks as history_tasks
+from app.image_catalog import actor_label
+from app.snapshot_records import (
+    SnapshotRecordError,
+    catalog_image_for_ready_snapshot,
+    description_from_body,
+    enrich_snapshot_response,
+    forget_snapshot_if_deleted,
+    remember_created_snapshot,
+)
 from app.tenants import load_tenants
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
-# Lifecycle rejects pageSize above 200. The admin list forwards one page per tenant;
-# runtime stats walk every page up to this cap.
-_UPSTREAM_PAGE_SIZE = 200
-_MAX_UPSTREAM_PAGES = 50
-
-
-def _query_int(raw: str | None, default: int, name: str, *, maximum: int | None = None) -> int:
-    if raw is None or raw == "":
-        value = default
-    else:
-        try:
-            value = int(raw)
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={"code": "INVALID_QUERY", "message": f"{name} must be an integer"},
-            ) from exc
-    if value < 1 or (maximum is not None and value > maximum):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={"code": "INVALID_QUERY", "message": f"{name} is out of range"},
-        )
-    return value
-
-
-def _upstream_failure(tenant_name: str, exc: HTTPException) -> dict[str, str]:
-    detail = exc.detail if isinstance(exc.detail, dict) else {}
-    return {
-        "tenant": tenant_name,
-        "code": str(detail.get("code") or "UPSTREAM_ERROR"),
-        "message": str(detail.get("message") or exc.detail),
-    }
-
-
-def _response_failure(tenant_name: str, resp: Any) -> dict[str, str]:
-    try:
-        body = resp.json()
-    except Exception:
-        body = {"code": "UPSTREAM_ERROR", "message": resp.text or resp.reason_phrase}
-    if not isinstance(body, dict):
-        body = {}
-    return {
-        "tenant": tenant_name,
-        "code": str(body.get("code", "UPSTREAM_ERROR")),
-        "message": str(body.get("message", resp.reason_phrase)),
-    }
-
-
-def _page_continues(data: dict[str, Any], batch_len: int, page_size: int) -> bool:
-    pagination = data.get("pagination")
-    if isinstance(pagination, dict) and "hasNextPage" in pagination:
-        return bool(pagination["hasNextPage"])
-    return batch_len >= page_size
-
-
-def _selected_tenants(request: Request) -> list[Any]:
-    settings = get_settings()
-    tenants = load_tenants(settings.tenants_toml_path)
-    filter_tenant = request.query_params.get("tenant")
-    if filter_tenant:
-        api_key_for_tenant_name(filter_tenant)
-        tenants = [tenant for tenant in tenants if tenant.name == filter_tenant]
-    return tenants
-
-
-def _enrich_items(
-    data: dict[str, Any],
-    tenant_name: str,
-    namespace: str,
-    now: datetime,
-) -> list[dict[str, Any]]:
-    enriched: list[dict[str, Any]] = []
-    for item in data.get("items") or []:
-        if not isinstance(item, dict):
-            continue
-        row = attach_runtime_summary(item, now)
-        row["tenant"] = tenant_name
-        row["namespace"] = namespace
-        enriched.append(row)
-    return enriched
-
 
 @router.get("/tenants")
-async def admin_list_tenants(
+async def list_configured_tenants(
     payload: dict = Depends(get_session_payload),
 ) -> dict[str, Any]:
-    """Names and namespaces only. Tenant API keys stay on the BFF."""
+    """Tenant names from BFF tenants.toml (for Admin UI tenant picker)."""
     require_admin_session(payload)
-    tenants = load_tenants(get_settings().tenants_toml_path)
+    settings = get_settings()
+    tenants = load_tenants(settings.tenants_toml_path)
     return {
-        "items": [{"name": tenant.name, "namespace": tenant.namespace} for tenant in tenants],
+        "items": [{"name": t.name, "namespace": t.namespace} for t in tenants],
     }
 
 
@@ -135,66 +65,61 @@ async def admin_list_sandboxes(
     request: Request,
     payload: dict = Depends(get_session_payload),
 ) -> dict[str, Any]:
-    """One upstream page per tenant.
-
-    ``totalItems`` is the number of rows in this response, not the cross-tenant
-    total. ``capped`` is true when any tenant still has another page.
-    """
     require_admin_session(payload)
-    tenants = _selected_tenants(request)
-    query = request.query_params
-    page = _query_int(query.get("page"), 1, "page")
-    page_size = _query_int(
-        query.get("pageSize") or query.get("page_size"),
-        20,
-        "pageSize",
-        maximum=_UPSTREAM_PAGE_SIZE,
-    )
-    params = forwarded_query_params(request, exclude={"tenant", "page", "pageSize", "page_size"})
-    params += [("page", str(page)), ("pageSize", str(page_size))]
+    settings = get_settings()
+    tenants = load_tenants(settings.tenants_toml_path)
+    filter_tenant = request.query_params.get("tenant")
+    if filter_tenant:
+        tenants = [t for t in tenants if t.name == filter_tenant]
 
-    client = LifecycleClient(get_settings())
-    now = datetime.now(timezone.utc)
+    params = dict(request.query_params)
+    params.pop("tenant", None)
 
-    async def fetch_one(tenant: Any) -> tuple[list[dict[str, Any]], dict[str, str] | None, bool]:
-        try:
-            resp = await client.request(tenant.api_key, "GET", "/sandboxes", params=params)
-        except HTTPException as exc:
-            return [], _upstream_failure(tenant.name, exc), False
-        if resp.status_code >= 400:
-            return [], _response_failure(tenant.name, resp), False
-        data = resp.json()
-        if not isinstance(data, dict):
-            return [], {"tenant": tenant.name, "code": "UPSTREAM_ERROR", "message": "Invalid response"}, False
-        batch = data.get("items") or []
-        return (
-            _enrich_items(data, tenant.name, tenant.namespace, now),
-            None,
-            _page_continues(data, len(batch) if isinstance(batch, list) else 0, page_size),
-        )
-
-    fetched = await asyncio.gather(*[fetch_one(tenant) for tenant in tenants])
+    client = LifecycleClient(settings)
     items: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
-    capped = False
-    for tenant_items, error, page_full in fetched:
-        items.extend(tenant_items)
-        if error is not None:
-            errors.append(error)
-        capped = capped or page_full
 
-    return {
-        "items": items,
-        "pagination": {
-            "page": page,
-            "pageSize": page_size,
-            "totalItems": len(items),
-            "totalPages": 1,
-            "hasNextPage": capped,
-            "capped": capped,
-            "tenantErrors": errors,
-        },
+    async def fetch_one(tenant_name: str, namespace: str, api_key: str) -> None:
+        resp = await client.request(api_key, "GET", "/sandboxes", params=params)
+        if resp.status_code >= 400:
+            try:
+                body = resp.json()
+            except Exception:
+                body = {"code": "UPSTREAM_ERROR", "message": resp.text or resp.reason_phrase}
+            errors.append(
+                {
+                    "tenant": tenant_name,
+                    "code": str(body.get("code", "UPSTREAM_ERROR")),
+                    "message": str(body.get("message", resp.reason_phrase)),
+                },
+            )
+            return
+        data = resp.json()
+        if not isinstance(data, dict):
+            errors.append({"tenant": tenant_name, "code": "UPSTREAM_ERROR", "message": "Invalid response"})
+            return
+        for item in data.get("items") or []:
+            enriched = attach_runtime_summary(item)
+            enriched["tenant"] = tenant_name
+            enriched["namespace"] = namespace
+            items.append(enriched)
+            history_tasks.schedule_upsert(
+                {"role": "admin", "tenant": tenant_name, "namespace": namespace},
+                enriched,
+                source="console-admin",
+            )
+
+    await asyncio.gather(*[fetch_one(t.name, t.namespace, t.api_key) for t in tenants])
+
+    pagination = {
+        "page": int(params.get("page", 1) or 1),
+        "pageSize": int(params.get("pageSize", params.get("page_size", 20)) or 20),
+        "totalItems": len(items),
+        "totalPages": 1,
+        "hasNextPage": False,
+        "tenantErrors": errors,
     }
+    return {"items": items, "pagination": pagination}
 
 
 @router.get("/sandboxes/{sandbox_id}")
@@ -208,6 +133,21 @@ async def admin_get_sandbox_route(
     return await admin_get_sandbox(tenant, sandbox_id)
 
 
+@router.get("/sandboxes/{sandbox_id}/monitor")
+async def admin_sandbox_monitor(
+    sandbox_id: str,
+    request: Request,
+    payload: dict = Depends(get_session_payload),
+) -> dict[str, Any]:
+    require_admin_session(payload)
+    tenant = _require_tenant_query(request)
+    return await sandbox_monitor_response(
+        get_settings(),
+        sandbox_id=sandbox_id,
+        tenant_name=tenant,
+    )
+
+
 @router.delete("/sandboxes/{sandbox_id}")
 async def admin_delete_sandbox(
     sandbox_id: str,
@@ -216,7 +156,16 @@ async def admin_delete_sandbox(
 ):
     require_admin_session(payload)
     tenant = _require_tenant_query(request)
-    return await admin_lifecycle_request(tenant, "DELETE", f"/sandboxes/{sandbox_id}", request=request)
+    ns = tenant_namespace_for_name(tenant)
+    final_sandbox = await admin_get_sandbox(tenant, sandbox_id)
+    result = await admin_lifecycle_request(tenant, "DELETE", f"/sandboxes/{sandbox_id}", request=request)
+    history_tasks.schedule_mark_deleted(
+        sandbox_id,
+        tenant=tenant,
+        namespace=ns,
+        final_sandbox=final_sandbox if isinstance(final_sandbox, dict) else None,
+    )
+    return result
 
 
 @router.post("/sandboxes/{sandbox_id}/renew-expiration")
@@ -285,23 +234,91 @@ async def admin_create_snapshot(
 ):
     require_admin_session(payload)
     tenant = _require_tenant_query(request)
-    return await admin_lifecycle_request(
+    try:
+        description = description_from_body(body)
+    except SnapshotRecordError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": "INVALID_SNAPSHOT", "message": exc.message}) from exc
+    data = await admin_lifecycle_request(
         tenant,
         "POST",
         f"/sandboxes/{sandbox_id}/snapshots",
         request=request,
         json_body=body,
     )
+    if isinstance(data, dict):
+        return remember_created_snapshot(
+            data,
+            tenant_name=tenant,
+            namespace=tenant_namespace_for_name(tenant),
+            sandbox_id=sandbox_id,
+            description=description,
+        )
+    return data
 
 
 @router.get("/snapshots")
 async def admin_list_snapshots(
     request: Request,
     payload: dict = Depends(get_session_payload),
-):
+) -> dict[str, Any]:
+    """List snapshots for one tenant, or every configured tenant when tenant is omitted."""
     require_admin_session(payload)
-    tenant = _require_tenant_query(request)
-    return await admin_lifecycle_request(tenant, "GET", "/snapshots", request=request)
+    settings = get_settings()
+    tenants = load_tenants(settings.tenants_toml_path)
+    filter_tenant = request.query_params.get("tenant")
+    if filter_tenant:
+        tenants = [t for t in tenants if t.name == filter_tenant]
+
+    params = dict(request.query_params)
+    params.pop("tenant", None)
+    client = LifecycleClient(settings)
+    items: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+
+    async def fetch_one(tenant_name: str, api_key: str) -> None:
+        try:
+            resp = await client.request(api_key, "GET", "/snapshots", params=params or None)
+        except Exception as exc:
+            errors.append({"tenant": tenant_name, "code": "UPSTREAM_ERROR", "message": str(exc)})
+            return
+        if resp.status_code >= 400:
+            try:
+                body = resp.json()
+            except Exception:
+                body = {"code": "UPSTREAM_ERROR", "message": resp.text or resp.reason_phrase}
+            errors.append(
+                {
+                    "tenant": tenant_name,
+                    "code": str(body.get("code", "UPSTREAM_ERROR")),
+                    "message": str(body.get("message", resp.reason_phrase)),
+                },
+            )
+            return
+        data = resp.json()
+        if not isinstance(data, dict):
+            errors.append({"tenant": tenant_name, "code": "UPSTREAM_ERROR", "message": "Invalid response"})
+            return
+        for item in data.get("items") or []:
+            if isinstance(item, dict):
+                item["tenant"] = tenant_name
+                items.append(item)
+
+    await asyncio.gather(*[fetch_one(t.name, t.api_key) for t in tenants])
+    items.sort(key=lambda item: str(item.get("createdAt") or ""), reverse=True)
+    return enrich_snapshot_response(
+        {
+            "items": items,
+            "pagination": {
+                "page": 1,
+                "pageSize": len(items),
+                "totalItems": len(items),
+                "totalPages": 1,
+                "hasNextPage": False,
+                "tenantErrors": errors,
+            },
+        },
+        namespaces_by_tenant={tenant.name: tenant.namespace for tenant in tenants},
+    )
 
 
 @router.get("/snapshots/{snapshot_id}")
@@ -312,7 +329,32 @@ async def admin_get_snapshot(
 ):
     require_admin_session(payload)
     tenant = _require_tenant_query(request)
-    return await admin_lifecycle_request(tenant, "GET", f"/snapshots/{snapshot_id}", request=request)
+    data = await admin_lifecycle_request(tenant, "GET", f"/snapshots/{snapshot_id}", request=request)
+    if isinstance(data, dict):
+        return enrich_snapshot_response(data, namespace=tenant_namespace_for_name(tenant))
+    return data
+
+
+@router.post("/snapshots/{snapshot_id}/catalog-image")
+async def admin_snapshot_catalog_image(
+    snapshot_id: str,
+    request: Request,
+    payload: dict = Depends(get_session_payload),
+):
+    require_admin_session(payload)
+    tenant = _require_tenant_query(request)
+    data = await admin_lifecycle_request(tenant, "GET", f"/snapshots/{snapshot_id}", request=request)
+    if not isinstance(data, dict):
+        return data
+    enriched = enrich_snapshot_response(data, namespace=tenant_namespace_for_name(tenant))
+    try:
+        return catalog_image_for_ready_snapshot(
+            enriched,
+            actor=actor_label(payload),
+            maintainer=tenant,
+        )
+    except SnapshotRecordError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
 
 
 @router.delete("/snapshots/{snapshot_id}")
@@ -323,7 +365,9 @@ async def admin_delete_snapshot(
 ):
     require_admin_session(payload)
     tenant = _require_tenant_query(request)
-    return await admin_lifecycle_request(tenant, "DELETE", f"/snapshots/{snapshot_id}", request=request)
+    data = await admin_lifecycle_request(tenant, "DELETE", f"/snapshots/{snapshot_id}", request=request)
+    forget_snapshot_if_deleted(snapshot_id, data)
+    return data
 
 
 @router.get("/k8s/workloads")
@@ -334,7 +378,7 @@ async def admin_k8s_workloads(
     require_admin_session(payload)
     settings = get_settings()
     qp = request.query_params
-    limit = parse_query_int(qp.get("limit"), field="limit", default=200, maximum=500)
+    limit = int(qp.get("limit", 200) or 200)
     return await list_workloads(
         settings,
         tenant=qp.get("tenant"),
@@ -352,7 +396,7 @@ async def admin_k8s_events(
     require_admin_session(payload)
     settings = get_settings()
     qp = request.query_params
-    limit = parse_query_int(qp.get("limit"), field="limit", default=100, maximum=300)
+    limit = int(qp.get("limit", 100) or 100)
     return await list_events(
         settings,
         tenant=qp.get("tenant"),
@@ -367,51 +411,9 @@ async def admin_runtime_stats(
     request: Request,
     payload: dict = Depends(get_session_payload),
 ) -> dict[str, Any]:
-    """Aggregate every sandbox, paging each tenant at the lifecycle maximum."""
     require_admin_session(payload)
-    tenants = _selected_tenants(request)
-    params = forwarded_query_params(request, exclude={"tenant", "page", "pageSize", "page_size"})
-    client = LifecycleClient(get_settings())
-    now = datetime.now(timezone.utc)
-
-    async def fetch_all(tenant: Any) -> tuple[list[dict[str, Any]], dict[str, str] | None]:
-        collected: list[dict[str, Any]] = []
-        for page in range(1, _MAX_UPSTREAM_PAGES + 1):
-            page_params = [*params, ("page", str(page)), ("pageSize", str(_UPSTREAM_PAGE_SIZE))]
-            try:
-                resp = await client.request(tenant.api_key, "GET", "/sandboxes", params=page_params)
-            except HTTPException as exc:
-                return collected, _upstream_failure(tenant.name, exc)
-            if resp.status_code >= 400:
-                return collected, _response_failure(tenant.name, resp)
-            data = resp.json()
-            if not isinstance(data, dict):
-                return collected, {
-                    "tenant": tenant.name,
-                    "code": "UPSTREAM_ERROR",
-                    "message": "Invalid response",
-                }
-            batch = data.get("items") or []
-            collected.extend(_enrich_items(data, tenant.name, tenant.namespace, now))
-            batch_len = len(batch) if isinstance(batch, list) else 0
-            if not _page_continues(data, batch_len, _UPSTREAM_PAGE_SIZE):
-                return collected, None
-        return collected, {
-            "tenant": tenant.name,
-            "code": "PAGE_LIMIT",
-            "message": "Stopped after the upstream page cap",
-        }
-
-    fetched = await asyncio.gather(*[fetch_all(tenant) for tenant in tenants])
-    items: list[dict[str, Any]] = []
-    errors: list[dict[str, str]] = []
-    for tenant_items, error in fetched:
-        items.extend(tenant_items)
-        if error is not None:
-            errors.append(error)
-    stats = aggregate_runtime_stats(items, now=now)
-    stats["tenantErrors"] = errors
-    return stats
+    listed = await admin_list_sandboxes(request, payload)
+    return aggregate_runtime_stats(listed.get("items") or [])
 
 
 def _require_tenant_query(request: Request) -> str:
@@ -436,7 +438,8 @@ async def admin_sandbox_diagnostic_logs(
     require_admin_session(payload)
     tenant = _require_tenant_query(request)
     api_key = api_key_for_tenant_name(tenant)
-    params = forwarded_query_params(request, exclude={"tenant"})
+    params = dict(request.query_params)
+    params.pop("tenant", None)
     client = LifecycleClient(get_settings())
     resp = await client.request(
         api_key,
@@ -456,7 +459,8 @@ async def admin_sandbox_diagnostic_events(
     require_admin_session(payload)
     tenant = _require_tenant_query(request)
     api_key = api_key_for_tenant_name(tenant)
-    params = forwarded_query_params(request, exclude={"tenant"})
+    params = dict(request.query_params)
+    params.pop("tenant", None)
     client = LifecycleClient(get_settings())
     resp = await client.request(
         api_key,
@@ -511,6 +515,18 @@ async def admin_platform_summary(
     }
 
 
+@router.get("/sandboxes/{sandbox_id}/logs/archive/download")
+async def admin_sandbox_archive_logs_download(
+    sandbox_id: str,
+    request: Request,
+    payload: dict = Depends(get_session_payload),
+):
+    require_admin_session(payload)
+    tenant = _require_tenant_query(request)
+    namespace = tenant_namespace_for_name(tenant)
+    return await fetch_archive_logs_download(get_settings(), namespace, sandbox_id)
+
+
 @router.get("/sandboxes/{sandbox_id}/logs/archive")
 async def admin_sandbox_archive_logs(
     sandbox_id: str,
@@ -520,14 +536,10 @@ async def admin_sandbox_archive_logs(
     require_admin_session(payload)
     tenant = _require_tenant_query(request)
     namespace = tenant_namespace_for_name(tenant)
-    settings = get_settings()
-    max_bytes = parse_archive_max_bytes(
-        request.query_params.get("maxBytes"),
-        cap=settings.bff_nodeagent_archive_max_bytes,
-    )
+    max_bytes = request.query_params.get("maxBytes")
     return await fetch_archive_logs(
-        settings,
+        get_settings(),
         namespace,
         sandbox_id,
-        max_bytes=max_bytes,
+        max_bytes=int(max_bytes) if max_bytes else None,
     )
