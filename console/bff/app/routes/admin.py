@@ -28,6 +28,7 @@ from app.k8s_probe import probe_node_agent
 from app.k8s_resources import list_events, list_workloads
 from app.nodeagent_archive import fetch_archive_logs
 from app.query_params import forwarded_query_params, parse_archive_max_bytes, parse_query_int
+from app.history import tasks as history_tasks
 from app.routes.proxy_utils import passthrough_json
 from app.routes.admin_proxy import admin_get_sandbox, admin_lifecycle_request
 from app.routes.session_keys import api_key_for_tenant_name, tenant_namespace_for_name
@@ -179,6 +180,16 @@ async def admin_list_sandboxes(
     capped = False
     for tenant_items, error, page_full in fetched:
         items.extend(tenant_items)
+        for row in tenant_items:
+            history_tasks.schedule_upsert(
+                {
+                    "role": "admin",
+                    "tenant": str(row.get("tenant") or ""),
+                    "namespace": str(row.get("namespace") or ""),
+                },
+                row,
+                source="console-admin",
+            )
         if error is not None:
             errors.append(error)
         capped = capped or page_full
@@ -216,7 +227,16 @@ async def admin_delete_sandbox(
 ):
     require_admin_session(payload)
     tenant = _require_tenant_query(request)
-    return await admin_lifecycle_request(tenant, "DELETE", f"/sandboxes/{sandbox_id}", request=request)
+    ns = tenant_namespace_for_name(tenant)
+    final_sandbox = await admin_get_sandbox(tenant, sandbox_id)
+    result = await admin_lifecycle_request(tenant, "DELETE", f"/sandboxes/{sandbox_id}", request=request)
+    history_tasks.schedule_mark_deleted(
+        sandbox_id,
+        tenant=tenant,
+        namespace=ns,
+        final_sandbox=final_sandbox if isinstance(final_sandbox, dict) else None,
+    )
+    return result
 
 
 @router.post("/sandboxes/{sandbox_id}/renew-expiration")

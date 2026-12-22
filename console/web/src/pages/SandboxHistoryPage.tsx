@@ -276,7 +276,7 @@ export function SandboxHistoryPage() {
       {historyOff && (
         <Typography.Paragraph type="secondary">
           启用：BFF 配置 <code>BFF_HISTORY_ENABLED=true</code> 且 <code>BFF_HISTORY_DATABASE_URL</code> 与 Server
-          同库；SDK 直连创建也要入库时，在 Server 打开 <code>[store.lifecycle_audit] enabled = true</code>（需
+          同库；SDK 直连创建也要入库时，在 Server 打开 <code>[store.lifecycle_history] enabled = true</code>（需
           PostgreSQL）。
         </Typography.Paragraph>
       )}

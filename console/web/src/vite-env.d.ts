@@ -13,3 +13,11 @@
 // limitations under the License.
 
 /// <reference types="vite/client" />
+
+interface ImportMetaEnv {
+  readonly VITE_IMAGE_BUILD_REGISTRY_PREFIX?: string;
+}
+
+interface ImportMeta {
+  readonly env: ImportMetaEnv;
+}

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import { Alert, Input, Select, Space, Tabs, Typography, message } from 'antd';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 
 import { ApiError, adminApi, sandboxApi } from '../api/client';
@@ -31,13 +31,6 @@ export function DiagnosticsPage() {
   const [scope, setScope] = useState('runtime');
   const [events, setEvents] = useState<DiagnosticContentResponse | null>(null);
   const [loadingEvents, setLoadingEvents] = useState(false);
-  const requestSeq = useRef(0);
-
-  useEffect(() => {
-    requestSeq.current += 1;
-    setEvents(null);
-    setLoadingEvents(false);
-  }, [sandboxId, tenant, scope]);
 
   useEffect(() => {
     const id = searchParams.get('sandboxId');
@@ -74,22 +67,14 @@ export function DiagnosticsPage() {
       message.warning('Enter a Sandbox ID');
       return;
     }
-    if (user?.role === 'admin' && !tenant.trim()) {
-      message.warning('Admins must specify a tenant to view events');
-      setEvents(null);
-      return;
-    }
-    const seq = ++requestSeq.current;
     setLoadingEvents(true);
     try {
       const data =
-        user?.role === 'admin'
+        user?.role === 'admin' && tenant.trim()
           ? await adminApi.diagnosticEvents(sandboxId.trim(), tenant.trim(), scope)
           : await sandboxApi.diagnosticEvents(sandboxId.trim(), scope);
-      if (seq !== requestSeq.current) return;
       setEvents(data);
     } catch (e) {
-      if (seq !== requestSeq.current) return;
       if (e instanceof ApiError && e.status === 404) {
         message.info('The diagnostics API returned no data');
       } else {
@@ -97,7 +82,7 @@ export function DiagnosticsPage() {
       }
       setEvents(null);
     } finally {
-      if (seq === requestSeq.current) setLoadingEvents(false);
+      setLoadingEvents(false);
     }
   };
 

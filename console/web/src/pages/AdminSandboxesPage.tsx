@@ -12,69 +12,76 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { Alert, Select, Space, Table, Typography, message } from 'antd';
+import { SearchOutlined } from '@ant-design/icons';
+import { Alert, Button, Form, Input, Modal, Select, Space, Table, Typography, message } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useEffect, useMemo, useState } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 
 import { adminApi } from '../api/client';
 import { AdminTenantSelect, ALL_TENANTS, tenantFilterToQuery } from '../components/AdminTenantSelect';
+import { sandboxLabelsColumn } from '../components/SandboxLabelTags';
+import { SandboxPauseResumeActions } from '../components/SandboxPauseResumeActions';
 import type { Sandbox } from '../api/types';
 import { consoleTagTableCellProps, SandboxStateTag, TenantTag } from '../components/SemanticTags';
 import { formatDuration, SANDBOX_STATES, sandboxDisplayName } from '../utils/format';
-import { ShellLink } from '../components/ShellLink';
-
-/** Lifecycle maximum page size. A full page can hide later sandboxes for that tenant. */
-const ADMIN_LIST_PAGE_SIZE = 200;
+import { sandboxShellPath } from '../utils/shellPath';
 
 export function AdminSandboxesPage() {
+  const navigate = useNavigate();
   const [loading, setLoading] = useState(false);
+  const [idQuery, setIdQuery] = useState('');
   const [stateFilter, setStateFilter] = useState<string | undefined>();
-  const [tenantFilter, setTenantFilter] = useState(ALL_TENANTS);
+  const [searchParams] = useSearchParams();
+  const [tenantFilter, setTenantFilter] = useState(() => searchParams.get('tenant') || ALL_TENANTS);
   const [items, setItems] = useState<Sandbox[]>([]);
   const [tenantErrors, setTenantErrors] = useState<
     { tenant: string; code: string; message: string }[]
   >([]);
-  const [capped, setCapped] = useState(false);
-  const requestSeq = useRef(0);
+  const [snapshotTarget, setSnapshotTarget] = useState<Sandbox | null>(null);
+  const [snapshotSubmitting, setSnapshotSubmitting] = useState(false);
+  const [lifecycleBusyId, setLifecycleBusyId] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    const seq = ++requestSeq.current;
+  const load = async () => {
     setLoading(true);
     try {
       const data = await adminApi.sandboxes({
-        pageSize: ADMIN_LIST_PAGE_SIZE,
+        pageSize: 200,
         state: stateFilter,
         tenant: tenantFilterToQuery(tenantFilter),
       });
-      if (seq !== requestSeq.current) return;
       setItems(data.items ?? []);
       setTenantErrors(data.pagination?.tenantErrors ?? []);
-      setCapped(Boolean(data.pagination?.capped));
-    } catch (error) {
-      if (seq !== requestSeq.current) return;
-      setItems([]);
-      setTenantErrors([]);
-      setCapped(false);
-      message.error(error instanceof Error ? error.message : 'Failed to load sandboxes');
     } finally {
-      if (seq === requestSeq.current) setLoading(false);
+      setLoading(false);
     }
-  }, [stateFilter, tenantFilter]);
+  };
 
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [stateFilter, tenantFilter]);
+
+  const runLifecycle = async (id: string, tenant: string, action: 'pause' | 'resume') => {
+    setLifecycleBusyId(id);
+    try {
+      if (action === 'pause') await adminApi.pauseSandbox(id, tenant);
+      else await adminApi.resumeSandbox(id, tenant);
+      message.success(action === 'pause' ? '已提交暂停' : '已提交恢复');
+      await load();
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : action === 'pause' ? '暂停失败' : '恢复失败');
+    } finally {
+      setLifecycleBusyId(null);
+    }
+  };
+
+  const visibleItems = useMemo(() => {
+    const needle = idQuery.trim().toLowerCase();
+    if (!needle) return items;
+    return items.filter((item) => item.id.toLowerCase().includes(needle));
+  }, [idQuery, items]);
 
   const columns: ColumnsType<Sandbox> = [
-    {
-      title: 'Tenant',
-      dataIndex: 'tenant',
-      width: 128,
-      ellipsis: true,
-      onCell: () => consoleTagTableCellProps,
-      render: (t: string | undefined) => <TenantTag tenant={t} />,
-    },
     {
       title: 'Name / ID',
       render: (_, r) => (
@@ -84,9 +91,14 @@ export function AdminSandboxesPage() {
       ),
     },
     {
-      title: 'Namespace',
-      dataIndex: 'namespace',
+      title: 'Tenant',
+      dataIndex: 'tenant',
+      width: 128,
+      ellipsis: true,
+      onCell: () => consoleTagTableCellProps,
+      render: (t: string | undefined) => <TenantTag tenant={t} />,
     },
+    sandboxLabelsColumn<Sandbox>({ records: visibleItems }),
     {
       title: 'Status',
       width: 124,
@@ -106,20 +118,48 @@ export function AdminSandboxesPage() {
           : '—',
     },
     {
-      title: 'Actions',
-      render: (_, r) => (
-        <Space>
-          <Link to={`/sandboxes/${r.id}?tenant=${encodeURIComponent(r.tenant ?? '')}&tab=logs`}>
-            Logs
-          </Link>
-          <Link
-            to={`/diagnostics?sandboxId=${encodeURIComponent(r.id)}&tenant=${encodeURIComponent(r.tenant ?? '')}`}
-          >
-            Diagnostics
-          </Link>
-          <ShellLink sandboxId={r.id} state={r.status?.state} tenant={r.tenant} />
-        </Space>
-      ),
+      title: '操作',
+      key: 'actions',
+      width: 360,
+      fixed: 'right',
+      render: (_, r) => {
+        const tenant = r.tenant;
+        return (
+          <Space>
+            <Link to={`/sandboxes/${r.id}?tenant=${encodeURIComponent(tenant ?? '')}&tab=logs`}>
+              监控日志
+            </Link>
+            <Link
+              to={`/diagnostics?sandboxId=${encodeURIComponent(r.id)}&tenant=${encodeURIComponent(tenant ?? '')}`}
+            >
+              Diagnostics
+            </Link>
+            {r.status?.state === 'Running' ? (
+              <Link to={sandboxShellPath(r.id, tenant)}>Shell</Link>
+            ) : (
+              <Typography.Text type="secondary">Shell</Typography.Text>
+            )}
+            {tenant ? (
+              <SandboxPauseResumeActions
+                state={r.status?.state}
+                busy={lifecycleBusyId === r.id}
+                variant="link"
+                onPause={() => runLifecycle(r.id, tenant, 'pause')}
+                onResume={() => runLifecycle(r.id, tenant, 'resume')}
+              />
+            ) : null}
+            <Button
+              type="link"
+              size="small"
+              style={{ padding: 0 }}
+              disabled={!tenant || r.status?.state !== 'Running'}
+              onClick={() => setSnapshotTarget(r)}
+            >
+              生成快照
+            </Button>
+          </Space>
+        );
+      },
     },
   ];
 
@@ -127,16 +167,8 @@ export function AdminSandboxesPage() {
     <div>
       <Typography.Title level={4}>Sandboxes (All Tenants)</Typography.Title>
       <Typography.Paragraph type="secondary">
-        Current sandbox list from Lifecycle; these are not persisted request records. Admins see all tenants by default and can filter by tenant.
+        来自 Lifecycle 的当前沙箱列表。持久化申请记录见侧栏「沙箱 → 申请历史」。Admin 默认全部租户，可筛选单租户。
       </Typography.Paragraph>
-      {capped && (
-        <Alert
-          type="info"
-          showIcon
-          style={{ marginBottom: 16 }}
-          message={`Showing up to ${ADMIN_LIST_PAGE_SIZE} sandboxes per tenant. Additional sandboxes are not listed.`}
-        />
-      )}
       {tenantErrors.length > 0 && (
         <Alert
           type="warning"
@@ -155,6 +187,14 @@ export function AdminSandboxesPage() {
         />
       )}
       <Space style={{ marginBottom: 16 }}>
+        <Input
+          allowClear
+          prefix={<SearchOutlined />}
+          placeholder="搜索沙箱 ID"
+          value={idQuery}
+          onChange={(e) => setIdQuery(e.target.value)}
+          style={{ width: 240 }}
+        />
         <AdminTenantSelect value={tenantFilter} onChange={setTenantFilter} />
         <Select
           allowClear
@@ -165,7 +205,57 @@ export function AdminSandboxesPage() {
           options={SANDBOX_STATES.map((s) => ({ label: s, value: s }))}
         />
       </Space>
-      <Table rowKey="id" loading={loading} columns={columns} dataSource={items} pagination={false} />
+      <Table
+        rowKey="id"
+        loading={loading}
+        columns={columns}
+        dataSource={visibleItems}
+        pagination={false}
+        scroll={{ x: 'max-content' }}
+      />
+      <Modal
+        title="生成快照"
+        open={snapshotTarget !== null}
+        onCancel={() => setSnapshotTarget(null)}
+        footer={null}
+        destroyOnClose
+      >
+        <Typography.Paragraph type="secondary">
+          {snapshotTarget
+            ? `${sandboxDisplayName(snapshotTarget)} · ${snapshotTarget.tenant ?? ''}`
+            : null}
+        </Typography.Paragraph>
+        <Form
+          layout="vertical"
+          onFinish={async (values: { description?: string }) => {
+            if (!snapshotTarget?.tenant) return;
+            setSnapshotSubmitting(true);
+            try {
+              const description = values.description?.trim();
+              await adminApi.createSnapshot(
+                snapshotTarget.id,
+                snapshotTarget.tenant,
+                description ? { description } : undefined,
+              );
+              message.success('快照已创建，镜像地址在快照镜像历史里');
+              const tenant = snapshotTarget.tenant;
+              setSnapshotTarget(null);
+              navigate(`/snapshots?tenant=${encodeURIComponent(tenant)}`);
+            } catch (e) {
+              message.error(e instanceof Error ? e.message : '创建失败');
+            } finally {
+              setSnapshotSubmitting(false);
+            }
+          }}
+        >
+          <Form.Item name="description" label="备注（可选）">
+            <Input.TextArea rows={3} placeholder="记录这次快照的用途" />
+          </Form.Item>
+          <Button type="primary" htmlType="submit" block loading={snapshotSubmitting}>
+            创建
+          </Button>
+        </Form>
+      </Modal>
     </div>
   );
 }
