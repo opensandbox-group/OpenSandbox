@@ -31,13 +31,7 @@ const (
 	defaultRICooldownSeconds = 15
 )
 
-var defaultRuntimeInitChildSuites = []string{
-	"schedule-burst",
-	"steady-churn",
-	"pause-resume",
-	"full-snapshot",
-	"rootfs-only-restore",
-}
+var defaultRuntimeInitChildSuites = profile.AllowedRuntimeInitChildSuites
 
 // RuntimeInitOverheadSuite runs existing benchmark suites in matched OFF vs ON pairs,
 // injecting extensions["bootstrap.execd.runtime-init"]="enable" (and optional env)
@@ -70,13 +64,13 @@ func (s *RuntimeInitOverheadSuite) SupportedRuntimes() []string {
 func (s *RuntimeInitOverheadSuite) OptIn() bool { return true }
 
 type riSuiteComparison struct {
-	Suite             string                         `json:"suite"`
-	OffStatus         string                         `json:"off_status"`
-	OnStatus          string                         `json:"on_status"`
-	OffRPS            float64                        `json:"off_rps,omitempty"`
-	OnRPS             float64                        `json:"on_rps,omitempty"`
-	DeltaRPSPct       *float64                       `json:"delta_rps_pct,omitempty"`
-	LatencyDeltasP50  map[string]riLatencyDeltaP50   `json:"latency_deltas_p50,omitempty"`
+	Suite            string                       `json:"suite"`
+	OffStatus        string                       `json:"off_status"`
+	OnStatus         string                       `json:"on_status"`
+	OffRPS           float64                      `json:"off_rps,omitempty"`
+	OnRPS            float64                      `json:"on_rps,omitempty"`
+	DeltaRPSPct      *float64                     `json:"delta_rps_pct,omitempty"`
+	LatencyDeltasP50 map[string]riLatencyDeltaP50 `json:"latency_deltas_p50,omitempty"`
 }
 
 type riLatencyDeltaP50 struct {
@@ -107,6 +101,16 @@ func (s *RuntimeInitOverheadSuite) Run(ctx context.Context, rc RunContext) (*rep
 	onHooks := baseHooks
 	onHooks.DefaultCreateExtensions = map[string]string{runtimeInitExtensionKey: runtimeInitExtensionVal}
 	childNames, cooldown := resolveRuntimeInitSuiteConfig(rc.Profile)
+	// Pre-build all child suites before template resolution or capability probing so invalid names fail fast.
+	childSuites := make([]Suite, len(childNames))
+	for i, name := range childNames {
+		child, err := buildRuntimeInitChildSuite(name, baseHooks)
+		if err != nil {
+			return nil, nil, err
+		}
+		childSuites[i] = child
+	}
+
 	resolvedCfg := resolveRuntimeInitReportConfig(s.Name(), rc, childNames, cooldown)
 	if resolvedCfg.EnvCount > 0 {
 		onHooks.DefaultCreateEnv = buildRIEnvs(resolvedCfg.EnvCount, resolvedCfg.EnvValBytes)
@@ -116,6 +120,9 @@ func (s *RuntimeInitOverheadSuite) Run(ctx context.Context, rc RunContext) (*rep
 	templateID, err := client.ResolveTemplateID(ctx, rc.Profile)
 	if err != nil {
 		return nil, nil, fmt.Errorf("runtime-init-overhead: resolve template: %w", err)
+	}
+	if templateID == "" {
+		return nil, nil, fmt.Errorf("runtime-init-overhead: resolved empty template ID")
 	}
 
 	// Fail fast if the target SandboxPool does not declare a runtime-init action handler.
@@ -128,9 +135,12 @@ func (s *RuntimeInitOverheadSuite) Run(ctx context.Context, rc RunContext) (*rep
 	})
 	if probeRes != nil && probeRes.SandboxID != "" {
 		client.BestEffortDelete(probeRes.SandboxID)
+		if err := waitForRIPoolDrain(ctx, log, baseHooks, "post-probe"); err != nil {
+			return nil, nil, err
+		}
 	}
 	if probeErr != nil {
-		if strings.Contains(probeErr.Error(), "runtime-init") {
+		if strings.Contains(strings.ToLower(probeErr.Error()), "action handler") {
 			return nil, nil, fmt.Errorf("runtime-init-overhead requires a SandboxPool declaring the 'runtime-init' action handler (enable stack.fastSandbox.pool.runtimeInitEnabled: true and re-run env up --only pool): %w", probeErr)
 		}
 		return nil, nil, fmt.Errorf("runtime-init-overhead capability probe failed: %w", probeErr)
@@ -138,30 +148,42 @@ func (s *RuntimeInitOverheadSuite) Run(ctx context.Context, rc RunContext) (*rep
 
 	startedAt := time.Now().UTC()
 	var (
-		allSamples  []OperationSample
-		allErrors   = make(map[string]int)
-		comparisons []riSuiteComparison
-		cohorts     = make(map[string]*report.SuiteResult, len(childNames)*2)
-		totalOps    int
-		okOps       int
-		failedOps   int
+		allSamples   []OperationSample
+		allErrors    = make(map[string]int)
+		comparisons  []riSuiteComparison
+		cohorts      = make(map[string]*report.SuiteResult, len(childNames)*2)
+		totalOps     int
+		okOps        int
+		failedOps    int
+		cohortFailed bool
+		firstErr     error
 	)
 
-	for _, name := range childNames {
-		child, err := buildRuntimeInitChildSuite(name, baseHooks)
-		if err != nil {
-			return nil, allSamples, err
-		}
+	for i, name := range childNames {
+		child := childSuites[i]
 
 		log.Info("runtime-init-overhead running OFF cohort", "suite", name)
 		offRes, offOps, offErr := child.Run(WithBenchHooks(ctx, baseHooks), rc)
 		if offErr != nil && offRes == nil {
 			return nil, allSamples, fmt.Errorf("runtime-init-overhead: %s (OFF): %w", name, offErr)
 		}
+		if offErr != nil {
+			cohortFailed = true
+			allErrors["cohort:"+name+":off"]++
+			if firstErr == nil {
+				firstErr = fmt.Errorf("runtime-init-overhead: %s (OFF): %w", name, offErr)
+			}
+		}
+		if offRes == nil || offRes.Status != "passed" {
+			cohortFailed = true
+		}
 		cohorts[name+":off"] = offRes
 		allSamples = append(allSamples, tagRISamples(offOps, "off:")...)
 		totalOps, okOps, failedOps = accumulateRICounts(offRes, totalOps, okOps, failedOps, allErrors)
 
+		if err := waitForRIPoolDrain(ctx, log, baseHooks, name+":post-off"); err != nil {
+			return nil, allSamples, err
+		}
 		if err := sleepWithContext(ctx, cooldown); err != nil {
 			return nil, allSamples, err
 		}
@@ -171,19 +193,34 @@ func (s *RuntimeInitOverheadSuite) Run(ctx context.Context, rc RunContext) (*rep
 		if onErr != nil && onRes == nil {
 			return nil, allSamples, fmt.Errorf("runtime-init-overhead: %s (ON): %w", name, onErr)
 		}
+		if onErr != nil {
+			cohortFailed = true
+			allErrors["cohort:"+name+":on"]++
+			if firstErr == nil {
+				firstErr = fmt.Errorf("runtime-init-overhead: %s (ON): %w", name, onErr)
+			}
+		}
+		if onRes == nil || onRes.Status != "passed" {
+			cohortFailed = true
+		}
 		cohorts[name+":on"] = onRes
 		allSamples = append(allSamples, tagRISamples(onOps, "on:")...)
 		totalOps, okOps, failedOps = accumulateRICounts(onRes, totalOps, okOps, failedOps, allErrors)
 
 		comparisons = append(comparisons, compareRISuiteResults(name, offRes, onRes))
 
-		if err := sleepWithContext(ctx, cooldown); err != nil {
-			return nil, allSamples, err
+		if i < len(childNames)-1 {
+			if err := waitForRIPoolDrain(ctx, log, baseHooks, name+":post-on"); err != nil {
+				return nil, allSamples, err
+			}
+			if err := sleepWithContext(ctx, cooldown); err != nil {
+				return nil, allSamples, err
+			}
 		}
 	}
 
 	status := "passed"
-	if failedOps > 0 {
+	if failedOps > 0 || totalOps == 0 || cohortFailed {
 		status = "failed"
 	}
 	if len(allErrors) == 0 {
@@ -206,7 +243,7 @@ func (s *RuntimeInitOverheadSuite) Run(ctx context.Context, rc RunContext) (*rep
 			"comparisons": comparisons,
 			"cohorts":     cohorts,
 		},
-	}, allSamples, nil
+	}, allSamples, firstErr
 }
 
 func resolveRuntimeInitSuiteConfig(prof *profile.BenchmarkProfile) ([]string, time.Duration) {
@@ -297,12 +334,25 @@ func buildRuntimeInitChildSuite(name string, hooks BenchHooks) (Suite, error) {
 	}
 }
 
+func waitForRIPoolDrain(ctx context.Context, log interface{ Warn(string, ...any) }, hooks BenchHooks, phase string) error {
+	if hooks.WaitForPoolReplenished == nil {
+		return nil
+	}
+	if err := hooks.WaitForPoolReplenished(ctx); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		log.Warn("runtime-init-overhead pool drain wait did not fully converge; proceeding", "phase", phase, "error", err)
+	}
+	return nil
+}
+
 func buildRIEnvs(count, valBytes int) map[string]string {
 	envs := make(map[string]string, count)
 	val := strings.Repeat("x", max(valBytes, 1))
 	for i := range count {
 		if i == 0 {
-			envs["RI_CHECK"] = "ri-ok"
+			envs["RI_CHECK"] = val
 		} else {
 			envs[fmt.Sprintf("RI_ENV_%03d", i)] = val
 		}

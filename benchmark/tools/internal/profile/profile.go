@@ -196,6 +196,17 @@ type SuitesSpec struct {
 	Custom              map[string]map[string]any     `yaml:"custom,omitempty" json:"custom,omitempty"`
 }
 
+// AllowedRuntimeInitChildSuites lists the child suite names supported by runtime-init-overhead.
+var AllowedRuntimeInitChildSuites = []string{
+	"schedule-burst",
+	"steady-churn",
+	"pause-resume",
+	"full-snapshot",
+	"rootfs-only-restore",
+}
+
+const maxRuntimeInitEnvPayloadBytes = 64 * 1024
+
 // RuntimeInitOverheadSuiteSpec configures the opt-in runtime-init-overhead A/B suite.
 // It reuses existing suites (configured via their own profile sections), running each
 // once without and once with extensions["bootstrap.execd.runtime-init"]="enable".
@@ -1208,6 +1219,27 @@ func (p *BenchmarkProfile) Validate() error {
 	}
 	validateMixedSpec("mixedWorkload", p.Suites.MixedWorkload)
 	validateMixedSpec("mixedOomIsolation", p.Suites.MixedOOMIsolation)
+
+	if ri := p.Suites.RuntimeInitOverhead; ri != nil {
+		validateSampler("runtimeInitOverhead", ri.TraceSamplerArg)
+		if ri.EnvCount < 0 {
+			errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead.envCount must be >= 0, got %d", ri.EnvCount))
+		}
+		if ri.EnvValBytes < 0 {
+			errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead.envValBytes must be >= 0, got %d", ri.EnvValBytes))
+		}
+		if ri.CooldownSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead.cooldownSeconds must be >= 0, got %d", ri.CooldownSeconds))
+		}
+		if ri.EnvCount > 0 && int64(ri.EnvCount)*int64(max(ri.EnvValBytes, 1)) > maxRuntimeInitEnvPayloadBytes {
+			errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead env payload (%d * %d bytes) exceeds %d byte cap", ri.EnvCount, max(ri.EnvValBytes, 1), maxRuntimeInitEnvPayloadBytes))
+		}
+		for i, name := range ri.Suites {
+			if !slices.Contains(AllowedRuntimeInitChildSuites, name) {
+				errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead.suites[%d] %q is unsupported (allowed: %s)", i, name, strings.Join(AllowedRuntimeInitChildSuites, ", ")))
+			}
+		}
+	}
 
 	return errors.Join(errs...)
 }

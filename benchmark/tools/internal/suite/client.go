@@ -523,6 +523,9 @@ func resolveHooks(ctx context.Context, cfg suiteConfig) BenchHooks {
 	if cfg.hooks.NodeResolver != nil {
 		merged.NodeResolver = cfg.hooks.NodeResolver
 	}
+	if cfg.hooks.PublishWaiter != nil {
+		merged.PublishWaiter = cfg.hooks.PublishWaiter
+	}
 	if cfg.hooks.RolloutTrigger != nil {
 		merged.RolloutTrigger = cfg.hooks.RolloutTrigger
 	}
@@ -561,6 +564,9 @@ func resolveHooks(ctx context.Context, cfg suiteConfig) BenchHooks {
 	}
 	if cfg.hooks.WakeResumeCounter != nil {
 		merged.WakeResumeCounter = cfg.hooks.WakeResumeCounter
+	}
+	if cfg.hooks.WaitForPoolReplenished != nil {
+		merged.WaitForPoolReplenished = cfg.hooks.WaitForPoolReplenished
 	}
 	if cfg.hooks.TemplateID != "" {
 		merged.TemplateID = cfg.hooks.TemplateID
