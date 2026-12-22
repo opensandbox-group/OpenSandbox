@@ -19,6 +19,8 @@ from app.grafana_proxy import (
     grafana_response_headers,
     rewrite_grafana_location,
     rewrite_grafana_payload,
+    strip_incoming_auth_proxy_headers,
+    tenant_grafana_ds_query_allowed,
 )
 
 _UPSTREAM = "http://grafana.grafana:3000"
@@ -145,3 +147,20 @@ def test_app_url_uses_forwarded_https_host():
         {"X-Forwarded-Proto": "https", "Host": "console.example.com"},
     )
     assert url == "https://console.example.com/api/grafana/"
+
+
+def test_strip_incoming_auth_proxy_headers_is_case_insensitive():
+    headers = {
+        "x-webauth-user": "attacker",
+        "X-WEBAUTH-USER": "attacker",
+        "accept": "application/json",
+    }
+    stripped = strip_incoming_auth_proxy_headers(headers, "X-WEBAUTH-USER")
+    assert stripped == {"accept": "application/json"}
+
+
+def test_tenant_grafana_ds_query_requires_namespace():
+    allowed = b'{"queries":[{"expr":"up{namespace=\\"ns-acme\\"}"}]}'
+    denied = b'{"queries":[{"expr":"up{namespace=\\"other\\"}"}]}'
+    assert tenant_grafana_ds_query_allowed(allowed, "ns-acme")
+    assert not tenant_grafana_ds_query_allowed(denied, "ns-acme")

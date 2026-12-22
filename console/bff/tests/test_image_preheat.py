@@ -120,17 +120,19 @@ def test_build_preheat_pod_pulls_without_starting_a_sandbox():
     assert "opensandbox.io/id" not in labels
     assert labels["opensandbox.io/image-preheat"] == "true"
     assert labels["opensandbox.io/preheat-id"] == "11111111-1111-1111-1111-111111111111"
+    init_container = pod["spec"]["initContainers"][0]
     container = pod["spec"]["containers"][0]
     assert pod["spec"]["nodeName"] == "node-a"
     assert pod["spec"]["restartPolicy"] == "Never"
     assert pod["spec"]["automountServiceAccountToken"] is False
     assert pod["spec"]["activeDeadlineSeconds"] == 1200
     assert pod["spec"]["imagePullSecrets"] == [{"name": "registry-pull"}]
-    assert container["image"] == "hub.example.com/python:3.12"
-    assert container["imagePullPolicy"] == "Always"
-    assert container["command"] == ["/opensandbox-preheat-noop"]
-    assert container["resources"]["limits"]["memory"] == "512Mi"
-    assert "securityContext" not in container
+    assert init_container["image"] == "hub.example.com/python:3.12"
+    assert init_container["imagePullPolicy"] == "Always"
+    assert init_container["command"] == ["/.opensandbox-console-preheat-probe-not-present"]
+    assert init_container["resources"]["limits"]["memory"] == "512Mi"
+    assert container["name"] == "pause"
+    assert "securityContext" not in init_container
     assert pod["spec"].get("hostNetwork") is not True
 
 

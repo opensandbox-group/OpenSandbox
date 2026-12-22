@@ -27,7 +27,9 @@ from app.tenants import get_tenant_by_name
 PREHEAT_LABEL = "opensandbox.io/image-preheat"
 PREHEAT_ID_LABEL = "opensandbox.io/preheat-id"
 CATALOG_IMAGE_LABEL = "opensandbox.io/catalog-image-id"
-NOOP_COMMAND = ["/opensandbox-preheat-noop"]
+PAUSE_IMAGE = "registry.k8s.io/pause:3.9"
+# Pull-only probe: image layers are fetched; a missing command yields a benign start failure.
+PULL_PROBE_COMMAND = ["/.opensandbox-console-preheat-probe-not-present"]
 ACTIVE_DEADLINE_SECONDS = 1200
 PULL_FAILURE_REASONS = {"ErrImagePull", "ImagePullBackOff"}
 # These reasons are produced after the image is already on the node. The noop
@@ -157,16 +159,22 @@ def build_preheat_pod(
         "activeDeadlineSeconds": ACTIVE_DEADLINE_SECONDS,
         "nodeName": node_name,
         "automountServiceAccountToken": False,
-        "containers": [
+        "initContainers": [
             {
-                "name": "preheat",
+                "name": "pull",
                 "image": image_uri,
                 "imagePullPolicy": "Always",
-                "command": list(NOOP_COMMAND),
+                "command": list(PULL_PROBE_COMMAND),
                 "resources": {
                     "requests": {"cpu": "100m", "memory": "512Mi"},
                     "limits": {"cpu": "100m", "memory": "512Mi"},
                 },
+            }
+        ],
+        "containers": [
+            {
+                "name": "pause",
+                "image": PAUSE_IMAGE,
             }
         ],
     }
@@ -189,6 +197,23 @@ def build_preheat_pod(
 
 
 def interpret_pod(pod: dict[str, Any]) -> dict[str, str]:
+    init_statuses = pod.get("initContainerStatuses")
+    if isinstance(init_statuses, list) and init_statuses:
+        probe = init_statuses[0] if isinstance(init_statuses[0], dict) else {}
+        if str(probe.get("imageId") or "").strip():
+            return {"state": "succeeded", "message": ""}
+        waiting_reason = str(probe.get("waitingReason") or "")
+        terminated_reason = str(probe.get("terminatedReason") or "")
+        message = str(probe.get("waitingMessage") or "") or str(probe.get("terminatedMessage") or "")
+        if waiting_reason in PULL_FAILURE_REASONS or terminated_reason in PULL_FAILURE_REASONS:
+            reason = waiting_reason or terminated_reason
+            return {"state": "failed", "message": message or reason}
+        if (
+            waiting_reason in POST_PULL_REASONS
+            or terminated_reason in POST_PULL_REASONS
+            or probe.get("exitCode") == 127
+        ):
+            return {"state": "succeeded", "message": ""}
     if str(pod.get("imageId") or "").strip():
         return {"state": "succeeded", "message": ""}
     waiting_reason = str(pod.get("waitingReason") or "")

@@ -20,7 +20,9 @@ console is rewritten so the browser loads assets and queries under /api/grafana.
 
 from __future__ import annotations
 
+import json
 import re
+from typing import Any
 
 PROXY_PREFIX = "/api/grafana"
 
@@ -122,6 +124,41 @@ def grafana_proxy_allowed_for_role(path: str, method: str, role: str) -> bool:
             or normalized.startswith("apis/features.grafana.app/")
         )
     return True
+
+
+def strip_incoming_auth_proxy_headers(headers: dict[str, str], settings_header: str) -> dict[str, str]:
+    """Drop spoofed Grafana auth-proxy values regardless of header name casing."""
+    target = settings_header.lower()
+    return {key: value for key, value in headers.items() if key.lower() != target}
+
+
+def _walk_query_exprs(node: Any, out: list[str]) -> None:
+    if isinstance(node, dict):
+        expr = node.get("expr")
+        if isinstance(expr, str) and expr.strip():
+            out.append(expr)
+        for value in node.values():
+            _walk_query_exprs(value, out)
+    elif isinstance(node, list):
+        for item in node:
+            _walk_query_exprs(item, out)
+
+
+def tenant_grafana_ds_query_allowed(body: bytes, namespace: str) -> bool:
+    """Require every PromQL fragment to reference the tenant Kubernetes namespace."""
+    ns = namespace.strip()
+    if not ns:
+        return False
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError:
+        return False
+    exprs: list[str] = []
+    _walk_query_exprs(payload, exprs)
+    if not exprs:
+        return False
+    needle = f'namespace="{ns}"'
+    return all(needle in expr for expr in exprs)
 
 
 def grafana_app_url(headers: dict[str, str]) -> str:

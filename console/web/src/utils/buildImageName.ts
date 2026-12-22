@@ -25,7 +25,11 @@ function normalizeRegistryPrefix(raw: string): string {
 }
 
 function readConfiguredPrefix(): string {
-  const fromEnv = import.meta.env.VITE_IMAGE_BUILD_REGISTRY_PREFIX;
+  const env = import.meta.env;
+  const fromEnv =
+    env && typeof env === 'object'
+      ? (env as ImportMetaEnv).VITE_IMAGE_BUILD_REGISTRY_PREFIX
+      : undefined;
   if (typeof fromEnv === 'string' && fromEnv.trim()) {
     return normalizeRegistryPrefix(fromEnv);
   }
