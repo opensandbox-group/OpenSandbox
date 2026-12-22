@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import logging
@@ -449,7 +450,13 @@ async def submit_build(
     except UniqueViolation as exc:
         raise BuildContextError("IMAGE_BUILD_IN_PROGRESS", "已有构建进行中", 409) from exc
     try:
-        tar_bytes, digest = assemble_and_store_tar(settings, tenant_id, context_id, actor)
+        tar_bytes, digest = await asyncio.to_thread(
+            assemble_and_store_tar,
+            settings,
+            tenant_id,
+            context_id,
+            actor,
+        )
         limit = settings.bff_image_build_max_total_bytes
         if len(tar_bytes) > limit:
             raise BuildContextError("IMAGE_BUILD_INVALID", f"tar 包超过大小限制（{_byte_limit_label(limit)}）")

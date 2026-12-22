@@ -23,6 +23,7 @@ from app.snapshot_records import (
     apply_snapshot_view,
     catalog_image_for_ready_snapshot,
     description_from_body,
+    split_snapshot_create_body,
     backfill_snapshot_image,
     forget_snapshot_if_deleted,
     load_snapshot_restore_images,
@@ -41,6 +42,14 @@ def test_snapshot_image_uri_uses_namespace_and_sandbox_id():
         f"hub.example/snapshots:tenant-b-{_SANDBOX_ID}"
     )
     assert snapshot_image_uri("", "tenant-a", _SANDBOX_ID) == ""
+
+
+def test_split_snapshot_create_body():
+    upstream, description = split_snapshot_create_body(
+        {"name": "snap-a", "mode": "shared", "description": "  note  "},
+    )
+    assert upstream == {"name": "snap-a", "mode": "shared"}
+    assert description == "note"
 
 
 def test_description_from_body():

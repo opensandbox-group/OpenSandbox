@@ -42,6 +42,18 @@ class SnapshotRecordError(Exception):
         self.code = code
 
 
+def split_snapshot_create_body(body: dict[str, Any] | None) -> tuple[dict[str, Any], str]:
+    """Lifecycle accepts only ``name`` and ``mode``; keep console remarks in BFF storage."""
+    description = description_from_body(body)
+    upstream: dict[str, Any] = {}
+    if body:
+        if body.get("name") is not None:
+            upstream["name"] = body["name"]
+        if body.get("mode") is not None:
+            upstream["mode"] = body["mode"]
+    return upstream, description
+
+
 def description_from_body(body: dict[str, Any] | None) -> str:
     if not body or "description" not in body or body.get("description") is None:
         return ""
