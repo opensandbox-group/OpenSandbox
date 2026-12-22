@@ -31,6 +31,7 @@ from typing import Callable, Optional
 from fastapi import Request, Response, status
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.routing import get_route_path
 
 from opensandbox_server.config import AppConfig, get_config
 from opensandbox_server.services.egress_signing import is_valid_kid
@@ -98,6 +99,22 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return True, "proxy"
         if AuthMiddleware._ENDPOINT_PATH_RE.match(path) or AuthMiddleware._ENDPOINT_PATH_RE.match(normalized):
             return True, "endpoint"
+        return False, ""
+
+    @staticmethod
+    def _is_admin_denied_data_plane_request(request: Request) -> tuple[bool, str]:
+        """Check both the router-relative path (respecting ASGI root_path) and full URL path."""
+        candidates = (
+            get_route_path(request.scope),
+            request.scope.get("path", ""),
+            request.url.path,
+        )
+        for candidate in candidates:
+            if not candidate:
+                continue
+            denied, kind = AuthMiddleware._is_admin_denied_data_plane_path(candidate)
+            if denied:
+                return True, kind
         return False, ""
 
     @staticmethod
@@ -231,7 +248,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     request.url.path,
                 )
 
-            denied_data_plane, denied_kind = self._is_admin_denied_data_plane_path(request.url.path)
+            denied_data_plane, denied_kind = self._is_admin_denied_data_plane_request(request)
             if denied_data_plane:
                 logger.warning(
                     "Admin API key denied on %s route (key=%s method=%s path=%s)",

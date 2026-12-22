@@ -615,7 +615,7 @@ def test_fsb_list_sandbox_objects_admin_aggregates_namespaces(monkeypatch):
     ]
     service._tenant_provider = provider
     service._cr_reader = MagicMock()
-    service._cr_reader.list.side_effect = lambda ns: [{"ns": ns}]
+    service._cr_reader.list.side_effect = lambda ns, **_: [{"ns": ns}]
 
     monkeypatch.setattr(
         "opensandbox_server.services.fast_sandbox.service.sandbox_from_cr",
@@ -875,7 +875,7 @@ def test_fsb_list_sandbox_objects_admin_http_provider_falls_back_on_403(
     service._tenant_provider = provider
     service._cr_reader = MagicMock()
     service._cr_reader.list_all_namespaces.side_effect = ApiException(status=403)
-    service._cr_reader.list.side_effect = lambda ns: [{"id": f"fsb-{ns}"}]
+    service._cr_reader.list.side_effect = lambda ns, **_: [{"id": f"fsb-{ns}"}]
 
     monkeypatch.setattr(
         "opensandbox_server.services.fast_sandbox.service.sandbox_from_cr",
@@ -1020,3 +1020,153 @@ def test_fsb_lifecycle_diagnostics_admin_resolves_tenant_namespace():
 
     assert result.sandbox_id == "fsb-b1"
     service._fastpath.get_sandbox_diagnostics.assert_called_once_with("ns-b", "fsb-b1", 10)
+
+
+def test_admin_key_denied_on_data_plane_routes_under_root_path_submount():
+    """Submounted apps (root_path='/control' or parent app.mount) must still deny admin data-plane routes."""
+    cfg = _multi_tenant_app_config(admin_api_keys=["admin-secret-key-1"])
+    tenant_a = TenantEntry(name="team-a", namespace="ns-a", api_keys=("tenant-a-key",))
+    provider = MagicMock()
+    provider.lookup.side_effect = lambda key: tenant_a if key == "tenant-a-key" else None
+
+    def build_subapp(root_path: str = "") -> FastAPI:
+        subapp = FastAPI(root_path=root_path)
+        subapp.add_middleware(AuthMiddleware, config=cfg, tenant_provider=provider)
+
+        @subapp.get("/v1/sandboxes")
+        async def list_sandboxes():
+            return {"ok": True}
+
+        @subapp.get("/v1/sandboxes/{sandbox_id}/endpoints/{port}")
+        async def get_endpoint(sandbox_id: str, port: int):
+            return {"endpoint": f"{sandbox_id}:{port}"}
+
+        @subapp.get("/v1/sandboxes/{sandbox_id}/proxy/{port}/{rest:path}")
+        async def proxy_route(sandbox_id: str, port: str, rest: str):
+            return {"sandbox_id": sandbox_id, "port": port, "rest": rest}
+
+        return subapp
+
+    # Case 1: Starlette/FastAPI parent app mounting subapp at /control
+    parent = FastAPI()
+    parent.mount("/control", build_subapp())
+    parent_client = TestClient(parent)
+
+    for path in (
+        "/control/v1/sandboxes/sbx-1/endpoints/44772",
+        "/control/v1/sandboxes/sbx-1/proxy/8080/health",
+        "/control/v1/sandboxes/sbx-1/proxy/+8080/health",
+    ):
+        resp = parent_client.get(path, headers={SANDBOX_API_KEY_HEADER: "admin-secret-key-1"})
+        assert resp.status_code == 403, f"expected 403 for mounted path {path}, got {resp.status_code}"
+        assert resp.json()["code"] == ADMIN_READ_ONLY_ERROR_CODE
+
+    # Admin read-only control-plane listing and tenant endpoint resolution still succeed
+    assert (
+        parent_client.get(
+            "/control/v1/sandboxes", headers={SANDBOX_API_KEY_HEADER: "admin-secret-key-1"}
+        ).status_code
+        == 200
+    )
+    assert (
+        parent_client.get(
+            "/control/v1/sandboxes/sbx-1/endpoints/44772",
+            headers={SANDBOX_API_KEY_HEADER: "tenant-a-key"},
+        ).status_code
+        == 200
+    )
+
+    # Case 2: Uvicorn --root-path /control where proxy stripped prefix before forwarding
+    uvicorn_client = TestClient(build_subapp(root_path="/control"), root_path="/control")
+    resp = uvicorn_client.get(
+        "/v1/sandboxes/sbx-1/endpoints/44772",
+        headers={SANDBOX_API_KEY_HEADER: "admin-secret-key-1"},
+    )
+    assert resp.status_code == 403
+    assert resp.json()["code"] == ADMIN_READ_ONLY_ERROR_CODE
+
+
+def test_sandbox_cr_reader_list_and_get_ignore_forbidden_option():
+    from fastapi import HTTPException
+
+    from opensandbox_server.services.fast_sandbox.cr_reader import SandboxCRReader
+
+    k8s_client = MagicMock()
+    reader = SandboxCRReader(KubernetesRuntimeConfig(namespace="default-ns"), client=k8s_client)
+
+    # Default (tenant) mode: 403 still raises 503
+    k8s_client.list_custom_objects.side_effect = ApiException(status=403)
+    with pytest.raises(HTTPException) as list_exc:
+        reader.list("default-ns")
+    assert list_exc.value.status_code == 503
+
+    # Admin fallback mode: 403 returns [] instead of aborting aggregation
+    assert reader.list("default-ns", ignore_forbidden=True) == []
+
+    # Non-403 server errors still surface as 503 even with ignore_forbidden=True
+    k8s_client.list_custom_objects.side_effect = ApiException(status=500)
+    with pytest.raises(HTTPException) as list_500:
+        reader.list("default-ns", ignore_forbidden=True)
+    assert list_500.value.status_code == 503
+
+    # Single-CR lookup: default raises 503 on 403, ignore_forbidden=True maps 403 to 404
+    k8s_client.get_custom_object.side_effect = ApiException(status=403)
+    with pytest.raises(HTTPException) as get_exc:
+        reader.get("default-ns", "fsb-1")
+    assert get_exc.value.status_code == 503
+
+    with pytest.raises(HTTPException) as get_ignored_exc:
+        reader.get("default-ns", "fsb-1", ignore_forbidden=True)
+    assert get_ignored_exc.value.status_code == 404
+
+
+def test_fsb_admin_fallback_skips_forbidden_default_namespace(monkeypatch):
+    from opensandbox_server.services.fast_sandbox.cr_reader import SandboxCRReader
+
+    k8s_client = MagicMock()
+    k8s_client.list_custom_objects_all_namespaces.side_effect = ApiException(status=403)
+
+    def fake_list_custom_objects(_group, _version, ns, _plural, ignore_not_found=False):
+        if ns == "default-ns":
+            raise ApiException(status=403)
+        if ns == "ns-a":
+            return [{"metadata": {"name": "fsb-a1", "namespace": "ns-a"}}]
+        return []
+
+    def fake_get_custom_object(_group, _version, ns, _plural, name):
+        if ns == "default-ns":
+            raise ApiException(status=403)
+        if ns == "ns-a" and name == "fsb-a1":
+            return {"metadata": {"name": "fsb-a1", "namespace": "ns-a"}}
+        return None
+
+    k8s_client.list_custom_objects.side_effect = fake_list_custom_objects
+    k8s_client.get_custom_object.side_effect = fake_get_custom_object
+
+    service = FastSandboxService.__new__(FastSandboxService)
+    service._k8s = MagicMock(namespace="default-ns")
+    provider = MagicMock()
+    provider.supports_enumeration = False
+    provider.list_tenants.return_value = [
+        TenantEntry(name="team-a", namespace="ns-a", api_keys=("ka",)),
+    ]
+    service._tenant_provider = provider
+    service._cr_reader = SandboxCRReader(
+        KubernetesRuntimeConfig(namespace="default-ns"), client=k8s_client
+    )
+
+    monkeypatch.setattr(
+        "opensandbox_server.services.fast_sandbox.service.sandbox_from_cr",
+        lambda cr: cr["metadata"]["name"],
+    )
+
+    set_current_tenant(None)
+    set_admin_context(True)
+    try:
+        listed = service.list_sandbox_objects()
+        fetched = service._get_cr("fsb-a1")
+    finally:
+        set_admin_context(False)
+
+    assert listed == ["fsb-a1"]
+    assert fetched["metadata"]["namespace"] == "ns-a"

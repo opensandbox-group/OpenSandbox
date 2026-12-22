@@ -205,11 +205,26 @@ class SandboxCRReader:
                 self._client = K8sClient(self._config)
             return self._client
 
-    def get(self, namespace: str, sandbox_id: str) -> dict:
+    def get(
+        self,
+        namespace: str,
+        sandbox_id: str,
+        *,
+        ignore_forbidden: bool = False,
+    ) -> dict:
         try:
             result = self._kubernetes().get_custom_object(
                 GROUP, VERSION, namespace, PLURAL, sandbox_id
             )
+        except ApiException as exc:
+            if exc.status == 403 and ignore_forbidden:
+                logger.warning(
+                    "Skipping namespace '%s' during admin fast-sandbox lookup (HTTP 403)",
+                    namespace,
+                )
+                result = None
+            else:
+                raise self._read_error(exc) from exc
         except Exception as exc:
             raise self._read_error(exc) from exc
         if result is None:
@@ -222,7 +237,7 @@ class SandboxCRReader:
             )
         return result
 
-    def list(self, namespace: str) -> list[dict]:
+    def list(self, namespace: str, *, ignore_forbidden: bool = False) -> list[dict]:
         try:
             client = self._kubernetes()
             objs = client.list_custom_objects(
@@ -230,8 +245,15 @@ class SandboxCRReader:
             )
         except ApiException as exc:
             # An uninstalled CRD is an empty list, not a read failure; every
-            # other error surfaces as 503.
+            # other error surfaces as 503 (except 403 when admin aggregation
+            # skips namespaces the server lacks RBAC for).
             if exc.status == 404:
+                return []
+            if exc.status == 403 and ignore_forbidden:
+                logger.warning(
+                    "Skipping namespace '%s' during admin fast-sandbox list (HTTP 403)",
+                    namespace,
+                )
                 return []
             raise self._read_error(exc) from exc
         except Exception as exc:

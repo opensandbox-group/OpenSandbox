@@ -908,14 +908,17 @@ class FastSandboxService(SandboxService, ExtensionService):
         namespaces = dict.fromkeys(
             [namespace] + [entry.namespace for entry in self._tenant_provider.list_tenants()]
         )
+        admin = is_admin_context()
         for candidate in namespaces:
             try:
+                if admin:
+                    return self._cr_reader.get(candidate, sandbox_id, ignore_forbidden=True)
                 return self._cr_reader.get(candidate, sandbox_id)
             except HTTPException as exc:
                 if exc.status_code != 404:
                     raise
         if (
-            is_admin_context()
+            admin
             and not getattr(self._tenant_provider, "supports_enumeration", True)
         ):
             cr = self._find_cr_cluster_wide(sandbox_id)
@@ -960,7 +963,7 @@ class FastSandboxService(SandboxService, ExtensionService):
             )
             crs: list[dict] = []
             for ns in namespaces:
-                crs.extend(self._cr_reader.list(ns))
+                crs.extend(self._cr_reader.list(ns, ignore_forbidden=True))
             return self._sandbox_objects_from_crs(crs)
         return self._sandbox_objects_from_crs(self._cr_reader.list(self._resolve_namespace()))
 
