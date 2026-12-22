@@ -2083,10 +2083,13 @@ class TestCreateTimeoutStartupDetails:
         assert "container sandbox" not in message
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("terminating", [False, True], ids=["empty", "terminating"])
     async def test_timeout_reports_missing_pod_with_workload_events(
-        self, k8s_service, mock_workload
+        self, k8s_service, mock_workload, terminating
     ):
-        k8s_service.k8s_client.list_pods.return_value = []
+        old_pod = _waiting_pod()
+        old_pod.metadata.deletion_timestamp = "2026-10-27T00:59:59Z"
+        k8s_service.k8s_client.list_pods.return_value = [old_pod] if terminating else []
         core_v1 = k8s_service.k8s_client.get_core_v1_api.return_value
         core_v1.list_namespaced_event.return_value = SimpleNamespace(
             items=[
@@ -2104,9 +2107,13 @@ class TestCreateTimeoutStartupDetails:
 
         assert exc.status_code == 504
         message = cast(dict[str, str], exc.detail)["message"]
-        assert "Pod startup details: no pod found for sandbox" in message
+        if not terminating:
+            assert "Pod startup details: no pod found for sandbox" in message
+        assert "ImagePullBackOff" not in message
+        assert "sbx-pod-0" not in message
         assert "workload test-sandbox-123: event FailedCreate (exceeded quota)" in message
         k8s_service.k8s_client.read_pod.assert_not_called()
+        core_v1.list_namespaced_event.assert_called_once()
         _, kwargs = core_v1.list_namespaced_event.call_args
         assert kwargs["field_selector"] == (
             "involvedObject.name=test-sandbox-123,involvedObject.uid=abc-123,type=Warning"

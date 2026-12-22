@@ -187,8 +187,40 @@ async def test_no_unrelated_evidence(startup, create_sandbox_request, mismatch):
         "code": SandboxErrorCodes.K8S_POD_FAILED,
         "message": "Sandbox test-sandbox-123 failed: Operation failed",
     }
-    client.get_core_v1_api.assert_not_called()
+    if mismatch in ("missing", "denied"):
+        client.get_core_v1_api.assert_not_called()
+    else:
+        events = client.get_core_v1_api.return_value.list_namespaced_event
+        events.assert_called_once()
+        assert events.call_args.kwargs["namespace"] == "test-namespace"
+        assert events.call_args.kwargs["field_selector"] == (
+            "involvedObject.name=test-sandbox-123,involvedObject.uid=abc-123,type=Warning"
+        )
     startup.workload_provider.delete_workload.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_current_pod_without_details_skips_workload_events(startup, create_sandbox_request):
+    old = _failed_pod()
+    old.metadata.deletion_timestamp = "2026-01-01T00:00:00Z"
+    current = _failed_pod()
+    current.metadata.name = "sbx-pod-1"
+    current.metadata.uid = "current-uid"
+    current.status = None
+    startup.k8s_client.list_pods.return_value = [old, current]
+    events = startup.k8s_client.get_core_v1_api.return_value.list_namespaced_event
+    events.return_value = SimpleNamespace(items=[])
+
+    with pytest.raises(HTTPException) as error:
+        await startup.create_sandbox(create_sandbox_request)
+
+    assert cast(dict[str, str], error.value.detail)["message"] == (
+        "Sandbox test-sandbox-123 failed: Operation failed"
+    )
+    events.assert_called_once()
+    assert events.call_args.kwargs["field_selector"] == (
+        "involvedObject.name=sbx-pod-1,involvedObject.uid=current-uid,type=Warning"
+    )
 
 
 @pytest.mark.asyncio

@@ -536,9 +536,7 @@ class K8sStartupDiagnosticsMixin:
                     parts.append("no pod found for sandbox")
                 if pull_reason := _image_pull_reason(workload):
                     parts.append(f"workload {name}: {pull_reason}")
-                events = self._warning_events_for(namespace, name, uid, deadline)
-                if events:
-                    parts.append(f"workload {name}: " + "; ".join(events))
+            has_eligible_pod = False
             for pod in pods[:_STARTUP_DETAIL_MAX_PODS]:
                 md = pod.metadata
                 if (
@@ -551,12 +549,17 @@ class K8sStartupDiagnosticsMixin:
                     )
                 ):
                     continue
+                has_eligible_pod = True
                 details = _pod_status_details(pod)
                 details.extend(self._warning_events_for(namespace, md.name, md.uid, deadline))
                 if details:
                     parts.append(f"pod {md.name}: " + "; ".join(map(_clip, details)))
                 elif include_empty:
                     parts.append(f"pod {md.name}: no failure reason reported")
+            if not has_eligible_pod:
+                events = self._warning_events_for(namespace, name, uid, deadline)
+                if events:
+                    parts.append(f"workload {name}: " + "; ".join(events))
             return _clip(" | ".join(parts), _STARTUP_DETAIL_MAX_CHARS)
         finally:
             _STARTUP_READ_SLOTS.release()
