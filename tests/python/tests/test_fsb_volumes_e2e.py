@@ -208,9 +208,11 @@ def _sandbox_node_and_fastlet(sandbox_id: str) -> tuple[str, str]:
         return "", ""
     doc = json.loads(proc.stdout)
     status = doc.get("status") or {}
+    placement = status.get("placement") or {}
     runtime = status.get("runtime") or {}
     assigned_pod = (
-        status.get("assignedPod")
+        placement.get("fastletName")
+        or status.get("assignedPod")
         or runtime.get("fastletName")
         or (doc.get("metadata") or {}).get("annotations", {}).get("fast-sandbox.io/assigned-pod")
         or ""
@@ -852,6 +854,11 @@ PY""",
         )
         snapshot_id = ""
         try:
+            await _wait_until(
+                lambda: _state_is(manager, source.id, "Running"),
+                timedelta(minutes=5),
+                "source sandbox Running",
+            )
             await _run_ok(
                 source,
                 "echo rootfs-snap-ok > /tmp/rootfs-marker.txt && "
@@ -919,12 +926,31 @@ PY""",
                     cold,
                     """python3 - <<'PY'
 import os
+assert os.path.exists("/run/fsb-boot-mounts.ready"), "missing /run/fsb-boot-mounts.ready"
 vol_dev = os.stat("/srv/app").st_dev
 root_dev = os.stat("/").st_dev
 assert vol_dev != root_dev, f"/srv/app shares st_dev with / ({vol_dev})"
-cwd_dev = os.stat(os.getcwd()).st_dev
-assert os.getcwd() == "/srv/app", f"unexpected cwd={os.getcwd()!r}"
-assert cwd_dev == vol_dev, f"cwd st_dev ({cwd_dev}) != mounted /srv/app st_dev ({vol_dev})"
+
+# Verify the baked workload process launched after fsb.vol_init=1 (cd /srv/app && tail -f /dev/null)
+# holds its cwd on the mounted volume's st_dev rather than the covered rootfs directory.
+matched = []
+for pid in os.listdir("/proc"):
+    if not pid.isdigit():
+        continue
+    try:
+        cmdline = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+        cwd_link = os.readlink(f"/proc/{pid}/cwd")
+        cwd_dev = os.stat(f"/proc/{pid}/cwd").st_dev
+    except OSError:
+        continue
+    if cwd_link == "/srv/app" and b"tail" in (cmdline[0] if cmdline else b""):
+        matched.append((pid, cwd_dev))
+
+assert matched, "no baked workload process found with cwd=/srv/app"
+for pid, cwd_dev in matched:
+    assert cwd_dev == vol_dev, (
+        f"workload pid {pid} cwd st_dev ({cwd_dev}) != mounted /srv/app st_dev ({vol_dev})"
+    )
 print("workdir-barrier-ok")
 PY""",
                 )
@@ -1147,27 +1173,32 @@ PY""",
         )
         await _kill_and_wait_gone(manager, sbx.id)
 
-        with pytest.raises(SandboxApiException) as exc_info:
-            await Sandbox.create_from_template(
-                PRIMARY_PCI_TEMPLATE_ID,
-                timeout=timedelta(minutes=15),
-                ready_timeout=WARM_READY_TIMEOUT,
-                connection_config=connection_config,
-                volumes=[
-                    Volume(
-                        name="cap",
-                        pvc=PVC(
-                            claim_name=claim,
-                            storage_class="fsb-blk",
-                            storage="2Gi",
-                            create_if_not_exists=False,
-                        ),
-                        mount_path="/mnt/cap",
-                    )
-                ],
-                metadata={"origin": "fsb-volumes-e2e-cap-mismatch"},
-            )
-        _assert_api_error(exc_info.value, status_code=400, code="VOLUME::CAPACITY_MISMATCH")
+        unexpected: Sandbox | None = None
+        try:
+            with pytest.raises(SandboxApiException) as exc_info:
+                unexpected = await Sandbox.create_from_template(
+                    PRIMARY_PCI_TEMPLATE_ID,
+                    timeout=timedelta(minutes=15),
+                    ready_timeout=WARM_READY_TIMEOUT,
+                    connection_config=connection_config,
+                    volumes=[
+                        Volume(
+                            name="cap",
+                            pvc=PVC(
+                                claim_name=claim,
+                                storage_class="fsb-blk",
+                                storage="2Gi",
+                                create_if_not_exists=True,
+                            ),
+                            mount_path="/mnt/cap",
+                        )
+                    ],
+                    metadata={"origin": "fsb-volumes-e2e-cap-mismatch"},
+                )
+            _assert_api_error(exc_info.value, status_code=400, code="VOLUME::CAPACITY_MISMATCH")
+        finally:
+            if unexpected is not None:
+                await _kill_and_wait_gone(manager, unexpected.id)
 
     @pytest.mark.timeout(900)
     async def test_10_inotify_filesystem_watch_on_volume(
@@ -1469,10 +1500,10 @@ PY""",
         finally:
             await _kill_and_wait_gone(manager, victim.id, wait_timeout=timedelta(minutes=4))
 
-        # Wait for the pool's Fastlet pods to return Ready before validating recovery.
+        # Wait for a live Ready Fastlet pod (excluding the crashed one) before validating recovery.
         if VOLUME_POOL_NAME:
             await _wait_until(
-                lambda: _pool_has_ready_fastlet(VOLUME_POOL_NAME),
+                lambda: _pool_has_ready_fastlet(VOLUME_POOL_NAME, exclude_pod=fastlet_pod),
                 timedelta(minutes=4),
                 f"SandboxPool {VOLUME_POOL_NAME} has Ready fastlet",
             )
@@ -1564,7 +1595,7 @@ async def _sandbox_absent(manager: SandboxManager, sandbox_id: str) -> bool:
         return exc.status_code == 404
 
 
-def _pool_has_ready_fastlet(pool_name: str) -> bool:
+def _pool_has_ready_fastlet(pool_name: str, *, exclude_pod: str = "") -> bool:
     proc = _kubectl(
         "-n",
         VOLUME_KUBE_NS,
@@ -1580,7 +1611,10 @@ def _pool_has_ready_fastlet(pool_name: str) -> bool:
         return False
     items = json.loads(proc.stdout).get("items") or []
     for pod in items:
-        if pod.get("metadata", {}).get("deletionTimestamp"):
+        meta = pod.get("metadata") or {}
+        if meta.get("deletionTimestamp"):
+            continue
+        if exclude_pod and meta.get("name") == exclude_pod:
             continue
         for cond in (pod.get("status") or {}).get("conditions") or []:
             if cond.get("type") == "Ready" and cond.get("status") == "True":
