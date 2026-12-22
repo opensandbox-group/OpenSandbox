@@ -16,14 +16,20 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.config import get_settings
 from app.deps import get_session_payload, require_tenant_session
+from app.image_catalog import actor_label
 from app.lifecycle import LifecycleClient
-from app.query_params import forwarded_query_params
 from app.routes.proxy_utils import passthrough_json
-from app.routes.session_keys import tenant_api_key
+from app.routes.session_keys import tenant_api_key, tenant_namespace_for_session
+from app.snapshot_records import (
+    SnapshotRecordError,
+    catalog_image_for_ready_snapshot,
+    enrich_snapshot_response,
+    forget_snapshot_if_deleted,
+)
 
 router = APIRouter(prefix="/snapshots", tags=["snapshots"])
 
@@ -39,9 +45,12 @@ async def list_snapshots(
         tenant_api_key(payload),
         "GET",
         "/snapshots",
-        params=forwarded_query_params(request),
+        params=dict(request.query_params),
     )
-    return await passthrough_json(resp)
+    data = await passthrough_json(resp)
+    if isinstance(data, dict):
+        return enrich_snapshot_response(data, namespace=tenant_namespace_for_session(payload))
+    return data
 
 
 @router.get("/{snapshot_id}")
@@ -52,7 +61,32 @@ async def get_snapshot(
     require_tenant_session(payload)
     client = LifecycleClient(get_settings())
     resp = await client.request(tenant_api_key(payload), "GET", f"/snapshots/{snapshot_id}")
-    return await passthrough_json(resp)
+    data = await passthrough_json(resp)
+    if isinstance(data, dict):
+        return enrich_snapshot_response(data, namespace=tenant_namespace_for_session(payload))
+    return data
+
+
+@router.post("/{snapshot_id}/catalog-image")
+async def snapshot_catalog_image(
+    snapshot_id: str,
+    payload: dict = Depends(get_session_payload),
+) -> Any:
+    require_tenant_session(payload)
+    client = LifecycleClient(get_settings())
+    resp = await client.request(tenant_api_key(payload), "GET", f"/snapshots/{snapshot_id}")
+    data = await passthrough_json(resp)
+    if not isinstance(data, dict):
+        return data
+    enriched = enrich_snapshot_response(data, namespace=tenant_namespace_for_session(payload))
+    try:
+        return catalog_image_for_ready_snapshot(
+            enriched,
+            actor=actor_label(payload),
+            maintainer=str(payload.get("tenant") or ""),
+        )
+    except SnapshotRecordError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
 
 
 @router.delete("/{snapshot_id}")
@@ -63,4 +97,6 @@ async def delete_snapshot(
     require_tenant_session(payload)
     client = LifecycleClient(get_settings())
     resp = await client.request(tenant_api_key(payload), "DELETE", f"/snapshots/{snapshot_id}")
-    return await passthrough_json(resp)
+    data = await passthrough_json(resp)
+    forget_snapshot_if_deleted(snapshot_id, data)
+    return data
