@@ -35,7 +35,10 @@ const (
 	commandOutputSweepInterval = time.Hour
 )
 
-var legacyCommandOutputPattern = regexp.MustCompile(`^[0-9a-f]{32}\.(stdout|stderr|output)$`)
+var (
+	commandFilePattern         = regexp.MustCompile(`^[0-9a-f]{32}\.(stdout|stderr|output|cmd)$`)
+	legacyCommandOutputPattern = regexp.MustCompile(`^[0-9a-f]{32}\.(stdout|stderr|output)$`)
+)
 
 // newCommandID assigns correlation once, before all callbacks and goroutines.
 // Allocation does not emit init or commit response headers.
@@ -199,7 +202,7 @@ func (c *Controller) protectedCommandOutputPaths() map[string]struct{} {
 		if !ok {
 			return true
 		}
-		for _, path := range []string{kernel.stdoutPath, kernel.stderrPath} {
+		for _, path := range []string{kernel.stdoutPath, kernel.stderrPath, kernel.scriptPath} {
 			if path != "" {
 				protected[path] = struct{}{}
 			}
@@ -246,7 +249,7 @@ func (c *Controller) cleanupOrphanedCommandOutputs(now time.Time) {
 	if err := ensurePrivateCommandOutputDir(c.commandOutputDir()); err != nil {
 		log.Warn("command output: skip private cleanup: %v", err)
 	} else {
-		cleanupStaleCommandOutputFiles(c.commandOutputDir(), cutoff, legacyCommandOutputPattern.MatchString, protected)
+		cleanupStaleCommandOutputFiles(c.commandOutputDir(), cutoff, commandFilePattern.MatchString, protected)
 	}
 	cleanupStaleCommandOutputFiles(os.TempDir(), cutoff, legacyCommandOutputPattern.MatchString, nil)
 }

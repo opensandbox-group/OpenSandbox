@@ -86,6 +86,7 @@ type commandKernel struct {
 	pid          int
 	stdoutPath   string
 	stderrPath   string
+	scriptPath   string // Windows batch file of a multi-line command
 	startedAt    time.Time
 	finishedAt   *time.Time
 	exitCode     *int
