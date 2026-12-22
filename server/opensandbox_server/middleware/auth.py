@@ -31,7 +31,6 @@ from typing import Callable, Optional
 from fastapi import Request, Response, status
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.routing import get_route_path
 
 from opensandbox_server.config import AppConfig, get_config
 from opensandbox_server.services.egress_signing import is_valid_kid
@@ -102,11 +101,24 @@ class AuthMiddleware(BaseHTTPMiddleware):
         return False, ""
 
     @staticmethod
+    def _route_relative_path(request: Request) -> str:
+        """Return the router-relative ASGI path with any mounted root_path prefix stripped."""
+        path = str(request.scope.get("path") or "")
+        root_path = str(request.scope.get("root_path") or "").rstrip("/")
+        if not root_path or not path.startswith(root_path):
+            return path
+        if path == root_path:
+            return ""
+        if path[len(root_path)] == "/":
+            return path[len(root_path) :]
+        return path
+
+    @staticmethod
     def _is_admin_denied_data_plane_request(request: Request) -> tuple[bool, str]:
         """Check both the router-relative path (respecting ASGI root_path) and full URL path."""
         candidates = (
-            get_route_path(request.scope),
-            request.scope.get("path", ""),
+            AuthMiddleware._route_relative_path(request),
+            str(request.scope.get("path") or ""),
             request.url.path,
         )
         for candidate in candidates:

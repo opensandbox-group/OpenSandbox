@@ -1170,3 +1170,106 @@ def test_fsb_admin_fallback_skips_forbidden_default_namespace(monkeypatch):
 
     assert listed == ["fsb-a1"]
     assert fetched["metadata"]["namespace"] == "ns-a"
+
+
+def test_k8s_admin_get_sandbox_and_diagnostics_skip_forbidden_default_namespace():
+    from fastapi import HTTPException
+
+    from opensandbox_server.tenants.context import reset_resolved_sandbox_ns
+
+    service = KubernetesSandboxService.__new__(KubernetesSandboxService)
+    service.namespace = "default-ns"
+    service._cluster_lookup_forbidden_monotonic = None
+    provider = MagicMock()
+    provider.list_tenants.return_value = [
+        TenantEntry(name="team-a", namespace="ns-a", api_keys=("ka",)),
+    ]
+    service._tenant_provider = provider
+
+    workload_a1 = {
+        "metadata": {
+            "name": "sbx-a1",
+            "uid": "uid-a1",
+            "namespace": "ns-a",
+            "labels": {
+                SANDBOX_ID_LABEL: "sbx-a1",
+                SANDBOX_TENANT_LABEL: "team-a",
+            },
+            "creationTimestamp": "2026-12-22T00:00:00Z",
+        },
+        "spec": {},
+        "status": {},
+    }
+
+    def fake_get_workload(sandbox_id: str, namespace: str):
+        if namespace == "default-ns":
+            raise ApiException(status=403)
+        if namespace == "ns-a" and sandbox_id == "sbx-a1":
+            return workload_a1
+        return None
+
+    wp = MagicMock()
+    wp.get_workload.side_effect = fake_get_workload
+    wp.list_workloads_all_namespaces.side_effect = ApiException(status=403)
+    wp.get_status.return_value = {
+        "state": "Running",
+        "reason": "READY",
+        "message": "ok",
+        "last_transition_at": datetime(2026, 12, 22, tzinfo=timezone.utc),
+    }
+    wp.get_expiration.return_value = None
+    wp.get_allocated_pod_names.return_value = []
+    service.workload_provider = wp
+
+    pod_a1 = MagicMock()
+    pod_a1.metadata.name = "pod-sbx-a1"
+    pod_a1.metadata.namespace = "ns-a"
+    k8s_client = MagicMock()
+    k8s_client.list_pods.side_effect = lambda namespace, label_selector: (
+        [pod_a1] if namespace == "ns-a" else []
+    )
+    service.k8s_client = k8s_client
+
+    reset_resolved_sandbox_ns()
+    set_current_tenant(None)
+    set_admin_context(True)
+    try:
+        sbx = service.get_sandbox("sbx-a1")
+        assert sbx.id == "sbx-a1"
+
+        reset_resolved_sandbox_ns()
+        diag_ctx = service.get_sandbox_diagnostic_context("sbx-a1")
+        assert diag_ctx.backend_identifiers["namespace"] == "ns-a"
+
+        reset_resolved_sandbox_ns()
+        pod = service._find_pod_for_sandbox("sbx-a1")
+        assert pod.metadata.namespace == "ns-a"
+
+        # Nonexistent sandbox returns 404 instead of falling back to forbidden default-ns -> 500
+        reset_resolved_sandbox_ns()
+        with pytest.raises(HTTPException) as not_found_exc:
+            service.get_sandbox("sbx-missing")
+        assert not_found_exc.value.status_code == 404
+
+        reset_resolved_sandbox_ns()
+        with pytest.raises(HTTPException) as diag_not_found_exc:
+            service.get_sandbox_diagnostic_context("sbx-missing")
+        assert diag_not_found_exc.value.status_code == 404
+
+        # Non-403/404 API errors on default-ns still surface as 500
+        wp.get_workload.side_effect = ApiException(status=500)
+        reset_resolved_sandbox_ns()
+        with pytest.raises(HTTPException) as server_err_exc:
+            service.get_sandbox("sbx-a1")
+        assert server_err_exc.value.status_code == 500
+    finally:
+        set_admin_context(False)
+        reset_resolved_sandbox_ns()
+
+    # Non-admin lookup keeps existing behavior and propagates default-ns 403
+    wp.get_workload.side_effect = fake_get_workload
+    set_current_tenant(None)
+    set_admin_context(False)
+    with pytest.raises(HTTPException) as non_admin_exc:
+        service.get_sandbox("sbx-a1")
+    assert non_admin_exc.value.status_code == 500

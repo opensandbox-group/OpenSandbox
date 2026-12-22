@@ -358,11 +358,28 @@ class KubernetesSandboxService(
         """Try to locate a sandbox across all known namespaces.
 
         Used as fallback when ContextVar has no tenant context (background
-        renew workers, proxy path). Returns the namespace or None.
+        renew workers, proxy path, read-only admin lookups). Returns the
+        namespace or None.
         """
-        workload = self.workload_provider.get_workload(
-            sandbox_id=sandbox_id, namespace=self.namespace
-        )
+        try:
+            workload = self.workload_provider.get_workload(
+                sandbox_id=sandbox_id, namespace=self.namespace
+            )
+        except ApiException as exc:
+            if (
+                is_admin_context()
+                and self._tenant_provider is not None
+                and exc.status in (403, 404)
+            ):
+                logger.warning(
+                    "Skipping default namespace '%s' during admin sandbox lookup for '%s' (HTTP %s)",
+                    self.namespace,
+                    sandbox_id,
+                    exc.status,
+                )
+                workload = None
+            else:
+                raise
         if workload:
             return self.namespace
 
@@ -478,6 +495,8 @@ class KubernetesSandboxService(
         if found:
             remember_resolved_sandbox_ns(sandbox_id, found)
             return found
+        if is_admin_context() and self._tenant_provider is not None:
+            raise _build_sandbox_not_found_error(sandbox_id)
         return self.namespace
 
     async def _wait_for_sandbox_ready(
