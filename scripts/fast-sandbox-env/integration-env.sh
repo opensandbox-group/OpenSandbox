@@ -5830,8 +5830,8 @@ volume_store_nfs4_negative_case() { # <role> <node> <label> <vers> <extra_opts> 
 	pod="$(kubectl -n "$NS" get pods -l component=firecracker-runtime \
 		--field-selector "spec.nodeName=$node" -o jsonpath='{.items[0].metadata.name}')"
 	wait_for "firecracker-agent degraded log ($expected_reason) on $node" 90 bash -c \
-		"kubectl -n '$NS' logs '$pod' -c firecracker-agent 2>/dev/null | grep -Fq 'reason=$expected_reason'"
-	logs="$(kubectl -n "$NS" logs "$pod" -c firecracker-agent 2>/dev/null | grep -F 'volume store readiness check degraded' | tail -n 3 || true)"
+		"kubectl -n '$NS' exec '$pod' -c firecracker-agent -- sh -c 'cat /var/log/fast-sandbox/* 2>/dev/null' | grep -Fq 'reason=$expected_reason'"
+	logs="$(kubectl -n "$NS" exec "$pod" -c firecracker-agent -- sh -c 'cat /var/log/fast-sandbox/* 2>/dev/null' | grep -F 'volume store readiness check degraded' | tail -n 3 || true)"
 	log "nfs4 negative admission ($label) agent log: $logs"
 	wait_for "node $node withdraws $VOLUME_STORE_READY_LABEL" 30 bash -c \
 		"! kubectl get node '$node' -o json 2>/dev/null | jq -e --arg vs '$VOLUME_STORE_READY_LABEL' '(.metadata.labels[\$vs] == \"true\")' >/dev/null"
