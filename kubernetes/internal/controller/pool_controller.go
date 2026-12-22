@@ -1329,10 +1329,14 @@ func (r *PoolReconciler) applySchedule(ctx context.Context, spec *allocSpec, all
 	}
 	idlePods := make([]string, 0)
 	unlisted := sets.KeySet(latestAllocation)
+	evictHandler := eviction.NewEvictionHandler(ctx, r.Client, pool)
 	for _, pod := range pods {
 		unlisted.Delete(pod.Name)
 		if _, ok := latestAllocation[pod.Name]; !ok {
 			idlePods = append(idlePods, pod.Name)
+			if evictHandler.NeedsEviction(pod) {
+				recyclePending = true
+			}
 		}
 	}
 	// A missed delete or recovery from sandbox annotations can leave old

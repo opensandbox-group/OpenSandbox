@@ -33,6 +33,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/eviction"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/strategy"
 	snapshotcontract "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/snapshot"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
@@ -107,6 +108,7 @@ func sourcePodTemplateForPause(pod *corev1.Pod) *corev1.PodTemplateSpec {
 	delete(labels, labelPoolRevision)
 	delete(labels, labelBatchSandboxNameKey)
 	delete(labels, labelBatchSandboxPodIndexKey)
+	delete(labels, eviction.LabelEvict)
 
 	spec := *pod.Spec.DeepCopy()
 	spec.NodeName = ""
@@ -550,6 +552,9 @@ func (r *BatchSandboxReconciler) completePause(ctx context.Context, bs *sandboxv
 			return fmt.Errorf("no allocated pods found for pooled BatchSandbox %s/%s", bs.Namespace, bs.Name)
 		}
 		pooledTemplate = sourcePodTemplateForPause(pods[0])
+		if err := r.markPoolPodsForEviction(ctx, pods); err != nil {
+			return err
+		}
 		if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 			latest := &sandboxv1alpha1.BatchSandbox{}
 			if err := r.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: bs.Name}, latest); err != nil {
@@ -559,9 +564,7 @@ func (r *BatchSandboxReconciler) completePause(ctx context.Context, bs *sandboxv
 			latest.Spec.Template = pooledTemplate.DeepCopy()
 			latest.Spec.PoolRef = ""
 			controllerutil.RemoveFinalizer(latest, finalizerPoolAllocation)
-			if latest.Annotations != nil {
-				delete(latest.Annotations, annoAllocReleaseKey)
-			}
+			clearPoolAllocationAnnotations(latest.Annotations)
 			return r.Patch(ctx, latest, patch)
 		}); err != nil {
 			return err
@@ -569,9 +572,7 @@ func (r *BatchSandboxReconciler) completePause(ctx context.Context, bs *sandboxv
 		bs.Spec.Template = pooledTemplate.DeepCopy()
 		bs.Spec.PoolRef = ""
 		controllerutil.RemoveFinalizer(bs, finalizerPoolAllocation)
-		if bs.Annotations != nil {
-			delete(bs.Annotations, annoAllocReleaseKey)
-		}
+		clearPoolAllocationAnnotations(bs.Annotations)
 		log.Info("Detached pooled BatchSandbox after pause", "sourcePod", pods[0].Name)
 	}
 
@@ -708,6 +709,7 @@ func (r *BatchSandboxReconciler) continueResume(ctx context.Context, bs *sandbox
 		if latest.Spec.PoolRef != "" {
 			latest.Spec.PoolRef = ""
 			controllerutil.RemoveFinalizer(latest, finalizerPoolAllocation)
+			clearPoolAllocationAnnotations(latest.Annotations)
 		}
 
 		if err := r.Patch(ctx, latest, patch); err != nil {
@@ -939,6 +941,46 @@ func (r *BatchSandboxReconciler) findPodForSandbox(ctx context.Context, bs *sand
 		return nil, fmt.Errorf("no pods found for BatchSandbox %s/%s", bs.Namespace, bs.Name)
 	}
 	return pods[0], nil
+}
+
+// markPoolPodsForEviction labels detached pool Pods for eviction before clearing
+// poolRef so a controller restart cannot return dirty/frozen Pods to the pool.
+func (r *BatchSandboxReconciler) markPoolPodsForEviction(ctx context.Context, pods []*corev1.Pod) error {
+	for _, pod := range pods {
+		if pod == nil || !pod.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+			latest := &corev1.Pod{}
+			if err := r.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}, latest); err != nil {
+				return client.IgnoreNotFound(err)
+			}
+			if !latest.DeletionTimestamp.IsZero() {
+				return nil
+			}
+			if _, ok := latest.Labels[eviction.LabelEvict]; ok {
+				return nil
+			}
+			patch := client.MergeFrom(latest.DeepCopy())
+			if latest.Labels == nil {
+				latest.Labels = make(map[string]string)
+			}
+			latest.Labels[eviction.LabelEvict] = "true"
+			return r.Patch(ctx, latest, patch)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func clearPoolAllocationAnnotations(annotations map[string]string) {
+	if annotations == nil {
+		return
+	}
+	delete(annotations, annoAllocStatusKey)
+	delete(annotations, annoAllocReleaseKey)
+	delete(annotations, annoAllocReleasedKey)
 }
 
 func (r *BatchSandboxReconciler) setCondition(
