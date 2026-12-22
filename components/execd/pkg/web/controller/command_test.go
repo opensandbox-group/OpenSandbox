@@ -181,6 +181,7 @@ func TestSanitizeRequestID(t *testing.T) {
 
 type listCommandsRunner struct {
 	codeExecutionRunner
+	called   bool
 	after    *runtime.CommandListPosition
 	limit    int
 	commands []runtime.CommandStatus
@@ -188,6 +189,7 @@ type listCommandsRunner struct {
 }
 
 func (r *listCommandsRunner) ListRunningCommands(after *runtime.CommandListPosition, limit int) ([]runtime.CommandStatus, bool) {
+	r.called = true
 	r.after = after
 	r.limit = limit
 	return r.commands, r.hasMore
@@ -275,7 +277,7 @@ func TestListCommands_RejectsInvalidQuery(t *testing.T) {
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 			require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
 			require.Equal(t, message, resp.Message)
-			require.Zero(t, runner.limit, "runner must not be called for invalid input")
+			require.False(t, runner.called, "runner must not be called for invalid input")
 		})
 	}
 }
