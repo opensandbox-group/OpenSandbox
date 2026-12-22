@@ -805,6 +805,32 @@ func buildResourceAwarePoolCRWithPullSecrets(prof *profile.BenchmarkProfile, res
 			},
 		}
 	}
+	if pool.RuntimeInitEnabled {
+		handlers, _ := spec["actionHandlers"].([]any)
+		handlers = append(handlers, map[string]any{
+			"name":  "runtime-init",
+			"hooks": []any{"sandbox.data-plane-ready"},
+			"exec": map[string]any{
+				"timeoutSeconds": int64(15),
+				"maxRetries":     int64(10),
+				"command": []any{
+					"/usr/bin/curl",
+					"-sS",
+					"--fail-with-body",
+					"--max-time",
+					"10",
+					"-X",
+					"POST",
+					"-H",
+					"Content-Type: application/json",
+					"--data-binary",
+					"@-",
+					"http://{{.Attachment.Network.IP}}:44772/internal/init",
+				},
+			},
+		})
+		spec["actionHandlers"] = handlers
+	}
 
 	fastletTemplateSpec := map[string]any{
 		"containers": containers,

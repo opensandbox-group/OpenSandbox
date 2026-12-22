@@ -71,6 +71,7 @@ func NewDefaultRegistryWithHooks(hooks BenchHooks) *Registry {
 	reg.MustRegister(NewSoftMemoryReclaimSuite(lifecycleOpts...))
 	reg.MustRegister(NewMixedWorkloadSuite(lifecycleOpts...))
 	reg.MustRegister(NewMixedOOMIsolationSuite(lifecycleOpts...))
+	reg.MustRegister(NewRuntimeInitOverheadSuite(lifecycleOpts...))
 
 	return reg
 }

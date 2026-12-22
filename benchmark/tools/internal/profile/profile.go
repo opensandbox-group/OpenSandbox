@@ -158,6 +158,7 @@ type FastSandboxPoolSpec struct {
 	NetworkCIDR           string                  `yaml:"networkCIDR,omitempty" json:"networkCIDR,omitempty"`
 	ImagePullSecrets      []string                `yaml:"imagePullSecrets,omitempty" json:"imagePullSecrets,omitempty"`
 	SoftMemoryReclaim     bool                    `yaml:"softMemoryReclaim,omitempty" json:"softMemoryReclaim,omitempty"`
+	RuntimeInitEnabled    bool                    `yaml:"runtimeInitEnabled,omitempty" json:"runtimeInitEnabled,omitempty"`
 }
 
 type OvercommitRatioSpec struct {
@@ -191,7 +192,25 @@ type SuitesSpec struct {
 	SoftMemoryReclaim   *SoftMemoryReclaimSuiteSpec   `yaml:"softMemoryReclaim,omitempty" json:"softMemoryReclaim,omitempty"`
 	MixedWorkload       *MixedWorkloadSuiteSpec       `yaml:"mixedWorkload,omitempty" json:"mixedWorkload,omitempty"`
 	MixedOOMIsolation   *MixedWorkloadSuiteSpec       `yaml:"mixedOomIsolation,omitempty" json:"mixedOomIsolation,omitempty"`
+	RuntimeInitOverhead *RuntimeInitOverheadSuiteSpec `yaml:"runtimeInitOverhead,omitempty" json:"runtimeInitOverhead,omitempty"`
 	Custom              map[string]map[string]any     `yaml:"custom,omitempty" json:"custom,omitempty"`
+}
+
+// RuntimeInitOverheadSuiteSpec configures the opt-in runtime-init-overhead A/B suite.
+type RuntimeInitOverheadSuiteSpec struct {
+	SerialCount          int      `yaml:"serialCount,omitempty" json:"serialCount,omitempty"`
+	EnvCount             int      `yaml:"envCount,omitempty" json:"envCount,omitempty"`
+	EnvValBytes          int      `yaml:"envValBytes,omitempty" json:"envValBytes,omitempty"`
+	LargeEnvCount        int      `yaml:"largeEnvCount,omitempty" json:"largeEnvCount,omitempty"`
+	LargeEnvValBytes     int      `yaml:"largeEnvValBytes,omitempty" json:"largeEnvValBytes,omitempty"`
+	BurstConcurrencies   []int    `yaml:"burstConcurrencies,omitempty" json:"burstConcurrencies,omitempty"`
+	ChurnRPS             float64  `yaml:"churnRps,omitempty" json:"churnRps,omitempty"`
+	ChurnDurationSeconds int      `yaml:"churnDurationSeconds,omitempty" json:"churnDurationSeconds,omitempty"`
+	PauseResumeCount     int      `yaml:"pauseResumeCount,omitempty" json:"pauseResumeCount,omitempty"`
+	SnapshotCount        int      `yaml:"snapshotCount,omitempty" json:"snapshotCount,omitempty"`
+	ReadinessPollMs      int      `yaml:"readinessPollMs,omitempty" json:"readinessPollMs,omitempty"`
+	CooldownSeconds      int      `yaml:"cooldownSeconds,omitempty" json:"cooldownSeconds,omitempty"`
+	TraceSamplerArg      *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
 }
 
 type ScheduleBurstSuiteSpec struct {
@@ -1261,6 +1280,10 @@ func (p *BenchmarkProfile) EffectiveSamplerArg(suiteName string) float64 {
 	case "mixed-oom-isolation":
 		if p.Suites.MixedOOMIsolation != nil && p.Suites.MixedOOMIsolation.TraceSamplerArg != nil {
 			return *p.Suites.MixedOOMIsolation.TraceSamplerArg
+		}
+	case "runtime-init-overhead":
+		if p.Suites.RuntimeInitOverhead != nil && p.Suites.RuntimeInitOverhead.TraceSamplerArg != nil {
+			return *p.Suites.RuntimeInitOverhead.TraceSamplerArg
 		}
 	}
 	return p.Environment.Tracing.DefaultSamplerArg

@@ -634,6 +634,7 @@ type CreateOptions struct {
 	TimeoutSeconds        int
 	ResourceLimits        opensandbox.ResourceLimits
 	Metadata              map[string]string
+	Env                   map[string]string
 	Extensions            map[string]string
 	NetworkPolicy         *opensandbox.NetworkPolicy
 	CredentialProxy       *opensandbox.CredentialProxyConfig
@@ -840,6 +841,7 @@ func (c *BenchClient) CreateSandbox(ctx context.Context, opts CreateOptions) (*C
 
 	req := opensandbox.CreateSandboxRequest{
 		Timeout:         &timeoutSec,
+		Env:             opts.Env,
 		Metadata:        opts.Metadata,
 		Extensions:      opts.Extensions,
 		NetworkPolicy:   opts.NetworkPolicy,
