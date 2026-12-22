@@ -2547,6 +2547,24 @@ class TestDeleteSandboxPvcInventory:
 
         assert k8s_service.k8s_client.delete_pvc.call_count == 2
 
+    @pytest.mark.parametrize(
+        ("status", "waits"),
+        [(408, [0.5, 1.0]), (429, [0.5, 1.0]), (500, [0.5, 1.0]), (400, [])],
+    )
+    def test_only_transient_errors_are_retried(self, k8s_service, monkeypatch, status, waits):
+        slept = []
+        monkeypatch.setattr(kubernetes_service_module.time, "sleep", slept.append)
+        k8s_service.k8s_client.get_pvc.side_effect = ApiException(status=status)
+
+        with patch.object(kubernetes_service_module.logger, "info") as log_info:
+            self._delete(k8s_service, '[{"name":"a","uid":"uid-a"}]')
+
+        assert slept == waits
+        messages = [call.args[0] for call in log_info.call_args_list]
+        assert [message for message in messages if "retrying" in message] == [
+            f"Failed to read managed PVC 'a' (HTTP {status}), retrying in {wait}s" for wait in waits
+        ]
+
     def test_persistent_read_errors_stop_after_bounded_retries(self, k8s_service, monkeypatch):
         monkeypatch.setattr(kubernetes_service_module, "_PVC_CLEANUP_RETRY_DELAYS_SECONDS", (0, 0))
         k8s_service.k8s_client.get_pvc.side_effect = ApiException(status=503)
@@ -3459,24 +3477,14 @@ class TestCreateSandboxPvcInventory:
     async def test_rollback_retries_transient_pvc_errors(self, k8s_service, monkeypatch):
         monkeypatch.setattr(kubernetes_service_module, "_PVC_CLEANUP_RETRY_DELAYS_SECONDS", (0, 0))
         client = k8s_service.k8s_client
-        created = {}
 
         def create_pvc(_namespace, body):
-            created["pvc"] = _managed_pvc(
-                "auto-data", "uid-auto", body.metadata.labels[SANDBOX_ID_LABEL]
-            )
-            return created["pvc"]
-
-        reads = iter([None, ApiException(status=503), ApiException(status=429)])
-
-        def get_pvc(_namespace, _name):
-            result = next(reads, created.get("pvc"))
-            if isinstance(result, ApiException):
-                raise result
-            return result
+            pvc = _managed_pvc("auto-data", "uid-auto", body.metadata.labels[SANDBOX_ID_LABEL])
+            client.get_pvc.side_effect = [ApiException(status=503), ApiException(status=429), pvc]
+            return pvc
 
         client.create_pvc.side_effect = create_pvc
-        client.get_pvc.side_effect = get_pvc
+        client.get_pvc.side_effect = [None]
         client.delete_pvc.side_effect = [ApiException(status=503), True]
         k8s_service.workload_provider.create_workload.side_effect = ValueError("preflight")
 
