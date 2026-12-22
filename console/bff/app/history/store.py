@@ -796,13 +796,19 @@ def upsert_from_sandbox(
 
     with _pool.connection() as conn:
         existing_cr: dict[str, Any] | None = None
+        prev_row: dict[str, Any] | None = None
         if create_request is None:
             prev = conn.execute(
-                "SELECT create_request FROM sandbox_lifecycle_history WHERE sandbox_id = %s",
+                """
+                SELECT create_request, cpu_limit, memory_limit, cpu_cores, memory_gi, source
+                FROM sandbox_lifecycle_history WHERE sandbox_id = %s
+                """,
                 (sandbox_id,),
             ).fetchone()
-            if prev and prev.get("create_request") is not None:
-                raw = prev["create_request"]
+            if prev:
+                prev_row = dict(prev)
+            if prev_row and prev_row.get("create_request") is not None:
+                raw = prev_row["create_request"]
                 if isinstance(raw, str):
                     try:
                         existing_cr = json.loads(raw)
@@ -812,14 +818,25 @@ def upsert_from_sandbox(
                     existing_cr = raw
 
         merged_create_request = create_request if create_request is not None else existing_cr
+        explicit_from_sandbox = explicit_resource_limits(enriched, None)
         explicit = explicit_resource_limits(enriched, merged_create_request)
-        if explicit:
+        preserve_server_limits = (
+            not explicit_from_sandbox
+            and explicit is not None
+            and prev_row is not None
+            and str(prev_row.get("source") or "") == "server-lifecycle"
+            and prev_row.get("cpu_limit") is not None
+        )
+        if explicit and not preserve_server_limits:
             cpu_limit, memory_limit, cpu_cores, memory_gi = limits_to_numbers(explicit)
         else:
             cpu_limit = memory_limit = None
             cpu_cores = memory_gi = None
-        labels = _coerce_metadata(enriched.get("metadata"))
-        metadata_json = json.dumps(labels) if labels else None
+        if "metadata" in enriched:
+            labels = _coerce_metadata(enriched.get("metadata"))
+            metadata_json = json.dumps(labels)
+        else:
+            metadata_json = None
 
         conn.execute(
             """
@@ -1097,9 +1114,9 @@ def mark_deleted(
             """
             + _WALL_CLOCK_FREEZE_SQL
             + """
-            WHERE sandbox_id = %s
+            WHERE sandbox_id = %s AND tenant_name = %s
             """,
-            (now, now, now, now, sandbox_id),
+            (now, now, now, now, sandbox_id, tenant_name),
         )
 
 

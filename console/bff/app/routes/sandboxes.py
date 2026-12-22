@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.config import get_settings
 from app.deps import get_session_payload, require_tenant_session
@@ -27,6 +27,7 @@ from app.query_params import forwarded_query_params, parse_archive_max_bytes
 from app.history import tasks as history_tasks
 from app.routes.proxy_utils import passthrough_json
 from app.routes.session_keys import tenant_api_key, tenant_namespace_for_session
+from app.snapshot_records import SnapshotRecordError, remember_created_snapshot, split_snapshot_create_body
 
 router = APIRouter(prefix="/sandboxes", tags=["sandboxes"])
 
@@ -101,12 +102,13 @@ async def delete_sandbox(
         except Exception:
             final_sandbox = None
     resp = await client.request(api_key, "DELETE", f"/sandboxes/{sandbox_id}")
-    history_tasks.schedule_mark_deleted(
-        sandbox_id,
-        tenant=str(payload.get("tenant") or ""),
-        namespace=str(payload.get("namespace") or ""),
-        final_sandbox=final_sandbox if isinstance(final_sandbox, dict) else None,
-    )
+    if resp.status_code < 400:
+        history_tasks.schedule_mark_deleted(
+            sandbox_id,
+            tenant=str(payload.get("tenant") or ""),
+            namespace=str(payload.get("namespace") or ""),
+            final_sandbox=final_sandbox if isinstance(final_sandbox, dict) else None,
+        )
     return await passthrough_json(resp)
 
 
@@ -169,14 +171,30 @@ async def create_snapshot(
     payload: dict = Depends(get_session_payload),
 ) -> Any:
     require_tenant_session(payload)
+    try:
+        upstream_body, description = split_snapshot_create_body(body)
+    except SnapshotRecordError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
     client = LifecycleClient(get_settings())
     resp = await client.request(
         tenant_api_key(payload),
         "POST",
         f"/sandboxes/{sandbox_id}/snapshots",
-        json_body=body or {},
+        json_body=upstream_body,
     )
-    return await passthrough_json(resp)
+    data = await passthrough_json(resp)
+    if isinstance(data, dict):
+        return remember_created_snapshot(
+            data,
+            tenant_name=str(payload.get("tenant") or ""),
+            namespace=tenant_namespace_for_session(payload),
+            sandbox_id=sandbox_id,
+            description=description,
+        )
+    return data
 
 
 @router.get("/{sandbox_id}/logs/archive")

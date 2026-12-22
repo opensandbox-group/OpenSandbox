@@ -33,11 +33,17 @@ _PAGE_SIZE = 200
 async def _live_sandboxes_for_tenant(
     settings: Settings,
     tenant: TenantRecord,
-) -> list[dict[str, Any]] | None:
-    """Paginated Lifecycle list for one tenant; None if upstream failed."""
+) -> tuple[list[dict[str, Any]] | None, bool]:
+    """Paginated Lifecycle list for one tenant.
+
+    Returns ``(items, scan_complete)``. ``items`` is ``None`` when upstream failed.
+  When the page cap is hit while more pages remain, ``scan_complete`` is false and
+    callers must not treat missing IDs as terminated.
+    """
     client = LifecycleClient(settings)
     items: list[dict[str, Any]] = []
     page = 1
+    scan_complete = True
     while page <= _MAX_PAGES:
         resp = await client.request(
             tenant.api_key,
@@ -51,13 +57,13 @@ async def _live_sandboxes_for_tenant(
                 tenant.name,
                 resp.status_code,
             )
-            return None
+            return None, True
         try:
             data = resp.json()
         except Exception:
-            return None
+            return None, True
         if not isinstance(data, dict):
-            return None
+            return None, True
         for item in data.get("items") or []:
             if isinstance(item, dict) and item.get("id"):
                 items.append(item)
@@ -65,13 +71,23 @@ async def _live_sandboxes_for_tenant(
         if not pagination.get("hasNextPage"):
             break
         page += 1
-    return items
+    else:
+        if pagination.get("hasNextPage"):
+            scan_complete = False
+            logger.warning(
+                "history reconcile truncated live scan for tenant %s after %s pages",
+                tenant.name,
+                _MAX_PAGES,
+            )
+    return items, scan_complete
 
 
 def _sync_tenant_history(
     settings: Settings,
     tenant: TenantRecord,
     live_items: list[dict[str, Any]],
+    *,
+    scan_complete: bool,
 ) -> None:
     store.claim_blank_tenant_rows(
         settings,
@@ -92,11 +108,12 @@ def _sync_tenant_history(
             sandbox=enriched,
             source="lifecycle-reconcile",
         )
-    store.mark_missing_as_terminated(
-        settings,
-        tenant_name=tenant.name,
-        live_sandbox_ids=live_ids,
-    )
+    if scan_complete:
+        store.mark_missing_as_terminated(
+            settings,
+            tenant_name=tenant.name,
+            live_sandbox_ids=live_ids,
+        )
 
 
 async def poll_forever(settings: Settings) -> None:
@@ -126,10 +143,16 @@ async def sync_with_lifecycle(
         return
 
     async def _one(tenant: TenantRecord) -> None:
-        live_items = await _live_sandboxes_for_tenant(settings, tenant)
+        live_items, scan_complete = await _live_sandboxes_for_tenant(settings, tenant)
         if live_items is None:
             return
-        await asyncio.to_thread(_sync_tenant_history, settings, tenant, live_items)
+        await asyncio.to_thread(
+            _sync_tenant_history,
+            settings,
+            tenant,
+            live_items,
+            scan_complete=scan_complete,
+        )
 
     await asyncio.gather(*[_one(t) for t in tenants])
 

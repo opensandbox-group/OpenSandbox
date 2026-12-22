@@ -14,7 +14,7 @@
 
 import { Alert, Button, Form, Input, Modal, Select, Space, Table, Tooltip, Typography, message } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 
 import { AdminTenantSelect, ALL_TENANTS } from '../components/AdminTenantSelect';
@@ -52,6 +52,10 @@ export function SnapshotsPage() {
   const { user } = useAuth();
   const [loading, setLoading] = useState(false);
   const [items, setItems] = useState<Snapshot[]>([]);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  const [total, setTotal] = useState(0);
+  const requestSeq = useRef(0);
   const [unavailable, setUnavailable] = useState(false);
   const [tenantErrors, setTenantErrors] = useState<
     { tenant: string; code: string; message: string }[]
@@ -92,47 +96,40 @@ export function SnapshotsPage() {
     }
   };
 
-  const load = async () => {
-    if (user?.role === 'admin') {
-      setLoading(true);
-      setUnavailable(false);
-      try {
-        const data = await adminApi.listSnapshots(selectedTenant);
-        setItems(data.items ?? []);
-        setTenantErrors(data.pagination?.tenantErrors ?? []);
-      } catch (e) {
-        if (e instanceof ApiError && (e.status === 403 || e.status === 501)) {
-          setUnavailable(true);
-          setItems([]);
-        } else {
-          message.error(e instanceof Error ? e.message : '加载失败');
-        }
-      } finally {
-        setLoading(false);
-      }
-      return;
-    }
-
+  const load = useCallback(async () => {
+    const seq = ++requestSeq.current;
     setLoading(true);
     setUnavailable(false);
     try {
-      const data = await snapshotApi.list();
+      const data =
+        user?.role === 'admin'
+          ? await adminApi.listSnapshots(selectedTenant, { page, pageSize })
+          : await snapshotApi.list({ page: String(page), pageSize: String(pageSize) });
+      if (seq !== requestSeq.current) return;
       setItems(data.items ?? []);
+      setTotal(data.pagination?.totalItems ?? data.items?.length ?? 0);
+      setTenantErrors(data.pagination?.tenantErrors ?? []);
     } catch (e) {
+      if (seq !== requestSeq.current) return;
       if (e instanceof ApiError && (e.status === 403 || e.status === 501)) {
         setUnavailable(true);
         setItems([]);
+        setTotal(0);
       } else {
-        message.error(e instanceof Error ? e.message : 'Failed to load');
+        message.error(e instanceof Error ? e.message : '加载失败');
       }
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current) setLoading(false);
     }
-  };
+  }, [page, pageSize, selectedTenant, user?.role]);
 
   useEffect(() => {
     void load();
-  }, [user?.role, selectedTenant]);
+  }, [load]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [selectedTenant, user?.role]);
 
   useEffect(() => {
     const pending = items.some(
@@ -160,11 +157,12 @@ export function SnapshotsPage() {
         try {
           const row = items.find((item) => item.id === id);
           if (user?.role === 'admin') {
-            if (!row?.tenant) {
+            const tenant = row?.tenant || selectedTenant;
+            if (!tenant) {
               message.error('这条快照没有租户，无法删除');
               return;
             }
-            await adminApi.deleteSnapshot(id, row.tenant);
+            await adminApi.deleteSnapshot(id, tenant);
           } else {
             await snapshotApi.remove(id);
           }
@@ -368,7 +366,16 @@ export function SnapshotsPage() {
         loading={loading}
         columns={columns}
         dataSource={items}
-        pagination={false}
+        pagination={{
+          current: page,
+          pageSize,
+          total,
+          showSizeChanger: true,
+          onChange: (nextPage, nextPageSize) => {
+            setPage(nextPage);
+            setPageSize(nextPageSize);
+          },
+        }}
         scroll={{ x: 'max-content' }}
       />
       <ImagePreheatDialog
