@@ -861,7 +861,7 @@ PY""",
             )
             await _run_ok(
                 source,
-                "echo rootfs-snap-ok > /tmp/rootfs-marker.txt && "
+                "echo rootfs-snap-ok > /var/tmp/rootfs-marker.txt && "
                 "echo vol-snap-excluded > /mnt/srcdata/excluded.txt && sync",
             )
 
@@ -910,7 +910,9 @@ PY""",
             )
             try:
                 assert await cold.is_healthy()
-                assert (await _run_ok(cold, "cat /tmp/rootfs-marker.txt")).strip() == "rootfs-snap-ok"
+                assert (
+                    await _run_ok(cold, "cat /var/tmp/rootfs-marker.txt")
+                ).strip() == "rootfs-snap-ok"
                 cmdline = await _run_ok(cold, "cat /proc/cmdline")
                 assert "fsb.vol_init=1" in cmdline, f"missing fsb.vol_init=1 in {cmdline!r}"
                 assert (
