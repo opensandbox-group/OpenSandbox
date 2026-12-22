@@ -778,6 +778,20 @@ func TestSandboxSnapshotHandlePending_UsesSourcePodContainersWhenTemplateMissing
 }
 
 func TestFindPodForSandboxRequiresCurrentDedicatedPodOwner(t *testing.T) {
+	env := &envtest.Environment{
+		CRDDirectoryPaths: []string{filepath.Join("..", "..", "config", "crd", "bases")},
+	}
+	cfg, err := env.Start()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, env.Stop()) }()
+
+	scheme := k8sruntime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, batchv1.AddToScheme(scheme))
+	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
+	client, err := client.New(cfg, client.Options{Scheme: scheme})
+	require.NoError(t, err)
+
 	bs := &sandboxv1alpha1.BatchSandbox{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "same-name",
@@ -799,6 +813,7 @@ func TestFindPodForSandboxRequiresCurrentDedicatedPodOwner(t *testing.T) {
 				Controller: &oldController,
 			}},
 		},
+		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "test"}}},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
 	currentPod := &corev1.Pod{
@@ -814,11 +829,24 @@ func TestFindPodForSandboxRequiresCurrentDedicatedPodOwner(t *testing.T) {
 				Controller: &oldController,
 			}},
 		},
+		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "test"}}},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
 
-	r := newTestSnapshotReconciler(bs, oldPod, currentPod)
+	require.NoError(t, client.Create(context.Background(), bs))
+	oldPod.OwnerReferences[0].Name = bs.Name
+	require.NoError(t, client.Create(context.Background(), oldPod))
+	r := &SandboxSnapshotReconciler{Client: client, APIReader: client, Scheme: scheme}
 	found, err := r.findPodForSandbox(context.Background(), bs, bs.Namespace)
+	require.NoError(t, err)
+	assert.Nil(t, found, "a Pod owned by the previous same-name BatchSandbox must be rejected")
+
+	currentPod.OwnerReferences[0].Name = bs.Name
+	currentPod.OwnerReferences[0].UID = bs.UID
+	require.NoError(t, client.Create(context.Background(), currentPod))
+	currentPod.Status.Phase = corev1.PodRunning
+	require.NoError(t, client.Status().Update(context.Background(), currentPod))
+	found, err = r.findPodForSandbox(context.Background(), bs, bs.Namespace)
 	require.NoError(t, err)
 	require.NotNil(t, found)
 	assert.Equal(t, currentPod.Name, found.Name)
