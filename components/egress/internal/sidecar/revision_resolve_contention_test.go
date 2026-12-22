@@ -1,0 +1,487 @@
+// Copyright 2026 The OpenSandbox Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sidecar
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
+	"github.com/alibaba/opensandbox/egress/pkg/mitm/mitmproxy"
+	"github.com/alibaba/opensandbox/egress/pkg/mitm/passthrough"
+	"github.com/alibaba/opensandbox/egress/pkg/mitm/revision"
+	"github.com/alibaba/opensandbox/egress/pkg/policy"
+	"github.com/stretchr/testify/require"
+)
+
+type barrierRevisionTransport struct {
+	mu             sync.Mutex
+	active         *revision.Identity
+	prepareEnter   chan struct{}
+	prepareRelease chan struct{}
+	commitEnter    chan struct{}
+	commitRelease  chan struct{}
+}
+
+func (t *barrierRevisionTransport) Prepare(ctx context.Context, id revision.Identity, _ []byte) (revision.Identity, error) {
+	t.mu.Lock()
+	enter := t.prepareEnter
+	release := t.prepareRelease
+	t.prepareEnter = nil
+	t.prepareRelease = nil
+	t.mu.Unlock()
+	if enter != nil {
+		close(enter)
+	}
+	if release != nil {
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return revision.Identity{}, ctx.Err()
+		}
+	}
+	return id, nil
+}
+
+func (t *barrierRevisionTransport) Commit(ctx context.Context, id revision.Identity) (revision.Identity, error) {
+	t.mu.Lock()
+	enter := t.commitEnter
+	release := t.commitRelease
+	t.commitEnter = nil
+	t.commitRelease = nil
+	t.mu.Unlock()
+	if enter != nil {
+		close(enter)
+	}
+	if release != nil {
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return revision.Identity{}, ctx.Err()
+		}
+	}
+	t.mu.Lock()
+	cp := id
+	t.active = &cp
+	t.mu.Unlock()
+	return id, nil
+}
+
+func (t *barrierRevisionTransport) Abort(_ context.Context, id revision.Identity) (revision.Identity, error) {
+	return id, nil
+}
+
+func (t *barrierRevisionTransport) Readback(_ context.Context) (*revision.Identity, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.active == nil {
+		return nil, nil
+	}
+	cp := *t.active
+	return &cp, nil
+}
+
+type coordinatorBackedTestSession struct {
+	fakeRevisionProcessSession
+	coord *revision.Coordinator
+}
+
+func (s *coordinatorBackedTestSession) Coordinator() (*revision.Coordinator, error) {
+	return s.coord, nil
+}
+
+func (s *coordinatorBackedTestSession) Update(ctx context.Context, snapshot credentialvault.ActiveSnapshot, epoch int64) (revision.Identity, error) {
+	s.updateCalls++
+	payload, err := credentialvault.MarshalDecisionSnapshot(snapshot, epoch)
+	if err != nil {
+		return revision.Identity{}, err
+	}
+	return s.coord.Apply(ctx, snapshot.Revision, epoch, payload)
+}
+
+func (s *coordinatorBackedTestSession) ReconcileUpdate(ctx context.Context, id revision.Identity) (bool, error) {
+	s.reconcileUpdateCalls++
+	confirmed, err := s.coord.Reconcile(ctx)
+	if err != nil {
+		return false, err
+	}
+	return confirmed != nil && *confirmed == id, nil
+}
+
+func contentionTestFixture(t *testing.T, resolverDelay time.Duration) (*policyServer, *mitmTransparent, *barrierRevisionTransport, *revision.Coordinator, *fakeResolverServer) {
+	t.Helper()
+	t.Setenv(constants.EnvMitmproxyTransparent, "true")
+	t.Setenv(constants.EnvSandboxID, "sidecar-sandbox")
+	gate := mitmproxy.NewHealthGate()
+	gate.SetReady(true)
+	s := &policyServer{
+		proxy: &stubProxy{updated: &policy.NetworkPolicy{
+			DefaultAction: policy.ActionDeny,
+			Egress:        []policy.EgressRule{{Action: policy.ActionAllow, Target: "api.example.com"}},
+		}},
+		mitmGate:        gate,
+		credentialVault: credentialvault.NewLiveStore(gate, func() bool { return true }, passthrough.Config{}),
+	}
+	s.credentialVault.SetResolverConfig(credentialvault.ResolverConfig{TimeoutConfigured: true})
+	require.NoError(t, s.initRevisionRecoveryLocked(effectivePolicyInputs{user: s.proxy.CurrentPolicy()}))
+
+	transport := &barrierRevisionTransport{}
+	coord, err := revision.New("control-a", "subject-a", transport, 1<<20)
+	require.NoError(t, err)
+	session := &coordinatorBackedTestSession{
+		fakeRevisionProcessSession: fakeRevisionProcessSession{config: validFakeRevisionIPCConfig()},
+		coord:                      coord,
+	}
+	m := &mitmTransparent{
+		running:         &mitmproxy.Running{},
+		revisionSession: session,
+		currentGen:      7,
+		revisionOwner:   &revisionLaunchOwner{stop: func(*mitmproxy.Running) {}},
+	}
+	s.setRevisionMitm(m)
+
+	resolver := startFakeResolverServer(t, resolverDelay)
+	var body credentialvault.CreateRequest
+	require.NoError(t, json.Unmarshal([]byte(exchangeVaultBody(resolver.endpoint())), &body))
+	_, err = s.mutateRevisionVault(mutationContext(t), m, func(store *credentialvault.Store, pol *policy.NetworkPolicy) (*credentialvault.MutationCandidate, error) {
+		cand, pErr := store.PrepareCreate(body, pol)
+		require.NoError(t, pErr)
+		return cand, nil
+	})
+	require.NoError(t, err)
+	return s, m, transport, coord, resolver
+}
+
+func admissionRequest(t *testing.T, id revision.Identity) *http.Request {
+	t.Helper()
+	raw, err := json.Marshal(credentialvault.ResolveAdmission{Revision: id})
+	require.NoError(t, err)
+	req := exchangeResolveRequest(testIP)
+	req.URL.RawQuery = "admission=" + url.QueryEscape(string(raw))
+	return req
+}
+
+func TestResolveVaultAccessContentionDuringMutationPrepareAndCommit(t *testing.T) {
+	const holdDuration = 250 * time.Millisecond
+
+	for _, phase := range []string{"held_at_prepare", "held_at_commit"} {
+		t.Run(phase, func(t *testing.T) {
+			s, m, transport, coord, _ := contentionTestFixture(t, 0)
+			confirmed, err := coord.Confirmed()
+			require.NoError(t, err)
+			require.NotNil(t, confirmed)
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			transport.mu.Lock()
+			if phase == "held_at_prepare" {
+				transport.prepareEnter = entered
+				transport.prepareRelease = release
+			} else {
+				transport.commitEnter = entered
+				transport.commitRelease = release
+			}
+			transport.mu.Unlock()
+
+			mutDone := make(chan error, 1)
+			go func() {
+				_, mErr := s.mutateRevisionVault(mutationContext(t), m, func(store *credentialvault.Store, pol *policy.NetworkPolicy) (*credentialvault.MutationCandidate, error) {
+					return store.PrepareDelete()
+				})
+				mutDone <- mErr
+			}()
+
+			<-entered
+			time.AfterFunc(holdDuration, func() { close(release) })
+
+			req := admissionRequest(t, *confirmed)
+			start := time.Now()
+			_, accessErr := s.resolveVaultAccess(req)
+			elapsed := time.Since(start)
+
+			t.Logf("[%s] resolveVaultAccess elapsed=%s accessErr=%v", phase, elapsed, accessErr)
+			require.Less(t, elapsed, 50*time.Millisecond, "resolveVaultAccess must not block on %s", phase)
+			require.Nil(t, accessErr)
+
+			require.NoError(t, <-mutDone)
+
+			// Once mutation commits V2, stale V1 admission must be rejected with 409 immediately.
+			_, staleErr := s.resolveVaultAccess(req)
+			require.NotNil(t, staleErr)
+			require.Equal(t, http.StatusConflict, staleErr.Status)
+		})
+	}
+}
+
+func TestResolveHandlerContentionAtRecheck(t *testing.T) {
+	const holdDuration = 250 * time.Millisecond
+
+	s, m, transport, coord, _ := contentionTestFixture(t, 0)
+	confirmed, err := coord.Confirmed()
+	require.NoError(t, err)
+	require.NotNil(t, confirmed)
+
+	// Override resolver with barrier so we can pause between capture and recheck.
+	resolverEntered := make(chan struct{})
+	resolverRelease := make(chan struct{})
+	resolver := startFakeResolverServerWithWait(t, func(ctx context.Context, _ string) {
+		close(resolverEntered)
+		select {
+		case <-resolverRelease:
+		case <-ctx.Done():
+		}
+	})
+	// Delete and recreate with barrier-controlled resolver.
+	_, err = s.mutateRevisionVault(mutationContext(t), m, func(store *credentialvault.Store, pol *policy.NetworkPolicy) (*credentialvault.MutationCandidate, error) {
+		return store.PrepareDelete()
+	})
+	require.NoError(t, err)
+	var body credentialvault.CreateRequest
+	require.NoError(t, json.Unmarshal([]byte(exchangeVaultBody(resolver.endpoint())), &body))
+	_, err = s.mutateRevisionVault(mutationContext(t), m, func(store *credentialvault.Store, pol *policy.NetworkPolicy) (*credentialvault.MutationCandidate, error) {
+		return store.PrepareCreate(body, pol)
+	})
+	require.NoError(t, err)
+	confirmed, err = coord.Confirmed()
+	require.NoError(t, err)
+
+	handler := credentialvault.NewResolveHandler(s.resolveVaultAccess)
+	req := admissionRequest(t, *confirmed)
+	rec := httptest.NewRecorder()
+	serveDone := make(chan struct{})
+	go func() {
+		handler.ServeHTTP(rec, req)
+		close(serveDone)
+	}()
+
+	<-resolverEntered
+
+	prepEntered := make(chan struct{})
+	prepRelease := make(chan struct{})
+	transport.mu.Lock()
+	transport.prepareEnter = prepEntered
+	transport.prepareRelease = prepRelease
+	transport.mu.Unlock()
+
+	mutDone := make(chan error, 1)
+	go func() {
+		_, mErr := s.mutateRevisionVault(mutationContext(t), m, func(store *credentialvault.Store, pol *policy.NetworkPolicy) (*credentialvault.MutationCandidate, error) {
+			return store.PrepareDelete()
+		})
+		mutDone <- mErr
+	}()
+
+	<-prepEntered
+	recheckStart := time.Now()
+	close(resolverRelease)
+	<-serveDone
+	recheckElapsed := time.Since(recheckStart)
+
+	t.Logf("[recheck_in_flight] total_after_resolver=%s status=%d", recheckElapsed, rec.Code)
+	require.Less(t, recheckElapsed, 50*time.Millisecond)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	close(prepRelease)
+	require.NoError(t, <-mutDone)
+}
+
+func TestResolveHandlerRecheckRejectsAfterMutationCommit(t *testing.T) {
+	s, m, _, coord, _ := contentionTestFixture(t, 0)
+
+	resolverEntered := make(chan struct{})
+	resolverRelease := make(chan struct{})
+	resolver := startFakeResolverServerWithWait(t, func(ctx context.Context, _ string) {
+		close(resolverEntered)
+		select {
+		case <-resolverRelease:
+		case <-ctx.Done():
+		}
+	})
+	_, err := s.mutateRevisionVault(mutationContext(t), m, func(store *credentialvault.Store, pol *policy.NetworkPolicy) (*credentialvault.MutationCandidate, error) {
+		return store.PrepareDelete()
+	})
+	require.NoError(t, err)
+	var body credentialvault.CreateRequest
+	require.NoError(t, json.Unmarshal([]byte(exchangeVaultBody(resolver.endpoint())), &body))
+	_, err = s.mutateRevisionVault(mutationContext(t), m, func(store *credentialvault.Store, pol *policy.NetworkPolicy) (*credentialvault.MutationCandidate, error) {
+		return store.PrepareCreate(body, pol)
+	})
+	require.NoError(t, err)
+	confirmed, err := coord.Confirmed()
+	require.NoError(t, err)
+
+	handler := credentialvault.NewResolveHandler(s.resolveVaultAccess)
+	req := admissionRequest(t, *confirmed)
+	rec := httptest.NewRecorder()
+	serveDone := make(chan struct{})
+	go func() {
+		handler.ServeHTTP(rec, req)
+		close(serveDone)
+	}()
+
+	<-resolverEntered
+	_, err = s.mutateRevisionVault(mutationContext(t), m, func(store *credentialvault.Store, pol *policy.NetworkPolicy) (*credentialvault.MutationCandidate, error) {
+		return store.PrepareDelete()
+	})
+	require.NoError(t, err)
+	close(resolverRelease)
+	<-serveDone
+
+	require.Equal(t, http.StatusConflict, rec.Code)
+}
+
+func TestResolveHandlerDoesNotStallBehindMutation(t *testing.T) {
+	const resolverBudget = 50 * time.Millisecond
+
+	t.Setenv(constants.EnvCredentialResolverTimeout, resolverBudget.String())
+	s, m, transport, coord, _ := contentionTestFixture(t, 0)
+	confirmed, err := coord.Confirmed()
+	require.NoError(t, err)
+	require.NotNil(t, confirmed)
+
+	prepEntered := make(chan struct{})
+	prepRelease := make(chan struct{})
+	transport.mu.Lock()
+	transport.prepareEnter = prepEntered
+	transport.prepareRelease = prepRelease
+	transport.mu.Unlock()
+
+	mutDone := make(chan error, 1)
+	go func() {
+		_, mErr := s.mutateRevisionVault(mutationContext(t), m, func(store *credentialvault.Store, pol *policy.NetworkPolicy) (*credentialvault.MutationCandidate, error) {
+			return store.PrepareDelete()
+		})
+		mutDone <- mErr
+	}()
+
+	<-prepEntered
+	defer func() {
+		close(prepRelease)
+		require.NoError(t, <-mutDone)
+	}()
+
+	handler := credentialvault.NewResolveHandler(s.resolveVaultAccess)
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	req := admissionRequest(t, *confirmed).WithContext(ctx)
+	rec := httptest.NewRecorder()
+
+	start := time.Now()
+	handler.ServeHTTP(rec, req)
+	elapsed := time.Since(start)
+
+	t.Logf("[no_stall] elapsed=%s resolver_budget=%s req_ctx_err=%v status=%d", elapsed, resolverBudget, ctx.Err(), rec.Code)
+	require.Less(t, elapsed, resolverBudget)
+	require.NoError(t, ctx.Err())
+	require.Equal(t, http.StatusOK, rec.Code)
+}
+
+func TestResolveVaultAccessFailClosedOnLifecycleInvalidation(t *testing.T) {
+	for _, mode := range []string{"shutdown", "exit", "recovery"} {
+		t.Run(mode, func(t *testing.T) {
+			s, m, _, coord, _ := contentionTestFixture(t, 0)
+			m.revisionOwner.server = s
+			confirmed, err := coord.Confirmed()
+			require.NoError(t, err)
+			req := admissionRequest(t, *confirmed)
+
+			_, okErr := s.resolveVaultAccess(req)
+			require.Nil(t, okErr)
+
+			switch mode {
+			case "shutdown":
+				m.claimForShutdown()
+			case "exit":
+				m.recordExit(m.currentGen)
+			case "recovery":
+				s.mu.Lock()
+				s.requireRevisionRecoveryLocked(revisionRecoveryUnknown)
+				s.mu.Unlock()
+			}
+
+			_, invErr := s.resolveVaultAccess(req)
+			require.NotNil(t, invErr)
+			require.Equal(t, http.StatusConflict, invErr.Status)
+		})
+	}
+}
+
+func TestResolveVaultAccessContentionDuringPolicyUpdate(t *testing.T) {
+	const holdDuration = 250 * time.Millisecond
+
+	s, m, transport, coord, _ := contentionTestFixture(t, 0)
+	v1, err := coord.Confirmed()
+	require.NoError(t, err)
+	require.NotNil(t, v1)
+
+	prepEntered := make(chan struct{})
+	prepRelease := make(chan struct{})
+	transport.mu.Lock()
+	transport.prepareEnter = prepEntered
+	transport.prepareRelease = prepRelease
+	transport.mu.Unlock()
+
+	nextPolicy := &policy.NetworkPolicy{
+		DefaultAction: policy.ActionDeny,
+		Egress: []policy.EgressRule{
+			{Action: policy.ActionAllow, Target: "api.example.com"},
+			{Action: policy.ActionAllow, Target: "extra.example.com"},
+		},
+	}
+
+	mutDone := make(chan error, 1)
+	go func() {
+		s.mu.Lock()
+		m.mu.Lock()
+		_, pErr := s.applyRevisionPolicyLocked(mutationContext(t), m, effectivePolicyInputs{user: nextPolicy}, false)
+		m.mu.Unlock()
+		s.mu.Unlock()
+		mutDone <- pErr
+	}()
+
+	<-prepEntered
+	time.AfterFunc(holdDuration, func() { close(prepRelease) })
+
+	reqV1 := admissionRequest(t, *v1)
+	start := time.Now()
+	_, accessErr := s.resolveVaultAccess(reqV1)
+	elapsed := time.Since(start)
+
+	t.Logf("[policy_update] resolveVaultAccess elapsed=%s accessErr=%v", elapsed, accessErr)
+	require.Less(t, elapsed, 50*time.Millisecond)
+	require.Nil(t, accessErr)
+
+	require.NoError(t, <-mutDone)
+
+	// After policy update commits, stale V1 (PolicyEpoch 0) must be rejected with 409,
+	// while the new V2 (PolicyEpoch 1) is accepted.
+	_, staleErr := s.resolveVaultAccess(reqV1)
+	require.NotNil(t, staleErr)
+	require.Equal(t, http.StatusConflict, staleErr.Status)
+
+	v2, err := coord.Confirmed()
+	require.NoError(t, err)
+	require.NotNil(t, v2)
+	require.Equal(t, int64(1), v2.PolicyEpoch)
+	_, okErr := s.resolveVaultAccess(admissionRequest(t, *v2))
+	require.Nil(t, okErr)
+}

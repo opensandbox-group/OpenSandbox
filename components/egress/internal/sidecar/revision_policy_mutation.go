@@ -184,6 +184,7 @@ func (s *policyServer) applyRevisionPolicyLocked(ctx context.Context, m *mitmTra
 		s.detachRevisionMutationLocked(m)
 		return nil, revision.ErrTransportUnavailable
 	}
+	s.publishResolveAdmissionLocked(m)
 	return base, nil
 }
 

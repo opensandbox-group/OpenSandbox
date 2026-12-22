@@ -124,11 +124,13 @@ func (s *policyServer) mutateRevisionVault(
 		}
 		return empty, err
 	}
+	s.clearResolveAdmission()
 	state, err := s.credentialVault.CommitCandidate(candidate)
 	if err != nil {
 		s.detachRevisionMutationLocked(m)
 		return empty, revision.ErrTransportUnavailable
 	}
+	s.publishResolveAdmissionLocked(m)
 	return state, nil
 }
 
@@ -190,6 +192,7 @@ func updateRevisionSnapshotLocked(ctx context.Context, session revisionProcessSe
 // and contained the failure; do not repeat quarantine in that case.
 func (s *policyServer) detachRevisionMutationLocked(m *mitmTransparent) {
 	s.mitmGate.SetReady(false)
+	s.clearResolveAdmission()
 	if s.revisionRecovery.recoveryErrorLocked() == nil {
 		s.requireRevisionRecoveryLocked(revisionRecoveryExternalEffectsUnknown)
 	}

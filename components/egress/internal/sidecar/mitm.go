@@ -82,6 +82,7 @@ func (m *mitmTransparent) claimForShutdown() (*mitmproxy.Running, revisionProces
 	m.stopping = true
 	if m.revisionOwner != nil && m.revisionOwner.server != nil {
 		m.revisionOwner.server.mitmGate.SetReady(false)
+		m.revisionOwner.server.clearResolveAdmission()
 	}
 	running, session := m.running, m.revisionSession
 	m.running = nil
@@ -138,6 +139,7 @@ func (m *mitmTransparent) closeRevisionSession(gen uint64) {
 	m.running, m.revisionSession = nil, nil
 	if server != nil {
 		server.mitmGate.SetReady(false)
+		server.clearResolveAdmission()
 	}
 	m.mu.Unlock()
 	// Keep the policy barrier until cleanup is known, excluding fresh bootstrap
@@ -166,6 +168,7 @@ func (m *mitmTransparent) recordExit(gen uint64) {
 	}
 	if m.currentGen == gen && m.revisionOwner != nil && m.revisionOwner.server != nil {
 		m.revisionOwner.server.mitmGate.SetReady(false)
+		m.revisionOwner.server.clearResolveAdmission()
 		if !m.stopping && m.running != nil && m.revisionOwner.server.quarantine != nil {
 			failedOwner = m.revisionOwner.server
 		}
