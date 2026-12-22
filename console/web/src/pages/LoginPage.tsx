@@ -19,13 +19,10 @@ import { useNavigate } from 'react-router-dom';
 
 import { authApi } from '../api/client';
 import { useAuth } from '../auth/AuthContext';
-import { LanguageSelect } from '../components/LanguageSelect';
-import { useI18n } from '../i18n';
 
 export function LoginPage() {
   const navigate = useNavigate();
   const { refresh } = useAuth();
-  const { t } = useI18n();
   const [loading, setLoading] = useState(false);
 
   const onTenant = async (values: { apiKey: string }) => {
@@ -33,10 +30,10 @@ export function LoginPage() {
     try {
       await authApi.loginTenant(values.apiKey.trim());
       await refresh();
-      message.success(t('login.tenantSuccess'));
+      message.success('Tenant login successful');
       navigate('/', { replace: true });
     } catch (e) {
-      message.error(e instanceof Error ? e.message : t('login.failed'));
+      message.error(e instanceof Error ? e.message : 'Login failed');
     } finally {
       setLoading(false);
     }
@@ -47,10 +44,10 @@ export function LoginPage() {
     try {
       await authApi.loginAdmin(values.adminToken.trim());
       await refresh();
-      message.success(t('login.adminSuccess'));
+      message.success('Admin login successful');
       navigate('/', { replace: true });
     } catch (e) {
-      message.error(e instanceof Error ? e.message : t('login.failed'));
+      message.error(e instanceof Error ? e.message : 'Login failed');
     } finally {
       setLoading(false);
     }
@@ -65,56 +62,52 @@ export function LoginPage() {
         justifyContent: 'center',
         background: '#f0f2f5',
         padding: 24,
-        position: 'relative',
       }}
     >
-      <div style={{ position: 'absolute', top: 24, right: 24 }}>
-        <LanguageSelect />
-      </div>
       <Card style={{ width: 420, maxWidth: '100%' }}>
         <Typography.Title level={3} style={{ marginTop: 0 }}>
-          {t('login.title')}
+          OpenSandbox Console
         </Typography.Title>
         <Alert
           type="info"
           showIcon
-          message={t('login.apiKeyNotice')}
+          message="The API key is sent only to the BFF. The browser does not store the Lifecycle key."
           style={{ marginBottom: 16 }}
         />
         <Tabs
           items={[
             {
               key: 'tenant',
-              label: t('login.tenantTab'),
+              label: 'Tenant User',
               children: (
                 <Form layout="vertical" onFinish={onTenant}>
                   <Form.Item
                     name="apiKey"
-                    label={t('login.tenantApiKey')}
-                    rules={[{ required: true, message: t('login.tenantApiKeyRequired') }]}
+                    label="Tenant API Key"
+                    rules={[{ required: true, message: 'Enter an API key' }]}
                   >
                     <Input.Password prefix={<UserOutlined />} placeholder="OPEN-SANDBOX-API-KEY" />
                   </Form.Item>
                   <Button type="primary" htmlType="submit" block loading={loading}>
-                    {t('login.signIn')}
+                    Sign In
                   </Button>
                 </Form>
               ),
             },
             {
               key: 'admin',
-              label: t('login.adminTab'),
+              label: 'Platform Admin',
               children: (
                 <Form layout="vertical" onFinish={onAdmin}>
                   <Form.Item
                     name="adminToken"
-                    label={t('login.adminToken')}
-                    rules={[{ required: true, message: t('login.adminTokenRequired') }]}
+                    label="BFF Admin Token"
+                    rules={[{ required: true, message: 'Enter an admin token' }]}
                   >
                     <Input.Password prefix={<LockOutlined />} />
                   </Form.Item>
                   <Button type="primary" htmlType="submit" block loading={loading}>
-                    {t('login.signIn')}
+                    Sign In
                   </Button>
                 </Form>
               ),

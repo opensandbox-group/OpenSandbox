@@ -1,0 +1,38 @@
+.label-stats-totals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.label-stats-total-card {
+  min-width: 160px;
+}
+
+.label-stats-total-card .ant-card-body {
+  padding: 12px 16px;
+}
+
+.label-stats-total-key {
+  color: rgba(0, 0, 0, 0.45);
+  font-size: 12px;
+  line-height: 20px;
+}
+
+.label-stats-total-value {
+  color: rgba(0, 0, 0, 0.88);
+  font-size: 14px;
+  line-height: 22px;
+  white-space: nowrap;
+}
+
+.label-stats-total-count {
+  margin-top: 4px;
+  font-size: 24px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  line-height: 32px;
+}
+
+.label-stats-chart {
+  height: 340px;
+}

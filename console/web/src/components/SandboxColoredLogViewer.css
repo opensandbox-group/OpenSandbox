@@ -23,3 +23,39 @@ limitations under the License.
 .sandbox-log-viewer .react-lazylog {
   max-width: 100%;
 }
+
+.sandbox-log-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.sandbox-log-toolbar .ant-input-search {
+  flex: 1 1 200px;
+  max-width: 360px;
+  min-width: 160px;
+}
+
+.sandbox-log-resize-handle {
+  height: 12px;
+  margin-top: -1px;
+  cursor: ns-resize;
+  border-radius: 0 0 6px 6px;
+  background: #2a2a2a;
+  position: relative;
+  touch-action: none;
+}
+
+.sandbox-log-resize-handle::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 5px;
+  width: 36px;
+  height: 2px;
+  margin-left: -18px;
+  border-radius: 1px;
+  background: #8c8c8c;
+}
