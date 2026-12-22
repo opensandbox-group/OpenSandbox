@@ -85,21 +85,21 @@ sequenceDiagram
     participant Server as opensandbox-server
     participant FP as FastPath / Reconciler
     participant FL as Fastlet / VMMEngine
-    participant GC as fsb-guest-control (vsock:1234, fsb-system)
+    participant GC as fsb-guest-control (vsock 1234, fsb-system)
     participant FC as Firecracker VMM + FPR
 
     Client->>Server: POST /sandboxes/{id}/pause {"optimize": true}
     Server->>FP: PauseSandbox(sandbox, optimize=true)
-    FP->>FP: lifecycle.AcceptPause -> PauseRecord.Optimize=true
+    FP->>FP: lifecycle.AcceptPause → PauseRecord.Optimize=true
     FP->>FL: CreateSnapshot(Kind=Checkpoint, Optimize=true)
-    FL->>FL: 1. beginSnapshotReclaimFence (L1 balloon -> 0), prepareDiffSnapshotParent, ensureStagingSpaceWith
+    FL->>FL: 1. beginSnapshotReclaimFence (L1 balloon → 0), prepareDiffSnapshotParent, ensureStagingSpaceWith
     FL->>FL: 2. Gate: Checkpoint & Full & live GetBalloon().FreePageReporting & VmRSS >= 256 MiB
-    FL->>GC: 3. capabilities -> check SupportedMethods contains optimize_pause
-    FL->>GC: 4. optimize_pause (per-step budgets; compactMemoryMs=0 on Diff):<br/>freeze_workloads (500ms, 5s lease) -> sync_rootfs (1000ms) -> [Phase 2: trim_rootfs] -> drop_caches (500ms) -> [Full: compact_memory (500ms)]
-    GC-->>FL: ok + MemoryBefore / MemoryAfter + StepResults + WorkloadsFrozen
-    FL->>FC: 5. Guest-guided FPR wait while workloads frozen (0ms if freed < 64 MiB; <= 3.0s hard budget)
+    FL->>GC: 3. capabilities → check SupportedMethods contains optimize_pause
+    FL->>GC: 4. optimize_pause (per-step budgets, compactMemoryMs=0 on Diff)<br/>freeze_workloads (500ms, 5s lease) → sync_rootfs (1000ms) → [Phase 2: trim_rootfs] → drop_caches (500ms) → [Full: compact_memory (500ms)] → [opt: flush_fpr]
+    GC-->>FL: ok + MemoryBefore / MemoryAfter + StepResults + WorkloadsFrozen + FPRFlushed
+    FL->>FC: 5. Guest-guided FPR wait while workloads frozen (0ms if FPRFlushed or freed < 64 MiB, <= 3.0s hard budget)
     FL->>GC: 6. defer unfreeze_workloads (guaranteed before dumpFullSnapshotWindow / on any error)
-    FL->>GC: 7. dumpFullSnapshotWindow: acquireFullDumpSlot -> quiesce_volumes(freeze, 15s)
+    FL->>GC: 7. dumpFullSnapshotWindow: acquireFullDumpSlot → quiesce_volumes(freeze, 15s)
     FL->>FC: 8. PauseVM + CreateSnapshot (existing Diff/Full format, balloon=0)
     FL-->>FP: Publishing / Paused
     FP-->>Server: 202 Accepted
