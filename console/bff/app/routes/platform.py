@@ -22,7 +22,7 @@ from app.config import Settings, get_settings
 from app.deps import get_session_payload, require_admin_session, require_tenant_session
 from app.grafana_proxy import (
     grafana_app_url,
-    grafana_proxy_allowed,
+    grafana_proxy_allowed_for_role,
     grafana_response_headers,
     rewrite_grafana_payload,
 )
@@ -118,7 +118,7 @@ async def _proxy_grafana(request: Request, path: str, payload: dict) -> Response
     headers = {k: v for k, v in request.headers.items() if k.lower() not in dropped_request_headers}
     headers.update(_auth_proxy_headers(settings, payload))
 
-    async with httpx.AsyncClient(follow_redirects=True, timeout=120.0) as client:
+    async with httpx.AsyncClient(follow_redirects=False, timeout=120.0) as client:
         upstream_resp = await client.request(
             request.method,
             target,
@@ -153,7 +153,8 @@ async def grafana_proxy(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"code": "FORBIDDEN", "message": "Valid session required for Grafana proxy"},
         )
-    if not grafana_proxy_allowed(path, request.method):
+    role_str = str(role or "")
+    if not grafana_proxy_allowed_for_role(path, request.method, role_str):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"code": "FORBIDDEN", "message": "Grafana path is not allowed"},

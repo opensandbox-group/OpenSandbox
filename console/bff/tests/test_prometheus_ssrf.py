@@ -12,13 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import socket
+from unittest import mock
+
 import pytest
 
-from app.prometheus_ssrf import validate_prometheus_base_url
+from app.prometheus_ssrf import validate_http_https_base_url, validate_prometheus_base_url
 
 
 def test_validate_prometheus_base_url_accepts_public_https():
-    assert validate_prometheus_base_url("https://prometheus.example.com/") == "https://prometheus.example.com"
+    addr_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+    with mock.patch("socket.getaddrinfo", return_value=addr_info):
+        assert validate_prometheus_base_url("https://prometheus.example.com/") == "https://prometheus.example.com"
 
 
 def test_validate_prometheus_base_url_allows_private_ip_when_internal_enabled():
@@ -41,3 +46,14 @@ def test_validate_prometheus_base_url_rejects_localhost():
 def test_validate_prometheus_base_url_rejects_file_scheme():
     with pytest.raises(ValueError, match="http or https"):
         validate_prometheus_base_url("file:///etc/passwd")
+
+
+def test_validate_http_https_base_url_rejects_credentials():
+    with pytest.raises(ValueError, match="credentials"):
+        validate_http_https_base_url("http://user:pass@grafana.example.com", field_name="baseUrl")
+
+
+def test_validate_prometheus_base_url_rejects_unresolvable_hostname():
+    with mock.patch("socket.getaddrinfo", side_effect=socket.gaierror):
+        with pytest.raises(ValueError, match="could not be resolved"):
+            validate_prometheus_base_url("http://does-not-resolve.example", allow_internal=True)

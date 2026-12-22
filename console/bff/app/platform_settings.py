@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from app.config import Settings
-from app.prometheus_ssrf import validate_prometheus_base_url
+from app.prometheus_ssrf import validate_http_https_base_url, validate_prometheus_base_url
 from app.recommendation_defaults import DEFAULT_CPU_PEAK_PROMQL, DEFAULT_CPU_PROMQL, DEFAULT_MEMORY_PROMQL
 
 logger = logging.getLogger(__name__)
@@ -249,10 +249,7 @@ def _validate_grafana_patch(body: dict[str, Any]) -> dict[str, Any]:
     if "enabled" in body:
         patch["enabled"] = bool(body["enabled"])
     if "baseUrl" in body:
-        url = str(body["baseUrl"]).strip().rstrip("/")
-        if not url:
-            raise ValueError("baseUrl must be non-empty when set")
-        patch["baseUrl"] = url
+        patch["baseUrl"] = validate_http_https_base_url(str(body["baseUrl"]), field_name="baseUrl")
     for key in (
         "dashboardSlug",
         "dashboardUid",

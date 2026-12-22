@@ -15,6 +15,7 @@
 from app.grafana_proxy import (
     grafana_app_url,
     grafana_proxy_allowed,
+    grafana_proxy_allowed_for_role,
     grafana_response_headers,
     rewrite_grafana_location,
     rewrite_grafana_payload,
@@ -61,6 +62,15 @@ def test_rejects_admin_writes_and_traversal():
     assert not grafana_proxy_allowed("api/dashboards/uid/711161a", "POST")
     assert not grafana_proxy_allowed("public/../api/admin", "GET")
     assert not grafana_proxy_allowed("login", "GET")
+
+
+def test_tenant_proxy_denies_datasource_enumeration():
+    assert not grafana_proxy_allowed_for_role("api/datasources", "GET", "tenant")
+    assert not grafana_proxy_allowed_for_role("api/datasources/uid/prometheus", "GET", "tenant")
+    assert grafana_proxy_allowed_for_role("api/datasources/uid/prometheus", "GET", "admin")
+    assert grafana_proxy_allowed_for_role("d/opensandbox-pod-node/abc", "GET", "tenant")
+    assert grafana_proxy_allowed_for_role("api/ds/query", "POST", "tenant")
+    assert not grafana_proxy_allowed_for_role("api/plugins/foo/install", "POST", "tenant")
 
 
 def test_rewrite_html_points_assets_at_console_proxy():
