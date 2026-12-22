@@ -475,6 +475,8 @@ type BenchHooks struct {
 	WaitForPoolReplenished  func(ctx context.Context) error
 	TemplateID              string
 	EgressEchoHost          string
+	DefaultCreateExtensions map[string]string
+	DefaultCreateEnv        map[string]string
 }
 
 type benchHooksContextKey struct{}
@@ -521,6 +523,9 @@ func resolveHooks(ctx context.Context, cfg suiteConfig) BenchHooks {
 	if cfg.hooks.NodeResolver != nil {
 		merged.NodeResolver = cfg.hooks.NodeResolver
 	}
+	if cfg.hooks.PublishWaiter != nil {
+		merged.PublishWaiter = cfg.hooks.PublishWaiter
+	}
 	if cfg.hooks.RolloutTrigger != nil {
 		merged.RolloutTrigger = cfg.hooks.RolloutTrigger
 	}
@@ -560,8 +565,17 @@ func resolveHooks(ctx context.Context, cfg suiteConfig) BenchHooks {
 	if cfg.hooks.WakeResumeCounter != nil {
 		merged.WakeResumeCounter = cfg.hooks.WakeResumeCounter
 	}
+	if cfg.hooks.WaitForPoolReplenished != nil {
+		merged.WaitForPoolReplenished = cfg.hooks.WaitForPoolReplenished
+	}
 	if cfg.hooks.TemplateID != "" {
 		merged.TemplateID = cfg.hooks.TemplateID
+	}
+	if len(cfg.hooks.DefaultCreateExtensions) > 0 {
+		merged.DefaultCreateExtensions = mergeStringMap(merged.DefaultCreateExtensions, cfg.hooks.DefaultCreateExtensions)
+	}
+	if len(cfg.hooks.DefaultCreateEnv) > 0 {
+		merged.DefaultCreateEnv = mergeStringMap(merged.DefaultCreateEnv, cfg.hooks.DefaultCreateEnv)
 	}
 	if cfg.hooks.EgressEchoHost != "" {
 		merged.EgressEchoHost = cfg.hooks.EgressEchoHost
@@ -634,6 +648,7 @@ type CreateOptions struct {
 	TimeoutSeconds        int
 	ResourceLimits        opensandbox.ResourceLimits
 	Metadata              map[string]string
+	Env                   map[string]string
 	Extensions            map[string]string
 	NetworkPolicy         *opensandbox.NetworkPolicy
 	CredentialProxy       *opensandbox.CredentialProxyConfig
@@ -840,6 +855,7 @@ func (c *BenchClient) CreateSandbox(ctx context.Context, opts CreateOptions) (*C
 
 	req := opensandbox.CreateSandboxRequest{
 		Timeout:         &timeoutSec,
+		Env:             opts.Env,
 		Metadata:        opts.Metadata,
 		Extensions:      opts.Extensions,
 		NetworkPolicy:   opts.NetworkPolicy,
@@ -850,8 +866,10 @@ func (c *BenchClient) CreateSandbox(ctx context.Context, opts CreateOptions) (*C
 		if len(opts.ResourceLimits) > 0 {
 			req.ResourceLimits = opts.ResourceLimits
 		}
+		applyDefaultCreateHooks(&req, c.hooks)
 	} else if opts.TemplateID != "" {
 		req.TemplateID = opts.TemplateID
+		applyDefaultCreateHooks(&req, c.hooks)
 	} else {
 		image := opts.Image
 		if image == "" {
@@ -1443,6 +1461,32 @@ func mergeDataPlaneHeaders(cfg opensandbox.ConnectionConfig, endpointHeaders map
 		}
 	}
 	return headers
+}
+
+func mergeStringMap(base, override map[string]string) map[string]string {
+	if len(base) == 0 && len(override) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(base)+len(override))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range override {
+		out[k] = v
+	}
+	return out
+}
+
+func applyDefaultCreateHooks(req *opensandbox.CreateSandboxRequest, hooks BenchHooks) {
+	if req == nil || (req.TemplateID == "" && req.SnapshotID == "") {
+		return
+	}
+	if len(hooks.DefaultCreateExtensions) > 0 {
+		req.Extensions = mergeStringMap(hooks.DefaultCreateExtensions, req.Extensions)
+	}
+	if len(hooks.DefaultCreateEnv) > 0 {
+		req.Env = mergeStringMap(hooks.DefaultCreateEnv, req.Env)
+	}
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {
