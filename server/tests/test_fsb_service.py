@@ -17,6 +17,7 @@
 
 """HTTP-to-gRPC integration tests for the fsb runtime."""
 
+import asyncio
 import base64
 import hashlib
 from concurrent import futures
@@ -1290,6 +1291,121 @@ def test_rejected_create_does_not_leave_orphaned_pending_write(persisted_fsb, mo
         },
     )
     assert resp.status_code == 400
+    assert informer._pending_writes == {}
+    assert informer.list_if_synced() is not None
+
+
+def test_failed_delete_recovers_cache_on_subsequent_live_read(persisted_fsb, monkeypatch):
+    """An uncertain/failed FastPath delete must resolve on live GET/LIST instead of pinning _DELETED."""
+    client, fake, service, sbx_a = persisted_fsb
+    k8s = service._cr_reader._client
+    api = k8s._custom_objects_api
+    monkeypatch.setattr(WorkloadInformer, "start", lambda self: None)
+
+    sbx_b = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+        },
+    ).json()["id"]
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync() is True
+
+    monkeypatch.setattr(
+        service._fastpath,
+        "delete_sandbox",
+        Mock(side_effect=FastPathUnavailable("UNAVAILABLE", "transient error")),
+    )
+
+    # Failed delete before persistence: untouched sbx_a stays cached, sbx_b and lists go live.
+    assert client.delete(f"/v1/sandboxes/{sbx_b}").status_code == 503
+    assert informer._has_synced is True
+    assert informer._invalidation_generation == 0
+    assert informer.get_if_synced(sbx_a) is not None
+    assert informer.get_if_synced(sbx_b) is None
+    assert informer.list_if_synced() is None
+
+    # One live LIST observes sbx_b still at its cached resourceVersion and clears the barrier.
+    lists_before = api.list_namespaced_custom_object.call_count
+    assert client.get("/v1/sandboxes").status_code == 200
+    assert api.list_namespaced_custom_object.call_count == lists_before + 1
+    assert informer._pending_writes == {}
+    assert informer.list_if_synced() is not None
+    assert informer.get_if_synced(sbx_b) is not None
+    # Subsequent list is served from cache.
+    assert client.get("/v1/sandboxes").status_code == 200
+    assert api.list_namespaced_custom_object.call_count == lists_before + 1
+
+    # Same recovery via a single live GET.
+    assert client.delete(f"/v1/sandboxes/{sbx_b}").status_code == 503
+    assert informer.list_if_synced() is None
+    assert client.get(f"/v1/sandboxes/{sbx_b}").status_code == 200
+    assert informer._pending_writes == {}
+    assert informer.list_if_synced() is not None
+
+
+def test_uncertain_failed_delete_that_persisted_resolves_to_deleted(persisted_fsb, monkeypatch):
+    """A timed-out delete that actually removed the CR promotes to _DELETED on live 404."""
+    client, fake, service, sbx_a = persisted_fsb
+    k8s = service._cr_reader._client
+    monkeypatch.setattr(WorkloadInformer, "start", lambda self: None)
+
+    sbx_b = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+        },
+    ).json()["id"]
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync() is True
+
+    deleted_cr = deepcopy(fake.crs[("ns-1", sbx_b)])
+
+    def delete_then_timeout(namespace, name, *, expected_uid=""):
+        fake.crs.pop((namespace, name), None)
+        fake.sandboxes.pop((namespace, name), None)
+        raise FastPathUnavailable("DEADLINE_EXCEEDED", "rpc timed out after delete")
+
+    monkeypatch.setattr(service._fastpath, "delete_sandbox", delete_then_timeout)
+
+    assert client.delete(f"/v1/sandboxes/{sbx_b}").status_code == 503
+    assert client.get(f"/v1/sandboxes/{sbx_b}").status_code == 404
+    assert informer.get_if_synced(sbx_a) is not None
+    # Still cached until WATCH DELETED arrives, so list_if_synced stays conservative.
+    assert informer.list_if_synced() is None
+
+    informer._handle_event({"type": "DELETED", "object": deleted_cr})
+    assert informer._pending_writes == {}
+    assert informer.list_if_synced() is not None
+
+
+def test_failed_create_rollback_recovers_cache_on_live_read(persisted_fsb, monkeypatch):
+    """A failed create rollback uses an external-write barrier resolvable by live reads."""
+    client, fake, service, sbx_a = persisted_fsb
+    k8s = service._cr_reader._client
+    monkeypatch.setattr(WorkloadInformer, "start", lambda self: None)
+
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync() is True
+
+    async def failing_delete_async(*_args, **_kwargs):
+        raise FastPathUnavailable("UNAVAILABLE", "rollback failed")
+
+    monkeypatch.setattr(service._fastpath, "delete_sandbox_async", failing_delete_async)
+    asyncio.run(service._rollback_create_intent("ns-1", sbx_a))
+
+    assert informer.get_if_synced(sbx_a) is None
+    assert informer.list_if_synced() is None
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
     assert informer._pending_writes == {}
     assert informer.list_if_synced() is not None
 

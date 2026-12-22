@@ -1030,32 +1030,45 @@ class FastSandboxService(SandboxService, ExtensionService):
             fut = asyncio.get_running_loop().run_in_executor(
                 None, copy_context().run, partial(self._fastpath.delete_sandbox, namespace, sandbox_id)
             )
+        delete_confirmed = False
         try:
             await await_shielded(fut)
+            delete_confirmed = True
         except FastPathNotFound:
-            pass
+            delete_confirmed = True
         except Exception as exc:
             logger.warning(
                 f"fsb create rollback failed: namespace={namespace} sandbox={sandbox_id} error={exc}"
             )
         finally:
-            self._cr_reader.track_delete(namespace, sandbox_id)
+            if delete_confirmed:
+                self._cr_reader.track_delete(namespace, sandbox_id)
+            else:
+                self._cr_reader.track_external_write(namespace, sandbox_id)
 
     def delete_sandbox(self, sandbox_id: str) -> None:
         # Runtime observations can disappear before the CR during finalization.
         # Deletion needs durable identity, not a live Fastlet Get observation.
         metadata = self._get_cr(sandbox_id)["metadata"]
         namespace = metadata["namespace"]
+        delete_confirmed = False
         try:
             self._fastpath.delete_sandbox(
                 namespace,
                 sandbox_id,
                 expected_uid=metadata["uid"],
             )
+            delete_confirmed = True
+        except FastPathNotFound as exc:
+            delete_confirmed = True
+            raise self._fastpath_http_error(exc) from exc
         except FastPathError as exc:
             raise self._fastpath_http_error(exc) from exc
         finally:
-            self._cr_reader.track_delete(namespace, sandbox_id)
+            if delete_confirmed:
+                self._cr_reader.track_delete(namespace, sandbox_id)
+            else:
+                self._cr_reader.track_external_write(namespace, sandbox_id)
 
     def pause_sandbox(self, sandbox_id: str) -> None:
         """Persist the pause intent; PAUSING -> PAUSED completes asynchronously."""
