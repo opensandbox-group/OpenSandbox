@@ -20,18 +20,20 @@ This document tracks how fork-only work on `custom-console-upstream` is split in
 
 **PR0 (shell)** — restore `I18nProvider`, `LanguageSelect`, extended nav/breadcrumb keys, `RequireAdmin` on admin routes. Feature pages may still contain legacy Chinese until their PR migrates copy.
 
-## PR sequence
+## PR sequence (official)
 
-| PR | Theme | Suggested branch name | Depends on |
-|----|--------|----------------------|------------|
-| **0** | i18n shell + `lifecycle_history` doc alignment | `feat/console-i18n-shell` | `upstream/main` |
-| **1** | History, usage, label stats, resource recommendations | `feat/console-history-analytics` | PR0 (nav keys); server `lifecycle_history` on `main` |
-| **2** | Platform settings + Grafana monitor embed | `feat/console-platform-grafana` | PR0 |
-| **3** | Image catalog, node preheat, snapshot records, image stats | `feat/console-image-catalog` | PR0 |
-| **4** | Remote sandbox image build (context storage + builder) | `feat/console-image-build` | PR0; optional after PR3 |
-| **5** | Sandbox lifecycle UX (create, list, detail, admin list, overview) | `feat/console-lifecycle-ux` | PR0; soft dependency on PR3 for create-time catalog |
+Merge **in order** on `opensandbox-group/OpenSandbox` `main` (rebase each PR onto `main` after the previous one merges).
 
-PR1–PR4 can be developed in parallel after PR0 lands on your fork; merge order above reduces product gaps (history before heavy create-flow references).
+| # | Upstream PR | Theme | Fork branch |
+|---|-------------|--------|-------------|
+| 0/5 | https://github.com/opensandbox-group/OpenSandbox/pull/4052 | PR stack plan + nav i18n keys | `feat/console-i18n-shell` |
+| 1/5 | https://github.com/opensandbox-group/OpenSandbox/pull/4053 | History, usage, label stats, recommendations | `feat/console-history-analytics` |
+| 2/5 | https://github.com/opensandbox-group/OpenSandbox/pull/4054 | Grafana + platform settings | `feat/console-extended-pr2-platform-grafana` |
+| 3/5 | https://github.com/opensandbox-group/OpenSandbox/pull/4055 | Image catalog, preheat, snapshot records | `feat/console-extended-pr3-image-catalog` |
+| 4/5 | https://github.com/opensandbox-group/OpenSandbox/pull/4056 | Remote image build | `feat/console-extended-pr4-image-build` |
+| 5/5 | https://github.com/opensandbox-group/OpenSandbox/pull/4057 | Docs, k8s examples, query hardening | `feat/console-extended-pr5-docs-and-alignment` |
+
+Local full stack: branch `custom-console-upstream` (sync from `feat/console-extended-pr5-docs-and-alignment` after each release).
 
 ## Per-PR scope (primary paths)
 

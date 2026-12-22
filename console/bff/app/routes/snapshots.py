@@ -22,6 +22,7 @@ from app.config import get_settings
 from app.deps import get_session_payload, require_tenant_session
 from app.image_catalog import actor_label
 from app.lifecycle import LifecycleClient
+from app.query_params import forwarded_query_params
 from app.routes.proxy_utils import passthrough_json
 from app.routes.session_keys import tenant_api_key, tenant_namespace_for_session
 from app.snapshot_records import (
@@ -45,7 +46,7 @@ async def list_snapshots(
         tenant_api_key(payload),
         "GET",
         "/snapshots",
-        params=dict(request.query_params),
+        params=forwarded_query_params(request),
     )
     data = await passthrough_json(resp)
     if isinstance(data, dict):
