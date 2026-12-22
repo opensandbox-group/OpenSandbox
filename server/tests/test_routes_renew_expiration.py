@@ -184,3 +184,36 @@ def test_renew_expiration_returns_409_for_manual_cleanup_sandbox(
         "code": "DOCKER::INVALID_EXPIRATION",
         "message": "Sandbox sbx-manual does not have automatic expiration enabled.",
     }
+
+
+def test_renew_expiration_records_new_deadline_in_lifecycle_history(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    from opensandbox_server.services import lifecycle_history as history_module
+
+    target = datetime.now(timezone.utc) + timedelta(hours=3)
+    written: list[tuple[str, datetime]] = []
+
+    class StubService:
+        @staticmethod
+        def renew_expiration(sandbox_id: str, request) -> RenewSandboxExpirationResponse:
+            return RenewSandboxExpirationResponse(expiresAt=target)
+
+    class Repo:
+        def update_expiration(self, sandbox_id: str, expires_at: datetime) -> None:
+            written.append((sandbox_id, expires_at))
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(history_module, "lifecycle_history_enabled", lambda: True)
+    monkeypatch.setattr(history_module, "get_lifecycle_history_repository", lambda: Repo())
+
+    response = client.post(
+        "/v1/sandboxes/sbx-001/renew-expiration",
+        headers=auth_headers,
+        json={"expiresAt": target.isoformat()},
+    )
+
+    assert response.status_code == 200
+    assert written == [("sbx-001", target)]

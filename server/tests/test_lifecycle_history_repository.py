@@ -259,3 +259,105 @@ def test_late_create_keeps_terminal_metadata(postgresql_dsn: str) -> None:
         assert row["metadata"] == {"final": "yes"}
     finally:
         repo.close()
+
+
+def test_update_expiration_moves_deadline_of_open_row(postgresql_dsn: str) -> None:
+    _truncate_history(postgresql_dsn)
+    repo = _repo(postgresql_dsn)
+    try:
+        created = datetime(2026, 4, 1, 8, 0, 0, tzinfo=timezone.utc)
+        repo.upsert_created(
+            sandbox_id="sbx-renewed",
+            tenant_name="t",
+            namespace="ns",
+            state="Running",
+            image_uri="img:1",
+            lifecycle_created_at=created,
+            expires_at=created + timedelta(hours=1),
+        )
+        renewed = created + timedelta(hours=5)
+        repo.update_expiration("sbx-renewed", renewed)
+
+        row = _fetch_row(postgresql_dsn, "sbx-renewed")
+        assert row["expires_at"] == renewed
+        assert row["tenant_name"] == "t"
+        assert row["ended_at"] is None
+    finally:
+        repo.close()
+
+
+def test_update_expiration_leaves_ended_row_alone(postgresql_dsn: str) -> None:
+    _truncate_history(postgresql_dsn)
+    repo = _repo(postgresql_dsn)
+    try:
+        created = datetime(2026, 4, 1, 8, 0, 0, tzinfo=timezone.utc)
+        deadline = created + timedelta(hours=1)
+        repo.mark_deleted(
+            "sbx-ended",
+            tenant_name="t",
+            namespace="ns",
+            final_state="Running",
+            image_uri="img:1",
+            lifecycle_created_at=created,
+            expires_at=deadline,
+        )
+        repo.update_expiration("sbx-ended", created + timedelta(hours=9))
+
+        assert _fetch_row(postgresql_dsn, "sbx-ended")["expires_at"] == deadline
+    finally:
+        repo.close()
+
+
+def test_update_expiration_before_create_lands_is_kept(postgresql_dsn: str) -> None:
+    _truncate_history(postgresql_dsn)
+    repo = _repo(postgresql_dsn)
+    try:
+        renewed = datetime(2026, 4, 1, 12, 0, 0, tzinfo=timezone.utc)
+        repo.update_expiration("sbx-early", renewed)
+
+        row = _fetch_row(postgresql_dsn, "sbx-early")
+        assert row["expires_at"] == renewed
+        assert row["ended_at"] is None
+    finally:
+        repo.close()
+
+
+def test_expiry_end_then_late_delete_keeps_first_end(postgresql_dsn: str) -> None:
+    _truncate_history(postgresql_dsn)
+    repo = _repo(postgresql_dsn)
+    try:
+        created = datetime(2026, 4, 1, 8, 0, 0, tzinfo=timezone.utc)
+        repo.upsert_created(
+            sandbox_id="sbx-twice",
+            tenant_name="t",
+            namespace="ns",
+            state="Running",
+            image_uri="img:1",
+            lifecycle_created_at=created,
+            expires_at=created + timedelta(hours=1),
+        )
+        # The TTL timer ends it without tenant context; the row keeps its tenant.
+        repo.mark_deleted(
+            "sbx-twice",
+            tenant_name="",
+            namespace="",
+            final_state="Running",
+            image_uri="img:1",
+            lifecycle_created_at=created,
+            expires_at=created + timedelta(hours=1),
+        )
+        first = _fetch_row(postgresql_dsn, "sbx-twice")
+        repo.mark_deleted(
+            "sbx-twice",
+            tenant_name="t",
+            namespace="ns",
+            final_state="Running",
+            image_uri="img:1",
+            lifecycle_created_at=created,
+            expires_at=created + timedelta(hours=1),
+        )
+        second = _fetch_row(postgresql_dsn, "sbx-twice")
+        assert first["tenant_name"] == "t"
+        assert second["ended_at"] == first["ended_at"]
+    finally:
+        repo.close()

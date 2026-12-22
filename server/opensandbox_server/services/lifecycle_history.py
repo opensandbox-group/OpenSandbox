@@ -369,6 +369,48 @@ def schedule_lifecycle_history_delete(
         )
 
 
+def schedule_lifecycle_history_renew(
+    background_tasks: BackgroundTasks,
+    sandbox_id: str,
+    expires_at: datetime,
+) -> None:
+    """After a renew through the lifecycle route (OSEP-0029 R10)."""
+    if not lifecycle_history_enabled():
+        return
+    background_tasks.add_task(
+        _record_expiration,
+        sandbox_id=sandbox_id,
+        expires_at=_ensure_utc(expires_at),
+    )
+
+
+def record_lifecycle_history_renew(sandbox_id: str, expires_at: datetime) -> None:
+    """Renewals that bypass the lifecycle route, such as renew-intent (OSEP-0029 R10)."""
+    if not lifecycle_history_enabled():
+        return
+    _record_expiration(sandbox_id=sandbox_id, expires_at=_ensure_utc(expires_at))
+
+
+def record_lifecycle_history_expired(sandbox_id: str, final_sandbox: Sandbox | None) -> None:
+    """A runtime removed the sandbox at its TTL, with no DELETE route (OSEP-0029 R10).
+
+    Runs on the runtime's own thread, so there is no tenant context: the row
+    keeps the tenant and namespace its create write recorded.
+    """
+    if not lifecycle_history_enabled():
+        return
+    _record_delete(
+        sandbox_id=sandbox_id,
+        tenant_name="",
+        namespace="",
+        final_state=final_sandbox.status.state if final_sandbox and final_sandbox.status else None,
+        image_uri=_image_uri_from_sandbox(final_sandbox),
+        lifecycle_created_at=_ensure_utc(final_sandbox.created_at) if final_sandbox else None,
+        expires_at=_ensure_utc(final_sandbox.expires_at) if final_sandbox else None,
+        metadata=_history_metadata(final_sandbox.metadata) if final_sandbox else None,
+    )
+
+
 def _provenance_snapshot(
     request: CreateSandboxRequest,
     *,
@@ -423,6 +465,18 @@ def _record_metadata(*, sandbox_id: str, metadata: dict[str, str]) -> None:
         repo.update_metadata(sandbox_id, metadata)
     except Exception:
         logger.exception(f"lifecycle history metadata update failed for sandbox {sandbox_id}")
+
+
+def _record_expiration(*, sandbox_id: str, expires_at: datetime | None) -> None:
+    if expires_at is None:
+        return
+    try:
+        repo = get_lifecycle_history_repository()
+        if repo is None:
+            return
+        repo.update_expiration(sandbox_id, expires_at)
+    except Exception:
+        logger.exception(f"lifecycle history renew update failed for sandbox {sandbox_id}")
 
 
 def _record_delete(**fields: Any) -> None:

@@ -34,6 +34,7 @@ from opensandbox_server.integrations.renew_intent.logutil import (
     RENEW_SOURCE_REDIS_QUEUE,
     renew_bundle,
 )
+from opensandbox_server.services.lifecycle_history import record_lifecycle_history_renew
 from opensandbox_server.tenants.context import reset_resolved_sandbox_ns, set_observed_namespace
 
 if TYPE_CHECKING:
@@ -146,6 +147,7 @@ class AccessRenewController:
                 span.set_status(Status(StatusCode.ERROR, str(exc)))
                 return False
 
+            record_lifecycle_history_renew(sandbox_id, result.expires_at)
             new_expires_iso = result.expires_at.isoformat()
             line, ex = renew_bundle(
                 event=RENEW_EVENT_SUCCEEDED,
