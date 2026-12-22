@@ -138,6 +138,9 @@ _POST_READY_RUNTIME_STATES = frozenset(
 _POST_PAUSE_RUNTIME_STATES = frozenset(
     ("Paused", "Publishing", "Resuming", "Stopping", "Stopped", "Failed")
 )
+_POST_RESUME_RUNTIME_STATES = frozenset(
+    ("Resuming", "Ready", "Stopping", "Stopped", "Failed", "Unavailable")
+)
 
 
 def _positive_int(value: Any) -> int:
@@ -159,6 +162,18 @@ def _confirm_cr_generation(
             return False
         generation = _positive_int(metadata.get("generation"))
         return generation >= target_gen
+
+    return _matches
+
+
+def _confirm_cr_delete(uid: str) -> Optional[Callable[[dict], bool]]:
+    if not uid:
+        return None
+
+    def _matches(cr: dict) -> bool:
+        # The CR remains visible as Stopping until its finalizers finish.
+        metadata = cr.get("metadata") or {}
+        return metadata.get("uid") == uid and bool(metadata.get("deletionTimestamp"))
 
     return _matches
 
@@ -232,6 +247,25 @@ def _confirm_cr_pause(response: Any) -> Optional[Callable[[dict], bool]]:
             return False
         runtime_state = ((status_obj.get("runtime") or {}).get("state") or "")
         return runtime_state in _POST_PAUSE_RUNTIME_STATES
+
+    return _matches
+
+
+def _confirm_cr_resume(uid: str, generation: int) -> Optional[Callable[[dict], bool]]:
+    matches_generation = _confirm_cr_generation(uid, generation)
+    if matches_generation is None:
+        return None
+
+    def _matches(cr: dict) -> bool:
+        if not matches_generation(cr):
+            return False
+        # FastPath commits spec before status. The spec event can still say Paused.
+        status_obj = cr.get("status") or {}
+        observed = _positive_int(status_obj.get("observedGeneration"))
+        if observed < generation:
+            return False
+        runtime_state = (status_obj.get("runtime") or {}).get("state")
+        return observed > generation or runtime_state in _POST_RESUME_RUNTIME_STATES
 
     return _matches
 
@@ -1030,20 +1064,20 @@ class FastSandboxService(SandboxService, ExtensionService):
             fut = asyncio.get_running_loop().run_in_executor(
                 None, copy_context().run, partial(self._fastpath.delete_sandbox, namespace, sandbox_id)
             )
-        delete_confirmed = False
+        already_absent = False
         try:
             await await_shielded(fut)
-            delete_confirmed = True
         except FastPathNotFound:
-            delete_confirmed = True
+            already_absent = True
         except Exception as exc:
             logger.warning(
                 f"fsb create rollback failed: namespace={namespace} sandbox={sandbox_id} error={exc}"
             )
         finally:
-            if delete_confirmed:
+            if already_absent:
                 self._cr_reader.track_delete(namespace, sandbox_id)
             else:
+                # Rollback has no confirmed UID. A live read can identify a finalizing CR.
                 self._cr_reader.track_external_write(namespace, sandbox_id)
 
     def delete_sandbox(self, sandbox_id: str) -> None:
@@ -1051,24 +1085,19 @@ class FastSandboxService(SandboxService, ExtensionService):
         # Deletion needs durable identity, not a live Fastlet Get observation.
         metadata = self._get_cr(sandbox_id)["metadata"]
         namespace = metadata["namespace"]
-        delete_confirmed = False
+        uid = metadata["uid"]
         try:
             self._fastpath.delete_sandbox(
                 namespace,
                 sandbox_id,
-                expected_uid=metadata["uid"],
+                expected_uid=uid,
             )
-            delete_confirmed = True
-        except FastPathNotFound as exc:
-            delete_confirmed = True
-            raise self._fastpath_http_error(exc) from exc
         except FastPathError as exc:
             raise self._fastpath_http_error(exc) from exc
         finally:
-            if delete_confirmed:
-                self._cr_reader.track_delete(namespace, sandbox_id)
-            else:
-                self._cr_reader.track_external_write(namespace, sandbox_id)
+            self._cr_reader.track_external_write(
+                namespace, sandbox_id, confirm=_confirm_cr_delete(uid)
+            )
 
     def pause_sandbox(self, sandbox_id: str) -> None:
         """Persist the pause intent; PAUSING -> PAUSED completes asynchronously."""
@@ -1117,7 +1146,7 @@ class FastSandboxService(SandboxService, ExtensionService):
                 expected_uid=metadata["uid"],
                 request_id=get_request_id() or "",
             )
-            confirm = _confirm_cr_generation(
+            confirm = _confirm_cr_resume(
                 metadata["uid"], getattr(response, "generation", 0)
             )
         except FastPathError as exc:
