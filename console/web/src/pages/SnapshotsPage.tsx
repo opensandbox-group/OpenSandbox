@@ -48,6 +48,8 @@ export function SnapshotsPage() {
     // Drop the previous tenant's rows right away so they are never shown under the new tenant.
     setItems([]);
     setTotal(0);
+    setUnavailable(false);
+    setLoading(true);
     setAdminTenant(next);
     setPage(1);
   }, []);

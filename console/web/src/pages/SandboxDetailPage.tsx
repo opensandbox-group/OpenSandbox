@@ -45,6 +45,7 @@ export function SandboxDetailPage() {
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [endpointLoading, setEndpointLoading] = useState(false);
   const requestSeq = useRef(0);
+  const endpointSeq = useRef(0);
 
   const api = useMemo(() => {
     if (!id) return null;
@@ -74,9 +75,18 @@ export function SandboxDetailPage() {
   useEffect(() => {
     currentApi.current = api;
     requestSeq.current += 1;
+    endpointSeq.current += 1;
     setSandbox(null);
     setEndpointInfo(null);
+    setRenewOpen(false);
+    setActionLoading(false);
+    setRenewLoading(false);
+    setDeleteLoading(false);
+    setEndpointLoading(false);
   }, [api]);
+
+  // Async actions for a previous target must not report success or reset the new target's state.
+  const isCurrentTarget = () => currentApi.current === api;
 
   const load = useCallback(async () => {
     // A pause/resume/renew started for a previous target may call its captured load() after
@@ -91,6 +101,7 @@ export function SandboxDetailPage() {
     } catch (e) {
       if (seq !== requestSeq.current) return;
       setSandbox(null);
+      setEndpointInfo(null);
       message.error(e instanceof Error ? e.message : t('sandboxDetail.loadFailed'));
     } finally {
       if (seq === requestSeq.current) setLoading(false);
@@ -120,16 +131,19 @@ export function SandboxDetailPage() {
       cancelText: t('common.cancel'),
       okType: 'danger',
       onOk: async () => {
+        if (!isCurrentTarget()) return;
         setDeleteLoading(true);
         try {
           await api.remove();
+          if (!isCurrentTarget()) return;
           message.success(t('sandboxDetail.deleted'));
           navigate(isAdminProxy ? '/admin/sandboxes' : '/sandboxes');
         } catch (e) {
+          if (!isCurrentTarget()) return;
           message.error(e instanceof Error ? e.message : t('sandboxDetail.deleteFailed'));
           throw e;
         } finally {
-          setDeleteLoading(false);
+          if (isCurrentTarget()) setDeleteLoading(false);
         }
       },
     });
@@ -138,50 +152,58 @@ export function SandboxDetailPage() {
   const onRenew = async () => {
     // The new expiry is computed from the loaded expiresAt; without a loaded sandbox it would
     // fall back to now and could shorten the sandbox's lifetime.
-    if (!api || !sandbox) return;
+    if (!api || !sandbox || !isCurrentTarget()) return;
     const parsed = sandbox?.expiresAt ? Date.parse(sandbox.expiresAt) : Number.NaN;
     const base = Number.isNaN(parsed) ? Date.now() : parsed;
     const expiresAt = new Date(base + renewHours * 3_600_000).toISOString();
     setRenewLoading(true);
     try {
       await api.renew(expiresAt);
+      if (!isCurrentTarget()) return;
       message.success(t('sandboxDetail.renewed'));
       setRenewOpen(false);
       await load();
     } catch (e) {
+      if (!isCurrentTarget()) return;
       message.error(e instanceof Error ? e.message : t('sandboxDetail.renewFailed'));
     } finally {
-      setRenewLoading(false);
+      if (isCurrentTarget()) setRenewLoading(false);
     }
   };
 
   const onPauseResume = async (action: 'pause' | 'resume') => {
-    if (!api) return;
+    if (!api || !isCurrentTarget()) return;
     setActionLoading(true);
     try {
       if (action === 'pause') await api.pause();
       else await api.resume();
+      if (!isCurrentTarget()) return;
       message.success(
         action === 'pause' ? t('sandboxDetail.pauseRequested') : t('sandboxDetail.resumeRequested'),
       );
       await load();
     } catch (e) {
+      if (!isCurrentTarget()) return;
       message.error(e instanceof Error ? e.message : t('sandboxDetail.actionFailed'));
     } finally {
-      setActionLoading(false);
+      if (isCurrentTarget()) setActionLoading(false);
     }
   };
 
   const fetchEndpoint = async () => {
-    if (!api) return;
+    if (!api || !isCurrentTarget()) return;
+    const seq = ++endpointSeq.current;
     setEndpointLoading(true);
     try {
-      setEndpointInfo(await api.endpoint(endpointPort));
+      const info = await api.endpoint(endpointPort);
+      if (seq !== endpointSeq.current || !isCurrentTarget()) return;
+      setEndpointInfo(info);
     } catch (e) {
+      if (seq !== endpointSeq.current || !isCurrentTarget()) return;
       message.error(e instanceof Error ? e.message : t('sandboxDetail.endpointFailed'));
       setEndpointInfo(null);
     } finally {
-      setEndpointLoading(false);
+      if (seq === endpointSeq.current) setEndpointLoading(false);
     }
   };
 
