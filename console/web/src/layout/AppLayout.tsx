@@ -99,6 +99,7 @@ export function AppLayout() {
           { key: '/snapshots', label: t('nav.snapshotHistory') },
           { key: '/history/images', label: t('nav.imageRunStats') },
           { key: '/history/mirror-accel', label: t('nav.mirrorAccel') },
+          { key: '/images/sandbox-build', label: t('nav.imageBuild') },
         ],
       },
       {

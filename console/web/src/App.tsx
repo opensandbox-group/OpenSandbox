@@ -28,6 +28,7 @@ import { PoolsPage } from './pages/PoolsPage';
 import { SandboxCreatePage } from './pages/SandboxCreatePage';
 import { SandboxDetailPage } from './pages/SandboxDetailPage';
 import { SandboxHistoryPage } from './pages/SandboxHistoryPage';
+import { SandboxImageBuildPage } from './pages/SandboxImageBuildPage';
 import { SandboxImageListPage } from './pages/SandboxImageListPage';
 import { SandboxImageStatsPage } from './pages/SandboxImageStatsPage';
 import { SandboxListPage } from './pages/SandboxListPage';
@@ -96,6 +97,7 @@ function ConsoleApp() {
               <Route path="history/mirror-accel" element={<MirrorAccelPage />} />
               <Route path="images/list" element={<SandboxImageListPage />} />
               <Route path="history/images" element={<SandboxImageStatsPage />} />
+              <Route path="images/sandbox-build" element={<SandboxImageBuildPage />} />
               <Route path="history/usage" element={<TenantUsagePage />} />
               <Route path="sandboxes/:id" element={<SandboxDetailPage />} />
               <Route
