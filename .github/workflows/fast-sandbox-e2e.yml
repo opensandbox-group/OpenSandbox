@@ -28,6 +28,16 @@ on:
         required: false
         type: boolean
         default: false
+      verify_volumes:
+        description: Enable OSEP-0037 volumeStore and run test_fsb_volumes_e2e.py (Tier 1 posix CI)
+        required: false
+        type: boolean
+        default: false
+      volume_store_driver:
+        description: OSEP-0037 volumeStore driver profile when verify_volumes is true
+        required: false
+        type: string
+        default: posix
       bench:
         description: Run OSEP-0023 cost measurements (M1-M4)
         required: false
@@ -60,6 +70,8 @@ jobs:
     env:
       IDLE_PAUSE: "1"
       IDLE_PAUSE_ROUNDS: ${{ inputs.idle_pause_rounds }}
+      VOLUME_STORE: ${{ inputs.verify_volumes && '1' || '0' }}
+      VOLUME_STORE_DRIVER: ${{ inputs.volume_store_driver }}
       POOL_MODE: ${{ inputs.pool_mode }}
       FSB_COMMIT_OVERRIDE: ${{ inputs.fsb_commit_override }}
       EGRESS_INTERCEPTION_MODE: ${{ inputs.egress_interception_mode }}
@@ -135,6 +147,11 @@ jobs:
       - name: Run idle-pause SDK e2e
         timeout-minutes: 45
         run: sudo -E env "PATH=$PATH" ./scripts/fast-sandbox-env/integration-env.sh idle-e2e
+
+      - name: Run volumes SDK e2e (OSEP-0037)
+        if: inputs.verify_volumes
+        timeout-minutes: 45
+        run: sudo -E env "PATH=$PATH" ./scripts/fast-sandbox-env/integration-env.sh volumes-e2e
 
       # OSEP-0023 cost measurements (M1-M4), only in the matching live mode.
       - name: Run initial cost bench (OSEP-0023)

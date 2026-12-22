@@ -110,8 +110,8 @@ otherwise "hostpath".
 
 {{/*
 Validate runtime.volumeStore configuration when enabled. Fails template
-rendering cleanly on invalid mountPath, unknown driver, disallowed
-allowRootDevice combinations, or FUSE driver paired with existingClaim.
+rendering cleanly on invalid mountPath, unknown driver, or FUSE driver paired
+with existingClaim.
 */}}
 {{- define "fast-sandbox.validateVolumeStore" -}}
 {{- if eq (include "fast-sandbox.volumeStoreEnabled" .) "true" -}}
@@ -136,16 +136,6 @@ allowRootDevice combinations, or FUSE driver paired with existingClaim.
 {{-   end -}}
 {{-   if and (ne $existingClaim "") (eq $driver "juicefs") -}}
 {{-     fail "runtime.volumeStore.existingClaim cannot be used with runtime.volumeStore.driver=juicefs (FUSE backends require host systemd mount with hostPath)" -}}
-{{-   end -}}
-{{-   $allowRootDevice := false -}}
-{{-   if hasKey $vs "allowRootDevice" -}}
-{{-     $allowRootDevice = eq (toString (default false $vs.allowRootDevice)) "true" -}}
-{{-   end -}}
-{{-   if and $allowRootDevice (not (has $driver (list "posix" "auto"))) -}}
-{{-     fail (printf "runtime.volumeStore.allowRootDevice=true is only allowed when runtime.volumeStore.driver is posix or auto (got %q)" $driver) -}}
-{{-   end -}}
-{{-   if and $allowRootDevice (ne $existingClaim "") -}}
-{{-     fail "runtime.volumeStore.allowRootDevice=true cannot be used with runtime.volumeStore.existingClaim" -}}
 {{-   end -}}
 {{- end -}}
 {{- end -}}
